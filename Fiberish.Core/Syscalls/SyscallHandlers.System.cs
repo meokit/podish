@@ -958,6 +958,9 @@ public partial class SyscallManager
                 var nameLen = Math.Min(len, 15);
                 var procName = Encoding.UTF8.GetString(rawName, 0, nameLen);
                 task.Process.Name = string.IsNullOrEmpty(procName) ? "process" : procName;
+#if PODISH_BOOT_PROFILE
+                if (task.IsBootProfileEglProbe) task.BootProfileThreadName = procName;
+#endif
                 return 0;
             }
 

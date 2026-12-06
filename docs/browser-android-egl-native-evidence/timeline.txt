@@ -1,0 +1,99 @@
+=== Native actual fixture ===
+[18:17:56.870] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+[18:17:58.560] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+[18:17:58.653] [WARN] Fiberish.Task.101: [egl probe futex begin] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=2000 expected=0
+[18:17:59.646] [WARN] Fiberish.Task.151: [egl probe futex wake] pid=101 tid=151 key=Private:7eb000c000:880 mask=ffffffff requested=2147483647 woken=1
+[18:17:59.646] [WARN] Fiberish.Task.101: [egl probe futex end] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=2000 expected=0 elapsed_ms=993.2 result=0
+[18:17:59.661] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=73.23 before=0x30f3 wait=0x30f6 elapsed_ms=1007.64 after=0x30f2
+[18:17:59.663] [WARN] Fiberish.Task.101: [egl probe futex begin] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=120000 expected=4
+[18:17:59.675] [WARN] Fiberish.Task.151: [egl probe futex wake] pid=101 tid=151 key=Private:7eb000c000:880 mask=ffffffff requested=2147483647 woken=1
+[18:17:59.675] [WARN] Fiberish.Task.101: [egl probe futex end] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=120000 expected=4 elapsed_ms=11.3 result=0
+[18:17:59.686] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 pixel=255,0,0,255
+[18:17:59.687] [WARN] Fiberish.Task.101: [egl probe futex begin] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=2000 expected=8
+[18:17:59.772] [WARN] Fiberish.Task.151: [egl probe futex wake] pid=101 tid=151 key=Private:7eb000c000:880 mask=ffffffff requested=2147483647 woken=1
+[18:17:59.772] [WARN] Fiberish.Task.101: [egl probe futex end] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=2000 expected=8 elapsed_ms=85.1 result=0
+[18:17:59.797] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=4 draw_ms=0.23 before=0x30f3 wait=0x30f6 elapsed_ms=109.37 after=0x30f2
+[18:17:59.797] [WARN] Fiberish.Task.101: [egl probe futex begin] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=120000 expected=c
+[18:17:59.821] [WARN] Fiberish.Task.151: [egl probe futex wake] pid=101 tid=151 key=Private:7eb000c000:880 mask=ffffffff requested=2147483647 woken=1
+[18:17:59.821] [WARN] Fiberish.Task.101: [egl probe futex end] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=120000 expected=c elapsed_ms=24.5 result=0
+[18:17:59.844] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=4 pixel=255,0,0,255
+[18:17:59.844] [WARN] Fiberish.Task.101: [egl probe futex begin] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=2000 expected=10
+[18:18:00.018] [WARN] Fiberish.Task.151: [egl probe futex wake] pid=101 tid=151 key=Private:7eb000c000:880 mask=ffffffff requested=2147483647 woken=1
+[18:18:00.018] [WARN] Fiberish.Task.101: [egl probe futex end] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=2000 expected=10 elapsed_ms=174.1 result=0
+[18:18:00.045] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=16 draw_ms=0.06 before=0x30f3 wait=0x30f6 elapsed_ms=200.93 after=0x30f2
+[18:18:00.046] [WARN] Fiberish.Task.101: [egl probe futex begin] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=120000 expected=14
+[18:18:00.067] [WARN] Fiberish.Task.151: [egl probe futex wake] pid=101 tid=151 key=Private:7eb000c000:880 mask=ffffffff requested=2147483647 woken=1
+[18:18:00.067] [WARN] Fiberish.Task.101: [egl probe futex end] pid=101 tid=101 op=WAIT_BITSET key=Private:7eb000c000:880 mask=ffffffff timeout_ms=120000 expected=14 elapsed_ms=21.1 result=0
+[18:18:00.089] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=16 pixel=255,0,0,255
+[18:18:00.381] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: PASS stock software EGL fence and pixel probe
+[18:18:00.389] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 101) exited with status 0 oneshot service took 3.993000 seconds in background
+=== browser-run ===
+T+14.954 CONSOLE warning [18:19:36.251] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+T+20.841 CONSOLE warning [boot profile modules] {"count":18117,"bytes":14517412,"ms":296.5000091791153,"last":6.430000066757202}
+T+21.820 CONSOLE warning [18:19:43.116] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+T+24.330 CONSOLE warning [18:19:45.626] [WARN] Fiberish.Task.89: [egl probe futex begin] pid=89 tid=89 op=WAIT_BITSET key=Private:7eb0008000:2864 mask=ffffffff timeout_ms=1978 expected=0
+T+26.310 CONSOLE warning [18:19:47.607] [WARN] Fiberish.Task.89: [egl probe futex end] pid=89 tid=89 op=WAIT_BITSET key=Private:7eb0008000:2864 mask=ffffffff timeout_ms=1978 expected=0 elapsed_ms=1980.5 result=-110
+T+26.317 CONSOLE warning [18:19:47.613] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=1668.19 before=0x30f3 wait=0x30f5 elapsed_ms=2006.69 after=0x30f3
+T+26.317 CONSOLE warning [18:19:47.613] [WARN] Fiberish.Task.89: [egl probe futex begin] pid=89 tid=89 op=WAIT_BITSET key=Private:7eb0008000:2864 mask=ffffffff timeout_ms=2000 expected=0
+T+28.318 CONSOLE warning [18:19:49.615] [WARN] Fiberish.Task.89: [egl probe futex end] pid=89 tid=89 op=WAIT_BITSET key=Private:7eb0008000:2864 mask=ffffffff timeout_ms=2000 expected=0 elapsed_ms=2001.1 result=-110
+T+28.327 CONSOLE warning [18:19:49.623] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 second_wait=0x30f5 elapsed_ms=2009.45 after=0x30f3
+T+28.327 CONSOLE warning [18:19:49.623] [WARN] Fiberish.Task.89: [egl probe futex begin] pid=89 tid=89 op=WAIT_BITSET key=Private:7eb0008000:2864 mask=ffffffff timeout_ms=8000 expected=0
+T+34.409 CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+36.330 CONSOLE warning [18:19:57.627] [WARN] Fiberish.Task.89: [egl probe futex end] pid=89 tid=89 op=WAIT_BITSET key=Private:7eb0008000:2864 mask=ffffffff timeout_ms=8000 expected=0 elapsed_ms=8003.4 result=-110
+T+36.355 CONSOLE warning [18:19:57.650] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 followthrough_wait=0x30f5 elapsed_ms=8026.24 after=0x30f3
+T+36.355 CONSOLE warning [18:19:57.650] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: FAIL line=126 egl=0x3000 gl=0
+T+36.580 CONSOLE warning [18:19:57.877] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 89) exited with status 1 oneshot service took 25.846001 seconds in background
+T+40s HOST interval=20.24s renderer_cpu=22.12s chrome_cpu=24.46s renderer_rss=1752252416 chrome_rss=2189000704 ranges=255 requested_bytes=41287680 aggregate_response_ms=329.8
+T+46.609 CONSOLE warning [boot profile modules] {"count":18213,"bytes":14580502,"ms":298.88500905036926,"last":20593.774999976158}
+T+86.713 CONSOLE warning [boot profile modules] {"count":18217,"bytes":14581361,"ms":299.01000905036926,"last":46362.139999985695}
+RESULT first_frame_seconds=36 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.
+=== browser-cache64-run ===
+T+14.718 CONSOLE warning [18:22:22.920] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+T+20.545 CONSOLE warning [boot profile modules] {"count":18065,"bytes":14479353,"ms":282.5000065565109,"last":4.789999961853027}
+T+21.491 CONSOLE warning [18:22:29.693] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+T+24.127 CONSOLE warning [18:22:32.329] [WARN] Fiberish.Task.90: [egl probe futex begin] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3568 mask=ffffffff timeout_ms=1978 expected=0
+T+26.106 CONSOLE warning [18:22:34.308] [WARN] Fiberish.Task.90: [egl probe futex end] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3568 mask=ffffffff timeout_ms=1978 expected=0 elapsed_ms=1978.9 result=-110
+T+26.109 CONSOLE warning [18:22:34.311] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=1852.61 before=0x30f3 wait=0x30f5 elapsed_ms=2001.72 after=0x30f3
+T+26.109 CONSOLE warning [18:22:34.311] [WARN] Fiberish.Task.90: [egl probe futex begin] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3568 mask=ffffffff timeout_ms=2000 expected=0
+T+28.110 CONSOLE warning [18:22:36.312] [WARN] Fiberish.Task.90: [egl probe futex end] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3568 mask=ffffffff timeout_ms=2000 expected=0 elapsed_ms=2000.6 result=-110
+T+28.114 CONSOLE warning [18:22:36.316] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 second_wait=0x30f5 elapsed_ms=2004.20 after=0x30f3
+T+28.114 CONSOLE warning [18:22:36.316] [WARN] Fiberish.Task.90: [egl probe futex begin] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3568 mask=ffffffff timeout_ms=8000 expected=0
+T+34.104 CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+36.058 CONSOLE warning [18:22:44.260] [WARN] Fiberish.Task.90: [egl probe futex end] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3568 mask=ffffffff timeout_ms=8000 expected=0 elapsed_ms=7944.7 result=0
+T+36.074 CONSOLE warning [18:22:44.276] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 followthrough_wait=0x30f6 elapsed_ms=7960.16 after=0x30f2
+T+36.177 CONSOLE warning [18:22:44.379] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 pixel=255,0,0,255
+T+36.177 CONSOLE warning [18:22:44.380] [WARN] Fiberish.Task.90: [egl probe futex begin] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3568 mask=ffffffff timeout_ms=2000 expected=8
+T+36.323 CONSOLE warning [18:22:44.525] [WARN] Fiberish.Task.90: [egl probe futex end] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3568 mask=ffffffff timeout_ms=2000 expected=8 elapsed_ms=145.6 result=0
+T+36.338 CONSOLE warning [18:22:44.540] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=4 draw_ms=0.12 before=0x30f3 wait=0x30f6 elapsed_ms=160.57 after=0x30f2
+T+36.367 CONSOLE warning [18:22:44.569] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=4 pixel=255,0,0,255
+T+36.368 CONSOLE warning [18:22:44.570] [WARN] Fiberish.Task.90: [egl probe futex begin] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3568 mask=ffffffff timeout_ms=2000 expected=10
+T+36.895 CONSOLE warning [18:22:45.097] [WARN] Fiberish.Task.90: [egl probe futex end] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3568 mask=ffffffff timeout_ms=2000 expected=10 elapsed_ms=526.9 result=0
+T+36.915 CONSOLE warning [18:22:45.117] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=16 draw_ms=0.12 before=0x30f3 wait=0x30f6 elapsed_ms=546.40 after=0x30f2
+T+36.961 CONSOLE warning [18:22:45.163] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=16 pixel=255,0,0,255
+T+37.268 CONSOLE warning [18:22:45.470] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: FAIL 2s deadline; eventual fence completion and pixel probe verified
+T+37.539 CONSOLE warning [18:22:45.741] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 90) exited with status 2 oneshot service took 27.073999 seconds in background
+T+40s HOST interval=20.24s renderer_cpu=21.99s chrome_cpu=24.12s renderer_rss=1854111744 chrome_rss=2287894528 ranges=213 requested_bytes=35127296 aggregate_response_ms=260.5
+T+47.554 CONSOLE warning [boot profile modules] {"count":18175,"bytes":14547186,"ms":284.81000554561615,"last":20355.99500000477}
+T+87.638 CONSOLE warning [boot profile modules] {"count":18176,"bytes":14547618,"ms":284.84500551223755,"last":47365.574999928474}
+RESULT first_frame_seconds=34 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.
+=== browser-slots8192-run ===
+T+16.346 CONSOLE warning [18:25:03.556] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+T+22.169 CONSOLE warning [boot profile modules] {"count":49489,"bytes":43806745,"ms":798.9500105381012,"last":4.935000061988831}
+T+23.072 CONSOLE warning [18:25:10.282] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+T+25.389 CONSOLE warning [18:25:12.599] [WARN] Fiberish.Task.90: [egl probe futex begin] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3696 mask=ffffffff timeout_ms=1974 expected=0
+T+27.366 CONSOLE warning [18:25:14.577] [WARN] Fiberish.Task.90: [egl probe futex end] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3696 mask=ffffffff timeout_ms=1974 expected=0 elapsed_ms=1977.9 result=-110
+T+27.382 CONSOLE warning [18:25:14.593] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=1526.06 before=0x30f3 wait=0x30f5 elapsed_ms=2009.42 after=0x30f3
+T+27.383 CONSOLE warning [18:25:14.593] [WARN] Fiberish.Task.90: [egl probe futex begin] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3696 mask=ffffffff timeout_ms=2000 expected=0
+T+29.386 CONSOLE warning [18:25:16.596] [WARN] Fiberish.Task.90: [egl probe futex end] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3696 mask=ffffffff timeout_ms=2000 expected=0 elapsed_ms=2003.0 result=-110
+T+29.393 CONSOLE warning [18:25:16.604] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 second_wait=0x30f5 elapsed_ms=2010.65 after=0x30f3
+T+29.393 CONSOLE warning [18:25:16.604] [WARN] Fiberish.Task.90: [egl probe futex begin] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3696 mask=ffffffff timeout_ms=8000 expected=0
+T+35.663 CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+37.402 CONSOLE warning [18:25:24.613] [WARN] Fiberish.Task.90: [egl probe futex end] pid=90 tid=90 op=WAIT_BITSET key=Private:7eb000d000:3696 mask=ffffffff timeout_ms=8000 expected=0 elapsed_ms=8008.3 result=-110
+T+37.423 CONSOLE warning [18:25:24.634] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 followthrough_wait=0x30f5 elapsed_ms=8029.39 after=0x30f3
+T+37.423 CONSOLE warning [18:25:24.634] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: FAIL line=126 egl=0x3000 gl=0
+T+37.696 CONSOLE warning [18:25:24.906] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 90) exited with status 1 oneshot service took 25.747000 seconds in background
+T+40s HOST interval=20.23s renderer_cpu=22.49s chrome_cpu=25.38s renderer_rss=1970028544 chrome_rss=2404139008 ranges=366 requested_bytes=59506688 aggregate_response_ms=477.7
+RESULT first_frame_seconds=36 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.

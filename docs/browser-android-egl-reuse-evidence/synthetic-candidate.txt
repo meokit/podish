@@ -1,0 +1,160 @@
+[0/2] Re-checking globbed directories...
+-- GLOB mismatch!
+[1/2] Re-running CMake...
+-- CPM: Adding package simde@0.8.2 (v0.8.2)
+-- CPM: Adding package unordered_dense@4.8.1 (v4.8.1)
+-- libfibercpu baking preset: 1.5m (native text growth budget: 1572864 bytes)
+-- Configuring done (0.6s)
+-- Generating done (0.0s)
+-- Build files have been written to: /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64
+[0/2] Re-checking globbed directories...
+[1/10] Building CXX object CMakeFiles/fibercpu_core.dir/src/logger.cpp.o
+[2/10] Building CXX object CMakeFiles/fibercpu.dir/src/jit/arm_direct_jit.cpp.o
+[3/10] Building CXX object CMakeFiles/fibercpu_core.dir/src/mem/arm_mmu.cpp.o
+[4/10] Building CXX object CMakeFiles/fibercpu_core.dir/src/bindings.cpp.o
+[5/10] Building CXX object CMakeFiles/fibercpu_core.dir/src/aarch64_engine.cpp.o
+[6/10] Building CXX object CMakeFiles/fibercpu_aarch64_wasm_jit_test.dir/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/tests/native/aarch64_wasm_jit_test.cpp.o
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/tests/native/aarch64_wasm_jit_test.cpp:18:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/state.h:9:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/common.h:8:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse2.h:35:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse.h:33:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/mmx.h:30:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-common.h:47:
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-math.h:1269:47: warning: macro '__EMSCRIPTEN_major__' has been marked as deprecated: Use __EMSCRIPTEN_MAJOR__ instead [-Wdeprecated-pragma]
+ 1269 |      ((!defined(HEDLEY_EMSCRIPTEN_VERSION) || HEDLEY_EMSCRIPTEN_VERSION_CHECK(3, 1, 43)) && HEDLEY_HAS_BUILTIN(__builtin_roundeven)) || \
+      |                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:195:63: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION_CHECK'
+  195 | #  define HEDLEY_EMSCRIPTEN_VERSION_CHECK(major,minor,patch) (HEDLEY_EMSCRIPTEN_VERSION >= HEDLEY_VERSION_ENCODE(major, minor, patch))
+      |                                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:188:59: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION'
+  188 | #  define HEDLEY_EMSCRIPTEN_VERSION HEDLEY_VERSION_ENCODE(__EMSCRIPTEN_major__, __EMSCRIPTEN_minor__, __EMSCRIPTEN_tiny__)
+      |                                                           ^
+/private/tmp/podish-managed-runtime.O2ipn1/dotnet12-sdk/packs/Microsoft.NET.Runtime.Emscripten.6.0.2.Cache.osx-arm64/12.0.0-alpha.1.26575.1/tools/emscripten/cache/sysroot/include/emscripten/version.h:10:82: note: macro marked 'deprecated' here
+   10 | #pragma clang deprecated(__EMSCRIPTEN_major__, "Use __EMSCRIPTEN_MAJOR__ instead")
+      |                                                                                  ^
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/tests/native/aarch64_wasm_jit_test.cpp:18:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/state.h:9:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/common.h:8:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse2.h:35:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse.h:33:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/mmx.h:30:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-common.h:47:
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-math.h:1269:47: warning: macro '__EMSCRIPTEN_minor__' has been marked as deprecated: Use __EMSCRIPTEN_MINOR__ instead [-Wdeprecated-pragma]
+ 1269 |      ((!defined(HEDLEY_EMSCRIPTEN_VERSION) || HEDLEY_EMSCRIPTEN_VERSION_CHECK(3, 1, 43)) && HEDLEY_HAS_BUILTIN(__builtin_roundeven)) || \
+      |                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:195:63: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION_CHECK'
+  195 | #  define HEDLEY_EMSCRIPTEN_VERSION_CHECK(major,minor,patch) (HEDLEY_EMSCRIPTEN_VERSION >= HEDLEY_VERSION_ENCODE(major, minor, patch))
+      |                                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:188:81: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION'
+  188 | #  define HEDLEY_EMSCRIPTEN_VERSION HEDLEY_VERSION_ENCODE(__EMSCRIPTEN_major__, __EMSCRIPTEN_minor__, __EMSCRIPTEN_tiny__)
+      |                                                                                 ^
+/private/tmp/podish-managed-runtime.O2ipn1/dotnet12-sdk/packs/Microsoft.NET.Runtime.Emscripten.6.0.2.Cache.osx-arm64/12.0.0-alpha.1.26575.1/tools/emscripten/cache/sysroot/include/emscripten/version.h:11:82: note: macro marked 'deprecated' here
+   11 | #pragma clang deprecated(__EMSCRIPTEN_minor__, "Use __EMSCRIPTEN_MINOR__ instead")
+      |                                                                                  ^
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/tests/native/aarch64_wasm_jit_test.cpp:18:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/state.h:9:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/common.h:8:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse2.h:35:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse.h:33:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/mmx.h:30:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-common.h:47:
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-math.h:1269:47: warning: macro '__EMSCRIPTEN_tiny__' has been marked as deprecated: Use __EMSCRIPTEN_TINY__ instead [-Wdeprecated-pragma]
+ 1269 |      ((!defined(HEDLEY_EMSCRIPTEN_VERSION) || HEDLEY_EMSCRIPTEN_VERSION_CHECK(3, 1, 43)) && HEDLEY_HAS_BUILTIN(__builtin_roundeven)) || \
+      |                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:195:63: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION_CHECK'
+  195 | #  define HEDLEY_EMSCRIPTEN_VERSION_CHECK(major,minor,patch) (HEDLEY_EMSCRIPTEN_VERSION >= HEDLEY_VERSION_ENCODE(major, minor, patch))
+      |                                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:188:103: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION'
+  188 | #  define HEDLEY_EMSCRIPTEN_VERSION HEDLEY_VERSION_ENCODE(__EMSCRIPTEN_major__, __EMSCRIPTEN_minor__, __EMSCRIPTEN_tiny__)
+      |                                                                                                       ^
+/private/tmp/podish-managed-runtime.O2ipn1/dotnet12-sdk/packs/Microsoft.NET.Runtime.Emscripten.6.0.2.Cache.osx-arm64/12.0.0-alpha.1.26575.1/tools/emscripten/cache/sysroot/include/emscripten/version.h:12:80: note: macro marked 'deprecated' here
+   12 | #pragma clang deprecated(__EMSCRIPTEN_tiny__, "Use __EMSCRIPTEN_TINY__ instead")
+      |                                                                                ^
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/tests/native/aarch64_wasm_jit_test.cpp:18:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/state.h:9:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/common.h:8:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse2.h:35:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse.h:33:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/mmx.h:30:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-common.h:47:
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-math.h:1289:47: warning: macro '__EMSCRIPTEN_major__' has been marked as deprecated: Use __EMSCRIPTEN_MAJOR__ instead [-Wdeprecated-pragma]
+ 1289 |      ((!defined(HEDLEY_EMSCRIPTEN_VERSION) || HEDLEY_EMSCRIPTEN_VERSION_CHECK(3, 1, 43)) && HEDLEY_HAS_BUILTIN(__builtin_roundevenf)) || \
+      |                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:195:63: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION_CHECK'
+  195 | #  define HEDLEY_EMSCRIPTEN_VERSION_CHECK(major,minor,patch) (HEDLEY_EMSCRIPTEN_VERSION >= HEDLEY_VERSION_ENCODE(major, minor, patch))
+      |                                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:188:59: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION'
+  188 | #  define HEDLEY_EMSCRIPTEN_VERSION HEDLEY_VERSION_ENCODE(__EMSCRIPTEN_major__, __EMSCRIPTEN_minor__, __EMSCRIPTEN_tiny__)
+      |                                                           ^
+/private/tmp/podish-managed-runtime.O2ipn1/dotnet12-sdk/packs/Microsoft.NET.Runtime.Emscripten.6.0.2.Cache.osx-arm64/12.0.0-alpha.1.26575.1/tools/emscripten/cache/sysroot/include/emscripten/version.h:10:82: note: macro marked 'deprecated' here
+   10 | #pragma clang deprecated(__EMSCRIPTEN_major__, "Use __EMSCRIPTEN_MAJOR__ instead")
+      |                                                                                  ^
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/tests/native/aarch64_wasm_jit_test.cpp:18:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/state.h:9:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/common.h:8:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse2.h:35:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse.h:33:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/mmx.h:30:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-common.h:47:
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-math.h:1289:47: warning: macro '__EMSCRIPTEN_minor__' has been marked as deprecated: Use __EMSCRIPTEN_MINOR__ instead [-Wdeprecated-pragma]
+ 1289 |      ((!defined(HEDLEY_EMSCRIPTEN_VERSION) || HEDLEY_EMSCRIPTEN_VERSION_CHECK(3, 1, 43)) && HEDLEY_HAS_BUILTIN(__builtin_roundevenf)) || \
+      |                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:195:63: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION_CHECK'
+  195 | #  define HEDLEY_EMSCRIPTEN_VERSION_CHECK(major,minor,patch) (HEDLEY_EMSCRIPTEN_VERSION >= HEDLEY_VERSION_ENCODE(major, minor, patch))
+      |                                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:188:81: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION'
+  188 | #  define HEDLEY_EMSCRIPTEN_VERSION HEDLEY_VERSION_ENCODE(__EMSCRIPTEN_major__, __EMSCRIPTEN_minor__, __EMSCRIPTEN_tiny__)
+      |                                                                                 ^
+/private/tmp/podish-managed-runtime.O2ipn1/dotnet12-sdk/packs/Microsoft.NET.Runtime.Emscripten.6.0.2.Cache.osx-arm64/12.0.0-alpha.1.26575.1/tools/emscripten/cache/sysroot/include/emscripten/version.h:11:82: note: macro marked 'deprecated' here
+   11 | #pragma clang deprecated(__EMSCRIPTEN_minor__, "Use __EMSCRIPTEN_MINOR__ instead")
+      |                                                                                  ^
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/tests/native/aarch64_wasm_jit_test.cpp:18:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/state.h:9:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/libfibercpu/src/common.h:8:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse2.h:35:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/sse.h:33:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/mmx.h:30:
+In file included from /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-common.h:47:
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../simde-math.h:1289:47: warning: macro '__EMSCRIPTEN_tiny__' has been marked as deprecated: Use __EMSCRIPTEN_TINY__ instead [-Wdeprecated-pragma]
+ 1289 |      ((!defined(HEDLEY_EMSCRIPTEN_VERSION) || HEDLEY_EMSCRIPTEN_VERSION_CHECK(3, 1, 43)) && HEDLEY_HAS_BUILTIN(__builtin_roundevenf)) || \
+      |                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:195:63: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION_CHECK'
+  195 | #  define HEDLEY_EMSCRIPTEN_VERSION_CHECK(major,minor,patch) (HEDLEY_EMSCRIPTEN_VERSION >= HEDLEY_VERSION_ENCODE(major, minor, patch))
+      |                                                               ^
+/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/_deps/simde-src/simde/x86/../hedley.h:188:103: note: expanded from macro 'HEDLEY_EMSCRIPTEN_VERSION'
+  188 | #  define HEDLEY_EMSCRIPTEN_VERSION HEDLEY_VERSION_ENCODE(__EMSCRIPTEN_major__, __EMSCRIPTEN_minor__, __EMSCRIPTEN_tiny__)
+      |                                                                                                       ^
+/private/tmp/podish-managed-runtime.O2ipn1/dotnet12-sdk/packs/Microsoft.NET.Runtime.Emscripten.6.0.2.Cache.osx-arm64/12.0.0-alpha.1.26575.1/tools/emscripten/cache/sysroot/include/emscripten/version.h:12:80: note: macro marked 'deprecated' here
+   12 | #pragma clang deprecated(__EMSCRIPTEN_tiny__, "Use __EMSCRIPTEN_TINY__ instead")
+      |                                                                                ^
+6 warnings generated.
+[7/10] Building CXX object CMakeFiles/fibercpu.dir/src/jit/arm_wasm_builder.cpp.o
+[8/10] Building CXX object CMakeFiles/fibercpu_core.dir/src/aarch64/aarch64.cpp.o
+[9/10] Linking CXX static library libfibercpu.a
+[10/10] Linking CXX executable fibercpu_aarch64_wasm_jit_test.js
+Internal ctest changing into directory: /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64
+UpdateCTestConfiguration  from :/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/DartConfiguration.tcl
+UpdateCTestConfiguration  from :/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/DartConfiguration.tcl
+Test project /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 4
+    Start 4: aarch64_wasm_jit
+
+4: Test command: /tmp/podish-managed-runtime.O2ipn1/dotnet12-sdk/packs/Microsoft.NET.Runtime.Emscripten.6.0.2.Node.osx-arm64/12.0.0-alpha.1.26575.1/tools/bin/node "/Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64/fibercpu_aarch64_wasm_jit_test.js"
+4: Working Directory: /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64
+4: Test timeout computed to be: 60
+4: admission workload cold_installed=0 stable_compiled=1 late_compiled=1 retained=1 cold_ms=0.696 warm_ms=5.606
+1/1 Test #4: aarch64_wasm_jit .................   Passed    0.16 sec
+
+The following tests passed:
+	aarch64_wasm_jit
+
+100% tests passed, 0 tests failed out of 1
+
+Total Test time (real) =   0.16 sec

@@ -1,0 +1,57 @@
+; SPIR-V
+; Version: 1.0
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 31
+; Schema: 0
+               OpCapability Shader
+               OpExtension "SPV_KHR_storage_buffer_storage_class"
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpSource GLSL 450
+               OpName %main "main"
+               OpName %Payload "Payload"
+               OpMemberName %Payload 0 "source"
+               OpMemberName %Payload 1 "destination"
+               OpMemberName %Payload 2 "untouched"
+               OpName %data "data"
+               OpMemberDecorate %Payload 0 Offset 0
+               OpMemberDecorate %Payload 1 Offset 16
+               OpMemberDecorate %Payload 2 Offset 32
+               OpDecorate %Payload Block
+               OpDecorate %data DescriptorSet 0
+               OpDecorate %data Binding 2
+               OpDecorate %gl_WorkGroupSize BuiltIn WorkgroupSize
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+    %Payload = OpTypeStruct %v4float %v4float %v4float
+%_ptr_StorageBuffer_Payload = OpTypePointer StorageBuffer %Payload
+       %data = OpVariable %_ptr_StorageBuffer_Payload StorageBuffer
+        %int = OpTypeInt 32 1
+      %int_1 = OpConstant %int 1
+      %int_0 = OpConstant %int 0
+%_ptr_StorageBuffer_v4float = OpTypePointer StorageBuffer %v4float
+    %float_2 = OpConstant %float 2
+    %float_3 = OpConstant %float 3
+    %float_4 = OpConstant %float 4
+    %float_5 = OpConstant %float 5
+         %21 = OpConstantComposite %v4float %float_2 %float_3 %float_4 %float_5
+    %float_1 = OpConstant %float 1
+         %24 = OpConstantComposite %v4float %float_1 %float_1 %float_1 %float_1
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+     %uint_1 = OpConstant %uint 1
+%gl_WorkGroupSize = OpConstantComposite %v3uint %uint_1 %uint_1 %uint_1
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+         %15 = OpAccessChain %_ptr_StorageBuffer_v4float %data %int_0
+         %16 = OpLoad %v4float %15
+         %22 = OpFMul %v4float %16 %21
+         %25 = OpFAdd %v4float %22 %24
+         %26 = OpAccessChain %_ptr_StorageBuffer_v4float %data %int_1
+               OpStore %26 %25
+               OpReturn
+               OpFunctionEnd

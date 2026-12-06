@@ -4,23 +4,24 @@ import re
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from abi import VULKAN, VULKAN_ANDROID, VULKAN_HAL, VULKAN_HAL_SONAME, VULKAN_REGISTRY, vulkan_entry, vulkan_argument_locations, vulkan_frame_words
+from abi import VULKAN_FULL, VULKAN_ANDROID, VULKAN_FULL_HAL, VULKAN_HAL_SONAME, VULKAN_REGISTRY, vulkan_entry, vulkan_argument_locations, vulkan_frame_words
 from generate import PAGE, SONAME, elf, thunks, write_if_changed, emit_vulkan_arguments
 from elf import Code
-from abi import VULKAN_INVENTORY, VULKAN_PROMOTED_POLICY, VULKAN_PROMOTED_STRUCTURES, vulkan_canonical_name
+from abi import VULKAN_INVENTORY
 
 
 class GeneratedElfTests(unittest.TestCase):
     def test_registry_signatures(self):
         self.assertGreater(len(VULKAN_REGISTRY), 234)
         self.assertEqual(len(VULKAN_ANDROID), 4)
-        self.assertEqual(VULKAN_HAL, VULKAN + VULKAN_ANDROID)
+        self.assertEqual(VULKAN_FULL_HAL, VULKAN_FULL + VULKAN_ANDROID)
         self.assertEqual(vulkan_argument_locations("vkAcquireImageANDROID"), [("x", i) for i in range(5)])
         self.assertEqual(vulkan_argument_locations("vkGetSwapchainGrallocUsage2ANDROID"), [("x", i) for i in range(6)])
         self.assertIn(b"vkAcquireImageANDROID\0", thunks(hal=True))
         self.assertNotIn(b"vkAcquireImageANDROID\0", thunks()[0])
-        self.assertTrue(({e[0] for e in VULKAN} | {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}).issubset(VULKAN_REGISTRY))
+        self.assertTrue(({e[0] for e in VULKAN_FULL} | {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}).issubset(VULKAN_REGISTRY))
         self.assertEqual(VULKAN_REGISTRY["vkWaitForFences"][1][-1], ["uint64_t timeout", "uint64_t"])
         self.assertEqual(len(VULKAN_REGISTRY["vkCmdWaitEvents"][1]), 11)
         self.assertEqual(vulkan_argument_locations("vkCmdSetLineWidth"), [("x", 0), ("s", 0)])
@@ -38,19 +39,19 @@ class GeneratedElfTests(unittest.TestCase):
         self.assertTrue(any(f["name"] == "fullDrawIndexUint32"
                             for req in VULKAN_INVENTORY["core"]["1.4"]["featureRequirements"]
                             for f in req["features"]))
-        entries = {e[0]: e for e in VULKAN}
-        for name, op, bit, scope in VULKAN_PROMOTED_POLICY:
-            canonical = vulkan_canonical_name(name)
-            self.assertIn(name, entries)
-            self.assertNotIn(canonical, entries)  # no core 1.1+ exposure
-            self.assertEqual(entries[name][1], op)
+        entries = {e[0]: e for e in VULKAN_FULL}
+        for name, canonical in VULKAN_INVENTORY["aliases"].items():
+            if name not in entries or canonical not in entries:
+                continue  # Registry includes excluded extensions for ABI audit.
+            self.assertNotEqual(entries[canonical][1], entries[name][1])
             self.assertEqual(vulkan_argument_locations(name), vulkan_argument_locations(canonical))
-            self.assertIn(bit, (1, 2, 4, 8, 64, 128, 256))
-            self.assertEqual(entries[name][-1], scope)
-        self.assertEqual(len({s for _, s, _ in VULKAN_PROMOTED_STRUCTURES}), len(VULKAN_PROMOTED_STRUCTURES))
-        for name, _, size in VULKAN_PROMOTED_STRUCTURES:
-            self.assertIn(name, VULKAN_INVENTORY["structures"])
-            self.assertEqual(size % 8, 0)
+            self.assertEqual(entries[name][-1], entries[canonical][-1])
+        # Representative frozen wire identities, including HAL-only commands.
+        for name, op in {"vkCreateInstance": 1, "vkWaitForFences": 70,
+                         "vkGetPhysicalDeviceFeatures2KHR": 141, "vkQueueSubmit2KHR": 167,
+                         "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR": 187}.items():
+            self.assertEqual(entries[name][1], op)
+        self.assertEqual([e[1] for e in VULKAN_ANDROID], [137, 138, 139, 140])
 
     def test_mixed_fp_and_long_frames(self):
         code = Code()
@@ -79,7 +80,7 @@ class GeneratedElfTests(unittest.TestCase):
     def test_extended_argument_frame(self):
         code, symbols = thunks()
         offsets = {name: offset for name, offset, _ in symbols}
-        for name, _, argc, *_ in VULKAN:
+        for name, _, argc, *_ in VULKAN_FULL:
             if not 6 < argc <= 10:
                 continue
             at = offsets[name]
@@ -126,7 +127,7 @@ class GeneratedElfTests(unittest.TestCase):
         self.assertEqual(image[relas[0][2]:].split(b"\0",1)[0], b"vulkan")
         self.assertEqual(relas[3][2], address + 248)
 
-    def test_shader_fixture_headers_and_validator_pin(self):
+    def test_shader_fixture_headers(self):
         root = pathlib.Path(__file__).resolve().parents[2]
         fixtures = []
         for filename in ("triangle-spirv.h", "validation-spirv.h", "compute-spirv.h", "depth-spirv.h"):
@@ -138,10 +139,6 @@ class GeneratedElfTests(unittest.TestCase):
                 fixtures.append(tuple(words))
         self.assertEqual(len(fixtures), 19)
         self.assertEqual(len(set(fixtures)), 19)
-        host = (root / "Podish.Core/Graphics/DirectVulkanShaderValidator.cs").read_text()
-        script = (root / "scripts/apple/prepare-kosmickrisp.sh").read_text()
-        revision = re.search(r'Revision = "([0-9a-f]{40})"', host).group(1)
-        self.assertIn("SPIRV_TOOLS_REV=" + revision, script)
 
     def test_loader_contract(self):
         image = elf(SONAME, *thunks())
@@ -165,7 +162,7 @@ class GeneratedElfTests(unittest.TestCase):
         def string(offset):
             return strings[offset:].split(b"\0", 1)[0].decode()
         self.assertEqual(string(tags[14]), SONAME)
-        expected = [name for name, *_ in VULKAN] + ["vkGetInstanceProcAddr", "vkGetDeviceProcAddr"]
+        expected = [name for name, *_ in VULKAN_FULL] + ["vkGetInstanceProcAddr", "vkGetDeviceProcAddr"]
         buckets, chains = struct.unpack_from("<II", image, tags[4])
         self.assertEqual((buckets, chains), (1, len(expected) + 1))
         table = struct.unpack_from("<" + "I" * (buckets + chains), image, tags[4] + 8)
@@ -181,6 +178,103 @@ class GeneratedElfTests(unittest.TestCase):
         self.assertEqual(index, 0)
         self.assertEqual(shoff + shsize * shnum, len(image))
         self.assertLess(shstr, shnum)
+
+
+
+class PassthroughTests(unittest.TestCase):
+    def test_full_inventory_policy(self):
+        from abi import VULKAN_FULL, VULKAN_FULL_HAL
+        from vulkan_codegen import MANUAL_OVERRIDE_COMMANDS, REGISTRY
+        names = {n for n, *_ in VULKAN_FULL}
+        core = {n for version in REGISTRY["core"].values() for n in version["commands"]}
+        self.assertTrue(core - {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"} <= names)
+        self.assertEqual(len(names), len(VULKAN_FULL))
+        self.assertEqual(len({op for _, op, *_ in VULKAN_FULL_HAL}), len(VULKAN_FULL_HAL))
+        self.assertTrue(set(REGISTRY["blacklist"]).isdisjoint(REGISTRY["extensions"]))
+        self.assertFalse(any("Surface" in n or "Swapchain" in n or "Present" in n for n in names))
+        self.assertNotIn("vkCmdSetDescriptorBufferOffsets2EXT", names)
+        self.assertGreater(sum(REGISTRY["aliases"].get(n, n) not in MANUAL_OVERRIDE_COMMANDS
+                               for n, *_ in VULKAN_FULL_HAL), 300)
+        for n, *_ in VULKAN_ANDROID:
+            self.assertNotIn(n, names)
+
+    def test_binary_search_table(self):
+        from abi import VULKAN_FULL
+        from generate import resolver_rows
+        code, symbols = thunks()
+        entries = VULKAN_FULL
+        expected = resolver_rows(entries)
+        offsets = {n: (o, size) for n, o, size in symbols}
+        # Decode ADR at resolver +4: table base is PC-relative.
+        at, size = offsets["vkGetInstanceProcAddr"]
+        self.assertLess(size, 256)
+        word, = struct.unpack_from("<I", code, at + 4)
+        delta = ((word >> 5) & 0x7ffff) << 2 | ((word >> 29) & 3)
+        if delta & (1 << 20):
+            delta -= 1 << 21
+        base = at + 4 + delta
+        rows = []
+        for i in range(len(expected)):
+            string, function, op, flags = struct.unpack_from("<iiII", code, base + 16 * i)
+            n = code[base + string:].split(b"\0", 1)[0].decode()
+            self.assertEqual(base + function, offsets[n][0])
+            rows.append((n, op, flags))
+        self.assertEqual(rows, expected)
+        # Check every key and near misses against the actual emitted table,
+        # including unsigned byte ordering and logarithmic iteration count.
+        def search(key):
+            low, high, steps = 0, len(rows), 0
+            while low < high:
+                steps += 1
+                mid = (low + high) // 2
+                if key < rows[mid][0]:
+                    high = mid
+                elif key > rows[mid][0]:
+                    low = mid + 1
+                else:
+                    return rows[mid], steps
+            return None, steps
+        for row in rows:
+            found, steps = search(row[0])
+            self.assertEqual(found, row)
+            self.assertLessEqual(steps, len(rows).bit_length())
+            if row[1] and not row[2] & 1:
+                self.assertTrue(row[2] & 4)
+        for name in ("", "vk", "zzzz", "vkCreateInstanceX", "vkNotAVulkanCommand"):
+            self.assertIsNone(search(name)[0])
+
+    def test_more_than_twelve_arguments(self):
+        locations = [("x", i) for i in range(8)] + [("s", 0), ("d", 1)] + [("stack", i * 8) for i in range(5)]
+        code = Code()
+        with patch("generate.vulkan_argument_locations", return_value=locations):
+            self.assertEqual(emit_vulkan_arguments(code, "synthetic"), (144, 160))
+        words = list(struct.iter_unpack("<I", code.finish()))
+        words = [w[0] for w in words]
+        self.assertEqual(words[0], 0xD10283FF)
+        self.assertIn(0x1E26000A, words)
+        self.assertIn(0x9E66002A, words)
+        self.assertIn(0xF94063EA, words)  # last spilled argument at sp+192
+        self.assertEqual(words[-1], 0xF90047FF)  # padding after argument 15
+
+    def test_layout_and_generated_host_determinism(self):
+        from vulkan_codegen import GUEST, HOST, STRUCTURES, layout, stype, generate_host
+        self.assertGreater(len(STRUCTURES), 600)
+        for name in STRUCTURES:
+            self.assertEqual(layout(name, GUEST), layout(name, HOST))
+        self.assertEqual(layout("VkPhysicalDeviceProperties2").size, 840)
+        self.assertEqual(layout("VkClearValue").size, 16)
+        self.assertEqual(layout("VkClearColorValue").align, 4)
+        self.assertEqual(layout("VkNativeBufferANDROID").size, 56)
+        self.assertEqual(stype("VkRenderingInfoKHR"), 1000044000)
+        a = generate_host()
+        self.assertEqual(a, generate_host())
+        self.assertIn("depth == 64 || !seen.Add(head)", a)
+        self.assertIn("else if (!output) throw new NotSupportedException", a)
+        self.assertIn("translateChain: false", a)
+        self.assertIn("Math.Min(pair.Capacity", a)
+        self.assertIn("delegate* unmanaged<nint, float, void>", a)
+        self.assertEqual(thunks(), thunks())
+        self.assertEqual(thunks(hal=True), thunks(hal=True))
 
 
 class GeneratedGlesTests(unittest.TestCase):

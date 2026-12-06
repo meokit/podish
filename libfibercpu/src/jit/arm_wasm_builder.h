@@ -12,6 +12,12 @@ struct ArmWasmCompileStats {
     // Bits are indexed by guest instruction ordinal.
     uint32_t emitted_mask = 0;
     uint32_t dead_nzcv_mask = 0;
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    // 0 = complete/terminal, 1 = non-retained page, 2 = unsupported
+    // emitter, 3 = missing sentinel. Prefix stop need not be reached.
+    unsigned stop = 0;
+    uint32_t stop_word = 0;
+#endif
 };
 
 std::vector<uint8_t> CompileArmWasmBlock(const aarch64::detail::BasicBlock& block, aarch64::detail::HandlerFunc leave,

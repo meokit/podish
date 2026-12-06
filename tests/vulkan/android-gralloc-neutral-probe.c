@@ -56,6 +56,10 @@ int main(void) {
         struct stat st;
         CHECK(!fstat(handle->data[0], &st) && st.st_size == (off_t)size);
         CHECK(!module->registerBuffer(module, handle));
+        CHECK(module->validateBufferSize &&
+              !module->validateBufferSize(module, handle, width, height, format, GRALLOC_USAGE_SW_READ_OFTEN, stride));
+        CHECK(module->validateBufferSize(module, handle, width, height, format, GRALLOC_USAGE_SW_WRITE_OFTEN, stride) <
+              0);
         void* p = NULL;
         CHECK(module->lock(module, handle, GRALLOC_USAGE_SW_WRITE_OFTEN, 0, 0, width, height, &p) < 0);
         CHECK(!module->lock(module, handle, GRALLOC_USAGE_SW_READ_OFTEN, 0, 0, width, height, &p) && p);

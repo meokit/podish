@@ -28,6 +28,40 @@ python3 "$podish/android/apply-patches.py" "$build_root/source" "$build_root/red
 
 The patch tool verifies the pinned manifest and ReDroid commits, then checks the entire series in temporary Git indexes before changing source files. To apply the series a second time, start from a clean checkout at the pinned revisions.
 
+## Smaller framework-only diagnostic build
+
+For a controlled experiment against a prepared stock-derived ARM64 Browser
+image, the existing `0003-skip-unavailable-lmkd-on-podish.patch` must actually
+be compiled into Android framework code. Run on the **same pinned external
+Android source tree** after the sync and patch instructions above, on a
+Linux x86-64 Android build host:
+
+```bash
+bash "$podish/android/build-framework-lmkd-overlay.sh" \
+    "$build_root/source" "$build_root/redroid-patches" "$build_root/lmkd-framework"
+# On the Browser test host, after copying framework-overlay.tar from the builder:
+python3 "$podish/android/append-framework-overlay.py" \
+    /path/to/prepared/lean.json /path/to/framework-overlay.tar /new/framework-image
+```
+
+This runs Soong for the `services` module only with dexpreopt disabled in
+a separate output directory; it rejects a dex-stripped JAR. The new
+OCI/tarfs layer contains the real source-built services.jar and whiteouts
+for the stock `services.art`, ODEX, VDEX and old profile files. The stock
+image and its layers remain unchanged. Use a **fresh guest** (no old
+data/dalvik cache), serve the new store's `image.json` with its linked
+base blobs and indexes, and retain the build hash and boot log. The
+source checkout has the entire pinned patch series, including other
+framework patches, so this is a framework comparison, not an isolated
+LMKD-only benchmark. Matching the stock image's boot classpath and
+system-server dependencies still requires actual boot validation;
+fall back to the full source-image build below if the artifacts are
+incompatible. The build and guest overlay have not yet been validated
+end to end; on the current macOS ARM64 host no suitable AOSP build tree
+or source-built framework was available. The packaging test is
+`python3 tests/android/test_framework_overlay.py` and does not build or
+run Android.
+
 ## Build and extract
 
 ```bash
@@ -123,7 +157,9 @@ dotnet "$cli" run --rm --android-binder --network private \
 
 The explicit direct profile fails if required devices or HALs are absent.
 The actual generated HAL uses `/dev/podish-vulkan-direct`; gralloc and
-HWC allocate/transfer independent PGR1 through `/dev/podish-gpu`. The
+HWC allocate/transfer independent PGR1 through `/dev/podish-gpu`. The allocator and HWC use the same
+[backend-neutral PGR1 layout](../docs/pgr1-linear-layout.md) for native GL
+and Vulkan, without a guest Vulkan layout device. The
 shared backing contract enforces actual GPU consumer retirement before
 the next producer write. The direct HWC path has no CPU pixel fallback.
 The default software boot and explicit WebGPU profile do not use this path.

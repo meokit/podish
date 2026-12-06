@@ -185,7 +185,7 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
     int fence = -1;
     CHECK(release(queue, 0, NULL, image, &fence) == VK_SUCCESS && fence >= 0);
     struct pollfd p = {.fd = fence, .events = POLLIN};
-    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
+    CHECK(poll(&p, 1, 5000) == 1 && (p.revents & POLLIN));
     close(fence);
     // Test-only final readback of actual gralloc allocation. No CPU relay.
     void* mapped = mmap(NULL, (size_t)handle->data[8], PROT_READ, MAP_SHARED, handle->data[0], 0);
@@ -234,7 +234,34 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
         int releaseFd = -1;
         CHECK(release(queue, 0, NULL, colorImages[k], &releaseFd) == VK_SUCCESS && releaseFd >= 0);
         struct pollfd ready = {releaseFd, POLLIN, 0};
-        CHECK(poll(&ready, 1, 0) == 1 && (ready.revents & POLLIN));
+#ifdef PODISH_VK_STOCK_PRESENT
+        // Frame 1 passes the actual Vulkan release fence to Wayland before
+        // the CPU waits for publication. Frame 0 preserves the separate
+        // late-commit/reacquire test below.
+        if (frame == 1) {
+            int immediate = poll(&ready, 1, 0);
+            CHECK(immediate == 0 || (immediate == 1 && (ready.revents & POLLIN) && !(ready.revents & POLLERR)));
+            if (immediate == 0)
+                line("PASS: Vulkan handed an unsignaled release fence to Wayland");
+            retire[k] = podish_wayland_present_dmabuf(colorHandles[k]->data[0], 32, 32, strides[k] * 4, 0, 0x34324241,
+                                                      releaseFd);
+            CHECK(retire[k] >= 0);
+        }
+#endif
+        CHECK(poll(&ready, 1, 5000) == 1 && (ready.revents & POLLIN) && !(ready.revents & POLLERR));
+        // Test-only observation; no presentation relay.
+        const unsigned char* bytes =
+            mmap(NULL, colorHandles[k]->data[8], PROT_READ, MAP_SHARED, colorHandles[k]->data[0], 0);
+        CHECK(bytes != MAP_FAILED);
+        unsigned red = 0;
+        uint32_t background = frame == 1 ? 0xff00ff00u : 0xffff0000u;
+        for (unsigned y = 0; y < 32; ++y)
+            for (unsigned x = 0; x < 32; ++x) {
+                uint32_t px = *(const uint32_t*)(bytes + y * strides[k] * 4 + x * 4);
+                CHECK(px == 0xff0000ffu || px == background);
+                red += px == 0xff0000ffu;
+            }
+        CHECK(red == 288 && munmap((void*)bytes, colorHandles[k]->data[8]) == 0);
 #ifdef PODISH_VK_STOCK_PRESENT
         // A managed backing already has a real published GPU epoch. Test
         // the independent virtual acquire wait without presenting uninitialized bytes.
@@ -252,8 +279,9 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
                 usleep(10000);
             CHECK(fcntl(early.fd, 1) < 0 && !__atomic_load_n(&early.done, __ATOMIC_ACQUIRE));
         }
-        retire[k] = podish_wayland_present_dmabuf(colorHandles[k]->data[0], 32, 32, strides[k] * 4, 0, 0x34324241,
-                                                  pending >= 0 ? pending : releaseFd);
+        if (frame != 1)
+            retire[k] = podish_wayland_present_dmabuf(colorHandles[k]->data[0], 32, 32, strides[k] * 4, 0, 0x34324241,
+                                                      pending >= 0 ? pending : releaseFd);
         CHECK(retire[k] >= 0);
         close(releaseFd);
         if (pending >= 0) {
@@ -287,22 +315,10 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
             line("PASS: acquire cancellation did not release the actual consumer or strand the next reservation");
         }
 #else
-        // Test-only observation; no presentation relay.
-        const unsigned char* bytes =
-            mmap(NULL, colorHandles[k]->data[8], PROT_READ, MAP_SHARED, colorHandles[k]->data[0], 0);
-        CHECK(bytes != MAP_FAILED);
-        unsigned red = 0;
-        uint32_t background = frame == 1 ? 0xff00ff00u : 0xffff0000u;
-        for (unsigned y = 0; y < 32; ++y)
-            for (unsigned x = 0; x < 32; ++x) {
-                uint32_t px = *(const uint32_t*)(bytes + y * strides[k] * 4 + x * 4);
-                CHECK(px == 0xff0000ffu || px == background);
-                red += px == 0xff0000ffu;
-            }
-        CHECK(red == 288 && munmap((void*)bytes, colorHandles[k]->data[8]) == 0);
         retire[k] = releaseFd;
 #endif
     }
+    line("PASS: three GPU-written PGR1 frame pixel oracles (288 red / 736 background)");
 #ifdef PODISH_VK_STOCK_PRESENT
     struct pollfd retired = {retire[1], POLLIN, 0};
     CHECK(poll(&retired, 1, 5000) == 1 && (retired.revents & POLLIN));

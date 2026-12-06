@@ -1090,3 +1090,58 @@ stock Bionic runtime fixture from Slice 8. Diagnostic logs:
 `/tmp/host-gl-sf-{angle,zink}-async-final-dir`,
 `/tmp/host-gl-async-browser-{final,window}-run.log`, and
 `/tmp/host-gl-async-browser-{final,window}.png`.
+
+## Slice 10: integrate the upstream lightweight Vulkan passthrough
+
+Merged upstream `feature/android13-emulator` at `8086fc8c` into the Host
+GL branch. The new generated Vulkan passthrough remains the implementation;
+the superseded `DirectVulkanDevice.AsyncAcquire.cs` and
+`DirectVulkanDevice.NativeBuffers.cs` are not restored. Its
+`DirectVulkanNativeBuffers.cs` uses the same
+`GpuSubmissionCompletion` contract as Host GL: advertise the actual
+submitted release-copy fence and exact pending publication ticket;
+publish before signaling success; reject failed imported fences.
+A native wait failure with no established retirement retains the private
+native fence and active backing epoch until device-idle/device-lost
+cleanup. Explicit image destruction cannot release that backing while
+retirement is uncertain. Both the guest dependency wait and actual
+consumer retirement wait remain separately bounded, without holding
+the owner/queue gate. Driver identification reuses the Host GL
+KosmicKrisp helper, preserving upstream optional VVL loader selection.
+
+The upstream scheduler-wide Browser async syscall completion context
+(`e6bf4b8d`) replaces the narrower Slice 9 observer implementation,
+including safe consumption after task retirement. The common Python
+generator keeps the new Vulkan LP64 schemas and the existing GLES
+fence negotiation/embedded ELF without compiler dependencies.
+
+Integration verification (Apple M5 Max):
+
+- Native AArch64 and dual SMP CLI builds; full 1.5m native Core suite
+  2519 passed, 1 skipped; Wayland 49 passed; Python generator 15
+  passed; generated C# dispatch/layout smoke; host and guest ABI
+  audits each 658 aggregates / 3673 member offsets, zero differences.
+- Actual native ANGLE and Zink stock SurfaceFlinger/HWC and screenshot
+  tests, native asynchronous FBO fences and exact pixels, i386
+  Wayland epoch wait/cancel/resize and stock Weston (1160 / 1174 GPU
+  transfers) all passed.
+- Actual published Wasm/Chrome generated GLES3 queue/window/canvas
+  fence and merge/poll fixture, dynamic split Bionic EGL four-frame
+  window fixture, and both correct pixel screenshots passed with
+  upstream scheduler-wide completion.
+- Full Vulkan passthrough acceptance: standard and API ceiling
+  workloads, 8300 dispatch wrappers, native SMP recording peak 4,
+  VVL zero errors, abnormal native retirement and intentionally
+  blocked native dependency quarantine. Real stock Vulkan PGR1
+  three-frame/sync2 presentation passed both with and without VVL
+  (zero VVL errors); the test now hands an observed unsignaled
+  Vulkan release fence directly to Wayland before waiting, in
+  addition to the earlier delayed-commit and cancellation oracles.
+  The four-vCPU PGR1 variant with VVL and bounded-acquire timeout
+  also passed all three frames and zero VVL errors.
+
+Logs: `/tmp/host-gl-merge-vk-acceptance/`,
+`/tmp/host-gl-merge-vulkan-pgr1{,-vvl}.log`,
+`/tmp/host-gl-merge-core-full.log`,
+`/tmp/host-gl-sf-{angle,zink}-merge-dir`,
+`/tmp/host-gl-merge-browser{,-window}-run.log`.

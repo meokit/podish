@@ -84,13 +84,15 @@ static int sync2_probe(void* loader, VkDevice device, VkQueue queue, VkCommandPo
                                             .buffer = buffers[0],
                                             .size = VK_WHOLE_SIZE};
     VkDependencyInfo bufferDep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                  .dependencyFlags = VK_DEPENDENCY_DEVICE_GROUP_BIT,
                                   .bufferMemoryBarrierCount = 1,
                                   .pBufferMemoryBarriers = &bufferBarrier};
     vkCmdPipelineBarrier2KHR(cmd, &bufferDep);
     vkCmdResetQueryPool(cmd, query, 0, 1);
     vkCmdWriteTimestamp2KHR(cmd, VK_PIPELINE_STAGE_2_COPY_BIT, query, 0);
     CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
-    VkCommandBufferSubmitInfo command = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd};
+    VkCommandBufferSubmitInfo command = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd, .deviceMask = 1};
     VkSemaphoreSubmitInfo signal = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                                     .semaphore = semaphore,
                                     .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};

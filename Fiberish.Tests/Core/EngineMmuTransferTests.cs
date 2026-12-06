@@ -47,6 +47,22 @@ public class EngineMmuTransferTests : IDisposable
 #endif
 
     [Fact]
+    public void SynchronousIoPreflightChecksAllPagesWithoutChangingBytes()
+    {
+        var runtime = new TestRuntimeFactory();
+        using var engine = runtime.CreateEngine();
+        const uint start = 0x00400000;
+        var first = AllocateTestPage(engine, start, (byte)(Protection.Read | Protection.Write));
+        var second = AllocateTestPage(engine, start + LinuxConstants.PageSize, (byte)Protection.Read);
+        Marshal.WriteByte(first, LinuxConstants.PageSize - 1, 0x5A);
+        Marshal.WriteByte(second, 0, 0xC3);
+        Assert.True(engine.PrepareUserIoRange(start + LinuxConstants.PageSize - 1, 2, write: false));
+        Assert.False(engine.PrepareUserIoRange(start + LinuxConstants.PageSize - 1, 2, write: true));
+        Assert.Equal((byte)0x5A, Marshal.ReadByte(first, LinuxConstants.PageSize - 1));
+        Assert.Equal((byte)0xC3, Marshal.ReadByte(second, 0));
+    }
+
+    [Fact]
     public void DetachThenAttach_RestoresMappings_AndConsumesHandle()
     {
         var runtime = new TestRuntimeFactory();

@@ -102,6 +102,7 @@ void X86_SetVirtualCpuTopology(EmuState* state, unsigned index, unsigned count);
 
 // A64 shares the engine lifetime, status, memory and callback interfaces above.
 void AArch64_Reset(EmuState* state);
+int AArch64_DumpHotProfile(EmuState* state, char* buffer, size_t capacity);
 uint32_t AArch64_ReadSyscall(EmuState* state, uint64_t* arguments);
 uint64_t AArch64_RegRead(EmuState* state, int index);
 void AArch64_RegWrite(EmuState* state, int index, uint64_t value);

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "aarch64/aarch64.h"
+#if FIBERCPU_AARCH64_HOT_PROFILE
+#include <string>
+#endif
 
 namespace fiberish::aarch64::detail {
 extern "C" FIBERCPU_AARCH64_HANDLER_ABI int64_t FiberArmJitLeave(A64_HANDLER_PARAMS);
@@ -21,5 +24,8 @@ void PublishArmDirectBlocks(EmuState& state);
 #endif
 #if FIBERCPU_AARCH64_WASM_JIT
 void ArmWasmJitOnBlockInvalidate(aarch64::detail::BasicBlock& block);
+#if FIBERCPU_AARCH64_HOT_PROFILE
+std::string ArmWasmGlobalProfile();
+#endif
 #endif
 }  // namespace fiberish

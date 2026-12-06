@@ -154,6 +154,9 @@
             <CMakeSuperOpcodes Condition="'$(EnableSuperOpcodes)' == 'false'">OFF</CMakeSuperOpcodes>
             <CMakeSuperOpcodes Condition="'$(CMakeSuperOpcodes)' == ''">ON</CMakeSuperOpcodes>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_ENABLE_HANDLER_PROFILE=$(CMakeHandlerProfile)</CMakeArgs>
+            <CMakeHotProfile Condition="'$(PodishAArch64HotProfile)' == 'true'">ON</CMakeHotProfile>
+            <CMakeHotProfile Condition="'$(CMakeHotProfile)' == ''">OFF</CMakeHotProfile>
+            <CMakeArgs>$(CMakeArgs) -DFIBERCPU_AARCH64_HOT_PROFILE=$(CMakeHotProfile)</CMakeArgs>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_ENABLE_BLOCK_PROFILE=$(CMakeBlockProfile)</CMakeArgs>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_ENABLE_SUPEROPCODES=$(CMakeSuperOpcodes)</CMakeArgs>
             <CMakeSequenceProfile Condition="'$(EnableSequenceProfile)' == 'true'">ON</CMakeSequenceProfile>

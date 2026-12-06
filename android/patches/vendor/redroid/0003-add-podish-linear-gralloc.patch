@@ -15,10 +15,10 @@ index 0000000..9260ad3
 +}
 diff --git a/gralloc-podish/gralloc.c b/gralloc-podish/gralloc.c
 new file mode 100644
-index 0000000..ef5c22b
+index 0000000..34c6584
 --- /dev/null
 +++ b/gralloc-podish/gralloc.c
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,323 @@
 +/* SPDX-License-Identifier: Apache-2.0 */
 +#include <errno.h>
 +#include <fcntl.h>
@@ -193,7 +193,7 @@ index 0000000..ef5c22b
 +                       int left, int top, int width, int height, void **address)
 +{
 +    (void)module;
-+    if (!address || (usage & GRALLOC_USAGE_SW_WRITE_MASK) ||
++    if (!address || (usage & (GRALLOC_USAGE_PROTECTED | GRALLOC_USAGE_SW_WRITE_MASK)) ||
 +        ((usage & GRALLOC_USAGE_SW_READ_MASK) != GRALLOC_USAGE_SW_READ_RARELY &&
 +         (usage & GRALLOC_USAGE_SW_READ_MASK) != GRALLOC_USAGE_SW_READ_OFTEN))
 +        return -EINVAL;
@@ -285,7 +285,9 @@ index 0000000..ef5c22b
 +                                int usage, uint32_t stride)
 +{
 +    (void)module;
-+    (void)usage;
++    if ((usage & (GRALLOC_USAGE_PROTECTED | GRALLOC_USAGE_SW_WRITE_MASK)) ||
++        (usage & GRALLOC_USAGE_SW_READ_MASK) == 1)
++        return -EINVAL;
 +    int result = validate_handle(handle);
 +    if (result)
 +        return result;

@@ -1,0 +1,4 @@
+T+34s First frame received: Observed a 540 × 320 Wayland frame. Android boot completion and input are not verified.
+T+80.469 CONSOLE warning [17:33:16.468] [WARN] Fiberish.Core.KernelScheduler: [boot profile service] pid=82 tid=82 name=binder:82_2 status=Waiting/WaitingAsyncSyscall syscall=54 pc=MMAP2+0xa23d8 binder=reply target=74:HwBinder:74_1 code=23 handle=3 tx=1589 age_ms=9 stage=delivered receiver=74:Ready/RunningGuest/54 nested=- incoming=0 threads=3 loopers=2
+RESULT first_frame_seconds=34 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.

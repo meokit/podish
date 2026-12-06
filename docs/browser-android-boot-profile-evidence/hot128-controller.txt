@@ -1,0 +1,1 @@
+Controller ended the hot-threshold 128 screening after the 320-second sample, after persistent first-frame and Zygote/SystemServer stage regression; SystemServer repeatedly Ready, no reading-configuration milestone.

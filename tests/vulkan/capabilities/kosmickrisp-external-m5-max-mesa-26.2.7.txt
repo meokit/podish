@@ -1,0 +1,10 @@
+# Native KosmicKrisp external capabilities, Apple M5 Max, Mesa 26.2.7; actual 1.3 instance / 1.4 physical API
+external.buffer.1.features=0
+external.buffer.1.exportFrom=0
+external.buffer.1.compatible=1
+external.buffer.256.features=4
+external.buffer.256.exportFrom=0
+external.buffer.256.compatible=384
+external.fence.syncfd.features=3
+external.semaphore.opaquefd.features=0
+external.image.opaquefd.result=-11

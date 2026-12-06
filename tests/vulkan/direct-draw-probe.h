@@ -630,9 +630,9 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         vkCmdEndRenderPass(command);
         CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
         if (indexType == VK_INDEX_TYPE_UINT16)
-            ((uint16_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[firstIndex] = 3;
+            ((uint16_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[firstIndex] = UINT16_MAX;
         else
-            ((uint32_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[firstIndex] = 3;
+            ((uint32_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[firstIndex] = UINT16_MAX;
         VkSubmitInfo bad = {
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command};
         CHECK(vkQueueSubmit(queue, 1, &bad, 0) != VK_SUCCESS); // actual mapped index too high at submit

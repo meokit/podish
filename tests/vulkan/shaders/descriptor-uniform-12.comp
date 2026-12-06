@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x=1,local_size_y=1,local_size_z=1) in;
+layout(set=0,binding=3) uniform A { vec4 value; } a[4];
+layout(set=1,binding=3) uniform B { vec4 value; } b[4];
+layout(set=2,binding=3) uniform C { vec4 value; } c[4];
+layout(set=3,binding=7,std430) buffer OutputData { vec4 value; } outputData;
+void main() {
+    outputData.value =
+        a[0].value + a[1].value*2.0 + a[2].value*3.0 + a[3].value*4.0 +
+        b[0].value*5.0 + b[1].value*6.0 + b[2].value*7.0 + b[3].value*8.0 +
+        c[0].value*9.0 + c[1].value*10.0 + c[2].value*11.0 + c[3].value*12.0;
+}

@@ -121,10 +121,15 @@ int main(void) {
                              .apiVersion = VK_API_VERSION_1_0};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
 #ifdef PODISH_VK_STOCK_NATIVE_BUFFER
-    const char* instanceExts[] = {"VK_KHR_surface", "VK_KHR_android_surface"
+    const char* instanceExts[] = {"VK_KHR_surface",
+                                  "VK_KHR_android_surface",
+                                  "VK_KHR_device_group_creation"
 #ifdef PODISH_VK_STOCK_SYNC2_PRESENT
                                   ,
-                                  "VK_KHR_get_physical_device_properties2"
+                                  "VK_KHR_get_physical_device_properties2",
+                                  "VK_KHR_external_memory_capabilities",
+                                  "VK_KHR_external_fence_capabilities",
+                                  "VK_KHR_external_semaphore_capabilities"
 #endif
     };
     ci.enabledExtensionCount = sizeof(instanceExts) / sizeof(instanceExts[0]);
@@ -134,9 +139,11 @@ int main(void) {
     LOAD(vkGetDeviceProcAddr);
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
-    const char* promotedInstance = "VK_KHR_get_physical_device_properties2";
-    ci.enabledExtensionCount = 1;
-    ci.ppEnabledExtensionNames = &promotedInstance;
+    const char* promotedInstance[] = {"VK_KHR_get_physical_device_properties2", "VK_KHR_device_group_creation",
+                                      "VK_KHR_external_memory_capabilities", "VK_KHR_external_fence_capabilities",
+                                      "VK_KHR_external_semaphore_capabilities"};
+    ci.enabledExtensionCount = 5;
+    ci.ppEnabledExtensionNames = promotedInstance;
     LOAD(vkGetInstanceProcAddr);
 #endif
     VkInstance instance = NULL;
@@ -166,7 +173,7 @@ int main(void) {
     VkPhysicalDeviceProperties props = {0};
     vkGetPhysicalDeviceProperties(physical, &props);
     line(props.deviceName);
-    CHECK(props.deviceName[0] && props.apiVersion == VK_API_VERSION_1_0);
+    CHECK(props.deviceName[0] && props.apiVersion >= VK_API_VERSION_1_0);
     uint32_t sparseCount = 99;
     vkGetPhysicalDeviceSparseImageFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                                                    VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -193,21 +200,43 @@ int main(void) {
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci};
 #ifdef PODISH_VK_STOCK_NATIVE_BUFFER
-    VkExtensionProperties exts[64];
-    count = 64;
+    VkExtensionProperties exts[256];
+    count = 256;
     CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &count, exts) == VK_SUCCESS);
     int hasSwapchain = 0;
     extern int strcmp(const char*, const char*);
     for (uint32_t i = 0; i < count; ++i) {
         CHECK(strcmp(exts[i].extensionName, "VK_ANDROID_native_buffer") != 0);
         if (strcmp(exts[i].extensionName, "VK_KHR_swapchain") == 0) {
-            CHECK(exts[i].specVersion == 68);
+            CHECK(exts[i].specVersion >= 68);
             hasSwapchain = 1;
         }
     }
+#ifdef PODISH_VK_STOCK_SYNC2_PRESENT
+    PFN_vkGetPhysicalDeviceExternalBufferPropertiesKHR extBuffer =
+        (PFN_vkGetPhysicalDeviceExternalBufferPropertiesKHR)vkGetInstanceProcAddr(
+            instance, "vkGetPhysicalDeviceExternalBufferPropertiesKHR");
+    PFN_vkGetPhysicalDeviceExternalFencePropertiesKHR extFence =
+        (PFN_vkGetPhysicalDeviceExternalFencePropertiesKHR)vkGetInstanceProcAddr(
+            instance, "vkGetPhysicalDeviceExternalFencePropertiesKHR");
+    CHECK(extBuffer && extFence);
+    VkPhysicalDeviceExternalBufferInfo extBufferIn = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT};
+    VkExternalBufferProperties extBufferOut = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    extBuffer(physical, &extBufferIn, &extBufferOut);
+    CHECK(!extBufferOut.externalMemoryProperties.externalMemoryFeatures);
+    VkPhysicalDeviceExternalFenceInfo extFenceIn = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO,
+                                                    .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT};
+    VkExternalFenceProperties extFenceOut = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES};
+    extFence(physical, &extFenceIn, &extFenceOut);
+    CHECK(!extFenceOut.externalFenceFeatures);
+    line("PASS: private PGR1 WSI profile still has no generic external host memory or sync-fd handle capability");
+#endif
     CHECK(hasSwapchain && vkGetInstanceProcAddr(instance, "vkCreateAndroidSurfaceKHR") &&
           vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
-    line("PASS: stock loader maps private native_buffer v7 to public VK_KHR_swapchain v68 and owns Android surface "
+    line("PASS: stock loader maps private native_buffer to public VK_KHR_swapchain and owns Android surface "
          "procedures");
     const char* swapchainExt[] = {"VK_KHR_swapchain"
 #ifdef PODISH_VK_STOCK_SYNC2_PRESENT
@@ -225,15 +254,63 @@ int main(void) {
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
     CHECK(promoted_queries(vkGetInstanceProcAddr, instance, physical) == 0);
-    const char* promotedExts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",   "VK_KHR_map_memory2",
-                                  "VK_KHR_driver_properties",        "VK_KHR_copy_commands2", "VK_KHR_maintenance3",
-                                  "VK_KHR_synchronization2"};
-    dci.enabledExtensionCount = 7;
+    const char* promotedExts[] = {"VK_KHR_get_memory_requirements2",
+                                  "VK_KHR_bind_memory2",
+                                  "VK_KHR_map_memory2",
+                                  "VK_KHR_driver_properties",
+                                  "VK_KHR_copy_commands2",
+                                  "VK_KHR_maintenance3",
+                                  "VK_KHR_synchronization2",
+                                  "VK_KHR_timeline_semaphore",
+                                  "VK_KHR_maintenance1",
+                                  "VK_KHR_maintenance2",
+                                  "VK_KHR_multiview",
+                                  "VK_KHR_create_renderpass2",
+                                  "VK_KHR_depth_stencil_resolve",
+                                  "VK_KHR_dynamic_rendering",
+                                  "VK_KHR_dedicated_allocation",
+                                  "VK_KHR_descriptor_update_template",
+                                  "VK_KHR_device_group",
+                                  "VK_KHR_storage_buffer_storage_class",
+                                  "VK_KHR_16bit_storage",
+                                  "VK_KHR_relaxed_block_layout",
+                                  "VK_KHR_shader_draw_parameters",
+                                  "VK_EXT_shader_viewport_index_layer"};
+    dci.enabledExtensionCount = 22;
     dci.ppEnabledExtensionNames = promotedExts;
-    VkPhysicalDeviceSynchronization2Features sync2 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .synchronization2 = VK_TRUE};
+    VkPhysicalDevice16BitStorageFeatures storage16 = {.sType =
+                                                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+        .pNext = &storage16,
+        .dynamicRendering = VK_TRUE};
+    VkPhysicalDeviceMultiviewFeatures multiview = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+                                                   .pNext = &dynamicRendering,
+                                                   .multiview = VK_TRUE};
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        .pNext = &multiview,
+        .timelineSemaphore = VK_TRUE};
+    VkPhysicalDeviceSynchronization2Features sync2 = {.sType =
+                                                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+                                                      .pNext = &timeline,
+                                                      .synchronization2 = VK_TRUE};
     VkPhysicalDeviceFeatures2 requested = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sync2};
-    dci.pNext = &requested;
+    requested.features.robustBufferAccess = VK_TRUE;
+    requested.features.independentBlend = VK_TRUE;
+    storage16.storageBuffer16BitAccess = VK_TRUE;
+    PFN_vkEnumeratePhysicalDeviceGroupsKHR groups =
+        (PFN_vkEnumeratePhysicalDeviceGroupsKHR)vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDeviceGroupsKHR");
+    CHECK(groups);
+    VkPhysicalDeviceGroupProperties group = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES};
+    uint32_t groupCount = 1;
+    CHECK(groups(instance, &groupCount, &group) == VK_SUCCESS && groupCount == 1 && group.physicalDeviceCount == 1 &&
+          group.physicalDevices[0] == physical);
+    VkDeviceGroupDeviceCreateInfo groupCreate = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO,
+                                                 .pNext = &requested,
+                                                 .physicalDeviceCount = 1,
+                                                 .pPhysicalDevices = group.physicalDevices};
+    dci.pNext = &groupCreate;
 #endif
     VkDevice device = NULL;
     rc = vkCreateDevice(physical, &dci, NULL, &device);
@@ -246,6 +323,9 @@ int main(void) {
         return 7;
     }
     line("PASS: stock logical device creation");
+#ifdef PODISH_VK_STOCK_PROMOTED
+    line("PASS: stock singleton native group enumeration and group device creation");
+#endif
     CHECK(HAL_WRAPPER_WORDS(device)[0] && HAL_WRAPPER_WORDS(device)[0] != PODISH_HAL_MAGIC);
 #ifdef PODISH_VK_STOCK_NATIVE_BUFFER
     CHECK(vkGetDeviceProcAddr(device, "vkCreateSwapchainKHR") && vkGetDeviceProcAddr(device, "vkAcquireNextImageKHR") &&

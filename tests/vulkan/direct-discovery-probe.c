@@ -224,11 +224,17 @@ int main(void) {
     CHECK(version(&api) == VK_SUCCESS && api == VK_API_VERSION_1_0);
     LOAD(vkEnumerateInstanceExtensionProperties, extensions, NULL);
     uint32_t count = 100;
-    CHECK(extensions(NULL, &count, NULL) == VK_SUCCESS && count == 1);
-    VkExtensionProperties ep = {0};
-    CHECK(extensions(NULL, &count, &ep) == VK_SUCCESS && count == 1 && ep.specVersion == 2);
+    CHECK(extensions(NULL, &count, NULL) == VK_SUCCESS && count == 5);
+    VkExtensionProperties ep[5] = {0};
+    CHECK(extensions(NULL, &count, ep) == VK_SUCCESS && count == 5);
+    unsigned version2 = 0;
+    for (unsigned i = 0; i < count; i++) {
+        CHECK(ep[i].specVersion == 1 || ep[i].specVersion == 2);
+        version2 += ep[i].specVersion == 2;
+    }
+    CHECK(version2 == 1);
     count = 0;
-    CHECK(extensions(NULL, &count, &ep) == VK_INCOMPLETE && count == 0);
+    CHECK(extensions(NULL, &count, ep) == VK_INCOMPLETE && count == 0);
     LOAD(vkCreateInstance, create, NULL);
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_0};
     VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
@@ -239,6 +245,10 @@ int main(void) {
     CHECK(create(&info, NULL, &instance) != VK_SUCCESS && instance == NULL);
     info.pNext = NULL;
     CHECK(create(&info, NULL, &instance) == VK_SUCCESS && instance);
+    CHECK(!get(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
+    CHECK(!get(instance, "vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
+    CHECK(!get(instance, "vkGetPhysicalDeviceExternalFencePropertiesKHR"));
+    CHECK(!get(instance, "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR"));
 #ifdef PODISH_VK_HAL_WRAPPERS
     CHECK(HAL_WRAPPER_WORDS(instance)[0] == PODISH_HAL_MAGIC);
     // Emulate the loader's writable dispatch word and deliberately change
@@ -327,6 +337,7 @@ int main(void) {
     CHECK(!get(instance, "vkGetPhysicalDeviceFeatures2KHR") && !getDevice(device, "vkMapMemory2KHR"));
     CHECK(!get(instance, "vkCmdCopyImage2KHR") && !get(instance, "vkGetDescriptorSetLayoutSupportKHR"));
     CHECK(!get(instance, "vkQueueSubmit2KHR") && !getDevice(device, "vkQueueSubmit2KHR"));
+    CHECK(!get(instance, "vkWaitSemaphoresKHR") && !getDevice(device, "vkWaitSemaphoresKHR"));
     CHECK(!getDevice(device, "vkCmdCopyBuffer2KHR") && !getDevice(device, "vkGetDescriptorSetLayoutSupportKHR"));
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                               .size = 4096,

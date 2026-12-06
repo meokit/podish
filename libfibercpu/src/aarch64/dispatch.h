@@ -6,6 +6,9 @@
 #include "aarch64/indirect_branch_cache.h"
 #include "mem/tlb.h"
 #include "musttail.h"
+#if FIBERCPU_AARCH64_HOT_PROFILE
+#include "aarch64/hot_profile.h"
+#endif
 
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
 #include <cstring>
@@ -172,6 +175,9 @@ A64_FORCE_INLINE HandlerFunc TryChainBlock(State& state, const BasicBlock*& targ
     }
 #endif
     state.last_block = target;
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    ProfileEntry(state, *target, state.active_run->memory.hot_profile);
+#endif
     instr_limit -= header.inst_count();
 #if FIBERCPU_AARCH64_JIT
     CountJitBlockEntry(state, *target, header.chain);

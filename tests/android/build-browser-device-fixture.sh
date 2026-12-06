@@ -6,7 +6,7 @@ cli="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 mkdir -p "$2"
 out="$(cd "$2" && pwd)"
 mkdir -p "$out/include/android" "$out/root"
-mode="${3:-nonblocking}"
+mode="${3:-blocking}"
 case "$mode" in nonblocking|blocking|exit) ;; *) echo "mode must be nonblocking, blocking or exit" >&2; exit 2;; esac
 # Android HWC code logs to liblog; this Linux-musl synthetic init logs to stderr.
 cat > "$out/include/android/log.h" <<'HEADER'
@@ -27,10 +27,10 @@ static inline int __android_log_print(int prio, const char* tag, const char* for
     return n;
 }
 HEADER
-# On the current browser baseline a blocking Wayland read/poll can remain
-# suspended after wl_display.sync even though the server sent all replies.
-# A nonblocking synthetic client verifies real pixel delivery independently
-# of that guest wait bug. The production HWC is never rewritten.
+# Default regression uses the production HWC unchanged (normal blocking I/O).
+# The explicit nonblocking mode is only a historical diagnostic for the
+# pre-fix browser baseline, which stalled after wl_display.sync.
+# It is never used as the fixed-path acceptance gate or in production.
 wayland="$repo/android/hwc/wayland.c"
 flags=()
 if [[ "$mode" == "nonblocking" ]]; then

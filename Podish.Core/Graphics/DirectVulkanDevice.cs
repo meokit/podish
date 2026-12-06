@@ -1,846 +1,492 @@
 #if PODISH_NATIVE_VULKAN
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using System.Text;
 using Fiberish.Core;
+using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
-using ApplicationInfo = Podish.Core.Graphics.KosmicKrispHost.ApplicationInfo;
-using InstanceInfo = Podish.Core.Graphics.KosmicKrispHost.InstanceInfo;
+using G = Podish.Core.Graphics.PassthroughVulkanGenerated;
 
 namespace Podish.Core.Graphics;
 
-/// <summary>Restricted Direct Vulkan token and Android HAL bridge; not a conformant full ICD.</summary>
+/// <summary>Process-local Vulkan ABI bridge. Vulkan semantics remain the ICD's responsibility.</summary>
 internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 {
     internal const string LibraryEnvironment = KosmicKrispHost.GuestLibraryEnvironment;
-    internal const string Name = DirectVulkanAbi.Device;
-    internal const string GuestPath = "/run/podish-vulkan-direct";
-    private const int Success = 0, Incomplete = 5, InitializationFailed = -3,
-        LayerNotPresent = -6, ExtensionNotPresent = -7, FeatureNotPresent = -8, IncompatibleDriver = -9;
-    private const uint Version10 = 1u << 22, Version12 = Version10 | (2u << 12), Version13 = Version10 | (3u << 12);
-    private const int MaxPhysicalDevices = 64, MaxQueueFamilies = 256, MaxInstances = 32, MaxDevices = 8, MaxBuffers = 64;
+    internal const string Name = "podish-vulkan-direct", GuestPath = "/run/podish-vulkan-direct";
+    internal const string HalEnvironment = "PODISH_DIRECT_VULKAN_HAL";
+    private const uint V10 = 1u << 22, V14 = V10 | (4u << 12);
+    private const int Success = 0, Incomplete = 5, Timeout = 2, InitializationFailed = -3, FeatureNotPresent = -8;
+    private const uint HalOpen = 0x100, HalClose = 0x101, ResolverCheck = 0x102;
+    private const int WrapperFdOffset = 16, HalDeviceFdOffset = 144;
 
-    private readonly nint _library;
-    private readonly DirectVulkanShaderValidator? _shaderValidator;
-    private readonly delegate* unmanaged<nint, byte*, nint> _getProc;
-    private readonly delegate* unmanaged<void*, void*, nint*, int> _create;
-    // The synchronous syscall owner normally serializes device calls, but
-    // VFS release/teardown and SMP callers must share the same lifetime gate.
-    // No native function may run after the library is unloaded.
-    private readonly Lock _gate = new();
-    private uint _hostInstanceVersion, _hostMinimumPhysicalVersion, _nativeSessionApi;
+    private readonly object _lifecycleGate = new();
     private readonly HashSet<Session> _sessions = [];
-    private uint _nextToken = 1;
-    private int _liveInstances;
-    private bool _disposed, _retainLibrary;
+    private readonly DirectVulkanHandleTable<Handle> _handles = new();
+    private readonly Dictionary<Process, WrapperArena> _arenas = [];
+    private readonly nint _library;
+    private readonly delegate* unmanaged<nint, byte*, nint> _getProc;
+    private readonly ILogger _logger;
+    private readonly bool _halEnabled = Environment.GetEnvironmentVariable(HalEnvironment) == "1";
+    private readonly bool _nativeBuffersRequested;
+    private readonly bool _validation;
+    private readonly string? _manifest;
+    private readonly uint _ceiling, _instanceApi;
+    private readonly Dictionary<string, uint> _instanceExtensions;
+    private bool _disposed;
+    private uint _dispatchSerial;
+    private int _recordingActive, _recordingPeak, _importedAllocations, _directMaps;
 
     internal DirectVulkanDevice(string path, ILogger logger, bool nativeBufferBackingAvailable = false)
     {
+        _logger = logger;
+        if (!(OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()) || RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
+            throw new PlatformNotSupportedException("Vulkan passthrough requires Apple ARM64 KosmicKrisp.");
+        if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("Absolute ICD path required.");
         _nativeBuffersRequested = nativeBufferBackingAvailable && OperatingSystem.IsMacOS() &&
             Environment.GetEnvironmentVariable("PODISH_DIRECT_VULKAN_NATIVE_BUFFER") == "1";
-        _library = KosmicKrispHost.Open(path, LibraryEnvironment, out var resolver);
+        _ceiling = Environment.GetEnvironmentVariable("PODISH_KOSMICKRISP_API_CEILING") switch
+        {
+            null or "" or "1.4" => V14 | 0xfffu,
+            "1.1" => V10 | (1u << 12) | 0xfffu,
+            "1.2" => V10 | (2u << 12) | 0xfffu,
+            "1.3" => V10 | (3u << 12) | 0xfffu,
+            _ => throw new ArgumentException("Invalid Vulkan API ceiling")
+        };
+        _validation = Environment.GetEnvironmentVariable("PODISH_VULKAN_VALIDATION") == "1";
+        uint icdVersion = V10;
+        nint probeLibrary = KosmicKrispHost.Open(path, LibraryEnvironment, out var resolver);
         try
         {
-            _getProc = (delegate* unmanaged<nint, byte*, nint>)resolver;
-            _create = (delegate* unmanaged<void*, void*, nint*, int>)Proc(0, "vkCreateInstance\0"u8);
-            if (_create == null) throw new EntryPointNotFoundException("Host Vulkan vkCreateInstance");
-            ValidateKosmicKrisp();
-            logger.LogInformation("Initialized KosmicKrisp direct Vulkan driver (native negotiated API {Major}.{Minor})",
-                _nativeSessionApi >> 22, (_nativeSessionApi >> 12) & 0x3ff);
-            _shaderValidator = DirectVulkanShaderValidator.TryLoad(
-                Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment), logger);
+            var get = (delegate* unmanaged<nint, byte*, nint>)resolver;
+            fixed (byte* text = "vkEnumerateInstanceVersion\0"u8)
+            {
+                var version = (delegate* unmanaged<uint*, int>)get(0, text);
+                if (version != null) version(&icdVersion);
+            }
+        }
+        finally { NativeLibrary.Free(probeLibrary); }
+        if (_validation)
+        {
+            string loader = Environment.GetEnvironmentVariable("PODISH_VULKAN_LOADER_LIBRARY") ??
+                (File.Exists("/opt/homebrew/lib/libvulkan.1.dylib") ? "/opt/homebrew/lib/libvulkan.1.dylib" : "/usr/local/lib/libvulkan.1.dylib");
+            _manifest = Path.Combine(Path.GetTempPath(), $"podish-vulkan-{Guid.NewGuid():N}.json");
+            File.WriteAllText(_manifest, System.Text.Json.JsonSerializer.Serialize(new
+            {
+                file_format_version = "1.0.0", ICD = new { library_path = path, api_version = VersionText(icdVersion) }
+            }));
+            SetNativeEnvironment("VK_DRIVER_FILES", _manifest);
+            SetNativeEnvironment("VK_ICD_FILENAMES", _manifest);
+            SetNativeEnvironment("VK_ADD_LAYER_PATH",
+                Environment.GetEnvironmentVariable("PODISH_VULKAN_LAYER_PATH") ?? "/usr/local/share/vulkan/explicit_layer.d");
+            _library = NativeLibrary.Load(loader);
+        }
+        else _library = NativeLibrary.Load(path);
+        try
+        {
+            _getProc = (delegate* unmanaged<nint, byte*, nint>)NativeLibrary.GetExport(_library,
+                _validation ? "vkGetInstanceProcAddr" : "vk_icdGetInstanceProcAddr");
+            uint version = V10;
+            nint versionProc = Proc(0, "vkEnumerateInstanceVersion");
+            if (versionProc != 0) ((delegate* unmanaged<uint*, int>)versionProc)(&version);
+            _instanceApi = CapApi(Math.Min(version, icdVersion), _ceiling);
+            _instanceExtensions = FilterExtensions(EnumerateHostExtensions(0, 0), "instance", _instanceApi);
+            ValidateDriver();
+            logger.LogInformation("Initialized KosmicKrisp Vulkan passthrough, instance API {Api}, validation {Validation}", VersionText(_instanceApi), _validation);
         }
         catch
         {
             NativeLibrary.Free(_library);
+            if (_manifest != null) File.Delete(_manifest);
             throw;
         }
     }
 
-    // Driver identity is queried once, before exposing any guest device. A name,
-    // filename or an ICD resolver alone does not identify the native backend.
-    // The driver chosen by the administrator is trusted, not guest code.
-    private void ValidateKosmicKrisp()
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "setenv")]
+    private static extern int SetEnv([MarshalAs(UnmanagedType.LPUTF8Str)] string name,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string value, int overwrite);
+    private static void SetNativeEnvironment(string name, string value)
     {
-        var version = (delegate* unmanaged<uint*, int>)Proc(0, "vkEnumerateInstanceVersion\0"u8);
-        uint hostVersion = Version10;
-        if (version == null || version(&hostVersion) != Success || hostVersion < Version12)
-            throw new InvalidOperationException("KosmicKrisp must provide the Vulkan 1.2 identity query.");
-        _hostInstanceVersion = hostVersion;
-        // Trusted host-only diagnostic cap; never raise the native API or
-        // fabricate extension support. Useful for exercising actual KHR
-        // negotiation on a newer KosmicKrisp ICD.
-        uint ceiling = Environment.GetEnvironmentVariable("PODISH_KOSMICKRISP_API_CEILING") switch
-        {
-            null or "" or "1.3" => Version13,
-            "1.2" => Version12,
-            _ => throw new ArgumentException("PODISH_KOSMICKRISP_API_CEILING must be 1.2 or 1.3.")
-        };
-        _nativeSessionApi = Math.Min(hostVersion, ceiling);
-        _hostMinimumPhysicalVersion = uint.MaxValue;
-        KosmicKrispHost.Validate((nint)_getProc, _nativeSessionApi, (instance, device, physicalVersion) =>
-        {
-            _hostMinimumPhysicalVersion = Math.Min(_hostMinimumPhysicalVersion, physicalVersion);
-            _hostAnySync2 |= QueryNativeSync2(instance, _nativeSessionApi, device, physicalVersion) != NativeSync2Path.None;
-        });
+        Environment.SetEnvironmentVariable(name, value);
+        if (SetEnv(name, value, 1) != 0) throw new InvalidOperationException("Could not set " + name);
+    }
+
+    internal static uint CapApi(uint native, uint ceiling) =>
+        (native & ~0xfffu) > (ceiling & ~0xfffu) ? ceiling & ~0xfffu : native;
+    private static string VersionText(uint version) => $"{version >> 22}.{(version >> 12) & 1023}.{version & 4095}";
+    private nint Proc(nint instance, string name)
+    {
+        Span<byte> b = stackalloc byte[Encoding.UTF8.GetByteCount(name) + 1];
+        Encoding.UTF8.GetBytes(name, b); b[^1] = 0;
+        fixed (byte* p = b) return _getProc(instance, p);
+    }
+    private nint DeviceProc(Handle device, string name)
+    {
+        nint get = device.DeviceProc;
+        Span<byte> b = stackalloc byte[Encoding.UTF8.GetByteCount(name) + 1];
+        Encoding.UTF8.GetBytes(name, b); b[^1] = 0;
+        fixed (byte* p = b) return ((delegate* unmanaged<nint, byte*, nint>)get)(device.Native, p);
+    }
+    private nint RequireProc(Handle device, string name)
+    {
+        nint p = DeviceProc(device, name);
+        return p != 0 ? p : throw new VkFailure(FeatureNotPresent);
     }
 
     internal void Mount(SyscallManager syscalls)
     {
         using var tmpfs = new MountFile(syscalls.CreateDetachedTmpfsMount(Name));
-        void AddResource(string soname)
+        foreach (string soname in _halEnabled ? new[] { "libvulkan-podish.so", "vulkan.podish-direct.so" } : new[] { "libvulkan-podish.so" })
         {
             using var stream = typeof(DirectVulkanDevice).Assembly.GetManifestResourceStream("Podish.Graphics." + soname)
-                ?? throw new InvalidOperationException("Generated Vulkan guest resource is missing.");
-            using var image = new MemoryStream();
-            stream.CopyTo(image);
+                ?? throw new InvalidOperationException("Generated Vulkan resource missing.");
+            using var image = new MemoryStream(); stream.CopyTo(image);
             syscalls.WriteFileInDetachedMount(tmpfs.Mount!, soname, image.ToArray());
         }
-        AddResource(DirectVulkanAbi.Soname);
-        if (_halEnabled) AddResource(DirectVulkanAbi.HalSoname);
         syscalls.BindMountSubtree(tmpfs.Mount!, "", GuestPath, readOnly: true);
         syscalls.RegisterVirtualCharacterDevice(Name, sb => new DeviceInode(sb, this));
     }
 
     private sealed class DeviceInode : Inode, IAsyncIoctl
     {
-        private readonly DirectVulkanDevice _device;
-
-        internal DeviceInode(SuperBlock sb, DirectVulkanDevice device)
+        private readonly DirectVulkanDevice _owner;
+        internal DeviceInode(SuperBlock sb, DirectVulkanDevice owner)
         {
-            _device = device;
-            SuperBlock = sb;
-            Type = InodeType.CharDev;
-            Ino = 0x5056;
-            Mode = 0x1b6;
-            Rdev = 0xf002; // Distinct from GLES (240:0) and shared GPU (240:3).
-            SetInitialLinkCount(1, "Vulkan discovery bridge");
+            _owner = owner; SuperBlock = sb; Type = InodeType.CharDev; Ino = 0x5056; Mode = 0x1b6; Rdev = 0xf002;
+            SetInitialLinkCount(1, "Vulkan passthrough");
         }
-
         public override void Open(LinuxFile file)
         {
             base.Open(file);
-            var session = new Session();
-            file.PrivateData = session;
-            _device.Open(session);
+            var s = new Session(); file.PrivateData = s;
+            lock (_owner._lifecycleGate) if (!_owner._disposed) _owner._sessions.Add(s);
         }
-
         public override void Release(LinuxFile file)
         {
-            if (file.PrivateData is Session session)
-                _device.Close(session);
+            if (file.PrivateData is Session s) _owner.Close(s);
             base.Release(file);
         }
-
         public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong address) =>
-            DirectVulkanAbi.RequestWords(request) != 0 && file.PrivateData is Session session
-                ? _device.Invoke(session, file, task, request, address)
-                : -(int)Errno.ENOTTY;
-
-        ValueTask<int> IAsyncIoctl.IoctlAsync(LinuxFile file, FiberTask task, uint request, ulong address) =>
-            DirectVulkanAbi.RequestWords(request) != 0 && file.PrivateData is Session session
-                ? _device.InvokeIoctlAsync(session, file, task, request, address)
-                : ValueTask.FromResult(-(int)Errno.ENOTTY);
+            file.PrivateData is Session s ? _owner.Invoke(s, file, task, request, address, false, out _) : -(int)Errno.ENOTTY;
+        ValueTask<int> IAsyncIoctl.IoctlAsync(LinuxFile file, FiberTask task, uint request, ulong address)
+        {
+            if (file.PrivateData is not Session s) return ValueTask.FromResult(-(int)Errno.ENOTTY);
+            int rc = _owner.Invoke(s, file, task, request, address, true, out var pending);
+            return pending == null ? ValueTask.FromResult(rc) : pending.FinishAsync(task, address);
+        }
     }
 
-    private sealed partial class Session
+    private sealed class Session
     {
         internal Process? Owner;
-        internal SessionMode Mode;
-        internal GuestArena? Arena;
-        internal ulong HalDeviceAddress;
-        internal readonly Dictionary<ulong, GuestWrapper> Wrappers = [];
-        internal readonly Dictionary<ulong, ulong> WrapperAddresses = [];
-        internal ulong Token;
-        internal nint Instance;
-        internal nint Destroy, Enumerate, Properties, Features, Memory, Queues, FormatProperties, ImageFormatProperties;
-        internal nint[]? PhysicalDevices;
-        internal Dictionary<nint, ulong>? NativeBufferCapabilities;
-        internal ulong[]? PhysicalTokens;
-        internal nint CreateDevice, GetDeviceProc, Properties2;
-        internal uint NativeApi;
-        internal GuestExtension InstanceExtensions;
-        internal readonly Dictionary<ulong, Device> Devices = [];
+        internal bool Hal, ModeSet, Control, Closing, CleanupStarted, Quarantined;
+        internal Task? CleanupTask;
+        internal uint Fd, Api;
+        internal ulong HalDevice;
+        internal int Active;
+        internal Handle? Instance;
+        internal WrapperArena? Arena;
+        internal readonly HashSet<Handle> Objects = [];
+        internal readonly Dictionary<ulong, Handle> Dispatch = [];
+        internal readonly Dictionary<(string, nint, Handle?), Handle> Stable = [];
+        internal readonly HashSet<string> Extensions = new(StringComparer.Ordinal);
+        internal readonly CancellationTokenSource Cancel = new();
+        internal HashSet<string>? ResolverExtensions;
+        internal ulong DebugMessenger;
+        internal GCHandle ValidationCookie;
     }
 
-    private sealed partial class Device(nint handle, nint destroy)
+    private sealed class Handle(Session session, string kind, nint native, Handle? device, Handle? parent)
     {
-        internal readonly nint Handle = handle;
-        internal readonly nint Destroy = destroy;
-        internal nint CreateBuffer, DestroyBuffer, BufferRequirements;
-        internal GuestExtension Extensions;
-        internal nint BindBuffer2, BindImage2;
-        internal bool BindStateUnknown;
-        internal readonly Dictionary<ulong, Buffer> Buffers = [];
+        internal readonly Session Session = session;
+        internal readonly string Kind = kind;
+        internal readonly nint Native = native;
+        internal Handle? Device = device;
+        internal readonly Handle? Parent = parent;
+        internal ulong Id;
+        internal int Pins;
+        internal bool Retired, Destroying;
+        internal uint Api;
+        internal nint DeviceProc, FirstQueue;
+        internal uint QueueFamily;
+        internal byte[]? MemoryProperties, GuestMemoryProperties;
+        internal Dictionary<uint, uint> ImportTypes = [];
+        internal bool ImportableResource;
+        internal ulong ImportAlignment, MapAlignment;
+        internal bool HostImport, NativeBuffers;
+        internal Dictionary<string, uint>? AvailableExtensions;
+        internal readonly HashSet<string> Extensions = new(StringComparer.Ordinal);
+        internal readonly System.Collections.Concurrent.ConcurrentDictionary<nint, object> QueueLocks = new();
+        internal object? Data;
     }
 
-    private bool CloseDevice(Device device)
+    private sealed class WrapperArena(Process owner)
     {
-        CancelNativeAcquires(device);
-        // A wait failure other than DEVICE_LOST does not prove completion.
-        // Never destroy a command pool or free memory that may still be in use.
-        if (device.Pending)
+        internal readonly VMAManager Memory = owner.Mem;
+        private readonly List<(VmArea Area, ulong Used)> _segments = [];
+        private readonly Stack<ulong> _commands = [];
+        internal ulong Allocate(FiberTask task, int bytes, bool command)
         {
-            WaitDevice(device);
-            if (device.Pending) return false;
+            if (!ReferenceEquals(owner, task.Process) || !ReferenceEquals(owner.Mem, Memory) || owner.MemoryReleased)
+                throw new GuestTransferException(Errno.EFAULT);
+            if (command)
+                while (_commands.TryPop(out ulong free))
+                    if (Valid(free)) return free;
+            ulong aligned = ((ulong)bytes + 31) & ~31ul;
+            if (_segments.Count == 0 || _segments[^1].Used + aligned > _segments[^1].Area.Length)
+                _segments.Add((Memory.MapDeviceStaging(task.CPU, Math.Max(256ul * 1024, aligned), "Vulkan dispatch wrappers"), 0));
+            var s = _segments[^1];
+            ulong address = s.Area.Start + s.Used;
+            if (!Valid(address)) throw new GuestTransferException(Errno.EFAULT);
+            _segments[^1] = (s.Area, s.Used + aligned);
+            return address;
         }
-        // All successful submissions complete before leaving the lifetime gate.
-        // Command pools own the native command buffers: destroy before resources.
-        CloseCommandPools(device);
-        CloseSyncObjects(device);
-        CloseDescriptorPools(device);
-        CloseGraphics(device);
-        CloseDescriptorLayouts(device);
-        CloseImages(device);
-        foreach (var buffer in device.Buffers.Values)
-            ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
-        device.Buffers.Clear();
-        CloseMemories(device);
-        ((delegate* unmanaged<nint, void*, void>)device.Destroy)(device.Handle, null);
-        return true;
+        internal bool Valid(ulong address) =>
+            !owner.MemoryReleased && ReferenceEquals(owner.Mem, Memory) &&
+            _segments.Any(s => address >= s.Area.Start && address < s.Area.Start + s.Area.Length &&
+                ReferenceEquals(Memory.FindVmArea(address), s.Area) && s.Area.DontFork && !s.Area.IsFileBacked &&
+                s.Area.Perms == (Protection.Read | Protection.Write) &&
+                (s.Area.Flags & (MapFlags.Private | MapFlags.Anonymous | MapFlags.Shared)) == (MapFlags.Private | MapFlags.Anonymous));
+        internal void Recycle(ulong address) { if (Valid(address)) _commands.Push(address); }
     }
 
-    private void Open(Session session)
+    private Handle Register(Session s, FiberTask task, string kind, nint native, Handle? device, Handle? parent)
     {
-        lock (_gate)
+        if (native == 0) throw new VkFailure(InitializationFailed);
+        bool dispatch = kind is "VkInstance" or "VkPhysicalDevice" or "VkDevice" or "VkQueue" or "VkCommandBuffer";
+        bool stable = kind is "VkPhysicalDevice" or "VkQueue";
+        lock (_lifecycleGate)
         {
-            if (!_disposed) _sessions.Add(session);
-        }
-    }
-
-    private void Close(Session session)
-    {
-        lock (_gate) CloseLocked(session);
-    }
-
-    private void CloseLocked(Session session)
-    {
-        if (!_sessions.Remove(session)) return;
-        if (session.Instance != 0)
-        {
-            bool allClosed = true;
-            foreach (var device in session.Devices.Values)
+            if (stable && s.Stable.TryGetValue((kind, native, device), out var old)) return old;
+            var h = new Handle(s, kind, native, device, parent);
+            if (kind == "VkDevice") h.Device = h;
+            if (dispatch)
             {
-                if (CloseDevice(device)) continue;
-                allClosed = false;
-                // Staging is independent guest memory; detach it without
-                // touching a potentially busy native allocation. Retain the
-                // driver/instance, and keep the native allocation quota charged.
-                foreach (var allocation in device.Allocations.Values)
-                    allocation.Map?.Release();
+                if (s.Hal)
+                {
+                    ulong guest = s.Arena!.Allocate(task, 32, kind == "VkCommandBuffer");
+                    Span<byte> record = stackalloc byte[32]; record.Clear();
+                    BinaryPrimitives.WriteUInt64LittleEndian(record, 0x01cdc0de);
+                    BinaryPrimitives.WriteUInt32LittleEndian(record[WrapperFdOffset..], s.Fd);
+                    Write(task, guest, record); h.Id = guest;
+                }
+                else
+                {
+                    if (_dispatchSerial == uint.MaxValue) throw new OutOfMemoryException();
+                    h.Id = ((ulong)++_dispatchSerial << 32) | s.Fd;
+                }
+                s.Dispatch.Add(h.Id, h);
+                if (stable) s.Stable.Add((kind, native, device), h);
             }
-            session.Devices.Clear();
-            if (!allClosed)
-            {
-                _retainLibrary = true;
-                return;
-            }
-            if (session.Destroy != 0)
-                ((delegate* unmanaged<nint, void*, void>)session.Destroy)(session.Instance, null);
-            session.Instance = 0;
-            _liveInstances--;
+            else h.Id = _handles.Add(h);
+            s.Objects.Add(h);
+            return h;
         }
     }
 
-    public void Dispose()
+    private Handle Lookup(Session s, ulong id, string kind, Handle? device = null)
     {
-        lock (_gate)
+        lock (_lifecycleGate)
         {
-            if (_disposed) return;
-            _disposed = true;
-            foreach (var session in _sessions.ToArray()) CloseLocked(session);
-            CloseHalArenas();
-            _shaderValidator?.Dispose();
-            if (!_retainLibrary) NativeLibrary.Free(_library);
+            Handle? h = G.TypeShapes.TryGetValue(kind, out var t) && t.Dispatchable
+                ? s.Dispatch.GetValueOrDefault(id) : _handles.Find(id);
+            if (h == null || h.Retired || h.Destroying || h.Session != s || h.Kind != kind ||
+                device != null && h.Device != device ||
+                (s.Hal && t?.Dispatchable == true && s.Arena?.Valid(id) != true))
+                throw new VkFailure(InitializationFailed);
+            return h;
+        }
+    }
+
+    private void Retire(Handle h)
+    {
+        lock (_lifecycleGate)
+        {
+            if (h.Retired) return;
+            h.Retired = true;
+            var s = h.Session; s.Objects.Remove(h);
+            if (s.Dispatch.Remove(h.Id))
+            {
+                s.Stable.Remove((h.Kind, h.Native, h.Device));
+                if (s.Hal && h.Kind == "VkCommandBuffer") s.Arena!.Recycle(h.Id);
+            }
+            else _handles.Remove(h.Id, h);
         }
     }
 
     private static void Read(FiberTask task, ulong address, Span<byte> bytes)
     {
-        if (address == 0 || address > ulong.MaxValue - (ulong)bytes.Length ||
-            !task.CPU.CopyFromUser(address, bytes))
+        if (address == 0 || address > ulong.MaxValue - (ulong)bytes.Length || !task.CPU.CopyFromUser(address, bytes))
             throw new GuestTransferException(Errno.EFAULT);
     }
-
     private static void Write(FiberTask task, ulong address, ReadOnlySpan<byte> bytes)
     {
-        if (address == 0 || address > ulong.MaxValue - (ulong)bytes.Length ||
-            !task.CPU.CopyToUser(address, bytes))
+        if (address == 0 || address > ulong.MaxValue - (ulong)bytes.Length || !task.CPU.CopyToUser(address, bytes))
             throw new GuestTransferException(Errno.EFAULT);
     }
-
-    private static uint ReadCount(FiberTask task, ulong address)
+    private static ulong Read64(FiberTask task, ulong address)
     {
-        Span<byte> bytes = stackalloc byte[4];
-        Read(task, address, bytes);
-        return BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+        Span<byte> b = stackalloc byte[8]; Read(task, address, b); return BinaryPrimitives.ReadUInt64LittleEndian(b);
     }
-
-    private static void WriteCount(FiberTask task, ulong address, uint count)
+    private static uint Read32(FiberTask task, ulong address)
     {
-        Span<byte> bytes = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes, count);
-        Write(task, address, bytes);
+        Span<byte> b = stackalloc byte[4]; Read(task, address, b); return BinaryPrimitives.ReadUInt32LittleEndian(b);
     }
-
-    private int Invoke(Session session, LinuxFile file, FiberTask task, uint request, ulong address)
+    private static void Write64(FiberTask task, ulong address, ulong value)
     {
-        lock (_gate) return InvokeLocked(session, file, task, request, address, false, out _);
+        Span<byte> b = stackalloc byte[8]; BinaryPrimitives.WriteUInt64LittleEndian(b, value); Write(task, address, b);
     }
-
-    private ValueTask<int> InvokeIoctlAsync(Session session, LinuxFile file, FiberTask task, uint request, ulong address)
+    private static void Write32(FiberTask task, ulong address, uint value)
     {
-        PendingAcquire? pending;
-        int result;
-        lock (_gate) result = InvokeLocked(session, file, task, request, address, true, out pending);
-        return pending == null ? ValueTask.FromResult(result) : FinishPendingAcquireAsync(pending, task, address);
+        Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteUInt32LittleEndian(b, value); Write(task, address, b);
     }
+    private sealed class VkFailure(int code) : Exception { internal readonly int Code = code; }
 
-    private int InvokeLocked(Session session, LinuxFile file, FiberTask task, uint request, ulong address,
-        bool allowPending, out PendingAcquire? pending)
+    private int Invoke(Session s, LinuxFile file, FiberTask task, uint request, ulong address, bool async, out PendingWait? pending)
     {
         pending = null;
-        if (_disposed || !_sessions.Contains(session)) return -(int)Errno.ENODEV;
-        if (!task.CPU.IsAArch64) return -(int)Errno.ENOTTY;
-        session.Owner ??= task.Process;
-        if (!ReferenceEquals(session.Owner, task.Process)) return -(int)Errno.EPERM;
-        bool hal = request is DirectVulkanAbi.HalRequest or DirectVulkanAbi.HalExtendedRequest or DirectVulkanAbi.HalLongRequest;
-        if (hal && !_halEnabled) return -(int)Errno.ENOTTY;
-        int words = DirectVulkanAbi.RequestWords(request);
-        if (words == 0) return -(int)Errno.ENOTTY;
-        Span<ulong> frame = stackalloc ulong[words];
+        uint low = request & 0xc000ffff;
+        bool hal = low == 0xc0005057;
+        int words = (int)((request >> 16) & 0x3fff) / 8;
+        if (!task.CPU.IsAArch64 || low != 0xc0005056 && !hal || words is < 8 or > 62 ||
+            request != G.RequestFor(words, hal) || hal && !_halEnabled) return -(int)Errno.ENOTTY;
+        lock (_lifecycleGate)
+        {
+            if (_disposed || s.Closing || !_sessions.Contains(s)) return -(int)Errno.ENODEV;
+            s.Owner ??= task.Process;
+            if (!ReferenceEquals(s.Owner, task.Process) || s.ModeSet && s.Hal != hal) return -(int)Errno.EPERM;
+            s.ModeSet = true; s.Hal = hal; s.Active++;
+        }
         try
         {
-            Read(task, address, MemoryMarshal.AsBytes(frame));
-            if (words != DirectVulkanAbi.ExpectedFrameWords(frame[0]))
-                return -(int)Errno.EINVAL;
-            if (frame[7] > int.MaxValue) return -(int)Errno.EINVAL;
-            if (hal && !ReferenceEquals(task.Process.Syscalls.GetFD((int)frame[7], task), file))
+            Span<ulong> frame = stackalloc ulong[words]; Read(task, address, MemoryMarshal.AsBytes(frame));
+            if (frame[7] > int.MaxValue || !ReferenceEquals(task.Process.Syscalls.GetFD((int)frame[7], task), file))
                 return -(int)Errno.EBADF;
-            if (!hal)
+            s.Fd = (uint)frame[7];
+            ulong result;
+            try
             {
-                if (session.Mode is not (SessionMode.None or SessionMode.Token)) return -(int)Errno.ENOTTY;
-                session.Mode = SessionMode.Token;
+                if (frame[0] == HalOpen && hal && words == 8) result = (ulong)OpenHal(s, task, frame);
+                else if (frame[0] == HalClose && hal && words == 8) result = (ulong)(s.Control && s.HalDevice == frame[1] ? 0 : InitializationFailed);
+                else if (frame[0] == ResolverCheck && words == 8) result = Resolver(s, frame) ? 0ul : unchecked((ulong)(long)InitializationFailed);
+                else
+                {
+                    if (frame[0] > uint.MaxValue || !G.Commands.TryGetValue((G.Operation)frame[0], out var command) || command.FrameWords != words)
+                        return -(int)Errno.EINVAL;
+                    if (s.Control) throw new VkFailure(InitializationFailed);
+                    Span<ulong> args = stackalloc ulong[command.Parameters.Length];
+                    G.DecodeArguments(command, frame, args);
+                    if (async && task.CommonKernel.AArch64VirtualCpuCount > 1 && RecordingCommand(command))
+                    {
+                        // The SMP scheduler owns guest copy/pin operations.
+                        // Only the immutable native snapshot crosses to a
+                        // recording worker; no worker accesses a FiberTask MMU.
+                        var context = new CallContext(this, s, task, command, null, 0);
+                        try { pending = StartRecording(context, args); result = 0; }
+                        catch { context.Dispose(); throw; }
+                    }
+                    else
+                    {
+                        Span<byte> scratch = stackalloc byte[4096];
+                        fixed (byte* stack = scratch)
+                        using (var context = new CallContext(this, s, task, command, stack, scratch.Length))
+                        {
+                            if (async && TryBeginWait(context, args, out pending, out result)) { }
+                            else result = DispatchCommand(context, args);
+                        }
+                    }
+                }
             }
-            int result;
-            try { result = hal ? DispatchHal(session, task, frame, allowPending, out pending) : Dispatch(session, task, frame); }
-            catch (OutOfMemoryException)
+            catch (VkFailure ex) { result = unchecked((ulong)(long)ex.Code); }
+            catch (OutOfMemoryException) { result = unchecked((ulong)-1L); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or OverflowException or InvalidOperationException)
             {
-                result = hal && frame[0] == DirectVulkanAbi.HalOpen ? -(int)Errno.ENOMEM : OutOfHostMemory;
+                _logger.LogDebug("Vulkan ABI rejected {Operation}: {Message}", frame[0], ex.Message);
+                result = unchecked((ulong)(long)InitializationFailed);
             }
-            if (pending != null) return 0; // No reply is written until the scheduler resumes this exact request.
-            frame[0] = unchecked((ulong)(long)result);
-            Write(task, address, MemoryMarshal.AsBytes(frame[..1]));
+            if (pending == null) Write64(task, address, result);
             return 0;
         }
-        catch (GuestTransferException ex)
+        catch (GuestTransferException ex) { return -(int)ex.Errno; }
+        finally { EndCall(s); }
+    }
+
+    private int OpenHal(Session s, FiberTask task, ReadOnlySpan<ulong> frame)
+    {
+        if (s.Control || s.Instance != null || frame[1] == 0) return -(int)Errno.EINVAL;
+        Span<byte> id = stackalloc byte[4]; Read(task, frame[2], id);
+        if (!id.SequenceEqual("vk0\0"u8)) return -(int)Errno.EINVAL;
+        EnsureArena(s, task);
+        ulong address = s.Arena!.Allocate(task, 152, false);
+        Span<byte> data = stackalloc byte[152]; data.Clear();
+        BinaryPrimitives.WriteUInt32LittleEndian(data, 0x48574454);
+        BinaryPrimitives.WriteUInt32LittleEndian(data[4..], 0x00010000);
+        BinaryPrimitives.WriteUInt32LittleEndian(data[HalDeviceFdOffset..], s.Fd);
+        Write(task, address, data); Write64(task, frame[3], address);
+        s.Control = true; s.HalDevice = address; return 0;
+    }
+
+    private void EnsureArena(Session s, FiberTask task)
+    {
+        if (!s.Hal) return;
+        lock (_lifecycleGate)
         {
-            return -(int)ex.Errno;
+            if (!_arenas.TryGetValue(task.Process, out var arena) || !ReferenceEquals(arena.Memory, task.Process.Mem))
+                _arenas[task.Process] = arena = new WrapperArena(task.Process);
+            s.Arena = arena;
         }
     }
 
-    private int Dispatch(Session s, FiberTask task, ReadOnlySpan<ulong> f)
+    private void EndCall(Session s)
     {
-        if (f[0] == DirectVulkanAbi.ResolverCheck)
-            return ResolvePromoted(s, f);
-        switch ((DirectVulkanOperation)f[0])
+        lock (_lifecycleGate)
         {
-            case DirectVulkanOperation.CreateInstance: return Create(s, task, f[1], f[2], f[3], (uint)f[7]);
-            case DirectVulkanOperation.DestroyInstance:
-                if (s.Instance == 0 || f[1] != s.Token || f[2] != 0 || s.Devices.Count != 0) return InitializationFailed;
-                CloseLocked(s);
-                return Success;
-            case DirectVulkanOperation.EnumeratePhysicalDevices:
-                if (s.Instance == 0 || f[1] != s.Token) return InitializationFailed;
-                return Enumerate(s, task, f[2], f[3]);
-            case DirectVulkanOperation.EnumerateInstanceExtensionProperties:
-                if (f[1] != 0) return LayerNotPresent;
-                return EnumerateExtensions(task, GuestExtension.Properties2, f[2], f[3]);
-            case DirectVulkanOperation.EnumerateInstanceLayerProperties:
-                WriteCount(task, f[1], 0);
-                return Success;
-            case DirectVulkanOperation.EnumerateInstanceVersion:
-                WriteCount(task, f[1], Version10);
-                return Success;
-        }
-
-        if (s.Devices.TryGetValue(f[1], out var device))
-        {
-            if (device.BindStateUnknown && f[0] != (ulong)DirectVulkanOperation.DestroyDevice &&
-                f[0] != (ulong)DirectVulkanOperation.DeviceWaitIdle) return DeviceLost;
-            if (device.Pending && f[0] != (ulong)DirectVulkanOperation.DestroyDevice &&
-                f[0] != (ulong)DirectVulkanOperation.DeviceWaitIdle &&
-                f[0] != (ulong)DirectVulkanOperation.AcquireImageANDROID) return DeviceLost;
-            if (DirectVulkanAbi.RequiredExtension(f[0]) != 0)
-                return Track(device, DispatchPromotedDevice(device, task, f));
-            switch ((DirectVulkanOperation)f[0])
-            {
-                case DirectVulkanOperation.DestroyDevice:
-                    if (f[2] != 0) return InitializationFailed;
-                    if (!CloseDevice(device)) return DeviceLost;
-                    s.Devices.Remove(f[1]);
-                    return Success;
-                case DirectVulkanOperation.GetSwapchainGrallocUsageANDROID:
-                    return GrallocUsage(device, task, f, false);
-                case DirectVulkanOperation.GetSwapchainGrallocUsage2ANDROID:
-                    return GrallocUsage(device, task, f, true);
-                case DirectVulkanOperation.AcquireImageANDROID:
-                    return Track(device, AcquireNativeBuffer(device, task, f));
-                case DirectVulkanOperation.CreateBuffer:
-                    return device.Lost ? -4 : Track(device, CreateBuffer(s, device, task, f[2], f[3], f[4]));
-                case DirectVulkanOperation.DestroyBuffer:
-                    if (f[3] != 0) return InitializationFailed;
-                    if (f[2] == 0) return Success;
-                    if (ReferencedByGraphics(device, f[2]) || ReferencedByDescriptors(device, f[2]) || !device.Buffers.Remove(f[2], out var buffer)) return InitializationFailed;
-                    InvalidateBufferCommands(device, f[2]);
-                    ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
-                    return Success;
-                case DirectVulkanOperation.GetBufferMemoryRequirements:
-                    if (!device.Buffers.TryGetValue(f[2], out var resource)) return InitializationFailed;
-                    var requirements = resource.Requirements;
-                    Span<byte> wire = stackalloc byte[24];
-                    wire.Clear();
-                    BinaryPrimitives.WriteUInt64LittleEndian(wire, requirements.Size);
-                    BinaryPrimitives.WriteUInt64LittleEndian(wire[8..], requirements.Alignment);
-                    BinaryPrimitives.WriteUInt32LittleEndian(wire[16..], requirements.TypeBits);
-                    Write(task, f[3], wire);
-                    return Success;
-                default:
-                    return Track(device, (DirectVulkanOperation)f[0] is >= DirectVulkanOperation.CreateDescriptorSetLayout
-                        and <= DirectVulkanOperation.UpdateDescriptorSets
-                        ? DispatchDescriptors(s, device, task, f) : DispatchMemory(s, device, task, f));
-            }
-        }
-
-        foreach (var candidate in s.Devices.Values)
-        {
-            if (candidate.QueueToken == f[1])
-                return candidate.BindStateUnknown ? DeviceLost : Track(candidate, DispatchQueue(s, candidate, task, f));
-            if (candidate.Commands.TryGetValue(f[1], out var command))
-                return candidate.BindStateUnknown ? DeviceLost : Track(candidate, DispatchCommand(s, candidate, command, task, f));
-        }
-
-        // Resolve opaque tokens only within the session that owns them.
-        if (s.Instance == 0 || s.PhysicalTokens == null) return InitializationFailed;
-        int index = Array.IndexOf(s.PhysicalTokens, f[1]);
-        if (index < 0) return InitializationFailed;
-        var physical = s.PhysicalDevices![index];
-        if (DirectVulkanAbi.RequiredExtension(f[0]) != 0)
-            return DispatchPromotedPhysical(s, task, physical, f);
-        switch ((DirectVulkanOperation)f[0])
-        {
-            case DirectVulkanOperation.GetPhysicalDeviceProperties: Query(task, s.Properties, physical, f[2], 824); return Success;
-            case DirectVulkanOperation.GetPhysicalDeviceFeatures:
-                // This subset implements no optional device feature. Do not
-                // advertise the driver's unrelated hardware capabilities.
-                Span<byte> features = stackalloc byte[220];
-                features.Clear();
-                Write(task, f[2], features);
-                return Success;
-            case DirectVulkanOperation.GetPhysicalDeviceFormatProperties:
-                return FormatProperties(s, task, physical, (uint)f[2], f[3]);
-            case DirectVulkanOperation.GetPhysicalDeviceImageFormatProperties:
-                return QueryImageFormat(s, task, physical, f);
-            case DirectVulkanOperation.GetPhysicalDeviceMemoryProperties: Query(task, s.Memory, physical, f[2], 520); return Success;
-            case DirectVulkanOperation.GetPhysicalDeviceQueueFamilyProperties: return Queues(s, task, physical, f[2], f[3]);
-            case DirectVulkanOperation.CreateDevice:
-                return CreateLogicalDevice(s, task, physical, f[2], f[3], f[4]);
-            case DirectVulkanOperation.GetPhysicalDeviceSparseImageFormatProperties:
-                // Sparse binding/residency are never advertised by this
-                // bridge; every format query has an empty property list.
-                WriteCount(task, f[8], 0);
-                return Success;
-            case DirectVulkanOperation.EnumerateDeviceLayerProperties:
-                // The bridge has no driver layers.
-                WriteCount(task, f[2], 0);
-                return Success;
-            case DirectVulkanOperation.EnumerateDeviceExtensionProperties:
-                if (f[2] != 0) return LayerNotPresent;
-                return EnumerateExtensions(task, AvailableDeviceExtensions(s, physical), f[3], f[4]);
-            default: return InitializationFailed;
+            s.Active--;
+            ScheduleCleanup(s);
         }
     }
-
-    private ulong Token(uint fd)
+    private void Close(Session s)
     {
-        if (_nextToken == 0) throw new GuestTransferException(Errno.E2BIG);
-        return ((ulong)_nextToken++ << 32) | fd;
+        lock (_lifecycleGate)
+        {
+            if (s.Closing) return;
+            s.Closing = true; s.Cancel.Cancel(); ScheduleCleanup(s);
+        }
     }
-
-    private nint Proc(nint instance, ReadOnlySpan<byte> name)
+    private void ScheduleCleanup(Session s)
     {
-        fixed (byte* pointer = name) return _getProc(instance, pointer);
+        if (!s.Closing || s.Active != 0 || s.CleanupStarted) return;
+        s.CleanupStarted = true;
+        if (s.Objects.Count == 0) { FreeValidationCookie(s); _sessions.Remove(s); return; }
+        s.CleanupTask = Task.Run(() => CleanupSession(s));
     }
-
-    private static nint DeviceProc(Session s, nint device, ReadOnlySpan<byte> name)
+    public void Dispose()
     {
-        fixed (byte* pointer = name)
-            return ((delegate* unmanaged<nint, byte*, nint>)s.GetDeviceProc)(device, pointer);
-    }
-
-    private int Create(Session s, FiberTask task, ulong info, ulong allocator, ulong output, uint fd)
-    {
-        if (s.Instance != 0 || !_sessions.Contains(s) || allocator != 0 || _liveInstances >= MaxInstances) return InitializationFailed;
-        Span<byte> bytes = stackalloc byte[64];
-        Read(task, info, bytes);
-        if (BinaryPrimitives.ReadUInt32LittleEndian(bytes) != 1 ||
-            BinaryPrimitives.ReadUInt64LittleEndian(bytes[8..]) != 0 ||
-            BinaryPrimitives.ReadUInt32LittleEndian(bytes[16..]) != 0)
-            return InitializationFailed;
-        if (BinaryPrimitives.ReadUInt32LittleEndian(bytes[32..]) != 0) return LayerNotPresent;
-        if (!TryExtensions(task, U32(bytes, 48), U64(bytes, 56), GuestExtension.Properties2, out var enabled))
-            return ExtensionNotPresent;
-        var app = BinaryPrimitives.ReadUInt64LittleEndian(bytes[24..]);
-        if (app != 0)
+        lock (_lifecycleGate)
         {
-            Read(task, app, bytes[..48]);
-            if (BinaryPrimitives.ReadUInt32LittleEndian(bytes) != 0 ||
-                BinaryPrimitives.ReadUInt64LittleEndian(bytes[8..]) != 0)
-                return InitializationFailed;
-            uint version = BinaryPrimitives.ReadUInt32LittleEndian(bytes[44..]);
-            if ((version & ~0xfffu) > Version10) return IncompatibleDriver;
+            if (_disposed) return;
+            _disposed = true;
+            foreach (var s in _sessions.ToArray()) Close(s);
         }
-
-        // Ensure output is writable before creating the host object.
-        Span<byte> emptyHandle = stackalloc byte[8];
-        emptyHandle.Clear();
-        Write(task, output, emptyHandle);
-        ulong token = Token(fd);
-        // Guest remains a restricted core 1.0 profile. The trusted native
-        // session may use promoted core operations up to its actual API.
-        var application = new ApplicationInfo { SType = 0, ApiVersion = _nativeSessionApi };
-        var createInfo = new InstanceInfo { SType = 1, Application = &application };
-        nint instance = 0;
-        int rc = _create(&createInfo, null, &instance);
-        if (rc != Success) return rc;
-        if (instance == 0) return InitializationFailed;
-        s.Instance = instance;
-        _liveInstances++;
-        // Destruction must remain available even on partial initialization.
-        s.Destroy = Proc(instance, "vkDestroyInstance\0"u8);
-        s.Enumerate = Proc(instance, "vkEnumeratePhysicalDevices\0"u8);
-        s.Properties = Proc(instance, "vkGetPhysicalDeviceProperties\0"u8);
-        s.Properties2 = Proc(instance, "vkGetPhysicalDeviceProperties2\0"u8);
-        s.Features = Proc(instance, "vkGetPhysicalDeviceFeatures\0"u8);
-        s.Memory = Proc(instance, "vkGetPhysicalDeviceMemoryProperties\0"u8);
-        s.Queues = Proc(instance, "vkGetPhysicalDeviceQueueFamilyProperties\0"u8);
-        s.FormatProperties = Proc(instance, "vkGetPhysicalDeviceFormatProperties\0"u8);
-        s.ImageFormatProperties = Proc(instance, "vkGetPhysicalDeviceImageFormatProperties\0"u8);
-        s.CreateDevice = Proc(instance, "vkCreateDevice\0"u8);
-        s.GetDeviceProc = Proc(instance, "vkGetDeviceProcAddr\0"u8);
-        if (s.Destroy == 0 || s.Enumerate == 0 || s.Properties == 0 || s.Properties2 == 0 || s.Features == 0 || s.Memory == 0 || s.Queues == 0 || s.CreateDevice == 0 || s.GetDeviceProc == 0)
+        // At process teardown allow native work a bounded retirement window.
+        // Do not unload the ICD or release imported pages on timeout.
+        long deadline = Environment.TickCount64 + 6000;
+        while (Environment.TickCount64 < deadline)
         {
-            CloseLocked(s);
-            return InitializationFailed;
+            lock (_lifecycleGate) { if (_sessions.All(s => s.Quarantined)) break; }
+            Thread.Sleep(5);
         }
-        s.Token = token;
-        s.InstanceExtensions = enabled;
-        s.NativeApi = application.ApiVersion;
-        try { WriteDispatchable(s, task, output, DirectVulkanDispatchKind.Instance, token); }
-        catch { CloseLocked(s); throw; }
-        return Success;
-    }
-
-    private int Enumerate(Session s, FiberTask task, ulong countAddress, ulong output)
-    {
-        if (s.PhysicalDevices == null)
+        lock (_lifecycleGate)
         {
-            var enumerate = (delegate* unmanaged<nint, uint*, nint*, int>)s.Enumerate;
-            uint count = 0;
-            int rc = enumerate(s.Instance, &count, null);
-            if (rc != Success) return rc;
-            if (count > MaxPhysicalDevices) return InitializationFailed;
-            var physical = new nint[count];
-            fixed (nint* pointer = physical)
-            {
-                rc = enumerate(s.Instance, &count, pointer);
-                if (rc != Success) return rc;
-            }
-            if (count > physical.Length) return InitializationFailed;
-            Array.Resize(ref physical, (int)count);
-            var tokens = new ulong[count];
-            for (int i = 0; i < tokens.Length; i++) tokens[i] = Token((uint)s.Token);
-            s.PhysicalTokens = tokens;
-            s.PhysicalDevices = physical;
+            if (_sessions.Count == 0) NativeLibrary.Free(_library);
+            else _logger.LogWarning("Vulkan teardown quarantined {Sessions} active sessions", _sessions.Count);
         }
-        var available = (uint)s.PhysicalTokens!.Length;
-        if (output == 0)
-        {
-            WriteCount(task, countAddress, available);
-            return Success;
-        }
-        uint written = Math.Min(ReadCount(task, countAddress), available);
-        if (written != 0)
-        {
-            if (s.Mode == SessionMode.HalInstance)
-            {
-                Span<ulong> wrappers = stackalloc ulong[(int)written];
-                for (int i = 0; i < wrappers.Length; i++)
-                    wrappers[i] = DispatchableOutput(s, task, DirectVulkanDispatchKind.PhysicalDevice, s.PhysicalTokens[i]);
-                Write(task, output, MemoryMarshal.AsBytes(wrappers));
-            }
-            else Write(task, output, MemoryMarshal.AsBytes(s.PhysicalTokens.AsSpan(0, (int)written)));
-        }
-        WriteCount(task, countAddress, written);
-        return written < available ? Incomplete : Success;
-    }
-
-    private static void Query(FiberTask task, nint proc, nint physical, ulong output, int size)
-    {
-        Span<byte> bytes = stackalloc byte[size];
-        bytes.Clear();
-        fixed (byte* pointer = bytes)
-            ((delegate* unmanaged<nint, void*, void>)proc)(physical, pointer);
-        if (size == 824)
-        {
-            Put32(bytes, 0, Version10);
-            // Expose the smaller native/implemented bounds for the reviewed
-            // LP64 limits. Alignment and native resource requirements stay
-            // native. This is still not a conformant core feature/limit set.
-            ClampProperty(bytes, 300, MaxImageSide); // maxImageDimension2D
-            ClampProperty(bytes, 312, 1); // maxImageArrayLayers
-            ClampProperty(bytes, 328, MaxPushBytes);
-            ClampProperty(bytes, 332, MaxAllocations);
-            ClampProperty(bytes, 360, 1); // maxBoundDescriptorSets
-            ClampProperty(bytes, 572, 1); // maxViewports
-            ClampProperty(bytes, 576, MaxImageSide); // maxViewportDimensions[0]
-            ClampProperty(bytes, 580, MaxImageSide); // maxViewportDimensions[1]
-            ClampProperty(bytes, 660, MaxImageSide); // maxFramebufferWidth
-            ClampProperty(bytes, 664, MaxImageSide); // maxFramebufferHeight
-            ClampProperty(bytes, 668, 1); // maxFramebufferLayers
-            ClampProperty(bytes, 688, 1); // maxColorAttachments
-        }
-        Write(task, output, bytes);
-    }
-
-    private static void ClampProperty(Span<byte> bytes, int offset, uint limit) =>
-        Put32(bytes, offset, Math.Min(U32(bytes, offset), limit));
-
-    private static int Queues(Session s, FiberTask task, nint physical, ulong countAddress, ulong output)
-    {
-        var query = (delegate* unmanaged<nint, uint*, void*, void>)s.Queues;
-        uint count = 0;
-        query(physical, &count, null);
-        if (count > MaxQueueFamilies) return InitializationFailed;
-        if (output != 0)
-        {
-            count = Math.Min(count, ReadCount(task, countAddress));
-            Span<byte> bytes = stackalloc byte[(int)count * 24];
-            bytes.Clear();
-            uint capacity = count;
-            if (count != 0)
-            {
-                fixed (byte* pointer = bytes) query(physical, &count, pointer);
-                if (count > capacity) return InitializationFailed;
-                // sparseBinding disabled: never advertise a sparse queue bit.
-                for (int i = 0; i < count; i++)
-                {
-                    Put32(bytes, i * 24, U32(bytes, i * 24) & ~8u);
-                    Put32(bytes, i * 24 + 4, Math.Min(U32(bytes, i * 24 + 4), 1u));
-                }
-                Write(task, output, bytes[..((int)count * 24)]);
-            }
-        }
-        WriteCount(task, countAddress, count);
-        return Success;
-    }
-
-    [StructLayout(LayoutKind.Explicit, Size = 40)]
-    private struct QueueCreateInfo
-    {
-        [FieldOffset(0)] public uint SType;
-        [FieldOffset(20)] public uint Family;
-        [FieldOffset(24)] public uint Count;
-        [FieldOffset(32)] public float* Priorities;
-    }
-
-    [StructLayout(LayoutKind.Explicit, Size = 72)]
-    private struct DeviceCreateInfo
-    {
-        [FieldOffset(0)] public uint SType;
-        [FieldOffset(8)] public void* Next;
-        [FieldOffset(20)] public uint QueueCount;
-        [FieldOffset(24)] public QueueCreateInfo* Queues;
-        [FieldOffset(48)] public uint ExtensionCount;
-        [FieldOffset(56)] public byte** Extensions;
-    }
-
-    [StructLayout(LayoutKind.Explicit, Size = 56)]
-    private struct BufferCreateInfo
-    {
-        [FieldOffset(0)] public uint SType;
-        [FieldOffset(24)] public ulong Size;
-        [FieldOffset(32)] public uint Usage;
-    }
-
-    private static uint U32(ReadOnlySpan<byte> b, int offset) =>
-        BinaryPrimitives.ReadUInt32LittleEndian(b[offset..]);
-    private static ulong U64(ReadOnlySpan<byte> b, int offset) =>
-        BinaryPrimitives.ReadUInt64LittleEndian(b[offset..]);
-
-    private int CreateLogicalDevice(Session s, FiberTask task, nint physical, ulong info, ulong allocator, ulong output)
-    {
-        if (allocator != 0 || s.Devices.Count >= MaxDevices) return InitializationFailed;
-        Span<byte> bytes = stackalloc byte[72];
-        Read(task, info, bytes);
-        if (U32(bytes, 0) != 3 || U32(bytes, 16) != 0 ||
-            U32(bytes, 20) != 1)
-            return InitializationFailed;
-        if (U32(bytes, 32) != 0) return LayerNotPresent;
-        uint extensionCount = U32(bytes, 48);
-        if (!TryExtensions(task, extensionCount, U64(bytes, 56), AvailableDeviceExtensions(s, physical), out var enabled))
-            return ExtensionNotPresent;
-        ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
-        if (!ReadGuestFeatureRequest(s, task, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2))
-            return FeatureNotPresent;
-        NativeSync2Path sync2Path = sync2 ? NativeSync2(s, physical) : NativeSync2Path.None;
-        if (sync2 && sync2Path == NativeSync2Path.None) return FeatureNotPresent;
-        ulong queueAddress = U64(bytes, 24);
-        Read(task, queueAddress, bytes[..40]);
-        if (U32(bytes, 0) != 2 || U64(bytes, 8) != 0 || U32(bytes, 16) != 0 || U32(bytes, 24) != 1)
-            return InitializationFailed;
-        uint family = U32(bytes, 20);
-        float priority = BitConverter.UInt32BitsToSingle(ReadCount(task, U64(bytes, 32)));
-        if (!float.IsFinite(priority) || priority < 0 || priority > 1) return InitializationFailed;
-
-        // Only a known, existing queue family can reach the host driver.
-        var query = (delegate* unmanaged<nint, uint*, void*, void>)s.Queues;
-        uint count = 0;
-        query(physical, &count, null);
-        if (count > MaxQueueFamilies || family >= count) return InitializationFailed;
-        Span<byte> queues = stackalloc byte[(int)count * 24];
-        queues.Clear();
-        uint capacity = count;
-        fixed (byte* pointer = queues) query(physical, &count, pointer);
-        if (count > capacity || family >= count || U32(queues, (int)family * 24 + 4) == 0)
-            return InitializationFailed;
-
-        bytes[..8].Clear();
-        Write(task, output, bytes[..8]);
-        ulong token = Token((uint)s.Token);
-        var queue = new QueueCreateInfo { SType = 2, Family = family, Count = 1, Priorities = &priority };
-        var ci = new DeviceCreateInfo { SType = 3, QueueCount = 1, Queues = &queue };
-        nint handle = 0;
-        int rc;
-        Span<byte> nativeFeature = stackalloc byte[24];
-        InitHeader(nativeFeature, (uint)DirectVulkanStruct.PhysicalDeviceSynchronization2Features);
-        Put32(nativeFeature, 16, sync2 ? 1u : 0u);
-        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, feature = nativeFeature)
-        {
-            byte** nativeExtensions = stackalloc byte*[2];
-            if (nativeBufferAlignment != 0) nativeExtensions[ci.ExtensionCount++] = extension;
-            if (sync2Path == NativeSync2Path.Khr) nativeExtensions[ci.ExtensionCount++] = syncExt;
-            if (ci.ExtensionCount != 0) ci.Extensions = nativeExtensions;
-            if (sync2) ci.Next = feature;
-            rc = ((delegate* unmanaged<nint, void*, void*, nint*, int>)s.CreateDevice)(physical, &ci, null, &handle);
-        }
-        if (rc != Success) return rc;
-        if (handle == 0) return InitializationFailed;
-        // The Vulkan loader/driver exports destruction even if a device-specific
-        // symbol cannot be resolved.
-        var destroy = DeviceProc(s, handle, "vkDestroyDevice\0"u8);
-        if (destroy == 0) destroy = Proc(s.Instance, "vkDestroyDevice\0"u8);
-        if (destroy == 0) return InitializationFailed;
-        Device device;
-        try { device = new Device(handle, destroy) { Extensions = enabled }; }
-        catch
-        {
-            ((delegate* unmanaged<nint, void*, void>)destroy)(handle, null);
-            throw;
-        }
-        bool initialized;
-        try
-        {
-            device.CreateBuffer = DeviceProc(s, handle, "vkCreateBuffer\0"u8);
-            device.DestroyBuffer = DeviceProc(s, handle, "vkDestroyBuffer\0"u8);
-            device.BufferRequirements = DeviceProc(s, handle, "vkGetBufferMemoryRequirements\0"u8);
-            initialized = device.CreateBuffer != 0 && device.DestroyBuffer != 0 && device.BufferRequirements != 0 &&
-                InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)) &&
-                InitializeCommands(s, device) && InitializeSync(s, device, U32(queues, (int)family * 24 + 8)) && InitializeImages(s, device, physical) && InitializeGraphics(s, device) && InitializeCache(s, device) && InitializeDescriptors(s, device) && InitializeVertex(s, device) && InitializeDynamic(s, device) && InitializeCompute(s, device) && InitializeIndirect(s, device) && InitializePush(s, device);
-            if (initialized && (enabled & GuestExtension.BindMemory2) != 0)
-            {
-                device.BindBuffer2 = DeviceProc(s, handle, "vkBindBufferMemory2\0"u8);
-                device.BindImage2 = DeviceProc(s, handle, "vkBindImageMemory2\0"u8);
-                initialized = device.BindBuffer2 != 0 && device.BindImage2 != 0;
-            }
-            if (initialized && (enabled & GuestExtension.Maintenance3) != 0)
-            {
-                device.GetDescriptorLayoutSupport = DeviceProc(s, handle, "vkGetDescriptorSetLayoutSupport\0"u8);
-                initialized = device.GetDescriptorLayoutSupport != 0;
-            }
-            if (initialized && sync2) initialized = InitializeSync2(s, device, sync2Path);
-            if (initialized && nativeBufferAlignment != 0)
-            {
-                device.GetHostPointerProperties = DeviceProc(s, handle, "vkGetMemoryHostPointerPropertiesEXT\0"u8);
-                initialized = device.GetHostPointerProperties != 0;
-                device.NativeBufferAlignment = nativeBufferAlignment;
-            }
-        }
-        catch { CloseDevice(device); throw; }
-        if (!initialized)
-        {
-            CloseDevice(device);
-            return InitializationFailed;
-        }
-        try
-        {
-            s.Devices.Add(token, device);
-            WriteDispatchable(s, task, output, DirectVulkanDispatchKind.Device, token);
-        }
-        catch { s.Devices.Remove(token); CloseDevice(device); throw; }
-        return Success;
-    }
-
-    private int CreateBuffer(Session s, Device device, FiberTask task, ulong info, ulong allocator, ulong output)
-    {
-        if (allocator != 0 || device.Buffers.Count >= MaxBuffers) return InitializationFailed;
-        Span<byte> bytes = stackalloc byte[56];
-        Read(task, info, bytes);
-        ulong size = U64(bytes, 24);
-        uint usage = U32(bytes, 32);
-        // Vulkan 1.0 core usage only; exclusive sharing, no sparse/external
-        // memory or other extensions. Limit resource size in this prototype.
-        if (U32(bytes, 0) != 12 || U64(bytes, 8) != 0 || U32(bytes, 16) != 0 ||
-            size == 0 || size > 16 * 1024 * 1024 || usage == 0 || (usage & ~0x1ffu) != 0 ||
-            U32(bytes, 36) != 0 || U32(bytes, 40) != 0)
-            return InitializationFailed;
-        bytes[..8].Clear();
-        Write(task, output, bytes[..8]);
-        ulong token = Token((uint)s.Token);
-        var ci = new BufferCreateInfo { SType = 12, Size = size, Usage = usage };
-        ulong buffer = 0;
-        int rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)device.CreateBuffer)(device.Handle, &ci, null, &buffer);
-        if (rc != Success) return rc;
-        if (buffer == 0) return InitializationFailed;
-        MemoryRequirements requirements = default;
-        ((delegate* unmanaged<nint, ulong, MemoryRequirements*, void>)device.BufferRequirements)(device.Handle, buffer, &requirements);
-        // Keep the driver's original memory type indices while masking out
-        // types this bridge cannot allocate. This does not alter native bind ABI.
-        uint supportedTypes = 0;
-        for (int i = 0; i < device.MemoryTypes.Length; i++)
-            if ((device.MemoryTypes[i].Flags & ~0xfu) == 0)
-                supportedTypes |= 1u << i;
-        requirements.TypeBits &= supportedTypes;
-        if (requirements.Size < size || !IsPowerOfTwo(requirements.Alignment) || requirements.TypeBits == 0)
-        {
-            ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer, null);
-            return InitializationFailed;
-        }
-        try
-        {
-            device.Buffers.Add(token, new Buffer(buffer, size, usage, requirements));
-            BinaryPrimitives.WriteUInt64LittleEndian(bytes, token);
-            Write(task, output, bytes[..8]);
-        }
-        catch
-        {
-            device.Buffers.Remove(token);
-            ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer, null);
-            throw;
-        }
-        return Success;
+        if (_importedAllocations != 0) _logger.LogInformation("Vulkan shared host imports {Imports}, direct guest mappings {Mappings}", _importedAllocations, _directMaps);
+        if (_recordingPeak != 0) _logger.LogInformation("Vulkan SMP native recording peak concurrency {Peak}", _recordingPeak);
+        if (_manifest != null) File.Delete(_manifest);
     }
 }
 #endif

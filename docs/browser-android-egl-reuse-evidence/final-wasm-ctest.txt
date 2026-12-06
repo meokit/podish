@@ -1,0 +1,14 @@
+Internal ctest changing into directory: /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64
+Test project /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64
+    Start 1: aarch64_builder_semantics
+1/4 Test #1: aarch64_builder_semantics ........   Passed    0.12 sec
+    Start 2: aarch64_instructions
+2/4 Test #2: aarch64_instructions .............   Passed    0.10 sec
+    Start 3: aarch64_mmu
+3/4 Test #3: aarch64_mmu ......................   Passed    0.05 sec
+    Start 4: aarch64_wasm_jit
+4/4 Test #4: aarch64_wasm_jit .................   Passed    0.18 sec
+
+100% tests passed, 0 tests failed out of 4
+
+Total Test time (real) =   0.45 sec

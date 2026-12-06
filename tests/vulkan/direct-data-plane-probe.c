@@ -161,8 +161,13 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     for (unsigned i = 0; i < sizeof(features); ++i)
         featureBytes[i] = 0xff;
     vkGetPhysicalDeviceFeatures(physical, &features);
-    for (unsigned i = 0; i < sizeof(features); ++i)
-        CHECK(featureBytes[i] == 0);
+    CHECK(features.robustBufferAccess == VK_TRUE && features.independentBlend == VK_TRUE);
+    for (unsigned i = sizeof(VkBool32); i < sizeof(features); ++i)
+        if (i < offsetof(VkPhysicalDeviceFeatures, independentBlend) ||
+            i >= offsetof(VkPhysicalDeviceFeatures, independentBlend) + sizeof(VkBool32))
+            CHECK(featureBytes[i] == 0);
+    // Keep the old data-plane fixture on the feature-disabled path.
+    features.independentBlend = VK_FALSE;
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
     CHECK(props.deviceName[0] && mp.memoryTypeCount && props.limits.nonCoherentAtomSize);
     if (seed == 0)
@@ -195,12 +200,13 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
                               .pQueueCreateInfos = &qci,
                               .pEnabledFeatures = &features};
     VkDevice device = NULL;
-    features.robustBufferAccess = VK_TRUE;
+    features.robustBufferAccess = 2;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     features.robustBufferAccess = VK_FALSE;
     features.sparseBinding = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     features.sparseBinding = VK_FALSE;
+    features.robustBufferAccess = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
 #ifdef PODISH_VK_HAL_WRAPPERS
     CHECK(HAL_WRAPPER_WORDS(device)[0] == PODISH_HAL_MAGIC);

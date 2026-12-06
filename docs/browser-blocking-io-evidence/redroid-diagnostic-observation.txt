@@ -1,0 +1,36 @@
+T+0s Preparing runtime: Starting a new, temporary guest.
+T+2s Session started · waiting for display: Guest session created. Android cold boot can take several minutes.
+CONSOLE warning [16:20:29.020] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=11.11 11.11 boot_completed= surfaceflinger=81 zygote=92 system_server= dex2oat=
+CONSOLE warning [16:20:35.469] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/zygote64(   92): option[50]=-Xfingerprint:redroid/redroid_arm64_only/redroid_arm64_only:13/TQ3A.230805.001.S1/eng.frank.20240527.134411:userdebug/test-keys
+CONSOLE warning [16:20:39.199] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/SurfaceFlinger(   81): Connecting HAL display 1
+CONSOLE warning [16:20:39.744] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/SurfaceFlinger(   81): Dispatching display hotplug event displayId=0, connected=1
+CONSOLE warning [16:20:42.344] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Control message: Processed ctl.start for 'bootanim' from pid: 81 (/system/bin/surfaceflinger)
+CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+34s First frame received: Observed a 540 × 320 Wayland frame. Android boot completion and input are not verified.
+T+34s real guest frame captured
+CONSOLE warning [16:20:52.255] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=35.31 35.31 boot_completed= surfaceflinger=81 zygote=92 system_server= dex2oat=
+CONSOLE warning [16:21:16.945] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=59.15 59.15 boot_completed= surfaceflinger=81 zygote=92 system_server= dex2oat=
+CONSOLE warning [16:21:41.851] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=84.22 84.22 boot_completed= surfaceflinger=81 zygote=92 system_server= dex2oat=
+CONSOLE warning [16:22:05.708] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] D/Zygote  (   92): Forked child process 278
+CONSOLE warning [16:22:06.393] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=108.77 108.77 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:22:30.659] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=133.11 133.11 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:22:54.659] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/SystemServer(  278): Entered the Android system server!
+CONSOLE warning [16:22:54.874] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=157.34 157.34 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:23:19.026] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=181.49 181.49 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:23:43.105] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=205.55 205.55 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:24:07.172] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=229.62 229.62 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:24:31.811] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=254.24 254.24 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:24:56.266] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=278.74 278.74 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:25:20.717] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=303.11 303.11 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:25:45.058] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=327.47 327.47 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:26:09.644] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=352.09 352.09 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:26:26.041] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/SystemServer(  278): Reading configuration...
+CONSOLE warning [16:26:33.687] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=376.10 376.10 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:26:49.745] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityManager(  278): Memory class: 256
+CONSOLE warning [16:26:57.999] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=400.42 400.42 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:27:22.399] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=424.86 424.86 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:27:46.309] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=448.72 448.72 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:28:10.811] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=473.22 473.22 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+CONSOLE warning [16:28:34.991] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=497.47 497.47 boot_completed= surfaceflinger=81 zygote=278 92 system_server= dex2oat=
+RESULT first_frame_seconds=34 final_status=First frame received
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.

@@ -1,0 +1,27 @@
+#version 450
+layout(local_size_x=1,local_size_y=1,local_size_z=1) in;
+layout(set=0,binding=3) uniform U0 { vec4 value; } u0[24];
+layout(set=1,binding=3) uniform U1 { vec4 value; } u1[24];
+layout(set=2,binding=3) uniform U2 { vec4 value; } u2[24];
+layout(set=3,binding=7,std430) buffer OutputData { vec4 value; } outputData;
+void main() {
+    outputData.value =
+        u0[0].value*1.0 + u0[1].value*2.0 + u0[2].value*3.0 + u0[3].value*4.0 +
+        u0[4].value*5.0 + u0[5].value*6.0 + u0[6].value*7.0 + u0[7].value*8.0 +
+        u0[8].value*9.0 + u0[9].value*10.0 + u0[10].value*11.0 + u0[11].value*12.0 +
+        u0[12].value*13.0 + u0[13].value*14.0 + u0[14].value*15.0 + u0[15].value*16.0 +
+        u0[16].value*17.0 + u0[17].value*18.0 + u0[18].value*19.0 + u0[19].value*20.0 +
+        u0[20].value*21.0 + u0[21].value*22.0 + u0[22].value*23.0 + u0[23].value*24.0 +
+        u1[0].value*25.0 + u1[1].value*26.0 + u1[2].value*27.0 + u1[3].value*28.0 +
+        u1[4].value*29.0 + u1[5].value*30.0 + u1[6].value*31.0 + u1[7].value*32.0 +
+        u1[8].value*33.0 + u1[9].value*34.0 + u1[10].value*35.0 + u1[11].value*36.0 +
+        u1[12].value*37.0 + u1[13].value*38.0 + u1[14].value*39.0 + u1[15].value*40.0 +
+        u1[16].value*41.0 + u1[17].value*42.0 + u1[18].value*43.0 + u1[19].value*44.0 +
+        u1[20].value*45.0 + u1[21].value*46.0 + u1[22].value*47.0 + u1[23].value*48.0 +
+        u2[0].value*49.0 + u2[1].value*50.0 + u2[2].value*51.0 + u2[3].value*52.0 +
+        u2[4].value*53.0 + u2[5].value*54.0 + u2[6].value*55.0 + u2[7].value*56.0 +
+        u2[8].value*57.0 + u2[9].value*58.0 + u2[10].value*59.0 + u2[11].value*60.0 +
+        u2[12].value*61.0 + u2[13].value*62.0 + u2[14].value*63.0 + u2[15].value*64.0 +
+        u2[16].value*65.0 + u2[17].value*66.0 + u2[18].value*67.0 + u2[19].value*68.0 +
+        u2[20].value*69.0 + u2[21].value*70.0 + u2[22].value*71.0 + u2[23].value*72.0;
+}

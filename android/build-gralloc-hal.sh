@@ -25,6 +25,8 @@ fi
 mkdir -p -- "$3"
 build_dir="$(cd -- "$3" && pwd -P)"
 source_dir="$(mktemp -d "$build_dir/gralloc-android.XXXXXX")"
+# The build root may be inside a source worktree; isolate patch application.
+git -C "$source_dir" init -q
 git -C "$source_dir" apply --include='gralloc-podish/*' \
     "$android_dir/patches/vendor/redroid/0003-add-podish-linear-gralloc.patch"
 "$cc" -O2 -shared -Wall -Wextra -Werror -Wl,--no-undefined \

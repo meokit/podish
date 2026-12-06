@@ -1,0 +1,27 @@
+log Podish browser-wasm host starting
+log Podish.Core, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null
+info [podish/browser] .NET runtime ready
+info [podish/browser] runtime info Podish.Core loaded: Podish.Core
+info [podish/browser] booting imported rootfs {label: rootfs.tar, bytes: 986112}
+warning [17:58:31.184] [WARN] Podish.Core.PodishContext: Falling back to public DNS because host DNS servers could not be resolved.
+  ____           _ _     _
+ |  _ \ ___   __| (_)___| |__
+ | |_) / _ \ / _` | / __| '_ \
+ |  __/ (_) | (_| | \__ \ | | |
+ |_|   \___/ \__,_|_|___/_| |_|
+ x86 Linux in your browser — powered by WebAssembly
+ GitHub: https://github.com/meokit/podish
+ AltStore: https://github.com/meokit/podish-altstore
+Please choose a custom rootfs to continue.
+Reading rootfs.tar...
+Booting rootfs.tar (0.9 MB)...
+/proc/meminfo: readable (1 byte probe)
+/proc/pressure/memory: open errno=2 (No such file or directory)
+/proc/pressure/cpu: open errno=2 (No such file or directory)
+/proc/self/oom_score_adj: open errno=2 (No such file or directory)
+/sys/module/lowmemorykiller/parameters/adj: open errno=2 (No such file or directory)
+/sys/module/lowmemorykiller/parameters/minfree: open errno=2 (No such file or directory)
+/sys/fs/cgroup/memory/memory.pressure_level: open errno=2 (No such file or directory)
+/dev/memcg/memory.pressure_level: open errno=2 (No such file or directory)
+PASS lmkd capability probe
+[process exited: 0]

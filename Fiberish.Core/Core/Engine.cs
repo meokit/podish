@@ -725,6 +725,40 @@ public partial class Engine : IGuestCpu, IDisposable
         return segmentCount;
     }
 
+    // Synchronous preflight for bounded device staging. Resolve each page
+    // with the same read/write permission and fault rules as Copy*User,
+    // without copying data or returning a host pointer. This is not a pin:
+    // callers must remain in the scheduler-owned synchronous operation
+    // and revalidate identity before copying (no async continuation).
+    internal unsafe bool PrepareUserIoRange(ulong address, ulong length, bool write)
+    {
+        if (!IsUserRange(address, length)) return false;
+#if FIBER_AARCH64_SMP
+        if (KernelScheduler.IsParallelSyscallEngine(this))
+        {
+            while (length != 0)
+            {
+                int count = (int)Math.Min(length, 256UL * 1024);
+                if (!(write ? CanCopyToParallelGuest(address, count) : CanCopyFromParallelGuest(address, count)))
+                    return false;
+                address += (uint)count; length -= (uint)count;
+            }
+            return true;
+        }
+#endif
+        EnsureAddressSpaceSynchronized();
+        while (length != 0)
+        {
+            var pointer = ResolveUserPointer(address, write);
+            if (pointer == null && TryResolveUserAccessFault(address, write))
+                pointer = ResolveUserPointer(address, write);
+            if (pointer == null) return false;
+            ulong count = Math.Min(length, (ulong)LinuxConstants.PageSize - (address & LinuxConstants.PageOffsetMask));
+            address += count; length -= count;
+        }
+        return true;
+    }
+
     public unsafe bool CopyToUser(ulong vaddr, ReadOnlySpan<byte> data)
     {
         if (!IsUserRange(vaddr, (uint)data.Length)) return false;
@@ -1140,6 +1174,19 @@ public partial class Engine : IGuestCpu, IDisposable
         AssertNotDisposed();
         X86Native.SetCodeCacheBudgetBytes(State, bytes);
     }
+
+#if PODISH_AARCH64_HOT_PROFILE && FIBER_GUEST_AARCH64
+    internal unsafe string? DumpAArch64HotProfile()
+    {
+        if (!IsAArch64) return null;
+        var buf = new byte[8192];
+        fixed (byte* p = buf)
+        {
+            var n = AArch64Native.DumpHotProfile(State, p, (nuint)buf.Length);
+            return n < 0 ? null : Encoding.UTF8.GetString(buf, 0, n);
+        }
+    }
+#endif
 
     public unsafe string? DumpStats()
     {

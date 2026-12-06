@@ -54,6 +54,14 @@ if [[ ${PODISH_VK_DATA_PLANE:-0} == 1 ]]; then
 fi
 if [[ ${PODISH_VK_PROMOTED:-0} == 1 ]]; then
     probe=direct-promoted-probe.c
+    if [[ ${PODISH_VK_STOCK_DRAW:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_DRAW); fi
+fi
+if [[ ${PODISH_VK_LIMITS_PROBE:-0} == 1 ]]; then extra+=(-DPODISH_VK_LIMITS_PROBE); fi
+if [[ ${PODISH_VK_IMAGE_LIMITS_PROBE:-0} == 1 ]]; then extra+=(-DPODISH_VK_IMAGE_LIMITS_PROBE); fi
+if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
+    extra+=(-DPODISH_VK_INFLIGHT_CLOSE)
+    if [[ ${PODISH_VK_CARDINALITY_CLOSE:-0} == 1 ]]; then extra+=(-DPODISH_VK_CARDINALITY_CLOSE); fi
+    run_extra+=(--log-level info --log-file "$tmp/engine.log")
 fi
 if [[ ${PODISH_VK_HAL_WRAPPERS:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_HAL_WRAPPERS)
@@ -79,5 +87,48 @@ ASM
     -nostdlib -fuse-ld=lld "${extra[@]}" -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 \
     -Wl,-e,_start -pie "$tmp/start.S" "$here/$probe" \
     "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" -o "$root/probe"
+if [[ -n "${PODISH_VK_READY_GRAPHICS_LOG:-}" ]]; then
+    run_extra+=(--log-level info --log-file "$PODISH_VK_READY_GRAPHICS_LOG")
+fi
 PODISH_KOSMICKRISP_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private \
     "${run_extra[@]}" --rootfs "$root" -- /probe
+
+if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
+    # Require host evidence from an actual VK_NOT_READY observation under
+    # the owner close gate and matching native device destruction.
+    grep 'Direct Vulkan owner closed with native fence NOT_READY' "$tmp/engine.log"
+    grep 'Direct Vulkan deferred native device retired and destroyed' "$tmp/engine.log"
+    # Match every observed in-flight close to retirement of the same
+    # opaque device token; do not infer success from an unrelated close.
+    sed -n 's/.*owner closed with native fence NOT_READY.*(device \([0-9]*\)).*/\1/p' "$tmp/engine.log" | sort > "$tmp/closed"
+    charged_objects=3
+    if [[ ${PODISH_VK_CARDINALITY_CLOSE:-0} == 1 ]]; then charged_objects=256; fi
+    sed -n "s/.*owner closed with native fence NOT_READY.*(device \([0-9]*\)); native memory objects=$charged_objects bytes=[1-9][0-9]*.*/\1/p" "$tmp/engine.log" | sort > "$tmp/charged"
+    diff -u "$tmp/closed" "$tmp/charged"
+    sed -n 's/.*deferred native device retired and destroyed (device \([0-9]*\)); native memory objects=0 bytes=0.*/\1/p' "$tmp/engine.log" | sort > "$tmp/retired"
+    diff -u "$tmp/closed" "$tmp/retired"
+fi
+
+
+if [[ -n "${PODISH_VK_READY_GRAPHICS_LOG:-}" ]]; then
+    # Native observation and retirement must refer to the same actual queue.
+    sed -n 's/.*ready graphics native fence NOT_READY.*(queue \([0-9]*\)) domain=\([0-9]*\).*/\1 \2/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-running"
+    sed -n 's/.*ready graphics retired by actual native fence (queue \([0-9]*\)) domain=\([0-9]*\).*/\1 \2/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-retired"
+    test -s "$tmp/graphics-running"
+    diff -u "$tmp/graphics-running" "$tmp/graphics-retired"
+    grep 'Direct Vulkan ready graphics native fence NOT_READY' "$PODISH_VK_READY_GRAPHICS_LOG"
+    grep 'Direct Vulkan ready graphics retired by actual native fence' "$PODISH_VK_READY_GRAPHICS_LOG"
+fi
+
+# Optional acceptance requires two genuinely submitted native fences in
+# flight at the same time, and a distinct successful retirement for each.
+if [[ "${PODISH_VK_REQUIRE_TWO_INFLIGHT:-0}" == 1 ]]; then
+    test -n "${PODISH_VK_READY_GRAPHICS_LOG:-}"
+    sed -n 's/.*ready graphics two native fences NOT_READY (queue \([0-9]*\)) submissions=\([0-9]*\),\([0-9]*\).*/\1 \2 \3/p' "$PODISH_VK_READY_GRAPHICS_LOG" |
+        awk '{print $1, $2; print $1, $3}' | sort > "$tmp/graphics-pairs"
+    sed -n 's/.*ready graphics concurrent item retired (queue \([0-9]*\)) submission=\([0-9]*\).*/\1 \2/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-pair-retired"
+    test -s "$tmp/graphics-pairs"
+    diff -u "$tmp/graphics-pairs" "$tmp/graphics-pair-retired"
+    grep 'Direct Vulkan ready graphics two native fences NOT_READY' "$PODISH_VK_READY_GRAPHICS_LOG"
+    grep 'Direct Vulkan ready graphics concurrent item retired' "$PODISH_VK_READY_GRAPHICS_LOG"
+fi

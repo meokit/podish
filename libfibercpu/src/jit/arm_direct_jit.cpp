@@ -15,6 +15,9 @@
 #include "aarch64/decoder.h"
 #include "aarch64/dispatch.h"
 #include "aarch64/operation_binding.h"
+#if FIBERCPU_AARCH64_HOT_PROFILE
+#include "aarch64/hot_profile.h"
+#endif
 #if FIBERCPU_AARCH64_WASM_JIT
 #include "jit/arm_wasm_builder.h"
 #include "jit/wasm_runtime.h"
@@ -98,18 +101,74 @@ class ArmWasmArena {
 public:
     ~ArmWasmArena() { ArmTable().ReleaseArena(this); }
 
-    HandlerFunc Compile(BasicBlock& block, bool region, uint16_t rearm_threshold) {
+    HandlerFunc Compile(BasicBlock& block, bool region, uint16_t rearm_threshold
+#if FIBERCPU_AARCH64_HOT_PROFILE
+                        ,
+                        aarch64::HotProfile* profile
+#endif
+    ) {
+        auto& table = ArmTable();
+#if FIBERCPU_AARCH64_HOT_PROFILE
+        if (profile) ++profile->attempts;
+#endif
+        // The single owner cannot change table occupancy while building
+        // bytes. Retain the old local-victim policy without doing wasted
+        // builder work for an arena that has no installable slot.
+        const bool full = table.Size() && table.LiveSlots() == table.Size();
+        const int victim = full ? table.NextVictim(this) : -1;
+        if (full && victim < 0) {
+#if FIBERCPU_AARCH64_HOT_PROFILE
+            if (profile) ++profile->denied;
+#endif
+            return nullptr;
+        }
+#if FIBERCPU_AARCH64_HOT_PROFILE
+        arm_jit::ArmWasmCompileStats stats;
+        const auto build_start = profile ? aarch64::ProfileClock::now() : aarch64::ProfileClock::time_point{};
+        const auto bytes =
+            CompileArmWasmBlock(block, &aarch64::detail::FiberArmJitLeave, {}, region, profile ? &stats : nullptr);
+        const auto build_ns = profile ? aarch64::ProfileNs(build_start) : 0;
+        if (profile) {
+            profile->build_ns += build_ns;
+            ++profile->stops[stats.stop];
+            if (stats.stop == 2)
+                ++profile->unsupported_prefix[unsigned(aarch64::detail::DecodeFields(stats.stop_word).kind)];
+            if (bytes.empty()) {
+                ++profile->empty;
+                ++profile->empty_stops[stats.stop];
+            }
+            profile->bytes += bytes.size();
+        }
+#else
         const auto bytes = CompileArmWasmBlock(block, &aarch64::detail::FiberArmJitLeave, {}, region);
+#endif
         if (bytes.empty()) return nullptr;
 
-        auto& table = ArmTable();
-        int slot = table.Acquire(kArmWasmTableCapacity, &block, this);
-        const bool evicting = slot < 0;
-        if (evicting) {
-            slot = table.NextVictim(this);
-            if (slot < 0) return nullptr;
+        int slot = full ? victim : table.Acquire(kArmWasmTableCapacity, &block, this);
+        const bool evicting = full;
+        if (slot < 0) {
+#if FIBERCPU_AARCH64_HOT_PROFILE
+            if (profile) {
+                ++profile->denied;
+                profile->denied_build_ns += build_ns;
+            }
+#endif
+            return nullptr;
         }
-        if (!fiber_wasm_compile_and_install(slot, bytes.data(), int(bytes.size()))) {
+#if FIBERCPU_AARCH64_HOT_PROFILE
+        const auto install_start = profile ? aarch64::ProfileClock::now() : aarch64::ProfileClock::time_point{};
+#endif
+        const bool installed = fiber_wasm_compile_and_install(slot, bytes.data(), int(bytes.size()));
+#if FIBERCPU_AARCH64_HOT_PROFILE
+        if (profile) {
+            profile->install_ns += aarch64::ProfileNs(install_start);
+            if (installed)
+                ++profile->installs;
+            else
+                ++profile->install_failure;
+        }
+#endif
+        if (!installed) {
             if (!evicting) table.Release(slot, &block);
             return nullptr;
         }
@@ -127,6 +186,10 @@ public:
 }  // namespace arm_jit
 
 #if FIBERCPU_AARCH64_WASM_JIT
+#if FIBERCPU_AARCH64_HOT_PROFILE
+void aarch64::ProfileGlobalWasmEntry(uintptr_t slot) { arm_jit::ArmTable().ProfileEntry(slot); }
+std::string ArmWasmGlobalProfile() { return arm_jit::ArmTable().ProfileSnapshot(); }
+#endif
 void ArmWasmJitOnBlockInvalidate(aarch64::detail::BasicBlock& block) {
     const int slot = static_cast<int>(reinterpret_cast<uintptr_t>(block.header.entry));
     if (arm_jit::ArmTable().Release(slot, &block)) arm_jit::DetachWasmBlock(block, 0);
@@ -672,7 +735,12 @@ void ObserveArmDirectHotBlock(EmuState& engine, ArmBlock& block) {
     if (block.flags & ArmBlock::FastJitFlag) return;
 #if FIBERCPU_AARCH64_WASM_JIT
     const auto rearm_threshold = std::max<uint16_t>(HotThreshold(engine), 64);
-    const auto entry = jit->arena.Compile(block, region, rearm_threshold);
+    const auto entry = jit->arena.Compile(block, region, rearm_threshold
+#if FIBERCPU_AARCH64_HOT_PROFILE
+                                          ,
+                                          engine.arm_hot_profile.get()
+#endif
+    );
 #elif FIBERCPU_AARCH64_JIT_X64
     const auto entry = jit->arena.Compile(block, region);
 #else
@@ -773,7 +841,18 @@ void InitializeArmDirectBlock(EmuState& engine, ArmBlock& block) {
         }
     }
 #endif
-    if (CanCompile(block.Word(0))) {
+    const bool eligible = CanCompile(block.Word(0));
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    if (auto* p = engine.arm_hot_profile.get()) {
+        if (eligible)
+            ++p->eligible_blocks;
+        else {
+            ++p->ineligible_blocks;
+            ++p->ineligible[unsigned(DecodeFields(block.Word(0)).kind)];
+        }
+    }
+#endif
+    if (eligible) {
         block.header.chain.jit_hot_count = HotThreshold(engine);
 #if !FIBERCPU_AARCH64_WASM_JIT
         if (engine.mmu.code_cache().run_options->native_jit) block.flags |= ArmBlock::NativeJitEligibleFlag;

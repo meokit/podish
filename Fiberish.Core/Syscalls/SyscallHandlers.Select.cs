@@ -201,6 +201,25 @@ public partial class SyscallManager
 
         // 2. Await
         if (task == null) return -(int)Errno.EPERM;
+#if PODISH_BOOT_PROFILE
+        if (timeoutMs >= 500 && task.IsBootProfileGraphicsTask)
+        {
+            var descriptors = new List<string>();
+            for (uint i = 0; i < Math.Min(nfds, 4u); i++)
+            {
+                var pfd = ReadStruct<Pollfd>(engine, fdsAddr + i * (uint)Marshal.SizeOf<Pollfd>());
+                if (sm.FDs.TryGetValue(pfd.Fd, out var file))
+                    descriptors.Add($"{pfd.Fd}:{file.IoInode?.GetType().Name}:{file.GetBestEffortPath()}:{pfd.Events:x}");
+            }
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            var result = await new PollAwaitable(task, sm.FDs, fdsAddr, nfds, timeoutMs);
+            if (result == 0)
+                Logger.LogWarning("[boot profile graphics poll] pid={Pid} tid={Tid} exe={Exe} nfds={Nfds} fds={Fds} timeout_ms={Timeout} elapsed_ms={Elapsed:F1}",
+                    task.PID, task.TID, task.Process.ExecutablePath, nfds, string.Join(",", descriptors),
+                    timeoutMs, System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+            return result;
+        }
+#endif
         return await new PollAwaitable(task, sm.FDs, fdsAddr, nfds, timeoutMs);
     }
 

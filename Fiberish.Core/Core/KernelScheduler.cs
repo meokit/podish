@@ -17,6 +17,9 @@ namespace Fiberish.Core;
 public partial class KernelScheduler : IDisposable
 {
     private const int DefaultInstructionLimit = 10_000_000;
+    // The single browser worker also services timers and HTTP/SAB completions.
+    // Bound the instruction interval before other runnable tasks get a turn.
+    private const int BrowserAArch64InstructionLimit = 1_000_000;
     private const int InteractiveBurstBudget = 3;
     private const int InteractiveInstructionLimit = 250_000;
     private const int LatencySensitiveInstructionLimit = 1_000_000;
@@ -705,6 +708,9 @@ public partial class KernelScheduler : IDisposable
 
     private void EnqueueReadyTask(FiberTask task)
     {
+#if PODISH_BOOT_PROFILE
+        task.BootProfileReadySince = Stopwatch.GetTimestamp();
+#endif
         if (ShouldUseForegroundQueue(task))
             _foregroundRunQueue.Enqueue(task);
         else
@@ -945,6 +951,11 @@ public partial class KernelScheduler : IDisposable
         return CurrentTask;
     }
 
+    // Completion observers are lifetime bookkeeping rather than guest-task
+    // continuations. The scheduler-wide context remains deliverable even
+    // when the observed guest task is retiring.
+    internal SynchronizationContext AsyncSyscallCompletionContext => _synchronizationContext;
+
     private SynchronizationContext GetSynchronizationContextFor(FiberTask? task)
     {
         return task?.GetOrCreateSynchronizationContext() ?? _synchronizationContext;
@@ -994,6 +1005,9 @@ public partial class KernelScheduler : IDisposable
         SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
         Logger.LogInformation("KernelScheduler started.");
         var exitReason = "running=false";
+#if PODISH_BOOT_PROFILE
+        var bootProfile = new BootProfile();
+#endif
 
         var startTick = _timerSystem.CurrentTick;
         _runStartTick = startTick;
@@ -1018,6 +1032,9 @@ public partial class KernelScheduler : IDisposable
             while (Running)
             {
                 _isInsideRunLoop = true;
+#if PODISH_BOOT_PROFILE
+                bootProfile.ReportIfDue(this);
+#endif
 
                 // Advance timer to current physical time (in ms)
                 var nowMs = startTick + _sw.ElapsedMilliseconds;
@@ -1074,7 +1091,13 @@ public partial class KernelScheduler : IDisposable
                     }
 
                     _isInsideRunLoop = false;
+#if PODISH_BOOT_PROFILE
+                    var waitStart = Stopwatch.GetTimestamp();
+#endif
                     WaitForEvent(waitTimeMs, infiniteWait);
+#if PODISH_BOOT_PROFILE
+                    bootProfile.RecordIdle(waitStart);
+#endif
                     continue;
                 }
 
@@ -1129,8 +1152,17 @@ public partial class KernelScheduler : IDisposable
                             ? InteractiveInstructionLimit
                             : HasForegroundLatencyGrace
                                 ? LatencySensitiveInstructionLimit
-                                : DefaultInstructionLimit;
+                                : OperatingSystem.IsBrowser() && task.CPU.IsAArch64
+                                    ? BrowserAArch64InstructionLimit
+                                    : DefaultInstructionLimit;
+#if PODISH_BOOT_PROFILE
+                        var sliceStart = Stopwatch.GetTimestamp();
+                        var readySince = task.BootProfileReadySince;
+#endif
                         task.RunSlice(instructionLimit);
+#if PODISH_BOOT_PROFILE
+                        bootProfile.RecordSlice(task, sliceStart, readySince);
+#endif
                     }
                     finally
                     {
