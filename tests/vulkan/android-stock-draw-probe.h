@@ -13,6 +13,7 @@
 #include "shaders/descriptor-uniform-minima-spirv.h"
 #include "shaders/eac-signed-edge-spirv.h"
 #include "shaders/etc2-edge-spirv.h"
+#include "shaders/graphics-storage-read-spirv.h"
 #include "shaders/instanced-mesh-spirv.h"
 #include "shaders/interpolation-spirv.h"
 #include "shaders/mip-chain-spirv.h"
@@ -36,6 +37,10 @@ static void wide_uniform_value(unsigned i, float* a) {
     a[1] = (i % 7 + 1) / 512.0f;
     a[2] = (i % 5 + 1) / 512.0f;
     a[3] = (i % 11 + 1) / 1024.0f;
+}
+static void graphics_storage_value(unsigned i, float* a) {
+    const float values[3][4] = {{.25f, .125f, .5f, .25f}, {.125f, .25f, .125f, .5f}, {.5f, .25f, .25f, .25f}};
+    memcpy(a, values[i], 16);
 }
 static uint32_t wide_sample_pixel(unsigned layer, unsigned x, unsigned y) {
     uint32_t r = 24 + 5 * layer + 16 * x + 8 * y, g = 16 + 3 * layer + 8 * x + 32 * y,
@@ -135,11 +140,17 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int sparseVertex = viewportMode == vertexResourceBase + 13 || wideStride;
     const int wideVaryings = viewportMode == vertexResourceBase + 15;
     const int wideUniforms = viewportMode == vertexResourceBase + 16;
+    const int graphicsDynamicStorage = viewportMode == vertexResourceBase + 23;
+    const int graphicsStorage = viewportMode == vertexResourceBase + 22 || graphicsDynamicStorage;
+    const int wideBuffers = wideUniforms || graphicsStorage;
+    const unsigned wideCount = graphicsStorage ? 3 : 72;
+    const VkDescriptorType graphicsStorageType =
+        graphicsDynamicStorage ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     const int wideArray = viewportMode == vertexResourceBase + 19;
     const int wideCombined = viewportMode == vertexResourceBase + 17 || wideArray;
     const int wideSeparate = viewportMode == vertexResourceBase + 18;
     const int wideSamples = wideCombined || wideSeparate;
-    const int uvStreams = wideVaryings || wideUniforms || wideSamples;
+    const int uvStreams = wideVaryings || wideBuffers || wideSamples;
     const int wideMesh = wideVertex || sparseVertex || uvStreams;
     // Column-major matrix: rotate 90 degrees, scale by .5, translate.
     const float matrixTransform[16] = {0, -.5f, 0, 0, .5f, 0, 0, 0, 0, 0, 1, 0, .25f, -.125f, 0, 1};
@@ -995,26 +1006,34 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         CHECK(vkCreateSampler(device, &sci, NULL, &sampler) == VK_SUCCESS);
         VkDeviceSize fragmentOffset = 0;
-        if (vertexUniform || wideUniforms) {
+        if (vertexUniform || wideBuffers) {
             VkPhysicalDeviceProperties pp;
             vkGetPhysicalDeviceProperties(physical, &pp);
-            VkDeviceSize alignment = pp.limits.minUniformBufferOffsetAlignment;
+            VkDeviceSize alignment =
+                graphicsStorage ? pp.limits.minStorageBufferOffsetAlignment : pp.limits.minUniformBufferOffsetAlignment;
             CHECK(alignment && alignment <= 65536);
             if (dynamicArray)
                 CHECK(pp.limits.maxDescriptorSetUniformBuffersDynamic >= 8);
-            if (wideUniforms) {
-                CHECK(pp.limits.maxPerStageDescriptorUniformBuffers >= 36 &&
-                      pp.limits.maxDescriptorSetUniformBuffers >= 72);
+            if (wideBuffers) {
+                if (wideUniforms)
+                    CHECK(pp.limits.maxPerStageDescriptorUniformBuffers >= 36 &&
+                          pp.limits.maxDescriptorSetUniformBuffers >= 72);
+                if (graphicsStorage)
+                    CHECK(pp.limits.maxPerStageDescriptorStorageBuffers >= 3 &&
+                          pp.limits.maxDescriptorSetStorageBuffers >= 3);
+                if (graphicsDynamicStorage)
+                    CHECK(pp.limits.maxDescriptorSetStorageBuffersDynamic >= 3);
                 dynamicStep = alignment < 32 ? 32 : (uint32_t)alignment;
             }
             fragmentOffset = uniformShared ? 16 : alignment < vertexBytes ? vertexBytes : alignment;
             if (dynamicUniform)
                 dynamicStep = alignment < 32 ? 32 : (uint32_t)alignment;
             VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                     .size = wideUniforms     ? 74 * dynamicStep
+                                     .size = wideBuffers      ? (wideCount + 2) * dynamicStep
                                              : dynamicUniform ? 5 * dynamicStep + 32
                                                               : fragmentOffset + 16,
-                                     .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+                                     .usage = graphicsStorage ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                                                              : VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
             CHECK(vkCreateBuffer(device, &bi, NULL, &uniformBuffer) == VK_SUCCESS);
             vkGetBufferMemoryRequirements(device, uniformBuffer, &req);
             for (type = 0; type < mp.memoryTypeCount &&
@@ -1030,12 +1049,15 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             void* mapped;
             CHECK(vkMapMemory(device, uniformMemory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
             const float transform[4] = {.5f, .5f, .25f, -.125f}, tint[4] = {.5f, .75f, 1, .625f};
-            if (wideUniforms) {
+            if (wideBuffers) {
                 float* values = mapped;
-                for (unsigned j = 0; j < 74 * dynamicStep / 4; ++j)
+                for (unsigned j = 0; j < (wideCount + 2) * dynamicStep / 4; ++j)
                     values[j] = -99;
-                for (unsigned j = 0; j < 72; ++j)
-                    wide_uniform_value(j, values + (j + 1) * dynamicStep / 4);
+                for (unsigned j = 0; j < wideCount; ++j)
+                    if (graphicsStorage)
+                        graphics_storage_value(j, values + (j + 1) * dynamicStep / 4);
+                    else
+                        wide_uniform_value(j, values + (j + 1) * dynamicStep / 4);
             } else {
                 memcpy(mapped, matrixUniform ? matrixTransform : transform, vertexBytes);
                 memcpy((uint8_t*)mapped + fragmentOffset, tint, 16);
@@ -1088,6 +1110,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             bindings[bindingCount++] = (VkDescriptorSetLayoutBinding){1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 36,
                                                                       VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         }
+        if (graphicsStorage) {
+            bindings[bindingCount++] = (VkDescriptorSetLayoutBinding){
+                0, graphicsStorageType, 2, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+            bindings[bindingCount++] =
+                (VkDescriptorSetLayoutBinding){1, graphicsStorageType, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        }
         VkDescriptorSetLayoutCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                               .bindingCount = bindingCount,
                                               .pBindings = bindings};
@@ -1100,6 +1128,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         VkDescriptorPoolSize sizes[3] = {{bindings[0].descriptorType, 1}, {bindings[1].descriptorType, 1}};
         unsigned sizeCount = separate ? 2 : 1;
+        if (graphicsStorage)
+            sizes[sizeCount++] = (VkDescriptorPoolSize){graphicsStorageType, 3};
         if (wideUniforms)
             sizes[sizeCount++] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 72};
         if (vertexUniform)
@@ -1179,6 +1209,23 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                                               .descriptorCount = 36,
                                                               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                                                               .pBufferInfo = &wideInfos[i * 36]};
+        }
+        if (graphicsStorage) {
+            for (unsigned i = 0; i < 3; ++i)
+                wideInfos[i] =
+                    (VkDescriptorBufferInfo){uniformBuffer, graphicsDynamicStorage ? 0 : (i + 1) * dynamicStep, 16};
+            writes[writeCount++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                                          .dstSet = descriptorSet,
+                                                          .dstBinding = 0,
+                                                          .descriptorCount = 2,
+                                                          .descriptorType = graphicsStorageType,
+                                                          .pBufferInfo = &wideInfos[0]};
+            writes[writeCount++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                                          .dstSet = descriptorSet,
+                                                          .dstBinding = 1,
+                                                          .descriptorCount = 1,
+                                                          .descriptorType = graphicsStorageType,
+                                                          .pBufferInfo = &wideInfos[2]};
         }
         vkUpdateDescriptorSets(device, writeCount, writes, 0, NULL);
         dynamicLayouts[0] = setLayout;
@@ -1655,6 +1702,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.pCode = vertex_texture_lod_vert;
         sm.codeSize = sizeof(vertex_texture_lod_vert);
     }
+    if (graphicsStorage) {
+        sm.pCode = graphics_storage_read_vert;
+        sm.codeSize = sizeof(graphics_storage_read_vert);
+    }
     if (wideUniforms) {
         sm.pCode = descriptor_uniform_graphics_vert;
         sm.codeSize = sizeof(descriptor_uniform_graphics_vert);
@@ -1751,6 +1802,17 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     if (wideMesh) {
         sm.pCode = wideVaryings ? wide_varyings_frag : wide_vertex_frag;
         sm.codeSize = wideVaryings ? sizeof(wide_varyings_frag) : sizeof(wide_vertex_frag);
+    }
+    if (graphicsStorage) {
+        sm.pCode = graphics_storage_read_frag;
+        sm.codeSize = sizeof(graphics_storage_read_frag);
+#ifdef PODISH_VK_DIRECT_PROMOTED
+        VkShaderModuleCreateInfo unsupported = sm;
+        unsupported.pCode = graphics_storage_write_unsupported_frag;
+        unsupported.codeSize = sizeof(graphics_storage_write_unsupported_frag);
+        VkShaderModule bad = VK_NULL_HANDLE;
+        CHECK(vkCreateShaderModule(device, &unsupported, NULL, &bad) != VK_SUCCESS && !bad);
+#endif
     }
     if (wideUniforms) {
         sm.pCode = descriptor_uniform_graphics_frag;
@@ -1889,6 +1951,27 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         stages[1].module = valid;
         vkDestroyShaderModule(device, other, NULL);
     }
+    if (graphicsStorage) {
+        VkDescriptorSetLayoutBinding wrongBindings[] = {
+            {0, graphicsStorageType, 2, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {1, graphicsStorageType, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
+        VkDescriptorSetLayoutCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                              .bindingCount = 3,
+                                              .pBindings = wrongBindings};
+        VkDescriptorSetLayout wrongSet;
+        CHECK(vkCreateDescriptorSetLayout(device, &di, NULL, &wrongSet) == VK_SUCCESS);
+        VkPipelineLayoutCreateInfo li = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &wrongSet};
+        VkPipelineLayout wrongLayout;
+        CHECK(vkCreatePipelineLayout(device, &li, NULL, &wrongLayout) == VK_SUCCESS);
+        gpi.layout = wrongLayout;
+        VkPipeline rejected = VK_NULL_HANDLE;
+        CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &rejected) != VK_SUCCESS && !rejected);
+        gpi.layout = layout;
+        vkDestroyPipelineLayout(device, wrongLayout, NULL);
+        vkDestroyDescriptorSetLayout(device, wrongSet, NULL);
+    }
     if (wideArray) {
         // Array declaration is matched as well as the statically indexed element.
         VkDescriptorSetLayoutBinding binding = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 47,
@@ -1972,6 +2055,53 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
                                        .commandBufferCount = 1};
     VkCommandBuffer cmd = NULL;
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    if (graphicsStorage) {
+        // Eight bytes is a legal descriptor range but is not enough for
+        // the reflected vec4 load. Poison before native recording of draw.
+        VkDescriptorBufferInfo shortInfo = {uniformBuffer, graphicsDynamicStorage ? 0 : dynamicStep, 8};
+        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                      .dstSet = descriptorSet,
+                                      .dstBinding = 0,
+                                      .descriptorCount = 1,
+                                      .descriptorType = graphicsStorageType,
+                                      .pBufferInfo = &shortInfo};
+        vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+        CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+        VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                        .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .image = image,
+                                        .subresourceRange = range};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        VkClearValue clear = {.color.float32 = {0, 0, 1, 1}};
+        VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                     .renderPass = pass,
+                                     .framebuffer = frame,
+                                     .renderArea = {.extent = {side, side}},
+                                     .clearValueCount = 1,
+                                     .pClearValues = &clear};
+        vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        uint32_t offsets[] = {dynamicStep, 2 * dynamicStep, 3 * dynamicStep};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet,
+                                graphicsDynamicStorage ? 3 : 0, graphicsDynamicStorage ? offsets : NULL);
+        vkCmdBindVertexBuffers(cmd, 0, 2, meshBuffers, meshOffsets);
+        vkCmdBindIndexBuffer(cmd, meshIndex, meshIndexOffset, VK_INDEX_TYPE_UINT16);
+        vkCmdDrawIndexed(cmd, 6, 1, 1, -1, 0);
+        vkCmdEndRenderPass(cmd);
+        CHECK(vkEndCommandBuffer(cmd) != VK_SUCCESS);
+        vkFreeCommandBuffers(device, pool, 1, &cmd);
+        shortInfo.range = 16;
+        vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+    }
+#endif
     for (unsigned passNumber = 0; passNumber < (mixed ? 2u : 1u); passNumber++) {
         CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
         VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -2077,7 +2207,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         if (wideSamples)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, wideArray ? 2 : 4, wideSets, 0,
                                     NULL);
-        else if (sampled && !dynamicUniform)
+        else if (graphicsDynamicStorage) {
+            uint32_t offsets[] = {dynamicStep, 2 * dynamicStep, 3 * dynamicStep};
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 3, offsets);
+        } else if (sampled && !dynamicUniform)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
         if (dynamicShared) {
             uint32_t offset = dynamicStep;
@@ -2370,6 +2503,14 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                             color[2] += .125f * .125f;
                             color[3] += .25f * .125f;
                         }
+                        if (graphicsStorage) {
+                            float a[4], b[4], c[4];
+                            graphics_storage_value(0, a);
+                            graphics_storage_value(1, b);
+                            graphics_storage_value(2, c);
+                            for (unsigned ch = 0; ch < 4; ++ch)
+                                color[ch] = a[ch] + .75f * b[ch] + .5f * c[ch];
+                        }
                         if (wideUniforms) {
                             memset(color, 0, sizeof(color));
                             for (unsigned j = 0; j < 72; ++j) {
@@ -2600,22 +2741,25 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkDestroyImage(device, texture, NULL);
         vkFreeMemory(device, textureMemory, NULL);
     }
-    if (wideUniforms) {
+    if (wideBuffers) {
         float* data;
         CHECK(vkMapMemory(device, uniformMemory, 0, VK_WHOLE_SIZE, 0, (void**)&data) == VK_SUCCESS);
-        for (unsigned j = 0; j < 74 * dynamicStep / 4; ++j) {
+        for (unsigned j = 0; j < (wideCount + 2) * dynamicStep / 4; ++j) {
             unsigned slot = j / (dynamicStep / 4), channel = j % (dynamicStep / 4);
             float expected = -99;
-            if (slot >= 1 && slot <= 72 && channel < 4) {
+            if (slot >= 1 && slot <= wideCount && channel < 4) {
                 float a[4];
-                wide_uniform_value(slot - 1, a);
+                if (graphicsStorage)
+                    graphics_storage_value(slot - 1, a);
+                else
+                    wide_uniform_value(slot - 1, a);
                 expected = a[channel];
             }
             CHECK(data[j] == expected);
         }
         vkUnmapMemory(device, uniformMemory);
     }
-    if (vertexUniform || wideUniforms) {
+    if (vertexUniform || wideBuffers) {
         vkDestroyBuffer(device, uniformBuffer, NULL);
         vkFreeMemory(device, uniformMemory, NULL);
     }
@@ -2697,6 +2841,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         line(wideCombined ? "PASS: native sixteen vertex and sixteen fragment combined sampler/image descriptors, 32 "
                             "total, 576 pixels"
                           : "PASS: native sixteen separate sampled images and sixteen sampler descriptors, 576 pixels");
+    else if (graphicsStorage)
+        line(graphicsDynamicStorage ? "PASS: native read-only graphics dynamic SSBO, shared stage array and distinct "
+                                      "fragment binding, 576 pixels + guards"
+                                    : "PASS: native read-only graphics SSBO, shared stage array and distinct fragment "
+                                      "binding, 576 pixels + guards");
     else if (wideUniforms)
         line("PASS: native 36 vertex + 36 fragment uniform descriptor ranges simultaneously, textured 576 pixels");
     else if (wideVaryings)

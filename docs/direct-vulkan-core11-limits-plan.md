@@ -1999,10 +1999,10 @@ byte budget. Pure lower-host tests show aggregate stage-resource
 count is independently enforced even when both descriptor type
 limits permit another element. The documented 1025 layout cap
 remains necessary for the existing sparse active-element tests;
-it does not imply 1025 active resource records. Input attachments,
-broader storage image formats/counts, graphics SSBO access,
-compute sampled images, separate opaque arrays and dynamic/nonuniform
-descriptor indexing remain distinct semantic blockers. No core
+it does not imply 1025 active resource records. At this stage input attachments, broader storage image formats/counts,
+graphics SSBO access, compute sampled images, separate opaque arrays and
+dynamic/nonuniform descriptor indexing remained semantic blockers (see
+the following descriptor semantics slices). No core
 version or optional descriptor feature bits are raised.
 
 
@@ -2079,3 +2079,35 @@ barriers are both exercised. The old imageLoad path still passes.
 Dynamic compute LOD, separate compute samplers, compute opaque
 arrays and wider compute sampling domains remain outside this
 slice; descriptor capacity and feature bits are unchanged.
+
+### Read-only graphics storage buffers
+
+Vertex and fragment shaders can now use explicitly NonWritable
+flat vec4 float32/int32 storage-block members with static offsets
+and statically addressed descriptor arrays (both BufferBlock
+and negotiated StorageBuffer class). Stores/atomics and arbitrary
+pointer access remain excluded, and graphics descriptors must
+cover every reflected byte. Shared vertex/fragment descriptor
+addresses merge stage masks, declared counts and exact read
+intervals; native pipeline layout and draw-time descriptor
+binding/range checks use the storage (including dynamic storage)
+type, not uniform metadata. Reads are retained in the existing
+staging/retirement ShaderReads path, so conflicting GPU writes
+cannot alias these ranges. No graphics store/atomic feature
+is enabled. The native textured indexed fixture consumes a
+shared two-element storage array in both stages plus a distinct
+fragment SSBO, with three different ranges, validates 576
+foreground pixels and unchanged buffer guards. Ordinary and
+dynamic SSBO modes both pass; direct negative probes reject
+a fragment-write shader, omitted vertex stage and an eight-byte
+descriptor for a sixteen-byte member before native draw.
+
+Verification on KosmicKrisp driver 28: all three descriptor
+semantic probes pass via native token, stock Android loader/SMP
+and four concurrent HAL paths with native 1.1 ceiling.
+Native Core 2754 pass/1 skip, pinned-validator DirectVulkan
+264/264, Wayland 49/49, generator 10/10, fixed-registry
+matrix/LP64 ABI/38 compressed format audits pass. Original
+token draw/compute/transfer/synchronization and stock three-frame
+PGR1 presentation regressions pass with actual retirement/reacquire.
+No core version, byte budget or PGR1 ABI changes.

@@ -218,8 +218,8 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxDescriptorSetStorageImages | 24 | 1048576 | 2 | BLOCKER | two typed compute storage images |
 | limits.maxPerStageDescriptorInputAttachments | 4 | 1048576 | 1 | BLOCKER | one native RGBA8 color input attachment, RenderPass/RenderPass2 |
 | limits.maxDescriptorSetInputAttachments | 4 | 1048576 | 1 | BLOCKER | one native RGBA8 color input attachment; larger count/format domain pending |
-| limits.maxPerStageDescriptorStorageBuffers | 4 | 1048576 | 1025 | PASS | layout cap 1025; 4/25/56 actual native compute descriptors; graphics read blocker |
-| limits.maxDescriptorSetStorageBuffers | 24 | 1048576 | 1025 | PASS | 1025 declared sparse-layout support; 56 distinctly consumed across sets; graphics read blocker |
+| limits.maxPerStageDescriptorStorageBuffers | 4 | 1048576 | 1025 | PASS | layout cap 1025; 4/25/56 actual native compute descriptors; bounded graphics read-only |
+| limits.maxDescriptorSetStorageBuffers | 24 | 1048576 | 1025 | PASS | 1025 declared sparse-layout support; 56 distinctly consumed across sets; static/dynamic graphics read-only |
 | limits.maxPerStageResources | 128 | 4294967295 | 1025 | PASS | 128 active compute resources (72 UBO + 56 SSBO); 1025 declared sparse-layout capacity |
 | limits.maxDescriptorSetUniformBuffersDynamic | 8 | 32 | 8 | PASS | PhysicalProfile.DynamicUniforms / ordered offset snapshots |
 | limits.maxDescriptorSetStorageBuffersDynamic | 4 | 32 | 4 | PASS | PhysicalProfile.DynamicStorages / typed compute readback |

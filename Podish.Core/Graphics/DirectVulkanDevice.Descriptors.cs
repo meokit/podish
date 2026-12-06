@@ -648,13 +648,27 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static bool RecordGraphicsDescriptorReads(Device d, CommandBuffer c, GraphicsObject pipeline)
     {
-        if (!DirectVulkanCommandBudget.CanAddResources(c.Transfers.Count, pipeline.Uniforms.Length)) return false;
+        int records = pipeline.Uniforms.Length + pipeline.Storages.Sum(resource => resource.Accesses.Length);
+        if (!DirectVulkanCommandBudget.CanAddResources(c.Transfers.Count, records)) return false;
         foreach (var requirement in pipeline.Uniforms)
         {
             if (!UniformRange(d, c, pipeline, false, requirement, out var read)) return false;
             // CPU-supplied read-only data; reject overlap with GPU writes.
             c.ShaderReads.Add(read);
             c.Transfers.Add(new Transfer(read, null));
+        }
+        foreach (var resource in pipeline.Storages)
+        {
+            if (!TryBoundDescriptor(d, c, pipeline, false, resource.Address, resource.DeclaredCount,
+                7, resource.Stages, out var reference) || resource.MinimumBytes > reference.Range) return false;
+            foreach (var access in resource.Accesses)
+            {
+                if (!access.Read || access.Write ||
+                    !TryResourceRange(d, reference.A, reference.Offset + access.Offset, access.Length, 32u, out _, out var read))
+                    return false;
+                c.ShaderReads.Add(read);
+                c.Transfers.Add(new Transfer(read, null));
+            }
         }
         return RecordTextureReads(d, c, pipeline) && RecordInputAttachmentReads(d, c, pipeline);
     }

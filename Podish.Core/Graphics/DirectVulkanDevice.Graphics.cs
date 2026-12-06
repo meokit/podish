@@ -688,6 +688,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         var uniform = DirectVulkanShaderValidator.MergeUniforms(vertexShader.Uniforms, fragmentShader.Uniforms);
         foreach (var requirement in uniform)
             if (!ShaderDescriptorCompatible(d, layout, requirement.Address, requirement.DeclaredCount, 6, requirement.Stages)) return InitializationFailed;
+        var storageReads = DirectVulkanShaderValidator.MergeStorageReads(vertexShader.Storages, fragmentShader.Storages);
+        foreach (var resource in storageReads)
+            if (resource.Accesses.Any(access => access.Write || !access.Read) ||
+                !ShaderDescriptorCompatible(d, layout, resource.Address, resource.DeclaredCount, 7, resource.Stages))
+                return InitializationFailed;
         var inputs = fragmentShader.InputAttachments ?? [];
         if (inputs.Length != 0 && !inputAttachmentScope) return FeatureNotPresent;
         foreach (var input in inputs)
@@ -827,7 +832,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (handle != 0) DestroyGraphicsNative(d, GraphicsKind.Pipeline, handle);
             return rc;
         }
-        return SaveGraphics(d, task, token, f[6], GraphicsKind.Pipeline, handle, layoutToken, passToken, width, height, null, uniform, vertexLayout, dynamicMask, pushCoverage: pushRequired, subpassIndex: subpassIndex, viewMask: passViewMask, requiresInstanceZero: vertexShader.RequiresInstanceZero || fragmentShader.RequiresInstanceZero, samples: passSamples, hasDepth: passHasDepth, dynamicRendering: dynamicRendering, textureSamples: textures, colors: pipelineColors, colorCount: colorCount, layerIndex: vertexShader.LayerIndex, topology: topology, primitiveRestart: primitiveRestart, inputAttachments: inputs);
+        return SaveGraphics(d, task, token, f[6], GraphicsKind.Pipeline, handle, layoutToken, passToken, width, height, null, uniform, vertexLayout, dynamicMask, storage: storageReads, pushCoverage: pushRequired, subpassIndex: subpassIndex, viewMask: passViewMask, requiresInstanceZero: vertexShader.RequiresInstanceZero || fragmentShader.RequiresInstanceZero, samples: passSamples, hasDepth: passHasDepth, dynamicRendering: dynamicRendering, textureSamples: textures, colors: pipelineColors, colorCount: colorCount, layerIndex: vertexShader.LayerIndex, topology: topology, primitiveRestart: primitiveRestart, inputAttachments: inputs);
     }
 
     private static bool CanGraphicsRecord(Device d, CommandBuffer c) => (d.QueueFlags & 1) != 0 &&
@@ -1061,7 +1066,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanGraphicsRecord(d, c) || bindPoint != 0 || !ScopeExtent(d, c, out uint width, out uint height) ||
             !GetGraphics(d, token, GraphicsKind.Pipeline, out var pipeline) ||
             pipeline.Width != 0 && (pipeline.Width != width || pipeline.Height != height) ||
-            c.Level == 1 && (pipeline.Uniforms.Length != 0 || pipeline.TextureSamples.Length != 0 || pipeline.InputAttachments.Length != 0 || pipeline.Vertex != null || !pipeline.PushCoverage.IsEmpty || pipeline.DynamicMask != 0))
+            c.Level == 1 && (pipeline.Uniforms.Length != 0 || pipeline.TextureSamples.Length != 0 || pipeline.Storages.Length != 0 || pipeline.InputAttachments.Length != 0 || pipeline.Vertex != null || !pipeline.PushCoverage.IsEmpty || pipeline.DynamicMask != 0))
             return Poison(c);
         if (c.Rendering is { } scope)
         {

@@ -500,6 +500,46 @@ public sealed class DirectVulkanShaderTargetTests
     }
 
     [Fact]
+    public void PinnedValidatorReflectsAndMergesReadOnlyGraphicsStorageStages()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("GraphicsStorageReadShaderFixtures")!);
+        var shaders = new Dictionary<string, DirectVulkanShaderValidator.Shader>();
+        foreach (Match module in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u").Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            string fixture = module.Groups[1].Value;
+            if (fixture.Contains("unsupported"))
+            {
+                Assert.Equal(-8, rc);
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            Assert.Equal(2, shader!.Storages.Length);
+            Assert.All(shader.Storages, requirement =>
+            {
+                Assert.Equal(shader.Stage, requirement.Stages);
+                Assert.Equal(16u, requirement.MinimumBytes);
+                Assert.Equal(new DirectVulkanShaderValidator.StorageAccess(0, 16, true, false), Assert.Single(requirement.Accesses));
+            });
+            shaders.Add(fixture, shader);
+        }
+        Assert.Equal(2, shaders.Count);
+        var resources = DirectVulkanShaderValidator.MergeStorageReads(shaders["graphics_storage_read_vert"].Storages,
+            shaders["graphics_storage_read_frag"].Storages).ToDictionary(r => r.Address);
+        Assert.Equal(3, resources.Count);
+        Assert.Equal(1u, resources[new(0, 0, 0)].Stages);
+        Assert.Equal(17u, resources[new(0, 0, 1)].Stages);
+        Assert.Equal(2u, resources[new(0, 0, 1)].DeclaredCount);
+        Assert.Equal(16u, resources[new(0, 1, 0)].Stages);
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsComputeSamplerAndDistinctStorageWrite()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
