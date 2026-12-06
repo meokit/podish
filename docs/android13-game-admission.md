@@ -377,3 +377,117 @@ retina window, not game framebuffer):
 `bf2949ab795c27472b449bb84dd2f9b0d8e96f7e803fd8d1f270c25c22d10493`.
 QA status needs_review, not a game image. Subsequent P0/P1 game
 trials on Zink are NOT_RUN due to this common boot gate.
+
+## Final targeted Browser system confirmation trial
+
+Artifacts: `browser-modal/`, using the exact same virtual-device
+configuration, 180s am-start deadline and the opt-in
+`--dismiss-system-dialog`. No additional timeout extension.
+
+- First hardware client target at 153.331s, BOOT_READY at 192.880s,
+  install Success at 250.753s, app PID 1138 started at 287.460s.
+- `am start -W` returned Status ok / COLD / WaitTime 54260ms /
+  RC=0 at 306.132s. Actual Activity snapshots again show resumed,
+  visible and reported drawn, with `ImmersiveModeConfirmation`
+  holding the current window focus.
+- At 322.758–322.979s, guest UI hierarchy inspection reported no
+  exact `android:id/ok` candidate. The saved `system-modal.xml`
+  is the **filtered candidate list**, not necessarily an empty full
+  hierarchy. At 324.742s the host logged:
+  `GAME_HOST recognized system modal button not found; no touch`.
+  No coordinate was guessed, no secure setting changed, no touch
+  was injected. All remaining snapshots had the same modal focus.
+- DONE at 390.390s; actual final canvas saved at 391.139s. Outcome
+  **BLOCKED_AT_SYSTEM_DIALOG**, confirmed by the current parser.
+  No game PID fatal event/ANR was found in these observed logs, but
+  that is not a stability pass.
+
+| PNG | Dimensions | SHA256 | Review |
+|---|---|---|---|
+| browser-modal/boot-frame.png | 540×320 | 8bb8d3703f87548697023c99fb703669a649f9758b1359e270f7c7fbb743a399 | needs_review |
+| browser-modal/end-admission.png | 540×320 | 916ddbcbfad16f9f3e3efb0617909b4a09c4f8cca948e2ba6b76ab3ca7c8a043 | needs_review |
+
+Stop further identical admissions here. The remaining Browser gate
+requires a later separate visual review / approved deterministic
+system-modal touch target, as requested, before scripted game-scene
+input. The system modal is normal Android UI; do not label the game
+incompatible or conclude that every other Browser game would
+encounter it.
+
+## Final matrix
+
+APK preflight is distinct from real app admission. The complete
+40-pair structured matrix is in
+[results.json](android13-game-admission-evidence/results.json) and
+external `matrix.json` / `matrix.csv`.
+
+| Game | APK preflight | Native ANGLE | Native Zink | Browser ANGLE |
+|---|---|---|---|---|
+| SPD 3.3.8 | PASS | FAIL_APP_CRASH (shared platform fault) | BLOCKED_AT_BOOT | BLOCKED_AT_SYSTEM_DIALOG |
+| Mindustry 160.8 | PASS | NOT_RUN | NOT_RUN | NOT_RUN |
+| STK 1.5 | PASS | NOT_RUN | NOT_RUN | NOT_RUN |
+| Luanti 5.18.1 | PASS | NOT_RUN | NOT_RUN | NOT_RUN |
+| Godot Squash | PENDING_LOCAL_EXPORT | NOT_RUN | NOT_RUN | NOT_RUN |
+| Unciv 5.0.5 | PASS | NOT_RUN | NOT_RUN | NOT_RUN |
+| Godot TPS | PENDING_COMPATIBLE_STABLE_ENGINE_EXPORT | NOT_RUN | NOT_RUN | NOT_RUN |
+| GRID Autosport | PENDING_LICENSE | NOT_RUN | NOT_RUN | NOT_RUN |
+
+Native generated lightweight Vulkan / KosmicKrisp (trusted mode A)
+game trials are NOT_RUN: the controlled Godot Vulkan APK export is
+not yet built and STK's actual runtime Vulkan selection is not proven.
+Browser direct Vulkan is NOT_SUPPORTED. No software Vulkan control
+was run. All sound, game-scene input, sustained gameplay framing,
+pause/resume, save/re-entry and benchmark gates remain untested.
+
+The user requested future image QA instead of default AI review.
+All valid PNGs, including system and post-crash captures, are listed
+with SHA256, dimensions, timestamps, scene IDs and expected checks
+in the external `qa-review-plan.json`. Two 0-byte native guest
+screencap files are explicitly failed captures. Start later QA with
+`browser-modal/end-admission.png` and
+`browser-final/end-admission.png`. Only a later approved reviewer
+can establish whether those actual pixels show a game/menu and
+identify a normal system-confirmation touch target. There are no
+unverified files named menu or first-game-frame.
+
+## Resource diagnostics and reproduction
+
+These were diagnostic admissions, **not a performance comparison**.
+Observed peak host RSS among the periodic samples (native single
+CLI process, Browser sum of Chromium children) is 6.601 / 7.476 /
+5.479 GiB for native initial / native follow-up / Zink, and 3.748 /
+3.791 / 4.123 GiB for the three instrumented Browser admissions.
+Do not compare those measurements as steady-state usage: guest
+memory/FPS budgets, instrumentation and stage duration differ.
+Actual host CPU/RSS samples are in each `host.csv`; native initial
+`boot-sample.txt` is a separate diagnostic sample; Browser
+`console.log` retains existing scheduler/Binder/cache/memory profile
+observations. Game RSS, GPU busy time, real game frame timestamps and
+performance statistics are N/A. No screenshot, screen refresh, boot
+frame or Android gfxinfo value was converted to game FPS.
+
+The single-game and batch run commands are in the README; for the
+specific local artifacts on this host, the last Browser qualification
+can be replayed with a new independent directory:
+
+```sh
+root=$(cat /private/tmp/podish-game-admission-dir)
+out=$(mktemp -d /tmp/game-replay.XXXXXX)
+python3 tests/android/games/run.py --game shattered --backend browser-angle \
+  --dismiss-system-dialog \
+  --apk "$root/apks/ShatteredPD-v3.3.8-Android.apk" \
+  --build-tools "$HOME/Library/Android/sdk/build-tools/35.0.0" \
+  --wwwroot "$root/browser-diagnostic-publish/wwwroot" \
+  --base-image /private/tmp/podish-browser-gpu-display.eDTMNu/full-android-image-webgpu-fence/image.json \
+  --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --out "$out/browser"
+```
+
+Native exact executable argv, clone/config paths and environment are
+in `native-retry/config.json` and `native-zink/config.json`; use
+source fixture and library paths with the new output directory as
+described in the README. The immutable offline re-analysis of all
+actual admissions is `final-analysis/results.json` and
+`final-analysis/results.csv`, including earlier recorded and current
+parser status. The metadata-only batch is `preflight-batch/summary.csv`.
+All parser tests are synthetic and separate from these real logs.
