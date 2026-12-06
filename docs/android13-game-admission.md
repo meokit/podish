@@ -1652,3 +1652,38 @@ was resumed/drawn. The actual end screenshot was black apart
 from navigation. Status BLOCKED_AT_LAUNCH, no touch or game visual
 PASS, not a game-specific crash conclusion. This CTS tutorial
 option does not alter or dismiss that unrelated system error.
+
+The actual fresh SPD CTS trial `shattered-browser-cts-scene/`
+used the opt-in flag on the same fixed Browser publish and pinned
+signed APK. Its bounded execution finished normally with the
+runner's unsuccessful admission exit (1):
+
+* Framework ready at T+213.671 s, original setting read as the
+  empty string, requested value `confirmed`, actual readback
+  `confirmed`, initialization gate ready and restore policy
+  `discard_disposable_trial` in `guest-markers.log`.
+* Install and activity start returned 0 (T+269.118 and T+365.924 s).
+  The game's Activity was reported resumed, visible and drawn.
+  The focused window was instead `Application Error:
+  com.android.keychain` throughout the bounded scene admission,
+  including T+556.085 s. No immersive tutorial focus was observed
+  in these post-start checks.
+* Final host canvas capture (T+564.139 s, 540×320) in
+  `end-admission.png`, SHA256
+  `2a0425732f81840be5dac32ce90d4f755376fee4ecf8460625fd8f5ae3fc83ca`,
+  visibly contains the dimmed SPD title, introduction and Enter
+  the Dungeon button. No identifiable error-dialog button is
+  visible. The separate `manual-qa-review.json` documents the
+  visual entry-screen gate only.
+* `summary.json`: BLOCKED_AT_LAUNCH, scene NOT_RUN, no input,
+  compatibility false, performance N/A. The runner did not
+  dismiss the unrelated error, and no other settings were
+  changed by the CTS setup.
+
+This establishes that the explicit test-only tutorial preparation
+works; it does not establish gameplay. SPD and Unciv now share the
+observed platform window-focus blocker on this fixed Browser
+fixture. Further post-fix games on the unchanged fixture remain
+NOT_RUN rather than being labeled incompatible. A healthy
+ordinary framework/focus gate is required before further scene
+actions or benchmark sampling.
