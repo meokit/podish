@@ -200,6 +200,9 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
         ir2.attachment = 1;
         CHECK(create2(device, &ci, NULL, &bad) != VK_SUCCESS && !bad);
         ir2.attachment = 0;
+        ir2.aspectMask = 0;
+        CHECK(create2(device, &ci, NULL, &bad) != VK_SUCCESS && !bad);
+        ir2.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 #endif
         CHECK(create2(device, &ci, NULL, &pass) == VK_SUCCESS);
     }
@@ -342,6 +345,12 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layouts[1], 0, 1, &set, 0, NULL);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         if (bad) {
+            // End the native scope too: merely ending an active render
+            // pass would fail even if the invalid draw were accepted.
+            if (rp2)
+                end2(cmd, &se);
+            else
+                vkCmdEndRenderPass(cmd);
             CHECK(vkEndCommandBuffer(cmd) != VK_SUCCESS);
             vkFreeCommandBuffers(device, pool, 1, &cmd);
             continue;

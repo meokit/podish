@@ -114,7 +114,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 !ReadAttachmentReference2(task, U64(resolve, 24), resolveReference, colorCount + 1, DepthLayout, 6)))
                 return InitializationFailed;
             if (inputPass && (masks[i] != 0 || i == 1 &&
-                !ReadAttachmentReference2(task, U64(sub, 32), inputReference, 0, ShaderReadLayout, 1))) return InitializationFailed;
+                (!ReadAttachmentReference2(task, U64(sub, 32), inputReference, 0, ShaderReadLayout, 1) || U32(inputReference, 24) != 1))) return InitializationFailed;
             InitHeader(sub, 1000109002); Put32(sub, 24, masks[i]); Put32(sub, 40, colorCount);
             if (inputPass && i == 1) Put32(sub, 28, 1);
         }
