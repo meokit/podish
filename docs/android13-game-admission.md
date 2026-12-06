@@ -1553,3 +1553,76 @@ The five existing real Browser graphics regressions also pass
 (`browser-index-dirty-fix/*.log/png`). This is a separate
 functional state repair, not a change to the verified 0017
 SurfaceView root cause.
+
+### Post-fix actual lifecycle and first real game visual evidence
+
+With both WebGPU state repairs and the actual patched touchscreen
+fixture, the same normal Activity run
+`frame-lifecycle-browser-fixed-slots-index/` now has real 60+1
+consecutive monotonic producer GPU readback frames, exact expected
+visible host center color and barcode at both phase1 and touch
+checkpoints, and true Browser canvas DOWN/UP receipt. No guest
+input fallback was used. SurfaceFlinger finite layer histories
+contain 60 and 61 real actual-present rows; the whole-target
+WebGPU diagnostic has 226 submits and 226 completions (not game
+FPS). Neither the old missing-vertex-slot nor missing-index
+validation error appears. Normal HOME was attempted; the bounded
+guest PAUSE/STOP gate failed, so phase3/reentry/exit is not
+established and overall lifecycle remains BLOCKED_OR_FAILED.
+Do not repeat this blocked platform lifecycle path indefinitely.
+
+The first real SPD fixed-publish trial
+`shattered-browser-fixed-scene/` used the pinned official signed
+3.3.8 APK, real framework ready, actual package install and
+`am start -W` success. Manually reviewed actual
+`end-admission.png` is now the identifiable Shattered Pixel
+Dungeon title, intro text and Enter the Dungeon button, not a
+black/boot screenshot. The actual SF renderer is ANGLE WebGPU,
+and the actual application's SurfaceView exists; the game's
+own GL renderer string is not independently reported by this
+trial. Android's actual ImmersiveModeConfirmation still owns
+window focus, the hierarchy query did not return a usable XML,
+and the dimmed capture has no identifiable OK button. No touch
+was sent. Status BLOCKED_AT_SYSTEM_DIALOG, visual entry-screen
+gate verified only; no Warrior scene or gameplay/FPS claim.
+Actual manual-qa-review.json is separate from the default
+capture-only runner.
+
+A second fresh actual SPD run
+`shattered-browser-fixed-visual-modal/` reproduced the same
+visible real entry screen and focused Android confirmation.
+The hierarchy command returned, but the filtered exact
+android:id/ok result was empty (system-modal.xml); the saved
+actual final image still contains no identifiable system button.
+No click was sent; stop this unchanged blocker rather than
+repeat it. The opt-in scene runner handles both unavailable or
+empty exact hierarchy results by permitting review of the
+*current* screenshot only when the named normal confirmation
+owns focus and the real game is resumed/drawn. No blind tap,
+no secure settings change, and at most one reviewed modal
+touch per run. The existing default admission runner is
+unchanged.
+
+For a manually reviewed normal game scene smoke:
+```sh
+python3 tests/android/games/run-browser-scene.py --game shattered \
+  --out /tmp/new-spd-scene --apk "$PINNED_APK" --build-tools "$ANDROID_BUILD_TOOLS" \
+  --wwwroot "$FIXED_BROWSER_PUBLISH" --base-image "$PATCHED_BROWSER_IMAGE" \
+  --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+```
+Only the approved pinned GLES APKs are accepted. Each eligible
+current focused/resumed/drawn scene (or the exact ordinary
+system confirmation when mechanical selection failed) produces
+a screenshot and `scene-NN.request.json`. A reviewing operator
+can create the exact request plus `action:"tap"`, a descriptive
+`description`, guest `tap:[x,y]` and `target_box:[left,top,right,bottom]`
+in `scene-NN.approval.json`. The target must lie in the actual
+540×320 capture, and the target rectangle's pixels are checked
+again in the fresh before-action capture. Changed targets are
+not clicked. The operator may also finish with
+`action:"finish"` and a descriptive review, without input.
+Actual requests, screenshot hashes and action evidence are saved;
+the runner does not itself use a model or declare game or
+benchmark success. A fresh randomly generated scene is smoke
+only unless fixed seed/save and the complete scenario are
+independently established.

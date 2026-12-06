@@ -144,8 +144,9 @@ def browser(args, game, out, cfg, guest, probe_prepare=None, probe_hook=None, ap
                         if time.monotonic()-started>=180 and not markers:
                             cfg["guest_observability_missing"]=True
                             break
-                        if probe_hook:
-                            probe_hook(page,canvas,markers,images,captured_at,cfg,started)
+                        if probe_hook and probe_hook(page,canvas,markers,images,captured_at,cfg,started):
+                            log("GAME_HOST opt-in probe requested completion")
+                            break
                         if args.dismiss_system_dialog and modal_ready and not modal_attempted:
                             modal_attempted=True
                             raw="<hierarchy>"+"\n".join(modal_xml)+"</hierarchy>"

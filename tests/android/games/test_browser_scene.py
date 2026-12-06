@@ -1,0 +1,38 @@
+"""Synthetic operator approval guard tests, not actual game evidence."""
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from PIL import Image
+
+spec=importlib.util.spec_from_file_location("browser_scene",Path(__file__).with_name("run-browser-scene.py"))
+scene=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scene)
+
+
+class BrowserSceneTests(unittest.TestCase):
+    def test_review_must_match_request_and_target_bounds(self):
+        request={"game":"shattered","scene_id":"test","step":0,"image":"test.png",
+                 "sha256":"abc","guest_size":[540,320]}
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/"approval.json"
+            value={**request,"action":"tap","description":"Test only","tap":[20,20],"target_box":[10,10,30,30]}
+            path.write_text(json.dumps(value))
+            self.assertEqual(scene.approval(path,request),value)
+            path.write_text(json.dumps({**value,"sha256":"different"}))
+            self.assertIsNone(scene.approval(path,request))
+            path.write_text(json.dumps({**value,"tap":[31,20]}))
+            self.assertIsNone(scene.approval(path,request))
+
+    def test_changed_target_rejects_touch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            a,b=Path(temp)/"a.png",Path(temp)/"b.png"
+            im=Image.new("RGB",(540,320),(10,20,30));im.save(a)
+            im.putpixel((100,100),(30,40,50));im.save(b)
+            self.assertTrue(scene.region_matches(a,b,[0,0,30,30]))
+            self.assertFalse(scene.region_matches(a,b,[90,90,110,110]))
+
+
+if __name__=="__main__":
+    unittest.main()
