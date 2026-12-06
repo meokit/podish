@@ -48,6 +48,9 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
 
     public SilkRepository Repository { get; }
 
+    public override FileSystemCapacity GetCapacity() =>
+        FileSystemCapacity.ForHostPath(Repository.Options.LiveDataPath);
+
     public override Inode AllocInode()
     {
         lock (Lock)

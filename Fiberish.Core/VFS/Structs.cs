@@ -539,6 +539,8 @@ public abstract class SuperBlock
         _dentryLru.Clear();
     }
 
+    public virtual FileSystemCapacity GetCapacity() => default;
+
     public virtual Inode AllocInode()
     {
         throw new NotSupportedException();
@@ -3409,6 +3411,9 @@ public abstract class MappingBackedInode : Inode
     /// <summary>
     ///     Prepare backing file for host-mapped write (e.g. pre-extend EOF).
     /// </summary>
+    // Backends with explicit accounting may require the buffered write hook.
+    protected virtual bool UseHostMappedWriteV => true;
+
     protected virtual int PrepareHostMappedWrite(LinuxFile? linuxFile, long bufferLength, long offset) => 0;
 
     /// <summary>
@@ -3483,7 +3488,7 @@ public abstract class MappingBackedInode : Inode
         var hasLimit = TryGetFileWriteLimit(task, out var fileLimit);
         if (hasLimit && currentOffset >= fileLimit)
             return ValueTask.FromResult(iovs.Any(iov => iov.Len != 0) ? FileSizeLimitError(task) : 0);
-        var rc = SuperBlock.MemoryContext.HostMemoryMapGeometry.SupportsMappedFileBackend
+        var rc = UseHostMappedWriteV && SuperBlock.MemoryContext.HostMemoryMapGeometry.SupportsMappedFileBackend
             ? WriteVHostMapped(engine, file, iovs, fileLimit, ref currentOffset)
             : WriteVBuffered(engine, file, iovs, fileLimit, ref currentOffset);
 

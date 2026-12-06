@@ -71,6 +71,8 @@ public class HostSuperBlock : SuperBlock, IDentryCacheDropper
     }
 
     public string HostRoot { get; }
+
+    public override FileSystemCapacity GetCapacity() => FileSystemCapacity.ForHostPath(HostRoot);
     public HostfsMountOptions Options { get; }
     internal HostfsMetadataStore MetadataStore { get; }
 

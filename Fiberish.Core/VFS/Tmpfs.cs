@@ -116,6 +116,21 @@ public class TmpfsSuperBlock : IndexedMemorySuperBlock
         }
     }
 
+    public override FileSystemCapacity GetCapacity()
+    {
+        var memoryQuota = MemoryContext.MemoryQuotaBytes;
+        // The mount's actual size= limit and the runtime's actual shared
+        // memory quota both constrain tmpfs writes. Neither is removed.
+        var total = SizeLimitBytes > 0 ? SizeLimitBytes : memoryQuota;
+        if (memoryQuota > 0) total = Math.Min(total, memoryQuota);
+        if (total <= 0) return default;
+
+        var free = SizeLimitBytes > 0 ? Math.Max(0, SizeLimitBytes - UsedDataBytes) : total;
+        if (memoryQuota > 0)
+            free = Math.Min(free, Math.Max(0, memoryQuota - MemoryContext.GetTotalTrackedBytes()));
+        return FileSystemCapacity.FromBytes((ulong)total, (ulong)free, (ulong)free);
+    }
+
     public bool TryReserveDataBytes(long bytes)
     {
         if (bytes <= 0) return true;
@@ -210,6 +225,10 @@ public class TmpfsInode : IndexedMemoryInode
     internal bool BlocksNewWrites => HasWriteSeal || HasFutureWriteSeal;
     internal bool HasGrowSeal => (SealFlags & F_SEAL_GROW) != 0;
     internal bool HasSizeLimit => TmpfsSb.SizeLimitBytes > 0;
+
+    // A size-limited tmpfs must take the write path that reserves actual
+    // file growth. Keep the direct mapped path for unbounded tmpfs.
+    protected override bool UseHostMappedWriteV => !HasSizeLimit;
 
     protected override int PrepareHostMappedWrite(LinuxFile? linuxFile, long bufferLength, long offset)
     {

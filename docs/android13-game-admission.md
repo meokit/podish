@@ -611,3 +611,45 @@ admissions, not benchmarks.
   inverted (upside-down score and retry text). This is an actual rendered
   game frame with failed orientation QA, not evidence of correct gameplay.
   No input sequence, stable performance trial or game FPS was established.
+
+### Capacity contract for large Android APKs
+
+The old native STK install failed before game launch: the actual APK was
+175 MiB, while guest `df -k /data` reported 256 MiB total and 128 MiB
+available regardless of backing filesystem. The syscall implementation
+returned those fixed values for every statfs/fstatfs ABI. This prevented
+Android's genuine PackageInstaller space check from admitting an otherwise
+verified APK. The fixed 4.3-compatible Godot TPS GLES APK is even larger
+(466 MiB), so its metadata preflight is not a runtime admission.
+
+The capacity contract now queries the resolved mount's actual superblock.
+A quota-limited tmpfs reports the supported limit and actual accounted file
+usage, bounded by the runtime memory quota/headroom. An unconstrained tmpfs
+uses the runtime's real configured memory quota, if available. Overlay
+capacity comes from its writable upper; native SilkFS and hostfs use the
+actual backing volume's available/free capacity, not a different host
+volume. Unknown capacity is conservatively zero; no inode quota is invented.
+These values are converted to the same guest page-sized blocks for all
+statfs/fstatfs ABI variants. The original memory quota and Android's
+PackageInstaller check remain unchanged. Use `--fs-backend overlay-silkfs`
+for a separately allocated disk-backed admission where appropriate; report
+the actual distinct storage configuration and `df` output.
+
+Actual new stock Native ANGLE run `stk-native-angle-real-capacity/`
+used the distinct real `overlay-silkfs` backing. Guest `df` reported
+1,948,404,040 KiB total and 782,762,648 KiB available on that backing
+volume at the time of measurement. The unmodified PackageInstaller now
+returned `Success` / `INSTALL_RC=0`; the real activity started and became
+focused, and STK reported OpenGL ES 3.0 ANGLE Metal on Apple M5 Max, shader
+compilation and GLSL initialization. The subsequent guest SDLTimer thread
+exited with SIGILL, so this is a new separate guest app blocker, not a
+storage failure or gameplay PASS. The final screenshot shows Android
+wallpaper after app exit; the raw runner/guest logs and independent
+`qa-agent-review.json` are retained. No host crash or gameplay FPS was observed.
+
+The correct mixed-guest native build passed all six new statfs capacity
+cases (AArch64 and both i386 ABI widths), 1954 VFS/syscall and 256 Core
+regressions. An earlier broad run with an AArch64-only native binary was
+invalid for i386 instruction tests and aborted; it is not used as successful
+evidence. Raw test logs are `statfs-tests-mixed.log`,
+`statfs-vfs-syscalls-mixed.log`, and `statfs-core-mixed.log`.

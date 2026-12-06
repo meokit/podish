@@ -2211,99 +2211,82 @@ LocResolvedUtimens64:
         BinaryPrimitives.WriteUInt32LittleEndian(buffer.Slice(offset + 8), nsec);
     }
 
-    private static int GetFsMagic(Dentry dentry)
+    private static int GetFsMagic(SuperBlock superBlock)
     {
-        var fsName = dentry.SuperBlock.Type.Name;
-        return fsName switch
+        return superBlock.Type.Name switch
         {
             "tmpfs" => 0x01021994,
             "devtmpfs" => 0x01021994,
             "devpts" => 0x00001CD1,
             "proc" => 0x00009FA0,
             "sysfs" => 0x62656572,
-            "overlay" => unchecked(0x794C7630),
+            "overlay" => unchecked((int)0x794C7630),
             "hostfs" => 0x0000EF53,
             _ => 0x0000EF53
         };
     }
 
-    private static bool WriteAArch64Statfs(Engine engine, ulong addr, Dentry dentry)
+    private static int WriteStatfs(Engine engine, ulong addr, PathLocation location, bool wideI386 = false)
     {
-        const ulong blockSize = LinuxConstants.PageSize;
-        const ulong totalBlocks = 256 * 1024 * 1024 / blockSize;
-        Span<byte> buf = stackalloc byte[120];
-        buf.Clear();
-        BinaryPrimitives.WriteUInt64LittleEndian(buf, (uint)GetFsMagic(dentry));
-        BinaryPrimitives.WriteUInt64LittleEndian(buf[8..], blockSize);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf[16..], totalBlocks);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf[24..], totalBlocks / 2);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf[32..], totalBlocks / 2);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf[40..], 1_000_000);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf[48..], 900_000);
-        BinaryPrimitives.WriteUInt32LittleEndian(buf[56..], 0x78656D75);
-        BinaryPrimitives.WriteUInt32LittleEndian(buf[60..], 0x46535031);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf[64..], 255);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf[72..], blockSize);
-        return engine.CopyToUser(addr, buf);
-    }
+        var sb = location.Mount?.SB ?? location.Dentry!.SuperBlock;
+        var capacity = sb.GetCapacity();
+        const int blockSize = LinuxConstants.PageSize;
+        // Inode capacity is not supported by the current backends. Zero is
+        // the conservative unknown result, not a made-up inode quota.
+        const int fsid0 = 0x78656D75, fsid1 = 0x46535031;
+        uint flags = (location.Mount?.Flags ?? 0) & (LinuxConstants.MS_RDONLY | LinuxConstants.MS_NOSUID |
+            LinuxConstants.MS_NODEV | LinuxConstants.MS_NOEXEC);
+        if (engine.IsAArch64)
+        {
+            Span<byte> buf = stackalloc byte[120];
+            buf.Clear();
+            BinaryPrimitives.WriteUInt64LittleEndian(buf, (uint)GetFsMagic(sb));
+            BinaryPrimitives.WriteUInt64LittleEndian(buf[8..], blockSize);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf[16..], capacity.Blocks);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf[24..], capacity.FreeBlocks);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf[32..], capacity.AvailableBlocks);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf[56..], fsid0);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf[60..], fsid1);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf[64..], 255);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf[72..], blockSize);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf[80..], flags);
+            return engine.CopyToUser(addr, buf) ? 0 : -(int)Errno.EFAULT;
+        }
 
-    private static void WriteStatfs32(Engine engine, ulong addr, Dentry dentry)
-    {
-        const int blockSize = 4096;
-        const int totalBlocks = 256 * 1024 * 1024 / blockSize; // 256 MiB synthetic capacity
-        const int freeBlocks = totalBlocks / 2;
-        const int totalFiles = 1_000_000;
-        const int freeFiles = 900_000;
-        const int fsid0 = 0x78656D75; // "xemu"
-        const int fsid1 = 0x46535031; // "FSP1"
+        if (wideI386)
+        {
+            // i386 statfs64: sizeof(struct statfs64) = 84 bytes.
+            Span<byte> buf = stackalloc byte[84];
+            buf.Clear();
+            BinaryPrimitives.WriteInt32LittleEndian(buf, GetFsMagic(sb));
+            BinaryPrimitives.WriteInt32LittleEndian(buf[4..], blockSize);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf[8..], capacity.Blocks);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf[16..], capacity.FreeBlocks);
+            BinaryPrimitives.WriteUInt64LittleEndian(buf[24..], capacity.AvailableBlocks);
+            BinaryPrimitives.WriteInt32LittleEndian(buf[48..], fsid0);
+            BinaryPrimitives.WriteInt32LittleEndian(buf[52..], fsid1);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf[56..], 255);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf[60..], blockSize);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf[64..], flags);
+            return engine.CopyToUser(addr, buf) ? 0 : -(int)Errno.EFAULT;
+        }
 
-        Span<byte> buf = stackalloc byte[64];
-        buf.Clear();
-        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(0), GetFsMagic(dentry));
-        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(4), blockSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(8), totalBlocks);
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(12), freeBlocks);
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(16), freeBlocks);
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(20), totalFiles);
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(24), freeFiles);
-        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(28), fsid0);
-        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(32), fsid1);
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(36), 255); // f_namelen
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(40), blockSize); // f_frsize
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(44), 0); // f_flags
-        // f_spare[4] at [48..63] left as zero
-
-        engine.CopyToUser(addr, buf);
-    }
-
-    private static void WriteStatfs64(Engine engine, uint addr, Dentry dentry)
-    {
-        const int blockSize = 4096;
-        const ulong totalBlocks = 256UL * 1024UL * 1024UL / blockSize; // 256 MiB synthetic capacity
-        const ulong freeBlocks = totalBlocks / 2;
-        const ulong totalFiles = 1_000_000;
-        const ulong freeFiles = 900_000;
-        const int fsid0 = 0x78656D75; // "xemu"
-        const int fsid1 = 0x46535031; // "FSP1"
-
-        // i386 statfs64: sizeof(struct statfs64) = 84 bytes.
-        Span<byte> buf = stackalloc byte[84];
-        buf.Clear();
-        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(0), GetFsMagic(dentry));
-        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(4), blockSize);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf.Slice(8), totalBlocks);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf.Slice(16), freeBlocks);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf.Slice(24), freeBlocks);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf.Slice(32), totalFiles);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf.Slice(40), freeFiles);
-        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(48), fsid0);
-        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(52), fsid1);
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(56), 255); // f_namelen
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(60), blockSize); // f_frsize
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(64), 0); // f_flags
-        // f_spare[4] at [68..83] left as zero
-
-        engine.CopyToUser(addr, buf);
+        if (capacity.Blocks > uint.MaxValue || capacity.FreeBlocks > uint.MaxValue ||
+            capacity.AvailableBlocks > uint.MaxValue)
+            return -(int)Errno.EOVERFLOW;
+        Span<byte> narrow = stackalloc byte[64];
+        narrow.Clear();
+        BinaryPrimitives.WriteInt32LittleEndian(narrow, GetFsMagic(sb));
+        BinaryPrimitives.WriteInt32LittleEndian(narrow[4..], blockSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(narrow[8..], (uint)capacity.Blocks);
+        BinaryPrimitives.WriteUInt32LittleEndian(narrow[12..], (uint)capacity.FreeBlocks);
+        BinaryPrimitives.WriteUInt32LittleEndian(narrow[16..], (uint)capacity.AvailableBlocks);
+        BinaryPrimitives.WriteInt32LittleEndian(narrow[28..], fsid0);
+        BinaryPrimitives.WriteInt32LittleEndian(narrow[32..], fsid1);
+        BinaryPrimitives.WriteUInt32LittleEndian(narrow[36..], 255);
+        BinaryPrimitives.WriteUInt32LittleEndian(narrow[40..], blockSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(narrow[44..], flags);
+        return engine.CopyToUser(addr, narrow) ? 0 : -(int)Errno.EFAULT;
     }
 
     private async ValueTask<int> SysStatfs(Engine engine, ulong a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
@@ -2313,52 +2296,36 @@ LocResolvedUtimens64:
         using var pathLease = path;
         var loc = PathWalker.PathWalk(path.UnsafeBuffer, path.Length, LookupFlags.FollowSymlink);
         if (!loc.IsValid || loc.Dentry?.Inode == null) return -(int)Errno.ENOENT;
-
-        if (engine.IsAArch64)
-            return WriteAArch64Statfs(engine, a2, loc.Dentry) ? 0 : -(int)Errno.EFAULT;
-        WriteStatfs32(engine, a2, loc.Dentry);
-        return 0;
+        return WriteStatfs(engine, a2, loc);
     }
 
     private async ValueTask<int> SysFstatfs(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
     {
-        var fd = (int)a1;
-        var file = GetFD(fd);
+        var file = GetFD((int)a1);
         if (file?.OpenedInode == null) return -(int)Errno.EBADF;
-
-        if (engine.IsAArch64)
-            return WriteAArch64Statfs(engine, a2, file.Dentry) ? 0 : -(int)Errno.EFAULT;
-        WriteStatfs32(engine, a2, file.Dentry);
-        return 0;
+        return WriteStatfs(engine, a2, file.LivePath);
     }
 
     private async ValueTask<int> SysStatfs64(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
         var size = (int)a2;
         if (size < 84) return -(int)Errno.EINVAL;
-
         var pathErr = ReadPathArgumentBytes(a1, out var path);
         if (pathErr != 0) return pathErr;
         using var pathLease = path;
         var loc = PathWalker.PathWalk(path.UnsafeBuffer, path.Length, LookupFlags.FollowSymlink);
         if (!loc.IsValid || loc.Dentry?.Inode == null) return -(int)Errno.ENOENT;
-
-        WriteStatfs64(engine, a3, loc.Dentry);
-        return 0;
+        return WriteStatfs(engine, a3, loc, wideI386: true);
     }
 
     private async ValueTask<int> SysFstatfs64(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,
         uint a6)
     {
-        var fd = (int)a1;
         var size = (int)a2;
         if (size < 84) return -(int)Errno.EINVAL;
-
-        var file = GetFD(fd);
+        var file = GetFD((int)a1);
         if (file?.OpenedInode == null) return -(int)Errno.EBADF;
-
-        WriteStatfs64(engine, a3, file.Dentry);
-        return 0;
+        return WriteStatfs(engine, a3, file.LivePath, wideI386: true);
     }
 
     private async ValueTask<int> SysStat64(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
