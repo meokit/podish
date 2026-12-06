@@ -1117,3 +1117,47 @@ not yet a delivered application touch. The separate actual
 `frame-lifecycle-browser-input-patched/` run achieved 60 correct
 GPU readback frames but failed the bounded PHASE1_FOCUS gate; no
 canvas or guest tap was delivered, so no input PASS is claimed.
+
+### Actual simultaneous below-window and on-top SurfaceView control
+
+The independent synthetic APK in
+`tests/gles/AndroidSurfaceOrderProbe.java` uses ordinary Android
+GLSurfaceView APIs; one view has default layer order, the other is
+explicitly above its parent window. Its normal Android Button is
+separate from both GPU views. This is a diagnostic control and not
+a game workaround.
+
+```sh
+python3 tests/gles/run-android-surface-order-browser.py \
+  --out /tmp/new-surface-order-run --sdk "$HOME/Library/Android/sdk" \
+  --wwwroot "$BROWSER_PUBLISH" --base-image "$PATCHED_BROWSER_IMAGE" \
+  --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+```
+
+Actual `browser-surface-order/` on the patched input fixture above
+reached framework ready (190s), install success (210s), two real
+ANGLE WebGPU renderers and correct GPU readbacks for both colors.
+The default 173×129 view at [81,128] emitted (37,173,91), but the
+actual canvas center was (0,0,0). The above-window 181×131 view at
+[278,127] emitted (220,56,144), and its actual canvas center was
+exactly (220,56,144). SF imported both real GPU buffers and targeted
+their EGLImages. The parent window still has PREMULTIPLIED blend
+and an actual transparent-region hint covering the below view;
+the two views have NONE blend. Raw per-buffer creation, readback
+and image import/target markers are in console.log, real SF layers
+and guest geometry in guest-markers.log. This isolates a normal
+layer-order / parent transparency composition difference, not a
+general inability to present the application's shared GPU images.
+It does not yet establish which implementation is wrong.
+
+The same run independently demonstrated **actual canvas input** on
+this patched fixture: current app focus and 540×320 geometry gated
+a single normal canvas click at the real Button target (270,103).
+Actual guest DOWN, UP and CLICK markers followed, and touched.png
+shows TOUCH RECEIVED with the visible pink view. No guest input
+fallback was used. The default-layer black view is still a failed
+visual gate, so the diagnostic is not an overall PASS and does not
+establish a game's playability. Original summary.json records raw
+gates; summary-reanalyzed.json explicitly classifies them as
+BLOCKED_OR_FAILED. Both captures are saved and hashed without any
+model invocation by the runner.

@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Compare genuine below-window and on-top SurfaceViews and normal button input."""
+import argparse
+import importlib.util
+from pathlib import Path
+import re
+import sys
+import time
+
+HERE=Path(__file__).resolve().parent
+sys.path.insert(0,str(HERE.parent/"android/games"))
+from browser_launch import browser
+from run import digest, write_json
+from android_probe_apk import build_probe
+spec=importlib.util.spec_from_file_location("lifecycle_browser",HERE/"run-android-frame-lifecycle-browser.py")
+lifecycle=importlib.util.module_from_spec(spec);spec.loader.exec_module(lifecycle)
+PKG="org.podish.tests.surfaceorder"
+ACT=PKG+".AndroidSurfaceOrderProbe"
+
+GUEST='''#!/system/bin/sh
+exec >/dev/kmsg 2>&1
+PACKAGE=org.podish.tests.surfaceorder
+emit() { echo "GAME_ADMISSION $*"; }
+logs() { timeout 8 logcat -d -v raw -s PodishSurfaceOrder:V; }
+dump_app() {
+    emit "APP_LOG_BEGIN=$1"
+    logs | while IFS= read -r line; do emit "APP $line"; done
+    emit "APP_LOG_END=$1"
+}
+fail() { emit "BLOCKED $*"; dump_app final; emit DONE; exit 1; }
+focus() {
+    timeout 8 dumpsys window | grep -F mCurrentFocus | grep -F "$PACKAGE/" &&
+    timeout 8 dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | grep -F "$PACKAGE/"
+}
+emit PROBE_STARTED
+while :; do
+    if [ "$(getprop sys.boot_completed)" = 1 ] &&
+        timeout 8 service check package | grep -qx 'Service package: found' &&
+        timeout 8 service check activity | grep -qx 'Service activity: found'; then
+        emit BOOT_READY
+        break
+    fi
+    sleep 2
+done
+emit INPUT_DEVICE_BEGIN
+timeout 8 getevent -lp /dev/input/event2
+timeout 8 dumpsys input | grep -F -A 10 'Podish Touchscreen' | head -40
+emit INPUT_DEVICE_END
+timeout 8 input keyevent KEYCODE_WAKEUP
+timeout 8 wm dismiss-keyguard
+timeout 90 pm install --user 0 /system/etc/podish-game.apk
+rc=$?; emit INSTALL_RC=$rc
+[ "$rc" = 0 ] || fail INSTALL
+timeout 180 am start -W --user 0 -n "$PACKAGE/.AndroidSurfaceOrderProbe"
+rc=$?; emit START_RC=$rc
+[ "$rc" = 0 ] || fail START
+ready=false
+for i in $(seq 1 30); do
+    raw="$(logs)"
+    printf '%s\n' "$raw" | grep -F PROBE_FAIL && fail PRODUCER
+    if printf '%s\n' "$raw" | grep -F 'VIEW_READY below' >/dev/null &&
+       printf '%s\n' "$raw" | grep -F 'VIEW_READY above' >/dev/null; then
+        ready=true;break
+    fi
+    sleep 2
+done
+$ready || fail PRODUCER
+# Read actual geometry and layers; collect output even if focus is lost.
+dump_app dual
+timeout 15 dumpsys SurfaceFlinger | grep -F -B 3 -A 12 "$PACKAGE" | head -140 |
+    while IFS= read -r line; do emit "SF_STATE $line"; done
+emit CAPTURE_REQUEST=dual
+sleep 10
+focus || fail BUTTON_FOCUS
+[ "$(wm size)" = 'Physical size: 540x320' ] || fail GEOMETRY
+target="$(logs | grep -F BUTTON_TARGET | tail -1)"
+set -- $target
+[ "$1" = BUTTON_TARGET ] || fail TARGET
+x=${2#x=};y=${3#y=}
+case "$x" in ''|*[!0-9]*) fail TARGET_X ;; esac
+case "$y" in ''|*[!0-9]*) fail TARGET_Y ;; esac
+[ "$x" -lt 540 ] && [ "$y" -lt 320 ] || fail TARGET_BOUNDS
+emit TOUCH_BEGIN $x $y
+for i in $(seq 1 20); do
+    raw="$(logs)"
+    if printf '%s\n' "$raw" | grep -F BUTTON_DOWN >/dev/null &&
+       printf '%s\n' "$raw" | grep -F BUTTON_UP >/dev/null &&
+       printf '%s\n' "$raw" | grep -F BUTTON_CLICK >/dev/null; then
+        emit TOUCH_DELIVERED
+        dump_app touched
+        emit CAPTURE_REQUEST=touched
+        sleep 10
+        emit COMPLETE
+        emit DONE
+        exit 0
+    fi
+    sleep 2
+done
+fail TOUCH_DELIVERY
+'''
+
+
+def instrument(root,cfg):
+    lifecycle.instrument_display(root,cfg)
+    path=root/"angle-webgpu-display.mjs"
+    source=path.read_text()
+    replacements=[
+        ("    let probeDisplaySequence = 0;", """    let probeDisplaySequence = 0;
+    const probeDimensions = new Set(['173x129','181x131']);
+    const probeImages = new Set();
+    function probeBuffer(id) { const b=buffers.get(id); return b && probeDimensions.has(`${b.width}x${b.height}`); }"""),
+        ("            buffers.set(id, { width, height, handle, surface, source });",
+         """            buffers.set(id, { width, height, handle, surface, source });
+            if (probeBuffer(id)) console.info(`PROBE_BUFFER_CREATE id=${id} size=${width}x${height}`);"""),
+        ("            if (op === 5)\n                return await this.present(id, completion) ? 0 : -2;",
+         """            if (op === 5)
+                return await this.present(id, completion) ? 0 : -2;
+            if (op === 21 && probeBuffer(draw)) console.info(`PROBE_SURFACE_SUBMIT draw=${draw} ctx=${current}`);"""),
+        ("                case 20:\n                    return angle._podish_angle_webgpu_image(buffers.get(args[0]).handle);",
+         """                case 20: {
+                    const image=angle._podish_angle_webgpu_image(buffers.get(args[0]).handle);
+                    if (probeBuffer(args[0])) {
+                        probeImages.add(image);
+                        console.info(`PROBE_IMAGE_IMPORT buffer=${args[0]} image=${image} ctx=${current}`);
+                    }
+                    return image;
+                }"""),
+        ("                    if (op === 15 || op === 16) {",
+         """                    if (op === 156 && probeBuffer(draw)) console.info(`PROBE_READBACK draw=${draw} ctx=${current}`);
+                    if (op === 15 || op === 16) {
+                        if (probeImages.has(args[1])) console.info(`PROBE_IMAGE_TARGET image=${args[1]} ctx=${current} target=${args[0]}`);"""),
+    ]
+    for old,new in replacements:
+        if source.count(old)!=1: raise ValueError("Display source changed; review layer diagnostic")
+        source=source.replace(old,new)
+    path.write_text(source)
+    cfg["test_layer_trace_sha256"]=digest(path)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    for name in ("out","sdk","wwwroot","base-image","chrome"):
+        p.add_argument("--"+name,type=lambda s:Path(s).expanduser().resolve(),required=True)
+    a=p.parse_args()
+    if a.out.is_relative_to(HERE.parents[1]): p.error("Use an external artifact directory")
+    a.out.mkdir(parents=True)
+    a.apk=build_probe(a.out,a.sdk,PKG,ACT,HERE/"AndroidSurfaceOrderProbe.java","surface-order.apk",landscape=True)
+    a.timeout=None;a.dismiss_system_dialog=False
+    captures={};clicked=False
+    def hook(page,canvas,markers,images,timestamps,cfg,started):
+        nonlocal clicked
+        for stage in ("dual","touched"):
+            if stage not in captures and f"GAME_ADMISSION CAPTURE_REQUEST={stage}" in markers:
+                path=a.out/(stage+".png");canvas.screenshot(path=str(path),timeout=10000)
+                images.append(path);timestamps[path.name]=round(time.monotonic()-started,3)
+                captures[stage]={"path":path.name,"sha256":digest(path),
+                                 "host_elapsed_seconds":timestamps[path.name]}
+        if not clicked:
+            for line in markers:
+                m=re.fullmatch(r"GAME_ADMISSION TOUCH_BEGIN (\d+) (\d+)",line)
+                if not m: continue
+                clicked=True;x,y=map(int,m.groups())
+                box=canvas.bounding_box()
+                if box and 0<=x<540 and 0<=y<320:
+                    canvas.click(position={"x":x*box["width"]/540,"y":y*box["height"]/320},timeout=10000)
+                    cfg["touch"]={"guest":[x,y],"source":"real canvas pointer"}
+                break
+    cfg={"backend":"browser-angle","apk_sha256":digest(a.apk),"diagnostic_only":True}
+    log,_=browser(a,{"id":"surface-order"},a.out,cfg,GUEST,probe_prepare=instrument,probe_hook=hook)
+    markers=log.splitlines();app_logs=lifecycle.stage_app_logs(markers)
+    app=lifecycle.combine_app_logs(app_logs,"")
+    (a.out/"app-extracted.log").write_text(app)
+    view={}
+    for name,x,y,w,h in re.findall(r"VIEW_GEOMETRY (below|above) x=(\d+) y=(\d+) w=(\d+) h=(\d+)",app_logs.get("dual",app)):
+        view[name]=tuple(map(int,(x,y,w,h)))
+    if "dual" in captures:
+        from PIL import Image
+        im=Image.open(a.out/captures["dual"]["path"]).convert("RGB")
+        for name,expected in (("below",(37,173,91)),("above",(220,56,144))):
+            if name not in view: continue
+            x,y,w,h=view[name]
+            if not (w>0 and h>0 and 0<=x<x+w<=im.width and 0<=y<y+h<=im.height):
+                captures["dual"][name]={"view":view[name],"match":False,"reason":"Geometry outside capture"}
+                continue
+            rgb=im.getpixel((x+w//2,y+h//2))
+            captures["dual"][name]={"view":view[name],"rgb":rgb,"expected":expected,
+                                   "match":all(abs(a-b)<=8 for a,b in zip(rgb,expected))}
+    result={"producer":{"below":"VIEW_READY below" in app,"above":"VIEW_READY above" in app},
+            "captures":captures,"input_delivered":"GAME_ADMISSION TOUCH_DELIVERED" in markers,
+            "guest_complete":"GAME_ADMISSION COMPLETE" in markers,
+            "blockers":[line for line in markers if line.startswith("GAME_ADMISSION BLOCKED")],
+            "scope":"Diagnostic dual SurfaceView order control, not game or default-layer workaround"}
+    pixels=all(captures.get("dual",{}).get(name,{}).get("match",False) for name in ("below","above"))
+    result["status"]="PASS" if (all(result["producer"].values()) and pixels and
+                                result["input_delivered"] and result["guest_complete"]) else "BLOCKED_OR_FAILED"
+    write_json(a.out/"config.json",cfg);write_json(a.out/"summary.json",result);print(result)
+    return 0 if result["status"]=="PASS" else 1
+
+
+if __name__=="__main__":
+    sys.exit(main())
