@@ -39,6 +39,9 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
     private readonly HashSet<long> _allocatedBlocks = [];
     private long _nextBlock;
     private long _generation;
+    private long _usedBytes;
+    private volatile bool _dirty;
+    private bool _loading;
     private bool _closed;
     private bool _poisoned;
     private bool _checkpointing;
@@ -51,8 +54,7 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
             long start = _profile == null ? 0 : PersistentVolumeProfile.Timestamp();
             try
             {
-                return Inodes.Where(i => i.Type == InodeType.File && !i.IsFinalized)
-                    .Sum(i => checked((long)i.Size));
+                return Interlocked.Read(ref _usedBytes);
             }
             finally
             {
@@ -241,35 +243,51 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
         var rootIno = reader.ReadUInt64();
         var count = ReadCount(reader, 1_000_000);
         Dictionary<ulong, PersistentIndexedInode> inodes = [];
-        for (var i = 0; i < count; i++)
+        _loading = true;
+        try
         {
-            var ino = reader.ReadUInt64();
-            var inode = (PersistentIndexedInode)CreateIndexedInode(ino);
-            TrackInode(inode);
-            inodes.Add(ino, inode);
-            inode.Deserialize(reader, _committedBlocks, _nextBlock);
-        }
-        _nextIno = Math.Max(nextInode, checked(inodes.Keys.Max() + 1));
-        var root = inodes[rootIno];
-        if (root.Type != InodeType.Directory) throw new IOException("Invalid volume root inode.");
-        Root = new Dentry(FsName.Empty, root, null, this);
-        Root.Parent = Root;
+            for (var i = 0; i < count; i++)
+            {
+                var ino = reader.ReadUInt64();
+                var inode = (PersistentIndexedInode)CreateIndexedInode(ino);
+                TrackInode(inode);
+                inodes.Add(ino, inode);
+                inode.Deserialize(reader, _committedBlocks, _nextBlock);
+            }
+            _nextIno = Math.Max(nextInode, checked(inodes.Keys.Max() + 1));
+            var root = inodes[rootIno];
+            if (root.Type != InodeType.Directory) throw new IOException("Invalid volume root inode.");
+            Root = new Dentry(FsName.Empty, root, null, this);
+            Root.Parent = Root;
 
-        var edgeCount = ReadCount(reader, 1_000_000);
-        var dirs = new Dictionary<ulong, Dentry> { [root.Ino] = Root };
-        for (var i = 0; i < edgeCount; i++)
-        {
-            var parent = dirs[reader.ReadUInt64()];
-            var child = inodes[reader.ReadUInt64()];
-            var name = FsName.FromBytes(ReadBytes(reader, 255));
-            if (name.Length == 0 || name.IsDotOrDotDot || ((PersistentIndexedInode)parent.Inode!).Lookup(name.Bytes) != null)
-                throw new IOException("Invalid volume dentry.");
-            var dentry = new Dentry(name, child, parent, this);
-            ((PersistentIndexedInode)parent.Inode!).RegisterChild(parent, name, dentry);
-            if (child.Type == InodeType.Directory) dirs.Add(child.Ino, dentry);
+            var edgeCount = ReadCount(reader, 1_000_000);
+            var dirs = new Dictionary<ulong, Dentry> { [root.Ino] = Root };
+            for (var i = 0; i < edgeCount; i++)
+            {
+                var parent = dirs[reader.ReadUInt64()];
+                var child = inodes[reader.ReadUInt64()];
+                var name = FsName.FromBytes(ReadBytes(reader, 255));
+                if (name.Length == 0 || name.IsDotOrDotDot || ((PersistentIndexedInode)parent.Inode!).Lookup(name.Bytes) != null)
+                    throw new IOException("Invalid volume dentry.");
+                var dentry = new Dentry(name, child, parent, this);
+                ((PersistentIndexedInode)parent.Inode!).RegisterChild(parent, name, dentry);
+                if (child.Type == InodeType.Directory) dirs.Add(child.Ino, dentry);
+            }
+            if (reader.BaseStream.Position != reader.BaseStream.Length)
+                throw new IOException("Trailing persistent volume metadata.");
+            long used = 0;
+            foreach (var inode in inodes.Values)
+            {
+                if (inode.Type == InodeType.File && !inode.IsFinalized)
+                    used = checked(used + checked((long)inode.Size));
+            }
+            Interlocked.Exchange(ref _usedBytes, used);
         }
-        if (reader.BaseStream.Position != reader.BaseStream.Length)
-            throw new IOException("Trailing persistent volume metadata.");
+        finally
+        {
+            _loading = false;
+        }
+        _dirty = false;
         // Before reclaiming blocks of any obsolete generation, durably retire its
         // header. A crash between publication and retirement leaves both recoverable.
         if (a != null && b != null)
@@ -364,6 +382,53 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
         if (!_committedBlocks.Contains(block) && _allocatedBlocks.Remove(block))
             _freeBlocks.Add(block);
     }
+
+    internal void MarkDirty()
+    {
+        if (!_loading) _dirty = true;
+    }
+
+    /// <summary>Discard uncommitted changes before closing an aborted maintenance operation.</summary>
+    public void AbandonPendingChanges()
+    {
+        if (!_poisoned) _dirty = false;
+    }
+
+    internal void AdjustUsedBytes(long delta)
+    {
+        if (delta != 0)
+            Interlocked.Add(ref _usedBytes, delta);
+    }
+
+    internal void OnInodeTypeChanged(PersistentIndexedInode inode, InodeType previousType, InodeType newType)
+    {
+        if (_loading) return;
+        _dirty = true;
+        if (inode.IsFinalized) return;
+        var size = checked((long)inode.Size);
+        if (previousType == InodeType.File && newType != InodeType.File)
+            AdjustUsedBytes(-size);
+        else if (previousType != InodeType.File && newType == InodeType.File)
+            AdjustUsedBytes(size);
+    }
+
+    internal void OnInodeSizeChanged(PersistentIndexedInode inode, ulong previousSize, ulong newSize)
+    {
+        if (_loading) return;
+        _dirty = true;
+        if (!inode.IsFinalized && inode.Type == InodeType.File)
+            AdjustUsedBytes(checked((long)newSize - (long)previousSize));
+    }
+
+    internal void OnInodeFinalized(PersistentIndexedInode inode)
+    {
+        if (_loading) return;
+        _dirty = true;
+        if (inode.Type == InodeType.File)
+            AdjustUsedBytes(-checked((long)inode.Size));
+    }
+
+    internal int CommitIfDirty() => _dirty || _poisoned ? Commit() : 0;
 
     internal static int IoError(IOException ex) =>
         ex is PersistentVolumeIOException storageError ? -storageError.Errno : -(int)Errno.EIO;
@@ -470,6 +535,7 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
             }
             _committedBlocks.Clear();
             _committedBlocks.UnionWith(newCommit);
+            _dirty = false;
             if (_profile != null) _profile.CommitSuccesses++;
             return 0;
         }
@@ -492,7 +558,7 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
     {
         try
         {
-            if (!_closed && Commit() < 0)
+            if (!_closed && CommitIfDirty() < 0)
                 throw new IOException("Failed to commit persistent volume on shutdown.");
         }
         finally
@@ -521,6 +587,120 @@ internal sealed class PersistentIndexedInode(ulong ino, PersistentIndexedSuperBl
     protected override bool PinNamespaceDentries => true;
     protected override AddressSpacePolicy.AddressSpaceCacheClass CacheClass => AddressSpacePolicy.AddressSpaceCacheClass.File;
     internal override bool PreferHostMappedMappingPage(PageCacheAccessMode accessMode) => false;
+
+    public override InodeType Type
+    {
+        get => base.Type;
+        set
+        {
+            lock (Lock)
+            {
+                var previous = base.Type;
+                if (previous == value) return;
+                base.Type = value;
+                sb.OnInodeTypeChanged(this, previous, value);
+            }
+        }
+    }
+
+    public override int Mode
+    {
+        get => base.Mode;
+        set { if (base.Mode == value) return; base.Mode = value; sb.MarkDirty(); }
+    }
+
+    public override int Uid
+    {
+        get => base.Uid;
+        set { if (base.Uid == value) return; base.Uid = value; sb.MarkDirty(); }
+    }
+
+    public override int Gid
+    {
+        get => base.Gid;
+        set { if (base.Gid == value) return; base.Gid = value; sb.MarkDirty(); }
+    }
+
+    public override ulong Size
+    {
+        get => base.Size;
+        set
+        {
+            lock (Lock)
+            {
+                var previous = base.Size;
+                if (previous == value) return;
+                base.Size = value;
+                sb.OnInodeSizeChanged(this, previous, value);
+            }
+        }
+    }
+
+    public override DateTime MTime
+    {
+        get => base.MTime;
+        set { if (base.MTime == value) return; base.MTime = value; sb.MarkDirty(); }
+    }
+
+    public override DateTime ATime
+    {
+        get => base.ATime;
+        set { if (base.ATime == value) return; base.ATime = value; sb.MarkDirty(); }
+    }
+
+    public override DateTime CTime
+    {
+        get => base.CTime;
+        set { if (base.CTime == value) return; base.CTime = value; sb.MarkDirty(); }
+    }
+
+    public override uint Rdev
+    {
+        get => base.Rdev;
+        set { if (base.Rdev == value) return; base.Rdev = value; sb.MarkDirty(); }
+    }
+
+    protected override void OnMappingPagesMarkedDirty(uint startPageIndex, uint endPageIndexInclusive)
+    {
+        sb.MarkDirty();
+        base.OnMappingPagesMarkedDirty(startPageIndex, endPageIndexInclusive);
+    }
+
+    private int MarkIfSucceeded(int rc)
+    {
+        if (rc >= 0) sb.MarkDirty();
+        return rc;
+    }
+
+    public override int Create(Dentry dentry, int mode, int uid, int gid) =>
+        MarkIfSucceeded(base.Create(dentry, mode, uid, gid));
+
+    public override int Mkdir(Dentry dentry, int mode, int uid, int gid) =>
+        MarkIfSucceeded(base.Mkdir(dentry, mode, uid, gid));
+
+    public override int Unlink(ReadOnlySpan<byte> name) =>
+        MarkIfSucceeded(base.Unlink(name));
+
+    public override int Rmdir(ReadOnlySpan<byte> name) =>
+        MarkIfSucceeded(base.Rmdir(name));
+
+    public override int Rename(ReadOnlySpan<byte> oldName, Inode newParent, ReadOnlySpan<byte> newName) =>
+        MarkIfSucceeded(base.Rename(oldName, newParent, newName));
+
+    public override int Link(Dentry dentry, Inode oldInode) =>
+        MarkIfSucceeded(base.Link(dentry, oldInode));
+
+    public override int Symlink(Dentry dentry, byte[] target, int uid, int gid) =>
+        MarkIfSucceeded(base.Symlink(dentry, target, uid, gid));
+
+    public override int Mknod(Dentry dentry, int mode, int uid, int gid, InodeType type, uint rdev) =>
+        MarkIfSucceeded(base.Mknod(dentry, mode, uid, gid, type, rdev));
+
+    public override int SetXAttr(ReadOnlySpan<byte> name, ReadOnlySpan<byte> value, int flags) =>
+        MarkIfSucceeded(base.SetXAttr(name, value, flags));
+
+    public override int RemoveXAttr(ReadOnlySpan<byte> name) =>
+        MarkIfSucceeded(base.RemoveXAttr(name));
 
     public override int ReadToHost(FiberTask? task, LinuxFile linuxFile, Span<byte> buffer, long offset) =>
         Type == InodeType.File ? ReadWithPageCache(linuxFile, buffer, offset) : base.ReadToHost(task, linuxFile, buffer, offset);
@@ -587,6 +767,7 @@ internal sealed class PersistentIndexedInode(ulong ino, PersistentIndexedSuperBl
         if (rc < 0) return rc;
         if (_pages.TryGetValue(index, out var old)) sb.ReleasePayload(old);
         _pages[index] = block;
+        sb.MarkDirty();
         return 0;
     }
 
@@ -638,8 +819,14 @@ internal sealed class PersistentIndexedInode(ulong ino, PersistentIndexedSuperBl
         return rc;
     }
 
+    protected override int AopsSetPageDirty(long pageIndex)
+    {
+        sb.MarkDirty();
+        return base.AopsSetPageDirty(pageIndex);
+    }
+
     protected override int AopsWritePages(LinuxFile? file, WritePagesRequest request) => 0;
-    protected internal override int FlushWritebackToDurable(LinuxFile? file) => sb.Commit();
+    protected internal override int FlushWritebackToDurable(LinuxFile? file) => sb.CommitIfDirty();
 
     protected override int TruncateCore(long length)
     {
@@ -664,6 +851,7 @@ internal sealed class PersistentIndexedInode(ulong ino, PersistentIndexedSuperBl
             {
                 sb.ReleasePayload(_pages[removed]);
                 _pages.Remove(removed);
+                sb.MarkDirty();
             }
         }
         return base.TruncateCore(length);
@@ -683,6 +871,7 @@ internal sealed class PersistentIndexedInode(ulong ino, PersistentIndexedSuperBl
             {
                 sb.ReleasePayload(_pages[index]);
                 _pages.Remove(index);
+                sb.MarkDirty();
             }
             else
             {
@@ -700,6 +889,7 @@ internal sealed class PersistentIndexedInode(ulong ino, PersistentIndexedSuperBl
     {
         foreach (var block in _pages.Values) sb.ReleasePayload(block);
         _pages.Clear();
+        sb.OnInodeFinalized(this);
         base.OnFinalizeDelete();
     }
 

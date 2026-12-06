@@ -182,8 +182,17 @@ public static partial class BrowserExports
             using var memory = new MemoryRuntimeContext();
             var volume = PersistentIndexedSuperBlock.Open(new DeviceNumberManager(), memory, storage, (long)quotaBytes);
             volume.Get();
-            try { DataVolumeInbox.ImportFile(volume, name, source); }
-            finally { volume.Put(); }
+            bool imported = false;
+            try
+            {
+                DataVolumeInbox.ImportFile(volume, name, source);
+                imported = true;
+            }
+            finally
+            {
+                if (!imported) volume.AbandonPendingChanges();
+                volume.Put();
+            }
             return Json(true);
         }
         catch (Exception ex)

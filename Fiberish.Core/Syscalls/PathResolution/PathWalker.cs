@@ -230,12 +230,33 @@ public class PathWalker
     public bool LinkPathWalk(NameData nd) =>
         LinkPathWalk(ref nd.State);
 
+    private bool EnsureFuseInodeReady(ref NameDataState nd, Inode? inode)
+    {
+        if (inode is not FuseInode fuse || _sm.CurrentTask is not { } task)
+            return true;
+        if (!fuse.Allows(task))
+            return nd.SetError(-(int)Errno.EACCES);
+#if FIBER_AARCH64_SMP
+        if (nd.CachedOnly)
+            return nd.DeferToOwner();
+#endif
+        if (FuseQueryScope.Current != null)
+        {
+            var rc = fuse.RefreshPath(task);
+            if (rc != 0)
+                return nd.SetError(rc);
+        }
+
+        return true;
+    }
+
     private bool LinkPathWalk(ref NameDataState nd)
     {
         var effectiveLength = nd.PathLength;
         while (effectiveLength > nd.PathPosition && nd.PathBytes[effectiveLength - 1] == SlashByte)
             effectiveLength--;
 
+        var walkedComponent = false;
         while (nd.PathPosition < effectiveLength)
         {
             while (nd.PathPosition < nd.PathLength && nd.PathBytes[nd.PathPosition] == SlashByte)
@@ -254,6 +275,7 @@ public class PathWalker
             if (component.Length == 1 && component[0] == (byte)'.')
             {
                 nd.LastType = LastType.Dot;
+                walkedComponent = false;
                 continue;
             }
 
@@ -261,17 +283,23 @@ public class PathWalker
             {
                 if (!HandleDotDot(ref nd))
                     return false;
+                walkedComponent = false;
             }
             else
             {
+                if (!walkedComponent && !EnsureFuseInodeReady(ref nd, nd.Dentry?.Inode))
+                    return false;
                 if (!WalkComponent(ref nd, component, isLast))
                     return false;
+                walkedComponent = true;
             }
         }
 
 #if FIBER_AARCH64_SMP
         if (nd.CachedOnly && !IsStableCachedPathInode(nd.Dentry?.Inode)) return nd.DeferToOwner();
 #endif
+        if (!walkedComponent && !EnsureFuseInodeReady(ref nd, nd.Dentry?.Inode))
+            return false;
         if ((nd.PathLength > 0 && nd.PathBytes[nd.PathLength - 1] == SlashByte) ||
             (nd.Flags & LookupFlags.Directory) != 0)
             if (nd.Dentry?.Inode?.Type != InodeType.Directory)
@@ -468,6 +496,8 @@ public class PathWalker
 #if FIBER_AARCH64_SMP
         if (nd.CachedOnly && !IsStableCachedPathInode(current.Inode)) return nd.DeferToOwner();
 #endif
+        if (current.Inode is FuseInode currentFuse && _sm.CurrentTask is { } dotDotTask && !currentFuse.Allows(dotDotTask))
+            return nd.SetError(-(int)Errno.EACCES);
 
         if (current == _sm.ProcessRoot.Dentry && mount == _sm.ProcessRoot.Mount)
         {

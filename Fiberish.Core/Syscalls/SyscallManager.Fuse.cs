@@ -30,7 +30,11 @@ public partial class SyscallManager
         X86SyscallNumbers.utimensat or X86SyscallNumbers.utimensat_time64 or
         X86SyscallNumbers.setxattr or X86SyscallNumbers.lsetxattr or X86SyscallNumbers.getxattr or
         X86SyscallNumbers.lgetxattr or X86SyscallNumbers.listxattr or X86SyscallNumbers.llistxattr or
-        X86SyscallNumbers.removexattr or X86SyscallNumbers.lremovexattr;
+        X86SyscallNumbers.removexattr or X86SyscallNumbers.lremovexattr or
+        X86SyscallNumbers.utimes or X86SyscallNumbers.chroot or
+        X86SyscallNumbers.inotify_add_watch or
+        X86SyscallNumbers.mount or
+        X86SyscallNumbers.open_tree or X86SyscallNumbers.move_mount or X86SyscallNumbers.mount_setattr;
 
     private async ValueTask<int> DispatchFuseQuerySyscall(uint number, uint operation, Engine engine,
         ulong[] args, uint sizes, FiberTask task)

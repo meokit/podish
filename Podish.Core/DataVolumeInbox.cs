@@ -18,24 +18,33 @@ public static class DataVolumeInbox
         var root = volume.Root;
         var rootInode = root.Inode!;
         var inbox = rootInode.Lookup("inbox");
+        if (inbox != null)
+        {
+            if (inbox.Inode is not { Type: InodeType.Directory } existingDir)
+                throw new IOException("The upload inbox is not a directory.");
+            if (existingDir.Lookup(name.Bytes) != null)
+                throw new IOException("An inbox entry with that name already exists; upload does not replace files.");
+        }
+        bool createdInbox = false;
         if (inbox == null)
         {
             inbox = new Dentry(FsName.FromString("inbox"), null, root, volume);
             Check(rootInode.Mkdir(inbox, 0x1ED, 0, 0), "create upload inbox");
+            createdInbox = true;
         }
         if (inbox.Inode is not { Type: InodeType.Directory } directory)
             throw new IOException("The upload inbox is not a directory.");
-        if (directory.Lookup(name.Bytes) != null)
-            throw new IOException("An inbox entry with that name already exists; upload does not replace files.");
 
         var temporary = FsName.FromString(".podish-upload-" + Guid.NewGuid().ToString("N"));
         var staged = new Dentry(temporary, null, inbox, volume);
-        Check(directory.Create(staged, 0x1A4, 0, 0), "create upload staging file");
+        bool stagedCreated = false;
         bool renamed = false;
         var mount = new Mount(volume, root);
         mount.Get();
         try
         {
+            Check(directory.Create(staged, 0x1A4, 0, 0), "create upload staging file");
+            stagedCreated = true;
             var file = new LinuxFile(staged, FileFlags.O_WRONLY, mount);
             try
             {
@@ -61,7 +70,8 @@ public static class DataVolumeInbox
         {
             try
             {
-                if (!renamed) Check(directory.Unlink(temporary.Bytes), "clean incomplete upload");
+                if (stagedCreated && !renamed) Check(directory.Unlink(temporary.Bytes), "clean incomplete upload");
+                if (createdInbox && !renamed) _ = rootInode.Rmdir("inbox");
             }
             finally { mount.Put(); }
         }

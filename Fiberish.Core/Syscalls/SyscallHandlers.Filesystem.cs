@@ -150,6 +150,12 @@ public partial class SyscallManager
         var task = engine.Owner as FiberTask;
         if (task?.Process != null)
         {
+            if (f.OpenedInode is FuseInode fuse)
+            {
+                var rc = await fuse.Refresh(task, f);
+                if (rc != 0) return rc;
+            }
+
             RefreshHostfsProjectionForCaller(this, f.OpenedInode);
             var accessRc = DacPolicy.CheckPathAccess(task.Process, f.OpenedInode, AccessMode.MayExec, true);
             if (accessRc < 0) return accessRc;
@@ -1635,12 +1641,51 @@ LocResolvedUtimens64:
         var f = GetFD(fd);
         if (f == null || f.OpenedInode == null) return -(int)Errno.EBADF;
 
+        if (f.OpenedInode is FuseInode fuse && engine.Owner is FiberTask task)
+        {
+            var rc = await fuse.Refresh(task, f);
+            if (rc != 0) return rc;
+        }
+
         RefreshHostfsProjectionForCaller(this, f.OpenedInode);
         WriteStat(engine, a2, f.OpenedInode);
         return 0;
     }
 
-    private ValueTask<int> SysStatx(Engine engine, uint a1, ulong a2, uint a3, uint a4, ulong a5, uint a6)
+    private async ValueTask<int> StatxEmptyPathAsync(Engine engine, int dirfd, uint mask, ulong statxAddr)
+    {
+        if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
+        {
+            var cwdInode = CurrentWorkingDirectory.Dentry!.Inode!;
+            if (cwdInode is FuseInode cwdFuse && engine.Owner is FiberTask cwdTask)
+            {
+                var rc = await cwdFuse.Refresh(cwdTask);
+                if (rc != 0) return rc;
+            }
+
+            RefreshHostfsProjectionForCaller(this, cwdInode);
+            if (!WriteStatx(engine, statxAddr, cwdInode, mask, CurrentWorkingDirectory.Mount))
+                return -(int)Errno.EFAULT;
+
+            return 0;
+        }
+
+        var f = GetFD(dirfd);
+        if (f == null || f.OpenedInode == null) return -(int)Errno.EBADF;
+        if (f.OpenedInode is FuseInode fuse && engine.Owner is FiberTask task)
+        {
+            var rc = await fuse.Refresh(task, f);
+            if (rc != 0) return rc;
+        }
+
+        RefreshHostfsProjectionForCaller(this, f.OpenedInode);
+        if (!WriteStatx(engine, statxAddr, f.OpenedInode, mask, f.Mount))
+            return -(int)Errno.EFAULT;
+
+        return 0;
+    }
+
+    private async ValueTask<int> SysStatx(Engine engine, uint a1, ulong a2, uint a3, uint a4, ulong a5, uint a6)
     {
         var dirfd = (int)a1;
         var flags = a3;
@@ -1651,73 +1696,39 @@ LocResolvedUtimens64:
                          LinuxConstants.AT_SYMLINK_NOFOLLOW |
                          LinuxConstants.AT_NO_AUTOMOUNT |
                          LinuxConstants.AT_STATX_SYNC_TYPE;
-        if ((flags & ~knownFlags) != 0) return ValueTask.FromResult(-(int)Errno.EINVAL);
-        if ((mask & 0x80000000u) != 0) return ValueTask.FromResult(-(int)Errno.EINVAL);
+        if ((flags & ~knownFlags) != 0) return -(int)Errno.EINVAL;
+        if ((mask & 0x80000000u) != 0) return -(int)Errno.EINVAL;
 
         var syncFlags = flags & LinuxConstants.AT_STATX_SYNC_TYPE;
         if (syncFlags != LinuxConstants.AT_STATX_SYNC_AS_STAT &&
             syncFlags != LinuxConstants.AT_STATX_FORCE_SYNC &&
             syncFlags != LinuxConstants.AT_STATX_DONT_SYNC)
-            return ValueTask.FromResult(-(int)Errno.EINVAL);
+            return -(int)Errno.EINVAL;
 
         if (a2 == 0)
         {
             if ((flags & LinuxConstants.AT_EMPTY_PATH) == 0)
-                return ValueTask.FromResult(-(int)Errno.EFAULT);
-            if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
-            {
-                if (!WriteStatx(engine, statxAddr, CurrentWorkingDirectory.Dentry!.Inode!, mask,
-                        CurrentWorkingDirectory.Mount))
-                    return ValueTask.FromResult(-(int)Errno.EFAULT);
-
-                return ValueTask.FromResult(0);
-            }
-
-            var f = GetFD(dirfd);
-            if (f == null || f.OpenedInode == null) return ValueTask.FromResult(-(int)Errno.EBADF);
-            RefreshHostfsProjectionForCaller(this, f.OpenedInode);
-
-            if (!WriteStatx(engine, statxAddr, f.OpenedInode, mask, f.Mount))
-                return ValueTask.FromResult(-(int)Errno.EFAULT);
-
-            return ValueTask.FromResult(0);
+                return -(int)Errno.EFAULT;
+            return await StatxEmptyPathAsync(engine, dirfd, mask, statxAddr);
         }
 
         var pathErr = ReadPathArgumentBytes(a2, out var path, allowEmpty: true);
-        if (pathErr != 0) return ValueTask.FromResult(pathErr);
+        if (pathErr != 0) return pathErr;
         using var pathLease = path;
 
         if (path.IsEmpty && (flags & LinuxConstants.AT_EMPTY_PATH) != 0)
-        {
-            if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
-            {
-                if (!WriteStatx(engine, statxAddr, CurrentWorkingDirectory.Dentry!.Inode!, mask,
-                        CurrentWorkingDirectory.Mount))
-                    return ValueTask.FromResult(-(int)Errno.EFAULT);
-
-                return ValueTask.FromResult(0);
-            }
-
-            var f = GetFD(dirfd);
-            if (f == null || f.OpenedInode == null) return ValueTask.FromResult(-(int)Errno.EBADF);
-            RefreshHostfsProjectionForCaller(this, f.OpenedInode);
-
-            if (!WriteStatx(engine, statxAddr, f.OpenedInode, mask, f.Mount))
-                return ValueTask.FromResult(-(int)Errno.EFAULT);
-
-            return ValueTask.FromResult(0);
-        }
+            return await StatxEmptyPathAsync(engine, dirfd, mask, statxAddr);
 
         if (path.IsEmpty)
-            return ValueTask.FromResult(-(int)Errno.ENOENT);
+            return -(int)Errno.ENOENT;
 
         PathLocation startLoc = default;
         if (dirfd != unchecked((int)LinuxConstants.AT_FDCWD) && !path.IsAbsolute)
         {
             var fdir = GetFD(dirfd);
-            if (fdir == null) return ValueTask.FromResult(-(int)Errno.EBADF);
+            if (fdir == null) return -(int)Errno.EBADF;
             if (fdir.OpenedInode?.Type != InodeType.Directory)
-                return ValueTask.FromResult(-(int)Errno.ENOTDIR);
+                return -(int)Errno.ENOTDIR;
             startLoc = fdir.LivePath;
         }
 
@@ -1727,9 +1738,9 @@ LocResolvedUtimens64:
             path.Length,
             startLoc.IsValid ? startLoc : CurrentWorkingDirectory,
             followLink ? LookupFlags.FollowSymlink : LookupFlags.None);
-        if (lookup.HasError) return ValueTask.FromResult(lookup.ErrorCode);
+        if (lookup.HasError) return lookup.ErrorCode;
         var loc = lookup.Path;
-        if (!loc.IsValid || loc.Dentry!.Inode == null) return ValueTask.FromResult(-(int)Errno.ENOENT);
+        if (!loc.IsValid || loc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
 
         RefreshHostfsProjectionForCaller(this, loc.Dentry.Inode);
 
@@ -1737,9 +1748,9 @@ LocResolvedUtimens64:
         // Linux treats these as lookup/stat hints, so accept them and use local cached state.
 
         if (!WriteStatx(engine, statxAddr, loc.Dentry.Inode, mask, loc.Mount))
-            return ValueTask.FromResult(-(int)Errno.EFAULT);
+            return -(int)Errno.EFAULT;
 
-        return ValueTask.FromResult(0);
+        return 0;
     }
 
     private async ValueTask<int> SysChmod(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)

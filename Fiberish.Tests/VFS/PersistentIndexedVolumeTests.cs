@@ -317,4 +317,201 @@ public class PersistentIndexedVolumeTests
         fd.Close();
         mount.Put();
     }
+
+    private sealed class FailingReadStorage(byte[] data, int failAfterBytes) : IPersistentVolumeStorage
+    {
+        public long Length => data.Length;
+        public int Read(long offset, Span<byte> target)
+        {
+            if (offset >= failAfterBytes) throw new IOException("Simulated interrupted upload read");
+            var count = (int)Math.Min(target.Length, data.Length - offset);
+            data.AsSpan((int)offset, count).CopyTo(target);
+            return count;
+        }
+        public void Write(long offset, ReadOnlySpan<byte> source) => throw new NotSupportedException();
+        public void Flush() { }
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void ReadOnlyOpen_DoesNotRewriteCheckpointOnShutdownAndCleanFsync()
+    {
+        var backing = new TestStorage();
+        using (var memory = new MemoryRuntimeContext())
+        {
+            var sb = Open(memory, backing, quota: 65536);
+            sb.Get();
+            try
+            {
+                var mount = new Mount(sb, sb.Root);
+                mount.Get();
+                try
+                {
+                    var dentry = File(sb.Root, "hello.txt"u8);
+                    var fd = new LinuxFile(dentry, FileFlags.O_RDWR, mount);
+                    try { Assert.Equal(5, dentry.Inode!.WriteFromHost(null, fd, "hello"u8, 0)); }
+                    finally { fd.Close(); }
+                    Assert.Equal(0, sb.Commit());
+                }
+                finally { mount.Put(); }
+            }
+            finally { sb.Put(); }
+        }
+
+        var snapshot = new TestStorage(backing.Snapshot());
+        using (var memory = new MemoryRuntimeContext())
+        {
+            var sb = PersistentIndexedSuperBlock.Open(new DeviceNumberManager(), memory, snapshot,
+                quotaBytes: 65536, enableProfile: true);
+            sb.Get();
+            try
+            {
+                var mount = new Mount(sb, sb.Root);
+                mount.Get();
+                try
+                {
+                    var dentry = sb.Root.Inode!.Lookup("hello.txt");
+                    Assert.NotNull(dentry);
+                    var fd = new LinuxFile(dentry!, FileFlags.O_RDONLY, mount);
+                    try
+                    {
+                        Span<byte> readBuf = stackalloc byte[16];
+                        Assert.Equal(5, dentry!.Inode!.ReadToHost(null, fd, readBuf, 0));
+                        Assert.Equal("hello"u8, readBuf[..5].ToArray());
+                        Assert.Equal(0, dentry.Inode.FlushWritebackToDurable(fd));
+                    }
+                    finally { fd.Close(); }
+                    Assert.Equal(5, sb.UsedBytes);
+                }
+                finally { mount.Put(); }
+            }
+            finally { sb.Put(); }
+
+            var profile = sb.GetProfileSnapshot()!.Value;
+            Assert.Equal(0, profile.CommitAttempts);
+            Assert.Equal(0, profile.MetadataWriteBytes);
+            Assert.Equal(0, profile.HeaderWriteBytes);
+            Assert.Equal(0, snapshot.Writes);
+            Assert.Equal(0, snapshot.Flushes);
+        }
+    }
+
+    [Fact]
+    public void AbortedInboxImport_PreservesCleanVolumeWithoutStrayInbox()
+    {
+        var backing = new TestStorage();
+        using (var memory = new MemoryRuntimeContext())
+        {
+            var sb = Open(memory, backing, quota: 65536);
+            sb.Get();
+            try { Assert.Equal(0, sb.Commit()); }
+            finally { sb.Put(); }
+        }
+
+        // First: simulate mid-transfer read failure before /inbox exists, followed by AbandonPendingChanges.
+        var snapshot1 = new TestStorage(backing.Snapshot());
+        using (var memory = new MemoryRuntimeContext())
+        {
+            var sb = Open(memory, snapshot1, quota: 65536);
+            sb.Get();
+            bool imported = false;
+            try
+            {
+                using var failing = new FailingReadStorage(new byte[128 * 1024], 4096);
+                Assert.Throws<IOException>(() => DataVolumeInbox.ImportFile(sb, "broken.bin", failing));
+                imported = true;
+            }
+            finally
+            {
+                if (!imported) sb.AbandonPendingChanges();
+                sb.Put();
+            }
+        }
+        Assert.Equal(0, snapshot1.Writes);
+        Assert.Equal(0, snapshot1.Flushes);
+
+        // Verify volume reopens with no /inbox, then test duplicate upload fails cleanly with zero writes.
+        var snapshot2 = new TestStorage(snapshot1.Snapshot());
+        using (var memory = new MemoryRuntimeContext())
+        {
+            var sb = Open(memory, snapshot2, quota: 65536);
+            sb.Get();
+            try
+            {
+                Assert.Null(sb.Root.Inode!.Lookup("inbox"));
+                using var good = new TestStorage("abc"u8.ToArray());
+                DataVolumeInbox.ImportFile(sb, "app.txt", good);
+            }
+            finally { sb.Put(); }
+        }
+
+        var snapshot3 = new TestStorage(snapshot2.Snapshot());
+        using (var memory = new MemoryRuntimeContext())
+        {
+            var sb = Open(memory, snapshot3, quota: 65536);
+            sb.Get();
+            try
+            {
+                Assert.Throws<IOException>(() => DataVolumeInbox.ImportFile(sb, "app.txt", new TestStorage("dup"u8.ToArray())));
+            }
+            finally { sb.Put(); }
+        }
+        Assert.Equal(0, snapshot3.Writes);
+        Assert.Equal(0, snapshot3.Flushes);
+    }
+
+    [Fact]
+    public void IncrementalUsedBytes_TracksWritesSparseTruncateAndOpenUnlink()
+    {
+        var backing = new TestStorage();
+        using var memory = new MemoryRuntimeContext();
+        var sb = Open(memory, backing, quota: 64 * 1024);
+        sb.Get();
+        try
+        {
+            var mount = new Mount(sb, sb.Root);
+            mount.Get();
+            try
+            {
+                var dentry = File(sb.Root, "sparse.bin"u8);
+                dentry.Inode!.Mode = 0x180;
+                dentry.Inode.Uid = 1000;
+                dentry.Inode.Gid = 1000;
+                Assert.Equal(0, sb.UsedBytes);
+
+                var fd = new LinuxFile(dentry, FileFlags.O_RDWR, mount);
+                try
+                {
+                    Assert.Equal(4, dentry.Inode.WriteFromHost(null, fd, "abcd"u8, 4096));
+                    Assert.Equal(4100, sb.UsedBytes);
+
+                    Assert.Equal(0, dentry.Inode.Truncate(8192));
+                    Assert.Equal(8192, sb.UsedBytes);
+
+                    Assert.Equal(0, dentry.Inode.Truncate(2048));
+                    Assert.Equal(2048, sb.UsedBytes);
+
+                    // Unlink while open: bytes remain counted until final close/finalization.
+                    Assert.Equal(0, sb.Root.Inode!.Unlink("sparse.bin"u8));
+                    Assert.Equal(2048, sb.UsedBytes);
+                }
+                finally { fd.Close(); }
+
+                // FinalizeDelete drops refcount to 0 and frees quota immediately.
+                Assert.Equal(0, sb.UsedBytes);
+                Assert.Equal(0, sb.Commit());
+            }
+            finally { mount.Put(); }
+        }
+        finally { sb.Put(); }
+
+        var reopened = new TestStorage(backing.Snapshot());
+        using (var memory2 = new MemoryRuntimeContext())
+        {
+            var sb2 = Open(memory2, reopened, quota: 64 * 1024);
+            sb2.Get();
+            try { Assert.Equal(0, sb2.UsedBytes); }
+            finally { sb2.Put(); }
+        }
+    }
 }

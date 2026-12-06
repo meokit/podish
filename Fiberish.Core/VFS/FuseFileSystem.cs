@@ -140,7 +140,10 @@ internal sealed class FuseSuperBlock : SuperBlock
         // a live inode table while doing so, and don't scan every looked-up inode.
         foreach (var inode in _mappedNodes.ToArray())
         {
-            if (ReferenceEquals(inode, source) || inode.Ino != source.Ino) continue;
+            if (ReferenceEquals(inode, source)) continue;
+            var sameNode = inode.NodeId == source.NodeId ||
+                (source.Ino != 0 && source.Ino != ulong.MaxValue && inode.Ino == source.Ino);
+            if (!sameNode) continue;
             inode.InvalidateRemoteMapping(newLength);
         }
     }
@@ -251,7 +254,7 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         { SetLookupFailureError(-(int)Errno.ENOENT); return null; }
         var inode = Sb.LoadEntry(reply.Data, false);
         if (inode == null) { SetLookupFailureError(-(int)Errno.EIO); return null; }
-        var parent = Dentries.FirstOrDefault();
+        var parent = Dentries.FirstOrDefault(d => d.IsHashed) ?? Dentries.FirstOrDefault();
         if (parent == null) { SetLookupFailureError(-(int)Errno.ENOENT); return null; }
         if (parent.TryGetCachedChild(name, out var cached) && ReferenceEquals(cached.Inode, inode))
             return cached;
