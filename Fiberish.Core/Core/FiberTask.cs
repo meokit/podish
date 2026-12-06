@@ -2782,7 +2782,11 @@ public partial class FiberTask
         var completed = _asyncSyscallCompleted ??= OnAsyncSyscallCompleted;
         if (PendingWideSyscall is { } wide)
         {
-            var awaiter = wide.ConfigureAwait(false).GetAwaiter();
+            // The single-threaded browser runs the kernel loop inside a
+            // worker; a CLR threadpool continuation would wait on that
+            // same worker's blocked event loop. Keep completion on its
+            // scheduler synchronization context.
+            var awaiter = wide.ConfigureAwait(OperatingSystem.IsBrowser()).GetAwaiter();
             if (!awaiter.IsCompleted)
             {
                 awaiter.UnsafeOnCompleted(completed);
@@ -2791,7 +2795,7 @@ public partial class FiberTask
         }
         else
         {
-            var awaiter = PendingSyscall.Value.ConfigureAwait(false).GetAwaiter();
+            var awaiter = PendingSyscall.Value.ConfigureAwait(OperatingSystem.IsBrowser()).GetAwaiter();
             if (!awaiter.IsCompleted)
             {
                 awaiter.UnsafeOnCompleted(completed);
