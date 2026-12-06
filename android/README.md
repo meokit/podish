@@ -62,6 +62,33 @@ or source-built framework was available. The packaging test is
 `python3 tests/android/test_framework_overlay.py` and does not build or
 run Android.
 
+## Migrate legacy Browser Zygote init overlays
+
+Stock Android 13 registers the AndroidKeyStore JCA provider in the Zygote
+preload step, before forking system_server and apps. An older Browser
+optimization forced lazy preload using an Android source patch (now
+removed) or a stock-derived indexed-image init rc overlay. The latter
+contains an explicit `--enable-lazy-preload` argument. It skips provider
+registration when the primary Zygote starts forking without preloading.
+Keep the standard eager path; do not suppress KeyChain service failures.
+
+For an existing **stock-derived** indexed Browser image with that exact
+legacy init command, prepare a new immutable-layer store using:
+
+```sh
+python3 android/prepare-browser-zygote-image.py \
+    --base-image /path/to/prepared/image.json \
+    --out /new/external/eager-zygote-image
+```
+
+The script replaces only that command argument, verifies the indexed
+file metadata, preserves guest file mode and ownership, and records the
+source and added blob identities, rc hashes and old/new manifest hashes
+in `manifest.json`. Serve the new `image/image.json` and boot a fresh
+guest. Images compiled with the removed source patch require a rebuilt
+framework/rootfs instead; changing init rc alone does not undo the
+source-level default. Neither migration changes credential policy.
+
 ## Build and extract
 
 ```bash

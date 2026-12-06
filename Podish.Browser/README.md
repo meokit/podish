@@ -80,7 +80,11 @@ SwiftShader at 540 × 320. On this cold boot, Android reported
 The first-run provisioning activity ran during that interval, and
 SurfaceFlinger logged EGL fence timeouts before the desktop appeared.
 
-The Android patches enable lazy Zygote preloading with `androidboot.podish_wasm=1`.
+Android 13 uses ordinary eager Zygote preload, including AndroidKeyStore provider
+registration before any forks. Older stock-derived Browser images with the
+`--enable-lazy-preload` init overlay should be migrated using
+[`android/prepare-browser-zygote-image.py`](../android/prepare-browser-zygote-image.py);
+see [image preparation](../android/README.md).
 The Wasm heap can grow to 4 GiB. Android's 1.5 GiB page budget includes the
 streamed root filesystem cache. Reclaim can discard clean file pages once they
 are unmapped and unpinned. Subsequent accesses reload them from the HTTP range

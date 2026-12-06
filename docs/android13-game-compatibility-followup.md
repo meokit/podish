@@ -2,6 +2,8 @@
 
 评估日期：2026-12-07；评估基线：`a87d0195`（`feature/android13-emulator`）。本文是本轮的结项问题台账，不替代 [逐次实验和证据记录](android13-game-admission.md)。旧 admission matrix 是历史快照，不能用作本轮末尾的状态。未在本次整理中重新启动 Android、复现宿主故障或运行性能负载。
 
+后续独立分支实测：[P01/P03 Browser 平台健康与 Activity 生命周期](android13-browser-platform-lifecycle-p0.md)：独立镜像的 KeyChain provider 修复与 Shattered 入口焦点/画面门禁已验证，完整 P03 仍阻塞；不改变本文的历史结论或“关闭”定义。
+
 ## 1. 判断标准与结论
 
 - **关闭（已验证）**：具体根因已修复、修复进入主线、真实相关回归通过；不意味着整个游戏或全部 API 已覆盖。
