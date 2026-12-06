@@ -1,0 +1,259 @@
+diff --git a/src/libANGLE/Context.cpp b/src/libANGLE/Context.cpp
+--- a/src/libANGLE/Context.cpp
++++ b/src/libANGLE/Context.cpp
+@@ -58,6 +58,7 @@
+ #include "libANGLE/formatutils.h"
+ #include "libANGLE/queryconversions.h"
+ #include "libANGLE/queryutils.h"
++#include "libANGLE/renderer/BufferImpl.h"
+ #include "libANGLE/renderer/DisplayImpl.h"
+ #include "libANGLE/renderer/Format.h"
+ #include "libANGLE/trace.h"
+@@ -6238,11 +6239,11 @@
+     return buffer->getMapPointer();
+ }
+ 
+-void Context::flushMappedBufferRange(BufferBinding /*target*/,
+-                                     GLintptr /*offset*/,
+-                                     GLsizeiptr /*length*/)
+-{
+-    // We do not currently support a non-trivial implementation of FlushMappedBufferRange
++void Context::flushMappedBufferRange(BufferBinding target, GLintptr offset, GLsizeiptr length)
++{
++    Buffer *buffer = mState.getTargetBuffer(target);
++    ASSERT(buffer);
++    ANGLE_CONTEXT_TRY(buffer->getImplementation()->flushMappedRange(this, offset, length));
+ }
+ 
+ angle::Result Context::syncStateForReadPixels()
+diff --git a/src/libANGLE/renderer/BufferImpl.h b/src/libANGLE/renderer/BufferImpl.h
+--- a/src/libANGLE/renderer/BufferImpl.h
++++ b/src/libANGLE/renderer/BufferImpl.h
+@@ -88,6 +88,11 @@
+                                 GLboolean *result,
+                                 BufferFeedback *feedback)       = 0;
+ 
++    virtual angle::Result flushMappedRange(const gl::Context *, size_t, size_t)
++    {
++        return angle::Result::Continue;
++    }
++
+     virtual angle::Result getIndexRange(const gl::Context *context,
+                                         gl::DrawElementsType type,
+                                         size_t offset,
+diff --git a/src/libANGLE/renderer/wgpu/BufferWgpu.h b/src/libANGLE/renderer/wgpu/BufferWgpu.h
+--- a/src/libANGLE/renderer/wgpu/BufferWgpu.h
++++ b/src/libANGLE/renderer/wgpu/BufferWgpu.h
+@@ -10,6 +10,7 @@
+ #ifndef LIBANGLE_RENDERER_WGPU_BUFFERWGPU_H_
+ #define LIBANGLE_RENDERER_WGPU_BUFFERWGPU_H_
+ 
++#include "common/MemoryBuffer.h"
+ #include "libANGLE/renderer/BufferImpl.h"
+ 
+ #include "libANGLE/renderer/wgpu/wgpu_helpers.h"
+@@ -58,6 +59,8 @@
+                         GLboolean *result,
+                         BufferFeedback *feedback) override;
+ 
++    angle::Result flushMappedRange(const gl::Context *context, size_t offset, size_t length) override;
++
+     angle::Result getIndexRange(const gl::Context *context,
+                                 gl::DrawElementsType type,
+                                 size_t offset,
+@@ -68,7 +71,14 @@
+     webgpu::BufferHelper &getBuffer() { return mBuffer; }
+ 
+   private:
++    angle::Result readRange(ContextWgpu *context, size_t offset, size_t size, uint8_t *data);
++    angle::Result writeRange(ContextWgpu *context, size_t offset, size_t size, const uint8_t *data);
++
+     webgpu::BufferHelper mBuffer;
++    angle::MemoryBuffer mMappedData;
++    size_t mMapOffset = 0;
++    size_t mMapLength = 0;
++    GLbitfield mMapAccess = 0;
+ };
+ 
+ }  // namespace rx
+diff --git a/src/libANGLE/renderer/wgpu/BufferWgpu.cpp b/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
+@@ -91,7 +91,7 @@
+     // Allocate a new buffer if the current one is invalid, the size is different, or the current
+     // buffer cannot be mapped for writing when data needs to be uploaded.
+     if (!mBuffer.valid() || mBuffer.requestedSize() != size ||
+-        (hasData && !mBuffer.canMapForWrite()))
++        (hasData && (!mBuffer.canMapForWrite() || mBuffer.getMappedState().has_value())))
+     {
+         // Allocate a new buffer
+         ANGLE_TRY(mBuffer.initBuffer(wgpu, device, size,
+@@ -109,6 +109,7 @@
+         }
+ 
+         uint8_t *mappedData = mBuffer.getMapWritePointer(0, size);
++        ANGLE_CHECK_GL_ALLOC(contextWgpu, mappedData != nullptr);
+         ANGLE_UNSAFE_TODO(memcpy(mappedData, dataForImpl, size));
+     }
+ 
+@@ -122,29 +123,7 @@
+                                      size_t offset,
+                                      BufferFeedback *feedback)
+ {
+-    ContextWgpu *contextWgpu = webgpu::GetImpl(context);
+-
+-    ASSERT(mBuffer.valid());
+-    if (mBuffer.canMapForWrite())
+-    {
+-        if (!mBuffer.getMappedState().has_value())
+-        {
+-            ANGLE_TRY(mBuffer.mapImmediate(contextWgpu, WGPUMapMode_Write, offset, size));
+-        }
+-
+-        uint8_t *mappedData = mBuffer.getMapWritePointer(offset, size);
+-        ANGLE_UNSAFE_TODO(memcpy(mappedData, data, size));
+-    }
+-    else
+-    {
+-        const DawnProcTable *wgpu = webgpu::GetProcs(context);
+-        // TODO: Upload into a staging buffer and copy to the destination buffer so that the copy
+-        // happens at the right point in time for command buffer recording.
+-        webgpu::QueueHandle queue = contextWgpu->getQueue();
+-        wgpu->queueWriteBuffer(queue.get(), mBuffer.getBuffer().get(), offset, data, size);
+-    }
+-
+-    return angle::Result::Continue;
++    return writeRange(webgpu::GetImpl(context), offset, size, static_cast<const uint8_t *>(data));
+ }
+ 
+ angle::Result BufferWgpu::copySubData(const gl::Context *context,
+@@ -157,12 +136,70 @@
+     return angle::Result::Continue;
+ }
+ 
++angle::Result BufferWgpu::readRange(ContextWgpu *context, size_t offset, size_t size, uint8_t *data)
++{
++    ANGLE_TRY(mBuffer.unmap());
++    if (mBuffer.canMapForRead())
++    {
++        ANGLE_TRY(mBuffer.mapImmediate(context, WGPUMapMode_Read, offset, size));
++        const uint8_t *source = mBuffer.getMapReadPointer(offset, size);
++        ANGLE_CHECK_GL_ALLOC(context, source != nullptr);
++        ANGLE_UNSAFE_TODO(memcpy(data, source, size));
++        return mBuffer.unmap();
++    }
++    webgpu::BufferReadback readback;
++    ANGLE_TRY(mBuffer.readDataImmediate(context, offset, size,
++                                       webgpu::RenderPassClosureReason::GLReadPixels, &readback));
++    ANGLE_CHECK_GL_ALLOC(context, readback.data != nullptr);
++    ANGLE_UNSAFE_TODO(memcpy(data, readback.data, size));
++    return angle::Result::Continue;
++}
++
++angle::Result BufferWgpu::writeRange(ContextWgpu *context, size_t offset, size_t size,
++                                      const uint8_t *data)
++{
++    if (size == 0)
++        return angle::Result::Continue;
++
++    ANGLE_TRY(mBuffer.unmap());
++    if (mBuffer.canMapForWrite())
++    {
++        ANGLE_TRY(mBuffer.mapImmediate(context, WGPUMapMode_Write, offset, size));
++        uint8_t *destination = mBuffer.getMapWritePointer(offset, size);
++        ANGLE_CHECK_GL_ALLOC(context, destination != nullptr);
++        ANGLE_UNSAFE_TODO(memcpy(destination, data, size));
++        return angle::Result::Continue;
++    }
++
++    // queueWriteBuffer requires 4-byte alignment. Keep the bytes outside an
++    // unaligned write by reading the affected words before replacing them.
++    constexpr size_t alignment = webgpu::kBufferCopyToBufferAlignment;
++    const size_t alignedOffset = rx::roundDownPow2(offset, alignment);
++    const size_t prefix = offset - alignedOffset;
++    const size_t alignedSize = rx::roundUpPow2(size + prefix, alignment);
++    angle::MemoryBuffer words;
++    if (prefix != 0 || alignedSize != size)
++    {
++        ANGLE_CHECK_GL_ALLOC(context, words.resize(alignedSize));
++        ANGLE_TRY(readRange(context, alignedOffset, alignedSize, words.data()));
++        ANGLE_UNSAFE_TODO(memcpy(words.data() + prefix, data, size));
++        data = words.data();
++    }
++
++    ANGLE_TRY(context->flush(webgpu::RenderPassClosureReason::GLFlush));
++    const DawnProcTable *wgpu = webgpu::GetProcs(context);
++    wgpu->queueWriteBuffer(context->getQueue().get(), mBuffer.getBuffer().get(),
++                           alignedOffset, data, alignedSize);
++    return angle::Result::Continue;
++}
++
+ angle::Result BufferWgpu::map(const gl::Context *context,
+                               GLenum access,
+                               void **mapPtr,
+                               BufferFeedback *feedback)
+ {
+-    return angle::Result::Continue;
++    ASSERT(access == GL_WRITE_ONLY_OES);
++    return mapRange(context, 0, mBuffer.requestedSize(), GL_MAP_WRITE_BIT, mapPtr, feedback);
+ }
+ 
+ angle::Result BufferWgpu::mapRange(const gl::Context *context,
+@@ -172,13 +209,35 @@
+                                    void **mapPtr,
+                                    BufferFeedback *feedback)
+ {
+-    return angle::Result::Continue;
++    ContextWgpu *contextWgpu = webgpu::GetImpl(context);
++    ANGLE_CHECK_GL_ALLOC(contextWgpu, mMappedData.resize(std::max(size_t{1}, length)));
++    if (length != 0)
++    {
++        const GLbitfield invalidate = GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
++        if ((access & GL_MAP_READ_BIT) != 0 || (access & invalidate) == 0)
++            ANGLE_TRY(readRange(contextWgpu, offset, length, mMappedData.data()));
++    }
++    mMapOffset = offset;
++    mMapLength = length;
++    mMapAccess = access;
++    *mapPtr = mMappedData.data();
++    return angle::Result::Continue;
++}
++
++angle::Result BufferWgpu::flushMappedRange(const gl::Context *context, size_t offset, size_t length)
++{
++    return writeRange(webgpu::GetImpl(context), mMapOffset + offset, length,
++                      ANGLE_UNSAFE_TODO(mMappedData.data() + offset));
+ }
+ 
+ angle::Result BufferWgpu::unmap(const gl::Context *context,
+                                 GLboolean *result,
+                                 BufferFeedback *feedback)
+ {
++    if ((mMapAccess & (GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT)) == GL_MAP_WRITE_BIT)
++        ANGLE_TRY(flushMappedRange(context, 0, mMapLength));
++    mMappedData.clear();
++    mMapAccess = 0;
+     *result = GL_TRUE;
+     return angle::Result::Continue;
+ }
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -900,7 +900,7 @@
+                                                     GetSafeBufferMapSize(offset, size));
+     ASSERT(mapPtr);
+ 
+-    return AdjustMapPointerForOffset(static_cast<uint8_t *>(mapPtr), offset);
++    return mapPtr ? AdjustMapPointerForOffset(static_cast<uint8_t *>(mapPtr), offset) : nullptr;
+ }
+ 
+ const uint8_t *BufferHelper::getMapReadPointer(size_t offset, size_t size) const
+@@ -916,7 +916,7 @@
+         mBuffer.get(), GetSafeBufferMapOffset(offset), GetSafeBufferMapSize(offset, size));
+     ASSERT(mapPtr);
+ 
+-    return AdjustMapPointerForOffset(static_cast<const uint8_t *>(mapPtr), offset);
++    return mapPtr ? AdjustMapPointerForOffset(static_cast<const uint8_t *>(mapPtr), offset) : nullptr;
+ }
+ 
+ const std::optional<BufferMapState> &BufferHelper::getMappedState() const

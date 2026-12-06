@@ -55,6 +55,20 @@ export async function invokeGles(angle, commands, op, args, payload) {
         new DataView(payload.buffer, payload.byteOffset, payload.byteLength).setInt32(0, extensions.length, true);
         return 0;
     }
+    if (name === 'glMapBufferRange') {
+        const access = args[3];
+        const pointer = await gl(...values);
+        const discarded = (access & (4 | 8)) !== 0; // GL_MAP_INVALIDATE_*_BIT
+        if (pointer && !discarded)
+            payload.set(angle.HEAPU8.subarray(pointer, pointer + payload.length));
+        return pointer;
+    }
+    if ((name === 'glFlushMappedBufferRange' || name === 'glUnmapBuffer') && payload.length) {
+        const offset = name === 'glFlushMappedBufferRange' ? args[1] : 0;
+        angle.HEAPU8.set(payload, args[10] + offset);
+        return await gl(...values) ?? 0;
+    }
+
     if (!payload.length) {
         const indexedDraw = name.startsWith('glDrawElements') || name === 'glDrawRangeElements';
         if (name === 'glShaderSource')
@@ -112,6 +126,7 @@ export async function invokeGles(angle, commands, op, args, payload) {
             case 'glGetActiveUniform':
                 await gl(args[0], args[1], args[2], address, address + 4, address + 8, address + 12);
                 break;
+            case 'glGetBufferPointerv':
             case 'glGetProgramiv':
             case 'glGetShaderiv':
                 await gl(args[0], args[1], address);

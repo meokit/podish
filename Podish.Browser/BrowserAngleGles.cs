@@ -115,11 +115,14 @@ internal static partial class BrowserAngleGles
     }
 
     private readonly record struct Current(int Context, int Draw, int Read);
-    private readonly record struct Context(int Handle, int Version);
+    private readonly record struct Context(int Handle, int Version, int ShareGroup);
+    private sealed record BufferMapping(GuestMemory.Staging Staging, int HostPointer, int Length, uint Access);
     private readonly record struct ImportedImage(int Handle, LinuxFile File);
 
     private sealed class Session
     {
+        private const int MaxTransfer = 16 * 1024 * 1024;
+        private const uint MapRead = 1, MapWrite = 2, MapFlushExplicit = 0x10;
         private int _nextId = 1;
         private readonly Dictionary<int, Context> _contexts = [];
         private readonly Dictionary<int, Surface> _surfaces = [];
@@ -131,6 +134,7 @@ internal static partial class BrowserAngleGles
             _asyncFences && (op == GeneratedGlesAbi.CreateGpuFence ||
                 op == 21 && _surfaces.GetValueOrDefault(surface)?.IsWindow == true);
         private readonly Dictionary<FiberTask, Current> _bindings = [];
+        private readonly Dictionary<(int Group, uint Name), BufferMapping> _bufferMappings = [];
         private readonly HashSet<int> _finishErrors = [];
 
         internal bool TryStartFinish(FiberTask task, out int context, out VirtualGpuFence? fence)
@@ -181,19 +185,27 @@ internal static partial class BrowserAngleGles
                         return -0x3006;
                     if (third is not (0 or 2 or 3))
                         return -0x3009;
-                    args[0] = (uint)_contexts.GetValueOrDefault(first).Handle;
+                    var shareContext = _contexts.GetValueOrDefault(first);
+                    args[0] = (uint)shareContext.Handle;
                     var context = Call(op, default, args);
                     if (context <= 0)
                         return -0x3009;
                     var contextId = _nextId++;
-                    _contexts.Add(contextId, new Context(context, third == 0 ? 2 : third));
+                    _contexts.Add(contextId, new Context(context, third == 0 ? 2 : third,
+                        first == 0 ? contextId : shareContext.ShareGroup));
                     return contextId;
                 case 3:
                     if (!_contexts.Remove(first, out var deletedContext))
                         return -0x3006;
                     _finishErrors.Remove(first);
                     args[0] = (uint)deletedContext.Handle;
-                    return Call(op, default, args);
+                    var destroyResult = Call(op, default, args);
+                    if (!_contexts.Values.Any(c => c.ShareGroup == deletedContext.ShareGroup))
+                    {
+                        foreach (var key in _bufferMappings.Keys.Where(key => key.Group == deletedContext.ShareGroup).ToArray())
+                            ReleaseMapping(key);
+                    }
+                    return destroyResult;
                 case 4:
                 case 18:
                     if (first <= 0 || second <= 0)
@@ -306,7 +318,12 @@ internal static partial class BrowserAngleGles
 
         private int DispatchGl(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
         {
-            const int maxTransfer = 16 * 1024 * 1024;
+            if (op is 220 or 221 or 232 or 233)
+            {
+                try { return DispatchBufferMapping(task, op, current, a, args); }
+                catch (GuestTransferException ex) { return -(int)ex.Errno; }
+            }
+
             ulong source = 0, destination = 0, lengthDestination = 0;
             long size = 0;
             byte[]? payload = null;
@@ -426,7 +443,7 @@ internal static partial class BrowserAngleGles
                     break;
             }
 
-            if (size < 0 || size > maxTransfer)
+            if (size < 0 || size > MaxTransfer)
                 return -(int)Errno.E2BIG;
             if (size != 0)
             {
@@ -434,7 +451,17 @@ internal static partial class BrowserAngleGles
                 if (source != 0 && !task.CPU.CopyFromUser(source, payload))
                     return -(int)Errno.EFAULT;
             }
+            (int Group, uint Name) previousKey = default;
+            var previousMapping = op == 76 ? BoundBufferMapping(current, args[0], out previousKey) : null;
             var result = Call(op, current, args, payload);
+            if (previousMapping != null && GetBufferPointer(current, args[0]) != previousMapping.HostPointer)
+                ReleaseMapping(previousKey);
+            if (op == 92 && result >= 0 && payload != null)
+            {
+                int group = _contexts.GetValueOrDefault(current.Context).ShareGroup;
+                foreach (uint name in MemoryMarshal.Cast<byte, uint>(payload))
+                    ReleaseMapping((group, name));
+            }
             if (result >= 0 && payload != null && op is 118 or 119)
             {
                 for (int i = 3; i <= 6; ++i)
@@ -456,6 +483,130 @@ internal static partial class BrowserAngleGles
                 return task.CPU.CopyToUser(destination, payload.AsSpan(0, 8)) &&
                     task.CPU.CopyToUser(a[3], payload.AsSpan(8, 4)) ? result : -(int)Errno.EFAULT;
             return task.CPU.CopyToUser(destination, payload.AsSpan(0, (int)size)) ? result : -(int)Errno.EFAULT;
+        }
+
+        private int DispatchBufferMapping(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        {
+            var guest = new GuestMemory(task);
+            if (op == 232)
+                return MapBuffer(task, guest, current, a, args);
+
+            var mapping = BoundBufferMapping(current, args[0], out var key);
+            if (op == 221)
+            {
+                Span<byte> hostPointer = stackalloc byte[4];
+                hostPointer.Clear();
+                var result = Call(op, current, args, hostPointer);
+                if (result < 0) return result;
+                ulong address = mapping != null && BinaryPrimitives.ReadInt32LittleEndian(hostPointer) == mapping.HostPointer
+                    ? mapping.Staging.Address : 0;
+                return task.CPU.CopyToUser(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in address)))
+                    ? 0 : -(int)Errno.EFAULT;
+            }
+            if (mapping == null)
+                return Call(op, current, args);
+
+            if (op == 233)
+            {
+                if ((mapping.Access & MapFlushExplicit) == 0 || a[1] > (ulong)mapping.Length ||
+                    a[2] > (ulong)mapping.Length - a[1])
+                    return Call(op, current, args);
+                args[10] = (uint)mapping.HostPointer;
+                var bytes = new byte[(int)a[2]];
+                guest.Read(mapping.Staging.Address + (uint)a[1], bytes);
+                return Call(op, current, args, bytes);
+            }
+
+            try
+            {
+                if ((mapping.Access & (MapWrite | MapFlushExplicit)) != MapWrite)
+                    return Call(op, current, args);
+                var bytes = new byte[mapping.Length];
+                guest.Read(mapping.Staging.Address, bytes);
+                args[10] = (uint)mapping.HostPointer;
+                return Call(op, current, args, bytes);
+            }
+            finally { ReleaseMapping(key); }
+        }
+
+        private int MapBuffer(FiberTask task, GuestMemory guest, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        {
+            if (a[2] > MaxTransfer || a[1] > int.MaxValue)
+                return -(int)Errno.E2BIG;
+            var binding = BufferBinding(args[0]);
+            if (binding == 0)
+                return Call(232, current, args);
+            int group = _contexts.GetValueOrDefault(current.Context).ShareGroup;
+            uint name = (uint)GetInteger(current, binding);
+            var key = (group, name);
+            int length = (int)a[2];
+            var staging = guest.AllocateStaging(length);
+            int pointer = 0;
+            bool installed = false;
+            try
+            {
+                var contents = new byte[length];
+                pointer = Call(232, current, args, contents);
+                if (pointer <= 0)
+                    return pointer;
+                guest.Write(staging.Address, contents);
+                ulong address = staging.Address;
+                if (!task.CPU.CopyToUser(a[4], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in address))))
+                    return -(int)Errno.EFAULT;
+                ReleaseMapping(key);
+                _bufferMappings.Add(key, new BufferMapping(staging, pointer, length, args[3]));
+                installed = true;
+                return 0;
+            }
+            finally
+            {
+                if (!installed)
+                {
+                    if (pointer > 0) Call(220, current, args);
+                    staging.Release();
+                }
+            }
+        }
+
+        private BufferMapping? BoundBufferMapping(Current current, uint target, out (int Group, uint Name) key)
+        {
+            key = default;
+            uint binding = BufferBinding(target);
+            if (_bufferMappings.Count == 0 || binding == 0)
+                return null;
+            key = (_contexts.GetValueOrDefault(current.Context).ShareGroup, (uint)GetInteger(current, binding));
+            if (!_bufferMappings.TryGetValue(key, out var mapping))
+                return null;
+            return GetBufferPointer(current, target) == mapping.HostPointer ? mapping : null;
+        }
+
+        private int GetBufferPointer(Current current, uint target)
+        {
+            Span<uint> args = stackalloc uint[11];
+            Span<byte> value = stackalloc byte[4];
+            args.Clear();
+            args[0] = target;
+            args[1] = 0x88bd; // GL_BUFFER_MAP_POINTER
+            value.Clear();
+            return Call(221, current, args, value) == 0 ? BinaryPrimitives.ReadInt32LittleEndian(value) : 0;
+        }
+
+        private static uint BufferBinding(uint target) => target switch
+        {
+            0x8892 => 0x8894, // GL_ARRAY_BUFFER
+            0x8893 => 0x8895, // GL_ELEMENT_ARRAY_BUFFER
+            0x88eb => 0x88ed, // GL_PIXEL_PACK_BUFFER
+            0x88ec => 0x88ef, // GL_PIXEL_UNPACK_BUFFER
+            0x8f36 or 0x8f37 => target, // GL_COPY_READ_BUFFER and GL_COPY_WRITE_BUFFER
+            0x8a11 => 0x8a28, // GL_UNIFORM_BUFFER
+            0x8c8e => 0x8c8f, // GL_TRANSFORM_FEEDBACK_BUFFER
+            _ => 0,
+        };
+
+        private void ReleaseMapping((int Group, uint Name) key)
+        {
+            if (_bufferMappings.Remove(key, out var mapping))
+                mapping.Staging.Release();
         }
 
         private static int UniformComponents(int op) => op switch
@@ -610,6 +761,9 @@ internal static partial class BrowserAngleGles
             }
             foreach (var surface in _surfaces.Values)
                 surface.Release();
+            foreach (var mapping in _bufferMappings.Values)
+                mapping.Staging.Release();
+            _bufferMappings.Clear();
         }
     }
 
