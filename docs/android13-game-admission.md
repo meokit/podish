@@ -1335,3 +1335,16 @@ prove the production CLEAR root cause. No further Inspector
 runtime retries are planned. The bounded capture has established
 the intended pass state and geometry; normal uninstrumented
 component tests remain the appropriate next step.
+
+A clean (no Inspector) ordinary GLES3 component uses a single
+interleaved 12-byte vertex VBO with float2 coordinates and
+normalized RGBA8 color, three nonzero-first triangle-strip draws,
+and no intermediate readback. It starts with the same opaque
+tag, erases a left rectangle with zero-factor blending, replaces a
+right rectangle with transparent SRC, and draws a separate green
+rectangle. The actual `batched-clear.log` returned CLEAR and SRC
+(0,0,0,0), CENTER (37,173,91,255), OUTSIDE (19,43,79,255) with GL
+error zero, real GPU fence/presentation and process exit zero.
+`batched-clear.png` is actual canvas. Thus this basic ordinary
+interleaved/nonzero-first batch shape works outside the full
+HWUI path. It does not establish normal Activity or game PASS.
