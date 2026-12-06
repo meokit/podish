@@ -41,6 +41,7 @@ emit START_RC=$rc
 # the host will still deny admission if START_RC is nonzero.
 # am start -W may return Status: ok even when only a Task/ActivityRecord
 # was created. Bound the extra wait for actual resumed and focused state.
+modal_requested=false
 for attempt in $(seq 1 6); do
     sleep 5
     emit ACTIVITY_EVIDENCE_BEGIN
@@ -49,12 +50,16 @@ for attempt in $(seq 1 6); do
     printf '%s\n' "$activities" | grep -E 'ActivityRecord|topResumedActivity|mResumedActivity|mVisibleRequested|visible='
     printf '%s\n' "$windows" | grep -E 'mCurrentFocus|mFocusedApp|mKeyguardShowing|mShowingLockscreen'
     emit ACTIVITY_EVIDENCE_END
+    @SYSTEM_MODAL@
     if printf '%s\n' "$activities" | grep -E 'topResumedActivity|mResumedActivity' | grep -F "$PACKAGE/" &&
        printf '%s\n' "$windows" | grep -F 'mCurrentFocus' | grep -F "$PACKAGE/"; then
         break
     fi
 done
 timeout 15 dumpsys SurfaceFlinger --list
+# libGDX/GLSurfaceView apps report their actual GL renderer here. Framework
+# renderer props alone are not a proof of the game's own GL context.
+timeout 15 logcat -d -v brief -s AndroidGraphics:V GL2JNIView:V GLThread:V
 # Captures here are admission diagnostics, not validated gameplay checkpoints.
 @CAPTURE@
 emit DONE

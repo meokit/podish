@@ -216,7 +216,10 @@
       "scene": {
         "id": "fixed-route",
         "input_sequence": null
-      }
+      },
+      "demo_commit": "a82f15448e9b015440d3bbdf5e10801b260c4e9f",
+      "engine_feature": "4.7",
+      "status": "PENDING_COMPATIBLE_STABLE_ENGINE_EXPORT"
     },
     {
       "id": "grid",

@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 sys.path.insert(0, str(REPO/"scripts"))
 from serve_browserwasm import CoopCoepHandler
+from system_modal import immersive_ok_target
 
 def browser(args, game, out, cfg, guest):
     from playwright.sync_api import sync_playwright
@@ -65,6 +66,10 @@ def browser(args, game, out, cfg, guest):
         markers=[]
         milestones={}
         captured_at={}
+        modal_xml=[]
+        reading_modal=False
+        modal_ready=False
+        modal_attempted=False
         first=False
         done=False
         phase="boot"
@@ -77,7 +82,7 @@ def browser(args, game, out, cfg, guest):
             console.write(f"T+{time.monotonic()-started:.3f} {message}\n")
             console.flush()
         def receive(msg):
-            nonlocal first, done, renderer_failed
+            nonlocal first, done, renderer_failed, reading_modal, modal_ready
             value=msg.text
             log(value)
             if "ANGLE GPU display initialization failed" in value:
@@ -88,6 +93,15 @@ def browser(args, game, out, cfg, guest):
                 # Strip only the logger prefix, never promote browser/UI text into guest evidence.
                 body=value.split("[guest kmsg]",1)[1].lstrip()
                 markers.append(body)
+                if body=="GAME_ADMISSION SYSTEM_MODAL_XML_BEGIN":
+                    reading_modal=True
+                elif body=="GAME_ADMISSION SYSTEM_MODAL_XML_END":
+                    reading_modal=False
+                    modal_ready=True
+                elif reading_modal and body.startswith("GAME_ADMISSION SYSTEM_MODAL_NODE "):
+                    node=body.removeprefix("GAME_ADMISSION SYSTEM_MODAL_NODE ")
+                    if node.endswith(">"):
+                        modal_xml.append(node if node.endswith("/>") else node[:-1]+"/>")
                 for line in body.splitlines():
                     if line.startswith("GAME_ADMISSION ") and line not in milestones:
                         milestones[line]=round(time.monotonic()-started,3)
@@ -120,6 +134,29 @@ def browser(args, game, out, cfg, guest):
                         if time.monotonic()-started>=180 and not markers:
                             cfg["guest_observability_missing"]=True
                             break
+                        if args.dismiss_system_dialog and modal_ready and not modal_attempted:
+                            modal_attempted=True
+                            raw="<hierarchy>"+"\n".join(modal_xml)+"</hierarchy>"
+                            (out/"system-modal.xml").write_text(raw)
+                            point=immersive_ok_target(raw,540,320)
+                            if point:
+                                # Screenshot strictly before/after single real canvas tap.
+                                pre=out/"system-modal-before.png"
+                                canvas.screenshot(path=str(pre),timeout=10000)
+                                images.append(pre);captured_at[pre.name]=round(time.monotonic()-started,3)
+                                box=canvas.bounding_box()
+                                if box:
+                                    x,y=point
+                                    canvas.click(position={"x":x*box["width"]/540,"y":y*box["height"]/320},timeout=10000)
+                                    cfg["system_modal_input"]={"source":"real Browser canvas single pointer",
+                                                               "resource_id":"android:id/ok","guest_x":x,"guest_y":y,
+                                                               "host_elapsed_seconds":round(time.monotonic()-started,3)}
+                                    page.wait_for_timeout(2000)
+                                    post=out/"system-modal-after.png"
+                                    canvas.screenshot(path=str(post),timeout=10000)
+                                    images.append(post);captured_at[post.name]=round(time.monotonic()-started,3)
+                            else:
+                                log("GAME_HOST recognized system modal button not found; no touch")
                         if done or any(re.search(r"GAME_ADMISSION INSTALL_RC=[1-9]",m) for m in markers):
                             break
                         if time.monotonic()>=next_sample:

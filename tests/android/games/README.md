@@ -98,6 +98,16 @@ python3 "$games/run.py" --game shattered --backend browser-angle \
     --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 ```
 
+The optional `--dismiss-system-dialog` switch follows a real observed
+Android immersive first-fullscreen confirmation: the guest uses
+`uiautomator dump`, rechecks the system modal focus and reports only
+the exact `android:id/ok` node; the host requires a unique enabled,
+clickable in-bounds system button and performs one real canvas pointer
+tap. It saves before/after PNGs and node evidence. No guessed coordinates,
+no secure setting override, no AI or game image inspection; if the
+node is unavailable the system-dialog gate stays blocked. This is a
+system interaction, not proof of game touch handling or multitouch.
+
 The adapter clones the publish, appends a new APK + shell observation
 layer using `android/append-framework-overlay.py`, starts the existing
 range/COOP/COEP server on loopback, launches a fresh Chromium context,
@@ -110,7 +120,11 @@ guest kmsg appears within 180 seconds, the build's observability is
 inadequate and the trial is stopped as `OBSERVABILITY_BLOCKED`, not
 classified as a guest boot failure.
 
-Repeat or batch runs, **serially**, with new artifact directories:
+Repeat or batch runs, **serially**, with new artifact directories.
+For metadata-only verification of all available pinned APKs,
+`batch.py --priority P1 --backend native-angle --preflight-only
+--apk-dir "$cache" --build-tools "$bt" --out "$out/apk-batch"`
+does not launch a guest.
 
 ```sh
 python3 "$games/batch.py" --priority P0 --backend native-angle \
@@ -158,6 +172,7 @@ Raw output and large binaries stay outside git.
 | APK_PREFLIGHT_PASS | Provenance/metadata verified; no app launch attempted. |
 | BLOCKED_AT_BOOT | Framework admission evidence missing after bounded trial. |
 | BLOCKED_AT_INSTALL | Boot gate passed, no actual successful package install. |
+| BLOCKED_AT_SYSTEM_DIALOG | Actual resumed/drawn game Activity, but regular Android immersive system confirmation has focus. |
 | BLOCKED_AT_LAUNCH | Install succeeded, no ordered am-start and same-snapshot resumed/focused/drawn visible game Activity evidence. |
 | FAIL_APP_CRASH / FAIL_APP_ANR | Actual fatal app PID / package ANR evidence; inspect shared platform correlation separately. |
 | ADMISSION_ONLY | Focus, resume and reported-drawn visible Activity evidence; actual game pixels, renderer, gameplay and stability are **not** proven. |

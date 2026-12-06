@@ -293,3 +293,47 @@ Mindustry, STK, Luanti and Godot are NOT_RUN on that backend rather
 than incorrectly assigning them a game-level FAIL. The batch runner
 now stops after the same actual app/stock fatal fault signature;
 an unrelated stock crash alone cannot falsely mark an app failed.
+
+## Browser ANGLE follow-up: visible Activity, system confirmation focus gate
+
+Artifacts: `browser-final/`. This was a fresh profile with the one
+measured launch timeout adjustment (180s) and the same diagnostic
+publish / hardware image. Results:
+
+| Gate | Host elapsed / evidence |
+|---|---|
+| Hardware client target | 148.435s |
+| Actual boot ready | 205.305s |
+| Successful install | 229.861s |
+| Actual SPD process start | 266.211s, PID 1160 |
+| App process loads GLES HAL | 284.662s, libGLES_podish_webgpu.so |
+| am start -W | T+294.929s, RC=0, Status ok, COLD, TotalTime=64062ms, WaitTime=64102ms |
+| ActivityManager | topResumedActivity SPD, visible=true, reportedDrawn=true, reportedVisible=true |
+| WindowManager, all six snapshots | mFocusedApp SPD, but mCurrentFocus **ImmersiveModeConfirmation** |
+| End | 356.677s DONE |
+
+The activity now genuinely reached a resumed and drawn-visible state.
+However, **the normal Android first-fullscreen confirmation owns the
+input focus**, so it does not pass the full game focus/input gate.
+Classify as BLOCKED_AT_SYSTEM_DIALOG (the older raw summary uses
+BLOCKED_AT_LAUNCH). This is not a crash or an incompatible game.
+Actual system compositor renderer and the app PID's GLES HAL loading
+were observed; the game-specific glGetString renderer log has not
+yet been captured.
+
+The actual canvas is saved, not interpreted:
+
+| File | Dimensions | SHA256 | QA |
+|---|---|---|---|
+| boot-frame.png | 540×320 | 6447b1e35bd37c206d1051fcfdfb06090191d55523f185c4a242bc95dbcbca85 | needs_review |
+| end-admission.png | 540×320 | 5986d808e89c727a423a76053771e215f06ddc2c51b4cb9fe5d0684e4f20c295 | needs_review |
+
+A subsequent optional system confirmation action uses real Android UI
+hierarchy evidence and a single actual Browser canvas touch, not image
+analysis or a secure setting override. It accepts only the exact
+Android framework `android:id/ok` button from
+[Android 13 immersive confirmation layout](https://android.googlesource.com/platform/frameworks/base/+/android-13.0.0_r1/core/res/res/layout/immersive_mode_cling.xml)
+when the observed focus is still ImmersiveModeConfirmation, and only
+if the hierarchy provides unambiguous in-bounds coordinates. If not,
+it saves evidence and leaves the gate blocked. The capture is still
+only an admission artifact, not gameplay.

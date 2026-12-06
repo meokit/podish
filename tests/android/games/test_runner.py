@@ -3,6 +3,7 @@ import unittest
 from run import classify, guest_script, CATALOG
 from frame_metrics import calculate
 from crash_evidence import analyze
+from system_modal import immersive_ok_target
 
 PKG = CATALOG["games"][0]["package"]
 READY = "GAME_ADMISSION BOOT_READY\n"
@@ -33,10 +34,20 @@ class AdmissionParser(unittest.TestCase):
         self.assertEqual(classify(ACTIVITY.replace("reportedDrawn=true","reportedDrawn=false"),PKG),"BLOCKED_AT_LAUNCH")
         self.assertEqual(classify(ACTIVITY.replace(f"* Hist #0: ActivityRecord{{{PKG}/.Main}}","* Hist #0: ActivityRecord{other/.Main}"),PKG),"BLOCKED_AT_LAUNCH")
         self.assertEqual(classify(ACTIVITY.replace("mCurrentFocus=", "GAME_ADMISSION ACTIVITY_EVIDENCE_END\nGAME_ADMISSION ACTIVITY_EVIDENCE_BEGIN\nmCurrentFocus="),PKG),"BLOCKED_AT_LAUNCH")
+    def test_modal_classification(self):
+        self.assertEqual(classify(ACTIVITY.replace(f"Window{{bar {PKG}/.Main}}","Window{ImmersiveModeConfirmation}"),PKG),"BLOCKED_AT_SYSTEM_DIALOG")
     def test_service_exact_match(self):
         script=guest_script(CATALOG["games"][0],"native-angle")
         self.assertIn("grep -qx 'Service package: found'",script)
         self.assertIn("RUNNING_UNLOCKED",script)
+
+class ModalParser(unittest.TestCase):
+    def test_exact_system_button_only(self):
+        node='<node package="android" resource-id="android:id/ok" class="android.widget.Button" enabled="true" clickable="true" bounds="[100,100][200,150]"/>'
+        self.assertEqual(immersive_ok_target(f"<hierarchy>{node}</hierarchy>",540,320),(150,125))
+        self.assertIsNone(immersive_ok_target("<hierarchy>"+node.replace('package="android"','package="com.game"')+"</hierarchy>",540,320))
+        self.assertIsNone(immersive_ok_target(f"<hierarchy>{node}{node}</hierarchy>",540,320))
+        self.assertIsNone(immersive_ok_target(f"<hierarchy>{node.replace('[200,150]','[600,150]')}</hierarchy>",540,320))
 
 class CrashParser(unittest.TestCase):
     def test_shared_fault(self):

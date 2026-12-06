@@ -52,14 +52,36 @@ def inspect_apk(apk, game, tools, out):
     if not min_sdk or int(min_sdk[1]) > 33:
         raise ValueError("Unsupported min SDK")
 
-def guest_script(game, backend):
+def guest_script(game, backend, dismiss_modal=False):
     script = (HERE/"guest-admission.sh").read_text()
     for key in ("package", "activity"):
         if not re.fullmatch(r"[a-zA-Z0-9_.]+", game[key]):
             raise ValueError("Invalid APK component")
     native = backend.startswith("native-")
+    # The normal Android confirmation is not a game UI or a visual QA step.
+    # Browser can tap the one recognized system button through its real canvas
+    # input path. Do not touch secure settings or guess coordinates.
+    modal=""":"""
+    if dismiss_modal and not native:
+        modal="""if [ "$modal_requested" = false ] &&
+        printf '%s\n' "$windows" | grep -F mCurrentFocus | grep -F ImmersiveModeConfirmation; then
+        modal_requested=true
+        if timeout 20 uiautomator dump /data/local/tmp/podish-immersive.xml &&
+           timeout 5 dumpsys window | grep -F mCurrentFocus | grep -F ImmersiveModeConfirmation; then
+            emit SYSTEM_MODAL_XML_BEGIN
+            # Send only exact resource-id nodes, not unrelated hierarchy text.
+            grep -o '<node[^>]*>' /data/local/tmp/podish-immersive.xml |
+                grep -F 'resource-id="android:id/ok"' |
+                while IFS= read -r node; do emit "SYSTEM_MODAL_NODE $node"; done
+            emit SYSTEM_MODAL_XML_END
+            sleep 8
+        else
+            emit SYSTEM_MODAL_XML_UNAVAILABLE
+        fi
+    fi"""
     return (script.replace("@PACKAGE@", game["package"]).replace("@ACTIVITY@", game["activity"])
             .replace("@OUTPUT@", "exec >> /podish-desktop/runner.log 2>&1" if native else "exec >/dev/kmsg 2>&1")
+            .replace("@SYSTEM_MODAL@",modal)
             .replace("@CAPTURE@", "timeout 20 screencap -p /podish-desktop/admission.png" if native else "echo 'GAME_ADMISSION CAPTURE_ON_HOST'"))
 
 def classify(log, package):
@@ -80,6 +102,7 @@ def classify(log, package):
     # The three observations must belong to a single completed snapshot.
     # A task marked visible=true does not prove its Activity drew a buffer.
     snapshot=None
+    modal=False
     for line in lines[start+1:]:
         if line=="GAME_ADMISSION ACTIVITY_EVIDENCE_BEGIN":
             snapshot=[]
@@ -97,10 +120,12 @@ def classify(log, package):
                     visible=True
             if resumed and focus and visible:
                 return "ADMISSION_ONLY"
+            if resumed and visible and any("mCurrentFocus" in x and "ImmersiveModeConfirmation" in x for x in snapshot):
+                modal=True
             snapshot=None
         elif snapshot is not None:
             snapshot.append(line)
-    return "BLOCKED_AT_LAUNCH"
+    return "BLOCKED_AT_SYSTEM_DIALOG" if modal else "BLOCKED_AT_LAUNCH"
 
 def valid_png(img):
     with img.open("rb") as stream:
@@ -134,7 +159,9 @@ def capture_manifest(out, game, backend, images, status, capture_times=None):
                          "capture_source":"host_window" if img.name=="native-window.png" else
                             "browser_canvas" if backend=="browser-angle" else "guest_screencap",
                          "expected_framebuffer":{"width":540,"height":320},
-                         "input_step":None, "scene_id": "boot" if img.name=="boot-frame.png" else "admission_attempt", "status": "needs_review",
+                         "input_step":"before_system_confirmation_touch" if img.name=="system-modal-before.png" else
+                             "after_system_confirmation_touch" if img.name=="system-modal-after.png" else None,
+                         "scene_id":"system_modal" if img.name.startswith("system-modal-") else "boot" if img.name=="boot-frame.png" else "admission_attempt", "status": "needs_review",
                          "expected_checks": ["Identify whether this is actual game UI, not Android boot or another activity"]})
     write_json(out/"qa.json", {"game":game["id"],"backend":backend,"captures":captures,
                                "status":"needs_review" if captures else "not_captured","failed_captures":failures,
@@ -231,6 +258,7 @@ def main():
     parser.add_argument("--list",action="store_true")
     parser.add_argument("--dry-run",action="store_true")
     parser.add_argument("--preflight-only",action="store_true")
+    parser.add_argument("--dismiss-system-dialog",action="store_true",help="Browser only: tap exact Android immersive confirmation button via real canvas using UI hierarchy")
     parser.add_argument("--game",choices=[g["id"] for g in CATALOG["games"]])
     parser.add_argument("--backend",choices=CATALOG["backends"])
     parser.add_argument("--timeout",type=int)
@@ -278,7 +306,7 @@ def main():
                     log,images=native(args,game,args.out,cfg)
                 else:
                     from browser_launch import browser
-                    log,images=browser(args,game,args.out,cfg,guest_script(game,args.backend))
+                    log,images=browser(args,game,args.out,cfg,guest_script(game,args.backend,args.dismiss_system_dialog))
                 status=classify(log,game["package"])
                 if cfg.get("guest_observability_missing"):
                     status="OBSERVABILITY_BLOCKED"; error="No guest kmsg evidence; use the existing PodishBootProfile diagnostic build"
@@ -297,6 +325,7 @@ def main():
                 if status.startswith("BLOCKED_"):
                     error={"BLOCKED_AT_BOOT":"No observed framework boot ready marker before deadline/exit",
                            "BLOCKED_AT_INSTALL":"No ordered pm install Success and zero return code",
+                           "BLOCKED_AT_SYSTEM_DIALOG":"Real resumed/drawn game Activity but Android immersive confirmation owns focus",
                            "BLOCKED_AT_LAUNCH":"No ordered am start ok and same-snapshot resumed/focused/visible game activity evidence"}[status]
     except KeyboardInterrupt:
         status="INTERRUPTED"
@@ -309,7 +338,7 @@ def main():
         # A partial capture may still be useful if the run throws after it.
         images=list(dict.fromkeys(images+list(args.out.glob("*.png"))))
         capture_manifest(args.out,game,args.backend,images,status,cfg.get("capture_times_seconds"))
-        resolved=status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_LAUNCH","ADMISSION_ONLY","CAPTURES_PENDING_QA","FAIL_APP_CRASH","FAIL_APP_ANR")
+        resolved=status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_LAUNCH","BLOCKED_AT_SYSTEM_DIALOG","ADMISSION_ONLY","CAPTURES_PENDING_QA","FAIL_APP_CRASH","FAIL_APP_ANR")
         gate_result={
             "framework_ready":None if not resolved else status!="BLOCKED_AT_BOOT",
             "package_installed":None if not resolved or status=="BLOCKED_AT_BOOT" else status!="BLOCKED_AT_INSTALL",
