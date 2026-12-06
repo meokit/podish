@@ -585,3 +585,29 @@ profile supports only GLES2). These are separate host capabilities, not
 proof of guest support or presentation. Do not advertise an opaque config
 until actual opaque surface semantics and presentation are implemented and
 verified. The signed game APK was not modified to work around its chooser.
+
+### Additional Native ANGLE games
+
+The selected sequential sweep `native-angle-remaining/` preserves the
+per-game artifacts and current `summary.csv`. These are diagnostic
+admissions, not benchmarks.
+
+- **SuperTuxKart 1.5**: `stk/` reached framework boot; PackageInstaller
+  rejected the 175 MiB official APK (`INSTALL_RC=255`, `Requested internal
+  only, but not enough space`). `BLOCKED_AT_INSTALL`, no renderer evidence.
+  A separate real disk-backed upper is a distinct storage configuration;
+  never change PackageInstaller's available-space check.
+- **Luanti 5.18.1**: `luanti/` installed, then Java application initialization
+  failed in `LuantiDocumentsProvider.onCreate` because its external files
+  directory was null. Actual vold logs report `/dev/fuse` missing and
+  failure to mount the emulated shared storage volume. This is a storage
+  platform blocker before game graphics, not GPU incompatibility. The
+  final grey window is not game content (`qa-agent-review.json`).
+- **Godot Squash GLES**: `godot-squash/` installed and reached a genuinely
+  focused, resumed, drawn activity, sustained the 30-second diagnostic
+  observation, and reported the actual OpenGL ES 3.0 ANGLE Metal renderer;
+  `PODISH_GAME_RENDERER rd=false`. Independent screenshot review identifies
+  the real arena and retry screen, but the whole game view is vertically
+  inverted (upside-down score and retry text). This is an actual rendered
+  game frame with failed orientation QA, not evidence of correct gameplay.
+  No input sequence, stable performance trial or game FPS was established.
