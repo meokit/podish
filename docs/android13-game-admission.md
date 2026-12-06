@@ -753,3 +753,13 @@ not the game's process. The reviewed final actual 540×320 canvas is
 uniform pale grey, no game scene. Status BLOCKED_AT_LAUNCH, no input
 or game FPS. Raw guest markers, console, host metrics and independent
 capture review are retained.
+
+Browser STK (`browser-games-capacity/stk/`) also reached framework
+readiness (199 seconds), actual /data 1,572,864 KiB total with 1,073,668
+KiB available, unmodified pm install Success (175 MiB APK), and am
+start -W zero. The real game process subsequently produced guest
+SDLTimer SIGILL (signal 4, PID 1122/TID 1193) as observed on Native
+ANGLE too. Status FAIL_APP_CRASH, no host crash, no confirmed game
+renderer in this Browser run. The actual final canvas is pale grey;
+no game frame or input was verified. This is an observed normal app
+failure, not a reproduction or investigation of any host runtime fault.
