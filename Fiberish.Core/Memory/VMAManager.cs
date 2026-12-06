@@ -1425,6 +1425,60 @@ public partial class VMAManager
             ProcessAddressSpaceSync.Munmap(this, engine, address, length);
     }
 
+    /// <summary>
+    ///     True when any part of [address, address+length) is still covered by a VMA the caller still owns.
+    ///     A guest mprotect or partial munmap splits the recorded VMA, so identity of the original
+    ///     <see cref="VmArea" /> is not a usable liveness test for a device mapping.
+    ///     Runs under the address-space scope like every other mapping mutation, so the answer and the
+    ///     teardown it authorizes observe the same address-space state on the scheduler thread.
+    /// </summary>
+    public bool HasDeviceMapping(Engine engine, ulong address, ulong length, Func<VmArea, bool> owns)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(owns);
+        using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
+        return HasOwnedDeviceFragment(address, length, owns);
+    }
+
+    private bool HasOwnedDeviceFragment(ulong address, ulong length, Func<VmArea, bool> owns)
+    {
+        if (length == 0) return false;
+        var end = checked(address + length);
+        var live = false;
+        VisitVmAreasInRange(address, end, vma =>
+        {
+            if (owns(vma)) live = true;
+        });
+        return live;
+    }
+
+    private bool HasForeignDeviceFragment(ulong address, ulong length, Func<VmArea, bool> owns)
+    {
+        var end = checked(address + length);
+        var foreign = false;
+        VisitVmAreasInRange(address, end, vma =>
+        {
+            if (!owns(vma)) foreign = true;
+        });
+        return foreign;
+    }
+
+    /// <summary>
+    ///     Unmap [address, address+length) while every VMA covering it still belongs to the caller.
+    ///     Returns false without unmapping anything when an unrelated mapping has taken over part of the
+    ///     range, so a caller never tears down a mapping it does not own. The ownership decision and the
+    ///     teardown it authorizes run in the same address-space scope.
+    /// </summary>
+    public bool TryUnmapDeviceMapping(Engine engine, ulong address, ulong length, Func<VmArea, bool> owns)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(owns);
+        if (length == 0) return true;
+        using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
+        if (HasForeignDeviceFragment(address, length, owns)) return false;
+        return ProcessAddressSpaceSync.Munmap(this, engine, address, length) == 0;
+    }
+
     public ulong Mmap(ulong addr, ulong len, Protection perms, MapFlags flags, LinuxFile? file, long offset,
         string name, Engine engine)
     {
