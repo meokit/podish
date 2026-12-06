@@ -1106,3 +1106,14 @@ original init SHA256 `1411b09e0b278f97fa097e29141c6c3907f0957c5662817dbb8e0a3806
 new init SHA256 `9d8270b9be6ac050bf8bd3c25851fccb3e5ad6ced8f3ad5d3f45cfdc782f2951`.
 The new image's actual framework input discovery and canvas touch
 still need runtime verification.
+
+The actual patched Browser `browser-input-inventory-patched/` preflight
+now reports a real `/dev/input/event2` Podish Touchscreen, BTN_TOUCH and
+ABS_X/Y events, EventHub device class TOUCH enabled, and InputReader
+Device 2 with TOUCHSCREEN source and DIRECT mapping. Its actual
+display ranges are X 0..539 and Y 0..319, raw axes 0..32767. This is
+the expected normal device-discovery change from the real rc patch,
+not yet a delivered application touch. The separate actual
+`frame-lifecycle-browser-input-patched/` run achieved 60 correct
+GPU readback frames but failed the bounded PHASE1_FOCUS gate; no
+canvas or guest tap was delivered, so no input PASS is claimed.
