@@ -6,7 +6,8 @@
 
 static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, VkCommandPool pool, VkImage depth,
                                  VkImageView depthView, VkImage output, VkImageView outputView, VkBuffer readback,
-                                 VkDeviceMemory memory, VkMemoryPropertyFlags flags, bool hdr, bool pcf) {
+                                 VkDeviceMemory memory, VkMemoryPropertyFlags flags, bool hdr, bool pcf,
+                                 bool arrayShadow, VkImageView undefinedView) {
     LOAD(vkCreateSampler);
     LOAD(vkDestroySampler);
     LOAD(vkCreateDescriptorSetLayout);
@@ -131,8 +132,14 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
                                    .pCode = input_attachment_vert,
                                    .codeSize = sizeof(input_attachment_vert)};
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
-    sm.pCode = hdr ? hdr_sample_frag : pcf ? depth_shadow_pcf_frag : depth_shadow_frag;
-    sm.codeSize = hdr ? sizeof(hdr_sample_frag) : pcf ? sizeof(depth_shadow_pcf_frag) : sizeof(depth_shadow_frag);
+    sm.pCode = hdr           ? hdr_sample_frag
+               : arrayShadow ? depth_shadow_array_frag
+               : pcf         ? depth_shadow_pcf_frag
+                             : depth_shadow_frag;
+    sm.codeSize = hdr           ? sizeof(hdr_sample_frag)
+                  : arrayShadow ? sizeof(depth_shadow_array_frag)
+                  : pcf         ? sizeof(depth_shadow_pcf_frag)
+                                : sizeof(depth_shadow_frag);
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -169,11 +176,13 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
         vkDestroyShaderModule(device, stages[i].module, NULL);
     unsigned attempts = 1;
 #ifdef PODISH_VK_DIRECT_PROMOTED
-    attempts = 2;
+    attempts = undefinedView ? 3 : 2;
 #endif
     for (unsigned attempt = 0; attempt < attempts; attempt++) {
         bool bad = attempt + 1 < attempts;
-        infos[0].sampler = bad ? samplers[1] : samplers[0];
+        bool badView = undefinedView && attempt == 1;
+        infos[0].sampler = bad && !badView ? samplers[1] : samplers[0];
+        infos[0].imageView = badView ? undefinedView : depthView;
         vkUpdateDescriptorSets(device, bindingCount, writes, 0, NULL);
         VkCommandBufferAllocateInfo cai = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
@@ -191,6 +200,10 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                    .image = depth,
                                    .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+        if (arrayShadow) {
+            ib.subresourceRange.baseArrayLayer = 1;
+            ib.subresourceRange.layerCount = 2;
+        }
         if (hdr) {
             ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -219,7 +232,7 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
             continue;
         }
         ib.image = output;
-        ib.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ib.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         ib.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         ib.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -254,6 +267,9 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
                     int diff = (int)((pixels[y * 32 + x] >> (ch * 8)) & 255) - (int)((expect >> (ch * 8)) & 255);
                     CHECK(diff >= -1 && diff <= 1);
                 }
+            } else if (arrayShadow) {
+                uint32_t expected = x >= 16 ? 0xffffffbfu : inside ? (patch ? 0xff000000u : 0xff000040u) : 0xff00ffffu;
+                CHECK(pixels[y * 32 + x] == expected);
             } else if (pcf) {
                 unsigned lit = 0;
                 for (unsigned dy = 0; dy < 2; dy++)
@@ -284,7 +300,9 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
     vkDestroyDescriptorSetLayout(device, dsl, NULL);
     for (unsigned i = 0; i < (pcf ? 3u : 2u); i++)
         vkDestroySampler(device, samplers[i], NULL);
-    if (pcf)
+    if (arrayShadow)
+        line("PASS: native depth array shadow, physical layers 1/2, 1024 raw+compare pixels");
+    else if (pcf)
         line("PASS: native hardware PCF, 1024 four-tap comparison pixels including fractional edge values");
     else
         line(hdr ? "PASS: native RGBA16F rendered values sampled into RGBA8, 1024 HDR-to-color pixels"

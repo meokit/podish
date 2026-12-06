@@ -664,6 +664,12 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
         CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 1, false,
                         VK_FORMAT_R16G16B16A16_SFLOAT) == 0);
     for (unsigned mode = 0; mode < 3; ++mode) {
+        CHECK(mrt_probe_depth_ex(loader, physical, device, queue, pool, 2, mode, false, 1, false,
+                                 VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D16_UNORM, true) == 0);
+        CHECK(mrt_probe_depth_ex(loader, physical, device, queue, pool, 2, mode, false, 1, false,
+                                 VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT, true) == 0);
+    }
+    for (unsigned mode = 0; mode < 3; ++mode) {
         CHECK(mrt_probe_depth(loader, physical, device, queue, pool, 2, mode, false, 1, false, VK_FORMAT_R8G8B8A8_UNORM,
                               VK_FORMAT_D16_UNORM) == 0);
         CHECK(mrt_probe_depth(loader, physical, device, queue, pool, 2, mode, false, 1, false, VK_FORMAT_R8G8B8A8_UNORM,

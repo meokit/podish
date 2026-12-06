@@ -2301,3 +2301,26 @@ raw depth. Its CPU oracle independently calculates the four
 comparison weights and verifies 1024 native output pixels,
 including fractional edge values. The format-gated path skips PCF
 if the native linear capability is absent, not simulating it.
+
+### Depth array shadow sampling
+
+Owned single-sample D16/D32 sampled images now allow up to four
+native-supported array layers. Attachment scopes stay single-layer
+and non-multiview; an exact 2D view can target one selected layer.
+The fragment policy accepts typed scalar sampler2DArrayShadow
+and ordinary sampler2DArray with the existing bounded descriptor,
+depth-format comparison capability, LOD and filter constraints.
+All view-visible cells must have independently defined data and
+the correct shader-read layout. Non-visible cells need not be
+initialized. No depth mip chains, array MSAA or layered rendering
+are advertised.
+
+Both formats allocate four layers, render actual depth into physical
+layer 1 (depth=.25 geometry, depth=0 patch, background=1), and clear
+layer 2 to .75. Physical layers 0 and 3 stay undefined. A 2D-array
+view with baseArrayLayer=1 and layerCount=2 is consumed by native
+raw and shadow samplers; all 1024 pixels check the left/right layer
+selection and raw/comparison values (144 occluded on layer 1's
+half, all lit on layer 2's half). This passes with source RenderPass,
+RP2 and dynamic rendering. The direct fixture rejects a descriptor
+view exposing the undefined physical layer 0.

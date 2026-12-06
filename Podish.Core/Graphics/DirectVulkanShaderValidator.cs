@@ -798,7 +798,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             explicitCompare && (w[6] != 2 || !_floatConstants.TryGetValue(w[7], out float compareLod) || compareLod != 0) ||
                             !_sampledValues.TryGetValue(w[3], out var shadow) ||
                             !_shadowImageTypes.Contains(_types[_valueTypes[w[3]]].A) ||
-                            FloatInterfaceComponents(_valueTypes[w[4]]) is not (2 or 3) ||
+                            !ShadowCoordinates(_types[_types[_valueTypes[w[3]]].A].B, FloatInterfaceComponents(_valueTypes[w[4]])) ||
                             !Float32(_valueTypes[w[5]])) return false;
                         _samples.Add(shadow);
                         return _samples.Count <= CombinedArrayCap;
@@ -833,6 +833,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             }
             return true;
         }
+
+        private static bool ShadowCoordinates(uint viewType, uint components) =>
+            viewType == 1 ? components is 2 or 3 : viewType == 5 && components is 3 or 4;
 
         private bool ExplicitSampleOperands(ReadOnlySpan<uint> w, uint viewType)
         {
@@ -1007,9 +1010,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         return true;
                     }
                     if (_model == Fragment && w.Length == 9 && Float32(w[2]) && w[3] == 1 &&
-                        w[4] == 1 && w[5] == 0 && w[6] == 0 && w[7] == 1 && w[8] == 0)
+                        w[4] == 1 && w[5] <= 1 && w[6] == 0 && w[7] == 1 && w[8] == 0)
                     {
-                        _types[resultId] = new Type(Op.TypeImage, w[2], 1);
+                        _types[resultId] = new Type(Op.TypeImage, w[2], w[5] == 0 ? 1u : 5u);
                         _shadowImageTypes.Add(resultId);
                         return true;
                     }

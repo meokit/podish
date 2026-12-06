@@ -18,9 +18,9 @@ static bool mrt_pixel_eq(uint32_t actual, uint32_t expected, bool allowRounding)
     }
     return true;
 }
-static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
-                           unsigned count, unsigned mode, bool independent, unsigned layers, bool layerOutput,
-                           VkFormat extraFormat, VkFormat depthFormat) {
+static int mrt_probe_depth_ex(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
+                              VkCommandPool pool, unsigned count, unsigned mode, bool independent, unsigned layers,
+                              bool layerOutput, VkFormat extraFormat, VkFormat depthFormat, bool arrayShadow) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetPhysicalDeviceProperties);
     LOAD(vkGetPhysicalDeviceFormatProperties);
@@ -96,12 +96,24 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
         VkFormatProperties fp;
         VkImageFormatProperties ip;
         vkGetPhysicalDeviceFormatProperties(physical, depthFormat, &fp);
-        pcf = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        pcf = !arrayShadow && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
         CHECK((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) && !fp.linearTilingFeatures);
         CHECK(vkGetPhysicalDeviceImageFormatProperties(
                   physical, depthFormat, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &ip) == VK_SUCCESS);
         CHECK((ip.sampleCounts & VK_SAMPLE_COUNT_1_BIT) && ip.maxArrayLayers == 1 && ip.maxMipLevels == 1);
+        if (arrayShadow) {
+            CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                      physical, depthFormat, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                      0, &ip) == VK_SUCCESS);
+            if (ip.maxArrayLayers < 4) {
+                line("SKIP: native depth sampled array has fewer than four layers");
+                return 0;
+            }
+            CHECK(ip.maxMipLevels == 1 && ip.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+        }
     }
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
@@ -121,7 +133,7 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
     VkClearAttachment rectClear[Max];
     uint32_t background[Max], patch[Max], drawn[Max];
     VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
-    VkImageSubresourceRange depthRange = {depthAspect, 0, 1, 0, layers};
+    VkImageSubresourceRange depthRange = {depthAspect, 0, 1, arrayShadow ? 1 : 0, layers};
     for (unsigned i = 0; i < total; i++) {
         VkImageCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -129,7 +141,7 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
             .format = i < count ? (i == 1 ? extraFormat : VK_FORMAT_R8G8B8A8_UNORM) : depthFormat,
             .extent = {Side, Side, 1},
             .mipLevels = 1,
-            .arrayLayers = layers,
+            .arrayLayers = arrayShadow && i == count ? 4 : layers,
             .samples = VK_SAMPLE_COUNT_1_BIT,
             .usage = i < count ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | (i == 1 && hdr ? VK_IMAGE_USAGE_SAMPLED_BIT : 0)
@@ -461,6 +473,24 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
             barrier.dstAccessMask = access;
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, stage, 0, 0, NULL, 0, NULL, 1, &barrier);
         }
+        if (!isColor && arrayShadow) {
+            // Only the two visible layers are initialized; physical layers 0/3 stay undefined.
+            VkImageSubresourceRange second = {depthAspect, 0, 1, 2, 1};
+            barrier.subresourceRange = second;
+            barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier.srcAccessMask = 0;
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+                                 NULL, 1, &barrier);
+            VkClearDepthStencilValue value = {.75f, 0};
+            vkCmdClearDepthStencilImage(cmd, images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &second);
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier.newLayout = final;
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = access;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, stage, 0, 0, NULL, 0, NULL, 1, &barrier);
+        }
         CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
         CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
         CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
@@ -652,14 +682,32 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
         }
     }
     vkUnmapMemory(device, memory);
-    if (depthOnly && !pcf)
+    if (depthOnly && !pcf && !arrayShadow)
         line("SKIP: native depth format has no linear filtering; nearest compare remains verified");
-    if (depthOnly)
-        CHECK(sample_rendered_image(loader, device, queue, pool, images[count], views[count], images[0], views[0],
-                                    buffer, memory, flags, false, pcf) == 0);
+    if (depthOnly) {
+        VkImageView sampled = views[count], badView = VK_NULL_HANDLE;
+        if (arrayShadow) {
+            VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                        .image = images[count],
+                                        .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                        .format = depthFormat,
+                                        .subresourceRange = {depthAspect, 0, 1, 1, 2}};
+            CHECK(vkCreateImageView(device, &vi, NULL, &sampled) == VK_SUCCESS);
+#ifdef PODISH_VK_DIRECT_PROMOTED
+            vi.subresourceRange.baseArrayLayer = 0;
+            CHECK(vkCreateImageView(device, &vi, NULL, &badView) == VK_SUCCESS);
+#endif
+        }
+        CHECK(sample_rendered_image(loader, device, queue, pool, images[count], sampled, images[0], views[0], buffer,
+                                    memory, flags, false, pcf, arrayShadow, badView) == 0);
+        if (arrayShadow)
+            vkDestroyImageView(device, sampled, NULL);
+        if (badView)
+            vkDestroyImageView(device, badView, NULL);
+    }
     if (hdr) {
         CHECK(sample_rendered_image(loader, device, queue, pool, images[1], views[1], images[0], views[0], buffer,
-                                    memory, flags, true, false) == 0);
+                                    memory, flags, true, false, false, VK_NULL_HANDLE) == 0);
         line("PASS: native RGBA16F all 4096 half-float channel words, negative and above-one values");
     }
     vkDestroyPipeline(device, pipeline, NULL);
@@ -726,6 +774,13 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
              : mode == 1 ? "PASS: 8 color attachments RenderPass2 GPU output/LOAD/CLEAR/clear batch"
                          : "PASS: 8 color attachments dynamic rendering GPU output/LOAD/CLEAR/clear batch");
     return 0;
+}
+
+static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
+                           unsigned count, unsigned mode, bool independent, unsigned layers, bool layerOutput,
+                           VkFormat extraFormat, VkFormat depthFormat) {
+    return mrt_probe_depth_ex(loader, physical, device, queue, pool, count, mode, independent, layers, layerOutput,
+                              extraFormat, depthFormat, false);
 }
 
 static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,

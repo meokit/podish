@@ -757,7 +757,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 (view.ViewUsage & SampledImage) == 0 || !d.Images.TryGetValue(view.ParentA, out var image) ||
                 image.MemoryToken == 0 || image.Imported != null || (!TextureFormat(image.Format) && !DepthOnlyFormat(image.Format)) || image.Tiling != 0 ||
                 image.Samples != 1 || texture.Compare && !d.DepthComparisonFormats.Contains(image.Format) ||
-                DepthOnlyFormat(image.Format) && (texture.ViewType != 1 || texture.Stages != 16) ||
+                DepthOnlyFormat(image.Format) && (texture.ViewType is not (1 or 5) || texture.Stages != 16) ||
                 (texture.Stages & (1u | 32u)) != 0 && image.Format != Rgba8 || (d.OptimalFeatures(image.Format) & 1u) == 0 ||
                 sampler.SampleLinear && (d.OptimalFeatures(image.Format) & 0x1000u) == 0)
                 return false;
