@@ -69,12 +69,14 @@ int main(void) {
     LOAD(PFNGLCLEARPROC, Clear);
     LOAD(PFNGLENABLEPROC, Enable);
     LOAD(PFNGLDISABLEPROC, Disable);
+    LOAD(PFNGLBLENDFUNCPROC, BlendFunc);
     LOAD(PFNGLBLENDFUNCSEPARATEPROC, BlendFuncSeparate);
     LOAD(PFNGLVIEWPORTPROC, Viewport);
     LOAD(PFNGLREADPIXELSPROC, ReadPixels);
     LOAD(PFNGLGENBUFFERSPROC, GenBuffers);
     LOAD(PFNGLBINDBUFFERPROC, BindBuffer);
     LOAD(PFNGLBUFFERDATAPROC, BufferData);
+    LOAD(PFNGLBUFFERSUBDATAPROC, BufferSubData);
     LOAD(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer);
     LOAD(PFNGLENABLEVERTEXATTRIBARRAYPROC, EnableVertexAttribArray);
     LOAD(PFNGLCREATESHADERPROC, CreateShader);
@@ -87,6 +89,7 @@ int main(void) {
     LOAD(PFNGLGETPROGRAMIVPROC, GetProgramiv);
     LOAD(PFNGLUSEPROGRAMPROC, UseProgram);
     LOAD(PFNGLDRAWARRAYSPROC, DrawArrays);
+    LOAD(PFNGLDRAWELEMENTSPROC, DrawElements);
     LOAD(PFNGLGENTEXTURESPROC, GenTextures);
     LOAD(PFNGLBINDTEXTUREPROC, BindTexture);
     LOAD(PFNGLTEXPARAMETERIPROC, TexParameteri);
@@ -113,7 +116,7 @@ int main(void) {
     gl_UseProgram(program);
     const GLubyte opaque[4] = {255, 255, 255, 255}, transparent[4] = {0, 0, 0, 0}, green[4] = {37, 173, 91, 255};
     const GLubyte tag[4] = {19, 43, 79, 255};
-    struct vertex vertices[20] = {0};
+    struct vertex vertices[24] = {0};
     // Normal batch with nonzero first vertex and shared interleaved VBO.
     // Prefix consists of legitimate quads, both outside the final scene.
     quad(vertices, -1, -1, -.8f, -.8f, opaque);
@@ -121,6 +124,7 @@ int main(void) {
     quad(vertices + 8, -.8f, -.6f, -.3f, .6f, opaque);
     quad(vertices + 12, .3f, -.6f, .8f, .6f, transparent);
     quad(vertices + 16, -.15f, -.3f, .15f, .3f, green);
+    quad(vertices + 20, -.15f, .45f, .15f, .8f, transparent);
     CHECK(sizeof(struct vertex) == 12);
     GLuint buffer;
     gl_GenBuffers(1, &buffer);
@@ -153,18 +157,31 @@ int main(void) {
     CHECK(error == GL_NO_ERROR && !memcmp(left, transparent, 4) && !memcmp(right, transparent, 4) &&
           !memcmp(center, green, 4) && !memcmp(outside, tag, 4));
     CHECK(wait_fence(PG(21, surface)));
-    // A second batch changes the background, submits the actual writer
-    // fence without any writer readback, and is sampled only by a new
-    // independent GLES3 reader of the shared GPU image.
+    // A second batch changes the background and uses two ordinary indexed
+    // quads with VBO/EBO subranges for the CLEAR geometry, plus a separate
+    // transparent SRC control. No writer readback before the real fence.
     CHECK(PG(6, ctx, surface, surface) == 0);
     const GLubyte tag2[4] = {48, 79, 113, 255};
     gl_ClearColor(tag2[0] / 255.f, tag2[1] / 255.f, tag2[2] / 255.f, 1.f);
     gl_Clear(GL_COLOR_BUFFER_BIT);
+    gl_BindBuffer(GL_ARRAY_BUFFER, buffer);
+    gl_BufferData(GL_ARRAY_BUFFER, sizeof(vertices), NULL, GL_STREAM_DRAW);
+    gl_BufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
+    const GLushort indices[] = {0, 1, 2, 2, 1, 3, 0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7};
+    GLuint ebo;
+    gl_GenBuffers(1, &ebo);
+    gl_BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    gl_BufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+    gl_VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex), (const void*)(8 * sizeof(struct vertex)));
+    gl_VertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(struct vertex),
+                           (const void*)(8 * sizeof(struct vertex) + 8));
     gl_Enable(GL_BLEND);
-    gl_BlendFuncSeparate(GL_ZERO, GL_ZERO, GL_ZERO, GL_ZERO);
-    gl_DrawArrays(GL_TRIANGLE_STRIP, 8, 4);
+    gl_BlendFunc(GL_ZERO, GL_ZERO);
+    gl_DrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_SHORT, (const void*)(6 * sizeof(GLushort)));
     gl_Disable(GL_BLEND);
-    gl_DrawArrays(GL_TRIANGLE_STRIP, 12, 4);
+    gl_VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex), 0);
+    gl_VertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(struct vertex), (const void*)8);
+    gl_DrawArrays(GL_TRIANGLE_STRIP, 20, 4);
     gl_DrawArrays(GL_TRIANGLE_STRIP, 16, 4);
     CHECK(gl_GetError() == GL_NO_ERROR && wait_fence(PG(21, surface)));
 
@@ -217,12 +234,20 @@ int main(void) {
     gl_ReadPixels(76, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, right);
     gl_ReadPixels(48, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, center);
     gl_ReadPixels(48, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outside);
+    // The native window EGLImage is sampled in top-row-first image
+    // coordinates; the independent reader's GL readback is bottom-up.
+    GLubyte src_control[4] = {0}, opposite_control[4] = {0};
+    gl_ReadPixels(48, 12, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, src_control);
+    gl_ReadPixels(48, 52, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, opposite_control);
     error = gl_GetError();
     printf("FENCED_READER CLEAR=%u,%u,%u,%u SRC=%u,%u,%u,%u CENTER=%u,%u,%u,%u OUTSIDE=%u,%u,%u,%u GL error=%#x\n",
            left[0], left[1], left[2], left[3], right[0], right[1], right[2], right[3], center[0], center[1], center[2],
            center[3], outside[0], outside[1], outside[2], outside[3], error);
+    printf("SRC_IMAGE_CONTROL=%u,%u,%u,%u OPPOSITE=%u,%u,%u,%u\n", src_control[0], src_control[1], src_control[2],
+           src_control[3], opposite_control[0], opposite_control[1], opposite_control[2], opposite_control[3]);
     CHECK(error == GL_NO_ERROR && !memcmp(left, transparent, 4) && !memcmp(right, transparent, 4) &&
-          !memcmp(center, green, 4) && !memcmp(outside, tag2, 4));
+          !memcmp(center, green, 4) && !memcmp(outside, tag2, 4) && !memcmp(src_control, transparent, 4) &&
+          !memcmp(opposite_control, tag2, 4));
     CHECK(wait_fence(PG(21, dst)));
     uint32_t present[6] = {1, 5, 0, 0, 0, 0};
     CHECK(ioctl(dstfd, 0xc0185049ul, present) == 0 && wait_fence((int)present[2]));

@@ -1420,3 +1420,18 @@ explicit CLEAR, whereas transparent SRC still works. This is a
 specific normal indexed-versus-nonindexed HWUI batch difference;
 it is not proof of an underlying indexed draw bug until a separate
 controlled normal test confirms it.
+
+The controlled normal batch now includes two indexed CLEAR quads
+in the second scene: ordinary GL_UNSIGNED_SHORT EBO subrange,
+interleaved float2/RGBA8 VBO subrange, streaming BufferData/SubData
+and `glBlendFunc(GL_ZERO,GL_ZERO)`, followed by separate
+nonindexed transparent SRC and green controls. No writer
+readback precedes the real producer fence. Actual
+`indexed-clear-image-control.log/png` confirms both indexed holes
+zero RGBA, green center, changed background, and the asymmetric
+SRC control at the expected top-row-first external-image
+orientation (opposite control remains background). GL error zero
+and exit zero. The initial `indexed-clear.log` already had
+correct both indexed holes but sampled SRC at the opposite Y.
+This component therefore does not establish a generic indexed
+quad failure; real HWUI geometry/state differences remain.
