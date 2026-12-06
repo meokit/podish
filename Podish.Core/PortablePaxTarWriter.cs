@@ -30,12 +30,12 @@ internal sealed class PortablePaxTarWriter(Stream output)
             WritePaxRecord(pax, key, value);
         // PAX metadata carries the full UTF-8 names and large numbers; the
         // following ustar headers use safe ASCII fallback names.
-        WriteHeader("PaxHeaders/entry", (byte)'x', 0x1A4, 0, 0, pax.Length, 0, 0);
+        WriteHeader("PaxHeaders/entry", (byte)'x', 0x1A4, 0, 0, pax.Length, 0, 0, null);
         pax.Position = 0;
         pax.CopyTo(output);
         Pad(pax.Length);
 
-        WriteHeader("entry", kind, mode, uid, gid, size, major, minor);
+        WriteHeader(path, kind, mode, uid, gid, size, major, minor, link);
         if (data == null) return;
         byte[] buffer = new byte[64 * 1024];
         long remaining = size;
@@ -72,11 +72,11 @@ internal sealed class PortablePaxTarWriter(Stream output)
     }
 
     private void WriteHeader(string name, byte kind, int mode, uint uid, uint gid,
-        long size, int major, int minor)
+        long size, int major, int minor, string? link)
     {
         Span<byte> header = stackalloc byte[BlockSize];
         header.Clear();
-        Encoding.ASCII.GetBytes(name, header[..100]);
+        WriteName(header[..100], name);
         Octal(header.Slice(100, 8), mode & 0xFFF);
         Octal(header.Slice(108, 8), uid);
         Octal(header.Slice(116, 8), gid);
@@ -85,6 +85,9 @@ internal sealed class PortablePaxTarWriter(Stream output)
         Octal(header.Slice(136, 12), 0);
         header.Slice(148, 8).Fill((byte)' ');
         header[156] = kind;
+        // Some PAX readers (including libarchive) identify hard links from
+        // a nonempty underlying ustar linkname before applying linkpath.
+        if (link != null) WriteName(header.Slice(157, 100), link);
         "ustar\0"u8.CopyTo(header[257..]);
         "00"u8.CopyTo(header[263..]);
         Octal(header.Slice(329, 8), major);
@@ -94,6 +97,14 @@ internal sealed class PortablePaxTarWriter(Stream output)
         Octal(header.Slice(148, 7), checksum);
         header[155] = (byte)' ';
         output.Write(header);
+    }
+
+    private void WriteName(Span<byte> field, string name)
+    {
+        if (_utf8.GetByteCount(name) <= field.Length)
+            _utf8.GetBytes(name, field);
+        else
+            "entry"u8.CopyTo(field); // PAX path/linkpath carries the full name
     }
 
     private static void Octal(Span<byte> field, long value)
