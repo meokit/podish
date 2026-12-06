@@ -53,9 +53,10 @@ internal sealed class WaylandDisplayServerState : IDisposable
             scanout.FrameReady += Wake;
     }
 
-    public void RunMainLoop(Task runtimeTask, WaylandDisplayIngressBridge ingressBridge)
+    public void RunMainLoop(Task runtimeTask, WaylandDisplayIngressBridge ingressBridge, VirtualConsoleInput? androidTouch)
     {
         bool needsFrame = true;
+        bool touching = false;
         while (!runtimeTask.IsCompleted)
         {
             bool dirty = DrainCommands(out List<ulong> consumed);
@@ -72,6 +73,23 @@ internal sealed class WaylandDisplayServerState : IDisposable
                 Logger.LogDebugDeferred("Wayland host input kind={Kind} x={X} y={Y} button={Button} key={Key} pressed={Pressed} ts={Timestamp}",
                     $"{inputEvent.Kind}{inputEvent.X}{inputEvent.Y}{inputEvent.Button}{inputEvent.Key}{inputEvent.Pressed}{inputEvent.Timestamp}");
                 ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.Input, inputEvent));
+                if (androidTouch == null)
+                    continue;
+
+                if (inputEvent.Kind == DisplayInputEventKind.PointerButton && inputEvent.Button == DisplayPointerButton.Left)
+                {
+                    touching = inputEvent.Pressed;
+                    androidTouch.PublishTouch(inputEvent.X, inputEvent.Y, DesktopOptions.Width, DesktopOptions.Height, touching);
+                }
+                else if (touching && inputEvent.Kind == DisplayInputEventKind.PointerMotion)
+                {
+                    androidTouch.PublishTouch(inputEvent.X, inputEvent.Y, DesktopOptions.Width, DesktopOptions.Height, true);
+                }
+                else if (touching && inputEvent.Kind == DisplayInputEventKind.WindowFocusLost)
+                {
+                    touching = false;
+                    androidTouch.PublishTouch(0, 0, 0, 0, false);
+                }
             }
 
             bool outputResized = _host.RefreshOutputSize();

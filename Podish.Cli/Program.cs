@@ -1831,6 +1831,7 @@ internal class Program
                 OperatingSystem.IsMacOS() ? compositorLibraryPath : null)
             : null;
         var waylandIngressBridge = enableWaylandServer ? new WaylandDisplayIngressBridge() : null;
+        var androidTouch = enableWaylandServer && enableAndroidBinder ? new VirtualConsoleInput() : null;
         var framebuffer = fbdevSize is DisplaySize size ? new FramebufferDevice(size.Width, size.Height) : null;
         var enableKmsOutput = enableKmsDrm && enableGles && framebuffer == null && !enableWaylandServer;
         var kmsInput = enableKmsOutput ? new VirtualConsoleInput() : null;
@@ -1916,8 +1917,11 @@ internal class Program
                 WaylandDesktopHeight = waylandDesktopOptions.Height,
                 ConfigureVirtualDaemons = enablePulseServer || enableWaylandServer
                     ? (runtime, scheduler, uts, parentPid) =>
+                    {
+                        androidTouch?.RegisterTouchscreen(runtime.Syscalls, scheduler);
                         RegisterVirtualDaemons(rootfsPath, runtime, scheduler, uts, parentPid, pulseServerState,
-                            enableWaylandServer, waylandDesktopOptions, waylandDisplayState, waylandIngressBridge)
+                            enableWaylandServer, waylandDesktopOptions, waylandDisplayState, waylandIngressBridge);
+                    }
                     : null
             });
 
@@ -1967,7 +1971,7 @@ internal class Program
             {
                 try
                 {
-                    waylandDisplayState.RunMainLoop(runtimeTask, waylandIngressBridge);
+                    waylandDisplayState.RunMainLoop(runtimeTask, waylandIngressBridge, androidTouch);
                 }
                 catch (Exception ex)
                 {
