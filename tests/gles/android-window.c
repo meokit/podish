@@ -306,6 +306,25 @@ int main(void) {
     const char* renderer = (const char*)glGetString(GL_RENDERER);
     const char* expected = getenv("PODISH_EXPECT_RENDERER");
     CHECK(renderer && expected && strstr(renderer, expected));
+    const char* extensions = (const char*)glGetString(GL_EXTENSIONS);
+    CHECK(extensions && strstr(extensions, "GL_OES_rgb8_rgba8"));
+    if (getenv("PODISH_TEST_ES3")) {
+        const unsigned char* (*get_string_i)(GLenum, GLuint) =
+            (const unsigned char* (*)(GLenum, GLuint))eglGetProcAddress("glGetStringi");
+        GLint count = 0;
+        glGetIntegerv(0x821d, &count); // GL_NUM_EXTENSIONS
+        CHECK(get_string_i && count > 0 && glGetError() == GL_NO_ERROR);
+        size_t offset = 0;
+        for (GLint i = 0; i < count; ++i) {
+            const char* name = (const char*)get_string_i(GL_EXTENSIONS, i);
+            CHECK(name && (i == 0 || extensions[offset++] == ' '));
+            size_t length = strlen(name);
+            CHECK(!strncmp(extensions + offset, name, length));
+            offset += length;
+        }
+        CHECK(extensions[offset] == '\0' && glGetError() == GL_NO_ERROR);
+        puts("PASS: GLES3 indexed and joined native extension queries agree");
+    }
     EGLContext consumer = EGL_NO_CONTEXT, shared_consumer = EGL_NO_CONTEXT;
     EGLSurface pbuffer = EGL_NO_SURFACE;
     GLuint prog = 0, textures[SLOTS][2] = {{0}};

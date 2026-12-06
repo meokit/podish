@@ -144,6 +144,8 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         internal bool Deleted;
         internal ManagedFramebufferState? Managed;
         internal LinearReadContext? LinearReader;
+        internal byte[][]? ReaderExtensions;
+        internal byte[]? ReaderExtensionString;
         internal readonly List<NativePublication> Publications = [];
         internal ExternalProgramState? ExternalPrograms => Managed ?? LinearReader?.Group.Programs;
     }

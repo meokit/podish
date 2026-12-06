@@ -174,6 +174,31 @@ int main(void) {
     const EGLint ctx[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     context = eglCreateContext(d, cfg, EGL_NO_CONTEXT, ctx);
     CHECK(context && eglMakeCurrent(d, pbuffer, pbuffer, context));
+    // Skia wraps the default RGBA8 Android window as a render target.
+    // GLES2 needs the OES_rgb8_rgba8 capability, not just a working RGBA
+    // texture. Check both actual renderbuffer formats before probing PGR1.
+    GLuint cap_fbo = 0, cap_rb = 0;
+    glGenFramebuffers(1, &cap_fbo);
+    glGenRenderbuffers(1, &cap_rb);
+    glBindFramebuffer(GL_FRAMEBUFFER, cap_fbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, cap_rb);
+    const GLenum formats[] = {0x8058, 0x8051}; // RGBA8_OES, RGB8_OES
+    for (unsigned int i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
+        glRenderbufferStorage(GL_RENDERBUFFER, formats[i], 4, 4);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, cap_rb);
+        CHECK(glGetError() == GL_NO_ERROR && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        glClearColor(1, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        unsigned char rendered[4] = {0};
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rendered);
+        CHECK(glGetError() == GL_NO_ERROR && rendered[0] == 255 && rendered[1] == 0 && rendered[2] == 0 &&
+              rendered[3] == 255);
+    }
+    CHECK(strstr((const char*)glGetString(GL_EXTENSIONS), "GL_OES_rgb8_rgba8"));
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteRenderbuffers(1, &cap_rb);
+    glDeleteFramebuffers(1, &cap_fbo);
+    puts("PASS: native GLES2 OES_rgb8_rgba8 capability and both actual renderbuffer formats");
     PFNEGLCREATEIMAGEKHRPROC create = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
     PFNEGLDESTROYIMAGEKHRPROC destroy = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
     void (*bindimage)(GLenum, void*) = (void (*)(GLenum, void*))eglGetProcAddress("glEGLImageTargetTexture2DOES");

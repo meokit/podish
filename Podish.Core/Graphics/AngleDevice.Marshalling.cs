@@ -176,18 +176,35 @@ internal sealed unsafe partial class AngleDevice
         "GL_EXT_unpack_subimage\0"u8.ToArray(),
     ];
 
-    private static readonly byte[][] ReaderExtensions = ["GL_OES_EGL_image_external\0"u8.ToArray()];
-    private static byte[][] Extensions(Context context) => context.Managed != null ? ManagedExtensions :
-        context.LinearReader != null ? ReaderExtensions : [];
-    private static ReadOnlySpan<byte> ExtensionString(Context context) => context.Managed != null ? ManagedExtensionString :
-        context.LinearReader != null ? ReaderExtensions[0] : "\0"u8;
+    // These extensions add formats to existing, generated GL entry points;
+    // do not expose other native extension entry points through this bridge.
+    private byte[][] Extensions(Context context)
+    {
+        if (context.Managed != null) return ManagedExtensions;
+        if (context.LinearReader == null) return [];
+        if (context.ReaderExtensions != null) return context.ReaderExtensions;
+        var names = new List<byte[]> { "GL_OES_EGL_image_external\0"u8.ToArray() };
+        var pointer = ((delegate* unmanaged[Cdecl]<uint, byte*>)Gl("glGetString"))(0x1F03);
+        string? native = Marshal.PtrToStringUTF8((nint)pointer);
+        if (native != null && native.Split(' ').Contains("GL_OES_rgb8_rgba8"))
+            names.Add("GL_OES_rgb8_rgba8\0"u8.ToArray());
+        return context.ReaderExtensions = names.ToArray();
+    }
+
+    private ReadOnlySpan<byte> ExtensionString(Context context)
+    {
+        if (context.Managed != null) return ManagedExtensionString;
+        if (context.LinearReader == null) return "\0"u8;
+        return context.ReaderExtensionString ??= System.Text.Encoding.ASCII.GetBytes(
+            string.Join(' ', Extensions(context).Select(name => System.Text.Encoding.ASCII.GetString(name[..^1]))) + '\0');
+    }
 
     private static readonly byte[] ManagedExtensionString = System.Text.Encoding.ASCII.GetBytes(
         string.Join(' ', ManagedExtensions.Select(name => System.Text.Encoding.ASCII.GetString(name[..^1]))) + '\0');
 
     private static bool IsBridgeState(uint name) => name is 0x821B or 0x821C or 0x821D;
 
-    private static int WriteBridgeState<T>(Context context, uint name, ulong address, GuestMemory guest)
+    private int WriteBridgeState<T>(Context context, uint name, ulong address, GuestMemory guest)
         where T : unmanaged, INumberBase<T>
     {
         if (context.Version < 3) return Flag(context, InvalidEnum);
@@ -288,7 +305,7 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private static int GetString(Context context, nint proc, GlesArgs a, GuestMemory guest)
+    private int GetString(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         if (a[2] == 0) return -(int)Errno.EINVAL;
         if (!IsStringName(a[0]))
@@ -313,7 +330,7 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private static int GetStringi(Context context, nint proc, GlesArgs a, GuestMemory guest)
+    private int GetStringi(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         if (a[0] != 0x1F03 || a[1] >= Extensions(context).Length)
         {

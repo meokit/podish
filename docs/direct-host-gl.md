@@ -742,6 +742,23 @@ image extensions. The reader supports the restricted
 external-image shader lowering already used by the managed GLES bridge;
 it is not a full EGLImage/renderbuffer or external ESSL3 implementation.
 
+The GLES2 native window's RGBA8 format also needs the
+`GL_OES_rgb8_rgba8` capability for Android 13 Skia to wrap it as a
+renderable backend surface. Report this existing format capability
+only if the current native driver reports it, through the same
+filtered joined/indexed extension list and count. Do not expose
+unimplemented native extension entry points. The actual Bionic writer
+probe creates both RGBA8_OES and RGB8_OES renderbuffers, clears and
+reads their pixels, then checks the extension. Both ANGLE and Zink
+pass; the previous bridge passed the pixel checks but hid the
+capability. The GLES3 native window test also checks indexed and joined
+extensions agree. In the full Android 13 ANGLE admission retry,
+FallbackHome no longer suffered its previous null SkSurface crash;
+the real Shattered Pixel Dungeon activity reached resumed, focused,
+reported drawn and its actual ANGLE ES2 context. Subsequent
+eglSwapBuffers returned EGL_BAD_ACCESS, however: the captured host
+window was black and game graphics remain unvalidated.
+
 The host uses the common `Pgr1Layout.TryParse` against a guest-MMU
 snapshot, resolves a typed shared backing and caches one native
 image per backing/layout in the owning session. Independent public
