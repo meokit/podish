@@ -1,0 +1,233 @@
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <time.h>
+#include <unistd.h>
+
+/* A bounded client of an actual mounted Linux userspace filesystem. */
+static const char* root;
+static const char* phase;
+static void failure(const char* check, int line) {
+    fprintf(stderr, "FUSE_CLIENT_FAIL phase=%s line=%d check=%s errno=%d (%s)\n", phase, line, check, errno,
+            strerror(errno));
+    exit(1);
+}
+#define CHECK(x)                                                                                                       \
+    do {                                                                                                               \
+        if (!(x))                                                                                                      \
+            failure(#x, __LINE__);                                                                                     \
+    } while (0)
+
+static void name(char path[PATH_MAX], const char* suffix) {
+    int n = snprintf(path, PATH_MAX, "%s/%s", root, suffix);
+    CHECK(n > 0 && n < PATH_MAX);
+}
+static int open_file(const char* suffix, int flags) {
+    char path[PATH_MAX];
+    name(path, suffix);
+    int fd = open(path, flags, 0640);
+    CHECK(fd >= 0);
+    return fd;
+}
+static void expect_contents(int fd, const char* expected) {
+    char data[64];
+    size_t n = strlen(expected);
+    CHECK(n < sizeof(data));
+    CHECK(pread(fd, data, n, 0) == (ssize_t)n);
+    CHECK(memcmp(data, expected, n) == 0);
+}
+static void basic(void) {
+    char path[PATH_MAX];
+    int fd = open_file("basic", O_CREAT | O_EXCL | O_RDWR);
+    CHECK(write(fd, "podish-fuse", 11) == 11);
+    expect_contents(fd, "podish-fuse");
+    CHECK(close(fd) == 0);
+    fd = open_file("basic", O_RDONLY);
+    expect_contents(fd, "podish-fuse");
+    CHECK(close(fd) == 0);
+    name(path, "basic");
+    struct stat st;
+    CHECK(stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 11);
+    CHECK(unlink(path) == 0);
+    CHECK(stat(path, &st) == -1 && errno == ENOENT);
+}
+static void namespace_ops(void) {
+    char dir[PATH_MAX], a[PATH_MAX], b[PATH_MAX], hard[PATH_MAX], sym[PATH_MAX];
+    name(dir, "dir");
+    name(a, "dir/a");
+    name(b, "dir/b");
+    name(hard, "dir/hard");
+    name(sym, "dir/sym");
+    CHECK(mkdir(dir, 0755) == 0);
+    int fd = open_file("dir/a", O_CREAT | O_EXCL | O_RDWR);
+    CHECK(write(fd, "namespace", 9) == 9);
+    CHECK(rename(a, b) == 0);
+    expect_contents(fd, "namespace");
+    CHECK(link(b, hard) == 0);
+    struct stat fst, hst;
+    CHECK(stat(b, &fst) == 0 && stat(hard, &hst) == 0);
+    CHECK(fst.st_ino == hst.st_ino && hst.st_nlink == 2);
+    CHECK(symlink("b", sym) == 0);
+    char target[32];
+    CHECK(readlink(sym, target, sizeof(target)) == 1 && target[0] == 'b');
+    DIR* stream = opendir(dir);
+    CHECK(stream != NULL);
+    int found = 0;
+    struct dirent* de;
+    while ((de = readdir(stream)) != NULL) {
+        if (!strcmp(de->d_name, "b"))
+            found |= 1;
+        else if (!strcmp(de->d_name, "hard"))
+            found |= 2;
+        else if (!strcmp(de->d_name, "sym"))
+            found |= 4;
+    }
+    CHECK(closedir(stream) == 0 && found == 7);
+    CHECK(unlink(hard) == 0);
+    CHECK(unlink(b) == 0);
+    expect_contents(fd, "namespace");
+    CHECK(close(fd) == 0);
+    CHECK(unlink(sym) == 0 && rmdir(dir) == 0);
+}
+static void metadata(void) {
+    char path[PATH_MAX];
+    name(path, "metadata");
+    int fd = open_file("metadata", O_CREAT | O_EXCL | O_RDWR);
+    CHECK(write(fd, "metadata", 8) == 8);
+    CHECK(fchmod(fd, 0600) == 0);
+    CHECK(fchown(fd, 1234, 2345) == 0);
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0600);
+    CHECK(st.st_uid == 1234 && st.st_gid == 2345);
+    struct timespec ts[2] = {{123456789, 0}, {123456789, 0}};
+    CHECK(futimens(fd, ts) == 0);
+    CHECK(fstat(fd, &st) == 0 && st.st_mtime == 123456789);
+    CHECK(fsetxattr(fd, "user.podish", "attribute", 9, 0) == 0);
+    char buf[32];
+    CHECK(fgetxattr(fd, "user.podish", buf, sizeof(buf)) == 9 && !memcmp(buf, "attribute", 9));
+    CHECK(flistxattr(fd, buf, sizeof(buf)) > 0);
+    CHECK(fremovexattr(fd, "user.podish") == 0);
+    CHECK(ftruncate(fd, 2) == 0);
+    CHECK(fsync(fd) == 0);
+    CHECK(close(fd) == 0);
+    CHECK(unlink(path) == 0);
+}
+static void mapped(void) {
+    char path[PATH_MAX];
+    name(path, "mapped");
+    int fd = open_file("mapped", O_CREAT | O_EXCL | O_RDWR);
+    CHECK(ftruncate(fd, 8192) == 0);
+    char* mapping = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(mapping != MAP_FAILED);
+    memcpy(mapping + 4094, "mmap", 4);
+    CHECK(msync(mapping, 8192, MS_SYNC) == 0);
+    CHECK(munmap(mapping, 8192) == 0);
+    char bytes[4];
+    CHECK(pread(fd, bytes, sizeof(bytes), 4094) == 4 && !memcmp(bytes, "mmap", 4));
+    CHECK(close(fd) == 0 && unlink(path) == 0);
+}
+static void permissions(void) {
+    char path[PATH_MAX];
+    name(path, "private");
+    int fd = open_file("private", O_CREAT | O_EXCL | O_WRONLY);
+    CHECK(fchmod(fd, 0600) == 0);
+    CHECK(fchown(fd, 10001, 10001) == 0);
+    CHECK(close(fd) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        if (setgid(10002) != 0 || setuid(10002) != 0)
+            _exit(2);
+        int other = open(path, O_RDONLY);
+        if (other >= 0) {
+            close(other);
+            _exit(3);
+        }
+        _exit(errno == EACCES || errno == EPERM ? 0 : 4);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(unlink(path) == 0);
+}
+static void stats(void) {
+    struct statvfs fs;
+    CHECK(statvfs(root, &fs) == 0 && fs.f_bsize > 0 && fs.f_blocks >= fs.f_bavail);
+    printf("FUSE_STATVFS bsize=%lu blocks=%lu available=%lu\n", fs.f_bsize, fs.f_blocks, fs.f_bavail);
+}
+static double now(void) {
+    struct timespec time;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &time) == 0);
+    return (double)time.tv_sec + (double)time.tv_nsec / 1e9;
+}
+static void stress(void) {
+    enum { FILES = 128, CHUNK = 4096, BLOCKS = 256 };
+    unsigned char input[CHUNK], output[CHUNK];
+    char path[PATH_MAX], newpath[PATH_MAX], suffix[64];
+    for (int j = 0; j < CHUNK; ++j)
+        input[j] = (unsigned char)(j * 13);
+    double start = now();
+    for (int i = 0; i < FILES; ++i) {
+        snprintf(suffix, sizeof(suffix), "small-%d", i);
+        name(path, suffix);
+        int fd = open_file(suffix, O_CREAT | O_EXCL | O_RDWR);
+        CHECK(write(fd, input, CHUNK) == CHUNK);
+        CHECK(close(fd) == 0);
+        struct stat st;
+        CHECK(stat(path, &st) == 0 && st.st_size == CHUNK);
+        snprintf(suffix, sizeof(suffix), "renamed-%d", i);
+        name(newpath, suffix);
+        CHECK(rename(path, newpath) == 0);
+        fd = open_file(suffix, O_RDONLY);
+        CHECK(read(fd, output, CHUNK) == CHUNK && memcmp(input, output, CHUNK) == 0);
+        CHECK(close(fd) == 0 && unlink(newpath) == 0);
+    }
+    double small_seconds = now() - start;
+    start = now();
+    int fd = open_file("bulk", O_CREAT | O_EXCL | O_RDWR);
+    for (int i = 0; i < BLOCKS; ++i)
+        CHECK(pwrite(fd, input, CHUNK, (off_t)i * CHUNK) == CHUNK);
+    CHECK(fsync(fd) == 0);
+    for (int i = BLOCKS - 1; i >= 0; --i)
+        CHECK(pread(fd, output, CHUNK, (off_t)i * CHUNK) == CHUNK && !memcmp(input, output, CHUNK));
+    CHECK(close(fd) == 0);
+    name(path, "bulk");
+    CHECK(unlink(path) == 0);
+    printf("FUSE_STRESS small_files=%d small_seconds=%.6f bulk_bytes=%d bulk_seconds=%.6f\n", FILES, small_seconds,
+           CHUNK * BLOCKS, now() - start);
+}
+int main(int argc, char** argv) {
+    if (argc != 3)
+        return 2;
+    root = argv[1];
+    phase = argv[2];
+    if (!strcmp(phase, "basic"))
+        basic();
+    else if (!strcmp(phase, "namespace"))
+        namespace_ops();
+    else if (!strcmp(phase, "metadata"))
+        metadata();
+    else if (!strcmp(phase, "mapped"))
+        mapped();
+    else if (!strcmp(phase, "permissions"))
+        permissions();
+    else if (!strcmp(phase, "statfs"))
+        stats();
+    else if (!strcmp(phase, "stress"))
+        stress();
+    else
+        return 2;
+    printf("FUSE_CLIENT_PASS phase=%s\n", phase);
+    return 0;
+}
