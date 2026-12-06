@@ -14,7 +14,7 @@ internal static class BrowserLayerRootfs
 {
     private const int MinimumReadAheadBytes = 128 * 1024;
 
-    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1)
+    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1, bool readOnlyRoot = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imageJsonUrl);
 
@@ -52,6 +52,9 @@ internal static class BrowserLayerRootfs
                     ContentProvider = new BrowserHttpLayerContentProvider(digestToBlobUrl, timeoutMs),
                     MinimumReadAheadBytes = MinimumReadAheadBytes
                 });
+
+            if (readOnlyRoot)
+                return lowerSuper;
 
             var upperType = FileSystemRegistry.Get("tmpfs")!;
             var upperSuper = upperType.CreateFileSystem(devices, memory)
