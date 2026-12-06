@@ -205,6 +205,8 @@ public static class ContainerLaunchSpecResolver
             ExeArgs = exeArgs ?? spec.ExeArgs,
             Volumes = spec.Volumes,
             DataVolume = spec.DataVolume,
+            DataVolumeFormat = spec.DataVolumeFormat,
+            DataQuotaBytes = spec.DataQuotaBytes,
             TmpfsMounts = spec.TmpfsMounts,
             FileSystemMounts = spec.FileSystemMounts,
             Env = env ?? spec.Env,

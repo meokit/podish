@@ -32,6 +32,8 @@ public sealed class PodishRunSpec
     public string? WorkingDir { get; init; }
     public string[] Volumes { get; init; } = Array.Empty<string>();
     public string? DataVolume { get; init; }
+    public string DataVolumeFormat { get; init; } = "silkfs";
+    public long? DataQuotaBytes { get; init; }
     public string[] TmpfsMounts { get; init; } = [];
     [JsonIgnore]
     public ContainerFileSystemMount[] FileSystemMounts { get; init; } = [];
@@ -534,6 +536,8 @@ public sealed class PodishContext : IDisposable
             WorkingDir = spec.WorkingDir,
             Volumes = spec.Volumes,
             DataVolume = spec.DataVolume,
+            DataVolumeFormat = spec.DataVolumeFormat,
+            DataQuotaBytes = spec.DataQuotaBytes,
             TmpfsMounts = spec.TmpfsMounts,
             FileSystemMounts = spec.FileSystemMounts,
             Env = spec.Env,
@@ -645,6 +649,8 @@ public sealed class PodishContext : IDisposable
             WorkingDir = effectiveSpec.WorkingDir,
             Volumes = effectiveSpec.Volumes,
             DataVolume = effectiveSpec.DataVolume,
+            DataVolumeFormat = effectiveSpec.DataVolumeFormat,
+            DataQuotaBytes = effectiveSpec.DataQuotaBytes,
             TmpfsMounts = effectiveSpec.TmpfsMounts,
             FileSystemMounts = effectiveSpec.FileSystemMounts,
             GuestEnvs = effectiveSpec.Env,

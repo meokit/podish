@@ -104,7 +104,11 @@ internal class Program
             new[] { "--fs-backend" },
             "Filesystem backend for image mode (layerfs|tmpfs|silkfs|overlay-tmpfs|overlay-silkfs)");
         var dataVolumeOption = new Option<string?>("--data-volume",
-            "Mount a separate writable SilkFS data store (absolute host directory:guest directory)");
+            "Mount a separate writable data store (absolute host directory:guest directory)");
+        var dataVolumeFormatOption = new Option<string>("--data-volume-format", () => "silkfs",
+            "Storage format: silkfs (default) or persistentfs");
+        var dataQuotaOption = new Option<long?>("--data-quota-bytes",
+            "Logical persistentfs file-size quota (bytes; adjustable at next launch)");
         var tmpfsMountOption = new Option<string[]>("--tmpfs", "Mount tmpfs on an existing guest directory")
         {
             AllowMultipleArgumentsPerToken = false
@@ -205,6 +209,8 @@ internal class Program
         runCommand.AddOption(runPlatformOption);
         runCommand.AddOption(fsBackendOption);
         runCommand.AddOption(dataVolumeOption);
+        runCommand.AddOption(dataVolumeFormatOption);
+        runCommand.AddOption(dataQuotaOption);
         runCommand.AddOption(tmpfsMountOption);
         runCommand.AddOption(memoryOption);
         runCommand.AddOption(virtualCpusOption);
@@ -498,6 +504,8 @@ internal class Program
                 ExeArgs = exeArgs,
                 Volumes = volumes,
                 DataVolume = context.ParseResult.GetValueForOption(dataVolumeOption),
+                DataVolumeFormat = context.ParseResult.GetValueForOption(dataVolumeFormatOption)!,
+                DataQuotaBytes = context.ParseResult.GetValueForOption(dataQuotaOption),
                 TmpfsMounts = context.ParseResult.GetValueForOption(tmpfsMountOption) ?? [],
                 Env = guestEnvs,
                 User = requestedUser,
@@ -571,6 +579,8 @@ internal class Program
                 spec.WorkingDir,
                 spec.Volumes,
                 spec.DataVolume,
+                spec.DataVolumeFormat,
+                spec.DataQuotaBytes,
                 spec.TmpfsMounts,
                 spec.Env,
                 spec.User,
@@ -804,6 +814,8 @@ internal class Program
                 spec.WorkingDir,
                 spec.Volumes,
                 spec.DataVolume,
+                spec.DataVolumeFormat,
+                spec.DataQuotaBytes,
                 spec.TmpfsMounts,
                 spec.Env,
                 spec.User,
@@ -1513,6 +1525,8 @@ internal class Program
             "--vcpus",
             "--fs-backend",
             "--data-volume",
+            "--data-volume-format",
+            "--data-quota-bytes",
             "--tmpfs",
             CpuOption,
             "-e",
@@ -1843,7 +1857,7 @@ internal class Program
     }
 
     private static int RunContainer(string rootfsPath, string exe, string[] exeArgs, string? workingDir, string[] volumes,
-        string? dataVolume, string[] tmpfsMounts, string[] guestEnvs, string? user, string[] dnsServers, bool rootfsMode, bool useTty, bool strace, bool useEngineInit,
+        string? dataVolume, string dataVolumeFormat, long? dataQuotaBytes, string[] tmpfsMounts, string[] guestEnvs, string? user, string[] dnsServers, bool rootfsMode, bool useTty, bool strace, bool useEngineInit,
         ContainerFileSystemBackend fsBackend,
         string containersDir,
         string containerId, string? containerName, string hostname, NetworkMode networkMode, string image,
@@ -1923,6 +1937,8 @@ internal class Program
                 WorkingDir = workingDir,
                 Volumes = volumes,
                 DataVolume = dataVolume,
+                DataVolumeFormat = dataVolumeFormat,
+                DataQuotaBytes = dataQuotaBytes,
                 TmpfsMounts = tmpfsMounts,
                 GuestEnvs = guestEnvs,
                 User = user,

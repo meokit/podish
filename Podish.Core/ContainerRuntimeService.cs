@@ -38,6 +38,8 @@ public sealed class ContainerRunRequest
     public string? WorkingDir { get; init; }
     public string[] Volumes { get; init; } = Array.Empty<string>();
     public string? DataVolume { get; init; }
+    public string DataVolumeFormat { get; init; } = "silkfs";
+    public long? DataQuotaBytes { get; init; }
     public string[] TmpfsMounts { get; init; } = [];
     public ContainerFileSystemMount[] FileSystemMounts { get; init; } = [];
     public string[] GuestEnvs { get; init; } = Array.Empty<string>();
@@ -413,10 +415,17 @@ public sealed class ContainerRuntimeService
             var managedMounts = new List<ContainerFileSystemMount>(request.FileSystemMounts);
             managedMounts.AddRange(request.TmpfsMounts.Select(ContainerStorageMounts.Tmpfs));
             NativeDataVolume? nativeVolume = null;
+            if (request.DataVolumeFormat is not ("silkfs" or "persistentfs"))
+                throw new ContainerConfigurationException("Data volume format must be silkfs or persistentfs.");
+            if (request.DataQuotaBytes is <= 0 ||
+                (request.DataQuotaBytes.HasValue && (request.DataVolume == null || request.DataVolumeFormat != "persistentfs")))
+                throw new ContainerConfigurationException("A positive data quota requires a persistentfs data volume.");
             if (request.DataVolume != null)
             {
                 nativeVolume = NativeDataVolume.Parse(request.DataVolume, request.ContainerDir);
-                managedMounts.Add(ContainerStorageMounts.SilkFs(nativeVolume.Value));
+                managedMounts.Add(request.DataVolumeFormat == "persistentfs"
+                    ? ContainerStorageMounts.PersistentFs(nativeVolume.Value, request.DataQuotaBytes.GetValueOrDefault())
+                    : ContainerStorageMounts.SilkFs(nativeVolume.Value));
             }
 
             ContainerStorageMounts.ValidateTargets(managedMounts.Select(mount => mount.GuestPath));
@@ -431,7 +440,8 @@ public sealed class ContainerRuntimeService
             }
 
             if (nativeVolume is { } volume)
-                dataVolumeLease = ContainerStorageMounts.AcquireVolumeLease(volume.StorePath);
+                dataVolumeLease = ContainerStorageMounts.AcquireVolumeLease(volume.StorePath,
+                    format: request.DataVolumeFormat);
 
             foreach (var mount in managedMounts)
                 ContainerStorageMounts.Mount(runtime, mount);
