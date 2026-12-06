@@ -2,6 +2,9 @@
 // Exercises the actual Android HWC SHM client with boot profile dimensions.
 #define _GNU_SOURCE
 #include "wayland.h"
+#include <fcntl.h>
+#include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +19,41 @@ static int property(int argc, char** argv, const char* key) {
     return 0;
 }
 
+#ifdef PODISH_DEVICE_TOUCH
+static int check_touch(int fd) {
+    struct event {
+        int64_t time[2];
+        uint16_t type, code;
+        int32_t value;
+    } event;
+    int down = 0, moved = 0, x = -1, y = -1, previous_x = -1, previous_y = -1;
+    for (int i = 0; i < 64; ++i) {
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        if (poll(&p, 1, 15000) != 1 || read(fd, &event, sizeof(event)) != sizeof(event))
+            break;
+        if (event.type == 3 && event.code == 0)
+            x = event.value;
+        if (event.type == 3 && event.code == 1)
+            y = event.value;
+        if (event.type == 1 && event.code == 0x14a && event.value == 1)
+            down = 1;
+        if (event.type == 0 && down && x >= 0 && y >= 0) {
+            if (previous_x < 0) {
+                previous_x = x;
+                previous_y = y;
+            } else if (x > previous_x + 1000 && y > previous_y + 1000)
+                moved = 1;
+        }
+        if (event.type == 1 && event.code == 0x14a && event.value == 0 && down && moved) {
+            puts("TOUCH_PASS actual guest down, motion and release");
+            return 0;
+        }
+    }
+    fprintf(stderr, "TOUCH_FAIL down=%d moved=%d coordinates=%d,%d\n", down, moved, x, y);
+    return 5;
+}
+#endif
+
 int main(int argc, char** argv) {
     const int w = property(argc, argv, "androidboot.redroid_width");
     const int h = property(argc, argv, "androidboot.redroid_height");
@@ -29,6 +67,13 @@ int main(int argc, char** argv) {
     fflush(stdout);
 #ifdef PODISH_DEVICE_EXIT_ONLY
     return 0;
+#endif
+#ifdef PODISH_DEVICE_TOUCH
+    int touch_fd = open("/dev/input/event2", O_RDONLY | O_NONBLOCK);
+    if (touch_fd < 0) {
+        perror("open touchscreen");
+        return 5;
+    }
 #endif
     const int stride = w * 4, size = h * stride;
     int fd = memfd_create("podish-device-shm-probe", MFD_CLOEXEC);
@@ -54,8 +99,12 @@ int main(int argc, char** argv) {
         if (podish_wayland_ready() && podish_wayland_present_shm(fd, w, h, stride)) {
             puts("Synthetic Android Wayland frame submitted.");
             fflush(stdout);
+#ifdef PODISH_DEVICE_TOUCH
+            return check_touch(touch_fd);
+#else
             sleep(90);
             return 0;
+#endif
         }
         sleep(1);
     }

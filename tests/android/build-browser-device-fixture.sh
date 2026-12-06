@@ -7,7 +7,7 @@ mkdir -p "$2"
 out="$(cd "$2" && pwd)"
 mkdir -p "$out/include/android" "$out/root"
 mode="${3:-blocking}"
-case "$mode" in nonblocking|blocking|exit) ;; *) echo "mode must be nonblocking, blocking or exit" >&2; exit 2;; esac
+case "$mode" in nonblocking|blocking|exit|touch) ;; *) echo "mode must be nonblocking, blocking, exit or touch" >&2; exit 2;; esac
 # Android HWC code logs to liblog; this Linux-musl synthetic init logs to stderr.
 cat > "$out/include/android/log.h" <<'HEADER'
 #pragma once
@@ -53,6 +53,8 @@ PYCODE
     wayland="$out/wayland-test.c"
 elif [[ "$mode" == "exit" ]]; then
     flags+=(-DPODISH_DEVICE_EXIT_ONLY)
+elif [[ "$mode" == "touch" ]]; then
+    flags+=(-DPODISH_DEVICE_TOUCH)
 fi
 zig cc -target aarch64-linux-musl -static -O2 -pthread "${flags[@]}" \
     -I"$repo/android/hwc" -I"$out/include" \
