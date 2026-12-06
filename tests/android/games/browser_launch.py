@@ -19,7 +19,8 @@ sys.path.insert(0, str(REPO/"scripts"))
 from serve_browserwasm import CoopCoepHandler
 from system_modal import immersive_ok_target
 
-def browser(args, game, out, cfg, guest, probe_prepare=None, probe_hook=None, app_seconds=420):
+def browser(args, game, out, cfg, guest, probe_prepare=None, probe_hook=None, app_seconds=420,
+            probe_receive=None):
     from playwright.sync_api import sync_playwright
     import psutil
     for option in ("wwwroot", "base_image", "chrome"):
@@ -62,6 +63,11 @@ def browser(args, game, out, cfg, guest, probe_prepare=None, probe_hook=None, ap
         class Handler(CoopCoepHandler):
             def log_message(self,format,*values):
                 http_log.write(format%values+"\n"); http_log.flush()
+            def do_POST(self):
+                if probe_receive is None:
+                    self.send_error(405)
+                    return
+                probe_receive(self,out)
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),functools.partial(Handler,directory=str(root)))
         thread=threading.Thread(target=server.serve_forever,daemon=True)
         thread.start()

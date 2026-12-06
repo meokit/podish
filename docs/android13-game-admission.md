@@ -1223,3 +1223,50 @@ loss of alpha, and does not change any game or substitute SRC as a
 workaround. Raw capture and parsed evidence are in console.log,
 layer-color-samples.json and summary.json; overall remains
 BLOCKED_OR_FAILED.
+
+### Optional WebGPU Inspector capture (isolated synthetic debug only)
+
+The official [manual injection guide](https://github.com/brendan-duncan/webgpu_inspector/blob/8217806e2555a032b677f7d0061870246c8c6d89/docs/manual_injection.md)
+describes module-worker injection and the Local Capture API. Pin the
+MIT-licensed official bundle to commit
+`8217806e2555a032b677f7d0061870246c8c6d89` (tool 1.9.0), with exact
+SHA256 `1dd91af6fc37c88f3eaa931159a77a5b4881a9b04b20b80be418c2f65af3494c`.
+No Inspector source, bundle or dependency is included in production
+or committed to the repository.
+
+```sh
+curl -fL \
+  https://raw.githubusercontent.com/brendan-duncan/webgpu_inspector/8217806e2555a032b677f7d0061870246c8c6d89/extensions/chrome/webgpu_inspector.js \
+  -o /tmp/webgpu_inspector.js
+python3 tests/gles/run-webgpu-inspector-smoke.py \
+  --out /tmp/new-inspector-smoke --wwwroot "$BROWSER_PUBLISH" \
+  --bundle /tmp/webgpu_inspector.js \
+  --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+```
+
+The smoke uses the actual copied ANGLE module worker, initializes
+Inspector before any device creation, then performs one ordinary
+96×64 triangle draw with the real display bridge and captures one
+present. Inspector posts instrumentation messages during initialization;
+the diagnostic copy filters the worker handshake for its actual
+boolean ready reply. This corrects the initial smoke's false not-ready
+result, without modifying production code. The worker uses
+saveCaptureData(download:false) and captureStreamToBlob to send the
+binary WGPUCAP file to a bounded one-shot localhost receiver.
+Actual `webgpu-inspector-worker-smoke-final/` saved a 158000-byte
+capture (SHA256 `22f059f9c78250c0f0d37b06f3503986fbcb59acc5063ad43c977f76899d776c`)
+with 51 commands, 27 objects, 3 render passes, 2 draws, 2 submits,
+zero reported validation errors and exact expected canvas colors.
+Evidences: target.wgpuc, summary.json, canvas.png, console.log, config.json.
+The capture is not a timing benchmark.
+
+For the full fresh synthetic Canvas CLEAR/SRC/SurfaceView control,
+add `--inspector-bundle /tmp/webgpu_inspector.js` to the
+`run-android-surface-order-browser.py --sample-layer-colors
+--canvas-clear-control` invocation. The isolated copy labels actual
+GPU textures with host buffer ID and dimensions; begin capture on
+first synthetic view-sized allocation, stop at at most four
+whole-canvas presents or a 10-second deadline, and cap individual
+resource captures and the total output. Save the separate actual
+screenshots and raw metadata; do not turn on Inspector for game
+benchmarks. The receiver is opt-in only; no remote upload.

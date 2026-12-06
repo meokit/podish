@@ -13,6 +13,7 @@ sys.path.insert(0,str(HERE.parent/"android/games"))
 from browser_launch import browser
 from run import digest, write_json
 from android_probe_apk import build_probe
+from webgpu_inspector_capture import prepare_capture,save_capture,capture_summary
 spec=importlib.util.spec_from_file_location("lifecycle_browser",HERE/"run-android-frame-lifecycle-browser.py")
 lifecycle=importlib.util.module_from_spec(spec);spec.loader.exec_module(lifecycle)
 PKG="org.podish.tests.surfaceorder"
@@ -220,8 +221,12 @@ def main():
     p.add_argument("--sample-layer-colors",action="store_true",
                    help="Separate synthetic GPU color diagnostic; not a benchmark")
     p.add_argument("--canvas-clear-control",action="store_true",help="Add separate public Canvas CLEAR/SRC draws")
+    p.add_argument("--inspector-bundle",type=lambda s:Path(s).expanduser().resolve(),
+                   help="Opt in to pinned local Inspector, synthetic diagnostic only")
     a=p.parse_args()
     if a.canvas_clear_control and not a.sample_layer_colors: p.error("--canvas-clear-control requires --sample-layer-colors")
+    if a.inspector_bundle and not a.canvas_clear_control:
+        p.error("--inspector-bundle requires --sample-layer-colors --canvas-clear-control")
     if a.out.is_relative_to(HERE.parents[1]): p.error("Use an external artifact directory")
     a.out.mkdir(parents=True)
     a.apk=build_probe(a.out,a.sdk,PKG,ACT,HERE/"AndroidSurfaceOrderProbe.java","surface-order.apk",landscape=True)
@@ -253,7 +258,12 @@ def main():
         '-n "$PACKAGE/.AndroidSurfaceOrderProbe" --ez tag_background true')
     if a.canvas_clear_control:
         guest=guest.replace("--ez tag_background true","--ez tag_background true --ez canvas_clear true")
-    log,_=browser(a,{"id":"surface-order"},a.out,cfg,guest,probe_prepare=instrument,probe_hook=hook)
+    def prepare(root,cfg):
+        if a.inspector_bundle:
+            cfg["inspector"]=prepare_capture(root,a.inspector_bundle,[(173,129),(181,131)],presents=4)
+        instrument(root,cfg)
+    log,_=browser(a,{"id":"surface-order"},a.out,cfg,guest,probe_prepare=prepare,probe_hook=hook,
+                  probe_receive=save_capture if a.inspector_bundle else None)
     markers=log.splitlines();app_logs=lifecycle.stage_app_logs(markers)
     app=lifecycle.combine_app_logs(app_logs,"")
     (a.out/"app-extracted.log").write_text(app)
@@ -287,6 +297,15 @@ def main():
             sum(s["tagged_parent_candidate"] for s in samples),"path":"layer-color-samples.json",
             "geometry_matches_points":view=={"below":(81,128,173,129),"above":(278,127,181,131)},
             "canvas_clear_root":re.findall(r"CANVAS_CLEAR hw=(\w+) root=(\d+,\d+) size=(\d+,\d+)",app)}
+    if a.inspector_bundle:
+        target=a.out/"target.wgpuc"
+        if target.is_file():
+            try:
+                result["inspector"]=capture_summary(target)
+            except (ValueError,OSError,KeyError) as exc:
+                result["inspector"]={"status":"INVALID_CAPTURE","reason":str(exc)}
+        else:
+            result["inspector"]={"status":"CAPTURE_NOT_SAVED"}
     write_json(a.out/"config.json",cfg);write_json(a.out/"summary.json",result);print(result)
     return 0 if result["status"]=="PASS" else 1
 
