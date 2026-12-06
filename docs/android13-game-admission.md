@@ -685,3 +685,28 @@ shows the upright Android immersive "Viewing full screen" confirmation
 over black, not a game frame. No input was issued because the trial was
 already finished on review. `qa-agent-review.json` records the capture hash
 and SYSTEM_MODAL; gameplay and performance remain unestablished.
+
+The Browser diagnostic publish from the same statfs source also succeeded
+(`browser-capacity-publish.log`). The short standalone normal guest
+regression uses the actual Browser indexed-layer + temporary upper, default
+Android device profile, and real WebGPU session (no full framework boot).
+Reproduce against a current native CLI and Browser publish with matching
+ANGLE assets:
+
+```sh
+tests/android/run-statfs-capacity-browser.sh "$cli" "$wwwroot" "$new_external_out"
+```
+
+Actual AArch64 guest output in `browser-capacity-probe/probe.log`:
+
+```text
+statfs blocks=393216 free=393191 available=393191 block_size=4096
+fstatfs blocks=393216 free=393187 available=393187 block_size=4096
+after write blocks=393216 free=393186 available=393186 block_size=4096
+PASS: actual guest root statfs and fstatfs
+[process exited: 0]
+```
+
+The 393216 blocks equal the real configured 1536 MiB quota; a normal
+4 KiB write reduced the reported capacity by one block. This is actual
+Browser guest capacity evidence only, not a full Android/game admission.
