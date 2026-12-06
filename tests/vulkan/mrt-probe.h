@@ -99,7 +99,7 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
         CHECK(vkGetPhysicalDeviceImageFormatProperties(
                   physical, depthFormat, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &ip) == VK_SUCCESS);
-        CHECK(ip.sampleCounts == VK_SAMPLE_COUNT_1_BIT && ip.maxArrayLayers == 1 && ip.maxMipLevels == 1);
+        CHECK((ip.sampleCounts & VK_SAMPLE_COUNT_1_BIT) && ip.maxArrayLayers == 1 && ip.maxMipLevels == 1);
     }
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);

@@ -112,8 +112,10 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (hasDepth && !ReadAttachmentReference2(task, U64(sub, 64), depthReference, colorCount, U32(canonical, (int)colorCount * 36 + 28), FormatAspect(U32(canonical, (int)colorCount * 36 + 4))))
                 return InitializationFailed;
             if (hasResolve && (!ReadPromotedInput(task, U64(sub, 8), DirectVulkanStruct.SubpassDescriptionDepthStencilResolve, resolve) ||
-                !d.DepthResolveCapability.Supports(U32(resolve, 16), U32(resolve, 20)) ||
-                !ReadAttachmentReference2(task, U64(resolve, 24), resolveReference, colorCount + 1, DepthLayout, 6)))
+                !(DepthOnlyFormat(U32(canonical, (int)colorCount * 36 + 4)) ?
+                    d.DepthResolveCapability.SupportsDepthOnly(U32(resolve, 16), U32(resolve, 20)) :
+                    d.DepthResolveCapability.Supports(U32(resolve, 16), U32(resolve, 20))) ||
+                !ReadAttachmentReference2(task, U64(resolve, 24), resolveReference, colorCount + 1, DepthLayout, FormatAspect(U32(canonical, (int)colorCount * 36 + 4)))))
                 return InitializationFailed;
             if (inputPass)
             {

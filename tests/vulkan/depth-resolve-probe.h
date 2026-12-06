@@ -6,7 +6,7 @@
 #endif
 static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
                               VkCommandPool pool, VkResolveModeFlagBits depthMode, VkResolveModeFlagBits stencilMode,
-                              int dynamicResolve) {
+                              int dynamicResolve, VkFormat depthFormat) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetDeviceProcAddr);
     LOAD(vkCreateImage);
@@ -39,6 +39,8 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
     LOAD(vkEndCommandBuffer);
     LOAD(vkCmdPipelineBarrier);
     LOAD(vkCmdClearDepthStencilImage);
+    LOAD(vkCmdClearAttachments);
+    LOAD(vkGetPhysicalDeviceImageFormatProperties);
     LOAD(vkCmdBindPipeline);
     LOAD(vkCmdDraw);
     LOAD(vkCmdCopyImageToBuffer);
@@ -57,15 +59,27 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
     enum { Side = 32, Layers = 1, Pixels = Side * Side, Bytes = Pixels * Layers * 4 };
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+    const bool depthOnly = depthFormat != VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const VkImageAspectFlags depthAspect = VK_IMAGE_ASPECT_DEPTH_BIT | (depthOnly ? 0 : VK_IMAGE_ASPECT_STENCIL_BIT);
+    if (depthOnly) {
+        VkImageFormatProperties ip;
+        if (vkGetPhysicalDeviceImageFormatProperties(
+                physical, depthFormat, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &ip) != VK_SUCCESS ||
+            !(ip.sampleCounts & VK_SAMPLE_COUNT_4_BIT)) {
+            line(depthFormat == VK_FORMAT_D16_UNORM ? "SKIP: native D16 4x depth unavailable"
+                                                    : "SKIP: native D32 4x depth unavailable");
+            return 0;
+        }
+    }
     VkImage images[4];
     VkDeviceMemory imageMemory[4];
     VkImageView views[4];
     VkImageSubresourceRange ranges[4] = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, Layers},
-                                         {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, Layers},
-                                         {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, Layers},
+                                         {depthAspect, 0, 1, 0, Layers},
+                                         {depthAspect, 0, 1, 0, Layers},
                                          {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, Layers}};
-    VkFormat formats[4] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT,
-                           VK_FORMAT_R8G8B8A8_UNORM};
+    VkFormat formats[4] = {VK_FORMAT_R8G8B8A8_UNORM, depthFormat, depthFormat, VK_FORMAT_R8G8B8A8_UNORM};
     for (unsigned i = 0; i < 4; i++) {
         VkImageCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -152,8 +166,8 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
     VkPipelineDepthStencilStateCreateInfo depth = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable = VK_TRUE,
-        .depthCompareOp = VK_COMPARE_OP_EQUAL,
-        .stencilTestEnable = VK_TRUE,
+        .depthCompareOp = depthOnly ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_EQUAL,
+        .stencilTestEnable = !depthOnly,
         .front = {.compareOp = VK_COMPARE_OP_EQUAL, .compareMask = 255, .reference = stencilMode ? 3 : 7},
         .back = {.compareOp = VK_COMPARE_OP_EQUAL, .compareMask = 255, .reference = stencilMode ? 3 : 7}};
     VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 15};
@@ -179,8 +193,8 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
             .samples = i < 2 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT,
             .loadOp = i ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
             .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            .stencilLoadOp = i ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-            .stencilStoreOp = i ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .stencilLoadOp = i && !depthOnly ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .stencilStoreOp = i && !depthOnly ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .initialLayout =
                 i ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .finalLayout =
@@ -193,7 +207,7 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
     VkAttachmentReference2 ds = {.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
                                  .attachment = 1,
                                  .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                 .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT};
+                                 .aspectMask = depthAspect};
     VkAttachmentReference2 target = ds;
     target.attachment = 2;
     VkSubpassDescriptionDepthStencilResolve resolve = {.sType =
@@ -216,7 +230,7 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
 #ifdef PODISH_VK_DIRECT_PROMOTED
     resolve.stencilResolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
     CHECK(create2(device, &rp, NULL, &pass[0]) != VK_SUCCESS);
-    resolve.stencilResolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+    resolve.stencilResolveMode = depthOnly ? VK_RESOLVE_MODE_NONE : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
     target.attachment = 1;
     CHECK(create2(device, &rp, NULL, &pass[0]) != VK_SUCCESS);
     target.attachment = 2;
@@ -247,8 +261,9 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
     VkPipelineRenderingCreateInfo rendering = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
                                                .colorAttachmentCount = 1,
                                                .pColorAttachmentFormats = &rgba,
-                                               .depthAttachmentFormat = VK_FORMAT_D32_SFLOAT_S8_UINT,
-                                               .stencilAttachmentFormat = VK_FORMAT_D32_SFLOAT_S8_UINT};
+                                               .depthAttachmentFormat = depthFormat,
+                                               .stencilAttachmentFormat =
+                                                   depthOnly ? VK_FORMAT_UNDEFINED : depthFormat};
     pipelineInfo.renderPass = VK_NULL_HANDLE;
     pipelineInfo.pNext = &rendering;
     VkPipeline pipeline;
@@ -282,7 +297,8 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
             vkCmdPipelineBarrier(cmd, stage ? dsStage : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                  stage ? dsStage : VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
             if (!stage) {
-                VkClearDepthStencilValue clear = {.depth = i == 1 ? .5f : .1f, .stencil = i == 1 ? 3 : 7};
+                VkClearDepthStencilValue clear = {.depth = i == 1 ? (depthOnly ? .75f : .5f) : .1f,
+                                                  .stencil = i == 1 ? 3 : 7};
                 vkCmdClearDepthStencilImage(cmd, images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1,
                                             &ranges[i]);
                 barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -350,8 +366,15 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
                                   .colorAttachmentCount = 1,
                                   .pColorAttachments = &colorAtt,
                                   .pDepthAttachment = &dsAtt,
-                                  .pStencilAttachment = &stencilAtt};
+                                  .pStencilAttachment = depthOnly ? NULL : &stencilAtt};
             beginRendering(cmd, &ri);
+            if (!stage)
+                if (depthOnly) {
+                    VkClearAttachment dc = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                                            .clearValue.depthStencil = {.25f, 0}};
+                    VkClearRect dr = {.rect = {.offset = {12, 12}, .extent = {4, 4}}, .layerCount = 1};
+                    vkCmdClearAttachments(cmd, 1, &dc, 1, &dr);
+                }
             if (stage) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
                 vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -359,6 +382,11 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
             endRendering(cmd);
         } else {
             begin2(cmd, &rbi, &sb);
+            if (depthOnly) {
+                VkClearAttachment dc = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .clearValue.depthStencil = {.25f, 0}};
+                VkClearRect dr = {.rect = {.offset = {12, 12}, .extent = {4, 4}}, .layerCount = 1};
+                vkCmdClearAttachments(cmd, 1, &dc, 1, &dr);
+            }
             end2(cmd, &se);
         }
         if (stage || dynamicResolve) {
@@ -408,8 +436,15 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
         uint32_t pixel = ((uint32_t*)map)[i];
         CHECK(pixel == 0xff0000ff || pixel == 0xffff0000);
         red += pixel == 0xff0000ff;
+        if (depthOnly) {
+            unsigned x = i % Side, y = i / Side;
+            float px = x + .5f, py = y + .5f;
+            bool inside = py >= 4 && py < 28 && px >= 4 + (py - 4) * .5f && px < 28 - (py - 4) * .5f;
+            bool blocked = x >= 12 && x < 16 && y >= 12 && y < 16;
+            CHECK(pixel == (inside && !blocked ? 0xff0000ffu : 0xffff0000u));
+        }
     }
-    CHECK(red == 288);
+    CHECK(red == (depthOnly ? 272 : 288));
     vkUnmapMemory(device, memory);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
@@ -425,23 +460,36 @@ static int depth_resolve_case(void* loader, VkPhysicalDevice physical, VkDevice 
     }
     vkDestroyBuffer(device, readback, NULL);
     vkFreeMemory(device, memory, NULL);
-    line("PASS: native 4x depth/stencil resolve mode, later dynamic rendering depth and stencil EQUAL draw 288 red/736 "
-         "blue");
+    if (depthOnly) {
+        line(depthFormat == VK_FORMAT_D16_UNORM ? "PASS: D16 4x depth-only resolve native color oracle"
+                                                : "PASS: D32 4x depth-only resolve native color oracle");
+        line(dynamicResolve ? "PASS: dynamic depth-only resolve, 272 draw/16 depth reject"
+                            : "PASS: RenderPass2 depth-only resolve, 272 draw/16 depth reject");
+    } else
+        line("PASS: native 4x depth/stencil resolve mode, later dynamic rendering depth and stencil EQUAL draw 288 "
+             "red/736 "
+             "blue");
     return 0;
 }
 
 static int depth_resolve_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
                                VkCommandPool pool) {
     CHECK(depth_resolve_case(loader, physical, device, queue, pool, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-                             VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, 0) == 0);
+                             VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, 0, VK_FORMAT_D32_SFLOAT_S8_UINT) == 0);
     CHECK(depth_resolve_case(loader, physical, device, queue, pool, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-                             VK_RESOLVE_MODE_NONE, 0) == 0);
-    CHECK(depth_resolve_case(loader, physical, device, queue, pool, VK_RESOLVE_MODE_MIN_BIT, VK_RESOLVE_MODE_MAX_BIT,
-                             0) == 0);
+                             VK_RESOLVE_MODE_NONE, 0, VK_FORMAT_D32_SFLOAT_S8_UINT) == 0);
+    CHECK(depth_resolve_case(loader, physical, device, queue, pool, VK_RESOLVE_MODE_MIN_BIT, VK_RESOLVE_MODE_MAX_BIT, 0,
+                             VK_FORMAT_D32_SFLOAT_S8_UINT) == 0);
     CHECK(depth_resolve_case(loader, physical, device, queue, pool, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-                             VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, 1) == 0);
+                             VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, 1, VK_FORMAT_D32_SFLOAT_S8_UINT) == 0);
     CHECK(depth_resolve_case(loader, physical, device, queue, pool, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-                             VK_RESOLVE_MODE_NONE, 1) == 0);
+                             VK_RESOLVE_MODE_NONE, 1, VK_FORMAT_D32_SFLOAT_S8_UINT) == 0);
+    for (unsigned dyn = 0; dyn < 2; ++dyn) {
+        CHECK(depth_resolve_case(loader, physical, device, queue, pool, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+                                 VK_RESOLVE_MODE_NONE, dyn, VK_FORMAT_D16_UNORM) == 0);
+        CHECK(depth_resolve_case(loader, physical, device, queue, pool, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+                                 VK_RESOLVE_MODE_NONE, dyn, VK_FORMAT_D32_SFLOAT) == 0);
+    }
     line("PASS: depth/stencil resolve SAMPLE_ZERO both, NONE preserves prior stencil, mixed MIN/MAX; native dynamic "
          "resolve color and depth/stencil");
     return 0;

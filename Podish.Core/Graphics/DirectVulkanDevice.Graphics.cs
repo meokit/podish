@@ -357,7 +357,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             var depth = attachment[((int)colorCount * 36)..];
             depthLayout = U32(depth, 28); depthFormat = U32(depth, 4);
-            if (samples != (hasResolve ? 4u : 1u) || U32(depth, 0) != 0 || !DepthFormat(depthFormat) || U32(depth, 8) != samples || DepthOnlyFormat(depthFormat) && (hasResolve || viewMask != 0 || depthLayout != DepthLayout) ||
+            if (samples != (hasResolve ? 4u : 1u) || U32(depth, 0) != 0 || !DepthFormat(depthFormat) || U32(depth, 8) != samples || DepthOnlyFormat(depthFormat) && (viewMask != 0 || depthLayout != DepthLayout) ||
                 U32(depth, 12) != 0 || U32(depth, 16) != 0 || U32(depth, 20) != (DepthOnlyFormat(depthFormat) ? 2u : 0u) || U32(depth, 24) != (DepthOnlyFormat(depthFormat) ? 1u : 0u) ||
                 !ValidDepthLayout(d, depthLayout) || U32(depth, 32) != depthLayout ||
                 ImageFormat(d.Profile, d.ImageFormatQuery, d.Physical, DepthAttachment, 0, formatProperties, depthFormat) != Success ||
@@ -365,9 +365,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (hasResolve)
             {
                 var target = depth[36..];
-                if (depthLayout != DepthLayout || viewMask != 0 || U32(target, 0) != 0 || U32(target, 4) != DepthStencil ||
-                    U32(target, 8) != 1 || U32(target, 12) != 0 || U32(target, 16) != 0 || U32(target, 20) != 0 ||
-                    U32(target, 24) != 0 || U32(target, 28) != DepthLayout || U32(target, 32) != DepthLayout)
+                if (depthLayout != DepthLayout || viewMask != 0 || U32(target, 0) != 0 || U32(target, 4) != depthFormat ||
+                    U32(target, 8) != 1 || U32(target, 12) != 0 || U32(target, 16) != 0 || U32(target, 20) != (DepthOnlyFormat(depthFormat) ? 2u : 0u) ||
+                    U32(target, 24) != (DepthOnlyFormat(depthFormat) ? 1u : 0u) || U32(target, 28) != DepthLayout || U32(target, 32) != DepthLayout)
                     return FormatNotSupported;
             }
         }
@@ -552,7 +552,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 resolveToken = U64(a, depthOffset + 8);
                 if (!GetGraphics(d, resolveToken, GraphicsKind.View, out var resolveView) ||
                     resolveView.ParentA == depthView.ParentA || resolveView.Width != width || resolveView.Height != height ||
-                    !d.Images.TryGetValue(resolveView.ParentA, out var resolveImage) || resolveImage.Format != DepthStencil ||
+                    !d.Images.TryGetValue(resolveView.ParentA, out var resolveImage) || resolveImage.Format != pass.DepthFormat ||
                     resolveImage.Samples != 1 || !AttachmentViewCompatible(resolveImage, resolveView, layers, pass.ViewMask) ||
                     (resolveView.ViewUsage & DepthAttachment) == 0) return InitializationFailed;
                 Put64(a, depthOffset + 8, resolveView.Handle);

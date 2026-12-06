@@ -29,6 +29,9 @@ internal readonly record struct NativeDepthResolveCapability(NativeDepthResolveP
     internal bool Supports(uint depth, uint stencil) => Path != NativeDepthResolvePath.None &&
         (depth != 0 || stencil != 0) && Valid(depth, DepthModes) && Valid(stencil, StencilModes) &&
         (depth == stencil || (depth == 0 || stencil == 0 ? IndependentNone : Independent));
+    // Independence flags apply only to a combined depth/stencil attachment.
+    internal bool SupportsDepthOnly(uint depth, uint stencil) =>
+        Path != NativeDepthResolvePath.None && depth != 0 && stencil == 0 && Valid(depth, DepthModes);
     private static bool Valid(uint mode, uint modes) => mode == 0 || (mode & (mode - 1)) == 0 && (mode & modes) != 0;
 }
 internal enum NativeRenderPass2Path { None, Core, Khr }

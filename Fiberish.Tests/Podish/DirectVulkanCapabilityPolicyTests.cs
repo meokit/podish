@@ -81,6 +81,11 @@ public sealed class DirectVulkanCapabilityPolicyTests
         Assert.Equal(NativeDepthResolvePath.Khr, khr.Path);
         Assert.True(khr.Supports(1, 1));
         Assert.False(khr.Supports(1, 0));
+        Assert.True(khr.SupportsDepthOnly(1, 0));
+        Assert.True(khr.SupportsDepthOnly(4, 0));
+        Assert.False(khr.SupportsDepthOnly(0, 0));
+        Assert.False(khr.SupportsDepthOnly(1, 1));
+        Assert.False(khr.SupportsDepthOnly(3, 0));
         Assert.False(khr.Supports(4, 8));
         Assert.Equal(NativeDepthResolvePath.None, DirectVulkanCapabilityPolicy.DepthResolve(Api(3), Api(4), false, 15, 12, true, true, true).Path);
         Assert.Equal(NativeDepthResolvePath.None, DirectVulkanCapabilityPolicy.DepthResolve(Api(3), Api(4), false, 15, 13, true, true, false).Path);

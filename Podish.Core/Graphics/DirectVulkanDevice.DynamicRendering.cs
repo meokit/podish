@@ -121,8 +121,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             !d.Images.TryGetValue(view.ParentA, out var image) || image.Format != source.Format || image.Samples != 1 ||
             !image.Bound || image.Tiling != 0 || image.Imported != null || image.Layers != source.Layers ||
             !AttachmentViewCompatible(image, view, layers, mask) || (image.Usage & TransientAttachment) != 0 ||
-            (view.ViewUsage & (source.Format == DepthStencil ? DepthAttachment : ColorAttachment)) == 0) return false;
-        bool depth = source.Format == DepthStencil;
+            (view.ViewUsage & (DepthFormat(source.Format) ? DepthAttachment : ColorAttachment)) == 0) return false;
+        bool depth = DepthFormat(source.Format);
         uses = StartAttachmentUses(d, c, image, view.ParentA, view, layers, mask, layout, layout,
             depth, depthReady: depth, markRendered: false);
         if (uses == null) return false;
@@ -189,13 +189,14 @@ internal sealed unsafe partial class DirectVulkanDevice
                     U64(depth, 16) != U64(stencil, 16) || U32(stencil, 24) != DepthLayout ||
                     U32(stencil, 44) != 0 || U32(stencil, 48) != 0) return Poison(c);
             }
-            else if (U64(root, 64) != 0 || mask != 0 || U32(depth, 28) != 0) return Poison(c);
+            else if (U64(root, 64) != 0 || mask != 0) return Poison(c);
             else stencil.Clear();
             if (StartAttachmentUses(d, c, depthImage, depthView.ParentA, depthView, layers, mask,
                 DepthLayout, DepthLayout, true, depthReady: true) == null) return Poison(c);
             uint depthMode = U32(depth, 28), stencilMode = U32(stencil, 28);
             if ((depthMode != 0 || stencilMode != 0) &&
-                (!d.DepthResolveCapability.Supports(depthMode, stencilMode) ||
+                (!(hasStencil ? d.DepthResolveCapability.Supports(depthMode, stencilMode) :
+                    d.DepthResolveCapability.SupportsDepthOnly(depthMode, stencilMode)) ||
                  depthMode != 0 && stencilMode != 0 && U64(depth, 32) != U64(stencil, 32))) return Poison(c);
             // Identical depth/stencil resolve target may be used by both
             // aspects; acquire its ImageUse once, then mark it rendered.

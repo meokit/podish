@@ -2248,3 +2248,25 @@ The tests also reject a compare sampler for the ordinary HDR sample.
 The actual native per-format sampled/color capability is required.
 The native LP64 format-properties3 snapshot for the preceding
 shadow slice is additionally audited against the pinned header.
+
+### Native depth-only multisample resolve
+
+D16 and D32 now expose native 4x sample support for the reviewed
+optimal depth attachment domain when the actual native image-format
+query returns that sample-count bit. Sampled depth remains 1x.
+RenderPass2 and dynamic rendering require identical source/resolve
+formats, 4x source and 1x target, depth aspect only, and real
+native depth resolve modes. A depth-only attachment has no stencil
+mode: independence constraints for combined depth/stencil do not
+apply. Combined depth/stencil and existing capability/extension
+negotiation remain unchanged.
+
+Native Bionic fixtures clear 4x depth to .75 with a 4x4 rectangular
+patch at .25, and initialize the 1x target differently (.1).
+Real SAMPLE_ZERO resolution is followed by a native LESS draw at
+depth .5. All 1024 color pixels are checked: 272 drawn geometry
+pixels, 16 depth-rejected geometry pixels, and 736 background.
+D16 and D32 pass both RP2 and dynamic rendering on KosmicKrisp.
+Host modes are filtered by their actual mode bits. Layered,
+multiview and mixed-layout depth-only resolve remain outside the
+reviewed domain.
