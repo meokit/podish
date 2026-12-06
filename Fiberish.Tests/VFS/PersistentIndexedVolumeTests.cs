@@ -1,6 +1,7 @@
 using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
+using Fiberish.Syscalls;
 using Fiberish.VFS;
 using Xunit;
 
@@ -137,6 +138,35 @@ public class PersistentIndexedVolumeTests
         Assert.Equal(0, sb.Commit());
         fd.Close();
         mount.Put();
+    }
+
+    [Fact]
+    public void SyncContainer_PersistsNamespaceWithoutOpenFilesOrPages()
+    {
+        var storage = new TestStorage();
+        byte[] snapshot;
+        using (var memory = new MemoryRuntimeContext())
+        {
+            var runtime = new TestRuntimeFactory(memory);
+            using var engine = runtime.CreateEngine();
+            var syscalls = new SyscallManager(engine, runtime.CreateAddressSpace(), 0);
+            var sb = Open(memory, storage);
+            syscalls.MountRoot(sb, new SyscallManager.RootMountOptions { FsType = "persistentfs", Options = "rw" });
+            var dir = new Dentry(FsName.FromString("empty"), null, sb.Root, sb);
+            Assert.Equal(0, sb.Root.Inode!.Mkdir(dir, 0x1C0, 1234, 2345));
+            syscalls.SyncContainerPageCache();
+            snapshot = storage.Snapshot();
+            syscalls.Close();
+        }
+        using (var memory = new MemoryRuntimeContext())
+        {
+            var sb = Open(memory, new TestStorage(snapshot));
+            var mount = new Mount(sb, sb.Root);
+            var entry = sb.Root.Inode!.Lookup("empty");
+            Assert.NotNull(entry);
+            Assert.Equal(1234, entry.Inode!.Uid);
+            mount.Put();
+        }
     }
 
     [Fact]

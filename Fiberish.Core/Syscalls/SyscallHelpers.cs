@@ -706,6 +706,23 @@ public partial class SyscallManager
 
         foreach (var sb in superblocks)
         {
+            // Namespace-only changes need a checkpoint even when no inode has
+            // a page cache or open file. Commit once per mounted volume.
+            if (sb is PersistentIndexedSuperBlock persistent)
+            {
+                try
+                {
+                    var rc = persistent.Commit();
+                    if (rc < 0)
+                        Logger.LogWarning("Persistent volume sync failed: errno={Errno}", -rc);
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning(ex, "Persistent volume sync failed");
+                }
+                continue;
+            }
+
             List<Inode> inodes;
             lock (sb.Lock)
             {
