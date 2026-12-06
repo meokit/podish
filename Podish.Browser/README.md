@@ -33,11 +33,16 @@ default streamed rootfs, use `build-rootfs.sh` to prepare `image.json`,
 
 Visit `?devices=android` to create and save a local Android 13 ARM64
 profile, select a prepared same-origin `image.json`, adjust the guest
-budget/display, and explicitly start a temporary software-rendered
-session. The profile can be exported as JSON for the native CLI.
+budget/display, and explicitly start a software-rendered session. Temporary
+guest storage remains the default. Enter a unique persistent data volume ID
+and optionally a byte quota to use a read-only prepared image, boot tmpfs and
+independent OPFS SilkFS /data. Reopening that ID after a session stops reuses
+its data; deleting a profile does not delete the volume. Profiles can be
+exported as JSON for the native CLI (which requires an explicit host store).
 The legacy `?android=...` and Linux console/import routes remain.
-No APK installation, touch input, pause, persistent guest storage or
-hardware rendering is exposed in this preview. The guest's first
+APK installation, pause and production hardware rendering are not exposed
+in this preview. The external storage preference is a boot property honored
+only by a compatible rebuilt vold; see [storage Phase C](../docs/silkfs-unification-phase-c.md). The guest's first
 Wayland frame is not proof that Android has finished booting.
 
 See the [product design](../docs/android-emulator-product.md) and

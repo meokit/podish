@@ -1,0 +1,4115 @@
+{
+  "baseline_commit": "c065f57f",
+  "implementation_commits": [
+    "37b39448",
+    "02b20f2c",
+    "e8944c43"
+  ],
+  "host": "Darwin ARM64; Chromium browser-wasm",
+  "artifact_dir": "artifacts/silkfs-phase-c",
+  "verification": {
+    "Fiberish.SilkFS.Tests Release": {
+      "failed": 0,
+      "passed": 14,
+      "skipped": 0,
+      "total": 14
+    },
+    "Fiberish.Tests Release": {
+      "failed": 0,
+      "passed": 2583,
+      "skipped": 1,
+      "total": 2584
+    },
+    "Fiberish.Tests dual SMP Release": {
+      "failed": 0,
+      "passed": 2646,
+      "skipped": 1,
+      "total": 2647
+    },
+    "native_libfuse": {
+      "passed": 12,
+      "failed": 0,
+      "total": 12
+    },
+    "browser_libfuse": {
+      "passed": 12,
+      "failed": 0,
+      "total": 12
+    },
+    "native_two_vcpu_libfuse": {
+      "passed": 2,
+      "failed": 0,
+      "total": 2
+    },
+    "native_fuse_abi": {
+      "passed": 7,
+      "failed": 0,
+      "total": 7
+    },
+    "browser_fuse_abi": {
+      "passed": 7,
+      "failed": 0,
+      "total": 7
+    },
+    "native_alpine_posix": {
+      "passed": 2,
+      "failed": 0
+    },
+    "native_quota": {
+      "passed": 3,
+      "failed": 0
+    },
+    "native_storage_stress": {
+      "passed": 22,
+      "failed": 0,
+      "total": 22
+    },
+    "browser_opfs_lease": "pass",
+    "browser_alpine": {
+      "passed": 2,
+      "failed": 0,
+      "inbox_upload": true,
+      "duplicate_rejected": true,
+      "tar": true,
+      "tar_gzip": true,
+      "sqlite_v4_inline_verified": true
+    },
+    "browser_quota": {
+      "passed": 3,
+      "failed": 0
+    },
+    "browser_storage_stress": {
+      "passed": 20,
+      "failed": 0,
+      "total": 20
+    },
+    "browser_publish": "pass",
+    "frontend_eslint": "pass",
+    "android_device_ui": "pass",
+    "android_cli_dry_run": "pass",
+    "vold_source_patch_dry_run": "pass",
+    "native_android_cold_boot": {
+      "passed": 2,
+      "failed": 0
+    },
+    "browser_android_cold_boot": {
+      "passed": 2,
+      "failed": 0
+    }
+  },
+  "alpine_comparison": {
+    "notes": "Phase B baseline captured before edits; browser baseline repeats use the unchanged Phase B wasm with profiling enabled in its copied JS bootstrap. Phase B direct used /data/fuse-backing; Phase C direct uses the identical workload through a real bind mount. Zero-TTL libfuse daemon, 128 files and 1 MiB write/read; concurrent is four clients.",
+    "native": {
+      "before": [
+        [
+          {
+            "phase": "stress",
+            "seconds": 0.609115541097708,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.209119,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.073134
+              }
+            ],
+            "profile": {
+              "max_pending": 2,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 770,
+                  "replies": 770,
+                  "errors": 257,
+                  "mean_roundtrip_us": 42.38
+                },
+                "Forget": {
+                  "sent": 513,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 643,
+                  "replies": 643,
+                  "errors": 0,
+                  "mean_roundtrip_us": 71.79
+                },
+                "Unlink": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 160.94
+                },
+                "Rename": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 130.06
+                },
+                "Open": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 35.12
+                },
+                "Read": {
+                  "sent": 768,
+                  "replies": 768,
+                  "errors": 0,
+                  "mean_roundtrip_us": 28.25
+                },
+                "Write": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 100.76
+                },
+                "Release": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 117.64
+                },
+                "Fsync": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 6579.5
+                },
+                "Flush": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 22.31
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 4494.04
+                },
+                "Create": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 145.46
+                }
+              }
+            }
+          },
+          {
+            "phase": "concurrent",
+            "seconds": 1.4252137909643352,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.762344,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.350882
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.754046,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.352706
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.759601,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.340561
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.751199,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.34078
+              }
+            ],
+            "profile": {
+              "max_pending": 6,
+              "max_queued": 8,
+              "ops": {
+                "Lookup": {
+                  "sent": 5648,
+                  "replies": 5648,
+                  "errors": 1028,
+                  "mean_roundtrip_us": 128.67
+                },
+                "Forget": {
+                  "sent": 4620,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 2573,
+                  "replies": 2573,
+                  "errors": 0,
+                  "mean_roundtrip_us": 164.83
+                },
+                "Mkdir": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 490.25
+                },
+                "Unlink": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 265.21
+                },
+                "Rename": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 173.64
+                },
+                "Open": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 89.77
+                },
+                "Read": {
+                  "sent": 3072,
+                  "replies": 3072,
+                  "errors": 0,
+                  "mean_roundtrip_us": 82.11
+                },
+                "Write": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 321.64
+                },
+                "Release": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 190.37
+                },
+                "Fsync": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 31327.78
+                },
+                "Flush": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 124.98
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 4377.12
+                },
+                "Create": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 220.77
+                }
+              }
+            }
+          }
+        ]
+      ],
+      "after": [
+        [
+          {
+            "phase": "stress",
+            "seconds": 0.5944053329294547,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.20818,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.06911
+              }
+            ],
+            "profile": {
+              "max_pending": 2,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 770,
+                  "replies": 770,
+                  "errors": 257,
+                  "mean_roundtrip_us": 38.45
+                },
+                "Forget": {
+                  "sent": 513,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 643,
+                  "replies": 643,
+                  "errors": 0,
+                  "mean_roundtrip_us": 74.7
+                },
+                "Unlink": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 161.0
+                },
+                "Rename": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 129.22
+                },
+                "Open": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 33.68
+                },
+                "Read": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 40.47
+                },
+                "Write": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 107.21
+                },
+                "Release": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 116.82
+                },
+                "Fsync": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 6215.04
+                },
+                "Flush": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 24.83
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 4556.67
+                },
+                "Create": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 153.01
+                }
+              }
+            }
+          },
+          {
+            "phase": "concurrent",
+            "seconds": 1.3335514159407467,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.783309,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.225001
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.785112,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.218631
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.787524,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.208433
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.780855,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.208189
+              }
+            ],
+            "profile": {
+              "max_pending": 6,
+              "max_queued": 8,
+              "ops": {
+                "Lookup": {
+                  "sent": 5648,
+                  "replies": 5648,
+                  "errors": 1028,
+                  "mean_roundtrip_us": 126.58
+                },
+                "Forget": {
+                  "sent": 4620,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 2573,
+                  "replies": 2573,
+                  "errors": 0,
+                  "mean_roundtrip_us": 181.38
+                },
+                "Mkdir": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 488.43
+                },
+                "Unlink": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 292.22
+                },
+                "Rename": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 180.04
+                },
+                "Open": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 106.51
+                },
+                "Read": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 120.83
+                },
+                "Write": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 289.87
+                },
+                "Release": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 191.59
+                },
+                "Fsync": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 6903.38
+                },
+                "Flush": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 125.52
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 4528.21
+                },
+                "Create": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 247.04
+                }
+              }
+            }
+          }
+        ],
+        [
+          {
+            "phase": "stress",
+            "seconds": 0.610874917008914,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.214432,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.065734
+              }
+            ],
+            "profile": {
+              "max_pending": 2,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 770,
+                  "replies": 770,
+                  "errors": 257,
+                  "mean_roundtrip_us": 39.18
+                },
+                "Forget": {
+                  "sent": 513,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 643,
+                  "replies": 643,
+                  "errors": 0,
+                  "mean_roundtrip_us": 73.44
+                },
+                "Unlink": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 169.83
+                },
+                "Rename": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 148.12
+                },
+                "Open": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 34.28
+                },
+                "Read": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 27.82
+                },
+                "Write": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 109.13
+                },
+                "Release": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 117.56
+                },
+                "Fsync": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 7282.67
+                },
+                "Flush": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 25.31
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 5005.04
+                },
+                "Create": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 158.5
+                }
+              }
+            }
+          },
+          {
+            "phase": "concurrent",
+            "seconds": 1.3383860000176355,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.789857,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.221001
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.790523,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.214332
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.78396,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.214065
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.781612,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.209469
+              }
+            ],
+            "profile": {
+              "max_pending": 6,
+              "max_queued": 8,
+              "ops": {
+                "Lookup": {
+                  "sent": 5648,
+                  "replies": 5648,
+                  "errors": 1028,
+                  "mean_roundtrip_us": 131.87
+                },
+                "Forget": {
+                  "sent": 4620,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 2573,
+                  "replies": 2573,
+                  "errors": 0,
+                  "mean_roundtrip_us": 171.06
+                },
+                "Mkdir": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 618.98
+                },
+                "Unlink": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 272.97
+                },
+                "Rename": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 180.75
+                },
+                "Open": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 106.6
+                },
+                "Read": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 144.5
+                },
+                "Write": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 289.28
+                },
+                "Release": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 170.34
+                },
+                "Fsync": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 6748.83
+                },
+                "Flush": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 120.2
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 4707.12
+                },
+                "Create": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 237.24
+                }
+              }
+            }
+          }
+        ],
+        [
+          {
+            "phase": "stress",
+            "seconds": 0.6227707080543041,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.219223,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.071131
+              }
+            ],
+            "profile": {
+              "max_pending": 2,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 770,
+                  "replies": 770,
+                  "errors": 257,
+                  "mean_roundtrip_us": 46.38
+                },
+                "Forget": {
+                  "sent": 513,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 643,
+                  "replies": 643,
+                  "errors": 0,
+                  "mean_roundtrip_us": 75.02
+                },
+                "Unlink": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 173.89
+                },
+                "Rename": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 138.28
+                },
+                "Open": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 34.0
+                },
+                "Read": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 29.82
+                },
+                "Write": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 116.63
+                },
+                "Release": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 120.13
+                },
+                "Fsync": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 6451.29
+                },
+                "Flush": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 24.08
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 5350.92
+                },
+                "Create": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 161.84
+                }
+              }
+            }
+          },
+          {
+            "phase": "concurrent",
+            "seconds": 1.4020414589904249,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.818035,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.243673
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.80937,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.245027
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.815244,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.232002
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 0.813129,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.227037
+              }
+            ],
+            "profile": {
+              "max_pending": 6,
+              "max_queued": 7,
+              "ops": {
+                "Lookup": {
+                  "sent": 5648,
+                  "replies": 5648,
+                  "errors": 1028,
+                  "mean_roundtrip_us": 146.0
+                },
+                "Forget": {
+                  "sent": 4620,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 2573,
+                  "replies": 2573,
+                  "errors": 0,
+                  "mean_roundtrip_us": 193.05
+                },
+                "Mkdir": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 552.09
+                },
+                "Unlink": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 256.94
+                },
+                "Rename": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 183.3
+                },
+                "Open": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 110.08
+                },
+                "Read": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 157.27
+                },
+                "Write": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 320.42
+                },
+                "Release": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 254.25
+                },
+                "Fsync": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 6434.31
+                },
+                "Flush": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 122.61
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 5343.92
+                },
+                "Create": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 233.8
+                }
+              }
+            }
+          }
+        ]
+      ],
+      "direct_before": [
+        [
+          {
+            "phase": "stress",
+            "seconds": 0.3990140419919044,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.0676,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.082719
+              }
+            ]
+          }
+        ]
+      ],
+      "direct_after": [
+        [
+          {
+            "phase": "stress",
+            "seconds": 0.4839490409940481,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.069517,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.153613
+              }
+            ]
+          }
+        ],
+        [
+          {
+            "phase": "stress",
+            "seconds": 0.4192482919897884,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.070425,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.075198
+              }
+            ]
+          }
+        ],
+        [
+          {
+            "phase": "stress",
+            "seconds": 0.5112525830045342,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.071516,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.159103
+              }
+            ]
+          }
+        ]
+      ],
+      "median_before": {
+        "stress": {
+          "wall_seconds": 0.609115541097708,
+          "small_seconds": 0.209119,
+          "bulk_seconds": 0.073134,
+          "ops": {
+            "Lookup": {
+              "sent": 770,
+              "mean_roundtrip_us": 42.38
+            },
+            "Forget": {
+              "sent": 513,
+              "mean_roundtrip_us": 0.0
+            },
+            "Getattr": {
+              "sent": 643,
+              "mean_roundtrip_us": 71.79
+            },
+            "Unlink": {
+              "sent": 129,
+              "mean_roundtrip_us": 160.94
+            },
+            "Rename": {
+              "sent": 128,
+              "mean_roundtrip_us": 130.06
+            },
+            "Open": {
+              "sent": 128,
+              "mean_roundtrip_us": 35.12
+            },
+            "Read": {
+              "sent": 768,
+              "mean_roundtrip_us": 28.25
+            },
+            "Write": {
+              "sent": 384,
+              "mean_roundtrip_us": 100.76
+            },
+            "Release": {
+              "sent": 257,
+              "mean_roundtrip_us": 117.64
+            },
+            "Fsync": {
+              "sent": 1,
+              "mean_roundtrip_us": 6579.5
+            },
+            "Flush": {
+              "sent": 257,
+              "mean_roundtrip_us": 22.31
+            },
+            "Init": {
+              "sent": 1,
+              "mean_roundtrip_us": 4494.04
+            },
+            "Create": {
+              "sent": 129,
+              "mean_roundtrip_us": 145.46
+            }
+          }
+        },
+        "concurrent": {
+          "wall_seconds": 1.4252137909643352,
+          "small_seconds": 0.7568235,
+          "bulk_seconds": 0.345831,
+          "ops": {
+            "Lookup": {
+              "sent": 5648,
+              "mean_roundtrip_us": 128.67
+            },
+            "Forget": {
+              "sent": 4620,
+              "mean_roundtrip_us": 0.0
+            },
+            "Getattr": {
+              "sent": 2573,
+              "mean_roundtrip_us": 164.83
+            },
+            "Mkdir": {
+              "sent": 4,
+              "mean_roundtrip_us": 490.25
+            },
+            "Unlink": {
+              "sent": 516,
+              "mean_roundtrip_us": 265.21
+            },
+            "Rename": {
+              "sent": 512,
+              "mean_roundtrip_us": 173.64
+            },
+            "Open": {
+              "sent": 512,
+              "mean_roundtrip_us": 89.77
+            },
+            "Read": {
+              "sent": 3072,
+              "mean_roundtrip_us": 82.11
+            },
+            "Write": {
+              "sent": 1536,
+              "mean_roundtrip_us": 321.64
+            },
+            "Release": {
+              "sent": 1028,
+              "mean_roundtrip_us": 190.37
+            },
+            "Fsync": {
+              "sent": 4,
+              "mean_roundtrip_us": 31327.78
+            },
+            "Flush": {
+              "sent": 1028,
+              "mean_roundtrip_us": 124.98
+            },
+            "Init": {
+              "sent": 1,
+              "mean_roundtrip_us": 4377.12
+            },
+            "Create": {
+              "sent": 516,
+              "mean_roundtrip_us": 220.77
+            }
+          }
+        }
+      },
+      "median_after": {
+        "stress": {
+          "wall_seconds": 0.610874917008914,
+          "small_seconds": 0.214432,
+          "bulk_seconds": 0.06911,
+          "ops": {
+            "Lookup": {
+              "sent": 770,
+              "mean_roundtrip_us": 39.18
+            },
+            "Forget": {
+              "sent": 513,
+              "mean_roundtrip_us": 0.0
+            },
+            "Getattr": {
+              "sent": 643,
+              "mean_roundtrip_us": 74.7
+            },
+            "Unlink": {
+              "sent": 129,
+              "mean_roundtrip_us": 169.83
+            },
+            "Rename": {
+              "sent": 128,
+              "mean_roundtrip_us": 138.28
+            },
+            "Open": {
+              "sent": 128,
+              "mean_roundtrip_us": 34.0
+            },
+            "Read": {
+              "sent": 384,
+              "mean_roundtrip_us": 29.82
+            },
+            "Write": {
+              "sent": 384,
+              "mean_roundtrip_us": 109.13
+            },
+            "Release": {
+              "sent": 257,
+              "mean_roundtrip_us": 117.56
+            },
+            "Fsync": {
+              "sent": 1,
+              "mean_roundtrip_us": 6451.29
+            },
+            "Flush": {
+              "sent": 257,
+              "mean_roundtrip_us": 24.83
+            },
+            "Init": {
+              "sent": 1,
+              "mean_roundtrip_us": 5005.04
+            },
+            "Create": {
+              "sent": 129,
+              "mean_roundtrip_us": 158.5
+            }
+          }
+        },
+        "concurrent": {
+          "wall_seconds": 1.3383860000176355,
+          "small_seconds": 0.7886905,
+          "bulk_seconds": 0.219816,
+          "ops": {
+            "Lookup": {
+              "sent": 5648,
+              "mean_roundtrip_us": 131.87
+            },
+            "Forget": {
+              "sent": 4620,
+              "mean_roundtrip_us": 0.0
+            },
+            "Getattr": {
+              "sent": 2573,
+              "mean_roundtrip_us": 181.38
+            },
+            "Mkdir": {
+              "sent": 4,
+              "mean_roundtrip_us": 552.09
+            },
+            "Unlink": {
+              "sent": 516,
+              "mean_roundtrip_us": 272.97
+            },
+            "Rename": {
+              "sent": 512,
+              "mean_roundtrip_us": 180.75
+            },
+            "Open": {
+              "sent": 512,
+              "mean_roundtrip_us": 106.6
+            },
+            "Read": {
+              "sent": 1536,
+              "mean_roundtrip_us": 144.5
+            },
+            "Write": {
+              "sent": 1536,
+              "mean_roundtrip_us": 289.87
+            },
+            "Release": {
+              "sent": 1028,
+              "mean_roundtrip_us": 191.59
+            },
+            "Fsync": {
+              "sent": 4,
+              "mean_roundtrip_us": 6748.83
+            },
+            "Flush": {
+              "sent": 1028,
+              "mean_roundtrip_us": 122.61
+            },
+            "Init": {
+              "sent": 1,
+              "mean_roundtrip_us": 4707.12
+            },
+            "Create": {
+              "sent": 516,
+              "mean_roundtrip_us": 237.24
+            }
+          }
+        }
+      },
+      "median_direct_before": {
+        "stress": {
+          "wall_seconds": 0.3990140419919044,
+          "small_seconds": 0.0676,
+          "bulk_seconds": 0.082719
+        }
+      },
+      "median_direct_after": {
+        "stress": {
+          "wall_seconds": 0.4839490409940481,
+          "small_seconds": 0.070425,
+          "bulk_seconds": 0.153613
+        }
+      }
+    },
+    "browser": {
+      "before": [
+        [
+          {
+            "phase": "stress",
+            "seconds": 1.9559415000258014,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 1.22319,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.08177
+              }
+            ],
+            "profile": {
+              "max_pending": 2,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 770,
+                  "replies": 770,
+                  "errors": 257,
+                  "mean_roundtrip_us": 100.32
+                },
+                "Forget": {
+                  "sent": 513,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 643,
+                  "replies": 643,
+                  "errors": 0,
+                  "mean_roundtrip_us": 492.76
+                },
+                "Unlink": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2065.43
+                },
+                "Rename": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1212.15
+                },
+                "Open": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 78.16
+                },
+                "Read": {
+                  "sent": 768,
+                  "replies": 768,
+                  "errors": 0,
+                  "mean_roundtrip_us": 54.18
+                },
+                "Write": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 67.6
+                },
+                "Release": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1052.7
+                },
+                "Fsync": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 3135.0
+                },
+                "Flush": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 54.22
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1465.0
+                },
+                "Create": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1658.06
+                }
+              }
+            }
+          },
+          {
+            "phase": "concurrent",
+            "seconds": 5.769301666994579,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 4.81479,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.263295
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.817065,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.264775
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.80674,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.26332
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.801585,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.253225
+              }
+            ],
+            "profile": {
+              "max_pending": 6,
+              "max_queued": 7,
+              "ops": {
+                "Lookup": {
+                  "sent": 5648,
+                  "replies": 5648,
+                  "errors": 1028,
+                  "mean_roundtrip_us": 649.95
+                },
+                "Forget": {
+                  "sent": 4620,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 2573,
+                  "replies": 2573,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1846.46
+                },
+                "Mkdir": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2098.75
+                },
+                "Unlink": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2859.84
+                },
+                "Rename": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1373.4
+                },
+                "Open": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 483.6
+                },
+                "Read": {
+                  "sent": 3072,
+                  "replies": 3072,
+                  "errors": 0,
+                  "mean_roundtrip_us": 261.82
+                },
+                "Write": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 299.27
+                },
+                "Release": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2301.38
+                },
+                "Fsync": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2456.25
+                },
+                "Flush": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1135.23
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1300.0
+                },
+                "Create": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2084.49
+                }
+              }
+            }
+          }
+        ],
+        [
+          {
+            "phase": "stress",
+            "seconds": 1.9684043329907581,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 1.22339,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.08023
+              }
+            ],
+            "profile": {
+              "max_pending": 2,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 770,
+                  "replies": 770,
+                  "errors": 257,
+                  "mean_roundtrip_us": 97.43
+                },
+                "Forget": {
+                  "sent": 513,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 643,
+                  "replies": 643,
+                  "errors": 0,
+                  "mean_roundtrip_us": 492.98
+                },
+                "Unlink": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2054.19
+                },
+                "Rename": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1236.17
+                },
+                "Open": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 74.02
+                },
+                "Read": {
+                  "sent": 768,
+                  "replies": 768,
+                  "errors": 0,
+                  "mean_roundtrip_us": 54.11
+                },
+                "Write": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 66.37
+                },
+                "Release": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1050.16
+                },
+                "Fsync": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2705.0
+                },
+                "Flush": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 53.33
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1190.0
+                },
+                "Create": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1669.65
+                }
+              }
+            }
+          },
+          {
+            "phase": "concurrent",
+            "seconds": 5.778996458975598,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 4.833335,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.262645
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.835505,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.263745
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.82487,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.26218
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.817755,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.253425
+              }
+            ],
+            "profile": {
+              "max_pending": 6,
+              "max_queued": 7,
+              "ops": {
+                "Lookup": {
+                  "sent": 5648,
+                  "replies": 5648,
+                  "errors": 1028,
+                  "mean_roundtrip_us": 652.81
+                },
+                "Forget": {
+                  "sent": 4620,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 2573,
+                  "replies": 2573,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1861.57
+                },
+                "Mkdir": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2082.5
+                },
+                "Unlink": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2878.33
+                },
+                "Rename": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1359.46
+                },
+                "Open": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 481.6
+                },
+                "Read": {
+                  "sent": 3072,
+                  "replies": 3072,
+                  "errors": 0,
+                  "mean_roundtrip_us": 261.17
+                },
+                "Write": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 296.26
+                },
+                "Release": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2318.91
+                },
+                "Fsync": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2517.5
+                },
+                "Flush": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1134.32
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1245.0
+                },
+                "Create": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2094.24
+                }
+              }
+            }
+          }
+        ],
+        [
+          {
+            "phase": "stress",
+            "seconds": 2.0605179589474574,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 1.325705,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.08352
+              }
+            ],
+            "profile": {
+              "max_pending": 2,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 770,
+                  "replies": 770,
+                  "errors": 257,
+                  "mean_roundtrip_us": 102.86
+                },
+                "Forget": {
+                  "sent": 513,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 643,
+                  "replies": 643,
+                  "errors": 0,
+                  "mean_roundtrip_us": 537.72
+                },
+                "Unlink": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2241.28
+                },
+                "Rename": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1354.3
+                },
+                "Open": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 73.79
+                },
+                "Read": {
+                  "sent": 768,
+                  "replies": 768,
+                  "errors": 0,
+                  "mean_roundtrip_us": 56.99
+                },
+                "Write": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 73.19
+                },
+                "Release": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1150.7
+                },
+                "Fsync": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2855.0
+                },
+                "Flush": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 53.37
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1640.0
+                },
+                "Create": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1824.42
+                }
+              }
+            }
+          },
+          {
+            "phase": "concurrent",
+            "seconds": 5.80478383298032,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 4.86377,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.266735
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.865815,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.26773
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.855215,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.26602
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.848725,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.256655
+              }
+            ],
+            "profile": {
+              "max_pending": 6,
+              "max_queued": 7,
+              "ops": {
+                "Lookup": {
+                  "sent": 5648,
+                  "replies": 5648,
+                  "errors": 1028,
+                  "mean_roundtrip_us": 654.51
+                },
+                "Forget": {
+                  "sent": 4620,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 2573,
+                  "replies": 2573,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1870.27
+                },
+                "Mkdir": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2060.0
+                },
+                "Unlink": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2884.55
+                },
+                "Rename": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1370.43
+                },
+                "Open": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 488.0
+                },
+                "Read": {
+                  "sent": 3072,
+                  "replies": 3072,
+                  "errors": 0,
+                  "mean_roundtrip_us": 264.88
+                },
+                "Write": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 300.21
+                },
+                "Release": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2340.62
+                },
+                "Fsync": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2616.25
+                },
+                "Flush": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1150.4
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1235.0
+                },
+                "Create": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2103.49
+                }
+              }
+            }
+          }
+        ]
+      ],
+      "after": [
+        [
+          {
+            "phase": "stress",
+            "seconds": 1.973348332918249,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 1.22751,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.063975
+              }
+            ],
+            "profile": {
+              "max_pending": 2,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 770,
+                  "replies": 770,
+                  "errors": 257,
+                  "mean_roundtrip_us": 97.48
+                },
+                "Forget": {
+                  "sent": 513,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 643,
+                  "replies": 643,
+                  "errors": 0,
+                  "mean_roundtrip_us": 500.57
+                },
+                "Unlink": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2069.5
+                },
+                "Rename": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1271.84
+                },
+                "Open": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 69.77
+                },
+                "Read": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 63.16
+                },
+                "Write": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 65.59
+                },
+                "Release": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1070.25
+                },
+                "Fsync": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 3075.0
+                },
+                "Flush": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 51.54
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1270.0
+                },
+                "Create": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1723.68
+                }
+              }
+            }
+          },
+          {
+            "phase": "concurrent",
+            "seconds": 5.5944132501026616,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 4.708465,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.21512
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.71207,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.21447
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.70266,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.21277
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.69452,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.20429
+              }
+            ],
+            "profile": {
+              "max_pending": 6,
+              "max_queued": 7,
+              "ops": {
+                "Lookup": {
+                  "sent": 5648,
+                  "replies": 5648,
+                  "errors": 1028,
+                  "mean_roundtrip_us": 697.66
+                },
+                "Forget": {
+                  "sent": 4620,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 2573,
+                  "replies": 2573,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1844.06
+                },
+                "Mkdir": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1975.0
+                },
+                "Unlink": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2824.18
+                },
+                "Rename": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1332.63
+                },
+                "Open": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 468.28
+                },
+                "Read": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 216.21
+                },
+                "Write": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 295.03
+                },
+                "Release": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2427.5
+                },
+                "Fsync": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2723.75
+                },
+                "Flush": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 985.94
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1215.0
+                },
+                "Create": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2055.65
+                }
+              }
+            }
+          }
+        ],
+        [
+          {
+            "phase": "stress",
+            "seconds": 1.8995187079999596,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 1.170635,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.065755
+              }
+            ],
+            "profile": {
+              "max_pending": 2,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 770,
+                  "replies": 770,
+                  "errors": 257,
+                  "mean_roundtrip_us": 96.4
+                },
+                "Forget": {
+                  "sent": 513,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 643,
+                  "replies": 643,
+                  "errors": 0,
+                  "mean_roundtrip_us": 478.58
+                },
+                "Unlink": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1970.7
+                },
+                "Rename": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1181.99
+                },
+                "Open": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 70.27
+                },
+                "Read": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 61.84
+                },
+                "Write": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 64.23
+                },
+                "Release": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1024.18
+                },
+                "Fsync": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2940.0
+                },
+                "Flush": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 52.8
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1435.0
+                },
+                "Create": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1639.22
+                }
+              }
+            }
+          },
+          {
+            "phase": "concurrent",
+            "seconds": 5.570258624968119,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 4.681815,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.212895
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.68503,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.212815
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.675235,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.211645
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.6698,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.20271
+              }
+            ],
+            "profile": {
+              "max_pending": 6,
+              "max_queued": 7,
+              "ops": {
+                "Lookup": {
+                  "sent": 5648,
+                  "replies": 5648,
+                  "errors": 1028,
+                  "mean_roundtrip_us": 695.19
+                },
+                "Forget": {
+                  "sent": 4620,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 2573,
+                  "replies": 2573,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1831.76
+                },
+                "Mkdir": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1922.5
+                },
+                "Unlink": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2812.73
+                },
+                "Rename": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1321.05
+                },
+                "Open": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 472.61
+                },
+                "Read": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 212.48
+                },
+                "Write": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 292.83
+                },
+                "Release": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2408.93
+                },
+                "Fsync": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2531.25
+                },
+                "Flush": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 980.45
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1170.0
+                },
+                "Create": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2032.97
+                }
+              }
+            }
+          }
+        ],
+        [
+          {
+            "phase": "stress",
+            "seconds": 2.0114737499970943,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 1.27972,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.06451
+              }
+            ],
+            "profile": {
+              "max_pending": 2,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 770,
+                  "replies": 770,
+                  "errors": 257,
+                  "mean_roundtrip_us": 96.14
+                },
+                "Forget": {
+                  "sent": 513,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 643,
+                  "replies": 643,
+                  "errors": 0,
+                  "mean_roundtrip_us": 526.32
+                },
+                "Unlink": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2183.06
+                },
+                "Rename": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1314.61
+                },
+                "Open": {
+                  "sent": 128,
+                  "replies": 128,
+                  "errors": 0,
+                  "mean_roundtrip_us": 71.33
+                },
+                "Read": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 64.44
+                },
+                "Write": {
+                  "sent": 384,
+                  "replies": 384,
+                  "errors": 0,
+                  "mean_roundtrip_us": 67.04
+                },
+                "Release": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1129.24
+                },
+                "Fsync": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 3050.0
+                },
+                "Flush": {
+                  "sent": 257,
+                  "replies": 257,
+                  "errors": 0,
+                  "mean_roundtrip_us": 56.6
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1380.0
+                },
+                "Create": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1795.54
+                }
+              }
+            }
+          },
+          {
+            "phase": "concurrent",
+            "seconds": 5.710651083965786,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 4.814845,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.21744
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.818075,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.217095
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.807325,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.215895
+              },
+              {
+                "small_files": 128,
+                "small_seconds": 4.800675,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.207465
+              }
+            ],
+            "profile": {
+              "max_pending": 6,
+              "max_queued": 7,
+              "ops": {
+                "Lookup": {
+                  "sent": 5648,
+                  "replies": 5648,
+                  "errors": 1028,
+                  "mean_roundtrip_us": 714.31
+                },
+                "Forget": {
+                  "sent": 4620,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 2573,
+                  "replies": 2573,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1885.92
+                },
+                "Mkdir": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1973.75
+                },
+                "Unlink": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2878.22
+                },
+                "Rename": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1356.06
+                },
+                "Open": {
+                  "sent": 512,
+                  "replies": 512,
+                  "errors": 0,
+                  "mean_roundtrip_us": 482.98
+                },
+                "Read": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 218.53
+                },
+                "Write": {
+                  "sent": 1536,
+                  "replies": 1536,
+                  "errors": 0,
+                  "mean_roundtrip_us": 302.36
+                },
+                "Release": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2479.35
+                },
+                "Fsync": {
+                  "sent": 4,
+                  "replies": 4,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2568.75
+                },
+                "Flush": {
+                  "sent": 1028,
+                  "replies": 1028,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1006.28
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1270.0
+                },
+                "Create": {
+                  "sent": 516,
+                  "replies": 516,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2113.52
+                }
+              }
+            }
+          }
+        ]
+      ],
+      "direct_before": [
+        [
+          {
+            "phase": "stress",
+            "seconds": 1.272728041978553,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.816815,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.027735
+              }
+            ]
+          }
+        ]
+      ],
+      "direct_after": [
+        [
+          {
+            "phase": "stress",
+            "seconds": 1.4122819170588627,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.90216,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.029435
+              }
+            ]
+          }
+        ],
+        [
+          {
+            "phase": "stress",
+            "seconds": 1.4141165829496458,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.91784,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.02888
+              }
+            ]
+          }
+        ],
+        [
+          {
+            "phase": "stress",
+            "seconds": 1.4085604170104489,
+            "passed": true,
+            "guest_metrics": [
+              {
+                "small_files": 128,
+                "small_seconds": 0.89589,
+                "bulk_bytes": 1048576,
+                "bulk_seconds": 0.028475
+              }
+            ]
+          }
+        ]
+      ],
+      "median_before": {
+        "stress": {
+          "wall_seconds": 1.9684043329907581,
+          "small_seconds": 1.22339,
+          "bulk_seconds": 0.08177,
+          "ops": {
+            "Lookup": {
+              "sent": 770,
+              "mean_roundtrip_us": 100.32
+            },
+            "Forget": {
+              "sent": 513,
+              "mean_roundtrip_us": 0.0
+            },
+            "Getattr": {
+              "sent": 643,
+              "mean_roundtrip_us": 492.98
+            },
+            "Unlink": {
+              "sent": 129,
+              "mean_roundtrip_us": 2065.43
+            },
+            "Rename": {
+              "sent": 128,
+              "mean_roundtrip_us": 1236.17
+            },
+            "Open": {
+              "sent": 128,
+              "mean_roundtrip_us": 74.02
+            },
+            "Read": {
+              "sent": 768,
+              "mean_roundtrip_us": 54.18
+            },
+            "Write": {
+              "sent": 384,
+              "mean_roundtrip_us": 67.6
+            },
+            "Release": {
+              "sent": 257,
+              "mean_roundtrip_us": 1052.7
+            },
+            "Fsync": {
+              "sent": 1,
+              "mean_roundtrip_us": 2855.0
+            },
+            "Flush": {
+              "sent": 257,
+              "mean_roundtrip_us": 53.37
+            },
+            "Init": {
+              "sent": 1,
+              "mean_roundtrip_us": 1465.0
+            },
+            "Create": {
+              "sent": 129,
+              "mean_roundtrip_us": 1669.65
+            }
+          }
+        },
+        "concurrent": {
+          "wall_seconds": 5.778996458975598,
+          "small_seconds": 4.829102499999999,
+          "bulk_seconds": 0.2633075,
+          "ops": {
+            "Lookup": {
+              "sent": 5648,
+              "mean_roundtrip_us": 652.81
+            },
+            "Forget": {
+              "sent": 4620,
+              "mean_roundtrip_us": 0.0
+            },
+            "Getattr": {
+              "sent": 2573,
+              "mean_roundtrip_us": 1861.57
+            },
+            "Mkdir": {
+              "sent": 4,
+              "mean_roundtrip_us": 2082.5
+            },
+            "Unlink": {
+              "sent": 516,
+              "mean_roundtrip_us": 2878.33
+            },
+            "Rename": {
+              "sent": 512,
+              "mean_roundtrip_us": 1370.43
+            },
+            "Open": {
+              "sent": 512,
+              "mean_roundtrip_us": 483.6
+            },
+            "Read": {
+              "sent": 3072,
+              "mean_roundtrip_us": 261.82
+            },
+            "Write": {
+              "sent": 1536,
+              "mean_roundtrip_us": 299.27
+            },
+            "Release": {
+              "sent": 1028,
+              "mean_roundtrip_us": 2318.91
+            },
+            "Fsync": {
+              "sent": 4,
+              "mean_roundtrip_us": 2517.5
+            },
+            "Flush": {
+              "sent": 1028,
+              "mean_roundtrip_us": 1135.23
+            },
+            "Init": {
+              "sent": 1,
+              "mean_roundtrip_us": 1245.0
+            },
+            "Create": {
+              "sent": 516,
+              "mean_roundtrip_us": 2094.24
+            }
+          }
+        }
+      },
+      "median_after": {
+        "stress": {
+          "wall_seconds": 1.973348332918249,
+          "small_seconds": 1.22751,
+          "bulk_seconds": 0.06451,
+          "ops": {
+            "Lookup": {
+              "sent": 770,
+              "mean_roundtrip_us": 96.4
+            },
+            "Forget": {
+              "sent": 513,
+              "mean_roundtrip_us": 0.0
+            },
+            "Getattr": {
+              "sent": 643,
+              "mean_roundtrip_us": 500.57
+            },
+            "Unlink": {
+              "sent": 129,
+              "mean_roundtrip_us": 2069.5
+            },
+            "Rename": {
+              "sent": 128,
+              "mean_roundtrip_us": 1271.84
+            },
+            "Open": {
+              "sent": 128,
+              "mean_roundtrip_us": 70.27
+            },
+            "Read": {
+              "sent": 384,
+              "mean_roundtrip_us": 63.16
+            },
+            "Write": {
+              "sent": 384,
+              "mean_roundtrip_us": 65.59
+            },
+            "Release": {
+              "sent": 257,
+              "mean_roundtrip_us": 1070.25
+            },
+            "Fsync": {
+              "sent": 1,
+              "mean_roundtrip_us": 3050.0
+            },
+            "Flush": {
+              "sent": 257,
+              "mean_roundtrip_us": 52.8
+            },
+            "Init": {
+              "sent": 1,
+              "mean_roundtrip_us": 1380.0
+            },
+            "Create": {
+              "sent": 129,
+              "mean_roundtrip_us": 1723.68
+            }
+          }
+        },
+        "concurrent": {
+          "wall_seconds": 5.5944132501026616,
+          "small_seconds": 4.7055625,
+          "bulk_seconds": 0.21285500000000002,
+          "ops": {
+            "Lookup": {
+              "sent": 5648,
+              "mean_roundtrip_us": 697.66
+            },
+            "Forget": {
+              "sent": 4620,
+              "mean_roundtrip_us": 0.0
+            },
+            "Getattr": {
+              "sent": 2573,
+              "mean_roundtrip_us": 1844.06
+            },
+            "Mkdir": {
+              "sent": 4,
+              "mean_roundtrip_us": 1973.75
+            },
+            "Unlink": {
+              "sent": 516,
+              "mean_roundtrip_us": 2824.18
+            },
+            "Rename": {
+              "sent": 512,
+              "mean_roundtrip_us": 1332.63
+            },
+            "Open": {
+              "sent": 512,
+              "mean_roundtrip_us": 472.61
+            },
+            "Read": {
+              "sent": 1536,
+              "mean_roundtrip_us": 216.21
+            },
+            "Write": {
+              "sent": 1536,
+              "mean_roundtrip_us": 295.03
+            },
+            "Release": {
+              "sent": 1028,
+              "mean_roundtrip_us": 2427.5
+            },
+            "Fsync": {
+              "sent": 4,
+              "mean_roundtrip_us": 2568.75
+            },
+            "Flush": {
+              "sent": 1028,
+              "mean_roundtrip_us": 985.94
+            },
+            "Init": {
+              "sent": 1,
+              "mean_roundtrip_us": 1215.0
+            },
+            "Create": {
+              "sent": 516,
+              "mean_roundtrip_us": 2055.65
+            }
+          }
+        }
+      },
+      "median_direct_before": {
+        "stress": {
+          "wall_seconds": 1.272728041978553,
+          "small_seconds": 0.816815,
+          "bulk_seconds": 0.027735
+        }
+      },
+      "median_direct_after": {
+        "stress": {
+          "wall_seconds": 1.4122819170588627,
+          "small_seconds": 0.90216,
+          "bulk_seconds": 0.02888
+        }
+      }
+    }
+  },
+  "android_probe": {
+    "scope": "Copied ReDroid ARM64 Android 13, post-fs-data, actual init and flattened APEX activation. Root and vendor/system read-only; boot tmpfs; independent /data incl. media and app-private diagnostic markers. Runtime-controlled orderly stop after guest sync. No full framework boot_completed or rebuilt MediaProvider/vold claim.",
+    "workloads": "128 small files, 1 MiB bulk write/read, 640 stat + 5 directory scans, 4 MiB large I/O write/read. Same Bionic client. TTL 0/1 are both Phase C, not a Phase B Android baseline.",
+    "native": [
+      {
+        "boot": 1,
+        "passed": true,
+        "expected_marker": "PHASE_C_FIRST_BOOT_OK",
+        "modes": [
+          {
+            "mode": "bind",
+            "small_files": 128,
+            "small_seconds": 0.047303,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.075799,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.001539,
+            "large_bytes": 4194304,
+            "large_seconds": 0.08636
+          },
+          {
+            "mode": "fuse_ttl_0",
+            "small_files": 128,
+            "small_seconds": 0.126491,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.040197,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.031585,
+            "large_bytes": 4194304,
+            "large_seconds": 0.04016,
+            "profile": {
+              "max_pending": 3,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 1686,
+                  "replies": 1686,
+                  "errors": 392,
+                  "mean_roundtrip_us": 20.52
+                },
+                "Forget": {
+                  "sent": 1294,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 1565,
+                  "replies": 1565,
+                  "errors": 0,
+                  "mean_roundtrip_us": 34.15
+                },
+                "Setattr": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1857.96
+                },
+                "Unlink": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 106.09
+                },
+                "Rename": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 82.71
+                },
+                "Open": {
+                  "sent": 134,
+                  "replies": 134,
+                  "errors": 0,
+                  "mean_roundtrip_us": 12.57
+                },
+                "Read": {
+                  "sent": 398,
+                  "replies": 398,
+                  "errors": 0,
+                  "mean_roundtrip_us": 15.77
+                },
+                "Write": {
+                  "sent": 521,
+                  "replies": 521,
+                  "errors": 0,
+                  "mean_roundtrip_us": 103.93
+                },
+                "Release": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 103.08
+                },
+                "Fsync": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 6435.46
+                },
+                "Flush": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 9.56
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1298.0
+                },
+                "Opendir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 46.24
+                },
+                "Readdir": {
+                  "sent": 10,
+                  "replies": 10,
+                  "errors": 0,
+                  "mean_roundtrip_us": 85.7
+                },
+                "Releasedir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 104.55
+                },
+                "Create": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 89.39
+                }
+              }
+            }
+          },
+          {
+            "mode": "fuse_ttl_1",
+            "small_files": 128,
+            "small_seconds": 0.098488,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.084322,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.00699,
+            "large_bytes": 4194304,
+            "large_seconds": 0.037413,
+            "profile": {
+              "max_pending": 3,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 787,
+                  "replies": 787,
+                  "errors": 392,
+                  "mean_roundtrip_us": 21.1
+                },
+                "Forget": {
+                  "sent": 395,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 659,
+                  "replies": 659,
+                  "errors": 0,
+                  "mean_roundtrip_us": 53.04
+                },
+                "Setattr": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1350.25
+                },
+                "Unlink": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 99.81
+                },
+                "Rename": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 87.05
+                },
+                "Open": {
+                  "sent": 134,
+                  "replies": 134,
+                  "errors": 0,
+                  "mean_roundtrip_us": 10.9
+                },
+                "Read": {
+                  "sent": 398,
+                  "replies": 398,
+                  "errors": 0,
+                  "mean_roundtrip_us": 14.13
+                },
+                "Write": {
+                  "sent": 521,
+                  "replies": 521,
+                  "errors": 0,
+                  "mean_roundtrip_us": 184.07
+                },
+                "Release": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 84.45
+                },
+                "Fsync": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 5684.43
+                },
+                "Flush": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 8.62
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 197.71
+                },
+                "Opendir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 48.06
+                },
+                "Readdir": {
+                  "sent": 10,
+                  "replies": 10,
+                  "errors": 0,
+                  "mean_roundtrip_us": 34.31
+                },
+                "Releasedir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 267.99
+                },
+                "Create": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 101.12
+                }
+              }
+            }
+          }
+        ]
+      },
+      {
+        "boot": 2,
+        "passed": true,
+        "expected_marker": "PHASE_C_REOPEN_OK",
+        "modes": [
+          {
+            "mode": "bind",
+            "small_files": 128,
+            "small_seconds": 0.053641,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.047988,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.00155,
+            "large_bytes": 4194304,
+            "large_seconds": 0.020603
+          },
+          {
+            "mode": "fuse_ttl_0",
+            "small_files": 128,
+            "small_seconds": 0.129147,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.020596,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.01978,
+            "large_bytes": 4194304,
+            "large_seconds": 0.035971,
+            "profile": {
+              "max_pending": 3,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 1686,
+                  "replies": 1686,
+                  "errors": 392,
+                  "mean_roundtrip_us": 19.81
+                },
+                "Forget": {
+                  "sent": 1294,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 1565,
+                  "replies": 1565,
+                  "errors": 0,
+                  "mean_roundtrip_us": 26.46
+                },
+                "Setattr": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1408.35
+                },
+                "Unlink": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 105.66
+                },
+                "Rename": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 102.09
+                },
+                "Open": {
+                  "sent": 134,
+                  "replies": 134,
+                  "errors": 0,
+                  "mean_roundtrip_us": 14.88
+                },
+                "Read": {
+                  "sent": 398,
+                  "replies": 398,
+                  "errors": 0,
+                  "mean_roundtrip_us": 12.39
+                },
+                "Write": {
+                  "sent": 521,
+                  "replies": 521,
+                  "errors": 0,
+                  "mean_roundtrip_us": 67.76
+                },
+                "Release": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 85.11
+                },
+                "Fsync": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 5792.19
+                },
+                "Flush": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 9.52
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 591.04
+                },
+                "Opendir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 33.95
+                },
+                "Readdir": {
+                  "sent": 10,
+                  "replies": 10,
+                  "errors": 0,
+                  "mean_roundtrip_us": 31.64
+                },
+                "Releasedir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 80.43
+                },
+                "Create": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 92.24
+                }
+              }
+            }
+          },
+          {
+            "mode": "fuse_ttl_1",
+            "small_files": 128,
+            "small_seconds": 0.075727,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.019408,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.00557,
+            "large_bytes": 4194304,
+            "large_seconds": 0.0929,
+            "profile": {
+              "max_pending": 3,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 787,
+                  "replies": 787,
+                  "errors": 392,
+                  "mean_roundtrip_us": 17.19
+                },
+                "Forget": {
+                  "sent": 395,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 659,
+                  "replies": 659,
+                  "errors": 0,
+                  "mean_roundtrip_us": 46.46
+                },
+                "Setattr": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1484.32
+                },
+                "Unlink": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 88.5
+                },
+                "Rename": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 76.0
+                },
+                "Open": {
+                  "sent": 134,
+                  "replies": 134,
+                  "errors": 0,
+                  "mean_roundtrip_us": 7.75
+                },
+                "Read": {
+                  "sent": 398,
+                  "replies": 398,
+                  "errors": 0,
+                  "mean_roundtrip_us": 8.09
+                },
+                "Write": {
+                  "sent": 521,
+                  "replies": 521,
+                  "errors": 0,
+                  "mean_roundtrip_us": 176.42
+                },
+                "Release": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 78.58
+                },
+                "Fsync": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 5902.17
+                },
+                "Flush": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 7.42
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 226.5
+                },
+                "Opendir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 45.2
+                },
+                "Readdir": {
+                  "sent": 10,
+                  "replies": 10,
+                  "errors": 0,
+                  "mean_roundtrip_us": 32.73
+                },
+                "Releasedir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 257.74
+                },
+                "Create": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 81.76
+                }
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "browser": [
+      {
+        "boot": 1,
+        "passed": true,
+        "expected_marker": "PHASE_C_FIRST_BOOT_OK",
+        "modes": [
+          {
+            "mode": "bind",
+            "small_files": 128,
+            "small_seconds": 1.23913,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.0104,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.007865,
+            "large_bytes": 4194304,
+            "large_seconds": 0.024355
+          },
+          {
+            "mode": "fuse_ttl_0",
+            "small_files": 128,
+            "small_seconds": 1.37732,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.036485,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.115875,
+            "large_bytes": 4194304,
+            "large_seconds": 0.024365,
+            "profile": {
+              "max_pending": 3,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 1686,
+                  "replies": 1686,
+                  "errors": 392,
+                  "mean_roundtrip_us": 82.18
+                },
+                "Forget": {
+                  "sent": 1294,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 1565,
+                  "replies": 1565,
+                  "errors": 0,
+                  "mean_roundtrip_us": 403.64
+                },
+                "Setattr": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1016.67
+                },
+                "Unlink": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2158.03
+                },
+                "Rename": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1606.2
+                },
+                "Open": {
+                  "sent": 134,
+                  "replies": 134,
+                  "errors": 0,
+                  "mean_roundtrip_us": 33.77
+                },
+                "Read": {
+                  "sent": 398,
+                  "replies": 398,
+                  "errors": 0,
+                  "mean_roundtrip_us": 49.31
+                },
+                "Write": {
+                  "sent": 521,
+                  "replies": 521,
+                  "errors": 0,
+                  "mean_roundtrip_us": 61.23
+                },
+                "Release": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1470.67
+                },
+                "Fsync": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 3276.67
+                },
+                "Flush": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 25.49
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 5805.0
+                },
+                "Opendir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 96.0
+                },
+                "Readdir": {
+                  "sent": 10,
+                  "replies": 10,
+                  "errors": 0,
+                  "mean_roundtrip_us": 140.5
+                },
+                "Releasedir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 161.0
+                },
+                "Create": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1909.77
+                }
+              }
+            }
+          },
+          {
+            "mode": "fuse_ttl_1",
+            "small_files": 128,
+            "small_seconds": 1.16697,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.033595,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.02524,
+            "large_bytes": 4194304,
+            "large_seconds": 0.019125,
+            "profile": {
+              "max_pending": 3,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 787,
+                  "replies": 787,
+                  "errors": 392,
+                  "mean_roundtrip_us": 71.59
+                },
+                "Forget": {
+                  "sent": 395,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 659,
+                  "replies": 659,
+                  "errors": 0,
+                  "mean_roundtrip_us": 827.17
+                },
+                "Setattr": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 925.0
+                },
+                "Unlink": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1939.1
+                },
+                "Rename": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1453.22
+                },
+                "Open": {
+                  "sent": 134,
+                  "replies": 134,
+                  "errors": 0,
+                  "mean_roundtrip_us": 31.01
+                },
+                "Read": {
+                  "sent": 398,
+                  "replies": 398,
+                  "errors": 0,
+                  "mean_roundtrip_us": 27.88
+                },
+                "Write": {
+                  "sent": 521,
+                  "replies": 521,
+                  "errors": 0,
+                  "mean_roundtrip_us": 53.89
+                },
+                "Release": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1345.64
+                },
+                "Fsync": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 3175.0
+                },
+                "Flush": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 22.59
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 145.0
+                },
+                "Opendir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 107.0
+                },
+                "Readdir": {
+                  "sent": 10,
+                  "replies": 10,
+                  "errors": 0,
+                  "mean_roundtrip_us": 117.0
+                },
+                "Releasedir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1093.0
+                },
+                "Create": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1772.12
+                }
+              }
+            }
+          }
+        ],
+        "wall_seconds": 19.88357179192826
+      },
+      {
+        "boot": 2,
+        "passed": true,
+        "expected_marker": "PHASE_C_REOPEN_OK",
+        "modes": [
+          {
+            "mode": "bind",
+            "small_files": 128,
+            "small_seconds": 1.737755,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.01034,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.00872,
+            "large_bytes": 4194304,
+            "large_seconds": 0.01434
+          },
+          {
+            "mode": "fuse_ttl_0",
+            "small_files": 128,
+            "small_seconds": 1.546635,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.03166,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.1123,
+            "large_bytes": 4194304,
+            "large_seconds": 0.028,
+            "profile": {
+              "max_pending": 3,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 1686,
+                  "replies": 1686,
+                  "errors": 392,
+                  "mean_roundtrip_us": 76.11
+                },
+                "Forget": {
+                  "sent": 1294,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 1565,
+                  "replies": 1565,
+                  "errors": 0,
+                  "mean_roundtrip_us": 427.03
+                },
+                "Setattr": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 930.0
+                },
+                "Unlink": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2119.85
+                },
+                "Rename": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1799.03
+                },
+                "Open": {
+                  "sent": 134,
+                  "replies": 134,
+                  "errors": 0,
+                  "mean_roundtrip_us": 29.63
+                },
+                "Read": {
+                  "sent": 398,
+                  "replies": 398,
+                  "errors": 0,
+                  "mean_roundtrip_us": 43.03
+                },
+                "Write": {
+                  "sent": 521,
+                  "replies": 521,
+                  "errors": 0,
+                  "mean_roundtrip_us": 60.77
+                },
+                "Release": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1561.82
+                },
+                "Fsync": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2918.33
+                },
+                "Flush": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 22.25
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 4805.0
+                },
+                "Opendir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 124.0
+                },
+                "Readdir": {
+                  "sent": 10,
+                  "replies": 10,
+                  "errors": 0,
+                  "mean_roundtrip_us": 135.5
+                },
+                "Releasedir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 153.0
+                },
+                "Create": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1925.55
+                }
+              }
+            }
+          },
+          {
+            "mode": "fuse_ttl_1",
+            "small_files": 128,
+            "small_seconds": 0.9538,
+            "bulk_bytes": 1048576,
+            "bulk_seconds": 0.029635,
+            "metadata_stat_ops": 640,
+            "metadata_readdir_ops": 5,
+            "metadata_seconds": 0.02449,
+            "large_bytes": 4194304,
+            "large_seconds": 0.017065,
+            "profile": {
+              "max_pending": 3,
+              "max_queued": 2,
+              "ops": {
+                "Lookup": {
+                  "sent": 787,
+                  "replies": 787,
+                  "errors": 392,
+                  "mean_roundtrip_us": 60.61
+                },
+                "Forget": {
+                  "sent": 395,
+                  "replies": 0,
+                  "errors": 0,
+                  "mean_roundtrip_us": 0.0
+                },
+                "Getattr": {
+                  "sent": 659,
+                  "replies": 659,
+                  "errors": 0,
+                  "mean_roundtrip_us": 678.69
+                },
+                "Setattr": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 911.67
+                },
+                "Unlink": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1603.23
+                },
+                "Rename": {
+                  "sent": 129,
+                  "replies": 129,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1125.47
+                },
+                "Open": {
+                  "sent": 134,
+                  "replies": 134,
+                  "errors": 0,
+                  "mean_roundtrip_us": 23.77
+                },
+                "Read": {
+                  "sent": 398,
+                  "replies": 398,
+                  "errors": 0,
+                  "mean_roundtrip_us": 23.86
+                },
+                "Write": {
+                  "sent": 521,
+                  "replies": 521,
+                  "errors": 0,
+                  "mean_roundtrip_us": 43.08
+                },
+                "Release": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1113.27
+                },
+                "Fsync": {
+                  "sent": 3,
+                  "replies": 3,
+                  "errors": 0,
+                  "mean_roundtrip_us": 2780.0
+                },
+                "Flush": {
+                  "sent": 396,
+                  "replies": 396,
+                  "errors": 0,
+                  "mean_roundtrip_us": 18.64
+                },
+                "Init": {
+                  "sent": 1,
+                  "replies": 1,
+                  "errors": 0,
+                  "mean_roundtrip_us": 135.0
+                },
+                "Opendir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 110.0
+                },
+                "Readdir": {
+                  "sent": 10,
+                  "replies": 10,
+                  "errors": 0,
+                  "mean_roundtrip_us": 116.5
+                },
+                "Releasedir": {
+                  "sent": 5,
+                  "replies": 5,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1095.0
+                },
+                "Create": {
+                  "sent": 262,
+                  "replies": 262,
+                  "errors": 0,
+                  "mean_roundtrip_us": 1518.84
+                }
+              }
+            }
+          }
+        ],
+        "wall_seconds": 18.55921670794487
+      }
+    ]
+  },
+  "silkfs_matrix": {
+    "verified": [
+      {
+        "threshold": 0,
+        "mode": "HostMapped",
+        "smallCount": 1024,
+        "smallSeconds": 5.864843,
+        "smallFilesPerSecond": 174.5997292681151,
+        "smallLiveFiles": 1024,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.0716038,
+        "bulkMiBPerSecond": 446.9036559512205,
+        "totalLiveFiles": 1025
+      },
+      {
+        "threshold": 4096,
+        "mode": "HostMapped",
+        "smallCount": 1024,
+        "smallSeconds": 0.2209857,
+        "smallFilesPerSecond": 4633.78399597802,
+        "smallLiveFiles": 0,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.1966636,
+        "bulkMiBPerSecond": 162.7144016482969,
+        "totalLiveFiles": 1
+      },
+      {
+        "threshold": 4096,
+        "mode": "Software",
+        "smallCount": 1024,
+        "smallSeconds": 0.2185597,
+        "smallFilesPerSecond": 4685.218729710921,
+        "smallLiveFiles": 0,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.0358654,
+        "bulkMiBPerSecond": 892.2248183486034,
+        "totalLiveFiles": 1
+      },
+      {
+        "threshold": 0,
+        "mode": "Software",
+        "smallCount": 1024,
+        "smallSeconds": 5.4945506,
+        "smallFilesPerSecond": 186.3664700803738,
+        "smallLiveFiles": 1024,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.0202557,
+        "bulkMiBPerSecond": 1579.8022285085185,
+        "totalLiveFiles": 1025
+      }
+    ],
+    "sequential_repeat": [
+      {
+        "threshold": 0,
+        "mode": "HostMapped",
+        "smallCount": 1024,
+        "smallSeconds": 5.39512,
+        "smallFilesPerSecond": 189.80115363513693,
+        "smallLiveFiles": 1024,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.0793165,
+        "bulkMiBPerSecond": 403.44694987802035,
+        "totalLiveFiles": 1025
+      },
+      {
+        "threshold": 4096,
+        "mode": "HostMapped",
+        "smallCount": 1024,
+        "smallSeconds": 0.1988114,
+        "smallFilesPerSecond": 5150.610075679765,
+        "smallLiveFiles": 0,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.1214204,
+        "bulkMiBPerSecond": 263.54714693741744,
+        "totalLiveFiles": 1
+      },
+      {
+        "threshold": 4096,
+        "mode": "Software",
+        "smallCount": 1024,
+        "smallSeconds": 0.197648,
+        "smallFilesPerSecond": 5180.927709868049,
+        "smallLiveFiles": 0,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.0749193,
+        "bulkMiBPerSecond": 427.1262545165265,
+        "totalLiveFiles": 1
+      },
+      {
+        "threshold": 0,
+        "mode": "Software",
+        "smallCount": 1024,
+        "smallSeconds": 5.7771592,
+        "smallFilesPerSecond": 177.24974586125305,
+        "smallLiveFiles": 1024,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.017797,
+        "bulkMiBPerSecond": 1798.055852109906,
+        "totalLiveFiles": 1025
+      }
+    ]
+  }
+}
