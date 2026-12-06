@@ -373,3 +373,12 @@ The diagnostics try the exact app process from ps or ActivityManager
 and retain raw guest thread listings; if no PID is established, they
 explicitly log that limitation. Do not use duplicated/procfs aggregate
 CPU fields as per-thread CPU measurements.
+
+For Unciv Native only, the opt-in `--qa-unciv-language --window-finder ...`
+checkpoint requests review of the current game language-selection capture.
+Only a recognizable English/UK flag on the actual current selector can be
+approved, using `qa-language-request.json` plus `"tap": [x,y]` in
+`qa-language-approval.json`. The runner rechecks exact PNG hash, guest
+540×320 geometry, current focus/resumed game, then issues one touch and
+captures the before/after files. No unlabeled subsequent control is
+automatically pressed. This is not a fixed gameplay scenario.

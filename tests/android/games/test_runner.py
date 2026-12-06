@@ -183,6 +183,15 @@ class ModalParser(unittest.TestCase):
             write_native_tap(command,(10,10))
             self.assertEqual(command.read_bytes(),b"10 10\n")
 
+    def test_language_input_is_opt_in(self):
+        game=next(g for g in CATALOG["games"] if g["id"]=="unciv")
+        self.assertNotIn("QA_LANGUAGE_WAIT",guest_script(game,"native-zink"))
+        script=guest_script(game,"native-zink",qa_unciv_language=True)
+        self.assertIn("QA_LANGUAGE_WAIT",script)
+        self.assertIn("QA_LANGUAGE_TAP_RC",script)
+        self.assertIn("topResumedActivity",script)
+        self.assertIn("mCurrentFocus",script)
+
     def test_exact_system_button_only(self):
         node='<node package="android" resource-id="android:id/ok" class="android.widget.Button" enabled="true" clickable="true" bounds="[100,100][200,150]"/>'
         self.assertEqual(immersive_ok_target(f"<hierarchy>{node}</hierarchy>",540,320),(150,125))

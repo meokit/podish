@@ -85,3 +85,39 @@ GUEST_NATIVE_MODAL = """if [ "$modal_requested" = false ] &&
     done
     $received || emit QA_MODAL_NOT_APPROVED
 fi"""
+
+# Separate opt-in game input: only a reviewed current Unciv language menu.
+# No guessed coordinates or confirmation of an unlabeled subsequent button.
+GUEST_UNCIV_LANGUAGE = """if [ "$focused_observations" -ge 2 ] &&
+    [ "$(wm size)" = 'Physical size: 540x320' ] &&
+    timeout 8 dumpsys window | grep -F mCurrentFocus | grep -F "$PACKAGE/"; then
+    emit QA_LANGUAGE_WAIT
+    received=false
+    for tick in $(seq 1 60); do
+        if [ -f /podish-desktop/qa-language-command.txt ]; then
+            received=true
+            read -r x y extra < /podish-desktop/qa-language-command.txt
+            case "$x" in ''|*[!0-9]*) emit QA_LANGUAGE_REJECTED; break ;; esac
+            case "$y" in ''|*[!0-9]*) emit QA_LANGUAGE_REJECTED; break ;; esac
+            if [ -z "$extra" ] && [ "$x" -lt 540 ] && [ "$y" -lt 320 ] &&
+                [ "$(wm size)" = 'Physical size: 540x320' ] &&
+                timeout 8 dumpsys window | grep -F mCurrentFocus | grep -F "$PACKAGE/" &&
+                timeout 8 dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | grep -F "$PACKAGE/"; then
+                emit QA_LANGUAGE_TAP_BEGIN
+                timeout 8 input tap "$x" "$y"
+                rc=$?
+                emit QA_LANGUAGE_TAP_RC=$rc
+                if [ "$rc" = 0 ]; then
+                    sleep 4
+                    emit QA_LANGUAGE_AFTER
+                    sleep 5
+                fi
+            else
+                emit QA_LANGUAGE_REJECTED
+            fi
+            break
+        fi
+        sleep 1
+    done
+    $received || emit QA_LANGUAGE_NOT_APPROVED
+fi"""

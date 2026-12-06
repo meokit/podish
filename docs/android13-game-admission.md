@@ -856,3 +856,11 @@ arrays, mipmap regeneration after a subimage upload and separate LOD
 bias. Actual Zink and ANGLE returned blue (0,0,255) for the sprite and
 glyph coverage (0,128,255), GL_NO_ERROR (`glyph-mixed-{zink,angle}.log`).
 The small test does not establish the game's more complex font sequence.
+
+The optional reviewed Native Unciv language checkpoint was attempted in a
+separate fresh trial `unciv-zink-language-review/`. Its ordinary boot and
+install succeeded, but bounded am start -W returned 124 before the
+confirmed focused game. The real final window is black. There was no
+language request, approval, or tap. This is a safe negative input guard
+result, not proof of input delivery. The earlier partial game screen
+remains a separate actual observation and is not yet reproducible.
