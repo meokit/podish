@@ -10,7 +10,7 @@ namespace Podish.Core;
 
 /// <summary>
 /// Exports an already-stopped data filesystem, independent of its root image
-/// or runtime mount namespace. The caller must hold the exclusive volume lease.
+/// or runtime mount namespace. WriteTar callers must hold the exclusive volume lease.
 /// </summary>
 public static class DataVolumeArchive
 {
@@ -38,7 +38,16 @@ public static class DataVolumeArchive
         var tempOutput = output + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            using (var outputStream = new FileStream(tempOutput, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None
+            };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+            using (var outputStream = new FileStream(tempOutput, options))
             {
                 if (gzip)
                 {

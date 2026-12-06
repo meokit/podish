@@ -372,7 +372,8 @@ public sealed class ContainerRuntimeService
                 else if (fsBackend == ContainerFileSystemBackend.Layerfs)
                 {
                     if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
-                            out immutableLayerProvider, out var layerError))
+                            out immutableLayerProvider, out var layerError, repairIndexes: false,
+                            memoryContext: runtime.MemoryContext))
                         throw new ContainerConfigurationException(layerError);
 
                     rootSb = layerLowerSb!;
@@ -402,6 +403,11 @@ public sealed class ContainerRuntimeService
                     FsType = fsType,
                     Options = fsType == "layerfs" ? "ro,relatime" : "rw,relatime"
                 });
+                if (fsType == "layerfs")
+                {
+                    _ = ContainerStorageMounts.ResolveMountTarget(runtime, "/dev");
+                    _ = ContainerStorageMounts.ResolveMountTarget(runtime, "/proc");
+                }
                 runtime.Syscalls.MountStandardDev(ttyDiag, ensureMountPoint: fsType != "layerfs");
                 runtime.Syscalls.MountStandardProc(ensureMountPoint: fsType != "layerfs");
                 runtime.Syscalls.MountStandardShm();
@@ -412,39 +418,52 @@ public sealed class ContainerRuntimeService
             // after the root but before explicit host shares or guest execution.
             // Runtime supplied SuperBlocks permit a browser storage adapter without
             // exposing host paths to the browser.
-            var managedMounts = new List<ContainerFileSystemMount>(request.FileSystemMounts);
-            managedMounts.AddRange(request.TmpfsMounts.Select(ContainerStorageMounts.Tmpfs));
-            NativeDataVolume? nativeVolume = null;
-            if (request.DataVolumeFormat is not ("silkfs" or "persistentfs"))
-                throw new ContainerConfigurationException("Data volume format must be silkfs or persistentfs.");
-            if (request.DataQuotaBytes is <= 0 ||
-                (request.DataQuotaBytes.HasValue && (request.DataVolume == null || request.DataVolumeFormat != "persistentfs")))
-                throw new ContainerConfigurationException("A positive data quota requires a persistentfs data volume.");
-            if (request.DataVolume != null)
+            try
             {
-                nativeVolume = NativeDataVolume.Parse(request.DataVolume, request.ContainerDir);
-                managedMounts.Add(request.DataVolumeFormat == "persistentfs"
-                    ? ContainerStorageMounts.PersistentFs(nativeVolume.Value, request.DataQuotaBytes.GetValueOrDefault())
-                    : ContainerStorageMounts.SilkFs(nativeVolume.Value));
-            }
+                var managedMounts = new List<ContainerFileSystemMount>(request.FileSystemMounts);
+                managedMounts.AddRange(request.TmpfsMounts.Select(ContainerStorageMounts.Tmpfs));
+                NativeDataVolume? nativeVolume = null;
+                if (request.DataVolumeFormat is not ("silkfs" or "persistentfs"))
+                    throw new ContainerConfigurationException("Data volume format must be silkfs or persistentfs.");
+                if (request.DataQuotaBytes is <= 0 ||
+                    (request.DataQuotaBytes.HasValue && (request.DataVolume == null || request.DataVolumeFormat != "persistentfs")))
+                    throw new ContainerConfigurationException("A positive data quota requires a persistentfs data volume.");
+                if (request.DataVolume != null)
+                {
+                    nativeVolume = NativeDataVolume.Parse(request.DataVolume, request.ContainerDir);
+                    managedMounts.Add(request.DataVolumeFormat == "persistentfs"
+                        ? ContainerStorageMounts.PersistentFs(nativeVolume.Value, request.DataQuotaBytes.GetValueOrDefault())
+                        : ContainerStorageMounts.SilkFs(nativeVolume.Value));
+                }
 
-            ContainerStorageMounts.ValidateTargets(managedMounts.Select(mount => mount.GuestPath));
-            if (request.MountRunTmpfs && managedMounts.Any(mount => mount.GuestPath == "/run"))
-                throw new ContainerConfigurationException("Duplicate /run tmpfs mount.");
-            foreach (var hostVolume in request.Volumes)
+                ContainerStorageMounts.ValidateTargets(managedMounts.Select(mount => mount.GuestPath));
+                foreach (var mount in managedMounts)
+                    _ = ContainerStorageMounts.ResolveMountTarget(runtime, mount.GuestPath);
+                if (request.MountRunTmpfs && managedMounts.Any(mount =>
+                        ContainerStorageMounts.TargetsOverlap(mount.GuestPath, "/run")))
+                    throw new ContainerConfigurationException("Duplicate /run tmpfs mount.");
+                if (managedMounts.Count != 0)
+                    foreach (var hostVolume in request.Volumes)
+                    {
+                        var parts = hostVolume.Split(':');
+                        if (parts.Length < 2) continue;
+                        var hostMountTarget = ContainerStorageMounts.ValidateGuestPath(parts[1]);
+                        if (managedMounts.Any(mount =>
+                                ContainerStorageMounts.TargetsOverlap(mount.GuestPath, hostMountTarget)))
+                            throw new ContainerConfigurationException("A host share must be separate from managed mounts.");
+                    }
+
+                if (nativeVolume is { } volume)
+                    dataVolumeLease = ContainerStorageMounts.AcquireVolumeLease(volume.StorePath,
+                        format: request.DataVolumeFormat);
+
+                foreach (var mount in managedMounts)
+                    ContainerStorageMounts.Mount(runtime, mount);
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or PlatformNotSupportedException)
             {
-                var parts = hostVolume.Split(':');
-                if (parts.Length >= 2 && managedMounts.Any(mount =>
-                        mount.GuestPath == parts[1] || mount.GuestPath.StartsWith(parts[1] + "/", StringComparison.Ordinal)))
-                    throw new ContainerConfigurationException("A host share must not shadow a managed mount.");
+                throw new ContainerConfigurationException(ex.Message);
             }
-
-            if (nativeVolume is { } volume)
-                dataVolumeLease = ContainerStorageMounts.AcquireVolumeLease(volume.StorePath,
-                    format: request.DataVolumeFormat);
-
-            foreach (var mount in managedMounts)
-                ContainerStorageMounts.Mount(runtime, mount);
 
             if (request.EnableAndroidBinder)
             {
@@ -993,7 +1012,7 @@ public sealed class ContainerRuntimeService
 
     private bool TryCreateLayerLower(DeviceNumberManager devNumbers, string ociStoreDir, out SuperBlock? lowerSb,
         out IDisposable? provider,
-        out string error)
+        out string error, bool repairIndexes = true, MemoryRuntimeContext? memoryContext = null)
     {
         lowerSb = null;
         provider = null;
@@ -1052,7 +1071,7 @@ public sealed class ContainerRuntimeService
                 return false;
             }
 
-            if (!File.Exists(indexPath))
+            if (!File.Exists(indexPath) && repairIndexes)
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(indexPath) ?? ociStoreDir);
@@ -1109,7 +1128,7 @@ public sealed class ContainerRuntimeService
             normalizedLayers.Add(layer with { BlobPath = storedBlobPath, IndexPath = storedIndexPath });
         }
 
-        if (metadataChanged)
+        if (metadataChanged && repairIndexes)
             try
             {
                 var repaired = storedImage with
@@ -1133,7 +1152,10 @@ public sealed class ContainerRuntimeService
         }
 
         provider = new TarBlobLayerContentProvider(digestToBlobPath);
-        lowerSb = layerType.CreateFileSystem(devNumbers).ReadSuper(layerType, 0, "layer-lower",
+        var layerFileSystem = memoryContext != null
+            ? layerType.CreateFileSystem(devNumbers, memoryContext)
+            : layerType.CreateFileSystem(devNumbers);
+        lowerSb = layerFileSystem.ReadSuper(layerType, 0, "layer-lower",
             new LayerMountOptions { Index = merged, ContentProvider = (ILayerContentProvider)provider });
         return true;
     }

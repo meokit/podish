@@ -56,10 +56,7 @@ internal static class ContainerStorageMounts
     {
         var target = ValidateGuestPath(spec.GuestPath);
         var sm = runtime.Syscalls;
-        var location = sm.PathWalkWithFlags(target, LookupFlags.NoSymlinks | LookupFlags.NoFollow);
-        if (!location.IsValid || location.Dentry?.Inode?.Type != InodeType.Directory ||
-            location.Mount == null || ReferenceEquals(location.Mount.Root, location.Dentry))
-            throw new InvalidOperationException($"Mountpoint {target} must be an existing, unmounted directory.");
+        var location = ResolveMountTarget(runtime, target);
 
         var superBlock = spec.CreateSuperBlock(runtime);
         var mount = sm.CreateDetachedMount(superBlock, spec.Source, superBlock.Type.Name,
@@ -76,6 +73,18 @@ internal static class ContainerStorageMounts
             mount.Put();
         }
     }
+
+    internal static PathLocation ResolveMountTarget(KernelRuntime runtime, string target)
+    {
+        var location = runtime.Syscalls.PathWalkWithFlags(target, LookupFlags.NoSymlinks | LookupFlags.NoFollow);
+        if (!location.IsValid || location.Dentry?.Inode?.Type != InodeType.Directory ||
+            location.Mount == null || ReferenceEquals(location.Mount.Root, location.Dentry))
+            throw new ContainerConfigurationException($"Mountpoint {target} must be an existing, unmounted directory.");
+        return location;
+    }
+
+    internal static bool TargetsOverlap(string a, string b) =>
+        a == b || a.StartsWith(b + "/", StringComparison.Ordinal) || b.StartsWith(a + "/", StringComparison.Ordinal);
 
     internal static ContainerFileSystemMount Tmpfs(string path) => new(path, "tmpfs", runtime =>
     {
@@ -107,8 +116,7 @@ internal static class ContainerStorageMounts
         var seen = new List<string>();
         foreach (var target in targets.Select(ValidateGuestPath))
         {
-            if (seen.Any(other => target == other || target.StartsWith(other + "/", StringComparison.Ordinal) ||
-                                 other.StartsWith(target + "/", StringComparison.Ordinal)))
+            if (seen.Any(other => TargetsOverlap(target, other)))
                 throw new ArgumentException($"Duplicate or overlapping managed mount: {target}.");
             seen.Add(target);
         }
