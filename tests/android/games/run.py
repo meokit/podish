@@ -91,7 +91,7 @@ def local_export(game, backend, manifest_path, apk):
             "local_export_variant": variant}
 
 
-def guest_script(game, backend, dismiss_modal=False):
+def guest_script(game, backend, dismiss_modal=False, observe_seconds=0):
     script = (HERE/"guest-admission.sh").read_text()
     for key in ("package", "activity"):
         if not re.fullmatch(r"[a-zA-Z0-9_.]+", game[key]):
@@ -128,8 +128,31 @@ def guest_script(game, backend, dismiss_modal=False):
     exit 1
 fi"""
     game_logs = "timeout 15 logcat -d -v brief -s godot:V Godot:V" if game.get("local_export") else ":"
+    if not 0 <= observe_seconds <= 90:
+        raise ValueError("Post-admission observation must be 0..90 seconds")
+    observe = ":"
+    if observe_seconds:
+        observe = f"""if [ "$focused_observations" -ge 2 ]; then
+    thread_snapshot() {{
+        emit "THREAD_SNAPSHOT_$1"
+        for pid in $(pidof "$PACKAGE"); do
+            case "$pid" in *[!0-9]*|"") continue ;; esac
+            for thread in /proc/"$pid"/task/*; do
+                [ -r "$thread/stat" ] || continue
+                printf 'THREAD %s ' "${{thread##*/}}"
+                cat "$thread/stat"
+            done
+        done
+    }}
+    thread_snapshot BEFORE
+    emit OBSERVE_BEGIN
+    sleep {observe_seconds}
+    emit OBSERVE_END
+    thread_snapshot AFTER
+fi"""
     return (script.replace("@PACKAGE@", game["package"]).replace("@ACTIVITY@", game["activity"])
             .replace("@PROFILE_CHECK@",profile_check).replace("@GAME_LOGS@",game_logs)
+            .replace("@POST_ADMISSION@",observe)
             .replace("@OUTPUT@", "exec >> /podish-desktop/runner.log 2>&1" if native else "exec >/dev/kmsg 2>&1")
             .replace("@SYSTEM_MODAL@",modal)
             .replace("@CAPTURE@", "timeout 20 screencap -p /podish-desktop/admission.png" if native else "echo 'GAME_ADMISSION CAPTURE_ON_HOST'"))
@@ -178,6 +201,20 @@ def classify(log, package):
         elif snapshot is not None:
             snapshot.append(line)
     return "BLOCKED_AT_SYSTEM_DIALOG" if modal else "BLOCKED_AT_LAUNCH"
+
+def host_runtime_failure(out, cfg, log):
+    """Classify an observed spontaneous host crash, not cleanup or a guest fault."""
+    code = cfg.get("process_exit_before_cleanup")
+    if code is None or code == 0 or "GAME_ADMISSION DONE" in log:
+        return None
+    match = re.search(r"\[CRASH\] Signal (\d+) caught", read(out / "boot.log"))
+    reports = list(out.glob("host-crash*.crashreport.json"))
+    fatal_signals = (signal.SIGILL, signal.SIGABRT, signal.SIGBUS, signal.SIGFPE, signal.SIGSEGV)
+    if match or -code in fatal_signals or reports:
+        return {"exit_code": code, "signal": int(match[1]) if match else -code if code < 0 else None,
+                "log": "boot.log", "managed_reports": [p.name for p in reports]}
+    return None
+
 
 def valid_png(img):
     with img.open("rb") as stream:
@@ -246,7 +283,7 @@ def native(args, game, out, cfg):
     for option in options:
         if not getattr(args, option):
             raise ValueError(f"--{option.replace('_','-')} required")
-    state, trial, volumes = prepare(args.fixture, out, args.apk, guest_script(game,args.backend),
+    state, trial, volumes = prepare(args.fixture, out, args.apk, guest_script(game,args.backend,observe_seconds=args.observe_after_admission),
                                    vulkan_hal=args.vulkan_hal if direct else None)
     env = os.environ.copy()
     for key in list(env):
@@ -263,6 +300,11 @@ def native(args, game, out, cfg):
     else:
         env.update(PODISH_HOST_GL_BACKEND="zink",PODISH_HOST_ZINK_LIBRARY=str(args.zink_library),
                    PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY=str(args.zink_driver))
+    if args.host_crash_report:
+        env.update(FIBERCPU_DISABLE_FATAL_SIGNAL_HANDLER="1", DOTNET_EnableCrashReportOnly="1",
+                   DOTNET_DbgMiniDumpName=str(out/"host-crash.%p"))
+        cfg["host_crash_report_env"] = {k:env[k] for k in
+            ("FIBERCPU_DISABLE_FATAL_SIGNAL_HANDLER","DOTNET_EnableCrashReportOnly","DOTNET_DbgMiniDumpName")}
     env["PATH"] = str(args.dotnet.parent)+os.pathsep+env["PATH"]
     cmd = [str(args.dotnet), *command(args.cli, trial, volumes, args.compositor, direct_vulkan=direct)]
     cfg.update(command=cmd, cwd=str(state), source_fixture=str(args.fixture), guest_script_sha256=digest(trial/"output/home-probe.sh"),
@@ -322,15 +364,23 @@ def main():
     parser.add_argument("--game",choices=[g["id"] for g in CATALOG["games"]])
     parser.add_argument("--backend",choices=CATALOG["backends"])
     parser.add_argument("--timeout",type=int)
+    parser.add_argument("--host-crash-report",action="store_true",
+                        help="Native diagnostic only: use managed runtime crash report instead of native fatal handler")
+    parser.add_argument("--observe-after-admission",type=int,default=0,
+                        help="Optional bounded diagnostic settle/guest thread snapshots, not a benchmark (0..90s)")
     for name in ("apk","build-tools","out","fixture","cli","dotnet","angle-dir","compositor","wwwroot","base-image","chrome","window-finder","zink-library","zink-driver","vulkan-driver","vulkan-hal","local-export-manifest"):
         parser.add_argument("--"+name,type=lambda s:Path(s).expanduser().resolve())
     args=parser.parse_args()
+    if not 0 <= args.observe_after_admission <= 90:
+        parser.error("--observe-after-admission must be 0..90")
     if args.timeout is not None and not 1 <= args.timeout <= 1200:
         parser.error("--timeout must be 1..1200 seconds")
     if args.list:
         print(json.dumps(CATALOG,indent=2));return 0
     if not args.game or not args.backend:
         parser.error("--game and --backend required")
+    if args.host_crash_report and not args.backend.startswith("native-"):
+        parser.error("--host-crash-report is native only")
     game=next(g for g in CATALOG["games"] if g["id"]==args.game)
     backend=CATALOG["backends"][args.backend]
     if args.dry_run:
@@ -340,7 +390,7 @@ def main():
     if args.out.is_relative_to(REPO):
         parser.error("--out must be outside the repository")
     args.out.mkdir(parents=True,exist_ok=False)
-    cfg={"game":game,"backend":args.backend,"defaults":CATALOG["defaults"],"timeout_override":args.timeout,
+    cfg={"game":game,"backend":args.backend,"defaults":CATALOG["defaults"],"timeout_override":args.timeout,"post_admission_observation_seconds":args.observe_after_admission,
          "git":subprocess.check_output(["git","rev-parse","HEAD"],cwd=REPO,text=True).strip(),
          "host":platform.platform(),"host_cpu_count":os.cpu_count(),"trial":"admission_only",
          "runner_sha256":{p.name:digest(p) for p in sorted(HERE.iterdir()) if p.suffix in (".py",".sh",".json")}}
@@ -348,6 +398,8 @@ def main():
     error=None
     images=[]
     crash={"related_fatal_events":[],"shared_platform_faults":[],"status":None}
+    host_failure=None
+    admission_status=None
     try:
         if backend.get("status")=="NOT_SUPPORTED":
             status="NOT_SUPPORTED"
@@ -376,7 +428,7 @@ def main():
                     log,images=native(args,game,args.out,cfg)
                 else:
                     from browser_launch import browser
-                    log,images=browser(args,game,args.out,cfg,guest_script(game,args.backend,args.dismiss_system_dialog))
+                    log,images=browser(args,game,args.out,cfg,guest_script(game,args.backend,args.dismiss_system_dialog,args.observe_after_admission))
                 status=classify(log,game["package"])
                 if cfg.get("guest_observability_missing"):
                     status="OBSERVABILITY_BLOCKED"; error="No guest kmsg evidence; use the existing PodishBootProfile diagnostic build"
@@ -390,12 +442,18 @@ def main():
                     if crash["status"]:
                         status=crash["status"]
                         error="Actual tested app fatal signal/ANR in guest logs"
+                if backend["adapter"]=="native":
+                    host_failure=host_runtime_failure(args.out,cfg,log)
+                    if host_failure:
+                        admission_status=status
+                        status="BLOCKED_AT_HOST_RUNTIME"
                 if status=="ADMISSION_ONLY" and any(valid_png(img) for img in images):
                     status="CAPTURES_PENDING_QA"
                 if status.startswith("BLOCKED_"):
                     error={"BLOCKED_AT_BOOT":"No observed framework boot ready marker before deadline/exit",
                            "BLOCKED_AT_INSTALL":"No ordered pm install Success and zero return code",
                            "BLOCKED_AT_RENDERER":"Explicit native Vulkan/host GL profile was not actually selected",
+                           "BLOCKED_AT_HOST_RUNTIME":"Spontaneous observed host runtime crash, not a guest app crash",
                            "BLOCKED_AT_SYSTEM_DIALOG":"Real resumed/drawn game Activity but Android immersive confirmation owns focus",
                            "BLOCKED_AT_LAUNCH":"No ordered am start ok and same-snapshot resumed/focused/visible game activity evidence"}[status]
     except KeyboardInterrupt:
@@ -409,18 +467,19 @@ def main():
         # A partial capture may still be useful if the run throws after it.
         images=list(dict.fromkeys(images+list(args.out.glob("*.png"))))
         capture_manifest(args.out,game,args.backend,images,status,cfg.get("capture_times_seconds"))
-        resolved=status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_RENDERER","BLOCKED_AT_LAUNCH","BLOCKED_AT_SYSTEM_DIALOG","ADMISSION_ONLY","CAPTURES_PENDING_QA","FAIL_APP_CRASH","FAIL_APP_ANR")
+        gate_status=admission_status or status
+        resolved=gate_status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_RENDERER","BLOCKED_AT_LAUNCH","BLOCKED_AT_SYSTEM_DIALOG","ADMISSION_ONLY","CAPTURES_PENDING_QA","FAIL_APP_CRASH","FAIL_APP_ANR")
         gate_result={
-            "framework_ready":None if not resolved else status!="BLOCKED_AT_BOOT",
-            "package_installed":None if not resolved or status in ("BLOCKED_AT_BOOT","BLOCKED_AT_RENDERER") else status!="BLOCKED_AT_INSTALL",
-            "focused_resumed_drawn_activity":None if not resolved or status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_RENDERER") else status in ("ADMISSION_ONLY","CAPTURES_PENDING_QA"),
+            "framework_ready":None if not resolved else gate_status!="BLOCKED_AT_BOOT",
+            "package_installed":None if not resolved or gate_status in ("BLOCKED_AT_BOOT","BLOCKED_AT_RENDERER") else gate_status!="BLOCKED_AT_INSTALL",
+            "focused_resumed_drawn_activity":None if not resolved or gate_status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_RENDERER") else gate_status in ("ADMISSION_ONLY","CAPTURES_PENDING_QA"),
             "visual_game_frame":"NOT_ESTABLISHED",
             "capture_review":"NEEDS_REVIEW" if any(valid_png(img) for img in images) else "NOT_CAPTURED",
             "fixed_scene_input":"NOT_RUN","game_frame_sequence":"NOT_RUN","pause_resume":"NOT_RUN",
             "exit_save_reentry":"NOT_RUN","game_crash_anr_free":False if crash["status"] else "NOT_ESTABLISHED","actual_game_renderer":"REVIEW_RAW_LOGS"
         }
         result={"game":args.game,"backend":args.backend,"status":status,"error":error,
-                "crash_evidence":crash, "shared_platform_fault":bool(crash["shared_platform_faults"]),
+                "crash_evidence":crash, "host_runtime_failure":host_failure, "shared_platform_fault":bool(crash["shared_platform_faults"]),
                 "gates":gate_result,
                 "compatibility_pass":False,"performance":{"status":"N/A","reason":"No validated fixed gameplay scene or real game-frame sample"},"sound":"NOT_TESTED", "runner_exit_code":0 if status in ("APK_PREFLIGHT_PASS","CAPTURES_PENDING_QA","ADMISSION_ONLY","NOT_SUPPORTED","NOT_RUN") else 1}
         write_json(args.out/"summary.json",result)

@@ -3,7 +3,7 @@ import unittest
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from run import classify, guest_script, CATALOG, local_export, digest, HERE
+from run import classify, guest_script, CATALOG, local_export, digest, HERE, host_runtime_failure
 from native_launch import command
 from frame_metrics import calculate
 from crash_evidence import analyze
@@ -45,6 +45,16 @@ class AdmissionParser(unittest.TestCase):
         self.assertEqual(classify(ACTIVITY.replace("mCurrentFocus=", "GAME_ADMISSION ACTIVITY_EVIDENCE_END\nGAME_ADMISSION ACTIVITY_EVIDENCE_BEGIN\nmCurrentFocus="),PKG),"BLOCKED_AT_LAUNCH")
     def test_modal_classification(self):
         self.assertEqual(classify(ACTIVITY.replace(f"Window{{bar {PKG}/.Main}}","Window{ImmersiveModeConfirmation}"),PKG),"BLOCKED_AT_SYSTEM_DIALOG")
+    def test_post_admission_observation_bounded(self):
+        game=CATALOG["games"][0]
+        default=guest_script(game,"native-angle")
+        self.assertNotIn("THREAD_SNAPSHOT_",default)
+        diagnostic=guest_script(game,"native-angle",observe_seconds=60)
+        self.assertIn("sleep 60",diagnostic)
+        self.assertIn("THREAD_SNAPSHOT_",diagnostic)
+        with self.assertRaises(ValueError):
+            guest_script(game,"native-angle",observe_seconds=91)
+
     def test_service_exact_match(self):
         script=guest_script(CATALOG["games"][0],"native-angle")
         self.assertIn("grep -qx 'Service package: found'",script)
@@ -107,6 +117,16 @@ F/libc: Fatal signal 11 (SIGSEGV), fault addr 0x20 in tid 10 (hwuiTask), pid 9 (
         self.assertEqual(len(r["shared_platform_faults"]),1)
         self.assertIsNone(analyze(guest.split("I/ActivityManager: Start proc 9")[0],PKG,engine)["status"])
         self.assertFalse(analyze(guest,PKG,engine[:1])["shared_platform_faults"])
+    def test_host_failure_is_not_guest_fatal(self):
+        with TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/"boot.log").write_text("[CRASH] Signal 11 caught")
+            self.assertEqual(host_runtime_failure(root,{"process_exit_before_cleanup":1},START)["signal"],11)
+            self.assertIsNone(host_runtime_failure(root,{"process_exit_before_cleanup":None},START))
+            self.assertIsNone(host_runtime_failure(root,{"process_exit_before_cleanup":1},START+"GAME_ADMISSION DONE"))
+            (root/"boot.log").write_text("")
+            self.assertIsNone(host_runtime_failure(root,{"process_exit_before_cleanup":-15},START))
+            self.assertEqual(host_runtime_failure(root,{"process_exit_before_cleanup":-11},START)["signal"],11)
     def test_anr(self):
         self.assertEqual(analyze(f"ANR in {PKG}",PKG)["status"],"FAIL_APP_ANR")
 

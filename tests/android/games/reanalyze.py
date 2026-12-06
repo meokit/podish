@@ -4,7 +4,7 @@ import argparse
 import csv
 import json
 from pathlib import Path
-from run import REPO, classify, digest, read, valid_png, write_json
+from run import REPO, classify, digest, read, valid_png, write_json, host_runtime_failure
 from crash_evidence import analyze
 
 def reanalyze(path):
@@ -34,13 +34,16 @@ def reanalyze(path):
                 status="OBSERVABILITY_BLOCKED"
     if crash["status"] and status not in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL"):
         status=crash["status"]
+    host_failure=host_runtime_failure(path,cfg,log) if backend.startswith("native-") else None
+    if host_failure:
+        status="BLOCKED_AT_HOST_RUNTIME"
     captures=[{"path":str(p.relative_to(path)),"sha256":digest(p),"status":"needs_review"}
               for p in images if valid_png(p)]
     failed=[str(p.relative_to(path)) for p in images if not valid_png(p)]
     if status=="ADMISSION_ONLY" and captures:
         status="CAPTURES_PENDING_QA"
     return {"run":str(path),"game":game["id"],"backend":backend,"recorded_status":original["status"],
-            "current_status":status,"crash_evidence":crash,"capture_review":"NEEDS_REVIEW" if captures else "NOT_CAPTURED",
+            "current_status":status,"crash_evidence":crash,"host_runtime_failure":host_failure,"capture_review":"NEEDS_REVIEW" if captures else "NOT_CAPTURED",
             "captures":captures,"failed_captures":failed,"gameplay_fps":None,"compatibility_pass":False}
 
 def main():

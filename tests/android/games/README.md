@@ -236,11 +236,14 @@ Raw output and large binaries stay outside git.
 | BLOCKED_AT_INSTALL | Boot gate passed, no actual successful package install. |
 | BLOCKED_AT_SYSTEM_DIALOG | Actual resumed/drawn game Activity, but regular Android immersive system confirmation has focus. |
 | BLOCKED_AT_LAUNCH | Install succeeded, no ordered am-start and same-snapshot resumed/focused/drawn visible game Activity evidence. |
+| BLOCKED_AT_HOST_RUNTIME | A spontaneous native host fatal signal or managed crash report was observed before cleanup; not a guest app crash. |
 | FAIL_APP_CRASH / FAIL_APP_ANR | Actual fatal app PID / package ANR evidence; inspect shared platform correlation separately. |
 | ADMISSION_ONLY | Focus, resume and reported-drawn visible Activity evidence; actual game pixels, renderer, gameplay and stability are **not** proven. |
 | CAPTURES_PENDING_QA | Admission evidence plus a mechanically valid PNG, awaiting separate review. |
 | OBSERVABILITY_BLOCKED / RUNNER_ERROR | Evidence transport or host runner failure. |
 | NOT_RUN / NOT_SUPPORTED | Not attempted / impossible backend, not a game failure. |
+
+Optional diagnostics: `--observe-after-admission 60` extends a focused/resumed admission with bounded guest thread-stat snapshots (not gameplay performance). Native `--host-crash-report` selects the managed fatal-crash report instead of the libfibercpu signal handler for that trial only; failures still terminate the process. Neither option is used for benchmark measurements.
 
 No default invocation uses AI, remote QA or pixel-based game assertions.
 The PNG header, dimensions and SHA-256 are recorded. A host-window
