@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.X86;
@@ -31,6 +32,50 @@ internal sealed class FuseConnection
     private readonly Queue<byte[]> _incoming = new();
     private readonly Dictionary<ulong, Pending> _pending = new();
     private readonly KernelScheduler _scheduler;
+    private readonly Dictionary<FuseOp, OpProfile>? _profile =
+        Environment.GetEnvironmentVariable("PODISH_FUSE_PROFILE") == "1" ? new() : null;
+    private int _maxPending, _maxQueued;
+    private sealed class OpProfile
+    {
+        public long Queued, Replies, Errors, RoundtripTicks;
+    }
+    private OpProfile ProfileFor(FuseOp op)
+    {
+        if (!_profile!.TryGetValue(op, out var p)) _profile.Add(op, p = new OpProfile());
+        return p;
+    }
+    private void RecordEnqueue(FuseOp op, Pending? pending)
+    {
+        if (_profile == null) return;
+        ProfileFor(op).Queued++;
+        if (pending != null)
+        {
+            pending.Op = op;
+            pending.Started = Stopwatch.GetTimestamp();
+        }
+        _maxPending = Math.Max(_maxPending, _pending.Count);
+        _maxQueued = Math.Max(_maxQueued, _incoming.Count);
+    }
+    private void RecordReply(Pending pending, int error)
+    {
+        if (_profile == null) return;
+        var p = ProfileFor(pending.Op);
+        p.Replies++;
+        if (error != 0) p.Errors++;
+        p.RoundtripTicks += Stopwatch.GetTimestamp() - pending.Started;
+    }
+    private void ReportProfile()
+    {
+        if (_profile == null || _profile.Count == 0) return;
+        Console.Error.WriteLine($"FUSE_PROFILE max_pending={_maxPending} max_queued={_maxQueued}");
+        foreach (var pair in _profile.OrderBy(p => (uint)p.Key))
+        {
+            var p = pair.Value;
+            var meanUs = p.Replies == 0 ? 0 : 1_000_000.0 * p.RoundtripTicks / Stopwatch.Frequency / p.Replies;
+            Console.Error.WriteLine(FormattableString.Invariant(
+                $"FUSE_PROFILE op={pair.Key} sent={p.Queued} replies={p.Replies} errors={p.Errors} mean_roundtrip_us={meanUs:F2}"));
+        }
+    }
     private ulong _next;
     private Pending? _initializing;
     private int _initError;
@@ -64,6 +109,8 @@ internal sealed class FuseConnection
     {
         public readonly AsyncWaitQueue Ready = new(scheduler);
         public FuseReply? Reply;
+        public FuseOp Op;
+        public long Started;
     }
 
     public FuseConnection(KernelScheduler scheduler)
@@ -117,8 +164,10 @@ internal sealed class FuseConnection
             _pending.Count >= MaxRequests)
             return false;
         var packet = Build(op, node, body, task, out var unique);
-        if (expectReply) _pending.Add(unique, new Pending(_scheduler));
+        Pending? pending = null;
+        if (expectReply) _pending.Add(unique, pending = new Pending(_scheduler));
         _incoming.Enqueue(packet);
+        RecordEnqueue(op, pending);
         _requests.Signal();
         return true;
     }
@@ -129,6 +178,7 @@ internal sealed class FuseConnection
         var pending = new Pending(_scheduler);
         _pending.Add(unique, pending);
         _incoming.Enqueue(packet);
+        RecordEnqueue(op, pending);
         _requests.Signal();
         return pending;
     }
@@ -195,6 +245,7 @@ internal sealed class FuseConnection
         if (unique == 0 || error > 0 || error < -4095 || (error != 0 && packet.Length != 16))
             return -(int)Errno.EINVAL;
         if (!_pending.Remove(unique, out var pending)) return -(int)Errno.ENOENT;
+        RecordReply(pending, error);
         var reply = new FuseReply(error, packet[16..]);
         if (ReferenceEquals(pending, _initializing)) FinishInit(reply);
         pending.Reply = reply;
@@ -219,6 +270,7 @@ internal sealed class FuseConnection
     {
         if (_dead) return;
         _dead = true;
+        ReportProfile();
         _incoming.Clear();
         foreach (var pending in _pending.Values)
         {
