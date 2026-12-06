@@ -752,11 +752,13 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (!TryBoundDescriptor(d, c, pipeline, compute, samplerAddress, 1, 0, texture.Stages, out var samplerRef)) return false;
                 samplerToken = samplerRef.A;
             }
-            if (!GetGraphics(d, samplerToken, GraphicsKind.Sampler, out var sampler) || !sampler.SampleAllowed ||
+            if (!GetGraphics(d, samplerToken, GraphicsKind.Sampler, out var sampler) || !sampler.SampleAllowed || sampler.SampleCompare != texture.Compare ||
                 !GetGraphics(d, imageRef.A, GraphicsKind.View, out var view) || view.ViewType != texture.ViewType ||
                 (view.ViewUsage & SampledImage) == 0 || !d.Images.TryGetValue(view.ParentA, out var image) ||
-                image.MemoryToken == 0 || image.Imported != null || !TextureFormat(image.Format) || image.Tiling != 0 ||
-                image.Samples != 1 || (texture.Stages & (1u | 32u)) != 0 && image.Format != Rgba8 || (d.OptimalFeatures(image.Format) & 1u) == 0 ||
+                image.MemoryToken == 0 || image.Imported != null || (!TextureFormat(image.Format) && !DepthOnlyFormat(image.Format)) || image.Tiling != 0 ||
+                image.Samples != 1 || texture.Compare && !d.DepthComparisonFormats.Contains(image.Format) ||
+                DepthOnlyFormat(image.Format) && (texture.ViewType != 1 || sampler.SampleLinear || texture.Stages != 16) ||
+                (texture.Stages & (1u | 32u)) != 0 && image.Format != Rgba8 || (d.OptimalFeatures(image.Format) & 1u) == 0 ||
                 sampler.SampleLinear && (d.OptimalFeatures(image.Format) & 0x1000u) == 0)
                 return false;
             // Require every mip/layer cell visible to the native view,

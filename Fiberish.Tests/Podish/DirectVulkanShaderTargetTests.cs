@@ -586,6 +586,38 @@ public sealed class DirectVulkanShaderTargetTests
     }
 
     [Fact]
+    public void PinnedValidatorReflectsDepthComparisonSeparatelyFromOrdinarySampling()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("DepthShadowShaderFixtures")!);
+        foreach (Match module in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u").Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            if (module.Groups[1].Value.Contains("unsupported"))
+            {
+                Assert.Equal(-8, rc);
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            if (module.Groups[1].Value.EndsWith("_vert"))
+            {
+                Assert.Equal(1u, shader!.Stage);
+                Assert.Empty(shader.Samples);
+                continue;
+            }
+            Assert.Equal(16u, shader!.Stage);
+            Assert.Equal(2, shader.Samples.Length);
+            Assert.Contains(new DirectVulkanShaderValidator.SampleRequirement(new(0, 3, 0), null, 1, 16, Compare: true), shader.Samples);
+            Assert.Contains(new DirectVulkanShaderValidator.SampleRequirement(new(0, 7, 0), null, 1, 16), shader.Samples);
+        }
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsScalarSubpassInputAndRejectsUnsupportedIndex()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

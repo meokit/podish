@@ -2196,3 +2196,32 @@ depth/stencil, multiview and depth resolve remain unchanged. The
 direct fixture rejects a depth+stencil view and a stencil-enabled
 pipeline for depth-only images. No guest feature/version or budget
 changes.
+
+### Sampled depth and native shadow comparison
+
+The owned D16/D32 domain additionally permits sampled usage when
+the actual native format reports SAMPLED_IMAGE. The comparison
+path additionally requires the actual depth-comparison format bit
+from the native VkFormatProperties3 chain (native 1.3 or supported
+KHR format_feature_flags2); absence of that query is fail-closed.
+The official SPIRV-Tools policy retains typed Dref metadata
+separately from ordinary sampling, accepting fragment-only
+scalar 2D implicit comparison. The compare sampler must be
+normalized nearest, clamp-to-edge and LOD zero. Ordinary depth
+sampling is fragment-only nearest in this single-mip/layer domain.
+A compare descriptor cannot consume a color image, nor can an
+ordinary sampler be substituted for the compare descriptor.
+The same exact depth aspect, defined-state, shader-read layout and
+retirement checks apply; no depth/stencil split or sampling feedback is
+introduced.
+
+Each real D16/D32 native RenderPass, RP2 and dynamic rendering
+produces a depth image with clear=1, actual geometry depth=.25 and
+a 16-pixel depth=0 patch. A subsequent full-screen draw samples
+the same depth view with two different samplers: raw R and hardware
+LESS comparison against .5. It checks all 1024 pixels (288 occluded,
+736 lit), including the 16 distinct raw-depth patch values. The
+direct fixture rejects a noncompare sampler at the compare binding;
+pinned SPIRV-Tools tests reject otherwise legal explicit-Dref
+modules outside this domain. No PCF, cube/array shadow, shadow
+vertex/compute or broader depth feature is advertised.

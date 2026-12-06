@@ -79,9 +79,13 @@ internal sealed unsafe partial class DirectVulkanDevice
             F32(b, 64) < 0 || F32(b, 68) < F32(b, 64)) return InitializationFailed;
         // Anisotropy is disabled, normalize the ignored field.
         Put32(b, 52, 0x3f800000);
-        bool sampleAllowed = U32(b, 56) == 0 && (U32(b, 32) != 3 && U32(b, 36) != 3 && U32(b, 40) != 3 || (U32(b, 72) & 1) == 0);
+        bool compare = U32(b, 56) != 0;
+        bool sampleAllowed = !compare && (U32(b, 32) != 3 && U32(b, 36) != 3 && U32(b, 40) != 3 || (U32(b, 72) & 1) == 0);
+        if (compare)
+            sampleAllowed = U32(b, 20) == 0 && U32(b, 24) == 0 && U32(b, 28) == 0 &&
+                U32(b, 32) == 2 && U32(b, 36) == 2 && U32(b, 40) == 2 && F32(b, 64) == 0 && F32(b, 68) == 0;
         fixed (byte* pointer = b)
-            return CreateGraphicsObject(s, d, task, output, GraphicsKind.Sampler, d.CreateSampler, pointer, sampleAllowed: sampleAllowed, sampleLinear: U32(b, 20) == 1 || U32(b, 24) == 1 || U32(b, 28) == 1);
+            return CreateGraphicsObject(s, d, task, output, GraphicsKind.Sampler, d.CreateSampler, pointer, sampleAllowed: sampleAllowed, sampleCompare: compare, sampleLinear: U32(b, 20) == 1 || U32(b, 24) == 1 || U32(b, 28) == 1);
     }
 
     private static int GetCacheData(Device d, FiberTask task, ulong token, ulong sizeAddress, ulong output)

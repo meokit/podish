@@ -44,6 +44,7 @@
         <EmbeddedResource Include="../tests/vulkan/shaders/varying-mesh-spirv.h" LogicalName="VaryingShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/graphics-storage-read-spirv.h" LogicalName="GraphicsStorageReadShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/compute-sampled-image-spirv.h" LogicalName="ComputeSampledImageShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/depth-shadow-spirv.h" LogicalName="DepthShadowShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/input-attachment-spirv.h" LogicalName="InputAttachmentShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/descriptor-storage-minima-spirv.h" LogicalName="StorageMinimaShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/descriptor-sampler-minima-spirv.h" LogicalName="SamplerMinimaShaderFixtures" />

@@ -1,5 +1,6 @@
 // Actual multiple color attachment graphics, per-slot LOAD/CLEAR and
 // batch CmdClearAttachments; all three native render-scope ABIs.
+#include "depth-shadow-sample.h"
 #include "shaders/layer3-spirv.h"
 #include "shaders/mrt-format-spirv.h"
 #include "shaders/mrt-spirv.h"
@@ -127,7 +128,8 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
             .samples = VK_SAMPLE_COUNT_1_BIT,
             .usage = i < count ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                               : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+                               : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                     (depthOnly ? VK_IMAGE_USAGE_SAMPLED_BIT : 0)};
         CHECK(vkCreateImage(device, &ci, NULL, &images[i]) == VK_SUCCESS);
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(device, images[i], &req);
@@ -320,8 +322,12 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
                                                   .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
                                                   .pName = "main"}};
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                   .pCode = layerOutput ? layer3_vert : triangle_vert,
-                                   .codeSize = layerOutput ? sizeof(layer3_vert) : sizeof(triangle_vert)};
+                                   .pCode = layerOutput ? layer3_vert
+                                            : depthOnly ? shadow_depth_vert
+                                                        : triangle_vert,
+                                   .codeSize = layerOutput ? sizeof(layer3_vert)
+                                               : depthOnly ? sizeof(shadow_depth_vert)
+                                                           : sizeof(triangle_vert)};
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
     sm.pCode = count == 2 ? mrt_2_frag : count == 4 ? mrt_4_frag : mrt_8_frag;
     sm.codeSize = count == 2 ? sizeof(mrt_2_frag) : count == 4 ? sizeof(mrt_4_frag) : sizeof(mrt_8_frag);
@@ -622,6 +628,9 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
         }
     }
     vkUnmapMemory(device, memory);
+    if (depthOnly)
+        CHECK(depth_shadow_sample(loader, device, queue, pool, images[count], views[count], images[0], views[0], buffer,
+                                  memory, flags) == 0);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
     if (singleFrame)

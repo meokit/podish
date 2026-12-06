@@ -60,13 +60,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     }
     internal readonly record struct InputAttachmentRequirement(DescriptorAddress Address, uint Index);
     internal readonly record struct StorageImageRequirement(DescriptorAddress Address, bool Global, bool Read, bool Write);
-    internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType, uint Stages, uint ImageCount = 1);
+    internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType, uint Stages, uint ImageCount = 1, bool Compare = false);
     internal static SampleRequirement[] MergeSamples(ReadOnlySpan<SampleRequirement> vertex, ReadOnlySpan<SampleRequirement> fragment)
     {
-        var merged = new Dictionary<(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType), SampleRequirement>();
+        var merged = new Dictionary<(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType, bool Compare), SampleRequirement>();
         void Add(SampleRequirement sample)
         {
-            var key = (sample.Image, sample.Sampler, sample.ViewType);
+            var key = (sample.Image, sample.Sampler, sample.ViewType, sample.Compare);
             if (merged.TryGetValue(key, out var prior)) sample = sample with { Stages = sample.Stages | prior.Stages, ImageCount = Math.Max(sample.ImageCount, prior.ImageCount) };
             merged[key] = sample;
         }
@@ -287,7 +287,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             VectorExtractDynamic = 77, VectorInsertDynamic = 78, VectorShuffle = 79, CompositeConstruct = 80, CompositeExtract = 81, CopyObject = 83, Bitcast = 124,
             ImageRead = 98, ImageWrite = 99,
             IAdd = 128, IMul = 132, ULessThan = 176, SLessThan = 177,
-            SampledImage = 86, ImageSampleImplicitLod = 87, ImageSampleExplicitLod = 88,
+            SampledImage = 86, ImageSampleImplicitLod = 87, ImageSampleExplicitLod = 88, ImageSampleDrefImplicitLod = 89,
             Decorate = 71, MemberDecorate = 72,
             DecorationGroup = 73, GroupDecorate = 74, GroupMemberDecorate = 75,
             ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246, SelectionMerge = 247, Label = 248, Branch = 249, BranchConditional = 250, Switch = 251, Return = 253, Unreachable = 255, GroupNonUniformElect = 333
@@ -334,6 +334,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private bool _inputAttachmentCapability;
         private readonly Dictionary<uint, (uint Image, uint Sampler, uint Element)> _sampledValues = [];
         private readonly HashSet<(uint Image, uint Sampler, uint Element)> _samples = [];
+        private readonly HashSet<uint> _shadowImageTypes = [];
         private const uint CombinedArrayCap = 48;
         private uint _model = None, _entryId;
         private byte[]? _entry;
@@ -763,7 +764,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 _storageImageAccesses.Add(root, (global, read, !read));
                 return true;
             }
-            if (opaqueResult || op is Op.SampledImage or Op.ImageSampleImplicitLod or Op.ImageSampleExplicitLod)
+            if (opaqueResult || op is Op.SampledImage or Op.ImageSampleImplicitLod or Op.ImageSampleExplicitLod or Op.ImageSampleDrefImplicitLod)
             {
                 if (_model is not (Vertex or Fragment or Compute)) return false;
                 switch (op)
@@ -790,13 +791,23 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             _types[typeId].A != _valueTypes[w[3]] || _inputAttachmentTypes.Contains(_valueTypes[w[3]])) return false;
                         _sampledValues.Add(resultId, (image, sampler, 0));
                         return true;
+                    case Op.ImageSampleDrefImplicitLod:
+                        if (_model != Fragment || w.Length != 6 || !Float32(typeId) ||
+                            !_sampledValues.TryGetValue(w[3], out var shadow) ||
+                            !_shadowImageTypes.Contains(_types[_valueTypes[w[3]]].A) ||
+                            FloatInterfaceComponents(_valueTypes[w[4]]) is not (2 or 3) ||
+                            !Float32(_valueTypes[w[5]])) return false;
+                        _samples.Add(shadow);
+                        return _samples.Count <= CombinedArrayCap;
                     case Op.ImageSampleImplicitLod:
                     case Op.ImageSampleExplicitLod:
                         bool explicitLod = op == Op.ImageSampleExplicitLod;
                         if (w.Length < 5 || (!explicitLod && w.Length != 5) ||
                             !Float4(typeId) ||
                             !_sampledValues.TryGetValue(w[3], out var sample)) return false;
-                        uint viewType = _types[_types[_valueTypes[w[3]]].A].B;
+                        uint imageType = _types[_valueTypes[w[3]]].A;
+                        if (_shadowImageTypes.Contains(imageType)) return false;
+                        uint viewType = _types[imageType].B;
                         // Reviewed vertex/compute profile: 2D and 2D-array views and
                         // explicit finite constant LOD, never derivatives
                         // or dynamic opaque descriptor indexing.
@@ -990,6 +1001,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     {
                         _types[resultId] = new Type(Op.TypeImage, w[2], 1);
                         _storageImageTypes.Add(resultId);
+                        return true;
+                    }
+                    if (_model == Fragment && w.Length == 9 && Float32(w[2]) && w[3] == 1 &&
+                        w[4] == 1 && w[5] == 0 && w[6] == 0 && w[7] == 1 && w[8] == 0)
+                    {
+                        _types[resultId] = new Type(Op.TypeImage, w[2], 1);
+                        _shadowImageTypes.Add(resultId);
                         return true;
                     }
                     if (w.Length != 9 || !Float32(w[2]) || w[3] is not (1 or 3) || w[4] != 0 ||
@@ -1569,7 +1587,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 }
                 uint imageType = image.ValueType;
                 if (_types[imageType].Kind == Op.TypeSampledImage) imageType = _types[imageType].A;
-                samples.Add(new SampleRequirement(image.Address with { Element = sample.Element }, sampler, _types[imageType].B, _model == Vertex ? 1u : _model == Fragment ? 16u : 32u, image.Count));
+                samples.Add(new SampleRequirement(image.Address with { Element = sample.Element }, sampler, _types[imageType].B, _model == Vertex ? 1u : _model == Fragment ? 16u : 32u, image.Count, _shadowImageTypes.Contains(imageType)));
             }
             if (_inputAttachmentCapability != (inputAttachments.Count != 0) ||
                 inputAttachments.Count != _inputAttachmentIndices.Count || inputAttachments.Count != _inputAttachmentReads.Count ||

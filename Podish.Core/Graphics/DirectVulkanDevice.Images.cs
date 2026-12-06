@@ -65,6 +65,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal uint OptimalFormatFeatures, LinearFormatFeatures, BufferFormatFeatures, VertexFormatFeatures;
         internal readonly Dictionary<ulong, Image> Images = [];
         internal readonly Dictionary<uint, uint> ExtraTextureFeatures = [];
+        internal readonly HashSet<uint> DepthComparisonFormats = [];
         internal uint OptimalFeatures(uint format) => format == Rgba8 ? OptimalFormatFeatures : ExtraTextureFeatures.GetValueOrDefault(format);
     }
 
@@ -94,7 +95,8 @@ internal sealed unsafe partial class DirectVulkanDevice
                 ? (usage & ~(StorageImage | TransferSource | TransferDestination | SampledImage)) == 0
                 : (usage & ~(TransferSource | TransferDestination | ColorAttachment | SampledImage | InputAttachment)) == 0 &&
                     ((usage & InputAttachment) == 0 || (usage & ColorAttachment) != 0)),
-        Depth16 or Depth32 or DepthStencil => usage != 0 && (usage & ~(DepthAttachment | TransferDestination)) == 0,
+        Depth16 or Depth32 => usage != 0 && (usage & ~(DepthAttachment | TransferDestination | SampledImage)) == 0,
+        DepthStencil => usage != 0 && (usage & ~(DepthAttachment | TransferDestination)) == 0,
         _ => TextureFormat(format) && usage != 0 && (usage & ~(TransferSource | TransferDestination | SampledImage |
             (OrdinaryColorFormat(format) ? ColorAttachment : 0u))) == 0
     };
@@ -185,7 +187,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         else if (s.FormatProperties != 0 && DepthFormat(format))
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
-            uint optimal = U32(p, 4) & 0x8200u;
+            uint optimal = U32(p, 4) & (DepthOnlyFormat(format) ? 0x8201u : 0x8200u);
             p.Clear(); Put32(p, 4, optimal);
         }
         if (NativeMaintenance1(s, physical) == NativeMaintenance1Path.None)
@@ -231,7 +233,25 @@ internal sealed unsafe partial class DirectVulkanDevice
         return rc;
     }
 
-    private static bool InitializeImages(Session s, Device d, nint physical)
+    private bool NativeDepthComparison(Session s, nint physical, uint format)
+    {
+        uint api = Math.Min(s.NativeApi, s.PhysicalProfiles[physical].NativeApi);
+        if (api < Version13 && !HasNativeDeviceExtension(s.Instance, physical, "VK_KHR_format_feature_flags2\0"u8))
+            return false;
+        nint proc = Proc(s.Instance, "vkGetPhysicalDeviceFormatProperties2\0"u8);
+        if (proc == 0) return false;
+        // VkFormatProperties2 / VkFormatProperties3 LP64 native snapshots.
+        Span<byte> root = stackalloc byte[32], features = stackalloc byte[40];
+        InitHeader(root, 1000059002); InitHeader(features, 1000360000);
+        fixed (byte* r = root, f = features)
+        {
+            PutPointer(root, 8, f);
+            ((delegate* unmanaged<nint, uint, void*, void>)proc)(physical, format, r);
+        }
+        return (U64(features, 24) & 0x200000000UL) != 0;
+    }
+
+    private bool InitializeImages(Session s, Device d, nint physical)
     {
         d.Physical = physical;
         d.ImageFormatQuery = s.ImageFormatProperties;
@@ -261,6 +281,17 @@ internal sealed unsafe partial class DirectVulkanDevice
             fixed (byte* p = features)
                 ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, p);
             d.ExtraTextureFeatures.Add(format, U32(features, 4));
+        }
+        foreach (uint format in new uint[] {Depth16, Depth32})
+        {
+            features.Clear();
+            fixed (byte* p = features)
+                ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, p);
+            // Nearest sampling only; the legacy linear filter feature is
+            // deliberately not exposed or used for these depth images.
+            d.ExtraTextureFeatures.Add(format, U32(features, 4) & 0x8201u);
+            if ((U32(features, 4) & 1) != 0 && NativeDepthComparison(s, physical, format))
+                d.DepthComparisonFormats.Add(format);
         }
         var vertexFormats = DirectVulkanVertexFormats.All;
         for (int i = 0; i < vertexFormats.Length; i++)
@@ -332,7 +363,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return FormatNotSupported;
         if ((usage & InputAttachment) != 0 && (format != Rgba8 || tiling != 0 || layers != 1 || mips != 1 || samples != 1 || flags != 0)) return FormatNotSupported;
         if ((usage & StorageImage) != 0 && (format != Rgba8 || tiling != 0 || layers != 1 || mips != 1 || samples != 1 || flags != 0 || (d.OptimalFeatures(format) & 2u) == 0)) return FormatNotSupported;
-        if ((usage & SampledImage) != 0 && TextureFormat(format) && (d.OptimalFeatures(format) & 1u) == 0 ||
+        if ((usage & SampledImage) != 0 && (TextureFormat(format) || DepthOnlyFormat(format)) && (d.OptimalFeatures(format) & 1u) == 0 ||
             (usage & ColorAttachment) != 0 && (d.OptimalFeatures(format) & 0x80u) == 0) return FormatNotSupported;
         if (flags == CubeCompatible && (width != height || layers < 6 || samples != 1)) return FormatNotSupported;
         Span<byte> props = stackalloc byte[32];
