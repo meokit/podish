@@ -127,7 +127,8 @@ with tempfile.TemporaryFile() as backing:
             assert error() == 0x0500 and error() == 0
             assert format_.value == 0x34324241
             top, lower = bytes(data[:4]), bytes(data[(height-1)*pitch:(height-1)*pitch+4])
-            assert top == bytes([0, 255, 0, 255]) and lower == bottom_pixel, (top, lower, bottom_pixel)
+            # EGLImage texture row zero is native buffer row zero, unlike a window swap.
+            assert top == bottom_pixel and lower == bytes([0, 255, 0, 255]), (top, lower, bottom_pixel)
             assert bytes(data[width*4:pitch]) == b"\xa5" * (pitch-width*4)
         assert destroy(imported) == 0
 gl("glDeleteFramebuffers", None, i, ptr)(1, C.byref(fbo))

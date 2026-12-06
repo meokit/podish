@@ -51,7 +51,8 @@ config.write_text(s)
 vol = trial/'services/volumes.txt'
 s = vol.read_text()
 s = '\n'.join(line for line in s.splitlines() if not any(t in line for t in (
-    ':/vendor/lib64/hw/vulkan.podish', ':/vendor/lib64/egl', ':/system/bin/podish-host-gl-window-probe'))) + '\n'
+    ':/vendor/lib64/hw/vulkan.podish', ':/vendor/lib64/egl', ':/system/bin/podish-host-gl-window-probe',
+    ':/system/framework/podish-sf-probe.jar'))) + '\n'
 s += 'egl-host:/vendor/lib64/egl:ro\nhost-gl-window-probe:/system/bin/podish-host-gl-window-probe:ro\n'
 if (trial/'services/podish-sf-probe.jar').is_file():
     s += 'podish-sf-probe.jar:/system/framework/podish-sf-probe.jar:ro\n'

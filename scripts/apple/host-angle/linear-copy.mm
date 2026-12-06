@@ -32,9 +32,11 @@ struct Import
     angle::ObjCPtr<id<MTLCommandBuffer>> pending = {};
 };
 
-// ANGLE's offscreen framebuffer is bottom-first; the shared scanout is
-// top-first, XRGB8888 or ARGB8888 (little-endian BGRA). One GPU pass performs both
-// transforms and writes directly into the imported pages.
+// EGL window-system draw storage needs a bottom-first to top-first scanout
+// conversion. An EGLImage texture, however, aliases native buffer rows:
+// GL texture row zero already corresponds to native buffer row zero, so
+// preserve that order for image publication (including TexSubImage2D).
+// One GPU pass performs the selected conversion directly into imported pages.
 static const char kSource[] = R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -42,10 +44,11 @@ kernel void present_copy(texture2d<float, access::read> source [[texture(0)]],
                          device uint *target [[buffer(0)]],
                          constant uint &pitch [[buffer(1)]],
                          constant uint &layout [[buffer(2)]],
+                         constant uint &flip [[buffer(3)]],
                          uint2 pos [[thread_position_in_grid]]) {
     uint width = source.get_width(), height = source.get_height();
     if (pos.x >= width || pos.y >= height) return;
-    float4 rgba = source.read(uint2(pos.x, height - 1 - pos.y));
+    float4 rgba = source.read(uint2(pos.x, flip ? height - 1 - pos.y : pos.y));
     uint4 b = uint4(round(clamp(rgba, 0.0f, 1.0f) * 255.0f));
     uint order = layout == 2 ? (b.b << 16) | (b.g << 8) | b.r : (b.r << 16) | (b.g << 8) | b.b;
     target[pos.y * pitch + pos.x] = ((layout ? b.a : 255u) << 24) | order;
@@ -212,6 +215,8 @@ static int submitTextureLinear(Import *import, gl::Context *context, const rx::m
         [encoder setBytes:&words length:sizeof(words) atIndex:1];
         uint32_t layout = requested == 0x34324241 ? 2 : requested == 0x34325241 ? 1 : 0;
         [encoder setBytes:&layout length:sizeof(layout) atIndex:2];
+        uint32_t flip = drawSurface ? 1 : 0;
+        [encoder setBytes:&flip length:sizeof(flip) atIndex:3];
         [encoder dispatchThreads:MTLSizeMake(width, height, 1)
            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [encoder endEncoding];

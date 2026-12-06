@@ -1380,3 +1380,38 @@ Logs: `/tmp/host-gl-batch-{baseline,optimized}-{1,2,3}.stdout`,
 `/tmp/host-gl-batch-final-sf-{angle,zink}-dir`,
 `/tmp/host-gl-pump-wayland-{angle,zink}`,
 `/tmp/host-gl-batch-core.log`, `/tmp/host-gl-batch-browser.log`.
+
+## Android native EGLImage row-order correction
+
+A real Godot GLES3 game showed vertically inverted text, even though the
+host and AArch64 GLES3 reversed `glBlitFramebuffer` tests passed. The
+existing stock SurfaceControl probe was also inverted: its blue scissor
+starts at GL `(0, 0)` (lower-left), but the old screenshot check erroneously
+accepted blue in the upper-left.
+
+The native EGL window and native-buffer texture contracts are distinct.
+Window presentation converts its draw storage to top-first scanout rows.
+An EGLImage texture aliases native-buffer rows; copying a privately
+rendered EGLImage sibling to the backing must preserve texture row order.
+Android 13 GLES RenderEngine's offscreen projection deliberately uses the
+top of the display as the GL viewport's first row
+([AOSP Android 13 GLESRenderEngine](https://android.googlesource.com/platform/frameworks/native/+/android-13.0.0_r83/libs/renderengine/gl/GLESRenderEngine.cpp)).
+A second flip during private EGLImage publication inverted the final
+composition and asymmetric texture uploads. Keep window conversion as-is;
+ANGLE uses the same GPU compute pass with an explicit row-order mode, and
+Zink preserves the native texture rows on its existing GPU queue.
+No guest GL state, CPU readback, capability advertisement, or compositor
+orientation workaround is added.
+
+The corrected stock screenshot acceptance samples the blue lower-left
+quadrant and green in all others. The old screenshot and both old native
+writer drivers fail this correct interpretation. Rebuilt ANGLE and Zink
+pass host writer, window copy, actual BGRA/RGBA/RGBX reader row samples,
+AArch64 Bionic asynchronous EGLImage upload/retirement tests, and actual
+Android BufferQueue/SurfaceFlinger/HWC composition with the correct lower-left
+blue quadrant. External evidence:
+`/private/tmp/podish-game-hwui-debug.qswy0C/`:
+`host-writer-orientation-{old,new}-{angle,zink}.log`,
+`host-reader-orientation-new-*`, `bionic-writer-orientation-{angle,zink}.log`,
+`sf-orientation-angle2.out`, and `sf-orientation-zink.out` with actual raw
+screenshots in the corresponding `android-trial/output/` directories.

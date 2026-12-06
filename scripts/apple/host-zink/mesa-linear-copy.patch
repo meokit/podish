@@ -671,7 +671,7 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +   if (!ctx || !source || ((struct pipe_resource *)source)->screen != st_context(ctx)->pipe->screen)
 +      return -1;
 +   _mesa_flush(ctx);
-+   int result = podish_zink_submit_linear(st_context(ctx)->pipe, source, import, width, height, pitch, format, true);
++   int result = podish_zink_submit_linear(st_context(ctx)->pipe, source, import, width, height, pitch, format, false);
 +   return result || async ? result : podish_zink_wait_linear_import(import);
 +}
 +

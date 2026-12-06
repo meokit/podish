@@ -267,9 +267,10 @@ int main(void) {
     verify(module, &slots[0], 91, 47, 173);
     void* uploaded_backing = NULL;
     CHECK(!module->lock(module, slots[0].handle, GRALLOC_USAGE_SW_READ_OFTEN, 0, 0, WIDTH, HEIGHT, &uploaded_backing));
-    // GL row zero is the bottom row of the top-first PGR1 backing.
-    CHECK(!memcmp((unsigned char*)uploaded_backing + (HEIGHT - 1) * PITCH, pixels, 4));
-    CHECK(!memcmp(uploaded_backing, pixels + (HEIGHT - 1) * WIDTH * 4, 4));
+    // EGLImage is an alias of the native buffer: texture row zero is buffer
+    // row zero. Do not apply the separate EGL-window scanout conversion.
+    CHECK(!memcmp(uploaded_backing, pixels, 4));
+    CHECK(!memcmp((unsigned char*)uploaded_backing + (HEIGHT - 1) * PITCH, pixels + (HEIGHT - 1) * WIDTH * 4, 4));
     CHECK(!module->unlock(module, slots[0].handle));
     puts("PASS: full EGLImage texture upload, GPU fence, actual texture and asymmetric backing pixels");
     draw(&slots[0], 1, 0, 0);

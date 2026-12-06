@@ -107,7 +107,7 @@ def program(external=False):
         gl("glDeleteShader", None, u)(s)
     return name
 
-def draw_sample(prog, target, texture):
+def draw_sample(prog, target, texture, y=None):
     gl("glUseProgram", None, u)(prog)
     gl("glBindTexture", None, u, u)(target, texture)
     vertices = (C.c_float * 6)(-1, -1, 3, -1, -1, 3)
@@ -119,7 +119,7 @@ def draw_sample(prog, target, texture):
     assert error() == 0
     # Diagnostic readback only: assert actual pixels from the GPU sampler.
     pixel = (C.c_ubyte * 4)()
-    gl("glReadPixels", None, i, i, i, i, u, u, ptr)(width // 2, height // 2, 1, 1, 0x1908, 0x1401, pixel)
+    gl("glReadPixels", None, i, i, i, i, u, u, ptr)(width // 2, height // 2 if y is None else y, 1, 1, 0x1908, 0x1401, pixel)
     assert error() == 0
     return tuple(pixel)
 
@@ -186,6 +186,25 @@ with tempfile.TemporaryFile() as backing:
             # Sample the same publication again without copying/uploading.
             clear(0x4000)
             assert draw_sample(prog, target, sibling) == expected
+
+        # Window swap transforms GL bottom-first draw storage to top-first
+        # native buffer rows, while an EGLImage reader aliases those rows
+        # directly. Its texture y=0 must sample actual buffer row zero.
+        clear_color(0, 1, 0, 1)
+        clear(0x4000)
+        enable(0xc11)
+        scissor(0, 0, width, height // 2)
+        clear_color(1, 0, 0, 1)
+        clear(0x4000)
+        disable(0xc11)
+        assert copy(producer, width, height, pitch, C.byref(format_)) == 0
+        if not angle:
+            assert refresh(reader, texture.value, width, height, pitch, reader_format) == 0
+        clear_color(0, 0, 0, 0)
+        clear(0x4000)
+        assert draw_sample(prog, target, texture, y=1) == (0, 255, 0, 255)
+        assert draw_sample(prog, target, sibling, y=height-2) == (255, 0, 0, 255)
+        print("PASS: native EGLImage reader preserves native buffer row order")
 
         gl("glDeleteTextures", None, i, ptr)(2, (u * 2)(texture.value, sibling.value))
         gl("glFinish", None)()
