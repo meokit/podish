@@ -1,0 +1,282 @@
+using System.Buffers.Binary;
+using Fiberish.Core;
+using Fiberish.Native;
+using Fiberish.X86;
+
+namespace Fiberish.VFS;
+
+// Linux FUSE wire protocol (include/uapi/linux/fuse.h), little-endian guest ABI.
+internal enum FuseOp : uint
+{
+    Lookup = 1, Forget = 2, Getattr = 3, Setattr = 4, Readlink = 5, Symlink = 6,
+    Mknod = 8, Mkdir = 9, Unlink = 10, Rmdir = 11, Rename = 12, Link = 13,
+    Open = 14, Read = 15, Write = 16, Statfs = 17, Release = 18, Fsync = 20,
+    Setxattr = 21, Getxattr = 22, Listxattr = 23, Removexattr = 24, Flush = 25,
+    Init = 26, Opendir = 27, Readdir = 28, Releasedir = 29, Fsyncdir = 30,
+    Access = 34, Create = 35, Destroy = 38,
+}
+
+internal readonly record struct FuseReply(int Error, byte[] Data)
+{
+    public static FuseReply Fail(Errno error) => new(-(int)error, []);
+}
+
+internal sealed class FuseConnection
+{
+    internal const int MaxIo = 128 * 1024;
+    internal const int MaxMessage = MaxIo + 4096;
+    private const int MaxRequests = 1024;
+    private readonly AsyncWaitQueue _requests;
+    private readonly Queue<byte[]> _incoming = new();
+    private readonly Dictionary<ulong, Pending> _pending = new();
+    private readonly KernelScheduler _scheduler;
+    private ulong _next;
+    private Pending? _initializing;
+    private int _initError;
+    private bool _initialized;
+    private bool _dead;
+    private bool _mounted;
+    internal uint Minor { get; private set; }
+    internal int MaxWrite { get; private set; } = MaxIo;
+    internal bool AtomicTrunc { get; private set; }
+    internal bool IsDead => _dead;
+    internal bool HasRequests => _incoming.Count > 0;
+
+    private sealed class Pending(KernelScheduler scheduler)
+    {
+        public readonly AsyncWaitQueue Ready = new(scheduler);
+        public FuseReply? Reply;
+    }
+
+    public FuseConnection(KernelScheduler scheduler)
+    {
+        _scheduler = scheduler;
+        _requests = new AsyncWaitQueue(scheduler);
+    }
+
+    public bool Mount(FiberTask task)
+    {
+        if (_dead || _mounted) return false;
+        _mounted = true;
+        // INIT is queued without waiting: the same guest thread may mount
+        // and only then enter the userspace daemon event loop.
+        var body = new byte[16];
+        U32(body, 0, 7); U32(body, 4, 31); U32(body, 8, MaxIo);
+        U32(body, 12, (1u << 3) | (1u << 5)); // ATOMIC_O_TRUNC | BIG_WRITES
+        _initializing = Queue(FuseOp.Init, 0, body, task, out _);
+        return true;
+    }
+
+    public async ValueTask<FuseReply> Request(FuseOp op, ulong node, byte[] body, FiberTask task)
+    {
+        if (_dead || !_mounted) return FuseReply.Fail(Errno.ENOTCONN);
+        if (!_initialized)
+        {
+            var initializing = _initializing!;
+            var init = await Wait(initializing, task);
+            if (init.Error != 0) return init;
+            // Initial response parsed when written by daemon.
+            if (!_initialized) return new FuseReply(_initError != 0 ? _initError : -(int)Errno.EIO, []);
+        }
+        if (_initError != 0) return new FuseReply(_initError, []);
+        if (_pending.Count >= MaxRequests || body.Length > MaxMessage - 40)
+            return FuseReply.Fail(Errno.EAGAIN);
+        var pending = Queue(op, node, body, task, out var unique);
+        var reply = await Wait(pending, task);
+        // The request may already have been processed by its daemon. Never
+        // replay a mutating operation merely because a signal interrupted it.
+        if (reply.Error == -(int)Errno.EINTR)
+            _pending.Remove(unique);
+        return reply;
+    }
+
+    // Release/forget are enqueued from synchronous lifetime cleanup. Linux
+    // expects RELEASE to receive a reply but close need not wait for it.
+    public void SendCleanup(FuseOp op, ulong node, byte[] body, FiberTask? task, bool expectReply)
+    {
+        if (_dead || !_initialized || _initError != 0 || _incoming.Count >= MaxRequests ||
+            _pending.Count >= MaxRequests)
+            return;
+        var packet = Build(op, node, body, task, out var unique);
+        if (expectReply) _pending.Add(unique, new Pending(_scheduler));
+        _incoming.Enqueue(packet);
+        _requests.Signal();
+    }
+
+    private Pending Queue(FuseOp op, ulong node, byte[] body, FiberTask task, out ulong unique)
+    {
+        var packet = Build(op, node, body, task, out unique);
+        var pending = new Pending(_scheduler);
+        _pending.Add(unique, pending);
+        _incoming.Enqueue(packet);
+        _requests.Signal();
+        return pending;
+    }
+
+    private byte[] Build(FuseOp op, ulong node, byte[] body, FiberTask? task, out ulong unique)
+    {
+        unique = ++_next;
+        var packet = new byte[40 + body.Length];
+        U32(packet, 0, (uint)packet.Length); U32(packet, 4, (uint)op);
+        U64(packet, 8, unique); U64(packet, 16, node);
+        if (task != null)
+        {
+            U32(packet, 24, unchecked((uint)task.Process.FSUID));
+            U32(packet, 28, unchecked((uint)task.Process.FSGID));
+            U32(packet, 32, unchecked((uint)task.Process.TGID));
+        }
+        body.CopyTo(packet, 40);
+        return packet;
+    }
+
+    private async ValueTask<FuseReply> Wait(Pending pending, FiberTask task)
+    {
+        while (pending.Reply is null)
+        {
+            if (_dead) return FuseReply.Fail(Errno.ENOTCONN);
+            var result = await pending.Ready.WaitInterruptiblyAsync(task);
+            if (result == AwaitResult.Interrupted && pending.Reply is null)
+                return FuseReply.Fail(Errno.EINTR);
+        }
+        return pending.Reply.Value;
+    }
+
+    public async ValueTask<int> Read(Engine engine, FiberTask task, LinuxFile file, ArraySegment<Iovec> iovs)
+    {
+        var capacity = Capacity(iovs);
+        if (capacity < 0) return -(int)Errno.EINVAL;
+        if (capacity == 0) return 0;
+        while (!_dead && _incoming.Count == 0)
+        {
+            if ((file.Flags & FileFlags.O_NONBLOCK) != 0) return -(int)Errno.EAGAIN;
+            _requests.Reset();
+            if (await _requests.WaitInterruptiblyAsync(task) == AwaitResult.Interrupted)
+                return -(int)Errno.EINTR;
+        }
+        if (_dead) return -(int)Errno.ENODEV;
+        var packet = _incoming.Peek();
+        if (packet.Length > capacity) return -(int)Errno.EINVAL;
+        if (!CopyOut(engine, iovs, packet)) return -(int)Errno.EFAULT;
+        _incoming.Dequeue();
+        if (_incoming.Count == 0) _requests.Reset();
+        return packet.Length;
+    }
+
+    public int Write(Engine engine, ArraySegment<Iovec> iovs)
+    {
+        var capacity = Capacity(iovs);
+        if (_dead) return -(int)Errno.ENODEV;
+        if (capacity < 16 || capacity > MaxMessage) return -(int)Errno.EINVAL;
+        var packet = new byte[capacity];
+        if (!CopyIn(engine, iovs, packet)) return -(int)Errno.EFAULT;
+        if (R32(packet, 0) != packet.Length) return -(int)Errno.EINVAL;
+        var error = unchecked((int)R32(packet, 4));
+        var unique = R64(packet, 8);
+        if (unique == 0 || error > 0 || error < -4095 || (error != 0 && packet.Length != 16))
+            return -(int)Errno.EINVAL;
+        if (!_pending.Remove(unique, out var pending)) return -(int)Errno.ENOENT;
+        var reply = new FuseReply(error, packet[16..]);
+        if (ReferenceEquals(pending, _initializing)) FinishInit(reply);
+        pending.Reply = reply;
+        pending.Ready.Signal();
+        return capacity;
+    }
+
+    private void FinishInit(FuseReply reply)
+    {
+        if (reply.Error != 0 || reply.Data.Length < 24 || R32(reply.Data, 0) != 7 || R32(reply.Data, 4) < 23)
+        {
+            _initError = reply.Error != 0 ? reply.Error : -(int)Errno.EIO;
+            return;
+        }
+        Minor = Math.Min(31u, R32(reply.Data, 4));
+        AtomicTrunc = (R32(reply.Data, 12) & (1 << 3)) != 0;
+        MaxWrite = (int)Math.Clamp(R32(reply.Data, 20), 4096u, (uint)MaxIo);
+        _initialized = true;
+    }
+
+    public void Disconnect()
+    {
+        if (_dead) return;
+        _dead = true;
+        _incoming.Clear();
+        foreach (var pending in _pending.Values)
+        {
+            pending.Reply = FuseReply.Fail(Errno.ENOTCONN);
+            pending.Ready.Signal();
+        }
+        _pending.Clear();
+        _requests.Signal();
+    }
+
+    internal static int Capacity(ArraySegment<Iovec> iovs)
+    {
+        long sum = 0;
+        foreach (var iov in iovs) sum += iov.Len;
+        return sum > int.MaxValue ? -1 : (int)sum;
+    }
+
+    internal static bool CopyOut(Engine engine, ArraySegment<Iovec> iovs, ReadOnlySpan<byte> data)
+    {
+        foreach (var iov in iovs)
+        {
+            var n = (int)Math.Min(iov.Len, (uint)data.Length);
+            if (n != 0 && !engine.CopyToUser(iov.BaseAddr, data[..n])) return false;
+            data = data[n..];
+            if (data.Length == 0) return true;
+        }
+        return data.Length == 0;
+    }
+
+    internal static bool CopyIn(Engine engine, ArraySegment<Iovec> iovs, Span<byte> data)
+    {
+        foreach (var iov in iovs)
+        {
+            var n = (int)Math.Min(iov.Len, (uint)data.Length);
+            if (n != 0 && !engine.CopyFromUser(iov.BaseAddr, data[..n])) return false;
+            data = data[n..];
+            if (data.Length == 0) return true;
+        }
+        return data.Length == 0;
+    }
+
+    internal static void U32(Span<byte> data, int offset, uint value) =>
+        BinaryPrimitives.WriteUInt32LittleEndian(data[offset..], value);
+    internal static void U64(Span<byte> data, int offset, ulong value) =>
+        BinaryPrimitives.WriteUInt64LittleEndian(data[offset..], value);
+    internal static uint R32(ReadOnlySpan<byte> data, int offset) =>
+        BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]);
+    internal static ulong R64(ReadOnlySpan<byte> data, int offset) =>
+        BinaryPrimitives.ReadUInt64LittleEndian(data[offset..]);
+}
+
+internal sealed class FuseDeviceInode : Inode, ITaskContextBoundInode
+{
+    public FuseDeviceInode(SuperBlock sb)
+    {
+        SuperBlock = sb;
+        Ino = 0x00f00001;
+        Type = InodeType.CharDev; Mode = 0x1b6;
+        Rdev = (10u << 8) | 229;
+        SetInitialLinkCount(1);
+    }
+
+    public void BindTaskContext(LinuxFile file, FiberTask task) =>
+        file.PrivateData ??= new FuseConnection(task.CommonKernel);
+    public override void Release(LinuxFile file)
+    {
+        (file.PrivateData as FuseConnection)?.Disconnect();
+        file.PrivateData = null;
+    }
+
+    public override ValueTask<int> ReadV(Engine engine, LinuxFile file, FiberTask? task, ArraySegment<Iovec> iovs,
+        long offset, int flags) =>
+        task != null && file.PrivateData is FuseConnection connection
+            ? connection.Read(engine, task, file, iovs) : ValueTask.FromResult(-(int)Errno.EBADF);
+    public override ValueTask<int> WriteV(Engine engine, LinuxFile file, FiberTask? task, ArraySegment<Iovec> iovs,
+        long offset, int flags) => ValueTask.FromResult(file.PrivateData is FuseConnection connection
+            ? connection.Write(engine, iovs) : -(int)Errno.EBADF);
+    public override short Poll(LinuxFile file, short events) =>
+        file.PrivateData is not FuseConnection connection || connection.IsDead ? (short)8 :
+            (short)(events & (connection.HasRequests ? 5 : 4));
+}

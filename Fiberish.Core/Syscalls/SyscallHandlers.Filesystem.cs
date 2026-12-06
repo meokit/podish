@@ -169,6 +169,8 @@ public partial class SyscallManager
         var dentry = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             (int)mode, true);
+        if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
+            return await fuseDir.MkdirAsync(fuseTask, dentry, create.Mode);
         var mkdirRc = parentLoc.Dentry.Inode!.Mkdir(dentry, create.Mode, create.Uid, create.Gid);
         if (mkdirRc == 0)
             InotifyEvents.Raise(parentLoc.Dentry.Inode, LinuxConstants.IN_CREATE | LinuxConstants.IN_ISDIR,
@@ -346,6 +348,8 @@ public partial class SyscallManager
 
         // Check if empty (only . and .. entries)
         var task = engine.Owner as FiberTask;
+        if (parentLoc.Dentry!.Inode is FuseInode fuseDir && task != null)
+            return await fuseDir.RemoveAsync(task, name, true);
         var entries = task != null && targetLoc.Dentry.Inode is IContextualDirectoryInode contextualDirectory
             ? contextualDirectory.GetEntries(task)
             : targetLoc.Dentry.Inode.GetEntries();
@@ -398,6 +402,8 @@ public partial class SyscallManager
         var dentry = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             (int)mode, true);
+        if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
+            return await fuseDir.MkdirAsync(fuseTask, dentry, create.Mode);
         return parentLoc.Dentry.Inode!.Mkdir(dentry, create.Mode, create.Uid, create.Gid);
     }
 
@@ -735,6 +741,8 @@ public partial class SyscallManager
             // Rmdir unbinds the dentry, so keep the inode before the mutation.
             var removedDirInode = targetLoc.Dentry.Inode;
             var task = engine.Owner as FiberTask;
+            if (parentLoc.Dentry!.Inode is FuseInode fuseDir && task != null)
+                return await fuseDir.RemoveAsync(task, name, true);
             var entries = task != null && targetLoc.Dentry.Inode is IContextualDirectoryInode contextualDirectory
                 ? contextualDirectory.GetEntries(task)
                 : targetLoc.Dentry.Inode.GetEntries();
@@ -774,6 +782,8 @@ public partial class SyscallManager
 
         var unlinkRuntime = removedFileInodeAt.SuperBlock?.MemoryContext?.Inotify;
         using var unlinkSuppress = unlinkRuntime?.SuspendFinalization(removedFileInodeAt) ?? default;
+        if (parentLoc.Dentry!.Inode is FuseInode fuseDir2 && taskForUnlinkAt != null)
+            return await fuseDir2.RemoveAsync(taskForUnlinkAt, name, false);
         var unlinkRc = parentLoc.Dentry!.Inode!.Unlink(name);
         if (unlinkRc < 0)
             return unlinkRc;
@@ -1872,6 +1882,8 @@ LocResolvedUtimens64:
 
         var runtime = removedFileInode.SuperBlock?.MemoryContext?.Inotify;
         using var suppress = runtime?.SuspendFinalization(removedFileInode) ?? default;
+        if (parentLoc.Dentry!.Inode is FuseInode fuseDir && task != null)
+            return await fuseDir.RemoveAsync(task, name, false);
         var unlinkRc2 = parentLoc.Dentry!.Inode!.Unlink(name);
         if (unlinkRc2 < 0)
             return unlinkRc2;
@@ -1922,6 +1934,8 @@ LocResolvedUtimens64:
 
         var f = GetIoFD(fd);
         if (f == null || f.OpenedInode == null) return ValueTask.FromResult(-(int)Errno.EBADF);
+        if (f.OpenedInode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
+            return FuseGetdents64(engine, f, fuseDir, fuseTask, bufAddr, count);
 
         try
         {
@@ -2622,6 +2636,9 @@ LocResolvedUtimens64:
 
             return 0;
         }
+
+        if (fstype == "fuse" || fstype.StartsWith("fuse.", StringComparison.Ordinal))
+            return MountFuse(engine.Owner as FiberTask, sourceText, fstype, flags, dataString, targetLoc);
 
         // Regular mount (non-bind): converge to fs context + detached mount path
         var mountFlags = flags & MountFlagMask;

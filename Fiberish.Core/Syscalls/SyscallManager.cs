@@ -468,6 +468,7 @@ public partial class SyscallManager
             var attachRc = AttachDetachedMount(devptsMount, ptsLoc);
             if (attachRc != 0)
                 Logger.LogWarningDeferred("Failed to mount devpts at /dev/pts: rc={Rc}", $"{attachRc}");
+            RegisterVirtualCharacterDevice("fuse", sb => new FuseDeviceInode(sb));
         }
         else
         {
@@ -1616,6 +1617,12 @@ public partial class SyscallManager
                 {
                     handled = true;
                     immediate = true;
+                }
+                else if (fiberTask != null && IsFuseQuerySyscall(operation) &&
+                         Mounts.Any(m => m.SB is FuseSuperBlock))
+                {
+                    handled = true;
+                    retTask = DispatchFuseQuerySyscall(number, operation, engine, args.ToArray(), sizes, fiberTask);
                 }
                 else
                     retTask = isAArch64

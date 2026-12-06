@@ -571,6 +571,12 @@ public partial class SyscallManager
                 dentry = new Dentry(name, null, parentDentry, parentDentry.SuperBlock);
                 var create = DacPolicy.ComputeCreationMetadata(sm.CurrentTask?.Process, parentDentry.Inode,
                     (int)mode, false);
+                if (parentDentry.Inode is FuseInode fuseParent && task != null && parentMount != null)
+                {
+                    pending = sm.OpenFuseFileAsync(fuseParent, task, dentry, parentMount,
+                        (FileFlags)flags, true, create.Mode);
+                    return 0;
+                }
                 var createRc2 = parentDentry.Inode.Create(dentry, create.Mode, create.Uid, create.Gid);
                 if (createRc2 < 0)
                     return createRc2;
@@ -634,6 +640,12 @@ public partial class SyscallManager
                     if (mount != null && mount.IsReadOnly && dentry.Inode?.Type != InodeType.Fifo)
                         return -(int)Errno.EROFS;
             }
+        }
+
+        if (dentry?.Inode is FuseInode fuse && mount != null && task != null)
+        {
+            pending = sm.OpenFuseFileAsync(fuse, task, dentry, mount, (FileFlags)flags, false);
+            return 0;
         }
 
         try
