@@ -611,7 +611,9 @@ public sealed class DirectVulkanShaderTargetTests
                 continue;
             }
             Assert.Equal(16u, shader!.Stage);
-            Assert.Equal(2, shader.Samples.Length);
+            bool pcf = module.Groups[1].Value.Contains("pcf");
+            Assert.Equal(pcf ? 3 : 2, shader.Samples.Length);
+            if (pcf) Assert.Contains(new DirectVulkanShaderValidator.SampleRequirement(new(0, 9, 0), null, 1, 16, Compare: true), shader.Samples);
             Assert.Contains(new DirectVulkanShaderValidator.SampleRequirement(new(0, 3, 0), null, 1, 16, Compare: true), shader.Samples);
             Assert.Contains(new DirectVulkanShaderValidator.SampleRequirement(new(0, 7, 0), null, 1, 16), shader.Samples);
         }

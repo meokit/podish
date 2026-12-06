@@ -2283,3 +2283,21 @@ comparison results in G and B. All 1024 pixels match both
 comparison and raw depth oracles for D16/D32 across all three
 render scopes. The unsupported fixture tests nonzero explicit
 LOD instead of rejecting the whole explicit opcode.
+
+### Native PCF
+
+The depth linear-filter bit is now intersected with the actual
+native sampled-linear format capability. A linear comparison
+sampler still requires the independent native depth-comparison
+bit, a valid typed depth view and the existing nearest-mip,
+LOD-zero, normalized clamp-to-edge sampler constraints. Ordinary
+linear depth samples also use the real format gate.
+
+Both D16 and D32 on KosmicKrisp report linear filtering. The
+hardware PCF fixture samples at exact boundaries of four adjacent
+texels of the previously rendered depth image, exercising implicit
+nearest and explicit LOD0 linear compare, plus ordinary linear
+raw depth. Its CPU oracle independently calculates the four
+comparison weights and verifies 1024 native output pixels,
+including fractional edge values. The format-gated path skips PCF
+if the native linear capability is absent, not simulating it.

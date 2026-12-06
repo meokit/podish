@@ -189,7 +189,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         else if (s.FormatProperties != 0 && DepthFormat(format))
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
-            uint optimal = U32(p, 4) & (DepthOnlyFormat(format) ? 0x8201u : 0x8200u);
+            uint optimal = U32(p, 4) & (DepthOnlyFormat(format) ? 0x9201u : 0x8200u);
             p.Clear(); Put32(p, 4, optimal);
         }
         if (NativeMaintenance1(s, physical) == NativeMaintenance1Path.None)
@@ -289,9 +289,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             features.Clear();
             fixed (byte* p = features)
                 ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, p);
-            // Nearest sampling only; the legacy linear filter feature is
-            // deliberately not exposed or used for these depth images.
-            d.ExtraTextureFeatures.Add(format, U32(features, 4) & 0x8201u);
+            // Native sampled-linear feature gates hardware depth compare
+            // filtering at descriptor consumption.
+            d.ExtraTextureFeatures.Add(format, U32(features, 4) & 0x9201u);
             if ((U32(features, 4) & 1) != 0 && NativeDepthComparison(s, physical, format))
                 d.DepthComparisonFormats.Add(format);
         }

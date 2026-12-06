@@ -91,10 +91,12 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
         if (hdr)
             CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
     }
+    bool pcf = false;
     if (depthOnly) {
         VkFormatProperties fp;
         VkImageFormatProperties ip;
         vkGetPhysicalDeviceFormatProperties(physical, depthFormat, &fp);
+        pcf = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
         CHECK((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) && !fp.linearTilingFeatures);
         CHECK(vkGetPhysicalDeviceImageFormatProperties(
                   physical, depthFormat, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
@@ -650,12 +652,14 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
         }
     }
     vkUnmapMemory(device, memory);
+    if (depthOnly && !pcf)
+        line("SKIP: native depth format has no linear filtering; nearest compare remains verified");
     if (depthOnly)
         CHECK(sample_rendered_image(loader, device, queue, pool, images[count], views[count], images[0], views[0],
-                                    buffer, memory, flags, false) == 0);
+                                    buffer, memory, flags, false, pcf) == 0);
     if (hdr) {
         CHECK(sample_rendered_image(loader, device, queue, pool, images[1], views[1], images[0], views[0], buffer,
-                                    memory, flags, true) == 0);
+                                    memory, flags, true, false) == 0);
         line("PASS: native RGBA16F all 4096 half-float channel words, negative and above-one values");
     }
     vkDestroyPipeline(device, pipeline, NULL);

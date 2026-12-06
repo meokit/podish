@@ -6,7 +6,7 @@
 
 static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, VkCommandPool pool, VkImage depth,
                                  VkImageView depthView, VkImage output, VkImageView outputView, VkBuffer readback,
-                                 VkDeviceMemory memory, VkMemoryPropertyFlags flags, bool hdr) {
+                                 VkDeviceMemory memory, VkMemoryPropertyFlags flags, bool hdr, bool pcf) {
     LOAD(vkCreateSampler);
     LOAD(vkDestroySampler);
     LOAD(vkCreateDescriptorSetLayout);
@@ -41,7 +41,7 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
     LOAD(vkMapMemory);
     LOAD(vkUnmapMemory);
     LOAD(vkInvalidateMappedMemoryRanges);
-    VkSampler samplers[2];
+    VkSampler samplers[3] = {0};
     VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
                               .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                               .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -50,11 +50,19 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
                               .compareOp = VK_COMPARE_OP_LESS};
     CHECK(vkCreateSampler(device, &si, NULL, &samplers[0]) == VK_SUCCESS);
     si.compareEnable = hdr;
+    if (pcf)
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
     CHECK(vkCreateSampler(device, &si, NULL, &samplers[1]) == VK_SUCCESS);
-    VkDescriptorSetLayoutBinding bindings[2] = {
+    if (pcf) {
+        si.compareEnable = VK_TRUE;
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+        CHECK(vkCreateSampler(device, &si, NULL, &samplers[2]) == VK_SUCCESS);
+    }
+    VkDescriptorSetLayoutBinding bindings[3] = {
         {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
-        {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
-    unsigned bindingCount = hdr ? 1 : 2;
+        {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+        {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
+    unsigned bindingCount = hdr ? 1 : pcf ? 3 : 2;
     VkDescriptorSetLayoutCreateInfo dli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                            .bindingCount = bindingCount,
                                            .pBindings = bindings};
@@ -71,9 +79,10 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
                                        .pSetLayouts = &dsl};
     VkDescriptorSet set;
     CHECK(vkAllocateDescriptorSets(device, &dai, &set) == VK_SUCCESS);
-    VkDescriptorImageInfo infos[2] = {{samplers[0], depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                      {samplers[1], depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-    VkWriteDescriptorSet writes[2];
+    VkDescriptorImageInfo infos[3] = {{samplers[0], depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                      {samplers[1], depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                      {samplers[2], depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    VkWriteDescriptorSet writes[3];
     for (unsigned i = 0; i < bindingCount; i++)
         writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                            .dstSet = set,
@@ -122,8 +131,8 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
                                    .pCode = input_attachment_vert,
                                    .codeSize = sizeof(input_attachment_vert)};
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
-    sm.pCode = hdr ? hdr_sample_frag : depth_shadow_frag;
-    sm.codeSize = hdr ? sizeof(hdr_sample_frag) : sizeof(depth_shadow_frag);
+    sm.pCode = hdr ? hdr_sample_frag : pcf ? depth_shadow_pcf_frag : depth_shadow_frag;
+    sm.codeSize = hdr ? sizeof(hdr_sample_frag) : pcf ? sizeof(depth_shadow_pcf_frag) : sizeof(depth_shadow_frag);
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -232,7 +241,7 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
             .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memory, .size = VK_WHOLE_SIZE};
         CHECK(vkInvalidateMappedMemoryRanges(device, 1, &mr) == VK_SUCCESS);
     }
-    unsigned occluded = 0;
+    unsigned occluded = 0, fractional = 0;
     for (unsigned y = 0; y < 32; y++)
         for (unsigned x = 0; x < 32; x++) {
             float px = x + .5f, py = y + .5f;
@@ -245,11 +254,27 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
                     int diff = (int)((pixels[y * 32 + x] >> (ch * 8)) & 255) - (int)((expect >> (ch * 8)) & 255);
                     CHECK(diff >= -1 && diff <= 1);
                 }
+            } else if (pcf) {
+                unsigned lit = 0;
+                for (unsigned dy = 0; dy < 2; dy++)
+                    for (unsigned dx = 0; dx < 2; dx++) {
+                        float sx = (x + dx < 32 ? x + dx : 31) + .5f, sy = (y + dy < 32 ? y + dy : 31) + .5f;
+                        bool occludedTap = sy >= 4 && sy < 28 && sx >= 4 + (sy - 4) * .5f && sx < 28 - (sy - 4) * .5f;
+                        lit += !occludedTap;
+                    }
+                uint32_t actual = pixels[y * 32 + x],
+                         expected = inside ? (patch ? 0xff000000u : 0xff000040u) : 0xff00ffffu;
+                CHECK((actual & 0xff00ffffu) == expected);
+                int diff = (int)((actual >> 16) & 255) - (int)((lit * 255 + 2) / 4);
+                CHECK(diff >= -1 && diff <= 1);
+                fractional += lit > 0 && lit < 4;
             } else
                 CHECK(pixels[y * 32 + x] == (inside ? (patch ? 0xff000000u : 0xff000040u) : 0xffffffffu));
             occluded += inside;
         }
     CHECK(occluded == 288);
+    if (pcf)
+        CHECK(fractional > 0);
     vkUnmapMemory(device, memory);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyFramebuffer(device, frame, NULL);
@@ -257,10 +282,14 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
     vkDestroyPipelineLayout(device, layout, NULL);
     vkDestroyDescriptorPool(device, dp, NULL);
     vkDestroyDescriptorSetLayout(device, dsl, NULL);
-    for (unsigned i = 0; i < 2; i++)
+    for (unsigned i = 0; i < (pcf ? 3u : 2u); i++)
         vkDestroySampler(device, samplers[i], NULL);
-    line(hdr ? "PASS: native RGBA16F rendered values sampled into RGBA8, 1024 HDR-to-color pixels"
-             : "PASS: actual depth attachment -> raw depth and implicit/explicit compare sampler, 288 occluded / 736 "
-               "lit pixels");
+    if (pcf)
+        line("PASS: native hardware PCF, 1024 four-tap comparison pixels including fractional edge values");
+    else
+        line(hdr ? "PASS: native RGBA16F rendered values sampled into RGBA8, 1024 HDR-to-color pixels"
+                 : "PASS: actual depth attachment -> raw depth and implicit/explicit compare sampler, 288 occluded / "
+                   "736 "
+                   "lit pixels");
     return 0;
 }
