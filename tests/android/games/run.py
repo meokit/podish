@@ -565,9 +565,6 @@ def main():
     try:
         if backend.get("status")=="NOT_SUPPORTED":
             status="NOT_SUPPORTED"
-        elif args.backend == "native-zink" and game["id"] in LOCAL_EXPORT_SLUGS and not args.preflight_only:
-            status="NOT_SUPPORTED"
-            error="Godot Compatibility export requires GLES3; this native Zink bridge currently negotiates GLES2 only"
         elif args.backend == "native-vulkan" and not (
                 game["id"] == "godot-squash" and args.local_export_manifest):
             error="Trusted direct Vulkan admission needs the pinned local Vulkan export; no other game renderer has been selected and verified"

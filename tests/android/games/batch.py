@@ -60,8 +60,6 @@ def main():
             row["status"]="NOT_SUPPORTED"
         elif args.backend=="native-vulkan" and not local:
             row["reason"]="Direct Vulkan renderer requires the pinned local export"
-        elif args.backend=="native-zink" and gid in LOCAL_EXPORT_SLUGS and not args.preflight_only:
-            row.update(status="NOT_SUPPORTED",reason="Godot Compatibility requires GLES3; native Zink currently negotiates GLES2 only")
         elif boot_blocker:
             row["reason"]=f"Shared backend gate blocked by {boot_blocker}"
         elif not backend["adapter"] or (not game.get("sha256") and not local):

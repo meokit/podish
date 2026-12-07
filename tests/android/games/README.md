@@ -210,8 +210,9 @@ Compatibility/Mobile profiles, with the modified settings hash recorded. The eng
 adapter version are logged at runtime; the Vulkan variant exits on
 a Compatibility fallback. The runner still requires actual Vulkan
 backend evidence and game pixels, not merely the renderer settings.
-Godot Compatibility requires GLES3; the current native Zink bridge
-negotiates GLES2 only, so that particular combination is NOT_SUPPORTED.
+Native Zink supports GLES 3.0 Compatibility without transform feedback
+(returning `GL_INVALID_OPERATION` on TF calls), so `squash-gles.apk` and
+`tps-gles.apk` run normally on `native-zink` without preflight short-circuiting.
 
 ```sh
 python3 "$games/export_godot.py" \
