@@ -482,8 +482,17 @@ internal sealed unsafe partial class AngleDevice
     private int DrawElementsInstanced(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
         DrawElements(context, proc, GlDrawElementsInstanced, a[0], (int)a[1], a[2], a.Pointer(3), (int)a[4], 0, 0, guest);
 
-    private int DrawRangeElements(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
-        DrawElements(context, proc, GlDrawRangeElements, a[0], (int)a[3], a[4], a.Pointer(5), 1, a[1], a[2], guest);
+    private int DrawRangeElements(Context context, nint proc, GlesArgs a, GuestMemory guest)
+    {
+        // The range is a hint for a valid draw; neither ES3 nor ES2
+        // requires drivers to check every index against it. Keep the
+        // end/start validation, guest-memory marshalling and the outer
+        // native reader/writer draw lifetime handling.
+        bool es2 = context.Version == 2;
+        return DrawElements(context, es2 ? Gl("glDrawElements") : proc,
+            es2 ? GlDrawElements : GlDrawRangeElements, a[0], (int)a[3], a[4],
+            a.Pointer(5), 1, a[1], a[2], guest);
+    }
 
     private int DrawElements(Context context, nint proc, int op, uint mode, int count, uint type,
         ulong address, int instances, uint start, uint end, GuestMemory guest)
