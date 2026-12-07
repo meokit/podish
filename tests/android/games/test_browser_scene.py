@@ -12,6 +12,14 @@ spec.loader.exec_module(scene)
 
 
 class BrowserSceneTests(unittest.TestCase):
+    def test_explicit_scene_step_limit_keeps_defaults_and_bounds(self):
+        self.assertEqual(scene.scene_step_limit(False),16)
+        self.assertEqual(scene.scene_step_limit(True),64)
+        self.assertEqual(scene.scene_step_limit(False,32),32)
+        for value in (0,65,-1,True,1.5):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                scene.scene_step_limit(False,value)
+
     def test_review_must_match_request_and_target_bounds(self):
         request={"game":"shattered","scene_id":"test","step":0,"image":"test.png",
                  "sha256":"abc","guest_size":[960,540]}

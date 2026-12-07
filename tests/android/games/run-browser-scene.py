@@ -78,6 +78,15 @@ def region_matches(before,after,box):
         return first.convert("RGB").crop(tuple(box)).tobytes()==second.convert("RGB").crop(tuple(box)).tobytes()
 
 
+def scene_step_limit(q03,requested=None):
+    """Bound review actions while allowing an explicit longer game scene."""
+    if requested is None:
+        return 64 if q03 else 16
+    if type(requested)!=int or not 1<=requested<=64:
+        raise ValueError("Scene step limit must be 1..64")
+    return requested
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--game",choices=[g["id"] for g in CATALOG["games"] if g.get("sha256") and g.get("renderer_modes")==["gles"]],required=True)
@@ -93,6 +102,8 @@ def main():
                    help="With scheduled HOME only: collect once on independently reviewed gameplay before real guest HOME/reentry, not after")
     p.add_argument("--cts-immersive-confirmed",action="store_true",
                    help="Disposable guest only: CTS pre-confirmation of one-time fullscreen tutorial")
+    p.add_argument("--scene-max-steps",type=int,
+                   help="Explicit bounded review action limit 1..64 (default 16, or 64 for Q03)")
     for n in ("out","apk","build-tools","wwwroot","base-image","chrome"):
         p.add_argument("--"+n,type=lambda s:Path(s).expanduser().resolve(),required=True)
     a=p.parse_args()
@@ -107,6 +118,10 @@ def main():
         p.error("Scheduled HOME hold requires a scheduled heartbeat and 10..90 seconds")
     if a.q03_sample_before_scheduled_home and a.q03_scheduled_home_heartbeat is None:
         p.error("Pre-HOME sample requires --q03-scheduled-home-heartbeat")
+    try:
+        step_limit=scene_step_limit(a.q03,a.scene_max_steps)
+    except ValueError as error:
+        p.error(str(error))
     home_hold=a.q03_scheduled_home_hold_seconds or 30
     a.out.mkdir(parents=True)
     game=next(g for g in CATALOG["games"] if g["id"]==a.game)
@@ -114,7 +129,7 @@ def main():
     a.timeout=None;a.dismiss_system_dialog=True
     cfg={"backend":"browser-angle","game":game,"apk_sha256":digest(a.apk),
          "git":subprocess.check_output(["git","rev-parse","HEAD"],text=True,cwd=REPO).strip(),
-         "trial":"operator_reviewed_game_scene_smoke","performance":"N/A",
+         "trial":"operator_reviewed_game_scene_smoke","performance":"N/A","scene_max_steps":step_limit,
          "cts_immersive_confirmed":a.cts_immersive_confirmed}
     if a.cts_immersive_confirmed:
         cfg["cts_immersive_reference"]="https://android.googlesource.com/platform/cts.git/+/0c55e5e18e604b0b890dc73e2d63a0cd6f2b1159%5E%21/"
@@ -226,7 +241,7 @@ def main():
             actions.append({"request":request,"result":"focus_scene_changed_no_touch"})
             step+=1;request=None
         if request is None:
-            if step>=(64 if a.q03 else 16):
+            if step>=step_limit:
                 config["scene_stop_reason"]="bounded step limit";return True
             path=picture(f"scene-{step:02d}.png")
             with Image.open(path) as image:
