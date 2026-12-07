@@ -169,10 +169,12 @@ int main(void) {
         EGLint bits, conformant;
         CHECK(eglGetConfigAttrib(d, cfg, EGL_SURFACE_TYPE, &bits) && bits == EGL_PBUFFER_BIT);
         CHECK(eglGetConfigAttrib(d, cfg, EGL_CONFORMANT, &conformant));
-        if (getenv("PODISH_EXPECT_ES2_ONLY"))
+        if (getenv("PODISH_EXPECT_ES2_ONLY") || getenv("PODISH_EXPECT_ES3"))
             CHECK(conformant == 0);
         CHECK(eglCreateWindowSurface(d, cfg, 0, NULL) == EGL_NO_SURFACE && eglGetError() == EGL_BAD_MATCH);
     }
+    if (getenv("PODISH_EXPECT_ES3"))
+        CHECK(renderable & EGL_OPENGL_ES3_BIT);
     if (getenv("PODISH_EXPECT_ES2_ONLY")) {
         CHECK(renderable == EGL_OPENGL_ES2_BIT);
         const EGLint es3[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};

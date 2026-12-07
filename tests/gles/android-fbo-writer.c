@@ -166,14 +166,20 @@ int main(void) {
     CHECK(d && eglInitialize(d, NULL, NULL));
     EGLConfig cfg;
     EGLint n;
-    const EGLint ca[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
+    const int es3 = getenv("PODISH_TEST_ES3") != NULL;
+    const EGLint ca[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                         es3 ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_ES2_BIT, EGL_NONE};
     CHECK(eglChooseConfig(d, ca, &cfg, 1, &n) && n == 1);
     const EGLint pa[] = {EGL_WIDTH, WIDTH, EGL_HEIGHT, HEIGHT, EGL_NONE};
     pbuffer = eglCreatePbufferSurface(d, cfg, pa);
     CHECK(pbuffer);
-    const EGLint ctx[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    const EGLint ctx[] = {EGL_CONTEXT_CLIENT_VERSION, es3 ? 3 : 2, EGL_NONE};
     context = eglCreateContext(d, cfg, EGL_NO_CONTEXT, ctx);
     CHECK(context && eglMakeCurrent(d, pbuffer, pbuffer, context));
+    if (es3) {
+        CHECK(strstr((const char*)glGetString(GL_VERSION), "OpenGL ES 3.0"));
+        puts("PASS: GLES3 writable PGR1 context");
+    }
     // Skia wraps the default RGBA8 Android window as a render target.
     // GLES2 needs the OES_rgb8_rgba8 capability, not just a working RGBA
     // texture. Check both actual renderbuffer formats before probing PGR1.
@@ -198,7 +204,7 @@ int main(void) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteRenderbuffers(1, &cap_rb);
     glDeleteFramebuffers(1, &cap_fbo);
-    puts("PASS: native GLES2 OES_rgb8_rgba8 capability and both actual renderbuffer formats");
+    puts("PASS: native OES_rgb8_rgba8 capability and both actual renderbuffer formats");
     PFNEGLCREATEIMAGEKHRPROC create = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
     PFNEGLDESTROYIMAGEKHRPROC destroy = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
     void (*bindimage)(GLenum, void*) = (void (*)(GLenum, void*))eglGetProcAddress("glEGLImageTargetTexture2DOES");

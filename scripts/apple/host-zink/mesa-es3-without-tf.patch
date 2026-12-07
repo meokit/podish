@@ -1,0 +1,216 @@
+diff --git a/src/gallium/include/pipe/p_defines.h b/src/gallium/include/pipe/p_defines.h
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -1026,6 +1026,8 @@
+    unsigned max_texture_2d_size;
+    unsigned max_texture_3d_levels;
+    unsigned max_texture_cube_levels;
++   /* Private Podish Host Zink ES 3.0 compatibility profile. */
++   bool podish_es3_without_tf;
+    unsigned max_stream_output_buffers;
+    unsigned max_texture_array_layers;
+    unsigned max_stream_output_separate_components;
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -975,6 +975,15 @@
+    caps->max_stream_output_buffers =
+       screen->info.have_EXT_transform_feedback ?
+       screen->info.tf_props.maxTransformFeedbackBuffers : 0;
++#ifdef __APPLE__
++   /* Do not pretend that stream output exists. The state tracker may expose
++    * ES 3.0 only if every other normal version predicate is satisfied. */
++   caps->podish_es3_without_tf = !caps->max_stream_output_buffers;
++   if (caps->podish_es3_without_tf) {
++      caps->max_stream_output_separate_components = 0;
++      caps->max_stream_output_interleaved_components = 0;
++   }
++#endif
+    caps->stream_output_pause_resume =
+    caps->stream_output_interleave_buffers = screen->info.have_EXT_transform_feedback;
+
+diff --git a/src/mesa/main/consts_exts.h b/src/mesa/main/consts_exts.h
+--- a/src/mesa/main/consts_exts.h
++++ b/src/mesa/main/consts_exts.h
+@@ -454,6 +454,8 @@
+     */
+    GLbitfield DriverSupportedPrimMask;
+
++   bool PodishES3WithoutTF;
++
+    GLuint MaxTextureMbytes;      /**< Max memory per image, in MB */
+    GLuint MaxTextureSize;        /**< Max 1D/2D texture size, in pixels*/
+    GLuint Max3DTextureLevels;    /**< Max mipmap levels for 3D textures */
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -438,6 +438,7 @@
+    c->MaxProgramTextureGatherOffset =
+       screen->caps.max_texture_gather_offset;
+
++   c->PodishES3WithoutTF = screen->caps.podish_es3_without_tf;
+    c->MaxTransformFeedbackBuffers =
+       screen->caps.max_stream_output_buffers;
+    c->MaxTransformFeedbackBuffers = MIN2(c->MaxTransformFeedbackBuffers,
+diff --git a/src/mesa/main/version.c b/src/mesa/main/version.c
+--- a/src/mesa/main/version.c
++++ b/src/mesa/main/version.c
+@@ -500,7 +500,9 @@
+                          extensions->EXT_texture_array &&
+                          extensions->EXT_texture_shared_exponent &&
+                          extensions->EXT_texture_sRGB &&
+-                         extensions->EXT_transform_feedback &&
++                         (extensions->EXT_transform_feedback ||
++                          (consts->PodishES3WithoutTF &&
++                           !consts->MaxTransformFeedbackBuffers)) &&
+                          extensions->ARB_draw_instanced &&
+                          extensions->ARB_instanced_arrays &&
+                          extensions->ARB_uniform_buffer_object &&
+@@ -516,6 +518,7 @@
+       consts->Program[MESA_SHADER_COMPUTE].MaxAtomicBuffers &&
+       consts->Program[MESA_SHADER_COMPUTE].MaxImageUniforms;
+    const bool ver_3_1 = (ver_3_0 &&
++                         extensions->EXT_transform_feedback &&
+                          consts->MaxVertexAttribStride >= 2048 &&
+                          extensions->ARB_arrays_of_arrays &&
+                          es31_compute_shader &&
+diff --git a/src/mesa/main/get.c b/src/mesa/main/get.c
+--- a/src/mesa/main/get.c
++++ b/src/mesa/main/get.c
+@@ -549,7 +549,13 @@
+ EXTRA_EXT(ARB_seamless_cube_map);
+ EXTRA_EXT(ARB_sync);
+ EXTRA_EXT(ARB_vertex_shader);
+-EXTRA_EXT(EXT_transform_feedback);
++/* TF limits (zero without stream output) and rasterizer discard remain
++ * queryable in ES 3.0 even when the TF extension is not advertised. */
++static const int extra_EXT_transform_feedback[] = {
++   EXT(EXT_transform_feedback),
++   EXTRA_API_ES3,
++   EXTRA_END
++};
+ EXTRA_EXT(ARB_transform_feedback3);
+ EXTRA_EXT(ARB_vertex_program);
+ EXTRA_EXT2(ARB_vertex_program, ARB_fragment_program);
+diff --git a/src/mesa/main/transformfeedback.c b/src/mesa/main/transformfeedback.c
+--- a/src/mesa/main/transformfeedback.c
++++ b/src/mesa/main/transformfeedback.c
+@@ -477,6 +477,11 @@
+ _mesa_BeginTransformFeedback(GLenum mode)
+ {
+    GET_CURRENT_CONTEXT(ctx);
++   if (ctx->Const.PodishES3WithoutTF && _mesa_is_gles3(ctx)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "glBeginTransformFeedback(transform feedback unavailable)");
++      return;
++   }
++
+    begin_transform_feedback(ctx, mode, false);
+ }
+
+@@ -531,6 +536,11 @@
+ {
+    struct gl_transform_feedback_object *obj;
+    GET_CURRENT_CONTEXT(ctx);
++   if (ctx->Const.PodishES3WithoutTF && _mesa_is_gles3(ctx)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "glEndTransformFeedback(transform feedback unavailable)");
++      return;
++   }
++
+
+    obj = ctx->TransformFeedback.CurrentObject;
+
+@@ -920,6 +930,11 @@
+    struct gl_shader_program *shProg;
+    GLint i;
+    GET_CURRENT_CONTEXT(ctx);
++   if (ctx->Const.PodishES3WithoutTF && _mesa_is_gles3(ctx)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "glTransformFeedbackVaryings(transform feedback unavailable)");
++      return;
++   }
++
+
+    /* From the ARB_transform_feedback2 specification:
+     * "The error INVALID_OPERATION is generated by TransformFeedbackVaryings
+@@ -1003,6 +1018,11 @@
+    const struct gl_shader_program *shProg;
+    struct gl_program_resource *res;
+    GET_CURRENT_CONTEXT(ctx);
++   if (ctx->Const.PodishES3WithoutTF && _mesa_is_gles3(ctx)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "glGetTransformFeedbackVarying(transform feedback unavailable)");
++      return;
++   }
++
+
+    shProg = _mesa_lookup_shader_program_err(ctx, program,
+                                             "glGetTransformFeedbackVarying");
+@@ -1099,6 +1119,11 @@
+ _mesa_GenTransformFeedbacks(GLsizei n, GLuint *names)
+ {
+    GET_CURRENT_CONTEXT(ctx);
++   if (ctx->Const.PodishES3WithoutTF && _mesa_is_gles3(ctx)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "glGenTransformFeedbacks(transform feedback unavailable)");
++      return;
++   }
++
+
+    /* GenTransformFeedbacks should just reserve the object names that a
+     * subsequent call to BindTransformFeedback should actively create. For
+@@ -1133,6 +1158,11 @@
+ {
+    struct gl_transform_feedback_object *obj;
+    GET_CURRENT_CONTEXT(ctx);
++   if (ctx->Const.PodishES3WithoutTF && _mesa_is_gles3(ctx)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "glIsTransformFeedback(transform feedback unavailable)");
++      return GL_FALSE;
++   }
++
+
+    ASSERT_OUTSIDE_BEGIN_END_WITH_RETVAL(ctx, GL_FALSE);
+
+@@ -1180,6 +1210,11 @@
+ _mesa_BindTransformFeedback(GLenum target, GLuint name)
+ {
+    GET_CURRENT_CONTEXT(ctx);
++   if (ctx->Const.PodishES3WithoutTF && _mesa_is_gles3(ctx)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "glBindTransformFeedback(transform feedback unavailable)");
++      return;
++   }
++
+
+    if (target != GL_TRANSFORM_FEEDBACK) {
+       _mesa_error(ctx, GL_INVALID_ENUM, "glBindTransformFeedback(target)");
+@@ -1205,6 +1240,11 @@
+ {
+    GLint i;
+    GET_CURRENT_CONTEXT(ctx);
++   if (ctx->Const.PodishES3WithoutTF && _mesa_is_gles3(ctx)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "glDeleteTransformFeedbacks(transform feedback unavailable)");
++      return;
++   }
++
+
+    if (n < 0) {
+       _mesa_error(ctx, GL_INVALID_VALUE, "glDeleteTransformFeedbacks(n < 0)");
+@@ -1269,6 +1309,11 @@
+ {
+    struct gl_transform_feedback_object *obj;
+    GET_CURRENT_CONTEXT(ctx);
++   if (ctx->Const.PodishES3WithoutTF && _mesa_is_gles3(ctx)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "glPauseTransformFeedback(transform feedback unavailable)");
++      return;
++   }
++
+
+    obj = ctx->TransformFeedback.CurrentObject;
+
+@@ -1320,5 +1365,10 @@
+ {
+    struct gl_transform_feedback_object *obj;
+    GET_CURRENT_CONTEXT(ctx);
++   if (ctx->Const.PodishES3WithoutTF && _mesa_is_gles3(ctx)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "glResumeTransformFeedback(transform feedback unavailable)");
++      return;
++   }
++
+
+    obj = ctx->TransformFeedback.CurrentObject;

@@ -143,6 +143,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         internal uint Error;
         internal bool Deleted;
         internal bool ZinkMipmapsPending;
+        internal bool? SupportsTransformFeedback;
         internal ManagedFramebufferState? Managed;
         internal LinearReadContext? LinearReader;
         internal byte[][]? ReaderExtensions;
@@ -228,6 +229,8 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                         }
                         else if (op >= GlEs3First && (!extended || context.Version < 3))
                             value = UnsupportedGl(context, op);
+                        else if (context.SupportsTransformFeedback == false && IsTransformFeedbackCall(op, args))
+                            value = RejectTransformFeedback(context, op);
                         else if (op == GlFinish)
                         {
                             if (context.Managed != null) DispatchManagedGl(context, op, args, guest, out _);
@@ -573,6 +576,12 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         var read = binding.Read == 0 ? 0 : session.Surfaces[binding.Read].Handle;
         if (_angle.MakeCurrent(_angle.Display, draw, read, session.Contexts[binding.Context].Handle) == 0)
             return false;
+        var context = session.Contexts[binding.Context];
+        if (_angle.IsZink && context.Version >= 3 && context.SupportsTransformFeedback == null)
+        {
+            context.SupportsTransformFeedback = _angle.CurrentContextSupportsTransformFeedback();
+            _logger.LogDebug("Zink GLES3 transform feedback supported: {Supported}", context.SupportsTransformFeedback);
+        }
         _hostSession = session;
         _hostBinding = binding;
         return true;

@@ -379,6 +379,17 @@ internal sealed unsafe class HostGlLibrary
     }
 
     internal nint Egl(string name) => NativeLibrary.GetExport(_egl, name);
+    // Called once on a newly current GLES3 context; dispatch pointers alone
+    // do not prove that the host implements transform feedback.
+    internal bool CurrentContextSupportsTransformFeedback()
+    {
+        int attribs = 0;
+        ((delegate* unmanaged[Cdecl]<uint, int*, void>)Gl[127 - AngleDevice.GlFirst])
+            (0x8C8B, &attribs); // GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS
+        uint error = ((delegate* unmanaged[Cdecl]<uint>)Gl[124 - AngleDevice.GlFirst])();
+        return error == 0 && attribs > 0;
+    }
+
     internal nint Gles(string name) => IsZink ? ResolveGl(name) : NativeLibrary.GetExport(_gles, name);
 
     private nint ResolveGl(string name)

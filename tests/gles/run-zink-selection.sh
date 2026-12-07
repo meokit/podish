@@ -22,7 +22,7 @@ export PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" PODISH_GLES_
 # Setting a Host Zink driver is not the guest Vulkan opt-in.
 unset PODISH_KOSMICKRISP_LIBRARY
 run=("${DOTNET:-dotnet}" "$cli" run --rm --gles --rootfs "$root"
-     -e PODISH_EXPECT_RENDERER=zink -e PODISH_EXPECT_PBUFFER_ONLY=1 -e PODISH_EXPECT_ES2_ONLY=1
+     -e PODISH_EXPECT_RENDERER=zink -e PODISH_EXPECT_PBUFFER_ONLY=1 -e PODISH_EXPECT_ES3=1
      -- /podish-direct-host-probe)
 PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY="$driver" "${run[@]}"
 expect_rejection() {
