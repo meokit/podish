@@ -24,6 +24,9 @@ class BrowserSceneTests(unittest.TestCase):
             self.assertIsNone(scene.approval(path,request))
             path.write_text(json.dumps({**value,"tap":[31,20]}))
             self.assertIsNone(scene.approval(path,request))
+            refresh={**request,"action":"refresh","description":"Wait for a loading scene"}
+            path.write_text(json.dumps(refresh))
+            self.assertEqual(scene.approval(path,request),refresh)
 
     def test_changed_target_rejects_touch(self):
         with tempfile.TemporaryDirectory() as temp:
