@@ -1,0 +1,436 @@
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+@@ -81,10 +81,20 @@
+
+ bool IsTextureLevelDefinitionCompatibleWithImage(webgpu::ImageHelper *image,
+                                                  const gl::Extents &size,
+-                                                 const webgpu::Format &format)
+-{
+-    return size == wgpu_gl::GetExtents(image->getSize()) &&
+-           image->getIntendedFormatID() == format.getIntendedFormatID() &&
++                                                 const webgpu::Format &format,
++                                                 gl::LevelIndex level,
++                                                 bool isCubeMap)
++{
++    if (!image->isTextureLevelInAllocatedImage(level))
++    {
++        return false;
++    }
++    gl::Extents allocated = wgpu_gl::GetExtents(image->getLevelSize(image->toWgpuLevel(level)));
++    if (isCubeMap)
++    {
++        allocated.depth = 1;
++    }
++    return size == allocated && image->getIntendedFormatID() == format.getIntendedFormatID() &&
+            image->getActualFormatID() == format.getActualImageFormatID();
+ }
+
+@@ -640,10 +650,21 @@
+     const bool luminanceAlphaInRG =
+         intended == angle::FormatID::L8A8_UNORM && actual == angle::FormatID::R8G8_UNORM;
+     const bool compactLegacy = alphaInRed || luminanceInRed || luminanceAlphaInRG;
++    const gl::LevelIndex base = mOwnsImage ? gl::LevelIndex(mState.getEffectiveBaseLevel())
++                                          : mImage->getFirstAllocatedLevel();
++    const uint32_t levelCount = mOwnsImage ? getMipLevelCount(ImageMipLevels::EnabledLevels)
++                                          : mImage->getLevelCount();
++    ASSERT(levelCount > 0 && mImage->isTextureLevelInAllocatedImage(base) &&
++           mImage->isTextureLevelInAllocatedImage(base + levelCount - 1));
++    auto samplingView = [&](const WGPUTextureComponentSwizzle *components) {
++        return mImage->createTextureView(base, levelCount, 0, mImage->getSize().depthOrArrayLayers,
++                                         view, dimension, WGPUTextureAspect_All,
++                                         WGPUTextureFormat_Undefined, components);
++    };
+     if (!compactLegacy && !swizzle.swizzleRequired())
+     {
+         // Includes fully expanded legacy RGBA storage on devices lacking swizzle.
+-        return mImage->createFullTextureView(view, dimension);
++        return samplingView(nullptr);
+     }
+     ANGLE_CHECK(context, context->getDisplay()->supportsTextureComponentSwizzle(),
+                 "Texture component swizzle unavailable", GL_INVALID_OPERATION);
+@@ -691,7 +712,7 @@
+     const WGPUTextureComponentSwizzle textureSwizzle = {
+         component(swizzle.swizzleRed), component(swizzle.swizzleGreen),
+         component(swizzle.swizzleBlue), component(swizzle.swizzleAlpha)};
+-    return mImage->createFullTextureView(view, dimension, &textureSwizzle);
++    return samplingView(&textureSwizzle);
+ }
+
+ angle::Result TextureWgpu::syncState(const gl::Context *context,
+@@ -936,7 +957,9 @@
+                     ? TextureLevelAllocation::WithinAllocatedImage
+                     : TextureLevelAllocation::OutsideAllocatedImage;
+             TextureLevelDefinition levelDefinition =
+-                IsTextureLevelDefinitionCompatibleWithImage(mImage, size, webgpuFormat)
++                IsTextureLevelDefinitionCompatibleWithImage(
++                    mImage, size, webgpuFormat, gl::LevelIndex(levelIndexGL.get()),
++                    index.getType() == gl::TextureType::CubeMap)
+                     ? TextureLevelDefinition::Compatible
+                     : TextureLevelDefinition::Incompatible;
+             // Note: ImageHelper::mFirstAllocatedLevel should eventually track gl::OwnerLevel
+@@ -997,39 +1020,36 @@
+         prepareForGenerateMipmap(contextWgpu);
+     }
+
+-    // Set base and max level before initializing the image
+-    ANGLE_TRY(maybeUpdateBaseMaxLevels(contextWgpu));
+-
+-    // It is possible for the image to have a single level (because it doesn't use mipmapping),
+-    // then have more levels defined in it and mipmapping enabled.  In that case, the image needs
+-    // to be recreated.
+-    bool isMipmapEnabledByMinFilter = false;
+-    if (!isGenerateMipmap && mImage && mImage->isInitialized())
+-    {
+-        isMipmapEnabledByMinFilter =
+-            mImage->getLevelCount() < getMipLevelCount(ImageMipLevels::EnabledLevels);
+-    }
+-
+-    // If generating mipmaps and the image needs to be recreated (not full-mip already, or changed
+-    // usage flags), make sure it's recreated.
+-    if (isGenerateMipmap && mImage && mImage->isInitialized() &&
+-        (!mState.getImmutableFormat() &&
+-         mImage->getLevelCount() !=
+-             getMipLevelCount(ImageMipLevels::FullMipChainForGenerateMipmap)))
+-    {
+-        ANGLE_TRY(mImage->flushStagedUpdates(contextWgpu));
+-
+-        resetImageAndReleaseViews();
+-    }
+-
+-    // Also recreate the image if it's changed in usage, or if any of its levels are redefined and
+-    // no update to base/max levels were done (otherwise the above call would have already taken
+-    // care of this).
+-    // TODO(liza): Respecify the image once copying images is supported.
+-    if (TextureHasAnyRedefinedLevels(mRedefinedLevels) || isMipmapEnabledByMinFilter)
+-    {
+-        ANGLE_TRY(mImage->flushStagedUpdates(contextWgpu));
+-
++    if (!mOwnsImage || !mImage)
++    {
++        return angle::Result::Continue;
++    }
++
++    // GLES MAX_LEVEL is an upper bound, not a physical mip count. In
++    // particular the default 1000 must not discard a 4x4 texture's 3 mips.
++    const gl::LevelIndex first = gl::LevelIndex(mState.getEffectiveBaseLevel());
++    const uint32_t count = getMipLevelCount(
++        isGenerateMipmap ? ImageMipLevels::FullMipChainForGenerateMipmap
++                         : ImageMipLevels::EnabledLevels);
++    if (count == 0)
++    {
++        return angle::Result::Continue;
++    }
++    const gl::LevelIndex last = first + count - 1;
++    // Keep the existing cached level fields, now explicitly logical (bounded
++    // by actual defined mips), not raw GLES parameter values.
++    mCurrentBaseLevel = first;
++    mCurrentMaxLevel  = last;
++    if (!mImage->isInitialized())
++    {
++        return angle::Result::Continue;
++    }
++    if (TextureHasAnyRedefinedLevels(mRedefinedLevels) ||
++        first < mImage->getFirstAllocatedLevel() || last > mImage->getLastAllocatedLevel())
++    {
++        // A physical resize must preserve all unchanged defined old levels,
++        // including those not selected by this draw's base/max range.
++        stageImageContentsForRespecify(contextWgpu, isGenerateMipmap);
+         resetImageAndReleaseViews();
+     }
+
+@@ -1045,7 +1065,7 @@
+     // Remove staged updates to the range that's being respecified (which is all the mips except
+     // baseLevel).
+     gl::OwnerLevel firstGeneratedLevel = baseLevel + 1;
+-    for (gl::OwnerLevel levelToRemove = firstGeneratedLevel; levelToRemove < maxLevel;
++    for (gl::OwnerLevel levelToRemove = firstGeneratedLevel; levelToRemove <= maxLevel;
+          ++levelToRemove)
+     {
+         mImage->removeStagedUpdates(gl::LevelIndex(levelToRemove.get()));
+@@ -1059,53 +1079,64 @@
+     if (IsTextureLevelRedefined(mRedefinedLevels, mState.getType(), baseLevel))
+     {
+         ASSERT(!mState.getImmutableFormat());
++        stageImageContentsForRespecify(contextWgpu, true);
+         resetImageAndReleaseViews();
+     }
+ }
+
+-angle::Result TextureWgpu::maybeUpdateBaseMaxLevels(ContextWgpu *contextWgpu)
+-{
+-    bool baseLevelChanged = mCurrentBaseLevel.get() != static_cast<GLint>(mState.getBaseLevel());
+-    bool maxLevelChanged  = mCurrentMaxLevel.get() != static_cast<GLint>(mState.getMaxLevel());
+-
+-    if (!maxLevelChanged && !baseLevelChanged)
+-    {
+-        return angle::Result::Continue;
+-    }
+-
+-    gl::LevelIndex newBaseLevel = gl::LevelIndex(mState.getEffectiveBaseLevel());
+-    gl::LevelIndex newMaxLevel  = gl::LevelIndex(mState.getEffectiveMaxLevel());
+-    ASSERT(newBaseLevel <= newMaxLevel);
+-
+-    if (!mImage->isInitialized())
+-    {
+-        return angle::Result::Continue;
+-    }
+-
+-    if (mState.getImmutableFormat())
+-    {
+-        // For immutable texture, baseLevel/maxLevel should be a subset of the texture's actual
+-        // number of mip levels. We don't need to respecify an image.
+-        ASSERT(!baseLevelChanged || newBaseLevel >= mImage->getFirstAllocatedLevel());
+-        ASSERT(!maxLevelChanged || newMaxLevel < gl::LevelIndex(mImage->getLevelCount()));
+-    }
+-    else if ((newBaseLevel >= mImage->getFirstAllocatedLevel()) &&
+-             (newMaxLevel <= mImage->getLastAllocatedLevel()))
+-    {
+-        // With a valid image, check if only changing the maxLevel to a subset of the texture's
+-        // actual number of mip levels
+-    }
+-    else
+-    {
+-        // TODO(liza): Respecify the image once copying images is supported.
+-        resetImageAndReleaseViews();
+-        return angle::Result::Continue;
+-    }
+-
+-    mCurrentBaseLevel = newBaseLevel;
+-    mCurrentMaxLevel  = newMaxLevel;
+-
+-    return angle::Result::Continue;
++void TextureWgpu::stageImageContentsForRespecify(ContextWgpu *contextWgpu, bool generatingMipmap)
++{
++    if (!mOwnsImage || !mImage || !mImage->isInitialized() || mImage->getSamples() != 1 ||
++        !(mImage->getUsage() & WGPUTextureUsage_CopySrc))
++    {
++        return;
++    }
++    // Multisample and physically block-compressed transfers are not part of
++    // this path; retain the previous behavior until those have dedicated
++    // storage/copy validation. Uncompressed fallback formats can use it.
++    if (angle::Format::Get(mImage->getActualFormatID()).isBlock)
++    {
++        return;
++    }
++
++    const gl::LevelIndex base(mState.getEffectiveBaseLevel());
++    const gl::LevelIndex max(mState.getMipmapMaxLevel());
++    const bool isCube = mState.getType() == gl::TextureType::CubeMap;
++
++    // No CPU readback or re-upload: retain the old texture handle in the
++    // ordinary subresource queue. Only valid, still-defined physical levels
++    // are copied; redefining an incompatible image or generating a mip must
++    // not restore stale data over its new contents.
++    for (gl::LevelIndex level = mImage->getFirstAllocatedLevel();
++         level <= mImage->getLastAllocatedLevel(); ++level)
++    {
++        if (generatingMipmap && level > base && level <= max)
++        {
++            continue;
++        }
++        const gl::OwnerLevel ownerLevel = mState.toOwnerLevel(level);
++        const WGPUExtent3D extent = mImage->getLevelSize(mImage->toWgpuLevel(level));
++        const uint32_t faceCount = isCube ? gl::kCubeFaceCount : 1;
++        for (uint32_t face = 0; face < faceCount; ++face)
++        {
++            if (mRedefinedLevels[face].test(ownerLevel.get()))
++            {
++                continue;
++            }
++            const gl::ImageDesc &desc =
++                mState.getImageDesc(gl::TextureTypeToTarget(mState.getType(), face), level.get());
++            if (desc.size.empty() ||
++                !IsTextureLevelDefinitionCompatibleWithImage(
++                    mImage, desc.size,
++                    contextWgpu->getFormat(desc.format.info->sizedInternalFormat), level, isCube))
++            {
++                continue;
++            }
++            const bool is3D = mImage->getTextureDescriptor().dimension == WGPUTextureDimension_3D;
++            mImage->stageImageCopy(level, face,
++                                   (isCube || is3D) ? 1 : extent.depthOrArrayLayers);
++        }
++    }
+ }
+
+ angle::Result TextureWgpu::initSingleLayerRenderTargets(
+@@ -1182,6 +1213,7 @@
+         renderTargets.clear();
+     }
+     mImage->resetImage();
++    mRedefinedLevels = {};
+ }
+
+ }  // namespace rx
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.h b/src/libANGLE/renderer/wgpu/TextureWgpu.h
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.h
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.h
+@@ -240,7 +240,7 @@
+     uint32_t getMaxLevelCount() const;
+     angle::Result respecifyImageStorageIfNecessary(ContextWgpu *contextWgpu, gl::Command source);
+     void prepareForGenerateMipmap(ContextWgpu *contextWgpu);
+-    angle::Result maybeUpdateBaseMaxLevels(ContextWgpu *contextWgpu);
++    void stageImageContentsForRespecify(ContextWgpu *contextWgpu, bool generatingMipmap);
+     angle::Result initSingleLayerRenderTargets(ContextWgpu *contextWgpu,
+                                                GLuint layerCount,
+                                                gl::LevelIndex levelIndex,
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -212,7 +212,7 @@
+     }
+
+     std::optional<CommandEncoderHandle> encoder;
+-    auto ensureEncoder = [&]() -> angle::Result {
++    auto ensureEncoder = [&](RenderPassClosureReason reason) -> angle::Result {
+         if (allowOutsideRenderPass == AllowOutsideRenderPass::Yes)
+         {
+             encoder = contextWgpu->getOutsideRenderPassCommandEncoder();
+@@ -220,7 +220,7 @@
+         else
+         {
+             ANGLE_TRY(contextWgpu->getCurrentCommandEncoder(
+-                webgpu::RenderPassClosureReason::CopyBufferToTexture, &encoder.emplace()));
++                reason, &encoder.emplace()));
+         }
+         return angle::Result::Continue;
+     };
+@@ -246,6 +246,7 @@
+         }
+         switch (srcUpdate.updateSource)
+         {
++            case UpdateSource::ImageCopy:
+             case UpdateSource::Texture:
+             {
+                 LevelIndex wgpuLevel = toWgpuLevel(srcUpdate.targetLevel);
+@@ -265,14 +266,44 @@
+
+                 if (!encoder.has_value())
+                 {
+-                    ANGLE_TRY(ensureEncoder());
++                    ANGLE_TRY(ensureEncoder(srcUpdate.updateSource == UpdateSource::ImageCopy
++                                               ? RenderPassClosureReason::CopyTextureToTexture
++                                               : RenderPassClosureReason::CopyBufferToTexture));
+                 }
+
+-                WGPUTexelCopyBufferInfo copyInfo = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+-                copyInfo.layout                  = srcUpdate.textureDataLayout;
+-                copyInfo.buffer                  = srcUpdate.textureData.get();
+-                mProcTable->commandEncoderCopyBufferToTexture(encoder.value().get(), &copyInfo,
+-                                                              &dst, &copyExtent);
++                if (srcUpdate.updateSource == UpdateSource::ImageCopy)
++                {
++                    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
++                    src.texture                   = srcUpdate.sourceTexture.get();
++                    src.mipLevel                  = srcUpdate.sourceMipLevel;
++                    src.origin                    = dst.origin;
++                    // A retained level is still defined with its original
++                    // size and format; redefinitions remove its staged copy.
++                    const WGPUExtent3D dstSize = getLevelSize(wgpuLevel);
++                    ANGLE_CHECK(contextWgpu,
++                                mProcTable->textureGetFormat(src.texture) ==
++                                        mTextureDescriptor.format &&
++                                    mProcTable->textureGetSampleCount(src.texture) == 1 &&
++                                    mTextureDescriptor.sampleCount == 1 &&
++                                    (mProcTable->textureGetUsage(src.texture) &
++                                     WGPUTextureUsage_CopySrc) != 0 &&
++                                    (mTextureDescriptor.usage & WGPUTextureUsage_CopyDst) != 0 &&
++                                    copyExtent.width == dstSize.width &&
++                                    copyExtent.height == dstSize.height &&
++                                    dst.origin.z + copyExtent.depthOrArrayLayers <=
++                                        dstSize.depthOrArrayLayers,
++                                "Incompatible preserved texture level", GL_INVALID_OPERATION);
++                    mProcTable->commandEncoderCopyTextureToTexture(encoder.value().get(), &src,
++                                                                   &dst, &copyExtent);
++                }
++                else
++                {
++                    WGPUTexelCopyBufferInfo copyInfo = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
++                    copyInfo.layout                  = srcUpdate.textureDataLayout;
++                    copyInfo.buffer                  = srcUpdate.textureData.get();
++                    mProcTable->commandEncoderCopyBufferToTexture(encoder.value().get(), &copyInfo,
++                                                                  &dst, &copyExtent);
++                }
+             }
+             break;
+
+@@ -432,6 +463,42 @@
+     }
+ }
+
++void ImageHelper::stageImageCopy(gl::LevelIndex level, uint32_t layerIndex, uint32_t layerCount)
++{
++    ASSERT(isTextureLevelInAllocatedImage(level));
++    const LevelIndex wgpuLevel = toWgpuLevel(level);
++    const WGPUExtent3D size   = getLevelSize(wgpuLevel);
++    SubresourceUpdate update;
++    update.updateSource   = UpdateSource::ImageCopy;
++    update.sourceTexture  = mTexture;
++    update.sourceMipLevel = wgpuLevel.get();
++    update.targetLevel    = level;
++    update.layerIndex     = layerIndex;
++    update.layerCount     = layerCount;
++    update.box = gl::Box(0, 0, 0, size.width, size.height,
++                         mTextureDescriptor.dimension == WGPUTextureDimension_3D
++                             ? size.depthOrArrayLayers
++                             : 1);
++    if (mSubresourceQueue.size() <= static_cast<size_t>(level.get()))
++    {
++        mSubresourceQueue.resize(level.get() + 1);
++    }
++    auto &updates = mSubresourceQueue[level.get()];
++    // If this level/layer already has an unflushed earlier snapshot, the
++    // current allocation has not become authoritative. Do not accumulate
++    // additional retained whole-image handles for the same subresource.
++    if (std::any_of(updates.begin(), updates.end(), [&](const SubresourceUpdate &pending) {
++            return pending.updateSource == UpdateSource::ImageCopy &&
++                   pending.layerIndex == layerIndex && pending.layerCount == layerCount;
++        }))
++    {
++        return;
++    }
++    // The old image includes all previously encoded writes. Pending subimage
++    // updates and clears must be applied on top of it, rather than overwritten.
++    updates.insert(updates.begin(), std::move(update));
++}
++
+ void ImageHelper::resetImage()
+ {
+     mProcTable           = nullptr;
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.h b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.h
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+@@ -33,6 +33,7 @@
+ {
+     Clear,
+     Texture,
++    ImageCopy,
+ };
+
+ struct ClearUpdate
+@@ -78,9 +79,11 @@
+     }
+
+     UpdateSource updateSource;
+-    ClearUpdate clearData;
++    TextureHandle sourceTexture;
++    uint32_t sourceMipLevel = 0;
++    ClearUpdate clearData{};
+     BufferHandle textureData;
+-    WGPUTexelCopyBufferLayout textureDataLayout;
++    WGPUTexelCopyBufferLayout textureDataLayout{};
+
+     gl::LevelIndex targetLevel;
+     // The texel region within a layer. `z` and `depth` are only used for 3D textures; 2D array and
+@@ -154,5 +157,9 @@
+     void removeSingleSubresourceStagedUpdates(gl::LevelIndex levelToRemove,
+                                               uint32_t layerIndex,
+                                               uint32_t layerCount);
++
++    // Retain a defined old image level until its replacement storage is allocated.
++    // Copy must precede any staged uploads/clears already queued for the level.
++    void stageImageCopy(gl::LevelIndex level, uint32_t layerIndex, uint32_t layerCount);
+
+     void resetImage();
