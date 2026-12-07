@@ -16,9 +16,9 @@ mkdir -p "$output"
 printf '%s\n' "$4" > "$output/podish-commit.txt"
 (
     cd "$script_dir"
-    find patches -name '*.patch' -type f -print0 | sort -z | xargs -0 sha256sum
+    find -L patches -name '*.patch' -type f -print0 | sort -z | xargs -0 sha256sum
     cd "$redroid"
-    find android-13.0.0_r83 -name '*.patch' -type f -print0 | sort -z | xargs -0 sha256sum
+    find -L android-13.0.0_r83 -name '*.patch' -type f -print0 | sort -z | xargs -0 sha256sum
 ) > "$output/patch-sha256.txt"
 python3 "$script_dir/apply-patches.py" --check "$source_dir" "$redroid" 2>&1 | tee "$output/patch-check.log"
 python3 "$script_dir/apply-patches.py" "$source_dir" "$redroid" 2>&1 | tee "$output/patch-apply.log"
