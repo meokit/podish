@@ -2,7 +2,15 @@
 
 评估日期：2026-12-07；评估基线：`a87d0195`（`feature/android13-emulator`）。本文是本轮的结项问题台账，不替代 [逐次实验和证据记录](android13-game-admission.md)。旧 admission matrix 是历史快照，不能用作本轮末尾的状态。未在本次整理中重新启动 Android、复现宿主故障或运行性能负载。
 
-后续独立分支实测：[P01/P03 Browser 平台健康与 Activity 生命周期](android13-browser-platform-lifecycle-p0.md)：P01 的 eager-Zygote 镜像迁移、KeyChain provider 修复与 Shattered Pixel Dungeon 真实入口焦点/画面门禁已验证，仍待合入主线；完整 P03 仍阻塞。本节及下方矩阵保留原评估基线的历史结论和“关闭”定义。
+后续独立分支实测：[P01/P03 Browser 平台健康与 Activity 生命周期](android13-browser-platform-lifecycle-p0.md)：P01 的 eager-Zygote 镜像迁移、KeyChain provider 修复与 Shattered Pixel Dungeon 真实入口焦点/画面门禁已验证，仍待合入主线。本节及下方矩阵保留原评估基线的历史结论和“关闭”定义。
+
+**Stage 1 更新（2026-12-07，`verify/p03-browser-stage1`，基线 `a8b96e7a`）：** 在只读 eager-Zygote/input 基线镜像叠加 AOSP 实际构建的 0003 `services.jar`（未部署 0006 init），重新发布相同源码 Browser 并完成以下实测：
+
+- **P01：Stage 1 回归 PASS，仍待主线制品部署。** 两次 fresh Browser boot 有 provider 安装和实际 KeyChainService 启动，KeyChain fatal/dialog 为 0。SPD 安装、启动成功，14/14 游戏焦点观察，第一个场景截图已清晰绘出 Enter the Dungeon。BOOT_READY/安装/启动分别 T+204.610/258.856/277.758 s，前次 eager 基线为 220.169/275.918/335.159 s。按当前截图审批和 ROI 原生规则恰好发送一次真实 canvas 点击，但最终仍停在入口，未证明游戏接收输入或进入菜单；无 gameplay/FPS 结论。
+- **P03：原 LMKD/HOME/Launcher 阻塞已实测移除。** P03/SPD 的 LMKD 连接失败和 SLOW OOM ADJ 均为 0/0（前次 P03 23083/118、SPD 16541/100）。真实 canvas 触控、60+1+60 连续读回，HOME 后 PAUSED/STOP（0.913/4.840 s）、Launcher 实际出图、重入、Back/Destroy/COMPLETE 全部观察到。三个检查点精确像素/条码 PASS（phase3 使用当前阶段实际 SF/输入层边界调用原 checker 独立核验）。原 runner 仍 exit 1 / BLOCKED_OR_FAILED，因有限 phase3 logcat 丢失旧 TOUCH_TARGET 导致第三图未执行 runner 内 QA；原始报告不改，不宣称自动门禁 PASS。P03 待修复证据采集并重新通过自动门禁、主线部署。
+- **Stage 2：仍为正式 rootfs 部署门禁，而非本次 P03 运行阻塞的必要修补。** 两次均有 12 条 ART ClassLoaderContext checksum mismatch（services.jar 与旧依赖 preopt），未阻止实测启动/生命周期。需一致源码的 systemimage/vendorimage、实际 0006 init、匹配依赖制品及 guest 属性/进程/socket 证明。P02 Native 不在本次范围，冻结故障路径未运行。
+
+证据目录 `/private/tmp/podish-p03-verify.4cjmZ8/`，包括 `lifecycle/`、`shattered/` 原始 runner、截图 SHA-256、独立 phase3 QA 和实际命令；详细时间/制品哈希见上述报告的 Stage 1 小节。
 
 ## 1. 判断标准与结论
 
@@ -38,9 +46,9 @@
 
 | ID / 优先级 | 范围与实际证据 | 现有缓解的局限 | 下一步验收条件 |
 |---|---|---|---|
-| P01 / P0 | Browser 普通框架健康与窗口焦点：SPD 与 Unciv 实际安装/启动成功，`Application Error: com.android.keychain` 占焦点 | CTS 只解决全屏教学提示；系统应用错误的原因尚未证明。未操作错误窗口 | 在健康的 disposable fixture 上真实 boot、正常系统服务与前台窗口焦点稳定；使用已有 SPD/Unciv 场景验证，不以强制关闭窗口或修改安全策略来宣称解决。 |
+| P01 / P0 | Browser 普通框架健康与窗口焦点：SPD 与 Unciv 实际安装/启动成功，`Application Error: com.android.keychain` 占焦点 | CTS 只解决全屏教学提示；系统应用错误的原因尚未证明。未操作错误窗口 | 在健康的 disposable fixture 上真实 boot、正常系统服务与前台窗口焦点稳定；使用已有 SPD/Unciv 场景验证，不以强制关闭窗口或修改安全策略来宣称解决。（见开头：eager-Zygote 修复已合入且 Stage 1 Browser 回归 PASS；待 Stage 2 正式 rootfs 部署与全套验收。） |
 | P02 / P0 | Native ANGLE 与 Zink：SystemUI binder death → KeyguardService disconnect → sleep/pause，普通 Activity 随后无法连续运行 | G01/G02 解决早期 HWUI 缺陷；foreground KEEP_SCREEN_ON 控制未解决。不能把 P01 与 P02 当成同一根因 | **Stage 1 Native 门禁已通过**（两个后端均实际 60+1+60、真实触摸、宿主窗口 checkpoint QA、Back/Destroy、SystemUI 连续健康）；完整源码镜像验收另行进行。 |
-| P03 / P0 | Browser 完整 Activity lifecycle：两项 GPU 状态修复后，真实 60+1 和触摸均通过，HOME 后 PAUSE gate 未过 | 早期一次 guest input control 完成 121 readback 但黑屏且非 canvas touch；不能代替修后完整生命周期 | 同一既有 probe 使用真实 canvas，正常 HOME/foreground、另外 60 帧、三个正确截图、Back/Destroy，完整通过而非单次可见帧。可与 P01 合并验收，但先确定是否相关。 |
+| P03 / P0 | Browser 完整 Activity lifecycle：两项 GPU 状态修复后，真实 60+1 和触摸均通过，HOME 后 PAUSE gate 未过 | 早期一次 guest input control 完成 121 readback 但黑屏且非 canvas touch；不能代替修后完整生命周期 | 同一既有 probe 使用真实 canvas，正常 HOME/foreground、另外 60 帧、三个正确截图、Back/Destroy，完整通过而非单次可见帧。（见开头：**Stage 1 Browser 实测已移除 LMKD/HOME/Launcher 阻塞并独立核验 3 张截图 QA PASS**；待修复 runner phase3 几何证据采集并重跑通过自动门禁及 Stage 2 部署。） |
 | P04 / P1 | APK/fixture 与生产制品一致性：patched redroid input、ANGLE 0016–0018 分别在独立 publish 验收 | 旧 Browser 镜像未带输入 rc，独立 publish 不保证标准产品制品同步 | 记录标准构建的源码/补丁/ABI/renderer/镜像/wasm 哈希；正常 fresh image 复验 input、dual view 和图形门禁。Native ANGLE 的实际 patch 构建亦应纳入制品追溯。 |
 | S02 / P1 | Native Overlay tmpfs 仍使用独立 2 GiB memory context 而 guest 配置 1536 MiB；Browser TPS 466 MiB APK 在真实默认 quota 下安装不足 | S01 已报告真实容量，disk overlay 只是 Native 测试选择，不是统一 Android storage 产品设计 | 与 storage 专项对齐 root overlay、独立 /data、quota、实际使用/available、持久化与 Browser backend；按产品明确配置并验证正常大 APK 安装/重启。不要捏造空间或绕过 PackageInstaller。 |
 | S03 / P1 | Luanti stock vold emulated external volume 缺失，getExternalFilesDir() null | `28ccbd8a` 应用专用目录源码 patch 已在主线，但实际 fixture 未部署由其构建的 vold；早期独立探针不代表真实服务已验证 | 构建/deploy 实际 vold 制品；正常应用目录、所有权/隔离、持久化、安装/启动和符合真实 scoped storage 边界的 Luanti 验收。交给 storage 专项，不另造虚假 mount。 |
@@ -54,9 +62,9 @@
 | G14 / P2 | Browser 直接 Vulkan 不支持；Native Vulkan 除上述 Godot 外的游戏尚未证明实际 renderer | 明确标记 NOT_SUPPORTED／NOT_RUN，不以 GLES fallback 伪装 Vulkan | 由产品决定是否新增 Browser Vulkan 功能；Native 先通过已有正常 Vulkan GPU 和方向验收再逐个扩大兼容矩阵。 |
 | Q03 / P1 | 游戏真实流程／性能不可比较：尚无完整游戏 pass、固定场景 seed/save、音频、重启恢复 | QA runner 审核当前 PNG、实际焦点、ROI 与输入，固定 demo export，数据分层记录；日志和 timestamps 有部分缺失 | 首个真实游戏通过完整场景前后台及输入门禁；固定 seed/save、统一设备 profile、15s warmup + 60s×3（沿用原实验方案），记录实际 per-app present 时序和 host/guest profile。不得从 refresh、desired、readback 或全 display queue 数量推算游戏 FPS。 |
 
-P01–P03 是共同门禁，其中 P02 Stage 1 Native 验收已通过，P01/P03 仍开放。P04 可并行做正常镜像／制品复验；S02/S03 应由 storage 专项协调；G11 可与普通 GPU 功能回归独立推进。其余游戏特定项等共同平台稳定以后按真实依赖顺序推进，避免同一旧 fixture 反复启动没有新信息的游戏。
+P01–P03 是共同门禁：P01/P03 源码修复及 Stage 1 Browser `services.jar` 实测均已完成（LMKD/HOME/Launcher 阻塞已实测移除，详见开头更新及专项文档），P02 Stage 1 Native 验收已通过（ANGLE/Zink 均实际 PASS）；剩余关闭条件为 P03 runner 的 phase3 几何证据采集修复并重跑通过自动门禁，以及 Stage 2 完整一致源码 `systemimage`/`vendorimage` 与 `init_second_stage`（`/system/bin/init`）正式部署验收。P04 可并行做正常镜像／制品复验；S02/S03 应由 storage 专项协调；G11 可与普通 GPU 功能回归独立推进。其余游戏特定项等共同平台稳定以后按真实依赖顺序推进，避免同一旧 fixture 反复启动没有新信息的游戏。
 
-P02 专项证据与源码制品部署门禁见 [Native SystemUI lifecycle](android13-native-systemui-lifecycle.md#stage-1-source-built-services-acceptance-2026-12-07)。该调查记录实际 ANR、框架 SIGKILL 和 LMKD 等待持锁证据。**2026-12-07：P02 Stage 1 Native 门禁已关闭（ANGLE/Zink 均实际 PASS）**：在 `a8b96e7a` 新编译 CLI 上分别串行部署经 SHA256 验证的源码构建 `services` overlay，两个独立 guest 均完成 60+1+60 真读回、触摸、HOME pause/stop、重入、三张宿主窗口中心像素/条码 QA、Back/Destroy 和 COMPLETE。六个 SystemUI checkpoint 均为各自唯一连续 PID 393，无 SystemUI 失败事件；两个 guest 的 logcat/runner.log 中 LMKD 重连与 SLOW OOM ADJ 均为 0。制品与日志归档详见专项文档。Stock 依赖的 ART classloader checksum mismatch 各 12 条但未阻断本门禁。Stage 1 未部署新编译的 `init_second_stage`；Stage 2 完整匹配 system/vendor image 与实际 init 策略验收仍待完成，**P03 Browser 门禁仍开放**。不据此宣称游戏、连续 present 或其他服务兼容性通过。
+P02 专项证据与源码制品部署门禁见 [Native SystemUI lifecycle](android13-native-systemui-lifecycle.md#stage-1-source-built-services-acceptance-2026-12-07)，P01/P03 专项证据见 [Browser 平台健康与 Activity 生命周期](android13-browser-platform-lifecycle-p0.md#stage-1-source-built-services-overlay--real-browser-verification)。**2026-12-07 Stage 1 `services` overlay 阶段总结**：在 `a8b96e7a` 及一致源码 publish 上部署经 SHA256 验证的源码构建 `services.jar` overlay 后，**P02 Stage 1 Native 门禁已通过**（ANGLE 与 Zink 均完成 60+1+60 真读回、触摸、HOME pause/stop、重入、三张宿主窗口中心像素/条码 QA、Back/Destroy 和 COMPLETE，六个 SystemUI checkpoint 均为各自唯一连续 PID 393，无 SystemUI 失败事件），**P01/P03 Browser 实测同样清除了 LMKD 重连与 SLOW OOM ADJ（均降为 0）及原 HOME/STOP/Launcher 黑屏阻塞**。各次试验中 stock preopt 依赖引发的 ART classloader checksum mismatch（各 12 条）均未阻断启动或生命周期。Stage 1 尚未部署新编译的 `init_second_stage`，P03 原自动 runner 因 phase3 有限 logcat 丢失旧 `TOUCH_TARGET` 仍 exit 1；Stage 2 完整匹配 `systemimage`/`vendorimage`、实际 `init` 策略与 P03 修复后自动门禁验收仍待完成，因此不据此宣称生产关闭、游戏玩法/FPS 或其他服务兼容性通过。
 
 ## 4. 游戏矩阵（本轮末尾实际已知状态，不作新测试推断）
 
