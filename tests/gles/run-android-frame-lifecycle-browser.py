@@ -13,6 +13,7 @@ import time
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent/"android/games"))
 from browser_launch import browser
+from browser_geometry import BROWSER_WIDTH, BROWSER_HEIGHT, BROWSER_SIZE, browser_guest_geometry
 from run import digest, write_json
 spec=importlib.util.spec_from_file_location("frame_lifecycle", HERE/"run-android-frame-lifecycle.py")
 evidence=importlib.util.module_from_spec(spec)
@@ -122,7 +123,7 @@ home_state_pid=$!''')
     script=script.replace('|| fail PAUSE\nsleep 3','|| fail PAUSE\nwait "$home_state_pid"\nsleep 3')
     script=script.replace("logs > /podish-desktop/final-app.log\nemit COMPLETE\necho 0 > /podish-desktop/probe.exit",
                           "dump_app final\nemit COMPLETE\nemit DONE")
-    return script
+    return browser_guest_geometry(script)
 
 
 def instrument_display(root,cfg):
@@ -207,7 +208,7 @@ def phase3_view(markers):
         return None, {**source,"reason":"Invalid current SurfaceView input metadata"}
     left,top,right,bottom=map(int,match.groups()[2:])
     view=(left,top,right-left,bottom-top)
-    if not evidence.valid_view(view):
+    if not evidence.valid_view(view, BROWSER_SIZE):
         return None, {**source,"reason":"Invalid current SurfaceView bounds","view":view}
     return view, source
 
@@ -224,7 +225,7 @@ def check_captures(out,captures,app_logs,markers):
             view=tuple(map(int,targets[-1])) if targets else None
             source={"source":f"{stage} app log TOUCH_TARGET"}
         captures[stage]["geometry"]=source
-        captures[stage]["pixel_qa"]=evidence.check_picture(out/captures[stage]["path"],view,phase,seq)
+        captures[stage]["pixel_qa"]=evidence.check_picture(out/captures[stage]["path"],view,phase,seq, display_size=BROWSER_SIZE, exact_canvas=True)
 
 
 def main():
@@ -257,10 +258,10 @@ def main():
                 clicked=True
                 x,y=map(int,m.groups())
                 box=canvas.bounding_box()
-                if not box or not (0<=x<540 and 0<=y<320):
+                if not box or not (0<=x<BROWSER_WIDTH and 0<=y<BROWSER_HEIGHT):
                     cfg["touch_rejected"]="Missing actual canvas bounds or invalid guest target"
                     break
-                canvas.click(position={"x":x*box["width"]/540,"y":y*box["height"]/320},timeout=10000)
+                canvas.click(position={"x":x*box["width"]/BROWSER_WIDTH,"y":y*box["height"]/BROWSER_HEIGHT},timeout=10000)
                 cfg["touch"]={"guest":[x,y],"source":"actual Browser canvas single pointer",
                     "host_elapsed_seconds":round(time.monotonic()-started,3)}
                 break

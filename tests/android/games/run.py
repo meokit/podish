@@ -16,6 +16,7 @@ import time
 from native_launch import prepare, command, memory_mib, MEMORY_CHOICES
 from crash_evidence import analyze
 from qa_retry import GUEST_RETRY, approval_matches
+from browser_geometry import BROWSER_WIDTH, BROWSER_HEIGHT
 from system_modal import GUEST_NATIVE_MODAL, GUEST_UNCIV_LANGUAGE, reviewed_native_tap, write_native_tap
 from q03_scene import NativeScene, inject_guest_scene, lifecycle
 
@@ -323,7 +324,8 @@ def capture_manifest(out, game, backend, images, status, capture_times=None):
                          "host_observed_capture_seconds":(capture_times or {}).get(str(img.relative_to(out))),
                          "capture_source":"host_window" if (backend.startswith("native-") and img.name.startswith("scene-")) or img.name in ("native-window.png","qa-retry-before.png","qa-retry-after.png","native-modal-before.png","native-modal-after.png","unciv-language-before.png","unciv-language-after.png") else
                             "browser_canvas" if backend=="browser-angle" else "guest_screencap",
-                         "expected_framebuffer":{"width":540,"height":320},
+                         "expected_framebuffer":{"width":BROWSER_WIDTH if backend=="browser-angle" else 540,
+                                                 "height":BROWSER_HEIGHT if backend=="browser-angle" else 320},
                          "input_step":"before_system_confirmation_touch" if img.name in ("system-modal-before.png","native-modal-before.png") else
                              "after_system_confirmation_touch" if img.name in ("system-modal-after.png","native-modal-after.png") else
                              "before_retry_enter" if img.name=="qa-retry-before.png" else

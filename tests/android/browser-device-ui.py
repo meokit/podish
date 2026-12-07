@@ -123,7 +123,7 @@ with sync_playwright() as p:
     page.get_by_label("Prepared image path").fill(args.image)
     button("Save changes").click()
     button("Start device").click()
-    check_frame(320, 540)
+    check_frame(540, 960)
     screenshot("portrait-frame.png")
     stop()
     page.get_by_role("button", name="Landscape").click()
@@ -131,7 +131,7 @@ with sync_playwright() as p:
     button("30 fps").click()
     button("Save changes").click()
     button("Start device").click()
-    check_frame(540, 320)
+    check_frame(960, 540)
     screenshot("landscape-frame.png")
     stop()
     button("Start device").click()
@@ -164,7 +164,7 @@ with sync_playwright() as p:
         const c = document.querySelector('canvas[aria-label="Android desktop"]');
         if (!c) return false;
         const g = c.getContext('2d');
-        return g && g.getImageData(100,160,1,1).data[0] === 233;
+        return g && c.width === 960 && c.height === 540 && g.getImageData(100,270,1,1).data[0] === 233;
     }""", timeout=120000)
     legacy.screenshot(path=str(args.out / "legacy-frame.png"))
     print("PASS legacy Android software entry", flush=True)

@@ -73,13 +73,13 @@ python3 scripts/serve_browserwasm.py --dir /tmp/podish-browser/wwwroot
 ```
 
 Open `http://127.0.0.1:8081/?android=/android/image.json`. The page streams the
-image, starts `/init` with Binder enabled, and shows boot output below the 540 × 320
-display. Android uses its guest software renderer and sends frames through the
+image, starts `/init` with Binder enabled, and shows boot output below the default 960 × 540
+display (540 × 960 in a portrait device profile). Android uses its guest software renderer and sends frames through the
 Wayland HWC bridge over `wl_shm`. Browser pointer and touch input are pending.
 
 The trimmed ReDroid 13 OCI image with the Android compatibility overlays reached
 a visible Launcher3 desktop in headless Chromium using guest ANGLE and
-SwiftShader at 540 × 320. On this cold boot, Android reported
+SwiftShader at the earlier 540 × 320 fixture resolution. On this cold boot, Android reported
 `sys.boot_completed=1` several minutes before Launcher3 drew the desktop.
 The first-run provisioning activity ran during that interval, and
 SurfaceFlinger logged EGL fence timeouts before the desktop appeared.

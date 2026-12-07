@@ -15,6 +15,7 @@ from run import CATALOG, inspect_apk, digest, guest_script, classify, write_json
 from crash_evidence import analyze
 from system_modal import immersive_ok_target
 import q03_scene
+from browser_geometry import BROWSER_WIDTH, BROWSER_HEIGHT, BROWSER_SIZE, browser_guest_geometry
 
 HERE=Path(__file__).resolve().parent
 REPO=HERE.parents[2]
@@ -73,7 +74,7 @@ def approval(path,request):
 
 def region_matches(before,after,box):
     with Image.open(before) as first,Image.open(after) as second:
-        if first.size!=second.size or first.size!=(540,320): return False
+        if first.size!=second.size or first.size!=BROWSER_SIZE: return False
         return first.convert("RGB").crop(tuple(box)).tobytes()==second.convert("RGB").crop(tuple(box)).tobytes()
 
 
@@ -207,7 +208,7 @@ def main():
         current_status=classify("\n".join(markers),game["package"])
         xml_path=a.out/"system-modal.xml"
         no_mechanical_target=("GAME_ADMISSION SYSTEM_MODAL_XML_UNAVAILABLE" in markers or
-                              (xml_path.is_file() and immersive_ok_target(xml_path.read_text(),540,320) is None))
+                              (xml_path.is_file() and immersive_ok_target(xml_path.read_text(),*BROWSER_SIZE) is None))
         modal=("SCENE_MODAL_READY" in focus and no_mechanical_target and
                current_status=="BLOCKED_AT_SYSTEM_DIALOG")
         normal=((q03_state is not None and q03_state[0] in ("app","home")) if a.q03 else "SCENE_READY" in focus) and current_status=="ADMISSION_ONLY"
@@ -229,10 +230,10 @@ def main():
                 config["scene_stop_reason"]="bounded step limit";return True
             path=picture(f"scene-{step:02d}.png")
             with Image.open(path) as image:
-                if image.size!=(540,320):
+                if image.size!=BROWSER_SIZE:
                     config["scene_stop_reason"]="observed screenshot geometry differs";return True
             request={"game":game["id"],"scene_id":scene_id,"step":step,
-                     "image":path.name,"sha256":digest(path),"guest_size":[540,320]}
+                     "image":path.name,"sha256":digest(path),"guest_size":list(BROWSER_SIZE)}
             if a.q03 and not modal:
                 request["state"]=q03_state[0]
             requests.append(request)
@@ -259,11 +260,11 @@ def main():
         if not box: return False
         if accepted["action"]=="tap":
             x,y=accepted["tap"]
-            canvas.click(position={"x":x*box["width"]/540,"y":y*box["height"]/320},timeout=10000)
+            canvas.click(position={"x":x*box["width"]/BROWSER_WIDTH,"y":y*box["height"]/BROWSER_HEIGHT},timeout=10000)
         else:
             x,y,ex,ey=accepted["swipe"]
             def point(px,py):
-                return (box["x"]+px*box["width"]/540,box["y"]+py*box["height"]/320)
+                return (box["x"]+px*box["width"]/BROWSER_WIDTH,box["y"]+py*box["height"]/BROWSER_HEIGHT)
             page.mouse.move(*point(x,y))
             page.mouse.down()
             try:
@@ -280,7 +281,7 @@ def main():
         write_json(a.out/"scene-actions.json",actions)
         step+=1;request=None;next_capture=time.monotonic()+3
         return False
-    log,images=browser(a,game,a.out,cfg,guest,probe_hook=hook,app_seconds=1800 if a.q03 else 720)
+    log,images=browser(a,game,a.out,cfg,browser_guest_geometry(guest),probe_hook=hook,app_seconds=1800 if a.q03 else 720)
     if a.cts_immersive_confirmed:
         init={}
         for line in log.splitlines():
