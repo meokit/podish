@@ -1,0 +1,58 @@
+diff --git a/src/compiler/translator/wgsl/RewritePipelineVariables.cpp b/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
+--- a/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
++++ b/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
+@@ -399,6 +399,19 @@
+                 BuildConcatenatedImmutableString(userVarNameStr.c_str(), " : ", type.c_str(), ",");
+             ioblock->angleGlobalMembers.push_back(globalStructVar);
+
++            // Only varyings crossing the vertex/fragment interface have interpolation
++            // qualifiers; vertex attributes and fragment outputs do not. Preserve flat
++            // floating-point varyings as well as mandatory flat integer varyings.
++            // Keep @location immediately before the member name for the link-time
++            // location marker replacement.
++            const bool isVarying =
++                (compiler.getShaderType() == GL_VERTEX_SHADER && ioType == IOType::Output) ||
++                (compiler.getShaderType() == GL_FRAGMENT_SHADER && ioType == IOType::Input);
++            const char *locationAnnotationStr =
++                isVarying && shaderVar.interpolation == INTERPOLATION_FLAT
++                    ? "@interpolate(flat) @location(@@@@@@) "
++                    : "@location(@@@@@@) ";
++
+             if (astVar->getType().isArray())
+             {
+                 // TODO(anglebug.com/42267100): need to support arrays (of scalars, vectors, and
+@@ -419,8 +432,6 @@
+                 uint8_t cols = astVar->getType().getCols();
+                 for (uint8_t i = 0; i < cols; i++)
+                 {
+-                    const char *locationAnnotationStr = "@location(@@@@@@) ";
+-
+                     TStringStream rowVecTypeStream;
+                     TType rowVecAstType = astVar->getType();
+                     rowVecAstType.toMatrixColumnType();
+@@ -483,7 +494,6 @@
+                        !astVar->getType().isArray());
+
+                 // E.g. `@location(@@@@@@) _uuserVar : i32,`.
+-                const char *locationAnnotationStr = "@location(@@@@@@) ";
+                 ImmutableString annotatedStructVar =
+                     BuildConcatenatedImmutableString(locationAnnotationStr, globalStructVar);
+                 ioblock->angleAnnotatedMembers.push_back(annotatedStructVar);
+diff --git a/src/compiler/translator/wgsl/TranslatorWGSL.cpp b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+--- a/src/compiler/translator/wgsl/TranslatorWGSL.cpp
++++ b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+@@ -823,9 +823,11 @@
+         case TOperator::EOpSaturate:
+             return {"saturate"};
+         case TOperator::EOpMix:
+-            if (!argType1->isScalar() && argType2 && argType2->getBasicType() == EbtBool)
+-            {
+-                return {"TODO_Operator"};
++            // The boolean overload selects y when its scalar/vector mask is true.
++            // WGSL select has the same argument order and evaluates each argument once.
++            if (argType2 && argType2->getBasicType() == EbtBool)
++            {
++                return {"select"};
+             }
+             return {"mix"};
+         case TOperator::EOpStep:
