@@ -10,6 +10,11 @@ let androidDeviceContractJSON = #"""
     "orientation": "landscape",
     "fps": 30
   },
+  "optional": {
+    "dataVolumeId": null,
+    "dataQuotaBytes": 0,
+    "externalStorage": "guest"
+  },
   "browser": {
     "memoryMiB": [
       1024,
@@ -18,12 +23,12 @@ let androidDeviceContractJSON = #"""
     ],
     "orientations": {
       "landscape": {
-        "width": 540,
-        "height": 320
+        "width": 960,
+        "height": 540
       },
       "portrait": {
-        "width": 320,
-        "height": 540
+        "width": 540,
+        "height": 960
       }
     },
     "fps": [

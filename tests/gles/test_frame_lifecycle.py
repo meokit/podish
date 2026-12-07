@@ -15,9 +15,9 @@ browser_spec.loader.exec_module(browser_module)
 
 class FrameLifecycleParser(TestCase):
     @staticmethod
-    def picture(path, view, phase, seq):
+    def picture(path, view, phase, seq, size=browser_module.BROWSER_SIZE):
         """Synthetic probe frame with the same GL bottom-origin barcode."""
-        im=Image.new("RGB",(540,320))
+        im=Image.new("RGB",size)
         draw=ImageDraw.Draw(im)
         x,y,w,h=view
         draw.rectangle((x,y,x+w-1,y+h-1),fill=module.colors(phase,seq))
@@ -76,7 +76,7 @@ class FrameLifecycleParser(TestCase):
                 self.assertEqual(captures["phase3"]["geometry"]["observations"],[diagnostic])
                 if view!=(141,72,257,193):
                     # The old phase1 coordinate must not be used for a moved surface.
-                    self.assertEqual(module.check_picture(out/"phase3.png",(141,72,257,193),3,60)["status"],"FAIL")
+                    self.assertEqual(module.check_picture(out/"phase3.png",(141,72,257,193),3,60,display_size=browser_module.BROWSER_SIZE, exact_canvas=True)["status"],"FAIL")
                     # Even a retained phase1 layout event inside the phase3
                     # snapshot is not evidence of the current screen position.
                     app_logs["phase3"]=app_logs["phase1"]+app_logs["phase3"]
@@ -98,7 +98,7 @@ class FrameLifecycleParser(TestCase):
             (good.replace("id=130","id=131"),),
             (self.input_frame(bounds="[141,72][398,72]"),),
             (self.input_frame(bounds="[-1,72][256,265]"),),
-            (self.input_frame(bounds="[300,72][557,265]"),),
+            (self.input_frame(bounds="[710,72][967,265]"),),
             (self.input_frame(bounds="[141,72][399,265]"),),
             (self.input_frame(bounds="[141,72][398,broken]"),),
         ):
@@ -153,7 +153,7 @@ class FrameLifecycleParser(TestCase):
             path=Path(tmp)/"native.png"
             view=(141,72,257,193)
             for phase,seq in ((1,60),(2,1),(3,60)):
-                self.picture(path,view,phase,seq)
+                self.picture(path,view,phase,seq,module.DISPLAY_SIZE)
                 self.assertEqual(module.check_picture(path,view,phase,seq)["status"],"PASS")
             for invalid in (None,(-1,72,257,193),(141,72,0,193),
                             (141,72,257,250),(284,72,257,193),(141,128,257,193)):

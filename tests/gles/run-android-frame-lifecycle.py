@@ -127,26 +127,28 @@ def evaluate_frames(rows):
     return phase_counts
 
 
-def valid_view(view):
+def valid_view(view, display_size=DISPLAY_SIZE):
     """The probe uses a fixed-size, fully on-screen GLSurfaceView."""
     if view is None or len(view) != 4:
         return False
     x,y,w,h = view
     return ((w,h) == VIEW_SIZE and x >= 0 and y >= 0
-            and x+w <= DISPLAY_SIZE[0] and y+h <= DISPLAY_SIZE[1])
+            and x+w <= display_size[0] and y+h <= display_size[1])
 
 
-def check_picture(path, view, phase, seq):
+def check_picture(path, view, phase, seq, *, display_size=DISPLAY_SIZE, exact_canvas=False):
     """Deterministic own-test pixel oracle, not AI/game image QA."""
-    if not valid_view(view):
+    if not valid_view(view, display_size):
         return {"status":"GEOMETRY_UNAVAILABLE", "view":view,
                 "reason":"Invalid or missing probe view bounds"}
     try:
         from PIL import Image
         im = Image.open(path).convert("RGB")
         width,height = im.size
-        scale = width / 540
-        titlebar = height - 320 * scale
+        scale = width / display_size[0]
+        titlebar = height - display_size[1] * scale
+        if exact_canvas and (width,height) != display_size:
+            return {"status":"GEOMETRY_UNAVAILABLE", "size":[width,height]}
         if scale < 1 or titlebar < 0 or titlebar > 100:
             return {"status":"GEOMETRY_UNAVAILABLE", "size":[width,height]}
         x,y,w,h = view

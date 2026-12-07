@@ -16,8 +16,8 @@
   "browser": {
     "memoryMiB": [1024, 1536, 2048],
     "orientations": {
-      "landscape": { "width": 540, "height": 320 },
-      "portrait": { "width": 320, "height": 540 }
+      "landscape": { "width": 960, "height": 540 },
+      "portrait": { "width": 540, "height": 960 }
     },
     "fps": [15, 30],
     "dpi": 120,

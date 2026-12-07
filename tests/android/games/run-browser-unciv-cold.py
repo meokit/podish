@@ -16,7 +16,9 @@ import time
 from urllib.parse import urlsplit
 
 from run import CATALOG, digest, guest_script, inspect_apk
+from PIL import Image
 import q03_scene
+from browser_geometry import BROWSER_WIDTH, BROWSER_HEIGHT, BROWSER_SIZE
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -30,7 +32,7 @@ spec.loader.exec_module(scene)
 QUOTA = 2 * 1024 ** 3
 VOLUME = "unciv-round6-cold"
 PAGE = """<!doctype html><meta charset="utf-8">
-<canvas width="540" height="320" style="touch-action:none"></canvas>
+<canvas width="__DISPLAY_WIDTH__" height="__DISPLAY_HEIGHT__" style="touch-action:none"></canvas>
 <script type="module">
 import {createPodishWorkerClient} from '/src/worker-client.js';
 import {desktopTouchHandlers} from '/src/desktop-touch.js';
@@ -60,6 +62,7 @@ window.run = async (imagePath, volume, quota) => {
 window.stop = () => client.stopSession();
 window.terminate = () => client.terminate();
 </script>"""
+PAGE = PAGE.replace("__DISPLAY_WIDTH__", str(BROWSER_WIDTH)).replace("__DISPLAY_HEIGHT__", str(BROWSER_HEIGHT))
 
 SAVE_FILES = r'''
 save_files() {
@@ -210,8 +213,11 @@ def review_boot(args, context, origin, mode, expected=None):
                 if request is None:
                     image = out / f"scene-{step:02d}.png"
                     canvas.screenshot(path=str(image))
+                    with Image.open(image) as frame:
+                        if frame.size != BROWSER_SIZE:
+                            raise RuntimeError("Cold-save canvas geometry differs")
                     request = {"game":"unciv","scene_id":f"cold-{mode}","step":step,
-                               "image":image.name,"sha256":digest(image),"guest_size":[540,320],"state":"app"}
+                               "image":image.name,"sha256":digest(image),"guest_size":list(BROWSER_SIZE),"state":"app"}
                     q03_scene.write_json(out / f"scene-{step:02d}.request.json", request)
                     print(f"QA_REQUEST {out / f'scene-{step:02d}.request.json'}", flush=True)
                     ready_count = len(focus)

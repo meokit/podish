@@ -25,7 +25,7 @@ BOOTS = (("temporary", "temp", None), ("first", "A", "s03-A"),
          ("cold", "A", "s03-A"), ("first", "B", "s03-B"),
          ("cold", "A", "s03-A"))
 
-PAGE = """<!doctype html><meta charset="utf-8"><pre></pre><canvas width="540" height="320"></canvas>
+PAGE = """<!doctype html><meta charset="utf-8"><pre></pre><canvas width="960" height="540"></canvas>
 <script type="module">
 import {createPodishWorkerClient} from '/src/worker-client.js';
 const client = createPodishWorkerClient();

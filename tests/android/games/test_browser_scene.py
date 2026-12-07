@@ -14,7 +14,7 @@ spec.loader.exec_module(scene)
 class BrowserSceneTests(unittest.TestCase):
     def test_review_must_match_request_and_target_bounds(self):
         request={"game":"shattered","scene_id":"test","step":0,"image":"test.png",
-                 "sha256":"abc","guest_size":[540,320]}
+                 "sha256":"abc","guest_size":[960,540]}
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/"approval.json"
             value={**request,"action":"tap","description":"Test only","tap":[20,20],"target_box":[10,10,30,30]}
@@ -28,10 +28,22 @@ class BrowserSceneTests(unittest.TestCase):
             path.write_text(json.dumps(refresh))
             self.assertEqual(scene.approval(path,request),refresh)
 
+    def test_browser_geometry_does_not_accept_legacy_size(self):
+        from browser_geometry import BROWSER_SIZE, browser_guest_geometry
+        self.assertEqual(BROWSER_SIZE,(960,540))
+        shell = """[ "$(wm size)" = 'Physical size: 540x320' ] && [ "$x" -lt 540 ] && [ "$y" -lt 320 ]"""
+        self.assertEqual(browser_guest_geometry(shell),
+                         """[ "$(wm size)" = 'Physical size: 960x540' ] && [ "$x" -lt 960 ] && [ "$y" -lt 540 ]""")
+        with tempfile.TemporaryDirectory() as temp:
+            a,b=Path(temp)/"a.png",Path(temp)/"b.png"
+            for path in (a,b):
+                Image.new("RGB",(540,320)).save(path)
+            self.assertFalse(scene.region_matches(a,b,[0,0,30,30]))
+
     def test_changed_target_rejects_touch(self):
         with tempfile.TemporaryDirectory() as temp:
             a,b=Path(temp)/"a.png",Path(temp)/"b.png"
-            im=Image.new("RGB",(540,320),(10,20,30));im.save(a)
+            im=Image.new("RGB",(960,540),(10,20,30));im.save(a)
             im.putpixel((100,100),(30,40,50));im.save(b)
             self.assertTrue(scene.region_matches(a,b,[0,0,30,30]))
             self.assertFalse(scene.region_matches(a,b,[90,90,110,110]))

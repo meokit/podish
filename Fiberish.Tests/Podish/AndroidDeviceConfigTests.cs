@@ -11,7 +11,7 @@ public sealed class AndroidDeviceConfigTests
         """;
 
     [Fact]
-    public void LegacyBrowserDefaultsRemainUnchanged()
+    public void DefaultBrowserUses960x540WithUnchangedBootPolicy()
     {
         var device = AndroidDeviceConfig.Default;
         var spec = device.CreateBrowserSpec("http://localhost/android/image.json", 24, 80, (_, _, _, _) => {});
@@ -21,12 +21,12 @@ public sealed class AndroidDeviceConfigTests
         Assert.Equal(new[] { "JitMode=exact", "BlockCacheSize=8m" }, spec.CpuOptions);
         Assert.True(spec.AndroidBinder);
         Assert.True(spec.WaylandServer);
-        Assert.Equal(540, spec.WaylandDesktopWidth);
-        Assert.Equal(320, spec.WaylandDesktopHeight);
+        Assert.Equal(960, spec.WaylandDesktopWidth);
+        Assert.Equal(540, spec.WaylandDesktopHeight);
         Assert.Equal(new[] {
             "androidboot.hardware=redroid", "androidboot.podish=1", "androidboot.podish_wasm=1",
             "androidboot.use_memfd=1", "androidboot.redroid_gpu_mode=guest", "androidboot.podish_wayland=1",
-            "androidboot.podish_webgpu=0", "androidboot.redroid_width=540", "androidboot.redroid_height=320",
+            "androidboot.podish_webgpu=0", "androidboot.redroid_width=960", "androidboot.redroid_height=540",
             "androidboot.redroid_dpi=120", "androidboot.redroid_fps=30"
         }, spec.ExeArgs);
         Assert.Contains("androidboot.podish_webgpu=1", device.CreateBrowserSpec("http://localhost/android/image.json",
@@ -41,10 +41,10 @@ public sealed class AndroidDeviceConfigTests
         var spec = device.CreateBrowserSpec("http://localhost/android/image.json", 24, 80, (_, _, _, _) => {});
         var args = device.NativeSoftwareRunArguments("localhost/podish-android:test");
         Assert.Equal(2048L * 1024 * 1024, spec.MemoryQuotaBytes);
-        Assert.Equal(320, spec.WaylandDesktopWidth);
-        Assert.Equal(540, spec.WaylandDesktopHeight);
+        Assert.Equal(540, spec.WaylandDesktopWidth);
+        Assert.Equal(960, spec.WaylandDesktopHeight);
         Assert.Contains("2048M", args);
-        Assert.Contains("320x540", args);
+        Assert.Contains("540x960", args);
         Assert.Contains("androidboot.redroid_fps=15", args);
         Assert.Contains("private", args);
         Assert.DoesNotContain("androidboot.podish_wasm=1", args);
