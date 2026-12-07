@@ -114,6 +114,32 @@ class Stage2RootfsTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     VERIFY.verify(native, browser, round2=True)
 
+    def test_round2_nfc_requires_absence_and_preserves_other_services(self):
+        for extra, missing, message in (
+            ({}, None, None),
+            ({'system/app/NfcNci/NfcNci.apk': b'nfc'}, None, 'NfcNci'),
+            ({'system/lib64/libnfc_nci_jni.so': b'jni'}, None, 'NfcNci'),
+            ({}, VERIFY.ROUND2_NFC_RETAINED[0], 'Missing retained optional component'),
+        ):
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                files = {name: b'retained' for name in VERIFY.ROUND2_NFC_RETAINED if name != missing}
+                files.update({
+                    VERIFY.WEBVIEW_APK: self.webview_apk(),
+                    'system/product/app/webview/oat/arm64/webview.vdex': b'V' * 65536,
+                    'vendor/lib64/hw/vulkan.pastel.so': b'pastel',
+                    **extra,
+                })
+                native = self.setup_tar(root, files)
+                browser = root / 'browser.tar'
+                VERIFY.trim.trim_rootfs(native, browser)
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        VERIFY.verify(native, browser, round2_nfc=True)
+                else:
+                    self.assertTrue(VERIFY.verify(native, browser, round2_nfc=True)
+                                    ['nfc_app_and_exclusive_libraries_removed'])
+
     def test_compare_reports_exact_payload_and_tar_overhead(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

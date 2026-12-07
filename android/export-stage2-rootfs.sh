@@ -2,8 +2,8 @@
 # Export matching Android ext4 images without extracting them on the host FS.
 # Run as root on Linux with loop mounts available (e.g. a privileged builder).
 set -euo pipefail
-if [[ $# != 2 && $# != 3 ]] || [[ $# == 3 && $3 != --round2 ]]; then
-    echo "Usage: $0 <built-product-directory> <new-artifact-directory> [--round2]" >&2
+if [[ $# != 2 && $# != 3 ]] || [[ $# == 3 && $3 != --round2 && $3 != --round2-nfc ]]; then
+    echo "Usage: $0 <built-product-directory> <new-artifact-directory> [--round2|--round2-nfc]" >&2
     exit 2
 fi
 [[ $(uname -s) == Linux && $(id -u) == 0 ]]
