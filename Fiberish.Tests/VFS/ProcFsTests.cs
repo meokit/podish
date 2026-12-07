@@ -111,6 +111,37 @@ public class ProcFsTests
         Assert.Equal(originalRefs + 1, ns.RefCount);
     }
 
+    [Fact]
+    public void Mountinfo_ReportsDistinctParentsForSharedDentryAliases()
+    {
+        using var runtime = CreateTmpfsProcRuntime();
+        var task = AttachTaskContext(runtime, 0, true);
+        var sm = runtime.Syscalls;
+        foreach (var path in new[] { "/mnt", "/mnt/user", "/mnt/user/child", "/storage", "/media" })
+            EnsureDirectory(sm, path);
+        PathLocation Walk(string path) => sm.PathWalkWithFlags(path, LookupFlags.FollowSymlink);
+        var alias = Walk("/mnt/user").Mount!.Clone(Walk("/mnt/user").Dentry);
+        Assert.Equal(0, sm.AttachDetachedMount(alias, Walk("/storage")));
+        var first = Walk("/storage/child");
+        var second = Walk("/mnt/user/child");
+        Assert.Same(first.Dentry, second.Dentry);
+        var source = Walk("/media");
+        var firstMount = source.Mount!.Clone(source.Dentry);
+        var secondMount = source.Mount.Clone(source.Dentry);
+        Assert.Equal(0, sm.AttachDetachedMount(firstMount, first));
+        Assert.Equal(0, sm.AttachDetachedMount(secondMount, second));
+        using var file = new LinuxFile(Walk("/proc/self/mountinfo"), FileFlags.O_RDONLY);
+        BindTaskContext(file, task);
+        var data = new byte[4096];
+        var n = file.OpenedInode!.ReadToHost(task, file, data, 0);
+        Assert.True(n > 0);
+        var lines = Encoding.UTF8.GetString(data, 0, n).Split('\n');
+        Assert.Contains(lines, line => line.StartsWith($"{firstMount.Id} {first.Mount!.Id} ") &&
+                                       line.Split(' ')[4] == "/storage/child");
+        Assert.Contains(lines, line => line.StartsWith($"{secondMount.Id} {second.Mount!.Id} ") &&
+                                       line.Split(' ')[4] == "/mnt/user/child");
+    }
+
     private static Mount MountPollTmpfs(SyscallManager sm)
     {
         EnsureDirectory(sm, "/poll-mount");

@@ -706,10 +706,13 @@ public class NamedFifoTests
             }
             else
             {
-                Mount = shared.Mount;
+                // Share the filesystem, not one attached mount instance between independent namespaces.
+                Mount = shared.Mount.Clone();
                 Inode = shared.Inode;
             }
-            Syscalls.InitializeRoot(Mount.Root, Mount);
+            // MountRootOverlayWithLower already initialized and registered the root.
+            if (Syscalls.RootMount == null)
+                Syscalls.InitializeRoot(Mount.Root, Mount);
             Scheduler = shared?.Scheduler ?? new KernelScheduler();
             Process = new Process(shared == null ? 9701 : 9702, mem, Syscalls);
             Scheduler.RegisterProcess(Process);
