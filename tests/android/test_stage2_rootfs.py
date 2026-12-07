@@ -75,6 +75,7 @@ class Stage2RootfsTest(unittest.TestCase):
                 'system/etc/init/hw/init.rc': b'on boot\n    write /test source\n',
                 'vendor/etc/init/boringssl_self_test.rc': b'source boringssl rc',
                 'vendor/lib64/hw/gralloc.podish.so': b'source gralloc',
+                'vendor/lib64/egl/libEGL_angle.so': b'source EGL',
             })
             graphics = root / 'graphics'
             for path in NATIVE.GRAPHICS:
@@ -90,7 +91,8 @@ class Stage2RootfsTest(unittest.TestCase):
             mounts = (trial / 'services/volumes.txt').read_text()
             self.assertNotIn('services.odex', mounts)
             self.assertNotIn('gralloc.podish.so', mounts)
-            self.assertEqual(len(mounts.splitlines()), 3)
+            self.assertEqual(len(mounts.splitlines()), 2)
+            self.assertEqual((trial / "services/egl-host/libEGL_angle.so").read_bytes(), b"source EGL")
 
     def test_rejects_whiteout_lazy_preload_and_traced_probe_start(self):
         for extra, message in (
