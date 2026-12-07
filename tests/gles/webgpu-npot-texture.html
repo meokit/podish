@@ -1,0 +1,95 @@
+<!doctype html><meta charset="utf-8"><pre id="output"></pre>
+<script type="module">
+import createAngle from './angle-webgpu.mjs';
+const mode = new URLSearchParams(location.search).get('case');
+const log = s => { document.querySelector('#output').textContent += s + '\n'; console.log(s); };
+const errors = [];
+const orig = GPUAdapter.prototype.requestDevice;
+GPUAdapter.prototype.requestDevice = async function(...args) {
+    const device = await orig.apply(this, args);
+    device.addEventListener('uncapturederror', e => {
+        errors.push(e.error.message);
+        log('WEBGPU ERROR ' + e.error.message);
+    });
+    return device;
+};
+try {
+    const angle = await createAngle({ print: log, printErr: log });
+    if (!await angle._podish_angle_webgpu_device()) throw Error('WebGPU device failed');
+    const g = (name, ...args) => angle['_GL_' + name](...args);
+    const context = await angle._podish_angle_webgpu_create_context(2, 0);
+    if (!context || angle._podish_angle_webgpu_current(context, 0, 0)) throw Error('Context failed');
+    const mem = angle._malloc(256 * 1024), v = () => new DataView(angle.HEAPU8.buffer);
+    const str = s => { angle.HEAPU8.set(new TextEncoder().encode(s + '\0'), mem); return mem; };
+    const gen = async name => { await g(name, 1, mem); return v().getUint32(mem, true); };
+    const compile = async (type, source) => {
+        const id = await g('CreateShader', type);
+        str(source); v().setUint32(mem + 4096, mem, true);
+        await g('ShaderSource', id, 1, mem + 4096, 0); await g('CompileShader', id);
+        await g('GetShaderiv', id, 0x8b81, mem);
+        if (!v().getInt32(mem, true)) throw Error('compile failed');
+        return id;
+    };
+    const extPtr = await g('GetString', 0x1f03);
+    const hasNpot = extPtr ? angle.UTF8ToString(extPtr).split(' ').includes('GL_OES_texture_npot') : false;
+    const p = await g('CreateProgram');
+    await g('AttachShader', p, await compile(0x8b31,
+        '#version 100\nattribute vec2 pos;attribute vec2 uv;varying vec2 vUv;void main(){gl_Position=vec4(pos,0.,1.);vUv=uv;}'));
+    await g('AttachShader', p, await compile(0x8b30,
+        '#version 100\nprecision mediump float;uniform sampler2D tex;varying vec2 vUv;void main(){gl_FragColor=texture2D(tex,vUv);}'));
+    await g('BindAttribLocation', p, 0, str('pos'));
+    await g('BindAttribLocation', p, 1, str('uv'));
+    await g('LinkProgram', p);
+    await g('UseProgram', p);
+    await g('Uniform1i', await g('GetUniformLocation', p, str('tex')), 0);
+
+    const fboTex = await gen('GenTextures');
+    await g('BindTexture', 0xde1, fboTex);
+    await g('TexImage2D', 0xde1, 0, 0x1908, 16, 16, 0, 0x1908, 0x1401, 0);
+    await g('BindFramebuffer', 0x8d40, await gen('GenFramebuffers'));
+    await g('FramebufferTexture2D', 0x8d40, 0x8ce0, 0xde1, fboTex, 0);
+    if (await g('CheckFramebufferStatus', 0x8d40) !== 0x8cd5) throw Error('FBO incomplete');
+    await g('Viewport', 0, 0, 16, 16);
+
+    const verts = new Float32Array([-1, -1, 0, 0, 1, -1, 1, 0, 1, 1, 1, 1, -1, 1, 0, 1]);
+    const vptr = angle._malloc(verts.byteLength);
+    angle.HEAPU8.set(new Uint8Array(verts.buffer), vptr);
+    await g('EnableVertexAttribArray', 0);
+    await g('EnableVertexAttribArray', 1);
+    await g('VertexAttribPointer', 0, 2, 0x1406, 0, 16, vptr);
+    await g('VertexAttribPointer', 1, 2, 0x1406, 0, 16, vptr + 8);
+
+    const isMip = mode === 'mipmap';
+    const w = isMip ? 672 : 19;
+    const h = isMip ? 72 : 19;
+    const t = await gen('GenTextures');
+    await g('ActiveTexture', 0x84c0);
+    await g('BindTexture', 0xde1, t);
+    if (!isMip) {
+        await g('TexParameteri', 0xde1, 0x2801, 0x2601); // GL_LINEAR with default GL_REPEAT
+        await g('TexParameteri', 0xde1, 0x2800, 0x2601);
+    }
+    await g('TexImage2D', 0xde1, 0, 0x1908, w, h, 0, 0x1908, 0x1401, 0);
+    const pix = mem + 8192;
+    for (let i = 0; i < w * h * 4; i += 4) {
+        angle.HEAPU8[pix + i + 0] = 200;
+        angle.HEAPU8[pix + i + 1] = 100;
+        angle.HEAPU8[pix + i + 2] = 50;
+        angle.HEAPU8[pix + i + 3] = 255;
+    }
+    await g('TexSubImage2D', 0xde1, 0, 0, 0, w, h, 0x1908, 0x1401, pix);
+    if (isMip) await g('GenerateMipmap', 0xde1);
+    await g('ClearColor', 0, 0, 0, 1);
+    await g('Clear', 0x4000);
+    await g('DrawArrays', 6, 0, 4);
+    await g('ReadPixels', 8, 8, 1, 1, 0x1908, 0x1401, mem);
+    const sample = [...angle.HEAPU8.slice(mem, mem + 4)];
+    const glError = await g('GetError');
+    const ok = hasNpot && sample.join(',') === '200,100,50,255' && !glError && !errors.length;
+    log(`${mode}: hasNpot=${hasNpot} sample=${JSON.stringify(sample)} glError=${glError} ${ok ? 'PASS' : 'FAIL'}`);
+    log('EXIT ' + (ok ? 0 : 1));
+} catch (e) {
+    log(String(e));
+    log('EXIT 1');
+}
+</script>

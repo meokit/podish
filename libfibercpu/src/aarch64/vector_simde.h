@@ -233,6 +233,21 @@ inline bool SimdeThree(State& state, unsigned rd, Vector128 old, Vector128 left,
                     case 21:
                         result = u ? L::pair_min_u(a, b) : std::bit_cast<U>(L::pair_min_s(sa, sb));
                         break;
+                    case 22:
+                        if constexpr (width == 16 || width == 32) {
+                            if constexpr (width == 16)
+                                result = std::bit_cast<U>(u ? simde_vqrdmulhq_s16(sa, sb) : simde_vqdmulhq_s16(sa, sb));
+                            else
+                                result = std::bit_cast<U>(u ? simde_vqrdmulhq_s32(sa, sb) : simde_vqdmulhq_s32(sa, sb));
+                            // Doubling signed multiply high saturates only when both operands are INT_MIN.
+                            const auto min_val = L::dup(uint32_t{1} << (width - 1));
+                            SimdeSetQC(state,
+                                       std::bit_cast<Vector128>(L::bit_and(L::eq(a, min_val), L::eq(b, min_val))), q,
+                                       scalar, width);
+                            break;
+                        } else {
+                            return false;
+                        }
                     default:
                         return false;
                 }

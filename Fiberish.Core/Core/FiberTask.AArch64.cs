@@ -20,7 +20,13 @@ public partial class FiberTask
         BinaryPrimitives.WriteInt32LittleEndian(bytes[4..], info.Errno);
         BinaryPrimitives.WriteInt32LittleEndian(bytes[8..], info.Code);
         var payload = bytes[16..];
-        if (info.HasAddr)
+        if (info.Signo == (int)Signal.SIGSYS && info.Code == 1)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(payload, info.ArmFaultAddress ?? info.Addr);
+            BinaryPrimitives.WriteInt32LittleEndian(payload[8..], info.Pid);
+            BinaryPrimitives.WriteUInt32LittleEndian(payload[12..], info.Uid);
+        }
+        else if (info.HasAddr)
             BinaryPrimitives.WriteUInt64LittleEndian(payload, info.ArmFaultAddress ?? info.Addr);
         else if (info.HasFdPayload)
         {

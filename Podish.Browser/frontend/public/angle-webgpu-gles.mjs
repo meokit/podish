@@ -74,6 +74,7 @@ const guestExtensions = new Set([
     'GL_OES_required_internalformat',
     'GL_OES_rgb8_rgba8',
     'GL_OES_surfaceless_context',
+    'GL_OES_texture_npot',
 ]);
 
 async function getGuestExtensions(angle) {

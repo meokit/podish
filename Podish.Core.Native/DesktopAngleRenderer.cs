@@ -303,6 +303,37 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
     private readonly delegate* unmanaged[Cdecl]<uint, int, int, void> _glDrawArrays;
 
     private nint _surface;
+    private EglPhysicalPresentFeedback? _physicalFeedback;
+    private PhysicalPresentBatch? _nextPhysicalBatch;
+
+    internal void ArmPhysicalPresentation(PhysicalPresentBatch? batch)
+    {
+        _nextPhysicalBatch?.Discard();
+        _nextPhysicalBatch = batch;
+    }
+
+    internal void DiscardUnsubmittedPhysicalPresentation()
+    {
+        _nextPhysicalBatch?.Discard();
+        _nextPhysicalBatch = null;
+    }
+
+    private void CompletePhysicalSwap((ulong Id, ulong EarliestNs)? frame)
+    {
+        var batch = _nextPhysicalBatch;
+        _nextPhysicalBatch = null;
+        if (batch == null)
+            return;
+        if (_physicalFeedback == null)
+            batch.Discard();
+        else
+            _physicalFeedback.Track(frame, timestamp =>
+            {
+                if (timestamp == 0) batch.Discard();
+                else batch.Displayed(timestamp);
+            });
+    }
+
     private nint _context;
     private uint _program;
     private uint _framebuffer;
@@ -317,7 +348,7 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
     private readonly Queue<(nint Fence, ulong Lease, DrmScanoutBuffer Buffer)> _uploads = new();
 
     internal KmsEglOutput? GuestTextures { get; private set; }
-    internal bool HasPendingUploads => _uploads.Count != 0;
+    internal bool HasPendingUploads => _uploads.Count != 0 || _physicalFeedback?.HasPending == true;
     internal HostGlLibrary.DisplayLockScope EnterDisplayLock() => _angle.EnterDisplayLock();
     internal void Flush() => _glFlush();
 
@@ -432,6 +463,7 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
 
         var interval = (delegate* unmanaged[Cdecl]<nint, int, uint>)_angle.Egl("eglSwapInterval");
         interval(_angle.Display, 0);
+        _physicalFeedback = EglPhysicalPresentFeedback.TryCreate(_angle, _surface);
 
         _size = new DisplaySize(scanout.Width, scanout.Height);
         _logicalSize = logicalSize;
@@ -558,6 +590,7 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
 
     internal void TakeCompletedUploads(List<ulong> consumed)
     {
+        _physicalFeedback?.Poll();
         if (_uploads.Count == 0)
             return;
         var wait = (delegate* unmanaged[Cdecl]<nint, nint, int, ulong, int>)_angle.Egl("eglClientWaitSync");
@@ -609,7 +642,7 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
     private bool Present(ScanoutBuffer scanout)
     {
         if (_window.CanPresent?.Invoke() == false)
-            return true;
+            return false;
 
         var query = (delegate* unmanaged[Cdecl]<nint, nint, int, int*, uint>)_angle.Egl("eglQuerySurface");
         int width, height;
@@ -617,7 +650,7 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
             query(_angle.Display, _surface, 0x3056, &height) == 0)
             return false;
         if (width <= 0 || height <= 0)
-            return true;
+            return false;
 
         var previewSize = new DisplaySize(width, height);
         if (_previewSize != previewSize)
@@ -634,8 +667,10 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
             ? 0x2600u : 0x2601u;
         _glBlitFramebuffer(0, 0, srcSize.Width, srcSize.Height, 0, 0, width, height, ColorBufferBit, filter);
         CheckGl("blit scanout framebuffer");
+        var reserved = _nextPhysicalBatch is { Frames.Count: > 0 } ? _physicalFeedback?.Reserve() : null;
         if (_angle.SwapBuffers(_angle.Display, _surface) == 0)
             return false;
+        CompletePhysicalSwap(reserved);
         return true;
     }
 
@@ -819,6 +854,8 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
 
     public void Dispose()
     {
+        DiscardUnsubmittedPhysicalPresentation();
+        _physicalFeedback?.Discard();
         if (_context != 0)
         {
             _angle.MakeCurrent(_angle.Display, _surface, _surface, _context);

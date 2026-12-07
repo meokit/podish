@@ -94,7 +94,7 @@ filter remains a warning; no explicit-LOD substitute is introduced.
 
 ## Godot GLES3 WGSL and uniform-buffer regression
 
-Patches 0021–0034 extend the browser ANGLE WebGPU build:
+Patches 0021–0035 extend the browser ANGLE WebGPU build:
 
 - 0021 emits named and anonymous user uniform-block instances from the
   reduced GLSL AST. WGSL group 3 bindings are assigned at program link
@@ -198,6 +198,9 @@ Patches 0021–0034 extend the browser ANGLE WebGPU build:
   readback cases for max clamp/growth, logical base/max views, restored
   disjoint levels, pending subimages, compatible/incompatible redefinitions,
   and mipmap generation that preserves prior base contents.
+- 0035 advertises the supported GLES2 full NPOT texture extension and
+  is covered by the dedicated NPOT texture pixel gate. It does not
+  overlap the 0034 texture-storage implementation.
 
 The focused standalone compiler/pixel checks exercise anonymous and named
 std140 uniform blocks (including cross-stage use, buffer mutation and

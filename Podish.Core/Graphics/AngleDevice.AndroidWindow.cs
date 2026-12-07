@@ -21,7 +21,8 @@ internal sealed partial class AngleDevice
         if (surface.AndroidBuffer != null || surface.PendingPresent != null) return -0x3002;
         Span<byte> handle = stackalloc byte[Pgr1Layout.NativeHandleSize];
         guest.Read(a.Pointer(1), handle);
-        if (!Pgr1Layout.TryParse(handle, out var metadata) || metadata.Format != _angle.LinearAndroidFormat ||
+        if (!Pgr1Layout.TryParse(handle, out var metadata) ||
+            !TryAndroidProducerCopyFormat(surface.Opaque, _angle.LinearAndroidFormat, metadata.Format, out uint copyFormat) ||
             metadata.Width != a[2] || metadata.Height != a[3] || metadata.PixelStride != a[4] || metadata.Format != a[5])
             return -0x300C;
         var file = task.Process.Syscalls.PinFD(metadata.Fd, task);
@@ -32,12 +33,38 @@ internal sealed partial class AngleDevice
                 file.OpenedInode?.Size != metadata.Size) return -0x300C;
             int resized = ResizeSurface(session, task, a[0], (int)metadata.Width, (int)metadata.Height);
             if (resized < 0) return resized;
-            surface.AndroidBuffer = new AndroidAcquisition(file, metadata.Pitch,
-                metadata.Format == Pgr1Layout.Rgba8888 ? DrmScanoutBuffer.Abgr8888 : DrmScanoutBuffer.Argb8888);
+            surface.AndroidBuffer = new AndroidAcquisition(file, metadata.Pitch, copyFormat);
             file = null;
             return 0;
         }
         finally { file?.Close(); }
+    }
+
+    internal static bool TryAndroidProducerCopyFormat(bool opaque, uint rgbaVisual, uint pgr1Format,
+        out uint copyFormat)
+    {
+        // Never accept an alpha-bearing PGR1 handle on an opaque surface.
+        // The opaque native framebuffer's proven GPU conversion writes
+        // R/G/B/255 into the RGBX allocation. PGR1 metadata stays RGBX
+        // (the consumer ignores X); the copy ABI's ABGR selects R/G/B byte
+        // order, not the framebuffer or consumer's alpha semantics.
+        copyFormat = 0;
+        if (opaque)
+        {
+            if (rgbaVisual != Pgr1Layout.Rgba8888 || pgr1Format != Pgr1Layout.Rgbx8888) return false;
+            copyFormat = DrmScanoutBuffer.Abgr8888;
+        }
+        else
+        {
+            if (pgr1Format != rgbaVisual) return false;
+            copyFormat = pgr1Format switch
+            {
+                Pgr1Layout.Rgba8888 => DrmScanoutBuffer.Abgr8888,
+                Pgr1Layout.Bgra8888 => DrmScanoutBuffer.Argb8888,
+                _ => 0
+            };
+        }
+        return copyFormat != 0;
     }
 
     private int PrepareAndroidPresent(Session session, FiberTask task, uint id, bool allowPending,

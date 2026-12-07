@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Fiberish.Auth.Cred;
+using Fiberish.Auth.Permission;
 using Fiberish.Core.Utils;
 using Fiberish.Memory;
 using Fiberish.Native;
@@ -133,6 +134,8 @@ public partial class FiberTask
     public FiberTaskStatus Status { get; set; } = FiberTaskStatus.Ready;
 
     public Process Process { get; }
+
+    internal SeccompFilter? SeccompFilters { get; set; }
 
     // Signal System
     public ulong SignalMask { get; set; }
@@ -1420,6 +1423,44 @@ public partial class FiberTask
         }
     }
 
+    // Seccomp kill actions cannot be blocked, caught, ignored or suppressed by ptrace.
+    internal void SeccompKill(bool wholeProcess)
+    {
+        if (Exited) return;
+        CPU.Stop();
+        if (wholeProcess || Process.Threads.Count <= 1)
+        {
+            TerminateBySignal((int)Signal.SIGSYS, false, reportPtraceEvent: false);
+            return;
+        }
+
+        SignalVforkDone();
+        ExitRobustList();
+        ClearChildTidAndWake();
+        Exited = true;
+        ExitStatus = 128 + (int)Signal.SIGSYS;
+        CommonKernel.DetachTask(this);
+    }
+
+    internal void SeccompTrap(uint number, uint architecture, int data)
+    {
+        int sig = (int)Signal.SIGSYS;
+        // A synchronous SIGSYS must not be ignored or left blocked.
+        if ((SignalMask & (1UL << (sig - 1))) != 0 ||
+            (Process.SignalActions.TryGetValue(sig, out var action) && action.Handler == 1))
+        {
+            SeccompKill(wholeProcess: true);
+            return;
+        }
+        PostSignalInfo(new SigInfo
+        {
+            Signo = sig, Code = 1, Errno = data, Addr = (uint)SyscallEip,
+            ArmFaultAddress = SyscallEip,
+            Pid = unchecked((int)number), Uid = architecture
+        });
+        CPU.Yield();
+    }
+
     private void TerminateBySignal(int sig, bool coreDumped, bool reportPtraceEvent = true)
     {
         if (Exited) return;
@@ -1612,6 +1653,13 @@ public partial class FiberTask
         BinaryPrimitives.WriteInt32LittleEndian(siBuf.AsSpan(4, 4), info.Errno);
         BinaryPrimitives.WriteInt32LittleEndian(siBuf.AsSpan(8, 4), info.Code);
 
+        if (info.Signo == (int)Signal.SIGSYS && info.Code == 1)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(siBuf.AsSpan(12, 4), info.Addr);
+            BinaryPrimitives.WriteInt32LittleEndian(siBuf.AsSpan(16, 4), info.Pid);
+            BinaryPrimitives.WriteUInt32LittleEndian(siBuf.AsSpan(20, 4), info.Uid);
+            return;
+        }
         if (info.HasAddr)
         {
             // Fault signals: si_addr shares the union at offset 12. Offset 16 is
@@ -2597,7 +2645,7 @@ public partial class FiberTask
             }
 
             var newTid = cloneThread ? CommonKernel.AllocateTaskId() : newProc.TGID;
-            child = new FiberTask(newTid, newProc, newCpu, CommonKernel);
+            child = new FiberTask(newTid, newProc, newCpu, CommonKernel) { SeccompFilters = SeccompFilters };
             if (cloneThread)
                 Process.Syscalls.InheritTaskFileDescriptors(this, child, cloneFiles);
             child.SignalMask = SignalMask;

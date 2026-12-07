@@ -29,7 +29,8 @@ legacy_luminance_patch="$android_dir/angle-webgpu/0031-preserve-legacy-luminance
 triangle_fan_patch="$android_dir/angle-webgpu/0032-emulate-webgpu-triangle-fans.patch"
 framebuffer_winding_patch="$android_dir/angle-webgpu/0033-correct-webgpu-framebuffer-winding.patch"
 texture_mip_contents_patch="$android_dir/angle-webgpu/0034-preserve-webgpu-texture-mip-contents.patch"
-for patch in "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
+npot_texture_patch="$android_dir/angle-webgpu/0035-enable-webgpu-oes-texture-npot.patch"
+for patch in "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
     if git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply --reverse "$patch"
     fi
@@ -67,7 +68,8 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$legacy_luminance_patch" \
              "$triangle_fan_patch" \
              "$framebuffer_winding_patch" \
-             "$texture_mip_contents_patch"; do
+             "$texture_mip_contents_patch" \
+             "$npot_texture_patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi

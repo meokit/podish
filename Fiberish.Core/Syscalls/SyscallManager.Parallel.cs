@@ -12,7 +12,7 @@ public partial class SyscallManager
     // false must leave registers, guest buffers and kernel objects untouched.
     internal bool TryHandleParallelSyscall(Engine engine, FiberTask task)
     {
-        if (Strace || task.Ptrace != null || task.IsRetiring || task.PendingSyscall != null ||
+        if (task.SeccompFilters != null || Strace || task.Ptrace != null || task.IsRetiring || task.PendingSyscall != null ||
             task.Status != FiberTaskStatus.Running ||
             ((task.PendingSignals | task.Process.PendingProcessSignals) & ~task.SignalMask) != 0)
             return false;

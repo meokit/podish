@@ -849,6 +849,124 @@ bool VectorSaturatingDoublingMultiplyByElement() {
     return true;
 }
 
+bool VectorSaturatingDoublingMultiplyThreeSame() {
+    using namespace fiberish::aarch64::detail;
+    constexpr uint32_t CumulativeSaturation = 1u << 27;
+    struct Case {
+        uint32_t word;
+        Vector128 left;
+        Vector128 right;
+        Vector128 truncated;
+        Vector128 rounded;
+        uint32_t initial_fpsr;
+        uint32_t final_fpsr;
+    };
+    constexpr Case cases[] = {
+        // Exact libhwui.so+0x33cde4 encoding (with U=0 -> SQDMULH, U=1 -> SQRDMULH):
+        // sq(r)dmulh v17.8h, v1.8h, v17.8h
+        {0x4e71b431,
+         {0x7fff0003fffd8000, 0x4000c00080000001},
+         {0x8000400040008000, 0x400040007fff4000},
+         {0x80010001fffe7fff, 0x2000e00080010000},
+         {0x80010002ffff7fff, 0x2000e00080010001},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        // 4H: inactive upper lanes contain INT_MIN * INT_MIN and must not set QC.
+        {0x0e61b402,
+         {0x0003fffd0001ffff, 0x8000800080008000},
+         {0x4000400040004000, 0x8000800080008000},
+         {0x0001fffe0000ffff, 0},
+         {0x0002ffff00010000, 0},
+         FPDivZero,
+         FPDivZero},
+        // 2S: inactive upper lanes contain INT_MIN * INT_MIN and must not set QC.
+        {0x0ea1b402,
+         {0x00000003fffffffd, 0x8000000080000000},
+         {0x4000000040000000, 0x8000000080000000},
+         {0x00000001fffffffe, 0},
+         {0x00000002ffffffff, 0},
+         FPDivZero,
+         FPDivZero},
+        // 4S with saturation in lane 0 and rounding ties in upper lanes.
+        {0x4ea1b402,
+         {0xffffffff80000000, 0x00000003fffffffd},
+         {0x8000000080000000, 0x4000000040000000},
+         {0x000000017fffffff, 0x00000001fffffffe},
+         {0x000000017fffffff, 0x00000002ffffffff},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        // Scalar H without saturation (inactive lanes have INT_MIN * INT_MIN).
+        {0x5e61b402,
+         {0x8000800080000003, 0x8000800080008000},
+         {0x8000800080004000, 0x8000800080008000},
+         {0x0001, 0},
+         {0x0002, 0},
+         FPDivZero,
+         FPDivZero},
+        // Scalar H with saturation in lane 0.
+        {0x5e61b402,
+         {0x0001000100018000, 0},
+         {0x0001000100018000, 0},
+         {0x7fff, 0},
+         {0x7fff, 0},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        // Scalar S without saturation (inactive lanes have INT_MIN * INT_MIN).
+        {0x5ea1b402,
+         {0x80000000fffffffd, 0x8000000080000000},
+         {0x8000000040000000, 0x8000000080000000},
+         {0xfffffffe, 0},
+         {0xffffffff, 0},
+         FPDivZero,
+         FPDivZero},
+        // Scalar S with saturation in lane 0.
+        {0x5ea1b402,
+         {0x0000000180000000, 0},
+         {0x0000000180000000, 0},
+         {0x7fffffff, 0},
+         {0x7fffffff, 0},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+    };
+    Backing backing;
+    for (bool cached : {false, true}) {
+        auto memory = backing.Callbacks();
+        if (!cached)
+            memory.executable_page = nullptr;
+        for (const auto& test : cases) {
+            for (bool round : {false, true}) {
+                const auto word = test.word | (round ? 0x20000000u : 0u);
+                backing.Code(Base, {word, 0xd4200000});
+                State state{};
+                state.pc = Base;
+                state.fpsr = test.initial_fpsr;
+                state.v.fill({UINT64_MAX, UINT64_MAX});
+                state.v[Field(word, 5, 5)] = test.left;
+                state.v[Field(word, 16, 5)] = test.right;
+                const auto run = Run(state, memory, 2);
+                const auto result = state.v[Field(word, 0, 5)];
+                const auto expected = round ? test.rounded : test.truncated;
+                if (run.reason != Stop::Breakpoint || result.lo != expected.lo || result.hi != expected.hi ||
+                    state.fpsr != test.final_fpsr)
+                    return false;
+            }
+        }
+        // Reserved/undefined encodings: size=0 (B), size=3 (D), and unallocated Q=0 scalar forms
+        // (note 0x1e61b402 is valid FP FCCMP, not AdvSIMD scalar).
+        for (uint32_t bad :
+             {0x0e21b402u, 0x2e21b402u, 0x4e21b402u, 0x6e21b402u, 0x0ee1b402u, 0x2ee1b402u, 0x4ee1b402u, 0x6ee1b402u,
+              0x5e21b402u, 0x7e21b402u, 0x5ee1b402u, 0x7ee1b402u, 0x3e61b402u, 0x1ea1b402u, 0x3ea1b402u}) {
+            backing.Code(Base, {bad, 0xd4200000});
+            State state{};
+            state.pc = Base;
+            const auto run = Run(state, memory, 2);
+            if (run.reason != Stop::Undefined || state.pc != Base)
+                return false;
+        }
+    }
+    return true;
+}
+
 bool VectorSaturatingShiftNarrow() {
     using namespace fiberish::aarch64::detail;
     constexpr uint32_t QC = 1u << 27;
@@ -3198,6 +3316,8 @@ int main() {
          VectorMultiplyByElement()},
         {"indexed saturating doubling multiply high across vector and scalar shapes",
          VectorSaturatingDoublingMultiplyByElement()},
+        {"three-same saturating doubling multiply high across vector and scalar shapes",
+         VectorSaturatingDoublingMultiplyThreeSame()},
         {"saturating shift right narrow, rounding, signedness, scalar/vector/alias and reserved encodings",
          VectorSaturatingShiftNarrow()},
         {"cached instructions after memory callbacks", CodeCoherence()},
