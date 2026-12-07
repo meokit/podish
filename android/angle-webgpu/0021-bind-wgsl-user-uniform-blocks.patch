@@ -1,0 +1,365 @@
+diff --git a/src/compiler/translator/wgsl/OutputUniformBlocks.h b/src/compiler/translator/wgsl/OutputUniformBlocks.h
+--- a/src/compiler/translator/wgsl/OutputUniformBlocks.h
++++ b/src/compiler/translator/wgsl/OutputUniformBlocks.h
+@@ -22,7 +22,8 @@
+     kDefaultUniformBlockBindGroup = 0,
+     kTextureAndSamplerBindGroup   = 1,
+     kDriverUniformBindGroup       = 2,
+-    kMaxBindGroup                 = 2
++    kUserUniformBlockBindGroup    = 3,
++    kMaxBindGroup                 = kUserUniformBlockBindGroup
+ };
+
+ const uint32_t kDefaultVertexUniformBlockBinding   = 0;
+@@ -33,6 +34,8 @@
+ // The translator emits this dummy location, which needs to be replaced when linking the two
+ // separate shader stages.
+ const char kTextureSamplerBindingMarker[] = "@group(1) @binding(@@@@@@) var ";
++// Unlike the generated instance name, the mapped block name is common across shader stages.
++const char kUserUniformBlockBindingMarker[] = "@group(3) @binding(ANGLE_ubo_";
+ // The translator emits split samplers/textures for GLSL's combined textures/samplers (combined
+ // textures/samplers are not supported by WGSL). The new variables are prefixed with these
+ // constants, respectively. Sampler array elements use distinct prefixes so they cannot collide
+@@ -101,8 +104,6 @@
+ // "uniforms.bool_represented_by_u32)";
+ bool OutputUniformBoolOrBvecConversion(TInfoSinkBase &output, const TType &type);
+
+-// TODO(anglebug.com/42267100): for now does not output all uniform blocks,
+-// just the default block.
+ // `uniformBlock` is the variable declaring an interface block of default uniforms.
+ bool OutputUniformBlocksAndSamplers(TCompiler *compiler,
+                                     TIntermBlock *root,
+diff --git a/src/compiler/translator/wgsl/OutputUniformBlocks.cpp b/src/compiler/translator/wgsl/OutputUniformBlocks.cpp
+--- a/src/compiler/translator/wgsl/OutputUniformBlocks.cpp
++++ b/src/compiler/translator/wgsl/OutputUniformBlocks.cpp
+@@ -333,8 +333,39 @@
+     output << "@group(" << kDriverUniformBindGroup << ") @binding(" << kDriverUniformBlockBinding
+            << ") var<uniform> " << kDriverUniformsVarName << " : " << kDriverUniformsBlockName
+            << ";\n";
+-    // TODO(anglebug.com/376553328): now output the UBOs in `compiler->getUniformBlocks()` in its
+-    // own bind group.
++    // ReduceInterfaceBlocks has already replaced anonymous and named blocks by structs and
++    // generated instance variables. Emit the actual instance variable that shader expressions
++    // refer to, but identify it to the linker by block name rather than its (stage-local) name.
++    for (const auto &globalVarIter : globalVars)
++    {
++        const TIntermSymbol &symbol = ViewDeclaration(*globalVarIter.second).symbol;
++        const TType &type = symbol.getType();
++        const TStructure *structure = type.getStruct();
++        if (type.getQualifier() != EvqBuffer || !structure ||
++            !structure->isImplementingInterfaceBlock())
++        {
++            continue;
++        }
++        for (const InterfaceBlock &block : compiler->getUniformBlocks())
++        {
++            if (block.name != structure->name().data() || !block.active)
++            {
++                continue;
++            }
++
++            // UBO arrays and row-major matrix storage require a separate representation.
++            if (type.isArray() || block.isRowMajorLayout)
++            {
++                return false;
++            }
++            output << kUserUniformBlockBindingMarker << block.mappedName << ") var<uniform> ";
++            WriteNameOf(output, symbol.variable(), kUserVariableNamePrefix);
++            output << " : ";
++            WriteWgslType(output, type, {WgslAddressSpace::Uniform});
++            output << ";\n";
++            break;
++        }
++    }
+
+     // Output split texture/sampler variables.
+     for (const auto &globalVarIter : globalVars)
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp b/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp
+@@ -329,7 +329,22 @@
+         }
+     }
+
+-    return WgslReplaceMarkers(shaderSource, varNameToLocation);
++    std::string source = WgslReplaceMarkers(shaderSource, varNameToLocation);
++    // Blocks shared by the two shader stages must reference the same WebGPU binding even if
++    // their instance names (or generated anonymous instance numbers) differ.
++    const std::vector<gl::InterfaceBlock> &uniformBlocks = executable.getUniformBlocks();
++    for (size_t index = 0; index < uniformBlocks.size(); ++index)
++    {
++        const std::string marker = std::string(sh::kUserUniformBlockBindingMarker) +
++                                   uniformBlocks[index].mappedName + ")";
++        size_t position = source.find(marker);
++        if (position != std::string::npos)
++        {
++            source.replace(position, marker.size(),
++                           "@group(3) @binding(" + std::to_string(index) + ")");
++        }
++    }
++    return source;
+ }
+
+ template std::string WgslAssignLocationsAndSamplerBindings<gl::ProgramInput>(
+diff --git a/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp b/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp
+@@ -20,6 +20,7 @@
+ #include "libANGLE/Context.h"
+ #include "libANGLE/Error.h"
+ #include "libANGLE/ProgramExecutable.h"
++#include "libANGLE/ProgramLinkedResources.h"
+ #include "libANGLE/renderer/wgpu/ProgramExecutableWgpu.h"
+ #include "libANGLE/renderer/wgpu/wgpu_utils.h"
+ #include "libANGLE/renderer/wgpu/wgpu_wgsl_util.h"
+@@ -32,6 +33,53 @@
+ namespace
+ {
+ const bool kOutputFinalSource = false;
++
++// The WGSL AST translator lays out user blocks with std140 (including 16-byte struct alignment).
++// Record this same layout in the GLES program's block/member reflection before assigning WGSL
++// bindings or creating shader modules.
++void LinkUserUniformBlocks(const gl::ProgramState &state,
++                           const gl::ProgramLinkedResources &resources)
++{
++    std::map<std::string, size_t> blockSizes;
++    sh::BlockLayoutMap memberInfo;
++    for (gl::ShaderType shaderType : gl::AllShaderTypes())
++    {
++        const gl::SharedCompiledShaderState &shader = state.getAttachedShader(shaderType);
++        if (!shader)
++        {
++            continue;
++        }
++        for (const sh::InterfaceBlock &block : shader->uniformBlocks)
++        {
++            if (!gl::IsActiveInterfaceBlock(block) || blockSizes.count(block.name))
++            {
++                continue;
++            }
++            sh::Std140BlockEncoder encoder;
++            sh::GetInterfaceBlockInfo(block.fields, block.fieldPrefix(), &encoder, &memberInfo);
++            // WGSL struct sizes are rounded to their alignment, including trailing padding.
++            blockSizes[block.name] = rx::roundUpPow2(encoder.getCurrentOffset(), size_t{16});
++        }
++    }
++    resources.uniformBlockLinker.linkBlocks(
++        [&](const std::string &name, const std::string &, size_t *size) {
++            auto iter = blockSizes.find(name);
++            if (iter == blockSizes.end())
++                return false;
++            *size = iter->second;
++            return true;
++        },
++        [&](const std::string &name, const std::string &, sh::BlockMemberInfo *info) {
++            auto iter = memberInfo.find(name);
++            if (iter == memberInfo.end())
++            {
++                *info = sh::kDefaultBlockMemberInfo;
++                return false;
++            }
++            *info = iter->second;
++            return true;
++        });
++}
+
+ // Identical to the base encoder in all aspects, except it ignores opaque uniform types.
+ // TODO(anglebug.com/575560156): Inherit from sh::Std430BlockEncoder directly once the AST
+@@ -303,6 +351,8 @@
+         ProgramExecutableWgpu *executable =
+             GetImplAs<ProgramExecutableWgpu>(&mProgram->getState().getExecutable());
+
++        LinkUserUniformBlocks(mProgram->getState(), resources);
++
+         const gl::ShaderMap<gl::SharedCompiledShaderState> &shaders =
+             mProgram->getState().getAttachedShaders();
+         for (gl::ShaderType shaderType : gl::AllShaderTypes())
+diff --git a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.h b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.h
+--- a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.h
++++ b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.h
+@@ -33,6 +33,8 @@
+
+     angle::Result updateUniformsAndGetBindGroup(ContextWgpu *context,
+                                                 webgpu::BindGroupHandle *outBindGroup);
++    angle::Result getUserUniformBindGroup(ContextWgpu *context,
++                                         webgpu::BindGroupHandle *outBindGroup);
+     // Recreates the sampler and texture bind group if the sampler bindings are dirty. Texture units
+     // without a complete texture are bound to an incomplete texture.
+     angle::Result updateSamplerAndTextureBindGroup(const gl::Context *context,
+@@ -135,6 +137,7 @@
+     webgpu::BindGroupLayoutHandle mDefaultBindGroupLayout;
+     // Holds the most recent BindGroup. Note there may be others in the command buffer.
+     webgpu::BindGroupHandle mDefaultBindGroup;
++    webgpu::BindGroupLayoutHandle mUserUniformBlockBindGroupLayout;
+
+     // Holds layout info for basic GL uniforms, which needs to be laid out in a buffer for WGSL
+     // similarly to a UBO.
+diff --git a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+@@ -22,6 +22,7 @@
+ #include "libANGLE/Program.h"
+ #include "libANGLE/ProgramExecutable.h"
+ #include "libANGLE/renderer/renderer_utils.h"
++#include "libANGLE/renderer/wgpu/BufferWgpu.h"
+ #include "libANGLE/renderer/wgpu/ContextWgpu.h"
+ #include "libANGLE/renderer/wgpu/TextureWgpu.h"
+ #include "libANGLE/renderer/wgpu/wgpu_helpers.h"
+@@ -117,6 +118,44 @@
+     ASSERT(mDefaultBindGroup);
+     *outBindGroup = mDefaultBindGroup;
+
++    return angle::Result::Continue;
++}
++
++angle::Result ProgramExecutableWgpu::getUserUniformBindGroup(
++    ContextWgpu *context,
++    webgpu::BindGroupHandle *outBindGroup)
++{
++    genBindingLayoutIfNecessary(context);
++    const DawnProcTable *wgpu = webgpu::GetProcs(context);
++    const std::vector<gl::InterfaceBlock> &blocks = mExecutable->getUniformBlocks();
++    std::vector<WGPUBindGroupEntry> entries;
++    for (size_t index = 0; index < blocks.size(); ++index)
++    {
++        const gl::InterfaceBlock &block = blocks[index];
++        if (block.activeShaders().none())
++        {
++            continue;
++        }
++        const auto &binding = context->getState().getIndexedUniformBuffer(
++            mExecutable->getUniformBlockBinding(index));
++        ANGLE_CHECK(context, binding.get() && gl::GetBoundBufferAvailableSize(binding) >=
++                                                static_cast<GLsizeiptr>(block.pod.dataSize),
++                    "Missing or undersized uniform buffer", GL_INVALID_OPERATION);
++        webgpu::BufferHelper &buffer = webgpu::GetImpl(binding.get())->getBuffer();
++        ANGLE_TRY(buffer.unmap());
++        WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
++        entry.binding = static_cast<uint32_t>(index);
++        entry.buffer = buffer.getBuffer().get();
++        entry.offset = binding.getOffset();
++        entry.size = block.pod.dataSize;
++        entries.push_back(entry);
++    }
++    WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
++    desc.layout = mUserUniformBlockBindGroupLayout.get();
++    desc.entryCount = entries.size();
++    desc.entries = entries.data();
++    *outBindGroup = webgpu::BindGroupHandle::Acquire(
++        wgpu, wgpu->deviceCreateBindGroup(context->getDevice().get(), &desc));
+     return angle::Result::Continue;
+ }
+
+@@ -491,9 +530,8 @@
+
+     const DawnProcTable *wgpu = webgpu::GetProcs(context);
+
+-    // TODO(anglebug.com/42267100): for now, only create a wgpu::PipelineLayout with the default
+-    // uniform block, driver uniform block, and textures/samplers. Will need to be extended for
+-    // UBOs. Also, possibly provide this layout as a compilation hint to createShaderModule().
++    // Create the pipeline layout for the linked program's default/user uniforms, textures and
++    // samplers, and driver uniforms.
+
+     std::vector<WGPUBindGroupLayoutEntry> defaultBindGroupLayoutEntries;
+     auto addDefaultBindGroupLayoutEntryIfNecessary = [&](uint32_t bindingIndex,
+@@ -604,7 +642,34 @@
+
+     // Driver uniforms bind groups are handled by ContextWgpu.
+
+-    // TODO(anglebug.com/376553328): now add UBO bindings.
++    if (mExecutable->hasUniformBuffers())
++    {
++        std::vector<WGPUBindGroupLayoutEntry> entries;
++        const std::vector<gl::InterfaceBlock> &blocks = mExecutable->getUniformBlocks();
++        for (size_t index = 0; index < blocks.size(); ++index)
++        {
++            const gl::InterfaceBlock &block = blocks[index];
++            if (block.activeShaders().none())
++            {
++                continue;
++            }
++            WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
++            entry.binding = static_cast<uint32_t>(index);
++            entry.visibility = (block.isActive(gl::ShaderType::Vertex) ? WGPUShaderStage_Vertex : 0) |
++                               (block.isActive(gl::ShaderType::Fragment) ? WGPUShaderStage_Fragment : 0);
++            entry.buffer.type = WGPUBufferBindingType_Uniform;
++            entry.buffer.minBindingSize = block.pod.dataSize;
++            entry.texture.sampleType = WGPUTextureSampleType_BindingNotUsed;
++            entry.sampler.type = WGPUSamplerBindingType_BindingNotUsed;
++            entry.storageTexture.access = WGPUStorageTextureAccess_BindingNotUsed;
++            entries.push_back(entry);
++        }
++        WGPUBindGroupLayoutDescriptor desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
++        desc.entryCount = entries.size();
++        desc.entries = entries.data();
++        mUserUniformBlockBindGroupLayout = webgpu::BindGroupLayoutHandle::Acquire(
++            wgpu, wgpu->deviceCreateBindGroupLayout(context->getDevice().get(), &desc));
++    }
+
+     // Create the pipeline layout. This is a list where each element N corresponds to the
+     // @group(N) in the compiled shaders.
+@@ -613,11 +678,14 @@
+     groupLayouts[sh::kDefaultUniformBlockBindGroup] = mDefaultBindGroupLayout.get();
+     groupLayouts[sh::kTextureAndSamplerBindGroup]   = mSamplersAndTexturesBindGroupLayout.get();
+     groupLayouts[sh::kDriverUniformBindGroup] = context->getDriverUniformBindGroupLayout().get();
+-    static_assert(sh::kDriverUniformBindGroup == sh::kMaxBindGroup,
++    groupLayouts[sh::kUserUniformBlockBindGroup] = mUserUniformBlockBindGroupLayout.get();
++    static_assert(sh::kUserUniformBlockBindGroup == sh::kMaxBindGroup,
+                   "More bind groups added without changing the layout");
+
+     WGPUPipelineLayoutDescriptor layoutDesc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+-    layoutDesc.bindGroupLayoutCount = groupLayouts.size();
++    layoutDesc.bindGroupLayoutCount = mExecutable->hasUniformBuffers()
++                                          ? groupLayouts.size()
++                                          : sh::kDriverUniformBindGroup + 1;
+     layoutDesc.bindGroupLayouts     = groupLayouts.data();
+     mPipelineLayout                         = webgpu::PipelineLayoutHandle::Acquire(
+         wgpu, wgpu->deviceCreatePipelineLayout(context->getDevice().get(), &layoutDesc));
+diff --git a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+@@ -1268,6 +1268,12 @@
+     {
+         mDirtyBits.set(DIRTY_BIT_BIND_GROUPS);
+     }
++    // A bound UBO can be rebound, remapped to another binding point, or have its underlying
++    // GPU buffer replaced by glBufferData without changing the program. Resolve it on each draw.
++    if (mState.getProgramExecutable()->hasUniformBuffers())
++    {
++        mDirtyBits.set(DIRTY_BIT_BIND_GROUPS);
++    }
+     if (executableWgpu->hasDirtySamplerBindings())
+     {
+         // Update the sampler and texture bind group before processing dirty bits so
+@@ -1594,6 +1600,12 @@
+
+     // Creating the driver uniform bind group is handled by handleDirtyDriverUniforms().
+     mCommandBuffer.setBindGroup(sh::kDriverUniformBindGroup, mDriverUniformsBindGroup);
++    if (mState.getProgramExecutable()->hasUniformBuffers())
++    {
++        webgpu::BindGroupHandle userUniformBindGroup;
++        ANGLE_TRY(executableWgpu->getUserUniformBindGroup(this, &userUniformBindGroup));
++        mCommandBuffer.setBindGroup(sh::kUserUniformBlockBindGroup, userUniformBindGroup);
++    }
+
+     return angle::Result::Continue;
+ }
+diff --git a/src/libANGLE/renderer/wgpu/BufferWgpu.cpp b/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
+@@ -30,11 +30,10 @@
+     {
+         case gl::BufferBinding::Array:
+         case gl::BufferBinding::ElementArray:
+-            return WGPUBufferUsage_Vertex | WGPUBufferUsage_Index | WGPUBufferUsage_CopySrc |
+-                   WGPUBufferUsage_CopyDst;
+-
+         case gl::BufferBinding::Uniform:
+-            return WGPUBufferUsage_Uniform | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
++            // A GLES buffer can move between vertex/index and UBO binding targets.
++            return WGPUBufferUsage_Vertex | WGPUBufferUsage_Index | WGPUBufferUsage_Uniform |
++                   WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+
+         case gl::BufferBinding::PixelPack:
+             return WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;

@@ -1,0 +1,233 @@
+<!doctype html>
+<meta charset="utf-8">
+<pre id="output"></pre>
+<script type="module">
+import createAngle from './angle-webgpu.mjs';
+
+const test = new URLSearchParams(location.search).get('case');
+const output = document.querySelector('#output');
+const log = text => { output.textContent += text + '\n'; console.log(text); };
+const modules = [];
+const validationErrors = [];
+const requestDevice = GPUAdapter.prototype.requestDevice;
+GPUAdapter.prototype.requestDevice = async function(...args) {
+    const device = await requestDevice.apply(this, args);
+    device.addEventListener('uncapturederror', event => {
+        validationErrors.push(event.error.message);
+        log('WEBGPU ERROR ' + event.error.message);
+    });
+    return device;
+};
+const createShaderModule = GPUDevice.prototype.createShaderModule;
+GPUDevice.prototype.createShaderModule = function(descriptor) {
+    const module = createShaderModule.call(this, descriptor);
+    modules.push({code: descriptor.code, module});
+    return module;
+};
+
+try {
+    const angle = await createAngle({print: log, printErr: log});
+    const device = await angle._podish_angle_webgpu_device();
+    const context = angle._podish_angle_webgpu_create_context(3, 0);
+    if (!device || !context || angle._podish_angle_webgpu_current(context, 0, 0))
+        throw Error('Surfaceless GLES3 context failed');
+    const gl = (name, ...args) => angle['_GL_' + name](...args);
+    const mem = angle._malloc(8192);
+    const view = () => new DataView(angle.HEAPU8.buffer);
+    const bytes = new TextEncoder();
+    const str = text => { angle.HEAPU8.set(bytes.encode(text + '\0'), mem); return mem; };
+    async function gen(name) {
+        await gl(name, 1, mem);
+        return view().getUint32(mem, true);
+    }
+    async function compile(type, source) {
+        const shader = await gl('CreateShader', type);
+        str(source);
+        view().setUint32(mem + 4096, mem, true);
+        await gl('ShaderSource', shader, 1, mem + 4096, 0);
+        await gl('CompileShader', shader);
+        await gl('GetShaderiv', shader, 0x8b81, mem);
+        if (!view().getInt32(mem, true)) {
+            await gl('GetShaderInfoLog', shader, 4096, 0, mem);
+            throw Error(angle.UTF8ToString(mem));
+        }
+        return shader;
+    }
+    const vertexPrefix = '#version 300 es\nprecision highp float; layout(location=0) in vec2 xy; ';
+    const vertex = vertexPrefix + (test.endsWith('-attrib')
+        ? 'layout(location=2) in vec4 rgba; out vec4 vcolor; void main(){gl_Position=vec4(xy,0.,1.);vcolor=rgba;}'
+        : test === 'ubo-named'
+        ? 'layout(std140) uniform Scene { vec4 tint; float weights[2]; } vsScene; void main(){gl_Position=vec4(xy*vsScene.weights[1],0.,1.);}'
+        : test === 'point-size-value'
+            ? 'uniform float pointSize; void main(){gl_PointSize=pointSize; gl_Position=vec4(xy*gl_PointSize*.5,0.,1.);}'
+            : 'void main(){gl_Position=vec4(xy,0.,1.);}');
+    const prefix = '#version 300 es\nprecision highp float; precision highp int; out vec4 color; ';
+    const sources = {
+        'sparse-attrib': 'in vec4 vcolor; void main(){color=vcolor;}',
+        'unused-attrib': 'in vec4 vcolor; void main(){color=vcolor;}',
+        'cube-mipmap': 'uniform highp samplerCube tex; uniform vec3 direction; void main(){color=textureLod(tex,direction,2.);}',
+        'ubo-unnamed': 'layout(std140) uniform Scene { vec4 tint; float weights[2]; }; void main(){color=tint * weights[1];}',
+        'ubo-named': 'layout(std140) uniform Scene { vec4 tint; float weights[2]; } scene; void main(){color=scene.tint * scene.weights[1];}',
+        'shadow-projection': 'uniform highp sampler2DShadow shadow; float sampleDepth(highp sampler2DShadow tex, vec4 p) { return textureProjLod(tex,p,0.0); } void main(){color=vec4(sampleDepth(shadow,vec4(1.,1.,1.,2.)),sampleDepth(shadow,vec4(1.,1.,1.8,2.)),0.,1.);}',
+        'point-size-value': 'void main(){color=vec4(0.,1.,0.,1.);}',
+        'matrix-inverse': 'uniform mat2 m2; uniform mat3 m3; uniform mat4 m4; void main(){mat2 i2=inverse(m2); mat3 i3=transpose(inverse(m3)); mat4 i4=inverse(m4); color=vec4(i2[1][0], i3[0][1], i4[1][0], 1.);}',
+    };
+    const program = await gl('CreateProgram');
+    await gl('AttachShader', program, await compile(0x8b31, vertex));
+    await gl('AttachShader', program, await compile(0x8b30, prefix + sources[test]));
+    await gl('LinkProgram', program);
+    await gl('GetProgramiv', program, 0x8b82, mem);
+    if (!view().getInt32(mem, true)) {
+        await gl('GetProgramInfoLog', program, 4096, 0, mem);
+        throw Error('link failed: ' + angle.UTF8ToString(mem));
+    }
+    await gl('UseProgram', program);
+    const target = await gen('GenTextures');
+    await gl('BindTexture', 0x0de1, target);
+    await gl('TexImage2D', 0x0de1, 0, 0x8058, 16, 16, 0, 0x1908, 0x1401, 0);
+    const fbo = await gen('GenFramebuffers');
+    await gl('BindFramebuffer', 0x8d40, fbo);
+    await gl('FramebufferTexture2D', 0x8d40, 0x8ce0, 0x0de1, target, 0);
+    if (await gl('CheckFramebufferStatus', 0x8d40) !== 0x8cd5) throw Error('FBO incomplete');
+    await gl('BindBuffer', 0x8892, await gen('GenBuffers'));
+    new Float32Array(angle.HEAPU8.buffer, mem, 8).set([-1,-1,1,-1,-1,1,1,1]);
+    await gl('BufferData', 0x8892, 32, mem, 0x88e4);
+    await gl('EnableVertexAttribArray', 0);
+    await gl('VertexAttribPointer', 0, 2, 0x1406, 0, 0, 0);
+    await gl('Viewport', 0, 0, 16, 16);
+
+    async function checkPixel(label, expected) {
+        await gl('ClearColor', 0,0,0,1);
+        await gl('Clear', 0x4000);
+        await gl('DrawArrays', 5, 0, 4);
+        await gl('ReadPixels', 8, 8, 1, 1, 0x1908, 0x1401, mem);
+        const pixel = Array.from(angle.HEAPU8.slice(mem, mem+4));
+        const error = await gl('GetError');
+        const ok = JSON.stringify(pixel) === JSON.stringify(expected) && !error;
+        log(label + ' pixels=' + JSON.stringify(pixel) + ' expected=' + JSON.stringify(expected) + ' glError=' + error + ' ' + (ok ? 'PASS' : 'FAIL'));
+        return ok;
+    }
+
+    let passed = true;
+    if (test.endsWith('-attrib')) {
+        const data = new Float32Array(16);
+        for (let i = 0; i < 4; ++i) data.set([0,1,0,1], i*4);
+        await gl('BindBuffer', 0x8892, await gen('GenBuffers'));
+        new Float32Array(angle.HEAPU8.buffer, mem, data.length).set(data);
+        await gl('BufferData', 0x8892, data.byteLength, mem, 0x88e4);
+        await gl('EnableVertexAttribArray', 2);
+        await gl('VertexAttribPointer', 2, 4, 0x1406, 0, 0, 0);
+        // An enabled but inactive array must not force an extra pipeline buffer binding.
+        if (test === 'unused-attrib') {
+            await gl('EnableVertexAttribArray', 1);
+            await gl('VertexAttribPointer', 1, 4, 0x1406, 0, 0, 0);
+        }
+        passed = await checkPixel(test, [0,255,0,255]);
+    } else if (test === 'cube-mipmap') {
+        const tex = await gen('GenTextures');
+        await gl('BindTexture', 0x8513, tex);
+        await gl('TexStorage2D', 0x8513, 3, 0x8058, 4, 4);
+        const colors = [[255,0,0,255],[0,255,0,255],[0,0,255,255],[255,255,0,255],[0,255,255,255],[255,0,255,255]];
+        const directions = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+        for (let face = 0; face < 6; ++face) {
+            for (let i = 0; i < 16; ++i) angle.HEAPU8.set(colors[face], mem + i*4);
+            await gl('TexSubImage2D', 0x8515 + face, 0, 0, 0, 4, 4, 0x1908, 0x1401, mem);
+        }
+        await gl('TexParameteri', 0x8513, 0x2801, 0x2703);
+        await gl('TexParameteri', 0x8513, 0x2800, 0x2601);
+        await gl('GenerateMipmap', 0x8513);
+        await gl('Uniform1i', await gl('GetUniformLocation', program, str('tex')), 0);
+        const direction = await gl('GetUniformLocation', program, str('direction'));
+        // Each distinct face must survive generation down to mip level two.
+        for (let face = 0; face < 6; ++face) {
+            await gl('Uniform3f', direction, ...directions[face]);
+            passed = await checkPixel(test + ' face=' + face, colors[face]) && passed;
+        }
+    } else if (test === 'matrix-inverse') {
+        // Non-diagonal matrices with exactly representable inverse components. Column-major.
+        const setMatrix = async (n, data) => {
+            const location = await gl('GetUniformLocation', program, str('m'+n));
+            new Float32Array(angle.HEAPU8.buffer, mem, data.length).set(data);
+            await gl('UniformMatrix'+n+'fv', location, 1, 0, mem);
+        };
+        await setMatrix(2,[1,0,-1,1]);
+        await setMatrix(3,[2,0,0,-1,1,0,0,0,1]);
+        await setMatrix(4,[2,0,0,0,-1,1,0,0,0,0,1,0,0,0,0,1]);
+        passed = await checkPixel(test, [255,128,128,255]);
+    } else if (test === 'point-size-value') {
+        // This is a triangle draw; it verifies the shader value is retained, not variable-size
+        // point rasterization (which WebGPU does not support).
+        await gl('Uniform1f', await gl('GetUniformLocation', program, str('pointSize')), 2);
+        passed = await checkPixel(test, [0,255,0,255]);
+    } else if (test === 'shadow-projection') {
+        // Clear an actual depth attachment, then sample the detached depth texture twice.
+        const depth = await gen('GenTextures');
+        await gl('BindTexture', 0x0de1, depth);
+        await gl('TexStorage2D', 0x0de1, 1, 0x81a5, 16, 16); // DEPTH_COMPONENT16
+        await gl('TexParameteri', 0x0de1, 0x2801, 0x2600);
+        await gl('TexParameteri', 0x0de1, 0x2800, 0x2600);
+        await gl('TexParameteri', 0x0de1, 0x884c, 0x884e); // COMPARE_REF_TO_TEXTURE
+        await gl('TexParameteri', 0x0de1, 0x884d, 0x0203); // LEQUAL
+        await gl('FramebufferTexture2D', 0x8d40, 0x8d00, 0x0de1, depth, 0);
+        if (await gl('CheckFramebufferStatus', 0x8d40) !== 0x8cd5) throw Error('Depth FBO incomplete');
+        await gl('ClearDepthf', 0.75);
+        await gl('Clear', 0x0100);
+        await gl('FramebufferTexture2D', 0x8d40, 0x8d00, 0x0de1, 0, 0);
+        await gl('Uniform1i', await gl('GetUniformLocation', program, str('shadow')), 0);
+        passed = await checkPixel(test, [255,0,0,255]);
+    } else {
+        const buffer = await gen('GenBuffers');
+        await gl('BindBuffer', 0x8a11, buffer);
+        // std140: tint at offset 0, weights at offsets 16 and 32.
+        const data = new Float32Array(12);
+        data.set([0.5,1,0,1]);
+        data[4] = 0;
+        data[8] = 1;
+        new Float32Array(angle.HEAPU8.buffer, mem, data.length).set(data);
+        await gl('BufferData', 0x8a11, data.byteLength, mem, 0x88e8);
+        await gl('BindBufferBase', 0x8a11, 0, buffer);
+        passed = await checkPixel(test + ' initial', [128,255,0,255]);
+        // Mutating a buffer which is already bound must affect the next draw.
+        new Float32Array(angle.HEAPU8.buffer, mem, 4).set([1,0,1,1]);
+        await gl('BufferSubData', 0x8a11, 0, 16, mem);
+        passed = await checkPixel(test + ' updated', [255,0,255,255]) && passed;
+        // Reallocating the same indexed object must not leave a stale WebGPU buffer.
+        data.set([0,1,1,1]);
+        new Float32Array(angle.HEAPU8.buffer, mem, data.length).set(data);
+        await gl('BufferData', 0x8a11, data.byteLength, mem, 0x88e8);
+        passed = await checkPixel(test + ' reallocated', [0,255,255,255]) && passed;
+        // Linking must publish real block metadata; use a non-default binding and offset.
+        if (passed) {
+            const block = await gl('GetUniformBlockIndex', program, str('Scene'));
+            if (block === 0xffffffff || block === -1) throw Error('missing Scene block');
+            await gl('GetActiveUniformBlockiv', program, block, 0x8a40, mem);
+            if (view().getInt32(mem, true) !== 48) throw Error('incorrect std140 block size');
+            await gl('UniformBlockBinding', program, block, 2);
+            await gl('GetIntegerv', 0x8a34, mem);
+            const offset = view().getInt32(mem, true);
+            if (offset <= 0 || offset > 4096) throw Error('invalid UBO offset alignment');
+            const rangeBuffer = await gen('GenBuffers');
+            await gl('BindBuffer', 0x8a11, rangeBuffer);
+            angle.HEAPU8.fill(0, mem, mem + offset + data.byteLength);
+            data.set([0,0,1,1]);
+            new Float32Array(angle.HEAPU8.buffer, mem + offset, data.length).set(data);
+            await gl('BufferData', 0x8a11, offset + data.byteLength, mem, 0x88e8);
+            await gl('BindBufferRange', 0x8a11, 2, rangeBuffer, offset, data.byteLength);
+            passed = await checkPixel(test + ' range/remap', [0,0,255,255]) && passed;
+        }
+    }
+
+    let compileError = false;
+    for (const {code,module} of modules) {
+        log('WGSL ' + test + ' ' + JSON.stringify(code));
+        const info = await Promise.race([module.getCompilationInfo(),
+            new Promise(resolve => setTimeout(() => resolve(null), 1500))]);
+        if (!info) log('Compilation info unavailable; checking actual Dawn validation and pixels');
+        for (const message of info?.messages ?? []) {
+            log('DIAGNOSTIC ' + message.type + ': ' + message.message);
+            if (message.type === 'error') compileError = true;
+        }
+    }
+    log('EXIT ' + Number(!passed || compileError || validationErrors.length !== 0));
+} catch (error) { log('EXIT 1: ' + error.stack); }
+</script>

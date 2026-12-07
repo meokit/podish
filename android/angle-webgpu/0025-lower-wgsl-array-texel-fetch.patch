@@ -1,0 +1,110 @@
+diff --git a/src/compiler/translator/wgsl/WGSLProgramPrelude.h b/src/compiler/translator/wgsl/WGSLProgramPrelude.h
+--- a/src/compiler/translator/wgsl/WGSLProgramPrelude.h
++++ b/src/compiler/translator/wgsl/WGSLProgramPrelude.h
+@@ -23,6 +23,8 @@
+ class WGSLProgramPrelude
+ {
+   public:
++    ImmutableString arrayTexelFetch(TBasicType samplerType);
++
+     WGSLWrapperFunction preIncrement(const TType &preIncrementedType);
+     WGSLWrapperFunction preDecrement(const TType &preDecrementedType);
+     WGSLWrapperFunction postIncrement(const TType &postIncrementedType);
+@@ -38,6 +40,8 @@
+     using FuncId = uint64_t;
+
+     FuncId mUniqueFuncId = 0;
++
++    TSet<TBasicType> mArrayTexelFetchTypes;
+
+     TMap<TType, FuncId> mPreIncrementedTypes;
+     TMap<TType, FuncId> mPreDecrementedTypes;
+diff --git a/src/compiler/translator/wgsl/WGSLProgramPrelude.cpp b/src/compiler/translator/wgsl/WGSLProgramPrelude.cpp
+--- a/src/compiler/translator/wgsl/WGSLProgramPrelude.cpp
++++ b/src/compiler/translator/wgsl/WGSLProgramPrelude.cpp
+@@ -60,6 +60,17 @@
+     return iterator->second;
+ }
+ }  // namespace
++
++ImmutableString WGSLProgramPrelude::arrayTexelFetch(TBasicType samplerType)
++{
++    ASSERT(IsSampler2DArray(samplerType) && !IsShadowSampler(samplerType));
++    TBasicType componentType = !IsIntegerSampler(samplerType) ? EbtFloat
++                                   : IsIntegerSamplerUnsigned(samplerType) ? EbtUInt : EbtInt;
++    mArrayTexelFetchTypes.insert(componentType);
++    const char *component = componentType == EbtFloat ? "f32" :
++                            componentType == EbtUInt ? "u32" : "i32";
++    return BuildConcatenatedImmutableString("ANGLE_texelFetchArray_", component);
++}
+
+ WGSLWrapperFunction WGSLProgramPrelude::preIncrement(const TType &incrementedType)
+ {
+@@ -299,6 +310,17 @@
+         genAssignment(ImmutableString("private"), ConcatId("assignPriv", assigned.second));
+         genAssignment(ImmutableString("function"), ConcatId("assignFunc", assigned.second));
+     }
++    for (TBasicType type : mArrayTexelFetchTypes)
++    {
++        const char *component = type == EbtFloat ? "f32" : type == EbtUInt ? "u32" : "i32";
++        // The helper splits the layer from xy while evaluating the GLSL coordinate once.
++        sink << "fn ANGLE_texelFetchArray_" << component << "(tex : texture_2d_array<"
++             << component << ">, coords : vec3<i32>, lod : i32, offset : vec2<i32>) -> vec4<"
++             << component << "> {\n"
++             << "  return textureLoad(tex, coords.xy + offset, coords.z, lod);\n}\n";
++    }
++
++
+ }
+
+ }  // namespace sh
+diff --git a/src/compiler/translator/wgsl/TranslatorWGSL.cpp b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+--- a/src/compiler/translator/wgsl/TranslatorWGSL.cpp
++++ b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+@@ -1610,6 +1610,7 @@
+     // The index in the GLSL function's argument list of each particular argument, e.g. bias.
+     // `bias`, `lod`, `offset`, and `P` (the coordinates) are the common arguments to most texture
+     // functions.
++    bool arrayTexelFetch = false;
+     size_t biasIndex   = 0;
+     size_t lodIndex    = 0;
+     size_t offsetIndex = 0;
+@@ -1756,7 +1757,9 @@
+             }
+             ASSERT(args.size() == 3 || args.size() == 4);
+
+-            wgslFunctionName = ImmutableString("textureLoad");
++            arrayTexelFetch = IsSampler2DArray(samplerType);
++            wgslFunctionName = arrayTexelFetch ? mPrelude->arrayTexelFetch(samplerType)
++                                               : ImmutableString("textureLoad");
+             setWgslTextureVarName();
+         }
+         break;
+@@ -2005,6 +2008,16 @@
+         traversePArg();
+         mSink << coordsSwizzle;
+         outputProjectionDivisionIfNecessary();
++        // WGSL textureLoad has no offset overload. For a non-array texture, an integer
++        // offset can be added directly to the coordinates. The array helper handles this
++        // separately so it never adds the offset to the layer coordinate.
++        if (op == EOpTexelFetchOffset && !arrayTexelFetch)
++        {
++            mSink << " + (";
++            args[offsetIndex]->traverse(this);
++            mSink << ")";
++            offsetIndex = 0;
++        }
+     }
+
+     if (!arrayIndexSwizzle.empty())
+@@ -2051,6 +2064,10 @@
+         mSink << ", ";
+         // Both GLSL and WGSL require this to be a const expression.
+         args[offsetIndex]->traverse(this);
++    }
++    else if (arrayTexelFetch)
++    {
++        mSink << ", vec2<i32>(0)";
+     }
+
+     mSink << ")";
