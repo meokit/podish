@@ -335,6 +335,189 @@ public class NewMountApiTests
         }
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task SharedDentryMountAliases_AreIndependent(bool useNewApi, bool reverseUnmount)
+    {
+        using var env = new TestEnv();
+        var sm = env.SyscallManager;
+        env.MapUserPage(0x10000);
+
+        PathLocation Walk(string path) => sm.PathWalkWithFlags(path, LookupFlags.FollowSymlink);
+        void Mkdir(string path, string name)
+        {
+            var parent = Walk(path).Dentry!;
+            var child = new Dentry(FsName.FromString(name), null, parent, parent.SuperBlock);
+            Assert.Equal(0, parent.Inode!.Mkdir(child, 0x1ff, 0, 0));
+            parent.CacheChild(child, "test");
+        }
+
+        async Task Bind(string source, string target)
+        {
+            env.WriteCString(0x10000, source);
+            env.WriteCString(0x10100, target);
+            if (useNewApi)
+            {
+                var fd = await env.Call("SysOpenTree", LinuxConstants.AT_FDCWD, 0x10000, 1);
+                Assert.True(fd >= 0);
+                Assert.Equal(0, await env.Call("SysMoveMount", (uint)fd, 0, LinuxConstants.AT_FDCWD, 0x10100));
+                env.SyscallManager.FreeFD(fd);
+            }
+            else
+                Assert.Equal(0, await env.Call("SysMount", 0x10000, 0x10100, 0, LinuxConstants.MS_BIND));
+        }
+
+        async Task<(ulong Dev, ulong Ino)> Stat(string path)
+        {
+            env.WriteCString(0x10000, path);
+            Assert.Equal(0, await env.Call("SysStat64", 0x10000, 0x10200));
+            var bytes = new byte[96];
+            Assert.True(env.Engine.CopyFromUser(0x10200, bytes));
+            return (BitConverter.ToUInt64(bytes, 0), BitConverter.ToUInt64(bytes, 88));
+        }
+
+        async Task Unmount(string path)
+        {
+            env.WriteCString(0x10000, path);
+            Assert.Equal(0, await env.Call("SysUmount2", 0x10000, 2)); // MNT_DETACH
+        }
+
+        Mkdir("/", "mnt");
+        Mkdir("/", "storage");
+        Mkdir("/", "media");
+        env.WriteCString(0x10000, "tmpfs");
+        env.WriteCString(0x10100, "/mnt");
+        Assert.Equal(0, await env.Call("SysMount", 0, 0x10100, 0x10000));
+        Mkdir("/mnt", "user");
+        Mkdir("/mnt/user", "emulated");
+        Mkdir("/mnt/user/emulated", "0");
+        await Bind("/mnt/user", "/storage");
+
+        const string first = "/storage/emulated/0";
+        const string second = "/mnt/user/emulated/0";
+        const string source = "/media";
+        var firstBase = Walk(first);
+        var secondBase = Walk(second);
+        var point = firstBase.Dentry!;
+        Assert.Same(point, secondBase.Dentry);
+        Assert.NotSame(firstBase.Mount, secondBase.Mount);
+        Assert.False(point.IsMounted);
+        var baselineRefs = point.DentryRefCount;
+        var originalStat = await Stat(second);
+        var sourceStat = await Stat(source);
+        Assert.NotEqual(originalStat, sourceStat);
+
+        await Bind(source, first);
+        Assert.True(point.IsMounted);
+        var firstMount = Walk(first).Mount!;
+        Assert.Equal(sourceStat, await Stat(first));
+        Assert.Equal(originalStat, await Stat(second));
+        Assert.Same(point, Walk(second).Dentry);
+
+        var walker = new PathWalker(sm);
+        var secondParent = Walk("/mnt/user/emulated");
+        var firstParent = Walk("/storage/emulated");
+        Assert.Same(point, walker.PathWalk("0", secondParent, LookupFlags.NoXdev).Dentry);
+        Assert.Equal(-(int)Errno.EXDEV,
+            walker.PathWalkWithData("0", firstParent, LookupFlags.NoXdev).ErrorCode);
+
+        await Bind(source, second);
+        var secondMount = Walk(second).Mount!;
+        Assert.NotSame(firstMount, secondMount);
+        Assert.Equal(sourceStat, await Stat(second));
+        Assert.Equal(firstParent, Walk(first + "/.."));
+        Assert.Equal(secondParent, Walk(second + "/.."));
+        Assert.Equal(-(int)Errno.EXDEV,
+            walker.PathWalkWithData("..", Walk(second), LookupFlags.NoXdev).ErrorCode);
+        Assert.Equal(first, sm.GetAbsolutePath(Walk(first)));
+        Assert.Equal(second, sm.GetAbsolutePath(Walk(second)));
+        var mountinfo = ProcFsManager.GenerateMountInfo(sm).Split('\n');
+        Assert.Contains(mountinfo, line => line.StartsWith($"{firstMount.Id} {firstBase.Mount!.Id} ") &&
+                                          line.Split(' ')[4] == first);
+        Assert.Contains(mountinfo, line => line.StartsWith($"{secondMount.Id} {secondBase.Mount!.Id} ") &&
+                                          line.Split(' ')[4] == second);
+
+        // An explicit location at the original mountpoint (e.g. fd-based
+        // move_mount) cannot overwrite the existing hash entry.
+        var conflict = Walk(source).Mount!.Clone(Walk(source).Dentry);
+        conflict.Get();
+        try
+        {
+            Assert.Equal(-(int)Errno.EBUSY, sm.AttachDetachedMount(conflict, firstBase));
+            Assert.Throws<InvalidOperationException>(() => sm.RegisterMount(conflict, firstBase.Mount, point));
+            Assert.False(conflict.IsAttached);
+            Assert.Same(firstMount, sm.FindMount(firstBase.Mount, point));
+        }
+        finally { conflict.Put(); }
+
+        env.WriteCString(0x10000, first + "/marker");
+        var fdWrite = await env.Call("SysOpen", 0x10000, (uint)(FileFlags.O_CREAT | FileFlags.O_RDWR), 0x180);
+        Assert.True(fdWrite >= 0);
+        Assert.True(env.Engine.CopyToUser(0x10300, "alias"u8.ToArray()));
+        Assert.Equal(5, await env.Call("SysWrite", (uint)fdWrite, 0x10300, 5));
+        Assert.Equal(0, await env.Call("SysClose", (uint)fdWrite));
+        foreach (var path in new[] { first, second, source })
+        {
+            env.WriteCString(0x10000, path + "/marker");
+            var fd = await env.Call("SysOpen", 0x10000);
+            Assert.True(fd >= 0);
+            Assert.Equal(5, await env.Call("SysRead", (uint)fd, 0x10300, 5));
+            var bytes = new byte[5];
+            Assert.True(env.Engine.CopyFromUser(0x10300, bytes));
+            Assert.Equal("alias", Encoding.UTF8.GetString(bytes));
+            Assert.Equal(0, await env.Call("SysClose", (uint)fd));
+        }
+
+        var removed = reverseUnmount ? second : first;
+        var remaining = reverseUnmount ? first : second;
+        await Unmount(removed);
+        Assert.True(point.IsMounted);
+        Assert.Equal(originalStat, await Stat(removed));
+        Assert.Equal(sourceStat, await Stat(remaining));
+        Assert.Equal(0, VfsShrinker.DetachCachedSubtree(point));
+        Assert.Same(point, Walk(removed).Dentry);
+        await Unmount(remaining);
+        Assert.False(point.IsMounted);
+        Assert.Equal(originalStat, await Stat(remaining));
+        // tmpfs independently pins namespace dentries; only the mount
+        // references should disappear. Reclaimable dentries are tested in
+        // InodeInvariantTests.
+        Assert.Equal(baselineRefs, point.DentryRefCount);
+    }
+
+    [Fact]
+    public async Task RepeatMountAtPath_StacksAtDistinctMountRoots()
+    {
+        using var env = new TestEnv();
+        var sm = env.SyscallManager;
+        env.MapUserPage(0x10000);
+        var root = sm.Root.Dentry!;
+        foreach (var name in new[] { "src", "dst" })
+        {
+            var child = new Dentry(FsName.FromString(name), null, root, root.SuperBlock);
+            Assert.Equal(0, root.Inode!.Mkdir(child, 0x1ff, 0, 0));
+            root.CacheChild(child, "test");
+        }
+        env.WriteCString(0x10000, "/src");
+        env.WriteCString(0x10100, "/dst");
+        var baseLoc = sm.PathWalkWithFlags("/dst", LookupFlags.None);
+        Assert.Equal(0, await env.Call("SysMount", 0x10000, 0x10100, 0, LinuxConstants.MS_BIND));
+        var lower = sm.PathWalkWithFlags("/dst", LookupFlags.None);
+        Assert.Equal(0, await env.Call("SysMount", 0x10000, 0x10100, 0, LinuxConstants.MS_BIND));
+        var upper = sm.PathWalkWithFlags("/dst", LookupFlags.None);
+        Assert.NotSame(lower.Mount, upper.Mount);
+        Assert.Same(lower.Mount, upper.Mount!.Parent);
+        Assert.Same(lower.Mount, sm.FindMount(baseLoc.Mount, baseLoc.Dentry!));
+        Assert.Same(upper.Mount, sm.FindMount(lower.Mount, lower.Dentry!));
+        Assert.Equal(0, await env.Call("SysUmount2", 0x10100, 2));
+        Assert.Equal(lower, sm.PathWalkWithFlags("/dst", LookupFlags.None));
+        Assert.Equal(0, await env.Call("SysUmount2", 0x10100, 2));
+        Assert.Equal(baseLoc, sm.PathWalkWithFlags("/dst", LookupFlags.None));
+    }
+
     private sealed class TestEnv : IDisposable
     {
         private readonly TestRuntimeFactory _runtime = new();

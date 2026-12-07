@@ -4326,7 +4326,7 @@ public ref struct ReadableSegmentEnumerator
 public class Dentry
 {
     private static long _nextId;
-    private bool _isMounted;
+    private int _mountCount;
 
     // Only the superblock accesses this node under its LRU lock.
     internal LinkedListNode<Dentry>? LruNode { get; set; }
@@ -4372,16 +4372,30 @@ public class Dentry
         Volatile.Write(ref _unlinkedFromNamespace, 1);
     }
 
-    // Mount point support
-    public bool IsMounted
+    // Global cache protection, not namespace/location occupancy. Multiple mount
+    // instances can pin the same dentry through different parent mounts.
+    public bool IsMounted => Volatile.Read(ref _mountCount) != 0;
+
+    internal void AddMountPin()
     {
-        get => _isMounted;
-        set
+        Interlocked.Increment(ref _mountCount);
+        try
         {
-            if (_isMounted == value) return;
-            _isMounted = value;
-            if (_isMounted)
-                AssertMountedCacheInvariant("Dentry.IsMounted.set-true");
+            AssertMountedCacheInvariant("Dentry.AddMountPin");
+        }
+        catch
+        {
+            Interlocked.Decrement(ref _mountCount);
+            throw;
+        }
+    }
+
+    internal void RemoveMountPin()
+    {
+        if (Interlocked.Decrement(ref _mountCount) < 0)
+        {
+            Interlocked.Increment(ref _mountCount);
+            throw new InvalidOperationException("Unbalanced dentry mount pin");
         }
     }
 

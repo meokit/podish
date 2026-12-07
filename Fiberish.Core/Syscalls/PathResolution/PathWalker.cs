@@ -392,17 +392,15 @@ public class PathWalker
         }
 
         var resolvedName = next.Name;
-        if (next.IsMounted)
+        // IsMounted is only a global hint: a shared dentry may be mounted
+        // through a different parent mount. NoXdev rejects real crossings only.
+        while (next.IsMounted && _sm.FindMount(mount, next) is { } childMount)
         {
             if ((nd.Flags & LookupFlags.NoXdev) != 0)
                 return nd.SetError(-(int)Errno.EXDEV);
 
-            var childMount = _sm.FindMount(mount, next);
-            if (childMount != null)
-            {
-                mount = childMount;
-                next = childMount.Root;
-            }
+            mount = childMount;
+            next = childMount.Root;
         }
 
 #if FIBER_AARCH64_SMP
