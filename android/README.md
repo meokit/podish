@@ -182,7 +182,7 @@ The Linux export archives both ext4 images with numeric guest ownership and plac
 Use a fresh output directory and a clean pinned external checkout for the
 formal product. Unlike the Stage 1 framework-only diagnostic, the complete
 build must keep dexpreopt enabled. The wrapper checks the pinned patch
-series, applies it, reverse-checks the five critical policies, checks
+series, applies it, reverse-checks the critical policies and Round 2 patches, checks
 `WITH_DEXPREOPT=true`, and builds both partitions together:
 
 ```bash
@@ -213,15 +213,33 @@ with OCI whiteouts:
 ```bash
 bash "$podish/android/export-stage2-rootfs.sh" \
     "$build_root/stage2/soong/target/product/redroid_arm64_only" \
-    "$build_root/stage2-artifacts"
+    "$build_root/stage2-artifacts" --round2
 cd "$build_root/stage2-artifacts"
 sha256sum -c sha256.txt
 ```
 
 The Native tar keeps WebView, SystemUI, QuickstepLauncher, fonts, core APEX
-and all source-built preoptimization artifacts. The Browser tar uses only
-the existing `trim-browser-rootfs.py` profile, including its whole WebView
-removal; it does not remove more libraries from either product. The static
+and all source-built preoptimization artifacts. The Round 2 product selects
+an arm64-only WebView APK input in Soong, discarding only `lib/armeabi-v7a/`
+before standard APK import, dexpreopt, alignment and signing. The build
+wrapper verifies the installed APK with AOSP apksigner and zipalign. The
+ReDroid prebuilt product lists omit the five physical GPU Vulkan HALs
+only for `redroid_arm64_only`; software Vulkan and virtio selections
+remain unchanged. The Browser tar still uses the existing
+`trim-browser-rootfs.py` profile, including whole WebView removal.
+The `--round2` export option also verifies the retained AArch64 WebView JNI
+and absent physical Vulkan drivers. Omit the flag only when exporting
+a historical Stage 2 baseline. Compare the two profiles independently:
+
+```bash
+python3 "$podish/android/compare-stage2-rootfs.py" \
+    /path/to/baseline/native-rootfs.tar /path/to/candidate/native-rootfs.tar
+python3 "$podish/android/compare-stage2-rootfs.py" \
+    /path/to/baseline/browser-rootfs.tar /path/to/candidate/browser-rootfs.tar
+```
+
+See the [Round 2 report](../docs/android13-aosp-round2-trim.md) for
+the source audit and acceptance evidence. The static
 verifier requires eager Zygote, no traced-probes automatic start, no radio
 or Bluetooth simulator binary/stanza, retained guest input devices, and
 byte-identical critical system files in both tar exports. It reports the
