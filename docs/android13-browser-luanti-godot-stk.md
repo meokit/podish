@@ -279,3 +279,178 @@ manual-save recovery and continued interaction** experiment, not the
 requested initial clean-stop cold-loop gate. The latter needs the
 new separated phase runner or an independently reviewed clean first
 stop repetition.
+
+## Final 0033 module and real-game validation
+
+The final incremental build additionally unmaps the indexed fan's CPU
+readback buffer explicitly, matching the vertex streaming readback
+lifetime. The one changed C++ unit was recompiled and the Wasm relinked.
+Final artifacts in `fan-build/module-0033-final/` and
+`wwwroot-module-0033-final/angle-webgpu/`:
+
+| Artifact | SHA-256 |
+|---|---|
+| Wasm | `4bfc1d87bc55e045a193d6fa9eb8c896cb03f4829616e3510eaa8036f1224f2c` |
+| JS loader | `729c9b44580c8b104817c76d67d37fd5425a5a00d94e101c232e21261c74ca90` |
+| Commands | `25d4cf6e52ffe73ccb672bd24ba55f77b09780fe58591cd3f2953aba08bea2cd` |
+
+All eight standalone Chrome regressions ran serially against these
+exact artifacts: triangle fan 4/4, facing 3/3, Godot ES3 14 cases,
+Godot WGSL 11/11, inspector, legacy luminance, sampler-array, and
+vertex attribute probes. All eight exited 0; raw results and per-run
+exit markers are in `final-probes/`.
+
+### Luanti: final real menu still blocked
+
+Three serial final-module trials were attempted without other Android
+guests or a full compiler running:
+
+- `luanti-0033/`: installation succeeds, but Activity start waits on
+  guest Binder code 24 (transaction 16376, receiver TID 1266 on syscall
+  422). The owned trial was stopped after the guest's start deadline;
+  `operator-abort.json` records the observed wait. No render verdict.
+- `luanti-0033-retry/`: after 60 s post-install idle, guest Binder
+  code 23 blocks again, and the bounded trial exits 1.
+  `end-admission.png` is launcher wallpaper.
+- `luanti-0033-prime-cold/`: independent persistent 2 GiB install,
+  sync and acknowledged clean stop, then new worker, no APK in the
+  cold overlay, and package-presence proof. Cold Activity start
+  returns 0, extracts all 586 assets, initializes actual GLES2 ANGLE
+  WebGPU and fonts/menu Lua; Activity reports focused and drawn.
+  Guest GrallocUploadTh (pid 323) nevertheless receives SIGILL at
+  0xCF33CDE4 before the app is visible. All captured screenshots,
+  including `qa-launch/end.png`, show the launcher wallpaper.
+  Runner exit 0 does not imply visual success.
+
+The original real fan draw loss is confirmed and repaired at the
+backend pixel gate; the final actual Luanti title, tabs and button
+text gate remains unverified. No guest-core or graphics changes were
+made to suppress these independent admission blockers.
+
+### Godot: active 3D lighting repaired, retry overlay not accepted
+
+`godot-0033/` returns admission exit 0, with no matching WebGPU
+validation error. Personally reviewed actual active screenshots
+`early-13.png` and `early-14.png`: ground now white, orange player,
+blue enemies, four orange columns, Score: 0. This matches the actual
+Native active screenshot `validation/final/godot/scene-05.png`
+(white ground). It validates the 0033 facing fix on the real scene.
+
+However, the final game-over frames `early-18.png` and
+`end-admission.png` retain a white ground and black columns, with
+the white retry text no longer readable against the ground. Native
+game-over ground is RGB (141,141,141), consistent with the APK's
+Retry ColorRect alpha 0.447059 over white. A separate actual WebGPU
+pixel probe produces exact (141,141,141) for conventional alpha
+blending with both RGBA8 and RGB10_A2 user FBOs; RGBA16F is incomplete
+and was not the target configuration. See
+`godot-overlay-probe/result.log`. The active directional lighting
+gate passes; full game-over visual parity does not. Additional
+Canvas shader/pass evidence is needed rather than speculative
+color or blend compensation.
+
+### P03: final complete pixel gate
+
+`p03-0033/` exits 0 with
+`PRODUCER_LIFECYCLE_AND_HOST_CHECKPOINTS_PASS`: 60+1+60 actual producer
+frames, strictly monotonic sequence, checkpoint pixel QA 3/3 and
+real canvas touch with no guest-control fallback. The three actual
+PNGs (phase1, touch, phase3) were opened and reviewed.
+
+### Unciv: final 0033 clean-stop / cold-load gate passes
+
+The independent final-module trial `unciv-clean-0033/` starts from an
+APFS clone of the prior disposable QA profile **after** the recovery
+worker's acknowledged stop. The original setup (seed 49301, 2 GiB
+OPFS SilkFS, Delhi and its Warrior) and original evidence remain
+unchanged. On the same final module and loopback origin:
+
+- Phase 1 cold boots, verifies installed package and original save
+  hash without reinstalling, and loads the original manual save.
+  Reviewed `phase-1/qa-cold/scene-07.png` shows Warrior 1/2.
+  Actual canvas taps choose another tile and movement arrow
+  (scenes 08–09). Scene 10 shows Delhi population 1, turn 0 / 4000 BC,
+  Warrior 0/2, XP 0/10, expanded explored region.
+- Actual game menu, Save game, Android keyboard input and distinct
+  filename `India - 0 turnsx` are reviewed in scenes 11–15.
+  Scene 16 shows the post-save map; guest sync and stable SHA
+  markers at guest time 14:33:23 verify a new file while preserving
+  the previous one. Explicit stop acknowledgement 1 and worker
+  termination are persisted in `phase-1/qa-cold/stop.json`; Chrome
+  fully closes before the next process.
+- The first observer dropped a continuation line when kmsg grouped
+  two SHA records into one console message; it failed closed after
+  the acknowledged stop rather than launching a second phase.
+  The complete raw guest output is retained, and its fully bounded
+  marker group is independently parsed into
+  `phase-1/recovered-save-hashes.json`. The narrow parser fix and
+  regression test retain only properly formatted guest data SHA
+  continuation lines. No saved bytes, screenshots, or original
+  stop/hash evidence were modified.
+- Phase 2 uses a new Chrome process/context and new worker, mounting
+  the **same** persistent cloned OPFS (not an image of a new app
+  installation). Guest package presence and both file hashes pass
+  before Activity launch; START_RC=0, actual game main menu.
+  Scenes 01–02 show and select the new distinct manual save with
+  its guest timestamp 2026-12-07 14:33. The operator clicks the
+  actual Load button, not Resume/autosave.
+- Scene 04 shows restored Delhi population 1, turn 0 / 4000 BC;
+  scene 05 shows Warrior 0/2, XP 0/10 and the expanded terrain,
+  matching phase 1 scene 16. Actual subsequent canvas actions open
+  Delhi's construction screen (scene 08), and scene 10 shows a
+  Scout as current construction (four turns), demonstrating
+  continued gameplay rather than a static display.
+- Both manual hashes remain unchanged at the final sync. The
+  second stop also receives acknowledgement 1 and terminates
+  the worker; phase-2 runner exits 0 and `result.json` records
+  `OPERATOR_REVIEWED_CLEAN_COLD_LOAD`.
+
+New save SHA-256:
+
+```
+a57abf4536f7541c3fddab2672bc639df1b614ad44d43954be82cabc5daa3261  /data/media/0/Android/data/com.unciv.app/files/SaveFiles/India - 0 turnsx
+```
+
+The final experiment closes the real in-game manual save, guest sync,
+acknowledged clean stop, cold same-volume load and continued operation
+gate. It complements (does not retroactively relabel) the original
+0031 seed/city creation and recovery trial. The complete compatibility
+flag is still false because this is a specific storage/gameplay gate,
+not an exhaustive app certification. Optional Native overlay-SilkFS
+cold repetition was not performed by this track.
+
+### Remaining real-game gates
+
+STK and SPD evidence above is from the 0031 baseline, not the final
+module. STK's resolution warning/ANR prevented menu progression;
+SPD's restored first floor is verified, but post-HOT extra movement
+is not. Final 0033 STK/SPD smoke was not repeated in this time window.
+No race, additional SPD step, or final full-game pass is claimed.
+
+## Final regression and hygiene
+
+All suites below reran sequentially **after** the last Chrome process
+closed, using the cloned .NET SDK, slash-free TMPDIR and
+`--disable-build-servers`. All exit markers are 0 in
+`final-dotnet/` and `final-unit/`:
+
+| Suite | Passed | Skipped |
+|---|---:|---:|
+| Fiberish.SilkFS.Tests | 14 | 0 |
+| Fiberish.Tests | 2622 | 1 (existing native image restart skip) |
+| Fiberish.X86.Tests | 3277 | 0 |
+| Podish.PerfTools.Tests | 32 | 0 |
+| Podish.Pulse.Tests | 53 | 0 |
+| Podish.Wayland.Tests | 49 | 0 |
+| Browser ES3 wire console runner | 19 checks, exit 0 | 0 |
+| Python GLES | 18 | 0 |
+| Python Android | 26 | 0 |
+| Python Android games | 75 | 0 |
+| Node frontend | 9 | 0 |
+
+The final standalone Chrome gates and real P03 pixel gate are recorded
+above, not inferred from unit tests. The final module and original
+input digest manifests are external; no Wasm, APK, tar or guest disk
+image is committed. Repository diff whitespace checks pass against the scoped delivery.
+The staged diff and 29 guest logs/scripts return `CLEAN_NO_HOST_INFO`
+in `final-host-info.log`.

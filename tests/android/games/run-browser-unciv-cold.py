@@ -156,6 +156,17 @@ def snapshot(lines, label):
                 current[m[2]] = m[1]
     return result
 
+def guest_message_lines(value):
+    """A guest kmsg event can contain several newline-separated SHA records."""
+    tagged = False
+    for line in value.splitlines():
+        if "[guest kmsg]" in line:
+            tagged = True
+            yield re.sub(r"^<\d+>", "", line.split("[guest kmsg]", 1)[1].strip())
+        elif tagged and re.fullmatch(r"[0-9a-f]{64}\s+/data/[^\r\n]+", line):
+            yield line
+
+
 def review_boot(args, context, origin, mode, expected=None):
     out = args.out / f"qa-{mode}"
     out.mkdir()
@@ -169,9 +180,7 @@ def review_boot(args, context, origin, mode, expected=None):
             value = message.text
             logs.write(value + "\n")
             logs.flush()
-            for line in value.splitlines():
-                if "[guest kmsg]" in line:
-                    lines.append(re.sub(r"^<\d+>", "", line.split("[guest kmsg]",1)[1].strip()))
+            lines.extend(guest_message_lines(value))
         page.on("console", record)
         try:
             page.goto(origin + "/probe?rawwasm=1&imageCache=off")
