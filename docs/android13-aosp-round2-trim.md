@@ -8,8 +8,8 @@ Candidate source build and export: `172cfe03`. Offline verification
 and size-comparison helpers introduced in `b190684b`. Runtime sources are unchanged from `b44e29e6`.
 
 This is a source-level trim, not a post-signing APK edit or an OCI
-whiteout overlay. The final acceptance status is pending the full
-source build, immutable export and serial runtime regression runs.
+whiteout overlay. The core candidate full source build and immutable export passed;
+serial runtime regression and optional isolation evaluation follow.
 
 ## Source audit
 
@@ -99,3 +99,73 @@ signature; the strict criterion of successful HTML rendering remains
 unmet if both profiles exhibit this failure. The probe source, APK,
 launch configuration and untouched logs are in the external evidence
 directory.
+
+## Core Round 2 build and size result
+
+The corrected archived source commit `172cfe03` completed a fresh
+`m -j32 systemimage vendorimage` in 32:34 with
+`WITH_DEXPREOPT=true`. The actual installed APK passed AOSP signature
+verification (v2 and v3) and page alignment. Export succeeded with both
+ext4 partitions mounted read-only, metadata-preserving tar packaging,
+the existing physical Browser profile, and the Round 2 verifier.
+Remote and local SHA-256 manifests both passed (19/19 outer files and
+5/5 partition/tar/report artifacts).
+
+| Profile | Stage 2 bytes (MiB) | Round 2 bytes (MiB) | Saved bytes (MiB) |
+| --- | ---: | ---: | ---: |
+| Native | 1,340,098,560 (1,278.018) | 1,235,322,880 (1,178.096) | 104,775,680 (99.922) |
+| Browser | 1,108,398,080 (1,057.051) | 1,067,253,760 (1,017.812) | 41,144,320 (39.238) |
+
+The native installed APK is 117,987,536 bytes, down 63,623,640 bytes
+(60.676 MiB). Comparing **all** extracted APK entries by SHA-256
+showed exactly the four unwanted ARM32 libraries removed; no additions,
+and only the three signature metadata entries changed. Both APKs
+verify against the same signing certificate
+`a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc`.
+The four remaining ARM64 libraries, dex, manifest and all resources
+are byte-identical. Independent local SDK apksigner and zipalign also
+passed. Browser still removes the entire WebView tree.
+
+Five Vulkan paths are the **only** filesystem paths removed relative to
+Stage 2 in either profile. No new paths were added. The remaining
+small size variations are fresh-build variations, not additional
+intentional trims (e.g. system/bin/init, services.jar, build.prop).
+The major directory payload comparison below uses signed savings
+(negative means growth) rather than attributing them to the trim.
+
+| Directory | Native saved bytes | Browser saved bytes |
+| --- | ---: | ---: |
+| `system` | 63,615,211 | -8,429 |
+| `system/apex` | -4,296 | -4,296 |
+| `system/bin` | -4,096 | -4,096 |
+| `system/etc` | -7 | -7 |
+| `system/fonts` | 0 | 0 |
+| `system/framework` | -27 | -27 |
+| `system/lib64` | 0 | 0 |
+| `system/product` | 63,623,640 | 0 |
+| `system/system_ext` | 0 | 0 |
+| `vendor` | 41,147,642 | 41,147,642 |
+| `vendor/bin` | 0 | 0 |
+| `vendor/etc` | -3 | -3 |
+| `vendor/lib64` | 41,147,648 | 41,147,648 |
+
+Full path inventories, all directory totals (including zero changes),
+individual resized files, payload and tar overhead accounting:
+`received/native-size-comparison.json` and
+`received/browser-size-comparison.json`. Native payload savings are
+104,762,853 bytes plus 12,827 bytes tar overhead. Browser payload
+savings are 41,139,213 bytes plus 5,107 bytes tar overhead. Verification
+reports zero whiteouts, 4,125 Native and 4,032 Browser entries, and two
+capability-bearing entries in both tars.
+
+Core artifacts SHA-256:
+
+- Native tar: `fb58333199f4525c2c6476fdbf02eef495bea5a5071c3f98dbfa43d88f9ffabe`
+- Browser tar: `40828c36eced651f5b09a22f651055b3d51cc7d7eee1230e1034b94166b8f784`
+- system.img: `812f73f90eb153473034491b54dec68df0116904608f8ce5118faa6c0e44510d`
+- vendor.img: `837d4c51c4d38cdcff411cab7fdfb026e6c50a81642da7c85be8528df5363edd`
+
+The 99.922 MiB Native total is materially below the initial 128 MiB
+estimate because the exact Stage 2 arm32 APK payload was smaller than
+the earlier audit. The cut itself removed all requested ARM32 JNI and
+all five physical drivers, without broader package removal.
