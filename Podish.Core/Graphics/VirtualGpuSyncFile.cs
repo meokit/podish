@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Fiberish.Core;
 using Fiberish.Native;
@@ -15,6 +16,9 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
     private readonly object? _timeline = timeline;
     private readonly uint _ring = ring;
     private readonly ulong _sequence = sequence;
+    // sync_fence_info.timestamp_ns uses CLOCK_MONOTONIC, not the scheduler's
+    // relative timer or the time at which libsync happens to query the fd.
+    private ulong _timestampNs = signaled ? MonotonicNanoseconds() : 0;
     private volatile int _status = signaled ? 1 : 0;
     private List<WeakReference<VirtualGpuFence>>? _dependents;
     private (VirtualGpuFence First, VirtualGpuFence Second)? _dependencies;
@@ -42,6 +46,16 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
 
     internal bool Failed => _status < 0;
     internal int Status => _status;
+    internal (int Status, ulong TimestampNs) Completion
+    {
+        get { lock (_gate) return (_status, _timestampNs); }
+    }
+
+    private static ulong MonotonicNanoseconds()
+    {
+        long ticks = Stopwatch.GetTimestamp(), frequency = Stopwatch.Frequency;
+        return (ulong)(ticks / frequency * 1_000_000_000L + ticks % frequency * 1_000_000_000L / frequency);
+    }
 
     // A pending write may be admitted only by its own real completion
     // dependency (including a sync_file merge). Never trust a guest's
@@ -77,15 +91,36 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
 
     internal VirtualGpuFence Merge(VirtualGpuFence other)
     {
-        if (ReferenceEquals(this, other) || other.Status == 1) return this;
-        if (Status == 1) return other;
-        if (!Failed && !other.Failed && TryMerge(other, out var later)) return later;
+        if (ReferenceEquals(this, other)) return this;
+        // A completed successful input may be elided only when the other
+        // fence has an ordinary future signal or a known successful time.
+        // A pending composite can still propagate an *earlier* signal time.
+        var firstCompletion = Completion;
+        var secondCompletion = other.Completion;
+        if (firstCompletion.Status == 1 &&
+            other.MergeWithCompletedSuccess(this, firstCompletion.TimestampNs) is { } firstResult)
+            return firstResult;
+        if (secondCompletion.Status == 1 &&
+            MergeWithCompletedSuccess(other, secondCompletion.TimestampNs) is { } secondResult)
+            return secondResult;
 
+        // Sequence identity alone does not establish either an input's
+        // real completion time or its success. Preserve both dependencies.
         var merged = new VirtualGpuFence(scheduler) { _dependencies = (this, other) };
         var weak = new WeakReference<VirtualGpuFence>(merged);
         RegisterDependent(weak);
         other.RegisterDependent(weak);
         return merged;
+    }
+
+    private VirtualGpuFence? MergeWithCompletedSuccess(VirtualGpuFence completed, ulong timestamp)
+    {
+        lock (_gate)
+        {
+            if (_status == 0 && _dependencies == null) return this;
+            if (_status == 1) return _timestampNs >= timestamp ? this : completed;
+            return null;
+        }
     }
 
     private void RegisterDependent(WeakReference<VirtualGpuFence> dependent)
@@ -101,28 +136,33 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
                 return;
             }
         }
-        if (dependent.TryGetTarget(out var merged) && merged.MergeStatus() is int status)
-            merged.Complete(status);
+        if (dependent.TryGetTarget(out var merged) && merged.MergeCompletion() is { } completion)
+            merged.Complete(completion.Status, completion.TimestampNs);
     }
 
-    private int? MergeStatus()
+    private (int Status, ulong TimestampNs)? MergeCompletion()
     {
         lock (_gate)
-            return _dependencies is { } inputs && inputs.First.Signaled && inputs.Second.Signaled
-                ? inputs.First.Failed || inputs.Second.Failed ? -(int)Errno.EIO : 1
-                : null;
+        {
+            if (_dependencies is not { } inputs) return null;
+            var first = inputs.First.Completion;
+            var second = inputs.Second.Completion;
+            if (first.Status == 0 || second.Status == 0) return null;
+            return (first.Status < 0 || second.Status < 0 ? -(int)Errno.EIO : 1,
+                Math.Max(first.TimestampNs, second.TimestampNs));
+        }
     }
 
     internal void Signal() => Complete(1);
     internal void Fail() => Complete(-(int)Errno.EIO);
 
-    private void Complete(int status)
+    private void Complete(int status, ulong? timestampNs = null)
     {
         // No CLR ThreadPool or browser event loop is needed to propagate
         // fence merges. Iterative propagation avoids guest-built deep
         // dependency chains recursively exhausting the native stack.
-        var pending = new Stack<(VirtualGpuFence Fence, int Status)>();
-        pending.Push((this, status));
+        var pending = new Stack<(VirtualGpuFence Fence, int Status, ulong? TimestampNs)>();
+        pending.Push((this, status, timestampNs));
         while (pending.TryPop(out var item))
         {
             var fence = item.Fence;
@@ -130,6 +170,7 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
             lock (fence._gate)
             {
                 if (fence.Signaled) continue;
+                fence._timestampNs = item.TimestampNs ?? MonotonicNanoseconds();
                 fence._status = item.Status;
                 dependents = fence._dependents;
                 fence._dependents = null;
@@ -139,8 +180,8 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
             else fence.Scheduler.ScheduleFromAnyThread(fence.Ready.Set);
             if (dependents == null) continue;
             foreach (var weak in dependents)
-                if (weak.TryGetTarget(out var merged) && merged.MergeStatus() is int result)
-                    pending.Push((merged, result));
+                if (weak.TryGetTarget(out var merged) && merged.MergeCompletion() is { } result)
+                    pending.Push((merged, result.Status, result.TimestampNs));
         }
     }
 
@@ -274,7 +315,8 @@ internal static class VirtualGpuSyncFile
             if (!Read(task.CPU, arg, data)) return Fault;
             if (U32(data, 36) != 0 || U32(data, 44) != 0) return Invalid;
 
-            var status = unchecked((uint)Fence.Status);
+            var completion = Fence.Completion;
+            var status = unchecked((uint)completion.Status);
             if (U32(data, 40) != 0)
             {
                 Span<byte> detail = stackalloc byte[80];
@@ -282,6 +324,7 @@ internal static class VirtualGpuSyncFile
                 "completion"u8.CopyTo(detail);
                 "podish-gpu"u8.CopyTo(detail[32..]);
                 Put(detail, 64, status);
+                BinaryPrimitives.WriteUInt64LittleEndian(detail[72..], completion.TimestampNs);
                 if (!Write(task.CPU, U64(data, 48), detail)) return Fault;
             }
 
