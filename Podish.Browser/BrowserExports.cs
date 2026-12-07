@@ -252,8 +252,13 @@ public static partial class BrowserExports
         int volumeToken, int rows, int cols) =>
         StartAndroidDeviceCore(imageJsonUrl, configJson, volumeToken, rows, cols);
 
+    [JSExport]
+    public static Task<string> StartPersistentAndroidDeviceWithWebGpu(string imageJsonUrl, string configJson,
+        int volumeToken, int rows, int cols) =>
+        StartAndroidDeviceCore(imageJsonUrl, configJson, volumeToken, rows, cols, hardwareDisplay: true);
+
     private static Task<string> StartAndroidDeviceCore(string imageJsonUrl, string configJson,
-        int volumeToken, int rows, int cols)
+        int volumeToken, int rows, int cols, bool hardwareDisplay = false)
     {
         try
         {
@@ -264,8 +269,10 @@ public static partial class BrowserExports
                 return Task.FromResult(Json(false, error: "Image URL does not match the device profile."));
             if ((config.DataVolumeId != null) != (volumeToken > 0) || volumeToken < 0)
                 return Task.FromResult(Json(false, error: "Persistent profile requires a leased OPFS data volume."));
+            if (hardwareDisplay && volumeToken <= 0)
+                return Task.FromResult(Json(false, error: "Persistent WebGPU profile requires a leased OPFS data volume."));
             return StartStoredImage(imageJsonUrl, rows, cols, android: true, config: config,
-                volumeToken: volumeToken, volumeQuota: config.DataQuotaBytes);
+                hardwareDisplay: hardwareDisplay, volumeToken: volumeToken, volumeQuota: config.DataQuotaBytes);
         }
         catch (Exception ex) when (ex is ArgumentException or System.Text.Json.JsonException or InvalidOperationException or FormatException)
         {

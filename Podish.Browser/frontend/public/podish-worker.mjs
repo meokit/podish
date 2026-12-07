@@ -367,17 +367,27 @@ async function invoke(method, args) {
             throw error;
         }
     }
-    if (method === 'StartPersistentAndroidDevice')
-        throw new Error('Use StartAndroidDevice to lease persistent storage');
-    if (method === 'StartAndroidDevice') {
+    if (method === 'StartPersistentAndroidDevice' || method === 'StartPersistentAndroidDeviceWithWebGpu')
+        throw new Error('Use the device method to lease persistent storage');
+    if (method === 'StartAndroidDevice' || method === 'StartAndroidDeviceWithWebGpu') {
         const [imageUrl, configJson, rows, cols] = args;
         if (new URL(imageUrl).origin !== self.location.origin)
             throw new Error('Device image must be served from the same origin');
         const config = JSON.parse(configJson);
+        const hardware = method === 'StartAndroidDeviceWithWebGpu';
+        if (hardware && config.dataVolumeId == null)
+            throw new Error('Persistent WebGPU device requires a data volume ID');
         if (config.dataVolumeId != null) {
             const token = await openDataVolume(config.dataVolumeId);
             try {
-                const result = await browserExports.StartPersistentAndroidDevice(imageUrl, configJson, token, rows, cols);
+                if (hardware) {
+                    if (!desktopGpuCanvas || !await prepareAngleWebGpuProbe(desktopGpuCanvas))
+                        throw new Error('Android WebGPU display initialization failed');
+                    desktopGpuCanvas = null;
+                }
+                const start = hardware ? browserExports.StartPersistentAndroidDeviceWithWebGpu
+                    : browserExports.StartPersistentAndroidDevice;
+                const result = await start(imageUrl, configJson, token, rows, cols);
                 if (!JSON.parse(result).ok) closeDataVolume(token);
                 return result;
             } catch (error) {

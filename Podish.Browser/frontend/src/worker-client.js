@@ -626,7 +626,7 @@ export function createPodishWorkerClient() {
     async function invoke(method, args = [], transfer = []) {
         await ready
         if (['StartStoredImageShell', 'StartPersistentStoredImageShell', 'StartAndroidDesktop', 'StartAndroidDesktopWithAngleWebGpuProbe',
-            'StartAndroidDesktopWithWebGpu', 'StartAndroidDevice'].includes(method))
+            'StartAndroidDesktopWithWebGpu', 'StartAndroidDevice', 'StartAndroidDeviceWithWebGpu'].includes(method))
             await prepareImageCache(args[0])
         if (terminated) throw new Error('Session stopped.')
         return new Promise((resolve, reject) => {

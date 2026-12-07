@@ -94,7 +94,7 @@ filter remains a warning; no explicit-LOD substitute is introduced.
 
 ## Godot GLES3 WGSL and uniform-buffer regression
 
-Patches 0021–0031 extend the browser ANGLE WebGPU build:
+Patches 0021–0033 extend the browser ANGLE WebGPU build:
 
 - 0021 emits named and anonymous user uniform-block instances from the
   reduced GLSL AST. WGSL group 3 bindings are assigned at program link
@@ -160,6 +160,24 @@ Patches 0021–0031 extend the browser ANGLE WebGPU build:
   error rather than silently using identity. Native R8/RG8 formats keep
   their ordinary channel semantics. Floating-point legacy formats are
   outside this specific repair.
+- 0032 implements GLES triangle fans as real WebGPU triangle lists. The
+  previous WebGPU draw entry points returned success without issuing a
+  draw; Luanti's GLES2 menu submits four-vertex fans. The emulation emits
+  absolute uint32 indices, preserving winding, nonzero first vertex, EBO
+  byte offsets, instancing and fixed-index primitive restart segments.
+  It uses staging and the existing deferred index binding, without
+  changing the guest's VAO/EBO state. Oversized generated index streams
+  are rejected; empty fans do not consume placeholder indices. Flat
+  varying last-vertex semantics remain subject to the 0030 limitation.
+- 0033 derives the pipeline's effective front-face winding from the same
+  current framebuffer/clip-origin Y sign used by the vertex shader.
+  Bottom-origin GLES FBO storage needs the inverse winding from an
+  imported top-origin window. This preserves both face culling and the
+  fragment shader's `gl_FrontFacing` without modifying GLES state.
+  It also handles switches between target types without a new
+  `glFrontFace` call, and only invalidates the pipeline when packed
+  winding actually changes. The standalone ES3 checks compare exact
+  front/back colors and culling on both target types.
 
 The focused standalone compiler/pixel checks exercise anonymous and named
 std140 uniform blocks (including cross-stage use, buffer mutation and
@@ -171,6 +189,8 @@ six independently colored cube faces:
 
 ```sh
 python3 tests/gles/run-webgpu-godot-wgsl.py \
+    --module "$build_root/browser-angle" --chrome "$chrome"
+python3 tests/gles/run-webgpu-triangle-fan.py \
     --module "$build_root/browser-angle" --chrome "$chrome"
 python3 tests/gles/run-webgpu-godot-es3.py \
     --module "$build_root/browser-angle" --chrome "$chrome"

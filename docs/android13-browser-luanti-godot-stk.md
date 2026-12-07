@@ -1,0 +1,281 @@
+# Android 13 Round 6 / Browser Track 4
+
+## Fixed inputs and scope
+
+Source baseline: `97de645e`, branch `feat/browser-luanti-godot-stk-q03`.
+All new build and raw trial evidence is under
+`/private/tmp/podish-browser-round6.jgQbwy/` (paths below are relative).
+The NFC Browser lifecycle image has SHA-256
+`c50eafcdb276bde91d7f933a9757f7a0638514cb95ed95845298aa0c98591d36`.
+The original image, APKs, ANGLE module, Native reference and SDK were not
+modified. The Browser diagnostic publication was rebuilt from HEAD with
+`WasmBlockJit=ON`, the 1.5m baking preset, and `PodishBootProfile=true`;
+a second publication adds the explicit persistent-WebGPU device entry
+point. Both builds succeeded. The existing software device method and
+temporary hardware display entry point are unchanged.
+
+| ANGLE module | Wasm SHA-256 |
+|---|---|
+| 0031 (fixed reference) | `8b1acf9aa125cc4f7c2d3719e17110d51cf5096170e013971f6859b1953cd6e0` |
+| 0032 (incremental candidate) | `a5016e0790a2c4da9592c2bfdea9d0b3fe677468d7ed707d4612eee572fd358f` |
+| 0033 (incremental candidate) | `82dcfaac39d3df5fe5d852639149f8b45de9bd87e12b42e3eb1ac752e5103dcd` |
+
+The candidate link uses APFS-cloned 0031 Wasm objects, Emdawn library and
+Emscripten SDK; only the two changed ANGLE translation units were
+recompiled, from copies of the exact 0031 source with the patch applied.
+`fan-build/build-incremental.sh`, `fan-build/build.log`, module hashes
+and the forward/reverse patch application checks are retained. No binary
+or original resource is committed.
+
+## Luanti: real GLES2 triangle fans discarded
+
+Fresh 0031 trial `luanti-0031/`: install RC=0, Activity process started,
+then the guest's RenderThread blocked waiting on a delivered system_server
+Binder transaction (code 23, receiver TID 1282 waiting on syscall 422).
+Host app deadline elapsed, `BLOCKED_AT_LAUNCH`; no rendering verdict
+from that first launch.
+
+Independent retry `luanti-0031-retry/`: diagnostic-only log tags from the
+existing S03 adapter and a 20-second post-install idle period; unchanged
+APK and 0031 Wasm. Real install and launch succeed, all 586 assets are
+extracted, font paths and menu_header are loaded, actual renderer is
+OpenGL ES 2.0 ANGLE WebGPU. Reviewed `scene-00.png`: blue sky and cloud
+geometry, an Android resize hint, **no visible title/tabs/buttons**.
+No guessed game input. The former missing-opcode markers are absent.
+
+A further trace in `luanti-0031-trace/` records invocations already
+issued by the real guest, without injecting GL error queries or changing
+draw data. Context 11 submits `glDrawArrays(6,0,4)` twice with real
+client-array staging (312 and 464 byte payloads), preceded by
+attribute locations 0, 2 and 4 (stride 40), texture uploads and
+`glUseProgram`. Mode 6 is `GL_TRIANGLE_FAN`. Read-only source audit
+shows the 0031 WebGPU backend deliberately returns Continue without
+drawing for this mode (all drawArrays/drawElements entry points), and
+the streaming path is unimplemented. This explains why cloud geometry
+(triangles) is visible yet menu rectangles (fans) are not. The later
+instrumented trace end screenshot is black; it is not used as a
+successful visual gate.
+
+The independent `run-webgpu-triangle-fan.py` executes real Chrome/Dawn
+draws into an FBO: GLES2 client array, GLES3 VBO, indexed EBO with
+nonzero offset, and restart-separated fans. On 0031: **0/4 PASS**, all
+20 sample positions black despite GL error 0. On 0032: **4/4 PASS**,
+all 20 positions exact RGBA (0,255,0,255), zero GL/validation errors.
+The fix emits absolute uint32 triangle-list indices, honors nonzero
+first, indexed input and primitive restarts, and uses the existing
+streaming index buffer and deferred binding. It does not rewrite guest
+VAO/EBO state. The existing flat last-provoking-vertex limitation is
+not changed. This is measured backend repair, not yet a final actual
+Luanti menu verdict.
+
+## Godot Squash: measured remaining 3D discrepancy
+
+Fresh 0031 diagnostic application admission `godot-0031/` exited 0,
+`ADMISSION_ONLY`, actual game GLES3 context. Reviewed
+`end-admission.png`: four columns, Score: 0, white retry prompt; no
+claim that the game-over frame contains a surviving player. The ground
+is dark/brown. Native reference is the actual
+`validation/final/godot/scene-00.png` from the earlier native reentry
+track, a gray ground with column shadows. Sample at (100,100):
+Browser RGB (40,32,23), Native (141,141,141); at (270,50):
+(39,31,22) vs (141,141,141). This is not a simple display screenshot
+brightness assumption.
+
+New precise 0031 diagnostic pixel probes rule out several simple
+hypotheses:
+
+- sRGB8_ALPHA8 render/ReadPixels: 0.25 linear -> (137,137,137,255).
+- One VBO with position stride 12, normalized u16 normal/color stride
+  8 at a different absolute offset, as observed in Godot: exact
+  (0,128,255,255).
+- Separate scene/light std140 blocks at binding points 2 and 7, vec3
+  + float, struct array, matrix, bool, dynamic selection: exact
+  (128,64,32,255).
+- External asymmetric depth-only draw plus comparison sampling on
+  two vertical locations: exact (0,255,0,255).
+- External GLES2 2D shader resembling the real Luanti renderer,
+  orthographic projection, BGRA swizzle, client and VBO: exact
+  (128,64,32,255), for non-fan mode.
+
+All returned GL error 0. The first three are integrated into the
+expanded WGSL probe, 11/11 on 0031. They do **not** establish full
+Godot shader/lighting parity; real directional shader systems,
+normal orientation, resource updates, and render passes remain
+candidate areas. The captured diagnostic shader POST stream has
+14 failed POST messages, so it is not a complete capture. No
+speculative color compensation is applied.
+
+### 0033: framebuffer winding and normal-facing regression
+
+The actual Squash scene uses a default untextured BoxMesh ground,
+a directional light with shadows, and a procedural sky. In the
+recorded real fragment shader, a back-facing fragment negates the
+interpolated normal:
+`if (!(ANGLE_input_global.gl_FrontFacing_)) { (_unormal) = (-(_unormal)); }`.
+ANGLE's bottom-origin offscreen FBO and top-origin imported window
+apply opposite vertex Y signs, but 0031 passed the same GL front
+face directly to the WebGPU pipeline for both. This is an observable
+backend mismatch with direct relevance to the scene's lighting.
+
+The coordinator approved a short standalone probe with no Android
+guest while the Native timing trial was active. On 0031, exact CCW
+triangle pixels are red (back facing) in the user FBO and green
+(front facing) in the imported window. The target-switch probe fails
+at its initial FBO pixel. **1/3 PASS**, zero WebGPU validation errors.
+0033 derives the effective pipeline winding from the same current
+framebuffer/clip-origin Y sign as the vertex shader; the packed
+pipeline state changes only when necessary. The two changed C++
+translation units were incrementally recompiled in the cloned 0032
+graph (no full parallel compile). The first include-overlay build
+failed because it selected the old void setter declaration; the
+corrected include path builds successfully.
+
+On 0033, **3/3 PASS**: CCW FBO front-facing color green, back-face
+culling still green, explicit CW classification red; window green
+with and without back-face culling; in one context FBO → window → FBO
+all green without glFrontFace changes. Zero validation errors.
+The precise Chrome logs are `facing-probe/red-integrated.log` and
+`green-integrated.log`. This is a verified semantic repair and a
+strong candidate for the missing light, not yet a measured real
+Godot visual parity verdict. Actual Luanti and Godot tests remain
+subject to the coordinator's serial system-emulator schedule.
+
+## Baseline P03 and STK
+
+0031 `p03-0031/` completed actual producer lifecycle 60+1+60,
+strictly monotonic sequence, three exact pixel QA gates 3/3, real
+canvas input delivered, guest-control fallback false. All three
+actual checkpoint PNGs were opened and reviewed. Whole-display
+submitted/completed 459/459 is not per-app presented frame rate.
+
+STK `stk-0031-retry/` after a loading-screen-only first trial used
+the opt-in no-input refresh capability. The actual resolution warning
+is present, `Your screen resolution is too low to run STK.`. One
+reviewed real canvas tap (270,213) reaches Android's input dispatcher;
+the app does not respond. The next two requested taps are correctly
+rejected by the unchanged-region guard and are **not** delivered.
+The actual ActivityManager ANR reports waiting 100006 ms for that
+MotionEvent DOWN. Runner `FAIL_APP_ANR`, no actual main-menu input,
+track/race or gameplay result is claimed. This trial occurred during
+host resource contention; a separate serial retry is required
+before attributing the failure solely to the app/renderer.
+
+## Test hygiene (0031 and 0032 candidate stage)
+
+Sequential .NET with isolated SDK, slash-free TMPDIR,
+`--disable-build-servers`: SilkFS 14, Fiberish 2622 (+1 existing skip),
+X86 3277, PerfTools 32, Pulse 53, Wayland 49, Browser ES3 wire runner
+all exit 0. Python unit discovery: GLES 18, Android 26, games 74;
+frontend Node 9. Focused 0031 real Chrome probes also pass: Godot ES3,
+WGSL 11/11, legacy luminance 2/2, sampler-array, vertex attrs 7/7,
+inspector smoke. Candidate 0032 targeted triangle fan 4/4.
+Final-module full regression is separate from these baseline gates.
+
+## Shattered Pixel Dungeon 3.3.8: 0031 HOME/HOT and Q03
+
+The actual 0031 trial `spd-0031/` was run with
+`--q03-scheduled-home-heartbeat 55 --q03-warmup-seconds 15
+--q03-sample-seconds 60 --q03-repeats 3`. Reviewed title/Warrior selection,
+first floor, then two real canvas taps. In scene 05 → 06 → 07, the
+hero stays centered and the room/staircase shifts left by one tile on
+each tap. The scheduled pre-HOME capture confirms this actual floor.
+
+At heartbeat 55 the **guest shell** performs KEYCODE_HOME (RC=0),
+not a Browser navigation gesture. Actual launcher screenshot
+`q03-scheduled-home.png`; 30 guest seconds hold; guarded
+`am start -W` returns HOT, TotalTime 1196 ms, WaitTime 1239 ms.
+The lifecycle parser observes foreground → HOME → foreground,
+pause callback, stop callback and new resume callback. Actual
+`q03-reentry-warmup.png` and scene 11 are the same first dungeon
+room, not the title or launcher. Two further guarded canvas taps
+(sc. 11 right, sc. 13 up) are delivered by the host after HOT; the
+subsequent reviewed scene 12–14 does **not** prove another tile
+movement. Thus pause/stop/HOT/room restoration passes; post-HOT
+interaction remains unclosed.
+
+The three timed static-floor windows complete mechanically; actual
+warmup 15.524 s and elapsed windows 61.236/60.790/61.003 s.
+The exact app BLAST layer history returns 1260/1307/1285 observed
+unique positive actual timestamps inside their windows, **all three
+windows unavailable for FPS** because the histories are not strictly
+increasing. Independent read-only audit of
+`q03-present-history.csv` finds 176/182/200 adjacent equal timestamp
+pairs across polls (zero decreasing pairs; overlapping polls are
+not distinct frames). Example first-window consecutive desired
+816691515000 and 816762650000 map to the same actual 816772656981.
+The displayed scene includes idle animation but not sustained active
+movement, so this is not a gameplay FPS benchmark. The HWC
+`Presented Android frame ... via WebGPU` counts whole-display
+submissions; Browser queue completion is not physical scanout, and
+neither those counts nor a canvas screenshot polling rate can
+replace the invalid per-app timestamp evidence. No parser weakening,
+timestamp sorting or synthetic FPS are applied.
+
+## Unciv: 2 GiB persistent WebGPU first boot
+
+Existing device profiles mount OPFS SilkFS but only select the software
+display, while the existing hardware entry point did not accept a
+persistent volume. The new explicit `StartAndroidDeviceWithWebGpu`
+worker method leases OPFS through the same existing storage interface,
+then initializes the actual WebGPU display and invokes the corresponding
+managed export. It requires a data volume ID and forbids direct calls to
+the token-bearing exports. Default software and legacy temporary
+hardware APIs are unchanged.
+
+`unciv-cold/` uses one loopback origin, dedicated Chrome profile and
+volume `unciv-round6-cold`, with quota 2147483648 bytes. Real guest df
+reported 2097152 KiB capacity (2316 used, 2094836 available) and real
+PackageInstaller installed the fixed signed Unciv 5.0.5 successfully.
+The manually reviewed game setup shows Tiny/Pangaea and exact
+seed 49301 in `qa-first/scene-30.png`. Random civilization selected
+India; after real canvas actions the Warrior moves one tile and a
+Settler creates Delhi. `scene-47.png` shows Delhi population 1,
+turn 0 / 4000 BC, Warrior 1/2 moves remaining. The in-game menu's
+actual Save game dialog names `India - 0 turns` (scene 49); the
+subsequent actual scene 50 returns to the same city map.
+
+The guest independently enumerates non-autosave files and runs
+`sync`, then hashes the same stable file. Actual marker group
+`COLD_SAVE_SYNC_BEGIN/END`:
+
+```
+4160e595563d6e1f49aacff079ebfacf09d9c598f94eb527daea5875f26d86e3  /data/media/0/Android/data/com.unciv.app/files/SaveFiles/India - 0 turns
+```
+
+The coordinator imposed strict single-Chrome scheduling while
+another already-running SPD trial completed its three measurement
+windows. The first Unciv runner bound first stop directly to the next
+Chrome launch. The 1800s first boot review deadline elapsed before SPD
+closed. The guest had synced the file but there is **no acknowledged
+clean first stop**. The code now supports explicit `--first-only` and
+`--cold-only` phase splitting and refuses unacknowledged-stop recovery
+unless `--allow-recovery-without-stop` is deliberately specified.
+The original save, origin, quota, hashes, profile, and cold-only
+overlay (no APK and no install command) must match.
+
+After the SPD process and first Chrome context fully exited, the
+approved single-instance recovery used the original profile and
+identical loopback port. The cold guest script does not contain
+`pm install`; `COLD_PACKAGE_PRESENT` and the identical SHA-256
+are observed **before** the app is launched (START_RC=0). No APK
+exists in the cold diagnostic overlay. Reviewed actual screenshots:
+
+| Evidence | Observation |
+|---|---|
+| `qa-first/scene-50.png` | Delhi, turn 0, selected Warrior 1/2; after manual in-game save |
+| `qa-cold/scene-00.png` | Main menu after fresh worker and cold boot |
+| `qa-cold/scene-01.png` | Actual Load game list contains India - 0 turns |
+| `qa-cold/scene-02.png` | Selected manual save and its timestamp, actual Load button |
+| `qa-cold/scene-04.png` | Loaded Delhi population 1, turn 0 / 4000 BC, same map |
+| `qa-cold/scene-05.png` | Restored Warrior 1/2, XP 0/10 and same resource state |
+| `qa-cold/scene-07.png` | Warrior moves one more tile south, explored region changes |
+
+The cold recovery guest repeats the stable save hash, then sends stop
+control (exit acknowledgement 1, followed by worker termination and
+page/profile closure). Recovery runner exits 0, `result.json`
+explicitly records `first_clean_stop: false`,
+`status: recovery_only_unclean_first`. This closes the **actual
+manual-save recovery and continued interaction** experiment, not the
+requested initial clean-stop cold-loop gate. The latter needs the
+new separated phase runner or an independently reviewed clean first
+stop repetition.
