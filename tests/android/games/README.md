@@ -311,7 +311,7 @@ the actual files independently (with the scene ID, expected checks, host
 timestamp, backend, dimensions and input step), and write a separate QA
 decision; do not overwrite the raw PNG or promote admission to game PASS.
 
-## Gameplay and performance (gated future stages)
+## Gameplay and Q03 per-app presentation (opt-in)
 
 The manifest lists the fixed intended scenes, not observed or validated
 input routes. Do not invent coordinates for a game that never appeared.
@@ -323,6 +323,181 @@ crash/ANR. Check renderer evidence from the app, not only SurfaceFlinger
 or the host device. Save menu, first-game-frame, before/after input and
 scenario checkpoints to files in a separate QA trial. Audio remains
 NOT_TESTED until confirmed.
+
+### Live operator-reviewed Q03 scenes
+
+The Q03 extension keeps the normal APK signature/metadata admission and
+disposable guest isolation. It adds a bounded, multi-step scene review for
+Shattered Pixel Dungeon (`warrior-first-floor`) and Unciv (`fixed-map`);
+Native can also use the pinned local Squash export. The catalog's scene IDs
+are intended targets, not a guarantee that the route or map seed was reached.
+Use a new external output directory for each run. Q03 additionally needs host
+`clang` and `ld.lld` to build the tiny test-only AArch64 monotonic clock
+helper; it is embedded in the per-trial guest script, not in the APK or runtime.
+
+```sh
+python3 "$games/run.py" --q03 --game shattered --backend native-angle \
+    --apk "$apk" --build-tools "$bt" --out "$out/q03-native" \
+    --fixture "$native_stock_fixture" --cli "$cli" --dotnet "$dotnet" \
+    --angle-dir "$angle_dir" --compositor "$compositor" \
+    --window-finder "$out/window-finder" --qa-native-modal
+
+python3 "$games/run-browser-scene.py" --q03 --game shattered \
+    --apk "$apk" --build-tools "$bt" --out "$out/q03-browser" \
+    --wwwroot "$out/browser-publish/wwwroot" --base-image "$hardware_image_json" \
+    --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+```
+
+Each `scene-NN.request.json` describes the actual current PNG, its SHA-256,
+game, intended scene, step, geometry and (Q03 game actions) observed focus state
+(`app` or `home`). Native retains `scene-NN-raw.png` from the actual
+process window and separately makes `scene-NN.png` at 540×320: the only
+accepted full-window sizes are 540×352 or 1080×704 (32pt title bar), or the
+exact content-only size/2× Retina size. Browser captures the real canvas.
+No unknown aspect ratio is guessed.
+
+Open and inspect the actual request PNG. If the intended control is visible,
+copy all fields in that request into `scene-NN.approval.json`, adding
+the following fields (illustrative schema, **not** reusable coordinates):
+
+| Action | Extra fields | Allowed focus / adapter |
+| --- | --- | --- |
+| `tap` | `"action":"tap", "description":"observed control and expected change", "tap":[x,y], "target_box":[l,t,r,b]` | Native app / Browser app or HOME |
+| `swipe` | `"action":"swipe", "description":"observed gesture target", "swipe":[x,y,endx,endy], "duration_ms":300, "target_box":[l,t,r,b]` | Native app / Browser app or HOME |
+| `text` | `"action":"text", "description":"reviewed numeric seed field", "text":"49301"` | Native app; digits only, 1–19 characters |
+| `key` | `"action":"key", "description":"reviewed key prompt", "key":"KEYCODE_ENTER"` | Native app; only Enter or Space |
+| `home` | `"action":"home", "description":"reviewed gameplay before HOME"` | Native app |
+| `reentry` | `"action":"reentry", "description":"reviewed genuine HOME screen"` | Native HOME |
+| `sample` | `"action":"sample", "description":"reviewed fixed gameplay state"` | Native app |
+| `refresh` | `"action":"refresh", "description":"request a fresh capture without input"` | Both |
+| `finish` | `"action":"finish", "description":"reviewed endpoint or explicit blocked reason"` | Both |
+
+For taps/swipes the rectangle is half-open, inside the guest (not host)
+framebuffer, at least 8×8 pixels, and contains the initial coordinate.
+The adapter compares that whole region byte-for-byte with a fresh
+pre-action capture; any change rejects input and creates a new review.
+Native also independently rechecks guest focus/resume and geometry
+before the numbered command. Each approved Native step is published once
+to its own immutable `android-trial/output/q03-scene-command.NN.txt` file;
+the guest enumerates existing numbered files, checks that the filename
+and command contain the same step ID, ignores already-consumed IDs and
+accepts at most one new action per heartbeat. This avoids replacing a
+previously read mailbox path across the HostFS bind mount. The host
+requires a unique ordered guest action-begin and action-end acknowledgement.
+No begin within 90 host seconds, or no end within 120 (ordinary action),
+300 (reentry), or 600 (sample) host seconds terminates the disposable
+trial with an unconfirmed transport outcome, not a game failure. It
+retains the original command and never automatically resends an input.
+Touch/key commands actually use Android
+`input`; Browser actions actually use the canvas's pointer path, not
+synthetic app state changes. Browser has no arbitrary guest keyboard or
+command channel here: use visible soft numeric keyboard controls if
+necessary. The ordinary immersive educational confirmation retains its
+separate, reviewed or exact-resource-ID system dialog gate.
+
+Advance only by reviewing each subsequent PNG. In particular, for SPD
+visually confirm entering the dungeon, Warrior selection/first floor, and
+two genuine interactions; for Unciv confirm readable language, main menu,
+the actual fixed seed or saved map (do not substitute a random map), and
+at least one real in-map action. Record why each input proves progression.
+The runner stores raw screenshots, hashes, review descriptions, input
+records and guest return codes where applicable; none alone prove that the
+game accepted an action. Do not infer a gameplay pass from `finish`.
+
+Native `home` sends real `KEYCODE_HOME`, then `reentry` runs real
+`am start -W` for the pinned game component only after observing the actual
+resolved HOME Activity focused and resumed. Browser has no remote command
+mailbox: use real, visually reviewed system-navigation gestures/touches,
+then the actual launcher or recents UI to return to the game. If the UI
+cannot perform this route, record the blocker; do not improvise a shell or
+claim reentry. Guest snapshots retain focus/resumed state and new app
+`wm_on_paused_called`, `wm_on_stop_called`, `wm_on_resume_called`
+callback records relative to the initial log baseline. Review the HOME
+image, reentry image, and whether the actual pre-HOME game state survives.
+These same-guest Activity transitions are not proof of save persistence
+across a cold guest reboot.
+
+When an immersive game consumes system-navigation gestures, a **separate,
+explicit opt-in** Browser lifecycle diagnostic can predeclare the real
+guest Android shell HOME/reentry sequence at a fixed scene heartbeat:
+
+```sh
+# Add these to a new run-browser-scene.py --q03 invocation:
+--q03-scheduled-home-heartbeat 60 --q03-scheduled-home-hold-seconds 30
+```
+
+The heartbeat is a bounded scene observation count (10–240), not elapsed
+host seconds. The operator must reach and independently inspect actual
+gameplay before the scheduled heartbeat, or approve `finish` before it
+arrives and retain the incomplete result. At the exact heartbeat the
+guest rechecks current app focus/resume, resolved HOME Activity and
+baseline callback evidence. It records real `input keyevent KEYCODE_HOME`
+and its return code; requires a genuine HOME focus state, holds it for
+10–90 guest seconds (default 30) for screenshot review and actual new
+pause/stop callbacks, then rechecks HOME before real
+`am start -W --user 0 -n` of the pinned component. Only a successful
+command, actual app focus and new resume callback allow the scheduled
+sequence to complete and begin present sampling. Missing preconditions,
+focus or callbacks stop the sequence; no guessed touches, retries or
+fallback. All new game interactions still use actual canvas pointer input.
+Host captures candidate pre-HOME and observed HOME images when possible
+and inhibits canvas input during the scheduled lifecycle; review the
+actual preserved PNGs. Reports explicitly identify
+`predeclared_guest_shell_lifecycle` and retain
+`Q03_SCHEDULED_*` markers/return codes. This is *not* equivalent to
+successfully performing a Browser navigation gesture; the default
+gesture-only path is unchanged.
+
+If a reentry transition may fail to restore game pixels, an additional
+explicit option separates timing from reentry:
+
+```sh
+--q03-scheduled-home-heartbeat 60 --q03-scheduled-home-hold-seconds 30 \
+    --q03-sample-before-scheduled-home
+```
+
+The scheduled heartbeat starts the bounded single foreground sample
+**before** HOME, not after reentry. Only run this after independently
+reviewing the actual fixed gameplay state; otherwise finish before the
+scheduled heartbeat. The host suspends pointer input, discards any pending
+old screenshot approval, and attempts to capture
+`q03-pre-home-sample-warmup.png` during warmup (not after a timed window
+marker). A sample return code and unavailable timing evidence are retained
+separately; after sampling, the guest rechecks app focus before the real
+HOME/hold/reentry sequence. No second sample follows reentry in this
+mode. Review the actual HOME and `q03-scheduled-reentry.png` (or
+`q03-scheduled-reentry-failed.png`) capture; timing on the pre-HOME
+gameplay state does **not** prove resumed gameplay, state survival, or
+storage persistence. A zero shell return code or foreground Activity
+alone cannot prove the visual reentry gate.
+
+For Native, only approve `sample` at the verified game scene. For
+Browser, the guest normally begins sampling after actual HOME→app
+transition and new pause/stop/resume callbacks; the operator must have
+reviewed the scene before HOME and must inspect reentry evidence to qualify
+the sample. The explicit pre-HOME mode described above records a separate,
+before-transition timing window.
+Do not use further input while sampling. Defaults are 15 seconds of
+warmup and three fixed 60-second guest-monotonic windows. Explicit
+`--q03-warmup-seconds`, `--q03-sample-seconds`, and `--q03-repeats`
+overrides record the requested values and actual durations; shortened
+windows are diagnostics, not the full Q03 benchmark. Native requests 60
+fps, Browser 30; these are different device profiles, not directly
+comparable scores.
+
+The per-app collector selects one exact game Activity's SurfaceView
+BLAST layer, checks current foreground and layer identity, and collects
+rolling `dumpsys SurfaceFlinger --latency` histories in the guest. It
+retains raw desired/actual/ready timestamp histories
+(`q03-present-history.csv`), validated unique actual timestamps only
+(`q03-present-frames.csv`), measured coverage/window durations and
+unavailable reasons (`q03-present-summary.json`). It does not derive game
+FPS from desired/ready timestamps, zero/pending actual timestamps,
+display refresh period, host queue/readback, or canvas updates. If
+coverage, chronology, target layer, or present-time proof fails, leave FPS
+unavailable rather than guessing. Even validated timing records require
+actual gameplay/reentry screenshot QA before being published as a game
+benchmark; the summary intentionally does not set `compatibility_pass`.
 
 For comparable performance, use matched device dimensions/dpi/requested
 FPS, CPU/memory budgets, backend versions and identical fresh save/route;
@@ -350,10 +525,11 @@ python3 "$games/frame_metrics.py" /path/to/real-frame-timestamps.csv \
     --end-ns "$end_ns" --target-fps 60
 ```
 
-No fixed gameplay scene or gameplay-frame collector was validated in the
-admission trials yet. Therefore there are **no real game FPS results**
-and no raw gameplay frame CSV. The unit tests are synthetic parser fixtures,
-not measured evidence. See the [run evidence](../../../docs/android13-game-admission.md).
+The earlier admission trials established no fixed gameplay scene or game
+FPS. The Q03 collector is opt-in and its unit tests are synthetic protocol
+and parser fixtures, not measured evidence. See the earlier
+[admission evidence](../../../docs/android13-game-admission.md); a real Q03
+trial must separately retain and review the scene and timing artifacts.
 
 The optional diagnostic observation also retains raw SurfaceFlinger
 `--latency` histories of the actual game's SurfaceView BLAST layer (up
