@@ -691,6 +691,28 @@ FIBERCPU_FORCE_INLINE bool VectorShiftImmediate(State& state, const DecodedInstr
         state.v[op.rd] = result;
         return true;
     }
+    // Saturating right shifts narrow 16/32/64-bit inputs to 8/16/32-bit
+    // outputs. U selects the unsigned destination; for opcodes 16/17
+    // the source remains signed (SQSHRUN/SQRSHRUN).
+    if (operation == 18 || operation == 19 || (u && (operation == 16 || operation == 17))) {
+        if (width == 64 || (scalar && !q)) return false;
+        const bool source_unsigned = u && operation >= 18;
+        const bool rounding = operation & 1;
+        const unsigned shift = 2 * width - imm;
+        const unsigned half = 64 / width;
+        const bool upper = q && !scalar;
+        if (upper) result.lo = old.lo;
+        for (unsigned i = 0; i < (scalar ? 1 : half); ++i) {
+            const auto a = Element(source, 2 * width, i);
+            // Shifting before adding the rounding bit avoids overflow even
+            // for UINT64_MAX. Interpret signed shifted lanes before saturation.
+            const auto shifted = ShiftRightElement(a, 2 * width, shift, source_unsigned, rounding);
+            const auto value = source_unsigned ? __int128_t(shifted) : __int128_t(std::bit_cast<int64_t>(shifted));
+            SetElement(result, width, i + (upper ? half : 0), Saturate(state, value, width, u));
+        }
+        state.v[op.rd] = result;
+        return true;
+    }
 #if FIBERCPU_AARCH64_SIMDE
     if constexpr (UseSimdeVectors) {
         switch (width) {
