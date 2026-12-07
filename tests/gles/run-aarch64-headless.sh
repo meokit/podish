@@ -32,7 +32,8 @@ run=("${DOTNET:-dotnet}" "$cli" run --rm --network private --gles --rootfs "$roo
      -e LD_LIBRARY_PATH=/vendor/lib64/egl -e PODISH_EXPECT_PBUFFER_ONLY=1)
 unset PODISH_KOSMICKRISP_LIBRARY
 if [[ ${PODISH_HOST_GL_BACKEND:-angle} == zink ]]; then
-    "${run[@]}" -e PODISH_EXPECT_RENDERER=zink -e PODISH_EXPECT_ES2_ONLY=1 -- /direct-host
+    "${run[@]}" -e PODISH_EXPECT_RENDERER=zink -e PODISH_EXPECT_ES3=1 -- /direct-host
+    "${run[@]}" -e PODISH_EXPECT_NO_TF=1 -- /es3
 else
     "${run[@]}" -e PODISH_EXPECT_RENDERER=ANGLE -- /direct-host
     "${run[@]}" -- /es3

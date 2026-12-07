@@ -33,8 +33,8 @@ unset PODISH_KOSMICKRISP_LIBRARY
 extra=()
 if [[ ${PODISH_TEST_READER:-0} == 1 ]]; then
     extra=(-e PODISH_TEST_READER=1)
-    if [[ ${PODISH_TEST_ES3:-0} == 1 ]]; then extra+=(-e PODISH_TEST_ES3=1); fi
 fi
+if [[ ${PODISH_TEST_ES3:-0} == 1 ]]; then extra+=(-e PODISH_TEST_ES3=1); fi
 # These historical experiment flags must not be needed for the native path.
 unset PODISH_HOST_GL_ANDROID_READER PODISH_HOST_GL_ANDROID_WRITER
 export PODISH_SHARED_GPU=1
