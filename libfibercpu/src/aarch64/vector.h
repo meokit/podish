@@ -199,10 +199,13 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
         const bool any_size = operation == 1 || operation == 5;
         const bool only_d =
             operation == 6 || operation == 7 || operation == 8 || operation == 10 || operation == 16 || operation == 17;
-        if (!any_size && !(only_d && size == 3)) return false;
+        const bool hs_only = operation == 22 && q && (size == 1 || size == 2);
+        if (!any_size && !(only_d && size == 3) && !hs_only) return false;
     } else if (size == 3) {
         if (!q) return false;
-        if ((operation >= 12 && operation <= 15) || (operation >= 18 && operation <= 21)) return false;
+        if ((operation >= 12 && operation <= 15) || (operation >= 18 && operation <= 22)) return false;
+    } else if (operation == 22 && size == 0) {
+        return false;
     }
 
 #if FIBERCPU_AARCH64_SIMDE
@@ -280,6 +283,12 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
                 if (u) return false;
                 value = a * b;
                 break;
+            case 22: {
+                auto doubled = __int128_t{2} * Signed(a, width) * Signed(b, width);
+                if (u) doubled += __int128_t{1} << (width - 1);
+                value = Saturate(state, doubled >> width, width, false);
+                break;
+            }
             case 23:
                 if (u) return false;
                 value = a + b;
