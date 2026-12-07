@@ -25,7 +25,9 @@ bash "$android_dir/build-angle-webgpu.sh" --prepare-only "$build_root"
 packed_vertex_patch="$android_dir/angle-webgpu/0029-pack-webgpu-vertex-buffer-slots.patch"
 flat_varying_patch="$android_dir/angle-webgpu/0030-preserve-wgsl-flat-varyings-and-boolean-mix.patch"
 legacy_luminance_patch="$android_dir/angle-webgpu/0031-preserve-legacy-luminance-sampling.patch"
-for patch in "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
+triangle_fan_patch="$android_dir/angle-webgpu/0032-emulate-webgpu-triangle-fans.patch"
+framebuffer_winding_patch="$android_dir/angle-webgpu/0033-correct-webgpu-framebuffer-winding.patch"
+for patch in "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
     if git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply --reverse "$patch"
     fi
@@ -60,7 +62,9 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$android_dir/angle-webgpu/0028-correct-wgpu-layered-mipmap-views.patch" \
              "$packed_vertex_patch" \
              "$flat_varying_patch" \
-             "$legacy_luminance_patch"; do
+             "$legacy_luminance_patch" \
+             "$triangle_fan_patch" \
+             "$framebuffer_winding_patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi

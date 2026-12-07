@@ -63,6 +63,9 @@ try {
             : 'void main(){gl_Position=vec4(xy,0.,1.);}');
     const prefix = '#version 300 es\nprecision highp float; precision highp int; out vec4 color; ';
     const sources = {
+        'srgb': 'void main(){color=vec4(.25,.25,.25,1.);}',
+        'normal-attrib': 'in vec4 vcolor; void main(){color=vcolor;}',
+        'light-ubo': 'struct Light { vec3 direction; float energy; vec3 color; float size; uint unused; uint bakeMode; float shadowOpacity; float specular; }; layout(std140) uniform Lights { Light lights[2]; }; layout(std140) uniform Scene { mat4 projection; vec4 ambient; bool enabled; mat3 transform; uint count; float mult; } scene; void main(){color=vec4(lights[scene.count].color * lights[scene.count].energy * scene.mult * scene.transform[0][0] * scene.ambient.rgb * (scene.enabled ? 1. : 0.),1.);}',
         'sparse-attrib': 'in vec4 vcolor; void main(){color=vcolor;}',
         'unused-attrib': 'in vec4 vcolor; void main(){color=vcolor;}',
         'cube-mipmap': 'uniform highp samplerCube tex; uniform vec3 direction; void main(){color=textureLod(tex,direction,2.);}',
@@ -84,7 +87,7 @@ try {
     await gl('UseProgram', program);
     const target = await gen('GenTextures');
     await gl('BindTexture', 0x0de1, target);
-    await gl('TexImage2D', 0x0de1, 0, 0x8058, 16, 16, 0, 0x1908, 0x1401, 0);
+    await gl('TexImage2D', 0x0de1, 0, test === 'srgb' ? 0x8c43 : 0x8058, 16, 16, 0, 0x1908, 0x1401, 0);
     const fbo = await gen('GenFramebuffers');
     await gl('BindFramebuffer', 0x8d40, fbo);
     await gl('FramebufferTexture2D', 0x8d40, 0x8ce0, 0x0de1, target, 0);
@@ -109,7 +112,38 @@ try {
     }
 
     let passed = true;
-    if (test.endsWith('-attrib')) {
+    if (test === 'srgb') {
+        passed = await checkPixel(test, [137,137,137,255]);
+    } else if (test === 'normal-attrib') {
+        // Godot mesh uses one VBO: positions at offset 0, and normalized
+        // unsigned short normal/tangent stream with stride 8 at offset 48.
+        const data = new ArrayBuffer(80);
+        new Float32Array(data,0,12).set([-1,-1,0,1,-1,0,-1,1,0,1,1,0]);
+        const normals = new Uint16Array(data,48,16);
+        for (let i=0;i<4;i++) normals.set([0,32768,65535,65535],i*4);
+        angle.HEAPU8.set(new Uint8Array(data),mem);
+        await gl('BufferData',0x8892,80,mem,0x88e4);
+        await gl('VertexAttribPointer',0,3,0x1406,0,12,0);
+        await gl('EnableVertexAttribArray',2);
+        await gl('VertexAttribPointer',2,4,0x1403,1,8,48);
+        passed = await checkPixel(test,[0,128,255,255]);
+    } else if (test === 'light-ubo') {
+        const set = async (name,binding,data) => {
+          await gl('UniformBlockBinding',program,await gl('GetUniformBlockIndex',program,str(name)),binding);
+          const buf=await gen('GenBuffers');
+          await gl('BindBuffer',0x8a11,buf);
+          angle.HEAPU8.set(new Uint8Array(data),mem);
+          await gl('BufferData',0x8a11,data.byteLength,mem,0x88e8);
+          await gl('BindBufferBase',0x8a11,binding,buf);
+        };
+        const lights = new ArrayBuffer(96), scene = new ArrayBuffer(160);
+        new Float32Array(lights).set([0,0,1,.5, 1,.5,.25,0, 0,0,0,0],12);
+        const sf=new Float32Array(scene), si=new Uint32Array(scene);
+        sf.set([1,1,1,1],16); si[20]=1; sf[24]=1; si[36]=1; sf[37]=1;
+        await set('Lights',7,lights);
+        await set('Scene',2,scene);
+        passed = await checkPixel(test,[128,64,32,255]);
+    } else if (test.endsWith('-attrib')) {
         const data = new Float32Array(16);
         for (let i = 0; i < 4; ++i) data.set([0,1,0,1], i*4);
         await gl('BindBuffer', 0x8892, await gen('GenBuffers'));
