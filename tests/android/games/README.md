@@ -36,7 +36,7 @@ is not a compatibility failure of the game.
   `--native-memory-mib` selects one of the device profile budgets. A
   disk-backed diagnostic overlay retains the previous no-quota behavior
   unless this option is supplied. Browser legacy hardware
-  uses the default Android spec (540×320, dpi 120, requested **30** fps,
+  uses the default Android spec (960×540, dpi 120, requested **30** fps,
   one vCPU, 1536 MiB, JIT exact + 8 MiB block cache). These are not
   apples-to-apples configurations. The diagnostic profile adds overhead.
   Actual guest screen size, density, memory and renderer props are logged
@@ -353,7 +353,8 @@ game, intended scene, step, geometry and (Q03 game actions) observed focus state
 (`app` or `home`). Native retains `scene-NN-raw.png` from the actual
 process window and separately makes `scene-NN.png` at 540×320: the only
 accepted full-window sizes are 540×352 or 1080×704 (32pt title bar), or the
-exact content-only size/2× Retina size. Browser captures the real canvas.
+exact content-only size/2× Retina size. Browser captures the real 960×540 canvas,
+checks the actual framebuffer geometry and maps touches to its guest coordinates.
 No unknown aspect ratio is guessed.
 
 Open and inspect the actual request PNG. If the intended control is visible,
