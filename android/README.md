@@ -213,7 +213,7 @@ with OCI whiteouts:
 ```bash
 bash "$podish/android/export-stage2-rootfs.sh" \
     "$build_root/stage2/soong/target/product/redroid_arm64_only" \
-    "$build_root/stage2-artifacts" --round2
+    "$build_root/stage2-artifacts" --round2-nfc
 cd "$build_root/stage2-artifacts"
 sha256sum -c sha256.txt
 ```
@@ -225,11 +225,15 @@ before standard APK import, dexpreopt, alignment and signing. The build
 wrapper verifies the installed APK with AOSP apksigner and zipalign. The
 ReDroid prebuilt product lists omit the five physical GPU Vulkan HALs
 only for `redroid_arm64_only`; software Vulkan and virtio selections
-remain unchanged. The Browser tar still uses the existing
+remain unchanged. After an independent source-build and runtime comparison,
+the product also omits NfcNci and its exclusive installed JNI/HAL
+dependencies. SecureElement, TeleService, Telecom, KeyChain, Bluetooth
+APEX and the VNDK NFC ABI library remain installed. The Browser tar still uses the existing
 `trim-browser-rootfs.py` profile, including whole WebView removal.
-The `--round2` export option also verifies the retained AArch64 WebView JNI
-and absent physical Vulkan drivers. Omit the flag only when exporting
-a historical Stage 2 baseline. Compare the two profiles independently:
+The `--round2-nfc` export option verifies the retained AArch64 WebView
+JNI, absent physical Vulkan drivers, absent NfcNci and exclusive system
+libraries, and retained optional services. Use `--round2` for the
+core-only A/B candidate or omit the flag for a historical Stage 2 baseline. Compare the two profiles independently:
 
 ```bash
 python3 "$podish/android/compare-stage2-rootfs.py" \

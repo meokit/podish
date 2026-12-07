@@ -8,8 +8,13 @@ Candidate source build and export: `172cfe03`. Offline verification
 and size-comparison helpers introduced in `b190684b`. Runtime sources are unchanged from `b44e29e6`.
 
 This is a source-level trim, not a post-signing APK edit or an OCI
-whiteout overlay. The core candidate full source build and immutable export passed;
-serial runtime regression and optional isolation evaluation follow.
+whiteout overlay. The core candidate and independently isolated NFC-only variant have
+completed source builds, immutable exports and all four required
+lifecycle/admission regressions. The final selected image is the NFC
+variant, built from detached experiment commit `98ae9321` (now merged).
+One strict acceptance caveat remains: real WebView HTML/JS rendering
+is blocked by a pre-existing isolated-process identity failure in
+the untrimmed baseline as well as both trimmed variants.
 
 ## Source audit
 
@@ -59,7 +64,7 @@ Source inspection of the pinned checkout:
 
 | Component | Stage 2 installation and coupling | Decision |
 | --- | --- | --- |
-| NfcNci | `handheld_system.mk`; persistent when NFC feature exists, boot-completed receiver disables app if NFC is not advertised; SystemUI NfcTile references NfcAdapter | Retain pending isolated removal/boot comparison |
+| NfcNci | `handheld_system.mk`; persistent when NFC feature exists, boot-completed receiver disables app if NFC is not advertised; SystemUI NfcTile references NfcAdapter | Accepted after isolated removal and full runtime comparison |
 | SecureElement | both `base_system.mk` and `handheld_system.mk`; `com.android.se` persistent and direct-boot-aware, exposes `android.se.omapi.ISecureElementService` | Retain; service and API loss is not established compatible |
 | Telecom / TeleService | `handheld_system.mk`; Telecom also in `PRODUCT_SYSTEM_SERVER_APPS`. `SystemServer` starts TelecomLoaderService for microphone **or** telecom **or** telephony feature. The installed handheld hardware XML advertises microphone and telecom; loader binds specifically to `com.android.server.telecom.components.TelecomService` at activity-manager-ready. TeleService is persistent/direct-boot-aware. | Retain; removing either APK is not shown compatible |
 | Bluetooth APEX | installed bootclasspath contains `/apex/com.android.btservices/javalib/framework-bluetooth.jar`; its systemserverclasspath contains `service-bluetooth.jar` | Retain unchanged |
@@ -263,6 +268,125 @@ NFC JNI/HAL libraries/configuration were removed; no path was added,
 and only NOTICE.xml.gz resized by 114 bytes. The WebView APK hash
 is byte-identical to the core candidate. SecureElement, TeleService
 and Telecom remain installed. Both tar profiles shrink by
-15,800,320 bytes (15.068 MiB) additional savings. The independent
-runtime acceptance remains pending; no optional patch is merged
-until these tests are complete.
+15,800,320 bytes (15.068 MiB) additional savings. Independent runtime acceptance completed before the patch was merged;
+see the final selection below.
+
+## Final selection and NFC-only A/B runtime evidence
+
+The NFC candidate repeated the four original runners serially:
+
+| Gate | Core Round 2 (NFC present) | Final Round 2 (NFC omitted) |
+| --- | --- | --- |
+| Native ANGLE | exit 0, producer PASS, 3/3 QA | exit 0, producer PASS, 3/3 QA |
+| Native Zink | exit 0, producer PASS, 3/3 QA | exit 0, producer PASS, 3/3 QA |
+| Browser P03 | exit 0, 3/3 QA | exit 0, 3/3 QA |
+| Browser P01 SPD | exit 0, KeyChain/Focus/Entry | exit 0, KeyChain/Focus/Entry |
+| Native StorageProbe (separate boots, both backends) | PASS | PASS |
+| Native WebView provider and arm64 library | PASS | PASS |
+| Native WebView actual HTML/JS render (both backends) | pre-existing blocked | same pre-existing blocked |
+
+Both final Native lifecycle runs have 60+1+60 consecutive frames,
+3/3 pixel and barcode QA, SystemUI continuity PASS and zero LMKD
+reconnect/start, SLOW OOM ADJ, ART checksum mismatch, vold bind EBUSY,
+traced_probes/rild and identified optional-component fatal matches
+across all four native logs. The final Browser P03 runner reports
+`PRODUCER_LIFECYCLE_AND_HOST_CHECKPOINTS_PASS`. Final SPD entry is
+the reviewed title/Enter the Dungeon screenshot, seven focused and
+eight top-resumed game activity observations, KeyChainService start
+and positive eager Zygote AndroidKeyStoreProvider installation,
+zero related/shared-platform fatal events. Admission only, not a
+claim of gameplay. All four original runners exit 0.
+
+The final independent health probes again showed StorageProbe PASS
+on **both** ANGLE and Zink, valid WebView provider and successful
+arm64 native library loading, and the same pre-existing sandbox
+`setresgid(99000)` EPERM and broken-pipe activity command (exit 1)
+as the untrimmed baseline. The Telecom and secure_element Binder
+services are found and their APKs plus TeleService remain installed.
+No NFC package is installed. No new fatal related to removing NFC
+was identified.
+
+All 38 compared artifacts (classpath protobufs, services.jar/preopt,
+and critical optional and SystemUI APKs) are byte-identical between the core
+and NFC-only candidate. The VNDK APEX copy of
+`android.hardware.nfc-V1-ndk.so` remains; only the exclusive system
+copy is pruned by the build system. Bluetooth APEX is unchanged.
+
+The three original native NFC log messages (duplicate shared id
+and two JDWP trust errors) disappear on both backends; no new NFC
+W/E/F log appears. The repeated SystemUI non-protected-broadcast,
+MediaProvider xattr and Bluetooth dead-object messages were present
+in baseline/core logs; the final Zink run also reproduced the
+transient immersive confirmation BufferQueue error documented in
+the earlier accepted Stage 2 Native logs (4 matches there and in
+this run), not a new component failure. No runner QA failed.
+Raw log counts vary with timing and runtime profiling:
+
+| Log | Core W/E/F (or Browser WARN/ERROR/FATAL) | NFC-only final |
+| --- | ---: | ---: |
+| angle | 6,785 | 6,599 |
+| zink | 6,762 | 6,591 |
+| lifecycle | 42,620 | 43,215 |
+| shattered | 30,828 | 31,876 |
+
+Consequently NfcNci is included in the final patch series, while
+SecureElement, Telecom, TeleService and Bluetooth APEX are retained.
+No further optional trimming is claimed safe.
+
+### Final size versus Stage 2
+
+| Profile | Stage 2 bytes (MiB) | Core Round 2 bytes (MiB) | Final Round 2 bytes (MiB) | Total saved bytes (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 1,340,098,560 (1,278.018) | 1,235,322,880 (1,178.096) | 1,219,522,560 (1,163.027) | 120,576,000 (114.990) |
+| Browser | 1,108,398,080 (1,057.051) | 1,067,253,760 (1,017.812) | 1,051,453,440 (1,002.744) | 56,944,640 (54.307) |
+
+Final totals: 114.990 MiB Native (9.00%) and 54.307 MiB Browser
+(5.14%). Native payload savings 120,532,773 bytes plus 43,227
+tar overhead; Browser payload savings 56,909,133 bytes plus
+35,507 overhead. Final verifier reports 4,109 Native and 4,016
+Browser entries, zero whiteouts and two capability-bearing entries
+in each. Final full directory/path comparison is in
+`nfc-final-native-vs-stage2.json` and
+`nfc-final-browser-vs-stage2.json`; the independent core-to-NFC
+comparisons are in `nfc-received/*-size-comparison.json`.
+
+Final artifact hashes:
+
+- Native tar: `694d26a93aaccb8fa9713a92f180d9bdc5f9524797f7b18f55889106697af3be`
+- Browser tar: `f62004a8a702f6abc2f131be1c729ecc80c9bc335af7f6df269f1eddd039d464`
+- system.img: `d7c6017fd1d917e09c95c5be6528d6562a8dbe61f50e66fffde81a1143c0b2ed`
+- vendor.img: `7c5115f6401280f3023523824b9f627bc622f1938bee5c2d1d6da86612c76670`
+
+### Evidence and reproduction
+
+External evidence root (local, not in Git):
+`/private/tmp/podish-aosp-round2.HZ8ymr/`.
+
+- `received/`: core artifacts, source provenance, build/patch logs,
+  resolved manifests, exact size comparisons and SHA-256 manifests.
+- `nfc-received/`: final artifacts, independent build/patch logs,
+  source provenance, resolved project manifests and SHA-256 manifests.
+  Local verification: `nfc-local-sha-verification.log`.
+- `nfc-rootfs-verification.json`: final stricter `--round2-nfc`
+  verifier report; original artifact verification from export remains
+  immutable. `nfc-classpath-retention.json`: 38 matching selected hashes.
+- `baseline-*/`, `angle/`, `zink/`, `lifecycle/`, `shattered/`,
+  `candidate-health-*/`: independent Stage 2 and core runtime trials.
+  `runtime-audit.json` contains their full normalized warning deltas.
+- `nfc-trials/`: final four serial runner outputs, original summaries,
+  screenshots and reviewed entry request, separate health probes,
+  `runtime-audit.json` with core-to-final warning comparison.
+- `health-apk/`: reproducible synthetic StorageProbe and WebViewProbe
+  Java sources, Android manifest, signed APK.
+  `run-health.py`, `guest-health.sh` are the independent test harness;
+  none of the repository's GLES or runtime code was changed.
+
+Rebuild the merged series with the documented full Stage 2 wrapper;
+the final export verifier is now `--round2-nfc`. The incremental
+NFC build and full core build are separately traceable to their exact
+archived commits. User-level compatibility is supported by the
+unchanged runner evidence, not by source inspection alone. The
+strict absolute HTML-render criterion remains open because the
+pre-existing isolated-process identity failure is outside the
+authorized source-trim scope. No APK signature bypass or WebView
+sandbox modification was used.
