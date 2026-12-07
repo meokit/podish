@@ -82,12 +82,18 @@ index 216faed..8acabd3 100644
  #include "kk_instance.h"
  #include "kk_physical_device.h"
  #include "kk_shader.h"
-@@ -427,6 +428,14 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+@@ -427,6 +428,20 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
  kk_GetDeviceProcAddr(VkDevice _device, const char *pName)
  {
     VK_FROM_HANDLE(kk_device, device, _device);
 +   /* Private entry points shared by the Podish host renderer and compositor. */
 +   if (device && pName) {
++#ifdef VK_USE_PLATFORM_METAL_EXT
++      extern VKAPI_ATTR void *VKAPI_CALL wsi_podish_get_metal_drawable(VkSwapchainKHR, VkImage);
++      if (strcmp(pName, "vkPodishGetMetalDrawable") == 0)
++         return (PFN_vkVoidFunction)wsi_podish_get_metal_drawable;
++#endif
++
 +      if (strcmp(pName, "vkPodishGetMetalTexture") == 0)
 +         return (PFN_vkVoidFunction)kk_podish_get_metal_texture;
 +      if (strcmp(pName, "vkPodishImportMetalTexture") == 0)

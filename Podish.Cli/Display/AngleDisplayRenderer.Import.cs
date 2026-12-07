@@ -61,6 +61,7 @@ internal sealed unsafe partial class AngleDisplayRenderer
 
     internal void TakeCompletedUploads(List<ulong> consumed)
     {
+        _physicalFeedback?.Poll();
         if (_uploads.Count == 0)
             return;
         var wait = (delegate* unmanaged[Cdecl]<nint, nint, int, ulong, int>)_angle.Egl("eglClientWaitSync");
@@ -80,7 +81,7 @@ internal sealed unsafe partial class AngleDisplayRenderer
         }
     }
 
-    internal bool HasPendingUploads => _uploads.Count != 0;
+    internal bool HasPendingUploads => _uploads.Count != 0 || _physicalFeedback?.HasPending == true;
 
     private void DestroyFence(nint fence)
     {

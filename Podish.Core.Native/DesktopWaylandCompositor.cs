@@ -19,6 +19,7 @@ internal enum DesktopIngressKind
 {
     Input,
     BufferConsumed,
+    PhysicalPresentation,
     WindowClosed,
     VSyncTick,
     ResizeOutput,
@@ -97,6 +98,12 @@ internal readonly record struct DesktopDisplayCommand(
             return this with { GpuFrame = retained };
         }
         return this;
+    }
+
+    public void DiscardPhysicalPresentation()
+    {
+        Frame.PhysicalPresent?.Resolve(SceneSurfaceId, Frame.LeaseToken);
+        GpuFrame.PhysicalPresent?.Resolve(SceneSurfaceId, GpuFrame.LeaseToken);
     }
 
     public void ReleaseBuffer()
@@ -204,6 +211,7 @@ internal sealed unsafe class DesktopHostCallbacks
 }
 
 internal sealed class DesktopScenePresenter :
+    IWaylandPhysicalFramePresenter,
     IWaylandFramePresenter,
     IWaylandGpuFramePresenter,
     IWaylandFrameScheduler,
@@ -1088,6 +1096,7 @@ internal sealed class DesktopWaylandDaemon : IVirtualDaemon
             ReservedBottomInset = Math.Max(0, reservedBottomInset),
             OnToplevelsChanged = onToplevelsChanged
         };
+        _server.PhysicalPresentationReady = () => _bridge.Post(new DesktopIngressEvent(DesktopIngressKind.PhysicalPresentation));
         _server.ClientOutputResolver = client => _displayPolicy.ResolveClientOutput(client, _server);
     }
 
@@ -1251,6 +1260,9 @@ internal sealed class DesktopWaylandDaemon : IVirtualDaemon
             case DesktopIngressKind.BufferConsumed:
                 await _server.HandleBufferConsumedAsync(ev.LeaseToken);
                 return true;
+            case DesktopIngressKind.PhysicalPresentation:
+                await _server.HandlePhysicalPresentationAsync();
+                return true;
             case DesktopIngressKind.VSyncTick:
                 await _server.HandlePresentationTickAsync(
                     ev.Timestamp != 0 ? ev.Timestamp : unchecked((uint)Environment.TickCount64),
@@ -1355,6 +1367,11 @@ internal sealed class DesktopCompositorHost : IDisposable
     private readonly object _commandLock = new();
     private readonly object _uiLock = new();
     private readonly Dictionary<ulong, SurfaceRenderState> _surfaces = [];
+    private readonly PhysicalPresentTracker _physicalPresent = new();
+    private readonly List<ulong> _drawnSurfaces = [];
+#if !PODISH_APPLE_VULKAN
+    private PhysicalPresentBatch? _scanoutPresentation;
+#endif
     private readonly List<ulong> _zOrder = [];
     private readonly Dictionary<(WaylandSceneHitKind, WaylandColor, WaylandButtonBitmap?), IDisplayTexture> _buttonIcons = [];
     private readonly Dictionary<(string Text, int Width, int Height, int Align), IDisplayTexture> _uiTextCache = [];
@@ -2103,7 +2120,10 @@ internal sealed class DesktopCompositorHost : IDisposable
         bool joined = thread == null || thread.Join(TimeSpan.FromSeconds(5));
 
         while (_commands.TryDequeue(out var cmd))
+        {
+            cmd.DiscardPhysicalPresentation();
             cmd.ReleaseBuffer();
+        }
 
         Presenter.Dispose();
         if (joined)
@@ -2134,7 +2154,11 @@ internal sealed class DesktopCompositorHost : IDisposable
     {
         lock (_commandLock)
         {
-            if (_disposed || _stopRequested) return;
+            if (_disposed || _stopRequested)
+            {
+                command.DiscardPhysicalPresentation();
+                return;
+            }
             _commands.Enqueue(command.RetainBuffer());
             _wake.Set();
         }
@@ -2256,8 +2280,15 @@ internal sealed class DesktopCompositorHost : IDisposable
             {
                 lock (_commandLock)
                     _stopRequested = true;
+                _physicalPresent.DiscardAll();
+#if !PODISH_APPLE_VULKAN
+                _scanoutPresentation?.Discard();
+#endif
                 while (_commands.TryDequeue(out var command))
+                {
+                    command.DiscardPhysicalPresentation();
                     command.ReleaseBuffer();
+                }
 
                 _logger.LogError(ex, "Apple compositor loop failed");
                 _callbacks.NotifyStatus(-1, ex.Message);
@@ -2285,13 +2316,17 @@ internal sealed class DesktopCompositorHost : IDisposable
                 if (visible)
                 {
                     DrawScene();
-                    renderer.EndScene();
+                    renderer.EndScene(_physicalPresent.Capture(_drawnSurfaces));
                 }
+                else
+                    _physicalPresent.DiscardAll();
                 IngressBridge.Post(new DesktopIngressEvent(DesktopIngressKind.VSyncTick,
                     Timestamp: unchecked((uint)Environment.TickCount64), FrameSequence: _sceneFrameSequence));
                 needsFrame = false;
             }
 
+            if (needsFrame)
+                _physicalPresent.DiscardAll();
             wasVisible = visible;
             _wake.WaitOne(renderer.HasPendingUploads ? 1 : animating ? 8 : 12);
         }
@@ -2304,6 +2339,7 @@ internal sealed class DesktopCompositorHost : IDisposable
         try
         {
             bool scanoutDirty = true;
+            bool wasVisible = false;
             while (!_stopRequested)
             {
                 bool dirty;
@@ -2322,7 +2358,12 @@ internal sealed class DesktopCompositorHost : IDisposable
                 {
                     bool presented;
                     using (renderer.EnterDisplayLock())
-                        presented = buffer.Present();
+                    {
+                        renderer.ArmPhysicalPresentation(_scanoutPresentation);
+                        _scanoutPresentation = null;
+                        try { presented = buffer.Present(); }
+                        finally { renderer.DiscardUnsubmittedPhysicalPresentation(); }
+                    }
                     if (presented)
                     {
                         IngressBridge.Post(new DesktopIngressEvent(DesktopIngressKind.VSyncTick,
@@ -2330,7 +2371,9 @@ internal sealed class DesktopCompositorHost : IDisposable
                     }
                 }
 
-                scanoutDirty |= dirty || animDirty;
+                bool visible = Volatile.Read(ref _visible) != 0;
+                scanoutDirty |= dirty || animDirty || (visible && !wasVisible);
+                wasVisible = visible;
                 if (scanoutDirty)
                 {
                     bool queued;
@@ -2341,6 +2384,8 @@ internal sealed class DesktopCompositorHost : IDisposable
                             renderer.BeginScene(target);
                             DrawScene();
                             renderer.EndScene();
+                            _scanoutPresentation?.Discard();
+                            _scanoutPresentation = _physicalPresent.Capture(_drawnSurfaces);
                         });
                     }
                     if (queued)
@@ -2368,6 +2413,10 @@ internal sealed class DesktopCompositorHost : IDisposable
 
     private void CleanupRendererResources()
     {
+        _physicalPresent.DiscardAll();
+#if !PODISH_APPLE_VULKAN
+        _scanoutPresentation?.Discard();
+#endif
         foreach (var s in _surfaces.Values)
         {
             s.Texture?.Dispose();
@@ -2404,13 +2453,21 @@ internal sealed class DesktopCompositorHost : IDisposable
                     case DesktopDisplayCommandKind.PresentSurface:
                         dirty = true;
                         UpsertShmSurface(cmd.SceneSurfaceId, cmd.Frame, cmd.Bounds);
+                        _physicalPresent.Commit(cmd.SceneSurfaceId, cmd.Frame.LeaseToken, cmd.Frame.PhysicalPresent);
                         consumed.Add(cmd.Frame.LeaseToken);
                         break;
                     case DesktopDisplayCommandKind.PresentGpuSurface:
                         if (UpsertGpuSurface(cmd.SceneSurfaceId, cmd.GpuFrame, cmd.Bounds))
+                        {
+                            _physicalPresent.Commit(cmd.SceneSurfaceId, cmd.GpuFrame.LeaseToken, cmd.GpuFrame.PhysicalPresent);
                             dirty = true;
+                        }
                         else
+                        {
+                            _physicalPresent.Discard(cmd.SceneSurfaceId);
+                            cmd.GpuFrame.PhysicalPresent?.Resolve(cmd.SceneSurfaceId, cmd.GpuFrame.LeaseToken);
                             consumed.Add(cmd.GpuFrame.LeaseToken);
+                        }
                         break;
                     case DesktopDisplayCommandKind.UpdateSurfaceBounds:
                         dirty = true;
@@ -2432,6 +2489,8 @@ internal sealed class DesktopCompositorHost : IDisposable
                         _pressedDecoration = cmd.PressedDecoration;
                         break;
                     case DesktopDisplayCommandKind.SetSurfaceVisibility:
+                        if (cmd.Hidden)
+                            _physicalPresent.Discard(cmd.SceneSurfaceId);
                         dirty = true;
                         EnsureSurfaceState(cmd.SceneSurfaceId).Hidden = cmd.Hidden;
                         break;
@@ -2444,6 +2503,7 @@ internal sealed class DesktopCompositorHost : IDisposable
                         RaiseSurface(cmd.SceneSurfaceId);
                         break;
                     case DesktopDisplayCommandKind.RemoveSurface:
+                        _physicalPresent.Discard(cmd.SceneSurfaceId);
                         dirty = true;
                         if (cmd.SceneSurfaceId == _textInputSurfaceId)
                         {
@@ -2494,6 +2554,12 @@ internal sealed class DesktopCompositorHost : IDisposable
 
             return dirty;
         }
+        catch
+        {
+            foreach (var cmd in batch)
+                cmd.DiscardPhysicalPresentation();
+            throw;
+        }
         finally
         {
             foreach (var cmd in batch)
@@ -2503,6 +2569,7 @@ internal sealed class DesktopCompositorHost : IDisposable
 
     private void DrawScene()
     {
+        _drawnSurfaces.Clear();
         float recentsProgress;
         float recentsScrollX;
         ulong recentsSourceId;
@@ -2550,6 +2617,10 @@ internal sealed class DesktopCompositorHost : IDisposable
             DrawDecoration(id, surface);
             renderer.Blit(surface.Texture, new DisplayRect(surface.Bounds.X, surface.Bounds.Y,
                 surface.Bounds.Width, surface.Bounds.Height), surface.Mapping);
+            if (surface.Bounds.Width > 0 && surface.Bounds.Height > 0 &&
+                surface.Bounds.X < LogicalWidth && surface.Bounds.Y < LogicalHeight &&
+                surface.Bounds.X + surface.Bounds.Width > 0 && surface.Bounds.Y + surface.Bounds.Height > 0)
+                _drawnSurfaces.Add(id);
         }
 
         // 2. Android-style Recents / Multitasking overview

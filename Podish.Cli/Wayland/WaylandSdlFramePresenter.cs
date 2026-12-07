@@ -5,7 +5,7 @@ using Podish.Wayland;
 
 namespace Podish.Cli.Wayland;
 
-internal sealed class WaylandSdlFramePresenter : IWaylandFramePresenter, IWaylandGpuFramePresenter, IWaylandFrameScheduler, IWaylandCursorPresenter, IWaylandTextInputPresenter, IWaylandSceneView, IWaylandSceneDebugView, IWaylandDesktopSceneController, IWaylandDecorationInputPresenter, IDisposable
+internal sealed class WaylandSdlFramePresenter : IWaylandPhysicalFramePresenter, IWaylandFramePresenter, IWaylandGpuFramePresenter, IWaylandFrameScheduler, IWaylandCursorPresenter, IWaylandTextInputPresenter, IWaylandSceneView, IWaylandSceneDebugView, IWaylandDesktopSceneController, IWaylandDecorationInputPresenter, IDisposable
 {
     private readonly Microsoft.Extensions.Logging.ILogger _logger;
     private int _desktopWidth;

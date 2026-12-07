@@ -18,6 +18,9 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
     private readonly ILogger _logger;
     private readonly ILoggerFactory _loggerFactory;
     private readonly Dictionary<ulong, SurfaceTextureState> _surfaces = [];
+    private readonly PhysicalPresentTracker _physicalPresent = new();
+    private readonly List<ulong> _drawnSurfaces = [];
+    private PhysicalPresentBatch? _scanoutPresentation;
     private readonly WaylandUiTheme _theme;
     private readonly bool _enableGles;
     private readonly string? _compositorLibraryPath;
@@ -47,6 +50,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
     }
 
     public bool IsClosed => _output?.IsClosed ?? false;
+    internal bool CanPresent => _output?.KmsWindow.CanPresent?.Invoke() != false;
     internal bool UsesVulkan => _compositorLibraryPath != null;
     internal KmsEglOutput? GuestTextures => (_renderer as AngleDisplayRenderer)?.GuestTextures;
     internal bool HasPendingGpuUploads => _renderer switch
@@ -66,6 +70,8 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
 
     public void Dispose()
     {
+        _physicalPresent.DiscardAll();
+        _scanoutPresentation?.Discard();
         foreach (var surface in _surfaces.Values)
         {
             surface.Texture?.Dispose();
@@ -182,13 +188,21 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
                 case WaylandDisplayCommandKind.PresentSurface:
                     dirty = true;
                     UpsertSurface(command.SceneSurfaceId, command.Frame, command.Bounds);
+                    _physicalPresent.Commit(command.SceneSurfaceId, command.Frame.LeaseToken, command.Frame.PhysicalPresent);
                     consumedLeases.Add(command.Frame.LeaseToken);
                     break;
                 case WaylandDisplayCommandKind.PresentGpuSurface:
                     if (UpsertGpuSurface(command.SceneSurfaceId, command.GpuFrame, command.Bounds))
+                    {
+                        _physicalPresent.Commit(command.SceneSurfaceId, command.GpuFrame.LeaseToken, command.GpuFrame.PhysicalPresent);
                         dirty = true;
+                    }
                     else
+                    {
+                        _physicalPresent.Discard(command.SceneSurfaceId);
+                        command.GpuFrame.PhysicalPresent?.Resolve(command.SceneSurfaceId, command.GpuFrame.LeaseToken);
                         consumedLeases.Add(command.GpuFrame.LeaseToken);
+                    }
                     break;
                 case WaylandDisplayCommandKind.UpdateSurfaceBounds:
                     dirty = true;
@@ -209,6 +223,8 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
                     _pressedDecoration = command.PressedDecoration;
                     break;
                 case WaylandDisplayCommandKind.SetSurfaceVisibility:
+                    if (command.Hidden)
+                        _physicalPresent.Discard(command.SceneSurfaceId);
                     dirty = true;
                     SetSurfaceVisibility(command.SceneSurfaceId, command.Hidden);
                     break;
@@ -221,6 +237,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
                     RaiseSurface(command.SceneSurfaceId);
                     break;
                 case WaylandDisplayCommandKind.RemoveSurface:
+                    _physicalPresent.Discard(command.SceneSurfaceId);
                     dirty = true;
                     RemoveSurface(command.SceneSurfaceId);
                     break;
@@ -295,10 +312,18 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         var renderer = (DesktopVulkanRenderer)_renderer!;
         timestamp = 0;
         frameSequence = _sceneFrameSequence;
-        if (!renderer.BeginScene())
+        if (_output!.KmsWindow.CanPresent?.Invoke() == false)
+        {
+            _physicalPresent.DiscardAll();
             return false;
+        }
+        if (!renderer.BeginScene())
+        {
+            _physicalPresent.DiscardAll();
+            return false;
+        }
         DrawScene();
-        renderer.EndScene();
+        renderer.EndScene(_physicalPresent.Capture(_drawnSurfaces));
         timestamp = unchecked((uint)Environment.TickCount64);
         return true;
     }
@@ -317,6 +342,8 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         renderer.BeginScene(buffer);
         DrawScene();
         renderer.EndScene();
+        _scanoutPresentation?.Discard();
+        _scanoutPresentation = _physicalPresent.Capture(_drawnSurfaces);
     }
 
     public bool TryPresentScanout(out uint timestamp, out ulong frameSequence)
@@ -325,13 +352,19 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         if (!Scanout!.TryTakeGpuFrame(out var buffer, out timestamp))
             return false;
 
-        bool presented = buffer!.Present();
+        var renderer = (AngleDisplayRenderer)_renderer!;
+        renderer.ArmPhysicalPresentation(_scanoutPresentation);
+        _scanoutPresentation = null;
+        bool presented;
+        try { presented = buffer!.Present(); }
+        finally { renderer.DiscardUnsubmittedPhysicalPresentation(); }
         _logger.LogDebugDeferred("Presented virtual KMS GPU page flip at {Timestamp} ms", $"{timestamp}");
         return presented;
     }
 
     private void DrawScene()
     {
+        _drawnSurfaces.Clear();
         int presented = 0;
 
         foreach (var sceneSurfaceId in _zOrder)
@@ -353,6 +386,10 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
 
             DrawDecoration(sceneSurfaceId, surface);
             _renderer!.Blit(surface.Texture, ToDisplayRect(surface.Bounds), surface.Mapping);
+            if (surface.Bounds.Width > 0 && surface.Bounds.Height > 0 &&
+                surface.Bounds.X < _desktopOptions.Width && surface.Bounds.Y < _desktopOptions.Height &&
+                surface.Bounds.X + surface.Bounds.Width > 0 && surface.Bounds.Y + surface.Bounds.Height > 0)
+                _drawnSurfaces.Add(sceneSurfaceId);
             presented++;
         }
 

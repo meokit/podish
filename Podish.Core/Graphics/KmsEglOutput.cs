@@ -142,7 +142,7 @@ internal sealed unsafe partial class KmsEglOutput : IDisposable
 
     internal bool Present(nint buffer, nint producerFence)
     {
-        if (_window.CanPresent?.Invoke() == false) return true;
+        if (_window.CanPresent?.Invoke() == false) return false;
         var previousContext = _getContext();
         var draw = _getSurface(0x3059); // EGL_DRAW
         var read = _getSurface(0x305A); // EGL_READ
