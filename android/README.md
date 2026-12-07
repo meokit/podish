@@ -177,6 +177,111 @@ The Linux export archives both ext4 images with numeric guest ownership and plac
 )
 ```
 
+## Full Stage 2 source image and physical Browser export
+
+Use a fresh output directory and a clean pinned external checkout for the
+formal product. Unlike the Stage 1 framework-only diagnostic, the complete
+build must keep dexpreopt enabled. The wrapper checks the pinned patch
+series, applies it, reverse-checks the five critical policies, checks
+`WITH_DEXPREOPT=true`, and builds both partitions together:
+
+```bash
+bash "$podish/android/build-stage2-images.sh" \
+    "$build_root/source" "$build_root/redroid-patches" \
+    "$build_root/stage2" "$(git -C "$podish" rev-parse HEAD)" 24
+```
+
+Record the resolved pinned `repo manifest -r`, each project revision, builder
+image digest, exact Podish commit, patch hash list, and logs alongside the
+output. Build from an archived, committed patch series rather than a moving
+working tree. Do not deploy a Stage 1 JAR or ODEX overlay on this image.
+
+The Podish-only `external/perfetto/0001` patch retains `traced` and its
+userspace tracing service. AOSP `base_system.mk` installs `traced_probes`
+and defaults `persist.traced.enable=1`; the two explicit starts in
+`perfetto.rc` caused an unsupported kernel tracing service to repeatedly
+abort. The patch removes those auto-starts, not the daemon binary or the
+other tracing services. Its existing `disabled` flag remains in place.
+
+Export the exact built images from a Linux environment that can mount ext4
+read-only (for example a privileged export-only container). The exporter
+preserves numeric ownership, file modes, symlinks, extended attributes and
+SELinux/capability metadata in the source tar; keeps the raw ext4 images;
+and physically trims the Browser tar before indexing, not by hiding files
+with OCI whiteouts:
+
+```bash
+bash "$podish/android/export-stage2-rootfs.sh" \
+    "$build_root/stage2/soong/target/product/redroid_arm64_only" \
+    "$build_root/stage2-artifacts"
+cd "$build_root/stage2-artifacts"
+sha256sum -c sha256.txt
+```
+
+The Native tar keeps WebView, SystemUI, QuickstepLauncher, fonts, core APEX
+and all source-built preoptimization artifacts. The Browser tar uses only
+the existing `trim-browser-rootfs.py` profile, including its whole WebView
+removal; it does not remove more libraries from either product. The static
+verifier requires eager Zygote, no traced-probes automatic start, no radio
+or Bluetooth simulator binary/stanza, retained guest input devices, and
+byte-identical critical system files in both tar exports. It reports the
+actual removed payload (which can differ from the old fixture's whiteout
+payload) and retained file capability counts. The tarfs runtime index
+represents regular files, directories and links, not Linux xattrs; the
+original partition and tar artifacts retain those metadata for audit.
+
+On the test host after checking the transferred SHA-256 manifest, index
+this new physical Browser tar as a one-layer ARM64 store, with no stock
+base or whiteout overlays:
+
+```bash
+python3 "$podish/android/prepare-stage2-browser-image.py" \
+    /path/to/stage2-artifacts/browser-rootfs.tar /new/browser-rootfs-image
+```
+
+The index tool checks every retained file offset, size, numeric owner,
+mode and symlink target against the tar. The source-built primary Zygote
+already uses eager preload; the legacy `prepare-browser-zygote-image.py`
+migration must **not** be applied to an already-eager Stage 2 tar. Graphics
+adapter and diagnostic-only launch layers, if needed, must be identified
+separately and not replace source-built framework, init, or vendor policy.
+
+For the existing Native lifecycle runner, prepare a new fixture with the
+full `native-rootfs.tar` and known matching guest graphics adapters:
+
+```bash
+python3 "$podish/android/prepare-stage2-native-fixture.py" \
+    /path/to/stage2-artifacts/native-rootfs.tar /new/native-fixture \
+    /path/to/graphics-fixture/services "$dotnet" "$cli"
+```
+
+The fixture adapter imports the entire source tar under the original
+runner's reference, supplies the actual source-built init and boringssl rc
+as required by the runner, and adds its diagnostic probe/logcat stanzas to
+a *copy* of the source init rc. It mounts only the independent HWC and
+Host GL adapters from the graphics fixture; it does not copy stock init,
+framework preopt files, libandroid_runtime, netd, vold, gralloc, or
+`gpu_config.sh` overrides. Run the unchanged Native runner on independent
+fresh clones, without `--framework-overlay`, serially for ANGLE and Zink.
+
+### Stage 2 build evidence (2026-12-07)
+
+The full pinned build completed successfully and the local artifact manifest
+verified 20/20 files. The artifact root is
+`/private/tmp/podish-aosp-stage2.LgzOBo/received/`, with
+`artifacts/native-rootfs.tar` (`359acc83e6913313e98d332c467f230c59b20a35403ce0d2c74d5cc52797d0fe`)
+and `artifacts/browser-rootfs.tar` (`1ffd418463afe10887b84424d8be76e6a69debd4e2978064d55d5b7844546579`).
+Actual physical trimming removed 220.819 MiB of payload with no whiteouts.
+The Browser hardware and separately labeled lifecycle image directories are
+retained beside `received/`, with the full 19-file Browser checksum manifest.
+The two full-image Native lifecycle gates passed without the Stage 1
+framework overlay, including zero LMKD retry, OOM-adjust and ART checksum
+mismatch messages. The separate actual-vold probe found an EBUSY bind error
+and an unmountable emulated volume; S03 remains open. See the detailed
+[Stage 2 acceptance report](../docs/android13-native-systemui-lifecycle.md#stage-2-complete-source-image-acceptance-2026-12-07)
+for hashes, exact deployment and the positive/negative evidence. No Browser
+lifecycle test was run as part of this work.
+
 ## Attempt a boot
 
 Run from the Podish checkout after building [`Podish.Cli` with AArch64 support](../docs/aarch64-guests.md). The command uses `JitMode=exact`, which requires building the CLI with `-p:AArch64Jit=ON`. ReDroid imports startup properties from init’s command line. `androidboot.podish=1` selects the guest’s single mount namespace and `androidboot.use_memfd=1` selects memfd for Android shared memory. The diagnostic uses a 320 × 540 display at 120 dpi and 8 fps.
@@ -192,7 +297,7 @@ dotnet "$cli" run --rm --android-binder --network private \
     androidboot.redroid_height=540 androidboot.redroid_dpi=120 androidboot.redroid_fps=8
 ```
 
-Boot diagnostics use the [upstream ReDroid OCI image](../tests/android/README.md#use-the-upstream-redroid-oci-image) with temporary overlays for its prebuilt binaries and init configuration. The diagnostic sets `dalvik.vm.usejit=false` and `ro.hw_timeout_multiplier=4` before Zygote starts. The Wayland diagnostic also sets `dalvik.vm.extra-opts=-Xnorelocate` for the stock ART image. This checkout’s patched source image still needs a complete build and boot test. The [Android Binder smoke script](../tests/android/boot-smoke.py) exercises the runtime independently. The [Android guest plan](../docs/android13-guests.md) records the boot milestones and tracks hardware rendering, presentation, and input.
+Boot diagnostics use the [upstream ReDroid OCI image](../tests/android/README.md#use-the-upstream-redroid-oci-image) with temporary overlays for its prebuilt binaries and init configuration. The diagnostic sets `dalvik.vm.usejit=false` and `ro.hw_timeout_multiplier=4` before Zygote starts. The Wayland diagnostic also sets `dalvik.vm.extra-opts=-Xnorelocate` for the stock ART image. The original stock diagnostic did not prove the patched source image; the Stage 2 full-image Native results and the separate unresolved vold external-storage observation are now recorded in the [Stage 2 acceptance report](../docs/android13-native-systemui-lifecycle.md#stage-2-complete-source-image-acceptance-2026-12-07). The [Android Binder smoke script](../tests/android/boot-smoke.py) exercises the runtime independently. The [Android guest plan](../docs/android13-guests.md) records the boot milestones and tracks hardware rendering, presentation, and input.
 
 ### Opt in to direct host Vulkan (experimental)
 
