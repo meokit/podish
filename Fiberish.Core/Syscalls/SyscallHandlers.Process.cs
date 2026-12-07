@@ -575,7 +575,13 @@ public partial class SyscallManager
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(8, 4), info.Code);
 
         // SIGPOLL/SIGIO carry si_band (long, 4 bytes on i386) and si_fd.
-        if (info.HasFdPayload)
+        if (info.Signo == (int)Signal.SIGSYS && info.Code == 1)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(12, 4), info.Addr);
+            BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(16, 4), info.Pid);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(20, 4), info.Uid);
+        }
+        else if (info.HasFdPayload)
         {
             BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(12, 4), (int)info.Band);
             BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(16, 4), info.Fd);

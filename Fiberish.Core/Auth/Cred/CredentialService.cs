@@ -50,6 +50,9 @@ public static class CredentialService
             Umask = process.Umask
         };
         Commit(process, cred);
+        // Trusted initial credential creation seeds the minimal capability
+        // set. A later identity/group update must never recreate discarded bits.
+        NormalizeCapabilityState(process);
         if (androidServices && uid == 0)
         {
             process.UseLinuxCapabilityTransitions = true;
@@ -125,12 +128,6 @@ public static class CredentialService
         process.SupplementaryGroups.Clear();
         process.SupplementaryGroups.AddRange(cred.Groups.Groups);
         process.Umask = cred.Umask;
-        if (!process.KeepCapabilities && !process.UseLinuxCapabilityTransitions)
-        {
-            NormalizeCapabilityState(process);
-            return;
-        }
-
         if (hadRootUid && cred.Ruid != 0 && cred.Euid != 0 && cred.Suid != 0 && !process.KeepCapabilities)
         {
             Array.Clear(process.CapEffective);

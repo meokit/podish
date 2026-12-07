@@ -329,6 +329,9 @@ public partial class SyscallManager
             case X86SyscallNumbers.personality:
                 handled = true;
                 return SysPersonality(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.seccomp:
+                handled = true;
+                return ValueTask.FromResult(Seccomp(engine, ebx, ecx, edx));
             case X86SyscallNumbers.prctl:
                 handled = true;
                 return SysPrctl(engine, ebx, ecx, edx, esi, edi, ebp);

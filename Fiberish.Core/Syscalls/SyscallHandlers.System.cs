@@ -1037,7 +1037,9 @@ public partial class SyscallManager
                 return task.Process.ThpDisabled ? 1 : 0;
 
             case LinuxConstants.PR_GET_SECCOMP:
+                return task.SeccompFilters == null ? 0 : 2;
             case LinuxConstants.PR_SET_SECCOMP:
+                return a2 == 2 ? InstallSeccomp(engine, task, a3, 0) : -(int)Errno.EINVAL;
             case LinuxConstants.PR_GET_SPECULATION_CTRL:
                 return -(int)Errno.EINVAL;
 
