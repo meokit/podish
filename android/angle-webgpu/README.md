@@ -94,7 +94,7 @@ filter remains a warning; no explicit-LOD substitute is introduced.
 
 ## Godot GLES3 WGSL and uniform-buffer regression
 
-Patches 0021–0028 extend the browser ANGLE WebGPU build:
+Patches 0021–0031 extend the browser ANGLE WebGPU build:
 
 - 0021 emits named and anonymous user uniform-block instances from the
   reduced GLSL AST. WGSL group 3 bindings are assigned at program link
@@ -124,6 +124,42 @@ Patches 0021–0028 extend the browser ANGLE WebGPU build:
 - 0028 selects a 2D view for a single layer of a cube or array texture
   when the view dimension was unspecified, and generates mipmaps for
   every face/layer rather than only layer zero.
+- 0029 removes the one-GLES-location-per-WebGPU-slot restriction from
+  0027. The device's vertex-attribute limit, bounded by ANGLE's 16
+  locations, becomes the advertised GLES capability. Each draw constructs
+  a dense layout over active shader inputs: compatible attributes using the
+  same VBO, stride and vertex/instance stepping share one binding with a
+  four-byte-aligned base offset. Relative offsets, formats, step mode and
+  compact slot assignment participate in the render-pipeline cache key;
+  buffer identity and the base offset are rebound from current VAO state.
+  Inactive arrays do not consume slots. Client memory and formats requiring
+  conversion are copied into interleaved staging streams. If independent
+  bindings exceed the device's slot limit, those sources are similarly
+  grouped into vertex and instance streams; non-unit divisors are expanded
+  to per-instance values and streamed vertices retain their original
+  draw/index positions. Disabled active arrays use a constant zero-stride
+  stream backed by GLES current values. Staging copies may require
+  synchronous readback of GPU buffers; direct compatible layouts do not.
+  Oversize/unrepresentable staging is rejected explicitly, rather than
+  submitting an invalid WebGPU pipeline. This is not a claim of complete
+  GLES conformance for unrelated unsupported draw or texture operations.
+- 0030 lowers GLSL boolean-mask `mix` to WGSL `select` and preserves
+  explicit flat vertex-to-fragment varyings (including integer and float
+  inputs) as `@interpolate(flat)`, separate from vertex attributes and
+  fragment outputs. It leaves numeric mix unchanged. WebGPU uses its
+  provoking-vertex convention; GLES last-provoking-vertex emulation for
+  primitives whose flat values differ per vertex is not part of this
+  patch.
+- 0031 restores the logical RGBA sampling values of legacy unsigned-byte
+  luminance and luminance-alpha textures. Compact R8/RG8 storage is sampled
+  as `(L,L,L,1)` / `(L,L,L,A)`, composing any explicit GLES component
+  swizzle with this mapping. Devices without texture-component-swizzle
+  expand A8/L8/LA8 uploads and subimages to RGBA8 using ANGLE's existing
+  converters; default sampling remains correct. Arbitrary user swizzles
+  still require the device component-swizzle feature and report a GLES
+  error rather than silently using identity. Native R8/RG8 formats keep
+  their ordinary channel semantics. Floating-point legacy formats are
+  outside this specific repair.
 
 The focused standalone compiler/pixel checks exercise anonymous and named
 std140 uniform blocks (including cross-stage use, buffer mutation and
@@ -138,6 +174,10 @@ python3 tests/gles/run-webgpu-godot-wgsl.py \
     --module "$build_root/browser-angle" --chrome "$chrome"
 python3 tests/gles/run-webgpu-godot-es3.py \
     --module "$build_root/browser-angle" --chrome "$chrome"
+python3 tests/gles/run-webgpu-vertex-attrs.py \
+    --module "$build_root/browser-angle" --chrome "$chrome"
+python3 tests/gles/run-webgpu-legacy-luminance.py \
+    --module "$build_root/browser-angle" --chrome "$chrome"
 ```
 
 Each check requires the expected readback pixels and no WebGPU validation
@@ -149,8 +189,10 @@ layouts. Arrays of uniform blocks and row-major matrix storage are
 outside this fix. Nonzero or dynamic explicit shadow LOD is not silently
 converted to zero. The private point-size value does not implement
 variable-size point rasterization; that would require separate geometry
-emulation. Disabled vertex arrays using GLES current attribute values
-are a separate backend limitation, not covered by the sparse-slot fix.
-The number of available GLES locations remains limited by WebGPU vertex
-buffer slots; the captured Godot shaders use locations 0, 1 and 4, while
-the tested Chrome device exposes eight slots.
+emulation. The 0029 vertex probe exercises sparse locations 0/9/15,
+16 interleaved inputs, mixed vertex/instance stepping, independent
+sources requiring repacking, and typed current values for disabled arrays.
+The 0030 cases add boolean-mask mix and flat signed, unsigned and floating
+varyings across real vertex/fragment shader interfaces.
+They check the actual WebGPU layout and exact pixels; the device exposes
+16 vertex attributes across at most eight buffer slots.

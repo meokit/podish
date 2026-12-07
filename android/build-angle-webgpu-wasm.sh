@@ -17,6 +17,20 @@ emscripten_version=5.0.6
 
 bash "$android_dir/build-angle-webgpu.sh" --prepare-only "$build_root"
 
+# 0029 supersedes parts of 0010, 0017 and 0027; 0030 touches adjacent
+# translator context; 0031 extends 0013. For an incremental rebuild,
+# briefly restore the previous patch level so every prerequisite can still be
+# checked/applied in order. Never treat a failed old reverse-check as evidence
+# that those overwritten hunks need to be applied over the final source.
+packed_vertex_patch="$android_dir/angle-webgpu/0029-pack-webgpu-vertex-buffer-slots.patch"
+flat_varying_patch="$android_dir/angle-webgpu/0030-preserve-wgsl-flat-varyings-and-boolean-mix.patch"
+legacy_luminance_patch="$android_dir/angle-webgpu/0031-preserve-legacy-luminance-sampling.patch"
+for patch in "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
+    if git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
+        git -C "$angle" apply --reverse "$patch"
+    fi
+done
+
 for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patch" \
              "$android_dir/angle-webgpu/0003-render-to-webgpu-texture-surfaces.patch" \
              "$android_dir/angle-webgpu/0004-fix-wgsl-fragcoord-reference.patch" \
@@ -43,7 +57,10 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$android_dir/angle-webgpu/0025-lower-wgsl-array-texel-fetch.patch" \
              "$android_dir/angle-webgpu/0026-preserve-wgsl-integer-clear-values.patch" \
              "$android_dir/angle-webgpu/0027-preserve-wgsl-sparse-vertex-buffer-slots.patch" \
-             "$android_dir/angle-webgpu/0028-correct-wgpu-layered-mipmap-views.patch"; do
+             "$android_dir/angle-webgpu/0028-correct-wgpu-layered-mipmap-views.patch" \
+             "$packed_vertex_patch" \
+             "$flat_varying_patch" \
+             "$legacy_luminance_patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi

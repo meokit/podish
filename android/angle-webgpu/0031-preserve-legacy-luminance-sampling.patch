@@ -1,0 +1,89 @@
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+@@ -631,25 +631,54 @@
+                                                webgpu::TextureViewHandle &view) const
+ {
+     const gl::SwizzleState &swizzle = mState.getSwizzleState();
+-    const bool alphaInRed = mImage->getIntendedFormatID() == angle::FormatID::A8_UNORM &&
+-                            mImage->getActualFormatID() == angle::FormatID::R8_UNORM;
+-    if ((!alphaInRed && !swizzle.swizzleRequired()) ||
+-        !context->getDisplay()->supportsTextureComponentSwizzle())
+-    {
++    const angle::FormatID intended  = mImage->getIntendedFormatID();
++    const angle::FormatID actual    = mImage->getActualFormatID();
++    const bool alphaInRed =
++        intended == angle::FormatID::A8_UNORM && actual == angle::FormatID::R8_UNORM;
++    const bool luminanceInRed =
++        intended == angle::FormatID::L8_UNORM && actual == angle::FormatID::R8_UNORM;
++    const bool luminanceAlphaInRG =
++        intended == angle::FormatID::L8A8_UNORM && actual == angle::FormatID::R8G8_UNORM;
++    const bool compactLegacy = alphaInRed || luminanceInRed || luminanceAlphaInRG;
++    if (!compactLegacy && !swizzle.swizzleRequired())
++    {
++        // Includes fully expanded legacy RGBA storage on devices lacking swizzle.
+         return mImage->createFullTextureView(view, dimension);
+     }
+-
+-    auto component = [alphaInRed](GLenum channel) {
++    ANGLE_CHECK(context, context->getDisplay()->supportsTextureComponentSwizzle(),
++                "Texture component swizzle unavailable", GL_INVALID_OPERATION);
++
++    // Legacy GLES formats expose logical rgba values independently of their
++    // physical WebGPU storage. Compose the application's texture swizzle with
++    // that mapping; a logical green/blue channel of L/LA is also luminance.
++    WGPUTextureComponentSwizzle logical = {WGPUComponentSwizzle_R, WGPUComponentSwizzle_G,
++                                           WGPUComponentSwizzle_B, WGPUComponentSwizzle_A};
++    if (alphaInRed)
++    {
++        logical = {WGPUComponentSwizzle_Zero, WGPUComponentSwizzle_Zero, WGPUComponentSwizzle_Zero,
++                   WGPUComponentSwizzle_R};
++    }
++    else if (luminanceInRed)
++    {
++        logical = {WGPUComponentSwizzle_R, WGPUComponentSwizzle_R, WGPUComponentSwizzle_R,
++                   WGPUComponentSwizzle_One};
++    }
++    else if (luminanceAlphaInRG)
++    {
++        logical = {WGPUComponentSwizzle_R, WGPUComponentSwizzle_R, WGPUComponentSwizzle_R,
++                   WGPUComponentSwizzle_G};
++    }
++    auto component = [logical](GLenum channel) {
+         switch (channel)
+         {
+             case GL_RED:
+-                return alphaInRed ? WGPUComponentSwizzle_Zero : WGPUComponentSwizzle_R;
++                return logical.r;
+             case GL_GREEN:
+-                return alphaInRed ? WGPUComponentSwizzle_Zero : WGPUComponentSwizzle_G;
++                return logical.g;
+             case GL_BLUE:
+-                return alphaInRed ? WGPUComponentSwizzle_Zero : WGPUComponentSwizzle_B;
++                return logical.b;
+             case GL_ALPHA:
+-                return alphaInRed ? WGPUComponentSwizzle_R : WGPUComponentSwizzle_A;
++                return logical.a;
+             case GL_ZERO:
+                 return WGPUComponentSwizzle_Zero;
+             case GL_ONE:
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_format_utils.cpp b/src/libANGLE/renderer/wgpu/wgpu_format_utils.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_format_utils.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_format_utils.cpp
+@@ -58,9 +58,13 @@
+         format.initialize(intendedAngleFormat);
+         format.mIntendedFormatID = intendedFormatID;
+
+-        // Keep GLES2 alpha-only textures usable on devices without component swizzle.
+-        // The existing alpha upload conversion fills the RGBA view's alpha channel.
+-        if (!textureComponentSwizzle && intendedFormatID == angle::FormatID::A8_UNORM)
++        // Devices without component swizzle use expanded storage for the
++        // legacy unsigned-byte alpha, luminance and luminance-alpha formats.
++        // Their existing upload conversions produce (0,0,0,A), (L,L,L,1)
++        // and (L,L,L,A), respectively, also for subimage uploads.
++        if (!textureComponentSwizzle && (intendedFormatID == angle::FormatID::A8_UNORM ||
++                                         intendedFormatID == angle::FormatID::L8_UNORM ||
++                                         intendedFormatID == angle::FormatID::L8A8_UNORM))
+         {
+             format.mActualImageFormatID = angle::FormatID::R8G8B8A8_UNORM;
+         }
