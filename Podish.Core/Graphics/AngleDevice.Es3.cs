@@ -1,10 +1,31 @@
 using System.Runtime.InteropServices;
 using Fiberish.Native;
+using Microsoft.Extensions.Logging;
 
 namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class AngleDevice
 {
+    // TF-specific entry points plus shared buffer/query calls only when
+    // their actual target is transform feedback (not UBOs or occlusion).
+    private static bool IsTransformFeedbackCall(uint op, GlesArgs a) => op switch
+    {
+        239 or 240 or 243 or 244 or >= 296 and <= 301 => true,
+        67 or 76 or 77 or 123 or 220 or 221 or 232 or 233 or 241 or 242 or 284
+            => a[0] == 0x8C8E, // GL_TRANSFORM_FEEDBACK_BUFFER
+        267 => a[0] == 0x8C8E || a[1] == 0x8C8E, // glCopyBufferSubData
+        216 or 217 or 218 => a[0] == 0x8C88, // GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN
+        238 or 283 => a[0] is 0x8C8F or 0x8C84 or 0x8C85, // indexed TF buffer queries
+        _ => false,
+    };
+
+    private int RejectTransformFeedback(Context context, uint op)
+    {
+        _logger.LogWarning("Zink GLES3: {Call} requires unsupported transform feedback (GL_INVALID_OPERATION)",
+            GlNames[(int)op - GlFirst]);
+        return Flag(context, InvalidOperation);
+    }
+
     private int FenceSync(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         if (_nextSync > int.MaxValue) return Flag(context, 0x0505);

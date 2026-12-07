@@ -126,6 +126,25 @@ def enumerate_configs(angle_dir=None, zink_library=None, zink_driver=None, *, pr
                                 value = I()
                                 get_int(enum, C.byref(value))
                                 row[key] = value.value
+                            if version == 3:
+                                gl_error = C.CFUNCTYPE(U)(proc(b"glGetError"))
+                                for key, enum in (("max_tf_separate_attribs", 0x8c8b),
+                                                  ("max_tf_separate_components", 0x8c80),
+                                                  ("max_tf_interleaved_components", 0x8c8a)):
+                                    value = I(-1)
+                                    get_int(enum, C.byref(value))
+                                    row[key] = value.value
+                                    row[key + "_error"] = hex(gl_error())
+                                extensions = string(0x1f03) or b""
+                                row["ext_transform_feedback"] = b"GL_EXT_transform_feedback" in extensions.split()
+                                gen_tf = C.CFUNCTYPE(None, I, P)(proc(b"glGenTransformFeedbacks"))
+                                delete_tf = C.CFUNCTYPE(None, I, P)(proc(b"glDeleteTransformFeedbacks"))
+                                tf = U()
+                                gen_tf(1, C.byref(tf))
+                                row["gen_tf_error"] = hex(gl_error())
+                                row["gen_tf_created"] = bool(tf.value)
+                                if tf.value:
+                                    delete_tf(1, C.byref(tf))
                             # Actual compiler check, not the presence of a
                             # glCompileShader function pointer.
                             make_shader = C.CFUNCTYPE(U, U)(proc(b"glCreateShader"))
