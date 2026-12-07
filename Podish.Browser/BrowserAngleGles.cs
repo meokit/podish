@@ -473,13 +473,20 @@ internal static partial class BrowserAngleGles
         private int DispatchGl(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
         {
             // These internal tags are never forwarded from the guest wire.
-            if (op is 104 or 105 or 204) args[10] = 0;
+            if (op is 104 or 105 or 204 or 207) args[10] = 0;
             if (_contexts.GetValueOrDefault(current.Context).Version == 2)
             {
                 if (op == 204)
                     return SetClientAttribute(current, a, args);
                 if (op is 104 or 105)
                     return DrawClientArrays(task, op, current, a, args);
+                if (op == 207) // glDrawRangeElements(mode, start, end, count, type, indices)
+                {
+                    if (args[2] < args[1]) return ClientError(current, 0x0501); // GL_INVALID_VALUE
+                    Span<ulong> drawArgs = [a[0], a[3], a[4], a[5], 0, 0, 0, 0, 0, 0, 0];
+                    Span<uint> drawWords = [args[0], args[3], args[4], args[5], 0, 0, 0, 0, 0, 0, 0];
+                    return DrawClientArrays(task, 105, current, drawArgs, drawWords);
+                }
                 if (op == 143 && _clientAttributes.GetValueOrDefault(current.Context)?.TryGetValue(args[0], out var saved) == true)
                 {
                     if (args[1] != 0x8645) return ClientError(current, 0x0500); // GL_VERTEX_ATTRIB_ARRAY_POINTER
