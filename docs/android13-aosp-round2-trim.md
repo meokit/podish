@@ -4,8 +4,8 @@
 
 Baseline: Stage 2 source build at Podish `8349e956`, runtime snapshot
 `b44e29e6`; Native tar 1,278.018 MiB, Browser tar 1,057.051 MiB.
-Candidate source build: `521d16ae`. Export and offline verification:
-`b190684b`. Runtime sources are unchanged from `b44e29e6`.
+Candidate source build and export: `172cfe03`. Offline verification
+and size-comparison helpers introduced in `b190684b`. Runtime sources are unchanged from `b44e29e6`.
 
 This is a source-level trim, not a post-signing APK edit or an OCI
 whiteout overlay. The final acceptance status is pending the full
@@ -69,3 +69,31 @@ does not make eliminating their services safe. No KeyChain,
 AndroidKeyStoreProvider, SystemUI, fonts, Launcher, flattened APEX,
 eager Zygote, LMKD, vold or perfetto policy changes are included.
 
+## Independent baseline WebView probe
+
+Before testing the trimmed image, a fresh `b44e29e6` Native CLI build
+(3m bake, AArch64 JIT) booted the original Stage 2 image, installed a
+synthetic two-activity test APK, and queried the actual WebView service.
+No sandbox/identity override or modified platform runner was used.
+
+- `dumpsys webviewupdate`: valid and preferred `com.android.webview`,
+  version 109.0.5414.123; 1/1 RELRO creator completed.
+- StorageProbe: PASS, mounted external storage, matching marker contents
+  and inode at all three expected aliases.
+- Instantiating WebView logged `WebViewFactory: Loading com.android.webview`
+  and `cr_LibraryLoader: Successfully loaded native library`, with the
+  classloader using the APK's arm64-v8a path.
+- The HTML/JavaScript callback **did not pass** on the original image:
+  WebView's isolated sandbox child aborted at
+  `setresgid(99000) failed: Operation not permitted`; system_server later
+  received SIGABRT and the activity command failed with broken pipe.
+  This is an existing runtime compatibility issue on the untrimmed
+  baseline, not evidence of a Round 2 regression. Do not suppress the
+  sandbox, change identity handling, or claim an end-to-end WebView
+  render PASS on the basis of service and native-library load alone.
+
+The candidate must use the exact same probe and compare the failure
+signature; the strict criterion of successful HTML rendering remains
+unmet if both profiles exhibit this failure. The probe source, APK,
+launch configuration and untouched logs are in the external evidence
+directory.
