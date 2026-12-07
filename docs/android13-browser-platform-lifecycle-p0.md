@@ -545,3 +545,268 @@ init logs, absent connection retry storm and repeated slow OOM wait,
 plus the original complete P03 lifecycle result before
 claiming closure. No build or further runtime trial was performed
 in this read-only architecture audit.
+
+## Stage 1 source-built services overlay — real Browser verification
+
+2026-12-07, source baseline `a8b96e7ad2f61a313d3a508665a51fe5f0cfc625`,
+branch `verify/p03-browser-stage1`. This experiment supersedes the
+earlier **NOT_RUN** source-build gate for the framework only. No
+Native trial, guest setting workaround, LMKD daemon enablement or
+change to the Activity gate was made.
+
+### Inputs and reproducibility
+
+Artifact root: `/private/tmp/podish-p03-verify.4cjmZ8/` (local,
+external to the repository). Verified the independent AOSP Stage 1
+tar, source provenance and both patch reverse-checks (0003 and 0006);
+0004 is no longer in the patch set. The tar contains exactly
+`system/framework/services.jar` and whiteouts for
+`oat/arm64/services.art`, `services.odex`, `services.vdex`,
+`services.jar.prof` and `services.jar.bprof` beneath the appropriate
+framework directories. The JAR contains executable `classes.dex`
+and `classes2.dex`; the tar member matches the standalone JAR.
+The Stage 1 overlay deploys **only services**, not the separately
+built init artifact.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| framework-overlay.tar | `0077fa50bc76c2f3f618e44a1f033304e3f62fed69cddcef1b40a7dda4323ab6` |
+| services.jar | `f27c98664eeff4f7f1b7d7435c43c918662670af7e5a4717ff09d25fc206be66` |
+| init (built, NOT deployed) | `3134606225a7526b3abd22c0398dfca7f0ea57e47c8b071088d1b86e96a26002` |
+| Browser overlay image.json | `697d534298694b7c40c442fcce6d8aee6f12c2c194a7616e9acd680036d0a6eb` |
+| ANGLE WebGPU WASM | `26798850c38dac1bdb54f64fb81f832b275fc51e60a06f396cb84a2d71f47c64` |
+| dotnet.native.od74xo2tdq.wasm | `5c7f10c1b7c6d6193220d3175ab08d25d267624c9b63254158ad4626ed02878d` |
+| signed synthetic frame-probe.apk | `0fd045909f74ddd421ce3b5775865cfcebe049e6af3cd8ca13a2155075985b46` |
+
+The existing eager-Zygote/input fixture was the immutable base.
+The overlay helper adds one indexed layer in a new store, with
+symlinks to the base files. Base file stat manifests (size, inode,
+mtime, ctime) and image.json SHA-256 were unchanged before/after
+appending. The runner clones the published runtime per trial and
+adds a separate guest probe/APK overlay. The native reference
+runner output is read only; its config.json and APK were copied
+into `native-probe-ro/`, and the APK checksum was verified
+against that config before running.
+
+Reproduction (fresh external output; SDK, ANGLE assets and base
+image are supplied local inputs, not downloaded or rebuilt):
+
+```sh
+out=$(mktemp -d /private/tmp/podish-p03-verify.XXXXXX)
+mkdir -p "$out/tmp" "$out/dotnet-home" "$out/native-probe-ro"
+cp -cR "$SDK" "$out/dotnet-sdk"
+export DOTNET_ROOT="$out/dotnet-sdk" DOTNET_CLI_HOME="$out/dotnet-home"
+export TMPDIR="$out/tmp" PYTHONDONTWRITEBYTECODE=1
+"$DOTNET_ROOT/dotnet" publish Podish.Browser -c Release \
+  -p:FiberGuestI386=false -p:FibercpuBakingPreset=1.5m \
+  -p:WasmBlockJit=ON -p:PodishBootProfile=true -o "$out/publish"
+cp -R "$ANGLE_ASSETS" "$out/publish/wwwroot/angle-webgpu"
+python3 android/append-framework-overlay.py "$EAGER_BASE_IMAGE" \
+  "$STAGE1/framework-overlay.tar" "$out/browser-lmkd-image"
+cp "$NATIVE_PROBE/config.json" "$NATIVE_PROBE/frame-probe.apk" "$out/native-probe-ro/"
+chmod a-w "$out/native-probe-ro/"*
+python3 tests/gles/run-android-frame-lifecycle-browser.py \
+  --out "$out/lifecycle" --native-probe-out "$out/native-probe-ro" \
+  --wwwroot "$out/publish/wwwroot" \
+  --base-image "$out/browser-lmkd-image/image.json" --chrome "$CHROME"
+python3 tests/android/games/run-browser-scene.py \
+  --game shattered --cts-immersive-confirmed --apk "$SHATTERED_APK" \
+  --build-tools "$BUILD_TOOLS" --wwwroot "$out/publish/wwwroot" \
+  --base-image "$out/browser-lmkd-image/image.json" --chrome "$CHROME" \
+  --out "$out/shattered"
+```
+
+The actual publish succeeded using a copied preview .NET SDK
+and isolated CLI home/TMPDIR (initial isolated-home attempt was
+cancelled in favor of the SDK copy). Compile/link warnings are
+retained in publish.log. The two exact runner commands are in
+run-lifecycle.sh and run-shattered.sh. Chrome 158.0.8127.108;
+same device profile as earlier trial. Lifecycle prepared image.json
+SHA-256: `e771739bc8dd128c4a50ecbe015004cc70f50aa964aa13b880ecce950b78e05f`.
+
+### P03 actual lifecycle and visual evidence
+
+All times are host-observed T+ seconds, not guest monotonic time.
+
+| Event | Stage 1 |
+| --- | ---: |
+| Installed AndroidKeyStoreProvider (3 ms) | 47.623 |
+| First WebGPU client target | 170.358 |
+| Probe started / BOOT_READY | 192.597 / 211.329 |
+| Install RC=0 / start RC=0 | 253.474 / 264.081 |
+| Phase 1 capture | 280.667 |
+| Real canvas touch (269,168) / delivered | 294.734 / 296.299 |
+| Phase 2 capture | 302.833 |
+| HOME command returned | 313.139 |
+| LIFECYCLE PAUSED phase=2 | 314.052 |
+| LIFECYCLE STOP phase=2 | 317.979 |
+| QuickstepLauncher top-resumed | 318.525 |
+| Background capture | 329.007 |
+| LIFECYCLE RESUME phase=3 / resume start RC=0 | 339.141 / 340.322 |
+| Phase 3 capture | 353.159 |
+| Back exit / DESTROY phase=3 | 364.280 / 366.334 |
+| COMPLETE and DONE | 367.601 |
+| Final capture | 369.321 |
+
+The previously missing STOP now occurs 4.840 s after HOME
+returns; PAUSED occurs after 0.913 s. Both HOME window/activity
+dumps returned 0. Actual browser input is proven; no guest
+control touch was sent. The continuous app evidence contains
+60+1+60 strictly monotonic consecutive GPU readbacks, including
+all required lifecycle callbacks and COMPLETE. The background
+and final canvas both visibly show the Launcher search widget,
+wallpaper and Contacts icon (not just status/navigation bars).
+The initial boot capture is black; successful boot means the
+runner captured `end-admission.png`, not `end-boot.png`.
+SurfaceFlinger actual-present history contains 60, 61 and 61
+valid rows at phase1, touch and phase3; display instrumentation
+records 545 submits and 545 completions. Neither metric counts
+deduplicated presented app frames, and no FPS is inferred.
+
+| Capture | SHA-256 | Result |
+| --- | --- | --- |
+| boot-frame.png | `776407065f98864ba384fff01c6d25a70ea7d94ba2bb28b1446b8daa1a219c63` | Initial black frame |
+| phase1.png | `19e895a297d74bdd27412e81dfcf21b4b6f9a04851abd6d9e601d52ad410cc81` | Exact center/barcode PASS |
+| touch.png | `339a245766fa1a97d1f9d41681ebedc6be5835bb221762e8dac0a6839321e67a` | Exact center/barcode PASS |
+| background.png | `792022fa3cd8a586909a192e92a548df8f24e2a727783931e2498e5afc3a6cf6` | Launcher visibly drawn |
+| phase3.png | `1910884c8c095f294c959fe06492a873dbb495033bf26edda74281e81c0e2215` | Independent exact center/barcode PASS (below) |
+| end-admission.png | `beda75b162b9b6fa21413848a00eebdba077f2fb3a6dc500ebf3417f4b598c09` | Launcher visibly drawn |
+
+**Raw runner result remains exit 1, BLOCKED_OR_FAILED.** This is
+an independent test-evidence collection defect, not a missing
+Activity callback or an incorrect screenshot: the finite
+`phase3-app.log` no longer contains the earlier TOUCH_TARGET
+layout marker. The runner requires that marker in each stage
+snapshot before invoking its pixel checker. It exists in the
+continuous log, and the actual phase3 SF and input diagnostics
+independently give the current BLAST SurfaceView bounds
+`[141,72][398,265]` (257×193). The unchanged
+`check_picture(phase3.png, (141,72,257,193), 3, 60)`
+was executed offline with those phase3 bounds, not inferred from
+the phase1 screenshot: center RGB=(21,38,30), exact expected
+value, barcode bits 001111, both PASS. The separate
+`phase3-independent-qa.json` records the source geometry, PNG hash
+and exact checker output; reproduction script is
+`phase3-independent-qa.py` in the artifact root.
+Neither raw summary nor original screenshots nor the runner's
+gate were changed. Thus the required observed platform
+lifecycle/visual evidence is complete, but the automated
+end-to-end runner gate still needs a correction to its
+stage-geometry evidence collection and a fresh passing run.
+Do not label the raw runner result PASS.
+
+### Framework conclusion and Stage 2 boundary
+
+The full guest log records 0 failed LMKD connections, 0 slow
+OOM adjustment warnings (formerly 23,083 / 118), normal
+AndroidKeyStoreProvider install, actual KeyChainService start,
+0 KeyChain fatal/provider exceptions or crash dialogs, and 0
+fatal exception/signal messages. These are counts of actual log
+matches. LMKD rc parsing remains, but no start/reinit was
+observed. There is no direct guest property/process/socket
+readback in this runner, so daemon absence is not certified
+beyond the observed logs.
+
+The Stage 1 framework deployment removes the LMKD delay and
+the previous HOME/STOP/Launcher obstruction in the actual
+Browser fixture. It does not prove that every system_server
+dependency matches stock preopt artifacts: ART reports 12
+ClassLoaderContext checksum mismatches involving services.jar,
+e.g. expected 3679669420, found 1753578690, and classes2.dex
+checksum differs too. No fatal boot incompatibility was observed
+in this lifecycle trial; system_server booted and the Activity
+completed. These warnings were retained, not suppressed.
+Stage 2 (source-built systemimage/vendorimage with 0006 init
+and consistently built dependent ART artifacts) is still the
+production deployment gate, with guest property/process/socket
+absence, framework health and the same lifecycle regression to
+be verified. There is no evidence from this trial that it is
+necessary to fix another P03 runtime blocker.
+
+### P01 regression with the same Stage 1 runtime — Shattered
+
+The separate disposable trial `shattered/` used the same publish
+and Stage 1 base image, the pinned unchanged 3.3.8 APK
+(SHA-256 `f4d0323def2790a6709cea2405b0f492ccb23a853232846bbd70b339ac56bcf9`).
+Signature/metadata checks and the normal CTS opt-in completed;
+the immersive confirmation readback is `confirmed`, with
+disposable-trial discard policy. Prepared game image.json SHA-256
+`8ec19a43cad287df93bba583e7123ad184b18616660d1b676f67991040ecd557`.
+
+| Actual log matching lines | Earlier eager baseline P03 | Stage 1 P03 | Earlier eager baseline SPD | Stage 1 SPD |
+| --- | ---: | ---: | ---: | ---: |
+| Failed to connect to lmkd | 23083 | 0 | 16541 | 0 |
+| SLOW OOM ADJ | 118 | 0 | 100 | 0 |
+| Installed AndroidKeyStoreProvider | 1 | 1 | 1 | 1 |
+| KeyChain provider fatal/crash dialog | 0 | 0 | 0 | 0 |
+| ClassLoaderContext checksum mismatch | 0 | 12 | 0 | 12 |
+
+SPD provider install took 4 ms (T+47.361); KeyChainService
+started at T+198.369. No fatal exception/signal, crash-dialog
+or LMKD service start/reinit line was recorded. All 14 retained
+window-focus observations identify the game's own Activity;
+10 SCENE_READY events, no competing system modal. The title,
+intro and Enter the Dungeon button are visibly rendered upon
+the very first scene capture; no obscuring window.
+
+| Host-observed time (seconds since run start) | Previous eager SPD | Stage 1 SPD |
+| --- | ---: | ---: |
+| Provider installed | 48.345 | 47.361 |
+| First WebGPU client target | 166.655 | 167.394 |
+| BOOT_READY | 220.169 | 204.610 |
+| Install RC=0 | 275.918 | 258.856 |
+| Start RC=0 | 335.159 | 277.758 |
+| Install-to-start interval | 59.241 | 18.902 |
+| First scene PNG | 359.071 (near-black) | 316.480 (visible entry) |
+| Final PNG | 460.413 (visible entry) | 407.237 (visible entry) |
+
+These are single cold disposable guest observations with
+different published runtime hashes and unaligned observation
+windows, not a controlled benchmark or exact time-to-first
+game frame. Boot-ready was observed 15.559 s earlier and
+install-to-start 40.339 s shorter.
+
+For the optional single action, the operator reviewed the
+actual request and its SHA before approving. Step 00's text
+ROI changed with the animated backdrop, so the runner recorded
+`target_changed_no_touch`. The newly reviewed step 01 used
+the visibly static top of the Enter the Dungeon button icon
+(ROI [181,270,208,287], guest tap [194,279]); the original runner
+compared that ROI byte-for-byte with the immediate pre-touch
+screenshot and sent exactly one real canvas pointer at
+T+364.928. No other game tap or guest input control was sent.
+Step 02 at T+369.030 and the final frame at T+407.237 still
+show the entry screen, not the game menu; the bounded
+observation ended with a finish approval. Therefore actual
+entry focus and visible rendering PASS, real canvas pointer
+**sent** once, but game touch receipt/menu transition is
+**NOT_ESTABLISHED**. No claim of gameplay, FPS or complete
+compatibility.
+
+| Capture | SHA-256 | Visual result |
+| --- | --- | --- |
+| boot-frame.png | `105f22e91d45ca15dd1cf1a02323904f7711813a74901f1eb7836859f0f83ae9` | Initial boot |
+| scene-00.png | `9b076875f9887b18977662a9d019266f6e14fe2d45523073910661b2e4f65040` | Visible entry |
+| scene-00-before-action.png | `7e3ea4ec021f676d92c6e4b5a66b8e70dbf2cfb5b3f1703f84f034e6f09bf835` | Changed ROI, no touch |
+| scene-01.png | `c04b9b734185636d26c5803dd94a98413685c7a4f5a4c25f39070796d338f5cc` | Re-reviewed entry |
+| scene-01-before-action.png | `41e1ce6fc4b4c085c806169879e170f3ffc0c902f1035853ecba543b7d7f65a2` | Static icon ROI matched |
+| scene-02.png | `9fb32a724ea3d0968e5f465a51f5120d35a7a73df40d5dd4d91eb2e228df5842` | Entry remains after click |
+| end-admission.png | `370c8a78b7a333a44b0400c03b8401d2b4bb02e2c7e423f351ec035f6fa81e99` | Entry remains |
+
+Raw SPD runner exit 0, `ADMISSION_ONLY`,
+`CAPTURES_PENDING_QA`, `compatibility_pass=false`; no
+related fatal/shared platform faults. The full guest marker,
+console, screenshot/request/approval/scene-actions files and
+config/summary retain the actual observations. The immutable
+base file manifests and image.json SHA-256 still match after
+both trials. No original artifact was intentionally modified
+and no frozen Native Vulkan path was run.
+
+**Disposition:** Stage 1 Browser P01 entry/focus and LMKD
+regression PASS, P03 actual lifecycle/three visual checks PASS
+with an independent phase3 pixel check; the raw P03 automated
+gate is NOT PASS due to its missing phase3 geometry marker.
+Keep P03 open until the automated gate is repaired/retested,
+and both P01/P03 production closure subject to integrated
+source-built deployment. P02 Native remains untested by this
+Browser-only experiment.
