@@ -169,6 +169,37 @@ public class CapabilityBoundingSetTests
         }
     }
 
+    // Linux UAPI constants: ordinary shell processes have neither effective
+    // SETGID nor SETUID authority; permitted-only bits must not be sufficient.
+    private const int SetGidCapability = 6;
+    private const int SetUidCapability = 7;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnprivilegedShell_CannotChangeToUnrelatedIdentity(bool permittedOnly)
+    {
+        using var env = new SyscallTestEnv();
+        CredentialService.InitializeCredentials(env.Process, 2000, 2000);
+        env.Process.UseLinuxCapabilityTransitions = true;
+        if (permittedOnly)
+        {
+            env.Process.SetCapability(SetGidCapability, false, true, false);
+            env.Process.SetCapability(SetUidCapability, false, true, false);
+        }
+        Assert.Equal(-(int)Errno.EPERM, env.Invoke("SysSetResGid", 99000, 99000, 99000));
+        Assert.Equal(-(int)Errno.EPERM, env.Invoke("SysSetResUid", 99000, 99000, 99000));
+        Assert.Equal(2000, env.Process.UID);
+        Assert.Equal(2000, env.Process.GID);
+        Assert.Equal(2000, env.Process.EUID);
+        Assert.Equal(2000, env.Process.EGID);
+        Assert.Equal(2000, env.Process.SUID);
+        Assert.Equal(2000, env.Process.SGID);
+        Assert.Equal(2000, env.Process.FSUID);
+        Assert.Equal(2000, env.Process.FSGID);
+        Assert.All(env.Process.CapEffective, word => Assert.Equal(0U, word));
+    }
+
     private static int SetCaps(SyscallTestEnv env, uint effective, uint permitted, uint inheritable)
     {
         Span<byte> header = stackalloc byte[8];
