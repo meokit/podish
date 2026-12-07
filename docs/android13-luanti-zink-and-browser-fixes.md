@@ -64,9 +64,9 @@ Once the `SIGILL` fix unblocked Browser Luanti, the first live Browser trial (`l
 
 - **Root cause**: ANGLE's WebGPU backend (`src/libANGLE/renderer/wgpu/wgpu_utils.cpp`) set `eglCaps->textureNPOT = true` but omitted `glExtensions->textureNpotOES = true` (unlike ANGLE's Metal and Vulkan backends), and `Podish.Browser/frontend/public/angle-webgpu-gles.mjs` omitted `GL_OES_texture_npot` from `guestExtensions`. In GLES2 without `GL_OES_texture_npot`, `glGenerateMipmap` on `672x72` fails with `GL_INVALID_OPERATION` (`1282`) and `GL_REPEAT` sampling on `19x19` is texture-incomplete, causing both textures to sample as opaque black `(0, 0, 0, 1)`.
 - **Fix**:
-  - `android/angle-webgpu/0034-enable-webgpu-oes-texture-npot.patch` and `android/build-angle-webgpu-wasm.sh`: enable `glExtensions->textureNpotOES = true` in `wgpu_utils.cpp` (verified forward and reverse `git apply --check`).
+  - `android/angle-webgpu/0035-enable-webgpu-oes-texture-npot.patch` (initially tested as `0034` and renumbered to `0035` on integration to avoid colliding with Track 4's `0034-preserve-webgpu-texture-mip-contents.patch`) and `android/build-angle-webgpu-wasm.sh`: enable `glExtensions->textureNpotOES = true` in `wgpu_utils.cpp` (verified forward and reverse `git apply --check`).
   - `Podish.Browser/frontend/public/angle-webgpu-gles.mjs`: expose `GL_OES_texture_npot` in `guestExtensions`.
-  - Added standalone Chrome RED/GREEN gate `tests/gles/run-webgpu-npot-texture.py` + `tests/gles/webgpu-npot-texture.html` (0/2 FAIL on `module-0033-final`, 2/2 PASS on `module-0034`) and Node extension check in `Podish.Browser/frontend/test/angle-webgpu-es3.test.mjs`.
+  - Added standalone Chrome RED/GREEN gate `tests/gles/run-webgpu-npot-texture.py` + `tests/gles/webgpu-npot-texture.html` (0/2 FAIL on `module-0033-final`, 2/2 PASS on the NPOT module build) and Node extension check in `Podish.Browser/frontend/test/angle-webgpu-es3.test.mjs`.
 
 ---
 

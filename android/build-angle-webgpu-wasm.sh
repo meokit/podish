@@ -27,7 +27,7 @@ flat_varying_patch="$android_dir/angle-webgpu/0030-preserve-wgsl-flat-varyings-a
 legacy_luminance_patch="$android_dir/angle-webgpu/0031-preserve-legacy-luminance-sampling.patch"
 triangle_fan_patch="$android_dir/angle-webgpu/0032-emulate-webgpu-triangle-fans.patch"
 framebuffer_winding_patch="$android_dir/angle-webgpu/0033-correct-webgpu-framebuffer-winding.patch"
-npot_texture_patch="$android_dir/angle-webgpu/0034-enable-webgpu-oes-texture-npot.patch"
+npot_texture_patch="$android_dir/angle-webgpu/0035-enable-webgpu-oes-texture-npot.patch"
 for patch in "$npot_texture_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
     if git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply --reverse "$patch"
