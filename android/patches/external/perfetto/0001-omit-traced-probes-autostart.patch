@@ -1,0 +1,21 @@
+diff --git a/perfetto.rc b/perfetto.rc
+--- a/perfetto.rc
++++ b/perfetto.rc
+@@ -45,6 +45,7 @@
+     stop traced_probes
+-
+-on property:persist.traced.enable=1 && property:debug.atrace.user_initiated=""
+-    start traced_probes
+-
++
++# Podish has no kernel tracing backend for traced_probes. Keep the service
++# disabled rather than auto-starting it when tracing is enabled; traced itself
++# still provides the userspace tracing service.
++
+ on property:persist.traced.enable=1
+@@ -65,4 +66,3 @@
+     start traced
+-    start traced_probes
+-
++
+ on property:persist.traced.enable=0
