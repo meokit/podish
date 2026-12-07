@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text;
+using Fiberish.Memory;
 using Fiberish.VFS;
 
 namespace Podish.Core;
@@ -8,19 +9,26 @@ internal static class RootfsArchiveLoader
 {
     private const int TarBlockSize = 512;
 
-    public static SuperBlock LoadTmpfsFromTar(Stream tarStream, DeviceNumberManager deviceNumbers, string sourceName)
+    public static SuperBlock LoadTmpfsFromTar(Stream tarStream, DeviceNumberManager deviceNumbers, string sourceName,
+        MemoryRuntimeContext memoryContext)
     {
-        var fsType = new FileSystemType { Name = "tmpfs", Factory = devMgr => new Tmpfs(devMgr) };
-        return LoadFromTar(tarStream, deviceNumbers, fsType, sourceName);
+        var fsType = new FileSystemType
+        {
+            Name = "tmpfs",
+            FactoryWithContext = (devMgr, memory) => new Tmpfs(devMgr, memory)
+        };
+        return LoadFromTar(tarStream, deviceNumbers, fsType, sourceName, memoryContext: memoryContext);
     }
 
     public static SuperBlock LoadFromTar(Stream tarStream, DeviceNumberManager deviceNumbers, FileSystemType fsType,
-        string sourceName, object? data = null)
+        string sourceName, object? data = null, MemoryRuntimeContext? memoryContext = null)
     {
         if (tarStream == null) throw new ArgumentNullException(nameof(tarStream));
         if (!tarStream.CanRead) throw new ArgumentException("Tar stream must be readable.", nameof(tarStream));
 
-        var sb = fsType.CreateFileSystem(deviceNumbers).ReadSuper(fsType, 0, sourceName, data);
+        var fileSystem = memoryContext == null ? fsType.CreateFileSystem(deviceNumbers)
+            : fsType.CreateFileSystem(deviceNumbers, memoryContext);
+        var sb = fileSystem.ReadSuper(fsType, 0, sourceName, data);
         var root = sb.Root ?? throw new InvalidOperationException($"{fsType.Name} root was not created.");
 
         using var archiveStream = OpenPossiblyCompressedTarStream(tarStream);
@@ -320,8 +328,8 @@ internal static class RootfsArchiveLoader
         try
         {
             var rc = fileDentry.Inode!.WriteFromHost(null, file, data, 0);
-            if (rc < 0)
-                throw new IOException($"Failed to write rootfs file '{relativePath}': rc={rc}");
+            if (rc != data.Length)
+                throw new IOException($"Failed to write complete rootfs file '{relativePath}': rc={rc}, expected={data.Length}");
         }
         finally
         {

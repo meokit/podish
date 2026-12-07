@@ -100,13 +100,41 @@ internal static class ContainerStorageMounts
         return sb;
     });
 
-    internal static ContainerFileSystemMount SilkFs(NativeDataVolume volume, long quotaBytes) =>
+    internal static ContainerFileSystemMount SilkFs(NativeDataVolume volume, long quotaBytes, bool androidBinder) =>
         new(volume.GuestPath, "data-volume", runtime =>
         {
             var type = FileSystemRegistry.Get("silkfs") ?? throw new InvalidOperationException("silkfs not registered.");
+            var options = SelectNativeVolumeOptions(volume, androidBinder,
+                SilkFsOptions.FromSource(volume.StorePath, quotaBytes));
             return type.CreateFileSystem(runtime.DeviceNumbers, runtime.MemoryContext)
-                .ReadSuper(type, 0, volume.StorePath, SilkFsOptions.FromSource(volume.StorePath, quotaBytes));
+                .ReadSuper(type, 0, volume.StorePath, options);
         });
+
+    internal static SilkFsOptions SelectNativeVolumeOptions(NativeDataVolume volume, bool androidBinder, SilkFsOptions options)
+    {
+        // The Android persistent data profile uses the same software page
+        // cache as OPFS. Native host-mapped writeback can fail on Android's
+        // database workloads; keep this selection confined to Android /data.
+        // Generic volumes retain the environment-selected SilkFS cache mode.
+        return androidBinder && volume.GuestPath == "/data"
+            ? options with { PageCacheMode = SilkFsPageCacheMode.Software }
+            : options;
+    }
+
+    internal static long ResolveNativeDataQuotaBytes(NativeDataVolume? volume, bool androidBinder, long? requestedQuota)
+    {
+        var androidData = androidBinder && volume?.GuestPath == "/data";
+        if (requestedQuota is < 0 ||
+            (requestedQuota.HasValue && volume == null) ||
+            (requestedQuota == 0 && !androidData))
+            throw new ContainerConfigurationException(
+                "A data quota requires a data volume and must be positive (zero is allowed for legacy unlimited Android /data).");
+
+        // Keep generic SilkFS volume behavior unchanged. The finite product
+        // default applies only to independent Android /data, including
+        // native callers using run directly rather than android-run.
+        return requestedQuota ?? (androidData ? AndroidDeviceConfig.DefaultPersistentDataQuotaBytes : 0);
+    }
 
     internal static void ValidateTargets(IEnumerable<string> targets)
     {

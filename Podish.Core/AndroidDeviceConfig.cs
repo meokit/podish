@@ -8,6 +8,10 @@ namespace Podish.Core;
 /// <summary>V1 device preferences, separate from session identity and guest data.</summary>
 public sealed class AndroidDeviceConfig
 {
+    // Logical file-size limit for independent Android /data storage, not a
+    // memory reservation or a promise of physical backing capacity.
+    public const long DefaultPersistentDataQuotaBytes = 4L * 1024 * 1024 * 1024;
+    private const long MaxSafeQuotaBytes = 9007199254740991L;
     private static readonly JsonElement Contract = LoadContract();
     private static JsonElement Policy => Contract.GetProperty("browser");
 
@@ -75,8 +79,9 @@ public sealed class AndroidDeviceConfig
         var id = root.TryGetProperty("dataVolumeId", out var idValue) ? idValue.GetString() : null;
         if (id != null && (id.Length is < 1 or > 80 || !id.All(IsPathCharacter)))
             throw new ArgumentException("Invalid data volume ID.");
-        var quota = root.TryGetProperty("dataQuotaBytes", out var quotaValue) ? quotaValue.GetInt64() : 0;
-        if (quota < 0 || quota > 9007199254740991L || (quota != 0 && id == null))
+        var quota = root.TryGetProperty("dataQuotaBytes", out var quotaValue) ? quotaValue.GetInt64()
+            : id != null ? DefaultPersistentDataQuotaBytes : 0;
+        if (quota < 0 || quota > MaxSafeQuotaBytes || (quota != 0 && id == null))
             throw new ArgumentException("A data quota requires a persistent data volume ID and a nonnegative safe integer.");
         var external = root.TryGetProperty("externalStorage", out var externalValue)
             ? externalValue.GetString() : "guest";
@@ -167,8 +172,9 @@ public sealed class AndroidDeviceConfig
         if (dataVolume != null && (!dataVolume.EndsWith(":/data", StringComparison.Ordinal) ||
                                    !Path.IsPathFullyQualified(dataVolume[..^6])))
             throw new ArgumentException("Android data volume must be an absolute HOST_DIRECTORY:/data.");
-        var quota = quotaBytes ?? DataQuotaBytes;
-        if (quota < 0) throw new ArgumentException("Data quota must be nonnegative.");
+        var quota = quotaBytes ?? (DataVolumeId != null ? DataQuotaBytes : DefaultPersistentDataQuotaBytes);
+        if (quota < 0 || quota > MaxSafeQuotaBytes)
+            throw new ArgumentException("Data quota must be a nonnegative safe integer.");
         List<string> args = [
             "run", "--rm", "--android-binder", "--network", "private", "--platform", "linux/arm64",
             "--fs-backend", dataVolume == null ? "overlay-tmpfs" : "layerfs", "--wayland-server",
@@ -179,7 +185,7 @@ public sealed class AndroidDeviceConfig
         if (dataVolume != null)
         {
             args.AddRange(["--data-volume", dataVolume, "--data-volume-format", "silkfs"]);
-            if (quota > 0) args.AddRange(["--data-quota-bytes", quota.ToString(CultureInfo.InvariantCulture)]);
+            args.AddRange(["--data-quota-bytes", quota.ToString(CultureInfo.InvariantCulture)]);
         }
         foreach (var option in Policy.GetProperty("cpuOptions").EnumerateArray())
             args.AddRange(["--cpu-opt", option.GetString()!]);
