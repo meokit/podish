@@ -1595,6 +1595,20 @@ public partial class SyscallManager
                         (uint)args[3], (uint)args[4], (uint)args[5]);
             }
 
+            // Filter original guest ABI numbers and full-width arguments, before any
+            // identity fast path, FUSE query, syscall conversion or dispatch.
+            if (fiberTask?.SeccompFilters != null &&
+                CheckSeccomp(fiberTask, number, args, frame != null ? frame->PcAfter : engine.InstructionPointer,
+                    out var denied))
+            {
+                if (!fiberTask.Exited)
+                {
+                    StoreSyscallResult(engine, fiberTask, frame, denied);
+                    if (fiberTask.PtraceSyscallCompleted()) engine.Yield();
+                }
+                return true;
+            }
+
             if (operation is X86SyscallNumbers.exit or X86SyscallNumbers.exit_group &&
                 fiberTask?.Ptrace is { } exitTrace && (exitTrace.Options & PtraceOptions.Exit) != 0 &&
                 exitTrace is not { Event: PtraceEvent.Exit })
