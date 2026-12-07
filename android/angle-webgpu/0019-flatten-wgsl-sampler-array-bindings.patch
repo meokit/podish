@@ -1,0 +1,119 @@
+--- a/src/compiler/translator/wgsl/TranslatorWGSL.cpp
++++ b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+@@ -1643,11 +1643,28 @@
+
+     constexpr std::string_view kPossibleElems = "xyzw";
+
+-    // MonomorphizeUnsupportedFunctions() and RewriteStructSamplers() ensure that this is a
+-    // reference to the global sampler.
++    // Sampler arrays are represented by separate global WGSL bindings. In GLES,
++    // sampler array subscripts are constant integral expressions.
+     TIntermSymbol *samplerNode = args[0]->getAsSymbolNode();
+-    // TODO(anglebug.com/389145696): this will fail if it's an array of samplers, which isn't yet
+-    // handled.
++    TIntermBinary *indexNode   = args[0]->getAsBinaryNode();
++    unsigned int arrayIndex   = 0;
++    bool isArrayElement       = false;
++    if (!samplerNode && indexNode && indexNode->getOp() == EOpIndexDirect)
++    {
++        TIntermSymbol *array = indexNode->getLeft()->getAsSymbolNode();
++        TIntermConstantUnion *index = indexNode->getRight()->getAsConstantUnion();
++        if (array && array->getType().isArray() && index)
++        {
++            arrayIndex = index->getBasicType() == EbtUInt
++                             ? index->getUConst(0)
++                             : static_cast<unsigned int>(index->getIConst(0));
++            if (arrayIndex < array->getType().getOutermostArraySize())
++            {
++                samplerNode    = array;
++                isArrayElement = true;
++            }
++        }
++    }
+     if (!samplerNode)
+     {
+         UNIMPLEMENTED();
+@@ -1660,13 +1677,29 @@
+     bool isProj = false;
+
+     auto setWgslTextureVarName = [&]() {
+-        wgslTextureVarName =
+-            BuildConcatenatedImmutableString(kAngleTexturePrefix, samplerNode->getName());
++        if (isArrayElement)
++        {
++            wgslTextureVarName = BuildConcatenatedImmutableString(
++                kAngleArrayTexturePrefix, arrayIndex, "_", samplerNode->getName());
++        }
++        else
++        {
++            wgslTextureVarName =
++                BuildConcatenatedImmutableString(kAngleTexturePrefix, samplerNode->getName());
++        }
+     };
+
+     auto setWgslSamplerVarName = [&]() {
+-        wgslSamplerVarName =
+-            BuildConcatenatedImmutableString(kAngleSamplerPrefix, samplerNode->getName());
++        if (isArrayElement)
++        {
++            wgslSamplerVarName = BuildConcatenatedImmutableString(
++                kAngleArraySamplerPrefix, arrayIndex, "_", samplerNode->getName());
++        }
++        else
++        {
++            wgslSamplerVarName =
++                BuildConcatenatedImmutableString(kAngleSamplerPrefix, samplerNode->getName());
++        }
+     };
+
+     auto setTextureSampleFunctionNameFromBias = [&]() {
+--- a/src/compiler/translator/wgsl/OutputUniformBlocks.cpp
++++ b/src/compiler/translator/wgsl/OutputUniformBlocks.cpp
+@@ -349,16 +349,38 @@
+             continue;
+         }
+
+-        // Note that this may output ignored symbols.
+-        output << kTextureSamplerBindingMarker << kAngleSamplerPrefix << declSymbol->getName()
+-               << " : ";
+-        WriteWgslSamplerType(output, declType, WgslSamplerTypeConfig::Sampler);
+-        output << ";\n";
++        // The linker removes unused declarations and assigns the flattened sampler
++        // and texture bindings according to the active uniform metadata.
++        if (declType.isArray())
++        {
++            ASSERT(!declType.isArrayOfArrays());
++            TType elementType = declType;
++            elementType.toArrayElementType();
++            for (unsigned int index = 0; index < declType.getOutermostArraySize(); ++index)
++            {
++                output << kTextureSamplerBindingMarker << kAngleArraySamplerPrefix << index
++                       << "_" << declSymbol->getName() << " : ";
++                WriteWgslSamplerType(output, elementType, WgslSamplerTypeConfig::Sampler);
++                output << ";\n";
+
+-        output << kTextureSamplerBindingMarker << kAngleTexturePrefix << declSymbol->getName()
+-               << " : ";
+-        WriteWgslSamplerType(output, declType, WgslSamplerTypeConfig::Texture);
+-        output << ";\n";
++                output << kTextureSamplerBindingMarker << kAngleArrayTexturePrefix << index
++                       << "_" << declSymbol->getName() << " : ";
++                WriteWgslSamplerType(output, elementType, WgslSamplerTypeConfig::Texture);
++                output << ";\n";
++            }
++        }
++        else
++        {
++            output << kTextureSamplerBindingMarker << kAngleSamplerPrefix << declSymbol->getName()
++                   << " : ";
++            WriteWgslSamplerType(output, declType, WgslSamplerTypeConfig::Sampler);
++            output << ";\n";
++
++            output << kTextureSamplerBindingMarker << kAngleTexturePrefix << declSymbol->getName()
++                   << " : ";
++            WriteWgslSamplerType(output, declType, WgslSamplerTypeConfig::Texture);
++            output << ";\n";
++        }
+     }
+
+     return true;
