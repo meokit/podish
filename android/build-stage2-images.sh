@@ -29,7 +29,6 @@ python3 "$script_dir/apply-patches.py" "$source_dir" "$redroid" 2>&1 | tee "$out
         system/vold/0002-bind-podish-app-specific-external-storage.patch \
         device/redroid/0001-configure-arm64-image.patch \
         external/perfetto/0001-omit-traced-probes-autostart.patch \
-        device/redroid/0003-select-arm64-only-webview.patch \
         device/redroid-prebuilts/0001-omit-physical-vulkan-drivers.patch \
         external/chromium-webview/0001-strip-unused-arm32-jni-before-signing.patch; do
         git -C "$source_dir/$(dirname "$patch")" apply --reverse --check "$script_dir/patches/$patch"
