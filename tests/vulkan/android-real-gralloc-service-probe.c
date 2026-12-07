@@ -96,7 +96,8 @@ static int allocate_service_buffer(struct service_buffer* buffer, int readback,
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     int present = argc == 2 && strcmp(argv[1], "--present") == 0;
-    CHECK(argc == 1 || present);
+    int orientation = argc == 2 && strcmp(argv[1], "--orientation") == 0;
+    CHECK(argc == 1 || present || orientation);
     void* nativewindow = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
     CHECK(nativewindow);
     const struct pgr1* (*getHandle)(const AHardwareBuffer*) = dlsym(nativewindow, "AHardwareBuffer_getNativeHandle");
@@ -186,16 +187,20 @@ int main(int argc, char** argv) {
                                 .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
-        VkImage invalid = 0;
-        native.producer |= 0x20; // CPU_WRITE is not the read-only consumer profile
-        CHECK(create(device, &ci, NULL, &invalid) != VK_SUCCESS && invalid == 0);
-        native.producer &= ~0x20ULL;
-        native.consumer ^= 2; // mismatched gralloc0/gralloc1 usage
-        CHECK(create(device, &ci, NULL, &invalid) != VK_SUCCESS && invalid == 0);
-        native.consumer ^= 2;
+        // The orientation gate is a normal render/readback only. Keep
+        // the separate historical usage-validation test unchanged.
+        if (!orientation) {
+            VkImage invalid = 0;
+            native.producer |= 0x20; // CPU_WRITE is not the read-only consumer profile
+            CHECK(create(device, &ci, NULL, &invalid) != VK_SUCCESS && invalid == 0);
+            native.producer &= ~0x20ULL;
+            native.consumer ^= 2; // mismatched gralloc0/gralloc1 usage
+            CHECK(create(device, &ci, NULL, &invalid) != VK_SUCCESS && invalid == 0);
+            native.consumer ^= 2;
+            line("PASS: CPU write/mismatched usage rejected");
+        }
         VK_CHECK(create(device, &ci, NULL, &buffer->image));
-        line("PASS: actual allocator handle imported into native optimal color image; CPU write/mismatched usage "
-             "rejected");
+        line("PASS: actual allocator handle imported into native optimal color image");
     }
     VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
     VkCommandPool pool = 0;
@@ -206,7 +211,7 @@ int main(int argc, char** argv) {
         struct service_buffer* buffer = &buffers[frame % total];
         VK_CHECK(acquire(device, buffer->image, buffer->retire, 0, 0));
         buffer->retire = -1;
-        CHECK(!stock_native_draw(loader, device, queue, pool, buffer->image, frame == 2, frame == 1));
+        CHECK(!stock_native_draw(loader, device, queue, pool, buffer->image, frame == 2, frame == 1, 0));
         int fd = -1;
         VK_CHECK(release(queue, 0, NULL, buffer->image, &fd));
         if (present) {
@@ -227,18 +232,11 @@ int main(int argc, char** argv) {
             void* pixels = NULL;
             CHECK(AHardwareBuffer_lock(buffer->ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &pixels) == 0 &&
                   pixels);
-            unsigned red = 0;
-            for (unsigned y = 0; y < 32; ++y)
-                for (unsigned x = 0; x < 32; ++x) {
-                    uint32_t px;
-                    memcpy(&px, (const uint8_t*)pixels + (y * buffer->desc.stride + x) * 4, 4);
-                    CHECK(px == 0xff0000ffu || px == 0xffff0000u);
-                    red += px == 0xff0000ffu;
-                }
-            CHECK(red == 288);
+            CHECK(stock_native_triangle_rows(pixels, buffer->desc.stride * 4, 0, 0));
+            line("PASS: exact AHardwareBuffer mapper triangle row order");
             CHECK(AHardwareBuffer_unlock(buffer->ahb, NULL) == 0);
             line("PASS: actual HIDL allocation -> public stock GPU draw -> release-copy -> actual mapper readback 288 "
-                 "red/736 blue");
+                 "red/736 quadrant pixels");
         }
     }
     if (present) {

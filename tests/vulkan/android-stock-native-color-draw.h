@@ -1,7 +1,43 @@
+#include <stdio.h>
+
+// Positive-height Vulkan viewport: NDC (-.75,-.75), (.75,-.75),
+// (0,.75) maps to pixel-space (4,4), (28,4), (16,28).
+// Check pixel centers, not just the invariant 288-red population. Neither
+// a vertically flipped copy nor an x/y transpose can pass this oracle.
+// Distinct corner colors also detect horizontal reflection, row/pitch
+// confusion and channel-order errors. Alternate the upper corners on frame
+// 1 so the expected image distinguishes publications, including LOAD.
+static uint32_t stock_native_corner(unsigned x, unsigned y, int alternate) {
+    if (y < 16)
+        return ((x < 16) != !!alternate) ? 0xffff0000u : 0xff00ff00u; // blue/green
+    return x < 16 ? 0xff00ffffu : 0xffffff00u;                        // yellow/cyan
+}
+
+static int stock_native_triangle_rows(const void* pixels, unsigned pitch, int alternate, int negativeViewport) {
+    unsigned red = 0;
+    for (unsigned y = 0; y < 32; ++y) {
+        for (unsigned x = 0; x < 32; ++x) {
+            // Coordinates are expressed in quarter pixels to avoid floating
+            // point or edge-rounding ambiguity. No sample lies on an edge.
+            unsigned px4 = 4 * x + 2, py4 = 4 * (negativeViewport ? 31 - y : y) + 2;
+            int inside = py4 > 16 && py4 < 112 && 2 * px4 > 32 + py4 - 16 && 2 * px4 < 224 - (py4 - 16);
+            uint32_t actual;
+            memcpy(&actual, (const unsigned char*)pixels + y * pitch + x * 4, 4);
+            uint32_t expected = inside ? 0xff0000ffu : stock_native_corner(x, y, alternate);
+            if (actual != expected) {
+                fprintf(stderr, "FAIL Vulkan row order at (%u,%u): got %#x expected %#x\n", x, y, actual, expected);
+                return 0;
+            }
+            red += inside;
+        }
+    }
+    return red == 288;
+}
+
 // Actual application-side Vulkan calls through Android's stock loader.
 // Imported optimal color attachment; implicit present layout transition.
 static int stock_native_draw(void* loader, VkDevice device, VkQueue queue, VkCommandPool pool, VkImage image,
-                             int preserve, int green) {
+                             int preserve, int alternate, int viewportMode) {
     enum { Side = 32 };
     LOAD(vkCreateImageView);
     LOAD(vkDestroyImageView);
@@ -21,6 +57,8 @@ static int stock_native_draw(void* loader, VkDevice device, VkQueue queue, VkCom
     LOAD(vkEndCommandBuffer);
     LOAD(vkCmdBeginRenderPass);
     LOAD(vkCmdEndRenderPass);
+    LOAD(vkCmdClearAttachments);
+    LOAD(vkCmdSetViewport);
     LOAD(vkCmdBindPipeline);
     LOAD(vkCmdDraw);
     LOAD(vkQueueSubmit);
@@ -75,7 +113,14 @@ static int stock_native_draw(void* loader, VkDevice device, VkQueue queue, VkCom
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                   .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
-    VkViewport viewport = {.width = Side, .height = Side, .maxDepth = 1};
+    // Mode 1: negative static viewport, mode 2: negative dynamic viewport.
+    // Clear rectangles remain in ordinary framebuffer coordinates.
+    VkViewport viewport = {
+        .y = viewportMode ? Side : 0, .width = Side, .height = viewportMode ? -Side : Side, .maxDepth = 1};
+    VkDynamicState viewportState = VK_DYNAMIC_STATE_VIEWPORT;
+    VkPipelineDynamicStateCreateInfo dynamic = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                                .dynamicStateCount = 1,
+                                                .pDynamicStates = &viewportState};
     VkRect2D scissor = {.extent = {Side, Side}};
     VkPipelineViewportStateCreateInfo vpi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
                                              .viewportCount = 1,
@@ -108,6 +153,7 @@ static int stock_native_draw(void* loader, VkDevice device, VkQueue queue, VkCom
                                         .pVertexInputState = &vsi,
                                         .pInputAssemblyState = &asi,
                                         .pViewportState = &vpi,
+                                        .pDynamicState = viewportMode == 2 ? &dynamic : NULL,
                                         .pRasterizationState = &rsi,
                                         .pMultisampleState = &msi,
                                         .pColorBlendState = &cbi,
@@ -127,7 +173,7 @@ static int stock_native_draw(void* loader, VkDevice device, VkQueue queue, VkCom
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
-    VkClearValue clear = {.color = {.float32 = {0, green ? 1 : 0, green ? 0 : 1, 1}}};
+    VkClearValue clear = {.color = {.float32 = {0, 0, 0, 1}}};
     VkRenderPassBeginInfo rpbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                                   .renderPass = pass,
                                   .framebuffer = frame,
@@ -136,8 +182,22 @@ static int stock_native_draw(void* loader, VkDevice device, VkQueue queue, VkCom
                                   .pClearValues = &clear};
     vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    if (!preserve)
+    if (viewportMode == 2)
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+    if (!preserve) {
+        for (unsigned y = 0; y < Side; y += Side / 2)
+            for (unsigned x = 0; x < Side; x += Side / 2) {
+                uint32_t rgba = stock_native_corner(x, y, alternate);
+                VkClearAttachment quadrant = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                              .colorAttachment = 0,
+                                              .clearValue.color.float32 = {(rgba & 255u) / 255.0f,
+                                                                           ((rgba >> 8) & 255u) / 255.0f,
+                                                                           ((rgba >> 16) & 255u) / 255.0f, 1}};
+                VkClearRect rect = {.rect = {{(int32_t)x, (int32_t)y}, {Side / 2, Side / 2}}, .layerCount = 1};
+                vkCmdClearAttachments(cmd, 1, &quadrant, 1, &rect);
+            }
         vkCmdDraw(cmd, 3, 1, 0, 0);
+    }
     vkCmdEndRenderPass(cmd);
     CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
 #ifdef PODISH_VK_STOCK_SYNC2_PRESENT

@@ -230,7 +230,7 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
 #endif
             CHECK(acquire(device, colorImages[k], retire[k], 0, 0) == VK_SUCCESS);
         retire[k] = -1;
-        CHECK(stock_native_draw(loader, device, queue, pool, colorImages[k], frame == 2, frame == 1) == 0);
+        CHECK(stock_native_draw(loader, device, queue, pool, colorImages[k], frame == 2, frame == 1, 0) == 0);
         int releaseFd = -1;
         CHECK(release(queue, 0, NULL, colorImages[k], &releaseFd) == VK_SUCCESS && releaseFd >= 0);
         struct pollfd ready = {releaseFd, POLLIN, 0};
@@ -253,15 +253,9 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
         const unsigned char* bytes =
             mmap(NULL, colorHandles[k]->data[8], PROT_READ, MAP_SHARED, colorHandles[k]->data[0], 0);
         CHECK(bytes != MAP_FAILED);
-        unsigned red = 0;
-        uint32_t background = frame == 1 ? 0xff00ff00u : 0xffff0000u;
-        for (unsigned y = 0; y < 32; ++y)
-            for (unsigned x = 0; x < 32; ++x) {
-                uint32_t px = *(const uint32_t*)(bytes + y * strides[k] * 4 + x * 4);
-                CHECK(px == 0xff0000ffu || px == background);
-                red += px == 0xff0000ffu;
-            }
-        CHECK(red == 288 && munmap((void*)bytes, colorHandles[k]->data[8]) == 0);
+        CHECK(stock_native_triangle_rows(bytes, strides[k] * 4, frame == 1, 0));
+        CHECK(munmap((void*)bytes, colorHandles[k]->data[8]) == 0);
+        line("PASS: exact Vulkan PGR1 triangle row order (wide top, narrow bottom)");
 #ifdef PODISH_VK_STOCK_PRESENT
         // A managed backing already has a real published GPU epoch. Test
         // the independent virtual acquire wait without presenting uninitialized bytes.
@@ -322,11 +316,38 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
 #ifdef PODISH_VK_STOCK_PRESENT
     struct pollfd retired = {retire[1], POLLIN, 0};
     CHECK(poll(&retired, 1, 5000) == 1 && (retired.revents & POLLIN));
+#ifdef PODISH_VK_STOCK_ORIENTATION_CAPTURE
+    // Keep the actual last GPU frame visible for a host-window screenshot.
+    // No extra publication, buffer write, or change to retirement ordering.
+    line("READY: Vulkan orientation screenshot (wide red top, blue/green above yellow/cyan)");
+    sleep(5);
+#endif
     podish_wayland_close();
     line("PASS: stock public Vulkan render into private optimal image -> GPU release copy -> three Wayland frames, "
          "retirement/reacquire");
 #else
-    line("PASS: stock color attachment GPU triangle, 288 red/736 blue or green, preserved LOAD after reacquire");
+    line("PASS: stock color attachment GPU triangle, 288 red/736 quadrant pixels, preserved LOAD after reacquire");
+    // A new private optimal image has no prior contents. Import the same
+    // published PGR1 into it, LOAD without drawing, then republish. This
+    // exercises the reverse buffer-to-image copy as well as release-copy.
+    close(retire[0]);
+    retire[0] = -1;
+    destroy(device, colorImages[0], NULL);
+    colorImages[0] = VK_NULL_HANDLE;
+    native.handle = colorHandles[0];
+    native.stride = strides[0];
+    CHECK(create(device, &ci, NULL, &colorImages[0]) == VK_SUCCESS);
+    CHECK(acquire(device, colorImages[0], -1, 0, 0) == VK_SUCCESS);
+    CHECK(stock_native_draw(loader, device, queue, pool, colorImages[0], 1, 0, 0) == 0);
+    CHECK(release(queue, 0, NULL, colorImages[0], &retire[0]) == VK_SUCCESS && retire[0] >= 0);
+    struct pollfd republished = {retire[0], POLLIN, 0};
+    CHECK(poll(&republished, 1, 5000) == 1 && (republished.revents & POLLIN) && !(republished.revents & POLLERR));
+    const unsigned char* rows =
+        mmap(NULL, colorHandles[0]->data[8], PROT_READ, MAP_SHARED, colorHandles[0]->data[0], 0);
+    CHECK(rows != MAP_FAILED);
+    CHECK(stock_native_triangle_rows(rows, strides[0] * 4, 0, 0));
+    CHECK(munmap((void*)rows, colorHandles[0]->data[8]) == 0);
+    line("PASS: published PGR1 reimport buffer-to-optimal and release-copy preserve every asymmetric pixel");
 #endif
     for (unsigned k = 0; k < 2; ++k) {
         if (retire[k] >= 0)
