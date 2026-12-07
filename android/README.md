@@ -177,6 +177,93 @@ The Linux export archives both ext4 images with numeric guest ownership and plac
 )
 ```
 
+## Full Stage 2 source image and physical Browser export
+
+Use a fresh output directory and a clean pinned external checkout for the
+formal product. Unlike the Stage 1 framework-only diagnostic, the complete
+build must keep dexpreopt enabled. The wrapper checks the pinned patch
+series, applies it, reverse-checks the five critical policies, checks
+`WITH_DEXPREOPT=true`, and builds both partitions together:
+
+```bash
+bash "$podish/android/build-stage2-images.sh" \
+    "$build_root/source" "$build_root/redroid-patches" \
+    "$build_root/stage2" "$(git -C "$podish" rev-parse HEAD)" 24
+```
+
+Record the resolved pinned `repo manifest -r`, each project revision, builder
+image digest, exact Podish commit, patch hash list, and logs alongside the
+output. Build from an archived, committed patch series rather than a moving
+working tree. Do not deploy a Stage 1 JAR or ODEX overlay on this image.
+
+The Podish-only `external/perfetto/0001` patch retains `traced` and its
+userspace tracing service. AOSP `base_system.mk` installs `traced_probes`
+and defaults `persist.traced.enable=1`; the two explicit starts in
+`perfetto.rc` caused an unsupported kernel tracing service to repeatedly
+abort. The patch removes those auto-starts, not the daemon binary or the
+other tracing services. Its existing `disabled` flag remains in place.
+
+Export the exact built images from a Linux environment that can mount ext4
+read-only (for example a privileged export-only container). The exporter
+preserves numeric ownership, file modes, symlinks, extended attributes and
+SELinux/capability metadata in the source tar; keeps the raw ext4 images;
+and physically trims the Browser tar before indexing, not by hiding files
+with OCI whiteouts:
+
+```bash
+bash "$podish/android/export-stage2-rootfs.sh" \
+    "$build_root/stage2/soong/target/product/redroid_arm64_only" \
+    "$build_root/stage2-artifacts"
+cd "$build_root/stage2-artifacts"
+sha256sum -c sha256.txt
+```
+
+The Native tar keeps WebView, SystemUI, QuickstepLauncher, fonts, core APEX
+and all source-built preoptimization artifacts. The Browser tar uses only
+the existing `trim-browser-rootfs.py` profile, including its whole WebView
+removal; it does not remove more libraries from either product. The static
+verifier requires eager Zygote, no traced-probes automatic start, no radio
+or Bluetooth simulator binary/stanza, retained guest input devices, and
+byte-identical critical system files in both tar exports. It reports the
+actual removed payload (which can differ from the old fixture's whiteout
+payload) and retained file capability counts. The tarfs runtime index
+represents regular files, directories and links, not Linux xattrs; the
+original partition and tar artifacts retain those metadata for audit.
+
+On the test host after checking the transferred SHA-256 manifest, index
+this new physical Browser tar as a one-layer ARM64 store, with no stock
+base or whiteout overlays:
+
+```bash
+python3 "$podish/android/prepare-stage2-browser-image.py" \
+    /path/to/stage2-artifacts/browser-rootfs.tar /new/browser-rootfs-image
+```
+
+The index tool checks every retained file offset, size, numeric owner,
+mode and symlink target against the tar. The source-built primary Zygote
+already uses eager preload; the legacy `prepare-browser-zygote-image.py`
+migration must **not** be applied to an already-eager Stage 2 tar. Graphics
+adapter and diagnostic-only launch layers, if needed, must be identified
+separately and not replace source-built framework, init, or vendor policy.
+
+For the existing Native lifecycle runner, prepare a new fixture with the
+full `native-rootfs.tar` and known matching guest graphics adapters:
+
+```bash
+python3 "$podish/android/prepare-stage2-native-fixture.py" \
+    /path/to/stage2-artifacts/native-rootfs.tar /new/native-fixture \
+    /path/to/graphics-fixture/services "$dotnet" "$cli"
+```
+
+The fixture adapter imports the entire source tar under the original
+runner's reference, supplies the actual source-built init and boringssl rc
+as required by the runner, and adds its diagnostic probe/logcat stanzas to
+a *copy* of the source init rc. It mounts only the independent HWC and
+Host GL adapters from the graphics fixture; it does not copy stock init,
+framework preopt files, libandroid_runtime, netd, vold, gralloc, or
+`gpu_config.sh` overrides. Run the unchanged Native runner on independent
+fresh clones, without `--framework-overlay`, serially for ANGLE and Zink.
+
 ## Attempt a boot
 
 Run from the Podish checkout after building [`Podish.Cli` with AArch64 support](../docs/aarch64-guests.md). The command uses `JitMode=exact`, which requires building the CLI with `-p:AArch64Jit=ON`. ReDroid imports startup properties from init’s command line. `androidboot.podish=1` selects the guest’s single mount namespace and `androidboot.use_memfd=1` selects memfd for Android shared memory. The diagnostic uses a 320 × 540 display at 120 dpi and 8 fps.

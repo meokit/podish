@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Check the physical Browser profile against the matching full Native tar."""
+import argparse
+import hashlib
+import importlib.util
+import json
+from pathlib import Path, PurePosixPath
+import re
+import tarfile
+
+
+def load_script(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+trim = load_script('trim-browser-rootfs')
+zygote = load_script('prepare-browser-zygote-image')
+CRITICAL = (
+    'system/bin/init',
+    'system/framework/services.jar',
+    *(f'system/framework/oat/arm64/services.{suffix}' for suffix in ('art', 'odex', 'vdex')),
+    'system/system_ext/priv-app/SystemUI/SystemUI.apk',
+    'system/system_ext/priv-app/Launcher3QuickStep/Launcher3QuickStep.apk',
+    'system/etc/selinux/plat_file_contexts',
+    'vendor/etc/selinux/vendor_file_contexts',
+    'system/etc/init/hw/init.zygote64.rc',
+    'system/etc/init/perfetto.rc',
+    'vendor/etc/init/redroid.common.rc',
+    'system/bin/vold',
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def members(archive):
+    result = {}
+    for member in archive:
+        name = trim.archive_path(member.name)
+        require(name not in result, f'Duplicate tar entry: {name}')
+        require(not any(part.startswith('.wh.') for part in PurePosixPath(name).parts),
+                f'Unexpected whiteout: {name}')
+        result[name] = member
+    return result
+
+
+def read(archive, entries, name):
+    member = entries.get(name)
+    require(member is not None and member.isfile() and member.size > 0, f'Missing regular file: {name}')
+    return archive.extractfile(member).read()
+
+
+def metadata(member):
+    # Compare extended attributes as well as permissions, links and identity.
+    attrs = {k: v for k, v in member.pax_headers.items()
+             if k.startswith(('SCHILY.xattr.', 'LIBARCHIVE.xattr.', 'SCHILY.acl.', 'RHT.'))}
+    return (member.type, member.mode, member.uid, member.gid, member.size,
+            member.linkname, member.devmajor, member.devminor, attrs)
+
+
+def verify(native_path, browser_path):
+    with tarfile.open(native_path, 'r:') as native, tarfile.open(browser_path, 'r:') as browser:
+        n, b = members(native), members(browser)
+        removed = {name for name in n if trim.is_removed(name)}
+        expected = (set(n) - removed) | set(trim.PROFILE_FILES)
+        require(set(b) == expected, 'Unexpected Browser paths or missing retained entries')
+        require(any(name.startswith('system/product/app/webview/') and name.endswith('.apk') for name in n),
+                'Native WebView APK is missing')
+        require(native_path.stat().st_size > browser_path.stat().st_size, 'Browser tar did not shrink')
+        for name in set(n) & set(b) - {trim.VENDOR_PROPERTIES, *trim.PROFILE_FILES}:
+            require(metadata(n[name]) == metadata(b[name]), f'Changed retained metadata: {name}')
+        require(read(browser, b, trim.VENDOR_PROPERTIES) == trim.update_properties(read(native, n, trim.VENDOR_PROPERTIES)),
+                'Incorrect Browser properties')
+        for name, contents in trim.PROFILE_FILES.items():
+            require(read(browser, b, name) == contents, f'Incorrect Browser profile: {name}')
+        hashes = {}
+        for name in CRITICAL:
+            src = read(native, n, name)
+            require(src == read(browser, b, name), f'Critical file differs: {name}')
+            hashes[name] = hashlib.sha256(src).hexdigest()
+        init = read(native, n, 'system/bin/init')
+        require(init.startswith(b'\x7fELF\x02\x01') and int.from_bytes(init[18:20], 'little') == 183,
+                'init is not AArch64 ELF')
+        require(b'lmkd is disabled in the Podish guest\0' in init, 'init lacks source-built LMKD guard')
+        rc = read(native, n, 'system/etc/init/hw/init.zygote64.rc')
+        require(zygote.STOCK_COMMAND in rc.splitlines() and zygote.LAZY_OPTION not in rc,
+                'Primary Zygote is not eager')
+        perfetto = read(native, n, 'system/etc/init/perfetto.rc')
+        require(not re.search(rb'^\s*start traced_probes\s*$', perfetto, re.M), 'traced_probes auto-start remains')
+        require(re.search(rb'^\s*start traced\s*$', perfetto, re.M), 'traced userspace service disabled')
+        redroid = read(native, n, 'vendor/etc/init/redroid.common.rc')
+        require(not re.search(rb'\brm\s+-rf\s+/dev/input\b', redroid), 'Input devices removed on boot')
+        forbidden = {'rild', 'rild.rc', 'android.hardware.bluetooth@1.1-service.sim', 'android.hardware.bluetooth@1.1-service.sim.rc'}
+        require(not any(PurePosixPath(name).name in forbidden for name in n), 'Removed radio or Bluetooth simulator still installed')
+        for prefix in ('system/apex/', 'system/fonts/'):
+            require(any(name.startswith(prefix) and m.isfile() for name, m in n.items()), f'Missing {prefix}')
+        return {
+            'native_tar_bytes': native_path.stat().st_size,
+            'browser_tar_bytes': browser_path.stat().st_size,
+            'native_entries': len(n), 'browser_entries': len(b),
+            'physical_removed_entries': len(removed),
+            'physical_removed_payload_bytes': sum(n[name].size for name in removed),
+            'whiteouts': 0,
+            'critical_sha256': hashes,
+            'native_capability_entries': sum(any('security.capability' in key for key in m.pax_headers) for m in n.values()),
+            'browser_capability_entries': sum(any('security.capability' in key for key in m.pax_headers) for m in b.values()),
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('native', type=Path)
+    parser.add_argument('browser', type=Path)
+    args = parser.parse_args()
+    print(json.dumps(verify(args.native, args.browser), indent=2, sort_keys=True))
+
+
+if __name__ == '__main__':
+    main()
