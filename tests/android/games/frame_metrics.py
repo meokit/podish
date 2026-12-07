@@ -1,7 +1,8 @@
 """Offline statistics for *actual*, strictly ordered, uniquely presented frames.
 
-The producer is external. Neither the boot runner nor this parser claims to
-collect application frames. Do not feed it screenshot/refresh/canvas poll times.
+The producer is external to this parser. Q03 SurfaceFlinger collection is
+separate; app-produced and layer-presented timestamps are distinct sources.
+Do not feed it screenshot/refresh/canvas poll times.
 """
 import argparse
 import csv
@@ -17,7 +18,7 @@ def calculate(rows, start_ns, end_ns, target_fps):
     frames = []
     for value in rows:
         ts = int(value)
-        if ts in INVALID_TS:
+        if not 0 < ts < INVALID_TS[1]:
             raise ValueError("Invalid/pending timestamp")
         if frames and ts <= frames[-1]:
             raise ValueError("Frame sequence must be strictly ordered and deduplicated by producer")
