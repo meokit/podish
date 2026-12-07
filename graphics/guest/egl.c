@@ -32,12 +32,14 @@
 #define PG_PLATFORM_ANDROID 0x3141
 #define PG_NATIVE_BUFFER_ANDROID 0x3140
 #define PG_ANDROID_RGBA_8888 1
+#define PG_ANDROID_RGBX_8888 2
 #define PG_ANDROID_RECORDABLE 0x3142
 #define PG_ANDROID_FRAMEBUFFER_TARGET 0x3147
 #define PG_SYNC_NATIVE_FENCE 0x3144
 #define PG_SYNC_NATIVE_FENCE_FD 0x3145
 #define PG_SYNC_NATIVE_FENCE_SIGNALED 0x3146
 #define PG_CONFIG ((EGLConfig)(uintptr_t)1)
+#define PG_OPAQUE_CONFIG ((EGLConfig)(uintptr_t)2)
 #define PG_MAX_SIZE 4096
 #define PG_LINUX_DMA_BUF 0x3270
 #define PG_DMA_FOURCC 0x3271
@@ -54,6 +56,7 @@ enum surface_kind { PBUFFER, FBDEV, WAYLAND, FBDEV_PBUFFER, GBM, ANDROID_WINDOW 
 struct context {
     uint32_t id;
     EGLint version;
+    int opaque;
     struct context* next;
 };
 struct surface {
@@ -61,6 +64,7 @@ struct surface {
     enum surface_kind kind;
     int width, height;
     int references, deleted;
+    int opaque;
     struct pg_wayland* window;
     void* gbm_window;
 #if defined(PODISH_ANDROID_WINDOW)
@@ -90,6 +94,7 @@ struct display {
     int managed_gbm;
     int initialized;
     EGLint renderable, surface_types, conformant, presentation, native_visual;
+    EGLint opaque_surfaces;
     struct context* contexts;
     struct surface* surfaces;
     struct image* images;
@@ -395,8 +400,12 @@ EGLBoolean eglInitialize(EGLDisplay display, EGLint* major, EGLint* minor) {
         d->conformant = -1;
         d->presentation = 0;
         d->native_visual = PG_ANDROID_RGBA_8888;
+        // Optional appended capability. Legacy hosts (including Browser)
+        // never write it, so their original single-config ABI is unchanged.
+        d->opaque_surfaces = 0;
         if (pg_gl(PG_INIT, PG_ABI, pg_ptr(&d->renderable), pg_ptr(&d->surface_types), pg_ptr(&d->conformant),
-                  pg_ptr(&d->presentation), pg_ptr(&d->native_visual), PG_ASYNC_FENCE_ABI) != PG_ABI)
+                  pg_ptr(&d->presentation), pg_ptr(&d->native_visual), PG_ASYNC_FENCE_ABI,
+                  pg_ptr(&d->opaque_surfaces)) != PG_ABI)
             return fail(EGL_NOT_INITIALIZED);
         if (d->conformant < 0)
             d->conformant = d->renderable;
@@ -503,21 +512,36 @@ const char* eglQueryString(EGLDisplay display, EGLint name) {
     }
 }
 
-static EGLint config_attribute(const struct display* display, EGLint attr) {
+static int valid_config(const struct display* d, EGLConfig config) {
+    return config == PG_CONFIG ||
+           (config == PG_OPAQUE_CONFIG &&
+            (d->opaque_surfaces == EGL_PBUFFER_BIT || d->opaque_surfaces == (EGL_PBUFFER_BIT | EGL_WINDOW_BIT)));
+}
+
+static int opaque_android_window_supported(const struct display* d) {
+    return (d->opaque_surfaces & EGL_WINDOW_BIT) && android_window_supported(d) &&
+           (d->presentation & PG_PRESENT_ANDROID_LINEAR);
+}
+
+static EGLint config_attribute(const struct display* display, EGLConfig config, EGLint attr) {
+    const int opaque = config == PG_OPAQUE_CONFIG;
     switch (attr) {
     case EGL_CONFIG_ID:
-        return 1;
+        return opaque ? 2 : 1;
     case EGL_RED_SIZE:
     case EGL_GREEN_SIZE:
     case EGL_BLUE_SIZE:
-    case EGL_ALPHA_SIZE:
     case EGL_STENCIL_SIZE:
         return 8;
+    case EGL_ALPHA_SIZE:
+        return opaque ? 0 : 8;
     case EGL_DEPTH_SIZE:
         return 24;
     case EGL_BUFFER_SIZE:
-        return 32;
+        return opaque ? 24 : 32;
     case EGL_SURFACE_TYPE:
+        if (opaque)
+            return EGL_PBUFFER_BIT | (opaque_android_window_supported(display) ? EGL_WINDOW_BIT : 0);
         return display->surface_types &
                (display->platform == PG_PLATFORM_SURFACELESS ||
                         ((display->presentation & PG_PRESENT_LINEAR) && display->platform != PG_PLATFORM_WAYLAND &&
@@ -529,6 +553,8 @@ static EGLint config_attribute(const struct display* display, EGLint attr) {
     case EGL_CONFORMANT:
         return display->conformant;
     case EGL_NATIVE_VISUAL_ID:
+        if (opaque)
+            return opaque_android_window_supported(display) ? PG_ANDROID_RGBX_8888 : 0;
         if (display->platform == PG_PLATFORM_ANDROID)
             return display->native_visual;
         return display->platform == PG_PLATFORM_GBM ? PG_GBM_ARGB8888 : 0;
@@ -572,35 +598,44 @@ static EGLint config_attribute(const struct display* display, EGLint attr) {
     }
 }
 
-static EGLBoolean write_config(EGLConfig* configs, EGLint size, EGLint* count, int matches) {
+static EGLBoolean write_configs(EGLConfig* configs, EGLint size, EGLint* count, int rgba, int opaque) {
     if (!count || size < 0)
         return fail(EGL_BAD_PARAMETER);
-    if (!configs)
-        *count = matches;
-    else if (matches && size > 0) {
-        configs[0] = PG_CONFIG;
-        *count = 1;
-    } else
-        *count = 0;
+    if (!configs) {
+        *count = rgba + opaque;
+        return EGL_TRUE;
+    }
+    *count = 0;
+    // Keep the existing RGBA config first, including for A>=0 minimum
+    // requests. Clients needing exact A=0 can inspect all matches.
+    if (rgba && *count < size)
+        configs[(*count)++] = PG_CONFIG;
+    if (opaque && *count < size)
+        configs[(*count)++] = PG_OPAQUE_CONFIG;
     return EGL_TRUE;
 }
 
 EGLBoolean eglGetConfigs(EGLDisplay display, EGLConfig* configs, EGLint size, EGLint* count) {
     WITH_LOCK;
-    return lookup(display, 1) && write_config(configs, size, count, 1);
+    struct display* d = lookup(display, 1);
+    return d && write_configs(configs, size, count, 1, valid_config(d, PG_OPAQUE_CONFIG));
 }
 
-EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint* attribs, EGLConfig* configs, EGLint size, EGLint* count) {
-    WITH_LOCK;
-    struct display* d = lookup(display, 1);
-    if (!d)
-        return EGL_FALSE;
-    int matches = 1;
+static int config_matches(const struct display* d, EGLConfig config, const EGLint* attribs, int* matches) {
+    // EGL defaults EGL_SURFACE_TYPE to EGL_WINDOW_BIT. Preserve the old
+    // RGBA-only adapter behavior, but do not return a pbuffer-only opaque
+    // config for an implicit Android window request.
+    int has_surface_type = 0, has_config_id = 0;
+    *matches = 1;
     for (const EGLint* a = attribs; a && *a != EGL_NONE; a += 2) {
-        const EGLint key = a[0], requested = a[1], actual = config_attribute(d, key);
+        const EGLint key = a[0], requested = a[1], actual = config_attribute(d, config, key);
+        if (key == EGL_SURFACE_TYPE)
+            has_surface_type = 1;
+        if (key == EGL_CONFIG_ID && requested != EGL_DONT_CARE)
+            has_config_id = 1;
         if (key == EGL_MATCH_NATIVE_PIXMAP) {
             if (requested != EGL_NONE)
-                matches = 0;
+                *matches = 0;
             continue;
         }
         if (actual < 0)
@@ -619,19 +654,34 @@ EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint* attribs, EGLConfig*
         case EGL_SAMPLE_BUFFERS:
         case EGL_LUMINANCE_SIZE:
         case EGL_ALPHA_MASK_SIZE:
-            matches &= actual >= requested;
+            *matches &= actual >= requested;
             break;
         case EGL_SURFACE_TYPE:
         case EGL_RENDERABLE_TYPE:
         case EGL_CONFORMANT:
-            matches &= (actual & requested) == requested;
+            *matches &= (actual & requested) == requested;
             break;
         default:
-            matches &= actual == requested;
+            *matches &= actual == requested;
             break;
         }
     }
-    return write_config(configs, size, count, matches);
+    if (config == PG_OPAQUE_CONFIG && android_window_supported(d) && !opaque_android_window_supported(d) &&
+        !has_surface_type && !has_config_id)
+        *matches = 0;
+    return EGL_TRUE;
+}
+
+EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint* attribs, EGLConfig* configs, EGLint size, EGLint* count) {
+    WITH_LOCK;
+    struct display* d = lookup(display, 1);
+    if (!d)
+        return EGL_FALSE;
+    int rgba, opaque = 0;
+    if (!config_matches(d, PG_CONFIG, attribs, &rgba) ||
+        (valid_config(d, PG_OPAQUE_CONFIG) && !config_matches(d, PG_OPAQUE_CONFIG, attribs, &opaque)))
+        return EGL_FALSE;
+    return write_configs(configs, size, count, rgba, opaque);
 }
 
 EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config, EGLint attribute, EGLint* value) {
@@ -639,11 +689,11 @@ EGLBoolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config, EGLint attri
     struct display* d = lookup(display, 1);
     if (!d)
         return EGL_FALSE;
-    if (config != PG_CONFIG)
+    if (!valid_config(d, config))
         return fail(EGL_BAD_CONFIG);
     if (!value)
         return fail(EGL_BAD_PARAMETER);
-    EGLint actual = config_attribute(d, attribute);
+    EGLint actual = config_attribute(d, config, attribute);
     if (actual < 0)
         return fail(EGL_BAD_ATTRIBUTE);
     *value = actual;
@@ -663,7 +713,7 @@ EGLContext eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext sha
     if (!d)
         return EGL_NO_CONTEXT;
     int managed = config == NULL && (d->managed_gbm || android_managed_supported(d));
-    if (config != PG_CONFIG && !managed)
+    if (!valid_config(d, config) && !managed)
         return (fail(EGL_BAD_CONFIG), EGL_NO_CONTEXT);
     if (share && !lookup_context(d, share))
         return EGL_NO_CONTEXT;
@@ -692,13 +742,15 @@ EGLContext eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext sha
     struct context* c = calloc(1, sizeof(*c));
     if (!c)
         return (fail(EGL_BAD_ALLOC), EGL_NO_CONTEXT);
-    int id = pg_gl(PG_CREATE_CONTEXT, pg_ptr(share), managed, version, flags);
+    const int opaque = config == PG_OPAQUE_CONFIG;
+    int id = pg_gl(PG_CREATE_CONTEXT, pg_ptr(share), managed, version, flags, opaque);
     if (!called(id)) {
         free(c);
         return EGL_NO_CONTEXT;
     }
     c->id = (uint32_t)id;
     c->version = version;
+    c->opaque = opaque;
     c->next = d->contexts;
     d->contexts = c;
     return (EGLContext)(uintptr_t)c->id;
@@ -734,7 +786,7 @@ EGLBoolean eglQueryContext(EGLDisplay display, EGLContext context, EGLint attrib
         *value = EGL_OPENGL_ES_API;
         break;
     case EGL_CONFIG_ID:
-        *value = 1;
+        *value = (*link)->opaque ? 2 : 1;
         break;
     case EGL_RENDER_BUFFER:
         *value = pg_ptr(context) == current_context && current_draw ? EGL_BACK_BUFFER : EGL_NONE;
@@ -756,20 +808,25 @@ static int fb_size(int* width, int* height) {
 }
 
 static EGLSurface make_surface(struct display* d, enum surface_kind kind, int width, int height,
-                               struct pg_wayland* window) {
+                               struct pg_wayland* window, int opaque) {
     struct surface* s = calloc(1, sizeof(*s));
     if (!s) {
         pg_wayland_destroy(window);
         return (fail(EGL_BAD_ALLOC), EGL_NO_SURFACE);
     }
-    int id = pg_gl(PG_CREATE_SURFACE, (uint32_t)width, (uint32_t)height, (uint32_t)kind);
+    int id = pg_gl(PG_CREATE_SURFACE, (uint32_t)width, (uint32_t)height, (uint32_t)kind, opaque);
     if (!called(id)) {
         pg_wayland_destroy(window);
         free(s);
         return EGL_NO_SURFACE;
     }
-    *s = (struct surface){
-        .id = (uint32_t)id, .kind = kind, .width = width, .height = height, .window = window, .next = d->surfaces};
+    *s = (struct surface){.id = (uint32_t)id,
+                          .kind = kind,
+                          .width = width,
+                          .height = height,
+                          .window = window,
+                          .opaque = opaque,
+                          .next = d->surfaces};
     d->surfaces = s;
     return (EGLSurface)(uintptr_t)s->id;
 }
@@ -802,10 +859,12 @@ static EGLSurface make_gbm_surface(struct display* display, void* native) {
 }
 
 #if defined(PODISH_ANDROID_WINDOW)
-static EGLSurface make_android_surface(struct display* display, void* native) {
+static EGLSurface make_android_surface(struct display* display, void* native, int opaque) {
     int width, height;
     struct pg_android_window* window = pg_android_window_open(
-        native, &width, &height, display->presentation & PG_PRESENT_ANDROID_LINEAR ? display->native_visual : 0,
+        native, &width, &height,
+        opaque ? PG_ANDROID_RGBX_8888
+               : (display->presentation & PG_PRESENT_ANDROID_LINEAR ? display->native_visual : 0),
         (display->presentation & PG_PRESENT_ANDROID_FENCE) != 0);
     if (!window)
         return (fail(EGL_BAD_NATIVE_WINDOW), EGL_NO_SURFACE);
@@ -814,7 +873,7 @@ static EGLSurface make_android_surface(struct display* display, void* native) {
         pg_android_window_close(window);
         return (fail(EGL_BAD_ALLOC), EGL_NO_SURFACE);
     }
-    int id = pg_gl(PG_CREATE_ANDROID_WINDOW, width, height);
+    int id = pg_gl(PG_CREATE_ANDROID_WINDOW, width, height, opaque);
     if (id <= 0) {
         pg_android_window_close(window);
         free(surface);
@@ -822,6 +881,7 @@ static EGLSurface make_android_surface(struct display* display, void* native) {
     }
     *surface = (struct surface){.id = (uint32_t)id,
                                 .kind = ANDROID_WINDOW,
+                                .opaque = opaque,
                                 .width = width,
                                 .height = height,
                                 .android_window = window,
@@ -837,9 +897,9 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, EGLNativ
     struct display* d = lookup(display, 1);
     if (!d)
         return EGL_NO_SURFACE;
-    if (config != PG_CONFIG)
+    if (!valid_config(d, config))
         return (fail(EGL_BAD_CONFIG), EGL_NO_SURFACE);
-    if (!(config_attribute(d, EGL_SURFACE_TYPE) & EGL_WINDOW_BIT))
+    if (!(config_attribute(d, config, EGL_SURFACE_TYPE) & EGL_WINDOW_BIT))
         return (fail(EGL_BAD_MATCH), EGL_NO_SURFACE);
     for (const EGLint* a = attribs; a && *a != EGL_NONE; a += 2)
         if (a[0] != EGL_RENDER_BUFFER || a[1] != EGL_BACK_BUFFER)
@@ -847,7 +907,7 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, EGLNativ
 
 #if defined(PODISH_ANDROID_WINDOW)
     if (d->platform == PG_PLATFORM_ANDROID)
-        return make_android_surface(d, native);
+        return make_android_surface(d, native, config == PG_OPAQUE_CONFIG);
 #endif
     if (d->platform == PG_PLATFORM_GBM)
         return make_gbm_surface(d, (void*)(uintptr_t)native);
@@ -861,13 +921,13 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, EGLNativ
             pg_wayland_destroy(window);
             return (fail(EGL_BAD_NATIVE_WINDOW), EGL_NO_SURFACE);
         }
-        return make_surface(d, WAYLAND, width, height, window);
+        return make_surface(d, WAYLAND, width, height, window, 0);
     }
     if (d->platform == PG_PLATFORM_SURFACELESS)
         return (fail(EGL_BAD_MATCH), EGL_NO_SURFACE);
     if (!called(fb_size(&width, &height)))
         return EGL_NO_SURFACE;
-    return make_surface(d, FBDEV, width, height, NULL);
+    return make_surface(d, FBDEV, width, height, NULL, 0);
 }
 
 EGLSurface eglCreatePlatformWindowSurface(EGLDisplay d, EGLConfig c, void* native, const EGLAttrib* a) {
@@ -886,7 +946,7 @@ EGLSurface eglCreatePbufferSurface(EGLDisplay display, EGLConfig config, const E
     struct display* d = lookup(display, 1);
     if (!d)
         return EGL_NO_SURFACE;
-    if (config != PG_CONFIG)
+    if (!valid_config(d, config))
         return (fail(EGL_BAD_CONFIG), EGL_NO_SURFACE);
     int width = 1, height = 1;
     for (const EGLint* a = attribs; a && *a != EGL_NONE; a += 2) {
@@ -912,7 +972,10 @@ EGLSurface eglCreatePbufferSurface(EGLDisplay display, EGLConfig config, const E
     const char* present = getenv("PODISH_EGL_FBDEV_PBUFFER");
     if (d->platform != PG_PLATFORM_WAYLAND && present && strcmp(present, "1") == 0)
         kind = FBDEV_PBUFFER;
-    return make_surface(d, kind, width, height, NULL);
+    const int opaque = config == PG_OPAQUE_CONFIG;
+    if (opaque && kind != PBUFFER)
+        return (fail(EGL_BAD_MATCH), EGL_NO_SURFACE);
+    return make_surface(d, kind, width, height, NULL, opaque);
 }
 
 EGLBoolean eglDestroySurface(EGLDisplay display, EGLSurface handle) {
@@ -964,7 +1027,7 @@ EGLBoolean eglQuerySurface(EGLDisplay display, EGLSurface handle, EGLint attribu
         *value = attribute == EGL_WIDTH ? s->width : s->height;
         break;
     case EGL_CONFIG_ID:
-        *value = 1;
+        *value = s->opaque ? 2 : 1;
         break;
     case EGL_LARGEST_PBUFFER:
     case EGL_MIPMAP_TEXTURE:

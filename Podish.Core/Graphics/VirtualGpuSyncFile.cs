@@ -10,7 +10,7 @@ namespace Podish.Core.Graphics;
 
 /// <summary>Backend-neutral completion: CPU or GPU signals once; a timeline identity is optional.</summary>
 internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timeline = null, uint ring = 0,
-    ulong sequence = 0, bool signaled = false)
+    ulong sequence = 0, bool signaled = false, bool externallyTimestamped = false)
 {
     private readonly object _gate = new();
     private readonly object? _timeline = timeline;
@@ -117,7 +117,9 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
     {
         lock (_gate)
         {
-            if (_status == 0 && _dependencies == null) return this;
+            // A presentation backend may report an already elapsed hardware
+            // timestamp after the callback/BO retirement has arrived.
+            if (_status == 0 && _dependencies == null && !externallyTimestamped) return this;
             if (_status == 1) return _timestampNs >= timestamp ? this : completed;
             return null;
         }
@@ -154,6 +156,30 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
     }
 
     internal void Signal() => Complete(1);
+
+    // Host-only: exact output timestamp, not the delivery/retirement time.
+    // Guest ioctl callers cannot supply a timestamp.
+    internal void SignalAt(ulong timestampNs)
+    {
+        if (!externallyTimestamped || timestampNs == 0 || timestampNs > MonotonicNanoseconds())
+        {
+            Fail();
+            return;
+        }
+        Complete(1, timestampNs);
+    }
+
+    // HWC2-on-1 also uses HWC1 retire as a safe-reuse dependency.
+    // A discarded replacement is not a GPU error, and has no display time.
+    // Only the host retirement path may complete successfully with zero;
+    // guest SIGNAL and other ordinary fences always use their actual time.
+    internal void SignalDiscardedRetirement()
+    {
+        if (!externallyTimestamped)
+            throw new InvalidOperationException("Not an externally timestamped fence.");
+        Complete(1, 0);
+    }
+
     internal void Fail() => Complete(-(int)Errno.EIO);
 
     private void Complete(int status, ulong? timestampNs = null)
@@ -202,7 +228,7 @@ internal static class VirtualGpuSyncFile
     internal static int CreateGuestReleaseFence(FiberTask task, ulong arg)
     {
         Span<byte> result = stackalloc byte[4];
-        var fence = new VirtualGpuFence(task.CommonKernel);
+        var fence = new VirtualGpuFence(task.CommonKernel, externallyTimestamped: true);
         return WriteFd(task, arg, result, 0, CreateFenceFd(task, fence, guestSignal: true));
     }
 
@@ -248,6 +274,9 @@ internal static class VirtualGpuSyncFile
     }
 
     internal static VirtualGpuFence? GetFence(LinuxFile? file) => (file?.OpenedInode as FenceInode)?.Fence;
+
+    internal static VirtualGpuFence? GetGuestReleaseFence(LinuxFile? file) =>
+        file?.OpenedInode is FenceInode { GuestSignal: true } inode && !inode.Fence.Signaled ? inode.Fence : null;
 
     private sealed class FenceInode : Inode, ITaskWaitSource, IPollNotificationSource
     {

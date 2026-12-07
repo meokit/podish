@@ -115,7 +115,7 @@ internal sealed unsafe partial class KmsEglOutput
 
     private bool PresentTexture(TextureBo buffer)
     {
-        if (_window.CanPresent?.Invoke() == false) return true;
+        if (_window.CanPresent?.Invoke() == false) return false;
         using var binding = BindTextureContext(_surface);
         Require(_waitSync(_angle.Display, buffer.ProducerFence, 0) != 0, "wait for compositor rendering");
         if (_readFramebuffer == 0)

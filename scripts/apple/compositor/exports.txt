@@ -4,6 +4,8 @@ _podish_compositor_create
 _podish_compositor_destroy
 _podish_compositor_draw
 _podish_compositor_end
+_podish_compositor_end_with_feedback
+_podish_compositor_take_feedback
 _podish_compositor_last_error
 _podish_compositor_resize
 _podish_compositor_texture_create

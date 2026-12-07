@@ -28,7 +28,7 @@
         }                                                                                                              \
     } while (0)
 enum { WIDTH = 97, HEIGHT = 63, PITCH = 512, SLOTS = 3, FRAMES = 8 };
-enum { RGBA = 1, BGRA = 5, ARGB = 0x34325241, ABGR = 0x34324241 };
+enum { RGBA = 1, RGBX = 2, BGRA = 5, ARGB = 0x34325241, ABGR = 0x34324241, XBGR = 0x34324258 };
 static int visual;
 static uint32_t fourcc;
 struct slot {
@@ -245,14 +245,45 @@ int main(void) {
     int read = getenv("PODISH_TEST_READER") != NULL;
     CHECK(ext && !strstr(ext, "EGL_KHR_no_config_context"));
     CHECK(strstr(ext, "EGL_ANDROID_image_native_buffer")); // Native capability, not a test switch.
-    EGLConfig config;
+    EGLConfig config, rgba_config;
     EGLint n;
-    const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
-    CHECK(eglChooseConfig(d, attrs, &config, 1, &n) && n == 1);
-    CHECK(eglGetConfigAttrib(d, config, EGL_NATIVE_VISUAL_ID, &visual) && (visual == RGBA || visual == BGRA));
-    if (getenv("PODISH_EXPECT_RGBA"))
+    const int opaque = getenv("PODISH_TEST_OPAQUE") != NULL;
+    const EGLint attrs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_ALPHA_SIZE, 8, EGL_NONE};
+    CHECK(eglChooseConfig(d, attrs, &rgba_config, 1, &n) && n == 1);
+    config = rgba_config;
+    if (opaque) {
+        EGLConfig matches[8];
+        const EGLint exact[] = {EGL_SURFACE_TYPE,
+                                EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+                                EGL_RENDERABLE_TYPE,
+                                0x40,
+                                EGL_RED_SIZE,
+                                8,
+                                EGL_GREEN_SIZE,
+                                8,
+                                EGL_BLUE_SIZE,
+                                8,
+                                EGL_DEPTH_SIZE,
+                                16,
+                                EGL_ALPHA_SIZE,
+                                0,
+                                EGL_NONE};
+        CHECK(eglChooseConfig(d, exact, matches, 8, &n));
+        config = NULL;
+        for (int i = 0; i < n; ++i) {
+            EGLint alpha;
+            CHECK(eglGetConfigAttrib(d, matches[i], EGL_ALPHA_SIZE, &alpha));
+            if (alpha == 0)
+                config = matches[i];
+        }
+        CHECK(config && config != rgba_config);
+    }
+    CHECK(eglGetConfigAttrib(d, config, EGL_NATIVE_VISUAL_ID, &visual) &&
+          (opaque ? visual == RGBX : (visual == RGBA || visual == BGRA)));
+    if (!opaque && getenv("PODISH_EXPECT_RGBA"))
         CHECK(visual == RGBA);
-    fourcc = visual == RGBA ? ABGR : ARGB;
+    fourcc = visual == RGBX ? XBGR : (visual == RGBA ? ABGR : ARGB);
     int gpu = open("/dev/podish-gpu", O_RDWR | O_CLOEXEC);
     uint32_t page = 0;
     CHECK(gpu >= 0 && ioctl(gpu, 0x8004b802u, &page) == 0 && page && !(page & (page - 1)));
@@ -333,12 +364,14 @@ int main(void) {
     void (*target_image)(GLenum, void*) = (void (*)(GLenum, void*))eglGetProcAddress("glEGLImageTargetTexture2DOES");
     if (read) {
         CHECK(create_image && destroy_image && target_image);
-        consumer = eglCreateContext(d, config, EGL_NO_CONTEXT, ctxattrs);
+        // Sample actual external RGBX into an alpha-bearing framebuffer.
+        // Reading from an opaque target alone could hide bad source alpha.
+        consumer = eglCreateContext(d, rgba_config, EGL_NO_CONTEXT, ctxattrs);
         CHECK(consumer);
-        shared_consumer = eglCreateContext(d, config, consumer, ctxattrs);
+        shared_consumer = eglCreateContext(d, rgba_config, consumer, ctxattrs);
         CHECK(shared_consumer);
         const EGLint pa[] = {EGL_WIDTH, WIDTH, EGL_HEIGHT, HEIGHT, EGL_NONE};
-        pbuffer = eglCreatePbufferSurface(d, config, pa);
+        pbuffer = eglCreatePbufferSurface(d, rgba_config, pa);
         CHECK(pbuffer);
         CHECK(eglMakeCurrent(d, pbuffer, pbuffer, consumer));
         CHECK(strstr((const char*)glGetString(GL_EXTENSIONS), "GL_OES_EGL_image_external"));
@@ -347,8 +380,15 @@ int main(void) {
     }
     for (int i = 0; i < FRAMES; ++i) {
         glViewport(0, 0, WIDTH, HEIGHT);
-        glClearColor(i & 1 ? 1.0f : 0.0f, 0.25f, 0.5f, 1.0f);
+        glClearColor(i & 1 ? 1.0f : 0.0f, 0.25f, 0.5f, opaque ? .125f : 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
+        if (opaque) {
+            GLint alpha;
+            GLubyte pixel[4];
+            glGetIntegerv(GL_ALPHA_BITS, &alpha);
+            glReadPixels(WIDTH / 2, HEIGHT / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            CHECK(alpha == 0 && pixel[0] == (i & 1 ? 255 : 0) && pixel[1] == 64 && pixel[2] == 128 && pixel[3] == 255);
+        }
         CHECK(glGetError() == GL_NO_ERROR && eglSwapBuffers(d, s));
         if (read) {
             CHECK(eglMakeCurrent(d, pbuffer, pbuffer, consumer));
@@ -374,6 +414,8 @@ int main(void) {
         }
     }
     CHECK(queued == FRAMES);
+    if (opaque)
+        puts("PASS: exact A=0 ES3 RGBX window alpha readback and eight PGR1 publications");
     if (read) {
         CHECK(eglMakeCurrent(d, pbuffer, pbuffer, consumer));
         for (int i = 0; i < SLOTS; ++i)

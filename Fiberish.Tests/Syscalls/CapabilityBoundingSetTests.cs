@@ -200,6 +200,21 @@ public class CapabilityBoundingSetTests
         Assert.All(env.Process.CapEffective, word => Assert.Equal(0U, word));
     }
 
+    [Fact]
+    public void OrdinaryCredentialUpdatesDoNotRestoreDiscardedCapabilities()
+    {
+        using var env = new SyscallTestEnv();
+        Assert.Equal(0, env.Invoke("SysPrctl", LinuxConstants.PR_SET_NO_NEW_PRIVS, 1));
+        Assert.Equal(0, SetCaps(env, 0, 0, 0));
+        Assert.Equal(0, env.Invoke("SysSetGid", 1000));
+        Assert.All(env.Process.CapEffective, word => Assert.Equal(0U, word));
+        Assert.All(env.Process.CapPermitted, word => Assert.Equal(0U, word));
+        Assert.Equal(0, env.Invoke("SysSetResUid", 1000, 1000, 0));
+        Assert.Equal(0, env.Invoke("SysSetResUid", 1000, 0, 0));
+        Assert.All(env.Process.CapEffective, word => Assert.Equal(0U, word));
+        Assert.All(env.Process.CapPermitted, word => Assert.Equal(0U, word));
+    }
+
     private static int SetCaps(SyscallTestEnv env, uint effective, uint permitted, uint inheritable)
     {
         Span<byte> header = stackalloc byte[8];

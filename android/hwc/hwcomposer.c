@@ -259,7 +259,7 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
     if (use_webgpu)
         return present_webgpu(count, displays);
     hwc_display_contents_1_t* display = count > 0 ? displays[HWC_DISPLAY_PRIMARY] : NULL;
-    int release = -1;
+    int retire = -1;
     bool submitted = false;
     if (display && display->numHwLayers > 0) {
         hwc_layer_1_t* target_layer = &display->hwLayers[display->numHwLayers - 1];
@@ -268,9 +268,9 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
             podish_wayland_ready()) {
             uint32_t format = fourcc(target.format);
             if (target.prime && format && podish_wayland_has_dmabuf()) {
-                release = podish_wayland_present_dmabuf(target.fd, target.width, target.height, target.stride,
-                                                        target.offset, format, target_layer->acquireFenceFd);
-                if (release >= 0) {
+                retire = podish_wayland_present_hwc_dmabuf(target.fd, target.width, target.height, target.stride,
+                                                           target.offset, format, target_layer->acquireFenceFd);
+                if (retire >= 0) {
                     if (target_layer->acquireFenceFd >= 0)
                         close(target_layer->acquireFenceFd);
                     // The guest fd already went to the Wayland consumer.
@@ -282,7 +282,7 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
                 submitted = present_shm(target_layer, &target);
             if (submitted && (++frame_count == 1 || frame_count % 120 == 0))
                 __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Presented Android frame %u via %s %ux%u", frame_count,
-                                    release >= 0 ? "dma-buf" : "wl_shm", target.width, target.height);
+                                    retire >= 0 ? "dma-buf" : "wl_shm", target.width, target.height);
         }
     }
     int rc = stock_set(device, count, displays);
@@ -293,11 +293,14 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
         if (!rc)
             rc = -EIO;
     }
-    if (release >= 0) {
+    if (display) {
         if (display->retireFenceFd >= 0)
             close(display->retireFenceFd);
-        // The stock HWC2-on-1 adapter uses the display retire fence for the client target.
-        display->retireFenceFd = release;
+        // The stock HWC2-on-1 adapter defers this fence by one frame and
+        // uses it for client-target reuse. The host completes it only for
+        // the next attachment's physical outcome AND old BO safety.
+        // Unavailable (including SHM fallback) is -1, not a fake timestamp.
+        display->retireFenceFd = retire;
     }
     return rc;
 }
