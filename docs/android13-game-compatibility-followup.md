@@ -39,7 +39,7 @@
 | ID / 优先级 | 范围与实际证据 | 现有缓解的局限 | 下一步验收条件 |
 |---|---|---|---|
 | P01 / P0 | Browser 普通框架健康与窗口焦点：SPD 与 Unciv 实际安装/启动成功，`Application Error: com.android.keychain` 占焦点 | CTS 只解决全屏教学提示；系统应用错误的原因尚未证明。未操作错误窗口 | 在健康的 disposable fixture 上真实 boot、正常系统服务与前台窗口焦点稳定；使用已有 SPD/Unciv 场景验证，不以强制关闭窗口或修改安全策略来宣称解决。 |
-| P02 / P0 | Native ANGLE 与 Zink：SystemUI binder death → KeyguardService disconnect → sleep/pause，普通 Activity 随后无法连续运行 | G01/G02 解决早期 HWUI 缺陷；foreground KEEP_SCREEN_ON 控制未解决。不能把 P01 与 P02 当成同一根因 | 防御性检查平台资源和服务生命周期；正常 Activity 前后台 60+1+60、真实呈现和触摸、Back/Destroy 完成，系统服务健康；按两个后端分别记录。 |
+| P02 / P0 | Native ANGLE 与 Zink：SystemUI binder death → KeyguardService disconnect → sleep/pause，普通 Activity 随后无法连续运行 | G01/G02 解决早期 HWUI 缺陷；foreground KEEP_SCREEN_ON 控制未解决。不能把 P01 与 P02 当成同一根因 | **Stage 1 Native 门禁已通过**（两个后端均实际 60+1+60、真实触摸、宿主窗口 checkpoint QA、Back/Destroy、SystemUI 连续健康）；完整源码镜像验收另行进行。 |
 | P03 / P0 | Browser 完整 Activity lifecycle：两项 GPU 状态修复后，真实 60+1 和触摸均通过，HOME 后 PAUSE gate 未过 | 早期一次 guest input control 完成 121 readback 但黑屏且非 canvas touch；不能代替修后完整生命周期 | 同一既有 probe 使用真实 canvas，正常 HOME/foreground、另外 60 帧、三个正确截图、Back/Destroy，完整通过而非单次可见帧。可与 P01 合并验收，但先确定是否相关。 |
 | P04 / P1 | APK/fixture 与生产制品一致性：patched redroid input、ANGLE 0016–0018 分别在独立 publish 验收 | 旧 Browser 镜像未带输入 rc，独立 publish 不保证标准产品制品同步 | 记录标准构建的源码/补丁/ABI/renderer/镜像/wasm 哈希；正常 fresh image 复验 input、dual view 和图形门禁。Native ANGLE 的实际 patch 构建亦应纳入制品追溯。 |
 | S02 / P1 | Native Overlay tmpfs 仍使用独立 2 GiB memory context 而 guest 配置 1536 MiB；Browser TPS 466 MiB APK 在真实默认 quota 下安装不足 | S01 已报告真实容量，disk overlay 只是 Native 测试选择，不是统一 Android storage 产品设计 | 与 storage 专项对齐 root overlay、独立 /data、quota、实际使用/available、持久化与 Browser backend；按产品明确配置并验证正常大 APK 安装/重启。不要捏造空间或绕过 PackageInstaller。 |
@@ -54,9 +54,9 @@
 | G14 / P2 | Browser 直接 Vulkan 不支持；Native Vulkan 除上述 Godot 外的游戏尚未证明实际 renderer | 明确标记 NOT_SUPPORTED／NOT_RUN，不以 GLES fallback 伪装 Vulkan | 由产品决定是否新增 Browser Vulkan 功能；Native 先通过已有正常 Vulkan GPU 和方向验收再逐个扩大兼容矩阵。 |
 | Q03 / P1 | 游戏真实流程／性能不可比较：尚无完整游戏 pass、固定场景 seed/save、音频、重启恢复 | QA runner 审核当前 PNG、实际焦点、ROI 与输入，固定 demo export，数据分层记录；日志和 timestamps 有部分缺失 | 首个真实游戏通过完整场景前后台及输入门禁；固定 seed/save、统一设备 profile、15s warmup + 60s×3（沿用原实验方案），记录实际 per-app present 时序和 host/guest profile。不得从 refresh、desired、readback 或全 display queue 数量推算游戏 FPS。 |
 
-P01–P03 是当前共同门禁。P04 可并行做正常镜像／制品复验；S02/S03 应由 storage 专项协调；G11 可与普通 GPU 功能回归独立推进。其余游戏特定项等共同平台稳定以后按真实依赖顺序推进，避免同一旧 fixture 反复启动没有新信息的游戏。
+P01–P03 是共同门禁，其中 P02 Stage 1 Native 验收已通过，P01/P03 仍开放。P04 可并行做正常镜像／制品复验；S02/S03 应由 storage 专项协调；G11 可与普通 GPU 功能回归独立推进。其余游戏特定项等共同平台稳定以后按真实依赖顺序推进，避免同一旧 fixture 反复启动没有新信息的游戏。
 
-P02 专项证据与源码制品部署门禁见 [Native SystemUI lifecycle](android13-native-systemui-lifecycle.md)。该调查记录实际 ANR、框架 SIGKILL 和 LMKD 等待持锁证据。P02 与 P03 均仍开放：待可信源码构建的 `services`（`services.jar`）和 `init_second_stage`（`/system/bin/init`）制品部署与验证，并分别通过实际 Native ANGLE/Zink 和 Browser 完整生命周期门禁；仅有源码补丁或独立 fixture 诊断不代表关闭。
+P02 专项证据与源码制品部署门禁见 [Native SystemUI lifecycle](android13-native-systemui-lifecycle.md#stage-1-source-built-services-acceptance-2026-12-07)。该调查记录实际 ANR、框架 SIGKILL 和 LMKD 等待持锁证据。**2026-12-07：P02 Stage 1 Native 门禁已关闭（ANGLE/Zink 均实际 PASS）**：在 `a8b96e7a` 新编译 CLI 上分别串行部署经 SHA256 验证的源码构建 `services` overlay，两个独立 guest 均完成 60+1+60 真读回、触摸、HOME pause/stop、重入、三张宿主窗口中心像素/条码 QA、Back/Destroy 和 COMPLETE。六个 SystemUI checkpoint 均为各自唯一连续 PID 393，无 SystemUI 失败事件；两个 guest 的 logcat/runner.log 中 LMKD 重连与 SLOW OOM ADJ 均为 0。制品与日志归档详见专项文档。Stock 依赖的 ART classloader checksum mismatch 各 12 条但未阻断本门禁。Stage 1 未部署新编译的 `init_second_stage`；Stage 2 完整匹配 system/vendor image 与实际 init 策略验收仍待完成，**P03 Browser 门禁仍开放**。不据此宣称游戏、连续 present 或其他服务兼容性通过。
 
 ## 4. 游戏矩阵（本轮末尾实际已知状态，不作新测试推断）
 
