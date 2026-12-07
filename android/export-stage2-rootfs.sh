@@ -21,14 +21,17 @@ cleanup() {
 trap cleanup EXIT
 mkdir "$mtr/system" "$mtr/vendor"
 mkdir -p "$output"
-for part in system vendor; do
-    mount -t ext4 -o loop,ro,noload "$product/$part.img" "$mtr/$part"
-done
 # Numeric IDs, modes, links, SELinux labels and Linux file capabilities
 # originate in the built ext4 images, not the build user's staging tree.
 tar_options=(--format=pax --numeric-owner --xattrs --xattrs-include='*' --acls --selinux)
+# Mount the partitions serially: Docker may expose only one available loop
+# device at container creation even if the kernel can allocate more.
+mount -t ext4 -o loop,ro,noload "$product/system.img" "$mtr/system"
 tar "${tar_options[@]}" --exclude='./vendor' -C "$mtr/system" -cf "$output/native-rootfs.tar" .
+umount "$mtr/system"
+mount -t ext4 -o loop,ro,noload "$product/vendor.img" "$mtr/vendor"
 tar "${tar_options[@]}" -C "$mtr" -rf "$output/native-rootfs.tar" vendor
+umount "$mtr/vendor"
 python3 "$script_dir/trim-browser-rootfs.py" "$output/native-rootfs.tar" "$output/browser-rootfs.tar"
 python3 "$script_dir/verify-stage2-rootfs.py" "$output/native-rootfs.tar" "$output/browser-rootfs.tar" > "$output/rootfs-verification.json"
 # The raw partitions are retained independently alongside the tar exports.
