@@ -21,9 +21,11 @@ source build, immutable export and serial runtime regression runs.
   series, every previously patched project was backed up (binary diff,
   untracked tar, revision) and the Stage 2 patch series reversed.
   The new series passed `apply-patches.py --check`: 44 patches in 18
-  projects, then applied and reverse-verified. The new patches were also
-  checked locally against copies of their source inputs; a full Android
-  checkout is only available on the build machine.
+  projects, then applied and reverse-verified. The exact pinned Git commit/tree objects and touched-file blobs were
+  copied to an external local sparse-checkout fixture (no bulk AOSP
+  checkout). The **same** local `apply-patches.py --check` and apply
+  succeeded with 44 patches across 18 projects, independently of the
+  full remote checkout.
 - `external/chromium-webview` revision
   `fd5c5a79bced8e4d824fd50da7717eb232b83e7a` uses
   `android_app_import`, with `default_dev_cert: true`, required loader
