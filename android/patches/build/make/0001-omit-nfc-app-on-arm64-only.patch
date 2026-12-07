@@ -1,0 +1,23 @@
+diff --git a/target/product/handheld_system.mk b/target/product/handheld_system.mk
+index 41233b2..4ae10e5 100644
+--- a/target/product/handheld_system.mk
++++ b/target/product/handheld_system.mk
+@@ -54,7 +54,6 @@ PRODUCT_PACKAGES += \
+     MmsService \
+     MtpService \
+     MusicFX \
+-    NfcNci \
+     PacProcessor \
+     PrintRecommendationService \
+     PrintSpooler \
+@@ -71,6 +70,10 @@ PRODUCT_PACKAGES += \
+     VpnDialogs \
+     vr \
+
++# The Podish arm64-only guest does not advertise NFC/HCE features.
++ifneq ($(TARGET_PRODUCT),redroid_arm64_only)
++PRODUCT_PACKAGES += NfcNci
++endif
+
+ PRODUCT_SYSTEM_SERVER_APPS += \
+     FusedLocation \

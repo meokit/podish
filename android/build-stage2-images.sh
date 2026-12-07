@@ -28,7 +28,10 @@ python3 "$script_dir/apply-patches.py" "$source_dir" "$redroid" 2>&1 | tee "$out
         system/core/0006-skip-lmkd-on-podish.patch \
         system/vold/0002-bind-podish-app-specific-external-storage.patch \
         device/redroid/0001-configure-arm64-image.patch \
-        external/perfetto/0001-omit-traced-probes-autostart.patch; do
+        external/perfetto/0001-omit-traced-probes-autostart.patch \
+        device/redroid-prebuilts/0001-omit-physical-vulkan-drivers.patch \
+        build/make/0001-omit-nfc-app-on-arm64-only.patch \
+        external/chromium-webview/0001-strip-unused-arm32-jni-before-signing.patch; do
         git -C "$source_dir/$(dirname "$patch")" apply --reverse --check "$script_dir/patches/$patch"
         printf 'Verified %s\n' "$patch"
     done
@@ -60,3 +63,13 @@ for suffix in art odex vdex; do
     test -s "$product/system/framework/oat/arm64/services.$suffix"
 done
 printf 'Full source build complete\n'
+
+# Validate the installed (signed) APK, not the unsigned genrule intermediate.
+apk="$product/system/product/app/webview/webview.apk"
+(
+    cd "$source_dir"
+    prebuilts/jdk/jdk11/linux-x86/bin/java -jar prebuilts/sdk/tools/linux/lib/apksigner.jar \
+        verify --verbose --print-certs "$apk"
+    "$output/soong/host/linux-x86/bin/zipalign" -c -p 4 "$apk"
+    printf 'WebView zipalign PASS\n'
+) 2>&1 | tee "$output/webview-apk-verification.log"
