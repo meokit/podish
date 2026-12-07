@@ -1,8 +1,9 @@
 # Native Android 13 SystemUI lifecycle (P02)
 
-Status: **Stage 1 P02 Native lifecycle and SystemUI health gates passed
-on both ANGLE and Zink (2026-12-07).** Matching full source-image/init
-acceptance and Browser P03 remain separate, outstanding gates.
+Status: **Stage 2 full source-image P02 Native lifecycle and SystemUI
+health gates passed on both ANGLE and Zink (2026-12-07).** The independent
+external-storage check failed with an actual vold bind-mount error; S03
+remains open. Browser P03 runtime acceptance is separate and not run here.
 This is the ordinary GLES Activity lifecycle, not direct Vulkan game
 admission. See [P02](android13-game-compatibility-followup.md) and the
 [previous LMKD analysis](browser-android-final-boot.md).
@@ -434,3 +435,227 @@ required captures independently passes the runner's pixel and barcode QA.
 | `zink/touch.png` | `4e9e248dddad73850ad7e0caad754a1d02b0c92001bc6f0aa23173d56c9f94cd` |
 | `zink/phase3.png` | `63b35a03c123d57c2b2bafe42d3fb9a8520459452816397b5d4a97d6578ab89b` |
 | `stage1-acceptance-audit.json` | `5e2600eb53aef55caa03e920cd6cf1189799a8df8fa201f6bceda8c1b6f8cb94` |
+
+## Stage 2 complete source-image acceptance (2026-12-07)
+
+### Source, build and static export
+
+The full `redroid_arm64_only-userdebug` product was built from the clean
+pinned AOSP `android-13.0.0_r83` tree with `m -j24 systemimage vendorimage`,
+`WITH_DEXPREOPT=true` and no Stage 1 framework overlay. The build finished
+successfully in **34:25**, with all 94,954 Ninja actions completed.
+
+| Provenance | Value |
+|---|---|
+| Podish build commit | `8349e956d45f3197e24873bfc42d207a039039fe` |
+| AOSP manifest | `f5d5c1675fabbca4cebc0d1b618ff6f7b6f14025` |
+| ReDroid patches | `a5c70c0dd89c12b5027c902ab4182f31d38f3bb7` |
+| Builder image | `sha256:923afc38bd89f742ac7dd9e76ff8fa43c2ce8ea66df58ff706526c77223a121d` |
+| Builder source | `eba9a489990f3f558b7115f25fdc782d610ee8ad` |
+| Project revisions | 1,147, all pinned and checked |
+| Patch check/apply | 42 across 16 projects, including 22 Podish patches |
+| Patch SHA-256 list SHA-256 | `a87de4d7d7abbefa10a174d8458e2e94c314f956e7bcd2f7cb5f7a27e3a7320f` |
+
+The previous patched checkout was backed up before clearing it. All 22
+Podish patch hashes match both the archived build commit and the final
+tracked patch series. The original build hash listing omitted 19 upstream
+symlinked patch entries because its `find` did not follow symlinks; the
+full 42-entry list was regenerated from the exact same committed archive
+and unchanged pinned ReDroid checkout. Both listings are retained. The
+full series check/apply and critical reverse-check logs independently
+record the actual application, including eager Zygote, framework/init
+LMKD bypass, vold, device product exclusions and Perfetto changes.
+
+AOSP `base_system.mk` installs `traced_probes` and defaults
+`persist.traced.enable=1`; `external/perfetto/perfetto.rc` explicitly
+started the already-disabled service twice. The new Podish patch removes
+only those starts, while leaving `traced` available. No second-round
+library or platform feature removal was applied.
+
+Artifact root: `/private/tmp/podish-aosp-stage2.LgzOBo/received/`.
+The nested `artifacts/` directory contains the actual ext4 partitions and
+their complete exported rootfs. `sha256.txt` verified 20/20 files on both
+ends (including the initial export failure log, complete build/provenance
+and all images). Its SHA-256 is
+`7e13bef6cef33a8f7fb794390b984d11afb429a5261fba7943a1b7c8f5108feb`.
+`artifacts/sha256.txt` independently verified 5/5. The first export attempt
+failed to allocate a second loop device; serial read-only mounts fixed it.
+A transfer permission correction to the Browser archive changed its
+host file mode only, not its contents. No build was replaced or overlaid.
+
+| Artifact under `received/artifacts/` | SHA-256 |
+|---|---|
+| `system.img` | `187325737c2e62b3ce1e4c468e15d963f467a594f30ba8abeeedb0390a2a5251` |
+| `vendor.img` | `388b7e0af75cbb3b7c41ae71b50e723e60658e67277a90bafefb2aedf7bc3ff0` |
+| `native-rootfs.tar` | `359acc83e6913313e98d332c467f230c59b20a35403ce0d2c74d5cc52797d0fe` |
+| `browser-rootfs.tar` | `1ffd418463afe10887b84424d8be76e6a69debd4e2978064d55d5b7844546579` |
+| `rootfs-verification.json` | `7fb12ceb0750a5aaf30408d66c9524a9a23b1d856e11b95261e3d625b1d43d89` |
+
+Native contains full WebView, dexpreopt, SystemUI, QuickstepLauncher,
+fonts and flattened core APEX. Browser is the existing physical trim
+profile (including whole WebView removal only in Browser), with 95 source
+entries removed and two profile files added. It removed 231,545,401 file
+payload bytes (220.819 MiB), shrinking the tar from 1,340,098,560 bytes
+(1,278.018 MiB) to 1,108,398,080 bytes (1,057.051 MiB), a 220.967 MiB
+tar reduction. The older 293.365 MiB whiteout measurement belonged to a
+different stock-derived image; this smaller source-built image contains
+**zero whiteouts** and no physical `REMOVED_PATHS` payload. Numeric IDs,
+modes, symlinks, SELinux file-context files and both capability extended
+attributes were retained in the tars. All 4,129 Native regular/directory/link
+entries and the complete Browser indexed tree were checked against their
+physical tars for paths, mode, ownership, file offsets, sizes and links;
+there were no discrepancies. The runtime index itself does not represent
+Linux xattrs. Both rootfs contain identical eager-Zygote rc and real
+patched init; neither contains `rild` or the Bluetooth simulator binary
+or rc, and the source vendor rc retains pre-created input devices.
+
+| Identical file in both tars | SHA-256 |
+|---|---|
+| `system/bin/init` | `1660ff81a1528768b1b8f17143cf602d372108a40d040b370e0c3a4d5215bd65` |
+| `system/bin/vold` | `2a3eb9fcaa6bbd729efb1f35b60143356d60555daac30f1e32fa1b2482b725ca` |
+| `system/framework/services.jar` | `ee5917c1d7ac388a20d47dc7f06f260ddd57b8229363578e37b0fc5ae0cbbb0b` |
+| `system/framework/oat/arm64/services.art` | `a96aba76abb22a5dd4e35f3dd6fa2ce4ca0156125467e30500fa59ef55892f3a` |
+| `system/framework/oat/arm64/services.odex` | `b21298e1a62afcd4fa15c9b3e0e207520e2d958b69eb1f9416e9e8e79bd67f90` |
+| `system/framework/oat/arm64/services.vdex` | `c5bcee775283d17dd02c7083e28a167d5e6862730c19c20afa5f395148fe6486` |
+| `system/etc/init/perfetto.rc` | `9e9028600007ee05d17177fea533cdc1aa9d62af51fa84dd7ebdc7b7cfbf3f0a` |
+
+The local Browser image directories are under
+`/private/tmp/podish-aosp-stage2.LgzOBo/`, never based on a stock image
+layer. The main one-layer `browser-rootfs-image/image.json` is the exact
+physically trimmed tar, with ARM64 metadata. For later P03 use, the separate
+`browser-hardware-image` adds only the three independently hashed existing
+WebGPU/HWC graphics adapters; `browser-lifecycle-image` adds a diagnostic
+probe/logcat rc, without replacing the source init/configuration/framework.
+All stores are portable (local hard links, no symlink dependency on the
+older fixture), and all layers are whiteout-free. The existing graphics
+adapters are not claimed to be products of the Stage 2 AOSP build. Use the
+lifecycle image only with the later repaired runner; **no Browser lifecycle
+was run on this branch**. The SHA manifest `browser-sha256.txt` verified
+19/19 files and has SHA-256
+`590698f6ced587b21fad342b1f9ac8853efc87d0c88e3f01e3aee5cde96b64fc`.
+
+| Browser image manifest (relative to the above root) | SHA-256 |
+|---|---|
+| `browser-rootfs-image/image.json` | `0cf780f76e192b99bbbd07f174a9fe57235ea122cd2a2fdb6a69ea81bb835063` |
+| `browser-hardware-image/image.json` | `4be4d55402a624c435cee603fa9000b1d5fdce51b8955b6eeb3460abb5269264` |
+| `browser-lifecycle-image/image.json` | `22e24e355de1934e9bb84778dfa4b35fbfb55d2131781992491ca826722672c2` |
+
+### Native lifecycle (unmodified runner, full image)
+
+External root: `/private/tmp/podish-stage2-verify.nueA0D/`.
+The current worktree CLI was freshly published Release/AArch64-only with
+`AArch64Jit=ON`, `3m`, LLVM 21; CLI DLL SHA-256
+`e3927b90669c73b0a3bab2243e4dcd3668602eb5da8a032f64c858c5e2b0fc76`.
+The actual matching source rootfs is imported directly as a one-layer
+Native store at `stage2-fixture/android-state/.fiberpod/oci/images/arm64@localhost_podish-redroid13_stock/image.json`
+(manifest SHA-256
+`4d11811160182e4b03d99162651aea8d12d62e274c63fd4fcbb89aee6183249f`).
+The reference name is required by the unchanged runner, not a stock
+image identity. The fixture mounts the actual source init bytes, its
+boringssl rc and source init rc plus the existing diagnostic service
+stanzas; it uses the known HWC and Host GL graphics adapters while
+retaining all source EGL driver bytes in the directory mount. No stock
+framework JAR, ODEX, vold, init executable, gralloc or vendor policy was
+used. The initial attempt to mount the placeholder thunks file separately
+conflicted with the runtime's generated library mount (`rc=-16`); both
+failed trials remain in `mount-attempt/`. The fixture-only directory
+mount correction fixed that error without altering the source image or
+runner. The accepted runs were strictly serial on fresh guests.
+
+| Gate | native-angle | native-zink |
+|---|---|---|
+| Original runner exit/status | 0 / PASS | 0 / PASS |
+| Verified readbacks phase 1 / touch / phase 3 | 60 / 1 / 60 | 60 / 1 / 60 |
+| Consecutive RGB and strictly monotonic readbacks | PASS | PASS |
+| Real touch (269,168), DOWN/UP | PASS | PASS |
+| HOME pause/stop, QuickstepLauncher focused/resumed | PASS | PASS |
+| Phase 3 resumed, Back/Destroy/COMPLETE | PASS | PASS |
+| Host center-pixel/barcode QA | 3/3 | 3/3 |
+| SystemUI PID at all six checkpoints | 363 | 361 |
+| SystemUI process starts / failure events | 1 / 0 | 1 / 0 |
+| `Failed to connect to lmkd` / `SLOW OOM ADJ` | 0 / 0 | 0 / 0 |
+| ART `ClassLoaderContext checksum mismatch` | 0 | 0 |
+| `traced_probes` / `rild` service log occurrences | 0 / 0 | 0 / 0 |
+
+Both exact statuses were `PRODUCER_LIFECYCLE_AND_HOST_CHECKPOINTS_PASS`.
+The zero counts were independently scanned in each full `logcat.txt`,
+`engine.log`, `boot.log` and `runner.log`, not inferred from the final
+summary or from a truncated excerpt. There were no checksum mismatch
+lines at all. All five screenshots per trial were checked against the
+runner hashes, 1080x704. Direct visual inspection of both `background.png`
+and `phase3.png` confirmed the launcher and the returned active probe
+respectively; Zink still shows the three white navigation tiles already
+visible in Stage 1, which is not a new regression or an assertion of
+perfect system-wide graphics. The background window and activity dumps
+identify `com.android.launcher3/.uioverrides.QuickstepLauncher` in both runs.
+
+| Artifact relative to Native verification root | SHA-256 |
+|---|---|
+| `angle/summary.json` | `9fa82814277c00997b8f69aedf88c93ae00b78537717be7b317e5d8846283bfe` |
+| `angle/phase1.png` | `2266b1ca0aeac271745faf33e1fdbedb37b7501cc5c79e59b0b90ad40c8eaf4b` |
+| `angle/touch.png` | `804dfbb8be01162828246ae4e359996342be5da1a6a54c88ff842109f995dc59` |
+| `angle/background.png` | `3d72e4017185f847b23c92788e2beab73905283b871397f89ba81a87f8d107b5` |
+| `angle/phase3.png` | `b304c408a25f631b9a709877b67663c4eb7114308bad5786cfae12ce5e4f368f` |
+| `zink/summary.json` | `190009cc8ac7565fb43c3f697b84828bec4ecc7365ed24fc2a1d2baf55b02b3f` |
+| `zink/phase1.png` | `b507a6cc26b1c3cb4cbb9d05d0d2707c4d2e4940364e529b1cf757c3c0ad4b43` |
+| `zink/touch.png` | `a5069dbbf1be083325db148d0865c2cd87b0761fbe4385e8c8c439171001149c` |
+| `zink/background.png` | `a950ca1c184711c5564c061da76f13f5327f04793ad70539b0a8faecbcb99e9c` |
+| `zink/phase3.png` | `aeb438bda9e7d27410e1cb770d6af560f76211cd9c79b0f55bf052cdd7b3f28e` |
+| `stage2-native-acceptance-audit.json` | `eb38961fbd21d3194c4c8fcb828e8ae6e9e6c67270046fca52e8b811b7ec2c79` |
+| `native-index-verification.json` | `9bfdecedff587aa9f6bfcfd71409a166d7d6e3ecbc6d82144846e171e4f037fa` |
+
+### Independent platform and S03 observation (not a lifecycle gate mutation)
+
+A third disposable ANGLE guest, started only after both runner exits,
+used the same Stage 2 image and a separate synthetic storage APK and
+read-only guest platform checks. Its actual `/system/bin/init` and
+`/system/bin/vold` SHA-256 exactly matched the exported source binaries
+above. `ro.boot.podish=1`, `sys.boot_completed=1`, user 0 CE available,
+`ro.hardware.egl=podish_host`, `ro.hardware.gralloc=podish`, and
+`ro.hardware.hwcomposer=podish` were read from the guest. The queried
+`ro.vendor.redroid.*` properties were absent (the source product uses
+other vendor build property names). The actual process list had `traced`
+and `vold`, but no `lmkd`, `traced_probes`, or `rild`; the corresponding
+init service properties were empty and `/dev/socket/lmkd` did not exist.
+`persist.traced.enable=1` and `init.svc.traced=running` confirm that the
+userspace tracing service is not disabled. No socket or PSI was faked.
+
+**S03 external storage is not accepted.** `init.svc.vold=running`, vold
+PID 22, and `service check mount` found the real service, but
+`sm list-volumes all` and `dumpsys mount` report `emulated;0` as
+`UNMOUNTABLE` despite PRIMARY/VISIBLE_FOR_WRITE, mount user 0. All three
+guest logcats contain the real error:
+
+```
+Failed to bind mount /data/media/0 to /mnt/user/0/emulated/0: Device or resource busy
+```
+
+The source patch already attempts a conditional second bind mount for
+the alias. The evidence establishes the EBUSY failure at that second
+mount, not the precise mount/identity implementation root cause.
+`/mnt/user/0` is already bind-mounted at `/storage`; the storage specialist
+should investigate whether the existing identity check and mount alias
+semantics disagree. The unmodified application-facing API test installed
+and launched a synthetic test APK, then failed because the actual
+`getExternalFilesDir(null)` returned null; vold reported no mounted
+volume and ContextImpl error -22. The probe exit is **1**. No manual
+bind, chmod, fake mount or fallback was used. This is not a source
+provenance failure or P02 producer lifecycle failure, and S03 must not
+be closed. The existing 0002 patch remains unchanged for the storage
+specialist's investigation.
+
+Evidence: `platform-health/trial/android-trial/output/platform-health.log`
+SHA-256 `5e5c64fc9ed71f7c23c22b83048bff3ff7ac83b0631077f6e2d21b5537325dae`,
+full `logcat.txt` SHA-256
+`834b48819227b9675fade6c2ab110661722c5a078483767fb8149d41c7fcc058`,
+`stage2-platform-audit.json` SHA-256
+`a713eca376d8c59873245da47ef594d80dc2547e9e1b2482ada351177ffe8c9b`.
+The exact synthetic APK, source, host and guest scripts are retained in
+the Native verification root. The frozen Godot direct-Vulkan path and
+real signed game APKs were not touched.
+
+The complete Native verification checksum manifest `native-sha256.txt`
+verified 382/382 files including both initial mount-failure trials,
+accepted lifecycle logs and screenshots, independent health probe,
+fixture/store files, and freshly built CLI. Manifest SHA-256:
+`30199a077a2e2a40c5b7da97493af0ae7ad427c07fadb01a7ceb91fc637ca8e3`.

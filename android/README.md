@@ -264,6 +264,24 @@ framework preopt files, libandroid_runtime, netd, vold, gralloc, or
 `gpu_config.sh` overrides. Run the unchanged Native runner on independent
 fresh clones, without `--framework-overlay`, serially for ANGLE and Zink.
 
+### Stage 2 build evidence (2026-12-07)
+
+The full pinned build completed successfully and the local artifact manifest
+verified 20/20 files. The artifact root is
+`/private/tmp/podish-aosp-stage2.LgzOBo/received/`, with
+`artifacts/native-rootfs.tar` (`359acc83e6913313e98d332c467f230c59b20a35403ce0d2c74d5cc52797d0fe`)
+and `artifacts/browser-rootfs.tar` (`1ffd418463afe10887b84424d8be76e6a69debd4e2978064d55d5b7844546579`).
+Actual physical trimming removed 220.819 MiB of payload with no whiteouts.
+The Browser hardware and separately labeled lifecycle image directories are
+retained beside `received/`, with the full 19-file Browser checksum manifest.
+The two full-image Native lifecycle gates passed without the Stage 1
+framework overlay, including zero LMKD retry, OOM-adjust and ART checksum
+mismatch messages. The separate actual-vold probe found an EBUSY bind error
+and an unmountable emulated volume; S03 remains open. See the detailed
+[Stage 2 acceptance report](../docs/android13-native-systemui-lifecycle.md#stage-2-complete-source-image-acceptance-2026-12-07)
+for hashes, exact deployment and the positive/negative evidence. No Browser
+lifecycle test was run as part of this work.
+
 ## Attempt a boot
 
 Run from the Podish checkout after building [`Podish.Cli` with AArch64 support](../docs/aarch64-guests.md). The command uses `JitMode=exact`, which requires building the CLI with `-p:AArch64Jit=ON`. ReDroid imports startup properties from init’s command line. `androidboot.podish=1` selects the guest’s single mount namespace and `androidboot.use_memfd=1` selects memfd for Android shared memory. The diagnostic uses a 320 × 540 display at 120 dpi and 8 fps.
@@ -279,7 +297,7 @@ dotnet "$cli" run --rm --android-binder --network private \
     androidboot.redroid_height=540 androidboot.redroid_dpi=120 androidboot.redroid_fps=8
 ```
 
-Boot diagnostics use the [upstream ReDroid OCI image](../tests/android/README.md#use-the-upstream-redroid-oci-image) with temporary overlays for its prebuilt binaries and init configuration. The diagnostic sets `dalvik.vm.usejit=false` and `ro.hw_timeout_multiplier=4` before Zygote starts. The Wayland diagnostic also sets `dalvik.vm.extra-opts=-Xnorelocate` for the stock ART image. This checkout’s patched source image still needs a complete build and boot test. The [Android Binder smoke script](../tests/android/boot-smoke.py) exercises the runtime independently. The [Android guest plan](../docs/android13-guests.md) records the boot milestones and tracks hardware rendering, presentation, and input.
+Boot diagnostics use the [upstream ReDroid OCI image](../tests/android/README.md#use-the-upstream-redroid-oci-image) with temporary overlays for its prebuilt binaries and init configuration. The diagnostic sets `dalvik.vm.usejit=false` and `ro.hw_timeout_multiplier=4` before Zygote starts. The Wayland diagnostic also sets `dalvik.vm.extra-opts=-Xnorelocate` for the stock ART image. The original stock diagnostic did not prove the patched source image; the Stage 2 full-image Native results and the separate unresolved vold external-storage observation are now recorded in the [Stage 2 acceptance report](../docs/android13-native-systemui-lifecycle.md#stage-2-complete-source-image-acceptance-2026-12-07). The [Android Binder smoke script](../tests/android/boot-smoke.py) exercises the runtime independently. The [Android guest plan](../docs/android13-guests.md) records the boot milestones and tracks hardware rendering, presentation, and input.
 
 ### Opt in to direct host Vulkan (experimental)
 
