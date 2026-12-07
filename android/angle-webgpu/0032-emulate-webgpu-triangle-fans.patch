@@ -145,7 +145,7 @@ diff --git a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp b/src/libANGLE/renderer/
 diff --git a/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp b/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp
 --- a/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp
 +++ b/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp
-@@ -135,6 +135,95 @@
+@@ -135,6 +135,101 @@
 
      *adjustedIndicesPtr = indices;
 
@@ -210,6 +210,12 @@ diff --git a/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp b/src/libANGLE/rende
 +            previous = vertex;
 +            ++fanLength;
 +        }
++        // Emdawn owns the mapped CPU range until explicit unmap.
++        // Match the vertex-stream readback path before releasing staging.
++        if (readback.buffer.valid())
++        {
++            ANGLE_TRY(readback.buffer.unmap());
++        }
 +
 +        *adjustedIndicesPtr = nullptr;
 +        if (indexCountOut)
@@ -241,7 +247,7 @@ diff --git a/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp b/src/libANGLE/rende
      gl::DrawElementsType destDrawElementsTypeOrInvalid = sourceDrawElementsTypeOrInvalid;
 
      IndexDataNeedsStreaming indexDataNeedsStreaming = determineIndexDataNeedsStreaming(
-@@ -232,9 +321,6 @@
+@@ -232,9 +327,6 @@
                      count, adjustedCount, indices, restartEnabled, stagingData,
                      destIndexBufferSize, indexRange, srcIndexData, &stagingBuffer, &stagingUploads,
                      &currentStagingDataPosition));
@@ -251,7 +257,7 @@ diff --git a/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp b/src/libANGLE/rende
                  break;
              case IndexDataNeedsStreaming::NonEmulatedStreaming:
                  ANGLE_TRY(streamIndicesDefault(contextWgpu, sourceDrawElementsTypeOrInvalid,
-@@ -622,12 +708,6 @@
+@@ -622,12 +714,6 @@
              calculateDrawElementsType(sourceDrawElementsTypeOrInvalid, count);
          return IndexDataNeedsStreaming::LineLoopStreaming;
      }
@@ -264,7 +270,7 @@ diff --git a/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp b/src/libANGLE/rende
      else if (sourceDrawElementsTypeOrInvalid != gl::DrawElementsType::InvalidEnum &&
               !getElementArrayBuffer())
      {
-@@ -654,17 +734,6 @@
+@@ -654,17 +740,6 @@
                                                      srcIndexData);
          }
          return count + 1;

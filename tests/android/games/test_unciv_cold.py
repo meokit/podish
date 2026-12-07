@@ -22,6 +22,20 @@ class ColdSaveTests(unittest.TestCase):
         self.assertEqual(cold.snapshot(lines, label), {path: good})
         self.assertEqual(cold.snapshot(lines[-2:], label), {})
 
+    def test_multiline_guest_hash_event_preserves_all_saves(self):
+        first = "/data/user/0/com.unciv.app/files/SaveFiles/India - 0 turns"
+        second = first + "x"
+        one, two = "a" * 64, "b" * 64
+        label = "COLD_SAVE_SYNC"
+        events = [
+            "[guest kmsg] GAME_ADMISSION " + label + "_BEGIN",
+            "[guest kmsg] " + one + "  " + first + "\n" + two + "  " + second,
+            "[guest kmsg] GAME_ADMISSION " + label + "_END",
+        ]
+        lines = [line for event in events for line in cold.guest_message_lines(event)]
+        self.assertEqual(cold.snapshot(lines, label), {first: one, second: two})
+        self.assertEqual(list(cold.guest_message_lines(two + "  " + second)), [])
+
     def test_cold_script_never_installs(self):
         self.assertNotIn("pm install", cold.COLD)
         self.assertIn('pm path "$PACKAGE"', cold.COLD)
