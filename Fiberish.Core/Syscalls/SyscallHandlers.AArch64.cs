@@ -213,6 +213,7 @@ public partial class SyscallManager
         269 => (X86SyscallNumbers.sendmmsg, 0),
         270 => (X86SyscallNumbers.process_vm_readv, 0),
         276 => (X86SyscallNumbers.renameat2, 0),
+        277 => (X86SyscallNumbers.seccomp, 0),
         278 => (X86SyscallNumbers.getrandom, 0b000010),
         279 => (X86SyscallNumbers.memfd_create, 0),
         283 => (X86SyscallNumbers.membarrier, 0),
@@ -598,7 +599,12 @@ public partial class SyscallManager
                 return SysFcntl64(engine, a1, a2, args[2], a4, a5, a6);
             case X86SyscallNumbers.epoll_ctl:
                 return SysEpollCtl(engine, a1, a2, a3, args[3], a5, a6);
+            case X86SyscallNumbers.seccomp:
+                return ValueTask.FromResult(Seccomp(engine, args[0], args[1], args[2]));
             case X86SyscallNumbers.prctl:
+                if (a1 == LinuxConstants.PR_SET_SECCOMP)
+                    return ValueTask.FromResult(args[1] == 2 && engine.Owner is FiberTask seccompTask
+                        ? InstallSeccomp(engine, seccompTask, args[2], 0) : -(int)Errno.EINVAL);
                 if (a1 is LinuxConstants.PR_GET_TSC or LinuxConstants.PR_SET_TSC)
                     return ValueTask.FromResult(-(int)Errno.EINVAL);
                 if (a1 == LinuxConstants.PR_GET_TIMERSLACK && engine.Owner is FiberTask task)
