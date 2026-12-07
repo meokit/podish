@@ -630,3 +630,183 @@ the composed actual arena but not a full game pipeline; the
 corrected 0033 active capture above supplies that pipeline evidence.
 Inspector resource lifetime advisories are not Dawn rendering
 validation errors. No broader game certification is implied.
+
+## Joint mainline integration: 0035
+
+The coordinator merged the independent CPU/graphics repair and
+renumbered its NPOT patch to 0035 in mainline `92d6328b`. The
+Track 4 merge `dec79a5e` preserves 0034 and applies 0035 after it;
+the reverse patch loop removes 0035 before 0034. The only conflict
+was the patch-list build script. Mainline includes the AArch64
+SQDMULH/SQRDMULH implementation and conformance tests, GLES2
+`glDrawRangeElements` client-array routing, and the NPOT extension
+advertisement. Other mainline repairs are not attributed to Track 4.
+
+Joint build/evidence is in `joint-0035/` below the Round 7 directory.
+The exact 16-TU 0034 object graph was cloned, 0035 applied in the
+private source overlay, and only `wgpu_utils.cpp` recompiled and
+relinked. The 0035 patch forward/reverse roundtrip is exact. Joint
+ANGLE module hashes:
+
+| File | SHA-256 |
+|---|---|
+| Wasm | `163cafa59756325b91e67b227c8685f00d6b0ec8aac1fd4abb6e44d413459471` |
+| JS loader | `729c9b44580c8b104817c76d67d37fd5425a5a00d94e101c232e21261c74ca90` |
+| GLES commands | `25d4cf6e52ffe73ccb672bd24ba55f77b09780fe58591cd3f2953aba08bea2cd` |
+
+Fresh merged Browser publication exits 0, exact runtime
+`joint-0035/publish/wwwroot/`. The new AArch64 native object was
+actually rebuilt and libfibercpu.a relinked: Ninja dependency
+evidence names both changed vector headers. Published dotnet.native
+Wasm SHA-256 is
+`591f34fe5e68526c798a3a1551aed0615a7afe2b62c4334a7116cce24884f33e`,
+distinct from the prior 0034 runtime's
+`40ecbc3a6d2fe27b45979d1ffb49302cb7e3adaf10e8d27fd71be83f5ade5bb4`.
+The published GLES JavaScript is byte-identical to the merged
+source with GL_OES_texture_npot and glDrawRangeElements. Build,
+dependency and digest evidence retained in `joint-0035/logs/`,
+`isa-build-evidence.txt`, `dotnet-native-old-new.sha256`.
+
+Ten serial real Chrome standalone suites all exit 0:
+NPOT 2/2, focused retained-mip 8/8, Godot ES3 22/22,
+Triangle fan 4/4, facing 3/3, WGSL 11/11, legacy luminance
+2/2, sampler-array 5/5, vertex attributes 7/7, Inspector
+smoke (51 commands, zero validation errors). Exact logs
+and exit markers are in `joint-0035/probes/`.
+
+### Joint 0035 Luanti actual menu and settings: PASS
+
+Fresh signed APK installation in `joint-0035/luanti/trial/`,
+original lifecycle image and clean disposable guest, physical
+960×540. WebGPU first target, BOOT_READY, install RC0 at host
+T+202.258 s and START_RC0 at T+208.824 s. Actual resumed and
+focused GameActivity; three SCENE_READY markers, no related
+fatal event or shared platform fault, no observed SIGILL,
+Binder launch hang, ANR, or matching WebGPU validation error.
+The reviewed `scene-00.png` shows actual pixelated Luanti logo,
+gear icon, Start Game/Join Game/Content/About tabs, both
+paragraphs and Install a game button, with cloud background.
+The Track 4 lead independently opened the full-resolution
+PNG. It is not a launcher wallpaper or blue-only viewport.
+
+One guarded real canvas tap at (765,113) on the visible gear
+at T+292.434 s matched the static 8×8 target region. The next
+actual `scene-01.png`, independently reviewed, shows the Settings
+window: clickable categories, language dropdown, font and GUI/HUD
+scaling fields, search and Back. Both menu and interaction gates
+therefore pass. The runner exits 0 `ADMISSION_ONLY` with
+operator_finished true; this is deliberately not blanket game
+compatibility certification. The stock APK explicitly says no
+game is bundled. No network/download/install or world creation
+was attempted.
+
+### Joint 0035 Godot visual/retry: PASS
+
+The independent actual 960×540 trial `joint-0035/godot/`
+uses the same joint runtime and signed Squash APK. Install and
+START_RC0, renderer confirmed, no observed SIGILL/ANR/WebGPU
+validation error. Two independent meaningful Inspector
+captures, active.wgpuc (41,783,128 bytes) and gameover.wgpuc
+(51,432,840 bytes), are armed using real shader and screenshot
+evidence; no splash trigger. Actual early-12/13 show white
+floor, orange player, blue enemies, orange columns and Score 0.
+Early-16 gray game-over ground is exact RGB 141 on six sample
+points, white retry text fully legible. Reviewed before the
+scheduled focus-checked Android KEYCODE_ENTER at T+252.732 s,
+RC0 T+253.344. Early-29 shows new active arena, white floor,
+orange player and three blue enemies; early-30 shows repeat
+death, gray 141 and white retry prompt. The Track 4 lead
+independently inspected early-12, early-16 and early-29. The
+keypress is guest-shell input, not a canvas touch. Runner exit
+0. This demonstrates no regression of the actual 0034 repair
+under the 0035/ISA/NPOT merged build.
+
+The joint captured active frame contains full actual 3D rendering
+(638 commands, 13 passes, 39 draws), not merely composition:
+pass ordinal 472 targets 960×540 RGB10A2 texture 4990, with
+12 draws including draw 481, pipeline 5605/fragment shader
+5594 using albedo, normal and directional lights. Canvas Score
+pass 595/draw 603 uses pipeline 5738/fragment 5719. Six raw
+floor samples in target payloads 9/10/12 are RGBA 255/255/255/255.
+The game-over capture contains 2020 commands, 20 passes, 132
+draws. Its ColorRect draws 969/1978 use ordinary alpha pipeline
+5738, bind group 1 binding 5 views 21228/21548 of physical
+4×4 RGBA8 texture 5510 with three mips, logical base 0/count 1;
+payload 18 is opaque white. Actual target 4990 payloads 9/10
+contain exact RGBA 141/141/141/255 on all six floor samples
+and the decoded target shows legible white retry text.
+`godot/analysis-active/audit.json`,
+`analysis-gameover/audit.json` and
+`operator-accepted-result.json` preserve the evidence.
+Inspector-only GC resource lifecycle advisories are separated
+from render validation; no Dawn/WebGPU rendering errors observed.
+
+### Joint 0035 P03: PASS
+
+The genuine `joint-0035/p03/` trial uses the original fixed
+signed producer APK and the exact joint module/runtime. Actual
+physical framebuffer 960×540; install/start RC0. The producer
+reports consecutive strictly monotonic 60+1+60 frames.
+Three independent actual checkpoint PNGs were opened and
+reviewed by the Track 4 lead. All 3/3 center and barcode pixel
+gates pass (center RGB 255/220/180, 89/100/194, and 21/38/30).
+Real Browser canvas touch at (479,280) delivered, guest fallback
+false; actual HOME and reentry complete. Runner exit 0 and
+`independent-p03-audit.json` records `PASS_EVIDENCE_GATES`.
+Whole-display submitted/completed 463/463 is not app FPS.
+
+### Joint final regression and hygiene
+
+After all test Chrome processes exited, the merged branch reran
+the following in sequence with its isolated cloned SDK and
+slash-free TMPDIR, using --disable-build-servers. All .NET suites
+and Browser ES3 wire runner exit 0.
+
+| Suite | Passed | Skipped |
+|---|---:|---:|
+| Fiberish.SilkFS.Tests | 14 | 0 |
+| Fiberish.Tests | 2665 | 1 (existing native image restart skip) |
+| Fiberish.X86.Tests | 3277 | 0 |
+| Podish.PerfTools.Tests | 32 | 0 |
+| Podish.Pulse.Tests | 53 | 0 |
+| Podish.Wayland.Tests | 53 | 0 |
+| Browser ES3 wire runner | 19 checks | 0 |
+| Python GLES | 19 | 0 |
+| Python Android | 26 | 0 |
+| Python Android games | 77 | 0 |
+| Python Vulkan | 2 | 0 |
+| Python graphics/bridge | 15 | 0 |
+| Python scripts/tests | 61 | 0 |
+| Python LTP host unit tests | 28 | 0 |
+| Node frontend | 9 | 0 |
+| Node Browser touch queue | exit 0 | 0 |
+| Swift generated contract check | exit 0 | 0 |
+
+Python LTP was an additional host-only suite beyond the earlier
+Android/Game/GLES regression. Its initial direct discovery produced
+six host-side errors: the existing subprocess.check_output mock
+returns str when Python 3.12 platform.platform() first probes its
+host executable through the same mock. No LTP source differs
+from merged mainline. A separate run initialized the normal
+stdlib platform.platform() cache before discovery, keeping all
+tests and assertions unchanged, and passes all 28 tests. Both
+initial failure and successful rerun are retained in final-unit/.
+In total, 6094 .NET passes/1 existing skip, 19 wire checks,
+200 direct Python tests plus 28 LTP tests after cache initialization,
+and 9 Node tests plus touch queue/Swift contract checks pass.
+
+The 960×540 STK/SPD input ANRs above remain isolated Core
+tracking items, not claimed fixed by the merged graphics/ISA
+changes. No final joint STK/SPD timing/gameplay pass is
+asserted. The 0033 Unciv cold-save gate is retained as verified
+prior evidence, not relabeled as a joint 0035 repeat.
+
+Logs and exit markers: `joint-0035/final-dotnet/` and
+`joint-0035/final-unit/`; standalone probes and real joint
+Luanti/Godot/P03 evidence use the same exact module digest.
+
+`git diff --check 97de645e` and the Track 4 diff
+against `92d6328b` both pass. The merged Track 4 diff and
+16 guest-facing logs/scripts return `CLEAN_NO_HOST_INFO`
+(`joint-0035/final-host-info.log`). No compiled artifacts
+or guest disks are committed.
