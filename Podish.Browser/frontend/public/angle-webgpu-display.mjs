@@ -1,4 +1,4 @@
-import { invokeGles, CLIENT_INDEX_RANGE } from './angle-webgpu-gles.mjs';
+import { invokeGles, CLIENT_INDEX_RANGE, GlesSyncGroup } from './angle-webgpu-gles.mjs';
 
 const shader = `
 struct VertexOutput {
@@ -38,6 +38,7 @@ export async function createGpuDisplay(angle, canvas) {
     context.configure({ device, format, alphaMode: 'opaque' });
     const buffers = new Map();
     const unsupported = new Set();
+    const contextSyncs = new Map();
     let nextId = 1;
     let hasPresented = false;
 
@@ -147,11 +148,16 @@ export async function createGpuDisplay(angle, canvas) {
             const makeCurrent = () => angle._podish_angle_webgpu_current(
                 current, buffers.get(draw)?.surface ?? 0, buffers.get(read)?.surface ?? 0) === 0;
             switch (op) {
-                case 2:
-                    return angle._podish_angle_webgpu_create_context(args[2] || 2, args[0]);
+                case 2: {
+                    const created = angle._podish_angle_webgpu_create_context(args[2] || 2, args[0]);
+                    if (created)
+                        contextSyncs.set(created, contextSyncs.get(args[0]) ?? new GlesSyncGroup(device.queue));
+                    return created;
+                }
                 case 3:
                     if (angle._podish_angle_webgpu_destroy_context(args[0]) !== 0)
                         return -0x3006;
+                    contextSyncs.delete(args[0]); // last reference drops the group's sync records
                     return 0;
                 case 6:
                     return makeCurrent() ? 0 : -0x3009;
@@ -177,7 +183,7 @@ export async function createGpuDisplay(angle, canvas) {
                         unsupported.add(op);
                         console.warn(`Browser ANGLE GLES opcode ${op} is unavailable`);
                     }
-                    return await invokeGles(angle, commands, op, args, payload);
+                    return await invokeGles(angle, commands, op, args, payload, contextSyncs.get(current));
             }
         },
     };
