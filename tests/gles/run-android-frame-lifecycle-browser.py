@@ -177,6 +177,56 @@ def combine_app_logs(app_logs, actual_tagged):
     return "\n".join(sorted(events,key=events.get))+"\n"
 
 
+def phase3_view(markers):
+    """Read the current resumed SurfaceView from pre-capture input diagnostics.
+
+    The APK reports TOUCH_TARGET only on layout changes, and the finite
+    logcat snapshot may lose that event. Even the continuous app stream
+    cannot prove that an earlier screen location still holds after HOME.
+    Use the actual phase3 BLAST input frame, not a cached layout or pixels
+    searched for the expected color.
+    """
+    start="GAME_ADMISSION APP_LOG_END=phase3"
+    end="GAME_ADMISSION CAPTURE_REQUEST=phase3"
+    if markers.count(start)!=1 or markers.count(end)!=1:
+        return None, {"reason":"Missing or ambiguous phase3 capture diagnostics"}
+    begin,finish=markers.index(start),markers.index(end)
+    prefix="GAME_ADMISSION INPUT_STATE phase3 "
+    layer=f"SurfaceView[{evidence.PKG}/{evidence.ACTIVITY}](BLAST)#"
+    candidates=[line for line in markers[begin+1:finish]
+                if line.startswith(prefix) and f"name='{layer}" in line]
+    source={"source":"phase3 dumpsys input BLAST frame","observations":candidates}
+    if len(candidates)!=1:
+        return None, {**source,"reason":"Expected exactly one current probe SurfaceView"}
+    match=re.fullmatch(
+        re.escape(prefix)+r"\s*\d+: name='"+re.escape(layer)+r"(\d+)', id=(\d+), "
+        r"displayId=0, inputConfig=NO_INPUT_CHANNEL, alpha=1\.0+, "
+        r"frame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\], globalScale=1\.0+(?:,.*)?",
+        candidates[0])
+    if not match or match[1]!=match[2]:
+        return None, {**source,"reason":"Invalid current SurfaceView input metadata"}
+    left,top,right,bottom=map(int,match.groups()[2:])
+    view=(left,top,right-left,bottom-top)
+    if not evidence.valid_view(view):
+        return None, {**source,"reason":"Invalid current SurfaceView bounds","view":view}
+    return view, source
+
+
+def check_captures(out,captures,app_logs,markers):
+    for stage,phase,seq in (("phase1",1,60),("touch",2,1),("phase3",3,60)):
+        if stage not in captures:
+            continue
+        if stage=="phase3":
+            view,source=phase3_view(markers)
+        else:
+            targets=re.findall(r"^TOUCH_TARGET x=\d+ y=\d+ view=(-?\d+),(-?\d+),(-?\d+),(-?\d+)(?: ns=\d+)?$",
+                               app_logs.get(stage,""),re.M)
+            view=tuple(map(int,targets[-1])) if targets else None
+            source={"source":f"{stage} app log TOUCH_TARGET"}
+        captures[stage]["geometry"]=source
+        captures[stage]["pixel_qa"]=evidence.check_picture(out/captures[stage]["path"],view,phase,seq)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("out","native-probe-out","wwwroot","base-image","chrome"):
@@ -231,10 +281,7 @@ def main():
     with (a.out/"app-frame-readback.csv").open("w") as f:
         w=csv.writer(f); w.writerow(["phase","seq","monotonic_ns","r","g","b"]); w.writerows(rows)
     counts=evidence.evaluate_frames(rows)
-    for stage,phase,seq in (("phase1",1,60),("touch",2,1),("phase3",3,60)):
-        view=re.findall(r"TOUCH_TARGET x=\d+ y=\d+ view=(\d+),(\d+),(\d+),(\d+)",app_logs.get(stage,""))
-        if stage in captures and view:
-            captures[stage]["pixel_qa"]=evidence.check_picture(a.out/captures[stage]["path"],tuple(map(int,view[-1])),phase,seq)
+    check_captures(a.out,captures,app_logs,markers)
     histories={}
     with (a.out/"surface-latency.csv").open("w") as f:
         w=csv.writer(f);w.writerow(["stage","desired_ns","actual_present_ns","ready_ns"])

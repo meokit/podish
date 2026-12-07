@@ -19,6 +19,8 @@ PKG = "org.podish.tests.frameprobe"
 ACTIVITY = PKG + ".AndroidFrameLifecycleProbe"
 STAGES = ("phase1", "touch", "background", "phase3")
 LIMITS = {1:60, 2:1, 3:60}
+DISPLAY_SIZE = (540, 320)
+VIEW_SIZE = (257, 193)
 FRAME_RE = re.compile(r"^FRAME phase=(\d+) seq=(\d+) rgb=(\d+),(\d+),(\d+) expected=(\d+),(\d+),(\d+) ns=(\d+)$", re.M)
 SYSTEMUI = "com.android.systemui"
 HEALTH_CHECKPOINTS = ("boot", *STAGES, "final")
@@ -125,8 +127,20 @@ def evaluate_frames(rows):
     return phase_counts
 
 
+def valid_view(view):
+    """The probe uses a fixed-size, fully on-screen GLSurfaceView."""
+    if view is None or len(view) != 4:
+        return False
+    x,y,w,h = view
+    return ((w,h) == VIEW_SIZE and x >= 0 and y >= 0
+            and x+w <= DISPLAY_SIZE[0] and y+h <= DISPLAY_SIZE[1])
+
+
 def check_picture(path, view, phase, seq):
     """Deterministic own-test pixel oracle, not AI/game image QA."""
+    if not valid_view(view):
+        return {"status":"GEOMETRY_UNAVAILABLE", "view":view,
+                "reason":"Invalid or missing probe view bounds"}
     try:
         from PIL import Image
         im = Image.open(path).convert("RGB")

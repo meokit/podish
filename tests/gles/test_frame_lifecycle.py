@@ -1,7 +1,9 @@
 """Synthetic parser tests, not runtime acceptance."""
 import importlib.util
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
+from PIL import Image, ImageDraw
 
 spec = importlib.util.spec_from_file_location("frame_lifecycle", Path(__file__).with_name("run-android-frame-lifecycle.py"))
 module = importlib.util.module_from_spec(spec)
@@ -12,6 +14,151 @@ browser_spec.loader.exec_module(browser_module)
 
 
 class FrameLifecycleParser(TestCase):
+    @staticmethod
+    def picture(path, view, phase, seq):
+        """Synthetic probe frame with the same GL bottom-origin barcode."""
+        im=Image.new("RGB",(540,320))
+        draw=ImageDraw.Draw(im)
+        x,y,w,h=view
+        draw.rectangle((x,y,x+w-1,y+h-1),fill=module.colors(phase,seq))
+        for bit in range(6):
+            left=x+8+bit*18
+            value=255 if seq & (1<<bit) else 0
+            draw.rectangle((left,y+h-28,left+14,y+h-9),fill=(value,)*3)
+        im.save(path)
+
+    @staticmethod
+    def input_frame(stage="phase3", bounds="[141,72][398,265]", layer_id=130):
+        layer=f"SurfaceView[{module.PKG}/{module.ACTIVITY}](BLAST)#{layer_id}"
+        return (f"GAME_ADMISSION INPUT_STATE {stage}       3: name='{layer}', id={layer_id}, "
+                f"displayId=0, inputConfig=NO_INPUT_CHANNEL, alpha=1.00, frame={bounds}, "
+                "globalScale=1.000000, applicationInfo.name=, applicationInfo.token=<null>, touchab")
+
+    def truncated_markers(self, *diagnostics):
+        return [
+            "GAME_ADMISSION APP_LOG_BEGIN=phase1",
+            "GAME_ADMISSION APP TOUCH_TARGET x=269 y=168 view=141,72,257,193 ns=10",
+            "GAME_ADMISSION APP_LOG_END=phase1",
+            self.input_frame("phase1", layer_id=111),
+            "GAME_ADMISSION CAPTURE_REQUEST=phase1",
+            "GAME_ADMISSION APP_LOG_BEGIN=phase3",
+            "GAME_ADMISSION APP LIFECYCLE RESUME phase=3 ns=100",
+            "GAME_ADMISSION APP SURFACE_CHANGED width=257 height=193 ns=110",
+            "GAME_ADMISSION APP PHASE_READY phase=3 frames=60 ns=200",
+            "GAME_ADMISSION APP_LOG_END=phase3",
+            *diagnostics,
+            "GAME_ADMISSION CAPTURE_REQUEST=phase3",
+        ]
+
+    def test_browser_phase3_uses_current_input_frame_after_logcat_rollover(self):
+        for view in ((141,72,257,193),(30,20,257,193)):
+            with self.subTest(view=view), TemporaryDirectory() as tmp:
+                out=Path(tmp)
+                x,y,w,h=view
+                diagnostic=self.input_frame(bounds=f"[{x},{y}][{x+w},{y+h}]")
+                markers=self.truncated_markers(diagnostic)
+                app_logs=browser_module.stage_app_logs(markers)
+                self.assertIn("TOUCH_TARGET",app_logs["phase1"])
+                self.assertNotIn("TOUCH_TARGET",app_logs["phase3"])
+                self.picture(out/"phase1.png",(141,72,257,193),1,60)
+                self.picture(out/"touch.png",(141,72,257,193),2,1)
+                self.picture(out/"phase3.png",view,3,60)
+                app_logs["touch"]=app_logs["phase1"]
+                captures={stage:{"path":stage+".png"} for stage in ("phase1","touch","phase3")}
+                browser_module.check_captures(out,captures,app_logs,markers)
+                self.assertEqual(captures["phase1"]["pixel_qa"]["status"],"PASS")
+                self.assertEqual(captures["touch"]["pixel_qa"]["status"],"PASS")
+                qa=captures["phase3"]["pixel_qa"]
+                self.assertEqual(qa["status"],"PASS")
+                self.assertEqual(qa["view"],view)
+                self.assertTrue(qa["center_match"])
+                self.assertTrue(qa["barcode_match"])
+                self.assertEqual(captures["phase3"]["geometry"]["observations"],[diagnostic])
+                if view!=(141,72,257,193):
+                    # The old phase1 coordinate must not be used for a moved surface.
+                    self.assertEqual(module.check_picture(out/"phase3.png",(141,72,257,193),3,60)["status"],"FAIL")
+                    # Even a retained phase1 layout event inside the phase3
+                    # snapshot is not evidence of the current screen position.
+                    app_logs["phase3"]=app_logs["phase1"]+app_logs["phase3"]
+                    browser_module.check_captures(out,captures,app_logs,markers)
+                    self.assertEqual(captures["phase3"]["pixel_qa"]["view"],view)
+                    self.assertEqual(captures["phase3"]["pixel_qa"]["status"],"PASS")
+
+    def test_browser_phase3_fails_closed_without_unambiguous_current_geometry(self):
+        good=self.input_frame()
+        for diagnostics in (
+            (),
+            (self.input_frame("touch"),),
+            (good.replace(module.PKG,"other.package"),),
+            (good, self.input_frame(layer_id=131)),
+            (good.replace("displayId=0","displayId=1"),),
+            (good.replace("alpha=1.00","alpha=0.00"),),
+            (good.replace("globalScale=1.000000","globalScale=0.500000"),),
+            (good.replace("NO_INPUT_CHANNEL","NO_INPUT_CHANNEL | NOT_VISIBLE"),),
+            (good.replace("id=130","id=131"),),
+            (self.input_frame(bounds="[141,72][398,72]"),),
+            (self.input_frame(bounds="[-1,72][256,265]"),),
+            (self.input_frame(bounds="[300,72][557,265]"),),
+            (self.input_frame(bounds="[141,72][399,265]"),),
+            (self.input_frame(bounds="[141,72][398,broken]"),),
+        ):
+            with self.subTest(diagnostics=diagnostics), TemporaryDirectory() as tmp:
+                out=Path(tmp)
+                markers=self.truncated_markers(*diagnostics)
+                # A valid earlier target and even a valid later diagnostic
+                # cannot substitute for the pre-capture phase3 observation.
+                markers.append(good)
+                app_logs=browser_module.stage_app_logs(markers)
+                self.picture(out/"phase3.png",(141,72,257,193),3,60)
+                captures={"phase3":{"path":"phase3.png"}}
+                browser_module.check_captures(out,captures,app_logs,markers)
+                self.assertEqual(captures["phase3"]["pixel_qa"]["status"],"GEOMETRY_UNAVAILABLE")
+
+    def test_no_target_or_geometry_never_passes(self):
+        with TemporaryDirectory() as tmp:
+            out=Path(tmp)
+            captures={}
+            for stage,phase,seq in (("phase1",1,60),("touch",2,1),("phase3",3,60)):
+                path=out/(stage+".png")
+                self.picture(path,(141,72,257,193),phase,seq)
+                captures[stage]={"path":path.name}
+            browser_module.check_captures(out,captures,{},[])
+            self.assertTrue(all(c["pixel_qa"]["status"]=="GEOMETRY_UNAVAILABLE"
+                                for c in captures.values()))
+
+    def test_browser_phase3_geometry_does_not_bypass_picture_oracle(self):
+        view=(141,72,257,193)
+        for failure in ("center","barcode","stale_frame"):
+            with self.subTest(failure=failure), TemporaryDirectory() as tmp:
+                out=Path(tmp)
+                path=out/"phase3.png"
+                self.picture(path,view,1 if failure=="stale_frame" else 3,60)
+                with Image.open(path) as original:
+                    im=original.copy()
+                if failure=="center":
+                    im.putpixel((270,168),(0,0,0))
+                elif failure=="barcode":
+                    im.putpixel((156,247),(255,255,255))
+                im.save(path)
+                markers=self.truncated_markers(self.input_frame())
+                captures={"phase3":{"path":"phase3.png"}}
+                browser_module.check_captures(out,captures,browser_module.stage_app_logs(markers),markers)
+                qa=captures["phase3"]["pixel_qa"]
+                self.assertEqual(qa["status"],"FAIL")
+                self.assertEqual(qa["center_match"],failure=="barcode")
+                self.assertEqual(qa["barcode_match"],failure!="barcode")
+
+    def test_shared_picture_oracle_rejects_invalid_view_and_preserves_native_checks(self):
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)/"native.png"
+            view=(141,72,257,193)
+            for phase,seq in ((1,60),(2,1),(3,60)):
+                self.picture(path,view,phase,seq)
+                self.assertEqual(module.check_picture(path,view,phase,seq)["status"],"PASS")
+            for invalid in (None,(-1,72,257,193),(141,72,0,193),
+                            (141,72,257,250),(284,72,257,193),(141,128,257,193)):
+                self.assertEqual(module.check_picture(path,invalid,3,60)["status"],"GEOMETRY_UNAVAILABLE")
+
     def test_native_requires_systemui_health(self):
         runner = "\n".join(f"FRAME_TRIAL SYSTEMUI_PID {stage} 390\n"
                            f"FRAME_TRIAL LOGCAT_STATE {stage} running"
