@@ -80,14 +80,34 @@ def prepare(rootfs, output, graphics, dotnet, cli):
         # vold, netd, services JAR and preopt files. Never copy stock overrides.
         if 'vendor/lib64/hw/gralloc.podish.so' not in names:
             raise ValueError('Expected source-built gralloc.podish.so')
-    volumes = []
+        # Match the original runner's EGL directory mount: the runtime must
+        # subsequently overmount its generated thunks file inside this dir.
+        # Keep all of the source-built EGL drivers, rather than hiding them.
+        egl = services / 'egl-host'
+        egl.mkdir()
+        for name, member in names.items():
+            if not name.startswith('vendor/lib64/egl/'):
+                continue
+            relative = Path(name).relative_to('vendor/lib64/egl')
+            target = egl / relative
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open('wb') as stream:
+                    shutil.copyfileobj(tar.extractfile(member), stream)
+                target.chmod(member.mode)
+                records[str(target.relative_to(services))] = {'source_path': name, 'sha256': digest(target)}
+            else:
+                raise ValueError(f'Unexpected EGL subtree member: {name}')
     for source, target in GRAPHICS.items():
-        # The runner resolves the source name by basename. Mount only these
-        # separate graphics adapters instead of replacing the vendor EGL dir.
-        path = services / Path(source).name
+        path = services / source
+        if path.exists():
+            raise ValueError(f'Graphics adapter would overwrite source-built file: {source}')
         shutil.copy2(graphics / source, path)
-        volumes.append(f'{path.name}:{target}:ro')
-        records[path.name] = {'target': target, 'sha256': digest(path)}
+        records[source] = {'target': target, 'sha256': digest(path)}
+    volumes = ['hwcomposer.podish.so:/vendor/lib64/hw/hwcomposer.podish.so:ro',
+               'egl-host:/vendor/lib64/egl:ro']
     (services / 'volumes.txt').write_text('\n'.join(volumes) + '\n')
     subprocess.run([str(dotnet), str(cli), 'import', str(rootfs), 'localhost/podish-redroid13:stock'],
                    cwd=state, check=True)
