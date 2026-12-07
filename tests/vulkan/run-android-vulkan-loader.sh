@@ -104,6 +104,9 @@ if [[ ${PODISH_VK_STOCK_COLOR_BUFFER:-0} == 1 ]]; then
 fi
 if [[ ${PODISH_VK_STOCK_PRESENT:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_STOCK_PRESENT -I"$repo/android/hwc")
+    if [[ ${PODISH_VK_STOCK_ORIENTATION_CAPTURE:-0} == 1 ]]; then
+        extra+=(-DPODISH_VK_STOCK_ORIENTATION_CAPTURE)
+    fi
     if [[ ${PODISH_VK_STOCK_ACQUIRE_TIMEOUT:-0} == 1 ]]; then
         extra+=(-DPODISH_VK_STOCK_ACQUIRE_TIMEOUT)
     fi

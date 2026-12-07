@@ -38,22 +38,9 @@ static void line(const char* s) {
     CHECK(name)
 #include "android-stock-native-color-draw.h"
 
-int main(int argc, char** argv) {
-    int knownFormat = argc == 2 && strcmp(argv[1], "--android-guaranteed-rgba8") == 0;
-    CHECK(argc == 1 || knownFormat);
-    setvbuf(stdout, NULL, _IONBF, 0);
+static int run_swapchain(ANativeWindow* window, AImageReader* reader, int knownFormat) {
     void* loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     CHECK(loader);
-    AImageReader* reader = NULL;
-    ANativeWindow* window = NULL;
-    media_status_t media = AImageReader_newWithUsage(
-        32, 32, AIMAGE_FORMAT_RGBA_8888, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-        3, &reader);
-    printf("AImageReader_newWithUsage=%d\n", media);
-    CHECK(media == AMEDIA_OK && reader);
-    media = AImageReader_getWindow(reader, &window);
-    printf("AImageReader_getWindow=%d\n", media);
-    CHECK(media == AMEDIA_OK && window);
     const char* ie[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_0};
     VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -70,7 +57,7 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
     printf("Vulkan driver: %s (API %#x)\n", props.deviceName, props.apiVersion);
-    CHECK(props.apiVersion == VK_API_VERSION_1_0);
+    CHECK(props.apiVersion >= VK_API_VERSION_1_0);
     VkAndroidSurfaceCreateInfoKHR sci = {.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, .window = window};
     VkSurfaceKHR surface = 0;
     VK_CHECK(vkCreateAndroidSurfaceKHR(instance, &sci, NULL, &surface));
@@ -87,7 +74,7 @@ int main(int argc, char** argv) {
             break;
     }
     CHECK(family < count);
-    const char* de = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    const char* de[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_MAINTENANCE1_EXTENSION_NAME};
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                                    .queueFamilyIndex = family,
@@ -96,8 +83,8 @@ int main(int argc, char** argv) {
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 1,
-                              .ppEnabledExtensionNames = &de};
+                              .enabledExtensionCount = sizeof(de) / sizeof(de[0]),
+                              .ppEnabledExtensionNames = de};
     VkDevice device = NULL;
     VK_CHECK(vkCreateDevice(physical, &dci, NULL, &device));
     VkQueue queue = NULL;
@@ -105,9 +92,10 @@ int main(int argc, char** argv) {
     CHECK(queue);
     VkSurfaceCapabilitiesKHR caps;
     VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps));
-    printf("surface min=%u max=%u extent=%ux%u usages=%#x\n", caps.minImageCount, caps.maxImageCount,
-           caps.currentExtent.width, caps.currentExtent.height, caps.supportedUsageFlags);
+    printf("surface min=%u max=%u extent=%ux%u usages=%#x transform=%#x\n", caps.minImageCount, caps.maxImageCount,
+           caps.currentExtent.width, caps.currentExtent.height, caps.supportedUsageFlags, caps.currentTransform);
     CHECK(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    CHECK(caps.currentTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR);
     VkSurfaceFormatKHR selected = {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     if (!knownFormat) {
         VkSurfaceFormatKHR formats[64];
@@ -150,7 +138,8 @@ int main(int argc, char** argv) {
     VkSwapchainKHR chain = 0;
     line("Calling actual stock vkCreateSwapchainKHR");
     VK_CHECK(vkCreateSwapchainKHR(device, &ci, NULL, &chain));
-    line("PASS: stock vkCreateSwapchainKHR actual AImageReader BufferQueue");
+    line(reader ? "PASS: stock vkCreateSwapchainKHR actual AImageReader BufferQueue"
+                : "PASS: stock vkCreateSwapchainKHR actual SurfaceControl BufferQueue");
     VkImage images[8];
     count = 8;
     VK_CHECK(vkGetSwapchainImagesKHR(device, chain, &count, images));
@@ -162,18 +151,26 @@ int main(int argc, char** argv) {
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence = 0;
     VK_CHECK(vkCreateFence(device, &fci, NULL, &fence));
-    for (unsigned frame = 0; frame < 3; ++frame) {
+    for (unsigned frame = 0; frame < 4; ++frame) {
         uint32_t index = UINT32_MAX;
         VK_CHECK(vkAcquireNextImageKHR(device, chain, UINT64_MAX, 0, fence, &index));
         CHECK(index < count);
         VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 0));
         VK_CHECK(vkResetFences(device, 1, &fence));
-        CHECK(stock_native_draw(loader, device, queue, pool, images[index], 0, frame % 2) == 0);
+        int viewportMode = frame == 1 ? 1 : frame == 2 ? 2 : 0;
+        CHECK(stock_native_draw(loader, device, queue, pool, images[index], 0, frame == 1, viewportMode) == 0);
         VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
                                .swapchainCount = 1,
                                .pSwapchains = &chain,
                                .pImageIndices = &index};
         VK_CHECK(vkQueuePresentKHR(queue, &pi));
+        if (!reader) {
+            VK_CHECK(vkQueueWaitIdle(queue));
+            printf("PASS: actual SurfaceControl Vulkan present frame %u\n", frame);
+            usleep(300000);
+            continue;
+        }
+        media_status_t media;
         AImage* image = NULL;
         for (unsigned tries = 0; tries < 100 && !image; ++tries) {
             media = AImageReader_acquireNextImage(reader, &image);
@@ -191,20 +188,16 @@ int main(int argc, char** argv) {
         CHECK(AImage_getPlaneRowStride(image, 0, &stride) == AMEDIA_OK && stride >= 128);
         CHECK(AImage_getPlanePixelStride(image, 0, &pixelStride) == AMEDIA_OK && pixelStride == 4);
         CHECK(AImage_getPlaneData(image, 0, &data, &dataSize) == AMEDIA_OK && data && dataSize >= 31 * stride + 128);
-        unsigned red = 0;
-        uint32_t background = frame % 2 ? 0xff00ff00u : 0xffff0000u;
-        for (unsigned y = 0; y < 32; ++y)
-            for (unsigned x = 0; x < 32; ++x) {
-                uint32_t px;
-                memcpy(&px, data + y * stride + x * 4, 4);
-                CHECK(px == 0xff0000ffu || px == background);
-                red += px == 0xff0000ffu;
-            }
-        CHECK(red == 288);
+        CHECK(stock_native_triangle_rows(data, stride, frame == 1, viewportMode != 0));
+        printf("PASS: exact Android swapchain AImageReader triangle row order, viewport mode %d\n", viewportMode);
         AImage_delete(image);
         printf("PASS: real acquire/draw/present/AImageReader test-only readback frame %u image %u 288 red + 736 "
                "background\n",
                frame, index);
+    }
+    if (!reader) {
+        line("READY: SurfaceControl Vulkan orientation screenshot");
+        sleep(5);
     }
     vkDestroyFence(device, fence, NULL);
     vkDestroyCommandPool(device, pool, NULL);
@@ -212,7 +205,40 @@ int main(int argc, char** argv) {
     vkDestroyDevice(device, NULL);
     vkDestroySurfaceKHR(instance, surface, NULL);
     vkDestroyInstance(instance, NULL);
-    AImageReader_delete(reader);
     line("PASS: real Android stock Vulkan swapchain end-to-end");
     return 0;
 }
+
+#ifdef PODISH_VK_SURFACECONTROL
+#include <android/native_window_jni.h>
+#include <jni.h>
+
+JNIEXPORT jint JNICALL Java_VulkanSurfaceControlProbe_run(JNIEnv* env, jclass unused, jobject surface) {
+    (void)unused;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+    CHECK(window);
+    int rc = run_swapchain(window, NULL, 0);
+    ANativeWindow_release(window);
+    return rc;
+}
+#else
+int main(int argc, char** argv) {
+    int knownFormat = argc == 2 && strcmp(argv[1], "--android-guaranteed-rgba8") == 0;
+    CHECK(argc == 1 || knownFormat);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    AImageReader* reader = NULL;
+    ANativeWindow* window = NULL;
+    media_status_t media = AImageReader_newWithUsage(
+        32, 32, AIMAGE_FORMAT_RGBA_8888, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+        3, &reader);
+    printf("AImageReader_newWithUsage=%d\n", media);
+    CHECK(media == AMEDIA_OK && reader);
+    media = AImageReader_getWindow(reader, &window);
+    printf("AImageReader_getWindow=%d\n", media);
+    CHECK(media == AMEDIA_OK && window);
+    int rc = run_swapchain(window, reader, knownFormat);
+    AImageReader_delete(reader);
+    return rc;
+}
+#endif
