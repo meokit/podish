@@ -94,7 +94,7 @@ filter remains a warning; no explicit-LOD substitute is introduced.
 
 ## Godot GLES3 WGSL and uniform-buffer regression
 
-Patches 0021–0033 extend the browser ANGLE WebGPU build:
+Patches 0021–0034 extend the browser ANGLE WebGPU build:
 
 - 0021 emits named and anonymous user uniform-block instances from the
   reduced GLSL AST. WGSL group 3 bindings are assigned at program link
@@ -178,6 +178,26 @@ Patches 0021–0033 extend the browser ANGLE WebGPU build:
   `glFrontFace` call, and only invalidates the pipeline when packed
   winding actually changes. The standalone ES3 checks compare exact
   front/back colors and culling on both target types.
+- 0034 preserves texture contents across GLES base/max mip-level changes.
+  The actual compatible mip range determines physical allocation; a raw
+  `GL_TEXTURE_MAX_LEVEL=1000` no longer destroys a fully populated small
+  texture. Sampling views use the selected logical range. When uncompressed
+  single-sample storage must be replaced, unchanged defined old levels
+  retain their GPU texture handle in the subresource update queue until
+  copied into replacement storage, before pending subimage uploads/clears.
+  Incompatible redefinitions do not restore stale content; generated mip
+  levels are overwritten by the generator. Compatible level definitions
+  are compared to that physical mip, not the base dimensions. This is not
+  a claim of full conformance for physically block-compressed or
+  multisampled texture respecification.
+  An actual 960×540 Godot Inspector capture established the observed failure:
+  the retry rectangle's ordinary alpha-blending pipeline sampled a newly
+  recreated 4×4 all-zero RGBA texture, despite three previously uploaded
+  opaque-white mips. GLES trace showed repeated filter and
+  `GL_TEXTURE_MAX_LEVEL` 0↔1000 transitions. The ES3 probe adds exact
+  readback cases for max clamp/growth, logical base/max views, restored
+  disjoint levels, pending subimages, compatible/incompatible redefinitions,
+  and mipmap generation that preserves prior base contents.
 
 The focused standalone compiler/pixel checks exercise anonymous and named
 std140 uniform blocks (including cross-stage use, buffer mutation and
