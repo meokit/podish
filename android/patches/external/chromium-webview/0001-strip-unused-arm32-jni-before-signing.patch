@@ -1,5 +1,5 @@
 diff --git a/Android.bp b/Android.bp
-index 2114d08..ee47ef2 100644
+index 2114d08..0f3655b 100644
 --- a/Android.bp
 +++ b/Android.bp
 @@ -30,6 +30,32 @@ license {
@@ -24,7 +24,7 @@ index 2114d08..ee47ef2 100644
 +    out: ["webview.apk"],
 +    soong_config_variables: {
 +        webview_arm64_only: {
-+            cmd: "$(location zip2zip) -i $(in) -o $(out) -x 'lib/armeabi-v7a/**' -x 'lib/armeabi-v7a/'",
++            cmd: "$(location zip2zip) -i $(in) -o $(out) -x 'lib/armeabi-v7a/**/*' -x 'lib/armeabi-v7a/'",
 +            conditions_default: {
 +                cmd: "cp $(in) $(out)",
 +            },
