@@ -998,7 +998,9 @@ public partial class KernelScheduler : IDisposable
     [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
     private static extern uint TimeEndPeriod(uint uMilliseconds);
 
-    public void Run(long maxTicks = -1)
+    public void Run(long maxTicks = -1) => Run(maxTicks, OperatingSystem.IsBrowser());
+
+    internal void Run(long maxTicks, bool pollBrowserHost)
     {
         BindOwnerThreadIfNeeded();
         var previousSyncContext = SynchronizationContext.Current;
@@ -1039,8 +1041,9 @@ public partial class KernelScheduler : IDisposable
                 // Advance timer to current physical time (in ms)
                 var nowMs = startTick + _sw.ElapsedMilliseconds;
                 _timerSystem.Advance(nowMs);
-                if (OperatingSystem.IsBrowser())
-                    BrowserSchedulerHostBridge.PollHttpRpc();
+                // Browser SAB ingress must also make progress while guest tasks remain runnable.
+                if (pollBrowserHost)
+                    BrowserSchedulerHostBridge.PollPendingInterrupts();
 
                 if (maxTicks > 0 && CurrentTick >= maxTicks)
                 {
