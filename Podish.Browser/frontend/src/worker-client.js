@@ -439,12 +439,13 @@ export function createPodishWorkerClient() {
             const packet = sabState.output.tryReadPacket()
             if (!packet)
                 break
+            // Control packets free ring capacity just like output bytes.
+            drainedAny = true
             if (packet.eventType !== EVENT_OUTPUT_BYTES) {
                 if (packet.eventType === EVENT_CONTROL)
                     onControlCallback?.(packet.payload)
                 continue
             }
-            drainedAny = true
             onOutputCallback?.(0, packet.payload)
         }
         if (drainedAny)
