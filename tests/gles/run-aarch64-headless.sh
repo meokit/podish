@@ -23,7 +23,7 @@ cp "$glue/libGLES_podish_host.so" "$root/vendor/lib64/egl/"
 # Deliberately NOT a valid ELF: the actual core must come from the host assembly.
 touch "$root/vendor/lib64/egl/libGLES_podish_thunks.so"
 
-for probe in direct-host es3 glyph-alpha glyph-mipmap-update; do
+for probe in direct-host es3 glyph-alpha glyph-mipmap-update glyph-range-draw opaque-config; do
     "$cc" -O2 -Wall -Wextra -Werror -I"$repo/graphics/guest/include" \
         "$here/$probe.c" "$glue/libGLES_podish_host.so" "$glue/libGLES_podish_thunks.so" \
         -pthread -ldl -o "$root/$probe"
@@ -34,9 +34,12 @@ unset PODISH_KOSMICKRISP_LIBRARY
 if [[ ${PODISH_HOST_GL_BACKEND:-angle} == zink ]]; then
     "${run[@]}" -e PODISH_EXPECT_RENDERER=zink -e PODISH_EXPECT_ES3=1 -- /direct-host
     "${run[@]}" -e PODISH_EXPECT_NO_TF=1 -- /es3
+    "${run[@]}" -e PODISH_EXPECT_OPAQUE_PBUFFER=1 -- /opaque-config
 else
     "${run[@]}" -e PODISH_EXPECT_RENDERER=ANGLE -- /direct-host
     "${run[@]}" -- /es3
+    "${run[@]}" -e PODISH_EXPECT_OPAQUE_PBUFFER=0 -- /opaque-config
 fi
 "${run[@]}" -- /glyph-alpha
 "${run[@]}" -- /glyph-mipmap-update
+"${run[@]}" -- /glyph-range-draw

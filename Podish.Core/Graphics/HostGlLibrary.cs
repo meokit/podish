@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Fiberish.VFS;
 
 namespace Podish.Core.Graphics;
 
@@ -53,6 +54,10 @@ internal sealed unsafe class HostGlLibrary
 
     internal readonly nint Display;
     internal readonly nint Config;
+    // A second, genuinely alpha-less native pbuffer config, if available.
+    // This is not evidence that the Android linear window ABI can present it.
+    internal readonly nint OpaquePbufferConfig;
+    internal readonly bool OpaqueAndroidCopy;
     internal readonly bool SupportsEs3;
     internal readonly bool UsesAngleVulkan;
     internal readonly bool UsesMetal;
@@ -330,6 +335,8 @@ internal sealed unsafe class HostGlLibrary
                     throw new InvalidOperationException($"Host GL has no RGBA8 GLES pbuffer config (0x{GetError():X}).");
             }
             Config = config;
+            if (SupportsEs3)
+                OpaquePbufferConfig = FindOpaquePbufferConfig(select, configAttrs);
             if (SupportsLinearCopy && NativeLibrary.TryGetExport(native, prefix + "linear_android_format", out var androidFormat))
                 LinearAndroidFormat = zink ? ((delegate* unmanaged[Cdecl]<nint, uint>)androidFormat)(Config)
                     : ((delegate* unmanaged[Cdecl]<nint, nint, uint>)androidFormat)(Display, Config);
@@ -370,11 +377,151 @@ internal sealed unsafe class HostGlLibrary
                         _finishNativeContext = (delegate* unmanaged[Cdecl]<int>)finish;
                 }
             }
+            // Mesa's format query only certifies its ordinary alpha-bearing
+            // pbuffer class. RGB888 needs an independent, real GPU transfer
+            // proof before it can be offered as a producer window.
+            if (IsZink && OpaquePbufferConfig != 0 && LinearAndroidFormat == Pgr1Layout.Rgba8888 &&
+                SupportsLinearCopy && (LinearReadFormats & (1u << (int)Pgr1Layout.Rgbx8888)) != 0)
+                OpaqueAndroidCopy = ProbeOpaqueAndroidCopy() && _unretiredImports.Count == 0;
         }
         catch
         {
             Unload();
             throw;
+        }
+    }
+
+    // Keep the fixed guest config attributes truthful. EGL_ALPHA_SIZE=0 in
+    // eglChooseConfig is a minimum, so inspect every candidate's actual
+    // attributes, rather than selecting the first (possibly RGBA8) handle.
+    private nint FindOpaquePbufferConfig(
+        delegate* unmanaged[Cdecl]<nint, int*, nint*, int, int*, uint> select, int* rgbaAttributes)
+    {
+        int* attributes = stackalloc int[17];
+        new ReadOnlySpan<int>(rgbaAttributes, 17).CopyTo(new Span<int>(attributes, 17));
+        attributes[11] = 0; // EGL_ALPHA_SIZE minimum; not an exact filter.
+        int count = 0;
+        if (select(Display, attributes, null, 0, &count) == 0 || count is <= 0 or > 4096)
+            return 0;
+        var candidates = new nint[count];
+        fixed (nint* configs = candidates)
+            if (select(Display, attributes, configs, count, &count) == 0 || count < 0 || count > candidates.Length)
+                return 0;
+        var get = (delegate* unmanaged[Cdecl]<nint, nint, int, int*, uint>)
+            (NativeLibrary.TryGetExport(_egl, "eglGetConfigAttrib", out var entry) ? entry : ResolveGl("eglGetConfigAttrib"));
+        if (get == null) return 0;
+        ReadOnlySpan<int> keys = [0x3024, 0x3023, 0x3022, 0x3021, 0x3025, 0x3026,
+            0x3020, 0x3031, 0x3032, 0x3033, 0x3040];
+        Span<int> values = stackalloc int[keys.Length];
+        for (int i = 0; i < count; i++)
+        {
+            bool valid = true;
+            for (int j = 0; j < keys.Length; j++)
+            {
+                int value;
+                if (get(Display, candidates[i], keys[j], &value) == 0)
+                {
+                    valid = false;
+                    break;
+                }
+                values[j] = value;
+            }
+            if (valid && IsOpaqueEs3Pbuffer(values))
+                return candidates[i];
+        }
+        return 0;
+    }
+
+    internal static bool IsOpaqueEs3Pbuffer(ReadOnlySpan<int> attributes) =>
+        attributes.Length == 11 &&
+        attributes[..9].SequenceEqual([8, 8, 8, 0, 24, 8, 24, 0, 0]) &&
+        attributes[9] >= 0 && (attributes[9] & 1) != 0 &&
+        attributes[10] >= 0 && (attributes[10] & (Es2Bit | Es3Bit)) == (Es2Bit | Es3Bit);
+
+    // RGBX and RGBA have identical byte placement, not identical framebuffer
+    // semantics. Transfer ABGR bytes from a *real* alpha-less pbuffer into
+    // a file-backed test allocation and require opaque alpha and correct
+    // top-first rows. This is a one-time capability probe, not a CPU pixel
+    // relay on the presentation path.
+    private bool ProbeOpaqueAndroidCopy()
+    {
+        const uint width = 64, height = 64, pitch = 256;
+        int page = Environment.SystemPageSize;
+        ulong bytes = ((ulong)pitch * height + (uint)page - 1) & ~((ulong)page - 1);
+        nint context = 0, surface = 0, mapping = 0, imported = 0;
+        try
+        {
+            if (!BindGlesApi()) return false;
+            int* ctx = stackalloc int[] { 0x3098, 3, 0x3038 };
+            int* pb = stackalloc int[] { 0x3057, (int)width, 0x3056, (int)height, 0x3038 };
+            context = CreateContext(Display, OpaquePbufferConfig, 0, ctx);
+            if (context == 0) return false;
+            surface = CreatePbufferSurface(Display, OpaquePbufferConfig, pb);
+            if (surface == 0 || MakeCurrent(Display, surface, surface, context) == 0) return false;
+
+            var get = (delegate* unmanaged[Cdecl]<uint, int*, void>)Gl[Array.IndexOf(AngleDevice.GlNames, "glGetIntegerv")];
+            int alpha = -1;
+            get(0x0D55, &alpha); // GL_ALPHA_BITS
+            if (alpha != 0) return false;
+
+            string path = Path.Combine(Path.GetTempPath(), "podish-opaque-probe-" + Guid.NewGuid().ToString("N"));
+            using var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite,
+                FileShare.None, 4096, FileOptions.DeleteOnClose);
+            file.SetLength((long)bytes);
+            mapping = SharedGpuMappedInode.Map(file.SafeFileHandle.DangerousGetHandle().ToInt32(), (nuint)bytes);
+            if (mapping is 0 or -1) { mapping = 0; return false; }
+            imported = _importDrawLinear(mapping, bytes);
+            if (imported == 0) return false;
+
+            var color = (delegate* unmanaged[Cdecl]<float, float, float, float, void>)Gl[Array.IndexOf(AngleDevice.GlNames, "glClearColor")];
+            var clear = (delegate* unmanaged[Cdecl]<uint, void>)Gl[Array.IndexOf(AngleDevice.GlNames, "glClear")];
+            var enable = (delegate* unmanaged[Cdecl]<uint, void>)Gl[Array.IndexOf(AngleDevice.GlNames, "glEnable")];
+            var disable = (delegate* unmanaged[Cdecl]<uint, void>)Gl[Array.IndexOf(AngleDevice.GlNames, "glDisable")];
+            var scissor = (delegate* unmanaged[Cdecl]<int, int, int, int, void>)Gl[Array.IndexOf(AngleDevice.GlNames, "glScissor")];
+            var error = (delegate* unmanaged[Cdecl]<uint>)Gl[Array.IndexOf(AngleDevice.GlNames, "glGetError")];
+            color(0, 1, 0, .125f);
+            clear(0x4000);
+            enable(0x0C11);
+            scissor(0, 0, (int)width, (int)height / 2);
+            color(1, 0, 0, .25f);
+            clear(0x4000);
+            disable(0x0C11);
+            if (error() != 0) return false;
+            uint requested = DrmScanoutBuffer.Abgr8888;
+            int result = SupportsAsyncDraw
+                ? _submitDrawLinear(imported, width, height, pitch, &requested)
+                : _copyDrawLinear(imported, width, height, pitch, &requested);
+            if (result != 0 || (SupportsAsyncDraw && _waitLinear(imported) != 0) ||
+                requested != DrmScanoutBuffer.Abgr8888 || error() != 0) return false;
+            var pixels = new ReadOnlySpan<byte>((void*)mapping, (int)(pitch * height));
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    var pixel = pixels.Slice(y * (int)pitch + x * 4, 4);
+                    bool top = y < height / 2;
+                    if (pixel[0] != (top ? 0 : 255) || pixel[1] != (top ? 255 : 0) ||
+                        pixel[2] != 0 || pixel[3] != 255) return false;
+                }
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        finally
+        {
+            // As with normal linear imports, uncertain GPU retirement must
+            // never unmap pages still visible to the GPU.
+            bool retired = imported == 0 || DestroyDrawLinear(imported);
+            MakeCurrent(Display, 0, 0, 0);
+            if (retired)
+            {
+                if (mapping != 0) SharedGpuMappedInode.Unmap(mapping, (nuint)bytes);
+                if (surface != 0) DestroySurface(Display, surface);
+                if (context != 0) DestroyContext(Display, context);
+            }
+            else
+            {
+                RetainUnretiredImport((mapping, bytes, imported, surface, context));
+            }
         }
     }
 
