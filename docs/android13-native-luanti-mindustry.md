@@ -234,3 +234,137 @@ NativeEglOpaqueConfigAndGlesTests 26/26 通过
 （`focused-final-opaque-tests.log`）。暂停时的 guest-origin
 log/txt 扫描为 `CLEAN_NO_HOST_INFO`（`privacy-paused.log`）；
 普通 guest `/data/system/users/` 不应误判为 macOS `/Users/`。
+
+## 放行后最终收尾（从 e7430093 重建）
+
+协调人确认 Track 1 全系统 Native 时序测试结束后才恢复；Mindustry、
+Godot、Unciv、P02、Luanti 依次运行，始终至多一个 full-system Android
+guest。重建的 `cli-committed/` 和 `glue-committed/` 对应已提交源
+（此前最后三条防御性 attr/format 单测已纳入）。
+最终 Podish.Core.dll SHA-256
+`d0764179e1eb2edcde163f7125dfe8c87f413a82e650a5424f37d87e3d98f1b2`，
+Bionic libGLES_podish_host.so
+`85658da166949545911ef7967ad9b1e1d1369ce339938a78b6732adf745bd7ed`。
+试验使用原 fixture clone 与原 APK；独立 adapter 仅在可丢弃 trial
+复用 CTS immersive confirmation、重复一次正常 WAKEUP/dismiss-keyguard
+（安装后启动前），并每 10 秒抓取该运行的实际 Podish PID 窗口。
+Mindustry/Luanti 长观察另记录临时 screen timeout 原值与 600000ms
+readback；不改 APK 或音频设置、不修改既有 runner。
+
+### Mindustry Zink：E01 和可见菜单均 PASS
+
+`mindustry-zink-long/`：安装/启动 RC=0，实际 PID 2017 的
+AndroidGraphics 记录真实 Zink GLES3、framebuffer **(8,8,8,0)**，
+游戏自身记录 Using OpenGL 3 API。加载时先后显示动态黄金色箭头及
+SYSTEM / CONTENT 阶段（live-010/011/012.png），游戏日志
+Total time to load: **67605ms**，所以先前仅 20 秒的试验不足以
+覆盖初始化。90 秒观察完成（OBSERVE_BEGIN/END 和 DONE）；
+同一 SurfaceView BLAST #125 的前后 latency snapshots 分别有
+127/126 条有效、互异实际 present 时间戳（这是有限 history，
+不是 gameplay FPS 或连续呈现证明）。
+
+亲自审图：T+160.453s `live-016.png`、T+180.878s
+`live-018.png`、T+191.115s `live-019.png`、T+199.518s
+`native-window.png`，均为真正 Mindustry F-Droid build 160.8 主菜单；
+Campaign / Join Game / Custom Game / Load Game / Editor / Settings /
+Mods / Quit 清晰，背景发生变化。最终截图 SHA-256
+`6eb2aaaae9bee581940738175731e73ca9a267104c7c6da60144df026b9daa77`，
+其中 live-018 为
+`efe6bce8d08cffdc99c2564568f82a7afc9b76230be1a54e97b9871348c25628`。
+runner exit=0、无 app fatal 或 host runtime failure；其原机器 QA 状态
+CAPTURES_PENDING_QA 保留，由本报告记录实际人工审图结果。
+
+OpenSLES pthread_mutex_lock_timeout_np returned 110 并未消失：
+PID 2017 计 35 条（load complete 之后 3 条）。它不是本轮菜单渲染阻断，
+但音频功能/质量仍未验收；没有关闭音效、注入时序修复、进行联网或离线
+gameplay。Native ANGLE 仍无真实 A0 host config，维持 NOT_SUPPORTED。
+
+### Native ANGLE 回归
+
+- `godot-angle-closeout/` exit=0，原 Godot Squash local pinned export
+  通过 manifest/signer gate，应用 PID 1770 明确 Godot 4.3 Compatibility
+  ANGLE Metal GLES3。已亲自审阅 `live-008.png`：
+  3D arena、蓝色敌人、Score: 0、正向 Press Space or Enter to retry，
+  SHA-256 `81611fcc9c1ccf0273878ac9f8c8281ceeb05048e04fcf2b25f8af32e6a52f89`。
+  `native-window.png` 同一可辨识场景的最终重试文字/计分，
+  SHA-256 `f98afe275ba9db089966a0cd1a45e26ee6a52f39b3635b5dde44edb49855a18f`。
+  渲染/文字方向无回归；未执行后续重试输入。
+- `unciv-angle-closeout/` exit=0，PID 2044 明确 ANGLE Metal GLES2。
+  已亲自审阅 `live-009.png`、`native-window.png`：
+  原语言选择页、English (100%)、Français、Bahasa Indonesia、Italiano、
+  Pick language 按钮清晰；最终 PNG SHA-256
+  `93048bda9e5821caf76331555ec425670ec4870259eac10af93c37288091bd55`。
+  语言选择页渲染无回归，未假称已完成固定 gameplay。
+- `p02-angle-closeout/` exit=0，
+  status PRODUCER_LIFECYCLE_AND_HOST_CHECKPOINTS_PASS、blockers=[]；
+  producer 60/1/60 连续严格单调 readback，TOUCH_DOWN/UP、PAUSED、
+  STOP、RESUME、BACK_EXIT、DESTROY 全真；121 次 unique-size async
+  transfer submit/transfer，494 次所有 final-display GPU compositions
+  （不是 per-app presents）。SystemUI boot/phase1/touch/background/
+  phase3/final PID 全为 363、logcat state 全 running、无 failure events。
+  三张截图亲自审阅且中心色/条形码自动 pixel QA 均 PASS：
+  phase1 `43c29ee05898881cae6ab84167d9058a2fbe218c69138378763e641a3729daf3`，
+  touch `c8b168b7bbca525a81c4b7699f12a93e6bcf9b6ec7d2100f7f1ba8e11f3e22e0`，
+  phase3 `451c4e839f7b90119cc46db6c9029acad2eb3cc27f98bb1286c46812f6467642`。
+  Surface history before/touch/background/after 有效 reported-present
+  rows 60/61/0/60；continuous_presented_frames 保持 NOT_ESTABLISHED。
+
+### 最终代码门禁
+
+已提交 e7430093 重新编译的实际 Bionic headless ANGLE/Zink 各 exit=0
+（`committed-headless-{angle,zink}.log`）；
+同一源码和 CLI 再用**原 Stage 2 Native tar 中提取的 gralloc HAL**
+（SHA-256 `a114606e1f085f032bd58c3dfe6c7ee8e740bcde01a935377a8b34d8340fde03`，
+与前期 Round2 HAL 的证据分开）执行 RGBX window/reader 8 次 GPU
+publication，exit=0（`committed-opaque-window{,-engine}.log`），
+实际 PGR1 producer/reader、byte placement、opaque alpha、fence 与
+retirement 全部通过。
+
+最终源码全量 .NET（六项目顺序执行，dual arch，--disable-build-servers，
+独立已复制的 SDK，TMPDIR 无尾斜杠）：
+| project | passed | skipped | failed |
+|---|---:|---:|---:|
+| Fiberish.Tests | 2648 | 1 existing | 0 |
+| Fiberish.X86.Tests | 3277 | 0 | 0 |
+| Fiberish.SilkFS.Tests | 14 | 0 | 0 |
+| Podish.Wayland.Tests | 49 | 0 | 0 |
+| Podish.PerfTools.Tests | 32 | 0 | 0 |
+| Podish.Pulse.Tests | 53 | 0 | 0 |
+| 合计 | 6073 | 1 | 0 |
+
+Python committed tests/android 26、tests/android/games 72、
+tests/gles 19、tests/vulkan 2、graphics/bridge 15，全部 exit=0；
+独立 reentry 再次通过。最终 `android/build-webgpu-guest.sh --smoke`
+exit=0（`browser-committed.log`）；产物 SHA-256
+`dec59836e173e25609f859bef532937685536efb6f3dba6f690cfa124581746c`。
+重新哈希原 APK 和 Stage2 rootfs，与固定值一致
+（`committed-inputs.sha256`）。
+
+### Zink Luanti 稳定性最终复查
+
+`luanti-zink-closeout/`：安装、am start RC=0，但实际 app PID 1833
+启动 MainActivity/UnzipService 时再次发生
+BackgroundServiceStartNotAllowedException（TPSL / background），
+runner FAIL_APP_CRASH；终点亲自审查是 Launcher
+(`3d2fdab86ea73fab19da04d0e561a0b6d3e8d8123ffa0601b51ed13a1ec21750`)。
+不能用于判定 GLES 或 Mesa SIGSEGV 是否再现。
+
+随后在其他门禁全部结束后再独立串行一次
+`luanti-zink-stability-retry/`：PID 1871 实际 Zink GLES2、Irrlicht
+初始化 main menu modules、font textures、GameActivity focused/top-resumed，
+START_RC=0；35 秒 observation 完成、PID 一致、DONE、runner exit=0，
+无 app fatal 和 host SIGSEGV。本次所有 live snapshots（25 张
+menu-init 后实际 PID 窗口抓取，加间隔截图）以及终点为 Launcher，
+未见 app SurfaceView BLAST history；终点 SHA-256
+`b0586a1d60cbb536cbdd3f5ff5b267e94b313d883b54da45aea071b58ac1b04c`。
+故本次未达到前两次实际可见菜单的呈现条件，不能据此声称 Mesa
+崩溃已修复。已有 ANGLE 与 Zink 缺字视觉 PASS 的证据不变；
+Zink host SIGSEGV / 后续偶发无可见 app 内容仍 OPEN。
+没有切换软件 renderer、驱动全局线程配置或添加全局 glFinish。
+
+最终所有 full-system Native 实机和 headless probes 均已退出，
+无留存本 Track Android 实例；`privacy-closeout-final.log`
+扫描 51 个 guest-origin log/txt 文件，`CLEAN_NO_HOST_INFO`。
+关键 APK、rootfs、构建和截图证据 SHA-256 清单保存在独立证据目录
+`sha256-closeout.txt`。最终结论只针对上述 renderer / 菜单 / lifecycle
+覆盖，不宣称完整游戏兼容性或 gameplay FPS。
