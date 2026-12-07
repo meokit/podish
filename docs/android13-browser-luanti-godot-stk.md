@@ -454,3 +454,179 @@ input digest manifests are external; no Wasm, APK, tar or guest disk
 image is committed. Repository diff whitespace checks pass against the scoped delivery.
 The staged diff and 29 guest logs/scripts return `CLEAN_NO_HOST_INFO`
 in `final-host-info.log`.
+
+## Round 7: default 960×540 device and targeted follow-up
+
+The device contract now defaults to 960×540 landscape (540×960
+portrait), in `spec/android/device-v1.json`; both the managed device
+boot arguments/Wayland server and the frontend canvas use that
+contract. The Swift preview's generated contract is synchronized.
+Memory, DPI, requested FPS and renderer selection are unchanged.
+Existing explicit Native 540×320 fixtures remain 540×320 for
+historical regression comparability. Browser scenario geometry,
+touch mapping, P03 checkpoint bounds/pixels and the disposable
+cold-save harness now derive or verify the new physical resolution.
+Commit `2ad5a930` is the resolution change, `6d4ee404` clarifies
+fixture documentation and `0ebaf41e` adds an opt-in bounded longer
+operator-reviewed scene.
+
+Fresh Browser publication with the same boot profiling and JIT
+settings exited 0. All new evidence for this round is under
+`/private/tmp/podish-browser-round7.GsPqQK/`. The initial runtime
+`publish/wwwroot/` uses the exact previously verified 0033 Wasm.
+The Android device profile test filter passes 24/24; Python Android
+26, GLES 18 and games 77 after the new bounded-step test, Node frontend
+9, and generated Swift contract checks pass. Actual Godot, STK and
+SPD screenshots and guest geometry establish 960×540; this is not
+a CSS-only enlargement.
+
+### Godot: actual WebGPU Inspector identifies texture content loss
+
+The first targeted 0033 Inspector run obtained an actual game-over
+capture (50,364,136 bytes, two presents) but triggered its putative
+active capture on Android splash; that capture is **not** active
+gameplay evidence. The corrected trial `godot/inspector-0033-v2/`
+requires the actual Godot Canvas shader, Activity START_RC=0, and
+consecutive actual arena screenshots before arming active capture.
+It retained independent active (46,575,496 bytes) and game-over
+(56,726,272 bytes) WGPUCAP files. The active and game-over screenshot
+triggers are early-14 and early-15 respectively. The full pinned
+Inspector bundle is initialized in the copied ANGLE worker only,
+not in production. The trace follows ordinary GPU calls.
+
+First actual game-over capture: 1171 commands, 13 render passes,
+79 draws. Canvas draws include Score, the six-vertex Retry
+ColorRect, and text. The ColorRect draws target `rgb10a2unorm`
+texture 4951, with src-alpha / one-minus-src-alpha blending,
+no culling and write mask 15. Their WGSL samples group 1 binding 5.
+4×4 RGBA8 texture 29462/29735 is all-zero in captured payloads,
+rather than the white texture needed for the rectangle. Texture
+29735 is recreated during the capture with no subsequent transfer.
+The corrected trace independently establishes real GLES context 7
+texture 1: uploaded 4×4 white mip chain, MIN_FILTER LINEAR (9729)
+→ LINEAR_MIPMAP_LINEAR (9987), MAX_LEVEL 0→1000, immediate 3-level
+WebGPU texture creation during glDrawElements, MAX_LEVEL 1000→0
+and repeated cycles without re-upload. Actual captured arena
+texture payloads confirm that the white ground already exists
+before host presentation. The retry issue is not a canvas CSS
+brightness or basic blend-state problem.
+
+The standalone ES3 probe reproduces precisely the storage loss on
+0033: initial valid populated white base/green mip2, narrow and
+re-raise GL_TEXTURE_MAX_LEVEL, green becomes zero; a base-only
+allocation expanded to three mips loses its existing white base.
+Both failures have exact zero pixels and zero WebGPU validation
+errors. `godot/mipmap-probe/baseline.log` is RED.
+
+Patch 0034 (`bcf2e44c`) distinguishes actual physical mip allocation
+from the GLES logical sampling range, preserving defined old
+uncompressed single-sample levels through a retained GPU handle
+and ordered texture-to-texture copy. Incompatible new definitions
+do not restore stale contents. No CPU readback, app-specific
+color correction, or shader substitution is introduced.
+The focused 8-case exact-pixel suite also checks logical base/max,
+disjoint ranges, pending subimages, compatible/incompatible
+redefinitions, and generate mip behavior. 8/8 GREEN. The final
+build recompiled all 16 translation units affected by the changed
+headers and linked from an independently cloned 0033 graph;
+the SHA is bit-for-bit identical to the interim two-unit build.
+Forward/reverse patch check reconstructs the exact compiled files.
+
+Final candidate SHA-256:
+`e8a2c39965e6d7983b855c67c5409add2d244080845faa35b48d76ba76ee15e3`.
+Artifact directory `godot/wwwroot-module-0034-full/`. All eight
+established standalone Chrome suites and all eight focused
+cases exit 0 in `godot/final-probes/`. Actual final Godot visual
+and input acceptance is separate from these semantic tests.
+
+### STK/SPD 960×540 and shared input nonresponse
+
+STK `gameplay/stk/` no longer displays the low-resolution warning.
+Actual rendered first-run control-selection dialog, scene-01,
+shows a selected steering wheel; exactly one guarded real canvas
+tap on visible Apply (480,414) is sent. It remains unchanged,
+and Android reports a MotionEvent DOWN (480.5,414.5) timed out
+after 100013 ms. No repeated blind tap. Runner exit 1,
+`FAIL_APP_ANR`; no race or gameplay gate.
+
+SPD `gameplay/spd/` reaches the actual first floor; two reviewed
+canvas moves shift the map-relative stairs and guidebook by 32
+pixels apiece. Predeclared guest-shell HOME tick 55, 30-second
+hold, genuine pause/stop and am start -W HOT (WaitTime 1485 ms),
+then same first floor with exact restored position. Three actual
+60-second timing windows were completed, with complete in-window
+unique timestamps 1310/1324/1324, 39/40/41 polls and exact complete
+row counts 4953/5080/5207. Equal adjacent timestamp pairs
+251/204/208, no decrease. Four marker prefixes were truncated in
+guest kmsg, so the strict Q03 parser is UNAVAILABLE, not a pass,
+and no FPS is synthesized. A third, post-HOT actual guarded tap
+(512,270) is unresponsive until ANR 100008 ms; the dim post-ANR
+capture shows delayed 32-pixel movement. The movement therefore
+occurred but clean responsive interactivity did not pass. Runner
+exit 1, `FAIL_APP_ANR`.
+
+Both games' Android input dispatch reports the actual expected
+DOWN coordinates. Both process leaders enter mapped syscall 422
+(futex_time64, guest libc+0x4df60) from prior epoll_pwait (mapped
+319, libc+0xa33b8): STK after the Apply and SPD immediately after
+HOT. The latter remains in that wait throughout measured windows,
+returns to epoll before the ANR and visibly reacts late. This is
+a shared wait signature, not proof of which futex owner/lock or
+subsystem is causal. The evidence is recorded in
+`gameplay/{stk,spd}/operator-evidence.json`,
+`anr-extract.log`, and SPD `q03-partial-audit.json`.
+Further focused guest stack/ANR and futex owner diagnostics have
+been referred to the system/core coordination path rather than
+speculative Browser input compensation.
+
+### Luanti: finer ISA admission diagnosis on 0034
+
+The independent 960×540 persistent cold run `luanti/` uses the final
+0034 candidate, cloned prior disposable installed OPFS, no APK or
+reinstall, and added read-only prelaunch SystemUI maps. The matching
+fatal SystemUI SIGILL recurs at guest PC `0xD413CDE4`. The actual
+executable map is `d4000000-d44fc000 r-xp offset=0x200000 inode2443 MMAP2`;
+the file-relative position is 0x33cde4. Scanning the pinned rootfs ELFs
+for the executable PT_LOAD offset 0x200000 and page-rounded length
+0x4fc000 yields a unique candidate `/system/lib64/libhwui.so`.
+At that position the AArch64 word 0x6e71b431 decodes to
+`sqrdmulh v17.8h,v1.8h,v17.8h`. The mapping label is generic MMAP2,
+so this identifies the candidate by executable geometry, not a named
+symbol. Read-only audit found no matching SQRDMULH implementation in
+tracked Fiberish.X86. The same low-20-bit fault PC occurred on 0031
+before the fan/winding changes.
+
+Activity start returned 0, but ActivityManager kills Luanti as
+restartActivityProcess and removes its Activity. Later guest focus
+heartbeats and actual observed-0207/0217.png show Launcher3, not Luanti.
+No gameplay input was attempted. The interrupted owned runner failed
+to acknowledge stop, so its disposable test Chrome and runner were
+terminated (exit 143); no clean-stop claim, original OPFS untouched.
+The ISA candidate and rootfs evidence were passed to the coordinator,
+without making speculative graphics or core changes. The final actual
+Luanti menu and world gate is still blocked.
+
+### 0034 final Godot actual visual and retry: PASS
+
+`godot/inspector-0034-final/` is the actual reviewed 960×540 trial
+on the 16-TU 0034 module. `operator-accepted-result.json` records
+`VISUALLY_REVIEWED_ACTUAL_GODOT_ACTIVE_GAMEOVER_RETRY_PASS`, runner
+exit 0. Early-14 shows the active white ground RGB 255, orange
+player, blue enemies, four orange pillars, Score 0. Early-15/16/28
+show the gray game-over floor RGB 141 (same as Native) and fully
+legible white Press Space or Enter to retry text. The operator
+visually reviewed these frames before the scheduled focus-checked
+guest shell Android KEYCODE_ENTER (RC0), not a canvas touch.
+Early-29/30 show a fresh actual active game with player and enemies;
+early-31 shows subsequent death and restored gray retry overlay.
+
+The final actual game-over Inspector capture (53,612,320 bytes,
+2011 commands, 20 passes, 132 draws) confirms ColorRect draw
+ordinals 985/1990 bind RGBA8 texture 5980, payload 19 all opaque
+white, selected logical base 0 / count 1. The actual RGB10A2
+target 5460 payload 10/11 contains gray floor RGBA 141/141/141/255
+before presentation. Active capture (21,769,248 bytes) contains
+the composed actual arena but not a full game pipeline; the
+corrected 0033 active capture above supplies that pipeline evidence.
+Inspector resource lifetime advisories are not Dawn rendering
+validation errors. No broader game certification is implied.
