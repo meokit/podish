@@ -3,6 +3,7 @@ using System.IO.Compression;
 using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
+using Fiberish.SilkFS;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
 using Podish.Core;
@@ -39,6 +40,124 @@ public sealed class DataVolumeMountTests
         var volume = NativeDataVolume.Parse(workspace.GetPath("volume") + ":/data", container);
         Assert.Equal(workspace.GetPath("volume"), volume.StorePath);
         Assert.Equal("/data", volume.GuestPath);
+    }
+
+    [Fact]
+    public void AndroidNativeQuotaDefaultsToFiniteLogicalLimitButGenericVolumesRemainUnlimited()
+    {
+        var volume = new NativeDataVolume(Path.GetFullPath("volume"), "/data");
+        var other = volume with { GuestPath = "/scratch" };
+        Assert.Equal(AndroidDeviceConfig.DefaultPersistentDataQuotaBytes,
+            ContainerStorageMounts.ResolveNativeDataQuotaBytes(volume, true, null));
+        Assert.Equal(0, ContainerStorageMounts.ResolveNativeDataQuotaBytes(volume, false, null));
+        Assert.Equal(0, ContainerStorageMounts.ResolveNativeDataQuotaBytes(other, true, null));
+        Assert.Equal(0, ContainerStorageMounts.ResolveNativeDataQuotaBytes(null, true, null));
+        Assert.Equal(0, ContainerStorageMounts.ResolveNativeDataQuotaBytes(volume, true, 0));
+        Assert.Equal(8192, ContainerStorageMounts.ResolveNativeDataQuotaBytes(volume, true, 8192));
+        Assert.Throws<ContainerConfigurationException>(() =>
+            ContainerStorageMounts.ResolveNativeDataQuotaBytes(volume, true, -1));
+        Assert.Throws<ContainerConfigurationException>(() =>
+            ContainerStorageMounts.ResolveNativeDataQuotaBytes(volume, false, 0));
+        Assert.Throws<ContainerConfigurationException>(() =>
+            ContainerStorageMounts.ResolveNativeDataQuotaBytes(other, true, 0));
+        Assert.Throws<ContainerConfigurationException>(() =>
+            ContainerStorageMounts.ResolveNativeDataQuotaBytes(null, true, 8192));
+    }
+
+    [Fact]
+    public void AndroidDataUsesSoftwareCacheWithoutOverridingGenericVolumePreferences()
+    {
+        var volume = new NativeDataVolume(Path.GetFullPath("volume"), "/data");
+        var options = SilkFsOptions.FromSource(volume.StorePath, 8192) with
+        {
+            PageCacheMode = SilkFsPageCacheMode.HostMapped,
+            InlineThresholdBytes = 1024
+        };
+        var android = ContainerStorageMounts.SelectNativeVolumeOptions(volume, true, options);
+        Assert.Equal(SilkFsPageCacheMode.Software, android.PageCacheMode);
+        Assert.Equal(options with { PageCacheMode = SilkFsPageCacheMode.Software }, android);
+        Assert.Equal(SilkFsPageCacheMode.HostMapped, options.PageCacheMode);
+        Assert.Same(options, ContainerStorageMounts.SelectNativeVolumeOptions(volume, false, options));
+        Assert.Same(options, ContainerStorageMounts.SelectNativeVolumeOptions(
+            volume with { GuestPath = "/scratch" }, true, options));
+    }
+
+    [Fact]
+    public void AndroidDataCapacityMeasuresLogicalUseAcrossRemountAndQuotaReduction()
+    {
+        const long memoryQuota = 1536L * 1024 * 1024;
+        const int page = LinuxConstants.PageSize;
+        using var workspace = new TestWorkspace("podish-data-quota-");
+        var volume = new NativeDataVolume(workspace.GetPath("volume"), "/data");
+        using var lease = ContainerStorageMounts.AcquireVolumeLease(volume.StorePath);
+
+        void WithMount(long? requestedQuota, Action<MemoryRuntimeContext, SilkSuperBlock, SuperBlock> check)
+        {
+            using var memory = new MemoryRuntimeContext { MemoryQuotaBytes = memoryQuota };
+            using var runtime = KernelRuntime.BootstrapBare(false, memoryContext: memory);
+            var index = new LayerIndex();
+            AndroidBootStorage.PrepareIndex(index);
+            var type = FileSystemRegistry.Get("layerfs")!;
+            var lower = type.CreateFileSystem(runtime.DeviceNumbers, memory).ReadSuper(type, 0, "android",
+                new LayerMountOptions { Index = index });
+            runtime.Syscalls.MountRoot(lower, new SyscallManager.RootMountOptions
+                { FsType = "layerfs", Options = "ro,relatime" });
+            try
+            {
+                var quota = ContainerStorageMounts.ResolveNativeDataQuotaBytes(volume, true, requestedQuota);
+                ContainerStorageMounts.Mount(runtime, ContainerStorageMounts.SilkFs(volume, quota, androidBinder: true));
+                foreach (var spec in AndroidBootStorage.Mounts(runtime).ToArray())
+                    ContainerStorageMounts.Mount(runtime, spec);
+                var data = Assert.IsType<SilkSuperBlock>(runtime.Syscalls.PathWalk("/data").Dentry!.SuperBlock);
+                var cache = Assert.IsType<TmpfsSuperBlock>(runtime.Syscalls.PathWalk("/cache").Dentry!.SuperBlock);
+                Assert.Same(memory, data.MemoryContext);
+                Assert.Equal(SilkFsPageCacheMode.Software, data.Repository.Options.PageCacheMode);
+                Assert.Same(memory, cache.MemoryContext);
+                Assert.True(runtime.Syscalls.RootMount!.IsReadOnly);
+                Assert.Equal((ulong)(memoryQuota / page), cache.GetCapacity().Blocks);
+                Assert.Equal((ulong)(Math.Max(0, memoryQuota - memory.GetTotalTrackedBytes()) / page),
+                    cache.GetCapacity().AvailableBlocks);
+                check(memory, data, cache);
+            }
+            finally
+            {
+                runtime.Syscalls.Close();
+            }
+        }
+
+        WithMount(null, (memory, data, cache) =>
+        {
+            var quota = AndroidDeviceConfig.DefaultPersistentDataQuotaBytes;
+            var blocks = (ulong)(quota / page);
+            Assert.Equal(new FileSystemCapacity(blocks, blocks, blocks), data.GetCapacity());
+
+            // Anonymous memory changes tmpfs availability, not the logical
+            // /data file quota, even though both use the runtime's page cache.
+            var cacheBefore = cache.GetCapacity();
+            var anon = memory.BackingPagePool.AllocAnonPage();
+            try
+            {
+                Assert.Equal(cacheBefore.AvailableBlocks - 1, cache.GetCapacity().AvailableBlocks);
+                Assert.Equal(new FileSystemCapacity(blocks, blocks, blocks), data.GetCapacity());
+            }
+            finally
+            {
+                BackingPageHandle.Release(ref anon);
+            }
+            DataVolumeInbox.ImportFile(data, "payload.bin", new MemoryStream(new byte[3 * page]));
+            Assert.Equal(3 * page, data.UsedBytes);
+            Assert.Equal(new FileSystemCapacity(blocks, blocks - 3, blocks - 3), data.GetCapacity());
+        });
+        WithMount(2 * page, (_, data, _) =>
+        {
+            Assert.Equal(3 * page, data.UsedBytes);
+            Assert.Equal(new FileSystemCapacity(2, 0, 0), data.GetCapacity());
+            Assert.Throws<IOException>(() =>
+                DataVolumeInbox.ImportFile(data, "over-quota.bin", new MemoryStream(new byte[page])));
+            Assert.Equal(3 * page, data.UsedBytes);
+            Assert.NotNull(data.Root.Inode!.Lookup("inbox")!.Inode!.Lookup("payload.bin"));
+            Assert.Null(data.Root.Inode.Lookup("inbox")!.Inode!.Lookup("over-quota.bin"));
+        });
     }
 
     [Fact]

@@ -571,7 +571,7 @@ public sealed class PodishContext : IDisposable
             true,
             containerIdOverride,
             runtime => RootfsArchiveLoader.LoadTmpfsFromTar(new MemoryStream(tarBytes, false), runtime.DeviceNumbers,
-                rootfsName),
+                rootfsName, runtime.MemoryContext),
             rootfsName);
     }
 

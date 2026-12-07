@@ -3,6 +3,20 @@ import contract from '../../../spec/android/device-v1.json' with {type: 'json'}
 export const policy = contract.browser
 export const defaultDevice = () => ({...contract.defaults})
 export const storageKey = 'podish.android.devices.v1'
+// Matches AndroidDeviceConfig.DefaultPersistentDataQuotaBytes. This is a
+// logical SilkFS byte limit, not a memory allocation or a host reservation.
+export const defaultPersistentDataQuotaBytes = 4 * 1024 ** 3
+
+export function effectiveDataQuotaBytes(device) {
+    return device.dataQuotaBytes ?? (device.dataVolumeId ? defaultPersistentDataQuotaBytes : 0)
+}
+
+export function withDataVolumeId(device, id) {
+    const dataVolumeId = id || null
+    return {...device, dataVolumeId, dataQuotaBytes: dataVolumeId
+        ? (device.dataVolumeId ? effectiveDataQuotaBytes(device) : defaultPersistentDataQuotaBytes)
+        : 0}
+}
 
 export function validateDevice(device) {
     if (!device || typeof device !== 'object' || Array.isArray(device)
@@ -24,7 +38,7 @@ export function validateDevice(device) {
     if (device.dataVolumeId != null && (typeof device.dataVolumeId !== 'string'
         || !/^[a-zA-Z0-9_-]{1,80}$/u.test(device.dataVolumeId) || /[\r\n]/u.test(device.dataVolumeId)))
         return 'Use a volume ID of 1–80 letters, digits, hyphens or underscores.'
-    const quota = Object.hasOwn(device, 'dataQuotaBytes') ? device.dataQuotaBytes : 0
+    const quota = Object.hasOwn(device, 'dataQuotaBytes') ? device.dataQuotaBytes : effectiveDataQuotaBytes(device)
     if (!Number.isSafeInteger(quota) || quota < 0 || (quota !== 0 && !device.dataVolumeId))
         return 'A nonnegative integer quota requires a persistent volume ID.'
     if (Object.hasOwn(device, 'externalStorage') && !['guest', 'bind', 'fuse'].includes(device.externalStorage))

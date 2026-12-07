@@ -1,6 +1,8 @@
 using System.Formats.Tar;
 using System.Reflection;
 using System.Text;
+using Fiberish.Memory;
+using Fiberish.Native;
 using Fiberish.VFS;
 using Podish.Core;
 using Xunit;
@@ -9,6 +11,35 @@ namespace Fiberish.Tests.Podish;
 
 public sealed class RootfsArchiveLoaderTests
 {
+    [Fact]
+    public void TmpfsImageImportUsesRuntimeMemoryQuota()
+    {
+        const long quota = 1536L * 1024 * 1024;
+        using var memory = new MemoryRuntimeContext { MemoryQuotaBytes = quota };
+        using var image = new MemoryStream();
+        using (var archive = new TarWriter(image, TarEntryFormat.Pax, true))
+            archive.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, "payload")
+            {
+                DataStream = new MemoryStream(new byte[LinuxConstants.PageSize]),
+                Mode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+            });
+        image.Position = 0;
+        var root = RootfsArchiveLoader.LoadTmpfsFromTar(image, new DeviceNumberManager(), "test", memory);
+        root.Get();
+        try
+        {
+            Assert.Same(memory, root.MemoryContext);
+            Assert.Equal((ulong)quota / LinuxConstants.PageSize, root.GetCapacity().Blocks);
+            Assert.Equal((ulong)(Math.Max(0, quota - memory.GetTotalTrackedBytes()) / LinuxConstants.PageSize),
+                root.GetCapacity().AvailableBlocks);
+            Assert.True(root.GetCapacity().AvailableBlocks < root.GetCapacity().Blocks);
+        }
+        finally
+        {
+            root.Put();
+        }
+    }
+
     [Fact]
     public void Silkfs_ImageImport_LooksUpParentsWithoutExistingNamespaceLinks()
     {
@@ -24,7 +55,7 @@ public sealed class RootfsArchiveLoaderTests
             var tarRoot = Path.Combine(Path.GetTempPath(), $"silkfs-tar-test-{Guid.NewGuid():N}");
             try
             {
-                var sbTar = (SuperBlock)load.Invoke(null, [fileTar, new DeviceNumberManager(), type, tarRoot, null])!;
+                var sbTar = (SuperBlock)load.Invoke(null, [fileTar, new DeviceNumberManager(), type, tarRoot, null, null])!;
                 ((IDisposable)sbTar).Dispose();
             }
             finally
@@ -46,7 +77,7 @@ public sealed class RootfsArchiveLoaderTests
             var root = Path.Combine(Path.GetTempPath(), $"silkfs-import-{Guid.NewGuid():N}");
             try
             {
-                var sb = (SuperBlock)load.Invoke(null, [image, new DeviceNumberManager(), type, root, null])!;
+                var sb = (SuperBlock)load.Invoke(null, [image, new DeviceNumberManager(), type, root, null, null])!;
                 Assert.NotNull(sb.Root!.Inode!.Lookup("etc")!.Inode!.Lookup("passwd")!.Inode);
                 Assert.NotNull(sb.Root.Inode.Lookup("opt")!.Inode!.Lookup("ltp")!.Inode!.Lookup("testcases")!.Inode!
                     .Lookup("bin")!.Inode!.Lookup("probe")!.Inode);

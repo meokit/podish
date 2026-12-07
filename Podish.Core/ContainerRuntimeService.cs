@@ -328,7 +328,7 @@ public sealed class ContainerRuntimeService
             {
                 if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
                         out var layerProvider,
-                        out var layerError))
+                        out var layerError, memoryContext: runtime.MemoryContext))
                 {
                     Console.Error.WriteLine($"[Podish Error] {layerError}");
                     request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit",
@@ -342,13 +342,14 @@ public sealed class ContainerRuntimeService
                                   ?? throw new InvalidOperationException("overlay is not registered");
                 var (upperSb, upperDirName) = CreateOverlayUpper(runtime, request, fsBackend);
                 request.TestSuperBlockObserver?.Invoke(upperSb);
-                var overlaySb = overlayType.CreateFileSystem(runtime.DeviceNumbers).ReadSuper(overlayType, 0,
+                var overlaySb = overlayType.CreateFileSystem(runtime.DeviceNumbers, runtime.MemoryContext).ReadSuper(overlayType, 0,
                     "root_overlay",
                     new OverlayMountOptions
                     {
                         Lower = layerLowerSb!,
                         Upper = upperSb
                     });
+                request.TestSuperBlockObserver?.Invoke(overlaySb);
                 runtime.Syscalls.MountRoot(overlaySb, new SyscallManager.RootMountOptions
                 {
                     Source = "overlay",
@@ -435,14 +436,12 @@ public sealed class ContainerRuntimeService
                 NativeDataVolume? nativeVolume = null;
                 if (request.DataVolumeFormat != "silkfs")
                     throw new ContainerConfigurationException("Data volume format must be silkfs.");
-                if (request.DataQuotaBytes is <= 0 ||
-                    (request.DataQuotaBytes.HasValue && request.DataVolume == null))
-                    throw new ContainerConfigurationException("A positive data quota requires a data volume.");
                 if (request.DataVolume != null)
-                {
                     nativeVolume = NativeDataVolume.Parse(request.DataVolume, request.ContainerDir);
-                    managedMounts.Add(ContainerStorageMounts.SilkFs(nativeVolume.Value, request.DataQuotaBytes.GetValueOrDefault()));
-                }
+                var dataQuota = ContainerStorageMounts.ResolveNativeDataQuotaBytes(nativeVolume, request.EnableAndroidBinder,
+                    request.DataQuotaBytes);
+                if (nativeVolume.HasValue)
+                    managedMounts.Add(ContainerStorageMounts.SilkFs(nativeVolume.Value, dataQuota, request.EnableAndroidBinder));
 
                 ContainerStorageMounts.ValidateTargets(managedMounts.Select(mount => mount.GuestPath));
                 foreach (var mount in managedMounts)
@@ -935,7 +934,7 @@ public sealed class ContainerRuntimeService
         Directory.CreateDirectory(silkUpperStore);
         var silkType = FileSystemRegistry.Get("silkfs")
                        ?? throw new InvalidOperationException("silkfs is not registered");
-        var upperSb = silkType.CreateFileSystem(runtime.DeviceNumbers).ReadSuper(silkType, 0, silkUpperStore, null);
+        var upperSb = silkType.CreateFileSystem(runtime.DeviceNumbers, runtime.MemoryContext).ReadSuper(silkType, 0, silkUpperStore, null);
         return (upperSb, "silk-upper");
     }
 
@@ -943,7 +942,11 @@ public sealed class ContainerRuntimeService
     {
         var tmpfsType = FileSystemRegistry.Get("tmpfs")
                         ?? throw new InvalidOperationException("tmpfs is not registered");
-        var upperSb = tmpfsType.CreateFileSystem(runtime.DeviceNumbers).ReadSuper(tmpfsType, 0, "tmpfs-upper", null);
+        // The root writable upper shares the guest's tracked memory budget
+        // with anonymous pages and other tmpfs mounts, rather than creating a
+        // second MemoryRuntimeContext with its own default quota.
+        var upperSb = tmpfsType.CreateFileSystem(runtime.DeviceNumbers, runtime.MemoryContext)
+            .ReadSuper(tmpfsType, 0, "tmpfs-upper", null);
         return (upperSb, "tmpfs-upper");
     }
 
@@ -969,7 +972,8 @@ public sealed class ContainerRuntimeService
     {
         var fsType = FileSystemRegistry.Get(fsTypeName)
                      ?? throw new InvalidOperationException($"{fsTypeName} is not registered");
-        return RootfsArchiveLoader.LoadFromTar(tarStream, runtime.DeviceNumbers, fsType, sourceName);
+        return RootfsArchiveLoader.LoadFromTar(tarStream, runtime.DeviceNumbers, fsType, sourceName,
+            memoryContext: runtime.MemoryContext);
     }
 
     private static string PrepareSilkRootStore(ContainerRunRequest request)
