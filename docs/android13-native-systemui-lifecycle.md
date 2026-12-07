@@ -1,7 +1,8 @@
 # Native Android 13 SystemUI lifecycle (P02)
 
-Status: **open — diagnosed framework/fixture mismatch; source-built
-framework deployment and passing end-to-end gates not yet established.**
+Status: **Stage 1 P02 Native lifecycle and SystemUI health gates passed
+on both ANGLE and Zink (2026-12-07).** Matching full source-image/init
+acceptance and Browser P03 remain separate, outstanding gates.
 This is the ordinary GLES Activity lifecycle, not direct Vulkan game
 admission. See [P02](android13-game-compatibility-followup.md) and the
 [previous LMKD analysis](browser-android-final-boot.md).
@@ -60,8 +61,9 @@ but its separate focus and lifecycle gates must be evaluated independently.
 The existing [pinned framework source patch](../android/patches/frameworks/base/0003-skip-unavailable-lmkd-on-podish.patch)
 returns failure without waiting when the daemon is intentionally absent
 in Podish. It preserves stock behavior and does not fabricate LMKD replies.
-This is the counterpart of the existing init-side policy. It has not
-been deployed in a verified source-built fixture. The provided legacy
+This is the counterpart of the existing init-side policy. At the time of
+the original diagnostic it had not been deployed in a verified
+source-built fixture. The provided legacy
 Native fixture additionally mounts a separate `services.odex` on top
 of the stock preopt path; its SHA256
 `49fc6cd04a42df88160ac1fe9ed8cdc7104335f6a73ee008967b76f25a9e865e`
@@ -99,11 +101,11 @@ Missing evidence is not health PASS. This instrumentation does not
 change the guest's policy, application or renderer.
 
 The local host is Darwin ARM64. The existing AOSP helper rejects it,
-and the local inventory found no synced Soong source tree or trusted
-framework-overlay.tar. The [previous remote preflight](browser-android-remote-framework-preflight.md)
-also found no suitable build host. A new source-built artifact is
+and the original local inventory found no synced Soong source tree or
+trusted framework-overlay.tar. The [previous remote preflight](browser-android-remote-framework-preflight.md)
+also found no suitable build host. A new source-built artifact was
 required before claiming that the measured LMKD waits and subsequent
-SystemUI ANRs have been eliminated.
+SystemUI ANRs had been eliminated; see the Stage 1 acceptance below.
 
 ## New diagnostic evidence
 
@@ -222,12 +224,12 @@ same external artifact root. Offline reanalysis with the final health
 parser preserves all three real negative health results
 (`final-parser-health-reanalysis.json`).
 
-**Remaining gate:** obtain the pinned real source-built framework
-artifact, verify its build manifest and digest, boot a fresh disposable
+**Gate remaining at the end of the baseline diagnosis:** obtain the
+pinned real source-built framework artifact, verify its build manifest and digest, boot a fresh disposable
 clone without the stale preopt mount, confirm the LMKD retry/OOM wait
 stalls disappear, and independently pass the full lifecycle and healthy
-SystemUI gate on ANGLE and Zink. No source-built fix or full gate pass
-is claimed here.
+SystemUI gate on ANGLE and Zink. These baseline trials are not
+source-built fix or full gate passes.
 
 ## Architecture decision and build handoff
 
@@ -271,7 +273,7 @@ profiles passed. These are mocked method-level checks, not a guest
 daemon, an AOSP build, or runtime proof. The scratch source and output
 hashes are in `source-sha256.txt` and results in `jvm-unit-check.log`.
 
-The next build is centralized with the owner in an approved external
+The subsequent build was centralized with the owner in an approved external
 Linux x86-64 Docker AOSP build environment; this worktree does not
 launch it. Use the pinned ReDroid/AOSP source and entire Podish patch
 series described in [android/README.md](../android/README.md). Before
@@ -293,3 +295,142 @@ deployment, verify the daemon remains absent, no LMKD reconnect/wait
 storm recurs, SystemUI remains healthy and both independent Native
 60+1+60 lifecycle gates pass. Do not credit these future tests until
 performed.
+
+## Stage 1 source-built services acceptance (2026-12-07)
+
+The unchanged Native lifecycle runner from Podish commit
+`a8b96e7ad2f61a313d3a508665a51fe5f0cfc625` was run serially on two
+independent disposable clones of the stock Native fixture. Both returned
+exit 0 and `PRODUCER_LIFECYCLE_AND_HOST_CHECKPOINTS_PASS`.
+
+### Provenance and deployment
+
+* Source artifact root: `/private/tmp/podish-aosp-stage1.6sYJYV/`.
+  The complete supplied SHA256 manifest verified (13/13 files), and the
+  provenance patch hashes matched the current tracked framework and init
+  patches. The saved reverse-check log verifies both patches on the build
+  source.
+* Product: `redroid_arm64_only-userdebug`, module `services`,
+  `WITH_DEXPREOPT=false`; AOSP manifest
+  `f5d5c1675fabbca4cebc0d1b618ff6f7b6f14025`, ReDroid patches
+  `a5c70c0dd89c12b5027c902ab4182f31d38f3bb7`, frameworks/base
+  `5c8d1d9774e465bb40d45096b2bc5eba77b261d6`, system/core
+  `2af20c4b262bdc46ffb6afe60184319b41829e5e`.
+* Overlay SHA256:
+  `0077fa50bc76c2f3f618e44a1f033304e3f62fed69cddcef1b40a7dda4323ab6`.
+  The six tar members are the dex-containing `system/framework/services.jar`
+  plus all five documented whiteouts. Extracted JAR SHA256 matches the
+  separate build output:
+  `f27c98664eeff4f7f1b7d7435c43c918662670af7e5a4717ff09d25fc206be66`.
+  Both cloned image manifests and the actual appended blobs matched the
+  trusted overlay digest. Neither actual command mounts the stale
+  services.odex or a conflicting JAR.
+* The separate newly built init SHA256 is
+  `3134606225a7526b3abd22c0398dfca7f0ea57e47c8b071088d1b86e96a26002`.
+  **It was not deployed in this Stage 1 trial.** Both clones used the
+  legacy fixture init (SHA256
+  `f0e869be6dd3fdee9dea1c6fd784c8a5ed9dee79ff4b325095b868d3fb3be060`)
+  and its existing disabled LMKD init stanza, read-only.
+* Fresh `dotnet publish` of the current worktree, not a previous CLI:
+  Release, AArch64-only, `AArch64Jit=ON`, 3m preset, LLVM 21.
+  The SDK was copied into the new scratch root and CLI home/tmp isolated.
+  Fresh `swiftc` window-finder; CLI DLL SHA256
+  `8d66fe2fcfcf29912e366dd8716165e8e451040e31eb68974834df5afacd1f5e`.
+  Both actual commands use exact JIT, 1536 MiB, overlay-tmpfs,
+  540x320 desktop, the existing compositor and respective native backend.
+  No guest policy, test gate or fixture source was modified.
+
+### Independent lifecycle and health results
+
+| Gate | Native ANGLE | Native Zink |
+|---|---|---|
+| Boot / install / start / resume command | PASS | PASS |
+| Verified readbacks phase1 / touch / phase3 | 60 / 1 / 60 | 60 / 1 / 60 |
+| Consecutive sequence, correct RGB, strictly monotonic readbacks (each phase) | PASS | PASS |
+| Actual input tap (269,168), touch down/up (128,96 in view) | PASS | PASS |
+| HOME pause and stop phase2; HOT task reentry, resume phase3 | PASS | PASS |
+| phase1 / touch / phase3 host center RGB and six-bit barcode | PASS / PASS / PASS | PASS / PASS / PASS |
+| Back / Destroy phase3 / COMPLETE | PASS | PASS |
+| SystemUI checkpoint PID (boot / phase1 / touch / background / phase3 / final) | 393 / 393 / 393 / 393 / 393 / 393 | 393 / 393 / 393 / 393 / 393 / 393 |
+| SystemUI process starts / failure events | 1 / 0 | 1 / 0 |
+| Logcat service running at checkpoints | 6/6 | 6/6 |
+| Retained ANR files | 0 | 0 |
+| CLI exited prematurely | no | no |
+| Runner exit / final verdict | 0 / PASS | 0 / PASS |
+
+PID numbers are guest-local to each independent boot. The logs record
+the same one actual SystemUI start per guest
+(`am_proc_start`, SystemUI ImageWallpaper service) and no SystemUI ANR,
+kill, death, crash, binder death or Keyguard service disconnect. Both
+guest logcats have no `am_anr` event. Zink has two unrelated
+`AppDeathRecipient.binderDied()` lock-contention log lines (11871–11872),
+not a SystemUI death; the SystemUI PID and all health checkpoints remain
+intact. Other guest services (e.g. KeyChain/AndroidKeyStore and Bluetooth)
+still have unrelated failures. This is not an all-services health claim.
+
+### LMKD and ART evidence
+
+| Raw log / event | ANGLE count | Zink count |
+|---|---:|---:|
+| logcat records (including final partial line) | 29062 | 25497 |
+| runner.log records | 53 | 53 |
+| logcat `Failed to connect to lmkd` | 0 | 0 |
+| runner.log `Failed to connect to lmkd` | 0 | 0 |
+| logcat `SLOW OOM ADJ` | 0 | 0 |
+| runner.log `SLOW OOM ADJ` | 0 | 0 |
+| SystemUI-specific binderDied / Keyguard disconnect (logcat) | 0 / 0 | 0 / 0 |
+| ART ClassLoaderContext classpath checksum mismatch (logcat) | 12 | 12 |
+
+LMKD remains disabled: the identical read-only cloned `lmkd.rc` declares
+`service lmkd /system/bin/lmkd` with `disabled`, and the complete debug
+engine logs contain only the mount of this rc and init parsing it
+(ANGLE lines 28/346, Zink 13/346). No LMKD daemon start, executable load,
+or other LMKD mention was observed in either engine log, logcat or
+runner.log. This is init/exec-log evidence, not an added live process
+census. The old 3-second wait warnings and reconnect storm disappear
+while the daemon remains unavailable.
+
+The non-preoptimized JAR boots on the stock image, but ART reports
+12 ClassLoaderContext checksum mismatches per guest (ANGLE logcat
+768–779, Zink 765–776).
+The found checksums 1753578690 and 2411242919 match the new JAR's
+`classes.dex` and `classes2.dex` ZIP CRCs; stock preoptimized classloader
+contexts expect 3679669420 and 1826157364. Both actual system_server
+processes continue through service startup and boot, install the probe
+and complete every gate. No VerifyError, NoSuchMethodError,
+NoClassDefFoundError or fatal system-process exception was logged.
+No workaround or transplant of stock preoptimized binaries was used.
+The mismatch is a real warning, not a blocking boot incompatibility in
+these tests. Stage 2 matching system/vendor image with the patched init
+is **not required to pass this Stage 1 P02 diagnostic gate**, but remains
+required for clean full source-image deployment/acceptance and verification
+of the deployed init policy. Do not infer Browser P03, game admission,
+continuous presented frame counts or performance from these results.
+
+### Retained evidence
+
+External root: `/private/tmp/podish-p02-verify.8pq2fV/`.
+`build.sh`, `publish.log`, `build.exit`, `cli-sha256.txt`,
+`base-commit.txt`, `run-native-gates.sh`, `run-commands.log`,
+`angle.exit`, `zink.exit`, `stage1-hash-verification.log` and
+`stage1-source-provenance.txt` record the actual build and commands.
+`stage1-acceptance-audit.json` independently checks appended layer
+hashes, log counts, screenshot hashes and original health summaries
+without changing them. Within each `angle/` and `zink/` directory,
+the original `summary.json`, `config.json`, `app-frame-readback.csv`,
+`app-extracted.log`, screenshots, `boot.log` and
+`trial/android-trial/{engine.log,output/runner.log,output/logcat.txt,output/anr/}`
+are retained. Screenshot dimensions are 1080x704 and each of the three
+required captures independently passes the runner's pixel and barcode QA.
+
+| Artifact relative to external root | SHA256 |
+|---|---|
+| `angle/summary.json` | `d8f55f71996402f9e83b3303176592762216ad1d5e71f6860c4a7949cd99de74` |
+| `angle/phase1.png` | `66269dce353c9bc143117e5aa2f7d76921a25d07d5507427faea00dfcf081c58` |
+| `angle/touch.png` | `28fb2626cf9709dfa3555d3cc9590e8e344b4913754041c4d69380dde8b788dd` |
+| `angle/phase3.png` | `91a215486f2a999e9069371aa03e6455219a411c29e3ac78a0a5f59b71f0d8d0` |
+| `zink/summary.json` | `67f21be60fe74fe47473b2076d516a78174a709429244d30f8e3f35114a16e89` |
+| `zink/phase1.png` | `407e70c38eb2e6b80123205d86aecef57ca53c28846183b42a77585e8e3072a9` |
+| `zink/touch.png` | `4e9e248dddad73850ad7e0caad754a1d02b0c92001bc6f0aa23173d56c9f94cd` |
+| `zink/phase3.png` | `63b35a03c123d57c2b2bafe42d3fb9a8520459452816397b5d4a97d6578ab89b` |
+| `stage1-acceptance-audit.json` | `5e2600eb53aef55caa03e920cd6cf1189799a8df8fa201f6bceda8c1b6f8cb94` |
