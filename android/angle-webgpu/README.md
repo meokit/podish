@@ -65,3 +65,29 @@ The window smoke can serve as `/init` in a small ARM64 rootfs. It calls the gues
 `webgpu-bitmap-smoke` uploads a solid color to an EGLImage from a GLES 2.0 context on a worker thread, matching Android's HWUI bitmap uploader. The EGL fence waits for the host queue before the main thread presents the same gralloc buffer. The displayed color verifies that ANGLE submitted the shared EGLImage update and that the browser compositor sampled it.
 
 `webgpu-glyph-smoke` renders black, gray, and white coverage bands using a GLES 2.0 alpha texture and a GLES 3.0 R8 texture with a red-to-alpha swizzle. The GLES 3.0 case changes the swizzle while the texture is still bound and draws a black strip. A device with WebGPU texture component swizzle keeps the glyph atlas single-channel. The GLES 2.0 alpha texture uses RGBA8 backing on devices without that feature.
+
+## WGSL sampler array regression
+
+The pinned translator's texture builtins previously emitted
+`TODO_UNHANDLED_TEXTURE_FUNCTION()` for constant-index sampler array
+elements. Patch 0019 emits a separate texture/sampler pair for every array
+element and uses the existing WebGPU linker naming and binding convention.
+Scalar samplers and the existing implicit-LOD and bias lowering are
+unchanged. Nonconstant sampler indices are outside this fix.
+Patch 0020 uses ANGLE's existing default-return AST pass so that a
+GLSL non-void helper with undefined fallthrough emits a legal WGSL
+terminal return; all explicit return paths retain their original values.
+
+Run the independent compile/pixel probe on both the old and rebuilt modules:
+
+```sh
+python3 tests/gles/run-webgpu-sampler-array.py \
+    --module "$build_root/browser-angle" --chrome "$chrome"
+```
+
+The probe uses two distinct mipmapped textures and samples either slot
+through a varying-controlled branch. It verifies exact pixels for scalar
+bias, array bias, array sampling without bias, and the scalar/array
+missing-return cases. It checks actual Dawn
+validation errors. The existing ANGLE WGSL derivative-uniformity diagnostic
+filter remains a warning; no explicit-LOD substitute is introduced.

@@ -1,0 +1,132 @@
+<!doctype html>
+<meta charset="utf-8">
+<pre id="output"></pre>
+<script type="module">
+import createAngle from './angle-webgpu.mjs';
+
+const output = document.querySelector('#output');
+const log = text => { output.textContent += text + '\n'; console.log(text); };
+const modules = [];
+const validationErrors = [];
+const originalRequestDevice = GPUAdapter.prototype.requestDevice;
+GPUAdapter.prototype.requestDevice = async function(...args) {
+    const device = await originalRequestDevice.apply(this, args);
+    device.addEventListener('uncapturederror', event => {
+        validationErrors.push(event.error.message);
+        log('WEBGPU ERROR ' + event.error.message);
+    });
+    return device;
+};
+const original = GPUDevice.prototype.createShaderModule;
+GPUDevice.prototype.createShaderModule = function(descriptor) {
+    const module = original.call(this, descriptor);
+    modules.push({code: descriptor.code, module});
+    return module;
+};
+try {
+    const angle = await createAngle({print: log, printErr: log});
+    const device = await angle._podish_angle_webgpu_device();
+    const context = angle._podish_angle_webgpu_create_context(2, 0);
+    if (!device || !context || angle._podish_angle_webgpu_current(context, 0, 0))
+        throw new Error('Surfaceless GLES2 context failed');
+    const gl = (name, ...args) => angle['_GL_' + name](...args);
+    const mem = angle._malloc(4096);
+    const view = () => new DataView(angle.HEAPU8.buffer);
+    const bytes = new TextEncoder();
+    const str = text => { angle.HEAPU8.set(bytes.encode(text + '\0'), mem); return mem; };
+    async function gen(name) {
+        await gl(name, 1, mem);
+        return view().getUint32(mem, true);
+    }
+    async function compile(type, source) {
+        const shader = await gl('CreateShader', type);
+        str(source);
+        view().setUint32(mem + 2048, mem, true);
+        await gl('ShaderSource', shader, 1, mem + 2048, 0);
+        await gl('CompileShader', shader);
+        await gl('GetShaderiv', shader, 0x8b81, mem);
+        if (!view().getInt32(mem, true)) {
+            await gl('GetShaderInfoLog', shader, 2048, 0, mem);
+            throw Error(angle.UTF8ToString(mem));
+        }
+        return shader;
+    }
+    const vs = await compile(0x8b31, 'attribute vec2 xy; varying vec2 uv; varying float slot; void main(){gl_Position=vec4(xy,0.,1.);uv=xy*.5+.5;slot=uv.x;}');
+    const target = await gen('GenTextures');
+    await gl('BindTexture', 0x0de1, target);
+    await gl('TexImage2D', 0x0de1, 0, 0x1908, 16, 16, 0, 0x1908, 0x1401, 0);
+    const fbo = await gen('GenFramebuffers');
+    await gl('BindFramebuffer', 0x8d40, fbo);
+    await gl('FramebufferTexture2D', 0x8d40, 0x8ce0, 0x0de1, target, 0);
+    if (await gl('CheckFramebufferStatus', 0x8d40) !== 0x8cd5) throw Error('FBO incomplete');
+    const colors = [[[255,0,0,255],[255,255,0,255]], [[0,255,0,255],[0,0,255,255]]];
+    for (let slot = 0; slot < 2; ++slot) {
+        await gl('ActiveTexture', 0x84c0 + slot);
+        await gl('BindTexture', 0x0de1, await gen('GenTextures'));
+        await gl('TexParameteri', 0x0de1, 0x2801, 0x2700);
+        await gl('TexParameteri', 0x0de1, 0x2800, 0x2600);
+        for (let level = 0; level < 5; ++level) {
+            const size = 16 >> level;
+            const color = colors[slot][Math.min(level,1)];
+            for (let i = 0; i < size*size; ++i) angle.HEAPU8.set(color, mem + i*4);
+            await gl('TexImage2D', 0x0de1, level, 0x1908, size, size, 0, 0x1908, 0x1401, mem);
+        }
+    }
+    await gl('BindBuffer', 0x8892, await gen('GenBuffers'));
+    new Float32Array(angle.HEAPU8.buffer, mem, 8).set([-1,-1,1,-1,-1,1,1,1]);
+    await gl('BufferData', 0x8892, 32, mem, 0x88e4);
+    await gl('EnableVertexAttribArray', 0);
+    await gl('VertexAttribPointer', 0, 2, 0x1406, 0, 0, 0);
+    await gl('Viewport', 0, 0, 16, 16);
+    let failed = false;
+    for (const [name, source, expected] of [
+        ['scalar-bias', 'uniform sampler2D tex; void main(){gl_FragColor=texture2D(tex,uv,1.0);}', [[255,255,0,255],[255,255,0,255]]],
+        ['array-bias-branch', 'uniform sampler2D tex[2]; uniform float bias[2]; vec4 sampleSlot(){if(slot<0.5) return texture2D(tex[0],uv,bias[0]); return texture2D(tex[1],uv,bias[1]);} void main(){gl_FragColor=sampleSlot();}', [[255,0,0,255],[0,0,255,255]]],
+        ['scalar-missing-return', 'uniform sampler2D tex; vec4 sampleSlot(){if(slot<1.5) return texture2D(tex,uv,1.0);} void main(){gl_FragColor=sampleSlot();}', [[255,255,0,255],[255,255,0,255]]],
+        ['array-bias-missing-return', 'uniform sampler2D tex[2]; uniform float bias[2]; vec4 sampleSlot(){if(slot<0.5) return texture2D(tex[0],uv,bias[0]); else if(slot<1.5) return texture2D(tex[1],uv,bias[1]);} void main(){gl_FragColor=sampleSlot();}', [[255,0,0,255],[0,0,255,255]]],
+        ['array-no-bias', 'uniform sampler2D tex[2]; void main(){if(slot<0.5) gl_FragColor=texture2D(tex[0],uv);else gl_FragColor=texture2D(tex[1],uv);}', [[255,0,0,255],[0,255,0,255]]],
+    ]) {
+        const fs = await compile(0x8b30, 'precision mediump float; varying vec2 uv; varying float slot; ' + source);
+        const program = await gl('CreateProgram');
+        await gl('AttachShader', program, vs);
+        await gl('AttachShader', program, fs);
+        await gl('BindAttribLocation', program, 0, str('xy'));
+        const start = modules.length;
+        const errorStart = validationErrors.length;
+        await gl('LinkProgram', program);
+        await gl('GetProgramiv', program, 0x8b82, mem);
+        if (!view().getInt32(mem, true)) throw Error(name + ': link failed');
+        await gl('UseProgram', program);
+        await gl('Uniform1i', await gl('GetUniformLocation', program, str(name.startsWith('scalar-') ? 'tex' : 'tex[0]')), 0);
+        if (name.startsWith('array-')) await gl('Uniform1i', await gl('GetUniformLocation', program, str('tex[1]')), 1);
+        if (name.startsWith('array-bias-')) {
+            await gl('Uniform1f', await gl('GetUniformLocation', program, str('bias[0]')), 0);
+            await gl('Uniform1f', await gl('GetUniformLocation', program, str('bias[1]')), 1);
+        }
+        await gl('ClearColor', 0,0,0,1);
+        await gl('Clear', 0x4000);
+        await gl('DrawArrays', 5, 0, 4);
+        const pixels = [];
+        for (const x of [4,12]) {
+            await gl('ReadPixels', x, 8, 1, 1, 0x1908, 0x1401, mem);
+            pixels.push(Array.from(angle.HEAPU8.slice(mem,mem+4)));
+        }
+        let compileError = false;
+        for (const {code,module} of modules.slice(start)) {
+            log('WGSL ' + name + ' ' + JSON.stringify(code));
+            const info = await Promise.race([module.getCompilationInfo(),
+                new Promise(resolve => setTimeout(() => resolve(null), 1500))]);
+            if (!info) log('Compilation info unavailable; checking actual Dawn validation and pixels');
+            for (const message of info?.messages ?? []) {
+                log('DIAGNOSTIC ' + message.type + ': ' + message.message);
+                if (message.type === 'error') compileError = true;
+            }
+        }
+        const error = await gl('GetError');
+        const ok = !compileError && validationErrors.length === errorStart && !error && JSON.stringify(pixels) === JSON.stringify(expected);
+        log(name + ' pixels=' + JSON.stringify(pixels) + ' expected=' + JSON.stringify(expected) + ' error=' + error + ' ' + (ok ? 'PASS' : 'FAIL'));
+        failed ||= !ok;
+    }
+    log('EXIT ' + Number(failed || validationErrors.length !== 0));
+} catch (error) { log('EXIT 1: ' + error.stack); }
+</script>
