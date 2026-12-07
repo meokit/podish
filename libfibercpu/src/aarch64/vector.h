@@ -1070,12 +1070,16 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
             const unsigned wide = width * 2;
             const unsigned lanes = 64 / width;
             const unsigned upper = q ? lanes : 0;
-            const bool accumulate = operation == 2;
             const auto accumulator = state.v[op.rd];
             for (unsigned i = 0; i < lanes; ++i) {
                 const auto value = Element(source, width, upper + i);
                 const auto product = u ? value * factor : uint64_t(Signed(value, width) * Signed(factor, width));
-                SetElement(result, wide, i, product + (accumulate ? Element(accumulator, wide, i) : 0));
+                const auto accum = Element(accumulator, wide, i);
+                // Arithmetic wraps at the widened element width, including signed products.
+                SetElement(result, wide, i,
+                           operation == 6   ? accum - product
+                           : operation == 2 ? accum + product
+                                            : product);
             }
         } else {
             const auto fp = operation == 9 ? FPOp::Mul : FPOp::Fused;
