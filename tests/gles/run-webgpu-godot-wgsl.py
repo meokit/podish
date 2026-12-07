@@ -13,9 +13,9 @@ from playwright.sync_api import sync_playwright
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--module", type=Path, required=True)
 p.add_argument("--chrome", required=True)
-p.add_argument("--case", choices=("ubo-unnamed", "ubo-named", "matrix-inverse", "shadow-projection", "point-size-value", "sparse-attrib", "unused-attrib", "cube-mipmap"), action="append")
+p.add_argument("--case", choices=("ubo-unnamed", "ubo-named", "matrix-inverse", "shadow-projection", "point-size-value", "sparse-attrib", "unused-attrib", "cube-mipmap", "srgb", "normal-attrib", "light-ubo"), action="append")
 args = p.parse_args()
-cases = args.case or ["ubo-unnamed", "ubo-named", "matrix-inverse", "shadow-projection", "point-size-value", "sparse-attrib", "unused-attrib", "cube-mipmap"]
+cases = args.case or ["ubo-unnamed", "ubo-named", "matrix-inverse", "shadow-projection", "point-size-value", "sparse-attrib", "unused-attrib", "cube-mipmap", "srgb", "normal-attrib", "light-ubo"]
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     for name in ("angle-webgpu.mjs", "angle-webgpu.wasm"):

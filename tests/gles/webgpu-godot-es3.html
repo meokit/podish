@@ -81,6 +81,7 @@ try {
         await call(111,[0x8d40,0x8ce0,0xde1,tex,0]);
         check(await call(78,[0x8d40])===0x8cd5,'FBO incomplete');
         await call(205,[0,0,16,16]);
+        return fbo;
     };
     const pixel = async () => {
         const data=new Uint8Array(4);
@@ -309,6 +310,59 @@ try {
             await call(104,[4,0,3]);
             check(await pixel()==='0,0,255,255','texture-array subimage pixel');
         }],
+        ['front-facing-offscreen', async () => {
+            await target();
+            await program('void main(){color=gl_FrontFacing?vec4(0.,1.,0.,1.):vec4(1.,0.,0.,1.);}');
+            await call(112,[0x0901]); // glFrontFace(GL_CCW)
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,255,0,255','GL_CCW front-facing offscreen');
+            await call(106,[0x0b44]); // GL_CULL_FACE
+            await call(91,[0x0405]); // GL_BACK
+            await call(80,[0,0,0,0x3f800000]); await call(79,[0x4000]);
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,255,0,255','CCW with back-face culling');
+            await call(112,[0x0900]); // GL_CW
+            await call(102,[0x0b44]);
+            await call(104,[4,0,3]);
+            check(await pixel()==='255,0,0,255','CW changes front-facing classification');
+        }],
+        ['front-facing-window', async () => {
+            surface=display.create(16,16); check(surface>0,'display target');
+            try{
+                await call(205,[0,0,16,16]);
+                await program('void main(){color=gl_FrontFacing?vec4(0.,1.,0.,1.):vec4(1.,0.,0.,1.);}');
+                await call(112,[0x0901]);
+                await call(104,[4,0,3]);
+                check(await pixel()==='0,255,0,255','CCW front-facing window');
+                await call(106,[0x0b44]);await call(91,[0x0405]);
+                await call(80,[0,0,0,0x3f800000]); await call(79,[0x4000]); await call(104,[4,0,3]);
+                check(await pixel()==='0,255,0,255','CCW window with back-face culling');
+            } finally {
+                const old=surface;surface=0;await call(124);await display.destroy(old);
+            }
+        }],
+        ['front-facing-target-switch', async () => {
+            const fbo=await target();
+            await program('void main(){color=gl_FrontFacing?vec4(0.,1.,0.,1.):vec4(1.,0.,0.,1.);}');
+            await call(112,[0x0901]); // GL_CCW
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,255,0,255','initial offscreen facing');
+            surface=display.create(16,16);
+            check(surface>0,'display target');
+            try {
+                await call(68,[0x8d40,0]);
+                await call(104,[4,0,3]);
+                check(await pixel()==='0,255,0,255','switch to window without glFrontFace change');
+                await call(68,[0x8d40,fbo]);
+                await call(104,[4,0,3]);
+                check(await pixel()==='0,255,0,255','switch back to offscreen without glFrontFace change');
+            } finally {
+                const old=surface;
+                surface=0;
+                await call(124);
+                await display.destroy(old);
+            }
+        }],
         ['sync-present',async () => {
             surface=display.create(16,16);
             check(surface>0,'display target');
@@ -328,8 +382,12 @@ try {
             }
         }],
     ];
+    const requested = new URLSearchParams(location.search).getAll('case');
+    const selected = requested.length ? cases.filter(([name])=>requested.includes(name)) : cases;
+    check(!requested.length || requested.every(name=>selected.some(([actual])=>name===actual)),
+          'unknown probe case');
     let failed=0;
-    for (const [name,test] of cases) {
+    for (const [name,test] of selected) {
         current=await create(0);
         try {
             await test(); await glerror(); await queue.onSubmittedWorkDone();

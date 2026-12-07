@@ -55,10 +55,10 @@ def approval(path,request):
         return None
     if not isinstance(value,dict): return None
     action=value.get("action")
-    extra={"action","description"} if action=="finish" else {"action","description","tap","target_box"}
+    extra={"action","description"} if action in ("finish","refresh") else {"action","description","tap","target_box"}
     if {k:v for k,v in value.items() if k not in extra}!=request or not isinstance(value.get("description"),str):
         return None
-    if action=="finish":
+    if action in ("finish","refresh"):
         return value
     if action!="tap": return None
     tap=value.get("tap");box=value.get("target_box")

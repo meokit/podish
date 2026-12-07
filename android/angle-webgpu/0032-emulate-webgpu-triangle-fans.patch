@@ -1,0 +1,290 @@
+diff --git a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+@@ -281,17 +281,12 @@
+                                       GLint first,
+                                       GLsizei count)
+ {
+-    if (mode == gl::PrimitiveMode::TriangleFan)
+-    {
+-        UNIMPLEMENTED();
+-        return angle::Result::Continue;
+-    }
+
+     uint32_t firstIndex = 0;
+     uint32_t indexCount = static_cast<uint32_t>(count);
+     ANGLE_TRY(setupDraw(context, mode, first, count, 1, gl::DrawElementsType::InvalidEnum, nullptr,
+                         0, &firstIndex, &indexCount));
+-    if (mode == gl::PrimitiveMode::LineLoop)
++    if (mode == gl::PrimitiveMode::LineLoop || mode == gl::PrimitiveMode::TriangleFan)
+     {
+         mCommandBuffer.drawIndexed(indexCount, 1, firstIndex, 0, 0);
+     }
+@@ -308,17 +303,12 @@
+                                                GLsizei count,
+                                                GLsizei instanceCount)
+ {
+-    if (mode == gl::PrimitiveMode::TriangleFan)
+-    {
+-        UNIMPLEMENTED();
+-        return angle::Result::Continue;
+-    }
+
+     uint32_t firstIndex = 0;
+     uint32_t indexCount = static_cast<uint32_t>(count);
+     ANGLE_TRY(setupDraw(context, mode, first, count, instanceCount,
+                         gl::DrawElementsType::InvalidEnum, nullptr, 0, &firstIndex, &indexCount));
+-    if (mode == gl::PrimitiveMode::LineLoop)
++    if (mode == gl::PrimitiveMode::LineLoop || mode == gl::PrimitiveMode::TriangleFan)
+     {
+         mCommandBuffer.drawIndexed(indexCount, static_cast<uint32_t>(instanceCount), firstIndex, 0,
+                                    0);
+@@ -338,18 +328,13 @@
+                                                            GLsizei instanceCount,
+                                                            GLuint baseInstance)
+ {
+-    if (mode == gl::PrimitiveMode::TriangleFan)
+-    {
+-        UNIMPLEMENTED();
+-        return angle::Result::Continue;
+-    }
+
+     uint32_t firstIndex = 0;
+     uint32_t indexCount = static_cast<uint32_t>(count);
+     ANGLE_TRY(setupDraw(context, mode, first, count, instanceCount,
+                         gl::DrawElementsType::InvalidEnum, nullptr, 0, &firstIndex, &indexCount,
+                         baseInstance));
+-    if (mode == gl::PrimitiveMode::LineLoop)
++    if (mode == gl::PrimitiveMode::LineLoop || mode == gl::PrimitiveMode::TriangleFan)
+     {
+         mCommandBuffer.drawIndexed(indexCount, static_cast<uint32_t>(instanceCount), firstIndex, 0,
+                                    baseInstance);
+@@ -370,11 +355,6 @@
+ {
+     uint32_t firstVertex = 0;
+     uint32_t indexCount  = static_cast<uint32_t>(count);
+-    if (mode == gl::PrimitiveMode::TriangleFan)
+-    {
+-        UNIMPLEMENTED();
+-        return angle::Result::Continue;
+-    }
+
+     ANGLE_TRY(setupDraw(context, mode, 0, count, 1, type, indices, 0, &firstVertex, &indexCount));
+     mCommandBuffer.drawIndexed(indexCount, 1, firstVertex, 0, 0);
+@@ -390,11 +370,6 @@
+ {
+     uint32_t firstVertex = 0;
+     uint32_t indexCount  = static_cast<uint32_t>(count);
+-    if (mode == gl::PrimitiveMode::TriangleFan)
+-    {
+-        UNIMPLEMENTED();
+-        return angle::Result::Continue;
+-    }
+
+     ANGLE_TRY(setupDraw(context, mode, 0, count, 1, type, indices, baseVertex, &firstVertex,
+                         &indexCount));
+@@ -411,11 +386,6 @@
+ {
+     uint32_t firstVertex = 0;
+     uint32_t indexCount  = static_cast<uint32_t>(count);
+-    if (mode == gl::PrimitiveMode::TriangleFan)
+-    {
+-        UNIMPLEMENTED();
+-        return angle::Result::Continue;
+-    }
+
+     ANGLE_TRY(
+         setupDraw(context, mode, 0, count, instances, type, indices, 0, &firstVertex, &indexCount));
+@@ -433,11 +403,6 @@
+ {
+     uint32_t firstVertex = 0;
+     uint32_t indexCount  = static_cast<uint32_t>(count);
+-    if (mode == gl::PrimitiveMode::TriangleFan)
+-    {
+-        UNIMPLEMENTED();
+-        return angle::Result::Continue;
+-    }
+
+     ANGLE_TRY(setupDraw(context, mode, 0, count, instances, type, indices, baseVertex, &firstVertex,
+                         &indexCount));
+@@ -457,11 +422,6 @@
+ {
+     uint32_t firstVertex = 0;
+     uint32_t indexCount  = static_cast<uint32_t>(count);
+-    if (mode == gl::PrimitiveMode::TriangleFan)
+-    {
+-        UNIMPLEMENTED();
+-        return angle::Result::Continue;
+-    }
+
+     ANGLE_TRY(setupDraw(context, mode, 0, count, instances, type, indices, baseVertex, &firstVertex,
+                         &indexCount, baseInstance));
+@@ -1232,7 +1192,12 @@
+                                      GLuint baseInstance)
+ {
+     gl::DrawElementsType dstIndexTypeOrInvalid = indexTypeOrInvalid;
+-    if (mode == gl::PrimitiveMode::LineLoop &&
++    if (mode == gl::PrimitiveMode::TriangleFan)
++    {
++        // Emulation generates absolute uint32 indices for both arrays and EBOs.
++        dstIndexTypeOrInvalid = gl::DrawElementsType::UnsignedInt;
++    }
++    else if (mode == gl::PrimitiveMode::LineLoop &&
+         dstIndexTypeOrInvalid == gl::DrawElementsType::InvalidEnum)
+     {
+         if (vertexOrIndexCount >= std::numeric_limits<unsigned short>::max())
+@@ -1282,7 +1247,7 @@
+                                                  instanceCount, indexTypeOrInvalid, indices,
+                                                  baseVertex, baseInstance));
+     const void *adjustedIndicesPtr = indices;
+-    if (mState.areClientArraysEnabled())
++    if (mState.areClientArraysEnabled() || mode == gl::PrimitiveMode::TriangleFan)
+     {
+         ANGLE_TRY(vertexArrayWgpu->syncIndexData(
+             context, mode, firstVertexOrInvalid, vertexOrIndexCount, indexTypeOrInvalid, indices,
+diff --git a/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp b/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp
+@@ -135,6 +135,101 @@
+
+     *adjustedIndicesPtr = indices;
+
++    if (mode == gl::PrimitiveMode::TriangleFan)
++    {
++        // WebGPU has no triangle-fan topology. Generate one triangle list per
++        // fan, preserving absolute vertex indices, winding, and fixed-index
++        // primitive restart. An EBO offset is not a CPU pointer.
++        ContextWgpu *contextWgpu = webgpu::GetImpl(context);
++        const auto &limits = contextWgpu->getDisplay()->getLimitsWgpu();
++        const uint64_t maximumIndices = count >= 3 ? uint64_t(count - 2) * 3 : 0;
++        if (maximumIndices > std::numeric_limits<uint32_t>::max() ||
++            maximumIndices * sizeof(uint32_t) > limits.maxBufferSize)
++        {
++            return angle::Result::Stop;
++        }
++
++        const bool indexed = sourceDrawElementsTypeOrInvalid != gl::DrawElementsType::InvalidEnum;
++        const size_t srcSize = indexed ? gl::GetDrawElementsTypeSize(sourceDrawElementsTypeOrInvalid)
++                                       : 0;
++        const uint32_t restartIndex = srcSize == 1 ? 0xffu :
++                                      srcSize == 2 ? 0xffffu : 0xffffffffu;
++        const uint8_t *source = static_cast<const uint8_t *>(indices);
++        webgpu::BufferReadback readback;
++        if (indexed && getElementArrayBuffer() && count > 0)
++        {
++            auto &buffer = GetImplAs<BufferWgpu>(getElementArrayBuffer())->getBuffer();
++            ANGLE_TRY(buffer.readDataImmediate(contextWgpu, reinterpret_cast<uintptr_t>(indices),
++                                               size_t(count) * srcSize,
++                                               webgpu::RenderPassClosureReason::IndexRangeReadback,
++                                               &readback));
++            source = readback.data;
++        }
++
++        std::vector<uint32_t> triangles;
++        triangles.reserve(static_cast<size_t>(maximumIndices));
++        uint32_t anchor = 0;
++        uint32_t previous = 0;
++        uint32_t fanLength = 0;
++        for (GLsizei i = 0; i < count; ++i)
++        {
++            uint32_t vertex = indexed ? 0 : static_cast<uint32_t>(first) + static_cast<uint32_t>(i);
++            if (indexed)
++            {
++                ANGLE_UNSAFE_TODO(memcpy(&vertex, source + size_t(i) * srcSize, srcSize));
++                if (primitiveRestartEnabled && vertex == restartIndex)
++                {
++                    fanLength = 0;
++                    continue;
++                }
++            }
++            if (fanLength == 0)
++            {
++                anchor = vertex;
++            }
++            else if (fanLength >= 2)
++            {
++                triangles.push_back(anchor);
++                triangles.push_back(previous);
++                triangles.push_back(vertex);
++            }
++            previous = vertex;
++            ++fanLength;
++        }
++        // Emdawn owns the mapped CPU range until explicit unmap.
++        // Match the vertex-stream readback path before releasing staging.
++        if (readback.buffer.valid())
++        {
++            ANGLE_TRY(readback.buffer.unmap());
++        }
++
++        *adjustedIndicesPtr = nullptr;
++        if (indexCountOut)
++        {
++            *indexCountOut = static_cast<uint32_t>(triangles.size());
++        }
++        // Even an empty fan needs a valid index binding for setupDraw;
++        // drawIndexed(0) does not consume the placeholder contents.
++        const size_t byteSize = std::max(sizeof(uint32_t), triangles.size() * sizeof(uint32_t));
++        ANGLE_TRY(ensureIndexBufferCreated(context, byteSize));
++        if (triangles.empty())
++        {
++            return angle::Result::Continue;
++        }
++        webgpu::BufferHelper staging;
++        ANGLE_TRY(staging.initBuffer(wgpu, webgpu::GetDevice(context), byteSize,
++                                    WGPUBufferUsage_CopySrc | WGPUBufferUsage_MapWrite,
++                                    webgpu::MapAtCreation::Yes));
++        ANGLE_UNSAFE_TODO(memcpy(staging.getMapWritePointer(0, byteSize), triangles.data(), byteSize));
++        ANGLE_TRY(staging.unmap());
++        webgpu::CommandEncoderHandle encoder;
++        ANGLE_TRY(contextWgpu->getCurrentCommandEncoder(
++            webgpu::RenderPassClosureReason::VertexArrayStreaming, &encoder));
++        wgpu->commandEncoderCopyBufferToBuffer(encoder.get(), staging.getBuffer().get(), 0,
++                                              mStreamingIndexBuffer.getBuffer().get(), 0, byteSize);
++        return angle::Result::Continue;
++    }
++
+     gl::DrawElementsType destDrawElementsTypeOrInvalid = sourceDrawElementsTypeOrInvalid;
+
+     IndexDataNeedsStreaming indexDataNeedsStreaming = determineIndexDataNeedsStreaming(
+@@ -232,9 +327,6 @@
+                     count, adjustedCount, indices, restartEnabled, stagingData,
+                     destIndexBufferSize, indexRange, srcIndexData, &stagingBuffer, &stagingUploads,
+                     &currentStagingDataPosition));
+-                break;
+-            case IndexDataNeedsStreaming::TriangleFanStreaming:
+-                UNIMPLEMENTED();
+                 break;
+             case IndexDataNeedsStreaming::NonEmulatedStreaming:
+                 ANGLE_TRY(streamIndicesDefault(contextWgpu, sourceDrawElementsTypeOrInvalid,
+@@ -622,12 +714,6 @@
+             calculateDrawElementsType(sourceDrawElementsTypeOrInvalid, count);
+         return IndexDataNeedsStreaming::LineLoopStreaming;
+     }
+-    else if (mode == gl::PrimitiveMode::TriangleFan)
+-    {
+-        *destDrawElementsTypeOrInvalidOut =
+-            calculateDrawElementsType(sourceDrawElementsTypeOrInvalid, count);
+-        return IndexDataNeedsStreaming::TriangleFanStreaming;
+-    }
+     else if (sourceDrawElementsTypeOrInvalid != gl::DrawElementsType::InvalidEnum &&
+              !getElementArrayBuffer())
+     {
+@@ -654,17 +740,6 @@
+                                                     srcIndexData);
+         }
+         return count + 1;
+-    }
+-    else if (mode == gl::PrimitiveMode::TriangleFan)
+-    {
+-        // TODO(crbug.com/401499251): implement helper to calculate the primitive restart count for
+-        // triangle fans emulation.
+-        if (primitiveRestartEnabled)
+-        {
+-            UNIMPLEMENTED();
+-            return count;
+-        }
+-        return 3 * (count - 2);
+     }
+     return count;
+ }
