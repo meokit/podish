@@ -33,6 +33,9 @@ mount -t ext4 -o loop,ro,noload "$product/vendor.img" "$mtr/vendor"
 tar "${tar_options[@]}" -C "$mtr" -rf "$output/native-rootfs.tar" vendor
 umount "$mtr/vendor"
 python3 "$script_dir/trim-browser-rootfs.py" "$output/native-rootfs.tar" "$output/browser-rootfs.tar"
+# The trimmer publishes a private tempfile. Make the exported artifact
+# readable by the non-root transfer user; guest metadata lives inside tar.
+chmod 0644 "$output/browser-rootfs.tar"
 python3 "$script_dir/verify-stage2-rootfs.py" "$output/native-rootfs.tar" "$output/browser-rootfs.tar" > "$output/rootfs-verification.json"
 # The raw partitions are retained independently alongside the tar exports.
 cp --sparse=always "$product/system.img" "$product/vendor.img" "$output/"
