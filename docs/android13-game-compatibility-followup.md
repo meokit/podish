@@ -2,7 +2,7 @@
 
 评估日期：2026-12-07；评估基线：`a87d0195`（`feature/android13-emulator`）。本文是本轮的结项问题台账，不替代 [逐次实验和证据记录](android13-game-admission.md)。旧 admission matrix 是历史快照，不能用作本轮末尾的状态。未在本次整理中重新启动 Android、复现宿主故障或运行性能负载。
 
-后续独立分支实测：[P01/P03 Browser 平台健康与 Activity 生命周期](android13-browser-platform-lifecycle-p0.md)：独立镜像的 KeyChain provider 修复与 Shattered 入口焦点/画面门禁已验证，完整 P03 仍阻塞；不改变本文的历史结论或“关闭”定义。
+后续独立分支实测：[P01/P03 Browser 平台健康与 Activity 生命周期](android13-browser-platform-lifecycle-p0.md)：P01 的 eager-Zygote 镜像迁移、KeyChain provider 修复与 Shattered Pixel Dungeon 真实入口焦点/画面门禁已验证，仍待合入主线；完整 P03 仍阻塞。本节及下方矩阵保留原评估基线的历史结论和“关闭”定义。
 
 ## 1. 判断标准与结论
 
@@ -56,7 +56,7 @@
 
 P01–P03 是当前共同门禁。P04 可并行做正常镜像／制品复验；S02/S03 应由 storage 专项协调；G11 可与普通 GPU 功能回归独立推进。其余游戏特定项等共同平台稳定以后按真实依赖顺序推进，避免同一旧 fixture 反复启动没有新信息的游戏。
 
-P02 专项证据与源码制品部署门禁见 [Native SystemUI lifecycle](android13-native-systemui-lifecycle.md)。该调查记录实际 ANR、框架 SIGKILL 和 LMKD 等待持锁证据；在可信源码构建的 framework 实测通过前，P02 仍保持开放。
+P02 专项证据与源码制品部署门禁见 [Native SystemUI lifecycle](android13-native-systemui-lifecycle.md)。该调查记录实际 ANR、框架 SIGKILL 和 LMKD 等待持锁证据。P02 与 P03 均仍开放：待可信源码构建的 `services`（`services.jar`）和 `init_second_stage`（`/system/bin/init`）制品部署与验证，并分别通过实际 Native ANGLE/Zink 和 Browser 完整生命周期门禁；仅有源码补丁或独立 fixture 诊断不代表关闭。
 
 ## 4. 游戏矩阵（本轮末尾实际已知状态，不作新测试推断）
 

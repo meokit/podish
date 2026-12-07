@@ -313,7 +313,7 @@ export TMPDIR="$out/tmp" DOTNET_CLI_HOME="$out/dotnet-home" PYTHONDONTWRITEBYTEC
 python3 tests/android/games/run-browser-scene.py \
   --game shattered --cts-immersive-confirmed \
   --apk /private/tmp/podish-game-admission.tFe9kY/apks/ShatteredPD-v3.3.8-Android.apk \
-  --build-tools /Users/jiangyiheng/Library/Android/sdk/build-tools/35.0.0 \
+  --build-tools /path/to/android-sdk/build-tools/35.0.0 \
   --wwwroot /private/tmp/podish-game-hwui-debug.qswy0C/browser-index-dirty-fix/wwwroot \
   --base-image /private/tmp/podish-p0-browser.XUbkZu/eager-zygote/image/image.json \
   --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \

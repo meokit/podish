@@ -20,7 +20,19 @@ out_dir="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resol
 [[ "$(git -C "$redroid" rev-parse HEAD)" == a5c70c0dd89c12b5027c902ab4182f31d38f3bb7 ]] || { echo "Wrong ReDroid patch revision" >&2; exit 1; }
 git -C "$source_dir/frameworks/base" apply --reverse --check \
     "$script_dir/patches/frameworks/base/0003-skip-unavailable-lmkd-on-podish.patch"
+git -C "$source_dir/system/core" apply --reverse --check \
+    "$script_dir/patches/system/core/0006-skip-lmkd-on-podish.patch"
 mkdir -p "$out_dir"
+{
+    printf 'aosp_manifest=%s\n' "$(git -C "$source_dir/.repo/manifests" rev-parse HEAD)"
+    printf 'redroid_patches=%s\n' "$(git -C "$redroid" rev-parse HEAD)"
+    printf 'frameworks_base=%s\n' "$(git -C "$source_dir/frameworks/base" rev-parse HEAD)"
+    printf 'system_core=%s\n' "$(git -C "$source_dir/system/core" rev-parse HEAD)"
+    printf 'product=redroid_arm64_only-userdebug\nmodule=services\nWITH_DEXPREOPT=false\n'
+    cd "$script_dir"
+    sha256sum patches/frameworks/base/0003-skip-unavailable-lmkd-on-podish.patch \
+        patches/system/core/0006-skip-lmkd-on-podish.patch
+} > "$out_dir/source-provenance.txt"
 (
     cd "$source_dir"
     # Use a separate Soong output so a prior dexpreopt build is not reused.
