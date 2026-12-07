@@ -1,0 +1,15 @@
+diff --git a/src/compiler/translator/wgsl/RewritePipelineVariables.cpp b/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
+--- a/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
++++ b/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
+@@ -105,7 +105,10 @@
+                   ImmutableString(nullptr), ImmutableString(nullptr)}},
+              {"gl_PointSize",
+               GlslToWgslBuiltinMapping{ImmutableString("gl_PointSize"), NoAnnotation{},
+-                                       IOType::Output, BuiltInVariable::gl_PointSize(),
++                                       // ESSL 100 and 300 use different symbols. Resolve the
++                                       // shader's version. WGSL retains the private value, not
++                                       // variable-size point rasterization.
++                                       IOType::Output, nullptr,
+                                        ImmutableString("f32"), ImmutableString(nullptr),
+                                        ImmutableString(nullptr)}},
+              // TODO(anglebug.com/42267100): might have to emulate clip_distances, see

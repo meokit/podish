@@ -35,7 +35,15 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$android_dir/angle-webgpu/0017-rebind-new-active-vertex-slots.patch" \
              "$android_dir/angle-webgpu/0018-preserve-deferred-index-binding.patch" \
              "$android_dir/angle-webgpu/0019-flatten-wgsl-sampler-array-bindings.patch" \
-             "$android_dir/angle-webgpu/0020-complete-wgsl-function-returns.patch"; do
+             "$android_dir/angle-webgpu/0020-complete-wgsl-function-returns.patch" \
+             "$android_dir/angle-webgpu/0021-bind-wgsl-user-uniform-blocks.patch" \
+             "$android_dir/angle-webgpu/0022-lower-wgsl-matrix-inverse.patch" \
+             "$android_dir/angle-webgpu/0023-lower-wgsl-shadow-sampler-parameters.patch" \
+             "$android_dir/angle-webgpu/0024-fix-wgsl-point-size-symbol.patch" \
+             "$android_dir/angle-webgpu/0025-lower-wgsl-array-texel-fetch.patch" \
+             "$android_dir/angle-webgpu/0026-preserve-wgsl-integer-clear-values.patch" \
+             "$android_dir/angle-webgpu/0027-preserve-wgsl-sparse-vertex-buffer-slots.patch" \
+             "$android_dir/angle-webgpu/0028-correct-wgpu-layered-mipmap-views.patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi

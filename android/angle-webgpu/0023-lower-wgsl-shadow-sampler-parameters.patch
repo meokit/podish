@@ -1,0 +1,122 @@
+diff --git a/src/compiler/translator/tree_ops/MonomorphizeUnsupportedFunctions.h b/src/compiler/translator/tree_ops/MonomorphizeUnsupportedFunctions.h
+--- a/src/compiler/translator/tree_ops/MonomorphizeUnsupportedFunctions.h
++++ b/src/compiler/translator/tree_ops/MonomorphizeUnsupportedFunctions.h
+@@ -39,6 +39,7 @@
+     AtomicCounter                = 2,
+     Image                        = 3,
+     PixelLocalStorage            = 4,
++    Sampler                      = 5,
+
+     InvalidEnum = 6,
+     EnumCount   = 6,
+diff --git a/src/compiler/translator/tree_ops/MonomorphizeUnsupportedFunctions.cpp b/src/compiler/translator/tree_ops/MonomorphizeUnsupportedFunctions.cpp
+--- a/src/compiler/translator/tree_ops/MonomorphizeUnsupportedFunctions.cpp
++++ b/src/compiler/translator/tree_ops/MonomorphizeUnsupportedFunctions.cpp
+@@ -386,6 +386,12 @@
+             }
+         }
+
++        if (mUnsupportedFunctionArgs[UnsupportedFunctionArgs::Sampler] &&
++            funcArgument->getType().isSampler())
++        {
++            return true;
++        }
++
+         if (mUnsupportedFunctionArgs[UnsupportedFunctionArgs::AtomicCounter])
+         {
+             if (type.isAtomicCounter())
+diff --git a/src/compiler/translator/wgsl/TranslatorWGSL.cpp b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+--- a/src/compiler/translator/wgsl/TranslatorWGSL.cpp
++++ b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+@@ -1812,11 +1812,21 @@
+
+             if (IsShadowSampler(samplerType))
+             {
+-                // TODO(anglebug.com/389145696): WGSL may not support explicit LOD with shadow
+-                // samplers. textureSampleCompareLevel() only uses mip level 0.
+-                UNIMPLEMENTED();
+-                wgslFunctionName =
+-                    ImmutableString("TODO_CANNOT_USE_EXPLICIT_LOD_WITH_SHADOW_SAMPLER");
++                // WGSL comparison sampling can explicitly select the base level. Only
++                // lower a proven constant zero LOD: dropping a non-zero/dynamic LOD would
++                // change which mip level is sampled.
++                TIntermConstantUnion *lod = args[lodIndex]->getAsConstantUnion();
++                if (lod && lod->getBasicType() == EbtFloat && lod->getFConst(0) == 0.0f)
++                {
++                    wgslFunctionName = ImmutableString("textureSampleCompareLevel");
++                    lodIndex = 0;
++                }
++                else
++                {
++                    UNIMPLEMENTED();
++                    wgslFunctionName =
++                        ImmutableString("TODO_CANNOT_USE_EXPLICIT_LOD_WITH_SHADOW_SAMPLER");
++                }
+             }
+             else
+             {
+@@ -2871,10 +2881,14 @@
+     //   arrays of opaque types, atomic counters etc.
+     if (!compileOptions.useIR)
+     {
++        // WGSL represents each GLSL sampler as two resources. Until function signatures
++        // support split parameters, use the existing monomorphization pass to bind the actual
++        // uniform at each call site.
+         UnsupportedFunctionArgsBitSet args{UnsupportedFunctionArgs::StructContainingSamplers,
+                                            UnsupportedFunctionArgs::ArrayOfArrayOfSamplerOrImage,
+                                            UnsupportedFunctionArgs::AtomicCounter,
+-                                           UnsupportedFunctionArgs::Image};
++                                           UnsupportedFunctionArgs::Image,
++                                           UnsupportedFunctionArgs::Sampler};
+         if (!MonomorphizeUnsupportedFunctions(this, root, &getSymbolTable(), args))
+         {
+             return false;
+diff --git a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+@@ -218,16 +218,17 @@
+                 }
+                 const gl::SamplerState *samplerState =
+                     sampler ? &sampler->getSamplerState() : &texture->getSamplerState();
+-                if (samplerBinding.format == gl::SamplerFormat::Shadow)
+-                {
+-                    // TODO(anglebug.com/389145696): no support for shadow samplers yet.
+-                    UNIMPLEMENTED();
+-                    return angle::Result::Stop;
+-                }
+                 TextureWgpu *textureWgpu = webgpu::GetImpl(texture);
+
+                 // TODO(anglebug.com/389145696): potentially cache sampler.
+                 WGPUSamplerDescriptor sampleDesc  = gl_wgpu::GetWgpuSamplerDesc(samplerState);
++                // Incomplete shadow textures may be selected when the user sampler has
++                // comparison disabled. The fallback still needs a valid comparison sampler.
++                if (samplerBinding.format == gl::SamplerFormat::Shadow &&
++                    sampleDesc.compare == WGPUCompareFunction_Undefined)
++                {
++                    sampleDesc.compare = WGPUCompareFunction_LessEqual;
++                }
+                 webgpu::SamplerHandle wgpuSampler = webgpu::SamplerHandle::Acquire(
+                     wgpu, wgpu->deviceCreateSampler(contextWgpu->getDevice().get(), &sampleDesc));
+                 samplers.push_back(wgpuSampler);
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -723,6 +723,18 @@
+         textureViewDesc.dimension = desiredViewDimension.value();
+     }
+
++    // Full sampling views specify a real view dimension. Framebuffer/clear views use
++    // an undefined dimension. A combined depth/stencil sampling view must expose only
++    // the depth aspect to a comparison sampler.
++    if (aspect == WGPUTextureAspect_All && desiredViewDimension.valid() &&
++        desiredViewDimension.value() != WGPUTextureViewDimension_Undefined &&
++        (mTextureDescriptor.format == WGPUTextureFormat_Depth24PlusStencil8 ||
++         mTextureDescriptor.format == WGPUTextureFormat_Depth32FloatStencil8))
++    {
++        aspect = WGPUTextureAspect_DepthOnly;
++        textureViewDesc.aspect = aspect;
++    }
++
+     if (format != WGPUTextureFormat_Undefined)
+     {
+         textureViewDesc.format = format;
