@@ -2,8 +2,8 @@
 # Export matching Android ext4 images without extracting them on the host FS.
 # Run as root on Linux with loop mounts available (e.g. a privileged builder).
 set -euo pipefail
-if [[ $# != 2 ]]; then
-    echo "Usage: $0 <built-product-directory> <new-artifact-directory>" >&2
+if [[ $# != 2 && $# != 3 ]] || [[ $# == 3 && $3 != --round2 ]]; then
+    echo "Usage: $0 <built-product-directory> <new-artifact-directory> [--round2]" >&2
     exit 2
 fi
 [[ $(uname -s) == Linux && $(id -u) == 0 ]]
@@ -36,7 +36,7 @@ python3 "$script_dir/trim-browser-rootfs.py" "$output/native-rootfs.tar" "$outpu
 # The trimmer publishes a private tempfile. Make the exported artifact
 # readable by the non-root transfer user; guest metadata lives inside tar.
 chmod 0644 "$output/browser-rootfs.tar"
-python3 "$script_dir/verify-stage2-rootfs.py" "$output/native-rootfs.tar" "$output/browser-rootfs.tar" > "$output/rootfs-verification.json"
+python3 "$script_dir/verify-stage2-rootfs.py" "$output/native-rootfs.tar" "$output/browser-rootfs.tar" "${@:3}" > "$output/rootfs-verification.json"
 # The raw partitions are retained independently alongside the tar exports.
 cp --sparse=always "$product/system.img" "$product/vendor.img" "$output/"
 (cd "$output"; sha256sum system.img vendor.img native-rootfs.tar browser-rootfs.tar rootfs-verification.json > sha256.txt; sha256sum -c sha256.txt)

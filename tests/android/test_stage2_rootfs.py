@@ -5,6 +5,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -13,6 +14,7 @@ VERIFY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VERIFY)
 INDEX = VERIFY.load_script("prepare-stage2-browser-image")
 NATIVE = VERIFY.load_script("prepare-stage2-native-fixture")
+COMPARE = VERIFY.load_script("compare-stage2-rootfs")
 
 
 class Stage2RootfsTest(unittest.TestCase):
@@ -57,6 +59,74 @@ class Stage2RootfsTest(unittest.TestCase):
             self.assertEqual(report['native_capability_entries'], 1)
             self.assertEqual(report['browser_capability_entries'], 1)
             self.assertEqual(set(report['critical_sha256']), set(VERIFY.CRITICAL))
+
+    @staticmethod
+    def webview_apk(extra=None, engine=None, compression=zipfile.ZIP_STORED):
+        elf = bytearray(64)
+        elf[:6] = b'\x7fELF\x02\x01'
+        elf[18:20] = (183).to_bytes(2, 'little')
+        entries = {
+            'AndroidManifest.xml': b'fixture',
+            'lib/arm64-v8a/libwebviewchromium.so': bytes(elf) if engine is None else engine,
+        }
+        entries.update(extra or {})
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w', compression=compression) as apk:
+            for name, data in entries.items():
+                apk.writestr(name, data)
+        return stream.getvalue()
+
+    def test_round2_trim_retains_only_arm64_webview_and_software_vulkan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            native = self.setup_tar(root, {
+                VERIFY.WEBVIEW_APK: self.webview_apk(),
+                "system/product/app/webview/oat/arm64/webview.vdex": b"V" * 65536,
+                'vendor/lib64/hw/vulkan.pastel.so': b'pastel',
+                'vendor/lib64/hw/vulkan.lvp.so': b'lvp',
+            })
+            browser = root / 'browser.tar'
+            VERIFY.trim.trim_rootfs(native, browser)
+            report = VERIFY.verify(native, browser, round2=True)
+            self.assertEqual(report['webview_arm64_libraries'],
+                             ['lib/arm64-v8a/libwebviewchromium.so'])
+            self.assertEqual(report['whiteouts'], 0)
+            self.assertEqual(set(report['physical_vulkan_drivers_removed']),
+                             VERIFY.ROUND2_REMOVED_VULKAN)
+
+    def test_round2_rejects_bad_abi_compression_and_physical_vulkan(self):
+        for apk, extra, message in (
+            (self.webview_apk({'lib/armeabi-v7a/libfoo.so': b'arm32'}), {}, '32-bit'),
+            (self.webview_apk(engine=b'bad ELF'), {}, 'not AArch64'),
+            (self.webview_apk(compression=zipfile.ZIP_DEFLATED), {}, 'Compressed'),
+            (self.webview_apk(), {'vendor/lib64/hw/vulkan.nouveau.so': b'physical'}, 'Physical Vulkan'),
+        ):
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                native = self.setup_tar(root, {
+                    VERIFY.WEBVIEW_APK: apk,
+                    "system/product/app/webview/oat/arm64/webview.vdex": b"V" * 65536,
+                    'vendor/lib64/hw/vulkan.pastel.so': b'pastel',
+                    **extra,
+                })
+                browser = root / 'browser.tar'
+                VERIFY.trim.trim_rootfs(native, browser)
+                with self.assertRaisesRegex(ValueError, message):
+                    VERIFY.verify(native, browser, round2=True)
+
+    def test_compare_reports_exact_payload_and_tar_overhead(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            native = self.setup_tar(root)
+            browser = root / 'browser.tar'
+            VERIFY.trim.trim_rootfs(native, browser)
+            report = COMPARE.compare(native, browser)
+            self.assertEqual(report['tar']['saved_bytes'],
+                             native.stat().st_size - browser.stat().st_size)
+            self.assertEqual(report['removed_paths'][VERIFY.WEBVIEW_APK], 65536)
+            self.assertEqual(report['directory_payload']['system/product']['saved_bytes'], 65536)
+            self.assertEqual(report['file_payload']['saved_bytes'] +
+                             report['tar_overhead']['saved_bytes'], report['tar']['saved_bytes'])
 
     def test_indexed_browser_uses_single_physical_blob(self):
         with tempfile.TemporaryDirectory() as tmp:
