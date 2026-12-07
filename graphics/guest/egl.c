@@ -65,6 +65,9 @@ struct surface {
     void* gbm_window;
 #if defined(PODISH_ANDROID_WINDOW)
     struct pg_android_window* android_window;
+    // The native window's acquired slot is mutable. A native swap reserves
+    // it independently of the display-wide object-list mutex.
+    int android_swapping;
 #endif
     struct surface* next;
 };
@@ -1012,6 +1015,9 @@ EGLBoolean eglMakeCurrent(EGLDisplay display, EGLSurface draw_handle, EGLSurface
             return EGL_FALSE;
     }
 #if defined(PODISH_ANDROID_WINDOW)
+    if ((d->presentation & PG_PRESENT_ANDROID_LINEAR) &&
+        ((draw && draw->android_swapping) || (read && read->android_swapping)))
+        return fail(EGL_BAD_ACCESS);
     if (draw && draw->android_window &&
         !called(pg_android_window_acquire(draw->android_window, draw->id, &draw->width, &draw->height)))
         return EGL_FALSE;
@@ -1043,6 +1049,58 @@ EGLSurface eglGetCurrentSurface(EGLint which) {
     return s ? (EGLSurface)(uintptr_t)s->id : EGL_NO_SURFACE;
 }
 
+#if defined(PODISH_ANDROID_WINDOW)
+// Called with lock held; on return lock is held again. A swap pins the
+// surface until both potentially blocking native-window calls have returned.
+// Other threads may operate on independent surfaces, or destroy/terminate
+// this surface, but must not touch its mutable acquired slot.
+static EGLBoolean native_swap_valid(struct display* d, struct surface* s, uint64_t epoch, uint32_t context) {
+    if (!d->initialized || d->initialization_epoch != epoch)
+        return fail(EGL_NOT_INITIALIZED);
+    if (s->deleted || current != d || current_draw != s || current_context != context)
+        return fail(EGL_BAD_SURFACE);
+    return EGL_TRUE;
+}
+
+static EGLBoolean swap_android_linear(struct display* d, struct surface* s) {
+    if (s->android_swapping)
+        return fail(EGL_BAD_ACCESS);
+    const uint64_t epoch = d->initialization_epoch;
+    const uint32_t context = current_context;
+    const uint32_t id = s->id;
+    struct pg_android_window* window = s->android_window;
+    int width = s->width, height = s->height;
+    s->references++;
+    s->android_swapping = 1;
+
+    // Native PGR1 draws to an independent optimal surface. Acquire at this
+    // presentation (not after the last queue), and never hold the shared EGL
+    // object lock while BufferQueue waits for a slot or GPU/native queue work.
+    // Keep size writes local while eglQuerySurface can run on another thread.
+    pthread_mutex_unlock(&lock);
+    int acquired = pg_android_window_acquire(window, id, &width, &height);
+    pthread_mutex_lock(&lock);
+    EGLBoolean ok = native_swap_valid(d, s, epoch, context) && called(acquired);
+    if (ok) {
+        s->width = width;
+        s->height = height;
+        pthread_mutex_unlock(&lock);
+        int queued = pg_android_window_enqueue(window, id);
+        pthread_mutex_lock(&lock);
+        ok = native_swap_valid(d, s, epoch, context) && called(queued);
+    }
+
+    // A concurrently deleted window's acquired slot is canceled only by
+    // its normal final close, after all current and temporary refs retire.
+    // A successful enqueue already transferred the slot/fence to Android,
+    // so there must be no second cancel or close of that fence here.
+    s->android_swapping = 0;
+    s->references--;
+    collect_surface(d, s);
+    return ok;
+}
+#endif
+
 EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface handle) {
     WITH_LOCK;
     struct display* d = lookup(display, 1);
@@ -1055,16 +1113,8 @@ EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface handle) {
         return fail(EGL_BAD_SURFACE);
 #if defined(PODISH_ANDROID_WINDOW)
     if (s->android_window) {
-        if (d->presentation & PG_PRESENT_ANDROID_LINEAR) {
-            // The native renderer draws to its independent optimal surface.
-            // Do not acquire/wait the NEXT BufferQueue slot after queueing
-            // this frame: an AImageReader consumer can run on this very
-            // thread and must see the queued frame before it can retire an
-            // older displayed buffer. Acquire at the next make-current or
-            // presentation, before reserving the backing write epoch.
-            return called(pg_android_window_acquire(s->android_window, s->id, &s->width, &s->height)) &&
-                   called(pg_android_window_enqueue(s->android_window, s->id));
-        }
+        if (d->presentation & PG_PRESENT_ANDROID_LINEAR)
+            return swap_android_linear(d, s);
         // Browser managed rendering binds the next actual buffer as its
         // default framebuffer; keep its existing eager acquire contract.
         return called(pg_android_window_enqueue(s->android_window, s->id)) &&
@@ -1091,8 +1141,11 @@ EGLBoolean eglSwapInterval(EGLDisplay display, EGLint interval) {
     if (!lookup(display, 1))
         return EGL_FALSE;
 #if defined(PODISH_ANDROID_WINDOW)
-    if (current == display && current_draw && current_draw->android_window)
+    if (current == display && current_draw && current_draw->android_window) {
+        if (current_draw->android_swapping)
+            return fail(EGL_BAD_ACCESS);
         return called(pg_android_window_swap_interval(current_draw->android_window, interval));
+    }
 #endif
     return current == display && current_draw ? EGL_TRUE : fail(EGL_BAD_SURFACE);
 }
