@@ -849,6 +849,157 @@ bool VectorSaturatingDoublingMultiplyByElement() {
     return true;
 }
 
+bool VectorSaturatingShiftNarrow() {
+    using namespace fiberish::aarch64::detail;
+    constexpr uint32_t QC = 1u << 27;
+    constexpr Vector128 Initial{0x0123456789abcdef, 0xfedcba9876543210};
+    struct Operation {
+        const char* name;
+        uint32_t encoding;
+        bool source_unsigned, dest_unsigned, round;
+    };
+    constexpr Operation operations[] = {
+        {"SQSHRN", 0x0f009400, false, false, false}, {"SQRSHRN", 0x0f009c00, false, false, true},
+        {"UQSHRN", 0x2f009400, true, true, false},   {"UQRSHRN", 0x2f009c00, true, true, true},
+        {"SQSHRUN", 0x2f008400, false, true, false}, {"SQRSHRUN", 0x2f008c00, false, true, true},
+    };
+    // Independent widened arithmetic reference: addition before the
+    // shift cannot overflow, including unsigned 64-bit source values.
+    const auto expected_lane = [](const Operation& operation, uint64_t raw, unsigned width, unsigned shift,
+                                  uint32_t& fpsr) -> uint64_t {
+        const auto source_modulus = __int128_t{1} << (2 * width);
+        auto value = __int128_t(raw);
+        if (!operation.source_unsigned && value >= source_modulus / 2)
+            value -= source_modulus;
+        const auto divisor = __int128_t{1} << shift;
+        if (operation.round)
+            value += divisor / 2;
+        // Mathematical floor division, independently of host arithmetic right shift.
+        value = value < 0 ? (value - (divisor - 1)) / divisor : value / divisor;
+        const auto bound = __int128_t{1} << (width - !operation.dest_unsigned);
+        const auto min = operation.dest_unsigned ? __int128_t{0} : -bound;
+        const auto max = bound - 1;
+        if (value < min || value > max)
+            fpsr |= QC;
+        return uint64_t(std::clamp(value, min, max)) & ((uint64_t{1} << width) - 1);
+    };
+    const auto insert_lane = [](Vector128& v, unsigned width, unsigned i, uint64_t lane) {
+        const unsigned bit = i * width;
+        auto& half = bit < 64 ? v.lo : v.hi;
+        const auto mask = UINT64_MAX >> (64 - width);
+        const unsigned offset = bit % 64;
+        half = (half & ~(mask << offset)) | ((lane & mask) << offset);
+    };
+
+    Backing backing;
+    for (bool cached : {false, true}) {
+        auto memory = backing.Callbacks(cached);
+        const auto check = [&](const Operation& operation, uint32_t word, unsigned width, unsigned shift,
+                               Vector128 source, bool scalar, bool upper, uint32_t initial_fpsr) {
+            backing.Code(Base, {word, 0xd4200000});
+            State state{};
+            state.pc = Base;
+            state.fpsr = initial_fpsr;
+            state.v[0] = Initial;
+            const unsigned rn = (word >> 5) & 31;
+            state.v[rn] = source;
+            Vector128 expected{upper ? state.v[0].lo : 0, 0};
+            uint32_t expected_fpsr = initial_fpsr;
+            const unsigned lanes = scalar ? 1 : 64 / width;
+            const unsigned offset = upper ? 64 / width : 0;
+            const unsigned source_width = width * 2;
+            for (unsigned i = 0; i < lanes; ++i) {
+                const unsigned bit = i * source_width;
+                const auto raw =
+                    ((bit < 64 ? source.lo : source.hi) >> (bit % 64)) & (UINT64_MAX >> (64 - source_width));
+                insert_lane(expected, width, offset + i, expected_lane(operation, raw, width, shift, expected_fpsr));
+            }
+            const auto run = Run(state, memory, 2);
+            if (run.reason != Stop::Breakpoint || state.v[0].lo != expected.lo || state.v[0].hi != expected.hi ||
+                state.fpsr != expected_fpsr ||
+                (rn != 0 && (source.lo != state.v[rn].lo || source.hi != state.v[rn].hi))) {
+                std::fprintf(stderr,
+                             "%s %08x cached=%d stop=%d actual=%016llx:%016llx FPSR=%08x "
+                             "expected=%016llx:%016llx FPSR=%08x\n",
+                             operation.name, word, cached, int(run.reason), (unsigned long long)state.v[0].hi,
+                             (unsigned long long)state.v[0].lo, state.fpsr, (unsigned long long)expected.hi,
+                             (unsigned long long)expected.lo, expected_fpsr);
+                return false;
+            }
+            return true;
+        };
+        // Exact STK instruction: destination, source v21, shift and lane shape.
+        if (!check(operations[1], 0x0f0e9ea0, 8, 2, {0x7fff8000fffe0002, 0x0200fe0001fefffe}, false, false, FPDivZero))
+            return false;
+
+        for (const auto& operation : operations)
+            for (const unsigned width : {8u, 16u, 32u})
+                for (unsigned shift = 1; shift <= width; ++shift) {
+                    const uint64_t source_mask = UINT64_MAX >> (64 - 2 * width);
+                    const uint64_t source_sign = uint64_t{1} << (2 * width - 1);
+                    const uint64_t half = uint64_t{1} << (shift - 1);
+                    const uint64_t bound = uint64_t{1} << (width - !operation.dest_unsigned);
+                    // Extrema, half-way ties (both signs), exact thresholds
+                    // and each side of a rounding-dependent saturation boundary.
+                    const uint64_t values[]{
+                        0,
+                        1,
+                        source_mask,
+                        source_sign,
+                        source_sign - 1,
+                        half - 1,
+                        half,
+                        half + 1,
+                        0 - half - 1,
+                        0 - half,
+                        0 - half + 1,
+                        ((bound - 1) << shift),
+                        (bound << shift) - half - 1,
+                        (bound << shift) - half,
+                        0 - (bound << shift),
+                        0 - (bound << shift) - half - 1,
+                    };
+                    for (unsigned shape = 0; shape < 3; ++shape) {
+                        const bool scalar = shape == 2;
+                        const bool upper = shape == 1;
+                        const uint32_t base = operation.encoding | ((2 * width - shift) << 16) |
+                                              (shape ? 0x40000000 : 0) | (scalar ? 0x10000000 : 0);
+                        for (unsigned pattern = 0; pattern < std::size(values); ++pattern) {
+                            Vector128 source{};
+                            for (unsigned lane = 0; lane < 64 / width; ++lane)
+                                insert_lane(source, 2 * width, lane,
+                                            values[(pattern + lane) % std::size(values)] & source_mask);
+                            // Scalar must ignore a saturating high source lane and
+                            // clear the destination above the single narrow element.
+                            for (unsigned rn : {0u, 1u})
+                                if (!check(operation, base | (rn << 5), width, shift, source, scalar, upper,
+                                           FPDivZero | (pattern % 2 ? QC : 0)))
+                                    return false;
+                        }
+                    }
+                }
+
+        // immh=0 and immh=1000 are invalid for narrow shifts. Some even
+        // opcodes with immh=0 in the vector class alias valid modified
+        // immediates, so test the explicitly reserved encodings only.
+        for (const uint32_t word : {0x0f069ea0u, 0x2f008c20u, 0x5f009420u, 0x0f409420u, 0x7f409c20u}) {
+            backing.Code(Base, {word});
+            State state{};
+            state.pc = Base;
+            state.v[0] = Initial;
+            state.fpsr = FPDivZero;
+            const auto run = Run(state, memory, 1);
+            if (run.reason != Stop::Undefined || run.executed || state.pc != Base || state.v[0].lo != Initial.lo ||
+                state.v[0].hi != Initial.hi || state.fpsr != FPDivZero) {
+                std::fprintf(stderr, "reserved narrow-shift encoding %08x cached=%d stop=%d\n", word, cached,
+                             int(run.reason));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool Va39DataBounds() {
     constexpr uint64_t LastPage = ArmTaskSize - Page;
     constexpr uint64_t LowAlias = LastPage & UINT32_MAX;
@@ -3047,6 +3198,8 @@ int main() {
          VectorMultiplyByElement()},
         {"indexed saturating doubling multiply high across vector and scalar shapes",
          VectorSaturatingDoublingMultiplyByElement()},
+        {"saturating shift right narrow, rounding, signedness, scalar/vector/alias and reserved encodings",
+         VectorSaturatingShiftNarrow()},
         {"cached instructions after memory callbacks", CodeCoherence()},
         {"dispatch across many blocks and executable pages", DispatchAcrossPages()},
         {"direct branch links compare all 39 PC bits", Va39BlockLink()},
