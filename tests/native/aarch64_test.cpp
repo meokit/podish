@@ -636,6 +636,66 @@ bool VectorMultiplyByElement() {
          0,
          0,
          WordAccumulator},
+        // Indexed widening subtraction: signed/unsigned, low/high source halves.
+        // Use a negative signed halfword factor and wrapping accumulators.
+        {0x0f5062a6,
+         HalfwordInput,
+         {0xfffd0000, 0},
+         {0xfffffff9fffe8002, 0x80017ffdffffffff},
+         0,
+         0,
+         WordAccumulator}, // SMLSL v6.4s, v21.4h, v0.h[1].
+        {0x0f526020, HalfwordInput, {0xfffd0000, 0}, {0xfffffff9fffe8002, 0x80017ffdffffffff}, 0, 0, WordAccumulator},
+        {0x4f726820,
+         HalfwordInput,
+         {0, 0xfffd000000000000},
+         {0x00000005ffffffff, 0x8000000cfffffff6},
+         0,
+         0,
+         WordAccumulator},
+        {0x2f526020, HalfwordInput, {0xfffd0000, 0}, {0x0004fff980018002, 0x00027ffdffffffff}, 0, 0, WordAccumulator},
+        {0x6f726820,
+         HalfwordInput,
+         {0, 0xfffd000000000000},
+         {0xfffe00050003ffff, 0x7ffc000c0005fff6},
+         0,
+         0,
+         WordAccumulator},
+        {0x0fbf6820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0xbfffffffffffffff, 0xbfffffff80000000},
+         0,
+         0,
+         {UINT64_MAX, 0x8000000000000000}},
+        {0x4fbf6820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0xffffffff7fffffff, 0x8000000100000000},
+         0,
+         0,
+         {UINT64_MAX, 0x8000000000000000}},
+        {0x2fbf6820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0xbfffffffffffffff, 0x4000000080000000},
+         0,
+         0,
+         {UINT64_MAX, 0x8000000000000000}},
+        {0x6fbf6820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0x800000007fffffff, 0x7fffffff00000000},
+         0,
+         0,
+         {UINT64_MAX, 0x8000000000000000}},
+        {0x2f522020,
+         HalfwordInput,
+         {0xfffd0000, 0},
+         {0xfffb00057ffe8002, 0xfffd8003ffffffff},
+         0,
+         0,
+         WordAccumulator}, // UMLAL.
         // Both word forms index v31.s[3] and add modulo 2^64.
         {0x0fbf2820,
          WordInput,
@@ -665,17 +725,27 @@ bool VectorMultiplyByElement() {
             state.v.fill(Initial);
             state.v[Field(test.word, 0, 5)] = test.accumulator;
             state.v[Field(test.word, 5, 5)] = test.left;
-            state.v[Field(test.word, 16, 5)] = test.right;
+            // For halfword indexed widening forms, M encodes the lane, not the register.
+            const auto rm = Field(test.word, 16, 5);
+            const auto opcode = Field(test.word, 12, 4);
+            const bool halfword_widen = Field(test.word, 22, 2) == 1 && (opcode == 2 || opcode == 6 || opcode == 10);
+            state.v[halfword_widen ? rm & 15 : rm] = test.right;
             state.fpcr = test.fpcr;
             state.fpsr = FPDivZero;
             const auto run = Run(state, memory, 2);
             const auto result = state.v[Field(test.word, 0, 5)];
             if (run.reason != Stop::Breakpoint || result.lo != test.result.lo || result.hi != test.result.hi ||
-                state.fpcr != test.fpcr || state.fpsr != (FPDivZero | test.fpsr))
+                state.fpcr != test.fpcr || state.fpsr != (FPDivZero | test.fpsr)) {
+                std::fprintf(
+                    stderr, "indexed multiply %08x cached=%d stop=%d actual=%016llx:%016llx expected=%016llx:%016llx\n",
+                    test.word, cached, int(run.reason), (unsigned long long)result.hi, (unsigned long long)result.lo,
+                    (unsigned long long)test.result.hi, (unsigned long long)test.result.lo);
                 return false;
+            }
         }
-        for (const uint32_t word : {0x0fc29000u, 0x4fe29000u, 0x4f029000u, 0x1f829000u, 0x5fe29000u, 0x6fc29000u,
-                                    0x0f202313u, 0x0fe02313u, 0x4f01c042u, 0x4fc1d042u, 0x1f81c042u}) {
+        for (const uint32_t word :
+             {0x0fc29000u, 0x4fe29000u, 0x4f029000u, 0x1f829000u, 0x5fe29000u, 0x6fc29000u, 0x0f202313u, 0x0fe02313u,
+              0x0f126020u, 0x0fd26020u, 0x4f01c042u, 0x4fc1d042u, 0x1f81c042u}) {
             backing.Code(Base, {word});
             State state{};
             state.pc = Base;
