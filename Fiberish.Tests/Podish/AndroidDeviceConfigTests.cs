@@ -95,10 +95,43 @@ public sealed class AndroidDeviceConfigTests
         Assert.Contains("androidboot.podish_external_storage=fuse", args);
     }
 
+    [Fact]
+    public void PersistentDefaultsAreFiniteAndIndependentOfGuestMemory()
+    {
+        const long defaultQuota = 4L * 1024 * 1024 * 1024;
+        var device = AndroidDeviceConfig.Parse(DefaultJson.TrimEnd()[..^1] + ",\"dataVolumeId\":\"device-one\"}");
+        var path = Path.GetFullPath("volume") + ":/data";
+        Assert.Equal(defaultQuota, AndroidDeviceConfig.DefaultPersistentDataQuotaBytes);
+        Assert.Equal(defaultQuota, device.DataQuotaBytes);
+        Assert.Equal(1536, device.MemoryMiB);
+        Assert.Contains("4294967296", device.NativeSoftwareRunArguments("image", path));
+        // A native-only mount gets the same default without requiring a
+        // Browser data-volume ID in the portable device config.
+        Assert.Contains("4294967296", AndroidDeviceConfig.Default.NativeSoftwareRunArguments("image", path));
+        Assert.Equal(0, AndroidDeviceConfig.Default.DataQuotaBytes);
+        Assert.DoesNotContain("--data-quota-bytes", AndroidDeviceConfig.Default.NativeSoftwareRunArguments("image"));
+    }
+
+    [Fact]
+    public void PersistentQuotaOverrideAndExplicitLegacyUnlimitedRemainSupported()
+    {
+        var device = AndroidDeviceConfig.Parse(DefaultJson.TrimEnd()[..^1] +
+            ",\"dataVolumeId\":\"device-one\",\"dataQuotaBytes\":0}");
+        var path = Path.GetFullPath("volume") + ":/data";
+        Assert.Equal(0, device.DataQuotaBytes);
+        var args = device.NativeSoftwareRunArguments("image", path);
+        Assert.Equal("0", args[Array.IndexOf(args, "--data-quota-bytes") + 1]);
+        args = device.NativeSoftwareRunArguments("image", path, 8192);
+        Assert.Equal("8192", args[Array.IndexOf(args, "--data-quota-bytes") + 1]);
+        Assert.Throws<ArgumentException>(() => device.NativeSoftwareRunArguments("image", path, -1));
+        Assert.Throws<ArgumentException>(() => device.NativeSoftwareRunArguments("image", path, 9007199254740992L));
+    }
+
     [Theory]
     [InlineData("\"dataVolumeId\":\"../volume\"")]
     [InlineData("\"dataQuotaBytes\":1")]
     [InlineData("\"dataVolumeId\":\"valid\",\"dataQuotaBytes\":-1")]
+    [InlineData("\"dataVolumeId\":\"valid\",\"dataQuotaBytes\":9007199254740992")]
     [InlineData("\"externalStorage\":\"unknown\"")]
     [InlineData("\"dataVolumeId\":null,\"dataVolumeId\":\"duplicate\"")]
     public void RejectsInvalidOptionalStorageFields(string fields) =>

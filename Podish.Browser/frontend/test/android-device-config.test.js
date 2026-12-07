@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {defaultDevice, policy, validateDevice, readLibrary, saveLibrary} from '../src/android-device-config.js'
+import {defaultDevice, defaultPersistentDataQuotaBytes, effectiveDataQuotaBytes, policy, validateDevice, readLibrary, saveLibrary, withDataVolumeId} from '../src/android-device-config.js'
 
 const mutation = patch => ({...defaultDevice(), ...patch})
 test('default, alternative budgets and orientations', () => {
@@ -28,4 +28,49 @@ test('configuration-only library persistence and invalid saved data', () => {
     assert.deepEqual(readLibrary(storage), items)
     value = '[{"id":"test-1","device":{}}]'
     assert.throws(() => readLibrary(storage))
+})
+test('persistent quota defaults to 4 GiB, independent of memory; explicit quota is retained', () => {
+    assert.equal(defaultPersistentDataQuotaBytes, 4294967296)
+    assert.equal(effectiveDataQuotaBytes(defaultDevice()), 0)
+    for (const memoryMiB of policy.memoryMiB) {
+        const device = mutation({memoryMiB, dataVolumeId: 'test-data'})
+        assert.equal(validateDevice(device), '')
+        assert.equal(effectiveDataQuotaBytes(device), defaultPersistentDataQuotaBytes)
+        for (const quota of [0, 8192, Number.MAX_SAFE_INTEGER]) {
+            const explicit = {...device, dataQuotaBytes: quota}
+            assert.equal(validateDevice(explicit), '')
+            assert.equal(effectiveDataQuotaBytes(explicit), quota)
+        }
+    }
+})
+test('volume selection and clearing do not silently reuse unlimited or reset custom quotas', () => {
+    const selected = withDataVolumeId(defaultDevice(), 'device')
+    assert.equal(selected.dataQuotaBytes, defaultPersistentDataQuotaBytes)
+    assert.equal(withDataVolumeId({...selected, dataQuotaBytes: 8192}, 'device2').dataQuotaBytes, 8192)
+    assert.equal(withDataVolumeId({...selected, dataQuotaBytes: 0}, 'device2').dataQuotaBytes, 0)
+    const cleared = withDataVolumeId(selected, '')
+    assert.equal(cleared.dataVolumeId, null)
+    assert.equal(cleared.dataQuotaBytes, 0)
+    assert.equal(withDataVolumeId(cleared, 'device').dataQuotaBytes, defaultPersistentDataQuotaBytes)
+})
+test('saved profiles preserve omitted and explicitly unlimited quotas', () => {
+    let value = null
+    const storage = {getItem: () => value, setItem: (key, data) => { value = data }}
+    const items = [
+        {id: 'implicit', device: mutation({dataVolumeId: 'implicit'})},
+        {id: 'legacy', device: mutation({dataVolumeId: 'legacy', dataQuotaBytes: 0})},
+    ]
+    saveLibrary(storage, items)
+    const reopened = readLibrary(storage)
+    assert.deepEqual(reopened, items)
+    assert.equal(effectiveDataQuotaBytes(reopened[0].device), defaultPersistentDataQuotaBytes)
+    assert.equal(effectiveDataQuotaBytes(reopened[1].device), 0)
+})
+test('persistent data quota validation rejects invalid fields and quota without a volume', () => {
+    for (const quota of [null, undefined, -1, 1.5, Infinity, NaN, '4294967296', Number.MAX_SAFE_INTEGER + 1]) {
+        assert.notEqual(validateDevice(mutation({dataVolumeId: 'device', dataQuotaBytes: quota})), '')
+    }
+    assert.notEqual(validateDevice(mutation({dataQuotaBytes: 1})), '')
+    assert.notEqual(validateDevice(mutation({dataVolumeId: '../escape'})), '')
+    assert.equal(validateDevice(mutation({dataVolumeId: null, dataQuotaBytes: 0})), '')
 })

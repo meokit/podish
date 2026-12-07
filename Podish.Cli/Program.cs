@@ -108,7 +108,7 @@ internal class Program
         var dataVolumeFormatOption = new Option<string>("--data-volume-format", () => "silkfs",
             "Storage format: silkfs (default)");
         var dataQuotaOption = new Option<long?>("--data-quota-bytes",
-            "Logical data-volume file-size quota (bytes; adjustable at next launch)");
+            "Logical data-volume file-size quota (bytes; Android /data defaults to 4 GiB; 0 selects legacy unlimited Android /data; adjustable at next launch)");
         var tmpfsMountOption = new Option<string[]>("--tmpfs", "Mount tmpfs on an existing guest directory")
         {
             AllowMultipleArgumentsPerToken = false
@@ -1400,7 +1400,7 @@ internal class Program
         androidRunCommand.AddOption(deviceImageOption);
         androidRunCommand.AddOption(deviceDryRunOption);
         var deviceDataOption = new Option<string?>("--data-volume", "Persistent SilkFS HOST_DIRECTORY:/data");
-        var deviceQuotaOption = new Option<long?>("--data-quota-bytes", "Optional logical data quota in bytes");
+        var deviceQuotaOption = new Option<long?>("--data-quota-bytes", "Override logical data quota in bytes (4 GiB by default; 0 = legacy unlimited)");
         androidRunCommand.AddOption(deviceDataOption);
         androidRunCommand.AddOption(deviceQuotaOption);
         androidRunCommand.SetHandler(async context =>

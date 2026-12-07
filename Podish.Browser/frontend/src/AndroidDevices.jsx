@@ -1,6 +1,6 @@
 import {desktopTouchHandlers} from './desktop-touch.js'
 import {useEffect, useRef, useState} from 'react'
-import {defaultDevice, policy, readLibrary, runtimeBlocker, saveLibrary, validateDevice} from './android-device-config.js'
+import {defaultDevice, effectiveDataQuotaBytes, policy, readLibrary, runtimeBlocker, saveLibrary, validateDevice, withDataVolumeId} from './android-device-config.js'
 import {createPodishWorkerClient} from './worker-client.js'
 
 const activeStates = new Set(['preparing', 'loading', 'waiting', 'display', 'stopping'])
@@ -323,9 +323,12 @@ export default function AndroidDevices() {
                                 <p className="android-hint">Same-origin image.json with Android 13 software Wayland HWC. <a href="https://github.com/meokit/podish" target="_blank" rel="noreferrer">Build source ↗</a></p>
                                 <div className="android-field"><span>Guest memory budget</span><div className="android-segments">{policy.memoryMiB.map(value => <button type="button" key={value} aria-pressed={draft.memoryMiB === value} onClick={() => update('memoryMiB', value)}>{value / 1024} GiB</button>)}</div><p className="android-hint">1.5 GiB reference. Other budgets are experimental; not total host memory.</p></div>
                                 <div className="android-field"><span>Screen orientation</span><div className="android-segments">{Object.entries(policy.orientations).map(([key, size]) => <button type="button" key={key} aria-pressed={draft.orientation === key} onClick={() => update('orientation', key)}><span>{key === 'landscape' ? 'Landscape' : 'Portrait'}</span><small>{size.width} × {size.height}</small></button>)}</div></div>
-                                <label>Persistent data volume ID<input value={draft.dataVolumeId ?? ''} maxLength={80} spellCheck={false} autoComplete="off" onChange={event => setDraft(value => ({...value, dataVolumeId: event.target.value || null, dataQuotaBytes: event.target.value ? value.dataQuotaBytes ?? 0 : 0}))} placeholder="Optional · per-device ID"/></label>
-                                {draft.dataVolumeId && <label>Data quota (bytes, 0 = unlimited)<input type="number" min="0" step="1" value={draft.dataQuotaBytes ?? 0} onChange={event => update('dataQuotaBytes', Number(event.target.value))}/></label>}
-                                <p className="android-hint">Persistent mode uses an immutable prepared image and a separate OPFS SilkFS /data. Choose a unique ID per device; reusing an ID reopens that volume.</p>
+                                <label>Persistent data volume ID<input value={draft.dataVolumeId ?? ''} maxLength={80} spellCheck={false} autoComplete="off" onChange={event => setDraft(value => withDataVolumeId(value, event.target.value))} placeholder="Optional · per-device ID"/></label>
+                                {draft.dataVolumeId && <label>Data quota (bytes, 0 = unlimited)<input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER} value={effectiveDataQuotaBytes(draft)} onChange={event => update('dataQuotaBytes', Number(event.target.value))}/></label>}
+                                <p className="android-hint">Persistent mode uses an immutable prepared image and a separate OPFS SilkFS /data. The default 4 GiB logical quota is independent of guest memory and does not reserve browser disk space. Choose a unique ID per device; reusing an ID reopens that volume.</p>
+                                {draft.dataVolumeId ? effectiveDataQuotaBytes(draft) === 0 &&
+                                    <p className="android-hint">An unlimited volume has no logical capacity limit; available space is unknown to the guest. Use a finite quota for Android package installation.</p> :
+                                    <p className="android-hint">Temporary storage shares the guest memory budget. For large APKs and retained app data, choose persistent storage.</p>}
                                 <label>External storage mode<select value={draft.externalStorage ?? 'guest'} onChange={event => update('externalStorage', event.target.value)}><option value="guest">Guest default</option><option value="bind">Direct bind (patched vold)</option><option value="fuse">FUSE (patched vold)</option></select></label>
                                 <details className="android-advanced"><summary>Advanced preferences</summary><div className="android-field"><span>Requested frame rate</span><div className="android-segments">{policy.fps.map(value => <button type="button" key={value} aria-pressed={draft.fps === value} onClick={() => update('fps', value)}>{value} fps</button>)}</div><p className="android-hint">Guest boot property, not measured FPS.</p></div></details>
                             </fieldset>

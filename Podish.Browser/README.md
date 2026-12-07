@@ -34,9 +34,13 @@ default streamed rootfs, use `build-rootfs.sh` to prepare `image.json`,
 Visit `?devices=android` to create and save a local Android 13 ARM64
 profile, select a prepared same-origin `image.json`, adjust the guest
 budget/display, and explicitly start a software-rendered session. Temporary
-guest storage remains the default. Enter a unique persistent data volume ID
-and optionally a byte quota to use a read-only prepared image, boot tmpfs and
-independent OPFS SilkFS /data. Reopening that ID after a session stops reuses
+guest storage remains the default, sharing the guest memory budget. For large
+APKs, enter a unique persistent data volume ID to use a read-only prepared
+image, boot tmpfs and independent OPFS SilkFS /data. The default persistent
+quota is 4 GiB (logical file lengths, independent of the RAM budget); profiles
+can specify a different byte limit. Explicit zero retains unlimited mode,
+in which available space is unknown to the guest. The quota does not reserve
+browser disk capacity. Reopening that ID after a session stops reuses
 its data; deleting a profile does not delete the volume. Profiles can be
 exported as JSON for the native CLI (which requires an explicit host store).
 The legacy `?android=...` and Linux console/import routes remain.
