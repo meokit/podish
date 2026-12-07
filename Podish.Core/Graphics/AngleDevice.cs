@@ -142,6 +142,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         internal readonly Dictionary<uint, Attribute> Attributes = [];
         internal uint Error;
         internal bool Deleted;
+        internal bool ZinkMipmapsPending;
         internal ManagedFramebufferState? Managed;
         internal LinearReadContext? LinearReader;
         internal byte[][]? ReaderExtensions;
@@ -237,7 +238,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                         else
                             value = context.Managed != null && DispatchManagedGl(context, op, args, guest, out var managed)
                                 ? managed : context.LinearReader != null && DispatchLinearReaderGl(context, op, args, guest, out var read)
-                                ? read : DispatchGl(context, op, args, guest);
+                                ? read : DispatchOrdinaryGl(context, op, args, guest);
                     }
                     catch (GuestTransferException ex) when (ex.Errno != Errno.EFAULT)
                     {
@@ -264,6 +265,26 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         {
             return -(int)ex.Errno;
         }
+    }
+
+    private int DispatchOrdinaryGl(Context context, uint op, GlesArgs args, GuestMemory guest)
+    {
+        // Mesa Zink/Kosmickrisp can lose ordinary 2D subimage data when it
+        // follows outstanding mipmap generation in the same context.
+        // A flush alone does not retire that work. Wait once before the
+        // next partial upload, not on every glyph update or draw, and
+        // leave the dedicated EGLImage/PGR1 publication paths unchanged.
+        if (_angle.IsZink && (op is GlTexSubImage2D or GlGenerateMipmap) && args[0] == Texture2D)
+        {
+            if (op == GlTexSubImage2D && context.ZinkMipmapsPending)
+            {
+                ((delegate* unmanaged[Cdecl]<void>)Gl("glFinish"))();
+                context.ZinkMipmapsPending = false;
+            }
+            else if (op == GlGenerateMipmap)
+                context.ZinkMipmapsPending = true;
+        }
+        return DispatchGl(context, op, args, guest);
     }
 
     private static int WriteIoctlResult(FiberTask task, ulong address, int value, bool fenceResult)
