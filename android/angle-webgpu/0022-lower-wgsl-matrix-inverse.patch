@@ -1,0 +1,103 @@
+diff --git a/src/compiler/translator/wgsl/TranslatorWGSL.cpp b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+--- a/src/compiler/translator/wgsl/TranslatorWGSL.cpp
++++ b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+@@ -873,8 +873,7 @@
+             return {"determinant"};
+
+         case TOperator::EOpInverse:
+-            return {"TODO_Operator"};  // No builtin invert().
+-                                       // https://github.com/gpuweb/gpuweb/issues/4115
++            return {mPrelude->matrixInverse(argType0->getCols()).data()};
+
+         // TODO(anglebug.com/42267100): these interpolateAt*() are not builtin
+         case TOperator::EOpInterpolateAtCentroid:
+diff --git a/src/compiler/translator/wgsl/WGSLProgramPrelude.h b/src/compiler/translator/wgsl/WGSLProgramPrelude.h
+--- a/src/compiler/translator/wgsl/WGSLProgramPrelude.h
++++ b/src/compiler/translator/wgsl/WGSLProgramPrelude.h
+@@ -30,6 +30,8 @@
+
+     WGSLWrapperFunction assign(const TType &dest, const TType &src, TOperator op);
+
++    ImmutableString matrixInverse(uint8_t size);
++
+     void outputPrelude(TInfoSinkBase &sink);
+
+   private:
+@@ -54,6 +56,7 @@
+         }
+     };
+     TMap<Assignment, FuncId> mAssigned;
++    TSet<uint8_t> mMatrixInverseSizes;
+ };
+ }  // namespace sh
+
+diff --git a/src/compiler/translator/wgsl/WGSLProgramPrelude.cpp b/src/compiler/translator/wgsl/WGSLProgramPrelude.cpp
+--- a/src/compiler/translator/wgsl/WGSLProgramPrelude.cpp
++++ b/src/compiler/translator/wgsl/WGSLProgramPrelude.cpp
+@@ -147,8 +147,66 @@
+     }
+ }
+
++ImmutableString WGSLProgramPrelude::matrixInverse(uint8_t size)
++{
++    ASSERT(size >= 2 && size <= 4);
++    mMatrixInverseSizes.insert(size);
++    return BuildConcatenatedImmutableString("ANGLE_inverse_", static_cast<unsigned int>(size));
++}
++
+ void WGSLProgramPrelude::outputPrelude(TInfoSinkBase &sink)
+ {
++    // GLSL has inverse() for square matrices, while WGSL only has determinant().
++    // Emit the adjugate divided by the determinant. The operand is evaluated exactly once,
++    // including when its argument is a function call or uniform conversion.
++    for (uint8_t matrixSize : mMatrixInverseSizes)
++    {
++        const unsigned int n = matrixSize;
++        sink << "fn ANGLE_inverse_" << n << "(m : mat" << n << "x" << n
++             << "<f32>) -> mat" << n << "x" << n << "<f32> {\n"
++             << "  return mat" << n << "x" << n << "<f32>(";
++        // The entry at output column c, row r is the cofactor of input column r, row c.
++        // Construct each minor in column-major order, skipping that input column and row.
++        for (unsigned int c = 0; c < n; ++c)
++        {
++            for (unsigned int r = 0; r < n; ++r)
++            {
++                if (c != 0 || r != 0)
++                {
++                    sink << ", ";
++                }
++                if ((c + r) % 2 != 0)
++                {
++                    sink << "-";
++                }
++                if (n > 2)
++                {
++                    sink << "determinant(mat" << n - 1 << "x" << n - 1 << "<f32>(";
++                }
++                bool first = true;
++                for (unsigned int inputCol = 0; inputCol < n; ++inputCol)
++                {
++                    if (inputCol == r)
++                        continue;
++                    for (unsigned int inputRow = 0; inputRow < n; ++inputRow)
++                    {
++                        if (inputRow == c)
++                            continue;
++                        if (!first)
++                            sink << ", ";
++                        first = false;
++                        sink << "m[" << inputCol << "][" << inputRow << "]";
++                    }
++                }
++                if (n > 2)
++                {
++                    sink << "))";
++                }
++            }
++        }
++        sink << ") * (1.0 / determinant(m));\n}\n";
++    }
++
+     auto genPreIncOrDec = [&](ImmutableString addressSpace, const TType &type, ImmutableString op,
+                               ImmutableString funcName) {
+         TStringStream typeStr;

@@ -91,3 +91,66 @@ bias, array bias, array sampling without bias, and the scalar/array
 missing-return cases. It checks actual Dawn
 validation errors. The existing ANGLE WGSL derivative-uniformity diagnostic
 filter remains a warning; no explicit-LOD substitute is introduced.
+
+## Godot GLES3 WGSL and uniform-buffer regression
+
+Patches 0021–0028 extend the browser ANGLE WebGPU build:
+
+- 0021 emits named and anonymous user uniform-block instances from the
+  reduced GLSL AST. WGSL group 3 bindings are assigned at program link
+  by block name (not the compiler-generated per-stage instance name).
+  GLES block/member reflection and the WGSL structs use the same std140
+  layout; indexed buffer ranges, buffer replacement, and
+  `glUniformBlockBinding` remapping are resolved from current state on
+  each draw. User blocks do not change the existing default uniform,
+  driver uniform, or texture/sampler bind groups.
+- 0022 lowers `inverse(mat2/3/4)` using an adjugate/determinant helper;
+  the input matrix is evaluated once. 0023 monomorphizes sampler
+  parameters and lowers shadow comparison sampling with a proven
+  constant zero LOD to `textureSampleCompareLevel`. It also binds real
+  WebGPU comparison samplers and uses depth-only sampling views for
+  combined depth/stencil textures.
+- 0024 looks up the version-correct `gl_PointSize` built-in, retaining
+  the private shader value for assignments and reads without exporting
+  an unsupported WGSL rasterization builtin.
+- 0025 splits a 2D-array texel fetch's integer coordinate into xy and
+  layer inside a typed helper; `texelFetchOffset` adds the offset to xy
+  only. 0026 preserves the signed/unsigned integer bits through the
+  typed clear shader rather than passing them as normalized clear colors.
+- 0027 preserves GLES attribute locations as WebGPU vertex buffer slot
+  indices, using null layouts for holes and excluding enabled arrays that
+  the program does not consume. This matches the slots bound by the
+  existing context code instead of compacting them into a different order.
+- 0028 selects a 2D view for a single layer of a cube or array texture
+  when the view dimension was unspecified, and generates mipmaps for
+  every face/layer rather than only layer zero.
+
+The focused standalone compiler/pixel checks exercise anonymous and named
+std140 uniform blocks (including cross-stage use, buffer mutation and
+replacement, and range/binding remapping), square matrix inversion,
+projected depth comparison through a sampler-taking helper,
+`gl_PointSize` writes/reads during a triangle draw, sparse active vertex
+slots (including enabled but inactive arrays), and mip level two of all
+six independently colored cube faces:
+
+```sh
+python3 tests/gles/run-webgpu-godot-wgsl.py \
+    --module "$build_root/browser-angle" --chrome "$chrome"
+python3 tests/gles/run-webgpu-godot-es3.py \
+    --module "$build_root/browser-angle" --chrome "$chrome"
+```
+
+Each check requires the expected readback pixels and no WebGPU validation
+errors; a shader-link flag alone is not a pass.
+
+The UBO implementation covers the non-array, column-major user blocks
+used by the captured Godot shaders, not all GLES3 interface-block
+layouts. Arrays of uniform blocks and row-major matrix storage are
+outside this fix. Nonzero or dynamic explicit shadow LOD is not silently
+converted to zero. The private point-size value does not implement
+variable-size point rasterization; that would require separate geometry
+emulation. Disabled vertex arrays using GLES current attribute values
+are a separate backend limitation, not covered by the sparse-slot fix.
+The number of available GLES locations remains limited by WebGPU vertex
+buffer slots; the captured Godot shaders use locations 0, 1 and 4, while
+the tested Chrome device exposes eight slots.

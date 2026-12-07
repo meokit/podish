@@ -13,10 +13,22 @@ POINTER_CALLS = {
     "glDeleteRenderbuffers", "glDeleteSamplers", "glDeleteTextures", "glDeleteVertexArrays",
     "glDrawElements", "glDrawElementsInstanced", "glDrawRangeElements",
     "glGenBuffers", "glGenFramebuffers", "glGenRenderbuffers", "glGenSamplers", "glGenTextures", "glGenVertexArrays",
-    "glGetActiveAttrib", "glGetActiveUniform", "glGetAttribLocation", "glGetBufferPointerv", "glGetIntegerv", "glGetInternalformativ",
+    "glGetActiveAttrib", "glGetActiveUniform", "glGetAttachedShaders", "glGetAttribLocation", "glGetBufferPointerv", "glGetIntegerv", "glGetInternalformativ",
     "glGetProgramInfoLog", "glGetProgramiv", "glGetShaderInfoLog", "glGetShaderiv", "glGetShaderPrecisionFormat",
     "glGetString", "glGetStringi", "glGetUniformLocation", "glGetVertexAttribiv", "glReadPixels", "glShaderSource", "glTexImage2D", "glTexSubImage2D",
     "glMapBufferRange", "glVertexAttribIPointer", "glVertexAttribPointer",
+    # Reviewed ES3 staging. Do not export compression, query-result, program-binary
+    # or transform-feedback array entry points backed by incomplete WebGPU implementations.
+    # Query object names are real frontend state; WebGPU query results
+    # remain unimplemented and must not be exposed.
+    "glGenQueries", "glDeleteQueries",
+    "glGetFloatv", "glTexImage3D", "glTexSubImage3D", "glDrawBuffers",
+    "glGetIntegeri_v", "glGetInteger64v", "glGetInteger64i_v", "glGetBufferParameteri64v",
+    "glClearBufferiv", "glClearBufferuiv", "glClearBufferfv",
+    "glGetUniformIndices", "glGetActiveUniformsiv", "glGetUniformBlockIndex",
+    "glGetActiveUniformBlockiv", "glGetActiveUniformBlockName",
+    "glFenceSync", "glIsSync", "glDeleteSync", "glClientWaitSync", "glWaitSync", "glGetSynciv",
+    "glInvalidateFramebuffer", "glInvalidateSubFramebuffer",
 }
 
 
@@ -29,7 +41,7 @@ for code, (result, name, arguments) in enumerate(declarations, GLES_FIRST):
     uniform_array = re.fullmatch(r"glUniform(?:[1-4][fiu]+|Matrix[2-4](?:x[2-4])?f)v", name)
     if name not in POINTER_CALLS and not uniform_array and (not scalar or "*" in result or result == "GLsync"):
         continue
-    commands[code] = [name, "".join("f" if arg.startswith("GLfloat ") else "i" for arg in arguments)]
+    commands[code] = [name, "".join("f" if arg.startswith("GLfloat ") else "q" if arg.startswith("GLuint64 ") else "i" for arg in arguments)]
 
 output.write_text("export default " + json.dumps(commands, indent=2) + ";\n")
 # Export ANGLE's entry points so the generated module avoids Emscripten's
