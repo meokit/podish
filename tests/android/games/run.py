@@ -17,6 +17,7 @@ from native_launch import prepare, command, memory_mib, MEMORY_CHOICES
 from crash_evidence import analyze
 from qa_retry import GUEST_RETRY, approval_matches
 from system_modal import GUEST_NATIVE_MODAL, GUEST_UNCIV_LANGUAGE, reviewed_native_tap, write_native_tap
+from q03_scene import NativeScene, inject_guest_scene, lifecycle
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -320,7 +321,7 @@ def capture_manifest(out, game, backend, images, status, capture_times=None):
         captures.append({"path": str(img.relative_to(out)), "sha256": digest(img), "width": w, "height": h,
                          "mtime_utc_epoch": img.stat().st_mtime,
                          "host_observed_capture_seconds":(capture_times or {}).get(str(img.relative_to(out))),
-                         "capture_source":"host_window" if img.name in ("native-window.png","qa-retry-before.png","qa-retry-after.png","native-modal-before.png","native-modal-after.png","unciv-language-before.png","unciv-language-after.png") else
+                         "capture_source":"host_window" if (backend.startswith("native-") and img.name.startswith("scene-")) or img.name in ("native-window.png","qa-retry-before.png","qa-retry-after.png","native-modal-before.png","native-modal-after.png","unciv-language-before.png","unciv-language-after.png") else
                             "browser_canvas" if backend=="browser-angle" else "guest_screencap",
                          "expected_framebuffer":{"width":540,"height":320},
                          "input_step":"before_system_confirmation_touch" if img.name in ("system-modal-before.png","native-modal-before.png") else
@@ -363,8 +364,13 @@ def native(args, game, out, cfg):
     for option in options:
         if not getattr(args, option):
             raise ValueError(f"--{option.replace('_','-')} required")
-    state, trial, volumes = prepare(args.fixture, out, args.apk, guest_script(game,args.backend,observe_seconds=args.observe_after_admission,qa_retry=args.qa_retry,qa_native_modal=args.qa_native_modal,qa_unciv_language=args.qa_unciv_language),
+    guest=guest_script(game,args.backend,observe_seconds=args.observe_after_admission,qa_retry=args.qa_retry,qa_native_modal=args.qa_native_modal,qa_unciv_language=args.qa_unciv_language)
+    if args.q03:
+        from surface_latency import q03_guest_script
+        guest=inject_guest_scene(guest,args.backend,args.q03_warmup_seconds,args.q03_sample_seconds,args.q03_repeats,q03_guest_script(out))
+    state, trial, volumes = prepare(args.fixture, out, args.apk, guest,
                                    vulkan_hal=args.vulkan_hal if direct else None)
+    scene=NativeScene(out,game,args.backend,trial/"output/q03-scene-command.txt") if args.q03 else None
     env = os.environ.copy()
     for key in list(env):
         if key.startswith("PODISH_"):
@@ -421,7 +427,7 @@ def native(args, game, out, cfg):
                         milestones[line]=round(time.monotonic()-started,3)
                 if phase == "boot" and "GAME_ADMISSION BOOT_READY" in observed:
                     phase = "app"
-                    deadline = time.monotonic()+420
+                    deadline = time.monotonic()+(1800 if args.q03 else 420)
                 if args.qa_native_modal and "GAME_ADMISSION QA_MODAL_WAIT" in observed and not modal_requested:
                     modal_requested=True
                     modal_before=native_window_capture(p.pid,out,args.window_finder,"native-modal-before.png")
@@ -477,6 +483,17 @@ def native(args, game, out, cfg):
                     qa_after=native_window_capture(p.pid,out,args.window_finder,"qa-retry-after.png")
                     if qa_after:
                         capture_times[qa_after.name]=round(time.monotonic()-started,3)
+                if scene:
+                    def scene_picture(name):
+                        captured=native_window_capture(p.pid,out,args.window_finder,name)
+                        if captured:
+                            capture_times[captured.name]=round(time.monotonic()-started,3)
+                        return captured
+                    scene.hook(observed,scene_picture)
+                    if scene.transport_failure:
+                        # No duplicate/replayed input on an unconfirmed command.
+                        # Preserve pending slot and end this isolated trial.
+                        break
                 if "GAME_ADMISSION DONE" in observed:
                     break
                 if re.search(r"GAME_ADMISSION INSTALL_RC=[1-9]", observed):
@@ -486,6 +503,10 @@ def native(args, game, out, cfg):
                 if len(fields)==3:
                     writer.writerow([round(time.monotonic()-started,3),*fields]); sample.flush()
                 time.sleep(2)
+            if scene:
+                cfg["q03_scene"]={"requests":len(scene.requests),"actions":len(scene.actions),
+                                  "operator_finished":scene.finished,"lifecycle":lifecycle(read(log),game["package"]),
+                                  "transport_failure":scene.transport_failure}
             cfg["host_observed_milestone_seconds"]=milestones
             cfg["process_exit_before_cleanup"] = p.poll()
             if p.poll() is None:
@@ -509,6 +530,10 @@ def main():
     parser.add_argument("--game",choices=[g["id"] for g in CATALOG["games"]])
     parser.add_argument("--backend",choices=CATALOG["backends"])
     parser.add_argument("--timeout",type=int)
+    parser.add_argument("--q03",action="store_true",help="Native reviewed multi-step gameplay, lifecycle and per-app present capture")
+    parser.add_argument("--q03-warmup-seconds",type=int,default=CATALOG["defaults"]["warmup_seconds"])
+    parser.add_argument("--q03-sample-seconds",type=int,default=CATALOG["defaults"]["sample_seconds"])
+    parser.add_argument("--q03-repeats",type=int,default=CATALOG["defaults"]["repeats"])
     parser.add_argument("--qa-retry",action="store_true",help="Native ANGLE Squash only: wait for reviewed retry-prompt PNG and exact operator approval")
     parser.add_argument("--qa-native-modal",action="store_true",help="Native only: wait for reviewed immersive-confirmation PNG and bounded operator-approved guest tap")
     parser.add_argument("--qa-unciv-language",action="store_true",help="Native Unciv only: wait for reviewed actual English-language flag and one approved tap")
@@ -531,6 +556,11 @@ def main():
         print(json.dumps(CATALOG,indent=2));return 0
     if not args.game or not args.backend:
         parser.error("--game and --backend required")
+    if args.q03 and (args.game not in ("shattered","unciv","godot-squash") or not args.backend.startswith("native-")
+                     or not args.window_finder or args.preflight_only or args.qa_retry or args.qa_unciv_language):
+        parser.error("--q03 requires Native Shattered/Unciv/Squash with --window-finder; use run-browser-scene.py for Browser")
+    if not (1<=args.q03_warmup_seconds<=60 and 1<=args.q03_sample_seconds<=60 and 1<=args.q03_repeats<=3):
+        parser.error("Q03 bounds: warmup/sample 1..60 seconds and repeats 1..3")
     if args.qa_retry and (args.game != "godot-squash" or args.backend != "native-angle" or not args.window_finder or args.preflight_only):
         parser.error("--qa-retry requires a Native ANGLE Squash trial with --window-finder")
     if args.qa_native_modal and (args.backend not in ("native-angle","native-zink") or not args.window_finder or args.preflight_only):
@@ -556,12 +586,16 @@ def main():
          "git":subprocess.check_output(["git","rev-parse","HEAD"],cwd=REPO,text=True).strip(),
          "host":platform.platform(),"host_cpu_count":os.cpu_count(),"trial":"admission_only",
          "runner_sha256":{p.name:digest(p) for p in sorted(HERE.iterdir()) if p.suffix in (".py",".sh",".json")}}
+    if args.q03:
+        cfg.update(trial="operator_reviewed_q03_gameplay",q03_requested={"warmup_seconds":args.q03_warmup_seconds,
+           "sample_seconds":args.q03_sample_seconds,"repeats":args.q03_repeats})
     status="NOT_RUN"
     error=None
     images=[]
     crash={"related_fatal_events":[],"shared_platform_faults":[],"status":None}
     host_failure=None
     admission_status=None
+    q03_performance=None
     try:
         if backend.get("status")=="NOT_SUPPORTED":
             status="NOT_SUPPORTED"
@@ -589,6 +623,10 @@ def main():
                     from browser_launch import browser
                     log,images=browser(args,game,args.out,cfg,guest_script(game,args.backend,args.dismiss_system_dialog,args.observe_after_admission))
                 status=classify(log,game["package"])
+                if args.q03:
+                    from surface_latency import save_q03
+                    q03_performance=save_q03(args.out/"android-trial/output/runner.log",args.out,
+                                              game["package"],game["activity"],CATALOG["defaults"]["fps"])
                 if cfg.get("guest_observability_missing"):
                     status="OBSERVABILITY_BLOCKED"; error="No guest kmsg evidence; use the existing PodishBootProfile diagnostic build"
                 if status not in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_RENDERER","OBSERVABILITY_BLOCKED"):
@@ -641,6 +679,9 @@ def main():
                 "crash_evidence":crash, "host_runtime_failure":host_failure, "shared_platform_fault":bool(crash["shared_platform_faults"]),
                 "gates":gate_result,
                 "compatibility_pass":False,"performance":{"status":"N/A","reason":"No validated fixed gameplay scene or real game-frame sample"},"sound":"NOT_TESTED", "runner_exit_code":0 if status in ("APK_PREFLIGHT_PASS","CAPTURES_PENDING_QA","ADMISSION_ONLY","NOT_SUPPORTED","NOT_RUN") else 1}
+        if args.q03:
+            result["q03_scene"]=cfg.get("q03_scene")
+            result["performance"]=q03_performance or {"status":"N/A","reason":"No completed per-app sample"}
         write_json(args.out/"summary.json",result)
         with (args.out/"summary.csv").open("w") as stream:
             writer=csv.DictWriter(stream,fieldnames=["game","backend","status","compatibility_pass","sound"])
