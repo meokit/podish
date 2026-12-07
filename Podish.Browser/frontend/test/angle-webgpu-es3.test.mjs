@@ -208,3 +208,12 @@ await call(278,[high],new Uint8Array(0),group);
 assert.equal(valid.has(0xfffffffe),false);
 resolveWork();
 console.log('PASS: actual queue-backed sync wait/status/delete and 64-bit timeout');
+// Verify GL_OES_texture_npot is passed through to guest GL_EXTENSIONS queries.
+const extBytes = new TextEncoder().encode('GL_OES_rgb8_rgba8 GL_OES_texture_npot GL_UNSUPPORTED_FOO\0');
+heap.set(extBytes, 2048);
+native._GL_GetString = name => (name === 0x1f03 ? 2048 : 0);
+const extOut = new Uint8Array(128);
+assert.equal(await call(135, [0x1f03], extOut), 0);
+const advertised = new TextDecoder().decode(extOut.subarray(0, extOut.indexOf(0)));
+assert.equal(advertised, 'GL_OES_rgb8_rgba8 GL_OES_texture_npot');
+console.log('PASS: GL_OES_texture_npot exposed in guest GL_EXTENSIONS');
