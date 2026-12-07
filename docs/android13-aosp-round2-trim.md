@@ -169,3 +169,100 @@ The 99.922 MiB Native total is materially below the initial 128 MiB
 estimate because the exact Stage 2 arm32 APK payload was smaller than
 the earlier audit. The cut itself removed all requested ARM32 JNI and
 all five physical drivers, without broader package removal.
+
+## Core candidate runtime regression — serial A/B
+
+Fresh CLI and Browser publishes from the unchanged `b44e29e6` runtime
+sources (Native Release, 3m bake, exact AArch64 JIT; Browser Release,
+1.5m bake, WASM block JIT and boot profile). Identical runtime binaries
+and graphics adapters are used for the baseline and both candidates.
+The sole Browser source-image layer is the physical tar; test graphics
+and diagnostic launch adapters are separate, identified layers.
+No stock platform binary or Stage 1 dex/JAR overlay was copied.
+
+| Original runner | Repeated Stage 2 | Core Round 2 |
+| --- | --- | --- |
+| Native ANGLE | exit 0, 3/3 pixel/barcode | exit 0, 3/3 pixel/barcode |
+| Native Zink | exit 0, 3/3 pixel/barcode | exit 0, 3/3 pixel/barcode |
+| Browser P03 | exit 0 on repeat, 3/3 pixel/barcode | exit 0, 3/3 pixel/barcode |
+| Browser P01 SPD | exit 0, entry and focus | exit 0, entry and focus |
+
+Both Native lifecycle trials report
+`PRODUCER_LIFECYCLE_AND_HOST_CHECKPOINTS_PASS`, 60+1+60 consecutive
+frames and SystemUI continuity PASS. All boot, engine, logcat and
+runner files have zero LMKD reconnect/start, SLOW OOM ADJ,
+classloader checksum mismatch, vold bind EBUSY, traced_probes/rild
+and identified SystemUI/NFC/SecureElement/Telecom/TeleService/KeyChain
+fatal matches. P03 reports the same producer PASS and 3/3 QA.
+The first **untrimmed** baseline P03 attempt completed the guest
+sequence but lacked touch geometry evidence; its original runner
+was retried without changes and passed. The failed attempt is kept.
+
+SPD's bounded admission run is `ADMISSION_ONLY`, not a claim of
+gameplay or all scenes. Its reviewed source screenshot confirms the
+title and Enter the Dungeon entry button, with seven focused and
+seven top-resumed game observations; installation/start return 0.
+Zygote installed AndroidKeyStoreProvider and KeyChainService started;
+no related or shared-platform fatal matches were reported.
+The runner was finished using the reviewed exact screenshot request,
+without altering the game or runner.
+
+The independent real WebView/storage probe returned the same result
+on **both** backends for Stage 2 and Core Round 2:
+
+- boot ready, external storage mounted, StorageProbe PASS with byte
+  readback and identical marker inode for all three storage aliases;
+- valid preferred WebView provider, native Chromium library loaded
+  successfully using arm64-v8a;
+- HTML/JS rendering blocked by the same pre-existing isolated
+  renderer `setresgid(99000)` EPERM, with broken-pipe activity
+  command failure (probe exit 1). No successful HTML render is
+  claimed. This is not a package/signature/ABI regression; runtime
+  identity/sandbox changes are explicitly outside this work.
+
+Boot warning counts below include repeated noisy messages and
+timing-dependent warnings, not just unique failures. The full
+normalized native message delta and Browser logger-level delta
+are in `runtime-audit.json`. Do not treat variations in log counts
+as failures without examining their messages.
+
+| Log | Baseline W/E/F (or Browser WARN/ERROR/FATAL) | Core candidate |
+| --- | ---: | ---: |
+| angle | 8,178 | 6,785 |
+| zink | 7,860 | 6,762 |
+| lifecycle | 42,789 | 42,620 |
+| shattered | 32,366 | 30,828 |
+
+## NFC-only isolated experiment
+
+NfcNci is the only optional APK with a promising no-feature guard:
+the product advertises neither NFC nor HCE, `NfcAdapter.getNfcAdapter`
+checks feature availability before querying its Binder service,
+and SystemUI's NfcTile is feature-gated and catches the unsupported
+adapter exception. The APK's boot receiver disables it on a device
+without NFC. This does not prove clean removal, so it was evaluated
+separately; all remaining optional APKs and Bluetooth APEX stay
+installed. SecureElement is only 200,446 payload bytes including
+preopt and exposes a persistent OMAPI API; no reason to risk removal.
+
+The detached experiment commit `98ae9321` removes exactly NfcNci
+from `build/make/target/product/handheld_system.mk` for this target.
+Both local sparse fixture and remote full source checkout passed
+`apply-patches.py --check` and apply (45 patches, 19 projects).
+The original completed core output was preserved: a separate
+copy of its Soong output, mounted at the same build path, ran
+`m -j32 installclean` then `m -j32 systemimage vendorimage` against
+the clean committed experiment source, preserving dexpreopt
+and eliminating stale installation files. The second build took
+03:09 after installclean/bootstrap. It exported the same two
+physical profiles with zero whiteouts and verified matching SHA-256
+manifests. All resolved project revisions are identical to Stage 2.
+
+Relative to the core candidate, only NfcNci APK/oat and its exclusive
+NFC JNI/HAL libraries/configuration were removed; no path was added,
+and only NOTICE.xml.gz resized by 114 bytes. The WebView APK hash
+is byte-identical to the core candidate. SecureElement, TeleService
+and Telecom remain installed. Both tar profiles shrink by
+15,800,320 bytes (15.068 MiB) additional savings. The independent
+runtime acceptance remains pending; no optional patch is merged
+until these tests are complete.
