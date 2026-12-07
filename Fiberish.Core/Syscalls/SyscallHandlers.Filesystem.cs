@@ -2702,7 +2702,7 @@ LocResolvedUtimens64:
         }
 
         // Check if target is already a mount point
-        if (targetDentry.IsMounted)
+        if (_mountNamespace.HasMountAt(targetMount, targetDentry))
             return -(int)Errno.EBUSY;
 
         // Handle MS_BIND (Bind Mount)
@@ -2733,7 +2733,12 @@ LocResolvedUtimens64:
             bindMount.Options = BuildMountOptions(bindMount.Flags);
 
             var attachRc = AttachDetachedMount(bindMount, targetLoc);
-            if (attachRc != 0) return attachRc;
+            if (attachRc != 0)
+            {
+                bindMount.Get();
+                bindMount.Put();
+                return attachRc;
+            }
 
             var targetPath = GetAbsolutePath(targetLoc);
 
@@ -2751,7 +2756,12 @@ LocResolvedUtimens64:
             return mountRc != 0 ? mountRc : -(int)Errno.EINVAL;
 
         var attachRegularRc = AttachDetachedMount(newMount, targetLoc);
-        if (attachRegularRc != 0) return attachRegularRc;
+        if (attachRegularRc != 0)
+        {
+            newMount.Get();
+            newMount.Put();
+            return attachRegularRc;
+        }
 
         var targetPath2 = GetAbsolutePath(targetLoc);
 

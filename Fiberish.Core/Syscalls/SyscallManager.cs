@@ -1226,7 +1226,11 @@ public partial class SyscallManager
     public int AttachDetachedMount(Mount mount, PathLocation toLoc)
     {
         if (!toLoc.IsValid || toLoc.Dentry?.Inode == null || toLoc.Mount == null) return -(int)Errno.ENOENT;
-        if (toLoc.Dentry.IsMounted) return -(int)Errno.EBUSY;
+        // The namespace root is not an ordinary overmount target: path
+        // initialization starts there directly rather than crossing a mountpoint.
+        if (ReferenceEquals(toLoc.Mount, RootMount) && ReferenceEquals(toLoc.Dentry, toLoc.Mount.Root))
+            return -(int)Errno.EBUSY;
+        if (mount.IsAttached || _mountNamespace.HasMountAt(toLoc.Mount, toLoc.Dentry)) return -(int)Errno.EBUSY;
 
         var toDentry = toLoc.Dentry;
         var toMount = toLoc.Mount;
@@ -1236,8 +1240,7 @@ public partial class SyscallManager
         if (isTargetDir && !isSourceDir) return -(int)Errno.ENOTDIR;
         if (!isTargetDir && isSourceDir) return -(int)Errno.ENOTDIR;
 
-        RegisterMount(mount, toMount, toDentry);
-        return 0;
+        return _mountNamespace.TryRegisterMount(mount, toMount, toDentry) ? 0 : -(int)Errno.EBUSY;
     }
 
     /// <summary>
