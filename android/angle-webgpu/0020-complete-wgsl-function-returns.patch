@@ -1,0 +1,25 @@
+--- a/src/compiler/translator/wgsl/TranslatorWGSL.cpp
++++ b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+@@ -26,6 +26,7 @@
+ #include "compiler/translator/StaticType.h"
+ #include "compiler/translator/SymbolUniqueId.h"
+ #include "compiler/translator/Types.h"
++#include "compiler/translator/tree_ops/AddDefaultReturnStatements.h"
+ #include "compiler/translator/tree_ops/GatherDefaultUniforms.h"
+ #include "compiler/translator/tree_ops/MonomorphizeUnsupportedFunctions.h"
+ #include "compiler/translator/tree_ops/ReduceInterfaceBlocks.h"
+@@ -2779,6 +2780,14 @@
+                                                    const ShCompileOptions &compileOptions,
+                                                    const TVariable **defaultUniformBlockOut)
+ {
++    // GLSL leaves a non-void function's fallthrough result undefined, but WGSL
++    // requires a return on all paths. Use ANGLE's existing zero-return pass before
++    // lowering expressions so the synthesized return follows normal WGSL lowering.
++    if (!AddDefaultReturnStatements(this, root))
++    {
++        return false;
++    }
++
+     if (!PullExpressionsIntoFunctions(this, root))
+     {
+         return false;
