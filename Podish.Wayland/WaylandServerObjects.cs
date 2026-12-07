@@ -67,6 +67,8 @@ internal sealed class WlRegistryResource : WaylandResource
                 $"Requested version {request.Version} is invalid for global {global.Interface}@{global.Version}.");
 
         WaylandResource resource = global.Bind(Client, request.Id, request.Version);
+        if (resource is PhysicalPresentationResource presentation)
+            return presentation.AdvertiseClockAsync();
         if (resource is WlShmResource shm)
             return shm.AdvertiseFormatsAsync();
         if (resource is LinuxDmabufResource dmabuf)
@@ -194,6 +196,9 @@ internal sealed class WlSurfaceResource : WaylandResource
     private bool _pendingAttachment;
     internal LinuxSurfaceSyncResource? ExplicitSync { get; set; }
     internal LinuxBufferReleaseResource? PendingExplicitRelease { get; set; }
+    internal List<PhysicalPresentationFeedbackResource> PendingPresentationFeedback { get; } = [];
+    internal VirtualGpuFence? PendingHwcRetirement { get; set; }
+    private HwcRetirement? _currentHwcRetirement;
     private WaylandSurfaceMapping? _mapping;
 
     public WlSurfaceResource(WaylandClient client, uint objectId, uint version)
@@ -391,6 +396,8 @@ internal sealed class WlSurfaceResource : WaylandResource
         else if (attachedBuffer?.RequiresAcquireFence == true || (release != null && attachedBuffer == null))
             throw new WaylandProtocolException(ObjectId, 0, "This commit requires a synchronized buffer attachment.");
         PendingExplicitRelease = null;
+        PhysicalPresentationFeedbackResource[] feedback = [.. PendingPresentationFeedback];
+        PendingPresentationFeedback.Clear();
 
         if (XdgSurface != null && _pending.Buffer != null && !XdgSurface.IsConfigured)
             throw new WaylandProtocolException(ObjectId, 0, "xdg_surface must ack_configure before first buffer commit.");
@@ -408,6 +415,11 @@ internal sealed class WlSurfaceResource : WaylandResource
 
         bool wasMapped = _current.Buffer != null;
         bool attached = _pendingAttachment;
+        var oldRetirement = attached ? _currentHwcRetirement : null;
+        if (attached)
+            _currentHwcRetirement = null;
+        var retireFence = PendingHwcRetirement;
+        PendingHwcRetirement = null;
         bool presentedGpuAttachment = false;
         _pendingAttachment = false;
         _current.Buffer = _pending.Buffer;
@@ -450,6 +462,7 @@ internal sealed class WlSurfaceResource : WaylandResource
                         try
                         {
                             var frame = gpuBuffer.ToGpuFrame() with { Mapping = canvasMapping, Consumer = reader };
+                            frame = frame with { PhysicalPresent = TakePhysicalPresentReceipt(frame.LeaseToken) };
                             TrackRelease(frame.LeaseToken);
                             await presenter.PresentGpuSurfaceAsync(SceneSurfaceId, frame);
                             presentedGpuAttachment = true;
@@ -474,7 +487,11 @@ internal sealed class WlSurfaceResource : WaylandResource
                     _current.Buffer.ToFrame(SceneSurfaceId, ExplicitSync != null || release != null) with
                     { Mapping = canvasMapping, DamageBounds = damageBounds };
                 if (frame is { } used)
+                {
+                    if (attached)
+                        frame = used with { PhysicalPresent = TakePhysicalPresentReceipt(used.LeaseToken) };
                     TrackRelease(used.LeaseToken);
+                }
                 await Client.Server.FramePresenter.PresentSurfaceAsync(SceneSurfaceId, frame);
             }
         }
@@ -515,6 +532,31 @@ internal sealed class WlSurfaceResource : WaylandResource
 
         if (release != null)
             await release.CompleteAsync();
+        // A feedback request on an unmapped/unchanged/unsupported attachment
+        // must terminate without inventing a physical refresh.
+        foreach (var item in feedback)
+            await item.CompleteAsync(0);
+        oldRetirement?.Replacement(0);
+        // No renderer lease was assigned to this requested retire fence.
+        // Its target was never sampled. Safe reuse, no actual present time.
+        retireFence?.SignalDiscardedRetirement();
+
+        PhysicalPresentReceipt? TakePhysicalPresentReceipt(ulong leaseToken)
+        {
+            var receipt = Client.Server.CreatePhysicalPresentReceipt(feedback, oldRetirement);
+            if (receipt != null)
+            {
+                feedback = [];
+                oldRetirement = null;
+                if (retireFence != null)
+                {
+                    _currentHwcRetirement = new HwcRetirement(retireFence);
+                    Client.Server.TrackHwcRetirement(leaseToken, _currentHwcRetirement);
+                    retireFence = null;
+                }
+            }
+            return receipt;
+        }
 
         void TrackRelease(ulong leaseToken)
         {
@@ -621,6 +663,18 @@ internal sealed class WlSurfaceResource : WaylandResource
         _current.Buffer = null;
         PendingExplicitRelease?.Destroy();
         PendingExplicitRelease = null;
+        foreach (var feedback in PendingPresentationFeedback)
+        {
+            if (Client.IsDisconnecting)
+                feedback.Destroy();
+            else
+                feedback.CompleteAsync(0).AsTask().GetAwaiter().GetResult();
+        }
+        PendingPresentationFeedback.Clear();
+        PendingHwcRetirement?.SignalDiscardedRetirement();
+        PendingHwcRetirement = null;
+        _currentHwcRetirement?.Replacement(0);
+        _currentHwcRetirement = null;
     }
 }
 

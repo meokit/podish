@@ -196,3 +196,16 @@ index 7954a7a..ca03a5d 100644
      set(VOLK_PULL_IN_VULKAN OFF)
      set(VOLK_INSTALL OFF)
      set(VOLK_HEADERS_ONLY OFF)
+diff --git a/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp b/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp
+index 661db63..00bf748 100644
+--- a/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp
+@@ -678,0 +679,4 @@ VkResult SwapChainVkImpl::AcquireNextImage(DeviceContextVkImpl* pDeviceCtxVk)
++#if PLATFORM_APPLE
++extern "C" void podish_diligent_present_result(VkResult result);
++#endif
++
+@@ -738,0 +743,3 @@ void SwapChainVkImpl::Present(Uint32 SyncInterval)
++#if PLATFORM_APPLE
++        podish_diligent_present_result(Result);
++#endif

@@ -17,6 +17,9 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
     private readonly delegate* unmanaged[Cdecl]<nint, int, int, int> _resize;
     private readonly delegate* unmanaged[Cdecl]<nint, int> _begin;
     private readonly delegate* unmanaged[Cdecl]<nint, ulong> _end;
+    private readonly delegate* unmanaged[Cdecl]<nint, int, ulong> _endWithFeedback;
+    private readonly delegate* unmanaged[Cdecl]<nint, ulong, ulong> _takeFeedback;
+    private readonly Dictionary<ulong, PhysicalPresentBatch> _pendingFeedback = [];
     private readonly delegate* unmanaged[Cdecl]<nint, ulong> _completed;
     private readonly delegate* unmanaged[Cdecl]<nint, int, int, int, int, nint> _createTexture;
     private readonly delegate* unmanaged[Cdecl]<nint, nint, int, int, int, int, byte*, int, int> _updateTexture;
@@ -42,6 +45,12 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         _resize = (delegate* unmanaged[Cdecl]<nint, int, int, int>)Symbol("resize");
         _begin = (delegate* unmanaged[Cdecl]<nint, int>)Symbol("begin");
         _end = (delegate* unmanaged[Cdecl]<nint, ulong>)Symbol("end");
+        if (NativeLibrary.TryGetExport(library, "podish_compositor_end_with_feedback", out var endFeedback) &&
+            NativeLibrary.TryGetExport(library, "podish_compositor_take_feedback", out var takeFeedback))
+        {
+            _endWithFeedback = (delegate* unmanaged[Cdecl]<nint, int, ulong>)endFeedback;
+            _takeFeedback = (delegate* unmanaged[Cdecl]<nint, ulong, ulong>)takeFeedback;
+        }
         _completed = (delegate* unmanaged[Cdecl]<nint, ulong>)Symbol("completed");
         _createTexture = (delegate* unmanaged[Cdecl]<nint, int, int, int, int, nint>)Symbol("texture_create");
         _updateTexture = (delegate* unmanaged[Cdecl]<nint, nint, int, int, int, int, byte*, int, int>)Symbol("texture_update");
@@ -79,7 +88,7 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         }
     }
 
-    internal bool HasPendingUploads => _retiredImports.Count != 0;
+    internal bool HasPendingUploads => _retiredImports.Count != 0 || _pendingFeedback.Count != 0;
 
     internal bool BeginScene()
     {
@@ -90,9 +99,14 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         return true;
     }
 
-    internal void EndScene()
+    internal void EndScene(PhysicalPresentBatch? batch = null)
     {
-        ulong submission = _end(_renderer);
+        bool wantFeedback = batch is { Frames.Count: > 0 } && _endWithFeedback != null;
+        ulong submission = wantFeedback ? _endWithFeedback(_renderer, 1) : _end(_renderer);
+        if (!wantFeedback || submission == 0)
+            batch?.Discard();
+        else
+            _pendingFeedback.Add(submission, batch!);
         if (submission == 0)
         {
             // A failed submission does not prove that recorded reads are
@@ -109,6 +123,18 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
 
     internal void TakeCompletedUploads(List<ulong> consumed)
     {
+        foreach (var (serial, batch) in _pendingFeedback.ToArray())
+        {
+            ulong result = _takeFeedback(_renderer, serial);
+            if (result == 0)
+                continue;
+            _pendingFeedback.Remove(serial);
+            if (result == ulong.MaxValue)
+                batch.Discard();
+            else
+                batch.Displayed(result);
+        }
+
         ulong completed = _completed(_renderer);
         while (_retiredImports.TryPeek(out var upload, out ulong submission) && submission <= completed)
         {
@@ -277,6 +303,9 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         if (_disposed)
             return;
         _disposed = true;
+        foreach (var batch in _pendingFeedback.Values)
+            batch.Discard();
+        _pendingFeedback.Clear();
         _destroy(_renderer);
         // Native destructor flushes and idles the device before freeing imports.
         foreach (var texture in _liveImports)

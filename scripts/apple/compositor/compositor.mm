@@ -17,6 +17,16 @@
 #include "Graphics/GraphicsEngine/interface/Texture.h"
 #include "Graphics/GraphicsEngineVulkan/interface/EngineFactoryVk.h"
 #include "Graphics/GraphicsEngineVulkan/interface/RenderDeviceVk.h"
+#include "Graphics/GraphicsEngineVulkan/interface/SwapChainVk.h"
+#include "Graphics/GraphicsEngineVulkan/interface/TextureVk.h"
+
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <dlfcn.h>
+#include <unordered_map>
 
 #include <algorithm>
 #include <cstdio>
@@ -36,8 +46,46 @@ podish_diligent_get_instance_proc_addr(VkInstance instance, const char* name)
     return podish_vk_get_instance_proc_addr(instance, name);
 }
 
+// Diligent's public Present returns void; this reports the actual VkResult
+// from the queue present (not GPU completion or next image acquisition).
+static thread_local VkResult presentResult = VK_ERROR_UNKNOWN;
+extern "C" void podish_diligent_present_result(VkResult result)
+{
+    presentResult = result;
+}
+
 namespace {
 using namespace Diligent;
+
+constexpr uint64_t discarded = UINT64_MAX;
+struct PresentFeedback {
+    std::atomic<uint64_t> timestamp{0}; // pending; UINT64_MAX is discarded
+    std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    void resolve(uint64_t value)
+    {
+        uint64_t pending = 0;
+        timestamp.compare_exchange_strong(pending, value);
+    }
+};
+
+// Metal may invoke a presented handler even after the compositor has been
+// disposed. Its block owns only PresentFeedback, never the compositor.
+// Keep this library's callback code mapped for the lifetime of the process.
+bool keepPresentedHandlerCodeLoaded()
+{
+    static const bool retained = [] {
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<void*>(&keepPresentedHandlerCodeLoaded), &info) == 0)
+            return false;
+        void* handle = dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE);
+        if (!handle)
+            return false;
+        dlclose(handle);
+        return true;
+    }();
+    return retained;
+}
 
 thread_local char lastError[512];
 
@@ -143,6 +191,41 @@ struct Compositor {
     VkDeviceSize maxStorageBufferRange = 0;
     uint64_t submitted = 0;
     bool inFrame = false;
+    std::unordered_map<uint64_t, std::shared_ptr<PresentFeedback>> feedback;
+
+    std::shared_ptr<PresentFeedback> watchDrawable()
+    {
+        auto result = std::make_shared<PresentFeedback>();
+        RefCntAutoPtr<ISwapChainVk> chain(swapChain, IID_SwapChainVk);
+        auto* target = swapChain->GetCurrentBackBufferRTV();
+        RefCntAutoPtr<ITextureVk> texture(target ? target->GetTexture() : nullptr, IID_TextureVk);
+        using GetDrawable = void* (VKAPI_PTR *)(VkSwapchainKHR, VkImage);
+        auto getDrawable = reinterpret_cast<GetDrawable>(
+            vkGetDeviceProcAddr(vkDevice, "vkPodishGetMetalDrawable"));
+        id<CAMetalDrawable> drawable = chain && texture && getDrawable ?
+            (id<CAMetalDrawable>)getDrawable(chain->GetVkSwapChain(), texture->GetVkImage()) : nil;
+        if (!drawable) {
+            result->resolve(discarded);
+            return result;
+        }
+
+        if (!keepPresentedHandlerCodeLoaded()) {
+            result->resolve(discarded);
+            return result;
+        }
+        const double earliest = CACurrentMediaTime();
+        [drawable addPresentedHandler:^(id<MTLDrawable> completed) {
+            // Metal's presentedTime is a host monotonic timestamp in seconds
+            // (mach absolute clock). Zero means the drawable was not presented.
+            double seconds = completed.presentedTime;
+            if (std::isfinite(seconds) && seconds >= earliest && seconds <= CACurrentMediaTime()
+                && seconds < double(UINT64_MAX) / 1e9)
+                result->resolve(static_cast<uint64_t>(seconds * 1e9));
+            else
+                result->resolve(discarded);
+        }];
+        return result;
+    }
 
     ~Compositor()
     {
@@ -579,6 +662,11 @@ int podish_compositor_begin(void* ctx)
 
 uint64_t podish_compositor_end(void* ctx)
 {
+    return podish_compositor_end_with_feedback(ctx, 0);
+}
+
+uint64_t podish_compositor_end_with_feedback(void* ctx, int wantFeedback)
+{
     return protect<uint64_t>(0, [&] {
         @autoreleasepool {
             auto& compositor = *static_cast<Compositor*>(ctx);
@@ -589,13 +677,39 @@ uint64_t podish_compositor_end(void* ctx)
             compositor.context->EnqueueSignal(compositor.fence, serial);
             compositor.context->Flush();
             compositor.submitted = serial;
-            protect(0, [&] {
+            std::shared_ptr<PresentFeedback> feedback;
+            if (wantFeedback) {
+                feedback = compositor.watchDrawable();
+                compositor.feedback.emplace(serial, feedback);
+            }
+            presentResult = VK_ERROR_UNKNOWN;
+            int accepted = protect(0, [&] {
                 compositor.swapChain->Present(0);
-                return 1;
+                return presentResult == VK_SUCCESS || presentResult == VK_SUBOPTIMAL_KHR ? 1 : 0;
             });
-            return serial;
+            if (!accepted && feedback)
+                // Only report successful presentation if both queue present
+                // and the actual drawable independently confirm it.
+                feedback->timestamp.store(discarded);
+            return serial; // GPU retirement serial, irrespective of display
+
         }
     });
+}
+
+uint64_t podish_compositor_take_feedback(void* ctx, uint64_t serial)
+{
+    auto& feedback = static_cast<Compositor*>(ctx)->feedback;
+    auto entry = feedback.find(serial);
+    if (entry == feedback.end())
+        return discarded;
+    auto& state = *entry->second;
+    if (std::chrono::steady_clock::now() >= state.deadline)
+        state.resolve(discarded); // no positive backend confirmation
+    uint64_t result = state.timestamp.load();
+    if (result != 0)
+        feedback.erase(entry);
+    return result;
 }
 
 uint64_t podish_compositor_completed(void* ctx)
