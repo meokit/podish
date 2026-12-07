@@ -18,6 +18,7 @@
 #define FENCE_CREATE _IOR(0xb7, 1, int32_t)
 #define FENCE_SIGNAL _IOW(0xb7, 2, int32_t)
 #define MAX_FRAMES 8
+#define MAX_FEEDBACKS 256
 
 struct message {
     uint32_t object;
@@ -29,6 +30,13 @@ struct frame {
     uint32_t buffer;
     uint32_t release;
     int signal_fd;
+};
+
+// Presentation feedback may outlive wl_buffer.release; it must not hold
+// a scarce BO/reuse slot while waiting for the display backend.
+struct feedback {
+    uint32_t id;
+    uint64_t sequence;
 };
 
 struct global {
@@ -55,6 +63,12 @@ static struct {
     struct global shm_global;
     struct global dmabuf_global;
     struct global explicit_global;
+    struct global presentation_global;
+    struct global retirement_global;
+    uint32_t presentation;
+    uint32_t retirement;
+    bool monotonic_presentation_clock;
+    uint64_t next_sequence;
     uint32_t surface;
     uint32_t shell;
     uint32_t xdg_surface;
@@ -63,6 +77,7 @@ static struct {
     uint32_t dmabuf;
     uint32_t surface_sync;
     struct frame frames[MAX_FRAMES];
+    struct feedback feedbacks[MAX_FEEDBACKS];
 } connection = {.lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1, .fence_device = -1};
 
 static size_t append_string(uint32_t* words, const char* str) {
@@ -153,6 +168,8 @@ static void reset_connection(void) {
             signal_frame(&connection.frames[i]);
         connection.frames[i] = (struct frame){.signal_fd = -1};
     }
+    memset(connection.feedbacks, 0, sizeof(connection.feedbacks));
+    connection.monotonic_presentation_clock = false;
     if (connection.fd >= 0)
         close(connection.fd);
     if (connection.fence_device >= 0)
@@ -160,6 +177,7 @@ static void reset_connection(void) {
     connection.fd = connection.fence_device = -1;
     connection.configured = false;
     connection.surface_sync = 0;
+    connection.presentation = connection.retirement = 0;
 }
 
 static bool event(const struct message* message) {
@@ -189,6 +207,10 @@ static bool event(const struct message* message) {
             global = &connection.dmabuf_global;
         else if (strcmp(name, "zwp_linux_explicit_synchronization_v1") == 0)
             global = &connection.explicit_global;
+        else if (strcmp(name, "wp_presentation") == 0)
+            global = &connection.presentation_global;
+        else if (strcmp(name, "podish_hwc_retirement_v1") == 0)
+            global = &connection.retirement_global;
         if (global)
             *global = (struct global){words[0], version};
         return true;
@@ -206,6 +228,34 @@ static bool event(const struct message* message) {
     if (id == connection.toplevel && opcode == 1) {
         connection.toplevel_closed = true;
         return false;
+    }
+    if (id == connection.presentation && opcode == 0) {
+        connection.monotonic_presentation_clock = count == 1 && words[0] == CLOCK_MONOTONIC;
+        return connection.monotonic_presentation_clock;
+    }
+    for (size_t i = 0; i < MAX_FEEDBACKS; ++i) {
+        struct feedback* feedback = &connection.feedbacks[i];
+        if (feedback->id && id == feedback->id && (opcode == 1 || opcode == 2)) {
+            // wp_presentation feedback is per attachment, even if its BO
+            // was already released. This event is never used to free a BO.
+            if (opcode == 1 && count == 7) {
+                uint64_t seconds = ((uint64_t)words[0] << 32) | words[1];
+                uint64_t timestamp = seconds * 1000000000ull + words[2];
+                struct timespec now = {0};
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                uint64_t received = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+                __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG,
+                                    "physical-present sequence=%llu displayed=1 timestampNs=%llu receivedNs=%llu",
+                                    (unsigned long long)feedback->sequence, (unsigned long long)timestamp,
+                                    (unsigned long long)received);
+            } else {
+                __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG,
+                                    "physical-present sequence=%llu displayed=0 timestampNs=0",
+                                    (unsigned long long)feedback->sequence);
+            }
+            feedback->id = 0;
+            return true;
+        }
     }
     for (size_t i = 0; i < MAX_FRAMES; ++i) {
         struct frame* frame = &connection.frames[i];
@@ -296,6 +346,9 @@ static bool init(void) {
     connection.shm_global = (struct global){0};
     connection.dmabuf_global = (struct global){0};
     connection.explicit_global = (struct global){0};
+    connection.presentation_global = (struct global){0};
+    connection.retirement_global = (struct global){0};
+    connection.presentation = connection.retirement = 0;
     if (!send_request(1, 1, &connection.registry, 1, -1) || !send_request(1, 0, &connection.callback, 1, -1))
         return false;
     while (connection.callback && pump(2000)) {
@@ -308,6 +361,8 @@ static bool init(void) {
     connection.shm = bind_global(connection.shm_global, "wl_shm", 1);
     connection.dmabuf = bind_global(connection.dmabuf_global, "zwp_linux_dmabuf_v1", 3);
     uint32_t explicit_sync = bind_global(connection.explicit_global, "zwp_linux_explicit_synchronization_v1", 1);
+    connection.presentation = bind_global(connection.presentation_global, "wp_presentation", 1);
+    connection.retirement = bind_global(connection.retirement_global, "podish_hwc_retirement_v1", 1);
     if (!compositor || !connection.shell || !connection.shm)
         return false;
 
@@ -327,9 +382,9 @@ static bool init(void) {
     }
     if (!connection.configured)
         return false;
-    if (connection.dmabuf && explicit_sync) {
+    if ((connection.dmabuf && explicit_sync) || connection.retirement) {
         connection.fence_device = open("/dev/podish-gpu", O_RDWR | O_CLOEXEC);
-        if (connection.fence_device >= 0) {
+        if (connection.fence_device >= 0 && connection.dmabuf && explicit_sync) {
             connection.surface_sync = connection.next_id++;
             uint32_t sync_args[] = {connection.surface_sync, connection.surface};
             if (!send_request(explicit_sync, 1, sync_args, 2, -1))
@@ -384,6 +439,13 @@ static struct frame* unused_frame(void) {
     return NULL;
 }
 
+static struct feedback* unused_feedback(void) {
+    for (size_t i = 0; i < MAX_FEEDBACKS; ++i)
+        if (!connection.feedbacks[i].id)
+            return &connection.feedbacks[i];
+    return NULL;
+}
+
 static bool attach(uint32_t buffer, uint32_t width, uint32_t height) {
     uint32_t attachment[] = {buffer, 0, 0};
     uint32_t damage[] = {0, 0, width, height};
@@ -409,17 +471,26 @@ bool podish_wayland_present_shm(int fd, uint32_t width, uint32_t height, uint32_
     return ok;
 }
 
-int podish_wayland_present_dmabuf(int fd, uint32_t width, uint32_t height, uint32_t stride, uint32_t offset,
-                                  uint32_t format, int acquire_fence) {
+static int present_dmabuf(int fd, uint32_t width, uint32_t height, uint32_t stride, uint32_t offset, uint32_t format,
+                          int acquire_fence, bool hwc_retire) {
     pthread_mutex_lock(&connection.lock);
     int result = -1;
-    struct frame* frame = connection.configured && connection.surface_sync ? unused_frame() : NULL;
-    if (frame) {
+    struct frame* frame = connection.configured && connection.surface_sync &&
+                                  (!hwc_retire || (connection.retirement && connection.presentation &&
+                                                   connection.monotonic_presentation_clock))
+                              ? unused_frame()
+                              : NULL;
+    struct feedback* feedback_slot = hwc_retire ? unused_feedback() : NULL;
+    if (frame && (!hwc_retire || feedback_slot)) {
         int signal_fd = -1;
+        int retire_fd = -1;
         int ready_fd = -1;
+        uint32_t feedback = 0;
         if (ioctl(connection.fence_device, FENCE_CREATE, &signal_fd) != 0)
             goto finish;
-        result = fcntl(signal_fd, F_DUPFD_CLOEXEC, 0);
+        if (hwc_retire && ioctl(connection.fence_device, FENCE_CREATE, &retire_fd) != 0)
+            goto finish;
+        result = fcntl(hwc_retire ? retire_fd : signal_fd, F_DUPFD_CLOEXEC, 0);
         if (result < 0)
             goto finish;
         if (acquire_fence < 0) {
@@ -433,11 +504,20 @@ int podish_wayland_present_dmabuf(int fd, uint32_t width, uint32_t height, uint3
         uint32_t release = connection.next_id++;
         uint32_t plane_args[] = {0, offset, stride, 0, 0}; // plane zero, linear modifier
         uint32_t buffer_args[] = {buffer, width, height, format, 0};
+        if (hwc_retire) {
+            feedback = connection.next_id++;
+            uint32_t feedback_args[] = {connection.surface, feedback};
+            if (!send_request(connection.presentation, 1, feedback_args, 2, -1) ||
+                !send_request(connection.retirement, 1, &connection.surface, 1, retire_fd))
+                goto finish;
+        }
         if (send_request(connection.dmabuf, 1, &params, 1, -1) && send_request(params, 1, plane_args, 5, fd) &&
             send_request(params, 3, buffer_args, 5, -1) && send_request(params, 0, NULL, 0, -1) &&
             send_request(connection.surface_sync, 1, NULL, 0, acquire_fence) &&
             send_request(connection.surface_sync, 2, &release, 1, -1) && attach(buffer, width, height)) {
             *frame = (struct frame){.buffer = buffer, .release = release, .signal_fd = signal_fd};
+            if (feedback_slot)
+                *feedback_slot = (struct feedback){.id = feedback, .sequence = ++connection.next_sequence};
             signal_fd = -1;
         }
     finish:
@@ -449,9 +529,24 @@ int podish_wayland_present_dmabuf(int fd, uint32_t width, uint32_t height, uint3
         }
         if (ready_fd >= 0)
             close(ready_fd);
+        if (retire_fd >= 0)
+            close(retire_fd);
     }
     pthread_mutex_unlock(&connection.lock);
     return result;
+}
+
+// Stock-window probes depend on the explicit buffer reuse contract.
+int podish_wayland_present_dmabuf(int fd, uint32_t width, uint32_t height, uint32_t stride, uint32_t offset,
+                                  uint32_t format, int acquire_fence) {
+    return present_dmabuf(fd, width, height, stride, offset, format, acquire_fence, false);
+}
+
+// HWC1 needs the previous attachment's actual replacement + safe reuse,
+// not the immediate release fence that is returned to the direct probes.
+int podish_wayland_present_hwc_dmabuf(int fd, uint32_t width, uint32_t height, uint32_t stride, uint32_t offset,
+                                      uint32_t format, int acquire_fence) {
+    return present_dmabuf(fd, width, height, stride, offset, format, acquire_fence, true);
 }
 
 #ifdef PODISH_VK_STOCK_PRESENT

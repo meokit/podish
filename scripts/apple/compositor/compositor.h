@@ -23,6 +23,9 @@ void podish_compositor_destroy(void* ctx);
 int podish_compositor_resize(void* ctx, int width, int height);
 int podish_compositor_begin(void* ctx);
 uint64_t podish_compositor_end(void* ctx);
+uint64_t podish_compositor_end_with_feedback(void* ctx, int want_feedback);
+/* 0 pending, UINT64_MAX discarded, otherwise physical monotonic nanoseconds. */
+uint64_t podish_compositor_take_feedback(void* ctx, uint64_t serial);
 uint64_t podish_compositor_completed(void* ctx);
 const char* podish_compositor_last_error(void);
 

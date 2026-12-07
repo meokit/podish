@@ -57,6 +57,7 @@ internal sealed class WaylandDisplayServerState : IDisposable
     {
         bool needsFrame = true;
         bool touching = false;
+        bool wasVisible = false;
         while (!runtimeTask.IsCompleted)
         {
             bool dirty = DrainCommands(out List<ulong> consumed);
@@ -100,7 +101,9 @@ internal sealed class WaylandDisplayServerState : IDisposable
                 break;
             }
 
-            needsFrame |= dirty || outputResized;
+            bool visible = _host.CanPresent;
+            needsFrame |= dirty || outputResized || (visible && !wasVisible);
+            wasVisible = visible;
             if (UsesVulkan)
             {
                 if (needsFrame && _host.TryPresentVulkanFrame(out uint timestamp, out ulong frameSequence))
@@ -135,7 +138,10 @@ internal sealed class WaylandDisplayServerState : IDisposable
         }
 
         while (_commands.TryDequeue(out WaylandDisplayCommand command))
+        {
+            command.DiscardPhysicalPresentation();
             command.ReleaseBuffer();
+        }
 
         if (Presenter is IDisposable disposablePresenter)
             disposablePresenter.Dispose();
@@ -148,7 +154,10 @@ internal sealed class WaylandDisplayServerState : IDisposable
         lock (_commandLock)
         {
             if (_disposed)
+            {
+                command.DiscardPhysicalPresentation();
                 return;
+            }
 
             // A client can destroy its surface before the display thread finishes uploading it.
             _commands.Enqueue(command.RetainBuffer());
@@ -174,6 +183,12 @@ internal sealed class WaylandDisplayServerState : IDisposable
         try
         {
             return _host.DrainCommands(batch, consumed);
+        }
+        catch
+        {
+            foreach (WaylandDisplayCommand command in batch)
+                command.DiscardPhysicalPresentation();
+            throw;
         }
         finally
         {

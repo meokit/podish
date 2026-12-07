@@ -8,6 +8,7 @@ internal enum WaylandDisplayIngressKind
 {
     Input,
     BufferConsumed,
+    PhysicalPresentation,
     WindowClosed,
     VSyncTick
 }
@@ -72,6 +73,12 @@ internal readonly record struct WaylandDisplayCommand(
             return this with { GpuFrame = retained };
         }
         return this;
+    }
+
+    public void DiscardPhysicalPresentation()
+    {
+        Frame.PhysicalPresent?.Resolve(SceneSurfaceId, Frame.LeaseToken);
+        GpuFrame.PhysicalPresent?.Resolve(SceneSurfaceId, GpuFrame.LeaseToken);
     }
 
     public void ReleaseBuffer()
