@@ -1,0 +1,41 @@
+diff --git a/prebuilts.mk b/prebuilts.mk
+index a137cdc..c008d2e 100644
+--- a/prebuilts.mk
++++ b/prebuilts.mk
+@@ -3,12 +3,8 @@ PRODUCT_PACKAGES += \
+     libEGL_mesa \
+     libGLESv1_CM_mesa \
+     libGLESv2_mesa \
+-    vulkan.broadcom \
+-    vulkan.freedreno \
+-    vulkan.radeon \
+     vulkan.virtio \
+     vulkan.lvp \
+-    vulkan.nouveau \
+     gralloc.cros \
+     gralloc.gbm \
+     uinputd \
+@@ -18,3 +14,12 @@ PRODUCT_PACKAGES += \
+
+ # vaapi
+ PRODUCT_PACKAGES += avcenc h264encode hevcencode jpegenc vp8enc vp9enc vainfo
++
++# Podish's arm64-only guest has no physical GPU passthrough.
++ifneq ($(TARGET_PRODUCT),redroid_arm64_only)
++PRODUCT_PACKAGES += \
++    vulkan.broadcom \
++    vulkan.freedreno \
++    vulkan.radeon \
++    vulkan.nouveau
++endif
+diff --git a/prebuilts_arm.mk b/prebuilts_arm.mk
+index 44b4065..b10bc34 100644
+--- a/prebuilts_arm.mk
++++ b/prebuilts_arm.mk
+@@ -1,2 +1,5 @@
++# Podish's arm64-only guest has no physical GPU passthrough.
++ifneq ($(TARGET_PRODUCT),redroid_arm64_only)
+ PRODUCT_PACKAGES += \
+-    vulkan.panfrost \
++    vulkan.panfrost
++endif
