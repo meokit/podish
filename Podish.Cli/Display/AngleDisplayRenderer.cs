@@ -18,6 +18,37 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
     private readonly HostGlLibrary _angle;
     private readonly KmsEglWindow _window;
     private nint _surface;
+    private EglPhysicalPresentFeedback? _physicalFeedback;
+    private PhysicalPresentBatch? _nextPhysicalBatch;
+
+    internal void ArmPhysicalPresentation(PhysicalPresentBatch? batch)
+    {
+        _nextPhysicalBatch?.Discard();
+        _nextPhysicalBatch = batch;
+    }
+
+    internal void DiscardUnsubmittedPhysicalPresentation()
+    {
+        _nextPhysicalBatch?.Discard();
+        _nextPhysicalBatch = null;
+    }
+
+    private void CompletePhysicalSwap((ulong Id, ulong EarliestNs)? frame)
+    {
+        var batch = _nextPhysicalBatch;
+        _nextPhysicalBatch = null;
+        if (batch == null)
+            return;
+        if (_physicalFeedback == null)
+            batch.Discard();
+        else
+            _physicalFeedback.Track(frame, timestamp =>
+            {
+                if (timestamp == 0) batch.Discard();
+                else batch.Displayed(timestamp);
+            });
+    }
+
     private nint _context;
     private uint _program;
     private uint _framebuffer;
@@ -88,6 +119,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
 
         var interval = (delegate* unmanaged[Cdecl]<nint, int, uint>)_angle.Egl("eglSwapInterval");
         interval(_angle.Display, 0); // Frame cadence comes from virtual KMS.
+        _physicalFeedback = EglPhysicalPresentFeedback.TryCreate(_angle, _surface);
 
         _size = new DisplaySize(scanout.Width, scanout.Height);
         _logicalSize = logicalSize;
@@ -154,14 +186,14 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
     private bool Present(ScanoutBuffer scanout)
     {
         if (_window.CanPresent?.Invoke() == false)
-            return true;
+            return false;
 
         var query = (delegate* unmanaged[Cdecl]<nint, nint, int, int*, uint>)_angle.Egl("eglQuerySurface");
         int width, height;
         RequireEgl(query(_angle.Display, _surface, 0x3057, &width) != 0, "query preview width");
         RequireEgl(query(_angle.Display, _surface, 0x3056, &height) != 0, "query preview height");
         if (width <= 0 || height <= 0)
-            return true;
+            return false;
 
         var previewSize = new DisplaySize(width, height);
         if (_previewSize != previewSize)
@@ -178,7 +210,9 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
             ? 0x2600u /* GL_NEAREST */ : 0x2601u /* GL_LINEAR */;
         _glBlitFramebuffer(0, 0, _size.Width, _size.Height, 0, 0, width, height, ColorBufferBit, filter);
         CheckGl("blit the virtual KMS framebuffer");
+        var reserved = _nextPhysicalBatch is { Frames.Count: > 0 } ? _physicalFeedback?.Reserve() : null;
         RequireEgl(_angle.SwapBuffers(_angle.Display, _surface) != 0, "present the virtual KMS flip");
+        CompletePhysicalSwap(reserved);
         return true;
     }
 
@@ -340,6 +374,8 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
 
     public void Dispose()
     {
+        DiscardUnsubmittedPhysicalPresentation();
+        _physicalFeedback?.Discard();
         if (_context != 0)
         {
             uint framebuffer = _framebuffer;

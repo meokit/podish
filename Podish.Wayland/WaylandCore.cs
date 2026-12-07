@@ -504,6 +504,13 @@ public sealed partial class WaylandServer
         Focus = new WaylandFocusManager(this);
         RegisterCoreGlobals();
         RegisterScalingGlobals();
+        if (framePresenter is IWaylandPhysicalFramePresenter)
+        {
+            Globals.Add(PhysicalPresentationResource.Interface, 1,
+                static (client, id, version) => client.Register(new PhysicalPresentationResource(client, id, version)));
+            Globals.Add(HwcRetirementResource.Interface, 1,
+                static (client, id, version) => client.Register(new HwcRetirementResource(client, id, version)));
+        }
         ExplicitSyncEnabled = enableExplicitSync && framePresenter != null;
         GpuBuffersEnabled = enableGpuBuffers && framePresenter is IWaylandGpuFramePresenter;
         LinearPrimeEnabled = enableLinearPrime && ExplicitSyncEnabled && framePresenter is IWaylandGpuFramePresenter;
@@ -585,7 +592,7 @@ public sealed partial class WaylandServer
 
             foreach (WaylandResource resource in client.Objects.All
                          .Where(static resource => resource is WlBufferResource or WlShmPoolResource or LinuxBufferParamsResource
-                             or LinuxSurfaceSyncResource or LinuxBufferReleaseResource).ToArray())
+                             or LinuxSurfaceSyncResource or LinuxBufferReleaseResource or PhysicalPresentationFeedbackResource).ToArray())
                 resource.Destroy();
 
             client.HandleClosed();
@@ -1038,11 +1045,48 @@ public sealed partial class WaylandServer
         }
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(PhysicalPresentResult Result,
+        PhysicalPresentationFeedbackResource[] Feedback)> _physicalFeedback = new();
+
+    /// <summary>Wake the server ingress loop; called from the renderer thread.</summary>
+    public Action? PhysicalPresentationReady { get; set; }
+
+    internal PhysicalPresentReceipt? CreatePhysicalPresentReceipt(PhysicalPresentationFeedbackResource[] feedback,
+        HwcRetirement? replaced)
+    {
+        if (FramePresenter is not IWaylandPhysicalFramePresenter)
+            return null;
+        return new PhysicalPresentReceipt(result =>
+        {
+            _logger?.LogDebugDeferred(
+                "Wayland physical present surface={Surface} lease={Lease} displayed={Displayed} timestampNs={TimestampNs}",
+                $"{result.SurfaceId}{result.LeaseToken}{result.Displayed}{result.TimestampNs}");
+            replaced?.Replacement(result.TimestampNs);
+            if (feedback.Length == 0)
+                return;
+            _physicalFeedback.Enqueue((result, feedback));
+            PhysicalPresentationReady?.Invoke();
+        });
+    }
+
+    public async ValueTask HandlePhysicalPresentationAsync()
+    {
+        while (_physicalFeedback.TryDequeue(out var entry))
+            foreach (var feedback in entry.Feedback)
+                await feedback.CompleteAsync(entry.Result.TimestampNs);
+    }
+
+    private readonly Dictionary<ulong, HwcRetirement> _hwcRetirements = [];
+    internal void TrackHwcRetirement(ulong leaseToken, HwcRetirement retirement) =>
+        _hwcRetirements.Add(leaseToken, retirement);
+
     internal void TrackExplicitBufferRelease(ulong leaseToken, LinuxBufferReleaseResource release) =>
         _explicitBufferReleases.Add(leaseToken, release);
 
     public async ValueTask HandleBufferConsumedAsync(ulong leaseToken)
     {
+        if (_hwcRetirements.Remove(leaseToken, out var retirement))
+            retirement.BufferSafe();
         if (_explicitBufferReleases.Remove(leaseToken, out var release))
             await release.CompleteAsync();
         foreach (WaylandClient client in _clients)

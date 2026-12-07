@@ -43,6 +43,8 @@ internal sealed class PodishWaylandVirtualDaemon : IVirtualDaemon
             enableLinearPrime ? "Vulkan" : "Virtual KMS") { Scale120 = scale120 }, _logger,
             appId => _applicationIcons?.Resolve(appId), enableGpuBuffers,
             enableExplicitSync: enableLinearPrime, enableLinearPrime: enableLinearPrime);
+        _server.PhysicalPresentationReady = () => _displayIngressBridge?.Post(
+            new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.PhysicalPresentation));
     }
 
     public string Name => "podish-wayland";
@@ -261,6 +263,9 @@ internal sealed class PodishWaylandVirtualDaemon : IVirtualDaemon
                 return true;
             case WaylandDisplayIngressKind.BufferConsumed:
                 await _server.HandleBufferConsumedAsync(ingress.LeaseToken);
+                return true;
+            case WaylandDisplayIngressKind.PhysicalPresentation:
+                await _server.HandlePhysicalPresentationAsync();
                 return true;
             case WaylandDisplayIngressKind.WindowClosed:
                 _logger.LogInformation("Wayland display output closed, exiting wayland compositor");
