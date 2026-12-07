@@ -131,6 +131,36 @@ int main(void) {
     const EGLint config[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
     CHECK(eglChooseConfig(d, config, &cfg, 1, &n) && n == 1);
     CHECK(eglGetConfigAttrib(d, cfg, EGL_RENDERABLE_TYPE, &renderable));
+    // The EGL alpha-size filter is a minimum, not exact equality. An
+    // application that requires opaque RGB888 must inspect the returned
+    // config's actual alpha size (as Mindustry's chooser does).
+    const EGLint rgb888_es3[] = {EGL_RED_SIZE,
+                                 8,
+                                 EGL_GREEN_SIZE,
+                                 8,
+                                 EGL_BLUE_SIZE,
+                                 8,
+                                 EGL_ALPHA_SIZE,
+                                 0,
+                                 EGL_DEPTH_SIZE,
+                                 16,
+                                 EGL_RENDERABLE_TYPE,
+                                 EGL_OPENGL_ES3_BIT,
+                                 EGL_SURFACE_TYPE,
+                                 EGL_PBUFFER_BIT,
+                                 EGL_NONE};
+    EGLConfig candidate = NULL;
+    EGLint count = -1;
+    CHECK(eglChooseConfig(d, rgb888_es3, &candidate, 1, &count));
+    if (renderable & EGL_OPENGL_ES3_BIT) {
+        EGLint alpha;
+        CHECK(count == 1 && eglGetConfigAttrib(d, candidate, EGL_ALPHA_SIZE, &alpha));
+        CHECK(alpha == 8);
+        printf("RGB888 alpha>=0 ES3: reported alpha=%d (not exact opaque RGB888)\n", alpha);
+    } else {
+        CHECK(count == 0);
+        printf("RGB888 alpha>=0 ES3: no config (ES3 not advertised)\n");
+    }
     if (getenv("PODISH_EXPECT_PBUFFER_ONLY")) {
 #if defined(__ANDROID__) && defined(__aarch64__)
         const char* extensions = eglQueryString(d, EGL_EXTENSIONS);

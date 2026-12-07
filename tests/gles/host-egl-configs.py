@@ -2,7 +2,9 @@
 """Enumerate the selected real native EGL implementation's framebuffer configs.
 
 This is a host capability diagnostic, not a claim that the guest exposes or
-can present all enumerated formats. No Android app or software fallback runs.
+can present all enumerated formats. Optionally attempt actual ES2/ES3
+context creation and ESSL 300 compilation. No Android app or software
+fallback runs.
 """
 import argparse
 import ctypes as C
@@ -17,7 +19,7 @@ ATTRIBUTES = {
 }
 
 
-def enumerate_configs(angle_dir=None, zink_library=None, zink_driver=None):
+def enumerate_configs(angle_dir=None, zink_library=None, zink_driver=None, *, probe_contexts=False):
     egl = C.CDLL(str(angle_dir / "libEGL.dylib" if angle_dir else zink_library))
     # Keep GLES and Vulkan implementation handles alive for the EGL display.
     native = C.CDLL(str(angle_dir / "libGLESv2.dylib" if angle_dir else zink_driver))
@@ -68,7 +70,7 @@ def enumerate_configs(angle_dir=None, zink_library=None, zink_driver=None):
                 row[label] = value.value
             rows.append(row)
         distinct = sorted({tuple(row.values()) for row in rows})
-        return {"backend": "native-angle-metal" if angle_dir else "native-zink-kosmickrisp",
+        result = {"backend": "native-angle-metal" if angle_dir else "native-zink-kosmickrisp",
                 "scope": "host EGL configuration only; guest support not established",
                 "config_count": count.value,
                 "distinct_configs": [dict(zip(ATTRIBUTES, row)) for row in distinct],
@@ -76,6 +78,85 @@ def enumerate_configs(angle_dir=None, zink_library=None, zink_driver=None):
                     (row["red"], row["green"], row["blue"], row["alpha"]) == (8, 8, 8, 0)
                     and row["depth"] >= 16 and row["surface_type"] & 1
                     and row["renderable_type"] & 4 for row in rows)}
+        if probe_contexts:
+            # Function pointers alone are not evidence of an available GL
+            # profile: EGL and Mesa may return dispatch stubs for unsupported
+            # entry points. Attempt actual context creation on the same
+            # RGBA8/D24/S8 pbuffer class used by HostGlLibrary.
+            matches = [cfg for cfg, row in zip(configs, rows)
+                       if tuple(row[k] for k in ("red", "green", "blue", "alpha",
+                                                "depth", "stencil")) == (8, 8, 8, 8, 24, 8)
+                       and row["surface_type"] & 1 and row["renderable_type"] & 4]
+            if not matches:
+                raise RuntimeError("No representative RGBA8/D24/S8 ES2 pbuffer config")
+            create = bind("eglCreateContext", P, P, P, P, P)
+            pbuffer = bind("eglCreatePbufferSurface", P, P, P, P)
+            current = bind("eglMakeCurrent", U, P, P, P, P)
+            destroy_ctx = bind("eglDestroyContext", U, P, P)
+            destroy_surface = bind("eglDestroySurface", U, P, P)
+            error = bind("eglGetError", I)
+            profiles = []
+            for version in (2, 3):
+                # Select a matching ES3 config if advertised; otherwise try
+                # the ES2 control config to record the actual rejection.
+                candidate = next((cfg for cfg, row in zip(configs, rows)
+                                  if cfg in matches and
+                                  row["renderable_type"] & (64 if version == 3 else 4)),
+                                 matches[0])
+                row = {"requested_version": version}
+                error()
+                context = create(display, candidate, None, (I * 3)(0x3098, version, 0x3038))
+                row["context_created"] = bool(context)
+                row["egl_create_error"] = hex(error())
+                if context:
+                    surface = None
+                    try:
+                        surface = pbuffer(display, candidate, (I * 5)(0x3057, 16, 0x3056, 16, 0x3038))
+                        row["made_current"] = bool(surface and current(display, surface, surface, context))
+                        row["egl_current_error"] = hex(error())
+                        if row["made_current"]:
+                            string = C.CFUNCTYPE(C.c_char_p, U)(proc(b"glGetString"))
+                            for key, enum in (("renderer", 0x1f01), ("version", 0x1f02),
+                                              ("shading_language_version", 0x8b8c)):
+                                value = string(enum)
+                                row[key] = value.decode() if value else None
+                            get_int = C.CFUNCTYPE(None, U, P)(proc(b"glGetIntegerv"))
+                            for key, enum in (("max_texture_image_units", 0x8872),
+                                              ("max_vertex_attribs", 0x8869)):
+                                value = I()
+                                get_int(enum, C.byref(value))
+                                row[key] = value.value
+                            # Actual compiler check, not the presence of a
+                            # glCompileShader function pointer.
+                            make_shader = C.CFUNCTYPE(U, U)(proc(b"glCreateShader"))
+                            shader_source = C.CFUNCTYPE(None, U, I, P, P)(proc(b"glShaderSource"))
+                            compile_shader = C.CFUNCTYPE(None, U)(proc(b"glCompileShader"))
+                            shader_iv = C.CFUNCTYPE(None, U, U, P)(proc(b"glGetShaderiv"))
+                            delete_shader = C.CFUNCTYPE(None, U)(proc(b"glDeleteShader"))
+                            shader = make_shader(0x8b31)  # GL_VERTEX_SHADER
+                            if not shader:
+                                raise RuntimeError("Unable to create host vertex shader")
+                            try:
+                                source = C.c_char_p(b"#version 300 es\nvoid main(){gl_Position=vec4(0.0);}")
+                                shader_source(shader, 1, C.byref(source), None)
+                                compile_shader(shader)
+                                compiled = I()
+                                shader_iv(shader, 0x8b81, C.byref(compiled))
+                                row["essl300_vertex_shader_compiled"] = bool(compiled.value)
+                            finally:
+                                delete_shader(shader)
+                    finally:
+                        current(display, None, None, None)
+                        if surface:
+                            destroy_surface(display, surface)
+                        destroy_ctx(display, context)
+                profiles.append(row)
+            result["context_profiles"] = profiles
+            result["rgb888_no_alpha_es3_pbuffer_depth16"] = any(
+                tuple(row[k] for k in ("red", "green", "blue", "alpha")) == (8, 8, 8, 0)
+                and row["depth"] >= 16 and row["surface_type"] & 1
+                and row["renderable_type"] & 64 for row in rows)
+        return result
     finally:
         close()
 
@@ -86,10 +167,13 @@ def main():
     mode.add_argument("--angle-dir", type=Path)
     mode.add_argument("--zink-library", type=Path)
     p.add_argument("--zink-driver", type=Path)
+    p.add_argument("--probe-contexts", action="store_true",
+                   help="Attempt real ES2/ES3 context creation and query the actual GL/GLSL versions")
     args = p.parse_args()
     if bool(args.zink_library) != bool(args.zink_driver):
         p.error("Zink requires both the EGL library and its Vulkan driver")
-    print(json.dumps(enumerate_configs(args.angle_dir, args.zink_library, args.zink_driver), indent=2))
+    print(json.dumps(enumerate_configs(args.angle_dir, args.zink_library, args.zink_driver,
+                                       probe_contexts=args.probe_contexts), indent=2))
 
 
 if __name__ == "__main__":
