@@ -96,7 +96,10 @@ python3 "$podish/android/append-framework-overlay.py" \
 ```
 
 This runs Soong for the `services` module only with dexpreopt disabled in
-a separate output directory; it rejects a dex-stripped JAR. The new
+a separate output directory; it rejects a dex-stripped JAR. The helper
+requires both the init-side and framework-side LMKD bypass patches to
+be present and records their hashes and project revisions in
+`source-provenance.txt` beside the build log and artifact hashes. The new
 OCI/tarfs layer contains the real source-built services.jar and whiteouts
 for the stock `services.art`, ODEX, VDEX and old profile files. The stock
 image and its layers remain unchanged. Use a **fresh guest** (no old

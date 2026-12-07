@@ -228,3 +228,68 @@ clone without the stale preopt mount, confirm the LMKD retry/OOM wait
 stalls disappear, and independently pass the full lifecycle and healthy
 SystemUI gate on ANGLE and Zink. No source-built fix or full gate pass
 is claimed here.
+
+## Architecture decision and build handoff
+
+The product decision is **LMKD disabled on Podish guests**. Do not start
+`/system/bin/lmkd`, implement PSI/memcg/cgroup pressure interfaces for it,
+create a synthetic LMKD socket, or patch an existing ODEX binary. The
+normal Android process lifecycle, explicit process killing and keyguard
+behavior are not disabled by this decision. This is not a claim of full
+Android low-memory reclamation behavior; the existing emulator memory
+budget remains a separate contract.
+
+The two existing source patches are consistent:
+
+* `system/core/0006-skip-lmkd-on-podish.patch` rejects the LMKD
+  service in `Service::Start` when `ro.boot.podish` is set, before
+  invoking service startup or its reboot-on-failure scope. It omits
+  Podish-side LMKD registration and unregistration while keeping the
+  actual POSIX service process-group kill path. The non-Podish branch
+  retains its original registration and unregistration behavior.
+* `frameworks/base/0003-skip-unavailable-lmkd-on-podish.patch`
+  rejects `writeLmkd` before any connection, wait, exchange or send
+  of a reconnect message; the reconnect handler also short-circuits.
+  The relevant OOM-target, priority, removal and kill-count paths
+  all use `writeLmkd`. In particular, the existing kill-count
+  fallback is null (unavailable), not a fabricated count, and
+  `KILL_PROCESS_GROUP_MSG` still executes independently.
+  Non-Podish keeps the original 3000 ms wait and 1000 ms retry policy.
+
+Fresh static validation used only a new scratch directory:
+`/private/tmp/podish-p02-lmkd-contract.YhWfm9/`. The framework patch
+applied forward and reverse-checked against the previously retrieved
+pinned framework source (`5c8d1d9774e465bb40d45096b2bc5eba77b261d6`);
+the init patch reverse-checked and re-applied against the previous
+patched core-series source snapshot. No external checkout was changed.
+An isolated Java 17 harness verified that its two tested method bodies
+and profile constants exactly matched the freshly patched
+`ProcessList.java`: in the Podish profile, no reconnect, wait, exchange
+or message scheduling occurs, and actual process-group control remains
+reachable; the non-Podish profile retains its normal branches. Both
+profiles passed. These are mocked method-level checks, not a guest
+daemon, an AOSP build, or runtime proof. The scratch source and output
+hashes are in `source-sha256.txt` and results in `jvm-unit-check.log`.
+
+The next build is centralized with the owner in an approved external
+Linux x86-64 Docker AOSP build environment; this worktree does not
+launch it. Use the pinned ReDroid/AOSP source and entire Podish patch
+series described in [android/README.md](../android/README.md). Before
+building, reverse-check both LMKD patches on the patched source; the
+module helper now enforces both checks and writes
+`source-provenance.txt`.
+
+| Required output | Purpose / deployment |
+|---|---|
+| `system/framework/services.jar` from `m WITH_DEXPREOPT=false services` | Required for P02/P01 on the existing disposable fixture; real executable DEX must be present. |
+| `framework-overlay.tar` from the same helper | Contains the JAR and all five stale preopt/profile whiteouts. Native removes the separate legacy services.odex mount; Browser appends to a fresh image. |
+| `build.log`, `source-provenance.txt`, `sha256.txt` | Required artifact/source provenance. Retain with the exact pinned build outputs and build container identity. |
+| Patched init second-stage binary (`/system/bin/init`) and matching source-built system/vendor image | For native/product-image consistency and a full source-image acceptance run. Existing diagnostic fixtures already intentionally disable LMKD; separately verify the actual deployed init if claiming the full source-image policy. |
+
+If using the module-only artifact fails due to stock boot classpath,
+dexpreopt or dependencies, build and test the full matching source image
+rather than transplanting individual preoptimized binaries. After real
+deployment, verify the daemon remains absent, no LMKD reconnect/wait
+storm recurs, SystemUI remains healthy and both independent Native
+60+1+60 lifecycle gates pass. Do not credit these future tests until
+performed.
