@@ -48,6 +48,8 @@ try {
     socket = new WebSocket(targets.find(tab => tab.type === 'page').webSocketDebuggerUrl);
     await new Promise((res, rej) => { socket.addEventListener('open', res, {once:true}); socket.addEventListener('error', rej, {once:true}); });
     let next = 0, guestOutput = '';
+    const lifecycle = process.env.GLES_STATIC_LIFECYCLE_TEST;
+    const lifecycleLog = [];
     const pending = new Map();
     const call = (method, params = {}, sessionId) => new Promise((resolveCall, reject) => {
         const id = ++next;
@@ -71,6 +73,7 @@ try {
         } else if (message.method === 'Runtime.consoleAPICalled') {
             const text = message.params.args.map(arg => arg.value ?? arg.description).join(' ');
             if (text.startsWith('guest output: ')) guestOutput += text.slice('guest output: '.length);
+            if (text.startsWith('LIFECYCLE ')) lifecycleLog.push(text);
             console.log(text);
         } else if (message.method === 'Runtime.exceptionThrown') {
             console.error(message.params.exceptionDetails.exception?.description);
@@ -79,16 +82,33 @@ try {
     await call('Runtime.enable');
     await call('Target.setAutoAttach', {autoAttach:true, waitForDebuggerOnStart:false, flatten:true});
     await call('Page.enable');
-    await call('Page.navigate', {url:`http://127.0.0.1:${port}/?android=${encodeURIComponent(guestImage)}&angleWebGpu=1&rawwasm=1`});
+    await call('Page.navigate', {url:`http://127.0.0.1:${port}/?android=${encodeURIComponent(guestImage)}&angleWebGpu=1&rawwasm=1${process.env.GLES_STATIC_ANGLE === "1" ? "&angleStatic=1" : ""}`});
     let previousTerminal;
     while (!expired) {
         const response = await call('Runtime.evaluate', {expression:'document.querySelector(".xterm-rows")?.innerText ?? ""',returnByValue:true});
         const terminal = response.result.value ?? '';
         if (terminal !== previousTerminal) console.log('terminal:', terminal);
         previousTerminal = terminal;
+        if (['stop', 'pump-error'].includes(lifecycle) && terminal.includes('[process exited: 1]')) {
+            const needed = ['LIFECYCLE actual fence submitted', lifecycle === 'stop' ? 'LIFECYCLE stop control queued' : 'LIFECYCLE host pump rejected',
+                'LIFECYCLE actual retirement delivered 1', 'LIFECYCLE host drained'];
+            let previous = -1;
+            for (const marker of needed) {
+                const index = lifecycleLog.indexOf(marker);
+                if (index <= previous) throw new Error('Missing/out-of-order lifecycle marker: ' + marker);
+                previous = index;
+            }
+            if ((guestOutput + terminal).includes('PASS: actual Browser GLES independent sessions'))
+                throw new Error('Guest continued after forced stop');
+            console.log('PASS: real static fence ' + lifecycle + '/drain');
+            break;
+        }
         if (terminal.includes('FAIL:') || /process exited: [^0]/.test(terminal)) throw new Error(terminal);
         if (guestOutput.includes('FAIL:')) throw new Error(guestOutput);
         if ((guestOutput + terminal).includes(expected) && terminal.includes('[process exited: 0]')) {
+            if (lifecycle === 'error' && (!lifecycleLog.includes('LIFECYCLE actual read settled; reject result') ||
+                !lifecycleLog.includes('LIFECYCLE failed transport closing true')))
+                throw new Error('Missing actual read rejection or failed-host close');
             await sleep(250);
             const canvas = await call('Runtime.evaluate', {
                 expression: `(() => {const r = document.querySelector('canvas[aria-label="Android desktop"]').getBoundingClientRect(); return {x:r.x,y:r.y,width:r.width,height:r.height,scale:1};})()`,

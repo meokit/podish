@@ -27,6 +27,14 @@
         <DebugSymbols>true</DebugSymbols>
     </PropertyGroup>
 
+    <!-- Exactly one dispatcher is compiled; production remains synchronous. -->
+    <ItemGroup Condition="'$(PodishAngleStaticExports)' != 'true'">
+        <Compile Remove="StaticAngle/**/*.cs"/>
+    </ItemGroup>
+    <ItemGroup Condition="'$(PodishAngleStaticExports)' == 'true'">
+        <Compile Remove="BrowserAngleGles.cs"/>
+    </ItemGroup>
+
     <ItemGroup>
         <PackageReference Include="Microsoft.Extensions.Logging" Version="8.0.0"/>
         <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="8.0.0"/>
@@ -79,7 +87,17 @@
             Condition="'$(Configuration)' == 'Release' Or '$(Configuration)' == 'RelWithDebInfo'">
         <Message Importance="high" Text="Building frontend with Vite..."/>
         <Exec WorkingDirectory="frontend" Command="npm install"/>
-        <Exec WorkingDirectory="frontend" Command="npm run build"/>
+        <Exec WorkingDirectory="frontend" Command="npm run build" Condition="'$(PodishAngleStaticExports)' != 'true'"/>
+        <Exec WorkingDirectory="frontend" Command="npm run build -- --mode podish-static-angle" Condition="'$(PodishAngleStaticExports)' == 'true'"/>
+    </Target>
+
+    <!-- Do not publish a previously generated frontend with the opposite
+         managed/native mode (e.g. a cross-mode publish without rebuilding). -->
+    <Target Name="ValidateAngleFrontendBuildMode" BeforeTargets="ComputeFilesToPublish">
+        <Error Condition="'$(PodishAngleStaticExports)' != 'true' and Exists('frontend/.cache/static-angle-vite-assets.json')"
+               Text="Rebuild the normal frontend before publishing without the static ANGLE experiment."/>
+        <Error Condition="'$(PodishAngleStaticExports)' == 'true' and !Exists('frontend/.cache/static-angle-vite-assets.json')"
+               Text="Build the static ANGLE frontend before publishing the linked experiment."/>
     </Target>
 
     <Target Name="CleanPublishWwwrootBeforePublish"
