@@ -91,6 +91,17 @@ internal sealed unsafe partial class AngleDevice
         return (int)bytes;
     }
 
+    private GuestMemory.ResidentInput? TryBorrowTightTextureInput(Context context, GuestMemory guest,
+        ulong address, int length)
+    {
+        // The byte count alone cannot distinguish all pixel-store layouts.
+        if ((context.Version >= 3 || context.Managed != null) &&
+            (GetInteger(GL_UNPACK_ROW_LENGTH) != 0 || GetInteger(GL_UNPACK_SKIP_ROWS) != 0 ||
+             GetInteger(GL_UNPACK_SKIP_PIXELS) != 0))
+            return null;
+        return guest.TryBorrowResidentInput(address, length, contiguous: true);
+    }
+
     private int StateCount(uint name) => name switch
     {
         GL_ALIASED_POINT_SIZE_RANGE or GL_ALIASED_LINE_WIDTH_RANGE or GL_DEPTH_RANGE or GL_MAX_VIEWPORT_DIMS => 2,

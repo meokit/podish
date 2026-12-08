@@ -780,6 +780,12 @@ internal struct HostPageRef
     internal bool HasStableBacking => TryGetLiveSlot(out var owner, out var slot) &&
                                       owner.GetSlotRef(slot).Page.BackingHandle.IsPooled;
 
+    internal bool SharesPooledSegment(in HostPageRef other)
+        => TryGetLiveSlot(out var owner, out var slot) &&
+           other.TryGetLiveSlot(out var otherOwner, out var otherSlot) &&
+           owner.GetSlotRef(slot).Page.BackingHandle.SharesPooledSegment(
+               otherOwner.GetSlotRef(otherSlot).Page.BackingHandle);
+
 #if FIBER_AARCH64_SMP
     // The caller retains its mapped binding. A distinct live fault can only
     // add a fresh non-executable backing and leaves this entry unchanged.

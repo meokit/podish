@@ -20,6 +20,10 @@ public struct BackingPageHandle
     public readonly bool IsValid => Pointer != IntPtr.Zero;
     internal readonly bool IsPooled => _releaseOwner is BackingPagePool;
 
+    internal readonly bool SharesPooledSegment(in BackingPageHandle other)
+        => IsPooled && ReferenceEquals(_releaseOwner, other._releaseOwner) &&
+           BackingPagePool.SamePooledSegment(_releaseToken, other._releaseToken);
+
     public static BackingPageHandle CreateOwned(IntPtr pointer, Inode releaseOwner, long releaseToken)
     {
         ArgumentNullException.ThrowIfNull(releaseOwner);
