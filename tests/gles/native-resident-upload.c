@@ -89,7 +89,9 @@ int main(void) {
     EGLContext ctx = eglCreateContext(d, cfg, EGL_NO_CONTEXT, ctx_attrs);
     CHECK(surface != EGL_NO_SURFACE && ctx != EGL_NO_CONTEXT && eglMakeCurrent(d, surface, surface, ctx));
     printf("renderer: %s\n", glGetString(GL_RENDERER));
-    CHECK(upload(512) == 0 && upload(2048) == 0);
+    // Warm the managed dispatch/driver before recording larger uploads;
+    // the first 128-square sample remains visible as a cold control.
+    CHECK(upload(128) == 0 && upload(512) == 0 && upload(2048) == 0);
     CHECK(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
     CHECK(eglDestroyContext(d, ctx) && eglDestroySurface(d, surface) && eglTerminate(d));
     puts("PASS: actual Native resident RGBA8 texture uploads");
