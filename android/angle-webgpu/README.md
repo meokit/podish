@@ -94,7 +94,7 @@ filter remains a warning; no explicit-LOD substitute is introduced.
 
 ## Godot GLES3 WGSL and uniform-buffer regression
 
-Patches 0021–0035 extend the browser ANGLE WebGPU build:
+Patches 0021–0040 extend the browser ANGLE WebGPU build:
 
 - 0021 emits named and anonymous user uniform-block instances from the
   reduced GLSL AST. WGSL group 3 bindings are assigned at program link
@@ -201,6 +201,50 @@ Patches 0021–0035 extend the browser ANGLE WebGPU build:
 - 0035 advertises the supported GLES2 full NPOT texture extension and
   is covered by the dedicated NPOT texture pixel gate. It does not
   overlap the 0034 texture-storage implementation.
+- 0036 derives the bind-group layout for 32-bit float textures from
+  their actual physical WebGPU formats and enabled device feature,
+  rather than just the GLSL sampler declaration. With no enabled
+  float32-filterable feature, R32/RG32/RGBA32 float textures use
+  UnfilterableFloat and an actual non-filtering sampler. The linked
+  program caches pipeline/layout variants by the flattened binding
+  signature and invalidates the current pipeline when that signature
+  changes. Ordinary filterable textures and comparison samplers retain
+  their existing behavior. No unsupported filter is silently changed;
+  GLES incomplete-texture handling continues to apply.
+- 0037 uses the corresponding non-filtering layout for ordinary
+  depth sampling. Combined depth/stencil texture sampling already
+  creates a depth-only view (0023); this patch leaves framebuffer
+  attachment aspects unchanged and comparison sampling retains Depth
+  plus a comparison sampler.
+- 0038 emits an empty WGSL default branch only when a GLSL switch
+  lacks one. An unmatched selector therefore executes no case body;
+  explicit defaults and grouped case labels are preserved. Nonempty
+  GLSL case fallthrough remains outside this targeted default repair.
+  The ES3 pixel suite includes texture rebinds, actual sampler-object
+  overrides, incomplete float texture control, linear RGBA8 sampling,
+  ordinary and comparison depth samples, and fragment/vertex switch
+  selectors (including nested switches).
+- 0039 chooses depth and stencil read-only render-pass access from the
+  actual GLES depth/stencil write state. The command buffer closes a
+  pass before a draw changes either aspect's write access; an aspect
+  that will be read-only has no load/store operations, and deferred
+  clears on it are issued separately before the draw. This allows
+  sampling the read-only depth aspect of the still-attached texture,
+  without claiming that simultaneous sampling and writing is valid.
+  The probe checks ordinary sampled depth, a subsequent writable
+  depth/stencil draw, and reentry to a read-only pass with updated
+  depth and preserved stencil data.
+- 0040 separates the logical GLSL std140 member extent from trailing
+  padding required by WGSL uniform structs. GLES block reflection and
+  client buffer/range validation use the actual member extent. Uniform-
+  capable WebGPU allocations have physical 16-byte alignment padding
+  beyond their unchanged requested GLES size; the bind group and its
+  minimum size use the padded extent only if it fits real backing
+  storage. Padding is not an accessible shader member. A 9-mat4 plus
+  vec2 block (584 logical bytes, 592 physical bytes) is tested at a
+  base binding and an aligned nonzero range offset, with correct
+  reflection and exact pixels; a range missing the last member is
+  still rejected.
 
 The focused standalone compiler/pixel checks exercise anonymous and named
 std140 uniform blocks (including cross-stage use, buffer mutation and
