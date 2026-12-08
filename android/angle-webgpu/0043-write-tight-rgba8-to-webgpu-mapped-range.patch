@@ -8,7 +8,7 @@ diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.h b/src/libANGLE/renderer/w
 -                                     const gl::Offset &destOffset = gl::kOffsetZero);
 +                                     const gl::Offset &destOffset = gl::kOffsetZero,
 +                                     bool allowDirectMappedWrite = false);
- 
+
      void stageClear(gl::LevelIndex targetLevel,
                      ClearValues clearValues,
 diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
@@ -45,7 +45,7 @@ diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer
  {
      if (pixels == nullptr || glExtents.empty())
      {
-@@ -417,31 +418,68 @@
+@@ -417,30 +418,67 @@
      WGPUBufferUsage usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
      ANGLE_TRY(
          bufferHelper.initBuffer(mProcTable, device, allocationSize, usage, MapAtCreation::Yes));
@@ -134,4 +134,3 @@ diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer
 +        }
      }
      ANGLE_TRY(bufferHelper.unmap());
- 
