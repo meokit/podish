@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
     const int h = property(argc, argv, "androidboot.redroid_height");
     const int fps = property(argc, argv, "androidboot.redroid_fps");
     const int dpi = property(argc, argv, "androidboot.redroid_dpi");
-    if (!((w == 540 && h == 320) || (w == 320 && h == 540)) || (fps != 15 && fps != 30) || dpi != 120) {
+    if (!((w == 960 && h == 540) || (w == 540 && h == 960)) || (fps != 15 && fps != 30) || dpi != 120) {
         fprintf(stderr, "Unexpected device profile %dx%d @%d dpi=%d\n", w, h, fps, dpi);
         return 1;
     }

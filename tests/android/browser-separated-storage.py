@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from serve_browserwasm import CoopCoepHandler
 
-PAGE = """<!doctype html><meta charset="utf-8"><pre></pre><canvas width="540" height="320"></canvas>
+PAGE = """<!doctype html><meta charset="utf-8"><pre></pre><canvas width="960" height="540"></canvas>
 <script type="module">
 import {createPodishWorkerClient} from '/src/worker-client.js';
 const client = createPodishWorkerClient();
