@@ -43,6 +43,10 @@ public partial class SyscallManager
             return true;
         }
 
+        if (inode is ICooperativeHostIoctl hostIoctl)
+            return DispatchCooperativeHostIoctl(task, file, hostIoctl, fd, request, arg, inode,
+                out result, out pending);
+
         if (inode is BinderDeviceInode || inode is IAsyncIoctl)
         {
             var operation = inode is BinderDeviceInode binder ? binder.IoctlAsync(file, task, request, arg) :
@@ -59,6 +63,67 @@ public partial class SyscallManager
             result = inode.Ioctl(file, task, request, arg);
         LogIoctlResult(fd, request, inode, result);
         return true;
+    }
+
+    private static bool DispatchCooperativeHostIoctl(FiberTask task, LinuxFile file,
+        ICooperativeHostIoctl hostIoctl, uint fd, uint request, ulong arg, Inode inode,
+        out int result, out ValueTask<int> pending)
+    {
+        pending = default;
+        var scheduler = task.CommonKernel;
+        if (!scheduler.IsCooperativeBrowserRun)
+        {
+            result = -(int)Errno.EOPNOTSUPP;
+            return true;
+        }
+
+        // A late host result must be consumable even after close, signal or
+        // task retirement. Ordinary task continuations may be dropped there.
+        scheduler.BeginCooperativeHostOperation();
+        file.Get();
+        var previousContext = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(scheduler.AsyncSyscallCompletionContext);
+        bool transferred = false;
+        try
+        {
+            var operation = hostIoctl.IoctlAsync(file, task, request, arg);
+            if (!operation.IsCompletedSuccessfully)
+            {
+                transferred = true;
+                pending = AwaitCooperativeHostIoctl(operation, scheduler, file, fd, request, inode);
+                result = 0;
+                return false;
+            }
+
+            result = operation.Result;
+            LogIoctlResult(fd, request, inode, result);
+            return true;
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+            if (!transferred)
+                EndCooperativeHostIoctl(scheduler, file);
+        }
+    }
+
+    private static async ValueTask<int> AwaitCooperativeHostIoctl(ValueTask<int> operation,
+        KernelScheduler scheduler, LinuxFile file, uint fd, uint request, Inode inode)
+    {
+        try
+        {
+            return await AwaitIoctl(operation, fd, request, inode);
+        }
+        finally
+        {
+            EndCooperativeHostIoctl(scheduler, file);
+        }
+    }
+
+    private static void EndCooperativeHostIoctl(KernelScheduler scheduler, LinuxFile file)
+    {
+        try { file.Close(); }
+        finally { scheduler.EndCooperativeHostOperation(); }
     }
 
     private static async ValueTask<int> AwaitIoctl(ValueTask<int> operation, uint fd, uint request, Inode inode)

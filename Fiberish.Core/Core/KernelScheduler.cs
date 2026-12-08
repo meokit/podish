@@ -61,6 +61,10 @@ public partial class KernelScheduler : IDisposable
     private int _engineInitReaperEnabled;
     private int _initPid;
     private bool _isInsideRunLoop = true;
+    private int _runActive;
+    private int _synchronousRunDepth;
+    private bool _cooperativeBrowserRun;
+    private int _cooperativeHostOperations;
     private int _nextTaskId;
     private int _ownerThreadId;
     private long _runStartTick;
@@ -116,6 +120,8 @@ public partial class KernelScheduler : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
+        if (_cooperativeBrowserRun || _cooperativeHostOperations != 0)
+            throw new InvalidOperationException("Stop and await cooperative host operations before disposing the scheduler.");
         _disposed = true;
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
         ReleaseGuestRoundStop();
@@ -1029,6 +1035,86 @@ public partial class KernelScheduler : IDisposable
 
     internal void Run(long maxTicks, bool pollBrowserHost)
     {
+        // The established synchronous pump permits nested owner-thread
+        // runs. Only a suspended cooperative pump forbids reentry.
+        if (_cooperativeBrowserRun || Volatile.Read(ref _runActive) != 0)
+            throw new InvalidOperationException("KernelScheduler is already running.");
+        Interlocked.Increment(ref _synchronousRunDepth);
+        try
+        {
+            RunLoopAsync(maxTicks, pollBrowserHost, null, null).GetAwaiter().GetResult();
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _synchronousRunDepth);
+        }
+    }
+
+    /// <summary>
+    /// Experimental single-owner browser run mode. Yield must give the
+    /// Worker a host event-loop turn. Wait must asynchronously consume only
+    /// the requested IRQ bits and return zero on timeout (-1: no deadline).
+    /// </summary>
+    public ValueTask RunBrowserCooperativeAsync(Func<Task> yieldToHost,
+        Func<int, int, Task<int>> waitForInterrupt, long maxTicks = -1)
+    {
+        ArgumentNullException.ThrowIfNull(yieldToHost);
+        ArgumentNullException.ThrowIfNull(waitForInterrupt);
+        if (!OperatingSystem.IsBrowser())
+            throw new PlatformNotSupportedException("The cooperative pump is browser-only.");
+#if FIBER_AARCH64_SMP
+        if (AArch64VirtualCpuCount > 1)
+            throw new InvalidOperationException("Cooperative browser execution requires one guest CPU.");
+#endif
+#if FIBER_I386_SMP
+        if (I386VirtualCpuCount > 1)
+            throw new InvalidOperationException("Cooperative browser execution requires one guest CPU.");
+#endif
+        if (!BrowserSchedulerHostBridge.IsConfigured)
+            throw new InvalidOperationException("Browser scheduler host bridge is not configured.");
+        return RunCoreAsync(maxTicks, pollBrowserHost: true, yieldToHost, waitForInterrupt);
+    }
+
+    internal bool IsCooperativeBrowserRun => _cooperativeBrowserRun;
+    internal void BeginCooperativeHostOperation()
+    {
+        AssertSchedulerThread();
+        if (!_cooperativeBrowserRun)
+            throw new InvalidOperationException("No active cooperative browser run.");
+        ++_cooperativeHostOperations;
+    }
+
+    internal void EndCooperativeHostOperation()
+    {
+        AssertSchedulerThread();
+        if (_cooperativeHostOperations <= 0)
+            throw new InvalidOperationException("Unbalanced host operation.");
+        --_cooperativeHostOperations;
+    }
+
+    private async ValueTask RunCoreAsync(long maxTicks, bool pollBrowserHost,
+        Func<Task>? yieldToHost, Func<int, int, Task<int>>? waitForInterrupt)
+    {
+        if (Volatile.Read(ref _synchronousRunDepth) != 0 ||
+            Interlocked.CompareExchange(ref _runActive, 1, 0) != 0)
+            throw new InvalidOperationException("KernelScheduler is already running.");
+        try
+        {
+            if (_disposed || _cooperativeHostOperations != 0)
+                throw new InvalidOperationException("The scheduler cannot restart with undisposed host operations.");
+            _cooperativeBrowserRun = yieldToHost != null;
+            await RunLoopAsync(maxTicks, pollBrowserHost, yieldToHost, waitForInterrupt);
+        }
+        finally
+        {
+            _cooperativeBrowserRun = false;
+            Volatile.Write(ref _runActive, 0);
+        }
+    }
+
+    private async ValueTask RunLoopAsync(long maxTicks, bool pollBrowserHost,
+        Func<Task>? yieldToHost, Func<int, int, Task<int>>? waitForInterrupt)
+    {
         BindOwnerThreadIfNeeded();
         var previousSyncContext = SynchronizationContext.Current;
         SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
@@ -1040,6 +1126,10 @@ public partial class KernelScheduler : IDisposable
 
         var startTick = _timerSystem.CurrentTick;
         _runStartTick = startTick;
+        // Only the opt-in pump yields. Keep the original synchronous
+        // scheduler path (including native virtual CPUs) unchanged.
+        var lastHostYield = _sw.ElapsedMilliseconds;
+        const int BrowserHostYieldIntervalMs = 8;
         var winTimerActive = false;
         if (OperatingSystem.IsWindows())
         {
@@ -1058,25 +1148,68 @@ public partial class KernelScheduler : IDisposable
 #endif
         try
         {
-            while (Running)
+            while (Running || (_cooperativeBrowserRun && _cooperativeHostOperations != 0))
             {
+                if (yieldToHost != null && _sw.ElapsedMilliseconds - lastHostYield >= BrowserHostYieldIntervalMs)
+                {
+                    // At this boundary no guest/native CPU stack is suspended.
+                    _isInsideRunLoop = false;
+                    SynchronizationContext.SetSynchronizationContext(previousSyncContext);
+                    try
+                    {
+                        await yieldToHost();
+                        BindOwnerThreadIfNeeded();
+                    }
+                    finally
+                    {
+                        SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
+                    }
+                    lastHostYield = _sw.ElapsedMilliseconds;
+                }
                 _isInsideRunLoop = true;
 #if PODISH_BOOT_PROFILE
                 bootProfile.ReportIfDue(this);
 #endif
 
                 // Advance timer to current physical time (in ms)
-                var nowMs = startTick + _sw.ElapsedMilliseconds;
-                _timerSystem.Advance(nowMs);
-                // Browser SAB ingress must also make progress while guest tasks remain runnable.
-                if (pollBrowserHost)
-                    BrowserSchedulerHostBridge.PollPendingInterrupts();
+                if (!_cooperativeBrowserRun || Running)
+                {
+                    var nowMs = startTick + _sw.ElapsedMilliseconds;
+                    _timerSystem.Advance(nowMs);
+                    // Browser SAB ingress must also make progress while guest tasks remain runnable.
+                    if (pollBrowserHost && (!_cooperativeBrowserRun || Running))
+                        BrowserSchedulerHostBridge.PollPendingInterrupts();
+                }
 
                 if (maxTicks > 0 && CurrentTick >= maxTicks)
                 {
                     Logger.LogWarning("KernelScheduler reached max ticks limit. Stopping.");
                     exitReason = "max-ticks";
-                    break;
+                    if (!_cooperativeBrowserRun || _cooperativeHostOperations == 0) break;
+                    // An opted-in host operation owns resources until actual
+                    // completion. Do not dispatch new guest work after stop.
+                    Running = false;
+                    maxTicks = -1;
+                }
+
+                if (!Running && _cooperativeBrowserRun)
+                {
+                    // Drain scheduler-owned completion callbacks, but never
+                    // dispatch another guest instruction after a stop.
+                    DrainEventsWithBudget(int.MaxValue);
+                    if (_cooperativeHostOperations == 0) break;
+                    _isInsideRunLoop = false;
+                    SynchronizationContext.SetSynchronizationContext(previousSyncContext);
+                    try
+                    {
+                        await waitForInterrupt!(BrowserSchedulerHostBridge.CooperativeWaitMask(), -1);
+                        BindOwnerThreadIfNeeded();
+                    }
+                    finally
+                    {
+                        SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
+                    }
+                    continue;
                 }
 
                 // 0. Process Continuations (High Priority)
@@ -1097,7 +1230,7 @@ public partial class KernelScheduler : IDisposable
                     ValidateSchedulerState();
 
                     var (anyAlive, anyWaiting) = GetTaskLiveness();
-                    if (!anyAlive)
+                    if (!anyAlive && _cooperativeHostOperations == 0)
                     {
                         Logger.LogInformation("No active tasks. Exiting loop.");
                         Running = false;
@@ -1108,7 +1241,7 @@ public partial class KernelScheduler : IDisposable
                     // Calculate wait time
                     var nextTick = _timerSystem.GetNextIdleExpiration();
                     var elapsedMs = _sw.Elapsed.TotalMilliseconds;
-                    var infiniteWait = !nextTick.HasValue && anyWaiting;
+                    var infiniteWait = !nextTick.HasValue && (anyWaiting || _cooperativeHostOperations != 0);
                     var waitTimeMs = 0.5;
                     if (nextTick.HasValue)
                     {
@@ -1131,7 +1264,28 @@ public partial class KernelScheduler : IDisposable
 #if PODISH_BOOT_PROFILE
                     var waitStart = Stopwatch.GetTimestamp();
 #endif
-                    WaitForEvent(waitTimeMs, infiniteWait);
+                    if (waitForInterrupt == null)
+                        WaitForEvent(waitTimeMs, infiniteWait);
+                    else
+                    {
+                        // Restore the host context while waiting. Awaiting on
+                        // the scheduler's own context would self-deadlock.
+                        int flags = 0;
+                        SynchronizationContext.SetSynchronizationContext(previousSyncContext);
+                        try
+                        {
+                            if (Running && !HasPendingWakeWork())
+                                flags = await waitForInterrupt(BrowserSchedulerHostBridge.CooperativeWaitMask(),
+                                    infiniteWait ? -1 : (int)Math.Clamp(Math.Ceiling(waitTimeMs), 1, int.MaxValue));
+                            BindOwnerThreadIfNeeded();
+                        }
+                        finally
+                        {
+                            SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
+                        }
+                        BrowserSchedulerHostBridge.DispatchCooperativeInterrupts(flags);
+                        lastHostYield = _sw.ElapsedMilliseconds;
+                    }
 #if PODISH_BOOT_PROFILE
                     bootProfile.RecordIdle(waitStart);
 #endif
