@@ -18,7 +18,8 @@ emscripten_version=5.0.6
 bash "$android_dir/build-angle-webgpu.sh" --prepare-only "$build_root"
 
 # 0029 supersedes parts of 0010, 0017 and 0027; 0030 touches adjacent
-# translator context; 0031 extends 0013. For an incremental rebuild,
+# translator context; 0031 extends 0013 and 0034 extends texture storage/view
+# handling in 0013/0028/0031. For an incremental rebuild,
 # briefly restore the previous patch level so every prerequisite can still be
 # checked/applied in order. Never treat a failed old reverse-check as evidence
 # that those overwritten hunks need to be applied over the final source.
@@ -27,8 +28,9 @@ flat_varying_patch="$android_dir/angle-webgpu/0030-preserve-wgsl-flat-varyings-a
 legacy_luminance_patch="$android_dir/angle-webgpu/0031-preserve-legacy-luminance-sampling.patch"
 triangle_fan_patch="$android_dir/angle-webgpu/0032-emulate-webgpu-triangle-fans.patch"
 framebuffer_winding_patch="$android_dir/angle-webgpu/0033-correct-webgpu-framebuffer-winding.patch"
+texture_mip_contents_patch="$android_dir/angle-webgpu/0034-preserve-webgpu-texture-mip-contents.patch"
 npot_texture_patch="$android_dir/angle-webgpu/0035-enable-webgpu-oes-texture-npot.patch"
-for patch in "$npot_texture_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
+for patch in "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
     if git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply --reverse "$patch"
     fi
@@ -66,6 +68,7 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$legacy_luminance_patch" \
              "$triangle_fan_patch" \
              "$framebuffer_winding_patch" \
+             "$texture_mip_contents_patch" \
              "$npot_texture_patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"

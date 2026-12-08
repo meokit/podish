@@ -1,4 +1,5 @@
 import {desktopTouchHandlers} from './desktop-touch.js'
+import {policy as androidPolicy} from './android-device-config.js'
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react'
 import {Terminal} from '@xterm/xterm'
 import {FitAddon} from '@xterm/addon-fit'
@@ -604,7 +605,7 @@ export default function App() {
             )}
             <main className="flex min-h-0 flex-1 flex-col px-0 pb-0 pt-0 sm:px-4 sm:pb-4 sm:pt-3">
                 {androidImage && (
-                    <canvas ref={desktopRef} width={540} height={320} aria-label="Android desktop"
+                    <canvas ref={desktopRef} width={androidPolicy.orientations.landscape.width} height={androidPolicy.orientations.landscape.height} aria-label="Android desktop"
                             {...desktopTouchHandlers(desktopPointer, writeSessionTouch)}
                             className="mx-auto mb-3 max-h-[65dvh] max-w-full touch-none bg-black"/>
                 )}

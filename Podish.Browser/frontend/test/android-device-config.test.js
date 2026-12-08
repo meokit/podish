@@ -5,6 +5,8 @@ import {defaultDevice, defaultPersistentDataQuotaBytes, effectiveDataQuotaBytes,
 const mutation = patch => ({...defaultDevice(), ...patch})
 test('default, alternative budgets and orientations', () => {
     assert.equal(validateDevice(defaultDevice()), '')
+    assert.deepEqual(policy.orientations.landscape, {width: 960, height: 540})
+    assert.deepEqual(policy.orientations.portrait, {width: 540, height: 960})
     for (const memoryMiB of policy.memoryMiB)
         for (const orientation of Object.keys(policy.orientations))
             for (const fps of policy.fps)

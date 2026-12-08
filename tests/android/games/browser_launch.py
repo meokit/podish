@@ -18,6 +18,7 @@ REPO = HERE.parents[2]
 sys.path.insert(0, str(REPO/"scripts"))
 from serve_browserwasm import CoopCoepHandler
 from system_modal import immersive_ok_target
+from browser_geometry import BROWSER_WIDTH, BROWSER_HEIGHT, BROWSER_SIZE
 
 def browser(args, game, out, cfg, guest, probe_prepare=None, probe_hook=None, app_seconds=420,
             probe_receive=None):
@@ -151,7 +152,7 @@ def browser(args, game, out, cfg, guest, probe_prepare=None, probe_hook=None, ap
                             modal_attempted=True
                             raw="<hierarchy>"+"\n".join(modal_xml)+"</hierarchy>"
                             (out/"system-modal.xml").write_text(raw)
-                            point=immersive_ok_target(raw,540,320)
+                            point=immersive_ok_target(raw,*BROWSER_SIZE)
                             if point:
                                 # Screenshot strictly before/after single real canvas tap.
                                 pre=out/"system-modal-before.png"
@@ -160,7 +161,7 @@ def browser(args, game, out, cfg, guest, probe_prepare=None, probe_hook=None, ap
                                 box=canvas.bounding_box()
                                 if box:
                                     x,y=point
-                                    canvas.click(position={"x":x*box["width"]/540,"y":y*box["height"]/320},timeout=10000)
+                                    canvas.click(position={"x":x*box["width"]/BROWSER_WIDTH,"y":y*box["height"]/BROWSER_HEIGHT},timeout=10000)
                                     cfg["system_modal_input"]={"source":"real Browser canvas single pointer",
                                                                "resource_id":"android:id/ok","guest_x":x,"guest_y":y,
                                                                "host_elapsed_seconds":round(time.monotonic()-started,3)}

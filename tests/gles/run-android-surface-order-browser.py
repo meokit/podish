@@ -11,6 +11,7 @@ import time
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent/"android/games"))
 from browser_launch import browser
+from browser_geometry import BROWSER_WIDTH, BROWSER_HEIGHT, BROWSER_SIZE, browser_guest_geometry
 from run import digest, write_json
 from android_probe_apk import build_probe
 from webgpu_inspector_capture import prepare_capture,save_capture,capture_summary
@@ -297,15 +298,29 @@ def instrument(root,cfg):
 """+marker)
         source=source.replace("traceProbeState(op,current,draw,args);",
                               "traceProbeState(op,current,draw,args);\n            traceClearGeometry(op,current,draw,args,payload);")
+    # The diagnostic uses fixed-size centered views, with full-screen root.
+    # Preserve the synthetic fixture's points relative to their geometry.
+    source=source.replace("b.width !== 540 || b.height !== 320",
+                          f"b.width !== {BROWSER_WIDTH} || b.height !== {BROWSER_HEIGHT}")
+    source=source.replace("b.width!==540 || b.height!==320",
+                          f"b.width!=={BROWSER_WIDTH} || b.height!=={BROWSER_HEIGHT}")
+    source=source.replace("[[16,160],[16,159],[167,192],[167,127],[368,192],[368,127]]",
+                          json.dumps(LAYER_POINTS,separators=(",",":")))
+    source=source.replace("[[16,160],[16,159],[167,192],[167,127],[368,192],[368,127],[27,224],[27,95],[513,224],[513,95]]",
+                          json.dumps(CANVAS_CLEAR_POINTS,separators=(",",":")))
     path.write_text(source)
     cfg["test_layer_trace_sha256"]=digest(path)
 
 
 # Parse only the exact synthetic marker; no interpretation of unrelated
 # system textures, and no orientation claim based on one candidate pixel.
-LAYER_POINTS=[[16,160],[16,159],[167,192],[167,127],[368,192],[368,127]]
+DX=(BROWSER_WIDTH-540)//2
+DY=(BROWSER_HEIGHT-320)//2
+LAYER_POINTS=[[16,160+DY],[16,159+DY],[167+DX,192+DY],[167+DX,127+DY],
+              [368+DX,192+DY],[368+DX,127+DY]]
 LAYER_TAG=[19,43,79,255]
-CANVAS_CLEAR_POINTS=LAYER_POINTS+[[27,224],[27,95],[513,224],[513,95]]
+CANVAS_CLEAR_POINTS=LAYER_POINTS+[[27,224+BROWSER_HEIGHT-320],[27,95],
+                                  [513,224+BROWSER_HEIGHT-320],[513,95]]
 
 
 def parse_layer_samples(console):
@@ -372,8 +387,8 @@ def main():
                 if not m: continue
                 clicked=True;x,y=map(int,m.groups())
                 box=canvas.bounding_box()
-                if box and 0<=x<540 and 0<=y<320:
-                    canvas.click(position={"x":x*box["width"]/540,"y":y*box["height"]/320},timeout=10000)
+                if box and 0<=x<BROWSER_WIDTH and 0<=y<BROWSER_HEIGHT:
+                    canvas.click(position={"x":x*box["width"]/BROWSER_WIDTH,"y":y*box["height"]/BROWSER_HEIGHT},timeout=10000)
                     cfg["touch"]={"guest":[x,y],"source":"real canvas pointer"}
                 break
     cfg={"backend":"browser-angle","apk_sha256":digest(a.apk),"diagnostic_only":True}
@@ -392,7 +407,7 @@ def main():
                                             presents=2 if a.inspector_rearm else 4,
                                             rearm=a.inspector_rearm)
         instrument(root,cfg)
-    log,_=browser(a,{"id":"surface-order"},a.out,cfg,guest,probe_prepare=prepare,probe_hook=hook,
+    log,_=browser(a,{"id":"surface-order"},a.out,cfg,browser_guest_geometry(guest),probe_prepare=prepare,probe_hook=hook,
                   probe_receive=save_capture if a.inspector_bundle else None)
     markers=log.splitlines();app_logs=lifecycle.stage_app_logs(markers)
     app=lifecycle.combine_app_logs(app_logs,"")

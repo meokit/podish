@@ -92,7 +92,132 @@ try {
     };
     // Every color result below is read from the real GPU framebuffer.
     // The final sync-present case also presents the ANGLE target to canvas.
+    const createMipTexture = async(initialMax) => {
+        const tex=await gen(117);await call(70,[0xde1,tex]);
+        // Mutable RGBA8 texture with full, explicitly distinct mip chain.
+        // This models the conventional fully populated 4x4 default texture.
+        await call(172,[0xde1,0x2801,0x2700]); // NEAREST_MIPMAP_NEAREST
+        await call(172,[0xde1,0x2800,0x2600]);
+        await call(172,[0xde1,0x813d,initialMax]); // GL_TEXTURE_MAX_LEVEL
+        for (const [level,n,rgba] of [[0,4,[255,255,255,255]],[1,2,[255,0,0,255]],[2,1,[0,255,0,255]]]) {
+            const data=Uint8Array.from(Array.from({length:n*n},()=>rgba).flat());
+            await call(169,[0xde1,level,0x8058,n,n,0,0x1908,0x1401,0],data);
+        }
+        return tex;
+    };
+    const mipLodProgram = async () => {
+        const p=await program('uniform sampler2D tex;uniform float lod;void main(){color=textureLod(tex,vec2(0.5),lod);}');
+        await call(177,[await call(140,[p],text('tex')),0]);
+        return await call(140,[p],text('lod'));
+    };
+    const verifyMip = async (loc,lod,expected,label) => {
+        await call(175,[loc,words(floats(lod))[0]]); // glUniform1f
+        await call(104,[4,0,3]);
+        const actual=await pixel(); log(label+' expected '+expected+' actual '+actual);
+        check(actual===expected,label);
+    };
     const cases = [
+        ['mutable-mip-max-clamp', async () => {
+            await target();await createMipTexture(2);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'255,255,255,255','initial mip0');
+            await verifyMip(loc,2,'0,255,0,255','initial mip2');
+            // Legal MAX_LEVEL larger than natural last mip must NOT
+            // deallocate/reset the existing texture's fully defined storage.
+            await call(172,[0xde1,0x813d,1000]);
+            await verifyMip(loc,0,'255,255,255,255','raised max mip0');
+            await verifyMip(loc,2,'0,255,0,255','raised max mip2');
+            await call(172,[0xde1,0x813d,1]);
+            await verifyMip(loc,0,'255,255,255,255','narrow max preserves mip0');
+            await call(172,[0xde1,0x813d,1000]);
+            await verifyMip(loc,2,'0,255,0,255','raise max again preserves mip2');
+        }],
+        ['mutable-mip-max-growth',async () => {
+            await target();await createMipTexture(0);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'255,255,255,255','initial restricted mip0');
+            await call(172,[0xde1,0x813d,2]);
+            await verifyMip(loc,0,'255,255,255,255','expand max mip0');
+            await verifyMip(loc,2,'0,255,0,255','expand max mip2');
+        }],
+        ['mutable-logical-view',async () => {
+            await target();await createMipTexture(2);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,2,'0,255,0,255','full chain mip2');
+            await call(172,[0xde1,0x813d,1]);
+            await verifyMip(loc,2,'255,0,0,255','logical max clamps to mip1');
+            await call(172,[0xde1,0x813d,2]);
+            await call(172,[0xde1,0x813c,1]); // base level
+            await verifyMip(loc,0,'255,0,0,255','logical base1 as LOD0');
+            await verifyMip(loc,1,'0,255,0,255','logical base1 as LOD1');
+            await call(172,[0xde1,0x813c,0]);
+            await verifyMip(loc,0,'255,255,255,255','restored base0');
+            await verifyMip(loc,2,'0,255,0,255','restored mip2');
+        }],
+        ['mutable-disjoint-base-resize',async () => {
+            await target();await createMipTexture(0);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'255,255,255,255','allocated base0 only');
+            await call(172,[0xde1,0x813d,2]);
+            await call(172,[0xde1,0x813c,2]);
+            await verifyMip(loc,0,'0,255,0,255','allocate disjoint base2');
+            await call(172,[0xde1,0x813c,0]);
+            await verifyMip(loc,0,'255,255,255,255','restore prior stored base0');
+            await verifyMip(loc,1,'255,0,0,255','restore staged mip1');
+            await verifyMip(loc,2,'0,255,0,255','restore prior stored mip2');
+        }],
+        ['mutable-subimage-before-grow',async () => {
+            await target();await createMipTexture(0);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'255,255,255,255','old mip0');
+            // Partial updates must be applied *after* old image copies.
+            await call(174,[0xde1,0,2,2,1,1,0x1908,0x1401,0],Uint8Array.of(0,0,255,255));
+            await call(172,[0xde1,0x813d,2]);
+            await verifyMip(loc,0,'0,0,255,255','new uploaded center survives expansion');
+            await verifyMip(loc,1,'255,0,0,255','other initialized mip survives expansion');
+        }],
+        ['mutable-compatible-redefine',async () => {
+            await target();await createMipTexture(2);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,1,'255,0,0,255','old mip1');
+            await call(169,[0xde1,1,0x8058,2,2,0,0x1908,0x1401,0],
+                Uint8Array.from(Array(4).fill([255,255,0,255]).flat()));
+            await verifyMip(loc,0,'255,255,255,255','compatible redefine preserves base');
+            await verifyMip(loc,1,'255,255,0,255','compatible redefine new mip1');
+            await verifyMip(loc,2,'0,255,0,255','compatible redefine preserves mip2');
+        }],
+        ['mutable-incompatible-redefine',async () => {
+            await target();await createMipTexture(2);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'255,255,255,255','full original allocation');
+            // A different sized format in a previously allocated mip replaces
+            // only that level, not the contents of its unchanged neighbors.
+            await call(172,[0xde1,0x813c,1]);
+            await call(172,[0xde1,0x813d,1]);
+            await call(154,[0x0cf5,1]); // GL_UNPACK_ALIGNMENT
+
+            await call(169,[0xde1,1,0x8229,2,2,0,0x1903,0x1401,0],Uint8Array.from(Array(4).fill(64)));
+            await verifyMip(loc,0,'64,0,0,255','new incompatible R8 mip1');
+            await call(172,[0xde1,0x813c,0]);
+            await call(172,[0xde1,0x813d,0]);
+            await verifyMip(loc,0,'255,255,255,255','old RGBA base unaffected');
+            await call(172,[0xde1,0x813d,2]);
+            await call(172,[0xde1,0x813c,2]);
+            await verifyMip(loc,0,'0,255,0,255','old RGBA mip2 unaffected');
+        }],
+        ['generate-mipmap-preserve-base',async () => {
+            await target();
+            const tex=await gen(117);await call(70,[0xde1,tex]);
+            await call(172,[0xde1,0x2801,0x2600]);
+            await call(172,[0xde1,0x2800,0x2600]);
+            await call(169,[0xde1,0,0x8058,4,4,0,0x1908,0x1401,0],Uint8Array.from(Array(16).fill([113,59,201,255]).flat()));
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'113,59,201,255','initial single mip');
+            await call(114,[0xde1]);
+            await call(172,[0xde1,0x2801,0x2700]);
+            await verifyMip(loc,0,'113,59,201,255','generate preserved base');
+            await verifyMip(loc,2,'113,59,201,255','generated mip2 derives from base');
+        }],
         ['attached-shaders',async () => {
             const vs=await compile(0x8b31,'#version 300 es\nvoid main(){gl_Position=vec4(0.0);}');
             const fs=await compile(0x8b30,'#version 300 es\nprecision mediump float;out vec4 color;void main(){color=vec4(1.0);}');
