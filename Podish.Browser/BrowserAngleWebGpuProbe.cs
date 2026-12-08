@@ -14,7 +14,7 @@ internal static partial class BrowserAngleWebGpuProbe
     private const uint DrawTriangle = 0xc0185048;
     private const uint DisplayBuffer = 0xc0185049;
     private const uint AbiVersion = 1;
-    private const int Create = 1, RenderTest = 2, Present = 3, Destroy = 4, PresentAsync = 5;
+    private const int Create = 1, RenderTest = 2, Present = 3, Destroy = 4, PresentAsync = BrowserGlesContract.DisplayPresentAsync;
 
     internal static void Register(KernelRuntime runtime, bool hardwareDisplay = false) =>
         runtime.Syscalls.RegisterVirtualCharacterDevice("podish-angle-webgpu", sb => new DeviceInode(sb, hardwareDisplay));

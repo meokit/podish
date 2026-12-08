@@ -1,14 +1,16 @@
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.VFS;
+using static Podish.Core.Graphics.GlesOp;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class AngleDevice
 {
-    private const uint FramebufferTarget = 0x8D40, RenderbufferTarget = 0x8D41, ColorAttachment = 0x8CE0;
-    private const uint DrawFramebuffer = 0x8CA9, DrawFramebufferBinding = 0x8CA6;
-    private const uint TextureObject = 0x1702;
+    private const uint FramebufferTarget = GL_FRAMEBUFFER, RenderbufferTarget = GL_RENDERBUFFER, ColorAttachment = GL_COLOR_ATTACHMENT0;
+    private const uint DrawFramebuffer = GL_DRAW_FRAMEBUFFER, DrawFramebufferBinding = GL_FRAMEBUFFER_BINDING;
+    private const uint TextureObject = GL_TEXTURE;
     private Session? _managedOwner;
 
     private readonly record struct ImageAttachment(uint Type, uint Name, KmsEglOutput.TextureBo Buffer,
@@ -60,12 +62,12 @@ internal sealed unsafe partial class AngleDevice
 
     private int ImportImage(Session session, FiberTask task, GlesArgs args)
     {
-        if (session != _managedOwner) return -0x3009;
-        if (session.Images.Count >= MaxObjects) return -0x3003;
+        if (session != _managedOwner) return -EGL_BAD_MATCH;
+        if (session.Images.Count >= MaxObjects) return -EGL_BAD_ALLOC;
         var file = task.Process.Syscalls.GetFD((int)args[0], task);
         if (DrmCardInode.GetGpuPrimeBuffer(file, args[1], args[2], args[3], args[4])
                 is not KmsEglOutput.TextureBo buffer || buffer.Owner != _kms)
-            return -0x300C;
+            return -EGL_BAD_PARAMETER;
         var id = session.NextId++;
         buffer.Retain();
         session.Images.Add(id, buffer);
@@ -74,7 +76,7 @@ internal sealed unsafe partial class AngleDevice
 
     private static int DestroyImage(Session session, uint image)
     {
-        if (!session.Images.Remove(image, out var buffer)) return -0x300C;
+        if (!session.Images.Remove(image, out var buffer)) return -EGL_BAD_PARAMETER;
         buffer.Release();
         return 0;
     }
@@ -88,7 +90,7 @@ internal sealed unsafe partial class AngleDevice
         if (context.Managed is not { } state || !session.Images.TryGetValue(image, out var buffer))
             return Flag(context, InvalidValue);
 
-        var name = (uint)GetInteger(0x8CA7);
+        var name = (uint)GetInteger(GL_RENDERBUFFER_BINDING);
         if (name == 0 || state.Framebuffers.Values.Any(item => item.Type == RenderbufferTarget && item.Name == name))
             return Flag(context, InvalidOperation);
         buffer.Retain();
@@ -124,7 +126,7 @@ internal sealed unsafe partial class AngleDevice
                 return true;
             case GlFinish:
             case GlFlush:
-                if (state.Framebuffers.TryGetValue((uint)GetInteger(0x8CA6), out var target))
+                if (state.Framebuffers.TryGetValue((uint)GetInteger(GL_FRAMEBUFFER_BINDING), out var target))
                     target.Buffer.Submit();
                 return false;
             case GlFramebufferRenderbuffer:
@@ -190,7 +192,7 @@ internal sealed unsafe partial class AngleDevice
                 }
                 return true;
             case GlDeleteRenderbuffers:
-                var currentFramebuffer = (uint)GetInteger(0x8CA6);
+                var currentFramebuffer = (uint)GetInteger(GL_FRAMEBUFFER_BINDING);
                 foreach (uint name in MemoryMarshal.Cast<byte, uint>(guest.Input(a.Pointer(1), Count(a[0], 4))))
                 {
                     if (state.Framebuffers.TryGetValue(currentFramebuffer, out var entry) &&
@@ -209,28 +211,28 @@ internal sealed unsafe partial class AngleDevice
                 uint result;
                 switch (a[2])
                 {
-                    case 0x8CD0: result = attachment.Type; break;
-                    case 0x8CD1: result = attachment.Name; break;
-                    case 0x8CD2 or 0x8CD3 when attachment.Type == TextureObject: result = 0; break;
+                    case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE: result = attachment.Type; break;
+                    case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME: result = attachment.Name; break;
+                    case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL or GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE when attachment.Type == TextureObject: result = 0; break;
                     default: return false;
                 }
                 guest.Write(a.Pointer(3), MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in result)));
                 return true;
             case GlGetRenderbufferParameteriv:
                 if (a[0] != RenderbufferTarget ||
-                    !state.Renderbuffers.TryGetValue((uint)GetInteger(0x8CA7), out var renderbuffer))
+                    !state.Renderbuffers.TryGetValue((uint)GetInteger(GL_RENDERBUFFER_BINDING), out var renderbuffer))
                     return false;
                 var parameter = a[1] switch
                 {
-                    0x8D42 => renderbuffer.Width, 0x8D43 => renderbuffer.Height, 0x8D44 => 0x8058u,
-                    0x8D50 or 0x8D51 or 0x8D52 or 0x8D53 => 8u,
+                    GL_RENDERBUFFER_WIDTH => renderbuffer.Width, GL_RENDERBUFFER_HEIGHT => renderbuffer.Height, GL_RENDERBUFFER_INTERNAL_FORMAT => (uint)GL_RGBA8,
+                    GL_RENDERBUFFER_RED_SIZE or GL_RENDERBUFFER_GREEN_SIZE or GL_RENDERBUFFER_BLUE_SIZE or GL_RENDERBUFFER_ALPHA_SIZE => 8u,
                     _ => 0u,
                 };
                 guest.Write(a.Pointer(2), MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in parameter)));
                 return true;
             case GlRenderbufferStorage:
                 if (a[0] != RenderbufferTarget) return false;
-                var renderbufferName = (uint)GetInteger(0x8CA7);
+                var renderbufferName = (uint)GetInteger(GL_RENDERBUFFER_BINDING);
                 if (state.Framebuffers.Values.Any(item => item.Type == RenderbufferTarget && item.Name == renderbufferName))
                 {
                     value = Flag(context, InvalidOperation);
@@ -272,8 +274,8 @@ internal sealed unsafe partial class AngleDevice
         value = DispatchGl(context, op, args, guest);
         var query = (delegate* unmanaged[Cdecl]<uint, uint, uint, int*, void>)Gl("glGetFramebufferAttachmentParameteriv");
         int type = 0, name = 0, level = 0;
-        query(args[0], ColorAttachment, 0x8CD0, &type);
-        if (type == TextureObject) query(args[0], ColorAttachment, 0x8CD1, &name);
+        query(args[0], ColorAttachment, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+        if (type == TextureObject) query(args[0], ColorAttachment, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
         var state = context.Managed!;
         if (state.Framebuffers.TryGetValue(framebuffer, out var before) && (uint)name == before.Buffer.Texture)
             return true;
@@ -282,7 +284,7 @@ internal sealed unsafe partial class AngleDevice
         state.TextureAttachments.Remove(framebuffer);
         if (op != GlFramebufferTextureLayer && type == TextureObject && name != 0 && !_kms!.OwnsTexture((uint)name))
         {
-            query(args[0], ColorAttachment, 0x8CD2, &level);
+            query(args[0], ColorAttachment, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &level);
             if (level == 0) state.TextureAttachments[framebuffer] = (uint)name;
         }
         return true;
@@ -290,5 +292,5 @@ internal sealed unsafe partial class AngleDevice
 
     private void AttachTexture(uint texture, uint target = DrawFramebuffer) =>
         ((delegate* unmanaged[Cdecl]<uint, uint, uint, uint, int, void>)Gl("glFramebufferTexture2D"))
-        (target, ColorAttachment, 0x0DE1, texture, 0);
+        (target, ColorAttachment, GL_TEXTURE_2D, texture, 0);
 }

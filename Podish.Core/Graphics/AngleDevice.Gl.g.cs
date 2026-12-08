@@ -10,17 +10,17 @@ internal sealed unsafe partial class AngleDevice
         var proc = _angle.Gl[(int)op - GlFirst];
         switch (op)
         {
-            case 64: // glActiveTexture
+            case GlesOp.GlActiveTexture: // glActiveTexture
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 65: // glAttachShader
+            case GlesOp.GlAttachShader: // glAttachShader
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 66: // glBindAttribLocation
+            case GlesOp.GlBindAttribLocation: // glBindAttribLocation
             {
                 var b2 = guest.String(a.Pointer(2));
                 fixed (byte* p2 = b2)
@@ -29,49 +29,49 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 67: return BindBuffer(context, proc, a, guest);
-            case 68: // glBindFramebuffer
+            case GlesOp.GlBindBuffer: return BindBuffer(context, proc, a, guest);
+            case GlesOp.GlBindFramebuffer: // glBindFramebuffer
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 69: // glBindRenderbuffer
+            case GlesOp.GlBindRenderbuffer: // glBindRenderbuffer
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 70: // glBindTexture
+            case GlesOp.GlBindTexture: // glBindTexture
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 71: // glBlendColor
+            case GlesOp.GlBlendColor: // glBlendColor
             {
                 ((delegate* unmanaged[Cdecl]<float, float, float, float, void>)proc)(BitConverter.UInt32BitsToSingle(a[0]), BitConverter.UInt32BitsToSingle(a[1]), BitConverter.UInt32BitsToSingle(a[2]), BitConverter.UInt32BitsToSingle(a[3]));
                 return 0;
             }
-            case 72: // glBlendEquation
+            case GlesOp.GlBlendEquation: // glBlendEquation
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 73: // glBlendEquationSeparate
+            case GlesOp.GlBlendEquationSeparate: // glBlendEquationSeparate
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 74: // glBlendFunc
+            case GlesOp.GlBlendFunc: // glBlendFunc
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 75: // glBlendFuncSeparate
+            case GlesOp.GlBlendFuncSeparate: // glBlendFuncSeparate
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, uint, uint, void>)proc)(a[0], a[1], a[2], a[3]);
                 return 0;
             }
-            case 76: return BufferData(context, proc, a, guest);
-            case 77: // glBufferSubData
+            case GlesOp.GlBufferData: return BufferData(context, proc, a, guest);
+            case GlesOp.GlBufferSubData: // glBufferSubData
             {
                 var b3 = guest.Input(a.Pointer(3), a.TransferLength(2));
                 fixed (byte* p3 = b3)
@@ -80,41 +80,41 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 78: // glCheckFramebufferStatus
+            case GlesOp.GlCheckFramebufferStatus: // glCheckFramebufferStatus
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, uint>)proc)(a[0]);
             }
-            case 79: // glClear
+            case GlesOp.GlClear: // glClear
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 80: // glClearColor
+            case GlesOp.GlClearColor: // glClearColor
             {
                 ((delegate* unmanaged[Cdecl]<float, float, float, float, void>)proc)(BitConverter.UInt32BitsToSingle(a[0]), BitConverter.UInt32BitsToSingle(a[1]), BitConverter.UInt32BitsToSingle(a[2]), BitConverter.UInt32BitsToSingle(a[3]));
                 return 0;
             }
-            case 81: // glClearDepthf
+            case GlesOp.GlClearDepthf: // glClearDepthf
             {
                 ((delegate* unmanaged[Cdecl]<float, void>)proc)(BitConverter.UInt32BitsToSingle(a[0]));
                 return 0;
             }
-            case 82: // glClearStencil
+            case GlesOp.GlClearStencil: // glClearStencil
             {
                 ((delegate* unmanaged[Cdecl]<int, void>)proc)((int)a[0]);
                 return 0;
             }
-            case 83: // glColorMask
+            case GlesOp.GlColorMask: // glColorMask
             {
                 ((delegate* unmanaged[Cdecl]<byte, byte, byte, byte, void>)proc)((byte)a[0], (byte)a[1], (byte)a[2], (byte)a[3]);
                 return 0;
             }
-            case 84: // glCompileShader
+            case GlesOp.GlCompileShader: // glCompileShader
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 85: // glCompressedTexImage2D
+            case GlesOp.GlCompressedTexImage2D: // glCompressedTexImage2D
             {
                 var buffered = context.Version >= 3 && GetInteger(PixelUnpackBufferBinding) != 0;
                 var size7 = buffered || a.Pointer(7) == 0 ? 0 : (int)a[6];
@@ -125,7 +125,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 86: // glCompressedTexSubImage2D
+            case GlesOp.GlCompressedTexSubImage2D: // glCompressedTexSubImage2D
             {
                 var buffered = context.Version >= 3 && GetInteger(PixelUnpackBufferBinding) != 0;
                 var size8 = buffered ? 0 : (int)a[7];
@@ -136,31 +136,31 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 87: // glCopyTexImage2D
+            case GlesOp.GlCopyTexImage2D: // glCopyTexImage2D
             {
                 ((delegate* unmanaged[Cdecl]<uint, int, uint, int, int, int, int, int, void>)proc)(a[0], (int)a[1], a[2], (int)a[3], (int)a[4], (int)a[5], (int)a[6], (int)a[7]);
                 return 0;
             }
-            case 88: // glCopyTexSubImage2D
+            case GlesOp.GlCopyTexSubImage2D: // glCopyTexSubImage2D
             {
                 ((delegate* unmanaged[Cdecl]<uint, int, int, int, int, int, int, int, void>)proc)(a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4], (int)a[5], (int)a[6], (int)a[7]);
                 return 0;
             }
-            case 89: // glCreateProgram
+            case GlesOp.GlCreateProgram: // glCreateProgram
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint>)proc)();
             }
-            case 90: // glCreateShader
+            case GlesOp.GlCreateShader: // glCreateShader
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, uint>)proc)(a[0]);
             }
-            case 91: // glCullFace
+            case GlesOp.GlCullFace: // glCullFace
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 92: return DeleteBuffers(context, proc, a, guest);
-            case 93: // glDeleteFramebuffers
+            case GlesOp.GlDeleteBuffers: return DeleteBuffers(context, proc, a, guest);
+            case GlesOp.GlDeleteFramebuffers: // glDeleteFramebuffers
             {
                 var b1 = guest.Input(a.Pointer(1), Count(a[0], 4));
                 fixed (byte* p1 = b1)
@@ -169,12 +169,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 94: // glDeleteProgram
+            case GlesOp.GlDeleteProgram: // glDeleteProgram
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 95: // glDeleteRenderbuffers
+            case GlesOp.GlDeleteRenderbuffers: // glDeleteRenderbuffers
             {
                 var b1 = guest.Input(a.Pointer(1), Count(a[0], 4));
                 fixed (byte* p1 = b1)
@@ -183,12 +183,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 96: // glDeleteShader
+            case GlesOp.GlDeleteShader: // glDeleteShader
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 97: // glDeleteTextures
+            case GlesOp.GlDeleteTextures: // glDeleteTextures
             {
                 var b1 = guest.Input(a.Pointer(1), Count(a[0], 4));
                 fixed (byte* p1 = b1)
@@ -197,74 +197,74 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 98: // glDepthFunc
+            case GlesOp.GlDepthFunc: // glDepthFunc
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 99: // glDepthMask
+            case GlesOp.GlDepthMask: // glDepthMask
             {
                 ((delegate* unmanaged[Cdecl]<byte, void>)proc)((byte)a[0]);
                 return 0;
             }
-            case 100: // glDepthRangef
+            case GlesOp.GlDepthRangef: // glDepthRangef
             {
                 ((delegate* unmanaged[Cdecl]<float, float, void>)proc)(BitConverter.UInt32BitsToSingle(a[0]), BitConverter.UInt32BitsToSingle(a[1]));
                 return 0;
             }
-            case 101: // glDetachShader
+            case GlesOp.GlDetachShader: // glDetachShader
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 102: // glDisable
+            case GlesOp.GlDisable: // glDisable
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 103: // glDisableVertexAttribArray
+            case GlesOp.GlDisableVertexAttribArray: // glDisableVertexAttribArray
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 104: return DrawArrays(context, proc, a, guest);
-            case 105: return DrawElements(context, proc, a, guest);
-            case 106: // glEnable
+            case GlesOp.GlDrawArrays: return DrawArrays(context, proc, a, guest);
+            case GlesOp.GlDrawElements: return DrawElements(context, proc, a, guest);
+            case GlesOp.GlEnable: // glEnable
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 107: // glEnableVertexAttribArray
+            case GlesOp.GlEnableVertexAttribArray: // glEnableVertexAttribArray
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 108: // glFinish
+            case GlesOp.GlFinish: // glFinish
             {
                 ((delegate* unmanaged[Cdecl]<void>)proc)();
                 return 0;
             }
-            case 109: // glFlush
+            case GlesOp.GlFlush: // glFlush
             {
                 ((delegate* unmanaged[Cdecl]<void>)proc)();
                 return 0;
             }
-            case 110: // glFramebufferRenderbuffer
+            case GlesOp.GlFramebufferRenderbuffer: // glFramebufferRenderbuffer
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, uint, uint, void>)proc)(a[0], a[1], a[2], a[3]);
                 return 0;
             }
-            case 111: // glFramebufferTexture2D
+            case GlesOp.GlFramebufferTexture2D: // glFramebufferTexture2D
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, uint, uint, int, void>)proc)(a[0], a[1], a[2], a[3], (int)a[4]);
                 return 0;
             }
-            case 112: // glFrontFace
+            case GlesOp.GlFrontFace: // glFrontFace
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 113: // glGenBuffers
+            case GlesOp.GlGenBuffers: // glGenBuffers
             {
                 var size1 = Count(a[0], 4);
                 var b1 = guest.Output(a.Pointer(1), size1);
@@ -275,12 +275,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 114: // glGenerateMipmap
+            case GlesOp.GlGenerateMipmap: // glGenerateMipmap
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 115: // glGenFramebuffers
+            case GlesOp.GlGenFramebuffers: // glGenFramebuffers
             {
                 var size1 = Count(a[0], 4);
                 var b1 = guest.Output(a.Pointer(1), size1);
@@ -291,7 +291,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 116: // glGenRenderbuffers
+            case GlesOp.GlGenRenderbuffers: // glGenRenderbuffers
             {
                 var size1 = Count(a[0], 4);
                 var b1 = guest.Output(a.Pointer(1), size1);
@@ -302,7 +302,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 117: // glGenTextures
+            case GlesOp.GlGenTextures: // glGenTextures
             {
                 var size1 = Count(a[0], 4);
                 var b1 = guest.Output(a.Pointer(1), size1);
@@ -313,7 +313,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 118: // glGetActiveAttrib
+            case GlesOp.GlGetActiveAttrib: // glGetActiveAttrib
             {
                 var size3 = 4;
                 var b3 = guest.Output(a.Pointer(3), size3, nullable: true);
@@ -336,8 +336,8 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 119: return GetActiveUniform(context, proc, a, guest);
-            case 120: // glGetAttachedShaders
+            case GlesOp.GlGetActiveUniform: return GetActiveUniform(context, proc, a, guest);
+            case GlesOp.GlGetAttachedShaders: // glGetAttachedShaders
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2, nullable: true);
@@ -352,7 +352,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 121: // glGetAttribLocation
+            case GlesOp.GlGetAttribLocation: // glGetAttribLocation
             {
                 var b1 = guest.String(a.Pointer(1));
                 fixed (byte* p1 = b1)
@@ -360,7 +360,7 @@ internal sealed unsafe partial class AngleDevice
                     return (int)((delegate* unmanaged[Cdecl]<uint, void*, int>)proc)(a[0], p1);
                 }
             }
-            case 122: // glGetBooleanv
+            case GlesOp.GlGetBooleanv: // glGetBooleanv
             {
                 if (IsBridgeState(a[0])) return WriteBridgeState<byte>(context, a[0], a.Pointer(1), guest);
                 var size1 = Count((uint)StateCount(a[0]), 1);
@@ -372,7 +372,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 123: // glGetBufferParameteriv
+            case GlesOp.GlGetBufferParameteriv: // glGetBufferParameteriv
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -383,11 +383,11 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 124: // glGetError
+            case GlesOp.GlGetError: // glGetError
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint>)proc)();
             }
-            case 125: // glGetFloatv
+            case GlesOp.GlGetFloatv: // glGetFloatv
             {
                 if (IsBridgeState(a[0])) return WriteBridgeState<float>(context, a[0], a.Pointer(1), guest);
                 var size1 = Count((uint)StateCount(a[0]), 4);
@@ -399,7 +399,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 126: // glGetFramebufferAttachmentParameteriv
+            case GlesOp.GlGetFramebufferAttachmentParameteriv: // glGetFramebufferAttachmentParameteriv
             {
                 var size3 = 4;
                 var b3 = guest.Output(a.Pointer(3), size3);
@@ -410,7 +410,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 127: // glGetIntegerv
+            case GlesOp.GlGetIntegerv: // glGetIntegerv
             {
                 if (IsBridgeState(a[0])) return WriteBridgeState<int>(context, a[0], a.Pointer(1), guest);
                 var size1 = Count((uint)StateCount(a[0]), 4);
@@ -422,7 +422,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 128: // glGetProgramiv
+            case GlesOp.GlGetProgramiv: // glGetProgramiv
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -433,7 +433,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 129: // glGetProgramInfoLog
+            case GlesOp.GlGetProgramInfoLog: // glGetProgramInfoLog
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2, nullable: true);
@@ -448,7 +448,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 130: // glGetRenderbufferParameteriv
+            case GlesOp.GlGetRenderbufferParameteriv: // glGetRenderbufferParameteriv
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -459,7 +459,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 131: // glGetShaderiv
+            case GlesOp.GlGetShaderiv: // glGetShaderiv
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -470,7 +470,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 132: // glGetShaderInfoLog
+            case GlesOp.GlGetShaderInfoLog: // glGetShaderInfoLog
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2, nullable: true);
@@ -485,7 +485,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 133: // glGetShaderPrecisionFormat
+            case GlesOp.GlGetShaderPrecisionFormat: // glGetShaderPrecisionFormat
             {
                 var size2 = 8;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -500,7 +500,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 134: // glGetShaderSource
+            case GlesOp.GlGetShaderSource: // glGetShaderSource
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2, nullable: true);
@@ -515,8 +515,8 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 135: return GetString(context, proc, a, guest);
-            case 136: // glGetTexParameterfv
+            case GlesOp.GlGetString: return GetString(context, proc, a, guest);
+            case GlesOp.GlGetTexParameterfv: // glGetTexParameterfv
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -527,7 +527,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 137: // glGetTexParameteriv
+            case GlesOp.GlGetTexParameteriv: // glGetTexParameteriv
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -538,7 +538,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 138: // glGetUniformfv
+            case GlesOp.GlGetUniformfv: // glGetUniformfv
             {
                 var size2 = UniformCount(a[0], (int)a[1]) * 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -549,7 +549,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 139: // glGetUniformiv
+            case GlesOp.GlGetUniformiv: // glGetUniformiv
             {
                 var size2 = UniformCount(a[0], (int)a[1]) * 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -560,7 +560,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 140: // glGetUniformLocation
+            case GlesOp.GlGetUniformLocation: // glGetUniformLocation
             {
                 var b1 = guest.String(a.Pointer(1));
                 fixed (byte* p1 = b1)
@@ -568,9 +568,9 @@ internal sealed unsafe partial class AngleDevice
                     return (int)((delegate* unmanaged[Cdecl]<uint, void*, int>)proc)(a[0], p1);
                 }
             }
-            case 141: // glGetVertexAttribfv
+            case GlesOp.GlGetVertexAttribfv: // glGetVertexAttribfv
             {
-                var size2 = a[1] == 0x8626 ? 16 : 4;
+                var size2 = a[1] == GlToken.GL_CURRENT_VERTEX_ATTRIB ? 16 : 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
                 fixed (byte* p2 = b2)
                 {
@@ -579,9 +579,9 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 142: // glGetVertexAttribiv
+            case GlesOp.GlGetVertexAttribiv: // glGetVertexAttribiv
             {
-                var size2 = a[1] == 0x8626 ? 16 : 4;
+                var size2 = a[1] == GlToken.GL_CURRENT_VERTEX_ATTRIB ? 16 : 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
                 fixed (byte* p2 = b2)
                 {
@@ -590,57 +590,57 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 143: return GetVertexAttribPointerv(context, proc, a, guest);
-            case 144: // glHint
+            case GlesOp.GlGetVertexAttribPointerv: return GetVertexAttribPointerv(context, proc, a, guest);
+            case GlesOp.GlHint: // glHint
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 145: // glIsBuffer
+            case GlesOp.GlIsBuffer: // glIsBuffer
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, byte>)proc)(a[0]);
             }
-            case 146: // glIsEnabled
+            case GlesOp.GlIsEnabled: // glIsEnabled
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, byte>)proc)(a[0]);
             }
-            case 147: // glIsFramebuffer
+            case GlesOp.GlIsFramebuffer: // glIsFramebuffer
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, byte>)proc)(a[0]);
             }
-            case 148: // glIsProgram
+            case GlesOp.GlIsProgram: // glIsProgram
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, byte>)proc)(a[0]);
             }
-            case 149: // glIsRenderbuffer
+            case GlesOp.GlIsRenderbuffer: // glIsRenderbuffer
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, byte>)proc)(a[0]);
             }
-            case 150: // glIsShader
+            case GlesOp.GlIsShader: // glIsShader
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, byte>)proc)(a[0]);
             }
-            case 151: // glIsTexture
+            case GlesOp.GlIsTexture: // glIsTexture
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, byte>)proc)(a[0]);
             }
-            case 152: // glLineWidth
+            case GlesOp.GlLineWidth: // glLineWidth
             {
                 ((delegate* unmanaged[Cdecl]<float, void>)proc)(BitConverter.UInt32BitsToSingle(a[0]));
                 return 0;
             }
-            case 153: // glLinkProgram
+            case GlesOp.GlLinkProgram: // glLinkProgram
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 154: return PixelStorei(context, proc, a, guest);
-            case 155: // glPolygonOffset
+            case GlesOp.GlPixelStorei: return PixelStorei(context, proc, a, guest);
+            case GlesOp.GlPolygonOffset: // glPolygonOffset
             {
                 ((delegate* unmanaged[Cdecl]<float, float, void>)proc)(BitConverter.UInt32BitsToSingle(a[0]), BitConverter.UInt32BitsToSingle(a[1]));
                 return 0;
             }
-            case 156: // glReadPixels
+            case GlesOp.GlReadPixels: // glReadPixels
             {
                 var buffered = context.Version >= 3 && GetInteger(PixelPackBufferBinding) != 0;
                 var size6 = buffered ? 0 : PixelBytes(context, a[2], a[3], 1, a[4], a[5], pack: true);
@@ -652,27 +652,27 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 157: // glReleaseShaderCompiler
+            case GlesOp.GlReleaseShaderCompiler: // glReleaseShaderCompiler
             {
                 ((delegate* unmanaged[Cdecl]<void>)proc)();
                 return 0;
             }
-            case 158: // glRenderbufferStorage
+            case GlesOp.GlRenderbufferStorage: // glRenderbufferStorage
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, int, int, void>)proc)(a[0], a[1], (int)a[2], (int)a[3]);
                 return 0;
             }
-            case 159: // glSampleCoverage
+            case GlesOp.GlSampleCoverage: // glSampleCoverage
             {
                 ((delegate* unmanaged[Cdecl]<float, byte, void>)proc)(BitConverter.UInt32BitsToSingle(a[0]), (byte)a[1]);
                 return 0;
             }
-            case 160: // glScissor
+            case GlesOp.GlScissor: // glScissor
             {
                 ((delegate* unmanaged[Cdecl]<int, int, int, int, void>)proc)((int)a[0], (int)a[1], (int)a[2], (int)a[3]);
                 return 0;
             }
-            case 161: // glShaderBinary
+            case GlesOp.GlShaderBinary: // glShaderBinary
             {
                 var b1 = guest.Input(a.Pointer(1), Count(a[0], 4));
                 var b3 = guest.Input(a.Pointer(3), (int)a[4]);
@@ -683,38 +683,38 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 162: return ShaderSource(context, proc, a, guest);
-            case 163: // glStencilFunc
+            case GlesOp.GlShaderSource: return ShaderSource(context, proc, a, guest);
+            case GlesOp.GlStencilFunc: // glStencilFunc
             {
                 ((delegate* unmanaged[Cdecl]<uint, int, uint, void>)proc)(a[0], (int)a[1], a[2]);
                 return 0;
             }
-            case 164: // glStencilFuncSeparate
+            case GlesOp.GlStencilFuncSeparate: // glStencilFuncSeparate
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, int, uint, void>)proc)(a[0], a[1], (int)a[2], a[3]);
                 return 0;
             }
-            case 165: // glStencilMask
+            case GlesOp.GlStencilMask: // glStencilMask
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 166: // glStencilMaskSeparate
+            case GlesOp.GlStencilMaskSeparate: // glStencilMaskSeparate
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 167: // glStencilOp
+            case GlesOp.GlStencilOp: // glStencilOp
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, uint, void>)proc)(a[0], a[1], a[2]);
                 return 0;
             }
-            case 168: // glStencilOpSeparate
+            case GlesOp.GlStencilOpSeparate: // glStencilOpSeparate
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, uint, uint, void>)proc)(a[0], a[1], a[2], a[3]);
                 return 0;
             }
-            case 169: // glTexImage2D
+            case GlesOp.GlTexImage2D: // glTexImage2D
             {
                 var buffered = context.Version >= 3 && GetInteger(PixelUnpackBufferBinding) != 0;
                 var size8 = buffered || a.Pointer(8) == 0 ? 0 : PixelBytes(context, a[3], a[4], 1, a[6], a[7], pack: false, volume: false);
@@ -725,12 +725,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 170: // glTexParameterf
+            case GlesOp.GlTexParameterf: // glTexParameterf
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, float, void>)proc)(a[0], a[1], BitConverter.UInt32BitsToSingle(a[2]));
                 return 0;
             }
-            case 171: // glTexParameterfv
+            case GlesOp.GlTexParameterfv: // glTexParameterfv
             {
                 var b2 = guest.Input(a.Pointer(2), 4);
                 fixed (byte* p2 = b2)
@@ -739,12 +739,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 172: // glTexParameteri
+            case GlesOp.GlTexParameteri: // glTexParameteri
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, int, void>)proc)(a[0], a[1], (int)a[2]);
                 return 0;
             }
-            case 173: // glTexParameteriv
+            case GlesOp.GlTexParameteriv: // glTexParameteriv
             {
                 var b2 = guest.Input(a.Pointer(2), 4);
                 fixed (byte* p2 = b2)
@@ -753,7 +753,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 174: // glTexSubImage2D
+            case GlesOp.GlTexSubImage2D: // glTexSubImage2D
             {
                 var buffered = context.Version >= 3 && GetInteger(PixelUnpackBufferBinding) != 0;
                 var size8 = buffered ? 0 : PixelBytes(context, a[4], a[5], 1, a[6], a[7], pack: false, volume: false);
@@ -764,12 +764,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 175: // glUniform1f
+            case GlesOp.GlUniform1f: // glUniform1f
             {
                 ((delegate* unmanaged[Cdecl]<int, float, void>)proc)((int)a[0], BitConverter.UInt32BitsToSingle(a[1]));
                 return 0;
             }
-            case 176: // glUniform1fv
+            case GlesOp.GlUniform1fv: // glUniform1fv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 4));
                 fixed (byte* p2 = b2)
@@ -778,12 +778,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 177: // glUniform1i
+            case GlesOp.GlUniform1i: // glUniform1i
             {
                 ((delegate* unmanaged[Cdecl]<int, int, void>)proc)((int)a[0], (int)a[1]);
                 return 0;
             }
-            case 178: // glUniform1iv
+            case GlesOp.GlUniform1iv: // glUniform1iv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 4));
                 fixed (byte* p2 = b2)
@@ -792,12 +792,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 179: // glUniform2f
+            case GlesOp.GlUniform2f: // glUniform2f
             {
                 ((delegate* unmanaged[Cdecl]<int, float, float, void>)proc)((int)a[0], BitConverter.UInt32BitsToSingle(a[1]), BitConverter.UInt32BitsToSingle(a[2]));
                 return 0;
             }
-            case 180: // glUniform2fv
+            case GlesOp.GlUniform2fv: // glUniform2fv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 8));
                 fixed (byte* p2 = b2)
@@ -806,12 +806,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 181: // glUniform2i
+            case GlesOp.GlUniform2i: // glUniform2i
             {
                 ((delegate* unmanaged[Cdecl]<int, int, int, void>)proc)((int)a[0], (int)a[1], (int)a[2]);
                 return 0;
             }
-            case 182: // glUniform2iv
+            case GlesOp.GlUniform2iv: // glUniform2iv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 8));
                 fixed (byte* p2 = b2)
@@ -820,12 +820,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 183: // glUniform3f
+            case GlesOp.GlUniform3f: // glUniform3f
             {
                 ((delegate* unmanaged[Cdecl]<int, float, float, float, void>)proc)((int)a[0], BitConverter.UInt32BitsToSingle(a[1]), BitConverter.UInt32BitsToSingle(a[2]), BitConverter.UInt32BitsToSingle(a[3]));
                 return 0;
             }
-            case 184: // glUniform3fv
+            case GlesOp.GlUniform3fv: // glUniform3fv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 12));
                 fixed (byte* p2 = b2)
@@ -834,12 +834,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 185: // glUniform3i
+            case GlesOp.GlUniform3i: // glUniform3i
             {
                 ((delegate* unmanaged[Cdecl]<int, int, int, int, void>)proc)((int)a[0], (int)a[1], (int)a[2], (int)a[3]);
                 return 0;
             }
-            case 186: // glUniform3iv
+            case GlesOp.GlUniform3iv: // glUniform3iv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 12));
                 fixed (byte* p2 = b2)
@@ -848,12 +848,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 187: // glUniform4f
+            case GlesOp.GlUniform4f: // glUniform4f
             {
                 ((delegate* unmanaged[Cdecl]<int, float, float, float, float, void>)proc)((int)a[0], BitConverter.UInt32BitsToSingle(a[1]), BitConverter.UInt32BitsToSingle(a[2]), BitConverter.UInt32BitsToSingle(a[3]), BitConverter.UInt32BitsToSingle(a[4]));
                 return 0;
             }
-            case 188: // glUniform4fv
+            case GlesOp.GlUniform4fv: // glUniform4fv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 16));
                 fixed (byte* p2 = b2)
@@ -862,12 +862,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 189: // glUniform4i
+            case GlesOp.GlUniform4i: // glUniform4i
             {
                 ((delegate* unmanaged[Cdecl]<int, int, int, int, int, void>)proc)((int)a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4]);
                 return 0;
             }
-            case 190: // glUniform4iv
+            case GlesOp.GlUniform4iv: // glUniform4iv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 16));
                 fixed (byte* p2 = b2)
@@ -876,7 +876,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 191: // glUniformMatrix2fv
+            case GlesOp.GlUniformMatrix2fv: // glUniformMatrix2fv
             {
                 var b3 = guest.Input(a.Pointer(3), Count(a[1], 16));
                 fixed (byte* p3 = b3)
@@ -885,7 +885,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 192: // glUniformMatrix3fv
+            case GlesOp.GlUniformMatrix3fv: // glUniformMatrix3fv
             {
                 var b3 = guest.Input(a.Pointer(3), Count(a[1], 36));
                 fixed (byte* p3 = b3)
@@ -894,7 +894,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 193: // glUniformMatrix4fv
+            case GlesOp.GlUniformMatrix4fv: // glUniformMatrix4fv
             {
                 var b3 = guest.Input(a.Pointer(3), Count(a[1], 64));
                 fixed (byte* p3 = b3)
@@ -903,22 +903,22 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 194: // glUseProgram
+            case GlesOp.GlUseProgram: // glUseProgram
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 195: // glValidateProgram
+            case GlesOp.GlValidateProgram: // glValidateProgram
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 196: // glVertexAttrib1f
+            case GlesOp.GlVertexAttrib1f: // glVertexAttrib1f
             {
                 ((delegate* unmanaged[Cdecl]<uint, float, void>)proc)(a[0], BitConverter.UInt32BitsToSingle(a[1]));
                 return 0;
             }
-            case 197: // glVertexAttrib1fv
+            case GlesOp.GlVertexAttrib1fv: // glVertexAttrib1fv
             {
                 var b1 = guest.Input(a.Pointer(1), 4);
                 fixed (byte* p1 = b1)
@@ -927,12 +927,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 198: // glVertexAttrib2f
+            case GlesOp.GlVertexAttrib2f: // glVertexAttrib2f
             {
                 ((delegate* unmanaged[Cdecl]<uint, float, float, void>)proc)(a[0], BitConverter.UInt32BitsToSingle(a[1]), BitConverter.UInt32BitsToSingle(a[2]));
                 return 0;
             }
-            case 199: // glVertexAttrib2fv
+            case GlesOp.GlVertexAttrib2fv: // glVertexAttrib2fv
             {
                 var b1 = guest.Input(a.Pointer(1), 8);
                 fixed (byte* p1 = b1)
@@ -941,12 +941,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 200: // glVertexAttrib3f
+            case GlesOp.GlVertexAttrib3f: // glVertexAttrib3f
             {
                 ((delegate* unmanaged[Cdecl]<uint, float, float, float, void>)proc)(a[0], BitConverter.UInt32BitsToSingle(a[1]), BitConverter.UInt32BitsToSingle(a[2]), BitConverter.UInt32BitsToSingle(a[3]));
                 return 0;
             }
-            case 201: // glVertexAttrib3fv
+            case GlesOp.GlVertexAttrib3fv: // glVertexAttrib3fv
             {
                 var b1 = guest.Input(a.Pointer(1), 12);
                 fixed (byte* p1 = b1)
@@ -955,12 +955,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 202: // glVertexAttrib4f
+            case GlesOp.GlVertexAttrib4f: // glVertexAttrib4f
             {
                 ((delegate* unmanaged[Cdecl]<uint, float, float, float, float, void>)proc)(a[0], BitConverter.UInt32BitsToSingle(a[1]), BitConverter.UInt32BitsToSingle(a[2]), BitConverter.UInt32BitsToSingle(a[3]), BitConverter.UInt32BitsToSingle(a[4]));
                 return 0;
             }
-            case 203: // glVertexAttrib4fv
+            case GlesOp.GlVertexAttrib4fv: // glVertexAttrib4fv
             {
                 var b1 = guest.Input(a.Pointer(1), 16);
                 fixed (byte* p1 = b1)
@@ -969,19 +969,19 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 204: return VertexAttribPointer(context, proc, a, guest);
-            case 205: // glViewport
+            case GlesOp.GlVertexAttribPointer: return VertexAttribPointer(context, proc, a, guest);
+            case GlesOp.GlViewport: // glViewport
             {
                 ((delegate* unmanaged[Cdecl]<int, int, int, int, void>)proc)((int)a[0], (int)a[1], (int)a[2], (int)a[3]);
                 return 0;
             }
-            case 206: // glReadBuffer
+            case GlesOp.GlReadBuffer: // glReadBuffer
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 207: return DrawRangeElements(context, proc, a, guest);
-            case 208: // glTexImage3D
+            case GlesOp.GlDrawRangeElements: return DrawRangeElements(context, proc, a, guest);
+            case GlesOp.GlTexImage3D: // glTexImage3D
             {
                 var buffered = context.Version >= 3 && GetInteger(PixelUnpackBufferBinding) != 0;
                 var size9 = buffered || a.Pointer(9) == 0 ? 0 : PixelBytes(context, a[3], a[4], a[5], a[7], a[8], pack: false, volume: true);
@@ -992,7 +992,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 209: // glTexSubImage3D
+            case GlesOp.GlTexSubImage3D: // glTexSubImage3D
             {
                 var buffered = context.Version >= 3 && GetInteger(PixelUnpackBufferBinding) != 0;
                 var size10 = buffered ? 0 : PixelBytes(context, a[5], a[6], a[7], a[8], a[9], pack: false, volume: true);
@@ -1003,12 +1003,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 210: // glCopyTexSubImage3D
+            case GlesOp.GlCopyTexSubImage3D: // glCopyTexSubImage3D
             {
                 ((delegate* unmanaged[Cdecl]<uint, int, int, int, int, int, int, int, int, void>)proc)(a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4], (int)a[5], (int)a[6], (int)a[7], (int)a[8]);
                 return 0;
             }
-            case 211: // glCompressedTexImage3D
+            case GlesOp.GlCompressedTexImage3D: // glCompressedTexImage3D
             {
                 var buffered = context.Version >= 3 && GetInteger(PixelUnpackBufferBinding) != 0;
                 var size8 = buffered || a.Pointer(8) == 0 ? 0 : (int)a[7];
@@ -1019,7 +1019,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 212: // glCompressedTexSubImage3D
+            case GlesOp.GlCompressedTexSubImage3D: // glCompressedTexSubImage3D
             {
                 var buffered = context.Version >= 3 && GetInteger(PixelUnpackBufferBinding) != 0;
                 var size10 = buffered ? 0 : (int)a[9];
@@ -1030,7 +1030,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 213: // glGenQueries
+            case GlesOp.GlGenQueries: // glGenQueries
             {
                 var size1 = Count(a[0], 4);
                 var b1 = guest.Output(a.Pointer(1), size1);
@@ -1041,7 +1041,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 214: // glDeleteQueries
+            case GlesOp.GlDeleteQueries: // glDeleteQueries
             {
                 var b1 = guest.Input(a.Pointer(1), Count(a[0], 4));
                 fixed (byte* p1 = b1)
@@ -1050,21 +1050,21 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 215: // glIsQuery
+            case GlesOp.GlIsQuery: // glIsQuery
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, byte>)proc)(a[0]);
             }
-            case 216: // glBeginQuery
+            case GlesOp.GlBeginQuery: // glBeginQuery
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 217: // glEndQuery
+            case GlesOp.GlEndQuery: // glEndQuery
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 218: // glGetQueryiv
+            case GlesOp.GlGetQueryiv: // glGetQueryiv
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -1075,7 +1075,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 219: // glGetQueryObjectuiv
+            case GlesOp.GlGetQueryObjectuiv: // glGetQueryObjectuiv
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -1086,9 +1086,9 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 220: return UnmapBuffer(context, proc, a, guest);
-            case 221: return GetBufferPointerv(context, proc, a, guest);
-            case 222: // glDrawBuffers
+            case GlesOp.GlUnmapBuffer: return UnmapBuffer(context, proc, a, guest);
+            case GlesOp.GlGetBufferPointerv: return GetBufferPointerv(context, proc, a, guest);
+            case GlesOp.GlDrawBuffers: // glDrawBuffers
             {
                 var b1 = guest.Input(a.Pointer(1), Count(a[0], 4));
                 fixed (byte* p1 = b1)
@@ -1097,7 +1097,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 223: // glUniformMatrix2x3fv
+            case GlesOp.GlUniformMatrix2x3fv: // glUniformMatrix2x3fv
             {
                 var b3 = guest.Input(a.Pointer(3), Count(a[1], 24));
                 fixed (byte* p3 = b3)
@@ -1106,7 +1106,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 224: // glUniformMatrix3x2fv
+            case GlesOp.GlUniformMatrix3x2fv: // glUniformMatrix3x2fv
             {
                 var b3 = guest.Input(a.Pointer(3), Count(a[1], 24));
                 fixed (byte* p3 = b3)
@@ -1115,7 +1115,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 225: // glUniformMatrix2x4fv
+            case GlesOp.GlUniformMatrix2x4fv: // glUniformMatrix2x4fv
             {
                 var b3 = guest.Input(a.Pointer(3), Count(a[1], 32));
                 fixed (byte* p3 = b3)
@@ -1124,7 +1124,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 226: // glUniformMatrix4x2fv
+            case GlesOp.GlUniformMatrix4x2fv: // glUniformMatrix4x2fv
             {
                 var b3 = guest.Input(a.Pointer(3), Count(a[1], 32));
                 fixed (byte* p3 = b3)
@@ -1133,7 +1133,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 227: // glUniformMatrix3x4fv
+            case GlesOp.GlUniformMatrix3x4fv: // glUniformMatrix3x4fv
             {
                 var b3 = guest.Input(a.Pointer(3), Count(a[1], 48));
                 fixed (byte* p3 = b3)
@@ -1142,7 +1142,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 228: // glUniformMatrix4x3fv
+            case GlesOp.GlUniformMatrix4x3fv: // glUniformMatrix4x3fv
             {
                 var b3 = guest.Input(a.Pointer(3), Count(a[1], 48));
                 fixed (byte* p3 = b3)
@@ -1151,29 +1151,29 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 229: // glBlitFramebuffer
+            case GlesOp.GlBlitFramebuffer: // glBlitFramebuffer
             {
                 ((delegate* unmanaged[Cdecl]<int, int, int, int, int, int, int, int, uint, uint, void>)proc)((int)a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4], (int)a[5], (int)a[6], (int)a[7], a[8], a[9]);
                 return 0;
             }
-            case 230: // glRenderbufferStorageMultisample
+            case GlesOp.GlRenderbufferStorageMultisample: // glRenderbufferStorageMultisample
             {
                 ((delegate* unmanaged[Cdecl]<uint, int, uint, int, int, void>)proc)(a[0], (int)a[1], a[2], (int)a[3], (int)a[4]);
                 return 0;
             }
-            case 231: // glFramebufferTextureLayer
+            case GlesOp.GlFramebufferTextureLayer: // glFramebufferTextureLayer
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, uint, int, int, void>)proc)(a[0], a[1], a[2], (int)a[3], (int)a[4]);
                 return 0;
             }
-            case 232: return MapBufferRange(context, proc, a, guest);
-            case 233: return FlushMappedBufferRange(context, proc, a, guest);
-            case 234: // glBindVertexArray
+            case GlesOp.GlMapBufferRange: return MapBufferRange(context, proc, a, guest);
+            case GlesOp.GlFlushMappedBufferRange: return FlushMappedBufferRange(context, proc, a, guest);
+            case GlesOp.GlBindVertexArray: // glBindVertexArray
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 235: // glDeleteVertexArrays
+            case GlesOp.GlDeleteVertexArrays: // glDeleteVertexArrays
             {
                 var b1 = guest.Input(a.Pointer(1), Count(a[0], 4));
                 fixed (byte* p1 = b1)
@@ -1182,7 +1182,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 236: // glGenVertexArrays
+            case GlesOp.GlGenVertexArrays: // glGenVertexArrays
             {
                 var size1 = Count(a[0], 4);
                 var b1 = guest.Output(a.Pointer(1), size1);
@@ -1193,11 +1193,11 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 237: // glIsVertexArray
+            case GlesOp.GlIsVertexArray: // glIsVertexArray
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, byte>)proc)(a[0]);
             }
-            case 238: // glGetIntegeri_v
+            case GlesOp.GlGetIntegeri_v: // glGetIntegeri_v
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -1208,28 +1208,28 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 239: // glBeginTransformFeedback
+            case GlesOp.GlBeginTransformFeedback: // glBeginTransformFeedback
             {
                 ((delegate* unmanaged[Cdecl]<uint, void>)proc)(a[0]);
                 return 0;
             }
-            case 240: // glEndTransformFeedback
+            case GlesOp.GlEndTransformFeedback: // glEndTransformFeedback
             {
                 ((delegate* unmanaged[Cdecl]<void>)proc)();
                 return 0;
             }
-            case 241: // glBindBufferRange
+            case GlesOp.GlBindBufferRange: // glBindBufferRange
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, uint, nint, nint, void>)proc)(a[0], a[1], a[2], a.NativeInt(3), a.NativeInt(4));
                 return 0;
             }
-            case 242: // glBindBufferBase
+            case GlesOp.GlBindBufferBase: // glBindBufferBase
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, uint, void>)proc)(a[0], a[1], a[2]);
                 return 0;
             }
-            case 243: return TransformFeedbackVaryings(context, proc, a, guest);
-            case 244: // glGetTransformFeedbackVarying
+            case GlesOp.GlTransformFeedbackVaryings: return TransformFeedbackVaryings(context, proc, a, guest);
+            case GlesOp.GlGetTransformFeedbackVarying: // glGetTransformFeedbackVarying
             {
                 var size3 = 4;
                 var b3 = guest.Output(a.Pointer(3), size3, nullable: true);
@@ -1252,10 +1252,10 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 245: return VertexAttribIPointer(context, proc, a, guest);
-            case 246: // glGetVertexAttribIiv
+            case GlesOp.GlVertexAttribIPointer: return VertexAttribIPointer(context, proc, a, guest);
+            case GlesOp.GlGetVertexAttribIiv: // glGetVertexAttribIiv
             {
-                var size2 = a[1] == 0x8626 ? 16 : 4;
+                var size2 = a[1] == GlToken.GL_CURRENT_VERTEX_ATTRIB ? 16 : 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
                 fixed (byte* p2 = b2)
                 {
@@ -1264,9 +1264,9 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 247: // glGetVertexAttribIuiv
+            case GlesOp.GlGetVertexAttribIuiv: // glGetVertexAttribIuiv
             {
-                var size2 = a[1] == 0x8626 ? 16 : 4;
+                var size2 = a[1] == GlToken.GL_CURRENT_VERTEX_ATTRIB ? 16 : 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
                 fixed (byte* p2 = b2)
                 {
@@ -1275,17 +1275,17 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 248: // glVertexAttribI4i
+            case GlesOp.GlVertexAttribI4i: // glVertexAttribI4i
             {
                 ((delegate* unmanaged[Cdecl]<uint, int, int, int, int, void>)proc)(a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4]);
                 return 0;
             }
-            case 249: // glVertexAttribI4ui
+            case GlesOp.GlVertexAttribI4ui: // glVertexAttribI4ui
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, uint, uint, uint, void>)proc)(a[0], a[1], a[2], a[3], a[4]);
                 return 0;
             }
-            case 250: // glVertexAttribI4iv
+            case GlesOp.GlVertexAttribI4iv: // glVertexAttribI4iv
             {
                 var b1 = guest.Input(a.Pointer(1), 16);
                 fixed (byte* p1 = b1)
@@ -1294,7 +1294,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 251: // glVertexAttribI4uiv
+            case GlesOp.GlVertexAttribI4uiv: // glVertexAttribI4uiv
             {
                 var b1 = guest.Input(a.Pointer(1), 16);
                 fixed (byte* p1 = b1)
@@ -1303,7 +1303,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 252: // glGetUniformuiv
+            case GlesOp.GlGetUniformuiv: // glGetUniformuiv
             {
                 var size2 = UniformCount(a[0], (int)a[1]) * 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -1314,7 +1314,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 253: // glGetFragDataLocation
+            case GlesOp.GlGetFragDataLocation: // glGetFragDataLocation
             {
                 var b1 = guest.String(a.Pointer(1));
                 fixed (byte* p1 = b1)
@@ -1322,27 +1322,27 @@ internal sealed unsafe partial class AngleDevice
                     return (int)((delegate* unmanaged[Cdecl]<uint, void*, int>)proc)(a[0], p1);
                 }
             }
-            case 254: // glUniform1ui
+            case GlesOp.GlUniform1ui: // glUniform1ui
             {
                 ((delegate* unmanaged[Cdecl]<int, uint, void>)proc)((int)a[0], a[1]);
                 return 0;
             }
-            case 255: // glUniform2ui
+            case GlesOp.GlUniform2ui: // glUniform2ui
             {
                 ((delegate* unmanaged[Cdecl]<int, uint, uint, void>)proc)((int)a[0], a[1], a[2]);
                 return 0;
             }
-            case 256: // glUniform3ui
+            case GlesOp.GlUniform3ui: // glUniform3ui
             {
                 ((delegate* unmanaged[Cdecl]<int, uint, uint, uint, void>)proc)((int)a[0], a[1], a[2], a[3]);
                 return 0;
             }
-            case 257: // glUniform4ui
+            case GlesOp.GlUniform4ui: // glUniform4ui
             {
                 ((delegate* unmanaged[Cdecl]<int, uint, uint, uint, uint, void>)proc)((int)a[0], a[1], a[2], a[3], a[4]);
                 return 0;
             }
-            case 258: // glUniform1uiv
+            case GlesOp.GlUniform1uiv: // glUniform1uiv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 4));
                 fixed (byte* p2 = b2)
@@ -1351,7 +1351,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 259: // glUniform2uiv
+            case GlesOp.GlUniform2uiv: // glUniform2uiv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 8));
                 fixed (byte* p2 = b2)
@@ -1360,7 +1360,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 260: // glUniform3uiv
+            case GlesOp.GlUniform3uiv: // glUniform3uiv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 12));
                 fixed (byte* p2 = b2)
@@ -1369,7 +1369,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 261: // glUniform4uiv
+            case GlesOp.GlUniform4uiv: // glUniform4uiv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 16));
                 fixed (byte* p2 = b2)
@@ -1378,46 +1378,46 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 262: // glClearBufferiv
+            case GlesOp.GlClearBufferiv: // glClearBufferiv
             {
-                var b2 = guest.Input(a.Pointer(2), a[0] == 0x1800 ? 16 : 4);
+                var b2 = guest.Input(a.Pointer(2), a[0] == GlToken.GL_COLOR ? 16 : 4);
                 fixed (byte* p2 = b2)
                 {
                     ((delegate* unmanaged[Cdecl]<uint, int, void*, void>)proc)(a[0], (int)a[1], p2);
                     return 0;
                 }
             }
-            case 263: // glClearBufferuiv
+            case GlesOp.GlClearBufferuiv: // glClearBufferuiv
             {
-                var b2 = guest.Input(a.Pointer(2), a[0] == 0x1800 ? 16 : 4);
+                var b2 = guest.Input(a.Pointer(2), a[0] == GlToken.GL_COLOR ? 16 : 4);
                 fixed (byte* p2 = b2)
                 {
                     ((delegate* unmanaged[Cdecl]<uint, int, void*, void>)proc)(a[0], (int)a[1], p2);
                     return 0;
                 }
             }
-            case 264: // glClearBufferfv
+            case GlesOp.GlClearBufferfv: // glClearBufferfv
             {
-                var b2 = guest.Input(a.Pointer(2), a[0] == 0x1800 ? 16 : 4);
+                var b2 = guest.Input(a.Pointer(2), a[0] == GlToken.GL_COLOR ? 16 : 4);
                 fixed (byte* p2 = b2)
                 {
                     ((delegate* unmanaged[Cdecl]<uint, int, void*, void>)proc)(a[0], (int)a[1], p2);
                     return 0;
                 }
             }
-            case 265: // glClearBufferfi
+            case GlesOp.GlClearBufferfi: // glClearBufferfi
             {
                 ((delegate* unmanaged[Cdecl]<uint, int, float, int, void>)proc)(a[0], (int)a[1], BitConverter.UInt32BitsToSingle(a[2]), (int)a[3]);
                 return 0;
             }
-            case 266: return GetStringi(context, proc, a, guest);
-            case 267: // glCopyBufferSubData
+            case GlesOp.GlGetStringi: return GetStringi(context, proc, a, guest);
+            case GlesOp.GlCopyBufferSubData: // glCopyBufferSubData
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, nint, nint, nint, void>)proc)(a[0], a[1], a.NativeInt(2), a.NativeInt(3), a.NativeInt(4));
                 return 0;
             }
-            case 268: return GetUniformIndices(context, proc, a, guest);
-            case 269: // glGetActiveUniformsiv
+            case GlesOp.GlGetUniformIndices: return GetUniformIndices(context, proc, a, guest);
+            case GlesOp.GlGetActiveUniformsiv: // glGetActiveUniformsiv
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 4));
                 var size4 = Count(a[1], 4);
@@ -1430,7 +1430,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 270: // glGetUniformBlockIndex
+            case GlesOp.GlGetUniformBlockIndex: // glGetUniformBlockIndex
             {
                 var b1 = guest.String(a.Pointer(1));
                 fixed (byte* p1 = b1)
@@ -1438,7 +1438,7 @@ internal sealed unsafe partial class AngleDevice
                     return (int)((delegate* unmanaged[Cdecl]<uint, void*, uint>)proc)(a[0], p1);
                 }
             }
-            case 271: // glGetActiveUniformBlockiv
+            case GlesOp.GlGetActiveUniformBlockiv: // glGetActiveUniformBlockiv
             {
                 var size3 = UniformBlockCount(a[0], a[1], a[2]) * 4;
                 var b3 = guest.Output(a.Pointer(3), size3);
@@ -1449,7 +1449,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 272: // glGetActiveUniformBlockName
+            case GlesOp.GlGetActiveUniformBlockName: // glGetActiveUniformBlockName
             {
                 var size3 = 4;
                 var b3 = guest.Output(a.Pointer(3), size3, nullable: true);
@@ -1464,38 +1464,38 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 273: // glUniformBlockBinding
+            case GlesOp.GlUniformBlockBinding: // glUniformBlockBinding
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, uint, void>)proc)(a[0], a[1], a[2]);
                 return 0;
             }
-            case 274: return DrawArraysInstanced(context, proc, a, guest);
-            case 275: return DrawElementsInstanced(context, proc, a, guest);
-            case 276: return FenceSync(context, proc, a, guest);
-            case 277: // glIsSync
+            case GlesOp.GlDrawArraysInstanced: return DrawArraysInstanced(context, proc, a, guest);
+            case GlesOp.GlDrawElementsInstanced: return DrawElementsInstanced(context, proc, a, guest);
+            case GlesOp.GlFenceSync: return FenceSync(context, proc, a, guest);
+            case GlesOp.GlIsSync: // glIsSync
             {
                 var sync = context.Shared.Syncs.GetValueOrDefault(a.Token(0));
                 return (int)((delegate* unmanaged[Cdecl]<nint, byte>)proc)(sync);
             }
-            case 278: // glDeleteSync
+            case GlesOp.GlDeleteSync: // glDeleteSync
             {
                 var sync = context.Shared.Syncs.GetValueOrDefault(a.Token(0));
                 ((delegate* unmanaged[Cdecl]<nint, void>)proc)(sync);
                     context.Shared.Syncs.Remove(a.Token(0));
                 return 0;
             }
-            case 279: // glClientWaitSync
+            case GlesOp.GlClientWaitSync: // glClientWaitSync
             {
                 var sync = context.Shared.Syncs.GetValueOrDefault(a.Token(0));
                 return (int)((delegate* unmanaged[Cdecl]<nint, uint, ulong, uint>)proc)(sync, a[1], a[2] | ((ulong)a[3] << 32));
             }
-            case 280: // glWaitSync
+            case GlesOp.GlWaitSync: // glWaitSync
             {
                 var sync = context.Shared.Syncs.GetValueOrDefault(a.Token(0));
                 ((delegate* unmanaged[Cdecl]<nint, uint, ulong, void>)proc)(sync, a[1], a[2] | ((ulong)a[3] << 32));
                 return 0;
             }
-            case 281: // glGetInteger64v
+            case GlesOp.GlGetInteger64v: // glGetInteger64v
             {
                 if (IsBridgeState(a[0])) return WriteBridgeState<long>(context, a[0], a.Pointer(1), guest);
                 var size1 = Count((uint)StateCount(a[0]), 8);
@@ -1507,7 +1507,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 282: // glGetSynciv
+            case GlesOp.GlGetSynciv: // glGetSynciv
             {
                 var sync = context.Shared.Syncs.GetValueOrDefault(a.Token(0));
                 var size3 = 4;
@@ -1523,7 +1523,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 283: // glGetInteger64i_v
+            case GlesOp.GlGetInteger64i_v: // glGetInteger64i_v
             {
                 var size2 = 8;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -1534,7 +1534,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 284: // glGetBufferParameteri64v
+            case GlesOp.GlGetBufferParameteri64v: // glGetBufferParameteri64v
             {
                 var size2 = 8;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -1545,7 +1545,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 285: // glGenSamplers
+            case GlesOp.GlGenSamplers: // glGenSamplers
             {
                 var size1 = Count(a[0], 4);
                 var b1 = guest.Output(a.Pointer(1), size1);
@@ -1556,7 +1556,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 286: // glDeleteSamplers
+            case GlesOp.GlDeleteSamplers: // glDeleteSamplers
             {
                 var b1 = guest.Input(a.Pointer(1), Count(a[0], 4));
                 fixed (byte* p1 = b1)
@@ -1565,21 +1565,21 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 287: // glIsSampler
+            case GlesOp.GlIsSampler: // glIsSampler
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, byte>)proc)(a[0]);
             }
-            case 288: // glBindSampler
+            case GlesOp.GlBindSampler: // glBindSampler
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 289: // glSamplerParameteri
+            case GlesOp.GlSamplerParameteri: // glSamplerParameteri
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, int, void>)proc)(a[0], a[1], (int)a[2]);
                 return 0;
             }
-            case 290: // glSamplerParameteriv
+            case GlesOp.GlSamplerParameteriv: // glSamplerParameteriv
             {
                 var b2 = guest.Input(a.Pointer(2), 4);
                 fixed (byte* p2 = b2)
@@ -1588,12 +1588,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 291: // glSamplerParameterf
+            case GlesOp.GlSamplerParameterf: // glSamplerParameterf
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, float, void>)proc)(a[0], a[1], BitConverter.UInt32BitsToSingle(a[2]));
                 return 0;
             }
-            case 292: // glSamplerParameterfv
+            case GlesOp.GlSamplerParameterfv: // glSamplerParameterfv
             {
                 var b2 = guest.Input(a.Pointer(2), 4);
                 fixed (byte* p2 = b2)
@@ -1602,7 +1602,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 293: // glGetSamplerParameteriv
+            case GlesOp.GlGetSamplerParameteriv: // glGetSamplerParameteriv
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -1613,7 +1613,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 294: // glGetSamplerParameterfv
+            case GlesOp.GlGetSamplerParameterfv: // glGetSamplerParameterfv
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2);
@@ -1624,17 +1624,17 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 295: // glVertexAttribDivisor
+            case GlesOp.GlVertexAttribDivisor: // glVertexAttribDivisor
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 296: // glBindTransformFeedback
+            case GlesOp.GlBindTransformFeedback: // glBindTransformFeedback
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
                 return 0;
             }
-            case 297: // glDeleteTransformFeedbacks
+            case GlesOp.GlDeleteTransformFeedbacks: // glDeleteTransformFeedbacks
             {
                 var b1 = guest.Input(a.Pointer(1), Count(a[0], 4));
                 fixed (byte* p1 = b1)
@@ -1643,7 +1643,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 298: // glGenTransformFeedbacks
+            case GlesOp.GlGenTransformFeedbacks: // glGenTransformFeedbacks
             {
                 var size1 = Count(a[0], 4);
                 var b1 = guest.Output(a.Pointer(1), size1);
@@ -1654,21 +1654,21 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 299: // glIsTransformFeedback
+            case GlesOp.GlIsTransformFeedback: // glIsTransformFeedback
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, byte>)proc)(a[0]);
             }
-            case 300: // glPauseTransformFeedback
+            case GlesOp.GlPauseTransformFeedback: // glPauseTransformFeedback
             {
                 ((delegate* unmanaged[Cdecl]<void>)proc)();
                 return 0;
             }
-            case 301: // glResumeTransformFeedback
+            case GlesOp.GlResumeTransformFeedback: // glResumeTransformFeedback
             {
                 ((delegate* unmanaged[Cdecl]<void>)proc)();
                 return 0;
             }
-            case 302: // glGetProgramBinary
+            case GlesOp.GlGetProgramBinary: // glGetProgramBinary
             {
                 var size2 = 4;
                 var b2 = guest.Output(a.Pointer(2), size2, nullable: true);
@@ -1687,7 +1687,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 303: // glProgramBinary
+            case GlesOp.GlProgramBinary: // glProgramBinary
             {
                 var b2 = guest.Input(a.Pointer(2), (int)a[3]);
                 fixed (byte* p2 = b2)
@@ -1696,12 +1696,12 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 304: // glProgramParameteri
+            case GlesOp.GlProgramParameteri: // glProgramParameteri
             {
                 ((delegate* unmanaged[Cdecl]<uint, uint, int, void>)proc)(a[0], a[1], (int)a[2]);
                 return 0;
             }
-            case 305: // glInvalidateFramebuffer
+            case GlesOp.GlInvalidateFramebuffer: // glInvalidateFramebuffer
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 4));
                 fixed (byte* p2 = b2)
@@ -1710,7 +1710,7 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 306: // glInvalidateSubFramebuffer
+            case GlesOp.GlInvalidateSubFramebuffer: // glInvalidateSubFramebuffer
             {
                 var b2 = guest.Input(a.Pointer(2), Count(a[1], 4));
                 fixed (byte* p2 = b2)
@@ -1719,17 +1719,17 @@ internal sealed unsafe partial class AngleDevice
                     return 0;
                 }
             }
-            case 307: // glTexStorage2D
+            case GlesOp.GlTexStorage2D: // glTexStorage2D
             {
                 ((delegate* unmanaged[Cdecl]<uint, int, uint, int, int, void>)proc)(a[0], (int)a[1], a[2], (int)a[3], (int)a[4]);
                 return 0;
             }
-            case 308: // glTexStorage3D
+            case GlesOp.GlTexStorage3D: // glTexStorage3D
             {
                 ((delegate* unmanaged[Cdecl]<uint, int, uint, int, int, int, void>)proc)(a[0], (int)a[1], a[2], (int)a[3], (int)a[4], (int)a[5]);
                 return 0;
             }
-            case 309: // glGetInternalformativ
+            case GlesOp.GlGetInternalformativ: // glGetInternalformativ
             {
                 var size4 = Count(a[3], 4);
                 var b4 = guest.Output(a.Pointer(4), size4);
@@ -1744,66 +1744,7 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    internal const int GlFirst = 64, GlEs3First = GlFirst + 142;
-    private const int GlBindSampler = 288;
-    private const int GlBindTexture = 70;
-    private const int GlClear = 79;
-    private const int GlBlitFramebuffer = 229;
-    private const int GlClearBufferfv = 264;
-    private const int GlClearBufferiv = 262;
-    private const int GlClearBufferuiv = 263;
-    private const int GlCompileShader = 84;
-    private const int GlCompressedTexImage2D = 85;
-    private const int GlCompressedTexSubImage2D = 86;
-    private const int GlCopyTexImage2D = 87;
-    private const int GlCopyTexSubImage2D = 88;
-    private const int GlDeleteFramebuffers = 93;
-    private const int GlDeleteProgram = 94;
-    private const int GlDeleteRenderbuffers = 95;
-    private const int GlDeleteSamplers = 286;
-    private const int GlDeleteShader = 96;
-    private const int GlDeleteTextures = 97;
-    private const int GlDetachShader = 101;
-    private const int GlDrawArrays = 104;
-    private const int GlDrawArraysInstanced = 274;
-    private const int GlDrawElements = 105;
-    private const int GlDrawElementsInstanced = 275;
-    private const int GlDrawRangeElements = 207;
-    private const int GlFinish = 108;
-    private const int GlFlush = 109;
-    private const int GlFramebufferRenderbuffer = 110;
-    private const int GlFramebufferTexture2D = 111;
-    private const int GlFramebufferTextureLayer = 231;
-    private const int GlGenerateMipmap = 114;
-    private const int GlGetError = 124;
-    private const int GlGetBooleanv = 122;
-    private const int GlGetFloatv = 125;
-    private const int GlGetFramebufferAttachmentParameteriv = 126;
-    private const int GlGetIntegerv = 127;
-    private const int GlGetStringi = 266;
-    private const int GlGetRenderbufferParameteriv = 130;
-    private const int GlGetSamplerParameterfv = 294;
-    private const int GlGetSamplerParameteriv = 293;
-    private const int GlGetShaderSource = 134;
-    private const int GlGetTexParameterfv = 136;
-    private const int GlGetTexParameteriv = 137;
-    private const int GlIsSampler = 287;
-    private const int GlIsTexture = 151;
-    private const int GlLinkProgram = 153;
-    private const int GlRenderbufferStorage = 158;
-    private const int GlSamplerParameterf = 291;
-    private const int GlSamplerParameterfv = 292;
-    private const int GlSamplerParameteri = 289;
-    private const int GlSamplerParameteriv = 290;
-    private const int GlTexImage2D = 169;
-    private const int GlTexParameterf = 170;
-    private const int GlTexParameterfv = 171;
-    private const int GlTexParameteri = 172;
-    private const int GlTexParameteriv = 173;
-    private const int GlTexSubImage2D = 174;
-    private const int GlTexStorage2D = 307;
-    private const int GlUseProgram = 194;
-    private const int GlClientWaitSync = 279;
+    internal const int GlFirst = GlesOp.GlActiveTexture, GlEs3First = GlesOp.GlReadBuffer;
 
     internal static readonly string[] GlNames =
     [
