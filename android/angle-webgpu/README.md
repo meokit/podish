@@ -288,3 +288,13 @@ The 0030 cases add boolean-mask mix and flat signed, unsigned and floating
 varyings across real vertex/fragment shader interfaces.
 They check the actual WebGPU layout and exact pixels; the device exposes
 16 vertex attributes across at most eight buffer slots.
+
+- 0042 adds native ASTC LDR texture uploads (all 14 footprints, linear and
+  sRGB), immutable storage, block-row staging, array/cube layers, unpack
+  buffer offsets, and compressed mip preservation. The ANGLE display only
+  exposes LDR when the actual WebGPU device has both
+  `texture-compression-astc` and `texture-compression-unaligned`; the latter
+  is necessary for arbitrary GLES logical dimensions. No HDR, sliced-3D, or
+  other codec is enabled here, and devices missing either feature remain
+  unsupported rather than advertising an incomplete fallback. See
+  [the ASTC conformance report](../../docs/android13-astc-ldr.md).

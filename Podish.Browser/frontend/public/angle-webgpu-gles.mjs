@@ -74,6 +74,7 @@ const guestExtensions = new Set([
     'GL_OES_rgb8_rgba8',
     'GL_OES_surfaceless_context',
     'GL_OES_texture_npot',
+    'GL_KHR_texture_compression_astc_ldr',
 ]);
 
 async function getGuestExtensions(angle) {
@@ -262,6 +263,11 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
             values[pointer] = 0;
             return await gl(...values) ?? 0;
         }
+        if (name.startsWith('glCompressedTex')) {
+            // The managed ASTC dispatcher zeroed CPU pointers. A nonzero
+            // pointer here can only be a range-checked unpack-buffer offset.
+            return await gl(...values) ?? 0;
+        }
         if (name === 'glTexImage3D' || name === 'glTexSubImage3D') {
             values[values.length - 1] = 0;
             return await gl(...values) ?? 0;
@@ -434,6 +440,10 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
             case 'glBufferSubData':
                 await gl(args[0], args[1], args[2], address);
                 return 0;
+            case 'glCompressedTexImage2D':
+            case 'glCompressedTexSubImage2D':
+            case 'glCompressedTexImage3D':
+            case 'glCompressedTexSubImage3D':
             case 'glTexImage3D':
             case 'glTexSubImage3D':
                 values[values.length - 1] = address;

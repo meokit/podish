@@ -304,10 +304,28 @@ class GeneratedGlesTests(unittest.TestCase):
             manifest = pathlib.Path(directory) / "gles-commands.mjs"
             exports = subprocess.check_output([sys.executable,
                 str(repo / "android/angle-webgpu/gles-exports.py"), str(header), str(manifest)])
-            self.assertEqual(digest(manifest.read_bytes()),
+            # 0042 enables exactly four existing frozen compressed opcodes.
+            # The non-ASTC projection must remain byte-for-byte the 0040/0041
+            # inventory; no implicit ABI changes or new unrelated exports.
+            new_manifest = manifest.read_text()
+            commands = json.loads(new_manifest.removeprefix("export default ").removesuffix(";\n"))
+            additions = {k: commands.pop(k) for k in ("85", "86", "211", "212")}
+            self.assertEqual(additions, {
+                "85": ["glCompressedTexImage2D", "iiiiiiii"],
+                "86": ["glCompressedTexSubImage2D", "iiiiiiiii"],
+                "211": ["glCompressedTexImage3D", "iiiiiiiii"],
+                "212": ["glCompressedTexSubImage3D", "iiiiiiiiiii"],
+            })
+            projected = ("export default " + json.dumps(commands, indent=2) + ";\n").encode()
+            self.assertEqual(digest(projected),
                              "25d4cf6e52ffe73ccb672bd24ba55f77b09780fe58591cd3f2953aba08bea2cd")
-            self.assertEqual(digest(exports),
+            previous_exports = (json.dumps(["GL_" + value[0][2:] for value in commands.values()]) + "\n").encode()
+            self.assertEqual(digest(previous_exports),
                              "5368577eb26531594dad0f846c01636637aaa766a445a4d8b0dc3bca6a3df53d")
+            self.assertEqual(digest(manifest.read_bytes()),
+                             "be09ae6848337cc7c35553a8ab91e8e318ea5755e62c2ee7d6fdddc248e07a6c")
+            self.assertEqual(json.loads(exports),
+                             ["GL_" + value[0][2:] for value in json.loads(new_manifest.removeprefix("export default ").removesuffix(";\n")).values()])
         subprocess.run([sys.executable, str(repo / "graphics/generate.py"), "--check"], check=True)
 
     def test_egl_fence_opcodes_do_not_alias_generated_gles(self):
