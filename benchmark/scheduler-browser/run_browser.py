@@ -4,6 +4,8 @@ import argparse
 import functools
 import hashlib
 import json
+import os
+import platform
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import random
@@ -36,6 +38,26 @@ def cases(profile, repeats, seed):
         rng.shuffle(order)
         all_cases.extend(dict(c,rep=rep,seed=seed+rep) for c in order)
     return all_cases
+
+def process_activity(preexisting_chrome=None):
+    """Aggregate host activity; process IDs/paths remain in memory only."""
+    totals={k:0.0 for k in ("chrome_preexisting","chrome_new","compiler","dotnet","node","other")}
+    chrome=set()
+    try:
+        lines=subprocess.check_output(["ps","-Ao","pid,%cpu,comm"],text=True).splitlines()[1:]
+        for line in lines:
+            pid,cpu,command=line.split(None,2)
+            pid=int(pid); cpu=float(cpu); name=Path(command).name.lower()
+            if "chrome" in name or "chromium" in name:
+                chrome.add(pid)
+                key="chrome_preexisting" if preexisting_chrome is None or pid in preexisting_chrome else "chrome_new"
+            else:
+                key=("compiler" if name.startswith(("clang","cc1","ninja","cmake","rustc")) else
+                     "dotnet" if "dotnet" in name else "node" if name=="node" else "other")
+            totals[key]+=cpu
+        return dict(loadavg=os.getloadavg(),cpu=totals),chrome
+    except (OSError,ValueError,subprocess.CalledProcessError):
+        return dict(unavailable=True),chrome
 
 def main():
     p=argparse.ArgumentParser()
@@ -78,8 +100,13 @@ def main():
     thread=threading.Thread(target=server.serve_forever,daemon=True)
     thread.start()
     from playwright.sync_api import sync_playwright
-    metadata=dict(profile=a.profile,repeats=repeats,seed=a.seed,planned=planned,
+    before_launch,preexisting_chrome=process_activity()
+    metadata=dict(host=dict(platform=platform.system(),release=platform.release(),architecture=platform.machine(),cpu_count=os.cpu_count()),
+        before_launch=before_launch,profile=a.profile,repeats=repeats,seed=a.seed,planned=planned,
         git=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
+        runner_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        site_files_sha256={x.name:hashlib.sha256(x.read_bytes()).hexdigest()
+                           for x in sorted(site.iterdir()) if x.is_file()},
         framework_sha256={x.name:hashlib.sha256(x.read_bytes()).hexdigest()
                           for x in sorted((site/"_framework").iterdir()) if x.is_file()},
         launch=dict(headless=True,chromium_sandbox=True,args=["--disable-gpu"]))
@@ -104,6 +131,8 @@ def main():
                     with (out/"manifest.jsonl").open("w") as manifest:
                         for index,spec in enumerate(planned):
                             name=f"{index:03d}-{spec['kind']}-{spec['count']}-{spec['variant']}-{spec['trace']}-r{spec['rep']}"
+                            before_case,_=process_activity(preexisting_chrome)
+                            case_start=time.monotonic()
                             if time.monotonic()-start>=a.wall_budget_s:
                                 result=dict(spec=spec,ok=False,errors=["not_run: suite wall budget"])
                             else:
@@ -112,7 +141,10 @@ def main():
                                 except Exception as e:
                                     result=dict(spec=spec,ok=False,errors=[f"page/runner: {e}"])
                             (out/(name+".json")).write_text(json.dumps(result,indent=2)+"\n")
+                            after_case,_=process_activity(preexisting_chrome)
                             row=dict(name=name,spec=spec,ok=result.get("ok",False),errors=result.get("errors",[]),
+                                     elapsed_s=time.monotonic()-case_start,
+                                     start_activity=before_case,end_activity=after_case,
                                      clockWarning=result.get("clockWarning"))
                             manifest.write(json.dumps(row)+"\n");manifest.flush()
                             failures+=not row["ok"]
@@ -128,6 +160,8 @@ def main():
         return 1
     finally:
         server.shutdown();server.server_close()
+    after_close,_=process_activity(preexisting_chrome)
+    (out/"after-close.json").write_text(json.dumps(after_close,indent=2)+"\n")
     return 1 if failures else 0
 
 if __name__=="__main__": raise SystemExit(main())

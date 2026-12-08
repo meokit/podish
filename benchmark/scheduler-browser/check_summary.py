@@ -36,5 +36,8 @@ with TemporaryDirectory(prefix="scheduler-browser-summary-fixture-") as tmp:
     assert g["quantiles"]["publish_to_host_receive"]["n"]==2
     assert g["quantiles"]["publish_to_host_receive"]["p50"]==7
     assert g["quantiles"]["ready_to_guest"]["n"]==2
+    assert g["guest_anchor_good"]==2
+    assert g["quantiles"]["packet_read_to_managed_ingress"]["n"]==2
+    assert g["quantiles"]["reply_to_output_commit"]["n"]==2
     assert len((root/"requests.csv").read_text().splitlines())==4
 print("PASS: schema fixture, cross-clock filtering, same-realm and failed-row preservation (not measured)")
