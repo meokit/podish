@@ -17,6 +17,11 @@ internal sealed unsafe class HostGlLibrary
     private readonly delegate* unmanaged[Cdecl]<void> _resetLinearCache;
     private readonly delegate* unmanaged[Cdecl]<byte*, nint> _getProc;
     internal bool IsZink => _selection.IsZink;
+    // Older external Host Zink libraries reported ASTC while corrupting
+    // aligned compressed PBO transfers. The package marker qualifies that
+    // implementation path; the current GL context must still report LDR.
+    internal bool HasQualifiedAstcPboPath => !IsZink || _zinkAstcPboBlockCopy;
+    private readonly bool _zinkAstcPboBlockCopy;
 
     internal const string BackendEnvironment = "PODISH_HOST_GL_BACKEND";
     internal const string ZinkLibraryEnvironment = "PODISH_HOST_ZINK_LIBRARY";
@@ -203,6 +208,9 @@ internal sealed unsafe class HostGlLibrary
             {
                 _vulkan = KosmicKrispHost.Load(selection.KosmicKrispLibrary!, ZinkDriverEnvironment, out var resolver);
                 _egl = NativeLibrary.Load(directory);
+                _zinkAstcPboBlockCopy = NativeLibrary.TryGetExport(_egl,
+                    "podish_zink_astc_pbo_block_copy_revision", out var revision) &&
+                    ((delegate* unmanaged[Cdecl]<uint>)revision)() == 1;
                 _shutdownZink = (delegate* unmanaged[Cdecl]<void>)Egl("podish_zink_shutdown_direct");
                 var initializeDirect = (delegate* unmanaged[Cdecl]<nint, nint>)Egl("podish_zink_initialize_direct");
                 Display = initializeDirect(resolver);

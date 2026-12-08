@@ -13,6 +13,8 @@ extern "C" {
  * Host must destroy all EGL objects before releasing the lease. */
 PODISH_ZINK_EXPORT void* podish_zink_initialize_direct(void* vk_get_instance_proc_addr);
 PODISH_ZINK_EXPORT void podish_zink_shutdown_direct(void);
+/* Host package revision for the ASTC PBO block-copy path, not a GPU feature. */
+PODISH_ZINK_EXPORT uint32_t podish_zink_astc_pbo_block_copy_revision(void);
 
 /* Trusted host backing import. Keep the lease and EGL display alive until
  * destroy; copies return zero only after real GPU completion. */

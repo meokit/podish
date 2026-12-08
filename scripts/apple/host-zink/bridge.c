@@ -8,6 +8,14 @@
 #include <vulkan/vulkan.h>
 
 struct pipe_resource;
+/* Link to the implementation marker in the Mesa ASTC PBO source patch.
+ * Merely compiling a new bridge against an unpatched Mesa cannot qualify it. */
+uint32_t podish_mesa_astc_pbo_block_copy_revision(void);
+
+uint32_t podish_zink_astc_pbo_block_copy_revision(void) {
+    return podish_mesa_astc_pbo_block_copy_revision();
+}
+
 void podish_mesa_zink_set_vk_get_instance_proc_addr(PFN_vkGetInstanceProcAddr get_proc);
 void* podish_mesa_zink_export_resource(struct pipe_resource* resource);
 struct pipe_resource* podish_mesa_current_texture_resource(uint32_t texture);

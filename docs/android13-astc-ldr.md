@@ -232,3 +232,481 @@ APK 或下载额外内容；不能以视觉菜单证明所有 ASTC 或 gameplay�
 阶段 1 结论：具备实现决策与测试素材源，**运行时能力仍未确认**。
 下一步需协调人明确授权 Track 1 合入后槽位，重审接口后才动
 生产实现、重型编译、Chrome/GPU/Android。
+
+## 阶段 2：固定后端能力与原生路径实现（2026-12-08）
+
+合入 Track 1 基线 `8f4e78f1`（merge `ccb1eb86`），保留阶段
+1 素材提交 `79c1b2a8`。以下新证据均来自独立外部目录
+`/private/tmp/podish-astc-stage2.eOl6gt/`，旧 Round9/10/Track1
+目录没有写入。0041 输入 Wasm hash 与协调人固定值一致：
+`ea8a9620d4cd30827e5f4c3ac635dc7f3e7a6e4fc4f053ca9347433b6db5ce6c`。
+
+### 实际 capability（不是编译枚举推断）
+
+| 固定后端 | 实际 host/adapter/device 证据 | 选择 |
+|---|---|---|
+| Native ANGLE Metal | pinned `3a08fe158c95`，真实 Metal GLES 3.0 context；host LDR + 28 格式 | 保留宿主压缩，不编译新 decoder |
+| Native Zink | qualified Mesa 25.0.7、KosmicKrisp Vulkan 1.4；真实 ICD physical feature `textureCompressionASTC_LDR=1`，28/28 optimal format flags `0x1d401` (sampled/linear-filter/blit-src 全有)，host GLES 3.0 LDR + 28 格式 | 保留宿主压缩 |
+| Browser ANGLE WebGPU 0041 | 实际 Chrome adapter 同时有 `texture-compression-astc` **和** `texture-compression-unaligned`；装置仅获 swizzle，GL ASTC format 0、compressed upload export undefined | RED |
+| Browser ANGLE WebGPU 0042 | pinned emdawn 声明并实际向 adapter 请求这两个可选 feature，返回的 device.features 均含两项。实际 ANGLE GL LDR 扩展及 28 格式 | 原生 GPU 压缩，不额外引入软件回退 |
+| Browser 缺任意必要 feature | 完整 LDR 扩展不广告。控制组正常创建一个真实 WebGPU device，显式不授两项（不改 feature 返回值）；actual device features 缺失、0 ASTC formats、无 LDR，ASTC 上传 INVALID_ENUM | 如实 unsupported；未宣称不具备 feature 的实机已转为软件支持 |
+
+`angle-caps.json`、`zink-caps.json`、`vulkan-caps.log`、
+`browser-caps.log` 和 `browser-astc-gated.log` 均保留。
+固定 Native libraries SHA-256（libEGL / libGLESv2 / qualified Zink /
+KosmicKrisp）分别为
+`f92a6b403e5c736b635afaf19ca97d6a205ee8bd59582c56338d85be05b955d8`、
+`f057bd5ddbb8938ad5fa147b912224c210deb5047814b5205c2c77315709e08a`、
+`6d744b393e6970d9c987157f4c75d3903a92ab5850f4787bab3a99b0169f6714`、
+`519503231ebd3690995742631306d919e6784a6dad37337834ccb7cc898442ed`。
+宿主还可返回自己的额外 HDR/sliced 3D 扩展；guest Native 不把这些
+名称一并转发。未宣称完整 HDR、TEXTURE_3D 或 cube-array GLES 3.2
+能力。
+
+### 实现与真实 RED/GREEN
+
+- Native 保留 generated 压缩 API 和 host implementation，只补
+  `AngleDevice.Marshalling.cs` 的 exact LDR extension allowlist。
+  首次候选只处理 LinearReader 后，真正 Native headless GLES
+  两端仍返回 LDR=0/format=28（`guest-angle.log`、
+  `guest-zink.log` 均失 1）。正常 pbuffer context 的
+  LinearReader 为空，原 String/IndexedString 两处 early-return
+  隐藏 extension；改为普通 native 与 LinearReader 都可查
+  host ASTC，并保留 Managed context 和其他 legacy 扩展原范围。
+  `guest-*-retry.log` 两端实际 guest 28 格式通过。
+- Browser 使用 Track1 的 `GlesOp` 和输入-only direction，
+  新导出四个 compressed image/subimage 入口（85/86/211/212
+  原 ABI 不变），按 14 footprint checked 16-byte block count
+  验证 signed dim/imageSize 后才复制。CPU pointer 仅用于 guest
+  copy，wire 对 CPU pointer 清零，真实 PBO binding 则传 32-bit
+  offset（含 0），JS 替换 CPU payload 为实际 Wasm scratch pointer。
+  64 MiB CPU texture bound 只用于这些 texture commands，其他
+  command limit 不扩；失败取得 GL error，原 raw E2BIG/ENOMEM
+  语义保留。四项输入-only 不做 SAB copy-back。
+- ANGLE patch `0042-enable-native-webgpu-astc-ldr.patch` 接续
+  0041，不改 CPU noncompressed unpack skip。实际 device feature
+  门控 texture caps；native ASTC mapping 直接用 intended 元素，
+  不依赖未实现通用 format fallback；仅 texture binding/copy，
+  no render target usage，ASTC row count 与 bytesPerRow 正确
+  （256-byte mapped copy alignment），partial edge copy extent
+  block-round，逻辑尺寸保持 NPOT。TextureWgpu 真正 stage compressed
+  image/subimage 和 immutable allocation。PBO 沿用 BufferWgpu
+  已有同步 readRange，和 CPU pointer 路径分开。ANGLE frontend
+  仍做完整格式、目标、subimage 等校验。
+- 首个真正 device features GREEN 模块仍在 compressed image
+  首次调用发生 null indirect function（`browser-astc-first.log`
+  / `browser-astc-debug.log`）：自动生成的 ASTC fallback 列表
+  进入未实现的 initImageFallback，actual format 为 NONE。
+  显式选 native ASTC backing 后直接 28 格式 + layered/PBO
+  通过；扩大用例发现 mutable 5×4 base draw 后增加 mips 得
+  ASTC error magenta（`browser-astc-final.log`），0034 特意跳过
+  压缩旧级保存。0042 仅解除 ASTC 的这一排除，并保持原 logical
+  check 后 block-round 实际 texture-to-texture copy。相同用例
+  重跑全部 28 constant/gradient + mutable + 4K GREEN。
+- 对缺 ASTC/unaligned 的浏览器不引入软件 fallback，因为本机能力
+  已完整原生且软件路径要另外评估 profile/精度/内存和架构。
+  新代码无生产 decoder；astcenc 只用于测试素材的独立参考工具。
+  0041 基线 ES3 GL_FORMATS 已列出十种 ETC2/EAC，但实际压缩
+  上传以前未导出；本轮未实现这些格式，Browser dispatcher 对
+  非 ASTC 格式拒绝，不能宣称 ETC2/EAC/BC 已修复。
+
+### 独立素材、干净构建和新实测
+
+原 56 个 void-extent 样本通过 pinned astcenc decoder 独立逐像素
+检查。参考 CLI 源由 ANGLE DEPS pin
+`2319d9c4d4af53a7fc7c52985e264ce6e8a02a9b`
+（Apache-2.0），独立 `astcenc-neon` SHA-256
+`34cc201cbbda80109555b5b893f25b3a620e3132e365ca93aa7d0a46284c3cdc`，
+不链接到 production/module。每 footprint 分别 `-cl/-cs`
+medium，固定 `-j 1`，`-dl/-ds` 得 28 个非恒定块 gradient
+reference（均验证不是仅 void extent），RGBA8 按前置 ±1 LSB
+门禁；reference manifest SHA
+`9677b9b488ce75673f6883c80a46b02c354572c1ae5a9d8316ad4a7d3c15d3a0`。
+首次 CLI 常量验收的 TGA 逻辑行序误翻转被如实保留
+(`reference-first-red`)；以已知独立常量矩阵确认容器的首块行
+映射到 CLI 逻辑首行、在 GLES 是 y=0，修正仅在测试转码方向。
+输出是用户自生成原图和压缩参考，不含第三方游戏素材。
+
+0042 从只读 0041 源新 clone 按仓库 patch 应用，与候选源码
+逐文件 diff 相等；fresh 294 个 ANGLE object 从无 obj 的
+`wasm-angle-clean` 目录完整编译，fresh .NET Browser publish
+使用固定 1.5m AArch64 archive（没有在此专项改变 CPU 原生模块）。
+Native CLI 3m 常量/host 新 build 和后续 native GL allowlist
+修正重编均 exit 0。终版：
+
+| 实际运行产物 | SHA-256 |
+|---|---|
+| ANGLE 0042 Wasm | `b90be26e93fd3bc8feb537f62b44f565ce29b5013b40f8ac4c6621b59ecdc711` |
+| ANGLE 0042 JS | `e40ef76c4f254391fb9798477fac01e58b8967d758d7f468ecb9633c82e8ef8e` |
+| GLES manifest | `be09ae6848337cc7c35553a8ab91e8e318ea5755e62c2ee7d6fdddc248e07a6c` |
+| dotnet.native Wasm | `591f34fe5e68526c798a3a1551aed0615a7afe2b62c4334a7116cce24884f33e` |
+| Podish.Browser Wasm | `4a5411cf61630d587e6b643c23f06f594fca99d9b27ce822e93c79702b8cee3a` |
+| Podish.Browser R2R | `5c67b1bd0b87be212596e296273036c7f159324cc4bf04dab25fda06f85a62ea` |
+
+ANGLE Wasm 3,950,318 bytes，相比 0041 3,947,617 bytes 增
+**2,701 bytes (0.0684%)**，GPU 原生压缩没有 RGBA8 解压
+side allocation。独立 standalone 的 Native 双后端和 clean module
+Browser 各 exit 0，实际 AArch64 guest Bionic/Native 两端和
+Browser generated thunk actual worker/GPU 各 exit 0。所有支持
+路径 28 constant formats、逐像素 NPOT/edge subimage、
+non-default unpack ignore、invalid alignment/size/mismatch
+保留原图、完整手工 mip chain、immutable、PBO、array/cube、
+mutable mip growth/redefinition、非恒定梯度全部通过；28/28
+nonconstant reference 每种最大误差 **1 LSB**。
+Native 完整 guest 用例额外包含 linear 插值与 repeat，Browser
+同一 C 用例也通过；Browser standalone 主要验证各
+compressed commands 的采样与 mip lifecycle，实际 guest
+还执行真实 fence/present。
+
+实际图片：Native 两后端最后一幅 sRGB 12×12 nonconstant
+gradient 对 linear RGBA8 FBO 的 37×29 readback 完全同 hash
+`f6faab2d182221e2d4884f13486b5f80b8aef199a70632425159e2aa0d5a2694`；
+放大 10× nearest 真实图 `angle-readback.png` /
+`zink-readback.png` 的 SHA
+`349fe0dccce76d16a0f059b1ca61a202e750c95bf0fe8e7ee7f9f32207b2ef20`。
+Browser 实际 compositor Canvas `browser-verified/canvas.png`
+SHA `a11ba33b262b81de7ae27039c6236b77c43f332c9f4676549d1536ede1fecd3f`，
+可见最后一次 gradient 以及既有 4K palette 采样区域；
+并非合成 PNG，不能单凭截图代替机械 FBO 比对。
+
+### 4096² 与内存（参考设备）
+
+4096² 4×4/8×8 的原生上传 payload 为实际 16,777,216 /
+4,194,304 bytes，对 image、全尺寸 subimage 分别以不同颜色
+块图做 64×64 多区域 sampling/readback。通过时间为调用返回
+直至后续真实 FBO pixels，非物理帧率。一次测量（ms）：
+
+| 路径 | 4×4 image / subimage through-readback | 8×8 image / subimage through-readback |
+|---|---:|---:|
+| Standalone Native Metal | 2.825 / 1.835 | 0.803 / 0.522 |
+| Standalone Native Zink | 1.771 / 1.360 | 0.737 / 0.635 |
+| Standalone Browser 0042 | 6.90 / 5.20 | 4.00 / 3.10 |
+| AArch64 Guest Native Metal | 11.023 / 10.644 | 3.455 / 8.872 |
+| AArch64 Guest Native Zink | 11.220 / 11.260 | 3.254 / 9.829 |
+
+Browser guest 真实全套通过（exit 0），bounded terminal 截取
+可能滚掉部分性能行；不假设未保留的特定时值。进程树 aggregate
+RSS 每约 0.5 秒采样：Native ANGLE 131.5 MiB (2 样本)、Native
+Zink 148.1 MiB (2 样本)，Browser 1565.4 MiB (15 样本)，
+最小 host available 约 36–37 GiB。因共享页可能重复计数且
+极短 Native 案例会漏过瞬时峰值，这只是参考采样，不是 GPU
+dedicated allocation 或可外推到低内存手机的证明。WebGPU
+native compressed GPU base 理论 16 / 4 MiB，free of 64 MiB
+RGBA8 decompression copy，另有 block-aligned mapped staging，
+实际 driver alignment/metadata 未直接量化，不把估计记为实测。
+真实低内存压力和不具备可选 feature 的物理 GPU/浏览器未实测，
+无软件回退宣称。
+
+### 终版 standalone / 原 wire / 全量 unit 门禁
+
+终版 fresh publish + clean 0042 的 11 个原 WebGPU suites
+（NPOT 2/2、八个 mip scene、Godot ES3 27/27、triangle fan
+4/4、facing 3/3、WGSL 11/11、legacy luminance 2/2、
+sampler array、vertex attributes 7/7、inspector smoke、
+STK focused 5 cases）逐项 exit 0。新的 ASTC standalone
+和 device-withheld gating 也 exit 0。原 strict 4096² RGBA8
+wire 完整 64 MiB image/subimage、4/4 padded unpack、
+实际 67,125,248-byte over-cap raw -7、纹理不变、16 MiB
+非纹理 limit 不变，exit 0；原 Godot ES3 high-pointer/UBO/sync
+wire 精确 RGBA `64,128,191,255`、exit 0。都用同一 clean
+module/fresh publish，而非旧 probe 上的功能推断。
+
+六套 .NET 项目 **6,098 PASS / 1 existing skip / 0 fail**；
+Browser wire arithmetic 33 checks（含 ASTC 4K、NPOT array、
+tiny mip、empty、负值、溢出、非 ASTC 格式）。Node frontend
+**10/10**、Browser touch queue 与 Swift device contract
+通过。Python 229/229（分组逐个 exit 0，LTP 28 项按原
+preinitialized platform cache）。注意首次 graphics-bridge
+旧完整 manifest SHA 断言失败（其他 frozen ABI digests 已通过）；
+仅将测试改为同时验证精确新增四项 signature、新完整 manifest、
+移除四个 ASTC opcode 后旧 manifest 与旧 exports **byte-exact
+hash**，并保留 i386/AArch64 generated thunk digest 与
+inventory digest 的未变断言。原失败日志保留，独立重跑
+graphics-bridge 16/16 PASS。实际 guest i386 全图形未单独
+启动，不从 ABI hash 或 Fiberish.X86 tests 推断 i386 GPU
+runtime 新验收。
+
+### 扩大 PBO 验收发现并修复 Native Zink 独立缺口
+
+不能用前面的 unaligned PBO offset=3 PASS 代替完整扩展。
+扩展最终 fixture 加入 immutable 错误更新（读回不变）、
+non-renderable FBO、PBO offset 0、16 和 3（fresh buffer/texture
+分别测 image 与 subimage），以及 Browser >4 GiB 真实 guest
+CPU pointer。Native Metal 和 Browser 扩大用例先 GREEN，
+固定旧 Zink host 与真实 guest 的 offset=0 产生洋红而 GL error=0，
+失败留在 `extra-host-zink.log` / `extra-guest-zink.log`。
+独立隔离组 `zink-pbo-isolation.log` 在每次 fresh buffer 情况：
+
+| PBO offset (bytes) | 固定旧 Zink image / subimage | 新 Zink 真实结果 |
+|---:|---|---|
+| 0 | (255,0,255,255) / 同 | (80,64,208,96) / 同 |
+| 16 | (255,0,255,255) / 同 | (80,64,208,96) / 同 |
+| 3 | (80,64,208,96) / 同 | (80,64,208,96) / 同 |
+
+全部调用 GL error=0；错误与 16-byte block 对齐有关，而非 buffer
+复用。Mesa pinned `st_CompressedTexSubImage` 的 fast path
+对齐时把 ASTC block reinterpret 为 R32G32B32A32_UINT
+render target 并 blit，非对齐则走已有
+`_mesa_store_compressed_texsubimage`。因此新增 Apple Zink
+packaging 专用 `mesa-astc-pbo-block-copy.patch`：仅 ASTC
+layout 跳过这一 PBO blit，仍用 Mesa 原映射/紧密 block copy
+保存原压缩 texture；不是 CPU ASTC decode，不更改其他压缩格式、
+Vulkan capability、全局 render/transfer 路径或 guest ABI。
+`prepare-host-zink.sh` 内容寻址 source ID 含该 patch。
+固定 Mesa 25.0.7 tar SHA
+`592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6`，
+fresh 944 objects 编译+framework 签名 exit 0，新
+`PodishHostZink` SHA
+`04f408a34ab697e7c847ae53322e9b42157d1c1beff92c3668d0eb59c6371def`，
+16,0 MB 级 framework executable（与 qualified 旧版均为
+15,994,864 bytes，无新依赖）；KosmicKrisp ICD 不变。
+只验证 macOS host，未推断 iOS pass。使用旧 host library 的
+PBO aligned 路径不合格；最终部署必须使用重新构建并通过此门禁
+的 Zink host。
+
+最终同一扩展 C fixture `native-astc.c` 重跑：
+`host-angle-pbo-final.log`、`host-zink-pbo-final.log`、
+`native-angle-pbo-final.log`、`zink-final-wire.log` 和
+`browser-final-wire.log` 全 exit 0。新六项 fresh PBO image/
+subimage 0/16/3 皆逐像素 PASS，28 constant、NPOT filter/repeat、
+edge/negative/immutable/FBO、all mips、mutable array/cube、
+大图与独立 28 nonconstant 参考全通过；Native 双后端最后
+readback SHA 仍同前，实际 Browser final canvas SHA
+`52d638e907364c1b9affa388c0212de1cf5cef5b6ab438fd1fb47c2cdc7726c5`。
+原 Native headless GLES2/3 glyph/range/mip/opaque 等双后端
+gate 也通过（Zink patched host 重跑），仅更新原 ES3 fixture
+空 extension 的断言为 **实际 28 enum 全部出现才恰好一个
+LDR 名称**，indexed 检查和越界 INVALID_VALUE 保持，其他
+版本/功能断言不改。新增 frontend 受控 SAB RangeError
+测试验证四项 CPU 压缩 op 都返回原 ENOMEM（不声称真实 RAM
+压力已测）。
+
+完整 PBO 增量后最终 guest 4096 through-readback ms：
+
+| 实际运行路径 | 4×4 image / subimage | 8×8 image / subimage |
+|---|---:|---:|
+| Native ANGLE | 11.246 / 10.791 | 3.511 / 9.595 |
+| Native Zink（新 patched Mesa host） | 9.437 / 10.186 | 2.964 / 9.381 |
+| Browser 0042 actual wire | 27.390 / 18.620 | 5.335 / 5.280 |
+
+新增 Zink、Browser 进程树 sampled aggregate RSS peak
+232.2 MiB (3 样本) / 1541.0 MiB (16 样本)，说明同前的
+sampled RSS 限制；不是单一纹理真实 dedicated VRAM。
+native GPU 压缩基础级仍为 16 / 4 MiB payload，无软件解码
+额外 64 MiB RGBA8 副本。软件 fallback 仍明确未交付。
+
+### 联合全系统与原游戏（严格门禁不放宽）
+
+P02（历史 qualified Round7 image；原 runner）：ANGLE 一次
+exit 1，NO_TOUCH_TARGET，55 个 phase1 app readback
+日志但 60 GPU transfer，SystemUI boot/phase1 单 PID 无
+failure events，后续 checkpoints 未建立。旧固定 Zink 一次
+exit 1，3/3 pixel+barcode、guest lifecycle、SystemUI 单 PID、
+121 GPU transfer，但严格 producer 55+1+60 不是 60+1+60。
+后发现 aligned PBO bug，换新 Mesa host 的唯一新 P02 尝试
+仍 exit 1/NO_TOUCH_TARGET，55 phase1 logs+60 GPU、SystemUI
+后续 checkpoints 未建立，无 observed failure events。
+Track1 的 dc51bcae/Q03 同样 NO_TOUCH_TARGET 及 Round7 失败
+已经有保留；不将 runner 限制武断归因于 ASTC，也不据此宣称
+P02 PASS，不继续无限重复或改 gate。
+
+Browser P03 第一次原 runner + independent audit 均 exit 1；
+60+1+60 完整严格、真实 Canvas touch DOWN/UP（无 guest control
+fallback）、phase1/phase3 现有像素/条码通过、463/463
+whole-display queue，但缺 touch.png，严格 3/3 不成立。
+fresh serial retry 原 runner/audit 仍 exit 1；60+1+60、真实
+touch、touch/phase3 通过，phase1 实图 view top y=206 而旧
+TOUCH_TARGET y=184，和 Round8/9 历史 22 px inset 一致；
+center RGB 匹配而 barcode 错用坐标采到 center 色，严格 2/3，
+510/510 whole-display（都不是 per-app FPS）。保持第一次和
+retry 失败证据，不换 checker 或放宽阈值。**两次实际 HOME**
+background PNG 固定 ROI [96,108,864,459) 均 0/269,568 纯黑、
+986 种 RGB、crop SHA
+`ba9744dff27e872336212fdc232999933bda0d4d052095b7fd7fd8d6aca4c278`
+与 Round10 正常 stock wallpaper reference 完全一致。
+第二次实际 background PNG SHA
+`b04f407266e001889e38ae16a4b46fb3aeafaf034a571a339f6eb7ac2964756d`，
+非 host 合成背景。
+
+Godot Squash 原 signed APK、同一 fresh Browser runtime，
+实际原 normal-control runner exit 0；人工复核真实 active
+白地+橙色玩家+Score、gray game-over 和可读 Retry 文案，
+预先定义 focus-checked guest Enter actual input RC0 后重见
+活跃白地与玩家。三张实际图 SHA：
+`early-05.png 476078a228dd7be83baf6cb462c903fa34ffe5efa2348c095b6bd9996b499b93`、
+`early-08.png eed187cc23eb494b6b172e8fefc432f2c34b096c0653fd7e6ea6bfaeceede055`、
+`early-22.png ecda4cf0e0a12feac8c77e0989ef41034440381afcf0e5b838a00bbff2de875c`。
+这是真实游戏场景/重开验证，不是 performance/FPS 证明。
+
+Luanti 原 signed APK，实际原 scene runner exit 0：
+`scene-00.png` 主菜单完整 Logo/文字/真实 gear
+SHA `e6fd1d39240f90c563b0ed8eafff166b089e1ee0fe2058572fe3919422b84b59`；
+只批准实际截图 gear ROI，runner 验证 stable region 后真实
+Canvas tap (768,114)；`scene-01.png` 清晰 Settings、Accessiblity/
+Controls、Font size、GUI/HUD scaling，SHA
+`75f28150cb79d58db0b7a39fa2dca09b5ee53f5d47b568e16e44ab13b6efc53e`。
+人工复核 finish，无 network game/assets 下载，不宣称世界 gameplay。
+
+STK 1.5 原 APK，原 scene runner exit 0。先实际 loading
+refresh 无输入；方向盘 Control Apply、拒绝 Internet add-ons、
+跳过 tutorial、实际 Singleplayer 共四次真实 Canvas tap；
+main menu 完整 Logo / Story Mode / Singleplayer / Addons /
+toolbar，随后 `Choose a Kart` 可见有纹理 Tux 3D kart、
+stats bars 和选项角色图标。人工复核 finish，未开始赛道，
+不重复 90s race 性能 protocol。关键 PNG SHA：
+`scene-01.png 277f742a9a3b667ace772ab4b3779a1f33d3bc267fd3dae801d78859e71f3d8c`、
+`scene-04.png 4f687dd8ab66a131fab73b7767a1b6c1ed29cce0624048c2cf9c20ccfab6cf2a`、
+`scene-05.png 615456be4ac30ccc22325fa927214bfa99c33f6de39731b5dbdfdd8b07de4b5d`。
+
+Shattered Pixel Dungeon 3.3.8 原 APK，原 scene/Q03 runner
+exit 0。第一次 translucent Enter target 实时 region 变化
+拒绝输入（保留 target_changed_no_touch）；新实际稳定入口
+图标 tap，进入 Choose Your Hero/Warrior、Start、Continue，
+第一层实图 `scene-05.png`。真实 Canvas move left 和 up，
+地形/楼梯分别右移和下移 32 px，实图 `scene-07.png`。
+预先定义的 heartbeat 30/30 guest HOME hold 运行，正常
+guest KEYCODE_HOME RC0，实际 stock wallpaper
+`q03-scheduled-home.png` SHA
+`a67ddff21628d805987604559f41a6a34c01d42b5fe127b0566608ce014b4b6d`；
+同一固定 ROI crop hash 与前两次 P03/Round10 **exact**，
+986 RGB、zero black。生命周期实际 foreground→home→
+foreground、pause/stop/new resume、scheduled reentry RC0、
+Q03_SCHEDULED_COMPLETE；HOT `scene-08.png` 与 pre-HOME
+同一 Warrior/地图位置。随后真实 Canvas up/right 两步，
+`scene-09/10.png` 地形按方向偏移且出现新可见地图，
+人工检查后 finish，未见相关 fatal/platform crash events。
+关键 PNG：
+
+| 场景 | SHA-256 |
+|---|---|
+| 初始一层 scene-05 | `abbf714fc2af4f03971d212a18ce10b3b36e8ab28c920469450138adf170d878` |
+| 第二步后 pre-HOME scene-07 | `dc980a8b7b2866d93d832c25b9cd9760d27c4df5fb77c30910210f618ca3010d` |
+| HOT same position scene-08 | `21b9a08a07af5075e4f676d73a0529bc12569b1274a233f4e8e1f8b07a157b5d` |
+| HOT 后 up scene-09 | `de197d557559a405083ccf554728bfc85f73d02f3ac01d12abf3326df4cfc27f` |
+| HOT 后 right scene-10 | `a14149b1d71c90e7fc9cb21b303843d24f974ddc02069456ad067fb88fd54803` |
+
+这四款 game 使用同一前述 `clean-publish/wwwroot` 和
+0042 Wasm 固定 hash，全部原签名 APK，原 runner 和实际
+画面验证（Godot 实际 Enter、其余 game interaction true
+Canvas touches，SPD HOME 阶段预定义 guest lifecycle
+command 明示）。这些是 short visual/interaction regression，
+并非证明各游戏实际使用了 ASTC upload 或物理 FPS；
+游戏没有替代真实 ASTC fixture。无完整玩法/耐久性能宣称。
+
+### 旧 Zink override fail-closed qualification
+
+最终进一步避免只信旧宿主 extension 的问题：Apple
+Mesa ASTC PBO patch 中 link-time implementation
+revision 1，由 host bridge 新导出
+`podish_zink_astc_pbo_block_copy_revision` 包装（不修改
+guest GLES ABI；编译新 bridge 但未应用真正 Mesa patch 会
+缺对应链接符号）。`HostGlLibrary` 只在 Zink marker=1
+且本 context 实际 native LDR extension 存在时才转发 LDR；
+Metal 仍只依据其真实 native string。显式选择旧 Zink
+library 的普通 GLES 保持可用，但遮蔽 28 ASTC enum
+（四个 GL 数值 getter 类型一致），拒绝 ASTC compressed
+image/subimage/storage with GL_INVALID_ENUM，不做假成功，
+其他格式原样。对于从未具备 GPU ASTC 特性的宿主，该实现
+marker 当然不产生新的 capability。
+
+最终带 marker 的新 package （fresh 944 object，
+source ID `aca1df3b21fc...`）与 CLI publish exit 0，
+最终 Zink executable SHA
+`95e28a9502951c3c35e08041291ac1a18fa2180e5f27c2ad232b4a1ab575f475`，
+仍使用原 ICD，Mesa block-copy 修复语义与前一候选一致。
+使用真正旧固定 Zink library 的 AArch64 guest
+`legacy-unsupported-guest.log` exit 0：
+LDR=0/ASTC formats=0、Boolean/Float/Int/Int64 enum/count
+一致、合法 ASTC image/storage INVALID_ENUM。新 qualified
+Zink 和原 Metal 的真实 AArch64 guest 全套通过
+(`qualified-zink-guest.log`、`qualified-angle-guest.log`)，
+28 nonconstant references 每项 max 1 LSB，所有 PBO
+及 4K 不退化。新 host marker 没有改变 Browser ANGLE/JS/GLES
+wire 路径；游戏记录精确保留上一 fresh Browser runtime，
+不会把未重新执行的每款游戏声称为后续 native-only
+capability gate build 的独立运行。
+
+### 最终 fresh publish 与 regression
+
+最终 Native qualification 改动后重新运行全部 Native headless
+（ANGLE、新 Zink、旧 Zink override，exit 均 0）、直接 EGL
+像素以及 AArch64 Guest ASTC 全矩阵。最终 standalone module
+仍是 clean 0042 build；随后 fresh publish `qualified-publish/wwwroot`：
+
+| Artifact | SHA-256 |
+|---|---|
+| dotnet.native.wasm | `591f34fe5e68526c798a3a1551aed0615a7afe2b62c4334a7116cce24884f33e` |
+| Fiberish.Core.wasm | `bdc8c4903f2f97cc41f10029a5b1d2ab078ff23576d0dd758951d9570ace65a6` |
+| Podish.Browser.wasm | `9b7dcba25759d60bd0beda9a29eab4f89591e82c8b584bdb20b18fe2fb9e3fc4` |
+| Podish.Browser.r2r.wasm | `f08f60dd0f1efcbca0bf00b1e6d93f748834c69102ec3716f80b4adbbe452f09` |
+| angle-webgpu.wasm | `b90be26e93fd3bc8feb537f62b44f565ce29b5013b40f8ac4c6621b59ecdc711` |
+| angle-webgpu.mjs | `e40ef76c4f254391fb9798477fac01e58b8967d758d7f468ecb9633c82e8ef8e` |
+| gles-commands.mjs | `be09ae6848337cc7c35553a8ab91e8e318ea5755e62c2ee7d6fdddc248e07a6c` |
+
+最终实际 Browser AArch64 Guest ASTC 全套 exit 0，
+`browser-qualified/console.log`：28 独立 nonconstant
+reference max 1 LSB，实际 4096² 4×4 image/subimage
+28.490/19.470 ms，8×8 5.605/5.080 ms。原 ordinary 4K
+（含 padded 64 MiB）、ES3 实际 Guest wire 均 exit 0。
+原 11 个 WebGPU suites（facing、Godot ES3/WGSL、
+inspector、legacy luminance、eight mips、NPOT、sampler
+array、STK focused、triangle fan、vertex attributes）最终
+11/11 exit 0。各自 .exit、.log 保留于 `probes-qualified/`；
+并非以新的 ASTC fixture 代替原门禁。
+
+最终 `qualified-dotnet/` 与 `qualified-unit/` 全部 exit 0：
+六 .NET test projects 共 6098 passed、1 既有 skipped、
+0 failed；独立 33 wire checks；Python 共 229 tests；
+Node 10 tests；Browser touch queue、Swift contract typecheck
+均 PASS。最终 `qualified-final.log` 记录串行执行顺序。
+
+### 最终 P03 严格通过与收口
+
+第三次也是最后一次 P03 使用上述最终 qualified fresh publish，
+完全不修改原 runner/independent audit。两个 exit 均 0，
+`p03-final-audit.log` / `p03-final/independent-p03-audit.json`：
+**PASS_EVIDENCE_GATES**，module SHA 与 clean 0042 一致；
+严格连续且 monotonic producer 60+1+60；真实 Canvas touch
+delivered=true、guest control delivered=false；三张
+960×540 capture 实际 center/barcode 3/3 PASS；display queue
+411 submit / 411 complete（不是 app FPS）；SurfaceFlinger
+desired/actual/ready rows 为 60/61/60，不能从这里推导完整持续
+presented frames。
+
+| Capture | SHA-256 |
+|---|---|
+| phase1.png | `d06dc4314e73957ed0925ca87fc70624fb23dd1835103c6f90e2636e61aa4dc7` |
+| touch.png | `df862e2b2bd9e613d2ebbd79b019309b69b330065350c2c63831abe2ea2b45ea` |
+| phase3.png | `0f6ae806df8087f1271ac01aed705b89522176bcc528c25d2ef20b4773a2a6c2` |
+| background.png | `202df8666caf75345a32eb4950ef57741f435149cf31d72e4fa77fdb624b0748` |
+
+最终四张实图人工复核：phase1 浅色、触控后蓝紫、phase3
+深绿且 barcode 各正确；HOME 有 stock wallpaper、搜索栏
+和导航条，不是黑桌面。实际 background ROI
+[96,108,864,459) RGB hash
+`ba9744dff27e872336212fdc232999933bda0d4d052095b7fd7fd8d6aca4c278`，
+986 colors、zero black，exact Round10、此前 P03 与 SPD HOME。
+保留前两次 P03 失败（missing touch capture / stale geometry），
+不更改历史证据和门禁。P02 本轮严格结果仍非 PASS（见上），
+不以 headless、P03、游戏短验收或已知 runner 限制代替，
+也不将任何全系统/性能缺口称为通过。
+
+最终输入校验 `final-fixed-inputs.log`、`final-input-sha.log`
+全部 OK：0041/0040 固定 module、旧 native host/ICD、
+Q03/Browser rootfs/layers、签名 APK、原 compositor/CPU archive
+等未变化。原 guest-facing host-info checker 扩展到最终 ASTC
+实际 Guest 输出，`final-host-info.log` 为
+`CLEAN_NO_HOST_INFO`（branch diff + 61 guest-facing 文件/流）。
+本专项只提交生产源码、patch、small fixtures 源码及本报告；
+新 build/test 证据统一留在独立外部目录，不提交二进制。
+
+结论：在本次真实 Apple host 上，qualified Native Zink、原
+Native ANGLE Metal、具备两项所需 WebGPU device feature 的
+Browser ANGLE 28 ASTC LDR formats 均有真实独立像素、
+CPU/PBO compressed image/subimage、immutable、mip、
+layered/array/cube、4K 与错误门禁证据。三者使用原压缩格式，
+没有生产软件解码器。旧 Zink 或缺少所需 feature 的 Browser
+不广告扩展/格式，诚实 unsupported。未测 i386 实机整套图形、
+其它 GPU/iOS、极低内存压力；不主张 ASTC HDR、3D ASTC、
+其他压缩格式新增支持或实际游戏 FPS。P02 全系统严格 runner
+缺口仍须单独追踪。

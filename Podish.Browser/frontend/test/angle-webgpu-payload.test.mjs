@@ -39,7 +39,9 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
             assert.deepEqual(payload, expected);
         };
         for (const op of [GlesOp.GlTexImage2D, GlesOp.GlTexSubImage2D,
-            GlesOp.GlTexImage3D, GlesOp.GlTexSubImage3D, GlesOp.GlBufferData, GlesOp.GlBufferSubData]) {
+            GlesOp.GlTexImage3D, GlesOp.GlTexSubImage3D,
+            GlesOp.GlCompressedTexImage2D, GlesOp.GlCompressedTexSubImage2D,
+            GlesOp.GlCompressedTexImage3D, GlesOp.GlCompressedTexSubImage3D, GlesOp.GlBufferData, GlesOp.GlBufferSubData]) {
             reply = 0;
             invoke(op, initial, 0);
             reply = -12;
@@ -54,6 +56,21 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
             GlesOp.GlDeleteBuffers, BrowserGlesContract.ClientIndexRange, 9999]) {
             reply = 42;
             invoke(op, output, 42);
+        }
+
+        // Recoverable allocation failure in the compressed CPU staging path
+        // must return ENOMEM, without posting a worker command or modifying
+        // the guest payload. This is a controlled failure, not a RAM stress test.
+        const SharedBuffer = globalThis.SharedArrayBuffer;
+        try {
+            globalThis.SharedArrayBuffer = class {
+                constructor() { throw new RangeError("test staging allocation failure"); }
+            };
+            for (const op of [GlesOp.GlCompressedTexImage2D, GlesOp.GlCompressedTexSubImage2D,
+                GlesOp.GlCompressedTexImage3D, GlesOp.GlCompressedTexSubImage3D])
+                invoke(op, initial, -12);
+        } finally {
+            globalThis.SharedArrayBuffer = SharedBuffer;
         }
 
         // Failed worker status must not copy back even for an output command.

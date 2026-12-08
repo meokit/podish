@@ -318,6 +318,12 @@ internal static partial class BrowserAngleGles
             return 0;
         }
 
+        private int FailTextureSource(Current current)
+        {
+            ClientError(current, GL_INVALID_OPERATION);
+            return -(int)Errno.EFAULT;
+        }
+
         private int SetClientAttribute(Current current, ReadOnlySpan<ulong> a, Span<uint> args)
         {
             uint index = args[0], size = args[1], type = args[2], stride = args[4];
@@ -629,6 +635,39 @@ internal static partial class BrowserAngleGles
                     source = a[2];
                     size = args[0] == GL_COLOR ? 16 : 4; // GL_COLOR vs depth/stencil
                     break;
+                case GlCompressedTexImage2D: case GlCompressedTexSubImage2D:
+                case GlCompressedTexImage3D: case GlCompressedTexSubImage3D:
+                    // The last scalar is imageSize, followed by the CPU data
+                    // pointer or (with GL_PIXEL_UNPACK_BUFFER) a buffer offset.
+                    bool sub = op is GlCompressedTexSubImage2D or GlCompressedTexSubImage3D;
+                    bool layered = op is GlCompressedTexImage3D or GlCompressedTexSubImage3D;
+                    int warg = sub ? (layered ? 5 : 4) : 3;
+                    int farg = sub ? (layered ? 8 : 6) : 2;
+                    int szarg = layered ? (sub ? 9 : 7) : (sub ? 7 : 6);
+                    int ptrarg = szarg + 1;
+                    int w = (int)args[warg], h = (int)args[warg + 1],
+                        layers = layered ? (int)args[warg + 2] : 1;
+                    if (w < 0 || h < 0 || layers < 0 || (int)args[szarg] < 0)
+                        return ClientError(current, GL_INVALID_VALUE);
+                    long expected = BrowserGlesWire.AstcBytes(args[farg], w, h, layers);
+                    if (expected < 0)
+                        return ClientError(current, GL_INVALID_ENUM);
+                    if (expected != args[szarg])
+                        return ClientError(current, GL_INVALID_VALUE);
+                    if (_contexts.GetValueOrDefault(current.Context).Version >= 3 &&
+                        GetInteger(current, GL_PIXEL_UNPACK_BUFFER_BINDING) != 0)
+                    {
+                        if (a[ptrarg] > uint.MaxValue)
+                            return ClientError(current, GL_INVALID_VALUE);
+                        break; // checked, real buffer offset; no CPU allocation
+                    }
+                    source = a[ptrarg];
+                    args[ptrarg] = 0; // never forward a guest pointer
+                    if (source != 0)
+                        size = expected;
+                    else if (sub && expected != 0)
+                        return ClientError(current, GL_INVALID_OPERATION);
+                    break;
                 case GlTexImage3D: case GlTexSubImage3D: // glTexImage3D, glTexSubImage3D
                     // TextureWgpu's pinned upload path ignores unpackBuffer.
                     // Unlike an actual staged CPU payload, a PBO offset would
@@ -700,7 +739,9 @@ internal static partial class BrowserAngleGles
                     break;
             }
 
-            bool cpuTextureUpload = op is GlTexImage2D or GlTexSubImage2D && source != 0 && size > 0;
+            bool cpuTextureUpload = op is GlTexImage2D or GlTexSubImage2D or
+                GlCompressedTexImage2D or GlCompressedTexSubImage2D or
+                GlCompressedTexImage3D or GlCompressedTexSubImage3D && source != 0 && size > 0;
             if (size < 0 || size > (cpuTextureUpload ? MaxTextureUpload : MaxTransfer))
             {
                 // Preserve the raw wire result and also report the bounded
@@ -722,7 +763,10 @@ internal static partial class BrowserAngleGles
                     return -(int)Errno.ENOMEM;
                 }
                 if (source != 0 && !task.CPU.CopyFromUser(source, payload))
-                    return op == GlReadPixels ? ClientError(current, GL_INVALID_OPERATION) : -(int)Errno.EFAULT;
+                    return op == GlReadPixels ? ClientError(current, GL_INVALID_OPERATION) :
+                        op is GlCompressedTexImage2D or GlCompressedTexSubImage2D or
+                            GlCompressedTexImage3D or GlCompressedTexSubImage3D
+                            ? FailTextureSource(current) : -(int)Errno.EFAULT;
             }
             (int Group, uint Name) previousKey = default;
             var previousMapping = op == GlBufferData ? BoundBufferMapping(current, args[0], out previousKey) : null;
