@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Static ANGLE transport qualification</title>
+<canvas id="canvas" width="16" height="16"></canvas>
+<pre id="output">RUNNING</pre>
+<script type="module">
+const output = document.querySelector('#output');
+const worker = new Worker('./probe-worker.mjs', {type:'module'});
+worker.onmessage = ({data}) => {
+    output.textContent += '\n' + data;
+    if (data.startsWith('EXIT ')) worker.terminate();
+};
+worker.onerror = event => {
+    output.textContent += '\n' + event.message + '\nEXIT 1';
+    worker.terminate();
+};
+const canvas = document.querySelector('#canvas').transferControlToOffscreen();
+worker.postMessage(canvas, [canvas]);
+</script>

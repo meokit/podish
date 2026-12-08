@@ -100,4 +100,5 @@
     </ItemGroup>
     <!-- Link-only GPU qualification. The production Worker path remains unchanged. -->
     <Import Project="../android/angle-webgpu/static-link-probe.props" Condition="'$(PodishAngleStaticProbe)' == 'true'"/>
+    <Import Project="../android/angle-webgpu/static-link-transport.props" Condition="'$(PodishAngleStaticExports)' == 'true'"/>
 </Project>
