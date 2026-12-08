@@ -17,26 +17,26 @@
 
 #define GLES_CALLS(X)                                                                                                  \
     X(GetString, GETSTRING)                                                                                            \
-    X(GetStringi, GETSTRINGI) X(GetIntegerv, GETINTEGERV) X(GetFloatv, GETFLOATV) X(GetBooleanv, GETBOOLEANV)          \
-        X(GetInteger64v, GETINTEGER64V) X(GetError, GETERROR) X(CreateShader, CREATESHADER) X(                         \
-            ShaderSource, SHADERSOURCE) X(CompileShader, COMPILESHADER) X(GetShaderiv, GETSHADERIV)                    \
-            X(GetShaderInfoLog, GETSHADERINFOLOG) X(CreateProgram, CREATEPROGRAM) X(AttachShader, ATTACHSHADER) X(     \
-                LinkProgram, LINKPROGRAM) X(GetProgramiv, GETPROGRAMIV) X(UseProgram, USEPROGRAM)                      \
-                X(GenTextures, GENTEXTURES) X(BindTexture, BINDTEXTURE) X(TexParameteri, TEXPARAMETERI) X(             \
-                    DeleteTextures, DELETETEXTURES) X(CompressedTexImage2D, COMPRESSEDTEXIMAGE2D)                      \
-                    X(CompressedTexSubImage2D, COMPRESSEDTEXSUBIMAGE2D) X(CompressedTexImage3D, COMPRESSEDTEXIMAGE3D)  \
-                        X(CompressedTexSubImage3D, COMPRESSEDTEXSUBIMAGE3D) X(TexStorage2D, TEXSTORAGE2D)              \
-                            X(TexStorage3D, TEXSTORAGE3D) X(TexImage2D, TEXIMAGE2D)                                    \
-                                X(GenFramebuffers, GENFRAMEBUFFERS) X(DeleteFramebuffers, DELETEFRAMEBUFFERS)          \
-                                    X(BindFramebuffer, BINDFRAMEBUFFER) X(FramebufferTexture2D, FRAMEBUFFERTEXTURE2D)  \
-                                        X(CheckFramebufferStatus, CHECKFRAMEBUFFERSTATUS) X(Disable, DISABLE)          \
-                                            X(Viewport, VIEWPORT) X(DrawArrays, DRAWARRAYS) X(ReadPixels, READPIXELS)  \
-                                                X(GetUniformLocation, GETUNIFORMLOCATION) X(Uniform1i, UNIFORM1I)      \
-                                                    X(Uniform2f, UNIFORM2F) X(Uniform3f, UNIFORM3F)                    \
-                                                        X(PixelStorei, PIXELSTOREI) X(GenBuffers, GENBUFFERS)          \
-                                                            X(BindBuffer, BINDBUFFER) X(BufferData, BUFFERDATA)        \
-                                                                X(DeleteBuffers, DELETEBUFFERS)                        \
-                                                                    X(GenerateMipmap, GENERATEMIPMAP)
+    X(GetStringi, GETSTRINGI)                                                                                          \
+    X(GetIntegerv, GETINTEGERV) X(GetFloatv, GETFLOATV) X(GetBooleanv, GETBOOLEANV) X(GetInteger64v, GETINTEGER64V)    \
+        X(GetError, GETERROR) X(CreateShader, CREATESHADER) X(ShaderSource, SHADERSOURCE) X(                           \
+            CompileShader, COMPILESHADER) X(GetShaderiv, GETSHADERIV) X(GetShaderInfoLog, GETSHADERINFOLOG)            \
+            X(CreateProgram, CREATEPROGRAM) X(AttachShader, ATTACHSHADER) X(LinkProgram, LINKPROGRAM) X(               \
+                GetProgramiv, GETPROGRAMIV) X(UseProgram, USEPROGRAM) X(GenTextures, GENTEXTURES)                      \
+                X(BindTexture, BINDTEXTURE) X(TexParameteri, TEXPARAMETERI) X(DeleteTextures, DELETETEXTURES) X(       \
+                    CompressedTexImage2D, COMPRESSEDTEXIMAGE2D) X(CompressedTexSubImage2D, COMPRESSEDTEXSUBIMAGE2D)    \
+                    X(CompressedTexImage3D, COMPRESSEDTEXIMAGE3D) X(CompressedTexSubImage3D, COMPRESSEDTEXSUBIMAGE3D)  \
+                        X(TexStorage2D, TEXSTORAGE2D) X(TexStorage3D, TEXSTORAGE3D) X(TexImage2D, TEXIMAGE2D)          \
+                            X(GenFramebuffers, GENFRAMEBUFFERS) X(DeleteFramebuffers, DELETEFRAMEBUFFERS)              \
+                                X(BindFramebuffer, BINDFRAMEBUFFER) X(FramebufferTexture2D, FRAMEBUFFERTEXTURE2D)      \
+                                    X(CheckFramebufferStatus, CHECKFRAMEBUFFERSTATUS) X(Disable, DISABLE)              \
+                                        X(Viewport, VIEWPORT) X(DrawArrays, DRAWARRAYS) X(ReadPixels, READPIXELS)      \
+                                            X(GetUniformLocation, GETUNIFORMLOCATION) X(Uniform1i, UNIFORM1I)          \
+                                                X(Uniform2f, UNIFORM2F) X(Uniform3f, UNIFORM3F)                        \
+                                                    X(PixelStorei, PIXELSTOREI) X(GenBuffers, GENBUFFERS)              \
+                                                        X(BindBuffer, BINDBUFFER) X(BufferData, BUFFERDATA)            \
+                                                            X(DeleteBuffers, DELETEBUFFERS)                            \
+                                                                X(GenerateMipmap, GENERATEMIPMAP)
 #define DECLARE(name, upper) static PFNGL##upper##PROC g##name;
 GLES_CALLS(DECLARE)
 #undef DECLARE

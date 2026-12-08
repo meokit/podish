@@ -163,11 +163,22 @@ def generate():
                     binding = "PixelPackBufferBinding" if method == "Pack" else "PixelUnpackBufferBinding"
                     setup += [f"                var buffered = context.Version >= 3 && GetInteger({binding}) != 0;",
                               f"                var size{i} = buffered" + (f" || a.Pointer({i}) == 0" if optional else "") +
-                              f" ? 0 : {size};",
-                              f"                var b{i} = buffered ? null : guest." +
-                              f"{'Output' if method == 'Pack' else 'Input'}(a.Pointer({i}), size{i}" +
-                              (", nullable: true" if optional else "") + ");"]
-                    native_args.append(f"buffered ? (void*)(nuint)a.Pointer({i}) : p{i}")
+                              f" ? 0 : {size};"]
+                    borrow = name in ("glTexImage2D", "glTexSubImage2D")
+                    if borrow:
+                        width = 3 if name == "glTexImage2D" else 4
+                        # Only ordinary tight RGBA8 CPU inputs; the old transfer
+                        # and pointer handling is retained for all other layouts.
+                        setup.append(f"                using var borrowed{i} = !buffered && size{i} >= GuestMemory.ResidentInputThreshold && "
+                                     f"a[0] == GlToken.GL_TEXTURE_2D && a[6] == GlToken.GL_RGBA && "
+                                     f"a[7] == GlToken.GL_UNSIGNED_BYTE && (ulong)size{i} == (ulong)a[{width}] * a[{width+1}] * 4 "
+                                     f"? TryBorrowTightTextureInput(context, guest, a.Pointer({i}), size{i}) : null;")
+                    setup.append(f"                var b{i} = buffered" + (f" || borrowed{i} != null" if borrow else "") +
+                                 f" ? null : guest.{'Output' if method == 'Pack' else 'Input'}(a.Pointer({i}), size{i}" +
+                                 (", nullable: true" if optional else "") + ");")
+                    native_args.append(f"buffered ? (void*)(nuint)a.Pointer({i}) : " +
+                                       (f"borrowed{i} != null ? (void*)borrowed{i}.Segments[0].Pointer : " if borrow else "") +
+                                       f"p{i}")
                     if method == "Pack":
                         outputs.append(f"                    guest.WriteOutput(a.Pointer({i}), b{i}, size{i});")
                 else:

@@ -325,6 +325,11 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
         return unchecked((long)rawToken);
     }
 
+    // A contiguous native span must stay inside a single pool allocation.
+    internal static bool SamePooledSegment(long firstToken, long secondToken)
+        => ((ulong)firstToken >> PooledReleaseTokenSegmentIdShift) ==
+           ((ulong)secondToken >> PooledReleaseTokenSegmentIdShift);
+
     private static PooledReleaseToken DecodePooledReleaseToken(long releaseToken)
     {
         var rawToken = unchecked((ulong)releaseToken);
