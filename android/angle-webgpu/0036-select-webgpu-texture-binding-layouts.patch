@@ -1,0 +1,236 @@
+diff --git a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+@@ -125,7 +125,7 @@
+     ContextWgpu *context,
+     webgpu::BindGroupHandle *outBindGroup)
+ {
+-    genBindingLayoutIfNecessary(context);
++    ASSERT(mCurrentBindingLayout);
+     const DawnProcTable *wgpu = webgpu::GetProcs(context);
+     const std::vector<gl::InterfaceBlock> &blocks = mExecutable->getUniformBlocks();
+     std::vector<WGPUBindGroupEntry> entries;
+@@ -160,13 +160,15 @@
+ }
+
+ angle::Result ProgramExecutableWgpu::updateSamplerAndTextureBindGroup(const gl::Context *context,
+-                                                                      ContextWgpu *contextWgpu)
+-{
++                                                                      ContextWgpu *contextWgpu,
++                                                                      bool *layoutChanged)
++{
++    *layoutChanged = false;
+     if (mSamplerBindingsDirty)
+     {
+         const DawnProcTable *wgpu = webgpu::GetProcs(contextWgpu);
+
+-        genBindingLayoutIfNecessary(contextWgpu);
++        BindingLayoutKey layoutKey;
+
+         const gl::ActiveTexturesCache &completeTextures =
+             contextWgpu->getState().getActiveTexturesCache();
+@@ -229,6 +231,36 @@
+                 {
+                     sampleDesc.compare = WGPUCompareFunction_LessEqual;
+                 }
++                WGPUTextureSampleType sampleType = gl_wgpu::GetTextureSampleType(samplerBinding.format);
++                WGPUSamplerBindingType samplerType = WGPUSamplerBindingType_Filtering;
++                if (samplerBinding.format == gl::SamplerFormat::Shadow)
++                {
++                    samplerType = WGPUSamplerBindingType_Comparison;
++                }
++                else
++                {
++                    const WGPUTextureFormat actualFormat = textureWgpu->getImage()->toWgpuTextureFormat();
++                    if (sampleType == WGPUTextureSampleType_Float &&
++                        (actualFormat == WGPUTextureFormat_R32Float ||
++                         actualFormat == WGPUTextureFormat_RG32Float ||
++                         actualFormat == WGPUTextureFormat_RGBA32Float) &&
++                        !wgpu->deviceHasFeature(contextWgpu->getDevice().get(), WGPUFeatureName_Float32Filterable))
++                    {
++                        sampleType = WGPUTextureSampleType_UnfilterableFloat;
++                    }
++                    if (sampleType == WGPUTextureSampleType_UnfilterableFloat)
++                    {
++                        samplerType = WGPUSamplerBindingType_NonFiltering;
++                        ANGLE_CHECK(contextWgpu,
++                                    sampleDesc.minFilter == WGPUFilterMode_Nearest &&
++                                    sampleDesc.magFilter == WGPUFilterMode_Nearest &&
++                                    sampleDesc.mipmapFilter == WGPUMipmapFilterMode_Nearest &&
++                                    sampleDesc.maxAnisotropy <= 1 &&
++                                    sampleDesc.compare == WGPUCompareFunction_Undefined,
++                                    "Non-filterable texture requires non-filtering sampler", GL_INVALID_OPERATION);
++                    }
++                }
++                layoutKey.emplace_back(samplerType, sampleType);
+                 webgpu::SamplerHandle wgpuSampler = webgpu::SamplerHandle::Acquire(
+                     wgpu, wgpu->deviceCreateSampler(contextWgpu->getDevice().get(), &sampleDesc));
+                 samplers.push_back(wgpuSampler);
+@@ -252,8 +284,8 @@
+
+         // A bind group contains one or multiple bindings
+         WGPUBindGroupDescriptor bindGroupDesc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+-        ASSERT(mSamplersAndTexturesBindGroupLayout);
+-        bindGroupDesc.layout = mSamplersAndTexturesBindGroupLayout.get();
++        *layoutChanged = genBindingLayoutIfNecessary(contextWgpu, layoutKey);
++        bindGroupDesc.layout = mCurrentBindingLayout->samplersAndTextures.get();
+         // There must be as many bindings as declared in the layout!
+         bindGroupDesc.entryCount      = bindings.size();
+         bindGroupDesc.entries         = bindings.data();
+@@ -517,16 +549,22 @@
+         shaders[shaderType] = mShaderModules[shaderType].module;
+     }
+
+-    genBindingLayoutIfNecessary(context);
+-
+-    return mPipelineCache.getRenderPipeline(context, desc, mPipelineLayout, shaders, pipelineOut);
+-}
+-
+-void ProgramExecutableWgpu::genBindingLayoutIfNecessary(ContextWgpu *context)
+-{
+-    if (mPipelineLayout)
+-    {
+-        return;
++    ASSERT(mCurrentBindingLayout);
++
++    return mCurrentBindingLayout->pipelines.getRenderPipeline(
++        context, desc, mCurrentBindingLayout->layout, shaders, pipelineOut);
++}
++
++bool ProgramExecutableWgpu::genBindingLayoutIfNecessary(ContextWgpu *context,
++                                                          const BindingLayoutKey &key)
++{
++    auto [iter, inserted] = mBindingLayouts.try_emplace(key);
++    BindingLayoutVariant *variant = &iter->second;
++    const bool changed = variant != mCurrentBindingLayout;
++    mCurrentBindingLayout = variant;
++    if (!inserted)
++    {
++        return changed;
+     }
+
+     const DawnProcTable *wgpu = webgpu::GetProcs(context);
+@@ -580,11 +618,6 @@
+     {
+         const gl::SamplerBinding &samplerBinding = mExecutable->getSamplerBindings()[i];
+
+-        const WGPUSamplerBindingType samplerType =
+-            samplerBinding.format == gl::SamplerFormat::Shadow ? WGPUSamplerBindingType_Comparison
+-                                                               : WGPUSamplerBindingType_Filtering;
+-        const WGPUTextureSampleType sampleType =
+-            gl_wgpu::GetTextureSampleType(samplerBinding.format);
+         const WGPUTextureViewDimension viewDimension =
+             gl_wgpu::GetWgpuTextureViewDimension(samplerBinding.textureType);
+
+@@ -593,6 +626,7 @@
+         for (uint32_t arrayElement = 0; arrayElement < samplerBinding.textureUnitsCount;
+              ++arrayElement)
+         {
++            const auto [samplerType, sampleType] = key[bindingIndex];
+             {
+                 WGPUBindGroupLayoutEntry samplerBindGroupLayoutEntry =
+                     WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+@@ -637,7 +671,7 @@
+         samplersAndTexturesBindGroupLayoutEntries.size();
+     texturesAndSamplersBindGroupLayoutDesc.entries =
+         samplersAndTexturesBindGroupLayoutEntries.data();
+-    mSamplersAndTexturesBindGroupLayout = webgpu::BindGroupLayoutHandle::Acquire(
++    variant->samplersAndTextures = webgpu::BindGroupLayoutHandle::Acquire(
+         wgpu, wgpu->deviceCreateBindGroupLayout(context->getDevice().get(),
+                                                 &texturesAndSamplersBindGroupLayoutDesc));
+
+@@ -677,7 +711,7 @@
+     std::array<WGPUBindGroupLayout, sh::kMaxBindGroup + 1> groupLayouts = {};
+
+     groupLayouts[sh::kDefaultUniformBlockBindGroup] = mDefaultBindGroupLayout.get();
+-    groupLayouts[sh::kTextureAndSamplerBindGroup]   = mSamplersAndTexturesBindGroupLayout.get();
++    groupLayouts[sh::kTextureAndSamplerBindGroup]   = variant->samplersAndTextures.get();
+     groupLayouts[sh::kDriverUniformBindGroup] = context->getDriverUniformBindGroupLayout().get();
+     groupLayouts[sh::kUserUniformBlockBindGroup] = mUserUniformBlockBindGroupLayout.get();
+     static_assert(sh::kUserUniformBlockBindGroup == sh::kMaxBindGroup,
+@@ -688,8 +722,9 @@
+                                           ? groupLayouts.size()
+                                           : sh::kDriverUniformBindGroup + 1;
+     layoutDesc.bindGroupLayouts     = groupLayouts.data();
+-    mPipelineLayout                         = webgpu::PipelineLayoutHandle::Acquire(
++    variant->layout = webgpu::PipelineLayoutHandle::Acquire(
+         wgpu, wgpu->deviceCreatePipelineLayout(context->getDevice().get(), &layoutDesc));
++    return changed;
+ }
+
+ }  // namespace rx
+diff --git a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.h b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.h
+--- a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.h
++++ b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.h
+@@ -15,6 +15,7 @@
+ #include "libANGLE/renderer/wgpu/wgpu_pipeline_state.h"
+
+ #include <webgpu/webgpu.h>
++#include <map>
+
+ namespace rx
+ {
+@@ -38,7 +39,8 @@
+     // Recreates the sampler and texture bind group if the sampler bindings are dirty. Texture units
+     // without a complete texture are bound to an incomplete texture.
+     angle::Result updateSamplerAndTextureBindGroup(const gl::Context *context,
+-                                                   ContextWgpu *contextWgpu);
++                                                   ContextWgpu *contextWgpu,
++                                                   bool *layoutChanged);
+     const webgpu::BindGroupHandle &getSamplerAndTextureBindGroup() const
+     {
+         ASSERT(!mSamplerBindingsDirty);
+@@ -123,16 +125,20 @@
+     angle::CheckedNumeric<size_t> calcUniformUpdateRequiredSpace(
+         ContextWgpu *context,
+         gl::ShaderMap<uint64_t> *uniformOffsets) const;
+-    // The layout of the resource bind groups (numbering for buffers, textures, samplers) can be
+-    // determined once the program is linked, and should be passed in pipeline creation. Fills in
+-    // `mPipelineLayout` and `mDefaultBindGroupLayout` if they haven't been already.
+-    void genBindingLayoutIfNecessary(ContextWgpu *context);
++    // A linked GL program can receive textures with different sample types on
++    // successive draws. Cache layouts and their pipelines per binding signature.
++    using BindingLayoutKey = std::vector<std::pair<WGPUSamplerBindingType, WGPUTextureSampleType>>;
++    struct BindingLayoutVariant
++    {
++        webgpu::PipelineCache pipelines;
++        webgpu::PipelineLayoutHandle layout;
++        webgpu::BindGroupLayoutHandle samplersAndTextures;
++    };
++    bool genBindingLayoutIfNecessary(ContextWgpu *context, const BindingLayoutKey &key);
+
+     gl::ShaderMap<TranslatedWGPUShaderModule> mShaderModules;
+-    webgpu::PipelineCache mPipelineCache;
+-    // Holds the binding layout of resources (buffers, textures, samplers) required by the linked
+-    // shaders.
+-    webgpu::PipelineLayoutHandle mPipelineLayout;
++    std::map<BindingLayoutKey, BindingLayoutVariant> mBindingLayouts;
++    BindingLayoutVariant *mCurrentBindingLayout = nullptr;
+     // Holds the binding group layout for the default bind group.
+     webgpu::BindGroupLayoutHandle mDefaultBindGroupLayout;
+     // Holds the most recent BindGroup. Note there may be others in the command buffer.
+@@ -147,8 +153,6 @@
+     // Tracks when a sampler binding has been changed with glUniform1i(). Starts true to ensure the
+     // bind group is created the first time around.
+     bool mSamplerBindingsDirty = true;
+-    // Holds the binding group layout for the samplers and textures.
+-    webgpu::BindGroupLayoutHandle mSamplersAndTexturesBindGroupLayout;
+     // Holds the most recent samplers and textures BindGroup. Note there may be others in the
+     // command buffer.
+     webgpu::BindGroupHandle mSamplersAndTexturesBindGroup;
+diff --git a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+@@ -1251,6 +1251,11 @@
+     {
+         // Update the sampler and texture bind group before processing dirty bits so
+         // DIRTY_BIT_BIND_GROUPS picks up the updated bind group.
+-        ANGLE_TRY(executableWgpu->updateSamplerAndTextureBindGroup(context, this));
++        bool layoutChanged = false;
++        ANGLE_TRY(executableWgpu->updateSamplerAndTextureBindGroup(context, this, &layoutChanged));
++        if (layoutChanged)
++        {
++            invalidateCurrentRenderPipeline();
++        }
+         mDirtyBits.set(DIRTY_BIT_BIND_GROUPS);
+     }
