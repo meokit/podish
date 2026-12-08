@@ -163,7 +163,7 @@ public sealed class GuestResidentInputTests
         var guest = new GuestMemory(env.Task);
         const ulong address = 0x100000;
         int pool = BackingPagePool.PooledSegmentBytes;
-        env.Mem.Mmap(address, pool + LinuxConstants.PageSize, Protection.Read | Protection.Write,
+        env.Mem.Mmap(address, (ulong)(pool + LinuxConstants.PageSize), Protection.Read | Protection.Write,
             MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[texture]", env.Engine);
         Assert.True(env.Engine.CopyToUser(address, new byte[pool + LinuxConstants.PageSize]));
         Assert.Null(guest.TryBorrowResidentInput(address, pool + 1, contiguous: true));
