@@ -16,7 +16,71 @@ import time
 def case(kind, count, variant, amount, trace=True, jit="exact"):
     return dict(kind=kind,count=count,variant=variant,amount=amount,trace=trace,jit=jit)
 
+def overhead_cases(profile, repeats, seed):
+    if profile in ("overhead-host", "overhead-host-smoke"):
+        rng = random.Random(seed)
+        workloads = [(1, 1000), (8, 256)] if profile == "overhead-host" else [(1, 80), (4, 40)]
+        planned = []
+        pair = 0
+        for rep in range(repeats):
+            order = workloads.copy()
+            rng.shuffle(order)
+            for count, amount in order:
+                arms = [("plain", "sync"), ("plain", "cooperative"),
+                        ("marked-immediate", "cooperative"), ("marked-async", "cooperative")]
+                rng.shuffle(arms)
+                for variant, mode in arms:
+                    planned.append(dict(case("host", count, variant, amount, False),
+                        rep=rep, seed=seed+rep, phase="host", warmup=True, pair=pair, mode=mode))
+                pair += 1
+        return planned
+    rng = random.Random(seed)
+    if profile == "overhead-yield":
+        variants = [case("fair", 1, "equal", 300000), case("fair", 8, "equal", 80000),
+                    case("fair", 16, "equal", 80000), case("io", 8, "5ms", 48)]
+    elif profile == "overhead-smoke":
+        variants = [case("fair", 1, "equal", 80000), case("fair", 4, "sys1", 40000),
+                    case("fair", 8, "equal", 40000, False), case("io", 0, "5ms", 12),
+                    case("io", 4, "5ms", 12), case("timer", 0, "10ms", 8)]
+    else:
+        variants = [
+            case("fair", 1, "equal", 300000), case("fair", 2, "equal", 160000),
+            case("fair", 8, "equal", 80000), case("fair", 16, "equal", 80000),
+            case("fair", 4, "sys1", 80000), case("fair", 4, "sys16", 40000),
+            case("fair", 8, "equal", 80000, False),
+            case("io", 0, "5ms", 48), case("io", 8, "5ms", 48), case("io", 8, "burst", 48),
+            case("callback", 0, "5ms", 48), case("callback", 8, "5ms", 48),
+            case("timer", 0, "10ms", 24), case("timer", 8, "10ms", 24),
+        ]
+    planned = []
+    pair = 0
+    def phase(name, work, n, warmup):
+        nonlocal pair
+        for rep in range(n):
+            order = work.copy()
+            rng.shuffle(order)
+            for c in order:
+                modes = ["sync", "cooperative"]
+                rng.shuffle(modes)
+                for mode in modes:
+                    planned.append(dict(c, rep=rep, seed=seed+rep, phase=name,
+                                        warmup=warmup, pair=pair, mode=mode))
+                pair += 1
+    if profile == "overhead-yield":
+        phase("yield-recheck", variants, repeats, True)
+    elif profile == "overhead-smoke":
+        phase("smoke", variants, repeats, True)
+    else:
+        # Cold and repeat controls are kept separate; every formal pair is
+        # run with a real same-worker warmup and balanced randomized order.
+        phase("cold", [variants[i] for i in (0,2,5,7)], 3, False)
+        phase("formal", variants, repeats, True)
+        phase("recheck", [variants[i] for i in (0,2,5,7,8)], 2, True)
+    return planned
+
 def cases(profile, repeats, seed):
+    if profile.startswith("overhead"):
+        return overhead_cases(profile, repeats, seed)
     if profile == "smoke":
         variants = [
             case("io",0,"5ms",8), case("io",2,"5ms",8), case("fair",2,"equal",40_000),
@@ -61,7 +125,7 @@ def process_activity(preexisting_chrome=None):
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("--profile",choices=("smoke","full"),default="smoke")
+    p.add_argument("--profile",choices=("smoke","full","overhead-smoke","overhead","overhead-host-smoke","overhead-host","overhead-yield"),default="smoke")
     p.add_argument("--repeats",type=int)
     p.add_argument("--seed",type=int,default=20261208)
     p.add_argument("--plan",action="store_true")
@@ -71,7 +135,7 @@ def main():
     p.add_argument("--out",type=Path,help="new external evidence directory")
     p.add_argument("--wall-budget-s",type=int,default=720)
     a=p.parse_args()
-    repeats=a.repeats if a.repeats is not None else (1 if a.profile=="smoke" else 5)
+    repeats=a.repeats if a.repeats is not None else (1 if a.profile in ("smoke","overhead-smoke","overhead-host-smoke") else 7 if a.profile in ("overhead","overhead-host") else 3 if a.profile=="overhead-yield" else 5)
     if not 1<=repeats<=10 or not 1<=a.wall_budget_s<=1800: p.error("bounded repetitions/budget")
     planned=cases(a.profile,repeats,a.seed)
     if a.plan:
@@ -131,6 +195,7 @@ def main():
                     with (out/"manifest.jsonl").open("w") as manifest:
                         for index,spec in enumerate(planned):
                             name=f"{index:03d}-{spec['kind']}-{spec['count']}-{spec['variant']}-{spec['trace']}-r{spec['rep']}"
+                            if "mode" in spec: name+=f"-{spec['phase']}-{spec['mode']}"
                             before_case,_=process_activity(preexisting_chrome)
                             case_start=time.monotonic()
                             if time.monotonic()-start>=a.wall_budget_s:

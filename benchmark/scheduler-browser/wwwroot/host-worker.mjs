@@ -91,7 +91,7 @@ self.onmessage = ({data}) => {
             storage = attachStorage(data.storage);
             port = data.guestPort;
             port.onmessage = ({data:message}) => {
-                if (message.type !== "parked" || publishing || spec.kind === "fair" || spec.kind === "timer") return;
+                if (message.type !== "parked" || publishing || ["fair","host","timer"].includes(spec.kind)) return;
                 publishing = true;
                 parkedAtMs = message.atMs;
                 hostParkedReceivedMs = now();

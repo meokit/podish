@@ -30,11 +30,19 @@ public static partial class BrowserBenchExports
     [JSImport("notifyParked", "scheduler-bench")]
     internal static partial void NotifyParked();
 
+    [JSImport("yieldHost", "scheduler-bench")]
+    internal static partial Task YieldHost();
+    [JSImport("waitForInterrupt", "scheduler-bench")]
+    internal static partial Task<int> WaitForInterruptAsync(int mask, int timeout);
+
+    [JSImport("completeHost", "scheduler-bench")]
+    internal static partial Task<int> CompleteHost();
+
     [JSExport]
-    public static string Run(string kind, int count, string variant, int amount, int seed, bool trace, string jit)
+    public static async Task<string> Run(string kind, int count, string variant, int amount, int seed, bool trace, string jit, string mode)
     {
         if (!OperatingSystem.IsBrowser()) throw new PlatformNotSupportedException();
-        return JsonSerializer.Serialize(Program.RunBrowser(kind, count, variant, amount, seed, trace, jit),
+        return JsonSerializer.Serialize(await Program.RunBrowser(kind, count, variant, amount, seed, trace, jit, mode),
             BrowserBenchJson.Default.BrowserTrial);
     }
 }
@@ -52,12 +60,14 @@ static partial class Program
         return new(tick, lo, hi);
     }
 
-    internal static BrowserTrial RunBrowser(string kind, int count, string variant, int amount, int seed, bool trace, string jit)
+    internal static async Task<BrowserTrial> RunBrowser(string kind, int count, string variant, int amount, int seed, bool trace, string jit, string mode)
     {
-        Check(kind is "fair" or "io" or "callback" or "timer", "case kind");
-        Check(count >= 0 && count <= 16 && (kind != "fair" || count > 0), "bounded workers");
+        Check(kind is "fair" or "host" or "io" or "callback" or "timer", "case kind");
+        bool fixedWork = kind is "fair" or "host";
+        Check(count >= 0 && count <= 16 && (!fixedWork || count > 0), "bounded workers");
         Check(jit is "exact" or "off", "explicit CPU configuration");
-        Check(amount > 0 && amount <= (kind == "fair" ? 500_000 : 256), "bounded work");
+        Check(mode is "sync" or "cooperative", "scheduler mode");
+        Check(amount > 0 && amount <= (kind == "fair" ? 500_000 : kind == "host" ? 4096 : 256), "bounded work");
         using var s = new Scope();
         // Match Android Browser CPU options, without mounting Android or a rootfs.
         s.Memory.ConfigureCpu([$"JitMode={jit}", "BlockCacheSize=8m"]);
@@ -74,14 +84,15 @@ static partial class Program
         var result = new BrowserTrial
         {
             kind = kind, count = count, variant = variant, seed = seed, trace = trace,
-            jit = jit, frequency = Stopwatch.Frequency,
-            iterations = kind == "fair" ? amount : 0, requests = kind != "fair" ? amount : 0
+            jit = jit, mode = mode, frequency = Stopwatch.Frequency,
+            iterations = fixedWork ? amount : 0, requests = fixedWork ? 0 : amount
         };
         var records = new IoRecord[result.requests];
         var recorder = new Recorder { Requests = records };
         if (trace) recorder.Attach();
 
         FiberTask? consumer = null;
+        var hostInodes = new List<HostIoctlInode>();
         int received = 0, replies = 0;
         if (kind == "fair")
         {
@@ -100,6 +111,26 @@ static partial class Program
                     foreach (var task in s.Tasks.Where((_, i) => i % 2 == 0))
                         s.Scheduler.NoteInteractiveWake(task);
                 });
+        }
+        else if (kind == "host")
+        {
+            Check(variant is "plain" or "marked-immediate" or "marked-async", "host ioctl variant");
+            Check(variant == "plain" || mode == "cooperative", "host marker needs cooperative run");
+            for (int i = 0; i < count; i++)
+            {
+                var task = s.Start(HostIoctlCode(), "host-ioctl", false, i == 0 ? null : s.Tasks[0].Process);
+                var sys = task.Process.Syscalls;
+                HostIoctlInode inode = variant == "plain"
+                    ? new HostIoctlInode((ulong)(200 + i), sys.MemfdSuperBlock, false)
+                    : new MarkedHostIoctlInode((ulong)(200 + i), sys.MemfdSuperBlock, variant == "marked-async");
+                var file = new LinuxFile(new Dentry(FsName.FromString("host-ioctl"), inode, null, sys.MemfdSuperBlock),
+                    FileFlags.O_RDWR, sys.AnonMount);
+                int fd = sys.AllocFD(file);
+                Check(fd >= 0, "host ioctl fd");
+                task.CPU.WriteArmRegister(20, (ulong)fd);
+                task.CPU.WriteArmRegister(11, (ulong)amount);
+                hostInodes.Add(inode);
+            }
         }
         else
         {
@@ -201,35 +232,110 @@ static partial class Program
             }
         }
 
+        var yields = new List<long>(256);
+        var waits = new List<long>(256);
+        SchedulerBaselineTrace.OnHostYield = (begin, end) => yields.Add(end - begin);
+        SchedulerBaselineTrace.OnIdleWait = (begin, end) => waits.Add(end - begin);
         result.clockBefore = Anchor();
+        // Retain allocation/GC counters, but timings are the actual loop wall,
+        // not process CPU cycles or GPU time.
+        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        int gc0 = GC.CollectionCount(0), gc1 = GC.CollectionCount(1), gc2 = GC.CollectionCount(2);
         result.begin = Stopwatch.GetTimestamp();
         recorder.Start(s.Tasks, result.begin);
         try
         {
-            // Real browser Run selects the 1M AArch64 default and uses the bridge.
-            // No pollBrowserHost override or custom scheduling loop.
-            s.Scheduler.Run(kind == "fair" ? 15_000 : 8_000);
+            // Both modes use the same real scheduler, A0 policy, and 1M
+            // Browser AArch64 quota. Only the host wait/yield path differs.
+            if (mode == "cooperative")
+                await s.Scheduler.RunBrowserCooperativeAsync(BrowserBenchExports.YieldHost,
+                    BrowserBenchExports.WaitForInterruptAsync, fixedWork ? 15_000 : 8_000);
+            else
+                s.Scheduler.Run(fixedWork ? 15_000 : 8_000);
         }
         finally
         {
             result.end = Stopwatch.GetTimestamp();
+            result.allocatedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+            result.gc0 = GC.CollectionCount(0) - gc0;
+            result.gc1 = GC.CollectionCount(1) - gc1;
+            result.gc2 = GC.CollectionCount(2) - gc2;
+            SchedulerBaselineTrace.OnHostYield = null;
+            SchedulerBaselineTrace.OnIdleWait = null;
             result.clockAfter = Anchor();
         }
+        result.yieldTicks = yields.ToArray();
+        result.idleTicks = waits.ToArray();
         result.slices = recorder.Rows.Select(r => new BrowserSlice(r.Tid, r.Quota, r.State, r.Ready,
             r.Begin, r.Guest, r.End, r.ServiceNs, r.Remaining, r.Exit)).ToArray();
         result.tasks = s.Tasks.Select((t, i) => new BrowserTask(t.TID,
             kind == "fair" && variant.StartsWith("sys") && i % 2 != 0 ? int.Parse(variant[3..]) : 0,
-            kind == "fair" && variant == "tty" && i % 2 == 0, kind == "fair" ? amount : 0,
+            kind == "fair" && variant == "tty" && i % 2 == 0, fixedWork ? amount : 0,
             t.Exited, t.ExitStatus, t.UserCpuTimeNs)).ToArray();
         result.records = records.Select(r => new BrowserRecord(r.Due, r.Publish, r.Ingress, r.Read,
             r.Ready, r.Guest, r.Reply, r.Inline, r.WriteRc)).ToArray();
         result.replies = replies; result.reads = recorder.Reads; result.received = received;
         result.consumerExited = consumer?.Exited ?? false;
         result.consumerExit = consumer?.ExitStatus ?? -1;
-        result.loadTids = kind == "fair" ? [] : s.Tasks.Skip(1).Select(t => t.TID).ToArray();
+        result.loadTids = fixedWork ? [] : s.Tasks.Skip(1).Select(t => t.TID).ToArray();
+        result.hostCalls = hostInodes.Sum(x => x.Calls);
+        result.hostPending = hostInodes.Sum(x => x.Pending);
+        result.hostCompleted = hostInodes.Sum(x => x.Completed);
         recorder.Parked.Dispose();
         return result;
     }
+
+    // Real AArch64 ioctl(fd, 1, 0) and check the return value on every
+    // iteration. This measures syscall dispatch/completion, never GPU work.
+    static uint[] HostIoctlCode() =>
+    [
+        0xaa1403e0, // mov x0,x20 (fd)
+        Mov(1,1), Mov(2,0), Mov(8,29), Svc,
+        Cmp(0,123), Bne(6), // fail if result differs
+        Subs, Bne(-8),
+        Mov(0,0), Mov(8,93), Svc,
+        Mov(0,1), Mov(8,93), Svc
+    ];
+
+    class HostIoctlInode : Inode, IAsyncIoctl
+    {
+        readonly bool asynchronous;
+        public int Calls, Pending, Completed;
+
+        public HostIoctlInode(ulong ino, SuperBlock sb, bool asynchronous)
+        {
+            this.asynchronous = asynchronous;
+            SuperBlock = sb;
+            Ino = ino;
+            Type = InodeType.CharDev;
+            Mode = 0x1b6;
+            SetInitialLinkCount(1, "Benchmark host ioctl");
+        }
+
+        public ValueTask<int> IoctlAsync(LinuxFile file, FiberTask task, uint request, ulong address)
+        {
+            Check(request == 1 && address == 0, "host ioctl fixture");
+            ++Calls;
+            if (!asynchronous)
+            {
+                ++Completed;
+                return ValueTask.FromResult(123);
+            }
+            var operation = CompleteAsync();
+            if (!operation.IsCompletedSuccessfully) ++Pending;
+            return operation;
+        }
+
+        async ValueTask<int> CompleteAsync()
+        {
+            var result = await BrowserBenchExports.CompleteHost();
+            ++Completed;
+            return result;
+        }
+    }
+
+    sealed class MarkedHostIoctlInode(ulong ino, SuperBlock sb, bool asynchronous)
+        : HostIoctlInode(ino, sb, asynchronous), ICooperativeHostIoctl;
 
     // A real EventFdInode; only observe successful operations and validate
     // the semaphore value sent back by the real guest write.
@@ -271,10 +377,13 @@ internal sealed record BrowserRecord(long Due, long Publish, long Ingress, long 
     long Guest, long Reply, int Inline, int WriteRc);
 internal sealed class BrowserTrial
 {
-    public string kind="", variant="", jit="";
+    public string kind="", variant="", jit="", mode="";
     public int count, seed, iterations, requests, replies, reads, received, consumerExit;
     public bool trace, consumerExited;
-    public long frequency, begin, end;
+    public long frequency, begin, end, allocatedBytes;
+    public int gc0, gc1, gc2;
+    public int hostCalls, hostPending, hostCompleted;
+    public long[] yieldTicks = [], idleTicks = [];
     public BrowserClockAnchor? clockBefore, clockAfter;
     public BrowserTask[] tasks = [];
     public BrowserSlice[] slices = [];
