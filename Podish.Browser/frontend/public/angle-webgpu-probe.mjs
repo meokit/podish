@@ -64,7 +64,16 @@ export function commandAngleWebGpuDisplay(op, id, first, second) {
 export function commandAngleGles(op, context, draw, read, args, payload) {
     if (!worker)
         return -95; // EOPNOTSUPP
-    const response = new SharedArrayBuffer(GlesPayloadOffset + payload.length);
+    let response;
+    try {
+        response = new SharedArrayBuffer(GlesPayloadOffset + payload.length);
+    } catch (error) {
+        // Allocation can fail on memory-constrained hosts even for a legal
+        // CPU texture upload. Return ENOMEM rather than trap the guest.
+        if (error instanceof RangeError && payload.length && (op === 169 || op === 174))
+            return -12;
+        throw error;
+    }
     new Uint32Array(response, 8, GlesWords).set(args);
     const staged = new Uint8Array(response, GlesPayloadOffset);
     staged.set(payload);
