@@ -98,4 +98,6 @@
     <ItemGroup>
         <WasmOptConfigurationFlags Include="--enable-tail-call"/>
     </ItemGroup>
+    <!-- Link-only GPU qualification. The production Worker path remains unchanged. -->
+    <Import Project="../android/angle-webgpu/static-link-probe.props" Condition="'$(PodishAngleStaticProbe)' == 'true'"/>
 </Project>
