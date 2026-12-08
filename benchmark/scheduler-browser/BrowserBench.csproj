@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly" InitialTargets="RequireStagedDiagnosticCopy">
+  <PropertyGroup>
+    <TargetFramework>net12.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Podish.Benchmarks</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
+    <UseMonoRuntime>false</UseMonoRuntime>
+    <WasmBuildNative>true</WasmBuildNative>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <WasmInitialHeapSize>536870912</WasmInitialHeapSize>
+    <EmccMaximumHeapSize>4294967296</EmccMaximumHeapSize>
+    <EmccStackSize>8MB</EmccStackSize>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>full</TrimMode>
+    <EmccExtraLDFlags>$(EmccExtraLDFlags) -mtail-call --js-library &quot;$(MSBuildProjectDirectory)/../../Podish.Browser/native/sqlite/opfs_library.js&quot;</EmccExtraLDFlags>
+    <FibercpuWasmNativeDir>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '../../Fiberish.X86', '$(FibercpuWasmNativeBuildDir)'))</FibercpuWasmNativeDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../Fiberish.Core/Fiberish.Core.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
+    <ProjectReference Include="../../Fiberish.X86/Fiberish.X86.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
+    <Compile Include="../../Podish.Browser/BrowserSabInterop.cs" Link="BrowserSabInterop.cs"/>
+    <Compile Include="../../Podish.Browser/BrowserEventDispatcher.cs" Link="BrowserEventDispatcher.cs"/>
+    <!-- Linked for Core's existing SilkFS code; the benchmark never opens a volume. -->
+    <NativeFileReference Include="$(FibercpuWasmNativeDir)/libfibercpu.a"/>
+    <NativeFileReference Include="../../Podish.Browser/obj/sqlite-opfs/libsqlite3.a"/>
+    <DirectPInvoke Include="sqlite3"/>
+    <TrimmerRootAssembly Include="Fiberish.Core" RootMode="all"/>
+    <TrimmerRootAssembly Include="Fiberish.X86" RootMode="all"/>
+    <WasmOptConfigurationFlags Include="--enable-tail-call"/>
+  </ItemGroup>
+  <Target Name="RequireStagedDiagnosticCopy">
+    <Error Condition="!Exists('$(MSBuildProjectDirectory)/NativeWorkload.cs')" Text="Run stage.py first. Do not build the repository source directly."/>
+    <Error Condition="'$(FiberishSkipNativeBuild)' != 'true' Or '$(FiberGuestI386)' != 'false' Or '$(FibercpuBakingPreset)' != '1.5m' Or '$(WasmBlockJit)' != 'ON' Or '$(FiberAArch64Smp)' == 'true' Or '$(FiberI386Smp)' == 'true'" Text="Use the documented staged AArch64 single-vCPU publish invocation with the pinned prebuilt archive."/>
+  </Target>
+</Project>
