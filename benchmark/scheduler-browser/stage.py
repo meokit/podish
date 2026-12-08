@@ -53,6 +53,20 @@ patch("Fiberish.Core/Core/KernelScheduler.cs", "                        task.Run
                         finally { SchedulerBaselineTrace.End(task); }""")
 patch("Fiberish.Core/Core/FiberTask.cs", "#endif\n            BeginGuestCpuAccounting();\n            try",
       "#endif\n            SchedulerBaselineTrace.Guest(this);\n            BeginGuestCpuAccounting();\n            try")
+# Only observation in the disposable source copy; measure the exact host
+# yield and whole idle boundary without an extra managed await wrapper.
+patch("Fiberish.Core/Core/KernelScheduler.cs", "                        await yieldToHost();",
+      """                        var benchmarkYieldBegin = Stopwatch.GetTimestamp();
+                        await yieldToHost();
+                        SchedulerBaselineTrace.HostYield(benchmarkYieldBegin, Stopwatch.GetTimestamp());""")
+patch("Fiberish.Core/Core/KernelScheduler.cs", "                    if (waitForInterrupt == null)\n                        WaitForEvent(waitTimeMs, infiniteWait);",
+      """                    var benchmarkIdleBegin = Stopwatch.GetTimestamp();
+                    if (waitForInterrupt == null)
+                        WaitForEvent(waitTimeMs, infiniteWait);""")
+patch("Fiberish.Core/Core/KernelScheduler.cs", "#if PODISH_BOOT_PROFILE\n                    bootProfile.RecordIdle(waitStart);",
+      """                    SchedulerBaselineTrace.IdleWait(benchmarkIdleBegin, Stopwatch.GetTimestamp());
+#if PODISH_BOOT_PROFILE
+                    bootProfile.RecordIdle(waitStart);""")
 shutil.copyfile(repo / "benchmark/scheduler-baseline/Trace.cs", out / "Fiberish.Core/Trace.cs")
 
 bench = out / "benchmark/scheduler-browser"
