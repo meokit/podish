@@ -88,6 +88,42 @@ public sealed class GuestResidentInputTests
         Assert.All(original.Skip(1), b => Assert.Equal((byte)0, b));
         Assert.Equal(pins, host.PinCount);
     }
+    [Theory]
+#if FIBER_GUEST_I386
+    [InlineData(GuestArchitecture.I386)]
+#endif
+#if FIBER_GUEST_AARCH64
+    [InlineData(GuestArchitecture.AArch64)]
+#endif
+    public void ForkAndProtectionChangesRetainTheCheckedCopySemantics(GuestArchitecture architecture)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        const ulong address = 0x30000;
+        const int page = LinuxConstants.PageSize;
+        env.Mem.Mmap(address, page, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[texture]", env.Engine);
+        Assert.True(env.Engine.CopyToUser(address, new byte[] { 42 }));
+        var guest = new GuestMemory(env.Task);
+        using (var initial = guest.TryBorrowResidentInput(address, page))
+            Assert.NotNull(initial);
+        var child = env.Mem.Clone();
+        using var childEngine = env.Engine.Clone(false);
+        try
+        {
+            Assert.Null(guest.TryBorrowResidentInput(address, page));
+            Assert.Equal(42, guest.Input(address, page)![0]);
+        }
+        finally { child.Clear(childEngine); }
+        Assert.Equal(0, env.Mem.Mprotect(address, page, Protection.None, env.Engine, out _));
+        Assert.Null(guest.TryBorrowResidentInput(address, page));
+        Assert.Throws<GuestTransferException>(() => guest.Input(address, page));
+        Assert.Equal(0, env.Mem.Mprotect(address, page, Protection.Read | Protection.Exec, env.Engine, out _));
+        Assert.Null(guest.TryBorrowResidentInput(address, page));
+        Assert.Equal(42, guest.Input(address, page)![0]);
+        Assert.Equal(0, env.Mem.Munmap(address, page, env.Engine));
+        Assert.Null(guest.TryBorrowResidentInput(address, page));
+    }
+
     [Fact]
     public void ScatterInputSpansMultiplePoolAllocationsButNativeContiguousDoesNot()
     {
