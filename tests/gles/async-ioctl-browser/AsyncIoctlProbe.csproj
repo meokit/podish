@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <PropertyGroup>
+    <TargetFramework>net12.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
+    <UseMonoRuntime>false</UseMonoRuntime>
+    <WasmBuildNative>true</WasmBuildNative>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <WasmInitialHeapSize>536870912</WasmInitialHeapSize>
+    <EmccMaximumHeapSize>4294967296</EmccMaximumHeapSize>
+    <EmccStackSize>8MB</EmccStackSize>
+    <EmccExtraLDFlags>$(EmccExtraLDFlags) -mtail-call</EmccExtraLDFlags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../Fiberish.Core/Fiberish.Core.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
+    <ProjectReference Include="../../../Fiberish.X86/Fiberish.X86.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
+    <NativeFileReference Include="$(ProbeCpuArchive)"/>
+    <NativeFileReference Include="$(MSBuildProjectDirectory)/native-probe.c"/>
+    <EmccExportedFunction Include="_podish_static_probe_gl_error"/>
+    <TrimmerRootAssembly Include="Fiberish.Core" RootMode="all"/>
+    <TrimmerRootAssembly Include="Fiberish.X86" RootMode="all"/>
+  </ItemGroup>
+  <Import Project="../../../android/angle-webgpu/static-link-probe.props"/>
+</Project>
