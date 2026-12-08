@@ -298,3 +298,12 @@ They check the actual WebGPU layout and exact pixels; the device exposes
   other codec is enabled here, and devices missing either feature remain
   unsupported rather than advertising an incomplete fallback. See
   [the ASTC conformance report](../../docs/android13-astc-ldr.md).
+
+- 0043 uses the pinned Emdawn `wgpuBufferWriteMappedRange` for ordinary
+  CPU 2D RGBA8 uploads only when the source row/depth pitches and the
+  256-byte-aligned WebGPU staging layout are exactly equal, without
+  conversion or unpack overrides. This writes the actual mapped range
+  instead of allocating a Wasm shadow; staging, unmap and queued
+  buffer-to-texture copy are unchanged. Padded rows (including the
+  2160-pixel RGBA8 wallpaper layout), conversions, PBOs, compressed
+  textures and non-Emscripten backends retain the original path.

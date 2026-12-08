@@ -1,0 +1,137 @@
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.h b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.h
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+@@ -146,7 +146,8 @@
+                                      uint32_t allocationSize,
+                                      const gl::ImageIndex &index,
+                                      const uint8_t *pixels,
+-                                     const gl::Offset &destOffset = gl::kOffsetZero);
++                                     const gl::Offset &destOffset = gl::kOffsetZero,
++                                     bool allowDirectMappedWrite = false);
+ 
+     void stageClear(gl::LevelIndex targetLevel,
+                     ClearValues clearValues,
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+@@ -937,9 +937,16 @@
+     // Stage the texture upload on ImageHelper, passing the sub-region offset (area.x, area.y,
+     // area.z) so that partial uploads (e.g. glTexSubImage2D) place data at the requested
+     // coordinates rather than overwriting the whole subresource from (0, 0).
++    // The direct mapped write is restricted to the ordinary CPU 2D upload.
++    // Other callers, unpack overrides, and PBO offsets retain the original path.
++    const bool allowDirectMappedWrite =
++        index.getType() == gl::TextureType::_2D && inputSkipBytes == 0 &&
++        unpack.rowLength == 0 && unpack.skipRows == 0 && unpack.skipPixels == 0 &&
++        context->getState().getTargetBuffer(gl::BufferBinding::PixelUnpack) == nullptr;
+     ANGLE_TRY(mImage->stageTextureUpload(
+         contextWgpu, webgpuFormat, type, glExtents, inputRowPitch, inputDepthPitch, outputRowPitch,
+-        outputDepthPitch, allocationSize, index, source, gl::Offset(area.x, area.y, area.z)));
++        outputDepthPitch, allocationSize, index, source, gl::Offset(area.x, area.y, area.z),
++        allowDirectMappedWrite));
+     if (!mOwnsImage)
+     {
+         // An EGLImage sibling can be used from another context or outside ANGLE.
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -404,7 +404,8 @@
+                                               uint32_t allocationSize,
+                                               const gl::ImageIndex &index,
+                                               const uint8_t *pixels,
+-                                              const gl::Offset &destOffset)
++                                              const gl::Offset &destOffset,
++                                              [[maybe_unused]] bool allowDirectMappedWrite)
+ {
+     if (pixels == nullptr || glExtents.empty())
+     {
+@@ -417,31 +418,68 @@
+     WGPUBufferUsage usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+     ANGLE_TRY(
+         bufferHelper.initBuffer(mProcTable, device, allocationSize, usage, MapAtCreation::Yes));
+-    uint8_t *data = bufferHelper.getMapWritePointer(0, allocationSize);
+-    ANGLE_CHECK_GL_ALLOC(contextWgpu, data != nullptr);
+-    uint32_t rows = glExtents.height;
+-    if (webgpuFormat.getActualImageFormat().isBlock)
+-    {
+-        const gl::InternalFormat &info = gl::GetSizedInternalFormatInfo(
+-            webgpuFormat.getActualImageFormat().glInternalFormat);
+-        rows = (glExtents.height + info.compressedBlockHeight - 1) /
+-               info.compressedBlockHeight;
+-        for (int layer = 0; layer < glExtents.depth; ++layer)
++    uint32_t rows     = glExtents.height;
++    bool directWritten = false;
++#if defined(__EMSCRIPTEN__)
++    // The pinned Emdawn WriteMappedRange API copies straight from Wasm into
++    // the actual JS mapped range. GetMappedRange instead allocates a Wasm
++    // shadow and copies it back during unmap. Only bypass that shadow when
++    // the existing RGBA8 loader would perform an exact full-span memcpy.
++    if (allowDirectMappedWrite && type == GL_UNSIGNED_BYTE && glExtents.depth == 1 &&
++        glExtents.width > 0 && glExtents.height > 0 &&
++        webgpuFormat.getIntendedFormatID() == angle::FormatID::R8G8B8A8_UNORM &&
++        webgpuFormat.getActualImageFormatID() == angle::FormatID::R8G8B8A8_UNORM)
++    {
++        const uint64_t rowBytes = static_cast<uint64_t>(glExtents.width) * 4;
++        const uint64_t byteSize = rowBytes * static_cast<uint64_t>(glExtents.height);
++        const LoadImageFunctionInfo loadInfo = webgpuFormat.getTextureLoadFunction(type);
++        if (loadInfo.loadFunction != nullptr && !loadInfo.requiresConversion &&
++            inputRowPitch == rowBytes && outputRowPitch == rowBytes &&
++            inputDepthPitch == byteSize && outputDepthPitch == byteSize &&
++            allocationSize == byteSize && allocationSize % kBufferMapSizeAlignment == 0)
+         {
+-            for (uint32_t row = 0; row < rows; ++row)
++            const auto buffer = bufferHelper.getBuffer();
++            ANGLE_CHECK_GL_ALLOC(contextWgpu, buffer.get() != nullptr);
++            const WGPUStatus status =
++                wgpuBufferWriteMappedRange(buffer.get(), 0, pixels, allocationSize);
++            // The legacy map failure also reports allocation failure; never
++            // enqueue an update from a failed write or leave the buffer mapped.
++            if (status != WGPUStatus_Success)
+             {
+-                ANGLE_UNSAFE_TODO(memcpy(data + layer * outputDepthPitch + row * outputRowPitch,
+-                                         pixels + layer * inputDepthPitch + row * inputRowPitch,
+-                                         inputRowPitch));
++                ANGLE_TRY(bufferHelper.unmap());
++                ANGLE_CHECK_GL_ALLOC(contextWgpu, false);
++            }
++            directWritten = true;
++        }
++    }
++#endif
++    if (!directWritten)
++    {
++        uint8_t *data = bufferHelper.getMapWritePointer(0, allocationSize);
++        ANGLE_CHECK_GL_ALLOC(contextWgpu, data != nullptr);
++        if (webgpuFormat.getActualImageFormat().isBlock)
++        {
++            const gl::InternalFormat &info = gl::GetSizedInternalFormatInfo(
++                webgpuFormat.getActualImageFormat().glInternalFormat);
++            rows = (glExtents.height + info.compressedBlockHeight - 1) /
++                   info.compressedBlockHeight;
++            for (int layer = 0; layer < glExtents.depth; ++layer)
++            {
++                for (uint32_t row = 0; row < rows; ++row)
++                {
++                    ANGLE_UNSAFE_TODO(memcpy(data + layer * outputDepthPitch + row * outputRowPitch,
++                                             pixels + layer * inputDepthPitch + row * inputRowPitch,
++                                             inputRowPitch));
++                }
+             }
+         }
+-    }
+-    else
+-    {
+-        LoadImageFunctionInfo loadFunctionInfo = webgpuFormat.getTextureLoadFunction(type);
+-        loadFunctionInfo.loadFunction(contextWgpu->getImageLoadContext(), glExtents.width,
+-                                      glExtents.height, glExtents.depth, pixels, inputRowPitch,
+-                                      inputDepthPitch, data, outputRowPitch, outputDepthPitch);
++        else
++        {
++            LoadImageFunctionInfo loadFunctionInfo = webgpuFormat.getTextureLoadFunction(type);
++            loadFunctionInfo.loadFunction(contextWgpu->getImageLoadContext(), glExtents.width,
++                                          glExtents.height, glExtents.depth, pixels, inputRowPitch,
++                                          inputDepthPitch, data, outputRowPitch, outputDepthPitch);
++        }
+     }
+     ANGLE_TRY(bufferHelper.unmap());
+ 
