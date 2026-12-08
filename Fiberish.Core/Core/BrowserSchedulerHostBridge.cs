@@ -146,6 +146,34 @@ public static class BrowserSchedulerHostBridge
         }
     }
 
+    internal static int CooperativeWaitMask()
+    {
+        lock (Sync)
+            return _irqInputReady | _irqOutputDrained | _irqTimer | _irqSchedulerWake | _irqHttpRpc;
+    }
+
+    // Called after the scheduler has restored its own synchronization
+    // context. Host Promise continuations never dispatch guest IRQ work.
+    internal static void DispatchCooperativeInterrupts(int flags)
+    {
+        Action<int>? signalInterrupt;
+        Func<int, int>? dispatchInput;
+        Func<int, int>? flushOutput;
+        int input, output, http;
+        lock (Sync)
+        {
+            signalInterrupt = _signalInterrupt;
+            dispatchInput = _dispatchInput;
+            flushOutput = _flushOutput;
+            input = _irqInputReady;
+            output = _irqOutputDrained;
+            http = _irqHttpRpc;
+        }
+        if (signalInterrupt == null || dispatchInput == null || flushOutput == null)
+            throw new InvalidOperationException("Browser scheduler host bridge is not configured.");
+        ProcessInterrupts(flags, input, output, http, dispatchInput, flushOutput, signalInterrupt);
+    }
+
     internal static void PollPendingInterrupts()
     {
         Func<int, int>? poll;
