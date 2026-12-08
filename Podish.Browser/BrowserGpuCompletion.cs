@@ -24,7 +24,7 @@ internal static partial class BrowserGpuCompletion
     internal static VirtualGpuFence? SubmitFinish(FiberTask task, int context, int draw, int read)
     {
         var completion = new GpuSubmissionCompletion(task.CommonKernel);
-        return Start(task, completion, 24, context, draw, read, 0) ? completion.Fence : null;
+        return Start(task, completion, PgOp.PG_CREATE_GPU_FENCE, context, draw, read, 0) ? completion.Fence : null;
     }
 
     private static bool Start(FiberTask task, GpuSubmissionCompletion completion, int op, int context, int draw, int read, int buffer)

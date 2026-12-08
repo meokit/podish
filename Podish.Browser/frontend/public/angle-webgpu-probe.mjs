@@ -1,7 +1,8 @@
+import { BrowserGlesContract, GlesOp } from './gles-contract.mjs';
 export const ProbeStatus = Object.freeze({ Unavailable: 1, Failed: 2, Complete: 3 });
 export const ProbePixelOffset = Int32Array.BYTES_PER_ELEMENT;
 export const ProbePixelBytes = 8;
-export const GlesWords = 11;
+export const GlesWords = BrowserGlesContract.ArgumentWords;
 export const GlesPayloadOffset = (2 + GlesWords) * Int32Array.BYTES_PER_ELEMENT;
 
 let worker;
@@ -70,7 +71,7 @@ export function commandAngleGles(op, context, draw, read, args, payload) {
     } catch (error) {
         // Allocation can fail on memory-constrained hosts even for a legal
         // CPU texture upload. Return ENOMEM rather than trap the guest.
-        if (error instanceof RangeError && payload.length && (op === 169 || op === 174))
+        if (error instanceof RangeError && payload.length && (op === GlesOp.GlTexImage2D || op === GlesOp.GlTexSubImage2D))
             return -12;
         throw error;
     }
