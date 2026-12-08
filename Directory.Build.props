@@ -60,6 +60,16 @@
     <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>
   </PropertyGroup>
 
+  <!-- The linked ANGLE experiment must not reuse normal managed build outputs. -->
+  <PropertyGroup Condition="'$(PodishAngleStaticExports)' == 'true'">
+    <DefineConstants>$(DefineConstants);PODISH_ANGLE_STATIC_TRANSPORT</DefineConstants>
+    <BaseOutputPath Condition="'$(BaseOutputPath)' == ''">bin/</BaseOutputPath>
+    <BaseIntermediateOutputPath Condition="'$(BaseIntermediateOutputPath)' == ''">obj/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(BaseOutputPath)angle-static/</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(BaseIntermediateOutputPath)angle-static/</BaseIntermediateOutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>
+  </PropertyGroup>
+
   <PropertyGroup Condition="'$(FiberishForceBrowserWasm)' == 'true'">
     <BaseOutputPath Condition="'$(BaseOutputPath)' == ''">bin/</BaseOutputPath>
     <BaseIntermediateOutputPath Condition="'$(BaseIntermediateOutputPath)' == ''">obj/</BaseIntermediateOutputPath>
