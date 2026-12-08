@@ -1,0 +1,18 @@
+<Project>
+  <!-- Experimental host qualification only; no Guest GLES backend switch. -->
+  <PropertyGroup>
+    <EmccExtraLDFlags>$(EmccExtraLDFlags) -sJSPI=1 -sJSPI_EXPORTS=podish_angle_webgpu_draw,podish_angle_probe_main -sERROR_ON_UNDEFINED_SYMBOLS=1</EmccExtraLDFlags>
+    <EmccExtraLDFlags>$(EmccExtraLDFlags) --js-library &quot;$(EmdawnGeneratedDir)/library_webgpu_enum_tables.js&quot; --js-library &quot;$(EmdawnGeneratedDir)/library_webgpu_generated_sig_info.js&quot; --js-library &quot;$(EmdawnGeneratedDir)/library_webgpu_generated_struct_info.js&quot; --js-library &quot;$(EmdawnLibrary)&quot;</EmccExtraLDFlags>
+    <EmccExtraLDFlags>$(EmccExtraLDFlags) --js-library &quot;$(MSBuildThisFileDirectory)mapped-rows-library.js&quot; --js-library &quot;$(MSBuildThisFileDirectory)external-upload-library.js&quot;</EmccExtraLDFlags>
+  </PropertyGroup>
+  <ItemGroup>
+    <NativeFileReference Include="$(AngleArchive)" />
+    <EmccExportedFunction Include="_podish_angle_webgpu_draw" />
+    <EmccExportedFunction Include="_podish_angle_probe_main" />
+  </ItemGroup>
+  <Target Name="ValidateProbeInputs" BeforeTargets="Build">
+    <Error Condition="!Exists('$(AngleArchive)')" Text="Set AngleArchive to the rebuilt static ANGLE archive." />
+    <Error Condition="!Exists('$(EmdawnLibrary)')" Text="Set EmdawnLibrary to the pinned Emdawn JS library." />
+    <Error Condition="!Exists('$(EmdawnGeneratedDir)/library_webgpu_generated_struct_info.js')" Text="Set EmdawnGeneratedDir to the pinned generated JS libraries." />
+  </Target>
+</Project>
