@@ -1,0 +1,71 @@
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -18,4 +18,15 @@
+ #include "libANGLE/renderer/wgpu/wgpu_utils.h"
+ #include "webgpu/webgpu.h"
++
++#if defined(__EMSCRIPTEN__)
++// Internal Wasm import, not an exported GLES or guest ABI. Only the local
++// mapped-at-creation staging buffer below may enter this helper.
++extern "C" int podish_write_mapped_rows(WGPUBuffer buffer,
++                                         const uint8_t *source,
++                                         uint32_t rowBytes,
++                                         uint32_t rows,
++                                         uint32_t pitch,
++                                         uint32_t allocationSize);
++#endif
+
+ namespace rx
+@@ -453,4 +464,51 @@
+             directWritten = true;
+         }
++        else if (loadInfo.loadFunction != nullptr && !loadInfo.requiresConversion &&
++                 inputRowPitch == rowBytes && inputDepthPitch == byteSize &&
++                 outputRowPitch > rowBytes &&
++                 outputRowPitch ==
++                     ((rowBytes + kTextureRowSizeAlignment - 1) /
++                      kTextureRowSizeAlignment) * kTextureRowSizeAlignment)
++        {
++            constexpr uint64_t kMappedRowsMinBytes = 4096;
++            constexpr uint64_t kMappedRowsMaxBytes = 64 * 1024 * 1024;
++            const uint64_t paddedSize =
++                static_cast<uint64_t>(outputRowPitch) * static_cast<uint64_t>(glExtents.height);
++            if (byteSize >= kMappedRowsMinBytes && paddedSize <= kMappedRowsMaxBytes &&
++                outputDepthPitch == paddedSize && allocationSize == paddedSize &&
++                allocationSize % kBufferMapSizeAlignment == 0)
++            {
++                const auto buffer = bufferHelper.getBuffer();
++                ANGLE_CHECK_GL_ALLOC(contextWgpu, buffer.get() != nullptr);
++                // Fresh local staging ownership, exact range and write mode.
++                if (!bufferHelper.isMappedForWrite() ||
++                    mProcTable->bufferGetMapState(buffer.get()) != WGPUBufferMapState_Mapped ||
++                    bufferHelper.requestedSize() != allocationSize ||
++                    bufferHelper.actualSize() != allocationSize)
++                {
++                    ANGLE_TRY(bufferHelper.unmap());
++                    ANGLE_CHECK_GL_ALLOC(contextWgpu, false);
++                }
++
++                enum class MappedRowsResult : int
++                {
++                    Failed = -1,
++                    Fallback = 0,
++                    Complete = 1,
++                };
++                const auto result = static_cast<MappedRowsResult>(podish_write_mapped_rows(
++                    buffer.get(), pixels, inputRowPitch, rows, outputRowPitch, allocationSize));
++                if (result == MappedRowsResult::Complete)
++                {
++                    directWritten = true;
++                }
++                else if (result != MappedRowsResult::Fallback)
++                {
++                    // Never fall back after an attempted or partial write.
++                    ANGLE_TRY(bufferHelper.unmap());
++                    ANGLE_CHECK_GL_ALLOC(contextWgpu, false);
++                }
++            }
++        }
+     }
+ #endif
