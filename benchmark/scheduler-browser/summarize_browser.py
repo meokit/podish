@@ -28,7 +28,7 @@ def summarize(root):
     for meta in manifest:
         name=meta["name"]; spec=meta["spec"]; kind=spec["kind"]
         key="/".join(str(spec[k]) for k in ("kind","count","variant","trace","jit"))
-        case={"ok":meta["ok"],"samples":defaultdict(list),"scalars":{},"clockOk":False}
+        case={"ok":meta["ok"],"samples":defaultdict(list),"scalars":{},"clockOk":False,"anchorOk":False}
         groups[key].append(case)
         if not meta["ok"]: failures.append(dict(name=name,errors=meta["errors"]))
         raw=json.loads((root/(name+".json")).read_text())
@@ -38,10 +38,27 @@ def summarize(root):
         clock_ok=raw.get("clockQuality",{}).get("ok",False)
         case["clockOk"]=clock_ok
         f=m["frequency"] if m else None
+        # Managed and emulator-worker JS timestamps share the guest realm. A
+        # failed *page/worker* probe should not suppress local anchor stages.
+        # Independently validate the pre/post Stopwatch bracket; never relax
+        # the previously declared cross-realm gate.
+        before=m.get("clockBefore") if m else None
+        after=m.get("clockAfter") if m else None
+        if f and before and after:
+            drift=(after["loMs"]+after["hiMs"])/2-((before["loMs"]+before["hiMs"])/2+
+                   (after["tick"]-before["tick"])*1000/f)
+            anchor_ok=(0<=after["tick"]-before["tick"] and
+                       0<=before["hiMs"]-before["loMs"]<=0.5 and
+                       0<=after["hiMs"]-after["loMs"]<=0.5 and abs(drift)<=0.5)
+        else:
+            anchor_ok=False
+        case["anchorOk"]=anchor_ok
         def internal(a,b): return (b-a)*1000/f if f and a and b else None
-        def map_ms(t):
-            if not clock_ok or not t: return None
+        def local_map_ms(t):
+            if not anchor_ok or not t: return None
             a=m["clockBefore"]; return (a["loMs"]+a["hiMs"])/2+(t-a["tick"])*1000/f
+        def map_ms(t):
+            return local_map_ms(t) if clock_ok else None
         def diff(a,b): return b-a if a is not None and b is not None else None
         def record_sample(label,val):
             if val is not None: case["samples"][label].append(val)
@@ -115,6 +132,7 @@ def summarize(root):
             # managed stopwatch mapping. Guest-local intervals likewise.
             publish=h.get("publishMs")
             ingress=map_ms(r.get("Ingress")); reply=map_ms(r.get("Reply"))
+            local_ingress=local_map_ms(r.get("Ingress")); local_reply=local_map_ms(r.get("Reply"))
             receive=hrecv.get("receiveMs")
             irq=t.get("irqTakeMs") if not t.get("piggyback") else None
             vals={
@@ -126,7 +144,7 @@ def summarize(root):
                 "irq_to_packet_read":diff(irq,t.get("packetReadMs")),
                 "publish_to_packet_read":diff(publish,t.get("packetReadMs")) if clock_ok else None,
                 "publish_to_managed_ingress":diff(publish,ingress),
-                "packet_read_to_managed_ingress":diff(t.get("packetReadMs"),ingress),
+                "packet_read_to_managed_ingress":diff(t.get("packetReadMs"),local_ingress),
                 "publish_to_guest_reply":diff(publish,reply) if kind=="io" else None,
                 "publish_to_callback_reply":diff(publish,reply) if kind=="callback" else None,
                 "ingress_to_read":internal(r.get("Ingress"),r.get("Read")),
@@ -134,12 +152,12 @@ def summarize(root):
                 "ready_to_guest":internal(r.get("Ready"),r.get("Guest")),
                 "guest_to_reply":internal(r.get("Guest"),r.get("Reply")),
                 "read_to_reply":internal(r.get("Read"),r.get("Reply")),
-                "reply_to_output_commit":diff(reply,s.get("committedMs")),
+                "reply_to_output_commit":diff(local_reply,s.get("committedMs")),
                 "output_commit_to_host_receive":diff(s.get("committedMs"),receive) if clock_ok else None,
                 "timer_lateness":internal(r.get("Due"),r.get("Reply")) if kind=="timer" else None,
             }
             request_rows.append(dict(trial=name,index=i,kind=kind,n=spec["count"],variant=spec["variant"],
-                ok=meta["ok"],clock_ok=clock_ok,piggyback=t.get("piggyback"),inline=r.get("Inline"),
+                ok=meta["ok"],clock_ok=clock_ok,guest_anchor_ok=anchor_ok,piggyback=t.get("piggyback"),inline=r.get("Inline"),
                 host_due_ms=h.get("dueMs"),host_publish_ms=publish,host_input_commit_ms=h.get("committedMs"),
                 host_signal_ms=h.get("signalMs"),host_receive_ms=receive,irq_take_ms=t.get("irqTakeMs"),
                 packet_read_ms=t.get("packetReadMs"),output_commit_ms=s.get("committedMs"),
@@ -152,6 +170,7 @@ def summarize(root):
         metrics=set().union(*(c["samples"].keys() for c in cases))
         summary[k]=dict(trials=len(cases),success=sum(c["ok"] for c in cases),
             clock_good=sum(c["clockOk"] and c["ok"] for c in cases),
+            guest_anchor_good=sum(c["anchorOk"] and c["ok"] for c in cases),
             scalars={m:stat([c["scalars"][m] for c in cases if m in c["scalars"]]) for m in sorted(scalars)},
             quantiles={m:quant([x for c in cases for x in c["samples"].get(m,[])]) for m in sorted(metrics)},
             trial_p99={m:stat([quant(c["samples"][m])["p99"] for c in cases if c["samples"].get(m)]) for m in sorted(metrics)})
