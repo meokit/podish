@@ -44,7 +44,7 @@ internal static partial class BrowserAngleGles
         public override void Release(LinuxFile file)
         {
             if (file.PrivateData is Session session)
-                session.Dispose();
+                session.DisposeAsync().GetAwaiter().GetResult();
             base.Release(file);
         }
 
@@ -52,8 +52,8 @@ internal static partial class BrowserAngleGles
         {
             if (request != GeneratedGlesAbi.Ioctl64 || file.PrivateData is not Session session)
                 return ValueTask.FromResult(-(int)Errno.ENOTTY);
-            Span<ulong> wire = stackalloc ulong[1 + GeneratedGlesAbi.ArgumentWords];
-            if (address == 0 || !task.CPU.CopyFromUser(address, MemoryMarshal.AsBytes(wire)))
+            var wire = new ulong[1 + GeneratedGlesAbi.ArgumentWords];
+            if (address == 0 || !task.CPU.CopyFromUser(address, MemoryMarshal.AsBytes(wire.AsSpan())))
                 return ValueTask.FromResult(-(int)Errno.EFAULT);
             if (wire[0] == GlFinish && session.TryStartFinish(task, out int context, out var fence))
             {
@@ -65,13 +65,14 @@ internal static partial class BrowserAngleGles
                 return ValueTask.FromResult(task.CPU.CopyToUser(address + 8,
                     MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in result))) ? 0 : -(int)Errno.EFAULT);
             }
-            return ValueTask.FromResult(DispatchIoctl(session, task, wire, address));
+            return DispatchIoctlAsync(session, task, wire, address);
         }
 
         private static async ValueTask<int> FinishAsync(FiberTask task, Session session, int context,
             VirtualGpuFence fence, ulong address)
         {
-            if (!await fence.WaitForRetirementAsync(task)) return -(int)Errno.EINTR;
+            if (!await fence.WaitForRetirementAsync(task) || task.IsRetiring || task.Exited)
+                return -(int)Errno.EINTR;
             if (fence.Failed) session.FinishFailed(context);
             ulong result = 0;
             return task.CPU.CopyToUser(address + 8, MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in result)))
@@ -82,19 +83,22 @@ internal static partial class BrowserAngleGles
         {
             if (request != Podish.Core.Graphics.GeneratedGlesAbi.Ioctl64 || file.PrivateData is not Session session)
                 return -(int)Errno.ENOTTY;
-            Span<ulong> wire = stackalloc ulong[1 + GeneratedGlesAbi.ArgumentWords];
-            if (address == 0 || !task.CPU.CopyFromUser(address, MemoryMarshal.AsBytes(wire)))
+            var wire = new ulong[1 + GeneratedGlesAbi.ArgumentWords];
+            if (address == 0 || !task.CPU.CopyFromUser(address, MemoryMarshal.AsBytes(wire.AsSpan())))
                 return -(int)Errno.EFAULT;
-            return DispatchIoctl(session, task, wire, address);
+            return DispatchIoctlAsync(session, task, wire, address).GetAwaiter().GetResult();
         }
 
-        private static int DispatchIoctl(Session session, FiberTask task, Span<ulong> wire, ulong address)
+        private static async ValueTask<int> DispatchIoctlAsync(Session session, FiberTask task, ulong[] wire, ulong address)
         {
             int op = (int)wire[0];
             bool returnsFence = session.ReturnsFence(op, (int)wire[1]);
-            int result = session.Dispatch(task, op, wire[1..]);
-            wire[1] = unchecked((ulong)(long)result);
-            if (task.CPU.CopyToUser(address + 8, MemoryMarshal.AsBytes(wire.Slice(1, 1)))) return 0;
+            int result = await session.DispatchAsync(task, op, wire.AsMemory(1));
+            // Result writes retain the original checked Guest address path.
+            // The static caller will also use the same retirement boundary.
+            if (task.IsRetiring || task.Exited) return -(int)Errno.EINTR;
+            ulong wireResult = unchecked((ulong)(long)result);
+            if (task.CPU.CopyToUser(address + 8, MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in wireResult)))) return 0;
             if (result >= 0 && returnsFence)
                 task.Process.Syscalls.TryFreeFD(result, task);
             return -(int)Errno.EFAULT;
@@ -169,28 +173,28 @@ internal static partial class BrowserAngleGles
         }
 
 
-        internal int Dispatch(FiberTask task, int op, ReadOnlySpan<ulong> a)
+        internal async ValueTask<int> DispatchAsync(FiberTask task, int op, ReadOnlyMemory<ulong> a)
         {
             _owner ??= task.Process;
             if (!ReferenceEquals(_owner, task.Process)) return -(int)Errno.EPERM;
-            Span<uint> args = stackalloc uint[GeneratedGlesAbi.ArgumentWords];
+            var args = new uint[GeneratedGlesAbi.ArgumentWords];
             for (int i = 0; i < args.Length; ++i)
-                args[i] = (uint)a[i];
+                args[i] = (uint)a.Span[i];
             int first = (int)args[0], second = (int)args[1], third = (int)args[2];
             var binding = _bindings.GetValueOrDefault(task);
             switch (op)
             {
                 case Podish.Core.Graphics.GeneratedGlesAbi.StringAddress:
                 case Podish.Core.Graphics.GeneratedGlesAbi.StringIndexAddress:
-                    return GeneratedString(task, op, binding, a, args);
+                    return await GeneratedStringAsync(task, op, binding, a, args);
                 case PgOp.PG_INIT:
                     Span<int> renderable = [EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT_KHR]; // EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT
-                    if (first != 2 || !task.CPU.CopyToUser(a[1], MemoryMarshal.AsBytes(renderable)))
+                    if (first != 2 || !task.CPU.CopyToUser(a.Span[1], MemoryMarshal.AsBytes(renderable)))
                         return -(int)Errno.EINVAL;
-                    if (a[6] == GeneratedGlesAbi.AsyncFenceAbi && a[4] != 0)
+                    if (a.Span[6] == GeneratedGlesAbi.AsyncFenceAbi && a.Span[4] != 0)
                     {
                         Span<int> caps = [8]; // PG_PRESENT_ANDROID_FENCE, managed buffer profile
-                        if (!task.CPU.CopyToUser(a[4], MemoryMarshal.AsBytes(caps))) return -(int)Errno.EFAULT;
+                        if (!task.CPU.CopyToUser(a.Span[4], MemoryMarshal.AsBytes(caps))) return -(int)Errno.EFAULT;
                         _asyncFences = true;
                     }
                     return 2;
@@ -201,7 +205,7 @@ internal static partial class BrowserAngleGles
                         return -EGL_BAD_MATCH;
                     var shareContext = _contexts.GetValueOrDefault(first);
                     args[0] = (uint)shareContext.Handle;
-                    var context = Call(op, default, args);
+                    var context = await CallAsync(op, default, args);
                     if (context <= 0)
                         return -EGL_BAD_MATCH;
                     var contextId = _nextId++;
@@ -216,7 +220,7 @@ internal static partial class BrowserAngleGles
                     _clientErrors.Remove(first);
                     _maxVertexAttributes.Remove(first);
                     args[0] = (uint)deletedContext.Handle;
-                    var destroyResult = Call(op, default, args);
+                    var destroyResult = await CallAsync(op, default, args);
                     if (!_contexts.Values.Any(c => c.ShareGroup == deletedContext.ShareGroup))
                     {
                         _syncs.ReleaseGroup(deletedContext.ShareGroup);
@@ -248,7 +252,7 @@ internal static partial class BrowserAngleGles
                         (third != 0 && !_surfaces.ContainsKey(third)))
                         return -EGL_BAD_MATCH;
                     var updated = new Current(first, second, third);
-                    var result = Call(PgOp.PG_MAKE_CURRENT, updated, args);
+                    var result = await CallAsync(PgOp.PG_MAKE_CURRENT, updated, args);
                     if (result == 0)
                         _bindings[task] = updated;
                     return result;
@@ -258,11 +262,11 @@ internal static partial class BrowserAngleGles
                         return -EGL_BAD_SURFACE;
                     if (op == PgOp.PG_FINISH_ANDROID_BUFFER && _asyncFences && _surfaces.GetValueOrDefault(first)?.IsWindow == true)
                         return SubmitFence(task, PgOp.PG_FINISH_ANDROID_BUFFER, binding);
-                    return Call(PgOp.PG_FINISH_ANDROID_BUFFER, binding, args);
+                    return await CallAsync(PgOp.PG_FINISH_ANDROID_BUFFER, binding, args);
                 case GeneratedGlesAbi.CreateGpuFence when _asyncFences:
                     return SubmitFence(task, PgOp.PG_CREATE_GPU_FENCE, binding);
                 case GeneratedGlesAbi.ValidateGpuFence when _asyncFences:
-                    return a[0] <= uint.MaxValue && VirtualGpuSyncFile.IsFenceFd(task, first) ? 1 : -EGL_BAD_PARAMETER;
+                    return a.Span[0] <= uint.MaxValue && VirtualGpuSyncFile.IsFenceFd(task, first) ? 1 : -EGL_BAD_PARAMETER;
                 case PgOp.PG_BIND_ANDROID_BUFFER:
                     var file = task.Process.Syscalls.GetFD(second, task);
                     buffer = BrowserAngleWebGpuProbe.GetBufferId(file);
@@ -281,26 +285,30 @@ internal static partial class BrowserAngleGles
                     if (buffer == 0)
                         return -EGL_BAD_PARAMETER;
                     args[0] = (uint)buffer;
-                    var image = Call(op, default, args);
-                    if (image <= 0)
-                        return -EGL_BAD_PARAMETER;
-                    imageFile!.Get();
-                    var imageId = _nextId++;
-                    _images.Add(imageId, new ImportedImage(image, imageFile));
-                    return imageId;
+                    imageFile!.Get(); // ownership must precede the host invocation
+                    bool imageInstalled = false;
+                    try
+                    {
+                        var image = await CallAsync(op, default, args);
+                        if (image <= 0) return -EGL_BAD_PARAMETER;
+                        var imageId = _nextId++;
+                        _images.Add(imageId, new ImportedImage(image, imageFile));
+                        imageInstalled = true;
+                        return imageId;
+                    }
+                    finally { if (!imageInstalled) imageFile.Close(); }
                 case PgOp.PG_DESTROY_IMAGE:
                     if (!_images.Remove(first, out var imported))
                         return -EGL_BAD_PARAMETER;
                     args[0] = (uint)imported.Handle;
-                    result = Call(op, default, args);
-                    imported.File.Close();
-                    return result;
+                    try { return await CallAsync(op, default, args); }
+                    finally { imported.File.Close(); }
                 case PgOp.PG_IMAGE_RENDERBUFFER:
                 case PgOp.PG_IMAGE_TEXTURE:
                     if (!_images.TryGetValue(second, out imported))
                         return -EGL_BAD_PARAMETER;
                     args[1] = (uint)imported.Handle;
-                    return Call(op, binding, args);
+                    return await CallAsync(op, binding, args);
                 case GlGetError when _clientErrors.Remove(binding.Context, out var clientError):
                     return clientError;
                 case GlGetError when _finishErrors.Remove(binding.Context):
@@ -308,7 +316,7 @@ internal static partial class BrowserAngleGles
                 default:
                     if (op is < GlActiveTexture or > GlGetInternalformativ)
                         return -(int)Errno.ENOTTY;
-                    return DispatchGl(task, op, binding, a, args);
+                    return await DispatchGlAsync(task, op, binding, a, args);
             }
         }
 
@@ -324,7 +332,7 @@ internal static partial class BrowserAngleGles
             return -(int)Errno.EFAULT;
         }
 
-        private int SetClientAttribute(Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        private async ValueTask<int> SetClientAttributeAsync(Current current, ReadOnlyMemory<ulong> a, uint[] args)
         {
             uint index = args[0], size = args[1], type = args[2], stride = args[4];
             int element = type switch
@@ -336,7 +344,7 @@ internal static partial class BrowserAngleGles
             };
             if (!_maxVertexAttributes.TryGetValue(current.Context, out uint max))
             {
-                int actual = GetInteger(current, GL_MAX_VERTEX_ATTRIBS);
+                int actual = await GetIntegerAsync(current, GL_MAX_VERTEX_ATTRIBS);
                 if (actual <= 0) return ClientError(current, GL_INVALID_OPERATION);
                 _maxVertexAttributes.Add(current.Context, max = (uint)actual);
             }
@@ -345,46 +353,46 @@ internal static partial class BrowserAngleGles
             if (element == 0) return ClientError(current, GL_INVALID_ENUM);
             // One worker call checks the actual buffer binding and either
             // registers a null native pointer or forwards a real VBO offset.
-            args[9] = a[5] > uint.MaxValue ? 1u : 0u;
+            args[9] = a.Span[5] > uint.MaxValue ? 1u : 0u;
             args[10] = ClientArrayTag;
-            int result = Call(GlVertexAttribPointer, current, args);
+            int result = await CallAsync(GlVertexAttribPointer, current, args);
             if (result < 0) return ClientError(current, result == -(int)Errno.ENOMEM ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
             if (result == 1)
             {
                 if (!_clientAttributes.TryGetValue(current.Context, out var attributes))
                     _clientAttributes.Add(current.Context, attributes = []);
-                attributes[index] = new ClientAttribute(size, type, args[3] & 255, stride, a[5], checked((int)size * element));
+                attributes[index] = new ClientAttribute(size, type, args[3] & 255, stride, a.Span[5], checked((int)size * element));
             }
             else
                 _clientAttributes.GetValueOrDefault(current.Context)?.Remove(index);
             return 0;
         }
 
-        private int DrawClientArrays(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        private async ValueTask<int> DrawClientArraysAsync(FiberTask task, int op, Current current, ReadOnlyMemory<ulong> a, uint[] args)
         {
             int count = (int)args[op == GlDrawArrays ? 2 : 1];
             if (count < 0 || (op == GlDrawArrays && (int)args[1] < 0))
                 return ClientError(current, GL_INVALID_VALUE);
             var active = new List<(uint Index, ClientAttribute Layout)>();
-            Span<uint> query = stackalloc uint[GeneratedGlesAbi.ArgumentWords];
-            Span<byte> value = stackalloc byte[4];
+            var query = new uint[GeneratedGlesAbi.ArgumentWords];
+            var value = new byte[4];
             if (count > 0 && _clientAttributes.TryGetValue(current.Context, out var attributes))
             {
                 foreach (var (index, layout) in attributes)
                 {
-                    query.Clear(); value.Clear();
+                    Array.Clear(query); Array.Clear(value);
                     query[0] = index; query[1] = GL_VERTEX_ATTRIB_ARRAY_ENABLED;
-                    if (Call(GlGetVertexAttribiv, current, query, value) != 0)
+                    if ((await CallAsync(GlGetVertexAttribiv, current, query, value)) != 0)
                         return ClientError(current, GL_INVALID_OPERATION);
                     if (BinaryPrimitives.ReadInt32LittleEndian(value) != 0)
                         active.Add((index, layout));
                 }
             }
-            bool unbuffered = op == GlDrawElements && GetInteger(current, GL_ELEMENT_ARRAY_BUFFER_BINDING) == 0;
+            bool unbuffered = op == GlDrawElements && (await GetIntegerAsync(current, GL_ELEMENT_ARRAY_BUFFER_BINDING)) == 0;
             if (active.Count == 0 && !unbuffered)
             {
-                if (op == GlDrawElements && a[3] > uint.MaxValue) return ClientError(current, GL_INVALID_VALUE);
-                return Call(op, current, args);
+                if (op == GlDrawElements && a.Span[3] > uint.MaxValue) return ClientError(current, GL_INVALID_VALUE);
+                return await CallAsync(op, current, args);
             }
             // Size the client copies from the actual indexed range, never
             // from vertex count assumptions or guest addresses in Wasm.
@@ -399,7 +407,7 @@ internal static partial class BrowserAngleGles
                 if (unbuffered)
                 {
                     indices = new byte[(int)length];
-                    if (a[3] == 0 || !task.CPU.CopyFromUser(a[3], indices))
+                    if (a.Span[3] == 0 || !task.CPU.CopyFromUser(a.Span[3], indices))
                         return ClientError(current, GL_INVALID_OPERATION);
                     for (int i = 0; i < indices.Length; i += element)
                     {
@@ -415,10 +423,10 @@ internal static partial class BrowserAngleGles
                 }
                 else
                 {
-                    if (a[3] > uint.MaxValue) return ClientError(current, GL_INVALID_VALUE);
-                    query.Clear(); value.Clear();
+                    if (a.Span[3] > uint.MaxValue) return ClientError(current, GL_INVALID_VALUE);
+                    Array.Clear(query); Array.Clear(value);
                     query[0] = args[2]; query[1] = args[3]; query[2] = (uint)count;
-                    if (Call(ClientIndexRange, current, query, value) != 0)
+                    if ((await CallAsync(ClientIndexRange, current, query, value)) != 0)
                         return ClientError(current, GL_INVALID_OPERATION);
                     maximum = BinaryPrimitives.ReadUInt32LittleEndian(value);
                 }
@@ -453,11 +461,11 @@ internal static partial class BrowserAngleGles
             }
             indices.CopyTo(payload.AsSpan(cursor));
             args[10] = ClientArrayTag;
-            int result = Call(op, current, args, payload);
+            int result = await CallAsync(op, current, args, payload);
             return result < 0 ? ClientError(current, result == -(int)Errno.ENOMEM ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION) : 0;
         }
 
-        private int GeneratedString(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        private async ValueTask<int> GeneratedStringAsync(FiberTask task, int op, Current current, ReadOnlyMemory<ulong> a, uint[] args)
         {
             bool indexed = op == Podish.Core.Graphics.GeneratedGlesAbi.StringIndexAddress;
             if (!_contexts.TryGetValue(current.Context, out var context) ||
@@ -468,53 +476,53 @@ internal static partial class BrowserAngleGles
             {
                 int capacity = indexed ? 256 : name == GL_EXTENSIONS ? 64 * 1024 : 1024;
                 byte[] text = new byte[capacity];
-                Span<uint> query = stackalloc uint[GeneratedGlesAbi.ArgumentWords];
-                query.Clear();
+                var query = new uint[GeneratedGlesAbi.ArgumentWords];
+                Array.Clear(query);
                 query[0] = name;
                 query[1] = index;
-                int result = Call(indexed ? GlGetStringi : GlGetString, current, query, text);
+                int result = await CallAsync(indexed ? GlGetStringi : GlGetString, current, query, text);
                 if (result != 0) return result;
                 address = _generatedStrings.Store(task, (uint)current.Context, name, index, indexed, text);
                 if (address == 0) return -(int)Errno.ENOMEM;
             }
-            return task.CPU.CopyToUser(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in address)))
+            return task.CPU.CopyToUser(a.Span[2], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in address)))
                 ? 0 : -(int)Errno.EFAULT;
         }
 
-        private int DispatchGl(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        private async ValueTask<int> DispatchGlAsync(FiberTask task, int op, Current current, ReadOnlyMemory<ulong> a, uint[] args)
         {
             // These internal tags are never forwarded from the guest wire.
             if (op is GlDrawArrays or GlDrawElements or GlVertexAttribPointer or GlDrawRangeElements) args[10] = 0;
             if (_contexts.GetValueOrDefault(current.Context).Version == 2)
             {
                 if (op == GlVertexAttribPointer)
-                    return SetClientAttribute(current, a, args);
+                    return await SetClientAttributeAsync(current, a, args);
                 if (op is GlDrawArrays or GlDrawElements)
-                    return DrawClientArrays(task, op, current, a, args);
+                    return await DrawClientArraysAsync(task, op, current, a, args);
                 if (op == GlDrawRangeElements) // glDrawRangeElements(mode, start, end, count, type, indices)
                 {
                     if (args[2] < args[1]) return ClientError(current, GL_INVALID_VALUE);
-                    Span<ulong> drawArgs = [a[0], a[3], a[4], a[5], 0, 0, 0, 0, 0, 0, 0];
-                    Span<uint> drawWords = [args[0], args[3], args[4], args[5], 0, 0, 0, 0, 0, 0, 0];
-                    return DrawClientArrays(task, GlDrawElements, current, drawArgs, drawWords);
+                    ulong[] drawArgs = [a.Span[0], a.Span[3], a.Span[4], a.Span[5], 0, 0, 0, 0, 0, 0, 0];
+                    uint[] drawWords = [args[0], args[3], args[4], args[5], 0, 0, 0, 0, 0, 0, 0];
+                    return await DrawClientArraysAsync(task, GlDrawElements, current, drawArgs, drawWords);
                 }
                 if (op == GlGetVertexAttribPointerv && _clientAttributes.GetValueOrDefault(current.Context)?.TryGetValue(args[0], out var saved) == true)
                 {
                     if (args[1] != GL_VERTEX_ATTRIB_ARRAY_POINTER) return ClientError(current, GL_INVALID_ENUM);
                     ulong pointer = saved.Address;
-                    return task.CPU.CopyToUser(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in pointer)))
+                    return task.CPU.CopyToUser(a.Span[2], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in pointer)))
                         ? 0 : -(int)Errno.EFAULT;
                 }
             }
             if (op is GlUnmapBuffer or GlGetBufferPointerv or GlMapBufferRange or GlFlushMappedBufferRange)
             {
-                try { return DispatchBufferMapping(task, op, current, a, args); }
+                try { return await DispatchBufferMappingAsync(task, op, current, a, args); }
                 catch (GuestTransferException ex) { return -(int)ex.Errno; }
             }
 
             if (op is >= GlGetUniformIndices and <= GlGetActiveUniformBlockName or >= GlFenceSync and <= GlWaitSync or GlGetSynciv or GlGetAttachedShaders or GlGetFloatv or GlGetIntegeri_v or GlGetInteger64v or GlGetInteger64i_v or GlGetBufferParameteri64v)
             {
-                try { return DispatchEs3Query(task, op, current, a, args); }
+                try { return (await DispatchEs3QueryAsync(task, op, current, a, args)); }
                 catch (GuestTransferException ex) { return -(int)ex.Errno; }
             }
 
@@ -524,115 +532,115 @@ internal static partial class BrowserAngleGles
             switch (op)
             {
                 case GlShaderSource: // glShaderSource
-                    payload = GatherShader(task, a[1], a[2], a[3]);
+                    payload = GatherShader(task, a.Span[1], a.Span[2], a.Span[3]);
                     if (payload == null)
                         return -(int)Errno.EFAULT;
                     break;
                 case GlGetAttribLocation: // glGetAttribLocation
                 case GlGetUniformLocation: // glGetUniformLocation
-                    payload = ReadString(task, a[1], 4096);
+                    payload = ReadString(task, a.Span[1], 4096);
                     if (payload == null)
                         return -(int)Errno.EFAULT;
                     break;
                 case GlBindAttribLocation: // glBindAttribLocation
-                    payload = ReadString(task, a[2], 4096);
+                    payload = ReadString(task, a.Span[2], 4096);
                     if (payload == null)
                         return -(int)Errno.EFAULT;
                     break;
                 case GlBufferData: // glBufferData
-                    source = a[2];
+                    source = a.Span[2];
                     size = source == 0 ? 0 : args[1];
                     break;
                 case GlBufferSubData: // glBufferSubData
-                    source = a[3];
+                    source = a.Span[3];
                     size = args[2];
                     break;
                 case GlDeleteBuffers: case GlDeleteFramebuffers: case GlDeleteRenderbuffers: case GlDeleteTextures: case GlDeleteQueries: case GlDeleteVertexArrays: case GlDeleteSamplers: // glDelete*
                     if ((int)args[0] < 0) return ClientError(current, GL_INVALID_VALUE);
-                    source = a[1];
+                    source = a.Span[1];
                     size = (long)args[0] * 4;
                     break;
                 case GlGenBuffers: case GlGenFramebuffers: case GlGenRenderbuffers: case GlGenTextures: case GlGenQueries: case GlGenVertexArrays: case GlGenSamplers: // glGen*
                     if ((int)args[0] < 0) return ClientError(current, GL_INVALID_VALUE);
-                    destination = a[1];
+                    destination = a.Span[1];
                     size = (long)args[0] * 4;
                     break;
                 case GlGetVertexAttribiv: // glGetVertexAttribiv
-                    destination = a[2];
+                    destination = a.Span[2];
                     size = args[1] == GL_CURRENT_VERTEX_ATTRIB ? 16 : 4;
                     break;
                 case GlGetProgramiv: case GlGetShaderiv: // glGetProgramiv, glGetShaderiv
-                    destination = a[2];
+                    destination = a.Span[2];
                     size = 4;
                     break;
                 case GlGetShaderPrecisionFormat: // glGetShaderPrecisionFormat
-                    destination = a[2];
+                    destination = a.Span[2];
                     size = 12;
                     break;
                 case GlGetInternalformativ: // glGetInternalformativ
-                    destination = a[4];
+                    destination = a.Span[4];
                     size = (long)args[3] * 4;
                     break;
                 case GlGetIntegerv: // glGetIntegerv
-                    destination = a[1];
-                    size = (long)StateCount(current, args[0]) * 4;
+                    destination = a.Span[1];
+                    size = (long)(await StateCountAsync(current, args[0])) * 4;
                     if (size > MaxTransfer) return ClientError(current, GL_OUT_OF_MEMORY);
                     // ANGLE may return a variable-sized state array. Reserve enough
                     // Wasm storage even when the transport has no size rule for it.
                     payload = new byte[Math.Max(16 * 1024, (int)size)];
                     break;
                 case GlGetProgramInfoLog: case GlGetShaderInfoLog: // glGetProgramInfoLog, glGetShaderInfoLog
-                    destination = a[3];
-                    lengthDestination = a[2];
+                    destination = a.Span[3];
+                    lengthDestination = a.Span[2];
                     size = (long)args[1] + 4;
                     break;
                 case GlGetActiveAttrib: case GlGetActiveUniform: // glGetActiveAttrib, glGetActiveUniform
                     size = (long)args[2] + 12;
                     break;
                 case GlGetString: // glGetString
-                    destination = a[1];
+                    destination = a.Span[1];
                     size = args[2];
                     break;
                 case GlGetStringi: // glGetStringi
-                    destination = a[2];
+                    destination = a.Span[2];
                     size = args[3];
                     break;
                 case GlVertexAttribPointer: // glVertexAttribPointer supports buffer offsets.
-                    if (a[5] > uint.MaxValue)
+                    if (a.Span[5] > uint.MaxValue)
                         return -(int)Errno.EINVAL;
                     break;
                 case GlVertexAttribIPointer: // glVertexAttribIPointer
-                    if (a[4] > uint.MaxValue)
+                    if (a.Span[4] > uint.MaxValue)
                         return -(int)Errno.EINVAL;
                     break;
                 case GlDrawElements: case GlDrawElementsInstanced: // glDrawElements, glDrawElementsInstanced
-                    if (a[3] > uint.MaxValue)
+                    if (a.Span[3] > uint.MaxValue)
                         return -(int)Errno.EINVAL;
                     break;
                 case GlDrawRangeElements: // glDrawRangeElements
-                    if (a[5] > uint.MaxValue)
+                    if (a.Span[5] > uint.MaxValue)
                         return -(int)Errno.EINVAL;
                     break;
                 case GlBindBufferRange: // glBindBufferRange
-                    if (a[3] > int.MaxValue || a[4] > int.MaxValue)
+                    if (a.Span[3] > int.MaxValue || a.Span[4] > int.MaxValue)
                         return ClientError(current, GL_INVALID_VALUE);
                     break;
                 case GlCopyBufferSubData: // glCopyBufferSubData
-                    if (a[2] > int.MaxValue || a[3] > int.MaxValue || a[4] > int.MaxValue)
+                    if (a.Span[2] > int.MaxValue || a.Span[3] > int.MaxValue || a.Span[4] > int.MaxValue)
                         return ClientError(current, GL_INVALID_VALUE);
                     break;
                 case GlDrawBuffers: // glDrawBuffers
                     if ((int)args[0] < 0) return ClientError(current, GL_INVALID_VALUE);
-                    source = a[1];
+                    source = a.Span[1];
                     size = (long)args[0] * 4;
                     break;
                 case GlInvalidateFramebuffer: case GlInvalidateSubFramebuffer: // glInvalidate*Framebuffer
                     if ((int)args[1] < 0) return ClientError(current, GL_INVALID_VALUE);
-                    source = a[2];
+                    source = a.Span[2];
                     size = (long)args[1] * 4;
                     break;
                 case GlClearBufferiv: case GlClearBufferuiv: case GlClearBufferfv: // glClearBuffer* (fi is scalar)
-                    source = a[2];
+                    source = a.Span[2];
                     size = args[0] == GL_COLOR ? 16 : 4; // GL_COLOR vs depth/stencil
                     break;
                 case GlCompressedTexImage2D: case GlCompressedTexSubImage2D:
@@ -655,13 +663,13 @@ internal static partial class BrowserAngleGles
                     if (expected != args[szarg])
                         return ClientError(current, GL_INVALID_VALUE);
                     if (_contexts.GetValueOrDefault(current.Context).Version >= 3 &&
-                        GetInteger(current, GL_PIXEL_UNPACK_BUFFER_BINDING) != 0)
+                        (await GetIntegerAsync(current, GL_PIXEL_UNPACK_BUFFER_BINDING)) != 0)
                     {
-                        if (a[ptrarg] > uint.MaxValue)
+                        if (a.Span[ptrarg] > uint.MaxValue)
                             return ClientError(current, GL_INVALID_VALUE);
                         break; // checked, real buffer offset; no CPU allocation
                     }
-                    source = a[ptrarg];
+                    source = a.Span[ptrarg];
                     args[ptrarg] = 0; // never forward a guest pointer
                     if (source != 0)
                         size = expected;
@@ -672,16 +680,16 @@ internal static partial class BrowserAngleGles
                     // TextureWgpu's pinned upload path ignores unpackBuffer.
                     // Unlike an actual staged CPU payload, a PBO offset would
                     // be interpreted as a native pointer here.
-                    if (GetInteger(current, GL_PIXEL_UNPACK_BUFFER_BINDING) != 0)
+                    if ((await GetIntegerAsync(current, GL_PIXEL_UNPACK_BUFFER_BINDING)) != 0)
                         return ClientError(current, GL_INVALID_OPERATION);
                     int volumeArg = op == GlTexImage3D ? 3 : 5;
                     int width = (int)args[volumeArg], height = (int)args[volumeArg+1],
                         depth = (int)args[volumeArg+2];
                     if (width < 0 || height < 0 || depth < 0)
                         return ClientError(current, GL_INVALID_VALUE);
-                    source = a[op == GlTexImage3D ? 9 : 10];
+                    source = a.Span[op == GlTexImage3D ? 9 : 10];
                     if (source != 0)
-                        size = PixelBytes(current, width, height, args[op == GlTexImage3D ? 7 : 8],
+                        size = await PixelBytesAsync(current, width, height, args[op == GlTexImage3D ? 7 : 8],
                             args[op == GlTexImage3D ? 8 : 9], es3: true, depth: depth, volume: true);
                     else if (op == GlTexSubImage3D && width != 0 && height != 0 && depth != 0)
                         return ClientError(current, GL_INVALID_OPERATION);
@@ -692,7 +700,7 @@ internal static partial class BrowserAngleGles
                     var packEs3 = _contexts.GetValueOrDefault(current.Context).Version >= 3;
                     if ((int)args[2] < 0 || (int)args[3] < 0)
                         return ClientError(current, GL_INVALID_VALUE);
-                    if (packEs3 && GetInteger(current, GL_PIXEL_PACK_BUFFER_BINDING) != 0)
+                    if (packEs3 && (await GetIntegerAsync(current, GL_PIXEL_PACK_BUFFER_BINDING)) != 0)
                     {
                         // The pinned WebGPU framebuffer backend does not
                         // implement a pixel-pack-buffer destination.
@@ -702,10 +710,10 @@ internal static partial class BrowserAngleGles
                         return ClientError(current, GL_INVALID_OPERATION);
                     if (args[2] == 0 || args[3] == 0)
                         break; // ANGLE still validates the enum arguments.
-                    destination = a[6];
+                    destination = a.Span[6];
                     if (destination == 0)
                         return ClientError(current, GL_INVALID_OPERATION);
-                    size = PixelBytes(current, (int)args[2], (int)args[3], args[4], args[5], packEs3, pack: true);
+                    size = await PixelBytesAsync(current, (int)args[2], (int)args[3], args[4], args[5], packEs3, pack: true);
                     if (size < 0)
                         return ClientError(current, GL_INVALID_ENUM);
                     if (size > MaxTransfer)
@@ -715,16 +723,16 @@ internal static partial class BrowserAngleGles
                     break;
                 case GlTexImage2D: case GlTexSubImage2D: // glTexImage2D, glTexSubImage2D
                     var es3 = _contexts.GetValueOrDefault(current.Context).Version >= 3;
-                    if (es3 && GetInteger(current, GL_PIXEL_UNPACK_BUFFER_BINDING) != 0)
+                    if (es3 && (await GetIntegerAsync(current, GL_PIXEL_UNPACK_BUFFER_BINDING)) != 0)
                     {
-                        if (a[8] > uint.MaxValue)
+                        if (a.Span[8] > uint.MaxValue)
                             return -(int)Errno.EINVAL;
                         args[10] = 1;
                         break;
                     }
-                    source = a[8];
+                    source = a.Span[8];
                     if (source != 0)
-                        size = PixelBytes(current, (int)args[op == GlTexImage2D ? 3 : 4],
+                        size = await PixelBytesAsync(current, (int)args[op == GlTexImage2D ? 3 : 4],
                             (int)args[op == GlTexImage2D ? 4 : 5], args[6], args[7], es3);
                     else if (op == GlTexSubImage2D && args[4] != 0 && args[5] != 0)
                         return -(int)Errno.EINVAL;
@@ -733,7 +741,7 @@ internal static partial class BrowserAngleGles
                     var components = UniformComponents(op);
                     if (components != 0)
                     {
-                        source = a[op is >= GlUniformMatrix2fv and <= GlUniformMatrix4fv or >= GlUniformMatrix2x3fv and <= GlUniformMatrix4x3fv ? 3 : 2];
+                        source = a.Span[op is >= GlUniformMatrix2fv and <= GlUniformMatrix4fv or >= GlUniformMatrix2x3fv and <= GlUniformMatrix4x3fv ? 3 : 2];
                         size = (long)args[1] * components * 4;
                     }
                     break;
@@ -760,7 +768,7 @@ internal static partial class BrowserAngleGles
                 using var borrowed = new GuestMemory(task).TryBorrowResidentInput(source, (int)size);
                 if (borrowed != null)
                 {
-                    int? directResult = TryCallResidentInput(op, current, args, borrowed, (int)size);
+                    int? directResult = await TryCallResidentInputAsync(op, current, args, borrowed, (int)size);
                     if (directResult is { } transferred)
                     {
                         if (transferred < 0)
@@ -787,14 +795,14 @@ internal static partial class BrowserAngleGles
                             GlCompressedTexImage3D or GlCompressedTexSubImage3D
                             ? FailTextureSource(current) : -(int)Errno.EFAULT;
             }
-            (int Group, uint Name) previousKey = default;
-            var previousMapping = op == GlBufferData ? BoundBufferMapping(current, args[0], out previousKey) : null;
-            var result = Call(op, current, args, payload);
+            (BufferMapping? previousMapping, (int Group, uint Name) previousKey) =
+                op == GlBufferData ? await BoundBufferMappingAsync(current, args[0]) : default;
+            var result = await CallAsync(op, current, args, payload);
             if (cpuTextureUpload && result < 0)
                 ClientError(current, result == -(int)Errno.ENOMEM ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
             if (op == GlReadPixels && result < 0)
                 return ClientError(current, GL_INVALID_OPERATION);
-            if (previousMapping != null && GetBufferPointer(current, args[0]) != previousMapping.HostPointer)
+            if (previousMapping != null && (await GetBufferPointerAsync(current, args[0])) != previousMapping.HostPointer)
                 ReleaseMapping(previousKey);
             if (op == GlDeleteBuffers && result >= 0 && payload != null)
             {
@@ -806,7 +814,7 @@ internal static partial class BrowserAngleGles
             {
                 for (int i = 3; i <= 6; ++i)
                 {
-                    if (a[i] != 0 && !task.CPU.CopyToUser(a[i],
+                    if (a.Span[i] != 0 && !task.CPU.CopyToUser(a.Span[i],
                             i == 6 ? payload.AsSpan(12) : payload.AsSpan(4 * (i - 3), 4)))
                         return -(int)Errno.EFAULT;
                 }
@@ -821,17 +829,17 @@ internal static partial class BrowserAngleGles
             }
             if (op == GlGetShaderPrecisionFormat)
                 return task.CPU.CopyToUser(destination, payload.AsSpan(0, 8)) &&
-                    task.CPU.CopyToUser(a[3], payload.AsSpan(8, 4)) ? result : -(int)Errno.EFAULT;
+                    task.CPU.CopyToUser(a.Span[3], payload.AsSpan(8, 4)) ? result : -(int)Errno.EFAULT;
             return task.CPU.CopyToUser(destination, payload.AsSpan(0, (int)size)) ? result
                 : op == GlReadPixels ? ClientError(current, GL_INVALID_OPERATION) : -(int)Errno.EFAULT;
         }
 
-        private int DispatchEs3Query(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        private async ValueTask<int> DispatchEs3QueryAsync(FiberTask task, int op, Current current, ReadOnlyMemory<ulong> a, uint[] args)
         {
             var guest = new GuestMemory(task);
             if (op == GlFenceSync) // glFenceSync: wire result is an opaque positive token.
             {
-                int native = Call(op, current, args);
+                int native = await CallAsync(op, current, args);
                 if (native < 0) return ClientError(current, native == -(int)Errno.ENOMEM ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
                 if (native == 0) return 0;
                 int group = _contexts.GetValueOrDefault(current.Context).ShareGroup;
@@ -839,15 +847,15 @@ internal static partial class BrowserAngleGles
                 if (token != 0) return token;
                 // Exhausted token space: retire the just-created native object.
                 args[0] = (uint)native;
-                Call(GlDeleteSync, current, args);
+                await CallAsync(GlDeleteSync, current, args);
                 return ClientError(current, GL_OUT_OF_MEMORY);
             }
             if (op is >= GlIsSync and <= GlWaitSync or GlGetSynciv)
             {
                 int group = _contexts.GetValueOrDefault(current.Context).ShareGroup;
-                if (!_syncs.TryResolve(group, a[0], out uint native))
+                if (!_syncs.TryResolve(group, a.Span[0], out uint native))
                 {
-                    if (op == GlIsSync || (op == GlDeleteSync && a[0] == 0)) return 0;
+                    if (op == GlIsSync || (op == GlDeleteSync && a.Span[0] == 0)) return 0;
                     ClientError(current, GL_INVALID_VALUE);
                     return op == GlClientWaitSync ? GL_WAIT_FAILED : 0;
                 }
@@ -857,54 +865,54 @@ internal static partial class BrowserAngleGles
                     // GLuint64 is represented by two low-word slots in the
                     // generated GLES ABI. The worker reconstructs both
                     // halves as an i64 BigInt, including GL_TIMEOUT_IGNORED.
-                    int result = Call(op, current, args);
+                    int result = await CallAsync(op, current, args);
                     if (result < 0)
                     {
                         ClientError(current, GL_INVALID_OPERATION);
                         return op == GlClientWaitSync ? GL_WAIT_FAILED : 0;
                     }
-                    if (op == GlDeleteSync) _syncs.Remove((int)a[0]);
+                    if (op == GlDeleteSync) _syncs.Remove((int)a.Span[0]);
                     return result;
                 }
             }
             switch (op)
             {
                 case GlGetUniformBlockIndex: // glGetUniformBlockIndex
-                    return Call(op, current, args, guest.String(a[1]));
+                    return await CallAsync(op, current, args, guest.String(a.Span[1]));
                 case GlGetUniformIndices: // glGetUniformIndices
                 {
                     int count = (int)args[1];
                     if (count < 0) return ClientError(current, GL_INVALID_VALUE);
-                    if (count == 0) return Call(op, current, args);
+                    if (count == 0) return await CallAsync(op, current, args);
                     if ((long)count * 8 > MaxTransfer) return ClientError(current, GL_OUT_OF_MEMORY);
                     var names = new List<byte[]>(count);
                     long total = (long)count * 8;
-                    foreach (ulong pointer in guest.PointerArray(a[2], count))
+                    foreach (ulong pointer in guest.PointerArray(a.Span[2], count))
                     {
                         var text = guest.String(pointer);
                         if ((total += text.Length) > MaxTransfer) return ClientError(current, GL_OUT_OF_MEMORY);
                         names.Add(text);
                     }
                     var payload = BrowserGlesWire.PackNames(names, MaxTransfer)!;
-                    var output = payload.AsSpan(0, count * 4);
-                    guest.Read(a[3], output); // preserve output on native GL error
-                    int result = Call(op, current, args, payload);
-                    if (result >= 0) guest.Write(a[3], output);
+                    var output = payload.AsMemory(0, count * 4);
+                    guest.Read(a.Span[3], output.Span); // preserve output on native GL error
+                    int result = await CallAsync(op, current, args, payload);
+                    if (result >= 0) guest.Write(a.Span[3], output.Span);
                     return result;
                 }
                 case GlGetActiveUniformsiv: // glGetActiveUniformsiv
                 {
                     int count = (int)args[1];
                     if (count < 0) return ClientError(current, GL_INVALID_VALUE);
-                    if (count == 0) return Call(op, current, args);
+                    if (count == 0) return await CallAsync(op, current, args);
                     if ((long)count * 8 > MaxTransfer) return ClientError(current, GL_OUT_OF_MEMORY);
                     int bytes = count * 4;
                     var payload = new byte[bytes * 2];
-                    guest.Read(a[2], payload.AsSpan(0, bytes));
-                    var output = payload.AsSpan(bytes);
-                    guest.Read(a[4], output);
-                    int result = Call(op, current, args, payload);
-                    if (result >= 0) guest.Write(a[4], output);
+                    guest.Read(a.Span[2], payload.AsSpan(0, bytes));
+                    var output = payload.AsMemory(bytes);
+                    guest.Read(a.Span[4], output.Span);
+                    int result = await CallAsync(op, current, args, payload);
+                    if (result >= 0) guest.Write(a.Span[4], output.Span);
                     return result;
                 }
                 case GlGetActiveUniformBlockiv: // glGetActiveUniformBlockiv
@@ -912,10 +920,10 @@ internal static partial class BrowserAngleGles
                     int count = 1;
                     if (args[2] == GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES)
                     {
-                        Span<byte> value = stackalloc byte[4];
-                        value.Clear();
+                        var value = new byte[4];
+                        Array.Clear(value);
                         args[2] = GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS;
-                        int queried = Call(op, current, args, value);
+                        int queried = await CallAsync(op, current, args, value);
                         args[2] = GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES;
                         if (queried < 0) return queried;
                         count = BinaryPrimitives.ReadInt32LittleEndian(value);
@@ -923,9 +931,9 @@ internal static partial class BrowserAngleGles
                     }
                     if (count < 0 || (long)count * 4 > MaxTransfer) return ClientError(current, GL_OUT_OF_MEMORY);
                     var payload = new byte[count * 4];
-                    guest.Read(a[3], payload);
-                    int result = Call(op, current, args, payload);
-                    if (result >= 0) guest.Write(a[3], payload);
+                    guest.Read(a.Span[3], payload);
+                    int result = await CallAsync(op, current, args, payload);
+                    if (result >= 0) guest.Write(a.Span[3], payload);
                     return result;
                 }
                 case GlGetAttachedShaders: // glGetAttachedShaders (also GLES2)
@@ -937,25 +945,25 @@ internal static partial class BrowserAngleGles
                     if (count < 0) return ClientError(current, GL_INVALID_VALUE);
                     long bytes = (long)count * (op == GlGetActiveUniformBlockName ? 1 : 4);
                     if (bytes + 4 > MaxTransfer) return ClientError(current, GL_OUT_OF_MEMORY);
-                    ulong lengthAddress = a[countIndex+1], outputAddress = a[countIndex+2];
+                    ulong lengthAddress = a.Span[countIndex+1], outputAddress = a.Span[countIndex+2];
                     // Keep optional length and complete destination capacity
                     // in scratch storage so an invalid or short native query
                     // never clobbers the caller's unused output elements.
                     var payload = new byte[(int)bytes + 4];
                     if (lengthAddress != 0) guest.Read(lengthAddress, payload.AsSpan(0, 4));
-                    var output = payload.AsSpan(4);
-                    guest.Read(outputAddress, output);
-                    int result = Call(op, current, args, payload);
+                    var output = payload.AsMemory(4);
+                    guest.Read(outputAddress, output.Span);
+                    int result = await CallAsync(op, current, args, payload);
                     if (result >= 0)
                     {
                         if (lengthAddress != 0) guest.Write(lengthAddress, payload.AsSpan(0, 4));
-                        guest.Write(outputAddress, output);
+                        guest.Write(outputAddress, output.Span);
                     }
                     return result;
                 }
                 default: // Float and 64-bit/indexed state queries.
                 {
-                    int count = op is GlGetFloatv or GlGetInteger64v ? StateCount(current, args[0]) : 1;
+                    int count = op is GlGetFloatv or GlGetInteger64v ? (await StateCountAsync(current, args[0])) : 1;
                     int elementSize = op is GlGetInteger64v or GlGetInteger64i_v or GlGetBufferParameteri64v ? 8 : 4;
                     if (count < 0 || (long)count * elementSize > MaxTransfer)
                         return ClientError(current, GL_OUT_OF_MEMORY);
@@ -963,83 +971,83 @@ internal static partial class BrowserAngleGles
                     // As in GetIntegerv, reserve enough room for extension
                     // state vectors whose cardinality is implementation-defined.
                     var payload = new byte[Math.Max(32 * 1024, size)];
-                    ulong outputAddress = a[op is GlGetFloatv or GlGetInteger64v ? 1 : 2];
-                    var output = payload.AsSpan(0, size);
-                    guest.Read(outputAddress, output);
-                    int result = Call(op, current, args, payload);
-                    if (result >= 0) guest.Write(outputAddress, output);
+                    ulong outputAddress = a.Span[op is GlGetFloatv or GlGetInteger64v ? 1 : 2];
+                    var output = payload.AsMemory(0, size);
+                    guest.Read(outputAddress, output.Span);
+                    int result = await CallAsync(op, current, args, payload);
+                    if (result >= 0) guest.Write(outputAddress, output.Span);
                     return result;
                 }
             }
         }
 
-        private int DispatchBufferMapping(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        private async ValueTask<int> DispatchBufferMappingAsync(FiberTask task, int op, Current current, ReadOnlyMemory<ulong> a, uint[] args)
         {
             var guest = new GuestMemory(task);
             if (op == GlMapBufferRange)
-                return MapBuffer(task, guest, current, a, args);
+                return await MapBufferAsync(task, guest, current, a, args);
 
-            var mapping = BoundBufferMapping(current, args[0], out var key);
+            var (mapping, key) = await BoundBufferMappingAsync(current, args[0]);
             if (op == GlGetBufferPointerv)
             {
-                Span<byte> hostPointer = stackalloc byte[4];
-                hostPointer.Clear();
-                var result = Call(op, current, args, hostPointer);
+                var hostPointer = new byte[4];
+                Array.Clear(hostPointer);
+                var result = await CallAsync(op, current, args, hostPointer);
                 if (result < 0) return result;
                 ulong address = mapping != null && BinaryPrimitives.ReadInt32LittleEndian(hostPointer) == mapping.HostPointer
                     ? mapping.Staging.Address : 0;
-                return task.CPU.CopyToUser(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in address)))
+                return task.CPU.CopyToUser(a.Span[2], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in address)))
                     ? 0 : -(int)Errno.EFAULT;
             }
             if (mapping == null)
-                return Call(op, current, args);
+                return await CallAsync(op, current, args);
 
             if (op == GlFlushMappedBufferRange)
             {
-                if ((mapping.Access & MapFlushExplicit) == 0 || a[1] > (ulong)mapping.Length ||
-                    a[2] > (ulong)mapping.Length - a[1])
-                    return Call(op, current, args);
+                if ((mapping.Access & MapFlushExplicit) == 0 || a.Span[1] > (ulong)mapping.Length ||
+                    a.Span[2] > (ulong)mapping.Length - a.Span[1])
+                    return await CallAsync(op, current, args);
                 args[10] = (uint)mapping.HostPointer;
-                var bytes = new byte[(int)a[2]];
-                guest.Read(mapping.Staging.Address + (uint)a[1], bytes);
-                return Call(op, current, args, bytes);
+                var bytes = new byte[(int)a.Span[2]];
+                guest.Read(mapping.Staging.Address + (uint)a.Span[1], bytes);
+                return await CallAsync(op, current, args, bytes);
             }
 
             try
             {
                 if ((mapping.Access & (MapWrite | MapFlushExplicit)) != MapWrite)
-                    return Call(op, current, args);
+                    return await CallAsync(op, current, args);
                 var bytes = new byte[mapping.Length];
                 guest.Read(mapping.Staging.Address, bytes);
                 args[10] = (uint)mapping.HostPointer;
-                return Call(op, current, args, bytes);
+                return await CallAsync(op, current, args, bytes);
             }
             finally { ReleaseMapping(key); }
         }
 
-        private int MapBuffer(FiberTask task, GuestMemory guest, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        private async ValueTask<int> MapBufferAsync(FiberTask task, GuestMemory guest, Current current, ReadOnlyMemory<ulong> a, uint[] args)
         {
-            if (a[2] > MaxTransfer || a[1] > int.MaxValue)
+            if (a.Span[2] > MaxTransfer || a.Span[1] > int.MaxValue)
                 return -(int)Errno.E2BIG;
             var binding = BufferBinding(args[0]);
             if (binding == 0)
-                return Call(GlMapBufferRange, current, args);
+                return await CallAsync(GlMapBufferRange, current, args);
             int group = _contexts.GetValueOrDefault(current.Context).ShareGroup;
-            uint name = (uint)GetInteger(current, binding);
+            uint name = (uint)(await GetIntegerAsync(current, binding));
             var key = (group, name);
-            int length = (int)a[2];
+            int length = (int)a.Span[2];
             var staging = guest.AllocateStaging(length);
             int pointer = 0;
             bool installed = false;
             try
             {
                 var contents = new byte[length];
-                pointer = Call(GlMapBufferRange, current, args, contents);
+                pointer = await CallAsync(GlMapBufferRange, current, args, contents);
                 if (pointer <= 0)
                     return pointer;
                 guest.Write(staging.Address, contents);
                 ulong address = staging.Address;
-                if (!task.CPU.CopyToUser(a[4], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in address))))
+                if (!task.CPU.CopyToUser(a.Span[4], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in address))))
                     return -(int)Errno.EFAULT;
                 ReleaseMapping(key);
                 _bufferMappings.Add(key, new BufferMapping(staging, pointer, length, args[3]));
@@ -1050,33 +1058,36 @@ internal static partial class BrowserAngleGles
             {
                 if (!installed)
                 {
-                    if (pointer > 0) Call(GlUnmapBuffer, current, args);
-                    staging.Release();
+                    try
+                    {
+                        if (pointer > 0) await CallAsync(GlUnmapBuffer, current, args);
+                    }
+                    finally { staging.Release(); }
                 }
             }
         }
 
-        private BufferMapping? BoundBufferMapping(Current current, uint target, out (int Group, uint Name) key)
+        private async ValueTask<(BufferMapping? Mapping, (int Group, uint Name) Key)> BoundBufferMappingAsync(
+            Current current, uint target)
         {
-            key = default;
             uint binding = BufferBinding(target);
             if (_bufferMappings.Count == 0 || binding == 0)
-                return null;
-            key = (_contexts.GetValueOrDefault(current.Context).ShareGroup, (uint)GetInteger(current, binding));
+                return default;
+            var key = (_contexts.GetValueOrDefault(current.Context).ShareGroup, (uint)await GetIntegerAsync(current, binding));
             if (!_bufferMappings.TryGetValue(key, out var mapping))
-                return null;
-            return GetBufferPointer(current, target) == mapping.HostPointer ? mapping : null;
+                return (null, key);
+            return (await GetBufferPointerAsync(current, target)) == mapping.HostPointer ? (mapping, key) : (null, key);
         }
 
-        private int GetBufferPointer(Current current, uint target)
+        private async ValueTask<int> GetBufferPointerAsync(Current current, uint target)
         {
-            Span<uint> args = stackalloc uint[GeneratedGlesAbi.ArgumentWords];
-            Span<byte> value = stackalloc byte[4];
-            args.Clear();
+            var args = new uint[GeneratedGlesAbi.ArgumentWords];
+            var value = new byte[4];
+            Array.Clear(args);
             args[0] = target;
             args[1] = GL_BUFFER_MAP_POINTER;
-            value.Clear();
-            return Call(GlGetBufferPointerv, current, args, value) == 0 ? BinaryPrimitives.ReadInt32LittleEndian(value) : 0;
+            Array.Clear(value);
+            return (await CallAsync(GlGetBufferPointerv, current, args, value)) == 0 ? BinaryPrimitives.ReadInt32LittleEndian(value) : 0;
         }
 
         private static uint BufferBinding(uint target) => target switch
@@ -1111,7 +1122,7 @@ internal static partial class BrowserAngleGles
             _ => 0,
         };
 
-        private long PixelBytes(Current current, int width, int height, uint format, uint type, bool es3,
+        private async ValueTask<long> PixelBytesAsync(Current current, int width, int height, uint format, uint type, bool es3,
             bool pack = false, int depth = 1, bool volume = false)
         {
             if (width <= 0 || height <= 0 || depth <= 0)
@@ -1136,38 +1147,38 @@ internal static partial class BrowserAngleGles
             };
             if (bytes == 0 || width > 8192 || height > 8192)
                 return -1;
-            var alignment = GetInteger(current, pack ? (uint)GL_PACK_ALIGNMENT : (uint)GL_UNPACK_ALIGNMENT);
+            var alignment = await GetIntegerAsync(current, pack ? (uint)GL_PACK_ALIGNMENT : (uint)GL_UNPACK_ALIGNMENT);
             if (alignment is not (1 or 2 or 4 or 8))
                 alignment = 4;
             // These unpack queries are core in GLES3. Issuing them in GLES2 would
             // leak GL_INVALID_ENUM into the application's next glGetError.
-            var rowLength = es3 ? GetInteger(current, pack ? (uint)GL_PACK_ROW_LENGTH : (uint)GL_UNPACK_ROW_LENGTH) : 0;
-            var skipRows = es3 ? GetInteger(current, pack ? (uint)GL_PACK_SKIP_ROWS : (uint)GL_UNPACK_SKIP_ROWS) : 0;
-            var skipPixels = es3 ? GetInteger(current, pack ? (uint)GL_PACK_SKIP_PIXELS : (uint)GL_UNPACK_SKIP_PIXELS) : 0;
-            int imageHeight = volume ? GetInteger(current, GL_UNPACK_IMAGE_HEIGHT) : 0;
-            int skipImages = volume ? GetInteger(current, GL_UNPACK_SKIP_IMAGES) : 0;
+            var rowLength = es3 ? (await GetIntegerAsync(current, pack ? (uint)GL_PACK_ROW_LENGTH : (uint)GL_UNPACK_ROW_LENGTH)) : 0;
+            var skipRows = es3 ? (await GetIntegerAsync(current, pack ? (uint)GL_PACK_SKIP_ROWS : (uint)GL_UNPACK_SKIP_ROWS)) : 0;
+            var skipPixels = es3 ? (await GetIntegerAsync(current, pack ? (uint)GL_PACK_SKIP_PIXELS : (uint)GL_UNPACK_SKIP_PIXELS)) : 0;
+            int imageHeight = volume ? (await GetIntegerAsync(current, GL_UNPACK_IMAGE_HEIGHT)) : 0;
+            int skipImages = volume ? (await GetIntegerAsync(current, GL_UNPACK_SKIP_IMAGES)) : 0;
             return BrowserGlesWire.PixelBytes(width, height, depth, bytes, alignment,
                 rowLength, skipRows, skipPixels, imageHeight, skipImages);
         }
 
-        private int StateCount(Current current, uint pname) => pname switch
+        private async ValueTask<int> StateCountAsync(Current current, uint pname) => pname switch
         {
             GL_ALIASED_POINT_SIZE_RANGE or GL_ALIASED_LINE_WIDTH_RANGE or GL_DEPTH_RANGE or GL_MAX_VIEWPORT_DIMS => 2,
             GL_SCISSOR_BOX or GL_VIEWPORT or GL_COLOR_CLEAR_VALUE or GL_COLOR_WRITEMASK or GL_BLEND_COLOR => 4,
-            GL_COMPRESSED_TEXTURE_FORMATS => Math.Max(0, GetInteger(current, GL_NUM_COMPRESSED_TEXTURE_FORMATS)),
-            GL_SHADER_BINARY_FORMATS => Math.Max(0, GetInteger(current, GL_NUM_SHADER_BINARY_FORMATS)),
-            GL_PROGRAM_BINARY_FORMATS => Math.Max(0, GetInteger(current, GL_NUM_PROGRAM_BINARY_FORMATS)),
+            GL_COMPRESSED_TEXTURE_FORMATS => Math.Max(0, (await GetIntegerAsync(current, GL_NUM_COMPRESSED_TEXTURE_FORMATS))),
+            GL_SHADER_BINARY_FORMATS => Math.Max(0, (await GetIntegerAsync(current, GL_NUM_SHADER_BINARY_FORMATS))),
+            GL_PROGRAM_BINARY_FORMATS => Math.Max(0, (await GetIntegerAsync(current, GL_NUM_PROGRAM_BINARY_FORMATS))),
             _ => 1,
         };
 
-        private int GetInteger(Current current, uint name)
+        private async ValueTask<int> GetIntegerAsync(Current current, uint name)
         {
-            Span<uint> args = stackalloc uint[GeneratedGlesAbi.ArgumentWords];
-            Span<byte> value = stackalloc byte[4];
-            args.Clear();
+            var args = new uint[GeneratedGlesAbi.ArgumentWords];
+            var value = new byte[4];
+            Array.Clear(args);
             args[0] = name;
-            value.Clear();
-            return Call(GlGetIntegerv, current, args, value) == 0 ? BinaryPrimitives.ReadInt32LittleEndian(value) : 0;
+            Array.Clear(value);
+            return (await CallAsync(GlGetIntegerv, current, args, value)) == 0 ? BinaryPrimitives.ReadInt32LittleEndian(value) : 0;
         }
 
         private static byte[]? ReadString(FiberTask task, ulong address, int limit)
@@ -1231,6 +1242,9 @@ internal static partial class BrowserAngleGles
             return fd >= 0 ? fd : -EGL_BAD_ACCESS;
         }
 
+        private ValueTask<int> CallAsync(int op, Current current, uint[] args, byte[]? payload = null) =>
+            ValueTask.FromResult(Call(op, current, args, payload.AsSpan()));
+
         private unsafe int Call(int op, Current current, Span<uint> args, Span<byte> payload = default)
         {
             fixed (uint* words = args)
@@ -1241,6 +1255,10 @@ internal static partial class BrowserAngleGles
                     _surfaces.GetValueOrDefault(current.Read)?.BufferId ?? 0, (nint)words, (nint)data, payload.Length);
             }
         }
+
+        private ValueTask<int?> TryCallResidentInputAsync(int op, Current current, uint[] args,
+            GuestMemory.ResidentInput borrowed, int length) =>
+            ValueTask.FromResult(TryCallResidentInput(op, current, args, borrowed, length));
 
         private unsafe int? TryCallResidentInput(int op, Current current, Span<uint> args,
             GuestMemory.ResidentInput borrowed, int length)
@@ -1266,22 +1284,22 @@ internal static partial class BrowserAngleGles
             }
         }
 
-        internal void Dispose()
+        internal async ValueTask DisposeAsync()
         {
             _generatedStrings.Dispose();
-            Span<uint> args = stackalloc uint[GeneratedGlesAbi.ArgumentWords];
-            args.Clear();
-            Call(PgOp.PG_MAKE_CURRENT, default, args);
+            var args = new uint[GeneratedGlesAbi.ArgumentWords];
+            Array.Clear(args);
+            await CallAsync(PgOp.PG_MAKE_CURRENT, default, args);
             foreach (var image in _images.Values)
             {
                 args[0] = (uint)image.Handle;
-                Call(PgOp.PG_DESTROY_IMAGE, default, args);
+                await CallAsync(PgOp.PG_DESTROY_IMAGE, default, args);
                 image.File.Close();
             }
             foreach (var context in _contexts.Values)
             {
                 args[0] = (uint)context.Handle;
-                Call(PgOp.PG_DESTROY_CONTEXT, default, args);
+                await CallAsync(PgOp.PG_DESTROY_CONTEXT, default, args);
             }
             foreach (var surface in _surfaces.Values)
                 surface.Release();
