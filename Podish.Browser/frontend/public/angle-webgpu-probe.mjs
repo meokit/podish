@@ -62,6 +62,16 @@ export function commandAngleWebGpuDisplay(op, id, first, second) {
     return waitForAngleReply(response) === ProbeStatus.Complete ? new Int32Array(response)[1] : -2;
 }
 
+// Only these staged payloads are proven input-only: invokeGles passes the
+// bytes to a const GL pointer and returns without writing a payload response.
+// Unknown commands, queries, mapped buffers, readback (with preserved gaps),
+// and mixed input/output reflection all keep the existing copy-back contract.
+const inputOnlyGlesPayloads = new Set([
+    GlesOp.GlTexImage2D, GlesOp.GlTexSubImage2D,
+    GlesOp.GlTexImage3D, GlesOp.GlTexSubImage3D,
+    GlesOp.GlBufferData, GlesOp.GlBufferSubData,
+]);
+
 export function commandAngleGles(op, context, draw, read, args, payload) {
     if (!worker)
         return -95; // EOPNOTSUPP
@@ -81,7 +91,8 @@ export function commandAngleGles(op, context, draw, read, args, payload) {
     worker.postMessage({ glesOp: op, context, draw, read, response });
     if (waitForAngleReply(response) !== ProbeStatus.Complete)
         return -5; // EIO
-    payload.set(staged);
+    if (!inputOnlyGlesPayloads.has(op))
+        payload.set(staged);
     return new Int32Array(response, 0, 2)[1];
 }
 
