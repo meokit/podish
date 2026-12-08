@@ -307,3 +307,14 @@ They check the actual WebGPU layout and exact pixels; the device exposes
   buffer-to-texture copy are unchanged. Padded rows (including the
   2160-pixel RGBA8 wallpaper layout), conversions, PBOs, compressed
   textures and non-Emscripten backends retain the original path.
+
+- 0044 extends the exact-layout optimization to ordinary, tightly packed
+  CPU RGBA8 sources whose destination requires row padding. The private
+  Emscripten helper maps one newly created CopySrc/CopyDst staging buffer,
+  validates its type/state/size, source heap span and exact row pitch,
+  and writes each source row directly into the actual WebGPU mapped range
+  with zero padding. It introduces no intermediate repack, guest ABI or
+  exported GLES API. The existing ANGLE unmap/queued copy lifecycle and
+  0043 aligned path remain; map/copy errors discard the update. Small,
+  converted, PBO, unpack-override, compressed and other unsupported
+  layouts retain their existing paths.
