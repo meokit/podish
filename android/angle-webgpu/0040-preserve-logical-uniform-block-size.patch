@@ -1,0 +1,70 @@
+diff --git a/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp b/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp
+@@ -57,8 +57,10 @@
+             }
+             sh::Std140BlockEncoder encoder;
+             sh::GetInterfaceBlockInfo(block.fields, block.fieldPrefix(), &encoder, &memberInfo);
+-            // WGSL struct sizes are rounded to their alignment, including trailing padding.
+-            blockSizes[block.name] = rx::roundUpPow2(encoder.getCurrentOffset(), size_t{16});
++            // Reflect the logical GLES block's member extent. WGSL's extra
++            // terminal struct padding is a backend storage requirement, not
++            // an additional active GLES uniform or a required client byte.
++            blockSizes[block.name] = encoder.getCurrentOffset();
+         }
+     }
+     resources.uniformBlockLinker.linkBlocks(
+diff --git a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+@@ -142,12 +142,21 @@
+                                                 static_cast<GLsizeiptr>(block.pod.dataSize),
+                     "Missing or undersized uniform buffer", GL_INVALID_OPERATION);
+         webgpu::BufferHelper &buffer = webgpu::GetImpl(binding.get())->getBuffer();
++        // The preceding check validates the actual logical GLES range. The
++        // trailing bytes of the WGSL struct are padding, inaccessible to its
++        // shader members. Bind the padded extent only within the real backing.
++        const uint64_t paddedSize = rx::roundUpPow2(static_cast<size_t>(block.pod.dataSize),
++                                                    size_t{16});
++        const uint64_t offset = static_cast<uint64_t>(binding.getOffset());
++        const uint64_t backingSize = buffer.actualSize();
++        ANGLE_CHECK(context, offset <= backingSize && paddedSize <= backingSize - offset,
++                    "Insufficient physical uniform buffer padding", GL_INVALID_OPERATION);
+         ANGLE_TRY(buffer.unmap());
+         WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
+         entry.binding = static_cast<uint32_t>(index);
+         entry.buffer = buffer.getBuffer().get();
+-        entry.offset = binding.getOffset();
+-        entry.size = block.pod.dataSize;
++        entry.offset = offset;
++        entry.size = paddedSize;
+         entries.push_back(entry);
+     }
+     WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+@@ -705,7 +714,8 @@
+             entry.visibility = (block.isActive(gl::ShaderType::Vertex) ? WGPUShaderStage_Vertex : 0) |
+                                (block.isActive(gl::ShaderType::Fragment) ? WGPUShaderStage_Fragment : 0);
+             entry.buffer.type = WGPUBufferBindingType_Uniform;
+-            entry.buffer.minBindingSize = block.pod.dataSize;
++            entry.buffer.minBindingSize =
++                rx::roundUpPow2(static_cast<size_t>(block.pod.dataSize), size_t{16});
+             entry.texture.sampleType = WGPUTextureSampleType_BindingNotUsed;
+             entry.sampler.type = WGPUSamplerBindingType_BindingNotUsed;
+             entry.storageTexture.access = WGPUStorageTextureAccess_BindingNotUsed;
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -908,7 +908,12 @@
+ {
+     mProcTable = wgpu;
+
+-    size_t safeBufferSize = rx::roundUpPow2(size, kBufferSizeAlignment);
++    // Uniform-capable buffers can back WGSL structs whose physical binding
++    // size includes terminal 16-byte alignment padding. Keep requestedSize
++    // (and GLES allocation/range validation) unchanged.
++    const size_t alignment =
++        (usage & WGPUBufferUsage_Uniform) ? size_t{16} : kBufferSizeAlignment;
++    size_t safeBufferSize = rx::roundUpPow2(size, alignment);
+     WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
+     descriptor.size             = safeBufferSize;
+     descriptor.usage            = usage;
