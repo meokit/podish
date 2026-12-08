@@ -68,6 +68,11 @@ test('external invocation does not allocate an ANGLE payload; fallback is untouc
         action = 'throw';
         await assert.rejects(call(), /controlled failure/);
         assert.equal(angle.podishExternalUpload, undefined);
+        const pending = { token: 99 };
+        angle.podishExternalUpload = pending;
+        assert.equal(await call(), -5);
+        assert.equal(angle.podishExternalUpload, pending);
+        delete angle.podishExternalUpload;
         // The normal path remains for non-SAB and PBO commands.
         let previousCalls = privateCalls;
         assert.equal(await call(GlesOp.GlTexImage2D, imageArgs, pixels.slice()), 0);

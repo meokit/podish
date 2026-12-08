@@ -165,14 +165,14 @@ export class GlesSyncGroup {
 // allocation route remains available until the private entry starts executing.
 let externalUploadToken = 0;
 async function tryExternalTextureUpload(angle, name, args, payload) {
-    if (name !== 'glTexImage2D' && name !== 'glTexSubImage2D')
-        return null;
+    if (angle.podishExternalUpload !== undefined)
+        return -5; // never nest a host source invocation
     if (typeof angle._podish_angle_webgpu_upload_2d !== 'function' ||
         typeof SharedArrayBuffer !== 'function' || !(payload.buffer instanceof SharedArrayBuffer) ||
         typeof GPUBuffer !== 'function' || typeof GPUBufferUsage !== 'object' ||
         payload.length < 4096 || payload.length > 64 * 1024 * 1024 ||
         args[10] || args[0] !== GlToken.GL_TEXTURE_2D || args[6] !== GlToken.GL_RGBA ||
-        args[7] !== GlToken.GL_UNSIGNED_BYTE || angle.podishExternalUpload !== undefined)
+        args[7] !== GlToken.GL_UNSIGNED_BYTE)
         return null;
     const sub = name === 'glTexSubImage2D';
     const width = args[sub ? 4 : 3], height = args[sub ? 5 : 4];
@@ -359,9 +359,11 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
         return await gl(...values) ?? 0;
     }
 
-    const external = await tryExternalTextureUpload(angle, name, args, payload);
-    if (external !== null)
-        return external;
+    if (name === 'glTexImage2D' || name === 'glTexSubImage2D') {
+        const external = await tryExternalTextureUpload(angle, name, args, payload);
+        if (external !== null)
+            return external;
+    }
 
     const shader = name === 'glShaderSource';
     const address = angle._malloc(payload.length + (shader ? 8 : 0));
