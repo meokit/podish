@@ -42,7 +42,8 @@ uniform_tail_patch="$android_dir/angle-webgpu/0040-preserve-logical-uniform-bloc
 unpack_skip_patch="$android_dir/angle-webgpu/0041-preserve-webgpu-unpack-skip.patch"
 astc_patch="$android_dir/angle-webgpu/0042-enable-native-webgpu-astc-ldr.patch"
 mapped_write_patch="$android_dir/angle-webgpu/0043-write-tight-rgba8-to-webgpu-mapped-range.patch"
-for patch in "$mapped_write_patch" "$astc_patch" "$unpack_skip_patch" "$uniform_tail_patch" "$readonly_depth_patch" "$switch_default_patch" "$depth_sampling_patch" "$texture_binding_patch" "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
+mapped_rows_patch="$android_dir/angle-webgpu/0044-write-pitched-rgba8-to-webgpu-mapped-range.patch"
+for patch in "$mapped_rows_patch" "$mapped_write_patch" "$astc_patch" "$unpack_skip_patch" "$uniform_tail_patch" "$readonly_depth_patch" "$switch_default_patch" "$depth_sampling_patch" "$texture_binding_patch" "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
     if git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply --reverse "$patch"
     fi
@@ -89,7 +90,8 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$uniform_tail_patch" \
              "$unpack_skip_patch" \
              "$astc_patch" \
-             "$mapped_write_patch"; do
+             "$mapped_write_patch" \
+             "$mapped_rows_patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi
@@ -149,5 +151,6 @@ em++ -O1 -sJSPI=1 -sMODULARIZE=1 -sINVOKE_RUN=0 -sENVIRONMENT=web,worker -sUSE_Z
     --js-library="$emdawn_gen/library_webgpu_generated_sig_info.js" \
     --js-library="$emdawn_gen/library_webgpu_generated_struct_info.js" \
     --js-library="$angle/third_party/dawn/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js" \
+    --js-library="$android_dir/angle-webgpu/mapped-rows-library.js" \
     -o "$output/angle-webgpu.mjs"
 cp -- "$android_dir/angle-webgpu/probe.html" "$output/probe.html"
