@@ -1,4 +1,5 @@
 """Select the GLES entry points accepted by the Android browser transport."""
+import argparse
 import json
 from pathlib import Path
 import re
@@ -34,7 +35,13 @@ POINTER_CALLS = {
 }
 
 
-header, output = map(Path, sys.argv[1:])
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("header", type=Path)
+parser.add_argument("output", type=Path)
+parser.add_argument("--static-props", type=Path,
+                    help="Also emit the opt-in CoreCLR native export list")
+options = parser.parse_args()
+header, output = options.header, options.output
 declarations = gles_declarations(header)
 commands = {}
 for code, (result, name, arguments) in enumerate(declarations, GLES_FIRST):
@@ -48,4 +55,33 @@ for code, (result, name, arguments) in enumerate(declarations, GLES_FIRST):
 output.write_text("export default " + json.dumps(commands, indent=2) + ";\n")
 # Export ANGLE's entry points so the generated module avoids Emscripten's
 # identically named WebGL shims.
-print(json.dumps(["GL_" + entry[0][2:] for entry in commands.values()]))
+gl_exports = ["GL_" + entry[0][2:] for entry in commands.values()]
+if options.static_props:
+    # Keep the exact command surface of the independent ANGLE module. The
+    # namespaced GL_* symbols avoid Emscripten's WebGL gl* aliases.
+    host_exports = [
+        "podish_angle_webgpu_draw", "podish_angle_webgpu_device",
+        "podish_angle_webgpu_surface", "podish_angle_webgpu_render_surface",
+        "podish_angle_webgpu_release_surface", "podish_angle_webgpu_create_context",
+        "podish_angle_webgpu_destroy_context", "podish_angle_webgpu_current",
+        "podish_angle_webgpu_image", "podish_angle_webgpu_destroy_image",
+        "podish_angle_webgpu_target_image", "podish_angle_webgpu_index_range",
+        "podish_angle_webgpu_upload_2d", "wgpuTextureRelease",
+    ]
+    # Only the exact previously qualified synchronous GL query is left raw.
+    # Existing EGL host wrapper contract is unchanged; async ones remain JSPI.
+    async_exports = [name for name in gl_exports if name != "GL_GetError"] + [
+        "podish_angle_webgpu_draw", "podish_angle_webgpu_device",
+        "podish_angle_webgpu_render_surface", "podish_angle_webgpu_index_range",
+        "podish_angle_webgpu_upload_2d", "podish_angle_probe_main",
+    ]
+    lines = ["<Project>", "  <PropertyGroup>",
+             "    <AngleStaticAsyncExports>" + ",".join(async_exports) + "</AngleStaticAsyncExports>",
+             "  </PropertyGroup>", "  <ItemGroup>"]
+    lines += [f'    <EmccExportedFunction Include="_{name}" />'
+              for name in host_exports + gl_exports + ["podish_angle_probe_main"]]
+    lines += ['    <EmccExportedRuntimeMethod Include="WebGPU" />',
+              '    <EmccExportedRuntimeMethod Include="UTF8ToString" />',
+              "  </ItemGroup>", "</Project>"]
+    options.static_props.write_text("\n".join(lines) + "\n")
+print(json.dumps(gl_exports))
