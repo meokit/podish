@@ -124,6 +124,9 @@ internal static partial class BrowserAngleGles
     private sealed class Session
     {
         private const int MaxTransfer = 16 * 1024 * 1024;
+        // Match the Native transfer budget only for CPU-source 2D textures:
+        // tightly packed 4096x4096 RGBA8 needs exactly 64 MiB.
+        private const int MaxTextureUpload = GuestMemory.MaxTransfer;
         private const uint MapRead = 1, MapWrite = 2, MapFlushExplicit = 0x10;
         private int _nextId = 1;
         private readonly Dictionary<int, Context> _contexts = [];
@@ -695,21 +698,35 @@ internal static partial class BrowserAngleGles
                     break;
             }
 
-            if (size < 0 || size > MaxTransfer)
+            bool cpuTextureUpload = op is 169 or 174 && source != 0 && size > 0;
+            if (size < 0 || size > (cpuTextureUpload ? MaxTextureUpload : MaxTransfer))
+            {
+                // Preserve the raw wire result and also report the bounded
+                // upload failure to callers using void GLES entry points.
+                if (cpuTextureUpload)
+                    ClientError(current, 0x0505); // GL_OUT_OF_MEMORY
                 return -(int)Errno.E2BIG;
+            }
             if (size != 0)
             {
                 if (source == 0 && op is (214 or 222 or 262 or 263 or 264 or 305 or 306))
                     return ClientError(current, 0x0502);
                 if (destination == 0 && op == 213)
                     return ClientError(current, 0x0502);
-                payload ??= new byte[(int)size];
+                try { payload ??= new byte[(int)size]; }
+                catch (OutOfMemoryException) when (cpuTextureUpload)
+                {
+                    ClientError(current, 0x0505);
+                    return -(int)Errno.ENOMEM;
+                }
                 if (source != 0 && !task.CPU.CopyFromUser(source, payload))
                     return op == 156 ? ClientError(current, 0x0502) : -(int)Errno.EFAULT;
             }
             (int Group, uint Name) previousKey = default;
             var previousMapping = op == 76 ? BoundBufferMapping(current, args[0], out previousKey) : null;
             var result = Call(op, current, args, payload);
+            if (cpuTextureUpload && result < 0)
+                ClientError(current, result == -(int)Errno.ENOMEM ? 0x0505 : 0x0502);
             if (op == 156 && result < 0)
                 return ClientError(current, 0x0502);
             if (previousMapping != null && GetBufferPointer(current, args[0]) != previousMapping.HostPointer)
