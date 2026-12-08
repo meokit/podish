@@ -53,6 +53,20 @@ export async function createGpuDisplay(angle, canvas) {
     }
 
     return {
+        // Used only by the separately qualified static host dispatcher.
+        // The caller holds the global ANGLE invocation gate and has
+        // already verified this exact context/surface binding is current.
+        getErrorSync(current, draw, read) {
+            if (!current || !contextSyncs.has(current) ||
+                (draw && !buffers.has(draw)) || (read && !buffers.has(read)))
+                return -6;
+            // No EGL rebind on this fast path, even if there is no other
+            // pending call. Rebinding may perform additional native work.
+            return angle._GL_GetError();
+        },
+
+        deviceLost: device.lost,
+
         create(width, height) {
             const limit = device.limits.maxTextureDimension2D;
             if (width < 1 || height < 1 || width > limit || height > limit)
