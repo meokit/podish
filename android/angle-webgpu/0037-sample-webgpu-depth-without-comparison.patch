@@ -1,0 +1,22 @@
+diff --git a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+@@ -248,6 +248,18 @@
+                     {
+                         sampleType = WGPUTextureSampleType_UnfilterableFloat;
+                     }
++                    // Ordinary sampler2D depth sampling is legal with a
++                    // non-filtering sampler and a depth-only view. Shadow
++                    // comparison retains its separate Depth binding type.
++                    if (sampleType == WGPUTextureSampleType_Float &&
++                        (actualFormat == WGPUTextureFormat_Depth16Unorm ||
++                         actualFormat == WGPUTextureFormat_Depth24Plus ||
++                         actualFormat == WGPUTextureFormat_Depth24PlusStencil8 ||
++                         actualFormat == WGPUTextureFormat_Depth32Float ||
++                         actualFormat == WGPUTextureFormat_Depth32FloatStencil8))
++                    {
++                        sampleType = WGPUTextureSampleType_UnfilterableFloat;
++                    }
+                     if (sampleType == WGPUTextureSampleType_UnfilterableFloat)
+                     {
+                         samplerType = WGPUSamplerBindingType_NonFiltering;

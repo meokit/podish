@@ -19,7 +19,10 @@ bash "$android_dir/build-angle-webgpu.sh" --prepare-only "$build_root"
 
 # 0029 supersedes parts of 0010, 0017 and 0027; 0030 touches adjacent
 # translator context; 0031 extends 0013 and 0034 extends texture storage/view
-# handling in 0013/0028/0031. For an incremental rebuild,
+# handling in 0013/0028/0031. 0036 and 0037 specialize the binding layouts
+# from earlier sampler patches; 0038 extends WGSL emission, and 0039
+# specializes read-only draw passes. 0040 separates logical uniform-block size
+# from WGSL trailing storage alignment. For an incremental rebuild,
 # briefly restore the previous patch level so every prerequisite can still be
 # checked/applied in order. Never treat a failed old reverse-check as evidence
 # that those overwritten hunks need to be applied over the final source.
@@ -30,7 +33,12 @@ triangle_fan_patch="$android_dir/angle-webgpu/0032-emulate-webgpu-triangle-fans.
 framebuffer_winding_patch="$android_dir/angle-webgpu/0033-correct-webgpu-framebuffer-winding.patch"
 texture_mip_contents_patch="$android_dir/angle-webgpu/0034-preserve-webgpu-texture-mip-contents.patch"
 npot_texture_patch="$android_dir/angle-webgpu/0035-enable-webgpu-oes-texture-npot.patch"
-for patch in "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
+texture_binding_patch="$android_dir/angle-webgpu/0036-select-webgpu-texture-binding-layouts.patch"
+depth_sampling_patch="$android_dir/angle-webgpu/0037-sample-webgpu-depth-without-comparison.patch"
+switch_default_patch="$android_dir/angle-webgpu/0038-complete-wgsl-switch-default.patch"
+readonly_depth_patch="$android_dir/angle-webgpu/0039-preserve-readonly-depth-stencil-passes.patch"
+uniform_tail_patch="$android_dir/angle-webgpu/0040-preserve-logical-uniform-block-size.patch"
+for patch in "$uniform_tail_patch" "$readonly_depth_patch" "$switch_default_patch" "$depth_sampling_patch" "$texture_binding_patch" "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
     if git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply --reverse "$patch"
     fi
@@ -69,7 +77,12 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$triangle_fan_patch" \
              "$framebuffer_winding_patch" \
              "$texture_mip_contents_patch" \
-             "$npot_texture_patch"; do
+             "$npot_texture_patch" \
+             "$texture_binding_patch" \
+             "$depth_sampling_patch" \
+             "$switch_default_patch" \
+             "$readonly_depth_patch" \
+             "$uniform_tail_patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi
