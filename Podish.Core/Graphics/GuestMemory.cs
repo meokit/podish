@@ -9,6 +9,7 @@ namespace Podish.Core.Graphics;
 internal sealed class GuestMemory(FiberTask task)
 {
     internal const int MaxTransfer = 64 * 1024 * 1024;
+    internal const int ResidentInputThreshold = LinuxConstants.PageSize;
     internal const int MaxString = 1024 * 1024;
     internal KernelScheduler Scheduler => task.CommonKernel;
     internal bool Wide => task.CPU.IsAArch64;
@@ -44,6 +45,101 @@ internal sealed class GuestMemory(FiberTask task)
         {
             throw new GuestTransferException(Errno.E2BIG);
         }
+    }
+
+    // A strictly synchronous borrow of already-resident private anonymous backing.
+    // The caller must finish consuming these bytes before returning to the guest
+    // scheduler. Neither a guest-provided host address nor an asynchronous GPU
+    // operation may hold this lease. Other mappings use the existing copy path.
+    internal readonly record struct InputSegment(nint Pointer, int Length);
+
+    internal sealed class ResidentInput : IDisposable
+    {
+        private readonly List<HostPageRef> _pins = [];
+        private readonly List<InputSegment> _segments = [];
+        internal IReadOnlyList<InputSegment> Segments => _segments;
+
+        internal bool Add(HostPageRef page, nint pointer, int length, bool contiguous)
+        {
+            bool joins = _segments.Count != 0 &&
+                _segments[^1].Pointer + _segments[^1].Length == pointer &&
+                _pins[^1].SharesPooledSegment(page);
+            if (contiguous && _segments.Count != 0 && !joins) return false;
+            if (!page.TryPin()) return false;
+            try { _pins.Add(page); }
+            catch { page.Unpin(); throw; }
+            if (joins)
+                _segments[^1] = _segments[^1] with { Length = checked(_segments[^1].Length + length) };
+            else
+                _segments.Add(new InputSegment(pointer, length));
+            return true;
+        }
+
+        public void Dispose()
+        {
+            foreach (var page in _pins) page.Unpin();
+            _pins.Clear();
+            _segments.Clear();
+        }
+    }
+
+    internal ResidentInput? TryBorrowResidentInput(ulong address, int length, bool contiguous = false)
+    {
+        // Parallel guests can mutate mappings while a host operation runs.
+        // Keep all configurations with parallel execution on the copy path.
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        return null;
+#else
+        if (length <= 0 || length > MaxTransfer || !ValidRange(address, length) ||
+            !task.CPU.IsUserRange(address, (uint)length)) return null;
+        using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(task.CPU);
+        var memory = task.Process.Mem;
+        var area = memory.FindVmArea(address);
+        if (area == null || address >= area.End || (ulong)length > area.End - address ||
+            (area.Flags & (MapFlags.Private | MapFlags.Shared | MapFlags.Anonymous)) !=
+                (MapFlags.Private | MapFlags.Anonymous) ||
+            (area.Perms & (Protection.Read | Protection.Exec)) != Protection.Read ||
+            area.VmAnonVma == null || area.IsFileBacked)
+            return null;
+
+        ResidentInput? lease = null;
+        bool success = false;
+        try
+        {
+            lease = new ResidentInput();
+            int consumed = 0;
+            while (consumed < length)
+            {
+                ulong current = address + (uint)consumed;
+                ulong pageAddress = current & LinuxConstants.PageMask64;
+                int offset = (int)(current - pageAddress);
+                int count = Math.Min(length - consumed, LinuxConstants.PageSize - offset);
+                // No demand fault while holding a borrowed range. A cold page,
+                // zero page, non-pooled backing or stale binding falls back.
+                nint pointer = task.CPU.GetPhysicalAddressSafe(current, false);
+                if (pointer == 0 || !memory.PageMapping.TryGetBinding(pageAddress, out var found) ||
+                    found is not { } binding || !binding.HasResidentBacking ||
+                    !ReferenceEquals(binding.AnonVma, area.VmAnonVma) ||
+                    binding.PageIndex != area.GetPageIndex(pageAddress) ||
+                    binding.HostPage.Kind != HostPageKind.Anon || !binding.HostPage.HasStableBacking ||
+                    binding.HostPage.Ptr != binding.Ptr || pointer != binding.Ptr + offset ||
+                    !lease.Add(binding.HostPage, pointer, count, contiguous))
+                    return null;
+                consumed += count;
+            }
+            success = true;
+            return lease;
+        }
+        catch (OutOfMemoryException)
+        {
+            // Borrow bookkeeping is optional; preserve the original copy path.
+            return null;
+        }
+        finally
+        {
+            if (!success) lease?.Dispose();
+        }
+#endif
     }
 
     internal byte[]? Input(ulong address, int length, bool nullable = false)
