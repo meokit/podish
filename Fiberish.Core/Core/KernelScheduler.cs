@@ -1378,6 +1378,39 @@ public partial class KernelScheduler : IDisposable
         {
             exitReason = $"exception:{ex.GetType().Name}";
             Logger.LogError(ex, "KernelScheduler crashed.");
+#if PODISH_ANGLE_STATIC_TRANSPORT
+            if (_cooperativeBrowserRun && HasConfiguredBrowserRun && _cooperativeHostOperations != 0)
+            {
+                // Do not let a failed guest pump release the runtime while
+                // a host operation still owns a file or pinned staging.
+                // Drain only scheduler callbacks; never resume guest code.
+                Running = false;
+                while (_cooperativeHostOperations != 0)
+                {
+                    DrainEventsWithBudget(int.MaxValue);
+                    if (_cooperativeHostOperations == 0) break;
+                    _isInsideRunLoop = false;
+                    SynchronizationContext.SetSynchronizationContext(previousSyncContext);
+                    try
+                    {
+                        await waitForInterrupt!(BrowserSchedulerHostBridge.CooperativeWaitMask(), -1);
+                    }
+                    catch (Exception waitError)
+                    {
+                        // An exceptional broken IRQ wait must not authorize
+                        // premature teardown. Yield for callbacks without
+                        // busy waiting; the normal stop path uses IRQs.
+                        Logger.LogError(waitError, "Host drain interrupt wait failed.");
+                        await Task.Delay(25);
+                    }
+                    finally
+                    {
+                        BindOwnerThreadIfNeeded();
+                        SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
+                    }
+                }
+            }
+#endif
             throw;
         }
         finally

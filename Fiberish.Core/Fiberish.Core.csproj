@@ -1,5 +1,9 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
+    <ItemGroup Condition="'$(PodishAngleStaticExports)' != 'true'">
+        <Compile Remove="Core/KernelScheduler.StaticAngle.cs"/>
+    </ItemGroup>
+
     <ItemGroup>
         <ProjectReference Include="..\Fiberish.X86\Fiberish.X86.csproj">
             <AdditionalProperties Condition="'$(FiberishForceBrowserWasm)' != ''">FiberishForceBrowserWasm=$(FiberishForceBrowserWasm)</AdditionalProperties>

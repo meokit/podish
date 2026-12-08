@@ -16,12 +16,20 @@ internal static partial class BrowserAngleWebGpuProbe
     private const uint AbiVersion = 1;
     private const int Create = 1, RenderTest = 2, Present = 3, Destroy = 4, PresentAsync = BrowserGlesContract.DisplayPresentAsync;
 
+#if PODISH_ANGLE_STATIC_TRANSPORT
+    internal static void Register(KernelRuntime runtime, bool hardwareDisplay = false, BrowserAngleStaticTransport? transport = null) =>
+        runtime.Syscalls.RegisterVirtualCharacterDevice("podish-angle-webgpu", sb => transport == null ? new DeviceInode(sb, hardwareDisplay) : new StaticDeviceInode(sb, transport));
+#else
     internal static void Register(KernelRuntime runtime, bool hardwareDisplay = false) =>
         runtime.Syscalls.RegisterVirtualCharacterDevice("podish-angle-webgpu", sb => new DeviceInode(sb, hardwareDisplay));
+#endif
 
     private sealed class Buffer
     {
         internal int Id;
+#if PODISH_ANGLE_STATIC_TRANSPORT
+        internal BrowserAngleStaticTransport.Cleanup? Cleanup;
+#endif
     }
 
     internal static int GetBufferId(LinuxFile? file) => file?.PrivateData is Buffer buffer ? buffer.Id : 0;
@@ -30,13 +38,25 @@ internal static partial class BrowserAngleWebGpuProbe
 
     internal static void ReleaseInternalBuffer(int id) => CommandAngleWebGpuDisplay(Destroy, id, 0, 0);
 
+#if PODISH_ANGLE_STATIC_TRANSPORT
+    private class DeviceInode : Inode
+#else
     private sealed class DeviceInode : Inode
+#endif
     {
         private readonly bool _hardwareDisplay;
 
+#if PODISH_ANGLE_STATIC_TRANSPORT
+        protected readonly BrowserAngleStaticTransport? Transport;
+        internal DeviceInode(SuperBlock superBlock, bool hardwareDisplay, BrowserAngleStaticTransport? transport = null)
+#else
         internal DeviceInode(SuperBlock superBlock, bool hardwareDisplay)
+#endif
         {
             _hardwareDisplay = hardwareDisplay;
+#if PODISH_ANGLE_STATIC_TRANSPORT
+            Transport = transport;
+#endif
             SuperBlock = superBlock;
             Type = InodeType.CharDev;
             Ino = 0x5048;
@@ -49,18 +69,39 @@ internal static partial class BrowserAngleWebGpuProbe
         {
             base.Open(file);
             if (_hardwareDisplay)
+#if PODISH_ANGLE_STATIC_TRANSPORT
+            {
+                var buffer = new Buffer();
+                file.PrivateData = buffer;
+                if (Transport != null) buffer.Cleanup = Transport.RegisterCleanup(async () =>
+                {
+                    if (buffer.Id > 0) await Transport.DisplayAsync(Destroy, buffer.Id);
+                    buffer.Id = 0;
+                }, false);
+            }
+#else
                 file.PrivateData = new Buffer();
+#endif
         }
 
         public override void Release(LinuxFile file)
         {
+#if PODISH_ANGLE_STATIC_TRANSPORT
+            if (Transport != null && file.PrivateData is Buffer { Cleanup: { } cleanup })
+                Transport.Release(cleanup);
+            else if (file.PrivateData is Buffer { Id: > 0 } buffer)
+#else
             if (file.PrivateData is Buffer { Id: > 0 } buffer)
+#endif
                 CommandAngleWebGpuDisplay(Destroy, buffer.Id, 0, 0);
             base.Release(file);
         }
 
         public override unsafe int Ioctl(LinuxFile file, FiberTask task, uint request, ulong address)
         {
+#if PODISH_ANGLE_STATIC_TRANSPORT
+            if (Transport != null) return -(int)Errno.EOPNOTSUPP;
+#endif
             if (_hardwareDisplay)
                 return request == DisplayBuffer && file.PrivateData is Buffer buffer
                     ? DisplayIoctl(buffer, task, address)
