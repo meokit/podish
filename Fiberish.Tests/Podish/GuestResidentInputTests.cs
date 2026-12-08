@@ -163,13 +163,26 @@ public sealed class GuestResidentInputTests
         var guest = new GuestMemory(env.Task);
         const ulong address = 0x100000;
         int pool = BackingPagePool.PooledSegmentBytes;
-        env.Mem.Mmap(address, (ulong)(pool + LinuxConstants.PageSize), Protection.Read | Protection.Write,
+        // More than two allocations guarantees a full sequential pool even
+        // when earlier fixture pages already occupied part of the first.
+        int range = 2 * pool + LinuxConstants.PageSize;
+        env.Mem.Mmap(address, (ulong)range, Protection.Read | Protection.Write,
             MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[texture]", env.Engine);
-        Assert.True(env.Engine.CopyToUser(address, new byte[pool + LinuxConstants.PageSize]));
+        Assert.True(env.Engine.CopyToUser(address, new byte[range]));
         Assert.Null(guest.TryBorrowResidentInput(address, pool + 1, contiguous: true));
-        using var scatter = guest.TryBorrowResidentInput(address, pool + 1);
+        using var scatter = guest.TryBorrowResidentInput(address, range);
         Assert.NotNull(scatter);
-        Assert.Equal(pool + 1, scatter.Segments.Sum(s => s.Length));
+        Assert.Equal(range, scatter.Segments.Sum(s => s.Length));
+        int fullOffset = 0;
+        foreach (var segment in scatter.Segments)
+        {
+            if (segment.Length == pool) break;
+            fullOffset += segment.Length;
+        }
+        Assert.True(fullOffset <= range - pool);
+        using var exact = guest.TryBorrowResidentInput(address + (uint)fullOffset, pool, contiguous: true);
+        Assert.NotNull(exact);
+        Assert.Equal(pool, Assert.Single(exact.Segments).Length);
         // A supported one-page native span is unaffected by the upper bound.
         using var single = guest.TryBorrowResidentInput(address, LinuxConstants.PageSize, contiguous: true);
         Assert.NotNull(single);
