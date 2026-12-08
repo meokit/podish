@@ -83,7 +83,7 @@ static int run_context(pg_call_type call, pg_proc_type proc, int es) {
     gl_TexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     CHECK(gl_GetError() == GL_INVALID_VALUE);
     gl_TexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    CHECK(gl_GetError() != GL_NO_ERROR);
+    CHECK(gl_GetError() == GL_INVALID_OPERATION);
 
     gl_GenFramebuffers(1, &fbo);
     gl_BindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -119,7 +119,10 @@ static int run_context(pg_call_type call, pg_proc_type proc, int es) {
 
 int main(void) {
     void* lib = dlopen("/run/podish-gles-generated/libGLES_podish_thunks.so", 2);
-    CHECK(lib);
+    if (!lib) {
+        printf("FAIL: %s\n", dlerror());
+        return 1;
+    }
     pg_call_type call = (pg_call_type)dlsym(lib, "pg_call");
     pg_proc_type proc = (pg_proc_type)dlsym(lib, "pg_get_gl_proc");
     CHECK(call && proc);
