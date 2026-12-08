@@ -183,20 +183,85 @@ internal sealed unsafe partial class AngleDevice
     private byte[][] Extensions(Context context)
     {
         if (context.Managed != null) return ManagedExtensions;
-        if (context.LinearReader == null) return [];
         if (context.ReaderExtensions != null) return context.ReaderExtensions;
-        var names = new List<byte[]> { "GL_OES_EGL_image_external\0"u8.ToArray() };
+        var names = new List<byte[]>();
+        if (context.LinearReader != null)
+            names.Add("GL_OES_EGL_image_external\0"u8.ToArray());
         var pointer = ((delegate* unmanaged[Cdecl]<uint, byte*>)Gl("glGetString"))(GL_EXTENSIONS);
         string? native = Marshal.PtrToStringUTF8((nint)pointer);
-        if (native != null && native.Split(' ').Contains("GL_OES_rgb8_rgba8"))
+        if (context.LinearReader != null && native != null && native.Split(' ').Contains("GL_OES_rgb8_rgba8"))
             names.Add("GL_OES_rgb8_rgba8\0"u8.ToArray());
+        // ASTC LDR adds formats to the existing generated image/storage APIs.
+        // Do not advertise HDR or sliced-3D capabilities of the host here.
+        if (_angle.HasQualifiedAstcPboPath && native != null &&
+            native.Split(' ').Contains("GL_KHR_texture_compression_astc_ldr"))
+            names.Add("GL_KHR_texture_compression_astc_ldr\0"u8.ToArray());
         return context.ReaderExtensions = names.ToArray();
+    }
+
+    private static bool IsAstcLdrFormat(uint format) =>
+        format is >= 0x93b0 and <= 0x93bd or >= 0x93d0 and <= 0x93dd;
+
+    private bool TryFilterLegacyZinkAstc(Context context, uint op, GlesArgs a, GuestMemory guest, out int result)
+    {
+        result = 0;
+        // An explicitly selected legacy host library has no qualified
+        // compressed PBO path. Keep the four uploads and immutable ASTC
+        // calls unavailable, rather than returning fake success.
+        int formatArg = op switch
+        {
+            GlCompressedTexImage2D or GlCompressedTexImage3D or GlTexStorage2D or GlTexStorage3D => 2,
+            GlCompressedTexSubImage2D => 6,
+            GlCompressedTexSubImage3D => 8,
+            _ => -1,
+        };
+        if (formatArg >= 0 && IsAstcLdrFormat(a[formatArg]))
+        {
+            result = Flag(context, InvalidEnum);
+            return true;
+        }
+        if (op is not (GlGetBooleanv or GlGetFloatv or GlGetIntegerv or GlGetInteger64v) ||
+            a[0] is not (GL_NUM_COMPRESSED_TEXTURE_FORMATS or GL_COMPRESSED_TEXTURE_FORMATS))
+            return false;
+
+        // Match the filtered extension string in every GLES state query
+        // representation, preserving all native non-ASTC formats.
+        int count = GetInteger(GL_NUM_COMPRESSED_TEXTURE_FORMATS);
+        if (count < 0 || count > 4096) throw new GuestTransferException(Errno.E2BIG);
+        var formats = new int[count];
+        if (count != 0)
+        {
+            fixed (int* data = formats)
+                ((delegate* unmanaged[Cdecl]<uint, int*, void>)Gl("glGetIntegerv"))(GL_COMPRESSED_TEXTURE_FORMATS, data);
+        }
+        int retained = 0;
+        foreach (int format in formats)
+            if (!IsAstcLdrFormat((uint)format))
+                formats[retained++] = format;
+        ReadOnlySpan<int> values = a[0] == GL_NUM_COMPRESSED_TEXTURE_FORMATS
+            ? new ReadOnlySpan<int>(in retained) : formats.AsSpan(0, retained);
+        switch (op)
+        {
+            case GlGetBooleanv: WriteLegacyFormatValues<byte>(a.Pointer(1), guest, values); break;
+            case GlGetFloatv: WriteLegacyFormatValues<float>(a.Pointer(1), guest, values); break;
+            case GlGetIntegerv: guest.Write(a.Pointer(1), MemoryMarshal.AsBytes(values)); break;
+            case GlGetInteger64v: WriteLegacyFormatValues<long>(a.Pointer(1), guest, values); break;
+        }
+        return true;
+    }
+
+    private static void WriteLegacyFormatValues<T>(ulong address, GuestMemory guest, ReadOnlySpan<int> values)
+        where T : unmanaged, INumberBase<T>
+    {
+        T[] converted = new T[values.Length];
+        for (int i = 0; i < values.Length; i++)
+            converted[i] = T.CreateChecked(typeof(T) == typeof(byte) ? (values[i] != 0 ? 1 : 0) : values[i]);
+        guest.Write(address, MemoryMarshal.AsBytes(converted.AsSpan()));
     }
 
     private ReadOnlySpan<byte> ExtensionString(Context context)
     {
         if (context.Managed != null) return ManagedExtensionString;
-        if (context.LinearReader == null) return "\0"u8;
         return context.ReaderExtensionString ??= System.Text.Encoding.ASCII.GetBytes(
             string.Join(' ', Extensions(context).Select(name => System.Text.Encoding.ASCII.GetString(name[..^1]))) + '\0');
     }

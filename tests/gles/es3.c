@@ -488,9 +488,33 @@ int main(void) {
     glGetIntegerv(GL_MAJOR_VERSION, &major);
     glGetIntegerv(GL_MINOR_VERSION, &minor);
     glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
-    CHECK(major == 3 && minor == 0 && extensions == 0);
+    CHECK(major == 3 && minor == 0);
+    // The ordinary native context used by this probe previously exposed no
+    // extensions. ASTC LDR is the only newly allowed name, and only if the
+    // actual compressed-format inventory contains all 28 ASTC LDR formats.
+    GLint format_count = 0;
+    glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &format_count);
+    CHECK(format_count >= 0 && format_count <= 1024);
+    GLint formats[1024] = {0};
+    glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS, formats);
+    uint32_t astc = 0;
+    for (int i = 0; i < format_count; ++i) {
+        if (formats[i] >= 0x93b0 && formats[i] <= 0x93bd)
+            astc |= 1u << (formats[i] - 0x93b0);
+        if (formats[i] >= 0x93d0 && formats[i] <= 0x93dd)
+            astc |= 1u << (14 + formats[i] - 0x93d0);
+    }
+    const char* extension_string = (const char*)glGetString(GL_EXTENSIONS);
+    CHECK(extension_string != NULL);
+    if (astc == ((1u << 28) - 1)) {
+        CHECK(extensions == 1 && strcmp(extension_string, "GL_KHR_texture_compression_astc_ldr") == 0);
+        const char* indexed = (const char*)glGetStringi(GL_EXTENSIONS, 0);
+        CHECK(indexed && strcmp(indexed, extension_string) == 0);
+    } else {
+        CHECK(extensions == 0 && extension_string[0] == '\0');
+    }
     CHECK(eglGetProcAddress("glTexSubImage3D") && eglGetProcAddress("glFenceSync"));
-    CHECK(glGetStringi(GL_EXTENSIONS, 0) == NULL && glGetError() == GL_INVALID_VALUE);
+    CHECK(glGetStringi(GL_EXTENSIONS, (GLuint)extensions) == NULL && glGetError() == GL_INVALID_VALUE);
 
     transform_feedback();
     uniform_buffer_sampler();
