@@ -74,8 +74,6 @@ const inputOnlyGlesPayloads = new Set([
     GlesOp.GlBufferData, GlesOp.GlBufferSubData,
 ]);
 
-export const isInputOnlyGlesPayload = op => inputOnlyGlesPayloads.has(op);
-
 export function commandAngleGles(op, context, draw, read, args, payload) {
     if (!worker)
         return -95; // EOPNOTSUPP

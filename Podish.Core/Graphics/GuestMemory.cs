@@ -6,12 +6,17 @@ using Fiberish.Native;
 
 namespace Podish.Core.Graphics;
 
+#if PODISH_ANGLE_STATIC_TRANSPORT
 internal sealed class GuestMemory(FiberTask task, Func<bool>? canAccess = null)
+#else
+internal sealed class GuestMemory(FiberTask task)
+#endif
 {
     internal const int MaxTransfer = 64 * 1024 * 1024;
     internal const int ResidentInputThreshold = LinuxConstants.PageSize;
     internal const int MaxString = 1024 * 1024;
     internal KernelScheduler Scheduler => task.CommonKernel;
+#if PODISH_ANGLE_STATIC_TRANSPORT
     internal bool Wide
     {
         get { CheckAccess(); return task.CPU.IsAArch64; }
@@ -22,6 +27,9 @@ internal sealed class GuestMemory(FiberTask task, Func<bool>? canAccess = null)
         if (canAccess != null && !canAccess())
             throw new GuestTransferException(Errno.EINTR);
     }
+#else
+    internal bool Wide => task.CPU.IsAArch64;
+#endif
     internal int PointerSize => Wide ? sizeof(ulong) : sizeof(uint);
 
     internal sealed record Staging(Process Process, VMAManager Memory, VmArea Area, ulong Address, uint Length)
@@ -36,7 +44,9 @@ internal sealed class GuestMemory(FiberTask task, Func<bool>? canAccess = null)
 
     internal Staging AllocateStaging(int length)
     {
+#if PODISH_ANGLE_STATIC_TRANSPORT
         CheckAccess();
+#endif
         ValidateLength(length);
         var aligned = ((uint)Math.Max(1, length) + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask;
         var memory = task.Process.Mem;
@@ -95,7 +105,9 @@ internal sealed class GuestMemory(FiberTask task, Func<bool>? canAccess = null)
 
     internal ResidentInput? TryBorrowResidentInput(ulong address, int length, bool contiguous = false)
     {
+#if PODISH_ANGLE_STATIC_TRANSPORT
         CheckAccess();
+#endif
         // Parallel guests can mutate mappings while a host operation runs.
         // Keep all configurations with parallel execution on the copy path.
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
@@ -202,7 +214,9 @@ internal sealed class GuestMemory(FiberTask task, Func<bool>? canAccess = null)
 
     internal void Read(ulong address, Span<byte> destination)
     {
+#if PODISH_ANGLE_STATIC_TRANSPORT
         CheckAccess();
+#endif
         if (destination.IsEmpty) return;
         if (!ValidRange(address, destination.Length) || !task.CPU.CopyFromUser(address, destination))
             throw new GuestTransferException(Errno.EFAULT);
@@ -215,7 +229,9 @@ internal sealed class GuestMemory(FiberTask task, Func<bool>? canAccess = null)
 
     internal void Write(ulong address, ReadOnlySpan<byte> data)
     {
+#if PODISH_ANGLE_STATIC_TRANSPORT
         CheckAccess();
+#endif
         if (data.IsEmpty) return;
         if (!ValidRange(address, data.Length) || !task.CPU.CopyToUser(address, data))
             throw new GuestTransferException(Errno.EFAULT);

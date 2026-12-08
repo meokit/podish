@@ -72,8 +72,6 @@ export function createPodishWorkerClient() {
         const rawWasm = search.get('rawwasm')
         if (search.get('fuseProfile') === '1')
             workerUrl.searchParams.set('fuseProfile', '1')
-        if (search.get('angleStatic') === '1')
-            workerUrl.searchParams.set('angleStatic', '1')
         if (rawWasm === '1' || rawWasm === 'true')
             workerUrl.searchParams.set('rawwasm', rawWasm)
     }
