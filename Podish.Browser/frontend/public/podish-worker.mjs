@@ -1,5 +1,5 @@
 import {attachQueue,} from './sab-ring.mjs';
-import {commandAngleGles, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus, submitAngleGpuFence, pollAngleGpuFence} from './angle-webgpu-probe.mjs';
+import {commandAngleGles, commandAngleGlesResidentInput, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, MaxResidentTextureSegments, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus, submitAngleGpuFence, pollAngleGpuFence} from './angle-webgpu-probe.mjs';
 import {
     attachInterruptController,
     IRQ_INPUT_READY,
@@ -282,6 +282,17 @@ async function getBrowserExports() {
                 return commandAngleGles(op, context, draw, read,
                     new Uint32Array(heap.buffer, args >>> 0, GlesWords),
                     heap.subarray(payload >>> 0, (payload >>> 0) + length));
+            },
+            commandAngleGlesResidentInput: (op, context, draw, read, args, segments, count, length) => {
+                const heap = runtimeInstance.Module.HEAPU8;
+                const offset = segments >>> 0, argsOffset = args >>> 0;
+                if (!Number.isInteger(count) || count <= 0 || count > MaxResidentTextureSegments ||
+                    offset % 4 || offset > heap.length || count * 8 > heap.length - offset ||
+                    argsOffset % 4 || argsOffset > heap.length || GlesWords * 4 > heap.length - argsOffset)
+                    return -22;
+                return commandAngleGlesResidentInput(op, context, draw, read,
+                    new Uint32Array(heap.buffer, argsOffset, GlesWords),
+                    heap, new Uint32Array(heap.buffer, offset, count * 2), length);
             },
             signalInterrupt,
             requestTimer,

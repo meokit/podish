@@ -718,10 +718,11 @@ internal sealed unsafe partial class AngleDevice
             {
                 var buffered = context.Version >= 3 && GetInteger(PixelUnpackBufferBinding) != 0;
                 var size8 = buffered || a.Pointer(8) == 0 ? 0 : PixelBytes(context, a[3], a[4], 1, a[6], a[7], pack: false, volume: false);
-                var b8 = buffered ? null : guest.Input(a.Pointer(8), size8, nullable: true);
+                using var borrowed8 = !buffered && size8 >= GuestMemory.ResidentInputThreshold && a[0] == GlToken.GL_TEXTURE_2D && a[6] == GlToken.GL_RGBA && a[7] == GlToken.GL_UNSIGNED_BYTE && (ulong)size8 == (ulong)a[3] * a[4] * 4 ? TryBorrowTightTextureInput(context, guest, a.Pointer(8), size8) : null;
+                var b8 = buffered || borrowed8 != null ? null : guest.Input(a.Pointer(8), size8, nullable: true);
                 fixed (byte* p8 = b8)
                 {
-                    ((delegate* unmanaged[Cdecl]<uint, int, int, int, int, int, uint, uint, void*, void>)proc)(a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4], (int)a[5], a[6], a[7], buffered ? (void*)(nuint)a.Pointer(8) : p8);
+                    ((delegate* unmanaged[Cdecl]<uint, int, int, int, int, int, uint, uint, void*, void>)proc)(a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4], (int)a[5], a[6], a[7], buffered ? (void*)(nuint)a.Pointer(8) : borrowed8 != null ? (void*)borrowed8.Segments[0].Pointer : p8);
                     return 0;
                 }
             }
@@ -757,10 +758,11 @@ internal sealed unsafe partial class AngleDevice
             {
                 var buffered = context.Version >= 3 && GetInteger(PixelUnpackBufferBinding) != 0;
                 var size8 = buffered ? 0 : PixelBytes(context, a[4], a[5], 1, a[6], a[7], pack: false, volume: false);
-                var b8 = buffered ? null : guest.Input(a.Pointer(8), size8);
+                using var borrowed8 = !buffered && size8 >= GuestMemory.ResidentInputThreshold && a[0] == GlToken.GL_TEXTURE_2D && a[6] == GlToken.GL_RGBA && a[7] == GlToken.GL_UNSIGNED_BYTE && (ulong)size8 == (ulong)a[4] * a[5] * 4 ? TryBorrowTightTextureInput(context, guest, a.Pointer(8), size8) : null;
+                var b8 = buffered || borrowed8 != null ? null : guest.Input(a.Pointer(8), size8);
                 fixed (byte* p8 = b8)
                 {
-                    ((delegate* unmanaged[Cdecl]<uint, int, int, int, int, int, uint, uint, void*, void>)proc)(a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4], (int)a[5], a[6], a[7], buffered ? (void*)(nuint)a.Pointer(8) : p8);
+                    ((delegate* unmanaged[Cdecl]<uint, int, int, int, int, int, uint, uint, void*, void>)proc)(a[0], (int)a[1], (int)a[2], (int)a[3], (int)a[4], (int)a[5], a[6], a[7], buffered ? (void*)(nuint)a.Pointer(8) : borrowed8 != null ? (void*)borrowed8.Segments[0].Pointer : p8);
                     return 0;
                 }
             }

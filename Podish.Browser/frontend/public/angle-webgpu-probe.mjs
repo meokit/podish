@@ -100,6 +100,51 @@ export function commandAngleGles(op, context, draw, read, args, payload) {
     return new Int32Array(response, 0, 2)[1];
 }
 
+// Trusted emulator-worker input segments (Wasm offsets, never guest pointers).
+// The descriptor and entire span are validated before posting a request.
+// Copy into the same SAB payload layout used by commandAngleGles; the nested
+// worker never receives a reference to emulator memory.
+export const MaxResidentTextureBytes = 64 * 1024 * 1024;
+export const MaxResidentTextureSegments = MaxResidentTextureBytes / 4096 + 1;
+export function commandAngleGlesResidentInput(op, context, draw, read, args, heap, segments, length) {
+    if (!worker)
+        return -95;
+    if ((op !== GlesOp.GlTexImage2D && op !== GlesOp.GlTexSubImage2D) ||
+        !Number.isInteger(length) || length <= 0 || length > MaxResidentTextureBytes ||
+        !(heap instanceof Uint8Array) || !(segments instanceof Uint32Array) ||
+        segments.length === 0 || segments.length % 2 || segments.length / 2 > MaxResidentTextureSegments)
+        return -22;
+    let total = 0;
+    for (let i = 0; i < segments.length; i += 2) {
+        const offset = segments[i], count = segments[i + 1];
+        if (!count || offset > heap.length || count > heap.length - offset || count > length - total)
+            return -22;
+        total += count;
+    }
+    if (total !== length)
+        return -22;
+    let response;
+    try {
+        response = new SharedArrayBuffer(GlesPayloadOffset + length);
+    } catch (error) {
+        if (error instanceof RangeError)
+            return -12;
+        throw error;
+    }
+    new Uint32Array(response, 8, GlesWords).set(args);
+    const staged = new Uint8Array(response, GlesPayloadOffset);
+    let destination = 0;
+    for (let i = 0; i < segments.length; i += 2) {
+        const offset = segments[i], count = segments[i + 1];
+        staged.set(heap.subarray(offset, offset + count), destination);
+        destination += count;
+    }
+    worker.postMessage({ glesOp: op, context, draw, read, response });
+    if (waitForAngleReply(response) !== ProbeStatus.Complete)
+        return -5;
+    return new Int32Array(response, 0, 2)[1];
+}
+
 // Wait only for ANGLE to submit the commands. Actual GPU completion is
 // a separate shared status word updated by the nested worker's Promise.
 // The managed scheduler observes it without an Atomics.wait for GPU work.
