@@ -22,6 +22,8 @@ try {
     if (scratch) await rm(scratch, {recursive:true, force:true});
 }
 const required = [
+    [85,'glCompressedTexImage2D'],[86,'glCompressedTexSubImage2D'],
+    [211,'glCompressedTexImage3D'],[212,'glCompressedTexSubImage3D'],
     [120,'glGetAttachedShaders'],[125,'glGetFloatv'],[208,'glTexImage3D'],[209,'glTexSubImage3D'],
     [213,'glGenQueries'],[214,'glDeleteQueries'],[222,'glDrawBuffers'],[238,'glGetIntegeri_v'],[241,'glBindBufferRange'],[242,'glBindBufferBase'],
     [262,'glClearBufferiv'],[263,'glClearBufferuiv'],[264,'glClearBufferfv'],[265,'glClearBufferfi'],
@@ -38,7 +40,7 @@ for (const [op,name] of required) {
     }
 }
 assert.equal(missing,0,'ES3 manifest missing entries');
-for (const op of [85,86,211,212,218,219,243,302,303]) assert.equal(commands[op],undefined,
+for (const op of [218,219,243,302,303]) assert.equal(commands[op],undefined,
     'entry requires a non-stub ANGLE backend implementation');
 
 const heap = new Uint8Array(8192);
@@ -141,6 +143,34 @@ assert.deepEqual(words(queries),[10,20]);
 await call(214,[2],queries);
 assert.equal(frees,13);
 console.log('PASS: ES3 manifest and reflection/array/3D/clear/invalidation payloads');
+const compressedCases = [
+    [85,[0xde1,0,0x93b0,4,4,0,16]],
+    [86,[0xde1,0,0,0,4,4,0x93b0,16]],
+    [211,[0x8c1a,0,0x93b0,4,4,1,0,16]],
+    [212,[0x8c1a,0,0,0,0,4,4,1,0x93b0,16]],
+];
+for (const [op, scalars] of compressedCases) {
+    const input = Uint8Array.from({length:16},(_,i)=>i+1);
+    const original = input.slice();
+    let pointer;
+    native['_GL_'+commands[op][0].slice(2)] = (...args) => {
+        assert.deepEqual(args.slice(0,-1),scalars);
+        pointer=args.at(-1);
+        if(pointer===1024){
+            assert.deepEqual(heap.slice(pointer,pointer+16),original);
+            heap.fill(0,pointer,pointer+16); // must not copy back const input
+        }
+    };
+    assert.equal(await call(op,[...scalars,0],input),0);
+    assert.equal(pointer,1024);
+    assert.deepEqual(input,original);
+    assert.equal(await call(op,[...scalars,3]),0); // PBO byte offset
+    assert.equal(pointer,3);
+    assert.equal(await call(op,[...scalars,0]),0); // null/zero offset
+    assert.equal(pointer,0);
+}
+console.log('PASS: ASTC CPU payload, PBO offset and null-pointer routing');
+
 
 const { GlesSyncGroup } = await import('../public/angle-webgpu-gles.mjs');
 let resolveWork, rejectWork, flushes=0;

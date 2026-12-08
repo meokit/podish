@@ -63,6 +63,27 @@ internal static class BrowserGlesWire
         return result;
     }
 
+    // ASTC LDR stores 16 bytes per 2D block, including a partial edge
+    // block. Ordinary UNPACK row length/alignment/skips do not apply.
+    internal static long AstcBytes(uint format, int width, int height, int layers)
+    {
+        int index = format switch
+        {
+            >= 0x93b0 and <= 0x93bd => (int)(format - 0x93b0),
+            >= 0x93d0 and <= 0x93dd => (int)(format - 0x93d0),
+            _ => -1,
+        };
+        if (index < 0 || width < 0 || height < 0 || layers < 0) return -1;
+        ReadOnlySpan<byte> blocks = [4,4,5,4,5,5,6,5,6,6,8,5,8,6,8,8,10,5,10,6,10,8,10,10,12,10,12,12];
+        int bx = blocks[2 * index], by = blocks[2 * index + 1];
+        try
+        {
+            return checked((((long)width + bx - 1) / bx) *
+                           (((long)height + by - 1) / by) * layers * 16);
+        }
+        catch (OverflowException) { return -1; }
+    }
+
     internal static long PixelBytes(int width, int height, int depth, int bytes, int alignment,
         int rowLength, int skipRows, int skipPixels, int imageHeight, int skipImages)
     {

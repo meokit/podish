@@ -255,6 +255,9 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                         else if (op >= GlEs3First &&
                             (!extended || (context.Version < 3 && op != GlDrawRangeElements)))
                             value = UnsupportedGl(context, op);
+                        else if (!_angle.HasQualifiedAstcPboPath &&
+                                 TryFilterLegacyZinkAstc(context, op, args, guest, out var legacyAstc))
+                            value = legacyAstc;
                         else if (context.SupportsTransformFeedback == false && IsTransformFeedbackCall(op, args))
                             value = RejectTransformFeedback(context, op);
                         else if (op == GlFinish)
