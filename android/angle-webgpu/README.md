@@ -318,3 +318,15 @@ They check the actual WebGPU layout and exact pixels; the device exposes
   0043 aligned path remain; map/copy errors discard the update. Small,
   converted, PBO, unpack-override, compressed and other unsupported
   layouts retain their existing paths.
+
+- 0045 adds a private host-only, call-scoped external source for ordinary
+  tightly packed CPU RGBA8 2D image/subimage uploads. It carries only a
+  source token and size (not a pointer). A separate entry uses the same
+  ES2/ES3 validators with explicit external data presence, checked size,
+  normal state synchronization, texture lifecycle and staging queue.
+  The existing bounded SAB view is consumed directly into a newly mapped
+  WebGPU staging allocation, with exact aligned or padded row placement.
+  The token is single-use and cleared in all cases. Unsupported calls
+  fall back before touching GL state; executed GL validation/error
+  cases are never retried. Guest commands, PBO/ASTC, readback, GL map and
+  the original CPU pointer path are unchanged.

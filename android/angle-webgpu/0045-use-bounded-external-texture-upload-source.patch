@@ -1,0 +1,583 @@
+diff --git a/src/libANGLE/angletypes.h b/src/libANGLE/angletypes.h
+--- a/src/libANGLE/angletypes.h
++++ b/src/libANGLE/angletypes.h
+@@ -105,4 +105,11 @@
+ class Buffer;
+ class Texture;
++
++// A private host upload source; never a guest or CPU memory address.
++struct ExternalUploadSource
++{
++    uint32_t token;
++    uint32_t length;
++};
+
+ enum class Command
+diff --git a/src/libANGLE/validationES.h b/src/libANGLE/validationES.h
+--- a/src/libANGLE/validationES.h
++++ b/src/libANGLE/validationES.h
+@@ -84,5 +84,6 @@
+                         GLenum type,
+                         const void *pixels,
+-                        GLuint *outImageSize);
++                        GLuint *outImageSize,
++                                     bool externalData = false);
+ bool ValidImageAllocationSize(const Context *context,
+                               angle::EntryPoint entryPoint,
+@@ -778,5 +779,6 @@
+                                      GLenum type,
+                                      const void *pixels,
+-                                     GLuint *outImageSize);
++                                     GLuint *outImageSize,
++                                     bool externalData = false);
+ bool ValidateES3CopyTexImage2DParameters(const Context *context,
+                                          angle::EntryPoint entryPoint,
+diff --git a/src/libANGLE/validationES3.h b/src/libANGLE/validationES3.h
+--- a/src/libANGLE/validationES3.h
++++ b/src/libANGLE/validationES3.h
+@@ -41,5 +41,6 @@
+                                        GLenum type,
+                                        const void *pixels,
+-                                       GLuint *outImageSize);
++                                       GLuint *outImageSize,
++                                     bool externalData = false);
+
+ bool ValidateES3TexStorageParametersLevel(const Context *context,
+diff --git a/src/libANGLE/validationES2.cpp b/src/libANGLE/validationES2.cpp
+--- a/src/libANGLE/validationES2.cpp
++++ b/src/libANGLE/validationES2.cpp
+@@ -1030,5 +1030,6 @@
+                                    GLenum type,
+                                    const void *pixels,
+-                                   GLuint *outImageSize)
++                                   GLuint *outImageSize,
++                                   bool externalData = false)
+ {
+     if (!ValidTexture2DDestinationTarget(context, target))
+@@ -1327,5 +1328,5 @@
+                 if (!context->getExtensions().depthTextureOES)
+                 {
+-                    if (pixels != nullptr)
++                    if (pixels != nullptr || externalData)
+                     {
+                         ANGLE_VALIDATION_ERROR(GL_INVALID_OPERATION, kPixelDataNotNull);
+@@ -1732,5 +1733,5 @@
+         }
+
+-        if (width > 0 && height > 0 && pixels == nullptr &&
++        if (width > 0 && height > 0 && pixels == nullptr && !externalData &&
+             context->getState().getTargetBuffer(BufferBinding::PixelUnpack) == nullptr)
+         {
+@@ -1774,5 +1775,5 @@
+     GLenum sizeCheckFormat = isSubImage ? format : internalformat;
+     return ValidImageDataSize(context, entryPoint, texType, width, height, 1, isSubImage,
+-                              sizeCheckFormat, type, pixels, outImageSize);
++                              sizeCheckFormat, type, pixels, outImageSize, externalData);
+ }
+
+@@ -3235,4 +3236,45 @@
+ }
+
++bool ValidateExternalTexUpload2D(const Context *context,
++                                 angle::EntryPoint entryPoint,
++                                 TextureTarget target,
++                                 GLint level,
++                                 GLint internalformat,
++                                 bool isSubImage,
++                                 GLint xoffset,
++                                 GLint yoffset,
++                                 GLsizei width,
++                                 GLsizei height,
++                                 GLint border,
++                                 GLenum format,
++                                 GLenum type,
++                                 GLuint sourceSize)
++{
++    // This entry is only for CPU data with no unpack buffer. Data presence
++    // is explicit; a null CPU pointer does not mean a null external source.
++    if (context->getState().getTargetBuffer(BufferBinding::PixelUnpack) != nullptr)
++    {
++        ANGLE_VALIDATION_ERROR(GL_INVALID_OPERATION, kParamOverflow);
++        return false;
++    }
++    GLuint imageSize = std::numeric_limits<GLuint>::max();
++    const bool valid =
++        context->getClientVersion() < ES_3_0
++            ? ValidateES2TexImageParameters(context, entryPoint, target, level, internalformat,
++                                            isSubImage, xoffset, yoffset, width, height, border,
++                                            format, type, nullptr, &imageSize, true)
++            : ValidateES3TexImage2DParameters(context, entryPoint, target, level, internalformat,
++                                              isSubImage, xoffset, yoffset, 0, width, height, 1,
++                                              border, format, type, nullptr, &imageSize, true);
++    if (!valid)
++        return false;
++    if (imageSize != sourceSize)
++    {
++        ANGLE_VALIDATION_ERROR(GL_INVALID_OPERATION, kParamOverflow);
++        return false;
++    }
++    return true;
++}
++
+ bool ValidateTexImage2D(const Context *context,
+                         angle::EntryPoint entryPoint,
+diff --git a/src/libANGLE/validationES3.cpp b/src/libANGLE/validationES3.cpp
+--- a/src/libANGLE/validationES3.cpp
++++ b/src/libANGLE/validationES3.cpp
+@@ -379,5 +379,6 @@
+                                        GLenum type,
+                                        const void *pixels,
+-                                       GLuint *outImageSize)
++                                       GLuint *outImageSize,
++                                       bool externalData)
+ {
+     TextureType texType = TextureTargetToType(target);
+@@ -645,5 +646,5 @@
+         }
+
+-        if (width > 0 && height > 0 && depth > 0 && pixels == nullptr &&
++        if (width > 0 && height > 0 && depth > 0 && pixels == nullptr && !externalData &&
+             context->getState().getTargetBuffer(BufferBinding::PixelUnpack) == nullptr)
+         {
+@@ -665,5 +666,5 @@
+     GLenum sizeCheckFormat = isSubImage ? format : internalformat;
+     if (!ValidImageDataSize(context, entryPoint, texType, width, height, depth, isSubImage,
+-                            sizeCheckFormat, type, pixels, outImageSize))
++                            sizeCheckFormat, type, pixels, outImageSize, externalData))
+     {
+         return false;
+@@ -700,5 +701,6 @@
+                                      GLenum type,
+                                      const void *pixels,
+-                                     GLuint *outImageSize)
++                                     GLuint *outImageSize,
++                                     bool externalData)
+ {
+     if (!ValidTexture2DDestinationTarget(context, target))
+@@ -710,5 +712,5 @@
+     return ValidateES3TexImageParametersBase(context, entryPoint, target, level, internalformat,
+                                              isSubImage, xoffset, yoffset, zoffset, width, height,
+-                                             depth, border, format, type, pixels, outImageSize);
++                                             depth, border, format, type, pixels, outImageSize, externalData);
+ }
+
+diff --git a/src/libANGLE/validationES.cpp b/src/libANGLE/validationES.cpp
+--- a/src/libANGLE/validationES.cpp
++++ b/src/libANGLE/validationES.cpp
+@@ -1235,5 +1235,6 @@
+                         GLenum type,
+                         const void *pixels,
+-                        GLuint *outImageSize)
++                        GLuint *outImageSize,
++                        bool externalData)
+ {
+     // Make sure the output parameter was initialized if not null
+@@ -1328,5 +1329,5 @@
+         //    except for texImage3D if no GL_PIXEL_UNPACK_BUFFER is
+         //    bound and _pixels_ is null.
+-        if (!pixelUnpackBuffer && !pixels && !isSubImage)
++        if (!pixelUnpackBuffer && !pixels && !externalData && !isSubImage)
+         {
+             // Exception case for texImage2D or texImage3D, above.
+diff --git a/src/libANGLE/validationES2.h b/src/libANGLE/validationES2.h
+--- a/src/libANGLE/validationES2.h
++++ b/src/libANGLE/validationES2.h
+@@ -16,4 +16,19 @@
+ namespace gl
+ {
++
++bool ValidateExternalTexUpload2D(const Context *context,
++                                 angle::EntryPoint entryPoint,
++                                 TextureTarget target,
++                                 GLint level,
++                                 GLint internalformat,
++                                 bool isSubImage,
++                                 GLint xoffset,
++                                 GLint yoffset,
++                                 GLsizei width,
++                                 GLsizei height,
++                                 GLint border,
++                                 GLenum format,
++                                 GLenum type,
++                                 GLuint sourceSize);
+
+ void RecordVersionErrorES20(const Context *context, angle::EntryPoint entryPoint);
+diff --git a/src/libANGLE/Context.h b/src/libANGLE/Context.h
+--- a/src/libANGLE/Context.h
++++ b/src/libANGLE/Context.h
+@@ -670,4 +670,15 @@
+
+     Texture *getTextureByType(TextureType type) const;
++    void texExternalUpload2D(TextureTarget target,
++                             GLint level,
++                             GLint internalformat,
++                             bool isSubImage,
++                             GLint xoffset,
++                             GLint yoffset,
++                             GLsizei width,
++                             GLsizei height,
++                             GLenum format,
++                             GLenum type,
++                             const ExternalUploadSource &source);
+     Texture *getTextureByTarget(TextureTarget target) const;
+     Texture *getSamplerTexture(unsigned int sampler, TextureType type) const;
+diff --git a/src/libANGLE/Context.cpp b/src/libANGLE/Context.cpp
+--- a/src/libANGLE/Context.cpp
++++ b/src/libANGLE/Context.cpp
+@@ -5791,4 +5791,33 @@
+ }
+
++void Context::texExternalUpload2D(TextureTarget target,
++                                  GLint level,
++                                  GLint internalformat,
++                                  bool isSubImage,
++                                  GLint xoffset,
++                                  GLint yoffset,
++                                  GLsizei width,
++                                  GLsizei height,
++                                  GLenum format,
++                                  GLenum type,
++                                  const ExternalUploadSource &source)
++{
++    ANGLE_CONTEXT_TRY(syncStateForTexImage());
++    Texture *texture = getTextureByTarget(target);
++    if (isSubImage)
++    {
++        Box area(xoffset, yoffset, 0, width, height, 1);
++        ANGLE_CONTEXT_TRY(texture->setSubImage(this, mState.getUnpackState(), nullptr, target,
++                                               level, area, format, type, nullptr, &source));
++    }
++    else
++    {
++        Extents size(width, height, 1);
++        ANGLE_CONTEXT_TRY(texture->setImage(this, mState.getUnpackState(), nullptr, target,
++                                            level, internalformat, size, format, type, nullptr,
++                                            &source));
++    }
++}
++
+ void Context::texImage2D(TextureTarget target,
+                          GLint level,
+diff --git a/src/libANGLE/Texture.h b/src/libANGLE/Texture.h
+--- a/src/libANGLE/Texture.h
++++ b/src/libANGLE/Texture.h
+@@ -526,5 +526,6 @@
+                            GLenum format,
+                            GLenum type,
+-                           const uint8_t *pixels);
++                           const uint8_t *pixels,
++                           const ExternalUploadSource *external = nullptr);
+     angle::Result setSubImage(Context *context,
+                               const PixelUnpackState &unpackState,
+@@ -535,5 +536,6 @@
+                               GLenum format,
+                               GLenum type,
+-                              const uint8_t *pixels);
++                              const uint8_t *pixels,
++                           const ExternalUploadSource *external = nullptr);
+
+     angle::Result setCompressedImage(Context *context,
+diff --git a/src/libANGLE/Texture.cpp b/src/libANGLE/Texture.cpp
+--- a/src/libANGLE/Texture.cpp
++++ b/src/libANGLE/Texture.cpp
+@@ -1528,5 +1528,6 @@
+                                 GLenum format,
+                                 GLenum type,
+-                                const uint8_t *pixels)
++                                const uint8_t *pixels,
++                                const ExternalUploadSource *external)
+ {
+     ASSERT(TextureTargetToType(target) == mState.mType);
+@@ -1540,8 +1541,18 @@
+     ImageIndex index = ImageIndex::MakeFromTarget(target, level, size.depth);
+
+-    ANGLE_TRY(mTexture->setImage(context, index, internalFormat, size, format, type, unpackState,
+-                                 unpackBuffer, pixels));
+-
+-    InitState initState = DetermineInitState(context, unpackBuffer, pixels);
++    if (external)
++    {
++        ASSERT(!pixels && !unpackBuffer && mTexture->supportsExternalUpload());
++        ANGLE_TRY(mTexture->setExternalImage(context, index, internalFormat, size, format, type,
++                                             unpackState, *external));
++    }
++    else
++    {
++        ANGLE_TRY(mTexture->setImage(context, index, internalFormat, size, format, type, unpackState,
++                                     unpackBuffer, pixels));
++    }
++
++    InitState initState =
++        external ? InitState::Initialized : DetermineInitState(context, unpackBuffer, pixels);
+     mState.setImageDesc(target, level, ImageDesc(size, Format(internalFormat, type), initState));
+
+@@ -1561,5 +1572,6 @@
+                                    GLenum format,
+                                    GLenum type,
+-                                   const uint8_t *pixels)
++                                   const uint8_t *pixels,
++                                   const ExternalUploadSource *external)
+ {
+     ASSERT(TextureTargetToType(target) == mState.mType);
+@@ -1568,6 +1580,15 @@
+     ANGLE_TRY(ensureSubImageInitialized(context, index, area));
+
+-    ANGLE_TRY(mTexture->setSubImage(context, index, area, format, type, unpackState, unpackBuffer,
+-                                    pixels));
++    if (external)
++    {
++        ASSERT(!pixels && !unpackBuffer && mTexture->supportsExternalUpload());
++        ANGLE_TRY(mTexture->setExternalSubImage(context, index, area, format, type, unpackState,
++                                                *external));
++    }
++    else
++    {
++        ANGLE_TRY(mTexture->setSubImage(context, index, area, format, type, unpackState, unpackBuffer,
++                                        pixels));
++    }
+
+     ANGLE_TRY(handleMipmapGenerationHint(context, level));
+diff --git a/src/libANGLE/renderer/TextureImpl.h b/src/libANGLE/renderer/TextureImpl.h
+--- a/src/libANGLE/renderer/TextureImpl.h
++++ b/src/libANGLE/renderer/TextureImpl.h
+@@ -63,4 +63,27 @@
+                                       gl::Buffer *unpackBuffer,
+                                       const uint8_t *pixels) = 0;
++
++    virtual bool supportsExternalUpload() const { return false; }
++    virtual angle::Result setExternalImage(const gl::Context *context,
++                                           const gl::ImageIndex &index,
++                                           GLenum internalFormat,
++                                           const gl::Extents &size,
++                                           GLenum format,
++                                           GLenum type,
++                                           const gl::PixelUnpackState &unpack,
++                                           const gl::ExternalUploadSource &source)
++    {
++        return angle::Result::Stop;
++    }
++    virtual angle::Result setExternalSubImage(const gl::Context *context,
++                                              const gl::ImageIndex &index,
++                                              const gl::Box &area,
++                                              GLenum format,
++                                              GLenum type,
++                                              const gl::PixelUnpackState &unpack,
++                                              const gl::ExternalUploadSource &source)
++    {
++        return angle::Result::Stop;
++    }
+
+     virtual angle::Result setCompressedImage(const gl::Context *context,
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.h b/src/libANGLE/renderer/wgpu/TextureWgpu.h
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.h
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.h
+@@ -48,4 +48,21 @@
+                               gl::Buffer *unpackBuffer,
+                               const uint8_t *pixels) override;
++
++    bool supportsExternalUpload() const override { return true; }
++    angle::Result setExternalImage(const gl::Context *context,
++                                   const gl::ImageIndex &index,
++                                   GLenum internalFormat,
++                                   const gl::Extents &size,
++                                   GLenum format,
++                                   GLenum type,
++                                   const gl::PixelUnpackState &unpack,
++                                   const gl::ExternalUploadSource &source) override;
++    angle::Result setExternalSubImage(const gl::Context *context,
++                                      const gl::ImageIndex &index,
++                                      const gl::Box &area,
++                                      GLenum format,
++                                      GLenum type,
++                                      const gl::PixelUnpackState &unpack,
++                                      const gl::ExternalUploadSource &source) override;
+
+     angle::Result setCompressedImage(const gl::Context *context,
+@@ -195,5 +212,6 @@
+                                const gl::Extents &size,
+                                const gl::PixelUnpackState &unpack,
+-                               const uint8_t *pixels);
++                               const uint8_t *pixels,
++                                  const gl::ExternalUploadSource *external = nullptr);
+
+     angle::Result setSubImageImpl(const gl::Context *context,
+@@ -203,5 +221,6 @@
+                                   const gl::Box &area,
+                                   const gl::PixelUnpackState &unpack,
+-                                  const uint8_t *pixels);
++                                  const uint8_t *pixels,
++                                  const gl::ExternalUploadSource *external = nullptr);
+
+     angle::Result copySubImageImpl(const gl::Context *context,
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+@@ -190,4 +190,30 @@
+     return setSubImageImpl(context, contextWgpu->getFormat(formatInfo.sizedInternalFormat), type,
+                            index, area, unpack, pixels);
++}
++
++angle::Result TextureWgpu::setExternalImage(const gl::Context *context,
++                                            const gl::ImageIndex &index,
++                                            GLenum internalFormat,
++                                            const gl::Extents &size,
++                                            GLenum format,
++                                            GLenum type,
++                                            const gl::PixelUnpackState &unpack,
++                                            const gl::ExternalUploadSource &source)
++{
++    return setImageImpl(context, internalFormat, type, index, size, unpack, nullptr, &source);
++}
++
++angle::Result TextureWgpu::setExternalSubImage(const gl::Context *context,
++                                               const gl::ImageIndex &index,
++                                               const gl::Box &area,
++                                               GLenum format,
++                                               GLenum type,
++                                               const gl::PixelUnpackState &unpack,
++                                               const gl::ExternalUploadSource &source)
++{
++    ContextWgpu *contextWgpu = GetImplAs<ContextWgpu>(context);
++    const gl::InternalFormat &formatInfo = gl::GetInternalFormatInfo(format, type);
++    return setSubImageImpl(context, contextWgpu->getFormat(formatInfo.sizedInternalFormat), type,
++                           index, area, unpack, nullptr, &source);
+ }
+
+@@ -881,5 +907,6 @@
+                                         const gl::Extents &size,
+                                         const gl::PixelUnpackState &unpack,
+-                                        const uint8_t *pixels)
++                                        const uint8_t *pixels,
++                                        const gl::ExternalUploadSource *external)
+ {
+     ContextWgpu *contextWgpu           = GetImplAs<ContextWgpu>(context);
+@@ -889,5 +916,5 @@
+     ANGLE_TRY(redefineLevel(context, webgpuFormat, index, size));
+     return setSubImageImpl(context, webgpuFormat, type, index, gl::Box(gl::kOffsetZero, size),
+-                           unpack, pixels);
++                           unpack, pixels, external);
+ }
+
+@@ -898,5 +925,6 @@
+                                            const gl::Box &area,
+                                            const gl::PixelUnpackState &unpack,
+-                                           const uint8_t *pixels)
++                                           const uint8_t *pixels,
++                                           const gl::ExternalUploadSource *external)
+ {
+     ContextWgpu *contextWgpu = GetImplAs<ContextWgpu>(context);
+@@ -947,5 +975,5 @@
+         contextWgpu, webgpuFormat, type, glExtents, inputRowPitch, inputDepthPitch, outputRowPitch,
+         outputDepthPitch, allocationSize, index, source, gl::Offset(area.x, area.y, area.z),
+-        allowDirectMappedWrite));
++        allowDirectMappedWrite, external));
+     if (!mOwnsImage)
+     {
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.h b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.h
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+@@ -148,5 +148,6 @@
+                                      const uint8_t *pixels,
+                                      const gl::Offset &destOffset = gl::kOffsetZero,
+-                                     bool allowDirectMappedWrite = false);
++                                     bool allowDirectMappedWrite = false,
++                                     const gl::ExternalUploadSource *external = nullptr);
+
+     void stageClear(gl::LevelIndex targetLevel,
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -22,4 +22,11 @@
+ // Internal Wasm import, not an exported GLES or guest ABI. Only the local
+ // mapped-at-creation staging buffer below may enter this helper.
++extern "C" int podish_write_external_upload(WGPUBuffer buffer,
++                                             uint32_t token,
++                                             uint32_t length,
++                                             uint32_t rowBytes,
++                                             uint32_t rows,
++                                             uint32_t pitch,
++                                             uint32_t allocationSize);
+ extern "C" int podish_write_mapped_rows(WGPUBuffer buffer,
+                                          const uint8_t *source,
+@@ -417,7 +424,8 @@
+                                               const uint8_t *pixels,
+                                               const gl::Offset &destOffset,
+-                                              [[maybe_unused]] bool allowDirectMappedWrite)
+-{
+-    if (pixels == nullptr || glExtents.empty())
++                                              [[maybe_unused]] bool allowDirectMappedWrite,
++                                              const gl::ExternalUploadSource *external)
++{
++    if (!external && (pixels == nullptr || glExtents.empty()))
+     {
+         return angle::Result::Continue;
+@@ -426,4 +434,35 @@
+     webgpu::DeviceHandle device = contextWgpu->getDevice();
+     gl::LevelIndex levelGL(index.getLevelIndex());
++#if defined(__EMSCRIPTEN__)
++    if (external)
++    {
++        // The private entry has already completed normal GL validation.
++        // Recheck the actual staging layout and exact source size here.
++        const uint64_t rowBytes = static_cast<uint64_t>(glExtents.width) * 4;
++        const uint64_t byteSize = rowBytes * static_cast<uint64_t>(glExtents.height);
++        const uint64_t paddedSize =
++            static_cast<uint64_t>(outputRowPitch) * static_cast<uint64_t>(glExtents.height);
++        constexpr uint64_t kMaxExternalBytes = 64 * 1024 * 1024;
++        ANGLE_CHECK(contextWgpu,
++                    allowDirectMappedWrite && pixels == nullptr && external->token != 0 &&
++                        type == GL_UNSIGNED_BYTE && glExtents.depth == 1 &&
++                        glExtents.width > 0 && glExtents.height > 0 &&
++                        webgpuFormat.getIntendedFormatID() == angle::FormatID::R8G8B8A8_UNORM &&
++                        webgpuFormat.getActualImageFormatID() == angle::FormatID::R8G8B8A8_UNORM &&
++                        webgpuFormat.getTextureLoadFunction(type).loadFunction != nullptr &&
++                        !webgpuFormat.getTextureLoadFunction(type).requiresConversion &&
++                        inputRowPitch == rowBytes && inputDepthPitch == byteSize &&
++                        external->length == byteSize && byteSize >= 4096 &&
++                        outputRowPitch == ((rowBytes + kTextureRowSizeAlignment - 1) /
++                                           kTextureRowSizeAlignment) * kTextureRowSizeAlignment &&
++                        outputDepthPitch == paddedSize && allocationSize == paddedSize &&
++                        allocationSize <= kMaxExternalBytes &&
++                        allocationSize % kBufferMapSizeAlignment == 0,
++                    "Invalid external texture upload layout", GL_INVALID_OPERATION);
++    }
++#else
++    ANGLE_CHECK(contextWgpu, external == nullptr,
++                "External texture upload unavailable", GL_INVALID_OPERATION);
++#endif
+     BufferHelper bufferHelper;
+     WGPUBufferUsage usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+@@ -433,9 +472,25 @@
+     bool directWritten = false;
+ #if defined(__EMSCRIPTEN__)
++    if (external)
++    {
++        const auto buffer = bufferHelper.getBuffer();
++        ANGLE_CHECK_GL_ALLOC(contextWgpu, buffer.get() != nullptr);
++        if (!bufferHelper.isMappedForWrite() ||
++            mProcTable->bufferGetMapState(buffer.get()) != WGPUBufferMapState_Mapped ||
++            bufferHelper.requestedSize() != allocationSize ||
++            bufferHelper.actualSize() != allocationSize ||
++            podish_write_external_upload(buffer.get(), external->token, external->length,
++                                         inputRowPitch, rows, outputRowPitch, allocationSize) != 1)
++        {
++            ANGLE_TRY(bufferHelper.unmap());
++            ANGLE_CHECK_GL_ALLOC(contextWgpu, false);
++        }
++        directWritten = true;
++    }
+     // The pinned Emdawn WriteMappedRange API copies straight from Wasm into
+     // the actual JS mapped range. GetMappedRange instead allocates a Wasm
+     // shadow and copies it back during unmap. Only bypass that shadow when
+     // the existing RGBA8 loader would perform an exact full-span memcpy.
+-    if (allowDirectMappedWrite && mProcTable->bufferWriteMappedRange != nullptr &&
++    if (!external && allowDirectMappedWrite && mProcTable->bufferWriteMappedRange != nullptr &&
+         type == GL_UNSIGNED_BYTE && glExtents.depth == 1 &&
+         glExtents.width > 0 && glExtents.height > 0 &&
+@@ -515,4 +570,6 @@
+     if (!directWritten)
+     {
++        ANGLE_CHECK(contextWgpu, external == nullptr,
++                    "External texture upload unavailable", GL_INVALID_OPERATION);
+         uint8_t *data = bufferHelper.getMapWritePointer(0, allocationSize);
+         ANGLE_CHECK_GL_ALLOC(contextWgpu, data != nullptr);
