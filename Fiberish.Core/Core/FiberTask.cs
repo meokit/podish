@@ -70,6 +70,7 @@ public partial class FiberTask
     private int _faultDiagnosticsDepth;
     private bool _hasDeferredSignalMaskRestore;
     private bool _hasPendingAsyncSyscallCompletion;
+    private bool _yieldAfterFutexWake;
     private int _interactiveBurstBudget;
     private long _nextWaitTokenId;
     private int _pageFaultDepth;
@@ -1844,6 +1845,19 @@ public partial class FiberTask
                ExecutionMode == TaskExecutionMode.RunningGuest;
     }
 
+    // On a cooperative CPU, an unlocker can otherwise run straight from a
+    // successful FUTEX_WAKE into reacquiring the word before its waiter gets
+    // any guest instructions. End this slice, without changing futex results.
+    internal void YieldAfterFutexWake()
+    {
+        if (CommonKernel.AArch64VirtualCpuCount != 1 || CommonKernel.I386VirtualCpuCount != 1 ||
+            !ReferenceEquals(Process.RunningTask, this))
+            return;
+
+        _yieldAfterFutexWake = true;
+        CPU.Yield();
+    }
+
     // Called by KernelScheduler once per time-slice.
     //
     // Design invariant: every path that sets task.Continuation or task.PendingSyscall
@@ -2123,6 +2137,8 @@ public partial class FiberTask
     private void CompleteGuestSlice(bool stepping)
     {
 #endif
+            var yieldAfterFutexWake = _yieldAfterFutexWake;
+            _yieldAfterFutexWake = false;
             if (Process.Syscalls?.Strace == true)
                 Logger.LogTraceDeferred("[RunSlice] Exit Run, PC=0x{Pc:X} result=0x{Result:X}", $"{CPU.InstructionPointer}{CPU.ReturnValue}");
 
@@ -2189,7 +2205,10 @@ public partial class FiberTask
                     // Re-queue so other tasks get a turn
                     ClearInteractiveBurst();
                     Status = FiberTaskStatus.Ready;
-                    CommonKernel.Schedule(this);
+                    if (yieldAfterFutexWake)
+                        CommonKernel.DeferFutexWaker(this);
+                    else
+                        CommonKernel.Schedule(this);
                     break;
 
                 case EmuStatus.Fault:

@@ -50,6 +50,8 @@ public partial class KernelScheduler : IDisposable
 
     private readonly Queue<FiberTask> _foregroundRunQueue = new();
     private readonly Queue<FiberTask> _runQueue = new();
+    // At most one guest slice can request this cooperative handoff.
+    private FiberTask? _deferredFutexWaker;
     private readonly Stopwatch _sw = Stopwatch.StartNew();
     private readonly KernelSyncContext _synchronizationContext;
     private readonly Dictionary<int, FiberTask> _tasks = [];
@@ -664,6 +666,14 @@ public partial class KernelScheduler : IDisposable
         if (task.IsRetiring)
             return;
 
+        // A signal or another event may encounter the just-yielded waker
+        // during the ingress drain. Keep its one pending admission deferred.
+        if (ReferenceEquals(_deferredFutexWaker, task))
+        {
+            task.Status = FiberTaskStatus.Ready;
+            return;
+        }
+
 #if FIBER_AARCH64_SMP
         if (_soloAArch64Engine is { } engine && !ReferenceEquals(engine, task.CPU) && task.CPU.IsAArch64)
             engine.Yield();
@@ -784,6 +794,23 @@ public partial class KernelScheduler : IDisposable
     {
         AssertSchedulerThread();
         EnqueueTask(task);
+    }
+
+    internal void DeferFutexWaker(FiberTask task)
+    {
+        AssertSchedulerThread();
+        Debug.Assert(_deferredFutexWaker == null);
+        _deferredFutexWaker = task;
+    }
+
+    private void AdmitDeferredFutexWaker()
+    {
+        var task = _deferredFutexWaker;
+        _deferredFutexWaker = null;
+        // Do not resurrect a thread that stopped or retired while callbacks
+        // were being processed.
+        if (task is { Status: FiberTaskStatus.Ready })
+            EnqueueTask(task);
     }
 
     public void ScheduleFromAnyThread(FiberTask task)
@@ -1053,8 +1080,15 @@ public partial class KernelScheduler : IDisposable
                 }
 
                 // 0. Process Continuations (High Priority)
-                var hadRunnableTasks = _foregroundRunQueue.Count > 0 || _runQueue.Count > 0;
+                var hadRunnableTasks = _foregroundRunQueue.Count > 0 || _runQueue.Count > 0 ||
+                                       _deferredFutexWaker != null;
                 var drainedEvents = DrainEventsWithBudget(hadRunnableTasks ? RunQueueDrainEventBudget : int.MaxValue);
+                // A successful futex wake posts completion callbacks before
+                // the unlocker's slice ends. Admit that unlocker only after
+                // the normal bounded callback drain: completed waiters get
+                // normal ready-queue admission ahead of it, not a priority
+                // boost or a synthetic wake.
+                AdmitDeferredFutexWaker();
 
                 // 1. Process Timers & Wait
                 if (_foregroundRunQueue.Count == 0 && _runQueue.Count == 0 && !drainedEvents)
@@ -1194,6 +1228,7 @@ public partial class KernelScheduler : IDisposable
         }
         finally
         {
+            AdmitDeferredFutexWaker();
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
             virtualCpus?.Dispose();
             ReleaseGuestRoundStop();
@@ -1339,7 +1374,7 @@ public partial class KernelScheduler : IDisposable
 
     private bool HasPendingWakeWork()
     {
-        return _foregroundRunQueue.Count > 0 || _runQueue.Count > 0 ||
+        return _foregroundRunQueue.Count > 0 || _runQueue.Count > 0 || _deferredFutexWaker != null ||
                _events.Reader.TryPeek(out _) || _urgentEvents.Reader.TryPeek(out _);
     }
 
