@@ -1,13 +1,14 @@
 using System.Runtime.InteropServices;
 using Fiberish.Native;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class AngleDevice
 {
-    private const uint MapRead = 0x0001, MapWrite = 0x0002;
-    private const uint MapInvalidate = 0x0004 | 0x0008, MapFlushExplicit = 0x0010, MapUnsynchronized = 0x0020;
-    private const uint BufferMapPointer = 0x88BD;
+    private const uint MapRead = GL_MAP_READ_BIT, MapWrite = GL_MAP_WRITE_BIT;
+    private const uint MapInvalidate = GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT, MapFlushExplicit = GL_MAP_FLUSH_EXPLICIT_BIT, MapUnsynchronized = GL_MAP_UNSYNCHRONIZED_BIT;
+    private const uint BufferMapPointer = GL_BUFFER_MAP_POINTER;
 
     private sealed record BufferMapping(nint Native, GuestMemory.Staging Staging, int Length, uint Access)
     {
@@ -20,13 +21,13 @@ internal sealed unsafe partial class AngleDevice
 
     private static uint BufferBinding(uint target) => target switch
     {
-        ArrayBuffer => 0x8894,
-        ElementBuffer => 0x8895,
+        ArrayBuffer => GL_ARRAY_BUFFER_BINDING,
+        ElementBuffer => GL_ELEMENT_ARRAY_BUFFER_BINDING,
         PixelPackBuffer => PixelPackBufferBinding,
         PixelUnpackBuffer => PixelUnpackBufferBinding,
-        0x8F36 or 0x8F37 => target, // Copy read/write buffers
-        0x8A11 => 0x8A28, // Uniform buffer
-        0x8C8E => 0x8C8F, // Transform feedback buffer
+        GL_COPY_READ_BUFFER or GL_COPY_WRITE_BUFFER => target, // Copy read/write buffers
+        GL_UNIFORM_BUFFER => GL_UNIFORM_BUFFER_BINDING, // Uniform buffer
+        GL_TRANSFORM_FEEDBACK_BUFFER => GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, // Transform feedback buffer
         _ => 0,
     };
 
@@ -59,7 +60,7 @@ internal sealed unsafe partial class AngleDevice
         var length = a.NativeInt(2);
         var access = a[3];
         if (binding == 0) return Flag(context, InvalidEnum);
-        if (offset < 0 || length < 0 || (access & ~0x3Fu) != 0) return Flag(context, InvalidValue);
+        if (offset < 0 || length < 0 || (access & ~(MapRead | MapWrite | MapInvalidate | MapFlushExplicit | MapUnsynchronized)) != 0) return Flag(context, InvalidValue);
         if ((access & (MapRead | MapWrite)) == 0 ||
             ((access & MapRead) != 0 && (access & (MapInvalidate | MapUnsynchronized)) != 0) ||
             ((access & MapFlushExplicit) != 0 && (access & MapWrite) == 0))
@@ -67,7 +68,7 @@ internal sealed unsafe partial class AngleDevice
 
         var name = (uint)GetInteger(binding);
         if (name == 0 || context.Shared.BufferMappings.ContainsKey(name)) return Flag(context, InvalidOperation);
-        if (length > GuestMemory.MaxTransfer) return Flag(context, 0x0505);
+        if (length > GuestMemory.MaxTransfer) return Flag(context, GL_OUT_OF_MEMORY);
 
         var map = (delegate* unmanaged[Cdecl]<uint, nint, nint, uint, void*>)proc;
         var unmap = (delegate* unmanaged[Cdecl]<uint, byte>)Gl("glUnmapBuffer");
@@ -150,7 +151,7 @@ internal sealed unsafe partial class AngleDevice
     {
         var length = a.NativeInt(1);
         if (length < 0) return Flag(context, InvalidValue);
-        if (length > int.MaxValue) return Flag(context, 0x0505);
+        if (length > int.MaxValue) return Flag(context, GL_OUT_OF_MEMORY);
         var data = a.Pointer(2) == 0 ? null : guest.Input(a.Pointer(2), a.TransferLength(1));
         var mapping = BoundMapping(context, a[0], out var name);
         fixed (byte* ptr = data)
@@ -185,7 +186,7 @@ internal sealed unsafe partial class AngleDevice
 
     private void FlushDeletedMappings(Context context, ReadOnlySpan<uint> names, GuestMemory guest)
     {
-        var target = context.Version >= 3 ? 0x8F37u : ArrayBuffer;
+        var target = context.Version >= 3 ? (uint)GL_COPY_WRITE_BUFFER : ArrayBuffer;
         var previous = (uint)GetInteger(BufferBinding(target));
         var bind = (delegate* unmanaged[Cdecl]<uint, uint, void>)Gl("glBindBuffer");
         var isBuffer = (delegate* unmanaged[Cdecl]<uint, byte>)Gl("glIsBuffer");

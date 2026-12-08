@@ -133,6 +133,20 @@ def instrument(root,cfg):
                     if (op === 15 || op === 16) {
                         if (probeImages.has(args[1])) console.info(`PROBE_IMAGE_TARGET image=${args[1]} ctx=${current} target=${args[0]}`);"""),
     ]
+    # Match the exact same diagnostic locations in both archived numeric
+    # runtimes and the named contract. Do not relax the uniqueness gate.
+    if "from './gles-contract.mjs'" in source:
+        names = {
+            "op === 5)": "op === BrowserGlesContract.DisplayPresentAsync)",
+            "op === 21 &&": "op === PgOp.PG_FINISH_ANDROID_BUFFER &&",
+            "case 20:": "case PgOp.PG_IMPORT_ANDROID_BUFFER:",
+            "op === 15 || op === 16": "op === PgOp.PG_IMAGE_RENDERBUFFER || op === PgOp.PG_IMAGE_TEXTURE",
+        }
+        def named(text):
+            for number, symbol in names.items():
+                text = text.replace(number, symbol)
+            return text
+        replacements = [(named(old), named(new)) for old,new in replacements]
     for old,new in replacements:
         if source.count(old)!=1: raise ValueError("Display source changed; review layer diagnostic")
         source=source.replace(old,new)

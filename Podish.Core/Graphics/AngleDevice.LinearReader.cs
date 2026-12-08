@@ -2,6 +2,8 @@ using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
+using static Podish.Core.Graphics.GlesOp;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
@@ -129,12 +131,12 @@ internal sealed unsafe partial class AngleDevice
 
     private int ImportAndroidImage(Session session, FiberTask task, GlesArgs a, GuestMemory guest)
     {
-        if (session.LinearImages.Count >= MaxObjects) return -0x3003;
+        if (session.LinearImages.Count >= MaxObjects) return -EGL_BAD_ALLOC;
         Span<byte> handle = stackalloc byte[Pgr1Layout.NativeHandleSize];
         guest.Read(a.Pointer(0), handle);
         if (!Pgr1Layout.TryParse(handle, out var metadata) || (_angle.LinearReadFormats & (1u << (int)metadata.Format)) == 0 ||
             metadata.Width != a[1] || metadata.Height != a[2] || metadata.PixelStride != a[3] || metadata.Format != a[4])
-            return -0x300C;
+            return -EGL_BAD_PARAMETER;
         uint fourcc = metadata.Format switch
         {
             Pgr1Layout.Bgra8888 => DrmScanoutBuffer.Argb8888,
@@ -142,24 +144,24 @@ internal sealed unsafe partial class AngleDevice
             Pgr1Layout.Rgbx8888 => DrmScanoutBuffer.Xbgr8888,
             _ => 0
         };
-        if (fourcc == 0) return -0x300C;
+        if (fourcc == 0) return -EGL_BAD_PARAMETER;
         var file = task.Process.Syscalls.PinFD(metadata.Fd, task);
-        if (file == null) return -0x300C;
+        if (file == null) return -EGL_BAD_PARAMETER;
         try
         {
             if (file.OpenedInode?.Size != metadata.Size ||
                 SharedGpuPrime.GetLinearBuffer(file, metadata.Width, metadata.Height, metadata.Pitch,
-                    0, fourcc) is not { } scanout) return -0x300C;
+                    0, fourcc) is not { } scanout) return -EGL_BAD_PARAMETER;
             var key = new LinearImageKey(scanout.Epochs, scanout.Width, scanout.Height, scanout.Pitch, scanout.PrimeFormat);
             if (session.LinearImageCache.TryGetValue(key, out var existing))
             {
                 scanout.Release();
-                if (!existing.Usable) return -0x3002;
+                if (!existing.Usable) return -EGL_BAD_ACCESS;
                 existing.Retain();
             }
             else
             {
-                if (session.LinearImageCache.Count >= MaxObjects) { scanout.Release(); return -0x3003; }
+                if (session.LinearImageCache.Count >= MaxObjects) { scanout.Release(); return -EGL_BAD_ALLOC; }
                 file.Get();
                 try
                 {
@@ -253,7 +255,7 @@ internal sealed unsafe partial class AngleDevice
             {
                 if (((delegate* unmanaged[Cdecl]<uint, byte>)Gl("glIsTexture"))(name) != 0)
                     return Flag(context, InvalidOperation);
-                if (group.Textures.Count >= MaxObjects) return Flag(context, 0x0505);
+                if (group.Textures.Count >= MaxObjects) return Flag(context, GL_OUT_OF_MEMORY);
                 // Reserve the guest GL name, but never attach backing to
                 // this placeholder; hidden sibling names cannot be used
                 // as ordinary textures or framebuffer attachments.
@@ -291,7 +293,7 @@ internal sealed unsafe partial class AngleDevice
         var getError = (delegate* unmanaged[Cdecl]<uint>)Gl("glGetError");
         SaveNativeErrors(context, getError);
         uint native = NewReadTexture(group);
-        if (native == 0) return Flag(context, 0x0505);
+        if (native == 0) return Flag(context, GL_OUT_OF_MEMORY);
         bool attached = false;
         try
         {
@@ -305,13 +307,13 @@ internal sealed unsafe partial class AngleDevice
                     var texImage = (delegate* unmanaged[Cdecl]<uint, int, int, int, int, int, uint, uint, void*, void>)Gl("glTexImage2D");
                     uint format = image.Buffer.PrimeFormat switch
                     {
-                        DrmScanoutBuffer.Argb8888 => 0x80E1u, // GL_BGRA_EXT
-                        DrmScanoutBuffer.Abgr8888 => 0x1908u, // GL_RGBA
-                        DrmScanoutBuffer.Xbgr8888 => 0x1907u, // GL_RGB, opaque alpha
+                        DrmScanoutBuffer.Argb8888 => (uint)GL_BGRA_EXT,
+                        DrmScanoutBuffer.Abgr8888 => (uint)GL_RGBA,
+                        DrmScanoutBuffer.Xbgr8888 => (uint)GL_RGB, // GL_RGB, opaque alpha
                         _ => 0
                     };
                     if (format == 0) return Flag(context, InvalidOperation);
-                    texImage(Texture2D, 0, (int)format, (int)image.Buffer.Width, (int)image.Buffer.Height, 0, format, 0x1401, null);
+                    texImage(Texture2D, 0, (int)format, (int)image.Buffer.Width, (int)image.Buffer.Height, 0, format, GL_UNSIGNED_BYTE, null);
                     if (!CheckNativeError(context, getError)) return 0;
                 }
                 image.Image = _angle.CreateLinearImage(image.Native, context.Handle, native);
@@ -455,7 +457,7 @@ internal sealed unsafe partial class AngleDevice
                 if (context.Version >= 3)
                 {
                     SelectTextureUnit(unit);
-                    uint sampler = (uint)GetInteger(0x8919); // GL_SAMPLER_BINDING
+                    uint sampler = (uint)GetInteger(GL_SAMPLER_BINDING);
                     if (sampler != 0)
                     {
                         var get = (delegate* unmanaged[Cdecl]<uint, uint, int*, void>)Gl("glGetSamplerParameteriv");
@@ -471,7 +473,7 @@ internal sealed unsafe partial class AngleDevice
                 if (texture.Native == 0)
                 {
                     texture.Native = NewReadTexture(state.Group);
-                    if (texture.Native == 0) return Flag(context, 0x0505);
+                    if (texture.Native == 0) return Flag(context, GL_OUT_OF_MEMORY);
                 }
                 if (texture.Image is { } image && admitted.Add(image))
                 {

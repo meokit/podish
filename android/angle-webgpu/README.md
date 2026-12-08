@@ -94,7 +94,7 @@ filter remains a warning; no explicit-LOD substitute is introduced.
 
 ## Godot GLES3 WGSL and uniform-buffer regression
 
-Patches 0021–0040 extend the browser ANGLE WebGPU build:
+Patches 0021–0041 extend the browser ANGLE WebGPU build:
 
 - 0021 emits named and anonymous user uniform-block instances from the
   reduced GLSL AST. WGSL group 3 bindings are assigned at program link
@@ -245,6 +245,11 @@ Patches 0021–0040 extend the browser ANGLE WebGPU build:
   base binding and an aligned nonzero range offset, with correct
   reflection and exact pixels; a range missing the last member is
   still rejected.
+- 0041 applies the already checked source byte skip in CPU texture image and
+  subimage uploads before the row/depth-pitch-aware staging load. Null data,
+  empty extents, PBO handling, and transfer limits remain unchanged. The
+  standalone padded 2D/volume cases and the actual 64 MiB wire fixture
+  verify exact pixels rather than merely successful calls.
 
 The focused standalone compiler/pixel checks exercise anonymous and named
 std140 uniform blocks (including cross-stage use, buffer mutation and

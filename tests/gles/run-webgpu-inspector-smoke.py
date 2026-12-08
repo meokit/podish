@@ -52,6 +52,8 @@ def main():
     root=a.out/"wwwroot";root.mkdir()
     for name in ("angle-webgpu-worker.mjs","angle-webgpu-probe.mjs","angle-webgpu-display.mjs","angle-webgpu-gles.mjs"):
         shutil.copyfile(a.wwwroot/name,root/name)
+    if (a.wwwroot/"gles-contract.mjs").exists():
+        shutil.copyfile(a.wwwroot/"gles-contract.mjs",root/"gles-contract.mjs")
     shutil.copytree(a.wwwroot/"angle-webgpu",root/"angle-webgpu")
     config=prepare_capture(root,a.bundle,[(96,64)],presents=1)
     (a.out/"config.json").write_text(json.dumps(config,indent=2)+"\n")
