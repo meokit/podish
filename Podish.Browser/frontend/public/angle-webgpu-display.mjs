@@ -44,11 +44,15 @@ export async function createGpuDisplay(angle, canvas) {
     let hasPresented = false;
 
     function observeCompletion(completion) {
+        // The linked transport is in this worker and can consume the actual
+        // Promise. The legacy worker retains its SAB retirement word.
+        const report = typeof completion === 'function' ? completion
+            : status => Atomics.store(new Int32Array(completion), 0, status);
         device.queue.onSubmittedWorkDone().then(
-            () => Atomics.store(new Int32Array(completion), 0, 1),
+            () => report(1),
             error => {
                 console.warn('ANGLE WebGPU queue completion failed', error);
-                Atomics.store(new Int32Array(completion), 0, -1);
+                report(-1);
             });
     }
 
@@ -66,6 +70,7 @@ export async function createGpuDisplay(angle, canvas) {
         },
 
         deviceLost: device.lost,
+        waitForQueue: () => device.queue.onSubmittedWorkDone(),
 
         create(width, height) {
             const limit = device.limits.maxTextureDimension2D;

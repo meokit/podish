@@ -6,13 +6,22 @@ using Fiberish.Native;
 
 namespace Podish.Core.Graphics;
 
-internal sealed class GuestMemory(FiberTask task)
+internal sealed class GuestMemory(FiberTask task, Func<bool>? canAccess = null)
 {
     internal const int MaxTransfer = 64 * 1024 * 1024;
     internal const int ResidentInputThreshold = LinuxConstants.PageSize;
     internal const int MaxString = 1024 * 1024;
     internal KernelScheduler Scheduler => task.CommonKernel;
-    internal bool Wide => task.CPU.IsAArch64;
+    internal bool Wide
+    {
+        get { CheckAccess(); return task.CPU.IsAArch64; }
+    }
+
+    private void CheckAccess()
+    {
+        if (canAccess != null && !canAccess())
+            throw new GuestTransferException(Errno.EINTR);
+    }
     internal int PointerSize => Wide ? sizeof(ulong) : sizeof(uint);
 
     internal sealed record Staging(Process Process, VMAManager Memory, VmArea Area, ulong Address, uint Length)
@@ -27,6 +36,7 @@ internal sealed class GuestMemory(FiberTask task)
 
     internal Staging AllocateStaging(int length)
     {
+        CheckAccess();
         ValidateLength(length);
         var aligned = ((uint)Math.Max(1, length) + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask;
         var memory = task.Process.Mem;
@@ -85,6 +95,7 @@ internal sealed class GuestMemory(FiberTask task)
 
     internal ResidentInput? TryBorrowResidentInput(ulong address, int length, bool contiguous = false)
     {
+        CheckAccess();
         // Parallel guests can mutate mappings while a host operation runs.
         // Keep all configurations with parallel execution on the copy path.
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
@@ -191,6 +202,7 @@ internal sealed class GuestMemory(FiberTask task)
 
     internal void Read(ulong address, Span<byte> destination)
     {
+        CheckAccess();
         if (destination.IsEmpty) return;
         if (!ValidRange(address, destination.Length) || !task.CPU.CopyFromUser(address, destination))
             throw new GuestTransferException(Errno.EFAULT);
@@ -203,6 +215,7 @@ internal sealed class GuestMemory(FiberTask task)
 
     internal void Write(ulong address, ReadOnlySpan<byte> data)
     {
+        CheckAccess();
         if (data.IsEmpty) return;
         if (!ValidRange(address, data.Length) || !task.CPU.CopyToUser(address, data))
             throw new GuestTransferException(Errno.EFAULT);
