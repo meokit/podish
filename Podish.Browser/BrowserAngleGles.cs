@@ -709,6 +709,24 @@ internal static partial class BrowserAngleGles
                     ClientError(current, GL_OUT_OF_MEMORY);
                 return -(int)Errno.E2BIG;
             }
+            // Only CPU 2D texture inputs: stage the validated full span
+            // directly from resident MMU backing into the SAB. No guest or
+            // host pointer leaves the emulator worker, and the existing
+            // allocation/copy route remains the fallback for every other case.
+            if (cpuTextureUpload && size >= GuestMemory.ResidentInputThreshold && payload == null && destination == 0)
+            {
+                using var borrowed = new GuestMemory(task).TryBorrowResidentInput(source, (int)size);
+                if (borrowed != null)
+                {
+                    int? directResult = TryCallResidentInput(op, current, args, borrowed, (int)size);
+                    if (directResult is { } transferred)
+                    {
+                        if (transferred < 0)
+                            ClientError(current, transferred == -(int)Errno.ENOMEM ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
+                        return transferred;
+                    }
+                }
+            }
             if (size != 0)
             {
                 if (source == 0 && op is (GlDeleteQueries or GlDrawBuffers or GlClearBufferiv or GlClearBufferuiv or GlClearBufferfv or GlInvalidateFramebuffer or GlInvalidateSubFramebuffer))
@@ -1179,6 +1197,30 @@ internal static partial class BrowserAngleGles
             }
         }
 
+        private unsafe int? TryCallResidentInput(int op, Current current, Span<uint> args,
+            GuestMemory.ResidentInput borrowed, int length)
+        {
+            uint[] descriptors;
+            try { descriptors = new uint[checked(borrowed.Segments.Count * 2)]; }
+            catch (OutOfMemoryException) { return null; }
+            for (int i = 0; i < borrowed.Segments.Count; i++)
+            {
+                var segment = borrowed.Segments[i];
+                // The trusted JS import validates these offsets against the
+                // emulator's own linear memory, then copies synchronously.
+                descriptors[2 * i] = unchecked((uint)(nuint)segment.Pointer);
+                descriptors[2 * i + 1] = (uint)segment.Length;
+            }
+            fixed (uint* words = args)
+            fixed (uint* segments = descriptors)
+            {
+                return CommandAngleGlesResidentInput(op, _contexts.GetValueOrDefault(current.Context).Handle,
+                    _surfaces.GetValueOrDefault(current.Draw)?.BufferId ?? 0,
+                    _surfaces.GetValueOrDefault(current.Read)?.BufferId ?? 0,
+                    (nint)words, (nint)segments, borrowed.Segments.Count, length);
+            }
+        }
+
         internal void Dispose()
         {
             _generatedStrings.Dispose();
@@ -1207,4 +1249,8 @@ internal static partial class BrowserAngleGles
 
     [JSImport("commandAngleGles", "podish-worker.mjs")]
     private static partial int CommandAngleGles(int op, int context, int draw, int read, nint args, nint payload, int length);
+
+    [JSImport("commandAngleGlesResidentInput", "podish-worker.mjs")]
+    private static partial int CommandAngleGlesResidentInput(int op, int context, int draw, int read,
+        nint args, nint segments, int count, int length);
 }
