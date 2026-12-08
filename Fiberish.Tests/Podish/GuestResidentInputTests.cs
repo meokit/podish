@@ -124,6 +124,38 @@ public sealed class GuestResidentInputTests
         Assert.Null(guest.TryBorrowResidentInput(address, page));
     }
 
+    [Theory]
+#if FIBER_GUEST_I386
+    [InlineData(GuestArchitecture.I386)]
+#endif
+#if FIBER_GUEST_AARCH64
+    [InlineData(GuestArchitecture.AArch64)]
+#endif
+    public void ReadOnlyPrivateInputIsBorrowableButSharedAndCrossVmaInputsAreNot(GuestArchitecture architecture)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        const ulong address = 0x30000;
+        const int page = LinuxConstants.PageSize;
+        env.Mem.Mmap(address, page, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[texture]", env.Engine);
+        env.Mem.Mmap(address + page, page, Protection.Read | Protection.Write,
+            MapFlags.Shared | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[shared]", env.Engine);
+        Assert.True(env.Engine.CopyToUser(address, new byte[] { 42 }));
+        Assert.True(env.Engine.CopyToUser(address + page, new byte[] { 17 }));
+        Assert.Equal(0, env.Mem.Mprotect(address, page, Protection.Read, env.Engine, out _));
+        var guest = new GuestMemory(env.Task);
+        using (var readOnly = guest.TryBorrowResidentInput(address, page))
+        {
+            Assert.NotNull(readOnly);
+            Assert.Equal(42, Marshal.ReadByte(Assert.Single(readOnly.Segments).Pointer));
+        }
+        Assert.Null(guest.TryBorrowResidentInput(address + page, page));
+        Assert.Null(guest.TryBorrowResidentInput(address, 2 * page));
+        var copied = guest.Input(address, 2 * page)!;
+        Assert.Equal(42, copied[0]);
+        Assert.Equal(17, copied[page]);
+    }
+
     [Fact]
     public void ScatterInputSpansMultiplePoolAllocationsButNativeContiguousDoesNot()
     {
