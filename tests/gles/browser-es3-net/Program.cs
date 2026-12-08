@@ -39,4 +39,16 @@ Check(BrowserGlesWire.PixelBytes(0,2,2,4,4,0,0,0,0,0) == 0, "empty volume");
 Check(BrowserGlesWire.PixelBytes(2,2,2,4,4,0,-1,0,0,0) < 0, "negative unpack skip rejected");
 Check(BrowserGlesWire.PixelBytes(8192,8192,8192,16,8,int.MaxValue,int.MaxValue,int.MaxValue,int.MaxValue,int.MaxValue) < 0,
     "unpack calculation overflow rejected");
+Check(BrowserGlesWire.PixelBytes(2160,2400,1,4,1,0,0,0,0,0) == 20736000,
+    "wallpaper-size tight RGBA8 upload span");
+Check(BrowserGlesWire.PixelBytes(4096,4096,1,4,8,0,0,0,0,0) == 64L * 1024 * 1024,
+    "4096 square RGBA8 exactly 64 MiB");
+Check(BrowserGlesWire.PixelBytes(4096,4096,1,4,1,4097,0,1,0,0) == 64L * 1024 * 1024 + 16384,
+    "extra row length and pixel skip increase the actual upload span");
+Check(BrowserGlesWire.PixelBytes(4096,4096,1,4,1,0,1,0,0,0) == 64L * 1024 * 1024 + 16384,
+    "skipped row increases the actual upload span");
+Check(BrowserGlesWire.PixelBytes(2,2,1,4,8,5,1,1,0,0) == 60,
+    "small padded 2D upload span");
+Check(BrowserGlesWire.PixelBytes(4096,4096,1,8,8,0,0,0,0,0) == 128L * 1024 * 1024,
+    "RGBA16F exceeds the proposed 64 MiB CPU upload bound");
 Console.WriteLine("EXIT 0");
