@@ -1,5 +1,4 @@
-// Opt-in static host dispatch primitives. Not wired into the production
-// Worker transport until the managed ioctl marshalling/ownership is async.
+// Opt-in static host dispatch. The default Worker transport is unchanged.
 import { GlesOp, PgOp } from './gles-contract.mjs';
 import { createGpuDisplay } from './angle-webgpu-display.mjs';
 
@@ -110,11 +109,15 @@ export async function createStaticAngleDispatch(angle, canvas) {
         create: (width, height) => invalidate(() => display.create(width, height)),
         destroy: id => invalidate(() => display.destroy(id)),
         present: id => invalidate(() => display.present(id)),
+        renderTest: (id, first, second) => invalidate(() => display.renderTest(id, first, second)),
         submitFence: (op, context, draw, read, id, completion) => invalidate(
             () => display.submitFence(op, context, draw, read, id, completion)),
         // The caller must explicitly dispose its owned resources before
         // closing; neither loss nor a waiting timeout authorizes freeing
         // memory while an external ANGLE invocation is still active.
-        close: () => queue.close(),
+        async close() {
+            try { await queue.close(); }
+            finally { await display.waitForQueue(); }
+        },
     };
 }

@@ -321,10 +321,12 @@ public static partial class BrowserExports
                     touchscreen!.RegisterTouchscreen(runtime.Syscalls, scheduler);
                     if (!hardwareDisplay)
                         BrowserAndroidDesktop.Register(runtime, scheduler, uts, ownerPid, device.Width, device.Height);
+                    var staticTransport = hardwareDisplay && BrowserAngleStaticTransport.IsSelected()
+                        ? new BrowserAngleStaticTransport(scheduler) : null;
                     if (angleWebGpuProbe || hardwareDisplay)
-                        BrowserAngleWebGpuProbe.Register(runtime, hardwareDisplay);
+                        BrowserAngleWebGpuProbe.Register(runtime, hardwareDisplay, staticTransport);
                     if (hardwareDisplay)
-                        BrowserAngleGles.Register(runtime);
+                        BrowserAngleGles.Register(runtime, staticTransport);
                 }, hardwareDisplay, dataMount)
                 : new PodishRunSpec
                 {
