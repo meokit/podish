@@ -122,6 +122,7 @@ internal sealed class GuestMemory(FiberTask task)
                     !ReferenceEquals(binding.AnonVma, area.VmAnonVma) ||
                     binding.PageIndex != area.GetPageIndex(pageAddress) ||
                     binding.HostPage.Kind != HostPageKind.Anon || !binding.HostPage.HasStableBacking ||
+                    binding.HostPage.MapCount != 1 || binding.HostPage.OwnerResidentCount != 1 ||
                     binding.HostPage.Ptr != binding.Ptr || pointer != binding.Ptr + offset ||
                     !lease.Add(binding.HostPage, pointer, count, contiguous))
                     return null;
