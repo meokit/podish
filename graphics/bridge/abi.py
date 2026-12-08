@@ -180,6 +180,7 @@ GLES_CREATE_GPU_FENCE = 24
 GLES_VALIDATE_GPU_FENCE = 25
 GLES_ASYNC_FENCE_ABI = 1  # PG_INIT appended capability negotiation word
 GLES_WORDS = 11
+GLES_IOCTL_LEGACY32 = 0xc0285047
 GLES_IOCTL32 = 0xc0305047
 GLES_IOCTL64 = 0xc0605047
 
@@ -190,3 +191,64 @@ def gles_entries(header):
         params = [] if raw == "void" else raw.split(", ")
         types = [re.fullmatch(r"(.+?\W)(\w+)", param).group(1).strip() for param in params]
         yield op, result.strip(), name, types
+
+
+def gles_opcodes(header):
+    """Host dispatch names, not an export policy. Wire numbers come from the pinned header."""
+    return {"Gl" + name[2:]: op for op, _, name, _ in gles_entries(header)}
+
+
+def pg_opcodes(transport):
+    """Read the guest's existing adapter enum (including reserved holes)."""
+    body = re.search(r"enum pg_operation \{(.*?)\};", transport.read_text(), re.S)[1]
+    body = re.sub(r"//[^\n]*", "", body)
+    values = {}
+    value = 0
+    for entry in body.split(","):
+        if not entry.strip():
+            continue
+        name, _, explicit = entry.strip().partition("=")
+        value = int(explicit.strip(), 0) if explicit else value + 1
+        values[name.strip()] = value
+    assert values["PG_CREATE_GPU_FENCE"] == GLES_CREATE_GPU_FENCE
+    assert values["PG_VALIDATE_GPU_FENCE"] == GLES_VALIDATE_GPU_FENCE
+    return values
+
+
+# Already-used extension tokens absent from the checked-in core headers.
+# This inventory names existing values only; it does not advertise extensions.
+GLES_EXISTING_EXTENSION_TOKENS = {
+    "GL_STENCIL_INDEX": 0x1901,
+    "GL_BGRA_EXT": 0x80E1,
+    "GL_HALF_FLOAT_OES": 0x8D61,
+    "GL_TEXTURE_EXTERNAL_OES": 0x8D65,
+    "GL_SAMPLER_EXTERNAL_OES": 0x8D66,
+    "GL_TEXTURE_BINDING_EXTERNAL_OES": 0x8D67,
+    "GL_REQUIRED_TEXTURE_IMAGE_UNITS_OES": 0x8D68,
+    "EGL_OPENGL_ES3_BIT_KHR": 0x40,
+    "EGL_CONTEXT_MINOR_VERSION_KHR": 0x30FB,
+    "EGL_CONTEXT_FLAGS_KHR": 0x30FC,
+    "EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR": 0x0001,
+    "EGL_CONTEXT_OPENGL_BACKWARDS_COMPATIBLE_ANGLE": 0x3483,
+    "EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE": 0x3453,
+}
+
+
+def gles_tokens(header, egl_header):
+    """Numeric core tokens usable in the existing 32-bit GL/EGL dispatch."""
+    tokens = {}
+    for source in (header, egl_header):
+        for name, raw in re.findall(r"^#define\s+((?:GL|EGL)_\w+)\s+(0x[0-9A-Fa-f]+|[0-9]+)\s*(?:/\*.*?\*/)?$", source.read_text(), re.M):
+            value = int(raw, 0)
+            if value <= 0x7fffffff:
+                tokens[name] = value
+    tokens.update(GLES_EXISTING_EXTENSION_TOKENS)
+    return tokens
+
+# Private Browser worker protocol (not guest GLES opcodes).
+BROWSER_GLES_WIRE = {
+    "ArgumentWords": GLES_WORDS,
+    "ClientIndexRange": 1000,
+    "ClientArrayTag": 0x504F4443,
+    "DisplayPresentAsync": 5,
+}

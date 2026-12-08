@@ -22,7 +22,8 @@ bash "$android_dir/build-angle-webgpu.sh" --prepare-only "$build_root"
 # handling in 0013/0028/0031. 0036 and 0037 specialize the binding layouts
 # from earlier sampler patches; 0038 extends WGSL emission, and 0039
 # specializes read-only draw passes. 0040 separates logical uniform-block size
-# from WGSL trailing storage alignment. For an incremental rebuild,
+# from WGSL trailing storage alignment; 0041 applies the computed CPU texture
+# unpack skip. For an incremental rebuild,
 # briefly restore the previous patch level so every prerequisite can still be
 # checked/applied in order. Never treat a failed old reverse-check as evidence
 # that those overwritten hunks need to be applied over the final source.
@@ -38,7 +39,8 @@ depth_sampling_patch="$android_dir/angle-webgpu/0037-sample-webgpu-depth-without
 switch_default_patch="$android_dir/angle-webgpu/0038-complete-wgsl-switch-default.patch"
 readonly_depth_patch="$android_dir/angle-webgpu/0039-preserve-readonly-depth-stencil-passes.patch"
 uniform_tail_patch="$android_dir/angle-webgpu/0040-preserve-logical-uniform-block-size.patch"
-for patch in "$uniform_tail_patch" "$readonly_depth_patch" "$switch_default_patch" "$depth_sampling_patch" "$texture_binding_patch" "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
+unpack_skip_patch="$android_dir/angle-webgpu/0041-preserve-webgpu-unpack-skip.patch"
+for patch in "$unpack_skip_patch" "$uniform_tail_patch" "$readonly_depth_patch" "$switch_default_patch" "$depth_sampling_patch" "$texture_binding_patch" "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
     if git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply --reverse "$patch"
     fi
@@ -82,7 +84,8 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$depth_sampling_patch" \
              "$switch_default_patch" \
              "$readonly_depth_patch" \
-             "$uniform_tail_patch"; do
+             "$uniform_tail_patch" \
+             "$unpack_skip_patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi

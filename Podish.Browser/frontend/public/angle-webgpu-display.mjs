@@ -1,3 +1,4 @@
+import { BrowserGlesContract, PgOp, GlToken } from './gles-contract.mjs';
 import { invokeGles, CLIENT_INDEX_RANGE, GlesSyncGroup } from './angle-webgpu-gles.mjs';
 
 const shader = `
@@ -118,15 +119,15 @@ export async function createGpuDisplay(angle, canvas) {
         },
 
         async submitFence(op, current, draw, read, id, completion) {
-            if (op === 5)
+            if (op === BrowserGlesContract.DisplayPresentAsync)
                 return await this.present(id, completion) ? 0 : -2;
             if (!current || angle._podish_angle_webgpu_current(
                 current, buffers.get(draw)?.surface ?? 0, buffers.get(read)?.surface ?? 0) !== 0)
-                return -0x3009;
+                return -GlToken.EGL_BAD_MATCH;
             await angle._GL_Flush();
-            if (op === 21)
+            if (op === PgOp.PG_FINISH_ANDROID_BUFFER)
                 angle._podish_angle_webgpu_current(current, 0, 0);
-            else if (op !== 24)
+            else if (op !== PgOp.PG_CREATE_GPU_FENCE)
                 return -2;
             observeCompletion(completion);
             return 0;
@@ -148,26 +149,26 @@ export async function createGpuDisplay(angle, canvas) {
             const makeCurrent = () => angle._podish_angle_webgpu_current(
                 current, buffers.get(draw)?.surface ?? 0, buffers.get(read)?.surface ?? 0) === 0;
             switch (op) {
-                case 2: {
+                case PgOp.PG_CREATE_CONTEXT: {
                     const created = angle._podish_angle_webgpu_create_context(args[2] || 2, args[0]);
                     if (created)
                         contextSyncs.set(created, contextSyncs.get(args[0]) ?? new GlesSyncGroup(device.queue));
                     return created;
                 }
-                case 3:
+                case PgOp.PG_DESTROY_CONTEXT:
                     if (angle._podish_angle_webgpu_destroy_context(args[0]) !== 0)
-                        return -0x3006;
+                        return -GlToken.EGL_BAD_CONTEXT;
                     contextSyncs.delete(args[0]); // last reference drops the group's sync records
                     return 0;
-                case 6:
-                    return makeCurrent() ? 0 : -0x3009;
-                case 14:
-                    return angle._podish_angle_webgpu_destroy_image(args[0]) === 0 ? 0 : -0x300c;
-                case 20:
+                case PgOp.PG_MAKE_CURRENT:
+                    return makeCurrent() ? 0 : -GlToken.EGL_BAD_MATCH;
+                case PgOp.PG_DESTROY_IMAGE:
+                    return angle._podish_angle_webgpu_destroy_image(args[0]) === 0 ? 0 : -GlToken.EGL_BAD_PARAMETER;
+                case PgOp.PG_IMPORT_ANDROID_BUFFER:
                     return angle._podish_angle_webgpu_image(buffers.get(args[0]).handle);
-                case 21:
+                case PgOp.PG_FINISH_ANDROID_BUFFER:
                     if (!makeCurrent())
-                        return -0x3009;
+                        return -GlToken.EGL_BAD_MATCH;
                     await angle._GL_Flush();
                     angle._podish_angle_webgpu_current(current, 0, 0);
                     await device.queue.onSubmittedWorkDone();
@@ -175,8 +176,8 @@ export async function createGpuDisplay(angle, canvas) {
                 default:
                     if (!current || !makeCurrent())
                         return -6; // ENXIO
-                    if (op === 15 || op === 16) {
-                        angle._podish_angle_webgpu_target_image(op === 15, args[0], args[1]);
+                    if (op === PgOp.PG_IMAGE_RENDERBUFFER || op === PgOp.PG_IMAGE_TEXTURE) {
+                        angle._podish_angle_webgpu_target_image(op === PgOp.PG_IMAGE_RENDERBUFFER, args[0], args[1]);
                         return 0;
                     }
                     if (op !== CLIENT_INDEX_RANGE && !commands[op] && !unsupported.has(op)) {

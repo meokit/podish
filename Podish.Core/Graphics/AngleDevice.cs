@@ -5,6 +5,8 @@ using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
+using static Podish.Core.Graphics.GlesOp;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
@@ -12,7 +14,7 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class AngleDevice : IDisposable
 {
     internal const string Name = "podish-gles";
-    private const uint RequestV1 = 0xC0285047, RequestV2 = GeneratedGlesAbi.Ioctl32, Request64 = GeneratedGlesAbi.Ioctl64;
+    private const uint RequestV1 = GeneratedGlesAbi.IoctlLegacy32, RequestV2 = GeneratedGlesAbi.Ioctl32, Request64 = GeneratedGlesAbi.Ioctl64;
     private const uint Abi = 2;
     private const int MaxObjects = 64;
     private const int MaxSurfacePixels = 2 * FramebufferDevice.DimensionLimit * FramebufferDevice.DimensionLimit;
@@ -20,12 +22,29 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
     private enum EglOperation : uint
     {
-        Initialize = 1, CreateContext, DestroyContext, CreateSurface, DestroySurface,
-        MakeCurrent, Present, ResizeSurface, FramebufferSize, ReleaseThread, SwapBuffers, CreateGbmSurface,
-        ImportImage, DestroyImage, ImageRenderbuffer, ImageTexture, PresentWaylandGpu,
-        CreateAndroidWindow, BindAndroidBuffer, ImportAndroidBuffer, FinishAndroidBuffer,
-        // 22/23 are reserved generated string-address operations.
-        CreateGpuFence = GeneratedGlesAbi.CreateGpuFence, ValidateGpuFence = GeneratedGlesAbi.ValidateGpuFence
+        Initialize = PgOp.PG_INIT,
+        CreateContext = PgOp.PG_CREATE_CONTEXT,
+        DestroyContext = PgOp.PG_DESTROY_CONTEXT,
+        CreateSurface = PgOp.PG_CREATE_SURFACE,
+        DestroySurface = PgOp.PG_DESTROY_SURFACE,
+        MakeCurrent = PgOp.PG_MAKE_CURRENT,
+        Present = PgOp.PG_FRAME,
+        ResizeSurface = PgOp.PG_RESIZE_SURFACE,
+        FramebufferSize = PgOp.PG_FB_SIZE,
+        ReleaseThread = PgOp.PG_RELEASE_THREAD,
+        SwapBuffers = PgOp.PG_SWAP,
+        CreateGbmSurface = PgOp.PG_CREATE_GBM_SURFACE,
+        ImportImage = PgOp.PG_IMPORT_IMAGE,
+        DestroyImage = PgOp.PG_DESTROY_IMAGE,
+        ImageRenderbuffer = PgOp.PG_IMAGE_RENDERBUFFER,
+        ImageTexture = PgOp.PG_IMAGE_TEXTURE,
+        PresentWaylandGpu = PgOp.PG_PRESENT_WAYLAND_GPU,
+        CreateAndroidWindow = PgOp.PG_CREATE_ANDROID_WINDOW,
+        BindAndroidBuffer = PgOp.PG_BIND_ANDROID_BUFFER,
+        ImportAndroidBuffer = PgOp.PG_IMPORT_ANDROID_BUFFER,
+        FinishAndroidBuffer = PgOp.PG_FINISH_ANDROID_BUFFER,
+        CreateGpuFence = PgOp.PG_CREATE_GPU_FENCE,
+        ValidateGpuFence = PgOp.PG_VALIDATE_GPU_FENCE
     }
 
     private readonly HostGlLibrary _angle;
@@ -184,7 +203,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         pending = null;
         finish = null;
         var guest = new GuestMemory(task);
-        Span<ulong> wire = stackalloc ulong[1 + 11];
+        Span<ulong> wire = stackalloc ulong[1 + GeneratedGlesAbi.ArgumentWords];
         try
         {
             wire.Clear();
@@ -193,7 +212,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                 guest.Read(address, MemoryMarshal.AsBytes(wire));
             else
             {
-                Span<uint> narrow = stackalloc uint[extended ? 12 : 10];
+                Span<uint> narrow = stackalloc uint[extended ? 1 + GeneratedGlesAbi.ArgumentWords : 10];
                 guest.Read(address, MemoryMarshal.AsBytes(narrow));
                 for (int i = 0; i < narrow.Length; ++i) wire[i] = narrow[i];
             }
@@ -218,8 +237,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                         return -(int)Errno.ENXIO;
                     var context = session.Contexts[current.Context];
                     // Explicit synchronization must cover all accepted reads.
-                    // 156=glReadPixels, 276=glFenceSync, 280=glWaitSync.
-                    if (op is GlFinish or GlFlush or 156 or 276 or GlClientWaitSync or 280)
+                    if (op is GlFinish or GlFlush or GlReadPixels or GlFenceSync or GlClientWaitSync or GlWaitSync)
                         FlushAliasBatch("sync");
                     try
                     {
@@ -253,7 +271,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                     }
                     catch (GuestTransferException ex) when (ex.Errno != Errno.EFAULT)
                     {
-                        Flag(context, ex.Errno == Errno.E2BIG ? 0x0505u : InvalidValue);
+                        Flag(context, ex.Errno == Errno.E2BIG ? (uint)GL_OUT_OF_MEMORY : InvalidValue);
                         value = 0;
                     }
                 }
@@ -319,12 +337,12 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         switch ((EglOperation)op)
         {
             case EglOperation.Initialize: // Initialize and negotiate the wire ABI.
-                if (a[0] == 1) return _angle.IsZink || _linearWayland || guest.Wide ? -0x3001 : 1;
+                if (a[0] == 1) return _angle.IsZink || _linearWayland || guest.Wide ? -EGL_NOT_INITIALIZED : 1;
                 if (a[0] != Abi) return -(int)Errno.EINVAL;
                 int renderable = HostGlLibrary.Es2Bit | (_angle.SupportsEs3 ? HostGlLibrary.Es3Bit : 0);
                 // Optional appended outputs understood by new guest EGL glue.
                 // Reject old adapters for restricted or linear presentation profiles.
-                if (((_angle.IsZink || _linearWayland || guest.Wide) && (a.Pointer(2) == 0 || a.Pointer(3) == 0)) || (_linearWayland && a.Pointer(4) == 0)) return -0x3001;
+                if (((_angle.IsZink || _linearWayland || guest.Wide) && (a.Pointer(2) == 0 || a.Pointer(3) == 0)) || (_linearWayland && a.Pointer(4) == 0)) return -EGL_NOT_INITIALIZED;
                 guest.Write(a.Pointer(1), MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in renderable)));
                 if (a.Pointer(2) != 0)
                 {
@@ -360,23 +378,23 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                 }
                 return (int)Abi;
             case EglOperation.CreateContext:
-                if (a[4] > 1 || (a[4] == 1 && (!OpaquePbuffer || a[1] != 0))) return -0x3005;
+                if (a[4] > 1 || (a[4] == 1 && (!OpaquePbuffer || a[1] != 0))) return -EGL_BAD_CONFIG;
                 return CreateContext(session, a[0], a[1] != 0, a[2], a[3], guest.Wide, a[4] == 1);
             case EglOperation.DestroyContext: return DeleteContext(session, a[0]);
             case EglOperation.CreateSurface:
-                if (a[3] > 1 || (a[3] == 1 && !OpaquePbuffer)) return -0x3005;
-                if (a[3] == 1 && a[2] != Pbuffer) return -0x3009;
-                return a[2] == AndroidWindow ? -0x3004 : CreateSurface(session, (int)a[0], (int)a[1], a[2], a[3] == 1);
+                if (a[3] > 1 || (a[3] == 1 && !OpaquePbuffer)) return -EGL_BAD_CONFIG;
+                if (a[3] == 1 && a[2] != Pbuffer) return -EGL_BAD_MATCH;
+                return a[2] == AndroidWindow ? -EGL_BAD_ATTRIBUTE : CreateSurface(session, (int)a[0], (int)a[1], a[2], a[3] == 1);
             case EglOperation.DestroySurface: return DeleteSurface(session, a[0]);
             case EglOperation.MakeCurrent: return SetCurrent(session, task, new Binding(a[0], a[1], a[2]));
             case EglOperation.Present: return Present(session, task, a[0], a.Pointer(1), a[2], guest);
             case EglOperation.ResizeSurface:
                 if (session.Surfaces.TryGetValue(a[0], out var resizing) && resizing.Kind == AndroidWindow)
-                    return -0x300D; // only a validated dequeued PGR1 slot can resize an Android surface
+                    return -EGL_BAD_SURFACE; // only a validated dequeued PGR1 slot can resize an Android surface
                 return ResizeSurface(session, task, a[0], (int)a[1], (int)a[2]);
             case EglOperation.FramebufferSize:
             {
-                if (_fb == null) return -0x300B;
+                if (_fb == null) return -EGL_BAD_NATIVE_WINDOW;
                 var (width, height) = _fb.VisibleSize;
                 Span<int> size = [width, height];
                 guest.Write(a.Pointer(0), MemoryMarshal.AsBytes(size));
@@ -397,11 +415,11 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                     return Bind(session, imageBinding) ? AttachLinearImage(readContext, session, a[0], a[1]) : 0;
                 return BindImageTexture(session, task, a[0], a[1]);
             case EglOperation.ValidateGpuFence when LinearWriter && _angle.SupportsLinearFence && guest.Wide:
-                return VirtualGpuSyncFile.IsFenceFd(task, (int)a[0]) ? 1 : -0x300C;
+                return VirtualGpuSyncFile.IsFenceFd(task, (int)a[0]) ? 1 : -EGL_BAD_PARAMETER;
             case EglOperation.ImportAndroidBuffer when LinearReader && guest.Wide:
                 return ImportAndroidImage(session, task, a, guest);
             case EglOperation.CreateAndroidWindow when LinearAndroid && guest.Wide:
-                if (a[2] > 1 || (a[2] == 1 && !OpaqueAndroid)) return -0x3005;
+                if (a[2] > 1 || (a[2] == 1 && !OpaqueAndroid)) return -EGL_BAD_CONFIG;
                 return CreateSurface(session, (int)a[0], (int)a[1], AndroidWindow, a[2] == 1);
             case EglOperation.BindAndroidBuffer when LinearAndroid && guest.Wide:
                 return AcquireAndroidBuffer(session, task, a, guest);
@@ -412,36 +430,36 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
     private int CreateContext(Session session, uint share, bool managed, uint version, uint flags, bool wide, bool opaque)
     {
-        if (session.Contexts.Count >= MaxObjects) return -0x3003; // EGL_BAD_ALLOC
+        if (session.Contexts.Count >= MaxObjects) return -EGL_BAD_ALLOC;
         if (version == 0) version = 2; // Older guest libraries leave this word zero.
-        if (version is not (2 or 3) || (version == 3 && !_angle.SupportsEs3)) return -0x3009;
-        if ((flags & ~1u) != 0) return -0x3004;
+        if (version is not (2 or 3) || (version == 3 && !_angle.SupportsEs3)) return -EGL_BAD_MATCH;
+        if ((flags & ~(uint)EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR) != 0) return -EGL_BAD_ATTRIBUTE;
         ShareGroup? shareGroup = null;
         nint shared = 0;
         if (share != 0)
         {
-            if (!session.Contexts.TryGetValue(share, out var other) || other.Deleted) return -0x3006;
-            if (managed || other.Managed != null) return -0x3009;
-            if (LinearReader && ((other.LinearReader != null) != wide)) return -0x3009;
+            if (!session.Contexts.TryGetValue(share, out var other) || other.Deleted) return -EGL_BAD_CONTEXT;
+            if (managed || other.Managed != null) return -EGL_BAD_MATCH;
+            if (LinearReader && ((other.LinearReader != null) != wide)) return -EGL_BAD_MATCH;
             shared = other.Handle;
             shareGroup = other.Shared;
         }
         if (managed)
         {
-            if (_angle.IsZink) return -0x3009;
-            if (_managedOwner != null) return -0x3002;
+            if (_angle.IsZink) return -EGL_BAD_MATCH;
+            if (_managedOwner != null) return -EGL_BAD_ACCESS;
             shared = _kms?.TextureContext() ?? 0;
-            if (shared == 0) return -0x3009;
+            if (shared == 0) return -EGL_BAD_MATCH;
         }
         int* attributes = stackalloc int[]
         {
-            0x3098, managed ? 3 : (int)version, 0x30FB, 0, 0x30FC, (int)flags,
-            0x3483, 0, 0x3453, 1, 0x3038,
+            EGL_CONTEXT_CLIENT_VERSION, managed ? 3 : (int)version, EGL_CONTEXT_MINOR_VERSION_KHR, 0, EGL_CONTEXT_FLAGS_KHR, (int)flags,
+            EGL_CONTEXT_OPENGL_BACKWARDS_COMPATIBLE_ANGLE, 0, EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE, 1, EGL_NONE,
         };
         if (_angle.IsZink)
         {
             // Mesa does not accept ANGLE-specific context attributes.
-            attributes[6] = 0x3038; // EGL_NONE
+            attributes[6] = EGL_NONE;
             if (!_angle.BindGlesApi()) return AngleError();
         }
         var handle = _angle.CreateContext(_angle.Display, opaque ? _angle.OpaquePbufferConfig : Config, shared, attributes);
@@ -462,11 +480,11 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
     private int CreateSurface(Session session, int width, int height, uint kind, bool opaque = false)
     {
-        if (session.Surfaces.Count >= MaxObjects) return -0x3003;
-        if ((_angle.IsZink || _linearWayland) && kind != Pbuffer && !(kind == Wayland && _linearWayland) && !(kind == AndroidWindow && LinearAndroid)) return -0x3009; // EGL_BAD_MATCH
-        if (!ValidSize(width, height) || (kind > FbdevPbuffer && kind != AndroidWindow)) return -0x3004; // EGL_BAD_ATTRIBUTE
-        if (kind is Fbdev or FbdevPbuffer && _fb == null) return -0x300B;
-        if (!FitsSurfaceBudget(width, height)) return -0x3003;
+        if (session.Surfaces.Count >= MaxObjects) return -EGL_BAD_ALLOC;
+        if ((_angle.IsZink || _linearWayland) && kind != Pbuffer && !(kind == Wayland && _linearWayland) && !(kind == AndroidWindow && LinearAndroid)) return -EGL_BAD_MATCH;
+        if (!ValidSize(width, height) || (kind > FbdevPbuffer && kind != AndroidWindow)) return -EGL_BAD_ATTRIBUTE;
+        if (kind is Fbdev or FbdevPbuffer && _fb == null) return -EGL_BAD_NATIVE_WINDOW;
+        if (!FitsSurfaceBudget(width, height)) return -EGL_BAD_ALLOC;
         var handle = NewPbuffer(width, height, opaque);
         if (handle == 0) return AngleError();
         var id = session.NextId++;
@@ -476,7 +494,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
     private int DeleteContext(Session session, uint id)
     {
-        if (!session.Contexts.TryGetValue(id, out var context) || context.Deleted) return -0x3006;
+        if (!session.Contexts.TryGetValue(id, out var context) || context.Deleted) return -EGL_BAD_CONTEXT;
         context.Deleted = true;
         if (!session.Bindings.Values.Any(binding => binding.Context == id))
             FreeContext(session, id);
@@ -485,7 +503,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
     private int DeleteSurface(Session session, uint id)
     {
-        if (!session.Surfaces.TryGetValue(id, out var surface) || surface.Deleted) return -0x300D;
+        if (!session.Surfaces.TryGetValue(id, out var surface) || surface.Deleted) return -EGL_BAD_SURFACE;
         surface.Deleted = true;
         if (!session.Bindings.Values.Any(binding => binding.Draw == id || binding.Read == id))
             FreeSurface(session, id);
@@ -535,22 +553,22 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         if (binding.Context != 0)
         {
             if (!session.Contexts.TryGetValue(binding.Context, out var context) ||
-                (context.Deleted && binding.Context != previous.Context)) return -0x3006;
+                (context.Deleted && binding.Context != previous.Context)) return -EGL_BAD_CONTEXT;
             if (!AvailableSurface(session, binding.Draw, previous) ||
-                !AvailableSurface(session, binding.Read, previous)) return -0x300D;
+                !AvailableSurface(session, binding.Read, previous)) return -EGL_BAD_SURFACE;
             if ((binding.Draw != 0 && session.Surfaces[binding.Draw].Opaque != context.Opaque) ||
                 (binding.Read != 0 && session.Surfaces[binding.Read].Opaque != context.Opaque))
-                return -0x3009; // EGL_BAD_MATCH
+                return -EGL_BAD_MATCH;
             foreach (var (otherTask, other) in session.Bindings)
             {
                 if (otherTask == task) continue;
                 if (other.Context == binding.Context ||
                     (binding.Draw != 0 && (other.Draw == binding.Draw || other.Read == binding.Draw)) ||
                     (binding.Read != 0 && (other.Draw == binding.Read || other.Read == binding.Read)))
-                    return -0x3002; // EGL_BAD_ACCESS
+                    return -EGL_BAD_ACCESS;
             }
         }
-        else if (binding.Draw != 0 || binding.Read != 0) return -0x3009;
+        else if (binding.Draw != 0 || binding.Read != 0) return -EGL_BAD_MATCH;
 
         if (!Bind(session, binding)) return AngleError();
         if (binding.Context == 0)
@@ -625,11 +643,11 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private int ResizeSurface(Session session, FiberTask task, uint id, int width, int height)
     {
         if (!session.Surfaces.TryGetValue(id, out var surface) || surface.Kind is Pbuffer or FbdevPbuffer or Gbm)
-            return -0x300D;
-        if (!ValidSize(width, height)) return -0x3004;
-        if (!FitsSurfaceBudget(width, height, surface)) return -0x3003;
+            return -EGL_BAD_SURFACE;
+        if (!ValidSize(width, height)) return -EGL_BAD_ATTRIBUTE;
+        if (!FitsSurfaceBudget(width, height, surface)) return -EGL_BAD_ALLOC;
         if (session.Bindings.Any(entry => entry.Key != task && (entry.Value.Draw == id || entry.Value.Read == id)))
-            return -0x3002;
+            return -EGL_BAD_ACCESS;
         if (width == surface.Width && height == surface.Height) return 0;
         var old = surface.Handle;
         var replacement = NewPbuffer(width, height, surface.Opaque);
@@ -661,7 +679,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
     private nint NewPbuffer(int width, int height, bool opaque = false)
     {
-        int* attributes = stackalloc int[] { 0x3057, width, 0x3056, height, 0x3038 };
+        int* attributes = stackalloc int[] { EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE };
         return _angle.CreatePbufferSurface(_angle.Display, opaque ? _angle.OpaquePbufferConfig : Config, attributes);
     }
 
@@ -669,29 +687,29 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     {
         if (!session.Surfaces.TryGetValue(id, out var surface) || surface.Kind != Wayland ||
             !session.Bindings.TryGetValue(task, out var binding) || binding.Draw != id)
-            return -0x300D;
-        if (_kms == null) return -0x300D;
+            return -EGL_BAD_SURFACE;
+        if (_kms == null) return -EGL_BAD_SURFACE;
         var file = task.Process.Syscalls.GetFD(fd, task);
         if (DrmCardInode.GetGpuPrimeBuffer(file, (uint)surface.Width, (uint)surface.Height, pitch, 0x34325258)
                 is not KmsEglOutput.TextureBo buffer || buffer.Owner != _kms || buffer.InUse)
-            return -0x300C;
+            return -EGL_BAD_PARAMETER;
         if (!Bind(session, binding)) return AngleError();
-        if (!_kms.CopyWaylandFrame(surface.Handle, buffer)) return -0x3002;
+        if (!_kms.CopyWaylandFrame(surface.Handle, buffer)) return -EGL_BAD_ACCESS;
         return _angle.SwapBuffers(_angle.Display, surface.Handle) != 0 ? 0 : AngleError();
     }
 
     private int Present(Session session, FiberTask task, uint id, ulong output, uint length, GuestMemory guest)
     {
-        if (!session.Surfaces.TryGetValue(id, out var surface)) return -0x300D;
+        if (!session.Surfaces.TryGetValue(id, out var surface)) return -EGL_BAD_SURFACE;
         if (!session.Bindings.TryGetValue(task, out var binding) || binding.Draw != id)
-            return -0x300D;
-        if ((_angle.IsZink || _linearWayland) && surface.Kind != Pbuffer) return -0x3009; // no CPU fallback
+            return -EGL_BAD_SURFACE;
+        if ((_angle.IsZink || _linearWayland) && surface.Kind != Pbuffer) return -EGL_BAD_MATCH; // no CPU fallback
         if (!Bind(session, binding)) return AngleError();
         if (surface.Buffers is { } buffers) return SwapGbmSurface(session, binding, surface, buffers);
         if (surface.Kind != Pbuffer)
         {
             var size = surface.Width * surface.Height * 4;
-            if (surface.Kind == Wayland && (output == 0 || length < size)) return -0x300C;
+            if (surface.Kind == Wayland && (output == 0 || length < size)) return -EGL_BAD_PARAMETER;
             var pixels = ArrayPool<byte>.Shared.Rent(size);
             try
             {
@@ -703,7 +721,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                 {
                     if (!_fb!.TryPresentRgba(pixels.AsSpan(0, size), surface.Width, surface.Height,
                             scale: surface.Kind == FbdevPbuffer))
-                        return -0x300B;
+                        return -EGL_BAD_NATIVE_WINDOW;
                 }
                 else
                 {
@@ -723,7 +741,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                                 dst[x + 3] = 0xff;
                             }
                             var offset = (ulong)output + (ulong)(y * stride);
-                            if (offset > uint.MaxValue) return -0x300C;
+                            if (offset > uint.MaxValue) return -EGL_BAD_PARAMETER;
                             guest.Write((uint)offset, dst);
                         }
                     }
@@ -741,21 +759,21 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         var read = (delegate* unmanaged[Cdecl]<int, int, int, int, uint, uint, void*, void>)Gl("glReadPixels");
         var store = (delegate* unmanaged[Cdecl]<uint, int, void>)Gl("glPixelStorei");
         var es3 = context.Version >= 3 || context.Managed != null;
-        var target = es3 ? ReadFramebuffer : 0x8D40;
-        var framebuffer = (uint)GetInteger(es3 ? ReadFramebufferBinding : 0x8CA6);
+        var target = es3 ? ReadFramebuffer : GL_FRAMEBUFFER;
+        var framebuffer = (uint)GetInteger(es3 ? ReadFramebufferBinding : GL_FRAMEBUFFER_BINDING);
         if (framebuffer != 0) bindFramebuffer(target, 0);
 
         Span<(uint Parameter, int Previous)> pack = stackalloc (uint, int)[es3 ? 4 : 1];
         pack[0] = (PackAlignment, GetInteger(PackAlignment));
         if (es3)
         {
-            pack[1] = (0x0D02, GetInteger(0x0D02)); // PACK_ROW_LENGTH
-            pack[2] = (0x0D03, GetInteger(0x0D03)); // PACK_SKIP_ROWS
-            pack[3] = (0x0D04, GetInteger(0x0D04)); // PACK_SKIP_PIXELS
+            pack[1] = (GL_PACK_ROW_LENGTH, GetInteger(GL_PACK_ROW_LENGTH)); // PACK_ROW_LENGTH
+            pack[2] = (GL_PACK_SKIP_ROWS, GetInteger(GL_PACK_SKIP_ROWS)); // PACK_SKIP_ROWS
+            pack[3] = (GL_PACK_SKIP_PIXELS, GetInteger(GL_PACK_SKIP_PIXELS)); // PACK_SKIP_PIXELS
         }
         var bindBuffer = (delegate* unmanaged[Cdecl]<uint, uint, void>)Gl("glBindBuffer");
         var pixelBuffer = es3 ? (uint)GetInteger(PixelPackBufferBinding) : 0;
-        var readBuffer = es3 ? (uint)GetInteger(0x0C02) : 0x0405; // READ_BUFFER defaults to BACK
+        var readBuffer = es3 ? (uint)GetInteger(GL_READ_BUFFER) : GL_BACK; // READ_BUFFER defaults to BACK
         var selectReadBuffer = es3 ? (delegate* unmanaged[Cdecl]<uint, void>)Gl("glReadBuffer") : null;
         try
         {
@@ -765,15 +783,15 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                 if (previous != desired) store(parameter, desired);
             }
             if (pixelBuffer != 0) bindBuffer(PixelPackBuffer, 0);
-            if (readBuffer != 0x0405) selectReadBuffer(0x0405);
+            if (readBuffer != GL_BACK) selectReadBuffer(GL_BACK);
             // A failed read must never copy another frame from a pooled buffer into a guest.
             pixels.Clear();
             fixed (byte* ptr = pixels)
-                read(0, 0, surface.Width, surface.Height, 0x1908, 0x1401, ptr);
+                read(0, 0, surface.Width, surface.Height, GL_RGBA, GL_UNSIGNED_BYTE, ptr);
         }
         finally
         {
-            if (readBuffer != 0x0405) selectReadBuffer(readBuffer);
+            if (readBuffer != GL_BACK) selectReadBuffer(readBuffer);
             if (pixelBuffer != 0) bindBuffer(PixelPackBuffer, pixelBuffer);
             foreach (var (parameter, previous) in pack)
                 if (previous != (parameter == PackAlignment ? 4 : 0)) store(parameter, previous);
@@ -784,7 +802,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private int AngleError()
     {
         var error = _angle.GetError();
-        return error == 0x3000 ? -0x3002 : -error;
+        return error == EGL_SUCCESS ? -EGL_BAD_ACCESS : -error;
     }
 
     private bool FitsSurfaceBudget(int width, int height, Surface? replaced = null)
