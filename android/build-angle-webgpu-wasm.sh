@@ -41,7 +41,8 @@ readonly_depth_patch="$android_dir/angle-webgpu/0039-preserve-readonly-depth-ste
 uniform_tail_patch="$android_dir/angle-webgpu/0040-preserve-logical-uniform-block-size.patch"
 unpack_skip_patch="$android_dir/angle-webgpu/0041-preserve-webgpu-unpack-skip.patch"
 astc_patch="$android_dir/angle-webgpu/0042-enable-native-webgpu-astc-ldr.patch"
-for patch in "$astc_patch" "$unpack_skip_patch" "$uniform_tail_patch" "$readonly_depth_patch" "$switch_default_patch" "$depth_sampling_patch" "$texture_binding_patch" "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
+mapped_write_patch="$android_dir/angle-webgpu/0043-write-tight-rgba8-to-webgpu-mapped-range.patch"
+for patch in "$mapped_write_patch" "$astc_patch" "$unpack_skip_patch" "$uniform_tail_patch" "$readonly_depth_patch" "$switch_default_patch" "$depth_sampling_patch" "$texture_binding_patch" "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
     if git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply --reverse "$patch"
     fi
@@ -87,7 +88,8 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$readonly_depth_patch" \
              "$uniform_tail_patch" \
              "$unpack_skip_patch" \
-             "$astc_patch"; do
+             "$astc_patch" \
+             "$mapped_write_patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi

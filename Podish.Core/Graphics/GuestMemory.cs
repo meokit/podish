@@ -90,6 +90,9 @@ internal sealed class GuestMemory(FiberTask task)
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
         return null;
 #else
+        // A single native span may never cross pool allocation boundaries.
+        // Avoid translating and pinning a prefix when contiguity is impossible.
+        if (contiguous && length > BackingPagePool.PooledSegmentBytes) return null;
         if (length <= 0 || length > MaxTransfer || !ValidRange(address, length) ||
             !task.CPU.IsUserRange(address, (uint)length)) return null;
         using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(task.CPU);
