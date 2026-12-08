@@ -135,6 +135,7 @@ def main():
     sources = read_angle_sources(args.angle, args.native_out)
     # Compile the internal index-range helper with the same ANGLE context ABI.
     sources[Path(__file__).resolve().with_name("host-client-index.cpp")] = sources[args.angle / "src/libANGLE/Context.cpp"]
+    sources[Path(__file__).resolve().with_name("host-upload.cpp")] = sources[args.angle / "src/libANGLE/Context.cpp"]
     sources[generate_proc_table(args.angle, args.native_out, args.emdawn_gen, args.wasm_out)] = []
     generate_ninja(sources, args.angle, args.native_out, args.emdawn_gen, args.wasm_out)
 

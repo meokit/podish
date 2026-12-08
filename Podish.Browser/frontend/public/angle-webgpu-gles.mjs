@@ -161,6 +161,45 @@ export class GlesSyncGroup {
     }
 }
 
+// A single opaque, host-only source for the active ANGLE call. The normal
+// allocation route remains available until the private entry starts executing.
+let externalUploadToken = 0;
+async function tryExternalTextureUpload(angle, name, args, payload) {
+    if (angle.podishExternalUpload !== undefined)
+        return -5; // never nest a host source invocation
+    if (typeof angle._podish_angle_webgpu_upload_2d !== 'function' ||
+        typeof SharedArrayBuffer !== 'function' || !(payload.buffer instanceof SharedArrayBuffer) ||
+        typeof GPUBuffer !== 'function' || typeof GPUBufferUsage !== 'object' ||
+        payload.length < 4096 || payload.length > 64 * 1024 * 1024 ||
+        args[10] || args[0] !== GlToken.GL_TEXTURE_2D || args[6] !== GlToken.GL_RGBA ||
+        args[7] !== GlToken.GL_UNSIGNED_BYTE)
+        return null;
+    const sub = name === 'glTexSubImage2D';
+    const width = args[sub ? 4 : 3], height = args[sub ? 5 : 4];
+    if (!width || !height || width > 0x7fffffff || height > 0x7fffffff ||
+        width * height * 4 !== payload.length)
+        return null;
+    if (!sub && args[2] !== GlToken.GL_RGBA && args[2] !== GlToken.GL_RGBA8)
+        return null;
+
+    externalUploadToken = (externalUploadToken + 1) >>> 0 || 1;
+    const source = { token: externalUploadToken, payload, claimed: false };
+    angle.podishExternalUpload = source;
+    try {
+        const status = await angle._podish_angle_webgpu_upload_2d(sub ? 1 : 0, args[0], args[1],
+            sub ? 0 : args[2], sub ? args[2] : 0, sub ? args[3] : 0, width, height,
+            sub ? 0 : args[5], args[6], args[7], source.token, payload.length);
+        // An executed call (including a GL validation error) must not repeat.
+        if (status === 1)
+            return 0;
+        if (status === 0 && !source.claimed)
+            return null;
+        return -5;
+    } finally {
+        delete angle.podishExternalUpload;
+    }
+}
+
 // The guest transport keeps addresses in the emulator. Only the staged payload
 // has an address in the ANGLE Wasm module.
 export async function invokeGles(angle, commands, op, args, payload, syncGroup = null) {
@@ -318,6 +357,12 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
             }
         }
         return await gl(...values) ?? 0;
+    }
+
+    if (name === 'glTexImage2D' || name === 'glTexSubImage2D') {
+        const external = await tryExternalTextureUpload(angle, name, args, payload);
+        if (external !== null)
+            return external;
     }
 
     const shader = name === 'glShaderSource';
