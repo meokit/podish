@@ -66,10 +66,10 @@ window.runCase = async spec => {
                 ok:probe.atMs >= lower-.1 && probe.atMs <= upper+.1});
         }
         guest.send({type:"run"});
-        result.guest = await guest.wait("result", spec.kind === "fair" ? 20000 : 12000);
+        result.guest = await guest.wait("result", ["fair","host"].includes(spec.kind) ? 20000 : 12000);
         // A success is host consumption through the normal output IRQ pump,
         // not page/guest result arrival or a manual drain.
-        if (spec.kind !== "fair") {
+        if (!["fair","host"].includes(spec.kind)) {
             result.host = (await host.wait("host-result",3000)).host;
             host.send({type:"snapshot"});
             result.host = (await host.wait("snapshot",1000)).host;
@@ -81,12 +81,21 @@ window.runCase = async spec => {
         const m = result.guest.managed;
         const fail = text => result.errors.push(text);
         if (m.kind !== spec.kind || m.count !== spec.count || m.variant !== spec.variant || m.seed !== spec.seed ||
-            m.trace !== spec.trace || m.jit !== spec.jit) fail("managed case mismatch");
+            m.trace !== spec.trace || m.jit !== spec.jit || m.mode !== (spec.mode ?? "sync")) fail("managed case mismatch");
+        if (m.mode === "sync" && m.yieldTicks.length) fail("synchronous arm yielded");
+        if (result.guest.jsYieldMs.length !== m.yieldTicks.length) fail("host and managed yield counts differ");
+        if (spec.warmup && !result.guest.warmupRaw) fail("missing warmup evidence");
         if (result.guest.inputDrops || result.guest.outputDrops || result.host.inputDrops || result.host.outputDrops) fail("SAB ring drop");
         if (spec.trace && (!m.slices.length || m.slices.some(r => ![1_000_000,250_000].includes(r.Quota)))) fail("unexpected Browser quota / no trace");
-        if (spec.kind === "fair") {
+        if (["fair","host"].includes(spec.kind)) {
             if (m.tasks.length !== spec.count || m.iterations !== spec.amount ||
                 m.tasks.some(t=>!t.exited || t.exit!==0)) fail("fixed work incomplete");
+            if (spec.kind === "host") {
+                const expected = spec.count * spec.amount;
+                if (m.hostCalls !== expected || m.hostCompleted !== expected ||
+                    m.hostPending !== (spec.variant === "marked-async" ? expected : 0))
+                    fail("host ioctl count or suspension mismatch");
+            }
         } else {
             if (m.replies !== spec.amount || result.host.receives.length !== spec.amount ||
                 result.guest.sent.length !== spec.amount || result.guest.sent.some((r,i)=>!r || r.id!==i) ||
