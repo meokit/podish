@@ -1,11 +1,13 @@
 using System.Buffers.Binary;
+using static Podish.Core.Graphics.GlesOp;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class AngleDevice
 {
-    private const uint TextureExternal = 0x8D65, TextureBindingExternal = 0x8D67, RequiredTextureUnits = 0x8D68;
-    private const int Linear = 0x2601, Nearest = 0x2600, ClampToEdge = 0x812F;
+    private const uint TextureExternal = GL_TEXTURE_EXTERNAL_OES, TextureBindingExternal = GL_TEXTURE_BINDING_EXTERNAL_OES, RequiredTextureUnits = GL_REQUIRED_TEXTURE_IMAGE_UNITS_OES;
+    private const int Linear = GL_LINEAR, Nearest = GL_NEAREST, ClampToEdge = GL_CLAMP_TO_EDGE;
 
     private sealed class ExternalTexture
     {
@@ -89,7 +91,7 @@ internal sealed unsafe partial class AngleDevice
         {
             if (((delegate* unmanaged[Cdecl]<uint, byte>)Gl("glIsTexture"))(name) != 0)
                 return Flag(context, InvalidOperation);
-            if (state.ExternalTextures.Count >= MaxObjects) return Flag(context, 0x0505);
+            if (state.ExternalTextures.Count >= MaxObjects) return Flag(context, GL_OUT_OF_MEMORY);
             // Reserve the name in ANGLE's namespace with an incomplete 2D backing.
             // Its binding stays private and the guest sees it only on the external target.
             var previous = (uint)GetInteger(TextureBinding2D);
@@ -172,7 +174,7 @@ internal sealed unsafe partial class AngleDevice
         if (texture.Sampler == 0)
         {
             var sampler = _kms!.CreateImageSampler();
-            if (sampler == 0) return Flag(context, 0x0505);
+            if (sampler == 0) return Flag(context, GL_OUT_OF_MEMORY);
             _kms.SetImageSamplerParameter(sampler, MinFilter, texture.Min);
             _kms.SetImageSamplerParameter(sampler, MagFilter, texture.Mag);
             _kms.SetImageSamplerParameter(sampler, WrapS, ClampToEdge);

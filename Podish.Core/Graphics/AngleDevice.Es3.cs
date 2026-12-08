@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
 using Fiberish.Native;
 using Microsoft.Extensions.Logging;
+using static Podish.Core.Graphics.GlesOp;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
@@ -10,12 +12,12 @@ internal sealed unsafe partial class AngleDevice
     // their actual target is transform feedback (not UBOs or occlusion).
     private static bool IsTransformFeedbackCall(uint op, GlesArgs a) => op switch
     {
-        239 or 240 or 243 or 244 or >= 296 and <= 301 => true,
-        67 or 76 or 77 or 123 or 220 or 221 or 232 or 233 or 241 or 242 or 284
-            => a[0] == 0x8C8E, // GL_TRANSFORM_FEEDBACK_BUFFER
-        267 => a[0] == 0x8C8E || a[1] == 0x8C8E, // glCopyBufferSubData
-        216 or 217 or 218 => a[0] == 0x8C88, // GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN
-        238 or 283 => a[0] is 0x8C8F or 0x8C84 or 0x8C85, // indexed TF buffer queries
+        GlBeginTransformFeedback or GlEndTransformFeedback or GlTransformFeedbackVaryings or GlGetTransformFeedbackVarying or >= GlBindTransformFeedback and <= GlResumeTransformFeedback => true,
+        GlBindBuffer or GlBufferData or GlBufferSubData or GlGetBufferParameteriv or GlUnmapBuffer or GlGetBufferPointerv or GlMapBufferRange or GlFlushMappedBufferRange or GlBindBufferRange or GlBindBufferBase or GlGetBufferParameteri64v
+            => a[0] == GL_TRANSFORM_FEEDBACK_BUFFER,
+        GlCopyBufferSubData => a[0] == GL_TRANSFORM_FEEDBACK_BUFFER || a[1] == GL_TRANSFORM_FEEDBACK_BUFFER, // glCopyBufferSubData
+        GlBeginQuery or GlEndQuery or GlGetQueryiv => a[0] == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN,
+        GlGetIntegeri_v or GlGetInteger64i_v => a[0] is GL_TRANSFORM_FEEDBACK_BUFFER_BINDING or GL_TRANSFORM_FEEDBACK_BUFFER_START or GL_TRANSFORM_FEEDBACK_BUFFER_SIZE, // indexed TF buffer queries
         _ => false,
     };
 
@@ -28,7 +30,7 @@ internal sealed unsafe partial class AngleDevice
 
     private int FenceSync(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
-        if (_nextSync > int.MaxValue) return Flag(context, 0x0505);
+        if (_nextSync > int.MaxValue) return Flag(context, GL_OUT_OF_MEMORY);
         var native = ((delegate* unmanaged[Cdecl]<uint, uint, nint>)proc)(a[0], a[1]);
         if (native == 0) return 0;
         var id = _nextSync++;
@@ -38,10 +40,10 @@ internal sealed unsafe partial class AngleDevice
 
     private int UniformBlockCount(uint program, uint index, uint pname)
     {
-        if (pname != 0x8A43) return 1; // GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES
+        if (pname != GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES) return 1;
         int count = 0;
         ((delegate* unmanaged[Cdecl]<uint, uint, uint, int*, void>)Gl("glGetActiveUniformBlockiv"))
-            (program, index, 0x8A42, &count);
+            (program, index, GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, &count);
         return Count((uint)count, 4) / 4;
     }
 
