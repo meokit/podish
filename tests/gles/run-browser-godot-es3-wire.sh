@@ -4,13 +4,14 @@
 # All generated files are confined to a fresh caller-supplied scratch dir.
 set -euo pipefail
 if [[ $# != 4 && $# != 5 ]]; then
-    echo "Usage: $0 CLI_DLL PUBLISHED_WWWROOT ANGLE_MODULE NEW_SCRATCH [large-texture|large-texture-4k|large-texture-4k-bound]" >&2
+    echo "Usage: $0 CLI_DLL PUBLISHED_WWWROOT ANGLE_MODULE NEW_SCRATCH [large-texture|large-texture-4k|large-texture-4k-bound|external-upload-validation]" >&2
     exit 2
 fi
 defines=()
 case "${5:-godot-es3}" in
     godot-es3) fixture=browser-godot-es3-wire; expected='PASS: actual Browser GLES3 wire UBO/sync/high pointers' ;;
     large-texture) fixture=browser-large-texture-wire; expected='PASS: actual Browser large RGBA8 texture wire' ;;
+    external-upload-validation) fixture=browser-external-upload-validation-wire; expected='PASS: actual Browser external texture validation wire' ;;
     large-texture-4k) fixture=browser-large-texture-wire-4k; expected='PASS: actual Browser 4096x4096 RGBA8 texture wire and bounds'; defines=(-DPODISH_LARGE_TEXTURE_4K) ;;
     large-texture-4k-bound) fixture=browser-large-texture-wire-4k-bound; expected='PASS: actual Browser 4096x4096 tight RGBA8 texture wire and bounds'; defines=(-DPODISH_LARGE_TEXTURE_4K -DPODISH_LARGE_TEXTURE_BOUND_ONLY) ;;
     *) echo "Unknown GLES wire fixture" >&2; exit 2 ;;
