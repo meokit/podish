@@ -17,7 +17,9 @@ POINTER_CALLS = {
     "glGetProgramInfoLog", "glGetProgramiv", "glGetShaderInfoLog", "glGetShaderiv", "glGetShaderPrecisionFormat",
     "glGetString", "glGetStringi", "glGetUniformLocation", "glGetVertexAttribiv", "glReadPixels", "glShaderSource", "glTexImage2D", "glTexSubImage2D",
     "glMapBufferRange", "glVertexAttribIPointer", "glVertexAttribPointer",
-    # Reviewed ES3 staging. Do not export compression, query-result, program-binary
+    "glCompressedTexImage2D", "glCompressedTexSubImage2D",
+    "glCompressedTexImage3D", "glCompressedTexSubImage3D",
+    # Reviewed ES3 staging. Do not export query-result, program-binary
     # or transform-feedback array entry points backed by incomplete WebGPU implementations.
     # Query object names are real frontend state; WebGPU query results
     # remain unimplemented and must not be exposed.

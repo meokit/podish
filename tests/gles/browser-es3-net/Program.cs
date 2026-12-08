@@ -51,4 +51,12 @@ Check(BrowserGlesWire.PixelBytes(2,2,1,4,8,5,1,1,0,0) == 60,
     "small padded 2D upload span");
 Check(BrowserGlesWire.PixelBytes(4096,4096,1,8,8,0,0,0,0,0) == 128L * 1024 * 1024,
     "RGBA16F exceeds the proposed 64 MiB CPU upload bound");
+Check(BrowserGlesWire.AstcBytes(0x93b0,4096,4096,1) == 16L * 1024 * 1024, "ASTC 4x4 4096 square");
+Check(BrowserGlesWire.AstcBytes(0x93d7,4096,4096,1) == 4L * 1024 * 1024, "sRGB ASTC 8x8 4096 square");
+Check(BrowserGlesWire.AstcBytes(0x93b1,14,9,3) == 3*3*3*16, "ASTC 5x4 NPOT array");
+Check(BrowserGlesWire.AstcBytes(0x93bd,1,1,1) == 16, "ASTC tiny mip");
+Check(BrowserGlesWire.AstcBytes(0x93b0,0,1,1) == 0, "ASTC empty");
+Check(BrowserGlesWire.AstcBytes(0x93b0,-1,0,1) < 0, "ASTC negative dimension");
+Check(BrowserGlesWire.AstcBytes(0x93b0,int.MaxValue,int.MaxValue,int.MaxValue) < 0, "ASTC overflow");
+Check(BrowserGlesWire.AstcBytes(0x9274,4,4,1) < 0, "non ASTC enum");
 Console.WriteLine("EXIT 0");

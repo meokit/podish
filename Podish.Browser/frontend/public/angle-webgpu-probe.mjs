@@ -69,6 +69,8 @@ export function commandAngleWebGpuDisplay(op, id, first, second) {
 const inputOnlyGlesPayloads = new Set([
     GlesOp.GlTexImage2D, GlesOp.GlTexSubImage2D,
     GlesOp.GlTexImage3D, GlesOp.GlTexSubImage3D,
+    GlesOp.GlCompressedTexImage2D, GlesOp.GlCompressedTexSubImage2D,
+    GlesOp.GlCompressedTexImage3D, GlesOp.GlCompressedTexSubImage3D,
     GlesOp.GlBufferData, GlesOp.GlBufferSubData,
 ]);
 
@@ -81,7 +83,9 @@ export function commandAngleGles(op, context, draw, read, args, payload) {
     } catch (error) {
         // Allocation can fail on memory-constrained hosts even for a legal
         // CPU texture upload. Return ENOMEM rather than trap the guest.
-        if (error instanceof RangeError && payload.length && (op === GlesOp.GlTexImage2D || op === GlesOp.GlTexSubImage2D))
+        if (error instanceof RangeError && payload.length && (op === GlesOp.GlTexImage2D || op === GlesOp.GlTexSubImage2D ||
+            op === GlesOp.GlCompressedTexImage2D || op === GlesOp.GlCompressedTexSubImage2D ||
+            op === GlesOp.GlCompressedTexImage3D || op === GlesOp.GlCompressedTexSubImage3D))
             return -12;
         throw error;
     }
