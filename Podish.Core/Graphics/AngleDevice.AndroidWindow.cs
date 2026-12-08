@@ -1,5 +1,6 @@
 using Fiberish.Core;
 using Fiberish.VFS;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
@@ -17,20 +18,20 @@ internal sealed partial class AngleDevice
     private int AcquireAndroidBuffer(Session session, FiberTask task, GlesArgs a, GuestMemory guest)
     {
         if (!session.Surfaces.TryGetValue(a[0], out var surface) || surface.Kind != AndroidWindow || surface.Deleted)
-            return -0x300D;
-        if (surface.AndroidBuffer != null || surface.PendingPresent != null) return -0x3002;
+            return -EGL_BAD_SURFACE;
+        if (surface.AndroidBuffer != null || surface.PendingPresent != null) return -EGL_BAD_ACCESS;
         Span<byte> handle = stackalloc byte[Pgr1Layout.NativeHandleSize];
         guest.Read(a.Pointer(1), handle);
         if (!Pgr1Layout.TryParse(handle, out var metadata) ||
             !TryAndroidProducerCopyFormat(surface.Opaque, _angle.LinearAndroidFormat, metadata.Format, out uint copyFormat) ||
             metadata.Width != a[2] || metadata.Height != a[3] || metadata.PixelStride != a[4] || metadata.Format != a[5])
-            return -0x300C;
+            return -EGL_BAD_PARAMETER;
         var file = task.Process.Syscalls.PinFD(metadata.Fd, task);
-        if (file == null) return -0x300C;
+        if (file == null) return -EGL_BAD_PARAMETER;
         try
         {
             if ((file.Flags & FileFlags.O_ACCMODE) != FileFlags.O_RDWR || !SharedGpuPrime.IsLinearPrimeFile(file) ||
-                file.OpenedInode?.Size != metadata.Size) return -0x300C;
+                file.OpenedInode?.Size != metadata.Size) return -EGL_BAD_PARAMETER;
             int resized = ResizeSurface(session, task, a[0], (int)metadata.Width, (int)metadata.Height);
             if (resized < 0) return resized;
             surface.AndroidBuffer = new AndroidAcquisition(file, metadata.Pitch, copyFormat);
@@ -74,7 +75,7 @@ internal sealed partial class AngleDevice
         if (!session.Surfaces.TryGetValue(id, out var surface) || surface.Kind != AndroidWindow ||
             !session.Bindings.TryGetValue(task, out var binding) || binding.Draw != id ||
             surface.AndroidBuffer is not { } acquired)
-            return -0x300D;
+            return -EGL_BAD_SURFACE;
         // The native-window adapter has already waited for the dequeue
         // fence. Retain the exact typed open description across fd recycling.
         acquired.File.Get();

@@ -531,9 +531,9 @@ internal sealed unsafe class HostGlLibrary
     internal bool CurrentContextSupportsTransformFeedback()
     {
         int attribs = 0;
-        ((delegate* unmanaged[Cdecl]<uint, int*, void>)Gl[127 - AngleDevice.GlFirst])
+        ((delegate* unmanaged[Cdecl]<uint, int*, void>)Gl[GlesOp.GlGetIntegerv - AngleDevice.GlFirst])
             (0x8C8B, &attribs); // GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS
-        uint error = ((delegate* unmanaged[Cdecl]<uint>)Gl[124 - AngleDevice.GlFirst])();
+        uint error = ((delegate* unmanaged[Cdecl]<uint>)Gl[GlesOp.GlGetError - AngleDevice.GlFirst])();
         return error == 0 && attribs > 0;
     }
 

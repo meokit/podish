@@ -2,6 +2,8 @@ using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
+using static Podish.Core.Graphics.GlesOp;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
@@ -87,7 +89,7 @@ internal sealed unsafe partial class AngleDevice
             return Flag(context, InvalidOperation);
         var previous = state.Group.WriterTextures.GetValueOrDefault(name);
         if (previous == null && state.Group.WriterTextures.Count >= MaxObjects)
-            return Flag(context, 0x0505);
+            return Flag(context, GL_OUT_OF_MEMORY);
         if (ReferenceEquals(previous?.Image, image)) return image.Writer?.Failed == true ? Flag(context, InvalidOperation) : 0;
         var getError = (delegate* unmanaged[Cdecl]<uint>)Gl("glGetError");
         SaveNativeErrors(context, getError);
@@ -121,18 +123,18 @@ internal sealed unsafe partial class AngleDevice
             imported = _angle.ImportDrawLinear(lease);
             if (imported == 0) { Flag(context, InvalidOperation); return false; }
             var texImage = (delegate* unmanaged[Cdecl]<uint, int, int, int, int, int, uint, uint, void*, void>)Gl("glTexImage2D");
-            uint unpack = context.Version >= 3 ? (uint)GetInteger(0x88EF /* PIXEL_UNPACK_BUFFER_BINDING */) : 0;
+            uint unpack = context.Version >= 3 ? (uint)GetInteger(GL_PIXEL_UNPACK_BUFFER_BINDING /* PIXEL_UNPACK_BUFFER_BINDING */) : 0;
             var bindBuffer = (delegate* unmanaged[Cdecl]<uint, uint, void>)Gl("glBindBuffer");
-            if (unpack != 0) bindBuffer(0x88EC /* PIXEL_UNPACK_BUFFER */, 0);
+            if (unpack != 0) bindBuffer(GL_PIXEL_UNPACK_BUFFER /* PIXEL_UNPACK_BUFFER */, 0);
             try
             {
                 // Real optimal texture allocation. No guest pixel data,
                 // no readback. For this full-overwrite output profile
                 // the previous backing contents are not imported.
-                texImage(Texture2D, 0, 0x1908, (int)image.Buffer.Width, (int)image.Buffer.Height,
-                    0, 0x1908, 0x1401, null);
+                texImage(Texture2D, 0, GL_RGBA, (int)image.Buffer.Width, (int)image.Buffer.Height,
+                    0, GL_RGBA, GL_UNSIGNED_BYTE, null);
             }
-            finally { if (unpack != 0) bindBuffer(0x88EC, unpack); }
+            finally { if (unpack != 0) bindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack); }
             if (!CheckNativeError(context, getError)) return false;
             previous?.Orphan();
             source = _angle.CaptureWriteTexture(name, image.Buffer.Width, image.Buffer.Height);
@@ -182,7 +184,7 @@ internal sealed unsafe partial class AngleDevice
     {
         var state = context.LinearReader!;
         if (state.Group.WriterTextures.Count == 0) return;
-        uint draw = (uint)GetInteger(0x8CA6);
+        uint draw = (uint)GetInteger(GL_FRAMEBUFFER_BINDING);
         uint read = context.Version >= 3 ? (uint)GetInteger(ReadFramebufferBinding) : draw;
         foreach (uint name in names)
         {
@@ -281,7 +283,7 @@ internal sealed unsafe partial class AngleDevice
                 // contents are imported, so partial updates remain invalid.
                 if (a[1] != 0 || a[2] != 0 || a[3] != 0 ||
                     a[4] != upload.Buffer.Width || a[5] != upload.Buffer.Height ||
-                    a[6] != 0x1908 || a[7] != 0x1401)
+                    a[6] != GL_RGBA || a[7] != GL_UNSIGNED_BYTE)
                 { value = Flag(context, InvalidOperation); return true; }
                 value = WriteLinearImage(context, upload, op, a, guest);
                 return true;
@@ -294,7 +296,7 @@ internal sealed unsafe partial class AngleDevice
         }
 
         if (state.WriterFramebuffers.Count == 0 || !IsWriterDraw(op, a) ||
-            !state.WriterFramebuffers.TryGetValue((uint)GetInteger(0x8CA6), out var target) || target.Image is not { } image)
+            !state.WriterFramebuffers.TryGetValue((uint)GetInteger(GL_FRAMEBUFFER_BINDING), out var target) || target.Image is not { } image)
             return false;
         value = WriteLinearImage(context, image, op, a, guest);
         return true;
@@ -329,10 +331,10 @@ internal sealed unsafe partial class AngleDevice
 
     private static bool IsWriterDraw(uint op, GlesArgs a) => op switch
     {
-        GlClear => (a[0] & 0x4000) != 0,
+        GlClear => (a[0] & GL_COLOR_BUFFER_BIT) != 0,
         GlDrawArrays or GlDrawArraysInstanced or GlDrawElements or GlDrawElementsInstanced or GlDrawRangeElements => true,
-        GlBlitFramebuffer => (a[8] & 0x4000) != 0,
-        GlClearBufferfv or GlClearBufferiv or GlClearBufferuiv => a[0] == 0x1800, // GL_COLOR
+        GlBlitFramebuffer => (a[8] & GL_COLOR_BUFFER_BIT) != 0,
+        GlClearBufferfv or GlClearBufferiv or GlClearBufferuiv => a[0] == GL_COLOR,
         _ => false
     };
 
@@ -400,13 +402,13 @@ internal sealed unsafe partial class AngleDevice
     }
 
     private static int WriterFailure(Context context, bool fenceResult) =>
-        fenceResult ? -0x3002 : Flag(context, InvalidOperation);
+        fenceResult ? -EGL_BAD_ACCESS : Flag(context, InvalidOperation);
 
     private int PrepareGpuFence(Session session, FiberTask task, bool allowPending, out PendingGpuWrite? pending)
     {
         pending = null;
         if (!session.Bindings.TryGetValue(task, out var binding) || !Bind(session, binding))
-            return -0x3009;
+            return -EGL_BAD_MATCH;
         var context = session.Contexts[binding.Context];
         if (context.LinearReader?.DirtyWriter != null)
             return PrepareImageWrite(session, task, binding, context, allowPending, out pending, fenceResult: true);
@@ -414,12 +416,12 @@ internal sealed unsafe partial class AngleDevice
         {
             var completion = new GpuSubmissionCompletion(task.CommonKernel);
             int fenceFd = VirtualGpuSyncFile.CreateFenceFd(task, MergeContextPublications(context, completion.Fence));
-            if (fenceFd < 0) return -0x3003;
+            if (fenceFd < 0) return -EGL_BAD_ALLOC;
             nint nativeFence = _angle.SubmitFence();
             if (nativeFence == 0)
             {
                 task.Process.Syscalls.TryFreeFD(fenceFd, task);
-                return -0x3002;
+                return -EGL_BAD_ACCESS;
             }
             var publication = new NativePublication(completion, () => _angle.WaitFence(nativeFence), true,
                 () => { }, _logger, () => _angle.RetainUnretiredImport(nativeFence),
@@ -428,9 +430,9 @@ internal sealed unsafe partial class AngleDevice
             _logger.LogDebug("Host GL submitted asynchronous queue fence");
             return fenceFd;
         }
-        if (!_angle.RetireLinearReadBatch() || !DrainPublications(context)) return -0x3002;
+        if (!_angle.RetireLinearReadBatch() || !DrainPublications(context)) return -EGL_BAD_ACCESS;
         int fd = VirtualGpuSyncFile.CreateFenceFd(task, null);
-        return fd < 0 ? -0x3003 : fd;
+        return fd < 0 ? -EGL_BAD_ALLOC : fd;
     }
 
     private int CompleteImageWrite(Session session, FiberTask task, Context context, Binding binding, LinearImage image,
@@ -443,7 +445,7 @@ internal sealed unsafe partial class AngleDevice
         {
             var completion = new GpuSubmissionCompletion(task.CommonKernel, write);
             int asyncFd = fenceResult ? VirtualGpuSyncFile.CreateFenceFd(task, MergeContextPublications(context, completion.Fence)) : -1;
-            if (fenceResult && asyncFd < 0) { write.Dispose(); return -0x3003; }
+            if (fenceResult && asyncFd < 0) { write.Dispose(); return -EGL_BAD_ALLOC; }
             int submitted = _angle.SubmitWriteLinear(writer.Imported, writer.Source, image.Buffer, out uint format);
             if (submitted != 0)
             {
@@ -477,6 +479,6 @@ internal sealed unsafe partial class AngleDevice
         ReleaseDirtyWriter(context.LinearReader!);
         if (!fenceResult) return 0;
         int fd = VirtualGpuSyncFile.CreateFenceFd(task, null);
-        return fd < 0 ? -0x3003 : fd;
+        return fd < 0 ? -EGL_BAD_ALLOC : fd;
     }
 }

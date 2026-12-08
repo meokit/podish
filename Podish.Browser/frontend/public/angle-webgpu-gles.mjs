@@ -1,7 +1,6 @@
-const GL_EXTENSIONS = 0x1f03;
-const GL_NUM_EXTENSIONS = 0x821d;
-export const CLIENT_INDEX_RANGE = 1000;
-const CLIENT_ARRAY_TAG = 0x504f4443; // internal host transport only
+import { BrowserGlesContract, GlToken } from './gles-contract.mjs';
+export const CLIENT_INDEX_RANGE = BrowserGlesContract.ClientIndexRange;
+const CLIENT_ARRAY_TAG = BrowserGlesContract.ClientArrayTag; // internal host transport only
 
 async function clientDraw(angle, gl, values, payload) {
     const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -23,7 +22,7 @@ async function clientDraw(angle, gl, values, payload) {
     if (!query) return -12;
     let previous = 0, indices = 0, bound = false;
     try {
-        await angle._GL_GetIntegerv(0x8894, query);
+        await angle._GL_GetIntegerv(GlToken.GL_ARRAY_BUFFER_BINDING, query);
         previous = new DataView(angle.HEAPU8.buffer).getUint32(query, true);
         for (const layout of layouts) {
             layout.address = angle._malloc(layout.bytes);
@@ -39,21 +38,21 @@ async function clientDraw(angle, gl, values, payload) {
         // Native ANGLE consumes the staged client arrays while executing
         // its real draw. Guest addresses never become Wasm addresses.
         if (layouts.length) {
-            await angle._GL_BindBuffer(0x8892, 0);
+            await angle._GL_BindBuffer(GlToken.GL_ARRAY_BUFFER, 0);
             bound = true;
             for (const l of layouts)
                 await angle._GL_VertexAttribPointer(l.index,l.size,l.type,l.normalized,l.stride,l.address);
-            await angle._GL_BindBuffer(0x8892, previous);
+            await angle._GL_BindBuffer(GlToken.GL_ARRAY_BUFFER, previous);
         }
         return await gl(...values) ?? 0;
     } finally {
         if (bound) {
             // The logical client pointer remains in the guest transport.
             // Never leave a native attribute pointing at freed Wasm memory.
-            await angle._GL_BindBuffer(0x8892, 0);
+            await angle._GL_BindBuffer(GlToken.GL_ARRAY_BUFFER, 0);
             for (const l of layouts)
                 await angle._GL_VertexAttribPointer(l.index,l.size,l.type,l.normalized,l.stride,0);
-            await angle._GL_BindBuffer(0x8892, previous);
+            await angle._GL_BindBuffer(GlToken.GL_ARRAY_BUFFER, previous);
         }
         for (const l of layouts) if (l.address) angle._free(l.address);
         if (indices) angle._free(indices);
@@ -78,7 +77,7 @@ const guestExtensions = new Set([
 ]);
 
 async function getGuestExtensions(angle) {
-    const address = await angle._GL_GetString(GL_EXTENSIONS);
+    const address = await angle._GL_GetString(GlToken.GL_EXTENSIONS);
     return address ? angle.UTF8ToString(address).split(' ').filter(name => guestExtensions.has(name)) : [];
 }
 
@@ -122,13 +121,13 @@ export class GlesSyncGroup {
         const [sync, flags, timeout] = values;
         const state = this.fences.get(sync);
         const validated = await gl(state?.native ?? 0, flags, timeout);
-        if (validated === 0x911d) return validated; // GL_WAIT_FAILED
-        if (!state || state.status < 0) return 0x911d;
-        if (state.status > 0) return 0x911a; // GL_ALREADY_SIGNALED
-        if (flags & 1) await angle._GL_Flush();
-        if (state.status > 0) return 0x911c; // GL_CONDITION_SATISFIED
-        if (state.status < 0) return 0x911d;
-        if (timeout === 0n) return 0x911b; // GL_TIMEOUT_EXPIRED
+        if (validated === GlToken.GL_WAIT_FAILED) return validated; // GL_WAIT_FAILED
+        if (!state || state.status < 0) return GlToken.GL_WAIT_FAILED;
+        if (state.status > 0) return GlToken.GL_ALREADY_SIGNALED; // GL_ALREADY_SIGNALED
+        if (flags & GlToken.GL_SYNC_FLUSH_COMMANDS_BIT) await angle._GL_Flush();
+        if (state.status > 0) return GlToken.GL_CONDITION_SATISFIED; // GL_CONDITION_SATISFIED
+        if (state.status < 0) return GlToken.GL_WAIT_FAILED;
+        if (timeout === 0n) return GlToken.GL_TIMEOUT_EXPIRED; // GL_TIMEOUT_EXPIRED
         // WebGPU completion uses a Promise. Browser timers have millisecond
         // granularity; ceil to avoid reporting an early timeout. A 64-bit
         // GLES timeout larger than one JS timer chunk is split into chunks.
@@ -143,7 +142,7 @@ export class GlesSyncGroup {
             } finally { clearTimeout(timer); }
             remaining -= chunk;
         }
-        return state.status < 0 ? 0x911d : state.status > 0 ? 0x911c : 0x911b;
+        return state.status < 0 ? GlToken.GL_WAIT_FAILED : state.status > 0 ? GlToken.GL_CONDITION_SATISFIED : GlToken.GL_TIMEOUT_EXPIRED;
     }
 
     async remove(gl, sync) {
@@ -157,7 +156,7 @@ export class GlesSyncGroup {
     }
 
     status(sync) {
-        return this.fences.get(sync)?.status > 0 ? 0x9119 : 0x9118; // SIGNALED / UNSIGNALED
+        return this.fences.get(sync)?.status > 0 ? GlToken.GL_SIGNALED : GlToken.GL_UNSIGNALED; // SIGNALED / UNSIGNALED
     }
 }
 
@@ -207,7 +206,7 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
 
     if (name === 'glGetString' || name === 'glGetStringi') {
         let value;
-        if (args[0] === GL_EXTENSIONS) {
+        if (args[0] === GlToken.GL_EXTENSIONS) {
             const extensions = await getGuestExtensions(angle);
             value = name === 'glGetString' ? extensions.join(' ') : extensions[args[1]];
         } else {
@@ -224,7 +223,7 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
         payload.set(encoded);
         return 0;
     }
-    if (name === 'glGetIntegerv' && args[0] === GL_NUM_EXTENSIONS && payload.length >= 4) {
+    if (name === 'glGetIntegerv' && args[0] === GlToken.GL_NUM_EXTENSIONS && payload.length >= 4) {
         const extensions = await getGuestExtensions(angle);
         new DataView(payload.buffer, payload.byteOffset, payload.byteLength).setInt32(0, extensions.length, true);
         return 0;
@@ -232,7 +231,7 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
     if (name === 'glMapBufferRange') {
         const access = args[3];
         const pointer = await gl(...values);
-        const discarded = (access & (4 | 8)) !== 0; // GL_MAP_INVALIDATE_*_BIT
+        const discarded = (access & (GlToken.GL_MAP_INVALIDATE_RANGE_BIT | GlToken.GL_MAP_INVALIDATE_BUFFER_BIT)) !== 0; // GL_MAP_INVALIDATE_*_BIT
         if (pointer && !discarded)
             payload.set(angle.HEAPU8.subarray(pointer, pointer + payload.length));
         return pointer;
@@ -291,7 +290,7 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
             const address = angle._malloc(4);
             if (!address) return -12;
             try {
-                await angle._GL_GetIntegerv(0x8894, address);
+                await angle._GL_GetIntegerv(GlToken.GL_ARRAY_BUFFER_BINDING, address);
                 const buffered = new DataView(angle.HEAPU8.buffer).getUint32(address, true) !== 0;
                 if (buffered && args[9]) return -22; // offset cannot fit Wasm
                 if (!buffered) values[5] = 0; // never forward a guest pointer
@@ -300,7 +299,7 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
             } finally { angle._free(address); }
         }
         else if (name === 'glVertexAttribPointer' || name === 'glVertexAttribIPointer' || indexedDraw) {
-            const bufferTarget = indexedDraw ? 0x8895 : 0x8894;
+            const bufferTarget = indexedDraw ? GlToken.GL_ELEMENT_ARRAY_BUFFER_BINDING : GlToken.GL_ARRAY_BUFFER_BINDING;
             const address = angle._malloc(4);
             if (!address)
                 return -12;
@@ -394,7 +393,7 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
             case 'glGetSynciv':
                 if ((args[2] | 0) < 0 || 4 * args[2] + 4 !== payload.length) return -22;
                 await gl(values[0], args[1], args[2], address, address + 4);
-                if (args[1] === 0x9114 && args[2] > 0 && syncGroup.fences.has(args[0])) {
+                if (args[1] === GlToken.GL_SYNC_STATUS && args[2] > 0 && syncGroup.fences.has(args[0])) {
                     const memory = new DataView(angle.HEAPU8.buffer);
                     if (memory.getInt32(address, true) === 1)
                         memory.setInt32(address + 4, syncGroup.status(args[0]), true);
@@ -413,7 +412,7 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
             case 'glClearBufferiv':
             case 'glClearBufferuiv':
             case 'glClearBufferfv':
-                if (payload.length !== (args[0] === 0x1800 ? 16 : 4)) return -22;
+                if (payload.length !== (args[0] === GlToken.GL_COLOR ? 16 : 4)) return -22;
                 await gl(args[0], args[1], address);
                 return 0;
             case 'glGetShaderPrecisionFormat':

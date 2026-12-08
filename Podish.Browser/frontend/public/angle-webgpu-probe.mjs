@@ -1,7 +1,8 @@
+import { BrowserGlesContract, GlesOp } from './gles-contract.mjs';
 export const ProbeStatus = Object.freeze({ Unavailable: 1, Failed: 2, Complete: 3 });
 export const ProbePixelOffset = Int32Array.BYTES_PER_ELEMENT;
 export const ProbePixelBytes = 8;
-export const GlesWords = 11;
+export const GlesWords = BrowserGlesContract.ArgumentWords;
 export const GlesPayloadOffset = (2 + GlesWords) * Int32Array.BYTES_PER_ELEMENT;
 
 let worker;
@@ -61,6 +62,16 @@ export function commandAngleWebGpuDisplay(op, id, first, second) {
     return waitForAngleReply(response) === ProbeStatus.Complete ? new Int32Array(response)[1] : -2;
 }
 
+// Only these staged payloads are proven input-only: invokeGles passes the
+// bytes to a const GL pointer and returns without writing a payload response.
+// Unknown commands, queries, mapped buffers, readback (with preserved gaps),
+// and mixed input/output reflection all keep the existing copy-back contract.
+const inputOnlyGlesPayloads = new Set([
+    GlesOp.GlTexImage2D, GlesOp.GlTexSubImage2D,
+    GlesOp.GlTexImage3D, GlesOp.GlTexSubImage3D,
+    GlesOp.GlBufferData, GlesOp.GlBufferSubData,
+]);
+
 export function commandAngleGles(op, context, draw, read, args, payload) {
     if (!worker)
         return -95; // EOPNOTSUPP
@@ -70,7 +81,7 @@ export function commandAngleGles(op, context, draw, read, args, payload) {
     } catch (error) {
         // Allocation can fail on memory-constrained hosts even for a legal
         // CPU texture upload. Return ENOMEM rather than trap the guest.
-        if (error instanceof RangeError && payload.length && (op === 169 || op === 174))
+        if (error instanceof RangeError && payload.length && (op === GlesOp.GlTexImage2D || op === GlesOp.GlTexSubImage2D))
             return -12;
         throw error;
     }
@@ -80,7 +91,8 @@ export function commandAngleGles(op, context, draw, read, args, payload) {
     worker.postMessage({ glesOp: op, context, draw, read, response });
     if (waitForAngleReply(response) !== ProbeStatus.Complete)
         return -5; // EIO
-    payload.set(staged);
+    if (!inputOnlyGlesPayloads.has(op))
+        payload.set(staged);
     return new Int32Array(response, 0, 2)[1];
 }
 

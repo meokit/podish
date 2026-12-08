@@ -1,5 +1,9 @@
 """Structural checks independent of an assembler or linker."""
+import hashlib
+import json
 import pathlib
+import subprocess
+import sys
 import re
 import struct
 import tempfile
@@ -278,6 +282,34 @@ class PassthroughTests(unittest.TestCase):
 
 
 class GeneratedGlesTests(unittest.TestCase):
+    def test_frozen_guest_abi_and_browser_manifest(self):
+        # The reviewed dc51bcae ABI: every operation, result, argument type
+        # and order, including extension adapters. A deliberate ABI addition
+        # must be reviewed separately from symbol-only refactoring.
+        from gles import entries, generate_gles
+        from abi import gles_opcodes
+        inventory, core = entries()
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        self.assertEqual(digest(json.dumps(inventory, separators=(",", ":")).encode()),
+                         "c077e9ac552c276572b4f366ef6608d10782e03671b40b233fc6d0501fccc004")
+        self.assertEqual(digest(generate_gles("i386")),
+                         "c48597e0c624c4d8800836bf1c392035730091abe660d424c1545ef5f1c4b628")
+        self.assertEqual(digest(generate_gles("aarch64")),
+                         "615d1d1a919a00e551dc68e4bc3a512134c7eab9913fa3f99f98eab431f52dbe")
+        repo = pathlib.Path(__file__).resolve().parents[2]
+        header = repo / "graphics/guest/include/GLES3/gl3.h"
+        self.assertEqual(gles_opcodes(header), {"Gl" + name[2:]: op
+                                                 for op, _, name, _ in inventory if name in core})
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = pathlib.Path(directory) / "gles-commands.mjs"
+            exports = subprocess.check_output([sys.executable,
+                str(repo / "android/angle-webgpu/gles-exports.py"), str(header), str(manifest)])
+            self.assertEqual(digest(manifest.read_bytes()),
+                             "25d4cf6e52ffe73ccb672bd24ba55f77b09780fe58591cd3f2953aba08bea2cd")
+            self.assertEqual(digest(exports),
+                             "5368577eb26531594dad0f846c01636637aaa766a445a4d8b0dc3bca6a3df53d")
+        subprocess.run([sys.executable, str(repo / "graphics/generate.py"), "--check"], check=True)
+
     def test_egl_fence_opcodes_do_not_alias_generated_gles(self):
         from abi import (GLES_STRING_ADDRESS, GLES_STRING_INDEX_ADDRESS, GLES_CREATE_GPU_FENCE,
                          GLES_VALIDATE_GPU_FENCE, GLES_ASYNC_FENCE_ABI, GLES_FIRST)

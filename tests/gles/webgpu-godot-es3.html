@@ -531,6 +531,64 @@ try {
             await display.gles(3,0,0,0,Uint32Array.from([original]),new Uint8Array(0));
             current=unrelated;
         }],
+        ['padded-unpack-2d', async () => {
+            const tex=await gen(117); await call(70,[0xde1,tex]);
+            await call(172,[0xde1,0x2801,0x2600]); await call(172,[0xde1,0x2800,0x2600]);
+            const fbo=await gen(115);
+            // 5 RGBA pixels per source row, rounded to 24 bytes, plus
+            // one skipped row and one skipped pixel. Last byte is 59.
+            await call(154,[0x0cf2,5]); await call(154,[0x0cf5,8]);
+            await call(154,[0x0cf3,1]); await call(154,[0x0cf4,1]);
+            const data=new Uint8Array(60);
+            const fill=base=>{
+                for(let y=0;y<2;y++)for(let x=0;x<2;x++)
+                    data.set([base+(y*2+x)*16,32,64,255],28+y*24+x*4);
+            };
+            const verify=async base=>{
+                await call(68,[0x8d40,fbo]);
+                await call(111,[0x8d40,0x8ce0,0xde1,tex,0]);
+                check(await call(78,[0x8d40])===0x8cd5,'padded FBO complete');
+                for(let y=0;y<2;y++)for(let x=0;x<2;x++)
+                    check(await pixel(x,y)===`${base+(y*2+x)*16},32,64,255`,'padded 2D pixel');
+                await glerror();
+                await call(68,[0x8d40,0]);
+            };
+            fill(16);
+            check(await call(169,[0xde1,0,0x8058,2,2,0,0x1908,0x1401],data)===0,'padded image');
+            await verify(16);
+            fill(128);
+            check(await call(174,[0xde1,0,0,0,2,2,0x1908,0x1401],data)===0,'padded subimage');
+            await verify(128);
+        }],
+        ['padded-unpack-volume', async () => {
+            await target();
+            const p=await program('precision highp sampler3D;uniform sampler3D tex;void main(){ivec2 p=ivec2(gl_FragCoord.xy);color=texelFetch(tex,ivec3(p.x&1,p.y&1,(p.x>>1)&1),0);}');
+            const tex=await gen(117); await call(70,[0x806f,tex]);
+            await call(172,[0x806f,0x2801,0x2600]); await call(172,[0x806f,0x2800,0x2600]);
+            await call(154,[0x0cf2,5]); await call(154,[0x0cf5,8]);
+            await call(154,[0x0cf3,1]); await call(154,[0x0cf4,1]);
+            await call(154,[0x806e,3]); await call(154,[0x806d,1]);
+            // 24-byte rows, 72-byte image pitch; skip one image/row/pixel.
+            // A 2x2x2 source touches exactly 204 bytes of the supplied array.
+            const data=new Uint8Array(204);
+            const fill=base=>{
+                for(let z=0;z<2;z++)for(let y=0;y<2;y++)for(let x=0;x<2;x++)
+                    data.set([base+(z*4+y*2+x)*8,48,96,255],100+z*72+y*24+x*4);
+            };
+            const loc=await call(140,[p],text('tex')); await call(177,[loc,0]);
+            const verify=async base=>{
+                await call(104,[4,0,3]);
+                for(let z=0;z<2;z++)for(let y=0;y<2;y++)for(let x=0;x<2;x++)
+                    check(await pixel(x+z*2,y)===`${base+(z*4+y*2+x)*8},48,96,255`,'padded volume pixel');
+                await glerror();
+            };
+            fill(16);
+            check(await call(208,[0x806f,0,0x8058,2,2,2,0,0x1908,0x1401],data)===0,'padded volume image');
+            await verify(16);
+            fill(128);
+            check(await call(209,[0x806f,0,0,0,0,2,2,2,0x1908,0x1401],data)===0,'padded volume subimage');
+            await verify(128);
+        }],
         ['volume', async () => {
             await target();
             const p=await program('precision highp sampler3D;uniform sampler3D tex;void main(){color=texelFetch(tex,ivec3(1,1,1),0);}');
