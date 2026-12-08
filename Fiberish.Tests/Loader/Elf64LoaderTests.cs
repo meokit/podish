@@ -980,6 +980,80 @@ public class Elf64LoaderTests
         Assert.Equal(42, reader.ExitStatus);
     }
 
+#endif
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task CooperativeFutexWakeYieldsForActualWaiterOnly(bool bitset, bool matched)
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler();
+        // Two real guest threads. The first sleeps on a mutex-like word held
+        // by the second. The unlocker clears it, wakes one waiter, then
+        // immediately attempts to retake it without voluntarily yielding.
+        WriteProgram(runtime,
+        [
+            0xd2800c48, // mov x8, #98 (futex)
+            0xd4000001, // svc #0
+            0xb5000080, // cbnz x0, failure
+            0xb9400280, // ldr w0, [x20] (was the word still released?)
+            0xd2800ba8, // mov x8, #93 (exit)
+            0xd4000001, // svc #0
+            0xd2800060, // failure: mov x0, #3
+            0xd2800ba8, // mov x8, #93
+            0xd4000001, // svc #0
+            0xb900029f, // unlocker: str wzr, [x20]
+            0xd2800c48, // mov x8, #98
+            0xd4000001, // svc #0
+            matched ? 0xf100041fu : 0xf100001fu, // cmp x0, #1 or #0
+            0x540000a1, // b.ne wake_failure
+            0x52800029, // mov w9, #1
+            0xb9000289, // str w9, [x20] (retake)
+            0xd2800000, // mov x0, #0
+            0x14000002, // b unlocker_exit
+            0xd2800080, // wake_failure: mov x0, #4
+            0xd2800ba8, // unlocker_exit: mov x8, #93
+            0xd4000001  // svc #0
+        ]);
+        var first = Start(runtime, scheduler);
+        var entry = first.CPU.InstructionPointer;
+        var mem = first.Process.Mem;
+        var address = mem.Mmap(0, LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous, null, 0, "[futex-handoff]", first.CPU);
+        Assert.True(first.CPU.CopyToUser(address, new byte[] { 1, 0, 0, 0 }));
+        var second = await first.Clone((int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD |
+                                             LinuxConstants.CLONE_SIGHAND), 0, 0, 0, 0);
+        // In the zero-wake case the unlocker runs first, with no parked
+        // waiter. The peer reads the word afterwards; a gratuitous yield
+        // would let it observe the released value instead of the retake.
+        var waiter = matched ? first : second;
+        var waker = matched ? second : first;
+        waiter.CPU.InstructionPointer = matched ? entry : entry + 3 * sizeof(uint);
+        waker.CPU.InstructionPointer = entry + 9 * sizeof(uint);
+        Configure(waiter, bitset ? LinuxConstants.FUTEX_WAIT_BITSET : LinuxConstants.FUTEX_WAIT);
+        Configure(waker, bitset ? LinuxConstants.FUTEX_WAKE_BITSET : LinuxConstants.FUTEX_WAKE);
+        scheduler.Run(2_000);
+
+        Assert.True(waiter.Exited);
+        Assert.True(waker.Exited);
+        Assert.Equal(0, waker.ExitStatus);
+        Assert.Equal(matched ? 0 : 1, waiter.ExitStatus);
+
+        void Configure(FiberTask task, int operation)
+        {
+            task.CPU.WriteArmRegister(0, address);
+            task.CPU.WriteArmRegister(1, (uint)(operation | LinuxConstants.FUTEX_PRIVATE_FLAG));
+            task.CPU.WriteArmRegister(2, 1);
+            task.CPU.WriteArmRegister(3, 0);
+            task.CPU.WriteArmRegister(4, 0);
+            task.CPU.WriteArmRegister(5, uint.MaxValue);
+            task.CPU.WriteArmRegister(20, address);
+        }
+    }
+
     private static void WriteProgram(KernelRuntime runtime, uint[] instructions)
     {
         var image = Elf64Image.Create();
@@ -991,8 +1065,6 @@ public class Elf64LoaderTests
                 instructions[index]);
         WriteImage(runtime, "program", image);
     }
-#endif
-
     [Fact]
     public void ProcessEntry_Uses64BitVectorsAndRunsTheInterpreter()
     {

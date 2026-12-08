@@ -61,7 +61,7 @@ public partial class SyscallManager
             if (!TryResolveFutexKey(engine, uaddr, !isPrivate, out var wakeKey, out var error))
                 return new ValueTask<int>(error);
 
-            return new ValueTask<int>(TraceProbeFutexWake(engine, wakeKey, count, LinuxConstants.FUTEX_BITSET_MATCH_ANY));
+            return new ValueTask<int>(WakeFutexForSyscall(engine, wakeKey, count));
         }
 
         if (opCode == LinuxConstants.FUTEX_WAIT_BITSET)
@@ -94,7 +94,7 @@ public partial class SyscallManager
             if (!TryResolveFutexKey(engine, uaddr, !isPrivate, out var wakeKey, out var error))
                 return new ValueTask<int>(error);
 
-            return new ValueTask<int>(TraceProbeFutexWake(engine, wakeKey, count, a6));
+            return new ValueTask<int>(WakeFutexForSyscall(engine, wakeKey, count, a6));
         }
 
         if (opCode == LinuxConstants.FUTEX_WAIT_REQUEUE_PI)
@@ -137,7 +137,7 @@ public partial class SyscallManager
             if (!TryResolveFutexKey(engine, uaddr2, !isPrivate, out var targetKey, out var targetError))
                 return new ValueTask<int>(targetError);
 
-            var woke = Futex.Wake(sourceKey, wakeCount);
+            var woke = WakeFutexForSyscall(engine, sourceKey, wakeCount);
             return new ValueTask<int>(woke + Futex.Requeue(sourceKey, targetKey, requeueCount));
         }
 
@@ -160,7 +160,7 @@ public partial class SyscallManager
             if (!TryResolveFutexKey(engine, uaddr2, !isPrivate, out var targetKey, out var targetError))
                 return new ValueTask<int>(targetError);
 
-            var woke = Futex.Wake(sourceKey, wakeCount);
+            var woke = WakeFutexForSyscall(engine, sourceKey, wakeCount);
             return new ValueTask<int>(woke + Futex.Requeue(sourceKey, targetKey, requeueCount));
         }
 
@@ -182,7 +182,7 @@ public partial class SyscallManager
             if (!TryResolveFutexKey(engine, uaddr2, !isPrivate, out var targetKey, out var targetError))
                 return new ValueTask<int>(targetError);
 
-            var woke = Futex.Wake(sourceKey, wakeCount);
+            var woke = WakeFutexForSyscall(engine, sourceKey, wakeCount);
             return new ValueTask<int>(woke + Futex.Requeue(sourceKey, targetKey, requeueCount));
         }
 
@@ -206,9 +206,9 @@ public partial class SyscallManager
 
             if (!TryWriteUserUInt32(engine, uaddr2, newVal)) return new ValueTask<int>(-(int)Errno.EFAULT);
 
-            var woke = Futex.Wake(sourceKey, wakeCount);
+            var woke = WakeFutexForSyscall(engine, sourceKey, wakeCount);
             if (wakeSecond)
-                woke += Futex.Wake(targetKey, wakeCount2);
+                woke += WakeFutexForSyscall(engine, targetKey, wakeCount2);
 
             return new ValueTask<int>(woke);
         }
@@ -236,7 +236,7 @@ public partial class SyscallManager
             var nextVal = queuedWaiters > 0 ? LinuxConstants.FUTEX_WAITERS : 0u;
             if (!TryWriteUserUInt32(engine, uaddr, nextVal)) return new ValueTask<int>(-(int)Errno.EFAULT);
 
-            var woke = Futex.Wake(unlockKey, 1);
+            var woke = WakeFutexForSyscall(engine, unlockKey, 1);
 
             Logger.LogTraceDeferred(
                 "[SysFutex UNLOCK_PI] TID={TID} released uaddr=0x{Uaddr:x} queuedWaiters={Waiters} woke={Woke}",
@@ -250,9 +250,12 @@ public partial class SyscallManager
         return new ValueTask<int>(-(int)Errno.ENOSYS);
     }
 
-    private int TraceProbeFutexWake(Engine engine, FutexKey key, int count, uint mask)
+    private int WakeFutexForSyscall(Engine engine, FutexKey key, int count,
+        uint mask = LinuxConstants.FUTEX_BITSET_MATCH_ANY)
     {
         var woken = Futex.Wake(key, count, mask);
+        if (woken > 0 && engine.Owner is FiberTask caller)
+            caller.YieldAfterFutexWake();
 #if PODISH_BOOT_PROFILE
         if (engine.Owner is FiberTask task && task.IsBootProfileEglProbe)
             task.BootProfileProbeWake(key, mask, count, woken);
