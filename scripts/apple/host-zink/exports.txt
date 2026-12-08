@@ -2,6 +2,7 @@ _podish_zink_export_texture
 
 _podish_zink_initialize_direct
 _podish_zink_shutdown_direct
+_podish_zink_astc_pbo_block_copy_revision
 _eglBindAPI
 _eglCreateContext
 _eglDestroyContext
