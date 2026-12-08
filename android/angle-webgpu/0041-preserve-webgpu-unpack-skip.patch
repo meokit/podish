@@ -1,0 +1,29 @@
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+@@ -858,6 +858,16 @@
+                             type, glExtents.width, glExtents.height, unpack, index.usesTex3D(),
+                             &inputRowPitch, &inputDepthPitch, &inputSkipBytes));
+
++    // The pitches describe the source layout, but do not include its initial
++    // unpack skip. Apply the checked byte offset only to a nonempty CPU source.
++    // A PBO offset is not a CPU pointer; do not change that separate path.
++    const uint8_t *source = pixels;
++    if (pixels != nullptr && !glExtents.empty() &&
++        context->getState().getTargetBuffer(gl::BufferBinding::PixelUnpack) == nullptr)
++    {
++        source = ANGLE_UNSAFE_TODO(pixels + inputSkipBytes);
++    }
++
+     const angle::Format &actualFormat = webgpuFormat.getActualImageFormat();
+     uint32_t outputRowPitch           = roundUp(actualFormat.pixelBytes * glExtents.width,
+                                                 static_cast<uint32_t>(webgpu::kTextureRowSizeAlignment));
+@@ -869,7 +879,7 @@
+     // coordinates rather than overwriting the whole subresource from (0, 0).
+     ANGLE_TRY(mImage->stageTextureUpload(
+         contextWgpu, webgpuFormat, type, glExtents, inputRowPitch, inputDepthPitch, outputRowPitch,
+-        outputDepthPitch, allocationSize, index, pixels, gl::Offset(area.x, area.y, area.z)));
++        outputDepthPitch, allocationSize, index, source, gl::Offset(area.x, area.y, area.z)));
+     if (!mOwnsImage)
+     {
+         // An EGLImage sibling can be used from another context or outside ANGLE.
