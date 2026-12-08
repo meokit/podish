@@ -45,7 +45,7 @@ diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer
  {
      if (pixels == nullptr || glExtents.empty())
      {
-@@ -417,30 +418,67 @@
+@@ -417,30 +418,68 @@
      WGPUBufferUsage usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
      ANGLE_TRY(
          bufferHelper.initBuffer(mProcTable, device, allocationSize, usage, MapAtCreation::Yes));
@@ -66,7 +66,8 @@ diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer
 +    // the actual JS mapped range. GetMappedRange instead allocates a Wasm
 +    // shadow and copies it back during unmap. Only bypass that shadow when
 +    // the existing RGBA8 loader would perform an exact full-span memcpy.
-+    if (allowDirectMappedWrite && type == GL_UNSIGNED_BYTE && glExtents.depth == 1 &&
++    if (allowDirectMappedWrite && mProcTable->bufferWriteMappedRange != nullptr &&
++        type == GL_UNSIGNED_BYTE && glExtents.depth == 1 &&
 +        glExtents.width > 0 && glExtents.height > 0 &&
 +        webgpuFormat.getIntendedFormatID() == angle::FormatID::R8G8B8A8_UNORM &&
 +        webgpuFormat.getActualImageFormatID() == angle::FormatID::R8G8B8A8_UNORM)
@@ -83,7 +84,7 @@ diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer
 +            const auto buffer = bufferHelper.getBuffer();
 +            ANGLE_CHECK_GL_ALLOC(contextWgpu, buffer.get() != nullptr);
 +            const WGPUStatus status =
-+                wgpuBufferWriteMappedRange(buffer.get(), 0, pixels, allocationSize);
++                mProcTable->bufferWriteMappedRange(buffer.get(), 0, pixels, allocationSize);
 +            // The legacy map failure also reports allocation failure; never
 +            // enqueue an update from a failed write or leave the buffer mapped.
 +            if (status != WGPUStatus_Success)
