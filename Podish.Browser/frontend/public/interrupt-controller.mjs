@@ -10,6 +10,8 @@ export const IRQ_SCHEDULER_WAKE = 1 << 4
 export const IRQ_LOG_READY = 1 << 5
 export const IRQ_HTTP_RPC = 1 << 6
 export const IRQ_TIMER_CONTROL = 1 << 7
+export const IRQ_TUNNEL = 1 << 8 // host -> worker: ingress, freed egress, stop
+export const IRQ_TUNNEL_OUTPUT = 1 << 9 // worker -> host: egress
 
 const WAIT_SLICE_MS = 100
 
@@ -68,7 +70,7 @@ export function attachInterruptController(buffer) {
         return Math.min(remaining, WAIT_SLICE_MS)
     }
 
-    function waitSync(mask = 0xFFFFFFFF, timeoutMs = -1) {
+    function waitSync(mask = 0xFFFFFFFF, timeoutMs = -1, observeWait = null) {
         const startedAt = timeoutMs >= 0 ? Date.now() : 0
         while (true) {
             const seq = Atomics.load(i32, IRQ_SEQ_INDEX)
@@ -80,9 +82,10 @@ export function attachInterruptController(buffer) {
             if (waitTimeoutMs === 0)
                 return take(mask)
 
-            Atomics.wait(i32, IRQ_SEQ_INDEX, seq, waitTimeoutMs)
+            const outcome = Atomics.wait(i32, IRQ_SEQ_INDEX, seq, waitTimeoutMs)
 
             const matched = take(mask)
+            observeWait?.(outcome, matched)
             if (matched)
                 return matched
             if (timeoutMs >= 0 && getRemainingTimeout(startedAt, timeoutMs) === 0)

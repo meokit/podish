@@ -18,6 +18,10 @@ internal static partial class BrowserSabInterop
     internal const int IrqTimer = 1 << 3;
     internal const int IrqSchedulerWake = 1 << 4;
     internal const int IrqHttpRpc = 1 << 6;
+    internal const int IrqTunnel = 1 << 8;
+    internal const int IrqTunnelOutput = 1 << 9;
+    internal const int TunnelPacketCapacity = 1536;
+    internal const int TunnelSlotCount = 16;
 
     internal const int EventInputBytes = 1;
     internal const int EventOutputBytes = 2;
@@ -70,6 +74,21 @@ internal static partial class BrowserSabInterop
 
     [JSImport("writeLogPacketFromMemory", "podish-worker.mjs")]
     internal static unsafe partial int WriteLogPacketFromMemory(int eventType, nint buffer, int length, int flags);
+
+    [JSImport("tunnelRxIntoMemory", "podish-worker.mjs")]
+    internal static partial int TunnelRxIntoMemory(nint buffer, int capacity);
+
+    [JSImport("tunnelTxFromMemory", "podish-worker.mjs")]
+    internal static partial int TunnelTxFromMemory(nint buffer, int length);
+
+    [JSImport("tunnelTxWritable", "podish-worker.mjs")]
+    internal static partial int TunnelTxWritable();
+
+    [JSImport("tunnelStopRequested", "podish-worker.mjs")]
+    internal static partial bool TunnelStopRequested();
+
+    [JSImport("waitForTunnelInterruptSync", "podish-worker.mjs")]
+    internal static partial int WaitForTunnelInterrupt();
 
     [JSImport("httpRpcBeginStreamGet", "podish-worker.mjs")]
     internal static unsafe partial int HttpRpcBeginStreamGet(

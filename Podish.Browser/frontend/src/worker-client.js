@@ -1,5 +1,6 @@
 import {createTouchQueue} from './desktop-touch.js'
 import {imageCacheOptions, PreparedImageCache} from './image-cache.js'
+import {attachTunnelRing, attachTunnelControl, createTunnelRingStorage, createTunnelControlStorage} from '../public/tunnel-sab.mjs'
 import {
     attachQueue,
     createQueueStorage,
@@ -20,6 +21,8 @@ import {
     IRQ_SCHEDULER_WAKE,
     IRQ_TIMER,
     IRQ_TIMER_CONTROL,
+    IRQ_TUNNEL,
+    IRQ_TUNNEL_OUTPUT,
 } from '../public/interrupt-controller.mjs'
 import {
     attachHttpRpcController,
@@ -87,6 +90,9 @@ export function createPodishWorkerClient() {
         timer: attachTimerControl(createTimerControlStorage()),
         irq: attachInterruptController(createInterruptControllerStorage()),
         httpRpc: attachHttpRpcController(createHttpRpcStorage()),
+        tunnelIngress: attachTunnelRing(createTunnelRingStorage()),
+        tunnelEgress: attachTunnelRing(createTunnelRingStorage()),
+        tunnelControl: attachTunnelControl(createTunnelControlStorage()),
     }
     let onOutputCallback = null
     let onControlCallback = null
@@ -106,6 +112,7 @@ export function createPodishWorkerClient() {
     let desktopFrameInFlight = null
     let desktopHasFrame = false
     let terminated = false
+    let tunnelPump = null
     let onFrameCallback = null
     let onErrorCallback = null
     let onLogCallback = null
@@ -148,6 +155,9 @@ export function createPodishWorkerClient() {
         timerControlBuffer: sabState.timer.buffer,
         irqBuffer: sabState.irq.buffer,
         httpRpcBuffer: sabState.httpRpc.buffer,
+        tunnelIngressBuffer: sabState.tunnelIngress.buffer,
+        tunnelEgressBuffer: sabState.tunnelEgress.buffer,
+        tunnelControlBuffer: sabState.tunnelControl.buffer,
         inputCapacity: INPUT_QUEUE_CAPACITY,
         outputCapacity: OUTPUT_QUEUE_CAPACITY,
         logCapacity: LOG_QUEUE_CAPACITY,
@@ -638,6 +648,50 @@ export function createPodishWorkerClient() {
         })
     }
 
+    // Standalone tunnel pump, not concurrent with a running guest session.
+    function startTunnelPump(seedEcho = false) {
+        if (terminated || tunnelPump) throw new Error('Tunnel pump is already running or session stopped.')
+        sabState.tunnelIngress.reset()
+        sabState.tunnelEgress.reset()
+        sabState.tunnelControl.reset()
+        sabState.irq.take(IRQ_TUNNEL | IRQ_TUNNEL_OUTPUT)
+        tunnelPump = invoke('RunTunnelPump', [seedEcho]).finally(() => { tunnelPump = null })
+        return tunnelPump
+    }
+
+    function stopTunnelPump() {
+        if (!tunnelPump) return
+        sabState.tunnelControl.requestStop()
+        sabState.irq.signal(IRQ_TUNNEL)
+    }
+
+    function writeTunnelPacket(packet) {
+        if (!tunnelPump || sabState.tunnelControl.stopped()) return -3
+        const written = sabState.tunnelIngress.tryWrite(packet)
+        if (written > 0) sabState.irq.signal(IRQ_TUNNEL)
+        return written
+    }
+
+    function readTunnelPacket() {
+        const packet = sabState.tunnelEgress.tryRead()
+        if (packet) sabState.irq.signal(IRQ_TUNNEL) // freed egress capacity
+        return packet
+    }
+
+    async function waitForTunnelOutput(timeoutMs = 5000) {
+        // Only the page consumes this direction of the IRQ.
+        if (sabState.tunnelEgress.stats().queued) return true
+        return !!(await sabState.irq.wait(IRQ_TUNNEL_OUTPUT, timeoutMs))
+    }
+
+    function tunnelStats() {
+        return {
+            ingress: sabState.tunnelIngress.stats(),
+            egress: sabState.tunnelEgress.stats(),
+            ...sabState.tunnelControl.stats(),
+        }
+    }
+
     async function importDataVolumeFile(volumeId, quotaBytes, file) {
         if (!(file instanceof File)) throw new Error('Select a file to upload')
         const root = await navigator.storage.getDirectory()
@@ -700,6 +754,12 @@ export function createPodishWorkerClient() {
         stopSession,
         signalSchedulerWake,
         startRunLoop,
+        startTunnelPump,
+        stopTunnelPump,
+        writeTunnelPacket,
+        readTunnelPacket,
+        waitForTunnelOutput,
+        tunnelStats,
         getImageCacheStats: () => imageCache ? {...imageCache.stats} : null,
         terminate() {
             if (terminated) return
@@ -715,7 +775,7 @@ export function createPodishWorkerClient() {
             for (const entry of pending.values()) entry.reject(new Error('Session stopped.'))
             pending.clear()
             // Wake the page-side async pump so it can release SAB references.
-            sabState.irq.signal(IRQ_OUTPUT_READY)
+            sabState.irq.signal(IRQ_OUTPUT_READY | IRQ_TUNNEL_OUTPUT)
             onOutputCallback = onControlCallback = onNetworkActivityChange = onFrameCallback = onErrorCallback = onLogCallback = null
         },
         onFrame(cb) {

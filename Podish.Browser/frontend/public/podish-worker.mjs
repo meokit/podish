@@ -1,4 +1,5 @@
 import {attachQueue,} from './sab-ring.mjs';
+import {attachTunnelRing, attachTunnelControl} from './tunnel-sab.mjs';
 import {commandAngleGles, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, MaxResidentTextureSegments, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus, submitAngleGpuFence, pollAngleGpuFence} from './angle-webgpu-probe.mjs';
 import {submitAngleResidentUpload, pollAngleResidentUpload, submitAngleReadback, pollAngleReadback, decideAngleReadback, finishAngleReadback} from './angle-webgpu-probe.mjs';
 import {residentUploadWaitUs} from './resident-upload-source.mjs';
@@ -9,6 +10,8 @@ import {
     IRQ_LOG_READY,
     IRQ_OUTPUT_READY,
     IRQ_TIMER_CONTROL,
+    IRQ_TUNNEL,
+    IRQ_TUNNEL_OUTPUT,
 } from './interrupt-controller.mjs';
 import {
     attachHttpRpcController,
@@ -23,6 +26,7 @@ let sidecarQueues = null;
 let interruptController = null;
 let timerControl = null;
 let httpRpc = null;
+let tunnel = null;
 let desktopFrameInFlight = null;
 let desktopGpuCanvas = null;
 
@@ -150,6 +154,37 @@ export function waitForInterruptSync(mask = 0xFFFFFFFF, timeoutMs = -1) {
     if (!interruptController)
         return 0;
     return interruptController.waitSync(mask >>> 0, timeoutMs);
+}
+
+// These imports run on the same owner worker as the managed tunnel pump.
+function tunnelRxIntoMemory(ptr, cap) {
+    if (!runtimeInstance || !tunnel) return -3;
+    const start = ptr >>> 0;
+    return tunnel.ingress.tryReadInto(runtimeInstance.Module.HEAPU8.subarray(start, start + cap));
+}
+
+function tunnelTxFromMemory(ptr, len) {
+    if (!runtimeInstance || !tunnel) return -3;
+    const start = ptr >>> 0;
+    const result = tunnel.egress.tryWrite(runtimeInstance.Module.HEAPU8.subarray(start, start + len));
+    if (result > 0) signalInterrupt(IRQ_TUNNEL_OUTPUT);
+    return result;
+}
+
+function tunnelTxWritable() { return tunnel?.egress.writable() ?? 0; }
+function tunnelStopRequested() { return !tunnel || tunnel.control.stopped(); }
+function waitForTunnelInterruptSync() {
+    if (!tunnel || !interruptController) return 0;
+    let notified = false;
+    const start = performance.now();
+    tunnel.control.beginWait();
+    try {
+        return interruptController.waitSync(IRQ_TUNNEL, -1, (outcome, matched) => {
+            if (matched && outcome === 'ok') notified = true;
+        });
+    } finally {
+        tunnel.control.endWait(notified, performance.now() - start);
+    }
 }
 
 export function pollInputPacketInto(ptr, maxBytes = SAB_PACKET_BUFFER_SIZE) {
@@ -332,6 +367,11 @@ async function getBrowserExports() {
             cancelTimer,
             pollInterrupt,
             waitForInterruptSync,
+            tunnelRxIntoMemory,
+            tunnelTxFromMemory,
+            tunnelTxWritable,
+            tunnelStopRequested,
+            waitForTunnelInterruptSync,
             pollInputPacketInto,
             pollOutputPacketInto,
             pollLogPacketInto,
@@ -483,6 +523,13 @@ self.onmessage = async event => {
         timerControl = attachTimerControl(message.timerControlBuffer)
         interruptController = attachInterruptController(message.irqBuffer)
         httpRpc = attachHttpRpcController(message.httpRpcBuffer)
+        if (message.tunnelIngressBuffer && message.tunnelEgressBuffer && message.tunnelControlBuffer) {
+            tunnel = {
+                ingress: attachTunnelRing(message.tunnelIngressBuffer),
+                egress: attachTunnelRing(message.tunnelEgressBuffer),
+                control: attachTunnelControl(message.tunnelControlBuffer),
+            };
+        }
         return
     }
 
