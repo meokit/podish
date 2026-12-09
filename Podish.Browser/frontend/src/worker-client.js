@@ -74,6 +74,8 @@ export function createPodishWorkerClient() {
             workerUrl.searchParams.set('fuseProfile', '1')
         if (rawWasm === '1' || rawWasm === 'true')
             workerUrl.searchParams.set('rawwasm', rawWasm)
+        if (search.has('uploadWaitUs')) workerUrl.searchParams.set('uploadWaitUs', search.get('uploadWaitUs'))
+        if (search.get('uploadTrace') === '1') workerUrl.searchParams.set('uploadTrace', '1')
     }
     const worker = new Worker(workerUrl, {type: 'module'})
     let nextRequestId = 1

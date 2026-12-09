@@ -60,21 +60,28 @@
     <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>
   </PropertyGroup>
 
-  <!-- The linked ANGLE experiment must not reuse normal managed build outputs. -->
-  <PropertyGroup Condition="'$(PodishAngleStaticExports)' == 'true'">
-    <DefineConstants>$(DefineConstants);PODISH_ANGLE_STATIC_TRANSPORT</DefineConstants>
+  <!-- NuGet restores references without their AdditionalProperties.
+       Reuse the restored assets location for forced Browser references;
+       compiled outputs and intermediates remain separate. -->
+  <PropertyGroup Condition="'$(FiberishForceBrowserWasm)' == 'true'">
+    <MSBuildProjectExtensionsPath Condition="'$(MSBuildProjectExtensionsPath)' == '' And '$(BaseIntermediateOutputPath)' != ''">$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
+    <MSBuildProjectExtensionsPath Condition="'$(MSBuildProjectExtensionsPath)' == ''">obj/</MSBuildProjectExtensionsPath>
+  </PropertyGroup>
+
+  <!-- Browser Wasm has one graphics/scheduler ABI: shared memory + sync pump.
+       Keep its outputs separate from native builds. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Podish.Browser' Or '$(RuntimeIdentifier)' == 'browser-wasm' Or '$(FiberishForceBrowserWasm)' == 'true'">
+    <DefineConstants>$(DefineConstants);PODISH_BROWSER_SYNC</DefineConstants>
     <BaseOutputPath Condition="'$(BaseOutputPath)' == ''">bin/</BaseOutputPath>
     <BaseIntermediateOutputPath Condition="'$(BaseIntermediateOutputPath)' == ''">obj/</BaseIntermediateOutputPath>
-    <BaseOutputPath>$(BaseOutputPath)angle-static/</BaseOutputPath>
-    <BaseIntermediateOutputPath>$(BaseIntermediateOutputPath)angle-static/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(BaseOutputPath)browser-sync/</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(BaseIntermediateOutputPath)browser-sync/</BaseIntermediateOutputPath>
     <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(FiberishForceBrowserWasm)' == 'true'">
     <BaseOutputPath Condition="'$(BaseOutputPath)' == ''">bin/</BaseOutputPath>
     <BaseIntermediateOutputPath Condition="'$(BaseIntermediateOutputPath)' == ''">obj/</BaseIntermediateOutputPath>
-    <!-- NuGet restores project references without AdditionalProperties. Share the assets file. -->
-    <MSBuildProjectExtensionsPath Condition="'$(MSBuildProjectExtensionsPath)' == ''">$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
     <BaseOutputPath>$(BaseOutputPath)browser-wasm/</BaseOutputPath>
     <BaseIntermediateOutputPath>$(BaseIntermediateOutputPath)browser-wasm/</BaseIntermediateOutputPath>
     <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>
