@@ -1,0 +1,112 @@
+diff --git a/src/libANGLE/renderer/wgpu/BufferWgpu.cpp b/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
+@@ -20,4 +20,6 @@
+
+ #if defined(__EMSCRIPTEN__)
++extern "C" int podish_read_external_buffer(WGPUBuffer buffer, uint32_t offset,
++                                            uint32_t length, uint32_t allocationSize);
+ extern "C" int podish_write_external_buffer(WGPUBuffer buffer, WGPUQueue queue,
+                                             uint32_t token, uint32_t offset,
+@@ -339,10 +341,27 @@
+ }
+
+-angle::Result BufferWgpu::readRange(ContextWgpu *context, size_t offset, size_t size, uint8_t *data)
++angle::Result BufferWgpu::readRange(ContextWgpu *context, size_t offset, size_t size, uint8_t *data,
++                                    bool externalReadOnly)
+ {
+     ANGLE_TRY(mBuffer.unmap());
++    const bool tryExternal = externalReadOnly && size >= 256 * 1024 &&
++        size <= 16 * 1024 * 1024 && offset % 8 == 0 && size % 4 == 0;
+     if (mBuffer.canMapForRead())
+     {
+         ANGLE_TRY(mBuffer.mapImmediate(context, WGPUMapMode_Read, offset, size));
++#if defined(__EMSCRIPTEN__)
++        if (tryExternal && mBuffer.actualSize() <= UINT32_MAX)
++        {
++            int direct = podish_read_external_buffer(mBuffer.getBuffer().get(),
++                static_cast<uint32_t>(offset), static_cast<uint32_t>(size),
++                static_cast<uint32_t>(mBuffer.actualSize()));
++            if (direct != 0)
++            {
++                ANGLE_TRY(mBuffer.unmap());
++                ANGLE_CHECK_GL_ALLOC(context, direct == 1);
++                return angle::Result::Continue;
++            }
++        }
++#endif
+         const uint8_t *source = mBuffer.getMapReadPointer(offset, size);
+         ANGLE_CHECK_GL_ALLOC(context, source != nullptr);
+@@ -352,5 +371,20 @@
+     webgpu::BufferReadback readback;
+     ANGLE_TRY(mBuffer.readDataImmediate(context, offset, size,
+-                                       webgpu::RenderPassClosureReason::GLReadPixels, &readback));
++                                       webgpu::RenderPassClosureReason::GLReadPixels, &readback,
++                                       tryExternal));
++    if (tryExternal)
++    {
++#if defined(__EMSCRIPTEN__)
++        int direct = podish_read_external_buffer(readback.buffer.getBuffer().get(), 0,
++            static_cast<uint32_t>(size), static_cast<uint32_t>(readback.buffer.actualSize()));
++        if (direct != 0)
++        {
++            ANGLE_TRY(readback.buffer.unmap());
++            ANGLE_CHECK_GL_ALLOC(context, direct == 1);
++            return angle::Result::Continue;
++        }
++#endif
++        readback.data = readback.buffer.getMapReadPointer(0, size);
++    }
+     ANGLE_CHECK_GL_ALLOC(context, readback.data != nullptr);
+     ANGLE_UNSAFE_TODO(memcpy(data, readback.data, size));
+@@ -415,5 +449,8 @@
+         const GLbitfield invalidate = GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
+         if ((access & GL_MAP_READ_BIT) != 0 || (access & invalidate) == 0)
+-            ANGLE_TRY(readRange(contextWgpu, offset, length, mMappedData.data()));
++            // The guest-facing read-only mapping only needs the native pointer
++            // identity; write-capable mappings retain their initialized shadow.
++            ANGLE_TRY(readRange(contextWgpu, offset, length, mMappedData.data(),
++                                access == GL_MAP_READ_BIT));
+     }
+     mMapOffset = offset;
+diff --git a/src/libANGLE/renderer/wgpu/BufferWgpu.h b/src/libANGLE/renderer/wgpu/BufferWgpu.h
+--- a/src/libANGLE/renderer/wgpu/BufferWgpu.h
++++ b/src/libANGLE/renderer/wgpu/BufferWgpu.h
+@@ -90,5 +90,6 @@
+     angle::Result writeExternalRange(ContextWgpu *context, size_t offset,
+                                      const gl::ExternalUploadSource &source);
+-    angle::Result readRange(ContextWgpu *context, size_t offset, size_t size, uint8_t *data);
++    angle::Result readRange(ContextWgpu *context, size_t offset, size_t size, uint8_t *data,
++                            bool externalReadOnly = false);
+     angle::Result writeRange(ContextWgpu *context, size_t offset, size_t size, const uint8_t *data);
+
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -1394,5 +1394,6 @@
+                                               size_t size,
+                                               webgpu::RenderPassClosureReason reason,
+-                                              BufferReadback *result)
++                                              BufferReadback *result,
++                                              bool deferReadPointer)
+ {
+     ASSERT(result);
+@@ -1423,5 +1424,6 @@
+     // Read back from the staging buffer and compute the index range
+     ANGLE_TRY(result->buffer.mapImmediate(context, WGPUMapMode_Read, offsetAdjustment, size));
+-    result->data = result->buffer.getMapReadPointer(offsetAdjustment, size);
++    if (!deferReadPointer)
++        result->data = result->buffer.getMapReadPointer(offsetAdjustment, size);
+
+     return angle::Result::Continue;
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.h b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.h
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+@@ -322,5 +322,6 @@
+                                     size_t size,
+                                     webgpu::RenderPassClosureReason reason,
+-                                    BufferReadback *result);
++                                    BufferReadback *result,
++                                    bool deferReadPointer = false);
+
+   private:

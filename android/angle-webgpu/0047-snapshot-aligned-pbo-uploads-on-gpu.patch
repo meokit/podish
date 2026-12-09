@@ -1,0 +1,205 @@
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+@@ -264,22 +264,37 @@
+     // Ordinary unpack alignment, row lengths and skips do not apply to the
+     // tightly packed compressed payload. PBO pointers are byte offsets.
+-    angle::MemoryBuffer bufferData;
+     gl::Buffer *buffer = context->getState().getTargetBuffer(gl::BufferBinding::PixelUnpack);
++    const uint32_t rowPitch = tight.ValueOrDie();
++    angle::CheckedNumeric<uint32_t> padded = rx::CheckedRoundUp(
++        rowPitch, static_cast<uint32_t>(webgpu::kTextureRowSizeAlignment));
++    angle::CheckedNumeric<uint32_t> depthPitch = padded * rows;
++    angle::CheckedNumeric<uint32_t> allocation = depthPitch * size.depth;
++    ANGLE_CHECK_GL_MATH(contextWgpu, allocation.IsValid());
++    angle::MemoryBuffer bufferData;
+     if (buffer)
+     {
++        auto &sourceBuffer = webgpu::GetImpl(buffer)->getBuffer();
++        const size_t sourceOffset = reinterpret_cast<uintptr_t>(pixels);
++        const auto handle = sourceBuffer.getBuffer();
++        // Tight source already has the WebGPU-required row layout.
++        if (index.getType() == gl::TextureType::_2D && size.depth == 1 &&
++            rowPitch == padded.ValueOrDie() && imageSize <= 64 * 1024 * 1024 &&
++            sourceOffset % webgpu::kBufferCopyToBufferAlignment == 0 &&
++            handle.get() && (webgpu::GetProcs(contextWgpu)->bufferGetUsage(handle.get()) &
++                             WGPUBufferUsage_CopySrc))
++        {
++            ANGLE_TRY(mImage->stageBufferUpload(contextWgpu, sourceBuffer, sourceOffset,
++                allocation.ValueOrDie(), rowPitch, rows, index, size, gl::Offset(area.x, area.y, area.z)));
++            if (!mOwnsImage)
++                ANGLE_TRY(mImage->flushStagedUpdates(contextWgpu));
++            return angle::Result::Continue;
++        }
+         ANGLE_CHECK_GL_ALLOC(contextWgpu, bufferData.resize(imageSize));
+         ANGLE_TRY(webgpu::GetImpl(buffer)->readRange(contextWgpu,
+-                        reinterpret_cast<uintptr_t>(pixels), imageSize, bufferData.data()));
++                        sourceOffset, imageSize, bufferData.data()));
+         pixels = bufferData.data();
+     }
+     if (!pixels)
+         return angle::Result::Continue;
+-
+-    const uint32_t rowPitch = tight.ValueOrDie();
+-    angle::CheckedNumeric<uint32_t> padded = rx::CheckedRoundUp(
+-        rowPitch, static_cast<uint32_t>(webgpu::kTextureRowSizeAlignment));
+-    angle::CheckedNumeric<uint32_t> depthPitch = padded * rows;
+-    angle::CheckedNumeric<uint32_t> allocation = depthPitch * size.depth;
+-    ANGLE_CHECK_GL_MATH(contextWgpu, allocation.IsValid());
+     ANGLE_TRY(mImage->stageTextureUpload(
+         contextWgpu, contextWgpu->getFormat(format), GL_UNSIGNED_BYTE, size,
+@@ -962,5 +977,64 @@
+     uint32_t outputDepthPitch         = outputRowPitch * glExtents.height;
+     uint32_t allocationSize           = outputDepthPitch * glExtents.depth;
++
++    angle::MemoryBuffer bufferData;
++    if (gl::Buffer *pbo = context->getState().getTargetBuffer(gl::BufferBinding::PixelUnpack))
++    {
++        if (glExtents.empty())
++            return angle::Result::Continue;
++        ANGLE_CHECK(contextWgpu, external == nullptr, "Invalid PBO source", GL_INVALID_OPERATION);
++        GLuint endByte = 0;
++        ANGLE_CHECK_GL_MATH(contextWgpu, inputInternalFormatInfo.computePackUnpackEndByte(
++            type, glExtents, unpack, index.usesTex3D(), &endByte));
++        auto *pboImpl = webgpu::GetImpl(pbo);
++        auto &sourceBuffer = pboImpl->getBuffer();
++        const size_t sourceOffset = reinterpret_cast<uintptr_t>(pixels);
++        ANGLE_CHECK(contextWgpu,
++                    endByte > inputSkipBytes && sourceOffset <= sourceBuffer.requestedSize() &&
++                    endByte <= sourceBuffer.requestedSize() - sourceOffset &&
++                    sourceOffset <= sourceBuffer.actualSize() &&
++                    endByte <= sourceBuffer.actualSize() - sourceOffset,
++                    "Invalid pixel unpack buffer range", GL_INVALID_OPERATION);
+
++        // The existing CPU conversion path uses these pitches. Bound
++        // new readback staging and validate arithmetic before allocating.
++        constexpr uint64_t kMaxBytes = 64 * 1024 * 1024;
++        const uint64_t rawRow = uint64_t(actualFormat.pixelBytes) * glExtents.width;
++        const uint64_t checkedPitch = (rawRow + webgpu::kTextureRowSizeAlignment - 1) /
++                                      webgpu::kTextureRowSizeAlignment * webgpu::kTextureRowSizeAlignment;
++        const uint64_t checkedDepth = checkedPitch * uint64_t(glExtents.height);
++        ANGLE_CHECK(contextWgpu, rawRow > 0 && checkedDepth <= kMaxBytes &&
++                    uint64_t(glExtents.depth) <= kMaxBytes / checkedDepth &&
++                    checkedPitch == outputRowPitch && checkedDepth == outputDepthPitch &&
++                    checkedDepth * glExtents.depth == allocationSize && endByte <= kMaxBytes,
++                    "Pixel unpack buffer staging limit", GL_OUT_OF_MEMORY);
++
++        const auto handle = sourceBuffer.getBuffer();
++        if (index.getType() == gl::TextureType::_2D && glExtents.depth == 1 &&
++            type == GL_UNSIGNED_BYTE && inputSkipBytes == 0 &&
++            webgpuFormat.getIntendedFormatID() == angle::FormatID::R8G8B8A8_UNORM &&
++            webgpuFormat.getActualImageFormatID() == angle::FormatID::R8G8B8A8_UNORM &&
++            webgpuFormat.getTextureLoadFunction(type).loadFunction != nullptr &&
++            !webgpuFormat.getTextureLoadFunction(type).requiresConversion &&
++            inputRowPitch == rawRow && outputRowPitch == rawRow &&
++            inputDepthPitch == allocationSize && endByte == allocationSize &&
++            sourceOffset % webgpu::kBufferCopyToBufferAlignment == 0 &&
++            handle.get() && (webgpu::GetProcs(contextWgpu)->bufferGetUsage(handle.get()) &
++                             WGPUBufferUsage_CopySrc))
++        {
++            ANGLE_TRY(mImage->stageBufferUpload(contextWgpu, sourceBuffer, sourceOffset,
++                allocationSize, outputRowPitch, glExtents.height, index, glExtents,
++                gl::Offset(area.x, area.y, area.z)));
++            if (!mOwnsImage)
++                ANGLE_TRY(mImage->flushStagedUpdates(contextWgpu));
++            return angle::Result::Continue;
++        }
++        ANGLE_CHECK(contextWgpu, webgpuFormat.getTextureLoadFunction(type).loadFunction != nullptr,
++                    "Unsupported pixel unpack buffer format", GL_INVALID_OPERATION);
++        ANGLE_CHECK_GL_ALLOC(contextWgpu, bufferData.resize(endByte));
++        ANGLE_TRY(pboImpl->readRange(contextWgpu, sourceOffset, endByte, bufferData.data()));
++        source = bufferData.data() + inputSkipBytes;
++    }
++
+     // Stage the texture upload on ImageHelper, passing the sub-region offset (area.x, area.y,
+     // area.z) so that partial uploads (e.g. glTexSubImage2D) place data at the requested
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.h b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.h
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+@@ -102,4 +102,6 @@
+ };
+
++class BufferHelper;
++
+ class ImageHelper : public angle::Subject
+ {
+@@ -151,4 +153,17 @@
+                                      const gl::ExternalUploadSource *external = nullptr);
+
++    // Snapshot a checked, tightly packed GPU PBO range before returning to
++    // GLES. The staged update owns its own GPU buffer, never a Guest pointer
++    // or a source buffer that the application may subsequently overwrite.
++    angle::Result stageBufferUpload(ContextWgpu *contextWgpu,
++                                    BufferHelper &source,
++                                    size_t sourceOffset,
++                                    uint32_t byteSize,
++                                    uint32_t rowPitch,
++                                    uint32_t rows,
++                                    const gl::ImageIndex &index,
++                                    const gl::Extents &glExtents,
++                                    const gl::Offset &destOffset);
++
+     void stageClear(gl::LevelIndex targetLevel,
+                     ClearValues clearValues,
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -610,4 +610,58 @@
+                                               copyRegion.layerCount, copyRegion.copyBox,
+                                               bufferHelper.getBuffer(), textureDataLayout));
++    return angle::Result::Continue;
++}
++
++angle::Result ImageHelper::stageBufferUpload(ContextWgpu *contextWgpu,
++                                             BufferHelper &source,
++                                             size_t sourceOffset,
++                                             uint32_t byteSize,
++                                             uint32_t rowPitch,
++                                             uint32_t rows,
++                                             const gl::ImageIndex &index,
++                                             const gl::Extents &glExtents,
++                                             const gl::Offset &destOffset)
++{
++    constexpr uint64_t kMaxBytes = 64 * 1024 * 1024;
++    mProcTable = webgpu::GetProcs(contextWgpu);
++    const auto sourceBuffer = source.getBuffer();
++    ANGLE_CHECK(contextWgpu,
++                index.getType() == gl::TextureType::_2D && glExtents.width > 0 &&
++                    glExtents.height > 0 && glExtents.depth == 1 &&
++                    sourceBuffer.get() && byteSize > 0 && byteSize <= kMaxBytes &&
++                    rowPitch > 0 && rows > 0 && uint64_t(rowPitch) * rows == byteSize &&
++                    rowPitch % kTextureRowSizeAlignment == 0 &&
++                    sourceOffset % kBufferCopyToBufferAlignment == 0 &&
++                    byteSize % kBufferCopyToBufferAlignment == 0 &&
++                    sourceOffset <= source.requestedSize() &&
++                    byteSize <= source.requestedSize() - sourceOffset &&
++                    sourceOffset <= source.actualSize() &&
++                    byteSize <= source.actualSize() - sourceOffset &&
++                    (mProcTable->bufferGetUsage(sourceBuffer.get()) & WGPUBufferUsage_CopySrc),
++                "Invalid GPU texture source range", GL_INVALID_OPERATION);
++
++    // Commit any pending mapped PBO writes before encoding the snapshot.
++    ANGLE_TRY(source.unmap());
++    BufferHelper staging;
++    ANGLE_TRY(staging.initBuffer(mProcTable, contextWgpu->getDevice(), byteSize,
++                               WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, MapAtCreation::No));
++    ANGLE_CHECK_GL_ALLOC(contextWgpu, staging.valid());
++    webgpu::CommandEncoderHandle encoder;
++    ANGLE_TRY(contextWgpu->getCurrentCommandEncoder(
++        RenderPassClosureReason::CopyBufferToTexture, &encoder));
++    mProcTable->commandEncoderCopyBufferToBuffer(encoder.get(), sourceBuffer.get(), sourceOffset,
++                                                 staging.getBuffer().get(), 0, byteSize);
++    // A following mapAsync/BufferSubData must see the earlier source read
++    // submitted, even when the destination mip is allocated lazily.
++    ANGLE_TRY(contextWgpu->flush(RenderPassClosureReason::CopyBufferToTexture));
++
++    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
++    layout.bytesPerRow = rowPitch;
++    layout.rowsPerImage = rows;
++    const gl::LevelIndex levelGL(index.getLevelIndex());
++    const auto region = GetSubresourceCopyRegion(index, destOffset, glExtents);
++    appendSubresourceUpdate(levelGL,
++        SubresourceUpdate(UpdateSource::Texture, levelGL, region.layerIndex, region.layerCount,
++                          region.copyBox, staging.getBuffer(), layout));
+     return angle::Result::Continue;
+ }
