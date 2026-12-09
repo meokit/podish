@@ -139,7 +139,7 @@ jobs:
           path: Podish.Cli/bin/Release/net12.0/linux-x64/publish/**
 
   build-macos:
-    name: Build macOS full solution
+    name: Build macOS native solution
     runs-on: macos-latest
 
     steps:
@@ -155,19 +155,157 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install native build dependencies
+        run: brew install cmake ninja
+
+      # Do not use a stock Wasm SDK for the Browser project. Preserve the
+      # native solution projects and their normal stock .NET dependencies.
+      - name: Build native projects
         run: |
+          python3 -c 'import xml.etree.ElementTree as E; print("\n".join(p.attrib["Path"] for p in E.parse("Podish.slnx").iter("Project") if not p.attrib["Path"].startswith("Podish.Browser/")))' > "$RUNNER_TEMP/native-projects"
+          while IFS= read -r project; do
+            dotnet build "$project" -c Debug -m:1
+          done < "$RUNNER_TEMP/native-projects"
+
+  browser-angle:
+    name: Build independent ANGLE WebGPU module
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.21.1'
+      - name: Native ANGLE build prerequisites
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
           brew install cmake ninja
+          df -h "$RUNNER_TEMP"
+      - name: Restore source-keyed ANGLE module
+        id: angle-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/podish-angle-module
+          key: browser-angle-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('android/build-angle-webgpu*.sh', 'android/angle-webgpu/**', 'graphics/guest/include/GLES3/**', 'graphics/bridge/**', 'Podish.Browser/scripts/angle_module.py') }}
+      - name: Build or verify ANGLE from the existing pinned source pipeline
+        run: python3 Podish.Browser/scripts/angle_module.py --out "$RUNNER_TEMP/podish-angle-module" --build-root "$RUNNER_TEMP/podish-angle-src"
+      - name: Save only verified ANGLE module
+        if: steps.angle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/podish-angle-module
+          key: ${{ steps.angle-cache.outputs.cache-primary-key }}
+      - name: Transfer independently built module to Browser gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: podish-angle-webgpu-ci
+          path: ${{ runner.temp }}/podish-angle-module/
+          if-no-files-found: error
 
-      - name: Install WebAssembly workload
-        run: dotnet workload install wasm-tools --skip-manifest-update
-
-      - name: Build full solution
-        run: dotnet build Podish.slnx -c Debug -m:1
-
-      - name: Publish Android browser with CoreCLR R2R
+  browser-shared:
+    name: Build and qualify shared CoreCLR Browser
+    runs-on: macos-latest
+    needs: browser-angle
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.21.1'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Builder prerequisites
         run: |
-          dotnet publish Podish.Browser -c Release -m:1 -p:FiberGuestI386=false -p:FibercpuBakingPreset=1.5m -p:WasmBlockJit=ON -o "$RUNNER_TEMP/podish-browser"
-          find "$RUNNER_TEMP/podish-browser/wwwroot/_framework" -name 'Podish.Browser.r2r.*.wasm' -print | grep -q .
+          test "$(uname -m)" = arm64
+          sw_vers
+          brew install cmake ninja
+          df -h "$RUNNER_TEMP"
+          cmake --version
+          ninja --version
+      - name: Restore verified shared toolchain
+        id: shared-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/podish-shared/sdk
+            ${{ runner.temp }}/podish-shared/crossgen-pack
+            ${{ runner.temp }}/podish-shared/pack-tasks
+            ${{ runner.temp }}/podish-shared/em-cache
+            ${{ runner.temp }}/podish-shared/toolchain-manifest.json
+          key: browser-shared-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Podish.Browser/scripts/shared-toolchain.lock.json', 'Podish.Browser/scripts/shared_toolchain.py', 'tests/gles/shared-clr/pinned-dotnet-shared-webcil.patch', 'global.json') }}
+      - name: Source-build or verify the locked toolchain
+        run: python3 Podish.Browser/scripts/shared_toolchain.py --root "$RUNNER_TEMP/podish-shared" --jobs 2 bootstrap
+      - name: Cache only a completed verified toolchain
+        if: steps.shared-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/podish-shared/sdk
+            ${{ runner.temp }}/podish-shared/crossgen-pack
+            ${{ runner.temp }}/podish-shared/pack-tasks
+            ${{ runner.temp }}/podish-shared/em-cache
+            ${{ runner.temp }}/podish-shared/toolchain-manifest.json
+          key: ${{ steps.shared-cache.outputs.cache-primary-key }}
+      - name: Publish and audit shared Browser
+        run: python3 Podish.Browser/scripts/shared_toolchain.py --root "$RUNNER_TEMP/podish-shared" --jobs 2 publish --out "$RUNNER_TEMP/podish-browser"
+      - uses: actions/download-artifact@v4
+        with:
+          name: podish-angle-webgpu-ci
+          path: ${{ runner.temp }}/podish-angle-module
+      - name: Verify the separate ANGLE module and final ABI
+        run: |
+          python3 Podish.Browser/scripts/angle_module.py --out "$RUNNER_TEMP/podish-angle-module" --verify-only
+          python3 Podish.Browser/scripts/audit_shared_browser.py "$RUNNER_TEMP/podish-browser/wwwroot" --angle-dir "$RUNNER_TEMP/podish-angle-module" --out "$RUNNER_TEMP/podish-browser/browser-abi-manifest.json"
+      - name: Install pinned Zig for the actual AArch64 fixture
+        run: |
+          archive="$RUNNER_TEMP/zig.tar.xz"
+          curl -fLsS --retry 3 https://ziglang.org/download/0.15.2/zig-aarch64-macos-0.15.2.tar.xz -o "$archive"
+          echo "3cc2bab367e185cdfb27501c4b30b1b0653c28d9f73df8dc91488e66ece5fa6b  $archive" | shasum -a 256 -c -
+          tar -xf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-aarch64-macos-0.15.2" >> "$GITHUB_PATH"
+      - name: Build Native CLI for guest image import (ordinary host runtime)
+        run: |
+          export DOTNET_ROOT="$RUNNER_TEMP/podish-shared/sdk" DOTNET_ROOT_ARM64="$RUNNER_TEMP/podish-shared/sdk"
+          export PATH="$DOTNET_ROOT:$PATH"
+          dotnet publish Podish.Cli -c Release -m:1 -p:FiberGuestI386=false -p:FibercpuBakingPreset=1.5m -o "$RUNNER_TEMP/podish-cli"
+      - name: Real Browser AArch64 GLES3 wire smoke
+        run: |
+          export DOTNET_ROOT="$RUNNER_TEMP/podish-shared/sdk" DOTNET_ROOT_ARM64="$RUNNER_TEMP/podish-shared/sdk"
+          export DOTNET="$DOTNET_ROOT/dotnet"
+          export PATH="$DOTNET_ROOT:$PATH"
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version
+          bash tests/gles/run-browser-godot-es3-wire.sh "$RUNNER_TEMP/podish-cli/Podish.Cli.dll" "$RUNNER_TEMP/podish-browser/wwwroot" "$RUNNER_TEMP/podish-angle-module" "$RUNNER_TEMP/podish-gles-smoke" godot-es3
+      - name: Preserve wire diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: podish-browser-wire-diagnostics
+          path: |
+            ${{ runner.temp }}/podish-gles-smoke/console.log
+            ${{ runner.temp }}/podish-gles-smoke/canvas.png
+          if-no-files-found: ignore
+      - name: Bundle the independently qualified ANGLE module
+        run: |
+          site="$RUNNER_TEMP/podish-browser/wwwroot"
+          mkdir "$site/angle-webgpu"
+          cp "$RUNNER_TEMP/podish-angle-module/"{angle-webgpu.wasm,angle-webgpu.mjs,gles-commands.mjs,probe.html} "$site/angle-webgpu/"
+          cp "$RUNNER_TEMP/podish-angle-module/angle-module-manifest.json" "$RUNNER_TEMP/podish-browser/"
+          python3 Podish.Browser/scripts/audit_shared_browser.py "$site" --angle-dir "$site/angle-webgpu" --out "$RUNNER_TEMP/podish-browser/browser-abi-manifest.json"
+      - name: Upload Browser publish only after ABI and real wire gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: podish-browser-shared-publish
+          path: |
+            ${{ runner.temp }}/podish-browser/wwwroot/
+            ${{ runner.temp }}/podish-browser/browser-abi-manifest.json
+            ${{ runner.temp }}/podish-browser/toolchain-manifest.json
+            ${{ runner.temp }}/podish-browser/angle-module-manifest.json
+          if-no-files-found: error
 
   publish-macos:
     name: Publish macOS PodishCli NativeAOT

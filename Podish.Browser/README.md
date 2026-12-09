@@ -12,17 +12,33 @@ symbol tables (`FIBERCPU_ENABLE_HANDLER_REFLECTION=OFF`). Set
 
 ## Build and serve
 
-Install the SDK pinned in `global.json`, Node.js 24, CMake, Ninja, and Python 3. The .NET workload
-supplies the matching Emscripten compiler used to build and link `libfibercpu`.
-Use the exact preview SDK version in `global.json` and its matching workload
-packs (the preview NuGet source is configured in `NuGet.Config`). Publish into a
-fresh output directory when changing SDK versions or R2R settings. The default
-publish is R2R; pass `-p:PublishReadyToRun=false` for interpreter comparison.
+The qualified Browser build is AArch64, 1.5m baked tables, Wasm block JIT,
+composite R2R WebCIL, and the shared synchronous GLES transport. A stock
+`wasm-tools` workload is not compatible. On macOS arm64 install Python 3.12+,
+Node.js 22.21.1, CMake, Ninja and Git, then run from the repository root:
 
 ```sh
-dotnet workload install wasm-tools --skip-manifest-update
-dotnet publish Podish.Browser -c Release
+export TOOLCHAIN="$HOME/.cache/podish/browser-shared"
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" bootstrap
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" publish --out artifacts/browser
 python3 scripts/serve_browserwasm.py
+```
+
+Choose a new output directory on subsequent publishes. Bootstrap verifies the
+public input hashes and builds the patched runtime, Crossgen2 and WebCIL tools;
+publish verifies the toolchain and all 37 shared-memory Wasm modules before
+exposing the output. See [toolchain lock and CI](../docs/browser-shared-toolchain.md).
+
+For GLES/WebGPU, build the **independent** ANGLE module with the existing pinned
+source pipeline, not the CoreCLR Emscripten SDK:
+
+```sh
+python3 Podish.Browser/scripts/angle_module.py \
+  --build-root "$HOME/.cache/podish/angle-source" --out artifacts/angle-webgpu
+mkdir artifacts/browser/wwwroot/angle-webgpu
+cp artifacts/angle-webgpu/{angle-webgpu.mjs,angle-webgpu.wasm,gles-commands.mjs,probe.html} artifacts/browser/wwwroot/angle-webgpu/
+python3 Podish.Browser/scripts/audit_shared_browser.py artifacts/browser/wwwroot \
+  --angle-dir artifacts/browser/wwwroot/angle-webgpu --out artifacts/browser/browser-abi-manifest.json
 ```
 
 Open `http://127.0.0.1:8081/?import=1` to upload a rootfs archive. To serve the
@@ -67,7 +83,7 @@ camera, Bluetooth and printing support along with bundled apps such as the
 browser and gallery. Use the full image for apps that require those features.
 
 ```sh
-dotnet publish Podish.Browser -c Release -p:FiberGuestI386=false -p:FibercpuBakingPreset=1.5m -p:WasmBlockJit=ON -o /tmp/podish-browser
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" publish --out /tmp/podish-browser
 ln -s "$PWD/.fiberpod/oci/images/localhost_podish-android13_browser" /tmp/podish-browser/wwwroot/android
 python3 scripts/serve_browserwasm.py --dir /tmp/podish-browser/wwwroot
 ```
@@ -100,7 +116,8 @@ an additional 8 MiB allocation for each guest thread.
 
 ## Run in Node.js
 
-Run a noninteractive i386 guest command from an uncompressed rootfs tar. The
+The historical i386 benchmark requires an i386-capable archived publish (not the
+current qualified AArch64-only build). Run a noninteractive i386 guest command from an uncompressed rootfs tar. The
 runner uses the same published Wasm bundle as the browser, writes guest output
 to Node's standard streams, and returns the guest exit status. Guest stdin is
 closed and the native host JIT is disabled.

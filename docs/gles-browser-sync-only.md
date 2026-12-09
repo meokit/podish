@@ -49,27 +49,12 @@ runtime patch is introduced. Browser native CPU and SQLite compile with
 `-pthread`, and the canonical Guest Wasm emitter declares the matching
 shared memory import; the native emitter is unchanged.
 
-Example with the already qualified shared SDK and toolchain, using
-environment variables for local paths (not transport switches):
-
-```sh
-dotnet publish Podish.Browser -c Release \
-  -p:FiberGuestI386=false -p:FibercpuBakingPreset=1.5m -p:WasmBlockJit=ON \
-  -p:PublishReadyToRun=true -p:PublishReadyToRunComposite=true \
-  -p:WasmEnableWebcil=true \
-  -p:SharedCrossgen2Pack="$SHARED_CROSSGEN2_PACK" \
-  -p:Crossgen2Path="$SHARED_CROSSGEN2" \
-  -p:_WebAssemblySdkTasksAssembly="$SHARED_PACK_TASKS" \
-  -p:WasmCachePath="$SHARED_EM_CACHE"
-```
-
-Use the qualified private SDK for `dotnet` itself. The earlier
-[shared-memory toolchain report](gles-shared-memory-toolchain.md)
-and [synchronous pump report](gles-shared-worker-synchronous-pump.md)
-describe the source-built toolchain and runtime contract. A stock
-private-memory pack is not a fallback mode. The Browser runtime checks
-that its heap is a SharedArrayBuffer. Audit the memory imports of all
-published Wasm files with `tests/gles/shared-backing/audit-toolchain.py`.
+The formal public-input builder now replaces the historical local SDK recipe.
+See [Browser shared toolchain lock](browser-shared-toolchain.md) for the
+reproducible bootstrap, single publish command, and CI qualification. Stock
+private-memory packs are not a fallback mode. The Browser runtime still
+checks that its heap is a SharedArrayBuffer. The historical results below
+retain their original toolchain and artifact hashes.
 
 The upload timing/trace instrumentation and test-only stop controls do
 not select an alternative transport. The prior three-mode benchmark is

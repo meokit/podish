@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "platform": "darwin-arm64",
+  "sdk_version": "12.0.100-alpha.1.26604.107",
+  "runtime_version": "12.0.0-alpha.1.26604.107",
+  "emscripten_pack_version": "12.0.0-alpha.1.26575.1",
+  "emscripten_version": "6.0.2",
+  "source": {
+    "url": "https://github.com/dotnet/dotnet.git",
+    "commit": "2c710a85cf2a12e36008753b80ec6f6029294193",
+    "patch": "tests/gles/shared-clr/pinned-dotnet-shared-webcil.patch",
+    "patch_sha256": "17ed4549f4bab3232465b570fc00880c5542a0b300192f40c6e17d94eb02b906"
+  },
+  "inputs": [
+    {
+      "role": "sdk",
+      "file": "dotnet-sdk-12.0.100-alpha.1.26604.107-osx-arm64.tar.gz",
+      "url": "https://ci.dot.net/public/Sdk/12.0.100-alpha.1.26604.107/dotnet-sdk-12.0.100-alpha.1.26604.107-osx-arm64.tar.gz",
+      "sha256": "8b4a0ea069b1c8b849f02740f07bdeca69674cdb27bbceefddb9f61aed4b2574",
+      "size": 188277095
+    },
+    {
+      "role": "workload",
+      "file": "microsoft.net.runtime.emscripten.6.0.2.cache.osx-arm64.12.0.0-alpha.1.26575.1.nupkg",
+      "url": "https://pkgs.dev.azure.com/dnceng/9ee6d478-d288-47f7-aacc-f6e6d082ae6d/_packaging/278e57fb-7c6e-4de3-96e6-3224f2148f06/nuget/v3/flat2/microsoft.net.runtime.emscripten.6.0.2.cache.osx-arm64/12.0.0-alpha.1.26575.1/microsoft.net.runtime.emscripten.6.0.2.cache.osx-arm64.12.0.0-alpha.1.26575.1.nupkg",
+      "sha256": "4053a27451ae073960c88241e53ac0897bd5ad6887a58e65ae5589264b332171",
+      "size": 87524085
+    },
+    {
+      "role": "workload",
+      "file": "microsoft.net.runtime.emscripten.6.0.2.node.osx-arm64.12.0.0-alpha.1.26575.1.nupkg",
+      "url": "https://pkgs.dev.azure.com/dnceng/9ee6d478-d288-47f7-aacc-f6e6d082ae6d/_packaging/278e57fb-7c6e-4de3-96e6-3224f2148f06/nuget/v3/flat2/microsoft.net.runtime.emscripten.6.0.2.node.osx-arm64/12.0.0-alpha.1.26575.1/microsoft.net.runtime.emscripten.6.0.2.node.osx-arm64.12.0.0-alpha.1.26575.1.nupkg",
+      "sha256": "98b678864effbaf67391df5c1260a7daec1edd6637701c200aaeaa15fecc776e",
+      "size": 23942625
+    },
+    {
+      "role": "workload",
+      "file": "microsoft.net.runtime.emscripten.6.0.2.python.osx-arm64.12.0.0-alpha.1.26575.1.nupkg",
+      "url": "https://pkgs.dev.azure.com/dnceng/9ee6d478-d288-47f7-aacc-f6e6d082ae6d/_packaging/278e57fb-7c6e-4de3-96e6-3224f2148f06/nuget/v3/flat2/microsoft.net.runtime.emscripten.6.0.2.python.osx-arm64/12.0.0-alpha.1.26575.1/microsoft.net.runtime.emscripten.6.0.2.python.osx-arm64.12.0.0-alpha.1.26575.1.nupkg",
+      "sha256": "58f05b10ee2a45c1ff0537172b80896b12376f4f542de8e34b4ed37d96ad25b5",
+      "size": 58520283
+    },
+    {
+      "role": "workload",
+      "file": "microsoft.net.runtime.emscripten.6.0.2.sdk.osx-arm64.12.0.0-alpha.1.26575.1.nupkg",
+      "url": "https://pkgs.dev.azure.com/dnceng/9ee6d478-d288-47f7-aacc-f6e6d082ae6d/_packaging/278e57fb-7c6e-4de3-96e6-3224f2148f06/nuget/v3/flat2/microsoft.net.runtime.emscripten.6.0.2.sdk.osx-arm64/12.0.0-alpha.1.26575.1/microsoft.net.runtime.emscripten.6.0.2.sdk.osx-arm64.12.0.0-alpha.1.26575.1.nupkg",
+      "sha256": "a945c050c8c280146cfd2549d4a9ed699da26c729c7094a868349ae2d1e25c5b",
+      "size": 120181492
+    },
+    {
+      "role": "workload",
+      "file": "microsoft.net.runtime.webassembly.sdk.12.0.0-alpha.1.26604.107.nupkg",
+      "url": "https://pkgs.dev.azure.com/dnceng/9ee6d478-d288-47f7-aacc-f6e6d082ae6d/_packaging/278e57fb-7c6e-4de3-96e6-3224f2148f06/nuget/v3/flat2/microsoft.net.runtime.webassembly.sdk/12.0.0-alpha.1.26604.107/microsoft.net.runtime.webassembly.sdk.12.0.0-alpha.1.26604.107.nupkg",
+      "sha256": "bcdf9e784baf5f0c8fe795b0ea8030808d1751ddf41079b0cb9641be76b6e1af",
+      "size": 4648918
+    },
+    {
+      "role": "pack-task",
+      "file": "microsoft.net.sdk.webassembly.pack.12.0.0-alpha.1.26604.107.nupkg",
+      "url": "https://pkgs.dev.azure.com/dnceng/9ee6d478-d288-47f7-aacc-f6e6d082ae6d/_packaging/278e57fb-7c6e-4de3-96e6-3224f2148f06/nuget/v3/flat2/microsoft.net.sdk.webassembly.pack/12.0.0-alpha.1.26604.107/microsoft.net.sdk.webassembly.pack.12.0.0-alpha.1.26604.107.nupkg",
+      "sha256": "1b359d5f9daa6f89d42e1b720ab5a0218446094c8d228d379735564cc5bc566f",
+      "size": 4637190
+    },
+    {
+      "role": "crossgen",
+      "file": "microsoft.netcore.app.crossgen2.osx-arm64.12.0.0-alpha.1.26604.107.nupkg",
+      "url": "https://pkgs.dev.azure.com/dnceng/9ee6d478-d288-47f7-aacc-f6e6d082ae6d/_packaging/278e57fb-7c6e-4de3-96e6-3224f2148f06/nuget/v3/flat2/microsoft.netcore.app.crossgen2.osx-arm64/12.0.0-alpha.1.26604.107/microsoft.netcore.app.crossgen2.osx-arm64.12.0.0-alpha.1.26604.107.nupkg",
+      "sha256": "5d3235aa08e5841728fcbcc3b12798568800a6a809177b0ca398ea38408eddc2",
+      "size": 13606686
+    },
+    {
+      "role": "workload",
+      "file": "microsoft.netcore.app.runtime.browser-wasm.12.0.0-alpha.1.26604.107.nupkg",
+      "url": "https://pkgs.dev.azure.com/dnceng/9ee6d478-d288-47f7-aacc-f6e6d082ae6d/_packaging/278e57fb-7c6e-4de3-96e6-3224f2148f06/nuget/v3/flat2/microsoft.netcore.app.runtime.browser-wasm/12.0.0-alpha.1.26604.107/microsoft.netcore.app.runtime.browser-wasm.12.0.0-alpha.1.26604.107.nupkg",
+      "sha256": "2df58dd0261880b08a2855a31762bb92c91550588c8d26dc0c5c5610fd7f02e2",
+      "size": 65519963
+    },
+    {
+      "role": "icu",
+      "file": "microsoft.netcore.runtime.icu.transport.12.0.0-alpha.1.26569.1.nupkg",
+      "url": "https://pkgs.dev.azure.com/dnceng/9ee6d478-d288-47f7-aacc-f6e6d082ae6d/_packaging/fa118d70-e738-40db-88b0-d0bf58712957/nuget/v3/flat2/microsoft.netcore.runtime.icu.transport/12.0.0-alpha.1.26569.1/microsoft.netcore.runtime.icu.transport.12.0.0-alpha.1.26569.1.nupkg",
+      "sha256": "2dca6cc89fb94b5145e9a8f5e65a4dbb864aed36fde65a41d77e118e1ce4f1e5",
+      "size": 46306500
+    },
+    {
+      "role": "timezone",
+      "file": "system.runtime.timezonedata.12.0.0-beta.26566.1.nupkg",
+      "url": "https://pkgs.dev.azure.com/dnceng/9ee6d478-d288-47f7-aacc-f6e6d082ae6d/_packaging/fa118d70-e738-40db-88b0-d0bf58712957/nuget/v3/flat2/system.runtime.timezonedata/12.0.0-beta.26566.1/system.runtime.timezonedata.12.0.0-beta.26566.1.nupkg",
+      "sha256": "1d1f250c7ae7f7810e632bfb7754aa1e93665f327503804362365db86c73ec85",
+      "size": 291873
+    }
+  ]
+}
