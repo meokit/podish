@@ -324,3 +324,171 @@ extern "C" fn fiber_netns_poll(n: u64, now_ms: i64, next_poll_ms: *mut i64) -> i
 1. **第 6.1 项部分核实**：现有 smoltcp/std 静态库构建与 pthread/shared 链接、Node UDP 环回已通过；默认预编译 std 的共享链接失败并已找到 nightly 重编绕法。未来密码学 crate、CoreCLR 全量原生链接及 `audit_shared_browser.py` 尚未测。
 2. **第 6.2 项未核实**：未访问 Tailscale controlplane 或验证 COEP 响应头。
 3. **第 6.3 项未核实**：当前 47 个 C ABI 中无外部 IP 包入口或出口，未接入 TailnetDevice/SAB/IRQ，也未测小包吞吐、延迟、MTU。P0 下一步应在上述已验证共享工具链上实现并验证内存内哑管道，而非直接进入公网协议联调。
+
+### 7.4 工具链收敛实验（2026-12-10）
+
+复用 §7.1 的源码副本、`smoke.c`、Emscripten 6.0.3、Node v24.18.1 和相同共享内存链接参数，在 stable rustc 1.99.1 (`58cf8f9c3`)、Cargo 1.99.1 上继续验证；`rustup component add --toolchain stable rust-src` 成功（已安装）。源码 SHA-256 与上次实验一致。
+
+**Q1：stable + RUSTC_BOOTSTRAP=1 能否替代 nightly？能。** 以下所有命令在 `/tmp/podish-wasm-netstack-spike/` 执行，先加载 §7.1 环境（`source env.sh`）：
+
+```bash
+rustup component add --toolchain stable rust-src
+export RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals"
+args=(--manifest-path crate/Cargo.toml --release --locked
+      --target wasm32-unknown-emscripten --lib --crate-type staticlib)
+
+RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR=target-bootstrap-unwind \
+  cargo +stable rustc -Z build-std=std,panic_unwind "${args[@]}"
+
+# 对每个成功归档的实验使用同一 C 自检和链接参数：
+mode=bootstrap-unwind
+emcc -O2 -pthread -sSHARED_MEMORY=1 -sENVIRONMENT=node -sEXIT_RUNTIME=1 \
+  smoke.c "target-$mode/wasm32-unknown-emscripten/release/libfiberish_netstack.a" \
+  -o "$mode.js"
+"$NODE" "$mode.js"
+```
+
+归档 2,210,510 B，链接成功，wasm 134,825 B（相对 §7.1 共享 baseline 增加 108,156 B）。Node 退出码 0，输出与 nightly 自检相同：
+
+```text
+shared threading support=1
+namespace=1 ipv4=0a000001/24 sent=10
+recv rc=0 bytes=10 payload=hello wasm source=7f000001:12345 next=50 notifications=2
+PASS
+```
+
+仍有以下警告，不是纯 stable 功能保证：
+
+```text
+warning: unstable feature specified for `-Ctarget-feature`: `atomics`
+  |
+  = note: this feature is not stably supported; its behavior can change in the future
+```
+
+**Q2：panic=abort 能否省掉 build-std？不能。** 按以下三个配置构建，分别使用独立 target 目录；其中第三个为附加对照，让 Cargo profile 与重编标准库所用 panic 策略一致。
+
+```bash
+# A: 只设置 panic=abort，不使用 bootstrap 或 build-std
+unset RUSTC_BOOTSTRAP
+RUSTFLAGS="$RUSTFLAGS -C panic=abort" CARGO_TARGET_DIR=target-abort-prebuilt \
+  cargo +stable rustc "${args[@]}"
+
+# B: RUSTFLAGS 设置 panic=abort，重编 std
+RUSTC_BOOTSTRAP=1 RUSTFLAGS="$RUSTFLAGS -C panic=abort" \
+  CARGO_TARGET_DIR=target-bootstrap-abort \
+  cargo +stable rustc -Z build-std=std "${args[@]}"
+
+# C: 用 Cargo profile 选择 abort，并重编 std,panic_abort
+RUSTC_BOOTSTRAP=1 CARGO_PROFILE_RELEASE_PANIC=abort \
+  CARGO_TARGET_DIR=target-bootstrap-abort-profile \
+  cargo +stable rustc -Z build-std=std,panic_abort "${args[@]}"
+```
+
+| 配置 | 归档字节数 | 共享链接 / Node 自检 | wasm 字节数 |
+|---|---:|---|---:|
+| A：预编译 std + panic=abort | 12,893,856 | 链接失败（std 对象） | — |
+| B：RUSTFLAGS panic=abort + build-std=std | — | rustc 编译失败 E0152 | — |
+| C：Cargo profile abort + build-std=std,panic_abort | 2,124,508 | 链接成功 / PASS | 128,358 |
+
+A 的实际 wasm-ld 报错（阻塞点已从 panic_unwind 转到 std 本身）：
+
+```text
+wasm-ld: error: --shared-memory is disallowed by std-d9e0869befef156c.std.2100e443908761e6-cgu.0.rcgu.o because it was not compiled with 'atomics' or 'bulk-memory' features.
+```
+
+B 的实际 rustc 报错（日志显示两个 core 分别来自本次重编产物与 rustup 预编译 sysroot）：
+
+```text
+error[E0152]: duplicate lang item in crate `core`: `sized`
+  |
+  = note: the lang item is first defined in crate `core` (which `std` depends on)
+  = note: first definition in `core` loaded from /tmp/podish-wasm-netstack-spike/target-bootstrap-abort/wasm32-unknown-emscripten/release/deps/libcore-fd37fb1d752f3ec9.rlib, /tmp/podish-wasm-netstack-spike/target-bootstrap-abort/wasm32-unknown-emscripten/release/deps/libcore-fd37fb1d752f3ec9.rmeta
+  = note: second definition in `core` loaded from /Users/jiangyiheng/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/wasm32-unknown-emscripten/lib/libcore-a2fa5f70dc0d50dd.rlib, /Users/jiangyiheng/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/wasm32-unknown-emscripten/lib/libcore-a2fa5f70dc0d50dd.rmeta
+```
+
+C 的 Node 输出同 Q1，退出码 0；与 Q1 同样有 atomics 不稳定警告。C 的正常路径自检成功不代表 panic 时的行为已验证。它仍须重编 std，不能消除 build-std。
+
+**Q3：atomics 是否必须？是，对当前 Podish.Browser 的同模块静态链接路径必须。** 注意仓库正式路径直接指定的是 `-pthread`，而非在 csproj 中同时显式拼接 `-sSHARED_MEMORY=1`。本次同版本 emcc 追加对照（省略显式 SHARED_MEMORY）：
+
+```sh
+emcc -O2 -pthread -sENVIRONMENT=node -sEXIT_RUNTIME=1 smoke.c \
+  target-bootstrap-unwind/wasm32-unknown-emscripten/release/libfiberish_netstack.a \
+  -o pthread-implicit.js
+"$NODE" pthread-implicit.js
+"$EMSDK_TOOLS/bin/wasm-dis" pthread-implicit.wasm -o pthread-implicit.wat
+grep -m 1 'memory.*shared' pthread-implicit.wat
+```
+
+同样输出 PASS，wasm 字节数仍为 134,825，实际内存声明（Q1 与 C 产物亦相同）：
+
+```wat
+(import "env" "memory" (memory $mimport$0 256 256 shared))
+```
+
+仓库证据（查阅时 HEAD 为 `0c04f7c3`，以下为文件、行号及原文）：
+
+- [Podish.Browser/Podish.Browser.csproj:10–15](../Podish.Browser/Podish.Browser.csproj#L10-L15)：
+
+  ```xml
+  <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
+  <UseMonoRuntime>false</UseMonoRuntime>
+  <WasmBuildNative>true</WasmBuildNative>
+  <PublishReadyToRun>true</PublishReadyToRun>
+  <EmccExtraLDFlags>$(EmccExtraLDFlags) -mtail-call</EmccExtraLDFlags>
+  <EmccFlags>$(EmccFlags) -pthread</EmccFlags>
+  ```
+
+- [Directory.Build.props:71–74](../Directory.Build.props#L71-L74)：
+
+  ```xml
+  <!-- Browser Wasm has one graphics/scheduler ABI: shared memory + sync pump.
+       Keep its outputs separate from native builds. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Podish.Browser' Or '$(RuntimeIdentifier)' == 'browser-wasm' Or '$(FiberishForceBrowserWasm)' == 'true'">
+    <DefineConstants>$(DefineConstants);PODISH_BROWSER_SYNC</DefineConstants>
+  ```
+
+- [Fiberish.X86/Fiberish.X86.csproj:174](../Fiberish.X86/Fiberish.X86.csproj#L174)：
+
+  ```xml
+  <CMakeArgs Condition="'$(IsBrowserWasm)' == 'true'">$(CMakeArgs) -DFIBERCPU_ENABLE_WASM_JIT=$(WasmBlockJit) -DCMAKE_C_FLAGS=-pthread -DCMAKE_CXX_FLAGS=-pthread -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_TOOLCHAIN_FILE=&quot;$(EmscriptenToolchainFile)&quot; -DCMAKE_CROSSCOMPILING_EMULATOR=&quot;$(BrowserWasmNodeExecutable)&quot;</CMakeArgs>
+  ```
+
+- [Podish.Browser/scripts/shared_toolchain.py:166–167](../Podish.Browser/scripts/shared_toolchain.py#L166-L167)：
+
+  ```python
+  common = ["-DCMAKE_C_FLAGS=-pthread", "-DCMAKE_CXX_FLAGS=-pthread",
+            "-DCLR_CMAKE_RUNTIME_CORECLR=1", "-DCMAKE_BUILD_RUNTIME_FLAVOR=CoreCLR",
+  ```
+
+- [docs/gles-browser-sync-only.md:45–50](gles-browser-sync-only.md#L45-L50)：
+
+  ```text
+  The Browser target now **requires** the same shared native CoreCLR,
+  Crossgen2 and WebCIL pack tasks qualified before this cleanup. Native
+  managed multithreading and Guest SMP have not been enabled. No new
+  runtime patch is introduced. Browser native CPU and SQLite compile with
+  `-pthread`, and the canonical Guest Wasm emitter declares the matching
+  shared memory import; the native emitter is unchanged.
+  ```
+
+  同文件 :54–56：`reproducible bootstrap, single publish command, and CI qualification. Stock` / `private-memory packs are not a fallback mode. The Browser runtime still` / `checks that its heap is a SharedArrayBuffer. The historical results below`。
+
+- [Podish.Browser/frontend/public/podish-worker.mjs:269–270](../Podish.Browser/frontend/public/podish-worker.mjs#L269-L270)：
+
+  ```js
+  if (!(runtime.Module.HEAPU8.buffer instanceof SharedArrayBuffer))
+      throw new Error('Podish Browser requires the shared CoreCLR runtime pack');
+  ```
+
+- [Podish.Browser/scripts/audit_shared_browser.py:69–70](../Podish.Browser/scripts/audit_shared_browser.py#L69-L70)：
+
+  ```python
+  require(mem["flags"] == 3 and mem["shared"] and mem["maximum"] == 65536,
+          f"{p.name}: memory must be shared wasm32 with maximum 65536 pages: {mem}")
+  ```
+
+非共享例外：§7.1 的单线程独立 C 自检已通过，但不属于 Browser 产品构建；历史独立 CoreCLR fixture 明确可用 stock 或 private SDK（[docs/gles-shared-coreclr-native-feasibility.md:192–195](gles-shared-coreclr-native-feasibility.md#L192-L195)，原文 `The new [fixture](../tests/gles/shared-clr/) is intentionally not a production` / `project reference.`，以及 `` For shared mode add `-p:EmccFlags=-pthread -p:WasmCachePath=<private cache>`. ``）。另外 ANGLE 模块具有独立私有内存（[Podish.Browser/scripts/audit_shared_browser.py:108–109](../Podish.Browser/scripts/audit_shared_browser.py#L108-L109)，原文 `# ANGLE has its own private memory owner; do not include this independent` / `# module in the 37/37 accounting or demand that it be shared.`）。这些都不是当前 CoreCLR/Netstack 同模块的非共享备用路径。
+
+**建议：固定 stable 1.99.1 + rust-src + 局部 `RUSTC_BOOTSTRAP=1 -Z build-std=std,panic_unwind`，保留 §7.1 的 atomics flags。** 不必额外依赖 nightly，也不必为此改变 panic 策略；但 bootstrap 和 atomics 仍是非稳定功能，应只作用于 Browser Netstack 的交叉构建，固定版本并将共享链接及 Node 自检列为升级验收门。预编译 std 不能用于本次共享链接。本节收敛了 §7.1 的工具链选择，不改变其余未核实项。
+
+本次实验从首次启动至最后共享内存检查耗时 58 秒（两次矩阵脚本执行合计 27 秒）。`/tmp/podish-wasm-netstack-spike/converge.sh`、README、`convergence*.log` 与各分组 build/link/run 日志保留；未运行 Browser 发布或修改 Netstack 源码。
