@@ -1011,3 +1011,176 @@ python3 "$D/extract.py" "$D/audio-probe/capture"
 全 watchdog 窗口 200 s 已验证（最早完整导出 164.870 s，最晚 166.490 s；约 170 s 仅够转储，200 s 额外保留辅助日志）。clock 判定只需 11 s，可在完整 framework 起起来前查出 epoch overflow；audio-only 查证只需约 52 s，分别比完整 watchdog 更短。未尝试通过删减 Android 必要服务来加速，以免改变故障。
 
 全部证据在 `/tmp/podish-browser-watchdog/`：各侧 `capture/{system_server*.txt.gz,system_server*.txt,export-summary.json,console.log,markers.log,supplemental.log,canvas.png,final.png}`；`stack-comparison.json`、`clock-comparison.json`、`symbols/{audioserver.disasm,audioflinger-ctor.disasm,symbol-match.txt}`、`audio-probe/capture/audio-{crash,filter}.txt{,.gz}`、`clock-probe/{baseline,current}/console.log`、原始 fixture/hash 与复现脚本。没有修改生产代码：时钟域涉及 clock_gettime、absolute sleep/futex/timerfd 等，不是单一 JNI 或 watchdog 的低风险补丁。本次定位与网络路径无关，后续应单独收敛 guest monotonic clock origin 与所有 absolute deadline 的一致性，再复跑短探针、音频服务注册和完整 Android framework。
+
+### 7.10 guest 单调时间域修复与 framework 推进（2026-12-10）
+
+本节执行 §7.9 的时钟修复：**修复 CLOCK_MONOTONIC epoch-sized overflow，原 AudioFlinger SIGABRT 不再复现，media.audio_policy 已成功注册；200 s 内仍出现另一组 watchdog，完整 framework 验收尚未全部通过。** 未改 Rust/Netstack 或发布参数，也未越过本次时间域范围修理新的 framework 阻塞。
+
+#### 唯一基准与时间消费者审计
+
+`Fiberish.Core/Core/MonotonicClock.cs` 只有一个 runtime 启动基准 `OriginTicks = Stopwatch.GetTimestamp()`，由首次 KernelScheduler 构造触发类型初始化。其后的 `Nanoseconds = ToNanoseconds(Stopwatch.GetTimestamp() - OriginTicks)`、`Milliseconds = Nanoseconds/1000000` 共用此 origin；不为每个 syscall、task 或 clock 建立独立 origin。不论 Browser 或 Native，guest 单调域现在是 emulator runtime 启动相对的，而不是 host 的绝对 Stopwatch origin。原 scheduler 局部 TimeWheel/CurrentRealTick 仍用于**相对**等待，guest 绝对 deadline 首先在相同 guest 时间域减去 now 转成 delay，不直接把 guest absolute 数值当成 wheel tick。REALTIME/TAI、UTC 文件/IPC 元数据仍为 epoch。未改 syscall 返回码/结构布局。
+
+审计范围：基于 `4abf53c4` 的 `rg/git grep` 枚举 Stopwatch.GetTimestamp/Stopwatch.Frequency/MonotonicClock.Milliseconds/DateTime.UtcNow/DateTimeOffset.UtcNow/Environment.TickCount64，另查所有 CLOCK_*、CurrentTick 和 guest 可见图形 timestamp 消费点。逐行 118 项（包含传递调用与下面额外边界）保存于 `/tmp/podish-clock-fix/inventory-analysis.tsv`，前后 grep 原文亦保留。下表为按文件及原始行号合并的落点：
+
+| 文件（修改前行号） | 改动 | 理由 |
+|---|---|---|
+| `Core/MonotonicClock.cs:10–18`, `Core/KernelScheduler.cs:80` | 直接改 | 唯一 origin，scheduler 初始化；ns/ms 同源 |
+| `Syscalls/SyscallHandlers.System.cs:39–54` | 直接改 | sysinfo uptime、times elapsed ticks 不再各自创建 origin |
+| 同文件 :696–700, 717–728 | 直接改 | GetSleepClockNs 与 TryGetClockTime 的 MONOTONIC/RAW/COARSE/BOOTTIME 读取同一 ns |
+| 同文件 :577, 642–663 | 传递改 | nanosleep、clock_nanosleep relative/absolute、SleepSyscallCompletion remain 经同一 helper；absolute REALTIME 仍 epoch |
+| 同文件 :60,487,692,712,853 | 不改 | time/gettimeofday/realtime/TAI epoch；CPU clock resolution 用频率而非 absolute |
+| `Syscalls/SyscallHandlers.Thread.cs:74,111,463,495` | 传递改 | futex WAIT_BITSET/WAIT_REQUEUE_PI 的 time32/time64 absolute 使用 GetSleepClockNs；FUTEX_WAIT relative 与 origin 无关 |
+| `Syscalls/SyscallHandlers.Time64.cs:15–20,462,526` | 传递改 | POSIX timer absolute monotonic 使用 MonotonicClock.Milliseconds、REALTIME epoch；relative 和 gettime remaining 保持 scheduler 局部期限差 |
+| `Syscalls/VirtualFDs.cs:459–461` | 传递改 | timerfd MONOTONIC/BOOTTIME/BOOTTIME_ALARM absolute 使用同一 ms；REALTIME/REALTIME_ALARM epoch |
+| `Syscalls/ProcFsManager.cs:366–367,385` | 直接改 | /proc/uptime、stat btime 与 sysinfo/BOOTTIME 同源 |
+| `VFS/DrmCardInode.cs:567,588` | 传递改 | flip timer delay 和返回 guest 的 DRM_EVENT_FLIP_COMPLETE timestamp 使用同一 ms |
+| `VFS/EvdevInode.cs:154–155` | 直接改 | EVIOCSCLOCKID=1/7 input_event 使用 boot-relative us；0 保持 epoch |
+| `Podish.Core/Graphics/VirtualGpuSyncFile.cs:54–58` | 直接改 | guest sync_file timestamp_ns 与 clock_gettime MONOTONIC 一致 |
+| `Podish.Wayland/WaylandCore.cs:1064–1076`、WaylandPhysicalPresentationProtocol 注释 | 直接改 | renderer 原始 physical timestamp 进入 guest fence/wp_presentation 时统一 FromHostNanoseconds；discard 的 0 保持；Host KmsEglWindow 的实际 timestamp 验证不改 |
+| `Core/KernelScheduler.cs:729,1207,1282`、KernelScheduler.BootProfile.cs:12–200、KernelScheduler.AArch64Smp.cs:547–615 | 不改 | scheduler 相对耗时/切片/诊断/自旋，raw 起止点同域 |
+| `Core/FiberTask.cs:253,264,273,289–291` | 不改 | CPU accounting duration，CPU clocks 累加运行耗时 |
+| `Syscalls/SyscallHandlers.Select.cs:214`、SysVSemManager.cs:252,330–331 | 不改 | select 诊断耗时/semtimedop 相对等待；raw 起止同域 |
+| `Memory/{MonotonicTime,MemoryStatsSnapshot,AddressSpacePolicy}.cs` | 不改 | LRU、cache TTL、内存统计内部时间，非 guest 时钟 |
+| `VFS/FuseFileSystem.cs:174,180`、FuseDevice.cs:61,72,81,285 | 不改 | FUSE TTL/roundtrip 内部域 |
+| `VFS/BinderDeviceInode.cs:376`、BlockingHostOperationAwaitable.cs:152 | 不改 | profile/诊断时间，非 guest deadline |
+| `Net/LoopbackNetNamespace.cs:850,953`、VFS/NetstackSocketInode.cs:1658,1686,1702、HostSocketProbeEngine.cs:174,637 | 不改 | smoltcp/host sockets polling 与内部 timeout，网络时间源一致且不作为 guest timestamp |
+| `Syscalls/SysVShmManager.cs:127,262,305,408,459,552`、SysVSemManager.cs:204,318,421,459,499,630；Filesystem.Utimes.cs:32；VFS/{DevPts,Structs,ProcFs}.cs | 不改 | IPC/文件 stat 时间戳是 realtime |
+| `Podish.Core/Graphics/KmsEglWindow.cs:95–98`、DesktopWaylandCompositor.cs:2176、BrowserAndroidDesktop.cs:72、BrowserExports.TunnelPump.cs:115 | 不改 | host physical timestamp 校验/动画时间/协议 origin 未指定的 wl_callback.done / smoltcp 内部时钟；实际 frame presentation guest timestamp 已在 Wayland 边界转换 |
+
+原 PosixTimerTests / VirtualFDsTests 本来就从 MonotonicClock 取 deadline，没有放宽其原断言；新增 syscall 级测试直接从 guest clock_gettime 计算 now+50 ms，针对 MONOTONIC/REALTIME 的 nanosleep及 FUTEX_WAIT_BITSET、MONOTONIC/BOOTTIME/REALTIME 的实际 timerfd read，另测 monotonic 量级/递增、RAW/COARSE/BOOTTIME 同域、realtime epoch。新增 host physical timestamp 归一化测试；原 guest sync fence 和 physical present 测试一并复跑。发起绝对期限的测试使用独立 host Stopwatch 测实际等待，50 ms 请求的断言为 [35,500] ms（能拒绝立即返回、明显错误或无期限等待，不更改既有测试断言）。
+
+#### 单测与 Browser 发布
+
+- 指定精确过滤集实际 **119/119 PASS**（原 94 网络/scheduler 范围加 PosixTimerTests、VirtualFDsTests 25 项），0 skipped。
+- 另跑 `GuestClocks_`、PresentFenceTimestampTests、PhysicalPresentSemanticsTests、SysinfoSyscallTests、ProcFsTests、EvdevReadReturnsNativeInputEventRecords：**55/55 PASS**，含上述新时间域测试。
+- Browser 正式 shared publish 77 s，审计 **37/37 PASS**，未改构建 flags。
+
+#### Browser 真实时钟与 200 s framework 观测
+
+原相同 clock-probe（不重新编写 guest test binary）：
+
+| 指标 | 修前 bfcccbd3 | 修后 7df5ccf0 |
+|---|---:|---:|
+| MONOTONIC sec/nsec | 1796850356 / 757114880 | **10 / 399589632** |
+| REALTIME sec/nsec | 1796850356 / 770000000 | 1796851000 / 97000000 |
+| BOOTTIME sec/nsec | 1796850356 / 770035200 | 10 / 414625024 |
+| AudioFlinger uint32(sec)×8 | 14,374,802,848，overflow=1 | **80，overflow=0** |
+
+修后 T+10.705 s 原文 `WD CLOCK id=1 rc=0 errno=0 sec=10 nsec=399589632 seed=80 overflow=0`。CLOCK_REALTIME 仍为 epoch；不是所有时钟简单减相同 offset。
+
+同 §7.9 harness、同基础镜像，诊断 overlay 追加独立 service check、watchdog count/文件名，每 10 s 查询 framework state。200.001 s 截止，console error/pageerror=0：
+
+| 项目 | 修前 §7.9 | 修后 |
+|---|---|---|
+| audioserver SIGABRT（signal 6） | 34/200 s | **0/200 s** |
+| media.audio_flinger | 未作为通过项观测 | found T+29.063 s |
+| media.audio_policy | not found | **found T+92.921 s** |
+| activity | 未作为通过项观测 | found T+94.034 s |
+| window | 未作为通过项观测 | found T+94.403 s |
+| connectivity | 未作为通过项观测 | found T+107.833 s |
+| pre-watchdog / full watchdog rename | 120.372/159.166 s | **137.824/190.112 s（新 watchdog）** |
+| 首帧 / boot_completed | 无 / 未达 | 无 / 未达 |
+
+修后 signal 9 的两条 audioserver exit 在新 watchdog 出现后（191.074/191.409 s），不是 §7.9 的反复 signal 6。T+184.263 仍检查到 `Service media.audio_policy: found`。`framework/canvas-120s.png`、`framework/canvas.png` 逐像素纯黑，不能宣称 A 通过或 Ethernet CONNECTED。
+
+新文件列表（guest 实际发现，不仅 logcat 推断）：
+
+```text
+T+138.404 WD FILE_FOUND /data/system/dropbox/system_server_pre_watchdog@1796851139404.txt.gz
+T+191.895 WD FILE_FOUND /data/system/dropbox/system_server_watchdog@1796851191693.txt.gz
+```
+
+新 pre-watchdog 原始 gzip 16,338 B / 解压 171,264 B，43 chunks、SHA-256 `f645be3cf92483c62786a349139cff6eaf10b882ffa2b7317bba73a303477399` 一致，完整栈：
+
+```text
+Subject: Blocked in handler on main thread (main)
+"main" prio=5 tid=1 Native
+  at android.os.BinderProxy.transactNative(Native method)
+  at android.os.BinderProxy.transact(BinderProxy.java:584)
+  at com.android.connectivity.android.net.INetd$Stub$Proxy.bandwidthSetGlobalAlert(INetd.java:2587)
+  at com.android.server.net.NetworkStatsService.registerGlobalAlert(NetworkStatsService.java:1284)
+  at com.android.server.net.NetworkStatsService.systemReady(NetworkStatsService.java:870)
+  at com.android.server.NetworkStatsServiceInitializer.onBootPhase(NetworkStatsServiceInitializer.java:56)
+  at com.android.server.SystemServiceManager.startBootPhase(SystemServiceManager.java:294)
+  at com.android.server.am.ActivityManagerService.systemReady(ActivityManagerService.java:8180)
+```
+
+完整 watchdog 文件在 T+190 s 后出现，deadline 前仅收到 7,680/18,251 B 的 gzip prefix（20 chunks，无 END、SHA 未匹配，**不能标为完整导出**）。保留 `.partial` 文件；zlib 可解压前 38,629 B（eof=False），其 visible Subject 与 main stack 已进入更后一阶段：
+
+```text
+Subject: Blocked in handler on main thread (main)
+"main" prio=5 tid=1 TimedWaiting
+  at jdk.internal.misc.Unsafe.park(Native method)
+  - waiting on an unknown object
+  at java.util.concurrent.locks.LockSupport.parkNanos(LockSupport.java:234)
+  at java.util.concurrent.CompletableFuture$Signaller.block(CompletableFuture.java:1774)
+  at java.util.concurrent.CompletableFuture.timedGet(CompletableFuture.java:1844)
+  at java.util.concurrent.CompletableFuture.get(CompletableFuture.java:1997)
+  at com.android.role.RoleService.maybeGrantDefaultRolesSync(RoleService.java:211)
+  at com.android.role.RoleService.onUserStarting(RoleService.java:204)
+  at com.android.server.am.ActivityManagerService.systemReady(ActivityManagerService.java:8207)
+```
+
+因此不能说 main 永久卡在 netd：两次采样间已经推进。新 watchdog 的根因尚未定位（不能仅凭 TimedWaiting 断言 futex/时钟错误）；本次确实解除 AudioFlinger 时间种子溢出及 audio_policy 缺失，**framework 无新 watchdog、首帧/CONNECTED 门槛仍未达到**。
+
+#### 实际 absolute wait 与 Native 实机回归
+
+另外用同一 Android Browser 镜像加载静态 AArch64 诊断程序（`wait-probe/clock.c`），从 guest clock_gettime 建立 now+50 ms 绝对期限，真实 syscall 完成时以 guest MONOTONIC 差计时（含当时 guest 调度延迟）。T+11.058 s probe 完成：
+
+| 真实 Browser absolute wait | MONOTONIC | REALTIME |
+|---|---:|---:|
+| clock_nanosleep（rc=0） | 66.295 ms | 63.190 ms |
+| timerfd read（rc=8） | 69.779 ms | 54.665 ms |
+| futex WAIT_BITSET（rc=-1, errno=110 ETIMEDOUT） | 64.499 ms | 58.150 ms |
+
+既非立即返回也非永久等待；这是实机时延，不是单测断言上限。原 Browser Android 交互 shell Tunnel ping 也复跑 `RESULT PASS peerReplies 3`，B2=0.355 ms、notified 1→2、无环 drop（`tunnel-ping/`）。
+
+Native 实机采用 §7.7 相同 prepared fixture、Native AArch64 JIT publish 约定和同一次编译产生的 CLI，未修改 smoke 判定：
+
+| 运行 | 结果 | 耗时 | 未通过项 |
+|---|---:|---:|---|
+| native-e2e（publish + run） | 17/19 | 143.78 s | PROBE_DNS / PROBE_HTTP 无匹配日志 |
+| native-e2e-repeat（同 CLI） | 18/19 | 120.60 s | PROBE_DNS 无匹配日志；HTTP/HTTPS=204 |
+| native-e2e-third（同 CLI） | **19/19 PASS** | 118.46 s | 无 |
+
+三轮均完成 boot/unlock、VALIDATED、两个 WebView 页面检查；第三轮原文：
+
+```text
+ok VALIDATED capability ... VALIDATED ...
+ok PROBE_DNS ... PROBE_DNS www.google.com 260ms OK 198.18.0.168
+ok PROBE_HTTP ... http://connectivitycheck.gstatic.com/generate_204 time=531ms ret=204
+ok PROBE_HTTPS ... https://www.google.com/generate_204 time=760ms ret=204
+PASS  (118.46s)
+```
+
+第三轮实际 example.com / google.com 的两张 WebView 截图已核对。保留前两轮不完整日志结果（§7.7 修前也曾出现 DNS marker 缺失，不据此保证以后每轮都通过）。最终 Native 硬门槛已在相同最终构建上达到。
+
+#### 复现与最终验收状态
+
+```sh
+export D=/tmp/podish-clock-fix
+export W=/tmp/podish-browser-watchdog
+export SRC="$PWD/Podish.Browser/frontend/src"
+# 使用 §7.7 环境 export 以及相同正式发布工具链。
+python3 Podish.Browser/scripts/shared_toolchain.py --root /private/tmp/podish-formal-cache.0QIfey \
+  --jobs 4 publish --out "$D/publish"
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release \
+  --filter 'FullyQualifiedName~PrivateEgressNatTests|FullyQualifiedName~NetControlPlaneTests|FullyQualifiedName~ContainerRuntimeServiceDnsTests|FullyQualifiedName~NetstackSocketOptionTests|FullyQualifiedName~TunnelNetstackTests|FullyQualifiedName~BrowserSchedulerIrqTests|FullyQualifiedName~PosixTimerTests|FullyQualifiedName~VirtualFDsTests'
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --no-build \
+  --filter 'FullyQualifiedName~GuestClocks_|FullyQualifiedName~PresentFenceTimestampTests|FullyQualifiedName~PhysicalPresentSemanticsTests|FullyQualifiedName~SysinfoSyscallTests|FullyQualifiedName~ProcFsTests|FullyQualifiedName~EvdevReadReturnsNativeInputEventRecords'
+python3 "$W/clock-probe/run.py" --src "$SRC" --revision 7df5ccf0 \
+  --wwwroot "$D/publish/wwwroot" --out "$D/clock-after" --timeout 30
+python3 "$D/framework-probe/prepare.py"
+python3 "$D/framework-probe/run.py" --src "$SRC" --revision 7df5ccf0 \
+  --wwwroot "$D/publish/wwwroot" --out "$D/framework" --timeout 200
+python3 "$W/extract.py" "$D/framework"
+# 已编译的辅助 wait-probe 使用其自身 fixture；脚本及 C 源码均保留。
+python3 "$D/wait-probe/run.py" --src "$SRC" --revision 7df5ccf0 \
+  --wwwroot "$D/publish/wwwroot" --out "$D/wait-probe/capture" --timeout 30
+"$D/run-native.sh"
+# 同一 CLI 复跑而非重新编译：
+"$D/run-native-repeat.sh"
+"$D/run-native-third.sh"
+```
+
+复现时需新 out 路径、已存在的 fixture 无需重复 prepare。全部 log、JSON、截图、转储（已验证的 pre 与明确标记 partial 的 full）、probe 源及逐行时间域清单在 `/tmp/podish-clock-fix/`。正式 Browser publish 与 Native CLI 均使用最终时间域代码 `7df5ccf0`。四关状态：单测 PASS、Native 最终实机 PASS、Browser 11 s probe PASS、200 s framework **部分通过但整体 FAIL（新 watchdog）**。不得标记完整 A 已验收。后续应单独定位 netd global alert 长等待及之后 RoleService 默认角色 Future 的完成/超时，不在本次时钟修复中改其它子系统。
