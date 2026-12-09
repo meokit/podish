@@ -1102,7 +1102,9 @@ pub extern "C" fn fiber_tcp_stream_connect(
 
         // Linux loopback semantics: connecting to a port with no listener fails
         // immediately with ECONNREFUSED instead of retransmitting SYNs.
-        if !is_tcp_listener_port_in_use(state, remote_port, None) {
+        if matches!(state.device, NamespaceDevice::Loopback(_))
+            && !is_tcp_listener_port_in_use(state, remote_port, None)
+        {
             return ERR_PROTOCOL;
         }
 
