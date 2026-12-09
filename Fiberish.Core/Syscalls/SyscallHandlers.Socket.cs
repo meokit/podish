@@ -37,9 +37,7 @@ public partial class SyscallManager
                 return -(int)Errno.EPROTONOSUPPORT;
 
             var inode = new NetlinkSocketInode(0, MemfdSuperBlock, task.CommonKernel,
-                protocol == LinuxConstants.NETLINK_ROUTE
-                    ? () => NetDeviceSnapshotProvider.Capture(NetworkMode, TryGetPrivateNetNamespace())
-                    : null);
+                protocol == LinuxConstants.NETLINK_ROUTE ? GuestNetworkState : null);
             var fileFlags = FileFlags.O_RDWR;
             if ((type & LinuxConstants.SOCK_NONBLOCK) != 0) fileFlags |= FileFlags.O_NONBLOCK;
             if ((type & LinuxConstants.SOCK_CLOEXEC) != 0) fileFlags |= FileFlags.O_CLOEXEC;
@@ -213,6 +211,9 @@ public partial class SyscallManager
         if (file.TryGetSocketEndpointOps(out var ops))
             return await ops.ConnectAsync(file, task, endpoint);
 
+        if (file.OpenedInode is NetlinkSocketInode netlinkConnect && endpoint is NetlinkSocketAddress netlinkPeer)
+            return netlinkConnect.Connect(task, netlinkPeer);
+
         return -(int)Errno.ENOTSOCK;
     }
 
@@ -235,10 +236,7 @@ public partial class SyscallManager
             return ops.Bind(file, task, endpoint);
 
         if (file.OpenedInode is NetlinkSocketInode netlink && endpoint is NetlinkSocketAddress address)
-        {
-            netlink.Address = address with { PortId = address.PortId == 0 ? (uint)task.Process.TGID : address.PortId };
-            return 0;
-        }
+            return netlink.Bind(task, address);
 
         return -(int)Errno.ENOTSOCK;
     }
@@ -313,7 +311,12 @@ public partial class SyscallManager
             return WriteAnySockaddr(engine, file, addrPtr, addrLenPtr, res);
         }
 
-        if (file.OpenedInode is NetlinkSocketInode) return -(int)Errno.ENOTCONN;
+        if (file.OpenedInode is NetlinkSocketInode netlinkPeer)
+        {
+            if (netlinkPeer.Peer == null) return -(int)Errno.ENOTCONN;
+            if (addrPtr == 0 || addrLenPtr == 0) return -(int)Errno.EFAULT;
+            return WriteSockaddrNetlink(engine, addrPtr, addrLenPtr, netlinkPeer.Peer);
+        }
 
         return -(int)Errno.ENOTSOCK;
     }
@@ -424,7 +427,17 @@ public partial class SyscallManager
         }
 
         if (file.OpenedInode is NetlinkSocketInode netlinkInode)
-            return await netlinkInode.SendAsync(file, buf, flags);
+        {
+            if (destAddrPtr != 0)
+            {
+                var (dest, err) = ReadAnySockaddr(engine, file, destAddrPtr, destAddrLen, requireNonNull: true);
+                if (err < 0) return err;
+                if (dest is not NetlinkSocketAddress destAddress || destAddress.PortId != 0)
+                    return -(int)Errno.ECONNREFUSED;
+            }
+
+            return await netlinkInode.SendAsync(file, task, buf, flags);
+        }
 
         return -(int)Errno.ENOTSOCK;
     }
@@ -594,7 +607,7 @@ public partial class SyscallManager
             return await ops.SendMsgAsync(file, task, buf, fds, flags | msg.msg_flags, endpoint);
 
         if (file.OpenedInode is NetlinkSocketInode netlinkInode)
-            return await netlinkInode.SendAsync(file, buf, flags | msg.msg_flags);
+            return await netlinkInode.SendAsync(file, task, buf, flags | msg.msg_flags);
 
         return -(int)Errno.ENOTSOCK;
     }
