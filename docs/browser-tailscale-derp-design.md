@@ -1898,3 +1898,128 @@ Playwright assertion PASS (worker ready, Noise IK, HTTP/2 HPACK and C ABI)
 - Native 实机首轮 18/19（139.99 s）：VALIDATED、DNS 462 ms OK、HTTPS 770 ms ret=204、两张 WebView 页面截图人工核对正常；唯一失败为 `FAIL  PROBE_HTTP  no matching probe`，原始 logcat 中无该行。使用同一份 CLI、同一 fixture 再运行，未改断言，**19/19 PASS (123.66 s)**：VALIDATED、DNS 218/326 ms OK、HTTP 592 ms ret=204、HTTPS 790 ms ret=204；两张 WebView 实际截图人工核对正常。首轮缺失为何发生未进一步定位，不把它隐藏为全程无波动。
 
 证据：`/tmp/podish-rust-control/` 下 dotnet-regression.log、native-e2e.log、native-e2e-repeat.log、tunnel.log、wg.log、derp-transport.log、derp-session.log、各 tests 的 JSON/console/截图。扫描实际 fixture preauth key 确认没有出现在提交内容与本次选取的 Native control、unit、publish 日志中。
+
+## 12. Rust Browser 控制面闭环（2026-12-10）
+
+**真实 Chrome ↔ Headscale v0.29.8：Noise IK、授权注册、首个完整 netmap、显式身份导出/复用、关闭 WS 后重新注册通过。** 产品仍只含 CoreCLR + Rust；Go probe 保持 non-shipping oracle。新增控制面不是 Android guest 启动路径的一部分，不接现有 Tunnel/DERP/WG 包转发或 guest 路由。
+
+### 12.1 独立 transport 与调度
+
+- `frontend/public/control-sab.mjs`：两条独立 2 MiB SPSC raw byte rings，复用 `sab-ring.mjs` 的 4×i32 header（read、write、rejected、reserved）和 byte cursor。另 2×i32 status/closeCode。主线程持有 WSS 与子协议 `tailscale-control-protocol`；URL 只允许 wss://host/ts2021，无 userinfo/hash/query，唯一追加的是 Noise initiation query（不是 preauth 或私钥）。H2 :authority 由 URL host/port 传入 Rust，不再固定 localhost。
+- IRQ **bit12 / bit13**（host→worker transport state/ingress/freed egress；worker→host stream output）。不占用或改变 8/9/10/11。JS drain 使用 `irq.wait(IRQ_CONTROL_OUTPUT)`，不使用主线程 Atomics.wait；调用者显式 `poll(0..250ms)` 驱动 worker，空闲时阻塞在既有 `WaitForInterrupt(IrqControl,waitMs)` 的 Atomics.wait，主线程 status/ingress/space 写入后 notify。无后台忙等线程或 Asyncify。
+- Worker 每次读/写最多 64 KiB；写前查 egress writable capacity，Rust 保留尚未复制的密文（1 MiB pending cap），不是丢弃。WebSocket ingress ring 无法反压浏览器接收，满则 rejected++、状态 Overflow、关闭整个 stream。WebSocket bufferedAmount 上限 2 MiB，超过则明确 abort/disconnect，不允许静默缺字节继续解密。独立 status=0 pending/1 open/2 closed/3 connection error/4 subprotocol or binary protocol/5 overflow；closeCode、固定原因（不回显任意可能敏感的 close reason）、tx/rx bytes、ingressRejected/egressRejected、wsBufferedPeak 可查询。
+- `tests/browser/control-sab.test.mjs`：2/2 PASS，双向 raw stream 与 IRQ 分离、满 ingress 后明确关闭并计数。Chrome 初始会话 tx=1,019 B、rx=6,569 B、wsBufferedPeak=505 B、两个 rejected=0。
+- `worker-client.js` 的 `startControlSession` 显式入口与 standalone DERP/tunnel/guest run loop 互斥，调用者持有 session 对象并驱动 poll、copy、disconnect、stop。断线后重新 start 可复用调用者安全保存的同一 identity；不是自动无界重试。连接超时由调用方决定（测试 15 s），不依赖宿主 timer thread。
+
+### 12.2 C ABI 与状态
+
+Rust `Fiberish.Netstack/src/control/session.rs`，标准 C ABI，`usize` 对应 size_t/nuint。独立 handle store（最多 16），不改已有 ABI：
+
+```c
+size_t fiber_ctl_start(const uint8_t *identity, size_t identity_len,
+                       const uint8_t *control_public32,
+                       const uint8_t *auth, size_t auth_len,
+                       const uint8_t *authority, size_t authority_len,
+                       const uint8_t *hostname, size_t hostname_len);
+int32_t fiber_ctl_poll(size_t h, int32_t transport_status,
+                       const uint8_t *input, size_t input_len,
+                       uint8_t *out, size_t cap, size_t *written);
+int32_t fiber_ctl_init_copy(size_t h, uint8_t *out, size_t cap, size_t *written);
+int32_t fiber_ctl_public_copy(size_t h, uint8_t *out, size_t cap, size_t *written);
+int32_t fiber_ctl_private_copy(size_t h, uint8_t *out, size_t cap, size_t *written);
+int32_t fiber_ctl_netmap_copy(size_t h, uint8_t *out, size_t cap, size_t *written);
+int32_t fiber_ctl_error_copy(size_t h, uint8_t *out, size_t cap, size_t *written);
+int32_t fiber_ctl_auth_url_copy(size_t h, uint8_t *out, size_t cap, size_t *written);
+int32_t fiber_ctl_stop(size_t h);
+```
+
+Start identity len=0 生成，或 len=64（machine private 32 || node private 32）；control public 32 B、其余 UTF-8，URL 的 authority 由 transport 解析；失败 handle=0。Init copy 101 B 用于 WS initiation，public copy 64 B 为两把公钥；private copy 64 B 只在调用者明确要求时返回。Copy 0=成功/-2=cap 不足且 written 给 required length/-1=无效；poll 正值事件、0 Idle、负值 ABI/IO error；出站不足时未复制部分保持，调用者继续 poll。身份/授权状态不通过日志传递。
+
+| poll rc | 事件 | 判定 |
+|---:|---|---|
+| 1 | Connecting | 新会话开始 |
+| 2 | AuthNeeded | RegisterResponse 未授权、有 AuthURL、无 Error；URL 通过单独显式 copy |
+| 3 | Registered | 真正 MachineAuthorized=true |
+| 4 | Netmap | 解密后的初始 MapResponse，self key 校验匹配 |
+| 5 | Unauthorized | 注册被拒（invalid preauth / 其它拒绝分类） |
+| 6 | ProtocolError | Noise/H2/JSON/结构错误 |
+| 7 | Disconnected | 传输非 open/pending，结合 transport status/close/error 区分 TLS/close/overflow |
+| 8 | MapChanged | 后续非 keepalive 更新，首帧快照 Stale=true，需要刷新 |
+
+起初使用 `Stream=false`，Chrome 虽 Registered 但实际 map 空响应（Headscale log `bytes=0 ... path=/machine/map`，客户端 `map ended before initial response`）。改回 §11 已验证的 Stream=true，首帧按 LE length+JSON 解析，消费完整 frame，keepalive 不影响同步。后续 delta 尚未建模：不静默把旧快照当作当前状态，发 MapChanged、标记 Stale；Rust synthetic test 覆盖。当前只提供首个完整 map、不是完整长期 netmap 订阅/路由更新实现。
+
+普通 public summary 不含任何私钥：Node={Key,StableID,Addresses}，DERPMap region + Nodes={HostName,IPv4,DERPPort,STUNPort}，Peers={Key,StableID,Addresses}，MapBytes/Stale。Native 与 WASM 共用同一 Rust 模块。
+
+### 12.3 真实 Chrome 验收
+
+`tests/tailnet/chrome-rust-control.py` COOP/COEP 真实共享 worker；复用 §10/§11 的 local Headscale，public machine key 由证书验证的 Python GET /key?v=131 bootstrap（仍没有跨域自动 discovery）；所有 Noise、注册、map 在 Rust WASM 内真实完成。Headscale CLI 仅用于独立计数，不为客户端代取 netmap。测试 Chrome process-local `--ignore-certificate-errors`；单独不加 flags 的 Chrome 验证证书拒绝，正常连接不需要/不应该禁用 TLS 验证。
+
+最后完整通过的 `chrome-verified/result.json` 原文公开字段（当时 fixture 内七个已注册 peer）：
+
+```json
+{
+  "machinePublic": "mkey:ed1d5850404a0caf33c1cb8faf41a32a453796fd212e4f8e0bba8818ae698b3d",
+  "Node": {
+    "Key": "nodekey:d03b7c4f3db11771d3962041998113c187055af7336a52fe9fb5cb81df526337",
+    "StableID": "8",
+    "Addresses": ["100.64.0.8/32", "fd7a:115c:a1e0::8/128"]
+  },
+  "DERPMap": [{
+    "RegionID": 999, "RegionCode": "podish-local", "RegionName": "Podish local fixture",
+    "Nodes": [{"DERPPort":18443,"HostName":"localhost","IPv4":"127.0.0.1","STUNPort":13478}]
+  }],
+  "MapBytes": 5864,
+  "Stale": false,
+  "Peers (first of 7)": [{
+    "Key": "nodekey:b5858fca5bfb39de0e023447c3808979bff829c116922f26064025334cbf415b",
+    "StableID": "1",
+    "Addresses": ["100.64.0.1/32","fd7a:115c:a1e0::1/128"]
+  }]
+}
+```
+
+状态原文/时间（elapsedMs 从该场景首次 poll 开始，WS 在 start 返回时已经发起；不是完整连接 RTT）：
+
+| 场景 | 状态迁移 | StableID / node count |
+|---|---|---|
+| 有效 preauth | Connecting 2.570 → Registered 551.465 → Netmap 1553.700 ms | 8 / 7→8 |
+| 普通 WS close | Disconnected 0.515 ms，status=2，closeCode=1000，error="Control WebSocket closed code=1000" | 8 |
+| 同一浏览器新会话，无 auth | Connecting 0.095 → Registered 1.730 → Netmap 948.725 ms | 8 / 8 |
+| 独立 Chrome 进程（新 worker），同 identity，无 auth | Connecting 1.100 → Registered 3.785 → Netmap 885.185 ms | 8 / 8 |
+| 无效 preauth，新 identity | Unauthorized 1.995 ms，reason="invalid pre auth key" | 不新增 |
+| 无 preauth，新 identity | AuthNeeded 6.215 ms，reason="interactive authorization required"，authUrlPresent=true | 不新增 |
+| 不信任 fixture 自签证书 | Disconnected 1.590 ms，status=3，closeCode=1006，error="Control WebSocket connection/TLS error (browser hides handshake details)" | 不新增 |
+
+证书负例 console 原文 `Error in connection establishment: net::ERR_CERT_AUTHORITY_INVALID`，浏览器 WS API 本身不提供细分 TLS handshake 原因（仅 connection/TLS group）。前五次实际 WS 均接受 tailscale-control-protocol，正常会话 console/pageerror=0，唯一 console error 是刻意测试的证书失败。实际 Playwright：
+
+```text
+PASS real Chrome Rust Noise registration, netmap, invalid/interactive auth, identity reuse and reconnect
+```
+
+身份由 Rust CSPRNG 生成；Rust handle 使用 Zeroizing，显式 private export 时托管 byte[] 清零，auth bytes 同样清理；JS/.NET immutable strings 无法保证清除，调用者需把身份当作机密。测试仅把显式导出的 64 B identity 保存在 Python 调用者内存，关闭第一次 Chrome 后传入另一独立 Chrome 进程，两个公钥完全相同，未提交/写入任何 private identity 文件或 localStorage。用户可在自己的安全存储中持久保存；当前没有默认明文持久化。AuthURL 单独按需取回，诊断只记录是否存在，未输出值。测试对 console/public JSON 做实际 preauth 与私钥 redaction/leak assertions；日志只保留公钥、公开字段和 WS path（不含 query）。没有更改系统 trust store。
+
+### 12.4 构建、回归与交付
+
+使用 §11 原共享构建配置；两次 stale StaticWebAssets 缓存引用已不存在的 Vite hash 文件，移出 ignored obj 内的 staticwebassets/cache 文件后按同参数重发，不改 SDK 或产品参数。最终正式发布 **43 s**，共享内存 **37/37**；raw `dotnet.native.*.wasm` 5,186,676→5,257,522 B（+70,846），全部 37 WASM 30,069,212→30,170,442 B（+101,230，含 managed 入口等）。
+
+```sh
+D=/tmp/podish-control-browser
+tests/tailnet/start-headscale.sh
+python3 Podish.Browser/scripts/shared_toolchain.py --root /private/tmp/podish-formal-cache.0QIfey \
+  --jobs 4 publish --out "$D/publish-final"
+python3 tests/tailnet/chrome-rust-control.py "$D/publish-final/wwwroot" --out "$D/chrome-verified"
+node --test tests/browser/control-sab.test.mjs
+tests/tailnet/stop.sh
+```
+
+证据：`/tmp/podish-control-browser/` 的 publish-final.log、wasm-final.json、chrome-verified.log、chrome-verified/{result.json,console.log,initial.png,reconnect.png,reused.png}、unit-final.log、native-headscale-final.log、dotnet-final.log、各 Browser regression log/截图。
+
+后续连接数据面前仍需：可信公钥 bootstrap / 调用方身份存储策略与 node key 生命周期；长期 map delta merge/重连 backoff 与完整 netmap policy（当前 stale 明确拒绝冒充新 map）；把经认证的 peer/AllowedIPs/DERP region 更新接入现有 WG peer 生命周期与 Tunnel 路由。本步不做这些。
+
+最终构建回归：
+- Rust **24 PASS / 0 FAIL**（基线 21 + 3 个 session 状态/身份、注册/快照/keepalive/delta、授权分类测试）。Native 真实 Headscale ignored integration **1/1 PASS**（新样本 MapResponse 6516 B，authorized true/false 均通过）。
+- Node 控制面 SAB **2/2 PASS**，.NET 原定向集 **152/152 PASS**。
+- Browser 隧道 `Playwright assertion PASS (A/B, pressure, stop, no console errors)`，A RTT 0.985 ms，B JS wake worker wait 25.815 ms、response 0.190 ms，N=100 平均 0.02630 ms；`PASS tunnel-pump rx=135 tx=134 seedReply=1 rxBackpressure=0 txBackpressure=4 pending=0`。
+- DERP transport 公网 ServerKey、模拟失败/重连 PASS；真实 DERP session ServerInfo=`{"version":2}`、四次 RTT 276.330 / 229.340 / 247.360 / 267.350 ms，KeepAlive T+65,735.895 ms 后 ping 与 invalid Box 拒绝 PASS。
+- WG 原双 peer/MTU/ABI/tick PASS；audit **37/37**。
+- Native Android 首轮 18/19（140.39 s，缺 PROBE_DNS；两个 204 与 VALIDATED 均在），最终代码新 CLI 首轮 17/19（137.20 s，缺 PROBE_DNS、PROBE_HTTP；HTTPS 857 ms ret=204、VALIDATED 均在）；均保留原始失败，不变更 Native 行为或断言。同一最终 CLI、无其它浏览器回归并行，原样复跑 **19/19 PASS (123.59 s)**，VALIDATED、DNS 314 ms OK、HTTP 654 ms ret=204、HTTPS 847 ms ret=204，example.com 与 google.com 两张截图人工核对正常。不能从两次日志缺失推断具体根因。

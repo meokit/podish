@@ -74,3 +74,35 @@ The test reads the fixture credential privately, verifies the TLS leaf and
 Noise server public key, and prints only authorization results and public
 netmap fields. It creates a temporary identity on each run; it does not
 persist node private keys or connect the guest/data plane.
+
+## Rust control session in real Chrome (CoreCLR + Rust)
+
+Use the normal, qualified shared-memory Podish.Browser publish, not the Go
+probe artifact. The test requires an already registered fixture peer
+(the Go oracle or Native control qualification above can seed it).
+
+```sh
+D=/tmp/podish-control-browser-new
+tests/tailnet/start-headscale.sh
+python3 Podish.Browser/scripts/shared_toolchain.py \
+  --root /private/tmp/podish-formal-cache.0QIfey --jobs 4 publish --out "$D/publish"
+python3 tests/tailnet/chrome-rust-control.py "$D/publish/wwwroot" --out "$D/chrome"
+node --test tests/browser/control-sab.test.mjs
+tests/tailnet/stop.sh
+```
+
+The certificate-checked public-key bootstrap is the only host-side control
+request. Chrome performs the actual WebSocket, Noise, registration, and
+map exchange. The CLI is used only to count registered nodes. The test
+exports a newly generated identity explicitly into caller memory, reuses
+it after an ordinary WS close and in an independent Chrome process, and
+checks that the StableID and node count stay unchanged. It does not store
+keys in browser localStorage, files, or logs. A separate Chrome process
+without the certificate override must reject the self-signed TLS leaf.
+Only that negative test is allowed a certificate-related console error.
+
+The API is opt-in (`startControlSession`); the caller owns polling,
+reconnection, explicit confidential identity storage, and stopping it.
+The initial full map is a snapshot. Subsequent non-keepalive map updates
+mark it stale rather than silently applying a partial delta. The Go
+probe remains a non-shipping protocol oracle.
