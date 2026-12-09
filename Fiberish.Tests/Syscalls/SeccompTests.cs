@@ -183,8 +183,8 @@ public sealed class SeccompTests
         uint getpid = arm ? 172u : X86SyscallNumbers.getpid;
         WriteProgram(env, (0x20, 0, 0, 0), (0x15, 0, 1, getpid),
             (0x06, 0, 0, ErrnoAction | (uint)Errno.EACCES), (0x06, 0, 0, Allow));
-        // TSYNC is not implemented and must not falsely report success.
-        Assert.Equal(-(int)Errno.EINVAL, Invoke(env.Engine, seccomp, 1, 1, 0x10000));
+        // Unsupported logging-install flag must not falsely report success.
+        Assert.Equal(-(int)Errno.EINVAL, Invoke(env.Engine, seccomp, 1, 2, 0x10000));
         Assert.Equal(0, Invoke(env.Engine, prctl, LinuxConstants.PR_GET_SECCOMP));
         Assert.Equal(0, Invoke(env.Engine, seccomp, 1, 0, 0x10000));
 
@@ -192,6 +192,70 @@ public sealed class SeccompTests
         Assert.True(env.Sm.HandleSyscallFrame(env.Engine, &frame));
         Assert.Equal(X86Native.SyscallFrame.ResultValid, frame.Flags);
         Assert.Equal(-(int)Errno.EACCES, unchecked((long)frame.Result));
+    }
+
+    [Theory]
+    [MemberData(nameof(Architectures))]
+    public void ThreadSyncAddsWholeChainToExistingThreads(GuestArchitecture architecture)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        CredentialService.InitializeCredentials(env.Process, 2000, 2000);
+        bool arm = env.Engine.IsAArch64;
+        uint seccomp = arm ? 277u : X86SyscallNumbers.seccomp;
+        uint prctl = arm ? 167u : X86SyscallNumbers.prctl;
+        uint getpid = arm ? 172u : X86SyscallNumbers.getpid;
+        uint getuid = arm ? 174u : X86SyscallNumbers.getuid;
+        uint clone = arm ? 220u : X86SyscallNumbers.clone;
+        uint flags = LinuxConstants.CLONE_VM | LinuxConstants.CLONE_SIGHAND | LinuxConstants.CLONE_THREAD;
+        int tid = (int)Invoke(env.Engine, clone, flags);
+        var sibling = env.Scheduler.GetTask(tid)!;
+        Assert.NotNull(sibling);
+        Assert.Equal(0, Invoke(env.Engine, prctl, LinuxConstants.PR_SET_NO_NEW_PRIVS, 1));
+
+        WriteProgram(env, (0x20, 0, 0, 0), (0x15, 0, 1, getpid),
+            (0x06, 0, 0, ErrnoAction | (uint)Errno.EPERM), (0x06, 0, 0, Allow));
+        Assert.Equal(0, Invoke(env.Engine, seccomp, 1, 0, 0x10000));
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, getpid));
+        Assert.Equal(env.Process.TGID, Invoke(sibling.CPU, getpid));
+        Assert.Equal(0, Invoke(sibling.CPU, prctl, LinuxConstants.PR_GET_SECCOMP));
+
+        WriteProgram(env, (0x20, 0, 0, 0), (0x15, 0, 1, getuid),
+            (0x06, 0, 0, ErrnoAction | (uint)Errno.EACCES), (0x06, 0, 0, Allow));
+        Assert.Equal(0, Invoke(env.Engine, seccomp, 1, 1, 0x10000));
+        Assert.Equal(2, Invoke(sibling.CPU, prctl, LinuxConstants.PR_GET_SECCOMP));
+        foreach (var task in env.Process.Threads)
+        {
+            Assert.Equal(-(int)Errno.EPERM, Invoke(task.CPU, getpid));
+            Assert.Equal(-(int)Errno.EACCES, Invoke(task.CPU, getuid));
+            Assert.Contains("Seccomp_filters:\t2\n", ProcFsManager.GenerateThreadStatus(task, env.Process));
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Architectures))]
+    public void ThreadSyncRejectsDivergedChainAtomically(GuestArchitecture architecture)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        bool arm = env.Engine.IsAArch64;
+        uint seccomp = arm ? 277u : X86SyscallNumbers.seccomp;
+        uint prctl = arm ? 167u : X86SyscallNumbers.prctl;
+        uint getpid = arm ? 172u : X86SyscallNumbers.getpid;
+        uint clone = arm ? 220u : X86SyscallNumbers.clone;
+        uint flags = LinuxConstants.CLONE_VM | LinuxConstants.CLONE_SIGHAND | LinuxConstants.CLONE_THREAD;
+        int tid = (int)Invoke(env.Engine, clone, flags);
+        var sibling = env.Scheduler.GetTask(tid)!;
+        Assert.NotNull(sibling);
+        WriteProgram(env, (0x20, 0, 0, 0), (0x15, 0, 1, getpid),
+            (0x06, 0, 0, ErrnoAction | (uint)Errno.EPERM), (0x06, 0, 0, Allow));
+        Assert.Equal(0, Invoke(sibling.CPU, seccomp, 1, 0, 0x10000));
+        WriteProgram(env, (0x06, 0, 0, Allow));
+
+        Assert.Equal(tid, Invoke(env.Engine, seccomp, 1, 1, 0x10000));
+        Assert.Equal(-(int)Errno.ESRCH, Invoke(env.Engine, seccomp, 1, 1 | 16, 0x10000));
+        Assert.Equal(0, Invoke(env.Engine, prctl, LinuxConstants.PR_GET_SECCOMP));
+        Assert.Equal(env.Process.TGID, Invoke(env.Engine, getpid));
+        Assert.Equal(-(int)Errno.EPERM, Invoke(sibling.CPU, getpid));
+        Assert.Contains("Seccomp_filters:\t1\n", ProcFsManager.GenerateThreadStatus(sibling, env.Process));
     }
 
     private static void WriteProgram(SyscallTestEnv env, params (ushort Code, byte Jt, byte Jf, uint K)[] insns)

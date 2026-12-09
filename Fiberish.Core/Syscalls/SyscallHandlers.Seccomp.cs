@@ -29,7 +29,16 @@ public partial class SyscallManager
 
     private static int InstallSeccomp(Engine engine, FiberTask task, ulong address, ulong flags)
     {
-        if (flags != 0) return -(int)Errno.EINVAL;
+        const ulong ThreadSync = 1, ThreadSyncEsrch = 16;
+        bool synchronize = (flags & ThreadSync) != 0;
+        if ((flags & ~(ThreadSync | ThreadSyncEsrch)) != 0 ||
+            (!synchronize && (flags & ThreadSyncEsrch) != 0))
+            return -(int)Errno.EINVAL;
+
+        // Filter installation is an owner-thread syscall. SMP syscall dispatch
+        // only handles its read-only allowlist on worker threads; the owner
+        // defers or quiesces guest peers before invoking this handler.
+        task.CommonKernel.AssertSchedulerThread();
         if (!task.Process.NoNewPrivs && !task.Process.HasEffectiveCapability(Process.CapabilitySysAdmin))
             return -(int)Errno.EACCES;
 
@@ -46,7 +55,30 @@ public partial class SyscallManager
         if (!engine.CopyFromUser(pointer, bytes)) return -(int)Errno.EFAULT;
         var filter = SeccompFilter.Verify(bytes, task.SeccompFilters);
         if (filter == null) return -(int)Errno.EINVAL;
-        task.SeccompFilters = filter;
+        if (!synchronize)
+        {
+            task.SeccompFilters = filter;
+            return 0;
+        }
+
+        // All-or-nothing: every sibling must have either no filter or an
+        // identical prefix of the caller's existing immutable chain. A
+        // separately attached filter is not equivalent to that prefix.
+        foreach (var sibling in task.Process.Threads)
+        {
+            var existing = sibling.SeccompFilters;
+            if (existing == null) continue;
+            var prefix = filter.Previous;
+            while (prefix != null && !ReferenceEquals(prefix, existing))
+                prefix = prefix.Previous;
+            if (prefix == null)
+                return (flags & ThreadSyncEsrch) != 0 ? -(int)Errno.ESRCH : sibling.TID;
+        }
+
+        // The new chain contains every pre-existing restriction of every
+        // thread. Publish only after validating the complete group.
+        foreach (var sibling in task.Process.Threads)
+            sibling.SeccompFilters = filter;
         return 0;
     }
 

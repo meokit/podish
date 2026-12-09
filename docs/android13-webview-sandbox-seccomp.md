@@ -97,7 +97,7 @@ permit a syscall. Status generation reports real effective, permitted,
 inheritable, bounding, no-new-privs, and per-task filter state; the unsupported
 ambient capability field is not invented.
 
-Scope limits: mode FILTER and flags zero are supported. Strict mode, TSYNC,
+Scope limits at the original Round 6 snapshot: mode FILTER and flags zero are supported. Strict mode, TSYNC,
 filter notification listeners and ptrace-mediated TRACE are not implemented.
 Unsupported installation flags fail rather than indicating success; TRACE
 and USER_NOTIF action returns fail with ENOSYS. The LOG action records an
@@ -210,3 +210,30 @@ manifest remain external; no build products or guest binaries are committed.
 and enforces the intended Zygote seccomp filters, with real mandatory
 isolation semantics, is required before admitting the new identity
 capability authority and retesting renderer privilege reduction.
+
+
+## Follow-up after sync to upstream 96c76fec
+
+The branch was fast-forwarded to the integrated Android feature branch.
+Thread-group seccomp filter synchronization (TSYNC and TSYNC_ESRCH) now
+validates the entire group before publishing an immutable extended chain.
+A divergent sibling prevents installation without changing any thread's
+existing filters; all compatible threads receive the same new chain. The
+owner-thread syscall path is required for installation, with filter references
+safely published to guest workers. No identity capability grants were
+introduced. Other unsupported filter flags remain errors.
+
+Four new TSYNC cases were RED on the synced baseline and GREEN on the
+implementation. The focused credential/seccomp suite now passes 45 cases.
+A separately built static ARM64 guest program executed through the published
+CLI with UID/GID 2000, set NO_NEW_PRIVS, installed a TSYNC filter, observed
+mode FILTER and the requested syscall denial, verified a permitted syscall,
+and exited 0 with `GUEST_SECCOMP_TSYNC_PASS`. The original Android image and
+APK were not changed for that probe.
+
+Sequential regression on this snapshot: Fiberish.Tests 2698 passed / 1
+pre-existing skip; Fiberish.X86.Tests 3277, Fiberish.SilkFS.Tests 14,
+Podish.Wayland.Tests 53, Podish.Pulse.Tests 53, Podish.PerfTools.Tests 32
+passed, with zero failures. Python Android 26 and game runner 77 passed.
+This does not establish that the Android Zygote requests the filter on
+the original immutable image.

@@ -136,7 +136,12 @@ public partial class FiberTask
 
     public Process Process { get; }
 
-    internal SeccompFilter? SeccompFilters { get; set; }
+    private volatile SeccompFilter? _seccompFilters;
+    internal SeccompFilter? SeccompFilters
+    {
+        get => _seccompFilters;
+        set => _seccompFilters = value;
+    }
 
     // Signal System
     public ulong SignalMask { get; set; }
