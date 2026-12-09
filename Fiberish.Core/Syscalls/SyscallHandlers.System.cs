@@ -1223,6 +1223,10 @@ public partial class SyscallManager
             var effective = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(i * 12, 4));
             var permitted = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(i * 12 + 4, 4));
             var inheritable = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(i * 12 + 8, 4));
+            if (i == 0 && process.StrictIdentityCapabilities && process.EUID != 0 &&
+                (effective & CredentialService.IdentityCapabilityMask) != 0 &&
+                !CredentialService.HasIdentityCapabilityConstraint(process))
+                return -(int)Errno.EPERM;
             if ((effective & ~permitted) != 0 || (permitted & ~process.CapPermitted[i]) != 0 ||
                 (inheritable & ~(process.CapInheritable[i] | process.CapBounding[i])) != 0 ||
                 (!canSetPcap && (inheritable & ~(process.CapInheritable[i] | process.CapPermitted[i])) != 0))

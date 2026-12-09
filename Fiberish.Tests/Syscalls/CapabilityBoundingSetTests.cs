@@ -215,6 +215,40 @@ public class CapabilityBoundingSetTests
         Assert.All(env.Process.CapPermitted, word => Assert.Equal(0U, word));
     }
 
+    [Fact]
+    public void StrictAndroidRoot_ExplicitIdentityCapabilitiesAreRequired()
+    {
+        using var env = new SyscallTestEnv();
+        CredentialService.InitializeCredentials(env.Process, 0, 0, null, androidServices: true,
+            strictIdentityCapabilities: true);
+        Assert.True(env.Process.HasEffectiveCapability(Process.CapabilitySetUid));
+        Assert.True(env.Process.HasEffectiveCapability(Process.CapabilitySetGid));
+        Assert.Equal(0, SetCaps(env, 0, 0, 0));
+        Assert.Equal(-(int)Errno.EPERM, env.Invoke("SysSetResUid", 2000, 2000, 2000));
+        Assert.Equal(-(int)Errno.EPERM, env.Invoke("SysSetResGid", 2000, 2000, 2000));
+        Assert.Equal(0, env.Process.EUID);
+        Assert.Equal(0, env.Process.EGID);
+    }
+
+    [Fact]
+    public void StrictAndroidRoot_UnfilteredKeepCapsCannotRetainIdentityAuthority()
+    {
+        using var env = new SyscallTestEnv();
+        CredentialService.InitializeCredentials(env.Process, 0, 0, null, androidServices: true,
+            strictIdentityCapabilities: true);
+        // Explicit trusted-root fixture: exercise preservation even before the
+        // production bootstrap provides these capabilities.
+        env.Process.SetCapability(Process.CapabilitySetUid, true, true, false);
+        env.Process.SetCapability(Process.CapabilitySetGid, true, true, false);
+        Assert.Equal(0, env.Invoke("SysPrctl", LinuxConstants.PR_SET_KEEPCAPS, 1));
+        Assert.Equal(0, env.Invoke("SysSetResUid", 2000, 2000, 2000));
+        const uint identity = (1U << Process.CapabilitySetUid) | (1U << Process.CapabilitySetGid);
+        Assert.Equal(0U, env.Process.CapPermitted[0] & identity);
+        Assert.Equal(-(int)Errno.EPERM, SetCaps(env, identity, identity, 0));
+        Assert.Equal(-(int)Errno.EPERM, env.Invoke("SysSetResGid", 3000, 3000, 3000));
+        Assert.Equal(-(int)Errno.EPERM, env.Invoke("SysSetResUid", 3000, 3000, 3000));
+    }
+
     private static int SetCaps(SyscallTestEnv env, uint effective, uint permitted, uint inheritable)
     {
         Span<byte> header = stackalloc byte[8];

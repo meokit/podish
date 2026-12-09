@@ -1,0 +1,81 @@
+diff --git a/core/jni/com_android_internal_os_Zygote.cpp b/core/jni/com_android_internal_os_Zygote.cpp
+--- a/core/jni/com_android_internal_os_Zygote.cpp
++++ b/core/jni/com_android_internal_os_Zygote.cpp
+@@ -128,7 +128,9 @@
+ static jmethodID gGetOrCreateSystemServerClassLoader;
+ static jmethodID gPrefetchStandaloneSystemServerJars;
+
+-static bool gIsSecurityEnforced = true;
++// Seccomp is independently enforced by the guest kernel. Do not report
++// SELinux enforcing when the guest has no SELinux implementation.
++static bool gInstallSeccompFilters = true;
+
+ /**
+  * True if the app process is running in its mount namespace.
+@@ -633,21 +635,26 @@
+   mallopt(M_DECAY_TIME, 1);
+ }
+
+-static void SetUpSeccompFilter(uid_t uid, bool is_child_zygote) {
+-  if (!gIsSecurityEnforced) {
++static void SetUpSeccompFilter(uid_t uid, bool is_child_zygote, fail_fn_t fail_fn) {
++  if (!gInstallSeccompFilters) {
+     ALOGI("seccomp disabled by setenforce 0");
+     return;
+   }
+
+-  // Apply system or app filter based on uid.
++  // Use the existing Android policies. Failure to install the selected
++  // filter must abort specialization, never continue with an unfiltered app.
++  bool installed;
+   if (uid >= AID_APP_START) {
+     if (is_child_zygote) {
+-      set_app_zygote_seccomp_filter();
++      installed = set_app_zygote_seccomp_filter();
+     } else {
+-      set_app_seccomp_filter();
++      installed = set_app_seccomp_filter();
+     }
+   } else {
+-    set_system_seccomp_filter();
++    installed = set_system_seccomp_filter();
++  }
++  if (!installed) {
++    fail_fn(CREATE_ERROR("Could not install Zygote seccomp filter."));
+   }
+ }
+
+@@ -1833,7 +1840,7 @@
+     // alternative is to call prctl(PR_SET_NO_NEW_PRIVS, 1) afterward, but that
+     // breaks SELinux domain transition (see b/71859146).  As the result,
+     // privileged syscalls used below still need to be accessible in app process.
+-    SetUpSeccompFilter(uid, is_child_zygote);
++    SetUpSeccompFilter(uid, is_child_zygote, fail_fn);
+
+     // Must be called before losing the permission to set scheduler policy.
+     SetSchedulerPolicy(fail_fn, is_top_app);
+@@ -2512,7 +2519,7 @@
+
+ static void com_android_internal_os_Zygote_nativeInstallSeccompUidGidFilter(
+         JNIEnv* env, jclass, jint uidGidMin, jint uidGidMax) {
+-  if (!gIsSecurityEnforced) {
++  if (!gInstallSeccompFilters) {
+     ALOGI("seccomp disabled by setenforce 0");
+     return;
+   }
+@@ -2594,7 +2601,13 @@
+    */
+
+   // security_getenforce is not allowed on app process. Initialize and cache
+-  // the value before zygote forks.
+-  gIsSecurityEnforced = security_getenforce();
++  // the decision before zygote forks. Podish requires the real seccomp
++  // policies even when its ReDroid userspace reports SELinux disabled.
++  const int selinux_enforcing = security_getenforce();
++  const bool podish = GetBoolProperty("ro.boot.podish", false);
++  gInstallSeccompFilters = selinux_enforcing != 0 || podish;
++  if (podish && selinux_enforcing == 0) {
++    ALOGI("Podish: require seccomp filters independently of SELinux status");
++  }
+
+   selinux_android_seapp_context_init();

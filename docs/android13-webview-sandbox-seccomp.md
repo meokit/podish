@@ -1,6 +1,9 @@
 # Android 13 WebView: seccomp enforcement and the remaining isolation gate
 
-## Disposition
+## Original immutable-image disposition
+
+This section and the original validation below describe the Round 6
+immutable-image experiment, not the subsequent authorized source build.
 
 **Independent seccomp infrastructure implemented; isolated WebView acceptance
 blocked.** Round 6 Track 2 starts from `97de645e`. This change does not grant
@@ -237,3 +240,202 @@ Podish.Wayland.Tests 53, Podish.Pulse.Tests 53, Podish.PerfTools.Tests 32
 passed, with zero failures. Python Android 26 and game runner 77 passed.
 This does not establish that the Android Zygote requests the filter on
 the original immutable image.
+
+## Authorized source-built mandatory-filter profile
+
+After the upstream sync, a separate source image was authorized, preserving
+both the health APK and the WebView provider APK. The old Round 2 tar was
+not changed. The pinned Android 13 source now includes three additional
+patches, checked by the Stage 2 build script:
+
+- Zygote installs its existing app/system cBPF policies for the Podish
+  guest independently of ReDroid's disabled SELinux status. Failure to
+  install the base policy aborts specialization.
+- Child Zygote installs the existing Bionic identity range policy after
+  leaving root and setting NO_NEW_PRIVS, before activating its delegated
+  capability bits. The trusted parent passes the validated isolated range
+  into native specialization. The subsequent Java policy installation
+  remains in place.
+- Read-only network accounting getters use fallible BPF-map initialization.
+  The missing accounting map is reported to the existing TrafficStats
+  UNKNOWN path rather than aborting system_server. No network policy or
+  fabricated accounting value is introduced.
+
+The trusted runtime opt-in `PODISH_ANDROID_STRICT_IDENTITY_CAPS=1` is
+for the matching source-built image; it is not a guest property or an APK
+exception. Legacy images do not acquire this authority. In the strict profile,
+root's initial SETUID/SETGID bits are explicit, and effective capability
+checks govern privileged identity changes. The root-to-nonroot transition
+retains these permitted bits only with KEEPCAPS and an installed,
+consistent inherited base filter. Effective activation requires
+NO_NEW_PRIVS and a complete recognized Bionic range filter in every task's
+immutable chain, not merely a second filter or an ALLOW result. Delegated
+changes are confined to the intersection of those ranges and Android's
+per-user isolated-ID allocation classes. Supplementary groups can only be
+dropped under delegated authority. Other identity APIs do not acquire
+delegated authority. This deliberately bounded profile is not a claim of
+general Linux ambient/file-capability, SELinux, or namespace equivalence.
+
+The first source-built image reached a live renderer with actual isolated
+UID/GID and four enforced filters. The observed renderer had zero
+inheritable, permitted, effective and bounding capability sets. The
+child Zygote had UID/GID 1053, only SETPCAP/SETUID/SETGID effective and
+permitted, no bounding bits, NO_NEW_PRIVS and three installed filters.
+Two subsequent compatibility failures were kept as failed trials:
+Chromium rejected the runtime's success return for unsupported eventfd2
+flags (now correctly rejected with EINVAL), and system_server aborted
+inside the read-only network-stats map constructor when Chromium queried
+TrafficStats. The latter was resolved in source, not by changing permissions.
+
+The complete subsequent system/vendor build and Native export produced:
+
+| Artifact | SHA-256 |
+|---|---|
+| system.img | `a37040a3af7d2a1503f1e8c5bd61a9f84eda3c75d25c06b66ae7ab44fcc99d2c` |
+| vendor.img | `7c5115f6401280f3023523824b9f627bc622f1938bee5c2d1d6da86612c76670` |
+| Native rootfs | `5e58e5a42c1fa471eb8d71a71387ecaf97186285d61faab8350d9f61a90b0765` |
+
+The original Round 2 Native tar and health APK remain the baseline
+identities listed above. Secure-profile trials use a fresh Native fixture
+with the synced upstream graphics adapter and HWC, not an edited APK.
+Neither the build products nor host-specific logs are committed.
+
+Sequential final .NET regressions (same isolated build procedure):
+Fiberish.Tests 2703 passed / 1 pre-existing skip; Fiberish.X86.Tests 3277,
+Fiberish.SilkFS.Tests 14, Podish.Wayland.Tests 53, Podish.Pulse.Tests 53,
+Podish.PerfTools.Tests 32, all without failures. Python Android 26 and
+game runner 77 passed. Added tests cover denial without the real range
+policy, denial with a merely permissive extra filter, range-constrained
+activation, irreversible capability drop, and invalid eventfd flags.
+
+The exported WebView provider APK was byte-identical to the original
+(`3492ff46bf0ae11af29f979da36c4bf7438c700e4933fa9598bd8179cfd0c2ab`).
+The fresh fixture adapter and HWC had SHA-256
+`85658da166949545911ef7967ad9b1e1d1369ce339938a78b6732adf745bd7ed` and
+`5e9cd89d335f0c01adbb9f38db43d936d0f53b67d7e0087cc942257e676e95a4`.
+The focused strict-profile test preparation initially failed one explicit
+root-capability case and all four constrained-capability cases. After the
+implementation these passed; the invalid eventfd case independently went
+RED then GREEN. Final focused credential/seccomp/eventfd run: 50 passed.
+
+### Native ANGLE mandatory-filter health trial
+
+The full source-built image booted, installed the immutable APK, passed
+StorageProbe with its 19-byte marker read through all three aliases, and
+returned `PASS local HTML and JavaScript loaded` from the actual APK
+callback. The runner recorded `WEBVIEW_CALLBACK_PASS`,
+`ROUND2_HEALTH_PASS` and exit 0.
+
+The activity-manager isolated process event identifies renderer PID 2184
+(UID 99000, `com.android.webview:sandboxed_process0`), and the independent
+live status observation identifies parent PID 438. Both were observed
+while this application ran:
+
+| Field | Parent child Zygote (438) | Renderer (2184) |
+|---|---|---|
+| Uid and Gid (all four fields each) | 1053 | 99000 |
+| CapInh / CapPrm / CapEff | 00000000000001c0 each | 0000000000000000 each |
+| CapBnd | 0000000000000000 | 0000000000000000 |
+| NoNewPrivs | 1 | 1 |
+| Seccomp | 2 | 2 |
+| Seccomp_filters | 3 | 4, subsequently 5 |
+
+The primary Zygote logged that Podish requires seccomp independently of
+SELinux status. The child logged installation of its identity policy
+before capability activation. No Zygote seccomp-disabled message was
+observed. The additional fifth renderer filter was observed during the
+actual WebView lifecycle, with the capability sets remaining zero. The
+captured 1080x640 guest surface was opened for visual inspection: the
+activity title and rendered `podish-round2` HTML were visible rather
+than a splash screen or empty view. The JS callback is independently
+established by the APK log, not inferred from the screenshot.
+
+This validates genuine seccomp and scoped credential isolation, not a
+full Android security platform. The source guest continues to lack kernel
+SELinux, and ancillary Bluetooth scanner failures are present in the logs.
+
+### Native Zink mandatory-filter WebView result
+
+The first launch attempt failed before guest boot due to an unavailable
+host driver path. With the existing synced upstream KosmicKrisp framework
+selected, the guest booted, installed the same immutable APK, rendered
+`podish-round2` (screenshot opened and visually inspected), and returned
+the identical real HTML/JavaScript PASS callback. ActivityManager recorded
+renderer PID 2749, parent 442. Its UID/GID, all four capability sets,
+NO_NEW_PRIVS and filter mode/count matched the ANGLE table: 99000, zero,
+1, FILTER and 4 growing to 5, respectively. Parent 442 had precisely
+the same credential/drop/filter state as parent 438 in ANGLE. The child
+Zygote logged early policy installation; no seccomp-disabled message was
+observed.
+
+The broader health runner recorded exit 1 in that trial, because the
+StorageProbe PASS log was not collected, despite all three exact marker
+readbacks succeeding. This is a WebView PASS but not a whole-health PASS.
+The subsequent attempt with continuous StorageProbe log collection
+failed earlier during package lookup/install after system_server aborted
+on an unexpected Binder error. Neither failed attempt is reclassified.
+
+### P02 Native lifecycle regression on the new image
+
+The initial unmodified log-capture procedure on both backends lost early
+messages from the circular guest log (including TOUCH_TARGET). Actual
+phase-one screenshots displayed the expected final warm-colored probe,
+and engine logs recorded 60 unique-size transfers, but the runner
+correctly failed with NO_TOUCH_TARGET and incomplete evidence. The
+external retry script started a continuous, tag-filtered guest logcat
+before activity launch, retaining real probe messages for the same
+checks. No APK source, test verdict logic, expected frames, touch target,
+runtime security settings, or repository graphics files were changed.
+
+| Backend | Guest result | Producer phases | Lifecycle / SystemUI | Pixel QA |
+|---|---|---|---|---|
+| Native ANGLE | PASS, exit 0 | 60 + 1 + 60, consecutive and strictly monotonic | PASS / PASS | 3/3 PASS |
+| Native Zink | PASS, exit 0 | 60 + 1 + 60, consecutive and strictly monotonic | PASS / PASS | 3/3 PASS |
+
+Both report `PRODUCER_LIFECYCLE_AND_HOST_CHECKPOINTS_PASS`, with no blockers.
+All six phase-one, touch and resumed-phase screenshots were opened and
+visually inspected. Both showed the expected warm, blue, and dark green
+probe surfaces with matching barcode patterns. SystemUI retained the
+same PID at all checkpoints. This procedure does not assert continuous
+physical presentation or real-game FPS.
+
+### Final Native Zink whole-health retry
+
+A fresh fixture with the same image, CLI and immutable APK, with continuous
+tag-filtered StorageProbe callback collection started before the activity,
+returned the actual StorageProbe PASS (UID 10077, 19 bytes) and read back
+the marker through all three mount aliases. The WebView activity again
+returned the real HTML/JS PASS. The final runner recorded
+`ROUND2_HEALTH_PASS` and exit 0. Parent PID 439 and renderer PID 2295 were
+observed during this run; the renderer had all four UID/GID fields 99000,
+all four supported capability sets zero, NO_NEW_PRIVS 1 and Seccomp 2,
+with four filters growing to five. The parent had UID/GID 1053,
+CapInh/Prm/Eff 00000000000001c0, CapBnd zero, NO_NEW_PRIVS 1 and three
+filters. The activity-manager process-start event, early child-Zygote
+policy log and displayed HTML were independently confirmed. The screenshot
+was opened and visually inspected. The previous failures remain in the
+external record.
+
+### Scoped final disposition
+
+| Acceptance | Native ANGLE | Native Zink |
+|---|---|---|
+| Unmodified Round 2 health APK (storage and HTML/JS) | PASS | PASS on fresh retry |
+| Live isolated renderer identity and zero capability sets | PASS | PASS |
+| Real, inherited and subsequently stacked seccomp filters | PASS | PASS |
+| P02 producer, lifecycle, SystemUI and pixel checkpoints | PASS | PASS on continuous-capture retry |
+
+The new source-image profile therefore passes the targeted WebView
+seccomp/identity-isolation and P02 gates without bypassing isolatedProcess.
+The old image remains incompatible with this gate. Do not claim that this
+profile implements SELinux, every Linux capability transition, or all
+Android sandbox protections. Intermittent guest Binder/platform failures
+remain separate reliability issues.
+
+The original rootfs and health APK hashes were rechecked and unchanged;
+the exported new Native tar and unchanged provider hashes were verified.
+Guest outputs, scripts, lifecycle summaries, report and tracked diff
+pass the host-identity/path screening (`CLEAN_NO_HOST_INFO`).
+Diff whitespace checks against the synced upstream baseline are clean.
+The source image, runtime binaries, raw logs and screenshots remain
+external artifacts and are not tracked.

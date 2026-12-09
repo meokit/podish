@@ -25,6 +25,9 @@ python3 "$script_dir/apply-patches.py" "$source_dir" "$redroid" 2>&1 | tee "$out
 (
     for patch in \
         frameworks/base/0003-skip-unavailable-lmkd-on-podish.patch \
+        frameworks/base/0004-require-real-seccomp-on-podish.patch \
+        frameworks/base/0005-install-child-zygote-identity-filter-early.patch \
+        packages/modules/Connectivity/0001-report-unavailable-traffic-stats.patch \
         system/core/0006-skip-lmkd-on-podish.patch \
         system/vold/0002-bind-podish-app-specific-external-storage.patch \
         device/redroid/0001-configure-arm64-image.patch \

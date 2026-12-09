@@ -1,0 +1,55 @@
+diff --git a/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp b/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
+--- a/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
++++ b/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
+@@ -58,12 +58,12 @@
+ }
+
+ int bpfGetUidStats(uid_t uid, Stats* stats) {
+-    BpfMapRO<uint32_t, StatsValue> appUidStatsMap(APP_UID_STATS_MAP_PATH);
+-
+-    if (!appUidStatsMap.isValid()) {
+-        int ret = -errno;
+-        ALOGE("Opening appUidStatsMap(%s) failed: %s", APP_UID_STATS_MAP_PATH, strerror(errno));
+-        return ret;
++    BpfMapRO<uint32_t, StatsValue> appUidStatsMap;
++    auto opened = appUidStatsMap.init(APP_UID_STATS_MAP_PATH);
++    if (!opened.ok()) {
++        ALOGE("Opening appUidStatsMap(%s) failed: %s", APP_UID_STATS_MAP_PATH,
++              opened.error().message().c_str());
++        return -opened.error().code();
+     }
+     return bpfGetUidStatsInternal(uid, stats, appUidStatsMap);
+ }
+@@ -100,18 +100,20 @@
+ }
+
+ int bpfGetIfaceStats(const char* iface, Stats* stats) {
+-    BpfMapRO<uint32_t, StatsValue> ifaceStatsMap(IFACE_STATS_MAP_PATH);
+-    int ret;
+-    if (!ifaceStatsMap.isValid()) {
+-        ret = -errno;
+-        ALOGE("get ifaceStats map fd failed: %s", strerror(errno));
+-        return ret;
+-    }
+-    BpfMapRO<uint32_t, IfaceValue> ifaceIndexNameMap(IFACE_INDEX_NAME_MAP_PATH);
+-    if (!ifaceIndexNameMap.isValid()) {
+-        ret = -errno;
+-        ALOGE("get ifaceIndexName map fd failed: %s", strerror(errno));
+-        return ret;
++    // TrafficStats already reports UNKNOWN when this read-only provider is
++    // unavailable. The path-taking constructor aborts before that error
++    // handling can run; initialize explicitly so missing maps are reported.
++    BpfMapRO<uint32_t, StatsValue> ifaceStatsMap;
++    auto openedStats = ifaceStatsMap.init(IFACE_STATS_MAP_PATH);
++    if (!openedStats.ok()) {
++        ALOGE("get ifaceStats map fd failed: %s", openedStats.error().message().c_str());
++        return -openedStats.error().code();
++    }
++    BpfMapRO<uint32_t, IfaceValue> ifaceIndexNameMap;
++    auto openedNames = ifaceIndexNameMap.init(IFACE_INDEX_NAME_MAP_PATH);
++    if (!openedNames.ok()) {
++        ALOGE("get ifaceIndexName map fd failed: %s", openedNames.error().message().c_str());
++        return -openedNames.error().code();
+     }
+     return bpfGetIfaceStatsInternal(iface, stats, ifaceStatsMap, ifaceIndexNameMap);
+ }
