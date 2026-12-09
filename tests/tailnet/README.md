@@ -106,3 +106,46 @@ reconnection, explicit confidential identity storage, and stopping it.
 The initial full map is a snapshot. Subsequent non-keepalive map updates
 mark it stale rather than silently applying a partial delta. The Go
 probe remains a non-shipping protocol oracle.
+
+## Real official userspace peer and Android TCP echo
+
+The installed macOS Tailscale GUI CLI is not a separate userspace daemon.
+For a local, certificate-verified test without system trust or route changes,
+use the official Tailscale Go **tsnet** stack (pinned v1.92.5), not another
+Podish node. The fixture starts its own Tailnet-only TCP listener :9000;
+WireGuard, netmap/control, DERP and TCP are official Tailscale code.
+
+```sh
+D=/tmp/podish-tailnet
+tests/tailnet/start-headscale.sh
+mkdir -p "$D/official-peer/tsnet-state"
+chmod 700 "$D/official-peer" "$D/official-peer/tsnet-state"
+(cd tests/tailnet/official-echo && \
+  GOTOOLCHAIN=local go build -mod=readonly -o "$D/official-peer/tsnet-peer" peer.go)
+GODEBUG=x509usefallbackroots=1 TS_NO_LOGS_NO_SUPPORT=true \
+  "$D/official-peer/tsnet-peer" > "$D/official-peer/tsnet-final.log" 2>&1
+```
+
+Keep that foreground fixture running. It reads the preauth key and explicitly
+trusts only the fixture TLS leaf in its own process. The public IP and key
+appear in the `OFFICIAL_READY` line. Do not use a system tailscale socket.
+Select a known registered/offline peer from the disposable headscale fixture
+for the negative test. In a separate terminal, with the qualified shared
+Browser publish and the prepared Android image:
+
+```sh
+python3 tests/tailnet/chrome-tailnet-guest.py \
+  --wwwroot /tmp/podish-tailnet-dataplane/publish/wwwroot \
+  --android-image /private/tmp/podish-aosp-round2.HZ8ymr/browser-hardware-image/image.json \
+  --peer 100.64.0.10 --offline 100.64.0.9 \
+  --host-log /tmp/podish-tailnet/official-peer/tsnet-final.log \
+  --out /tmp/podish-tailnet-dataplane/new-guest
+```
+
+The example IPs are from the measured fixture, not fixed allocations on a
+fresh database. The test verifies online/offline metadata from the actual
+netmap, the guest shell's real toybox TCP output, a matching official host
+echo log, and counted handshake retries/expiry. It also tests rejection of
+an unregistered DERP session before sending any relay data. It appends only
+the diagnostic APEX symlink layer for the actual Android userspace shell;
+the original image is untouched. Exit the peer and run `stop.sh` afterward.

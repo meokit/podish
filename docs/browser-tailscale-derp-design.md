@@ -2023,3 +2023,108 @@ tests/tailnet/stop.sh
 - DERP transport 公网 ServerKey、模拟失败/重连 PASS；真实 DERP session ServerInfo=`{"version":2}`、四次 RTT 276.330 / 229.340 / 247.360 / 267.350 ms，KeepAlive T+65,735.895 ms 后 ping 与 invalid Box 拒绝 PASS。
 - WG 原双 peer/MTU/ABI/tick PASS；audit **37/37**。
 - Native Android 首轮 18/19（140.39 s，缺 PROBE_DNS；两个 204 与 VALIDATED 均在），最终代码新 CLI 首轮 17/19（137.20 s，缺 PROBE_DNS、PROBE_HTTP；HTTPS 857 ms ret=204、VALIDATED 均在）；均保留原始失败，不变更 Native 行为或断言。同一最终 CLI、无其它浏览器回归并行，原样复跑 **19/19 PASS (123.59 s)**，VALIDATED、DNS 314 ms OK、HTTP 654 ms ret=204、HTTPS 847 ms ret=204，example.com 与 google.com 两张截图人工核对正常。不能从两次日志缺失推断具体根因。
+
+## 13. Netmap → WireGuard over DERP → 官方 Tailscale 对端（2026-12-10）
+
+**真实 Chrome 内 Android 13 userspace shell 的 toybox TCP 本次已通过官方 Tailscale tsnet 对端 echo。** 不是两个 Podish 节点对测；未做 Exit Node，未改 Android 路由策略、Native Nat、原镜像及已冻结 Tunnel/DERP/WG/control ABI。新的 relay 是显式 opt-in，默认 guest SAB reflector 路径不变。
+
+### 13.1 官方 DERP 依据和身份
+
+依据固定 Tailscale v1.92.5（本机官方 Go module source，和 §10 oracle 一致）：
+
+- [derp/derp_client.go](https://github.com/tailscale/tailscale/blob/v1.92.5/derp/derp_client.go) 165–182 (`ClientInfo`) 字段是 Version、MeshKey（普通 client 为空）、CanAckPings、IsProber；**不是 JSON 内另填 NodeKey 或 OmitDefaultPorts**。195–210 (`sendClientKey`) 先 marshal ClientInfo，`msgbox := c.privateKey.SealTo(c.serverKey, msg)`，再 `c.publicKey.AppendTo(buf)` 运送 node public key 和 box。
+- [types/key/node.go](https://github.com/tailscale/tailscale/blob/v1.92.5/types/key/node.go) 124–147 (`NodePrivate.SealTo/OpenFrom`) 使用随机 24 B nonce 前置 NaCl box。故 ClientInfo 必须以控制面真实授权的 node private key 密封；§8.5 随机临时 key 仅证明加密握手，不代表 tailnet admission。
+- [derp/derp.go](https://github.com/tailscale/tailscale/blob/v1.92.5/derp/derp.go) 72–88：0x02 node public(32)+nonce(24)+box；0x03 serverInfo nonce+box；0x04 destination public(32)+WG packet；0x05 source public(32)+WG packet；0x07 NotePreferred 一字节；0x08 PeerGone key+reason。137–140 reason=0 disconnected/1 not here。官方 `Client.send` 240–249、`NotePreferred` 319–329、`Recv` 605–613 对应上述格式。
+- [derp/derpserver/derpserver.go](https://github.com/tailscale/tailscale/blob/v1.92.5/derp/derpserver/derpserver.go) `accept` 919–927 先 recvClientKey 再 verifyClient；`verifyClient` 1369–1395 依据服务器配置检查 node key。1199–1227 按 dest key 转发，不在线时丢弃/请求 PeerGone。**867–875 实际只对 disco wrapper 发 rate-limited NotHere**，不是所有 WG 握手都返回 PeerGone；不能把纯 WG 未收到 NotHere 误判为 peer 在线。
+
+Rust 新 `derp_session::Session::new_relay` 从已授权、未 stale 的 control handle 在 Rust 内复制 node identity（不经 JS/.NET 私钥字符串），使用同一 NaCl box，ClientInfo JSON 为 `{"version":2,"CanAckPings":true}`，无 privileged mesh key；ServerInfo 解封后 Ready，发送 NotePreferred=1。新 mode 处理 RecvPacket、PeerGone，既有临时诊断 mode 的返回值/语义不变。真实 fixture `verify_clients: true`：注册身份收到 ServerInfo，未注册 key 在同服务器发 ClientInfo 后关闭（见负例）。
+
+### 13.2 数据面和 park
+
+- `control/session.rs` 的 netmap public summary 增加 `AllowedIPs`、`HomeDERP`、`Online` 和派生 `ExitNode`（AllowedIPs 有 /0）。官方 [tailcfg/tailcfg.go](https://github.com/tailscale/tailscale/blob/v1.92.5/tailcfg/tailcfg.go) 357–365 规定 capability>=112 nil AllowedIPs 等价 Addresses；376–386 定义 HomeDERP。缺 AllowedIPs 使用 Addresses，非空明确列表不被覆盖。
+- `Fiberish.Netstack/src/tailnet.rs` 从 fresh 已认证 map 构造 snapshot-scoped peer store。每个适用 selected region（HomeDERP=同 region 或未知）的 peer 按 node public key 创建与原 `fiber_wg_peer_add` 共用的 Rust `Peer::new` engine，keepalive 25s，仅有实际收发的 peer tick。路由 IPv4 longest prefix，等长冲突拒绝，/0 排除，匹配不到计 noRoute，不 fallback 到 host socket。收到 WG 数据后校验源 IP 的 longest prefix 仍属于对应 DERP source key，且目的为 self IP 才注入 tunnel。
+- **单 guest IPv4 边界地址映射**：guest 保持 10.88.0.x/24 和现有 default route；官方端只接受授权的 node IP，因此在 WG 封装前把 guest source 转为 assigned tailnet IPv4，回包解封后把目的 tailnet IP 改回 guest source。只做 IPv4 one-to-one translation，不改端口，重算 IPv4/TCP/UDP pseudo-header checksum；拒绝不支持/分片包，计数可见。现有 guest MTU 1280→WG 最大 1312 B，DERP payload 32+1312=1344 B、含 header 1349 B，远小于 64 KiB packet 上限。实际 TCP echo 不发生 MTU 错误；§9 最大边界单测仍通过。
+- Native 内部 Rust 方法直接调用同一 WG/DERP engine，新增 `fiber_tailnet_create(control_handle,region)`、`fiber_tailnet_step(handle,netns,status,input,len,now,out,cap,written)`、`fiber_tailnet_stats(handle,out,cap,written)`、`fiber_tailnet_destroy(handle)`。不改变已有导出语义。
+- WG 握手未 ready：保留原 IP 包，统一 DERP SendPacket 发 IK initiation/retry；收到回复后重新封装并取出 IP。全局 64 包队列与 15s age cap、入站最多 64 包、密文 pending 1 MiB；满/超时/invalid/engine errors 计数，不静默回退或热循环。密文输出按 DERP SAB 可写量保留未复制部分；已有 DERP 2 MiB 字节环及 bit10/11 ABI 不变。
+- Browser `startTailnetRelay(control,region)` 从 netmap 取 WSS endpoint，Rust 在 control handle 尚活跃时接管 identity/snapshot；关闭 control WS，主线程直接持有 DERP WS，预检 Ready。guest `CreateGuestTunnelService` 选择 `ServiceTailnetGuest`（无 relay 时原 reflector）。原 `BrowserSchedulerHostBridge` service park 前、唤醒后及 runnable interrupt poll 执行 bounded step；mask 加 IRQ_DERP bit10，谁等待/notify 仍是既有 Atomics.wait 与 seq/flags。明确 1s 主线程 timer signal IRQ_DERP 驱动 WG tick（无独占 loop/新线程/Asyncify）；guest 结束清 timer，stop 释放 Rust peer/queue/DERP handle。
+- **限制**：快照仅限该显式 session；当前不做跨 region relay discovery、disco/endpoint 更新、持续控制 delta 或 ACL/packet-filter 全量 enforcement，关闭控制面也不保证长期授权实时撤销。需停止 guest/relay 后用新鲜认证 map 重建；不是生产通用 tailnet routing。IPv6、fragmented IPv4 与默认路由本步不支持。No exit-node default prefix 导入。生产化必须完成策略/生命周期再默认启用。
+
+### 13.3 官方 userspace 对端实测
+
+本机 `/usr/local/bin/tailscale` 是 GUI wrapper（1.102.3），无独立 tailscaled。使用已装 Go 1.25.6，从固定官方 module 构建 `tailscale.com/cmd/tailscaled` / `cmd/tailscale`，版本输出 `1.92.5-ERR-BuildInfo`（module build 无 release metadata）。普通用户启动 `--tun=userspace-networking --state=/tmp/podish-tailnet/official-peer/state/tailscaled.state --socket=.../tailscale.sock --no-logs-no-support` 成功；但 `SSL_CERT_FILE` 不能让本机 Darwin 系统验证信任自签叶，登录失败：
+
+```text
+fetch control key: Get "https://127.0.0.1:18443/key?v=131": x509: certificate signed by unknown authority
+timeout waiting for Tailscale service to enter a Running state
+```
+
+最初独立工具 shell 退出时 Headscale 进程被回收，出现 connection refused；保持 Headscale fixture 进程存活后确认上面的实际 TLS 错误。Docker daemon 也不可用（Cannot connect to the Docker daemon）。未修改系统信任、路由或 GUI Tailscale 配置；改用 **官方 Tailscale v1.92.5 tsnet userspace 实现**（不是 Podish/自研 WG 对端），`tests/tailnet/official-echo/peer.go` 仅包装官方 `tsnet.Server.Up/Listen("tcp",":9000")` 与 TCP echo；进程内 `x509.SetFallbackRoots` 加 exact local cert，`GODEBUG=x509usefallbackroots=1 TS_NO_LOGS_NO_SUPPORT=true`，不 skip TLS 验证，也无需 root/TUN。官方实际日志：
+
+```text
+magicsock: home is now derp-999 (podish-local)
+magicsock: derp-999 connected; connGen=1
+OFFICIAL_READY IPs=[100.64.0.10 fd7a:115c:a1e0::a] node=nodekey:bc758b132e245d4f1f08ecf5b1932fd214566e9c153824e3b3a831f41a813b45
+```
+
+复现使用 `tests/tailnet/README.md`。Chrome 使用 §12 的 certificate-verified public-key bootstrap、process-local 自签测试 flag；实际注册/map/DERP/WG 均在 CoreCLR+Rust WASM。使用原 Browser Android 13 prepared image `/private/tmp/podish-aosp-round2.HZ8ymr/browser-hardware-image/image.json` + §7.7 既有 APEX symlink diagnostic overlay，**实际 Android userspace shell，不是 synthetic guest 或完整 Launcher boot**。未改原 blob。
+
+两次独立真实 guest 均 PASS：第一次 tailnet self 100.64.0.11，第二次 100.64.0.13（StableID=13，真实 peer count=12）；官方端固定 100.64.0.10. 最终实际授权 map 关键字段：peer StableID=10，AllowedIPs=["100.64.0.10/32","fd7a:115c:a1e0::a/128"]，HomeDERP=999，Online=true；offline StableID=9，AllowedIPs=["100.64.0.9/32","fd7a:115c:a1e0::9/128"]，HomeDERP=null，Online=false（均来自客户端真实 map，不由 CLI 代填）。预检 status=1 protocol=derp，Ready=true notePreferred=1，txBytes=115 rxBytes=103，rejected=0；实际耗时 2.335 ms（从预检 poll 起，非 TLS RTT）。
+
+实际 guest 命令和原文：
+
+```sh
+printf 'podish-tailnet-echo\n' | /system/bin/timeout 20 /system/bin/toybox nc -w 15 100.64.0.10 9000
+```
+```text
+podish-tailnet-echo
+TAILNET_ECHO_RC=0
+```
+
+最终 guest command→output+rc 314.267 ms（Playwright 100ms 采样粒度）；第一次 419.176 ms。官方 host 第二次 echo 日志原文：
+
+```text
+2026/12/10 07:48:48 ECHO_RX remote=100.64.0.13:49152 bytes=20 payload="podish-tailnet-echo\n"
+2026/12/10 07:48:48 ECHO_TX bytes=20 elapsed=42.248792ms err=<nil>
+```
+
+host elapsed 从 TCP Accept 后开始计，不是网络 RTT。成功路径包括实际 WG initiation/response 与 TCP 收发（guest 和官方 host 日志双重证据）；最终 DERP counters（含随后离线故障）：
+
+```json
+{"derpRecv":6,"derpSend":11,"handshakeRx":1,"handshakeTx":5,"ipRx":4,"ipTx":5,"notePreferred":1,"engineErrors":0,"invalid":0,"noRoute":0,"queueRejected":0,"rxBackpressure":0,"peerGone":0,"peerNotHere":0,"peakQueue":11,"expired":4,"queued":8,"ready":true}
+```
+
+离线对端 100.64.0.9 的 guest 原文 `nc: Timeout` / `TAILNET_OFFLINE_RC=1`，18,231.851 ms；握手重试与队列过期计数（4）可见，捕获时尚有 8 包在 owner queue，测试终止会话时释放。PeerGone=0 与上游仅 disco wrapper 返回 NotHere 的规则一致。覆盖 PeerGone reason/SendPacket/RecvPacket 语义的 Rust 单测通过，不谎称线上收到 PeerGone。
+
+未授权 DERP 负例：Headscale 同一 verifier，用临时未注册 key 仅发 ClientInfo，未尝试发数据。真实 Chrome：
+
+```text
+FAIL DERP session transport status=2 close=1000 state=SentClientInfo
+elapsedMs=5.470 readyMs=-1.000 ... serverInfo=
+```
+
+rx=45 B（仅 ServerKey），tx=128 B，明确没有 ServerInfo/Ready。此错误与已认证会话内离线 peer 的 WG timeout 分离；浏览器无法从无 reason 的 WS close 单独推断具体 TLS/认证错误。不能把 close=1000 当成成功 admission。
+
+Playwright 最终原文：
+
+```text
+PASS real Android shell TCP echo over WG/DERP to official Tailscale tsnet; offline peer distinguished
+```
+
+console error/pageerror=0，原始 guest 输出/截图、公开 map、计数、host echo 行保存。实际 fixture preauth key 扫描不在选择的 evidence logs 或 git diff 中，私钥只留 Rust/官方 tsnet 私有 state。Headscale 及本次官方 peer 已停止，临时状态保留。
+
+### 13.4 构建与回归
+
+同一 §12 stable shared WASM 工具链，stale StaticWebAssets 缓存一次（Vite hash 不存在），移出 ignored asset cache 后同参数重发。最终 publish 67 s，audit 37/37。raw WASM 体积：
+
+| | §12 | 本次 | 增量 |
+|---|---:|---:|---:|
+| dotnet.native.*.wasm | 5,257,522 | 5,296,656 | +39,134 B |
+| 37 wasm 总和 | 30,170,442 | 30,222,712 | +52,270 B |
+
+回归：Rust 27/27（含三项新增 authorized DERP packet events、AllowedIPs longest prefix/no exit、IPv4/TCP 地址翻译校验和）；Native Headscale integration 1/1；.NET 152/152（925ms）；Browser 隧道 A/B 压力/stop PASS（A 0.955ms、B 25.725ms wait / 0.195ms response、100 平均 0.02935ms）；DERP transport 公网 key、失败/重连 PASS；真实公网 DERP session ServerInfo={"version":2}、RTT 272.730 / 233.570 / 290.500 / 306.465 ms、KeepAlive 后 ping / invalid Box 拒绝 PASS；WG 自检 PASS；真实 Chrome control 闭环含身份复用与错误分支 PASS；共享内存 37/37。
+
+证据：`/tmp/podish-tailnet-dataplane/` 中 guest-first/guest-final（result.json、guest.txt、console.log、guest.png）、guest-final.log、publish.log、wasm-after.json、unit-final.log、native-headscale.log、dotnet.log、tunnel/wg/DERP/control regression evidence；官方对端日志 `/tmp/podish-tailnet/official-peer/tsnet-final.log`，daemon/TLS 阻塞日志同目录。不分发私有 fixture state、preauth 或证书私钥。
+
+Exit Node 之前还需：1) 长期 control map/ACL/packet-filter、identity/key rotation 和 multi-region relay 生命周期，不把此首帧 snapshot 当永久授权；2) 明确 exit node 选择/默认 AllowedIPs 和 guest 出口地址/DNS/防泄漏策略，当前 /0 硬拒绝；3) 真实 exit peer 的转发、DNS/IPv6/MTU/断线与失败路径验收。本步仅证明同一 tailnet 官方对端的 TCP 数据链。
+
+Native 实机首轮 18/19（141.15 s）、第二轮 18/19（120.54 s），均只有 `FAIL PROBE_DNS no matching probe`；两轮 VALIDATED、HTTP/HTTPS 204 均在。未修改代码/断言，最终用同一新 CLI 原样第三轮 **19/19 PASS (119.49 s)**，DNS 119/194 ms OK，HTTP 548 ms ret=204，HTTPS 801 ms ret=204；example.com/google.com 两张实际 WebView 截图人工核对正常。保留三个结果，不掩盖偶发缺失 marker，未对其根因下结论。另从 official tsnet 私有 state 识别的三把私有 key 做不输出值的扫描，未出现在选定的 host/guest-final 证据中。fixture 源码 `go build -mod=readonly` 复建通过。
