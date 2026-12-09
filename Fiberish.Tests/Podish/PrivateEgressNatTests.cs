@@ -518,6 +518,112 @@ public sealed class PrivateEgressNatTests
         Assert.Equal("loopback", Encoding.ASCII.GetString(buffer, 0, datagram.BytesRead));
     }
 
+    [Fact]
+    public void SocketOptions_ReportSoDomainAndSoProtocol_ForTcpAndUdp()
+    {
+        using var env = NewPrivateEnv(out _);
+        var (_, streamFile, stream) = CreateSocket(env, LinuxConstants.SOCK_STREAM);
+        var (_, dgramFile, dgram) = CreateSocket(env, LinuxConstants.SOCK_DGRAM);
+
+        Span<byte> buf = stackalloc byte[4];
+        Assert.Equal(0, stream.GetSocketOption(streamFile, env.Task, LinuxConstants.SOL_SOCKET,
+            LinuxConstants.SO_DOMAIN, buf, out var written));
+        Assert.Equal(4, written);
+        Assert.Equal(LinuxConstants.AF_INET, BinaryPrimitives.ReadInt32LittleEndian(buf));
+
+        Assert.Equal(0, stream.GetSocketOption(streamFile, env.Task, LinuxConstants.SOL_SOCKET,
+            LinuxConstants.SO_PROTOCOL, buf, out written));
+        Assert.Equal(4, written);
+        Assert.Equal(LinuxConstants.IPPROTO_TCP, BinaryPrimitives.ReadInt32LittleEndian(buf));
+
+        Assert.Equal(0, dgram.GetSocketOption(dgramFile, env.Task, LinuxConstants.SOL_SOCKET,
+            LinuxConstants.SO_PROTOCOL, buf, out written));
+        Assert.Equal(4, written);
+        Assert.Equal(LinuxConstants.IPPROTO_UDP, BinaryPrimitives.ReadInt32LittleEndian(buf));
+    }
+
+    [Fact]
+    public async Task Dgram_Connect_ExternalPortZeroProbe_SucceedsAndHonorsEgressPolicy()
+    {
+        using var env = NewPrivateEnv(out _);
+        var (_, probeFile, probe) = CreateSocket(env, LinuxConstants.SOCK_DGRAM);
+
+        var probeTarget = new IPEndPoint(ExternalIp, 0);
+        Assert.Equal(0, await probe.ConnectAsync(probeFile, env.Task, probeTarget));
+
+        var local = Assert.IsType<IPEndPoint>(probe.GetSockName(probeFile, env.Task).EndPoint);
+        Assert.InRange(local.Port, 1, ushort.MaxValue);
+        Assert.Equal(probeTarget, probe.GetPeerName(probeFile, env.Task).EndPoint);
+        Assert.Empty(EgressDatagramsField(probe));
+        Assert.Equal(-(int)Errno.EINVAL,
+            await probe.SendAsync(probeFile, env.Task, new byte[] { 0x01 }, LinuxConstants.MSG_DONTWAIT));
+
+        var (_, blockedFile, blocked) = CreateSocket(env, LinuxConstants.SOCK_DGRAM);
+        Assert.Equal(-(int)Errno.EACCES,
+            await blocked.ConnectAsync(blockedFile, env.Task, new IPEndPoint(IPAddress.Parse("169.254.1.1"), 0)));
+    }
+
+    [Fact]
+    public async Task Ipv6MappedTcp_UsesIpv4EgressAndReportsMappedEndpoints()
+    {
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(1);
+        using var env = NewPrivateEnv(out var ns);
+        ns.EgressPolicy.EndpointResolver = (_, _) => (IPEndPoint)listener.LocalEndPoint!;
+        ns.EgressPolicy.AllowHostLoopbackEndpoints = true;
+        var (_, file, inode) = CreateSocket(env,
+            LinuxConstants.SOCK_STREAM | LinuxConstants.SOCK_NONBLOCK, LinuxConstants.AF_INET6);
+
+        Assert.Equal(new IPEndPoint(IPAddress.IPv6Any, 0), inode.GetSockName(file, env.Task).EndPoint);
+        var target = new IPEndPoint(ExternalIp.MapToIPv6(), 443);
+        var rc = await inode.ConnectAsync(file, env.Task, target);
+        Assert.True(rc is 0 or -(int)Errno.EINPROGRESS, $"unexpected connect rc {rc}");
+        WaitUntil(() => (inode.Poll(file, PollEvents.POLLOUT) & PollEvents.POLLOUT) != 0);
+        using var accepted = listener.Accept();
+        var local = Assert.IsType<IPEndPoint>(inode.GetSockName(file, env.Task).EndPoint);
+        Assert.Equal(ns.PrivateIpv4Address.MapToIPv6(), local.Address);
+        Assert.NotEqual(0, local.Port);
+        Assert.Equal(target, inode.GetPeerName(file, env.Task).EndPoint);
+        var value = new byte[4];
+        Assert.Equal(0, inode.GetSocketOption(file, env.Task, LinuxConstants.SOL_SOCKET,
+            LinuxConstants.SO_DOMAIN, value, out _));
+        Assert.Equal(LinuxConstants.AF_INET6, BinaryPrimitives.ReadInt32LittleEndian(value));
+    }
+
+    [Fact]
+    public async Task Ipv6Only_RejectsMappedDestinationsWithoutCreatingEgress()
+    {
+        using var env = NewPrivateEnv(out _);
+        var (_, file, inode) = CreateSocket(env, LinuxConstants.SOCK_DGRAM, LinuxConstants.AF_INET6);
+        Assert.Equal(0, inode.SetSocketOption(file, env.Task, LinuxConstants.IPPROTO_IPV6,
+            LinuxConstants.IPV6_V6ONLY, BitConverter.GetBytes(1)));
+        var endpoint = new IPEndPoint(ExternalIp.MapToIPv6(), 53);
+        Assert.Equal(-(int)Errno.ENETUNREACH, await inode.ConnectAsync(file, env.Task, endpoint));
+        Assert.Empty(EgressDatagramsField(inode));
+    }
+
+#if FIBER_GUEST_AARCH64
+    [Theory]
+    [InlineData(LinuxConstants.SO_RCVTIMEO)]
+    [InlineData(LinuxConstants.SO_RCVTIMEO_NEW)]
+    public void Aarch64SocketTimeout_RoundTripsTimeval64(int option)
+    {
+        using var env = new SyscallTestEnv(architecture: Fiberish.Core.GuestArchitecture.AArch64);
+        env.Sm.NetworkMode = NetworkMode.Private;
+        var (_, file, inode) = CreateSocket(env, LinuxConstants.SOCK_DGRAM);
+        var input = new byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(input, 2);
+        BinaryPrimitives.WriteInt64LittleEndian(input.AsSpan(8), 345000);
+        Assert.Equal(0, inode.SetSocketOption(file, env.Task, LinuxConstants.SOL_SOCKET, option, input));
+        var output = new byte[16];
+        Assert.Equal(0, inode.GetSocketOption(file, env.Task, LinuxConstants.SOL_SOCKET, option, output,
+            out var written));
+        Assert.Equal(16, written);
+        Assert.Equal(input, output);
+    }
+#endif
+
     // ── Helpers ─────────────────────────────────────────────────────────────
 
     private static SyscallTestEnv NewPrivateEnv(out LoopbackNetNamespace ns)
@@ -528,9 +634,9 @@ public sealed class PrivateEgressNatTests
         return env;
     }
 
-    private static (int Fd, LinuxFile File, NetstackSocketInode Inode) CreateSocket(SyscallTestEnv env, uint type)
+    private static (int Fd, LinuxFile File, NetstackSocketInode Inode) CreateSocket(SyscallTestEnv env, uint type, uint family = LinuxConstants.AF_INET)
     {
-        var fd = env.Invoke("SysSocket", LinuxConstants.AF_INET, type, 0);
+        var fd = env.Invoke("SysSocket", family, type, 0);
         Assert.True(fd >= 0, $"socket() failed with {fd}");
         var file = env.Sm.GetFD(fd)!;
         return (fd, file, Assert.IsType<NetstackSocketInode>(file.OpenedInode));

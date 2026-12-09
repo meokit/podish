@@ -606,6 +606,7 @@ public static class LinuxConstants
     public const int IPPROTO_ICMPV6 = 58;
     public const int ICMPV6_FILTER = 1;
     public const int IP_STRIPHDR = 23;
+    public const int IP_MULTICAST_ALL = 49;
 
     public const int SOL_SOCKET = 1;
     public const int SCM_RIGHTS = 1;
@@ -614,6 +615,7 @@ public static class LinuxConstants
     public const int SO_TYPE = 3;
     public const int SO_ERROR = 4;
     public const int SO_REUSEADDR = 2;
+    public const int SO_BROADCAST = 6;
     public const int SO_SNDBUF = 7;
     public const int SO_RCVBUF = 8;
     public const int SO_KEEPALIVE = 9;
@@ -629,6 +631,7 @@ public static class LinuxConstants
     public const int SO_SNDBUFFORCE = 32;
     public const int SO_RCVBUFFORCE = 33;
     public const int SO_MARK = 36;
+    public const int SO_PROTOCOL = 38;
     public const int SO_DOMAIN = 39;
     public const int MCAST_JOIN_GROUP = 42;
     public const int MCAST_LEAVE_GROUP = 45;

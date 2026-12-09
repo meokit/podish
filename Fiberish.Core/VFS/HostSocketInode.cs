@@ -877,6 +877,22 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                             _ => 0
                         });
                         return 0;
+                    case LinuxConstants.SO_DOMAIN:
+                        BinaryPrimitives.WriteInt32LittleEndian(optval,
+                            HostAddressFamily == AddressFamily.InterNetworkV6
+                                ? LinuxConstants.AF_INET6
+                                : LinuxConstants.AF_INET);
+                        return 0;
+                    case LinuxConstants.SO_PROTOCOL:
+                        BinaryPrimitives.WriteInt32LittleEndian(optval, HostProtocolType switch
+                        {
+                            ProtocolType.Tcp => LinuxConstants.IPPROTO_TCP,
+                            ProtocolType.Udp => LinuxConstants.IPPROTO_UDP,
+                            ProtocolType.Icmp => LinuxConstants.IPPROTO_ICMP,
+                            ProtocolType.IcmpV6 => LinuxConstants.IPPROTO_ICMPV6,
+                            _ => 0
+                        });
+                        return 0;
                     default:
                         return -(int)Errno.ENOPROTOOPT;
                 }

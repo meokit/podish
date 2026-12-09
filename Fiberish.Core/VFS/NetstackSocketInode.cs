@@ -33,6 +33,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private const int MaxEgressDatagramSockets = 32;
 
     private readonly LoopbackNetNamespace _namespace;
+    private readonly AddressFamily _addressFamily;
     private readonly SocketType _socketType;
     private readonly Lock _edgeWaitGate = new();
     private readonly List<PollingWaitRegistration> _edgeRegistrations = [];
@@ -45,6 +46,9 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private int? _receiveTimeoutMs;
     private ushort _reservedTcpPort;
     private bool _reuseAddress;
+    private bool _broadcast;
+    private bool _multicastAll = true;
+    private bool _ipv6Only;
     private int? _sendTimeoutMs;
     private int _sendBufferBytes = DefaultBufferBytes;
     private int _recvBufferBytes = DefaultBufferBytes;
@@ -67,19 +71,21 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private uint _socketMark;
     private bool _egressErrorLatched;
 
-    public NetstackSocketInode(ulong ino, SuperBlock sb, LoopbackNetNamespace @namespace, SocketType socketType)
+    public NetstackSocketInode(ulong ino, SuperBlock sb, LoopbackNetNamespace @namespace, SocketType socketType,
+        AddressFamily addressFamily = AddressFamily.InterNetwork)
     {
         Ino = ino;
         SuperBlock = sb;
         _namespace = @namespace;
+        _addressFamily = addressFamily;
         _socketType = socketType;
         Type = InodeType.Socket;
         Mode = 0x1ED;
     }
 
     private NetstackSocketInode(ulong ino, SuperBlock sb, LoopbackNetNamespace @namespace,
-        LoopbackNetNamespace.TcpStreamSocket stream)
-        : this(ino, sb, @namespace, SocketType.Stream)
+        LoopbackNetNamespace.TcpStreamSocket stream, AddressFamily addressFamily)
+        : this(ino, sb, @namespace, SocketType.Stream, addressFamily)
     {
         _stream = stream;
     }
@@ -120,6 +126,9 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         var keepAliveMillis = stream.KeepAliveIntervalMillis;
         accepted._keepAlive = keepAliveMillis != 0;
         accepted._keepAliveIdleSeconds = keepAliveMillis != 0 ? keepAliveMillis / 1000 : _keepAliveIdleSeconds;
+        accepted._broadcast = _broadcast;
+        accepted._multicastAll = _multicastAll;
+        accepted._ipv6Only = _ipv6Only;
     }
 
     public bool IsListener => _listener != null;
@@ -500,7 +509,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     {
         if (_socketType == SocketType.Stream)
             return await SendAsync(file, task, buffer, flags);
-        if (endpoint is not IPEndPoint ipEp) return -(int)Errno.EAFNOSUPPORT;
+        if (!TryTranslateSocketEndPoint(endpoint, forBind: false, out var ipEp, out var err))
+            return err;
         return await SendToAsyncImpl(file, task, buffer, ipEp, flags);
     }
 
@@ -511,7 +521,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             return await RecvStreamAsRecvResult(file, task, buffer, flags, maxBytes);
 
         var (bytes, ep) = await RecvFromAsyncImpl(file, task, buffer, flags, maxBytes);
-        return new RecvMessageResult(bytes, null, ep);
+        return new RecvMessageResult(bytes, null, FormatSocketEndPoint(ep));
     }
 
     public async ValueTask<int> SendMsgAsync(LinuxFile file, FiberTask task, byte[] buffer, List<LinuxFile>? fds,
@@ -529,11 +539,12 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         return RecvFromAsync(file, task, buffer, flags, maxBytes);
     }
 
-    public AddressFamily SocketAddressFamily => AddressFamily.InterNetwork;
+    public AddressFamily SocketAddressFamily => _addressFamily;
 
     public int Bind(LinuxFile file, FiberTask task, object endpoint)
     {
-        if (endpoint is not IPEndPoint ipEp) return -(int)Errno.EAFNOSUPPORT;
+        if (!TryTranslateSocketEndPoint(endpoint, forBind: true, out var ipEp, out var err))
+            return err;
         if (ipEp.Port > 0 && ipEp.Port < 1024 &&
             !task.Process.HasEffectiveCapabilityOrRoot(Fiberish.Core.Process.CapabilityNetBindService))
             return -(int)Errno.EACCES;
@@ -578,7 +589,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
     public async ValueTask<int> ConnectAsync(LinuxFile file, FiberTask task, object endpoint)
     {
-        if (endpoint is not IPEndPoint ipEp) return -(int)Errno.EAFNOSUPPORT;
+        if (!TryTranslateSocketEndPoint(endpoint, forBind: false, out var ipEp, out var err))
+            return err;
         return await ConnectAsyncImpl(file, task, ipEp);
     }
 
@@ -616,22 +628,27 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         DriveAndNotify();
         if (!_listener.AcceptPending)
             ClearEdgeBits(PollEvents.POLLIN);
-        var newIno = new NetstackSocketInode(0, SuperBlock, _namespace, accepted);
+        var newIno = new NetstackSocketInode(0, SuperBlock, _namespace, accepted, _addressFamily);
         CopyInheritedOptionsTo(newIno);
-        return new AcceptedSocketResult(0, newIno, newIno.RemoteEndPoint);
+        return new AcceptedSocketResult(0, newIno, FormatSocketEndPoint(newIno.RemoteEndPoint));
     }
 
 
     public SocketAddressResult GetSockName(LinuxFile file, FiberTask task)
     {
-        return new SocketAddressResult(LocalEndPoint);
+        var ep = LocalEndPoint;
+        if (ep == null)
+            return new SocketAddressResult(_addressFamily == AddressFamily.InterNetworkV6
+                ? new IPEndPoint(IPAddress.IPv6Any, 0)
+                : new IPEndPoint(IPAddress.Any, 0));
+        return new SocketAddressResult(FormatSocketEndPoint(ep));
     }
 
     public SocketAddressResult GetPeerName(LinuxFile file, FiberTask task)
     {
         var ep = RemoteEndPoint;
         if (ep == null) return new SocketAddressResult(Rc: -(int)Errno.ENOTCONN);
-        return new SocketAddressResult(ep);
+        return new SocketAddressResult(FormatSocketEndPoint(ep));
     }
 
     public int Shutdown(LinuxFile file, FiberTask task, int how)
@@ -684,6 +701,10 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     // conflict to relax; Linux also accepts it unconditionally.
                     _reuseAddress = BitConverter.ToInt32(value[..4]) != 0;
                     return 0;
+                case LinuxConstants.SO_BROADCAST:
+                    if (value.Length < 4) return -(int)Errno.EINVAL;
+                    _broadcast = BitConverter.ToInt32(value[..4]) != 0;
+                    return 0;
                 case LinuxConstants.SO_REUSEPORT:
                     // Linux validates optlen before the option handler; keep EINVAL first.
                     if (value.Length < 4) return -(int)Errno.EINVAL;
@@ -725,13 +746,21 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     return 0;
                 }
                 case LinuxConstants.SO_RCVTIMEO:
-                    if (value.Length < 8) return -(int)Errno.EINVAL;
-                    _receiveTimeoutMs = ParseTimevalMs(value);
+                case LinuxConstants.SO_RCVTIMEO_NEW:
+                {
+                    var rc = TryParseTimevalMs(value, IsTimeval64(task, optname), out var timeoutMs);
+                    if (rc != 0) return rc;
+                    _receiveTimeoutMs = timeoutMs;
                     return 0;
+                }
                 case LinuxConstants.SO_SNDTIMEO:
-                    if (value.Length < 8) return -(int)Errno.EINVAL;
-                    _sendTimeoutMs = ParseTimevalMs(value);
+                case LinuxConstants.SO_SNDTIMEO_NEW:
+                {
+                    var rc = TryParseTimevalMs(value, IsTimeval64(task, optname), out var timeoutMs);
+                    if (rc != 0) return rc;
+                    _sendTimeoutMs = timeoutMs;
                     return 0;
+                }
                 case GuestSocketMark.SO_MARK:
                     return GuestSocketMark.TrySet(task, value, ref _socketMark);
                 default:
@@ -789,6 +818,25 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     if (_namespace.Handle != 0) _namespace.LeaveMulticast(group);
                     return 0;
                 }
+                case LinuxConstants.IP_MULTICAST_ALL:
+                    if (value.Length < 4) return -(int)Errno.EINVAL;
+                    _multicastAll = BitConverter.ToInt32(value[..4]) != 0;
+                    return 0;
+                default:
+                    return -(int)Errno.ENOPROTOOPT;
+            }
+        }
+
+        if (level == LinuxConstants.IPPROTO_IPV6 && _addressFamily == AddressFamily.InterNetworkV6)
+        {
+            switch (optname)
+            {
+                case LinuxConstants.IPV6_V6ONLY:
+                    if (value.Length < 4) return -(int)Errno.EINVAL;
+                    if (_boundEndPoint != null || _stream != null || _listener != null || _egressStream != null)
+                        return -(int)Errno.EINVAL;
+                    _ipv6Only = BitConverter.ToInt32(value[..4]) != 0;
+                    return 0;
                 default:
                     return -(int)Errno.ENOPROTOOPT;
             }
@@ -811,6 +859,24 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     {
                         SocketType.Stream => LinuxConstants.SOCK_STREAM,
                         SocketType.Dgram => LinuxConstants.SOCK_DGRAM,
+                        _ => 0
+                    });
+                    return 0;
+                case LinuxConstants.SO_DOMAIN:
+                    if (destination.Length < 4) return -(int)Errno.EINVAL;
+                    BitConverter.TryWriteBytes(destination,
+                        _addressFamily == AddressFamily.InterNetworkV6 ? LinuxConstants.AF_INET6 : LinuxConstants.AF_INET);
+                    return 0;
+                case LinuxConstants.SO_BROADCAST:
+                    if (destination.Length < 4) return -(int)Errno.EINVAL;
+                    BitConverter.TryWriteBytes(destination, _broadcast ? 1 : 0);
+                    return 0;
+                case LinuxConstants.SO_PROTOCOL:
+                    if (destination.Length < 4) return -(int)Errno.EINVAL;
+                    BitConverter.TryWriteBytes(destination, _socketType switch
+                    {
+                        SocketType.Stream => LinuxConstants.IPPROTO_TCP,
+                        SocketType.Dgram => LinuxConstants.IPPROTO_UDP,
                         _ => 0
                     });
                     return 0;
@@ -849,15 +915,25 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     return 0;
                 }
                 case LinuxConstants.SO_RCVTIMEO:
-                    if (destination.Length < 8) return -(int)Errno.EINVAL;
-                    WriteTimevalMs(destination, _receiveTimeoutMs);
-                    written = 8;
+                case LinuxConstants.SO_RCVTIMEO_NEW:
+                {
+                    var guestTime64 = IsTimeval64(task, optname);
+                    var needed = guestTime64 ? 16 : 8;
+                    if (destination.Length < needed) return -(int)Errno.EINVAL;
+                    WriteTimevalMs(destination, guestTime64, _receiveTimeoutMs);
+                    written = needed;
                     return 0;
+                }
                 case LinuxConstants.SO_SNDTIMEO:
-                    if (destination.Length < 8) return -(int)Errno.EINVAL;
-                    WriteTimevalMs(destination, _sendTimeoutMs);
-                    written = 8;
+                case LinuxConstants.SO_SNDTIMEO_NEW:
+                {
+                    var guestTime64 = IsTimeval64(task, optname);
+                    var needed = guestTime64 ? 16 : 8;
+                    if (destination.Length < needed) return -(int)Errno.EINVAL;
+                    WriteTimevalMs(destination, guestTime64, _sendTimeoutMs);
+                    written = needed;
                     return 0;
+                }
                 case GuestSocketMark.SO_MARK:
                     return GuestSocketMark.TryGet(destination, out written, _socketMark);
                 default:
@@ -886,7 +962,28 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         }
 
         if (level == LinuxConstants.IPPROTO_IP)
+        {
+            if (optname == LinuxConstants.IP_MULTICAST_ALL)
+            {
+                if (destination.Length < 4) return -(int)Errno.EINVAL;
+                BitConverter.TryWriteBytes(destination, _multicastAll ? 1 : 0);
+                return 0;
+            }
+
             return -(int)Errno.ENOPROTOOPT;
+        }
+
+        if (level == LinuxConstants.IPPROTO_IPV6 && _addressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (optname == LinuxConstants.IPV6_V6ONLY)
+            {
+                if (destination.Length < 4) return -(int)Errno.EINVAL;
+                BitConverter.TryWriteBytes(destination, _ipv6Only ? 1 : 0);
+                return 0;
+            }
+
+            return -(int)Errno.ENOPROTOOPT;
+        }
 
         return -(int)Errno.EOPNOTSUPP;
     }
@@ -962,11 +1059,20 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         return 0;
     }
 
-    private static void WriteTimevalMs(Span<byte> destination, int? millis)
+    private static void WriteTimevalMs(Span<byte> destination, bool guestTime64, int? millis)
     {
-        var value = millis ?? 0;
-        BinaryPrimitives.WriteInt32LittleEndian(destination, value / 1000);
-        BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(4, 4), value % 1000 * 1000);
+        var value = Math.Max(0, millis ?? 0);
+        var seconds = value / 1000;
+        var microseconds = value % 1000 * 1000;
+        if (guestTime64)
+        {
+            BinaryPrimitives.WriteInt64LittleEndian(destination, seconds);
+            BinaryPrimitives.WriteInt64LittleEndian(destination.Slice(8, 8), microseconds);
+            return;
+        }
+
+        BinaryPrimitives.WriteInt32LittleEndian(destination, seconds);
+        BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(4, 4), microseconds);
     }
 
     private async ValueTask<RecvMessageResult> RecvStreamAsRecvResult(LinuxFile file, FiberTask task, byte[] buffer,
@@ -1587,13 +1693,99 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         return false;
     }
 
-    private int? ParseTimevalMs(ReadOnlySpan<byte> value)
+    private static bool IsTimeval64(FiberTask task, int optname)
     {
-        if (value.Length < 8)
+        return task.CPU.IsAArch64 || optname is LinuxConstants.SO_RCVTIMEO_NEW or LinuxConstants.SO_SNDTIMEO_NEW;
+    }
+
+    private static int TryParseTimevalMs(ReadOnlySpan<byte> value, bool guestTime64, out int timeoutMs)
+    {
+        timeoutMs = 0;
+        var needed = guestTime64 ? 16 : 8;
+        if (value.Length < needed) return -(int)Errno.EINVAL;
+
+        var sec = guestTime64
+            ? BinaryPrimitives.ReadInt64LittleEndian(value[..8])
+            : BinaryPrimitives.ReadInt32LittleEndian(value[..4]);
+        var usec = guestTime64
+            ? BinaryPrimitives.ReadInt64LittleEndian(value.Slice(8, 8))
+            : BinaryPrimitives.ReadInt32LittleEndian(value.Slice(4, 4));
+        if (usec is < 0 or >= 1_000_000) return -(int)Errno.EDOM;
+        if (sec < 0)
+        {
+            timeoutMs = 0;
             return 0;
-        var sec = BitConverter.ToInt32(value[..4]);
-        var usec = BitConverter.ToInt32(value.Slice(4, 4));
-        return sec * 1000 + usec / 1000;
+        }
+
+        var ms = sec * 1000L + usec / 1000L;
+        timeoutMs = ms >= int.MaxValue ? int.MaxValue : (int)ms;
+        return 0;
+    }
+
+    private bool TryTranslateSocketEndPoint(object endpointObj, bool forBind, out IPEndPoint translated, out int error)
+    {
+        translated = null!;
+        error = 0;
+        if (endpointObj is not IPEndPoint ipEp)
+        {
+            error = -(int)Errno.EAFNOSUPPORT;
+            return false;
+        }
+
+        if (_addressFamily == AddressFamily.InterNetwork)
+        {
+            if (ipEp.AddressFamily != AddressFamily.InterNetwork)
+            {
+                error = -(int)Errno.EAFNOSUPPORT;
+                return false;
+            }
+
+            translated = ipEp;
+            return true;
+        }
+
+        if (ipEp.AddressFamily != AddressFamily.InterNetworkV6)
+        {
+            error = -(int)Errno.EAFNOSUPPORT;
+            return false;
+        }
+
+        if (ipEp.Address.Equals(IPAddress.IPv6Any))
+        {
+            if (_ipv6Only || !forBind)
+            {
+                error = forBind ? -(int)Errno.EADDRNOTAVAIL : -(int)Errno.ENETUNREACH;
+                return false;
+            }
+
+            translated = new IPEndPoint(IPAddress.Any, ipEp.Port);
+            return true;
+        }
+
+        if (ipEp.Address.IsIPv4MappedToIPv6)
+        {
+            if (_ipv6Only)
+            {
+                error = forBind ? -(int)Errno.EINVAL : -(int)Errno.ENETUNREACH;
+                return false;
+            }
+
+            translated = new IPEndPoint(ipEp.Address.MapToIPv4(), ipEp.Port);
+            return true;
+        }
+
+        error = forBind ? -(int)Errno.EADDRNOTAVAIL : -(int)Errno.ENETUNREACH;
+        return false;
+    }
+
+    private IPEndPoint? FormatSocketEndPoint(IPEndPoint? endpoint)
+    {
+        if (endpoint == null) return null;
+        if (_addressFamily != AddressFamily.InterNetworkV6) return endpoint;
+        if (endpoint.AddressFamily == AddressFamily.InterNetworkV6) return endpoint;
+        if (endpoint.Address.Equals(IPAddress.Any))
+            return new IPEndPoint(IPAddress.IPv6Any, endpoint.Port);
+        return new IPEndPoint(endpoint.Address.MapToIPv6(), endpoint.Port);
     }
 
     private uint ToIpv4Be(IPAddress address)
@@ -1687,6 +1879,11 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             if (bindRc != 0) return MapBindError(bindRc);
             _boundEndPoint = _udp.LocalEndPoint;
         }
+
+        // UDP connect(..., port 0) is used for route/connectivity probes (e.g. Android DnsUtils.haveIpv4
+        // and Bionic _find_src_addr); macOS rejects connect() to port 0, so defer host socket creation.
+        if (hostEndpoint.Port == 0)
+            return 0;
 
         var datagram = GetOrCreateEgressDatagram(endpoint, hostEndpoint, out var createRc);
         return datagram != null ? 0 : createRc != 0 ? createRc : -(int)Errno.ENOBUFS;
@@ -1878,6 +2075,9 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private async ValueTask<int> SendEgressDatagramAsync(LinuxFile file, FiberTask task, IPEndPoint endpoint,
         IPEndPoint hostEndpoint, ReadOnlyMemory<byte> payload, int reportedBytes, int flags)
     {
+        if (hostEndpoint.Port == 0)
+            return -(int)Errno.EINVAL;
+
         var datagram = GetOrCreateEgressDatagram(endpoint, hostEndpoint, out var rc);
         if (datagram == null) return rc;
 

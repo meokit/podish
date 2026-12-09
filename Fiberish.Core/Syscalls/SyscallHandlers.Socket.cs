@@ -81,7 +81,8 @@ public partial class SyscallManager
 
         if (NetworkMode == NetworkMode.Private)
         {
-            if (af != AddressFamily.InterNetwork) return -(int)Errno.EAFNOSUPPORT;
+            if (af != AddressFamily.InterNetwork && af != AddressFamily.InterNetworkV6)
+                return -(int)Errno.EAFNOSUPPORT;
             if (sockType == SocketType.Stream)
             {
                 if (protocol != 0 && protocol != LinuxConstants.IPPROTO_TCP)
@@ -98,7 +99,7 @@ public partial class SyscallManager
             }
 
             var inode = new NetstackSocketInode(0, MemfdSuperBlock, GetOrCreatePrivateNetNamespace(),
-                sockType);
+                sockType, af);
             var fileFlags = FileFlags.O_RDWR;
             if ((type & LinuxConstants.SOCK_NONBLOCK) != 0) fileFlags |= FileFlags.O_NONBLOCK;
             if ((type & LinuxConstants.SOCK_CLOEXEC) != 0) fileFlags |= FileFlags.O_CLOEXEC;
