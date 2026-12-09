@@ -602,6 +602,33 @@ public sealed class GuestNetworkState
         return 0;
     }
 
+    // The route list is authoritative. The raw-IP device has a fixed connected
+    // CIDR and an optional default; project exactly the winning IPv4 default
+    // on mutation, including deletion and guest netlink updates. No NAT change.
+    private int ProjectTunnelDefaultLocked()
+    {
+        if (SourceNamespace is not { Transport: NetworkNamespaceTransport.Tunnel } ns)
+            return 0;
+        NetworkRouteEntry? best = null;
+        foreach (var route in _routes)
+        {
+            if (route.Family != LinuxConstants.AF_INET || route.DestinationPrefixLength != 0 ||
+                (route.Destination != null && route.Destination.AddressFamily != AddressFamily.InterNetwork))
+                continue;
+            if (best == null || route.Priority < best.Priority) best = route;
+        }
+        uint gatewayBe = 0;
+        if (best?.Type == LinuxConstants.RTN_UNICAST && best.OutputInterfaceIndex == 2)
+        {
+            var gateway = best.Gateway ?? DeriveGateway(ns.PrivateIpv4Address, ns.PrefixLength);
+            if (gateway == null || gateway.AddressFamily != AddressFamily.InterNetwork)
+                return -(int)Errno.EINVAL;
+            gatewayBe = Ipv4Cidr.ToBe(gateway);
+            if (gatewayBe == 0) return -(int)Errno.EINVAL;
+        }
+        return ns.SetTunnelDefaultGateway(gatewayBe) == 0 ? 0 : -(int)Errno.EINVAL;
+    }
+
     public int AddRoute(NetworkRouteEntry route, bool exclusive)
     {
         ArgumentNullException.ThrowIfNull(route);
@@ -613,6 +640,15 @@ public sealed class GuestNetworkState
                 return -(int)Errno.EEXIST;
 
             _routes.Add(route.Clone());
+            if (route.Family == LinuxConstants.AF_INET && route.DestinationPrefixLength == 0)
+            {
+                var rc = ProjectTunnelDefaultLocked();
+                if (rc != 0)
+                {
+                    _routes.RemoveAt(_routes.Count - 1);
+                    return rc;
+                }
+            }
             _generation++;
             evt = new GuestNetworkEvent(LinuxConstants.RTM_NEWROUTE,
                 mcastGroup, null, null, 0, route.Clone(), null);
@@ -634,6 +670,15 @@ public sealed class GuestNetworkState
 
             var removed = _routes[index];
             _routes.RemoveAt(index);
+            if (removed.Family == LinuxConstants.AF_INET && removed.DestinationPrefixLength == 0)
+            {
+                var rc = ProjectTunnelDefaultLocked();
+                if (rc != 0)
+                {
+                    _routes.Insert(index, removed);
+                    return rc;
+                }
+            }
             _generation++;
             evt = new GuestNetworkEvent(LinuxConstants.RTM_DELROUTE,
                 mcastGroup, null, null, 0, removed.Clone(), null);

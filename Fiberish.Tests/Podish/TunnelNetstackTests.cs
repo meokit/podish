@@ -323,6 +323,30 @@ public sealed class TunnelNetstackTests
         return packet[ihl..];
     }
 
+    [Fact]
+    public async Task Tunnel_PingDatagramUsesLiveDefaultRouteAndNeverHostNat()
+    {
+        using var env = NewTunnelEnv(out var ns);
+        var fd = env.Invoke("SysSocket", LinuxConstants.AF_INET, LinuxConstants.SOCK_DGRAM, LinuxConstants.IPPROTO_ICMP);
+        Assert.True(fd >= 0, $"ping socket failed: {fd}");
+        var file = env.Sm.GetFD(fd)!;
+        var inode = Assert.IsType<NetstackSocketInode>(file.OpenedInode);
+        var peer = new IPEndPoint(IPAddress.Parse("192.0.2.1"), 0);
+        byte[] request = [8, 0, 0, 0, 0, 0, 0, 1];
+        var state = env.Sm.GuestNetworkState;
+        Assert.Equal(-(int)Errno.ENETUNREACH, await inode.SendToAsync(file, env.Task, request, LinuxConstants.MSG_DONTWAIT, peer));
+        var route = InstallDefaultRoute(env);
+        Assert.Equal(request.Length, await inode.SendToAsync(file, env.Task, request, LinuxConstants.MSG_DONTWAIT, peer));
+        var packet = TakePacket(ns);
+        AssertIpv4Packet(packet, 1, peer.Address);
+        Assert.Equal(8, packet[20]);
+        Assert.Equal(0, state.DeleteRoute(route));
+        Assert.Null(state.LookupIpv4Route(peer.Address));
+        Assert.Equal(-(int)Errno.ENETUNREACH, await inode.SendToAsync(file, env.Task, request, LinuxConstants.MSG_DONTWAIT, peer));
+        Assert.Equal(0, Drain(ns, new byte[Mtu], out _));
+        AssertNoHostSockets(inode);
+    }
+
     private static byte[] CreateEchoRequest(byte[] payload)
     {
         var packet = new byte[28 + payload.Length];

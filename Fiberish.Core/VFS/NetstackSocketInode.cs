@@ -36,6 +36,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private readonly GuestNetworkState? _tunnelRoutes;
     private readonly AddressFamily _addressFamily;
     private readonly SocketType _socketType;
+    private readonly bool _icmp;
     private readonly Lock _edgeWaitGate = new();
     private readonly List<PollingWaitRegistration> _edgeRegistrations = [];
     private readonly HashSet<uint> _multicastGroups = [];
@@ -73,7 +74,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private bool _egressErrorLatched;
 
     public NetstackSocketInode(ulong ino, SuperBlock sb, LoopbackNetNamespace @namespace, SocketType socketType,
-        AddressFamily addressFamily = AddressFamily.InterNetwork, GuestNetworkState? tunnelRoutes = null)
+        AddressFamily addressFamily = AddressFamily.InterNetwork, GuestNetworkState? tunnelRoutes = null, bool icmp = false)
     {
         if (@namespace.Transport == NetworkNamespaceTransport.Tunnel &&
             (tunnelRoutes == null || !ReferenceEquals(tunnelRoutes.SourceNamespace, @namespace)))
@@ -85,6 +86,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         _tunnelRoutes = tunnelRoutes;
         _addressFamily = addressFamily;
         _socketType = socketType;
+        _icmp = icmp;
         Type = InodeType.Socket;
         Mode = 0x1ED;
     }
@@ -112,7 +114,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     }
 
     private LoopbackNetNamespace.UdpDatagramSocket CreateUdpSocket() =>
-        _namespace.CreateUdpSocket(_sendBufferBytes, _recvBufferBytes);
+        _icmp ? _namespace.CreateIcmpSocket(_sendBufferBytes, _recvBufferBytes) : _namespace.CreateUdpSocket(_sendBufferBytes, _recvBufferBytes);
 
     private void ApplyTcpOptions(LoopbackNetNamespace.TcpStreamSocket stream)
     {
@@ -882,7 +884,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     BitConverter.TryWriteBytes(destination, _socketType switch
                     {
                         SocketType.Stream => LinuxConstants.IPPROTO_TCP,
-                        SocketType.Dgram => LinuxConstants.IPPROTO_UDP,
+                        SocketType.Dgram => _icmp ? LinuxConstants.IPPROTO_ICMP : LinuxConstants.IPPROTO_UDP,
                         _ => 0
                     });
                     return 0;

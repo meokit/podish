@@ -72,7 +72,7 @@ public partial class SyscallManager
         else return -(int)Errno.EAFNOSUPPORT;
 
         // Browsers expose HTTP but cannot open the host .NET sockets used for these families.
-        if (OperatingSystem.IsBrowser()) return -(int)Errno.EAFNOSUPPORT;
+        if (OperatingSystem.IsBrowser() && NetworkMode != NetworkMode.Private) return -(int)Errno.EAFNOSUPPORT;
 
         if (realType == LinuxConstants.SOCK_STREAM) sockType = SocketType.Stream;
         else if (realType == LinuxConstants.SOCK_DGRAM) sockType = SocketType.Dgram;
@@ -83,6 +83,9 @@ public partial class SyscallManager
         {
             if (af != AddressFamily.InterNetwork && af != AddressFamily.InterNetworkV6)
                 return -(int)Errno.EAFNOSUPPORT;
+            var icmp = TryGetPrivateNetNamespace()?.Transport == NetworkNamespaceTransport.Tunnel &&
+                       af == AddressFamily.InterNetwork && sockType == SocketType.Dgram &&
+                       protocol == LinuxConstants.IPPROTO_ICMP;
             if (sockType == SocketType.Stream)
             {
                 if (protocol != 0 && protocol != LinuxConstants.IPPROTO_TCP)
@@ -90,7 +93,7 @@ public partial class SyscallManager
             }
             else if (sockType == SocketType.Dgram)
             {
-                if (protocol != 0 && protocol != LinuxConstants.IPPROTO_UDP)
+                if (!icmp && protocol != 0 && protocol != LinuxConstants.IPPROTO_UDP)
                     return -(int)Errno.EPROTONOSUPPORT;
             }
             else
@@ -100,7 +103,7 @@ public partial class SyscallManager
 
             var ns = GetOrCreatePrivateNetNamespace();
             var inode = new NetstackSocketInode(0, MemfdSuperBlock, ns, sockType, af,
-                ns.Transport == NetworkNamespaceTransport.Tunnel ? GuestNetworkState : null);
+                ns.Transport == NetworkNamespaceTransport.Tunnel ? GuestNetworkState : null, icmp);
             var fileFlags = FileFlags.O_RDWR;
             if ((type & LinuxConstants.SOCK_NONBLOCK) != 0) fileFlags |= FileFlags.O_NONBLOCK;
             if ((type & LinuxConstants.SOCK_CLOEXEC) != 0) fileFlags |= FileFlags.O_CLOEXEC;

@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Loopback, Medium};
+use smoltcp::phy::{Device, Loopback, Medium};
+use smoltcp::socket::icmp::{self, Socket as IcmpSocket};
 use smoltcp::socket::tcp::{self, Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::socket::udp::{
     PacketBuffer as UdpPacketBuffer, PacketMetadata as UdpPacketMetadata, Socket as UdpSocket,
@@ -36,6 +37,7 @@ enum SocketObject {
     TcpStream(TcpStreamObject),
     TcpListener(TcpListenerObject),
     UdpSocket(UdpSocketObject),
+    IcmpSocket(IcmpSocketObject),
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +59,12 @@ struct TcpListenerObject {
 struct UdpSocketObject {
     handle: SocketHandle,
     local_port: Option<u16>,
+}
+
+#[derive(Clone, Copy)]
+struct IcmpSocketObject {
+    handle: SocketHandle,
+    ident: Option<u16>,
 }
 
 struct ClosingStreamEntry {
@@ -86,6 +94,7 @@ struct NamespaceState {
     tcp_outbound_ports: HashMap<u16, u32>,
     tcp_accepted_ports: HashMap<u16, u32>,
     udp_ports: HashMap<u16, u32>,
+    icmp_idents: HashSet<u16>,
     all_ports: HashMap<u16, u32>,
     closing_streams: Vec<ClosingStreamEntry>,
     multicast_refs: HashMap<u32, u32>,
@@ -150,6 +159,7 @@ fn new_namespace(iface: Interface, device: NamespaceDevice, ipv4_be: u32, prefix
         tcp_outbound_ports: HashMap::new(),
         tcp_accepted_ports: HashMap::new(),
         udp_ports: HashMap::new(),
+        icmp_idents: HashSet::new(),
         all_ports: HashMap::new(),
         closing_streams: Vec::new(),
         multicast_refs: HashMap::new(),
@@ -178,6 +188,12 @@ fn add_udp_socket_sized(state: &mut NamespaceState, send_bytes: usize, recv_byte
     );
     let socket = UdpSocket::new(rx, tx);
     state.sockets.add(socket)
+}
+
+fn add_icmp_socket_sized(state: &mut NamespaceState, send_bytes: usize, recv_bytes: usize) -> SocketHandle {
+    let rx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; UDP_METADATA_COUNT], vec![0; recv_bytes]);
+    let tx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; UDP_METADATA_COUNT], vec![0; send_bytes]);
+    state.sockets.add(IcmpSocket::new(rx, tx))
 }
 
 fn tcp_stream_create_sized_internal(state: &mut NamespaceState, send_bytes: usize, recv_bytes: usize) -> u64 {
@@ -264,6 +280,7 @@ fn resize_object_buffers(
         Stream,
         Listener,
         Udp,
+        Icmp,
     }
 
     let (kind, socket_handle) = match state.objects.get(&object_handle) {
@@ -279,6 +296,12 @@ fn resize_object_buffers(
                 return ERR_INVALID_STATE;
             }
             (Kind::Udp, udp.handle)
+        }
+        Some(SocketObject::IcmpSocket(icmp)) => {
+            if icmp.ident.is_some() {
+                return ERR_INVALID_STATE;
+            }
+            (Kind::Icmp, icmp.handle)
         }
         None => return ERR_NOT_FOUND,
     };
@@ -308,6 +331,15 @@ fn resize_object_buffers(
             drop(old);
             match state.objects.get_mut(&object_handle) {
                 Some(SocketObject::UdpSocket(udp)) => udp.handle = new_handle,
+                _ => return ERR_NOT_FOUND,
+            }
+        }
+        Kind::Icmp => {
+            let old = state.sockets.remove(socket_handle);
+            let new_handle = add_icmp_socket_sized(state, send_bytes, recv_bytes);
+            drop(old);
+            match state.objects.get_mut(&object_handle) {
+                Some(SocketObject::IcmpSocket(icmp)) => icmp.handle = new_handle,
                 _ => return ERR_NOT_FOUND,
             }
         }
@@ -813,6 +845,10 @@ pub extern "C" fn fiber_socket_get_buffers(
             }
             Some(SocketObject::UdpSocket(udp)) => {
                 let socket = state.sockets.get::<UdpSocket>(udp.handle);
+                (socket.payload_send_capacity(), socket.payload_recv_capacity())
+            }
+            Some(SocketObject::IcmpSocket(icmp)) => {
+                let socket = state.sockets.get::<IcmpSocket>(icmp.handle);
                 (socket.payload_send_capacity(), socket.payload_recv_capacity())
             }
             None => return ERR_NOT_FOUND,
@@ -1380,6 +1416,12 @@ pub extern "C" fn fiber_socket_close(ns_handle: u64, socket_handle: u64) -> i32 
                     }
                 }
             }
+            SocketObject::IcmpSocket(icmp) => {
+                state.sockets.remove(icmp.handle);
+                if let Some(ident) = icmp.ident {
+                    state.icmp_idents.remove(&ident);
+                }
+            }
             SocketObject::UdpSocket(udp) => {
                 state.sockets.remove(udp.handle);
                 if let Some(port) = udp.local_port {
@@ -1642,4 +1684,195 @@ pub extern "C" fn fiber_udp_socket_get_local_endpoint(
         }
     })
     .unwrap_or_else(|rc| rc)
+}
+
+/// Explicit owner-installed IPv4 default route for the raw-IP device.
+#[no_mangle]
+pub extern "C" fn fiber_netns_tunnel_set_default_gateway(handle: u64, gateway_be: u32) -> i32 {
+    with_tunnel(handle, |state| {
+        if gateway_be == 0 {
+            state.iface.routes_mut().remove_default_ipv4_route();
+            state.notify();
+            return 0;
+        }
+        let gateway = Ipv4Address::from(gateway_be.to_be_bytes());
+        if !IpAddress::Ipv4(gateway).is_unicast() { return ERR_INVALID_ARG; }
+        if state.iface.routes_mut().add_default_ipv4_route(gateway).is_err() { return ERR_INVALID_STATE; }
+        state.notify();
+        0
+    })
+}
+
+/// Linux ping datagrams, restricted to tunnel namespaces and Echo Request/Reply.
+#[no_mangle]
+pub extern "C" fn fiber_icmp_socket_create_sized(ns_handle: u64, send_bytes: usize, recv_bytes: usize) -> u64 {
+    let mut result = 0;
+    let rc = with_tunnel(ns_handle, |state| {
+        let (send, recv) = normalize_buffer_sizes(send_bytes, recv_bytes);
+        let handle = add_icmp_socket_sized(state, send, recv);
+        result = alloc_handle();
+        state.objects.insert(result, SocketObject::IcmpSocket(IcmpSocketObject { handle, ident: None }));
+        0
+    });
+    if rc == 0 { result } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn fiber_icmp_socket_bind(ns_handle: u64, socket_handle: u64, ident: u16) -> i32 {
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle).cloned() else { return ERR_NOT_FOUND; };
+        if obj.ident.is_some() { return ERR_INVALID_STATE; }
+        let ident = if ident == 0 {
+            let Some(id) = (1..=u16::MAX).find(|id| !state.icmp_idents.contains(id)) else { return ERR_ADDR_IN_USE; };
+            id
+        } else { ident };
+        if state.icmp_idents.contains(&ident) { return ERR_ADDR_IN_USE; }
+        if state.sockets.get_mut::<IcmpSocket>(obj.handle).bind(icmp::Endpoint::Ident(ident)).is_err() {
+            return ERR_INVALID_STATE;
+        }
+        state.icmp_idents.insert(ident);
+        if let Some(SocketObject::IcmpSocket(obj)) = state.objects.get_mut(&socket_handle) { obj.ident = Some(ident); }
+        state.notify();
+        0
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fiber_icmp_socket_send_to(ns_handle: u64, socket_handle: u64, remote_ipv4_be: u32,
+    data: *const u8, len: usize, out_written: *mut usize) -> i32 {
+    if data.is_null() || out_written.is_null() { return ERR_INVALID_ARG; }
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle).cloned() else { return ERR_NOT_FOUND; };
+        let Some(ident) = obj.ident else { return ERR_INVALID_STATE; };
+        let NamespaceDevice::Tunnel(device) = &state.device else { return ERR_INVALID_STATE; };
+        if len < 8 || len > device.capabilities().max_transmission_unit.saturating_sub(20) { return ERR_MSG_SIZE; }
+        let input = unsafe { std::slice::from_raw_parts(data, len) };
+        // SOCK_DGRAM/IPPROTO_ICMP is the Linux ping socket, not arbitrary raw IP.
+        if input[0] != 8 || input[1] != 0 { return ERR_PROTOCOL; }
+        let remote = IpAddress::Ipv4(Ipv4Address::from(remote_ipv4_be.to_be_bytes()));
+        let sock = state.sockets.get_mut::<IcmpSocket>(obj.handle);
+        match sock.send(len, remote) {
+            Ok(packet) => {
+                packet.copy_from_slice(input);
+                packet[4..6].copy_from_slice(&ident.to_be_bytes());
+                let mut icmp = smoltcp::wire::Icmpv4Packet::new_unchecked(packet);
+                icmp.fill_checksum();
+                unsafe { ptr::write(out_written, len) };
+                state.notify();
+                0
+            }
+            Err(icmp::SendError::BufferFull) => ERR_WOULD_BLOCK,
+            Err(_) => ERR_PROTOCOL,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fiber_icmp_socket_recv_from(ns_handle: u64, socket_handle: u64,
+    out: *mut u8, cap: usize, out_read: *mut usize, out_ipv4: *mut u32) -> i32 {
+    if out.is_null() || out_read.is_null() || out_ipv4.is_null() { return ERR_INVALID_ARG; }
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle).cloned() else { return ERR_NOT_FOUND; };
+        let sock = state.sockets.get_mut::<IcmpSocket>(obj.handle);
+        while let Ok((bytes, IpAddress::Ipv4(addr))) = sock.recv() {
+            if bytes.len() < 8 || bytes[0] != 0 || bytes[1] != 0 { continue; }
+            let len = cap.min(bytes.len());
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), out, len);
+                ptr::write(out_read, len);
+                ptr::write(out_ipv4, encode_ipv4_be(addr));
+            }
+            return 0;
+        }
+        ERR_WOULD_BLOCK
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn fiber_icmp_socket_can_read(ns_handle: u64, socket_handle: u64) -> i32 {
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle) else { return ERR_NOT_FOUND; };
+        state.sockets.get::<IcmpSocket>(obj.handle).can_recv() as i32
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn fiber_icmp_socket_can_write(ns_handle: u64, socket_handle: u64) -> i32 {
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle) else { return ERR_NOT_FOUND; };
+        state.sockets.get::<IcmpSocket>(obj.handle).can_send() as i32
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn fiber_icmp_socket_get_local_endpoint(ns_handle: u64, socket_handle: u64,
+    out_ipv4: *mut u32, out_ident: *mut u16) -> i32 {
+    if out_ipv4.is_null() || out_ident.is_null() { return ERR_INVALID_ARG; }
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle) else { return ERR_NOT_FOUND; };
+        unsafe { ptr::write(out_ipv4, state.ipv4_be); ptr::write(out_ident, obj.ident.unwrap_or(0)); }
+        0
+    })
+}
+
+#[cfg(test)]
+mod tunnel_ping_tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_ping_socket_routes_and_receives_echo_reply() {
+        let ns = fiber_netns_create_tunnel(0x0a580002, 24, 1280);
+        assert_ne!(ns, 0);
+        assert_eq!(fiber_netns_tunnel_set_default_gateway(ns, 0x0a580001), 0);
+        assert_eq!(with_tunnel(ns, |state| {
+            state.iface.routes_mut().update(|routes| {
+                assert_eq!(routes.len(), 1);
+                assert_eq!(routes[0].via_router, IpAddress::Ipv4(Ipv4Address::new(10,88,0,1)));
+                assert_eq!(routes[0].cidr.prefix_len(),0);
+            });
+            0
+        }), 0);
+        let socket = fiber_icmp_socket_create_sized(ns, 4096, 4096);
+        assert_ne!(socket, 0);
+        assert_eq!(fiber_icmp_socket_bind(ns, socket, 0x1234), 0);
+        let data = [8, 0, 0, 0, 0, 0, 0, 1, 0xab, 0xcd];
+        let mut written = 0;
+        // Off-subnet destination proves the actual smoltcp route is installed.
+        assert_eq!(unsafe { fiber_icmp_socket_send_to(ns, socket, 0xc0000201, data.as_ptr(), data.len(), &mut written) }, 0);
+        assert_eq!(written, data.len());
+        assert_eq!(fiber_netns_poll(ns, 1, ptr::null_mut()), 0);
+        let mut packet = [0u8; 1280];
+        let mut length = 0;
+        assert_eq!(unsafe { fiber_netns_tunnel_tx(ns, packet.as_mut_ptr(), packet.len(), &mut length) }, 1);
+        assert_eq!(length, 30);
+        assert_eq!(&packet[12..20], &[10,88,0,2,192,0,2,1]);
+        assert_eq!(&packet[24..28], &[0x12,0x34,0,1]);
+        // Simulate the test peer's normal echo reply; no external network.
+        let source: [u8;4] = packet[12..16].try_into().unwrap();
+        packet.copy_within(16..20,12);
+        packet[16..20].copy_from_slice(&source);
+        packet[20] = 0;
+        smoltcp::wire::Ipv4Packet::new_unchecked(&mut packet[..20]).fill_checksum();
+        smoltcp::wire::Icmpv4Packet::new_unchecked(&mut packet[20..length]).fill_checksum();
+        assert_eq!(unsafe { fiber_netns_tunnel_rx(ns, packet.as_ptr(), length) }, 0);
+        assert_eq!(fiber_netns_poll(ns, 2, ptr::null_mut()), 0);
+        let mut reply = [0u8;32];
+        let mut read = 0;
+        let mut remote = 0;
+        assert_eq!(unsafe { fiber_icmp_socket_recv_from(ns, socket, reply.as_mut_ptr(), reply.len(), &mut read, &mut remote) }, 0);
+        assert_eq!(read, data.len());
+        assert_eq!(remote, 0xc0000201);
+        assert_eq!(&reply[4..10], &[0x12,0x34,0,1,0xab,0xcd]);
+        assert_eq!(fiber_netns_tunnel_set_default_gateway(ns, 0), 0);
+        assert_eq!(with_tunnel(ns, |state| {
+            state.iface.routes_mut().update(|routes| assert!(routes.is_empty()));
+            0
+        }), 0);
+        assert_eq!(fiber_socket_close(ns, socket), 0);
+        assert_eq!(fiber_netns_destroy(ns), 0);
+        let nat = fiber_netns_create_loopback(0x0a580002,24);
+        assert_eq!(fiber_icmp_socket_create_sized(nat,4096,4096),0);
+        assert_eq!(fiber_netns_tunnel_set_default_gateway(nat,0x0a580001),ERR_INVALID_STATE);
+        assert_eq!(fiber_netns_destroy(nat),0);
+    }
 }

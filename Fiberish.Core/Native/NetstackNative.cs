@@ -179,6 +179,32 @@ internal static partial class NetstackNative
     internal static partial int UdpSocketGetLocalEndpoint(ulong netnsHandle, ulong socketHandle, out uint ipv4Be,
         out ushort port);
 
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_tunnel_set_default_gateway")]
+    internal static partial int TunnelSetDefaultGateway(ulong handle, uint gatewayBe);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_create_sized")]
+    internal static partial ulong CreateIcmpSocketSized(ulong handle, nuint sendBytes, nuint recvBytes);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_bind")]
+    internal static partial int IcmpSocketBind(ulong handle, ulong socket, ushort ident);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_send_to")]
+    internal static unsafe partial int IcmpSocketSendTo(ulong handle, ulong socket, uint ipv4Be,
+        byte* data, nuint len, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_recv_from")]
+    internal static unsafe partial int IcmpSocketRecvFrom(ulong handle, ulong socket, byte* data,
+        nuint len, out nuint read, out uint ipv4Be);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_can_read")]
+    internal static partial int IcmpSocketCanRead(ulong handle, ulong socket);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_can_write")]
+    internal static partial int IcmpSocketCanWrite(ulong handle, ulong socket);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_get_local_endpoint")]
+    internal static partial int IcmpSocketGetLocalEndpoint(ulong handle, ulong socket, out uint ipv4Be, out ushort ident);
+
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void NetnsNotifyCallback(nint userdata);
 }
