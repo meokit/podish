@@ -13,7 +13,8 @@ let androidDeviceContractJSON = #"""
   "optional": {
     "dataVolumeId": null,
     "dataQuotaBytes": 0,
-    "externalStorage": "guest"
+    "externalStorage": "guest",
+    "browserHwTimeoutMultiplier": 5
   },
   "browser": {
     "memoryMiB": [
@@ -34,6 +35,18 @@ let androidDeviceContractJSON = #"""
     "fps": [
       15,
       30
+    ],
+    "hwTimeoutMultipliers": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
     ],
     "dpi": 120,
     "vcpus": 1,

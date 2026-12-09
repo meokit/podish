@@ -54,6 +54,29 @@ public sealed class AndroidDeviceConfigTests
             Assert.Contains(option, args);
     }
 
+    [Fact]
+    public void BrowserTimeoutMultiplierDefaultsToFiveAndDoesNotChangeNativeArguments()
+    {
+        var normal = AndroidDeviceConfig.Parse(DefaultJson);
+        var unscaled = AndroidDeviceConfig.Parse(DefaultJson.TrimEnd()[..^1] +
+            ",\"browserHwTimeoutMultiplier\":1}");
+        Assert.Equal(5, normal.BrowserHwTimeoutMultiplier);
+        Assert.Equal(1, unscaled.BrowserHwTimeoutMultiplier);
+        Assert.Equal(normal.NativeSoftwareRunArguments("image"), unscaled.NativeSoftwareRunArguments("image"));
+        Assert.DoesNotContain(normal.CreateBrowserSpec("http://localhost/android/image.json", 24, 80,
+            (_, _, _, _) => {}).ExeArgs, a => a.Contains("hw_timeout_multiplier"));
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("11")]
+    [InlineData("1.5")]
+    [InlineData("\"5\"")]
+    [InlineData("null")]
+    public void RejectsInvalidBrowserTimeoutMultiplier(string value) =>
+        Assert.Throws<ArgumentException>(() => AndroidDeviceConfig.Parse(DefaultJson.TrimEnd()[..^1] +
+            ",\"browserHwTimeoutMultiplier\":" + value + "}"));
+
     [Theory]
     [InlineData("https://example.com/image.json")]
     [InlineData("//evil/image.json")]

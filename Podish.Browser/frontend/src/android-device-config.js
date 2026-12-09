@@ -1,6 +1,7 @@
 import contract from '../../../spec/android/device-v1.json' with {type: 'json'}
 
 export const policy = contract.browser
+export const defaultBrowserHwTimeoutMultiplier = contract.optional.browserHwTimeoutMultiplier
 export const defaultDevice = () => ({...contract.defaults})
 export const storageKey = 'podish.android.devices.v1'
 // Matches AndroidDeviceConfig.DefaultPersistentDataQuotaBytes. This is a
@@ -43,6 +44,8 @@ export function validateDevice(device) {
         return 'A nonnegative integer quota requires a persistent volume ID.'
     if (Object.hasOwn(device, 'externalStorage') && !['guest', 'bind', 'fuse'].includes(device.externalStorage))
         return 'Choose a supported external storage mode.'
+    if (Object.hasOwn(device, 'browserHwTimeoutMultiplier') && !policy.hwTimeoutMultipliers.includes(device.browserHwTimeoutMultiplier))
+        return 'Choose a supported Browser framework timeout multiplier.'
     return ''
 }
 

@@ -76,3 +76,10 @@ test('persistent data quota validation rejects invalid fields and quota without 
     assert.notEqual(validateDevice(mutation({dataVolumeId: '../escape'})), '')
     assert.equal(validateDevice(mutation({dataVolumeId: null, dataQuotaBytes: 0})), '')
 })
+test('Browser timeout multiplier remains optional and is a bounded integer', () => {
+    assert.equal(validateDevice(defaultDevice()), '')
+    for (const value of policy.hwTimeoutMultipliers)
+        assert.equal(validateDevice(mutation({browserHwTimeoutMultiplier: value})), '')
+    for (const value of [0, -1, 11, 1.5, '5', null])
+        assert.notEqual(validateDevice(mutation({browserHwTimeoutMultiplier: value})), '')
+})

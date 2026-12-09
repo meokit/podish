@@ -11,7 +11,8 @@
   "optional": {
     "dataVolumeId": null,
     "dataQuotaBytes": 0,
-    "externalStorage": "guest"
+    "externalStorage": "guest",
+    "browserHwTimeoutMultiplier": 5
   },
   "browser": {
     "memoryMiB": [1024, 1536, 2048],
@@ -20,6 +21,7 @@
       "portrait": { "width": 540, "height": 960 }
     },
     "fps": [15, 30],
+    "hwTimeoutMultipliers": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     "dpi": 120,
     "vcpus": 1,
     "cpuOptions": ["JitMode=exact", "BlockCacheSize=8m"],

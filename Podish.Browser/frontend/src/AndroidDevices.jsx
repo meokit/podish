@@ -1,6 +1,6 @@
 import {desktopTouchHandlers} from './desktop-touch.js'
 import {useEffect, useRef, useState} from 'react'
-import {defaultDevice, effectiveDataQuotaBytes, policy, readLibrary, runtimeBlocker, saveLibrary, validateDevice, withDataVolumeId} from './android-device-config.js'
+import {defaultDevice, defaultBrowserHwTimeoutMultiplier, effectiveDataQuotaBytes, policy, readLibrary, runtimeBlocker, saveLibrary, validateDevice, withDataVolumeId} from './android-device-config.js'
 import {createPodishWorkerClient} from './worker-client.js'
 
 const activeStates = new Set(['preparing', 'loading', 'waiting', 'display', 'stopping'])
@@ -330,7 +330,7 @@ export default function AndroidDevices() {
                                     <p className="android-hint">An unlimited volume has no logical capacity limit; available space is unknown to the guest. Use a finite quota for Android package installation.</p> :
                                     <p className="android-hint">Temporary storage shares the guest memory budget. For large APKs and retained app data, choose persistent storage.</p>}
                                 <label>External storage mode<select value={draft.externalStorage ?? 'guest'} onChange={event => update('externalStorage', event.target.value)}><option value="guest">Guest default</option><option value="bind">Direct bind (patched vold)</option><option value="fuse">FUSE (patched vold)</option></select></label>
-                                <details className="android-advanced"><summary>Advanced preferences</summary><div className="android-field"><span>Requested frame rate</span><div className="android-segments">{policy.fps.map(value => <button type="button" key={value} aria-pressed={draft.fps === value} onClick={() => update('fps', value)}>{value} fps</button>)}</div><p className="android-hint">Guest boot property, not measured FPS.</p></div></details>
+                                <details className="android-advanced"><summary>Advanced preferences</summary><div className="android-field"><span>Requested frame rate</span><div className="android-segments">{policy.fps.map(value => <button type="button" key={value} aria-pressed={draft.fps === value} onClick={() => update('fps', value)}>{value} fps</button>)}</div><p className="android-hint">Guest boot property, not measured FPS.</p></div><label>Framework timeout multiplier<select value={draft.browserHwTimeoutMultiplier ?? defaultBrowserHwTimeoutMultiplier} onChange={event => update('browserHwTimeoutMultiplier', Number(event.target.value))}>{policy.hwTimeoutMultipliers.map(value => <option key={value} value={value}>{value}×{value === defaultBrowserHwTimeoutMultiplier ? ' (default)' : value === 1 ? ' (unscaled)' : ''}</option>)}</select></label><p className="android-hint">Browser only. Applied on the next Android boot.</p></details>
                             </fieldset>
                             {invalid && <p className="android-warning" role="alert">{invalid}</p>}
                             <button type="button" className="android-save" disabled={busy || Boolean(invalid) || !dirty} onClick={saveDevice}>{selected ? 'Save changes' : 'Save device'}</button>

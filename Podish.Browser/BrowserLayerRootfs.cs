@@ -14,7 +14,7 @@ internal static class BrowserLayerRootfs
 {
     private const int MinimumReadAheadBytes = 128 * 1024;
 
-    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1, bool readOnlyRoot = false, bool androidBootStorage = false)
+    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1, bool readOnlyRoot = false, bool androidBootStorage = false, int? androidHwTimeoutMultiplier = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imageJsonUrl);
 
@@ -39,6 +39,9 @@ internal static class BrowserLayerRootfs
         var mergedIndex = OciLayerIndexMerger.Merge(layerEntries);
         if (androidBootStorage)
             AndroidBootStorage.PrepareIndex(mergedIndex);
+        var contentProvider = new BrowserHttpLayerContentProvider(digestToBlobUrl, timeoutMs);
+        if (androidHwTimeoutMultiplier is int multiplier)
+            AndroidBrowserBootProperties.ApplyTimeoutMultiplier(mergedIndex, contentProvider, multiplier);
         return runtime =>
         {
             var devices = runtime.DeviceNumbers;
@@ -51,7 +54,7 @@ internal static class BrowserLayerRootfs
                 new LayerMountOptions
                 {
                     Index = mergedIndex,
-                    ContentProvider = new BrowserHttpLayerContentProvider(digestToBlobUrl, timeoutMs),
+                    ContentProvider = contentProvider,
                     MinimumReadAheadBytes = MinimumReadAheadBytes
                 });
 

@@ -343,7 +343,8 @@ public static partial class BrowserExports
                 };
             var session = await context.StartWithRootFileSystemAsync(spec,
                 BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl, readOnlyRoot: volumeToken != 0,
-                    androidBootStorage: android && volumeToken != 0),
+                    androidBootStorage: android && volumeToken != 0,
+                    androidHwTimeoutMultiplier: device?.BrowserHwTimeoutMultiplier),
                 "browserwasm",
                 imageJsonUrl);
 

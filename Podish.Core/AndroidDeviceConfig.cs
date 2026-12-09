@@ -15,7 +15,7 @@ public sealed class AndroidDeviceConfig
     private static readonly JsonElement Contract = LoadContract();
     private static JsonElement Policy => Contract.GetProperty("browser");
 
-    private AndroidDeviceConfig(string name, string imagePath, int memoryMiB, string orientation, int fps, string? dataVolumeId, long dataQuotaBytes, string externalStorage)
+    private AndroidDeviceConfig(string name, string imagePath, int memoryMiB, string orientation, int fps, string? dataVolumeId, long dataQuotaBytes, string externalStorage, int browserHwTimeoutMultiplier)
     {
         Name = name;
         ImagePath = imagePath;
@@ -25,6 +25,7 @@ public sealed class AndroidDeviceConfig
         DataVolumeId = dataVolumeId;
         DataQuotaBytes = dataQuotaBytes;
         ExternalStorage = externalStorage;
+        BrowserHwTimeoutMultiplier = browserHwTimeoutMultiplier;
     }
 
     public string Name { get; }
@@ -35,6 +36,7 @@ public sealed class AndroidDeviceConfig
     public string? DataVolumeId { get; }
     public long DataQuotaBytes { get; }
     public string ExternalStorage { get; }
+    public int BrowserHwTimeoutMultiplier { get; }
     public int Width => Policy.GetProperty("orientations").GetProperty(Orientation).GetProperty("width").GetInt32();
     public int Height => Policy.GetProperty("orientations").GetProperty(Orientation).GetProperty("height").GetInt32();
     public int Dpi => Policy.GetProperty("dpi").GetInt32();
@@ -87,7 +89,12 @@ public sealed class AndroidDeviceConfig
             ? externalValue.GetString() : "guest";
         if (external is not ("guest" or "bind" or "fuse"))
             throw new ArgumentException("Unsupported external storage mode.");
-        return new AndroidDeviceConfig(name, path, memory, orientation, fps, id, quota, external);
+        var multiplier = Contract.GetProperty("optional").GetProperty("browserHwTimeoutMultiplier").GetInt32();
+        if (root.TryGetProperty("browserHwTimeoutMultiplier", out var multiplierValue) &&
+            (multiplierValue.ValueKind != JsonValueKind.Number || !multiplierValue.TryGetInt32(out multiplier)
+             || !Policy.GetProperty("hwTimeoutMultipliers").EnumerateArray().Any(x => x.GetInt32() == multiplier)))
+            throw new ArgumentException("Unsupported Browser hardware timeout multiplier (expected integer 1–10).");
+        return new AndroidDeviceConfig(name, path, memory, orientation, fps, id, quota, external, multiplier);
     }
 
     // The browser's trimmed CoreCLR build need not carry the regex engine
