@@ -497,3 +497,79 @@ grep -m 1 'memory.*shared' pthread-implicit.wat
 **建议：固定 stable 1.99.1 + rust-src + 局部 `RUSTC_BOOTSTRAP=1 -Z build-std=std,panic_unwind`，保留 §7.1 的 atomics flags。** 不必额外依赖 nightly，也不必为此改变 panic 策略；但 bootstrap 和 atomics 仍是非稳定功能，应只作用于 Browser Netstack 的交叉构建，固定版本并将共享链接及 Node 自检列为升级验收门。预编译 std 不能用于本次共享链接。本节收敛了 §7.1 的工具链选择，不改变其余未核实项。
 
 本次实验从首次启动至最后共享内存检查耗时 58 秒（两次矩阵脚本执行合计 27 秒）。`/tmp/podish-wasm-netstack-spike/converge.sh`、README、`convergence*.log` 与各分组 build/link/run 日志保留；未运行 Browser 发布或修改 Netstack 源码。
+
+### 7.5 Browser 静态链接与真实浏览器隧道自检（2026-12-10）
+
+**通过。** 在 Native 隧道 ABI 已验收的基线 `f84bfdd2` 上完成 P0 的 Browser 静态链接与托管调用验证。本步未改变 Rust 逻辑、Cargo.toml/Cargo.lock、Native 私网行为或 Browser 网络策略门，未接入 Tailscale、SAB 网络环或 WebSocket。
+
+- [Podish.Browser.csproj](../Podish.Browser/Podish.Browser.csproj) 新增增量 `BuildNetstackWasm` target，输入覆盖 Cargo manifest/lock、Rust 源文件、构建脚本、项目文件及共享工具链输入，输出在 `Podish.Browser/obj/netstack-wasm/<toolchain>/wasm32-unknown-emscripten/release/libfiberish_netstack.a`。使用 `NativeFileReference` 和 `DirectPInvoke Include="fiberish_netstack"`，不改 Fiberish.Core.csproj 的 Native dylib 条件。独立重复执行 target 时 MSBuild 实测 `Skipping target "BuildNetstackWasm" because all output files are up-to-date with respect to the input files.`
+- [build_netstack_wasm.py](../Podish.Browser/scripts/build_netstack_wasm.py) 校验 rustc 1.99.1、rust-src 和 wasm32 target，缺项时给出 rustup 安装命令；在局部 Cargo 子进程中设置 §7.4 的原生工具路径及构建 flag。SDK 的 `callhelpers-pinvoke.cpp` 实测生成 `{"fiberish_netstack", s_fiberish_netstack, 50}` 及三条隧道符号记录，emcc link response file 实际包含 archive。最终 archive 为 2,256,248 B，llvm-nm 查到 50 个 `fiber_*` 导出。Browser 调用沿用 Fiberish.Core 的原有 LibraryImport 声明（添加 friend assembly），以 SDK direct P/Invoke 表完成静态解析；并非额外证明 resolver 的动态 `__Internal` fallback。
+- [BrowserExports.TunnelSelfTest.cs](../Podish.Browser/BrowserExports.TunnelSelfTest.cs) 的 `RunTunnelSelfTest()` 仅在内存内创建 10.64.0.2/24、MTU 1280 隧道，注入来自 10.64.0.1 的合法 ICMPv4 echo request（IPv4/ICMP checksum、identifier、sequence、11 B payload），poll 后取回、校验完整 echo reply、销毁 namespace；P/Invoke 解析异常转换为 `FAIL entrypoint <name>: ...`，不传异常到 JS。它不启动 guest 或外部网络连接。
+- [netstack-tunnel-self-test.py](../tests/browser/netstack-tunnel-self-test.py) 复用 `serve_browserwasm.CoopCoepHandler` 与真实 worker-client，等待 worker ready、调用 JSExport、断言 PASS，保存原文、截图及控制台日志。
+
+**额外必需的异常处理配置：** 第一次完整链接通过，共享内存审计 37/37，但 Chrome 无法实例化模块，实际错误：
+
+```text
+WebAssembly.instantiateStreaming(): Compiling function #266 failed: module uses a mix of legacy and new exception handling instructions @+109411
+```
+
+CoreCLR SDK 的实际 `emcc-link.rsp` 含 `-fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0`。Rust 默认产物使用 legacy `try`；孤立的 C 隧道自检对两种 Rust 归档均能在 Node 运行，并不能暴露生产模块混用异常指令的问题。用 `wasm-dis` 核实添加 `-C llvm-args=-wasm-use-legacy-eh=false` 后 Rust 产物改为新版 `try_table`，Node 隧道自检仍通过；再次完整发布后真实 Chrome 自检通过。故在 §7.4 参数上增加该 flag，对 Rust crate **及重编的 std** 同时生效：
+
+```sh
+RUSTC_BOOTSTRAP=1 \
+RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals -C llvm-args=-wasm-use-legacy-eh=false" \
+CARGO_PROFILE_RELEASE_PANIC=unwind \
+cargo +stable rustc -Z build-std=std,panic_unwind --release --locked \
+  --target wasm32-unknown-emscripten --lib --crate-type staticlib
+```
+
+这次正常路径自检并未触发 Rust panic，不能据此宣称跨语言 unwind 已验收。共享内存审计单独也不能检测新旧异常指令混用，真实浏览器自检应继续保留。
+
+**复现正式发布与浏览器验证：** 使用实际已核验的 17,712 文件 shared toolchain（lock SHA-256 `1fbc2b5adf96f98c35db0b382d8b0b33cf5336f318be097e6b66970d97f9a502`），与基线完全相同的 AArch64-only 1.5m/Wasm JIT、composite R2R/WebCIL 参数。macOS arm64，Rust stable 1.99.1，SDK 12.0.100-alpha.1.26604.107，Emscripten 6.0.3。使用已安装 Chrome 158.0.8127.108：
+
+```sh
+export TOOLCHAIN=/private/tmp/podish-formal-cache.0QIfey
+export OUT=/tmp/podish-browser-netstack-p0
+# 在新输出路径上复现，正式 builder 会验证工具链并拒绝覆盖已有结果。
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" --jobs 4 \
+  publish --out "$OUT/netstack-new-eh"
+python3 tests/browser/netstack-tunnel-self-test.py "$OUT/netstack-new-eh/wwwroot" \
+  --chromium "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --out "$OUT/netstack-new-eh-browser"
+python3 Podish.Browser/scripts/audit_shared_browser.py "$OUT/netstack-new-eh/wwwroot" \
+  --out "$OUT/final-audit.json"
+```
+
+实际 Playwright 输出（退出码 0，控制台无 error/pageerror）：
+
+```text
+PASS tunnel-echo bytes=39 payload=tunnel-echo
+Playwright assertion PASS (worker ready, tunnel echo)
+```
+
+未修改之前基线发布的负对照在相同 worker 入口返回 `Unknown BrowserExports method: RunTunnelSelfTest`，断言失败，说明脚本并非仅检查 worker 成功启动。
+
+**发布体积与耗时（同仓库、同工具链、未压缩，实际完整发布差值）：**
+
+| | 未改动基线 | 最终 Netstack + JSExport | 增量 |
+|---|---:|---:|---:|
+| dotnet.native.*.wasm | 4,663,896 B | 4,830,807 B | **166,911 B** |
+| 全部 framework *.wasm | 29,396,944 B | 29,576,351 B | 179,407 B |
+| 正式 publish 耗时 | 98 s | 48 s | — |
+
+第一次（legacy EH）发布耗时 84 s，链接通过但 Chrome 启动失败。最终发布复用了已构建中间产物，耗时不可与全冷基线直接比较。独立执行审计输出 `PASS: 37/37 shared framework memories`，最终 `dotnet.native` 仍 import `env.memory`，flags=3，shared=true、min=8192、max=65536。共享链接无非 atomics 对象拒绝；未改动审计逻辑或放宽 inventory。
+
+Native 定向回归（使用 `/tmp/podish-native-net-diag.kr9Rmq/dotnet-sdk`）：
+
+```sh
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release \
+  --filter 'FullyQualifiedName~TunnelNetstackTests|FullyQualifiedName~PrivateEgressNatTests'
+```
+
+```text
+Passed!  - Failed:     0, Passed:    24, Skipped:     0, Total:    24, Duration: 477 ms - Fiberish.Tests.dll (net12.0)
+```
+
+原始发布日志、两个成功审计 manifest、Chrome 成功及失败截图、控制台、尺寸与 Native 测试日志均保留于 `/tmp/podish-browser-netstack-p0/`（最终证据在 `netstack-new-eh-browser/`）。已在 Browser CI 的正式发布步骤前增加固定 Rust 版本与组件安装；本地已验收正式发布及 Playwright，未运行远端 CI。
+
+结论：§6.1 中现有 smoltcp/std 的完整 Browser 静态链接、现有隧道 ABI 的 P/Invoke、真实 Chrome 运转与共享 ABI 审计现已核实。后续下一步仍为 P0 的 JS 本地哑管道、SAB/IRQ 调度及背压验证；密码学 crate、COEP 外部响应、真实网络与吞吐未验证。

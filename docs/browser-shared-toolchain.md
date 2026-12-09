@@ -46,6 +46,20 @@ recorded in the generated manifest.
 
 macOS arm64 is currently the only qualified builder platform.
 Prerequisites: Git/curl, Python 3.12+, Node 22.21.1, CMake and Ninja.
+Browser Netstack also requires rustup with the qualified stable Rust 1.99.1,
+`rust-src`, and `wasm32-unknown-emscripten`. Install the pinned version and
+select it for the Browser cross-build (this does not change the Native build):
+
+```sh
+rustup toolchain install 1.99.1 --profile minimal --component rust-src --target wasm32-unknown-emscripten
+export NetstackRustToolchain=1.99.1
+```
+
+The default `stable` alias is accepted when it resolves to Rust 1.99.1 and
+already has the two prerequisites. See [Netstack shared WASM qualification](browser-tailscale-derp-design.md#75-browser-静态链接与真实浏览器隧道自检2026-12-10)
+for the required atomics and non-legacy exception handling flags and the
+Playwright smoke test.
+
 Run from the repository root, using a fresh external toolchain directory:
 
 ```sh
