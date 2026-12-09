@@ -1,4 +1,5 @@
 #if PODISH_NATIVE_VULKAN
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.Memory;
@@ -333,15 +334,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (count > 65536) throw new OutOfMemoryException();
         void Transfer(ulong baseAddress)
         {
+            Span<byte> fields = stackalloc byte[24];
             for (uint i = 0; i < count; i++)
             {
                 ulong p = checked(baseAddress + i * 40ul);
-                var h = c.Pin(Read64(c.Task, p + 16), "VkDeviceMemory", c.Device);
+                Read(c.Task, checked(p + 16), fields);
+                var h = c.Pin(BinaryPrimitives.ReadUInt64LittleEndian(fields), "VkDeviceMemory", c.Device);
                 var allocation = AllocationOf(h);
                 lock (allocation)
                 {
                     if (allocation.Mapping is not { } m) throw new VkFailure(-5);
-                    ulong offset = Read64(c.Task, p + 24), size = Read64(c.Task, p + 32);
+                    ulong offset = BinaryPrimitives.ReadUInt64LittleEndian(fields[8..]);
+                    ulong size = BinaryPrimitives.ReadUInt64LittleEndian(fields[16..]);
                     if (offset > allocation.Size) throw new VkFailure(-5);
                     if (size == ulong.MaxValue) size = allocation.Size - offset;
                     if (!m.Direct) CopyMapping(c.Task, m, offset, size, flush);
