@@ -249,7 +249,7 @@ PASS
 
 ### 7.2 Q2：现有 C ABI 与 P0 最小缺口
 
-源码中有 **47 个** `#[no_mangle] extern "C"` 导出；对 atomics-std 静态库使用 SDK `llvm-nm --defined-only --extern-only` 实测同样有 47 个 `T fiber_*` 符号。下表为源代码签名与语义，而非每个 API 均已动态执行。
+此前 §7.1 atomics-std 静态库实验中有 **47 个** `T fiber_*` 符号（SDK `llvm-nm --defined-only --extern-only`）。P0 的 Native 隧道设备新增 3 个导出，当前源码共 50 个；下表仍列原有 47 个签名与语义，而非每个 API 均已动态执行。新增 3 个见下方。
 
 记号：`n: u64` 为 namespace handle，`s: u64` 为 socket handle；`ip: u32` 为 IPv4 大端数值（如 127.0.0.1 = 0x7f000001）；`port: u16`；`len/capacity: usize`（wasm32 为 32 位）；`T*` 表示指向 T 的指针，`const u8*` 为输入。除注明返回 u64 的创建函数外，返回值均为 i32：成功通常为 0，负数为错误（-1 参数、-2 对象不存在、-3 状态、-4 WouldBlock、-5 协议、-6 地址占用、-7 消息大小）；状态/容量查询有非负返回值。
 
@@ -303,21 +303,26 @@ PASS
 | `fiber_udp_socket_can_write` | n, s | UDP 当前可写 0/1 |
 | `fiber_udp_socket_get_local_endpoint` | n, s, u32* ip, u16* port | 读取 UDP 本地端点 |
 
-**可复用性（源码核对）：** 所有 socket API 都在传输层及其上，send/recv/send_to/recv_from 处理应用 payload，不能代替完整 IP 包注入/取出。当前 `NamespaceState.device` 的类型固定为 `Loopback`，构造时仅设置 127.0.0.1/8 与私网 CIDR，无 TunnelDevice、默认路由或 raw IP queue 导出。已有 `fiber_netns_poll`、通知回调和 clear_notify 可以继续作为驱动与调度契约；无需重复新增 poll。回调由持有 namespace mutex 的路径触发，应仅用于通知而非重入 Netstack。现有 TCP connect 在没有本地监听端口时直接返回 ERR_PROTOCOL，这一环回限定也需要在未来 tunnel 模式内部区分。仅增加 raw queue API 而不处理 device、路由及该限定，不能实现 P0 隧道。
+**可复用性（源码核对）：** 所有原有 socket API 都在传输层及其上，send/recv/send_to/recv_from 处理应用 payload，不能代替完整 IP 包注入/取出。原有 `Loopback` 模式（127.0.0.1/8 与私网 CIDR）保持不变，namespace 现在也可选择独立的 `TunnelDevice`（`Medium::Ip`）。已有 `fiber_netns_poll`、通知回调和 clear_notify 继续作为驱动与调度契约；回调在持有 namespace mutex 时触发，应仅用于通知而非重入 Netstack。本步只验证原始 IP 包边界，尚未配置隧道路由或解除 TCP connect 的本地 listener 限定，不等于完整 P0 外网隧道。
 
-**最小新增面（设计建议，尚未实现/测试）：** 保留上述 ABI 及原生 Loopback 模式，P0 固定 IPv4 配置、默认路由和 MTU 时，新增三个函数即可表达 namespace 模式选择及原始包边界；配置动态路由等不在此最小接口内：
+**P0 Native 第一步（已实现的 C ABI）：**
 
 ```rust
 extern "C" fn fiber_netns_create_tunnel(ipv4_be: u32, prefix_len: u8, mtu: u16) -> u64;
-extern "C" fn fiber_netns_tunnel_rx(n: u64, packet: *const u8, len: usize) -> i32;
-extern "C" fn fiber_netns_tunnel_tx(n: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32;
-// 直接复用已有接口：
+unsafe extern "C" fn fiber_netns_tunnel_rx(n: u64, packet: *const u8, len: usize) -> i32;
+unsafe extern "C" fn fiber_netns_tunnel_tx(n: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32;
+// 复用已有接口：
 extern "C" fn fiber_netns_poll(n: u64, now_ms: i64, next_poll_ms: *mut i64) -> i32;
 ```
 
-建议 rx/tx 每次处理一个完整 IP 包，成功 0，空/满队列返回 -4，非法长度或容量不足返回 -7，不截断包；调用时复制，不保留跨 ABI 的指针。SAB ring 与 IRQ 属于宿主侧桥接，现有 poll/notify 契约可以继续使用。上述返回值是拟议契约而非现有实现。
+- `create_tunnel`：IPv4 大端数值必须为单播地址，prefix 为 0–32，MTU 为 576–65535 字节；成功返回非零 namespace handle，失败返回 0。复用现有 `destroy` / `get_ipv4` / `poll`。
+- RX/TX 各有 **64 包** FIFO，MTU 不包含以太网帧头；软件计算并校验 checksum，无硬件 offload。TX 满时 device 不再提供 RX/TX token，已入队 RX 保留，待宿主 drain 后继续 poll。
+- `tunnel_rx`：每次复制一个完整 IPv4 包，成功返回 0；RX 满返回 `-4`（WouldBlock），非法大小（小于 IPv4 头、超 MTU、长度字段不符）返回 `-7`，不合法的 IP 版本/头返回 `-5`。校验和由 smoltcp 在 poll 时校验。成功入队触发现有合并通知。
+- `tunnel_tx`：返回 1 时复制并移除一包，`out_len` 为实际字节数；返回 0 表示空队列且 `out_len=0`（与原建议的空队列 -4 不同，成功也以 1 区分）。容量不足返回 `-7`，`out_len` 为所需容量，包仍在队首、不会截断。解除 TX 满队列背压时触发合并通知。
+- 两者返回 `-1` 表示无效指针参数（空指针、`out_len` 未对齐，或 `cap > isize::MAX`），`-2` 为未知 handle，`-3` 为非隧道 namespace / 内部状态错误（包括捕获的 Rust unwind）。对通过指针参数检查的 TX 调用，除成功取包或容量不足外 `out_len=0`。非空指针仍须由调用方保证指向合法、可访问且长度足够的缓冲区，TX 两个输出区不得重叠；不会保留跨 ABI 的指针。
+- Native `NetstackNative.cs` 新增对应 `LibraryImport`，类型为 ulong/uint/byte/ushort、byte*、nuint、out nuint；Rust 与 C# 均以 ICMPv4 echo request → poll → echo reply 自测。SAB ring、IRQ、动态路由以及 Browser 静态链接/托管符号解析留待后续，不改 Native Loopback 私有网络。
 
-**.NET 静态导入路径（源码核对，尚未实测托管调用）：** `Fiberish.Core/Native/NetstackNative.cs` 当前使用 `[LibraryImport("fiberish_netstack", EntryPoint = "fiber_...")]`，由 ModuleInitializer 注册库名。 `NativeLibraryResolver.Resolve` 在 Browser 或禁止动态代码环境中先尝试 `NativeLibrary.TryLoad("__Internal", assembly, searchPath, ...)`；若失败再尝试原库名。P0 可沿用 LibraryImport + resolver，也可在 Browser 专用路径通过 `[DllImport("__Internal", EntryPoint = "fiber_netns_tunnel_rx", CallingConvention = CallingConvention.Cdecl)]` 对应 `static extern unsafe int TunnelRx(ulong n, byte* packet, nuint len)`，其他签名按 u64/usize/i64 对应 ulong/nuint/long。链接仍需按 §4.2 将静态库接入 `NativeFileReference`、按实际 P/Invoke 名称配置 `DirectPInvoke`（已有 SQLite 范式）、解除 Browser 条件限制并运行共享内存审计。本次 C 自检并未验证这些 MSBuild 或 CoreCLR 符号解析步骤。
+**.NET Browser 静态导入路径（源码核对，尚未实测 Browser 托管调用）：** `Fiberish.Core/Native/NetstackNative.cs` 当前使用 `[LibraryImport("fiberish_netstack", EntryPoint = "fiber_...")]`，由 ModuleInitializer 注册库名。 `NativeLibraryResolver.Resolve` 在 Browser 或禁止动态代码环境中先尝试 `NativeLibrary.TryLoad("__Internal", assembly, searchPath, ...)`；若失败再尝试原库名。P0 可沿用 LibraryImport + resolver，也可在 Browser 专用路径通过 `[DllImport("__Internal", EntryPoint = "fiber_netns_tunnel_rx", CallingConvention = CallingConvention.Cdecl)]` 对应 `static extern unsafe int TunnelRx(ulong n, byte* packet, nuint len)`，其他签名按 u64/usize/i64 对应 ulong/nuint/long。链接仍需按 §4.2 将静态库接入 `NativeFileReference`、按实际 P/Invoke 名称配置 `DirectPInvoke`（已有 SQLite 范式）、解除 Browser 条件限制并运行共享内存审计。本次 C 自检并未验证这些 MSBuild 或 CoreCLR 符号解析步骤。
 
 ### 7.3 第 6 节复核状态及后续
 

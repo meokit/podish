@@ -24,6 +24,15 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_netns_create_loopback")]
     internal static partial ulong CreateLoopback(uint ipv4Be, byte prefixLen);
 
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_create_tunnel")]
+    internal static partial ulong CreateTunnel(uint ipv4Be, byte prefixLen, ushort mtu);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_tunnel_rx")]
+    internal static unsafe partial int TunnelRx(ulong netnsHandle, byte* packet, nuint len);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_tunnel_tx")]
+    internal static unsafe partial int TunnelTx(ulong netnsHandle, byte* buffer, nuint capacity, out nuint length);
+
     [LibraryImport(LibName, EntryPoint = "fiber_netns_destroy")]
     internal static partial int Destroy(ulong handle);
 
