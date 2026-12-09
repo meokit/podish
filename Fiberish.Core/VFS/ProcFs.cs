@@ -1179,21 +1179,27 @@ file enum ProcSysKind
     Net,
     NetIpv4,
     NetIpv4Conf,
-    NetIpv4ConfLo,
-    NetIpv4ConfDefault,
-    NetIpv4ConfAll,
-    NetIpv4ConfEth0
+    NetIpv4ConfIface,
+    NetIpv4Neigh,
+    NetIpv4NeighIface,
+    NetIpv6,
+    NetIpv6Conf,
+    NetIpv6ConfIface,
+    NetIpv6Neigh,
+    NetIpv6NeighIface
 }
 
 file sealed class ProcSysRootInode : Inode
 {
     private readonly ProcSysKind _kind;
     private readonly ProcSuperBlock _sb;
+    private readonly string? _ifaceName;
 
-    public ProcSysRootInode(ProcSuperBlock sb, ProcSysKind kind = ProcSysKind.Root)
+    public ProcSysRootInode(ProcSuperBlock sb, ProcSysKind kind = ProcSysKind.Root, string? ifaceName = null)
     {
         _sb = sb;
         _kind = kind;
+        _ifaceName = ifaceName;
         SuperBlock = sb;
         Ino = sb.AllocateIno();
         Type = InodeType.Directory;
@@ -1257,25 +1263,32 @@ file sealed class ProcSysRootInode : Inode
             created = CreateDir(dir, childName, ProcSysKind.Net);
         else if (_kind == ProcSysKind.Net && name.SequenceEqual("ipv4"u8))
             created = CreateDir(dir, childName, ProcSysKind.NetIpv4);
+        else if (_kind == ProcSysKind.Net && name.SequenceEqual("ipv6"u8))
+            created = CreateDir(dir, childName, ProcSysKind.NetIpv6);
         else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("conf"u8))
             created = CreateDir(dir, childName, ProcSysKind.NetIpv4Conf);
-        else if (_kind == ProcSysKind.NetIpv4Conf && name.SequenceEqual("lo"u8))
-            created = CreateDir(dir, childName, ProcSysKind.NetIpv4ConfLo);
-        else if (_kind == ProcSysKind.NetIpv4Conf && name.SequenceEqual("default"u8))
-            created = CreateDir(dir, childName, ProcSysKind.NetIpv4ConfDefault);
-        else if (_kind == ProcSysKind.NetIpv4Conf && name.SequenceEqual("all"u8))
-            created = CreateDir(dir, childName, ProcSysKind.NetIpv4ConfAll);
-        else if (_kind == ProcSysKind.NetIpv4Conf && name.SequenceEqual("eth0"u8))
-            created = CreateDir(dir, childName, ProcSysKind.NetIpv4ConfEth0);
-        else if (TryGetConfInterface(_kind, out var confIface) &&
-                 NetworkSysctlState.ConfKnobs.Contains(Encoding.ASCII.GetString(name), StringComparer.Ordinal))
+        else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("neigh"u8))
+            created = CreateDir(dir, childName, ProcSysKind.NetIpv4Neigh);
+        else if (_kind == ProcSysKind.NetIpv6 && name.SequenceEqual("conf"u8))
+            created = CreateDir(dir, childName, ProcSysKind.NetIpv6Conf);
+        else if (_kind == ProcSysKind.NetIpv6 && name.SequenceEqual("neigh"u8))
+            created = CreateDir(dir, childName, ProcSysKind.NetIpv6Neigh);
+        else if (TryGetChildInterfaceKind(_kind, out var childIfaceKind) &&
+                 NetworkSysctlState.ConfInterfaces.Contains(Encoding.ASCII.GetString(name), StringComparer.Ordinal))
+        {
+            created = CreateDir(dir, childName, childIfaceKind, Encoding.ASCII.GetString(name));
+        }
+        else if (TryGetScopedKnobs(_kind, out var scope, out var validKnobs) &&
+                 _ifaceName != null &&
+                 validKnobs.Contains(Encoding.ASCII.GetString(name), StringComparer.Ordinal))
         {
             var knob = Encoding.ASCII.GetString(name);
             var confSysctls = _sb.MemoryContext.NetworkSysctls;
-            var ifaceName = confIface;
-            created = CreateFile(dir, childName, _ => $"{confSysctls.GetConfValue(ifaceName, knob)}\n", 0x1A4,
-                (ctx, data, _) => HandleNetworkSysctlWrite(ctx, data, 0, int.MaxValue,
-                    value => confSysctls.SetConfValue(ifaceName, knob, value)));
+            var ifaceName = _ifaceName;
+            var (minVal, maxVal) = GetNetworkKnobRange(knob);
+            created = CreateFile(dir, childName, _ => $"{confSysctls.GetScopedValue(scope, ifaceName, knob)}\n",
+                0x1A4, (ctx, data, _) => HandleNetworkSysctlWrite(ctx, data, minVal, maxVal,
+                    value => confSysctls.SetScopedValue(scope, ifaceName, knob, value)));
         }
         else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("fwmark_reflect"u8))
         {
@@ -1289,6 +1302,19 @@ file sealed class ProcSysRootInode : Inode
             created = CreateFile(dir, childName, _ => $"{sysctls.TcpFwmarkAccept}\n", 0x1A4,
                 (ctx, data, _) =>
                     HandleNetworkSysctlWrite(ctx, data, 0, 1, value => sysctls.TcpFwmarkAccept = value));
+        }
+        else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("ip_forward"u8))
+        {
+            var sysctls = _sb.MemoryContext.NetworkSysctls;
+            created = CreateFile(dir, childName, _ => $"{sysctls.IpForward}\n", 0x1A4,
+                (ctx, data, _) => HandleNetworkSysctlWrite(ctx, data, 0, 1, value => sysctls.IpForward = value));
+        }
+        else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("tcp_default_init_rwnd"u8))
+        {
+            var sysctls = _sb.MemoryContext.NetworkSysctls;
+            created = CreateFile(dir, childName, _ => $"{sysctls.TcpDefaultInitRwnd}\n", 0x1A4,
+                (ctx, data, _) =>
+                    HandleNetworkSysctlWrite(ctx, data, 1, 65535, value => sysctls.TcpDefaultInitRwnd = value));
         }
         else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("ping_group_range"u8))
         {
@@ -1424,25 +1450,35 @@ file sealed class ProcSysRootInode : Inode
                 break;
             case ProcSysKind.Net:
                 entries.Add(new DirectoryEntry { Name = "ipv4", Ino = 0, Type = InodeType.Directory });
+                entries.Add(new DirectoryEntry { Name = "ipv6", Ino = 0, Type = InodeType.Directory });
                 break;
             case ProcSysKind.NetIpv4:
                 entries.Add(new DirectoryEntry { Name = "conf", Ino = 0, Type = InodeType.Directory });
+                entries.Add(new DirectoryEntry { Name = "neigh", Ino = 0, Type = InodeType.Directory });
                 entries.Add(new DirectoryEntry { Name = "fwmark_reflect", Ino = 0, Type = InodeType.File });
                 entries.Add(new DirectoryEntry { Name = "tcp_fwmark_accept", Ino = 0, Type = InodeType.File });
+                entries.Add(new DirectoryEntry { Name = "ip_forward", Ino = 0, Type = InodeType.File });
+                entries.Add(new DirectoryEntry { Name = "tcp_default_init_rwnd", Ino = 0, Type = InodeType.File });
                 entries.Add(new DirectoryEntry { Name = "ping_group_range", Ino = 0, Type = InodeType.File });
                 break;
-            case ProcSysKind.NetIpv4Conf:
-                entries.Add(new DirectoryEntry { Name = "lo", Ino = 0, Type = InodeType.Directory });
-                entries.Add(new DirectoryEntry { Name = "default", Ino = 0, Type = InodeType.Directory });
-                entries.Add(new DirectoryEntry { Name = "all", Ino = 0, Type = InodeType.Directory });
-                entries.Add(new DirectoryEntry { Name = "eth0", Ino = 0, Type = InodeType.Directory });
+            case ProcSysKind.NetIpv6:
+                entries.Add(new DirectoryEntry { Name = "conf", Ino = 0, Type = InodeType.Directory });
+                entries.Add(new DirectoryEntry { Name = "neigh", Ino = 0, Type = InodeType.Directory });
                 break;
-            case ProcSysKind.NetIpv4ConfLo:
-            case ProcSysKind.NetIpv4ConfDefault:
-            case ProcSysKind.NetIpv4ConfAll:
-            case ProcSysKind.NetIpv4ConfEth0:
-                foreach (var knob in NetworkSysctlState.ConfKnobs)
-                    entries.Add(new DirectoryEntry { Name = knob, Ino = 0, Type = InodeType.File });
+            case ProcSysKind.NetIpv4Conf:
+            case ProcSysKind.NetIpv4Neigh:
+            case ProcSysKind.NetIpv6Conf:
+            case ProcSysKind.NetIpv6Neigh:
+                foreach (var iface in NetworkSysctlState.ConfInterfaces)
+                    entries.Add(new DirectoryEntry { Name = iface, Ino = 0, Type = InodeType.Directory });
+                break;
+            case ProcSysKind.NetIpv4ConfIface:
+            case ProcSysKind.NetIpv4NeighIface:
+            case ProcSysKind.NetIpv6ConfIface:
+            case ProcSysKind.NetIpv6NeighIface:
+                if (TryGetScopedKnobs(_kind, out _, out var ifaceKnobs))
+                    foreach (var knob in ifaceKnobs)
+                        entries.Add(new DirectoryEntry { Name = knob, Ino = 0, Type = InodeType.File });
                 break;
             case ProcSysKind.Kernel:
                 entries.Add(new DirectoryEntry { Name = "core_pattern", Ino = 0, Type = InodeType.File });
@@ -1466,9 +1502,9 @@ file sealed class ProcSysRootInode : Inode
         return entries;
     }
 
-    private Dentry CreateDir(Dentry parent, FsName name, ProcSysKind kind)
+    private Dentry CreateDir(Dentry parent, FsName name, ProcSysKind kind, string? ifaceName = null)
     {
-        var inode = new ProcSysRootInode(_sb, kind);
+        var inode = new ProcSysRootInode(_sb, kind, ifaceName);
         return new Dentry(name, inode, parent, _sb);
     }
 
@@ -1492,26 +1528,62 @@ file sealed class ProcSysRootInode : Inode
         return buffer.Length;
     }
 
-    private static bool TryGetConfInterface(ProcSysKind kind, out string iface)
+    private static bool TryGetChildInterfaceKind(ProcSysKind kind, out ProcSysKind childKind)
     {
         switch (kind)
         {
-            case ProcSysKind.NetIpv4ConfLo:
-                iface = "lo";
+            case ProcSysKind.NetIpv4Conf:
+                childKind = ProcSysKind.NetIpv4ConfIface;
                 return true;
-            case ProcSysKind.NetIpv4ConfDefault:
-                iface = "default";
+            case ProcSysKind.NetIpv4Neigh:
+                childKind = ProcSysKind.NetIpv4NeighIface;
                 return true;
-            case ProcSysKind.NetIpv4ConfAll:
-                iface = "all";
+            case ProcSysKind.NetIpv6Conf:
+                childKind = ProcSysKind.NetIpv6ConfIface;
                 return true;
-            case ProcSysKind.NetIpv4ConfEth0:
-                iface = "eth0";
+            case ProcSysKind.NetIpv6Neigh:
+                childKind = ProcSysKind.NetIpv6NeighIface;
                 return true;
             default:
-                iface = string.Empty;
+                childKind = default;
                 return false;
         }
+    }
+
+    private static bool TryGetScopedKnobs(ProcSysKind kind, out string scope, out IReadOnlyList<string> knobs)
+    {
+        switch (kind)
+        {
+            case ProcSysKind.NetIpv4ConfIface:
+                scope = NetworkSysctlState.ScopeIpv4Conf;
+                knobs = NetworkSysctlState.ConfKnobs;
+                return true;
+            case ProcSysKind.NetIpv4NeighIface:
+                scope = NetworkSysctlState.ScopeIpv4Neigh;
+                knobs = NetworkSysctlState.NeighKnobs;
+                return true;
+            case ProcSysKind.NetIpv6ConfIface:
+                scope = NetworkSysctlState.ScopeIpv6Conf;
+                knobs = NetworkSysctlState.Ipv6ConfKnobs;
+                return true;
+            case ProcSysKind.NetIpv6NeighIface:
+                scope = NetworkSysctlState.ScopeIpv6Neigh;
+                knobs = NetworkSysctlState.NeighKnobs;
+                return true;
+            default:
+                scope = string.Empty;
+                knobs = [];
+                return false;
+        }
+    }
+
+    private static (int Min, int Max) GetNetworkKnobRange(string knob)
+    {
+        return knob switch
+        {
+            "accept_ra_rt_table" => (int.MinValue, int.MaxValue),
+            _ => (0, int.MaxValue)
+        };
     }
 
     /// <summary>
@@ -1631,6 +1703,11 @@ file static class ProcNetContent
         return sb.ToString();
     }
 
+    public static string GenerateIfInet6()
+    {
+        return string.Empty;
+    }
+
     /// <summary>/proc/net/route prints addresses as host-order hex of the little-endian word.</summary>
     private static string ToProcHex(IPAddress address)
     {
@@ -1669,6 +1746,9 @@ file sealed class ProcNetDirectoryInode : Inode, IContextualDirectoryInode
         else if (name.SequenceEqual("route"u8))
             created = CreateFile(dir, childName, 0x124,
                 ctx => ProcNetContent.GenerateRoute(ResolveState(ctx)));
+        else if (name.SequenceEqual("if_inet6"u8))
+            created = CreateFile(dir, childName, 0x124,
+                _ => ProcNetContent.GenerateIfInet6());
 
         if (created == null) return null;
 
@@ -1683,13 +1763,7 @@ file sealed class ProcNetDirectoryInode : Inode, IContextualDirectoryInode
 
     public List<DirectoryEntry> GetEntries(FiberTask task)
     {
-        return
-        [
-            new DirectoryEntry { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory },
-            new DirectoryEntry { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory },
-            new DirectoryEntry { Name = FsName.FromString("dev"), Ino = 0, Type = InodeType.File },
-            new DirectoryEntry { Name = FsName.FromString("route"), Ino = 0, Type = InodeType.File }
-        ];
+        return BuildStaticEntries();
     }
 
     public override Dentry? Lookup(string name)
@@ -1704,12 +1778,18 @@ file sealed class ProcNetDirectoryInode : Inode, IContextualDirectoryInode
 
     public override List<DirectoryEntry> GetEntries()
     {
+        return BuildStaticEntries();
+    }
+
+    private List<DirectoryEntry> BuildStaticEntries()
+    {
         return
         [
             new DirectoryEntry { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory },
             new DirectoryEntry { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory },
             new DirectoryEntry { Name = FsName.FromString("dev"), Ino = 0, Type = InodeType.File },
-            new DirectoryEntry { Name = FsName.FromString("route"), Ino = 0, Type = InodeType.File }
+            new DirectoryEntry { Name = FsName.FromString("route"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("if_inet6"), Ino = 0, Type = InodeType.File }
         ];
     }
 

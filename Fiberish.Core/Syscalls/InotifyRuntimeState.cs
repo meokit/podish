@@ -316,15 +316,29 @@ public sealed class InotifyRuntimeState
 public sealed class NetworkSysctlState
 {
     public const string TagKnob = "tag";
+    public const string ScopeIpv4Conf = "ipv4/conf";
+    public const string ScopeIpv4Neigh = "ipv4/neigh";
+    public const string ScopeIpv6Conf = "ipv6/conf";
+    public const string ScopeIpv6Neigh = "ipv6/neigh";
 
     public static readonly IReadOnlyList<string> ConfInterfaces = ["all", "default", "lo", "eth0"];
     public static readonly IReadOnlyList<string> ConfKnobs =
         ["accept_redirects", "send_redirects", "rp_filter", "forwarding", TagKnob];
+    public static readonly IReadOnlyList<string> Ipv6ConfKnobs =
+    [
+        "accept_ra", "accept_ra_rt_info_min_plen", "accept_ra_rt_info_max_plen", "accept_ra_rt_table",
+        "accept_redirects", "addr_gen_mode", "accept_dad", "dad_transmits", "disable_ipv6",
+        "forwarding", "optimistic_dad", "use_optimistic", "use_oif_addrs_only", "use_tempaddr"
+    ];
+    public static readonly IReadOnlyList<string> NeighKnobs =
+        ["base_reachable_time_ms", "retrans_time_ms", "ucast_solicit", "mcast_resolicit"];
 
     private readonly Lock _gate = new();
-    private readonly Dictionary<string, Dictionary<string, int>> _conf = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Scope, string Iface, string Knob), int> _scoped = new();
     private int _fwmarkReflect;
     private int _tcpFwmarkAccept;
+    private int _ipForward;
+    private int _tcpDefaultInitRwnd = 60;
     private int _pingGroupMin;
     private int _pingGroupMax = 2147483647;
 
@@ -340,22 +354,30 @@ public sealed class NetworkSysctlState
 
     public int GetConfValue(string iface, string knob)
     {
-        lock (_gate)
-        {
-            if (_conf.TryGetValue(iface, out var knobs) && knobs.TryGetValue(knob, out var value))
-                return value;
-        }
-
-        return DefaultFor(knob);
+        return GetScopedValue(ScopeIpv4Conf, iface, knob);
     }
 
     public void SetConfValue(string iface, string knob, int value)
     {
+        SetScopedValue(ScopeIpv4Conf, iface, knob, value);
+    }
+
+    public int GetScopedValue(string scope, string iface, string knob)
+    {
         lock (_gate)
         {
-            if (!_conf.TryGetValue(iface, out var knobs))
-                _conf[iface] = knobs = new Dictionary<string, int>(StringComparer.Ordinal);
-            knobs[knob] = value;
+            if (_scoped.TryGetValue((scope, iface, knob), out var value))
+                return value;
+        }
+
+        return DefaultFor(scope, knob);
+    }
+
+    public void SetScopedValue(string scope, string iface, string knob, int value)
+    {
+        lock (_gate)
+        {
+            _scoped[(scope, iface, knob)] = value;
         }
     }
 
@@ -371,6 +393,18 @@ public sealed class NetworkSysctlState
         set => Volatile.Write(ref _tcpFwmarkAccept, value);
     }
 
+    public int IpForward
+    {
+        get => Volatile.Read(ref _ipForward);
+        set => Volatile.Write(ref _ipForward, value);
+    }
+
+    public int TcpDefaultInitRwnd
+    {
+        get => Volatile.Read(ref _tcpDefaultInitRwnd);
+        set => Volatile.Write(ref _tcpDefaultInitRwnd, value);
+    }
+
     public (int Min, int Max) PingGroupRange
     {
         get => (Volatile.Read(ref _pingGroupMin), Volatile.Read(ref _pingGroupMax));
@@ -381,13 +415,25 @@ public sealed class NetworkSysctlState
         }
     }
 
-    private static int DefaultFor(string knob)
+    private static int DefaultFor(string scope, string knob)
     {
+        if (scope == ScopeIpv4Neigh || scope == ScopeIpv6Neigh)
+            return knob switch
+            {
+                "base_reachable_time_ms" => 30000,
+                "retrans_time_ms" => 1000,
+                "ucast_solicit" => 3,
+                _ => 0
+            };
+
         return knob switch
         {
             "accept_redirects" => 1,
             "send_redirects" => 1,
             "rp_filter" => 1,
+            "accept_ra" => 1,
+            "accept_dad" => 1,
+            "dad_transmits" => 1,
             _ => 0
         };
     }

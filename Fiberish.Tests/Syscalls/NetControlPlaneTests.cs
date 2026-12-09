@@ -626,6 +626,43 @@ public class NetControlPlaneTests
     }
 
     [Fact]
+    public async Task ProcNet_IfInet6_IsEmptyReadableFile()
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        var fd = await OpenPath(env, "/proc/net/if_inet6", FileFlags.O_RDONLY);
+        Assert.True(fd >= 0);
+        Assert.Equal(0, await CallSysRead(env, (uint)fd, Scratch, 128));
+        await CallSysClose(env, (uint)fd);
+    }
+
+    [Fact]
+    public async Task ProcSys_NetIpv6AndNeigh_AreReadableAndWritableByRoot_AndStableSecretStaysAbsent()
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        env.MakePrivileged();
+
+        Assert.Equal(1, await WriteProcFile(env, "/proc/sys/net/ipv6/conf/eth0/accept_ra", "2"));
+        Assert.Equal("2", (await ReadProcFile(env, "/proc/sys/net/ipv6/conf/eth0/accept_ra")).Trim());
+        Assert.Equal(5, await WriteProcFile(env, "/proc/sys/net/ipv6/conf/eth0/accept_ra_rt_table", "-1000"));
+        Assert.Equal("-1000", (await ReadProcFile(env, "/proc/sys/net/ipv6/conf/eth0/accept_ra_rt_table")).Trim());
+        Assert.Equal(1, await WriteProcFile(env, "/proc/sys/net/ipv6/conf/eth0/disable_ipv6", "1"));
+        Assert.Equal("1", (await ReadProcFile(env, "/proc/sys/net/ipv6/conf/eth0/disable_ipv6")).Trim());
+        Assert.Equal(2, await WriteProcFile(env, "/proc/sys/net/ipv4/neigh/eth0/ucast_solicit", "10"));
+        Assert.Equal("10", (await ReadProcFile(env, "/proc/sys/net/ipv4/neigh/eth0/ucast_solicit")).Trim());
+        Assert.Equal(4, await WriteProcFile(env, "/proc/sys/net/ipv6/neigh/eth0/retrans_time_ms", "1500"));
+        Assert.Equal("1500", (await ReadProcFile(env, "/proc/sys/net/ipv6/neigh/eth0/retrans_time_ms")).Trim());
+        Assert.Equal(1, await WriteProcFile(env, "/proc/sys/net/ipv4/ip_forward", "1"));
+        Assert.Equal("1", (await ReadProcFile(env, "/proc/sys/net/ipv4/ip_forward")).Trim());
+        Assert.Equal("60", (await ReadProcFile(env, "/proc/sys/net/ipv4/tcp_default_init_rwnd")).Trim());
+
+        Assert.Equal(-(int)Errno.ENOENT, await OpenPath(env, "/proc/sys/net/ipv6/conf/eth0/stable_secret",
+            FileFlags.O_WRONLY));
+
+        env.MakeUnprivileged();
+        Assert.Equal(-(int)Errno.EACCES, await WriteProcFile(env, "/proc/sys/net/ipv6/conf/eth0/accept_ra", "0"));
+    }
+
+    [Fact]
     public async Task Ioctl_SetIfAddr_ZeroAddress_ClearsIpv4Address_AndRtmNewAddrRestoresIt()
     {
         using var env = new TestEnv(NetworkMode.Private);
