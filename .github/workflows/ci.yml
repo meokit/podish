@@ -251,7 +251,11 @@ jobs:
             ${{ runner.temp }}/podish-shared/em-cache
             ${{ runner.temp }}/podish-shared/toolchain-manifest.json
           key: ${{ steps.shared-cache.outputs.cache-primary-key }}
+      - name: Install the pinned Browser Netstack Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --component rust-src --target wasm32-unknown-emscripten
       - name: Publish and audit shared Browser
+        env:
+          NetstackRustToolchain: '1.99.1'
         run: python3 Podish.Browser/scripts/shared_toolchain.py --root "$RUNNER_TEMP/podish-shared" --jobs 2 publish --out "$RUNNER_TEMP/podish-browser"
       - uses: actions/download-artifact@v4
         with:

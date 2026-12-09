@@ -70,6 +70,24 @@
         <Exec Command="cmake --build &quot;$(SqliteNativeDir)&quot; --config Release" EnvironmentVariables="@(SqliteEmscriptenEnv)"/>
     </Target>
 
+    <!-- Rust std must be rebuilt with atomics for the shared CoreCLR ABI. -->
+    <PropertyGroup>
+        <NetstackRustToolchain Condition="'$(NetstackRustToolchain)' == ''">stable</NetstackRustToolchain>
+        <NetstackWasmManifest>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '../Fiberish.Netstack/Cargo.toml'))</NetstackWasmManifest>
+        <NetstackWasmNativeDir>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', 'obj', 'netstack-wasm', '$(NetstackRustToolchain)'))</NetstackWasmNativeDir>
+        <NetstackWasmArchive>$(NetstackWasmNativeDir)/wasm32-unknown-emscripten/release/libfiberish_netstack.a</NetstackWasmArchive>
+    </PropertyGroup>
+    <ItemGroup>
+        <NetstackWasmSource Include="../Fiberish.Netstack/Cargo.toml;../Fiberish.Netstack/Cargo.lock;../Fiberish.Netstack/src/**/*.rs"/>
+        <NativeFileReference Include="$(NetstackWasmArchive)"/>
+        <DirectPInvoke Include="fiberish_netstack"/>
+    </ItemGroup>
+    <Target Name="BuildNetstackWasm" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'"
+            Inputs="@(NetstackWasmSource);scripts/build_netstack_wasm.py;$(MSBuildProjectFullPath);$(EmscriptenSdkToolsPath)/emscripten/emcc;$(PodishSharedToolchainRoot)/toolchain-manifest.json"
+            Outputs="$(NetstackWasmArchive)">
+        <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/scripts/build_netstack_wasm.py&quot; --manifest &quot;$(NetstackWasmManifest)&quot; --target-dir &quot;$(NetstackWasmNativeDir)&quot; --toolchain &quot;$(NetstackRustToolchain)&quot; --emscripten-sdk &quot;$(EmscriptenSdkToolsPath)&quot; --node &quot;$(EmscriptenNodeToolsPath)/bin/node&quot; --cache &quot;$(WasmCachePath)&quot;"/>
+    </Target>
+
     <ItemGroup>
         <TrimmerRootAssembly Include="Podish.Core" RootMode="all"/>
         <TrimmerRootAssembly Include="Fiberish.Core" RootMode="all"/>
