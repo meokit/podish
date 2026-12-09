@@ -1494,3 +1494,95 @@ sh "$D/run-native-repeat.sh"
 ```
 
 证据：`/tmp/podish-derp-transport/` 内的 Rust/.NET/SAB unit 日志、publish/audit、`chrome/` 首次失败样本、`chrome-final/` 完整 console/result JSON/screenshot、`tunnel/`、两轮 Native e2e summary/console/screenshots。真实服务器 Ping/Pong 与 ServerInfo 解密留作后续有认证的 session 验收，不把公网 ServerKey 或本地模拟等同于完成该项。
+
+### 8.5 真实 DERP session：NaCl box、ServerInfo 与 KeepAlive（2026-12-10）
+
+**已完成公网 session，不再是 §8.3 的 ServerKey-only / mock 成功。** 本步只握手、认证 ServerInfo、Ping/Pong，不做 Tailscale 控制面注册/登录，不发送 relay packet，不改变 guest/Tunnel 路径。探针仍是显式 API。
+
+**官方源码依据**（固定 upstream revision `fbe5a0312bceb87930aea69953fd1ba3982b3890`；源码副本与 revision 在证据目录 `upstream/`，行号按该版本）：
+
+| 文件 / 函数 / 行 | 关键片段或行为 |
+|---|---|
+| [derp/derp_client.go](https://github.com/tailscale/tailscale/blob/fbe5a0312bceb87930aea69953fd1ba3982b3890/derp/derp_client.go#L151-L175) `newClient`, 151–175 | 先接收 ServerKey（或已知 key），发送 ClientInfo 后即返回 client；没有等待 ServerInfo 的额外 RTT。 |
+| 同文件 `sendClientKey`, 255–271 | `c.privateKey.SealTo(c.serverKey, msg)`；JSON 序列化后拼 32 B client public key，再拼密封 body，最后 frame header。 |
+| 同文件 `parseServerInfo`, 197–214 | `c.privateKey.OpenFrom(c.serverKey, b)`；认证失败返回错误，成功后 JSON 反序列化。 |
+| [types/key/node.go](https://github.com/tailscale/tailscale/blob/fbe5a0312bceb87930aea69953fd1ba3982b3890/types/key/node.go#L54-L63) `NewNode`, 55–62；[`SealTo` / `OpenFrom`, 136–156](https://github.com/tailscale/tailscale/blob/fbe5a0312bceb87930aea69953fd1ba3982b3890/types/key/node.go#L136-L156) | 随机 32 B node key、Curve25519 clamping；`box.Seal(nonce[:], cleartext, &nonce, &p.k, &k.k)`，24 B 随机 nonce 前置；反向切取 nonce 后 NaCl Open。 |
+| [derp/derpserver/derpserver.go](https://github.com/tailscale/tailscale/blob/fbe5a0312bceb87930aea69953fd1ba3982b3890/derp/derpserver/derpserver.go#L1234-L1255) `accept`, 1234–1255；1300–1305 | ServerKey → 接收 ClientInfo → 按服务端配置验证准入；成功才注册和发 ServerInfo。 |
+| 同文件 [`recvClientKey` / `sendServerInfo`, 2022–2074](https://github.com/tailscale/tailscale/blob/fbe5a0312bceb87930aea69953fd1ba3982b3890/derp/derpserver/derpserver.go#L2022-L2074) | `s.privateKey.OpenFrom(clientKey, msgbox)`；返回 `s.privateKey.SealTo(clientKey, msg)`，ServerInfo 只有密封 body、没有重复 key 或内部长度前缀。 |
+| [derp/derp.go](https://github.com/tailscale/tailscale/blob/fbe5a0312bceb87930aea69953fd1ba3982b3890/derp/derp.go#L306-L313), ServerInfo 308–313 | version 与两个可选 token bucket 字段，**没有必然存在的 name**。 |
+| derp_client.go，Recv switch 644–768；`NotePreferred`, 408–430 | 接收 ServerInfo、KeepAlive、PeerGone/Present、RecvPacket、Ping/Pong、Health、Restarting；未知默认跳过。NotePreferred 是 client→server 的偏好统计，不是需处理的服务端握手。 |
+| derpserver.go，`handleFramePing`, 1444–1464；`keepAliveInterval`, 2755–2756；`sendKeepAlive`, 2871–2872 | Ping 回显 8 B；KeepAlive 是 0 B，默认约 60 s 加 jitter。 |
+
+Wire 确认：header 1 B type + BE u32 body length；ClientInfo body = 32 B client pub + 24 B nonce + 16 B MAC + ciphertext；ServerInfo body = 24 B nonce + 16 B MAC + ciphertext。双方由各自 private 和对端 public 得到 NaCl box 密钥，XSalsa20-Poly1305；不是 libsodium 匿名 sealed box，也不是 WireGuard/Noise。官方 client 允许一发出 ClientInfo 就写其他数据，但本 probe **更严格**：只有认证出 ServerInfo JSON version=2 后才发 Ping，TLS 正常验证，不绕过 server admission policy。
+
+**依赖及构建：** `crypto_box 0.9.1`（仅 alloc/salsa20），`curve25519-dalek 4.1.3`（已有 transitive，显式检查 low-order 公钥导致全零 X25519 shared secret），`getrandom 0.2.17`（Emscripten target 走 getentropy），`zeroize 1.9.2`。主要 transitive：crypto_secretbox 0.1.1 → salsa20 0.10.2 + poly1305 0.8.0 + cipher 0.4.4/aead 0.5.2；curve25519-dalek → subtle/zeroize；getrandom → libc/cfg-if。无 C crypto、WireGuard、Noise、TLS/HTTP 或 control plane crate。原 Cargo.lock 被忽略，但 Browser 构建使用 `--locked`；此处纳入 lock，确保新依赖的版本和 checksum 可复现。
+
+Rust `Session` 临时在 Rust 内部生成 32 B key、24 B nonce 和每个 Ping 8 B token，不经 JS/managed ABI 传私钥或共享密钥；只输出 public key、状态/长度、已验证的 ServerInfo JSON 和 RTT，不输出 ClientInfo 明文或密文。临时 raw key/shared secret 用 Zeroizing，RustCrypto SecretBox Drop 清除 key，ServerInfo 解封后丢弃 box；诊断会话销毁。不声称整个进程内存都已擦除（crypto_box v0.9.1 SecretKey Drop 只显式清 scalar，非所有内部副本），后续持久身份需要单独的密钥生命周期设计。
+
+沿用 `build_netstack_wasm.py` 原样参数：stable 1.99.1、`RUSTC_BOOTSTRAP=1`、`-Z build-std=std,panic_unwind`、`+atomics,+bulk-memory,+mutable-globals`、`-C llvm-args=-wasm-use-legacy-eh=false`；新增 crate 编译/静态库成功（2.40 s cargo release），完整 Browser publish 成功轮 63 s，audit 37/37。首次仍遇到 stale StaticWebAssets 旧 `AndroidDevices-CSBxAjXz.js`；清掉 ignored manifests 后相同参数重发通过。对比 §8 publish 的 raw wasm：
+
+| 发布产物（同工具链） | 变更前 B | 变更后 B | 增量 B |
+|---|---:|---:|---:|
+| dotnet.native.*.wasm | 4,848,291 | 4,884,680 | **36,389** |
+| 全部 37 个 _framework/*.wasm 合计 | 29,658,427 | 29,754,624 | **96,197** |
+
+前者含 native 代码增量，后者含 managed probe/链接差异，不将所有增量单独归因于 crypto。精确清单见 `wasm-before.json` / `wasm-after.json`。
+
+**状态规则（sans-I/O，独立于既有 DERP SAB ABI）：**
+
+| Rust 状态 | 允许输入与转移 |
+|---|---|
+| Connecting | 仅完整合法 ServerKey；生成 ClientInfo wire frame → SentClientInfo |
+| SentClientInfo | 仅完整 ServerInfo；认证解封 → ReceivedServerInfo，失败终止 |
+| ReceivedServerInfo | 托管检查 JSON object/version=2，再调用 ready → Ready；不提前发 Ping |
+| Ready | KeepAlive 计数；Ping 回 Pong；唯一 pending Ping token 匹配 Pong；Peer/RecvPacket/未知扩展消费但不转发；Health 计数、Restarting 报错；重复 ServerKey/ServerInfo 或错误方向 ClientInfo/SendPacket 拒绝 |
+| Failed | 状态机错误后终止，释放握手 box |
+
+原 streaming codec 保留不完整前缀，完整 frame 才进入 session 状态机。拓展 C ABI 为 opaque create/destroy、receive（事件及长度）、ready、ping，独占 worker；SAB 和 IRQ 无布局变化。连接失败、握手超时、Pong timeout、状态错误、CSPRNG 失败、低阶公钥、MAC 验证、Pong mismatch、Restarting、ring 拒写均有可区分结果。Rust 固定 libsodium（PyNaCl）向量匹配、错误密钥/低阶 key 拒绝、非法状态、半帧、服务端 Ping 回 Pong和 KeepAlive 后 Pong 单测通过，总计 **15/15**。
+
+**真实 Chrome 公网验证**（`tests/browser/derp-session.py`，真实 `wss://derp1.tailscale.com/derp`，90 s deadline）。ServerInfo 解封后原始 JSON：
+
+```json
+{"version":2}
+```
+
+未观察到 name/限流字段，不补假字段。关键原文：
+
+```text
+PASS DERP session state=Ready elapsedMs=61883.675 readyMs=1118.065 keepalive=1 keepaliveAtMs=61629.310 ignored=0 serverPings=0 health=0
+rttMs=[225.710,240.520,227.635,248.704] minMs=225.710 avgMs=235.642 maxMs=248.704
+serverInfo={"version":2}
+```
+
+前三次 Ping 立即测量；第 4 次明确由 KeepAlive 到达触发，且成功回原始 payload，证实流仍同步。总 tx=180 B（128 B ClientInfo + 4×13 B Ping），rx=160 B（45 B ServerKey + 58 B 密封 ServerInfo + 52 B Pong + 5 B KeepAlive），SAB ingress/egress rejected=0/0。真实连接可达且已完成，无需本地 derper 替代。
+
+故障样本为本地错误认证数据（仅此支路 mock）：同 Worker 新 session 收到无效 MAC 的 ServerInfo，6.035 ms 明确返回：
+
+```text
+FAIL DERP session frame type=0x03 rc=-15 (ServerInfo authentication failed) state=SentClientInfo
+```
+
+未进入 Ready、未发送 Ping；真实 public session 与错误 sample 的 client public key 不同。Playwright：`PASS real DERP session, post-KeepAlive ping, invalid ServerInfo rejected`；pageerror=0。公网握手、ServerInfo 解封、Pong 与 KeepAlive 均非模拟。
+
+**回归：** Rust 15/15；DERP SAB 3/3；原 .NET 过滤集 152/152；Browser 共享内存 37/37；前一节 `derp-transport.py` 所有既有断言 PASS；同一 publish 的 `netstack-tunnel-sab.py` 输出 `Playwright assertion PASS (A/B, pressure, stop, no console errors)`，A RTT 0.950 ms，B JS 主动 wake response 0.170 ms（worker wait 26.260 ms），`PASS tunnel-pump rx=135 tx=134 seedReply=1 rxBackpressure=0 txBackpressure=4 pending=0`。Native 实机同 §7.12 未放大 fixture，**19/19 PASS (142.55s)**，含 VALIDATED、DNS 240 ms OK、HTTP 562 ms ret=204、HTTPS 896 ms ret=204；两张目标站点截图人工核对正常。无 Rust netstack/tunnel 功能改动或 Android guest 路由改动。
+
+下一步接口边界：独立管理经授权的 node identity 生命周期（当前探针密钥不可作为持久身份）；提供已建立 DERP session 的 peer-addressed opaque packet 事件与断线/背压事件；独立 WireGuard 模块保持密钥、加密和 guest packet 边界。本步不转发 payload。
+
+复现（沿用 §7.12 环境，输出目录须为新目录）：
+
+```sh
+D=/tmp/podish-derp-session
+CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+cargo +stable test --locked --manifest-path Fiberish.Netstack/Cargo.toml
+cargo +stable tree --locked --manifest-path Fiberish.Netstack/Cargo.toml --target wasm32-unknown-emscripten -e normal
+node --test Podish.Browser/frontend/test/derp-sab.test.mjs
+python3 Podish.Browser/scripts/shared_toolchain.py --root /private/tmp/podish-formal-cache.0QIfey --jobs 4 publish --out "$D/publish"
+python3 tests/browser/derp-session.py "$D/publish/wwwroot" --chromium "$CHROME" --out "$D/chrome-public"
+python3 tests/browser/derp-transport.py "$D/publish/wwwroot" --chromium "$CHROME" --out "$D/transport-regression"
+python3 tests/browser/netstack-tunnel-sab.py "$D/publish/wwwroot" --chromium "$CHROME" --out "$D/tunnel"
+F='FullyQualifiedName~PrivateEgressNatTests|FullyQualifiedName~NetControlPlaneTests|FullyQualifiedName~ContainerRuntimeServiceDnsTests|FullyQualifiedName~NetstackSocketOptionTests|FullyQualifiedName~TunnelNetstackTests|FullyQualifiedName~BrowserSchedulerIrqTests|FullyQualifiedName~PosixTimerTests|FullyQualifiedName~VirtualFDsTests|FullyQualifiedName~AndroidDeviceConfigTests|FullyQualifiedName~AndroidBrowserBootPropertiesTests'
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --filter "$F"
+sh "$D/run-native.sh"
+```
+
+证据：`/tmp/podish-derp-session/`，含 upstream 源码版本/hash、cargo tree / Rust unit、wasm 体积清单、publish/audit、`chrome-public/` 原始 result/summary/console/screenshot、两套 Browser 回归、Native summary/guest/log/screenshot。未记录私钥、共享密钥或实际 ClientInfo 明文。
