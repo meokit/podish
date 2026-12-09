@@ -14,8 +14,8 @@ namespace Fiberish.VFS;
 /// </summary>
 public static class GuestSocketMark
 {
-    /// <summary>Linux <c>SO_MARK</c>. Defined here to keep it out of the shared constants file.</summary>
-    public const int SO_MARK = 36;
+    /// <summary>Linux <c>SO_MARK</c> option number.</summary>
+    public const int SO_MARK = LinuxConstants.SO_MARK;
 
     public static int TrySet(FiberTask task, ReadOnlySpan<byte> value, ref uint mark)
     {

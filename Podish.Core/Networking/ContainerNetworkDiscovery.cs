@@ -38,7 +38,10 @@ public static class ContainerNetworkDiscovery
     {
         ArgumentNullException.ThrowIfNull(syscalls);
 
-        var snapshot = NetDeviceSnapshotProvider.Capture(mode, privateNamespace);
+        var snapshot = syscalls.NetworkMode == mode &&
+                       ReferenceEquals(syscalls.TryGetPrivateNetNamespace(), privateNamespace)
+            ? NetDeviceSnapshotProvider.Capture(syscalls)
+            : NetDeviceSnapshotProvider.Capture(mode, privateNamespace);
         using var source = new MountFile(syscalls.CreateDetachedTmpfsMount("podish-network-sysfs"));
         var mount = source.Mount!;
         // libudev and netd verify the filesystem type of the canonical device directory.
