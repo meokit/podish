@@ -118,10 +118,13 @@ mod tests {
     use super::*;
     use crate::{
         fiber_netns_create_loopback, fiber_netns_create_tunnel, fiber_netns_destroy,
-        fiber_netns_poll, fiber_netns_tunnel_rx, fiber_netns_tunnel_tx, ERR_INVALID_ARG,
-        ERR_INVALID_STATE, ERR_NOT_FOUND,
+        fiber_netns_poll, fiber_netns_tunnel_rx, fiber_netns_tunnel_tx, fiber_tcp_stream_connect,
+        fiber_tcp_stream_create, fiber_tcp_stream_state, ERR_INVALID_ARG, ERR_INVALID_STATE,
+        ERR_NOT_FOUND,
     };
-    use smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Ipv4Address};
+    use smoltcp::wire::{
+        Icmpv4Message, Icmpv4Packet, IpAddress, IpProtocol, Ipv4Address, TcpPacket,
+    };
     use std::ptr;
 
     const LOCAL: u32 = 0x64400002;
@@ -222,6 +225,62 @@ mod tests {
         assert_eq!(rc, 1);
         assert_reply(&out[..len], 7);
         assert_eq!(ns.tx(&mut out), (0, 0));
+    }
+
+    #[test]
+    fn tunnel_connect_without_listener_emits_external_tcp_syn() {
+        let ns = Namespace::new();
+        // This namespace has only 100.64.0.2/24 and no local listener.
+        // Raw-IP dispatch must work even for a destination outside that subnet.
+        let external: u32 = 0x01010101;
+        let stream = fiber_tcp_stream_create(ns.0);
+        assert_ne!(stream, 0);
+        assert_eq!(fiber_tcp_stream_connect(ns.0, stream, external, 80), 0);
+
+        ns.poll(1);
+        let mut out = [0; MTU as usize];
+        let (rc, len) = ns.tx(&mut out);
+        assert_eq!(rc, 1);
+        let ip = Ipv4Packet::new_checked(&out[..len]).unwrap();
+        assert_eq!(ip.src_addr(), Ipv4Address::from(LOCAL.to_be_bytes()));
+        assert_eq!(ip.dst_addr(), Ipv4Address::from(external.to_be_bytes()));
+        assert_eq!(usize::from(ip.total_len()), len);
+        assert_eq!(ip.next_header(), IpProtocol::Tcp);
+        assert!(ip.verify_checksum());
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert_ne!(tcp.src_port(), 0);
+        assert_eq!(tcp.dst_port(), 80);
+        assert!(tcp.syn());
+        assert!(!tcp.ack());
+        assert!(tcp.payload().is_empty());
+        assert!(tcp.verify_checksum(
+            &IpAddress::Ipv4(ip.src_addr()),
+            &IpAddress::Ipv4(ip.dst_addr())
+        ));
+        println!(
+            "tunnel_tx: IPv4 TCP SYN {}:{} -> {}:{}, {} bytes",
+            ip.src_addr(),
+            tcp.src_port(),
+            ip.dst_addr(),
+            tcp.dst_port(),
+            len
+        );
+        assert_eq!(ns.tx(&mut out), (0, 0));
+    }
+
+    #[test]
+    fn loopback_connect_without_listener_retains_protocol_error() {
+        let ns = Namespace(fiber_netns_create_loopback(0x0a580002, 24));
+        assert_ne!(ns.0, 0);
+        let stream = fiber_tcp_stream_create(ns.0);
+        assert_ne!(stream, 0);
+        assert_eq!(
+            fiber_tcp_stream_connect(ns.0, stream, 0x7f000001, 80),
+            ERR_PROTOCOL
+        );
+        assert_eq!(fiber_tcp_stream_state(ns.0, stream), 0); // Closed, no SYN.
+        ns.poll(1);
+        assert_eq!(fiber_tcp_stream_state(ns.0, stream), 0);
     }
 
     #[test]
