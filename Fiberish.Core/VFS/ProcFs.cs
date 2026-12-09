@@ -1613,7 +1613,7 @@ file static class ProcNetContent
         var interfaces = state.GetInterfaces();
         foreach (var route in state.GetRoutes())
         {
-            if (route.Table != LinuxConstants.RT_TABLE_MAIN) continue;
+            if (route.Family != LinuxConstants.AF_INET || route.Table != LinuxConstants.RT_TABLE_MAIN) continue;
 
             var ifaceName = interfaces.FirstOrDefault(i => i.IfIndex == route.OutputInterfaceIndex)?.Name ?? "*";
             var flags = LinuxConstants.RTF_UP;

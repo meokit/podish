@@ -604,6 +604,306 @@ public class NetControlPlaneTests
         Assert.NotEqual(0u, env.ReadUInt16(IfreqAddr + 16) & LinuxConstants.IFF_UP);
     }
 
+    [Fact]
+    public async Task Netlink_SetAndGetSockOpt_PassCred_AndNoEnobufs_Succeed()
+    {
+        using var env = new TestEnv();
+        var ueventFd = await CallSysSocket(env, LinuxConstants.AF_NETLINK,
+            (uint)(LinuxConstants.SOCK_DGRAM | LinuxConstants.SOCK_CLOEXEC), LinuxConstants.NETLINK_KOBJECT_UEVENT);
+        Assert.True(ueventFd >= 0);
+
+        env.WriteInt32(Scratch, 1);
+        Assert.Equal(0, await CallSysSetSockOpt(env, (uint)ueventFd, LinuxConstants.SOL_SOCKET,
+            LinuxConstants.SO_PASSCRED, Scratch, 4));
+
+        env.WriteInt32(Scratch + 16, 4);
+        Assert.Equal(0, await env.Invoke("SysGetSockOpt", (uint)ueventFd, (uint)LinuxConstants.SOL_SOCKET,
+            (uint)LinuxConstants.SO_PASSCRED, Scratch + 32, Scratch + 16, 0u));
+        Assert.Equal(1, env.ReadInt32(Scratch + 32));
+
+        Assert.Equal(0, await CallSysSetSockOpt(env, (uint)ueventFd, LinuxConstants.SOL_NETLINK,
+            LinuxConstants.NETLINK_NO_ENOBUFS, Scratch, 4));
+    }
+
+    [Fact]
+    public async Task Ioctl_SetIfAddr_ZeroAddress_ClearsIpv4Address_AndRtmNewAddrRestoresIt()
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        env.MakePrivileged();
+
+        var listener = await OpenRouteNetlink(env);
+        WriteNetlinkAddr(env, AddrBuf, 0, LinuxConstants.RTMGRP_IPV4_IFADDR);
+        Assert.Equal(0, await CallSysBind(env, listener, AddrBuf, 12));
+
+        var ioctlFd = await OpenIoctlSocket(env);
+        WriteIfreq(env, IfreqAddr, "eth0");
+        WriteSockaddrIn(env, IfreqAddr + 16, IPAddress.Any);
+        Assert.Equal(0, await CallSysIoctl(env, ioctlFd, LinuxConstants.SIOCSIFADDR, IfreqAddr));
+
+        WriteIfreq(env, IfreqAddr, "eth0");
+        Assert.Equal(-(int)Errno.EADDRNOTAVAIL, await CallSysIoctl(env, ioctlFd, LinuxConstants.SIOCGIFADDR, IfreqAddr));
+
+        var body = new byte[8];
+        body[0] = LinuxConstants.AF_INET;
+        body[1] = 24;
+        BinaryPrimitives.WriteInt32LittleEndian(body.AsSpan(4, 4), 2);
+        body = Concat(body, BuildAttr(LinuxConstants.IFA_LOCAL, new byte[] { 10, 88, 0, 2 }));
+        await SendNetlink(env, listener, BuildRequest(LinuxConstants.RTM_NEWADDR,
+            LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_ACK | LinuxConstants.NLM_F_CREATE, 88, body));
+
+        var msgs = await Drain(env, listener);
+        Assert.Contains(msgs, m => MessageType(m) == LinuxConstants.RTM_DELADDR);
+        Assert.Contains(msgs, m => MessageType(m) == LinuxConstants.RTM_NEWADDR);
+
+        WriteIfreq(env, IfreqAddr, "eth0");
+        Assert.Equal(0, await CallSysIoctl(env, ioctlFd, LinuxConstants.SIOCGIFADDR, IfreqAddr));
+        Assert.Equal(IPAddress.Parse("10.88.0.2"), ReadSockaddrIn(env, IfreqAddr + 16));
+    }
+
+    [Fact]
+    public async Task Netlink_RuleAndRoute_Ipv6UidRangeInterfaceWildcard_AndUnreachableRule_Work()
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        env.MakePrivileged();
+        var nl = await OpenRouteNetlink(env);
+
+        var uidRange = new byte[8];
+        BinaryPrimitives.WriteUInt32LittleEndian(uidRange.AsSpan(0, 4), 10000);
+        BinaryPrimitives.WriteUInt32LittleEndian(uidRange.AsSpan(4, 4), 19999);
+
+        var ruleBody = BuildRuleHdr();
+        ruleBody[0] = LinuxConstants.AF_INET6;
+        ruleBody[7] = (byte)LinuxConstants.FR_ACT_TO_TBL;
+        ruleBody = Concat(ruleBody, BuildAttrU32(LinuxConstants.FRA_PRIORITY, 19000));
+        ruleBody = Concat(ruleBody, BuildAttrU32(LinuxConstants.FRA_TABLE, 1002));
+        ruleBody = Concat(ruleBody, BuildAttr(LinuxConstants.FRA_IIFNAME, Encoding.ASCII.GetBytes("lo\0")));
+        ruleBody = Concat(ruleBody, BuildAttr(LinuxConstants.FRA_OIFNAME, Encoding.ASCII.GetBytes("eth0\0")));
+        ruleBody = Concat(ruleBody, BuildAttr(LinuxConstants.FRA_UID_RANGE, uidRange));
+
+        await SendNetlink(env, nl, BuildRequest(LinuxConstants.RTM_NEWRULE,
+            LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_ACK | LinuxConstants.NLM_F_CREATE, 91, ruleBody));
+        var ack1 = await Drain(env, nl);
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(ack1[0].AsSpan(16, 4)));
+
+        // Wildcard table=0 delete matching Netd's clearTetheringRules pattern.
+        var delRule = BuildRuleHdr();
+        delRule[0] = LinuxConstants.AF_INET6;
+        delRule = Concat(delRule, BuildAttrU32(LinuxConstants.FRA_PRIORITY, 19000));
+        delRule = Concat(delRule, BuildAttr(LinuxConstants.FRA_IIFNAME, Encoding.ASCII.GetBytes("lo\0")));
+        delRule = Concat(delRule, BuildAttr(LinuxConstants.FRA_OIFNAME, Encoding.ASCII.GetBytes("eth0\0")));
+        delRule = Concat(delRule, BuildAttr(LinuxConstants.FRA_UID_RANGE, uidRange));
+        await SendNetlink(env, nl, BuildRequest(LinuxConstants.RTM_DELRULE,
+            LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_ACK, 92, delRule));
+        var ack2 = await Drain(env, nl);
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(ack2[0].AsSpan(16, 4)));
+
+        await SendNetlink(env, nl, BuildRequest(LinuxConstants.RTM_DELRULE,
+            LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_ACK, 93, delRule));
+        var ack3 = await Drain(env, nl);
+        Assert.Equal(-(int)Errno.ENOENT, BinaryPrimitives.ReadInt32LittleEndian(ack3[0].AsSpan(16, 4)));
+
+        // Unreachable rule + AF_INET6 throw route.
+        var unreachableRule = BuildRuleHdr();
+        unreachableRule[0] = LinuxConstants.AF_INET6;
+        unreachableRule[7] = (byte)LinuxConstants.FR_ACT_UNREACHABLE;
+        unreachableRule = Concat(unreachableRule, BuildAttrU32(LinuxConstants.FRA_PRIORITY, 32000));
+        await SendNetlink(env, nl, BuildRequest(LinuxConstants.RTM_NEWRULE,
+            LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_ACK | LinuxConstants.NLM_F_CREATE, 94, unreachableRule));
+
+        var v6ThrowRoute = BuildRtmsg(0, 1002);
+        v6ThrowRoute[0] = LinuxConstants.AF_INET6;
+        v6ThrowRoute[7] = LinuxConstants.RTN_THROW;
+        await SendNetlink(env, nl, BuildRequest(LinuxConstants.RTM_NEWROUTE,
+            LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_ACK | LinuxConstants.NLM_F_CREATE, 95, v6ThrowRoute));
+        var routeAcks = await Drain(env, nl);
+        Assert.All(routeAcks, a => Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(a.AsSpan(16, 4))));
+    }
+
+    [Fact]
+    public async Task Netlink_NeighborProbe_AndDump_EmitReachableNotification()
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        env.MakePrivileged();
+        var nl = await OpenRouteNetlink(env);
+
+        WriteNetlinkAddr(env, AddrBuf, 0, LinuxConstants.RTMGRP_NEIGH);
+        Assert.Equal(0, await CallSysBind(env, nl, AddrBuf, 12));
+
+        var ndmsg = new byte[12];
+        ndmsg[0] = LinuxConstants.AF_INET;
+        BinaryPrimitives.WriteInt32LittleEndian(ndmsg.AsSpan(4, 4), 2); // eth0
+        BinaryPrimitives.WriteUInt16LittleEndian(ndmsg.AsSpan(8, 2), LinuxConstants.NUD_PROBE);
+        var probe = Concat(ndmsg, BuildAttr(LinuxConstants.NDA_DST, new byte[] { 10, 88, 0, 1 }));
+        await SendNetlink(env, nl, BuildRequest(LinuxConstants.RTM_NEWNEIGH,
+            LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_ACK, 96, probe));
+
+        var msgs = await Drain(env, nl);
+        Assert.Contains(msgs, m => MessageType(m) == LinuxConstants.RTM_NEWNEIGH &&
+                                    BinaryPrimitives.ReadUInt16LittleEndian(m.AsSpan(16 + 8, 2)) ==
+                                    LinuxConstants.NUD_REACHABLE &&
+                                    HasAttr(m, 28, LinuxConstants.NDA_LLADDR));
+
+        var dumpReq = new byte[12];
+        dumpReq[0] = LinuxConstants.AF_INET;
+        await SendNetlink(env, nl, BuildRequest(LinuxConstants.RTM_GETNEIGH,
+            LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_DUMP, 97, dumpReq));
+        var dumped = await Drain(env, nl);
+        Assert.Contains(dumped, m => MessageType(m) == LinuxConstants.RTM_NEWNEIGH);
+    }
+
+    [Fact]
+    public async Task Netlink_WriteV_MultiIovecRouteRule_AddsAndListsRule()
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        env.MakePrivileged();
+        var nl = await OpenRouteNetlink(env);
+
+        var body = Concat(BuildRuleHdr(),
+            Concat(BuildAttrU32(LinuxConstants.FRA_PRIORITY, 12000),
+                BuildAttrU32(LinuxConstants.FRA_TABLE, 1003)));
+        var fullMsg = BuildRequest(LinuxConstants.RTM_NEWRULE,
+            (ushort)(LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_CREATE | LinuxConstants.NLM_F_ACK),
+            91, body);
+
+        // Split the message across multiple iovecs (including a zero-length iovec) like AOSP netd's writev().
+        env.WriteBytes(Scratch + 0x100, fullMsg.AsSpan(0, 16).ToArray());
+        env.WriteBytes(Scratch + 0x200, fullMsg.AsSpan(16, 12).ToArray());
+        env.WriteBytes(Scratch + 0x300, fullMsg.AsSpan(28).ToArray());
+
+        var iovStride = (env.Engine.IsAArch64 ? 8 : 4) * 2;
+        WriteIovec(env, AddrBuf, Scratch + 0x100, 16);
+        WriteIovec(env, (uint)(AddrBuf + iovStride), Scratch + 0x180, 0);
+        WriteIovec(env, (uint)(AddrBuf + 2 * iovStride), Scratch + 0x200, 12);
+        WriteIovec(env, (uint)(AddrBuf + 3 * iovStride), Scratch + 0x300, (uint)(fullMsg.Length - 28));
+
+        var written = await CallSysWriteV(env, nl, AddrBuf, 4);
+        Assert.Equal(fullMsg.Length, written);
+
+        var acks = await Drain(env, nl);
+        var ack = Assert.Single(acks);
+        Assert.Equal(LinuxConstants.NLMSG_ERROR, MessageType(ack));
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(ack.AsSpan(16, 4)));
+
+        await SendNetlink(env, nl, BuildRequest(LinuxConstants.RTM_GETRULE,
+            (ushort)(LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_DUMP), 92, BuildRuleHdr()));
+        var rules = await Drain(env, nl);
+        Assert.Contains(rules, m =>
+            MessageType(m) == LinuxConstants.RTM_NEWRULE &&
+            HasAttr(m, 28, LinuxConstants.FRA_PRIORITY) &&
+            ReadAttrU32(m, 28, LinuxConstants.FRA_PRIORITY) == 12000 &&
+            HasAttr(m, 28, LinuxConstants.FRA_TABLE) &&
+            ReadAttrU32(m, 28, LinuxConstants.FRA_TABLE) == 1003);
+    }
+
+    [Fact]
+    public async Task Netlink_DumpLinkAndAddr_EmitAndroidRtNetlinkFields()
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        var nl = await OpenRouteNetlink(env);
+
+        var rtGenMsg = new byte[4];
+        await SendNetlink(env, nl, BuildRequest(LinuxConstants.RTM_GETLINK,
+            (ushort)(LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_DUMP), 93, rtGenMsg));
+        var links = await Drain(env, nl);
+        var ethLink = Assert.Single(links, m =>
+            MessageType(m) == LinuxConstants.RTM_NEWLINK &&
+            HasAttr(m, 32, LinuxConstants.IFLA_IFNAME) &&
+            Encoding.ASCII.GetString(AttrPayload(m, 32, LinuxConstants.IFLA_IFNAME)).TrimEnd('\0') == "eth0");
+        Assert.Equal(0, ethLink[16]); // ifi_family == AF_UNSPEC (0)
+        var ifiFlags = BinaryPrimitives.ReadUInt32LittleEndian(ethLink.AsSpan(24, 4));
+        Assert.NotEqual(0u, ifiFlags & LinuxConstants.IFF_UP);
+        Assert.NotEqual(0u, ifiFlags & LinuxConstants.IFF_LOWER_UP);
+
+        await SendNetlink(env, nl, BuildRequest(LinuxConstants.RTM_GETADDR,
+            (ushort)(LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_DUMP), 94, rtGenMsg));
+        var addrs = await Drain(env, nl);
+        var ethAddr = Assert.Single(addrs, m =>
+            MessageType(m) == LinuxConstants.RTM_NEWADDR &&
+            HasAttr(m, 24, LinuxConstants.IFA_LABEL) &&
+            Encoding.ASCII.GetString(AttrPayload(m, 24, LinuxConstants.IFA_LABEL)).TrimEnd('\0') == "eth0");
+        Assert.Equal((byte)LinuxConstants.IFA_F_PERMANENT, ethAddr[18]);
+        Assert.True(HasAttr(ethAddr, 24, LinuxConstants.IFA_FLAGS));
+        Assert.Equal(LinuxConstants.IFA_F_PERMANENT, ReadAttrU32(ethAddr, 24, LinuxConstants.IFA_FLAGS));
+    }
+
+    [Fact]
+    public async Task Netlink_RecvMsg_WithPassCred_EmitsCredentialsAndMulticastAddr()
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        env.MakePrivileged();
+
+        var listenerFd = await CallSysSocket(env, LinuxConstants.AF_NETLINK, LinuxConstants.SOCK_DGRAM,
+            LinuxConstants.NETLINK_ROUTE);
+        Assert.True(listenerFd >= 0);
+
+        env.WriteInt32(AddrBuf, 1);
+        Assert.Equal(0, await CallSysSetSockOpt(env, (uint)listenerFd, (uint)LinuxConstants.SOL_SOCKET,
+            (uint)LinuxConstants.SO_PASSCRED, AddrBuf, 4));
+
+        WriteNetlinkAddr(env, AddrBuf + 32, 0, LinuxConstants.RTMGRP_IPV4_IFADDR);
+        Assert.Equal(0, await CallSysBind(env, (uint)listenerFd, AddrBuf + 32, 12));
+
+        var ioctlFd = await OpenIoctlSocket(env);
+        WriteIfreq(env, IfreqAddr, "eth0");
+        WriteSockaddrIn(env, IfreqAddr + 16, IPAddress.Parse("10.88.0.44"));
+        Assert.Equal(0, await CallSysIoctl(env, ioctlFd, LinuxConstants.SIOCSIFADDR, IfreqAddr));
+
+        var wordSize = env.Engine.IsAArch64 ? 8 : 4;
+        var msgPtr = Scratch;
+        var namePtr = Scratch + 0x100;
+        var iovPtr = Scratch + 0x140;
+        var dataPtr = Scratch + 0x200;
+        var ctlPtr = Scratch + 0x800;
+
+        env.WriteBytes(namePtr, new byte[12]);
+        WriteIovec(env, iovPtr, dataPtr, 512);
+        env.WriteBytes(ctlPtr, new byte[64]);
+        WriteMsgHdr(env, msgPtr, namePtr, 12, iovPtr, 1, ctlPtr, 64, 0);
+
+        var received = await CallSysRecvMsg(env, (uint)listenerFd, msgPtr, LinuxConstants.MSG_DONTWAIT);
+        Assert.True(received > 16);
+
+        var namelen = (uint)env.ReadInt32(msgPtr + (uint)wordSize);
+        Assert.Equal(12u, namelen);
+        var srcAddr = env.ReadBytes(namePtr, 12);
+        Assert.Equal(LinuxConstants.AF_NETLINK, BinaryPrimitives.ReadUInt16LittleEndian(srcAddr.AsSpan(0, 2)));
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(srcAddr.AsSpan(4, 4)));
+        Assert.Equal(LinuxConstants.RTMGRP_IPV4_IFADDR, BinaryPrimitives.ReadUInt32LittleEndian(srcAddr.AsSpan(8, 4)));
+
+        var headerSize = wordSize + 8;
+        var expectedCtlLen = (headerSize + 12 + wordSize - 1) & ~(wordSize - 1);
+        var outCtlLen = env.Engine.IsAArch64
+            ? (int)BinaryPrimitives.ReadUInt64LittleEndian(env.ReadBytes(msgPtr + (uint)(5 * wordSize), 8))
+            : env.ReadInt32(msgPtr + (uint)(5 * wordSize));
+        Assert.Equal(expectedCtlLen, outCtlLen);
+
+        var outFlags = env.ReadInt32(msgPtr + (uint)(6 * wordSize));
+        Assert.Equal(0, outFlags & LinuxConstants.MSG_CTRUNC);
+
+        var cmsg = env.ReadBytes(ctlPtr, outCtlLen);
+        var cmsgLen = env.Engine.IsAArch64
+            ? (int)BinaryPrimitives.ReadUInt64LittleEndian(cmsg.AsSpan(0, 8))
+            : BinaryPrimitives.ReadInt32LittleEndian(cmsg.AsSpan(0, 4));
+        Assert.Equal(headerSize + 12, cmsgLen);
+        Assert.Equal(LinuxConstants.SOL_SOCKET, BinaryPrimitives.ReadInt32LittleEndian(cmsg.AsSpan(wordSize, 4)));
+        Assert.Equal(LinuxConstants.SCM_CREDENTIALS,
+            BinaryPrimitives.ReadInt32LittleEndian(cmsg.AsSpan(wordSize + 4, 4)));
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(cmsg.AsSpan(headerSize, 4)));
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(cmsg.AsSpan(headerSize + 4, 4)));
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(cmsg.AsSpan(headerSize + 8, 4)));
+
+        var firstPayload = env.ReadBytes(dataPtr, received);
+        Assert.Equal(LinuxConstants.RTM_DELADDR, MessageType(firstPayload));
+
+        env.WriteBytes(namePtr, new byte[12]);
+        env.WriteBytes(ctlPtr, new byte[64]);
+        WriteMsgHdr(env, msgPtr, namePtr, 12, iovPtr, 1, ctlPtr, 64, 0);
+        var secondReceived = await CallSysRecvMsg(env, (uint)listenerFd, msgPtr, LinuxConstants.MSG_DONTWAIT);
+        Assert.True(secondReceived > 16);
+        var secondPayload = env.ReadBytes(dataPtr, secondReceived);
+        Assert.Equal(LinuxConstants.RTM_NEWADDR, MessageType(secondPayload));
+    }
+
     // ── helpers ─────────────────────────────────────────────────────────────
 
     private static ushort MessageType(byte[] message)
@@ -865,6 +1165,60 @@ public class NetControlPlaneTests
     private static ValueTask<int> CallSysClose(TestEnv env, uint fd)
     {
         return env.Invoke("SysClose", fd, 0u, 0u, 0u, 0u, 0u);
+    }
+
+    private static ValueTask<int> CallSysWriteV(TestEnv env, uint fd, uint iovPtr, uint iovCount)
+    {
+        return env.Invoke("SysWriteV", fd, iovPtr, iovCount, 0u, 0u, 0u);
+    }
+
+    private static ValueTask<int> CallSysRecvMsg(TestEnv env, uint fd, uint msgPtr, uint flags)
+    {
+        return env.Invoke("SysRecvMsg", fd, msgPtr, flags, 0u, 0u, 0u);
+    }
+
+    private static void WriteIovec(TestEnv env, uint addr, uint iovBase, uint iovLen)
+    {
+        if (env.Engine.IsAArch64)
+        {
+            var raw = new byte[16];
+            BinaryPrimitives.WriteUInt64LittleEndian(raw.AsSpan(0, 8), iovBase);
+            BinaryPrimitives.WriteUInt64LittleEndian(raw.AsSpan(8, 8), iovLen);
+            env.WriteBytes(addr, raw);
+            return;
+        }
+
+        env.WriteUInt32(addr, iovBase);
+        env.WriteUInt32(addr + 4, iovLen);
+    }
+
+    private static void WriteMsgHdr(TestEnv env, uint addr, uint namePtr, uint nameLen,
+        uint iovPtr, uint iovLen, uint controlPtr, int controlLen, int flags)
+    {
+        var wordSize = env.Engine.IsAArch64 ? 8 : 4;
+        var raw = new byte[wordSize == 8 ? 56 : 28];
+        if (wordSize == 8)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(raw.AsSpan(0, 8), namePtr);
+            BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(8, 4), nameLen);
+            BinaryPrimitives.WriteUInt64LittleEndian(raw.AsSpan(16, 8), iovPtr);
+            BinaryPrimitives.WriteUInt64LittleEndian(raw.AsSpan(24, 8), iovLen);
+            BinaryPrimitives.WriteUInt64LittleEndian(raw.AsSpan(32, 8), controlPtr);
+            BinaryPrimitives.WriteUInt64LittleEndian(raw.AsSpan(40, 8), (uint)controlLen);
+            BinaryPrimitives.WriteInt32LittleEndian(raw.AsSpan(48, 4), flags);
+        }
+        else
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(0, 4), namePtr);
+            BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(4, 4), nameLen);
+            BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(8, 4), iovPtr);
+            BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(12, 4), iovLen);
+            BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(16, 4), controlPtr);
+            BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(20, 4), (uint)controlLen);
+            BinaryPrimitives.WriteInt32LittleEndian(raw.AsSpan(24, 4), flags);
+        }
+
+        env.WriteBytes(addr, raw);
     }
 
     private sealed class TestEnv : IDisposable

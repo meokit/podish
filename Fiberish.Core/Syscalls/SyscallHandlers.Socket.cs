@@ -499,10 +499,21 @@ public partial class SyscallManager
             var buf = ArrayPool<byte>.Shared.Rent(len);
             try
             {
-                var bytes = await netlinkInode.RecvAsync(file, task, buf, flags, len);
-                if (bytes < 0) return bytes;
-                if (bytes > 0 && !task.CPU.CopyToUser(bufPtr, buf.AsSpan(0, bytes))) return -(int)Errno.EFAULT;
-                return bytes;
+                var recvRes = await netlinkInode.RecvPacketAsync(file, task, buf, flags, len);
+                if (recvRes.CopiedBytes < 0) return recvRes.CopiedBytes;
+                if (recvRes.CopiedBytes > 0 &&
+                    !task.CPU.CopyToUser(bufPtr, buf.AsSpan(0, recvRes.CopiedBytes)))
+                    return -(int)Errno.EFAULT;
+                if (srcAddrPtr != 0 && addrLenPtr != 0)
+                {
+                    var addrRc = WriteSockaddrNetlink(engine, srcAddrPtr, addrLenPtr,
+                        new NetlinkSocketAddress(0, recvRes.MulticastGroup));
+                    if (addrRc < 0) return addrRc;
+                }
+
+                return (flags & LinuxConstants.MSG_TRUNC) != 0
+                    ? recvRes.OriginalLength
+                    : recvRes.CopiedBytes;
             }
             finally
             {
@@ -708,14 +719,40 @@ public partial class SyscallManager
 
             if (file.OpenedInode is NetlinkSocketInode netlinkInode)
             {
-                var bytes = await netlinkInode.RecvAsync(file, task, buf, flags | msg.msg_flags, totalLen);
-                if (bytes < 0) return bytes;
+                var recvRes = await netlinkInode.RecvPacketAsync(file, task, buf, flags, totalLen);
+                if (recvRes.CopiedBytes < 0) return recvRes.CopiedBytes;
 
-                var writeRc = WriteIovecs(engine, buf.AsSpan(0, totalLen)[..bytes], iovsRes.Iovecs);
+                var writeRc = WriteIovecs(engine, buf.AsSpan(0, recvRes.CopiedBytes), iovsRes.Iovecs);
                 if (writeRc < 0) return writeRc;
 
-                WriteBackMsgControllen(engine, msgPtr, 0);
-                return bytes;
+                if (msg.msg_name != 0 && msg.msg_namelen > 0)
+                {
+                    var addrRc = WriteSockaddrNetlink(engine, msg.msg_name, msgPtr + (uint)GuestWordSize(engine),
+                        new NetlinkSocketAddress(0, recvRes.MulticastGroup));
+                    if (addrRc < 0) return addrRc;
+                }
+
+                var outMsgFlags = recvRes.OriginalLength > recvRes.CopiedBytes ? LinuxConstants.MSG_TRUNC : 0;
+                if (netlinkInode.PassCred && msg.msg_control != 0 && msg.msg_controllen > 0)
+                {
+                    var cmsgRc = WriteCmsg(engine, msg.msg_control, msg.msg_controllen, null,
+                        new UnixCredentials(0, 0, 0), out var outCtlLen, out var ctlTruncated);
+                    if (cmsgRc < 0) return cmsgRc;
+                    if (ctlTruncated)
+                        outMsgFlags |= LinuxConstants.MSG_CTRUNC;
+                    WriteBackMsgControllen(engine, msgPtr, outCtlLen);
+                }
+                else
+                {
+                    if (netlinkInode.PassCred && msg.msg_controllen > 0)
+                        outMsgFlags |= LinuxConstants.MSG_CTRUNC;
+                    WriteBackMsgControllen(engine, msgPtr, 0);
+                }
+
+                WriteBackMsgFlags(engine, msgPtr, outMsgFlags);
+                return (flags & LinuxConstants.MSG_TRUNC) != 0
+                    ? recvRes.OriginalLength
+                    : recvRes.CopiedBytes;
             }
 
             return -(int)Errno.ENOTSOCK;

@@ -669,6 +669,7 @@ public static class LinuxConstants
     public const uint IFF_UP = 0x1;
     public const uint IFF_RUNNING = 0x40;
     public const uint IFF_LOOPBACK = 0x8;
+    public const uint IFF_LOWER_UP = 0x10000;
     public const ushort ARPHRD_ETHER = 1;
     public const ushort ARPHRD_LOOPBACK = 772;
     public const ushort IFLA_ADDRESS = 1;
@@ -677,6 +678,8 @@ public static class LinuxConstants
     public const ushort IFA_ADDRESS = 1;
     public const ushort IFA_LOCAL = 2;
     public const ushort IFA_LABEL = 3;
+    public const ushort IFA_FLAGS = 8;
+    public const uint IFA_F_PERMANENT = 0x80;
     public const byte RT_SCOPE_UNIVERSE = 0;
     public const byte RT_SCOPE_HOST = 254;
 
@@ -711,6 +714,9 @@ public static class LinuxConstants
     public const ushort RTM_NEWROUTE = 24;
     public const ushort RTM_DELROUTE = 25;
     public const ushort RTM_GETROUTE = 26;
+    public const ushort RTM_NEWNEIGH = 28;
+    public const ushort RTM_DELNEIGH = 29;
+    public const ushort RTM_GETNEIGH = 30;
     public const ushort RTM_NEWRULE = 32;
     public const ushort RTM_DELRULE = 33;
     public const ushort RTM_GETRULE = 34;
@@ -722,7 +728,14 @@ public static class LinuxConstants
     public const ushort RTA_GATEWAY = 5;
     public const ushort RTA_PRIORITY = 6;
     public const ushort RTA_PREFSRC = 7;
+    public const ushort RTA_METRICS = 8;
     public const ushort RTA_TABLE = 15;
+
+    public const ushort NDA_DST = 1;
+    public const ushort NDA_LLADDR = 2;
+    public const ushort NUD_REACHABLE = 0x02;
+    public const ushort NUD_PROBE = 0x10;
+    public const ushort NUD_PERMANENT = 0x80;
 
     public const ushort FRA_DST = 1;
     public const ushort FRA_SRC = 2;
@@ -733,6 +746,7 @@ public static class LinuxConstants
     public const ushort FRA_TABLE = 15;
     public const ushort FRA_FWMASK = 16;
     public const ushort FRA_OIFNAME = 17;
+    public const ushort FRA_UID_RANGE = 20;
 
     public const int FR_ACT_TO_TBL = 1;
     public const int FR_ACT_GOTO = 2;
@@ -753,6 +767,7 @@ public static class LinuxConstants
     public const byte RTN_BLACKHOLE = 6;
     public const byte RTN_UNREACHABLE = 7;
     public const byte RTN_PROHIBIT = 8;
+    public const byte RTN_THROW = 9;
 
     public const byte RTPROT_KERNEL = 2;
     public const byte RTPROT_BOOT = 3;
@@ -764,6 +779,7 @@ public static class LinuxConstants
 
     public const uint RTMGRP_LINK = 1;
     public const uint RTMGRP_NOTIFY = 2;
+    public const uint RTMGRP_NEIGH = 4;
     public const uint RTMGRP_IPV4_IFADDR = 0x10;
     public const uint RTMGRP_IPV4_ROUTE = 0x40;
     public const uint RTMGRP_IPV4_RULE = 0x80;
@@ -772,6 +788,7 @@ public static class LinuxConstants
     public const int NETLINK_ADD_MEMBERSHIP = 1;
     public const int NETLINK_DROP_MEMBERSHIP = 2;
     public const int NETLINK_PKTINFO = 3;
+    public const int NETLINK_NO_ENOBUFS = 5;
     public const int NETLINK_XFRM = 6;
 
     // /proc/net/route flags

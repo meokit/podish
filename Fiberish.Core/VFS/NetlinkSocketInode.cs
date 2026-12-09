@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Net;
 using System.Runtime.CompilerServices;
@@ -11,6 +12,8 @@ namespace Fiberish.VFS;
 
 internal sealed record NetlinkSocketAddress(uint PortId, uint Groups);
 
+public readonly record struct NetlinkRecvResult(int CopiedBytes, int OriginalLength, uint MulticastGroup);
+
 public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource,
     IDispatcherEdgeWaitSource, ISocketOptionOps, IGuestNetworkListener
 {
@@ -21,14 +24,16 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
     private readonly Lock _queueGate = new();
     private readonly HashSet<uint> _memberships = [];
     private readonly AsyncWaitQueue _readWaitQueue;
-    private readonly Queue<byte[]> _responses = new();
+    private readonly Queue<(byte[] Data, uint MulticastGroup)> _responses = new();
     private readonly KernelScheduler _scheduler;
     private readonly GuestNetworkState? _state;
     private int _recvBufferBytes = DefaultSocketBufferBytes;
     private int _sendBufferBytes = DefaultSocketBufferBytes;
+    private bool _passCred;
 
     internal NetlinkSocketAddress Address { get; set; } = new(0, 0);
     internal NetlinkSocketAddress? Peer { get; private set; }
+    internal bool PassCred => _passCred;
 
     public NetlinkSocketInode(ulong ino, SuperBlock sb, KernelScheduler scheduler, GuestNetworkState? state)
     {
@@ -152,17 +157,31 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
 
     public async ValueTask<int> RecvAsync(LinuxFile file, FiberTask task, byte[] buffer, int flags, int maxBytes = -1)
     {
-        var recvLen = maxBytes > 0 ? Math.Min(maxBytes, buffer.Length) : buffer.Length;
-        if (recvLen <= 0) return 0;
+        var result = await RecvPacketAsync(file, task, buffer, flags, maxBytes);
+        if (result.CopiedBytes < 0)
+            return result.CopiedBytes;
+
+        return (flags & LinuxConstants.MSG_TRUNC) != 0 ? result.OriginalLength : result.CopiedBytes;
+    }
+
+    public async ValueTask<NetlinkRecvResult> RecvPacketAsync(LinuxFile file, FiberTask task, byte[] buffer, int flags,
+        int maxBytes = -1)
+    {
+        var recvLen = maxBytes >= 0 ? Math.Min(maxBytes, buffer.Length) : buffer.Length;
+        if (recvLen <= 0 && (flags & LinuxConstants.MSG_TRUNC) == 0)
+            return new NetlinkRecvResult(0, 0, 0);
+
         while (true)
         {
-            byte[]? message = null;
+            (byte[]? Data, uint MulticastGroup) packet = default;
             AsyncWaitQueue? waitQueue = null;
             using (EnterStateScope())
             {
                 if (_responses.Count > 0)
                 {
-                    message = _responses.Dequeue();
+                    packet = (flags & LinuxConstants.MSG_PEEK) != 0
+                        ? _responses.Peek()
+                        : _responses.Dequeue();
                     if (_responses.Count == 0)
                         _readWaitQueue.Reset();
                 }
@@ -172,22 +191,23 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
                 }
             }
 
-            if (message != null)
+            if (packet.Data != null)
             {
-                var copyLen = Math.Min(recvLen, message.Length);
-                message.AsSpan(0, copyLen).CopyTo(buffer);
-                return copyLen;
+                var copyLen = Math.Min(Math.Max(recvLen, 0), packet.Data.Length);
+                if (copyLen > 0)
+                    packet.Data.AsSpan(0, copyLen).CopyTo(buffer);
+                return new NetlinkRecvResult(copyLen, packet.Data.Length, packet.MulticastGroup);
             }
 
-            if ((file.Flags & FileFlags.O_NONBLOCK) != 0)
-                return -(int)Errno.EAGAIN;
+            if ((file.Flags & FileFlags.O_NONBLOCK) != 0 || (flags & LinuxConstants.MSG_DONTWAIT) != 0)
+                return new NetlinkRecvResult(-(int)Errno.EAGAIN, 0, 0);
 
             if (task.HasInterruptingPendingSignal())
-                return -(int)Errno.ERESTARTSYS;
+                return new NetlinkRecvResult(-(int)Errno.ERESTARTSYS, 0, 0);
 
             var result = await (waitQueue ?? _readWaitQueue).WaitInterruptiblyAsync(task);
             if (result == AwaitResult.Interrupted)
-                return -(int)Errno.ERESTARTSYS;
+                return new NetlinkRecvResult(-(int)Errno.ERESTARTSYS, 0, 0);
         }
     }
 
@@ -210,7 +230,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
             if (_responses.Count == 0)
                 return -(int)Errno.EAGAIN;
 
-            var message = _responses.Dequeue();
+            var (message, _) = _responses.Dequeue();
             if (_responses.Count == 0)
                 _readWaitQueue.Reset();
 
@@ -220,16 +240,91 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         }
     }
 
-    public override ValueTask<int> ReadV(Engine engine, LinuxFile file, FiberTask? task,
+    public override async ValueTask<int> ReadV(Engine engine, LinuxFile file, FiberTask? task,
         ArraySegment<Iovec> iovs, long offset, int flags)
     {
-        return ReadVViaHostBuffer(engine, file, task, iovs, offset, flags);
+        if (task == null)
+            return await ReadVViaHostBuffer(engine, file, task, iovs, offset, flags);
+
+        long totalLength = 0;
+        foreach (var iov in iovs)
+        {
+            if (iov.Len == 0) continue;
+            totalLength += iov.Len;
+            if (totalLength > MaxSocketBufferBytes)
+                totalLength = MaxSocketBufferBytes;
+        }
+
+        if (totalLength == 0 && (flags & LinuxConstants.MSG_TRUNC) == 0)
+            return 0;
+
+        var len = (int)totalLength;
+        var buffer = ArrayPool<byte>.Shared.Rent(len);
+        try
+        {
+            var result = await RecvPacketAsync(file, task, buffer, flags, len);
+            if (result.CopiedBytes < 0)
+                return result.CopiedBytes;
+
+            var copied = 0;
+            foreach (var iov in iovs)
+            {
+                if (iov.Len == 0 || copied >= result.CopiedBytes) continue;
+                var chunk = Math.Min((int)iov.Len, result.CopiedBytes - copied);
+                if (!engine.CopyToUser(iov.BaseAddr, buffer.AsSpan(copied, chunk)))
+                    return -(int)Errno.EFAULT;
+                copied += chunk;
+            }
+
+            return (flags & LinuxConstants.MSG_TRUNC) != 0 ? result.OriginalLength : result.CopiedBytes;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     public override ValueTask<int> WriteV(Engine engine, LinuxFile file, FiberTask? task,
         ArraySegment<Iovec> iovs, long offset, int flags)
     {
-        return WriteVViaHostBuffer(engine, file, task, iovs, offset, flags);
+        _ = file;
+        _ = offset;
+        _ = flags;
+
+        if (_state == null)
+            return ValueTask.FromResult(-(int)Errno.EOPNOTSUPP);
+
+        long totalLength = 0;
+        foreach (var iov in iovs)
+        {
+            if (iov.Len == 0) continue;
+            totalLength += iov.Len;
+            if (totalLength > MaxSocketBufferBytes)
+                return ValueTask.FromResult(-(int)Errno.EMSGSIZE);
+        }
+
+        if (totalLength == 0)
+            return ValueTask.FromResult(0);
+
+        var buffer = ArrayPool<byte>.Shared.Rent((int)totalLength);
+        try
+        {
+            var written = 0;
+            foreach (var iov in iovs)
+            {
+                if (iov.Len == 0) continue;
+                var chunkLen = (int)iov.Len;
+                if (!engine.CopyFromUser(iov.BaseAddr, buffer.AsSpan(written, chunkLen)))
+                    return ValueTask.FromResult(-(int)Errno.EFAULT);
+                written += chunkLen;
+            }
+
+            return ValueTask.FromResult(HandleWrite(task, buffer.AsSpan(0, written)));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     public override short Poll(LinuxFile file, short events)
@@ -290,6 +385,10 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
                         _sendBufferBytes = effective;
                     return 0;
                 }
+                case LinuxConstants.SO_PASSCRED:
+                    if (optval.Length < 4) return -(int)Errno.EINVAL;
+                    _passCred = BinaryPrimitives.ReadInt32LittleEndian(optval) != 0;
+                    return 0;
                 default:
                     return -(int)Errno.ENOPROTOOPT;
             }
@@ -322,6 +421,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
                 return 0;
             }
             case LinuxConstants.NETLINK_PKTINFO:
+            case LinuxConstants.NETLINK_NO_ENOBUFS:
                 return 0;
             default:
                 return -(int)Errno.ENOPROTOOPT;
@@ -354,6 +454,10 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
                 BinaryPrimitives.WriteInt32LittleEndian(optval, LinuxConstants.AF_NETLINK);
                 written = 4;
                 return 0;
+            case LinuxConstants.SO_PASSCRED:
+                BinaryPrimitives.WriteInt32LittleEndian(optval, _passCred ? 1 : 0);
+                written = 4;
+                return 0;
             default:
                 return -(int)Errno.ENOPROTOOPT;
         }
@@ -370,7 +474,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
             if ((groups & evt.MulticastGroup) == 0) return;
             message = BuildEventMessage(evt);
             if (message == null) return;
-            _responses.Enqueue(message);
+            _responses.Enqueue((message, evt.MulticastGroup));
         }
 
         _readWaitQueue.Set();
@@ -402,6 +506,9 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
             case LinuxConstants.RTM_NEWRULE:
             case LinuxConstants.RTM_DELRULE:
                 return evt.Rule == null ? null : BuildRuleMessage(evt.Rule, evt.MessageType, 0, 0, 0);
+            case LinuxConstants.RTM_NEWNEIGH:
+            case LinuxConstants.RTM_DELNEIGH:
+                return evt.Neighbor == null ? null : BuildNeighborMessage(evt.Neighbor, evt.MessageType, 0, 0, 0);
             default:
                 return null;
         }
@@ -437,7 +544,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
             using (EnterStateScope())
             {
                 foreach (var response in responses)
-                    _responses.Enqueue(response);
+                    _responses.Enqueue((response, 0));
                 waitQueue = _readWaitQueue;
             }
 
@@ -465,10 +572,13 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
             LinuxConstants.RTM_GETADDR => HandleGetAddr(msg, seq, pid, isDump, responses),
             LinuxConstants.RTM_GETROUTE => HandleGetRoute(msg, seq, pid, isDump, responses),
             LinuxConstants.RTM_GETRULE => HandleGetRule(msg, seq, pid, isDump, responses),
+            LinuxConstants.RTM_GETNEIGH => HandleGetNeigh(msg, seq, pid, isDump, responses),
             LinuxConstants.RTM_NEWROUTE => HandleNewRoute(task, msg, flags),
             LinuxConstants.RTM_DELROUTE => HandleDelRoute(task, msg),
             LinuxConstants.RTM_NEWRULE => HandleNewRule(task, msg, flags),
             LinuxConstants.RTM_DELRULE => HandleDelRule(task, msg),
+            LinuxConstants.RTM_NEWNEIGH => HandleNewNeigh(task, msg),
+            LinuxConstants.RTM_DELNEIGH => HandleDelNeigh(task, msg),
             LinuxConstants.RTM_NEWADDR => HandleNewAddr(task, msg),
             LinuxConstants.RTM_DELADDR => HandleDelAddr(task, msg),
             LinuxConstants.RTM_NEWLINK => HandleNewLink(task, msg),
@@ -513,11 +623,15 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
 
         if (isDump)
         {
-            foreach (var iface in _state.GetInterfaces())
+            var requestedFamily = msg.Length > 16 ? msg[16] : (byte)0;
+            if (requestedFamily == 0 || requestedFamily == LinuxConstants.AF_INET)
             {
-                if (iface.Ipv4Address == null) continue;
-                responses.Add(BuildAddrMessage(iface.Name, iface.IfIndex, iface.Ipv4Address,
-                    iface.Ipv4PrefixLength, LinuxConstants.RTM_NEWADDR, LinuxConstants.NLM_F_MULTI, seq, pid));
+                foreach (var iface in _state.GetInterfaces())
+                {
+                    if (iface.Ipv4Address == null) continue;
+                    responses.Add(BuildAddrMessage(iface.Name, iface.IfIndex, iface.Ipv4Address,
+                        iface.Ipv4PrefixLength, LinuxConstants.RTM_NEWADDR, LinuxConstants.NLM_F_MULTI, seq, pid));
+                }
             }
 
             responses.Add(BuildDone(seq));
@@ -542,9 +656,14 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         if (_state == null) return -(int)Errno.EOPNOTSUPP;
         if (!isDump) return -(int)Errno.EOPNOTSUPP;
 
+        var requestedFamily = msg.Length > 16 ? msg[16] : (byte)0;
         foreach (var route in _state.GetRoutes())
+        {
+            if (requestedFamily != 0 && route.Family != requestedFamily) continue;
             responses.Add(BuildRouteMessage(route, LinuxConstants.RTM_NEWROUTE, LinuxConstants.NLM_F_MULTI, seq,
                 pid));
+        }
+
         responses.Add(BuildDone(seq));
         return 0;
     }
@@ -554,9 +673,56 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         if (_state == null) return -(int)Errno.EOPNOTSUPP;
         if (!isDump) return -(int)Errno.EOPNOTSUPP;
 
+        var requestedFamily = msg.Length > 16 ? msg[16] : (byte)0;
         foreach (var rule in _state.GetRules())
+        {
+            if (requestedFamily != 0 && rule.Family != requestedFamily) continue;
             responses.Add(BuildRuleMessage(rule, LinuxConstants.RTM_NEWRULE, LinuxConstants.NLM_F_MULTI, seq, pid));
+        }
+
         responses.Add(BuildDone(seq));
+        return 0;
+    }
+
+    private int HandleGetNeigh(ReadOnlySpan<byte> msg, uint seq, uint pid, bool isDump, List<byte[]> responses)
+    {
+        if (_state == null) return -(int)Errno.EOPNOTSUPP;
+        if (!isDump) return -(int)Errno.EOPNOTSUPP;
+
+        var requestedFamily = msg.Length > 16 ? msg[16] : (byte)0;
+        foreach (var neigh in _state.GetNeighbors())
+        {
+            if (requestedFamily != 0 && neigh.Family != requestedFamily) continue;
+            responses.Add(BuildNeighborMessage(neigh, LinuxConstants.RTM_NEWNEIGH, LinuxConstants.NLM_F_MULTI, seq,
+                pid));
+        }
+
+        responses.Add(BuildDone(seq));
+        return 0;
+    }
+
+    private int HandleNewNeigh(FiberTask? task, ReadOnlySpan<byte> msg)
+    {
+        if (!HasNetAdmin(task)) return -(int)Errno.EPERM;
+        if (msg.Length < 16 + 12) return -(int)Errno.EINVAL;
+
+        var body = msg.Slice(16);
+        var family = body[0];
+        if (family != LinuxConstants.AF_INET) return -(int)Errno.EAFNOSUPPORT;
+
+        var ifindex = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(4, 4));
+        var attrs = ParseAttributes(msg, 16 + 12);
+        if (!attrs.TryGetValue(LinuxConstants.NDA_DST, out var dstAttr) || dstAttr.Length < 4)
+            return -(int)Errno.EINVAL;
+
+        var ip = new IPAddress(dstAttr.AsSpan(0, 4).ToArray());
+        return _state!.ProbeNeighbor(ifindex, ip);
+    }
+
+    private int HandleDelNeigh(FiberTask? task, ReadOnlySpan<byte> msg)
+    {
+        if (!HasNetAdmin(task)) return -(int)Errno.EPERM;
+        if (msg.Length < 16 + 12) return -(int)Errno.EINVAL;
         return 0;
     }
 
@@ -596,7 +762,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
     private int HandleNewRule(FiberTask? task, ReadOnlySpan<byte> msg, ushort flags)
     {
         if (!HasNetAdmin(task)) return -(int)Errno.EPERM;
-        if (!TryParseRule(msg, out var rule, out var parseError)) return parseError;
+        if (!TryParseRule(msg, isDelete: false, out var rule, out var parseError)) return parseError;
 
         var exclusive = (flags & LinuxConstants.NLM_F_EXCL) != 0;
         return _state!.AddRule(rule, exclusive);
@@ -605,7 +771,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
     private int HandleDelRule(FiberTask? task, ReadOnlySpan<byte> msg)
     {
         if (!HasNetAdmin(task)) return -(int)Errno.EPERM;
-        if (!TryParseRule(msg, out var rule, out var parseError)) return parseError;
+        if (!TryParseRule(msg, isDelete: true, out var rule, out var parseError)) return parseError;
         return _state!.DeleteRule(rule);
     }
 
@@ -618,9 +784,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         var iface = _state!.GetInterfaces().FirstOrDefault(i => i.IfIndex == ifindex);
         if (iface == null) return -(int)Errno.ENODEV;
 
-        var rc = _state.SetInterfaceAddress(iface.Name, address);
-        if (rc < 0) return rc;
-        return _state.SetInterfaceNetmask(iface.Name, GuestNetworkState.PrefixToNetmask(prefix));
+        return _state.SetInterfaceIpv4Address(iface.Name, address, prefix);
     }
 
     private int HandleDelAddr(FiberTask? task, ReadOnlySpan<byte> msg)
@@ -649,7 +813,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         var ifiChange = BinaryPrimitives.ReadUInt32LittleEndian(msg.Slice(16 + 12, 4));
         var attrs = ParseAttributes(msg, 16 + 16);
         var hasMtu = attrs.TryGetValue(LinuxConstants.IFLA_MTU, out var mtuAttr);
-        if (hasMtu && mtuAttr.Length < 4)
+        if (hasMtu && (mtuAttr == null || mtuAttr.Length < 4))
             return -(int)Errno.EINVAL;
         if (ifiChange == 0 && !hasMtu)
             return -(int)Errno.EOPNOTSUPP;
@@ -689,13 +853,21 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
 
         var body = msg.Slice(16);
         var family = body[0];
-        if (family != LinuxConstants.AF_INET)
+        if (family != LinuxConstants.AF_INET && family != LinuxConstants.AF_INET6)
         {
             error = -(int)Errno.EAFNOSUPPORT;
             return false;
         }
 
+        var addrLen = family == LinuxConstants.AF_INET6 ? 16 : 4;
+        var maxPrefixLen = addrLen * 8;
         var dstLen = body[1];
+        if (dstLen > maxPrefixLen)
+        {
+            error = -(int)Errno.EINVAL;
+            return false;
+        }
+
         var table = (int)body[4];
         var protocol = body[5];
         var scope = body[6];
@@ -709,25 +881,25 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         IPAddress? destination = null;
         if (dstLen > 0)
         {
-            if (!attrs.TryGetValue(LinuxConstants.RTA_DST, out var dstAttr) || dstAttr.Length < 4)
+            if (!attrs.TryGetValue(LinuxConstants.RTA_DST, out var dstAttr) || dstAttr.Length < addrLen)
             {
                 error = -(int)Errno.EINVAL;
                 return false;
             }
 
-            destination = new IPAddress(dstAttr.AsSpan(0, 4).ToArray());
+            destination = new IPAddress(dstAttr.AsSpan(0, addrLen).ToArray());
         }
 
         IPAddress? gateway = null;
         if (attrs.TryGetValue(LinuxConstants.RTA_GATEWAY, out var gwAttr))
         {
-            if (gwAttr.Length < 4)
+            if (gwAttr.Length < addrLen)
             {
                 error = -(int)Errno.EINVAL;
                 return false;
             }
 
-            gateway = new IPAddress(gwAttr.AsSpan(0, 4).ToArray());
+            gateway = new IPAddress(gwAttr.AsSpan(0, addrLen).ToArray());
         }
 
         var oif = 0;
@@ -740,6 +912,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
 
         route = new NetworkRouteEntry
         {
+            Family = family,
             Table = table == LinuxConstants.RT_TABLE_UNSPEC ? LinuxConstants.RT_TABLE_MAIN : table,
             Destination = destination,
             DestinationPrefixLength = dstLen,
@@ -754,7 +927,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         return true;
     }
 
-    private static bool TryParseRule(ReadOnlySpan<byte> msg, out NetworkRuleEntry rule, out int error)
+    private static bool TryParseRule(ReadOnlySpan<byte> msg, bool isDelete, out NetworkRuleEntry rule, out int error)
     {
         rule = null!;
         error = 0;
@@ -765,7 +938,8 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         }
 
         var body = msg.Slice(16);
-        if (body[0] != LinuxConstants.AF_INET)
+        var family = body[0];
+        if (family != LinuxConstants.AF_INET && family != LinuxConstants.AF_INET6)
         {
             error = -(int)Errno.EAFNOSUPPORT;
             return false;
@@ -791,15 +965,55 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         if (attrs.TryGetValue(LinuxConstants.FRA_FWMASK, out var maskAttr) && maskAttr.Length >= 4)
             fwMask = BinaryPrimitives.ReadUInt32LittleEndian(maskAttr);
 
+        string? iifName = attrs.TryGetValue(LinuxConstants.FRA_IIFNAME, out var iifAttr)
+            ? ParseIfNameAttr(iifAttr)
+            : null;
+        string? oifName = attrs.TryGetValue(LinuxConstants.FRA_OIFNAME, out var oifAttr)
+            ? ParseIfNameAttr(oifAttr)
+            : null;
+
+        uint? uidStart = null;
+        uint? uidEnd = null;
+        if (attrs.TryGetValue(LinuxConstants.FRA_UID_RANGE, out var uidAttr))
+        {
+            if (uidAttr.Length < 8)
+            {
+                error = -(int)Errno.EINVAL;
+                return false;
+            }
+
+            uidStart = BinaryPrimitives.ReadUInt32LittleEndian(uidAttr.AsSpan(0, 4));
+            uidEnd = BinaryPrimitives.ReadUInt32LittleEndian(uidAttr.AsSpan(4, 4));
+        }
+
+        var effectiveAction = action == 0 && !isDelete ? LinuxConstants.FR_ACT_TO_TBL : action;
+        var effectiveTable = !isDelete &&
+                             effectiveAction == LinuxConstants.FR_ACT_TO_TBL &&
+                             table == LinuxConstants.RT_TABLE_UNSPEC
+            ? LinuxConstants.RT_TABLE_MAIN
+            : table;
+
         rule = new NetworkRuleEntry
         {
+            Family = family,
             Priority = priority,
-            Table = table == LinuxConstants.RT_TABLE_UNSPEC ? LinuxConstants.RT_TABLE_MAIN : table,
+            Table = effectiveTable,
             FwMark = fwMark,
             FwMask = fwMask,
-            Action = action == 0 ? LinuxConstants.FR_ACT_TO_TBL : action
+            Action = effectiveAction,
+            InputInterfaceName = iifName,
+            OutputInterfaceName = oifName,
+            UidStart = uidStart,
+            UidEnd = uidEnd
         };
         return true;
+    }
+
+    private static string? ParseIfNameAttr(byte[] attr)
+    {
+        var nul = Array.IndexOf(attr, (byte)0);
+        var len = nul >= 0 ? nul : attr.Length;
+        return len == 0 ? null : Encoding.ASCII.GetString(attr, 0, len);
     }
 
     private static bool TryParseAddr(ReadOnlySpan<byte> msg, out int ifindex, out IPAddress address, out byte prefix,
@@ -869,11 +1083,12 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         var msg = new byte[Align4(totalLen)];
         WriteNlmsgHeader(msg, (uint)totalLen, type, flags, seq, pid);
         var off = 16;
-        msg[off] = LinuxConstants.AF_INET;
+        msg[off] = 0; // AF_UNSPEC (required by IpClientLinkObserver.java)
         msg[off + 1] = 0;
         BinaryPrimitives.WriteUInt16LittleEndian(msg.AsSpan(off + 2, 2), iface.HardwareType);
         BinaryPrimitives.WriteInt32LittleEndian(msg.AsSpan(off + 4, 4), iface.IfIndex);
-        BinaryPrimitives.WriteUInt32LittleEndian(msg.AsSpan(off + 8, 4), iface.Flags);
+        var ifiFlags = iface.Flags | ((iface.Flags & LinuxConstants.IFF_UP) != 0 ? LinuxConstants.IFF_LOWER_UP : 0u);
+        BinaryPrimitives.WriteUInt32LittleEndian(msg.AsSpan(off + 8, 4), ifiFlags);
         BinaryPrimitives.WriteUInt32LittleEndian(msg.AsSpan(off + 12, 4), 0xffffffffu);
         off += 16;
 
@@ -889,11 +1104,12 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
     private static byte[] BuildAddrMessage(string name, int ifindex, IPAddress address, byte prefix, ushort type,
         ushort flags, uint seq, uint pid)
     {
-        var attrs = new List<byte[]>(3)
+        var attrs = new List<byte[]>(4)
         {
             BuildAttr(LinuxConstants.IFA_LOCAL, address.GetAddressBytes()),
             BuildAttr(LinuxConstants.IFA_ADDRESS, address.GetAddressBytes()),
-            BuildAttr(LinuxConstants.IFA_LABEL, name + "\0")
+            BuildAttr(LinuxConstants.IFA_LABEL, name + "\0"),
+            BuildAttrU32(LinuxConstants.IFA_FLAGS, LinuxConstants.IFA_F_PERMANENT)
         };
 
         var payloadLen = 8 + attrs.Sum(a => a.Length);
@@ -903,7 +1119,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         var off = 16;
         msg[off] = LinuxConstants.AF_INET;
         msg[off + 1] = prefix;
-        msg[off + 2] = 0;
+        msg[off + 2] = (byte)LinuxConstants.IFA_F_PERMANENT;
         msg[off + 3] = string.Equals(name, "lo", StringComparison.Ordinal)
             ? LinuxConstants.RT_SCOPE_HOST
             : LinuxConstants.RT_SCOPE_UNIVERSE;
@@ -938,7 +1154,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         var msg = new byte[Align4(totalLen)];
         WriteNlmsgHeader(msg, (uint)totalLen, type, flags, seq, pid);
         var off = 16;
-        msg[off] = LinuxConstants.AF_INET;
+        msg[off] = route.Family;
         msg[off + 1] = route.DestinationPrefixLength;
         msg[off + 2] = 0;
         msg[off + 3] = 0;
@@ -960,20 +1176,31 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
 
     private static byte[] BuildRuleMessage(NetworkRuleEntry rule, ushort type, ushort flags, uint seq, uint pid)
     {
-        var attrs = new List<byte[]>(4)
+        var attrs = new List<byte[]>(7)
         {
-            BuildAttrU32(LinuxConstants.FRA_PRIORITY, (uint)rule.Priority),
-            BuildAttrU32(LinuxConstants.FRA_TABLE, (uint)rule.Table)
+            BuildAttrU32(LinuxConstants.FRA_PRIORITY, (uint)rule.Priority)
         };
+        if (rule.Table != 0) attrs.Add(BuildAttrU32(LinuxConstants.FRA_TABLE, (uint)rule.Table));
         if (rule.FwMark != 0) attrs.Add(BuildAttrU32(LinuxConstants.FRA_FWMARK, rule.FwMark));
         if (rule.FwMask != 0) attrs.Add(BuildAttrU32(LinuxConstants.FRA_FWMASK, rule.FwMask));
+        if (!string.IsNullOrEmpty(rule.InputInterfaceName))
+            attrs.Add(BuildAttr(LinuxConstants.FRA_IIFNAME, rule.InputInterfaceName + "\0"));
+        if (!string.IsNullOrEmpty(rule.OutputInterfaceName))
+            attrs.Add(BuildAttr(LinuxConstants.FRA_OIFNAME, rule.OutputInterfaceName + "\0"));
+        if (rule.UidStart.HasValue && rule.UidEnd.HasValue)
+        {
+            var uidRange = new byte[8];
+            BinaryPrimitives.WriteUInt32LittleEndian(uidRange.AsSpan(0, 4), rule.UidStart.Value);
+            BinaryPrimitives.WriteUInt32LittleEndian(uidRange.AsSpan(4, 4), rule.UidEnd.Value);
+            attrs.Add(BuildAttr(LinuxConstants.FRA_UID_RANGE, uidRange));
+        }
 
         var payloadLen = 12 + attrs.Sum(a => a.Length);
         var totalLen = 16 + payloadLen;
         var msg = new byte[Align4(totalLen)];
         WriteNlmsgHeader(msg, (uint)totalLen, type, flags, seq, pid);
         var off = 16;
-        msg[off] = LinuxConstants.AF_INET;
+        msg[off] = rule.Family;
         msg[off + 1] = 0;
         msg[off + 2] = 0;
         msg[off + 3] = 0;
@@ -982,6 +1209,40 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         msg[off + 6] = 0;
         msg[off + 7] = (byte)rule.Action;
         BinaryPrimitives.WriteUInt32LittleEndian(msg.AsSpan(off + 8, 4), 0);
+        off += 12;
+
+        foreach (var attr in attrs)
+        {
+            attr.CopyTo(msg, off);
+            off += attr.Length;
+        }
+
+        return msg.AsSpan(0, totalLen).ToArray();
+    }
+
+    private static byte[] BuildNeighborMessage(NetworkNeighborEntry neighbor, ushort type, ushort flags, uint seq,
+        uint pid)
+    {
+        var attrs = new List<byte[]>(2)
+        {
+            BuildAttr(LinuxConstants.NDA_DST, neighbor.Address.GetAddressBytes())
+        };
+        if (neighbor.LinkLayerAddress.Length > 0)
+            attrs.Add(BuildAttr(LinuxConstants.NDA_LLADDR, neighbor.LinkLayerAddress));
+
+        var payloadLen = 12 + attrs.Sum(a => a.Length);
+        var totalLen = 16 + payloadLen;
+        var msg = new byte[Align4(totalLen)];
+        WriteNlmsgHeader(msg, (uint)totalLen, type, flags, seq, pid);
+        var off = 16;
+        msg[off] = neighbor.Family;
+        msg[off + 1] = 0;
+        msg[off + 2] = 0;
+        msg[off + 3] = 0;
+        BinaryPrimitives.WriteInt32LittleEndian(msg.AsSpan(off + 4, 4), neighbor.IfIndex);
+        BinaryPrimitives.WriteUInt16LittleEndian(msg.AsSpan(off + 8, 2), neighbor.State);
+        msg[off + 10] = neighbor.Flags;
+        msg[off + 11] = neighbor.Type;
         off += 12;
 
         foreach (var attr in attrs)

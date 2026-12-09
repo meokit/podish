@@ -51,12 +51,12 @@ public sealed class GuestNetworkInterface
     }
 }
 
-/// <summary>One IPv4 route in a guest routing table.</summary>
+/// <summary>One IPv4 or IPv6 route in a guest routing table.</summary>
 public sealed class NetworkRouteEntry
 {
     public int Table { get; init; } = LinuxConstants.RT_TABLE_MAIN;
 
-    /// <summary>Null means the default route (0.0.0.0/0).</summary>
+    /// <summary>Null means the default route (0.0.0.0/0 or ::/0).</summary>
     public IPAddress? Destination { get; init; }
 
     public byte DestinationPrefixLength { get; init; }
@@ -68,7 +68,7 @@ public sealed class NetworkRouteEntry
     public byte Protocol { get; init; } = LinuxConstants.RTPROT_KERNEL;
     public uint Flags { get; init; }
 
-    public byte Family => LinuxConstants.AF_INET;
+    public byte Family { get; init; } = LinuxConstants.AF_INET;
 
     public NetworkRouteEntry Clone()
     {
@@ -83,20 +83,23 @@ public sealed class NetworkRouteEntry
             Scope = Scope,
             Type = Type,
             Protocol = Protocol,
-            Flags = Flags
+            Flags = Flags,
+            Family = Family
         };
     }
 
     /// <summary>
     ///     Identity used by RTM_DELROUTE: the attributes a caller normally echoes back from a
-    ///     dump. Linux matches on destination/table/metric/oif rather than the full attribute set.
+    ///     dump. Linux matches on family/destination/table/metric/oif/type rather than the full attribute set.
     /// </summary>
     internal bool MatchesKey(NetworkRouteEntry other)
     {
-        return Table == other.Table &&
+        return Family == other.Family &&
+               Table == other.Table &&
                DestinationPrefixLength == other.DestinationPrefixLength &&
                OutputInterfaceIndex == other.OutputInterfaceIndex &&
                Priority == other.Priority &&
+               Type == other.Type &&
                AddressEquals(Destination, other.Destination) &&
                AddressEquals(Gateway, other.Gateway);
     }
@@ -108,7 +111,7 @@ public sealed class NetworkRouteEntry
     }
 }
 
-/// <summary>One IPv4 routing rule (fib_rule) entry.</summary>
+/// <summary>One IPv4 or IPv6 routing rule (fib_rule) entry.</summary>
 public sealed class NetworkRuleEntry
 {
     public int Priority { get; init; }
@@ -116,8 +119,11 @@ public sealed class NetworkRuleEntry
     public uint FwMark { get; init; }
     public uint FwMask { get; init; }
     public int Action { get; init; } = LinuxConstants.FR_ACT_TO_TBL;
-
-    public byte Family => LinuxConstants.AF_INET;
+    public byte Family { get; init; } = LinuxConstants.AF_INET;
+    public string? InputInterfaceName { get; init; }
+    public string? OutputInterfaceName { get; init; }
+    public uint? UidStart { get; init; }
+    public uint? UidEnd { get; init; }
 
     public NetworkRuleEntry Clone()
     {
@@ -127,17 +133,67 @@ public sealed class NetworkRuleEntry
             Table = Table,
             FwMark = FwMark,
             FwMask = FwMask,
-            Action = Action
+            Action = Action,
+            Family = Family,
+            InputInterfaceName = InputInterfaceName,
+            OutputInterfaceName = OutputInterfaceName,
+            UidStart = UidStart,
+            UidEnd = UidEnd
         };
     }
 
     internal bool MatchesKey(NetworkRuleEntry other)
     {
-        return Priority == other.Priority &&
+        return Family == other.Family &&
+               Priority == other.Priority &&
                Table == other.Table &&
                FwMark == other.FwMark &&
                FwMask == other.FwMask &&
-               Action == other.Action;
+               Action == other.Action &&
+               string.Equals(InputInterfaceName, other.InputInterfaceName, StringComparison.Ordinal) &&
+               string.Equals(OutputInterfaceName, other.OutputInterfaceName, StringComparison.Ordinal) &&
+               UidStart == other.UidStart &&
+               UidEnd == other.UidEnd;
+    }
+
+    internal bool MatchesDeleteFilter(NetworkRuleEntry filter)
+    {
+        return Family == filter.Family &&
+               Priority == filter.Priority &&
+               (filter.Table == 0 || Table == filter.Table) &&
+               FwMark == filter.FwMark &&
+               FwMask == filter.FwMask &&
+               (filter.Action == 0 || Action == filter.Action) &&
+               string.Equals(InputInterfaceName, filter.InputInterfaceName, StringComparison.Ordinal) &&
+               string.Equals(OutputInterfaceName, filter.OutputInterfaceName, StringComparison.Ordinal) &&
+               UidStart == filter.UidStart &&
+               UidEnd == filter.UidEnd;
+    }
+}
+
+/// <summary>Neighbor (ARP/ND) entry used by NETLINK_ROUTE neighbor events.</summary>
+public sealed class NetworkNeighborEntry
+{
+    public byte Family { get; init; } = LinuxConstants.AF_INET;
+    public int IfIndex { get; init; }
+    public required IPAddress Address { get; init; }
+    public byte[] LinkLayerAddress { get; init; } = [];
+    public ushort State { get; init; } = LinuxConstants.NUD_REACHABLE;
+    public byte Flags { get; init; }
+    public byte Type { get; init; } = LinuxConstants.RTN_UNICAST;
+
+    public NetworkNeighborEntry Clone()
+    {
+        return new NetworkNeighborEntry
+        {
+            Family = Family,
+            IfIndex = IfIndex,
+            Address = Address,
+            LinkLayerAddress = (byte[])LinkLayerAddress.Clone(),
+            State = State,
+            Flags = Flags,
+            Type = Type
+        };
     }
 }
 
@@ -149,7 +205,8 @@ public readonly record struct GuestNetworkEvent(
     IPAddress? Address,
     byte PrefixLength,
     NetworkRouteEntry? Route,
-    NetworkRuleEntry? Rule);
+    NetworkRuleEntry? Rule,
+    NetworkNeighborEntry? Neighbor = null);
 
 public interface IGuestNetworkListener
 {
@@ -355,6 +412,28 @@ public sealed class GuestNetworkState
         if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
             return -(int)Errno.EINVAL;
 
+        if (address.Equals(IPAddress.Any))
+        {
+            GuestNetworkEvent? clearEvt = null;
+            lock (_gate)
+            {
+                var iface = FindInterface(name);
+                if (iface == null) return -(int)Errno.ENODEV;
+                if (iface.Ipv4Address == null) return 0;
+
+                var previous = iface.Ipv4Address;
+                var prevPrefix = iface.Ipv4PrefixLength;
+                iface.Ipv4Address = null;
+                iface.Ipv4PrefixLength = 0;
+                _generation++;
+                clearEvt = new GuestNetworkEvent(LinuxConstants.RTM_DELADDR,
+                    LinuxConstants.RTMGRP_IPV4_IFADDR, iface.ToSnapshot(), previous, prevPrefix, null, null);
+            }
+
+            if (clearEvt.HasValue) Notify(clearEvt.Value);
+            return 0;
+        }
+
         List<GuestNetworkEvent> events = [];
         lock (_gate)
         {
@@ -368,6 +447,35 @@ public sealed class GuestNetworkState
                     iface.Ipv4PrefixLength, null, null));
 
             iface.Ipv4Address = address;
+            _generation++;
+            events.Add(new GuestNetworkEvent(LinuxConstants.RTM_NEWADDR,
+                LinuxConstants.RTMGRP_IPV4_IFADDR, iface.ToSnapshot(), iface.Ipv4Address,
+                iface.Ipv4PrefixLength, null, null));
+        }
+
+        foreach (var evt in events) Notify(evt);
+        return 0;
+    }
+
+    public int SetInterfaceIpv4Address(string name, IPAddress address, byte prefixLength)
+    {
+        if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork || prefixLength > 32)
+            return -(int)Errno.EINVAL;
+
+        List<GuestNetworkEvent> events = [];
+        lock (_gate)
+        {
+            var iface = FindInterface(name);
+            if (iface == null) return -(int)Errno.ENODEV;
+            if (Equals(iface.Ipv4Address, address) && iface.Ipv4PrefixLength == prefixLength) return 0;
+
+            if (iface.Ipv4Address != null)
+                events.Add(new GuestNetworkEvent(LinuxConstants.RTM_DELADDR,
+                    LinuxConstants.RTMGRP_IPV4_IFADDR, iface.ToSnapshot(), iface.Ipv4Address,
+                    iface.Ipv4PrefixLength, null, null));
+
+            iface.Ipv4Address = address;
+            iface.Ipv4PrefixLength = prefixLength;
             _generation++;
             events.Add(new GuestNetworkEvent(LinuxConstants.RTM_NEWADDR,
                 LinuxConstants.RTMGRP_IPV4_IFADDR, iface.ToSnapshot(), iface.Ipv4Address,
@@ -395,10 +503,12 @@ public sealed class GuestNetworkState
                 return -(int)Errno.EADDRNOTAVAIL;
 
             var previous = iface.Ipv4Address;
+            var prevPrefix = iface.Ipv4PrefixLength;
             iface.Ipv4Address = null;
+            iface.Ipv4PrefixLength = 0;
             _generation++;
             evt = new GuestNetworkEvent(LinuxConstants.RTM_DELADDR,
-                LinuxConstants.RTMGRP_IPV4_IFADDR, iface.ToSnapshot(), previous, iface.Ipv4PrefixLength, null, null);
+                LinuxConstants.RTMGRP_IPV4_IFADDR, iface.ToSnapshot(), previous, prevPrefix, null, null);
         }
 
         Notify(evt);
@@ -410,7 +520,7 @@ public sealed class GuestNetworkState
         if (!TryNetmaskToPrefix(netmask, out var prefix))
             return -(int)Errno.EINVAL;
 
-        GuestNetworkEvent evt;
+        GuestNetworkEvent? evt = null;
         lock (_gate)
         {
             var iface = FindInterface(name);
@@ -418,11 +528,12 @@ public sealed class GuestNetworkState
             if (iface.Ipv4PrefixLength == prefix) return 0;
             iface.Ipv4PrefixLength = prefix;
             _generation++;
-            evt = new GuestNetworkEvent(LinuxConstants.RTM_NEWADDR,
-                LinuxConstants.RTMGRP_IPV4_IFADDR, iface.ToSnapshot(), iface.Ipv4Address, prefix, null, null);
+            if (iface.Ipv4Address != null)
+                evt = new GuestNetworkEvent(LinuxConstants.RTM_NEWADDR,
+                    LinuxConstants.RTMGRP_IPV4_IFADDR, iface.ToSnapshot(), iface.Ipv4Address, prefix, null, null);
         }
 
-        Notify(evt);
+        if (evt.HasValue) Notify(evt.Value);
         return 0;
     }
 
@@ -450,6 +561,7 @@ public sealed class GuestNetworkState
     {
         ArgumentNullException.ThrowIfNull(route);
         GuestNetworkEvent evt;
+        var mcastGroup = route.Family == LinuxConstants.AF_INET ? LinuxConstants.RTMGRP_IPV4_ROUTE : 0u;
         lock (_gate)
         {
             if (exclusive && _routes.Any(r => r.MatchesKey(route)))
@@ -458,7 +570,7 @@ public sealed class GuestNetworkState
             _routes.Add(route.Clone());
             _generation++;
             evt = new GuestNetworkEvent(LinuxConstants.RTM_NEWROUTE,
-                LinuxConstants.RTMGRP_IPV4_ROUTE, null, null, 0, route.Clone(), null);
+                mcastGroup, null, null, 0, route.Clone(), null);
         }
 
         Notify(evt);
@@ -469,6 +581,7 @@ public sealed class GuestNetworkState
     {
         ArgumentNullException.ThrowIfNull(route);
         GuestNetworkEvent evt;
+        var mcastGroup = route.Family == LinuxConstants.AF_INET ? LinuxConstants.RTMGRP_IPV4_ROUTE : 0u;
         lock (_gate)
         {
             var index = _routes.FindIndex(r => r.MatchesKey(route));
@@ -478,7 +591,7 @@ public sealed class GuestNetworkState
             _routes.RemoveAt(index);
             _generation++;
             evt = new GuestNetworkEvent(LinuxConstants.RTM_DELROUTE,
-                LinuxConstants.RTMGRP_IPV4_ROUTE, null, null, 0, removed.Clone(), null);
+                mcastGroup, null, null, 0, removed.Clone(), null);
         }
 
         Notify(evt);
@@ -489,6 +602,7 @@ public sealed class GuestNetworkState
     {
         ArgumentNullException.ThrowIfNull(rule);
         GuestNetworkEvent evt;
+        var mcastGroup = rule.Family == LinuxConstants.AF_INET ? LinuxConstants.RTMGRP_IPV4_RULE : 0u;
         lock (_gate)
         {
             if (exclusive && _rules.Any(r => r.MatchesKey(rule)))
@@ -498,7 +612,7 @@ public sealed class GuestNetworkState
             _rules.Sort((a, b) => a.Priority.CompareTo(b.Priority));
             _generation++;
             evt = new GuestNetworkEvent(LinuxConstants.RTM_NEWRULE,
-                LinuxConstants.RTMGRP_IPV4_RULE, null, null, 0, null, rule.Clone());
+                mcastGroup, null, null, 0, null, rule.Clone());
         }
 
         Notify(evt);
@@ -509,20 +623,84 @@ public sealed class GuestNetworkState
     {
         ArgumentNullException.ThrowIfNull(rule);
         GuestNetworkEvent evt;
+        var mcastGroup = rule.Family == LinuxConstants.AF_INET ? LinuxConstants.RTMGRP_IPV4_RULE : 0u;
         lock (_gate)
         {
-            var index = _rules.FindIndex(r => r.MatchesKey(rule));
-            if (index < 0) return -(int)Errno.ESRCH;
+            var index = _rules.FindIndex(r => r.MatchesDeleteFilter(rule));
+            if (index < 0) return -(int)Errno.ENOENT;
 
             var removed = _rules[index];
             _rules.RemoveAt(index);
             _generation++;
             evt = new GuestNetworkEvent(LinuxConstants.RTM_DELRULE,
-                LinuxConstants.RTMGRP_IPV4_RULE, null, null, 0, null, removed.Clone());
+                mcastGroup, null, null, 0, null, removed.Clone());
         }
 
         Notify(evt);
         return 0;
+    }
+
+    public IReadOnlyList<NetworkNeighborEntry> GetNeighbors()
+    {
+        lock (_gate)
+        {
+            var result = new List<NetworkNeighborEntry>();
+            if (SourceMode != NetworkMode.Private) return result;
+            foreach (var iface in _interfaces)
+            {
+                if (iface.IfIndex <= 1 || iface.Ipv4Address == null) continue;
+                var gateway = DeriveGateway(iface.Ipv4Address, iface.Ipv4PrefixLength);
+                if (gateway == null) continue;
+                result.Add(BuildVirtualNeighbor(iface.IfIndex, gateway, iface));
+            }
+
+            return result;
+        }
+    }
+
+    public int ProbeNeighbor(int ifIndex, IPAddress ip)
+    {
+        ArgumentNullException.ThrowIfNull(ip);
+        if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+            return -(int)Errno.EAFNOSUPPORT;
+
+        GuestNetworkEvent evt;
+        lock (_gate)
+        {
+            var iface = _interfaces.FirstOrDefault(i => i.IfIndex == ifIndex);
+            if (iface == null) return -(int)Errno.ENODEV;
+            var neighbor = BuildVirtualNeighbor(ifIndex, ip, iface);
+            evt = new GuestNetworkEvent(LinuxConstants.RTM_NEWNEIGH,
+                LinuxConstants.RTMGRP_NEIGH, null, null, 0, null, null, neighbor);
+        }
+
+        Notify(evt);
+        return 0;
+    }
+
+    private static NetworkNeighborEntry BuildVirtualNeighbor(int ifIndex, IPAddress ip, GuestNetworkInterface iface)
+    {
+        byte[] mac;
+        if (iface.Ipv4Address != null && iface.Ipv4Address.Equals(ip) && iface.MacAddress.Length == 6)
+        {
+            mac = (byte[])iface.MacAddress.Clone();
+        }
+        else
+        {
+            var bytes = ip.GetAddressBytes();
+            mac = [0x02, 0x42, bytes[0], bytes[1], bytes[2], bytes[3]];
+        }
+
+        return new NetworkNeighborEntry
+        {
+            Family = LinuxConstants.AF_INET,
+            IfIndex = ifIndex,
+            Address = ip,
+            LinkLayerAddress = mac,
+            State = LinuxConstants.NUD_REACHABLE,
+            Flags = 0,
+            Type = LinuxConstants.RTN_UNICAST
+        };
     }
 
     public static IPAddress PrefixToNetmask(byte prefixLen)
@@ -572,7 +750,7 @@ public sealed class GuestNetworkState
         return new IPAddress(result);
     }
 
-    private static IPAddress? DeriveGateway(IPAddress address, byte prefixLength)
+    internal static IPAddress? DeriveGateway(IPAddress address, byte prefixLength)
     {
         if (prefixLength >= 31) return null;
 
