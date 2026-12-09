@@ -1,5 +1,7 @@
 # Podish control-plane diagnostic (standalone Go WebAssembly)
 
+**NON-SHIPPING QUALIFICATION PROBE — reference/oracle only.**
+
 This is an explicitly invoked, loopback-only browser probe. It reuses the
 pinned official Tailscale controlbase/TS2021 libraries for Noise IK and the
 encrypted connection, plus HTTP/2 over that connection. It is not part of

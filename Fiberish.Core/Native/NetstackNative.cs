@@ -55,6 +55,9 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_wg_tick")]
     internal static unsafe partial int WgTick(nuint handle, byte* output, nuint capacity, out nuint written);
 
+    [LibraryImport(LibName, EntryPoint = "fiber_control_codec_self_test")]
+    internal static partial int ControlCodecSelfTest();
+
     [LibraryImport(LibName, EntryPoint = "fiber_wg_self_test")]
     internal static partial int WgSelfTest();
 

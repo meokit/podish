@@ -20,6 +20,8 @@ printf '%s  %s\n' "$SHA" "$D/headscale" | shasum -a 256 -c
 if [ ! -f "$D/cert.pem" ] || [ ! -f "$D/tls.key" ]; then
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 \
     -subj /CN=localhost -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+    -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=critical,digitalSignature" \
+    -addext "extendedKeyUsage=serverAuth" \
     -keyout "$D/tls.key" -out "$D/cert.pem" >"$D/cert-create.log" 2>&1
 fi
 cat > "$D/config.yaml" <<CONFIG

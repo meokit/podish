@@ -26,7 +26,8 @@ the system Tailscale daemon).
 
 ## Full Chrome control-plane qualification
 
-The standalone module `Podish.ControlProbe` is built with the installed Go
+**Non-shipping qualification probe / oracle only:** the standalone module
+`Podish.ControlProbe` does not participate in the product build. It is built with the installed Go
 toolchain (1.25.6 tested, `GOTOOLCHAIN=local`). It does not alter the CoreCLR
 product build. The test page uses process-local Chrome certificate-error
 override solely for this self-signed fixture. The public Noise control key
@@ -46,3 +47,30 @@ OS Tailscale daemon), plus distinct failed/pending registration attempts.
 Re-running against an existing SQLite database retains old registered
 nodes; both newly created nodes must appear in each other's netmap.
 Use a fresh fixture directory if exactly two nodes are required.
+
+## Rust Native control codec qualification
+
+The Rust ignored integration test exercises the same sans-I/O Noise/HTTP/2
+codec linked into the Browser static library. It uses the isolated localhost
+fixture only; native TLS and WebSocket dependencies are test-only.
+Seed at least one registered peer using the Go oracle above before running.
+
+The fixture certificate now explicitly declares serverAuth EKU and leaf
+constraints. If a previously generated certificate lacks these, stop the
+fixture and move its two TLS files into a private backup (keep the SQLite
+and Noise keys); the next start will regenerate the certificate. Do not
+install it into the system trust store.
+
+```sh
+tests/tailnet/start-headscale.sh
+curl -fsS --cacert /tmp/podish-tailnet/cert.pem \
+  'https://localhost:18443/key?v=131' > /tmp/podish-tailnet/control-key-public.json
+cargo +stable test --locked --manifest-path Fiberish.Netstack/Cargo.toml \
+  control_native_headscale -- --ignored --nocapture
+tests/tailnet/stop.sh
+```
+
+The test reads the fixture credential privately, verifies the TLS leaf and
+Noise server public key, and prints only authorization results and public
+netmap fields. It creates a temporary identity on each run; it does not
+persist node private keys or connect the guest/data plane.
