@@ -98,8 +98,9 @@ public partial class SyscallManager
                 return -(int)Errno.ESOCKTNOSUPPORT;
             }
 
-            var inode = new NetstackSocketInode(0, MemfdSuperBlock, GetOrCreatePrivateNetNamespace(),
-                sockType, af);
+            var ns = GetOrCreatePrivateNetNamespace();
+            var inode = new NetstackSocketInode(0, MemfdSuperBlock, ns, sockType, af,
+                ns.Transport == NetworkNamespaceTransport.Tunnel ? GuestNetworkState : null);
             var fileFlags = FileFlags.O_RDWR;
             if ((type & LinuxConstants.SOCK_NONBLOCK) != 0) fileFlags |= FileFlags.O_NONBLOCK;
             if ((type & LinuxConstants.SOCK_CLOEXEC) != 0) fileFlags |= FileFlags.O_CLOEXEC;

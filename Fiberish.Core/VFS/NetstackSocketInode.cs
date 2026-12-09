@@ -33,6 +33,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private const int MaxEgressDatagramSockets = 32;
 
     private readonly LoopbackNetNamespace _namespace;
+    private readonly GuestNetworkState? _tunnelRoutes;
     private readonly AddressFamily _addressFamily;
     private readonly SocketType _socketType;
     private readonly Lock _edgeWaitGate = new();
@@ -72,11 +73,16 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private bool _egressErrorLatched;
 
     public NetstackSocketInode(ulong ino, SuperBlock sb, LoopbackNetNamespace @namespace, SocketType socketType,
-        AddressFamily addressFamily = AddressFamily.InterNetwork)
+        AddressFamily addressFamily = AddressFamily.InterNetwork, GuestNetworkState? tunnelRoutes = null)
     {
+        if (@namespace.Transport == NetworkNamespaceTransport.Tunnel &&
+            (tunnelRoutes == null || !ReferenceEquals(tunnelRoutes.SourceNamespace, @namespace)))
+            throw new ArgumentException("Tunnel sockets require the route table of their namespace.", nameof(tunnelRoutes));
+
         Ino = ino;
         SuperBlock = sb;
         _namespace = @namespace;
+        _tunnelRoutes = tunnelRoutes;
         _addressFamily = addressFamily;
         _socketType = socketType;
         Type = InodeType.Socket;
@@ -84,8 +90,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     }
 
     private NetstackSocketInode(ulong ino, SuperBlock sb, LoopbackNetNamespace @namespace,
-        LoopbackNetNamespace.TcpStreamSocket stream, AddressFamily addressFamily)
-        : this(ino, sb, @namespace, SocketType.Stream, addressFamily)
+        LoopbackNetNamespace.TcpStreamSocket stream, AddressFamily addressFamily, GuestNetworkState? tunnelRoutes)
+        : this(ino, sb, @namespace, SocketType.Stream, addressFamily, tunnelRoutes)
     {
         _stream = stream;
     }
@@ -628,7 +634,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         DriveAndNotify();
         if (!_listener.AcceptPending)
             ClearEdgeBits(PollEvents.POLLIN);
-        var newIno = new NetstackSocketInode(0, SuperBlock, _namespace, accepted, _addressFamily);
+        var newIno = new NetstackSocketInode(0, SuperBlock, _namespace, accepted, _addressFamily, _tunnelRoutes);
         CopyInheritedOptionsTo(newIno);
         return new AcceptedSocketResult(0, newIno, FormatSocketEndPoint(newIno.RemoteEndPoint));
     }
@@ -1121,9 +1127,12 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
     private async ValueTask<int> ConnectAsyncImpl(LinuxFile file, FiberTask task, IPEndPoint endpoint)
     {
+        var routeRc = ResolveOutbound(endpoint.Address, out var egressRoute);
+        if (routeRc != 0) return routeRc;
+
         if (_socketType == SocketType.Dgram)
         {
-            if (!IsLocalDestination(endpoint.Address))
+            if (egressRoute)
             {
                 var egressRc = ConnectEgressDatagram(task, endpoint);
                 if (egressRc != 0) return egressRc;
@@ -1148,7 +1157,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
         if (_socketType != SocketType.Stream)
             return -(int)Errno.EOPNOTSUPP;
-        if (!IsLocalDestination(endpoint.Address))
+        if (egressRoute)
             return await ConnectEgressAsync(file, task, endpoint);
         if (_stream != null)
         {
@@ -1205,7 +1214,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         // A cork owns its route, including when the first MSG_MORE send has zero bytes.
         // Later sendto destinations must not redirect data already acknowledged to the caller.
         endpoint = _pendingDatagramPeer ?? endpoint;
-        var egressRoute = !IsLocalDestination(endpoint.Address);
+        var routeRc = ResolveOutbound(endpoint.Address, out var egressRoute);
+        if (routeRc != 0) return routeRc;
         var hostEndpoint = endpoint;
         if (egressRoute)
         {
@@ -1366,9 +1376,10 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         remoteEndPoint = null;
 
         var connected = _connectedDatagramPeer;
-        var connectedIsLocal = connected == null || IsLocalDestination(connected.Address);
+        var tunnel = _namespace.Transport == NetworkNamespaceTransport.Tunnel;
+        var connectedIsLocal = tunnel || connected == null || IsLocalDestination(connected.Address);
         var allowUdp = _udp != null && connectedIsLocal;
-        var allowEgress = connected == null || !connectedIsLocal;
+        var allowEgress = !tunnel && (connected == null || !connectedIsLocal);
         var egressCount = allowEgress ? _egressDatagrams.Count : 0;
         var total = (allowUdp ? 1 : 0) + egressCount;
         if (total == 0) return -(int)Errno.EAGAIN;
@@ -1806,6 +1817,24 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                address.Equals(_namespace.PrivateIpv4Address);
     }
 
+    private int ResolveOutbound(IPAddress address, out bool egressRoute)
+    {
+        egressRoute = false;
+        if (_namespace.Transport == NetworkNamespaceTransport.Nat)
+        {
+            egressRoute = !IsLocalDestination(address);
+            return 0;
+        }
+
+        // Raw-IP tunnel traffic is never eligible for host NAT. Resolve on
+        // each send/connect against the live namespace table, not the caller's
+        // current process (an fd may have been shared with another process).
+        var route = _tunnelRoutes?.LookupIpv4Route(NormalizeConnectAddress(address));
+        return route?.Type is LinuxConstants.RTN_UNICAST or LinuxConstants.RTN_LOCAL or LinuxConstants.RTN_BROADCAST
+            ? 0
+            : -(int)Errno.ENETUNREACH;
+    }
+
     /// <summary>
     ///     Destinations that stay inside the private namespace and are always served by smoltcp:
     ///     loopback, <c>0.0.0.0</c> and the container private address. Everything else is an egress
@@ -1867,6 +1896,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
     private int ConnectEgressDatagram(FiberTask task, IPEndPoint endpoint)
     {
+        if (_namespace.Transport != NetworkNamespaceTransport.Nat)
+            return -(int)Errno.ENETUNREACH;
         var rc = _namespace.EgressPolicy.Evaluate(endpoint.Address, endpoint.Port, _socketMark, task.Process,
             out var hostEndpoint);
         if (rc != 0) return rc;
@@ -1892,6 +1923,12 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private PrivateEgressDatagram? GetOrCreateEgressDatagram(IPEndPoint guestEndpoint, IPEndPoint hostEndpoint,
         out int rc)
     {
+        if (_namespace.Transport != NetworkNamespaceTransport.Nat)
+        {
+            rc = -(int)Errno.ENETUNREACH;
+            return null;
+        }
+
         rc = 0;
         foreach (var existing in _egressDatagrams)
             if (existing.GuestEndPoint.Equals(guestEndpoint))
@@ -1912,6 +1949,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
     private async ValueTask<int> ConnectEgressAsync(LinuxFile file, FiberTask task, IPEndPoint endpoint)
     {
+        if (_namespace.Transport != NetworkNamespaceTransport.Nat)
+            return -(int)Errno.ENETUNREACH;
         if (_egressStream != null)
         {
             if (!_egressStream.IsConnectSettled)

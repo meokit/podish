@@ -6,6 +6,12 @@ using Timer = Fiberish.Core.Timer;
 
 namespace Fiberish.Core.Net;
 
+public enum NetworkNamespaceTransport
+{
+    Nat,
+    Tunnel
+}
+
 public sealed class LoopbackNetNamespace : IDisposable
 {
     private static readonly NetstackNative.NetnsNotifyCallback NotifyThunk = OnNetnsNotify;
@@ -17,15 +23,20 @@ public sealed class LoopbackNetNamespace : IDisposable
     private readonly Dictionary<KernelScheduler, PollPump> _pumps = [];
     private int _pumpCount;
 
-    private LoopbackNetNamespace(ulong handle, uint ipv4Be, byte prefixLen)
+    private LoopbackNetNamespace(ulong handle, uint ipv4Be, byte prefixLen,
+        NetworkNamespaceTransport transport, ushort mtu)
     {
         Handle = handle;
         Ipv4AddressBe = ipv4Be;
         PrefixLength = prefixLen;
+        Transport = transport;
+        Mtu = mtu;
     }
 
     public uint Ipv4AddressBe { get; }
     public byte PrefixLength { get; }
+    public NetworkNamespaceTransport Transport { get; }
+    public ushort Mtu { get; }
     public ulong Handle { get; private set; }
 
     public IPAddress PrivateIpv4Address => new([
@@ -72,6 +83,20 @@ public sealed class LoopbackNetNamespace : IDisposable
         if (handle == 0)
             throw new InvalidOperationException("Failed to create loopback net namespace.");
 
+        return FromHandle(handle, NetworkNamespaceTransport.Nat, 1500);
+    }
+
+    public static LoopbackNetNamespace CreateTunnel(uint ipv4Be, byte prefixLen, ushort mtu)
+    {
+        var handle = NetstackNative.CreateTunnel(ipv4Be, prefixLen, mtu);
+        if (handle == 0)
+            throw new InvalidOperationException("Failed to create tunnel net namespace.");
+
+        return FromHandle(handle, NetworkNamespaceTransport.Tunnel, mtu);
+    }
+
+    private static LoopbackNetNamespace FromHandle(ulong handle, NetworkNamespaceTransport transport, ushort mtu)
+    {
         var rc = NetstackNative.GetIpv4(handle, out var actualIp, out var actualPrefix);
         if (rc != 0)
         {
@@ -79,7 +104,7 @@ public sealed class LoopbackNetNamespace : IDisposable
             throw new InvalidOperationException($"Failed to read net namespace address (rc={rc}).");
         }
 
-        return new LoopbackNetNamespace(handle, actualIp, actualPrefix);
+        return new LoopbackNetNamespace(handle, actualIp, actualPrefix, transport, mtu);
     }
 
     public long Poll(long nowMillis)

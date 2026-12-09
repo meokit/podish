@@ -305,7 +305,7 @@ PASS
 | `fiber_udp_socket_can_write` | n, s | UDP 当前可写 0/1 |
 | `fiber_udp_socket_get_local_endpoint` | n, s, u32* ip, u16* port | 读取 UDP 本地端点 |
 
-**可复用性（源码核对）：** 所有原有 socket API 都在传输层及其上，send/recv/send_to/recv_from 处理应用 payload，不能代替完整 IP 包注入/取出。原有 `Loopback` 模式（127.0.0.1/8 与私网 CIDR）保持不变，namespace 现在也可选择独立的 `TunnelDevice`（`Medium::Ip`）。已有 `fiber_netns_poll`、通知回调和 clear_notify 继续作为驱动与调度契约；回调在持有 namespace mutex 时触发，应仅用于通知而非重入 Netstack。本步只验证原始 IP 包边界，尚未配置隧道路由或解除 TCP connect 的本地 listener 限定，不等于完整 P0 外网隧道。
+**可复用性（源码核对）：** 所有原有 socket API 都在传输层及其上，send/recv/send_to/recv_from 处理应用 payload，不能代替完整 IP 包注入/取出。原有 `Loopback` 模式（127.0.0.1/8 与私网 CIDR）保持不变，namespace 现在也可选择独立的 `TunnelDevice`（`Medium::Ip`）。已有 `fiber_netns_poll`、通知回调和 clear_notify 继续作为驱动与调度契约；回调在持有 namespace mutex 时触发，应仅用于通知而非重入 Netstack。P0 的 Native 传输选择现由 namespace 创建时固定为 Nat 或 Tunnel；Tunnel 在托管层按 GuestNetworkState 的 IPv4 最长前缀匹配（同前缀取较低 metric）进行 connect/sendto 准入，不继承 Nat 的默认网关，未匹配与拒绝路由均返回 ENETUNREACH。当前查找使用平面路由条目，尚未实现按 mark/UID 的策略路由选择。Rust 的本地 listener 检查只保留在 Loopback 模式，Tunnel 的 TCP SYN 与 UDP 包均由 raw IP TX 队列输出，不落入宿主 NAT。该选择仍不等于完整 P0 外网隧道。
 
 **P0 Native 第一步（已实现的 C ABI）：**
 

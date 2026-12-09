@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Net;
+using System.Net.Sockets;
 using Fiberish.Native;
 
 namespace Fiberish.Core.Net;
@@ -279,7 +281,7 @@ public sealed class GuestNetworkState
                 IfIndex = 2,
                 HardwareType = LinuxConstants.ARPHRD_ETHER,
                 Flags = LinuxConstants.IFF_UP | LinuxConstants.IFF_RUNNING,
-                Mtu = 1500,
+                Mtu = privateNamespace.Mtu,
                 TxQueueLen = 1000,
                 MacAddress = [0x02, 0x42, bytes[0], bytes[1], bytes[2], bytes[3]],
                 Ipv4Address = ip,
@@ -304,7 +306,11 @@ public sealed class GuestNetworkState
                 Scope = LinuxConstants.RT_SCOPE_LINK
             });
 
-            var gateway = DeriveGateway(ip, prefix);
+            // NAT's synthetic gateway remains unchanged. Tunnel routes (including
+            // an exit-node default) must be installed explicitly by its owner.
+            var gateway = privateNamespace.Transport == NetworkNamespaceTransport.Nat
+                ? DeriveGateway(ip, prefix)
+                : null;
             if (gateway != null)
                 _routes.Add(new NetworkRouteEntry
                 {
@@ -367,6 +373,45 @@ public sealed class GuestNetworkState
     public IReadOnlyList<NetworkRouteEntry> GetRoutes()
     {
         lock (_gate) return _routes.Select(r => r.Clone()).ToList();
+    }
+
+    /// <summary>
+    ///     Read-only IPv4 longest-prefix lookup for tunnel admission. Prefer a
+    ///     lower metric on equal prefixes. Return the selected route even if it
+    ///     is unreachable/blackhole, so a specific reject overrides a default.
+    ///     This P0 lookup does not evaluate policy-routing rules or select a table by mark/UID.
+    /// </summary>
+    public NetworkRouteEntry? LookupIpv4Route(IPAddress destination)
+    {
+        if (destination.AddressFamily != AddressFamily.InterNetwork) return null;
+
+        var address = BinaryPrimitives.ReadUInt32BigEndian(destination.GetAddressBytes());
+        lock (_gate)
+        {
+            NetworkRouteEntry? best = null;
+            foreach (var route in _routes)
+            {
+                var prefix = route.DestinationPrefixLength;
+                if (route.Family != LinuxConstants.AF_INET || prefix > 32) continue;
+                if (route.Destination == null)
+                {
+                    if (prefix != 0) continue;
+                }
+                else
+                {
+                    if (route.Destination.AddressFamily != AddressFamily.InterNetwork) continue;
+                    var network = BinaryPrimitives.ReadUInt32BigEndian(route.Destination.GetAddressBytes());
+                    var mask = prefix == 0 ? 0u : uint.MaxValue << (32 - prefix);
+                    if ((address & mask) != (network & mask)) continue;
+                }
+
+                if (best == null || prefix > best.DestinationPrefixLength ||
+                    (prefix == best.DestinationPrefixLength && route.Priority < best.Priority))
+                    best = route;
+            }
+
+            return best?.Clone();
+        }
     }
 
     public IReadOnlyList<NetworkRuleEntry> GetRules()
