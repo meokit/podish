@@ -90,6 +90,64 @@ internal sealed class SeccompFilter
         return new SeccompFilter(instructions, previous);
     }
 
+    // Admission proof for the Android strict identity profile. Recognize
+    // the entire exact Bionic setresuid/setresgid range policy, not merely
+    // a filter count or sample evaluation. Other cBPF programs still execute
+    // normally, but cannot certify delegated identity authority.
+    internal bool TryGetBoundedIdentityRange(uint architecture, out uint minimum, out uint maximum)
+    {
+        minimum = maximum = 0;
+        if (_instructions.Length == 32 &&
+            _instructions[0] == new Instruction(0x20, 0, 0, 4) &&
+            _instructions[1] == new Instruction(0x15, 1, 0, architecture) &&
+            _instructions[2] == new Instruction(0x06, 0, 0, Trap))
+        {
+            return architecture switch
+            {
+                AuditArchAarch64 => MatchIdentityBlock(3, 147, 149, out minimum, out maximum),
+                AuditArchI386 => MatchIdentityBlock(3, 208, 210, out minimum, out maximum),
+                _ => false
+            };
+        }
+
+        // Android 13 Bionic generates an AArch64/ARM dual-architecture
+        // program even in the arm64-only product. Check both complete arms.
+        if (architecture != AuditArchAarch64 || _instructions.Length != 62 ||
+            _instructions[0] != new Instruction(0x20, 0, 0, 4) ||
+            _instructions[1] != new Instruction(0x15, 2, 0, AuditArchAarch64) ||
+            _instructions[2] != new Instruction(0x15, 30, 0, 0x40000028) ||
+            _instructions[3] != new Instruction(0x06, 0, 0, Trap))
+            return false;
+        return MatchIdentityBlock(4, 147, 149, out minimum, out maximum) &&
+               MatchIdentityBlock(33, 208, 210, out var armMin, out var armMax) &&
+               armMin == minimum && armMax == maximum;
+    }
+
+    private bool MatchIdentityBlock(int offset, uint setUid, uint setGid,
+        out uint minimum, out uint maximum)
+    {
+        minimum = _instructions[offset + 3].K;
+        uint upperExclusive = _instructions[offset + 4].K;
+        maximum = upperExclusive == 0 ? 0 : upperExclusive - 1;
+        if (minimum == 0 || maximum < minimum || maximum > int.MaxValue) return false;
+
+        foreach (uint syscall in new[] { setUid, setGid })
+        {
+            if (_instructions[offset++] != new Instruction(0x20, 0, 0, 0) ||
+                _instructions[offset++] != new Instruction(0x15, 0, 12, syscall))
+                return false;
+            for (uint arg = 0; arg < 3; arg++)
+            {
+                if (_instructions[offset++] != new Instruction(0x20, 0, 0, 16 + 8 * arg) ||
+                    _instructions[offset++] != new Instruction(0x35, 0, 1, minimum) ||
+                    _instructions[offset++] != new Instruction(0x35, 0, 1, upperExclusive) ||
+                    _instructions[offset++] != new Instruction(0x06, 0, 0, Trap))
+                    return false;
+            }
+        }
+        return _instructions[offset] == new Instruction(0x06, 0, 0, Allow);
+    }
+
     internal uint Evaluate(uint number, uint arch, ulong pc, ReadOnlySpan<ulong> args)
     {
         Span<byte> data = stackalloc byte[64];

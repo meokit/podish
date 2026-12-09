@@ -662,7 +662,11 @@ public sealed class ContainerRuntimeService
                         resolvedCredentials.Uid,
                         resolvedCredentials.Gid,
                         resolvedCredentials.SupplementaryGroups,
-                        androidServices: request.EnableAndroidBinder),
+                        androidServices: request.EnableAndroidBinder,
+                        // Trusted host opt-in for the source-built mandatory-filter image.
+                        // Legacy images retain their existing credential behavior.
+                        strictIdentityCapabilities: request.EnableAndroidBinder &&
+                            Environment.GetEnvironmentVariable("PODISH_ANDROID_STRICT_IDENTITY_CAPS") == "1"),
                 workingDirectory);
             if (request.EnableGles || (request.EnableKmsDrm && !request.UseGuestKmsLibraries))
             {

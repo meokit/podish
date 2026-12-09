@@ -12,6 +12,19 @@ namespace Fiberish.Tests.Syscalls;
 public class VirtualFDsTests
 {
     [Fact]
+    public void EventFd2_RejectsUnknownFlagsBeforeAllocatingDescriptor()
+    {
+        using var env = new SyscallTestEnv();
+        int before = env.Sm.FDs.Count;
+        Assert.Equal(-(int)Errno.EINVAL, env.Invoke("SysEventFd2", 0, uint.MaxValue));
+        Assert.Equal(before, env.Sm.FDs.Count);
+        int fd = env.Invoke("SysEventFd2", 0,
+            LinuxConstants.EFD_NONBLOCK | LinuxConstants.EFD_CLOEXEC | LinuxConstants.EFD_SEMAPHORE);
+        Assert.True(fd >= 0);
+        Assert.Equal(before + 1, env.Sm.FDs.Count);
+    }
+
+    [Fact]
     public void EventFd_Counter_ReadWrite()
     {
         using var env = new TestEnv();

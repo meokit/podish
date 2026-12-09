@@ -20,6 +20,10 @@ public partial class SyscallManager
     private async ValueTask<int> SysEventFd2(Engine engine, uint initval, uint flags, uint a3, uint a4, uint a5,
         uint a6)
     {
+        const uint supported = LinuxConstants.EFD_NONBLOCK | LinuxConstants.EFD_CLOEXEC |
+                               LinuxConstants.EFD_SEMAPHORE;
+        if ((flags & ~supported) != 0) return -(int)Errno.EINVAL;
+
         var eflags = FileFlags.O_RDWR;
         if ((flags & LinuxConstants.EFD_NONBLOCK) != 0) eflags |= FileFlags.O_NONBLOCK;
         if ((flags & LinuxConstants.EFD_CLOEXEC) != 0) eflags |= FileFlags.O_CLOEXEC;

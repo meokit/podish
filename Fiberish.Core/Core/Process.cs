@@ -80,6 +80,8 @@ public struct SigAction
 public class Process
 {
     public const int CapabilityKill = 5;
+    public const int CapabilitySetGid = 6;
+    public const int CapabilitySetUid = 7;
     public const int CapabilitySetPcap = 8;
     public const int CapabilityNetBindService = 10;
     public const int CapabilityNetAdmin = 12;
@@ -180,6 +182,8 @@ public class Process
     public bool NoNewPrivs { get; set; }
     internal bool KeepCapabilities { get; set; }
     internal bool UseLinuxCapabilityTransitions { get; set; }
+    internal bool StrictIdentityCapabilities { get; set; }
+    internal SeccompFilter? IdentityCapabilityConstraint { get; set; }
     public int TscMode { get; set; } = LinuxConstants.PR_TSC_ENABLE;
     public bool ThpDisabled { get; set; }
     public long TimerSlackNs { get; set; } = 50_000;

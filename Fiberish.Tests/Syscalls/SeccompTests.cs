@@ -183,8 +183,8 @@ public sealed class SeccompTests
         uint getpid = arm ? 172u : X86SyscallNumbers.getpid;
         WriteProgram(env, (0x20, 0, 0, 0), (0x15, 0, 1, getpid),
             (0x06, 0, 0, ErrnoAction | (uint)Errno.EACCES), (0x06, 0, 0, Allow));
-        // TSYNC is not implemented and must not falsely report success.
-        Assert.Equal(-(int)Errno.EINVAL, Invoke(env.Engine, seccomp, 1, 1, 0x10000));
+        // Unsupported logging-install flag must not falsely report success.
+        Assert.Equal(-(int)Errno.EINVAL, Invoke(env.Engine, seccomp, 1, 2, 0x10000));
         Assert.Equal(0, Invoke(env.Engine, prctl, LinuxConstants.PR_GET_SECCOMP));
         Assert.Equal(0, Invoke(env.Engine, seccomp, 1, 0, 0x10000));
 
@@ -192,6 +192,175 @@ public sealed class SeccompTests
         Assert.True(env.Sm.HandleSyscallFrame(env.Engine, &frame));
         Assert.Equal(X86Native.SyscallFrame.ResultValid, frame.Flags);
         Assert.Equal(-(int)Errno.EACCES, unchecked((long)frame.Result));
+    }
+
+    [Theory]
+    [MemberData(nameof(Architectures))]
+    public void ThreadSyncAddsWholeChainToExistingThreads(GuestArchitecture architecture)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        CredentialService.InitializeCredentials(env.Process, 2000, 2000);
+        bool arm = env.Engine.IsAArch64;
+        uint seccomp = arm ? 277u : X86SyscallNumbers.seccomp;
+        uint prctl = arm ? 167u : X86SyscallNumbers.prctl;
+        uint getpid = arm ? 172u : X86SyscallNumbers.getpid;
+        uint getuid = arm ? 174u : X86SyscallNumbers.getuid;
+        uint clone = arm ? 220u : X86SyscallNumbers.clone;
+        uint flags = LinuxConstants.CLONE_VM | LinuxConstants.CLONE_SIGHAND | LinuxConstants.CLONE_THREAD;
+        int tid = (int)Invoke(env.Engine, clone, flags);
+        var sibling = env.Scheduler.GetTask(tid)!;
+        Assert.NotNull(sibling);
+        Assert.Equal(0, Invoke(env.Engine, prctl, LinuxConstants.PR_SET_NO_NEW_PRIVS, 1));
+
+        WriteProgram(env, (0x20, 0, 0, 0), (0x15, 0, 1, getpid),
+            (0x06, 0, 0, ErrnoAction | (uint)Errno.EPERM), (0x06, 0, 0, Allow));
+        Assert.Equal(0, Invoke(env.Engine, seccomp, 1, 0, 0x10000));
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, getpid));
+        Assert.Equal(env.Process.TGID, Invoke(sibling.CPU, getpid));
+        Assert.Equal(0, Invoke(sibling.CPU, prctl, LinuxConstants.PR_GET_SECCOMP));
+
+        WriteProgram(env, (0x20, 0, 0, 0), (0x15, 0, 1, getuid),
+            (0x06, 0, 0, ErrnoAction | (uint)Errno.EACCES), (0x06, 0, 0, Allow));
+        Assert.Equal(0, Invoke(env.Engine, seccomp, 1, 1, 0x10000));
+        Assert.Equal(2, Invoke(sibling.CPU, prctl, LinuxConstants.PR_GET_SECCOMP));
+        foreach (var task in env.Process.Threads)
+        {
+            Assert.Equal(-(int)Errno.EPERM, Invoke(task.CPU, getpid));
+            Assert.Equal(-(int)Errno.EACCES, Invoke(task.CPU, getuid));
+            Assert.Contains("Seccomp_filters:\t2\n", ProcFsManager.GenerateThreadStatus(task, env.Process));
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Architectures))]
+    public void ThreadSyncRejectsDivergedChainAtomically(GuestArchitecture architecture)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        bool arm = env.Engine.IsAArch64;
+        uint seccomp = arm ? 277u : X86SyscallNumbers.seccomp;
+        uint prctl = arm ? 167u : X86SyscallNumbers.prctl;
+        uint getpid = arm ? 172u : X86SyscallNumbers.getpid;
+        uint clone = arm ? 220u : X86SyscallNumbers.clone;
+        uint flags = LinuxConstants.CLONE_VM | LinuxConstants.CLONE_SIGHAND | LinuxConstants.CLONE_THREAD;
+        int tid = (int)Invoke(env.Engine, clone, flags);
+        var sibling = env.Scheduler.GetTask(tid)!;
+        Assert.NotNull(sibling);
+        WriteProgram(env, (0x20, 0, 0, 0), (0x15, 0, 1, getpid),
+            (0x06, 0, 0, ErrnoAction | (uint)Errno.EPERM), (0x06, 0, 0, Allow));
+        Assert.Equal(0, Invoke(sibling.CPU, seccomp, 1, 0, 0x10000));
+        WriteProgram(env, (0x06, 0, 0, Allow));
+
+        Assert.Equal(tid, Invoke(env.Engine, seccomp, 1, 1, 0x10000));
+        Assert.Equal(-(int)Errno.ESRCH, Invoke(env.Engine, seccomp, 1, 1 | 16, 0x10000));
+        Assert.Equal(0, Invoke(env.Engine, prctl, LinuxConstants.PR_GET_SECCOMP));
+        Assert.Equal(env.Process.TGID, Invoke(env.Engine, getpid));
+        Assert.Equal(-(int)Errno.EPERM, Invoke(sibling.CPU, getpid));
+        Assert.Contains("Seccomp_filters:\t1\n", ProcFsManager.GenerateThreadStatus(sibling, env.Process));
+    }
+
+    [Theory]
+    [MemberData(nameof(Architectures))]
+    public void StrictAndroidRoot_RealFilterConstrainsRetainedIdentityAuthority(GuestArchitecture architecture)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        CredentialService.InitializeCredentials(env.Process, 0, 0, null, androidServices: true,
+            strictIdentityCapabilities: true);
+        bool arm = env.Engine.IsAArch64;
+        uint prctl = arm ? 167u : X86SyscallNumbers.prctl;
+        uint setuid = arm ? 147u : X86SyscallNumbers.setresuid32;
+        uint setgid = arm ? 149u : X86SyscallNumbers.setresgid32;
+        uint capset = arm ? 91u : X86SyscallNumbers.capset;
+
+        // Root's immutable base policy is a real filter. The later
+        // identity policy independently constrains the delegated operation.
+        uint getpid = arm ? 172u : X86SyscallNumbers.getpid;
+        WriteProgram(env, (0x20, 0, 0, 0), (0x15, 0, 1, getpid),
+            (0x06, 0, 0, ErrnoAction | (uint)Errno.EACCES), (0x06, 0, 0, Allow));
+
+        Assert.Equal(0, Invoke(env.Engine, prctl, LinuxConstants.PR_SET_KEEPCAPS, 1));
+        Assert.Equal(0, Invoke(env.Engine, prctl, LinuxConstants.PR_SET_SECCOMP, 2, 0x10000));
+        Assert.Equal(0, Invoke(env.Engine, setgid, 2000, 2000, 2000));
+        Assert.Equal(0, Invoke(env.Engine, setuid, 2000, 2000, 2000));
+        const uint identity = (1U << Process.CapabilitySetUid) | (1U << Process.CapabilitySetGid);
+        Assert.Equal(0U, env.Process.CapEffective[0] & identity);
+        Assert.Equal(identity, env.Process.CapPermitted[0] & identity);
+
+        void WriteCapabilitySets(uint value)
+        {
+            var header = new byte[8];
+            BinaryPrimitives.WriteUInt32LittleEndian(header, 0x20080522);
+            var data = new byte[24];
+            BinaryPrimitives.WriteUInt32LittleEndian(data, value);
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), value);
+            Assert.True(env.Engine.CopyToUser(0x10000, header));
+            Assert.True(env.Engine.CopyToUser(0x11000, data));
+        }
+        WriteCapabilitySets(identity);
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, capset, 0x10000, 0x11000));
+        Assert.Equal(0, Invoke(env.Engine, prctl, LinuxConstants.PR_SET_NO_NEW_PRIVS, 1));
+        // A later arbitrary ALLOW policy is not an identity proof.
+        WriteProgram(env, (0x06, 0, 0, Allow));
+        Assert.Equal(0, Invoke(env.Engine, prctl, LinuxConstants.PR_SET_SECCOMP, 2, 0x10000));
+        WriteCapabilitySets(identity);
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, capset, 0x10000, 0x11000));
+
+        // Canonical bounded policy, with synthetic isolated IDs and the
+        // actual audit architecture. The same pattern is used by Bionic.
+        var policy = new List<(ushort, byte, byte, uint)> { (0x20, 0, 0, 4) };
+        if (arm)
+        {
+            policy.Add((0x15, 2, 0, 0xc00000b7));
+            policy.Add((0x15, 30, 0, 0x40000028));
+        }
+        else
+            policy.Add((0x15, 1, 0, 0x40000003));
+        policy.Add((0x06, 0, 0, 0x00030000));
+
+        void AppendBlock(uint uid, uint gid)
+        {
+            foreach (uint syscall in new[] { uid, gid })
+            {
+                policy.Add((0x20, 0, 0, 0));
+                policy.Add((0x15, 0, 12, syscall));
+                for (uint arg = 0; arg < 3; arg++)
+                {
+                    policy.Add((0x20, 0, 0, 16 + 8 * arg));
+                    policy.Add((0x35, 0, 1, 90000));
+                    policy.Add((0x35, 0, 1, 190012));
+                    policy.Add((0x06, 0, 0, 0x00030000));
+                }
+            }
+            policy.Add((0x06, 0, 0, Allow));
+        }
+        AppendBlock(setuid, setgid);
+        if (arm) AppendBlock(208, 210);
+        WriteProgram(env, [.. policy]);
+        Assert.Equal(0, Invoke(env.Engine, prctl, LinuxConstants.PR_SET_SECCOMP, 2, 0x10000));
+        WriteCapabilitySets(identity);
+        Assert.Equal(0, Invoke(env.Engine, capset, 0x10000, 0x11000));
+        Assert.Equal(-(int)Errno.ENOSYS, Invoke(env.Engine, setgid, 3000, 3000, 3000));
+        Assert.Equal(1, env.Task.DequeueSignalUnsafe((int)Signal.SIGSYS)!.Value.Code);
+
+        // The kernel's strict profile additionally requires Android's
+        // isolated ID allocation classes, not just a broad numeric range.
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, setgid, 120000, 120000, 120000));
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, setuid, 120000, 120000, 120000));
+        Assert.Equal(0, Invoke(env.Engine, setgid, 90011, 90011, 90011));
+        Assert.Equal(0, Invoke(env.Engine, setuid, 90011, 90011, 90011));
+        Assert.Equal(-(int)Errno.EACCES, Invoke(env.Engine, getpid));
+        // Delegated authority must not authorize non-range identity APIs.
+        Assert.Equal(-(int)Errno.EPERM, env.Invoke("SysSetGid", 90010));
+        Assert.Equal(-(int)Errno.EPERM, env.Invoke("SysSetUid", 90010));
+        Assert.Equal(-(int)Errno.EPERM,
+            CredentialService.SetGroups(env.Process, new[] { 3000 }));
+        Assert.Equal(0, CredentialService.SetGroups(env.Process, Array.Empty<int>()));
+
+        WriteCapabilitySets(0);
+        Assert.Equal(0, Invoke(env.Engine, capset, 0x10000, 0x11000));
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, setgid, 90010, 90010, 90010));
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, setuid, 90010, 90010, 90010));
+        WriteCapabilitySets(identity);
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, capset, 0x10000, 0x11000));
     }
 
     private static void WriteProgram(SyscallTestEnv env, params (ushort Code, byte Jt, byte Jf, uint K)[] insns)
