@@ -1418,3 +1418,79 @@ python3 scripts/android/generate-device-contract-swift.py --check
 ```
 
 证据根目录 `/tmp/podish-browser-timeout-product/`：`fixture-property-inventory.json`、`harness/run.py`、`publish.log` / `publish-stale.log`、`browser-default/` 与 `browser-unscaled/` 的 config/result JSON、console/markers、帧/最终截图、`native-fixture.diff`、三次 Native 的 summary/guest 日志、getprop 与截图、`unit.log` / `unit-baseline.log` / `frontend.log`。本步仅增 Browser boot policy，不改 Rust、时间域或 Tunnel 数据面。
+
+## 8. P1 DERP-over-WebSocket 传输层（2026-12-10）
+
+### 8.1 协议核对与本步边界
+
+按 Tailscale 官方 [DERP wire format](https://github.com/tailscale/tailscale/blob/main/derp/derp.go) 与 [客户端读取 ServerInfo](https://github.com/tailscale/tailscale/blob/main/derp/derp_client.go) 实现：header = 1 B type + **4 B 大端** payload length（不含 header），不是小端。0x01 是 ServerKey（8 B magic + 32 B public key + 可选扩展），0x02 ClientInfo（public key、nonce、加密 body），0x03 才是 ServerInfo（nonce + encrypted body），不是 plaintext JSON。真实 server 的顺序是 ServerKey → 加密 ClientInfo → 加密 ServerInfo，随后进入 steady state Ping/Pong。**本步不引入加密/登录，因此公网验收只到 ServerKey，不声称真实 server 的 ServerInfo JSON 或 Ping/Pong 成功。** WebSocket/TLS 握手不等于 DERP login。RTT 后续验收需要已授权的有效 DERP session，而非将 mock 当作真实中继。
+
+`Fiberish.Netstack/src/derp.rs`：独立 sans-I/O codec，不改 smoltcp namespace/tunnel。支持 ServerKey、ClientInfo、ServerInfo（后两者 opaque）、SendPacket、RecvPacket（v2 源 key）、KeepAlive、Ping、Pong；32 B public key、packet payload ≤64 KiB、全局 frame payload ≤1 MiB、Ping/Pong 严格 8 B、KeepAlive 0 B。对未知 type，完整长度内跳过，不解释 payload；超长/错误长度/magic 返回错误。在半 header 或半 body 时返回 0、不消费，调用方保留前缀再追加。C ABI：
+
+```c
+int32_t fiber_derp_frame_decode(const uint8_t *input, size_t len, uint8_t *kind);
+int32_t fiber_derp_frame_encode(uint8_t kind, const uint8_t *payload, size_t len,
+                                uint8_t *output, size_t capacity);
+```
+
+decode 返回完整 frame 已消耗字节数，0=不完整，负值=错误；完整 unknown 的 kind=0，调用方跳过。encode 返回写入字节数/负值。单测覆盖所有已知帧 round-trip、每一个截断前缀、超长、非法 magic/长度、unknown 后跟已知帧同步。Rust **12/12**（含原 9 条）。
+
+### 8.2 独立 SAB 与显式 transport probe
+
+`derp-sab.mjs` 复用 `sab-ring.mjs` 的 raw byte stream，独立双向 SPSC 各 2 MiB，16 B header 为 read/write/rejected/reserved（4 个 Int32）；字节流不添加 slot/packet padding，JS 不解释 DERP 帧。独立 8 B control 为 status/closeCode；新的 IRQ bit10 host→worker（状态、ingress、egress space），bit11 worker→host（egress）。既有 tunnel bit8/9、ABI/guest scheduler 不改变。
+
+显式 `worker.runDerpProbe(url, simulation, timeoutMs)` 仅无 guest/run loop 时允许启动，每次创建新的 SAB；托管 `RunDerpTransportProbe` 通过 JS import 请求主线程建 WebSocket（`derp` 子协议、binaryType=arraybuffer）。主线程事件回调写 ingress、signal/notify，worker 通过已存的同步 wait/Atomics.wait 阻塞，Rust C ABI 解析合并后的字节；worker 编码的帧经 egress SAB、IRQ bit11 驱动 page 的异步 drain（Atomics.waitAsync/已有 fallback）。主线程不阻塞，不引入 Asyncify、轮询线程或 guest network policy 改动；探针结束关闭 socket、等待 drain 退出后释放 sidecar。默认产品启动不分配/连接该通道。真服务器探针只接受到 ServerKey，模拟模式 URL 限 loopback。
+
+Backpressure：原始队列全量写或拒绝（不部分发布），环满 rejected++。WS 无标准接收 backpressure，所以 ingress 拒绝即 fail status=5、关闭连接，杜绝流丢字节后继续解析。发送环拒绝也立即报错；WebSocket bufferedAmount 加本次数据超过 2 MiB 则 fail/close（不是隐性丢包，也非长期连接可靠背压策略）。可观测 status/close code/error/rxBytes/txBytes/ingressRejected/egressRejected/wsBufferedPeak。JS 单测 **3/3**，验证环绕、分段、满环拒写与独立 IRQ。
+
+### 8.3 Chrome 实测：公网 ServerKey 与 loopback 模拟 Ping/Pong
+
+用 §7.12 相同 shared CoreCLR toolchain 发布，成功轮 62 s，`audit_shared_browser.py` **37/37** shared memories。首次 publish 遇到 stale StaticWebAssets 指旧资产 `AndroidDevices-DhPtKrRZ.js`，清理 ignored obj manifests 后重发通过。Chrome 158.0.8127.108，COOP/COEP 下真实 WebSocket。测试脚本 `tests/browser/derp-transport.py`（Python websockets 17.0.1 + Playwright）依赖本地模拟 server，不仿称真实 derper。
+
+公网 `wss://derp1.tailscale.com/derp` 可达（两次都通过），子协议 `derp`，接收 **45 B**，发送 0 B，真实 Rust decode 验证 header/magic，最终轮原文：
+
+```text
+PASS DERP server-key (no login) key=69DCB9035AA4A1ED1D17322BDF383496FBAFF5746815C41040C27E4D4B817171 elapsedMs=836.000
+```
+
+初次同类探针 959.240 ms；这两个数字是从请求连接至收到完整 ServerKey 的耗时，**不是 Ping/Pong RTT**。由于不实现登录，无真实 ServerInfo 原文可提供。
+
+模拟 server 的 synthetic JSON 仅为测试 fixture：`{"version":2,"name":"loopback-mock"}`；前置 40 B dummy nonce/tag，**不是实际密文或真实 ServerInfo 解密结果**。Rust 仅处理为 opaque payload。ServerKey/ServerInfo/Pong 分别拆成多个 WS 消息，混入未知帧和 keepalive，既测试客户端 Ping，也测试收到服务端 Ping 回 Pong。最终轮：
+
+| 场景 | 真实 Chrome 结果 |
+|---|---|
+| 模拟 Ping/Pong | `PASS DERP simulated ping-pong rttMs=8.305` |
+| 断线后同 worker 重连 | `PASS DERP simulated ping-pong rttMs=8.105` |
+| 每轮 | unknown=1 keepalive=1，tx=26 B，rx=169 B，rejected=0/0，WS buffered peak=13 B |
+| server 主动关闭 | `FAIL DERP transport status=2 close=1008`，`diagnostic server close` |
+| 子协议不接受 | status=3 close=1006，Chrome: `Sent non-empty 'Sec-WebSocket-Protocol' header but no response was received` |
+| HTTP 拒绝 | status=3 close=1006，Chrome: `Unexpected response code: 403` |
+| ingress 2 MiB+1 | status=5，`DERP ingress ring full; stream aborted`，ingressRejected=1 |
+| 非法 Ping length=7 | `FAIL DERP malformed frame rc=-5` |
+
+本地 Ping/Pong RTT 含 mock 的拆帧延迟及额外 server-initiated Ping 回合，不代表公网延迟。首轮小失败样本使用已 bind 未 listen 的端口，得到 `FAIL DERP timeout elapsedMs=5010.210 partialBytes=0`，未触发预期 error 状态；保留日志，最终轮改为确定性 HTTP 403 的握手拒绝测试，未改产品逻辑或放宽断言。最终 Playwright 全部断言 PASS，pageerror=0；console 中两条 error 是刻意测试的 WS 握手失败。
+
+### 8.4 回归与后续接口
+
+- Rust 12/12；DERP raw SAB unit 3/3；§7.12 同 .NET 过滤集 152/152。
+- 同一最终 publish 的 `netstack-tunnel-sab.py`：`Playwright assertion PASS (A/B, pressure, stop, no console errors)`；A reflected RTT 0.805 ms，B worker wait 26.445 ms、response 0.150 ms，100 包平均 0.027 ms；`PASS tunnel-pump rx=135 tx=134 seedReply=1 rxBackpressure=0 txBackpressure=4 pending=0`。
+- Native 使用 §7.12 相同未放大 fixture 与新 CLI，首次 18/19（`PROBE_HTTP no matching probe`，已 VALIDATED），同 CLI 复跑 **19/19 PASS (121.54s)**，未改变断言。DNS 341/408 ms OK，HTTP 621 ms ret=204，HTTPS 963 ms ret=204，VALIDATED；两张 WebView 截图人工核对实际页面渲染。
+- 下一步接口边界：独立、经授权的 DERP session handshake/state；对已经验证的 session 提供 opaque packet send/receive 与断线事件；再由单独 WireGuard 模块处理 peer 密钥及加密包。现在没有登录、WireGuard/noise、control plane、guest 路由变更或 relay packet 转发实现。
+
+复现（§7.12 同工具链/环境；每次产物使用新目录）：
+
+```sh
+D=/tmp/podish-derp-transport
+CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+cargo +stable test --locked --manifest-path Fiberish.Netstack/Cargo.toml
+node --test Podish.Browser/frontend/test/derp-sab.test.mjs
+python3 Podish.Browser/scripts/shared_toolchain.py --root /private/tmp/podish-formal-cache.0QIfey --jobs 4 publish --out "$D/publish"
+python3 tests/browser/derp-transport.py "$D/publish/wwwroot" --chromium "$CHROME" --out "$D/chrome-final"
+python3 tests/browser/netstack-tunnel-sab.py "$D/publish/wwwroot" --chromium "$CHROME" --out "$D/tunnel"
+F='FullyQualifiedName~PrivateEgressNatTests|FullyQualifiedName~NetControlPlaneTests|FullyQualifiedName~ContainerRuntimeServiceDnsTests|FullyQualifiedName~NetstackSocketOptionTests|FullyQualifiedName~TunnelNetstackTests|FullyQualifiedName~BrowserSchedulerIrqTests|FullyQualifiedName~PosixTimerTests|FullyQualifiedName~VirtualFDsTests|FullyQualifiedName~AndroidDeviceConfigTests|FullyQualifiedName~AndroidBrowserBootPropertiesTests'
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --filter "$F"
+sh "$D/run-native.sh"
+sh "$D/run-native-repeat.sh"
+```
+
+证据：`/tmp/podish-derp-transport/` 内的 Rust/.NET/SAB unit 日志、publish/audit、`chrome/` 首次失败样本、`chrome-final/` 完整 console/result JSON/screenshot、`tunnel/`、两轮 Native e2e summary/console/screenshots。真实服务器 Ping/Pong 与 ServerInfo 解密留作后续有认证的 session 验收，不把公网 ServerKey 或本地模拟等同于完成该项。
