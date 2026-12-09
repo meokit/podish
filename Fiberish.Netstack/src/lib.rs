@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -11,6 +12,9 @@ use smoltcp::socket::udp::{
 };
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address};
+
+mod tunnel;
+use tunnel::TunnelDevice;
 
 type NotifyCallback = extern "C" fn(usize);
 
@@ -64,9 +68,14 @@ struct ClosingStreamEntry {
     last_progress_ms: Option<i64>,
 }
 
+enum NamespaceDevice {
+    Loopback(Loopback),
+    Tunnel(TunnelDevice),
+}
+
 struct NamespaceState {
     iface: Interface,
-    device: Loopback,
+    device: NamespaceDevice,
     sockets: SocketSet<'static>,
     ipv4_be: u32,
     prefix_len: u8,
@@ -124,6 +133,10 @@ fn build_namespace(ipv4_be: u32, prefix_len: u8) -> NamespaceState {
             .expect("loopback netns should have capacity for private IPv4 CIDR");
     });
 
+    new_namespace(iface, NamespaceDevice::Loopback(device), ipv4_be, prefix_len)
+}
+
+fn new_namespace(iface: Interface, device: NamespaceDevice, ipv4_be: u32, prefix_len: u8) -> NamespaceState {
     NamespaceState {
         iface,
         device,
@@ -313,7 +326,10 @@ fn with_namespace<R>(ns_handle: u64, f: impl FnOnce(&mut NamespaceState) -> R) -
 }
 
 fn poll_namespace(state: &mut NamespaceState, now: Instant) {
-    let poll_res = state.iface.poll(now, &mut state.device, &mut state.sockets);
+    let poll_res = match &mut state.device {
+        NamespaceDevice::Loopback(device) => state.iface.poll(now, device, &mut state.sockets),
+        NamespaceDevice::Tunnel(device) => state.iface.poll(now, device, &mut state.sockets),
+    };
     let mut changed = !matches!(poll_res, smoltcp::iface::PollResult::None);
     let now_ms = now.total_millis();
     state.last_poll_ms = Some(now_ms);
@@ -562,6 +578,119 @@ pub extern "C" fn fiber_netns_create_loopback(ipv4_be: u32, prefix_len: u8) -> u
     let handle = alloc_handle();
     namespaces().lock().unwrap().insert(handle, state);
     handle
+}
+
+/// Create a raw IPv4 tunnel namespace with a fixed address and MTU.
+#[no_mangle]
+pub extern "C" fn fiber_netns_create_tunnel(ipv4_be: u32, prefix_len: u8, mtu: u16) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let ip = IpAddress::Ipv4(Ipv4Address::from(ipv4_be.to_be_bytes()));
+        if prefix_len > 32 || mtu < tunnel::MIN_MTU || !ip.is_unicast() {
+            return 0;
+        }
+        let mut device = TunnelDevice::new(mtu);
+        let config = Config::new(HardwareAddress::Ip);
+        let mut iface = Interface::new(config, &mut device, Instant::ZERO);
+        let mut configured = false;
+        iface.update_ip_addrs(|addrs| {
+            configured = addrs.push(IpCidr::new(ip, prefix_len)).is_ok();
+        });
+        if !configured {
+            return 0;
+        }
+        let state = new_namespace(iface, NamespaceDevice::Tunnel(device), ipv4_be, prefix_len);
+        let Ok(mut guard) = namespaces().lock() else {
+            return 0;
+        };
+        let handle = alloc_handle();
+        if handle == 0 || guard.contains_key(&handle) {
+            return 0;
+        }
+        guard.insert(handle, state);
+        handle
+    }))
+    .unwrap_or(0)
+}
+
+// Contain unexpected Rust panics without poisoning the shared namespace mutex.
+// These new APIs do not change the existing Loopback FFI paths.
+fn with_tunnel(handle: u64, f: impl FnOnce(&mut NamespaceState) -> i32) -> i32 {
+    let Ok(mut guard) = namespaces().lock() else {
+        return ERR_INVALID_STATE;
+    };
+    let Some(state) = guard.get_mut(&handle) else {
+        return ERR_NOT_FOUND;
+    };
+    if !matches!(state.device, NamespaceDevice::Tunnel(_)) {
+        return ERR_INVALID_STATE;
+    }
+    catch_unwind(AssertUnwindSafe(|| f(state))).unwrap_or(ERR_INVALID_STATE)
+}
+
+/// Copy one complete IPv4 packet into the bounded ingress queue.
+///
+/// # Safety
+/// For a non-null packet pointer and a length within the accepted MTU, the caller
+/// must provide len readable bytes for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_tunnel_rx(handle: u64, packet: *const u8, len: usize) -> i32 {
+    if packet.is_null() {
+        return ERR_INVALID_ARG;
+    }
+    with_tunnel(handle, |state| {
+        let NamespaceDevice::Tunnel(device) = &mut state.device else {
+            return ERR_INVALID_STATE;
+        };
+        if let Err(rc) = device.check_rx_len(len) {
+            return rc;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(packet, len) };
+        match device.enqueue_rx(bytes) {
+            Ok(()) => {
+                state.notify();
+                0
+            }
+            Err(rc) => rc,
+        }
+    })
+}
+
+/// Copy and remove one complete egress packet (1), or return 0 if empty.
+/// A short destination returns ERR_MSG_SIZE without removing the packet and
+/// reports the required capacity in out_len.
+///
+/// # Safety
+/// Non-null out must be writable for cap bytes and out_len must be a writable,
+/// aligned usize pointer. The two output regions must not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_tunnel_tx(
+    handle: u64,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out.is_null() || out_len.is_null() || !out_len.is_aligned() || cap > isize::MAX as usize {
+        return ERR_INVALID_ARG;
+    }
+    unsafe { ptr::write(out_len, 0) };
+    with_tunnel(handle, |state| {
+        let NamespaceDevice::Tunnel(device) = &mut state.device else {
+            return ERR_INVALID_STATE;
+        };
+        let Some(packet) = device.tx_front() else {
+            return 0;
+        };
+        let len = packet.len();
+        unsafe { ptr::write(out_len, len) };
+        if cap < len {
+            return ERR_MSG_SIZE;
+        }
+        unsafe { ptr::copy_nonoverlapping(packet.as_ptr(), out, len) };
+        if device.drain_tx() {
+            state.notify();
+        }
+        1
+    })
 }
 
 #[no_mangle]
