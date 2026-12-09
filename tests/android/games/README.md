@@ -86,14 +86,14 @@ drawn). It does not interpret an ActivityRecord,
 scripts terminate only the processes/sessions they own. `--timeout`
 overrides boot deadline within 1–1200 seconds.
 
-For Browser, publish from this revision (the official ANGLE WebGPU build
+For Browser, bootstrap the [locked toolchain](../../../docs/browser-shared-toolchain.md)
+into `$TOOLCHAIN` and publish from this revision (the official ANGLE WebGPU build
 assets must also be staged in the publish's `wwwroot/angle-webgpu/` as
 documented in [Direct host GL](../../../docs/direct-host-gl.md)):
 
 ```sh
-dotnet publish Podish.Browser -c Release -p:FiberGuestI386=false \
-    -p:FibercpuBakingPreset=1.5m -p:WasmBlockJit=ON \
-    -p:PodishBootProfile=true -o "$out/browser-publish"
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" \
+    publish --boot-profile --out "$out/browser-publish"
 # Stage the matching trusted ANGLE build assets (mjs, wasm, commands).
 cp -R "$angle_webgpu_assets" "$out/browser-publish/wwwroot/angle-webgpu"
 

@@ -43,9 +43,10 @@ a different set of instruction tables. The names are size hints calibrated
 on macOS ARM64. See [native build presets](docs/build-presets.md).
 
 For the full solution, follow the CI workflow's macOS job.
-It builds the browser project alongside the native projects and installs the
-`wasm-tools` workload. The [browser build notes](Podish.Browser/README.md)
-cover Emscripten setup. The [Swift app roadmap](docs/podish-swift-app-roadmap.md)
+Native projects use the stock SDK; the separate Browser jobs build the
+[locked shared CoreCLR toolchain](docs/browser-shared-toolchain.md), publish,
+and require the real GLES3 wire smoke. The [browser build notes](Podish.Browser/README.md)
+cover local setup. The [Swift app roadmap](docs/podish-swift-app-roadmap.md)
 lists the Apple build commands.
 
 ### Run
