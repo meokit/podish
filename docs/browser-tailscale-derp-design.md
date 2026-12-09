@@ -143,3 +143,184 @@ JS 宿主传输层 (主线程或专用 net-worker，绝不放进阻塞中的 Ems
 1. `wasm32-unknown-emscripten` + `-pthread` / `+atomics` 环境下编译完整 Rust `std` 与 `smoltcp` + 密码学 crate 的具体工具链参数（含是否需要 `-Z build-std` 及 Emscripten 链接符号冲突排查）。
 2. 官方 `controlplane.tailscale.com` 的 `/derpmap/default` 等非 WebSocket 接口在 `COEP: require-corp` 页面中的真实响应头表现。
 3. 单线程 WASM Worker 在大量小包场景下跨 JS ↔ SAB ↔ `smoltcp` 边界转发时的真实吞吐、延迟与 MTU 调优空间。
+
+---
+
+## 7. 实测：wasm32-unknown-emscripten 构建与链接可行性
+
+**日期：2026-12-10。** 测试基线 `ce82532d`，macOS arm64。仅复制现有 `Fiberish.Netstack` 到一次性目录 `/tmp/podish-wasm-netstack-spike/`，未修改任何生产代码，也未发布 Podish.Browser。
+
+### 7.1 Q1：构建、共享内存链接及 Node 自检
+
+**结论：可行，但本次实测的共享内存构建必须连 Rust 标准库一起按 atomics 重编。** 单独启用 Netstack 及其 Cargo 依赖的 atomics 不够。
+
+工具链（实测版本）：
+
+- stable：rustc 1.99.1 (`58cf8f9c3`, 2026-10-13, LLVM 23.1.1)，Cargo 1.99.1。
+- nightly：rustc 1.97.0-nightly (`14196dbfa`, 2026-04-12, LLVM 22.1.2)，Cargo 1.97.0-nightly；安装 `rust-src`。
+- .NET workload 的 SDK、Node、Cache pack 均为 `12.0.0-alpha.1.26575.1`；包名带 `Emscripten.6.0.2`，实际 `emcc --version` 为 **6.0.3** (`6ea9c28c38cdd40c1032fa04400c9d16230ee180`)，Node v24.18.1。
+- `smoltcp 0.12.0`，使用仓库原样的 Cargo.lock、Cargo.toml 和 lib.rs；无需改动任何 crate 特性。Cargo.toml 同时声明 cdylib/staticlib，实验用 `cargo rustc --crate-type staticlib` 只生成所需静态库。
+
+关键复现命令（在上述一次性目录内，`crate/` 为源文件副本）：
+
+```sh
+export DIAG_DIR=/tmp/podish-native-net-diag.kr9Rmq
+export DOTNET_ROOT="$DIAG_DIR/dotnet-sdk" HOME="$DIAG_DIR/dotnet-home"
+export TMPDIR=/tmp/podish-wasm-netstack-spike/tmp/
+export RUSTUP_HOME=/Users/jiangyiheng/.rustup CARGO_HOME=/Users/jiangyiheng/.cargo
+P="$DOTNET_ROOT/packs/Microsoft.NET.Runtime.Emscripten.6.0.2"
+V=12.0.0-alpha.1.26575.1
+TOOLS="$P.Sdk.osx-arm64/$V/tools"
+EM="$TOOLS/emscripten"
+NODE="$P.Node.osx-arm64/$V/tools/bin/node"
+export PATH="$EM:$DOTNET_ROOT:$CARGO_HOME/bin:$PATH"
+export DOTNET_EMSCRIPTEN_LLVM_ROOT="$TOOLS/bin"
+export DOTNET_EMSCRIPTEN_BINARYEN_ROOT="$TOOLS"
+export DOTNET_EMSCRIPTEN_NODE_JS="$NODE"
+export EM_CONFIG="$EM/.emscripten"
+export EM_CACHE="$P.Cache.osx-arm64/$V/tools/emscripten/cache"
+export CC_wasm32_unknown_emscripten="$EM/emcc"
+export AR_wasm32_unknown_emscripten="$EM/emar"
+export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER="$EM/emcc"
+
+rustup target add --toolchain stable wasm32-unknown-emscripten
+RUSTFLAGS="" CARGO_TARGET_DIR=target-default cargo +stable rustc \
+  --manifest-path crate/Cargo.toml --release --locked \
+  --target wasm32-unknown-emscripten --lib --crate-type staticlib
+export RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals"
+CARGO_TARGET_DIR=target-atomics cargo +stable rustc \
+  --manifest-path crate/Cargo.toml --release --locked \
+  --target wasm32-unknown-emscripten --lib --crate-type staticlib
+
+rustup component add --toolchain nightly rust-src
+rustup target add --toolchain nightly wasm32-unknown-emscripten
+CARGO_TARGET_DIR=target-atomics-std cargo +nightly rustc -Z build-std=std,panic_unwind \
+  --manifest-path crate/Cargo.toml --release --locked \
+  --target wasm32-unknown-emscripten --lib --crate-type staticlib
+
+emcc -O2 -pthread -sSHARED_MEMORY=1 -sENVIRONMENT=node -sEXIT_RUNTIME=1 \
+  -DBASELINE smoke.c -o baseline.js
+emcc -O2 -pthread -sSHARED_MEMORY=1 -sENVIRONMENT=node -sEXIT_RUNTIME=1 \
+  smoke.c target-atomics-std/wasm32-unknown-emscripten/release/libfiberish_netstack.a \
+  -o atomics-std.js
+"$NODE" baseline.js
+"$NODE" atomics-std.js
+wc -c baseline.wasm atomics-std.wasm
+```
+
+`rustup target add` 成功，stable 默认配置及显式 atomics 配置均能直接生成静态库，无需 `-Z build-std` 即可完成**归档**；但链接是独立的验收条件：
+
+| 静态库构建配置 | `.a` 字节数 | `-pthread -sSHARED_MEMORY=1` 链接及运行 |
+|---|---:|---|
+| stable 默认（无 RUSTFLAGS） | 12,930,450 | 失败：Netstack 对象缺 atomics |
+| stable +atomics,+bulk-memory,+mutable-globals | 12,930,820 | 失败：预编译 panic_unwind 对象 |
+| nightly 同 flags + `-Z build-std=std,panic_unwind` | 2,155,294 | 成功：Node UDP 环回自检 PASS |
+
+两次失败的 wasm-ld 原文：
+
+```text
+wasm-ld: error: --shared-memory is disallowed by fiberish_netstack-6cdec936e7749a92.fiberish_netstack.2b05a370eb0baf0-cgu.0.rcgu.o because it was not compiled with 'atomics' or 'bulk-memory' features.
+wasm-ld: error: --shared-memory is disallowed by panic_unwind-d80889a6ed9f545a.panic_unwind.4b633b3109595412-cgu.0.rcgu.o because it was not compiled with 'atomics' or 'bulk-memory' features.
+```
+
+stable 默认 target cfg 已包含 bulk-memory、mutable-globals，但无 atomics。添加 atomics 之后，阻塞点从 Netstack 对象变为预编译 Rust 标准库依赖；因此不能只给自身 crate 添加 flags。nightly 重编 std/panic_unwind 后，本次链接无未解析符号或其他链接错误。两种显式 atomics 构建均有 Rust 警告：`` unstable feature specified for `-Ctarget-feature`: `atomics` ``，P0 应固定已验证工具链并保留共享链接回归，不应视为稳定编译选项。未逐个隔离 bulk-memory、mutable-globals 或尝试 panic=abort 等替代方案。
+
+自检程序通过现有 C ABI 创建命名空间、检查 IPv4/prefix、注册回调、创建两个 UDP socket 并绑定端口，发送 10 字节至 127.0.0.1，通过 `fiber_netns_poll` 驱动 smoltcp，校验接收内容和来源端点，再关闭 socket、销毁命名空间。实际 Node 输出：
+
+```text
+shared threading support=1
+namespace=1 ipv4=0a000001/24 sent=10
+recv rc=0 bytes=10 payload=hello wasm source=7f000001:12345 next=50 notifications=2
+PASS
+```
+
+`wasm-dis` 确认 baseline 和 atomics-std 两者均导入共享内存：`(import "env" "memory" (memory $mimport$0 256 256 shared))`。本测试只在一个调用线程中使用 Netstack；验证了共享内存模块链接及运行，不代表并发调用或真实 CoreCLR P/Invoke 已验证。
+
+**体积**（原始未压缩 wasm，emcc `-O2`，相同 C 源码由 `-DBASELINE` 去掉 Rust 调用作对照）：
+
+| 对照 | baseline .wasm | 带 Netstack .wasm | 增量 |
+|---|---:|---:|---:|
+| pthread/shared，nightly 重编 std | 26,669 B | 129,602 B | **102,933 B** |
+| 非共享，stable 默认（也实测 PASS） | 7,247 B | 141,359 B | 134,112 B |
+
+此数值含自检逻辑及链接进来的必要依赖，经过链接器死代码消除，仅覆盖自检使用路径，**不是**全部 ABI、密码学 crate 或完整 Podish.Browser 的最终体积增量。归档大小差异还受编译器版本及预编译/现场编译 std 的构建配置影响，不能归因于 atomics 本身。
+
+实验目录保留 `README.md`、`env.sh`、`build.sh`、`build-std.sh`、`link.sh`、`smoke.c`、源码副本及全部编译/链接/运行日志、归档与 wasm 产物。
+
+### 7.2 Q2：现有 C ABI 与 P0 最小缺口
+
+源码中有 **47 个** `#[no_mangle] extern "C"` 导出；对 atomics-std 静态库使用 SDK `llvm-nm --defined-only --extern-only` 实测同样有 47 个 `T fiber_*` 符号。下表为源代码签名与语义，而非每个 API 均已动态执行。
+
+记号：`n: u64` 为 namespace handle，`s: u64` 为 socket handle；`ip: u32` 为 IPv4 大端数值（如 127.0.0.1 = 0x7f000001）；`port: u16`；`len/capacity: usize`（wasm32 为 32 位）；`T*` 表示指向 T 的指针，`const u8*` 为输入。除注明返回 u64 的创建函数外，返回值均为 i32：成功通常为 0，负数为错误（-1 参数、-2 对象不存在、-3 状态、-4 WouldBlock、-5 协议、-6 地址占用、-7 消息大小）；状态/容量查询有非负返回值。
+
+| 导出 | 参数 | 语义 |
+|---|---|---|
+| `fiber_netns_create_loopback` | ip, prefix: u8 | 创建 Loopback namespace，返回 u64 |
+| `fiber_netns_destroy` | n | 销毁 namespace |
+| `fiber_netns_get_ipv4` | n, u32* ip, u8* prefix | 读取配置 |
+| `fiber_netns_set_notify_callback` | n, Option&lt;extern C fn(usize)&gt; cb, usize userdata | 注册通知回调 |
+| `fiber_netns_clear_notify` | n | 清除通知合并标志 |
+| `fiber_netns_poll` | n, i64 now_ms, i64* next_poll_ms | 驱动 iface/device/socket，返回下次 poll 相对毫秒数 |
+| `fiber_netns_join_multicast` | n, ip | 加入 IPv4 组播、增加引用计数 |
+| `fiber_netns_leave_multicast` | n, ip | 退出组播、减少引用计数 |
+| `fiber_netns_allocate_ephemeral_port` | n, u16* port | 分配并预留临时 TCP 端口 |
+| `fiber_netns_reserve_tcp_port` | n, port | 预留指定 TCP 端口 |
+| `fiber_netns_release_tcp_port` | n, port | 释放 TCP 端口预留 |
+| `fiber_tcp_stream_create` | n | 创建 TCP stream，返回 u64（0 表示失败） |
+| `fiber_tcp_stream_create_sized` | n, usize send_bytes, usize recv_bytes | 指定 buffer 创建 stream，返回 u64 |
+| `fiber_tcp_listener_create` | n | 创建 TCP listener，返回 u64 |
+| `fiber_tcp_listener_create_sized` | n, usize send_bytes, usize recv_bytes | 指定 buffer 创建 listener，返回 u64 |
+| `fiber_udp_socket_create` | n | 创建 UDP socket，返回 u64 |
+| `fiber_udp_socket_create_sized` | n, usize send_bytes, usize recv_bytes | 指定 buffer 创建 UDP socket，返回 u64 |
+| `fiber_socket_set_buffers` | n, s, usize send_bytes, usize recv_bytes | 未连接/未绑定时调整 buffer |
+| `fiber_socket_get_buffers` | n, s, usize* send_bytes, usize* recv_bytes | 读取 buffer 容量 |
+| `fiber_tcp_stream_set_nodelay` | n, s, i32 enabled | 设置 TCP_NODELAY（也支持 listener） |
+| `fiber_tcp_stream_get_nodelay` | n, s | 返回 TCP_NODELAY 0/1 |
+| `fiber_tcp_stream_set_keepalive` | n, s, i64 interval_ms | 设置 keepalive，0 关闭（也支持 listener） |
+| `fiber_tcp_stream_get_keepalive` | n, s, i64* interval_ms | 读取 keepalive 周期 |
+| `fiber_tcp_stream_abort` | n, s | 中止 TCP stream |
+| `fiber_tcp_listener_listen` | n, s, port, u32 backlog | 开始监听并记录 backlog |
+| `fiber_tcp_listener_get_local_port` | n, s, u16* port | 查询监听端口 |
+| `fiber_tcp_stream_connect` | n, s, ip, port | 尝试 TCP connect，目前要求本地 listener 存在 |
+| `fiber_tcp_listener_accept` | n, s, u64* accepted | 取出待 accept 的 stream |
+| `fiber_tcp_stream_send` | n, s, const u8* data, usize len, usize* written | 写入 TCP 字节流 |
+| `fiber_tcp_stream_recv` | n, s, u8* buf, usize len, usize* read | 读取 TCP 字节流，EOF 返回 0 字节 |
+| `fiber_tcp_stream_can_read` | n, s | 当前可读 0/1 |
+| `fiber_tcp_stream_can_write` | n, s | 当前可写 0/1 |
+| `fiber_tcp_stream_send_available` | n, s | 返回剩余发送容量 |
+| `fiber_tcp_stream_may_read` | n, s | TCP 状态允许读 0/1 |
+| `fiber_tcp_stream_may_write` | n, s | TCP 状态允许写 0/1 |
+| `fiber_tcp_stream_close` | n, s | TCP 协议层关闭（不删除 handle） |
+| `fiber_tcp_listener_accept_pending` | n, s | 有待 accept 对象 0/1 |
+| `fiber_socket_close` | n, s | 删除对象，TCP 可能进入 linger 清理 |
+| `fiber_tcp_stream_state` | n, s | TCP 状态枚举 0–10 |
+| `fiber_tcp_stream_get_local_endpoint` | n, s, u32* ip, u16* port | 读取 TCP 本地端点 |
+| `fiber_tcp_stream_get_remote_endpoint` | n, s, u32* ip, u16* port | 读取 TCP 对端 |
+| `fiber_udp_socket_bind` | n, s, port | 绑定 UDP 端口，0 自动分配 |
+| `fiber_udp_socket_send_to` | n, s, ip, port, const u8* data, usize len, usize* written | 发送 UDP payload |
+| `fiber_udp_socket_recv_from` | n, s, u8* buf, usize len, usize* read, u32* ip, u16* port | 读取 UDP payload 和源端点 |
+| `fiber_udp_socket_can_read` | n, s | UDP 当前可读 0/1 |
+| `fiber_udp_socket_can_write` | n, s | UDP 当前可写 0/1 |
+| `fiber_udp_socket_get_local_endpoint` | n, s, u32* ip, u16* port | 读取 UDP 本地端点 |
+
+**可复用性（源码核对）：** 所有 socket API 都在传输层及其上，send/recv/send_to/recv_from 处理应用 payload，不能代替完整 IP 包注入/取出。当前 `NamespaceState.device` 的类型固定为 `Loopback`，构造时仅设置 127.0.0.1/8 与私网 CIDR，无 TunnelDevice、默认路由或 raw IP queue 导出。已有 `fiber_netns_poll`、通知回调和 clear_notify 可以继续作为驱动与调度契约；无需重复新增 poll。回调由持有 namespace mutex 的路径触发，应仅用于通知而非重入 Netstack。现有 TCP connect 在没有本地监听端口时直接返回 ERR_PROTOCOL，这一环回限定也需要在未来 tunnel 模式内部区分。仅增加 raw queue API 而不处理 device、路由及该限定，不能实现 P0 隧道。
+
+**最小新增面（设计建议，尚未实现/测试）：** 保留上述 ABI 及原生 Loopback 模式，P0 固定 IPv4 配置、默认路由和 MTU 时，新增三个函数即可表达 namespace 模式选择及原始包边界；配置动态路由等不在此最小接口内：
+
+```rust
+extern "C" fn fiber_netns_create_tunnel(ipv4_be: u32, prefix_len: u8, mtu: u16) -> u64;
+extern "C" fn fiber_netns_tunnel_rx(n: u64, packet: *const u8, len: usize) -> i32;
+extern "C" fn fiber_netns_tunnel_tx(n: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32;
+// 直接复用已有接口：
+extern "C" fn fiber_netns_poll(n: u64, now_ms: i64, next_poll_ms: *mut i64) -> i32;
+```
+
+建议 rx/tx 每次处理一个完整 IP 包，成功 0，空/满队列返回 -4，非法长度或容量不足返回 -7，不截断包；调用时复制，不保留跨 ABI 的指针。SAB ring 与 IRQ 属于宿主侧桥接，现有 poll/notify 契约可以继续使用。上述返回值是拟议契约而非现有实现。
+
+**.NET 静态导入路径（源码核对，尚未实测托管调用）：** `Fiberish.Core/Native/NetstackNative.cs` 当前使用 `[LibraryImport("fiberish_netstack", EntryPoint = "fiber_...")]`，由 ModuleInitializer 注册库名。 `NativeLibraryResolver.Resolve` 在 Browser 或禁止动态代码环境中先尝试 `NativeLibrary.TryLoad("__Internal", assembly, searchPath, ...)`；若失败再尝试原库名。P0 可沿用 LibraryImport + resolver，也可在 Browser 专用路径通过 `[DllImport("__Internal", EntryPoint = "fiber_netns_tunnel_rx", CallingConvention = CallingConvention.Cdecl)]` 对应 `static extern unsafe int TunnelRx(ulong n, byte* packet, nuint len)`，其他签名按 u64/usize/i64 对应 ulong/nuint/long。链接仍需按 §4.2 将静态库接入 `NativeFileReference`、按实际 P/Invoke 名称配置 `DirectPInvoke`（已有 SQLite 范式）、解除 Browser 条件限制并运行共享内存审计。本次 C 自检并未验证这些 MSBuild 或 CoreCLR 符号解析步骤。
+
+### 7.3 第 6 节复核状态及后续
+
+1. **第 6.1 项部分核实**：现有 smoltcp/std 静态库构建与 pthread/shared 链接、Node UDP 环回已通过；默认预编译 std 的共享链接失败并已找到 nightly 重编绕法。未来密码学 crate、CoreCLR 全量原生链接及 `audit_shared_browser.py` 尚未测。
+2. **第 6.2 项未核实**：未访问 Tailscale controlplane 或验证 COEP 响应头。
+3. **第 6.3 项未核实**：当前 47 个 C ABI 中无外部 IP 包入口或出口，未接入 TailnetDevice/SAB/IRQ，也未测小包吞吐、延迟、MTU。P0 下一步应在上述已验证共享工具链上实现并验证内存内哑管道，而非直接进入公网协议联调。
