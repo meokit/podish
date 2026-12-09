@@ -125,4 +125,21 @@ public sealed class ContainerRuntimeServiceDnsTests
         Assert.Equal(explicitServers,
             service.GetResolvedUpstreamDnsServers(explicitServers, mode, host, ["10.0.0.53"]));
     }
+
+    [Fact]
+    public void ConfigurePrivateGatewayDns_MapsGatewayToFirstIpv4UpstreamAndFallsBackTo8888()
+    {
+        var policy = PrivateEgressPolicy.CreateDefault();
+        ContainerRuntimeService.ConfigurePrivateGatewayDns(
+            policy, System.Net.IPAddress.Parse("10.88.0.2"), 24,
+            ["2001:4860:4860::8888", "223.6.6.6"]);
+
+        Assert.Equal(new System.Net.IPEndPoint(System.Net.IPAddress.Parse("10.88.0.1"), 53), policy.GatewayDnsForwarder);
+        Assert.Equal(new System.Net.IPEndPoint(System.Net.IPAddress.Parse("223.6.6.6"), 53), policy.GatewayDnsHostEndpoint);
+
+        ContainerRuntimeService.ConfigurePrivateGatewayDns(
+            policy, System.Net.IPAddress.Parse("10.88.0.2"), 24,
+            ["2001:4860:4860::8888"]);
+        Assert.Equal(new System.Net.IPEndPoint(System.Net.IPAddress.Parse("8.8.8.8"), 53), policy.GatewayDnsHostEndpoint);
+    }
 }

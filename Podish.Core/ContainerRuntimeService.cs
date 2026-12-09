@@ -304,6 +304,10 @@ public sealed class ContainerRuntimeService
             {
                 networkContext = networkBackend.CreateContainerNetwork(new ContainerNetworkSpec
                     { ContainerId = request.ContainerId });
+                var upstreamDns = GetResolvedUpstreamDnsServers(request.DnsServers, effectiveNetworkMode,
+                    ReadHostResolvConfLines(), GetHostDnsServersFromNetworkInterfaces());
+                ConfigurePrivateGatewayDns(networkContext.Namespace.EgressPolicy, networkContext.PrivateIpv4,
+                    networkContext.Namespace.PrefixLength, upstreamDns);
                 if (publishedPorts.Count > 0)
                 {
                     _portForwardManager ??= _portForwardManagerFactory();
@@ -1262,6 +1266,32 @@ public sealed class ContainerRuntimeService
         var resolvConfNameservers = ParseHostResolvConf(hostResolvConfLines, passthroughLines);
         var hostDnsServers = GetHostDnsServers(interfaceDnsServers, resolvConfNameservers, mode);
         return hostDnsServers.Count == 0 ? [FallbackDnsServer] : [.. hostDnsServers];
+    }
+
+    internal static void ConfigurePrivateGatewayDns(PrivateEgressPolicy policy, IPAddress privateIpv4,
+        byte prefixLength, IEnumerable<string> upstreamServers)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        ArgumentNullException.ThrowIfNull(privateIpv4);
+        ArgumentNullException.ThrowIfNull(upstreamServers);
+
+        var gatewayIp = GuestNetworkState.DeriveGateway(privateIpv4, prefixLength);
+        if (gatewayIp == null) return;
+
+        IPAddress? upstreamIpv4 = null;
+        foreach (var candidate in upstreamServers)
+        {
+            if (IPAddress.TryParse(candidate, out var parsed) &&
+                parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                upstreamIpv4 = parsed;
+                break;
+            }
+        }
+
+        upstreamIpv4 ??= IPAddress.Parse(FallbackDnsServer);
+        policy.GatewayDnsForwarder = new IPEndPoint(gatewayIp, 53);
+        policy.GatewayDnsHostEndpoint = new IPEndPoint(upstreamIpv4, 53);
     }
 
     private IEnumerable<string> ReadHostResolvConfLines()
