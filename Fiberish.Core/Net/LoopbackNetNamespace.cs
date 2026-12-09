@@ -32,6 +32,12 @@ public sealed class LoopbackNetNamespace : IDisposable
         (byte)(Ipv4AddressBe >> 24), (byte)(Ipv4AddressBe >> 16), (byte)(Ipv4AddressBe >> 8), (byte)Ipv4AddressBe
     ]);
 
+    /// <summary>
+    ///     Egress security policy for sockets that leave this namespace through host OS sockets.
+    ///     Local destinations never consult it; see <see cref="PrivateEgressPolicy" />.
+    /// </summary>
+    public PrivateEgressPolicy EgressPolicy { get; set; } = PrivateEgressPolicy.CreateDefault();
+
     public void Dispose()
     {
         if (Handle == 0)
