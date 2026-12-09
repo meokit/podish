@@ -36,14 +36,15 @@ internal struct HostPageKindRefStatsAccumulator
     public int MaxMapRefCount;
     public int MaxPinRefCount;
 
-    public void Include(in HostPageData page)
+    public void Include(in HostPageData page, int runPins)
     {
+        var pinCount = page.PinCount + runPins;
         PageCount++;
         OwnerResidentRefCount += page.OwnerResidentCount;
         MapRefCount += page.MapCount;
-        PinRefCount += page.PinCount;
-        TotalRefCount += page.OwnerResidentCount + page.MapCount + page.PinCount;
-        if (page.OwnerResidentCount == 0 && page.MapCount == 0 && page.PinCount == 0)
+        PinRefCount += pinCount;
+        TotalRefCount += page.OwnerResidentCount + page.MapCount + pinCount;
+        if (page.OwnerResidentCount == 0 && page.MapCount == 0 && pinCount == 0)
             ZeroRefPageCount++;
         if (page.Dirty)
             DirtyPageCount++;
@@ -55,7 +56,7 @@ internal struct HostPageKindRefStatsAccumulator
             BackedPageCount++;
         MaxOwnerResidentRefCount = Math.Max(MaxOwnerResidentRefCount, page.OwnerResidentCount);
         MaxMapRefCount = Math.Max(MaxMapRefCount, page.MapCount);
-        MaxPinRefCount = Math.Max(MaxPinRefCount, page.PinCount);
+        MaxPinRefCount = Math.Max(MaxPinRefCount, pinCount);
     }
 
     public readonly HostPageKindRefStats ToSnapshot()

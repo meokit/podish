@@ -19,6 +19,32 @@ public sealed class BrowserSchedulerIrqTests
     private const int SchedulerWake = 16;
     private const int HttpRpc = 64;
 
+    [Fact]
+    public void RunnableHostReplyObserverConsumesWakeOnlyWhenRequested()
+    {
+        int flags = SchedulerWake | Timer | HttpRpc | InputReady;
+        int dispatched = 0;
+        BrowserSchedulerHostBridge.Configure(InputReady, OutputDrained, Timer, SchedulerWake, HttpRpc,
+            _ => { }, () => { }, bits => flags |= bits,
+            (_, _) => throw new InvalidOperationException("Runnable poll must not block."),
+            mask =>
+            {
+                int matched = flags & mask;
+                flags &= ~matched;
+                return matched;
+            },
+            _ => { dispatched++; return 1; }, _ => 0);
+
+        Assert.False(BrowserSchedulerHostBridge.PollPendingInterrupts());
+        Assert.Equal(1, dispatched);
+        Assert.Equal(SchedulerWake | Timer | HttpRpc, flags);
+        Assert.True(BrowserSchedulerHostBridge.PollPendingInterrupts(observeSchedulerWake: true));
+        Assert.Equal(Timer | HttpRpc, flags);
+        Assert.False(BrowserSchedulerHostBridge.PollPendingInterrupts(observeSchedulerWake: true));
+        flags |= SchedulerWake;
+        Assert.True(BrowserSchedulerHostBridge.PollPendingInterrupts(observeSchedulerWake: true));
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(257)]

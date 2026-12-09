@@ -13,6 +13,8 @@ namespace Fiberish.Memory;
 public sealed class MemoryRuntimeContext : IDisposable
 {
     private readonly Lock _shmGate = new();
+    private readonly Lock _externalReadGate = new();
+    private bool _externalReadReserved;
     private long _aslrSequence;
     private bool _disposed;
     private IntPtr _cpuRun;
@@ -147,10 +149,17 @@ public sealed class MemoryRuntimeContext : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
-
-        _disposed = true;
+        lock (_externalReadGate)
+        {
+            if (_disposed)
+                return;
+            // A page pin survives process teardown, but cannot survive
+            // destruction of the entire backing pool. Require the owner to
+            // drain the external consumer before allowing runtime teardown.
+            if (_externalReadReserved)
+                throw new InvalidOperationException("External page read has not completed.");
+            _disposed = true;
+        }
         if (_cpuRun != IntPtr.Zero)
         {
             X86Native.DestroyRun(_cpuRun);
@@ -168,6 +177,33 @@ public sealed class MemoryRuntimeContext : IDisposable
         HostLocks.Dispose();
         HostPages.Dispose();
         BackingPagePool.Dispose();
+    }
+
+    // First cross-syscall consumer is deliberately limited to one in-flight
+    // range per runtime. No reservation can be obtained after disposal starts.
+    internal ExternalReadReservation? TryReserveExternalRead()
+    {
+        lock (_externalReadGate)
+        {
+            if (_disposed || _externalReadReserved) return null;
+            var reservation = new ExternalReadReservation(this);
+            _externalReadReserved = true;
+            return reservation;
+        }
+    }
+
+    internal sealed class ExternalReadReservation : IDisposable
+    {
+        private MemoryRuntimeContext? _owner;
+        internal ExternalReadReservation(MemoryRuntimeContext owner) => _owner = owner;
+
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            if (owner == null) return;
+            lock (owner._externalReadGate)
+                owner._externalReadReserved = false;
+        }
     }
 
     public long GetAllocatedBytes()

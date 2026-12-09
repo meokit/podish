@@ -1,5 +1,7 @@
 import {attachQueue,} from './sab-ring.mjs';
-import {commandAngleGles, commandAngleGlesResidentInput, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, MaxResidentTextureSegments, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus, submitAngleGpuFence, pollAngleGpuFence} from './angle-webgpu-probe.mjs';
+import {commandAngleGles, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, MaxResidentTextureSegments, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus, submitAngleGpuFence, pollAngleGpuFence} from './angle-webgpu-probe.mjs';
+import {submitAngleResidentUpload, pollAngleResidentUpload, submitAngleReadback, pollAngleReadback, decideAngleReadback, finishAngleReadback} from './angle-webgpu-probe.mjs';
+import {residentUploadWaitUs} from './resident-upload-source.mjs';
 import {
     attachInterruptController,
     IRQ_INPUT_READY,
@@ -144,12 +146,6 @@ function drawDesktop(address, width, height, stride) {
     self.postMessage({type: 'desktop-frame', width, height, pixels}, [pixels.buffer]);
 }
 
-export async function waitForInterrupt(mask = 0xFFFFFFFF, timeoutMs = -1) {
-    if (!interruptController)
-        return 0;
-    return await interruptController.wait(mask >>> 0, timeoutMs);
-}
-
 export function waitForInterruptSync(mask = 0xFFFFFFFF, timeoutMs = -1) {
     if (!interruptController)
         return 0;
@@ -268,6 +264,10 @@ async function getBrowserExports() {
         if (new URL(self.location.href).searchParams.get('fuseProfile') === '1')
             builder.withEnvironmentVariable('PODISH_FUSE_PROFILE', '1');
         const runtime = await builder.create();
+        // The Browser runtime is built with a shared-memory ABI. A stock
+        // private-memory package is an incompatible build, not another mode.
+        if (!(runtime.Module.HEAPU8.buffer instanceof SharedArrayBuffer))
+            throw new Error('Podish Browser requires the shared CoreCLR runtime pack');
         runtimeInstance = runtime;
 
         runtime.setModuleImports('podish-worker.mjs', {
@@ -283,22 +283,54 @@ async function getBrowserExports() {
                     new Uint32Array(heap.buffer, args >>> 0, GlesWords),
                     heap.subarray(payload >>> 0, (payload >>> 0) + length));
             },
-            commandAngleGlesResidentInput: (op, context, draw, read, args, segments, count, length) => {
+            traceSharedAnglePins: () => new URL(self.location.href).searchParams.get('uploadTrace') === '1',
+            reportResidentPin: (bytes, segments, pinMs, releaseMs) =>
+                console.info('RESIDENT_PIN_COST', JSON.stringify({bytes, segments, pinMs, releaseMs})),
+            submitAngleResidentUpload: (op, context, draw, read, args, segments, count, length) => {
                 const heap = runtimeInstance.Module.HEAPU8;
                 const offset = segments >>> 0, argsOffset = args >>> 0;
                 if (!Number.isInteger(count) || count <= 0 || count > MaxResidentTextureSegments ||
                     offset % 4 || offset > heap.length || count * 8 > heap.length - offset ||
                     argsOffset % 4 || argsOffset > heap.length || GlesWords * 4 > heap.length - argsOffset)
                     return -22;
-                return commandAngleGlesResidentInput(op, context, draw, read,
-                    new Uint32Array(heap.buffer, argsOffset, GlesWords),
-                    heap, new Uint32Array(heap.buffer, offset, count * 2), length);
+                const options = new URL(self.location.href).searchParams;
+                const waitUs = residentUploadWaitUs(length, options.get('uploadWaitUs'));
+                return submitAngleResidentUpload(op, context, draw, read,
+                    new Uint32Array(heap.buffer, argsOffset, GlesWords), heap,
+                    new Uint32Array(heap.buffer, offset, count * 2), length, interruptController?.buffer, waitUs,
+                    options.get('uploadTrace') === '1');
             },
+            submitAngleReadback: (op, context, draw, read, args, payload, length) => {
+                const heap = runtimeInstance.Module.HEAPU8;
+                const argsAt = args >>> 0, at = payload >>> 0;
+                if (!Number.isInteger(length) || length <= 0 || argsAt % 4 ||
+                    argsAt > heap.length || GlesWords * 4 > heap.length - argsAt ||
+                    at > heap.length || length > heap.length - at) return -22;
+                return submitAngleReadback(op, context, draw, read,
+                    new Uint32Array(heap.buffer, argsAt, GlesWords), heap.subarray(at, at + length),
+                    interruptController?.buffer, new URL(self.location.href).searchParams.get('uploadTrace') === '1');
+            },
+            pollAngleReadback,
+            decideAngleReadback: (token, segments, count) => {
+                if (!count) return decideAngleReadback(token);
+                const heap = runtimeInstance.Module.HEAPU8, at = segments >>> 0;
+                if (!Number.isInteger(count) || count <= 0 || count > MaxResidentTextureSegments ||
+                    at % 4 || at > heap.length || count * 8 > heap.length - at) return -22;
+                return decideAngleReadback(token, heap, new Uint32Array(heap.buffer, at, count * 2));
+            },
+            finishAngleReadback: (token, payload, length, direct) => {
+                const heap = runtimeInstance.Module.HEAPU8, at = payload >>> 0, flag = direct >>> 0;
+                if (!Number.isInteger(length) || length <= 0 || at > heap.length ||
+                    length > heap.length - at || flag % 4 || flag > heap.length || 4 > heap.length - flag)
+                    return -2147483648;
+                return finishAngleReadback(token, heap.subarray(at, at + length),
+                    new Int32Array(heap.buffer, flag, 1));
+            },
+            pollAngleResidentUpload,
             signalInterrupt,
             requestTimer,
             cancelTimer,
             pollInterrupt,
-            waitForInterrupt,
             waitForInterruptSync,
             pollInputPacketInto,
             pollOutputPacketInto,

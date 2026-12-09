@@ -2,6 +2,8 @@
 
 Standalone CMake, native Podish and Podish.Browser default to `3m` for both guests.
 The three presets select i386 and AArch64 instruction tables calibrated on macOS ARM64.
+Browser builds require the [shared-memory Sync toolchain](gles-browser-sync-only.md);
+there is no alternate GLES transport build mode.
 
 | Preset | Text growth limit per guest | Text growth limit with both guests |
 | --- | ---: | ---: |

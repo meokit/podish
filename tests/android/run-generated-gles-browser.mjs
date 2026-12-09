@@ -28,7 +28,7 @@ const timeout = setTimeout(() => {
     chrome?.kill();
     server.kill();
     socket?.close();
-}, 90000);
+}, process.env.GLES_TRANSFER_CAPTURE === '1' ? 150000 : 90000);
 try {
     const port = await new Promise((resolvePort, reject) => {
         server.stdout.once('data', data => resolvePort(data.toString().trim()));
@@ -48,7 +48,6 @@ try {
     socket = new WebSocket(targets.find(tab => tab.type === 'page').webSocketDebuggerUrl);
     await new Promise((res, rej) => { socket.addEventListener('open', res, {once:true}); socket.addEventListener('error', rej, {once:true}); });
     let next = 0, guestOutput = '';
-    const lifecycle = process.env.GLES_STATIC_LIFECYCLE_TEST;
     const lifecycleLog = [];
     const pending = new Map();
     const call = (method, params = {}, sessionId) => new Promise((resolveCall, reject) => {
@@ -82,34 +81,63 @@ try {
     await call('Runtime.enable');
     await call('Target.setAutoAttach', {autoAttach:true, waitForDebuggerOnStart:false, flatten:true});
     await call('Page.enable');
-    await call('Page.navigate', {url:`http://127.0.0.1:${port}/?android=${encodeURIComponent(guestImage)}&angleWebGpu=1&rawwasm=1${process.env.GLES_STATIC_ANGLE === "1" ? "&angleStatic=1" : ""}`});
+    const trace = "&uploadTrace=" + (process.env.GLES_SHARED_TRACE === "0" ? "0" : "1");
+    const wait = process.env.GLES_UPLOAD_WAIT_US === undefined ? "" :
+        "&uploadWaitUs=" + encodeURIComponent(process.env.GLES_UPLOAD_WAIT_US);
+    await call('Page.navigate', {url:`http://127.0.0.1:${port}/?android=${encodeURIComponent(guestImage)}&angleWebGpu=1&rawwasm=1${trace}${wait}`});
     let previousTerminal;
     while (!expired) {
         const response = await call('Runtime.evaluate', {expression:'document.querySelector(".xterm-rows")?.innerText ?? ""',returnByValue:true});
         const terminal = response.result.value ?? '';
         if (terminal !== previousTerminal) console.log('terminal:', terminal);
         previousTerminal = terminal;
-        if (['stop', 'pump-error'].includes(lifecycle) && terminal.includes('[process exited: 1]')) {
-            const needed = ['LIFECYCLE actual fence submitted', lifecycle === 'stop' ? 'LIFECYCLE stop control queued' : 'LIFECYCLE host pump rejected',
-                'LIFECYCLE actual retirement delivered 1', 'LIFECYCLE host drained'];
+        if (process.env.GLES_SHARED_LIFECYCLE_TEST === 'readback-stop' && terminal.includes('[process exited: 1]')) {
+            const needed = ['LIFECYCLE readback submitted', 'LIFECYCLE readback stop queued',
+                'LIFECYCLE readback fallback without output lease', 'LIFECYCLE readback settled 0'];
             let previous = -1;
             for (const marker of needed) {
                 const index = lifecycleLog.indexOf(marker);
-                if (index <= previous) throw new Error('Missing/out-of-order lifecycle marker: ' + marker);
+                if (index <= previous) throw new Error('Missing/out-of-order readback lifecycle marker: ' + marker);
                 previous = index;
             }
-            if ((guestOutput + terminal).includes('PASS: actual Browser GLES independent sessions'))
-                throw new Error('Guest continued after forced stop');
-            console.log('PASS: real static fence ' + lifecycle + '/drain');
+            if ((guestOutput + terminal).includes(expected)) throw new Error('Guest continued after forced stop');
+            console.log('PASS: real shared readback stop/drain without output lease');
+            break;
+        }
+        if (process.env.GLES_SHARED_LIFECYCLE_TEST === 'stop' && terminal.includes('[process exited: 1]')) {
+            const needed = ['LIFECYCLE resident upload submitted', 'LIFECYCLE resident stop queued',
+                'LIFECYCLE resident upload settled 0'];
+            let previous = -1;
+            for (const marker of needed) {
+                const index = lifecycleLog.indexOf(marker);
+                if (index <= previous) throw new Error('Missing/out-of-order resident lifecycle marker: ' + marker);
+                previous = index;
+            }
+            if ((guestOutput + terminal).includes(expected)) throw new Error('Guest continued after forced stop');
+            console.log('PASS: real shared resident upload stop/drain');
             break;
         }
         if (terminal.includes('FAIL:') || /process exited: [^0]/.test(terminal)) throw new Error(terminal);
         if (guestOutput.includes('FAIL:')) throw new Error(guestOutput);
         if ((guestOutput + terminal).includes(expected) && terminal.includes('[process exited: 0]')) {
-            if (lifecycle === 'error' && (!lifecycleLog.includes('LIFECYCLE actual read settled; reject result') ||
-                !lifecycleLog.includes('LIFECYCLE failed transport closing true')))
-                throw new Error('Missing actual read rejection or failed-host close');
+            if (process.env.GLES_SHARED_LIFECYCLE_TEST === 'readback-stop')
+                throw new Error('Guest completed instead of forced readback stop');
             await sleep(250);
+            if (process.env.GLES_TRANSFER_CAPTURE === '1') {
+                const capture = await call('Runtime.evaluate', {
+                    expression: `(() => {
+                        const chunks = globalThis.__podishTransferChunks ?? [];
+                        const decoder = new TextDecoder();
+                        return chunks.map(chunk => decoder.decode(chunk, {stream:true})).join('') + decoder.decode();
+                    })()`, returnByValue: true
+                });
+                const raw = capture.result.value ?? '';
+                const count = Number(raw.match(/TRANSFER_COUNT (\d+)/)?.[1]);
+                const actual = (raw.match(/^TRANSFER phase=/gm) ?? []).length;
+                if (!count || count !== actual || !raw.includes(expected))
+                    throw new Error(`Incomplete benchmark capture: ${actual}/${count}`);
+                console.log('TRANSFER_CAPTURE_BEGIN\n' + raw + '\nTRANSFER_CAPTURE_END');
+            }
             const canvas = await call('Runtime.evaluate', {
                 expression: `(() => {const r = document.querySelector('canvas[aria-label="Android desktop"]').getBoundingClientRect(); return {x:r.x,y:r.y,width:r.width,height:r.height,scale:1};})()`,
                 returnByValue: true

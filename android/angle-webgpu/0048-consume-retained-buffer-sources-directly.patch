@@ -1,0 +1,458 @@
+diff --git a/src/libANGLE/Buffer.h b/src/libANGLE/Buffer.h
+--- a/src/libANGLE/Buffer.h
++++ b/src/libANGLE/Buffer.h
+@@ -140,10 +140,12 @@
+                              const void *data,
+                              GLsizeiptr size,
+-                             BufferUsage usage);
++                             BufferUsage usage,
++                             const ExternalUploadSource *external = nullptr);
+     angle::Result bufferSubData(const Context *context,
+                                 BufferBinding target,
+                                 const void *data,
+                                 GLsizeiptr size,
+-                                GLintptr offset);
++                                GLintptr offset,
++                                const ExternalUploadSource *external = nullptr);
+     angle::Result copyBufferSubData(const Context *context,
+                                     Buffer *source,
+@@ -156,5 +158,6 @@
+                            GLsizeiptr length,
+                            GLbitfield access);
+-    angle::Result unmap(const Context *context, GLboolean *result);
++    angle::Result unmap(const Context *context, GLboolean *result,
++                        const ExternalUploadSource *external = nullptr);
+
+     // These are called when another operation changes Buffer data.
+@@ -251,5 +254,6 @@
+                                  BufferUsage usage,
+                                  GLbitfield flags,
+-                                 BufferStorage bufferStorage);
++                                 BufferStorage bufferStorage,
++                                 const ExternalUploadSource *external = nullptr);
+     angle::Result bufferExternalDataImpl(Context *context,
+                                          BufferBinding target,
+@@ -270,5 +274,6 @@
+                                         gl::BufferUsage usage,
+                                         GLbitfield flags,
+-                                        gl::BufferStorage bufferStorage);
++                                        gl::BufferStorage bufferStorage,
++                                        const ExternalUploadSource *external = nullptr);
+
+     BufferState mState;
+diff --git a/src/libANGLE/Buffer.cpp b/src/libANGLE/Buffer.cpp
+--- a/src/libANGLE/Buffer.cpp
++++ b/src/libANGLE/Buffer.cpp
+@@ -175,8 +175,9 @@
+                                  const void *data,
+                                  GLsizeiptr size,
+-                                 BufferUsage usage)
++                                 BufferUsage usage,
++                                 const ExternalUploadSource *external)
+ {
+     GLbitfield flags = (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_DYNAMIC_STORAGE_BIT_EXT);
+-    return bufferDataImpl(context, target, data, size, usage, flags, BufferStorage::Mutable);
++    return bufferDataImpl(context, target, data, size, usage, flags, BufferStorage::Mutable, external);
+ }
+
+@@ -188,5 +189,6 @@
+                                             gl::BufferUsage usage,
+                                             GLbitfield flags,
+-                                            gl::BufferStorage bufferStorage)
++                                            gl::BufferStorage bufferStorage,
++                                            const ExternalUploadSource *external)
+ {
+     // If we are using robust resource init, make sure the buffer starts cleared.
+@@ -194,12 +196,13 @@
+     gl::ZeroFillRequired zeroFillRequired =
+         (context != nullptr && context->isRobustResourceInitEnabled() && clientBuffer == nullptr &&
+-         data == nullptr && size > 0)
++         data == nullptr && external == nullptr && size > 0)
+             ? gl::ZeroFillRequired::Yes
+             : gl::ZeroFillRequired::No;
+
+     rx::BufferFeedback feedback;
+-    angle::Result result =
+-        mImpl->setDataWithUsageFlags(context, target, clientBuffer, data, size, usage, flags,
+-                                     bufferStorage, &feedback, zeroFillRequired);
++    angle::Result result = external
++        ? mImpl->setExternalData(context, target, size, usage, &feedback, *external)
++        : mImpl->setDataWithUsageFlags(context, target, clientBuffer, data, size, usage, flags,
++                                      bufferStorage, &feedback, zeroFillRequired);
+
+     applyImplFeedback(context, feedback);
+@@ -223,5 +226,6 @@
+                                      BufferUsage usage,
+                                      GLbitfield flags,
+-                                     BufferStorage bufferStorage)
++                                     BufferStorage bufferStorage,
++                                     const ExternalUploadSource *external)
+ {
+     if (mState.isMapped())
+@@ -239,5 +243,5 @@
+
+     ANGLE_TRY(
+-        setDataWithUsageFlags(context, target, nullptr, data, size, usage, flags, bufferStorage));
++        setDataWithUsageFlags(context, target, nullptr, data, size, usage, flags, bufferStorage, external));
+
+     bool wholeBuffer = size == mState.mSize;
+@@ -301,9 +305,12 @@
+                                     const void *data,
+                                     GLsizeiptr size,
+-                                    GLintptr offset)
++                                    GLintptr offset,
++                                    const ExternalUploadSource *external)
+ {
+     rx::BufferFeedback feedback;
+-    ANGLE_TRY_WITH_FINALLY(mImpl->setSubData(context, target, data, size, offset, &feedback),
+-                           applyImplFeedback(context, feedback));
++    ANGLE_TRY_WITH_FINALLY((external
++        ? mImpl->setExternalSubData(context, target, size, offset, &feedback, *external)
++        : mImpl->setSubData(context, target, data, size, offset, &feedback)),
++        applyImplFeedback(context, feedback));
+
+     mIndexRangeCache.invalidateRange(static_cast<unsigned int>(offset),
+@@ -397,5 +404,6 @@
+ }
+
+-angle::Result Buffer::unmap(const Context *context, GLboolean *result)
++angle::Result Buffer::unmap(const Context *context, GLboolean *result,
++                            const ExternalUploadSource *external)
+ {
+     ASSERT(mState.mMapped);
+@@ -403,6 +411,7 @@
+     rx::BufferFeedback feedback;
+     *result = GL_FALSE;
+-    ANGLE_TRY_WITH_FINALLY(mImpl->unmap(context, result, &feedback),
+-                           applyImplFeedback(context, feedback));
++    ANGLE_TRY_WITH_FINALLY((external
++        ? mImpl->unmapExternal(context, result, &feedback, *external)
++        : mImpl->unmap(context, result, &feedback)), applyImplFeedback(context, feedback));
+
+     mState.mMapped      = GL_FALSE;
+diff --git a/src/libANGLE/Context.h b/src/libANGLE/Context.h
+--- a/src/libANGLE/Context.h
++++ b/src/libANGLE/Context.h
+@@ -681,4 +681,9 @@
+                              GLenum type,
+                              const ExternalUploadSource &source);
++    void bufferExternalUpload(BufferBinding target, bool subdata, GLintptr offset,
++                              GLsizeiptr size, BufferUsage usage, const ExternalUploadSource &source);
++    GLboolean unmapExternalBuffer(BufferBinding target, const ExternalUploadSource &source);
++    void flushExternalBufferRange(BufferBinding target, GLintptr offset, GLsizeiptr length,
++                                  const ExternalUploadSource &source);
+     Texture *getTextureByTarget(TextureTarget target) const;
+     Texture *getSamplerTexture(unsigned int sampler, TextureType type) const;
+diff --git a/src/libANGLE/Context.cpp b/src/libANGLE/Context.cpp
+--- a/src/libANGLE/Context.cpp
++++ b/src/libANGLE/Context.cpp
+@@ -6644,4 +6644,35 @@
+ }
+
++void Context::bufferExternalUpload(BufferBinding target, bool subdata, GLintptr offset,
++                                   GLsizeiptr size, BufferUsage usage,
++                                   const ExternalUploadSource &source)
++{
++    Buffer *buffer = mState.getTargetBuffer(target);
++    ASSERT(buffer);
++    if (subdata)
++        ANGLE_CONTEXT_TRY(buffer->bufferSubData(this, target, nullptr, size, offset, &source));
++    else
++        ANGLE_CONTEXT_TRY(buffer->bufferData(this, target, nullptr, size, usage, &source));
++}
++
++GLboolean Context::unmapExternalBuffer(BufferBinding target, const ExternalUploadSource &source)
++{
++    Buffer *buffer = mState.getTargetBuffer(target);
++    ASSERT(buffer);
++    GLboolean result = GL_FALSE;
++    if (buffer->unmap(this, &result, &source) == angle::Result::Stop)
++        return GL_FALSE;
++    return result;
++}
++
++void Context::flushExternalBufferRange(BufferBinding target, GLintptr offset, GLsizeiptr length,
++                                       const ExternalUploadSource &source)
++{
++    Buffer *buffer = mState.getTargetBuffer(target);
++    ASSERT(buffer);
++    ANGLE_CONTEXT_TRY(buffer->getImplementation()->flushExternalMappedRange(
++        this, offset, length, source));
++}
++
+ void Context::attachShader(ShaderProgramID program, ShaderProgramID shader)
+ {
+diff --git a/src/libANGLE/renderer/BufferImpl.h b/src/libANGLE/renderer/BufferImpl.h
+--- a/src/libANGLE/renderer/BufferImpl.h
++++ b/src/libANGLE/renderer/BufferImpl.h
+@@ -23,4 +23,5 @@
+ class BufferState;
+ class Context;
++struct ExternalUploadSource;
+ }  // namespace gl
+
+@@ -69,4 +70,29 @@
+                                      size_t offset,
+                                      BufferFeedback *feedback)  = 0;
++    virtual bool supportsExternalBufferUpload() const { return false; }
++    virtual bool canExternalBufferWrite(const gl::Context *, size_t, size_t) const { return false; }
++    virtual angle::Result setExternalData(const gl::Context *, gl::BufferBinding, size_t,
++                                          gl::BufferUsage, BufferFeedback *,
++                                          const gl::ExternalUploadSource &)
++    {
++        return angle::Result::Stop;
++    }
++    virtual angle::Result setExternalSubData(const gl::Context *, gl::BufferBinding, size_t,
++                                             size_t, BufferFeedback *,
++                                             const gl::ExternalUploadSource &)
++    {
++        return angle::Result::Stop;
++    }
++    virtual angle::Result unmapExternal(const gl::Context *, GLboolean *, BufferFeedback *,
++                                        const gl::ExternalUploadSource &)
++    {
++        return angle::Result::Stop;
++    }
++    virtual angle::Result flushExternalMappedRange(const gl::Context *, size_t, size_t,
++                                                   const gl::ExternalUploadSource &)
++    {
++        return angle::Result::Stop;
++    }
++
+     virtual angle::Result copySubData(const gl::Context *context,
+                                       BufferImpl *source,
+diff --git a/src/libANGLE/renderer/wgpu/BufferWgpu.h b/src/libANGLE/renderer/wgpu/BufferWgpu.h
+--- a/src/libANGLE/renderer/wgpu/BufferWgpu.h
++++ b/src/libANGLE/renderer/wgpu/BufferWgpu.h
+@@ -40,4 +40,16 @@
+                              size_t offset,
+                              BufferFeedback *feedback) override;
++    bool supportsExternalBufferUpload() const override;
++    bool canExternalBufferWrite(const gl::Context *context, size_t offset, size_t size) const override;
++    angle::Result setExternalData(const gl::Context *context, gl::BufferBinding target, size_t size,
++                                  gl::BufferUsage usage, BufferFeedback *feedback,
++                                  const gl::ExternalUploadSource &source) override;
++    angle::Result setExternalSubData(const gl::Context *context, gl::BufferBinding target, size_t size,
++                                     size_t offset, BufferFeedback *feedback,
++                                     const gl::ExternalUploadSource &source) override;
++    angle::Result unmapExternal(const gl::Context *context, GLboolean *result, BufferFeedback *feedback,
++                                const gl::ExternalUploadSource &source) override;
++    angle::Result flushExternalMappedRange(const gl::Context *context, size_t offset, size_t length,
++                                           const gl::ExternalUploadSource &source) override;
+     angle::Result copySubData(const gl::Context *context,
+                               BufferImpl *source,
+@@ -73,4 +85,9 @@
+   private:
+     friend class TextureWgpu;
++    angle::Result setDataImpl(const gl::Context *context, gl::BufferBinding target, const void *data,
++                              size_t size, gl::ZeroFillRequired zeroFillRequired,
++                              const gl::ExternalUploadSource *external);
++    angle::Result writeExternalRange(ContextWgpu *context, size_t offset,
++                                     const gl::ExternalUploadSource &source);
+     angle::Result readRange(ContextWgpu *context, size_t offset, size_t size, uint8_t *data);
+     angle::Result writeRange(ContextWgpu *context, size_t offset, size_t size, const uint8_t *data);
+diff --git a/src/libANGLE/renderer/wgpu/BufferWgpu.cpp b/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
+@@ -19,4 +19,10 @@
+ #include "libANGLE/renderer/wgpu/wgpu_utils.h"
+
++#if defined(__EMSCRIPTEN__)
++extern "C" int podish_write_external_buffer(WGPUBuffer buffer, WGPUQueue queue,
++                                            uint32_t token, uint32_t offset,
++                                            uint32_t length, uint32_t allocationSize);
++#endif
++
+ namespace rx
+ {
+@@ -98,4 +104,37 @@
+ }
+
++angle::Result WriteMappedExternal(ContextWgpu *context,
++                                  webgpu::BufferHelper &buffer,
++                                  size_t offset,
++                                  const gl::ExternalUploadSource &source)
++{
++#if defined(__EMSCRIPTEN__)
++    const auto *wgpu = webgpu::GetProcs(context);
++    const auto &mapping = buffer.getMappedState();
++    const auto handle = buffer.getBuffer();
++    const size_t size = source.length;
++    ANGLE_CHECK(context, source.token && size && size <= 16 * 1024 * 1024 &&
++        offset % webgpu::kBufferMapOffsetAlignment == 0 &&
++        size % webgpu::kBufferMapSizeAlignment == 0 && handle.get() &&
++        buffer.isMappedForWrite() && mapping.has_value() &&
++        wgpu->bufferGetMapState(handle.get()) == WGPUBufferMapState_Mapped &&
++        offset >= mapping->offset && offset - mapping->offset <= mapping->size &&
++        size <= mapping->size - (offset - mapping->offset) &&
++        offset <= buffer.requestedSize() && size <= buffer.requestedSize() - offset &&
++        buffer.actualSize() <= UINT32_MAX && offset <= buffer.actualSize() &&
++        size <= buffer.actualSize() - offset, "Invalid external buffer map", GL_INVALID_OPERATION);
++    if (podish_write_external_buffer(handle.get(), nullptr, source.token,
++                                     static_cast<uint32_t>(offset), source.length,
++                                     static_cast<uint32_t>(buffer.actualSize())) != 1)
++    {
++        ANGLE_TRY(buffer.unmap());
++        ANGLE_CHECK_GL_ALLOC(context, false);
++    }
++    return angle::Result::Continue;
++#else
++    ANGLE_CHECK(context, false, "External buffer unavailable", GL_INVALID_OPERATION);
++#endif
++}
++
+ }  // namespace
+
+@@ -112,4 +151,19 @@
+                                   gl::ZeroFillRequired zeroFillRequired)
+ {
++    return setDataImpl(context, target, data, size, zeroFillRequired, nullptr);
++}
++
++angle::Result BufferWgpu::setExternalData(const gl::Context *context, gl::BufferBinding target,
++                                          size_t size, gl::BufferUsage usage, BufferFeedback *feedback,
++                                          const gl::ExternalUploadSource &source)
++{
++    return setDataImpl(context, target, nullptr, size, gl::ZeroFillRequired::No, &source);
++}
++
++angle::Result BufferWgpu::setDataImpl(const gl::Context *context, gl::BufferBinding target,
++                                      const void *data, size_t size,
++                                      gl::ZeroFillRequired zeroFillRequired,
++                                      const gl::ExternalUploadSource *external)
++{
+     ContextWgpu *contextWgpu = webgpu::GetImpl(context);
+     const DawnProcTable *wgpu   = webgpu::GetProcs(contextWgpu);
+@@ -125,5 +179,7 @@
+     }
+
+-    bool hasData = dataForImpl && size > 0;
++    ANGLE_CHECK(contextWgpu, !external || (external->length == size && !dataForImpl),
++                "Invalid external buffer allocation", GL_INVALID_OPERATION);
++    bool hasData = (external || dataForImpl) && size > 0;
+
+     // Allocate a new buffer if the current one is invalid, the size is different, or the current
+@@ -147,5 +203,8 @@
+         }
+
+-        ANGLE_TRY(WriteMappedBytes(contextWgpu, mBuffer, 0, size, dataForImpl));
++        if (external)
++            ANGLE_TRY(WriteMappedExternal(contextWgpu, mBuffer, 0, *external));
++        else
++            ANGLE_TRY(WriteMappedBytes(contextWgpu, mBuffer, 0, size, dataForImpl));
+     }
+
+@@ -161,6 +220,113 @@
+ {
+     return writeRange(webgpu::GetImpl(context), offset, size, static_cast<const uint8_t *>(data));
++}
++
++bool BufferWgpu::supportsExternalBufferUpload() const
++{
++#if defined(__EMSCRIPTEN__)
++    return true;
++#else
++    return false;
++#endif
++}
++
++static bool CanExternalWrite(const DawnProcTable *wgpu, const webgpu::BufferHelper &buffer,
++                             size_t offset, size_t size)
++{
++    if (!buffer.valid() || !size ||
++        size > 16 * 1024 * 1024 || size % webgpu::kBufferMapSizeAlignment ||
++        offset > buffer.requestedSize() || size > buffer.requestedSize() - offset ||
++        buffer.actualSize() > UINT32_MAX || offset > buffer.actualSize() ||
++        size > buffer.actualSize() - offset)
++        return false;
++    const auto handle = buffer.getBuffer();
++    const auto usage = wgpu->bufferGetUsage(handle.get());
++    if (usage & WGPUBufferUsage_MapWrite)
++        return offset % webgpu::kBufferMapOffsetAlignment == 0;
++    return (usage & WGPUBufferUsage_CopyDst) && offset % webgpu::kBufferCopyToBufferAlignment == 0;
+ }
+
++bool BufferWgpu::canExternalBufferWrite(const gl::Context *context, size_t offset, size_t size) const
++{
++    return supportsExternalBufferUpload() && CanExternalWrite(webgpu::GetProcs(context), mBuffer, offset, size);
++}
++
++angle::Result BufferWgpu::writeExternalRange(ContextWgpu *context, size_t offset,
++                                             const gl::ExternalUploadSource &source)
++{
++#if defined(__EMSCRIPTEN__)
++    const size_t size = source.length;
++    ANGLE_CHECK(context, source.token && CanExternalWrite(webgpu::GetProcs(context), mBuffer, offset, size),
++                "Invalid external buffer write", GL_INVALID_OPERATION);
++    ANGLE_TRY(mBuffer.unmap());
++    const auto handle = mBuffer.getBuffer();
++    const auto *wgpu = webgpu::GetProcs(context);
++    if (wgpu->bufferGetUsage(handle.get()) & WGPUBufferUsage_MapWrite)
++    {
++        ANGLE_TRY(mBuffer.mapImmediate(context, WGPUMapMode_Write, offset, size));
++        return WriteMappedExternal(context, mBuffer, offset, source);
++    }
++
++    // Submit any previously recorded reads before changing this buffer.
++    ANGLE_TRY(context->flush(webgpu::RenderPassClosureReason::GLFlush));
++    const auto queue = context->getQueue();
++    int wrote = podish_write_external_buffer(handle.get(), queue.get(), source.token,
++        static_cast<uint32_t>(offset), source.length, static_cast<uint32_t>(mBuffer.actualSize()));
++    if (wrote == 1)
++        return angle::Result::Continue;
++    ANGLE_CHECK_GL_ALLOC(context, wrote == 0);
++
++    // A multi-span source is faster through a single mapped GPU staging
++    // allocation on the measured runtime. Encode
++    // the same bounded range to the destination without CPU rearrangement.
++    webgpu::BufferHelper staging;
++    ANGLE_TRY(staging.initBuffer(wgpu, context->getDevice(), size,
++        WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, webgpu::MapAtCreation::Yes));
++    ANGLE_CHECK_GL_ALLOC(context, staging.valid());
++    ANGLE_TRY(WriteMappedExternal(context, staging, 0, source));
++    ANGLE_TRY(staging.unmap());
++    webgpu::CommandEncoderHandle encoder;
++    ANGLE_TRY(context->getCurrentCommandEncoder(webgpu::RenderPassClosureReason::GLFlush, &encoder));
++    wgpu->commandEncoderCopyBufferToBuffer(encoder.get(), staging.getBuffer().get(), 0,
++                                           handle.get(), offset, size);
++    return context->flush(webgpu::RenderPassClosureReason::GLFlush);
++#else
++    ANGLE_CHECK(context, false, "External buffer unavailable", GL_INVALID_OPERATION);
++#endif
++}
++
++angle::Result BufferWgpu::setExternalSubData(const gl::Context *context, gl::BufferBinding target,
++                                             size_t size, size_t offset, BufferFeedback *feedback,
++                                             const gl::ExternalUploadSource &source)
++{
++    auto *contextWgpu = webgpu::GetImpl(context);
++    ANGLE_CHECK(contextWgpu, source.length == size, "Invalid external subdata", GL_INVALID_OPERATION);
++    return writeExternalRange(contextWgpu, offset, source);
++}
++
++angle::Result BufferWgpu::unmapExternal(const gl::Context *context, GLboolean *result,
++                                        BufferFeedback *feedback, const gl::ExternalUploadSource &source)
++{
++    auto *contextWgpu = webgpu::GetImpl(context);
++    ANGLE_CHECK(contextWgpu, (mMapAccess & (GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT)) == GL_MAP_WRITE_BIT &&
++                source.length == mMapLength, "Invalid external mapped write", GL_INVALID_OPERATION);
++    ANGLE_TRY(writeExternalRange(contextWgpu, mMapOffset, source));
++    mMappedData.clear();
++    mMapAccess = 0;
++    *result = GL_TRUE;
++    return angle::Result::Continue;
++}
++
++angle::Result BufferWgpu::flushExternalMappedRange(const gl::Context *context, size_t offset,
++                                                   size_t length, const gl::ExternalUploadSource &source)
++{
++    auto *contextWgpu = webgpu::GetImpl(context);
++    ANGLE_CHECK(contextWgpu, (mMapAccess & (GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT)) ==
++                (GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT) && source.length == length &&
++                offset <= mMapLength && length <= mMapLength - offset &&
++                mMapOffset <= SIZE_MAX - offset, "Invalid external flush", GL_INVALID_OPERATION);
++    return writeExternalRange(contextWgpu, mMapOffset + offset, source);
++}
++
+ angle::Result BufferWgpu::copySubData(const gl::Context *context,
+                                       BufferImpl *source,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { GlesOp, BrowserGlesContract } from '../public/gles-contract.mjs';
-import { commandAngleGles, commandAngleGlesResidentInput, prepareAngleWebGpuProbe, GlesPayloadOffset, GlesWords, ProbeStatus }
+import { commandAngleGles, prepareAngleWebGpuProbe, GlesPayloadOffset, GlesWords, ProbeStatus }
     from '../public/angle-webgpu-probe.mjs';
 
 // Exercise the actual caller's SAB framing and Atomics reply contract, using a
@@ -59,33 +59,7 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
             invoke(op, output, 42);
         }
 
-        // Resident pages may be scattered, and must arrive in guest order.
-        const heap = Uint8Array.of(0, 4, 5, 6, 0, 0, 1, 2, 3, 0);
-        const unchanged = heap.slice();
-        const segments = Uint32Array.of(6, 3, 1, 3);
-        const resident = (op, descriptor = segments, length = 6) =>
-            commandAngleGlesResidentInput(op, 4, 5, 6, args, heap, descriptor, length);
-        for (const op of [GlesOp.GlTexImage2D, GlesOp.GlTexSubImage2D]) {
-            expectedOp = op;
-            reply = 0;
-            assert.equal(resident(op), 0);
-            reply = -12;
-            assert.equal(resident(op), -12);
-            assert.deepEqual(heap, unchanged, 'no SAB reply writes into MMU backing');
-        }
         const beforeInvalid = posts;
-        for (const [descriptor, length] of [
-            [Uint32Array.of(6, 3, 1, 4), 6],
-            [Uint32Array.of(6, 3), 6],
-            [Uint32Array.of(9, 6), 6],
-            [Uint32Array.of(6, 0, 1, 6), 6],
-            [Uint32Array.of(6), 6],
-            [segments, 0],
-            [segments, 64 * 1024 * 1024 + 1],
-        ]) assert.equal(resident(GlesOp.GlTexImage2D, descriptor, length), -22);
-        assert.equal(resident(GlesOp.GlReadPixels), -22);
-        assert.equal(posts, beforeInvalid, 'invalid descriptors never reach ANGLE');
-
         // Recoverable allocation failure in the compressed CPU staging path
         // must return ENOMEM, without posting a worker command or modifying
         // the guest payload. This is a controlled failure, not a RAM stress test.
@@ -97,7 +71,6 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
             for (const op of [GlesOp.GlCompressedTexImage2D, GlesOp.GlCompressedTexSubImage2D,
                 GlesOp.GlCompressedTexImage3D, GlesOp.GlCompressedTexSubImage3D])
                 invoke(op, initial, -12);
-            assert.equal(resident(GlesOp.GlTexImage2D), -12);
             assert.equal(posts, beforeInvalid);
         } finally {
             globalThis.SharedArrayBuffer = SharedBuffer;
@@ -107,8 +80,6 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
         status = ProbeStatus.Failed;
         invoke(GlesOp.GlReadPixels, initial, -5);
         invoke(GlesOp.GlTexImage2D, initial, -5);
-        assert.equal(resident(GlesOp.GlTexImage2D), -5);
-        assert.deepEqual(heap, unchanged);
 
         // Exercise the exact 2160x2400 and 4096-square tight RGBA8 payload
         // lengths on the real SAB framing path (not a GPU performance test).
@@ -116,21 +87,20 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
         reply = 0;
         expectedOp = GlesOp.GlTexImage2D;
         for (const length of [2160 * 2400 * 4, 4096 * 4096 * 4]) {
-            const bigHeap = new Uint8Array(length + 8);
+            const bigHeap = new Uint8Array(length);
             const half = length / 2;
             bigHeap[0] = 31;
             bigHeap[half - 1] = 32;
-            bigHeap[half + 8] = 41;
-            bigHeap[length + 7] = 42;
+            bigHeap[half] = 41;
+            bigHeap[length - 1] = 42;
             verifyPayload = staged => {
                 assert.equal(staged.length, length);
                 assert.deepEqual([staged[0], staged[half - 1], staged[half], staged[length - 1]],
-                    [41, 42, 31, 32]);
+                    [31, 32, 41, 42]);
                 staged[0] = 99;
             };
-            assert.equal(commandAngleGlesResidentInput(expectedOp, 4, 5, 6, args, bigHeap,
-                Uint32Array.of(half + 8, half, 0, half), length), 0);
-            assert.equal(bigHeap[half + 8], 41);
+            assert.equal(commandAngleGles(expectedOp, 4, 5, 6, args, bigHeap), 0);
+            assert.equal(bigHeap[0], 31);
         }
     } finally {
         delete globalThis.Worker;

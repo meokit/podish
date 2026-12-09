@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
-    <ItemGroup Condition="'$(PodishAngleStaticExports)' != 'true'">
-        <Compile Remove="Core/KernelScheduler.StaticAngle.cs"/>
+    <ItemGroup Condition="'$(RuntimeIdentifier)' != 'browser-wasm' and '$(FiberishForceBrowserWasm)' != 'true'">
+        <Compile Remove="Core/KernelScheduler.BrowserSync.cs"/>
     </ItemGroup>
 
     <ItemGroup>

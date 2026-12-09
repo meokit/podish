@@ -1,4 +1,5 @@
-import { BrowserGlesContract, GlesOp } from './gles-contract.mjs';
+import { BrowserGlesContract, GlesOp, GlToken } from './gles-contract.mjs';
+import { residentUploadSource, residentUploadCommand } from './resident-upload-source.mjs';
 export const ProbeStatus = Object.freeze({ Unavailable: 1, Failed: 2, Complete: 3 });
 export const ProbePixelOffset = Int32Array.BYTES_PER_ELEMENT;
 export const ProbePixelBytes = 8;
@@ -100,49 +101,159 @@ export function commandAngleGles(op, context, draw, read, args, payload) {
     return new Int32Array(response, 0, 2)[1];
 }
 
-// Trusted emulator-worker input segments (Wasm offsets, never guest pointers).
-// The descriptor and entire span are validated before posting a request.
-// Copy into the same SAB payload layout used by commandAngleGles; the nested
-// worker never receives a reference to emulator memory.
-export const MaxResidentTextureBytes = 64 * 1024 * 1024;
-export const MaxResidentTextureSegments = MaxResidentTextureBytes / 4096 + 1;
-export function commandAngleGlesResidentInput(op, context, draw, read, args, heap, segments, length) {
-    if (!worker)
-        return -95;
-    if ((op !== GlesOp.GlTexImage2D && op !== GlesOp.GlTexSubImage2D) ||
-        !Number.isInteger(length) || length <= 0 || length > MaxResidentTextureBytes ||
-        !(heap instanceof Uint8Array) || !(segments instanceof Uint32Array) ||
-        segments.length === 0 || segments.length % 2 || segments.length / 2 > MaxResidentTextureSegments)
+// Trusted host descriptor bound, shared by resident uploads and output commits.
+export const MaxResidentTextureSegments = 64 * 1024 * 1024 / 4096 + 1;
+
+// The shared runtime has one outstanding external read.
+// A timeout is NOT proof that the reader has stopped; never recycle its
+// lease or start another external read without a positive terminal reply.
+let residentPending = null, nextResidentToken = 1;
+const PendingResidentResult = -2147483648;
+
+export function submitAngleResidentUpload(op, context, draw, read, args, heap, descriptors, length, irqBuffer, waitUs, trace = false) {
+    if (!worker || residentPending || readbackPending || nextResidentToken >= 0x7fffffff) return -95;
+    if (!(args instanceof Uint32Array) || args.length !== GlesWords ||
+        !residentUploadCommand(op, args, length) ||
+        !(heap instanceof Uint8Array) || !(heap.buffer instanceof SharedArrayBuffer) ||
+        !(irqBuffer instanceof SharedArrayBuffer) || irqBuffer.byteLength !== 8 ||
+        !residentUploadSource(heap.buffer, descriptors, length))
         return -22;
-    let total = 0;
-    for (let i = 0; i < segments.length; i += 2) {
-        const offset = segments[i], count = segments[i + 1];
-        if (!count || offset > heap.length || count > heap.length - offset || count > length - total)
-            return -22;
-        total += count;
-    }
-    if (total !== length)
-        return -22;
-    let response;
+    let response, copiedDescriptors;
     try {
-        response = new SharedArrayBuffer(GlesPayloadOffset + length);
+        response = new SharedArrayBuffer(GlesPayloadOffset);
+        copiedDescriptors = new Uint32Array(descriptors); // bounded metadata only
+        new Uint32Array(response, 8, GlesWords).set(args);
     } catch (error) {
-        if (error instanceof RangeError)
-            return -12;
+        if (error instanceof RangeError) return -12;
         throw error;
     }
-    new Uint32Array(response, 8, GlesWords).set(args);
-    const staged = new Uint8Array(response, GlesPayloadOffset);
-    let destination = 0;
-    for (let i = 0; i < segments.length; i += 2) {
-        const offset = segments[i], count = segments[i + 1];
-        staged.set(heap.subarray(offset, offset + count), destination);
-        destination += count;
-    }
-    worker.postMessage({ glesOp: op, context, draw, read, response });
-    if (waitForAngleReply(response) !== ProbeStatus.Complete)
+    const token = nextResidentToken++;
+    const state = new Int32Array(response, 0, 2);
+    const started = performance.now();
+    residentPending = { token, state, started, length, waitUs, trace, deferred: false };
+    try {
+        worker.postMessage({ glesOp: op, context, draw, read, response,
+            residentUpload: { backing: heap.buffer, descriptors: copiedDescriptors, length, irqBuffer, trace } });
+    } catch (error) {
+        residentPending = null; // postMessage failed before accepting the request
         return -5;
-    return new Int32Array(response, 0, 2)[1];
+    }
+    const budget = Number.isFinite(waitUs) ? Math.min(2000, Math.max(0, waitUs)) / 1000 : 0;
+    if (budget > 0) Atomics.wait(state, 0, 0, budget);
+    return token;
+}
+
+export function pollAngleResidentUpload(token) {
+    if (!residentPending || residentPending.token !== token)
+        return PendingResidentResult; // no valid settlement proof
+    const status = Atomics.load(residentPending.state, 0);
+    if (status === 0) {
+        residentPending.deferred = true;
+        return PendingResidentResult;
+    }
+    const result = status === ProbeStatus.Complete ? residentPending.state[1] : -5;
+    if (residentPending.trace)
+        console.info('RESIDENT_UPLOAD_SETTLED', JSON.stringify({
+            bytes: residentPending.length, waitUs: residentPending.waitUs,
+            deferred: residentPending.deferred, ms: performance.now() - residentPending.started, result
+        }));
+    residentPending = null;
+    return result;
+}
+
+// GPU wait and CPU commit are separate. No writable backing descriptor
+// leaves the scheduler until the worker has positively announced readiness.
+let readbackPending = null;
+export function residentReadbackCommand(op, args, length) {
+    return args instanceof Uint32Array && args.length === GlesWords &&
+        Number.isInteger(length) && length >= 256 * 1024 && length <= 16 * 1024 * 1024 &&
+        ((op === GlesOp.GlReadPixels && args[2] > 0 && args[3] > 0 &&
+            args[4] === GlToken.GL_RGBA && args[5] === GlToken.GL_UNSIGNED_BYTE &&
+            args[2] * args[3] * 4 === length) ||
+         (op === GlesOp.GlMapBufferRange && args[2] === length &&
+            args[3] === GlToken.GL_MAP_READ_BIT && args[1] % 8 === 0 && length % 4 === 0));
+}
+
+export function submitAngleReadback(op, context, draw, read, args, payload, irqBuffer, trace = false) {
+    if (!worker || readbackPending || residentPending || nextResidentToken >= 0x7fffffff) return -95;
+    if (!(payload instanceof Uint8Array) || !residentReadbackCommand(op, args, payload.length) ||
+        !(irqBuffer instanceof SharedArrayBuffer) || irqBuffer.byteLength !== 8) return -22;
+    let response, control;
+    try {
+        response = new SharedArrayBuffer(GlesPayloadOffset + payload.length);
+        control = new SharedArrayBuffer(8);
+        new Uint32Array(response, 8, GlesWords).set(args);
+        if (op === GlesOp.GlReadPixels)
+            new Uint8Array(response, GlesPayloadOffset).set(payload); // preserve fallback bytes
+    } catch (error) {
+        if (error instanceof RangeError) return -12;
+        throw error;
+    }
+    const token = nextResidentToken++;
+    readbackPending = { token, response, control: new Int32Array(control), length: payload.length,
+        op, trace, started: performance.now(), ready: false, decided: false };
+    try {
+        worker.postMessage({ glesOp: op, context, draw, read, response, readback: { token, control, irqBuffer } });
+    } catch {
+        readbackPending = null;
+        return -5;
+    }
+    return token;
+}
+
+export function pollAngleReadback(token) {
+    const p = readbackPending;
+    if (!p || p.token !== token) return PendingResidentResult;
+    const state = Atomics.load(p.control, 0);
+    if (state === 1 && !p.decided) {
+        p.ready = true;
+        return 1;
+    }
+    return state === 2 ? 2 : PendingResidentResult;
+}
+
+// Only the scheduler owner may call this with a freshly checked output
+// lease. It must not run another Guest task until terminal acknowledgment.
+// A fallback decision carries no backing and can wait cooperatively.
+export function decideAngleReadback(token, heap = null, descriptors = null) {
+    const p = readbackPending;
+    if (!p || p.token !== token || p.decided || Atomics.load(p.control, 0) !== 1) return -22;
+    let commit = null;
+    if (heap && descriptors) {
+        if (!(heap instanceof Uint8Array) || !(heap.buffer instanceof SharedArrayBuffer) ||
+            !residentUploadSource(heap.buffer, descriptors, p.length)) return -22;
+        commit = { backing: heap.buffer, descriptors: new Uint32Array(descriptors) };
+    }
+    try { worker.postMessage({ readbackDecision: token, commit }); }
+    catch { return -5; }
+    p.decided = true;
+    if (!commit) return 0;
+    // No timeout is a proof that the writable consumer has stopped.
+    // Only the actual terminal reply permits releasing the lease.
+    for (;;) {
+        const state = Atomics.load(p.control, 0);
+        if (state === 2) break;
+        Atomics.wait(p.control, 0, state);
+    }
+    return 0;
+}
+
+export function finishAngleReadback(token, payload, direct) {
+    const p = readbackPending;
+    if (!p || p.token !== token || Atomics.load(p.control, 0) !== 2 ||
+        !(payload instanceof Uint8Array) || payload.length !== p.length ||
+        !(direct instanceof Int32Array) || direct.length !== 1)
+        return PendingResidentResult;
+    const status = new Int32Array(p.response, 0, 2);
+    const result = Atomics.load(status, 0) === ProbeStatus.Complete ? status[1] : -5;
+    direct[0] = Atomics.load(p.control, 1);
+    if (result >= 0 && !direct[0]) payload.set(new Uint8Array(p.response, GlesPayloadOffset));
+    if (p.trace) console.info('READBACK_SETTLED', JSON.stringify({
+        op: p.op, bytes: p.length, ready: p.ready, direct: Boolean(direct[0]),
+        result, elapsedMs: performance.now() - p.started
+    }));
+    readbackPending = null;
+    return result;
 }
 
 // Wait only for ANGLE to submit the commands. Actual GPU completion is

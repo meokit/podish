@@ -12,4 +12,4 @@ target_include_directories(sqlite3 PRIVATE "${sqlite_amalgamation_SOURCE_DIR}")
 target_compile_definitions(sqlite3 PRIVATE SQLITE_THREADSAFE=0 SQLITE_OMIT_LOAD_EXTENSION
     SQLITE_TEMP_STORE=3 SQLITE_ENABLE_COLUMN_METADATA SQLITE_ENABLE_PREUPDATE_HOOK
     SQLITE_ENABLE_FTS5 SQLITE_ENABLE_RTREE)
-target_compile_options(sqlite3 PRIVATE -O3)
+target_compile_options(sqlite3 PRIVATE -O3 -pthread)

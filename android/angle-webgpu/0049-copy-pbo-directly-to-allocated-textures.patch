@@ -1,0 +1,114 @@
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.h b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.h
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+@@ -164,5 +164,7 @@
+                                     const gl::ImageIndex &index,
+                                     const gl::Extents &glExtents,
+-                                    const gl::Offset &destOffset);
++                                    const gl::Offset &destOffset,
++                                    const webgpu::Format &format,
++                                    bool allowImmediate);
+
+     void stageClear(gl::LevelIndex targetLevel,
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -621,5 +621,7 @@
+                                              const gl::ImageIndex &index,
+                                              const gl::Extents &glExtents,
+-                                             const gl::Offset &destOffset)
++                                             const gl::Offset &destOffset,
++                                             const webgpu::Format &format,
++                                             bool allowImmediate)
+ {
+     constexpr uint64_t kMaxBytes = 64 * 1024 * 1024;
+@@ -641,4 +643,62 @@
+                 "Invalid GPU texture source range", GL_INVALID_OPERATION);
+
++    // A directly allocated level can consume the PBO in queue order.
++    // Do not bypass an earlier staged update, pending level redefinition,
++    // or framebuffer attachment/clear ownership (caller's eligibility).
++    const gl::LevelIndex levelGL(index.getLevelIndex());
++    const auto *pending = getLevelUpdates(levelGL);
++    if (allowImmediate && mTexture.get() && isTextureLevelInAllocatedImage(levelGL) &&
++        (!pending || pending->empty()) && mIntendedFormatID == format.getIntendedFormatID() &&
++        mActualFormatID == format.getActualImageFormatID() &&
++        mTextureDescriptor.dimension == WGPUTextureDimension_2D &&
++        mTextureDescriptor.size.depthOrArrayLayers == 1 &&
++        mTextureDescriptor.sampleCount == 1 && (mTextureDescriptor.usage & WGPUTextureUsage_CopyDst))
++    {
++        const auto level = toWgpuLevel(levelGL);
++        const auto extent = getLevelSize(level);
++        const auto &actual = format.getActualImageFormat();
++        uint32_t blockWidth = 1, blockHeight = 1, blockBytes = actual.pixelBytes;
++        if (actual.isBlock)
++        {
++            const auto &info = gl::GetSizedInternalFormatInfo(actual.glInternalFormat);
++            blockWidth = info.compressedBlockWidth;
++            blockHeight = info.compressedBlockHeight;
++            // This entry admits only ASTC compressed sources (16-byte blocks).
++            blockBytes = gl::IsASTC2DFormat(actual.glInternalFormat) ? 16 : 0;
++        }
++        if (blockBytes && blockWidth && blockHeight && destOffset.x >= 0 && destOffset.y >= 0 &&
++            destOffset.z == 0 && uint32_t(destOffset.x) <= extent.width &&
++            uint32_t(destOffset.y) <= extent.height &&
++            uint32_t(glExtents.width) <= extent.width - uint32_t(destOffset.x) &&
++            uint32_t(glExtents.height) <= extent.height - uint32_t(destOffset.y) &&
++            sourceOffset % blockBytes == 0 && destOffset.x % blockWidth == 0 &&
++            destOffset.y % blockHeight == 0 && glExtents.width % blockWidth == 0 &&
++            glExtents.height % blockHeight == 0 &&
++            uint64_t(glExtents.width / blockWidth) * blockBytes == rowPitch &&
++            uint32_t(glExtents.height / blockHeight) == rows)
++        {
++            ANGLE_TRY(source.unmap());
++            WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
++            src.buffer = sourceBuffer.get();
++            src.layout.offset = sourceOffset;
++            src.layout.bytesPerRow = rowPitch;
++            src.layout.rowsPerImage = rows;
++            WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
++            dst.texture = mTexture.get();
++            dst.mipLevel = level.get();
++            dst.origin = {uint32_t(destOffset.x), uint32_t(destOffset.y), 0};
++            WGPUExtent3D copyExtent{uint32_t(glExtents.width), uint32_t(glExtents.height), 1};
++            webgpu::CommandEncoderHandle encoder;
++            ANGLE_TRY(contextWgpu->getCurrentCommandEncoder(
++                RenderPassClosureReason::CopyBufferToTexture, &encoder));
++            mProcTable->commandEncoderCopyBufferToTexture(encoder.get(), &src, &dst, &copyExtent);
++            // Submit before returning: later PBO writes/deletion cannot
++            // change the already-queued texture contents.
++            ANGLE_TRY(contextWgpu->flush(RenderPassClosureReason::CopyBufferToTexture));
++            onStateChange(angle::SubjectMessage::SubjectChanged);
++            return angle::Result::Continue;
++        }
++    }
++
+     // Commit any pending mapped PBO writes before encoding the snapshot.
+     ANGLE_TRY(source.unmap());
+@@ -659,5 +719,4 @@
+     layout.bytesPerRow = rowPitch;
+     layout.rowsPerImage = rows;
+-    const gl::LevelIndex levelGL(index.getLevelIndex());
+     const auto region = GetSubresourceCopyRegion(index, destOffset, glExtents);
+     appendSubresourceUpdate(levelGL,
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+@@ -285,5 +285,7 @@
+         {
+             ANGLE_TRY(mImage->stageBufferUpload(contextWgpu, sourceBuffer, sourceOffset,
+-                allocation.ValueOrDie(), rowPitch, rows, index, size, gl::Offset(area.x, area.y, area.z)));
++                allocation.ValueOrDie(), rowPitch, rows, index, size, gl::Offset(area.x, area.y, area.z),
++                contextWgpu->getFormat(format), mOwnsImage && !mState.hasBeenBoundAsAttachment() &&
++                !TextureHasAnyRedefinedLevels(mRedefinedLevels)));
+             if (!mOwnsImage)
+                 ANGLE_TRY(mImage->flushStagedUpdates(contextWgpu));
+@@ -1025,5 +1027,7 @@
+             ANGLE_TRY(mImage->stageBufferUpload(contextWgpu, sourceBuffer, sourceOffset,
+                 allocationSize, outputRowPitch, glExtents.height, index, glExtents,
+-                gl::Offset(area.x, area.y, area.z)));
++                gl::Offset(area.x, area.y, area.z), webgpuFormat,
++                mOwnsImage && !mState.hasBeenBoundAsAttachment() &&
++                !TextureHasAnyRedefinedLevels(mRedefinedLevels)));
+             if (!mOwnsImage)
+                 ANGLE_TRY(mImage->flushStagedUpdates(contextWgpu));
