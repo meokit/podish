@@ -23,6 +23,7 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
     private int _cachedSocketError;
     private int _receiveTimeoutMs;
     private int _sendTimeoutMs;
+    private uint _guestMark;
 
     // AF_INET = 2, AF_INET6 = 10 (Linux)
     // SOCK_STREAM = 1, SOCK_DGRAM = 2
@@ -725,6 +726,9 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                     case LinuxConstants.SO_REUSEPORT:
                         // Windows has no Linux-style per-port socket distribution.
                         return -(int)Errno.ENOPROTOOPT;
+                    case GuestSocketMark.SO_MARK:
+                        // Stored guest-side only: host sockets reject SO_MARK without privileges.
+                        return GuestSocketMark.TrySet(task, optval, ref _guestMark);
                     case LinuxConstants.SO_RCVTIMEO:
                         if (optval.Length >= 8)
                         {
@@ -861,6 +865,8 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                         WriteTimevalMs(optval, _sendTimeoutMs);
                         written = 8;
                         return 0;
+                    case GuestSocketMark.SO_MARK:
+                        return GuestSocketMark.TryGet(optval, out written, _guestMark);
                     case LinuxConstants.SO_TYPE:
                         BinaryPrimitives.WriteInt32LittleEndian(optval, LinuxSocketType switch
                         {
@@ -1215,6 +1221,15 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
     }
 
     public int MapSocketError(SocketError err)
+    {
+        return MapHostSocketError(err);
+    }
+
+    /// <summary>
+    ///     Maps a host <see cref="SocketError" /> to a negative guest errno. Shared with the
+    ///     private-mode egress bridge so both socket paths report identical errors.
+    /// </summary>
+    internal static int MapHostSocketError(SocketError err)
     {
         return err switch
         {

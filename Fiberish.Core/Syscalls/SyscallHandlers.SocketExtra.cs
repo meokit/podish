@@ -37,6 +37,15 @@ public partial class SyscallManager
         var optval = new byte[optlen];
         if (optlen > 0 && !task.CPU.CopyFromUser(optvalPtr, optval)) return -(int)Errno.EFAULT;
 
+        // SO_MARK is privileged and fixed-size; validate centrally so every socket type reports
+        // the same errno. Linux checks the capability before the option length.
+        if (level == LinuxConstants.SOL_SOCKET && optname == GuestSocketMark.SO_MARK)
+        {
+            if (!task.Process.HasEffectiveCapabilityOrRoot(Fiberish.Core.Process.CapabilityNetAdmin))
+                return -(int)Errno.EPERM;
+            if (optlen < 4) return -(int)Errno.EINVAL;
+        }
+
         if (file.TryGetSocketOptionOps(out var ops))
         {
             var rc = ops.SetSocketOption(file, task, level, optname, optval);
