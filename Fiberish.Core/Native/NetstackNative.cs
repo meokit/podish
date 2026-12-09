@@ -21,6 +21,22 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_derp_frame_encode")]
     internal static unsafe partial int DerpFrameEncode(byte kind, byte* payload, nuint length, byte* output, nuint capacity);
 
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_session_create")]
+    internal static partial nuint DerpSessionCreate();
+
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_session_destroy")]
+    internal static partial void DerpSessionDestroy(nuint handle);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_session_receive")]
+    internal static unsafe partial int DerpSessionReceive(nuint handle, byte* input, nuint length,
+        byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_session_ready")]
+    internal static partial int DerpSessionReady(nuint handle);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_session_ping")]
+    internal static unsafe partial int DerpSessionPing(nuint handle, byte* output, nuint capacity);
+
     [LibraryImport(LibName, EntryPoint = "fiber_netns_set_notify_callback")]
     internal static partial int SetNotifyCallback(ulong handle, nint cb, nint userdata);
 

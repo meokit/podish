@@ -712,7 +712,15 @@ export function createPodishWorkerClient() {
 
     // Explicit standalone probe. The unauthenticated public path stops at
     // ServerKey; the synthetic Ping/Pong mode is limited to loopback.
-    async function runDerpProbe(rawUrl, simulation = false, timeoutMs = 10000) {
+    function runDerpProbe(rawUrl, simulation = false, timeoutMs = 10000) {
+        return runDerpTransport(rawUrl, simulation, timeoutMs, false)
+    }
+
+    function runDerpSessionProbe(rawUrl, timeoutMs = 90000) {
+        return runDerpTransport(rawUrl, false, timeoutMs, true)
+    }
+
+    async function runDerpTransport(rawUrl, simulation, timeoutMs, session) {
         if (terminated || derpProbe || tunnelPump || guestTunnelActive)
             throw new Error('Worker already has an active run loop.')
         const url = new URL(rawUrl)
@@ -721,7 +729,7 @@ export function createPodishWorkerClient() {
             (url.protocol !== 'wss:' && !(loopback && url.protocol === 'ws:')) ||
             (simulation && !loopback))
             throw new Error('DERP probe requires wss://host/derp or a loopback simulator.')
-        if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60000)
+        if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > (session ? 180000 : 60000))
             throw new Error('Invalid DERP probe timeout.')
         const storage = createDerpStorage()
         const transport = createDerpWebSocketTransport(url.href, attachDerpStorage(storage), sabState.irq)
@@ -731,7 +739,9 @@ export function createPodishWorkerClient() {
             if (terminated) throw new Error('Session stopped.')
             sabState.irq.take(IRQ_DERP | IRQ_DERP_OUTPUT)
             worker.postMessage({type: 'attach-derp', storage})
-            const result = await invoke('RunDerpTransportProbe', [simulation, timeoutMs])
+            const result = session
+                ? await invoke('RunDerpSessionProbe', [timeoutMs])
+                : await invoke('RunDerpTransportProbe', [simulation, timeoutMs])
             return {result, ...transport.stats()}
         } finally {
             await transport.stop()
@@ -803,6 +813,7 @@ export function createPodishWorkerClient() {
         signalSchedulerWake,
         startRunLoop,
         runDerpProbe,
+        runDerpSessionProbe,
         startTunnelPump,
         stopTunnelPump,
         writeTunnelPacket,
