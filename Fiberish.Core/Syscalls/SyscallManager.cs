@@ -274,6 +274,30 @@ public partial class SyscallManager
     internal bool ImmediateSyscallsEnabled { get; set; } = DefaultImmediateSyscalls;
     public NetworkMode NetworkMode { get; set; } = NetworkMode.Host;
 
+    private readonly Lock _guestNetworkStateGate = new();
+    private GuestNetworkState? _guestNetworkState;
+
+    /// <summary>
+    ///     Live, mutable guest network state (interfaces, routes, rules) backing the netlink
+    ///     control plane, interface ioctls and /proc/net. Rebuilt when the network mode or the
+    ///     private namespace identity changes; mutations persist otherwise.
+    /// </summary>
+    public GuestNetworkState GuestNetworkState
+    {
+        get
+        {
+            var ns = TryGetPrivateNetNamespace();
+            lock (_guestNetworkStateGate)
+            {
+                if (_guestNetworkState == null ||
+                    _guestNetworkState.SourceMode != NetworkMode ||
+                    !ReferenceEquals(_guestNetworkState.SourceNamespace, ns))
+                    _guestNetworkState = new GuestNetworkState(NetworkMode, ns);
+                return _guestNetworkState;
+            }
+        }
+    }
+
     /// <summary>
     ///     Gets mount information for /proc/mounts.
     ///     Dynamically generated from the current mount namespace state.
