@@ -21,6 +21,7 @@ internal static partial class BrowserSabInterop
     internal const int IrqTunnel = 1 << 8;
     internal const int IrqTunnelOutput = 1 << 9;
     internal const int IrqDerp = 1 << 10;
+    internal const int IrqControl = 1 << 12;
     internal const int TunnelPacketCapacity = 1536;
     internal const int TunnelSlotCount = 16;
 
@@ -90,6 +91,18 @@ internal static partial class BrowserSabInterop
 
     [JSImport("derpTxFromMemory", "podish-worker.mjs")]
     internal static partial int DerpTxFromMemory(nint buffer, int length);
+
+    [JSImport("controlStatus", "podish-worker.mjs")]
+    internal static partial int ControlStatus();
+
+    [JSImport("controlRxIntoMemory", "podish-worker.mjs")]
+    internal static partial int ControlRxIntoMemory(nint buffer, int capacity);
+
+    [JSImport("controlTxFromMemory", "podish-worker.mjs")]
+    internal static partial int ControlTxFromMemory(nint buffer, int length);
+
+    [JSImport("controlTxWritable", "podish-worker.mjs")]
+    internal static partial int ControlTxWritable();
 
     [JSImport("tunnelRxIntoMemory", "podish-worker.mjs")]
     internal static partial int TunnelRxIntoMemory(nint buffer, int capacity);

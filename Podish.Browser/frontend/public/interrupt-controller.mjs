@@ -14,6 +14,8 @@ export const IRQ_TUNNEL = 1 << 8 // host -> worker: ingress, freed egress, stop
 export const IRQ_TUNNEL_OUTPUT = 1 << 9 // worker -> host: egress
 export const IRQ_DERP = 1 << 10 // host -> worker: transport status / ingress / space
 export const IRQ_DERP_OUTPUT = 1 << 11 // worker -> host: stream egress
+export const IRQ_CONTROL = 1 << 12 // host -> worker: control transport status / ingress / space
+export const IRQ_CONTROL_OUTPUT = 1 << 13 // worker -> host: control stream egress
 
 const WAIT_SLICE_MS = 100
 

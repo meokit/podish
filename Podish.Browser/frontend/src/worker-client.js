@@ -1,3 +1,4 @@
+import {createControlStorage, attachControlStorage, createControlWebSocketTransport} from '../public/control-sab.mjs'
 import {createDerpStorage, attachDerpStorage, createDerpWebSocketTransport} from '../public/derp-sab.mjs'
 import {createTouchQueue} from './desktop-touch.js'
 import {imageCacheOptions, PreparedImageCache} from './image-cache.js'
@@ -26,6 +27,8 @@ import {
     IRQ_TUNNEL_OUTPUT,
     IRQ_DERP,
     IRQ_DERP_OUTPUT,
+    IRQ_CONTROL,
+    IRQ_CONTROL_OUTPUT,
 } from '../public/interrupt-controller.mjs'
 import {
     attachHttpRpcController,
@@ -117,6 +120,7 @@ export function createPodishWorkerClient() {
     let desktopHasFrame = false
     let terminated = false
     let derpProbe = null
+    let controlSession = null
     let tunnelPump = null
     let guestTunnelActive = false
     let onFrameCallback = null
@@ -575,7 +579,7 @@ export function createPodishWorkerClient() {
     }
 
     function startRunLoop() {
-        if (derpProbe || tunnelPump || guestTunnelActive) throw new Error('Worker already has an active run loop.')
+        if (controlSession || derpProbe || tunnelPump || guestTunnelActive) throw new Error('Worker already has an active run loop.')
         resetTunnel()
         guestTunnelActive = true
         worker.postMessage({type: 'run-session'})
@@ -671,7 +675,7 @@ export function createPodishWorkerClient() {
         sabState.irq.take(IRQ_TUNNEL | IRQ_TUNNEL_OUTPUT)
     }
     function startTunnelPump(seedEcho = false) {
-        if (terminated || derpProbe || tunnelPump || guestTunnelActive) throw new Error('Tunnel pump is already running or session stopped.')
+        if (terminated || controlSession || derpProbe || tunnelPump || guestTunnelActive) throw new Error('Tunnel pump is already running or session stopped.')
         resetTunnel()
         tunnelPump = invoke('RunTunnelPump', [seedEcho]).finally(() => { tunnelPump = null })
         return tunnelPump
@@ -721,7 +725,7 @@ export function createPodishWorkerClient() {
     }
 
     async function runDerpTransport(rawUrl, simulation, timeoutMs, session) {
-        if (terminated || derpProbe || tunnelPump || guestTunnelActive)
+        if (terminated || controlSession || derpProbe || tunnelPump || guestTunnelActive)
             throw new Error('Worker already has an active run loop.')
         const url = new URL(rawUrl)
         const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
@@ -747,6 +751,100 @@ export function createPodishWorkerClient() {
             await transport.stop()
             if (!terminated) worker.postMessage({type: 'detach-derp'})
             derpProbe = null
+        }
+    }
+
+    // Explicit owner-worker session. Identity export is separate and opt-in;
+    // normal status, stats and netmap never contain credentials.
+    async function startControlSession({url: rawUrl, controlPublic, hostname = 'podish-browser', authKey = '', privateIdentity = ''}) {
+        if (terminated || controlSession || derpProbe || tunnelPump || guestTunnelActive)
+            throw new Error('Worker already has an active run loop.')
+        const url = new URL(rawUrl)
+        if (url.protocol !== 'wss:' || url.pathname !== '/ts2021' || url.username || url.password || url.hash || url.search)
+            throw new Error('Control requires wss://host/ts2021 without credentials or query.')
+        if (!/^mkey:[a-f0-9]{64}$/i.test(controlPublic) || !/^(?:[a-f0-9]{128})?$/i.test(privateIdentity) ||
+            typeof authKey !== 'string' || authKey.length > 4096 || typeof hostname !== 'string' || !hostname || hostname.length > 253)
+            throw new Error('Invalid control configuration.')
+        const storage = createControlStorage()
+        const sidecar = attachControlStorage(storage)
+        const session = {transport: null, stopping: false, inFlight: null}
+        controlSession = session
+        try {
+            await ready
+            if (terminated) throw new Error('Session stopped.')
+            sabState.irq.take(IRQ_CONTROL | IRQ_CONTROL_OUTPUT)
+            worker.postMessage({type: 'attach-control', storage})
+            const started = await invoke('StartControlSession', [url.host, hostname, controlPublic.slice(5), authKey, privateIdentity])
+            // No credential in the query, only the authenticated Noise initiation.
+            authKey = privateIdentity = ''
+            if (!/^[a-f0-9]{202}:[a-f0-9]{128}$/i.test(started))
+                throw new Error('Control initialization failed.')
+            const [init, publics] = started.split(':')
+            const binary = Uint8Array.from(init.match(/../g), hex => parseInt(hex, 16))
+            url.searchParams.set('X-Tailscale-Handshake', btoa(String.fromCharCode(...binary)))
+            const transport = createControlWebSocketTransport(url.href, sidecar, sabState.irq)
+            session.transport = transport
+            transport.connect()
+            const states = ['Idle', 'Connecting', 'AuthNeeded', 'Registered', 'Netmap', 'Unauthorized', 'ProtocolError', 'Disconnected', 'MapChanged']
+            function ensureRunning() {
+                if (terminated || session.stopping || controlSession !== session)
+                    throw new Error('Control session stopped.')
+            }
+            function poll(waitMs = 250) {
+                ensureRunning()
+                if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 250 || session.inFlight)
+                    throw new Error('Invalid or concurrent control poll.')
+                const task = (async () => {
+                    const code = await invoke('PollControlSession', [waitMs])
+                    const state = states[code] ?? 'ProtocolError'
+                    if (code < 0) transport.disconnect()
+                    const reason = code < 0 ? 'Control worker I/O error' :
+                        code === 2 || code >= 5 ? await invoke('CopyControlError') : ''
+                    return {state, reason, ...transport.stats()}
+                })()
+                session.inFlight = task
+                return task.finally(() => { if (session.inFlight === task) session.inFlight = null })
+            }
+            return {
+                machinePublic: 'mkey:' + publics.slice(0, 64).toLowerCase(),
+                nodePublic: 'nodekey:' + publics.slice(64).toLowerCase(),
+                poll,
+                async netmap() {
+                    ensureRunning()
+                    const text = await invoke('CopyControlNetmap')
+                    return text ? JSON.parse(text) : null
+                },
+                exportPrivateIdentity() {
+                    ensureRunning()
+                    return invoke('ExportControlPrivateIdentity')
+                },
+                authUrl() {
+                    ensureRunning()
+                    return invoke('CopyControlAuthUrl')
+                },
+                disconnect() { transport.disconnect() },
+                stats: transport.stats,
+                async stop() {
+                    if (session.stopping) return
+                    session.stopping = true
+                    await transport.stop()
+                    try {
+                        await session.inFlight?.catch(() => {})
+                        if (!terminated) await invoke('StopControlSession')
+                    } finally {
+                        if (!terminated) worker.postMessage({type: 'detach-control'})
+                        if (controlSession === session) controlSession = null
+                    }
+                },
+            }
+        } catch {
+            await session.transport?.stop()
+            if (!terminated) {
+                try { await invoke('StopControlSession') } catch {}
+                worker.postMessage({type: 'detach-control'})
+            }
+            if (controlSession === session) controlSession = null
+            throw new Error('Control initialization failed.')
         }
     }
 
@@ -814,6 +912,7 @@ export function createPodishWorkerClient() {
         startRunLoop,
         runDerpProbe,
         runDerpSessionProbe,
+        startControlSession,
         startTunnelPump,
         stopTunnelPump,
         writeTunnelPacket,
@@ -825,6 +924,7 @@ export function createPodishWorkerClient() {
             if (terminated) return
             terminated = true
             derpProbe?.stop()
+            controlSession?.transport?.stop()
             cacheAbort.abort()
             if (imageCache) console.info('[podish/image-cache] session stats', imageCache.stats)
             touchQueue.dispose()

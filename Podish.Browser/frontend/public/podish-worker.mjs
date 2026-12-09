@@ -1,6 +1,7 @@
 import {attachQueue,} from './sab-ring.mjs';
 import {attachTunnelRing, attachTunnelControl} from './tunnel-sab.mjs';
 import {attachDerpStorage} from './derp-sab.mjs';
+import {attachControlStorage} from './control-sab.mjs';
 import {commandAngleGles, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, MaxResidentTextureSegments, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus, submitAngleGpuFence, pollAngleGpuFence} from './angle-webgpu-probe.mjs';
 import {submitAngleResidentUpload, pollAngleResidentUpload, submitAngleReadback, pollAngleReadback, decideAngleReadback, finishAngleReadback} from './angle-webgpu-probe.mjs';
 import {residentUploadWaitUs} from './resident-upload-source.mjs';
@@ -14,6 +15,7 @@ import {
     IRQ_TUNNEL,
     IRQ_TUNNEL_OUTPUT,
     IRQ_DERP_OUTPUT,
+    IRQ_CONTROL_OUTPUT,
 } from './interrupt-controller.mjs';
 import {
     attachHttpRpcController,
@@ -30,6 +32,7 @@ let timerControl = null;
 let httpRpc = null;
 let tunnel = null;
 let derp = null;
+let controlStream = null;
 let desktopFrameInFlight = null;
 let desktopGpuCanvas = null;
 
@@ -203,6 +206,23 @@ function derpTxFromMemory(ptr, len) {
     const start = ptr >>> 0;
     const n = derp.egress.tryWriteLossy(runtimeInstance.Module.HEAPU8.subarray(start, start + len));
     if (n > 0) signalInterrupt(IRQ_DERP_OUTPUT);
+    return n;
+}
+
+function controlStatus() { return controlStream?.status() ?? -1; }
+function controlTxWritable() { return controlStream?.egress.writableBytes() ?? -1; }
+function controlRxIntoMemory(ptr, cap) {
+    if (!controlStream || !runtimeInstance) return -1;
+    const bytes = controlStream.ingress.tryRead(cap);
+    if (!bytes) return 0;
+    runtimeInstance.Module.HEAPU8.set(bytes, ptr >>> 0);
+    return bytes.length;
+}
+function controlTxFromMemory(ptr, len) {
+    if (!controlStream || !runtimeInstance) return -1;
+    const start = ptr >>> 0;
+    const n = controlStream.egress.tryWriteLossy(runtimeInstance.Module.HEAPU8.subarray(start, start + len));
+    if (n > 0) signalInterrupt(IRQ_CONTROL_OUTPUT);
     return n;
 }
 
@@ -399,6 +419,10 @@ async function getBrowserExports() {
             cancelTimer,
             pollInterrupt,
             waitForInterruptSync,
+            controlStatus,
+            controlTxWritable,
+            controlRxIntoMemory,
+            controlTxFromMemory,
             derpRequestConnect,
             derpStatus,
             derpCloseCode,
@@ -549,6 +573,14 @@ self.onmessage = async event => {
     }
     if (message?.type === 'attach-desktop') {
         desktopFrameInFlight = new Int32Array(message.frameState);
+        return;
+    }
+    if (message?.type === 'attach-control') {
+        controlStream = attachControlStorage(message.storage);
+        return;
+    }
+    if (message?.type === 'detach-control') {
+        controlStream = null;
         return;
     }
     if (message?.type === 'attach-derp') {
