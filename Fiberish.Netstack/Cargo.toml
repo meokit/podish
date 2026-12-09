@@ -8,3 +8,8 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "socket-icmp", "multicast"] }
+# DERP session only: NaCl crypto_box, no WireGuard/Noise/control dependencies.
+crypto_box = { version = "0.9.1", default-features = false, features = ["alloc", "salsa20"] }
+curve25519-dalek = { version = "4", default-features = false, features = ["zeroize"] }
+getrandom = "0.2"
+zeroize = "1"

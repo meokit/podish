@@ -1,8 +1,8 @@
 //! Sans-I/O DERP v2 framing. Login and cryptography are deliberately separate.
 //! Wire format: https://github.com/tailscale/tailscale/blob/main/derp/derp.go
 
-const HEADER_LEN: usize = 5;
-const MAX_PAYLOAD: usize = 1 << 20;
+pub(super) const HEADER_LEN: usize = 5;
+pub(super) const MAX_PAYLOAD: usize = 1 << 20;
 const MAX_PACKET: usize = 64 << 10;
 const KEY_LEN: usize = 32;
 const SERVER_MAGIC: &[u8] = b"DERP\xf0\x9f\x94\x91";
@@ -37,13 +37,13 @@ impl From<u8> for FrameType {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct FrameHeader {
-    kind: FrameType,
+pub(super) struct FrameHeader {
+    pub(super) kind: FrameType,
     length: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Error {
+pub(super) enum Error {
     Length,
     Magic,
 }
@@ -78,7 +78,7 @@ impl FrameHeader {
 
 // Incomplete input consumes nothing; caller keeps the prefix and appends bytes.
 // Unknown payloads are skipped, never copied out or interpreted.
-fn decode(bytes: &[u8]) -> Result<Option<(FrameHeader, usize)>, Error> {
+pub(super) fn decode(bytes: &[u8]) -> Result<Option<(FrameHeader, usize)>, Error> {
     if bytes.len() < HEADER_LEN {
         return Ok(None);
     }
@@ -94,7 +94,7 @@ fn decode(bytes: &[u8]) -> Result<Option<(FrameHeader, usize)>, Error> {
     Ok(Some((header, consumed)))
 }
 
-fn encode(kind: u8, payload: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+pub(super) fn encode(kind: u8, payload: &[u8], output: &mut [u8]) -> Result<usize, Error> {
     let header = FrameHeader::new(kind, payload.len())?;
     header.validate_payload(payload)?;
     let length = HEADER_LEN + payload.len();

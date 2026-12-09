@@ -15,6 +15,7 @@ use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address};
 
 mod derp;
+mod derp_session;
 mod tunnel;
 use tunnel::TunnelDevice;
 
