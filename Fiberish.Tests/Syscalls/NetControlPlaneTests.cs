@@ -941,6 +941,25 @@ public class NetControlPlaneTests
         Assert.Equal(LinuxConstants.RTM_NEWADDR, MessageType(secondPayload));
     }
 
+    [Fact]
+    public async Task Netlink_ClonedSyscallManager_SharesGuestNetworkStateAndPropagatesEvents()
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        var listener = await CallSysSocket(env, LinuxConstants.AF_NETLINK, LinuxConstants.SOCK_DGRAM,
+            LinuxConstants.NETLINK_ROUTE);
+        Assert.True(listener >= 0);
+
+        WriteNetlinkAddr(env, AddrBuf, 0, LinuxConstants.RTMGRP_IPV4_IFADDR);
+        Assert.Equal(0, await CallSysBind(env, (uint)listener, AddrBuf, 12));
+
+        var child = env.SyscallManager.Clone(env.Vma, shareFiles: false, shareFs: true);
+        Assert.Same(env.SyscallManager.GuestNetworkState, child.GuestNetworkState);
+        Assert.Equal(0, child.GuestNetworkState.SetInterfaceIpv4Address("eth0", IPAddress.Parse("10.88.0.77"), 24));
+
+        var messages = await Drain(env, (uint)listener);
+        Assert.Contains(messages, m => MessageType(m) == LinuxConstants.RTM_NEWADDR);
+    }
+
     // ── helpers ─────────────────────────────────────────────────────────────
 
     private static ushort MessageType(byte[] message)

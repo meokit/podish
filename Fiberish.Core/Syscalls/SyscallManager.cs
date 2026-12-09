@@ -46,8 +46,15 @@ public partial class SyscallManager
 
     private readonly SharedFsState _sharedFsState;
     private readonly SharedUnixSocketNamespace _sharedUnixSocketNamespace;
+    private readonly SharedGuestNetworkState _sharedGuestNetworkState;
     private int _closed;
     private SharedLoopbackNetNamespace? _privateNetNamespace;
+
+    private sealed class SharedGuestNetworkState
+    {
+        public readonly Lock Gate = new();
+        public GuestNetworkState? State;
+    }
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
@@ -68,6 +75,7 @@ public partial class SyscallManager
         _mountNamespace = new MountNamespace();
         _sharedFdTable = new SharedFdTable();
         _sharedUnixSocketNamespace = new SharedUnixSocketNamespace();
+        _sharedGuestNetworkState = new SharedGuestNetworkState();
         _sharedFsState = new SharedFsState();
         DeviceNumbers = deviceNumbers ?? new DeviceNumberManager();
         CurrentSyscallEngine = engine;
@@ -149,6 +157,7 @@ public partial class SyscallManager
 
     private SyscallManager(VMAManager mem, SharedFdTable sharedFdTable,
         SharedUnixSocketNamespace sharedUnixSocketNamespace,
+        SharedGuestNetworkState sharedGuestNetworkState,
         SharedFsState sharedFsState,
         FutexManager futex,
         SysVShmManager sysvShm, SysVSemManager sysvSem, ulong brk,
@@ -170,6 +179,7 @@ public partial class SyscallManager
         MemoryContext = memoryContext;
         _sharedFdTable = sharedFdTable;
         _sharedUnixSocketNamespace = sharedUnixSocketNamespace;
+        _sharedGuestNetworkState = sharedGuestNetworkState;
         DeviceNumbers = deviceNumbers;
         Futex = futex;
         SysVShm = sysvShm;
@@ -274,26 +284,24 @@ public partial class SyscallManager
     internal bool ImmediateSyscallsEnabled { get; set; } = DefaultImmediateSyscalls;
     public NetworkMode NetworkMode { get; set; } = NetworkMode.Host;
 
-    private readonly Lock _guestNetworkStateGate = new();
-    private GuestNetworkState? _guestNetworkState;
-
     /// <summary>
     ///     Live, mutable guest network state (interfaces, routes, rules) backing the netlink
-    ///     control plane, interface ioctls and /proc/net. Rebuilt when the network mode or the
-    ///     private namespace identity changes; mutations persist otherwise.
+    ///     control plane, interface ioctls and /proc/net. Shared across cloned processes in the
+    ///     same container and rebuilt when the network mode or the private namespace identity
+    ///     changes; mutations persist otherwise.
     /// </summary>
     public GuestNetworkState GuestNetworkState
     {
         get
         {
             var ns = TryGetPrivateNetNamespace();
-            lock (_guestNetworkStateGate)
+            lock (_sharedGuestNetworkState.Gate)
             {
-                if (_guestNetworkState == null ||
-                    _guestNetworkState.SourceMode != NetworkMode ||
-                    !ReferenceEquals(_guestNetworkState.SourceNamespace, ns))
-                    _guestNetworkState = new GuestNetworkState(NetworkMode, ns);
-                return _guestNetworkState;
+                if (_sharedGuestNetworkState.State == null ||
+                    _sharedGuestNetworkState.State.SourceMode != NetworkMode ||
+                    !ReferenceEquals(_sharedGuestNetworkState.State.SourceNamespace, ns))
+                    _sharedGuestNetworkState.State = new GuestNetworkState(NetworkMode, ns);
+                return _sharedGuestNetworkState.State;
             }
         }
     }
@@ -1455,7 +1463,8 @@ public partial class SyscallManager
         var sharedNamespace = _mountNamespace.Share();
         var sharedFsState = shareFs ? _sharedFsState.AddRef() : _sharedFsState.CloneIsolated("clone");
 
-        var newSys = new SyscallManager(newMem, newSharedFdTable, _sharedUnixSocketNamespace.AddRef(), sharedFsState,
+        var newSys = new SyscallManager(newMem, newSharedFdTable, _sharedUnixSocketNamespace.AddRef(),
+            _sharedGuestNetworkState, sharedFsState,
             Futex, SysVShm, SysVSem, BrkAddr, BrkBase,
             Strace, DevShmRoot, MemfdSuperBlock, AnonMount, Tty, PtyManager,
             sharedNamespace, _privateNetNamespace?.AddRef(), DeviceNumbers, MemoryContext)
