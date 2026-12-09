@@ -1,7 +1,7 @@
 namespace Podish.Wayland;
 
-// wp_presentation v1. Clock is the same host monotonic domain used by guest
-// CLOCK_MONOTONIC and sync_file. No guessed refresh interval or MSC is emitted.
+// wp_presentation v1. Host timestamps are translated to the guest monotonic
+// domain used by CLOCK_MONOTONIC and sync_file. No guessed refresh interval or MSC is emitted.
 internal sealed class PhysicalPresentationResource(WaylandClient client, uint objectId, uint version)
     : WaylandResource(client, objectId, version, Interface)
 {

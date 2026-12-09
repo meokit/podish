@@ -1061,10 +1061,16 @@ public sealed partial class WaylandServer
             _logger?.LogDebugDeferred(
                 "Wayland physical present surface={Surface} lease={Lease} displayed={Displayed} timestampNs={TimestampNs}",
                 $"{result.SurfaceId}{result.LeaseToken}{result.Displayed}{result.TimestampNs}");
-            replaced?.Replacement(result.TimestampNs);
+            // Renderer timestamps are in the host monotonic domain. Both guest
+            // retire fences and wp_presentation advertise the guest clock.
+            var guestResult = result with
+            {
+                TimestampNs = Fiberish.Core.MonotonicClock.FromHostNanoseconds(result.TimestampNs)
+            };
+            replaced?.Replacement(guestResult.TimestampNs);
             if (feedback.Length == 0)
                 return;
-            _physicalFeedback.Enqueue((result, feedback));
+            _physicalFeedback.Enqueue((guestResult, feedback));
             PhysicalPresentationReady?.Invoke();
         });
     }

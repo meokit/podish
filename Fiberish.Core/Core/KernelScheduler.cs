@@ -79,6 +79,7 @@ public partial class KernelScheduler : IDisposable
 
     public KernelScheduler()
     {
+        MonotonicClock.Initialize();
         _synchronizationContext = new KernelSyncContext(this);
     }
 

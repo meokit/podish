@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Diagnostics;
 using System.Text;
 using Fiberish.Core;
 using Fiberish.Core.VFS.TTY;
@@ -152,7 +151,7 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
             var queue = client.Queue;
             var time = client.Clock == 0
                 ? (DateTime.UtcNow - DateTime.UnixEpoch).Ticks / 10
-                : Stopwatch.GetTimestamp() * (Int128)1_000_000 / Stopwatch.Frequency;
+                : MonotonicClock.Nanoseconds / 1_000;
             var seconds = (long)(time / 1_000_000);
             var micros = (long)(time % 1_000_000);
             var overflow = queue.Count + events.Length * EventSize64 > QueueLimit;

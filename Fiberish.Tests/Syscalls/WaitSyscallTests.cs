@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -261,6 +262,106 @@ public class WaitSyscallTests
 
         var rc = await env.Invoke("SysClockNanosleepTime64", LinuxConstants.CLOCK_MONOTONIC, 1, reqPtr, 0, 0, 0);
         Assert.Equal(0, rc);
+    }
+
+    private static async Task<long> ReadClockNs(TestEnv env, uint clock, uint ptr)
+    {
+        Assert.Equal(0, await env.Invoke("SysClockGetTime64", clock, ptr, 0, 0, 0, 0));
+        var ts = env.Read(ptr, 16);
+        return BinaryPrimitives.ReadInt64LittleEndian(ts.AsSpan(0, 8)) * 1_000_000_000L
+               + BinaryPrimitives.ReadInt64LittleEndian(ts.AsSpan(8, 8));
+    }
+
+    private static void WriteDeadline64(TestEnv env, uint ptr, long ns)
+    {
+        var ts = new byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(ts.AsSpan(0, 8), ns / 1_000_000_000L);
+        BinaryPrimitives.WriteInt64LittleEndian(ts.AsSpan(8, 8), ns % 1_000_000_000L);
+        env.Write(ptr, ts);
+    }
+
+    [Fact]
+    public async Task GuestClocks_MonotonicBootRelativeAndRealtimeEpoch()
+    {
+        using var env = new TestEnv();
+        const uint ptr = 0x43000;
+        env.MapUserPage(ptr);
+        var before = await ReadClockNs(env, LinuxConstants.CLOCK_MONOTONIC, ptr);
+        await Task.Delay(10);
+        var after = await ReadClockNs(env, LinuxConstants.CLOCK_MONOTONIC, ptr);
+        Assert.InRange(before, 0, 10_000_000L * 1_000_000_000L);
+        Assert.True(after > before);
+        foreach (var clock in new[] { LinuxConstants.CLOCK_MONOTONIC_RAW,
+                     LinuxConstants.CLOCK_MONOTONIC_COARSE, LinuxConstants.CLOCK_BOOTTIME })
+        {
+            var value = await ReadClockNs(env, (uint)clock, ptr);
+            Assert.InRange(value, after, MonotonicClock.Nanoseconds);
+        }
+
+        var realtime = await ReadClockNs(env, LinuxConstants.CLOCK_REALTIME, ptr);
+        Assert.InRange(realtime / 1_000_000_000L,
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 2,
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 2);
+    }
+
+    [Theory]
+    [InlineData(LinuxConstants.CLOCK_MONOTONIC)]
+    [InlineData(LinuxConstants.CLOCK_REALTIME)]
+    public async Task GuestClocks_AbsoluteClockNanosleepUsesGuestDeadline(uint clock)
+    {
+        using var env = new TestEnv();
+        const uint ptr = 0x43000;
+        env.MapUserPage(ptr);
+        var now = await ReadClockNs(env, clock, ptr);
+        var sw = Stopwatch.StartNew();
+        WriteDeadline64(env, ptr, now + 50_000_000);
+        Assert.Equal(0, await env.Invoke("SysClockNanosleepTime64", clock, 1, ptr, 0, 0, 0));
+        Assert.InRange(sw.ElapsedMilliseconds, 35L, 500L);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GuestClocks_AbsoluteFutexWaitUsesGuestDeadline(bool realtime)
+    {
+        using var env = new TestEnv();
+        const uint futex = 0x43000, ptr = 0x44000;
+        env.MapUserPage(futex);
+        env.MapUserPage(ptr);
+        env.Write(futex, BitConverter.GetBytes(1u));
+        var clock = realtime ? LinuxConstants.CLOCK_REALTIME : LinuxConstants.CLOCK_MONOTONIC;
+        var now = await ReadClockNs(env, (uint)clock, ptr);
+        var sw = Stopwatch.StartNew();
+        WriteDeadline64(env, ptr, now + 50_000_000);
+        var op = (uint)(LinuxConstants.FUTEX_WAIT_BITSET | (realtime ? LinuxConstants.FUTEX_CLOCK_REALTIME : 0));
+        var rc = await env.Invoke("SysFutexTime64", futex, op, 1, ptr, 0,
+            LinuxConstants.FUTEX_BITSET_MATCH_ANY);
+        Assert.Equal(-(int)Errno.ETIMEDOUT, rc);
+        Assert.InRange(sw.ElapsedMilliseconds, 35L, 500L);
+    }
+
+    [Theory]
+    [InlineData(LinuxConstants.CLOCK_MONOTONIC)]
+    [InlineData(LinuxConstants.CLOCK_BOOTTIME)]
+    [InlineData(LinuxConstants.CLOCK_REALTIME)]
+    public async Task GuestClocks_AbsoluteTimerFdExpiresAtGuestDeadline(uint clock)
+    {
+        using var env = new TestEnv();
+        const uint ptr = 0x43000;
+        env.MapUserPage(ptr);
+        var fd = await env.Invoke("SysTimerFdCreate", clock, 0, 0, 0, 0, 0);
+        Assert.True(fd >= 0);
+        var now = await ReadClockNs(env, clock, ptr);
+        var sw = Stopwatch.StartNew();
+        var deadline = now + 50_000_000;
+        var it = new byte[16];
+        BinaryPrimitives.WriteInt32LittleEndian(it.AsSpan(8, 4), checked((int)(deadline / 1_000_000_000L)));
+        BinaryPrimitives.WriteInt32LittleEndian(it.AsSpan(12, 4), (int)(deadline % 1_000_000_000L));
+        env.Write(ptr, it);
+        Assert.Equal(0, await env.Invoke("SysTimerFdSetTime", (uint)fd, LinuxConstants.TFD_TIMER_ABSTIME, ptr, 0, 0, 0));
+        Assert.Equal(8, await env.Invoke("SysRead", (uint)fd, ptr, 8, 0, 0, 0));
+        Assert.Equal(1UL, BinaryPrimitives.ReadUInt64LittleEndian(env.Read(ptr, 8)));
+        Assert.InRange(sw.ElapsedMilliseconds, 35L, 500L);
     }
 
     [Fact]

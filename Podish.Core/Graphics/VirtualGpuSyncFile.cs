@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Fiberish.Core;
 using Fiberish.Native;
@@ -51,11 +50,7 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
         get { lock (_gate) return (_status, _timestampNs); }
     }
 
-    private static ulong MonotonicNanoseconds()
-    {
-        long ticks = Stopwatch.GetTimestamp(), frequency = Stopwatch.Frequency;
-        return (ulong)(ticks / frequency * 1_000_000_000L + ticks % frequency * 1_000_000_000L / frequency);
-    }
+    private static ulong MonotonicNanoseconds() => (ulong)MonotonicClock.Nanoseconds;
 
     // A pending write may be admitted only by its own real completion
     // dependency (including a sync_file merge). Never trust a guest's

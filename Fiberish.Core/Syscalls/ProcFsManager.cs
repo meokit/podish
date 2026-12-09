@@ -363,7 +363,7 @@ public static class ProcFsManager
         var processes = scheduler?.GetProcessesSnapshot() ?? [];
         var running = processes.Count(p => p.State == ProcessState.Running);
         var total = processes.Count;
-        var uptimeSeconds = (scheduler?.CurrentTick ?? 0) / 1000;
+        var uptimeSeconds = MonotonicClock.Milliseconds / 1000;
         var btime = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - uptimeSeconds;
         var count = scheduler?.GetVirtualCpuCount(isAArch64) ?? 1;
 
@@ -382,7 +382,7 @@ public static class ProcFsManager
 
     public static string GenerateUptime(KernelScheduler? scheduler)
     {
-        var seconds = Math.Max(0, (scheduler?.CurrentTick ?? 0) / 1000.0);
+        var seconds = MonotonicClock.Milliseconds / 1000.0;
         return $"{seconds:F2} {seconds:F2}\n";
     }
 

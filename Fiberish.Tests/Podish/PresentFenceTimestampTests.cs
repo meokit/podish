@@ -1,5 +1,6 @@
 #if FIBER_GUEST_AARCH64
 using System.Buffers.Binary;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Reflection;
 using Fiberish.Core;
 using Fiberish.Native;
@@ -17,6 +18,19 @@ public sealed class PresentFenceTimestampTests
     private const ulong ClockAddress = 0x13000;
     private const ulong SignalAddress = 0x14000;
     private const uint SyncFileInfo = 0xc0383e04;
+
+    [Fact]
+    public void HostPresentationTimestampIsTranslatedToGuestClock()
+    {
+        using var scheduler = new KernelScheduler();
+        var before = (ulong)MonotonicClock.Nanoseconds;
+        var ticks = Stopwatch.GetTimestamp();
+        var rawNs = (ulong)(ticks / Stopwatch.Frequency * 1_000_000_000L +
+                            ticks % Stopwatch.Frequency * 1_000_000_000L / Stopwatch.Frequency);
+        var translated = MonotonicClock.FromHostNanoseconds(rawNs);
+        Assert.InRange(translated, before, (ulong)MonotonicClock.Nanoseconds);
+        Assert.Equal(0UL, MonotonicClock.FromHostNanoseconds(0));
+    }
 
     [Fact]
     public void GuestReleaseFenceReportsFirstSignalTimeNotQueryTime()

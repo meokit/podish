@@ -36,23 +36,11 @@ public partial class SyscallManager
         LinuxConstants.MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED |
         LinuxConstants.MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
 
-    private static readonly long SysinfoUptimeStartTimestamp = Stopwatch.GetTimestamp();
-    private static readonly long TimesStartTimestamp = Stopwatch.GetTimestamp();
+    private static int GetSysinfoUptimeSeconds() =>
+        (int)Math.Min(int.MaxValue, MonotonicClock.Nanoseconds / NanosecondsPerSecond);
 
-    private static int GetSysinfoUptimeSeconds()
-    {
-        var elapsed = Stopwatch.GetTimestamp() - SysinfoUptimeStartTimestamp;
-        if (elapsed <= 0) return 0;
-        var seconds = elapsed / Stopwatch.Frequency;
-        if (seconds > int.MaxValue) return int.MaxValue;
-        return (int)seconds;
-    }
-
-    private static int GetElapsedTimesClockTicks()
-    {
-        var elapsed = Stopwatch.GetTimestamp() - TimesStartTimestamp;
-        return ClampClockTicksToInt(NanosecondsToUserClockTicks(FiberTask.ConvertStopwatchTicksToNanoseconds(elapsed)));
-    }
+    private static int GetElapsedTimesClockTicks() =>
+        ClampClockTicksToInt(NanosecondsToUserClockTicks(MonotonicClock.Nanoseconds));
 
 #pragma warning disable CS1998 // Async method lacks await operators - syscall handlers require async signature
     private async ValueTask<int> SysTime(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
@@ -693,11 +681,7 @@ public partial class SyscallManager
             return ticks * 100;
         }
 
-        var freq = Stopwatch.Frequency;
-        var ticksNow = Stopwatch.GetTimestamp();
-        var secs = ticksNow / freq;
-        var rem = ticksNow % freq;
-        return secs * 1_000_000_000L + rem * 1_000_000_000L / freq;
+        return MonotonicClock.Nanoseconds;
     }
 
     private static bool TryGetClockTime(Engine engine, int clockId, out long secs, out long nsecs)
@@ -721,10 +705,9 @@ public partial class SyscallManager
             {
                 // We currently have one monotonic time source and no suspend accounting,
                 // so RAW/COARSE/BOOTTIME are approximated with the scheduler monotonic clock.
-                var freq = Stopwatch.Frequency;
-                var ticks = Stopwatch.GetTimestamp();
-                secs = ticks / freq;
-                nsecs = ticks % freq * 1_000_000_000L / freq;
+                var ns = MonotonicClock.Nanoseconds;
+                secs = ns / NanosecondsPerSecond;
+                nsecs = ns % NanosecondsPerSecond;
                 return true;
             }
             case LinuxConstants.CLOCK_PROCESS_CPUTIME_ID:
