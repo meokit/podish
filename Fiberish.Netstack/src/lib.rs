@@ -14,6 +14,7 @@ use smoltcp::socket::udp::{
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address};
 
+mod derp;
 mod tunnel;
 use tunnel::TunnelDevice;
 
