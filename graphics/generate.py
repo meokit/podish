@@ -17,7 +17,7 @@ TYPES = {
 NULLABLE_INPUT = {"glTexImage2D", "glTexImage3D", "glCompressedTexImage2D", "glCompressedTexImage3D"}
 OPTIONAL_OUTPUT = {"count", "length"}
 SPECIAL = {
-    "glBindBuffer", "glBufferData", "glDeleteBuffers", "glDrawArrays", "glDrawArraysInstanced", "glDrawElements",
+    "glBindBuffer", "glBufferData", "glBufferSubData", "glReadPixels", "glDeleteBuffers", "glDrawArrays", "glDrawArraysInstanced", "glDrawElements",
     "glDrawElementsInstanced", "glDrawRangeElements", "glGetActiveUniform", "glGetString", "glGetStringi",
     "glGetVertexAttribPointerv", "glPixelStorei", "glShaderSource", "glVertexAttribPointer", "glVertexAttribIPointer",
     "glMapBufferRange", "glFlushMappedBufferRange", "glUnmapBuffer", "glGetBufferPointerv", "glFenceSync",

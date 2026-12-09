@@ -181,6 +181,21 @@ internal sealed class GuestMemory(FiberTask task)
     internal PinnedResidentInput? TryPinResidentInput(ulong address, int length) =>
         TryPinResidentRange(address, length, write: false, expectedArea: null);
 
+    // Native GL consumes the pointer synchronously before this prepared lease
+    // is disposed. One run is required: GL must see a single command/span.
+    internal PinnedResidentInput? TryPinContiguousResidentInput(ulong address, int length)
+    {
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        return null;
+#else
+        if (length <= 0 || length > BackingPagePool.PooledSegmentBytes) return null;
+        var range = TryPinResidentRange(address, length, write: false, expectedArea: null, contiguous: true);
+        if (range == null || range.Segments.Count == 1) return range;
+        range.Dispose();
+        return null;
+#endif
+    }
+
     // Output is acquired only on the scheduler owner after GPU readiness.
     // Do not hold writable backing across a scheduler turn: the caller
     // submits and waits for terminal consumer acknowledgement synchronously.
@@ -211,7 +226,8 @@ internal sealed class GuestMemory(FiberTask task)
             !area.IsFileBacked ? area : null;
     }
 
-    internal PinnedResidentOutput? TryPinResidentOutput(ulong address, int length, VmArea expectedArea)
+    internal PinnedResidentOutput? TryPinResidentOutput(ulong address, int length, VmArea expectedArea,
+        bool contiguous = false)
     {
         Scheduler.AssertSchedulerThread();
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
@@ -222,14 +238,31 @@ internal sealed class GuestMemory(FiberTask task)
         // Never write to the previously observed physical backing.
         if (!task.CPU.PrepareUserIoRange(address, (ulong)length, write: true)) return null;
         if (!ReferenceEquals(ResidentOutputArea(address, length), expectedArea)) return null;
-        var range = TryPinResidentRange(address, length, write: true, expectedArea);
+        var range = TryPinResidentRange(address, length, write: true, expectedArea, contiguous);
         if (range == null) return null;
         try { return new PinnedResidentOutput(range); }
         catch (OutOfMemoryException) { range.Dispose(); return null; }
 #endif
     }
 
-    private PinnedResidentInput? TryPinResidentRange(ulong address, int length, bool write, VmArea? expectedArea)
+    // Reject impossible native single-span outputs before write-fault
+    // preparation or a full backing scan. Browser output remains scatter.
+    internal PinnedResidentOutput? TryPinContiguousResidentOutput(ulong address, int length)
+    {
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        return null;
+#else
+        if (length <= 0 || length > BackingPagePool.PooledSegmentBytes) return null;
+        var area = ResidentOutputArea(address, length);
+        var range = area == null ? null : TryPinResidentOutput(address, length, area, contiguous: true);
+        if (range == null || range.Segments.Count == 1) return range;
+        range.Dispose();
+        return null;
+#endif
+    }
+
+    private PinnedResidentInput? TryPinResidentRange(ulong address, int length, bool write, VmArea? expectedArea,
+        bool contiguous = false)
     {
         if (task.IsRetiring || task.Exited || task.Process.MemoryReleased) return null;
         var memory = task.Process.Mem;
@@ -241,7 +274,7 @@ internal sealed class GuestMemory(FiberTask task)
         bool transferred = false;
         try
         {
-            input = TryBorrowResidentInput(address, length, contiguous: false, useBackingRun: true, write, expectedArea);
+            input = TryBorrowResidentInput(address, length, contiguous, useBackingRun: true, write, expectedArea);
             if (input == null || !ReferenceEquals(memory, task.Process.Mem) ||
                 task.Process.MemoryReleased || task.IsRetiring || task.Exited)
                 return null;
@@ -299,7 +332,7 @@ internal sealed class GuestMemory(FiberTask task)
             {
                 // The native enumeration and host table are accessed only
                 // on the non-SMP scheduler owner, with no suspension.
-                if (contiguous || !TryAcquireBackingRun(memory, area, address, length, lease, write))
+                if (!TryAcquireBackingRun(memory, area, address, length, lease, write, contiguous))
                     return null;
                 success = true;
                 return lease;
@@ -341,7 +374,7 @@ internal sealed class GuestMemory(FiberTask task)
     }
 
     private bool TryAcquireBackingRun(VMAManager memory, VmArea area, ulong address, int length,
-        ResidentInput lease, bool write)
+        ResidentInput lease, bool write, bool contiguous)
     {
         const int batchSize = 64;
         const int pageSize = LinuxConstants.PageSize;
@@ -373,7 +406,14 @@ internal sealed class GuestMemory(FiberTask task)
                     binding.PageIndex != area.GetPageIndex(pageAddress) ||
                     binding.Ptr != mapping.HostPage)
                     return false;
-                pages[first + i] = new BackingRunLease.Page(binding.HostPage, binding.Ptr);
+                int index = first + i;
+                // This is only an early refusal; TryAcquire still validates
+                // every generation, owner, backing and extent under its gate.
+                if (contiguous && index != 0 &&
+                    (pages[index - 1].Pointer + pageSize != binding.Ptr ||
+                     !pages[index - 1].Reference.SharesPooledSegment(binding.HostPage)))
+                    return false;
+                pages[index] = new BackingRunLease.Page(binding.HostPage, binding.Ptr);
             }
             first += count;
         }
