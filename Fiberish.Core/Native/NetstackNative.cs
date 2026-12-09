@@ -87,6 +87,19 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_ctl_stop")]
     internal static partial int ControlStop(nuint handle);
 
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_create")]
+    internal static partial nuint TailnetCreate(nuint controlHandle, uint region);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_destroy")]
+    internal static partial void TailnetDestroy(nuint handle);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_step")]
+    internal static unsafe partial int TailnetStep(nuint handle, ulong netns, int transport,
+        byte* input, nuint inputLen, long nowMs, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_stats")]
+    internal static unsafe partial int TailnetStats(nuint handle, byte* output, nuint capacity, out nuint written);
+
     [LibraryImport(LibName, EntryPoint = "fiber_wg_self_test")]
     internal static partial int WgSelfTest();
 

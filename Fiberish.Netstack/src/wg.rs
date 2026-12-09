@@ -20,7 +20,7 @@ const IPV6: i32 = 3;
 const HANDSHAKE: i32 = 4;
 const RETRY: i32 = 5;
 
-struct Peer {
+pub(crate) struct Peer {
     tunn: Tunn,
 }
 
@@ -40,7 +40,7 @@ fn valid_ip(packet: &[u8]) -> bool {
 }
 
 impl Peer {
-    fn new(
+    pub(crate) fn new(
         local: [u8; 32],
         remote: [u8; 32],
         psk: Option<[u8; 32]>,
@@ -70,7 +70,7 @@ impl Peer {
         })
     }
 
-    fn encapsulate(&mut self, ip: &[u8], out: &mut [u8]) -> (i32, usize) {
+    pub(crate) fn encapsulate(&mut self, ip: &[u8], out: &mut [u8]) -> (i32, usize) {
         if ip.len() > MTU || out.len() < WIRE_CAP {
             return (ERR_SIZE, 0);
         }
@@ -102,7 +102,7 @@ impl Peer {
         }
     }
 
-    fn decapsulate(&mut self, wire: &[u8], out: &mut [u8]) -> (i32, usize) {
+    pub(crate) fn decapsulate(&mut self, wire: &[u8], out: &mut [u8]) -> (i32, usize) {
         if wire.len() > WIRE_CAP || out.len() < WIRE_CAP {
             return (ERR_SIZE, 0);
         }
@@ -112,7 +112,7 @@ impl Peer {
         map(self.tunn.decapsulate(None, wire, out))
     }
 
-    fn tick(&mut self, out: &mut [u8]) -> (i32, usize) {
+    pub(crate) fn tick(&mut self, out: &mut [u8]) -> (i32, usize) {
         if out.len() < WIRE_CAP {
             return (ERR_SIZE, 0);
         }

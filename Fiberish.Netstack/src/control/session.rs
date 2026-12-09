@@ -255,8 +255,19 @@ fn summarize_map(map: &Value, node: &[u8; 32], len: usize) -> Result<Vec<u8>> {
     {
         return Err("map self mismatch".into());
     }
-    let fields =
-        |p: &Value| json!({"Key":p["Key"],"StableID":p["StableID"],"Addresses":p["Addresses"]});
+    let fields = |p: &Value| {
+        let allowed = if p["AllowedIPs"].is_null() {
+            &p["Addresses"]
+        } else {
+            &p["AllowedIPs"]
+        };
+        let exit = allowed.as_array().is_some_and(|ips| {
+            ips.iter()
+                .any(|ip| ip.as_str().is_some_and(|s| s.ends_with("/0")))
+        });
+        json!({"Key":p["Key"],"StableID":p["StableID"],"Addresses":p["Addresses"],
+            "AllowedIPs":allowed,"HomeDERP":p["HomeDERP"],"Online":p["Online"],"ExitNode":exit})
+    };
     let peers: Vec<_> = map["Peers"]
         .as_array()
         .into_iter()
@@ -273,6 +284,18 @@ fn summarize_map(map: &Value, node: &[u8; 32], len: usize) -> Result<Vec<u8>> {
         &json!({"Node":fields(own),"DERPMap":regions,"Peers":peers,"MapBytes":len,"Stale":false}),
     )
     .map_err(|_| "map summary serialization".into())
+}
+
+pub(crate) fn relay_snapshot(h: usize) -> Result<(Zeroizing<[u8; 32]>, Value)> {
+    let store = sessions().lock().map_err(|_| "control handle store")?;
+    let session = store.get(&h).ok_or("control handle")?;
+    if session.phase != Phase::Ready || session.map_dirty || session.map.is_empty() {
+        return Err("control map is not ready/fresh".into());
+    }
+    let mut node = Zeroizing::new([0; 32]);
+    node.copy_from_slice(&session.identity[32..]);
+    let data = serde_json::from_slice(&session.map).map_err(|_| "control map summary")?;
+    Ok((node, data))
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<usize, Session>>> = OnceLock::new();

@@ -17,6 +17,7 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndp
 mod control;
 mod derp;
 mod derp_session;
+mod tailnet;
 mod tunnel;
 mod wg;
 use tunnel::TunnelDevice;

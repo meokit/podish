@@ -1,4 +1,4 @@
-//! Standalone DERP v2 session handshake and diagnostics, no relay data plane.
+//! DERP v2 session handshake; probe and authenticated relay modes are separate.
 //! The browser transport remains separate; these functions perform no I/O
 //! except obtaining entropy from the operating system CSPRNG.
 use crate::derp::{decode, encode, FrameType, HEADER_LEN, MAX_PAYLOAD};
@@ -11,7 +11,7 @@ const CLIENT_INFO: &[u8] = b"{\"version\":2,\"CanAckPings\":true,\"AppName\":\"p
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
-enum SessionError {
+pub(crate) enum SessionError {
     InvalidArgument = -1,
     State = -10,
     InvalidFrame = -11,
@@ -26,7 +26,7 @@ enum SessionError {
 
 #[derive(Debug, PartialEq, Eq)]
 #[repr(i32)]
-enum Event {
+pub(crate) enum Event {
     ClientInfo = 1,
     ServerInfo = 2,
     KeepAlive = 3,
@@ -34,6 +34,8 @@ enum Event {
     Pong = 5,
     Ignored = 6,
     Health = 7,
+    RecvPacket = 8,
+    PeerGone = 9,
 }
 
 enum State {
@@ -44,18 +46,34 @@ enum State {
     Failed,
 }
 
-struct Session {
+pub(crate) struct Session {
     state: State,
+    relay_key: Option<Zeroizing<[u8; 32]>>,
+    relay: bool,
 }
 
 impl Session {
     fn new() -> Self {
         Self {
             state: State::Connecting,
+            relay_key: None,
+            relay: false,
         }
     }
 
-    fn receive(&mut self, bytes: &[u8], output: &mut [u8]) -> Result<(Event, usize), SessionError> {
+    pub(crate) fn new_relay(node: &[u8; 32]) -> Self {
+        Self {
+            state: State::Connecting,
+            relay_key: Some(Zeroizing::new(*node)),
+            relay: true,
+        }
+    }
+
+    pub(crate) fn receive(
+        &mut self,
+        bytes: &[u8],
+        output: &mut [u8],
+    ) -> Result<(Event, usize), SessionError> {
         let result = self.receive_inner(bytes, output);
         if result.is_err() {
             self.state = State::Failed; // drops any pending handshake box
@@ -77,14 +95,26 @@ impl Session {
         let payload = &bytes[HEADER_LEN..];
         match (&mut self.state, header.kind) {
             (State::Connecting, FrameType::ServerKey) => {
-                let mut raw_key = Zeroizing::new([0u8; 32]);
+                let raw_key = if self.relay {
+                    self.relay_key.take().ok_or(SessionError::State)?
+                } else {
+                    let mut key = Zeroizing::new([0u8; 32]);
+                    getrandom::getrandom(&mut *key).map_err(|_| SessionError::Entropy)?;
+                    key
+                };
                 let mut nonce = [0u8; 24];
-                getrandom::getrandom(&mut *raw_key).map_err(|_| SessionError::Entropy)?;
                 getrandom::getrandom(&mut nonce).map_err(|_| SessionError::Entropy)?;
                 let server: [u8; 32] = payload[8..40].try_into().unwrap();
                 let (client_public, cipher) = make_box(&raw_key, server)?;
                 let sealed = cipher
-                    .encrypt((&nonce).into(), CLIENT_INFO)
+                    .encrypt(
+                        (&nonce).into(),
+                        if self.relay {
+                            br#"{"version":2,"CanAckPings":true}"#.as_slice()
+                        } else {
+                            CLIENT_INFO
+                        },
+                    )
                     .map_err(|_| SessionError::Seal)?;
                 let mut info = Vec::with_capacity(32 + 24 + sealed.len());
                 info.extend_from_slice(&client_public);
@@ -118,6 +148,21 @@ impl Session {
                 *pending_ping = None;
                 Ok((Event::Pong, 0))
             }
+            (State::Ready { .. }, FrameType::RecvPacket) if self.relay => {
+                if payload.len() < 32 || payload.len() > output.len() {
+                    return Err(SessionError::InvalidFrame);
+                }
+                output[..payload.len()].copy_from_slice(payload);
+                Ok((Event::RecvPacket, payload.len()))
+            }
+            (State::Ready { .. }, FrameType::Unknown(0x08)) if self.relay => {
+                if !(32..=33).contains(&payload.len()) || output.len() < 33 {
+                    return Err(SessionError::InvalidFrame);
+                }
+                output[..32].copy_from_slice(&payload[..32]);
+                output[32] = payload.get(32).copied().unwrap_or(0);
+                Ok((Event::PeerGone, 33))
+            }
             // Probe does not receive or relay packets. Peer notices, preferred
             // (client-to-server normally), and other extension frames are
             // consumed but not interpreted. A restart is a distinct failure.
@@ -130,7 +175,7 @@ impl Session {
         }
     }
 
-    fn ready(&mut self) -> Result<(), SessionError> {
+    pub(crate) fn ready(&mut self) -> Result<(), SessionError> {
         if !matches!(self.state, State::ReceivedServerInfo) {
             return Err(SessionError::State);
         }
@@ -138,6 +183,29 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn preferred(&self, output: &mut [u8]) -> Result<usize, SessionError> {
+        if !self.relay || !matches!(self.state, State::Ready { .. }) {
+            return Err(SessionError::State);
+        }
+        encode(7, &[1], output).map_err(|_| SessionError::OutputTooSmall)
+    }
+    pub(crate) fn send_packet(
+        &self,
+        peer: &[u8; 32],
+        packet: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, SessionError> {
+        if !self.relay || !matches!(self.state, State::Ready { .. }) {
+            return Err(SessionError::State);
+        }
+        if packet.is_empty() || packet.len() > 64 * 1024 {
+            return Err(SessionError::InvalidArgument);
+        }
+        let mut body = Vec::with_capacity(32 + packet.len());
+        body.extend_from_slice(peer);
+        body.extend_from_slice(packet);
+        encode(4, &body, output).map_err(|_| SessionError::OutputTooSmall)
+    }
     fn ping(&mut self, output: &mut [u8]) -> Result<usize, SessionError> {
         let State::Ready { pending_ping } = &mut self.state else {
             return Err(SessionError::State);
@@ -377,5 +445,54 @@ mod tests {
             Err(SessionError::Open)
         );
         assert!(matches!(session.state, State::Failed));
+    }
+    #[test]
+    fn relay_uses_registered_node_key_and_distinct_packet_events() {
+        let sk = [7; 32];
+        let server = SecretKey::from_bytes([42; 32]);
+        let greeting = frame(
+            1,
+            &[
+                b"DERP\xf0\x9f\x94\x91".as_slice(),
+                server.public_key().as_bytes(),
+            ]
+            .concat(),
+        );
+        let mut relay = Session::new_relay(&sk);
+        let mut out = [0; 4096];
+        let (event, n) = relay.receive(&greeting, &mut out).unwrap();
+        assert_eq!(event, Event::ClientInfo);
+        let public = SecretKey::from_bytes(sk).public_key();
+        assert_eq!(&out[HEADER_LEN..HEADER_LEN + 32], public.as_bytes());
+        let nonce: &[u8; 24] = out[HEADER_LEN + 32..HEADER_LEN + 56].try_into().unwrap();
+        let cipher = SalsaBox::new(&public, &server);
+        let plain = cipher
+            .decrypt(nonce.into(), &out[HEADER_LEN + 56..n])
+            .unwrap();
+        assert_eq!(plain, br#"{"version":2,"CanAckPings":true}"#);
+        let nonce = [0; 24]; // fixed only for this synthetic fixture
+        let body = cipher
+            .encrypt((&nonce).into(), br#"{"version":2}"#.as_slice())
+            .unwrap();
+        let info = frame(3, &[nonce.as_slice(), body.as_slice()].concat());
+        assert_eq!(relay.receive(&info, &mut out).unwrap().0, Event::ServerInfo);
+        relay.ready().unwrap();
+        assert_eq!(relay.preferred(&mut out).unwrap(), 6);
+        assert_eq!(&out[..6], &frame(7, &[1]));
+        let peer = [9; 32];
+        let n = relay.send_packet(&peer, &[1; 148], &mut out).unwrap();
+        assert_eq!(&out[..n], &frame(4, &[peer.as_slice(), &[1; 148]].concat()));
+        let incoming = [peer.as_slice(), &[2; 92]].concat();
+        assert_eq!(
+            relay.receive(&frame(5, &incoming), &mut out).unwrap(),
+            (Event::RecvPacket, incoming.len())
+        );
+        assert_eq!(&out[..incoming.len()], incoming.as_slice());
+        let gone = [peer.as_slice(), &[1]].concat();
+        assert_eq!(
+            relay.receive(&frame(8, &gone), &mut out).unwrap(),
+            (Event::PeerGone, 33)
+        );
+        assert_eq!(&out[..33], gone.as_slice());
     }
 }
