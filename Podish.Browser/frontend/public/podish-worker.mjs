@@ -201,6 +201,7 @@ function derpRxIntoMemory(ptr, cap) {
     runtimeInstance.Module.HEAPU8.set(bytes, ptr >>> 0);
     return bytes.length;
 }
+function derpTxWritable() { return derp?.egress.writableBytes() ?? -1; }
 function derpTxFromMemory(ptr, len) {
     if (!derp || !runtimeInstance) return -1;
     const start = ptr >>> 0;
@@ -428,6 +429,7 @@ async function getBrowserExports() {
             derpCloseCode,
             derpRxIntoMemory,
             derpTxFromMemory,
+            derpTxWritable,
             tunnelRxIntoMemory,
             tunnelTxFromMemory,
             tunnelTxWritable,

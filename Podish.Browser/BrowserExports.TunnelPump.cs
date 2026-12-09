@@ -60,6 +60,8 @@ public static partial class BrowserExports
 
     private static Func<bool> CreateGuestTunnelService(LoopbackNetNamespace ns)
     {
+        if (_tailnetHandle != 0)
+            return () => ServiceTailnetGuest(ns);
         var service = new BrowserTunnelService(ns.Handle, false);
         return () =>
         {

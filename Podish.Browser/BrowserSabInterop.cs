@@ -89,6 +89,9 @@ internal static partial class BrowserSabInterop
     [JSImport("derpRxIntoMemory", "podish-worker.mjs")]
     internal static partial int DerpRxIntoMemory(nint buffer, int capacity);
 
+    [JSImport("derpTxWritable", "podish-worker.mjs")]
+    internal static partial int DerpTxWritable();
+
     [JSImport("derpTxFromMemory", "podish-worker.mjs")]
     internal static partial int DerpTxFromMemory(nint buffer, int length);
 

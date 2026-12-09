@@ -121,6 +121,7 @@ export function createPodishWorkerClient() {
     let terminated = false
     let derpProbe = null
     let controlSession = null
+    let tailnetRelay = null
     let tunnelPump = null
     let guestTunnelActive = false
     let onFrameCallback = null
@@ -465,7 +466,10 @@ export function createPodishWorkerClient() {
             drainedAny = true
             if (packet.eventType !== EVENT_OUTPUT_BYTES) {
                 if (packet.eventType === EVENT_CONTROL) {
-                    if (packet.payload[0] === CONTROL_SESSION_EXITED) guestTunnelActive = false
+                    if (packet.payload[0] === CONTROL_SESSION_EXITED) {
+                        guestTunnelActive = false
+                        if (tailnetRelay?.timer) clearInterval(tailnetRelay.timer)
+                    }
                     onControlCallback?.(packet.payload)
                 }
                 continue
@@ -581,6 +585,8 @@ export function createPodishWorkerClient() {
     function startRunLoop() {
         if (controlSession || derpProbe || tunnelPump || guestTunnelActive) throw new Error('Worker already has an active run loop.')
         resetTunnel()
+        if (tailnetRelay && !tailnetRelay.ready) throw new Error("Tailnet relay not ready.")
+        if (tailnetRelay) tailnetRelay.timer = setInterval(() => sabState.irq.signal(IRQ_DERP), 1000)
         guestTunnelActive = true
         worker.postMessage({type: 'run-session'})
     }
@@ -675,7 +681,7 @@ export function createPodishWorkerClient() {
         sabState.irq.take(IRQ_TUNNEL | IRQ_TUNNEL_OUTPUT)
     }
     function startTunnelPump(seedEcho = false) {
-        if (terminated || controlSession || derpProbe || tunnelPump || guestTunnelActive) throw new Error('Tunnel pump is already running or session stopped.')
+        if (terminated || tailnetRelay || controlSession || derpProbe || tunnelPump || guestTunnelActive) throw new Error('Tunnel pump is already running or session stopped.')
         resetTunnel()
         tunnelPump = invoke('RunTunnelPump', [seedEcho]).finally(() => { tunnelPump = null })
         return tunnelPump
@@ -688,13 +694,14 @@ export function createPodishWorkerClient() {
     }
 
     function writeTunnelPacket(packet) {
-        if ((!tunnelPump && !guestTunnelActive) || sabState.tunnelControl.stopped()) return -3
+        if (tailnetRelay || (!tunnelPump && !guestTunnelActive) || sabState.tunnelControl.stopped()) return -3
         const written = sabState.tunnelIngress.tryWrite(packet)
         if (written > 0) sabState.irq.signal(IRQ_TUNNEL)
         return written
     }
 
     function readTunnelPacket() {
+        if (tailnetRelay) return null
         const packet = sabState.tunnelEgress.tryRead()
         if (packet) sabState.irq.signal(IRQ_TUNNEL) // freed egress capacity
         return packet
@@ -725,7 +732,7 @@ export function createPodishWorkerClient() {
     }
 
     async function runDerpTransport(rawUrl, simulation, timeoutMs, session) {
-        if (terminated || controlSession || derpProbe || tunnelPump || guestTunnelActive)
+        if (terminated || tailnetRelay || controlSession || derpProbe || tunnelPump || guestTunnelActive)
             throw new Error('Worker already has an active run loop.')
         const url = new URL(rawUrl)
         const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
@@ -757,7 +764,7 @@ export function createPodishWorkerClient() {
     // Explicit owner-worker session. Identity export is separate and opt-in;
     // normal status, stats and netmap never contain credentials.
     async function startControlSession({url: rawUrl, controlPublic, hostname = 'podish-browser', authKey = '', privateIdentity = ''}) {
-        if (terminated || controlSession || derpProbe || tunnelPump || guestTunnelActive)
+        if (terminated || tailnetRelay || controlSession || derpProbe || tunnelPump || guestTunnelActive)
             throw new Error('Worker already has an active run loop.')
         const url = new URL(rawUrl)
         if (url.protocol !== 'wss:' || url.pathname !== '/ts2021' || url.username || url.password || url.hash || url.search)
@@ -805,7 +812,7 @@ export function createPodishWorkerClient() {
                 session.inFlight = task
                 return task.finally(() => { if (session.inFlight === task) session.inFlight = null })
             }
-            return {
+            const api = {
                 machinePublic: 'mkey:' + publics.slice(0, 64).toLowerCase(),
                 nodePublic: 'nodekey:' + publics.slice(64).toLowerCase(),
                 poll,
@@ -837,6 +844,8 @@ export function createPodishWorkerClient() {
                     }
                 },
             }
+            session.api = api
+            return api
         } catch {
             await session.transport?.stop()
             if (!terminated) {
@@ -845,6 +854,60 @@ export function createPodishWorkerClient() {
             }
             if (controlSession === session) controlSession = null
             throw new Error('Control initialization failed.')
+        }
+    }
+
+    // Explicit handoff: snapshot/keys remain inside Rust; select the DERP
+    // endpoint from the authenticated netmap. No guest route mutation.
+    async function startTailnetRelay(control, region) {
+        if (terminated || !controlSession || controlSession.api !== control || controlSession.inFlight ||
+            tailnetRelay || derpProbe || tunnelPump || guestTunnelActive)
+            throw new Error('Tailnet relay requires an idle registered control session.')
+        const map = await control.netmap()
+        const relayNode = map?.DERPMap?.find(r => r.RegionID === region)?.Nodes?.[0]
+        if (!relayNode || map.Stale || !Number.isInteger(relayNode.DERPPort) || relayNode.DERPPort < 1 ||
+            relayNode.DERPPort > 65535 || typeof relayNode.HostName !== 'string')
+            throw new Error('No fresh authenticated DERP region.')
+        const url = new URL('wss://' + relayNode.HostName + ':' + relayNode.DERPPort + '/derp')
+        if (url.username || url.password || url.hash || url.search || url.pathname !== '/derp')
+            throw new Error('Invalid DERP endpoint.')
+        if (!await invoke('PrepareTailnetDataPlane', [region])) throw new Error('Tailnet snapshot rejected.')
+        const relay = {transport: null, ready: false, timer: null}
+        tailnetRelay = relay
+        try {
+            await control.stop()
+            const storage = createDerpStorage()
+            sabState.irq.take(IRQ_DERP | IRQ_DERP_OUTPUT)
+            worker.postMessage({type: 'attach-derp', storage})
+            relay.transport = createDerpWebSocketTransport(url.href, attachDerpStorage(storage), sabState.irq)
+            relay.transport.connect()
+            const started = performance.now()
+            let stats
+            do {
+                stats = JSON.parse(await invoke('PollTailnetRelay', [250]))
+                if (stats.error) throw new Error('Authenticated DERP session failed: ' + stats.error)
+                if (stats.ready) break
+            } while (performance.now() - started < 15000)
+            if (!stats.ready) throw new Error('Authenticated DERP session timeout.')
+            relay.ready = true
+            return {...stats, elapsedMs: performance.now()-started, transport: relay.transport.stats()}
+        } catch (e) {
+            await stopTailnetRelay()
+            throw e
+        }
+    }
+
+    async function stopTailnetRelay() {
+        if (!tailnetRelay) return
+        if (guestTunnelActive) throw new Error('Stop the guest before releasing its relay.')
+        const relay = tailnetRelay
+        if (relay.timer) clearInterval(relay.timer)
+        await relay.transport?.stop()
+        try {
+            if (!terminated) await invoke('StopTailnetDataPlane')
+        } finally {
+            if (!terminated) worker.postMessage({type: 'detach-derp'})
+            tailnetRelay = null
         }
     }
 
@@ -913,6 +976,8 @@ export function createPodishWorkerClient() {
         runDerpProbe,
         runDerpSessionProbe,
         startControlSession,
+        startTailnetRelay,
+        stopTailnetRelay,
         startTunnelPump,
         stopTunnelPump,
         writeTunnelPacket,
@@ -925,6 +990,8 @@ export function createPodishWorkerClient() {
             terminated = true
             derpProbe?.stop()
             controlSession?.transport?.stop()
+            if (tailnetRelay?.timer) clearInterval(tailnetRelay.timer)
+            tailnetRelay?.transport?.stop()
             cacheAbort.abort()
             if (imageCache) console.info('[podish/image-cache] session stats', imageCache.stats)
             touchQueue.dispose()
