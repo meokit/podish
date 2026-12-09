@@ -158,8 +158,8 @@ after publish. The final normal replay's exact hashes are:
 
 The different replay hashes are recorded rather than claiming byte identity
 between builds. The local wire used the unchanged, previously source-built 0051 ANGLE module;
-this phase did not recompile ANGLE from scratch locally. The CI cold ANGLE
-build and hardware availability are still to be qualified on the PR.
+this phase did not recompile ANGLE from scratch locally. The subsequent hosted CI qualification of the cold ANGLE build and
+real WebGPU is recorded below.
 No Android P02/P03 or full game gate was rerun, and older non-PASS evidence
 has not been relabeled.
 
@@ -203,15 +203,77 @@ network access. The 7 GB RAM limit makes compiler process parallelism
 another hosted-runner risk (CoreCLR toolchain and publish are limited
 to two jobs; the existing ANGLE Ninja graph uses its default parallelism).
 
-The first real cold hosted run should establish actual free disk and
-failed dependency/build steps before changing the pinned source graph,
-cache layout or parallelism. No dependency or validation gate is removed
-as part of the runner-label correction. Cold source
-checkout/compile, upstream dependency fetches, Apple VM GPU/WebGPU availability,
-and actual wall times remain unmeasured on GitHub. The same strict real
+No dependency or validation gate was removed as part of the runner-label
+correction. The actual runner below had substantially more free disk than
+the advertised minimum; the existing cold source graph succeeded without
+changing dependencies or parallelism. Resource availability can vary. The same strict real
 guest fixture is mandatory there: missing usable WebGPU, missing public
 preview input, cache corruption or build failure must fail the job and
 produce no Browser publish artifact. If a standard runner lacks usable
 WebGPU, a suitable GPU-capable runner must be approved and tested; no silent
 skip or simulated wire pass is permitted. The coordinator owns the eventual
 PR and external CI verification.
+
+
+## Hosted CI qualification (PR #26)
+
+The first supported-runner cold attempt at public head `c44d200d`, CI
+[48257124422](https://github.com/meokit/podish/actions/runs/48257124422),
+qualified both Browser jobs from public sources with cache misses. Both
+macOS runners reported 95 GiB available on the Data volume.
+
+| Gate | Cold run | Warm replay |
+| --- | --- | --- |
+| Independent ANGLE build/verified artifact | [13m43s PASS](https://github.com/meokit/podish/actions/runs/48257124422/job/148141492397) | [23s PASS](https://github.com/meokit/podish/actions/runs/48262895841/job/148160970717) |
+| Shared CoreCLR build, publish, ABI, real wire and artifact | [22m55s PASS](https://github.com/meokit/podish/actions/runs/48257124422/job/148148518528) | [10m37s PASS](https://github.com/meokit/podish/actions/runs/48262895841/job/148161242171) |
+
+The cold CoreCLR bootstrap itself took 11m31s, publish 5m32s, and the
+actual GLES3 smoke step 53s. The warm replay hit both exact cache keys;
+CoreCLR rechecked all 17,712 files and reran full publish, ABI, native
+importer and the real Chrome/WebGPU guest. Both used an Apple adapter
+and produced the expected RGBA pixel `64,128,191,255`, guest exit 0
+and a visible canvas rectangle. Cold artifact 16263582956 (28,510,168
+bytes compressed) was independently downloaded and audited read-only;
+the recomputed report matched the shipped ABI JSON byte for byte
+(37/37 shared Wasm and 74 matching compressed variants). Cold CI
+exact module hashes:
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `dotnet.native.3no6bb1kts.wasm` | `3fc93cced0bb48785072ae2ff7504ae55f21b77938a926761dd71e31e11eefd0` |
+| `Podish.Browser.r2r.xqpefh6r6c.wasm` | `27134fc99d2f683af254d4e19ebd79408f5aa6a6e3b4a45f9a13c003b725e620` |
+| `angle-webgpu.wasm` | `17d800789ade297e7477084453c43e5b56095acd3032c41212f1e53b2305302b` |
+
+The independent ANGLE source/output manifest also passed local
+verification after download. The warm Browser artifact is 16264508356
+(28,511,136 bytes compressed). Both cold and warm runs preserved wire
+diagnostics. These are actual hosted measurements, not estimates from
+the local builder.
+
+Non-Browser failures during qualification were retained. The initial
+Windows NativeAOT restore had NU1102 because the exact
+`Microsoft.WindowsDesktop.App.Runtime.win-x64` preview package was
+excluded by source mapping. The official package matches the locked
+version and VMR commit, and a fresh exact package download reproduced
+the failure before, and succeeded after the narrow mapping change.
+The next Windows, Linux and macOS NativeAOT failures were missing
+RID-specific native archives at link. The pinned SDK defaults to
+optimized AOT publish, which skips the full Build target; the existing
+RID archive preparation only ran before Build. The same preparation now
+also runs before PrepareForPublish, retaining optimized publish,
+NativeAOT, and no-build semantics. A fresh local macOS ARM64 NativeAOT
+publish and CLI help succeeded with normal default guest/preset settings.
+
+The final public PR head `6b13afc10e06f702d6f6beebcf267c0c6eabc3d1`
+has [all CI jobs passing](https://github.com/meokit/podish/actions/runs/48262895841),
+including [Windows NativeAOT](https://github.com/meokit/podish/actions/runs/48262895841/job/148160970765),
+[Linux NativeAOT](https://github.com/meokit/podish/actions/runs/48262895841/job/148160970792)
+and [macOS NativeAOT](https://github.com/meokit/podish/actions/runs/48262895841/job/148160970836).
+The [CPU](https://github.com/meokit/podish/actions/runs/48262895889),
+[media](https://github.com/meokit/podish/actions/runs/48262895985)
+and [training tooling](https://github.com/meokit/podish/actions/runs/48262895814)
+workflows also completed successfully. The PR check rollup is 18 success,
+one skipped (the pre-existing conditional training job), zero failures or
+pending checks. No validation step was weakened. The hosted tests qualify
+this build pipeline and the specific GLES3 smoke, not the historical full
+Android P02/P03 gates.
