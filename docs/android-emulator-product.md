@@ -128,6 +128,13 @@ The native CLI adapter uses the same resolved values and existing run path
 with explicit native image (private networking; no wasm property); CLI and
 browser sources are deliberately not interchangeable. Use a prepared
 Android 13 image containing the software Wayland HWC for visible output.
+The optional version-1 `browserHwTimeoutMultiplier` preference (integer 1–10,
+default 5 if omitted) is available under **Advanced preferences → Framework
+timeout multiplier**. It only changes Browser Android's per-session
+`/system/build.prop` before init; it neither modifies the prepared image
+nor affects Native. Choose 1 (unscaled) and restart for a baseline run.
+See the [measured rationale and boot retest](browser-tailscale-derp-design.md#712-正式化-browser-guest-超时乘数2026-12-10).
+
 
 Implemented: browser product entry `?devices=android` (also linked from
 the existing console), React local multi-profile library, independent

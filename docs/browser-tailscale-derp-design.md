@@ -1341,3 +1341,80 @@ python3 "$D/extract.py" "$D/mult5-fixed/capture"
 ```
 
 复现需新目录，已有 fixture 不重复 prepare（最终脚本依赖 java/probe.jar、probe-original.sh、probe.rc 已保存）。`comparison.json`、`fixture-hashes.json`、`fixed-fixture-hashes.json`、`java/services-classes.dex.watchdog.txt`、`control/capture/`（原始 pre-watchdog）、`mult5-fixed/capture/`（完整两份栈、两份 logcat gzip、控制台、marker、帧与最终截图、config/result/export-summary JSON）均在 `/tmp/podish-timeout-multiplier/`。本次只提交文档。400 秒内已获得明确 framework boot marker，无需继续等才能区分慢与死锁；Launcher 主体渲染、交互及完整 UI 验收仍为独立缺口。
+
+### 7.12 正式化 Browser guest 超时乘数（2026-12-10）
+
+**产品注入点与作用域。** `8c10dd31` 将 §7.11 的实验属性变成可选 V1 device preference：`browserHwTimeoutMultiplier`（整数 1–10，省略为 5）。Browser 的 `StartAndroidDevice`、持久化设备及旧 `StartAndroidDesktop` 等 Android 入口都汇聚到 `BrowserExports.StartStoredImage`，只在 Android 的 `device` 非空时将值传入 `BrowserLayerRootfs.CreateRootFileSystemFactory`。它在合并 OCI layer index、挂载 layerfs 和运行 guest `/init` **之前**由 `AndroidBrowserBootProperties.ApplyTimeoutMultiplier` 读取已有 `/system/build.prop`、去除同名赋值、追加所选值。仅替换本次 session 的 index entry 的内联数据、字节数和 backing reference；保留路径、类型、mode、uid/gid 和时间戳。临时 tmpfs overlay 与持久化只读 root 两条路径均使用同一 lower index；原始 image.json、layer index、blob、OPFS /data 均不改，无新增 guest 挂载或文件。读取失败/文件缺失或非普通文件时明确报错，不静默启动。
+
+方案选择：
+
+- 镜像构建期写入：§7.11 的独立覆盖层已实测有效，但作为产品配置会要求额外 Browser 专用镜像/tag 或层，并使每次调整都重新准备镜像；不选择。
+- 启动时独立只读 bind mount：可覆盖同一路径，但引入额外挂载和 inode/属性语义；原有 layerfs index 已能提供相同路径及 metadata，故不新增 mount。LayerIndex 原本不表示 SELinux xattr，本次不创建新的标记/权限策略；保留现有文件信息，并以下文真实 init 属性读取验证。
+- `androidboot.hw_timeout_multiplier`：其 `ro.boot.*` 映射不是 `Build.HW_TIMEOUT_MULTIPLIER` 读取的 `ro.hw_timeout_multiplier`。不走 boot args，也不在 init 后修改只读 `ro.*` 属性。
+- 最终选择 **Browser session 的合并 index 内联覆盖**，沿用 §7.11 已验过的 `/system/build.prop` 属性来源。实测 fixture 的 base `/system/build.prop` 4648 B，0600、uid/gid 0；另 7 个 partition build.prop 和上层均不含目标属性（见 `fixture-property-inventory.json`）。若未来引入在其他 init 属性源声明同名键的自定义镜像，需要重新验证其加载优先级；本次没有对任意 Android 版本/镜像承诺。
+
+Native 的 `NativeSoftwareRunArguments` 不消费此字段，Native rootfs 路径不执行上述 helper，Browser 非 Android shell 同样不传该参数。旧 profile 不需迁移；React、managed parser 都验证取值，Swift 生成契约同步更新。回退：设备界面 **Advanced preferences → Framework timeout multiplier → 1× (unscaled)**，Save 后重启，或 V1 profile JSON 添加 `"browserHwTimeoutMultiplier":1`；移除该字段恢复默认 5。该值不是时钟倍率，不改变 MONOTONIC/REALTIME 或 socket/tunnel 行为。
+
+**值为何选 5：** §7.11 的 Android 13 Watchdog DEX 证实默认 60 s checker timeout 乘此值（5→300 s），不是整个 boot wall time 的倍数。1 已实测在初始化中触发 watchdog；5 是已验证可完成启动的最小**实测通过值**，而非证明 2–4 都不行。3（180 s）未测，不能据此承诺足够；10（600 s）没有通过本场景所需的证据，还会更长地掩盖真正死锁/延迟超时判定。保留 1–10 的显式覆盖能力，默认不再继续放大。
+
+**Browser 实测。** 重新发布产品代码 `8c10dd31`（同 §7.10 shared toolchain，63 s，shared-memory audit 37/37）。初次发布因 SDK StaticWebAssets 残留旧 Vite `AndroidDevices-BVl93FM4.js` 路径失败；移走 ignored obj 中的 staticwebassets/cache 后以相同参数重发成功。Chrome 158.0.8127.108，COOP/COEP，本地服务；`imageCache=off&fuseProfile=1`，1200×900 viewport、960×540 canvas。复用 §7.11 **control** fixture（image.json SHA256 `344551b2982f98fb81017951f9aadcd28407661ce171973bb99101b3c2ae9499`），原两层镜像 + 独立只读诊断层（仅 probe.sh/probe.rc/Java jar 及 root，**无 build.prop**）。调用实际 UI 同款的 `StartAndroidDevice(imageUrl, profileJson,24,80)`，profile 不带 multiplier 字段；不使用属性测试 overlay，不改镜像 blob。
+
+| 产品默认值（400.002 s 观测） | 首次实测时间 | 原始 marker |
+|---|---:|---|
+| guest netd | 11.366 s | `WD NETD=running` |
+| getprop | 11.999 s | `WD GETPROP_MULTIPLIER=5` |
+| Java Build field | 42.201 s | `WD JAVA BUILD_HW_TIMEOUT_MULTIPLIER=5` |
+| Java SystemProperties | 42.369 s | `WD JAVA SYSTEM_PROPERTIES_MULTIPLIER=5` |
+| Ethernet | 202.035 s / 203.042 s | `ni{Ethernet CONNECTED ...}` / `WD ETHERNET_CONNECTED` |
+| 首帧 | 207.144 s | `[podish/android] first Wayland shm frame 960x540`、`ATTRIB_FIRST_FRAME {"width":960,"height":540}` |
+| framework boot | 232.114 s | `WD FRAMEWORK_STATE boot=1 netd=running audio=running zygote=running` |
+| watchdog | 32 次计数均为 0，末次 390.712 s | `WD WATCHDOG_COUNT 0`；无 `WATCHDOG_FILE` |
+
+Ethernet agent 的 `LinkAddresses: [ 10.88.0.2/24 ]`、`0.0.0.0/0 -> 10.88.0.1 eth0` 均在 dump 中，11 次 CONNECTED marker、末次 392.420 s；未宣称 VALIDATED。首帧截图仍黑，最终 `canvas.png` 可见 Android 状态栏、壁纸与 Google 搜索条，尚未单独验证 Launcher 手势/应用交互。400.002 s 结束时 worker 未退出、无 pageerror / console error。
+
+**回退实测。** 同一 publish/fixture 新 session、profile 显式 `browserHwTimeoutMultiplier=1`，55.003 s 短探针：T+11.732 `WD GETPROP_MULTIPLIER=1`，T+41.476 `WD JAVA BUILD_HW_TIMEOUT_MULTIPLIER=1`，T+41.594 `WD JAVA SYSTEM_PROPERTIES_MULTIPLIER=1`。无 console error。只验证配置开关，不重复 §7.11 的不放大完整 boot 对照。
+
+**Native 与单测。** 历史 Native 实机夹具的 `init.rc` 有诊断专用 `setprop ro.hw_timeout_multiplier 4`（`android/prepare-stage2-native-fixture.py`），不能拿它验证 Native 产品默认值。此次 APFS clone 原 fixture 到 `native-fixture`，只删除该一行，新增 boot_completed 后读 getprop 到 `/podish-desktop/native-timeout-multiplier.txt` 的 oneshot probe；原 fixture/原 blob/仓库中的 Native fixture preparer 均不改。三次真实 Native 启动的输出文件均为字节 `0a 50 52 4f 42 45 5f 43 4f 4d 50 4c 45 54 45 0a`，即 getprop 空行后 `PROBE_COMPLETE`，属性未设置（Android Build fallback 1）。
+
+| Native e2e（同无额外乘数 fixture） | 结果 | 耗时 | 失败项 |
+|---|---:|---:|---|
+| native-e2e（publish） | 18/19 | 137.59 s | `PROBE_DNS no matching probe` |
+| native-e2e-repeat（同 CLI） | 18/19 | 121.51 s | `PROBE_HTTPS no matching probe` |
+| native-e2e-third（同 CLI） | **19/19 PASS** | 121.45 s | 无 |
+
+前两轮均已 VALIDATED，属于 §7.10 同类 probe 日志缺失，保留失败记录，不声称每次无波动；没有改断言、网络实现或源镜像。第三轮原文：
+
+```text
+ok    VALIDATED capability  id=100, Capabilities: ...&VALIDATED&...
+ok    eth0 address  10.88.0.2/24
+ok    PROBE_DNS  ... PROBE_DNS connectivitycheck.gstatic.com 462ms OK 198.18.2.177
+ok    PROBE_HTTP  ... PROBE_HTTP http://connectivitycheck.gstatic.com/generate_204 time=599ms ret=204
+ok    PROBE_HTTPS  ... PROBE_HTTPS https://www.google.com/generate_204 time=794ms ret=204
+PASS  (121.45s)
+```
+
+人工核对 third 的 `browser-1.png` 和 `browser-2.png` 均为真实渲染的目标站点。原 8 类 .NET 定向过滤集 **119/119**；增加 AndroidDeviceConfigTests、AndroidBrowserBootPropertiesTests 后 **152/152**（含配置缺省/回退/非法值、Native args 不变、index 隔离和原 metadata 保留）；前端 config test **8/8**；生成 Swift contract 的 `--check` 通过。
+
+复现命令（使用 §7.10 环境以及 §7.11 留存的 fixture/Java probe；每次 run 使用新的 out 目录）：
+
+```sh
+D=/tmp/podish-browser-timeout-product
+python3 Podish.Browser/scripts/shared_toolchain.py \
+  --root /private/tmp/podish-formal-cache.0QIfey --jobs 4 publish --out "$D/publish"
+python3 "$D/harness/run.py" --src "$PWD/Podish.Browser/frontend/src" \
+  --revision 8c10dd31 --wwwroot "$D/publish/wwwroot" --out "$D/browser-default" --timeout 400
+python3 "$D/harness/run.py" --src "$PWD/Podish.Browser/frontend/src" \
+  --revision 8c10dd31 --wwwroot "$D/publish/wwwroot" --out "$D/browser-unscaled" --timeout 55 --multiplier 1
+# Native fixture clone、init.rc diff 与精确 runner 参数均保存在 D；
+# 后两次复用同一个已发布的 CLI，不修改 fixture/测试断言。
+sh "$D/run-native.sh"
+sh "$D/run-native-repeat.sh"
+sh "$D/run-native-third.sh"
+F='FullyQualifiedName~PrivateEgressNatTests|FullyQualifiedName~NetControlPlaneTests|FullyQualifiedName~ContainerRuntimeServiceDnsTests|FullyQualifiedName~NetstackSocketOptionTests|FullyQualifiedName~TunnelNetstackTests|FullyQualifiedName~BrowserSchedulerIrqTests|FullyQualifiedName~PosixTimerTests|FullyQualifiedName~VirtualFDsTests'
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --filter "$F|FullyQualifiedName~AndroidDeviceConfigTests|FullyQualifiedName~AndroidBrowserBootPropertiesTests"
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --no-build --filter "$F"
+node --test Podish.Browser/frontend/test/android-device-config.test.js
+python3 scripts/android/generate-device-contract-swift.py --check
+```
+
+证据根目录 `/tmp/podish-browser-timeout-product/`：`fixture-property-inventory.json`、`harness/run.py`、`publish.log` / `publish-stale.log`、`browser-default/` 与 `browser-unscaled/` 的 config/result JSON、console/markers、帧/最终截图、`native-fixture.diff`、三次 Native 的 summary/guest 日志、getprop 与截图、`unit.log` / `unit-baseline.log` / `frontend.log`。本步仅增 Browser boot policy，不改 Rust、时间域或 Tunnel 数据面。
