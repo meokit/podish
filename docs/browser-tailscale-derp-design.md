@@ -1700,3 +1700,99 @@ DYLD_LIBRARY_PATH="$LIB" "$D/go-cross-final"
 ```
 
 证据根目录 `/tmp/podish-wg-spike/`：candidate 静态库与 build/link 日志、upstream metadata、`boringtun-clock.patch`、原版失败的 `publish-unpatched/` / `chrome-wg/`、最终 publish/audit 与 `chrome-wg-final/`、wasm-before/unpatched/after JSON、Rust tests/native/wasm cargo tree、Go cross 最终日志、全部 Browser 与 Native 回归原文和截图。测试只在显式入口执行，不进入产品启动。
+
+## 10. Headscale 与 Browser TS2021 控制面资格验证（2026-12-10）
+
+**第一判定点通过；真实 Chrome Noise 握手、两台节点注册、netmap 与双向 peer 可见性均通过。** 本步只实现独立的显式控制面诊断/客户端骨架，不引入 CoreCLR 产品启动路径、WG-over-DERP 数据转发、guest 路由、Exit Node 或 DNS 代理，也没有 SaaS/Tailscale 账号登录。
+
+### 10.1 可复现本机 fixture
+
+选 Headscale **0.29.8**（2026-11-26 官方 macOS arm64 发布二进制，commit `5aeae67c551d681f79e14be45eddac093c604de8`，binary built with go1.27.3）；SHA256 `7348ad39eabc943dad14b78d268bd43c2189aae34756ee60e5f09ce36b54c4d3` 校验通过。上游 [#3357](https://github.com/juanfont/headscale/issues/3357) / [v0.29.2 release](https://github.com/juanfont/headscale/releases/tag/v0.29.2) 记录过 WS GET 405 回归及修复，不能仅根据历史文档判断。使用最新稳定发布包避免安装新 SDK；已有 host Go 1.25.6（`/opt/homebrew/bin/go`），控制客户端 build 使用它且 `GOTOOLCHAIN=local`。
+
+`tests/tailnet/start-headscale.sh` / `stop.sh` / `README.md`：固定 temp dir `/tmp/podish-tailnet/`（0700），SQLite、Noise/DERP private key、TLS key、user/credential 均留该目录。绑定 127.0.0.1:18443 TLS、18444 gRPC、13478 STUN（嵌入式 DERP region 999，verify_clients=true；不拉公网 DERPMap，禁用 update check/logtail/DNS override）。自签 P-256 TLS（SAN localhost/127.0.0.1），Python 使用本地证书验证；Chrome 本次测试进程 `--ignore-certificate-errors`，不改系统信任库。选择此方案是临时本机资格验证，非生产证书策略。无系统 daemon、OS 路由或 DNS 改动。
+
+生成独立 user 与 1h 短效可重复使用的 preauth key（便于两节点测试），仅私有文件保存，不进 repo/log。重复 start 已实测复用同一服务、同一有效 credential（mtime 未变化）；stop 后 health 连接拒绝（curl exit 7），restart 恢复 SQLite 中两节点，最终 stop，证据与状态保留。首次脚本对无用户的 JSON null 处理有误（TypeError），修正为空列表后通过。清理仅该专用目录，详见 README。
+
+### 10.2 HTTP WebSocket 判定点
+
+`tests/tailnet/probe-websocket.py` 使用已验证的 fixture TLS 证书，向 `wss://localhost:18443/ts2021?X-Tailscale-Handshake=AAAA` 发起常规 WS upgrade（仅此原生探针构建请求 headers；真实 Browser 不手工设置 Upgrade）。原始响应：
+
+```text
+HTTP/1.1 101 Switching Protocols
+Connection: Upgrade
+Content-Security-Policy: frame-ancestors 'none'
+Referrer-Policy: no-referrer
+Sec-Websocket-Accept: vdc0ZwY21/VxGnd7B48+pI1HoTs=
+Sec-Websocket-Protocol: tailscale-control-protocol
+Upgrade: websocket
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Date: Wed, 09 Dec 2026 22:54:12 GMT
+PASS WebSocket upgrade; synthetic invalid Noise initiation is not a session.
+```
+
+响应无 Server header，101 不是普通 HTTP body；Accept 值按请求随机 challenge 计算校验通过。AAAA 只是测试 HTTP 升级，不是有效 Noise initiation。后续真实 Chrome 四次有效 Noise 升级也有独立 101 server log，故无需尝试 HTTP/2 fallback、服务器补丁或 SaaS。
+
+### 10.3 客户端实现与适用性局限
+
+选独立 Go JS/WASM 模块 `Podish.ControlProbe`，固定 Tailscale **v1.92.5**（capability=131，满足 Headscale min 1.80，go.mod 要求 Go1.25.5，可用本机1.25.6）。直接复用官方 Noise/协议封装而不重写密码学：`controlbase.ClientDeferred` 生成 Noise IK initiation 和 continuation，按 [controlhttp/client_js.go](https://github.com/tailscale/tailscale/blob/v1.92.5/control/controlhttp/client_js.go) 以 base64 query + WebSocket subprotocol 运送；浏览器 API 自行生成 Upgrade。验证 Noise peer 公钥，`ts2021.NewConn` 解析可选 early payload，`http2.Transport.NewClientConn` 在 Noise 上建立 H2，而非浏览器 fetch 的裸 HTTP/2 request。随后 `POST /machine/register`（官方 tailcfg RegisterRequest/Auth/Hostinfo，MachineAuthorized、Error、AuthURL 分支）和 `POST /machine/map`（Stream=true，uncompressed 初始 full frame，LE u32 length + JSON，8 MiB cap）。收到初始 map 验证 NodeKey 和已注册自身一致，关闭 stream，不处理 delta、route、DNS、PingRequest 等控制指令。
+
+**限制如实记录：** Headscale `/key?v=131` 直接跨域 GET 的 HTTP response 未带 Access-Control-Allow-Origin。为了不禁用浏览器 CORS、不改服务器，测试 Python 使用私有证书验证 GET 得到公开 control key，并传给 WASM；浏览器中只执行真实 WSS/Noise/注册/netmap，未验证浏览器自动 discovery 控制公钥的产品路径。后续产品必须使用受信任的 same-origin bootstrap / server-approved CORS / 显式公钥配置。独立 Go probe WASM 11,105,803 B（stripped），**不包含于现有 37 个 CoreCLR wasm**。不是已完成的 Rust 静态库控制子系统或产品接线；选择上游 Go WASM 是为本步资格实验最大化协议兼容、避免自写 Noise/h2；长期依赖体积、身份保存、delta 重连需要后续决策。
+
+### 10.4 真 Chrome 注册与 peers
+
+`tests/tailnet/chrome-control-probe.py`，COOP/COEP，本机 Chrome 158.0.8127.108，独立 Go WASM。无需安装 Tailscale CLI（现有系统 CLI 虽存在但未调用其登录/联网命令）。两个节点均在同页的 Go WASM 内分别创建 machine/node/disco identity，A 注册/初始 map，B 注册/初始 map，A 刷新 full map。一次 probe 成功后 Headscale SQLite 实际只有两个已注册节点，双向 map 包含对方；故障样本另外独立生成 identity，不成为已注册节点。
+
+实际输出（摘录 public fields 原文，DERP URL 从原始 host/port 构造）：
+
+```json
+{
+  "nodeA": {
+    "NodeKey": "nodekey:b5858fca5bfb39de0e023447c3808979bff829c116922f26064025334cbf415b",
+    "StableID": "1",
+    "Name": "podish-browser-a.podish.test.",
+    "Addresses": ["100.64.0.1/32", "fd7a:115c:a1e0::1/128"]
+  },
+  "nodeB": {
+    "NodeKey": "nodekey:98543961e0659b517a7890c2954a925048775e74b099a91e5ff744309ad7ac4c",
+    "StableID": "2",
+    "Name": "podish-browser-b.podish.test.",
+    "Addresses": ["100.64.0.2/32", "fd7a:115c:a1e0::2/128"]
+  },
+  "DERPMap": [{
+    "RegionID": 999,
+    "RegionCode": "podish-local",
+    "RegionName": "Podish local fixture",
+    "URL": "wss://localhost:18443/derp"
+  }]
+}
+```
+
+A/B 注册分别 `{"httpStatus":200,"machineAuthorized":true,"authURLPresent":false}`；A.Peers 中 StableID=2 与上述 B NodeKey/Addresses 完整匹配，B.Peers 中 StableID=1 与 A 匹配。四条 WebSocket 均为 `wss://localhost:18443/ts2021`，subprotocol=tailscale-control-protocol，NoiseVersion=131，ControlPublic=`mkey:429154c9681322893d40ea21e22b28d41e328a6838ae0b88b04735d16474cf78`。Headscale 服务端对应四条 register 200，proto=HTTP/2.0；三个 map 请求 200（bytes=1361/1967/1967），不是从 fixture 静态文件读取。
+
+失败样本：
+
+```text
+invalidAuth:  HTTP 200, machineAuthorized=false, authURLPresent=false,
+              error="invalid pre auth key"
+unauthorized: HTTP 200, machineAuthorized=false, authURLPresent=true,
+              authURL="https://localhost:18443/[redacted]"
+```
+
+AuthURL 表明需要交互授权，本步不跟随，不打印 transient auth ID；HTTP 200 不等同认证成功。Playwright 原文：`PASS real Chrome Noise, two authorized nodes, bidirectional netmap peers and auth failures`，console/page errors=0。日志不保存 WS handshake query、私钥或实际 auth key；扫描原始 Chrome/Headscale 日志及 evidence JSON，实际 preauth credential 未出现。诊断身份私钥仅存在于当次 Go WASM，不持久化；不能把已注册的 SQLite 节点记录当作可复用的持有人身份。
+
+### 10.5 回归、交付与后续
+
+产品源码/既有 ABI 未改，复用 §9 已资格验证的 Browser publish 与 Native CLI（而非为新 Go probe 重新发布 CoreCLR），重新运行全部硬门槛：Rust **18/18**；.NET **152/152**；Native 实机首轮 **19/19 PASS (121.52s)**（VALIDATED，DNS 169/215 ms OK，HTTP 589 ms、HTTPS 810 ms 均 204；一个已知 optional AF_PACKET diagnostic 按原断言处理，两张 WebView 页面人工核对）；Browser 隧道 A/B 压力/停止 PASS；WG 双 peer、MTU/ABI/tick PASS；旧 DERP transport PASS；DERP 真实 session ServerInfo=`{"version":2}`、四次 RTT 231.800 / 231.080 / 326.520 / 231.695 ms（KeepAlive 后最后一次）、invalid Box 拒绝 PASS；重新共享内存审核 **37/37**。
+
+复现（所有 evidence out 均用新目录；Headscale 已停止，状态保留）：
+
+```sh
+tests/tailnet/start-headscale.sh
+python3 tests/tailnet/probe-websocket.py
+tests/tailnet/build-control-probe.sh
+python3 tests/tailnet/chrome-control-probe.py --out /tmp/podish-tailnet/chrome-new-run
+tests/tailnet/stop.sh
+```
+
+证据位于 `/tmp/podish-tailnet/`（权限 0700）：`release.json`、configtest/start/restart/stop logs、`ws-probe.log`、`control-build.log`、`chrome-first/` 的 result/console/screenshot、SQLite nodes snapshot、既有产品回归日志和截图。不要把该目录的 private key/preauth/DB 当作需分发的测试证据。用户没有需要立即决策的阻塞；下一步产品化前需要决定 Go WASM sidecar 与 Rust 控制子集的体积/维护取舍、可信 public-key bootstrap 和持久化授权 node identity，再考虑将已建立控制会话输出的 netmap 接入 peer/routing 生命周期。此步没有把注册成功当成实际数据面互通。
