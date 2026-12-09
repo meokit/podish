@@ -18,6 +18,247 @@ public sealed class GuestResidentInputTests
 #if FIBER_GUEST_AARCH64
     [InlineData(GuestArchitecture.AArch64)]
 #endif
+    public void ExternalReadRetainsPrivateBackingUntilConsumerSettlement(GuestArchitecture architecture)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        const ulong address = 0x30000;
+        const int page = LinuxConstants.PageSize;
+        env.Mem.Mmap(address, 2 * page, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[upload]", env.Engine);
+        var expected = Enumerable.Range(0, page + 13).Select(i => (byte)(i % 251)).ToArray();
+        Assert.True(env.Engine.CopyToUser(address + 7, expected));
+        Assert.True(env.Mem.PageMapping.TryGetBinding(address, out var binding));
+        var host = binding!.Value.HostPage;
+        var guest = new GuestMemory(env.Task);
+        var pending = guest.TryPinResidentInput(address + 7, expected.Length);
+        Assert.NotNull(pending);
+        pending.MarkSubmitted();
+        try
+        {
+            Assert.Null(guest.TryPinResidentInput(address + 7, expected.Length));
+            Assert.Throws<InvalidOperationException>(pending.Dispose);
+            Assert.Throws<InvalidOperationException>(env.Mem.MemoryContext.Dispose);
+            // Ordinary unmap is still legal; the external reader retains
+            // the original backing, not authority over the guest VA.
+            Assert.Equal(0, env.Mem.Munmap(address, 2 * page, env.Engine));
+            Assert.Null(guest.TryBorrowResidentInput(address, page));
+            Assert.True(host.PinCount > 0);
+            var actual = new byte[expected.Length];
+            int written = 0;
+            foreach (var segment in pending.Segments)
+            {
+                Marshal.Copy(segment.Pointer, actual, written, segment.Length);
+                written += segment.Length;
+            }
+            Assert.Equal(expected.Length, written);
+            Assert.Equal(expected, actual);
+        }
+        finally { pending.Complete(); }
+        Assert.Empty(pending.Segments);
+        Assert.Equal(0, host.PinCount);
+        pending.Complete();
+        pending.Dispose();
+        using var next = env.Mem.MemoryContext.TryReserveExternalRead();
+        Assert.NotNull(next);
+    }
+
+    [Theory]
+#if FIBER_GUEST_I386
+    [InlineData(GuestArchitecture.I386)]
+#endif
+#if FIBER_GUEST_AARCH64
+    [InlineData(GuestArchitecture.AArch64)]
+#endif
+    public void ExternalBackingRunBatchesAcrossPoolsAndPreservesIndependentPins(GuestArchitecture architecture)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        const ulong address = 0x100000;
+        int size = BackingPagePool.PooledSegmentBytes + 3 * LinuxConstants.PageSize;
+        env.Mem.Mmap(address, (ulong)size, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[run]", env.Engine);
+        var expected = Enumerable.Range(0, size).Select(i => (byte)(i % 251)).ToArray();
+        var guest = new GuestMemory(env.Task);
+        Assert.True(env.Engine.CopyToUser(address, expected.AsSpan(0, 64 * LinuxConstants.PageSize)));
+        Assert.True(env.Mem.PageMapping.TryGetBinding(address, out var binding));
+        var host = binding!.Value.HostPage;
+        var owner = host.Owner!;
+        int individualPins = owner.GetSlotRef(host.Slot).Page.PinCount;
+        // A cold page in a later batch leaves no published run.
+        Assert.Null(guest.TryPinResidentInput(address + 13, size - 29));
+        Assert.Null(owner.ActiveBackingRun);
+        Assert.Equal(individualPins, host.PinCount);
+        Assert.True(env.Engine.CopyToUser(address, expected));
+        var pending = guest.TryPinResidentInput(address + 13, size - 29);
+        Assert.NotNull(pending);
+        Assert.NotNull(owner.ActiveBackingRun);
+        Assert.True(pending.Segments.Count > 1);
+        Assert.Equal(size - 29, pending.Segments.Sum(s => s.Length));
+        // A run is one aggregate reference; per-page scalar count stays unchanged.
+        Assert.Equal(individualPins, owner.GetSlotRef(host.Slot).Page.PinCount);
+        Assert.Equal(individualPins + 1, host.PinCount);
+        using (var synchronous = guest.TryBorrowResidentInput(address, LinuxConstants.PageSize))
+        {
+            Assert.NotNull(synchronous);
+            Assert.Equal(individualPins + 2, host.PinCount);
+        }
+        Assert.Equal(individualPins + 1, host.PinCount);
+        pending.MarkSubmitted();
+        try
+        {
+            Assert.Equal(0, env.Mem.Munmap(address, (ulong)size, env.Engine));
+            var bytes = new byte[size - 29];
+            int copied = 0;
+            foreach (var segment in pending.Segments)
+            {
+                Marshal.Copy(segment.Pointer, bytes, copied, segment.Length);
+                copied += segment.Length;
+            }
+            Assert.Equal(expected.AsSpan(13, size - 29).ToArray(), bytes);
+        }
+        finally { pending.Complete(); }
+        Assert.Null(owner.ActiveBackingRun);
+        Assert.Equal(0, host.PinCount);
+        Assert.Equal(IntPtr.Zero, host.Ptr);
+    }
+
+    [Fact]
+    public void RefusedOrUnsubmittedExternalReadDoesNotKeepRuntimeReservation()
+    {
+        using var env = new SyscallTestEnv();
+        const ulong address = 0x30000;
+        const int page = LinuxConstants.PageSize;
+        var guest = new GuestMemory(env.Task);
+        Assert.Null(guest.TryPinResidentInput(address, page));
+        env.Mem.Mmap(address, 2 * page, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[upload]", env.Engine);
+        Assert.True(env.Engine.CopyToUser(address, new byte[] { 42 }));
+        Assert.Null(guest.TryPinResidentInput(address, 2 * page)); // cold second page
+        using (var pending = guest.TryPinResidentInput(address, page))
+        {
+            Assert.NotNull(pending);
+            Assert.Throws<InvalidOperationException>(pending.Complete);
+        }
+        using var next = guest.TryPinResidentInput(address, page);
+        Assert.NotNull(next);
+    }
+
+    [Theory]
+#if FIBER_GUEST_I386
+    [InlineData(GuestArchitecture.I386)]
+#endif
+#if FIBER_GUEST_AARCH64
+    [InlineData(GuestArchitecture.AArch64)]
+#endif
+    public void OutputCommitRevalidatesWritablePrivateMappingAndColdPages(GuestArchitecture architecture)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        const ulong address = 0x30000;
+        const int page = LinuxConstants.PageSize;
+        env.Mem.Mmap(address, 3 * page, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[readback]", env.Engine);
+        var guest = new GuestMemory(env.Task);
+        var area = guest.ResidentOutputArea(address + 7, 2 * page);
+        Assert.NotNull(area);
+        var contents = Enumerable.Range(0, 2 * page).Select(i => (byte)(i % 251)).ToArray();
+        using (var lease = guest.TryPinResidentOutput(address + 7, contents.Length, area))
+        {
+            Assert.NotNull(lease); // ordinary write-fault preparation populated cold pages
+            lease.MarkSubmitted();
+            try
+            {
+                int offset = 0;
+                foreach (var segment in lease.Segments)
+                {
+                    Marshal.Copy(contents, offset, segment.Pointer, segment.Length);
+                    offset += segment.Length;
+                }
+                Assert.Equal(contents.Length, offset);
+            }
+            finally { lease.Complete(); }
+        }
+        Assert.Equal(contents, guest.Input(address + 7, contents.Length));
+        Assert.Equal(new byte[7], guest.Input(address, 7));
+        Assert.Equal(0, env.Mem.Mprotect(address, 3 * page, Protection.Read, env.Engine, out _));
+        Assert.Null(guest.TryPinResidentOutput(address + 7, contents.Length, area));
+        Assert.Null(guest.ResidentOutputArea(address + 7, contents.Length));
+        Assert.Equal(0, env.Mem.Munmap(address, 3 * page, env.Engine));
+        env.Mem.Mmap(address, 3 * page, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[replacement]", env.Engine);
+        Assert.Null(guest.TryPinResidentOutput(address + 7, contents.Length, area));
+        Assert.NotNull(guest.ResidentOutputArea(address + 7, contents.Length));
+    }
+
+    [Theory]
+#if FIBER_GUEST_I386
+    [InlineData(GuestArchitecture.I386)]
+#endif
+#if FIBER_GUEST_AARCH64
+    [InlineData(GuestArchitecture.AArch64)]
+#endif
+    public void OutputCommitResolvesCopyOnWriteBeforePublishingBacking(GuestArchitecture architecture)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        const ulong address = 0x30000;
+        const int page = LinuxConstants.PageSize;
+        env.Mem.Mmap(address, page, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[readback]", env.Engine);
+        Assert.True(env.Engine.CopyToUser(address, new byte[] { 42 }));
+        var guest = new GuestMemory(env.Task);
+        var area = guest.ResidentOutputArea(address, page);
+        Assert.NotNull(area);
+        var child = env.Mem.Clone();
+        using var childEngine = env.Engine.Clone(false);
+        try
+        {
+            // Ordinary fork reprotects both private mappings before either
+            // task runs again. Exercise that same checked COW boundary.
+            env.Mem.ReprotectNativeMappings(env.Engine, address, page, Protection.Read, false);
+            child.ReprotectNativeMappings(childEngine, address, page, Protection.Read, false);
+            using var lease = guest.TryPinResidentOutput(address, page, area);
+            Assert.NotNull(lease);
+            lease.MarkSubmitted();
+            try { Marshal.WriteByte(Assert.Single(lease.Segments).Pointer, 73); }
+            finally { lease.Complete(); }
+            Assert.Equal(73, guest.Input(address, 1)![0]);
+            Assert.True(child.PageMapping.TryGetBinding(address, out var shared));
+            Assert.Equal(42, Marshal.ReadByte(shared!.Value.Ptr));
+        }
+        finally { child.Clear(childEngine); }
+    }
+
+    [Fact]
+    public void ProcessMemoryReleaseDoesNotRetireSubmittedExternalRead()
+    {
+        using var env = new SyscallTestEnv();
+        const ulong address = 0x30000;
+        const int page = LinuxConstants.PageSize;
+        env.Mem.Mmap(address, page, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[upload]", env.Engine);
+        Assert.True(env.Engine.CopyToUser(address, new byte[] { 73 }));
+        var guest = new GuestMemory(env.Task);
+        var pending = guest.TryPinResidentInput(address, page);
+        Assert.NotNull(pending);
+        pending.MarkSubmitted();
+        try
+        {
+            Assert.True(env.Scheduler.TryReleaseProcessMemory(env.Process, env.Engine));
+            Assert.True(env.Process.MemoryReleased);
+            Assert.Null(guest.TryPinResidentInput(address, page));
+            Assert.Equal(73, Marshal.ReadByte(Assert.Single(pending.Segments).Pointer));
+        }
+        finally { pending.Complete(); }
+        Assert.Empty(pending.Segments);
+        using var next = env.Mem.MemoryContext.TryReserveExternalRead();
+        Assert.NotNull(next);
+    }
+
+    [Theory]
+#if FIBER_GUEST_I386
+    [InlineData(GuestArchitecture.I386)]
+#endif
+#if FIBER_GUEST_AARCH64
+    [InlineData(GuestArchitecture.AArch64)]
+#endif
     public void ResidentPrivateInputPreservesBytesAndReleasesPins(GuestArchitecture architecture)
     {
         using var env = new SyscallTestEnv(architecture: architecture);
