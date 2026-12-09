@@ -78,7 +78,7 @@
         <NetstackWasmArchive>$(NetstackWasmNativeDir)/wasm32-unknown-emscripten/release/libfiberish_netstack.a</NetstackWasmArchive>
     </PropertyGroup>
     <ItemGroup>
-        <NetstackWasmSource Include="../Fiberish.Netstack/Cargo.toml;../Fiberish.Netstack/Cargo.lock;../Fiberish.Netstack/src/**/*.rs"/>
+        <NetstackWasmSource Include="../Fiberish.Netstack/Cargo.toml;../Fiberish.Netstack/Cargo.lock;../Fiberish.Netstack/src/**/*.rs;../Fiberish.Netstack/vendor/boringtun/Cargo.toml;../Fiberish.Netstack/vendor/boringtun/src/**/*.rs"/>
         <NativeFileReference Include="$(NetstackWasmArchive)"/>
         <DirectPInvoke Include="fiberish_netstack"/>
     </ItemGroup>

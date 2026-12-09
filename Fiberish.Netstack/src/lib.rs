@@ -17,6 +17,7 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndp
 mod derp;
 mod derp_session;
 mod tunnel;
+mod wg;
 use tunnel::TunnelDevice;
 
 type NotifyCallback = extern "C" fn(usize);

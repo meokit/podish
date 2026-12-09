@@ -13,3 +13,13 @@ crypto_box = { version = "0.9.1", default-features = false, features = ["alloc",
 curve25519-dalek = { version = "4", default-features = false, features = ["zeroize"] }
 getrandom = "0.2"
 zeroize = "1"
+# Standalone WireGuard packet engine; device/socket/FFI features remain off.
+boringtun = { version = "=0.7.1", default-features = false }
+
+[dev-dependencies]
+boringtun = { version = "=0.7.1", default-features = false, features = ["mock-instant"] }
+mock_instant = "0.3"
+
+# Upstream 0.7.1, with only an Emscripten CLOCK_MONOTONIC compatibility patch.
+[patch.crates-io]
+boringtun = { path = "vendor/boringtun" }
