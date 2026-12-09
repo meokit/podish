@@ -656,3 +656,102 @@ dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release \
 ```
 
 所有截图、console、JSON（含每包样本）、发布/回归/审计日志保留在 `/tmp/podish-browser-tunnel-sab/`，最终浏览器证据 `chrome-final/`。本节完成独立 P0 数据面与主线程唤醒验收；后续仍需把 pump 合入 guest scheduler 的实际生命周期/定时期限及 opt-in 策略，在宿主的读写边界替换测试 reflector 为协议传输，并验证实际 MTU、吞吐、断线及背压。未提前实作 Tailscale/DERP/WebSocket 或密码学路径。
+
+### 7.7 Android guest 调度器接入与双向 ICMP（2026-12-10）
+
+本节区分 **真实 Android 13 rootfs 的交互 shell** 与 **完整 init/netd/ConnectivityService 启动**。两种模式分别验证数据面，不以 shell-only 替代完整 A 验收。
+
+#### 调度器、namespace 与路由
+
+- `KernelScheduler.WaitForEvent`（包括 synchronous host waits）复用 `BrowserSchedulerHostBridge.WaitForEvent`；同一个有界 `BrowserTunnelService.Step` 在 park 前、唤醒后以及 runnable 路径的 `PollPendingInterrupts` 执行。guest 的等待掩码增加 `IRQ_TUNNEL = 1 << 8`；`IRQ_TUNNEL_OUTPUT = 1 << 9` 仍只由页面消费（worker 若消费此位会抢走页面的 egress 通知）。页面 ingress 写入、释放 egress 槽均走 `irq.signal(IRQ_TUNNEL)`，signal OR flags、递增 seq、`Atomics.notify(i32, IRQ_SEQ_INDEX)`；worker 在原 `interrupt-controller.mjs:waitSync` 的 `Atomics.wait(i32, IRQ_SEQ_INDEX, seq, waitTimeoutMs)` 阻塞。页面等待 egress 使用异步 wait。现有调度器定时器/wake/input/output/http IRQ 不变。没有新的 guest 独占循环、忙等线程或 Asyncify。
+- owner 创建 namespace 后注册 pump，teardown 先解除注册再销毁 namespace。独立 `RunTunnelPump` 诊断入口仍可在无 guest 时运行，与 guest 共用 Step；不可与 guest 同时运行。Step drain ingress（最多一环）、poll、drain egress（直到容量耗尽），无进展回到原 park。保留 16 槽 × 1536 B/方向的环和 drop 计数；Rust RX 返回 -4 时保留一个待重试包，JS 释放 egress 槽后通知，避免静默破坏背压。
+- Browser 五处限制：`AndroidDeviceConfig` 与 `BrowserExports` 两处请求改用 Private；`ContainerRuntimeService` 不再降级成 Host，Browser 创建 Tunnel（10.88.0.2/24，MTU 1280）、Native 仍 Nat；`SyscallHandlers.Socket` 仅允许 Browser 私有 namespace 走 AF_INET/IPv4-mapped 路径，不开 Browser host socket；`PrivateEgressPolicy` 是 NAT 专用策略，Browser 的 ENETUNREACH 防线保留，但 Tunnel 使用 `GuestNetworkState` 路由准入，不进入该策略。Browser Tunnel 不配置 host DNS 转发或 host port publishing。
+- owner 在 guest 执行前调用 `GuestNetworkState.AddRoute`，安装 eth0 的 0.0.0.0/0 via 10.88.0.1，RTPROT_BOOT/RT_TABLE_MAIN。**GuestNetworkState 是唯一真源**；IPv4 default Add/Delete（包括后续 netlink 修改）在同一锁内选中最低 priority 的 default 并经新增 `fiber_netns_tunnel_set_default_gateway(handle: u64, gateway_be: u32) -> i32` 投影至 smoltcp，0 删除；投影失败回滚托管修改。Native Nat 不投影，三条冻结隧道 ABI / create_loopback 不变。这仅投影固定连接网段之外的 P0 默认路由，不表示 Rust 实现了全部 Linux 多表路由。实测 smoltcp Medium::Ip 可在没有 default 时仍发 raw IP，故路由准入仍由托管 guest socket 层的实时 lookup 执行，禁止把 Rust 表当成额外独立策略。
+- Android ping 使用 AF_INET + SOCK_DGRAM + IPPROTO_ICMP。经用户批准增加 smoltcp `socket-icmp` feature 及 Tunnel-only `fiber_icmp_socket_{create_sized,bind,send_to,recv_from,can_read,can_write,get_local_endpoint}`；发送为真实 ICMP echo request（绑定 identifier、重算校验和），接收/等待走 smoltcp socket 和既有 datagram inode/poll。不是在 JS 或 host socket 代替 guest ping。JS→guest 的 echo request 由 smoltcp 回 reply。Native Nat 不启用此 ICMP 路径。
+
+#### A：完整 Android 启动（未达成）
+
+同一 prepared image（原始两层，加一层仅测试用 init service/脚本）进行了两次硬件显示启动：`StartAndroidDesktopWithWebGpu` 返回 `Error: Android WebGPU display initialization failed`；console 中有 `ANGLE GPU display initialization failed TypeError: Cannot read properties of undefined (reading 'features')`（`_wgpuAdapterHasFeature`）。复跑开启 Chrome unsafe WebGPU/GPU flags 仍失败。随后走软件显示 `StartAndroidDesktop`，owner/guest run loop 成功启动，但 **900.8 s** 上限仍无第一帧、无 netd/ConnectivityService 成功 marker、无 shell/eth0 的全启动证据。结果：
+
+```text
+T+900.8s started=True peerReplies=0 B2=False
+[SysPrctl] Unhandled option: 1398164801
+linker: Warning: failed to find generated linker configuration from "/linkerconfig/ld.config.txt"
+RESULT FAIL peerReplies 0 B2 None
+```
+
+`android-software/canvas.png` 为黑屏，console error/pageerror 计数为 0；不能据此断言 UI 无 ANR 或 Ethernet CONNECTED。该次 B2 触发条件是 netd 诊断 marker，未出现所以没有发送 B2，不是收到包后超时。随后发现 Browser 默认 warn 隐藏了 GuestKmsgInode 的 Information marker，不能用日志缺失推断 netd 未启动。开启现有 `?fuseProfile=1`，无需重发 wasm。
+
+复测中将 `ip`/ioctl-CIDR 查询与 `dumpsys connectivity` 解耦，完整 init 的 netd 启动和 eth0 地址证据已取得（`android-profile-parallel/console.log`）：
+
+```text
+TUNNEL_PROBE TUNNEL_PROBE_SHELL_READY netd=running
+TUNNEL_PROBE IP eth0      Link encap:Ethernet  HWaddr 02:42:0a:58:00:02
+TUNNEL_PROBE IP           inet addr:10.88.0.2  Mask:255.255.255.0
+TUNNEL_PROBE IP           UP RUNNING  MTU:1280  Metric:1
+```
+
+完整 init 的 ingress/egress 实测见 B。软件显示仍无首帧，最终 240 s 复测 39 次 `dumpsys connectivity` 检查尚无 Ethernet CONNECTED，且两个信息级运行均观察到 system_server watchdog（`/data/system/dropbox/system_server_pre_watchdog@....txt.gz`、`system_server_watchdog@....txt.gz` 写入日志）。不能据此定位 watchdog 根因，也无同 fixture 的当次 A/B baseline 将问题归因到本次网络改动。**A 部分通过（netd、地址、tunnel 与完整 init 共存）；A 的 ConnectivityService/CONNECTED、完整 init 交互 shell/正常 UI 尚未验收。**
+
+#### B：真实 Chrome + Android 13 userspace 与完整 init
+
+使用用户提供的 `/private/tmp/podish-aosp-round2.HZ8ymr/browser-hardware-image/image.json`；shell-only 模式仅附一层 runtime APEX 路径 symlink（正常 init 尚未挂载 APEX），保留原 Android `/system/bin/sh` 与 `/system/bin/ping`。真实 guest 指令/系统调用通过 P0 Tunnel，页面仅针对 peer 10.88.0.1 实现 echo responder。最终严格测试（`android-shell-strict/`）console error/pageerror 为 0：
+
+```text
+PING 10.88.0.1 (10.88.0.1) 56(84) bytes of data.
+64 bytes from 10.88.0.1: icmp_seq=1 ttl=0 time=5.00 ms
+64 bytes from 10.88.0.1: icmp_seq=2 ttl=0 time=3.00 ms
+64 bytes from 10.88.0.1: icmp_seq=3 ttl=0 time=3.00 ms
+3 packets transmitted, 3 received, 0% packet loss, time 2007ms
+rtt min/avg/max/mdev = 3.000/3.666/5.000/0.945 ms
+TUNNEL_PROBE_PING_EXIT=0
+TUNNEL_PROBE_WAITING_FOR_HOST
+TUNNEL_PROBE_SHELL_RESUMED
+:/ #
+```
+
+B1：3 个请求/对应回复均 84 B，src/dst 10.88.0.2 ↔ 10.88.0.1，type 8→0，id=1，seq=1/2/3，IPv4/ICMP checksum 均有效，JS responder 分别 0.065/0.025/0.015 ms。B2：JS 独立请求 payload `guest-tunnel-echo`，收到 `{"bytes":45,"src":"10.88.0.2","dst":"10.88.0.1","type":0,"code":0,"id":25201,"seq":1,"validChecksum":true}`，payload 也逐字校验。RTT **0.195 ms**，注入前 `waiting=true, waits=198, notified=1`，注入后 `waiting=false, waits=198, notified=2, lastWaitUs=1915`，两环 queued=0/dropped=0；不是等待 100 ms slice 超时。Playwright `RESULT PASS peerReplies 3`。两次先前 Android shell 复跑同样 3/3，B2 RTT 0.160 ms；合成 AArch64 真 guest syscall 测试也 3/3，B2 RTT 0.365 ms、notified 0→1。以上 RTT 为本机内存链路，不代表 Tailscale 或公网性能。
+
+在完整 init 的诊断 service 中也执行了未修改的 Android ping；`android-profile-parallel/console.log` 的 guest kmsg 原文：
+
+```text
+TUNNEL_PROBE PING 64 bytes from 10.88.0.1: icmp_seq=1 ttl=0 time=8.00 ms
+TUNNEL_PROBE PING 64 bytes from 10.88.0.1: icmp_seq=2 ttl=0 time=3.00 ms
+TUNNEL_PROBE PING 64 bytes from 10.88.0.1: icmp_seq=3 ttl=0 time=9.00 ms
+TUNNEL_PROBE PING 3 packets transmitted, 3 received, 0% packet loss, time 2016ms
+TUNNEL_PROBE PING rtt min/avg/max/mdev = 3.000/6.666/9.000/2.626 ms
+TUNNEL_PROBE TUNNEL_PROBE_PING_EXIT=0
+```
+
+完整 init 的早期 ingress 运行（`android-early-ingress/result.json`）：B2 收到 45 B echo reply（src=10.88.0.2, dst=10.88.0.1, type=0/code=0, id=25201/seq=1, checksum/payload 均校验通过），RTT **0.785 ms**，注入前 `waiting=true, waits=353, notified=0`，之后 `waiting=false, waits=353, notified=1, lastWaitUs=190`，无 ring drop；同一次捕获 3 个来自 guest 的 84 B echo requests 和 JS replies。信息级运行 `android-profile/` 中 B1 3/3、退出 0，B2 RTT 0.735 ms；最终同一次 `android-profile-parallel/` 复测中 B1 3/3、退出 0，B2 RTT **0.785 ms**、waiting=true→false、waits=343、notified=0→1、lastWaitUs=1000、两环无 drop，consoleErrors=[]。A 的状态未通过导致 `RESULT FAIL peerReplies 3 B2 {...}`。故完整 init 中的数据面 B1/B2 有独立实测证据，不仅是 shell-only。完整 A+B 验收仍需 CONNECTED，不能将整个 Playwright 测试的 FAIL 标为 PASS。
+
+真实 Android ping 同时报告 `setsockopt(IP_RECVTTL): Protocol not available`、`setsockopt(IP_RETOPTS): Protocol not available`、`no SO_TIMESTAMP support, falling back to SIOCGSTAMP`；本次不实现这些 ancillary options，故打印 ttl=0，不影响 echo payload / checksum 实测。shell-only 截图 `final.png` 是诊断终端而非 Android Launcher。
+
+#### 发布及 Native 回归
+
+| 未压缩产物 | §7.6 baseline | 本节正式产物 | 增量 |
+|---|---:|---:|---:|
+| dotnet.native.*.wasm | 4,830,807 B | 4,847,660 B | **16,853 B** |
+| 全部 framework *.wasm | 29,593,343 B | 29,631,764 B | **38,421 B** |
+
+正式 publish 第一次 25 s 失败（旧 StaticWebAssets manifest 引用已替换的 `AndroidDevices-XEHqXQ7L.js`）。移动被忽略的 staticwebassets 中间产物至诊断目录，同参数重试 71 s 成功；随发布审计 `PASS: 37/37 shared framework memories`。旧独立诊断泵回归：`Playwright assertion PASS (A/B, pressure, stop, no console errors)`。
+
+Rust 9/9；指定 Native 单测 90/90（原 89 + 默认路由删除/ICMP 回归，0 skipped）；Browser scheduler IRQ 单测 4/4。Native 实机原 19 项初次 19/19，最终构建首轮 18/19（没有抓到 PROBE_DNS 日志，但 HTTP/HTTPS 204 和 VALIDATED 通过），同 CLI、同 fixture 复跑 **19/19 PASS (126.65s)**。原文：`ok VALIDATED capability id=100 ... VALIDATED ...`、`ok eth0 address 10.88.0.2/24`，`PROBE_DNS www.google.com 357ms OK`、`PROBE_HTTP ... time=607ms ret=204`、`PROBE_HTTPS ... time=959ms ret=204`。人工核对 example.com 与 google.com 两张 WebView 截图实际渲染内容。首轮 DNS 日志缺失仍保留，不称为每次都通过。
+
+```sh
+export OUT=/tmp/podish-browser-guest-tunnel
+export TOOLCHAIN=/private/tmp/podish-formal-cache.0QIfey
+export IMAGE=/private/tmp/podish-aosp-round2.HZ8ymr/browser-hardware-image/image.json
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" --jobs 4 publish --out "$OUT/publish"
+python3 tests/browser/netstack-guest-tunnel.py --wwwroot "$OUT/publish/wwwroot" --out "$OUT/synthetic-new"
+python3 tests/browser/netstack-guest-tunnel.py --wwwroot "$OUT/publish/wwwroot" \
+  --android-image "$IMAGE" --android-shell --timeout 60 --out "$OUT/android-shell-new"
+python3 tests/browser/netstack-guest-tunnel.py --wwwroot "$OUT/publish/wwwroot" \
+  --android-image "$IMAGE" --early-ingress --timeout 240 --out "$OUT/android-full-new"
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release \
+  --filter 'FullyQualifiedName~PrivateEgressNatTests|FullyQualifiedName~NetControlPlaneTests|FullyQualifiedName~ContainerRuntimeServiceDnsTests|FullyQualifiedName~NetstackSocketOptionTests|FullyQualifiedName~TunnelNetstackTests'
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --filter 'FullyQualifiedName~BrowserSchedulerIrqTests'
+(cd Fiberish.Netstack && cargo test --locked)
+```
+
+Native 实机使用 `tests/android/native-private-network.py`（参数见 Native 网络文档/本次 artifact 的 run-config.json 和 command.json）。所有截图、console、packet summary JSON、Native 逐项结果和发布日志保留在 `$OUT`；最终证据目录为 `android-shell-strict/`、`android-profile-parallel/`、`native-final-e2e-repeat/`。没有引入 Tailscale/WebSocket/加密。
