@@ -168,7 +168,7 @@ jobs:
 
   browser-angle:
     name: Build independent ANGLE WebGPU module
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -180,9 +180,10 @@ jobs:
           node-version: '22.21.1'
       - name: Native ANGLE build prerequisites
         run: |
+          test "$(uname -m)" = arm64
+          sw_vers
           brew install cmake ninja
           df -h "$RUNNER_TEMP"
-          test "$(uname -m)" = arm64
       - name: Restore source-keyed ANGLE module
         id: angle-cache
         uses: actions/cache/restore@v4
@@ -206,7 +207,7 @@ jobs:
 
   browser-shared:
     name: Build and qualify shared CoreCLR Browser
-    runs-on: macos-14
+    runs-on: macos-latest
     needs: browser-angle
     timeout-minutes: 120
     steps:
@@ -220,8 +221,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Builder prerequisites
         run: |
-          brew install cmake ninja
           test "$(uname -m)" = arm64
+          sw_vers
+          brew install cmake ninja
           df -h "$RUNNER_TEMP"
           cmake --version
           ninja --version

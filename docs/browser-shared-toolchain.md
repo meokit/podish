@@ -175,11 +175,38 @@ The underlying .NET sources are MIT-licensed; ANGLE and its dependencies
 retain their upstream notices/licenses. No redistribution of an unofficial
 SDK is proposed.
 
-Two separate macos-14 hosted ARM64 jobs avoid simultaneous heavyweight
+Two separate macos-latest hosted ARM64 jobs avoid simultaneous heavyweight
 ANGLE and CoreCLR builds in one runner. GitHub currently documents the
 [standard macOS ARM64 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 as 3 CPU cores, 7 GB RAM and 14 GB SSD. CI uses two build jobs of parallelism
-for the CoreCLR toolchain and allows 120 minutes per Browser job. Cold source
+for the CoreCLR toolchain and allows 120 minutes per Browser job. The
+initial PR attempt (#26, job 148138679434) was rejected at allocation
+for the retired macos-14 runner configuration; the existing macos-latest
+native job in that run reached compilation. Both Browser jobs now use
+macos-latest, check arm64 before building and print the actual OS version.
+This fixes provisioning, not cold-build qualification.
+
+A read-only inventory of an earlier full ANGLE checkout at the same
+pinned revision found about 12 GiB for ANGLE (nearly all third-party
+dependencies, including LLVM, VK-GL-CTS, Dawn, SwiftShader and Rust),
+1.2 GiB for emsdk, and 762 MiB for depot_tools, before accounting for
+all transient downloads and caches. That checkout includes prior native
+build outputs (289 MiB); it is not a measured clean hosted-runner peak.
+A 14 GB advertised runner therefore has a substantial cold ANGLE disk
+risk. The existing gclient pipeline is already shallow and uses pinned
+source/DEPS; it still downloads many host/tool/test dependencies.
+The separate CoreCLR job has a roughly 5 GiB local builder footprint
+including download/restore/source/SDK trees, before Native CLI build,
+cache archiving and other transient files. Its cold restore and the
+independent Chromium/CIPD/emsdk downloads also need working public
+network access. The 7 GB RAM limit makes compiler process parallelism
+another hosted-runner risk (CoreCLR toolchain and publish are limited
+to two jobs; the existing ANGLE Ninja graph uses its default parallelism).
+
+The first real cold hosted run should establish actual free disk and
+failed dependency/build steps before changing the pinned source graph,
+cache layout or parallelism. No dependency or validation gate is removed
+as part of the runner-label correction. Cold source
 checkout/compile, upstream dependency fetches, Apple VM GPU/WebGPU availability,
 and actual wall times remain unmeasured on GitHub. The same strict real
 guest fixture is mandatory there: missing usable WebGPU, missing public
