@@ -1796,3 +1796,105 @@ tests/tailnet/stop.sh
 ```
 
 证据位于 `/tmp/podish-tailnet/`（权限 0700）：`release.json`、configtest/start/restart/stop logs、`ws-probe.log`、`control-build.log`、`chrome-first/` 的 result/console/screenshot、SQLite nodes snapshot、既有产品回归日志和截图。不要把该目录的 private key/preauth/DB 当作需分发的测试证据。用户没有需要立即决策的阻塞；下一步产品化前需要决定 Go WASM sidecar 与 Rust 控制子集的体积/维护取舍、可信 public-key bootstrap 和持久化授权 node identity，再考虑将已建立控制会话输出的 netmap 接入 peer/routing 生命周期。此步没有把注册成功当成实际数据面互通。
+
+## 11. Rust TS2021 控制面资格实验（2026-12-10）
+
+**判定点已通过（Native 真实 Headscale；同一 Rust codec 已链入共享内存 WASM 并在 Chrome 自检）。** 不是 Browser 实际注册产品路径：本节没有把控制面 WebSocket/SAB 接入 worker，没有持久化 identity、处理 netmap delta 或连接 guest/Tunnel/WG。§10 的 Go 11,105,803 B WASM 保留为 **non-shipping qualification probe/oracle**，其 README 与 `tests/tailnet/README.md` 明确不参与产品构建；不采用 CoreCLR + Rust + Go 三运行时方案。
+
+### 11.1 协议边界、选择与编译
+
+`Fiberish.Netstack/src/control/{noise,h2,mod}.rs`：sans-I/O codec；`native_probe.rs` 只在 Native 测试编译。选择固定 `snow 0.10.0`，关闭默认 features，启用 std、RustCrypto ChaChaPoly、BLAKE2、Curve25519、getrandom；这一版与现有 crypto-box/boringtun 依赖共同使用 curve25519-dalek **4.1.3**、chacha20poly1305 **0.10.1**、blake2 **0.10.6**、sha2 **0.10.9**。新 entropy 依赖 getrandom 0.3.4 与既有 0.2.17 并存，实测无链接冲突；Snow 的 std feature 还带 ring 0.17.14（既已由 boringtun 使用），未启用其加密 resolver。没有自行实现 DH、HKDF、AEAD 或 Noise IK。
+
+与 §10 固定的官方 Tailscale v1.92.5 对照：
+
+- [controlbase/handshake.go](https://github.com/tailscale/tailscale/blob/v1.92.5/control/controlbase/handshake.go) 的 `ClientDeferred` / `protocolVersionPrefix`：Noise_IK_25519_ChaChaPoly_BLAKE2s，prologue 为 Tailscale Control Protocol v131，预先持有远端公开 machine key。消息与 [controlbase/messages.go](https://github.com/tailscale/tailscale/blob/v1.92.5/control/controlbase/messages.go) 的 initiation/response/record 布局一致：101 B initiation（5 B header 包含 BE capability/type/length，96 B Noise）；51 B response（3 B header+48 B Noise），认证成功后 type=4 transport records，BE u16 ciphertext length、4096 B 总长度上限。
+- [controlbase/conn.go](https://github.com/tailscale/tailscale/blob/v1.92.5/control/controlbase/conn.go) `nonce.Increment`（385–396 行）使用 `binary.BigEndian.PutUint64`；Snow RustCrypto ChaChaPoly 默认标准 Noise little-endian nonce。适配使用 Snow 的 StatelessTransportState 显式传入交换字节序后的独立收发 counter，严格顺序、自增且溢出拒绝；不是自行实现密码学。分片直到完整记录才认证/解密，认证失败将 session 置为 terminal。Native 真实 server 多 records 的双向交换通过，排除仅同实现对测造成的字节序假阳性。
+- [controlhttp/client_js.go](https://github.com/tailscale/tailscale/blob/v1.92.5/control/controlhttp/client_js.go)：WS query `X-Tailscale-Handshake` + subprotocol `tailscale-control-protocol`；Native 测试按同一格式连接，实际 HTTP 101 后才进行 Noise。
+- H2 使用有界、单 active stream framing，不复刻 HPACK：`httlib-hpack 0.1.3` + `httlib-huffman 0.3.4`（含 Huffman 解码、动态表），JSON 使用 `serde_json 1.0.157`。H2 preface/SETTINGS ACK、可选 TS2021 early payload、HEADERS/CONTINUATION、DATA/END_STREAM、流级与连接级 WINDOW_UPDATE、PING ACK、未知 extension 跳过；拒绝非预期 PUSH、RST/GOAWAY 结束诊断。16 KiB frame、64 KiB compressed header、8 MiB body 及 Noise input 上限。初始 map 不请求压缩，只取一帧 LE u32 length + JSON。**资格子集**，尚不具备通用 H2 多路复用、trailer/informational response、任意 authority、持续流/重连、更严格的 decoded-header quota、长期控制指令/生命周期等产品级语义。
+- `tungstenite 0.30` / `native-tls 0.2` / base64 仅 Native dev-dependencies，正常 WASM dependency tree 不含这条 host socket/TLS 路径。WASM 只有显式 `fiber_control_codec_self_test`，由 `RunControlCodecSelfTest` P/Invoke；无生产 caller、无网络连接、无凭据。原有 ABI/guest 路由及构建 flags 未改。
+
+### 11.2 Native 独立 Headscale 验证
+
+复用 §10 Headscale v0.29.8（localhost:18443，SQLite 中已有两台 Go oracle 节点）。第一次 Native TLS 验证失败原文：
+
+```text
+Error: "WS connect: TLS error: native-tls error: The extended key usage is not valid."
+```
+
+旧生成证书为 CA:TRUE，缺少 EKU。停止服务、将旧的 cert/key 保存至原私有临时目录的备份，再生成带 CA:FALSE、digitalSignature、serverAuth 的 P-256 localhost 自签叶证书；更新 start 脚本的生成模板。Native 仅为此连接显式信任该叶证书，没有跳过证书校验、改系统 trust store 或改变 Headscale Noise 私钥/SQLite。修正后连续两次真实服务端注册/首帧 map 都通过（第一次 2,640 B，第二次因新增 peer 为 3,292 B）。
+
+复现（已有 Go 节点的 fixture，见 `tests/tailnet/README.md`）：
+
+```sh
+tests/tailnet/start-headscale.sh
+curl -fsS --cacert /tmp/podish-tailnet/cert.pem \
+  'https://localhost:18443/key?v=131' > /tmp/podish-tailnet/control-key-public.json
+cargo +stable test --locked --manifest-path Fiberish.Netstack/Cargo.toml \
+  control_native_headscale -- --ignored --nocapture
+tests/tailnet/stop.sh
+```
+
+实际第二次样本（公开字段；无私钥、preauth key 或 login URL）：
+
+```text
+WS HTTP 101 Switching Protocols subprotocol accepted
+Noise IK accepted in 24 ms
+HTTP/2 SETTINGS received/ACK sent
+RegisterResponse HTTP 200 bytes=275 machineAuthorized=true authURLPresent=false error=""
+MapResponse HTTP 200 bytes=3292 (plus 4-byte LE length)
+NodeKey="nodekey:3eb2d8133ebd43552fba7c68d8ee50bde3b1b6508c94fcaa18a2331e071a8e0f"
+StableID="4" Addresses=["100.64.0.4/32","fd7a:115c:a1e0::4/128"]
+DERPRegion={"Nodes":[{"DERPPort":18443,"HostName":"localhost","IPv4":"127.0.0.1","Name":"999","RegionID":999,"STUNPort":13478}],"RegionCode":"podish-local","RegionID":999,"RegionName":"Podish local fixture"}
+Peers=[{"Addresses":["100.64.0.1/32","fd7a:115c:a1e0::1/128"],"Key":"nodekey:b5858fca5bfb39de0e023447c3808979bff829c116922f26064025334cbf415b","StableID":"1"},{"Addresses":["100.64.0.2/32","fd7a:115c:a1e0::2/128"],"Key":"nodekey:98543961e0659b517a7890c2954a925048775e74b099a91e5ff744309ad7ac4c","StableID":"2"},{"Addresses":["100.64.0.3/32","fd7a:115c:a1e0::3/128"],"Key":"nodekey:bbf80e6a95fa4d7707889fe3c2cd0a714605d3fa84d5affe64c183ce4a73e854","StableID":"3"}]
+PASS Rust Headscale control in 1664 ms
+WS HTTP 101 Switching Protocols subprotocol accepted
+Noise IK accepted in 7 ms
+HTTP/2 SETTINGS received/ACK sent
+RegisterResponse HTTP 200 bytes=215 machineAuthorized=false authURLPresent=false error="invalid pre auth key"
+test control::native_probe::control_native_headscale ... ok
+```
+
+在解密的 HTTP/2 response body 里读取 RegisterResponse（275/215 B、HTTP 200 但授权结果不同）及初始 MapResponse（HTTP 200、3,292 B JSON，不含 4 B length）。自身 Key 与请求 NodeKey 匹配；Go oracle 的两台 StableID=1/2、公钥/地址与 §10 完全一致，第 3 台为前一次 Rust 实验。Region 999 的 DERP URL 为 `wss://localhost:18443/derp`。未从数据库/CLI 代取 map；关闭首帧后停止观察。每次身份皆临时生成，节点私钥不持久化。Native failure path 只验证 invalid preauth，未重测 §10 的交互 AuthURL 分支。本次 Headscale 已停止。
+
+### 11.3 同源码 WASM 与后续
+
+```sh
+D=/tmp/podish-rust-control
+CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+python3 Podish.Browser/scripts/shared_toolchain.py \
+  --root /private/tmp/podish-formal-cache.0QIfey --jobs 4 publish --out "$D/publish"
+python3 tests/browser/control-codec-self-test.py "$D/publish/wwwroot" \
+  --chromium "$CHROME" --out "$D/chrome-codec"
+```
+
+正式 publish **82 s**、stable rustc 1.99.1、原 `RUSTC_BOOTSTRAP=1`/`-Z build-std=std,panic_unwind`/`+atomics,+bulk-memory,+mutable-globals`/`-C llvm-args=-wasm-use-legacy-eh=false`。审计 **37/37**。与 §9 的同构产物比较（raw .wasm，未压缩，含新 codec 的显式自检、JSON 与 P/Invoke，不是最终完整产品控制面）：
+
+| | §9 baseline | 本次 | 增量 |
+|---|---:|---:|---:|
+| `dotnet.native.*.wasm` | 5,018,320 B | 5,186,676 B | +168,356 B |
+| 全部 37 wasm | 29,897,976 B | 30,069,212 B | +171,236 B |
+
+真实 Chrome worker（COOP/COEP）结果：
+
+```text
+PASS control codec Noise IK and HTTP/2 HPACK
+Playwright assertion PASS (worker ready, Noise IK, HTTP/2 HPACK and C ABI)
+```
+
+仅同一库的 in-process Noise responder + H2/HPACK fixture，不是 Browser→Headscale 的实际 Rust 注册。真实 wire 互通证据来自 Native，Browser 证据为 WASM 编译、链接、运行及随机源与 codec 自检。证据目录 `/tmp/podish-rust-control/`，含 native-control-final.log、unit-final.log、publish.log、tree-wasm.txt、wasm-after.json、chrome-codec/ 截图及 console。
+
+建议继续 Rust 路线，保留 Go 仅作 oracle；核心风险（握手与最小 H2/HPACK）已实测消除。下一步工程估计：1–2 日为独立 control WS/SAB + stateful C ABI、Chrome 真实注册/首 map（需明确可信 public-key bootstrap，§10 已证明 /key CORS 限制）；另 3–5 日补有界长期 map/delta、错误/断线/reconnect/授权 key 持久化与 H2 规范/资源限制测试。估算不是实测工期，不含 guest routing、Exit Node、DNS 或 WG-over-DERP 数据面。产品化前需更新/审计被固定的 Snow 版本与 H2/HPACK 依赖，避免把资格子集直接作通用网络客户端。
+
+### 11.4 回归
+
+本次重新构建产物，而非仅复用 §9/§10 旧发布：
+
+- Rust **21 PASS / 0 FAIL**（原 18 + 新 Snow 分片/认证失败、H2 分片/HPACK/flow control 与联合 codec 3 个）；另独立 `--ignored` Native Headscale **1/1 PASS**。
+- 现有 .NET 152 项过滤集 **152/152 PASS (783 ms)**。
+- Chrome 隧道 A/B、压力与 stop：`Playwright assertion PASS (A/B, pressure, stop, no console errors)`；A RTT 0.940 ms，B wake wait 27.235 ms / response 0.165 ms，100 包平均 0.02635 ms；`PASS tunnel-pump rx=135 tx=134 seedReply=1 rxBackpressure=0 txBackpressure=4 pending=0`。
+- WireGuard 原自检：`PASS WireGuard dual-peer IK handshake=148/92/32 v4min=64 v6min=80 v4max=1312 v6max=1312 mtu=1280 oversize=rejected ABI=ok tick=ok`。
+- DERP transport 公网 ServerKey 及 loopback failures/reconnect PASS；真实公网 DERP session ServerInfo=`{"version":2}`、RTT 225.445 / 261.790 / 225.940 / 228.695 ms，KeepAlive T+62,868.175 ms 后 ping，invalid ServerInfo Box 拒绝；`PASS real DERP session, post-KeepAlive ping, invalid ServerInfo rejected`。
+- 共享内存 37/37。
+- Native 实机首轮 18/19（139.99 s）：VALIDATED、DNS 462 ms OK、HTTPS 770 ms ret=204、两张 WebView 页面截图人工核对正常；唯一失败为 `FAIL  PROBE_HTTP  no matching probe`，原始 logcat 中无该行。使用同一份 CLI、同一 fixture 再运行，未改断言，**19/19 PASS (123.66 s)**：VALIDATED、DNS 218/326 ms OK、HTTP 592 ms ret=204、HTTPS 790 ms ret=204；两张 WebView 实际截图人工核对正常。首轮缺失为何发生未进一步定位，不把它隐藏为全程无波动。
+
+证据：`/tmp/podish-rust-control/` 下 dotnet-regression.log、native-e2e.log、native-e2e-repeat.log、tunnel.log、wg.log、derp-transport.log、derp-session.log、各 tests 的 JSON/console/截图。扫描实际 fixture preauth key 确认没有出现在提交内容与本次选取的 Native control、unit、publish 日志中。
