@@ -37,6 +37,27 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_derp_session_ping")]
     internal static unsafe partial int DerpSessionPing(nuint handle, byte* output, nuint capacity);
 
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_public_key")]
+    internal static unsafe partial int WgPublicKey(byte* local, byte* output);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_peer_add")]
+    internal static unsafe partial nuint WgPeerAdd(byte* local, byte* remote, byte* psk, ushort keepalive, uint index);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_peer_destroy")]
+    internal static partial void WgPeerDestroy(nuint handle);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_encapsulate")]
+    internal static unsafe partial int WgEncapsulate(nuint handle, byte* input, nuint length, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_decapsulate")]
+    internal static unsafe partial int WgDecapsulate(nuint handle, byte* input, nuint length, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_tick")]
+    internal static unsafe partial int WgTick(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_self_test")]
+    internal static partial int WgSelfTest();
+
     [LibraryImport(LibName, EntryPoint = "fiber_netns_set_notify_callback")]
     internal static partial int SetNotifyCallback(ulong handle, nint cb, nint userdata);
 
