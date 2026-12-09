@@ -1,3 +1,4 @@
+import {createDerpStorage, attachDerpStorage, createDerpWebSocketTransport} from '../public/derp-sab.mjs'
 import {createTouchQueue} from './desktop-touch.js'
 import {imageCacheOptions, PreparedImageCache} from './image-cache.js'
 import {attachTunnelRing, attachTunnelControl, createTunnelRingStorage, createTunnelControlStorage} from '../public/tunnel-sab.mjs'
@@ -23,6 +24,8 @@ import {
     IRQ_TIMER_CONTROL,
     IRQ_TUNNEL,
     IRQ_TUNNEL_OUTPUT,
+    IRQ_DERP,
+    IRQ_DERP_OUTPUT,
 } from '../public/interrupt-controller.mjs'
 import {
     attachHttpRpcController,
@@ -113,6 +116,7 @@ export function createPodishWorkerClient() {
     let desktopFrameInFlight = null
     let desktopHasFrame = false
     let terminated = false
+    let derpProbe = null
     let tunnelPump = null
     let guestTunnelActive = false
     let onFrameCallback = null
@@ -571,7 +575,7 @@ export function createPodishWorkerClient() {
     }
 
     function startRunLoop() {
-        if (tunnelPump || guestTunnelActive) throw new Error('Worker already has an active run loop.')
+        if (derpProbe || tunnelPump || guestTunnelActive) throw new Error('Worker already has an active run loop.')
         resetTunnel()
         guestTunnelActive = true
         worker.postMessage({type: 'run-session'})
@@ -580,6 +584,10 @@ export function createPodishWorkerClient() {
     worker.addEventListener('message', event => {
         if (terminated) return
         const message = event.data
+        if (message?.type === 'derp-connect') {
+            derpProbe?.connect()
+            return
+        }
         if (message?.type === 'http-rpc-kick') {
             processHttpRpcKick()
             return
@@ -663,7 +671,7 @@ export function createPodishWorkerClient() {
         sabState.irq.take(IRQ_TUNNEL | IRQ_TUNNEL_OUTPUT)
     }
     function startTunnelPump(seedEcho = false) {
-        if (terminated || tunnelPump || guestTunnelActive) throw new Error('Tunnel pump is already running or session stopped.')
+        if (terminated || derpProbe || tunnelPump || guestTunnelActive) throw new Error('Tunnel pump is already running or session stopped.')
         resetTunnel()
         tunnelPump = invoke('RunTunnelPump', [seedEcho]).finally(() => { tunnelPump = null })
         return tunnelPump
@@ -699,6 +707,36 @@ export function createPodishWorkerClient() {
             ingress: sabState.tunnelIngress.stats(),
             egress: sabState.tunnelEgress.stats(),
             ...sabState.tunnelControl.stats(),
+        }
+    }
+
+    // Explicit standalone probe. The unauthenticated public path stops at
+    // ServerKey; the synthetic Ping/Pong mode is limited to loopback.
+    async function runDerpProbe(rawUrl, simulation = false, timeoutMs = 10000) {
+        if (terminated || derpProbe || tunnelPump || guestTunnelActive)
+            throw new Error('Worker already has an active run loop.')
+        const url = new URL(rawUrl)
+        const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+        if (url.username || url.password || url.hash || url.pathname !== '/derp' ||
+            (url.protocol !== 'wss:' && !(loopback && url.protocol === 'ws:')) ||
+            (simulation && !loopback))
+            throw new Error('DERP probe requires wss://host/derp or a loopback simulator.')
+        if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60000)
+            throw new Error('Invalid DERP probe timeout.')
+        const storage = createDerpStorage()
+        const transport = createDerpWebSocketTransport(url.href, attachDerpStorage(storage), sabState.irq)
+        derpProbe = transport
+        try {
+            await ready
+            if (terminated) throw new Error('Session stopped.')
+            sabState.irq.take(IRQ_DERP | IRQ_DERP_OUTPUT)
+            worker.postMessage({type: 'attach-derp', storage})
+            const result = await invoke('RunDerpTransportProbe', [simulation, timeoutMs])
+            return {result, ...transport.stats()}
+        } finally {
+            await transport.stop()
+            if (!terminated) worker.postMessage({type: 'detach-derp'})
+            derpProbe = null
         }
     }
 
@@ -764,6 +802,7 @@ export function createPodishWorkerClient() {
         stopSession,
         signalSchedulerWake,
         startRunLoop,
+        runDerpProbe,
         startTunnelPump,
         stopTunnelPump,
         writeTunnelPacket,
@@ -774,6 +813,7 @@ export function createPodishWorkerClient() {
         terminate() {
             if (terminated) return
             terminated = true
+            derpProbe?.stop()
             cacheAbort.abort()
             if (imageCache) console.info('[podish/image-cache] session stats', imageCache.stats)
             touchQueue.dispose()

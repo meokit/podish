@@ -20,6 +20,7 @@ internal static partial class BrowserSabInterop
     internal const int IrqHttpRpc = 1 << 6;
     internal const int IrqTunnel = 1 << 8;
     internal const int IrqTunnelOutput = 1 << 9;
+    internal const int IrqDerp = 1 << 10;
     internal const int TunnelPacketCapacity = 1536;
     internal const int TunnelSlotCount = 16;
 
@@ -74,6 +75,21 @@ internal static partial class BrowserSabInterop
 
     [JSImport("writeLogPacketFromMemory", "podish-worker.mjs")]
     internal static unsafe partial int WriteLogPacketFromMemory(int eventType, nint buffer, int length, int flags);
+
+    [JSImport("derpRequestConnect", "podish-worker.mjs")]
+    internal static partial bool DerpRequestConnect();
+
+    [JSImport("derpStatus", "podish-worker.mjs")]
+    internal static partial int DerpStatus();
+
+    [JSImport("derpCloseCode", "podish-worker.mjs")]
+    internal static partial int DerpCloseCode();
+
+    [JSImport("derpRxIntoMemory", "podish-worker.mjs")]
+    internal static partial int DerpRxIntoMemory(nint buffer, int capacity);
+
+    [JSImport("derpTxFromMemory", "podish-worker.mjs")]
+    internal static partial int DerpTxFromMemory(nint buffer, int length);
 
     [JSImport("tunnelRxIntoMemory", "podish-worker.mjs")]
     internal static partial int TunnelRxIntoMemory(nint buffer, int capacity);

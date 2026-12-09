@@ -1,5 +1,6 @@
 import {attachQueue,} from './sab-ring.mjs';
 import {attachTunnelRing, attachTunnelControl} from './tunnel-sab.mjs';
+import {attachDerpStorage} from './derp-sab.mjs';
 import {commandAngleGles, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, MaxResidentTextureSegments, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus, submitAngleGpuFence, pollAngleGpuFence} from './angle-webgpu-probe.mjs';
 import {submitAngleResidentUpload, pollAngleResidentUpload, submitAngleReadback, pollAngleReadback, decideAngleReadback, finishAngleReadback} from './angle-webgpu-probe.mjs';
 import {residentUploadWaitUs} from './resident-upload-source.mjs';
@@ -12,6 +13,7 @@ import {
     IRQ_TIMER_CONTROL,
     IRQ_TUNNEL,
     IRQ_TUNNEL_OUTPUT,
+    IRQ_DERP_OUTPUT,
 } from './interrupt-controller.mjs';
 import {
     attachHttpRpcController,
@@ -27,6 +29,7 @@ let interruptController = null;
 let timerControl = null;
 let httpRpc = null;
 let tunnel = null;
+let derp = null;
 let desktopFrameInFlight = null;
 let desktopGpuCanvas = null;
 
@@ -178,6 +181,29 @@ function tunnelStopRequested() { return !tunnel || tunnel.control.stopped(); }
 function waitForTunnelInterruptSync() {
     if (!tunnel || !interruptController) return 0;
     return waitWithTunnelTelemetry(IRQ_TUNNEL, -1);
+}
+
+// Only installed for a standalone DERP diagnostic, not the guest scheduler.
+function derpRequestConnect() {
+    if (!derp) return false;
+    self.postMessage({type: 'derp-connect'});
+    return true;
+}
+function derpStatus() { return derp?.status() ?? -1; }
+function derpCloseCode() { return derp?.closeCode() ?? 0; }
+function derpRxIntoMemory(ptr, cap) {
+    if (!derp || !runtimeInstance) return -1;
+    const bytes = derp.ingress.tryRead(cap);
+    if (!bytes) return 0;
+    runtimeInstance.Module.HEAPU8.set(bytes, ptr >>> 0);
+    return bytes.length;
+}
+function derpTxFromMemory(ptr, len) {
+    if (!derp || !runtimeInstance) return -1;
+    const start = ptr >>> 0;
+    const n = derp.egress.tryWriteLossy(runtimeInstance.Module.HEAPU8.subarray(start, start + len));
+    if (n > 0) signalInterrupt(IRQ_DERP_OUTPUT);
+    return n;
 }
 
 function waitWithTunnelTelemetry(mask, timeoutMs) {
@@ -373,6 +399,11 @@ async function getBrowserExports() {
             cancelTimer,
             pollInterrupt,
             waitForInterruptSync,
+            derpRequestConnect,
+            derpStatus,
+            derpCloseCode,
+            derpRxIntoMemory,
+            derpTxFromMemory,
             tunnelRxIntoMemory,
             tunnelTxFromMemory,
             tunnelTxWritable,
@@ -518,6 +549,14 @@ self.onmessage = async event => {
     }
     if (message?.type === 'attach-desktop') {
         desktopFrameInFlight = new Int32Array(message.frameState);
+        return;
+    }
+    if (message?.type === 'attach-derp') {
+        derp = attachDerpStorage(message.storage);
+        return;
+    }
+    if (message?.type === 'detach-derp') {
+        derp = null;
         return;
     }
     if (message?.type === 'init-sab') {

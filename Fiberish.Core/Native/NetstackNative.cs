@@ -15,6 +15,12 @@ internal static partial class NetstackNative
     }
 #pragma warning restore CA2255
 
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_frame_decode")]
+    internal static unsafe partial int DerpFrameDecode(byte* input, nuint length, out byte kind);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_frame_encode")]
+    internal static unsafe partial int DerpFrameEncode(byte kind, byte* payload, nuint length, byte* output, nuint capacity);
+
     [LibraryImport(LibName, EntryPoint = "fiber_netns_set_notify_callback")]
     internal static partial int SetNotifyCallback(ulong handle, nint cb, nint userdata);
 
