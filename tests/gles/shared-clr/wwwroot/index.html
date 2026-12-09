@@ -1,0 +1,33 @@
+<!doctype html><meta charset="utf-8"><title>CoreCLR shared native fixture</title>
+<script type="module">
+window.runProbe=async(expectShared)=>{
+    if(!crossOriginIsolated)throw Error("isolation");
+    const a=new Worker("./owner.mjs",{type:"module"}),b=new Worker("./consumer.mjs",{type:"module"});
+    const ch=new MessageChannel();
+    try {
+        return await new Promise((resolve,reject)=>{
+            const timer=setTimeout(()=>reject(Error("timeout")),60000);
+            a.onmessage=({data})=>{clearTimeout(timer);resolve(data)};
+            a.onerror=b.onerror=e=>{clearTimeout(timer);reject(Error(e.message))};
+            b.postMessage({port:ch.port2},[ch.port2]);
+            a.postMessage({port:ch.port1,expectShared},[ch.port1]);
+        });
+    } finally {a.terminate();b.terminate();}
+};
+</script>
+<script type="module">
+window.runGpuProbe=async()=>{
+    if(!crossOriginIsolated)throw Error("isolation");
+    const a=new Worker("./gpu-owner.mjs",{type:"module"}),b=new Worker("./gpu-consumer.mjs",{type:"module"});
+    const ch=new MessageChannel();
+    try {
+        return await new Promise((resolve,reject)=>{
+            const timer=setTimeout(()=>reject(Error("timeout")),120000);
+            a.onmessage=({data})=>{clearTimeout(timer);resolve(data)};
+            a.onerror=b.onerror=e=>{clearTimeout(timer);reject(Error(e.message))};
+            b.postMessage({port:ch.port2},[ch.port2]);
+            a.postMessage({port:ch.port1},[ch.port1]);
+        });
+    } finally {a.terminate();b.terminate();}
+};
+</script>

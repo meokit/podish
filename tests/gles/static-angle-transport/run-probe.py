@@ -36,7 +36,10 @@ def main():
         shutil.copyfile(here / "probe.html", args.wwwroot / "static-probe.html")
         worker = "direct-source-worker.mjs" if args.direct_source else "probe-worker.mjs"
         shutil.copyfile(here / worker, args.wwwroot / "probe-worker.mjs")
-    for name in ("static-angle-dispatch.mjs", "angle-webgpu-display.mjs", "angle-webgpu-gles.mjs", "gles-contract.mjs"):
+    dispatch = (here / "static-angle-dispatch.mjs").read_text()
+    (args.wwwroot / "static-angle-dispatch.mjs").write_text(
+        dispatch.replace("../../../Podish.Browser/frontend/public/", "./"))
+    for name in ("angle-webgpu-display.mjs", "angle-webgpu-gles.mjs", "gles-contract.mjs", "resident-upload-source.mjs"):
         shutil.copyfile(root / "Podish.Browser/frontend/public" / name, args.wwwroot / name)
     (args.wwwroot / "angle-webgpu").mkdir(exist_ok=True)
     shutil.copyfile(args.commands, args.wwwroot / "angle-webgpu/gles-commands.mjs")

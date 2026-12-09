@@ -1,4 +1,5 @@
-import { BrowserGlesContract, GlToken } from './gles-contract.mjs';
+import { BrowserGlesContract, GlToken, GlesOp } from './gles-contract.mjs';
+import { copyResidentUpload, residentBufferUpload } from './resident-upload-source.mjs';
 export const CLIENT_INDEX_RANGE = BrowserGlesContract.ClientIndexRange;
 const CLIENT_ARRAY_TAG = BrowserGlesContract.ClientArrayTag; // internal host transport only
 
@@ -164,34 +165,41 @@ export class GlesSyncGroup {
 // A single opaque, host-only source for the active ANGLE call. The normal
 // allocation route remains available until the private entry starts executing.
 let externalUploadToken = 0;
-async function tryExternalTextureUpload(angle, name, args, payload) {
+async function tryExternalTextureUpload(angle, name, args, payload, resident = null) {
     if (angle.podishExternalUpload !== undefined)
         return -5; // never nest a host source invocation
+    const length = resident?.length ?? payload.length;
     if (typeof angle._podish_angle_webgpu_upload_2d !== 'function' ||
-        typeof SharedArrayBuffer !== 'function' || !(payload.buffer instanceof SharedArrayBuffer) ||
+        typeof SharedArrayBuffer !== 'function' ||
+        (resident ? angle.podishResidentScatter !== 1 : !(payload.buffer instanceof SharedArrayBuffer)) ||
         typeof GPUBuffer !== 'function' || typeof GPUBufferUsage !== 'object' ||
-        payload.length < 4096 || payload.length > 64 * 1024 * 1024 ||
+        length < 4096 || length > 64 * 1024 * 1024 ||
         args[10] || args[0] !== GlToken.GL_TEXTURE_2D || args[6] !== GlToken.GL_RGBA ||
         args[7] !== GlToken.GL_UNSIGNED_BYTE)
         return null;
     const sub = name === 'glTexSubImage2D';
     const width = args[sub ? 4 : 3], height = args[sub ? 5 : 4];
     if (!width || !height || width > 0x7fffffff || height > 0x7fffffff ||
-        width * height * 4 !== payload.length)
+        width * height * 4 !== length)
         return null;
     if (!sub && args[2] !== GlToken.GL_RGBA && args[2] !== GlToken.GL_RGBA8)
         return null;
 
     externalUploadToken = (externalUploadToken + 1) >>> 0 || 1;
-    const source = { token: externalUploadToken, payload, claimed: false };
+    const source = resident
+        ? { token: externalUploadToken, segments: resident.segments, claimed: false }
+        : { token: externalUploadToken, payload, claimed: false };
     angle.podishExternalUpload = source;
     try {
         const status = await angle._podish_angle_webgpu_upload_2d(sub ? 1 : 0, args[0], args[1],
             sub ? 0 : args[2], sub ? args[2] : 0, sub ? args[3] : 0, width, height,
-            sub ? 0 : args[5], args[6], args[7], source.token, payload.length);
+            sub ? 0 : args[5], args[6], args[7], source.token, length);
         // An executed call (including a GL validation error) must not repeat.
-        if (status === 1)
+        if (status === 1) {
+            if (resident?.trace)
+                console.info('RESIDENT_UPLOAD_EXTERNAL', JSON.stringify({bytes: length, segments: resident.segments.length, claimed: source.claimed}));
             return 0;
+        }
         if (status === 0 && !source.claimed)
             return null;
         return -5;
@@ -200,9 +208,165 @@ async function tryExternalTextureUpload(angle, name, args, payload) {
     }
 }
 
+// Only a private checked native call may consume the retained source.
+// A refusal is eligible for ordinary heap staging only before any claim.
+async function tryExternalBufferUpload(angle, op, args, resident) {
+    if (typeof angle._podish_angle_webgpu_upload_buffer !== 'function') return null;
+    if (angle.podishExternalBufferUpload !== undefined) return -5;
+    const operation = op === GlesOp.GlBufferData ? 0 :
+        op === GlesOp.GlBufferSubData ? 1 :
+        op === GlesOp.GlUnmapBuffer ? 2 : 3;
+    const mapped = operation >= 2;
+    const offset = operation === 1 || operation === 3 ? args[1] : 0;
+    externalUploadToken = (externalUploadToken + 1) >>> 0 || 1;
+    const source = {token: externalUploadToken, segments: resident.segments, claimed: false};
+    angle.podishExternalBufferUpload = source;
+    try {
+        const status = await angle._podish_angle_webgpu_upload_buffer(operation, args[0],
+            offset, operation === 0 ? args[3] : 0, source.token, resident.length,
+            mapped ? args[10] : 0, mapped ? args[9] : 0);
+        if (status === 1 || (status === 2 && operation === 2)) {
+            if (resident.trace)
+                console.info('RESIDENT_BUFFER_UPLOAD', JSON.stringify({op, bytes: resident.length,
+                    segments: resident.segments.length, angleHeapCopies: 0,
+                    claimed: source.claimed, route: source.route ?? 'unclaimed'}));
+            return status === 2 ? 1 : 0;
+        }
+        if (status === 0 && !source.claimed) return null;
+        return -5;
+    } finally {
+        delete angle.podishExternalBufferUpload;
+    }
+}
+
+// Buffer commands use the ordinary native GLES entry and its validation.
+// Only the transport staging changes: scatter-copy straight into one owned
+// ANGLE allocation, not via an intermediate managed array or another SAB.
+async function invokeResidentBuffer(angle, name, op, args, resident) {
+    if (!residentBufferUpload(op, args, resident.length)) return -22;
+    const gl = angle[`_GL_${name.slice(2)}`];
+    if (typeof gl !== 'function') return -38;
+    let total = 0;
+    if (!Array.isArray(resident.segments) || resident.segments.length === 0 ||
+        resident.segments.length > resident.length / 4096 + 2)
+        return -22;
+    const backing = resident.segments[0]?.buffer;
+    if (!(backing instanceof SharedArrayBuffer)) return -22;
+    for (const segment of resident.segments) {
+        if (!(segment instanceof Uint8Array) || segment.buffer !== backing ||
+            !segment.length || segment.length > resident.length - total)
+            return -22;
+        total += segment.length;
+    }
+    if (total !== resident.length) return -22;
+    const direct = await tryExternalBufferUpload(angle, op, args, resident);
+    if (direct !== null) return direct;
+    if (op === GlesOp.GlUnmapBuffer || op === GlesOp.GlFlushMappedBufferRange) {
+        // The managed owner already verified the current bound native
+        // mapping and its identity while holding the whole-ioctl gate.
+        // Recheck the retained range; no mapping pointer came from Guest.
+        const heap = angle.HEAPU8;
+        const mapping = args[10], mappingLength = args[9];
+        const relative = op === GlesOp.GlFlushMappedBufferRange ? args[1] : 0;
+        if (!mapping || mapping > heap.length || mappingLength > heap.length - mapping ||
+            relative > mappingLength || resident.length > mappingLength - relative)
+            return -22;
+        let offset = mapping + relative;
+        for (const segment of resident.segments) {
+            heap.set(segment, offset);
+            offset += segment.length;
+        }
+        const result = op === GlesOp.GlUnmapBuffer ? await gl(args[0]) :
+            await gl(args[0], args[1], args[2]);
+        if (resident.trace)
+            console.info('RESIDENT_BUFFER_UPLOAD', JSON.stringify({op, bytes: resident.length,
+                segments: resident.segments.length, angleHeapCopies: 1}));
+        return result ?? 0;
+    }
+    const address = angle._malloc(resident.length);
+    if (!address) return -12;
+    try {
+        // malloc can grow the ANGLE heap. Take the current view afterwards.
+        const heap = angle.HEAPU8, start = address >>> 0;
+        if (start > heap.length || resident.length > heap.length - start) return -22;
+        let offset = start;
+        for (const segment of resident.segments) {
+            heap.set(segment, offset);
+            offset += segment.length;
+        }
+        if (op === GlesOp.GlBufferData)
+            await gl(args[0], args[1], address, args[3]);
+        else
+            await gl(args[0], args[1], args[2], address);
+        if (resident.trace)
+            console.info('RESIDENT_BUFFER_UPLOAD', JSON.stringify({op, bytes: resident.length,
+                segments: resident.segments.length, angleHeapCopies: 1}));
+        return 0;
+    } finally {
+        angle._free(address);
+    }
+}
+
+// A source map remains live until the private native helper returns.
+// Each bounded destination segment is consumed exactly once, in logical
+// Guest byte order; GPU pitch and source row reversal need no scratch.
+export function deliverReadback(output, source, rowBytes, rows, pitch, reverse, segments) {
+    const targets = segments ?? [output.bytes];
+    let total = 0;
+    for (const target of targets) {
+        if (!(target instanceof Uint8Array) || !target.length || target.length > output.bytes.length - total)
+            return -1;
+        total += target.length;
+    }
+    if (total !== output.bytes.length || rowBytes * rows !== total) return -1;
+    if (!reverse && rowBytes === pitch) {
+        let offset = 0;
+        for (const target of targets) {
+            target.set(source.subarray(offset, offset + target.length));
+            offset += target.length;
+        }
+        output.complete = true;
+        if (segments) output.markDirect();
+        return 1;
+    }
+    let index = 0, at = 0;
+    for (let row = 0; row < rows; ++row) {
+        let src = (reverse ? rows - 1 - row : row) * pitch, left = rowBytes;
+        while (left) {
+            const target = targets[index];
+            const count = Math.min(left, target.length - at);
+            target.set(source.subarray(src, src + count), at);
+            src += count;
+            left -= count;
+            at += count;
+            if (at === target.length) { ++index; at = 0; }
+        }
+    }
+    output.complete = true;
+    if (segments) output.markDirect();
+    return 1;
+}
+
 // The guest transport keeps addresses in the emulator. Only the staged payload
 // has an address in the ANGLE Wasm module.
-export async function invokeGles(angle, commands, op, args, payload, syncGroup = null) {
+export async function invokeGles(angle, commands, op, args, payload, syncGroup = null, resident = null, readback = null) {
+    if (resident) {
+        const name = commands[op]?.[0];
+        if ((op === GlesOp.GlBufferData && name === 'glBufferData') ||
+            (op === GlesOp.GlBufferSubData && name === 'glBufferSubData') ||
+            (op === GlesOp.GlUnmapBuffer && name === 'glUnmapBuffer') ||
+            (op === GlesOp.GlFlushMappedBufferRange && name === 'glFlushMappedBufferRange'))
+            return payload.length === 0 ? await invokeResidentBuffer(angle, name, op, args, resident) : -22;
+        if (name !== 'glTexImage2D' && name !== 'glTexSubImage2D') return -22;
+        const result = await tryExternalTextureUpload(angle, name, args, payload, resident);
+        if (result !== null) return result;
+        if (resident.trace)
+            console.info('RESIDENT_UPLOAD_FALLBACK', JSON.stringify({bytes: resident.length}));
+        // An untouched preflight refusal can still consume a bounded copy
+        // of the retained source. Do not return to guest memory after await.
+        try { payload = copyResidentUpload(resident); }
+        catch (error) { if (error instanceof RangeError) return -12; throw error; }
+    }
     if (op === CLIENT_INDEX_RANGE) {
         if (payload.length !== 4 || typeof angle._podish_angle_webgpu_index_range !== 'function') return -38;
         const address = angle._malloc(4);
@@ -270,11 +434,26 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
     }
     if (name === 'glMapBufferRange') {
         const access = args[3];
-        const pointer = await gl(...values);
-        const discarded = (access & (GlToken.GL_MAP_INVALIDATE_RANGE_BIT | GlToken.GL_MAP_INVALIDATE_BUFFER_BIT)) !== 0; // GL_MAP_INVALIDATE_*_BIT
-        if (pointer && !discarded)
-            payload.set(angle.HEAPU8.subarray(pointer, pointer + payload.length));
-        return pointer;
+        const discarded = (access & (GlToken.GL_MAP_INVALIDATE_RANGE_BIT | GlToken.GL_MAP_INVALIDATE_BUFFER_BIT)) !== 0;
+        const eligible = access === GlToken.GL_MAP_READ_BIT && args[1] % 8 === 0 &&
+            args[2] === payload.length && payload.length % 4 === 0 &&
+            payload.length >= 256 * 1024 && payload.length <= 16 * 1024 * 1024 &&
+            !angle.podishReadPixelsOutput;
+        const output = eligible ? { kind: 'buffer', bytes: payload, attempted: false, complete: false,
+            chooseTarget: readback?.chooseTarget, markDirect: readback?.markDirect, deliver: deliverReadback } : null;
+        if (output) angle.podishReadPixelsOutput = output;
+        try {
+            const pointer = await gl(...values);
+            if (output?.attempted) {
+                if (!output.complete) return -5;
+                return pointer;
+            }
+            if (pointer && !discarded)
+                payload.set(angle.HEAPU8.subarray(pointer, pointer + payload.length));
+            return pointer;
+        } finally {
+            if (output) delete angle.podishReadPixelsOutput;
+        }
     }
     if ((name === 'glFlushMappedBufferRange' || name === 'glUnmapBuffer') && payload.length) {
         const offset = name === 'glFlushMappedBufferRange' ? args[1] : 0;
@@ -359,7 +538,7 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
         return await gl(...values) ?? 0;
     }
 
-    if (name === 'glTexImage2D' || name === 'glTexSubImage2D') {
+    if (!resident && (name === 'glTexImage2D' || name === 'glTexSubImage2D')) {
         const external = await tryExternalTextureUpload(angle, name, args, payload);
         if (external !== null)
             return external;
@@ -499,10 +678,38 @@ export async function invokeGles(angle, commands, op, args, payload, syncGroup =
                 values[8] = address;
                 await gl(...values);
                 return 0;
-            case 'glReadPixels':
+            case 'glReadPixels': {
                 values[6] = address;
-                await gl(...values);
+                // Full tight RGBA8 results can go straight from the real
+                // mapped readback buffer to the existing transport output.
+                // Keep the initialized native allocation for all refusals,
+                // conversion, clipping and GLES validation errors.
+                const width = args[2], height = args[3];
+                const eligible = width > 0 && height > 0 &&
+                    args[4] === GlToken.GL_RGBA && args[5] === GlToken.GL_UNSIGNED_BYTE &&
+                    width * height * 4 === payload.length &&
+                    payload.length >= 256 * 1024 && payload.length <= 16 * 1024 * 1024 &&
+                    !angle.podishReadPixelsOutput;
+                if (!eligible) {
+                    await gl(...values);
+                    break;
+                }
+                const output = { kind: 'pixels', address: address >>> 0, bytes: payload, attempted: false, complete: false,
+                    chooseTarget: readback?.chooseTarget, markDirect: readback?.markDirect, deliver: deliverReadback };
+                angle.podishReadPixelsOutput = output;
+                try {
+                    await gl(...values);
+                    if (output.attempted) {
+                        if (!output.complete) return -5;
+                        if (angle.podishReadbackTrace === true)
+                            console.info('DIRECT_READ_PIXELS', JSON.stringify({bytes: payload.length, angleHeapCopies: 0}));
+                        return 0;
+                    }
+                } finally {
+                    delete angle.podishReadPixelsOutput;
+                }
                 break;
+            }
             default:
                 if (name.startsWith('glUniform')) {
                     values[values.length - 1] = address;

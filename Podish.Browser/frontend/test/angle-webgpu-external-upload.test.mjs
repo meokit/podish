@@ -156,3 +156,80 @@ test('invalid external source or mapped staging fails without misleading success
     assert.equal(f.source.claimed, true);
     assert.equal(f.buffer.calls, 1);
 });
+
+test('resident scatter spans disjoint backing chunks and padded rows', () => {
+    for (const [bytes, rows] of [[256, 16], [8640, 3]]) {
+        const f = mappedFixture(bytes, rows);
+        const backing = new SharedArrayBuffer(f.length + 32);
+        const first = new Uint8Array(backing, 7, 513);
+        const second = new Uint8Array(backing, 535, f.length - 513);
+        first.set(f.payload.subarray(0, 513));
+        second.set(f.payload.subarray(513));
+        delete f.source.payload;
+        f.source.segments = [first, second];
+        assert.equal(f.invoke(), 1);
+        assert.equal(f.buffer.calls, 1);
+        const target = new Uint8Array(f.buffer.range);
+        for (let row=0; row<rows; row++) {
+            assert.deepEqual(target.subarray(row*f.pitch, row*f.pitch+bytes),
+                f.payload.subarray(row*bytes, (row+1)*bytes));
+            assert.ok(target.subarray(row*f.pitch+bytes, (row+1)*f.pitch).every(b=>b===0));
+        }
+        assert.equal(f.invoke(), -1);
+    }
+});
+
+test('external buffer consumes a mapped range or aligned queue segments, never retries a claimed source', () => {
+    const length = 256 * 1024, backing = new SharedArrayBuffer(length + 64);
+    const first = new Uint8Array(backing,8,length/2), second = new Uint8Array(backing,length/2+32,length/2);
+    first.fill(31); second.fill(73);
+    class Buffer {
+        constructor() {
+            this.size = length+16; this.usage = usage.COPY_DST; this.mapState = 'mapped';
+            this.bytes = new Uint8Array(this.size);
+        }
+        getMappedRange(offset,size) { assert.deepEqual([offset,size],[8,length]); return this.range; }
+    }
+    class Queue {
+        calls = 0;
+        writeBuffer(buffer,offset,segment,start,size) {
+            this.calls++; assert.equal(start,0); assert.equal(size,segment.length);
+            buffer.bytes.set(segment,offset);
+        }
+    }
+    const buffer = new Buffer(), queue = new Queue(), library = {}, callbacks = {4:[]};
+    buffer.range = new ArrayBuffer(length);
+    const source = {token:7,segments:[first,second],claimed:false};
+    const context = vm.createContext({
+        LibraryManager:{library}, mergeInto:Object.assign, Module:{podishExternalBufferUpload:source},
+        WebGPU:{getJsObject:id=>id===4?buffer:id===5?queue:undefined,Internals:{bufferOnUnmaps:callbacks}},
+        GPUBuffer:Buffer,GPUQueue:Queue,GPUBufferUsage:usage,ArrayBuffer,SharedArrayBuffer,Uint8Array
+    });
+    vm.runInContext(librarySource,context);
+    const invoke = (q=0) => library.podish_write_external_buffer(4,q,7,8,length,buffer.size);
+    assert.equal(invoke(),1);
+    assert.equal(source.claimed,true);
+    assert.equal(source.route,'mapped');
+    assert.deepEqual(new Uint8Array(buffer.range).subarray(0,length/2),first);
+    assert.deepEqual(new Uint8Array(buffer.range).subarray(length/2),second);
+    assert.equal(invoke(),-1);
+    source.claimed=false; buffer.mapState='unmapped';
+    // Multiple spans refuse before claim even when aligned.
+    assert.equal(invoke(5),0); assert.equal(queue.calls,0); assert.equal(source.claimed,false);
+    const contiguous = new Uint8Array(backing,0,length);
+    source.segments=[contiguous];
+    assert.equal(invoke(5),1);
+    assert.equal(queue.calls,1);
+    assert.equal(source.route,'queue');
+    assert.deepEqual(buffer.bytes.subarray(8,8+length),contiguous);
+    // A scattered source may instead be consumed by the owned GPU staging map.
+    source.claimed=false;
+    source.segments=[new Uint8Array(backing,7,3),new Uint8Array(backing,16,length-3)];
+    assert.equal(invoke(5),0);
+    assert.equal(queue.calls,1);
+    assert.equal(source.claimed,false);
+    buffer.mapState='mapped'; buffer.usage=usage.COPY_SRC|usage.COPY_DST;
+    assert.equal(invoke(),1);
+    assert.equal(source.claimed,true);
+    assert.equal(source.route,'staging');
+});

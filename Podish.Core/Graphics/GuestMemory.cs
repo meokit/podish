@@ -7,7 +7,7 @@ using Fiberish.X86.Native;
 
 namespace Podish.Core.Graphics;
 
-#if PODISH_ANGLE_STATIC_TRANSPORT
+#if PODISH_BROWSER_SYNC
 internal sealed class GuestMemory(FiberTask task, Func<bool>? canAccess = null)
 #else
 internal sealed class GuestMemory(FiberTask task)
@@ -17,7 +17,7 @@ internal sealed class GuestMemory(FiberTask task)
     internal const int ResidentInputThreshold = LinuxConstants.PageSize;
     internal const int MaxString = 1024 * 1024;
     internal KernelScheduler Scheduler => task.CommonKernel;
-#if PODISH_ANGLE_STATIC_TRANSPORT
+#if PODISH_BROWSER_SYNC
     internal bool Wide
     {
         get { CheckAccess(); return task.CPU.IsAArch64; }
@@ -45,7 +45,7 @@ internal sealed class GuestMemory(FiberTask task)
 
     internal Staging AllocateStaging(int length)
     {
-#if PODISH_ANGLE_STATIC_TRANSPORT
+#if PODISH_BROWSER_SYNC
         CheckAccess();
 #endif
         ValidateLength(length);
@@ -194,7 +194,7 @@ internal sealed class GuestMemory(FiberTask task)
 
     internal VmArea? ResidentOutputArea(ulong address, int length)
     {
-#if PODISH_ANGLE_STATIC_TRANSPORT
+#if PODISH_BROWSER_SYNC
         if (canAccess != null && !canAccess()) return null;
 #endif
         if (task.IsRetiring || task.Exited || task.Process.MemoryReleased ||
@@ -266,7 +266,7 @@ internal sealed class GuestMemory(FiberTask task)
     private ResidentInput? TryBorrowResidentInput(ulong address, int length, bool contiguous, bool useBackingRun,
         bool write = false, VmArea? expectedArea = null)
     {
-#if PODISH_ANGLE_STATIC_TRANSPORT
+#if PODISH_BROWSER_SYNC
         CheckAccess();
 #endif
         // Parallel guests can mutate mappings while a host operation runs.
@@ -428,7 +428,7 @@ internal sealed class GuestMemory(FiberTask task)
 
     internal void Read(ulong address, Span<byte> destination)
     {
-#if PODISH_ANGLE_STATIC_TRANSPORT
+#if PODISH_BROWSER_SYNC
         CheckAccess();
 #endif
         if (destination.IsEmpty) return;
@@ -443,7 +443,7 @@ internal sealed class GuestMemory(FiberTask task)
 
     internal void Write(ulong address, ReadOnlySpan<byte> data)
     {
-#if PODISH_ANGLE_STATIC_TRANSPORT
+#if PODISH_BROWSER_SYNC
         CheckAccess();
 #endif
         if (data.IsEmpty) return;

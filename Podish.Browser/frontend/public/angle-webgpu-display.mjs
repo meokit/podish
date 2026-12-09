@@ -159,7 +159,7 @@ export async function createGpuDisplay(angle, canvas) {
             return released;
         },
 
-        async gles(op, current, draw, read, args, payload) {
+        async gles(op, current, draw, read, args, payload, resident = null, output = null) {
             const makeCurrent = () => angle._podish_angle_webgpu_current(
                 current, buffers.get(draw)?.surface ?? 0, buffers.get(read)?.surface ?? 0) === 0;
             switch (op) {
@@ -198,7 +198,7 @@ export async function createGpuDisplay(angle, canvas) {
                         unsupported.add(op);
                         console.warn(`Browser ANGLE GLES opcode ${op} is unavailable`);
                     }
-                    return await invokeGles(angle, commands, op, args, payload, contextSyncs.get(current));
+                    return await invokeGles(angle, commands, op, args, payload, contextSyncs.get(current), resident, output);
             }
         },
     };

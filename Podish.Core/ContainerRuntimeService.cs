@@ -713,7 +713,7 @@ public sealed class ContainerRuntimeService
             _logger.LogDebugDeferred(
                 "Starting scheduler run containerId={ContainerId} exe={Exe} args={Args} tty={UseTty} volumes={VolumeCount} logDriver={LogDriver} publishedPortCount={PublishedPortCount}",
                 $"{request.ContainerId}{request.Exe}{string.Join(" ", request.ExeArgs)}{request.UseTty}{request.Volumes.Length}{request.LogDriver}{publishedPorts.Count}");
-#if PODISH_ANGLE_STATIC_TRANSPORT
+#if PODISH_BROWSER_SYNC
             if (scheduler.HasConfiguredBrowserRun)
                 await scheduler.RunConfiguredBrowserAsync();
             else

@@ -1,0 +1,13 @@
+<Project>
+  <!-- Only the external experimental app imports this. Stock tool and package
+       metadata otherwise follow the ordinary SDK resolver. -->
+  <Target Name="SelectPrivateSourceBuiltCrossgen2" BeforeTargets="ResolveReadyToRunCompilers"
+          Condition="'$(SharedCrossgen2Pack)' != ''">
+    <ItemGroup>
+      <ResolvedCrossgen2Pack Update="@(ResolvedCrossgen2Pack)">
+        <PackageDirectory>$(SharedCrossgen2Pack)</PackageDirectory>
+      </ResolvedCrossgen2Pack>
+    </ItemGroup>
+    <Message Importance="high" Text="Private shared Crossgen2 pack: @(ResolvedCrossgen2Pack->'%(PackageDirectory)')" />
+  </Target>
+</Project>

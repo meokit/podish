@@ -8,6 +8,22 @@
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <time.h>
+#ifdef PODISH_UPLOAD_CONCURRENT
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+static atomic_int upload_active, upload_done, worker_ready, progress;
+static void* progress_task(void* unused) {
+    (void)unused;
+    atomic_store(&worker_ready, 1);
+    while (!atomic_load(&upload_done)) {
+        if (atomic_load(&upload_active))
+            atomic_fetch_add(&progress, 1);
+        sched_yield();
+    }
+    return NULL;
+}
+#endif
 
 #define CHECK(x)                                                                                                       \
     do {                                                                                                               \
@@ -49,6 +65,8 @@ static int wait_fence(int fence) {
 // and test the exact 64 MiB boundary independently with ES3 unpack state.
 #ifdef PODISH_LARGE_TEXTURE_4K
 enum { width = 4096, height = 4096, es = 3 };
+#elif defined(PODISH_UPLOAD_SIZE)
+enum { width = PODISH_UPLOAD_SIZE, height = PODISH_UPLOAD_SIZE, es = 2 };
 #else
 enum { width = 2160, height = 2400, es = 2 };
 #endif
@@ -157,8 +175,19 @@ int main(void) {
 
     // The generated GL entry point is void; retain the real PG return
     // independently so a dropped command cannot be mistaken for success.
+#ifdef PODISH_UPLOAD_CONCURRENT
+    pthread_t worker;
+    CHECK(pthread_create(&worker, NULL, progress_task, NULL) == 0);
+    while (!atomic_load(&worker_ready))
+        sched_yield();
+    atomic_store(&upload_active, 1);
+#endif
     uint64_t start = monotonic_ms();
     int sub = PG(174, GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, (uintptr_t)pixels);
+#ifdef PODISH_UPLOAD_CONCURRENT
+    atomic_store(&upload_active, 0);
+    printf("UPLOAD_CONCURRENT sub_progress=%d\n", atomic_load(&progress));
+#endif
     printf("LARGE_SUBIMAGE %dx%d bytes=%zu rc=%d elapsed_ms=%llu\n", width, height, length, sub,
            (unsigned long long)(monotonic_ms() - start));
     gl_BindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -179,8 +208,20 @@ int main(void) {
     for (size_t i = 0; i < length / sizeof(*pixels); ++i)
         pixels[i] ^= UINT32_C(0x00ffffff);
     gl_BindFramebuffer(GL_FRAMEBUFFER, 0);
+#ifdef PODISH_UPLOAD_CONCURRENT
+    int before_image = atomic_load(&progress);
+    atomic_store(&upload_active, 1);
+#endif
     start = monotonic_ms();
     int image = PG(169, GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, (uintptr_t)pixels);
+#ifdef PODISH_UPLOAD_CONCURRENT
+    atomic_store(&upload_active, 0);
+    int total_progress = atomic_load(&progress);
+    atomic_store(&upload_done, 1);
+    CHECK(pthread_join(worker, NULL) == 0);
+    printf("UPLOAD_CONCURRENT image_progress=%d total=%d\n", total_progress - before_image, total_progress);
+    CHECK(total_progress > 0);
+#endif
     printf("LARGE_IMAGE %dx%d bytes=%zu rc=%d elapsed_ms=%llu\n", width, height, length, image,
            (unsigned long long)(monotonic_ms() - start));
     gl_BindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -251,6 +292,22 @@ int main(void) {
     CHECK(padded_matched == 4 && padded_error == GL_NO_ERROR);
     puts("PASS: padded ES3 unpack control");
 #endif
+#endif
+#ifdef PODISH_UPLOAD_BENCH
+    gl_BindFramebuffer(GL_FRAMEBUFFER, 0);
+    for (int i = 0; i < 20; ++i) {
+        CHECK(PG(174, GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, (uintptr_t)pixels) == 0);
+        CHECK(gl_GetError() == GL_NO_ERROR);
+    }
+    gl_BindFramebuffer(GL_FRAMEBUFFER, fbo);
+    for (int i = 0; i < 4; ++i) {
+        uint32_t actual = 0;
+        gl_ReadPixels(i % 2 ? width - 1 : 0, i / 2 ? height - 1 : 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &actual);
+        CHECK(actual == (colors[i] ^ UINT32_C(0x00ffffff)));
+    }
+    CHECK(gl_GetError() == GL_NO_ERROR);
+    gl_BindFramebuffer(GL_FRAMEBUFFER, 0);
+    printf("UPLOAD_BENCH %dx%d count=20 verified\n", width, height);
 #endif
     gl_DeleteFramebuffers(1, &fbo);
     gl_DeleteTextures(1, &texture);

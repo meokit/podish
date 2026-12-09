@@ -34,7 +34,7 @@ enum class ValType : uint8_t {
 enum class SectionId : uint8_t { Custom = 0, Type = 1, Import = 2, Function = 3, Export = 7, Code = 10 };
 enum class ExternalKind : uint8_t { Function = 0, Table = 1, Memory = 2 };
 enum class TypeForm : uint8_t { Function = 0x60 };
-enum class LimitsFlags : uint8_t { MinOnly = 0 };
+enum class LimitsFlags : uint8_t { MinOnly = 0, SharedMinMax = 3 };
 enum class NameSubsection : uint8_t { Function = 1 };
 
 inline constexpr uint32_t kHandlerTypeIndex = 0;
@@ -551,8 +551,16 @@ private:
             ByteBuf sec;
             sec.U32(2 + defined_func);
             WriteImport(sec, "memory", ExternalKind::Memory);
+#if defined(__EMSCRIPTEN_PTHREADS__)
+            // Shared wasm32 imports require a matching shared memory type
+            // and a maximum. The owner may have a lower maximum.
+            sec.Byte(static_cast<uint8_t>(LimitsFlags::SharedMinMax));
+            sec.U32(1);
+            sec.U32(65536);
+#else
             sec.Byte(static_cast<uint8_t>(LimitsFlags::MinOnly));
             sec.U32(1);
+#endif
 
             WriteImport(sec, "__indirect_function_table", ExternalKind::Table);
             sec.Byte(static_cast<uint8_t>(ValType::FuncRef));

@@ -18,25 +18,28 @@
 #define GLES_CALLS(X)                                                                                                  \
     X(GetString, GETSTRING)                                                                                            \
     X(GetStringi, GETSTRINGI)                                                                                          \
-    X(GetIntegerv, GETINTEGERV) X(GetFloatv, GETFLOATV) X(GetBooleanv, GETBOOLEANV) X(GetInteger64v, GETINTEGER64V)    \
-        X(GetError, GETERROR) X(CreateShader, CREATESHADER) X(ShaderSource, SHADERSOURCE) X(                           \
-            CompileShader, COMPILESHADER) X(GetShaderiv, GETSHADERIV) X(GetShaderInfoLog, GETSHADERINFOLOG)            \
-            X(CreateProgram, CREATEPROGRAM) X(AttachShader, ATTACHSHADER) X(LinkProgram, LINKPROGRAM) X(               \
-                GetProgramiv, GETPROGRAMIV) X(UseProgram, USEPROGRAM) X(GenTextures, GENTEXTURES)                      \
-                X(BindTexture, BINDTEXTURE) X(TexParameteri, TEXPARAMETERI) X(DeleteTextures, DELETETEXTURES) X(       \
-                    CompressedTexImage2D, COMPRESSEDTEXIMAGE2D) X(CompressedTexSubImage2D, COMPRESSEDTEXSUBIMAGE2D)    \
-                    X(CompressedTexImage3D, COMPRESSEDTEXIMAGE3D) X(CompressedTexSubImage3D, COMPRESSEDTEXSUBIMAGE3D)  \
-                        X(TexStorage2D, TEXSTORAGE2D) X(TexStorage3D, TEXSTORAGE3D) X(TexImage2D, TEXIMAGE2D)          \
-                            X(GenFramebuffers, GENFRAMEBUFFERS) X(DeleteFramebuffers, DELETEFRAMEBUFFERS)              \
-                                X(BindFramebuffer, BINDFRAMEBUFFER) X(FramebufferTexture2D, FRAMEBUFFERTEXTURE2D)      \
-                                    X(CheckFramebufferStatus, CHECKFRAMEBUFFERSTATUS) X(Disable, DISABLE)              \
-                                        X(Viewport, VIEWPORT) X(DrawArrays, DRAWARRAYS) X(ReadPixels, READPIXELS)      \
-                                            X(GetUniformLocation, GETUNIFORMLOCATION) X(Uniform1i, UNIFORM1I)          \
-                                                X(Uniform2f, UNIFORM2F) X(Uniform3f, UNIFORM3F)                        \
-                                                    X(PixelStorei, PIXELSTOREI) X(GenBuffers, GENBUFFERS)              \
-                                                        X(BindBuffer, BINDBUFFER) X(BufferData, BUFFERDATA)            \
-                                                            X(DeleteBuffers, DELETEBUFFERS)                            \
-                                                                X(GenerateMipmap, GENERATEMIPMAP)
+    X(GetIntegerv, GETINTEGERV)                                                                                        \
+    X(GetFloatv, GETFLOATV)                                                                                            \
+    X(GetBooleanv, GETBOOLEANV) X(GetInteger64v, GETINTEGER64V) X(GetError, GETERROR) X(CreateShader, CREATESHADER)    \
+        X(ShaderSource, SHADERSOURCE) X(CompileShader, COMPILESHADER) X(GetShaderiv, GETSHADERIV)                      \
+            X(GetShaderInfoLog, GETSHADERINFOLOG) X(CreateProgram, CREATEPROGRAM) X(AttachShader, ATTACHSHADER) X(     \
+                LinkProgram, LINKPROGRAM) X(GetProgramiv, GETPROGRAMIV) X(UseProgram, USEPROGRAM)                      \
+                X(GenTextures, GENTEXTURES) X(BindTexture, BINDTEXTURE) X(TexParameteri, TEXPARAMETERI) X(             \
+                    DeleteTextures, DELETETEXTURES) X(CompressedTexImage2D, COMPRESSEDTEXIMAGE2D)                      \
+                    X(CompressedTexSubImage2D, COMPRESSEDTEXSUBIMAGE2D) X(CompressedTexImage3D, COMPRESSEDTEXIMAGE3D)  \
+                        X(CompressedTexSubImage3D, COMPRESSEDTEXSUBIMAGE3D) X(TexStorage2D, TEXSTORAGE2D)              \
+                            X(TexStorage3D, TEXSTORAGE3D) X(TexImage2D, TEXIMAGE2D)                                    \
+                                X(GenFramebuffers, GENFRAMEBUFFERS) X(DeleteFramebuffers, DELETEFRAMEBUFFERS)          \
+                                    X(BindFramebuffer, BINDFRAMEBUFFER) X(FramebufferTexture2D, FRAMEBUFFERTEXTURE2D)  \
+                                        X(CheckFramebufferStatus, CHECKFRAMEBUFFERSTATUS) X(Disable, DISABLE)          \
+                                            X(Viewport, VIEWPORT) X(DrawArrays, DRAWARRAYS) X(ReadPixels, READPIXELS)  \
+                                                X(GetUniformLocation, GETUNIFORMLOCATION) X(Uniform1i, UNIFORM1I)      \
+                                                    X(Uniform2f, UNIFORM2F) X(Uniform3f, UNIFORM3F)                    \
+                                                        X(PixelStorei, PIXELSTOREI) X(GenBuffers, GENBUFFERS)          \
+                                                            X(BindBuffer, BINDBUFFER) X(BufferData, BUFFERDATA)        \
+                                                                X(BufferSubData, BUFFERSUBDATA)                        \
+                                                                    X(DeleteBuffers, DELETEBUFFERS)                    \
+                                                                        X(GenerateMipmap, GENERATEMIPMAP)
 #define DECLARE(name, upper) static PFNGL##upper##PROC g##name;
 GLES_CALLS(DECLARE)
 #undef DECLARE
@@ -324,6 +327,43 @@ static void pbo_image_offsets(void) {
             printf("fresh PBO %s offset=%d PASS\n", mode ? "subimage" : "image", off);
         }
 }
+#ifdef ASTC_BROWSER
+// 16 ASTC 4x4 blocks per row means 256-byte WebGPU alignment.
+// Validate the snapshot by changing the same PBO before the texture is read.
+static void aligned_pbo_snapshot(void) {
+    const int w = 64, h = 12, off = 16;
+    int size = 0;
+    unsigned char* p = payload(w, h, 4, 4, 2, &size);
+    unsigned char* data = calloc(1, size + off);
+    CHECK(data);
+    memcpy(data + off, p, size);
+    free(p);
+    GLuint t, b;
+    texture(GL_TEXTURE_2D, &t, 0);
+    gGenBuffers(1, &b);
+    gBindBuffer(GL_PIXEL_UNPACK_BUFFER, b);
+    gBufferData(GL_PIXEL_UNPACK_BUFFER, size + off, data, GL_DYNAMIC_DRAW);
+    gCompressedTexImage2D(GL_TEXTURE_2D, 0, 0x93b0, w, h, 0, size, (void*)(uintptr_t)off);
+    NOERR();
+    p = payload(w, h, 4, 4, 3, &size);
+    gBufferSubData(GL_PIXEL_UNPACK_BUFFER, off, size, p);
+    free(p);
+    gBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    sample2(w, h, 4, 4, 2, 0, 0, 0);
+    gBindBuffer(GL_PIXEL_UNPACK_BUFFER, b);
+    gCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, 0x93b0, size, (void*)(uintptr_t)off);
+    NOERR();
+    p = payload(w, h, 4, 4, 4, &size);
+    gBufferSubData(GL_PIXEL_UNPACK_BUFFER, off, size, p);
+    free(p);
+    gBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    sample2(w, h, 4, 4, 3, 0, 0, 0);
+    gDeleteBuffers(1, &b);
+    gDeleteTextures(1, &t);
+    free(data);
+    puts("aligned ASTC PBO GPU snapshot image/subimage PASS");
+}
+#endif
 static void layered(void) {
     int size;
     unsigned char* p;
@@ -608,6 +648,9 @@ static void run(void) {
         for (int i = 0; i < 14; i++)
             test2(i, srgb);
     pbo_image_offsets();
+#ifdef ASTC_BROWSER
+    aligned_pbo_snapshot();
+#endif
     layered();
     mutable_chain();
     large();
