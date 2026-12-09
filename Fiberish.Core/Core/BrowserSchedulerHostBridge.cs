@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Fiberish.Core.Net;
 
 namespace Fiberish.Core;
 
@@ -18,6 +19,9 @@ public static class BrowserSchedulerHostBridge
     private static int _irqTimer;
     private static int _irqSchedulerWake;
     private static int _irqHttpRpc;
+    private static int _irqTunnel;
+    private static Func<LoopbackNetNamespace, Func<bool>>? _tunnelFactory;
+    private static Func<bool>? _tunnelService;
     private static readonly HashSet<HttpWaitRegistration> HttpWaiters = [];
 
     public static bool IsConfigured
@@ -49,7 +53,9 @@ public static class BrowserSchedulerHostBridge
         Func<int, int, int> waitForInterrupt,
         Func<int, int> pollInterrupt,
         Func<int, int> dispatchInput,
-        Func<int, int> flushOutput)
+        Func<int, int> flushOutput,
+        int irqTunnel = 0,
+        Func<LoopbackNetNamespace, Func<bool>>? tunnelFactory = null)
     {
         lock (Sync)
         {
@@ -58,6 +64,8 @@ public static class BrowserSchedulerHostBridge
             _irqTimer = irqTimer;
             _irqSchedulerWake = irqSchedulerWake;
             _irqHttpRpc = irqHttpRpc;
+            _irqTunnel = irqTunnel;
+            _tunnelFactory = tunnelFactory;
             _armTimer = armTimer;
             _cancelTimer = cancelTimer;
             _signalInterrupt = signalInterrupt;
@@ -66,6 +74,37 @@ public static class BrowserSchedulerHostBridge
             _dispatchInput = dispatchInput;
             _flushOutput = flushOutput;
         }
+    }
+
+    // Exactly one guest owner per Browser worker; the registration is released
+    // before the container namespace is destroyed.
+    public static IDisposable AttachTunnel(LoopbackNetNamespace ns)
+    {
+        lock (Sync)
+        {
+            if (_tunnelService != null || _tunnelFactory == null || _irqTunnel == 0)
+                throw new InvalidOperationException("Browser tunnel owner is unavailable.");
+            var service = _tunnelFactory(ns);
+            _tunnelService = service;
+            return new TunnelRegistration(service);
+        }
+    }
+
+    private sealed class TunnelRegistration(Func<bool> service) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (Sync)
+                if (ReferenceEquals(_tunnelService, service))
+                    _tunnelService = null;
+        }
+    }
+
+    private static bool ServiceTunnel()
+    {
+        Func<bool>? service;
+        lock (Sync) service = _tunnelService;
+        return service?.Invoke() ?? false;
     }
 
     public static void SignalSchedulerWake()
@@ -96,6 +135,7 @@ public static class BrowserSchedulerHostBridge
         int irqTimer;
         int irqSchedulerWake;
         int irqHttpRpc;
+        int irqTunnel;
 
         lock (Sync)
         {
@@ -111,6 +151,7 @@ public static class BrowserSchedulerHostBridge
             irqTimer = _irqTimer;
             irqSchedulerWake = _irqSchedulerWake;
             irqHttpRpc = _irqHttpRpc;
+            irqTunnel = _tunnelService != null ? _irqTunnel : 0;
         }
 
         if (armTimer == null
@@ -122,9 +163,13 @@ public static class BrowserSchedulerHostBridge
             || flushOutput == null)
             throw new InvalidOperationException("Browser scheduler host bridge is not configured.");
 
-        var mask = irqInputReady | irqOutputDrained | irqTimer | irqSchedulerWake | irqHttpRpc;
+        var mask = irqInputReady | irqOutputDrained | irqTimer | irqSchedulerWake | irqHttpRpc | irqTunnel;
 
-        if (ProcessInterrupts(pollInterrupt(mask), irqInputReady, irqOutputDrained, irqHttpRpc, dispatchInput, flushOutput, signalInterrupt))
+        var ready = ProcessInterrupts(pollInterrupt(mask), irqInputReady, irqOutputDrained, irqHttpRpc,
+            dispatchInput, flushOutput, signalInterrupt);
+        // A bounded step before parking observes guest TX even without a host IRQ.
+        // If it published work, return to the scheduler instead of sleeping over it.
+        if (ServiceTunnel() || ready)
             return;
 
         if (timeoutMs >= 0)
@@ -135,7 +180,9 @@ public static class BrowserSchedulerHostBridge
             while (true)
             {
                 var flags = waitForInterrupt(mask, -1);
-                if (ProcessInterrupts(flags, irqInputReady, irqOutputDrained, irqHttpRpc, dispatchInput, flushOutput, signalInterrupt))
+                ready = ProcessInterrupts(flags, irqInputReady, irqOutputDrained, irqHttpRpc,
+                    dispatchInput, flushOutput, signalInterrupt);
+                if (ServiceTunnel() || ready)
                     return;
             }
         }
@@ -156,6 +203,7 @@ public static class BrowserSchedulerHostBridge
         int irqOutputDrained;
         int irqHttpRpc;
         int irqSchedulerWake;
+        int irqTunnel;
         lock (Sync)
         {
             poll = _pollInterrupt;
@@ -168,15 +216,17 @@ public static class BrowserSchedulerHostBridge
             // runnable-path HTTP poll. Timer/wake bits belong to the idle path.
             irqHttpRpc = HttpWaiters.Count != 0 ? _irqHttpRpc : 0;
             irqSchedulerWake = observeSchedulerWake ? _irqSchedulerWake : 0;
+            irqTunnel = _tunnelService != null ? _irqTunnel : 0;
         }
 
         if (poll == null || dispatchInput == null || flushOutput == null || signalInterrupt == null)
             return false;
 
-        var mask = irqInputReady | irqOutputDrained | irqHttpRpc | irqSchedulerWake;
+        var mask = irqInputReady | irqOutputDrained | irqHttpRpc | irqSchedulerWake | irqTunnel;
         var flags = poll(mask);
         ProcessInterrupts(flags, irqInputReady, irqOutputDrained, irqHttpRpc,
             dispatchInput, flushOutput, signalInterrupt);
+        ServiceTunnel();
         return (flags & irqSchedulerWake) != 0;
     }
 

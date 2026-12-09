@@ -344,7 +344,9 @@ public partial class SyscallManager
     public LoopbackNetNamespace GetOrCreatePrivateNetNamespace()
     {
         if (OperatingSystem.IsBrowser())
-            throw new PlatformNotSupportedException("Private netstack is not supported on browser-wasm.");
+            return _privateNetNamespace?.Namespace is { Transport: NetworkNamespaceTransport.Tunnel } tunnel
+                ? tunnel
+                : throw new InvalidOperationException("Browser private networking requires an owner-installed tunnel.");
 
         return (_privateNetNamespace ??= new SharedLoopbackNetNamespace(LoopbackNetNamespace.Create(0x0A590002u, 24)))
             .Namespace;

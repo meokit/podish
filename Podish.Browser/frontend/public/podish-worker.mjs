@@ -153,6 +153,8 @@ function drawDesktop(address, width, height, stride) {
 export function waitForInterruptSync(mask = 0xFFFFFFFF, timeoutMs = -1) {
     if (!interruptController)
         return 0;
+    if ((mask & IRQ_TUNNEL) && tunnel)
+        return waitWithTunnelTelemetry(mask >>> 0, timeoutMs);
     return interruptController.waitSync(mask >>> 0, timeoutMs);
 }
 
@@ -175,12 +177,16 @@ function tunnelTxWritable() { return tunnel?.egress.writable() ?? 0; }
 function tunnelStopRequested() { return !tunnel || tunnel.control.stopped(); }
 function waitForTunnelInterruptSync() {
     if (!tunnel || !interruptController) return 0;
+    return waitWithTunnelTelemetry(IRQ_TUNNEL, -1);
+}
+
+function waitWithTunnelTelemetry(mask, timeoutMs) {
     let notified = false;
     const start = performance.now();
     tunnel.control.beginWait();
     try {
-        return interruptController.waitSync(IRQ_TUNNEL, -1, (outcome, matched) => {
-            if (matched && outcome === 'ok') notified = true;
+        return interruptController.waitSync(mask, timeoutMs, (outcome, matched) => {
+            if ((matched & IRQ_TUNNEL) && outcome === 'ok') notified = true;
         });
     } finally {
         tunnel.control.endWait(notified, performance.now() - start);

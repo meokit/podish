@@ -41,7 +41,7 @@ public static partial class BrowserExports
             BrowserSabInterop.WaitForInterrupt,
             BrowserSabInterop.PollInterrupt,
             DispatchPendingInputEvents,
-            DispatchPendingOutputEvents);
+            DispatchPendingOutputEvents, BrowserSabInterop.IrqTunnel, CreateGuestTunnelService);
     }
 
     [JSImport("signalInterrupt", "podish-worker.mjs")]
@@ -106,7 +106,7 @@ public static partial class BrowserExports
                 TerminalRows = (ushort)rows,
                 TerminalCols = (ushort)cols,
                 Strace = false,
-                NetworkMode = NetworkMode.Host
+                NetworkMode = NetworkMode.Private
             }, "uploaded-rootfs.tar", "browserwasm");
 
             var state = new BrowserSessionState(context, session);
@@ -337,7 +337,7 @@ public static partial class BrowserExports
                     Tty = true,
                     TerminalRows = (ushort)rows,
                     TerminalCols = (ushort)cols,
-                    NetworkMode = NetworkMode.Host,
+                    NetworkMode = NetworkMode.Private,
                     TmpfsMounts = volumeToken == 0 ? [] : ["/tmp", "/run"],
                     FileSystemMounts = dataMount == null ? [] : [dataMount]
                 };

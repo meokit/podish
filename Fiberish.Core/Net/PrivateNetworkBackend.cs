@@ -5,10 +5,12 @@ public sealed class PrivateNetworkBackend : INetworkBackend
     private readonly bool[] _allocatedIps = new bool[256];
     private readonly Lock _ipLock = new();
     private readonly INetworkSwitch _switch;
+    private readonly NetworkNamespaceTransport _transport;
 
-    public PrivateNetworkBackend(INetworkSwitch @switch)
+    public PrivateNetworkBackend(INetworkSwitch @switch, NetworkNamespaceTransport transport = NetworkNamespaceTransport.Nat)
     {
         _switch = @switch;
+        _transport = transport;
     }
 
     public NetworkMode Mode => NetworkMode.Private;
@@ -30,7 +32,9 @@ public sealed class PrivateNetworkBackend : INetworkBackend
         if (octet == -1) throw new InvalidOperationException("Private network IP pool exhausted");
 
         var ipBe = (uint)(0x0A580000 | octet);
-        var ns = LoopbackNetNamespace.Create(ipBe, 24);
+        var ns = _transport == NetworkNamespaceTransport.Tunnel
+            ? LoopbackNetNamespace.CreateTunnel(ipBe, 24, 1280)
+            : LoopbackNetNamespace.Create(ipBe, 24);
         var ctx = new ContainerNetworkContext(spec.ContainerId, NetworkMode.Private, ns.PrivateIpv4Address, ns,
             _switch);
         _switch.Attach(ctx);

@@ -157,7 +157,7 @@ public sealed class AndroidDeviceConfig
             Tty = true,
             TerminalRows = rows,
             TerminalCols = cols,
-            NetworkMode = NetworkMode.Host
+            NetworkMode = NetworkMode.Private
         };
     }
 

@@ -144,7 +144,9 @@ public sealed class PrivateEgressPolicy
     {
         hostEndpoint = new IPEndPoint(IPAddress.Any, 0);
 
-        // Browsers never expose host sockets; keep private mode fully isolated there.
+        // This policy is only for host-socket NAT. Browser Tunnel traffic is
+        // admitted by GuestNetworkState routes and never calls this policy;
+        // keep the NAT fallback fail-closed on Browser.
         if (OperatingSystem.IsBrowser()) return -(int)Errno.ENETUNREACH;
         if (!Enabled) return -(int)Errno.ENETUNREACH;
         if (destination.AddressFamily != AddressFamily.InterNetwork) return -(int)Errno.EAFNOSUPPORT;

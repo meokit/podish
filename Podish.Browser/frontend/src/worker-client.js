@@ -43,6 +43,7 @@ const INPUT_QUEUE_CAPACITY = 64 * 1024
 const OUTPUT_QUEUE_CAPACITY = 1024 * 1024
 const LOG_QUEUE_CAPACITY = 512 * 1024
 const CONTROL_STOP_SESSION = 1
+const CONTROL_SESSION_EXITED = 2
 const EVENT_LOG_MESSAGE = 5
 const LOG_FLAG_BEGIN = 1 << 0
 const LOG_FLAG_END = 1 << 1
@@ -113,6 +114,7 @@ export function createPodishWorkerClient() {
     let desktopHasFrame = false
     let terminated = false
     let tunnelPump = null
+    let guestTunnelActive = false
     let onFrameCallback = null
     let onErrorCallback = null
     let onLogCallback = null
@@ -454,8 +456,10 @@ export function createPodishWorkerClient() {
             // Control packets free ring capacity just like output bytes.
             drainedAny = true
             if (packet.eventType !== EVENT_OUTPUT_BYTES) {
-                if (packet.eventType === EVENT_CONTROL)
+                if (packet.eventType === EVENT_CONTROL) {
+                    if (packet.payload[0] === CONTROL_SESSION_EXITED) guestTunnelActive = false
                     onControlCallback?.(packet.payload)
+                }
                 continue
             }
             onOutputCallback?.(0, packet.payload)
@@ -567,6 +571,9 @@ export function createPodishWorkerClient() {
     }
 
     function startRunLoop() {
+        if (tunnelPump || guestTunnelActive) throw new Error('Worker already has an active run loop.')
+        resetTunnel()
+        guestTunnelActive = true
         worker.postMessage({type: 'run-session'})
     }
 
@@ -649,12 +656,15 @@ export function createPodishWorkerClient() {
     }
 
     // Standalone tunnel pump, not concurrent with a running guest session.
-    function startTunnelPump(seedEcho = false) {
-        if (terminated || tunnelPump) throw new Error('Tunnel pump is already running or session stopped.')
+    function resetTunnel() {
         sabState.tunnelIngress.reset()
         sabState.tunnelEgress.reset()
         sabState.tunnelControl.reset()
         sabState.irq.take(IRQ_TUNNEL | IRQ_TUNNEL_OUTPUT)
+    }
+    function startTunnelPump(seedEcho = false) {
+        if (terminated || tunnelPump || guestTunnelActive) throw new Error('Tunnel pump is already running or session stopped.')
+        resetTunnel()
         tunnelPump = invoke('RunTunnelPump', [seedEcho]).finally(() => { tunnelPump = null })
         return tunnelPump
     }
@@ -666,7 +676,7 @@ export function createPodishWorkerClient() {
     }
 
     function writeTunnelPacket(packet) {
-        if (!tunnelPump || sabState.tunnelControl.stopped()) return -3
+        if ((!tunnelPump && !guestTunnelActive) || sabState.tunnelControl.stopped()) return -3
         const written = sabState.tunnelIngress.tryWrite(packet)
         if (written > 0) sabState.irq.signal(IRQ_TUNNEL)
         return written

@@ -241,9 +241,8 @@ public sealed class ContainerRuntimeService
 
         INetworkBackend? networkBackend = null;
         ContainerNetworkContext? networkContext = null;
-        var effectiveNetworkMode = OperatingSystem.IsBrowser() && request.NetworkMode == NetworkMode.Private
-            ? NetworkMode.Host
-            : request.NetworkMode;
+        IDisposable? browserTunnel = null;
+        var effectiveNetworkMode = request.NetworkMode;
         var actualExe = string.IsNullOrEmpty(request.Exe)
             ? ContainerLaunchSpecResolver.DefaultShellPath
             : request.Exe;
@@ -296,7 +295,8 @@ public sealed class ContainerRuntimeService
             runtime.EnableGuestStatsCollection = !string.IsNullOrWhiteSpace(request.GuestStatsExportDir);
 
             if (effectiveNetworkMode == NetworkMode.Private)
-                networkBackend = new PrivateNetworkBackend(new DummySwitch());
+                networkBackend = new PrivateNetworkBackend(new DummySwitch(), OperatingSystem.IsBrowser()
+                    ? NetworkNamespaceTransport.Tunnel : NetworkNamespaceTransport.Nat);
             else
                 networkBackend = new HostNetworkBackend();
 
@@ -304,20 +304,46 @@ public sealed class ContainerRuntimeService
             {
                 networkContext = networkBackend.CreateContainerNetwork(new ContainerNetworkSpec
                     { ContainerId = request.ContainerId });
-                var upstreamDns = GetResolvedUpstreamDnsServers(request.DnsServers, effectiveNetworkMode,
-                    ReadHostResolvConfLines(), GetHostDnsServersFromNetworkInterfaces());
-                ConfigurePrivateGatewayDns(networkContext.Namespace.EgressPolicy, networkContext.PrivateIpv4,
-                    networkContext.Namespace.PrefixLength, upstreamDns);
-                if (publishedPorts.Count > 0)
+                if (networkContext.Namespace.Transport == NetworkNamespaceTransport.Nat)
                 {
-                    _portForwardManager ??= _portForwardManagerFactory();
-                    _portForwardManager.Start(networkContext, publishedPorts);
+                    var upstreamDns = GetResolvedUpstreamDnsServers(request.DnsServers, effectiveNetworkMode,
+                        ReadHostResolvConfLines(), GetHostDnsServersFromNetworkInterfaces());
+                    ConfigurePrivateGatewayDns(networkContext.Namespace.EgressPolicy, networkContext.PrivateIpv4,
+                        networkContext.Namespace.PrefixLength, upstreamDns);
+                    if (publishedPorts.Count > 0)
+                    {
+                        _portForwardManager ??= _portForwardManagerFactory();
+                        _portForwardManager.Start(networkContext, publishedPorts);
+                    }
                 }
+                else if (publishedPorts.Count > 0)
+                    throw new ContainerConfigurationException("Browser tunnel does not support host port publishing.");
 
                 runtime.Syscalls.SetPrivateNetNamespace(networkContext.SharedNamespace);
             }
 
             runtime.Syscalls.NetworkMode = effectiveNetworkMode;
+            if (networkContext?.Namespace.Transport == NetworkNamespaceTransport.Tunnel)
+            {
+                // The container owner installs the default in GuestNetworkState;
+                // its mutation projects the selected default to smoltcp. No
+                // host DNS/NAT or implicit fallback is involved.
+                var ns = networkContext.Namespace;
+                var gateway = GuestNetworkState.DeriveGateway(networkContext.PrivateIpv4, ns.PrefixLength)
+                              ?? throw new InvalidOperationException("No tunnel gateway address.");
+                var rc = runtime.Syscalls.GuestNetworkState.AddRoute(new NetworkRouteEntry
+                {
+                    Table = LinuxConstants.RT_TABLE_MAIN,
+                    DestinationPrefixLength = 0,
+                    Gateway = gateway,
+                    OutputInterfaceIndex = 2,
+                    Scope = LinuxConstants.RT_SCOPE_UNIVERSE,
+                    Protocol = LinuxConstants.RTPROT_BOOT,
+                    Flags = LinuxConstants.RTF_GATEWAY
+                }, exclusive: true);
+                if (rc != 0) throw new InvalidOperationException($"Tunnel default route failed: {rc}");
+                browserTunnel = BrowserSchedulerHostBridge.AttachTunnel(ns);
+            }
             var fsBackend = hasRootFileSystemFactory
                 ? ContainerFileSystemBackend.Hostfs
                 : request.FileSystemBackend == ContainerFileSystemBackend.Hostfs && request.UseOverlay
@@ -890,6 +916,7 @@ public sealed class ContainerRuntimeService
             _logger.LogTraceDeferred("Container teardown unbinding controller containerId={ContainerId}", $"{request.ContainerId}");
             request.ProcessController?.Unbind();
 
+            browserTunnel?.Dispose();
             if (networkContext != null)
             {
                 var portForwardStopped = _portForwardManager?.Stop(networkContext) ?? true;

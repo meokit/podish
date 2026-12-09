@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
-using System.Diagnostics;
 using System.Runtime.InteropServices.JavaScript;
 using Fiberish.Core.Native;
+using Fiberish.Core.Net;
 
 namespace Podish.Browser;
 
@@ -47,101 +47,110 @@ public static partial class BrowserExports
 
         string Pump()
         {
-            var clock = Stopwatch.StartNew();
-            var rx = new byte[BrowserSabInterop.TunnelPacketCapacity];
-            var tx = new byte[BrowserSabInterop.TunnelPacketCapacity];
-            var pendingLength = 0;
-            var rxCount = 0;
-            var txCount = 0;
-            var rxBackpressure = 0;
-            var txBackpressure = 0;
-            var seedVerified = false;
-            fixed (byte* rxPtr = rx)
-            fixed (byte* txPtr = tx)
+            var service = new BrowserTunnelService(handle, seedEcho);
+            service.EmitSeed();
+            while (!BrowserSabInterop.TunnelStopRequested())
             {
-                if (seedEcho)
-                {
-                    // The frozen ABI has no raw outbound IP injection. Emit
-                    // a diagnostic request to the sidecar; the JS reflector
-                    // turns it into ingress, then smoltcp creates the reply.
-                    var seed = CreateTunnelSeedEcho();
-                    fixed (byte* seedPtr = seed)
-                    {
-                        var rc = BrowserSabInterop.TunnelTxFromMemory((nint)seedPtr, seed.Length);
-                        if (rc != seed.Length) return $"FAIL tunnel seed write rc={rc}";
-                    }
-                }
+                if (!service.Step() && !BrowserSabInterop.TunnelStopRequested())
+                    BrowserSabInterop.WaitForTunnelInterrupt();
+            }
+            return service.Summary();
+        }
+    }
 
-                while (!BrowserSabInterop.TunnelStopRequested())
+    private static Func<bool> CreateGuestTunnelService(LoopbackNetNamespace ns)
+    {
+        var service = new BrowserTunnelService(ns.Handle, false);
+        return () =>
+        {
+            var progressed = service.Step();
+            if (progressed) ns.NudgeWaitPumps();
+            return progressed;
+        };
+    }
+
+    // One bounded nonblocking step, shared by the real guest scheduler and
+    // the isolated diagnostic. Only the scheduler owns park/wake in a guest.
+    private sealed class BrowserTunnelService(ulong handle, bool seedEcho)
+    {
+        private readonly byte[] rx = new byte[BrowserSabInterop.TunnelPacketCapacity];
+        private readonly byte[] tx = new byte[BrowserSabInterop.TunnelPacketCapacity];
+        private int pendingLength, rxCount, txCount, rxBackpressure, txBackpressure;
+        private bool seedVerified;
+
+        internal unsafe void EmitSeed()
+        {
+            if (!seedEcho) return;
+            var seed = CreateTunnelSeedEcho();
+            fixed (byte* ptr = seed)
+                if (BrowserSabInterop.TunnelTxFromMemory((nint)ptr, seed.Length) != seed.Length)
+                    throw new InvalidOperationException("tunnel seed write failed");
+        }
+
+        internal unsafe bool Step()
+        {
+            var progressed = false;
+            if (BrowserSabInterop.TunnelTxWritable() > 0)
+            {
+                fixed (byte* rxPtr = rx)
+                fixed (byte* txPtr = tx)
                 {
-                    var progressed = false;
-                    // Do not take new packets from the host when egress has
-                    // nowhere to go. Rust's queues are bounded as well.
-                    if (BrowserSabInterop.TunnelTxWritable() > 0)
+                    for (var i = 0; i < BrowserSabInterop.TunnelSlotCount; i++)
                     {
-                        for (var i = 0; i < BrowserSabInterop.TunnelSlotCount; i++)
+                        if (pendingLength == 0)
                         {
-                            if (pendingLength == 0)
-                            {
-                                pendingLength = BrowserSabInterop.TunnelRxIntoMemory((nint)rxPtr, rx.Length);
-                                if (pendingLength < 0) return $"FAIL SAB ingress rc={pendingLength}";
-                                if (pendingLength == 0) break;
-                                progressed = true;
-                            }
-
-                            var rc = NetstackNative.TunnelRx(handle, rxPtr, (nuint)pendingLength);
-                            if (rc == -4)
-                            {
-                                // Retain the one unaccepted packet, poll and
-                                // retry only after progress or a host IRQ.
-                                rxBackpressure++;
-                                break;
-                            }
-                            if (rc != 0) return $"FAIL tunnel_rx rc={rc}";
-                            pendingLength = 0;
-                            rxCount++;
+                            pendingLength = BrowserSabInterop.TunnelRxIntoMemory((nint)rxPtr, rx.Length);
+                            if (pendingLength < 0) throw new InvalidOperationException($"SAB ingress rc={pendingLength}");
+                            if (pendingLength == 0) break;
                             progressed = true;
                         }
-
-                        var poll = NetstackNative.Poll(handle, clock.ElapsedMilliseconds, out _);
-                        if (poll != 0) return $"FAIL poll rc={poll}";
-                        // Only dequeue from Rust when a SAB slot is free.
-                        // As sole producer, space cannot disappear on us.
-                        while (BrowserSabInterop.TunnelTxWritable() > 0)
-                        {
-                            var rc = NetstackNative.TunnelTx(handle, txPtr, (nuint)tx.Length, out var length);
-                            if (rc == 0) break;
-                            if (rc != 1 || length == 0 || length > (nuint)tx.Length)
-                                return $"FAIL tunnel_tx rc={rc} bytes={length}";
-                            var packet = tx.AsSpan(0, (int)length);
-                            if (seedEcho && packet.Length >= 28 && packet[9] == 1 &&
-                                BinaryPrimitives.ReadUInt16BigEndian(packet[24..]) == SeedIdentifier)
-                            {
-                                if (!IsTunnelSeedReply(packet)) return "FAIL invalid reflected seed reply";
-                                seedVerified = true;
-                            }
-                            var written = BrowserSabInterop.TunnelTxFromMemory((nint)txPtr, (int)length);
-                            if (written != (int)length) return $"FAIL SAB egress rc={written}";
-                            txCount++;
-                            progressed = true;
-                        }
+                        var rc = NetstackNative.TunnelRx(handle, rxPtr, (nuint)pendingLength);
+                        if (rc == -4) { rxBackpressure++; break; }
+                        if (rc != 0) throw new InvalidOperationException($"tunnel_rx rc={rc}");
+                        pendingLength = 0;
+                        rxCount++;
+                        progressed = true;
                     }
 
-                    if (!progressed)
+                    var poll = NetstackNative.Poll(handle, Environment.TickCount64, out _);
+                    if (poll != 0) throw new InvalidOperationException($"poll rc={poll}");
+                    while (BrowserSabInterop.TunnelTxWritable() > 0)
                     {
-                        if (BrowserSabInterop.TunnelTxWritable() == 0) txBackpressure++;
-                        // No sockets/timers in this isolated ICMP pump. A
-                        // host ingress, drain or stop IRQ is the only wakeup.
-                        if (!BrowserSabInterop.TunnelStopRequested())
-                            BrowserSabInterop.WaitForTunnelInterrupt();
+                        var rc = NetstackNative.TunnelTx(handle, txPtr, (nuint)tx.Length, out var length);
+                        if (rc == 0) break;
+                        if (rc != 1 || length == 0 || length > (nuint)tx.Length)
+                            throw new InvalidOperationException($"tunnel_tx rc={rc} bytes={length}");
+                        var packet = tx.AsSpan(0, (int)length);
+                        if (seedEcho && packet.Length >= 28 && packet[9] == 1 &&
+                            BinaryPrimitives.ReadUInt16BigEndian(packet[24..]) == SeedIdentifier)
+                        {
+                            if (!IsTunnelSeedReply(packet))
+                                throw new InvalidOperationException("invalid reflected seed reply");
+                            seedVerified = true;
+                        }
+                        var written = BrowserSabInterop.TunnelTxFromMemory((nint)txPtr, (int)length);
+                        if (written != (int)length) throw new InvalidOperationException($"SAB egress rc={written}");
+                        txCount++;
+                        progressed = true;
+                    }
+                    // Poll may have consumed RX without creating TX. Retry a
+                    // retained packet once before declaring no progress.
+                    if (pendingLength > 0 && !progressed && BrowserSabInterop.TunnelTxWritable() > 0)
+                    {
+                        var rc = NetstackNative.TunnelRx(handle, rxPtr, (nuint)pendingLength);
+                        if (rc == 0) { pendingLength = 0; rxCount++; progressed = true; }
+                        else if (rc != -4) throw new InvalidOperationException($"tunnel_rx retry rc={rc}");
                     }
                 }
             }
-
-            if (seedEcho && !seedVerified) return "FAIL seed echo reply not observed by managed pump";
-            return $"PASS tunnel-pump rx={rxCount} tx={txCount} seedReply={(seedVerified ? 1 : 0)} " +
-                   $"rxBackpressure={rxBackpressure} txBackpressure={txBackpressure} pending={pendingLength}";
+            if (!progressed && BrowserSabInterop.TunnelTxWritable() == 0) txBackpressure++;
+            return progressed;
         }
+
+        internal string Summary() => seedEcho && !seedVerified
+            ? "FAIL seed echo reply not observed by managed pump"
+            : $"PASS tunnel-pump rx={rxCount} tx={txCount} seedReply={(seedVerified ? 1 : 0)} " +
+              $"rxBackpressure={rxBackpressure} txBackpressure={txBackpressure} pending={pendingLength}";
     }
 
     private static byte[] CreateTunnelSeedEcho()

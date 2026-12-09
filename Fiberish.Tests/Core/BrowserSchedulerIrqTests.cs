@@ -1,4 +1,5 @@
 using Fiberish.Core;
+using Fiberish.Core.Net;
 using Fiberish.Memory;
 using Fiberish.Native;
 using Xunit;
@@ -43,6 +44,35 @@ public sealed class BrowserSchedulerIrqTests
         Assert.False(BrowserSchedulerHostBridge.PollPendingInterrupts(observeSchedulerWake: true));
         flags |= SchedulerWake;
         Assert.True(BrowserSchedulerHostBridge.PollPendingInterrupts(observeSchedulerWake: true));
+    }
+
+    [Fact]
+    public void TunnelServiceSharesSchedulerParkAndRunnableTurns()
+    {
+        const int tunnel = 1 << 8;
+        var calls = 0;
+        var parks = 0;
+        BrowserSchedulerHostBridge.Configure(InputReady, OutputDrained, Timer, SchedulerWake, HttpRpc,
+            _ => { }, () => { }, _ => { },
+            (mask, _) =>
+            {
+                Assert.NotEqual(0, mask & tunnel);
+                Assert.Equal(1, calls); // pre-park service
+                parks++;
+                return tunnel;
+            },
+            _ => 0, _ => 0, _ => 0, tunnel, _ => () => { calls++; return false; });
+        using var ns = LoopbackNetNamespace.CreateTunnel(0x0a580002, 24, 1280);
+        using (BrowserSchedulerHostBridge.AttachTunnel(ns))
+        {
+            BrowserSchedulerHostBridge.WaitForEvent(-1);
+            Assert.Equal(1, parks);
+            Assert.Equal(2, calls); // service on actual IRQ wake
+            BrowserSchedulerHostBridge.PollPendingInterrupts();
+            Assert.Equal(3, calls); // runnable turn also drains egress
+        }
+        BrowserSchedulerHostBridge.PollPendingInterrupts();
+        Assert.Equal(3, calls);
     }
 
     [Theory]
