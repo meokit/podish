@@ -1184,3 +1184,160 @@ python3 "$D/wait-probe/run.py" --src "$SRC" --revision 7df5ccf0 \
 ```
 
 复现时需新 out 路径、已存在的 fixture 无需重复 prepare。全部 log、JSON、截图、转储（已验证的 pre 与明确标记 partial 的 full）、probe 源及逐行时间域清单在 `/tmp/podish-clock-fix/`。正式 Browser publish 与 Native CLI 均使用最终时间域代码 `7df5ccf0`。四关状态：单测 PASS、Native 最终实机 PASS、Browser 11 s probe PASS、200 s framework **部分通过但整体 FAIL（新 watchdog）**。不得标记完整 A 已验收。后续应单独定位 netd global alert 长等待及之后 RoleService 默认角色 Future 的完成/超时，不在本次时钟修复中改其它子系统。
+
+### 7.11 超时乘数实验：慢与卡死的区分（2026-12-10）
+
+**结论：§7.10 所见的 NetworkStats/RoleService 初始化等待是慢速执行下的超时级联，不是永久死锁。** 同一个时钟修复后的 Browser publish，仅在诊断镜像层加入 `ro.hw_timeout_multiplier=5`，在 400 s 窗口内观测到 system_server 越过上述初始化、Ethernet CONNECTED、Wayland 首帧 marker、`sys.boot_completed=1`；没有新 pre/full watchdog。该结论针对本次已越过的启动等待，不代表所有 Binder/网络实现均无问题。
+
+#### 属性注入与直接生效证据
+
+复用 `7df5ccf0` 的 `/tmp/podish-clock-fix/publish/wwwroot`、§7.10 同一原始两层镜像、Chrome 158.0.8127.108、`StartAndroidDesktop(image,24,80)`、`imageCache=off&fuseProfile=1`、COOP/COEP 本地服务、1200×900 viewport/960×540 canvas。原 `/system/build.prop` 从 rootfs index 的 DataOffset/Size 读取（4648 B，mode 0600，无该属性）；乘数侧在独立第三层覆盖同一文件内容，仅追加一行 `ro.hw_timeout_multiplier=5`，保留 mode/uid/gid，无原 blob 修改。没有改 init/framework、Rust、时钟域或 Browser 构建。
+
+复用 §7.10 framework-probe，追加相同的独立 `dumpsys connectivity`、role/launcherapps service check、Java property probe、稍后两次 debuggerd -j 诊断。Java probe 是通过 javac/d8 编译的独立 guest 程序，通过 app_process64 反射读真实 `android.os.Build.HW_TIMEOUT_MULTIPLIER`，同时读 `SystemProperties.getInt(...,1)`（不是在 JS 模拟 Build 值）。控制 200 s，乘数正式侧 400 s，串行运行。
+
+```text
+# control（未设置，Java 默认 1）
+T+11.748 WD GETPROP_MULTIPLIER=
+T+41.687 WD JAVA BUILD_HW_TIMEOUT_MULTIPLIER=1
+T+41.802 WD JAVA SYSTEM_PROPERTIES_MULTIPLIER=1
+# mult5-fixed
+T+11.887 WD GETPROP_MULTIPLIER=5
+T+42.330 WD JAVA BUILD_HW_TIMEOUT_MULTIPLIER=5
+T+42.509 WD JAVA SYSTEM_PROPERTIES_MULTIPLIER=5
+```
+
+另从实际镜像提取 `/system/framework/services.jar`，dexdump `Lcom/android/server/Watchdog;`。构造函数原值 `const-wide/32 ... #0000ea60`（60000 ms），写入 `mWatchdogTimeoutMillis`；`run()` 确实有：
+
+```text
+247f3a ... iget-wide v2, v13, Lcom/android/server/Watchdog;.mWatchdogTimeoutMillis:J
+247f7e ... sget v10, Landroid/os/Build;.HW_TIMEOUT_MULTIPLIER:I
+247f82 ... int-to-long v10, v10
+247f84 ... mul-long/2addr v10, v2
+...
+247fa2 ... invoke-virtual {v9, v10, v11}, Lcom/android/server/Watchdog$HandlerChecker;.scheduleCheckLocked:(J)V
+```
+
+因此默认 checker 的 timeout 从 60 s 放大至 300 s（custom timeout 走 Optional.orElse 的例外分支；实际检查时长、dump 开销与启动前段不同）。**不是**把从页面启动到首次 watchdog 的全部 T+190 s 直接乘 5 得到必然 T+950 s。正式乘数运行完成启动且到 400 s 没有 watchdog，实际 watchdog 触发时间未测到，不能声称实测 950 s。生效依据为直接 guest getprop、Java Build field 和实际 Watchdog DEX，而不是只凭「未触发」。
+
+首次乘数尝试 T+42.486 已读到 Build=5，在 T+69 s 中止，仅因控制侧稍后取栈中 `pidof system_server` 为空：本模拟器的 `/proc/cmdline` 仍显示 zygote 启动的 app_process64（§7.10 dump 可核对），无法按系统服务改名后的 comm 可靠取 PID。正式 `mult5-fixed` 只修改外部 probe 在晚期取栈点使用 `SystemServerTiming` 日志 PID 的 fallback，早期启动/查询其余流程未改。保留原 control 与短尝试日志；正式窗口从新 guest 开始计 400 s，不混算前次时间。
+
+#### 对照时间线
+
+| 事件（页面启动后秒） | 本次 control（Build=1） | mult5-fixed（Build=5） |
+|---|---:|---:|
+| 观测截止 | 200.001 | 400.002 |
+| netd running | 11.178 | 11.293 |
+| audio_flinger found | 31.077 | 31.417 |
+| audio_policy found | 100.115 | 111.876 |
+| activity found | 100.894 | 113.326 |
+| window found | 115.218 | 114.271 |
+| connectivity found | 129.602 | 128.752 |
+| role found | 102.115 | 115.401 |
+| launcherapps found | 130.920 | 144.859 |
+| pre-watchdog rename | **181.021** | 无 |
+| full watchdog 文件 | 截止未出现（§7.10 原 190.112） | **无** |
+| Active default network | none | **100，199.049** |
+| Ethernet CONNECTED marker | 无 | **201.704** |
+| Wayland first shm frame marker | 无 | **217.639，960×540** |
+| sys.boot_completed=1（首次采样） | 无 | **258.054** |
+| 末次 watchdog count | 1（198.494） | **0（397.014）** |
+| console error/pageerror | 0 | 0 |
+
+增加诊断后 control 的首次 pre-watchdog 在 181.021 s（§7.10 旧探针为 137.824 s）；没有把两种探针的时间差解释成乘数效果。控制侧 T+182.207 s 找到 `system_server_pre_watchdog@1796852065142.txt.gz`，18,063 B、24 chunks、SHA-256 `5b032afd38217ff304af73aac93a8c9f37fc339c8bfd293817ae99b1de111c85` 校验成功，T+196.044 完整取回。其主线程为 `TimedWaiting`，实际栈：
+
+```text
+Subject: Blocked in handler on main thread (main)
+  at java.util.concurrent.CompletableFuture.timedGet(CompletableFuture.java:1844)
+  at java.util.concurrent.CompletableFuture.get(CompletableFuture.java:1997)
+  at com.android.role.RoleService.maybeGrantDefaultRolesSync(RoleService.java:211)
+  at com.android.role.RoleService.onUserStarting(RoleService.java:204)
+  at com.android.server.am.ActivityManagerService.systemReady(ActivityManagerService.java:8207)
+```
+
+乘数侧 T+199.704 s 真实 ConnectivityService dump（重点原文）：
+
+```text
+NetworkAgentInfo{network{100} ... ni{Ethernet CONNECTED extra: 02:42:0a:58:00:02} ...
+InterfaceName: eth0 LinkAddresses: [ 10.88.0.2/24 ] DnsAddresses: [ /8.8.8.8 ] ...
+Routes: [ 10.88.0.0/24 -> 0.0.0.0 eth0 mtu 0,0.0.0.0/0 -> 10.88.0.1 eth0 mtu 0 ] ...
+Transports: ETHERNET Capabilities: NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&NOT_ROAMING&FOREGROUND&NOT_CONGESTED&NOT_SUSPENDED&NOT_VCN_MANAGED ...
+```
+
+T+201.704 `WD ETHERNET_CONNECTED`，后续累计 11 次、末次 392.024 s。这里是 CONNECTED，未声称 VALIDATED（Capabilities 无该字段）。T+217.639 首帧日志 `[podish/android] first Wayland shm frame 960x540`，原截图仍为纯黑；T+360 s canvas 已非黑（均匀 RGB 218,217,228），最终 T+400 s canvas 实际可见 Android 时间/状态栏，主体黑色，无 Launcher 内容证明。与单纯首帧 marker 区分，不宣称完整 Launcher/UI 正常。
+
+启动完成采样：
+
+```text
+T+245.225 WD FRAMEWORK_STATE boot= netd=running audio=running zygote=running
+T+258.054 WD FRAMEWORK_STATE boot=1 netd=running audio=running zygote=running
+...
+T+396.595 WD FRAMEWORK_STATE boot=1 netd=running audio=running zygote=running
+T+397.014 WD WATCHDOG_COUNT 0
+```
+
+`sys.boot_completed=1` 在 (245.225,258.054] s 内首次观测到，之后一直为 1。32 次 watchdog 文件采样全部 0；console 中 `system_server_*watchdog` rename / FILE_FOUND 也为 0，audioserver SIGABRT=0。故实际证明本 fixture 在该参数下约 4 分钟半能够完成 framework boot，无需再等到 950 s 才判断。
+
+#### Independent debuggerd 栈：证明确实推进而非仅延迟 watchdog
+
+正式侧两次 `debuggerd -j` 均 rc=0，PID=462 不变。gzip 通过 guest SHA-256/字节数/分片校验，因 1024 字符写入会被 kmsg 分成连续两条，host extractor 拼接相邻纯 base64 continuation 后验证，不把不完整输出称为通过。
+
+| 栈 | 采样开始/返回（s） | 文件 | gzip / 解压 B | 导出完成 |
+|---|---|---|---|---|
+| a | 186.488 / 190.894 | wd-stack-a.txt.gz | 13,372 / 117,017 | 206.258 |
+| b | 317.347 / 325.009 | wd-stack-b.txt.gz | 14,173 / 133,477 | 347.320 |
+
+第一次 main stack 原文（此时正在正常 Looper 中处理广播，而非等待 RoleService）：
+
+```text
+"main" prio=5 tid=1 Native
+  | sysTid=462 ...
+  | state=S ... utm=3326 ...
+  at android.media.AudioSystem.setVolumeIndexForAttributes(Native method)
+  at com.android.server.audio.AudioService$VolumeGroupState.setVolumeIndexInt(AudioService.java:7711)
+  at com.android.server.audio.AudioService$VolumeGroupState.applyAllVolumes(AudioService.java:7779)
+  - locked <0x0b6a6c87> (a java.lang.Class<com.android.server.audio.AudioService$VolumeStreamState>)
+  at com.android.server.audio.AudioService.readVolumeGroupsSettings(AudioService.java:7455)
+  at com.android.server.audio.AudioService.readAudioSettings(AudioService.java:5952)
+  at com.android.server.audio.AudioService$AudioServiceBroadcastReceiver.onReceive(AudioService.java:9268)
+  ...
+  at android.os.Handler.dispatchMessage(Handler.java:99)
+  at android.os.Looper.loopOnce(Looper.java:201)
+  at android.os.Looper.loop(Looper.java:288)
+  at com.android.server.SystemServer.run(SystemServer.java:962)
+```
+
+第二次（`STACK_START tag=b pid=462 boot=1`）：
+
+```text
+"main" prio=5 tid=1 Native
+  | sysTid=462 ...
+  | state=S ... utm=5216 ...
+  native: #04 pc 00000000001a9094 MMAP2 (Java_android_os_MessageQueue_nativePollOnce__JI+116)
+  at android.os.MessageQueue.nativePollOnce(Native method)
+  at android.os.MessageQueue.next(MessageQueue.java:335)
+  at android.os.Looper.loopOnce(Looper.java:161)
+  at android.os.Looper.loop(Looper.java:288)
+  at com.android.server.SystemServer.run(SystemServer.java:962)
+```
+
+即同一 system_server 的主线程已从 systemReady 初始化跨到正常事件循环/idle polling，CPU accounting 继续变化，且 CONNECTED 和 boot_completed 已取得。这区分「延长 watchdog 但仍死锁」和「真正继续运行」；没有理由将 §7.10 的临时 bandwidthSetGlobalAlert/RoleService 等待认定成永久 Binder/netd 死锁。本次不进行 Binder delivery 或 netd 内部二分。独立日志仍保留后期 `NetworkStats: Fail to set UidCounterSet: Null bpf map` 等观测，不据此推断其它子系统已全部正常。
+
+#### 复现与证据
+
+```sh
+export D=/tmp/podish-timeout-multiplier
+export C=/tmp/podish-clock-fix/publish/wwwroot
+export SRC="$PWD/Podish.Browser/frontend/src"
+# prepare.py 构建 control/初版 multiplier fixture；Java jar 已保留。
+python3 "$D/prepare.py"
+python3 "$D/control/run.py" --src "$SRC" --revision 7df5ccf0 \
+  --wwwroot "$C" --out "$D/control/capture" --timeout 200
+# 修改晚期 PID 探针后使用最终 fixture：
+python3 "$D/prepare-fixed.py"
+python3 "$D/mult5-fixed/run.py" --src "$SRC" --revision 7df5ccf0 \
+  --wwwroot "$C" --out "$D/mult5-fixed/capture" --timeout 400
+python3 "$D/extract.py" "$D/control/capture"
+python3 "$D/extract.py" "$D/mult5-fixed/capture"
+```
+
+复现需新目录，已有 fixture 不重复 prepare（最终脚本依赖 java/probe.jar、probe-original.sh、probe.rc 已保存）。`comparison.json`、`fixture-hashes.json`、`fixed-fixture-hashes.json`、`java/services-classes.dex.watchdog.txt`、`control/capture/`（原始 pre-watchdog）、`mult5-fixed/capture/`（完整两份栈、两份 logcat gzip、控制台、marker、帧与最终截图、config/result/export-summary JSON）均在 `/tmp/podish-timeout-multiplier/`。本次只提交文档。400 秒内已获得明确 framework boot marker，无需继续等才能区分慢与死锁；Launcher 主体渲染、交互及完整 UI 验收仍为独立缺口。
