@@ -857,3 +857,157 @@ ATTRIB_START_ERROR Error: Android WebGPU display initialization failed
 - 基准首次缺锁的失败日志 `baseline/publish-lock-missing.log`。
 
 已移除基准 worktree，未修改生产代码。归因实验支持将完整 Android framework / 显示启动缺口从 P0 Tunnel 数据面中单独跟踪。
+
+### 7.9 system_server watchdog 根因（2026-12-10）
+
+**阻塞点已定位到 AudioService 启动依赖，而非 Tunnel、显示合成等待或 system_server Java monitor 死锁。** Host/Tunnel 各两份原始 watchdog 转储的主线程调用链相同：AudioService 构造 → AudioProductStrategy JNI → 等待尚未注册的 `media.audio_policy`。两侧 audioserver 在约 17–18 s 开始反复 SIGABRT。对同一镜像的实际 ELF 反汇编、audioserver crash 栈及独立 guest `clock_gettime` 探针进一步把故障定位至 AudioFlinger 构造时的 32-bit 时间种子溢出：Browser 暴露给 guest 的 CLOCK_MONOTONIC 秒数为约 1.797×10⁹（与 UNIX realtime 同数量级），乘 8 超过 UINT32_MAX，命中该构造函数的 abort 条件。未改生产代码。
+
+#### 1. 原始转储获取与验证
+
+复用 §7.8 已发布的 `b7300a1e`（Host）及 `bfcccbd3`（Tunnel）产物，不重新发布；相同两层 Android 原镜像，追加相同一次性诊断层，不改变 Android/guest 服务启动策略。原 900 s 运行的临时 guest 文件系统已随浏览器退出消失；本次仅重取每侧首个 pre-watchdog 和 watchdog，不重跑 900 s。各侧 200 s deadline，原始 gzip 在完成 rename 后由 guest init 诊断 service 复制到 `/data/local/tmp/wd-probe/`，记录长度和 sha256sum，用 `base64 -w 512` 编号块，经现有 `/dev/kmsg` / INFO SAB log 路径输出；host 检查所有序号、字节数、SHA-256 及 gzip 解压，才写出完整文件。没有改传输或持久卷行为。附抓 `logcat -d -b main -b system -b crash` 中的 WATCHDOG/Blocked in/binder/futex/monitor 行及 `/data/anr` 列表。
+
+| 侧 / 转储 | rename (T+秒) | 文件发现 (T+秒) | gzip B | 解压 B | 导出完成 T+秒 |
+|---|---:|---:|---:|---:|---:|
+| Host pre-watchdog | 119.385 | 119.782 | 13,138 | 131,874 | 126.325 |
+| Host watchdog | 157.915 | 158.885 | 13,158 | 132,078 | 164.870 |
+| Tunnel pre-watchdog | 120.372 | 121.307 | 13,128 | 131,257 | 128.124 |
+| Tunnel watchdog | 159.166 | 160.154 | 13,203 | 130,952 | 166.490 |
+
+各 35 块、0 missing、SHA-256 与 guest 完全一致，gzip 解压完成，文本包括目标进程栈与其他 native 进程 end marker，非截取的 stack snippet。两侧均 0 console error/pageerror，观测止于 200.000/200.003 s。辅助 logcat pre 阶段获取到目标等待日志与 ANR 文件列表；full 阶段到 deadline 时部分辅助日志尚未输出完（不影响已在 164.870/166.490 s 完整取回的原始 watchdog）。实际文件与散列：
+
+```text
+baseline/capture/system_server_pre_watchdog@1796850110531.txt.gz
+c60b67507f52dc6dc5cdbaefc4dc31a03b90e103357d87a340674ef619bcfea0
+baseline/capture/system_server_watchdog@1796850149062.txt.gz
+c280f5d003a88bd620198b3389e47cb599d67888b4036086a2d78722a622932f
+current/capture/system_server_pre_watchdog@1796849906231.txt.gz
+18a03138e14276e0b8b41c9a682d0dd3bab756a1601e7f744e6bb5ead1545f35
+current/capture/system_server_watchdog@1796849945025.txt.gz
+6d13cc234cb1afb77edb9657455570d71fa9923e53dc55c5e00f6a9b11eea1ae
+```
+
+#### 2. system_server 阻塞的线程、monitor 与等待对象
+
+四份 dump 的 Subject 都是 `Blocked in handler on main thread (main)`。以下为 current full 的原文（省略线程元数据及后续 frames）：
+
+```text
+"main" prio=5 tid=1 Native
+  | sysTid=292 nice=0 cgrp=default sched=0/0 handle=0xf5b084f8
+  | state=S schedstat=( 0 0 0 ) utm=2411 stm=0 core=0 HZ=100
+  | held mutexes=
+  native: #00 pc 00000000000a2b78  MMAP2 (???)
+  native: #01 pc 00000000000649ec  MMAP2 (???)
+  native: #02 pc 0000000000061424  MMAP2 (???)
+  native: #03 pc 000000000006cb40  MMAP2 (???)
+  native: #04 pc 0000000000083304  MMAP2 (???)
+  native: #05 pc 0000000000191a4c  MMAP2 (???)
+  native: #06 pc 00000000001a8aa0  MMAP2 (Java_android_media_audiopolicy_AudioProductStrategy_native_1list_1audio_1product_1strategies__Ljava_util_ArrayList_2+128)
+  at android.media.audiopolicy.AudioProductStrategy.native_list_audio_product_strategies(Native method)
+  at android.media.audiopolicy.AudioProductStrategy.initializeAudioProductStrategies(AudioProductStrategy.java:191)
+  at android.media.audiopolicy.AudioProductStrategy.getAudioProductStrategies(AudioProductStrategy.java:77)
+  - locked <0x0776e027> (a java.lang.Object)
+  at com.android.server.audio.AudioService.<init>(AudioService.java:1049)
+  at com.android.server.audio.AudioService.<init>(AudioService.java:981)
+  at com.android.server.audio.AudioService.<init>(AudioService.java:964)
+  at com.android.server.audio.AudioService$Lifecycle.<init>(AudioService.java:909)
+  at com.android.server.SystemServiceManager.startService(SystemServiceManager.java:221)
+  at com.android.server.SystemServer.startOtherServices(SystemServer.java:2132)
+```
+
+基准 PID/TID=285，monitor `0x00a704e4`；当前 PID/TID=292，monitor `0x0776e027`。各自在 pre/full 间保持同一对象。七个 native PC、Java 调用链完全相同；四份中未见其他线程等待该对象的记录。main **持有**这个 monitor，不是等待取得该 monitor；native 栈顶未符号化，不能从 `MMAP2 (???)` 断言 futex 的具体 syscall。等待对象由同 PID/TID 的实际 logcat 识别：
+
+```text
+# Host
+12-09 21:01:18.966   285   285 I ServiceManager: Waiting for service 'media.audio_policy' on '/dev/binder'...
+12-09 21:01:24.658   285   285 I ServiceManager: Waiting for service 'media.audio_policy' on '/dev/binder'...
+# Tunnel
+12-09 20:57:57.755   292   292 I ServiceManager: Waiting for service 'media.audio_policy' on '/dev/binder'...
+12-09 20:58:03.366   292   292 I ServiceManager: Waiting for service 'media.audio_policy' on '/dev/binder'...
+```
+
+当前 T+18.054 s、基准 T+16.920 s 首次 init 记录 `Service 'audioserver' ... received signal 6`；两侧 200 s 日志各 34 次，且有对应 vendor.audio-hal 重启/被 signal 9 终止。诊断期间 guest 时间继续推进、logcat 每隔约 5–6 秒重复 service lookup、watchdog 仍按期出 dump；没有卡在显示合成调用链或 netlink。dump 中 `/proc/.../wchan` 不存在和 watchdog 后期 `/proc/sysrq-trigger` EACCES 均是已观察到的诊断缺口，不能替代 AudioService 等待证据。不能据此证明 binder/futex 所有行为均正确，但没有证据支持本次等待为 binder 事务死锁，而有明确的未注册服务及服务进程自身死亡证据。
+
+#### 3. audioserver 为什么不能提供服务：ELF + 实测时钟
+
+另做一个 90 s 上限的当前侧短 probe（实际 52.145 s 结束），不等 watchdog，导出完整 crash buffer 和 audio 相关 main/system/crash 过滤日志，均 SHA-256 校验成功。T+39.302 s 的独立 guest 查询：
+
+```text
+WD SERVICE_CHECK Service media.audio_policy: not found
+12-09 21:03:32.589    79    79 F libc : Fatal signal 6 (SIGABRT), code -1 (SI_QUEUE) in tid 79 (DeviceEffectMan), pid 79 (DeviceEffectMan)
+F DEBUG : Cmdline: /system/bin/audioserver
+F DEBUG : pid: 79, tid: 79, name: DeviceEffectMan  >>> /system/bin/audioserver <<<
+F DEBUG :       #00 pc 0000000000051994  MMAP2
+F DEBUG :       #01 pc 00000000000356cc  MMAP2
+F DEBUG :       #02 pc 00000000000349b4  MMAP2
+F DEBUG :       #03 pc 0000000000001100  ELF_LOAD
+F DEBUG :       #04 pc 000000000004a1f4  MMAP2
+```
+
+前 5 个 crash 的 stack 相同。无 Abort message，原始栈提示映射名/BuildId 丢失。没有用猜测的 native library 版本来符号化：从**同一镜像** rootfs.index.json 的 DataOffset/Size 提取实际 `/system/bin/audioserver`、`/system/lib64/libaudioflinger.so`、`/system/apex/com.android.runtime/lib64/bionic/libc.so`（第二层不覆盖这些文件，并保存 SHA-256），用 llvm-objdump、llvm-nm、llvm-readelf 交叉匹配四个 PC。相关 RX 段 offset=VA；匹配的精确调用指令构成连续调用链：
+
+```text
+audioserver:        1100: bl AudioFlinger::instantiate()@plt
+libaudioflinger:   349b4: bl AudioFlinger::AudioFlinger()@plt
+libaudioflinger:   356cc: bl abort@plt
+libc:              51994: ...                  # abort() 的 syscall 后一条指令
+```
+
+AudioFlinger ctor dynamic symbol `0x34c38`；在同一构造函数内实测反汇编：
+
+```text
+35308: add x1, sp, #0x18
+35318: mov w0, #0x1
+353b4: bl clock_gettime@plt
+353b8: ldr x8, [sp, #0x18]
+353c4: cmp x8, #0x1
+353c8: csinc w8, w8, wzr, gt
+353d0: lsl x8, x8, #3
+353d4: tst x8, #0xffffffff00000000
+353d8: b.ne 0x356c8
+...
+356c8: mov w0, #0xc
+356cc: bl abort@plt
+```
+
+即 CLOCK_MONOTONIC（clockid 1）取得的 seconds（大于 1 时转 uint32）× 8 必须适合 32 bit；在未截断的范围内 seconds 上限为 536,870,911。超过时跳到**正是 crash stack 所记录的 abort callsite**。同一 abort block 另有 vector 内存地址比较分支；未在 audioserver 指令级抓现场寄存器，但下面实测时钟值已独立满足时间分支的充分条件。
+
+为验证该条件，在两版原 publish 上以同 Android 镜像再加一个静态 AArch64 小程序，仅执行真实 guest `clock_gettime`，报告 timespec 与上述种子表达式。未修改 AudioFlinger 或任何 syscall handler。实测：
+
+| 版本 | 观测 T+秒 | CLOCK_MONOTONIC sec/nsec（rc=0） | CLOCK_REALTIME sec | CLOCK_BOOTTIME sec | uint32(sec)×8 |
+|---|---:|---|---:|---:|---:|
+| Host | 10.598 | 1796850368 / 902020096 | 1796850368 | 1796850368 | 14,374,802,944 |
+| Tunnel | 10.616 | 1796850356 / 757114880 | 1796850356 | 1796850356 | 14,374,802,848 |
+
+两个结果远超 UINT32_MAX=4,294,967,295，guest 输出 `overflow=1`。两次均约 11.06 s 正常结束。这不是 guest 不推进时钟，而是 guest MONOTONIC 和 BOOTTIME 的**绝对值与 realtime 同一 UNIX epoch 数量级**。对应仓库 `Fiberish.Core/Syscalls/SyscallHandlers.System.cs:717–728` 直接使用 `Stopwatch.GetTimestamp()/Stopwatch.Frequency`，没有 guest 启动原点归一化；`GetSleepClockNs`（688–700）与 `Core/MonotonicClock.cs:12–18` 也使用相同绝对 origin。实测所见的 Browser 时间域满足 overflow 分支，同时 crash PCs 精确匹配该 abort 位点，随后 service check/等待与 watchdog 栈闭合了证据链。没有捕获首次 audioserver clock call 的 live 寄存器，也没有执行更换 clock origin 后的反事实 boot；本节不声称验证了修复。
+
+#### 4. 最小复现窗口与后续边界
+
+复用 §7.8 的 publish 与同一基础 fixture，使用外部脚本（输出目录需新建；prepare.py 只执行一次）。不需要 worktree 或重新 publish。
+
+```sh
+export D=/tmp/podish-browser-watchdog
+export A=/tmp/podish-browser-attrib
+# 两份已发布代码对应的 frontend/src 已用 git archive 保存于 D。
+python3 "$D/prepare.py"
+for side in baseline current; do
+  if [ "$side" = baseline ]; then rev=b7300a1e; else rev=bfcccbd3; fi
+  python3 "$D/run.py" --src "$D/$side/src" --revision "$rev" \
+    --wwwroot "$A/$side/publish/wwwroot" --out "$D/$side/capture" --timeout 200
+  python3 "$D/extract.py" "$D/$side/capture"
+  # 判定：两个 export-summary entries valid=true，Subject / main stack 同上。
+done
+# 更短的 clock predicate 回归（约 11 s）：
+python3 "$D/clock-probe/prepare.py"
+python3 "$D/clock-probe/run.py" --src "$D/current/src" --revision bfcccbd3 \
+  --wwwroot "$A/current/publish/wwwroot" --out "$D/clock-probe/current" --timeout 30
+grep 'WD CLOCK' "$D/clock-probe/current/console.log"
+# 约 39 s 可见 audio_policy not found + crash buffer，52.145 s 导出完：
+python3 "$D/audio-probe/prepare.py"
+python3 "$D/audio-probe/run.py" --src "$D/current/src" --revision bfcccbd3 \
+  --wwwroot "$A/current/publish/wwwroot" --out "$D/audio-probe/capture" --timeout 90
+python3 "$D/extract.py" "$D/audio-probe/capture"
+```
+
+全 watchdog 窗口 200 s 已验证（最早完整导出 164.870 s，最晚 166.490 s；约 170 s 仅够转储，200 s 额外保留辅助日志）。clock 判定只需 11 s，可在完整 framework 起起来前查出 epoch overflow；audio-only 查证只需约 52 s，分别比完整 watchdog 更短。未尝试通过删减 Android 必要服务来加速，以免改变故障。
+
+全部证据在 `/tmp/podish-browser-watchdog/`：各侧 `capture/{system_server*.txt.gz,system_server*.txt,export-summary.json,console.log,markers.log,supplemental.log,canvas.png,final.png}`；`stack-comparison.json`、`clock-comparison.json`、`symbols/{audioserver.disasm,audioflinger-ctor.disasm,symbol-match.txt}`、`audio-probe/capture/audio-{crash,filter}.txt{,.gz}`、`clock-probe/{baseline,current}/console.log`、原始 fixture/hash 与复现脚本。没有修改生产代码：时钟域涉及 clock_gettime、absolute sleep/futex/timerfd 等，不是单一 JNI 或 watchdog 的低风险补丁。本次定位与网络路径无关，后续应单独收敛 guest monotonic clock origin 与所有 absolute deadline 的一致性，再复跑短探针、音频服务注册和完整 Android framework。
