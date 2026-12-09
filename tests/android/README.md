@@ -82,3 +82,10 @@ See [the game admission runner](games/README.md) for pinned official APK
 sources, Native ANGLE / Browser ANGLE full-framework admission, isolated
 run artifacts, deferred screenshot QA, and explicit gameplay/performance
 gates.
+
+## Native Android private networking
+
+Run [native-private-network.py](native-private-network.py) against a prepared
+Native graphics/WebView fixture to assert Android's active Ethernet network
+is validated and collect page screenshots. See the
+[private networking regression instructions](../../docs/android13-native-private-network.md#native-end-to-end-regression-macos-arm64).

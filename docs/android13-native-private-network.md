@@ -144,28 +144,10 @@ are recorded under the diagnostic directory described below;
 [the Native fixture launcher](../tests/android/games/native_launch.py)
 constructs the launch command.
 
-For the original local fixture only, if its external assets are still
-available, the following reproduces the launch and guest diagnostic
-collection using a fresh trial directory. Run from the repository root
-with the diagnostic SDK environment:
-
-```sh
-DIAG_DIR=/tmp/podish-native-net-diag.kr9Rmq
-export DOTNET_ROOT="$DIAG_DIR/dotnet-sdk" PATH="$DIAG_DIR/dotnet-sdk:$PATH"
-export HOME="$DIAG_DIR/dotnet-home" TMPDIR="$DIAG_DIR/tmp"
-export RUSTUP_HOME=/Users/jiangyiheng/.rustup CARGO_HOME=/Users/jiangyiheng/.cargo
-export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
-
-dotnet publish Podish.Cli/Podish.Cli.csproj -c Release -o "$DIAG_DIR/cli" \
-  -p:FiberGuestI386=false -p:FibercpuBakingPreset=3m -p:AArch64Jit=ON
-python3 "$DIAG_DIR/diag.py" "$DIAG_DIR" "run-$(date +%Y%m%d-%H%M%S)"
-```
-
-The temporary harness prepares a disposable image clone and invokes the
-published CLI with `run --rm --android-binder --network private`; it
-waits for boot completion and user 0 to unlock, then writes connectivity
-and logcat dumps and captures the two WebView pages. It depends on
-external local artifacts, not a checked-in end-to-end test.
+The repository-owned regression runner described under
+[Managed regression tests](#managed-regression-tests) now performs this
+launch, guest diagnostic collection and acceptance checks on a fresh
+fixture clone. It does not depend on the original temporary harness.
 
 ### Acceptance checks
 
@@ -187,14 +169,24 @@ grep -F 'NetworkAgentInfo{network{100}' private-connectivity.txt | \
 grep -E 'D/NetworkMonitor/100.*PROBE_DNS.* OK' private-logcat.txt
 grep -E 'D/NetworkMonitor/100.*PROBE_HTTP .*ret=204' private-logcat.txt
 grep -E 'D/NetworkMonitor/100.*PROBE_HTTPS .*ret=204' private-logcat.txt
-! grep -E '\[100 ETHERNET\] validation failed|EAFNOSUPPORT' private-logcat.txt
+# The optional packet tracker uses AF_PACKET/SOCK_RAW, not Internet sockets.
+! grep -E '\[100 ETHERNET\] validation failed|EAFNOSUPPORT' private-logcat.txt | \
+  grep -vE 'E/ConnectivityPacketTracker\.eth0\([[:space:]]*[0-9]+\): android\.system\.ErrnoException: socket failed: EAFNOSUPPORT'
 ```
 
 Expected: the first two pipelines print network 100 with
 `Capabilities: ...&VALIDATED&...`, `eth0` at `10.88.0.2/24`
 and the default route `0.0.0.0/0 -> 10.88.0.1`. Each probe grep
-prints at least one positive match; the final grep prints nothing
-and the negated command succeeds.
+prints at least one positive match; the final pipeline prints nothing
+and the negated command succeeds. The only allowed `EAFNOSUPPORT` is
+the explicitly tagged optional `ConnectivityPacketTracker.eth0` packet
+tracking socket error. A complete, race-free logcat snapshot in the
+repository regression revealed this pre-existing limitation: AOSP's
+`ConnectivityPacketTracker.PacketListener.createFd()` creates an
+`AF_PACKET/SOCK_RAW` socket, which Native does not implement.
+It is unrelated to Internet TCP/UDP and does not block validation.
+The runner reports its occurrences separately; any other
+`EAFNOSUPPORT` or active Ethernet validation failure still fails.
 
 For the graphical gate, in the guest (with the WebView Browser Tester
 installed), launch each page in turn and wait for it to render:
@@ -267,11 +259,75 @@ The unfiltered suite passed on macOS arm64 with the diagnostic SDK:
 `Fiberish.Tests/Podish/ContainerRuntimeServiceDnsTests.cs`.
 There is no separate `Podish.Tests/Podish.Tests.csproj` in this checkout.
 
+#### Native end-to-end regression (macOS arm64)
+
+Use [native-private-network.py](../tests/android/native-private-network.py)
+with a prepared Android 13 ARM64 Native graphics fixture. The fixture must
+contain `android-state/.fiberpod/oci` (the
+`localhost/podish-redroid13:stock` image), `android-trial/init`, `init.rc`,
+`boringssl.rc`, `fuse-connections`, and `services/volumes.txt` with the
+matching stock graphics mounts. Its init configuration must launch
+`/podish-desktop/home-probe.sh` (the existing Native lifecycle harness
+service), and the image must already contain the WebView Browser Tester
+(`org.chromium.webview_shell`) and Ethernet configuration. See
+[Native fixture preparation](../android/README.md) for the full-image
+fixture adapter, and [game admission prerequisites](../tests/android/games/README.md)
+for the host ANGLE, compositor and window-capture setup.
+
+With the Native SDK/toolchain environment configured, from the repository
+root:
+
+```sh
+# Supply your own prepared fixture and external graphics artifacts.
+# Compile the window finder if it is not already available:
+swiftc tests/gles/surfaceflinger-window.swift -o "$window_finder"
+
+python3 tests/android/native-private-network.py \
+  --fixture "$native_fixture" --out "$new_run_directory" \
+  --cli "$published_cli_directory" \
+  --apk "$existing_apk" --angle-dir "$angle_dir" \
+  --compositor "$compositor_binary" --window-finder "$window_finder"
+```
+
+Use `--publish` instead of `--cli` to publish into the run directory's
+`cli/` using Release, `FiberGuestI386=false`, `FibercpuBakingPreset=3m`
+and `AArch64Jit=ON`. The existing CLI must be built with AArch64 JIT.
+`--dotnet` can select the SDK executable; otherwise the runner uses
+`dotnet` from PATH. The APK is required by the shared fixture preparer,
+but its game-specific bind mount is removed (the test uses the fixture's
+existing WebView, not an installed game APK). The source fixture is never
+modified.
+
+The runner defaults to a 420-second boot and diagnostic deadline (override
+with `--timeout`), waits for user 0 to unlock, launches both WebView pages,
+and checks the final connectivity and logcat dumps against the active
+default Ethernet network ID. It asserts the address, default route, DNS,
+exact `VALIDATED` capability, successful DNS/HTTP/HTTPS probes, and absence
+of the documented validation failures. It prints each observed value and
+returns nonzero on any failed assertion, capture failure, guest error or
+timeout. A host-window capture requires macOS screen recording permission;
+`--no-capture` skips only screenshots (not WebView launches or network
+checks), so `--window-finder` is then unnecessary.
+
+Use a new or empty `--out` directory; it retains `summary.json`,
+`command.json`, `run-config.json`, `boot.log`, `engine.log`, and guest
+diagnostics under `guest/` including `connectivity.txt`, `net-state.txt`,
+`dnsresolver.txt`, and `logcat-final.txt` (a separate timestamped snapshot
+from the fixture's live `logcat.txt`). The runner discards the disposable
+trial clone unless `--keep-state` is specified. Where capture is enabled,
+`browser-1.png` and `browser-2.png` are captured before navigating away;
+the automatic gate requires valid PNG captures, but their actual page
+content must still be reviewed visually as described above. PNG existence
+or activity startup alone does not prove successful rendering.
+
 ## Known gaps
 
 - No native IPv6 egress. Genuine IPv6 connect/send destinations return
   `ENETUNREACH`; genuine IPv6 bind returns `EADDRNOTAVAIL`. Only the
   IPv4-mapped data path is implemented.
+- Optional AF_PACKET packet tracking is not implemented. Android's
+  `ConnectivityPacketTracker.eth0` may report the raw-socket
+  `EAFNOSUPPORT` diagnostic even when Ethernet is validated.
 - Opportunistic Private DNS (DNS over TLS) validation still fails:
   run8's `dnsresolver.txt` records `8.8.8.8:853` with
   `state=fail`. Ordinary DNS works.
@@ -284,6 +340,6 @@ There is no separate `Podish.Tests/Podish.Tests.csproj` in this checkout.
   `Fiberish.Core/Net/PrivateEgressPolicy.cs` returns `-ENETUNREACH`
   on Browser. See [Browser Tailscale/DERP design](browser-tailscale-derp-design.md)
   for the separate design.
-- No repository-owned automated Android private-network end-to-end
-  regression script yet. The above diagnostic harness resides in
-  `/tmp` and requires local fixtures.
+- The automated regression requires a prepared Native graphics/WebView
+  fixture and external host graphics artifacts. Screenshot content still
+  needs visual review; `--no-capture` does not exercise that visual gate.
