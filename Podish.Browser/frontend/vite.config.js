@@ -4,16 +4,37 @@ import tailwindcss from '@tailwindcss/vite'
 import path from 'path'
 import fs from 'fs'
 import {fileURLToPath} from 'node:url'
-import {cleanPreviousStaticAngleAssets, staticAngleOverlayPlugin} from './static-angle/overlay.mjs'
 
 const configDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(configDir, '../..')
 
-export default defineConfig(({command, mode}) => {
-    if (command === 'build') cleanPreviousStaticAngleAssets(configDir)
+// Retire only assets recorded by the removed static experiment.
+function cleanRetiredAngleAssets() {
+    const marker = path.resolve(configDir, '.cache/static-angle-vite-assets.json')
+    const out = path.resolve(configDir, '../wwwroot')
+    if (fs.existsSync(marker)) {
+        const names = JSON.parse(fs.readFileSync(marker, 'utf8'))
+        if (!Array.isArray(names) || !names.every(name => typeof name === 'string' &&
+            /^assets\/[A-Za-z0-9_.-]+$/.test(name) && name !== 'assets/.' && name !== 'assets/..'))
+            throw new Error('Invalid retired ANGLE asset ledger')
+        for (const name of names) fs.rmSync(path.join(out, name), {force: true})
+        fs.unlinkSync(marker)
+    }
+    // Vite's assets directory contains generated hashed JS/CSS chunks.
+    // The output root itself also holds rootfs files and must not be emptied.
+    const assets = path.join(out, 'assets')
+    if (fs.existsSync(assets))
+        for (const name of fs.readdirSync(assets))
+            if (/^(?:App|AndroidDevices|index|worker-client)-[A-Za-z0-9_-]{8}\.(?:js|css)(?:\.(?:br|gz))?$/.test(name))
+                fs.rmSync(path.join(assets, name), {force: true})
+    for (const suffix of ['', '.br', '.gz'])
+        fs.rmSync(path.join(out, 'static-angle-dispatch.mjs' + suffix), {force: true})
+}
+
+export default defineConfig(({command}) => {
+    if (command === 'build') cleanRetiredAngleAssets()
     return {
         plugins: [
-            ...(mode === 'podish-static-angle' ? [staticAngleOverlayPlugin(configDir)] : []),
             react(),
             tailwindcss(),
             {

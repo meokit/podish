@@ -71,15 +71,7 @@ internal sealed unsafe partial class AngleDevice
                 return 0;
             }
             case GlesOp.GlBufferData: return BufferData(context, proc, a, guest);
-            case GlesOp.GlBufferSubData: // glBufferSubData
-            {
-                var b3 = guest.Input(a.Pointer(3), a.TransferLength(2));
-                fixed (byte* p3 = b3)
-                {
-                    ((delegate* unmanaged[Cdecl]<uint, nint, nint, void*, void>)proc)(a[0], a.NativeInt(1), a.NativeInt(2), p3);
-                    return 0;
-                }
-            }
+            case GlesOp.GlBufferSubData: return BufferSubData(context, proc, a, guest);
             case GlesOp.GlCheckFramebufferStatus: // glCheckFramebufferStatus
             {
                 return (int)((delegate* unmanaged[Cdecl]<uint, uint>)proc)(a[0]);
@@ -640,18 +632,7 @@ internal sealed unsafe partial class AngleDevice
                 ((delegate* unmanaged[Cdecl]<float, float, void>)proc)(BitConverter.UInt32BitsToSingle(a[0]), BitConverter.UInt32BitsToSingle(a[1]));
                 return 0;
             }
-            case GlesOp.GlReadPixels: // glReadPixels
-            {
-                var buffered = context.Version >= 3 && GetInteger(PixelPackBufferBinding) != 0;
-                var size6 = buffered ? 0 : PixelBytes(context, a[2], a[3], 1, a[4], a[5], pack: true);
-                var b6 = buffered ? null : guest.Output(a.Pointer(6), size6);
-                fixed (byte* p6 = b6)
-                {
-                    ((delegate* unmanaged[Cdecl]<int, int, int, int, uint, uint, void*, void>)proc)((int)a[0], (int)a[1], (int)a[2], (int)a[3], a[4], a[5], buffered ? (void*)(nuint)a.Pointer(6) : p6);
-                    guest.WriteOutput(a.Pointer(6), b6, size6);
-                    return 0;
-                }
-            }
+            case GlesOp.GlReadPixels: return ReadPixels(context, proc, a, guest);
             case GlesOp.GlReleaseShaderCompiler: // glReleaseShaderCompiler
             {
                 ((delegate* unmanaged[Cdecl]<void>)proc)();

@@ -647,6 +647,8 @@ internal struct HostPageSlot
 internal sealed class HostPageTableState
 {
     public readonly Lock Gate = new();
+    internal BackingRunLease? ActiveBackingRun;
+    internal int RunPinCount(nint pointer) => ActiveBackingRun?.Contains(pointer) == true ? 1 : 0;
     public readonly Dictionary<IntPtr, int> SlotByPtr = [];
     public readonly Stack<int> FreeSlots = [];
 #if FIBER_AARCH64_SMP
@@ -921,14 +923,16 @@ internal struct HostPageRef
             if (!TryGetLiveSlot(out var owner, out var slot))
                 return 0;
 
-            return owner.GetSlotRef(slot).Page.PinCount;
+            ref var page = ref owner.GetSlotRef(slot).Page;
+            return page.PinCount + owner.RunPinCount(page.Ptr);
         }
         set
         {
             if (!TryGetLiveSlot(out var owner, out var slot))
                 return;
 
-            owner.GetSlotRef(slot).Page.PinCount = value;
+            ref var page = ref owner.GetSlotRef(slot).Page;
+            page.PinCount = Math.Max(0, value - owner.RunPinCount(page.Ptr));
         }
     }
 
@@ -1185,9 +1189,11 @@ internal struct HostPageRef
         HostPageKind removedKind = default;
         if (Kind == HostPageKind.Zero)
             return;
-        if (OwnerResidentCount > 0 || MapCount > 0 || PinCount > 0 || HasOwnerRoot)
+        if (OwnerResidentCount > 0 || MapCount > 0 || HasOwnerRoot)
             return;
         if (!TryGetLiveSlot(out var state, out var slot))
+            return;
+        if (state.GetSlotRef(slot).Page.PinCount > 0)
             return;
 
         lock (state.Gate)
@@ -1201,6 +1207,11 @@ internal struct HostPageRef
                 return;
             if (slotRef.Page.HasOwnerRoot)
                 return;
+            if (state.ActiveBackingRun is { } run && run.Contains(slotRef.Page.Ptr))
+            {
+                run.MarkNeedsSweep();
+                return;
+            }
 
             backingHandle = slotRef.Page.BackingHandle;
             removedPtr = slotRef.Page.Ptr;
@@ -1877,13 +1888,13 @@ internal sealed class HostPageManager : IDisposable
                 switch (page.Kind)
                 {
                     case HostPageKind.PageCache:
-                        pageCache.Include(page);
+                        pageCache.Include(page, state.RunPinCount(page.Ptr));
                         break;
                     case HostPageKind.Anon:
-                        anon.Include(page);
+                        anon.Include(page, state.RunPinCount(page.Ptr));
                         break;
                     case HostPageKind.Zero:
-                        zero.Include(page);
+                        zero.Include(page, state.RunPinCount(page.Ptr));
                         break;
                     default:
                         throw new ArgumentOutOfRangeException();
@@ -2074,6 +2085,8 @@ internal sealed class HostPageManager : IDisposable
         List<BackingPageHandle>? handles = null;
         lock (_state.Gate)
         {
+            if (_state.ActiveBackingRun != null)
+                throw new InvalidOperationException("External backing run is still retained.");
             for (var slot = 0; slot < _state.SlotCount; slot++)
             {
                 ref var slotRef = ref _state.GetSlotRef(slot);

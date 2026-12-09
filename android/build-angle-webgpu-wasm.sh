@@ -44,7 +44,13 @@ astc_patch="$android_dir/angle-webgpu/0042-enable-native-webgpu-astc-ldr.patch"
 mapped_write_patch="$android_dir/angle-webgpu/0043-write-tight-rgba8-to-webgpu-mapped-range.patch"
 mapped_rows_patch="$android_dir/angle-webgpu/0044-write-pitched-rgba8-to-webgpu-mapped-range.patch"
 external_upload_patch="$android_dir/angle-webgpu/0045-use-bounded-external-texture-upload-source.patch"
-for patch in "$external_upload_patch" "$mapped_rows_patch" "$mapped_write_patch" "$astc_patch" "$unpack_skip_patch" "$uniform_tail_patch" "$readonly_depth_patch" "$switch_default_patch" "$depth_sampling_patch" "$texture_binding_patch" "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
+buffer_mapped_write_patch="$android_dir/angle-webgpu/0046-write-buffer-mapped-range-directly.patch"
+pbo_snapshot_patch="$android_dir/angle-webgpu/0047-snapshot-aligned-pbo-uploads-on-gpu.patch"
+external_buffer_patch="$android_dir/angle-webgpu/0048-consume-retained-buffer-sources-directly.patch"
+pbo_direct_patch="$android_dir/angle-webgpu/0049-copy-pbo-directly-to-allocated-textures.patch"
+readback_direct_patch="$android_dir/angle-webgpu/0050-read-mapped-pixels-into-transport-output.patch"
+readback_buffer_patch="$android_dir/angle-webgpu/0051-read-only-buffer-mapped-output.patch"
+for patch in "$readback_buffer_patch" "$readback_direct_patch" "$pbo_direct_patch" "$external_buffer_patch" "$pbo_snapshot_patch" "$buffer_mapped_write_patch" "$external_upload_patch" "$mapped_rows_patch" "$mapped_write_patch" "$astc_patch" "$unpack_skip_patch" "$uniform_tail_patch" "$readonly_depth_patch" "$switch_default_patch" "$depth_sampling_patch" "$texture_binding_patch" "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
     if git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply --reverse "$patch"
     fi
@@ -93,7 +99,13 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$astc_patch" \
              "$mapped_write_patch" \
              "$mapped_rows_patch" \
-             "$external_upload_patch"; do
+             "$external_upload_patch" \
+             "$buffer_mapped_write_patch" \
+             "$pbo_snapshot_patch" \
+             "$external_buffer_patch" \
+             "$pbo_direct_patch" \
+             "$readback_direct_patch" \
+             "$readback_buffer_patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi
@@ -141,9 +153,9 @@ cd -- "$wasm_out"
 emcc -std=c11 -O1 -I "$angle/include" -DEGL_NO_X11 -c "$android_dir/angle-webgpu/host-probe.c" -o host-probe.o
 gl_exports="$("${EMSDK_PYTHON:-python3}" "$android_dir/angle-webgpu/gles-exports.py" \
     "$android_dir/../graphics/guest/include/GLES3/gl3.h" "$output/gles-commands.mjs")"
-egl_exports='["_main","_podish_angle_webgpu_draw","_podish_angle_webgpu_device","_podish_angle_webgpu_surface","_podish_angle_webgpu_render_surface","_podish_angle_webgpu_release_surface","_podish_angle_webgpu_create_context","_podish_angle_webgpu_destroy_context","_podish_angle_webgpu_current","_podish_angle_webgpu_image","_podish_angle_webgpu_destroy_image","_podish_angle_webgpu_target_image","_podish_angle_webgpu_index_range","_podish_angle_webgpu_upload_2d","_wgpuTextureRelease","_malloc","_free"]'
+egl_exports='["_main","_podish_angle_webgpu_draw","_podish_angle_webgpu_device","_podish_angle_webgpu_surface","_podish_angle_webgpu_render_surface","_podish_angle_webgpu_release_surface","_podish_angle_webgpu_create_context","_podish_angle_webgpu_destroy_context","_podish_angle_webgpu_current","_podish_angle_webgpu_image","_podish_angle_webgpu_destroy_image","_podish_angle_webgpu_target_image","_podish_angle_webgpu_index_range","_podish_angle_webgpu_upload_2d","_podish_angle_webgpu_upload_buffer","_wgpuTextureRelease","_malloc","_free"]'
 exports="$("${EMSDK_PYTHON:-python3}" -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]) + ["_" + n for n in json.loads(sys.argv[2])]))' "$egl_exports" "$gl_exports")"
-async_exports="$("${EMSDK_PYTHON:-python3}" -c 'import json,sys; print(json.dumps(["main","podish_angle_webgpu_draw","podish_angle_webgpu_device","podish_angle_webgpu_render_surface","podish_angle_webgpu_index_range","podish_angle_webgpu_upload_2d"] + json.loads(sys.argv[1])))' "$gl_exports")"
+async_exports="$("${EMSDK_PYTHON:-python3}" -c 'import json,sys; print(json.dumps(["main","podish_angle_webgpu_draw","podish_angle_webgpu_device","podish_angle_webgpu_render_surface","podish_angle_webgpu_index_range","podish_angle_webgpu_upload_2d","podish_angle_webgpu_upload_buffer"] + json.loads(sys.argv[1])))' "$gl_exports")"
 em++ -O1 -sJSPI=1 -sMODULARIZE=1 -sINVOKE_RUN=0 -sENVIRONMENT=web,worker -sUSE_ZLIB=1 \
     -sSTACK_SIZE=1MB -sALLOW_MEMORY_GROWTH=1 \
     "-sJSPI_EXPORTS=$async_exports" "-sEXPORTED_FUNCTIONS=$exports" \

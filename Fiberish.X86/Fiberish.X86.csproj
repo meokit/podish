@@ -120,7 +120,7 @@
                Text="Unknown FibercpuBakingPreset '$(NativeBakingPreset)'. Choose custom, 1.5m, 3m or 10m." />
         <MakeDir Directories="$(SuperOpcodeGenerationDir)" />
         <WriteLinesToFile File="$(SuperOpcodeGenerationDir)/native-options.txt"
-            Lines="i386=$(FiberGuestI386);aarch64=$(FiberGuestAArch64);aarch64_smp=$(FiberAArch64SmpEnabled);i386_smp=$(FiberI386SmpEnabled);aarch64_plan=$(AArch64OperandPlanFile);aarch64_pin=$(AArch64PinRegister);aarch64_pins=$(AArch64PinRegisters);baking_preset=$(NativeBakingPreset);fusion=$(FusionStrategy);budget=$(OperandBudget);pin=$(GprPin);pins=$(GprPinRegisters);writeback=$(GprWriteBack);coverage=$(PinSpecialization);plan=$(OperandPlanFile);static=$(StaticInstructionSpecialization);linked_block_cache=$(LinkedBlockCacheFile);i386_jit=$(I386Jit);aarch64_jit=$(AArch64Jit);wasm_jit=$(WasmBlockJit);native_clang=$(NativeClangDir);super=$(EnableSuperOpcodes);source=$(SuperOpcodeSource);handler=$(EnableHandlerProfile);block=$(EnableBlockProfile);sequence=$(EnableSequenceProfile)"
+            Lines="i386=$(FiberGuestI386);aarch64=$(FiberGuestAArch64);aarch64_smp=$(FiberAArch64SmpEnabled);i386_smp=$(FiberI386SmpEnabled);aarch64_plan=$(AArch64OperandPlanFile);aarch64_pin=$(AArch64PinRegister);aarch64_pins=$(AArch64PinRegisters);baking_preset=$(NativeBakingPreset);fusion=$(FusionStrategy);budget=$(OperandBudget);pin=$(GprPin);pins=$(GprPinRegisters);writeback=$(GprWriteBack);coverage=$(PinSpecialization);plan=$(OperandPlanFile);static=$(StaticInstructionSpecialization);linked_block_cache=$(LinkedBlockCacheFile);i386_jit=$(I386Jit);aarch64_jit=$(AArch64Jit);wasm_jit=$(WasmBlockJit);browser_shared=$(IsBrowserWasm);native_clang=$(NativeClangDir);super=$(EnableSuperOpcodes);source=$(SuperOpcodeSource);handler=$(EnableHandlerProfile);block=$(EnableBlockProfile);sequence=$(EnableSequenceProfile)"
             Overwrite="true" WriteOnlyWhenDifferent="true" />
     </Target>
 
@@ -171,7 +171,7 @@
             <CMakeArgs Condition="'$(IsBrowserWasm)' != 'true'">$(CMakeArgs) -DFIBERCPU_LINKED_BLOCK_CACHE_FILE=&quot;$(LinkedBlockCacheFile)&quot;</CMakeArgs>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_STATIC_SPECIALIZATION=$(StaticInstructionSpecialization) -DFIBERCPU_ENABLE_AARCH64_JIT=$(AArch64Jit) -DFIBERCPU_ENABLE_I386_JIT=$(I386Jit)</CMakeArgs>
             <CMakeGeneratorArgs Condition="'$(IsBrowserWasm)' == 'true'">-G Ninja</CMakeGeneratorArgs>
-            <CMakeArgs Condition="'$(IsBrowserWasm)' == 'true'">$(CMakeArgs) -DFIBERCPU_ENABLE_WASM_JIT=$(WasmBlockJit) -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_TOOLCHAIN_FILE=&quot;$(EmscriptenToolchainFile)&quot; -DCMAKE_CROSSCOMPILING_EMULATOR=&quot;$(BrowserWasmNodeExecutable)&quot;</CMakeArgs>
+            <CMakeArgs Condition="'$(IsBrowserWasm)' == 'true'">$(CMakeArgs) -DFIBERCPU_ENABLE_WASM_JIT=$(WasmBlockJit) -DCMAKE_C_FLAGS=-pthread -DCMAKE_CXX_FLAGS=-pthread -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_TOOLCHAIN_FILE=&quot;$(EmscriptenToolchainFile)&quot; -DCMAKE_CROSSCOMPILING_EMULATOR=&quot;$(BrowserWasmNodeExecutable)&quot;</CMakeArgs>
         </PropertyGroup>
 
         <Message Text="Building libfibercpu with CMake (Incremental check passed)..." Importance="High"/>

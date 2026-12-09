@@ -1,0 +1,47 @@
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -29,4 +29,13 @@
+                                              uint32_t pitch,
+                                              uint32_t allocationSize);
++// Private call-scoped readback output slot. The native destination is
++// only an identity for the existing validated ReadPixels allocation.
++extern "C" int podish_read_external_pixels(WGPUBuffer buffer,
++                                           const void *destination,
++                                           uint32_t rowBytes,
++                                           uint32_t rows,
++                                           uint32_t pitch,
++                                           uint32_t allocationSize,
++                                           uint32_t reverseRows);
+ extern "C" int podish_write_mapped_rows(WGPUBuffer buffer,
+                                          const uint8_t *source,
+@@ -1010,4 +1019,29 @@
+
+     ANGLE_TRY(bufferHelper.mapImmediate(contextWgpu, WGPUMapMode_Read, 0, allocationSize));
++#if defined(__EMSCRIPTEN__)
++    // Only byte-identical, unrotated, tight destinations. Clipped/padded
++    // outputs, conversion and other callers keep the ordinary PackPixels.
++    const uint64_t rowBytes = uint64_t(area.width) * actualFormat.pixelBytes;
++    if (area.width > 0 && area.height > 0 && actualFormat.pixelBytes == 4 &&
++        packPixelsParams.destFormat && actualFormat == *packPixelsParams.destFormat &&
++        packPixelsParams.rotation == SurfaceRotation::Identity &&
++        packPixelsParams.offset == 0 && !packPixelsParams.packBuffer &&
++        packPixelsParams.area.width == area.width && packPixelsParams.area.height == area.height &&
++        rowBytes == packPixelsParams.outputPitch && rowBytes <= textureBytesPerRow &&
++        rowBytes * uint64_t(area.height) <= 16 * 1024 * 1024 &&
++        allocationSize <= 64 * 1024 * 1024)
++    {
++        const int direct = podish_read_external_pixels(bufferHelper.getBuffer().get(), pixels,
++            static_cast<uint32_t>(rowBytes), static_cast<uint32_t>(area.height),
++            textureBytesPerRow, static_cast<uint32_t>(allocationSize),
++            packPixelsParams.reverseRowOrder ? 1 : 0);
++        if (direct != 0)
++        {
++            ANGLE_TRY(bufferHelper.unmap());
++            ANGLE_CHECK_GL_ALLOC(contextWgpu, direct == 1);
++            return angle::Result::Continue;
++        }
++    }
++#endif
+     const uint8_t *readPixelBuffer = bufferHelper.getMapReadPointer(0, allocationSize);
+     PackPixels(packPixelsParams, actualFormat, textureBytesPerRow, readPixelBuffer,

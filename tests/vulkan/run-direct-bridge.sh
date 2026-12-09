@@ -56,6 +56,13 @@ if [[ ${PODISH_VK_PROMOTED:-0} == 1 ]]; then
     probe=direct-promoted-probe.c
     if [[ ${PODISH_VK_STOCK_DRAW:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_DRAW); fi
 fi
+if [[ ${PODISH_VK_MULTI_RANGE:-0} == 1 || ${PODISH_VK_MULTI_RANGE_DIRECT:-0} == 1 ]]; then
+    probe=direct-multi-range-probe.c
+fi
+if [[ ${PODISH_VK_MULTI_RANGE_DIRECT:-0} == 1 ]]; then
+    extra+=(-DPODISH_MULTI_RANGE_DIRECT)
+    run_extra+=(--log-level info --log-file "$tmp/multi-range-engine.log")
+fi
 if [[ ${PODISH_VK_LIMITS_PROBE:-0} == 1 ]]; then extra+=(-DPODISH_VK_LIMITS_PROBE); fi
 if [[ ${PODISH_VK_IMAGE_LIMITS_PROBE:-0} == 1 ]]; then extra+=(-DPODISH_VK_IMAGE_LIMITS_PROBE); fi
 if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
@@ -90,8 +97,21 @@ ASM
 if [[ -n "${PODISH_VK_READY_GRAPHICS_LOG:-}" ]]; then
     run_extra+=(--log-level info --log-file "$PODISH_VK_READY_GRAPHICS_LOG")
 fi
-PODISH_KOSMICKRISP_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private \
-    "${run_extra[@]}" --rootfs "$root" -- /probe
+if [[ ${PODISH_VK_MULTI_RANGE_DIRECT:-0} == 1 ]]; then
+    PODISH_KOSMICKRISP_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private \
+        "${run_extra[@]}" --rootfs "$root" -- /probe | tee "$tmp/multi-range-output.log"
+    if grep -q '^PASS: direct multi-range ' "$tmp/multi-range-output.log"; then
+        grep -E 'Vulkan shared host imports 4, direct guest mappings 4([^0-9]|$)' "$tmp/multi-range-engine.log"
+    elif tr -d '\r' < "$tmp/multi-range-output.log" | grep -qx 'SKIP: no compatible coherent host-import memory type'; then
+        exit 77 # Explicitly not a passing direct-import gate.
+    else
+        echo 'Missing direct-import result' >&2
+        exit 1
+    fi
+else
+    PODISH_KOSMICKRISP_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private \
+        "${run_extra[@]}" --rootfs "$root" -- /probe
+fi
 
 if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
     # Require host evidence from an actual VK_NOT_READY observation under

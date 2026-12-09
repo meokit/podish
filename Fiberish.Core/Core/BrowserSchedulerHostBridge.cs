@@ -146,35 +146,7 @@ public static class BrowserSchedulerHostBridge
         }
     }
 
-    internal static int CooperativeWaitMask()
-    {
-        lock (Sync)
-            return _irqInputReady | _irqOutputDrained | _irqTimer | _irqSchedulerWake | _irqHttpRpc;
-    }
-
-    // Called after the scheduler has restored its own synchronization
-    // context. Host Promise continuations never dispatch guest IRQ work.
-    internal static void DispatchCooperativeInterrupts(int flags)
-    {
-        Action<int>? signalInterrupt;
-        Func<int, int>? dispatchInput;
-        Func<int, int>? flushOutput;
-        int input, output, http;
-        lock (Sync)
-        {
-            signalInterrupt = _signalInterrupt;
-            dispatchInput = _dispatchInput;
-            flushOutput = _flushOutput;
-            input = _irqInputReady;
-            output = _irqOutputDrained;
-            http = _irqHttpRpc;
-        }
-        if (signalInterrupt == null || dispatchInput == null || flushOutput == null)
-            throw new InvalidOperationException("Browser scheduler host bridge is not configured.");
-        ProcessInterrupts(flags, input, output, http, dispatchInput, flushOutput, signalInterrupt);
-    }
-
-    internal static void PollPendingInterrupts()
+    internal static bool PollPendingInterrupts(bool observeSchedulerWake = false)
     {
         Func<int, int>? poll;
         Func<int, int>? dispatchInput;
@@ -183,6 +155,7 @@ public static class BrowserSchedulerHostBridge
         int irqInputReady;
         int irqOutputDrained;
         int irqHttpRpc;
+        int irqSchedulerWake;
         lock (Sync)
         {
             poll = _pollInterrupt;
@@ -194,14 +167,17 @@ public static class BrowserSchedulerHostBridge
             // Preserve a completion IRQ until a waiter exists, as in the old
             // runnable-path HTTP poll. Timer/wake bits belong to the idle path.
             irqHttpRpc = HttpWaiters.Count != 0 ? _irqHttpRpc : 0;
+            irqSchedulerWake = observeSchedulerWake ? _irqSchedulerWake : 0;
         }
 
         if (poll == null || dispatchInput == null || flushOutput == null || signalInterrupt == null)
-            return;
+            return false;
 
-        var mask = irqInputReady | irqOutputDrained | irqHttpRpc;
-        ProcessInterrupts(poll(mask), irqInputReady, irqOutputDrained, irqHttpRpc,
+        var mask = irqInputReady | irqOutputDrained | irqHttpRpc | irqSchedulerWake;
+        var flags = poll(mask);
+        ProcessInterrupts(flags, irqInputReady, irqOutputDrained, irqHttpRpc,
             dispatchInput, flushOutput, signalInterrupt);
+        return (flags & irqSchedulerWake) != 0;
     }
 
     private static void WakeHttpWaiters()

@@ -71,7 +71,7 @@ public partial class SyscallManager
     {
         pending = default;
         var scheduler = task.CommonKernel;
-        if (!scheduler.IsCooperativeBrowserRun)
+        if (!scheduler.OwnsBrowserHostOperations)
         {
             result = -(int)Errno.EOPNOTSUPP;
             return true;

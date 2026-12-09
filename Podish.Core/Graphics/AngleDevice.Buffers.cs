@@ -152,16 +152,34 @@ internal sealed unsafe partial class AngleDevice
         var length = a.NativeInt(1);
         if (length < 0) return Flag(context, InvalidValue);
         if (length > int.MaxValue) return Flag(context, GL_OUT_OF_MEMORY);
-        var data = a.Pointer(2) == 0 ? null : guest.Input(a.Pointer(2), a.TransferLength(1));
+        var address = a.Pointer(2);
+        var size = address == 0 ? 0 : a.TransferLength(1);
+        using var borrowed = address != 0 && size >= GuestMemory.ResidentInputThreshold
+            ? guest.TryPinContiguousResidentInput(address, size) : null;
+        var data = address == 0 || borrowed != null ? null : guest.Input(address, size);
         var mapping = BoundMapping(context, a[0], out var name);
         fixed (byte* ptr = data)
-            ((delegate* unmanaged[Cdecl]<uint, nint, void*, uint, void>)proc)(a[0], length, ptr, a[3]);
+            ((delegate* unmanaged[Cdecl]<uint, nint, void*, uint, void>)proc)(a[0], length,
+                borrowed != null ? (void*)borrowed.Segments[0].Pointer : ptr, a[3]);
         // On success BufferData implicitly unmaps the previous store.
         if (mapping != null && GetNativeBufferPointer(context, a[0]) != mapping.Native)
         {
             context.Shared.BufferMappings.Remove(name);
             mapping.Release();
         }
+        return 0;
+    }
+
+    private int BufferSubData(Context context, nint proc, GlesArgs a, GuestMemory guest)
+    {
+        var size = a.TransferLength(2);
+        var address = a.Pointer(3);
+        using var borrowed = size >= GuestMemory.ResidentInputThreshold
+            ? guest.TryPinContiguousResidentInput(address, size) : null;
+        var data = borrowed == null ? guest.Input(address, size) : null;
+        fixed (byte* ptr = data)
+            ((delegate* unmanaged[Cdecl]<uint, nint, nint, void*, void>)proc)(a[0], a.NativeInt(1), a.NativeInt(2),
+                borrowed != null ? (void*)borrowed.Segments[0].Pointer : ptr);
         return 0;
     }
 

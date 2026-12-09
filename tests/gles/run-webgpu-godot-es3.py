@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
     module.mkdir()
     for name in ("angle-webgpu.mjs", "angle-webgpu.wasm", "gles-commands.mjs"):
         shutil.copy2(args.module / name, module / name)
-    for name in ("angle-webgpu-display.mjs", "angle-webgpu-gles.mjs", "gles-contract.mjs"):
+    for name in ("angle-webgpu-display.mjs", "angle-webgpu-gles.mjs", "gles-contract.mjs", "resident-upload-source.mjs"):
         shutil.copy2(frontend / name, root / name)
     shutil.copy2(Path(__file__).with_name("webgpu-godot-es3.html"), root / "probe.html")
     with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(SimpleHTTPRequestHandler, directory=tmp)) as server:

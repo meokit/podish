@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { StaticAngleCallQueue } from '../public/static-angle-dispatch.mjs';
+import { StaticAngleCallQueue } from '../../../tests/gles/static-angle-transport/static-angle-dispatch.mjs';
 
 const deferred = () => {
     let resolve, reject;

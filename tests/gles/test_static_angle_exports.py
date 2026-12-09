@@ -37,7 +37,11 @@ class StaticAngleExportTests(unittest.TestCase):
             host_exports = set(json.loads(re.search(r"egl_exports='(\[.*?\])'", standalone).group(1)))
             # CoreCLR already owns main, malloc and free; the probe's
             # alternative main is deliberately namespaced.
-            expected_host = host_exports - {"_main", "_malloc", "_free"} | {"_podish_angle_probe_main"}
+            # The bounded Buffer source is an independent Worker-only entry;
+            # the static transport does not own that source registry.
+            expected_host = host_exports - {
+                "_main", "_malloc", "_free", "_podish_angle_webgpu_upload_buffer"
+            } | {"_podish_angle_probe_main"}
             self.assertEqual({name for name in exports if not name.startswith("_GL_")}, expected_host)
             async_exports = set(tree.findtext("./PropertyGroup/AngleStaticAsyncExports").split(","))
             self.assertEqual({name for name in async_exports if name.startswith("GL_")},
