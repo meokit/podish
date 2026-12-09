@@ -755,3 +755,105 @@ dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --filter 'FullyQuali
 ```
 
 Native 实机使用 `tests/android/native-private-network.py`（参数见 Native 网络文档/本次 artifact 的 run-config.json 和 command.json）。所有截图、console、packet summary JSON、Native 逐项结果和发布日志保留在 `$OUT`；最终证据目录为 `android-shell-strict/`、`android-profile-parallel/`、`native-final-e2e-repeat/`。没有引入 Tailscale/WebSocket/加密。
+
+### 7.8 完整 framework 启动的归因实验（2026-12-10）
+
+**结论 A：§7.7 的无首帧 / system_server watchdog 是本次 Browser 私有网络改动之前就可复现的平台问题。** 实测在同一 fixture、同一软件显示入口、同一观测脚本下，`b7300a1e`（Host）和 `bfcccbd3`（Tunnel）均在 900 s 内无首帧，且首次完整 watchdog 的时间分别为 T+162.700 s 和 T+163.649 s；两侧各确认 6 个 pre-watchdog 与 6 个 watchdog 文件存在。本结论只归因这次完整 framework 启动的相同失败现象，不等同于已经证明所有 Android 网络功能（特别是 Tunnel 的 Ethernet CONNECTED）无回归；未进行二分或修改生产代码。
+
+#### 对照条件与复现
+
+- 基准 `b7300a1e722f9866a5335c0484f2ac8d505952c0` 独立 worktree，当前 `bfcccbd3debbdb8f7311a6574de7a5c7d28d24a5`；使用同一正式 shared toolchain、4 jobs、Release、`FiberGuestI386=false`、`FibercpuBakingPreset=1.5m`、`WasmBlockJit=ON`、ReadyToRun composite 与 WebCIL。两次 publish 随包共享内存审计均 `PASS: 37/37 shared framework memories`。
+- 同一原始双层镜像 `/private/tmp/podish-aosp-round2.HZ8ymr/browser-hardware-image/image.json`，rootfs blob 1,067,253,760 B；一次构造第三层诊断 overlay，两侧共用该 prepared store（以 `/android-lite/image.json` 提供），不修改原镜像。最终 image.json SHA-256 `cf0dfa8649d4a5c1fcf8158814697924fbca041efd9313d468240a4aa0a24e31`；所有 layer blob/index 哈希见 `fixture-hashes.json`。
+- 共用外部 `run.py`（SHA-256 `14091ca422adb1792bc9015d9d0f6d75535f534726f9bac86a7f0427f4a08ae6`）、`probe.tar`、Chrome 158.0.8127.108，独立新浏览器实例，1200×900 viewport、960×540 canvas、COOP/COEP localhost；软件显示均调用 `StartAndroidDesktop(image,24,80)` + `startRunLoop`，`imageCache=off&fuseProfile=1`，不注入/反射隧道流量。probe 在 `init.svc.netd=running` 启动，独立查询 ifconfig/ip、每 10 s 记录 netd/boot_completed 和 watchdog 文件存在性、循环 `timeout 20 dumpsys connectivity` 后 sleep 5 s；以 host 单调时钟为时间轴。两侧软件运行**串行**，各自到 900 s deadline 即结束观测（最终计时均 900.002 s）。
+- 基准 fresh worktree 首次 publish 因被 git ignore 的 Cargo.lock 不存在而失败（`cannot create the lock file .../Fiberish.Netstack/Cargo.lock because --locked was passed to prevent this`）；两版本 Cargo.toml 依赖版本相同、仅 ICMP feature 不同，复制现有 lock（SHA-256 `546ca89986d71c0a24997a9224d6479c1a3b294575473de56c9bd5218264d12f`）后不改参数重试成功，用时 101 s。当前发布 77 s。未再遇到 stale StaticWebAssets 错误；没有修改 tracked build 或功能代码。
+
+```sh
+export OUT=/tmp/podish-browser-attrib
+export TOOLCHAIN=/private/tmp/podish-formal-cache.0QIfey
+export REPO=/Users/jiangyiheng/repos/x86emu-android13
+git worktree add /tmp/podish-attrib-baseline b7300a1e
+cp Fiberish.Netstack/Cargo.lock /tmp/podish-attrib-baseline/Fiberish.Netstack/Cargo.lock
+# prepare.py 仅执行一次，生成共用 fixture；已保留 probe.sh/probe.rc/probe.tar。
+python3 "$OUT/prepare.py"
+(cd /tmp/podish-attrib-baseline && python3 Podish.Browser/scripts/shared_toolchain.py \
+  --root "$TOOLCHAIN" --jobs 4 publish --out "$OUT/baseline/publish")
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" --jobs 4 \
+  publish --out "$OUT/current/publish"
+python3 "$OUT/run.py" --repo /tmp/podish-attrib-baseline \
+  --wwwroot "$OUT/baseline/publish/wwwroot" --out "$OUT/baseline/software" --timeout 900
+python3 "$OUT/run.py" --repo "$REPO" \
+  --wwwroot "$OUT/current/publish/wwwroot" --out "$OUT/current/software" --timeout 900
+# 单点 WebGPU 对照（同一模块、相同 Chrome --enable-unsafe-webgpu --enable-gpu）。
+export ANGLE=/private/tmp/podish-readback-commit.KuL5mm/module-0051
+python3 "$OUT/run.py" --repo /tmp/podish-attrib-baseline \
+  --wwwroot "$OUT/baseline/publish/wwwroot" --out "$OUT/baseline/webgpu" --angle-dir "$ANGLE" --timeout 30
+python3 "$OUT/run.py" --repo "$REPO" \
+  --wwwroot "$OUT/current/publish/wwwroot" --out "$OUT/current/webgpu" --angle-dir "$ANGLE" --timeout 30
+git worktree remove /tmp/podish-attrib-baseline
+```
+
+（实际单点 WebGPU 对照先于软件运行；复现目录应为空或使用新的 out 路径。）
+
+#### 软件路径：时间线与 marker
+
+所有时间为 harness 发起页面启动后的 T+ 秒，marker 的 guest 日志正文保持原样。
+
+| 观察项 | 基准 b7300a1e（Host） | 当前 bfcccbd3（Tunnel） |
+|---|---|---|
+| publish（成功一次） | 101 s | 77 s |
+| `ATTRIB_RUN_LOOP_STARTED` | 0.268 | 0.267 |
+| init starting service 'netd' | 10.269 | 10.321 |
+| `ATTRIB NETD=running` | 10.971 | 11.006 |
+| eth0 | 12.214 `ifconfig: socket 2 0: Address family not supported by protocol`；12.576 `Device "eth0" does not exist.` | 12.195 `inet addr:10.88.0.2 Mask:255.255.255.0`；12.196 `UP RUNNING MTU:1280` |
+| 首次 dumpsys | 12.870 `Can't find service: connectivity` | 12.909 同报错 |
+| 首次可见 ConnectivityService dump | 93.496 `Active default network: none` | 95.527 `Active default network: none` |
+| 首次 pre-watchdog rename | 122.487 | 124.396 |
+| 首次 watchdog rename | 162.700 | 163.649 |
+| guest 确认完整 watchdog 文件存在 | 169.273 | 170.550 |
+| 最后一次得到 default network dump | 868.093 `none` | 891.290 `none` |
+| Ethernet CONNECTED marker | 0（141 次 dumpsys） | 0（140 次 dumpsys） |
+| 最后一次 netd/boot_completed 采样 | 894.116 `netd=running boot_completed=` | 896.351 `netd=restarting boot_completed=` |
+| boot_completed=1 采样 | 0/85 | 0/85 |
+| 首帧 marker | 0，900.002 s 截止 | 0，900.002 s 截止 |
+| canvas 截图 | 8/8 RGB 所有像素为 (0,0,0) | 8/8 RGB 所有像素为 (0,0,0) |
+| console error / pageerror | 0 | 0 |
+| guest 确认不同 watchdog 文件数 | 6 pre / 6 full | 6 pre / 6 full |
+
+首个 watchdog rename 与随后 `-f` 检查记录的实际文件：
+
+```text
+# baseline
+T+122.487 ... newpath='/data/system/dropbox/system_server_pre_watchdog@1796847866084.txt.gz'
+T+162.700 ... newpath='/data/system/dropbox/system_server_watchdog@1796847906298.txt.gz'
+T+169.273 WATCHDOG_FILE: ATTRIB WATCHDOG_FILE /data/system/dropbox/system_server_watchdog@1796847906298.txt.gz
+# current
+T+124.396 ... newpath='/data/system/dropbox/system_server_pre_watchdog@1796848769433.txt.gz'
+T+163.649 ... newpath='/data/system/dropbox/system_server_watchdog@1796848808685.txt.gz'
+T+170.550 WATCHDOG_FILE: ATTRIB WATCHDOG_FILE /data/system/dropbox/system_server_watchdog@1796848808685.txt.gz
+```
+
+两侧日志均记录 13 次 init starting netd；基准、当前分别 141/140 次 dumpsys 返回、82/83 次记录 `Active default network: none`。未取得 watchdog 压缩文件的内容/堆栈，仅确认文件确实存在；本实验不定位 watchdog 的具体根因。
+
+#### WebGPU 路径：同一个 TypeError 已存在于基准
+
+两侧用完全相同的 `/private/tmp/podish-readback-commit.KuL5mm/module-0051`（mjs SHA-256 `5f79dcef845d9ff9e97b81560d72abba50eca9de0b2dc2fee9968b191b5f454a`，wasm `4c707f8a1d7d892e416da015536eada2030788c5fdd2904d4595b39f8b6d55d3`）。基准 T+0.251 s、当前 T+0.199 s 均有相同报错（仅端口不同），与 §7.7 的栈定位相同：
+
+```text
+ANGLE GPU display initialization failed TypeError: Cannot read properties of undefined (reading 'features')
+    at _wgpuAdapterHasFeature (.../angle-webgpu/angle-webgpu.mjs:5280:22)
+    at .../angle-webgpu/angle-webgpu.wasm:wasm-function[8507]:0x1e3b23
+ATTRIB_START_ERROR Error: Android WebGPU display initialization failed
+```
+
+未进入 run loop；基准 1.058 s、当前 1.039 s 终止该单点测试。确认该错误在本次网络改动前即可复现。
+
+#### 证据目录与收尾
+
+`/tmp/podish-browser-attrib/` 保存共用 harness、fixture/hash、`comparison.json`（包括每张 canvas 的像素极值、具体 watchdog 文件名及时间戳）以及：
+
+- `baseline/`、`current/` 各有 `publish.log`、`boot.log`、`publish/browser-abi-manifest.json`；
+- `<side>/software/{config.json,console.log,markers.log,result.json,final.png,canvas.png,canvas-*s.png}`；
+- `<side>/webgpu/{config.json,console.log,markers.log,result.json,final.png,canvas.png}`；
+- 基准首次缺锁的失败日志 `baseline/publish-lock-missing.log`。
+
+已移除基准 worktree，未修改生产代码。归因实验支持将完整 Android framework / 显示启动缺口从 P0 Tunnel 数据面中单独跟踪。
