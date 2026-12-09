@@ -53,9 +53,12 @@
         <PodishNetstackStaticLibPath Condition="'$(PodishNetstackTarget)' == ''">..\Fiberish.Netstack\target\release\$(PodishNetstackLibName)</PodishNetstackStaticLibPath>
     </PropertyGroup>
 
+    <!-- .NET 12 optimized NativeAOT publish skips the full Build target.
+         Prepare RID-specific archives before publish even on that path. -->
     <Target Name="PrepareNativeAotDependencies"
-            BeforeTargets="Build"
-            Condition="'$(DesignTimeBuild)' != 'true' and '$(PublishAot)' == 'true' and '$(RuntimeIdentifier)' != ''">
+            BeforeTargets="Build;PrepareForPublish"
+            Condition="'$(DesignTimeBuild)' != 'true' and '$(NoBuild)' != 'true' and '$(PublishAot)' == 'true' and '$(RuntimeIdentifier)' != ''">
+        <Message Text="Preparing NativeAOT dependencies for $(RuntimeIdentifier)..." Importance="High"/>
         <MSBuild Projects="..\Fiberish.X86\Fiberish.X86.csproj"
                  Targets="BuildNativeLib"
                  BuildInParallel="false"
