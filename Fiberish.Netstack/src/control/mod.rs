@@ -4,6 +4,7 @@ mod h2;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod native_probe;
 mod noise;
+mod session;
 
 use zeroize::Zeroizing;
 

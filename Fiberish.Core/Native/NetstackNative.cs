@@ -58,6 +58,35 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_control_codec_self_test")]
     internal static partial int ControlCodecSelfTest();
 
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_start")]
+    internal static unsafe partial nuint ControlStart(byte* identity, nuint identityLen, byte* controlPublic,
+        byte* auth, nuint authLen, byte* authority, nuint authorityLen, byte* hostname, nuint hostnameLen);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_init_copy")]
+    internal static unsafe partial int ControlInitCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_public_copy")]
+    internal static unsafe partial int ControlPublicCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_private_copy")]
+    internal static unsafe partial int ControlPrivateCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_poll")]
+    internal static unsafe partial int ControlPoll(nuint handle, int transport, byte* input, nuint inputLen,
+        byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_netmap_copy")]
+    internal static unsafe partial int ControlNetmapCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_error_copy")]
+    internal static unsafe partial int ControlErrorCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_auth_url_copy")]
+    internal static unsafe partial int ControlAuthUrlCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_stop")]
+    internal static partial int ControlStop(nuint handle);
+
     [LibraryImport(LibName, EntryPoint = "fiber_wg_self_test")]
     internal static partial int WgSelfTest();
 

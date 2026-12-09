@@ -25,6 +25,7 @@ pub(super) struct Response {
     pub ended: bool,
 }
 pub(super) struct H2Client {
+    authority: String,
     incoming: Vec<u8>,
     outgoing: Vec<u8>,
     early_checked: bool,
@@ -42,10 +43,14 @@ pub(super) struct H2Client {
 }
 impl H2Client {
     pub fn new() -> Self {
+        Self::with_authority("localhost:18443")
+    }
+    pub fn with_authority(authority: &str) -> Self {
         let mut outgoing = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
         // SETTINGS_ENABLE_PUSH=0. Default max frame 16KiB, header table 4096.
         outgoing.extend(frame(4, 0, 0, &[0, 2, 0, 0, 0, 0]));
         Self {
+            authority: authority.to_owned(),
             incoming: vec![],
             outgoing,
             early_checked: false,
@@ -71,6 +76,11 @@ impl H2Client {
     pub fn response(&self) -> Option<&Response> {
         self.response.as_ref()
     }
+    pub fn consume_response_bytes(&mut self, count: usize) {
+        if let Some(r) = self.response.as_mut() {
+            r.body.drain(..count);
+        }
+    }
     pub fn request(&mut self, path: &str, body: &[u8]) -> Result<()> {
         if !self.settings || self.response.as_ref().is_some_and(|r| !r.ended) {
             return Err("H2 not ready or stream active".into());
@@ -93,7 +103,7 @@ impl H2Client {
         for (n, v) in [
             (":method", "POST"),
             (":scheme", "https"),
-            (":authority", "localhost:18443"),
+            (":authority", &self.authority),
             (":path", path),
             ("content-type", "application/json"),
             ("content-length", &length),
