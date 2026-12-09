@@ -91,7 +91,7 @@ internal sealed unsafe partial class AngleDevice
         return (int)bytes;
     }
 
-    private GuestMemory.ResidentInput? TryBorrowTightTextureInput(Context context, GuestMemory guest,
+    private GuestMemory.PinnedResidentInput? TryBorrowTightTextureInput(Context context, GuestMemory guest,
         ulong address, int length)
     {
         // The byte count alone cannot distinguish all pixel-store layouts.
@@ -99,7 +99,33 @@ internal sealed unsafe partial class AngleDevice
             (GetInteger(GL_UNPACK_ROW_LENGTH) != 0 || GetInteger(GL_UNPACK_SKIP_ROWS) != 0 ||
              GetInteger(GL_UNPACK_SKIP_PIXELS) != 0))
             return null;
-        return guest.TryBorrowResidentInput(address, length, contiguous: true);
+        return guest.TryPinContiguousResidentInput(address, length);
+    }
+
+    private int ReadPixels(Context context, nint proc, GlesArgs a, GuestMemory guest)
+    {
+        var buffered = context.Version >= 3 && GetInteger(PixelPackBufferBinding) != 0;
+        var size = buffered ? 0 : PixelBytes(context, a[2], a[3], 1, a[4], a[5], pack: true);
+        var address = a.Pointer(6);
+        var read = (delegate* unmanaged[Cdecl]<int, int, int, int, uint, uint, void*, void>)proc;
+        if (!buffered && size >= GuestMemory.ResidentInputThreshold)
+        {
+            using var output = guest.TryPinContiguousResidentOutput(address, size);
+            if (output != null)
+            {
+                read((int)a[0], (int)a[1], (int)a[2], (int)a[3], a[4], a[5],
+                    (void*)output.Segments[0].Pointer);
+                return 0;
+            }
+        }
+        var bytes = buffered ? null : guest.Output(address, size);
+        fixed (byte* ptr = bytes)
+        {
+            read((int)a[0], (int)a[1], (int)a[2], (int)a[3], a[4], a[5],
+                buffered ? (void*)(nuint)address : ptr);
+            guest.WriteOutput(address, bytes, size);
+        }
+        return 0;
     }
 
     private int StateCount(uint name) => name switch
