@@ -386,6 +386,41 @@ mod tests {
         assert_eq!(a.encapsulate(&[0; 20], &mut x), (ERR_PACKET, 0));
     }
     #[test]
+    fn handshake_mac_and_persistent_keepalive() {
+        let secret_a = StaticSecret::from([11; 32]);
+        let secret_b = StaticSecret::from([22; 32]);
+        let mut a = Peer::new(
+            [11; 32],
+            *PublicKey::from(&secret_b).as_bytes(),
+            None,
+            25,
+            1,
+        )
+        .unwrap();
+        let mut b =
+            Peer::new([22; 32], *PublicKey::from(&secret_a).as_bytes(), None, 0, 2).unwrap();
+        let p = packet(false, 20, 1);
+        let mut x = [0; WIRE_CAP];
+        let mut y = [0; WIRE_CAP];
+        assert_eq!(a.encapsulate(&p, &mut x), (HANDSHAKE, 148));
+        let mut bad = x;
+        bad[116] ^= 1; // mutate the handshake MAC1
+        assert!(b.decapsulate(&bad[..148], &mut y).0 < 0);
+        let (rc, n) = b.decapsulate(&x[..148], &mut y);
+        assert_eq!((rc, n), (NETWORK, 92));
+        let (rc, n) = a.decapsulate(&y[..n], &mut x);
+        assert_eq!((rc, n), (NETWORK, 32));
+        assert_eq!(b.decapsulate(&x[..n], &mut y), (DONE, 0));
+        MockClock::advance(Duration::from_secs(25));
+        assert_eq!(a.tick(&mut x), (NETWORK, 32));
+        assert_eq!(b.decapsulate(&x[..32], &mut y), (DONE, 0));
+        assert_eq!(
+            a.encapsulate(&packet(true, MTU + 1, 9), &mut x),
+            (ERR_SIZE, 0)
+        );
+    }
+
+    #[test]
     fn lost_handshake_timer_retry_and_rekey() {
         let (mut a, mut b) = peers().unwrap();
         let p = packet(false, 20, 1);

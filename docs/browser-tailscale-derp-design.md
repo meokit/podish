@@ -1586,3 +1586,117 @@ sh "$D/run-native.sh"
 ```
 
 证据：`/tmp/podish-derp-session/`，含 upstream 源码版本/hash、cargo tree / Rust unit、wasm 体积清单、publish/audit、`chrome-public/` 原始 result/summary/console/screenshot、两套 Browser 回归、Native summary/guest/log/screenshot。未记录私钥、共享密钥或实际 ClientInfo 明文。
+
+## 9. WireGuard 引擎选型与 packet-only 边界（2026-12-10）
+
+**选型：固定 BoringTun 0.7.1（带一处 Emscripten 时间源兼容补丁），不自研 WireGuard。** 本步仅住在独立 packet engine / debug 自检中，不接 DERP SendPacket、真实 tailnet、控制面或 Android guest route。wire 兼容性由 BoringTun 实现承担，并以下文独立 Go 实现互操作实测。
+
+### 9.1 选型与构建证据
+
+- BoringTun crate 0.7.1，BSD-3-Clause；crate metadata 指向 upstream `051c9d47dc9c5cb36e461b7d36dcd673820dc98b`（2026-05-01，Prepare 0.7.1），查询时 [GitHub repo](https://github.com/cloudflare/boringtun) archived=false，pushed_at=2026-06-29。上游 README 特别提示 master 正在重构，建议使用 crates.io 发布版；因此固定发布版本、保留 license/lock，不以 master 漂移依赖。维护风险：需要追踪安全更新、上游 Emscripten 支持与本地适配 diff；不声称有稳定发布节奏。
+- `boringtun::noise::Tunn` 的 `encapsulate`、`decapsulate`、`update_timers` 无真实 socket/TUN/线程依赖，输出明确 action。默认 features=[]，不启用 device、FFI、JNI。**不是完全无 C 依赖**：Rust 引擎使用 ring 0.17.14 的 C/ASM 后端（WASM 编译 C），也使用 RustCrypto；这与原先“纯 Rust 实现”描述有区别。已验证现有 emcc 能编译、链接。
+- `update_timers` 由 owner 显式调用，但内部自己读单调时钟，不能传任意 now_ms；所以 C ABI 采用 `tick(handle,out,cap,out_len)`，不伪造 unused now 参数。测试用 BoringTun 自带 `mock-instant` dev feature 推进时间，正式 wasm 依赖树无 mock-instant。无后台轮询或真实 UDP socket。
+- 候选原版独立静态库 spike 经现有 `build_netstack_wasm.py` 参数编译成功（5.06 s）；第一次因 Emscripten 空 frozen cache 缺 `sysroot_install.stamp` 失败，复制正式工具链 cache 后通过。单独 C/Node 链接另缺 frozen cache 的 `libc-mt-debug.a`，不作引擎不兼容结论，改走正式发布。
+- 原版完整 Browser 发布/**37/37** 共享内存审计通过（75 s），但真实 Chrome 初始化 Tunn **失败**：
+
+```text
+panicked at .../boringtun-0.7.1/src/sleepyinstant/unix.rs:29:41:
+called `Result::unwrap()` on an `Err` value: EINVAL
+panic in a function that cannot unwind
+Aborted()
+```
+
+原因是 wasm32-unknown-emscripten 被归入 unix 非 mac/freebsd 的 `CLOCK_BOOTTIME` 路径，而 Emscripten 不支持该 clock ID。本地 vendor 从发布 crate 保留源/许可证，唯一 Rust source diff 是在 `sleepyinstant/unix.rs` 的两条 cfg 中加入 emscripten，使其与 macOS 一样走 `CLOCK_MONOTONIC`。不改密码学、计时阈值、Native OS 或 guest clock 语义；README/未使用 FFI header 仅仓库格式化。通过 Cargo patch 指向 vendor，MSBuild incremental inputs 覆盖 vendor manifest/src。补丁后重新正式 publish **73 s**、audit **37/37**、真实 Chrome 双 peer/ABI 成功。稳定工具链参数保持原有 +atomics/+bulk-memory/+mutable-globals、build-std、非 legacy EH。与自研相比，上述可控时钟补丁明显小于实现/审计完整 Noise IK、AEAD、replay window 和 rekey；本步不再引入第二引擎。
+
+依赖树主要新增：boringtun 0.7.1 → ring 0.17.14、x25519-dalek 2.0.1、chacha20poly1305 0.10.1、blake2 0.10.6、hmac 0.12.1、portable-atomic、parking_lot、nix 0.31.4、tracing 等；沿用 rand_core/getrandom/curve25519-dalek/zeroize。完整 native/wasm tree 与 lock 已保存。对比 §8.5 同工具链 raw wasm：
+
+| 发布产物 | §8.5 B | 原版 BoringTun B（运行失败） | 补丁后 B | 最终增量 B |
+|---|---:|---:|---:|---:|
+| dotnet.native.*.wasm | 4,884,680 | 5,020,015 | 5,018,320 | **133,640** |
+| 全部 37 个 _framework/*.wasm | 29,754,624 | 29,899,671 | 29,897,976 | **143,352** |
+
+增量包括 crypto engine/wrapper 与 managed 自检，不称其全部为纯 crypto 增量。
+
+### 9.2 ABI 与 MTU 账本
+
+`Fiberish.Netstack/src/wg.rs`，独立 opaque peer，owner 按 peer 指定，未建立真实 routing/peer selection；未来 DERP envelope 的已验证 peer 身份作为选择依据。没有改 Tunnel/SAB/DERP ABI。
+
+```c
+int32_t fiber_wg_public_key(const uint8_t *local, uint8_t *out32);
+uintptr_t fiber_wg_peer_add(const uint8_t *local, const uint8_t *remote,
+                           const uint8_t *psk_or_null, uint16_t keepalive, uint32_t index);
+void fiber_wg_peer_destroy(uintptr_t peer);
+int32_t fiber_wg_encapsulate(uintptr_t peer,const uint8_t *ip,size_t len,
+                             uint8_t *out,size_t cap,size_t *written);
+int32_t fiber_wg_decapsulate(uintptr_t peer,const uint8_t *wire,size_t len,
+                             uint8_t *out,size_t cap,size_t *written);
+int32_t fiber_wg_tick(uintptr_t peer,uint8_t *out,size_t cap,size_t *written);
+```
+
+输出 action：0 Done；1 network wire；2/3 IPv4/IPv6 IP；4 握手 wire（原 IP **未消费**）；5 retry（无 wire，原 IP 未消费）；负数错误。明确要求 caller 保留原 IP 并仅在会话建立后重试，避免依赖 BoringTun 内部可能丢包的 256-packet 队列。输入 IP≤1280，wire/output cap=1312，预检输出容量避免 upstream panic。IPv4/IPv6 header/长度检查，low-order 公钥拒绝；没有将解密数据注入 guest，未来必须先按 peer 做 AllowedIPs/source policy 和正常生命周期/背压。私钥由受信任 owner 提供，不经 JSExport 入参；自检生成临时密钥、无私钥日志，暂未做真实持久 identity 策略。
+
+按 [WireGuard 官方 protocol](https://www.wireguard.com/protocol/) data message 16 B header + 16 B tag 与 16 B padding；BoringTun 0.7.1 `noise/session.rs::format_packet_data` 原实现没有自动 padding，本 wrapper 补零至 16 的倍数（不超过 1280），解封按内层 IP length 截断。两种内层 IP 版本的 WG overhead 一样；不额外重复计算内层 IP header。经 DERP 时在 WG datagram 外加 32 B peer pub + 5 B DERP header（[DERP upstream](https://github.com/tailscale/tailscale/blob/fbe5a0312bceb87930aea69953fd1ba3982b3890/derp/derp.go#L25-L28) MaxPacketSize=64 KiB；FrameSendPacket 为 32 B dest key + packet）。
+
+| 原始 IP | padding | WG data 实测 | DERP 完整 frame（计算） |
+|---|---:|---:|---:|
+| IPv4 最小 20 B | 12 | 64 | 101 |
+| IPv6 最小 40 B | 8 | 80 | 117 |
+| IPv4 1280 B | 0 | 1312 | 1349 |
+| IPv6 1280 B | 0 | 1312 | 1349 |
+| 1281 B | — | 拒绝 | — |
+
+若假想直接 UDP transport，外层 IPv4+UDP 28 B → 1340 B；外层 IPv6+UDP 48 B → 1360 B。Browser 使用 WSS/TLS/TCP，不依赖一个物理 UDP datagram，真实 DERP packet 上限 65536 B，1312 B 明显低于上限；wireguard-go `MessageTransportHeaderSize=16`、`MessageTransportSize=32`、默认 `MaxSegmentSize=(1<<16)-1`、`MaxContentSize=MaxSegmentSize-32`（其特定平台有不同值），均足够本路径。**保留 guest MTU 1280**，不进一步降低。现有 tunnel 1536 slot 只运内层 IP，不承担 WG/DERP overhead；现有 DERP raw ring 2 MiB，亦无需变动。
+
+### 9.3 同进程与独立实现自验证
+
+真实 Chrome 的 Rust A/B 握手、双向 IPv4/IPv6 最大/最小包与 .NET C ABI 自检：
+
+```text
+PASS WireGuard dual-peer IK handshake=148/92/32 v4min=64 v6min=80 v4max=1312 v6max=1312 mtu=1280 oversize=rejected ABI=ok tick=ok
+Playwright assertion PASS (worker ready, WireGuard dual-peer and C ABI)
+```
+
+无 console/page error。Rust **18/18**（含原15）：
+- 双 peer 正常握手，双向边界与逐字节校验；IPv4/IPv6 1281 拒绝、小输出 buffer/非法 header 拒绝。
+- 乱序的两个合法 data 均接受，旧包 replay 拒绝、修改 data tag 拒绝、修改握手 MAC1 拒绝，未损害原合法包随后接收。
+- 丢初始 148 B 握手，重复 IP 返回 retry、不消费，mock clock 推进 6 s → tick 发起重试；建立后推进 120 s → rekey，完成新握手后继续解包；persistent keepalive 25 s → 32 B 空认证 transport，正确消费。测试 time mock 非产品 feature。
+
+跨实现：`tests/native/wireguard-cross`，Go 1.25.6，正式上游 `golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee` 的真实 `device.NewDevice`。使用该实现的 ChannelTUN / ChannelBind fixture 做纯内存 I/O，不需真实网络/OS TUN/管理员；Go cgo 调用本仓库 Native dylib 的实际 C ABI，双方独立生成密钥、Go 自己实现 WireGuard crypto，非第二个 BoringTun：
+
+```text
+PASS cross-implementation Rust BoringTun <-> wireguard-go handshake=148/92/32 rustIP=32 rustWire=64 goIP=32 goWire=64 payloads=identical in-memory bind/TUN
+```
+
+只验证协议互操作，不宣称 OS TUN/UDP、真实 Tailscale tailnet 互通。
+
+### 9.4 最终回归与后续边界
+
+- Rust 18/18（包括 3 条 WG 定向测试）；.NET 152/152；共享内存 37/37。
+- 最终 publish 同一 Chrome 的 `netstack-tunnel-sab.py`：`Playwright assertion PASS (A/B, pressure, stop, no console errors)`；旧 `derp-transport.py` 全部断言 PASS；真实 `derp-session.py` 公网 ServerInfo=`{"version":2}`，四次 RTT 259.410 / 229.450 / 295.445 / 227.645 ms，KeepAlive T+64.977 s 后第4次成功，invalid Box 拒绝，未改变原 ABI。
+- Native 实机首轮 **19/19 PASS (139.46s)**，含 VALIDATED、DNS 440/523 ms OK、HTTP 532 ms ret=204、HTTPS 771 ms ret=204，人工核对 WebView 两张实际页面截图。使用 §7.12 未放大 fixture，产品 Native Nat 不变。
+- 跨实现 harness 最终用 patched Native release dylib 重建/复跑，仍为上述 PASS。Go 仅测试依赖，未引入 Browser 运行时。
+
+后续还缺：代码侧（1）持久授权 identity/peer lifecycle、AllowedIPs、实际 scheduler tick 与 session/DERP packet pump；（2）控制面/netmap、peer 选择与 exit node/DNS 路由语义，以及 Browser suspend/resume 下时钟/重连资格验证；基础设施侧（3）合法可用的 tailnet/headscale、节点凭据及受控制的对端/出口。当前没有 tailnet 连接、没有实际 WG-over-DERP 转发、没有 guest route 变更。
+
+复现（沿用 §7.12 环境，输出目录须为新目录）：
+
+```sh
+D=/tmp/podish-wg-spike
+CHROME='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+cargo +stable test --locked --manifest-path Fiberish.Netstack/Cargo.toml
+cargo +stable tree --locked --manifest-path Fiberish.Netstack/Cargo.toml --target wasm32-unknown-emscripten -e normal
+python3 Podish.Browser/scripts/shared_toolchain.py --root /private/tmp/podish-formal-cache.0QIfey --jobs 4 publish --out "$D/publish"
+python3 tests/browser/wireguard-self-test.py "$D/publish/wwwroot" --chromium "$CHROME" --out "$D/chrome-wg-final"
+python3 tests/browser/netstack-tunnel-sab.py "$D/publish/wwwroot" --chromium "$CHROME" --out "$D/tunnel"
+python3 tests/browser/derp-transport.py "$D/publish/wwwroot" --chromium "$CHROME" --out "$D/derp-transport"
+python3 tests/browser/derp-session.py "$D/publish/wwwroot" --chromium "$CHROME" --out "$D/derp-session"
+F='FullyQualifiedName~PrivateEgressNatTests|FullyQualifiedName~NetControlPlaneTests|FullyQualifiedName~ContainerRuntimeServiceDnsTests|FullyQualifiedName~NetstackSocketOptionTests|FullyQualifiedName~TunnelNetstackTests|FullyQualifiedName~BrowserSchedulerIrqTests|FullyQualifiedName~PosixTimerTests|FullyQualifiedName~VirtualFDsTests|FullyQualifiedName~AndroidDeviceConfigTests|FullyQualifiedName~AndroidBrowserBootPropertiesTests'
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --filter "$F"
+sh "$D/run-native.sh"
+cargo +stable build --release --locked --manifest-path Fiberish.Netstack/Cargo.toml
+LIB="$PWD/Fiberish.Netstack/target/release"
+(cd tests/native/wireguard-cross; CGO_LDFLAGS="-L$LIB -lfiberish_netstack -Wl,-rpath,$LIB" go build -o "$D/go-cross-final" .)
+DYLD_LIBRARY_PATH="$LIB" "$D/go-cross-final"
+```
+
+证据根目录 `/tmp/podish-wg-spike/`：candidate 静态库与 build/link 日志、upstream metadata、`boringtun-clock.patch`、原版失败的 `publish-unpatched/` / `chrome-wg/`、最终 publish/audit 与 `chrome-wg-final/`、wasm-before/unpatched/after JSON、Rust tests/native/wasm cargo tree、Go cross 最终日志、全部 Browser 与 Native 回归原文和截图。测试只在显式入口执行，不进入产品启动。
