@@ -98,6 +98,8 @@ JS 宿主传输层 (主线程或专用 net-worker，绝不放进阻塞中的 Ems
    - 控制信令（建连 WebSocket、发送 DERP/Control 二进制块、连接关闭/错误回调）采用独立轻量 opcode，避免与 `QueuePacket` 终端/输入字节混流阻塞。
 3. **调度器协作唤醒**：JS 收到 WS 二进制帧写入 Rx 环后 `Atomics.notify` 触发 `IrqNetEvent`，唤醒 Fiberish 调度器与 `LoopbackNetNamespace.PollPump`，由 `NetstackSocketInode` 通知对应 guest socket 的 `POLLIN`/`POLLOUT`。
 
+**P0 已验证的桥接边界（§7.6）：** 共享侧车采用两个固定槽位 SPSC IPv4 包环，不与终端/HTTP RPC 环混流；`IRQ_TUNNEL`（bit 8）由宿主用于 ingress、egress 腾出空间和 stop，`IRQ_TUNNEL_OUTPUT`（bit 9）用于 worker 向页面报告 egress。空闲诊断泵复用 `interrupt-controller.waitSync` 的同步阻塞，不创建线程或使用 Asyncify；页面用异步 IRQ wait，不阻塞 UI。此处已验收的是独立内存隧道/哑反射器，后续仍需接入实际 guest 调度器、定时期限和协议传输（不是现有 guest 已联网）。
+
 ### 4.4 Rust 网络栈与协议模块划分
 
 1. **保留兼容 Native**：`Fiberish.Netstack` 保持现有 `Loopback::new(Medium::Ip)` 路径不变，供原生 `--network private` 既有测试与容器继续使用。
@@ -573,3 +575,84 @@ Passed!  - Failed:     0, Passed:    24, Skipped:     0, Total:    24, Duration:
 原始发布日志、两个成功审计 manifest、Chrome 成功及失败截图、控制台、尺寸与 Native 测试日志均保留于 `/tmp/podish-browser-netstack-p0/`（最终证据在 `netstack-new-eh-browser/`）。已在 Browser CI 的正式发布步骤前增加固定 Rust 版本与组件安装；本地已验收正式发布及 Playwright，未运行远端 CI。
 
 结论：§6.1 中现有 smoltcp/std 的完整 Browser 静态链接、现有隧道 ABI 的 P/Invoke、真实 Chrome 运转与共享 ABI 审计现已核实。后续下一步仍为 P0 的 JS 本地哑管道、SAB/IRQ 调度及背压验证；密码学 crate、COEP 外部响应、真实网络与吞吐未验证。
+
+### 7.6 SAB 隧道双向泵与真实 JS 主动 IRQ 唤醒（2026-12-10）
+
+**P0 第三步通过。** 基线 `467bba51`（§7.5 已验收 Browser 静态隧道 ABI）；本步未修改 Rust、Native 私网、guest 策略门或 Tailscale/WebSocket/加密。使用相同 macOS arm64 共享工具链及真实 Chrome 158.0.8127.108。
+
+#### 实现边界与 ABI
+
+- [tunnel-sab.mjs](../Podish.Browser/frontend/public/tunnel-sab.mjs) 采用现有 `sab-ring.mjs` 的 4×i32 header 风格（偏移 0/4/8/12：读游标、写游标、拒绝写次数、reserved）。两个独立 SAB：ingress（JS 主线程生产、WASM worker 消费）、egress（WASM worker 生产、JS 主线程消费）。每环 **16 槽**，槽大小 1,540 B = 4 B length + 1,536 B payload，容纳测试 MTU 1280；单环 24,656 B，两环 49,312 B。独立 control SAB 5×i32（stop、waiting、wait 调用次数、匹配 IRQ 且实际 wait 返回 ok 的次数、最后一次匹配等待的微秒数），共新增 49,332 B sidecar 存储。
+- 读/写游标为 uint32 单调（模 2^32），槽号 mod 16，生产者先复制数据与长度，再 `Atomics.store` 发布写游标；消费者复制整包后才发布读游标。不用 mutex、自旋或无界队列。满环写返回 `-4`、超槽容量/空包写返回 `-7`，均累加对应环的 dropped（**拒绝写尝试**，是否重试由调用方选择）。短读返回 `-7` 且不消耗、不截断。
+- [BrowserSabInterop.cs](../Podish.Browser/BrowserSabInterop.cs) 与 [podish-worker.mjs](../Podish.Browser/frontend/public/podish-worker.mjs) 增加从/向 WASM heap 拷贝整包、检查 egress 空位和停止标志、同步等待的 JSImport。独立 IRQ bit8/bit9 用同一个 [interrupt-controller.mjs](../Podish.Browser/frontend/public/interrupt-controller.mjs) seq/flags，不抢占现有 HTTP、日志、终端或 timer bits。
+- [BrowserExports.TunnelPump.cs](../Podish.Browser/BrowserExports.TunnelPump.cs) 的 `RunTunnelPump(bool seedEcho)` 在空闲 owner worker 创建 10.64.0.2/24、MTU 1280 单一诊断 namespace。每轮有界 intake → `fiber_netns_tunnel_rx` → `fiber_netns_poll` → `fiber_netns_tunnel_tx` → SAB egress。若 Rust RX 返回 -4，保留一个尚未接受的包、统计 backpressure，poll 后根据进度/IRQ 再尝试；egress 满不继续取 ingress 或从 Rust dequeue，以免已取出的包被丢弃；无进展则等待。退出时销毁 namespace，返回诊断计数。此实现仅运行独立 ICMP 诊断，不与 guest run loop 同时运行、不处理实际 socket 定时期限。
+- [worker-client.js](../Podish.Browser/frontend/src/worker-client.js) 的 `startTunnelPump(seedEcho)` 只在没有活跃诊断泵时启动，重置闲置环/control 后通过已有 invoke 启动 JSExport；返回的 Promise 在 managed pump 停止时才 resolve。停止用 `stopTunnelPump()` 写入独立 control stop flag 并 signal `IRQ_TUNNEL`，**不**向已阻塞 worker 发送另一个 JSExport 消息。重复 start 仅在前一次结束后允许；stop 为取消（测试先 drain，待发送包/剩余 ingress 不保证在 stop 后继续处理）。`writeTunnelPacket/readTunnelPacket/waitForTunnelOutput/tunnelStats` 是宿主侧边界；哑反射逻辑仅在测试脚本内。
+
+#### 阻塞及唤醒证明
+
+无包或背压停滞时，.NET 进入 `WaitForTunnelInterrupt()` → worker import `waitForTunnelInterruptSync()` → `interruptController.waitSync(IRQ_TUNNEL,-1)` → **`Atomics.wait(i32, IRQ_SEQ_INDEX=0, seq, waitTimeoutMs)`**。原有 waitSync 按 100ms 阻塞切片检查 IRQ，不会在切片超时后返回托管 pump 做轮询。页面写入 ingress 后 `signal(IRQ_TUNNEL)`：OR flags、增加 seq、`Atomics.notify(i32,0)`；页面每次消费 egress 也 signal bit8 以释放背压；stop 同理，与队列是否满无关。worker 发布 egress 后 signal bit9，页面用控制器的 `Atomics.waitAsync`（不支持时原有异步 timer fallback），不阻塞主线程，mask 将两个方向分开。
+
+本步在 waitSync 增加可选 observer，仅对**实际 `Atomics.wait` 返回 `ok` 且匹配 bit8** 的等待累加 notified；已 pending 或竞态返回 `not-equal` 不计入。lastWaitUs 为整个对应同步等待调用的实测耗时。B 测试先要求 worker WAITING=1、空环且 wait 调用次数在约 25ms 内不变，然后由页面写位/发 IRQ；在读取回复（会额外 signal freed capacity）之前断言 notified 增长。这比只检查回包成功更严格，证明不是靠 pending IRQ 或超时轮询完成。
+
+#### 真实浏览器结果
+
+[tests/browser/netstack-tunnel-sab.py](../tests/browser/netstack-tunnel-sab.py)使用正式发布的 wwwroot、现有 CoopCoepHandler/worker-client，保存 JSON、截图、console log，并断言无 console error/pageerror。
+
+- **场景 A**：冻结 ABI 没有 raw outbound IP 注入/ICMP 发起 socket，故使用任务允许的“pump 自发一包”方式：managed 构造合法 43 B Echo Request（源 10.64.0.2、目的 10.64.0.1、payload `sab-tunnel-echo`），直接从 managed 写 egress；测试 JS reflector 仅交换两 IPv4 地址并计算 IPv4 checksum，保留 ICMP 类型与 checksum，写回 ingress。Rust/smoltcp 生成真正 Echo Reply，由 managed 在 TX drain 时校验 IP 头/地址、双 checksum、ICMP id/seq/payload，JS 再独立校验并原样反射 Reply（无下一包）。不将 JS 伪造 Echo Reply 计作成功。
+- **场景 B**：页面在上述稳定 idle wait 后独立构造 request，直接写 ingress 及 IRQ，检查实际 Atomics wait wake 计数和 1s 内有效 reply；无 worker postMessage、guest 定时器或忙等。
+- **压力**：不消费 egress 直至两个环均 16/16，worker 进入阻塞；再写一包返回 -4，拒绝计数 +1。恢复消费后，32 个被接受的包全部按序校验，无 egress drop，停机无 pending。Node 单测另外覆盖两个方向的满环、oversize、FIFO 槽位回绕、短读保留与停止/等待 telemetry。Native Rust 本次未达到内部 -4（rxBackpressure=0）。
+
+最终一轮原始 console 行：
+
+```text
+PASS A reflector {"bytes":43,"reflectedRttMs":0.934999942779541}
+PASS B JS notify {"idleObservedMs":25.90999984741211,"workerWaitMs":26.145,"responseMs":0.1700000762939453,"notifiedBefore":0,"notifiedAfter":1}
+PASS N=100 {"count":100,"elapsedMs":2.6650002002716064,"averageMs":0.02640000104904175,"p95Ms":0.04500007629394531,"maxMs":0.20000004768371582,"packetsPerSecond":37523.44933775554}
+PASS tunnel-pump rx=135 tx=134 seedReply=1 rxBackpressure=0 txBackpressure=4 pending=0
+Playwright assertion PASS (A/B, pressure, stop, no console errors)
+```
+
+同一成功发布复用、共 5 次独立 Chrome 启动（未重复发布），全部 A/B/pressure/stop PASS：
+
+| Run | A 反射 RTT (ms) | B worker wait (ms) | B JS→reply (ms) | N=100 elapsed (ms) | mean RTT (ms) |
+|---|---:|---:|---:|---:|---:|
+| chrome | 0.870 | 26.105 | 0.150 | 2.570 | 0.02550 |
+| chrome-2 | 0.885 | 26.390 | 0.160 | 2.680 | 0.02655 |
+| chrome-3 | 0.875 | 27.230 | 0.155 | 2.695 | 0.02675 |
+| chrome-4 | 0.895 | 25.915 | 0.145 | 2.625 | 0.02615 |
+| chrome-final | 0.935 | 26.145 | 0.170 | 2.665 | 0.02640 |
+
+每次 B notified 均从 0→1，未依赖 100ms wait 切片超时；每次压力均 32 accepted/1 rejected、egress dropped=0、managed txBackpressure=4、pending=0。100 个请求逐个验证 ICMP payload/identifier/sequence 往返，粗测 37,106–38,911 RTT/s；仅为同机器、同浏览器、短包、内存内同步/异步桥接时间，不代表最大吞吐、真实公网、加密或 guest app 延迟。JSON 保留每个 RTT 样本。
+
+#### 发布、Native 回归及复现
+
+先在 §7.5 旧 wwwroot 的 APFS 副本覆盖本次三个 public JS 模块，复用旧 WASM `RunTunnelSelfTest`（PASS），避免反复发布进行 JS 迭代。第一次正式 publish 在 21 s 失败于旧 StaticWebAssets manifest 仍引用 Vite 已替换的 hash 文件：
+
+```text
+No file exists for the asset at either location '/Users/jiangyiheng/repos/x86emu-android13/Podish.Browser/wwwroot/assets/AndroidDevices-C3Z4RgkG.js' or 'wwwroot/assets/AndroidDevices-C3Z4RgkG.js'.
+```
+
+将 `Podish.Browser/obj/1.5m/browser-sync/Release/net12.0/` 下已忽略的 `staticwebassets*`、`*.dswa.cache.json`、`swae.*` 中间产物移至外部诊断目录（未修改构建代码/锁），同参数重试正式 publish **60 秒**成功。共享审计仍为 37/37（独立复跑也 PASS）。
+
+| 未压缩产物 | §7.5 baseline | 本节最终产物 | 增量 |
+|---|---:|---:|---:|
+| dotnet.native.*.wasm | 4,830,807 B | 4,830,807 B | 0 B |
+| 全部 framework *.wasm | 29,576,351 B | 29,593,343 B | **16,992 B** |
+
+Native `TunnelNetstackTests|PrivateEgressNatTests`：`Passed!  - Failed:     0, Passed:    24, Skipped:     0, Total:    24, Duration: 1 s - Fiberish.Tests.dll (net12.0)`；Node tunnel-sab + 旧 worker-output-irq 单测 3/3。
+
+```sh
+export TOOLCHAIN=/private/tmp/podish-formal-cache.0QIfey
+export OUT=/tmp/podish-browser-tunnel-sab
+# 正式 publish 使用新输出路径，复用已发布 wwwroot 时只运行测试。
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" --jobs 4 publish --out "$OUT/publish"
+python3 tests/browser/netstack-tunnel-sab.py "$OUT/publish/wwwroot" \
+  --chromium "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --out "$OUT/chrome-final"
+python3 Podish.Browser/scripts/audit_shared_browser.py "$OUT/publish/wwwroot" --out "$OUT/final-audit.json"
+node --test Podish.Browser/frontend/test/tunnel-sab.test.mjs Podish.Browser/frontend/test/worker-output-irq.test.js
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release \
+  --filter 'FullyQualifiedName~TunnelNetstackTests|FullyQualifiedName~PrivateEgressNatTests'
+```
+
+所有截图、console、JSON（含每包样本）、发布/回归/审计日志保留在 `/tmp/podish-browser-tunnel-sab/`，最终浏览器证据 `chrome-final/`。本节完成独立 P0 数据面与主线程唤醒验收；后续仍需把 pump 合入 guest scheduler 的实际生命周期/定时期限及 opt-in 策略，在宿主的读写边界替换测试 reflector 为协议传输，并验证实际 MTU、吞吐、断线及背压。未提前实作 Tailscale/DERP/WebSocket 或密码学路径。
