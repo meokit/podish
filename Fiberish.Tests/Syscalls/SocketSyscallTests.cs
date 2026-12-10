@@ -423,6 +423,178 @@ public class SocketSyscallTests
         Assert.Equal(0x7a, data[0]);
     }
 
+    [Fact]
+    public async Task GetSockOpt_SoPeerCred_OnSocketPair_ReportsTheCreatingTaskOnBothEnds()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x30000);
+        env.MapUserPage(0x31000);
+        env.MapUserPage(0x32000);
+        env.Process.EUID = 10228;
+        env.Process.EGID = 10229;
+
+        Assert.Equal(0, await CallSysSocketPair(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0, 0x30000));
+        var left = (uint)env.ReadInt32(0x30000);
+        var right = (uint)env.ReadInt32(0x30004);
+
+        // unix_socketpair() runs init_peercred() on both ends, so each side reports the
+        // task that created the pair and not the -1 that cred_to_ucred(NULL) writes.
+        foreach (var fd in new[] { left, right })
+        {
+            env.WriteInt32(0x32000, 12);
+            Assert.Equal(0, await CallSysGetSockOpt(env, fd, LinuxConstants.SOL_SOCKET,
+                LinuxConstants.SO_PEERCRED, 0x31000, 0x32000));
+            var cred = env.ReadBytes(0x31000, 12);
+            Assert.Equal(12, env.ReadInt32(0x32000));
+            Assert.Equal(env.Process.TGID, BinaryPrimitives.ReadInt32LittleEndian(cred.AsSpan(0, 4)));
+            Assert.Equal(10228, BinaryPrimitives.ReadInt32LittleEndian(cred.AsSpan(4, 4)));
+            Assert.Equal(10229, BinaryPrimitives.ReadInt32LittleEndian(cred.AsSpan(8, 4)));
+        }
+    }
+
+    [Fact]
+    public async Task GetSockOpt_SoPeerCred_OnSocketWithoutPeer_ReportsUnsetCredentialsAndClampsLength()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x31000);
+        env.MapUserPage(0x32000);
+        env.Process.EUID = 10228;
+
+        var fd = await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0);
+        Assert.True(fd >= 0);
+
+        // No socketpair, no listen, no connect: the kernel has no peer to report, and
+        // cred_to_ucred(NULL) is pid 0 with uid/gid -1. Neither is it the caller.
+        env.WriteInt32(0x32000, 12);
+        Assert.Equal(0, await CallSysGetSockOpt(env, (uint)fd, LinuxConstants.SOL_SOCKET,
+            LinuxConstants.SO_PEERCRED, 0x31000, 0x32000));
+        var cred = env.ReadBytes(0x31000, 12);
+        Assert.Equal(12, env.ReadInt32(0x32000));
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(cred.AsSpan(0, 4)));
+        Assert.Equal(-1, BinaryPrimitives.ReadInt32LittleEndian(cred.AsSpan(4, 4)));
+        Assert.Equal(-1, BinaryPrimitives.ReadInt32LittleEndian(cred.AsSpan(8, 4)));
+
+        // The kernel clamps the reported length instead of failing on a smaller buffer.
+        env.WriteInt32(0x32000, 8);
+        Assert.Equal(0, await CallSysGetSockOpt(env, (uint)fd, LinuxConstants.SOL_SOCKET,
+            LinuxConstants.SO_PEERCRED, 0x31000, 0x32000));
+        Assert.Equal(8, env.ReadInt32(0x32000));
+        Assert.Equal(new byte[] { 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff }, env.ReadBytes(0x31000, 8));
+
+        env.WriteInt32(0x32000, 64);
+        Assert.Equal(0, await CallSysGetSockOpt(env, (uint)fd, LinuxConstants.SOL_SOCKET,
+            LinuxConstants.SO_PEERCRED, 0x31000, 0x32000));
+        Assert.Equal(12, env.ReadInt32(0x32000));
+    }
+
+    [Fact]
+    public async Task GetSockOpt_SoPeerCred_AfterConnect_ReportsTheListenerOnTheClientAndTheConnectorOnAccept()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x30000);
+        env.MapUserPage(0x31000);
+        env.MapUserPage(0x32000);
+        env.MapUserPage(0x33000);
+
+        const string name = "podish-peercred";
+        // sockaddr_un: family then an abstract name whose first byte is NUL.
+        var nameBytes = Encoding.ASCII.GetBytes(name);
+        var addr = new byte[2 + 1 + nameBytes.Length];
+        BinaryPrimitives.WriteUInt16LittleEndian(addr, LinuxConstants.AF_UNIX);
+        nameBytes.CopyTo(addr.AsSpan(3));
+        env.WriteBytes(0x30000, addr);
+        var addrLen = (uint)addr.Length;
+
+        var serverFd = await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0);
+        Assert.True(serverFd >= 0);
+        env.Process.EUID = 2000;
+        env.Process.EGID = 2000;
+        Assert.Equal(0, await CallSysBind(env, (uint)serverFd, 0x30000, addrLen));
+        Assert.Equal(0, await CallSysListen(env, (uint)serverFd, 1));
+
+        // Connect as a different identity: the accepted socket must report the
+        // connecting task while the client keeps the listener's latched credentials.
+        env.Process.EUID = 10047;
+        env.Process.EGID = 10048;
+        var clientFd = await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0);
+        Assert.True(clientFd >= 0);
+        Assert.Equal(0, await CallSysConnect(env, (uint)clientFd, 0x30000, addrLen));
+
+        var listenFile = env.SyscallManager.GetFD(serverFd)!;
+        var clientFile = env.SyscallManager.GetFD(clientFd)!;
+        var accepted = await ((ISocketEndpointOps)listenFile.OpenedInode!).AcceptAsync(listenFile, env.Task, 0);
+        Assert.Equal(0, accepted.Rc);
+        var acceptedInode = Assert.IsType<UnixSocketInode>(accepted.Inode);
+        Assert.Equal(new UnixCredentials(env.Process.TGID, 10047, 10048), acceptedInode.GetPeerCredentials());
+        Assert.Equal(new UnixCredentials(env.Process.TGID, 2000, 2000),
+            ((UnixSocketInode)clientFile.OpenedInode!).GetPeerCredentials());
+
+        // The client reports the struct ucred the kernel would write for it: the peer
+        // pid, uid and gid as three little-endian 32-bit fields and a length of 12.
+        var buffer = new byte[12];
+        Assert.Equal(0, ((ISocketOptionOps)clientFile.OpenedInode!).GetSocketOption(clientFile, env.Task,
+            LinuxConstants.SOL_SOCKET, LinuxConstants.SO_PEERCRED, buffer, out var written));
+        Assert.Equal(12, written);
+        Assert.Equal(env.Process.TGID, BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(0, 4)));
+        Assert.Equal(2000, BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(4, 4)));
+        Assert.Equal(2000, BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(8, 4)));
+    }
+
+    [Fact]
+    public async Task GetSockOpt_SoPeerCred_AcrossProcesses_ReportsTheOtherProcessIdentity()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x30000);
+        env.MapUserPage(0x31000);
+        env.MapUserPage(0x32000);
+
+        const string name = "podish-peercred-cross";
+        var nameBytes = Encoding.ASCII.GetBytes(name);
+        var addr = new byte[2 + 1 + nameBytes.Length];
+        BinaryPrimitives.WriteUInt16LittleEndian(addr, LinuxConstants.AF_UNIX);
+        nameBytes.CopyTo(addr.AsSpan(3));
+        env.WriteBytes(0x30000, addr);
+        var addrLen = (uint)addr.Length;
+
+        // The server is the zygote-like process: root, listening before it drops.
+        var serverFd = await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0);
+        Assert.Equal(0, await CallSysBind(env, (uint)serverFd, 0x30000, addrLen));
+        Assert.Equal(0, await CallSysListen(env, (uint)serverFd, 1));
+        var listenFile = env.SyscallManager.GetFD(serverFd)!;
+        var listenInode = Assert.IsType<UnixSocketInode>(listenFile.OpenedInode);
+
+        // A second process with its own address space connects as an app uid; this is
+        // the direction that only the client-side copy can answer.
+        var runtime = new TestRuntimeFactory();
+        var clientProcess = new Process(200, runtime.CreateAddressSpace(), null!);
+        clientProcess.EUID = 10447;
+        clientProcess.EGID = 10448;
+        var clientEngine = runtime.CreateEngine();
+        var clientTask = new FiberTask(200, clientProcess, clientEngine, env.Scheduler);
+        clientEngine.Owner = clientTask;
+        clientEngine.CurrentSyscallManager = env.SyscallManager;
+
+        var clientInode = new UnixSocketInode(0, env.SyscallManager.MemfdSuperBlock, SocketType.Stream,
+            env.Scheduler);
+        var clientFile = new LinuxFile(new Dentry($"socket:[{clientInode.Ino}]", clientInode, null,
+            env.SyscallManager.MemfdSuperBlock), FileFlags.O_RDWR, env.SyscallManager.AnonMount);
+        var unixAddr = new UnixSockaddrInfo
+        {
+            SunPathRaw = addr.AsSpan(2).ToArray(),
+            IsAbstract = true,
+            AbstractKey = Convert.ToHexString(nameBytes)
+        };
+        Assert.Equal(0, await clientInode.ConnectAsync(clientFile, clientTask, unixAddr));
+
+        var accepted = await listenInode.AcceptAsync(listenFile, env.Task, 0);
+        Assert.Equal(0, accepted.Rc);
+        // init_peercred(newsk): the accepted socket reports the connecting process.
+        Assert.Equal(new UnixCredentials(200, 10447, 10448),
+            Assert.IsType<UnixSocketInode>(accepted.Inode).GetPeerCredentials());
+        // copy_peercred(sk, other): the client reports the listening process.
+        Assert.Equal(new UnixCredentials(env.Process.TGID, 0, 0), clientInode.GetPeerCredentials());
+    }
+
     private static ValueTask<int> CallSysSocket(TestEnv env, uint domain, uint type, uint protocol)
     {
         return env.Invoke("SysSocket", domain, type, protocol, 0u, 0u, 0u);

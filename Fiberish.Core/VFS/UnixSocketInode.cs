@@ -385,7 +385,14 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         SetPeerSunPathRaw(target.GetLocalSunPathRaw());
         serverConn.SetLocalSunPathRaw(target.GetLocalSunPathRaw());
         serverConn.SetPeerSunPathRaw(GetLocalSunPathRaw());
+        // Linux sets both ends' peer credentials here, and SO_PEERCRED reads them, so a
+        // client that only recorded nothing reports uid -1 to its peer check:
+        //   init_peercred(newsk)      -> the accepted socket sees the connecting task
+        //   copy_peercred(sk, other)  -> the client sees whoever called listen()
+        // The copy is from the listening socket, not from the connecting task, because
+        // unix_listen() latched its own credentials when the server started listening.
         serverConn.SetPeerCredentials(new UnixCredentials(task.Process.TGID, task.Process.EUID, task.Process.EGID));
+        SetPeerCredentials(target.GetPeerCredentials());
 
         var enqueueRc = target.EnqueueConnection(serverConn);
         if (enqueueRc < 0)
@@ -399,7 +406,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
 
     int ISocketEndpointOps.Listen(LinuxFile file, FiberTask task, int backlog)
     {
-        return Listen(backlog);
+        return Listen(backlog, new UnixCredentials(task.Process.TGID, task.Process.EUID, task.Process.EGID));
     }
 
     async ValueTask<AcceptedSocketResult> ISocketEndpointOps.AcceptAsync(LinuxFile file, FiberTask task, int flags)
@@ -510,21 +517,19 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                 return 0;
             case LinuxConstants.SO_PEERCRED:
             {
-                written = 12;
-                if (optval.Length < 12) return -(int)Errno.EINVAL;
+                // struct ucred is three little-endian int32s (pid, uid, gid) and the
+                // kernel reports the recorded peer, never the calling task. Only a
+                // socket that never recorded one (no socketpair, no listen, no
+                // connect) falls through to cred_to_ucred(NULL): pid 0, uid/gid -1.
+                // The kernel clamps the reported length to sizeof(struct ucred)
+                // instead of failing, so a short buffer truncates the struct.
+                written = Math.Min(12, optval.Length);
                 var cred = _peerCredentials;
-                if (cred != null)
-                {
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(0, 4), cred.Pid);
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(4, 4), cred.Uid);
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(8, 4), cred.Gid);
-                }
-                else
-                {
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(0, 4), 0);
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(4, 4), -1);
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(8, 4), -1);
-                }
+                Span<byte> ucred = stackalloc byte[12];
+                BinaryPrimitives.WriteInt32LittleEndian(ucred[..4], cred?.Pid ?? 0);
+                BinaryPrimitives.WriteInt32LittleEndian(ucred[4..8], cred?.Uid ?? -1);
+                BinaryPrimitives.WriteInt32LittleEndian(ucred[8..12], cred?.Gid ?? -1);
+                ucred[..written].CopyTo(optval);
                 return 0;
             }
             default:
@@ -691,7 +696,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         _writeWaitQueue.Set();
     }
 
-    public int Listen(int backlog)
+    public int Listen(int backlog, UnixCredentials? listenerCredentials = null)
     {
         if (UnixSocketType == SocketType.Dgram) return -(int)Errno.EOPNOTSUPP;
 
@@ -700,6 +705,9 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             if (_peer != null) return -(int)Errno.EINVAL;
             _listening = true;
             _listenBacklog = Math.Max(1, backlog);
+            // unix_listen() latches the listening task's credentials "so connect can
+            // copy them"; without it a client has nothing to report as its peer.
+            if (listenerCredentials != null) _peerCredentials = listenerCredentials;
             return 0;
         }
     }

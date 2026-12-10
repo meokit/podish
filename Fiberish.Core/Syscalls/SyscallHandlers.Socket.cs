@@ -798,6 +798,12 @@ public partial class SyscallManager
         var inode2 = new UnixSocketInode(0, MemfdSuperBlock, sockType, task.CommonKernel);
         inode1.ConnectPair(inode2);
         inode2.ConnectPair(inode1);
+        // unix_socketpair() runs init_peercred() on both ends, so each side's
+        // SO_PEERCRED reports this task rather than -1. Chromium's renderer bridge
+        // and Android's JDWP handoff both read it on a socketpair fd.
+        var pairCredentials = new UnixCredentials(task.Process.TGID, task.Process.EUID, task.Process.EGID);
+        inode1.SetPeerCredentials(pairCredentials);
+        inode2.SetPeerCredentials(pairCredentials);
 
         var file1 = new LinuxFile(new Dentry($"socket:[{inode1.Ino}]", inode1, null, MemfdSuperBlock),
             fileFlags, AnonMount);
