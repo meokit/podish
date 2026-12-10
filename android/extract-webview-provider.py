@@ -15,23 +15,15 @@ handful of small members (plus the APK) are needed.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import tarfile
+from tempfile import mkdtemp
 
-# Provider payload. Modes and ownership come from the source tar so the copied
-# tree keeps the permissions the platform expects for a system app.
-MEMBERS = (
-    "system/product/app/webview/webview.apk",
-    "system/product/app/webview/oat/arm64/webview.odex",
-    "system/product/app/webview/oat/arm64/webview.vdex",
-    # The Browser profile also trims its WebView client app; the same build's
-    # Native profile keeps `org.chromium.webview_shell` (Browser2) with its
-    # precompiled dex, so the diagnostic layer can open a URL with it.
-    "system/product/app/Browser2/Browser2.apk",
-    "system/product/app/Browser2/oat/arm64/Browser2.odex",
-    "system/product/app/Browser2/oat/arm64/Browser2.vdex",
-    "system/etc/permissions/android.software.webview.xml",
-)
+# The payload list is shared with the overlay injector so the two sides cannot
+# drift; only the extraction rules below live here.
+from webview_provider import MEMBERS
 
 
 def member_names(info):
@@ -46,6 +38,27 @@ def extract(source: Path, output: Path):
     output = output.resolve()
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"Output directory is not empty: {output}")
+    # Extract and validate into a private sibling first. A failure must not leave
+    # a half-populated output tree behind, because the next run refuses a
+    # non-empty directory and the only way out would be to delete it by hand.
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(mkdtemp(dir=output.parent, prefix=f".{output.name}.partial-"))
+    try:
+        provenance = _extract_into(source, staging)
+        provenance["source"] = str(source)
+        provenance["sourceBytes"] = source.stat().st_size
+        provenance["sourceSha256"] = file_sha256(source)
+        (staging / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
+        if output.exists():
+            output.rmdir()  # checked empty above; publish must not merge
+        os.replace(staging, output)
+        return provenance
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def _extract_into(source: Path, output: Path):
     wanted = set(MEMBERS)
     found = {}
     with tarfile.open(source, "r|") as tar:
@@ -53,16 +66,22 @@ def extract(source: Path, output: Path):
             name = member_names(info)
             if name not in wanted or name in found:
                 continue
+            if not info.isfile():
+                raise ValueError(f"Not a regular file in the source tar: {name} ({info.type!r})")
             dest = output / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             payload = tar.extractfile(info)
             if payload is None:
-                raise ValueError(f"Not a regular file in the source tar: {name}")
+                raise ValueError(f"No payload for regular file: {name}")
             digest = hashlib.sha256()
+            written = 0
             with dest.open("wb") as out:
                 while chunk := payload.read(1 << 20):
                     digest.update(chunk)
+                    written += len(chunk)
                     out.write(chunk)
+            if written != info.size:
+                raise ValueError(f"Declared size mismatch for {name}: {written} != {info.size}")
             dest.chmod(info.mode & 0o777)
             found[name] = {"bytes": dest.stat().st_size, "mode": f"{info.mode & 0o777:04o}",
                            "uid": info.uid, "gid": info.gid,
@@ -72,14 +91,7 @@ def extract(source: Path, output: Path):
     missing = sorted(wanted - set(found))
     if missing:
         raise ValueError("Source tar is missing: " + ", ".join(missing))
-    provenance = {
-        "source": str(source),
-        "sourceBytes": source.stat().st_size,
-        "sourceSha256": file_sha256(source),
-        "members": found,
-    }
-    (output / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
-    return provenance
+    return {"members": found}
 
 
 def file_sha256(path: Path):

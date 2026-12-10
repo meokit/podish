@@ -84,31 +84,44 @@ func main() {
 		log.Fatal("tsnet up: ", err)
 	}
 	log.Printf("OFFICIAL_READY IPs=%v node=%v", state.TailscaleIPs, state.Self.PublicKey)
-	// A second listener inside the same tsnet node serves HTTP. The guest's
-	// WebView opens it and this process logs the request line and User-Agent,
-	// which is server-side proof that the request left the guest over the
-	// tailnet — independent of any screenshot or Chromium log.
-	httpLn, err := s.Listen("tcp", ":8080")
-	if err != nil {
-		log.Fatal("http listen: ", err)
+	// Two listeners inside the same tsnet node serve HTTP. The guest's WebView
+	// opens them and this process logs the request line and User-Agent, which is
+	// server-side proof that the request left the guest over the tailnet,
+	// independent of any screenshot or Chromium log. The :80 one exists so a cleartext control
+	// request can be matched to the exact page it produced (unique marker) and to
+	// a server-side record of the User-Agent, without any redirect hop: one page,
+	// one marker, one log line. The listener port is part of the log so the two
+	// endpoints cannot be confused after the fact.
+	handler := func(port string) http.Handler {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			log.Printf("HTTP_RX port=%s method=%s uri=%q host=%q ua=%q remote=%v",
+				port, r.Method, r.RequestURI, r.Host, r.UserAgent(), r.RemoteAddr)
+			marker := "PODISH_HTTP" + port + "_MARKER"
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = io.WriteString(w, "<!doctype html><meta charset=utf-8>"+
+				"<title>podish tailnet fixture</title>"+
+				"<h1>podish tailnet fixture</h1><p>request received</p>"+
+				"<p id=marker>"+marker+"</p>\n")
+		})
+		return mux
 	}
-	defer httpLn.Close()
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		log.Printf("HTTP_RX method=%s uri=%q host=%q ua=%q remote=%v",
-			r.Method, r.RequestURI, r.Host, r.UserAgent(), r.RemoteAddr)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, "<!doctype html><meta charset=utf-8>"+
-			"<title>podish tailnet fixture</title>"+
-			"<h1>podish tailnet fixture</h1><p>request received</p>\n")
-	})
-	srv := &http.Server{Handler: mux, ErrorLog: log.New(os.Stderr, "http: ", 0)}
-	log.Printf("OFFICIAL_HTTP_READY port=8080 IPs=%v", state.TailscaleIPs)
-	go func() {
-		if err := srv.Serve(httpLn); err != nil {
-			log.Printf("http serve stopped: %v", err)
+	for _, port := range []string{"8080", "80"} {
+		ln, err := s.Listen("tcp", ":"+port)
+		if err != nil {
+			log.Fatalf("http listen :%s: %v", port, err)
 		}
-	}()
+		defer ln.Close()
+		srv := &http.Server{Handler: handler(port),
+			ErrorLog: log.New(os.Stderr, "http: ", 0)}
+		log.Printf("OFFICIAL_HTTP_READY port=%s IPs=%v", port, state.TailscaleIPs)
+		go func(port string, ln net.Listener, srv *http.Server) {
+			if err := srv.Serve(ln); err != nil {
+				log.Printf("http serve :%s stopped: %v", port, err)
+			}
+		}(port, ln, srv)
+	}
 	ln, err := s.Listen("tcp", ":9000")
 	if err != nil {
 		log.Fatal("listen: ", err)

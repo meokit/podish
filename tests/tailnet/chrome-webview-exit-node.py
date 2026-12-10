@@ -35,15 +35,19 @@ import tarfile
 from threading import Thread
 import time
 from urllib.parse import urlsplit
+from ipaddress import IPv4Address
+import xml.etree.ElementTree as ET
 from urllib.request import urlopen
 
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "android"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from serve_browserwasm import CoopCoepHandler  # noqa: E402
 from fixture_state import STATE  # noqa: E402
+from webview_provider import MEMBERS as WEBVIEW_PROVIDER_MEMBERS  # noqa: E402
 
 # Built out of tree by android/build-wayland-hwc.sh; the browser-lite rootfs
 # does not ship it, and gpu_config.sh only selects the Wayland compositor when
@@ -507,20 +511,87 @@ def base_build_prop(base):
     return base_file(base, "/system/build.prop")
 
 
+def with_property(text, key, value):
+    """Set `key` in a build.prop-style file by its full property key.
+
+    Matching a substring would treat `ro.hw_timeout_multiplier_extra` as the
+    same property. Compare the key before the first '=' instead, keep every
+    other byte (including the original line endings), and append only when the
+    key is absent.
+    """
+    key_bytes = key.encode()
+    wanted = f"{key}={value}".encode()
+    lines = text.splitlines(keepends=True)
+    out = []
+    replaced = 0
+    for line in lines:
+        body = line.rstrip(b"\r\n")
+        if b"=" in body and body.split(b"=", 1)[0] == key_bytes:
+            out.append(wanted + line[len(body):])
+            replaced += 1
+        else:
+            out.append(line)
+    if replaced == 0:
+        if out and not out[-1].endswith((b"\n", b"\r")):
+            out[-1] += b"\n"
+        out.append(wanted + b"\n")
+    return b"".join(out)
+
+
+def effective_property(text, key):
+    """Last value for `key`, the way Android's property loader reads the file."""
+    key_bytes = key.encode()
+    value = None
+    for line in text.splitlines():
+        body = line.rstrip(b"\r")
+        if b"=" in body and body.split(b"=", 1)[0] == key_bytes:
+            value = body.split(b"=", 1)[1].strip()
+    return value
+
+
+_UNAVAILABLE = re.compile(
+    r"<unavailable-feature\b[^>]*?(?:/>|>.*?</unavailable-feature>)", re.S)
+
+
+def _declarations(text):
+    """(tag, name) for every unavailable-feature element, for the identity check."""
+    root = ET.fromstring(text)
+    return sorted((element.tag, element.get("name"))
+                  for element in root.iter() if element.tag.endswith("unavailable-feature"))
+
+
 def without_unavailable_feature(text, feature):
-    """Drop exactly one <unavailable-feature> declaration from a permissions XML.
+    """Drop exactly the <unavailable-feature name="..."> element for `feature`.
 
     The Browser product removes `android.software.webview` this way, and AOSP's
     SystemServer only starts WebViewUpdateService when PackageManager reports the
-    feature, so the product file is the thing that has to change. Every other
-    declaration in the file is kept byte for byte.
+    feature, so the product file is the thing that has to change.
+
+    The element is located by parsing it and checking its `name` attribute, not
+    by dropping a source line: one line may carry several declarations, and a
+    line filter would take the neighbours with it. Everything outside the
+    removed span stays byte-identical, and the surviving declarations are
+    compared before and after.
     """
-    lines = text.splitlines(keepends=True)
-    kept = [line for line in lines if not ("unavailable-feature" in line and f'"{feature}"' in line)]
-    removed = len(lines) - len(kept)
-    if removed != 1:
-        raise SystemExit(f"Expected one unavailable-feature {feature}, removed {removed}")
-    return "".join(kept)
+    removed = []
+
+    def replace(match):
+        span = match.group(0)
+        element = ET.fromstring(span)
+        if element.get("name") != feature:
+            return span
+        removed.append((span, element.tag))
+        return ""
+
+    updated = _UNAVAILABLE.sub(replace, text)
+    if len(removed) != 1:
+        raise SystemExit(
+            f"Expected one <unavailable-feature name=\"{feature}\">, found {len(removed)}")
+    expected = _declarations(text).copy()
+    expected.remove((removed[0][1], feature))
+    if _declarations(updated) != expected:
+        raise SystemExit("Permission declarations changed beyond the removed feature")
+    return updated
 
 
 def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_only=False,
@@ -529,30 +600,50 @@ def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_on
     archive = out / "diagnostic.tar"
     contents = {}
     with tarfile.open(archive, "w", format=tarfile.USTAR_FORMAT) as tar:
+        def reserve(name):
+            # Two overlay entries with the same destination would make the layer
+            # order decide the result, so refuse the second one outright.
+            if name in contents:
+                raise SystemExit(f"Duplicate overlay path: {name}")
+
         def add(name, data, mode):
+            reserve(name)
             info = tarfile.TarInfo(name)
             info.mode, info.size = mode, len(data)
             info.uid = info.gid = 0
             tar.addfile(info, io.BytesIO(data))
             contents[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
+        def add_file(name, source):
+            """Add one regular file, refusing links and special members."""
+            reserve(name)
+            if source.is_symlink():
+                raise SystemExit(f"Refusing a symlink in the provider tree: {name}")
+            if not source.is_file():
+                raise SystemExit(f"Provider member is not a regular file: {name}")
+            if source.stat().st_nlink != 1:
+                raise SystemExit(f"Refusing a hard-linked provider member: {name}")
+            info = tar.gettarinfo(str(source), name)
+            info.uid = info.gid = 0
+            info.mode = 0o644
+            with source.open("rb") as f:
+                tar.addfile(info, f)
+            digest = hashlib.sha256()
+            with source.open("rb") as f:
+                while chunk := f.read(1 << 22):
+                    digest.update(chunk)
+            contents[name] = {"bytes": source.stat().st_size, "sha256": digest.hexdigest(),
+                              "from": str(source)}
+
         def add_tree(source):
-            """Copy a prepared tree into the layer, keeping relative paths."""
-            for path in sorted(source.rglob("*")):
-                if path.is_dir() or path.name == "provenance.json":
-                    continue
-                name = path.relative_to(source).as_posix()
-                info = tar.gettarinfo(str(path), name)
-                info.uid = info.gid = 0
-                info.mode = 0o644
-                with path.open("rb") as f:
-                    tar.addfile(info, f)
-                digest = hashlib.sha256()
-                with path.open("rb") as f:
-                    while chunk := f.read(1 << 22):
-                        digest.update(chunk)
-                contents[name] = {"bytes": path.stat().st_size, "sha256": digest.hexdigest(),
-                                  "from": str(source)}
+            """Copy exactly the shared provider payload, never a directory walk.
+
+            The extractor and this injector share one member list so the
+            diagnostic layer cannot carry a file the extractor would not have
+            copied (or miss one it would).
+            """
+            for name in WEBVIEW_PROVIDER_MEMBERS:
+                add_file(name, source / name)
 
         script = (DISPLAY_PROBE_SH if display_only else PROBE_SH)
         # Splice the optional peer-URL block in first, then substitute its URL:
@@ -580,9 +671,8 @@ def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_on
             # the direct export path; this diagnostic boot uses the unscaled
             # entry point, so add the property to an overlay copy of the file
             # (the original blob is never rewritten).
-            prop = base_build_prop(base)
-            if b"ro.hw_timeout_multiplier" not in prop:
-                prop = prop.rstrip(b"\n") + b"\nro.hw_timeout_multiplier=%d\n" % hw_timeout_multiplier
+            key = "ro.hw_timeout_multiplier"
+            prop = with_property(base_build_prop(base), key, hw_timeout_multiplier)
             add("system/build.prop", prop, 0o644)
         if include_webview:
             # The Browser profile trims the WebView provider and the product
@@ -598,10 +688,29 @@ def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_on
             else:
                 fixed = without_unavailable_feature(product.decode(), "android.software.webview").encode()
                 add("vendor/etc/permissions/podish-browser-lite.xml", fixed, 0o644)
+    # Verify the archive itself, not just the writer's bookkeeping: exactly one
+    # build.prop entry and its effective value is the one that was requested.
+    if hw_timeout_multiplier:
+        verify_build_prop(archive, "ro.hw_timeout_multiplier", str(hw_timeout_multiplier))
     fixture = out / "fixture"
     subprocess.run([sys.executable, str(ROOT / "android/append-framework-overlay.py"),
                     str(base), str(archive), str(fixture)], check=True)
     return fixture, contents
+
+
+def verify_build_prop(archive, key, value):
+    """The overlay must carry one build.prop whose effective key is `value`."""
+    with tarfile.open(archive, "r:") as tar:
+        members = [member for member in tar.getmembers() if member.name == "system/build.prop"]
+        if len(members) != 1:
+            raise SystemExit(f"Expected one system/build.prop, found {len(members)}")
+        payload = tar.extractfile(members[0])
+        if payload is None:
+            raise SystemExit("system/build.prop is not a regular file")
+        text = payload.read()
+    actual = effective_property(text, key)
+    if actual != value.encode():
+        raise SystemExit(f"Overlay build.prop has {key}={actual!r}, expected {value!r}")
 
 
 def redact(text, secret):
@@ -670,6 +779,23 @@ def main():
     p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     p.add_argument("--timeout", type=int, default=1200)
     a = p.parse_args()
+    if a.http_ip_url:
+        # The cleartext control is only a control if it cannot silently become
+        # something else: it must be plain http to an IPv4 literal on port 80,
+        # so no redirect hop, proxy setting or name resolution is involved.
+        parsed = urlsplit(a.http_ip_url)
+        detail = None
+        if parsed.scheme != "http":
+            detail = "the scheme must be http://"
+        elif parsed.port not in (None, 80):
+            detail = "the port must be 80"
+        else:
+            try:
+                IPv4Address(parsed.hostname or "")
+            except ValueError:
+                detail = "the host must be an IPv4 literal"
+        if detail:
+            p.error(f"--http-ip-url {a.http_ip_url!r} is not a valid cleartext control: {detail}")
     if not a.display_only and not a.exit_stable_id:
         p.error("--exit-stable-id is required unless --display-only")
     if a.kill_exit_mid_run and a.display_only:
