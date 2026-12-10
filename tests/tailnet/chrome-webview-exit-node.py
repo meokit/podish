@@ -177,6 +177,15 @@ k "PREWARM_FOCUS iterations=$n focus=$(dumpsys window 2>/dev/null | grep -m1 mCu
 sleep 20
 k "PREWARM_END"
 
+# Record what the guest's own ConnectivityService thinks of the network, and
+# give the system a fixed settle window, before the first timed navigation. A
+# page that fails only while the guest is still booting and one that fails on a
+# quiet system look identical on the screenshot; these two states make the
+# difference visible instead of assumed.
+k "STATE_BEFORE ts=$(date +%s) load=$(cat /proc/loadavg) partial=$(dumpsys connectivity 2>/dev/null | grep -c PARTIAL_CONNECTIVITY) validated=$(dumpsys connectivity 2>/dev/null | grep -c VALIDATED) active=$(dumpsys connectivity 2>/dev/null | grep -m1 'Active default network')"
+sleep 45
+k "STATE_SETTLED ts=$(date +%s) load=$(cat /proc/loadavg) partial=$(dumpsys connectivity 2>/dev/null | grep -c PARTIAL_CONNECTIVITY) validated=$(dumpsys connectivity 2>/dev/null | grep -c VALIDATED) active=$(dumpsys connectivity 2>/dev/null | grep -m1 'Active default network')"
+
 # Site 1: explicit VIEW intent for the real public site.
 logcat -c 2>/dev/null
 k "AM1_BEGIN"
@@ -190,6 +199,22 @@ logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|WebViewFactory|cr_LibraryLo
     while IFS= read -r l; do k "LOG1|$l"; done
 k "ERR1_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
 k "STAGE1_DONE"
+
+# Same-boot retry with the same URL. If the first navigation aborted while the
+# guest was still settling, a second attempt on a quiet system succeeds; if the
+# socket path is broken for every attempt, it fails again the same way. The
+# connectivity state is logged on both sides so the retry cannot silently
+# change the conditions it is meant to hold constant.
+logcat -c 2>/dev/null
+k "RETRY_BEGIN load=$(cat /proc/loadavg) partial=$(dumpsys connectivity 2>/dev/null | grep -c PARTIAL_CONNECTIVITY) validated=$(dumpsys connectivity 2>/dev/null | grep -c VALIDATED)"
+am start -W -a android.intent.action.VIEW -d 'SITE1' 2>&1 | while IFS= read -r l; do k "RETRY|$l"; done
+k "RETRY_END"
+sleep 45
+k "RETRY_FOCUS window=$(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp' | tr '\n' ' ')"
+logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|ssl_client|chromium|cr_' | tail -30 |
+    while IFS= read -r l; do k "RLOG|$l"; done
+k "RETRY_ERR_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
+# IPHTTP_SITE
 
 # Same shell-level exit check again: this is the mid-run negative control.
 k "NC2_BEGIN"
@@ -240,6 +265,20 @@ logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|SIGABRT|FATAL|chromium|AwCo
     while IFS= read -r l; do k "LOG3|$l"; done
 k "ERR3_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
 """
+# Port-80 control on a public address reached through the same exit. It proves
+# the app's TCP/HTTP path out of the guest independently of TLS, and it needs no
+# permission or property change: the URL is a plain http:// IP literal supplied
+# by the caller, so name resolution cannot be blamed either.
+IPHTTP_SH = r"""logcat -c 2>/dev/null
+k "IPHTTP_BEGIN"
+am start -W -a android.intent.action.VIEW -d 'IPHTTP_SITE' 2>&1 | while IFS= read -r l; do k "IPHTTP|$l"; done
+k "IPHTTP_END"
+sleep 30
+logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|ssl_client|chromium' | tail -20 |
+    while IFS= read -r l; do k "ILOG|$l"; done
+k "IPHTTP_ERR_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
+"""
+
 PROBE_SH = PROBE_SH.replace("'SITE1'", f"'{SITE1}'").replace("'SITE2'", f"'{SITE2}'")
 
 PROBE_RC = """service podish_wv_probe /system/bin/sh /system/bin/podish-wv-probe.sh
@@ -447,7 +486,7 @@ def without_unavailable_feature(text, feature):
 
 
 def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_only=False,
-                 hwc_so=None, webview_provider=None, peer_url=""):
+                 hwc_so=None, webview_provider=None, peer_url="", http_ip_url=""):
     """Append one diagnostic layer: the probe service, plus what the image lacks."""
     archive = out / "diagnostic.tar"
     contents = {}
@@ -482,6 +521,8 @@ def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_on
         # the other order leaves the literal placeholder inside the block.
         script = script.replace("# PEER_SITE\n", PEER_SH if peer_url else "")
         script = script.replace("'PEER'", f"'{peer_url}'")
+        script = script.replace("# IPHTTP_SITE\n", IPHTTP_SH if http_ip_url else "")
+        script = script.replace("'IPHTTP_SITE'", f"'{http_ip_url}'")
         add("system/bin/podish-wv-probe.sh", script.encode(), 0o755)
         add("system/etc/init/podish-wv-probe.rc", PROBE_RC.encode(), 0o644)
         if hwc_so:
@@ -578,6 +619,9 @@ def main():
                    help="provider tree from android/extract-webview-provider.py")
     p.add_argument("--peer-url", default="",
                    help="tailnet HTTP URL opened as a third site; the fixture logs the request it receives")
+    p.add_argument("--http-ip-url", default="",
+                   help="public http:// IP-literal URL opened after site 1 is retried; separates the "
+                        "app's TCP/HTTP path from TLS and from name resolution")
     p.add_argument("--hw-timeout-multiplier", type=int, default=5,
                    help="ro.hw_timeout_multiplier for the diagnostic boot (0 keeps the image default)")
     p.add_argument("--host-log", type=Path)
@@ -596,7 +640,8 @@ def main():
         if required is not None and not required.exists():
             p.error(f"missing {required}: {hint}")
     fixture, overlay = make_fixture(a.android_image, a.out, a.with_webview, a.hw_timeout_multiplier,
-                                    a.display_only, a.hwc_so, a.webview_provider, a.peer_url)
+                                    a.display_only, a.hwc_so, a.webview_provider, a.peer_url,
+                                    a.http_ip_url)
     public = auth = ""
     if not a.display_only:
         ctx = ssl.create_default_context(cafile=str(STATE / "cert.pem"))
@@ -706,6 +751,12 @@ def main():
                         # before it can paint, so keep observing past the first
                         # ten seconds instead of only capturing the splash.
                         schedule = [(am1 + d, f"site1-{int(d)}s") for d in (3, 20, 45, 75, 105, 150)]
+                    if "RETRY_BEGIN" in line:
+                        now0 = time.monotonic()
+                        schedule += [(now0 + d, f"retry-{int(d)}s") for d in (10, 30, 55)]
+                    if "IPHTTP_BEGIN" in line:
+                        now0 = time.monotonic()
+                        schedule += [(now0 + d, f"iphttp-{int(d)}s") for d in (10, 30)]
                     if "AM2_BEGIN" in line and am2 is None:
                         am2 = time.monotonic()
                         schedule += [(am2 + d, f"site2-{int(d)}s") for d in (3, 20, 45)]
