@@ -382,7 +382,6 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         var serverConn = new UnixSocketInode(0, SuperBlock, UnixSocketType, _scheduler);
         ConnectPair(serverConn);
         serverConn.ConnectPair(this);
-        SetPeerSunPathRaw(target.GetLocalSunPathRaw());
         serverConn.SetLocalSunPathRaw(target.GetLocalSunPathRaw());
         serverConn.SetPeerSunPathRaw(GetLocalSunPathRaw());
         // Linux sets both ends' peer credentials here, and SO_PEERCRED reads them, so a
@@ -392,15 +391,20 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         // The copy is from the listening socket, not from the connecting task, because
         // unix_listen() latched its own credentials when the server started listening.
         serverConn.SetPeerCredentials(new UnixCredentials(task.Process.TGID, task.Process.EUID, task.Process.EGID));
-        SetPeerCredentials(target.GetPeerCredentials());
 
         var enqueueRc = target.EnqueueConnection(serverConn);
         if (enqueueRc < 0)
         {
+            // The connection never existed, so nothing is latched on the client: the
+            // kernel copies the listener's credentials to the client only once the
+            // request is queued, and a failed connect() leaves SO_PEERCRED and
+            // getpeername reporting "no peer" instead of the listener it never reached.
             DisconnectPeer();
             return enqueueRc;
         }
 
+        SetPeerSunPathRaw(target.GetLocalSunPathRaw());
+        SetPeerCredentials(target.GetPeerCredentials());
         return 0;
     }
 
@@ -523,6 +527,11 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                 // connect) falls through to cred_to_ucred(NULL): pid 0, uid/gid -1.
                 // The kernel clamps the reported length to sizeof(struct ucred)
                 // instead of failing, so a short buffer truncates the struct.
+                // The recorded ids are raw kernel ids. Linux converts them with
+                // from_kuid_munged(current_user_ns(), ...) and pid_vnr(), i.e. into
+                // the *caller's* user and pid namespace. Fiberish has no user or pid
+                // namespaces, so reporting the raw ids is equivalent today; adding
+                // namespaces without translating here would disclose host ids.
                 written = Math.Min(12, optval.Length);
                 var cred = _peerCredentials;
                 Span<byte> ucred = stackalloc byte[12];
@@ -696,7 +705,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         _writeWaitQueue.Set();
     }
 
-    public int Listen(int backlog, UnixCredentials? listenerCredentials = null)
+    public int Listen(int backlog, UnixCredentials listenerCredentials)
     {
         if (UnixSocketType == SocketType.Dgram) return -(int)Errno.EOPNOTSUPP;
 
@@ -706,8 +715,10 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             _listening = true;
             _listenBacklog = Math.Max(1, backlog);
             // unix_listen() latches the listening task's credentials "so connect can
-            // copy them"; without it a client has nothing to report as its peer.
-            if (listenerCredentials != null) _peerCredentials = listenerCredentials;
+            // copy them"; without it a client has nothing to report as its peer. The
+            // parameter is required: an omitted argument used to mean "report
+            // 0/-1/-1 to every client", which is the bug this latch exists to avoid.
+            _peerCredentials = listenerCredentials;
             return 0;
         }
     }

@@ -595,6 +595,54 @@ public class SocketSyscallTests
         Assert.Equal(new UnixCredentials(env.Process.TGID, 0, 0), clientInode.GetPeerCredentials());
     }
 
+    [Fact]
+    public async Task Connect_OnFullBacklog_ReturnsEagainAndLeavesClientPeerCredentialsUnset()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x30000);
+        env.MapUserPage(0x31000);
+        env.MapUserPage(0x32000);
+
+        const string name = "podish-peercred-full-backlog";
+        var nameBytes = Encoding.ASCII.GetBytes(name);
+        var addr = new byte[2 + 1 + nameBytes.Length];
+        BinaryPrimitives.WriteUInt16LittleEndian(addr, LinuxConstants.AF_UNIX);
+        nameBytes.CopyTo(addr.AsSpan(3));
+        env.WriteBytes(0x30000, addr);
+        var addrLen = (uint)addr.Length;
+
+        // The listener latches its credentials at listen() time; a client may only
+        // see them once its connection is actually queued.
+        var serverFd = await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0);
+        Assert.True(serverFd >= 0);
+        env.Process.EUID = 2000;
+        env.Process.EGID = 2000;
+        Assert.Equal(0, await CallSysBind(env, (uint)serverFd, 0x30000, addrLen));
+        Assert.Equal(0, await CallSysListen(env, (uint)serverFd, 1));
+
+        env.Process.EUID = 10047;
+        env.Process.EGID = 10048;
+        var firstFd = await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0);
+        Assert.True(firstFd >= 0);
+        Assert.Equal(0, await CallSysConnect(env, (uint)firstFd, 0x30000, addrLen));
+
+        // The backlog is full, so this connect() fails with EAGAIN and the socket
+        // keeps no peer: SO_PEERCRED must still be 0/-1/-1 and not the listener's
+        // 2000/2000, which would be a credential for a connection that never existed.
+        var secondFd = await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0);
+        Assert.True(secondFd >= 0);
+        Assert.Equal(-(int)Errno.EAGAIN, await CallSysConnect(env, (uint)secondFd, 0x30000, addrLen));
+
+        env.WriteInt32(0x32000, 12);
+        Assert.Equal(0, await CallSysGetSockOpt(env, (uint)secondFd, LinuxConstants.SOL_SOCKET,
+            LinuxConstants.SO_PEERCRED, 0x31000, 0x32000));
+        var cred = env.ReadBytes(0x31000, 12);
+        Assert.Equal(12, env.ReadInt32(0x32000));
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(cred.AsSpan(0, 4)));
+        Assert.Equal(-1, BinaryPrimitives.ReadInt32LittleEndian(cred.AsSpan(4, 4)));
+        Assert.Equal(-1, BinaryPrimitives.ReadInt32LittleEndian(cred.AsSpan(8, 4)));
+    }
+
     private static ValueTask<int> CallSysSocket(TestEnv env, uint domain, uint type, uint protocol)
     {
         return env.Invoke("SysSocket", domain, type, protocol, 0u, 0u, 0u);
