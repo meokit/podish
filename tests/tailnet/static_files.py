@@ -16,8 +16,13 @@ class UnsafePathError(PermissionError):
     """A request path left the root it was declared against."""
 
 
-def resolve_within(root, relative):
-    """Map `relative` under `root`, refusing traversal and escaping links."""
+def resolve_within(root, relative, require_file=True):
+    """Map `relative` under `root`, refusing traversal and escaping links.
+
+    With `require_file=False` a missing path is allowed (the caller is about to
+    serve 404 or probe a precompressed variant), but the resolved location must
+    still be inside the root, so a symlinked directory cannot escape.
+    """
     root = Path(root).resolve()
     relative = relative.replace("\\", "/")
     if relative.startswith("/"):
@@ -28,7 +33,7 @@ def resolve_within(root, relative):
     candidate = root.joinpath(*parts).resolve()
     if candidate != root and root not in candidate.parents:
         raise UnsafePathError(f"Path escapes {root}: {relative!r}")
-    if not candidate.is_file():
+    if require_file and not candidate.is_file():
         raise FileNotFoundError(f"No such static file under {root}: {relative!r}")
     return candidate
 
@@ -51,7 +56,13 @@ class StaticRoutes:
         raise UnsafePathError(f"Not a declared static path: {path!r}")
 
     def translate(self, handler, raw_path):
-        """Handler hook: declared files, otherwise the publish directory."""
+        """Handler hook: every path is resolved and root-checked before opening.
+
+        Declared prefixes serve only regular files. Everything else is served
+        from the publish directory, including the standard directory/index case
+        and the `.br`/`.gz` variants that `send_head` may negotiate, so a symlink
+        inside the publish directory cannot escape it either.
+        """
         path = unquote(urlsplit(raw_path).path)
         for prefix, _ in self._roots:
             if path == prefix.rstrip("/") or path.startswith(prefix):
@@ -60,4 +71,17 @@ class StaticRoutes:
                 except (UnsafePathError, FileNotFoundError):
                     # A path outside the declaration is simply absent, not a 500.
                     return str(Path(handler.directory or ".") / ".denied")
-        return SimpleHTTPRequestHandler.translate_path(handler, raw_path)
+
+        root = Path(handler.directory or ".")
+        relative = path.lstrip("/")
+        try:
+            resolved = resolve_within(root, relative, require_file=False)
+            # send_head may append a negotiation suffix; those candidates are
+            # opened later, so their containment is checked here as well.
+            for suffix in (".br", ".gz"):
+                probe = Path(str(resolved) + suffix)
+                if probe.exists() or probe.is_symlink():
+                    resolve_within(root, probe.relative_to(root.resolve()).as_posix())
+        except (UnsafePathError, FileNotFoundError, ValueError):
+            return str(root / ".denied")
+        return str(resolved)

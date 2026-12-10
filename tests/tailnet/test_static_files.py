@@ -1,19 +1,27 @@
-"""Negative cases for the shared static-file handler used by the three harnesses.
+"""Negative cases for the shared static-file handler, over real HTTP.
 
-Each harness declares the same three trees (fixture, frontend sources, publish
-wwwroot). A traversal, an absolute path, or a symlink that leaves a declared
-tree must not be served by any of them.
+Each harness serves declared trees plus the publish directory. Traversal,
+absolute paths and symlinks that leave a tree must be refused by the handler
+that actually answers the request, not only by the resolver helper.
 """
+import functools
+from http.server import ThreadingHTTPServer
 import importlib.util
 from pathlib import Path
 import sys
 import tempfile
+from threading import Thread
 import unittest
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/tailnet"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
-from static_files import UnsafePathError, resolve_within
+from serve_browserwasm import CoopCoepHandler  # noqa: E402
+from static_files import StaticRoutes, UnsafePathError  # noqa: E402
 
 SCRATCH = ROOT / "artifacts/tmp"
 
@@ -35,56 +43,103 @@ HARNESSES = {
 }
 
 
-class StaticRoutesTest(unittest.TestCase):
+class StaticRoutesOverHttpTest(unittest.TestCase):
     def setUp(self):
         SCRATCH.mkdir(parents=True, exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=SCRATCH)
         self.base = Path(self.temp.name)
-        self.fixture = self.base / "fixture"
         self.wwwroot = self.base / "wwwroot"
+        self.fixture = self.base / "fixture"
+        (self.wwwroot / "dir").mkdir(parents=True)
         self.fixture.mkdir()
-        self.wwwroot.mkdir()
-        (self.fixture / "ok.txt").write_text("ok")
+        (self.wwwroot / "ok.txt").write_text("ok")
         (self.wwwroot / "index.html").write_text("index")
+        (self.wwwroot / "dir" / "index.html").write_text("dir-index")
+        (self.fixture / "ok.txt").write_text("fixture-ok")
         self.outside = self.base / "outside.txt"
-        self.outside.write_text("secret")
+        self.outside.write_text("SECRET-OUTSIDE")
+        (self.wwwroot / "escape.txt").symlink_to(self.outside)
+        (self.wwwroot / "escape.js.br").symlink_to(self.outside)
+        (self.wwwroot / "dir" / "escape-dir").symlink_to(self.base)
         (self.fixture / "escape").symlink_to(self.outside)
-        (self.fixture / "escape-dir").symlink_to(self.base)
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_declared_file_is_served(self):
-        for name, module in HARNESSES.items():
-            routes = module.make_static_routes(self.fixture, self.wwwroot)
-            self.assertEqual((self.fixture / "ok.txt").resolve(),
-                             routes.resolve("/fixture/ok.txt"), name)
+    def _serve(self, module):
+        routes = module.make_static_routes(self.fixture, self.wwwroot)
 
-    def test_each_harness_rejects_traversal(self):
-        for name, module in HARNESSES.items():
-            routes = module.make_static_routes(self.fixture, self.wwwroot)
-            with self.assertRaises(UnsafePathError, msg=name):
-                routes.resolve("/fixture/..%2foutside.txt")
+        class Handler(CoopCoepHandler):
+            def translate_path(self, raw_path):
+                return routes.translate(self, raw_path)
 
-    def test_each_harness_rejects_an_absolute_path(self):
-        for name, module in HARNESSES.items():
-            routes = module.make_static_routes(self.fixture, self.wwwroot)
-            with self.assertRaises(UnsafePathError, msg=name):
-                routes.resolve("/fixture//etc/passwd")
+            def log_message(self, *_):
+                pass
 
-    def test_each_harness_rejects_a_symlink_out_of_the_root(self):
-        for name, module in HARNESSES.items():
-            routes = module.make_static_routes(self.fixture, self.wwwroot)
-            with self.assertRaises(UnsafePathError, msg=name):
-                routes.resolve("/fixture/escape")
-            with self.assertRaises(UnsafePathError, msg=name):
-                routes.resolve("/fixture/escape-dir/outside.txt")
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     functools.partial(Handler, directory=str(self.wwwroot)))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return server.server_port
 
-    def test_undeclared_prefix_is_not_a_static_route(self):
+    def _get(self, port, path, headers=None):
+        request = Request(f"http://127.0.0.1:{port}{path}", headers=headers or {})
+        try:
+            with urlopen(request, timeout=5) as response:
+                return response.status, response.read().decode("utf-8", "replace")
+        except HTTPError as error:
+            return error.code, error.read().decode("utf-8", "replace")
+
+    def test_each_harness_serves_only_declared_files(self):
         for name, module in HARNESSES.items():
-            routes = module.make_static_routes(self.fixture, self.wwwroot)
-            with self.assertRaises(UnsafePathError, msg=name):
-                routes.resolve("/etc/passwd")
+            port = self._serve(module)
+            status, body = self._get(port, "/ok.txt")
+            self.assertEqual((200, "ok"), (status, body), name)
+            status, body = self._get(port, "/fixture/ok.txt")
+            self.assertEqual((200, "fixture-ok"), (status, body), name)
+
+    def test_each_harness_rejects_traversal_over_http(self):
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            for path in ("/..%2foutside.txt", "/%2e%2e/outside.txt", "/dir/..%2f..%2foutside.txt"):
+                status, body = self._get(port, path)
+                self.assertEqual(404, status, f"{name} {path}")
+                self.assertNotIn("SECRET", body, f"{name} {path}")
+
+    def test_each_harness_rejects_absolute_paths_over_http(self):
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            for path in ("//etc/passwd", "/fixture//etc/passwd"):
+                status, body = self._get(port, path)
+                self.assertEqual(404, status, f"{name} {path}")
+                self.assertNotIn("root:", body, f"{name} {path}")
+
+    def test_each_harness_rejects_symlinks_out_of_any_root_over_http(self):
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            for path in ("/escape.txt", "/dir/escape-dir/outside.txt", "/fixture/escape"):
+                status, body = self._get(port, path)
+                self.assertEqual(404, status, f"{name} {path}")
+                self.assertNotIn("SECRET", body, f"{name} {path}")
+
+    def test_each_harness_rejects_an_escaping_precompressed_variant(self):
+        # /escape.js does not exist, but send_head would negotiate
+        # /escape.js.br, which is a symlink outside the publish directory.
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            status, body = self._get(port, "/escape.js", {"Accept-Encoding": "br, gzip"})
+            self.assertEqual(404, status, name)
+            self.assertNotIn("SECRET", body, name)
+
+    def test_declared_prefix_resolver_still_rejects_escapes(self):
+        routes = HARNESSES["chrome-exit-node"].make_static_routes(self.fixture, self.wwwroot)
+        with self.assertRaises(UnsafePathError):
+            routes.resolve("/fixture/escape")
+        with self.assertRaises(UnsafePathError):
+            routes.resolve("/fixture/..%2foutside.txt")
 
 
 if __name__ == "__main__":
