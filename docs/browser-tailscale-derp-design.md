@@ -3112,15 +3112,17 @@ distinct `net::ERR_*`（WebView 的错误页不一定写 logcat，本 run 就是
 |---|---|---|
 | example-first | ok（2824 ms） | `site1-75s.png`：`net::ERR_SOCKET_NOT_CONNECTED` |
 | example-retry | ok（2671 ms） | `retry-30s.png`：`net::ERR_SSL_PROTOCOL_ERROR`（不是正文） |
-| site2-first（apple） | ok（2903 ms） | `site2-45s.png`：Apple 导航（"Apple" 与图标） |
+| site2-first（apple） | ok（2903 ms） | `site2-45s.png`：地址栏到位，页面**仅**渲染出大号 `Apple` 标题与返回箭头（样式/导航未加载，页面未完成） |
 | site2-retry（apple） | ok（29443 ms） | `retry2-10s/30s.png` 为切换黑帧；`retry2-55s.png` **地址栏到位、页面区全白（未渲染）**，不是导航成功 |
 | peer（tailnet `:8080`） | ok（21528 ms） | `site3-50s.png`：`PODISH_HTTP8080_MARKER` 页面 |
 | http-ip（受控 `:80`） | ok（3061 ms） | `iphttp-30s.png`：`PODISH_HTTP80_MARKER` 页面 |
 
 上表与 `i-native-0005-http80/result.json` 的 `attempts[]` 一致（六个 attempt 的
 `status` 都是 `ok`、`errorCodes` 都为空、`errCount` 都是 0；这恰好说明它们不能当页面判据）。
-**Apple 导航的截图证据取自前一 run `h-native-0005-apple/site2-45s.png`**（同一 harness、
-`with-webview`、同一出口），本 run 的 apple 重试只到"地址栏 + 白页"。
+**完整顶部导航**（Store/Mac/iPad/…/Support）的截图证据**只**取自前一 run
+`h-native-0005-apple/site2-45s.png`（同一 harness、
+`with-webview`、同一出口）；本 run 的 apple 两次都未渲染完成（首次仅 `Apple` 标题与返回
+箭头，重试只有地址栏与白页）。
 
 也就是说本 run 的 example.com **两次都没出正文**（两次错误码还不同），apple 重试也未渲染；
 把它们当作"重试即可成功"会与留档不符，故按上表逐条记录。
