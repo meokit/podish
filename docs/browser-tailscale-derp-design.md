@@ -2966,3 +2966,75 @@ preauth key 有效期 1 h；超时后重跑 `tests/tailnet/start-headscale.sh` �
 还是"Chromium 启动期网络变更回调主动中止"（客户端时序，重试即可）。
 
 **未完成项**：上述首连定位；google 在本环境的出口网络上不可达，无法用任何镜像验证。
+
+### 17.12 第二站点改用 `www.apple.com`（google 在本环境出口网络不可达）
+
+§17.6 已证明 `www.google.com` 在出口主机的网络上不可达（DNS 被污染 + 直连真实 IP 也被
+reset），因此不能拿它验证"第二站点"。按"先在出口节点侧确认可达、再跑"的顺序，先在
+**出口主机、禁用代理**的条件下测候选（本机没有 `http_proxy`/`https_proxy` 环境变量，
+`curl --noproxy '*'` 明确绕过任何代理）：
+
+| URL | 出口主机 `curl --noproxy '*'` | 备注 |
+|---|---|---|
+| `https://www.apple.com/` | `http=200`，`140.206.210.210`，TLS 0.02 s，253,498 B | guest 经 8.8.8.8 也解析到该地址 |
+| `https://www.bing.com/` | `http=302`，`202.89.233.101` | 备选 |
+| `https://www.cloudflare.com/` | `http=200`，`104.16.123.96` | 备选 |
+| `https://example.com/` | `http=200`，`104.20.23.154` | 第一站点基线 |
+| `https://www.google.com/` | `curl: (35) Recv failure: Connection reset by peer` | 不可达，保留原证据 |
+
+补充：guest 对 apple 的第二个解析结果 `17.8.132.148` 在出口主机上 `http=000`
+（不可达），这解释了同 boot 重试时 Chromium 先撞上死地址、`TotalTime` 拉到 34 s 的现象。
+
+`h-native-0005-apple`（native-0005 + 选中出口 + `strictIdentityCaps=1`，`--site2
+https://www.apple.com/`）原文：
+
+```text
+AM1|Starting: Intent { ... dat=https://example.com/... }
+AM1|Status: ok   AM1|TotalTime: 2923
+RETRY|Status: ok  RETRY|TotalTime: 2655
+AM2|Starting: Intent { ... dat=https://www.apple.com/... }
+AM2|Status: ok   AM2|TotalTime: 2715
+RETRY2|Status: ok RETRY2|TotalTime: 34462
+AM3|Starting: Intent { ... dat=http://100.64.0.9:8080/... }
+AM3|Status: ok   AM3|TotalTime: 13965
+ERR1_COUNT=0  ERR2_COUNT=0  RETRY_ERR_COUNT=0  RETRY2_ERR_COUNT=0  ERR3_COUNT=0
+```
+
+截图与内容（`result.json` 的 `sites` 已是 `example.com / www.apple.com / 100.64.0.9:8080`）：
+
+| 截图 | uniqueColors / 均值 | 内容 |
+|---|---|---|
+| `site1-75s.png`（example 首次） | 1273 / [239,239,239] | `net::ERR_SOCKET_NOT_CONNECTED`（§17.7 的瞬时首连中止） |
+| `retry-30s.png`（example 重试） | 956 / [239,239,239] | **example.com 正文**（三段文字） |
+| `site2-45s.png`（apple 首次） | 1018 / [240,239,240] | **apple.com 顶部导航**：Apple 标识、Store、Mac、iPad、iPhone、Watch、Vision、AirPods、Home、Entertainment、Accessories、Support、搜索与购物袋图标 |
+| `retry2-10s/30s.png`（apple 重试中） | 601 / [21,21,21] | 导航切换的纯黑过渡帧（只有状态栏/任务栏），不是页面 |
+| `retry2-55s.png` | 951 / [240,240,240] | **apple.com 顶部导航**（同上） |
+| `site3-50s.png` | 956 / [238,238,239] | **fixture 页正文**"podish tailnet fixture / request received" |
+
+`am start` 在这里同样**只作参考**：apple 首次 `ok` 且 2.7 s 打开、截图有导航；纯黑过渡帧
+证明"`ok` + 非纯色"本身也不足以判成功，判据必须是**可辨认的页面内容**。
+
+出口侧（apple 的真实 CDN 地址，不是代理侧结论）：
+
+```text
+2026/12/11 00:53:37 netstack: forwarding incoming connection to 140.206.210.210:443
+2026/12/11 00:53:46 netstack: forwarding incoming connection to 140.206.210.210:443
+2026/12/11 00:55:02 netstack: forwarding incoming connection to 23.215.188.247:443
+2026/12/11 00:55:20 netstack: forwarding incoming connection to 17.8.132.148:443
+```
+
+WebView 自身 UA 命中 tsnet `:8080`（同 run）：
+
+```text
+2026/12/11 00:56:11 HTTP_RX method=GET uri="/webview?from=webview" host="100.64.0.9:8080" \
+  ua="Mozilla/5.0 (Linux; Android 13; redroid13_arm64_only Build/TQ3A.230805.001.S1; wv) \
+  AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/109.0.5414.123 Safari/537.36" \
+  remote=100.64.0.23:49369
+```
+
+负对照仍用公网地址（§17.8 的 `b-native-0005-no-exit`：example.com →
+`ERR_NAME_NOT_RESOLVED`、出口 `forwarding` 0 条），本次不重复。
+
+诊断层同时把 `RESOLVE|` 改成解析真实的 `SITE1`/`SITE2` 主机名（而不是写死两个域名），
+并允许 `--site2` 选择第二站点、对第二站点也做同 boot 重试；google 的失败证据
+（§17.6、`d-browser-0005-exit/site2-45s.png`）原样保留，未删除。
