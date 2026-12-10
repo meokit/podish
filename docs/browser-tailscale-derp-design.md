@@ -2910,17 +2910,20 @@ IPHTTP|Status: ok  IPHTTP|TotalTime: 2857
   `retry-30s.png` 渲染出 **example.com 正文**；
 - 首次与重试在出口侧解析到**同一个**地址，且都有 `forwarding` 记录：
   `00:27:49 … 104.20.23.154:443`（首次，失败）与 `00:29:03 … 104.20.23.154:443`（重试，成功）；
-- 端口 80 的第三方 IP 字面量 `http://172.66.147.243/` 渲染出 Cloudflare `error code: 1003`。
-  它只证明"应用能发起并渲染一个明文 HTTP 页面"，**不能**据此说"失败是 TLS 问题"：该端点
-  不受我们控制、没有服务端记录，且可能重定向。受控、带唯一标记、有服务端 UA 记录的 :80
-  对照见 17.13。
+- 端口 80 的第三方 IP 字面量 `http://172.66.147.243/` 渲染出 Cloudflare `error code: 1003`，
+  出口日志同时有 `00:30:01 forwarding incoming connection to 172.66.147.243:80`。因此这次
+  实验**确实证明了**：该次 WebView 的公网明文请求经出口发出，并收到了一个响应、显示为
+  `1003` 页面。它**不能**进一步推断响应的来源、重定向链，或与 HTTPS 失败的关系——该端点
+  不受我们控制、没有服务端记录。受控、带唯一标记、有服务端 UA 记录的 :80 对照见 17.13，
+  两条实验各自只保留各自能证明的部分。
 
-结论：native 档的公网 HTTPS **不是**"缺 0005""Tunnel 能力位上报错误"或"TLS 配置错误"，
-而是 **WebView 客户端启动后的第一次导航在传输层被瞬时中止**，随后同一进程、同一地址、
-同一出口上的重试成功。真正的下一个修点在 guest 侧首连：需要抓到第一次 `connect` 的
-errno 与 relay 的 flow key（见 17.11），判断是首次 flow 的 uid/网络绑定尚未稳定导致
-SYN-ACK 回程被丢，还是 Chromium 在启动期收到网络变更回调主动放弃。现有证据不足以在
-两者间下结论，本节不做断言。
+结论（按 review 降级）：同一镜像、同一 URL、同一出口在 `g`/`h` 的重试里确实渲染出了
+example.com 正文，说明**这套配置可以成功**；但 `i` 这次重试同样失败，所以"重试成功"
+不是稳定判据，**这次失败发生在哪一层仍未定位**。可以保留的负面结论只有：
+两次尝试的 `PARTIAL_CONNECTIVITY` 与 `loadavg` 相同（能力回调、CPU 饥饿都不足以解释
+差异），失败那次的连接在出口侧确实被 `forwarding`（不是"没有路由"）。真正的下一个
+修点在 guest 侧首连：需要抓第一次 `connect` 的 errno 与 relay 的 flow key（见 17.11），
+现有证据不足以在"首 flow 绑定"与"Chromium 启动期网络回调"之间二选一，本节不做断言。
 
 诊断层为此增加（`tests/tailnet/chrome-webview-exit-node.py`）：
 
@@ -3097,6 +3100,18 @@ IPHTTP|Status: ok   IPHTTP|TotalTime: 3061
 
 本轮 `result.json` 也首次带上结构化证据：`pageConclusionValid=true`（预热聚焦成功）、
 `attempts[]` 逐次记录 `status/totalTimeMs/focusWebView/errorCodes/shots`、
-`shotDetails[]` 记录每张截图时的 focus 行。该 run 的 example.com 首次与重试都撞上已知的
-瞬时中止（`ERR_SSL_PROTOCOL_ERROR`），apple.com 首次成功，`iphttp` 成功——三种结果在同一
-份 JSON 里可区分，不再靠 png 文件名推断。
+`shotDetails[]` 记录每张截图时的 focus 行。**`status` 是 Activity 的启动结果，不是页面
+结果**：`am start -W` 在页面报错时照样返回 `ok`，`errorCodes` 只是 logcat 里出现的
+distinct `net::ERR_*`（WebView 的错误页不一定写 logcat，本 run 就是空）。页面判据是截图，
+逐次如下：
+
+| attempt | `status`（Activity） | 截图所见 |
+|---|---|---|
+| example-first | ok（2824 ms） | `site1-75s.png`：`net::ERR_SOCKET_NOT_CONNECTED` |
+| example-retry | ok（2671 ms） | `retry-30s.png`：`net::ERR_SSL_PROTOCOL_ERROR`（不是正文） |
+| site2-first（apple） | ok（2903 ms） | `site2-45s.png`：Apple 导航（"Apple" 与图标） |
+| site2-retry | ok（29443 ms） | `retry2-10s/30s.png` 为切换黑帧，`retry2-55s.png` 为 Apple 导航 |
+| http-ip（受控 :80） | ok（3061 ms） | `iphttp-30s.png`：`PODISH_HTTP80_MARKER` 页面 |
+
+也就是说本 run 的 example.com **两次都没出正文**，错误码还不同；把它当作"重试即可成功"
+会与留档不符，故按上表逐条记录。
