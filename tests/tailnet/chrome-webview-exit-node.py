@@ -66,6 +66,13 @@ k() {
     echo "WVB|$*" > /dev/kmsg
     printf 'WVB|%s\n' "$*" >> /dev/console 2>/dev/null
 }
+# Distinct net::ERR_* codes, not matching lines. A single failed navigation can
+# log the same code many times, and `logcat -d` without -b all only reads the
+# main buffer while `logcat -c` clears every buffer (so system/crash entries
+# would be cleared but never counted).
+errcodes() {
+    logcat -d -b all 2>/dev/null | grep -o 'net::ERR_[A-Z0-9_]*' | sort -u
+}
 waitprop() {
     n=0
     while [ "$n" -lt "$2" ]; do
@@ -173,7 +180,16 @@ while [ "$n" -lt 90 ]; do
     dumpsys window 2>/dev/null | grep -q 'mCurrentFocus=.*WebViewBrowserActivity' && break
     n=$((n+1)); sleep 2
 done
-k "PREWARM_FOCUS iterations=$n focus=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus)"
+focus=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus)
+case "$focus" in
+    *WebViewBrowserActivity*) warm=1 ;;
+    *) warm=0 ;;
+esac
+k "PREWARM_FOCUS iterations=$n warm=$warm focus=$focus"
+# A warm-up that never focuses the client and a warm-up that is merely slow look
+# the same in a bare iteration count, so say which one happened. The harness
+# refuses to draw page conclusions when this line says warm=0.
+[ "$warm" = 1 ] || k "PREWARM_FAILED focus=$focus"
 # The renderer also has to finish its first navigation; 20s is enough for
 # about:blank once the activity is focused.
 sleep 20
@@ -199,7 +215,8 @@ app=$(pidof com.android.webview_shell 2>/dev/null || pidof org.chromium.webview_
 k "APPSTAT $( [ -n "$app" ] && grep -E '^(Uid|Gid|CapEff|NoNewPrivs|Seccomp):' /proc/$app/status 2>/dev/null | tr '\n' ' ')"
 logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|WebViewFactory|cr_LibraryLoader|webview|chromium|setresgid|setresuid|SIGABRT|FATAL' | tail -60 |
     while IFS= read -r l; do k "LOG1|$l"; done
-k "ERR1_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
+k "ERR1_CODES=$(errcodes | tr '\n' ',')"
+k "ERR1_COUNT=$(errcodes | wc -l | tr -d ' ')"
 k "STAGE1_DONE"
 
 # Same-boot retry with the same URL. If the first navigation aborted while the
@@ -215,7 +232,8 @@ sleep 45
 k "RETRY_FOCUS window=$(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp' | tr '\n' ' ')"
 logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|ssl_client|chromium|cr_' | tail -30 |
     while IFS= read -r l; do k "RLOG|$l"; done
-k "RETRY_ERR_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
+k "RETRY_ERR_CODES=$(errcodes | tr '\n' ',')"
+k "RETRY_ERR_COUNT=$(errcodes | wc -l | tr -d ' ')"
 # IPHTTP_SITE
 
 # Same shell-level exit check again: this is the mid-run negative control.
@@ -234,7 +252,8 @@ sleep 35
 k "FOCUS2 window=$(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp' | tr '\n' ' ')"
 logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|SIGABRT|FATAL|setresgid|chromium|AwContents|cr_' | tail -40 |
     while IFS= read -r l; do k "LOG2|$l"; done
-k "ERR2_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
+k "ERR2_CODES=$(errcodes | tr '\n' ',')"
+k "ERR2_COUNT=$(errcodes | wc -l | tr -d ' ')"
 
 # Same-boot retry for site 2. Site 1 has shown a transient first-navigation
 # transport abort; the second site is retried the same way so a failure there
@@ -247,7 +266,8 @@ sleep 45
 k "RETRY2_FOCUS window=$(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp' | tr '\n' ' ')"
 logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|ssl_client|chromium|cr_' | tail -30 |
     while IFS= read -r l; do k "RLOG2|$l"; done
-k "RETRY2_ERR_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
+k "RETRY2_ERR_CODES=$(errcodes | tr '\n' ',')"
+k "RETRY2_ERR_COUNT=$(errcodes | wc -l | tr -d ' ')"
 # PEER_SITE
 k "PROBE_DONE"
 """
@@ -278,7 +298,8 @@ sleep 45
 k "FOCUS3 window=$(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp' | tr '\n' ' ')"
 logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|SIGABRT|FATAL|chromium|AwContents' | tail -30 |
     while IFS= read -r l; do k "LOG3|$l"; done
-k "ERR3_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
+k "ERR3_CODES=$(errcodes | tr '\n' ',')"
+k "ERR3_COUNT=$(errcodes | wc -l | tr -d ' ')"
 """
 # Port-80 control on a public address reached through the same exit. It proves
 # the app's TCP/HTTP path out of the guest independently of TLS, and it needs no
@@ -291,7 +312,8 @@ k "IPHTTP_END"
 sleep 30
 logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|ssl_client|chromium' | tail -20 |
     while IFS= read -r l; do k "ILOG|$l"; done
-k "IPHTTP_ERR_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
+k "IPHTTP_ERR_CODES=$(errcodes | tr '\n' ',')"
+k "IPHTTP_ERR_COUNT=$(errcodes | wc -l | tr -d ' ')"
 """
 
 # Site substitution happens in make_fixture: site 2 is selectable because the
@@ -727,12 +749,31 @@ def main():
         page.on("console", console)
         page.on("pageerror", lambda err: errors.append(redact(str(err), auth)))
         shots = []
+        last_focus = ""
 
         def shoot(tag):
+            """Capture the canvas and record what the guest was focused on.
+
+            A png only says the compositor had a surface. Pairing it with the
+            last focus line and a per-tag detail entry is what lets a later
+            reader tell a WebView page from a Launcher frame, and a failed
+            capture is recorded instead of printed and forgotten.
+            """
             name = a.out / f"{tag}.png"
-            page.locator("canvas").screenshot(path=name, timeout=15000)
+            try:
+                page.locator("canvas").screenshot(path=name, timeout=15000)
+            except Exception as error:
+                result.setdefault("shotFailures", []).append({"tag": tag, "error": str(error)})
+                print("SHOT FAILED", tag, error, flush=True)
+                return
             shots.append(name.name)
             result["shots"].append(name.name)
+            result.setdefault("shotDetails", []).append({
+                "tag": tag, "file": name.name,
+                "seconds": round(time.monotonic() - started, 1),
+                "focus": last_focus,
+                "focusWebView": "WebViewBrowserActivity" in last_focus,
+            })
             print("SHOT", tag, flush=True)
 
         try:
@@ -764,6 +805,8 @@ def main():
                 lines = e["kmsg"][seen:]
                 seen = len(e["kmsg"])
                 for line in lines:
+                    if "FOCUS" in line and "window=" in line:
+                        last_focus = line
                     if "AM1_BEGIN" in line and am1 is None:
                         am1 = time.monotonic()
                         # A cold WebView in this guest needs well over a minute
@@ -842,6 +885,52 @@ def main():
                 page.wait_for_timeout(1000)
             e = page.evaluate("window.evidence")
             kmsg = [redact(x, auth) for x in e["kmsg"]]
+            def first(sub):
+                return next((x for x in kmsg if sub in x), "")
+
+            def field(prefix, name):
+                return next((x.split(f"{name}:", 1)[1].strip()
+                             for x in kmsg if f"{prefix}|{name}:" in x), None)
+
+            def attempt(name, prefix, focus_tag, err_tag, url, shot_prefix):
+                total = field(prefix, "TotalTime")
+                focus = first(f"{focus_tag} window=") if focus_tag else ""
+                codes = first(f"{err_tag}_CODES=")
+                count = first(f"{err_tag}_COUNT=")
+                count_text = count.split("=", 1)[1] if count else ""
+                return {
+                    "name": name,
+                    "url": url,
+                    "status": field(prefix, "Status"),
+                    "totalTimeMs": int(total) if total and total.isdigit() else None,
+                    "focus": focus,
+                    "focusWebView": "WebViewBrowserActivity" in focus,
+                    "errorCodes": codes.split("=", 1)[1] if codes else "",
+                    "errCount": int(count_text) if count_text.isdigit() else None,
+                    "shots": [d["tag"] for d in result.get("shotDetails", [])
+                              if d["tag"].startswith(shot_prefix)],
+                }
+
+            if not a.display_only:
+                # `sites` above lists the first attempt at each origin; these
+                # entries keep the retries distinguishable from it in the JSON.
+                result["sitesAreFirstAttempts"] = True
+                result["attempts"] = [
+                    attempt("example-first", "AM1", "FOCUS1", "ERR1", SITE1, "site1-"),
+                    attempt("example-retry", "RETRY", "RETRY_FOCUS", "RETRY_ERR", SITE1, "retry-"),
+                    attempt("site2-first", "AM2", "FOCUS2", "ERR2", a.site2, "site2-"),
+                    attempt("site2-retry", "RETRY2", "RETRY2_FOCUS", "RETRY2_ERR", a.site2, "retry2-"),
+                    attempt("peer", "AM3", "FOCUS3", "ERR3", a.peer_url, "site3-"),
+                ] + ([attempt("http-ip", "IPHTTP", "", "IPHTTP_ERR", a.http_ip_url, "iphttp-")]
+                     if a.http_ip_url else [])
+                result["attempts"] = [x for x in result["attempts"] if x["url"]]
+                prewarm_line = first("PREWARM_FOCUS")
+                result["prewarm"] = prewarm_line or None
+                result["pageConclusionValid"] = "warm=1" in prewarm_line
+                if not result["pageConclusionValid"]:
+                    print("PAGE CONCLUSION INVALID: the WebView client was not focused "
+                          "after the warm-up", flush=True)
+
             result.update({
                 "events": e["events"], "candidate": e.get("candidate"), "relay": e.get("relay"),
                 "frames": e["frames"], "firstFrameSeconds": first_frame, "stats": e["stats"],
