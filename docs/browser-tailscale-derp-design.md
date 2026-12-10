@@ -3151,9 +3151,12 @@ namespace 用宿主 socket 承载 guest egress，缺 `AID_INET` 的进程因此�
 → 通过策略（`ENETUNREACH` 来自刻意 decline 的 resolver）；root/系统服务 → 通过。
 `AndroidPrivateEgress_IsOffForPlainLinuxContainers` 固定普通 Linux 的兼容默认。
 
-仍存在的前提：本机缺少 `tests/android/native-private-network.py` 要求的
-`--compositor`、`--angle-dir` 与 native fixture，未能在真实 Android 启动里复跑该三类
-进程；这一点在报告里列为未完成，而不是用单测冒充。
+仍存在的前提（2026-12-11 复核）：本机仍然缺少 `tests/android/native-private-network.py`
+要求的 `--compositor`（全仓与 `~/.podish` 均无 `PodishCompositor.framework`）、
+`--angle-dir`（无 `libEGL.dylib`/`libGLESv2.dylib`）与 native fixture；
+`scripts/apple/prepare-compositor.sh` 需要联网拉取 DiligentCore/abseil/Vulkan-Headers/
+KosmicKrisp 与 Metal 4 工具链，超出本轮验证预算。`--window-finder` 可用 `--no-capture`
+跳过，但前两项无法替代，因此该三类进程的真实启动验证**未做**，不用单测冒充。
 
 ### 18.2 Release 里的 relay/资格入口（P0-2）
 
@@ -3230,6 +3233,35 @@ frame 数、socket 路径）单独报告；harness 在结果里记录并在 0 fr
 
 验证：`Fiberish.Tests/Podish/AndroidSoftwareDisplayTests.cs`（4 条：存在通过、缺失带
 路径/修复、目录被拒、非 arm64 ABI 被拒）。
+
+端到端验证（2026-12-11，默认 Release 发布，导出扫描通过；两次只换镜像 store）：
+
+| | 缺库方向 | 有库方向 |
+|---|---|---|
+| image store | `artifacts/fixtures/browser-image-v3` | `artifacts/fixtures-hwc/browser-image-v3-hwc` |
+| `image.json` sha256 | `1a2a0bae9cdcf29fff8d7c7b04cbf3866afc4f3f8d5b7ea5fe261cff4377ebb9` | `e7d8bd4ece0e4cec25b63164280dfebce5191caed1c73aede72e68ae38adf568` |
+| layers | `blobs/rootfs.tar`（sha `40828c36…`，1,067,253,760 B） | 同 base + `blobs/33714a1b….tar`（30,720 B） |
+| HWC entry | 无 | `/vendor/lib64/hw/hwcomposer.podish.so`，mode 0644，uid/gid 0，28,864 B，sha `c66e2955…33c9` |
+
+有库 store 由 `android/append-framework-overlay.py` 从**同一个** base 追加一个 layer 得到，
+除该 layer 外与缺库 store 完全一致。两方向都用 `tests/browser/android-software-display.py`
+启动（不注入任何诊断 overlay；静态路由复用 18.5 的处理器）。
+
+缺库方向：`StartAndroidDevice` 在 **85 ms** 返回、0 frame、guest 输出为空（从未执行
+`/init`），错误原文节选：
+
+```text
+System.InvalidOperationException: Software display requires the guest Wayland HWC at
+'/vendor/lib64/hw/hwcomposer.podish.so', but it is absent from the merged image index of
+'…/fixture/image.json'. Build it with android/build-wayland-hwc.sh and append it as an
+overlay layer (or use the hardware/WebGPU display profile). …
+   at Podish.Core.AndroidSoftwareDisplay.RequireHwc(...)
+   at Podish.Browser.BrowserLayerRootfs.CreateRootFileSystemFactory(...)
+```
+
+有库方向：启动返回 `ok`；`firstFrameSeconds=133.3`，`contentReadySeconds=249.5`，
+`frames=1`，canvas `uniqueColors=536`、均值 `[25,27,38]`，`final.png` 是 Launcher 与
+Google 搜索栏（非纯色、非启动图）。
 
 仍存在的前提：没有"无诊断 overlay 且自带该 HWC"的可发布镜像，因此本轮**没有**做
 "缺库立即失败 / 有库出首帧"的整机启动验证；只做了索引校验与诊断导出的代码级验证。

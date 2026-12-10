@@ -263,12 +263,16 @@ public static partial class BrowserExports
     ///     differently from "the HWC library is missing" (the latter fails before start).
     /// </summary>
     [JSExport]
-    public static string GetDisplayDiagnostics() => JsonSerializer.Serialize(new
+    public static string GetDisplayDiagnostics()
     {
-        waylandClients = BrowserAndroidDesktop.AcceptedClients,
-        frames = BrowserAndroidDesktop.PresentedFrames,
-        waylandSocket = ContainerRunRequest.WaylandDisplaySocketPath
-    });
+        // Hand-written so the trimmed browser build does not need the reflection
+        // serializer for three integers and a constant string.
+        return "{\"waylandClients\":" + BrowserAndroidDesktop.AcceptedClients.ToString(
+                   System.Globalization.CultureInfo.InvariantCulture) +
+               ",\"frames\":" + BrowserAndroidDesktop.PresentedFrames.ToString(
+                   System.Globalization.CultureInfo.InvariantCulture) +
+               ",\"waylandSocket\":\"" + ContainerRunRequest.WaylandDisplaySocketPath + "\"}";
+    }
 
     [JSExport]
     public static Task<string> StartAndroidDevice(string imageJsonUrl, string configJson, int rows, int cols) =>
