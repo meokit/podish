@@ -12,7 +12,9 @@ public static partial class BrowserExports
     // Explicit diagnostic. No guest connection, relay packet transmission,
     // Control Plane, or persistent identity. Keep the socket open long enough
     // to observe a real server KeepAlive and verify a subsequent Pong.
+#if PODISH_QUALIFICATION
     [JSExport]
+#endif
     public static unsafe string RunDerpSessionProbe(int timeoutMs)
     {
         if (timeoutMs is < 100 or > 180000) return "FAIL invalid DERP session timeout";

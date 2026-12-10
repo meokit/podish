@@ -16,7 +16,9 @@ public static partial class BrowserExports
 
     // Hand over the authorized snapshot and node key inside Rust. No private
     // key crosses the managed/JS boundary for the data plane.
+#if PODISH_QUALIFICATION
     [JSExport]
+#endif
     public static bool PrepareTailnetDataPlane(int region)
     {
         if (_tailnetHandle != 0 || _controlHandle == 0 || region <= 0) return false;
@@ -28,7 +30,9 @@ public static partial class BrowserExports
 
     // An exit node is never selected implicitly. The Rust session independently
     // checks that this key has an approved IPv4 default in the fresh map.
+#if PODISH_QUALIFICATION
     [JSExport]
+#endif
     public static unsafe bool PrepareTailnetExitDataPlane(int region, string nodeKey)
     {
         if (_tailnetHandle != 0 || _controlHandle == 0 || region <= 0 ||
@@ -63,7 +67,9 @@ public static partial class BrowserExports
         }
     }
 
+#if PODISH_QUALIFICATION
     [JSExport]
+#endif
     public static unsafe string CopyTailnetStats()
     {
         if (_tailnetHandle == 0) return "{\"ready\":false,\"error\":\"no relay\"}";
@@ -78,7 +84,9 @@ public static partial class BrowserExports
 
     // Preflight only: no guest loop is running. The later guest uses exactly
     // the same bounded StepTailnet in the scheduler's park/poll hook.
+#if PODISH_QUALIFICATION
     [JSExport]
+#endif
     public static string PollTailnetRelay(int waitMs)
     {
         if (waitMs is < 0 or > 250) return "{\"ready\":false,\"error\":\"invalid wait\"}";
@@ -109,7 +117,9 @@ public static partial class BrowserExports
     }
 
     // Called only after the guest exits, or after failed preflight.
+#if PODISH_QUALIFICATION
     [JSExport]
+#endif
     public static void StopTailnetDataPlane()
     {
         if (_tailnetHandle == 0) return;

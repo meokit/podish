@@ -6,7 +6,9 @@ namespace Podish.Browser;
 public static partial class BrowserExports
 {
     // Explicit codec qualification; no server, credentials or guest attachment.
+#if PODISH_QUALIFICATION
     [JSExport]
+#endif
     public static string RunControlCodecSelfTest()
     {
         try

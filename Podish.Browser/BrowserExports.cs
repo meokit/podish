@@ -257,6 +257,19 @@ public static partial class BrowserExports
         waylandSocket = ContainerRunRequest.WaylandDisplaySocketPath
     });
 
+    /// <summary>
+    ///     Whether this build exports the qualification probes and the tailnet data plane.
+    /// </summary>
+    [JSExport]
+    public static bool QualificationToolsEnabled()
+    {
+#if PODISH_QUALIFICATION
+        return true;
+#else
+        return false;
+#endif
+    }
+
     [JSExport]
     public static Task<string> StartAndroidDevice(string imageJsonUrl, string configJson, int rows, int cols) =>
         StartAndroidDeviceCore(imageJsonUrl, configJson, 0, rows, cols);

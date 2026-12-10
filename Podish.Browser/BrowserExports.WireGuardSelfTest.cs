@@ -7,7 +7,9 @@ namespace Podish.Browser;
 public static partial class BrowserExports
 {
     // No network, DERP, TUN or guest. Only an explicit two-peer diagnostic.
+#if PODISH_QUALIFICATION
     [JSExport]
+#endif
     public static unsafe string RunWireGuardSelfTest()
     {
         const int cap = 1312;

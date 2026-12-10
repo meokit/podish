@@ -298,7 +298,7 @@ class Toolchain:
             require(actual is not None and actual.resolve() == expected.resolve(),
                     f"MSBuild shared toolchain path mismatch: expected {expected.name}")
 
-    def publish(self, output, jobs, boot_profile=False):
+    def publish(self, output, jobs, boot_profile=False, qualification=False):
         self.verify()
         output = output.resolve()
         require(output != self.root and output not in self.root.parents and self.root not in output.parents
@@ -327,9 +327,13 @@ class Toolchain:
                 f"-p:MicrosoftNetCoreAppRuntimePackDir={self.pack}",
                 f"-p:_WebAssemblySdkTasksAssembly={self.pack_tasks / 'Microsoft.NET.Sdk.WebAssembly.Pack.Tasks.dll'}",
                 f"-p:WasmCachePath={cache}",
-                *(["-p:PodishBootProfile=true"] if boot_profile else []), cwd=REPO, env=env)
+                *(["-p:PodishBootProfile=true"] if boot_profile else []),
+                *(["-p:PodishQualificationTools=true"] if qualification else []), cwd=REPO, env=env)
         run(sys.executable, HERE / "audit_shared_browser.py", stage / "wwwroot",
             "--out", stage / "browser-abi-manifest.json")
+        if not qualification:
+            # A Release publish must not carry the probes or the relay data plane.
+            run(sys.executable, HERE / "check_release_exports.py", stage / "wwwroot")
         shutil.copy2(self.manifest, stage / "toolchain-manifest.json")
         stage.rename(output)
         print(f"Qualified browser publish: {output}", flush=True)
@@ -349,6 +353,8 @@ def main():
     p = sub.add_parser("publish")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--boot-profile", action="store_true", help="Enable existing diagnostic guest boot profiling")
+    p.add_argument("--qualification", action="store_true",
+                   help="include test probes and the tailnet data plane (not for Release)")
     a = parser.parse_args()
     require(1 <= a.jobs <= 16, "Invalid jobs")
     toolchain = Toolchain(a.root)
@@ -361,7 +367,7 @@ def main():
                                  a.emscripten_sdk, a.emscripten_node, a.emscripten_python,
                                  a.runtime_pack, a.targeting_packs)
     else:
-        toolchain.publish(a.out, a.jobs, a.boot_profile)
+        toolchain.publish(a.out, a.jobs, a.boot_profile, a.qualification)
 
 
 if __name__ == "__main__":

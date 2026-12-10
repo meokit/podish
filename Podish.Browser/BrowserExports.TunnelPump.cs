@@ -16,7 +16,9 @@ public static partial class BrowserExports
     // Runs on the idle Browser owner worker. This is not a guest scheduler or
     // a transport implementation; stopping must use the SAB control flag + IRQ
     // because JS messages on the blocked owner worker cannot be dispatched.
+#if PODISH_QUALIFICATION
     [JSExport]
+#endif
     public static unsafe string RunTunnelPump(bool seedEcho)
     {
         ulong handle = 0;

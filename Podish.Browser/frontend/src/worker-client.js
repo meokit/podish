@@ -883,6 +883,9 @@ export function createPodishWorkerClient() {
             if (!peer?.ExitNodeOption || peer.Online !== true || !peer.AllowedIPs?.includes('0.0.0.0/0'))
                 throw new Error('Selected exit node is not an approved online IPv4 candidate.')
         }
+        if (!await invoke('QualificationToolsEnabled', []))
+            throw new Error('Tailnet data plane requires a qualification build ' +
+                '(-p:PodishQualificationTools=true); this publish does not export it.')
         const prepared = exitNodeKey === null
             ? await invoke('PrepareTailnetDataPlane', [region])
             : await invoke('PrepareTailnetExitDataPlane', [region, exitNodeKey])

@@ -9,7 +9,9 @@ public static partial class BrowserExports
     // Diagnostic only: real DERP requires an authenticated ClientInfo before
     // ServerInfo/Ping/Pong. Simulation is explicitly selected by the page and
     // never used by the Android guest networking path.
+#if PODISH_QUALIFICATION
     [JSExport]
+#endif
     public static unsafe string RunDerpTransportProbe(bool simulation, int timeoutMs)
     {
         if (timeoutMs is < 100 or > 60000) return "FAIL invalid DERP timeout";

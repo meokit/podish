@@ -8,7 +8,9 @@ namespace Podish.Browser;
 public static partial class BrowserExports
 {
     // A standalone in-memory test: no guest, OS socket, or host transport.
+#if PODISH_QUALIFICATION
     [JSExport]
+#endif
     public static unsafe string RunTunnelSelfTest()
     {
         const uint localIp = 0x0a400002;
