@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "android"))
@@ -80,14 +81,21 @@ class BuildPropTest(unittest.TestCase):
                           ("system/build.prop", b"ro.hw_timeout_multiplier=5\n")])
 
     def test_verify_rejects_a_second_assignment(self):
+        # The effective (last) value is the requested one, so the only remaining
+        # reason to fail is that the key is assigned twice.
         with self.assertRaises(SystemExit):
             self._verify([("system/build.prop",
-                           b"ro.hw_timeout_multiplier=5\nro.hw_timeout_multiplier = 9\n")])
+                           b"ro.hw_timeout_multiplier=5\nro.hw_timeout_multiplier=5\n")])
 
     def test_verify_rejects_a_spaced_later_assignment(self):
         with self.assertRaises(SystemExit):
             self._verify([("system/build.prop",
-                           b"ro.hw_timeout_multiplier=5\nro.hw_timeout_multiplier =9\n")])
+                           b"ro.hw_timeout_multiplier=5\nro.hw_timeout_multiplier = 5\n")])
+
+    def test_verify_normalizes_a_dot_slash_member_name(self):
+        with self.assertRaises(SystemExit):
+            self._verify([("./system/build.prop", b"ro.hw_timeout_multiplier=5\n"),
+                          ("system/build.prop", b"ro.hw_timeout_multiplier=5\n")])
 
 
 class ProviderLayerTest(unittest.TestCase):
@@ -139,6 +147,49 @@ class ProviderLayerTest(unittest.TestCase):
         tar.close()
         self.assertEqual({}, contents)
 
+    def test_rejects_a_symlinked_provider_root(self):
+        link = self.root / "provider-link"
+        link.symlink_to(self.provider)
+        tar, _, contents = self._layer()
+        with self.assertRaises(SystemExit):
+            PROBE.layer_add_provider(tar, contents, link)
+        tar.close()
+        self.assertEqual({}, contents)
+
+    def test_rejects_a_fifo_without_opening_it(self):
+        name = PROBE.WEBVIEW_PROVIDER_MEMBERS[0]
+        target = self.provider / name
+        target.unlink()
+        os.mkfifo(target)
+        tar, _, contents = self._layer()
+        # A design that opens before checking the type would block here.
+        with self.assertRaises(SystemExit):
+            PROBE.layer_add_provider(tar, contents, self.provider)
+        tar.close()
+        self.assertEqual({}, contents)
+
+    def test_rejects_a_member_replaced_between_check_and_open(self):
+        name = PROBE.WEBVIEW_PROVIDER_MEMBERS[0]
+        target = self.provider / name
+        original = os.lstat
+        swapped = []
+
+        def racing_lstat(path, *args, **kwargs):
+            status = original(path, *args, **kwargs)
+            if path == Path(name).name and not swapped:
+                swapped.append(True)
+                target.unlink()
+                target.symlink_to("/etc/hosts")
+            return status
+
+        tar, _, contents = self._layer()
+        with unittest.mock.patch.object(os, "lstat", side_effect=racing_lstat):
+            with self.assertRaises(SystemExit):
+                PROBE.layer_add_provider(tar, contents, self.provider)
+        tar.close()
+        self.assertTrue(swapped)
+        self.assertEqual({}, contents)
+
     def test_rejects_a_hard_linked_member(self):
         name = PROBE.WEBVIEW_PROVIDER_MEMBERS[0]
         os.link(self.provider / name, self.root / "hardlink")
@@ -148,13 +199,26 @@ class ProviderLayerTest(unittest.TestCase):
         tar.close()
         self.assertEqual({}, contents)
 
-    def test_rejects_a_duplicate_destination(self):
+    def test_layer_add_file_also_rejects_a_leaf_symlink(self):
+        # The --hwc-so path goes straight to layer_add_file; it must not lose the
+        # checks that the provider walk applies.
+        target = self.root / "hwc.podish.so"
+        target.symlink_to("/etc/hosts")
         tar, _, contents = self._layer()
+        with self.assertRaises(SystemExit):
+            PROBE.layer_add_file(tar, contents, "vendor/lib64/hw/hwcomposer.podish.so", target)
+        tar.close()
+        self.assertEqual({}, contents)
+
+    def test_rejects_a_duplicate_destination(self):
+        tar, archive, contents = self._layer()
         PROBE.layer_add(tar, contents, "vendor/x", b"one", 0o644)
         with self.assertRaises(SystemExit):
             PROBE.layer_add(tar, contents, "vendor/x", b"two", 0o644)
         tar.close()
-        self.assertEqual({"vendor/x"}, set(contents))
+        with tarfile.open(fileobj=io.BytesIO(archive.getvalue())) as check:
+            self.assertEqual(1, check.getnames().count("vendor/x"))
+            self.assertEqual(b"one", check.extractfile("vendor/x").read())
 
 
 class PermissionXmlTest(unittest.TestCase):
@@ -174,6 +238,7 @@ class PermissionXmlTest(unittest.TestCase):
 
 class ExtractorTest(unittest.TestCase):
     def setUp(self):
+        # Do not rely on an artifacts/tmp that another test or run left behind.
         SCRATCH.mkdir(parents=True, exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=SCRATCH)
         self.root = Path(self.temp.name)

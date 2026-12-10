@@ -524,7 +524,7 @@ def property_key(line):
     if b"=" not in body:
         return None, None
     key, value = body.split(b"=", 1)
-    return key.strip(b" \t\r"), value.strip(b" \t\r")
+    return key.strip(b" \t\r\x0b\x0c"), value.strip(b" \t\r\x0b\x0c")
 
 
 def property_lines(text, key):
@@ -653,24 +653,70 @@ def layer_add(tar, contents, name, data, mode):
     contents[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def layer_add_file(tar, contents, name, source):
-    """Add one file from one open descriptor.
+def open_directory(path):
+    """Open a directory by walking from / with O_NOFOLLOW at every component.
 
-    Validation, hashing and the archived bytes must describe the same data, so
-    the descriptor is opened once, fstat'ed for regular-file/nlink/size, read
-    once, and that buffer is what gets hashed and written. Re-opening the path
-    between steps would let a concurrent replacement decouple the three.
+    Resolving the whole path first would accept a symlinked ancestor between the
+    check and the open; walking from a fixed root descriptor means every step
+    acts on the directory the previous descriptor named. The provider root itself
+    is the last component, so a symlinked root is rejected too.
     """
-    layer_reserve(contents, name)
-    with source.open("rb") as stream:
-        status = os.fstat(stream.fileno())
-        if not stat.S_ISREG(status.st_mode):
-            raise SystemExit(f"Provider member is not a regular file: {name}")
-        if status.st_nlink != 1:
-            raise SystemExit(f"Refusing a hard-linked provider member: {name}")
-        data = stream.read()
-    if len(data) != status.st_size:
-        raise SystemExit(f"Provider member changed while it was read: {name}")
+    path = Path(os.path.abspath(path))
+    descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:]:
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=descriptor)
+            except OSError as error:
+                raise SystemExit(f"Refusing a non-directory or symlinked component "
+                                 f"'{part}' in {path}: {error}") from error
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def read_regular(descriptor, name, label):
+    """Read one regular, unlinked file relative to an open directory.
+
+    The type is checked with lstat before opening, so a FIFO is rejected instead
+    of blocking the open; the descriptor is then opened with O_NOFOLLOW and
+    fstat'ed again, so a replacement between the two steps fails rather than
+    silently reading a different file.
+    """
+    try:
+        status = os.lstat(name, dir_fd=descriptor)
+    except OSError as error:
+        raise SystemExit(f"Cannot stat provider member {label}: {error}") from error
+    if stat.S_ISLNK(status.st_mode):
+        raise SystemExit(f"Refusing a symlink in the provider tree: {label}")
+    if not stat.S_ISREG(status.st_mode):
+        raise SystemExit(f"Provider member is not a regular file: {label}")
+    if status.st_nlink != 1:
+        raise SystemExit(f"Refusing a hard-linked provider member: {label}")
+    try:
+        stream = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
+    except OSError as error:
+        raise SystemExit(f"Provider member changed while checking it: {label}: {error}") from error
+    try:
+        final = os.fstat(stream)
+        if not stat.S_ISREG(final.st_mode) or final.st_nlink != 1:
+            raise SystemExit(f"Provider member changed while opening it: {label}")
+        chunks = []
+        while chunk := os.read(stream, 1 << 22):
+            chunks.append(chunk)
+    finally:
+        os.close(stream)
+    data = b"".join(chunks)
+    if len(data) != final.st_size:
+        raise SystemExit(f"Provider member changed while it was read: {label}")
+    return data
+
+
+def layer_write(tar, contents, name, data, source):
     info = tarfile.TarInfo(name)
     info.mode, info.size = 0o644, len(data)
     info.uid = info.gid = 0
@@ -679,27 +725,48 @@ def layer_add_file(tar, contents, name, source):
                       "from": str(source)}
 
 
+def layer_add_file(tar, contents, name, source):
+    """Add one file through the same fd-based checks as a provider member."""
+    layer_reserve(contents, name)
+    directory = open_directory(source.parent)
+    try:
+        data = read_regular(directory, source.name, name)
+    finally:
+        os.close(directory)
+    layer_write(tar, contents, name, data, source)
+
+
 def layer_add_provider(tar, contents, source):
     """Copy exactly the shared provider payload, rejecting any indirection.
 
-    Every path component from the provider root down is checked with lstat
-    semantics (`Path.is_symlink`), not with `resolve()`: a resolved path would
-    silently accept a symlinked ancestor and the error could not name the
-    component that was wrong. The extractor and this injector share one member
-    list so the diagnostic layer cannot carry a file the extractor would not
-    have copied, or miss one it would.
+    The walk starts from an O_NOFOLLOW descriptor of the provider root and opens
+    each directory component relative to its parent, so neither the root nor an
+    ancestor can be swapped for a link after a check. The extractor and this
+    injector share one member list so the diagnostic layer cannot carry a file
+    the extractor would not have copied, or miss one it would.
     """
-    for name in WEBVIEW_PROVIDER_MEMBERS:
-        current = source
-        for part in Path(name).parts[:-1]:
-            current = current / part
-            if current.is_symlink():
-                raise SystemExit(
-                    f"Refusing a symlinked provider directory: {current.relative_to(source)}")
-        member = source / name
-        if member.is_symlink():
-            raise SystemExit(f"Refusing a symlink in the provider tree: {name}")
-        layer_add_file(tar, contents, name, member)
+    root = open_directory(source)
+    try:
+        for name in WEBVIEW_PROVIDER_MEMBERS:
+            parts = Path(name).parts
+            directory = os.dup(root)
+            try:
+                for part in parts[:-1]:
+                    try:
+                        child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                        dir_fd=directory)
+                    except OSError as error:
+                        raise SystemExit(
+                            f"Refusing a symlinked provider directory '{part}' in {name}: "
+                            f"{error}") from error
+                    os.close(directory)
+                    directory = child
+                data = read_regular(directory, parts[-1], name)
+            finally:
+                os.close(directory)
+            layer_write(tar, contents, name, data, source / name)
+    finally:
+        os.close(root)
 
 
 def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_only=False,
@@ -759,7 +826,8 @@ def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_on
 def verify_build_prop(archive, key, value):
     """One build.prop entry, exactly one assignment, and the right value."""
     with tarfile.open(archive, "r:") as tar:
-        members = [member for member in tar.getmembers() if member.name == "system/build.prop"]
+        members = [member for member in tar.getmembers()
+                   if member.name.removeprefix("./") == "system/build.prop"]
         if len(members) != 1:
             raise SystemExit(f"Expected one system/build.prop, found {len(members)}")
         payload = tar.extractfile(members[0])
