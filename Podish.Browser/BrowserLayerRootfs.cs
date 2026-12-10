@@ -14,7 +14,7 @@ internal static class BrowserLayerRootfs
 {
     private const int MinimumReadAheadBytes = 128 * 1024;
 
-    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1, bool readOnlyRoot = false, bool androidBootStorage = false, int? androidHwTimeoutMultiplier = null)
+    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1, bool readOnlyRoot = false, bool androidBootStorage = false, int? androidHwTimeoutMultiplier = null, bool requireSoftwareHwc = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imageJsonUrl);
 
@@ -37,6 +37,10 @@ internal static class BrowserLayerRootfs
         }
 
         var mergedIndex = OciLayerIndexMerger.Merge(layerEntries);
+        // Fail before /init when the profile asks for the software compositor but the
+        // image cannot provide it; see AndroidSoftwareDisplay for the exact paths.
+        if (requireSoftwareHwc)
+            AndroidSoftwareDisplay.RequireHwc([.. mergedIndex.Entries.Values], storedImage.Architecture, imageJsonUrl);
         if (androidBootStorage)
             AndroidBootStorage.PrepareIndex(mergedIndex);
         var contentProvider = new BrowserHttpLayerContentProvider(digestToBlobUrl, timeoutMs);

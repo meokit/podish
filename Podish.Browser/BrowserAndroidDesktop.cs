@@ -62,8 +62,18 @@ internal sealed partial class BrowserAndroidDesktop : IVirtualDaemon, IWaylandFr
     public void OnStop(VirtualDaemonContext context) =>
         _server.ShutdownAsync().AsTask().GetAwaiter().GetResult();
 
+    /// <summary>Wayland clients accepted since process start (diagnostic only).</summary>
+    public static int AcceptedClients => Volatile.Read(ref _acceptedClients);
+
+    /// <summary>Frames presented since process start (diagnostic only).</summary>
+    public static int PresentedFrames => Volatile.Read(ref _presentedFrames);
+
+    private static int _acceptedClients;
+    private static int _presentedFrames;
+
     private async Task HandleClientAsync(VirtualDaemonConnection connection)
     {
+        Interlocked.Increment(ref _acceptedClients);
         using (connection)
         {
             var session = new WaylandServerSession(connection, _server, _logger);
@@ -99,7 +109,10 @@ internal sealed partial class BrowserAndroidDesktop : IVirtualDaemon, IWaylandFr
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (Draw(buffer))
+            {
                 _displayedSurface = sceneSurfaceId;
+                Interlocked.Increment(ref _presentedFrames);
+            }
         }
         finally
         {

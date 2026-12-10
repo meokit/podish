@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.JavaScript;
 using System.Runtime.Versioning;
 using System.Text;
+using System.Text.Json;
 using Fiberish.Core;
 using Fiberish.Core.Net;
 using Fiberish.Memory;
@@ -243,6 +244,19 @@ public static partial class BrowserExports
     public static Task<string> StartAndroidDesktopWithWebGpu(string imageJsonUrl, int rows, int cols) =>
         StartStoredImage(imageJsonUrl, rows, cols, android: true, hardwareDisplay: true);
 
+    /// <summary>
+    ///     Runtime display attribution: a connected Wayland client and a presented frame
+    ///     are separate facts, so "the compositor socket was never connected" is reported
+    ///     differently from "the HWC library is missing" (the latter fails before start).
+    /// </summary>
+    [JSExport]
+    public static string GetDisplayDiagnostics() => JsonSerializer.Serialize(new
+    {
+        waylandClients = BrowserAndroidDesktop.AcceptedClients,
+        frames = BrowserAndroidDesktop.PresentedFrames,
+        waylandSocket = ContainerRunRequest.WaylandDisplaySocketPath
+    });
+
     [JSExport]
     public static Task<string> StartAndroidDevice(string imageJsonUrl, string configJson, int rows, int cols) =>
         StartAndroidDeviceCore(imageJsonUrl, configJson, 0, rows, cols);
@@ -344,7 +358,8 @@ public static partial class BrowserExports
             var session = await context.StartWithRootFileSystemAsync(spec,
                 BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl, readOnlyRoot: volumeToken != 0,
                     androidBootStorage: android && volumeToken != 0,
-                    androidHwTimeoutMultiplier: device?.BrowserHwTimeoutMultiplier),
+                    androidHwTimeoutMultiplier: device?.BrowserHwTimeoutMultiplier,
+                    requireSoftwareHwc: android && !hardwareDisplay),
                 "browserwasm",
                 imageJsonUrl);
 
