@@ -2691,3 +2691,241 @@ python3 tests/tailnet/chrome-webview-exit-node.py --mode enabled --with-webview 
 出口与负对照都备齐，只差镜像）；由 WebView 自身发起并落到 fixture `:8080` 的请求；
 `am start -W` 的 `Status: ok`；system_server 在本轮仍出现 `Fatal signal 6`（多进程
 renderer 启动失败后的连带 abort），未单独定位。
+
+## 17. 带 0005 的镜像：child Zygote 已通过，公网 HTTPS 出现分档差异（2026-12-11）
+
+§16 把唯一剩余前置指到 `0005-install-child-zygote-identity-filter-early`。本节用带该补丁的
+镜像重跑，确认 **0005 生效、WebView renderer 可以启动、WebView 自己发出的 HTTP 经 tailnet
+落到 fixture**；同时把公网 HTTPS 的新现象如实记录：browser 档能显示 example.com 正文，
+native 档同一 URL 仍报 `ERR_SOCKET_NOT_CONNECTED`，google 在本环境的出口网络上不可达。
+证据目录 `artifacts/evidence/webview-tailnet-v5/`。
+
+### 17.1 镜像身份与 0005 标记
+
+| tar | 字节 | SHA-256 | 文档记录 |
+|---|---:|---|---|
+| `native-rootfs-0005.tar` | 1,219,522,560 | `5e58e5a42c1fa471eb8d71a71387ecaf97186285d61faab8350d9f61a90b0765` | 与 `docs/android13-webview-sandbox-seccomp.md` 一致 |
+| `browser-rootfs-webview.tar` | 1,051,453,440 | `fc9f63396f9f865fa5d03e7d9d3a400e26e09fb7c00efc5f1f6cecb7aabc8b96` | 与 `browser-image-webview/image.json` 一致 |
+
+两档都用同一组三条补丁字符串加一条对照字符串检查（`LC_ALL=C grep -a -c`，串行读取整个 tar）：
+
+| tar | `Podish: child Zygote identity policy installed` | `Could not install early child Zygote` | `Invalid child Zygote isolated UID range` | 对照 `capset(perm=` |
+|---|---:|---:|---:|---:|
+| native | 1 | 1 | 1 | 1 |
+| browser | 1 | 1 | 1 | 1 |
+
+结论：**两档都带 0005**，来自同一次 `artifacts-secure2` 构建，不是只给 native 打补丁。
+（对照串确认检索路径本身有效，避免把"没搜到"当成"没打补丁"。）
+
+据 tar 生成的 store：`native-image-0005/image.json`（blob=`5e58e5a4…`，4109 个索引项）与
+`browser-image-webview-0005/image.json`（blob=`fc9f6339…`，4016 个索引项）；原 tar 未被改写。
+WebView provider 由 `android/extract-webview-provider.py` 从同一 0005 tar 重新抽出，
+经 overlay 层注入（`--webview-provider artifacts/fixtures/webview-provider-0005`），
+与 §15/§16 同法。
+
+### 17.2 0005 生效的直接证据
+
+`d-native`/`f-native` 与 `d-browser` 的 guest logcat 中，§16.3 那条致命链不再出现：
+
+```text
+grep -c "capset\|Identity policy\|FatalError\|setresgid"  f-native-0005-exit.log  -> 0
+grep -c "capset\|Identity policy\|FatalError\|setresgid"  d-browser-0005-exit.log  -> 0
+```
+
+取而代之的是真实的 renderer 启动与页面提交：
+
+```text
+I/ActivityManager( 242): Start proc 2053:com.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0/u0ai9000
+I/cr_LibraryLoader( 2053): Successfully loaded native library
+I/ActivityTaskManager( 242): Displayed org.chromium.webview_shell/.WebViewBrowserActivity: +16s110ms
+I/ActivityTaskManager( 242): Displayed org.chromium.webview_shell/.WebViewBrowserActivity: +2s997ms
+```
+
+`dumpsys webviewupdate`（两档相同）：
+
+```text
+Current WebView package (name, version): (com.android.webview, 109.0.5414.123)
+Preferred WebView package (name, version): (com.android.webview, 109.0.5414.123)
+```
+
+### 17.3 `am start -W` 原文
+
+首次冷启动要 ~112 s 才能 Displayed，超过 `am start -W` 的固定预算（本例 52 s），所以
+冷启动那次只会得到 `Status: timeout`。诊断层因此先做一次 `about:blank` 预热（见 17.7），
+把计时启动变成 WARM 后再逐站点测：
+
+**browser 档（`d-browser-0005-exit`）**
+
+```text
+AM1|Starting: Intent { act=android.intent.action.VIEW dat=https://example.com/... }
+AM1|Status: ok
+AM1|LaunchState: WARM
+AM1|TotalTime: 8657
+AM2|Starting: Intent { act=android.intent.action.VIEW dat=https://www.google.com/... }
+AM2|Status: ok
+AM2|LaunchState: WARM
+AM2|TotalTime: 3016
+AM3|Starting: Intent { act=android.intent.action.VIEW dat=http://100.64.0.9:8080/... }
+AM3|Status: ok
+AM3|LaunchState: WARM
+AM3|TotalTime: 3232
+```
+
+**native 档（`f-native-0005-exit`）**
+
+```text
+AM1|Status: ok
+AM1|LaunchState: WARM
+AM1|TotalTime: 16110
+AM2|Status: ok
+AM3|Status: ok
+```
+
+`Status: ok` 只说明 Activity 启动完成，**不能**当页面打开成功；下面的截图与正文才是判据。
+
+### 17.4 截图与内容
+
+| run | 站点 | 截图 | `uniqueColors` | 均值 | 实际内容 |
+|---|---|---|---:|---|---|
+| `d-browser-0005-exit` | example.com | `site1-45s.png` | 555 | [240,239,240] | **example.com 正文**："This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes." |
+| `d-browser-0005-exit` | google.com | `site2-45s.png` | 885 | [239,239,239] | `Webpage not available` / `net::ERR_CONNECTION_CLOSED` |
+| `d-browser-0005-exit` | peer `:8080` | `site3-50s.png` | 555 | [238,238,239] | **fixture 页正文**："podish tailnet fixture / request received" |
+| `f-native-0005-exit` | example.com | `site1-75s.png` | 1273 | [239,239,239] | `Webpage not available` / `net::ERR_SOCKET_NOT_CONNECTED` |
+| `f-native-0005-exit` | google.com | `site2-45s.png` | 1285 | [239,239,239] | `net::ERR_CONNECTION_CLOSED` |
+| `f-native-0005-exit` | peer `:8080` | `site3-50s.png` | 956 | [238,238,239] | **fixture 页正文**（同上） |
+| `b-native-0005-no-exit` | example.com | `site1-75s.png` | 1273 | [239,239,239] | `net::ERR_NAME_NOT_RESOLVED` |
+| `b-native-0005-no-exit` | peer `:8080` | `site3-50s.png` | 955 | [238,238,239] | **fixture 页正文**（tailnet 内不依赖出口） |
+
+启动图是白底加绿色机器人，`site1-20s.png`（native，unique 2131）仍是它；正文页的
+`uniqueColors` 更低但含成段文字，肉眼可直接区分。裸色/空白的判据是同尺寸纯色块的
+unique 值为 1–2，以上截图都远高于此。
+
+### 17.5 出口日志与 WebView 自发的 tailnet 请求
+
+同一 URL、同一出口（StableID 1，`podish-official-exit`）下，出口端记录到 WebView 进程
+发起的连接：
+
+```text
+2026/12/10 23:32:41 TCP ForwarderRequest: 100.64.0.20:49311 -> 172.66.147.243:443
+2026/12/10 23:32:41 netstack: forwarding incoming connection to 172.66.147.243:443
+2026/12/10 23:58:58 TCP ForwarderRequest: 100.64.0.21:49326 -> 172.66.147.243:443
+2026/12/10 23:58:58 netstack: forwarding incoming connection to 172.66.147.243:443
+```
+
+`172.66.147.243` 是 guest 解析 example.com 得到的真实 Cloudflare 地址（见 17.6 的 curl 对照）。
+google 的 guest 侧答案是 `174.132.167.252` / `185.45.5.35`，出口只转发到这两个被污染的地址，
+**不是** Google 的真实 IP：
+
+```text
+2026/12/10 23:32:38 netstack: forwarding incoming connection to 174.132.167.252:443
+2026/12/10 23:57:14 netstack: forwarding incoming connection to 185.45.5.35:443
+```
+
+WebView 自己发出的 tailnet HTTP（不是 shell 探针）在 fixture 服务端的原文，UA 带 `; wv`：
+
+```text
+2026/12/10 23:34:46 HTTP_RX method=GET uri="/webview?from=webview" host="100.64.0.9:8080" \
+  ua="Mozilla/5.0 (Linux; Android 13; redroid13_arm64_only Build/TQ3A.230805.001.S1; wv) \
+  AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/109.0.5414.123 Safari/537.36" \
+  remote=100.64.0.20:49323
+2026/12/11 00:01:15 HTTP_RX method=GET uri="/webview?from=webview" host="100.64.0.9:8080" \
+  ua="Mozilla/5.0 (Linux; Android 13; redroid13_arm64_only ...; wv) ... Chrome/109.0.5414.123 ..." \
+  remote=100.64.0.21:49348
+```
+
+同一次运行里 shell 探针的请求 UA 是 `podish-guest-probe`，两者可区分。这完成了 §15 起
+一直缺的"WebView 的 HTTP 经 tailnet 出去"的独立证据。
+
+### 17.6 为什么 google 打不开：出口所在网络不可达（环境，不是 0005）
+
+guest 的 DNS 走 `8.8.8.8:53` 经出口，但在本环境返回被污染/改写的答案：
+
+```text
+guest: ping www.google.com -> 174.132.167.252, 185.45.5.35（两次运行不同）
+host : dig @8.8.8.8 www.google.com A -> 174.132.167.252
+```
+
+出口主机本身也到不了 Google，与解析无关：
+
+```text
+curl https://www.google.com/            -> curl: (35) Recv failure: Connection reset by peer, http=000, ip=31.13.92.37
+curl --resolve www.google.com:443:142.250.66.100  -> http=000
+curl --resolve www.google.com:443:216.58.200.46   -> http=000
+curl https://example.com/               -> http=200, ip=172.66.147.243
+curl --resolve example.com:443:172.66.147.243 -> http=200
+```
+
+所以 `www.google.com` 在本 fixture 的出口网络上不可能成功；`ERR_CONNECTION_CLOSED`
+与出口日志里的 `read: connection reset by peer` 一致。这一条必须在报告里与环境绑定，
+不能算作模拟器缺陷。
+
+### 17.7 新的阻塞点：native 档公网 HTTPS 的 `ERR_SOCKET_NOT_CONNECTED`
+
+browser 档（`d-browser`）用同一镜像构建、同一 provider overlay、同一出口、同一 URL
+显示了 example.com 正文；native 档（`c-native`、`f-native`）在同一 URL 上是
+`net::ERR_SOCKET_NOT_CONNECTED`，而它打开 tailnet 的 `http://100.64.0.9:8080/` 正常。
+两次 native 运行都可复现：
+
+```text
+WVB|AM1|Status: ok            # Activity 启动成功
+site1-75s.png: net::ERR_SOCKET_NOT_CONNECTED
+exit log: forwarding incoming connection to 172.66.147.243:443（连接确实到达出口）
+exit log: backend -> client close ... shutdown: socket is not connected（约 9–12 s 后关闭）
+```
+
+native 侧同期还有 `Activity top resumed state loss timeout` / `Activity pause timeout`，
+整机负载显著高于 browser 档。当前证据只能说明"出口已建立、guest 侧 socket 未完成"，
+尚未定位到具体系统调用；候选方向是网络能力重新评估（`ConnectivityService` 在本镜像上
+先报 `created partialConnectivity`）在慢速启动期间使 Chromium 放弃待完成的连接。本节
+不把它写成结论。按"同一环节连续失败 3 次即停"的约定，native 档公网 HTTPS 在此停下。
+
+诊断层为此增加两处（`tests/tailnet/chrome-webview-exit-node.py`）：
+
+1. 计时启动前用 `about:blank` 预热一次 WebView，使 `am start -W` 测页面而不是冷启动；
+2. `RESOLVE|` 行记录 guest 对两个站点实际解析到的地址，与出口日志对照。
+
+### 17.8 负对照（同一镜像、同一 URL、只改是否选出口）
+
+`b-native-0005-no-exit`（`--mode disabled`，未选出口）：
+
+- example.com → `net::ERR_NAME_NOT_RESOLVED`，`RESOLVE|example.com|ping: unknown host example.com`；
+- 出口日志在本 run 窗口内没有到公网 `:443` 的 `forwarding incoming connection`；
+- `http://100.64.0.9:8080/webview?from=webview` 仍返回 200 并渲染（tailnet 内地址不依赖出口）。
+
+`c-native-0005-exit` / `f-native-0005-exit` / `d-browser-0005-exit`（选中出口）恢复为
+有出口日志、有解析、WebView 向公网发起连接。负对照因此落在"公网"这一维度上，而不是
+"tailnet 是否通"。
+
+### 17.9 回归
+
+- 8 类定向集：**119/119 PASS**，0 skipped。
+- 加 Socket/VFS/守护进程/能力/Seccomp：**190/190 PASS**，0 skipped。
+
+### 17.10 复现
+
+```sh
+. scripts/podish-env.sh
+# 镜像（原 tar 不动）
+python3 android/prepare-stage2-browser-image.py \
+  artifacts/fixtures/native-rootfs-0005.tar artifacts/fixtures/native-image-0005
+python3 android/extract-webview-provider.py \
+  artifacts/fixtures/native-rootfs-0005.tar artifacts/fixtures/webview-provider-0005
+tests/tailnet/start-headscale.sh
+tests/tailnet/official-exit/start.sh        # 另开终端，批准 0.0.0.0/0,::/0
+GODEBUG=x509usefallbackroots=1 TS_NO_LOGS_NO_SUPPORT=true \
+  artifacts/tailnet/official-peer/tsnet-peer > /dev/null 2>&1 &
+python3 tests/tailnet/chrome-webview-exit-node.py --mode enabled --with-webview --exit-stable-id 1 \
+  --peer-url "http://100.64.0.9:8080/webview?from=webview" \
+  --wwwroot artifacts/browser-publish-v4t/wwwroot \
+  --out artifacts/evidence/webview-tailnet-v5/f-native-0005-exit \
+  --android-image artifacts/fixtures/native-image-0005/image.json \
+  --webview-provider artifacts/fixtures/webview-provider-0005 \
+  --query "imageCache=off&fuseProfile=1&strictIdentityCaps=1" \
+  --host-log artifacts/tailnet/official-peer/exit-daemon.log --timeout 1500
+```
+
+preauth key 有效期 1 h；超时后重跑 `tests/tailnet/start-headscale.sh` 会轮换凭据
+（`e-native-0005-exit-retry` 就是这次轮换前的 `Unauthorized registration`，不作为技术信号）。
+
+**未完成项**：native 档公网 HTTPS 的 `ERR_SOCKET_NOT_CONNECTED` 未定位；google 在本
+环境的出口网络上不可达，无法用任何镜像验证。
