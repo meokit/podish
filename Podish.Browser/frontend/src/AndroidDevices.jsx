@@ -2,6 +2,7 @@ import {desktopTouchHandlers} from './desktop-touch.js'
 import {useEffect, useRef, useState} from 'react'
 import {defaultDevice, defaultBrowserHwTimeoutMultiplier, effectiveDataQuotaBytes, policy, readLibrary, runtimeBlocker, saveLibrary, validateDevice, withDataVolumeId} from './android-device-config.js'
 import {createPodishWorkerClient} from './worker-client.js'
+import {formatExitNotice, parseExitPacket} from './exit-notice.js'
 
 const activeStates = new Set(['preparing', 'loading', 'waiting', 'display', 'stopping'])
 const statusNames = {
@@ -210,10 +211,15 @@ export default function AndroidDevices() {
                 if (current.current === session) setNetwork(value)
             })
             client.onControl(payload => {
-                if (payload?.[0] !== 2 || payload.length < 5) return
-                const code = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getInt32(1, true)
-                finish(session, session.stage === 'stopping' ? 'stopped' : code === 0 ? 'exited' : 'failed',
-                    `Guest exited with code ${code}. ${draft.dataVolumeId ? 'Persistent /data retained.' : 'Temporary guest data discarded.'}`)
+                const packet = parseExitPacket(payload)
+                if (!packet) return
+                finish(session, session.stage === 'stopping' ? 'stopped' : packet.code === 0 ? 'exited' : 'failed',
+                    formatExitNotice({
+                        code: packet.code,
+                        hasVolume: Boolean(draft.dataVolumeId),
+                        storageStatus: packet.storageStatus,
+                        storageMessage: packet.storageMessage
+                    }))
             })
             client.onFrame(({width, height}) => {
                 if (current.current !== session || session.stage === 'stopping') return

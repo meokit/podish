@@ -735,25 +735,24 @@ public static partial class BrowserExports
             try
             {
                 ExitCode = await Session.WaitAsync();
-                EmitExitPacket(ExitCode ?? -1);
             }
             catch
             {
                 ExitCode = -1;
-                EmitExitPacket(-1);
             }
-            finally
-            {
-                // Also releases the OPFS lease if kernel startup failed before mounting /data.
-                DataVolume?.Dispose();
-            }
+
+            // Release the volume before the terminal packet: the page treats that packet
+            // as "the guest is gone" and would otherwise announce retention while the
+            // flush/close is still running (or has failed). Also releases the OPFS lease
+            // if kernel startup failed before mounting /data.
+            var storage = PodishExitNotice.CloseVolume(DataVolume, message =>
+                EmitDiagnosticLog(LogLevel.Error, message));
+            EmitExitPacket(ExitCode ?? -1, storage.Status, storage.Message);
         }
 
-        private void EmitExitPacket(int exitCode)
+        private void EmitExitPacket(int exitCode, byte storageStatus, string message)
         {
-            Span<byte> payload = stackalloc byte[5];
-            payload[0] = ControlSessionExited;
-            BitConverter.TryWriteBytes(payload[1..], exitCode);
+            var payload = PodishExitNotice.Build(ControlSessionExited, exitCode, storageStatus, message);
             EnqueueOutput(payload, BrowserSabInterop.EventControl);
         }
     }
