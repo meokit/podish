@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tarfile
 from tempfile import mkdtemp
 
@@ -49,12 +50,16 @@ def extract(source: Path, output: Path):
         provenance["sourceBytes"] = source.stat().st_size
         provenance["sourceSha256"] = file_sha256(source)
         (staging / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
-        if output.exists():
-            output.rmdir()  # checked empty above; publish must not merge
+        # rename(2) replaces an existing empty directory atomically; there is no
+        # window in which the output path does not exist.
         os.replace(staging, output)
         return provenance
     except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            shutil.rmtree(staging)
+        except OSError as error:
+            print(f"warning: could not remove staging directory {staging}: {error}",
+                  file=sys.stderr)
         raise
 
 
@@ -64,8 +69,12 @@ def _extract_into(source: Path, output: Path):
     with tarfile.open(source, "r|") as tar:
         for info in tar:
             name = member_names(info)
-            if name not in wanted or name in found:
+            if name not in wanted:
                 continue
+            if name in found:
+                # One destination, one member. Skipping the second would make the
+                # first occurrence win silently, which is what the injector refuses.
+                raise ValueError(f"Duplicate member in the source tar: {name}")
             if not info.isfile():
                 raise ValueError(f"Not a regular file in the source tar: {name} ({info.type!r})")
             dest = output / name
@@ -86,8 +95,6 @@ def _extract_into(source: Path, output: Path):
             found[name] = {"bytes": dest.stat().st_size, "mode": f"{info.mode & 0o777:04o}",
                            "uid": info.uid, "gid": info.gid,
                            "sha256": digest.hexdigest()}
-            if len(found) == len(wanted):
-                break
     missing = sorted(wanted - set(found))
     if missing:
         raise ValueError("Source tar is missing: " + ", ".join(missing))

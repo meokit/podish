@@ -4,8 +4,9 @@
 Native export, and `tests/tailnet/chrome-webview-exit-node.py` injects exactly
 the same list back as a diagnostic overlay. Keeping one list means the overlay
 cannot quietly grow an extra path (or lose one) because only one side was
-edited, and both sides validate the same properties: regular file, no links,
-no duplicates.
+edited, and both sides validate the same properties: each member must be a
+regular file with no symlinked ancestors or links, and a second member for the
+same destination is an error rather than a silently ignored duplicate.
 """
 
 MEMBERS = (
