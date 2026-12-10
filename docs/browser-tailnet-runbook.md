@@ -281,6 +281,98 @@ stop only the fixture with `tests/tailnet/stop.sh` (and stop the exit
 foreground process if it is still running). The scripts retain private
 state for inspection.
 
+## 5. WebView in the full Android framework (blocked)
+
+Section 4 boots only the Android userspace shell. This section is the
+follow-up that boots the **complete framework** and asks a WebView client
+app to open a real public site through the selected exit. It is
+implemented in [chrome-webview-exit-node.py](../tests/tailnet/chrome-webview-exit-node.py)
+and currently **does not reach a rendered page**; the reason is below and
+is not a tailnet problem.
+
+```sh
+# Guest /dev/kmsg (the only in-guest evidence channel) is only forwarded to
+# the page console by a boot-profile build.
+python3 Podish.Browser/scripts/shared_toolchain.py \
+  --root "$TOOLCHAIN" --jobs 4 publish --out "$OUT/publish-profile" --boot-profile
+
+python3 tests/tailnet/chrome-webview-exit-node.py \
+  --wwwroot "$OUT/publish-profile/wwwroot" \
+  --android-image "$IMAGE_JSON" \
+  --exit-stable-id "$EXIT_ID" \
+  --host-log "$TAILNET/official-peer/exit-daemon.log" \
+  --exit-pid-file "$TAILNET/official-peer/exit-daemon.pid" \
+  --mode enabled --with-webview --kill-exit-mid-run \
+  --out "$PODISH_ARTIFACTS/evidence/webview-tailnet/enabled"
+
+python3 tests/tailnet/chrome-webview-exit-node.py \
+  --wwwroot "$OUT/publish-profile/wwwroot" \
+  --android-image "$IMAGE_JSON" \
+  --exit-stable-id "$EXIT_ID" \
+  --mode disabled --with-webview \
+  --out "$PODISH_ARTIFACTS/evidence/webview-tailnet/no-exit"
+```
+
+The harness appends one diagnostic layer to a copy of the prepared store:
+an init service that reports over `/dev/kmsg`, a copy of `/system/build.prop`
+with `ro.hw_timeout_multiplier=5` (the product device profile sets this for
+the direct export path; `StartAndroidDesktop` does not), and, with
+`--with-webview`, the `com.android.webview` provider plus the
+`org.chromium.webview_shell` client app taken unmodified from the Native
+profile of the same AOSP build. The Browser profile trims both at export
+time, and the original image blob is never rewritten.
+
+The exit data plane works from inside the full framework. With the exit
+selected, the guest's own `nc 1.1.1.1 80` gets `HTTP/1.1 301 Moved
+Permanently`, the daemon logs
+`netstack: forwarding incoming connection to 1.1.1.1:80`, and
+`exitIpTx`/`exitIpRx` are non-zero. After the isolated exit process is
+killed in the same boot the identical guest command returns
+`nc: Timeout`. With no exit selected, the same command times out,
+`noRoute` climbs, and `exitIpTx == exitIpRx == 0` (measured `noRoute=145`).
+The framework reaches `sys.boot_completed=1` in about 167 s and reports
+`Ethernet CONNECTED` on `10.88.0.2/24` via `10.88.0.1` with DNS `8.8.8.8`.
+
+WebView itself fails before any request leaves the guest:
+
+```text
+PKG|package:/system/product/app/webview/webview.apk=com.android.webview
+PKG|package:/system/product/app/Browser2/Browser2.apk=org.chromium.webview_shell
+WVU|Can't find service: webviewupdate
+AM1|Starting: Intent { act=android.intent.action.VIEW dat=https://example.com/... }
+AM1|Status: ok
+AM1|LaunchState: UNKNOWN (0)
+AM1|Activity: org.chromium.webview_shell/.WebViewBrowserActivity
+AM1|WaitTime: 2779
+LOG1|E/AndroidRuntime( 1105): FATAL EXCEPTION: main
+LOG1|E/AndroidRuntime( 1105): java.lang.RuntimeException: Unable to start activity Com...
+    : java.lang.UnsupportedOperationException
+LOG1|E/AndroidRuntime( 1105): 	at android.webkit.WebViewFactory.getProvider(WebViewFactory.java:338)
+LOG1|ERR1_COUNT=0
+```
+
+`am start` returns `Status: ok` while the activity crashes immediately, so
+**do not** treat that status as a rendered page. `service list` contains no
+`webviewupdate` entry at all, so `WebViewFactory.getProvider()` throws
+before it can select the installed provider; the per-site log buffer then
+contains no `net::ERR_*` simply because no URL was ever requested.
+`services.jar` in the Browser image is byte-identical to the Native image
+that reports a valid provider, so installing the provider is not the
+missing piece on its own.
+
+A second, independent gap blocks the visual half of the acceptance: the
+Browser software-display path presented **zero** frames during the whole
+boot (`onFrame` never fired), and every canvas screenshot is a flat image.
+Launcher3 is the focused app and the framework is alive, but nothing can be
+captured as page content. The earlier full-framework publications in
+[the design document](browser-tailscale-derp-design.md) hit the same
+rendering gap.
+
+Enabling either path needs product/runtime work, not a runbook change:
+the missing `webviewupdate` binder service in the Browser boot, and a
+display path that presents guest frames in this configuration. Nothing in
+this runbook should be read as a WebView pass.
+
 ## Routing and failure contract
 
 The guest stays in a Private/Tunnel namespace. Its owner installs the
@@ -332,8 +424,13 @@ firewall or an implementation of tailnet ACLs.
   split DNS and Android resolver provisioning). Only the direct guest
   UDP DNS query to 8.8.8.8 was tested; the Android resolver's behavior
   through an exit node has not been qualified.
-- Guest application HTTPS/WebView, full framework with exit selection,
-  fragmentation/PMTU behavior, sustained throughput, and Browser background
+- **Guest application HTTPS/WebView is blocked.** The complete Android
+  framework now boots in Browser and its own traffic traverses the exit
+  (section 5), but WebView cannot instantiate because the Browser boot
+  exposes no `webviewupdate` binder service, and the software display path
+  presents no frames to capture. Full-framework exit selection itself is
+  qualified at the guest socket level only.
+- Fragmentation/PMTU behavior, sustained throughput, and Browser background
   suspension/resume have not been qualified here.
 - The guest fail-closed guarantee is scoped to its Private/Tunnel socket
   path. Browser assets, control WebSockets, and other host-page requests

@@ -2257,3 +2257,46 @@ PASS real Android public IPv4 HTTP and UDP DNS via selected official exit; unsel
 Rust 29/29（新增 exit 候选/最长前缀/特殊地址与回包 tuple 测试），真实 Native Headscale ignored integration 单独 1/1，.NET 152/152。Native Android 原样 19/19 PASS（161.34 s，VALIDATED，DNS 218/268 ms OK、HTTP 561ms 204 / HTTPS 831ms 204，WebView 两张截图人工核对正常）。Browser tunnel ICMP/SAB、WG 自检、DERP transport / 真实 session、Chrome control 闭环、§13 官方 tsnet TCP echo 及 offline 对照、本节官方 userspace exit 三组对照均 PASS。
 
 原始证据 `/tmp/podish-exit-node/`：daemon-routes-before/after.log、daemon-approve.log、official-daemon-start.log、exit-daemon-final.log、guest-final/result.json、各模式 guest.txt/console.log/png、guest-final.log、guest-first（tsnet 未转发样本）、host-dns.txt、publish.log、wasm-after.json、各回归 log；Headscale 和官方出口均停止，保留临时私有状态，不提交密钥。无完整 framework 出口 boot、IPv6、跨 relay region、ACL/packet-filter、netmap delta/revoke/自动重连退避、tailnet DNS、浏览器暂停恢复/持续吞吐/PMTU 的验收；runbook 明确当前非产品默认路径。
+
+## 15. 完整 Android framework + WebView 经 Exit Node 的尝试（2026-12-10，BLOCKED）
+
+§14 只启动 Android userspace shell。本节补做“完整 framework 里的 WebView 打开真实公网站点并走 Exit Node”这一项，结论：**未通过，且阻塞点不在 tailnet**。可复现命令与原始文本见 [runbook §5](browser-tailnet-runbook.md)；证据目录 `artifacts/evidence/webview-tailnet/`（`result.json`、两次 boot 的 `guest.txt`、`result.json`、截图与 console）。
+
+### 15.1 环境与做法
+
+本轮使用持久布局（`scripts/podish-env.sh`）：pinned SDK/crossgen 在 `$HOME/.podish/toolchain/browser-shared`（`verify` 通过，17712 文件），headscale/官方出口与临时状态在 `artifacts/tailnet`，Browser publish 在 `artifacts/browser-publish-profile`（共享内存审计 37/37）。镜像仍是 `artifacts/fixtures/browser-image/image.json`（1 层，1,108,398,080 B），未改原 blob。
+
+`tests/tailnet/chrome-webview-exit-node.py` 复用 §14 的控制面/exit 选择路径，但改为：`StartAndroidDesktop` 启动完整 framework；追加一层诊断 overlay（init 探针脚本 + `ro.hw_timeout_multiplier=5` 的 build.prop 副本 + `com.android.webview` 与 `org.chromium.webview_shell` 两个 APK，后者取自同一 AOSP 构建的 Native profile，未重打包、未重签名）。探针以 init service 身份运行，跨 `/dev/kmsg` 报告；Browser 只有 **boot-profile** 发布（`--boot-profile`，即 `PODISH_BOOT_PROFILE`）才把 guest kmsg 转成 `[guest kmsg]` 日志，否则探针输出全部不可见——这一点在本轮排查中确认，非 boot-profile 构建下 console 里 0 条 guest 行。
+
+### 15.2 已通过的部分
+
+- 完整 framework 在 Browser 内 boot 完成：`sys.boot_completed=1`，约 167 s（同一 boot 内 `init.svc.netd=running`、`init.svc.zygote=running`）。
+- Connectivity：`Ethernet CONNECTED`，`10.88.0.2/24`，`0.0.0.0/0 -> 10.88.0.1`，DNS `8.8.8.8`。
+- **Exit 数据面在完整 framework 内成立**：选中已批准出口后，guest 自己的 `nc 1.1.1.1 80` 得到 `HTTP/1.1 301 Moved Permanently`（cloudflare），官方 daemon 记录 `netstack: forwarding incoming connection to 1.1.1.1:80`，`exitIpTx/exitIpRx` 非零。
+- **同一次 boot 内的负对照**：杀掉隔离出口进程后，同一命令返回 `nc: Timeout`；另一次 boot 不选出口，同一命令同样超时，`noRoute=145`、`exitIpTx=exitIpRx=0`（fail-closed）。
+- 两个 APK 被 PackageManager 正常扫描（`pm list packages -f` 给出 `com.android.webview` 与 `org.chromium.webview_shell`）。
+
+### 15.3 阻塞点一：Browser boot 里没有 `webviewupdate` binder service
+
+```text
+WVU|Can't find service: webviewupdate
+AM1|Status: ok
+AM1|LaunchState: UNKNOWN (0)
+AM1|Activity: org.chromium.webview_shell/.WebViewBrowserActivity
+LOG1|E/AndroidRuntime( 1105): FATAL EXCEPTION: main
+LOG1|E/AndroidRuntime( 1105): java.lang.RuntimeException: Unable to start activity ...: java.lang.UnsupportedOperationException
+LOG1|E/AndroidRuntime( 1105): 	at android.webkit.WebViewFactory.getProvider(WebViewFactory.java:338)
+LOG1|ERR1_COUNT=0
+```
+
+`service list` 中完全没有 `webviewupdate` 条目，因此 `WebViewFactory.getProvider()` 在选择 provider 之前即抛出；`net::ERR_*` 计数为 0 不是“网页成功”，而是**根本没有发起 URL 请求**（activity 在 `setWebContentsDebuggingEnabled` 阶段就崩掉，随后出现 `Application Error: org.chromium.webview_shell` 窗口）。`am start -W` 的 `Status: ok` 只代表 intent 被解析并拉起进程，不能作为网页打开的证据。
+
+镜像内 `services.jar` 的 md5 与 Native profile 完全一致（`fc2ae7ce7af959fd380e7a816ea3a7c0`），其中确实含 `WebViewUpdateService`/`webviewupdate` 字符串，所以不是“overlay 装 APK 没被识别”这类表层问题；需要按该 AOSP 构建确认 SystemServer 注册该服务的条件，属于产品/runtime 侧工作。此前的 [Round 2 trim 记录](android13-aosp-round2-trim.md) 已记录过另一条同源失败（未 trim 的 Native 镜像上 WebView isolated renderer 在 `setresgid(99000)` 处 EPERM），本轮没有去抑制沙箱或身份处理。
+
+### 15.4 阻塞点二：software display 路径 0 帧
+
+整个 boot 期间 worker 的 `onFrame` 从未触发，canvas 截图为 962×542 的纯色空图（6 次采样一致）。framework 活着（Launcher3 是 focused app）、但 Browser 在这个配置下不呈现 guest 画面，因此**任何** guest UI 都无法作为视觉证据。硬件显示路径（`StartAndroidDesktopWithWebGpu`）需要独立 qualified 的 ANGLE/webgpu 模块目录，本轮 publish 中没有该目录，也没有在本轮重建它。
+
+### 15.5 结论与后续
+
+完整 framework + 选中出口的数据面已在本轮取得证据；WebView 打开真实站点这一项**未通过**，两个阻塞点（缺 `webviewupdate` binder service、无 guest 帧）都在产品/runtime 侧，且都不是 tailnet/DERP/WG/控制面语义问题，本轮没有为此改动任何产品代码。后续若继续，建议顺序：先让 Browser 完整 framework 呈现帧（否则无法验收任何 UI），再定位 `WebViewUpdateService` 在该镜像 boot 中未注册的原因，最后才是 WebView 的 isolated renderer 身份问题。
