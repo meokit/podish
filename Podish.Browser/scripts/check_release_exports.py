@@ -20,6 +20,16 @@ FORBIDDEN = {
 }
 
 
+def contains_symbol(data, symbol):
+    """[JSExport] bindings are rooted metadata, not wasm export-section entries.
+
+    The managed assembly travels as webcil inside the module, and the JSExport
+    names survive there as UTF-8 method names. A trimmed Release assembly that
+    still binds the probe keeps the name; one that does not export it drops it.
+    """
+    return symbol.encode("utf-8") in data
+
+
 def read_uleb(data, offset):
     result = shift = 0
     while True:
@@ -64,8 +74,8 @@ def main():
         return 1
     failures = []
     for module in modules:
-        names = set(wasm_exports(module))
-        leaked = sorted(names & FORBIDDEN)
+        data = module.read_bytes()
+        leaked = sorted(name for name in FORBIDDEN if contains_symbol(data, name))
         if leaked:
             failures.append((module.name, leaked))
     if failures:
