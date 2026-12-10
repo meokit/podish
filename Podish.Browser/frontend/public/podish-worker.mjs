@@ -349,8 +349,16 @@ async function getBrowserExports() {
 
     browserExportsPromise = (async () => {
         const builder = dotnet.withResourceLoader(resolveBootResource);
-        if (new URL(self.location.href).searchParams.get('fuseProfile') === '1')
+        const pageQuery = new URL(self.location.href).searchParams;
+        if (pageQuery.get('fuseProfile') === '1')
             builder.withEnvironmentVariable('PODISH_FUSE_PROFILE', '1');
+        // The Native CLI takes the Android identity-delegation opt-in from the
+        // trusted host environment; a browser worker has no environment, so the
+        // explicit host choice arrives as a page parameter that only sets the
+        // same opt-in. Without it the guest cannot hand an isolated uid/gid to a
+        // sandboxed child, which is the Native default.
+        if (pageQuery.get('strictIdentityCaps') === '1')
+            builder.withEnvironmentVariable('PODISH_ANDROID_STRICT_IDENTITY_CAPS', '1');
         const runtime = await builder.create();
         // The Browser runtime is built with a shared-memory ABI. A stock
         // private-memory package is an incompatible build, not another mode.

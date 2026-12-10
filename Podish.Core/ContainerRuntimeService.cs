@@ -102,6 +102,12 @@ public enum ContainerFileSystemBackend
 
 public sealed class ContainerRuntimeService
 {
+    // Trusted host opt-in for the source-built mandatory-filter image: Native takes it
+    // from the host environment, the Browser worker from an explicit page parameter
+    // that sets the same variable. It is not a guest property.
+    internal static bool StrictIdentityCapabilitiesEnabled =>
+        Environment.GetEnvironmentVariable("PODISH_ANDROID_STRICT_IDENTITY_CAPS") == "1";
+
     private readonly ILogger _logger;
     private readonly ILoggerFactory _loggerFactory;
     private readonly Func<IPortForwardManager> _portForwardManagerFactory;
@@ -706,9 +712,15 @@ public sealed class ContainerRuntimeService
                         androidServices: request.EnableAndroidBinder,
                         // Trusted host opt-in for the source-built mandatory-filter image.
                         // Legacy images retain their existing credential behavior.
-                        strictIdentityCapabilities: request.EnableAndroidBinder &&
-                            Environment.GetEnvironmentVariable("PODISH_ANDROID_STRICT_IDENTITY_CAPS") == "1"),
+                        strictIdentityCapabilities: StrictIdentityCapabilitiesEnabled),
                 workingDirectory);
+            if (request.EnableAndroidBinder)
+                // The opt-in decides whether a guest can hand an isolated uid/gid to a
+                // sandboxed child, so record the resolved value instead of leaving a
+                // silent difference between two runs of the same image.
+                _logger.LogInformation(
+                    "Android identity delegation: strictIdentityCapabilities={Strict}",
+                    StrictIdentityCapabilitiesEnabled);
             if (request.EnableGles || (request.EnableKmsDrm && !request.UseGuestKmsLibraries))
             {
                 startupPhase = "mount-guest-graphics-libraries";
