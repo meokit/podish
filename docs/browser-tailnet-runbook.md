@@ -47,6 +47,32 @@ private key live under `/tmp/podish-tailnet/` (mode 0700); do not copy that
 directory into a publish or commit. No root, kernel TUN, global DNS, system
 Tailscale daemon, or system trust-store changes are needed.
 
+### Ephemeral state
+
+Everything this runbook creates is disposable and lives outside the
+repository: the qualified toolchain (`$TOOLCHAIN`), the Headscale fixture
+(`/tmp/podish-tailnet/`), the exit-node build, publishes and captured
+evidence. macOS periodically removes unused entries below `/tmp`, and a
+reboot clears all of them, so a later run normally starts with none of it.
+Rebuild in this order, because each step needs the previous one:
+
+1. Shared toolchain: `python3 Podish.Browser/scripts/shared_toolchain.py
+   --root "$TOOLCHAIN" --jobs 4 bootstrap`, then `verify`. The host SDK is
+   pinned by `global.json` with `rollForward: disable`, so a stock SDK
+   cannot build this tree at all.
+2. Headscale and DERP: `tests/tailnet/start-headscale.sh`. It downloads and
+   SHA-256 verifies its own v0.29.8 release, so no cached binary is needed.
+3. Official exit node: `tests/tailnet/official-exit/build.sh`.
+4. Browser publish, section 3 below.
+5. The prepared Android image is the one input this runbook does not
+   rebuild. Re-prepare it per [Android image build](../android/README.md);
+   the measured path above was a temporary directory that no longer exists
+   on a fresh machine.
+
+Evidence directories named in the design document are likewise temporary.
+The measurements stay valid as records of what was observed, but they are
+not re-readable artefacts.
+
 ## 1. Start Headscale and the official exit node
 
 ```sh
