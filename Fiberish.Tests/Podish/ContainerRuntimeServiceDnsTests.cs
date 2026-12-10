@@ -8,6 +8,31 @@ namespace Fiberish.Tests.Podish;
 public sealed class ContainerRuntimeServiceDnsTests
 {
     [Fact]
+    public void GuestDns_PlainLinuxKeepsResolvConfAndIgnoresTheAndroidLimit()
+    {
+        using var env = new Fiberish.Tests.Syscalls.SyscallTestEnv();
+        ContainerRuntimeService.ApplyGuestDns(env.Sm.GuestNetworkState,
+            ["1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1"], androidContainer: false);
+        Assert.Empty(env.Sm.GuestNetworkState.DnsServers);
+    }
+
+    [Fact]
+    public void GuestDns_AndroidAcceptsThreeAndRejectsFourWithAProfileError()
+    {
+        using var env = new Fiberish.Tests.Syscalls.SyscallTestEnv();
+        ContainerRuntimeService.ApplyGuestDns(env.Sm.GuestNetworkState,
+            ["1.1.1.1", "8.8.8.8", "9.9.9.9"], androidContainer: true);
+        Assert.Equal(["1.1.1.1", "8.8.8.8", "9.9.9.9"], env.Sm.GuestNetworkState.DnsServers);
+
+        var error = Assert.Throws<ContainerConfigurationException>(() =>
+            ContainerRuntimeService.ApplyGuestDns(env.Sm.GuestNetworkState,
+                ["1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1"], androidContainer: true));
+        Assert.Contains("at most three DNS servers", error.Message);
+        // The rejected call must not partially replace the accepted set.
+        Assert.Equal(3, env.Sm.GuestNetworkState.DnsServers.Count);
+    }
+
+    [Fact]
     public void BuildResolvConfContent_UsesExplicitDnsServersWhenProvided()
     {
         var service = new ContainerRuntimeService(NullLogger.Instance, NullLoggerFactory.Instance);

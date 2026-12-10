@@ -82,6 +82,32 @@ public sealed class ContainerRestartTests
     }
 
     [Fact]
+    public async Task NativeContainer_WithFourDnsServers_StillStarts()
+    {
+        using var workspace = new TestWorkspace("podish-four-dns-");
+        var image = workspace.GetPath("image-store");
+        CreateMinimalOciStore(image, "/bin/ash", TestWorkspace.ResolveHelloStaticPath());
+        using var ctx = new PodishContext(new PodishContextOptions
+        {
+            WorkDir = workspace.RootPath,
+            LogFile = workspace.GetPath("podish.log"),
+            LogLevel = "error"
+        });
+        var session = await ctx.StartAsync(new PodishRunSpec
+        {
+            Name = "four-dns",
+            Image = image,
+            Exe = "/bin/ash",
+            ExeArgs = Array.Empty<string>(),
+            Dns = ["1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1"],
+            Interactive = false,
+            Tty = false,
+            AutoRemove = true
+        });
+        Assert.Equal(0, await session.WaitAsync());
+    }
+
+    [Fact]
     public async Task NativeContainer_ImageBacked_StartWaitStartWait_PreservesExecutable()
     {
         var root = TestWorkspace.CreateUniqueDirectory("podish-native-restart-");

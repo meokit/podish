@@ -238,8 +238,13 @@ fn reply_header(query: &[u8], out: &mut [u8], rcode: u8, answers: u16, aa: bool)
     out[6..8].copy_from_slice(&answers.to_be_bytes());
     out[8..10].copy_from_slice(&0u16.to_be_bytes());
     out[10..12].copy_from_slice(&0u16.to_be_bytes());
-    out[12..q_end].copy_from_slice(&query[12..q_end]);
-    q_end
+    // Clamp to the supplied buffer: callers allocate from the query, but a
+    // truncated question must never turn into an out-of-bounds write.
+    let end = q_end.min(out.len());
+    if end > 12 {
+        out[12..end].copy_from_slice(&query[12..end]);
+    }
+    end
 }
 
 fn build_a(query: &[u8], ip: u32, out: &mut [u8]) -> Option<usize> {
@@ -259,6 +264,18 @@ fn build_a(query: &[u8], ip: u32, out: &mut [u8]) -> Option<usize> {
 
 fn build_rcode(query: &[u8], rcode: u8, out: &mut [u8]) -> usize {
     reply_header(query, out, rcode, 0, false)
+}
+
+/// SERVFAIL for a query whose upstream timed out.
+///
+/// Allocated from the question length rather than a fixed buffer: a valid
+/// question can exceed 64 bytes, and `reply_header` copies it verbatim.
+fn servfail(query: &[u8]) -> Vec<u8> {
+    let q_end = parse_question(query).map_or(12, |q| q.end).min(MAX_DNS);
+    let mut out = vec![0u8; q_end.max(12)];
+    let at = build_rcode(&query[..q_end.min(query.len())], 2, &mut out);
+    out.truncate(at);
+    out
 }
 
 fn build_truncated(query: &[u8], out: &mut [u8]) -> usize {
@@ -562,14 +579,13 @@ impl DnsService {
                 index += 1;
             } else {
                 let forward = self.forwards.remove(index);
-                let mut out = [0u8; 64];
-                let at = build_rcode(&forward.packet[28..], 2, &mut out); // SERVFAIL
+                let out = servfail(&forward.packet[28..]);
                 ingress.push(udp_packet(
                     MAGIC_IPV4,
                     forward.client_ip.to_be_bytes(),
                     DNS_PORT,
                     forward.client_port,
-                    &out[..at],
+                    &out,
                 ));
                 self.timeouts += 1;
             }
@@ -621,6 +637,32 @@ mod tests {
             ]
         }"#
         .to_vec()
+    }
+
+    #[test]
+    fn servfail_copies_a_long_question_without_panicking() {
+        // Five 55-byte labels: the question is far longer than the old fixed
+        // 64-byte buffer, and the timeout path must still answer with SERVFAIL.
+        let name = ["a".repeat(50), "b".repeat(50), "c".repeat(50),
+                    "d".repeat(50)].join(".");
+        let request = query(0x1234, &name, 1);
+        assert!(request.len() > 64, "test query must exceed the old buffer");
+        let reply = servfail(&request);
+        assert!(reply.len() > 64);
+        assert_eq!(&reply[0..2], &0x1234u16.to_be_bytes());
+        assert_eq!(u16::from_be_bytes([reply[2], reply[3]]) & 0x000f, 2);
+        assert_eq!(&reply[12..], &request[12..]);
+    }
+
+    #[test]
+    fn servfail_is_identical_to_a_direct_rcode_reply_for_normal_queries() {
+        let request = query(7, "example.com", 1);
+        let direct = {
+            let mut out = [0u8; MAX_DNS];
+            let at = build_rcode(&request, 2, &mut out);
+            out[..at].to_vec()
+        };
+        assert_eq!(servfail(&request), direct);
     }
 
     #[test]

@@ -340,8 +340,8 @@ public sealed class ContainerRuntimeService
             }
 
             runtime.Syscalls.NetworkMode = effectiveNetworkMode;
-            if (request.DnsServers.Length > 0)
-                runtime.Syscalls.GuestNetworkState.SetDnsServers(request.DnsServers);
+            ApplyGuestDns(runtime.Syscalls.GuestNetworkState, request.DnsServers,
+                request.EnableAndroidBinder);
             if (networkContext?.Namespace.Transport == NetworkNamespaceTransport.Tunnel)
             {
                 // The container owner installs the default in GuestNetworkState;
@@ -1334,6 +1334,29 @@ public sealed class ContainerRuntimeService
     ///     the namespace that evaluates it, so a future Android entry point cannot create a
     ///     private NAT namespace without the same guard.
     /// </remarks>
+    /// <summary>
+    ///     Publishes resolver addresses to the guest network state where the guest
+    ///     consumes them from link properties (Android). Plain Linux containers keep
+    ///     their existing resolv.conf path, which has no three-server limit.
+    /// </summary>
+    /// <exception cref="ContainerConfigurationException">
+    ///     An Android profile requests more than the three link-property slots.
+    /// </exception>
+    internal static void ApplyGuestDns(GuestNetworkState state, string[] servers, bool androidContainer)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(servers);
+        if (!androidContainer || servers.Length == 0)
+            return;
+        // Android link properties carry at most three DNS servers; refusing here is
+        // clearer than the state throwing after the container has been assembled.
+        if (servers.Length > 3)
+            throw new ContainerConfigurationException(
+                $"Android link properties support at most three DNS servers; {servers.Length} were requested. " +
+                "Remove or merge the extra servers in the device profile.");
+        state.SetDnsServers(servers);
+    }
+
     internal static void ConfigureAndroidPrivateEgress(PrivateEgressPolicy policy, bool androidContainer)
     {
         if (androidContainer) policy.RequireInternetGroup = true;
