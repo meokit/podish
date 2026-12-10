@@ -498,13 +498,20 @@ public class SocketSyscallTests
             shortRaw.AsSpan(0, 8).ToArray());
         Assert.Equal(sentinel.AsSpan(8).ToArray(), shortRaw.AsSpan(8).ToArray());
 
-        env.WriteBytes(0x31000, sentinel);
+        // A 64-byte buffer must still receive exactly the 12-byte struct and leave
+        // the other 52 bytes untouched, not merely report length 12.
+        var largeSentinel = new byte[64];
+        Array.Fill(largeSentinel, (byte)0x5A);
+        env.WriteBytes(0x31000, largeSentinel);
         env.WriteInt32(0x32000, 64);
         Assert.Equal(0, await CallSysGetSockOpt(env, (uint)fd, LinuxConstants.SOL_SOCKET,
             LinuxConstants.SO_PEERCRED, 0x31000, 0x32000));
-        var largeRaw = env.ReadBytes(0x31000, 16);
+        var largeRaw = env.ReadBytes(0x31000, 64);
         Assert.Equal(12, env.ReadInt32(0x32000));
-        Assert.Equal(sentinel.AsSpan(12).ToArray(), largeRaw.AsSpan(12).ToArray());
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(largeRaw.AsSpan(0, 4)));
+        Assert.Equal(-1, BinaryPrimitives.ReadInt32LittleEndian(largeRaw.AsSpan(4, 4)));
+        Assert.Equal(-1, BinaryPrimitives.ReadInt32LittleEndian(largeRaw.AsSpan(8, 4)));
+        Assert.Equal(largeSentinel.AsSpan(12).ToArray(), largeRaw.AsSpan(12).ToArray());
     }
 
     [Fact]
@@ -649,6 +656,12 @@ public class SocketSyscallTests
         var clientFd = await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0);
         Assert.True(clientFd >= 0);
         Assert.Equal(0, await CallSysConnect(env, (uint)clientFd, 0x30000, addrLen));
+
+        // Change the accepting task's identity after connect and before accept: the
+        // accepted socket must report the connector recorded above, not whoever
+        // happens to accept it.
+        env.Process.EUID = 3000;
+        env.Process.EGID = 3001;
 
         // The accepted end is reached through the user-space accept() fd here, not
         // through the inode helper, so the SO_PEERCRED path is exercised end to end.
