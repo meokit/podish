@@ -13,6 +13,10 @@ come from the rendered canvas, never from `am start` exit status.
 
 Nothing here modifies the original image bytes: `append-framework-overlay.py`
 adds a new layer to a copy of the prepared store.
+
+The `--display-only` mode reuses the same fixture, page and screenshot path
+without any tailnet session: it only boots the software display, so a run can
+attribute a missing frame to the image instead of the network path.
 """
 import argparse
 import functools
@@ -159,6 +163,72 @@ on property:init.svc.netd=running
     start podish_wv_probe
 """
 
+# Display-only probe: no WebView, no network traffic, no `am start`. It exists to
+# prove when the guest reaches the framework and whether the compositor is alive,
+# so a frame count of zero cannot be confused with an installation side effect.
+DISPLAY_PROBE_SH = r"""#!/system/bin/sh
+# /dev/kmsg writes are forwarded by the Browser worker as "[guest kmsg]" lines.
+k() {
+    echo "WVB|$*" > /dev/kmsg
+    printf 'WVB|%s\n' "$*" >> /dev/console 2>/dev/null
+}
+k "DISPLAY_PROBE_START model=$(getprop ro.product.model) multiplier=$(getprop ro.hw_timeout_multiplier)"
+k "FACTORY $(getprop ro.build.version.release) $(getprop ro.product.cpu.abi)"
+i=0
+while [ "$i" -lt 12 ]; do
+    k "HB $i netd=$(getprop init.svc.netd) zygote=$(getprop init.svc.zygote) sf=$(getprop init.svc.surfaceflinger) boot=$(getprop sys.boot_completed)"
+    i=$((i+1)); sleep 5
+done
+n=0
+booted=0
+while [ "$n" -lt 300 ]; do
+    if [ "$(getprop sys.boot_completed)" = "1" ]; then booted=1; break; fi
+    n=$((n+1)); sleep 2
+done
+if [ "$booted" = "1" ]; then k "BOOT_COMPLETED=1"; else k "BOOT_TIMEOUT boot=$(getprop sys.boot_completed)"; fi
+k "SF_CHECK $(service check SurfaceFlinger 2>&1 | tr '\n' ' ')"
+k "SF_SVC $(getprop init.svc.surfaceflinger) bootanim=$(getprop init.svc.bootanim)"
+ut=$(getprop sys.uptime_seconds)
+k "UPTIME seconds defined=$( [ -n "$ut" ] && echo 1 || echo 0 )"
+sleep 20
+k "FOCUS $(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp' | tr '\n' ' ')"
+# The host presents a frame only when a guest Wayland client commits a shm
+# buffer to /run/wayland-0, so the socket, its peers and the compositor HAL are
+# the decisive evidence for a frame count of zero.
+# gpu_config.sh only sets ro.hardware.hwcomposer=podish when
+# /vendor/lib64/hw/hwcomposer.podish.so exists, so that file decides the
+# display backend; report the file and the resulting properties together.
+k "HWC_PROP hwcomposer=$(getprop ro.hardware.hwcomposer) gralloc=$(getprop ro.hardware.gralloc) egl=$(getprop ro.hardware.egl) podish_wayland=$(getprop ro.boot.podish_wayland) gpu_mode=$(getprop ro.boot.redroid_gpu_mode)"
+k "HWC_FILES $(ls /vendor/lib64/hw/hwcomposer* /vendor/lib64/hw/gralloc.podish* 2>&1 | tr '\n' ' ')"
+k "WAYLAND_ENV display=$(getprop ro.wayland.display) xdg=$(getprop ro.xdg.runtime) hwcomposer=$(getprop init.svc.vendor.hwcomposer-2-4)"
+k "WAYLAND_SOCKET $(ls -l /run/wayland-0 2>&1 | tr '\n' ' ')"
+sf=$(pidof surfaceflinger)
+k "SF_PID=$sf"
+[ -n "$sf" ] && tr '\0' '\n' < /proc/$sf/environ 2>/dev/null | grep -i wayland | while IFS= read -r l; do k "SFENV|$l"; done
+[ -n "$sf" ] && ls -l /proc/$sf/fd 2>/dev/null | grep -iE 'wayland|socket' | head -8 | while IFS= read -r l; do k "SFFD|$l"; done
+k "WAYLAND_UNIX $(grep -c wayland /proc/net/unix 2>/dev/null)"
+grep -i wayland /proc/net/unix 2>/dev/null | head -6 | while IFS= read -r l; do k "WUNIX|$l"; done
+ps -A -o PID,NAME 2>/dev/null | grep -iE 'compos|surface|wayland|allocator' | while IFS= read -r l; do k "PS|$l"; done
+# The guest HWC is the only Wayland client, and its tag is the one channel that
+# states whether it connected at all; the generic grep is drowned by VSYNC spam.
+k "HWC_TAG_LINES=$(logcat -d -s PodishWaylandHwc:V '*:S' 2>/dev/null | wc -l)"
+# WebView provider status on the image under test (step 2 of the qualification).
+k "PKG_WEBVIEW_BEGIN"
+pm list packages -f 2>&1 | grep -i webview | while IFS= read -r l; do k "PKG|$l"; done
+k "PKG_WEBVIEW_END"
+dumpsys webviewupdate 2>&1 | head -20 | while IFS= read -r l; do k "WVU|$l"; done
+service list 2>&1 | grep -i webview | while IFS= read -r l; do k "SVC|$l"; done
+k "FEATURE_COUNT $(pm list features 2>/dev/null | grep -c -i webview)"
+pm list features 2>/dev/null | grep -i webview | while IFS= read -r l; do k "FEATURE|$l"; done
+k "WV_TREE app=$(ls /system/app/webview /system/product/app/webview 2>&1 | tr '\n' ' ')"
+k "WV_LIBS $(ls /system/lib64/libwebviewchromium* /system/product/lib64/libwebviewchromium* 2>&1 | tr '\n' ' ')"
+k "WV_PERM $(cat /system/etc/permissions/android.software.webview.xml 2>/dev/null | tr '\n' ' ')"
+getprop 2>&1 | grep -i webview | while IFS= read -r l; do k "WVPROP|$l"; done
+logcat -d -s PodishWaylandHwc:V '*:S' 2>/dev/null | tail -12 | while IFS= read -r l; do k "HWC|$l"; done
+logcat -d -v brief 2>/dev/null | grep -iE 'wayland|surfaceflinger|composer|gralloc' | grep -v VSYNC | tail -15 | while IFS= read -r l; do k "DLOG|$l"; done
+k "DISPLAY_PROBE_DONE"
+"""
+
 PAGE = r"""<!doctype html><meta charset=utf-8><link rel=icon href=data:,><canvas width=960 height=540 style="border:1px solid #333"></canvas><pre style="font:10px monospace"></pre>
 <script type=module>
 import {createPodishWorkerClient} from '/src/worker-client.js';
@@ -210,6 +280,28 @@ window.start=async(publicKey,auth,stableId,enable)=>{
     }catch(e){ev.errors.push(String(e));}
 };
 window.stop=()=>client.terminate();
+// Display-only: no control session, no relay, no exit selection. This is the
+// same StartAndroidDesktop entry point the device UI uses.
+window.startDesktop=async()=>{
+    try{
+        await client.ready;
+        const start=JSON.parse(await client.invoke("StartAndroidDesktop",
+            [new URL("/fixture/image.json",location.href).href,24,80]));
+        if(!start.ok)throw Error(start.error);
+        client.startRunLoop();ev.started=true;
+    }catch(e){ev.errors.push(String(e));}
+};
+// Distinct-colour count on a sparse grid: a uniform fill proves the canvas was
+// cleared, not painted, without trusting an `am start` exit status.
+window.canvasStats=()=>{
+    const c=document.querySelector("canvas"),ctx=c.getContext("2d");
+    if(!c.width||!c.height)return null;
+    const d=ctx.getImageData(0,0,c.width,c.height).data,seen=new Set();
+    let r=0,g=0,b=0,n=0;
+    for(let i=0;i<d.length;i+=4*97){seen.add((d[i]<<16)|(d[i+1]<<8)|d[i+2]);r+=d[i];g+=d[i+1];b+=d[i+2];n++;}
+    return {width:c.width,height:c.height,uniqueColors:seen.size,samples:n,
+        mean:[Math.round(r/n),Math.round(g/n),Math.round(b/n)]};
+};
 </script>"""
 
 
@@ -224,7 +316,7 @@ def base_build_prop(base):
         return f.read(entry["Size"])
 
 
-def make_fixture(base, out, include_webview, hw_timeout_multiplier=0):
+def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_only=False):
     """Append one diagnostic layer: the probe service, plus WebView APKs if asked."""
     archive = out / "diagnostic.tar"
     with tarfile.open(archive, "w", format=tarfile.USTAR_FORMAT) as tar:
@@ -233,7 +325,7 @@ def make_fixture(base, out, include_webview, hw_timeout_multiplier=0):
             info.mode, info.size = mode, len(data)
             info.uid = info.gid = 0
             tar.addfile(info, io.BytesIO(data))
-        add("system/bin/podish-wv-probe.sh", PROBE_SH.encode(), 0o755)
+        add("system/bin/podish-wv-probe.sh", (DISPLAY_PROBE_SH if display_only else PROBE_SH).encode(), 0o755)
         add("system/etc/init/podish-wv-probe.rc", PROBE_RC.encode(), 0o644)
         if hw_timeout_multiplier:
             # The Browser device profile scales Android's watchdog timeouts for
@@ -258,6 +350,11 @@ def make_fixture(base, out, include_webview, hw_timeout_multiplier=0):
     subprocess.run([sys.executable, str(ROOT / "android/append-framework-overlay.py"),
                     str(base), str(archive), str(fixture)], check=True)
     return fixture
+
+
+def redact(text, secret):
+    """Remove a fixture credential; an empty secret must not rewrite every byte."""
+    return text.replace(secret, "[redacted]") if secret else text
 
 
 def stop_fixture_only(pid_file):
@@ -288,9 +385,16 @@ def main():
     p.add_argument("--wwwroot", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--android-image", type=Path, required=True)
-    p.add_argument("--exit-stable-id", required=True)
+    p.add_argument("--exit-stable-id", default="",
+                   help="required unless --display-only")
     p.add_argument("--mode", choices=("enabled", "disabled"), default="enabled",
                    help="enabled: exit selected (optionally killed mid-run); disabled: no exit selected")
+    p.add_argument("--display-only", action="store_true",
+                   help="boot the software display only: no tailnet session, no exit node, no WebView overlay")
+    p.add_argument("--query", default="imageCache=off",
+                   help="page query string; changes image cache and FUSE profiling, not the frame path")
+    p.add_argument("--display-grace", type=int, default=45,
+                   help="seconds to keep observing after boot_completed in --display-only mode")
     p.add_argument("--kill-exit-mid-run", action="store_true",
                    help="negative control inside one boot: kill the isolated exit daemon after site 1")
     p.add_argument("--with-webview", action="store_true",
@@ -302,12 +406,18 @@ def main():
     p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     p.add_argument("--timeout", type=int, default=1200)
     a = p.parse_args()
+    if not a.display_only and not a.exit_stable_id:
+        p.error("--exit-stable-id is required unless --display-only")
+    if a.kill_exit_mid_run and a.display_only:
+        p.error("--kill-exit-mid-run has no exit daemon to kill in --display-only")
     a.out.mkdir(parents=True, exist_ok=False, mode=0o700)
-    fixture = make_fixture(a.android_image, a.out, a.with_webview, a.hw_timeout_multiplier)
-    ctx = ssl.create_default_context(cafile=str(STATE / "cert.pem"))
-    with urlopen("https://localhost:18443/key?v=131", context=ctx, timeout=5) as r:
-        public = json.load(r)["publicKey"]
-    auth = (STATE / "preauth-key").read_text().strip()
+    fixture = make_fixture(a.android_image, a.out, a.with_webview, a.hw_timeout_multiplier, a.display_only)
+    public = auth = ""
+    if not a.display_only:
+        ctx = ssl.create_default_context(cafile=str(STATE / "cert.pem"))
+        with urlopen("https://localhost:18443/key?v=131", context=ctx, timeout=5) as r:
+            public = json.load(r)["publicKey"]
+        auth = (STATE / "preauth-key").read_text().strip()
     host_offset = a.host_log.stat().st_size if a.host_log else 0
     enable = a.mode == "enabled"
     if a.kill_exit_mid_run and not (enable and a.exit_pid_file and a.host_log):
@@ -341,7 +451,8 @@ def main():
         def log_message(self, *_):
             pass
 
-    result = {"mode": a.mode, "withWebview": a.with_webview, "sites": [SITE1, SITE2], "shots": []}
+    result = {"mode": a.mode, "withWebview": a.with_webview, "sites": [] if a.display_only else [SITE1, SITE2],
+              "displayOnly": a.display_only, "query": a.query, "image": str(a.android_image), "shots": []}
     with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(a.wwwroot))) as server, \
             sync_playwright() as pw:
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -352,12 +463,18 @@ def main():
         errors = []
 
         def console(m):
-            text = m.text.replace(auth, "[redacted]")
+            text = redact(m.text, auth)
+            # A guest process retries one unsupported prctl option thousands of
+            # times during boot. Keeping each line would triple the CDP traffic
+            # without adding evidence, so count them and drop the payload.
+            if "Unhandled option" in text:
+                result["prctlFloodLines"] = result.get("prctlFloodLines", 0) + 1
+                return
             print(m.type, text, file=errlog, flush=True)
             if m.type == "error":
                 errors.append(text)
         page.on("console", console)
-        page.on("pageerror", lambda err: errors.append(str(err).replace(auth, "[redacted]")))
+        page.on("pageerror", lambda err: errors.append(redact(str(err), auth)))
         shots = []
 
         def shoot(tag):
@@ -368,16 +485,22 @@ def main():
             print("SHOT", tag, flush=True)
 
         try:
-            page.goto(f"http://127.0.0.1:{server.server_port}/probe?imageCache=off")
+            page.goto(f"http://127.0.0.1:{server.server_port}/probe?{a.query}")
             page.wait_for_function("typeof window.start==='function'")
-            page.evaluate("([pub,auth,id,enabled])=>{void window.start(pub,auth,id,enabled)}",
-                          [public, auth, a.exit_stable_id, enable])
+            if a.display_only:
+                page.evaluate("()=>{void window.startDesktop()}")
+            else:
+                page.evaluate("([pub,auth,id,enabled])=>{void window.start(pub,auth,id,enabled)}",
+                              [public, auth, a.exit_stable_id, enable])
             started = time.monotonic()
             am1 = am2 = None
             booted = False
             killed = False
             seen = 0
             schedule = []
+            first_frame = None
+            frames_seen = 0
+            boot_completed_at = None
             while time.monotonic() - started < a.timeout:
                 e = page.evaluate("window.evidence")
                 if e["errors"]:
@@ -400,8 +523,23 @@ def main():
                         killed = True
                         result["exitKilledAt"] = "FOCUS1"
                         print("KILLED isolated exit daemon after site 1", flush=True)
-                    print("KMSG", line.replace(auth, "[redacted]").strip(), flush=True)
+                    print("KMSG", redact(line, auth).strip(), flush=True)
                 now = time.monotonic()
+                # Frame accounting is the primary signal: a guest that never
+                # presents a Wayland shm frame cannot have rendered any UI.
+                if e["frames"] > frames_seen:
+                    frames_seen = e["frames"]
+                    if first_frame is None:
+                        first_frame = time.monotonic() - started
+                        print(f"FIRST_FRAME T+{first_frame:.1f}s", flush=True)
+                        if a.display_only:
+                            try:
+                                shoot("first-frame")
+                            except Exception as error:
+                                print("SHOT FAILED first-frame", error, flush=True)
+                if a.display_only and boot_completed_at is None and any("BOOT_COMPLETED=1" in x for x in e["kmsg"]):
+                    boot_completed_at = time.monotonic() - started
+                    print(f"BOOT_COMPLETED T+{boot_completed_at:.1f}s", flush=True)
                 for due, tag in list(schedule):
                     if now >= due:
                         schedule.remove((due, tag))
@@ -411,18 +549,37 @@ def main():
                             print("SHOT FAILED", tag, error, flush=True)
                 if "PROBE_DONE" in "".join(e["kmsg"]):
                     break
+                if a.display_only and boot_completed_at is not None and \
+                        now - started > boot_completed_at + a.display_grace:
+                    try:
+                        shoot("after-grace")
+                    except Exception as error:
+                        print("SHOT FAILED after-grace", error, flush=True)
+                    break
                 if int(time.monotonic() - started) % 30 < 2:
                     print(f"T+{time.monotonic()-started:.0f}s frames={e['frames']} kmsg={len(e['kmsg'])} "
                           f"output={len(e['output'])} tail={e['output'][-160:]!r}", flush=True)
                 page.wait_for_timeout(1000)
             e = page.evaluate("window.evidence")
-            kmsg = [x.replace(auth, "[redacted]") for x in e["kmsg"]]
+            kmsg = [redact(x, auth) for x in e["kmsg"]]
             result.update({
                 "events": e["events"], "candidate": e.get("candidate"), "relay": e.get("relay"),
-                "frames": e["frames"], "stats": e["stats"], "consoleErrors": errors,
-                "kmsg": kmsg, "guestOutput": e["output"].replace(auth, "[redacted]")[-20000:],
+                "frames": e["frames"], "firstFrameSeconds": first_frame, "stats": e["stats"],
+                "consoleErrors": errors, "kmsg": kmsg,
+                "guestOutput": redact(e["output"], auth)[-20000:],
                 "completed": "PROBE_DONE" in "".join(e["kmsg"]),
+                "bootCompleted": any("BOOT_COMPLETED=1" in x for x in e["kmsg"]),
             })
+            if a.display_only:
+                result["bootCompletedSeconds"] = boot_completed_at
+                try:
+                    result["canvasStats"] = page.evaluate("window.canvasStats()")
+                except Exception as error:
+                    result["canvasStats"] = {"error": str(error)}
+                try:
+                    shoot("final")
+                except Exception as error:
+                    print("SHOT FAILED final", error, flush=True)
             (a.out / "guest.txt").write_text("\n".join(kmsg) + "\n" + result["guestOutput"])
             (a.out / "worker-logs.txt").write_text("\n".join(e.get("allLogs", [])) + "\n")
             result["guestKmsgForwarded"] = sum(1 for x in e.get("allLogs", []) if "guest kmsg" in x)
