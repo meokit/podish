@@ -67,11 +67,14 @@ policy:
   mode: file
   path: ""
 dns:
-  magic_dns: false
+  # MagicDNS is part of this fixture: the client resolves peers from the netmap
+  # locally, and public names are forwarded to the listed resolver through the exit.
+  magic_dns: true
   base_domain: podish.test
-  override_local_dns: false
+  override_local_dns: true
   nameservers:
-    global: []
+    global:
+      - 8.8.8.8
 unix_socket: $D/headscale.sock
 unix_socket_permission: "0600"
 logtail:

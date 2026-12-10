@@ -128,6 +128,22 @@ grep -E 'Active default network:|Ethernet CONNECTED|LinkAddresses|DnsAddresses' 
     while IFS= read -r l; do k "CONN|$l"; done
 k "CONNECTIVITY_END iterations=$n"
 
+# Tailnet DNS: the guest resolver should point at 100.100.100.100. A tailnet
+# MagicDNS name resolves locally and is reachable without any exit; a public
+# name only works when an exit is selected, because the query is forwarded.
+k "DNS_BEGIN"
+k "DNS_PROP net.dns1=$(getprop net.dns1) net.dns2=$(getprop net.dns2)"
+dnsp='DNSPEER'
+if [ -n "$dnsp" ]; then
+    k "DNS_MAGIC|$(timeout 8 ping -c 1 -W 3 "$dnsp" 2>&1 | grep -m1 -E 'PING |unknown host|bad address|Name or service')"
+    printf '%s\r\n' 'GET /dns-magic HTTP/1.1' 'Host: podish-dns' 'Connection: close' '' > /data/local/tmp/wv-dns-nc.txt
+    /system/bin/timeout 20 /system/bin/toybox nc -w 12 "$dnsp" 80 < /data/local/tmp/wv-dns-nc.txt > /data/local/tmp/wv-dns-out.txt 2>&1
+    k "DNS_NC_RC=$?"
+    head -4 /data/local/tmp/wv-dns-out.txt | while IFS= read -r l; do k "DNS_NC|$l"; done
+fi
+k "DNS_PUBLIC|$(timeout 10 ping -c 1 -W 3 example.com 2>&1 | grep -m1 -E 'PING |unknown host|bad address|Name or service')"
+k "DNS_END"
+
 # Guest-side control for the exit path, independent of WebView.
 k "NC_BEGIN"
 printf '%s\r\n' 'GET / HTTP/1.1' 'Host: 1.1.1.1' 'Connection: close' '' > /data/local/tmp/wv-nc.txt
@@ -793,7 +809,8 @@ def layer_add_provider(tar, contents, source):
 
 
 def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_only=False,
-                 hwc_so=None, webview_provider=None, peer_url="", http_ip_url="", site2=SITE2):
+                 hwc_so=None, webview_provider=None, peer_url="", http_ip_url="", site2=SITE2,
+                 dns_peer_name=""):
     """Append one diagnostic layer: the probe service, plus what the image lacks."""
     archive = out / "diagnostic.tar"
     contents = {}
@@ -806,6 +823,8 @@ def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_on
         script = script.replace("'PEER'", f"'{peer_url}'")
         script = script.replace("# IPHTTP_SITE\n", IPHTTP_SH if http_ip_url else "")
         script = script.replace("'IPHTTP_SITE'", f"'{http_ip_url}'")
+        script = script.replace("'DNSPEER'", f"'{dns_peer_name}'")
+        script = script.replace("dnsp='DNSPEER'", f"dnsp='{dns_peer_name}'")
         layer_add(tar, contents, "system/bin/podish-wv-probe.sh", script.encode(), 0o755)
         layer_add(tar, contents, "system/etc/init/podish-wv-probe.rc", PROBE_RC.encode(), 0o644)
         if hwc_so:
@@ -843,6 +862,21 @@ def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_on
     fixture = out / "fixture"
     subprocess.run([sys.executable, str(ROOT / "android/append-framework-overlay.py"),
                     str(base), str(archive), str(fixture)], check=True)
+    # The qualification server refuses symlinks that leave a declared root, and
+    # a prepared store normally shares its base blobs and indexes by symlink.
+    # Hardlink the same inodes instead: no 1 GB copy, still contained.
+    metadata = json.loads(fixture.joinpath("image.json").read_text())
+    for layer in metadata["Layers"]:
+        for key in ("BlobPath", "IndexPath"):
+            dest = fixture / layer[key]
+            if not dest.exists():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.link((base.parent / layer[key]).resolve(strict=True), dest)
+    for path in sorted(fixture.rglob("*")):
+        if path.is_symlink():
+            target = path.resolve(strict=True)
+            path.unlink()
+            os.link(target, path)
     return fixture, contents
 
 
@@ -920,6 +954,8 @@ def main():
                    help="provider tree from android/extract-webview-provider.py")
     p.add_argument("--site2", default=SITE2,
                    help="second public site; the default origin is unreachable from some exit networks")
+    p.add_argument("--dns-peer-name", default="",
+                   help="MagicDNS name resolved in the guest (short or FQDN)")
     p.add_argument("--peer-url", default="",
                    help="tailnet HTTP URL opened as a third site; the fixture logs the request it receives")
     p.add_argument("--http-ip-url", default="",
@@ -961,7 +997,7 @@ def main():
             p.error(f"missing {required}: {hint}")
     fixture, overlay = make_fixture(a.android_image, a.out, a.with_webview, a.hw_timeout_multiplier,
                                     a.display_only, a.hwc_so, a.webview_provider, a.peer_url,
-                                    a.http_ip_url, a.site2)
+                                    a.http_ip_url, a.site2, a.dns_peer_name)
     public = auth = ""
     if not a.display_only:
         ctx = ssl.create_default_context(cafile=str(STATE / "cert.pem"))

@@ -3245,3 +3245,114 @@ frame 数、socket 路径）单独报告；harness 在结果里记录并在 0 fr
 
 验证：`tests/tailnet/test_static_files.py`（5 条）对三个脚本各断言：声明文件可取；
 `..%2f`、绝对路径、根外符号链接（末级与祖先）、未声明前缀都被拒。
+
+## 19. Tailnet DNS / MagicDNS（2026-12-11）
+
+### 19.1 实现位置与数据通路
+
+Rust 控制面从 `MapResponse` 取出 `DNSConfig` 并归一化为
+`{"Present","MagicDNS","BaseDomain","Domains","SearchDomains","Nameservers",
+"Resolvers","FallbackResolvers","Routes","ExtraRecords","CertDomains",
+"ExitNodeFilteredSet","Proxied"}`。Netmap 摘要同时保留每个 peer 的
+`Name`（FQDN，带尾点）与 `Hostinfo.Hostname`（短名）。真实 Headscale v0.29.8
+片段（`magic_dns: true`、`override_local_dns: true`、`nameservers.global: [8.8.8.8]`）：
+
+```json
+"DNSConfig": {
+  "Resolvers": [{"Addr": "8.8.8.8"}],
+  "Domains": ["podish.test"],
+  "Proxied": true,
+  "Routes": {"100.100.in-addr.arpa": [], "corp.example.com": [...]},
+  "CertDomains": [],
+  "ExtraRecords": [],
+  "ExitNodeFilteredSet": []
+}
+```
+
+归一化结果（`fiber_ctl_dns_copy` 原文）：
+
+```json
+{"BaseDomain":"podish.test","CertDomains":[],"Domains":["podish.test"],
+ "ExitNodeFilteredSet":[],"ExtraRecords":[],"FallbackResolvers":[],
+ "MagicDNS":true,"Nameservers":["8.8.8.8"],"Present":true,"Proxied":true,
+ "Resolvers":["8.8.8.8"],"Routes":{...},"SearchDomains":["podish.test"]}
+```
+
+DNS 服务位于 `Fiberish.Netstack/src/dns.rs`，是**包级**实现，不创建任何
+smoltcp 或宿主 socket：
+
+- `fiber_netns_dns_configure(ns, json)` 只解析 netmap 快照（self/peer 别名、
+  base domain、resolver 列表）并存入 `NamespaceState.dns`。
+- guest 的 UDP 查询照常经 `fiber_netns_tunnel_tx` 出队；该边界先交给
+  `DnsService::handle_tx`。MagicDNS 命中时直接生成响应包并注入 namespace
+  ingress（`device.enqueue_rx`），smoltcp 再投递给 guest 的 UDP socket；因此
+  `100.100.100.100:53` 不需要任何监听 socket，也不需要给接口加地址。
+- 公网名把 IPv4/UDP 目的地址改写为 netmap 的第一个 resolver（缺省
+  `8.8.8.8`），源地址/端口保持 guest 的地址/端口，继续走原有 Exit Node 路由。
+  回包经 `fiber_netns_tunnel_rx` 进入时，`DnsService::handle_rx` 按
+  `(resolver, guest port, DNS id)` 匹配并把源改写回 `100.100.100.100:53` 后
+  注入 ingress；未知回包原样通过。
+- 重传、超时和截断都在 `fiber_netns_poll` 的既有 tick 中推进：
+  `2000 ms` 后轮换 resolver 重试一次，再超时返回 SERVFAIL；超过
+  `1232` 字节的上游响应设置 `TC=1` 并保留问题段。没有新增循环、线程或忙等。
+- `fiber_netns_dns_stats` 暴露 `queries/answered/nxdomain/forwarded/
+  upstreamAnswers/timeouts/truncated/errors/pending`，`fiber_tailnet_stats`
+  把同一对象并入 relay 统计。
+
+Tailnet 创建时用完整 peer 列表构造别名表（跨 DERP region 的 peer 也包含，
+因为这是名字解析而非路由授权），并把 `Self.Name`/`Self.IPv4` 放入同一张表。
+短名与全名都命中；`<name>.<base_domain>` 中未知名字返回 NXDOMAIN，非
+base domain 的名字一律转发。
+
+### 19.2 Guest 如何拿到 100.100.100.100
+
+这个镜像里 Android 没有 DHCP 服务器。链路配置来自
+`/vendor/bin/ipconfigstore`：它在 `post-fs-data` 读取
+`ro.boot.redroid_net_ndns`（个数）与 `ro.boot.redroid_net_dns1..N`
+（反汇编确认编号从 1 开始，而不是逗号列表），写出
+`/data/misc/ethernet/ipconfig.txt` 的静态配置；
+`EthernetTracker` 再把它变成 `LinkProperties.DnsAddresses`。因此
+`GuestNetworkState.DnsServers` 是托管侧视图，而 Android 实际读取的是
+**link properties**（不是 DHCP，也不是 `net.dns1`；`getprop net.dns1`
+在本镜像里始终为空）。
+
+`BrowserExports.TailnetDnsServers()` 在启动 guest 前检查存活的 control
+session 或 tailnet relay 的 DNS 快照，命中则把
+`androidboot.redroid_net_ndns=1`、`androidboot.redroid_net_dns1=100.100.100.100`
+加入 `/init` 参数（`AndroidDeviceConfig.BootArguments`）。无 tailnet 时保持
+镜像原有行为（不追加这两个属性，由 AOSP 的静态默认值决定）。
+
+实测（Android 13 完整 framework）：
+
+```text
+LinkAddresses: [ 10.88.0.2/24 ] DnsAddresses: [ /100.100.100.100 ]
+WVB|DNS_MAGIC|PING podish-official-echo.podish.test (100.64.0.9) 56(84) bytes of data.
+WVB|DNS_NC|HTTP/1.1 200 OK
+WVB|DNS_PUBLIC|PING exam...            # 经 exit 转发 example.com
+```
+
+不选出口的负对照：
+
+```text
+WVB|DNS_MAGIC|PING podish-official-echo.podish.test (100.64.0.9) ...
+WVB|DNS_NC|HTTP/1.1 200 OK
+WVB|DNS_PUBLIC|ping: unknown host example.com
+```
+
+对应的 relay 统计为 `answered=2, forwarded=114, timeouts=114, exitIpTx=0,
+exitIpRx=0`；选中出口时 `forwarded=13, upstreamAnswers=13`，官方 exit 日志
+出现 `wrote UDP packet 8.8.8.8:53 -> 100.64.0.x:<port>`。
+
+### 19.3 限制
+
+- `Proxied` 只作为 MagicDNS 开关使用，没有实现 Tailscale 的完整 DNS
+  proxy/ACL 语义；`Routes`（split DNS）只被解析和展示，转发仍用全局
+  resolver 列表。
+- `SearchDomains` 被解析和展示，但 guest 侧没有把搜索域下发到 Android；
+  Android 的短名解析仍依赖 resolver 的搜索行为。
+- `ExtraRecords`、`CertDomains` 未参与应答；`ExitNodeFilteredSet` 未实现。
+- 仅 IPv4 A 记录；AAAA 对已知 MagicDNS 名返回 NODATA，公网 AAAA 不转发。
+  未实现 DoT/DoH、TCP DNS 回退和 EDNS 大小协商；超过 1232 字节的响应统一
+  截断为 `TC=1`。
+- 只处理单 question 的查询；畸形查询返回 FORMERR。每个 namespace 最多
+  8 个并发转发，超时 2 s、重试 1 次。
