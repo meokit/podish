@@ -3034,8 +3034,9 @@ ERR1_COUNT=0  ERR2_COUNT=0  RETRY_ERR_COUNT=0  RETRY2_ERR_COUNT=0  ERR3_COUNT=0
 | `retry2-55s.png` | 951 / [240,240,240] | **apple.com 顶部导航**（同上） |
 | `site3-50s.png` | 956 / [238,238,239] | **fixture 页正文**"podish tailnet fixture / request received" |
 
-`am start` 在这里同样**只作参考**：apple 首次 `ok` 且 2.7 s 打开、截图有导航；纯黑过渡帧
-证明"`ok` + 非纯色"本身也不足以判成功，判据必须是**可辨认的页面内容**。
+`am start` 在这里同样**只作参考**：apple 首次 `ok`，`TotalTime` 2.7 s 是 **Activity 启动
+耗时，不是页面加载完成耗时**（harness 没有页面完成事件，不声称页面耗时），截图有导航；
+纯黑过渡帧证明"`ok` + 非纯色"本身也不足以判成功，判据必须是**可辨认的页面内容**。
 
 出口侧（apple 的真实 CDN 地址，不是代理侧结论）：
 
@@ -3064,9 +3065,11 @@ WebView 自身 UA 命中 tsnet `:8080`（同 run）：
 
 ### 17.13 受控的 :80 对照（替换不可控的第三方 IP）
 
-§17.7 里用 `http://172.66.147.243/` 产生的 Cloudflare `1003` 页面只能说明"应用能渲染一个
-明文页"：端点不受控、没有服务端记录、还可能重定向，**不能**用它把失败归因到 TLS。
-`i-native-0005-http80` 改成受控端点：
+§17.7 里用 `http://172.66.147.243/` 做的那次实验，**已经证明**该次 WebView 的公网明文
+请求经出口发出（出口日志 `00:30:01 forwarding … 172.66.147.243:80`）并显示了响应
+（`error code: 1003` 页面）；**未证明**的是响应来源、重定向链，以及它与 HTTPS 失败的
+层次关系——该端点不受控、没有服务端记录。`i-native-0005-http80` 另外改成受控端点
+（下面的结论只覆盖受控端点本身，不替代上面那次实验的结论）：
 
 - 参数校验：`--http-ip-url` 必须是 `http://`、IPv4 字面量、端口 80，否则直接报错退出；
 - `tests/tailnet/official-echo` 的同一 tsnet 节点新增 `:80` 监听（与 `:8080` 同一 handler），
@@ -3095,8 +3098,8 @@ IPHTTP|Status: ok   IPHTTP|TotalTime: 3061
 
 结论只到这里：**WebView 的明文 HTTP（端口 80）路径与页面渲染可用，且服务端能独立记录
 这次请求**。它不是出口路径的证据（该地址在 tailnet 内，不经过 exit），也不能单独证明
-"公网 HTTPS 失败是 TLS 问题"——后者仍然只由 §17.7 的"同一 URL/同一出口/同 boot 重试
-成功"支撑，port-80 对照不参与该归因。
+"公网 HTTPS 失败是 TLS 问题"。对 HTTPS 只能说到：**同一配置（镜像/URL/出口）在 `g`/`h`
+曾成功过，而首次失败的层次仍未定位**，port-80 对照不参与该归因。
 
 本轮 `result.json` 也首次带上结构化证据：`pageConclusionValid=true`（预热聚焦成功）、
 `attempts[]` 逐次记录 `status/totalTimeMs/focusWebView/errorCodes/shots`、
@@ -3110,8 +3113,14 @@ distinct `net::ERR_*`（WebView 的错误页不一定写 logcat，本 run 就是
 | example-first | ok（2824 ms） | `site1-75s.png`：`net::ERR_SOCKET_NOT_CONNECTED` |
 | example-retry | ok（2671 ms） | `retry-30s.png`：`net::ERR_SSL_PROTOCOL_ERROR`（不是正文） |
 | site2-first（apple） | ok（2903 ms） | `site2-45s.png`：Apple 导航（"Apple" 与图标） |
-| site2-retry | ok（29443 ms） | `retry2-10s/30s.png` 为切换黑帧，`retry2-55s.png` 为 Apple 导航 |
-| http-ip（受控 :80） | ok（3061 ms） | `iphttp-30s.png`：`PODISH_HTTP80_MARKER` 页面 |
+| site2-retry（apple） | ok（29443 ms） | `retry2-10s/30s.png` 为切换黑帧；`retry2-55s.png` **地址栏到位、页面区全白（未渲染）**，不是导航成功 |
+| peer（tailnet `:8080`） | ok（21528 ms） | `site3-50s.png`：`PODISH_HTTP8080_MARKER` 页面 |
+| http-ip（受控 `:80`） | ok（3061 ms） | `iphttp-30s.png`：`PODISH_HTTP80_MARKER` 页面 |
 
-也就是说本 run 的 example.com **两次都没出正文**，错误码还不同；把它当作"重试即可成功"
-会与留档不符，故按上表逐条记录。
+上表与 `i-native-0005-http80/result.json` 的 `attempts[]` 一致（六个 attempt 的
+`status` 都是 `ok`、`errorCodes` 都为空、`errCount` 都是 0；这恰好说明它们不能当页面判据）。
+**Apple 导航的截图证据取自前一 run `h-native-0005-apple/site2-45s.png`**（同一 harness、
+`with-webview`、同一出口），本 run 的 apple 重试只到"地址栏 + 白页"。
+
+也就是说本 run 的 example.com **两次都没出正文**（两次错误码还不同），apple 重试也未渲染；
+把它们当作"重试即可成功"会与留档不符，故按上表逐条记录。
