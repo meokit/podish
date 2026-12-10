@@ -321,6 +321,8 @@ public sealed class ContainerRuntimeService
                     { ContainerId = request.ContainerId });
                 if (networkContext.Namespace.Transport == NetworkNamespaceTransport.Nat)
                 {
+                    ConfigureAndroidPrivateEgress(networkContext.Namespace.EgressPolicy,
+                        request.EnableAndroidBinder);
                     var upstreamDns = GetResolvedUpstreamDnsServers(request.DnsServers, effectiveNetworkMode,
                         ReadHostResolvConfLines(), GetHostDnsServersFromNetworkInterfaces());
                     ConfigurePrivateGatewayDns(networkContext.Namespace.EgressPolicy, networkContext.PrivateIpv4,
@@ -1317,6 +1319,22 @@ public sealed class ContainerRuntimeService
         var resolvConfNameservers = ParseHostResolvConf(hostResolvConfLines, passthroughLines);
         var hostDnsServers = GetHostDnsServers(interfaceDnsServers, resolvConfNameservers, mode);
         return hostDnsServers.Count == 0 ? [FallbackDnsServer] : [.. hostDnsServers];
+    }
+
+    /// <summary>
+    ///     Enables the Android internet-group requirement on a private NAT namespace.
+    /// </summary>
+    /// <remarks>
+    ///     Native private networking is the path where a guest socket is carried by a host
+    ///     socket, so without this check a guest process that lacks AID_INET still reaches
+    ///     host egress. Android declares network access through that group; plain Linux
+    ///     containers keep the compatibility default (off). This is written here, next to
+    ///     the namespace that evaluates it, so a future Android entry point cannot create a
+    ///     private NAT namespace without the same guard.
+    /// </remarks>
+    internal static void ConfigureAndroidPrivateEgress(PrivateEgressPolicy policy, bool androidContainer)
+    {
+        if (androidContainer) policy.RequireInternetGroup = true;
     }
 
     internal static void ConfigurePrivateGatewayDns(PrivateEgressPolicy policy, IPAddress privateIpv4,

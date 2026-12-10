@@ -10,6 +10,7 @@ using Fiberish.Native;
 using Fiberish.Syscalls;
 using Fiberish.Tests.Syscalls;
 using Fiberish.VFS;
+using Podish.Core;
 using Xunit;
 
 namespace Fiberish.Tests.Podish;
@@ -380,6 +381,56 @@ public sealed class PrivateEgressNatTests
         env.Process.SupplementaryGroups.Clear();
         env.Process.EUID = 0;
         Assert.Equal(0, ns.EgressPolicy.Evaluate(ExternalIp, 80, 0, env.Process, out _));
+    }
+
+    [Fact]
+    public async Task AndroidPrivateEgress_RequiresInternetGroup_ForTcpAndUdp()
+    {
+        using var env = NewPrivateEnv(out var ns);
+        // Configure through the production entry, not by assigning the flag here.
+        ContainerRuntimeService.ConfigureAndroidPrivateEgress(ns.EgressPolicy, androidContainer: true);
+        // Decline every destination so an admitted packet never touches the host:
+        // EACCES then means the policy denied it, ENETUNREACH means it was admitted.
+        ns.EgressPolicy.EndpointResolver = (_, _) => null;
+
+        var destination = new IPEndPoint(ExternalIp, 443);
+
+        async Task<(int Tcp, int Udp)> Attempts()
+        {
+            var (tcpFd, tcpFile, tcp) = CreateSocket(env,
+                LinuxConstants.SOCK_STREAM | LinuxConstants.SOCK_NONBLOCK);
+            var tcpRc = await tcp.ConnectAsync(tcpFile, env.Task, destination);
+            var (udpFd, udpFile, udp) = CreateSocket(env, LinuxConstants.SOCK_DGRAM);
+            var udpRc = await udp.SendToAsync(udpFile, env.Task, new byte[] { 1 },
+                LinuxConstants.MSG_DONTWAIT, destination);
+            env.Invoke("SysClose", (uint)tcpFd);
+            env.Invoke("SysClose", (uint)udpFd);
+            return (tcpRc, udpRc);
+        }
+
+        // No AID_INET: both transports are denied.
+        env.Process.EUID = 1000;
+        Assert.Equal((-(int)Errno.EACCES, -(int)Errno.EACCES), await Attempts());
+
+        // AID_INET admits both transports (the resolver decline is a later stage).
+        env.Process.SupplementaryGroups.Add(PrivateEgressPolicy.AndroidInternetGroupId);
+        Assert.Equal((-(int)Errno.ENETUNREACH, -(int)Errno.ENETUNREACH), await Attempts());
+
+        // A system service (root) is admitted without the group.
+        env.Process.SupplementaryGroups.Clear();
+        env.Process.EUID = 0;
+        Assert.Equal((-(int)Errno.ENETUNREACH, -(int)Errno.ENETUNREACH), await Attempts());
+    }
+
+    [Fact]
+    public void AndroidPrivateEgress_IsOffForPlainLinuxContainers()
+    {
+        var policy = PrivateEgressPolicy.CreateDefault();
+        ContainerRuntimeService.ConfigureAndroidPrivateEgress(policy, androidContainer: false);
+        Assert.False(policy.RequireInternetGroup);
+
+        ContainerRuntimeService.ConfigureAndroidPrivateEgress(policy, androidContainer: true);
+        Assert.True(policy.RequireInternetGroup);
     }
 
     // ── SO_MARK ─────────────────────────────────────────────────────────────
