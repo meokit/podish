@@ -2549,7 +2549,13 @@ dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --filter "$F"   # 11
 | 虚拟守护进程监听器带自身任务凭据 | `Fiberish.Core/Core/VirtualDaemonRuntime.cs` |
 | `SO_PEERCRED` 按 `sizeof(struct ucred)` 截断而不是 `EINVAL`，字段仍是 little-endian int32 | `Fiberish.Core/VFS/UnixSocketInode.cs` |
 
-单测（`Fiberish.Tests/Syscalls/SocketSyscallTests.cs`，4 条，`FullyQualifiedName~SoPeerCred`）：
+这 4 条测试都运行在 Fiberish 唯一隐式的 pid/user namespace 里：没有 pid namespace、
+没有 user namespace，第二个进程只是同一 namespace 下的另一个 `Process`/地址空间。因此
+它们证明的是**同 namespace 的跨进程行为**，**不**证明跨 namespace 的 ABI；`SO_PEERCRED`
+里的 `from_kuid_munged(current_user_ns(), …)` 与 `pid_vnr()` 换算**未实现、未验证**
+（见 `UnixSocketInode.cs` 的同一注释）。加入 namespace 时必须同时补换算和对应测试。
+
+单测（`Fiberish.Tests/Syscalls/SocketSyscallTests.cs`，`FullyQualifiedName~SoPeerCred`）：
 `socketpair` 两端、无对端 socket（0/-1/-1 与 12/8/64 字节长度处理）、connect 前后的双向
 与"connect 后再改身份不回溯"、第二个进程（独立地址空间、uid 10447）连接时 accepted 侧
 报 10447 而客户端报监听方。把 `Fiberish.Core` 的改动 `git stash` 掉后同这 4 条全部失败
@@ -2622,6 +2628,12 @@ Browser 侧的严格档开关此前根本没有通路（`PODISH_ANDROID_STRICT_I
 Native CLI 的宿主环境里读）。本节按既有 `fuseProfile=1` 的同一种模式补上：
 页面参数 `strictIdentityCaps=1` → worker `withEnvironmentVariable('PODISH_ANDROID_STRICT_IDENTITY_CAPS','1')`，
 并在 `ContainerRuntimeService` 记录解析结果。
+
+初始化器这一侧同时要求 `request.EnableAndroidBinder` 与宿主环境变量（两者都在
+`ContainerRuntimeService` 的合取里），`CredentialService` 里那层
+`androidServices && strictIdentityCapabilities` 保持不变；测试
+`AndroidIdentityDelegationTests.DelegationRequiresBothTheBinderAndTheEnvironmentOptIn`
+固定"Binder 关闭 + env=1 → 不开启"。
 
 这是一条 **page-level opt-in（`?strictIdentityCaps=1`）**，不是"只有宿主能打开"的开关：
 参数来自 `globalThis.location.search`（`Podish.Browser/frontend/src/worker-client.js`），
@@ -2803,7 +2815,7 @@ AM3|Status: ok
 | `b-native-0005-no-exit` | peer `:8080` | `site3-50s.png` | 955 | [238,238,239] | **fixture 页正文**（tailnet 内不依赖出口） |
 | `g-native-0005-diag` | example.com（首次） | `site1-75s.png` | 1273 | [239,239,239] | `net::ERR_SSL_PROTOCOL_ERROR` |
 | `g-native-0005-diag` | example.com（同 boot 重试） | `retry-30s.png` | 956 | [238,238,239] | **example.com 正文**（同上三段文字） |
-| `g-native-0005-diag` | `http://172.66.147.243/` | `iphttp-30s.png` | 955 | [238,238,239] | Cloudflare `error code: 1003`（公网 IP 字面量，端口 80 生效） |
+| `g-native-0005-diag` | `http://172.66.147.243/` | `iphttp-30s.png` | 955 | [238,238,239] | Cloudflare `error code: 1003`（第三方 IP 字面量；只说明明文页能渲染，**不用于归因 TLS**，受控对照见 17.13） |
 
 启动图是白底加绿色机器人，`site1-20s.png`（native，unique 2131）仍是它；正文页的
 `uniqueColors` 更低但含成段文字，肉眼可直接区分。裸色/空白的判据是同尺寸纯色块的
@@ -2898,8 +2910,10 @@ IPHTTP|Status: ok  IPHTTP|TotalTime: 2857
   `retry-30s.png` 渲染出 **example.com 正文**；
 - 首次与重试在出口侧解析到**同一个**地址，且都有 `forwarding` 记录：
   `00:27:49 … 104.20.23.154:443`（首次，失败）与 `00:29:03 … 104.20.23.154:443`（重试，成功）；
-- 端口 80 的 IP 字面量 `http://172.66.147.243/` 渲染出 Cloudflare `error code: 1003`，
-  说明应用的 TCP/HTTP 出口通路本身可用。
+- 端口 80 的第三方 IP 字面量 `http://172.66.147.243/` 渲染出 Cloudflare `error code: 1003`。
+  它只证明"应用能发起并渲染一个明文 HTTP 页面"，**不能**据此说"失败是 TLS 问题"：该端点
+  不受我们控制、没有服务端记录，且可能重定向。受控、带唯一标记、有服务端 UA 记录的 :80
+  对照见 17.13。
 
 结论：native 档的公网 HTTPS **不是**"缺 0005""Tunnel 能力位上报错误"或"TLS 配置错误"，
 而是 **WebView 客户端启动后的第一次导航在传输层被瞬时中止**，随后同一进程、同一地址、
@@ -2913,7 +2927,7 @@ SYN-ACK 回程被丢，还是 Chromium 在启动期收到网络变更回调主�
 1. 计时启动前用 `about:blank` 预热一次 WebView，使 `am start -W` 测页面而不是冷启动；
 2. `RESOLVE|` 行记录 guest 实际解析地址；
 3. 预热后的 settle 状态（`PARTIAL_CONNECTIVITY`/`loadavg`）与同 boot 重试；
-4. `--http-ip-url` 的端口 80 IP 字面量对照。
+4. `--http-ip-url` 的受控 :80 对照（参数强制 `http://` + IPv4 字面量 + 端口 80）。
 
 ### 17.8 负对照（同一镜像、同一 URL、只改是否选出口）
 
@@ -2947,7 +2961,7 @@ GODEBUG=x509usefallbackroots=1 TS_NO_LOGS_NO_SUPPORT=true \
   artifacts/tailnet/official-peer/tsnet-peer > /dev/null 2>&1 &
 python3 tests/tailnet/chrome-webview-exit-node.py --mode enabled --with-webview --exit-stable-id 1 \
   --peer-url "http://100.64.0.9:8080/webview?from=webview" \
-  --http-ip-url "http://172.66.147.243/" \
+  --http-ip-url "http://100.64.0.9:80/iphttp-control?from=webview" \
   --wwwroot artifacts/browser-publish-v4t/wwwroot \
   --out artifacts/evidence/webview-tailnet-v5/g-native-0005-diag \
   --android-image artifacts/fixtures/native-image-0005/image.json \
@@ -3044,3 +3058,45 @@ WebView 自身 UA 命中 tsnet `:8080`（同 run）：
 诊断层同时把 `RESOLVE|` 改成解析真实的 `SITE1`/`SITE2` 主机名（而不是写死两个域名），
 并允许 `--site2` 选择第二站点、对第二站点也做同 boot 重试；google 的失败证据
 （§17.6、`d-browser-0005-exit/site2-45s.png`）原样保留，未删除。
+
+### 17.13 受控的 :80 对照（替换不可控的第三方 IP）
+
+§17.7 里用 `http://172.66.147.243/` 产生的 Cloudflare `1003` 页面只能说明"应用能渲染一个
+明文页"：端点不受控、没有服务端记录、还可能重定向，**不能**用它把失败归因到 TLS。
+`i-native-0005-http80` 改成受控端点：
+
+- 参数校验：`--http-ip-url` 必须是 `http://`、IPv4 字面量、端口 80，否则直接报错退出；
+- `tests/tailnet/official-echo` 的同一 tsnet 节点新增 `:80` 监听（与 `:8080` 同一 handler），
+  每个请求都记 `HTTP_RX port=…`（含 UA/path/时间），页面带唯一标记
+  `PODISH_HTTP80_MARKER`，`Cache-Control: no-store`，不做任何重定向；
+- guest 打开 `http://100.64.0.9:80/iphttp-control?from=webview`。
+
+`am start` 与截图（`iphttp-30s.png`，uniqueColors 956、均值 [238,238,238]）：
+
+```text
+IPHTTP|Starting: Intent { … dat=http://100.64.0.9:80/iphttp-control?from=webview }
+IPHTTP|Status: ok   IPHTTP|TotalTime: 3061
+地址栏最终 URL: http://100.64.0.9/iphttp-control?from=webview
+页面正文: podish tailnet fixture / request received / PODISH_HTTP80_MARKER
+```
+
+服务端原文（同一个 WebView UA，不是 shell 探针）：
+
+```text
+2026/12/11 01:35:01 HTTP_RX port=80 method=GET uri="/iphttp-control?from=webview" \
+  host="100.64.0.9" ua="Mozilla/5.0 (Linux; Android 13; redroid13_arm64_only \
+  Build/TQ3A.230805.001.S1; wv) AppleWebKit/537.36 (KHTML, like Gecko) \
+  Version/4.0 Chrome/109.0.5414.123 Safari/537.36" remote=100.64.0.24:49321
+2026/12/11 01:35:07 HTTP_RX port=80 method=GET uri="/favicon.ico" … 同一 UA …
+```
+
+结论只到这里：**WebView 的明文 HTTP（端口 80）路径与页面渲染可用，且服务端能独立记录
+这次请求**。它不是出口路径的证据（该地址在 tailnet 内，不经过 exit），也不能单独证明
+"公网 HTTPS 失败是 TLS 问题"——后者仍然只由 §17.7 的"同一 URL/同一出口/同 boot 重试
+成功"支撑，port-80 对照不参与该归因。
+
+本轮 `result.json` 也首次带上结构化证据：`pageConclusionValid=true`（预热聚焦成功）、
+`attempts[]` 逐次记录 `status/totalTimeMs/focusWebView/errorCodes/shots`、
+`shotDetails[]` 记录每张截图时的 focus 行。该 run 的 example.com 首次与重试都撞上已知的
+瞬时中止（`ERR_SSL_PROTOCOL_ERROR`），apple.com 首次成功，`iphttp` 成功——三种结果在同一
+份 JSON 里可区分，不再靠 png 文件名推断。
