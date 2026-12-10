@@ -788,9 +788,29 @@ public static partial class BrowserExports
             EmitExitPacket(ExitCode ?? -1, storage.Status, storage.Message);
         }
 
+        private const int TerminalDeliveryTimeoutMs = 5000;
+
         private void EmitExitPacket(int exitCode, byte storageStatus, string message)
         {
             var payload = PodishExitNotice.Build(ControlSessionExited, exitCode, storageStatus, message);
+            // The session has ended, so a packet left in the pending queue has no
+            // guaranteed retry. Drain what can be drained and wait for ring space.
+            var delivered = TerminalDelivery.Deliver(
+                () =>
+                {
+                    FlushPendingOutput(64);
+                    return Dispatcher.Emit(BrowserSabQueueKind.Output, BrowserSabInterop.EventControl,
+                        payload) > 0;
+                },
+                () => BrowserSabInterop.WaitForInterrupt(BrowserSabInterop.IrqOutputDrained, 100),
+                () => Environment.TickCount64,
+                TerminalDeliveryTimeoutMs);
+            if (delivered) return;
+
+            // Last resort, and only after the bounded wait: keep the diagnostic and
+            // the old queue path rather than dropping the event silently.
+            EmitDiagnosticLog(LogLevel.Warning,
+                "[exit] terminal packet could not be delivered within the bounded wait");
             EnqueueOutput(payload, BrowserSabInterop.EventControl);
         }
     }
