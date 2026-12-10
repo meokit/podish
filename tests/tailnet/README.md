@@ -149,3 +149,11 @@ echo log, and counted handshake retries/expiry. It also tests rejection of
 an unregistered DERP session before sending any relay data. It appends only
 the diagnostic APEX symlink layer for the actual Android userspace shell;
 the original image is untouched. Exit the peer and run `stop.sh` afterward.
+
+## Official IPv4 exit-node qualification
+
+See the [Browser tailnet runbook](../../docs/browser-tailnet-runbook.md)
+for the official userspace daemon, route approval, shared Browser publish,
+and the real Android shell public HTTP/UDP DNS tests, including the
+unselected and stopped-exit controls. The exit test stops only its own
+isolated daemon. Tailnet DNS configuration is not implemented.

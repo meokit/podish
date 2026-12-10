@@ -2128,3 +2128,128 @@ console error/pageerror=0，原始 guest 输出/截图、公开 map、计数、h
 Exit Node 之前还需：1) 长期 control map/ACL/packet-filter、identity/key rotation 和 multi-region relay 生命周期，不把此首帧 snapshot 当永久授权；2) 明确 exit node 选择/默认 AllowedIPs 和 guest 出口地址/DNS/防泄漏策略，当前 /0 硬拒绝；3) 真实 exit peer 的转发、DNS/IPv6/MTU/断线与失败路径验收。本步仅证明同一 tailnet 官方对端的 TCP 数据链。
 
 Native 实机首轮 18/19（141.15 s）、第二轮 18/19（120.54 s），均只有 `FAIL PROBE_DNS no matching probe`；两轮 VALIDATED、HTTP/HTTPS 204 均在。未修改代码/断言，最终用同一新 CLI 原样第三轮 **19/19 PASS (119.49 s)**，DNS 119/194 ms OK，HTTP 548 ms ret=204，HTTPS 801 ms ret=204；example.com/google.com 两张实际 WebView 截图人工核对正常。保留三个结果，不掩盖偶发缺失 marker，未对其根因下结论。另从 official tsnet 私有 state 识别的三把私有 key 做不输出值的扫描，未出现在选定的 host/guest-final 证据中。fixture 源码 `go build -mod=readonly` 复建通过。
+
+## 14. 显式 IPv4 Exit Node 与公网 DNS UDP 实测（2026-12-10）
+
+本节完成 §13 的出口数据面资格验证。可复现步骤、参数、故障对照与限制见英文 [Browser tailnet runbook](browser-tailnet-runbook.md)。验收使用真实 Chrome/CoreCLR/Rust、实际 Android 13 AArch64 userspace shell（prepared stage2-browser image），不是完整 framework/Launcher 或 WebView 出口验收。原镜像未修改，诊断层仅添加 shell 所需 APEX symlink 与 AArch64 DNS 探针。
+
+### 14.1 官方 exit peer 与路由
+
+先尝试已验证的官方 tsnet v1.92.5：`SetAdvertiseExitNode(true)` / LocalClient.EditPrefs 后 Headscale 可批准双栈 /0，但真实 guest TCP 被拒绝（`nc: connect: Connection refused`），UDP DNS timeout。官方该版本 `tsnet/tsnet.go` 913–934 无匹配 listener 时返回 `(nil,true)`，`wgengine/netstack/netstack.go` 1419–1432 / 1656–1669 的 TCP/UDP handler 分支拒绝该连接。撤销此测试 peer 的 /0 后停止。未将 listener-only tsnet 冒充出口转发。
+
+改用相同官方模块的 tailscaled userspace 模式（Go 1.25.6；`tailscaled --version` 为 `1.92.5-ERR-BuildInfo`，源码构建缺 release metadata）。Darwin 上原官方 daemon 对 Headscale 自签证书返回 `x509: certificate signed by unknown authority`；新增测试 fixture 仅在临时官方模块副本中注入进程级 `x509.SetFallbackRoots` + `GODEBUG=x509usefallbackroots=1`，信任指定 fixture 证书，保留正常 TLS 校验，不修改转发/协议实现，也不修改系统信任库或系统路由。Go cache overlay 曾失败（`Files beneath GOMODCACHE ... must not be replaced`），最终用副本解决。官方 `wgengine/netstack/netstack.go` 1458–1499 TCP、1723–1755 / 1811–1843 UDP forwarding/packet-copy 路径由下述实际 host 日志验证。编排在 `tests/tailnet/official-exit/{build.sh,start.sh,fixture-root.go}`。
+
+实际官方 daemon 和 advertise 命令（状态/密钥均在私有临时目录）：
+
+```sh
+D=/tmp/podish-tailnet/official-peer
+PODISH_FIXTURE_CERT=/tmp/podish-tailnet/cert.pem GODEBUG=x509usefallbackroots=1 \
+TS_NO_LOGS_NO_SUPPORT=true TS_DEBUG_NETSTACK=true \
+"$D/tailscaled-exit" --tun=userspace-networking \
+  --state="$D/exit-daemon-state/tailscaled.state" --socket="$D/exit-daemon.sock" \
+  --no-logs-no-support --port=0 --verbose=2
+"$D/tailscale" --socket="$D/exit-daemon.sock" up \
+  --login-server=https://127.0.0.1:18443 \
+  --auth-key=file:/tmp/podish-tailnet/preauth-key --hostname=podish-official-exit \
+  --accept-dns=false --accept-routes=false --advertise-exit-node --timeout=30s
+HS=/tmp/podish-tailnet/headscale
+CFG=/tmp/podish-tailnet/config.yaml
+"$HS" --config "$CFG" nodes list-routes -i 21
+"$HS" --config "$CFG" nodes approve-routes -i 21 -r '0.0.0.0/0,::/0'
+"$HS" --config "$CFG" nodes list-routes -i 21
+```
+
+Headscale 0.29.8 输出（去行尾空格）：
+
+```text
+ID | Hostname             | Approved | Available | Serving (Primary)
+21 | podish-official-exit |          | 0.0.0.0/0 |
+   |                      |          | ::/0      |
+Node updated
+ID | Hostname             | Approved  | Available | Serving (Primary)
+21 | podish-official-exit | 0.0.0.0/0 | 0.0.0.0/0 | 0.0.0.0/0
+   |                      | ::/0      | ::/0      | ::/0
+```
+
+真实客户端 netmap 候选字段（节选）：
+
+```json
+{"StableID":"21","Key":"nodekey:026891f15d1e94f37483a6b6ab99edfcab4e6e2e30d633fd4b82ee1a97c6ad37","Online":true,"ExitNode":true,"ExitNodeOption":true,"AllowedIPs":["0.0.0.0/0","100.64.0.21/32","::/0","fd7a:115c:a1e0::15/128"]}
+```
+
+DERP region 999。ExitNodeOption 由已批准 IPv4 /0 投影，而非仅凭 advertise 或 CLI 输出；本次 IPv6 /0 虽已批准，客户端仍仅 IPv4。
+
+### 14.2 客户端与失败语义
+
+新增 `fiber_tailnet_create_exit(control_handle, region, exit_public32) -> usize` 与 `PrepareTailnetExitDataPlane`；worker `startTailnetRelay(control, region, exitNodeKey=null)` 原语义保留，不选择时不导入 /0。Rust 校验未 stale 的已授权 map、精确 node key、Online、同 relay region 可达规则与批准的 IPv4 /0；unapproved/unknown/offline exit 拒绝。测试同时验证了未批准 peer 拒绝。既有 Tunnel/DERP/WG/control ABI、owner park/IRQ 与 MTU 1280（WG 最大 1312 B）不变。没有新独占循环。
+
+最长前缀优先，选定 peer 的 /0 仅覆盖公网 IPv4；未知 CGNAT/tailnet、loopback、私有、本地、multicast、文档和 benchmark 等特殊地址不落到默认出口（显式更长的 map 前缀仍优先）。接收端对 /0 额外校验来源是选定 peer 且 TCP/UDP tuple 或 ICMP echo 匹配最近发出的流（256 项、120 s idle），带拒绝计数；不是完整 ACL/packet-filter。guest 既有默认路由由 ContainerRuntimeService owner 写入 GuestNetworkState 并同步 smoltcp，exit 选择不维护第二份 guest 路由。唯一 guest socket 防宿主 NAT 回退约束仍是 `Fiberish.Core/VFS/NetstackSocketInode.cs` 的 host egress 仅对 Nat namespace 开启，Tunnel 不允许宿主 socket；Browser 页面资源/控制 WS 不属于该保证。断线无自动切换，只排队/丢弃/超时。
+
+### 14.3 真实 guest 三组对照
+
+```sh
+python3 tests/tailnet/chrome-exit-node.py \
+  --wwwroot /tmp/podish-exit-node/publish/wwwroot \
+  --android-image /private/tmp/podish-aosp-round2.HZ8ymr/browser-hardware-image/image.json \
+  --exit-stable-id 21 \
+  --host-log /tmp/podish-tailnet/official-peer/exit-daemon.log \
+  --exit-pid-file /tmp/podish-tailnet/official-peer/exit-daemon.pid \
+  --out /tmp/podish-exit-node/guest-final
+```
+
+同一官方已批准 online 候选，不选 exit 的 guest self=100.64.0.24；显式选 exit 的 guest self=100.64.0.25，后一 guest 原地停止已核实 PID 的官方 daemon 后再次访问。两个目的地/三组结果：
+
+| 条件 | TCP `1.1.1.1:80` | UDP `8.8.8.8:53` |
+|---|---|---|
+| 未选 exit | timeout rc=1，8400.949 ms | timeout rc=3，6041.844 ms |
+| 已选 online exit | HTTP 301 rc=0，837.393 ms | DNS response rc=0，107.942 ms |
+| 已选但进程停止 | timeout rc=1，8257.435 ms | timeout rc=3，6090.289 ms |
+
+以上为 guest command→marker 含 100 ms Playwright 采样的耗时；DNS 探针自身测得 3.785 ms。实际 guest 原文：
+
+```text
+HTTP/1.1 301 Moved Permanently
+EXIT_HTTP_RC=0
+DNS_RESPONSE from=8.8.8.8:53 id=0x5044 rcode=0 answers=1 bytes=45 A=198.18.2.175 elapsedMs=3.785
+EXIT_DNS_RC=0
+```
+
+未选择和停止后原文均为：
+
+```text
+nc: Timeout
+EXIT_HTTP_RC=1
+DNS_TIMEOUT from=8.8.8.8:53
+EXIT_DNS_RC=3
+```
+
+官方 exit log 原文：
+
+```text
+2026/12/10 08:09:52 netstack: forwarding incoming connection to 1.1.1.1:80
+2026/12/10 08:09:52 netstack: forwarder connection to 1.1.1.1:80 closed
+2026/12/10 08:09:52 netstack: startPacketCopy to 8.8.8.8:53 (*net.UDPConn) from *gonet.UDPConn
+2026/12/10 08:09:52 wrote UDP packet 100.64.0.25:49153 -> 8.8.8.8:53
+2026/12/10 08:09:52 wrote UDP packet 8.8.8.8:53 -> 100.64.0.25:49153
+```
+
+未选择时匹配 forwarding log=0、noRoute=9、derpSend/Recv=0、exitIpTx/Rx=0。选中后 derpSend=8、derpRecv=6、handshakeTx/Rx=1/1、exitIpTx/Rx=6/5、exitFlows=2、invalid/queueRejected/rxBackpressure/exitFlowRejected=0。停 daemon 后实收 DERP PeerGone=1、lastPeerGoneReason=0（断开）、lastPeerGoneKey 与所选公钥一致，exitIpTx 6→15、exitIpRx 仍=5，relay Ready=true；未收到公网回包。Playwright 三组断言原文：
+
+```text
+PASS real Android public IPv4 HTTP and UDP DNS via selected official exit; unselected and stopped exit fail closed
+```
+
+**未实现 tailnet DNS 配置。** 目前是实际 guest AF_INET UDP socket 直发 8.8.8.8:53 查询 example.com，不是 Android resolver/MagicDNS，不是宿主 DNS proxy。当前环境 host `dig @8.8.8.8 example.com A` 亦为 198.18.2.175；该 synthetic benchmark 地址不在公网默认路由允许范围内，不能据此声称已验证域名网页访问或权威 DNS 正确性。后续需导入 netmap DNS 配置、解析器/Android resolver 集成并做实际域名验证。
+
+### 14.4 回归、体积与证据
+
+同 §13 qualified shared toolchain，stale StaticWebAssets 一次（旧 Vite hash AndroidDevices-Bk2LvJOo.js 不存在），移开 ignored cache 后同参数发布 68 s。共享内存 37/37，raw WASM：
+
+| | §13 | 本次 | 增量 |
+|---|---:|---:|---:|
+| dotnet.native.*.wasm | 5,296,656 | 5,306,279 | +9,623 B |
+| 37 wasm 总和 | 30,222,712 | 30,235,759 | +13,047 B |
+
+Rust 29/29（新增 exit 候选/最长前缀/特殊地址与回包 tuple 测试），真实 Native Headscale ignored integration 单独 1/1，.NET 152/152。Native Android 原样 19/19 PASS（161.34 s，VALIDATED，DNS 218/268 ms OK、HTTP 561ms 204 / HTTPS 831ms 204，WebView 两张截图人工核对正常）。Browser tunnel ICMP/SAB、WG 自检、DERP transport / 真实 session、Chrome control 闭环、§13 官方 tsnet TCP echo 及 offline 对照、本节官方 userspace exit 三组对照均 PASS。
+
+原始证据 `/tmp/podish-exit-node/`：daemon-routes-before/after.log、daemon-approve.log、official-daemon-start.log、exit-daemon-final.log、guest-final/result.json、各模式 guest.txt/console.log/png、guest-final.log、guest-first（tsnet 未转发样本）、host-dns.txt、publish.log、wasm-after.json、各回归 log；Headscale 和官方出口均停止，保留临时私有状态，不提交密钥。无完整 framework 出口 boot、IPv6、跨 relay region、ACL/packet-filter、netmap delta/revoke/自动重连退避、tailnet DNS、浏览器暂停恢复/持续吞吐/PMTU 的验收；runbook 明确当前非产品默认路径。

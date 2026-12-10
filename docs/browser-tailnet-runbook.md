@@ -1,0 +1,294 @@
+# Browser Android 13: tailnet and IPv4 exit-node qualification
+
+This runbook reproduces the **explicit debug path**, not an always-on VPN
+product. It uses a real Android 13 userspace shell in Chrome, a Rust control
+session, WireGuard over DERP, and an official Tailscale userspace exit node.
+The measured result is HTTP over TCP to `1.1.1.1:80` and a direct DNS query
+over UDP to `8.8.8.8:53`. It does not qualify Android WebView, Launcher or
+arbitrary domain browsing through the exit node.
+
+See the [design and measurements](browser-tailscale-derp-design.md) (§12–14)
+for the control, peer data plane, and exit-node results.
+
+## Prerequisites
+
+From the repository root on macOS arm64:
+
+- Python 3 with Playwright, installed Google Chrome, and Zig for the small
+  AArch64 Linux DNS probe. The Browser test serves the page with COOP/COEP
+  for the shared-memory worker.
+- Installed Go 1.25.6 (tested), the pinned official Tailscale v1.92.5 module
+  in `tests/tailnet/official-echo/go.mod`, and access to the Go/module
+  downloads and Headscale release download for the first build.
+- The qualified shared CoreCLR Browser toolchain; Rust stable 1.99.1 with
+  `rust-src` and `wasm32-unknown-emscripten`. The Browser build helper sets
+  the shared-memory atomics, build-std and non-legacy exception handling
+  configuration. Do not substitute a stock non-shared WASM publish.
+- A prepared ARM64 Android 13 Browser image with `image.json`, indexes and
+  blobs. See [Android image build](../android/README.md) and
+  [Android guests](android13-guests.md). The measured image was
+  `localhost/podish-redroid13:stage2-browser`, with a local prepared
+  `image.json` at
+  `/private/tmp/podish-aosp-round2.HZ8ymr/browser-hardware-image/image.json`.
+  Supply your own equivalent path if that temporary image is gone.
+
+```sh
+rustup component add --toolchain stable rust-src
+rustup target add --toolchain stable wasm32-unknown-emscripten
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+IMAGE_JSON=/absolute/path/to/prepared-image/image.json
+OUT=$(mktemp -d /tmp/podish-exit-run.XXXXXX)
+TOOLCHAIN=/absolute/path/to/qualified-shared-toolchain
+```
+
+Use an isolated, authorized test fixture. The credentials and certificate
+private key live under `/tmp/podish-tailnet/` (mode 0700); do not copy that
+directory into a publish or commit. No root, kernel TUN, global DNS, system
+Tailscale daemon, or system trust-store changes are needed.
+
+## 1. Start Headscale and the official exit node
+
+```sh
+tests/tailnet/start-headscale.sh
+tests/tailnet/official-exit/build.sh
+```
+
+Headscale v0.29.8 listens on `https://localhost:18443` and provides embedded
+DERP region 999. The fixture generates a short-lived reusable preauth key
+in a private file. See the [fixture README](../tests/tailnet/README.md) for
+its lifecycle. The official exit build copies the pinned Go module to
+a disposable directory and adds only a fixture-specific TLS trust-anchor
+initializer. This is needed for the local self-signed certificate on
+Darwin: it uses normal X.509 validation and process-local fallback roots,
+not a verification bypass. It does not alter official forwarding code.
+
+In a separate terminal, keep the exit fixture running:
+
+```sh
+tests/tailnet/official-exit/start.sh
+```
+
+This runs official `tailscaled` with `--tun=userspace-networking`,
+an isolated state file and socket, then runs `tailscale up` with
+`--advertise-exit-node --accept-dns=false --accept-routes=false` and
+the private preauth key file. Expect:
+
+```text
+OFFICIAL_EXIT_READY IPs=['100.64.0.21', 'fd7a:115c:a1e0::15'] publicKey=nodekey:...
+```
+
+Addresses and node IDs are allocated by Headscale; do not hard-code the
+measured example. The fixture requires no host routing changes. Use this
+daemon rather than the TCP-only `tsnet` echo fixture in §13: advertising
+an exit route with tsnet alone did not enable generic forwarding in the
+measured version (no matching listeners).
+
+## 2. Approve the advertised default routes
+
+Back in the first terminal, find the node named `podish-official-exit`
+and copy its numeric ID from the isolated Headscale:
+
+```sh
+HS=/tmp/podish-tailnet/headscale
+CFG=/tmp/podish-tailnet/config.yaml
+"$HS" --config "$CFG" nodes list
+EXIT_ID=21 # replace with the actual ID
+"$HS" --config "$CFG" nodes list-routes -i "$EXIT_ID"
+"$HS" --config "$CFG" nodes approve-routes -i "$EXIT_ID" -r '0.0.0.0/0,::/0'
+"$HS" --config "$CFG" nodes list-routes -i "$EXIT_ID"
+```
+
+Both routes should be Available, Approved and Serving (Primary).
+Advertising/approval alone does **not** select an exit on the Browser
+client. The test validates the actual client netmap: the selected public
+node key must be online, have an approved IPv4 default in `AllowedIPs`,
+and be reachable through the chosen relay region. The projected
+`ExitNodeOption` is derived from that approved IPv4 route. IPv6 is
+advertised in the fixture to match the official exit configuration, but
+the Browser client currently forwards IPv4 only.
+
+## 3. Publish the shared-memory Browser build
+
+If the qualified toolchain has not yet been bootstrapped:
+
+```sh
+python3 Podish.Browser/scripts/shared_toolchain.py \
+  --root "$TOOLCHAIN" --jobs 4 bootstrap
+```
+
+Publish to a new directory (the helper will not overwrite an existing
+publish):
+
+```sh
+python3 Podish.Browser/scripts/shared_toolchain.py \
+  --root "$TOOLCHAIN" --jobs 4 publish --out "$OUT/publish"
+```
+
+The helper uses Release, AArch64-only (`FiberGuestI386=false`), baking
+preset `1.5m`, `WasmBlockJit=ON`, the pinned shared runtime and composite
+ReadyToRun. It verifies the toolchain manifest and runs the shared-memory
+audit; expect `PASS: 37/37 shared framework memories`. If reusing an old
+checkout's generated StaticWebAssets cache causes a missing Vite hash,
+move the stale ignored asset-build caches aside and publish with the
+same parameters to a new directory, not a different runtime.
+
+The normal Browser Android device boot defaults to
+`browserHwTimeoutMultiplier=5`; set the device preference to 1 for the
+unscaled comparison. This product configuration is Browser-only.
+The shell qualification below deliberately does not boot the full Android
+framework and does not require waiting for Launcher.
+
+## 4. Register, select the exit node and verify actual Android traffic
+
+Run the following while the official exit daemon and Headscale are online.
+The script **stops the isolated exit daemon at the end** as a negative
+test. It checks the PID's complete command before sending SIGTERM and
+will not stop the system daemon.
+
+```sh
+python3 tests/tailnet/chrome-exit-node.py \
+  --wwwroot "$OUT/publish/wwwroot" \
+  --android-image "$IMAGE_JSON" \
+  --exit-stable-id "$EXIT_ID" \
+  --host-log /tmp/podish-tailnet/official-peer/exit-daemon.log \
+  --exit-pid-file /tmp/podish-tailnet/official-peer/exit-daemon.pid \
+  --out "$OUT/guest"
+```
+
+The script builds a small static AArch64 DNS probe and appends a **separate
+diagnostic layer** containing that binary and the shell's runtime APEX
+symlink. It does not modify the original image. It gets the public
+Noise control key over certificate-verified HTTPS. Chrome's
+`--ignore-certificate-errors` is confined to this throwaway local test
+process, not a deployment setting. The private preauth key is passed
+to the control session without printing it. Rust performs the actual
+Noise, registration, and map exchange over the Browser control WebSocket.
+
+The explicit worker API is `startControlSession`, poll until
+`Registered` / `Netmap`, query `netmap()`, then
+`startTailnetRelay(control, 999, selectedPeer.Key)`. Passing no third
+argument retains tailnet-only routing. Selection is checked in both JS
+and Rust; an unapproved peer is rejected. The test invokes
+`StartStoredImageShell` and starts the existing owner worker run loop
+after the relay is ready. There is no product exit-selection UI or
+automatic exit selection.
+
+The guest runs:
+
+```sh
+printf '%s\r\n' 'GET / HTTP/1.1' 'Host: 1.1.1.1' 'Connection: close' '' | \
+  /system/bin/timeout 12 /system/bin/toybox nc -w 8 1.1.1.1 80
+/system/bin/podish-dns-probe
+```
+
+The DNS binary makes an actual UDP A query for `example.com` to
+`8.8.8.8:53`. It is not using the Android Java resolver or a host DNS
+proxy. The measured successful guest output was:
+
+```text
+HTTP/1.1 301 Moved Permanently
+EXIT_HTTP_RC=0
+DNS_RESPONSE from=8.8.8.8:53 id=0x5044 rcode=0 answers=1 bytes=45 A=198.18.2.175 elapsedMs=3.785
+EXIT_DNS_RC=0
+```
+
+The A record varied with the network environment: in this measurement
+the host's DNS query returned the same synthetic address. The evidence
+establishes that a public-address DNS UDP request gets a reply through
+the exit, not authoritative DNS correctness or domain browsing.
+The benchmark range `198.18.0.0/15` is excluded from default public
+routing.
+
+The official daemon's log must show actual forwarding to both targets:
+
+```text
+netstack: forwarding incoming connection to 1.1.1.1:80
+netstack: startPacketCopy to 8.8.8.8:53 (*net.UDPConn) from *gonet.UDPConn
+```
+
+With the same approved online candidate **not selected**, both operations
+must time out; `noRoute` increases, `exitIpTx` and `exitIpRx` stay zero,
+and the host has no matching forwarding records. After stopping the
+selected exit process, both operations must again fail with bounded guest
+timeouts. In the measured run, the DERP relay delivered PeerGone reason
+0, `exitIpRx` stayed at 5 and the relay itself remained ready. Expect:
+
+```text
+nc: Timeout
+EXIT_HTTP_RC=1
+DNS_TIMEOUT from=8.8.8.8:53
+EXIT_DNS_RC=3
+PASS real Android public IPv4 HTTP and UDP DNS via selected official exit; unselected and stopped exit fail closed
+```
+
+The output directory contains the JSON result with timings, public netmap
+fields, counters and official forwarding lines, guest transcripts,
+screenshots, and console logs. The measured HTTP command took 837 ms,
+DNS command 108 ms (guest UDP exchange 3.785 ms). The controls took about
+8.3–8.4 s for HTTP and 6.0–6.1 s for DNS. Command timings include
+100 ms harness polling granularity; do not treat them as pure network RTT.
+
+To repeat, restart the isolated exit with `start.sh`; approvals persist
+in the fixture database. Use a fresh output directory. When finished,
+stop only the fixture with `tests/tailnet/stop.sh` (and stop the exit
+foreground process if it is still running). The scripts retain private
+state for inspection.
+
+## Routing and failure contract
+
+The guest stays in a Private/Tunnel namespace. Its owner installs the
+guest default route through the existing GuestNetworkState control plane,
+which projects it into smoltcp; the exit selection does not change guest
+route configuration. The Rust relay selects the longest matching
+approved IPv4 prefix. It adds a public-address-only /0 to the explicitly
+selected peer, so specific tailnet or subnet routes take precedence.
+Unknown tailnet addresses and non-public special address ranges are not
+sent through the exit default. IPv4 source/destination translation and
+transport checksum updates are performed across the tunnel boundary.
+MTU stays 1280, with the same maximum 1312-byte WireGuard data message
+before DERP framing.
+
+The guest socket egress guards in
+`Fiberish.Core/VFS/NetstackSocketInode.cs` allow host sockets only for
+Nat namespaces, not Tunnel. This is the actual guest no-host-NAT-fallback
+guarantee; route selection alone is not a kill switch. No matching route,
+a disconnected peer, or relay failure means rejection, bounded queuing,
+packet loss or guest timeout rather than switching to host networking.
+Default-route inbound packets must come from the selected peer and match
+an outbound tracked TCP/UDP tuple or ICMP echo flow; the table is bounded
+to 256 entries with 120 s idle expiry. This is not a complete stateful
+firewall or an implementation of tailnet ACLs.
+
+| Symptom | Check |
+|---|---|
+| Certificate is not trusted | Verify the local fixture certificate and hostname. The caller sees a control disconnection or TLS failure; do not disable TLS verification in a deployment. |
+| Invalid preauth key | Control state is Unauthorized; AuthNeeded instead means interactive login is required. Refresh the private fixture key if expired. |
+| Default route advertised but not approved | Check Headscale's Approved and Serving columns; the candidate/selection check rejects an unapproved route. |
+| No exit selected | Public guest commands time out and `noRoute` increases; this is intentional. |
+| DERP not reachable | Relay setup does not reach Ready; inspect WS connection status, TLS, and DERP logs. |
+| Selected peer offline | A new selection rejects the offline candidate. Loss after selection can give PeerGone or WG retry/expiry and guest timeouts; no automatic failover. |
+| tsnet listener-only peer | A working tailnet echo or approved /0 is insufficient evidence of forwarding; use the official userspace daemon fixture. |
+
+## Known limitations
+
+- IPv4 public-address exit only, with explicit selection and one relay
+  region; no IPv6 data plane, multi-region roaming, direct UDP path or STUN
+  hole punching.
+- No complete tailnet ACL/packet-filter enforcement. Route ownership
+  and bounded exit-reply tracking are limited checks, not a substitute.
+  This is an isolated qualification path, not ready for untrusted peers.
+- Initial authorized netmap snapshot only. Delta application, route
+  revocation propagation, automatic reconnect/backoff, key rotation,
+  and exit failover are not complete. Restart the explicit session with
+  a fresh map to change the selection.
+- **Tailnet DNS configuration is not implemented** (including MagicDNS,
+  split DNS and Android resolver provisioning). Only the direct guest
+  UDP DNS query to 8.8.8.8 was tested; the Android resolver's behavior
+  through an exit node has not been qualified.
+- Guest application HTTPS/WebView, full framework with exit selection,
+  fragmentation/PMTU behavior, sustained throughput, and Browser background
+  suspension/resume have not been qualified here.
+- The guest fail-closed guarantee is scoped to its Private/Tunnel socket
+  path. Browser assets, control WebSockets, and other host-page requests
+  are not a VPN. No always-on product configuration or UI is provided.
