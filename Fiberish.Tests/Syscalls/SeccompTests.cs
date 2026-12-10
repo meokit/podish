@@ -345,6 +345,10 @@ public sealed class SeccompTests
         // isolated ID allocation classes, not just a broad numeric range.
         Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, setgid, 120000, 120000, 120000));
         Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, setuid, 120000, 120000, 120000));
+        // 100011 passes the filter's numeric window but 100011 % 100000 = 11 is
+        // outside the Android isolated-ID class, so the kernel must refuse it.
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, setgid, 100011, 100011, 100011));
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, setuid, 100011, 100011, 100011));
         Assert.Equal(0, Invoke(env.Engine, setgid, 90011, 90011, 90011));
         Assert.Equal(0, Invoke(env.Engine, setuid, 90011, 90011, 90011));
         Assert.Equal(-(int)Errno.EACCES, Invoke(env.Engine, getpid));

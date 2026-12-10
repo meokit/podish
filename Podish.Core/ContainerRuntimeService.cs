@@ -109,6 +109,14 @@ public sealed class ContainerRuntimeService
     internal static bool StrictIdentityCapabilitiesEnabled =>
         Environment.GetEnvironmentVariable("PODISH_ANDROID_STRICT_IDENTITY_CAPS") == "1";
 
+    // The delegation is only meaningful for a guest that also enables the Android
+    // service set: CredentialService.InitializeCredentials ANDs the two again
+    // (`androidServices && strictIdentityCapabilities`). Keep the conjunction here
+    // too so a future caller that reads the resolved property directly cannot
+    // silently drop the binder constraint.
+    internal static bool StrictIdentityCapabilitiesFor(bool androidBinder) =>
+        androidBinder && StrictIdentityCapabilitiesEnabled;
+
     private readonly ILogger _logger;
     private readonly ILoggerFactory _loggerFactory;
     private readonly Func<IPortForwardManager> _portForwardManagerFactory;
@@ -711,9 +719,12 @@ public sealed class ContainerRuntimeService
                         resolvedCredentials.Gid,
                         resolvedCredentials.SupplementaryGroups,
                         androidServices: request.EnableAndroidBinder,
-                        // Trusted host opt-in for the source-built mandatory-filter image.
-                        // Legacy images retain their existing credential behavior.
-                        strictIdentityCapabilities: StrictIdentityCapabilitiesEnabled),
+                        // Opt-in for the source-built mandatory-filter image, still
+                        // gated on the Android service set; legacy images keep their
+                        // existing credential behavior. The invariant that keeps a
+                        // binder-less guest strict-free lives in CredentialService.
+                        strictIdentityCapabilities:
+                            StrictIdentityCapabilitiesFor(request.EnableAndroidBinder)),
                 workingDirectory);
             if (request.EnableAndroidBinder)
                 // The opt-in decides whether a guest can hand an isolated uid/gid to a
@@ -721,7 +732,7 @@ public sealed class ContainerRuntimeService
                 // silent difference between two runs of the same image.
                 _logger.LogInformation(
                     "Android identity delegation: strictIdentityCapabilities={Strict}",
-                    StrictIdentityCapabilitiesEnabled);
+                    StrictIdentityCapabilitiesFor(request.EnableAndroidBinder));
             if (request.EnableGles || (request.EnableKmsDrm && !request.UseGuestKmsLibraries))
             {
                 startupPhase = "mount-guest-graphics-libraries";
