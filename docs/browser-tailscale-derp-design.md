@@ -2300,3 +2300,102 @@ LOG1|ERR1_COUNT=0
 ### 15.5 结论与后续
 
 完整 framework + 选中出口的数据面已在本轮取得证据；WebView 打开真实站点这一项**未通过**，两个阻塞点（缺 `webviewupdate` binder service、无 guest 帧）都在产品/runtime 侧，且都不是 tailnet/DERP/WG/控制面语义问题，本轮没有为此改动任何产品代码。后续若继续，建议顺序：先让 Browser 完整 framework 呈现帧（否则无法验收任何 UI），再定位 `WebViewUpdateService` 在该镜像 boot 中未注册的原因，最后才是 WebView 的 isolated renderer 身份问题。
+
+### 7.13 0 帧与 WebView provider 的根因：lite 镜像缺 Wayland HWC、产品移除了 webview feature（2026-12-10）
+
+**结论：换 `browser-rootfs*.tar` 不能修好 0 帧，也不会有 WebView provider。** 三个可用 rootfs 都是同一个 `browser-lite` 产品的导出，启动都能到 `sys.boot_completed=1`（163.6–183.4 s），但 guest 画面永远不呈现；WebView provider 与该镜像的 `webviewupdate` binder 服务都因产品声明 feature 不可用而根本不会出现。两处都不属于 tailnet/exit 语义。
+
+#### 变量隔离：`imageCache=off` 与 `fuseProfile=1`
+
+`fuseProfile=1` 只把 `PODISH_FUSE_PROFILE=1` 传给 worker（[`worker-client.js`](../Podish.Browser/frontend/src/worker-client.js)），进而让 `BrowserExports.StartStoredImage` 把 `LogLevel` 从 `warn` 提到 `info`，并由 `FuseDevice` 保留 FUSE op 统计；它不改帧路径、不改 netmap/exit。`imageCache=off` 只关闭 worker 侧 OPFS 块缓存（`image-cache.js`）。**但它决定了能否看见 guest**：这些镜像的 `/dev/kmsg` transcript 由 `SyscallManager` 以 INFO 级转发，`warn` 级下整段 probe 输出被过滤，run 看起来"什么都没发生"。因此本节所有 guest 证据都用 `imageCache=off&fuseProfile=1`；`imageCache=off` 单独一次（620 s）只用于对照"看起来静默但同样 0 帧"。
+
+#### 第 1 步：两镜像帧计数对照（同一 harness、同一 publish、串行）
+
+`--display-only` 只做 `StartAndroidDesktop(image,24,80)` + `startRunLoop`：无 control session、无 relay、无出口选择、不装 WebView overlay。截图取自 canvas，`uniqueColors` 由页面在 97 像素步长的稀疏网格上统计。
+
+| run | rootfs | tar 字节 | `boot_completed` | `onFrame` | 首帧 | canvas |
+|---|---|---:|---:|---:|---|---|
+| v3 `imageCache=off` | round2-out-v3 | 1,067,253,760 | 未观测（warn 级过滤） | **0**（620 s） | 无 | 962×542，2 色 = 纯黑 + 1px `#333` 边框 |
+| v3 `+fuseProfile` | round2-out-v3 | 1,067,253,760 | 183.4 s | **0** | 无 | 同上 |
+| v3 diag | round2-out-v3 | 1,067,253,760 | 163.6 s | **0** | 无 | 同上 |
+| stage2 diag | stage2-out | 1,108,398,080 | 164.3 s | **0** | 无 | 同上 |
+| webview diag | artifacts-secure2 | 1,051,453,440 | 174.0 s | **0** | 无 | 同上 |
+| webview feature check | artifacts-secure2 | 1,051,453,440 | 159.4 s | **0** | 无 | 同上 |
+
+三个 tar 的差异只有产品配置，不是"取错镜像"：v3 与 stage2 之间只差 5 个 `/vendor/lib64/hw/vulkan.*.so`（init/surfaceflinger/services.jar 的几 KiB 差异与 build.prop 的日期/host 差异来自同一条 `redroid_arm64_only` userdebug 构建线，间隔 2.5 h）；v3 与 webview 变体之间只差 16 个 NFC 路径和 framework.jar 263 B 等编译抖动，**没有任何 webview 路径新增**。所以 stage2→v3 的替换无法恢复帧；上一轮 §7.11/§7.12 的 `first Wayland shm frame 960x540` 来自**当时 prepared store 里额外注入的一层**，而不是这些 tar 自带的内容。
+
+#### 0 帧的具体不满足条件
+
+`/vendor/bin/gpu_config.sh` 末尾的门控：
+
+```sh
+if [ "$(getprop ro.boot.podish_wayland 0)" = "1" ] &&
+   [ -f /vendor/lib64/hw/hwcomposer.podish.so ] &&
+   [ -S /run/wayland-0 ] && ... then
+    setprop ro.hardware.hwcomposer podish
+fi
+```
+
+guest 实测（webview 变体，`imageCache=off&fuseProfile=1`，T+174 s 完成 boot）：
+
+```text
+WVB|HWC_PROP hwcomposer= gralloc=redroid egl=angle podish_wayland=1 gpu_mode=guest
+WVB|HWC_FILES /vendor/lib64/hw/hwcomposer.redroid.so /vendor/lib64/hw/gralloc.podish.so
+WVB|WAYLAND_SOCKET srwxr-xr-x 1 root root 0 2026-12-10 09:17 /run/wayland-0
+WVB|HWC_TAG_LINES=0
+WVB|SF_CHECK Service SurfaceFlinger: found
+WVB|SF_SVC running bootanim=stopped
+WVB|FOCUS   mCurrentFocus=null   mFocusedApp=ActivityRecord{... com.android.launcher3/.uioverrides.QuickstepLauncher} t4}
+```
+
+即：boot 参数 `androidboot.podish_wayland=1` 已下发、`/run/wayland-0` 已由 Browser 侧 virtual daemon 建好，但 **`/vendor/lib64/hw/hwcomposer.podish.so` 不存在**，于是 `ro.hardware.hwcomposer` 保持空、gralloc 回落到 `redroid`，SurfaceFlinger 绑到 stock `hwcomposer.redroid.so`（guest logcat 里只有 `hwcomposer: VSYNC event status:1/0`），没有任何进程向 `wl_shm` 提交 buffer。`PodishWaylandHwc` tag 的行数为 0（`android/hwc/wayland.c` 的 "Wayland connected"/"Wayland initialization failed" 一条都没出现），worker 的 `drawDesktop` 因此从未被调用，页面 `onFrame` 计数恒为 0。
+
+离线字节扫描（把整个 rootfs blob 流式扫描一遍并映射回 index 条目）：`wayland-0` 只有 4 处命中，全在 `/vendor/bin/gpu_config.sh`；`PodishWaylandHwc` 与 `podish-wayland` 命中数为 0。三个 rootfs 都不含该 HAL；远端构建机的 5 个 `browser-rootfs.tar` 导出（含 `round2-nfc-out`、`stage2-out`、`webview-seccomp` 两版）用 `tar tf | grep hwcomposer` 也只有 `hwcomposer.redroid.so`。`hwcomposer.podish.so` 由 `android/build-wayland-hwc.sh` 用 API 33 NDK + AOSP `hardware/libhardware` 头文件在 out-of-tree 构建后注入（[`Podish.Browser/README.md`](../Podish.Browser/README.md)、[`android/README.md`](../android/README.md)），本机与构建机都没有该 `.so` 也未安装 NDK，本轮无法重建，所以**显示仍是坏的**，只是原因已收窄到一个文件。
+
+#### 第 2 步：WebView provider / `webviewupdate` 为什么在任一镜像上都不存在
+
+guest（webview 变体，同一次 boot）：
+
+```text
+WVB|WVU|Can't find service: webviewupdate
+WVB|WV_TREE app=ls: /system/app/webview: No such file or directory ls: /system/product/app/webview: Invalid argument
+WVB|WV_LIBS /system/lib64/libwebviewchromium_loader.so /system/lib64/libwebviewchromium_plat_support.so
+```
+
+镜像内容（三个 tar 一致）：没有 `webview.apk`（`/system/app/webview`、`/system/product/app/webview` 都不存在），也没有 `libwebviewchromium.so`，只有 loader/plat_support 两个 shim。framework 侧并不缺类：`framework.jar` 含 `android/webkit/WebView`、`WebViewFactory` 描述符（48/16 处），`services.jar` 含 `WebViewUpdateService` 与 `webviewupdate`（20/1 处）。
+
+真正的不满足条件在 feature 解析：`/system/etc/permissions/android.software.webview.xml` 仍声明 `<feature name="android.software.webview"/>`，但产品层 `/vendor/etc/permissions/podish-browser-lite.xml` 声明：
+
+```xml
+<unavailable-feature name="android.software.webview" />
+```
+
+而 AOSP 13 的 SystemServer 只在 feature 可用时启动该服务（构建机源码 `frameworks/base/services/java/com/android/server/SystemServer.java:1354`）：
+
+```java
+// Tracks whether the updatable WebView is in a ready state and watches for update installs.
+if (mPackageManager.hasSystemFeature(PackageManager.FEATURE_WEBVIEW)) {
+    t.traceBegin("StartWebViewUpdateService");
+    mWebViewUpdateService = mSystemServiceManager.startService(WebViewUpdateService.class);
+    t.traceEnd();
+}
+```
+
+guest 侧直接读 PackageManager 已确认这一点（同一次 boot）：`pm list features | grep -c -i webview` 得到 `WVB|FEATURE_COUNT 0`，即该 feature 在运行时完全不存在。因此 `webviewupdate` binder 从未 publish，`dumpsys webviewupdate` 只能是 `Can't find service`，`WebViewFactory.getProvider()` 在选择 provider 之前就抛异常——这与上一轮 §15.3 观察到的 `java.lang.UnsupportedOperationException at WebViewFactory.getProvider` 以及"append APK 也不注册"完全闭合：**问题不是 overlay 没被识别，而是这个产品起点就没有 webview feature**。同源 Native rootfs（`artifacts/fixtures/native-rootfs.tar`）里 `/system/product/app/webview/webview.apk`（含 oat/vdex）与 webview 权限文件都还在，说明正是 Browser profile 的 trim 移除了它们。
+
+#### 第 3 步：为什么没有做 WebView 两站点验收
+
+前置条件两条都不成立（无帧、无 provider），`am start` 只会重复测同一个缺失，因此不产出"网页已打开"的证据，也不做出口正负对照的 WebView 版本；出口数据面本身上一轮已实测（enabled 37 条 host forwarding / `exitFlows=12`，未选出口 `noRoute=145`、0 条转发），见 `artifacts/evidence/webview-tailnet/result.json`。本轮 `artifacts/evidence/webview-tailnet-v2/result.json` 记录 BLOCKED 与上述逐条证据。
+
+#### 复现
+
+```sh
+. scripts/podish-env.sh
+python3 tests/tailnet/chrome-webview-exit-node.py --display-only --display-grace 100 \
+  --wwwroot artifacts/browser-publish/wwwroot --out "$PODISH_ARTIFACTS/evidence/frames-image-v3/d4-webview-image" \
+  --android-image artifacts/fixtures/browser-image-webview/image.json \
+  --query "imageCache=off&fuseProfile=1" --timeout 420
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --filter "$F"   # 8 类定向过滤集，119/119
+```
+
+**后续若要真正通过该项验收**，需要两件事同时到位：(a) 用 `android/build-wayland-hwc.sh` 构建 `hwcomposer.podish.so` 并作为独立层注入 `/vendor/lib64/hw/`（或改用自带该 HAL 的硬件档 rootfs），先证明 `onFrame` 增长且 canvas 非纯色；(b) 换用未 trim 的 rootfs（自带 `webview.apk`/`libwebviewchromium.so`）且不声明 `android.software.webview` 不可用，确认 `dumpsys webviewupdate` 有输出，再谈站点与出口正负对照。
