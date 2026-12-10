@@ -26,6 +26,26 @@ public static partial class BrowserExports
         return _tailnetHandle != 0;
     }
 
+    // An exit node is never selected implicitly. The Rust session independently
+    // checks that this key has an approved IPv4 default in the fresh map.
+    [JSExport]
+    public static unsafe bool PrepareTailnetExitDataPlane(int region, string nodeKey)
+    {
+        if (_tailnetHandle != 0 || _controlHandle == 0 || region <= 0 ||
+            nodeKey.Length != 72 || !nodeKey.StartsWith("nodekey:", StringComparison.Ordinal))
+            return false;
+        try
+        {
+            var key = Convert.FromHexString(nodeKey[8..]);
+            fixed (byte* p = key)
+                _tailnetHandle = NetstackNative.TailnetCreateExit(_controlHandle, (uint)region, p);
+            _tailnetFailed = false;
+            _tailnetNextLog = 0;
+            return _tailnetHandle != 0;
+        }
+        catch { return false; }
+    }
+
     private static unsafe int StepTailnet(ulong netns)
     {
         if (_tailnetHandle == 0 || _tailnetFailed) return -1;

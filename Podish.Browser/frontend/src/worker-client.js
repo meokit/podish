@@ -859,7 +859,7 @@ export function createPodishWorkerClient() {
 
     // Explicit handoff: snapshot/keys remain inside Rust; select the DERP
     // endpoint from the authenticated netmap. No guest route mutation.
-    async function startTailnetRelay(control, region) {
+    async function startTailnetRelay(control, region, exitNodeKey = null) {
         if (terminated || !controlSession || controlSession.api !== control || controlSession.inFlight ||
             tailnetRelay || derpProbe || tunnelPump || guestTunnelActive)
             throw new Error('Tailnet relay requires an idle registered control session.')
@@ -871,7 +871,17 @@ export function createPodishWorkerClient() {
         const url = new URL('wss://' + relayNode.HostName + ':' + relayNode.DERPPort + '/derp')
         if (url.username || url.password || url.hash || url.search || url.pathname !== '/derp')
             throw new Error('Invalid DERP endpoint.')
-        if (!await invoke('PrepareTailnetDataPlane', [region])) throw new Error('Tailnet snapshot rejected.')
+        if (exitNodeKey !== null) {
+            if (typeof exitNodeKey !== 'string' || !/^nodekey:[a-f0-9]{64}$/.test(exitNodeKey))
+                throw new Error('Exit node selection requires a node public key.')
+            const peer = map.Peers?.find(p => p.Key === exitNodeKey)
+            if (!peer?.ExitNodeOption || peer.Online !== true || !peer.AllowedIPs?.includes('0.0.0.0/0'))
+                throw new Error('Selected exit node is not an approved online IPv4 candidate.')
+        }
+        const prepared = exitNodeKey === null
+            ? await invoke('PrepareTailnetDataPlane', [region])
+            : await invoke('PrepareTailnetExitDataPlane', [region, exitNodeKey])
+        if (!prepared) throw new Error('Tailnet snapshot or exit selection rejected.')
         const relay = {transport: null, ready: false, timer: null}
         tailnetRelay = relay
         try {
