@@ -82,8 +82,9 @@ export function createPodishWorkerClient() {
         const rawWasm = search.get('rawwasm')
         if (search.get('fuseProfile') === '1')
             workerUrl.searchParams.set('fuseProfile', '1')
-        // Trusted-host identity-delegation opt-in for the Android guest; the
-        // worker turns it back into PODISH_ANDROID_STRICT_IDENTITY_CAPS.
+        // Page-level identity-delegation opt-in for this visitor's Android guest;
+        // the worker turns it back into PODISH_ANDROID_STRICT_IDENTITY_CAPS. It
+        // grants no host capability, and a query string is all it takes to set it.
         if (search.get('strictIdentityCaps') === '1')
             workerUrl.searchParams.set('strictIdentityCaps', '1')
         if (rawWasm === '1' || rawWasm === 'true')

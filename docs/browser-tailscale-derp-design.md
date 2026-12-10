@@ -2621,7 +2621,13 @@ setresgid(99000) failed`，即 capset 已通过、死在标识切换（对应矩
 Browser 侧的严格档开关此前根本没有通路（`PODISH_ANDROID_STRICT_IDENTITY_CAPS` 只在
 Native CLI 的宿主环境里读）。本节按既有 `fuseProfile=1` 的同一种模式补上：
 页面参数 `strictIdentityCaps=1` → worker `withEnvironmentVariable('PODISH_ANDROID_STRICT_IDENTITY_CAPS','1')`，
-并在 `ContainerRuntimeService` 记录解析结果。实测原文：
+并在 `ContainerRuntimeService` 记录解析结果。
+
+这是一条 **page-level opt-in（`?strictIdentityCaps=1`）**，不是"只有宿主能打开"的开关：
+参数来自 `globalThis.location.search`（`Podish.Browser/frontend/src/worker-client.js`），
+任何能给页面加 query 的一方都能替**该访客自己的 guest** 打开它。它不授予宿主权限、
+不影响其他访客，但当前没有 UI 提示——**一条链接就能静默改变凭据档位**，这是已知的
+残余风险。Native 档仍是宿主环境变量，两者语义不同，不要互相套用。实测原文：
 
 ```text
 Android identity delegation: strictIdentityCapabilities=True

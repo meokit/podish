@@ -102,9 +102,10 @@ public enum ContainerFileSystemBackend
 
 public sealed class ContainerRuntimeService
 {
-    // Trusted host opt-in for the source-built mandatory-filter image: Native takes it
-    // from the host environment, the Browser worker from an explicit page parameter
-    // that sets the same variable. It is not a guest property.
+    // Opt-in for the source-built mandatory-filter image: Native takes it from the
+    // host environment, the Browser worker from a page query (?strictIdentityCaps=1)
+    // that sets the same variable. The page-level form belongs to the visitor's own
+    // guest, grants no host capability, and is not an image or APK property.
     internal static bool StrictIdentityCapabilitiesEnabled =>
         Environment.GetEnvironmentVariable("PODISH_ANDROID_STRICT_IDENTITY_CAPS") == "1";
 
