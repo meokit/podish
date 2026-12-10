@@ -266,7 +266,8 @@ fn summarize_map(map: &Value, node: &[u8; 32], len: usize) -> Result<Vec<u8>> {
                 .any(|ip| ip.as_str().is_some_and(|s| s.ends_with("/0")))
         });
         json!({"Key":p["Key"],"StableID":p["StableID"],"Addresses":p["Addresses"],
-            "AllowedIPs":allowed,"HomeDERP":p["HomeDERP"],"Online":p["Online"],"ExitNode":exit})
+            "AllowedIPs":allowed,"HomeDERP":p["HomeDERP"],"Online":p["Online"],"ExitNode":exit,
+            "ExitNodeOption":allowed.as_array().is_some_and(|ips|ips.iter().any(|ip|ip.as_str()==Some("0.0.0.0/0")))})
     };
     let peers: Vec<_> = map["Peers"]
         .as_array()

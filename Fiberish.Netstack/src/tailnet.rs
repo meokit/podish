@@ -1,5 +1,5 @@
-//! Explicit snapshot-scoped IPv4 guest transport. No exit node, host sockets,
-//! routing-table mutation, or fallback outside the authenticated peer map.
+//! Explicit snapshot-scoped IPv4 guest transport. Optional approved exit node;
+//! no host sockets, routing-table mutation, or fallback outside the peer map.
 use crate::{
     control::relay_snapshot,
     derp::{decode, HEADER_LEN, MAX_PAYLOAD},
@@ -8,7 +8,10 @@ use crate::{
     wg::Peer,
 };
 use serde_json::{json, Value};
-use std::{collections::VecDeque, net::Ipv4Addr};
+use std::{
+    collections::{HashMap, VecDeque},
+    net::Ipv4Addr,
+};
 
 const MTU: usize = 1280;
 const WIRE: usize = 1312;
@@ -16,6 +19,8 @@ const QUEUE: usize = 64;
 const EGRESS_CAP: usize = 1 << 20;
 const TIMEOUT_MS: i64 = 15000;
 const TICK_MS: i64 = 1000;
+const EXIT_FLOW_CAP: usize = 256;
+const EXIT_FLOW_IDLE_MS: i64 = 120000;
 
 #[derive(Clone, Copy, Debug)]
 struct Prefix {
@@ -27,7 +32,7 @@ impl Prefix {
         let (ip, bits) = s.split_once('/')?;
         let ip = u32::from(ip.parse::<Ipv4Addr>().ok()?);
         let bits = bits.parse::<u8>().ok()?;
-        // Never import a default/exit route.
+        // Default is installed only by explicit validated exit selection.
         if !(1..=32).contains(&bits) {
             return None;
         }
@@ -38,7 +43,7 @@ impl Prefix {
         })
     }
     fn contains(self, ip: u32) -> bool {
-        ip & (u32::MAX << (32 - self.bits)) == self.network
+        self.bits == 0 || ip & (u32::MAX << (32 - self.bits)) == self.network
     }
 }
 fn parse_key(s: &str) -> Option<[u8; 32]> {
@@ -56,6 +61,7 @@ fn parse_key(s: &str) -> Option<[u8; 32]> {
 struct Pending {
     packet: Vec<u8>,
     since: i64,
+    exit: bool,
 }
 struct RoutePeer {
     key: [u8; 32],
@@ -83,6 +89,9 @@ struct Counters {
     rx_backpressure: u64,
     engine_errors: u64,
     peak_queue: usize,
+    exit_ip_tx: u64,
+    exit_ip_rx: u64,
+    exit_flow_rejected: u64,
 }
 struct Tailnet {
     relay: Session,
@@ -93,14 +102,24 @@ struct Tailnet {
     self_ip: u32,
     guest: Option<(u64, u32)>,
     peers: Vec<RoutePeer>,
+    exit_peer: Option<usize>,
+    exit_flows: HashMap<ExitFlow, i64>,
     ingress: Vec<u8>,
     egress: Vec<u8>,
-    incoming: VecDeque<Vec<u8>>,
+    incoming: VecDeque<(Vec<u8>, bool)>,
     next_tick: i64,
     counters: Counters,
 }
 impl Tailnet {
     fn create(node: &[u8; 32], map: &Value, region: u64) -> Option<Self> {
+        Self::create_with_exit(node, map, region, None)
+    }
+    fn create_with_exit(
+        node: &[u8; 32],
+        map: &Value,
+        region: u64,
+        selected: Option<[u8; 32]>,
+    ) -> Option<Self> {
         if map["Stale"] != false
             || !map["DERPMap"]
                 .as_array()?
@@ -120,20 +139,36 @@ impl Tailnet {
             return None;
         }
         let mut routes = Vec::new();
+        let mut exit_peer = None;
         for p in peers {
             // This explicit session connects one DERP region. Unknown home
             // region may be reached there; known different regions are not
-            // assumed reachable. No exit-node/default routes.
+            // assumed reachable. Only the exact selected approved node gets /0.
             let home = p["HomeDERP"].as_u64().unwrap_or(0);
             if home != 0 && home != region {
                 continue;
             }
             let key = parse_key(p["Key"].as_str()?)?;
-            let prefixes: Vec<_> = p["AllowedIPs"]
+            let mut prefixes: Vec<_> = p["AllowedIPs"]
                 .as_array()?
                 .iter()
                 .filter_map(|x| Prefix::parse(x.as_str()?))
                 .collect();
+            if selected == Some(key) {
+                if p["Online"] != true
+                    || !p["AllowedIPs"]
+                        .as_array()?
+                        .iter()
+                        .any(|ip| ip.as_str() == Some("0.0.0.0/0"))
+                {
+                    return None;
+                }
+                prefixes.push(Prefix {
+                    network: 0,
+                    bits: 0,
+                });
+                exit_peer = Some(routes.len());
+            }
             if prefixes.is_empty() {
                 continue;
             }
@@ -149,6 +184,9 @@ impl Tailnet {
                 queue: VecDeque::new(),
             });
         }
+        if selected.is_some() && exit_peer.is_none() {
+            return None;
+        }
         Some(Self {
             relay: Session::new_relay(node),
             ready: false,
@@ -158,6 +196,8 @@ impl Tailnet {
             self_ip,
             guest: None,
             peers: routes,
+            exit_peer,
+            exit_flows: HashMap::new(),
             ingress: vec![],
             egress: vec![],
             incoming: VecDeque::new(),
@@ -165,12 +205,12 @@ impl Tailnet {
             counters: Counters::default(),
         })
     }
-    fn route(&self, ip: u32) -> Option<usize> {
+    fn route_match(&self, ip: u32) -> Option<(usize, u8)> {
         let mut best: Option<(usize, u8)> = None;
         let mut ambiguous = false;
         for (i, p) in self.peers.iter().enumerate() {
             for prefix in &p.prefixes {
-                if !prefix.contains(ip) {
+                if !prefix.contains(ip) || (prefix.bits == 0 && !public_exit_ip(ip)) {
                     continue;
                 }
                 match best {
@@ -190,8 +230,12 @@ impl Tailnet {
         if ambiguous {
             None
         } else {
-            best.map(|x| x.0)
+            best
         }
+    }
+    #[cfg(test)]
+    fn route(&self, ip: u32) -> Option<usize> {
+        self.route_match(ip).map(|x| x.0)
     }
     fn queued(&self) -> usize {
         self.peers.iter().map(|p| p.queue.len()).sum()
@@ -216,7 +260,7 @@ impl Tailnet {
         }
         Ok(())
     }
-    fn receive(&mut self, input: &[u8]) -> Result<bool, &'static str> {
+    fn receive(&mut self, input: &[u8], now: i64) -> Result<bool, &'static str> {
         if input.len() > MAX_PAYLOAD + HEADER_LEN - self.ingress.len() {
             return Err("DERP input cap");
         }
@@ -271,21 +315,42 @@ impl Tailnet {
                         1 => self.wire(idx, &ip[..n])?,
                         2 => {
                             if let Some((_, guest)) = self.guest {
-                                if let Some((src, dst)) = addresses(&ip[..n]) {
-                                    if dst == self.self_ip
-                                        && self.route(src) == Some(idx)
-                                        && rewrite(&mut ip[..n], false, self.self_ip, guest)
-                                    {
-                                        if self.incoming.len() < QUEUE {
-                                            self.incoming.push_back(ip[..n].to_vec());
-                                        } else {
-                                            self.counters.queue_rejected += 1;
-                                        }
-                                    } else {
-                                        self.counters.invalid += 1;
-                                    }
-                                } else {
+                                let Some((src, dst)) = addresses(&ip[..n]) else {
                                     self.counters.invalid += 1;
+                                    continue;
+                                };
+                                let Some((owner, bits)) = self.route_match(src) else {
+                                    self.counters.invalid += 1;
+                                    continue;
+                                };
+                                if dst != self.self_ip || owner != idx {
+                                    self.counters.invalid += 1;
+                                    continue;
+                                }
+                                let exit = bits == 0;
+                                if exit {
+                                    let allowed = exit_flow(&ip[..n], false)
+                                        .and_then(|flow| self.exit_flows.get_mut(&flow))
+                                        .is_some_and(|last| {
+                                            if now.saturating_sub(*last) >= EXIT_FLOW_IDLE_MS {
+                                                return false;
+                                            }
+                                            *last = now;
+                                            true
+                                        });
+                                    if !allowed {
+                                        self.counters.exit_flow_rejected += 1;
+                                        continue;
+                                    }
+                                }
+                                if !rewrite(&mut ip[..n], false, self.self_ip, guest) {
+                                    self.counters.invalid += 1;
+                                    continue;
+                                }
+                                if self.incoming.len() < QUEUE {
+                                    self.incoming.push_back((ip[..n].to_vec(), exit));
+                                } else {
+                                    self.counters.queue_rejected += 1;
                                 }
                             }
                         }
@@ -330,16 +395,22 @@ impl Tailnet {
                 self.guest = Some((ns, ip));
             }
         }
-        let mut progress = self.receive(input)?;
+        self.exit_flows
+            .retain(|_, last| now.saturating_sub(*last) < EXIT_FLOW_IDLE_MS);
+        let mut progress = self.receive(input, now)?;
         if !self.ready || ns == 0 {
             return Ok(progress);
         }
-        while let Some(packet) = self.incoming.front() {
+        while let Some((packet, exit)) = self.incoming.front() {
+            let exit = *exit;
             let rc = unsafe { fiber_netns_tunnel_rx(ns, packet.as_ptr(), packet.len()) };
             match rc {
                 0 => {
                     self.incoming.pop_front();
                     self.counters.ip_rx += 1;
+                    if exit {
+                        self.counters.exit_ip_rx += 1;
+                    }
                     progress = true;
                 }
                 -4 => {
@@ -375,10 +446,15 @@ impl Tailnet {
                 self.counters.invalid += 1;
                 continue;
             }
-            let Some(idx) = self.route(dst) else {
+            let Some((idx, bits)) = self.route_match(dst) else {
                 self.counters.no_route += 1;
                 continue;
             };
+            let exit = bits == 0;
+            if exit && exit_flow(&packet[..n], true).is_none() {
+                self.counters.exit_flow_rejected += 1;
+                continue;
+            }
             if !rewrite(&mut packet[..n], true, guest, self.self_ip) {
                 self.counters.invalid += 1;
                 continue;
@@ -387,6 +463,7 @@ impl Tailnet {
             self.peers[idx].queue.push_back(Pending {
                 packet: packet[..n].to_vec(),
                 since: now,
+                exit,
             });
             self.counters.peak_queue = self.counters.peak_queue.max(self.queued());
         }
@@ -415,9 +492,25 @@ impl Tailnet {
                     progress = true;
                     continue;
                 }
-                let p = self.peers[i].queue.front().unwrap().packet.clone();
+                let exit = p.exit;
+                let p = p.packet.clone();
                 let (rc, n) = self.peers[i].engine.encapsulate(&p, &mut out);
                 if rc == 1 || rc == 4 {
+                    if rc == 1 && exit {
+                        let Some(flow) = exit_flow(&p, true) else {
+                            return Err("exit flow packet");
+                        };
+                        if self.exit_flows.len() >= EXIT_FLOW_CAP
+                            && !self.exit_flows.contains_key(&flow)
+                        {
+                            self.peers[i].queue.pop_front();
+                            self.counters.exit_flow_rejected += 1;
+                            progress = true;
+                            continue;
+                        }
+                        self.exit_flows.insert(flow, now);
+                        self.counters.exit_ip_tx += 1;
+                    }
                     self.wire(i, &out[..n])?;
                     progress = true;
                     if rc == 1 {
@@ -447,8 +540,75 @@ impl Tailnet {
             "lastPeerGoneKey":self.peer_gone_key.map(|k|format!("nodekey:{}",k.iter().map(|b|format!("{b:02x}")).collect::<String>())),
             "lastPeerGoneReason":self.peer_gone_reason,"noRoute":c.no_route,"invalid":c.invalid,
             "nonWg":c.non_wg,"expired":c.expired,"queueRejected":c.queue_rejected,
-            "rxBackpressure":c.rx_backpressure,"engineErrors":c.engine_errors}).to_string().into_bytes()
+            "rxBackpressure":c.rx_backpressure,"engineErrors":c.engine_errors,
+            "exitNodeKey":self.exit_peer.map(|i|format!("nodekey:{}",self.peers[i].key.iter().map(|b|format!("{b:02x}")).collect::<String>())),
+            "exitIpTx":c.exit_ip_tx,"exitIpRx":c.exit_ip_rx,"exitFlowRejected":c.exit_flow_rejected,"exitFlows":self.exit_flows.len()}).to_string().into_bytes()
     }
+}
+
+// Default exit scope is public IPv4 only. Explicit authorized non-default
+// prefixes still take precedence; unknown tailnet/local/special IPs do not
+// leak through an exit route.
+fn public_exit_ip(ip: u32) -> bool {
+    let a = Ipv4Addr::from(ip);
+    let o = a.octets();
+    !a.is_private()
+        && !a.is_loopback()
+        && !a.is_link_local()
+        && !a.is_multicast()
+        && !a.is_unspecified()
+        && !a.is_broadcast()
+        && !a.is_documentation()
+        && o[0] != 0
+        && o[0] < 224
+        && !(o[0] == 100 && (64..=127).contains(&o[1]))
+        && !(o[0] == 198 && (18..=19).contains(&o[1]))
+        && !(o[0] == 192 && o[1] == 0 && o[2] == 0)
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+struct ExitFlow {
+    protocol: u8,
+    remote: u32,
+    local_port: u16,
+    remote_port: u16,
+}
+// The new broad /0 is reply-only for this outbound guest qualification.
+// This is not the Tailscale ACL/packet-filter policy implementation.
+fn exit_flow(p: &[u8], outbound: bool) -> Option<ExitFlow> {
+    let (src, dst) = addresses(p)?;
+    let h = (p[0] & 15) as usize * 4;
+    let l4 = &p[h..];
+    let (local_port, remote_port) = match p[9] {
+        6 if l4.len() >= 20 && (l4[12] >> 4) >= 5 && ((l4[12] >> 4) as usize) * 4 <= l4.len() => {
+            let a = u16::from_be_bytes([l4[0], l4[1]]);
+            let b = u16::from_be_bytes([l4[2], l4[3]]);
+            if outbound {
+                (a, b)
+            } else {
+                (b, a)
+            }
+        }
+        17 if l4.len() >= 8 && u16::from_be_bytes([l4[4], l4[5]]) as usize == l4.len() => {
+            let a = u16::from_be_bytes([l4[0], l4[1]]);
+            let b = u16::from_be_bytes([l4[2], l4[3]]);
+            if outbound {
+                (a, b)
+            } else {
+                (b, a)
+            }
+        }
+        1 if l4.len() >= 8 && l4[1] == 0 && l4[0] == if outbound { 8 } else { 0 } => {
+            (u16::from_be_bytes([l4[4], l4[5]]), 0)
+        }
+        _ => return None,
+    };
+    Some(ExitFlow {
+        protocol: p[9],
+        remote: if outbound { dst } else { src },
+        local_port,
+        remote_port,
+    })
 }
 
 // IPv4-only one-to-one boundary address translation. No port rewrite, no
@@ -524,6 +684,24 @@ pub extern "C" fn fiber_tailnet_create(control: usize, region: u32) -> usize {
         return 0;
     };
     Tailnet::create(&*key, &map, region as u64)
+        .map(|p| Box::into_raw(Box::new(p)) as usize)
+        .unwrap_or(0)
+}
+/// Explicit IPv4 exit selection. Existing create() remains tailnet-only.
+#[no_mangle]
+pub unsafe extern "C" fn fiber_tailnet_create_exit(
+    control: usize,
+    region: u32,
+    exit_public: *const u8,
+) -> usize {
+    if exit_public.is_null() {
+        return 0;
+    }
+    let Ok((key, map)) = relay_snapshot(control) else {
+        return 0;
+    };
+    let selected = *(exit_public as *const [u8; 32]);
+    Tailnet::create_with_exit(&*key, &map, region as u64, Some(selected))
         .map(|p| Box::into_raw(Box::new(p)) as usize)
         .unwrap_or(0)
 }
@@ -665,5 +843,68 @@ mod tests {
         assert_eq!(fold(sum(&p[12..20]) + 6 + 21 + sum(&p[20..])), 0);
         p[6] = 0x20;
         assert!(!rewrite(&mut p, false, src, mapped)); // no fragments
+    }
+    #[test]
+    fn only_selected_approved_online_exit_can_supply_public_default() {
+        let mut map = json!({"Stale":false,"Node":{"Addresses":["100.64.0.1/32"]},
+            "DERPMap":[{"RegionID":999}],"Peers":[
+            {"Key":key_text(8),"AllowedIPs":["100.64.0.8/32","0.0.0.0/0"],"HomeDERP":999,"Online":true},
+            {"Key":key_text(9),"AllowedIPs":["100.64.0.9/32","0.0.0.0/0"],"HomeDERP":999,"Online":true},
+            {"Key":key_text(10),"AllowedIPs":["100.64.0.10/32"],"HomeDERP":999,"Online":true}
+        ]});
+        let key = parse_key(&key_text(8)).unwrap();
+        let public = u32::from(Ipv4Addr::new(1, 1, 1, 1));
+        let dns = u32::from(Ipv4Addr::new(8, 8, 8, 8));
+        assert_eq!(
+            Tailnet::create(&[7; 32], &map, 999).unwrap().route(public),
+            None
+        );
+        let relay = Tailnet::create_with_exit(&[7; 32], &map, 999, Some(key)).unwrap();
+        assert_eq!(relay.exit_peer, Some(0));
+        assert_eq!(relay.route_match(public), Some((0, 0)));
+        assert_eq!(relay.route_match(dns), Some((0, 0)));
+        assert_eq!(
+            relay.route_match(u32::from(Ipv4Addr::new(100, 64, 0, 9))),
+            Some((1, 32))
+        );
+        assert_eq!(relay.route(u32::from(Ipv4Addr::new(100, 64, 0, 99))), None);
+        assert_eq!(relay.route(u32::from(Ipv4Addr::new(192, 168, 1, 1))), None);
+        assert_eq!(relay.route(u32::from(Ipv4Addr::new(127, 0, 0, 1))), None);
+        assert!(Tailnet::create_with_exit(
+            &[7; 32],
+            &map,
+            999,
+            Some(parse_key(&key_text(10)).unwrap())
+        )
+        .is_none());
+        map["Peers"][0]["Online"] = json!(false);
+        assert!(Tailnet::create_with_exit(&[7; 32], &map, 999, Some(key)).is_none());
+        map["Peers"][0]["Online"] = json!(true);
+        map["Peers"][0]["HomeDERP"] = json!(998);
+        assert!(Tailnet::create_with_exit(&[7; 32], &map, 999, Some(key)).is_none());
+    }
+
+    #[test]
+    fn exit_udp_reply_tuple_is_directional() {
+        let mut packet = vec![0; 28];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&28u16.to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[100, 64, 0, 8]);
+        packet[16..20].copy_from_slice(&[8, 8, 8, 8]);
+        packet[20..22].copy_from_slice(&49152u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&8u16.to_be_bytes());
+        let flow = exit_flow(&packet, true).unwrap();
+        assert_eq!(flow.remote_port, 53);
+        packet[12..16].copy_from_slice(&[8, 8, 8, 8]);
+        packet[16..20].copy_from_slice(&[100, 64, 0, 8]);
+        packet[20..22].copy_from_slice(&53u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&49152u16.to_be_bytes());
+        assert_eq!(exit_flow(&packet, false), Some(flow));
+        packet[22..24].copy_from_slice(&49153u16.to_be_bytes());
+        assert_ne!(exit_flow(&packet, false), Some(flow));
+        packet[24..26].copy_from_slice(&99u16.to_be_bytes());
+        assert!(exit_flow(&packet, false).is_none());
     }
 }

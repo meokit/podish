@@ -90,6 +90,9 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_create")]
     internal static partial nuint TailnetCreate(nuint controlHandle, uint region);
 
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_create_exit")]
+    internal static unsafe partial nuint TailnetCreateExit(nuint controlHandle, uint region, byte* exitNodePublic);
+
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_destroy")]
     internal static partial void TailnetDestroy(nuint handle);
 
