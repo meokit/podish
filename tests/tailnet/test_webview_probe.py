@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 import unittest.mock
 
@@ -198,6 +199,65 @@ class ProviderLayerTest(unittest.TestCase):
             PROBE.layer_add_provider(tar, contents, self.provider)
         tar.close()
         self.assertEqual({}, contents)
+
+    def test_rejects_a_regular_file_replaced_after_check(self):
+        # A different ordinary file with the same size and one link must still be
+        # rejected: only the lstat/fstat inode identity ties the bytes to the check.
+        name = PROBE.WEBVIEW_PROVIDER_MEMBERS[0]
+        target = self.provider / name
+        original = os.lstat
+        swapped = []
+
+        def racing_lstat(path, *args, **kwargs):
+            status = original(path, *args, **kwargs)
+            if path == Path(name).name and not swapped:
+                swapped.append(True)
+                payload = target.read_bytes()
+                target.unlink()
+                target.write_bytes(payload)
+            return status
+
+        tar, _, contents = self._layer()
+        with unittest.mock.patch.object(os, "lstat", side_effect=racing_lstat):
+            with self.assertRaises(SystemExit) as stopped:
+                PROBE.layer_add_provider(tar, contents, self.provider)
+        tar.close()
+        self.assertIn("replaced after it was checked", str(stopped.exception))
+        self.assertTrue(swapped)
+        self.assertEqual({}, contents)
+
+    def test_rejects_a_fifo_replaced_after_check_without_blocking(self):
+        # Without O_NONBLOCK the open would wait for a writer forever.
+        name = PROBE.WEBVIEW_PROVIDER_MEMBERS[0]
+        target = self.provider / name
+        original = os.lstat
+        swapped = []
+
+        def racing_lstat(path, *args, **kwargs):
+            status = original(path, *args, **kwargs)
+            if path == Path(name).name and not swapped:
+                swapped.append(True)
+                target.unlink()
+                os.mkfifo(target)
+            return status
+
+        outcome = {}
+
+        def run():
+            tar, _, _ = self._layer()
+            try:
+                with unittest.mock.patch.object(os, "lstat", side_effect=racing_lstat):
+                    PROBE.layer_add_provider(tar, {}, self.provider)
+            except SystemExit as stop:
+                outcome["exit"] = stop
+            finally:
+                tar.close()
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "read_regular blocked on a FIFO replacement")
+        self.assertIn("exit", outcome)
 
     def test_layer_add_file_also_rejects_a_leaf_symlink(self):
         # The --hwc-so path goes straight to layer_add_file; it must not lose the

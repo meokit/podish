@@ -682,10 +682,13 @@ def open_directory(path):
 def read_regular(descriptor, name, label):
     """Read one regular, unlinked file relative to an open directory.
 
-    The type is checked with lstat before opening, so a FIFO is rejected instead
-    of blocking the open; the descriptor is then opened with O_NOFOLLOW and
-    fstat'ed again, so a replacement between the two steps fails rather than
-    silently reading a different file.
+    The type is checked with lstat before opening so a special file is rejected
+    without an open(); the descriptor is then opened with O_NOFOLLOW so a link
+    replacement fails, and with O_NONBLOCK so a FIFO replacement cannot block
+    the open. fstat must match the lstat identity (st_dev, st_ino) and size, not
+    merely "a regular file with one link": otherwise another ordinary file
+    swapped into the same name would be accepted. O_NONBLOCK has no effect on
+    reads from regular files, which is what this function accepts.
     """
     try:
         status = os.lstat(name, dir_fd=descriptor)
@@ -698,13 +701,17 @@ def read_regular(descriptor, name, label):
     if status.st_nlink != 1:
         raise SystemExit(f"Refusing a hard-linked provider member: {label}")
     try:
-        stream = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
+        stream = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor)
     except OSError as error:
         raise SystemExit(f"Provider member changed while checking it: {label}: {error}") from error
     try:
         final = os.fstat(stream)
         if not stat.S_ISREG(final.st_mode) or final.st_nlink != 1:
             raise SystemExit(f"Provider member changed while opening it: {label}")
+        if (final.st_dev, final.st_ino) != (status.st_dev, status.st_ino):
+            raise SystemExit(f"Provider member was replaced after it was checked: {label}")
+        if final.st_size != status.st_size:
+            raise SystemExit(f"Provider member changed size after it was checked: {label}")
         chunks = []
         while chunk := os.read(stream, 1 << 22):
             chunks.append(chunk)
