@@ -2518,3 +2518,176 @@ dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --filter "$F"   # 11
 ```
 
 **下一步（未完成项）**：(a) 用带 `0005-install-child-zygote-identity-filter-early` 的源码重新导出 browser 档 rootfs（或在可信宿主对 Browser 显式开 `PODISH_ANDROID_STRICT_IDENTITY_CAPS=1` 并确认该镜像同样带补丁），先让 `webview_zygote` 能 specialization；(b) 修 `SO_PEERCRED` 对端 uid 返回 `-1`（`untrusted uid 4294967295`）与 Native 镜像上 system_server `pool-*` 线程的 SIGABRT，renderer/broker 通道建立后才有页面；(c) 两者就位后再跑 `https://example.com/` + `https://www.google.com/` 的两站点与出口正负对照。
+
+## 16. SO_PEERCRED 对端凭据与 WebView child Zygote 的下一层阻塞（2026-12-10）
+
+本节关闭 §15 的 (b) 中可关闭的一半：`SO_PEERCRED` 现在按内核语义回答对端凭据，
+`untrusted uid 4294967295` 噪声消失；并给出 WebView renderer 真正停住的那一步
+（child Zygote 的 `capset`），以及为什么本地两档镜像都不可能通过它。
+证据目录 `artifacts/evidence/webview-tailnet-v4/`。
+
+### 16.1 内核语义（先核对再改）
+
+`net/unix/af_unix.c`（v5.15 与 v6.6 的 `init_peercred`/`copy_peercred` 调用点一致）只有三处写入对端凭据：
+
+| 位置 | 行为 |
+|---|---|
+| `unix_listen()` | `init_peercred(sk)`，注释原文 "set credentials so connect can copy them" |
+| `unix_stream_connect()` | 对新连接 `init_peercred(newsk)`（= 发起 connect 的任务），并对客户端 `copy_peercred(sk, other)`（= **监听方**在 listen 时锁定的凭据） |
+| `unix_socketpair()` | 两端都 `init_peercred()` |
+
+`SO_PEERCRED` 在 `net/core/sock.c` 读 `sk->sk_peer_cred`，经 `cred_to_ucred()` 输出；
+`sk_peer_cred == NULL` 时是 `pid=0, uid=-1, gid=-1`。**创建 socket 时不写对端凭据**，
+所以"未连接时回退到创建者凭据"不是内核行为；把创建者/调用方身份冒充对端会掩盖真实
+的 sock 关系。修复因此只补三条真实路径：
+
+| 改动 | 文件 |
+|---|---|
+| connect 双向记录：accepted 侧记连接任务，客户端 `copy_peercred` 监听方 | `Fiberish.Core/VFS/UnixSocketInode.cs`（`ConnectAsync`） |
+| `Listen(backlog, listenerCredentials)` 在 listen 时锁定凭据，`ISocketEndpointOps.Listen` 传入任务身份 | `Fiberish.Core/VFS/UnixSocketInode.cs` |
+| `socketpair()` 两端写入当前任务 | `Fiberish.Core/Syscalls/SyscallHandlers.Socket.cs` |
+| 虚拟守护进程监听器带自身任务凭据 | `Fiberish.Core/Core/VirtualDaemonRuntime.cs` |
+| `SO_PEERCRED` 按 `sizeof(struct ucred)` 截断而不是 `EINVAL`，字段仍是 little-endian int32 | `Fiberish.Core/VFS/UnixSocketInode.cs` |
+
+单测（`Fiberish.Tests/Syscalls/SocketSyscallTests.cs`，4 条，`FullyQualifiedName~SoPeerCred`）：
+`socketpair` 两端、无对端 socket（0/-1/-1 与 12/8/64 字节长度处理）、connect 前后的双向
+与"connect 后再改身份不回溯"、第二个进程（独立地址空间、uid 10447）连接时 accepted 侧
+报 10447 而客户端报监听方。把 `Fiberish.Core` 的改动 `git stash` 掉后同这 4 条全部失败
+（`Assert.Equal() Failure: Expected: UnixCredentials { Pid = 100, Uid = 2000, Gid = 2000 } Actual: null` 等），
+说明它们确实固定了本次语义。
+
+### 16.2 `untrusted uid` 到底是谁在报
+
+字符串归属可定位：`artifacts/fixtures/native-rootfs.tar` 内
+`system/apex/com.android.adbd/lib64/libadbconnection_client.so` 同时含
+`untrusted uid `、` on other end of socket`、`adb socket is not trusted, aborting connection`、
+`getpwnam`、`shell`。即 Android 13 的 `packages/modules/adb/libs/adbconnection/adbconnection_client.cpp`：
+应用进程连 adbd 的 jdwp 控制 socket，用 `SO_PEERCRED` 校验对端是否为 shell uid。
+它**不是** Chromium 的 mojo 通道，`-1` 只会中止这次 JDWP 交接。上一轮把它当成
+"renderer/broker 通道身份不可信"是过度解读；本节把它按真实调用点归类。
+
+实测对照（同一镜像、同一 harness，guest logcat 过滤原文计数）：
+
+| run | `untrusted uid` | `adb socket is not trusted` |
+|---|---:|---:|
+| `webview-tailnet-v3/c-native-strict`（修复前） | 19 | 19 |
+| `webview-tailnet-v4/a-native-strict`（修复后） | 0 | 0 |
+
+### 16.3 WebView renderer 的下一层阻塞：child Zygote 的 `capset`
+
+`a-native-strict`（`native-image` + `--with-webview` + 选中出口 + `strictIdentityCaps=1`）
+里两个站点仍然打不开，但失败链现在是完整的、且不再有身份噪声：
+
+```text
+W/cr_ChildProcessConn( 1916): Fallback to ComponentInfo{com.android.webview/org.chromium.content.app.SandboxedProcessService1}
+E/ActivityManager(  245): Failure starting process com.android.webview:sandboxed_process0:...SandboxedProcessService0:0
+F/zygote64( 2183): JNI FatalError called: (webview_zygote) frameworks/base/core/jni/com_android_internal_os_Zygote.cpp:710:
+    capset(perm=1c0, eff=1c0, inh=1c0) failed: Operation not permitted
+I/ActivityManager(  245): Force stopping org.chromium.webview_shell appid=99000 user=0: start failure
+E/ZygoteProcess(  245): Failed to connect to Zygote through socket com.android.internal.os.WebViewZygoteInit/cf450ac3-...
+E/WebViewZygote(  245): Error connecting to webview zygote: android.os.ZygoteStartFailedEx: Error connecting to zygote
+WVB|AM1|Status: timeout          WVB|AM1|WaitTime: 51533
+```
+
+`0x1c0` 正是 AOSP `CalculateCapabilities` 为 child Zygote 申请的 `CAP_SETGID|CAP_SETUID|CAP_SETPCAP`。
+本地用同一套 `CredentialService` 复现了四种组合（临时探针，已删除）：
+
+| 进程身份 | 严格档 | `CapPermitted[0]` | `capset(1c0,1c0,1c0)` |
+|---|---|---:|---:|
+| root（init，`androidServices`） | 关 | `0x00200120` | -1 (EPERM) |
+| root（init，`androidServices`） | 开 | `0x002001E0` | 0 |
+| uid 1053（KEEPCAPS 离根后） | 关 | `0x002001E0` | 0 |
+| uid 1053（KEEPCAPS 离根后） | 开 | `0x00200120` | -1 (EPERM) |
+
+严格档下 root→非 root 的 transition 只有在已安装 identity-range 过滤器链时才把
+SETUID/SETGID 留在 permitted（`CredentialService.Commit` 的第一个分支），否则清掉：
+这正是 docs/android13-webview-sandbox-seccomp.md 记录的设计，而它要求的
+`0005-install-child-zygote-identity-filter-early` **不在这两棵本地镜像里**：
+
+```text
+shasum -a 256 artifacts/fixtures/native-rootfs.tar
+359acc83e6913313e98d332c467f230c59b20a35403ce0d2c74d5cc52797d0fe   # 文档里严格档镜像是 5e58e5a4…
+LC_ALL=C grep -a -c "Podish: child Zygote identity policy installed" native-rootfs.tar   -> 0
+LC_ALL=C grep -a -c "Could not install early child Zygote"            native-rootfs.tar   -> 0
+LC_ALL=C grep -a -c "capset(perm="                                    native-rootfs.tar   -> 1   # 检索本身有效
+```
+
+也就是说：**native 档与 browser 档都缺 0005**。两档的失败点正好互补，与上面的矩阵一致：
+`b-singleproc` 记录到的是 `AndroidRuntime: Abort message ... Zygote.cpp:1828
+setresgid(99000) failed`，即 capset 已通过、死在标识切换（对应矩阵里"未开严格档、identity
+位留在 permitted"那一行）；native 档在严格档下死在更早的 capset。两种表现都只由
+"0005 是否在镜像里"决定。§15 记录的 `5e58e5a4…` 镜像不在 `artifacts/fixtures/`。
+
+Browser 侧的严格档开关此前根本没有通路（`PODISH_ANDROID_STRICT_IDENTITY_CAPS` 只在
+Native CLI 的宿主环境里读）。本节按既有 `fuseProfile=1` 的同一种模式补上：
+页面参数 `strictIdentityCaps=1` → worker `withEnvironmentVariable('PODISH_ANDROID_STRICT_IDENTITY_CAPS','1')`，
+并在 `ContainerRuntimeService` 记录解析结果。实测原文：
+
+```text
+Android identity delegation: strictIdentityCapabilities=True
+```
+
+`d-native-strict-retry` 与本轮所有 native run 都是这条通路下的结果，仍停在 16.3 的 capset，
+即 **缺 0005 是唯一剩余的前置**；开关本身已可验证。
+
+### 16.4 出口数据面正负对照（同一镜像、同一 URL、只改是否选出口）
+
+| run | 出口选择 | 出口日志 forwarding | `exitFlows` | `exitIpTx/Rx` | guest `nc 1.1.1.1 80` | guest `nc 100.64.0.9:8080` |
+|---|---|---:|---:|---|---|---|
+| `a-native-strict` | 选中 `podish-official-exit`（StableID 1） | 49 条 | 1 | 263 / 119 | `HTTP/1.1 301 Moved Permanently`（RC=0） | `HTTP/1.0 200 OK` + fixture 页（RC=0） |
+| `c-native-strict-no-exit` | 未选 | 0 条 | 0 | 0 / 0，`noRoute=192` | `nc: Timeout`（RC=1） | `HTTP/1.0 200 OK`（RC=0） |
+| `d-native-strict-retry` | 选中 | 43 条 | 1 | 229 / 113 | RC=0 | RC=0 |
+
+服务端旁证（`tests/tailnet/official-echo/peer.go` 的 `:8080` handler，请求行原文）：
+
+```text
+2026/12/10 20:25:42 HTTP_RX method=GET uri="/shell?from=guest-shell" host="100.64.0.9" ua="podish-guest-probe" remote=100.64.0.14:49312
+```
+
+这条请求来自 guest 的 `toybox nc`，**不是 WebView**：WebView 自身还没走到发请求那一步，
+所以 §15 要求的"由 WebView 发出、服务端记录 UA"仍不成立，本节不拿它冒充。
+
+### 16.5 截图与日志（不是"am start 成功"当网页打开）
+
+`a-native-strict`：`frames=1`（`onFrame` 只回调一次），`canvasSeries` 的 `uniqueColors`
+在 34–49 之间、`mean≈[254,255,254]`；`site1-45s.png` 的内容是白底加绿色 Android
+机器人图标——WebView 的启动图，不是 example.com 的页面。`ERR1_COUNT=ERR2_COUNT=ERR3_COUNT=0`
+只说明没有 `net::ERR_*`，不说明加载成功（与 §15 同一条告警）。
+
+### 16.6 回归
+
+- `.NET` 原 8 类定向集 **119/119 PASS**；加 `AndroidDeviceConfigTests`、
+  `AndroidBrowserBootPropertiesTests` 后 **152/152 PASS**（均 0 skipped）。
+- 本次改动面（socket/VFS/守护进程）加跑
+  `SocketSyscallTests|VFS.NetworkTests|VirtualDaemonTests|NetControlPlaneTests|CapabilityBoundingSetTests|SeccompTests`
+  **190/190 PASS**。
+- Rust / 前端 / Native 实机 `tests/android/native-private-network.py` 本轮未跑：
+  该脚本要求的 `--compositor`（PodishCompositor framework 可执行文件）、`--angle-dir`、
+  预置 `--fixture`（含 `android-trial/`）在本环境都不存在，且它不是本次改动面
+  （无 socket 身份路径）的必要证据。
+
+### 16.7 复现
+
+```sh
+. scripts/podish-env.sh
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$HOME/.podish/toolchain/browser-shared" \
+  --jobs 4 publish --out "$PODISH_ARTIFACTS/browser-publish-v4t"
+tests/tailnet/start-headscale.sh
+GODEBUG=x509usefallbackroots=1 TS_NO_LOGS_NO_SUPPORT=true \
+  "$PODISH_TAILNET_DIR/official-peer/tsnet-peer" > "$PODISH_TAILNET_DIR/official-peer/tsnet-final-v4.log" 2>&1 &
+tests/tailnet/official-exit/start.sh
+python3 tests/tailnet/chrome-webview-exit-node.py --mode enabled --with-webview --exit-stable-id 1 \
+  --peer-url "http://100.64.0.9:8080/webview?from=webview" \
+  --wwwroot "$PODISH_ARTIFACTS/browser-publish-v4t/wwwroot" \
+  --out "$PODISH_ARTIFACTS/evidence/webview-tailnet-v4/d-native-strict-retry" \
+  --android-image artifacts/fixtures/native-image/image.json \
+  --query "imageCache=off&fuseProfile=1&strictIdentityCaps=1" \
+  --host-log "$PODISH_TAILNET_DIR/official-peer/exit-daemon.log" \
+  --exit-pid-file "$PODISH_TAILNET_DIR/official-peer/exit-daemon.pid" --timeout 1300
+```
+
+**未完成项**：两站点经 WebView 打开（前置是带 `0005` 的镜像：文档里的
+`5e58e5a4…` Native rootfs 或重构建的 browser 档；本节已把开关、provider、HWC、
+出口与负对照都备齐，只差镜像）；由 WebView 自身发起并落到 fixture `:8080` 的请求；
+`am start -W` 的 `Status: ok`；system_server 在本轮仍出现 `Fatal signal 6`（多进程
+renderer 启动失败后的连带 abort），未单独定位。
