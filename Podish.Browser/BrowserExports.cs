@@ -245,19 +245,6 @@ public static partial class BrowserExports
         StartStoredImage(imageJsonUrl, rows, cols, android: true, hardwareDisplay: true);
 
     /// <summary>
-    ///     Runtime display attribution: a connected Wayland client and a presented frame
-    ///     are separate facts, so "the compositor socket was never connected" is reported
-    ///     differently from "the HWC library is missing" (the latter fails before start).
-    /// </summary>
-    [JSExport]
-    public static string GetDisplayDiagnostics() => JsonSerializer.Serialize(new
-    {
-        waylandClients = BrowserAndroidDesktop.AcceptedClients,
-        frames = BrowserAndroidDesktop.PresentedFrames,
-        waylandSocket = ContainerRunRequest.WaylandDisplaySocketPath
-    });
-
-    /// <summary>
     ///     Whether this build exports the qualification probes and the tailnet data plane.
     /// </summary>
     [JSExport]
@@ -269,6 +256,19 @@ public static partial class BrowserExports
         return false;
 #endif
     }
+
+    /// <summary>
+    ///     Runtime display attribution: a connected Wayland client and a presented frame
+    ///     are separate facts, so "the compositor socket was never connected" is reported
+    ///     differently from "the HWC library is missing" (the latter fails before start).
+    /// </summary>
+    [JSExport]
+    public static string GetDisplayDiagnostics() => JsonSerializer.Serialize(new
+    {
+        waylandClients = BrowserAndroidDesktop.AcceptedClients,
+        frames = BrowserAndroidDesktop.PresentedFrames,
+        waylandSocket = ContainerRunRequest.WaylandDisplaySocketPath
+    });
 
     [JSExport]
     public static Task<string> StartAndroidDevice(string imageJsonUrl, string configJson, int rows, int cols) =>
@@ -353,7 +353,13 @@ public static partial class BrowserExports
                         BrowserAngleWebGpuProbe.Register(runtime, hardwareDisplay, transport);
                     if (transport != null)
                         BrowserAngleGles.Register(runtime, transport);
+#if PODISH_QUALIFICATION
+                }, hardwareDisplay, dataMount, TailnetDnsServers())
+#else
+                // Tailnet DNS belongs to the qualification-only data plane; a Release
+                // Android device starts with the profile's own resolver settings.
                 }, hardwareDisplay, dataMount)
+#endif
                 : new PodishRunSpec
                 {
                     Name = "browser-layer-shell",

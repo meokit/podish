@@ -34,6 +34,29 @@ public sealed class AndroidDeviceConfigTests
     }
 
     [Fact]
+    public void TailnetDnsIsProjectedToAndroidStaticLinkProperties()
+    {
+        var device = AndroidDeviceConfig.Default;
+        string[] dns = ["100.100.100.100"];
+        var spec = device.CreateBrowserSpec("http://localhost/android/image.json", 24, 80,
+            (_, _, _, _) => {}, dnsServers: dns);
+        Assert.Contains("androidboot.redroid_net_ndns=1", spec.ExeArgs);
+        Assert.Contains("androidboot.redroid_net_dns1=100.100.100.100", spec.ExeArgs);
+        Assert.Contains("androidboot.redroid_net_ndns=1", spec.ExeArgs);
+        Assert.Equal(dns, spec.Dns);
+        var native = device.NativeSoftwareRunArguments("localhost/podish-android:test", dnsServers: dns);
+        Assert.Contains("androidboot.redroid_net_dns1=100.100.100.100", native);
+        Assert.Equal("100.100.100.100", native[native.ToList().IndexOf("--dns") + 1]);
+
+        Assert.Throws<ArgumentException>(() => device.CreateBrowserSpec(
+            "http://localhost/android/image.json", 24, 80, (_, _, _, _) => {},
+            dnsServers: ["not-an-address"]));
+        Assert.Throws<ArgumentException>(() => device.CreateBrowserSpec(
+            "http://localhost/android/image.json", 24, 80, (_, _, _, _) => {},
+            dnsServers: ["1.1.1.1", "8.8.8.8", "9.9.9.9"]));
+    }
+
+    [Fact]
     public void BrowserAndNativeReceiveIdenticalPortableSettings()
     {
         var device = AndroidDeviceConfig.Parse(DefaultJson.Replace("1536", "2048")

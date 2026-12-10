@@ -231,6 +231,7 @@ public sealed class GuestNetworkState
     private readonly List<WeakReference<IGuestNetworkListener>> _listeners = [];
     private readonly List<NetworkRouteEntry> _routes = [];
     private readonly List<NetworkRuleEntry> _rules = [];
+    private readonly List<string> _dnsServers = [];
     private uint _generation;
 
     public GuestNetworkState(NetworkMode mode, LoopbackNetNamespace? privateNamespace)
@@ -333,6 +334,38 @@ public sealed class GuestNetworkState
 
     public NetworkMode SourceMode { get; }
     public LoopbackNetNamespace? SourceNamespace { get; }
+
+    /// <summary>
+    ///     Resolver addresses as the runtime would advertise them to the guest.
+    ///     Android consumes them through <c>ipconfigstore</c>'s static
+    ///     <c>ipconfig.txt</c> (link properties); this is the managed-side view shared
+    ///     with the netlink/ioctl control plane and tests.
+    /// </summary>
+    public IReadOnlyList<string> DnsServers
+    {
+        get
+        {
+            lock (_gate) return [.. _dnsServers];
+        }
+    }
+
+    public void SetDnsServers(IEnumerable<string> servers)
+    {
+        ArgumentNullException.ThrowIfNull(servers);
+        var normalized = servers.Select(static server =>
+        {
+            if (!IPAddress.TryParse(server, out var address))
+                throw new ArgumentException("Guest DNS servers must be numeric addresses.", nameof(servers));
+            return address.ToString();
+        }).Distinct(StringComparer.Ordinal).ToArray();
+        if (normalized.Length > 3)
+            throw new ArgumentException("At most three guest DNS servers are supported.", nameof(servers));
+        lock (_gate)
+        {
+            _dnsServers.Clear();
+            _dnsServers.AddRange(normalized);
+        }
+    }
 
     public uint Generation
     {

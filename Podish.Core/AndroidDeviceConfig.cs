@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Text.Json;
 using Fiberish.Core;
 using Fiberish.Core.Net;
@@ -126,7 +127,27 @@ public sealed class AndroidDeviceConfig
         return document.RootElement.Clone();
     }
 
-    private string[] BootArguments(bool browser, bool hardwareDisplay)
+    /// <summary>
+    ///     Android has no DHCP server in this runtime. <c>/vendor/bin/ipconfigstore</c>
+    ///     turns these boot properties into a static <c>ipconfig.txt</c> entry, which
+    ///     becomes <c>LinkProperties.DnsAddresses</c>. Only plain IPv4 resolvers are
+    ///     accepted here because the tunnel data plane is IPv4-only.
+    /// </summary>
+    private static void AddDnsArguments(List<string> args, IReadOnlyList<string>? dnsServers)
+    {
+        if (dnsServers is not { Count: > 0 }) return;
+        if (dnsServers.Count > 2) throw new ArgumentException("At most two guest DNS servers are supported.");
+        foreach (var server in dnsServers)
+            if (!IPAddress.TryParse(server, out var address) || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                throw new ArgumentException("Guest DNS servers must be numeric IPv4 addresses.");
+        // ipconfigstore reads ro.boot.redroid_net_dns<N> for N=1..ndns, not a
+        // comma-separated list under ro.boot.redroid_net_dns.
+        args.Add($"androidboot.redroid_net_ndns={dnsServers.Count}");
+        for (var i = 0; i < dnsServers.Count; i++)
+            args.Add($"androidboot.redroid_net_dns{i + 1}={dnsServers[i]}");
+    }
+
+    private string[] BootArguments(bool browser, bool hardwareDisplay, IReadOnlyList<string>? dnsServers = null)
     {
         List<string> args = ["androidboot.hardware=redroid", "androidboot.podish=1"];
         if (browser) args.Add("androidboot.podish_wasm=1");
@@ -137,12 +158,13 @@ public sealed class AndroidDeviceConfig
             $"androidboot.redroid_width={Width}", $"androidboot.redroid_height={Height}",
             $"androidboot.redroid_dpi={Dpi}", $"androidboot.redroid_fps={Fps}"
         ]);
+        AddDnsArguments(args, dnsServers);
         return args.ToArray();
     }
 
     internal PodishRunSpec CreateBrowserSpec(string imageUrl, ushort rows, ushort cols,
         Action<KernelRuntime, KernelScheduler, UTSNamespace?, int> configureDaemons, bool hardwareDisplay = false,
-        ContainerFileSystemMount? dataMount = null)
+        ContainerFileSystemMount? dataMount = null, IReadOnlyList<string>? dnsServers = null)
     {
         return new PodishRunSpec
         {
@@ -150,7 +172,8 @@ public sealed class AndroidDeviceConfig
             Hostname = "browser-android",
             Rootfs = imageUrl,
             Exe = "/init",
-            ExeArgs = BootArguments(browser: true, hardwareDisplay),
+            ExeArgs = BootArguments(browser: true, hardwareDisplay, dnsServers),
+            Dns = dnsServers is { Count: > 0 } ? [.. dnsServers] : [],
             AndroidBinder = true,
             FileSystemMounts = dataMount == null ? [] : [dataMount],
             MemoryQuotaBytes = MemoryMiB * 1024L * 1024L,
@@ -169,7 +192,8 @@ public sealed class AndroidDeviceConfig
     }
 
     /// <summary>Structured arguments to the existing native CLI run handler. Never a host shell string.</summary>
-    public string[] NativeSoftwareRunArguments(string image, string? dataVolume = null, long? quotaBytes = null)
+    public string[] NativeSoftwareRunArguments(string image, string? dataVolume = null, long? quotaBytes = null,
+        IReadOnlyList<string>? dnsServers = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(image);
         if (image.StartsWith('-') || image.Any(char.IsControl))
@@ -196,7 +220,10 @@ public sealed class AndroidDeviceConfig
         }
         foreach (var option in Policy.GetProperty("cpuOptions").EnumerateArray())
             args.AddRange(["--cpu-opt", option.GetString()!]);
-        args.AddRange([image, "/init", .. BootArguments(browser: false, hardwareDisplay: false)]);
+        args.AddRange([image, "/init", .. BootArguments(browser: false, hardwareDisplay: false, dnsServers)]);
+        if (dnsServers is { Count: > 0 })
+            foreach (var server in dnsServers)
+                args.AddRange(["--dns", server]);
         return args.ToArray();
     }
 }

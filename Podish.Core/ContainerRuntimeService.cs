@@ -340,6 +340,8 @@ public sealed class ContainerRuntimeService
             }
 
             runtime.Syscalls.NetworkMode = effectiveNetworkMode;
+            if (request.DnsServers.Length > 0)
+                runtime.Syscalls.GuestNetworkState.SetDnsServers(request.DnsServers);
             if (networkContext?.Namespace.Transport == NetworkNamespaceTransport.Tunnel)
             {
                 // The container owner installs the default in GuestNetworkState;
