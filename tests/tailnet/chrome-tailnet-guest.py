@@ -23,7 +23,8 @@ from serve_browserwasm import CoopCoepHandler
 spec = importlib.util.spec_from_file_location("guest_fixture", ROOT / "tests/browser/netstack-guest-tunnel.py")
 fixture_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture_module)
-STATE = Path("/tmp/podish-tailnet")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_state import STATE  # noqa: E402
 PAGE = r"""<!doctype html><meta charset=utf-8><link rel=icon href=data:,><pre></pre>
 <script type=module>
 import {createPodishWorkerClient} from '/src/worker-client.js';

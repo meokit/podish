@@ -2,7 +2,7 @@
 set -eu
 umask 077
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
-D=/tmp/podish-tailnet/control-probe
+D="${PODISH_TAILNET_DIR:-${PODISH_ARTIFACTS:-$ROOT/artifacts}/tailnet}/control-probe"
 mkdir -p "$D"
 # Respect the already-installed host Go toolchain; never auto-download an SDK.
 export GOTOOLCHAIN=local GOOS=js GOARCH=wasm

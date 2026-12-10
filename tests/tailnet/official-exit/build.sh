@@ -3,7 +3,8 @@
 set -eu
 umask 077
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
-D=/tmp/podish-tailnet/official-peer
+TAILNET="${PODISH_TAILNET_DIR:-${PODISH_ARTIFACTS:-$ROOT/artifacts}/tailnet}"
+D="$TAILNET/official-peer"
 mkdir -p "$D"
 cd "$ROOT/tests/tailnet/official-echo"
 export GOTOOLCHAIN=local
@@ -19,4 +20,4 @@ cd "$SRC"
 go build -mod=readonly -o "$D/tailscaled-exit" ./cmd/tailscaled
 go build -mod=readonly -o "$D/tailscale" ./cmd/tailscale
 printf 'Official source copy: %s\n' "$SRC"
-PODISH_FIXTURE_CERT=/tmp/podish-tailnet/cert.pem GODEBUG=x509usefallbackroots=1 "$D/tailscaled-exit" --version
+PODISH_FIXTURE_CERT="$TAILNET/cert.pem" GODEBUG=x509usefallbackroots=1 "$D/tailscaled-exit" --version

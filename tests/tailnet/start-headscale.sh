@@ -2,7 +2,9 @@
 # Disposable, local-only fixture. Never touches the system Tailscale daemon.
 set -eu
 umask 077
-D=/tmp/podish-tailnet
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# Never /tmp: a reboot or macOS pruning wipes the pinned database and keys.
+D="${PODISH_TAILNET_DIR:-${PODISH_ARTIFACTS:-$ROOT/artifacts}/tailnet}"
 VERSION=0.29.8
 SHA=7348ad39eabc943dad14b78d268bd43c2189aae34756ee60e5f09ce36b54c4d3
 mkdir -p "$D"

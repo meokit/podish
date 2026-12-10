@@ -27,51 +27,71 @@ From the repository root on macOS arm64:
 - A prepared ARM64 Android 13 Browser image with `image.json`, indexes and
   blobs. See [Android image build](../android/README.md) and
   [Android guests](android13-guests.md). The measured image was
-  `localhost/podish-redroid13:stage2-browser`, with a local prepared
-  `image.json` at
-  `/private/tmp/podish-aosp-round2.HZ8ymr/browser-hardware-image/image.json`.
-  Supply your own equivalent path if that temporary image is gone.
+  `localhost/podish-redroid13:stage2-browser`, prepared at
+  `artifacts/fixtures/browser-image/image.json`. Supply your own path in
+  `IMAGE_JSON` if you prepare a different one.
 
 ```sh
+. scripts/podish-env.sh
 rustup component add --toolchain stable rust-src
 rustup target add --toolchain stable wasm32-unknown-emscripten
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-IMAGE_JSON=/absolute/path/to/prepared-image/image.json
-OUT=$(mktemp -d /tmp/podish-exit-run.XXXXXX)
-TOOLCHAIN=/absolute/path/to/qualified-shared-toolchain
+IMAGE_JSON=$PODISH_ARTIFACTS/fixtures/browser-image/image.json
+OUT=$PODISH_ARTIFACTS/browser-publish
+TAILNET=$PODISH_ARTIFACTS/tailnet
+TOOLCHAIN=$HOME/.podish/toolchain/browser-shared
 ```
 
+`scripts/podish-env.sh` is the single source of truth for these locations;
+source it before every build or test command in this runbook. It sets
+`DOTNET_ROOT` to the pinned SDK under `$HOME/.podish/toolchain`, and points
+`PODISH_ARTIFACTS`, `DOTNET_CLI_HOME` and `TMPDIR` at the gitignored
+`artifacts/` tree inside the repository.
+
 Use an isolated, authorized test fixture. The credentials and certificate
-private key live under `/tmp/podish-tailnet/` (mode 0700); do not copy that
+private key live under `artifacts/tailnet/` (mode 0700); do not copy that
 directory into a publish or commit. No root, kernel TUN, global DNS, system
-Tailscale daemon, or system trust-store changes are needed.
+Tailscale daemon, or system trust-store changes are needed. Every script
+takes `PODISH_TAILNET_DIR` as an override when two fixtures must coexist.
 
-### Ephemeral state
+### Durable state
 
-Everything this runbook creates is disposable and lives outside the
-repository: the qualified toolchain (`$TOOLCHAIN`), the Headscale fixture
-(`/tmp/podish-tailnet/`), the exit-node build, publishes and captured
-evidence. macOS periodically removes unused entries below `/tmp`, and a
-reboot clears all of them, so a later run normally starts with none of it.
-Rebuild in this order, because each step needs the previous one:
+Nothing this runbook creates belongs in `/tmp`: macOS prunes unused entries
+there and a reboot clears all of them, which previously destroyed the pinned
+SDK, the Android fixtures and every captured evidence directory at once.
+State is split by lifetime:
 
-1. Shared toolchain: `python3 Podish.Browser/scripts/shared_toolchain.py
+| Path | Lifetime | Contents |
+|---|---|---|
+| `$HOME/.podish/toolchain/dotnet-<version>/` | Until the pin changes | Pinned host SDK from `global.json` |
+| `$HOME/.podish/toolchain/browser-shared/` | Until the pin changes | Qualified shared CoreCLR Browser toolchain |
+| `artifacts/tailnet/` | Disposable, mode 0700 | Headscale binary, SQLite, Noise/DERP keys, TLS key, preauth key |
+| `artifacts/tailnet/official-peer/` | Rebuildable | Official `tailscaled` build, isolated state and daemon socket |
+| `artifacts/browser-publish/` | Rebuildable | Browser publish and audit |
+| `artifacts/fixtures/` | Rebuildable/receivable | Prepared Android images and rootfs tarballs |
+| `artifacts/evidence/` | Kept for the record | Screenshots, logs, `result.json` per qualification |
+
+`artifacts/` is gitignored. Rebuild in this order, because each step needs
+the previous one:
+
+1. `. scripts/podish-env.sh`.
+2. Shared toolchain: `python3 Podish.Browser/scripts/shared_toolchain.py
    --root "$TOOLCHAIN" --jobs 4 bootstrap`, then `verify`. The host SDK is
    pinned by `global.json` with `rollForward: disable`, so a stock SDK
-   cannot build this tree at all.
-2. Headscale and DERP: `tests/tailnet/start-headscale.sh`. It downloads and
+   cannot build this tree at all. See
+   [shared toolchain](browser-shared-toolchain.md).
+3. Headscale and DERP: `tests/tailnet/start-headscale.sh`. It downloads and
    SHA-256 verifies its own v0.29.8 release, so no cached binary is needed.
-3. Official exit node: `tests/tailnet/official-exit/build.sh`.
-4. Browser publish, section 3 below.
-5. The prepared Android image is the one input this runbook does not
-   rebuild. Re-prepare it per [Android image build](../android/README.md);
-   the measured path above was a temporary directory that no longer exists
-   on a fresh machine.
+4. Official exit node: `tests/tailnet/official-exit/build.sh`.
+5. Browser publish, section 3 below.
+6. The prepared Android image at `artifacts/fixtures/browser-image/image.json`
+   is the one input this runbook does not rebuild; re-prepare it per
+   [Android image build](../android/README.md).
 
-Evidence directories named in the design document are likewise temporary.
-The measurements stay valid as records of what was observed, but they are
-not re-readable artefacts.
+Evidence directories named in the design document are historical records of
+what was measured on a machine using temporary directories; those specific
+paths are not re-readable. New evidence goes under `artifacts/evidence/`.
 
 ## 1. Start Headscale and the official exit node
 
@@ -116,8 +136,8 @@ Back in the first terminal, find the node named `podish-official-exit`
 and copy its numeric ID from the isolated Headscale:
 
 ```sh
-HS=/tmp/podish-tailnet/headscale
-CFG=/tmp/podish-tailnet/config.yaml
+HS=$TAILNET/headscale
+CFG=$TAILNET/config.yaml
 "$HS" --config "$CFG" nodes list
 EXIT_ID=21 # replace with the actual ID
 "$HS" --config "$CFG" nodes list-routes -i "$EXIT_ID"
@@ -177,8 +197,8 @@ python3 tests/tailnet/chrome-exit-node.py \
   --wwwroot "$OUT/publish/wwwroot" \
   --android-image "$IMAGE_JSON" \
   --exit-stable-id "$EXIT_ID" \
-  --host-log /tmp/podish-tailnet/official-peer/exit-daemon.log \
-  --exit-pid-file /tmp/podish-tailnet/official-peer/exit-daemon.pid \
+  --host-log "$TAILNET/official-peer/exit-daemon.log" \
+  --exit-pid-file "$TAILNET/official-peer/exit-daemon.pid" \
   --out "$OUT/guest"
 ```
 

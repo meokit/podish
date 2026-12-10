@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from serve_browserwasm import CoopCoepHandler
 
-STATE = Path("/tmp/podish-tailnet")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_state import STATE  # noqa: E402
 URL = "wss://localhost:18443/ts2021"
 PAGE = """<!doctype html><meta charset=utf-8><link rel=icon href=data:,>
 <pre>Starting Rust control qualification...</pre>

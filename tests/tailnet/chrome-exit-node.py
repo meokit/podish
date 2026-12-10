@@ -24,7 +24,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from serve_browserwasm import CoopCoepHandler
 
-STATE = Path("/tmp/podish-tailnet")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_state import STATE  # noqa: E402
 PAGE = r"""<!doctype html><meta charset=utf-8><link rel=icon href=data:,><pre></pre>
 <script type=module>
 import {createPodishWorkerClient} from '/src/worker-client.js';

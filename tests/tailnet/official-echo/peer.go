@@ -8,15 +8,46 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"tailscale.com/tsnet"
 )
 
+// fixtureState locates the disposable Headscale fixture directory. It mirrors
+// tests/tailnet/fixture_state.py: an explicit override, then PODISH_ARTIFACTS,
+// then the repository's gitignored artifacts/ directory found by walking up
+// from the working directory. Nothing is stored under /tmp, which a reboot and
+// macOS pruning both clear.
+func fixtureState() string {
+	if dir := os.Getenv("PODISH_TAILNET_DIR"); dir != "" {
+		return dir
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		log.Fatal("working directory: ", err)
+	}
+	for dir := cwd; ; {
+		if _, err := os.Stat(filepath.Join(dir, "tests", "tailnet", "fixture_state.py")); err == nil {
+			artifacts := os.Getenv("PODISH_ARTIFACTS")
+			if artifacts == "" {
+				artifacts = filepath.Join(dir, "artifacts")
+			}
+			return filepath.Join(artifacts, "tailnet")
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			log.Fatal("cannot locate the fixture state; set PODISH_TAILNET_DIR")
+		}
+		dir = parent
+	}
+}
+
 func main() {
+	dir := fixtureState()
 	// Trust only the local fixture cert in this process, no system trust changes.
-	pem, err := os.ReadFile("/tmp/podish-tailnet/cert.pem")
+	pem, err := os.ReadFile(filepath.Join(dir, "cert.pem"))
 	if err != nil {
 		log.Fatal("read fixture certificate")
 	}
@@ -25,7 +56,7 @@ func main() {
 		log.Fatal("fixture certificate")
 	}
 	x509.SetFallbackRoots(roots)
-	auth, err := os.ReadFile("/tmp/podish-tailnet/preauth-key")
+	auth, err := os.ReadFile(filepath.Join(dir, "preauth-key"))
 	if err != nil {
 		log.Fatal("read fixture credential")
 	}
@@ -33,7 +64,7 @@ func main() {
 	for i := range auth {
 		auth[i] = 0
 	}
-	s := &tsnet.Server{Dir: "/tmp/podish-tailnet/official-peer/tsnet-state",
+	s := &tsnet.Server{Dir: filepath.Join(dir, "official-peer", "tsnet-state"),
 		Hostname: "podish-official-echo", ControlURL: "https://127.0.0.1:18443", AuthKey: authKey,
 		Logf: func(f string, a ...any) {
 			line := fmt.Sprintf(f, a...)

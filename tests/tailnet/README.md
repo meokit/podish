@@ -3,11 +3,15 @@
 `./start-headscale.sh` downloads Headscale 0.29.8 (pinned SHA-256), prepares
 a local self-signed P-256 TLS certificate, starts Headscale with SQLite and its
 embedded DERP, and creates an isolated user and short-lived reusable preauth
-key. Everything is under `/tmp/podish-tailnet/` with mode 0700. The HTTP/TLS,
-gRPC and STUN listeners bind to loopback only (18443, 18444 and 13478).
-No system daemon, global trust store, routing or DNS configuration is changed.
+key. Everything is under `artifacts/tailnet/` with mode 0700 (override with
+`PODISH_TAILNET_DIR`; see `scripts/podish-env.sh`). Never `/tmp`: macOS prunes
+unused entries there and a reboot clears them, losing the pinned database and
+keys mid-qualification. The HTTP/TLS, gRPC and STUN listeners bind to loopback
+only (18443, 18444 and 13478). No system daemon, global trust store, routing or
+DNS configuration is changed.
 
 ```sh
+. scripts/podish-env.sh
 tests/tailnet/start-headscale.sh
 python3 tests/tailnet/probe-websocket.py
 tests/tailnet/stop.sh
@@ -19,10 +23,10 @@ Sec-WebSocket-Accept. It uses a synthetic invalid Noise initiation, so
 an HTTP 101 is not proof of an authenticated control session.
 
 The preauth key is in the private state directory, not stdout or the repo.
-Start reuses it while fresh; use a new disposable fixture for an empty node
-list. Stop checks the PID command and retains state/evidence. To clean up,
-stop and remove this dedicated temporary directory explicitly (do not touch
-the system Tailscale daemon).
+Start reuses it while fresh; use a new disposable fixture (`PODISH_TAILNET_DIR`)
+for an empty node list. Stop checks the PID command and retains
+state/evidence. To clean up, stop and remove this dedicated directory
+explicitly (do not touch the system Tailscale daemon).
 
 ## Full Chrome control-plane qualification
 
@@ -38,7 +42,7 @@ registration and map HTTP/2 exchanges run in Chrome's Go WASM runtime.
 ```sh
 tests/tailnet/start-headscale.sh
 tests/tailnet/build-control-probe.sh
-python3 tests/tailnet/chrome-control-probe.py --out /tmp/podish-tailnet/chrome-new-run
+python3 tests/tailnet/chrome-control-probe.py --out "$PODISH_TAILNET_DIR/chrome-new-run"
 tests/tailnet/stop.sh
 ```
 
@@ -63,8 +67,9 @@ install it into the system trust store.
 
 ```sh
 tests/tailnet/start-headscale.sh
-curl -fsS --cacert /tmp/podish-tailnet/cert.pem \
-  'https://localhost:18443/key?v=131' > /tmp/podish-tailnet/control-key-public.json
+TAILNET=${PODISH_TAILNET_DIR:-$PODISH_ARTIFACTS/tailnet}
+curl -fsS --cacert "$TAILNET/cert.pem" \
+  'https://localhost:18443/key?v=131' > "$TAILNET/control-key-public.json"
 cargo +stable test --locked --manifest-path Fiberish.Netstack/Cargo.toml \
   control_native_headscale -- --ignored --nocapture
 tests/tailnet/stop.sh
@@ -82,10 +87,10 @@ probe artifact. The test requires an already registered fixture peer
 (the Go oracle or Native control qualification above can seed it).
 
 ```sh
-D=/tmp/podish-control-browser-new
+D=$PODISH_ARTIFACTS/evidence/control-browser
 tests/tailnet/start-headscale.sh
 python3 Podish.Browser/scripts/shared_toolchain.py \
-  --root /private/tmp/podish-formal-cache.0QIfey --jobs 4 publish --out "$D/publish"
+  --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 publish --out "$D/publish"
 python3 tests/tailnet/chrome-rust-control.py "$D/publish/wwwroot" --out "$D/chrome"
 node --test tests/browser/control-sab.test.mjs
 tests/tailnet/stop.sh
@@ -116,14 +121,14 @@ Podish node. The fixture starts its own Tailnet-only TCP listener :9000;
 WireGuard, netmap/control, DERP and TCP are official Tailscale code.
 
 ```sh
-D=/tmp/podish-tailnet
+TAILNET=${PODISH_TAILNET_DIR:-$PODISH_ARTIFACTS/tailnet}
 tests/tailnet/start-headscale.sh
-mkdir -p "$D/official-peer/tsnet-state"
-chmod 700 "$D/official-peer" "$D/official-peer/tsnet-state"
+mkdir -p "$TAILNET/official-peer/tsnet-state"
+chmod 700 "$TAILNET/official-peer" "$TAILNET/official-peer/tsnet-state"
 (cd tests/tailnet/official-echo && \
-  GOTOOLCHAIN=local go build -mod=readonly -o "$D/official-peer/tsnet-peer" peer.go)
+  GOTOOLCHAIN=local go build -mod=readonly -o "$TAILNET/official-peer/tsnet-peer" peer.go)
 GODEBUG=x509usefallbackroots=1 TS_NO_LOGS_NO_SUPPORT=true \
-  "$D/official-peer/tsnet-peer" > "$D/official-peer/tsnet-final.log" 2>&1
+  "$TAILNET/official-peer/tsnet-peer" > "$TAILNET/official-peer/tsnet-final.log" 2>&1
 ```
 
 Keep that foreground fixture running. It reads the preauth key and explicitly
@@ -135,11 +140,11 @@ Browser publish and the prepared Android image:
 
 ```sh
 python3 tests/tailnet/chrome-tailnet-guest.py \
-  --wwwroot /tmp/podish-tailnet-dataplane/publish/wwwroot \
-  --android-image /private/tmp/podish-aosp-round2.HZ8ymr/browser-hardware-image/image.json \
+  --wwwroot "$PODISH_ARTIFACTS/browser-publish/wwwroot" \
+  --android-image "$PODISH_ARTIFACTS/fixtures/browser-image/image.json" \
   --peer 100.64.0.10 --offline 100.64.0.9 \
-  --host-log /tmp/podish-tailnet/official-peer/tsnet-final.log \
-  --out /tmp/podish-tailnet-dataplane/new-guest
+  --host-log "$TAILNET/official-peer/tsnet-final.log" \
+  --out "$PODISH_ARTIFACTS/evidence/tailnet-guest"
 ```
 
 The example IPs are from the measured fixture, not fixed allocations on a

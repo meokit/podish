@@ -2,6 +2,8 @@
 
 > **状态**：架构设计冻结（暂不实现）。按当前排期，优先级为**先打通 Native Android 13 联网**，再依据本文档启动 Browser 端原型验证（P0）。
 > **前提与边界**：不自建面向公网的 WebSocket-to-SOCKS/TCP 出口网关；延续无内核 eBPF / 无 SELinux 约束，并保留既有共享 WebAssembly 线程与隔离契约。
+>
+> **关于本文记录的证据路径**：§7 之后大量 `/tmp/podish-*` 路径是当时实测机器的临时目录记录，现已不可读取（reboot 会清空）。当前布局见 `docs/browser-tailnet-runbook.md` 的 "Durable state"：工具链在 `$HOME/.podish/toolchain`，build/fixture/evidence 在仓库的 `artifacts/`（gitignored）。测量结论仍然有效，但这些路径本身不是可复读的产物。
 
 ---
 
@@ -1709,7 +1711,7 @@ DYLD_LIBRARY_PATH="$LIB" "$D/go-cross-final"
 
 选 Headscale **0.29.8**（2026-11-26 官方 macOS arm64 发布二进制，commit `5aeae67c551d681f79e14be45eddac093c604de8`，binary built with go1.27.3）；SHA256 `7348ad39eabc943dad14b78d268bd43c2189aae34756ee60e5f09ce36b54c4d3` 校验通过。上游 [#3357](https://github.com/juanfont/headscale/issues/3357) / [v0.29.2 release](https://github.com/juanfont/headscale/releases/tag/v0.29.2) 记录过 WS GET 405 回归及修复，不能仅根据历史文档判断。使用最新稳定发布包避免安装新 SDK；已有 host Go 1.25.6（`/opt/homebrew/bin/go`），控制客户端 build 使用它且 `GOTOOLCHAIN=local`。
 
-`tests/tailnet/start-headscale.sh` / `stop.sh` / `README.md`：固定 temp dir `/tmp/podish-tailnet/`（0700），SQLite、Noise/DERP private key、TLS key、user/credential 均留该目录。绑定 127.0.0.1:18443 TLS、18444 gRPC、13478 STUN（嵌入式 DERP region 999，verify_clients=true；不拉公网 DERPMap，禁用 update check/logtail/DNS override）。自签 P-256 TLS（SAN localhost/127.0.0.1），Python 使用本地证书验证；Chrome 本次测试进程 `--ignore-certificate-errors`，不改系统信任库。选择此方案是临时本机资格验证，非生产证书策略。无系统 daemon、OS 路由或 DNS 改动。
+`tests/tailnet/start-headscale.sh` / `stop.sh` / `README.md`：固定目录 `${PODISH_ARTIFACTS}/tailnet/`（0700，可用 `PODISH_TAILNET_DIR` 覆盖；此后已从 `/tmp` 迁出，见 §14.1 与 runbook 的 "Durable state"），SQLite、Noise/DERP private key、TLS key、user/credential 均留该目录。绑定 127.0.0.1:18443 TLS、18444 gRPC、13478 STUN（嵌入式 DERP region 999，verify_clients=true；不拉公网 DERPMap，禁用 update check/logtail/DNS override）。自签 P-256 TLS（SAN localhost/127.0.0.1），Python 使用本地证书验证；Chrome 本次测试进程 `--ignore-certificate-errors`，不改系统信任库。选择此方案是临时本机资格验证，非生产证书策略。无系统 daemon、OS 路由或 DNS 改动。
 
 生成独立 user 与 1h 短效可重复使用的 preauth key（便于两节点测试），仅私有文件保存，不进 repo/log。重复 start 已实测复用同一服务、同一有效 credential（mtime 未变化）；stop 后 health 连接拒绝（curl exit 7），restart 恢复 SQLite 中两节点，最终 stop，证据与状态保留。首次脚本对无用户的 JSON null 处理有误（TypeError），修正为空列表后通过。清理仅该专用目录，详见 README。
 
@@ -2142,18 +2144,20 @@ Native 实机首轮 18/19（141.15 s）、第二轮 18/19（120.54 s），均只
 实际官方 daemon 和 advertise 命令（状态/密钥均在私有临时目录）：
 
 ```sh
-D=/tmp/podish-tailnet/official-peer
-PODISH_FIXTURE_CERT=/tmp/podish-tailnet/cert.pem GODEBUG=x509usefallbackroots=1 \
+. scripts/podish-env.sh
+TAILNET=${PODISH_TAILNET_DIR:-$PODISH_ARTIFACTS/tailnet}
+D=$TAILNET/official-peer
+PODISH_FIXTURE_CERT=$TAILNET/cert.pem GODEBUG=x509usefallbackroots=1 \
 TS_NO_LOGS_NO_SUPPORT=true TS_DEBUG_NETSTACK=true \
 "$D/tailscaled-exit" --tun=userspace-networking \
   --state="$D/exit-daemon-state/tailscaled.state" --socket="$D/exit-daemon.sock" \
   --no-logs-no-support --port=0 --verbose=2
 "$D/tailscale" --socket="$D/exit-daemon.sock" up \
   --login-server=https://127.0.0.1:18443 \
-  --auth-key=file:/tmp/podish-tailnet/preauth-key --hostname=podish-official-exit \
+  --auth-key=file:$TAILNET/preauth-key --hostname=podish-official-exit \
   --accept-dns=false --accept-routes=false --advertise-exit-node --timeout=30s
-HS=/tmp/podish-tailnet/headscale
-CFG=/tmp/podish-tailnet/config.yaml
+HS=$TAILNET/headscale
+CFG=$TAILNET/config.yaml
 "$HS" --config "$CFG" nodes list-routes -i 21
 "$HS" --config "$CFG" nodes approve-routes -i 21 -r '0.0.0.0/0,::/0'
 "$HS" --config "$CFG" nodes list-routes -i 21
@@ -2189,12 +2193,12 @@ DERP region 999。ExitNodeOption 由已批准 IPv4 /0 投影，而非仅凭 adve
 
 ```sh
 python3 tests/tailnet/chrome-exit-node.py \
-  --wwwroot /tmp/podish-exit-node/publish/wwwroot \
-  --android-image /private/tmp/podish-aosp-round2.HZ8ymr/browser-hardware-image/image.json \
+  --wwwroot "$PODISH_ARTIFACTS/browser-publish/wwwroot" \
+  --android-image "$PODISH_ARTIFACTS/fixtures/browser-image/image.json" \
   --exit-stable-id 21 \
-  --host-log /tmp/podish-tailnet/official-peer/exit-daemon.log \
-  --exit-pid-file /tmp/podish-tailnet/official-peer/exit-daemon.pid \
-  --out /tmp/podish-exit-node/guest-final
+  --host-log "$TAILNET/official-peer/exit-daemon.log" \
+  --exit-pid-file "$TAILNET/official-peer/exit-daemon.pid" \
+  --out "$PODISH_ARTIFACTS/evidence/exit-node-guest"
 ```
 
 同一官方已批准 online 候选，不选 exit 的 guest self=100.64.0.24；显式选 exit 的 guest self=100.64.0.25，后一 guest 原地停止已核实 PID 的官方 daemon 后再次访问。两个目的地/三组结果：

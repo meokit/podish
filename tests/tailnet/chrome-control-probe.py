@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from serve_browserwasm import CoopCoepHandler
 
-STATE = Path("/tmp/podish-tailnet")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_state import STATE  # noqa: E402
 PAGE = """<!doctype html><meta charset=utf-8><link rel=icon href=data:,>
 <pre>Loading standalone Go WASM control probe...</pre>
 <script src="/wasm_exec.js"></script><script type=module>

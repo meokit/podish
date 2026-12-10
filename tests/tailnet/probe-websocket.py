@@ -5,9 +5,11 @@ import hashlib
 import http.client
 import os
 import ssl
+import sys
 from pathlib import Path
 
-STATE = Path("/tmp/podish-tailnet")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_state import STATE  # noqa: E402
 ctx = ssl.create_default_context(cafile=str(STATE / "cert.pem"))
 key = base64.b64encode(os.urandom(16)).decode()
 expected = base64.b64encode(hashlib.sha1(

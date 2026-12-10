@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
-D=/tmp/podish-tailnet
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+D="${PODISH_TAILNET_DIR:-${PODISH_ARTIFACTS:-$ROOT/artifacts}/tailnet}"
 [ -f "$D/headscale.pid" ] || exit 0
 pid="$(cat "$D/headscale.pid")"
 if kill -0 "$pid" 2>/dev/null; then
