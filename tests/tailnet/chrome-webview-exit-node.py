@@ -47,6 +47,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "android"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from serve_browserwasm import CoopCoepHandler  # noqa: E402
+from static_files import StaticRoutes  # noqa: E402
 from fixture_state import STATE  # noqa: E402
 from webview_provider import MEMBERS as WEBVIEW_PROVIDER_MEMBERS  # noqa: E402
 
@@ -473,6 +474,12 @@ window.startDesktop=async()=>{
         client.startRunLoop();ev.started=true;
     }catch(e){ev.errors.push(String(e));}
 };
+// Runtime display attribution: "no Wayland client connected" is reported
+// separately from "the HWC library is missing", which fails before start.
+window.displayDiagnostics=async()=>{
+    try{return JSON.parse(await client.invoke('GetDisplayDiagnostics', []));}
+    catch(e){return {error:String(e)};}
+};
 // Distinct-colour count on a sparse grid: a uniform fill proves the canvas was
 // cleared, not painted, without trusting an `am start` exit status.
 window.canvasStats=()=>{
@@ -485,6 +492,15 @@ window.canvasStats=()=>{
         mean:[Math.round(r/n),Math.round(g/n),Math.round(b/n)]};
 };
 </script>"""
+
+
+def make_static_routes(fixture, wwwroot):
+    """Every tree this harness serves; nothing else is reachable."""
+    return StaticRoutes([
+        ("/fixture/", fixture),
+        ("/src/", ROOT / "Podish.Browser/frontend/src"),
+        ("/public/", wwwroot),
+    ])
 
 
 def base_file(base, path):
@@ -957,16 +973,11 @@ def main():
     if a.kill_exit_mid_run and not (enable and a.exit_pid_file and a.host_log):
         p.error("--kill-exit-mid-run needs --mode enabled with --exit-pid-file and --host-log")
 
+    routes = make_static_routes(fixture, a.wwwroot)
+
     class Handler(CoopCoepHandler):
         def translate_path(self, raw):
-            path = urlsplit(raw).path
-            if path.startswith("/fixture/"):
-                return str(fixture / path.removeprefix("/fixture/"))
-            if path.startswith("/src/"):
-                return str(ROOT / "Podish.Browser/frontend/src" / path.removeprefix("/src/"))
-            if path.startswith("/public/"):
-                return super().translate_path(path.removeprefix("/public"))
-            return super().translate_path(raw)
+            return routes.translate(self, raw)
 
         def do_GET(self):
             if urlsplit(self.path).path == "/probe":
@@ -1219,6 +1230,21 @@ def main():
                     result["canvasStats"] = {"error": str(error)}
             (a.out / "guest.txt").write_text("\n".join(kmsg) + "\n" + result["guestOutput"])
             (a.out / "worker-logs.txt").write_text("\n".join(e.get("allLogs", [])) + "\n")
+            try:
+                diagnostics = page.evaluate("window.displayDiagnostics()")
+                result["displayDiagnostics"] = diagnostics
+                if isinstance(diagnostics, dict) and "error" not in diagnostics:
+                    if diagnostics.get("frames", 0) == 0:
+                        print("DISPLAY DIAG: the compositor presented no frame; "
+                              f"waylandClients={diagnostics.get('waylandClients')} "
+                              f"socket={diagnostics.get('waylandSocket')}", flush=True)
+                    elif diagnostics.get("waylandClients", 0) == 0:
+                        print("DISPLAY DIAG: frames appeared without an accepted Wayland client", flush=True)
+                    else:
+                        print("DISPLAY DIAG:", json.dumps(diagnostics, sort_keys=True), flush=True)
+            except Exception as error:
+                result["displayDiagnostics"] = {"error": str(error)}
+                print("DISPLAY DIAG failed", error, flush=True)
             result["guestKmsgForwarded"] = sum(1 for x in e.get("allLogs", []) if "guest kmsg" in x)
             if a.host_log:
                 forwards = [x for x in host_since(a.host_log, host_offset).splitlines()

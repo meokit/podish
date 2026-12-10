@@ -23,6 +23,7 @@ from playwright.sync_api import sync_playwright
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from serve_browserwasm import CoopCoepHandler
+from static_files import StaticRoutes
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_state import STATE  # noqa: E402
@@ -69,6 +70,12 @@ window.http=()=>client.writeInput(enc.encode(String.raw`printf '%s\r\n' 'GET / H
 window.dns=()=>client.writeInput(enc.encode("/system/bin/podish-dns-probe; echo EXIT_DNS_RC=$?\n"));
 window.stop=()=>client.terminate();
 </script>"""
+
+
+def make_static_routes(fixture,wwwroot):
+    """Every tree this harness serves; nothing else is reachable."""
+    return StaticRoutes([("/fixture/",fixture),("/src/",ROOT/"Podish.Browser/frontend/src"),
+                         ("/public/",wwwroot)])
 
 
 def make_fixture(a):
@@ -122,13 +129,10 @@ def main():
         public=json.load(r)["publicKey"]
     auth=(STATE/"preauth-key").read_text().strip()
     initial_host_offset=a.host_log.stat().st_size
+    routes=make_static_routes(fixture,a.wwwroot)
     class Handler(CoopCoepHandler):
         def translate_path(self,raw):
-            path=urlsplit(raw).path
-            if path.startswith("/fixture/"):return str(fixture/path.removeprefix("/fixture/"))
-            if path.startswith("/src/"):return str(ROOT/"Podish.Browser/frontend/src"/path.removeprefix("/src/"))
-            if path.startswith("/public/"):return super().translate_path(path.removeprefix("/public"))
-            return super().translate_path(raw)
+            return routes.translate(self,raw)
         def do_GET(self):
             if urlsplit(self.path).path=="/probe":
                 payload=PAGE.encode();self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
