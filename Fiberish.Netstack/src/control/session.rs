@@ -44,6 +44,7 @@ struct Session {
     events: VecDeque<i32>,
     output: Vec<u8>,
     map: Vec<u8>,
+    dns: Vec<u8>,
     map_dirty: bool,
     error: String,
     auth_url: String,
@@ -91,6 +92,7 @@ impl Session {
             events: VecDeque::from([CONNECTING]),
             output: vec![],
             map: vec![],
+            dns: serde_json::to_vec(&empty_dns()).unwrap(),
             map_dirty: false,
             error: String::new(),
             auth_url: String::new(),
@@ -219,7 +221,9 @@ impl Session {
                     serde_json::from_slice(&r.body[4..4 + len]).map_err(|_| "map JSON")?;
                 self.h2.consume_response_bytes(4 + len);
                 if self.phase == Phase::Map {
-                    self.map = summarize_map(&data, &self.node, len)?;
+                    let (map, dns) = summarize_map(&data, &self.node, len)?;
+                    self.map = map;
+                    self.dns = dns;
                     self.phase = Phase::Ready;
                     self.events.push_back(NETMAP);
                 } else if data["KeepAlive"] != true && !self.map_dirty {
@@ -247,7 +251,103 @@ impl Session {
     }
 }
 
-fn summarize_map(map: &Value, node: &[u8; 32], len: usize) -> Result<Vec<u8>> {
+/// A netmap without `DNSConfig` still has a defined answer: forwarding-only with no
+/// MagicDNS. The shape is stable so callers never branch on a missing key.
+fn empty_dns() -> Value {
+    json!({"Present":false,"MagicDNS":false,"BaseDomain":"","Domains":[],"Nameservers":[],
+        "Resolvers":[],"FallbackResolvers":[],"Routes":{},"ExtraRecords":[],
+        "CertDomains":[],"ExitNodeFilteredSet":[],"Proxied":false})
+}
+
+fn resolver_addrs(raw: &Value) -> Vec<String> {
+    raw.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().or_else(|| v["Addr"].as_str()).map(str::to_owned))
+        .collect()
+}
+
+/// Normalizes `tailcfg.DNSConfig` (Headscale/Tailscale `MapResponse`) into the fields
+/// this client consumes. Unknown fields are ignored; an absent or empty object
+/// reports `Present:false` instead of failing the map.
+fn normalize_dns(map: &Value) -> Value {
+    let cfg = &map["DNSConfig"];
+    if !cfg.is_object() {
+        return empty_dns();
+    }
+    let mut resolvers = resolver_addrs(&cfg["Resolvers"]);
+    let fallback = resolver_addrs(&cfg["FallbackResolvers"]);
+    let deprecated: Vec<String> = cfg["Nameservers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    let mut nameservers = resolvers.clone();
+    for addr in deprecated.iter().chain(fallback.iter()) {
+        if !nameservers.contains(addr) {
+            nameservers.push(addr.clone());
+        }
+    }
+    resolvers.retain(|a| !a.is_empty());
+    let domains: Vec<String> = cfg["Domains"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim_end_matches('.').to_owned())
+        })
+        .collect();
+    let mut routes = serde_json::Map::new();
+    for (suffix, list) in cfg["Routes"].as_object().into_iter().flat_map(|r| r.iter()) {
+        routes.insert(suffix.trim_end_matches('.').to_owned(), json!(resolver_addrs(list)));
+    }
+    let extra: Vec<Value> = cfg["ExtraRecords"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| json!({"Name":r["Name"],"Type":r["Type"],"Value":r["Value"]}))
+        .collect();
+    let cert: Vec<&str> = cfg["CertDomains"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let filtered: Vec<&str> = cfg["ExitNodeFilteredSet"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let proxied = cfg["Proxied"].as_bool().unwrap_or(false);
+    let present = proxied
+        || !nameservers.is_empty()
+        || !domains.is_empty()
+        || !routes.is_empty()
+        || !extra.is_empty();
+    json!({
+        "Present":present,
+        // `Proxied` is Tailscale's on-the-wire switch for MagicDNS, not an
+        // indication that arbitrary queries are proxied.
+        "MagicDNS":proxied,
+        "BaseDomain":domains.first().map(String::as_str).unwrap_or(""),
+        "Domains":domains,
+        "SearchDomains":domains,
+        "Nameservers":nameservers,
+        "Resolvers":resolvers,
+        "FallbackResolvers":fallback,
+        "Routes":routes,
+        "ExtraRecords":extra,
+        "CertDomains":cert,
+        "ExitNodeFilteredSet":filtered,
+        "Proxied":proxied
+    })
+}
+
+fn summarize_map(map: &Value, node: &[u8; 32], len: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     let own = &map["Node"];
     if own["Key"].as_str() != Some(&key_text("nodekey", node))
         || own["StableID"].as_str().is_none_or(str::is_empty)
@@ -265,7 +365,8 @@ fn summarize_map(map: &Value, node: &[u8; 32], len: usize) -> Result<Vec<u8>> {
             ips.iter()
                 .any(|ip| ip.as_str().is_some_and(|s| s.ends_with("/0")))
         });
-        json!({"Key":p["Key"],"StableID":p["StableID"],"Addresses":p["Addresses"],
+        json!({"Key":p["Key"],"StableID":p["StableID"],"Name":p["Name"],
+            "Hostname":p["Hostinfo"]["Hostname"],"Addresses":p["Addresses"],
             "AllowedIPs":allowed,"HomeDERP":p["HomeDERP"],"Online":p["Online"],"ExitNode":exit,
             "ExitNodeOption":allowed.as_array().is_some_and(|ips|ips.iter().any(|ip|ip.as_str()==Some("0.0.0.0/0")))})
     };
@@ -281,10 +382,12 @@ fn summarize_map(map: &Value, node: &[u8; 32], len: usize) -> Result<Vec<u8>> {
         })).collect();
         json!({"RegionID":r["RegionID"],"RegionCode":r["RegionCode"],"RegionName":r["RegionName"],"Nodes":nodes})
     }).collect();
-    serde_json::to_vec(
-        &json!({"Node":fields(own),"DERPMap":regions,"Peers":peers,"MapBytes":len,"Stale":false}),
-    )
-    .map_err(|_| "map summary serialization".into())
+    let dns = normalize_dns(map);
+    let summary = json!({"Node":fields(own),"DERPMap":regions,"Peers":peers,
+        "DNS":dns,"MapBytes":len,"Stale":false});
+    let map = serde_json::to_vec(&summary).map_err(|_| "map summary serialization")?;
+    let dns = serde_json::to_vec(&dns).map_err(|_| "dns summary serialization")?;
+    Ok((map, dns))
 }
 
 pub(crate) fn relay_snapshot(h: usize) -> Result<(Zeroizing<[u8; 32]>, Value)> {
@@ -454,6 +557,15 @@ pub unsafe extern "C" fn fiber_ctl_netmap_copy(
     with_session(h, |s| output(&s.map, out, cap, written))
 }
 #[no_mangle]
+pub unsafe extern "C" fn fiber_ctl_dns_copy(
+    h: usize,
+    out: *mut u8,
+    cap: usize,
+    written: *mut usize,
+) -> i32 {
+    with_session(h, |s| output(&s.dns, out, cap, written))
+}
+#[no_mangle]
 pub unsafe extern "C" fn fiber_ctl_error_copy(
     h: usize,
     out: *mut u8,
@@ -563,6 +675,44 @@ mod tests {
         assert_eq!(snapshot["Node"]["StableID"], "fixture");
         s.step(2, &[]);
         assert_eq!(s.events.pop_front(), Some(DISCONNECTED));
+    }
+
+    #[test]
+    fn netmap_dns_config_is_normalized() {
+        let map = json!({"DNSConfig":{
+            "Resolvers":[{"Addr":"8.8.8.8"}],
+            "FallbackResolvers":[{"Addr":"1.1.1.1"}],
+            "Domains":["podish.test."],
+            "Proxied":true,
+            "Routes":{"corp.example.com.":[{"Addr":"10.0.0.53"}]},
+            "ExtraRecords":[{"Name":"extra.podish.test","Type":"A","Value":"100.64.0.9"}],
+            "CertDomains":["browser.podish.test"],
+            "ExitNodeFilteredSet":["blocked.test"]}});
+        let dns = normalize_dns(&map);
+        assert_eq!(dns["Present"], true);
+        assert_eq!(dns["MagicDNS"], true);
+        assert_eq!(dns["BaseDomain"], "podish.test");
+        assert_eq!(dns["Nameservers"], json!(["8.8.8.8", "1.1.1.1"]));
+        assert_eq!(dns["SearchDomains"], json!(["podish.test"]));
+        assert_eq!(dns["Routes"]["corp.example.com"], json!(["10.0.0.53"]));
+        assert_eq!(dns["ExtraRecords"][0]["Value"], "100.64.0.9");
+        assert_eq!(dns["CertDomains"][0], "browser.podish.test");
+        assert_eq!(dns["ExitNodeFilteredSet"][0], "blocked.test");
+
+        // Deprecated MapRequest <14 form still parses.
+        let legacy = json!({"DNSConfig":{"Nameservers":["9.9.9.9"],"Domains":["tail.example"]}});
+        let dns = normalize_dns(&legacy);
+        assert_eq!(dns["Present"], true);
+        assert_eq!(dns["MagicDNS"], false);
+        assert_eq!(dns["Nameservers"], json!(["9.9.9.9"]));
+
+        for absent in [json!({}), json!({"DNSConfig":{}}), json!({"DNSConfig":null})] {
+            let dns = normalize_dns(&absent);
+            assert_eq!(dns["Present"], false, "{absent}");
+            assert_eq!(dns["MagicDNS"], false);
+            assert_eq!(dns["Nameservers"], json!([]));
+            assert_eq!(dns["BaseDomain"], "");
+        }
     }
 
     #[test]

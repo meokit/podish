@@ -78,6 +78,9 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_ctl_netmap_copy")]
     internal static unsafe partial int ControlNetmapCopy(nuint handle, byte* output, nuint capacity, out nuint written);
 
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_dns_copy")]
+    internal static unsafe partial int ControlDnsCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
     [LibraryImport(LibName, EntryPoint = "fiber_ctl_error_copy")]
     internal static unsafe partial int ControlErrorCopy(nuint handle, byte* output, nuint capacity, out nuint written);
 
@@ -99,6 +102,9 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_step")]
     internal static unsafe partial int TailnetStep(nuint handle, ulong netns, int transport,
         byte* input, nuint inputLen, long nowMs, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_dns_copy")]
+    internal static unsafe partial int TailnetDnsCopy(nuint handle, byte* output, nuint capacity, out nuint written);
 
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_stats")]
     internal static unsafe partial int TailnetStats(nuint handle, byte* output, nuint capacity, out nuint written);
@@ -269,6 +275,12 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_udp_socket_get_local_endpoint")]
     internal static partial int UdpSocketGetLocalEndpoint(ulong netnsHandle, ulong socketHandle, out uint ipv4Be,
         out ushort port);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_dns_configure")]
+    internal static unsafe partial int NetnsDnsConfigure(ulong handle, byte* config, nuint length);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_dns_stats")]
+    internal static unsafe partial int NetnsDnsStats(ulong handle, byte* output, nuint capacity, out nuint written);
 
     [LibraryImport(LibName, EntryPoint = "fiber_netns_tunnel_set_default_gateway")]
     internal static partial int TunnelSetDefaultGateway(ulong handle, uint gatewayBe);

@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices.JavaScript;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Fiberish.Core.Native;
 
 namespace Podish.Browser;
@@ -99,6 +100,52 @@ public static partial class BrowserExports
 
     [JSExport]
     public static unsafe string CopyControlNetmap() => CopyControlText(NetstackNative.ControlNetmapCopy, 8 << 20);
+
+    // Tailnet DNS is part of the tailnet data plane: MagicDNS answers and the
+    // 100.100.100.100 resolver only exist inside the relay's tunnel namespace,
+    // which a Release publish must not start. Keep the DNS entry points behind the
+    // same qualification switch as startTailnetRelay until ACL/withdrawal exist.
+#if PODISH_QUALIFICATION
+    [JSExport]
+#endif
+    public static unsafe string CopyControlDns() => CopyControlText(NetstackNative.ControlDnsCopy, 64 * 1024);
+
+    // Only the presence of an authenticated netmap DNSConfig is needed before the
+    // guest starts: the responder itself lives in the tunnel namespace.
+#if PODISH_QUALIFICATION
+    internal static string[] TailnetDnsServers()
+    {
+        try
+        {
+            var json = _controlHandle != 0 ? CopyControlDns() : "";
+            // startTailnetRelay releases the control session before the guest starts,
+            // so the relay's own snapshot is the surviving source of truth.
+            if (json.Length == 0 && _tailnetHandle != 0)
+            {
+                var bytes = new byte[64 * 1024];
+                unsafe
+                {
+                    fixed (byte* p = bytes)
+                    {
+                        if (NetstackNative.TailnetDnsCopy(_tailnetHandle, p, (nuint)bytes.Length,
+                                out var written) != 0) return [];
+                        json = Encoding.UTF8.GetString(bytes, 0, (int)written);
+                    }
+                }
+            }
+            if (json.Length == 0) return [];
+            using var document = JsonDocument.Parse(json);
+            return document.RootElement.TryGetProperty("Present", out var present) &&
+                   present.ValueKind == JsonValueKind.True
+                ? ["100.100.100.100"]
+                : [];
+        }
+        catch
+        {
+            return [];
+        }
+    }
+#endif
 
     [JSExport]
     public static unsafe string CopyControlError() => CopyControlText(NetstackNative.ControlErrorCopy, 4096);
