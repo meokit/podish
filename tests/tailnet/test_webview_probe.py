@@ -1,0 +1,217 @@
+"""Unit tests for the diagnostic layer's build.prop, provider and XML rules.
+
+These do not boot anything: they pin the parsing and rejection rules that a
+silent success would otherwise hide. Temporary state lives under artifacts/.
+"""
+import importlib.util
+import io
+import os
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "android"))
+
+SPEC = importlib.util.spec_from_file_location(
+    "chrome_webview_exit_node", ROOT / "tests/tailnet/chrome-webview-exit-node.py")
+PROBE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(PROBE)
+
+EXTRACT_SPEC = importlib.util.spec_from_file_location(
+    "extract_webview_provider", ROOT / "android/extract-webview-provider.py")
+EXTRACT = importlib.util.module_from_spec(EXTRACT_SPEC)
+EXTRACT_SPEC.loader.exec_module(EXTRACT)
+
+SCRATCH = ROOT / "artifacts/tmp"
+
+
+class BuildPropTest(unittest.TestCase):
+    def test_spaced_key_is_rewritten_in_place_and_stays_single(self):
+        text = (b"ro.a=1\n"
+                b"ro.hw_timeout_multiplier = 9\n"
+                b"ro.hw_timeout_multiplier_extra=7\n"
+                b"ro.b = 2\n")
+        out = PROBE.with_property(text, "ro.hw_timeout_multiplier", 5)
+        self.assertEqual(1, len(PROBE.property_lines(out, "ro.hw_timeout_multiplier")))
+        self.assertEqual(b"5", PROBE.effective_property(out, "ro.hw_timeout_multiplier"))
+        # Position is the first occurrence, neighbours and their spacing survive.
+        self.assertEqual(b"ro.a=1\nro.hw_timeout_multiplier=5\n"
+                         b"ro.hw_timeout_multiplier_extra=7\nro.b = 2\n", out)
+
+    def test_repeated_keys_collapse_to_one_line_at_the_first_occurrence(self):
+        text = (b"before=0\n"
+                b"ro.hw_timeout_multiplier=3\n"
+                b"middle=1\n"
+                b"ro.hw_timeout_multiplier\t=\t4\n"
+                b"after=2\n")
+        out = PROBE.with_property(text, "ro.hw_timeout_multiplier", 6)
+        self.assertEqual(1, len(PROBE.property_lines(out, "ro.hw_timeout_multiplier")))
+        self.assertEqual(b"before=0\nro.hw_timeout_multiplier=6\nmiddle=1\nafter=2\n", out)
+        self.assertEqual(b"6", PROBE.effective_property(out, "ro.hw_timeout_multiplier"))
+
+    def test_effective_property_uses_the_last_assignment(self):
+        text = b"ro.k = 9\nro.k=5\n"
+        self.assertEqual(b"5", PROBE.effective_property(text, "ro.k"))
+        self.assertEqual(2, len(PROBE.property_lines(text, "ro.k")))
+
+    def _verify(self, entries):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            for name, data in entries:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        archive.seek(0)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as tmp:
+            path = Path(tmp) / "diagnostic.tar"
+            path.write_bytes(archive.read())
+            PROBE.verify_build_prop(path, "ro.hw_timeout_multiplier", "5")
+
+    def test_verify_accepts_one_entry_one_assignment_with_other_bytes(self):
+        self._verify([("system/build.prop", b"a=1\nro.hw_timeout_multiplier=5\nb=2\n"),
+                      ("system/bin/other", b"x")])
+
+    def test_verify_rejects_two_build_prop_members(self):
+        with self.assertRaises(SystemExit):
+            self._verify([("system/build.prop", b"ro.hw_timeout_multiplier=5\n"),
+                          ("system/build.prop", b"ro.hw_timeout_multiplier=5\n")])
+
+    def test_verify_rejects_a_second_assignment(self):
+        with self.assertRaises(SystemExit):
+            self._verify([("system/build.prop",
+                           b"ro.hw_timeout_multiplier=5\nro.hw_timeout_multiplier = 9\n")])
+
+    def test_verify_rejects_a_spaced_later_assignment(self):
+        with self.assertRaises(SystemExit):
+            self._verify([("system/build.prop",
+                           b"ro.hw_timeout_multiplier=5\nro.hw_timeout_multiplier =9\n")])
+
+
+class ProviderLayerTest(unittest.TestCase):
+    def setUp(self):
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=SCRATCH)
+        self.root = Path(self.temp.name)
+        self.provider = self.root / "provider"
+        for name in PROBE.WEBVIEW_PROVIDER_MEMBERS:
+            path = self.provider / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"member:" + name.encode())
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _layer(self):
+        archive = io.BytesIO()
+        tar = tarfile.open(fileobj=archive, mode="w")
+        return tar, archive, {}
+
+    def test_accepts_the_shared_manifest(self):
+        tar, archive, contents = self._layer()
+        PROBE.layer_add_provider(tar, contents, self.provider)
+        tar.close()
+        with tarfile.open(fileobj=io.BytesIO(archive.getvalue())) as check:
+            self.assertEqual(sorted(PROBE.WEBVIEW_PROVIDER_MEMBERS),
+                             sorted(check.getnames()))
+
+    def test_rejects_a_leaf_symlink_before_writing(self):
+        target = self.provider / PROBE.WEBVIEW_PROVIDER_MEMBERS[0]
+        target.unlink()
+        target.symlink_to("/etc/hosts")
+        tar, _, contents = self._layer()
+        with self.assertRaises(SystemExit):
+            PROBE.layer_add_provider(tar, contents, self.provider)
+        tar.close()
+        self.assertEqual({}, contents)
+
+    def test_rejects_a_symlinked_ancestor_before_writing(self):
+        ancestor = self.provider / "system/product/app"
+        real = self.root / "real"
+        real.mkdir()
+        os.replace(ancestor, real)
+        ancestor.symlink_to(real)
+        tar, _, contents = self._layer()
+        with self.assertRaises(SystemExit):
+            PROBE.layer_add_provider(tar, contents, self.provider)
+        tar.close()
+        self.assertEqual({}, contents)
+
+    def test_rejects_a_hard_linked_member(self):
+        name = PROBE.WEBVIEW_PROVIDER_MEMBERS[0]
+        os.link(self.provider / name, self.root / "hardlink")
+        tar, _, contents = self._layer()
+        with self.assertRaises(SystemExit):
+            PROBE.layer_add_provider(tar, contents, self.provider)
+        tar.close()
+        self.assertEqual({}, contents)
+
+    def test_rejects_a_duplicate_destination(self):
+        tar, _, contents = self._layer()
+        PROBE.layer_add(tar, contents, "vendor/x", b"one", 0o644)
+        with self.assertRaises(SystemExit):
+            PROBE.layer_add(tar, contents, "vendor/x", b"two", 0o644)
+        tar.close()
+        self.assertEqual({"vendor/x"}, set(contents))
+
+
+class PermissionXmlTest(unittest.TestCase):
+    def test_comment_text_is_not_a_declaration(self):
+        text = (b"<permissions>\n"
+                b"  <!-- <unavailable-feature name=\"android.software.webview\" /> -->\n"
+                b"  <unavailable-feature name=\"android.software.webview\"/>"
+                b"<feature name=\"android.hardware.wifi\"/>\n"
+                b"  <unavailable-feature name=\"android.hardware.camera\"/>\n"
+                b"</permissions>\n")
+        out = PROBE.without_unavailable_feature(text.decode(), "android.software.webview")
+        self.assertIn("<!-- <unavailable-feature", out)
+        self.assertIn('<feature name="android.hardware.wifi"/>', out)
+        self.assertIn('name="android.hardware.camera"', out)
+        self.assertNotIn('<unavailable-feature name="android.software.webview"/>', out)
+
+
+class ExtractorTest(unittest.TestCase):
+    def setUp(self):
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=SCRATCH)
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _tar(self, members):
+        path = self.root / "rootfs.tar"
+        with tarfile.open(path, "w") as tar:
+            for name, data in members:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mode = 0o644
+                tar.addfile(info, io.BytesIO(data))
+        return path
+
+    def test_publishes_atomically_and_refuses_a_duplicate_member(self):
+        members = [(name, b"x" * 8) for name in EXTRACT.MEMBERS]
+        source = self._tar(members)
+        output = self.root / "provider"
+        provenance = EXTRACT.extract(source, output)
+        self.assertEqual(len(EXTRACT.MEMBERS), len(provenance["members"]))
+        self.assertTrue((output / "provenance.json").is_file())
+
+        duplicate = self._tar(members + [(EXTRACT.MEMBERS[0], b"y" * 8)])
+        with self.assertRaises(ValueError):
+            EXTRACT.extract(duplicate, self.root / "dup")
+        self.assertFalse((self.root / "dup").exists())
+        self.assertEqual([], [p.name for p in self.root.iterdir() if ".partial-" in p.name])
+
+    def test_failed_extract_leaves_no_staging_directory(self):
+        missing = self._tar([(EXTRACT.MEMBERS[0], b"x")])
+        with self.assertRaises(ValueError):
+            EXTRACT.extract(missing, self.root / "incomplete")
+        self.assertFalse((self.root / "incomplete").exists())
+        self.assertEqual([], [p.name for p in self.root.iterdir() if ".partial-" in p.name])
+
+
+if __name__ == "__main__":
+    unittest.main()
