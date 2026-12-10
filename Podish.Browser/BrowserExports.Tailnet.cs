@@ -67,10 +67,10 @@ public static partial class BrowserExports
         }
     }
 
-#if PODISH_QUALIFICATION
-    [JSExport]
-#endif
-    public static unsafe string CopyTailnetStats()
+    // Not a JS export: PollTailnetRelay already returns these stats, and keeping
+    // the name out of the export table lets the Release scan prove the data plane
+    // is absent without a false positive from guest-path logging.
+    internal static unsafe string CopyTailnetStats()
     {
         if (_tailnetHandle == 0) return "{\"ready\":false,\"error\":\"no relay\"}";
         byte[] data = new byte[4096];

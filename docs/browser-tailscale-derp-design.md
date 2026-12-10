@@ -3166,15 +3166,35 @@ namespace 用宿主 socket 承载 guest egress，缺 `AID_INET` 的进程因此�
 `RunTunnelPump`、`RunTunnelSelfTest`、`RunNetnsDnsSelfTest`、`RunControlCodecSelfTest`、
 `RunWireGuardSelfTest`、两个 DERP probe，以及 tailnet 数据面
 `PrepareTailnetDataPlane`/`PrepareTailnetExitDataPlane`/`PollTailnetRelay`/
-`StopTailnetDataPlane`/`CopyTailnetStats`。真实 guest 需要的非阻塞 `Step`/路由路径
+`StopTailnetDataPlane`。真实 guest 需要的非阻塞 `Step`/路由路径
 不受影响（`StepTailnet`、`ServiceTailnetGuest` 未加门）。JS 侧 `startTailnetRelay`
 先调用始终导出的 `QualificationToolsEnabled()`，Release 下直接抛
 `requires a qualification build (-p:PodishQualificationTools=true)`。
+
+决策记录（用户确认，2026-12-11）：**Tailnet 数据面按最小合入，只在 qualification 构建里
+存在，Release 一律拒绝建立数据面。** 具体四条：
+
+1. Release 不含 relay/DERP/WG/pump/self-test 入口；`startTailnetRelay` 等调用得到明确
+   错误（`requires a qualification build (-p:PodishQualificationTools=true)`）。
+2. Release 里 `StartAndroidDevice` 的普通 Android 启动不受影响：它不依赖这些入口，
+   也不需要 tailnet DNS；设备按 profile 自己的 DNS 配置启动。
+3. 重开（放回 Release）的条件是三者齐备：packet filter（ACL 语义）、保留控制更新通道
+   （不再"交完 netmap 快照就 `control.stop()`"）、撤权/失效时停止转发。三者缺一不可。
+4. 当前快照语义 `Stale:false` 是**资格环境的简化**（快照即视为新鲜），不是产品语义；
+   它不能替代第 3 条的撤权与失效处理。
 
 发布前检查：`Podish.Browser/scripts/check_release_exports.py` 解析每个 wasm 的 export
 section，出现任一上述名字即失败；`shared_toolchain.py publish` 在**非**
 `--qualification` 发布中自动运行它。runbook 与 `tests/tailnet/README.md` 的 harness
 发布命令已改为 `--qualification`，并写明 Release 不含这些入口。
+
+并行工作（Tailnet DNS / MagicDNS，另一位 agent）同样属于 tailnet 接入：其
+`CopyControlDns`（JSExport）、`TailnetDnsServers()` 与 `StartAndroidDevice` 的 DNS 参数
+已用**同一个** `PODISH_QUALIFICATION` 开关门控——Release 不导出 `CopyControlDns`、不把
+`100.100.100.100` 传给 guest；Rust 侧 responder 只在 tunnel namespace 内存在，而 Release
+不建立该数据面。`check_release_exports.py` 的禁止名单也加入了 `CopyControlDns`，防止
+将来遗漏。该 DNS 代码属于另一位 agent 的未提交工作，我只补门控、未删除、也未替它提交；
+门控补丁留档在 `artifacts/evidence/p0-2/tailnet-dns-qualification-gate.patch`。
 
 ### 18.3 持久 `/data` 关闭与"已保留"（P0-3）
 

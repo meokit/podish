@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 FORBIDDEN = {
+    "CopyControlDns",
     "RunControlCodecSelfTest",
     "RunDerpTransportProbe",
     "RunDerpSessionProbe",
@@ -16,7 +17,6 @@ FORBIDDEN = {
     "PrepareTailnetExitDataPlane",
     "PollTailnetRelay",
     "StopTailnetDataPlane",
-    "CopyTailnetStats",
 }
 
 
