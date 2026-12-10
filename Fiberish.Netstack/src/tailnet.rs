@@ -791,6 +791,7 @@ pub unsafe extern "C" fn fiber_tailnet_create_exit(
 }
 /// Copy the resolver snapshot built from this netmap (MagicDNS name table and
 /// forwarding resolvers). It contains no credentials and no packet data.
+#[cfg(feature = "qualification")]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_tailnet_dns_copy(
     h: usize,
@@ -810,6 +811,18 @@ pub unsafe extern "C" fn fiber_tailnet_dns_copy(
         std::ptr::copy_nonoverlapping(tailnet.dns.as_ptr(), out, tailnet.dns.len());
     }
     0
+}
+
+#[cfg(not(feature = "qualification"))]
+#[no_mangle]
+pub unsafe extern "C" fn fiber_tailnet_dns_copy(
+    _h: usize,
+    _out: *mut u8,
+    _cap: usize,
+    _written: *mut usize,
+) -> i32 {
+    // The relay snapshot is qualification-only; Release refuses to expose it.
+    crate::ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]

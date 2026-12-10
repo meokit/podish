@@ -37,6 +37,7 @@ pub(crate) const ERR_WOULD_BLOCK: i32 = -4;
 const ERR_PROTOCOL: i32 = -5;
 pub(crate) const ERR_ADDR_IN_USE: i32 = -6;
 pub(crate) const ERR_MSG_SIZE: i32 = -7;
+pub(crate) const ERR_NOT_SUPPORTED: i32 = -95;
 
 #[derive(Clone)]
 enum SocketObject {
@@ -847,6 +848,7 @@ pub extern "C" fn fiber_netns_poll(handle: u64, now_millis: i64, out_next_poll_m
 /// # Safety
 /// For a non-null `config` and a nonzero length, the caller must provide `len`
 /// readable bytes for the duration of the call.
+#[cfg(feature = "qualification")]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_netns_dns_configure(
     handle: u64,
@@ -868,6 +870,7 @@ pub unsafe extern "C" fn fiber_netns_dns_configure(
 ///
 /// # Safety
 /// `out`/`written` follow the same copy contract as the other `*_copy` exports.
+#[cfg(feature = "qualification")]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_netns_dns_stats(
     handle: u64,
@@ -894,6 +897,28 @@ pub unsafe extern "C" fn fiber_netns_dns_stats(
         0
     })
     .unwrap_or_else(|rc| rc)
+}
+
+#[cfg(not(feature = "qualification"))]
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_dns_configure(
+    _handle: u64,
+    _config: *const u8,
+    _len: usize,
+) -> i32 {
+    // Release/netstack builds refuse the qualification-only tailnet resolver.
+    ERR_NOT_SUPPORTED
+}
+
+#[cfg(not(feature = "qualification"))]
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_dns_stats(
+    _handle: u64,
+    _out: *mut u8,
+    _cap: usize,
+    _written: *mut usize,
+) -> i32 {
+    ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]

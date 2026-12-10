@@ -78,7 +78,9 @@
     <PropertyGroup>
         <NetstackRustToolchain Condition="'$(NetstackRustToolchain)' == ''">stable</NetstackRustToolchain>
         <NetstackWasmManifest>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '../Fiberish.Netstack/Cargo.toml'))</NetstackWasmManifest>
-        <NetstackWasmNativeDir>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', 'obj', 'netstack-wasm', '$(NetstackRustToolchain)'))</NetstackWasmNativeDir>
+        <NetstackQualificationSuffix Condition="'$(PodishQualificationTools)' == 'true'">-qualification</NetstackQualificationSuffix>
+        <NetstackQualificationArg Condition="'$(PodishQualificationTools)' == 'true'">--qualification</NetstackQualificationArg>
+        <NetstackWasmNativeDir>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', 'obj', 'netstack-wasm', '$(NetstackRustToolchain)$(NetstackQualificationSuffix)'))</NetstackWasmNativeDir>
         <NetstackWasmArchive>$(NetstackWasmNativeDir)/wasm32-unknown-emscripten/release/libfiberish_netstack.a</NetstackWasmArchive>
     </PropertyGroup>
     <ItemGroup>
@@ -89,7 +91,7 @@
     <Target Name="BuildNetstackWasm" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'"
             Inputs="@(NetstackWasmSource);scripts/build_netstack_wasm.py;$(MSBuildProjectFullPath);$(EmscriptenSdkToolsPath)/emscripten/emcc;$(PodishSharedToolchainRoot)/toolchain-manifest.json"
             Outputs="$(NetstackWasmArchive)">
-        <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/scripts/build_netstack_wasm.py&quot; --manifest &quot;$(NetstackWasmManifest)&quot; --target-dir &quot;$(NetstackWasmNativeDir)&quot; --toolchain &quot;$(NetstackRustToolchain)&quot; --emscripten-sdk &quot;$(EmscriptenSdkToolsPath)&quot; --node &quot;$(EmscriptenNodeToolsPath)/bin/node&quot; --cache &quot;$(WasmCachePath)&quot;"/>
+        <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/scripts/build_netstack_wasm.py&quot; --manifest &quot;$(NetstackWasmManifest)&quot; --target-dir &quot;$(NetstackWasmNativeDir)&quot; --toolchain &quot;$(NetstackRustToolchain)&quot; $(NetstackQualificationArg) --emscripten-sdk &quot;$(EmscriptenSdkToolsPath)&quot; --node &quot;$(EmscriptenNodeToolsPath)/bin/node&quot; --cache &quot;$(WasmCachePath)&quot;"/>
     </Target>
 
     <ItemGroup>

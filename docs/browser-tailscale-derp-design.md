@@ -3356,3 +3356,41 @@ exitIpRx=0`；选中出口时 `forwarded=13, upstreamAnswers=13`，官方 exit �
   截断为 `TC=1`。
 - 只处理单 question 的查询；畸形查询返回 FORMERR。每个 namespace 最多
   8 个并发转发，超时 2 s、重试 1 次。
+
+### 19.4 资格开关与重新开放条件
+
+Tailnet DNS 属于 tailnet 数据面，因此与 relay 共用同一个编译开关：
+
+- MSBuild 属性 `PodishQualificationTools`，默认 `false`；为 `true` 时定义
+  `PODISH_QUALIFICATION`，并给 Rust netstack 传 Cargo feature `qualification`。
+- `CopyControlDns`、`RunNetnsDnsSelfTest`、`PrepareTailnet*`、`PollTailnetRelay`、
+  `StopTailnetDataPlane` 等只在 `PODISH_QUALIFICATION` 下带 `[JSExport]`；
+  Release 的 `check_release_exports.py` 扫描 webcil/assembly，确认这些名字不存在。
+- Rust 侧 `fiber_netns_dns_configure`/`fiber_netns_dns_stats`/`fiber_tailnet_dns_copy`
+  在未启用 `qualification` 时返回 `-95`（ENOTSUP），不解析、不安装 resolver。
+- 资格构建使用独立的 Cargo 输出目录
+  `obj/netstack-wasm/<toolchain>-qualification`，避免 Release 复用带 DNS 的静态库。
+- `worker-client.js` 在建立 relay 前调用 `QualificationToolsEnabled`；Release 直接
+  拒绝，不会创建数据面。
+
+Release 实测（`artifacts/evidence/release-dns-gate/result.json`）：
+
+```text
+qualification=false
+CopyControlDns            -> Unknown BrowserExports method
+RunNetnsDnsSelfTest       -> Unknown BrowserExports method
+PrepareTailnetDataPlane   -> Unknown BrowserExports method
+PrepareTailnetExitDataPlane -> Unknown BrowserExports method
+PollTailnetRelay          -> Unknown BrowserExports method
+StopTailnetDataPlane      -> Unknown BrowserExports method
+```
+
+普通 `StartAndroidDevice` 不经过这些入口；没有 tailnet 时 `AndroidDeviceConfig`
+不会追加 `androidboot.redroid_net_ndns/...dns1`，仍使用镜像原有的静态默认值。
+Rust 无 feature 的单元测试也直接断言三个 DNS 入口返回 `-95`。
+
+**重新开放条件**（三项都完成前保持 qualification-only）：
+
+1. tailnet ACL / packet filter 以及 guest 侧路由撤权语义；
+2. 控制面 netmap delta、节点/路由删除与持续更新通道（当前只接受首个快照）；
+3. 撤权后立即停止转发（包括已建立的 exit flow、MagicDNS 名字和转发 socket 状态）。

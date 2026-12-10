@@ -722,6 +722,7 @@ mod tests {
         (rc == 0).then(|| (buf[..read].to_vec(), remote, port))
     }
 
+    #[cfg(feature = "qualification")]
     #[test]
     fn namespace_delivers_magic_answers_to_the_guest_socket() {
         let cfg = snapshot();
@@ -780,6 +781,7 @@ mod tests {
         assert_eq!(crate::fiber_netns_destroy(ns), 0);
     }
 
+    #[cfg(feature = "qualification")]
     #[test]
     fn namespace_forwards_and_rewrites_the_upstream_answer() {
         let cfg = snapshot();
@@ -847,6 +849,29 @@ mod tests {
         assert_eq!(&reply[0..2], &[0x22, 0x22]);
         assert_eq!(&reply[reply.len() - 4..], &[93, 184, 216, 34]);
         assert_eq!(crate::fiber_socket_close(ns, socket), 0);
+        assert_eq!(crate::fiber_netns_destroy(ns), 0);
+    }
+
+    #[cfg(not(feature = "qualification"))]
+    #[test]
+    fn release_build_rejects_tailnet_dns_entry_points() {
+        let cfg = snapshot();
+        let ns = crate::fiber_netns_create_tunnel(0x0a580002, 24, 1280);
+        assert_ne!(ns, 0);
+        assert_eq!(
+            unsafe { crate::fiber_netns_dns_configure(ns, cfg.as_ptr(), cfg.len()) },
+            crate::ERR_NOT_SUPPORTED
+        );
+        let mut out = [0u8; 8];
+        let mut written = 0;
+        assert_eq!(
+            unsafe { crate::fiber_netns_dns_stats(ns, out.as_mut_ptr(), out.len(), &mut written) },
+            crate::ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            unsafe { crate::tailnet::fiber_tailnet_dns_copy(1, out.as_mut_ptr(), out.len(), &mut written) },
+            crate::ERR_NOT_SUPPORTED
+        );
         assert_eq!(crate::fiber_netns_destroy(ns), 0);
     }
 

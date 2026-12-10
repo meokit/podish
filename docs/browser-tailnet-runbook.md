@@ -425,10 +425,13 @@ firewall or an implementation of tailnet ACLs.
   revocation propagation, automatic reconnect/backoff, key rotation,
   and exit failover are not complete. Restart the explicit session with
   a fresh map to change the selection.
-- **Tailnet DNS configuration is not implemented** (including MagicDNS,
-  split DNS and Android resolver provisioning). Only the direct guest
-  UDP DNS query to 8.8.8.8 was tested; the Android resolver's behavior
-  through an exit node has not been qualified.
+- **Tailnet DNS is IPv4/MagicDNS-only.** The qualification-only relay now
+  installs `100.100.100.100` inside the tunnel and the guest resolver reaches
+  it through Android's static link properties (see design §19). Public names
+  are forwarded to the netmap resolver through the selected exit; without an
+  exit they fail closed while tailnet names still resolve. Split-DNS routes,
+  search-domain provisioning, `proxied` ACL semantics, IPv6/AAAA forwarding,
+  DoT/DoH and TCP DNS fallback are not implemented.
 - **Guest application HTTPS/WebView is blocked.** The complete Android
   framework now boots in Browser and its own traffic traverses the exit
   (section 5), but WebView cannot instantiate because the Browser boot
