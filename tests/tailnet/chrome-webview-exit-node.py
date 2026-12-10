@@ -127,7 +127,9 @@ head -6 /data/local/tmp/wv-nc-out.txt | while IFS= read -r l; do k "NC|$l"; done
 # then fails with a connection reset that looks like a transport bug. Log the
 # addresses the guest actually gets, next to the literal-IP control above.
 k "RESOLVE_BEGIN"
-for name in example.com www.google.com; do
+for u in 'SITE1' 'SITE2'; do
+    hostport=${u#*://}
+    name=${hostport%%/*}
     k "RESOLVE|$name|$(ping -c 1 -W 2 "$name" 2>&1 | grep -m1 -E 'PING |unknown host')"
 done
 k "RESOLVE_END"
@@ -233,6 +235,19 @@ k "FOCUS2 window=$(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocu
 logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|SIGABRT|FATAL|setresgid|chromium|AwContents|cr_' | tail -40 |
     while IFS= read -r l; do k "LOG2|$l"; done
 k "ERR2_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
+
+# Same-boot retry for site 2. Site 1 has shown a transient first-navigation
+# transport abort; the second site is retried the same way so a failure there
+# cannot be mistaken for a permanent result.
+logcat -c 2>/dev/null
+k "RETRY2_BEGIN load=$(cat /proc/loadavg) partial=$(dumpsys connectivity 2>/dev/null | grep -c PARTIAL_CONNECTIVITY)"
+am start -W -a android.intent.action.VIEW -d 'SITE2' 2>&1 | while IFS= read -r l; do k "RETRY2|$l"; done
+k "RETRY2_END"
+sleep 45
+k "RETRY2_FOCUS window=$(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp' | tr '\n' ' ')"
+logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|ssl_client|chromium|cr_' | tail -30 |
+    while IFS= read -r l; do k "RLOG2|$l"; done
+k "RETRY2_ERR_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
 # PEER_SITE
 k "PROBE_DONE"
 """
@@ -279,7 +294,8 @@ logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|ssl_client|chromium' | tail
 k "IPHTTP_ERR_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
 """
 
-PROBE_SH = PROBE_SH.replace("'SITE1'", f"'{SITE1}'").replace("'SITE2'", f"'{SITE2}'")
+# Site substitution happens in make_fixture: site 2 is selectable because the
+# reachability of a given origin differs per exit network.
 
 PROBE_RC = """service podish_wv_probe /system/bin/sh /system/bin/podish-wv-probe.sh
     user root
@@ -486,7 +502,7 @@ def without_unavailable_feature(text, feature):
 
 
 def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_only=False,
-                 hwc_so=None, webview_provider=None, peer_url="", http_ip_url=""):
+                 hwc_so=None, webview_provider=None, peer_url="", http_ip_url="", site2=SITE2):
     """Append one diagnostic layer: the probe service, plus what the image lacks."""
     archive = out / "diagnostic.tar"
     contents = {}
@@ -519,6 +535,7 @@ def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_on
         script = (DISPLAY_PROBE_SH if display_only else PROBE_SH)
         # Splice the optional peer-URL block in first, then substitute its URL:
         # the other order leaves the literal placeholder inside the block.
+        script = script.replace("'SITE1'", f"'{SITE1}'").replace("'SITE2'", f"'{site2}'")
         script = script.replace("# PEER_SITE\n", PEER_SH if peer_url else "")
         script = script.replace("'PEER'", f"'{peer_url}'")
         script = script.replace("# IPHTTP_SITE\n", IPHTTP_SH if http_ip_url else "")
@@ -617,6 +634,8 @@ def main():
                    help="built Wayland HWC HAL to inject at /vendor/lib64/hw/hwcomposer.podish.so")
     p.add_argument("--webview-provider", type=Path, default=WEBVIEW_PROVIDER,
                    help="provider tree from android/extract-webview-provider.py")
+    p.add_argument("--site2", default=SITE2,
+                   help="second public site; the default origin is unreachable from some exit networks")
     p.add_argument("--peer-url", default="",
                    help="tailnet HTTP URL opened as a third site; the fixture logs the request it receives")
     p.add_argument("--http-ip-url", default="",
@@ -641,7 +660,7 @@ def main():
             p.error(f"missing {required}: {hint}")
     fixture, overlay = make_fixture(a.android_image, a.out, a.with_webview, a.hw_timeout_multiplier,
                                     a.display_only, a.hwc_so, a.webview_provider, a.peer_url,
-                                    a.http_ip_url)
+                                    a.http_ip_url, a.site2)
     public = auth = ""
     if not a.display_only:
         ctx = ssl.create_default_context(cafile=str(STATE / "cert.pem"))
@@ -682,7 +701,7 @@ def main():
             pass
 
     result = {"mode": a.mode, "withWebview": a.with_webview,
-              "sites": [] if a.display_only else [x for x in (SITE1, SITE2, a.peer_url) if x],
+              "sites": [] if a.display_only else [x for x in (SITE1, a.site2, a.peer_url) if x],
               "displayOnly": a.display_only, "query": a.query, "image": str(a.android_image),
               "overlay": overlay, "shots": []}
     with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(a.wwwroot))) as server, \
@@ -754,6 +773,9 @@ def main():
                     if "RETRY_BEGIN" in line:
                         now0 = time.monotonic()
                         schedule += [(now0 + d, f"retry-{int(d)}s") for d in (10, 30, 55)]
+                    if "RETRY2_BEGIN" in line:
+                        now0 = time.monotonic()
+                        schedule += [(now0 + d, f"retry2-{int(d)}s") for d in (10, 30, 55)]
                     if "IPHTTP_BEGIN" in line:
                         now0 = time.monotonic()
                         schedule += [(now0 + d, f"iphttp-{int(d)}s") for d in (10, 30)]
