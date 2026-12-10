@@ -54,6 +54,23 @@ impl TunnelDevice {
         self.tx.front().map(Vec::as_slice)
     }
 
+    /// Queue a complete IPv4 packet for the host. Used only by the virtual
+    /// resolver's bounded retransmissions; the queue cap is the existing one.
+    pub(crate) fn enqueue_tx(&mut self, packet: &[u8]) -> Result<(), i32> {
+        if packet.len() < 20 || packet.len() > self.mtu || self.tx.len() >= QUEUE_CAPACITY {
+            return Err(ERR_WOULD_BLOCK);
+        }
+        self.tx.push_back(packet.to_vec());
+        Ok(())
+    }
+
+    /// Replace the front egress packet after a resolver rewrite.
+    pub(crate) fn replace_front(&mut self, packet: Vec<u8>) {
+        if let Some(front) = self.tx.front_mut() {
+            *front = packet;
+        }
+    }
+
     /// Returns whether draining this packet released TX backpressure.
     pub(crate) fn drain_tx(&mut self) -> bool {
         let was_full = self.tx.len() >= QUEUE_CAPACITY;

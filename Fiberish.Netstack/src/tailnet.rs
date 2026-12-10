@@ -4,7 +4,8 @@ use crate::{
     control::relay_snapshot,
     derp::{decode, HEADER_LEN, MAX_PAYLOAD},
     derp_session::{Event, Session},
-    fiber_netns_get_ipv4, fiber_netns_poll, fiber_netns_tunnel_rx, fiber_netns_tunnel_tx,
+    fiber_netns_dns_configure, fiber_netns_get_ipv4, fiber_netns_poll, fiber_netns_tunnel_rx,
+    fiber_netns_tunnel_tx,
     wg::Peer,
 };
 use serde_json::{json, Value};
@@ -82,6 +83,7 @@ struct Counters {
     peer_gone: u64,
     peer_not_here: u64,
     no_route: u64,
+    no_route_first: Option<u32>,
     invalid: u64,
     non_wg: u64,
     expired: u64,
@@ -107,6 +109,8 @@ struct Tailnet {
     ingress: Vec<u8>,
     egress: Vec<u8>,
     incoming: VecDeque<(Vec<u8>, bool)>,
+    dns: Vec<u8>,
+    dns_installed: bool,
     next_tick: i64,
     counters: Counters,
 }
@@ -201,6 +205,8 @@ impl Tailnet {
             ingress: vec![],
             egress: vec![],
             incoming: VecDeque::new(),
+            dns: dns_snapshot(map, self_ip),
+            dns_installed: false,
             next_tick: 0,
             counters: Counters::default(),
         })
@@ -394,6 +400,15 @@ impl Tailnet {
                 }
                 self.guest = Some((ns, ip));
             }
+            if !self.dns_installed {
+                // MagicDNS is local to the namespace; public names still follow
+                // the same exit route as any other guest UDP flow.
+                let rc = unsafe { fiber_netns_dns_configure(ns, self.dns.as_ptr(), self.dns.len()) };
+                if rc != 0 {
+                    return Err("virtual DNS install");
+                }
+                self.dns_installed = true;
+            }
         }
         self.exit_flows
             .retain(|_, last| now.saturating_sub(*last) < EXIT_FLOW_IDLE_MS);
@@ -448,6 +463,7 @@ impl Tailnet {
             }
             let Some((idx, bits)) = self.route_match(dst) else {
                 self.counters.no_route += 1;
+                self.counters.no_route_first.get_or_insert(dst);
                 continue;
             };
             let exit = bits == 0;
@@ -532,6 +548,20 @@ impl Tailnet {
     }
     fn stats(&self) -> Vec<u8> {
         let c = &self.counters;
+        let mut dns_buf = [0u8; 1024];
+        let mut dns_written = 0;
+        let dns = self
+            .guest
+            .filter(|_| self.dns_installed)
+            .and_then(|(ns, _)| {
+                let rc = unsafe {
+                    crate::fiber_netns_dns_stats(ns, dns_buf.as_mut_ptr(), dns_buf.len(), &mut dns_written)
+                };
+                (rc == 0)
+                    .then(|| serde_json::from_slice::<Value>(&dns_buf[..dns_written]).ok())
+                    .flatten()
+            })
+            .unwrap_or_else(|| json!({"enabled":false}));
         json!({"ready":self.ready,"error":self.failed,"selfIpv4":Ipv4Addr::from(self.self_ip).to_string(),
             "peers":self.peers.len(),"queued":self.queued(),"peakQueue":c.peak_queue,"pendingRx":self.incoming.len(),
             "derpSend":c.derp_send,"derpRecv":c.derp_recv,"notePreferred":c.preferred,
@@ -539,11 +569,65 @@ impl Tailnet {
             "peerGone":c.peer_gone,"peerNotHere":c.peer_not_here,
             "lastPeerGoneKey":self.peer_gone_key.map(|k|format!("nodekey:{}",k.iter().map(|b|format!("{b:02x}")).collect::<String>())),
             "lastPeerGoneReason":self.peer_gone_reason,"noRoute":c.no_route,"invalid":c.invalid,
-            "nonWg":c.non_wg,"expired":c.expired,"queueRejected":c.queue_rejected,
+            "nonWg":c.non_wg,"noRouteFirst":c.no_route_first.map(|ip|Ipv4Addr::from(ip).to_string()),
+            "expired":c.expired,"queueRejected":c.queue_rejected,
             "rxBackpressure":c.rx_backpressure,"engineErrors":c.engine_errors,
             "exitNodeKey":self.exit_peer.map(|i|format!("nodekey:{}",self.peers[i].key.iter().map(|b|format!("{b:02x}")).collect::<String>())),
-            "exitIpTx":c.exit_ip_tx,"exitIpRx":c.exit_ip_rx,"exitFlowRejected":c.exit_flow_rejected,"exitFlows":self.exit_flows.len()}).to_string().into_bytes()
+            "exitIpTx":c.exit_ip_tx,"exitIpRx":c.exit_ip_rx,"exitFlowRejected":c.exit_flow_rejected,"exitFlows":self.exit_flows.len(),
+            "dnsInstalled":self.dns_installed,"dnsBytes":self.dns.len(),"dns":dns}).to_string().into_bytes()
     }
+}
+
+/// Builds the snapshot consumed by the namespace resolver: netmap DNS fields plus
+/// every peer alias and its primary IPv4. Peers from other DERP regions are included:
+/// MagicDNS is name resolution, not a route grant.
+fn dns_snapshot(map: &Value, self_ip: u32) -> Vec<u8> {
+    let dns = &map["DNS"];
+    let nameservers: Vec<&str> = dns["Nameservers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let mut peers = Vec::new();
+    for peer in map["Peers"].as_array().into_iter().flatten() {
+        let ipv4 = peer["Addresses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str())
+            .filter_map(Prefix::parse)
+            .find(|p| p.bits == 32)
+            .map(|p| Ipv4Addr::from(p.network).to_string());
+        let Some(ipv4) = ipv4 else {
+            continue;
+        };
+        let mut names = Vec::new();
+        for key in ["Name", "Hostname", "DNSName"] {
+            if let Some(name) = peer[key].as_str().filter(|n| !n.is_empty()) {
+                names.push(name);
+            }
+        }
+        if !names.is_empty() {
+            peers.push(json!({"Names":names,"IPv4":ipv4}));
+        }
+    }
+    let self_name = map["Node"]["Name"]
+        .as_str()
+        .or_else(|| map["Node"]["Hostname"].as_str())
+        .unwrap_or("");
+    json!({
+        "Present":dns["MagicDNS"].as_bool().unwrap_or(false) || !nameservers.is_empty(),
+        "MagicDNS":dns["MagicDNS"].as_bool().unwrap_or(false),
+        "Proxied":dns["Proxied"].as_bool().unwrap_or(false),
+        "BaseDomain":dns["BaseDomain"].as_str().unwrap_or(""),
+        "Domains":dns["Domains"],
+        "Nameservers":nameservers,
+        "Self":{"Name":self_name,"IPv4":Ipv4Addr::from(self_ip).to_string()},
+        "Peers":peers,
+    })
+    .to_string()
+    .into_bytes()
 }
 
 // Default exit scope is public IPv4 only. Explicit authorized non-default
@@ -705,6 +789,29 @@ pub unsafe extern "C" fn fiber_tailnet_create_exit(
         .map(|p| Box::into_raw(Box::new(p)) as usize)
         .unwrap_or(0)
 }
+/// Copy the resolver snapshot built from this netmap (MagicDNS name table and
+/// forwarding resolvers). It contains no credentials and no packet data.
+#[no_mangle]
+pub unsafe extern "C" fn fiber_tailnet_dns_copy(
+    h: usize,
+    out: *mut u8,
+    cap: usize,
+    written: *mut usize,
+) -> i32 {
+    if h == 0 || written.is_null() || (cap > 0 && out.is_null()) {
+        return -1;
+    }
+    let tailnet = &*(h as *const Tailnet);
+    *written = tailnet.dns.len();
+    if tailnet.dns.len() > cap {
+        return -2;
+    }
+    if !tailnet.dns.is_empty() {
+        std::ptr::copy_nonoverlapping(tailnet.dns.as_ptr(), out, tailnet.dns.len());
+    }
+    0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn fiber_tailnet_destroy(h: usize) {
     if h != 0 {
@@ -799,6 +906,32 @@ mod tests {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         )
+    }
+
+    #[test]
+    fn dns_snapshot_carries_netmap_aliases_and_resolvers() {
+        let map = serde_json::json!({
+            "Node":{"Name":"guest.podish.test.","Hostname":"guest",
+                "Addresses":["100.64.0.2/32"]},
+            "DNS":{"Present":true,"MagicDNS":true,"Proxied":true,"BaseDomain":"podish.test",
+                "Domains":["podish.test"],"Nameservers":["8.8.8.8"]},
+            "Peers":[{"Name":"podish-official-echo.podish.test.","Hostname":"podish-official-echo",
+                "Addresses":["100.64.0.9/32","fd7a:115c:a1e0::9/128"]},
+                {"Name":"no-ipv4.podish.test.","Addresses":["fd7a:115c:a1e0::a/128"]}]
+        });
+        let dns = dns_snapshot(&map, 0x6440_0002);
+        let dns: Value = serde_json::from_slice(&dns).unwrap();
+        assert_eq!(dns["Present"], true);
+        assert_eq!(dns["BaseDomain"], "podish.test");
+        assert_eq!(dns["Nameservers"], serde_json::json!(["8.8.8.8"]));
+        assert_eq!(dns["Self"]["IPv4"], "100.64.0.2");
+        assert_eq!(dns["Self"]["Name"], "guest.podish.test.");
+        assert_eq!(dns["Peers"].as_array().unwrap().len(), 1);
+        assert_eq!(dns["Peers"][0]["IPv4"], "100.64.0.9");
+        assert_eq!(dns["Peers"][0]["Names"][0], "podish-official-echo.podish.test.");
+        // The snapshot is directly consumable by the namespace resolver.
+        let parsed = crate::dns::DnsConfig::parse(dns.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.lookup("podish-official-echo"), crate::dns::Lookup::Address(0x6440_0009));
     }
 
     #[test]

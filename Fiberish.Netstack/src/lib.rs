@@ -16,6 +16,7 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndp
 
 mod control;
 mod derp;
+mod dns;
 mod derp_session;
 mod tailnet;
 mod tunnel;
@@ -25,17 +26,17 @@ use tunnel::TunnelDevice;
 type NotifyCallback = extern "C" fn(usize);
 
 const TCP_BUFFER_SIZE: usize = 16 * 1024;
-const UDP_BUFFER_SIZE: usize = 16 * 1024;
+pub(crate) const UDP_BUFFER_SIZE: usize = 16 * 1024;
 const UDP_METADATA_COUNT: usize = 16;
 const MIN_SOCKET_BUFFER_SIZE: usize = 1024;
 const MAX_SOCKET_BUFFER_SIZE: usize = 16 * 1024 * 1024;
-const ERR_INVALID_ARG: i32 = -1;
+pub(crate) const ERR_INVALID_ARG: i32 = -1;
 const ERR_NOT_FOUND: i32 = -2;
 const ERR_INVALID_STATE: i32 = -3;
-const ERR_WOULD_BLOCK: i32 = -4;
+pub(crate) const ERR_WOULD_BLOCK: i32 = -4;
 const ERR_PROTOCOL: i32 = -5;
-const ERR_ADDR_IN_USE: i32 = -6;
-const ERR_MSG_SIZE: i32 = -7;
+pub(crate) const ERR_ADDR_IN_USE: i32 = -6;
+pub(crate) const ERR_MSG_SIZE: i32 = -7;
 
 #[derive(Clone)]
 enum SocketObject {
@@ -86,10 +87,10 @@ enum NamespaceDevice {
     Tunnel(TunnelDevice),
 }
 
-struct NamespaceState {
-    iface: Interface,
+pub(crate) struct NamespaceState {
+    pub(crate) iface: Interface,
     device: NamespaceDevice,
-    sockets: SocketSet<'static>,
+    pub(crate) sockets: SocketSet<'static>,
     ipv4_be: u32,
     prefix_len: u8,
     next_ephemeral_port: u16,
@@ -100,7 +101,8 @@ struct NamespaceState {
     tcp_accepted_ports: HashMap<u16, u32>,
     udp_ports: HashMap<u16, u32>,
     icmp_idents: HashSet<u16>,
-    all_ports: HashMap<u16, u32>,
+    pub(crate) all_ports: HashMap<u16, u32>,
+    pub(crate) dns: Option<Box<dns::DnsService>>,
     closing_streams: Vec<ClosingStreamEntry>,
     multicast_refs: HashMap<u32, u32>,
     objects: HashMap<u64, SocketObject>,
@@ -166,6 +168,7 @@ fn new_namespace(iface: Interface, device: NamespaceDevice, ipv4_be: u32, prefix
         udp_ports: HashMap::new(),
         icmp_idents: HashSet::new(),
         all_ports: HashMap::new(),
+        dns: None,
         closing_streams: Vec::new(),
         multicast_refs: HashMap::new(),
         objects: HashMap::new(),
@@ -363,13 +366,29 @@ fn with_namespace<R>(ns_handle: u64, f: impl FnOnce(&mut NamespaceState) -> R) -
 }
 
 fn poll_namespace(state: &mut NamespaceState, now: Instant) {
+    let now_ms = now.total_millis();
+    state.last_poll_ms = Some(now_ms);
+    // Resolver timers run before the interface poll so a retry leaves in this
+    // cycle and a timeout reply is delivered by it. No DNS socket or address is
+    // involved; both directions are packet-level.
+    let mut dns_progress = false;
+    if let Some(dns) = state.dns.as_mut() {
+        let (ingress, egress) = dns.step(now_ms);
+        dns_progress = !ingress.is_empty() || !egress.is_empty();
+        if let NamespaceDevice::Tunnel(device) = &mut state.device {
+            for packet in ingress {
+                dns_progress |= device.enqueue_rx(&packet).is_ok();
+            }
+            for packet in egress {
+                let _ = device.enqueue_tx(&packet);
+            }
+        }
+    }
     let poll_res = match &mut state.device {
         NamespaceDevice::Loopback(device) => state.iface.poll(now, device, &mut state.sockets),
         NamespaceDevice::Tunnel(device) => state.iface.poll(now, device, &mut state.sockets),
     };
-    let mut changed = !matches!(poll_res, smoltcp::iface::PollResult::None);
-    let now_ms = now.total_millis();
-    state.last_poll_ms = Some(now_ms);
+    let mut changed = dns_progress || !matches!(poll_res, smoltcp::iface::PollResult::None);
 
     let listener_handles: Vec<u64> = state
         .objects
@@ -675,14 +694,27 @@ pub unsafe extern "C" fn fiber_netns_tunnel_rx(handle: u64, packet: *const u8, l
         return ERR_INVALID_ARG;
     }
     with_tunnel(handle, |state| {
-        let NamespaceDevice::Tunnel(device) = &mut state.device else {
+        if let NamespaceDevice::Tunnel(device) = &state.device {
+            if let Err(rc) = device.check_rx_len(len) {
+                return rc;
+            }
+        } else {
             return ERR_INVALID_STATE;
-        };
-        if let Err(rc) = device.check_rx_len(len) {
-            return rc;
         }
         let bytes = unsafe { std::slice::from_raw_parts(packet, len) };
-        match device.enqueue_rx(bytes) {
+        // An upstream answer for a tracked forward is rewritten to the MagicDNS
+        // endpoint and delivered through ingress; the original is dropped.
+        let rewritten = state.dns.as_mut().and_then(|dns| dns.handle_rx(bytes));
+        let result = {
+            let NamespaceDevice::Tunnel(device) = &mut state.device else {
+                return ERR_INVALID_STATE;
+            };
+            match rewritten {
+                Some(reply) => device.enqueue_rx(&reply),
+                None => device.enqueue_rx(bytes),
+            }
+        };
+        match result {
             Ok(()) => {
                 state.notify();
                 0
@@ -711,22 +743,60 @@ pub unsafe extern "C" fn fiber_netns_tunnel_tx(
     }
     unsafe { ptr::write(out_len, 0) };
     with_tunnel(handle, |state| {
-        let NamespaceDevice::Tunnel(device) = &mut state.device else {
-            return ERR_INVALID_STATE;
-        };
-        let Some(packet) = device.tx_front() else {
-            return 0;
-        };
-        let len = packet.len();
-        unsafe { ptr::write(out_len, len) };
-        if cap < len {
-            return ERR_MSG_SIZE;
+        // Consume bounded local DNS answers, then hand one packet to the host.
+        // A local answer is smaller than the query budget and cannot loop.
+        for _ in 0..8 {
+            let front = {
+                let NamespaceDevice::Tunnel(device) = &state.device else {
+                    return ERR_INVALID_STATE;
+                };
+                device.tx_front().map(<[u8]>::to_vec)
+            };
+            let Some(packet) = front else {
+                return 0;
+            };
+            let now = state.last_poll_ms.unwrap_or(0);
+            let action = state.dns.as_mut().map(|dns| dns.handle_tx(&packet, now));
+            match action {
+                Some(dns::TxAction::Local(reply)) => {
+                    let NamespaceDevice::Tunnel(device) = &mut state.device else {
+                        return ERR_INVALID_STATE;
+                    };
+                    device.drain_tx();
+                    if device.enqueue_rx(&reply).is_err() {
+                        return ERR_WOULD_BLOCK;
+                    }
+                    state.notify();
+                    continue;
+                }
+                Some(dns::TxAction::Pass(rewritten)) => {
+                    let NamespaceDevice::Tunnel(device) = &mut state.device else {
+                        return ERR_INVALID_STATE;
+                    };
+                    if rewritten != packet {
+                        device.replace_front(rewritten);
+                    }
+                }
+                None => {}
+            }
+            let NamespaceDevice::Tunnel(device) = &mut state.device else {
+                return ERR_INVALID_STATE;
+            };
+            let Some(packet) = device.tx_front() else {
+                return 0;
+            };
+            let len = packet.len();
+            unsafe { ptr::write(out_len, len) };
+            if cap < len {
+                return ERR_MSG_SIZE;
+            }
+            unsafe { ptr::copy_nonoverlapping(packet.as_ptr(), out, len) };
+            if device.drain_tx() {
+                state.notify();
+            }
+            return 1;
         }
-        unsafe { ptr::copy_nonoverlapping(packet.as_ptr(), out, len) };
-        if device.drain_tx() {
-            state.notify();
-        }
-        1
+        0
     })
 }
 
@@ -766,6 +836,61 @@ pub extern "C" fn fiber_netns_poll(handle: u64, now_millis: i64, out_next_poll_m
             unsafe { ptr::write(out_next_poll_millis, next) };
         }
 
+        0
+    })
+    .unwrap_or_else(|rc| rc)
+}
+
+/// Install the virtual tailnet resolver on a tunnel namespace. The JSON snapshot is
+/// the control summary extended with peer aliases; it never contains credentials.
+///
+/// # Safety
+/// For a non-null `config` and a nonzero length, the caller must provide `len`
+/// readable bytes for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_dns_configure(
+    handle: u64,
+    config: *const u8,
+    len: usize,
+) -> i32 {
+    if config.is_null() || len == 0 || len > 1 << 20 {
+        return ERR_INVALID_ARG;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(config, len) };
+    with_tunnel(handle, |state| match dns::configure(state, bytes) {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    })
+}
+
+/// Copy bounded resolver counters as JSON. Returns `-2` when the caller's buffer is
+/// too small and reports the required length through `written`.
+///
+/// # Safety
+/// `out`/`written` follow the same copy contract as the other `*_copy` exports.
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_dns_stats(
+    handle: u64,
+    out: *mut u8,
+    cap: usize,
+    written: *mut usize,
+) -> i32 {
+    if written.is_null() || (cap > 0 && out.is_null()) {
+        return ERR_INVALID_ARG;
+    }
+    with_namespace(handle, |state| {
+        let data = state
+            .dns
+            .as_ref()
+            .map(|d| d.stats().to_string())
+            .unwrap_or_else(|| "{\"enabled\":false}".to_owned());
+        unsafe { ptr::write(written, data.len()) };
+        if data.len() > cap {
+            return -2;
+        }
+        if !data.is_empty() {
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), out, data.len()) };
+        }
         0
     })
     .unwrap_or_else(|rc| rc)
