@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,6 +84,31 @@ func main() {
 		log.Fatal("tsnet up: ", err)
 	}
 	log.Printf("OFFICIAL_READY IPs=%v node=%v", state.TailscaleIPs, state.Self.PublicKey)
+	// A second listener inside the same tsnet node serves HTTP. The guest's
+	// WebView opens it and this process logs the request line and User-Agent,
+	// which is server-side proof that the request left the guest over the
+	// tailnet — independent of any screenshot or Chromium log.
+	httpLn, err := s.Listen("tcp", ":8080")
+	if err != nil {
+		log.Fatal("http listen: ", err)
+	}
+	defer httpLn.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		log.Printf("HTTP_RX method=%s uri=%q host=%q ua=%q remote=%v",
+			r.Method, r.RequestURI, r.Host, r.UserAgent(), r.RemoteAddr)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, "<!doctype html><meta charset=utf-8>"+
+			"<title>podish tailnet fixture</title>"+
+			"<h1>podish tailnet fixture</h1><p>request received</p>\n")
+	})
+	srv := &http.Server{Handler: mux, ErrorLog: log.New(os.Stderr, "http: ", 0)}
+	log.Printf("OFFICIAL_HTTP_READY port=8080 IPs=%v", state.TailscaleIPs)
+	go func() {
+		if err := srv.Serve(httpLn); err != nil {
+			log.Printf("http serve stopped: %v", err)
+		}
+	}()
 	ln, err := s.Listen("tcp", ":9000")
 	if err != nil {
 		log.Fatal("listen: ", err)

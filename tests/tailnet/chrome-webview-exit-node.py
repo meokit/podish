@@ -21,6 +21,7 @@ attribute a missing frame to the image instead of the network path.
 import argparse
 import functools
 from http.server import ThreadingHTTPServer
+import hashlib
 import io
 import json
 import os
@@ -44,9 +45,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from serve_browserwasm import CoopCoepHandler  # noqa: E402
 from fixture_state import STATE  # noqa: E402
 
-APK_DIR = ROOT / "artifacts/fixtures/webview-apks"
+# Built out of tree by android/build-wayland-hwc.sh; the browser-lite rootfs
+# does not ship it, and gpu_config.sh only selects the Wayland compositor when
+# this exact path exists.
+ARTIFACTS = Path(os.environ.get("PODISH_ARTIFACTS") or ROOT / "artifacts")
+HWC_SO = ARTIFACTS / "build/hwc/hwcomposer.podish.so"
+# Provider tree copied from the Native rootfs of the same AOSP build by
+# android/extract-webview-provider.py.
+WEBVIEW_PROVIDER = ARTIFACTS / "fixtures/webview-provider"
 SITE1 = "https://example.com/"
-SITE2 = "https://www.cloudflare.com/"
+SITE2 = "https://www.google.com/"
 
 # Runs as an Android init service. Every line goes to /dev/kmsg with a WVB|
 # prefix; the harness treats those lines as the guest transcript.
@@ -88,6 +96,13 @@ getprop 2>&1 | grep -i webview | while IFS= read -r l; do k "PROP|$l"; done
 k "PROP_END"
 k "TREE webview_dir=$(ls /system/product/app/webview 2>&1 | tr '\n' ' ')"
 k "TREE cacerts=$(ls /system/etc/security/cacerts 2>/dev/null | wc -l) browser_dir=$(ls /system/product/app/Browser2 2>&1 | tr '\n' ' ')"
+k "OAT webview=$(ls /system/product/app/webview/oat/arm64 2>&1 | tr '\n' ' ') browser2=$(ls /system/product/app/Browser2/oat/arm64 2>&1 | tr '\n' ' ')"
+k "FEATURE_COUNT $(pm list features 2>/dev/null | grep -c -i webview) ALL_FEATURES=$(pm list features 2>/dev/null | wc -l)"
+pm list features 2>/dev/null | grep -i webview | while IFS= read -r l; do k "FEATURE|$l"; done
+# A single /dev/kmsg line is capped, so summarise the product permission file
+# instead of echoing it: the count of removed features and whether the WebView
+# feature is still among them is the whole contract.
+k "PERM_PRODUCT unavailable=$(grep -c unavailable-feature /vendor/etc/permissions/podish-browser-lite.xml 2>/dev/null) webview=$(grep -c 'android.software.webview' /vendor/etc/permissions/podish-browser-lite.xml 2>/dev/null) file=$(ls /vendor/etc/permissions/podish-browser-lite.xml 2>&1)"
 
 k "CONNECTIVITY_BEGIN"
 n=0
@@ -118,6 +133,20 @@ logcat -d -b all -v brief 2>/dev/null | grep -iE 'WebViewUpdateService|WebViewFa
     while IFS= read -r l; do k "BOOTLOG|$l"; done
 k "BOOTLOG_END"
 
+# Do the isolated renderers exist? A renderer that cannot take its sandbox gid
+# aborts in zygote before any URL is requested, and that abort is the whole
+# story of a WebView that never paints. The zygote identity is the input to
+# that decision, so record it rather than infer it.
+z=$(pidof zygote64)
+k "ZYGOTE pid=$z"
+[ -n "$z" ] && grep -E '^(Uid|Gid|CapEff|CapPrm|CapBnd|NoNewPrivs|Seccomp):' /proc/$z/status 2>/dev/null |
+    while IFS= read -r l; do k "ZSTAT|$l"; done
+# WebView multiprocess is a supported Global setting, not a hidden switch: with
+# it off the provider renders inside the app process, which is the only mode
+# this image can run because its zygote cannot create a sandboxed renderer.
+k "MULTIPROCESS_CMD $(cmd webviewupdate enable-multiprocess false 2>&1)"
+k "MULTIPROCESS_STATE $(dumpsys webviewupdate 2>/dev/null | grep -i 'multiprocess' | tr '\n' ' ')"
+
 # Site 1: explicit VIEW intent for the real public site.
 logcat -c 2>/dev/null
 k "AM1_BEGIN"
@@ -125,6 +154,8 @@ am start -W -a android.intent.action.VIEW -d 'SITE1' 2>&1 | while IFS= read -r l
 k "AM1_END"
 sleep 60
 k "FOCUS1 window=$(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp' | tr '\n' ' ')"
+app=$(pidof com.android.webview_shell 2>/dev/null || pidof org.chromium.webview_shell)
+k "APPSTAT $( [ -n "$app" ] && grep -E '^(Uid|Gid|CapEff|NoNewPrivs|Seccomp):' /proc/$app/status 2>/dev/null | tr '\n' ' ')"
 logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|WebViewFactory|cr_LibraryLoader|webview|chromium|setresgid|setresuid|SIGABRT|FATAL' | tail -60 |
     while IFS= read -r l; do k "LOG1|$l"; done
 k "ERR1_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
@@ -144,10 +175,40 @@ am start -W -a android.intent.action.VIEW -d 'SITE2' 2>&1 | while IFS= read -r l
 k "AM2_END"
 sleep 35
 k "FOCUS2 window=$(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp' | tr '\n' ' ')"
-logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|SIGABRT|FATAL|setresgid' | tail -40 |
+logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|SIGABRT|FATAL|setresgid|chromium|AwContents|cr_' | tail -40 |
     while IFS= read -r l; do k "LOG2|$l"; done
 k "ERR2_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
+# PEER_SITE
 k "PROBE_DONE"
+"""
+
+# Optional third site: a tiny HTTP service that runs inside the tailnet fixture,
+# so the request line and User-Agent arrive at a server we own. This evidence
+# does not depend on a screenshot or on Chromium logging.
+PEER_SH = r"""# Server-side corroboration: the only requests this fixture sees are ours.
+# The shell GET comes first so the fixture logs one request that the WebView
+# cannot have produced; it separates "guest HTTP reaches the tailnet" from
+# "WebView rendered a page".
+u='PEER'
+hostport=${u#*://}
+hostport=${hostport%%/*}
+host=${hostport%%:*}
+port=${hostport#*:}
+k "HTTP3_BEGIN target=$host:$port"
+printf '%s\r\n' "GET /shell?from=guest-shell HTTP/1.0" "Host: $host" 'User-Agent: podish-guest-probe' '' > /data/local/tmp/wv-http3.txt
+/system/bin/timeout 25 /system/bin/toybox nc -w 20 "$host" "$port" < /data/local/tmp/wv-http3.txt > /data/local/tmp/wv-http3-out.txt 2>&1
+k "HTTP3_RC=$?"
+head -6 /data/local/tmp/wv-http3-out.txt | while IFS= read -r l; do k "HTTP3|$l"; done
+k "HTTP3_END"
+logcat -c 2>/dev/null
+k "AM3_BEGIN"
+am start -W -a android.intent.action.VIEW -d 'PEER' 2>&1 | while IFS= read -r l; do k "AM3|$l"; done
+k "AM3_END"
+sleep 45
+k "FOCUS3 window=$(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp' | tr '\n' ' ')"
+logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|SIGABRT|FATAL|chromium|AwContents' | tail -30 |
+    while IFS= read -r l; do k "LOG3|$l"; done
+k "ERR3_COUNT=$(logcat -d 2>/dev/null | grep -c 'net::ERR_')"
 """
 PROBE_SH = PROBE_SH.replace("'SITE1'", f"'{SITE1}'").replace("'SITE2'", f"'{SITE2}'")
 
@@ -212,6 +273,15 @@ ps -A -o PID,NAME 2>/dev/null | grep -iE 'compos|surface|wayland|allocator' | wh
 # The guest HWC is the only Wayland client, and its tag is the one channel that
 # states whether it connected at all; the generic grep is drowned by VSYNC spam.
 k "HWC_TAG_LINES=$(logcat -d -s PodishWaylandHwc:V '*:S' 2>/dev/null | wc -l)"
+# A zero tag count is ambiguous: either the HAL never ran or the ring buffer
+# rotated. Record the buffer size and an unfiltered search to tell them apart.
+k "LOGCAT_LINES=$(logcat -d 2>/dev/null | wc -l) PODISH_HITS=$(logcat -d 2>/dev/null | grep -c Podish)"
+logcat -d -b all 2>/dev/null | grep Podish | tail -8 | while IFS= read -r l; do k "HWCANY|$l"; done
+# The composed layer stack is where a blank desktop becomes visible: a Launcher
+# layer that exists but never produces new buffers looks exactly like a solid
+# canvas, and `--list` distinguishes them.
+k "SF_LIST $(dumpsys SurfaceFlinger --list 2>/dev/null | head -14 | tr '\n' '|')"
+k "SF_DISPLAY $(dumpsys SurfaceFlinger --display-id 2>/dev/null | head -4 | tr '\n' ' ')"
 # WebView provider status on the image under test (step 2 of the qualification).
 k "PKG_WEBVIEW_BEGIN"
 pm list packages -f 2>&1 | grep -i webview | while IFS= read -r l; do k "PKG|$l"; done
@@ -305,28 +375,96 @@ window.canvasStats=()=>{
 </script>"""
 
 
-def base_build_prop(base):
-    """Read /system/build.prop out of the prepared store's first layer blob."""
+def base_file(base, path):
+    """Read one file out of the prepared store; the last layer that has it wins.
+
+    This mirrors how the guest resolves a path: layers are applied in order, so
+    an appended diagnostic layer must not be consulted here. Only the image's own
+    layers are read, which is what an overlay copy needs as its base text.
+    Returns None when no layer carries the path.
+    """
     meta = json.loads(base.read_text())
-    layer = meta["Layers"][0]
-    index = json.loads((base.parent / layer["IndexPath"]).read_text())
-    entry = next(e for e in index if e["Path"] == "/system/build.prop")
-    with (base.parent / layer["BlobPath"]).open("rb") as f:
-        f.seek(entry["DataOffset"])
-        return f.read(entry["Size"])
+    for layer in reversed(meta["Layers"]):
+        index = json.loads((base.parent / layer["IndexPath"]).read_text())
+        entry = next((e for e in index if e["Path"] == path), None)
+        if entry is None:
+            continue
+        with (base.parent / layer["BlobPath"]).open("rb") as f:
+            f.seek(entry["DataOffset"])
+            return f.read(entry["Size"])
+    return None
 
 
-def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_only=False):
-    """Append one diagnostic layer: the probe service, plus WebView APKs if asked."""
+def base_build_prop(base):
+    """Read /system/build.prop out of the prepared store."""
+    return base_file(base, "/system/build.prop")
+
+
+def without_unavailable_feature(text, feature):
+    """Drop exactly one <unavailable-feature> declaration from a permissions XML.
+
+    The Browser product removes `android.software.webview` this way, and AOSP's
+    SystemServer only starts WebViewUpdateService when PackageManager reports the
+    feature, so the product file is the thing that has to change. Every other
+    declaration in the file is kept byte for byte.
+    """
+    lines = text.splitlines(keepends=True)
+    kept = [line for line in lines if not ("unavailable-feature" in line and f'"{feature}"' in line)]
+    removed = len(lines) - len(kept)
+    if removed != 1:
+        raise SystemExit(f"Expected one unavailable-feature {feature}, removed {removed}")
+    return "".join(kept)
+
+
+def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_only=False,
+                 hwc_so=None, webview_provider=None, peer_url=""):
+    """Append one diagnostic layer: the probe service, plus what the image lacks."""
     archive = out / "diagnostic.tar"
+    contents = {}
     with tarfile.open(archive, "w", format=tarfile.USTAR_FORMAT) as tar:
         def add(name, data, mode):
             info = tarfile.TarInfo(name)
             info.mode, info.size = mode, len(data)
             info.uid = info.gid = 0
             tar.addfile(info, io.BytesIO(data))
-        add("system/bin/podish-wv-probe.sh", (DISPLAY_PROBE_SH if display_only else PROBE_SH).encode(), 0o755)
+            contents[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+        def add_tree(source):
+            """Copy a prepared tree into the layer, keeping relative paths."""
+            for path in sorted(source.rglob("*")):
+                if path.is_dir() or path.name == "provenance.json":
+                    continue
+                name = path.relative_to(source).as_posix()
+                info = tar.gettarinfo(str(path), name)
+                info.uid = info.gid = 0
+                info.mode = 0o644
+                with path.open("rb") as f:
+                    tar.addfile(info, f)
+                digest = hashlib.sha256()
+                with path.open("rb") as f:
+                    while chunk := f.read(1 << 22):
+                        digest.update(chunk)
+                contents[name] = {"bytes": path.stat().st_size, "sha256": digest.hexdigest(),
+                                  "from": str(source)}
+
+        script = (DISPLAY_PROBE_SH if display_only else PROBE_SH)
+        # Splice the optional peer-URL block in first, then substitute its URL:
+        # the other order leaves the literal placeholder inside the block.
+        script = script.replace("# PEER_SITE\n", PEER_SH if peer_url else "")
+        script = script.replace("'PEER'", f"'{peer_url}'")
+        add("system/bin/podish-wv-probe.sh", script.encode(), 0o755)
         add("system/etc/init/podish-wv-probe.rc", PROBE_RC.encode(), 0o644)
+        if hwc_so:
+            # /vendor/lib64/hw/hwcomposer.podish.so is built out of tree and is
+            # not in any browser-lite export; without it gpu_config.sh leaves
+            # ro.hardware.hwcomposer empty and SurfaceFlinger never presents.
+            info = tar.gettarinfo(str(hwc_so), "vendor/lib64/hw/hwcomposer.podish.so")
+            info.mode, info.uid, info.gid = 0o644, 0, 0
+            with hwc_so.open("rb") as f:
+                tar.addfile(info, f)
+            contents["vendor/lib64/hw/hwcomposer.podish.so"] = {
+                "bytes": hwc_so.stat().st_size, "sha256": hashlib.sha256(hwc_so.read_bytes()).hexdigest(),
+                "from": str(hwc_so)}
         if hw_timeout_multiplier:
             # The Browser device profile scales Android's watchdog timeouts for
             # the direct export path; this diagnostic boot uses the unscaled
@@ -337,19 +475,23 @@ def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_on
                 prop = prop.rstrip(b"\n") + b"\nro.hw_timeout_multiplier=%d\n" % hw_timeout_multiplier
             add("system/build.prop", prop, 0o644)
         if include_webview:
-            # The Browser profile trims the WebView tree at export time, so the
-            # provider and a WebView client app come from the Native profile of
-            # the same AOSP build. Neither is rebuilt or re-signed here.
-            for src, dest in ((APK_DIR / "webview.apk", "system/product/app/webview/webview.apk"),
-                              (APK_DIR / "Browser2.apk", "system/product/app/Browser2/Browser2.apk")):
-                info = tar.gettarinfo(str(src), dest)
-                info.mode, info.uid, info.gid = 0o644, 0, 0
-                with src.open("rb") as f:
-                    tar.addfile(info, f)
+            # The Browser profile trims the WebView provider and the product
+            # declares the feature unavailable. Both are copied from the Native
+            # profile of the same AOSP build; neither is rebuilt or re-signed.
+            add_tree(webview_provider)
+            # A profile that keeps the feature needs no permission override; a
+            # missing file is the desired state, not an error.
+            product = base_file(base, "/vendor/etc/permissions/podish-browser-lite.xml")
+            if product is None:
+                contents["vendor/etc/permissions/podish-browser-lite.xml"] = {
+                    "bytes": 0, "sha256": None, "note": "absent in this profile; feature not removed"}
+            else:
+                fixed = without_unavailable_feature(product.decode(), "android.software.webview").encode()
+                add("vendor/etc/permissions/podish-browser-lite.xml", fixed, 0o644)
     fixture = out / "fixture"
     subprocess.run([sys.executable, str(ROOT / "android/append-framework-overlay.py"),
                     str(base), str(archive), str(fixture)], check=True)
-    return fixture
+    return fixture, contents
 
 
 def redact(text, secret):
@@ -398,7 +540,14 @@ def main():
     p.add_argument("--kill-exit-mid-run", action="store_true",
                    help="negative control inside one boot: kill the isolated exit daemon after site 1")
     p.add_argument("--with-webview", action="store_true",
-                   help="append the WebView provider and Browser2 from the Native profile of the same build")
+                   help="append the WebView provider, Browser2 and a product permission file that no "
+                        "longer removes android.software.webview (both are required)")
+    p.add_argument("--hwc-so", type=Path, default=HWC_SO,
+                   help="built Wayland HWC HAL to inject at /vendor/lib64/hw/hwcomposer.podish.so")
+    p.add_argument("--webview-provider", type=Path, default=WEBVIEW_PROVIDER,
+                   help="provider tree from android/extract-webview-provider.py")
+    p.add_argument("--peer-url", default="",
+                   help="tailnet HTTP URL opened as a third site; the fixture logs the request it receives")
     p.add_argument("--hw-timeout-multiplier", type=int, default=5,
                    help="ro.hw_timeout_multiplier for the diagnostic boot (0 keeps the image default)")
     p.add_argument("--host-log", type=Path)
@@ -411,7 +560,13 @@ def main():
     if a.kill_exit_mid_run and a.display_only:
         p.error("--kill-exit-mid-run has no exit daemon to kill in --display-only")
     a.out.mkdir(parents=True, exist_ok=False, mode=0o700)
-    fixture = make_fixture(a.android_image, a.out, a.with_webview, a.hw_timeout_multiplier, a.display_only)
+    for required, hint in ((a.hwc_so, "build it with android/build-wayland-hwc.sh"),
+                           (a.webview_provider if a.with_webview else None,
+                            "run android/extract-webview-provider.py on the Native rootfs tar")):
+        if required is not None and not required.exists():
+            p.error(f"missing {required}: {hint}")
+    fixture, overlay = make_fixture(a.android_image, a.out, a.with_webview, a.hw_timeout_multiplier,
+                                    a.display_only, a.hwc_so, a.webview_provider, a.peer_url)
     public = auth = ""
     if not a.display_only:
         ctx = ssl.create_default_context(cafile=str(STATE / "cert.pem"))
@@ -451,8 +606,10 @@ def main():
         def log_message(self, *_):
             pass
 
-    result = {"mode": a.mode, "withWebview": a.with_webview, "sites": [] if a.display_only else [SITE1, SITE2],
-              "displayOnly": a.display_only, "query": a.query, "image": str(a.android_image), "shots": []}
+    result = {"mode": a.mode, "withWebview": a.with_webview,
+              "sites": [] if a.display_only else [x for x in (SITE1, SITE2, a.peer_url) if x],
+              "displayOnly": a.display_only, "query": a.query, "image": str(a.android_image),
+              "overlay": overlay, "shots": []}
     with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(a.wwwroot))) as server, \
             sync_playwright() as pw:
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -493,7 +650,8 @@ def main():
                 page.evaluate("([pub,auth,id,enabled])=>{void window.start(pub,auth,id,enabled)}",
                               [public, auth, a.exit_stable_id, enable])
             started = time.monotonic()
-            am1 = am2 = None
+            am1 = am2 = am3 = None
+            last_canvas = 0.0
             booted = False
             killed = False
             seen = 0
@@ -514,10 +672,16 @@ def main():
                 for line in lines:
                     if "AM1_BEGIN" in line and am1 is None:
                         am1 = time.monotonic()
-                        schedule = [(am1 + d, f"site1-{int(d)}s") for d in (3, 15, 30, 45)]
+                        # A cold WebView in this guest needs well over a minute
+                        # before it can paint, so keep observing past the first
+                        # ten seconds instead of only capturing the splash.
+                        schedule = [(am1 + d, f"site1-{int(d)}s") for d in (3, 20, 45, 75, 105)]
                     if "AM2_BEGIN" in line and am2 is None:
                         am2 = time.monotonic()
-                        schedule += [(am2 + d, f"site2-{int(d)}s") for d in (3, 20)]
+                        schedule += [(am2 + d, f"site2-{int(d)}s") for d in (3, 20, 45)]
+                    if "AM3_BEGIN" in line and am3 is None:
+                        am3 = time.monotonic()
+                        schedule += [(am3 + d, f"site3-{int(d)}s") for d in (10, 30, 50)]
                     if a.kill_exit_mid_run and not killed and "FOCUS1 " in line:
                         stop_fixture_only(a.exit_pid_file)
                         killed = True
@@ -559,6 +723,19 @@ def main():
                 if int(time.monotonic() - started) % 30 < 2:
                     print(f"T+{time.monotonic()-started:.0f}s frames={e['frames']} kmsg={len(e['kmsg'])} "
                           f"output={len(e['output'])} tail={e['output'][-160:]!r}", flush=True)
+                # A single presented frame is reported once by design, so a
+                # still canvas must be sampled over time: an unchanged uniform
+                # canvas is a blank desktop, not a rendering success.
+                if now - last_canvas >= 5:
+                    last_canvas = now
+                    try:
+                        sample = page.evaluate("window.canvasStats()")
+                    except Exception:
+                        sample = None
+                    if sample:
+                        series = result.setdefault("canvasSeries", [])
+                        if len(series) < 400:
+                            series.append({"seconds": round(now - started, 1), **sample})
                 page.wait_for_timeout(1000)
             e = page.evaluate("window.evidence")
             kmsg = [redact(x, auth) for x in e["kmsg"]]
@@ -580,6 +757,11 @@ def main():
                     shoot("final")
                 except Exception as error:
                     print("SHOT FAILED final", error, flush=True)
+            else:
+                try:
+                    result["canvasStats"] = page.evaluate("window.canvasStats()")
+                except Exception as error:
+                    result["canvasStats"] = {"error": str(error)}
             (a.out / "guest.txt").write_text("\n".join(kmsg) + "\n" + result["guestOutput"])
             (a.out / "worker-logs.txt").write_text("\n".join(e.get("allLogs", [])) + "\n")
             result["guestKmsgForwarded"] = sum(1 for x in e.get("allLogs", []) if "guest kmsg" in x)
