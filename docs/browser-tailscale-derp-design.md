@@ -3186,6 +3186,16 @@ KosmicKrisp 与 Metal 4 工具链，超出本轮验证预算。`--window-finder`
 4. 当前快照语义 `Stale:false` 是**资格环境的简化**（快照即视为新鲜），不是产品语义；
    它不能替代第 3 条的撤权与失效处理。
 
+Rust 侧同样是符号级门控，而不是运行期返回错误：`fiber_tailnet_create`、
+`fiber_tailnet_create_exit`、`fiber_tailnet_step` 都带
+`#[cfg(feature = "qualification")]`，默认静态库里这三个符号**不存在**。
+`Fiberish.Netstack/scripts/check_qualification_symbols.py` 用 `nm -g` 分别检查两档：
+
+```text
+OK   default staticlib has none of: fiber_tailnet_create, fiber_tailnet_create_exit, fiber_tailnet_step
+OK   qualification staticlib exports: fiber_tailnet_create, fiber_tailnet_create_exit, fiber_tailnet_step
+```
+
 发布前检查：`Podish.Browser/scripts/check_release_exports.py` 解析每个 wasm 的 export
 section，出现任一上述名字即失败；`shared_toolchain.py publish` 在**非**
 `--qualification` 发布中自动运行它。runbook 与 `tests/tailnet/README.md` 的 harness
@@ -3198,6 +3208,15 @@ section，出现任一上述名字即失败；`shared_toolchain.py publish` 在*
 不建立该数据面。`check_release_exports.py` 的禁止名单也加入了 `CopyControlDns`，防止
 将来遗漏。该 DNS 代码属于另一位 agent 的未提交工作，我只补门控、未删除、也未替它提交；
 门控补丁留档在 `artifacts/evidence/p0-2/tailnet-dns-qualification-gate.patch`。
+
+**终态包的可靠投递**：`Session.WaitAsync()` 返回时输出环可能正好是满的，把终态包放进
+`_pendingOutputPackets` 依赖"稍后还有调度"这一前提，而此时 session 已结束。现在
+`Podish.Core/TerminalDelivery.cs` 提供有界重试：先冲刷待发输出，写环失败就等待
+`IrqOutputDrained`（100 ms 粒度）后重试，最多 5 s；成功即唯一一次写入，超时才记录
+warning 并退回旧队列路径（不静默丢事件）。测试
+`TerminalDeliveryTests.TerminalPacket_IsDeliveredExactlyOnceWhenTheOutputRingIsFull`
+固定"环满两次后成功、恰好写一次"，`TerminalPacket_StopsAtTheDeadlineInsteadOfSpinningForever`
+固定有界退出。
 
 ### 18.3 持久 `/data` 关闭与"已保留"（P0-3）
 
@@ -3271,12 +3290,17 @@ Google 搜索栏（非纯色、非启动图）。
 问题：三个 harness 把请求路径直接拼到根目录，`..%2f`、绝对路径或根外符号链接可越界。
 
 改法：新增 `tests/tailnet/static_files.py`，声明每个 URL 前缀对应的根，先解码、拒绝
-绝对路径与 `..` 段，再 `resolve()` 并要求仍在声明根内；只返回普通文件。三个脚本
+绝对路径与 `..` 段，再 `resolve()` 并要求仍在声明根内；只返回普通文件。**未声明前缀的
+回退路径也走同一套检查**（以 publish 目录为根，允许目录/index 与预压缩 `.br`/`.gz`
+变体，但每个变体在交给 `send_head` 打开前都先 `resolve()` 并校验根归属），因此
+`wwwroot` 内指向根外的符号链接同样被拒。三个脚本
 （`chrome-webview-exit-node.py`、`chrome-tailnet-guest.py`、`chrome-exit-node.py`）
 改为调用同一个 `StaticRoutes.translate`，仍只绑定 `127.0.0.1`。
 
-验证：`tests/tailnet/test_static_files.py`（5 条）对三个脚本各断言：声明文件可取；
-`..%2f`、绝对路径、根外符号链接（末级与祖先）、未声明前缀都被拒。
+验证：`tests/tailnet/test_static_files.py`（6 条）**通过真实 HTTP 请求**对三个脚本各断言：
+声明文件可取；`..%2f`、绝对路径、根外符号链接（末级与祖先）、未声明前缀都被 404；
+`Accept-Encoding: br` 协商到的 `/escape.js.br`（指向根外）也被 404，响应体不含根外内容。
+不再只调用 `resolve()` 断言。
 
 ## 19. Tailnet DNS / MagicDNS（2026-12-11）
 
@@ -3324,6 +3348,10 @@ smoltcp 或宿主 socket：
   回包经 `fiber_netns_tunnel_rx` 进入时，`DnsService::handle_rx` 按
   `(resolver, guest port, DNS id)` 匹配并把源改写回 `100.100.100.100:53` 后
   注入 ingress；未知回包原样通过。
+- SERVFAIL 的响应缓冲按问题段长度分配（上限 `1232`），不再使用固定 64 字节；
+  长域名超时路径不会越界 panic，`servfail()` 是可直接测试的纯函数。回归用例
+  `dns::tests::servfail_copies_a_long_question_without_panicking`（221 字节问题段，
+  断言 SERVFAIL 与问题段回显）和 `servfail_is_identical_to_a_direct_rcode_reply_for_normal_queries`。
 - 重传、超时和截断都在 `fiber_netns_poll` 的既有 tick 中推进：
   `2000 ms` 后轮换 resolver 重试一次，再超时返回 SERVFAIL；超过
   `1232` 字节的上游响应设置 `TC=1` 并保留问题段。没有新增循环、线程或忙等。
@@ -3420,6 +3448,14 @@ StopTailnetDataPlane      -> Unknown BrowserExports method
 普通 `StartAndroidDevice` 不经过这些入口；没有 tailnet 时 `AndroidDeviceConfig`
 不会追加 `androidboot.redroid_net_ndns/...dns1`，仍使用镜像原有的静态默认值。
 Rust 无 feature 的单元测试也直接断言三个 DNS 入口返回 `-95`。
+
+DNS 地址上限只作用于 Android：`ContainerRuntimeService.ApplyGuestDns` 仅在
+`EnableAndroidBinder` 时写 `GuestNetworkState`，超过 3 条给出
+`ContainerConfigurationException`（"Android link properties support at most three DNS
+servers; N were requested…"）；普通 Linux 容器完全不调用该上限，继续把全部地址写进
+`resolv.conf`。回归：`GuestDns_PlainLinuxKeepsResolvConfAndIgnoresTheAndroidLimit`、
+`GuestDns_AndroidAcceptsThreeAndRejectsFourWithAProfileError`，以及真实启动用例
+`NativeContainer_WithFourDnsServers_StillStarts`（4 个 DNS 的普通 Linux 容器退出码 0）。
 
 **重新开放条件**（三项都完成前保持 qualification-only）：
 

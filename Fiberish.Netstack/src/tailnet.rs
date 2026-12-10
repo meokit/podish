@@ -762,6 +762,7 @@ fn rewrite(p: &mut [u8], source: bool, from: u32, to: u32) -> bool {
 }
 
 // Owner-worker handles, same ownership contract as existing WG/DERP handles.
+#[cfg(feature = "qualification")]
 #[no_mangle]
 pub extern "C" fn fiber_tailnet_create(control: usize, region: u32) -> usize {
     let Ok((key, map)) = relay_snapshot(control) else {
@@ -772,6 +773,7 @@ pub extern "C" fn fiber_tailnet_create(control: usize, region: u32) -> usize {
         .unwrap_or(0)
 }
 /// Explicit IPv4 exit selection. Existing create() remains tailnet-only.
+#[cfg(feature = "qualification")]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_tailnet_create_exit(
     control: usize,
@@ -831,6 +833,7 @@ pub unsafe extern "C" fn fiber_tailnet_destroy(h: usize) {
         drop(Box::from_raw(h as *mut Tailnet));
     }
 }
+#[cfg(feature = "qualification")]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_tailnet_step(
     h: usize,
