@@ -2399,3 +2399,122 @@ dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --filter "$F"   # 8 
 ```
 
 **后续若要真正通过该项验收**，需要两件事同时到位：(a) 用 `android/build-wayland-hwc.sh` 构建 `hwcomposer.podish.so` 并作为独立层注入 `/vendor/lib64/hw/`（或改用自带该 HAL 的硬件档 rootfs），先证明 `onFrame` 增长且 canvas 非纯色；(b) 换用未 trim 的 rootfs（自带 `webview.apk`/`libwebviewchromium.so`）且不声明 `android.software.webview` 不可用，确认 `dumpsys webviewupdate` 有输出，再谈站点与出口正负对照。
+
+### 7.14 补上 Wayland HWC 与 WebView 缺口：出帧与 provider 修复，两站点仍卡在 renderer 沙箱身份（2026-12-10）
+
+**结论：§7.13 的两个根因都已修好并复验。** `hwcomposer.podish.so` 在本机用 API 33 NDK + 远端 AOSP 头文件构建后以追加层注入，`gpu_config.sh` 门控通过，`onFrame` 首次触发并提交了 `960x540` 的 Wayland shm 帧；WebView 的 feature 与 provider 同时补齐后 `webviewupdate` binder 服务真实存在且 provider 有效。**但两站点验收仍未通过**：本镜像的 `webview_zygote` 无法把子进程切到 isolated gid，renderer 在 `Zygote.cpp:1828` abort；已打补丁的 Native 镜像 + strict 身份能力能过这一关，却仍因 renderer 通道身份不可信与 system_server abort 而没有绘制出页面。`am start` 的 `Status: timeout` 记录在案，未当作"网页已打开"。
+
+#### HWC 构建（无需改脚本或源码）
+
+| 项 | 值 |
+|---|---|
+| NDK | `/opt/homebrew/share/android-ndk`，r30 `30.0.16248370`，`toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android33-clang` |
+| AOSP 头文件 | `jiang@100.76.209.32:/home/jiang/aosp-build/source` 的 `hardware/libhardware/include`(1.2 M)、`system/core/libcutils/include`(176 K)、`system/core/libsystem/include`(72 K)，`scp` 到 `artifacts/fixtures/aosp-include/` |
+| 源码改动 | 无：`android/hwc/hwcomposer.c`、`android/hwc/wayland.c`、`android/build-wayland-hwc.sh` 全部未改 |
+| 产物 | 28,864 B，`sha256 c66e2955ce7261f81877acb55e02f7534f0d8438c3f3baf70e618c26556033c9` |
+| 注入 | `vendor/lib64/hw/hwcomposer.podish.so`，`root:root 0644`（与同目录 `.so` 一致），作为**追加 overlay 层**进入新 store，原 blob 未改 |
+
+`build-wayland-hwc.sh` 的第 2 个参数确实是"含 `hardware/libhardware/include` 的 AOSP 源码根"。第一次 `scp -r … libcutils/include <dest>/libcutils/` 因目标目录不存在被落成 `libcutils/cutils`，按要求**改目录布局而不是改脚本**（重排为 `libcutils/include/cutils`、`libsystem/include/system`）后一次构建通过，无编译错误、无告警。
+
+#### 门控与出帧复验（`browser-image-v3`，`--display-only`，`imageCache=off&fuseProfile=1`）
+
+```text
+WVB|HWC_PROP hwcomposer=podish gralloc=redroid egl=angle podish_wayland=1 gpu_mode=guest
+WVB|HWC_FILES /vendor/lib64/hw/gralloc.podish.so /vendor/lib64/hw/hwcomposer.podish.so /vendor/lib64/hw/hwcomposer.redroid.so
+WVB|WAYLAND_SOCKET srw-rw---- 1 root graphics 0 2026-12-10 09:45 /run/wayland-0
+```
+
+| 指标 | 结果 |
+|---|---|
+| `onFrame` | 1 |
+| 首帧 | T+143.9 s（`BOOT_COMPLETED` 在 T+167.6 s，因此首帧是 bootanim 收尾那一帧） |
+| host 侧原文 | `[podish/android] first Wayland shm frame 960x540`（`console.log` 1 处） |
+| 截图 | `hwc-display/first-frame.png` 全黑；`final.png` 为 `#DAD9E4` 纯色（`uniqueColors=1, mean=[218,217,228]`） |
+
+**`onFrame` 只会报 1 次不是丢帧**：`worker-client.js` 的 `desktop-frame` 处理里 `onFrameCallback` 只在 `!desktopHasFrame` 时调用一次，之后每帧只做 `putImageData`。因此"帧计数=1"只能证明**首帧已呈现**，画面是否继续更新必须看 canvas 采样。为此 harness 增加了 5 s 一次的 `canvasSeries` 采样（`uniqueColors`/`mean`）。
+
+**`HWC_TAG_LINES=0` 不能当作"HWC 未运行"**：同一时刻 `logcat -d | wc -l` 也是 0（`LOGCAT_LINES`），guest 的 log 环形缓冲在那个窗口是空的，所以 `PodishWaylandHwc` tag 计数为 0 与 HAL 是否加载无关。判定改用三件事：`ro.hardware.hwcomposer=podish`、`HWC_FILES` 含该 `.so`、`onFrame` 增长 + host 侧首帧原文。
+
+browser-lite 的桌面内容本身是纯色（Launcher 没有壁纸/图标层）。同一 harness 换成 **Native 镜像**（`artifacts/fixtures/native-rootfs.tar`，同源 AOSP 构建）后，桌面是完整的：状态栏（时间 10:29、信号/电量）+ 底部任务栏（全部应用、Browser2、图库图标）+ 三键导航，见 `c-native-strict/site2-45s.png`。也就是说 Wayland 出帧链路确实在画东西，browser-lite 的纯色不是显示坏了。
+
+#### WebView：feature 与 provider 必须同时补（两者缺一即失败）
+
+| 改动 | 内容 |
+|---|---|
+| 产品权限 | 覆盖 `/vendor/etc/permissions/podish-browser-lite.xml`，只删 `unavailable-feature name="android.software.webview"` 一行（脚本断言"恰好删掉 1 行"，其余 7 条 `unavailable-feature` 原样保留） |
+| provider | `android/extract-webview-provider.py` 从 `native-rootfs.tar` 流式取 7 个成员：`system/product/app/webview/{webview.apk,oat/arm64/webview.{odex,vdex}}`、`system/product/app/Browser2/{Browser2.apk,oat/arm64/Browser2.{odex,vdex}}`、`system/etc/permissions/android.software.webview.xml`，并写 `provenance.json`（含源 tar 的 SHA-256 与逐成员哈希） |
+
+guest 复验（`b-singleproc`）：
+
+```text
+WVB|WVU|Current WebView Update Service state
+WVB|WVU|  Current WebView package (name, version): (com.android.webview, 109.0.5414.123)
+WVB|WVU|  Number of relros started: 1 / finished: 1
+WVB|WVU|  Preferred WebView package (name, version): (com.android.webview, 109.0.5414.123)
+WVB|FEATURE_COUNT 1 ALL_FEATURES=37
+WVB|FEATURE|feature:android.software.webview
+WVB|PKG|package:/system/product/app/webview/webview.apk=com.android.webview
+WVB|PKG|package:/system/product/app/Browser2/Browser2.apk=org.chromium.webview_shell
+WVB|OAT webview=webview.odex webview.vdex  browser2=Browser2.odex Browser2.vdex
+```
+
+叠加层顺序与覆盖语义：追加层在 `image.json` 的 `Layers` 末尾，guest 解析同名路径时后层覆盖前层；同一层里 `system/build.prop`（`ro.hw_timeout_multiplier=5`，实测 `PROBE_START … multiplier=5`）与本次的 `vendor/etc/permissions/podish-browser-lite.xml` 都按预期生效，而 `hwtimeout`/`ro.build.type` 等其余行来自原层，未被重写（`base_file()` 只读取镜像自带层作为底稿）。门控脚本 `gpu_config.sh` 与产品代码一行未改。
+
+#### 为什么两站点仍未打开（3 个配置都失败，逐条留证）
+
+1. **`browser-image-v3`（多进程 WebView，默认）**：renderer 由 `webview_zygote`（非 root）fork，`setresgid(99000)` 返回 EPERM，AOSP 在 `com_android_internal_os_Zygote.cpp:1828` abort：
+   `Abort message: 'JNI FatalError called: (com.android.webview:sandboxed_process0:…) setresgid(99000) failed: Operation not permitted'`。
+   Podish 的委派路径要求 `StrictIdentityCapabilities` **且**线程 seccomp 链能证明 identity range（`DelegatedIdentityIdsAllowed`，`% 100000 ∈ 90000..99999`）。该镜像的 AOSP 源码树里 `SetUpSeccompFilter` 位于 `setresgid` **之后**（`frameworks/base/core/jni/com_android_internal_os_Zygote.cpp:1827/1837`），即 docs/android13-game-compatibility-followup.md 记录的补丁 `0005-install-child-zygote-identity-filter-early` 没进这棵源码树，所以非 root 的 `webview_zygote` 拿不到约束，直接 EPERM。
+   主机侧对照单元探针（临时，已删除）：EUID 0 时 `SysSetResGid(99000)` 在默认 / `androidServices` / `strictIdentityCapabilities` 三种配置下都返回 0，说明策略没有"一刀切禁止 99000"，问题只在"非 root + 无 identity-range 约束"这条路径。
+2. **`native-rootfs.tar` + `PODISH_ANDROID_STRICT_IDENTITY_CAPS=1`（已打补丁的镜像 + 严格身份能力）**：`setresgid` 不再失败（renderer 身份这关过了），应用进程 `u0a47` 正常起来并向 `ConnectivityService` 申请了网络，但页面仍不绘制，并出现两类新错误：
+   - `F/libc (247): Fatal signal 6 (SIGABRT) in tid 261 (pool-123-thread)`：system_server 在 `/system` 上被 abort，`dumpsys`/`cmd activity` 随后 `Broken pipe (32)`；
+   - Chromium 侧刷屏 `E/webview_service: untrusted uid 4294967295 on other end of socket` / `adb socket is not trusted`：`SO_PEERCRED` 仿真对端 uid 得到 `-1`，renderer/broker 通道身份不可信。
+3. **`cmd webviewupdate enable-multiprocess false`（单进程回退）**：命令返回 `Success`，但同一 boot 内 `dumpsys webviewupdate` 仍报 `Multiprocess enabled: true`，运行期拿不到单进程模式，因此这条回退也没有用上。
+
+`am start -W` 在三个配置里都是 `Status: timeout`（`WaitTime` 51.6–52.4 s），页面没有加载；`ERR1_COUNT=0` 只说明没有 Chromium 网络错误，不说明加载成功。截图看到的是 WebView 启动图（`site1-45s.png`：白底 + 绿色 Android 图标），不是网页。
+
+#### 出口正负对照（guest 数据面，与 WebView 无关）
+
+同一 Native 镜像、同一 harness，只改"是否显式选出口"：
+
+| run | 模式 | 出口节点日志 | guest 侧 |
+|---|---|---|---|
+| `c-native-strict` | enabled（选中 `podish-official-exit`，publicKey `nodekey:07d7…`） | `netstack: forwarding incoming connection to <IP>:443/:80` 多条 | `nc 1.1.1.1 80` 有 HTTP 响应 |
+| `d-no-exit` | disabled（不选出口） | 新增 0 条 forwarding | 同一 `nc`/站点请求失败 |
+
+服务端旁证不依赖截图：`tests/tailnet/official-echo` 的 tsnet 节点在同一进程里多开一个 `:8080` HTTP handler（`tests/tailnet/official-echo/peer.go`），guest 用 `toybox nc` 发 `GET /shell?from=guest-shell` + `User-Agent: podish-guest-probe`，fixture 侧打印 `HTTP_RX method=… uri=… ua=… remote=…`。这条证据证明"guest 的 HTTP 真的经 tailnet 到达我们自己的服务端"，且这条请求**不可能**由页面/截图伪造。
+
+#### 复现
+
+```sh
+. scripts/podish-env.sh
+# 1) 头文件（只需一次）
+mkdir -p artifacts/fixtures/aosp-include/{hardware/libhardware,system/core/libcutils,system/core/libsystem}
+scp -r jiang@100.76.209.32:/home/jiang/aosp-build/source/hardware/libhardware/include \
+    artifacts/fixtures/aosp-include/hardware/libhardware/
+scp -r jiang@100.76.209.32:/home/jiang/aosp-build/source/system/core/libcutils/include \
+    artifacts/fixtures/aosp-include/system/core/libcutils/
+scp -r jiang@100.76.209.32:/home/jiang/aosp-build/source/system/core/libsystem/include \
+    artifacts/fixtures/aosp-include/system/core/libsystem/
+# 2) HAL
+android/build-wayland-hwc.sh /opt/homebrew/share/android-ndk artifacts/fixtures/aosp-include artifacts/build/hwc
+# 3) provider（从同源 Native 导出取）
+python3 android/extract-webview-provider.py artifacts/fixtures/native-rootfs.tar \
+    artifacts/fixtures/webview-provider
+# 4) 出帧 + 门控
+python3 tests/tailnet/chrome-webview-exit-node.py --display-only --display-grace 60 \
+  --wwwroot artifacts/browser-publish/wwwroot --out "$PODISH_ARTIFACTS/evidence/webview-tailnet-v3/hwc-display" \
+  --android-image artifacts/fixtures/browser-image-v3/image.json \
+  --query "imageCache=off&fuseProfile=1" --timeout 600
+# 5) WebView feature/provider + 站点（会停在 renderer 沙箱，见上）
+python3 tests/tailnet/chrome-webview-exit-node.py --mode enabled --with-webview --exit-stable-id 1 \
+  --peer-url "http://100.64.0.9:8080/peer?from=webview" \
+  --wwwroot artifacts/browser-publish/wwwroot --out "$PODISH_ARTIFACTS/evidence/webview-tailnet-v3/b-singleproc" \
+  --android-image artifacts/fixtures/browser-image-v3/image.json \
+  --query "imageCache=off&fuseProfile=1" --host-log "$PODISH_TAILNET_DIR/official-peer/exit-daemon.log" \
+  --exit-pid-file "$PODISH_TAILNET_DIR/official-peer/exit-daemon.pid" --timeout 1300
+F='FullyQualifiedName~PrivateEgressNatTests|FullyQualifiedName~NetControlPlaneTests|FullyQualifiedName~ContainerRuntimeServiceDnsTests|FullyQualifiedName~NetstackSocketOptionTests|FullyQualifiedName~TunnelNetstackTests|FullyQualifiedName~BrowserSchedulerIrqTests|FullyQualifiedName~PosixTimerTests|FullyQualifiedName~VirtualFDsTests'
+dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --filter "$F"   # 119/119
+```
+
+**下一步（未完成项）**：(a) 用带 `0005-install-child-zygote-identity-filter-early` 的源码重新导出 browser 档 rootfs（或在可信宿主对 Browser 显式开 `PODISH_ANDROID_STRICT_IDENTITY_CAPS=1` 并确认该镜像同样带补丁），先让 `webview_zygote` 能 specialization；(b) 修 `SO_PEERCRED` 对端 uid 返回 `-1`（`untrusted uid 4294967295`）与 Native 镜像上 system_server `pool-*` 线程的 SIGABRT，renderer/broker 通道建立后才有页面；(c) 两者就位后再跑 `https://example.com/` + `https://www.google.com/` 的两站点与出口正负对照。
