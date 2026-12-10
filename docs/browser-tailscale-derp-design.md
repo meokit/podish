@@ -2795,6 +2795,9 @@ AM3|Status: ok
 | `f-native-0005-exit` | peer `:8080` | `site3-50s.png` | 956 | [238,238,239] | **fixture 页正文**（同上） |
 | `b-native-0005-no-exit` | example.com | `site1-75s.png` | 1273 | [239,239,239] | `net::ERR_NAME_NOT_RESOLVED` |
 | `b-native-0005-no-exit` | peer `:8080` | `site3-50s.png` | 955 | [238,238,239] | **fixture 页正文**（tailnet 内不依赖出口） |
+| `g-native-0005-diag` | example.com（首次） | `site1-75s.png` | 1273 | [239,239,239] | `net::ERR_SSL_PROTOCOL_ERROR` |
+| `g-native-0005-diag` | example.com（同 boot 重试） | `retry-30s.png` | 956 | [238,238,239] | **example.com 正文**（同上三段文字） |
+| `g-native-0005-diag` | `http://172.66.147.243/` | `iphttp-30s.png` | 955 | [238,238,239] | Cloudflare `error code: 1003`（公网 IP 字面量，端口 80 生效） |
 
 启动图是白底加绿色机器人，`site1-20s.png`（native，unique 2131）仍是它；正文页的
 `uniqueColors` 更低但含成段文字，肉眼可直接区分。裸色/空白的判据是同尺寸纯色块的
@@ -2859,30 +2862,52 @@ curl --resolve example.com:443:172.66.147.243 -> http=200
 与出口日志里的 `read: connection reset by peer` 一致。这一条必须在报告里与环境绑定，
 不能算作模拟器缺陷。
 
-### 17.7 新的阻塞点：native 档公网 HTTPS 的 `ERR_SOCKET_NOT_CONNECTED`
+### 17.7 判定性实验：native 档首次导航是瞬时中止，不是能力/CPU/权限缺陷
 
-browser 档（`d-browser`）用同一镜像构建、同一 provider overlay、同一出口、同一 URL
-显示了 example.com 正文；native 档（`c-native`、`f-native`）在同一 URL 上是
-`net::ERR_SOCKET_NOT_CONNECTED`，而它打开 tailnet 的 `http://100.64.0.9:8080/` 正常。
-两次 native 运行都可复现：
+`c-native`、`f-native` 的首次导航分别是 `ERR_SOCKET_NOT_CONNECTED`、`ERR_CONNECTION_CLOSED`，
+而 tailnet 的 `:8080` 一直正常。为区分"网络能力回调中止 pending socket""CPU 饥饿"和
+"路径本身坏了"，`g-native-0005-diag` 在一次 boot 内加了四个对照点：
+
+1. 预热后记录并等待 45 s，再打印 `dumpsys connectivity` 状态与 `/proc/loadavg`；
+2. 首次导航后**不重启 guest**，在同一 `boot` 内用同一 URL 再导航一次；
+3. 再用 `http://172.66.147.243/`（公网 IP 字面量、端口 80）测应用的 TCP/HTTP 通路；
+4. 全程记录出口侧 `forwarding` 与 guest 解析地址。
+
+原文（guest kmsg）：
 
 ```text
-WVB|AM1|Status: ok            # Activity 启动成功
-site1-75s.png: net::ERR_SOCKET_NOT_CONNECTED
-exit log: forwarding incoming connection to 172.66.147.243:443（连接确实到达出口）
-exit log: backend -> client close ... shutdown: socket is not connected（约 9–12 s 后关闭）
+STATE_BEFORE  load=1.00 1.00 1.00  partial=1  active=Active default network: 100
+STATE_SETTLED load=1.00 1.00 1.00  partial=1  active=Active default network: 100
+AM1|Status: ok   AM1|TotalTime: 3072
+RETRY_BEGIN load=1.00 1.00 1.00 partial=1
+RETRY|Status: ok  RETRY|TotalTime: 2588
+IPHTTP|Status: ok  IPHTTP|TotalTime: 2857
 ```
 
-native 侧同期还有 `Activity top resumed state loss timeout` / `Activity pause timeout`，
-整机负载显著高于 browser 档。当前证据只能说明"出口已建立、guest 侧 socket 未完成"，
-尚未定位到具体系统调用；候选方向是网络能力重新评估（`ConnectivityService` 在本镜像上
-先报 `created partialConnectivity`）在慢速启动期间使 Chromium 放弃待完成的连接。本节
-不把它写成结论。按"同一环节连续失败 3 次即停"的约定，native 档公网 HTTPS 在此停下。
+- 系统已 settle（`loadavg` 1.00，不是 CPU 饥饿），网络在两次尝试中都保持
+  `PARTIAL_CONNECTIVITY`；**同一个 partial 状态先失败、后成功**，所以 partial/能力回调
+  不是触发条件；
+- 首次导航 `site1-75s.png` = `net::ERR_SSL_PROTOCOL_ERROR`（`c`/`f` 是
+  `ERR_SOCKET_NOT_CONNECTED`/`ERR_CONNECTION_CLOSED`），但同一 boot 内 74 s 后的重试
+  `retry-30s.png` 渲染出 **example.com 正文**；
+- 首次与重试在出口侧解析到**同一个**地址，且都有 `forwarding` 记录：
+  `00:27:49 … 104.20.23.154:443`（首次，失败）与 `00:29:03 … 104.20.23.154:443`（重试，成功）；
+- 端口 80 的 IP 字面量 `http://172.66.147.243/` 渲染出 Cloudflare `error code: 1003`，
+  说明应用的 TCP/HTTP 出口通路本身可用。
 
-诊断层为此增加两处（`tests/tailnet/chrome-webview-exit-node.py`）：
+结论：native 档的公网 HTTPS **不是**"缺 0005""Tunnel 能力位上报错误"或"TLS 配置错误"，
+而是 **WebView 客户端启动后的第一次导航在传输层被瞬时中止**，随后同一进程、同一地址、
+同一出口上的重试成功。真正的下一个修点在 guest 侧首连：需要抓到第一次 `connect` 的
+errno 与 relay 的 flow key（见 17.11），判断是首次 flow 的 uid/网络绑定尚未稳定导致
+SYN-ACK 回程被丢，还是 Chromium 在启动期收到网络变更回调主动放弃。现有证据不足以在
+两者间下结论，本节不做断言。
+
+诊断层为此增加（`tests/tailnet/chrome-webview-exit-node.py`）：
 
 1. 计时启动前用 `about:blank` 预热一次 WebView，使 `am start -W` 测页面而不是冷启动；
-2. `RESOLVE|` 行记录 guest 对两个站点实际解析到的地址，与出口日志对照。
+2. `RESOLVE|` 行记录 guest 实际解析地址；
+3. 预热后的 settle 状态（`PARTIAL_CONNECTIVITY`/`loadavg`）与同 boot 重试；
+4. `--http-ip-url` 的端口 80 IP 字面量对照。
 
 ### 17.8 负对照（同一镜像、同一 URL、只改是否选出口）
 
@@ -2916,8 +2941,9 @@ GODEBUG=x509usefallbackroots=1 TS_NO_LOGS_NO_SUPPORT=true \
   artifacts/tailnet/official-peer/tsnet-peer > /dev/null 2>&1 &
 python3 tests/tailnet/chrome-webview-exit-node.py --mode enabled --with-webview --exit-stable-id 1 \
   --peer-url "http://100.64.0.9:8080/webview?from=webview" \
+  --http-ip-url "http://172.66.147.243/" \
   --wwwroot artifacts/browser-publish-v4t/wwwroot \
-  --out artifacts/evidence/webview-tailnet-v5/f-native-0005-exit \
+  --out artifacts/evidence/webview-tailnet-v5/g-native-0005-diag \
   --android-image artifacts/fixtures/native-image-0005/image.json \
   --webview-provider artifacts/fixtures/webview-provider-0005 \
   --query "imageCache=off&fuseProfile=1&strictIdentityCaps=1" \
@@ -2927,5 +2953,16 @@ python3 tests/tailnet/chrome-webview-exit-node.py --mode enabled --with-webview 
 preauth key 有效期 1 h；超时后重跑 `tests/tailnet/start-headscale.sh` 会轮换凭据
 （`e-native-0005-exit-retry` 就是这次轮换前的 `Unauthorized registration`，不作为技术信号）。
 
-**未完成项**：native 档公网 HTTPS 的 `ERR_SOCKET_NOT_CONNECTED` 未定位；google 在本
-环境的出口网络上不可达，无法用任何镜像验证。
+### 17.11 下一个要修的点
+
+首次导航失败发生在 guest 内、SYN 已到出口之后。要定位它，下一次运行需要同时拿到：
+
+1. 第一次 `connect()`/首次读的 errno（在 syscall 层记录，不靠 Chromium 的 `net_error`）；
+2. relay 侧该 flow 的 key（uid/网络绑定/四元组）与 SYN-ACK 写入结果；
+3. Chromium 启动窗口内的 `NetworkChangeNotifier` 回调（`logcat -b events` 的
+   connectivity 广播）。
+
+三者对齐后才能判定是"首次 flow 的 uid/网络绑定未稳定导致回程被丢"（我们 Tunnel 侧要修）
+还是"Chromium 启动期网络变更回调主动中止"（客户端时序，重试即可）。
+
+**未完成项**：上述首连定位；google 在本环境的出口网络上不可达，无法用任何镜像验证。
