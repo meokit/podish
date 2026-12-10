@@ -122,6 +122,16 @@ printf '%s\r\n' 'GET / HTTP/1.1' 'Host: 1.1.1.1' 'Connection: close' '' > /data/
 k "NC_RC=$?"
 head -6 /data/local/tmp/wv-nc-out.txt | while IFS= read -r l; do k "NC|$l"; done
 
+# Name resolution is part of the public-site failure story: a poisoned or
+# rewritten answer points the client at the wrong host, and the TLS handshake
+# then fails with a connection reset that looks like a transport bug. Log the
+# addresses the guest actually gets, next to the literal-IP control above.
+k "RESOLVE_BEGIN"
+for name in example.com www.google.com; do
+    k "RESOLVE|$name|$(ping -c 1 -W 2 "$name" 2>&1 | grep -m1 -E 'PING |unknown host')"
+done
+k "RESOLVE_END"
+
 # How the framework exposes (or fails to expose) the WebView update service,
 # plus any boot-time WebView log, before the per-site log buffer is cleared.
 k "SERVICE_BEGIN"
@@ -146,6 +156,26 @@ k "ZYGOTE pid=$z"
 # this image can run because its zygote cannot create a sandboxed renderer.
 k "MULTIPROCESS_CMD $(cmd webviewupdate enable-multiprocess false 2>&1)"
 k "MULTIPROCESS_STATE $(dumpsys webviewupdate 2>/dev/null | grep -i 'multiprocess' | tr '\n' ' ')"
+
+# Warm the WebView client once before the timed launches. On this guest the
+# first cold start loads the provider, spins up the child zygote and starts the
+# sandboxed renderer, which takes well over the fixed `am start -W` budget
+# (~52s), so a cold timed launch reports `Status: timeout` even when the page
+# appears later. The warm-up is a plain VIEW intent to about:blank; it changes
+# no product behaviour and makes the measured launches measure the page.
+k "PREWARM_BEGIN"
+am start -n org.chromium.webview_shell/.WebViewBrowserActivity -a android.intent.action.VIEW -d 'about:blank' 2>&1 |
+    while IFS= read -r l; do k "PREWARM|$l"; done
+n=0
+while [ "$n" -lt 90 ]; do
+    dumpsys window 2>/dev/null | grep -q 'mCurrentFocus=.*WebViewBrowserActivity' && break
+    n=$((n+1)); sleep 2
+done
+k "PREWARM_FOCUS iterations=$n focus=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus)"
+# The renderer also has to finish its first navigation; 20s is enough for
+# about:blank once the activity is focused.
+sleep 20
+k "PREWARM_END"
 
 # Site 1: explicit VIEW intent for the real public site.
 logcat -c 2>/dev/null
@@ -675,7 +705,7 @@ def main():
                         # A cold WebView in this guest needs well over a minute
                         # before it can paint, so keep observing past the first
                         # ten seconds instead of only capturing the splash.
-                        schedule = [(am1 + d, f"site1-{int(d)}s") for d in (3, 20, 45, 75, 105)]
+                        schedule = [(am1 + d, f"site1-{int(d)}s") for d in (3, 20, 45, 75, 105, 150)]
                     if "AM2_BEGIN" in line and am2 is None:
                         am2 = time.monotonic()
                         schedule += [(am2 + d, f"site2-{int(d)}s") for d in (3, 20, 45)]
