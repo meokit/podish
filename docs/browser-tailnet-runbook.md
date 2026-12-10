@@ -164,11 +164,16 @@ python3 Podish.Browser/scripts/shared_toolchain.py \
 ```
 
 Publish to a new directory (the helper will not overwrite an existing
-publish):
+publish). These harness runs need `--qualification`: a Release publish
+deliberately does **not** export `RunTunnelPump`, the self-tests, the DERP
+probes or the tailnet data plane (`PrepareTailnet…`/`PollTailnetRelay`), and
+`shared_toolchain.py publish` runs `check_release_exports.py` to enforce it.
+Without the flag `startTailnetRelay` fails with "requires a qualification
+build" instead of silently running an unqualified relay:
 
 ```sh
 python3 Podish.Browser/scripts/shared_toolchain.py \
-  --root "$TOOLCHAIN" --jobs 4 publish --out "$OUT/publish"
+  --root "$TOOLCHAIN" --jobs 4 publish --out "$OUT/publish" --qualification
 ```
 
 The helper uses Release, AArch64-only (`FiberGuestI386=false`), baking
@@ -294,7 +299,7 @@ is not a tailnet problem.
 # Guest /dev/kmsg (the only in-guest evidence channel) is only forwarded to
 # the page console by a boot-profile build.
 python3 Podish.Browser/scripts/shared_toolchain.py \
-  --root "$TOOLCHAIN" --jobs 4 publish --out "$OUT/publish-profile" --boot-profile
+  --root "$TOOLCHAIN" --jobs 4 publish --out "$OUT/publish-profile" --boot-profile --qualification
 
 python3 tests/tailnet/chrome-webview-exit-node.py \
   --wwwroot "$OUT/publish-profile/wwwroot" \

@@ -3126,3 +3126,102 @@ distinct `net::ERR_*`（WebView 的错误页不一定写 logcat，本 run 就是
 
 也就是说本 run 的 example.com **两次都没出正文**（两次错误码还不同），apple 重试也未渲染；
 把它们当作"重试即可成功"会与留档不符，故按上表逐条记录。
+
+## 18. 上游合入前的 5 个 P0 整改（2026-12-11）
+
+本节记录审计给出的 5 个 P0 的改法、验证方式与仍然存在的前提。改动只涉及
+`Fiberish.Core`/`Podish.Core`/`Podish.Browser` 的资格工具与显示/退出路径、
+`tests/tailnet`、`tests/browser` 与文档；没有改 Rust、Tunnel/DERP/WG 的控制面 ABI，
+没有改镜像 blob。
+
+### 18.1 Native Android 出网权限（P0-1）
+
+问题：`PrivateEgressPolicy.RequireInternetGroup` 只在测试里被打开。Native 私网
+namespace 用宿主 socket 承载 guest egress，缺 `AID_INET` 的进程因此仍能出网。
+
+改法：`Podish.Core/ContainerRuntimeService.cs` 在 Nat 分支装配 namespace 时调用新的
+`ConfigureAndroidPrivateEgress(policy, request.EnableAndroidBinder)`；普通 Linux
+容器保持默认（false）。依据写在方法注释里：这是唯一把 guest socket 落到宿主 socket
+的路径，而 Android 用 `AID_INET` 声明网络权限，所以检查必须与 namespace 一起装配，
+将来新的 Android 入口也不能绕过。
+
+验证：`Fiberish.Tests/Podish/PrivateEgressNatTests.cs`
+`AndroidPrivateEgress_RequiresInternetGroup_ForTcpAndUdp` 通过生产函数装配策略，再对
+**TCP（connect）与 UDP（sendto）**分别断言：无 `AID_INET` → `EACCES`；有 `AID_INET`
+→ 通过策略（`ENETUNREACH` 来自刻意 decline 的 resolver）；root/系统服务 → 通过。
+`AndroidPrivateEgress_IsOffForPlainLinuxContainers` 固定普通 Linux 的兼容默认。
+
+仍存在的前提：本机缺少 `tests/android/native-private-network.py` 要求的
+`--compositor`、`--angle-dir` 与 native fixture，未能在真实 Android 启动里复跑该三类
+进程；这一点在报告里列为未完成，而不是用单测冒充。
+
+### 18.2 Release 里的 relay/资格入口（P0-2）
+
+问题：`startTailnetRelay` 移交 netmap 快照后停止 control，之后没有撤权通道；Rust 侧
+`Stale:false` 且入站只有路由所有者检查，没有 ACL。Release 发布物里任何人都能起这个
+数据面。
+
+改法（最小合入）：新增 MSBuild 属性 `PodishQualificationTools`（默认 `false`，
+`true` 时定义 `PODISH_QUALIFICATION`）。只有该构建才 `[JSExport]`
+`RunTunnelPump`、`RunTunnelSelfTest`、`RunNetnsDnsSelfTest`、`RunControlCodecSelfTest`、
+`RunWireGuardSelfTest`、两个 DERP probe，以及 tailnet 数据面
+`PrepareTailnetDataPlane`/`PrepareTailnetExitDataPlane`/`PollTailnetRelay`/
+`StopTailnetDataPlane`/`CopyTailnetStats`。真实 guest 需要的非阻塞 `Step`/路由路径
+不受影响（`StepTailnet`、`ServiceTailnetGuest` 未加门）。JS 侧 `startTailnetRelay`
+先调用始终导出的 `QualificationToolsEnabled()`，Release 下直接抛
+`requires a qualification build (-p:PodishQualificationTools=true)`。
+
+发布前检查：`Podish.Browser/scripts/check_release_exports.py` 解析每个 wasm 的 export
+section，出现任一上述名字即失败；`shared_toolchain.py publish` 在**非**
+`--qualification` 发布中自动运行它。runbook 与 `tests/tailnet/README.md` 的 harness
+发布命令已改为 `--qualification`，并写明 Release 不含这些入口。
+
+### 18.3 持久 `/data` 关闭与"已保留"（P0-3）
+
+问题：退出包先发、卷 `Dispose()` 在 `finally` 里后做；页面收到退出包就显示
+"Persistent /data retained."，flush/close 失败也照报。
+
+改法：`Podish.Core/PodishExitNotice.cs` 定义终态包布局（退出码 + 存储状态 + UTF-8
+诊断）与 `CloseVolume`；`BrowserExports.RunUntilExitAsync` **先**关闭卷、**再**发一次
+终态包。状态为 `NoVolume`/`Closed`/`Failed`。前端新增
+`Podish.Browser/frontend/src/exit-notice.js`（`parseExitPacket`/`formatExitNotice`），
+`AndroidDevices.jsx` 只有 `Closed` 才显示 "retained"；失败显示
+`Persistent /data was NOT retained: <原因>`，并保留诊断日志。旧格式（无状态字节）按
+`Failed` 处理，不会误报保留。
+
+验证：`tests/browser/exit-notice.test.mjs`（node --test，6 条）覆盖 flush 失败、
+close 超时、无卷、旧包；`Fiberish.Tests/Podish/PodishExitNoticeTests.cs`（4 条）覆盖
+包往返与 `CloseVolume` 的失败/超时映射。
+
+### 18.4 缺软件 HWC 时不再等首帧（P0-4）
+
+问题：产品 profile 总传 `androidboot.podish_wayland=1`，但缺
+`/vendor/lib64/hw/hwcomposer.podish.so` 时 guest 只是不选 Wayland，最终表现为
+"等首帧"；`BrowserLayerRootfs` 之前只校验存储与 `build.prop`。
+
+改法：新增 `Podish.Core/AndroidSoftwareDisplay.RequireHwc`，在合并后的镜像索引上检查
+ABI（`arm64`）与该 HWC 是否为普通文件；`BrowserLayerRootfs.CreateRootFileSystemFactory`
+增加 `requireSoftwareHwc` 参数，`StartStoredImage` 对 `android && !hardwareDisplay`
+传入 true，因此错误发生在 `/init` 之前，消息包含具体路径、镜像 URL 与修复方法
+（`android/build-wayland-hwc.sh` + overlay，或改用硬件显示 profile）。运行期
+"socket 未连上 compositor" 通过新的 `GetDisplayDiagnostics()`（Wayland client 数、
+frame 数、socket 路径）单独报告；harness 在结果里记录并在 0 frame 时打印
+`DISPLAY DIAG`，与"缺库"的启动前失败区分。
+
+验证：`Fiberish.Tests/Podish/AndroidSoftwareDisplayTests.cs`（4 条：存在通过、缺失带
+路径/修复、目录被拒、非 arm64 ABI 被拒）。
+
+仍存在的前提：没有"无诊断 overlay 且自带该 HWC"的可发布镜像，因此本轮**没有**做
+"缺库立即失败 / 有库出首帧"的整机启动验证；只做了索引校验与诊断导出的代码级验证。
+
+### 18.5 资格服务的静态文件边界（P0-5）
+
+问题：三个 harness 把请求路径直接拼到根目录，`..%2f`、绝对路径或根外符号链接可越界。
+
+改法：新增 `tests/tailnet/static_files.py`，声明每个 URL 前缀对应的根，先解码、拒绝
+绝对路径与 `..` 段，再 `resolve()` 并要求仍在声明根内；只返回普通文件。三个脚本
+（`chrome-webview-exit-node.py`、`chrome-tailnet-guest.py`、`chrome-exit-node.py`）
+改为调用同一个 `StaticRoutes.translate`，仍只绑定 `127.0.0.1`。
+
+验证：`tests/tailnet/test_static_files.py`（5 条）对三个脚本各断言：声明文件可取；
+`..%2f`、绝对路径、根外符号链接（末级与祖先）、未声明前缀都被拒。

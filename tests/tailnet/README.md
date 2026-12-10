@@ -90,7 +90,8 @@ probe artifact. The test requires an already registered fixture peer
 D=$PODISH_ARTIFACTS/evidence/control-browser
 tests/tailnet/start-headscale.sh
 python3 Podish.Browser/scripts/shared_toolchain.py \
-  --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 publish --out "$D/publish"
+  --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 publish --out "$D/publish" \
+  --qualification
 python3 tests/tailnet/chrome-rust-control.py "$D/publish/wwwroot" --out "$D/chrome"
 node --test tests/browser/control-sab.test.mjs
 tests/tailnet/stop.sh
