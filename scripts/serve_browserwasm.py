@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import functools
 import http.server
-import socketserver
 import os
 from pathlib import Path
 
@@ -15,6 +14,7 @@ class CoopCoepHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
         self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Accept-Encoding")
         super().end_headers()
 
     def guess_type(self, path: str) -> str:
@@ -33,6 +33,15 @@ class CoopCoepHandler(http.server.SimpleHTTPRequestHandler):
         if os.path.isdir(path):
             return super().send_head()
 
+        # Pages release workers request explicit .wasm.br URLs. Chrome on
+        # ordinary LAN HTTP does not advertise Brotli, even when the local
+        # development origin is treated as secure. Serve the matching raw
+        # Wasm representation in that case, without a Content-Encoding.
+        accept_encoding = (self.headers.get("Accept-Encoding") or "").lower()
+        accepts_br = accepts_encoding(accept_encoding, "br")
+        if path.endswith(".wasm.br") and not accepts_br and os.path.isfile(path[:-3]):
+            path = path[:-3]
+
         # Content negotiation for precompressed assets
         encoding = None
         if path.endswith(".br"):
@@ -42,14 +51,13 @@ class CoopCoepHandler(http.server.SimpleHTTPRequestHandler):
 
         if not os.path.exists(path):
             # Prefer br over gzip when browser asks for them.
-            accept_encoding = (self.headers.get("Accept-Encoding") or "").lower()
             if ".br" not in path and ".gz" not in path:
-                if "br" in accept_encoding:
+                if accepts_br:
                     candidate = path + ".br"
                     if os.path.isfile(candidate):
                         path = candidate
                         encoding = "br"
-                if encoding is None and "gzip" in accept_encoding:
+                if encoding is None and accepts_encoding(accept_encoding, "gzip"):
                     candidate = path + ".gz"
                     if os.path.isfile(candidate):
                         path = candidate
@@ -133,6 +141,19 @@ class CoopCoepHandler(http.server.SimpleHTTPRequestHandler):
         super().copyfile(source, outputfile)
 
 
+def accepts_encoding(header: str, coding: str) -> bool:
+    """Conservatively use a compressed representation only if negotiated."""
+    for entry in header.split(","):
+        parts = [part.strip() for part in entry.split(";")]
+        if parts[0] != coding:
+            continue
+        try:
+            return all(float(p.split("=", 1)[1]) > 0 for p in parts[1:] if p.startswith("q="))
+        except ValueError:
+            return False
+    return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Serve browser-wasm publish output with COOP/COEP headers.")
     # Default search paths for standard .NET Wasm publish layouts
@@ -149,7 +170,7 @@ def main() -> None:
     directory = Path(args.dir).resolve()
     handler = functools.partial(CoopCoepHandler, directory=str(directory))
 
-    with socketserver.ThreadingTCPServer((args.host, args.port), handler) as httpd:
+    with http.server.ThreadingHTTPServer((args.host, args.port), handler) as httpd:
         print(f"Serving {directory} at http://{args.host}:{args.port}")
         httpd.serve_forever()
 
