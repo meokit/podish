@@ -18,6 +18,12 @@ internal static partial class BrowserSabInterop
     internal const int IrqTimer = 1 << 3;
     internal const int IrqSchedulerWake = 1 << 4;
     internal const int IrqHttpRpc = 1 << 6;
+    internal const int IrqTunnel = 1 << 8;
+    internal const int IrqTunnelOutput = 1 << 9;
+    internal const int IrqDerp = 1 << 10;
+    internal const int IrqControl = 1 << 12;
+    internal const int TunnelPacketCapacity = 1536;
+    internal const int TunnelSlotCount = 16;
 
     internal const int EventInputBytes = 1;
     internal const int EventOutputBytes = 2;
@@ -25,6 +31,7 @@ internal static partial class BrowserSabInterop
     internal const int EventControl = 4;
     internal const int EventLogMessage = 5;
     internal const int EventHttpRequest = 6;
+    internal const int EventTouch = 7;
 
     internal const int HttpRpcResultOk = 0;
     internal const int HttpRpcResultTimeout = -1;
@@ -67,8 +74,56 @@ internal static partial class BrowserSabInterop
     [JSImport("writeOutputPacketFromMemory", "podish-worker.mjs")]
     internal static unsafe partial int WriteOutputPacketFromMemory(int eventType, nint buffer, int length);
 
+    [JSImport("publishTerminal", "podish-worker.mjs")]
+    internal static partial void PublishTerminal(string json);
+
     [JSImport("writeLogPacketFromMemory", "podish-worker.mjs")]
     internal static unsafe partial int WriteLogPacketFromMemory(int eventType, nint buffer, int length, int flags);
+
+    [JSImport("derpRequestConnect", "podish-worker.mjs")]
+    internal static partial bool DerpRequestConnect();
+
+    [JSImport("derpStatus", "podish-worker.mjs")]
+    internal static partial int DerpStatus();
+
+    [JSImport("derpCloseCode", "podish-worker.mjs")]
+    internal static partial int DerpCloseCode();
+
+    [JSImport("derpRxIntoMemory", "podish-worker.mjs")]
+    internal static partial int DerpRxIntoMemory(nint buffer, int capacity);
+
+    [JSImport("derpTxWritable", "podish-worker.mjs")]
+    internal static partial int DerpTxWritable();
+
+    [JSImport("derpTxFromMemory", "podish-worker.mjs")]
+    internal static partial int DerpTxFromMemory(nint buffer, int length);
+
+    [JSImport("controlStatus", "podish-worker.mjs")]
+    internal static partial int ControlStatus();
+
+    [JSImport("controlRxIntoMemory", "podish-worker.mjs")]
+    internal static partial int ControlRxIntoMemory(nint buffer, int capacity);
+
+    [JSImport("controlTxFromMemory", "podish-worker.mjs")]
+    internal static partial int ControlTxFromMemory(nint buffer, int length);
+
+    [JSImport("controlTxWritable", "podish-worker.mjs")]
+    internal static partial int ControlTxWritable();
+
+    [JSImport("tunnelRxIntoMemory", "podish-worker.mjs")]
+    internal static partial int TunnelRxIntoMemory(nint buffer, int capacity);
+
+    [JSImport("tunnelTxFromMemory", "podish-worker.mjs")]
+    internal static partial int TunnelTxFromMemory(nint buffer, int length);
+
+    [JSImport("tunnelTxWritable", "podish-worker.mjs")]
+    internal static partial int TunnelTxWritable();
+
+    [JSImport("tunnelStopRequested", "podish-worker.mjs")]
+    internal static partial bool TunnelStopRequested();
+
+    [JSImport("waitForTunnelInterruptSync", "podish-worker.mjs")]
+    internal static partial int WaitForTunnelInterrupt();
 
     [JSImport("httpRpcBeginStreamGet", "podish-worker.mjs")]
     internal static unsafe partial int HttpRpcBeginStreamGet(

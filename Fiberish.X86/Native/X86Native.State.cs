@@ -4,6 +4,23 @@ namespace Fiberish.X86.Native;
 
 public unsafe partial class X86Native
 {
+    // Mirrors libfibercpu/src/syscall_frame.h, independent of host pointer width.
+    // The native stack frame may not escape the synchronous callback.
+    [StructLayout(LayoutKind.Explicit, Size = 72)]
+    internal struct SyscallFrame
+    {
+        internal const uint ResultValid = 1;
+        [FieldOffset(0)] public ulong PcAfter;
+        [FieldOffset(8)] public fixed ulong Arguments[6];
+        [FieldOffset(56)] public ulong Result;
+        [FieldOffset(64)] public uint Number;
+        [FieldOffset(68)] public uint Flags;
+    }
+
+    [LibraryImport(LibName, EntryPoint = "X86_SetSyscallFrameHook")]
+    internal static partial void SetSyscallFrameHook(nint state,
+        delegate* unmanaged<nint, SyscallFrame*, nint, int> hook, nint userdata);
+
     [StructLayout(LayoutKind.Sequential)]
     public struct PageMapping64
     {

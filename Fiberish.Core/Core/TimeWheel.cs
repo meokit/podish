@@ -120,9 +120,9 @@ public class TimeWheel
                 var next = timer.Next;
                 if (!timer.Canceled)
                 {
-                    Logger.LogTrace(
+                    Logger.LogTraceDeferred(
                         "[TimeWheel] Fire timer currentTick={CurrentTick} expiration={Expiration} callback={Callback}",
-                        CurrentTick, timer.ExpirationTick, timer.Callback?.Method.Name ?? "<null>");
+                        $"{CurrentTick}{timer.ExpirationTick}{timer.Callback?.Method.Name ?? "<null>"}");
                     timer.Callback?.Invoke();
                 }
 

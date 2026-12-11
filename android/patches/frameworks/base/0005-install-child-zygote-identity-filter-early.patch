@@ -1,0 +1,124 @@
+diff --git a/core/java/com/android/internal/os/ZygoteConnection.java b/core/java/com/android/internal/os/ZygoteConnection.java
+--- a/core/java/com/android/internal/os/ZygoteConnection.java
++++ b/core/java/com/android/internal/os/ZygoteConnection.java
+@@ -249,6 +249,20 @@
+
+                 if (parsedArgs.mInvokeWith != null || parsedArgs.mStartChildZygote
+                         || !multipleOK || peer.getUid() != Process.SYSTEM_UID) {
++                    // Validate the same identity range that ChildZygoteInit will use,
++                    // before forking a process that can retain identity capabilities.
++                    int childUidMin = -1;
++                    int childUidMax = -1;
++                    if (parsedArgs.mStartChildZygote) {
++                        childUidMin = ChildZygoteInit.parseIntFromArg(parsedArgs.mRemainingArgs,
++                                Zygote.CHILD_ZYGOTE_UID_RANGE_START);
++                        childUidMax = ChildZygoteInit.parseIntFromArg(parsedArgs.mRemainingArgs,
++                                Zygote.CHILD_ZYGOTE_UID_RANGE_END);
++                        if (childUidMin < Process.FIRST_APP_ZYGOTE_ISOLATED_UID
++                                || childUidMax < childUidMin) {
++                            throw new IllegalArgumentException("Invalid child Zygote isolated UID range");
++                        }
++                    }
+                     // Continue using old code for now. TODO: Handle these cases in the other path.
+                     pid = Zygote.forkAndSpecialize(parsedArgs.mUid, parsedArgs.mGid,
+                             parsedArgs.mGids, parsedArgs.mRuntimeFlags, rlimits,
+@@ -257,7 +271,7 @@
+                             parsedArgs.mInstructionSet, parsedArgs.mAppDataDir,
+                             parsedArgs.mIsTopApp, parsedArgs.mPkgDataInfoList,
+                             parsedArgs.mAllowlistedDataInfoList, parsedArgs.mBindMountAppDataDirs,
+-                            parsedArgs.mBindMountAppStorageDirs);
++                            parsedArgs.mBindMountAppStorageDirs, childUidMin, childUidMax);
+
+                     try {
+                         if (pid == 0) {
+diff --git a/core/java/com/android/internal/os/Zygote.java b/core/java/com/android/internal/os/Zygote.java
+--- a/core/java/com/android/internal/os/Zygote.java
++++ b/core/java/com/android/internal/os/Zygote.java
+@@ -348,14 +348,15 @@
+             int[][] rlimits, int mountExternal, String seInfo, String niceName, int[] fdsToClose,
+             int[] fdsToIgnore, boolean startChildZygote, String instructionSet, String appDataDir,
+             boolean isTopApp, String[] pkgDataInfoList, String[] allowlistedDataInfoList,
+-            boolean bindMountAppDataDirs, boolean bindMountAppStorageDirs) {
++            boolean bindMountAppDataDirs, boolean bindMountAppStorageDirs,
++            int childUidMin, int childUidMax) {
+         ZygoteHooks.preFork();
+
+         int pid = nativeForkAndSpecialize(
+                 uid, gid, gids, runtimeFlags, rlimits, mountExternal, seInfo, niceName, fdsToClose,
+                 fdsToIgnore, startChildZygote, instructionSet, appDataDir, isTopApp,
+                 pkgDataInfoList, allowlistedDataInfoList, bindMountAppDataDirs,
+-                bindMountAppStorageDirs);
++                bindMountAppStorageDirs, childUidMin, childUidMax);
+         if (pid == 0) {
+             // Note that this event ends at the end of handleChildProc,
+             Trace.traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, "PostFork");
+@@ -378,7 +379,7 @@
+             int[] fdsToClose, int[] fdsToIgnore, boolean startChildZygote, String instructionSet,
+             String appDataDir, boolean isTopApp, String[] pkgDataInfoList,
+             String[] allowlistedDataInfoList, boolean bindMountAppDataDirs,
+-            boolean bindMountAppStorageDirs);
++            boolean bindMountAppStorageDirs, int childUidMin, int childUidMax);
+
+     /**
+      * Specialize an unspecialized app process.  The current VM must have been started
+diff --git a/core/jni/com_android_internal_os_Zygote.cpp b/core/jni/com_android_internal_os_Zygote.cpp
+--- a/core/jni/com_android_internal_os_Zygote.cpp
++++ b/core/jni/com_android_internal_os_Zygote.cpp
+@@ -1737,7 +1737,8 @@
+                              jstring managed_instruction_set, jstring managed_app_data_dir,
+                              bool is_top_app, jobjectArray pkg_data_info_list,
+                              jobjectArray allowlisted_data_info_list, bool mount_data_dirs,
+-                             bool mount_storage_dirs) {
++                             bool mount_storage_dirs, jint child_uid_min = -1,
++                             jint child_uid_max = -1) {
+     const char* process_name = is_system_server ? "system_server" : "zygote";
+     auto fail_fn = std::bind(ZygoteFailure, env, process_name, managed_nice_name, _1);
+     auto extract_fn = std::bind(ExtractJString, env, process_name, managed_nice_name, _1);
+@@ -1849,6 +1850,19 @@
+         fail_fn(CREATE_ERROR("setresuid(%d) failed: %s", uid, strerror(errno)));
+     }
+
++    // With no SELinux domain transition in the Podish product, install the
++    // original Android child-Zygote identity policy while still executing
++    // trusted native specialization. In particular, do this before activating
++    // retained capabilities or entering any Java child/application code.
++    if (is_child_zygote && GetBoolProperty("ro.boot.podish", false)) {
++        if (child_uid_min < 0 || child_uid_max < child_uid_min ||
++            prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
++            !install_setuidgid_seccomp_filter(child_uid_min, child_uid_max)) {
++            fail_fn(CREATE_ERROR("Could not install early child Zygote identity policy."));
++        }
++        ALOGI("Podish: child Zygote identity policy installed before capability activation");
++    }
++
+     // The "dumpable" flag of a process, which controls core dump generation, is
+     // overwritten by the value in /proc/sys/fs/suid_dumpable when the effective
+     // user or group ID changes. See proc(5) for possible values. In most cases,
+@@ -2326,7 +2340,8 @@
+         jintArray managed_fds_to_close, jintArray managed_fds_to_ignore, jboolean is_child_zygote,
+         jstring instruction_set, jstring app_data_dir, jboolean is_top_app,
+         jobjectArray pkg_data_info_list, jobjectArray allowlisted_data_info_list,
+-        jboolean mount_data_dirs, jboolean mount_storage_dirs) {
++        jboolean mount_data_dirs, jboolean mount_storage_dirs,
++        jint child_uid_min, jint child_uid_max) {
+     jlong capabilities = CalculateCapabilities(env, uid, gid, gids, is_child_zygote);
+
+     if (UNLIKELY(managed_fds_to_close == nullptr)) {
+@@ -2369,7 +2384,7 @@
+                          mount_external, se_info, nice_name, false, is_child_zygote == JNI_TRUE,
+                          instruction_set, app_data_dir, is_top_app == JNI_TRUE, pkg_data_info_list,
+                          allowlisted_data_info_list, mount_data_dirs == JNI_TRUE,
+-                         mount_storage_dirs == JNI_TRUE);
++                         mount_storage_dirs == JNI_TRUE, child_uid_min, child_uid_max);
+     }
+     return pid;
+ }
+@@ -2845,7 +2860,7 @@
+ static const JNINativeMethod gMethods[] = {
+         {"nativeForkAndSpecialize",
+          "(II[II[[IILjava/lang/String;Ljava/lang/String;[I[IZLjava/lang/String;Ljava/lang/"
+-         "String;Z[Ljava/lang/String;[Ljava/lang/String;ZZ)I",
++         "String;Z[Ljava/lang/String;[Ljava/lang/String;ZZII)I",
+          (void*)com_android_internal_os_Zygote_nativeForkAndSpecialize},
+         {"nativeForkSystemServer", "(II[II[[IJJ)I",
+          (void*)com_android_internal_os_Zygote_nativeForkSystemServer},

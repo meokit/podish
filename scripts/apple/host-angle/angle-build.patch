@@ -1,0 +1,36 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 87979fc..d083c77 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1513,6 +1513,9 @@ template("angle_libGLESv2") {
+   angle_shared_library(target_name) {
+     sources =
+         invoker.sources + libglesv2_entry_point_sources + libglesv2_sources
++    if (angle_enable_metal && is_mac) {
++      sources += [ "src/libGLESv2/podish_linear_copy.mm" ]
++    }
+     deps = invoker.deps + [ ":includes" ]
+     defines = [ "LIBGLESV2_IMPLEMENTATION" ]
+
+diff --git a/src/libANGLE/renderer/metal/metal_backend.gni b/src/libANGLE/renderer/metal/metal_backend.gni
+index d8ab289..6143216 100644
+--- a/src/libANGLE/renderer/metal/metal_backend.gni
++++ b/src/libANGLE/renderer/metal/metal_backend.gni
+@@ -92,6 +92,8 @@ declare_args() {
+   # Set to precompile internal shaders for iOS or cross-compilation.
+   # Leave empty for default behavior.
+   angle_metal_toolchain_dir = ""
++  # Allow runtime compilation on hosts without the optional Metal toolchain.
++  podish_angle_metal_runtime_shaders = false
+ }
+
+ # We can build the ANGLE internal shaders at build-time if we have access to the
+@@ -102,7 +104,7 @@ declare_args() {
+ # precompiling the internal shaders anyway, which enables prebuilt internal
+ # shaders for iOS as well.
+ metal_internal_shader_compilation_supported =
+-    angle_has_build &&
++    angle_has_build && !podish_angle_metal_runtime_shaders &&
+     (angle_metal_toolchain_dir != "" || (!is_ios && target_os == host_os))
+
+ metal_internal_shaders_header =

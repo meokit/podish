@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.podish.tests.stage2storage">
+      <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="33"/>
+      <application android:label="Synthetic graphics probe">
+        <activity android:name=".StorageProbe" android:exported="true" />
+      </application>
+    </manifest>

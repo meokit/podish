@@ -1,0 +1,71 @@
+diff --git a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+@@ -1215,6 +1215,23 @@
+     }
+
+     const gl::Framebuffer *drawFramebuffer = context->getState().getDrawFramebuffer();
++    // Read-only attachment usage is a render-pass property, not just pipeline
++    // state. A writable depth aspect cannot also be sampled in the same pass.
++    // End the old pass before a draw changes either aspect's write access.
++    if (mCurrentRenderPassDesc && mCurrentRenderPassDesc->depthStencilAttachment)
++    {
++        const auto &attachment = *mCurrentRenderPassDesc->depthStencilAttachment;
++        const bool depthReadOnly = !drawFramebuffer->hasDepth() || !mState.isDepthWriteEnabled();
++        const bool stencilReadOnly =
++            !drawFramebuffer->hasStencil() ||
++            !mState.isStencilWriteEnabled(drawFramebuffer->getStencilBitCount());
++        if (attachment.depthReadOnly != depthReadOnly ||
++            attachment.stencilReadOnly != stencilReadOnly)
++        {
++            ANGLE_TRY(endRenderPass(webgpu::RenderPassClosureReason::NewRenderPass));
++        }
++    }
++
+     // ANGLE flips clip-space Y for bottom-origin FBO storage, but not for
+     // imported top-origin window buffers. The pipeline winding must follow
+     // the same sign used by the vertex shader, including clip control.
+diff --git a/src/libANGLE/renderer/wgpu/FramebufferWgpu.cpp b/src/libANGLE/renderer/wgpu/FramebufferWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/FramebufferWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/FramebufferWgpu.cpp
+@@ -755,8 +755,8 @@
+     {
+         clearRenderPassDesc.depthStencilAttachment = webgpu::CreateNewClearDepthStencilAttachment(
+             mDeferredClears.getDepthValue(), mDeferredClears.getStencilValue(),
+-            mRenderTargetCache.getDepthStencil()->getTextureView(), !mDeferredClears.hasDepth(),
+-            !mDeferredClears.hasStencil());
++            mRenderTargetCache.getDepthStencil()->getTextureView(), mDeferredClears.hasDepth(),
++            mDeferredClears.hasStencil());
+     }
+
+     mCurrentRenderPassDesc = std::move(clearRenderPassDesc);
+@@ -784,6 +784,18 @@
+ angle::Result FramebufferWgpu::startNewRenderPass(ContextWgpu *contextWgpu)
+ {
+     ANGLE_TRY(contextWgpu->endRenderPass(webgpu::RenderPassClosureReason::NewRenderPass));
++
++    const gl::State &glState = contextWgpu->getState();
++    const bool depthWritable = mState.hasDepth() && glState.isDepthWriteEnabled();
++    const bool stencilWritable =
++        mState.hasStencil() && glState.isStencilWriteEnabled(mState.getStencilBitCount());
++    // A read-only aspect cannot use a clear load operation. Execute any
++    // pending clear before opening the read-only draw pass.
++    if ((!depthWritable && mDeferredClears.hasDepth()) ||
++        (!stencilWritable && mDeferredClears.hasStencil()))
++    {
++        ANGLE_TRY(flushDeferredClears(contextWgpu));
++    }
+
+     webgpu::PackedRenderPassDescriptor newRenderPass;
+     for (size_t colorIndexGL : mState.getColorAttachmentsMask())
+@@ -811,8 +823,8 @@
+     {
+         webgpu::PackedRenderPassDepthStencilAttachment dsAttachment =
+             webgpu::CreateNewDepthStencilAttachment(
+-                mRenderTargetCache.getDepthStencil()->getTextureView(), mState.hasDepth(),
+-                mState.hasStencil());
++                mRenderTargetCache.getDepthStencil()->getTextureView(), depthWritable,
++                stencilWritable);
+
+         if (mDeferredClears.hasDepth())
+         {

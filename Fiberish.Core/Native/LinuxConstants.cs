@@ -365,6 +365,8 @@ public static class LinuxConstants
     public const int PR_GET_PDEATHSIG = 2;
     public const int PR_GET_DUMPABLE = 3;
     public const int PR_SET_DUMPABLE = 4;
+    public const int PR_GET_KEEPCAPS = 7;
+    public const int PR_SET_KEEPCAPS = 8;
     public const int PR_GET_TIMING = 13;
     public const int PR_SET_TIMING = 14;
     public const int PR_SET_NAME = 15;
@@ -604,6 +606,7 @@ public static class LinuxConstants
     public const int IPPROTO_ICMPV6 = 58;
     public const int ICMPV6_FILTER = 1;
     public const int IP_STRIPHDR = 23;
+    public const int IP_MULTICAST_ALL = 49;
 
     public const int SOL_SOCKET = 1;
     public const int SCM_RIGHTS = 1;
@@ -612,6 +615,7 @@ public static class LinuxConstants
     public const int SO_TYPE = 3;
     public const int SO_ERROR = 4;
     public const int SO_REUSEADDR = 2;
+    public const int SO_BROADCAST = 6;
     public const int SO_SNDBUF = 7;
     public const int SO_RCVBUF = 8;
     public const int SO_KEEPALIVE = 9;
@@ -622,8 +626,13 @@ public static class LinuxConstants
     public const int SO_REUSEPORT = 15;
     public const int SO_RCVTIMEO = 20;
     public const int SO_SNDTIMEO = 21;
+    public const int SO_RCVTIMEO_NEW = 66;
+    public const int SO_SNDTIMEO_NEW = 67;
     public const int SO_SNDBUFFORCE = 32;
     public const int SO_RCVBUFFORCE = 33;
+    public const int SO_MARK = 36;
+    public const int SO_PROTOCOL = 38;
+    public const int SO_DOMAIN = 39;
     public const int MCAST_JOIN_GROUP = 42;
     public const int MCAST_LEAVE_GROUP = 45;
     public const uint F_SETPIPE_SZ = 1031;
@@ -652,6 +661,7 @@ public static class LinuxConstants
     public const ushort RTM_NEWLINK = 16;
     public const ushort RTM_GETLINK = 18;
     public const ushort RTM_NEWADDR = 20;
+    public const ushort RTM_DELADDR = 21;
     public const ushort RTM_GETADDR = 22;
     public const ushort NLMSG_DONE = 3;
     public const ushort NLM_F_REQUEST = 0x0001;
@@ -662,6 +672,7 @@ public static class LinuxConstants
     public const uint IFF_UP = 0x1;
     public const uint IFF_RUNNING = 0x40;
     public const uint IFF_LOOPBACK = 0x8;
+    public const uint IFF_LOWER_UP = 0x10000;
     public const ushort ARPHRD_ETHER = 1;
     public const ushort ARPHRD_LOOPBACK = 772;
     public const ushort IFLA_ADDRESS = 1;
@@ -670,6 +681,8 @@ public static class LinuxConstants
     public const ushort IFA_ADDRESS = 1;
     public const ushort IFA_LOCAL = 2;
     public const ushort IFA_LABEL = 3;
+    public const ushort IFA_FLAGS = 8;
+    public const uint IFA_F_PERMANENT = 0x80;
     public const byte RT_SCOPE_UNIVERSE = 0;
     public const byte RT_SCOPE_HOST = 254;
 
@@ -681,5 +694,108 @@ public static class LinuxConstants
     public const uint SIOCGIFMTU = 0x8921;
     public const uint SIOCGIFINDEX = 0x8933;
     public const uint SIOCGIFTXQLEN = 0x8942;
+    public const uint SIOCSIFFLAGS = 0x8914;
+    public const uint SIOCSIFADDR = 0x8916;
+    public const uint SIOCSIFNETMASK = 0x891C;
+    public const uint SIOCGIFHWADDR = 0x8927;
+    public const uint SIOCSIFMTU = 0x8922;
     public const int IFNAMSIZ = 16;
+
+    // --- rtnetlink control plane (Track A) ---
+    public const ushort NLMSG_NOOP = 1;
+    public const ushort NLMSG_ERROR = 2;
+    public const ushort NLMSG_OVERRUN = 4;
+    public const ushort NLM_F_ACK = 0x0004;
+    // NLM_F_REPLACE/NLM_F_EXCL share bit values with the dump flags above; dump
+    // detection therefore always gates on the RTM_GET* message type first.
+    public const ushort NLM_F_REPLACE = 0x0100;
+    public const ushort NLM_F_EXCL = 0x0200;
+    public const ushort NLM_F_CREATE = 0x0400;
+    public const ushort NLM_F_APPEND = 0x0800;
+
+    public const ushort RTM_DELLINK = 17;
+    public const ushort RTM_NEWROUTE = 24;
+    public const ushort RTM_DELROUTE = 25;
+    public const ushort RTM_GETROUTE = 26;
+    public const ushort RTM_NEWNEIGH = 28;
+    public const ushort RTM_DELNEIGH = 29;
+    public const ushort RTM_GETNEIGH = 30;
+    public const ushort RTM_NEWRULE = 32;
+    public const ushort RTM_DELRULE = 33;
+    public const ushort RTM_GETRULE = 34;
+
+    public const ushort RTA_DST = 1;
+    public const ushort RTA_SRC = 2;
+    public const ushort RTA_IIF = 3;
+    public const ushort RTA_OIF = 4;
+    public const ushort RTA_GATEWAY = 5;
+    public const ushort RTA_PRIORITY = 6;
+    public const ushort RTA_PREFSRC = 7;
+    public const ushort RTA_METRICS = 8;
+    public const ushort RTA_TABLE = 15;
+
+    public const ushort NDA_DST = 1;
+    public const ushort NDA_LLADDR = 2;
+    public const ushort NUD_REACHABLE = 0x02;
+    public const ushort NUD_PROBE = 0x10;
+    public const ushort NUD_PERMANENT = 0x80;
+
+    public const ushort FRA_DST = 1;
+    public const ushort FRA_SRC = 2;
+    public const ushort FRA_IIFNAME = 3;
+    public const ushort FRA_GOTO = 4;
+    public const ushort FRA_PRIORITY = 5;
+    public const ushort FRA_FWMARK = 6;
+    public const ushort FRA_TABLE = 15;
+    public const ushort FRA_FWMASK = 16;
+    public const ushort FRA_OIFNAME = 17;
+    public const ushort FRA_UID_RANGE = 20;
+
+    public const int FR_ACT_TO_TBL = 1;
+    public const int FR_ACT_GOTO = 2;
+    public const int FR_ACT_NOP = 3;
+    public const int FR_ACT_BLACKHOLE = 6;
+    public const int FR_ACT_UNREACHABLE = 7;
+    public const int FR_ACT_PROHIBIT = 8;
+
+    public const int RT_TABLE_UNSPEC = 0;
+    public const int RT_TABLE_COMPAT = 252;
+    public const int RT_TABLE_DEFAULT = 253;
+    public const int RT_TABLE_MAIN = 254;
+    public const int RT_TABLE_LOCAL = 255;
+
+    public const byte RTN_UNICAST = 1;
+    public const byte RTN_LOCAL = 2;
+    public const byte RTN_BROADCAST = 3;
+    public const byte RTN_BLACKHOLE = 6;
+    public const byte RTN_UNREACHABLE = 7;
+    public const byte RTN_PROHIBIT = 8;
+    public const byte RTN_THROW = 9;
+
+    public const byte RTPROT_KERNEL = 2;
+    public const byte RTPROT_BOOT = 3;
+    public const byte RTPROT_STATIC = 4;
+
+    public const byte RT_SCOPE_SITE = 200;
+    public const byte RT_SCOPE_LINK = 253;
+    public const byte RT_SCOPE_NOWHERE = 255;
+
+    public const uint RTMGRP_LINK = 1;
+    public const uint RTMGRP_NOTIFY = 2;
+    public const uint RTMGRP_NEIGH = 4;
+    public const uint RTMGRP_IPV4_IFADDR = 0x10;
+    public const uint RTMGRP_IPV4_ROUTE = 0x40;
+    public const uint RTMGRP_IPV4_RULE = 0x80;
+
+    public const int SOL_NETLINK = 270;
+    public const int NETLINK_ADD_MEMBERSHIP = 1;
+    public const int NETLINK_DROP_MEMBERSHIP = 2;
+    public const int NETLINK_PKTINFO = 3;
+    public const int NETLINK_NO_ENOBUFS = 5;
+    public const int NETLINK_XFRM = 6;
+
+    // /proc/net/route flags
+    public const uint RTF_UP = 0x0001;
+    public const uint RTF_GATEWAY = 0x0002;
+    public const uint RTF_HOST = 0x0004;
 }

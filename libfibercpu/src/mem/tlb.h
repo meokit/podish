@@ -123,7 +123,7 @@ constexpr size_t EXEC_TLB_ENTRIES = 256;
 
 constexpr size_t ExecTlbIndex(GuestAddr address) { return (address >> PAGE_SHIFT) & (EXEC_TLB_ENTRIES - 1); }
 
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
 // Sparse physical backing for a direct-index cache of low guest addresses.
 // Only the MMU installs translations and clears them on a shootdown.
 struct ArmFlatTlb {
@@ -177,7 +177,7 @@ public:
     std::array<MicroTLB, TLB_ENTRIES> read_tlb;
     std::array<MicroTLB, TLB_ENTRIES> write_tlb;
     std::array<TlbEntry, EXEC_TLB_ENTRIES> exec_tlb;
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     ArmFlatTlb* arm_flat = nullptr;
 #endif
 
@@ -185,7 +185,7 @@ public:
 
     // Clear TLB
     void flush() {
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
         if (arm_flat) arm_flat->Clear();
 #endif
         for (auto& entry : read_tlb) entry.invalidate();
@@ -247,7 +247,7 @@ public:
 
     // AArch64 packs the 27-bit VPN in each existing tag word.
     void flush_arm_page(uint32_t tag) {
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
         if (arm_flat) arm_flat->Clear(tag);
 #endif
         const size_t index = tag & TLB_INDEX_MASK;
@@ -279,7 +279,7 @@ public:
             addend};
         if (readable) read_tlb[index] = entry;
         if (writable) write_tlb[index] = entry;
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
         if (arm_flat) {
             const bool usable = data_tag == tag || (arm_flat->shared_native && data_tag == (tag | ArmSharedAccessBit));
             arm_flat->Fill(tag, addend, readable && usable, writable && usable);

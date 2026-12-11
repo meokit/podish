@@ -6,5 +6,35 @@ edition = "2021"
 [lib]
 crate-type = ["cdylib", "staticlib"]
 
+[features]
+# Tailnet DNS and the packet-level MagicDNS responder are qualification-only.
+qualification = []
+
 [dependencies]
-smoltcp = { version = "0.12", default-features = false, features = ["alloc", "std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "multicast"] }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "socket-icmp", "multicast"] }
+# DERP session only: NaCl crypto_box, no WireGuard/Noise/control dependencies.
+crypto_box = { version = "0.9.1", default-features = false, features = ["alloc", "salsa20"] }
+curve25519-dalek = { version = "4", default-features = false, features = ["zeroize"] }
+getrandom = "0.2"
+zeroize = "1"
+# Standalone WireGuard packet engine; device/socket/FFI features remain off.
+boringtun = { version = "=0.7.1", default-features = false }
+
+# TS2021 diagnostic: use the existing RustCrypto versions, no handwritten Noise.
+snow = { version = "=0.10.0", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+httlib-hpack = "0.1.3"
+serde_json = "1"
+
+[dev-dependencies]
+boringtun = { version = "=0.7.1", default-features = false, features = ["mock-instant"] }
+mock_instant = "0.3"
+
+# Native-only diagnostic WebSocket/TLS adapter; not linked into Browser.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tungstenite = { version = "0.30", features = ["native-tls"] }
+native-tls = "0.2"
+base64 = "0.22"
+
+# Upstream 0.7.1, with only an Emscripten CLOCK_MONOTONIC compatibility patch.
+[patch.crates-io]
+boringtun = { path = "vendor/boringtun" }

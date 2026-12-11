@@ -1,0 +1,15 @@
+diff --git a/services/core/java/com/android/server/pm/DexOptHelper.java b/services/core/java/com/android/server/pm/DexOptHelper.java
+index aabe8a1..885399a 100644
+--- a/services/core/java/com/android/server/pm/DexOptHelper.java
++++ b/services/core/java/com/android/server/pm/DexOptHelper.java
+@@ -318,6 +318,10 @@ final class DexOptHelper {
+     public void performPackageDexOptUpgradeIfNeeded() {
+         PackageManagerServiceUtils.enforceSystemOrRoot(
+                 "Only the system can request package update");
++        // Podish verifies apps on load and defers the first-boot dexopt pass.
++        if (mPm.isFirstBoot() && SystemProperties.getBoolean("ro.boot.podish", false)) {
++            return;
++        }
+ 
+         // The default is "true".
+         if (!"false".equals(DeviceConfig.getProperty("runtime", "dexopt_system_ui_on_boot"))) {

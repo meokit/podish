@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Podish.Core.Graphics;
 
 namespace Podish.Wayland;
 
@@ -66,6 +67,8 @@ internal sealed class WlRegistryResource : WaylandResource
                 $"Requested version {request.Version} is invalid for global {global.Interface}@{global.Version}.");
 
         WaylandResource resource = global.Bind(Client, request.Id, request.Version);
+        if (resource is PhysicalPresentationResource presentation)
+            return presentation.AdvertiseClockAsync();
         if (resource is WlShmResource shm)
             return shm.AdvertiseFormatsAsync();
         if (resource is LinuxDmabufResource dmabuf)
@@ -162,6 +165,7 @@ internal sealed class WlSurfaceState
     }
 
     public List<WaylandRect> Damages { get; } = [];
+    public List<WaylandRect> BufferDamages { get; } = [];
     public List<WlCallbackResource> FrameCallbacks { get; } = [];
     public int BufferScale { get; set; } = 1;
     public WlOutputTransform Transform { get; set; }
@@ -190,6 +194,11 @@ internal sealed class WlSurfaceResource : WaylandResource
     private int _cursorHotspotY;
     private WlSubsurfaceResource? _subsurfaceRole;
     private bool _pendingAttachment;
+    internal LinuxSurfaceSyncResource? ExplicitSync { get; set; }
+    internal LinuxBufferReleaseResource? PendingExplicitRelease { get; set; }
+    internal List<PhysicalPresentationFeedbackResource> PendingPresentationFeedback { get; } = [];
+    internal VirtualGpuFence? PendingHwcRetirement { get; set; }
+    private HwcRetirement? _currentHwcRetirement;
     private WaylandSurfaceMapping? _mapping;
 
     public WlSurfaceResource(WaylandClient client, uint objectId, uint version)
@@ -311,6 +320,8 @@ internal sealed class WlSurfaceResource : WaylandResource
         switch (message.Header.Opcode)
         {
             case 0:
+                if (PendingExplicitRelease is { } release)
+                    await release.CompleteAsync();
                 Destroy();
                 break;
             case 1:
@@ -364,7 +375,7 @@ internal sealed class WlSurfaceResource : WaylandResource
             case 9:
             {
                 var request = WlSurfaceProtocol.DecodeDamageBuffer(message.Body, message.Fds);
-                _pending.Damages.Add(new WaylandRect(request.X, request.Y, request.Width, request.Height));
+                _pending.BufferDamages.Add(new WaylandRect(request.X, request.Y, request.Width, request.Height));
                 break;
             }
             default:
@@ -374,6 +385,20 @@ internal sealed class WlSurfaceResource : WaylandResource
 
     private async ValueTask CommitAsync()
     {
+        var attachedBuffer = _pendingAttachment ? _pending.Buffer : null;
+        var epochs = (attachedBuffer?.Gpu as LinearPrimeScanoutBuffer)?.Epochs;
+        ulong? published = epochs?.SnapshotForAcquire(ExplicitSync?.Acquire);
+        if (attachedBuffer is { RequiresAcquireFence: true, Destroyed: true })
+            throw new WaylandProtocolException(ObjectId, 0, "The attached PRIME buffer was destroyed before commit.");
+        var release = PendingExplicitRelease;
+        if (ExplicitSync is { } sync)
+            await sync.WaitForAcquireAsync(attachedBuffer, attachedBuffer?.RequiresAcquireFence == true);
+        else if (attachedBuffer?.RequiresAcquireFence == true || (release != null && attachedBuffer == null))
+            throw new WaylandProtocolException(ObjectId, 0, "This commit requires a synchronized buffer attachment.");
+        PendingExplicitRelease = null;
+        PhysicalPresentationFeedbackResource[] feedback = [.. PendingPresentationFeedback];
+        PendingPresentationFeedback.Clear();
+
         if (XdgSurface != null && _pending.Buffer != null && !XdgSurface.IsConfigured)
             throw new WaylandProtocolException(ObjectId, 0, "xdg_surface must ack_configure before first buffer commit.");
 
@@ -390,6 +415,12 @@ internal sealed class WlSurfaceResource : WaylandResource
 
         bool wasMapped = _current.Buffer != null;
         bool attached = _pendingAttachment;
+        var oldRetirement = attached ? _currentHwcRetirement : null;
+        if (attached)
+            _currentHwcRetirement = null;
+        var retireFence = PendingHwcRetirement;
+        PendingHwcRetirement = null;
+        bool presentedGpuAttachment = false;
         _pendingAttachment = false;
         _current.Buffer = _pending.Buffer;
         _mapping = mapping;
@@ -398,13 +429,14 @@ internal sealed class WlSurfaceResource : WaylandResource
         _current.Damages.Clear();
         _current.Damages.AddRange(_pending.Damages);
         _pending.Damages.Clear();
+        _current.BufferDamages.Clear();
+        _current.BufferDamages.AddRange(_pending.BufferDamages);
+        _pending.BufferDamages.Clear();
 
         if (_role == WlSurfaceRole.Cursor)
         {
             if (_cursorOwner != null)
                 await _cursorOwner.RefreshCursorAsync();
-            if (attached && _current.Buffer is { Gpu: not null } unusedCursor)
-                await unusedCursor.CompleteDisplayLeaseAsync(unusedCursor.ToGpuFrame().LeaseToken);
         }
         else if (Client.Server.FramePresenter != null && (wasMapped || _current.Buffer != null) &&
                  (XdgSurface?.Toplevel is not { Destroyed: true }) &&
@@ -415,19 +447,57 @@ internal sealed class WlSurfaceResource : WaylandResource
             {
                 if (Client.Server.FramePresenter is IWaylandGpuFramePresenter presenter)
                 {
+                    var canvasMapping = _mapping is { } m
+                        ? m with
+                        {
+                            Width = Math.Max(1, Client.ToCanvasWidth(m.Width)),
+                            Height = Math.Max(1, Client.ToCanvasHeight(m.Height))
+                        }
+                        : (WaylandSurfaceMapping?)null;
                     if (attached)
-                        await presenter.PresentGpuSurfaceAsync(SceneSurfaceId, gpuBuffer.ToGpuFrame() with { Mapping = _mapping });
-                    else if (mappingChanged && _mapping is { } newMapping)
+                    {
+                        SharedGpuEpochs.ConsumerLease? reader = null;
+                        if (epochs != null && (published == null || !epochs.TryRead(published.Value, out reader)))
+                            throw new WaylandProtocolException(ObjectId, 0, "PRIME publication is no longer readable.");
+                        try
+                        {
+                            var frame = gpuBuffer.ToGpuFrame() with { Mapping = canvasMapping, Consumer = reader };
+                            frame = frame with { PhysicalPresent = TakePhysicalPresentReceipt(frame.LeaseToken) };
+                            TrackRelease(frame.LeaseToken);
+                            await presenter.PresentGpuSurfaceAsync(SceneSurfaceId, frame);
+                            presentedGpuAttachment = true;
+                        }
+                        finally { reader?.Release(); }
+                    }
+                    else if (mappingChanged && canvasMapping is { } newMapping)
                         presenter.UpdateGpuSurfaceMapping(SceneSurfaceId, newMapping);
                 }
             }
             else
             {
+                var canvasMapping = _mapping is { } m
+                    ? m with
+                    {
+                        Width = Math.Max(1, Client.ToCanvasWidth(m.Width)),
+                        Height = Math.Max(1, Client.ToCanvasHeight(m.Height))
+                    }
+                    : (WaylandSurfaceMapping?)null;
+                WaylandRect? damageBounds = ComputeBufferDamageBounds();
                 WaylandShmFrame? frame = _current.Buffer == null ? null :
-                    _current.Buffer.ToFrame(SceneSurfaceId) with { Mapping = _mapping };
+                    _current.Buffer.ToFrame(SceneSurfaceId, ExplicitSync != null || release != null) with
+                    { Mapping = canvasMapping, DamageBounds = damageBounds };
+                if (frame is { } used)
+                {
+                    if (attached)
+                        frame = used with { PhysicalPresent = TakePhysicalPresentReceipt(used.LeaseToken) };
+                    TrackRelease(used.LeaseToken);
+                }
                 await Client.Server.FramePresenter.PresentSurfaceAsync(SceneSurfaceId, frame);
             }
         }
+
+        if (attached && !presentedGpuAttachment && _current.Buffer is { Gpu: not null } unusedGpuBuffer)
+            await unusedGpuBuffer.ReleaseIfNotInUseAsync();
 
         if (XdgSurface?.Toplevel is { } toplevel)
         {
@@ -459,6 +529,88 @@ internal sealed class WlSurfaceResource : WaylandResource
         List<WlCallbackResource> callbacks = [.. _pending.FrameCallbacks];
         _pending.FrameCallbacks.Clear();
         Client.Server.EnqueueFrameCallbacks(callbacks);
+
+        if (release != null)
+            await release.CompleteAsync();
+        // A feedback request on an unmapped/unchanged/unsupported attachment
+        // must terminate without inventing a physical refresh.
+        foreach (var item in feedback)
+            await item.CompleteAsync(0);
+        oldRetirement?.Replacement(0);
+        // No renderer lease was assigned to this requested retire fence.
+        // Its target was never sampled. Safe reuse, no actual present time.
+        retireFence?.SignalDiscardedRetirement();
+
+        PhysicalPresentReceipt? TakePhysicalPresentReceipt(ulong leaseToken)
+        {
+            var receipt = Client.Server.CreatePhysicalPresentReceipt(feedback, oldRetirement);
+            if (receipt != null)
+            {
+                feedback = [];
+                oldRetirement = null;
+                if (retireFence != null)
+                {
+                    _currentHwcRetirement = new HwcRetirement(retireFence);
+                    Client.Server.TrackHwcRetirement(leaseToken, _currentHwcRetirement);
+                    retireFence = null;
+                }
+            }
+            return receipt;
+        }
+
+        void TrackRelease(ulong leaseToken)
+        {
+            if (release == null)
+                return;
+            Client.Server.TrackExplicitBufferRelease(leaseToken, release);
+            release = null;
+        }
+    }
+
+    private WaylandRect? ComputeBufferDamageBounds()
+    {
+        if (_current.Buffer is not { } buf || buf.Width <= 0 || buf.Height <= 0)
+            return null;
+        if (_current.Transform != WlOutputTransform.Normal || _current.ViewportSource != null)
+            return null;
+        if (_current.Damages.Count == 0 && _current.BufferDamages.Count == 0)
+            return null;
+
+        int minX = buf.Width, minY = buf.Height, maxX = 0, maxY = 0;
+        int scale = Math.Max(1, _current.BufferScale);
+        foreach (WaylandRect r in _current.Damages)
+        {
+            if (r.Width <= 0 || r.Height <= 0) continue;
+            long x0 = Math.Clamp((long)r.X * scale, 0, buf.Width);
+            long y0 = Math.Clamp((long)r.Y * scale, 0, buf.Height);
+            long x1 = Math.Clamp(((long)r.X + r.Width) * scale, 0, buf.Width);
+            long y1 = Math.Clamp(((long)r.Y + r.Height) * scale, 0, buf.Height);
+            if (x1 > x0 && y1 > y0)
+            {
+                if (x0 < minX) minX = (int)x0;
+                if (y0 < minY) minY = (int)y0;
+                if (x1 > maxX) maxX = (int)x1;
+                if (y1 > maxY) maxY = (int)y1;
+            }
+        }
+        foreach (WaylandRect r in _current.BufferDamages)
+        {
+            if (r.Width <= 0 || r.Height <= 0) continue;
+            long x0 = Math.Clamp((long)r.X, 0, buf.Width);
+            long y0 = Math.Clamp((long)r.Y, 0, buf.Height);
+            long x1 = Math.Clamp((long)r.X + r.Width, 0, buf.Width);
+            long y1 = Math.Clamp((long)r.Y + r.Height, 0, buf.Height);
+            if (x1 > x0 && y1 > y0)
+            {
+                if (x0 < minX) minX = (int)x0;
+                if (y0 < minY) minY = (int)y0;
+                if (x1 > maxX) maxX = (int)x1;
+                if (y1 > maxY) maxY = (int)y1;
+            }
+        }
+        if (maxX <= minX || maxY <= minY)
+            return null;
+        return new WaylandRect(minX, minY, maxX - minX, maxY - minY);
     }
 
     private async ValueTask SyncOutputPresenceAsync(bool entered)
@@ -509,6 +661,20 @@ internal sealed class WlSurfaceResource : WaylandResource
     {
         _pending.Buffer = null;
         _current.Buffer = null;
+        PendingExplicitRelease?.Destroy();
+        PendingExplicitRelease = null;
+        foreach (var feedback in PendingPresentationFeedback)
+        {
+            if (Client.IsDisconnecting)
+                feedback.Destroy();
+            else
+                feedback.CompleteAsync(0).AsTask().GetAwaiter().GetResult();
+        }
+        PendingPresentationFeedback.Clear();
+        PendingHwcRetirement?.SignalDiscardedRetirement();
+        PendingHwcRetirement = null;
+        _currentHwcRetirement?.Replacement(0);
+        _currentHwcRetirement = null;
     }
 }
 
@@ -674,7 +840,11 @@ internal sealed class WlSubsurfaceResource : WaylandResource
 
         sceneController.SetSurfaceBounds(
             Surface.SceneSurfaceId,
-            new WaylandSurfaceBounds(parentBounds.X + _positionX, parentBounds.Y + _positionY, width, height));
+            new WaylandSurfaceBounds(
+                parentBounds.X + Client.ToCanvasWidth(_positionX),
+                parentBounds.Y + Client.ToCanvasHeight(_positionY),
+                width,
+                height));
         sceneController.SetSurfaceLayer(Surface.SceneSurfaceId, ParentSurface.SceneLayer);
 
         if (!_sync)
@@ -734,11 +904,9 @@ internal sealed class WlShmResource : WaylandResource
         if (request.Size <= 0)
             throw new WaylandProtocolException(ObjectId, 0, "wl_shm_pool size must be positive.");
 
-        Client.Server.Logger?.LogDebug(
+        Client.Server.Logger?.LogDebugDeferred(
             "Wayland shm create_pool poolObjectId={PoolObjectId} size={Size} fd={Fd}",
-            request.Id,
-            request.Size,
-            WaylandShmDebug.DescribeLinuxFile(request.Fd));
+            $"{request.Id}{request.Size}{WaylandShmDebug.DescribeLinuxFile(request.Fd)}");
 
         Client.Register(new WlShmPoolResource(Client, request.Id, 1, request.Fd, request.Size));
     }
@@ -1468,17 +1636,9 @@ internal sealed class WlShmPoolResource : WaylandResource
                 var request = WlShmPoolProtocol.DecodeCreateBuffer(message.Body, message.Fds);
                 if (request.Width <= 0 || request.Height <= 0 || request.Stride <= 0 || request.Offset < 0)
                     throw new WaylandProtocolException(ObjectId, 0, "wl_buffer parameters must be positive.");
-                Client.Server.Logger?.LogDebug(
+                Client.Server.Logger?.LogDebugDeferred(
                     "Wayland shm create_buffer poolObjectId={PoolObjectId} bufferObjectId={BufferObjectId} offset={Offset} width={Width} height={Height} stride={Stride} format={Format} size={PoolSize} fd={Fd}",
-                    ObjectId,
-                    request.Id,
-                    request.Offset,
-                    request.Width,
-                    request.Height,
-                    request.Stride,
-                    request.Format,
-                    Size,
-                    WaylandShmDebug.DescribeLinuxFile(Fd));
+                    $"{ObjectId}{request.Id}{request.Offset}{request.Width}{request.Height}{request.Stride}{request.Format}{Size}{WaylandShmDebug.DescribeLinuxFile(Fd)}");
                 Client.Register(new WlBufferResource(Client, request.Id, 1, this, request.Offset, request.Width,
                     request.Height, request.Stride, request.Format));
                 // wl_buffer retains the pool's backing after wl_shm_pool.destroy.
@@ -1516,6 +1676,7 @@ internal sealed class WlShmPoolResource : WaylandResource
 internal sealed class WlBufferResource : WaylandResource
 {
     private readonly HashSet<ulong> _displayLeaseTokens = [];
+    private bool _synchronizedShm;
 
     public WlBufferResource(WaylandClient client, uint objectId, uint version, WlShmPoolResource pool, int offset,
         int width, int height, int stride, WlShmFormat format)
@@ -1542,6 +1703,7 @@ internal sealed class WlBufferResource : WaylandResource
 
     public LinuxFile File { get; }
     public DrmScanoutBuffer? Gpu { get; }
+    public bool RequiresAcquireFence => Gpu is LinearPrimeScanoutBuffer;
     private bool YInverted { get; }
     public int Offset { get; }
     public int Width { get; }
@@ -1551,21 +1713,14 @@ internal sealed class WlBufferResource : WaylandResource
 
     public override IReadOnlyList<WaylandMessageMetadata> Requests => WlBufferProtocol.Requests;
 
-    public WaylandShmFrame ToFrame(ulong sceneSurfaceId)
+    public WaylandShmFrame ToFrame(ulong sceneSurfaceId, bool synchronized = false)
     {
+        _synchronizedShm |= synchronized;
         ulong leaseToken = Client.Server.AllocateDisplayLeaseToken();
         _displayLeaseTokens.Add(leaseToken);
-        Client.Server.Logger?.LogDebug(
+        Client.Server.Logger?.LogDebugDeferred(
             "Wayland shm to_frame sceneSurfaceId={SceneSurfaceId} bufferObjectId={BufferObjectId} leaseToken={LeaseToken} offset={Offset} width={Width} height={Height} stride={Stride} format={Format} fd={Fd}",
-            sceneSurfaceId,
-            ObjectId,
-            leaseToken,
-            Offset,
-            Width,
-            Height,
-            Stride,
-            Format,
-            WaylandShmDebug.DescribeLinuxFile(File));
+            $"{sceneSurfaceId}{ObjectId}{leaseToken}{Offset}{Width}{Height}{Stride}{Format}{WaylandShmDebug.DescribeLinuxFile(File)}");
         return new WaylandShmFrame(sceneSurfaceId, leaseToken, File, Offset, Width, Height, Stride, Format);
     }
 
@@ -1583,6 +1738,10 @@ internal sealed class WlBufferResource : WaylandResource
         return WlBufferEventWriter.ReleaseAsync(Client, ObjectId);
     }
 
+    public ValueTask ReleaseIfNotInUseAsync() => _displayLeaseTokens.Count == 0
+        ? SendReleaseAsync()
+        : ValueTask.CompletedTask;
+
     public bool HasDisplayLease(ulong leaseToken)
     {
         return _displayLeaseTokens.Contains(leaseToken);
@@ -1593,7 +1752,7 @@ internal sealed class WlBufferResource : WaylandResource
         if (!_displayLeaseTokens.Remove(leaseToken))
             return;
 
-        if (Gpu == null || _displayLeaseTokens.Count == 0)
+        if ((Gpu == null && !_synchronizedShm) || _displayLeaseTokens.Count == 0)
             await SendReleaseAsync();
     }
 
@@ -1610,6 +1769,8 @@ internal sealed class WlBufferResource : WaylandResource
 
         base.Destroy();
         File.Close();
+        if (RequiresAcquireFence)
+            Gpu!.Release();
     }
 }
 
@@ -1682,14 +1843,14 @@ internal sealed class WlOutputResource : WaylandResource
 
     public async ValueTask AdvertiseAsync()
     {
-        WaylandServer.OutputInfo output = Client.Server.Output;
+        WaylandServer.OutputInfo output = Client.EffectiveOutput;
         await WlOutputEventWriter.GeometryAsync(
             Client,
             ObjectId,
             0,
             0,
-            0,
-            0,
+            output.PhysicalWidthMm,
+            output.PhysicalHeightMm,
             WlOutputSubpixel.Unknown,
             output.Make,
             output.Model,
@@ -1816,6 +1977,19 @@ internal sealed class WlPointerResource : WaylandResource
             time,
             button,
             pressed ? WlPointerButtonState.Pressed : WlPointerButtonState.Released);
+        if (Version >= 5)
+            await WlPointerEventWriter.FrameAsync(Client, ObjectId);
+    }
+
+    public async ValueTask HandleAxisAsync(int deltaX, int deltaY, uint time)
+    {
+        if (_focusedSurfaceId == null || (deltaX == 0 && deltaY == 0))
+            return;
+
+        if (deltaY != 0)
+            await WlPointerEventWriter.AxisAsync(Client, ObjectId, time, WlPointerAxis.VerticalScroll, deltaY);
+        if (deltaX != 0)
+            await WlPointerEventWriter.AxisAsync(Client, ObjectId, time, WlPointerAxis.HorizontalScroll, deltaX);
         if (Version >= 5)
             await WlPointerEventWriter.FrameAsync(Client, ObjectId);
     }
@@ -2365,12 +2539,26 @@ internal sealed class XdgToplevelResource : WaylandResource
             case 3:
             {
                 string appId = XdgToplevelProtocol.DecodeSetAppId(message.Body, message.Fds).AppId;
-                if (AppId != appId)
+                bool changed = AppId != appId;
+                if (changed)
                 {
                     AppId = appId;
+                    if (!string.IsNullOrWhiteSpace(appId))
+                        Client.AppIdHint = appId;
                     _applicationIcon = Client.Server.ResolveApplicationIcon?.Invoke(appId);
                 }
                 SyncSceneDecoration();
+                if (changed)
+                    await Client.RefreshEffectiveOutputAsync();
+                bool isHomeLauncher = WaylandServer.IsHomeLauncherWindow(this);
+                if (isHomeLauncher && !IsMaximized && !IsFullscreen)
+                {
+                    await SetMaximizedAsync(true);
+                }
+                else if (changed && (Client.Server.MobileMode || isHomeLauncher) && IsMaximized && !IsFullscreen)
+                {
+                    await UpdateMaximizedBoundsAsync();
+                }
                 await Client.Server.UpdateForeignToplevelAsync(this);
                 break;
             }
@@ -2435,6 +2623,14 @@ internal sealed class XdgToplevelResource : WaylandResource
 
     public async ValueTask SendInitialConfigureAsync()
     {
+        if (Client.Server.MobileMode && Parent == null)
+        {
+            IsMaximized = true;
+            SyncSceneDecoration();
+            await UpdateMaximizedBoundsAsync();
+            return;
+        }
+
         await SendConfigureAsync(0, 0);
     }
 
@@ -2453,11 +2649,33 @@ internal sealed class XdgToplevelResource : WaylandResource
 
     public async ValueTask SendConfigureAsync(int width, int height, bool resizing = false)
     {
+        if ((width <= 0 || height <= 0) && (IsMaximized || IsFullscreen))
+        {
+            WaylandSurfaceBounds desired = IsFullscreen ? Client.GetClientOutputBounds() : Client.GetClientWorkArea();
+            if (Client.Server.FramePresenter is IWaylandSceneView view &&
+                view.TryGetSurfaceBounds(Surface.Surface.SceneSurfaceId, out WaylandSurfaceBounds bounds) &&
+                bounds.Width > 0 && bounds.Height > 0)
+            {
+                desired = Client.ToClientBounds(bounds);
+            }
+
+            if (width <= 0)
+                width = desired.Width;
+            if (height <= 0)
+                height = desired.Height;
+        }
+
         if (width > 0 || height > 0)
             _hasSentNonZeroConfigure = true;
 
         if (DecorationResource != null)
             await DecorationResource.SendConfigureAsync(DecorationMode);
+        if (Version >= 4)
+        {
+            WaylandSurfaceBounds maxBounds = IsFullscreen ? Client.GetClientOutputBounds() : Client.GetClientWorkArea();
+            await XdgToplevelEventWriter.ConfigureBoundsAsync(Client, ObjectId,
+                Math.Max(1, maxBounds.Width), Math.Max(1, maxBounds.Height));
+        }
         await XdgToplevelEventWriter.ConfigureAsync(Client, ObjectId, width, height, BuildStates(resizing));
         await Surface.SendConfigureAsync();
     }
@@ -2530,7 +2748,7 @@ internal sealed class XdgToplevelResource : WaylandResource
         else if (Client.Server.FramePresenter is IWaylandDesktopSceneController scene && _restoreBounds is { } restore)
         {
             scene.SetSurfaceBounds(id, restore);
-            await SendConfigureAsync(restore.Width, restore.Height);
+            await SendConfigureAsync(Client.ToClientWidth(restore.Width), Client.ToClientHeight(restore.Height));
         }
         else
         {
@@ -2560,7 +2778,7 @@ internal sealed class XdgToplevelResource : WaylandResource
         else if (Client.Server.FramePresenter is IWaylandDesktopSceneController scene && _beforeFullscreenBounds is { } previous)
         {
             scene.SetSurfaceBounds(Surface.Surface.SceneSurfaceId, previous);
-            await SendConfigureAsync(previous.Width, previous.Height);
+            await SendConfigureAsync(Client.ToClientWidth(previous.Width), Client.ToClientHeight(previous.Height));
         }
         else
         {
@@ -2585,7 +2803,7 @@ internal sealed class XdgToplevelResource : WaylandResource
                 desired = bounds;
             Surface.Surface.UpdateChildSubsurfacePlacements();
         }
-        await SendConfigureAsync(desired.Width, desired.Height);
+        await SendConfigureAsync(Math.Max(1, Client.ToClientWidth(desired.Width)), Math.Max(1, Client.ToClientHeight(desired.Height)));
     }
 
     public async ValueTask SetMinimizedAsync(bool minimized)
@@ -2654,11 +2872,13 @@ internal sealed class XdgToplevelResource : WaylandResource
     }
 
     private WaylandApplicationIcon? _applicationIcon;
+    internal WaylandApplicationIcon? ApplicationIcon => _applicationIcon;
 
     private WaylandDecorationSceneState BuildDecorationSceneState()
     {
+        bool isLauncherMain = WaylandServer.IsHomeLauncherWindow(this);
         return new WaylandDecorationSceneState(
-            IsServerSideDecorated && !IsFullscreen,
+            IsServerSideDecorated && !IsFullscreen && !isLauncherMain,
             Activated,
             IsMaximized,
             IsMinimized,

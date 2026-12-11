@@ -15,6 +15,7 @@ public static class SyscallTracer
     public static void TraceEntry(ILogger logger, SyscallManager sys, int tid, uint nr, uint a1, uint a2, uint a3,
         uint a4, uint a5, uint a6)
     {
+        if (!logger.IsEnabled(LogLevel.Trace)) return;
         var sb = new StringBuilder();
         sb.Append($"[{tid}] [Syscall] {GetSyscallName(nr)}(");
 
@@ -135,8 +136,8 @@ public static class SyscallTracer
             _ when operation == uint.MaxValue => $"syscall_{number}",
             _ => GetSyscallName(operation).Replace("_time64", "").Replace("time64", "time")
         };
-        logger.LogTrace("[{Tid}] [Syscall] {Name} [{Number}](0x{Arg1:X}, 0x{Arg2:X}, 0x{Arg3:X}, 0x{Arg4:X}, 0x{Arg5:X}, 0x{Arg6:X})",
-            tid, name, number, args[0], args[1], args[2], args[3], args[4], args[5]);
+        logger.LogTraceDeferred("[{Tid}] [Syscall] {Name} [{Number}](0x{Arg1:X}, 0x{Arg2:X}, 0x{Arg3:X}, 0x{Arg4:X}, 0x{Arg5:X}, 0x{Arg6:X})",
+            $"{tid}{name}{number}{args[0]}{args[1]}{args[2]}{args[3]}{args[4]}{args[5]}");
     }
 
     public static void TraceExit(ILogger logger, SyscallManager sys, int tid, uint nr, int ret, uint a1, uint a2,
@@ -145,6 +146,7 @@ public static class SyscallTracer
     internal static void TraceExit(ILogger logger, SyscallManager sys, int tid, uint nr, long ret, uint a1, uint a2,
         uint a3)
     {
+        if (!logger.IsEnabled(LogLevel.Trace)) return;
         var sb = new StringBuilder();
         sb.Append($"[{tid}] = ");
 

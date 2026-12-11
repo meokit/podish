@@ -19,8 +19,8 @@ internal sealed class PulseCommandDispatcher
 
     public async ValueTask DispatchAsync(PulseServerSession session, ProtocolMessage message)
     {
-        _logger.LogDebug("{Prefix} seq={Sequence} cmd={Command} payloadLen={PayloadLen}",
-            PulseServerLogging.Control, message.Sequence, message.CommandTag, message.Payload.Length);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} cmd={Command} payloadLen={PayloadLen}",
+            $"{PulseServerLogging.Control}{message.Sequence}{message.CommandTag}{message.Payload.Length}");
 
         try
         {
@@ -145,22 +145,20 @@ internal sealed class PulseCommandDispatcher
                     await HandleDeletePlaybackStreamAsync(session, message);
                     return;
                 default:
-                    _logger.LogWarning("{Prefix} seq={Sequence} unsupported command={Command}",
-                        PulseServerLogging.Control, message.Sequence, message.CommandTag);
+                    _logger.LogWarningDeferred("{Prefix} seq={Sequence} unsupported command={Command}",
+                        $"{PulseServerLogging.Control}{message.Sequence}{message.CommandTag}");
                     await session.SendErrorAsync(message.Sequence, PulseError.NotImplemented);
                     return;
             }
         }
         catch (ProtocolException ex)
         {
-            _logger.LogWarning(ex, "{Prefix} seq={Sequence} cmd={Command} protocol error", PulseServerLogging.Control,
-                message.Sequence, message.CommandTag);
+            _logger.LogWarningDeferred(ex, "{Prefix} seq={Sequence} cmd={Command} protocol error", $"{PulseServerLogging.Control}{message.Sequence}{message.CommandTag}");
             await session.SendErrorAsync(message.Sequence, PulseError.Protocol);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "{Prefix} seq={Sequence} cmd={Command} internal error", PulseServerLogging.Control,
-                message.Sequence, message.CommandTag);
+            _logger.LogErrorDeferred(ex, "{Prefix} seq={Sequence} cmd={Command} internal error", $"{PulseServerLogging.Control}{message.Sequence}{message.CommandTag}");
             await session.SendErrorAsync(message.Sequence, PulseError.Internal);
         }
     }
@@ -187,13 +185,9 @@ internal sealed class PulseCommandDispatcher
                              ?? parameters.Properties.GetString("application.process.binary")
                              ?? "podish-client";
         session.ClientName = clientName;
-        _logger.LogDebug(
+        _logger.LogDebugDeferred(
             "{Prefix} seq={Sequence} client-name name={ClientName} binary={Binary} mediaName={MediaName}",
-            PulseServerLogging.Control,
-            message.Sequence,
-            clientName,
-            parameters.Properties.GetString("application.process.binary"),
-            parameters.Properties.GetString("media.name"));
+            $"{PulseServerLogging.Control}{message.Sequence}{clientName}{parameters.Properties.GetString("application.process.binary")}{parameters.Properties.GetString("media.name")}");
 
         return session.SendReplyAsync(message.Sequence, new SetClientNameReply { ClientIndex = 1 },
             static (writer, reply) => writer.WriteSetClientNameReply(reply),
@@ -203,8 +197,8 @@ internal sealed class PulseCommandDispatcher
     private async ValueTask HandleRegisterMemfdShmidAsync(PulseServerSession session, ProtocolMessage message)
     {
         uint shmId = message.ReadPayload().ReadU32();
-        _logger.LogDebug("{Prefix} seq={Sequence} register-memfd-shmid shmId={ShmId}",
-            PulseServerLogging.Control, message.Sequence, shmId);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} register-memfd-shmid shmId={ShmId}",
+            $"{PulseServerLogging.Control}{message.Sequence}{shmId}");
 
         if (!session.TryRegisterMemfdShmid(shmId))
         {
@@ -218,21 +212,9 @@ internal sealed class PulseCommandDispatcher
     private async ValueTask HandleCreatePlaybackStreamAsync(PulseServerSession session, ProtocolMessage message)
     {
         var parameters = message.ReadPayload().ReadCreatePlaybackStreamParams();
-        _logger.LogDebug(
+        _logger.LogDebugDeferred(
             "{Prefix} seq={Sequence} create-playback sampleSpec={Format}/{Channels}/{Rate} deviceIndex={DeviceIndex} deviceName={DeviceName} syncId={SyncId} flags={Flags} bufferAttr=max:{MaxLength} target:{TargetLength} pre:{Prebuffer} minreq:{MinRequest}",
-            PulseServerLogging.Control,
-            message.Sequence,
-            parameters.SampleSpec.Format,
-            parameters.SampleSpec.Channels,
-            parameters.SampleSpec.SampleRate,
-            parameters.DeviceIndex,
-            parameters.DeviceName,
-            parameters.SyncId,
-            parameters.Flags,
-            parameters.BufferAttr?.MaxLength,
-            parameters.BufferAttr?.TargetLength,
-            parameters.BufferAttr?.Prebuffer,
-            parameters.BufferAttr?.MinRequest);
+            $"{PulseServerLogging.Control}{message.Sequence}{parameters.SampleSpec.Format}{parameters.SampleSpec.Channels}{parameters.SampleSpec.SampleRate}{parameters.DeviceIndex}{parameters.DeviceName}{parameters.SyncId}{parameters.Flags}{parameters.BufferAttr?.MaxLength}{parameters.BufferAttr?.TargetLength}{parameters.BufferAttr?.Prebuffer}{parameters.BufferAttr?.MinRequest}");
 
         if (!session.TryCreatePlaybackStream(parameters, out var stream, out var error))
         {
@@ -255,19 +237,9 @@ internal sealed class PulseCommandDispatcher
             StreamLatencyUsec = 0,
         }, static (writer, response) => writer.WriteCreatePlaybackStreamResponse(response),
             SummarizeCreatePlaybackStreamReply(stream, _state.DefaultSink));
-        _logger.LogDebug(
+        _logger.LogDebugDeferred(
             "{Prefix} seq={Sequence} create-playback-reply channel={Channel} streamIndex={StreamIndex} requested={Requested} sinkIndex={SinkIndex} sinkName={SinkName} bufferAttr=max:{MaxLength} target:{TargetLength} pre:{Prebuffer} minreq:{MinRequest}",
-            PulseServerLogging.Control,
-            message.Sequence,
-            stream.ChannelIndex,
-            stream.StreamIndex,
-            stream.InitialRequestedBytes,
-            _state.DefaultSink.Index,
-            _state.DefaultSink.Name,
-            stream.BufferAttr.MaxLength,
-            stream.BufferAttr.TargetLength,
-            stream.BufferAttr.Prebuffer,
-            stream.BufferAttr.MinRequest);
+            $"{PulseServerLogging.Control}{message.Sequence}{stream.ChannelIndex}{stream.StreamIndex}{stream.InitialRequestedBytes}{_state.DefaultSink.Index}{_state.DefaultSink.Name}{stream.BufferAttr.MaxLength}{stream.BufferAttr.TargetLength}{stream.BufferAttr.Prebuffer}{stream.BufferAttr.MinRequest}");
         session.AttachPlaybackStream(stream);
     }
 
@@ -375,8 +347,8 @@ internal sealed class PulseCommandDispatcher
         if (message.CommandTag == CommandTag.GetClientInfo)
         {
             uint? clientIndex = message.ReadPayload().ReadIndex();
-            _logger.LogDebug("{Prefix} seq={Sequence} get-client-info index={ClientIndex}",
-                PulseServerLogging.Control, message.Sequence, clientIndex);
+            _logger.LogDebugDeferred("{Prefix} seq={Sequence} get-client-info index={ClientIndex}",
+                $"{PulseServerLogging.Control}{message.Sequence}{clientIndex}");
 
             if (clientIndex is not 1)
             {
@@ -386,8 +358,8 @@ internal sealed class PulseCommandDispatcher
         }
         else
         {
-            _logger.LogDebug("{Prefix} seq={Sequence} get-client-info-list",
-                PulseServerLogging.Control, message.Sequence);
+            _logger.LogDebugDeferred("{Prefix} seq={Sequence} get-client-info-list",
+                $"{PulseServerLogging.Control}{message.Sequence}");
         }
 
         await session.SendReplyAsync(message.Sequence, client,
@@ -402,8 +374,8 @@ internal sealed class PulseCommandDispatcher
         if (message.CommandTag == CommandTag.GetSinkInputInfo)
         {
             uint? sinkInputIndex = message.ReadPayload().ReadIndex();
-            _logger.LogDebug("{Prefix} seq={Sequence} get-sink-input-info index={SinkInputIndex}",
-                PulseServerLogging.Control, message.Sequence, sinkInputIndex);
+            _logger.LogDebugDeferred("{Prefix} seq={Sequence} get-sink-input-info index={SinkInputIndex}",
+                $"{PulseServerLogging.Control}{message.Sequence}{sinkInputIndex}");
 
             PlaybackStreamState? stream = sinkInputIndex is null
                 ? null
@@ -422,8 +394,8 @@ internal sealed class PulseCommandDispatcher
             return;
         }
 
-        _logger.LogDebug("{Prefix} seq={Sequence} get-sink-input-info-list count={Count}",
-            PulseServerLogging.Control, message.Sequence, streams.Length);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} get-sink-input-info-list count={Count}",
+            $"{PulseServerLogging.Control}{message.Sequence}{streams.Length}");
 
         if (streams.Length == 0)
         {
@@ -445,30 +417,30 @@ internal sealed class PulseCommandDispatcher
         if (message.CommandTag == CommandTag.GetSourceOutputInfo)
         {
             uint? sourceOutputIndex = message.ReadPayload().ReadIndex();
-            _logger.LogDebug("{Prefix} seq={Sequence} get-source-output-info index={SourceOutputIndex}",
-                PulseServerLogging.Control, message.Sequence, sourceOutputIndex);
+            _logger.LogDebugDeferred("{Prefix} seq={Sequence} get-source-output-info index={SourceOutputIndex}",
+                $"{PulseServerLogging.Control}{message.Sequence}{sourceOutputIndex}");
             await session.SendErrorAsync(message.Sequence, PulseError.NoEntity);
             return;
         }
 
-        _logger.LogDebug("{Prefix} seq={Sequence} get-source-output-info-list count=0",
-            PulseServerLogging.Control, message.Sequence);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} get-source-output-info-list count=0",
+            $"{PulseServerLogging.Control}{message.Sequence}");
         await session.SendAckAsync(message.Sequence, "source-output-info-list empty");
     }
 
     private async ValueTask HandleSubscribeAsync(PulseServerSession session, ProtocolMessage message)
     {
         uint mask = message.ReadPayload().ReadU32();
-        _logger.LogDebug("{Prefix} seq={Sequence} subscribe mask=0x{Mask:x8}",
-            PulseServerLogging.Control, message.Sequence, mask);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} subscribe mask=0x{Mask:x8}",
+            $"{PulseServerLogging.Control}{message.Sequence}{mask}");
         await session.SendAckAsync(message.Sequence, $"subscribe mask=0x{mask:x8}");
     }
 
     private async ValueTask HandleLookupSinkAsync(PulseServerSession session, ProtocolMessage message)
     {
         string? name = message.ReadPayload().ReadString();
-        _logger.LogDebug("{Prefix} seq={Sequence} lookup-sink name={Name}",
-            PulseServerLogging.Control, message.Sequence, name);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} lookup-sink name={Name}",
+            $"{PulseServerLogging.Control}{message.Sequence}{name}");
 
         if (!_state.TryLookupSink(name, out uint index))
         {
@@ -484,8 +456,8 @@ internal sealed class PulseCommandDispatcher
     private async ValueTask HandleLookupSourceAsync(PulseServerSession session, ProtocolMessage message)
     {
         string? name = message.ReadPayload().ReadString();
-        _logger.LogDebug("{Prefix} seq={Sequence} lookup-source name={Name}",
-            PulseServerLogging.Control, message.Sequence, name);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} lookup-source name={Name}",
+            $"{PulseServerLogging.Control}{message.Sequence}{name}");
 
         if (!_state.TryLookupSource(name, out uint index))
         {
@@ -501,8 +473,8 @@ internal sealed class PulseCommandDispatcher
     private async ValueTask HandleSetDefaultSinkAsync(PulseServerSession session, ProtocolMessage message)
     {
         string? name = message.ReadPayload().ReadString();
-        _logger.LogDebug("{Prefix} seq={Sequence} set-default-sink name={Name}",
-            PulseServerLogging.Control, message.Sequence, name);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} set-default-sink name={Name}",
+            $"{PulseServerLogging.Control}{message.Sequence}{name}");
 
         if (!_state.TrySetDefaultSink(name))
         {
@@ -516,8 +488,8 @@ internal sealed class PulseCommandDispatcher
     private async ValueTask HandleSetDefaultSourceAsync(PulseServerSession session, ProtocolMessage message)
     {
         string? name = message.ReadPayload().ReadString();
-        _logger.LogDebug("{Prefix} seq={Sequence} set-default-source name={Name}",
-            PulseServerLogging.Control, message.Sequence, name);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} set-default-source name={Name}",
+            $"{PulseServerLogging.Control}{message.Sequence}{name}");
 
         if (!_state.TrySetDefaultSource(name))
         {
@@ -534,8 +506,8 @@ internal sealed class PulseCommandDispatcher
         uint? index = reader.ReadIndex();
         string? name = reader.ReadString();
         ChannelVolume volume = reader.ReadChannelVolume();
-        _logger.LogDebug("{Prefix} seq={Sequence} set-sink-volume index={Index} name={Name} channels={Channels}",
-            PulseServerLogging.Control, message.Sequence, index, name, volume.Channels);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} set-sink-volume index={Index} name={Name} channels={Channels}",
+            $"{PulseServerLogging.Control}{message.Sequence}{index}{name}{volume.Channels}");
 
         if (!_state.TrySetSinkVolume(index, name, volume))
         {
@@ -553,8 +525,8 @@ internal sealed class PulseCommandDispatcher
         uint? index = reader.ReadIndex();
         string? name = reader.ReadString();
         ChannelVolume volume = reader.ReadChannelVolume();
-        _logger.LogDebug("{Prefix} seq={Sequence} set-source-volume index={Index} name={Name} channels={Channels}",
-            PulseServerLogging.Control, message.Sequence, index, name, volume.Channels);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} set-source-volume index={Index} name={Name} channels={Channels}",
+            $"{PulseServerLogging.Control}{message.Sequence}{index}{name}{volume.Channels}");
 
         if (!_state.TrySetSourceVolume(index, name, volume))
         {
@@ -572,8 +544,8 @@ internal sealed class PulseCommandDispatcher
         uint? index = reader.ReadIndex();
         string? name = reader.ReadString();
         bool mute = reader.ReadBool();
-        _logger.LogDebug("{Prefix} seq={Sequence} set-sink-mute index={Index} name={Name} mute={Mute}",
-            PulseServerLogging.Control, message.Sequence, index, name, mute);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} set-sink-mute index={Index} name={Name} mute={Mute}",
+            $"{PulseServerLogging.Control}{message.Sequence}{index}{name}{mute}");
 
         if (!_state.TrySetSinkMute(index, name, mute))
         {
@@ -591,8 +563,8 @@ internal sealed class PulseCommandDispatcher
         uint? index = reader.ReadIndex();
         string? name = reader.ReadString();
         bool mute = reader.ReadBool();
-        _logger.LogDebug("{Prefix} seq={Sequence} set-source-mute index={Index} name={Name} mute={Mute}",
-            PulseServerLogging.Control, message.Sequence, index, name, mute);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} set-source-mute index={Index} name={Name} mute={Mute}",
+            $"{PulseServerLogging.Control}{message.Sequence}{index}{name}{mute}");
 
         if (!_state.TrySetSourceMute(index, name, mute))
         {
@@ -609,8 +581,8 @@ internal sealed class PulseCommandDispatcher
         var reader = message.ReadPayload();
         uint? sinkInputIndex = reader.ReadIndex();
         ChannelVolume volume = reader.ReadChannelVolume();
-        _logger.LogDebug("{Prefix} seq={Sequence} set-sink-input-volume index={Index} channels={Channels}",
-            PulseServerLogging.Control, message.Sequence, sinkInputIndex, volume.Channels);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} set-sink-input-volume index={Index} channels={Channels}",
+            $"{PulseServerLogging.Control}{message.Sequence}{sinkInputIndex}{volume.Channels}");
 
         if (sinkInputIndex == null)
         {
@@ -644,8 +616,8 @@ internal sealed class PulseCommandDispatcher
         var reader = message.ReadPayload();
         uint? sinkInputIndex = reader.ReadIndex();
         bool mute = reader.ReadBool();
-        _logger.LogDebug("{Prefix} seq={Sequence} set-sink-input-mute index={Index} mute={Mute}",
-            PulseServerLogging.Control, message.Sequence, sinkInputIndex, mute);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} set-sink-input-mute index={Index} mute={Mute}",
+            $"{PulseServerLogging.Control}{message.Sequence}{sinkInputIndex}{mute}");
 
         if (sinkInputIndex == null)
         {
@@ -670,8 +642,8 @@ internal sealed class PulseCommandDispatcher
         var reader = message.ReadPayload();
         uint? sourceOutputIndex = reader.ReadIndex();
         ChannelVolume volume = reader.ReadChannelVolume();
-        _logger.LogDebug("{Prefix} seq={Sequence} set-source-output-volume index={Index} channels={Channels}",
-            PulseServerLogging.Control, message.Sequence, sourceOutputIndex, volume.Channels);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} set-source-output-volume index={Index} channels={Channels}",
+            $"{PulseServerLogging.Control}{message.Sequence}{sourceOutputIndex}{volume.Channels}");
         await session.SendErrorAsync(message.Sequence,
             sourceOutputIndex == null ? PulseError.Invalid : PulseError.NoEntity);
     }
@@ -681,8 +653,8 @@ internal sealed class PulseCommandDispatcher
         var reader = message.ReadPayload();
         uint? sourceOutputIndex = reader.ReadIndex();
         bool mute = reader.ReadBool();
-        _logger.LogDebug("{Prefix} seq={Sequence} set-source-output-mute index={Index} mute={Mute}",
-            PulseServerLogging.Control, message.Sequence, sourceOutputIndex, mute);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} set-source-output-mute index={Index} mute={Mute}",
+            $"{PulseServerLogging.Control}{message.Sequence}{sourceOutputIndex}{mute}");
         await session.SendErrorAsync(message.Sequence,
             sourceOutputIndex == null ? PulseError.Invalid : PulseError.NoEntity);
     }
@@ -783,32 +755,32 @@ internal sealed class PulseCommandDispatcher
     {
         if (message.CommandTag == CommandTag.GetSinkInfoList)
         {
-            _logger.LogDebug("{Prefix} seq={Sequence} get-sink-info-list",
-                PulseServerLogging.Control, message.Sequence);
+            _logger.LogDebugDeferred("{Prefix} seq={Sequence} get-sink-info-list",
+                $"{PulseServerLogging.Control}{message.Sequence}");
             return;
         }
 
         var reader = message.ReadPayload();
         uint? sinkIndex = reader.ReadIndex();
         string? sinkName = reader.ReadString();
-        _logger.LogDebug("{Prefix} seq={Sequence} get-sink-info index={SinkIndex} name={SinkName}",
-            PulseServerLogging.Control, message.Sequence, sinkIndex, sinkName);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} get-sink-info index={SinkIndex} name={SinkName}",
+            $"{PulseServerLogging.Control}{message.Sequence}{sinkIndex}{sinkName}");
     }
 
     private void LogSourceInfoRequest(ProtocolMessage message)
     {
         if (message.CommandTag == CommandTag.GetSourceInfoList)
         {
-            _logger.LogDebug("{Prefix} seq={Sequence} get-source-info-list",
-                PulseServerLogging.Control, message.Sequence);
+            _logger.LogDebugDeferred("{Prefix} seq={Sequence} get-source-info-list",
+                $"{PulseServerLogging.Control}{message.Sequence}");
             return;
         }
 
         var reader = message.ReadPayload();
         uint? sourceIndex = reader.ReadIndex();
         string? sourceName = reader.ReadString();
-        _logger.LogDebug("{Prefix} seq={Sequence} get-source-info index={SourceIndex} name={SourceName}",
-            PulseServerLogging.Control, message.Sequence, sourceIndex, sourceName);
+        _logger.LogDebugDeferred("{Prefix} seq={Sequence} get-source-info index={SourceIndex} name={SourceName}",
+            $"{PulseServerLogging.Control}{message.Sequence}{sourceIndex}{sourceName}");
     }
 
     private static string SummarizeServerInfo(ServerInfo info)

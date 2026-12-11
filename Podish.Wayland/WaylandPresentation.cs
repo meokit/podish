@@ -10,13 +10,21 @@ public readonly record struct WaylandShmFrame(
     int Stride,
     WlShmFormat Format)
 {
+    public PhysicalPresentReceipt? PhysicalPresent { get; init; }
     public WaylandSurfaceMapping? Mapping { get; init; }
+    public WaylandRect? DamageBounds { get; init; }
     public int LogicalWidth => Mapping?.Width ?? Width;
     public int LogicalHeight => Mapping?.Height ?? Height;
 }
 
 public readonly record struct WaylandGpuFrame(ulong LeaseToken, DrmScanoutBuffer Buffer, bool YInverted)
 {
+    internal Podish.Core.Graphics.SharedGpuEpochs.ConsumerLease? Consumer { get; init; }
+    // Command queues and GPU imports each hold their own reference. Dropping a
+    // command is not equivalent to retiring a native GPU import.
+    public WaylandGpuFrame ForkConsumer() => this with { Consumer = Consumer?.Fork() };
+    public void ReleaseConsumer() => Consumer?.Release();
+    public PhysicalPresentReceipt? PhysicalPresent { get; init; }
     public WaylandSurfaceMapping? Mapping { get; init; }
     public int LogicalWidth => Mapping?.Width ?? (int)Buffer.Width;
     public int LogicalHeight => Mapping?.Height ?? (int)Buffer.Height;
@@ -222,6 +230,9 @@ public interface IWaylandDecorationInputPresenter
 {
     void UpdateDecorationPointer(WaylandSceneHit hovered, WaylandSceneHit pressed);
 }
+
+/// <summary>Presenter resolves per-attachment physical receipts independently of buffer release.</summary>
+public interface IWaylandPhysicalFramePresenter { }
 
 public interface IWaylandFramePresenter
 {

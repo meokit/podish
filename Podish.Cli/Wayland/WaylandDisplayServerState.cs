@@ -25,12 +25,12 @@ internal sealed class WaylandDisplayServerState : IDisposable
     private bool _disposed;
 
     public WaylandDisplayServerState(ILoggerFactory loggerFactory, WaylandDesktopOptions desktopOptions,
-        bool enableGles)
+        bool enableGles, string? compositorLibraryPath)
     {
         LoggerFactory = loggerFactory;
         Logger = loggerFactory.CreateLogger<WaylandDisplayServerState>();
         DesktopOptions = desktopOptions;
-        _host = new WaylandSdlDisplayHost(loggerFactory, desktopOptions, enableGles);
+        _host = new WaylandSdlDisplayHost(loggerFactory, desktopOptions, enableGles, compositorLibraryPath);
         Presenter = new WaylandSdlFramePresenter(
             desktopOptions,
             EnqueueCommand,
@@ -44,16 +44,20 @@ internal sealed class WaylandDisplayServerState : IDisposable
     internal KmsEglOutput? GuestTextures => _host.GuestTextures;
     internal VirtualDrmScanout? Scanout => _host.Scanout;
     internal uint Scale120 => _host.Scale120;
+    internal bool UsesVulkan => _host.UsesVulkan;
 
     public void Start()
     {
         _host.Start();
-        Scanout!.FrameReady += Wake;
+        if (Scanout is { } scanout)
+            scanout.FrameReady += Wake;
     }
 
-    public void RunMainLoop(Task runtimeTask, WaylandDisplayIngressBridge ingressBridge)
+    public void RunMainLoop(Task runtimeTask, WaylandDisplayIngressBridge ingressBridge, VirtualConsoleInput? androidTouch)
     {
-        bool scanoutDirty = true;
+        bool needsFrame = true;
+        bool touching = false;
+        bool wasVisible = false;
         while (!runtimeTask.IsCompleted)
         {
             bool dirty = DrainCommands(out List<ulong> consumed);
@@ -63,13 +67,30 @@ internal sealed class WaylandDisplayServerState : IDisposable
 
             IReadOnlyList<DisplayInputEvent> inputEvents = _host.PumpInputEvents();
             if (inputEvents.Count > 0)
-                Logger.LogDebug("Wayland host drained input events count={Count}", inputEvents.Count);
+                Logger.LogDebugDeferred("Wayland host drained input events count={Count}", $"{inputEvents.Count}");
 
             foreach (DisplayInputEvent inputEvent in inputEvents)
             {
-                Logger.LogDebug("Wayland host input kind={Kind} x={X} y={Y} button={Button} key={Key} pressed={Pressed} ts={Timestamp}",
-                    inputEvent.Kind, inputEvent.X, inputEvent.Y, inputEvent.Button, inputEvent.Key, inputEvent.Pressed, inputEvent.Timestamp);
+                Logger.LogDebugDeferred("Wayland host input kind={Kind} x={X} y={Y} button={Button} key={Key} pressed={Pressed} ts={Timestamp}",
+                    $"{inputEvent.Kind}{inputEvent.X}{inputEvent.Y}{inputEvent.Button}{inputEvent.Key}{inputEvent.Pressed}{inputEvent.Timestamp}");
                 ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.Input, inputEvent));
+                if (androidTouch == null)
+                    continue;
+
+                if (inputEvent.Kind == DisplayInputEventKind.PointerButton && inputEvent.Button == DisplayPointerButton.Left)
+                {
+                    touching = inputEvent.Pressed;
+                    androidTouch.PublishTouch(inputEvent.X, inputEvent.Y, DesktopOptions.Width, DesktopOptions.Height, touching);
+                }
+                else if (touching && inputEvent.Kind == DisplayInputEventKind.PointerMotion)
+                {
+                    androidTouch.PublishTouch(inputEvent.X, inputEvent.Y, DesktopOptions.Width, DesktopOptions.Height, true);
+                }
+                else if (touching && inputEvent.Kind == DisplayInputEventKind.WindowFocusLost)
+                {
+                    touching = false;
+                    androidTouch.PublishTouch(0, 0, 0, 0, false);
+                }
             }
 
             bool outputResized = _host.RefreshOutputSize();
@@ -80,15 +101,27 @@ internal sealed class WaylandDisplayServerState : IDisposable
                 break;
             }
 
-            if (_host.TryPresentScanout(out uint timestamp, out ulong frameSequence))
+            bool visible = _host.CanPresent;
+            needsFrame |= dirty || outputResized || (visible && !wasVisible);
+            wasVisible = visible;
+            if (UsesVulkan)
             {
-                ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.VSyncTick,
-                    Timestamp: timestamp, FrameSequence: frameSequence));
+                if (needsFrame && _host.TryPresentVulkanFrame(out uint timestamp, out ulong frameSequence))
+                {
+                    ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.VSyncTick,
+                        Timestamp: timestamp, FrameSequence: frameSequence));
+                    needsFrame = false;
+                }
             }
+            else
+            {
+                if (_host.TryPresentScanout(out uint timestamp, out ulong frameSequence))
+                    ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.VSyncTick,
+                        Timestamp: timestamp, FrameSequence: frameSequence));
 
-            scanoutDirty |= dirty || outputResized;
-            if (scanoutDirty && _host.TryQueueScanoutFrame())
-                scanoutDirty = false;
+                if (needsFrame && _host.TryQueueScanoutFrame())
+                    needsFrame = false;
+            }
 
             // SDL events still need a poll, while scene and vblank notifications wake immediately.
             _wake.WaitOne(_host.HasPendingGpuUploads ? 1 : 8);
@@ -105,7 +138,10 @@ internal sealed class WaylandDisplayServerState : IDisposable
         }
 
         while (_commands.TryDequeue(out WaylandDisplayCommand command))
+        {
+            command.DiscardPhysicalPresentation();
             command.ReleaseBuffer();
+        }
 
         if (Presenter is IDisposable disposablePresenter)
             disposablePresenter.Dispose();
@@ -118,11 +154,13 @@ internal sealed class WaylandDisplayServerState : IDisposable
         lock (_commandLock)
         {
             if (_disposed)
+            {
+                command.DiscardPhysicalPresentation();
                 return;
+            }
 
             // A client can destroy its surface before the display thread finishes uploading it.
-            command.RetainBuffer();
-            _commands.Enqueue(command);
+            _commands.Enqueue(command.RetainBuffer());
             _wake.Set();
         }
     }
@@ -145,6 +183,12 @@ internal sealed class WaylandDisplayServerState : IDisposable
         try
         {
             return _host.DrainCommands(batch, consumed);
+        }
+        catch
+        {
+            foreach (WaylandDisplayCommand command in batch)
+                command.DiscardPhysicalPresentation();
+            throw;
         }
         finally
         {

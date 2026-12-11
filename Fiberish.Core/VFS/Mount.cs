@@ -9,23 +9,26 @@ namespace Fiberish.VFS;
 public class Mount
 {
     private static long _nextId;
-    private bool _mountPointPinned;
     private int _refCount;
+    private uint _flags;
 
     public Mount(SuperBlock sb, Dentry root, Dentry? mountPoint = null, Mount? parent = null)
     {
         Id = Interlocked.Increment(ref _nextId);
         SB = sb;
         Root = root;
-        MountPoint = mountPoint;
-        Parent = parent;
         sb.Get();
         root.Get("Mount.ctor");
-        if (mountPoint != null)
+        try
         {
-            mountPoint.Get("Mount.ctor.mount-pin");
-            _mountPointPinned = true;
-            mountPoint.IsMounted = true;
+            if (mountPoint != null)
+                Attach(mountPoint, parent);
+        }
+        catch
+        {
+            root.Put("Mount.ctor.rollback");
+            sb.Put();
+            throw;
         }
     }
 
@@ -59,7 +62,11 @@ public class Mount
     /// <summary>
     ///     Mount-specific flags (e.g., MS_RDONLY).
     /// </summary>
-    public uint Flags { get; set; }
+    public uint Flags
+    {
+        get => _flags | (SB is LayerSuperBlock ? LinuxConstants.MS_RDONLY : 0u);
+        set => _flags = value;
+    }
 
     /// <summary>
     ///     Source path for this mount (e.g., device name or "none").
@@ -112,12 +119,17 @@ public class Mount
             mountPoint.Parent.CacheChild(mountPoint, "Mount.Attach.ensure-hashed");
 
         mountPoint.Get("Mount.Attach.mount-pin");
-        _mountPointPinned = true;
+        try
+        {
+            mountPoint.AddMountPin();
+        }
+        catch
+        {
+            mountPoint.Put("Mount.Attach.rollback");
+            throw;
+        }
         MountPoint = mountPoint;
         Parent = parent;
-
-        // Update dentry mount info
-        mountPoint.IsMounted = true;
     }
 
     /// <summary>
@@ -125,21 +137,14 @@ public class Mount
     /// </summary>
     public void Detach()
     {
-        if (!IsAttached)
+        var mountPoint = MountPoint;
+        if (mountPoint == null)
             return;
-
-        if (MountPoint != null)
-        {
-            MountPoint.IsMounted = false;
-            if (_mountPointPinned)
-            {
-                MountPoint.Put("Mount.Detach.mount-unpin");
-                _mountPointPinned = false;
-            }
-        }
 
         MountPoint = null;
         Parent = null;
+        mountPoint.RemoveMountPin();
+        mountPoint.Put("Mount.Detach.mount-unpin");
     }
 
     /// <summary>

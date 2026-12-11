@@ -1,0 +1,1 @@
+Controller stopped FIFO screening after 120s profile due to 72s first frame vs 38s baseline and >1.2M modules at T+100s.

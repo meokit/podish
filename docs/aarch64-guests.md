@@ -14,11 +14,11 @@ Instruction encodings and behavior follow the per-instruction encoding diagrams,
 
 ## Build and run
 
-With .NET 11 and the repository's standard native toolchain installed, a normal Release build includes both guests.
+With the SDK pinned in `global.json` and the repository's standard native toolchain installed, a normal Release build includes both guests.
 
 ```sh
 dotnet build Podish.Cli -c Release
-dotnet Podish.Cli/bin/Release/net11.0/Podish.Cli.dll run --rm --rootfs /path/to/arm64-rootfs /bin/sh
+dotnet Podish.Cli/bin/Release/net12.0/Podish.Cli.dll run --rm --rootfs /path/to/arm64-rootfs /bin/sh
 dotnet build Podish.Cli -c Release -p:FiberGuestI386=false
 dotnet build Podish.Cli -c Release -p:FiberGuestAArch64=false
 ```
@@ -31,7 +31,7 @@ Enable SMP on a native host with `-p:FiberAArch64Smp=true` or standalone CMake w
 
 ```sh
 dotnet build Podish.Cli -c Release -p:FiberAArch64Smp=true
-dotnet Podish.Cli/bin/aarch64-smp/Release/net11.0/Podish.Cli.dll run --rm --vcpus 4 --rootfs /path/to/arm64-rootfs /bin/sh
+dotnet Podish.Cli/bin/aarch64-smp/Release/net12.0/Podish.Cli.dll run --rm --vcpus 4 --rootfs /path/to/arm64-rootfs /bin/sh
 ```
 
 `--vcpus` accepts 1–64 in an SMP build and defaults to 1. AArch64 `sched_getaffinity`, `getcpu`, `/proc/cpuinfo`, and `/proc/stat` report the virtual topology. Guest threads can move between vCPUs. Each vCPU executes on its own host thread, and the scheduler thread is vCPU 0. Running vCPUs check for pending owner work between short native instruction batches. A pending handoff can spin for up to eight microseconds on macOS and four microseconds on other native hosts before parking. Configurations with more vCPUs than available host logical CPUs park immediately. With one runnable task, vCPU 0 uses the normal single-task slice and services callbacks directly. Other vCPUs resume when there is parallel work.
@@ -107,7 +107,7 @@ Native macOS arm64 builds can enable the direct emitter using `-p:AArch64Jit=ON`
 The SMP acceptance runner exercises parallel Make/GCC and Node/V8 worker threads. The image store needs Docker Hub's `gcc:13-bookworm` and `node:16-bullseye-slim` images pulled for `linux/arm64`. [Acceptance runner source](../tests/aarch64/smp-acceptance.py)
 
 ```sh
-python3 tests/aarch64/smp-acceptance.py --cli Podish.Cli/bin/aarch64-smp/Release/net11.0/Podish.Cli.dll --vcpus 4
+python3 tests/aarch64/smp-acceptance.py --cli Podish.Cli/bin/aarch64-smp/Release/net12.0/Podish.Cli.dll --vcpus 4
 ```
 
 On an AArch64 JIT build, pass `--jit-mode exact` or `--jit-mode region` to require code installation in a shared-memory slice. The native tests cover instruction behavior, address-space and cache changes, and shared-memory concurrency. The managed loader tests include two guest tasks sharing an address space across vCPUs.
@@ -191,8 +191,8 @@ The same static pthread ELF ran in LLVM exact mode on this Mac. Across three rot
 Use the same SMP-enabled Release CLI for each run. Pull the `linux/arm64` image before measuring and download the official `zlib-1.3.1.tar.gz` release archive. [zlib release archives](https://zlib.net/fossils/)
 
 ```sh
-dotnet Podish.Cli/bin/aarch64-smp/Release/net11.0/Podish.Cli.dll pull --platform linux/arm64 docker.io/library/gcc:13-bookworm
-python3 tests/aarch64/smp-make-benchmark.py --cli Podish.Cli/bin/aarch64-smp/Release/net11.0/Podish.Cli.dll \
+dotnet Podish.Cli/bin/aarch64-smp/Release/net12.0/Podish.Cli.dll pull --platform linux/arm64 docker.io/library/gcc:13-bookworm
+python3 tests/aarch64/smp-make-benchmark.py --cli Podish.Cli/bin/aarch64-smp/Release/net12.0/Podish.Cli.dll \
     --zlib /path/to/zlib-1.3.1.tar.gz --repetitions 5
 ```
 
@@ -279,8 +279,8 @@ cmake -S libfibercpu -B /tmp/fibercpu-a64 -DCMAKE_BUILD_TYPE=Release -DFIBERCPU_
 cmake --build /tmp/fibercpu-a64
 ctest --test-dir /tmp/fibercpu-a64 --output-on-failure
 tests/aarch64/run-native-differential.sh
-tests/aarch64/run.sh dotnet "$PWD/Podish.Cli/bin/Release/net11.0/Podish.Cli.dll"
-tests/aarch64/run-qemu-tcg.sh /path/to/qemu-v10.1.0 dotnet "$PWD/Podish.Cli/bin/Release/net11.0/Podish.Cli.dll"
+tests/aarch64/run.sh dotnet "$PWD/Podish.Cli/bin/Release/net12.0/Podish.Cli.dll"
+tests/aarch64/run-qemu-tcg.sh /path/to/qemu-v10.1.0 dotnet "$PWD/Podish.Cli/bin/Release/net12.0/Podish.Cli.dll"
 dotnet test Fiberish.Tests -c Release
 dotnet test Fiberish.X86.Tests -c Release
 ```
@@ -290,7 +290,7 @@ The native differential runner requires an AArch64 host. It assembles the corpus
 For a reproducible guest-to-guest benchmark, compile both CoreMark binaries from the same EEMBC checkout and run them alternately through one Release CLI. Use enough iterations for both guests to satisfy CoreMark's ten-second validation rule.
 
 ```sh
-python3 benchmark/compare_guest_coremark.py --coremark /path/to/coremark --cli Podish.Cli/bin/Release/net11.0/Podish.Cli.dll --iterations 60000 --repetitions 3
+python3 benchmark/compare_guest_coremark.py --coremark /path/to/coremark --cli Podish.Cli/bin/Release/net12.0/Podish.Cli.dll --iterations 60000 --repetitions 3
 ```
 
 On an Apple M5 Max with macOS 27.2.1, the dual-guest Release CLI built from commit `27d317aa` used the stock 3.5m preset, LTO, and no AArch64 GPR pin. Zig 0.15.2 compiled both musl guest binaries at `-O2` from EEMBC CoreMark commit `1f483d5b8316753a742cbf5590caf5bd0a4e4777`. At 60,000 iterations, the three alternating measurements produced the following results.

@@ -1,0 +1,5 @@
+log [io-trace] observe tid=1 syscall=414 sync=KernelSyncContext
+log [io-trace] idle tid=1 syscall=414 completed=True status=Waiting
+log [io-trace] idle tid=1 syscall=414 completed=True status=Waiting
+log [io-trace] idle tid=1 syscall=414 completed=True status=Waiting
+log [io-trace] idle tid=1 syscall=414 completed=True status=Waiting

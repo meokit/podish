@@ -91,7 +91,8 @@ function buildBaseHeaders(cacheControl: string): Record<string, string> {
 }
 
 function cacheControlForKey(objectKey: string): string {
-  return objectKey.endsWith("/image.json") ? IMAGE_CACHE_CONTROL : IMMUTABLE_CACHE_CONTROL;
+  return objectKey.endsWith("/image.json") || objectKey.endsWith("/image-cache.json")
+    ? IMAGE_CACHE_CONTROL : IMMUTABLE_CACHE_CONTROL;
 }
 
 type FullRange = { type: "full" };

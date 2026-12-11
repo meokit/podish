@@ -1,0 +1,38 @@
+diff --git a/src/libANGLE/renderer/wgpu/SurfaceWgpu.cpp b/src/libANGLE/renderer/wgpu/SurfaceWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/SurfaceWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/SurfaceWgpu.cpp
+@@ -118,4 +118,23 @@
+ }
+
++void OffscreenSurfaceWgpu::attachToFramebuffer(const gl::Context *context,
++                                               gl::Framebuffer *framebuffer)
++{
++    // The imported WebGPU texture backs a native window buffer. Its consumers see
++    // the same top-left origin as an ordinary WebGPU window surface.
++    if (mClientBufferType == EGL_WEBGPU_TEXTURE_ANGLE)
++    {
++        GetImplAs<FramebufferWgpu>(framebuffer)->setFlipY(true);
++    }
++}
++
++void OffscreenSurfaceWgpu::detachFromFramebuffer(gl::Framebuffer *framebuffer)
++{
++    if (mClientBufferType == EGL_WEBGPU_TEXTURE_ANGLE)
++    {
++        GetImplAs<FramebufferWgpu>(framebuffer)->setFlipY(false);
++    }
++}
++
+ angle::Result OffscreenSurfaceWgpu::getAttachmentRenderTarget(
+     const gl::Context *context,
+diff --git a/src/libANGLE/renderer/wgpu/SurfaceWgpu.h b/src/libANGLE/renderer/wgpu/SurfaceWgpu.h
+--- a/src/libANGLE/renderer/wgpu/SurfaceWgpu.h
++++ b/src/libANGLE/renderer/wgpu/SurfaceWgpu.h
+@@ -65,4 +65,7 @@
+                                      GLenum binding,
+                                      const gl::ImageIndex &imageIndex) override;
++
++    void attachToFramebuffer(const gl::Context *context, gl::Framebuffer *framebuffer) override;
++    void detachFromFramebuffer(gl::Framebuffer *framebuffer) override;
+
+     angle::Result getAttachmentRenderTarget(const gl::Context *context,

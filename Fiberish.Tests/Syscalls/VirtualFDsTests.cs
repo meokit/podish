@@ -12,6 +12,19 @@ namespace Fiberish.Tests.Syscalls;
 public class VirtualFDsTests
 {
     [Fact]
+    public void EventFd2_RejectsUnknownFlagsBeforeAllocatingDescriptor()
+    {
+        using var env = new SyscallTestEnv();
+        int before = env.Sm.FDs.Count;
+        Assert.Equal(-(int)Errno.EINVAL, env.Invoke("SysEventFd2", 0, uint.MaxValue));
+        Assert.Equal(before, env.Sm.FDs.Count);
+        int fd = env.Invoke("SysEventFd2", 0,
+            LinuxConstants.EFD_NONBLOCK | LinuxConstants.EFD_CLOEXEC | LinuxConstants.EFD_SEMAPHORE);
+        Assert.True(fd >= 0);
+        Assert.Equal(before + 1, env.Sm.FDs.Count);
+    }
+
+    [Fact]
     public void EventFd_Counter_ReadWrite()
     {
         using var env = new TestEnv();
@@ -90,17 +103,21 @@ public class VirtualFDsTests
         Assert.InRange(value, 4_900L, 5_000L);
     }
 
-    [Fact]
-    public void TimerFd_AbsoluteDeadline_UsesMonotonicClock()
+    [Theory]
+    [InlineData(LinuxConstants.CLOCK_MONOTONIC, false)]
+    [InlineData(LinuxConstants.CLOCK_BOOTTIME, false)]
+    [InlineData(LinuxConstants.CLOCK_BOOTTIME_ALARM, false)]
+    [InlineData(LinuxConstants.CLOCK_REALTIME_ALARM, true)]
+    public void TimerFd_AbsoluteDeadline_UsesRequestedClock(int clockId, bool realtime)
     {
         using var env = new TestEnv();
-        var inode = new TimerFdInode(0, env.MemfdSuperBlock, LinuxConstants.CLOCK_MONOTONIC);
-        var targetMs = MonotonicClock.Milliseconds + 50;
+        var inode = new TimerFdInode(0, env.MemfdSuperBlock, clockId);
+        var targetMs = (realtime ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : MonotonicClock.Milliseconds) + 500;
 
         inode.SetTime(env.Task, 0, targetMs, isAbsolute: true);
         inode.GetTime(env.Task, out _, out var valueMs);
 
-        Assert.InRange(valueMs, 1, 60);
+        Assert.InRange(valueMs, 1, 500);
     }
 
     [Fact]

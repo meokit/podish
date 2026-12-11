@@ -1,0 +1,57 @@
+diff --git a/src/compiler/translator/tree_ops/wgsl/RewriteMixedTypeMathExprs.cpp b/src/compiler/translator/tree_ops/wgsl/RewriteMixedTypeMathExprs.cpp
+--- a/src/compiler/translator/tree_ops/wgsl/RewriteMixedTypeMathExprs.cpp
++++ b/src/compiler/translator/tree_ops/wgsl/RewriteMixedTypeMathExprs.cpp
+@@ -144,6 +144,35 @@
+ {
+     switch (binNode->getOp())
+     {
++        // GLSL accepts signed or unsigned shift counts, and a scalar
++        // count for a vector operand. WGSL requires u32 (or vecN<u32>)
++        // on the right, independently of the left operand's signedness.
++        case EOpBitShiftLeft:
++        case EOpBitShiftRight:
++        case EOpBitShiftLeftAssign:
++        case EOpBitShiftRightAssign:
++        {
++            TIntermTyped *right = binNode->getRight();
++            TIntermTyped *count = right;
++            if (right->getBasicType() == EbtInt)
++            {
++                const TType unsignedType(EbtUInt, EbpHigh, EvqTemporary,
++                                         right->getType().getNominalSize());
++                count = TIntermAggregate::CreateConstructor(unsignedType, {count});
++            }
++            if (binNode->getLeft()->isVector() && right->isScalar())
++            {
++                const TType vectorType(EbtUInt, EbpHigh, EvqTemporary,
++                                       binNode->getLeft()->getType().getNominalSize());
++                count = TIntermAggregate::CreateConstructor(vectorType, {count});
++            }
++            if (count != right)
++            {
++                queueReplacementWithParent(binNode, right, count, OriginalNode::BECOMES_CHILD);
++            }
++            return true;
++        }
++
+         // All of the following can operate on mixed types.
+         case EOpAdd:
+         case EOpSub:
+@@ -151,8 +180,6 @@
+         case EOpDiv:
+         case EOpIMod:
+         case EOpVectorTimesScalar:
+-        case EOpBitShiftLeft:
+-        case EOpBitShiftRight:
+         case EOpBitwiseAnd:
+         case EOpBitwiseXor:
+         case EOpBitwiseOr:
+@@ -163,8 +190,6 @@
+         case EOpDivAssign:
+         case EOpIModAssign:
+         case EOpVectorTimesScalarAssign:
+-        case EOpBitShiftLeftAssign:
+-        case EOpBitShiftRightAssign:
+         case EOpBitwiseAndAssign:
+         case EOpBitwiseXorAssign:
+         case EOpBitwiseOrAssign:

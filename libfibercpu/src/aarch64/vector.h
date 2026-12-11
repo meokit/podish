@@ -94,6 +94,7 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
         width = (size & 1) ? 64 : 32;
         if (!scalar && width == 64 && !q) return false;
         FPOp fp;
+        const bool absolute_difference = operation == 26 && u && size_high;
         bool pairwise = false;
         switch (operation) {
             case 24:
@@ -106,9 +107,9 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
                 fp = FPOp::Fused;
                 break;
             case 26:
-                if (scalar || (u && size_high)) return false;  // FABD handled below.
+                if (scalar && !absolute_difference) return false;
                 fp = size_high ? FPOp::Sub : FPOp::Add;
-                pairwise = u;
+                pairwise = u && !absolute_difference;
                 break;
             case 27:
                 if (!u || size_high || scalar) return false;
@@ -146,7 +147,7 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
             default:
                 return false;
         }
-        const unsigned lanes = (q ? 128 : 64) / width;
+        const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
         const unsigned half = lanes / 2;
         Vector128 result{};
         for (unsigned i = 0; i < lanes; ++i) {
@@ -158,7 +159,9 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
                 b = Element(source, width, 2 * (i % half) + 1);
             }
             if (fp == FPOp::Fused && size_high) a ^= FPBits(width).sign;
-            SetElement(result, width, i, FPArithmetic(state, width, fp, a, b, Element(old, width, i), Nearest, false));
+            auto value = FPArithmetic(state, width, fp, a, b, Element(old, width, i), Nearest, false);
+            if (absolute_difference) value &= ~FPBits(width).sign;
+            SetElement(result, width, i, value);
         }
         state.v[op.rd] = result;
         return true;
@@ -176,14 +179,33 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
         return true;
     }
 
+    if (operation == 0 || operation == 2 || operation == 4) {
+        if (scalar || size == 3) return false;
+        const unsigned lanes = (q ? 128 : 64) / width;
+        Vector128 result{};
+        for (unsigned i = 0; i < lanes; ++i) {
+            const auto a = Element(left, width, i);
+            const auto b = Element(right, width, i);
+            const auto aa = u ? int64_t(a) : Signed(a, width);
+            const auto bb = u ? int64_t(b) : Signed(b, width);
+            const auto sum = operation == 4 ? aa - bb : aa + bb + (operation == 2);
+            SetElement(result, width, i, uint64_t(sum >> 1));
+        }
+        state.v[op.rd] = result;
+        return true;
+    }
+
     if (scalar) {
         const bool any_size = operation == 1 || operation == 5;
         const bool only_d =
             operation == 6 || operation == 7 || operation == 8 || operation == 10 || operation == 16 || operation == 17;
-        if (!any_size && !(only_d && size == 3)) return false;
+        const bool hs_only = operation == 22 && q && (size == 1 || size == 2);
+        if (!any_size && !(only_d && size == 3) && !hs_only) return false;
     } else if (size == 3) {
         if (!q) return false;
-        if ((operation >= 12 && operation <= 15) || (operation >= 18 && operation <= 21)) return false;
+        if ((operation >= 12 && operation <= 15) || (operation >= 18 && operation <= 22)) return false;
+    } else if (operation == 22 && size == 0) {
+        return false;
     }
 
 #if FIBERCPU_AARCH64_SIMDE
@@ -261,6 +283,12 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
                 if (u) return false;
                 value = a * b;
                 break;
+            case 22: {
+                auto doubled = __int128_t{2} * Signed(a, width) * Signed(b, width);
+                if (u) doubled += __int128_t{1} << (width - 1);
+                value = Saturate(state, doubled >> width, width, false);
+                break;
+            }
             case 23:
                 if (u) return false;
                 value = a + b;
@@ -276,7 +304,8 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
 
 FIBERCPU_FORCE_INLINE bool VectorWiden(State& state, const DecodedInstruction& op, bool q, bool u, unsigned size) {
     const unsigned opcode = Field(op.word, 12, 4);
-    if (size == 3 || opcode >= 14 || (u && (opcode == 9 || opcode == 11 || opcode == 13))) return false;
+    if (size == 3 || opcode == 15 || (u && (opcode == 9 || opcode == 11 || opcode == 13))) return false;
+    if (opcode == 14 && (size != 0 || u)) return false;
     if (size == 0 && (opcode == 9 || opcode == 11 || opcode == 13)) return false;
 
     const unsigned width = 8u << size;
@@ -347,6 +376,12 @@ FIBERCPU_FORCE_INLINE bool VectorWiden(State& state, const DecodedInstruction& o
                 case 12:
                     value = uint64_t(aa * bb);
                     break;
+                case 14:
+                    value = 0;
+                    for (unsigned bit = 0; bit < 8; ++bit) {
+                        if ((a >> bit) & 1) value ^= b << bit;
+                    }
+                    break;
                 default: {
                     const auto product = Signed(Saturate(state, 2 * aa * bb, wide, false), wide);
                     if (opcode == 13)
@@ -373,9 +408,64 @@ FIBERCPU_FORCE_INLINE bool VectorMisc(State& state, const DecodedInstruction& op
     unsigned width = 8u << size;
     Vector128 result{};
     if constexpr (floating) {
+        if (operation == 22 || operation == 23) {
+            if (scalar || u || size > 1) return false;
+            const unsigned narrow = 16u << size;
+            const unsigned wide = 2 * narrow;
+            const unsigned lanes = 64 / narrow;
+            const unsigned upper = q ? lanes : 0;
+            if (operation == 23) {  // FCVTL / FCVTL2
+                for (unsigned i = 0; i < lanes; ++i)
+                    SetElement(result, wide, i, FPConvert(state, narrow, wide, Element(source, narrow, upper + i)));
+            } else {  // FCVTN / FCVTN2
+                if (q) result.lo = state.v[op.rd].lo;
+                for (unsigned i = 0; i < lanes; ++i)
+                    SetElement(result, narrow, upper + i, FPConvert(state, wide, narrow, Element(source, wide, i)));
+            }
+            state.v[op.rd] = result;
+            return true;
+        }
         width = (size & 1) ? 64 : 32;
         if (width == 64 && !q && !scalar) return false;
         const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
+        if (operation >= 12 && operation <= 14) {
+            if (size < 2 || (operation == 14 && u)) return false;
+            const auto format = FPBits(width);
+            const bool equal = operation == 13 && !u;
+            for (unsigned i = 0; i < lanes; ++i) {
+                const auto value = FPInput(state, Element(source, width, i), format);
+                if (FPNaN(value, format)) {
+                    if (!equal || FPSignalingNaN(value, format)) state.fpsr |= FPInvalid;
+                    continue;
+                }
+                const auto cmp = FPCompare(value, 0, format);
+                bool matches;
+                if (operation == 12)
+                    matches = u ? cmp >= 0 : cmp > 0;
+                else if (operation == 13)
+                    matches = u ? cmp <= 0 : cmp == 0;
+                else
+                    matches = cmp < 0;
+                SetElement(result, width, i, matches ? UINT64_MAX : 0);
+            }
+            state.v[op.rd] = result;
+            return true;
+        }
+        if (operation == 24 || operation == 25) {
+            if (scalar || (operation == 24 && u && size >= 2)) return false;
+            FPRound rounding;
+            if (operation == 24)
+                rounding = u ? NearestAway : size >= 2 ? PlusInf : Nearest;
+            else
+                rounding = u ? FPRounding(state) : size >= 2 ? TowardZero : MinusInf;
+            const bool exact = u && operation == 25 && size < 2;
+            for (unsigned i = 0; i < lanes; ++i) {
+                const auto value = Element(source, width, i);
+                SetElement(result, width, i, FPArithmetic(state, width, FPOp::Round, value, 0, 0, rounding, exact));
+            }
+            state.v[op.rd] = result;
+            return true;
+        }
         for (unsigned i = 0; i < lanes; ++i) {
             auto value = Element(source, width, i);
             if (operation == 15 && size >= 2 && !scalar) {
@@ -385,8 +475,12 @@ FIBERCPU_FORCE_INLINE bool VectorMisc(State& state, const DecodedInstruction& op
                     value &= ~FPBits(width).sign;
             } else if (operation == 31 && size >= 2 && u && !scalar) {
                 value = FPArithmetic(state, width, FPOp::Sqrt, value, 0, 0, Nearest, false);
-            } else if (operation == 27 && size >= 2) {
-                value = FPToInt(state, width, value, width, u, 0, TowardZero);
+            } else if (operation >= 26 && operation <= 28) {
+                if (operation == 28 && size >= 2) return false;
+                const auto rounding = operation == 26   ? (size >= 2 ? PlusInf : Nearest)
+                                      : operation == 27 ? (size >= 2 ? TowardZero : MinusInf)
+                                                        : NearestAway;
+                value = FPToInt(state, width, value, width, u, 0, rounding);
             } else if (operation == 29 && size < 2) {
                 value = IntToFP(state, width, value, width, u, 0);
             } else {
@@ -408,6 +502,15 @@ FIBERCPU_FORCE_INLINE bool VectorMisc(State& state, const DecodedInstruction& op
             const auto sum = u ? a + b : uint64_t(Signed(a, width) + Signed(b, width));
             SetElement(result, wide, i, sum + (operation == 6 ? Element(accum, wide, i) : 0));
         }
+        state.v[op.rd] = result;
+        return true;
+    }
+    if (operation == 19 && u) {
+        if (scalar || size == 3) return false;
+        const unsigned lanes = 64 / width;
+        const unsigned start = q ? lanes : 0;
+        for (unsigned i = 0; i < lanes; ++i)
+            SetElement(result, 2 * width, i, Element(source, width, start + i) << width);
         state.v[op.rd] = result;
         return true;
     }
@@ -551,43 +654,26 @@ FIBERCPU_FORCE_INLINE bool VectorReduction(State& state, const DecodedInstructio
     return true;
 }
 
-FIBERCPU_FORCE_INLINE bool VectorModifiedImmediate(State& state, const DecodedInstruction& op, bool q, bool u) {
-    if (Field(op.word, 11, 1)) return false;
-    const auto cmode = Field(op.word, 12, 4);
-    uint64_t bits = (Field(op.word, 16, 3) << 5) | Field(op.word, 5, 5);
-    unsigned width;
-    if (cmode < 8) {
-        width = 32;
-        bits <<= (cmode >> 1) * 8;
-    } else if (cmode < 12) {
-        width = 16;
-        bits <<= ((cmode >> 1) & 1) * 8;
-    } else if (cmode < 14) {
-        width = 32;
-        const unsigned shift = (cmode - 11) * 8;
-        bits = (bits << shift) | Ones(shift);
-    } else if (cmode == 14) {
-        width = u ? 64 : 8;
-        if (u) {
-            uint64_t expanded = 0;
-            for (unsigned i = 0; i < 8; ++i)
-                if ((bits >> i) & 1) expanded |= uint64_t{255} << (i * 8);
-            bits = expanded;
+FIBERCPU_FORCE_INLINE bool VectorModifiedImmediate(State& state, const DecodedInstruction& op, bool q) {
+    const auto [bits, width, mode] = DecodeVectorImmediate(op.word);
+    switch (mode) {
+        case VectorImmediateMode::Invalid:
+            return false;
+        case VectorImmediateMode::Float:
+            state.v[op.rd] = Splat(FPImmediate(width, bits), width, q);
+            break;
+        case VectorImmediateMode::Move:
+            state.v[op.rd] = Splat(bits, width, q);
+            break;
+        case VectorImmediateMode::Or:
+        case VectorImmediateMode::BitClear: {
+            const auto mask = Splat(bits, width, q);
+            auto& dest = state.v[op.rd];
+            const bool clear = mode == VectorImmediateMode::BitClear;
+            dest.lo = clear ? dest.lo & ~mask.lo : dest.lo | mask.lo;
+            dest.hi = q ? (clear ? dest.hi & ~mask.hi : dest.hi | mask.hi) : 0;
+            break;
         }
-    } else {
-        width = u ? 64 : 32;
-        if (u && !q) return false;
-        bits = FPImmediate(width, bits);
-    }
-
-    if (cmode < 12 && (cmode & 1)) {
-        const auto mask = Splat(bits, width, q);
-        auto& dest = state.v[op.rd];
-        dest.lo = u ? dest.lo & ~mask.lo : dest.lo | mask.lo;
-        dest.hi = q ? (u ? dest.hi & ~mask.hi : dest.hi | mask.hi) : 0;
-    } else {
-        if (u && cmode < 14) bits ^= Ones(width);
-        state.v[op.rd] = Splat(bits, width, q);
     }
     return true;
 }
@@ -601,6 +687,41 @@ FIBERCPU_FORCE_INLINE bool VectorShiftImmediate(State& state, const DecodedInstr
     const auto source = state.v[op.rn];
     Vector128 result{};
     if (width < 8) return false;
+    if (operation == 28 || operation == 31) {
+        if (width < 32 || (!q && (scalar || width == 64))) return false;
+        const unsigned scale = 2 * width - imm;
+        const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
+        for (unsigned i = 0; i < lanes; ++i) {
+            const auto value = Element(source, width, i);
+            const auto converted = operation == 28 ? IntToFP(state, width, value, width, u, scale)
+                                                   : FPToInt(state, width, value, width, u, scale, TowardZero);
+            SetElement(result, width, i, converted);
+        }
+        state.v[op.rd] = result;
+        return true;
+    }
+    // Saturating right shifts narrow 16/32/64-bit inputs to 8/16/32-bit
+    // outputs. U selects the unsigned destination; for opcodes 16/17
+    // the source remains signed (SQSHRUN/SQRSHRUN).
+    if (operation == 18 || operation == 19 || (u && (operation == 16 || operation == 17))) {
+        if (width == 64 || (scalar && !q)) return false;
+        const bool source_unsigned = u && operation >= 18;
+        const bool rounding = operation & 1;
+        const unsigned shift = 2 * width - imm;
+        const unsigned half = 64 / width;
+        const bool upper = q && !scalar;
+        if (upper) result.lo = old.lo;
+        for (unsigned i = 0; i < (scalar ? 1 : half); ++i) {
+            const auto a = Element(source, 2 * width, i);
+            // Shifting before adding the rounding bit avoids overflow even
+            // for UINT64_MAX. Interpret signed shifted lanes before saturation.
+            const auto shifted = ShiftRightElement(a, 2 * width, shift, source_unsigned, rounding);
+            const auto value = source_unsigned ? __int128_t(shifted) : __int128_t(std::bit_cast<int64_t>(shifted));
+            SetElement(result, width, i + (upper ? half : 0), Saturate(state, value, width, u));
+        }
+        state.v[op.rd] = result;
+        return true;
+    }
 #if FIBERCPU_AARCH64_SIMDE
     if constexpr (UseSimdeVectors) {
         switch (width) {
@@ -837,30 +958,21 @@ inline StepResult VectorStructure(State& state, const Memory* memory, const Deco
                 break;
         }
     } else {
-        switch (Field(op.word, 12, 4)) {
-            case 0:
-                count = interleave = 4;
-                break;
-            case 2:
-                count = 4;
-                break;
-            case 4:
-                count = interleave = 3;
-                break;
-            case 6:
-                count = 3;
-                break;
-            case 7:
-                count = 1;
-                break;
-            case 8:
-                count = interleave = 2;
-                break;
-            case 10:
-                count = 2;
-                break;
-            default:
-                return Undefined(pc);
+        count = ContiguousVectorRegisterCount(op.word);
+        if (!count) {
+            switch (Field(op.word, 12, 4)) {
+                case 0:
+                    count = interleave = 4;
+                    break;
+                case 4:
+                    count = interleave = 3;
+                    break;
+                case 8:
+                    count = interleave = 2;
+                    break;
+                default:
+                    return Undefined(pc);
+            }
         }
         if (!q && width == 64 && interleave > 1) return Undefined(pc);
     }
@@ -932,6 +1044,13 @@ inline StepResult VectorStructure(State& state, const Memory* memory, const Deco
         const auto offset = op.rm == 31 ? total : registers.Read(op.rm, 64);
         registers.Write(op.rn, 64, address + offset, true);
     }
+#if FIBERCPU_AARCH64_WASM_JIT
+    // A slow access can invoke a memory callback that changes the executable
+    // mapping. Refetch before continuing a contiguous Wasm block.
+    if constexpr (!hot) {
+        if (ContiguousVectorRegisterCount(op.word)) return {Stop::Refetch};
+    }
+#endif
     return {};
 }
 
@@ -962,23 +1081,62 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
         state.v[op.rd] = {
             FPArithmetic(state, width, FPOp::Add, Element(a, width, 0), Element(a, width, 1), 0, Nearest, false), 0};
         valid = true;
-    } else if constexpr (family == VectorFamily::MulByElement) {
-        const unsigned width = (size & 1) ? 64 : 32;
+    } else if constexpr (family == VectorFamily::MulByElement || family == VectorFamily::WidenMulByElement) {
+        constexpr bool widen = family == VectorFamily::WidenMulByElement;
+        const auto operation = Field(word, 12, 4);
+        const bool doubling_high = operation == 12 || operation == 13;
+        const bool floating = !widen && !doubling_high && (operation & 1);
+        const unsigned width = floating ? ((size & 1) ? 64 : 32) : 8u << size;
         const auto h = Field(word, 11, 1);
-        const auto lane = width == 64 ? h : (h << 1) | Field(word, 21, 1);
-        const auto factor = Element(state.v[op.rm], width, lane);
+        auto lane = width == 64 ? h : (h << 1) | Field(word, 21, 1);
+        auto rm = op.rm;
+        if (!floating && width == 16) {
+            lane = (lane << 1) | (rm >> 4);
+            rm &= 15;
+        }
+        const auto factor = Element(state.v[rm], width, lane);
         const auto source = state.v[op.rn];
         Vector128 result{};
-        const unsigned lanes = (q ? 128 : 64) / width;
-        for (unsigned i = 0; i < lanes; ++i) {
-            const auto product =
-                FPArithmetic(state, width, FPOp::Mul, Element(source, width, i), factor, 0, Nearest, false);
-            SetElement(result, width, i, product);
+        if constexpr (widen) {
+            const unsigned wide = width * 2;
+            const unsigned lanes = 64 / width;
+            const unsigned upper = q ? lanes : 0;
+            const auto accumulator = state.v[op.rd];
+            for (unsigned i = 0; i < lanes; ++i) {
+                const auto value = Element(source, width, upper + i);
+                const auto product = u ? value * factor : uint64_t(Signed(value, width) * Signed(factor, width));
+                const auto accum = Element(accumulator, wide, i);
+                // Arithmetic wraps at the widened element width, including signed products.
+                SetElement(result, wide, i,
+                           operation == 6   ? accum - product
+                           : operation == 2 ? accum + product
+                                            : product);
+            }
+        } else {
+            const auto fp = operation == 9 ? FPOp::Mul : FPOp::Fused;
+            const auto sign = operation == 5 ? FPBits(width).sign : 0;
+            const auto accum = state.v[op.rd];
+            const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
+            for (unsigned i = 0; i < lanes; ++i) {
+                const auto value = Element(source, width, i);
+                uint64_t product;
+                if (floating) {
+                    product =
+                        FPArithmetic(state, width, fp, value ^ sign, factor, Element(accum, width, i), Nearest, false);
+                } else if (doubling_high) {
+                    auto doubled = __int128_t{2} * Signed(value, width) * Signed(factor, width);
+                    if (operation == 13) doubled += __int128_t{1} << (width - 1);
+                    product = Saturate(state, doubled >> width, width, false);
+                } else {
+                    product = value * factor;
+                }
+                SetElement(result, width, i, product);
+            }
         }
         state.v[op.rd] = result;
         valid = true;
     } else if constexpr (family == VectorFamily::ModifiedImmediate) {
-        valid = VectorModifiedImmediate(state, op, q, u);
+        valid = VectorModifiedImmediate(state, op, q);
     } else if constexpr (family == VectorFamily::ShiftImmediate) {
         valid = VectorShiftImmediate(state, op, q, u, scalar);
     } else if constexpr (family == VectorFamily::Copy) {

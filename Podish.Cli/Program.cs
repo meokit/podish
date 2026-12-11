@@ -102,7 +102,17 @@ internal class Program
         var runPlatformOption = new Option<string?>("--platform", "Select the image platform (linux/386 or linux/arm64)");
         var fsBackendOption = new Option<string?>(
             new[] { "--fs-backend" },
-            "Filesystem backend for image mode (tmpfs|silkfs|overlay-tmpfs|overlay-silkfs)");
+            "Filesystem backend for image mode (layerfs|tmpfs|silkfs|overlay-tmpfs|overlay-silkfs)");
+        var dataVolumeOption = new Option<string?>("--data-volume",
+            "Mount a separate writable data store (absolute host directory:guest directory)");
+        var dataVolumeFormatOption = new Option<string>("--data-volume-format", () => "silkfs",
+            "Storage format: silkfs (default)");
+        var dataQuotaOption = new Option<long?>("--data-quota-bytes",
+            "Logical data-volume file-size quota (bytes; Android /data defaults to 4 GiB; 0 selects legacy unlimited Android /data; adjustable at next launch)");
+        var tmpfsMountOption = new Option<string[]>("--tmpfs", "Mount tmpfs on an existing guest directory")
+        {
+            AllowMultipleArgumentsPerToken = false
+        };
         var memoryOption = new Option<string?>(
             new[] { "--memory", "-m" },
             "Set container memory limit (e.g. 64M, 1G; minimum 32M)");
@@ -173,8 +183,11 @@ internal class Program
         var fbdevOption = new Option<bool>(
             "--fbdev",
             "Expose /dev/fb0 and display the guest framebuffer in an SDL window");
-        var glesOption = new Option<bool>("--gles", "Expose ANGLE-backed EGL and OpenGL ES up to 3.0 to the IA-32 guest");
+        var glesOption = new Option<bool>("--gles", "Expose host EGL and OpenGL ES up to 3.0 to the guest (ANGLE by default)");
         var kmsDrmOption = new Option<bool>("--kmsdrm", "Expose virtual DRM and the guest libgbm. Combine with --gles for guest GPU output");
+        var kmsDrmDevicesOption = new Option<bool>("--kmsdrm-devices-only", "Expose virtual DRM without mounting guest libgbm");
+        var compositorLibraryOption = new Option<string?>("--compositor", "Path to the host GPU compositor library");
+        var androidBinderOption = new Option<bool>("--android-binder", "Expose Android Binder devices inside the guest");
         var fbdevSizeOption = new Option<string>(
             "--fbdev-size",
             () => "640x480",
@@ -195,6 +208,10 @@ internal class Program
         runCommand.AddOption(rootfsOption);
         runCommand.AddOption(runPlatformOption);
         runCommand.AddOption(fsBackendOption);
+        runCommand.AddOption(dataVolumeOption);
+        runCommand.AddOption(dataVolumeFormatOption);
+        runCommand.AddOption(dataQuotaOption);
+        runCommand.AddOption(tmpfsMountOption);
         runCommand.AddOption(memoryOption);
         runCommand.AddOption(virtualCpusOption);
         runCommand.AddOption(cpuOptions);
@@ -215,6 +232,9 @@ internal class Program
         runCommand.AddOption(fbdevOption);
         runCommand.AddOption(glesOption);
         runCommand.AddOption(kmsDrmOption);
+        runCommand.AddOption(kmsDrmDevicesOption);
+        runCommand.AddOption(androidBinderOption);
+        runCommand.AddOption(compositorLibraryOption);
         runCommand.AddOption(fbdevSizeOption);
         runCommand.AddArgument(runArgsArgument);
 
@@ -469,6 +489,7 @@ internal class Program
                 }
             }
 
+            var kmsDrmDevicesOnly = context.ParseResult.GetValueForOption(kmsDrmDevicesOption);
             var rawSpec = new PodishRunSpec
             {
                 Name = containerName,
@@ -482,6 +503,10 @@ internal class Program
                 Exe = exe,
                 ExeArgs = exeArgs,
                 Volumes = volumes,
+                DataVolume = context.ParseResult.GetValueForOption(dataVolumeOption),
+                DataVolumeFormat = context.ParseResult.GetValueForOption(dataVolumeFormatOption)!,
+                DataQuotaBytes = context.ParseResult.GetValueForOption(dataQuotaOption),
+                TmpfsMounts = context.ParseResult.GetValueForOption(tmpfsMountOption) ?? [],
                 Env = guestEnvs,
                 User = requestedUser,
                 Dns = dnsServers,
@@ -496,7 +521,12 @@ internal class Program
                 WaylandTheme = waylandTheme,
                 Fbdev = enableFbdev,
                 Gles = context.ParseResult.GetValueForOption(glesOption),
-                KmsDrm = context.ParseResult.GetValueForOption(kmsDrmOption),
+                KmsDrm = kmsDrmDevicesOnly || context.ParseResult.GetValueForOption(kmsDrmOption),
+                UseGuestKmsLibraries = kmsDrmDevicesOnly,
+                AndroidBinder = context.ParseResult.GetValueForOption(androidBinderOption),
+                CompositorLibraryPath = context.ParseResult.GetValueForOption(compositorLibraryOption) is { } rendererPath
+                    ? Path.GetFullPath(rendererPath)
+                    : null,
                 FbdevWidth = fbdevSize.Width,
                 FbdevHeight = fbdevSize.Height,
                 MemoryQuotaBytes = memoryQuotaBytes,
@@ -517,9 +547,9 @@ internal class Program
                 return;
             }
 
-            Logger.LogInformation("Running image/rootfs: {Image}", imageRef);
-            Logger.LogInformation("Executing: {Exe} {Args}", spec.Exe, string.Join(" ", spec.ExeArgs));
-            Logger.LogInformation("Env: {Envs}", string.Join(", ", spec.Env));
+            Logger.LogInformationDeferred("Running image/rootfs: {Image}", $"{imageRef}");
+            Logger.LogInformationDeferred("Executing: {Exe} {Args}", $"{spec.Exe}{string.Join(" ", spec.ExeArgs)}");
+            Logger.LogInformationDeferred("Env: {Envs}", $"{string.Join(", ", spec.Env)}");
 
             var now = DateTimeOffset.UtcNow;
             var metadata = new PodishContainerMetadata
@@ -548,6 +578,10 @@ internal class Program
                 spec.ExeArgs,
                 spec.WorkingDir,
                 spec.Volumes,
+                spec.DataVolume,
+                spec.DataVolumeFormat,
+                spec.DataQuotaBytes,
+                spec.TmpfsMounts,
                 spec.Env,
                 spec.User,
                 spec.Dns,
@@ -573,7 +607,8 @@ internal class Program
                 spec.PulseServer,
                 spec.WaylandServer,
                 waylandDesktopOptions,
-                spec.Fbdev ? new DisplaySize(spec.FbdevWidth, spec.FbdevHeight) : null, spec.Gles, spec.KmsDrm));
+                spec.Fbdev ? new DisplaySize(spec.FbdevWidth, spec.FbdevHeight) : null, spec.Gles, spec.KmsDrm,
+                spec.UseGuestKmsLibraries, spec.AndroidBinder, spec.CompositorLibraryPath));
             metadata.State = "exited";
             metadata.Running = false;
             metadata.ExitCode = exitCode;
@@ -762,10 +797,10 @@ internal class Program
                 return;
             }
 
-            Logger.LogInformation("Starting existing container {ContainerId}", containerId);
+            Logger.LogInformationDeferred("Starting existing container {ContainerId}", $"{containerId}");
             if (hasEntrypointOverride)
             {
-                Logger.LogInformation("Overriding entrypoint: {Exe} {Args}", exeOverride, string.Join(" ", exeArgsOverride));
+                Logger.LogInformationDeferred("Overriding entrypoint: {Exe} {Args}", $"{exeOverride}{string.Join(" ", exeArgsOverride)}");
             }
             metadata.State = "running";
             metadata.Running = true;
@@ -778,6 +813,10 @@ internal class Program
                 hasEntrypointOverride ? exeArgsOverride : spec.ExeArgs,
                 spec.WorkingDir,
                 spec.Volumes,
+                spec.DataVolume,
+                spec.DataVolumeFormat,
+                spec.DataQuotaBytes,
+                spec.TmpfsMounts,
                 spec.Env,
                 spec.User,
                 spec.Dns,
@@ -803,7 +842,8 @@ internal class Program
                 spec.PulseServer,
                 spec.WaylandServer,
                 waylandDesktopOptions,
-                spec.Fbdev ? new DisplaySize(spec.FbdevWidth, spec.FbdevHeight) : null, spec.Gles, spec.KmsDrm));
+                spec.Fbdev ? new DisplaySize(spec.FbdevWidth, spec.FbdevHeight) : null, spec.Gles, spec.KmsDrm,
+                spec.UseGuestKmsLibraries, spec.AndroidBinder, spec.CompositorLibraryPath));
             metadata.State = "exited";
             metadata.Running = false;
             metadata.ExitCode = exitCode;
@@ -1350,6 +1390,49 @@ internal class Program
             }
         });
 
+        // A device profile contains no raw command or host path. Native image
+        // selection is explicit; execute via the existing run parser/handler.
+        var androidRunCommand = new Command("android-run", "Run an Android device profile with a prepared native ARM64 image");
+        var deviceConfigOption = new Option<string>("--config", "Device v1 JSON file") { IsRequired = true };
+        var deviceImageOption = new Option<string>("--image", "Prepared Android ARM64 OCI image or store directory") { IsRequired = true };
+        var deviceDryRunOption = new Option<bool>("--dry-run", "Print the resolved native CLI argument array without launching");
+        androidRunCommand.AddOption(deviceConfigOption);
+        androidRunCommand.AddOption(deviceImageOption);
+        androidRunCommand.AddOption(deviceDryRunOption);
+        var deviceDataOption = new Option<string?>("--data-volume", "Persistent SilkFS HOST_DIRECTORY:/data");
+        var deviceQuotaOption = new Option<long?>("--data-quota-bytes", "Override logical data quota in bytes (4 GiB by default; 0 = legacy unlimited)");
+        androidRunCommand.AddOption(deviceDataOption);
+        androidRunCommand.AddOption(deviceQuotaOption);
+        androidRunCommand.SetHandler(async context =>
+        {
+            try
+            {
+                var configPath = context.ParseResult.GetValueForOption(deviceConfigOption)!;
+                if (new FileInfo(configPath).Length > 16384)
+                    throw new ArgumentException("Device configuration is too large.");
+                var device = AndroidDeviceConfig.Parse(await File.ReadAllTextAsync(configPath));
+                var runArgs = device.NativeSoftwareRunArguments(context.ParseResult.GetValueForOption(deviceImageOption)!,
+                    context.ParseResult.GetValueForOption(deviceDataOption), context.ParseResult.GetValueForOption(deviceQuotaOption));
+                if (context.ParseResult.GetValueForOption(deviceDryRunOption))
+                {
+                    Console.WriteLine(JsonSerializer.Serialize(runArgs, PodishCliJsonContext.Default.StringArray));
+                    return;
+                }
+                var level = context.ParseResult.GetValueForOption(logLevelOption) ?? "warn";
+                var logFile = context.ParseResult.GetValueForOption(logFileOption);
+                string[] launchArgs = logFile is null
+                    ? ["--log-level", level, .. runArgs]
+                    : ["--log-level", level, "--log-file", logFile, .. runArgs];
+                context.ExitCode = await rootCommand.InvokeAsync(NormalizeContainerArgsForPodman(launchArgs));
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException)
+            {
+                Console.Error.WriteLine($"[Podish.Cli] Android device: {ex.Message}");
+                context.ExitCode = 125;
+            }
+        });
+        rootCommand.AddCommand(androidRunCommand);
+
         rootCommand.AddCommand(runCommand);
         rootCommand.AddCommand(startCommand);
         rootCommand.AddCommand(psCommand);
@@ -1362,6 +1445,31 @@ internal class Program
         rootCommand.AddCommand(loadCommand);
         rootCommand.AddCommand(importCommand);
         rootCommand.AddCommand(exportCommand);
+        var volumeExportCommand = new Command("data-export", "Export a stopped native data volume as tar");
+        var volumeStoreArgument = new Argument<string>("data-store", "Absolute native data volume directory");
+        var volumeOutputOption = new Option<string>("--output", "Output .tar/.tar.gz/.tgz archive (must not exist)")
+        {
+            IsRequired = true
+        };
+        volumeExportCommand.AddArgument(volumeStoreArgument);
+        volumeExportCommand.AddOption(volumeOutputOption);
+        volumeExportCommand.SetHandler(context =>
+        {
+            try
+            {
+                DataVolumeArchive.ExportNative(
+                    context.ParseResult.GetValueForArgument(volumeStoreArgument),
+                    context.ParseResult.GetValueForOption(volumeOutputOption)!);
+                context.ExitCode = 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[Podish.Cli] Data export failed: {ex.Message}");
+                context.ExitCode = 1;
+            }
+        });
+        rootCommand.AddCommand(volumeExportCommand);
+
         rootCommand.AddCommand(logsCommand);
         rootCommand.AddCommand(eventsCommand);
 
@@ -1421,6 +1529,10 @@ internal class Program
             "--memory",
             "--vcpus",
             "--fs-backend",
+            "--data-volume",
+            "--data-volume-format",
+            "--data-quota-bytes",
+            "--tmpfs",
             CpuOption,
             "-e",
             "--env",
@@ -1438,7 +1550,8 @@ internal class Program
             "--guest-stats-dir",
             "--wayland-desktop-size",
             "--wayland-theme",
-            "--fbdev-size"
+            "--fbdev-size",
+            "--compositor"
         };
         var optionsNoValue = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -1456,7 +1569,9 @@ internal class Program
             "--virt-wayland",
             "--fbdev",
             "--gles",
-            "--kmsdrm"
+            "--kmsdrm",
+            "--kmsdrm-devices-only",
+            "--android-binder"
         };
 
         var hasRootfs = false;
@@ -1605,15 +1720,16 @@ internal class Program
             "hostfs" => ContainerFileSystemBackend.Hostfs,
             "tmpfs" => ContainerFileSystemBackend.Tmpfs,
             "silkfs" => ContainerFileSystemBackend.Silkfs,
+            "layerfs" => ContainerFileSystemBackend.Layerfs,
             "overlay-tmpfs" => ContainerFileSystemBackend.OverlayTmpfs,
             "overlay-silkfs" => ContainerFileSystemBackend.OverlaySilkfs,
             _ => ContainerFileSystemBackend.Hostfs
         };
 
         if (normalized.Length > 0 &&
-            normalized is not ("hostfs" or "tmpfs" or "silkfs" or "overlay-tmpfs" or "overlay-silkfs"))
+            normalized is not ("hostfs" or "layerfs" or "tmpfs" or "silkfs" or "overlay-tmpfs" or "overlay-silkfs"))
         {
-            error = "Use hostfs|tmpfs|silkfs|overlay-tmpfs|overlay-silkfs";
+            error = "Use hostfs|layerfs|tmpfs|silkfs|overlay-tmpfs|overlay-silkfs";
             return false;
         }
 
@@ -1640,6 +1756,7 @@ internal class Program
             ContainerFileSystemBackend.Hostfs => "hostfs",
             ContainerFileSystemBackend.Tmpfs => "tmpfs",
             ContainerFileSystemBackend.Silkfs => "silkfs",
+            ContainerFileSystemBackend.Layerfs => "layerfs",
             ContainerFileSystemBackend.OverlayTmpfs => "overlay-tmpfs",
             ContainerFileSystemBackend.OverlaySilkfs => "overlay-silkfs",
             _ => throw new ArgumentOutOfRangeException(nameof(backend), backend, null)
@@ -1745,7 +1862,7 @@ internal class Program
     }
 
     private static int RunContainer(string rootfsPath, string exe, string[] exeArgs, string? workingDir, string[] volumes,
-        string[] guestEnvs, string? user, string[] dnsServers, bool rootfsMode, bool useTty, bool strace, bool useEngineInit,
+        string? dataVolume, string dataVolumeFormat, long? dataQuotaBytes, string[] tmpfsMounts, string[] guestEnvs, string? user, string[] dnsServers, bool rootfsMode, bool useTty, bool strace, bool useEngineInit,
         ContainerFileSystemBackend fsBackend,
         string containersDir,
         string containerId, string? containerName, string hostname, NetworkMode networkMode, string image,
@@ -1753,7 +1870,7 @@ internal class Program
         ContainerEventStore eventStore, IReadOnlyList<PublishedPortSpec> publishedPorts, string? guestStatsExportDir,
         long? memoryQuotaBytes, int virtualCpuCount, string[] cpuOptions, bool enablePulseServer, bool enableWaylandServer,
         WaylandDesktopOptions waylandDesktopOptions, DisplaySize? fbdevSize, bool enableGles,
-        bool enableKmsDrm)
+        bool enableKmsDrm, bool useGuestKmsLibraries, bool enableAndroidBinder, string? compositorLibraryPath)
     {
         using var _logScope = Logging.BeginScope(ProgramLoggerFactory);
         using var runtimeThread = new ContainerRuntimeThread(Logger, ProgramLoggerFactory);
@@ -1761,14 +1878,22 @@ internal class Program
         if (enableWaylandServer && (waylandDesktopOptions.Width is < 1 or > FramebufferDevice.DimensionLimit ||
                                     waylandDesktopOptions.Height is < 1 or > FramebufferDevice.DimensionLimit))
         {
-            Logger.LogError("Virtual KMS desktop dimensions must be between 1 and {Limit}", FramebufferDevice.DimensionLimit);
+            Logger.LogErrorDeferred("Virtual KMS desktop dimensions must be between 1 and {Limit}", $"{FramebufferDevice.DimensionLimit}");
+            return 125;
+        }
+
+        if (compositorLibraryPath != null && (!OperatingSystem.IsMacOS() || !enableWaylandServer))
+        {
+            Logger.LogError("--compositor requires macOS and --wayland-server.");
             return 125;
         }
 
         var waylandDisplayState = enableWaylandServer
-            ? new WaylandDisplayServerState(ProgramLoggerFactory, waylandDesktopOptions, enableGles)
+            ? new WaylandDisplayServerState(ProgramLoggerFactory, waylandDesktopOptions, enableGles,
+                OperatingSystem.IsMacOS() ? compositorLibraryPath : null)
             : null;
         var waylandIngressBridge = enableWaylandServer ? new WaylandDisplayIngressBridge() : null;
+        var androidTouch = enableWaylandServer && enableAndroidBinder ? new VirtualConsoleInput() : null;
         var framebuffer = fbdevSize is DisplaySize size ? new FramebufferDevice(size.Width, size.Height) : null;
         var enableKmsOutput = enableKmsDrm && enableGles && framebuffer == null && !enableWaylandServer;
         var kmsInput = enableKmsOutput ? new VirtualConsoleInput() : null;
@@ -1789,7 +1914,7 @@ internal class Program
             }
             catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
             {
-                Logger.LogError("KMSDRM display initialization failed. {Message}", ex.Message);
+                Logger.LogErrorDeferred("KMSDRM display initialization failed. {Message}", $"{ex.Message}");
                 return 125;
             }
             using var kmsOutput = kmsWindow;
@@ -1803,9 +1928,9 @@ internal class Program
                                        or BadImageFormatException)
             {
                 if (enableWaylandServer && framebufferHost == null)
-                    Logger.LogError("Built-in Wayland compositor initialization failed. {Message}", ex.Message);
+                    Logger.LogErrorDeferred("Built-in Wayland compositor initialization failed. {Message}", $"{ex.Message}");
                 else
-                    Logger.LogError("Host display initialization failed. {Message}", ex.Message);
+                    Logger.LogErrorDeferred("Host display initialization failed. {Message}", $"{ex.Message}");
                 return 125;
             }
             var runtimeTask = runtimeThread.Start(new ContainerRunRequest
@@ -1816,6 +1941,10 @@ internal class Program
                 ExeArgs = exeArgs,
                 WorkingDir = workingDir,
                 Volumes = volumes,
+                DataVolume = dataVolume,
+                DataVolumeFormat = dataVolumeFormat,
+                DataQuotaBytes = dataQuotaBytes,
+                TmpfsMounts = tmpfsMounts,
                 GuestEnvs = guestEnvs,
                 User = user,
                 DnsServers = dnsServers,
@@ -1837,6 +1966,9 @@ internal class Program
                 Framebuffer = framebuffer,
                 EnableGles = enableGles,
                 EnableKmsDrm = enableKmsDrm,
+                UseGuestKmsLibraries = useGuestKmsLibraries,
+                EnableAndroidBinder = enableAndroidBinder,
+                EnableSharedGpuBacking = waylandDisplayState?.UsesVulkan == true,
                 KmsWindow = kmsOutput?.KmsWindow,
                 KmsInput = kmsInput,
                 CompositorScanout = waylandDisplayState?.Scanout,
@@ -1851,8 +1983,11 @@ internal class Program
                 WaylandDesktopHeight = waylandDesktopOptions.Height,
                 ConfigureVirtualDaemons = enablePulseServer || enableWaylandServer
                     ? (runtime, scheduler, uts, parentPid) =>
+                    {
+                        androidTouch?.RegisterTouchscreen(runtime.Syscalls, scheduler);
                         RegisterVirtualDaemons(rootfsPath, runtime, scheduler, uts, parentPid, pulseServerState,
-                            enableWaylandServer, waylandDesktopOptions, waylandDisplayState, waylandIngressBridge)
+                            enableWaylandServer, waylandDesktopOptions, waylandDisplayState, waylandIngressBridge);
+                    }
                     : null
             });
 
@@ -1902,7 +2037,7 @@ internal class Program
             {
                 try
                 {
-                    waylandDisplayState.RunMainLoop(runtimeTask, waylandIngressBridge);
+                    waylandDisplayState.RunMainLoop(runtimeTask, waylandIngressBridge, androidTouch);
                 }
                 catch (Exception ex)
                 {
@@ -1937,8 +2072,8 @@ internal class Program
             var pulseDaemon = new PodishPulseVirtualDaemon(ContainerRunRequest.PulseServerSocketPath,
                 ownerPid, pulseServerState);
             var pulseRuntime = registry.Spawn(pulseDaemon, parentPid: ownerPid, uts: uts);
-            Logger.LogInformation("Registered Podish virtual Pulse daemon pid={Pid} ownerPid={OwnerPid} path={Path}",
-                pulseRuntime.Process.TGID, ownerPid, pulseDaemon.UnixPath);
+            Logger.LogInformationDeferred("Registered Podish virtual Pulse daemon pid={Pid} ownerPid={OwnerPid} path={Path}",
+                $"{pulseRuntime.Process.TGID}{ownerPid}{pulseDaemon.UnixPath}");
         }
 
         if (enableWaylandServer)
@@ -1953,10 +2088,11 @@ internal class Program
                 waylandDisplayState != null,
                 waylandDesktopOptions,
                 enableGpuBuffers: waylandDisplayState?.GuestTextures != null,
-                scale120: waylandDisplayState?.Scale120 ?? 120);
+                scale120: waylandDisplayState?.Scale120 ?? 120,
+                enableLinearPrime: waylandDisplayState?.UsesVulkan == true);
             var waylandRuntime = registry.Spawn(waylandDaemon, parentPid: ownerPid, uts: uts);
-            Logger.LogInformation("Registered Podish virtual Wayland daemon pid={Pid} ownerPid={OwnerPid} path={Path}",
-                waylandRuntime.Process.TGID, ownerPid, waylandDaemon.UnixPath);
+            Logger.LogInformationDeferred("Registered Podish virtual Wayland daemon pid={Pid} ownerPid={OwnerPid} path={Path}",
+                $"{waylandRuntime.Process.TGID}{ownerPid}{waylandDaemon.UnixPath}");
         }
     }
 
@@ -1970,7 +2106,7 @@ internal class Program
         }
         catch (Exception ex)
         {
-            Logger.LogDebug(ex, "Failed to delete stale host socket path {Path}", hostSocketPath);
+            Logger.LogDebugDeferred(ex, "Failed to delete stale host socket path {Path}", $"{hostSocketPath}");
         }
 
         var existing = runtime.Syscalls.PathWalk(unixPath);

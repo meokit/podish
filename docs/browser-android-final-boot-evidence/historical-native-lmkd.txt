@@ -1,0 +1,18 @@
+Historical native Wayland diagnostic (Dec 4; not the current Browser run).
+Original scratch path: /tmp/podish-android-desktop.YTX3gQ/podish-wayland-android.tId2O2/output
+
+home.log:
+ro.hw_timeout_multiplier=4
+sys.boot_completed=1
+user 0 state=RUNNING_UNLOCKED
+resolved HOME=com.android.provision/.DefaultActivity
+Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.HOME] }
+resolved HOME=com.android.launcher3/.uioverrides.QuickstepLauncher
+Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.HOME] }
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+      topResumedActivity=ActivityRecord{92f5bfb u0 com.android.launcher3/.uioverrides.QuickstepLauncher} t7}
+
+Selected original logcat lines (line number retained):
+1732: I/ActivityManager(  177): Failed to connect to lmkd, retry after 1000 ms
+12474: I/ActivityManager(  177): About to commit checkpoint
+25492: I/ActivityManager(  177): Failed to connect to lmkd, retry after 1000 ms

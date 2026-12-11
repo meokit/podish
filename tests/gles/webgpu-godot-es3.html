@@ -1,0 +1,730 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>canvas { width: 128px; height: 128px; image-rendering: pixelated; border: 1px solid #555; }</style>
+<pre id="output"></pre>
+<canvas width="16" height="16"></canvas>
+<script type="module">
+import createAngle from './angle-webgpu/angle-webgpu.mjs';
+import { createGpuDisplay } from './angle-webgpu-display.mjs';
+
+const output = document.querySelector('#output');
+const log = text => { output.textContent += text + '\n'; console.log(text); };
+const errors = [];
+let queue, float32Filterable;
+const requestDevice = GPUAdapter.prototype.requestDevice;
+GPUAdapter.prototype.requestDevice = async function(...args) {
+    const device = await requestDevice.apply(this,args);
+    queue = device.queue;
+    float32Filterable = device.features.has("float32-filterable");
+    device.addEventListener('uncapturederror', event => {
+        errors.push(event.error.message);
+        log('WEBGPU ERROR ' + event.error.message);
+    });
+    return device;
+};
+const check = (expr, description) => { if (!expr) throw Error(description); };
+const bytes = a => new Uint8Array(a.buffer);
+const ints = (...a) => bytes(Uint32Array.from(a));
+const floats = (...a) => bytes(Float32Array.from(a));
+const text = a => new TextEncoder().encode(a + '\0');
+const words = a => new Uint32Array(a.buffer, a.byteOffset, a.byteLength / 4);
+const splitNames = (...names) => {
+    // output indices, Wasm pointer table, then NUL-terminated strings.
+    const encoded = names.map(text), header = names.length * 8;
+    const payload = new Uint8Array(header + encoded.reduce((n,x) => n+x.length,0));
+    const view = new DataView(payload.buffer);
+    let pos = header;
+    for (let i=0;i<names.length;i++) {
+        view.setUint32(names.length*4 + i*4,pos,true);
+        payload.set(encoded[i],pos); pos += encoded[i].length;
+    }
+    return payload;
+};
+try {
+    const angle = await createAngle({print: log, printErr: log});
+    const display = await createGpuDisplay(angle,document.querySelector('canvas'));
+    const create = async share => {
+        const current = await display.gles(2,0,0,0,Uint32Array.from([share,0,3,0,0,0,0,0,0,0,0]),new Uint8Array(0));
+        check(current>0,'GLES3 context');
+        return current;
+    };
+    let current, surface=0;
+    const call = async (op,a=[],payload=new Uint8Array(0)) => {
+        const args = new Uint32Array(11); args.set(a);
+        const result = await display.gles(op,current,surface,surface,args,payload);
+        check(result !== -38,'missing opcode '+op);
+        return result;
+    };
+    const gen = async op => {const data=ints(0); await call(op,[1],data);return words(data)[0];};
+    const query = async(op,args,n=1) => {const data=new Uint8Array(n*4);await call(op,args,data);return [...words(data)];};
+    const glerror = async () => check(await call(124)===0,'GL error');
+    const compile = async (type,source) => {
+        const s=await call(90,[type]); // glCreateShader
+        await call(162,[s,1],new TextEncoder().encode(source));
+        await call(84,[s]);         // glCompileShader
+        check((await query(131,[s,0x8b81]))[0]===1,'shader compile failed');
+        return s;
+    };
+    const program = async (fragment,vertex='void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.,1.);}') => {
+        const vs=await compile(0x8b31,'#version 300 es\n'+vertex);
+        const fs=await compile(0x8b30,'#version 300 es\nprecision highp float;out vec4 color;'+fragment);
+        const p=await call(89); // glCreateProgram
+        await call(65,[p,vs]); await call(65,[p,fs]);
+        await call(153,[p]); // glLinkProgram
+        check((await query(128,[p,0x8b82]))[0]===1,'program link failed');
+        await call(194,[p]); // glUseProgram
+        return p;
+    };
+    const target = async () => {
+        const tex=await gen(117); await call(70,[0xde1,tex]);
+        await call(307,[0xde1,1,0x8058,16,16]);
+        const fbo=await gen(115); await call(68,[0x8d40,fbo]);
+        await call(111,[0x8d40,0x8ce0,0xde1,tex,0]);
+        check(await call(78,[0x8d40])===0x8cd5,'FBO incomplete');
+        await call(205,[0,0,16,16]);
+        return fbo;
+    };
+    const pixel = async (x=8,y=8) => {
+        const data=new Uint8Array(4);
+        await call(156,[x,y,1,1,0x1908,0x1401],data);
+        const result = [...data].join(',');
+        log('PIXEL '+result);
+        return result;
+    };
+    // Every color result below is read from the real GPU framebuffer.
+    // The final sync-present case also presents the ANGLE target to canvas.
+    const createMipTexture = async(initialMax) => {
+        const tex=await gen(117);await call(70,[0xde1,tex]);
+        // Mutable RGBA8 texture with full, explicitly distinct mip chain.
+        // This models the conventional fully populated 4x4 default texture.
+        await call(172,[0xde1,0x2801,0x2700]); // NEAREST_MIPMAP_NEAREST
+        await call(172,[0xde1,0x2800,0x2600]);
+        await call(172,[0xde1,0x813d,initialMax]); // GL_TEXTURE_MAX_LEVEL
+        for (const [level,n,rgba] of [[0,4,[255,255,255,255]],[1,2,[255,0,0,255]],[2,1,[0,255,0,255]]]) {
+            const data=Uint8Array.from(Array.from({length:n*n},()=>rgba).flat());
+            await call(169,[0xde1,level,0x8058,n,n,0,0x1908,0x1401,0],data);
+        }
+        return tex;
+    };
+    const mipLodProgram = async () => {
+        const p=await program('uniform sampler2D tex;uniform float lod;void main(){color=textureLod(tex,vec2(0.5),lod);}');
+        await call(177,[await call(140,[p],text('tex')),0]);
+        return await call(140,[p],text('lod'));
+    };
+    const verifyMip = async (loc,lod,expected,label) => {
+        await call(175,[loc,words(floats(lod))[0]]); // glUniform1f
+        await call(104,[4,0,3]);
+        const actual=await pixel(); log(label+' expected '+expected+' actual '+actual);
+        check(actual===expected,label);
+    };
+    const cases = [
+        ['sample-float32-nearest', async () => {
+            await target();
+            const texture = async (format, type, data) => {
+                const tex = await gen(117); await call(70,[0xde1,tex]);
+                await call(307,[0xde1,1,format,2,2]);
+                await call(174,[0xde1,0,0,0,2,2,0x1908,type,0],data);
+                await call(172,[0xde1,0x2801,0x2600]);
+                await call(172,[0xde1,0x2800,0x2600]);
+                return tex;
+            };
+            const rgba8=await texture(0x8058,0x1401,Uint8Array.from(Array(4).fill([0,255,0,255]).flat()));
+            const rgba32f=await texture(0x8814,0x1406,floats(...Array(4).fill([1,0,0,1]).flat()));
+            await program('uniform sampler2D tex;void main(){color=texture(tex,vec2(0.5));}');
+            for (const [tex,expected] of [[rgba8,'0,255,0,255'],[rgba32f,'255,0,0,255'],[rgba8,'0,255,0,255']]) {
+                await call(70,[0xde1,tex]); await call(104,[4,0,3]);
+                check(await pixel()===expected,'same linked program switches texture sample type');
+            }
+            const sampler=await gen(285);
+            await call(289,[sampler,0x2801,0x2600]); await call(289,[sampler,0x2800,0x2600]);
+            await call(288,[0,sampler]); await call(70,[0xde1,rgba32f]);
+            await call(172,[0xde1,0x2801,0x2601]); await call(172,[0xde1,0x2800,0x2601]);
+            await call(104,[4,0,3]); check(await pixel()==='255,0,0,255','bound sampler overrides texture filter');
+            await call(288,[0,0]);
+            if (!float32Filterable) {
+                // An unsupported linear float texture is incomplete in GLES;
+                // no unfilterable texture may be bound to a filtering sampler.
+                await call(104,[4,0,3]); check(await pixel()==='0,0,0,255','incomplete float linear texture');
+            }
+            const linear=await texture(0x8058,0x1401,Uint8Array.of(
+                255,0,0,255,0,0,255,255,255,0,0,255,0,0,255,255));
+            await call(70,[0xde1,linear]);
+            await call(172,[0xde1,0x2801,0x2601]); await call(172,[0xde1,0x2800,0x2601]);
+            await call(104,[4,0,3]); check(await pixel()==='128,0,128,255','filterable linear interpolation is preserved');
+            // Vertex texelFetch of float texels also uses the non-filtering
+            // layout, even though the generated sampler is not used.
+            await call(70,[0xde1,rgba32f]);
+            await call(172,[0xde1,0x2801,0x2600]); await call(172,[0xde1,0x2800,0x2600]);
+            await program('in vec4 v;void main(){color=v;}',
+                'precision highp float;uniform sampler2D tex;out vec4 v;void main(){v=texelFetch(tex,ivec2(0),0);vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.,1.);}');
+            await call(104,[4,0,3]); check(await pixel()==='255,0,0,255','vertex float32 texel fetch');
+            const rg32f=await gen(117); await call(70,[0xde1,rg32f]);
+            await call(307,[0xde1,1,0x8230,2,2]); // RG32F
+            await call(174,[0xde1,0,0,0,2,2,0x8227,0x1406,0],floats(...Array(4).fill([0.25,0.75]).flat()));
+            await call(172,[0xde1,0x2801,0x2600]); await call(172,[0xde1,0x2800,0x2600]);
+            await call(104,[4,0,3]); check(await pixel()==='64,191,0,255','same vertex program RG32F texel fetch');
+        }],
+        ['sample-depth-stencil-nearest', async () => {
+            await target();
+            const tex=await gen(117); await call(70,[0xde1,tex]);
+            await call(307,[0xde1,1,0x88f0,16,16]);
+            await call(172,[0xde1,0x2801,0x2600]); await call(172,[0xde1,0x2800,0x2600]);
+            await call(111,[0x8d40,0x821a,0xde1,tex,0]);
+            check(await call(78,[0x8d40])===0x8cd5,'combined depth/stencil texture attachment');
+            await call(265,[0x84f9,0,words(floats(0.25))[0],5]);
+            await target(); await call(70,[0xde1,tex]);
+            // Sample the depth aspect without comparison, then with comparison.
+            await program('uniform sampler2D tex;void main(){float d=texture(tex,vec2(0.5)).r;color=vec4(d,0,0,1);}');
+            await call(104,[4,0,3]); check(await pixel()==='64,0,0,255','depth-only ordinary sample');
+            await call(172,[0xde1,0x884c,0x884e]); await call(172,[0xde1,0x884d,0x0203]);
+            await program('uniform highp sampler2DShadow tex;void main(){float d=texture(tex,vec3(0.5,0.5,0.125));color=vec4(d,0,0,1);}');
+            await call(104,[4,0,3]); check(await pixel()==='255,0,0,255','depth comparison sample');
+        }],
+        ['sample-readonly-attached-depth', async () => {
+            await target();
+            const tex=await gen(117); await call(70,[0xde1,tex]);
+            await call(307,[0xde1,1,0x88f0,16,16]);
+            await call(172,[0xde1,0x2801,0x2600]); await call(172,[0xde1,0x2800,0x2600]);
+            await call(111,[0x8d40,0x821a,0xde1,tex,0]);
+            check(await call(78,[0x8d40])===0x8cd5,'combined depth/stencil attachment');
+            await call(265,[0x84f9,0,words(floats(0.25))[0],5]);
+            const sample=await program('uniform sampler2D tex;void main(){color=vec4(texture(tex,vec2(0.5)).r,0,0,1);}');
+            await call(106,[0x0b71]); await call(98,[0x0204]); // GREATER
+            await call(99,[0]); // no depth writes; attached depth may be sampled
+            await call(104,[4,0,3]);
+            // A subsequent actual depth write must open a writable pass,
+            // not change the sampled attachment's data or bypass validation.
+            await program('void main(){color=vec4(0,1,0,1);}');
+            await call(106,[0x0c11]); await call(160,[8,0,8,16]); // restrict write to right half
+            await call(99,[1]); await call(106,[0x0b90]);
+            await call(163,[0x0207,7,0xff]); // ALWAYS ref 7
+            await call(165,[0xff]); await call(167,[0x1e00,0x1e00,0x1e01]); // KEEP KEEP REPLACE
+            await call(104,[4,0,3]);
+            await call(194,[sample]); await call(99,[0]); await call(98,[0x0207]);
+            await call(160,[12,0,4,16]); // retain green in middle stripe
+            await call(163,[0x0202,7,0xff]); await call(167,[0x1e00,0x1e00,0x1e00]); // EQUAL, all KEEP
+            await call(104,[4,0,3]);
+            // No readback or flush between the three draws: state changes
+            // themselves must split the active render pass.
+            check(await pixel(4,8)==='64,0,0,255','read-only depth remains sampleable');
+            check(await pixel(10,8)==='0,255,0,255','writable pass after readonly');
+            check(await pixel(14,8)==='128,0,0,255','depth update and stencil preserved');
+        }],
+        ['wgsl-switch-without-default', async () => {
+            await target();
+            const p=await program('uniform highp int sel;void main(){color=vec4(0,0,1,1);switch(sel){case 0:color=vec4(1,0,0,1);break;case 1:case 2:color=vec4(0,1,0,1);break;}}');
+            const loc=await call(140,[p],text('sel'));
+            check(loc>=0,'switch selector');
+            for (const [sel,expected] of [[0,'255,0,0,255'],[1,'0,255,0,255'],[2,'0,255,0,255'],[9,'0,0,255,255']]) {
+                await call(177,[loc,sel]); await call(104,[4,0,3]);
+                check(await pixel()===expected,'matching and unmatched switch selector');
+            }
+            const nested=await program('uniform highp int sel;void main(){color=vec4(0,0,1,1);switch(sel){case 0:case 1:switch(sel){case 0:color=vec4(1,0,0,1);break;}break;default:color=vec4(0,1,0,1);break;}}');
+            const nestedLoc=await call(140,[nested],text('sel'));
+            for (const [sel,expected] of [[0,'255,0,0,255'],[1,'0,0,255,255'],[9,'0,255,0,255']]) {
+                await call(177,[nestedLoc,sel]); await call(104,[4,0,3]);
+                check(await pixel()===expected,'nested switch preserves explicit outer default');
+            }
+            // Real vertex shader switch, matching gl_VertexID lowering.
+            await program('void main(){color=vec4(1,1,0,1);}',
+                'void main(){vec2 p=vec2(-1,-1);switch(gl_VertexID){case 1:p=vec2(3,-1);break;case 2:p=vec2(-1,3);break;}gl_Position=vec4(p,0,1);}');
+            await call(104,[4,0,3]);
+            check(await pixel()==='255,255,0,255','vertex switch unmatched ID retains initial position');
+        }],
+        ['mutable-mip-max-clamp', async () => {
+            await target();await createMipTexture(2);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'255,255,255,255','initial mip0');
+            await verifyMip(loc,2,'0,255,0,255','initial mip2');
+            // Legal MAX_LEVEL larger than natural last mip must NOT
+            // deallocate/reset the existing texture's fully defined storage.
+            await call(172,[0xde1,0x813d,1000]);
+            await verifyMip(loc,0,'255,255,255,255','raised max mip0');
+            await verifyMip(loc,2,'0,255,0,255','raised max mip2');
+            await call(172,[0xde1,0x813d,1]);
+            await verifyMip(loc,0,'255,255,255,255','narrow max preserves mip0');
+            await call(172,[0xde1,0x813d,1000]);
+            await verifyMip(loc,2,'0,255,0,255','raise max again preserves mip2');
+        }],
+        ['mutable-mip-max-growth',async () => {
+            await target();await createMipTexture(0);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'255,255,255,255','initial restricted mip0');
+            await call(172,[0xde1,0x813d,2]);
+            await verifyMip(loc,0,'255,255,255,255','expand max mip0');
+            await verifyMip(loc,2,'0,255,0,255','expand max mip2');
+        }],
+        ['mutable-logical-view',async () => {
+            await target();await createMipTexture(2);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,2,'0,255,0,255','full chain mip2');
+            await call(172,[0xde1,0x813d,1]);
+            await verifyMip(loc,2,'255,0,0,255','logical max clamps to mip1');
+            await call(172,[0xde1,0x813d,2]);
+            await call(172,[0xde1,0x813c,1]); // base level
+            await verifyMip(loc,0,'255,0,0,255','logical base1 as LOD0');
+            await verifyMip(loc,1,'0,255,0,255','logical base1 as LOD1');
+            await call(172,[0xde1,0x813c,0]);
+            await verifyMip(loc,0,'255,255,255,255','restored base0');
+            await verifyMip(loc,2,'0,255,0,255','restored mip2');
+        }],
+        ['mutable-disjoint-base-resize',async () => {
+            await target();await createMipTexture(0);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'255,255,255,255','allocated base0 only');
+            await call(172,[0xde1,0x813d,2]);
+            await call(172,[0xde1,0x813c,2]);
+            await verifyMip(loc,0,'0,255,0,255','allocate disjoint base2');
+            await call(172,[0xde1,0x813c,0]);
+            await verifyMip(loc,0,'255,255,255,255','restore prior stored base0');
+            await verifyMip(loc,1,'255,0,0,255','restore staged mip1');
+            await verifyMip(loc,2,'0,255,0,255','restore prior stored mip2');
+        }],
+        ['mutable-subimage-before-grow',async () => {
+            await target();await createMipTexture(0);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'255,255,255,255','old mip0');
+            // Partial updates must be applied *after* old image copies.
+            await call(174,[0xde1,0,2,2,1,1,0x1908,0x1401,0],Uint8Array.of(0,0,255,255));
+            await call(172,[0xde1,0x813d,2]);
+            await verifyMip(loc,0,'0,0,255,255','new uploaded center survives expansion');
+            await verifyMip(loc,1,'255,0,0,255','other initialized mip survives expansion');
+        }],
+        ['mutable-compatible-redefine',async () => {
+            await target();await createMipTexture(2);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,1,'255,0,0,255','old mip1');
+            await call(169,[0xde1,1,0x8058,2,2,0,0x1908,0x1401,0],
+                Uint8Array.from(Array(4).fill([255,255,0,255]).flat()));
+            await verifyMip(loc,0,'255,255,255,255','compatible redefine preserves base');
+            await verifyMip(loc,1,'255,255,0,255','compatible redefine new mip1');
+            await verifyMip(loc,2,'0,255,0,255','compatible redefine preserves mip2');
+        }],
+        ['mutable-incompatible-redefine',async () => {
+            await target();await createMipTexture(2);
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'255,255,255,255','full original allocation');
+            // A different sized format in a previously allocated mip replaces
+            // only that level, not the contents of its unchanged neighbors.
+            await call(172,[0xde1,0x813c,1]);
+            await call(172,[0xde1,0x813d,1]);
+            await call(154,[0x0cf5,1]); // GL_UNPACK_ALIGNMENT
+
+            await call(169,[0xde1,1,0x8229,2,2,0,0x1903,0x1401,0],Uint8Array.from(Array(4).fill(64)));
+            await verifyMip(loc,0,'64,0,0,255','new incompatible R8 mip1');
+            await call(172,[0xde1,0x813c,0]);
+            await call(172,[0xde1,0x813d,0]);
+            await verifyMip(loc,0,'255,255,255,255','old RGBA base unaffected');
+            await call(172,[0xde1,0x813d,2]);
+            await call(172,[0xde1,0x813c,2]);
+            await verifyMip(loc,0,'0,255,0,255','old RGBA mip2 unaffected');
+        }],
+        ['generate-mipmap-preserve-base',async () => {
+            await target();
+            const tex=await gen(117);await call(70,[0xde1,tex]);
+            await call(172,[0xde1,0x2801,0x2600]);
+            await call(172,[0xde1,0x2800,0x2600]);
+            await call(169,[0xde1,0,0x8058,4,4,0,0x1908,0x1401,0],Uint8Array.from(Array(16).fill([113,59,201,255]).flat()));
+            const loc=await mipLodProgram();
+            await verifyMip(loc,0,'113,59,201,255','initial single mip');
+            await call(114,[0xde1]);
+            await call(172,[0xde1,0x2801,0x2700]);
+            await verifyMip(loc,0,'113,59,201,255','generate preserved base');
+            await verifyMip(loc,2,'113,59,201,255','generated mip2 derives from base');
+        }],
+        ['attached-shaders',async () => {
+            const vs=await compile(0x8b31,'#version 300 es\nvoid main(){gl_Position=vec4(0.0);}');
+            const fs=await compile(0x8b30,'#version 300 es\nprecision mediump float;out vec4 color;void main(){color=vec4(1.0);}');
+            const p=await call(89);
+            await call(65,[p,vs]); await call(65,[p,fs]);
+            const attached=ints(0xffffffff,0xffffffff,0xffffffff,0x12345678);
+            await call(120,[p,3],attached);
+            check(words(attached)[0]===2,'attached count');
+            check(new Set(words(attached).slice(1,3)).size===2 &&
+                words(attached).includes(vs) && words(attached).includes(fs),'attached shader handles');
+            check(words(attached)[3]===0x12345678,'attached query leaves unused capacity unchanged');
+            const limited=ints(0,0);
+            await call(120,[p,1],limited);
+            check(words(limited)[0]===1 && [vs,fs].includes(words(limited)[1]),'attached query maxCount');
+            const zero=ints(0xffffffff);
+            await call(120,[p,0],zero);
+            check(words(zero)[0]===0,'zero attached query maxCount');
+        }],
+        ['uniform-block-tail-padding', async () => {
+            await target();
+            const p=await program('layout(std140) uniform Scene {mat4 a;mat4 b;mat4 c;mat4 d;mat4 e;mat4 shadow[4];vec2 screen;};void main(){color=vec4(a[0][0],screen.x,screen.y,1.0);}');
+            const index=await call(270,[p],text('Scene'));
+            check(index===0,'tail-padded block index');
+            const size=(await query(271,[p,index,0x8a40]))[0];
+            log('GL_BLOCK_SIZE '+size);
+            const data=new Float32Array(146); // 9 mat4 + vec2, 584 actual member bytes
+            data[0]=0.25;data[144]=0.5;data[145]=0.75;
+            const buffer=await gen(113);await call(67,[0x8a11,buffer]);
+            await call(76,[0x8a11,584,0,0x88e4],bytes(data));
+            await call(273,[p,index,2]);await call(242,[0x8a11,2,buffer]);
+            check((await query(284,[0x8a11,0x8764],2))[0]===584,'GL buffer size remains exact');
+            await call(104,[4,0,3]);
+            const error=await call(124);log('GL_DRAW_ERROR '+error);
+            check(await pixel()==='64,128,191,255','exact logical range with WGSL tail padding');
+            check(error===0 && size===584,'correct GLES reflected logical block size');
+            // Bind the exact logical range at an aligned nonzero offset.
+            const rangeData=new Float32Array(210);rangeData.set(data,64);
+            rangeData[64]=1;rangeData[208]=0.25;rangeData[209]=0.5;
+            await call(76,[0x8a11,840,0,0x88e4],bytes(rangeData));
+            await call(241,[0x8a11,2,buffer,256,584]);
+            await call(104,[4,0,3]);
+            check(await pixel()==='255,64,128,255','exact logical indexed range at nonzero offset');
+            // The actual last member is required. Reject a shorter logical
+            // range even if the underlying WebGPU allocation is large enough.
+            await call(241,[0x8a11,2,buffer,256,580]);await call(104,[4,0,3]);
+            check(await call(124)===0x0502,'undersized logical range rejected');
+            check(await pixel()==='255,64,128,255','invalid logical range did not draw');
+        }],
+        ['uniform-block', async () => {
+            await target();
+            const p=await program('layout(std140) uniform Scene { vec4 tint; vec4 extra; } scene; void main(){color=scene.tint+scene.extra;}');
+            const index=await call(270,[p],text('Scene'));
+            check(index===0,'block index '+index);
+            check((await call(270,[p],text('missing')))>>>0===0xffffffff,'invalid index sentinel');
+            const name=new Uint8Array(4+32);
+            await call(272,[p,index,32],name);
+            check(words(name)[0]===5 && new TextDecoder().decode(name.slice(4,9))==='Scene','block name');
+            check((await query(271,[p,index,0x8a40]))[0]===32,'UBO size');
+            check((await query(271,[p,index,0x8a42]))[0]===2,'UBO count');
+            const indices=await query(271,[p,index,0x8a43],2);
+            const names=splitNames('Scene.tint','Scene.extra','missing');
+            await call(268,[p,3],names);
+            check(words(names)[0]===indices[0] && words(names)[1]===indices[1] && words(names)[2]===0xffffffff,'uniform indices');
+            const offsets=ints(...indices,0,0);
+            await call(269,[p,2,0,0x8a3b],offsets);
+            check(words(offsets)[2]===0 && words(offsets)[3]===16,'UBO offsets');
+            const buffer=await gen(113);
+            await call(67,[0x8a11,buffer]);
+            await call(76,[0x8a11,32,0,0x88e4],floats(0.25,0.5,0.75,1,0,0,0,0));
+            await call(273,[p,index,2]);
+            await call(242,[0x8a11,2,buffer]);
+            check((await query(238,[0x8a28,2]))[0]===buffer,'indexed UBO binding');
+            check((await query(281,[0x8a30],2))[0]>=16384,'64-bit max uniform block size');
+            check((await query(284,[0x8a11,0x8764],2))[0]===32,'64-bit buffer size');
+            await call(104,[4,0,3]);
+            check(await pixel()==='64,128,191,255','UBO base pixel');
+            await call(241,[0x8a11,2,buffer,0,32]);
+            check((await query(283,[0x8a29,2],2))[0]===0,'64-bit indexed UBO start');
+            check((await query(283,[0x8a2a,2],2))[0]===32,'64-bit indexed UBO size');
+            await call(77,[0x8a11,0,16],floats(1,0.25,0.5,1));
+            await call(104,[4,0,3]);
+            check(await pixel()==='255,64,128,255','UBO range pixel');
+        }],
+        ['draw-clear',async () => {
+            await target();
+            await call(222,[0]);
+            await glerror();
+            await call(222,[1],ints(0x8ce0));
+            await call(264,[0x1800,0],floats(0.25,1,0.5,1));
+            check(await pixel()==='64,255,128,255','clear pixel');
+            // Invalidate is an optional discard hint. Rendering after
+            // invalidation must still work.
+            await call(305,[0x8d40,1],ints(0x8ce0));
+            await call(306,[0x8d40,1,0,0,4,4],ints(0x8ce0));
+            await call(264,[0x1800,0],floats(1,0,0,1));
+            check(await pixel()==='255,0,0,255','post-invalidate pixel');
+            const value=new Uint8Array(4);
+            await call(125,[0x0b21],value);
+            check(new Float32Array(value.buffer)[0]===1,'line width');
+            const blend = floats(0.25,0.5,0.75,1);
+            await call(71,[...words(blend)]);
+            const state = new Uint8Array(16);
+            await call(125,[0x8005],state);
+            check([...new Float32Array(state.buffer)].join(',')==='0.25,0.5,0.75,1','float state vector');
+        }],
+        ['clear-depth-stencil', async () => {
+            await target();
+            const depthStencil=await gen(116);
+            await call(69,[0x8d41,depthStencil]);
+            await call(158,[0x8d41,0x88f0,16,16]); // DEPTH24_STENCIL8
+            await call(110,[0x8d40,0x821a,0x8d41,depthStencil]);
+            check(await call(78,[0x8d40])===0x8cd5,'depth/stencil FBO incomplete');
+            await call(264,[0x1800,0],floats(0,0,0,1));
+            await call(265,[0x84f9,0,words(floats(0.25))[0],5]);
+            await call(106,[0x0b71]); // depth test
+            await call(98,[0x0204]); // GREATER
+            await call(106,[0x0b90]); // stencil test
+            await call(163,[0x0202,5,0xff]); // EQUAL
+            await program('void main(){color=vec4(1,0,0,1);}');
+            await call(104,[4,0,3]);
+            check(await pixel()==='255,0,0,255','combined depth/stencil clear');
+            await program('void main(){color=vec4(0,1,0,1);}');
+            await call(264,[0x1801,0],floats(0.75)); // depth clear
+            await call(104,[4,0,3]);
+            check(await pixel()==='255,0,0,255','depth clear excludes draw');
+            await call(264,[0x1801,0],floats(0.25));
+            await call(262,[0x1802,0],ints(7)); // stencil clear
+            await call(104,[4,0,3]);
+            check(await pixel()==='255,0,0,255','stencil clear excludes draw');
+            await call(163,[0x0202,7,0xff]);
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,255,0,255','stencil clear enables draw');
+        }],
+        ['clear-integer', async () => {
+            for (const [format,type,op,expected] of [
+                [0x8d70,0x1405,263,[1,0xffffffff,0x80000000,256]], // RGBA32UI
+                [0x8d82,0x1404,262,[0xffffffff,2,0x80000000,256]], // RGBA32I
+            ]) {
+                const tex=await gen(117); await call(70,[0xde1,tex]);
+                await call(307,[0xde1,1,format,16,16]);
+                const fbo=await gen(115); await call(68,[0x8d40,fbo]);
+                await call(111,[0x8d40,0x8ce0,0xde1,tex,0]);
+                check(await call(78,[0x8d40])===0x8cd5,'integer FBO incomplete');
+                await call(op,[0x1800,0],ints(...expected));
+                const data=new Uint8Array(16);
+                await call(156,[8,8,1,1,0x8d99,type],data);
+                log('INTEGER PIXEL '+[...words(data)]+' EXPECTED '+expected);
+                check([...words(data)].join(',')===expected.join(','),'integer clear '+[...words(data)]+' expected '+expected);
+            }
+        }],
+        ['query-names', async () => {
+            // QueryWgpu currently has no functional result retrieval, but
+            // ANGLE allocates and deletes real GL object names.
+            const names=ints(0,0,0,0);
+            await call(213,[4],names);
+            check([...words(names)].every(n=>n>0) && new Set(words(names)).size===4,'unique query object names');
+            await call(214,[4],names);
+            for(const name of words(names)) check(await call(215,[name])===0,'deleted query object');
+        }],
+        ['sync', async () => {
+            await target();
+            await call(264,[0x1800,0],floats(1,0.5,0.25,1));
+            // Intercept one queue promise to deterministically model the
+            // worker's pending completion signal. The real GPU work is
+            // submitted, and completion is released only after its promise.
+            const real=queue.onSubmittedWorkDone.bind(queue);
+            let release;
+            const gate = new Promise(r=>{release=r;});
+            queue.onSubmittedWorkDone=()=>Promise.all([real(),gate]);
+            const sync=await call(276,[0x9117,0]);
+            queue.onSubmittedWorkDone=real;
+            check(sync>0,'fence token');
+            check(await call(277,[sync])===1,'isSync');
+            const status=new Uint8Array(8);
+            await call(282,[sync,0x9114,1],status);
+            check(words(status)[0]===1 && words(status)[1]===0x9118,'pending sync');
+            check(await call(279,[sync,0,0,0])===0x911b,'zero timeout expires');
+            release();
+            await real();
+            const shared=await create(current), original=current;
+            current=shared;
+            check(await call(277,[sync])===1,'shared context sync');
+            check([0x911a,0x911c].includes(await call(279,[sync,1,0xffffffff,0xffffffff])),'completion wait');
+            current=original;
+            check(await pixel()==='255,128,64,255','fenced GPU clear pixel');
+            current=shared;
+            await call(280,[sync,0,0xffffffff,0xffffffff]); // full 64-bit GL_TIMEOUT_IGNORED
+            await call(282,[sync,0x9114,1],status);
+            check(words(status)[1]===0x9119,'signaled status');
+            const unrelated=await create(0);
+            current=unrelated;
+            check(await call(277,[sync])===0,'isolated context sync');
+            current=shared;
+            await call(278,[sync]);
+            check(await call(277,[sync])===0,'deleted sync');
+            await display.gles(3,0,0,0,Uint32Array.from([shared]),new Uint8Array(0));
+            await display.gles(3,0,0,0,Uint32Array.from([original]),new Uint8Array(0));
+            current=unrelated;
+        }],
+        ['padded-unpack-2d', async () => {
+            const tex=await gen(117); await call(70,[0xde1,tex]);
+            await call(172,[0xde1,0x2801,0x2600]); await call(172,[0xde1,0x2800,0x2600]);
+            const fbo=await gen(115);
+            // 5 RGBA pixels per source row, rounded to 24 bytes, plus
+            // one skipped row and one skipped pixel. Last byte is 59.
+            await call(154,[0x0cf2,5]); await call(154,[0x0cf5,8]);
+            await call(154,[0x0cf3,1]); await call(154,[0x0cf4,1]);
+            const data=new Uint8Array(60);
+            const fill=base=>{
+                for(let y=0;y<2;y++)for(let x=0;x<2;x++)
+                    data.set([base+(y*2+x)*16,32,64,255],28+y*24+x*4);
+            };
+            const verify=async base=>{
+                await call(68,[0x8d40,fbo]);
+                await call(111,[0x8d40,0x8ce0,0xde1,tex,0]);
+                check(await call(78,[0x8d40])===0x8cd5,'padded FBO complete');
+                for(let y=0;y<2;y++)for(let x=0;x<2;x++)
+                    check(await pixel(x,y)===`${base+(y*2+x)*16},32,64,255`,'padded 2D pixel');
+                await glerror();
+                await call(68,[0x8d40,0]);
+            };
+            fill(16);
+            check(await call(169,[0xde1,0,0x8058,2,2,0,0x1908,0x1401],data)===0,'padded image');
+            await verify(16);
+            fill(128);
+            check(await call(174,[0xde1,0,0,0,2,2,0x1908,0x1401],data)===0,'padded subimage');
+            await verify(128);
+        }],
+        ['padded-unpack-volume', async () => {
+            await target();
+            const p=await program('precision highp sampler3D;uniform sampler3D tex;void main(){ivec2 p=ivec2(gl_FragCoord.xy);color=texelFetch(tex,ivec3(p.x&1,p.y&1,(p.x>>1)&1),0);}');
+            const tex=await gen(117); await call(70,[0x806f,tex]);
+            await call(172,[0x806f,0x2801,0x2600]); await call(172,[0x806f,0x2800,0x2600]);
+            await call(154,[0x0cf2,5]); await call(154,[0x0cf5,8]);
+            await call(154,[0x0cf3,1]); await call(154,[0x0cf4,1]);
+            await call(154,[0x806e,3]); await call(154,[0x806d,1]);
+            // 24-byte rows, 72-byte image pitch; skip one image/row/pixel.
+            // A 2x2x2 source touches exactly 204 bytes of the supplied array.
+            const data=new Uint8Array(204);
+            const fill=base=>{
+                for(let z=0;z<2;z++)for(let y=0;y<2;y++)for(let x=0;x<2;x++)
+                    data.set([base+(z*4+y*2+x)*8,48,96,255],100+z*72+y*24+x*4);
+            };
+            const loc=await call(140,[p],text('tex')); await call(177,[loc,0]);
+            const verify=async base=>{
+                await call(104,[4,0,3]);
+                for(let z=0;z<2;z++)for(let y=0;y<2;y++)for(let x=0;x<2;x++)
+                    check(await pixel(x+z*2,y)===`${base+(z*4+y*2+x)*8},48,96,255`,'padded volume pixel');
+                await glerror();
+            };
+            fill(16);
+            check(await call(208,[0x806f,0,0x8058,2,2,2,0,0x1908,0x1401],data)===0,'padded volume image');
+            await verify(16);
+            fill(128);
+            check(await call(209,[0x806f,0,0,0,0,2,2,2,0x1908,0x1401],data)===0,'padded volume subimage');
+            await verify(128);
+        }],
+        ['volume', async () => {
+            await target();
+            const p=await program('precision highp sampler3D;uniform sampler3D tex;void main(){color=texelFetch(tex,ivec3(1,1,1),0);}');
+            const tex=await gen(117); await call(70,[0x806f,tex]);
+            await call(172,[0x806f,0x2801,0x2600]); await call(172,[0x806f,0x2800,0x2600]);
+            const data=new Uint8Array(32);
+            for(let i=0;i<data.length;i+=4)data.set([0,255,0,255],i);
+            await call(208,[0x806f,0,0x8058,2,2,2,0,0x1908,0x1401],data);
+            const loc=await call(140,[p],text('tex'));
+            await call(177,[loc,0]); // glUniform1i
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,255,0,255','texture3D upload pixel');
+            await call(209,[0x806f,0,1,1,1,1,1,1,0x1908,0x1401],new Uint8Array([0,0,255,255]));
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,0,255,255','texture3D subimage pixel');
+        }],
+        ['volume-array', async () => {
+            await target();
+            const p=await program('precision highp sampler2DArray;uniform sampler2DArray tex;void main(){color=texelFetch(tex,ivec3(1,1,1),0);}');
+            const tex=await gen(117); await call(70,[0x8c1a,tex]);
+            await call(172,[0x8c1a,0x2801,0x2600]); await call(172,[0x8c1a,0x2800,0x2600]);
+            const data=new Uint8Array(32);
+            for(let i=0;i<data.length;i+=4)data.set([0,255,0,255],i);
+            await call(208,[0x8c1a,0,0x8058,2,2,2,0,0x1908,0x1401],data);
+            const loc=await call(140,[p],text('tex'));
+            await call(177,[loc,0]); // glUniform1i
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,255,0,255','texture-array upload pixel');
+            await call(209,[0x8c1a,0,1,1,1,1,1,1,0x1908,0x1401],new Uint8Array([0,0,255,255]));
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,0,255,255','texture-array subimage pixel');
+        }],
+        ['volume-array-offset', async () => {
+            await target();
+            const p=await program('precision highp sampler2DArray;uniform sampler2DArray tex;void main(){color=texelFetchOffset(tex,ivec3(0,0,1),0,ivec2(1,1));}');
+            const tex=await gen(117); await call(70,[0x8c1a,tex]);
+            await call(172,[0x8c1a,0x2801,0x2600]); await call(172,[0x8c1a,0x2800,0x2600]);
+            const data=new Uint8Array(32);
+            for(let i=0;i<data.length;i+=4)data.set([0,255,0,255],i);
+            await call(208,[0x8c1a,0,0x8058,2,2,2,0,0x1908,0x1401],data);
+            const loc=await call(140,[p],text('tex'));
+            await call(177,[loc,0]); // glUniform1i
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,255,0,255','texture-array upload pixel');
+            await call(209,[0x8c1a,0,1,1,1,1,1,1,0x1908,0x1401],new Uint8Array([0,0,255,255]));
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,0,255,255','texture-array subimage pixel');
+        }],
+        ['front-facing-offscreen', async () => {
+            await target();
+            await program('void main(){color=gl_FrontFacing?vec4(0.,1.,0.,1.):vec4(1.,0.,0.,1.);}');
+            await call(112,[0x0901]); // glFrontFace(GL_CCW)
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,255,0,255','GL_CCW front-facing offscreen');
+            await call(106,[0x0b44]); // GL_CULL_FACE
+            await call(91,[0x0405]); // GL_BACK
+            await call(80,[0,0,0,0x3f800000]); await call(79,[0x4000]);
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,255,0,255','CCW with back-face culling');
+            await call(112,[0x0900]); // GL_CW
+            await call(102,[0x0b44]);
+            await call(104,[4,0,3]);
+            check(await pixel()==='255,0,0,255','CW changes front-facing classification');
+        }],
+        ['front-facing-window', async () => {
+            surface=display.create(16,16); check(surface>0,'display target');
+            try{
+                await call(205,[0,0,16,16]);
+                await program('void main(){color=gl_FrontFacing?vec4(0.,1.,0.,1.):vec4(1.,0.,0.,1.);}');
+                await call(112,[0x0901]);
+                await call(104,[4,0,3]);
+                check(await pixel()==='0,255,0,255','CCW front-facing window');
+                await call(106,[0x0b44]);await call(91,[0x0405]);
+                await call(80,[0,0,0,0x3f800000]); await call(79,[0x4000]); await call(104,[4,0,3]);
+                check(await pixel()==='0,255,0,255','CCW window with back-face culling');
+            } finally {
+                const old=surface;surface=0;await call(124);await display.destroy(old);
+            }
+        }],
+        ['front-facing-target-switch', async () => {
+            const fbo=await target();
+            await program('void main(){color=gl_FrontFacing?vec4(0.,1.,0.,1.):vec4(1.,0.,0.,1.);}');
+            await call(112,[0x0901]); // GL_CCW
+            await call(104,[4,0,3]);
+            check(await pixel()==='0,255,0,255','initial offscreen facing');
+            surface=display.create(16,16);
+            check(surface>0,'display target');
+            try {
+                await call(68,[0x8d40,0]);
+                await call(104,[4,0,3]);
+                check(await pixel()==='0,255,0,255','switch to window without glFrontFace change');
+                await call(68,[0x8d40,fbo]);
+                await call(104,[4,0,3]);
+                check(await pixel()==='0,255,0,255','switch back to offscreen without glFrontFace change');
+            } finally {
+                const old=surface;
+                surface=0;
+                await call(124);
+                await display.destroy(old);
+            }
+        }],
+        ['sync-present',async () => {
+            surface=display.create(16,16);
+            check(surface>0,'display target');
+            try {
+                await call(205,[0,0,16,16]);
+                await call(264,[0x1800,0],floats(0.25,0.5,0.75,1));
+                const sync=await call(276,[0x9117,0]);
+                check([0x911a,0x911c].includes(await call(279,[sync,1,0xffffffff,0xffffffff])),'display fence');
+                check(await pixel()==='64,128,191,255','display target pixel');
+                await call(278,[sync]);
+                check(await display.present(surface),'GPU presents output canvas');
+            } finally {
+                const old=surface;
+                surface=0;
+                await call(124);
+                await display.destroy(old);
+            }
+        }],
+    ];
+    const requested = new URLSearchParams(location.search).getAll('case');
+    const selected = requested.length ? cases.filter(([name])=>requested.includes(name)) : cases;
+    check(!requested.length || requested.every(name=>selected.some(([actual])=>name===actual)),
+          'unknown probe case');
+    let failed=0;
+    for (const [name,test] of selected) {
+        current=await create(0);
+        try {
+            await test(); await glerror(); await queue.onSubmittedWorkDone();
+            log(name+' PASS');
+        } catch(error) { log(name+' FAIL '+error.stack); failed++; }
+        finally {await display.gles(3,0,0,0,Uint32Array.from([current]),new Uint8Array(0));}
+    }
+    // Dispatch uncaptured errors from any completed final submission.
+    await new Promise(resolve=>setTimeout(resolve,100));
+    log('VALIDATION_ERRORS '+errors.length);
+    log('EXIT '+Number(failed!==0||errors.length!==0));
+} catch(error) { log('EXIT 1 '+error.stack); }
+</script>

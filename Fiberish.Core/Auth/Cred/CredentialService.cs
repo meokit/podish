@@ -1,4 +1,5 @@
 using Fiberish.Core;
+using Fiberish.Auth.Permission;
 using Fiberish.Native;
 using Fiberish.VFS;
 
@@ -27,8 +28,17 @@ public static class CredentialService
         return new ExecIdentity(process.UID, newEuid, process.GID, newEgid,
             newEuid != process.UID || newEgid != process.GID);
     }
-    public static void InitializeCredentials(Process process, int uid, int gid, IReadOnlyList<int>? supplementaryGroups = null)
+    public static void InitializeCredentials(Process process, int uid, int gid,
+        IReadOnlyList<int>? supplementaryGroups = null)
     {
+        InitializeCredentials(process, uid, gid, supplementaryGroups, androidServices: false);
+    }
+
+    public static void InitializeCredentials(Process process, int uid, int gid,
+        IReadOnlyList<int>? supplementaryGroups, bool androidServices, bool strictIdentityCapabilities = false)
+    {
+        process.StrictIdentityCapabilities = androidServices && strictIdentityCapabilities;
+        process.IdentityCapabilityConstraint = null;
         var cred = new Cred
         {
             Ruid = uid,
@@ -43,6 +53,22 @@ public static class CredentialService
             Umask = process.Umask
         };
         Commit(process, cred);
+        // Trusted initial credential creation seeds the minimal capability
+        // set. A later identity/group update must never recreate discarded bits.
+        NormalizeCapabilityState(process);
+        if (androidServices && uid == 0)
+        {
+            process.UseLinuxCapabilityTransitions = true;
+            // Zygote can pass CAP_KILL to system_server only if it inherits the capability from init.
+            if (process.HasBoundingCapability(Process.CapabilityKill))
+                process.SetCapability(Process.CapabilityKill, true, true, false);
+            if (process.HasBoundingCapability(Process.CapabilitySetPcap))
+                process.SetCapability(Process.CapabilitySetPcap, true, true, false);
+            if (process.HasBoundingCapability(Process.CapabilityWakeAlarm))
+                process.SetCapability(Process.CapabilityWakeAlarm, true, true, false);
+            if (process.HasBoundingCapability(Process.CapabilityBlockSuspend))
+                process.SetCapability(Process.CapabilityBlockSuspend, true, true, false);
+        }
     }
 
     public static void CopyCredentials(Process source, Process destination)
@@ -60,6 +86,10 @@ public static class CredentialService
         destination.SupplementaryGroups.Clear();
         destination.SupplementaryGroups.AddRange(source.SupplementaryGroups);
         destination.Umask = source.Umask;
+        destination.KeepCapabilities = source.KeepCapabilities;
+        destination.UseLinuxCapabilityTransitions = source.UseLinuxCapabilityTransitions;
+        destination.StrictIdentityCapabilities = source.StrictIdentityCapabilities;
+        destination.IdentityCapabilityConstraint = source.IdentityCapabilityConstraint;
 
         Array.Copy(source.CapEffective, destination.CapEffective, destination.CapEffective.Length);
         Array.Copy(source.CapPermitted, destination.CapPermitted, destination.CapPermitted.Length);
@@ -88,6 +118,8 @@ public static class CredentialService
 
     public static void Commit(Process process, Cred cred)
     {
+        var oldEffectiveUid = process.EUID;
+        var hadRootUid = process.UID == 0 || process.EUID == 0 || process.SUID == 0;
         process.UID = cred.Ruid;
         process.EUID = cred.Euid;
         process.SUID = cred.Suid;
@@ -101,7 +133,39 @@ public static class CredentialService
         process.SupplementaryGroups.Clear();
         process.SupplementaryGroups.AddRange(cred.Groups.Groups);
         process.Umask = cred.Umask;
-        NormalizeCapabilityState(process);
+        bool leavingRoot = hadRootUid && cred.Ruid != 0 && cred.Euid != 0 && cred.Suid != 0;
+        if (leavingRoot && process.StrictIdentityCapabilities)
+        {
+            // Never transfer the new identity capabilities through an unfiltered
+            // root-to-nonroot transition. The trusted image installs its base
+            // Android policy before this point. All task chains must agree.
+            var baseFilter = process.Threads.FirstOrDefault()?.SeccompFilters;
+            if (!process.KeepCapabilities || baseFilter == null ||
+                process.Threads.Any(t => !ReferenceEquals(t.SeccompFilters, baseFilter)))
+            {
+                process.SetCapability(Process.CapabilitySetUid, false, false, false);
+                process.SetCapability(Process.CapabilitySetGid, false, false, false);
+                process.IdentityCapabilityConstraint = null;
+            }
+            else
+            {
+                process.IdentityCapabilityConstraint = baseFilter;
+                process.CapEffective[0] &= ~IdentityCapabilityMask;
+            }
+        }
+        if (leavingRoot && !process.KeepCapabilities)
+        {
+            Array.Clear(process.CapEffective);
+            Array.Clear(process.CapPermitted);
+            return;
+        }
+
+        // PR_SET_KEEPCAPS retains permitted capabilities on leaving uid 0.
+        // The guest must explicitly activate a permitted subset with capset.
+        if (oldEffectiveUid == 0 && cred.Euid != 0)
+            Array.Clear(process.CapEffective);
+        else if (oldEffectiveUid != 0 && cred.Euid == 0)
+            Array.Copy(process.CapPermitted, process.CapEffective, process.CapEffective.Length);
     }
 
     public static void NormalizeCapabilityState(Process process)
@@ -110,8 +174,75 @@ public static class CredentialService
         Array.Clear(process.CapPermitted, 0, process.CapPermitted.Length);
         Array.Clear(process.CapInheritable, 0, process.CapInheritable.Length);
 
+        process.IdentityCapabilityConstraint = null;
         if (process.EUID == 0 && process.HasBoundingCapability(Process.CapabilitySysAdmin))
             process.SetCapability(Process.CapabilitySysAdmin, true, true, false);
+        if (process.EUID == 0 && process.StrictIdentityCapabilities)
+        {
+            if (process.HasBoundingCapability(Process.CapabilitySetUid))
+                process.SetCapability(Process.CapabilitySetUid, true, true, false);
+            if (process.HasBoundingCapability(Process.CapabilitySetGid))
+                process.SetCapability(Process.CapabilitySetGid, true, true, false);
+        }
+    }
+
+    internal const uint IdentityCapabilityMask =
+        (1U << Process.CapabilitySetUid) | (1U << Process.CapabilitySetGid);
+
+    // Root's installed base policy must remain in every task chain. A
+    // source-verified Bionic identity-range program must also be present in
+    // each chain after the root drop, not merely an arbitrary extra filter.
+    internal static bool HasIdentityCapabilityConstraint(Process process) =>
+        TryGetIdentityCapabilityRange(process, out _, out _);
+
+    private static bool TryGetIdentityCapabilityRange(Process process, out uint minimum, out uint maximum)
+    {
+        minimum = 0;
+        maximum = uint.MaxValue;
+        var baseline = process.IdentityCapabilityConstraint;
+        if (!process.NoNewPrivs || baseline == null || process.Threads.Count == 0)
+            return false;
+        foreach (var thread in process.Threads)
+        {
+            var chain = thread.SeccompFilters;
+            bool provedRange = false;
+            uint arch = thread.CPU.IsAArch64 ? SeccompFilter.AuditArchAarch64 : SeccompFilter.AuditArchI386;
+            while (chain != null && !ReferenceEquals(chain, baseline))
+            {
+                if (chain.TryGetBoundedIdentityRange(arch, out var lower, out var upper))
+                {
+                    provedRange = true;
+                    minimum = Math.Max(minimum, lower);
+                    maximum = Math.Min(maximum, upper);
+                }
+                chain = chain.Previous;
+            }
+            if (chain == null || !provedRange || maximum < minimum) return false;
+        }
+        return true;
+    }
+
+    // Android allocates isolated IDs in these classes for each Android user.
+    // The strict profile enforces the platform-wide allocation contract in
+    // addition to the source-supplied range. There is no package-specific or
+    // single isolated-GID exception.
+    private static bool DelegatedIdentityIdsAllowed(Process process, int real, int effective, int saved)
+    {
+        if (!TryGetIdentityCapabilityRange(process, out var minimum, out var maximum))
+            return false;
+        bool Allowed(int id) => id == -1 ||
+            (id >= 0 && (uint)id >= minimum && (uint)id <= maximum &&
+             id % 100000 is >= 90000 and <= 99999);
+        return Allowed(real) && Allowed(effective) && Allowed(saved);
+    }
+
+    private static bool CanChangeIdentity(Process process, int capability, bool rangeFiltered = false)
+    {
+        if (!process.StrictIdentityCapabilities) return process.EUID == 0;
+        if (!process.HasEffectiveCapability(capability)) return false;
+        // The AOSP range policy applies to setresuid/setresgid. Do not
+        // authorize other UID/GID APIs through these delegated bits.
+        return process.EUID == 0 || (rangeFiltered && HasIdentityCapabilityConstraint(process));
     }
 
     public static int SetUid(Process process, int uid)
@@ -119,7 +250,7 @@ public static class CredentialService
         if (uid < 0) return -(int)Errno.EINVAL;
 
         var cred = Get(process);
-        if (IsPrivileged(cred))
+        if (CanChangeIdentity(process, Process.CapabilitySetUid))
         {
             cred.Ruid = uid;
             cred.Euid = uid;
@@ -145,7 +276,7 @@ public static class CredentialService
         if (gid < 0) return -(int)Errno.EINVAL;
 
         var cred = Get(process);
-        if (IsPrivileged(cred))
+        if (CanChangeIdentity(process, Process.CapabilitySetGid))
         {
             cred.Rgid = gid;
             cred.Egid = gid;
@@ -169,7 +300,7 @@ public static class CredentialService
     public static int SetReUid(Process process, int ruid, int euid)
     {
         var cred = Get(process);
-        var privileged = IsPrivileged(cred);
+        var privileged = CanChangeIdentity(process, Process.CapabilitySetUid);
         var oldRuid = cred.Ruid;
 
         if (ruid < -1 || euid < -1) return -(int)Errno.EINVAL;
@@ -201,7 +332,7 @@ public static class CredentialService
     public static int SetReGid(Process process, int rgid, int egid)
     {
         var cred = Get(process);
-        var privileged = IsPrivileged(cred);
+        var privileged = CanChangeIdentity(process, Process.CapabilitySetGid);
         var oldRgid = cred.Rgid;
 
         if (rgid < -1 || egid < -1) return -(int)Errno.EINVAL;
@@ -228,7 +359,10 @@ public static class CredentialService
     public static int SetResUid(Process process, int ruid, int euid, int suid)
     {
         var cred = Get(process);
-        var privileged = IsPrivileged(cred);
+        var privileged = CanChangeIdentity(process, Process.CapabilitySetUid, rangeFiltered: true);
+        if (privileged && process.StrictIdentityCapabilities && process.EUID != 0 &&
+            !DelegatedIdentityIdsAllowed(process, ruid, euid, suid))
+            return -(int)Errno.EPERM;
 
         if (ruid != -1)
         {
@@ -259,7 +393,10 @@ public static class CredentialService
     public static int SetResGid(Process process, int rgid, int egid, int sgid)
     {
         var cred = Get(process);
-        var privileged = IsPrivileged(cred);
+        var privileged = CanChangeIdentity(process, Process.CapabilitySetGid, rangeFiltered: true);
+        if (privileged && process.StrictIdentityCapabilities && process.EUID != 0 &&
+            !DelegatedIdentityIdsAllowed(process, rgid, egid, sgid))
+            return -(int)Errno.EPERM;
 
         if (rgid != -1)
         {
@@ -293,7 +430,7 @@ public static class CredentialService
         var old = cred.Fsuid;
 
         if (uid < 0) return old;
-        if (IsPrivileged(cred) || uid == cred.Ruid || uid == cred.Euid || uid == cred.Suid || uid == cred.Fsuid)
+        if (CanChangeIdentity(process, Process.CapabilitySetUid) || uid == cred.Ruid || uid == cred.Euid || uid == cred.Suid || uid == cred.Fsuid)
         {
             cred.Fsuid = uid;
             Commit(process, cred);
@@ -308,7 +445,7 @@ public static class CredentialService
         var old = cred.Fsgid;
 
         if (gid < 0) return old;
-        if (IsPrivileged(cred) || gid == cred.Rgid || gid == cred.Egid || gid == cred.Sgid || gid == cred.Fsgid)
+        if (CanChangeIdentity(process, Process.CapabilitySetGid) || gid == cred.Rgid || gid == cred.Egid || gid == cred.Sgid || gid == cred.Fsgid)
         {
             cred.Fsgid = gid;
             Commit(process, cred);
@@ -320,7 +457,14 @@ public static class CredentialService
     public static int SetGroups(Process process, IReadOnlyList<int> groups)
     {
         var cred = Get(process);
-        if (!IsPrivileged(cred)) return -(int)Errno.EPERM;
+        // Delegated SETGID may only drop existing supplementary groups.
+        // The AOSP identity-range cBPF cannot inspect the groups array.
+        if (!CanChangeIdentity(process, Process.CapabilitySetGid) &&
+            !(process.StrictIdentityCapabilities && process.EUID != 0 &&
+              process.HasEffectiveCapability(Process.CapabilitySetGid) &&
+              HasIdentityCapabilityConstraint(process) &&
+              groups.All(g => cred.Groups.Groups.Contains(g))))
+            return -(int)Errno.EPERM;
         if (groups.Any(g => g < 0)) return -(int)Errno.EINVAL;
 
         cred.Groups = new GroupInfo(groups);
@@ -383,10 +527,16 @@ public static class CredentialService
         process.SGID = identity.Egid;
         process.FSUID = identity.Euid;
         process.FSGID = identity.Egid;
+        process.KeepCapabilities = false;
 
-        // A plain exec must preserve the capability sets. Only a setid transition
-        // recomputes them from the new credentials; NoNewPrivs never gains anything.
         if (changed)
             NormalizeCapabilityState(process);
+        else if (process.EUID != 0)
+        {
+            // This runtime does not grant file or ambient capabilities. Retained
+            // capabilities from setuid cannot carry through a nonroot exec.
+            Array.Clear(process.CapEffective);
+            Array.Clear(process.CapPermitted);
+        }
     }
 }

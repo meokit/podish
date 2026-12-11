@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+    <remote name="redroid" fetch="https://github.com/remote-android/" />
+
+    <remove-project name="platform/prebuilts/bazel/darwin-x86_64" />
+    <remove-project name="platform/prebuilts/clang/host/darwin-x86" />
+    <remove-project name="platform/prebuilts/go/darwin-x86" />
+
+    <project path="device/redroid" name="device_redroid" remote="redroid" revision="736f66d8548e75c1255f8fe97b8e90c21e7dda35" upstream="refs/heads/redroid-13.0.0" />
+    <project path="device/redroid-prebuilts" name="device_redroid-prebuilts" remote="redroid" revision="6248d6a71db7222d1b1c4545b90e3850dffca55f" upstream="refs/heads/master" />
+    <project path="hardware/redroid/c2" name="redroid-c2" remote="redroid" revision="98c7c28bb134ea05e020fc29440c809672b6eb3e" upstream="refs/heads/master" />
+    <project path="hardware/redroid/omx" name="redroid-omx" remote="redroid" revision="c1917368fdc999f67574d070488245d357d06dd7" upstream="refs/heads/master" />
+    <project path="vendor/redroid" name="vendor_redroid" remote="redroid" revision="1686c1825c146891d06004e35e7c362b58d3f1bc" upstream="refs/heads/master" />
+</manifest>

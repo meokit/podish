@@ -52,15 +52,18 @@ struct TestCase {
             "msr fpcr, %x[fpcr]\n\tmsr fpsr, xzr\n\tmsr nzcv, %x[nzcv]\n\t"                                            \
             "ldp x0, x1, [%[x]]\n\tldp x2, x3, [%[x], #16]\n\tldp x4, x5, [%[x], #32]\n\t"                             \
             "ldp q0, q1, [%[v]]\n\tldp q2, q3, [%[v], #32]\n\tldp q4, q5, [%[v], #64]\n\t"                             \
+            "ldr q21, [%[v], #336]\n\t"                                                                                \
             ".inst 0x" #word "\n\t"                                                                                    \
             "stp x0, x1, [%[x]]\n\tstp x2, x3, [%[x], #16]\n\tstp x4, x5, [%[x], #32]\n\t"                             \
             "stp q0, q1, [%[v]]\n\tstp q2, q3, [%[v], #32]\n\tstp q4, q5, [%[v], #64]\n\t"                             \
+            "str q21, [%[v], #336]\n\t"                                                                                \
             "mrs %x[new_nzcv], nzcv\n\tmrs %x[new_fpsr], fpsr\n\t"                                                     \
             "mov %x[host_sp], sp\n\t"                                                                                  \
             "msr fpcr, x14\n\tmsr fpsr, x15\n\t"                                                                       \
             : [new_nzcv] "=r"(state.nzcv), [new_fpsr] "=r"(state.fpsr), [host_sp] "=r"(state.sp)                       \
             : [x] "r"(state.x.data()), [v] "r"(state.v.data()), [fpcr] "r"(state.fpcr), [nzcv] "r"(state.nzcv)         \
-            : "x0", "x1", "x2", "x3", "x4", "x5", "x14", "x15", "v0", "v1", "v2", "v3", "v4", "v5", "cc", "memory");   \
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x14", "x15", "v0", "v1", "v2", "v3", "v4", "v5", "v21", "cc",       \
+              "memory");                                                                                               \
     }
 #define A64_FLAG_CASE A64_CASE
 #include "native-differential-cases.inc"
@@ -112,6 +115,12 @@ constexpr InvalidCase InvalidCases[] = {
     {0x1ea00800, NativeInvalid<0x1ea00800>}, // FMUL with reserved precision
     {0x0fc29000, NativeInvalid<0x0fc29000>}, // FMUL by element with reserved 1D arrangement
     {0x4fe29000, NativeInvalid<0x4fe29000>}, // FMUL double precision by element with L=1
+    {0x0f069ea0, NativeInvalid<0x0f069ea0>}, // SQRSHRN with immh=0 (reserved modified immediate)
+    {0x2f008c20, NativeInvalid<0x2f008c20>}, // SQRSHRUN with immh=0
+    {0x5f009420, NativeInvalid<0x5f009420>}, // scalar SQSHRN with immh=0
+    {0x0f409420, NativeInvalid<0x0f409420>}, // SQSHRN with immh=1000
+    {0x7f409c20, NativeInvalid<0x7f409c20>}, // scalar UQRSHRN with immh=1000
+
 };
 
 bool NativeTraps(const InvalidCase& test) {

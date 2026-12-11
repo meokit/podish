@@ -58,7 +58,7 @@ struct State {
     const detail::BasicBlock* last_block = nullptr;
     // The active threaded run supplies this pointer and restores it on exit.
     const mem::SoftTlb* data_tlb = nullptr;
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     const uintptr_t* arm_flat_tlb = nullptr;
 #endif
 
@@ -66,6 +66,10 @@ struct State {
 };
 
 enum class Access : uint8_t { Read, Write, Execute };
+
+#if FIBERCPU_AARCH64_HOT_PROFILE
+struct HotProfile;
+#endif
 
 struct Memory {
     void* context = nullptr;
@@ -94,7 +98,10 @@ struct Memory {
     mem::DispatchStats* dispatch_stats = nullptr;
 #endif
     detail::IndirectBranchCache* indirect_targets = nullptr;
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    HotProfile* hot_profile = nullptr;
+#endif
+#if FIBERCPU_AARCH64_HOST_ATOMICS
     // Resolves an aligned atomic operand as one host span, including faults and COW.
     void* (*resolve_atomic)(void*, uint64_t, bool read, bool write) = nullptr;
     void (*trace_atomic)(void*, uint64_t, const void*, size_t, bool write) = nullptr;

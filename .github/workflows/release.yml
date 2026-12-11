@@ -30,19 +30,16 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 11.0.x
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
 
       - name: Install native build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-20 cmake ninja-build libc++-20-dev libc++abi-20-dev
-          echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
+        run: scripts/ci/install-clang.sh
 
       - name: Publish Linux PodishCli NativeAOT
         run: dotnet publish Podish.Cli/Podish.Cli.csproj -c Release -r linux-x64 -p:PublishAot=true -m:1
@@ -51,7 +48,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: podishcli-linux-x64-nativeaot-publish
-          path: Podish.Cli/bin/Release/net11.0/linux-x64/publish/**
+          path: Podish.Cli/bin/Release/net12.0/linux-x64/publish/**
 
   publish-macos:
     name: Publish macOS PodishCli NativeAOT
@@ -64,13 +61,13 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 11.0.x
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
 
       - name: Install native build dependencies
         run: |
@@ -83,7 +80,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: podishcli-osx-arm64-nativeaot-publish
-          path: Podish.Cli/bin/Release/net11.0/osx-arm64/publish/**
+          path: Podish.Cli/bin/Release/net12.0/osx-arm64/publish/**
 
   publish-windows:
     name: Publish Windows PodishCli NativeAOT
@@ -96,13 +93,14 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 11.0.x
+      - name: Setup pinned .NET SDK
+        run: python scripts/ci/install-dotnet.py
+        shell: pwsh
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
 
       - name: Publish Windows PodishCli NativeAOT
         run: dotnet publish Podish.Cli/Podish.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -m:1
@@ -112,7 +110,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: podishcli-win-x64-nativeaot-publish
-          path: Podish.Cli/bin/Release/net11.0/win-x64/publish/**
+          path: Podish.Cli/bin/Release/net12.0/win-x64/publish/**
 
   publish-release:
     name: Publish GitHub Release

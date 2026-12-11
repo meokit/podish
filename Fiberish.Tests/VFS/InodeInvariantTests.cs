@@ -277,6 +277,48 @@ public class InodeInvariantTests
     }
 
     [Fact]
+    public void DentryLru_ReacquireAndRetrackMaintainOrderAndMembership()
+    {
+        var sb = new TestSuperBlock();
+        var root = new Dentry(FsName.Empty, null, null, sb);
+        root.Parent = root;
+        sb.Root = root;
+        root.Get("test-root-pin");
+
+        var first = new Dentry(FsName.FromString("first"), null, root, sb);
+        var second = new Dentry(FsName.FromString("second"), null, root, sb);
+        root.CacheChild(first, "test");
+        root.CacheChild(second, "test");
+
+        for (var i = 0; i < 2; i++)
+        {
+            first.Get("test");
+            first.Put("test");
+            Assert.Equal(new[] { second, first }, sb.SnapshotDentryLru());
+        }
+
+        Assert.True(root.TryUncacheChild(first.Name, "test", out _));
+        first.UntrackFromSuperBlock("test");
+        Assert.False(first.IsTrackedBySuperBlock);
+        Assert.Equal(new[] { second }, sb.SnapshotDentryLru());
+
+        var otherSb = new TestSuperBlock();
+        var otherRoot = new Dentry(FsName.Empty, null, null, otherSb);
+        otherRoot.Parent = otherRoot;
+        otherSb.Root = otherRoot;
+        otherRoot.Get("test-root-pin");
+
+        first.SuperBlock = otherSb;
+        otherRoot.CacheChild(first, "test");
+        Assert.Equal(new[] { first }, otherSb.SnapshotDentryLru());
+        first.Get("test");
+        Assert.Empty(otherSb.SnapshotDentryLru());
+        first.Put("test");
+        Assert.Equal(new[] { first }, otherSb.SnapshotDentryLru());
+        Assert.Equal(new[] { second }, sb.SnapshotDentryLru());
+    }
+
+    [Fact]
     public void DropDentryCache_ReclaimsLeafAndUntracksDentry()
     {
         var sb = new TestSuperBlock();
@@ -319,19 +361,63 @@ public class InodeInvariantTests
 
             var leaf = new Dentry(FsName.FromString("leaf"), null, root, sb);
             root.CacheChild(leaf, "test");
-            leaf.IsMounted = true;
+            var mount = new Mount(sb, root, leaf);
+            mount.Get();
 
             Assert.Throws<InvalidOperationException>(() =>
                 root.TryUncacheChild("leaf", "test", out _));
             Assert.True(root.TryGetCachedChild("leaf", out var cached));
             Assert.Same(leaf, cached);
             Assert.True(leaf.IsHashed);
+            mount.Put();
         }
         finally
         {
             VfsDebugTrace.StrictInvariants = strictBefore;
             VfsDebugTrace.Enabled = enabledBefore;
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedMountpoint_RemainsProtectedUntilLastDetach(bool reverse)
+    {
+        var sb = new TestSuperBlock();
+        var root = new Dentry(FsName.Empty, null, null, sb);
+        root.Parent = root;
+        sb.Root = root;
+        var leaf = new Dentry(FsName.FromString("leaf"), new TestInode(108, sb), root, sb);
+        root.CacheChild(leaf, "test");
+
+        var firstParent = new Mount(sb, root);
+        var secondParent = new Mount(sb, root);
+        firstParent.Get();
+        secondParent.Get();
+        var first = new Mount(sb, root, leaf, firstParent);
+        var second = new Mount(sb, root);
+        first.Get();
+        second.Get();
+        second.Attach(leaf, secondParent);
+        Assert.Equal(2, leaf.DentryRefCount);
+        Assert.True(leaf.IsMounted);
+
+        var removed = reverse ? second : first;
+        var remaining = reverse ? first : second;
+        removed.Put(); // release path also detaches
+        Assert.True(leaf.IsMounted);
+        Assert.Equal(1, leaf.DentryRefCount);
+        Assert.Equal(0, VfsShrinker.DetachCachedSubtree(leaf));
+        Assert.True(leaf.IsHashed);
+        remaining.Detach();
+        remaining.Detach(); // idempotent
+        Assert.False(leaf.IsMounted);
+        Assert.Equal(0, leaf.DentryRefCount);
+        Assert.Equal(1, VfsShrinker.DetachCachedSubtree(leaf));
+        Assert.False(leaf.IsHashed);
+        remaining.Put();
+        firstParent.Put();
+        secondParent.Put();
     }
 
     private sealed class TestSuperBlock : SuperBlock

@@ -784,6 +784,12 @@ void CheckMemoryAddressBounds(EmuState* state) {
             assert(AArch64_RegRead(state, 32) == pc + 4);
         };
 
+        // Tagged accesses side-exit the compiled block and use normal memory replay.
+        std::fill_n(low.begin() + 16, width, 0);
+        run_once(2ULL << 56, (0xafULL << 56) | 16);
+        assert(AArch64_RegRead(state, 32) == pc + 16);
+        assert(std::equal(low.begin() + 16, low.begin() + 16 + width, low.begin()));
+
         // The tag would match an empty entry if it were zero-extended.
         check_fault(sentinel_address);
         check_fault(0xffff'ffff'ffff'f000);
@@ -977,6 +983,64 @@ void CheckVectorStructureFallback(EmuState* state) {
     assert(AArch64_RegRead(state, 73) == 0x1f1e1d1c1b1a1918);
 
     AArch64_MemUnmap(state, Data, PageBytes);
+    AArch64_MemUnmap(state, Pc, PageBytes);
+}
+
+void CheckIndexedSaturatingMultiplyFallback(EmuState* state) {
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    Put(code.data(), std::array{0x910004c6u,   // add x6, x6, #1
+                                0x910004e7u,   // add x7, x7, #1
+                                0x4f81c042u,   // sqdmulh v2.4s, v2.4s, v1.s[0]
+                                0x4f80d084u,   // sqrdmulh v4.4s, v4.4s, v0.s[0]
+                                0x91000508u,   // add x8, x8, #1
+                                0x14000000u}); // b .
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    CheckJitInstalled(state, Pc, 6, code.data(), 1);
+    state->arm->v[0] = {0x40000000, 0};
+    state->arm->v[1] = {0x80000000, 0};
+    state->arm->v[2] = {0xffffffff80000000, 0x7fffffff00000001};
+    state->arm->v[4] = {0x00000003fffffffd, 0x00000001ffffffff};
+    state->arm->fpsr = 1u << 1;
+    AArch64_RegWrite(state, 6, 0);
+    AArch64_RegWrite(state, 7, 0);
+    AArch64_RegWrite(state, 8, 0);
+    Run(state, Pc, 6);
+    assert(AArch64_RegRead(state, 32) == Pc + 20);
+    assert(AArch64_RegRead(state, 6) == 1 && AArch64_RegRead(state, 7) == 1 && AArch64_RegRead(state, 8) == 1);
+    assert(state->arm->v[2].lo == 0x000000017fffffff && state->arm->v[2].hi == 0x80000001ffffffff);
+    assert(state->arm->v[4].lo == 0x00000002ffffffff && state->arm->v[4].hi == 0x0000000100000000);
+    assert(state->arm->fpsr == ((1u << 27) | (1u << 1)));
+    AArch64_MemUnmap(state, Pc, PageBytes);
+}
+
+void CheckThreeSameSaturatingMultiplyFallback(EmuState* state) {
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    Put(code.data(), std::array{0x910004c6u,   // add x6, x6, #1
+                                0x910004e7u,   // add x7, x7, #1
+                                0x6e71b431u,   // sqrdmulh v17.8h, v1.8h, v17.8h (libhwui.so+0x33cde4)
+                                0x4ea3b442u,   // sqdmulh v2.4s, v2.4s, v3.4s
+                                0x7e65b484u,   // sqrdmulh h4, h4, h5
+                                0x91000508u,   // add x8, x8, #1
+                                0x14000000u}); // b .
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    CheckJitInstalled(state, Pc, 7, code.data(), 1);
+    state->arm->v[1] = {0x7fff0003fffd8000, 0x4000c00080000001};
+    state->arm->v[17] = {0x8000400040008000, 0x400040007fff4000};
+    state->arm->v[2] = {0xffffffff80000000, 0x00000003fffffffd};
+    state->arm->v[3] = {0x8000000080000000, 0x4000000040000000};
+    state->arm->v[4] = {0x8000800080000003, 0x8000800080008000};
+    state->arm->v[5] = {0x8000800080004000, 0x8000800080008000};
+    state->arm->fpsr = 1u << 1;
+    AArch64_RegWrite(state, 6, 0);
+    AArch64_RegWrite(state, 7, 0);
+    AArch64_RegWrite(state, 8, 0);
+    Run(state, Pc, 7);
+    assert(AArch64_RegRead(state, 32) == Pc + 24);
+    assert(AArch64_RegRead(state, 6) == 1 && AArch64_RegRead(state, 7) == 1 && AArch64_RegRead(state, 8) == 1);
+    assert(state->arm->v[17].lo == 0x80010002ffff7fff && state->arm->v[17].hi == 0x2000e00080010001);
+    assert(state->arm->v[2].lo == 0x000000017fffffff && state->arm->v[2].hi == 0x00000001fffffffe);
+    assert(state->arm->v[4].lo == 0x0002 && state->arm->v[4].hi == 0);
+    assert(state->arm->fpsr == ((1u << 27) | (1u << 1)));
     AArch64_MemUnmap(state, Pc, PageBytes);
 }
 
@@ -1560,6 +1624,8 @@ int main(int argc, char** argv) {
     CheckRegisterAndRefetch(state);
     CheckAtomicAndSystemFallback(state);
     CheckVectorStructureFallback(state);
+    CheckIndexedSaturatingMultiplyFallback(state);
+    CheckThreeSameSaturatingMultiplyFallback(state);
     CheckJitIntegerFlags(state);
     CheckJitFlagConsumers(state);
     CheckJitIntegerPairs(state);

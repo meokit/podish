@@ -7,7 +7,8 @@ internal enum SchedulerWorkItemKind
     WakeScheduler,
     DispatchSyncContextPost,
     DispatchSyncContextSend,
-    FinalizeTaskRetirement
+    FinalizeTaskRetirement,
+    CompleteAsyncSyscall
 }
 
 internal readonly struct SchedulerWorkItem
@@ -20,7 +21,8 @@ internal readonly struct SchedulerWorkItem
         SendOrPostCallback? callback = null,
         object? state = null,
         SyncContextSendRequest? sendRequest = null,
-        FiberTask.WaitToken waitToken = default)
+        FiberTask.WaitToken waitToken = default,
+        long asyncSyscallGeneration = 0)
     {
         Kind = kind;
         Context = context;
@@ -30,6 +32,7 @@ internal readonly struct SchedulerWorkItem
         State = state;
         SendRequest = sendRequest;
         WaitToken = waitToken;
+        AsyncSyscallGeneration = asyncSyscallGeneration;
     }
 
     public SchedulerWorkItemKind Kind { get; }
@@ -40,6 +43,7 @@ internal readonly struct SchedulerWorkItem
     public object? State { get; }
     public SyncContextSendRequest? SendRequest { get; }
     public FiberTask.WaitToken WaitToken { get; }
+    public long AsyncSyscallGeneration { get; }
 
     public static SchedulerWorkItem ResumeTask(FiberTask task)
     {
@@ -80,6 +84,12 @@ internal readonly struct SchedulerWorkItem
             callback: callback,
             state: state,
             sendRequest: request);
+    }
+
+    public static SchedulerWorkItem CompleteAsyncSyscall(FiberTask task, long generation)
+    {
+        return new SchedulerWorkItem(SchedulerWorkItemKind.CompleteAsyncSyscall, task, task,
+            asyncSyscallGeneration: generation);
     }
 
     public static SchedulerWorkItem FinalizeTaskRetirement(FiberTask task)

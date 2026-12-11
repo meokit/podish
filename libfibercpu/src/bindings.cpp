@@ -437,6 +437,8 @@ EmuState* X86_Clone(EmuState* parent, int share_mem) {
         state->interrupt_handlers[i] = parent->interrupt_handlers[i];
         state->interrupt_userdata[i] = parent->interrupt_userdata[i];
     }
+    state->syscall_frame_handler = parent->syscall_frame_handler;
+    state->syscall_frame_userdata = parent->syscall_frame_userdata;
     // Re-register hooks logic
     // We need to copy the internal C++ std::function hooks too?
     // 'state->hooks' is copy constructed from parent->hooks via `state->ctx = parent->ctx`?
@@ -1790,7 +1792,13 @@ void X86_SetMemHook(EmuState* state, MemHook hook, void* userdata) {
     }
 }
 
+void X86_SetSyscallFrameHook(EmuState* state, fiberish::SyscallFrameHandler hook, void* userdata) {
+    state->syscall_frame_handler = hook;
+    state->syscall_frame_userdata = hook ? userdata : nullptr;
+}
+
 void X86_SetInterruptHook(EmuState* state, uint8_t vector, fiberish::InterruptHandler hook, void* userdata) {
+    if (vector == 0x80) X86_SetSyscallFrameHook(state, nullptr, nullptr);
     state->interrupt_handlers[vector] = hook;
     state->interrupt_userdata[vector] = userdata;
 

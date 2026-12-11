@@ -1,0 +1,35 @@
+{
+  "expect": "error",
+  "imageStore": "/Users/jiangyiheng/repos/x86emu-android13/artifacts/fixtures/browser-image-v3",
+  "config": {
+    "version": 1,
+    "name": "P0 verify",
+    "imagePath": "/fixture/image.json",
+    "memoryMiB": 1536,
+    "orientation": "landscape",
+    "fps": 30
+  },
+  "result": {
+    "ok": false,
+    "error": "System.InvalidOperationException: Software display requires the guest Wayland HWC at '/vendor/lib64/hw/hwcomposer.podish.so', but it is absent from the merged image index of 'http://127.0.0.1:56760/fixture/image.json'. Build it with android/build-wayland-hwc.sh and append it as an overlay layer (or use the hardware/WebGPU display profile). The guest cannot select the Wayland compositor without it and would otherwise wait for a frame that can never arrive.\n   at Podish.Core.AndroidSoftwareDisplay.RequireHwc(IReadOnlyList`1 mergedIndex, String architecture, String imageJsonUrl)\n   at Podish.Browser.BrowserLayerRootfs.CreateRootFileSystemFactory(String, Int32 , Boolean , Boolean , Nullable`1 , Boolean )\n   at Podish.Browser.BrowserExports.StartStoredImage(String, Int32, Int32, Boolean, Boolean , Boolean , AndroidDeviceConfig , Int32 , Int64 )"
+  },
+  "startMs": 85.0,
+  "frames": 0,
+  "errors": [],
+  "contentReady": false,
+  "guestOutputTail": "",
+  "canvasStats": {
+    "width": 960,
+    "height": 540,
+    "uniqueColors": 1,
+    "samples": 5345,
+    "mean": [
+      0,
+      0,
+      0
+    ]
+  },
+  "pageErrors": [
+    "Failed to load resource: the server responded with a status of 404 (File not found)"
+  ]
+}

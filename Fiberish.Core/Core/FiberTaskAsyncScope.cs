@@ -182,7 +182,9 @@ internal sealed class FiberTaskAsyncScope
 internal sealed class TaskAsyncOperationHandle
 {
     private readonly Lock _gate = new();
-    private readonly List<ITaskAsyncRegistration> _registrations = [];
+    private ITaskAsyncRegistration? _firstRegistration;
+    private ITaskAsyncRegistration? _secondRegistration;
+    private List<ITaskAsyncRegistration>? _additionalRegistrations;
     private readonly FiberTaskAsyncScope _scope;
     private readonly FiberTask _task;
     private Action? _continuation;
@@ -222,12 +224,21 @@ internal sealed class TaskAsyncOperationHandle
                 return false;
             }
 
-            _registrations.Add(registration);
+            if (_firstRegistration == null)
+                _firstRegistration = registration;
+            else if (_secondRegistration == null)
+                _secondRegistration = registration;
+            else
+                (_additionalRegistrations ??= []).Add(registration);
             return true;
         }
     }
 
-    public bool TryComplete(WakeReason? reason)
+    internal void CompleteByEvent() => TryComplete(WakeReason.Event);
+    internal void CompleteBySignal() => TryComplete(WakeReason.Signal);
+    internal void CompleteByTimer() => TryComplete(WakeReason.Timer);
+
+    public bool TryComplete(WakeReason? reason, bool urgent = false)
     {
         if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
             return false;
@@ -237,10 +248,12 @@ internal sealed class TaskAsyncOperationHandle
 
         if (!_scope.IsTaskClosing() && continuation != null)
         {
-            if (reason.HasValue && Token.HasValue)
-                _task.TrySetWaitReason(Token.Value, reason.Value, false);
+            if (reason.HasValue && Token.HasValue &&
+                _task.TrySetWaitReason(Token.Value, reason.Value, false) && urgent &&
+                _task.CommonKernel.IsSchedulerThread)
+                _task.CommonKernel.NoteInteractiveWake(_task);
 
-            _task.CommonKernel.ScheduleContinuation(continuation, _task);
+            _task.CommonKernel.ScheduleContinuation(continuation, _task, urgent);
         }
 
         CompleteCore();
@@ -285,19 +298,33 @@ internal sealed class TaskAsyncOperationHandle
 
     private void CancelRegistrations()
     {
-        List<ITaskAsyncRegistration>? registrations = null;
+        ITaskAsyncRegistration? first;
+        ITaskAsyncRegistration? second;
+        List<ITaskAsyncRegistration>? additional;
         lock (_gate)
         {
-            if (_registrations.Count == 0) return;
-            registrations = _registrations.ToList();
-            _registrations.Clear();
+            first = _firstRegistration;
+            second = _secondRegistration;
+            additional = _additionalRegistrations;
+            _firstRegistration = null;
+            _secondRegistration = null;
+            _additionalRegistrations = null;
         }
 
-        foreach (var registration in registrations)
-        {
-            registration.Cancel();
-            registration.Dispose();
-        }
+        // Detach the registrations once and release them in insertion order,
+        // outside the lock. The terminal state prevents additional writes.
+        CancelRegistration(first);
+        CancelRegistration(second);
+        if (additional != null)
+            foreach (var registration in additional)
+                CancelRegistration(registration);
+    }
+
+    private static void CancelRegistration(ITaskAsyncRegistration? registration)
+    {
+        if (registration == null) return;
+        registration.Cancel();
+        registration.Dispose();
     }
 
     private void CompleteCore()

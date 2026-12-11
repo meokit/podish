@@ -59,7 +59,10 @@ public sealed class VirtualDaemonRuntime
             throw new InvalidOperationException(
                 $"Failed to bind virtual daemon '{Daemon.Name}' to '{Daemon.UnixPath}': rc={bindRc}");
 
-        var listenRc = inode.Listen(backlog);
+        // Record who listens so a connecting guest learns this daemon's identity from
+        // SO_PEERCRED, exactly as a local listener does.
+        var listenRc = inode.Listen(backlog,
+            new UnixCredentials(Task.Process.TGID, Task.Process.EUID, Task.Process.EGID));
         if (listenRc != 0)
             throw new InvalidOperationException(
                 $"Failed to listen virtual daemon '{Daemon.Name}' on '{Daemon.UnixPath}': rc={listenRc}");
@@ -164,14 +167,14 @@ public sealed class VirtualDaemonRuntime
             var logger = Scheduler.LoggerFactory.CreateLogger<VirtualDaemonRuntime>();
             try
             {
-                logger.LogInformation(
+                logger.LogInformationDeferred(
                     "Virtual daemon exiting name={Name} pid={Pid} ppid={ParentPid} exitCode={ExitCode}",
-                    Daemon.Name, Process.TGID, Process.PPID, exitCode);
+                    $"{Daemon.Name}{Process.TGID}{Process.PPID}{exitCode}");
                 Daemon.OnStop(CreateContext(Task));
             }
             finally
             {
-                logger.LogDebug("Virtual daemon finalize exit name={Name} pid={Pid}", Daemon.Name, Process.TGID);
+                logger.LogDebugDeferred("Virtual daemon finalize exit name={Name} pid={Pid}", $"{Daemon.Name}{Process.TGID}");
                 SyscallManager.FinalizeProcessExit(Task, exitCode, false, 0, false);
             }
         }, Task);

@@ -420,6 +420,7 @@ bool VectorLaneBoundaries() {
         Vector128 right;
         uint64_t expected;
         uint32_t flags;
+        uint64_t expected_hi = 0;
     };
     constexpr Case cases[]{
         // A D-width pair uses the low halves of both sources, in operand order.
@@ -427,6 +428,11 @@ bool VectorLaneBoundaries() {
         // SQADD only raises QC for saturation within the active lanes.
         {0x0e220c20, {1, 0x7f}, {2, 1}, 3, 0},
         {0x0e220c20, {0x7f, 0}, {1, 0}, 0x7f, qc},
+        // Halving operations keep the carry or borrow before shifting and clear inactive lanes.
+        {0x2e220420, {0xff807f0380010200, 1}, {0xff81800501020001, 2}, 0xff807f0440010100, 0},
+        {0x0e220420, {0xff807f0380010200, 1}, {0xff81800501020001, 2}, 0xff80ff04c0010100, 0},
+        {0x6e221420, {0xff807f0380010200, 255}, {0xff81800501020001, 254}, 0xff81800441020101, 0, 255},
+        {0x2e622420, {0xff807f0380010200, 1}, {0xff81800501020001, 2}, 0xffffff7f3f7f00ff, 0},
         // URSHR by the lane width rounds from the top bit.
         {0x2f082420, {0xff80017f00ff8055, 0}, {}, 0x0101000000010100, 0},
         // SRSHL rounds INT32_MAX without overflowing, and clears an overshifted lane.
@@ -434,7 +440,92 @@ bool VectorLaneBoundaries() {
         // Pairwise long signed and unsigned add and optional accumulation.
         {0x0e202820, {0x02fe0003017f80ff, 0}, {}, 0x000000030080ff7f, 0}, // saddlp v0.4h, v1.8b
         {0x2e202820, {0x02fe0003017f80ff, 0}, {}, 0x010000030080017f, 0}, // uaddlp v0.4h, v1.8b
+        {0x0e206820, {0x02fe0003017f80ff, 0}, {}, 0xa7a6a5a7a422a11f, 0}, // sadalp v0.4h, v1.8b
         {0x2e206820, {0x02fe0003017f80ff, 0}, {}, 0xa8a6a5a7a422a31f, 0}, // uadalp v0.4h, v1.8b
+        // PMULL and PMULL2 multiply polynomials from opposite source halves.
+        {0x0e22e020,
+         {0x0303030303030303, 0x8080808080808080},
+         {0x0303030303030303, 0x8080808080808080},
+         0x0005000500050005,
+         0,
+         0x0005000500050005},
+        {0x4e22e020,
+         {0x0303030303030303, 0x8080808080808080},
+         {0x0303030303030303, 0x8080808080808080},
+         0x4000400040004000,
+         0,
+         0x4000400040004000},
+        // FABD clears inactive scalar lanes and takes the absolute value of each difference.
+        {0x7ea2d420, {0xffffffff3f800000, UINT64_MAX}, {0xffffffff40400000, UINT64_MAX}, 0x40000000, 0},
+        {0x7ee2d420, {0x3ff0000000000000, UINT64_MAX}, {0x4008000000000000, UINT64_MAX}, 0x4000000000000000, 0},
+        {0x2ea2d420, {0x404000003f800000, UINT64_MAX}, {0x3f80000040400000, UINT64_MAX}, 0x4000000040000000, 0},
+        // Floating-point compare with zero treats signed zeros equally; ordered comparisons signal on NaNs.
+        {0x4ea0c820, {0xbf8000003f800000, 0x7fc0000080000000}, {}, 0x00000000ffffffff, 1},
+        {0x6ea0c820, {0xbf8000003f800000, 0x7fc0000080000000}, {}, 0x00000000ffffffff, 1, 0x00000000ffffffff},
+        {0x4ea0d820, {0x0000000080000000, 0x7fc000007f800001}, {}, UINT64_MAX, 1},
+        {0x4ea0d820, {0x0000000080000000, 0x7fc000003f800000}, {}, UINT64_MAX, 0},
+        {0x6ea0d820, {0xbf8000003f800000, 0x7fc0000080000000}, {}, 0xffffffff00000000, 1, 0x00000000ffffffff},
+        {0x4ea0e820, {0xbf8000003f800000, 0x7fc0000080000000}, {}, 0xffffffff00000000, 1},
+        {0x4ee0e820, {0xbff0000000000000, 0x8000000000000000}, {}, UINT64_MAX, 0},
+        {0x7ea0c820, {0x7f80000180000000, UINT64_MAX}, {}, 0x00000000ffffffff, 0},
+        // FRINT rounds +/-2.5, with ties-to-even, away, or directional rounding as encoded.
+        {0x4e218820, {0xc020000040200000, 0}, {}, 0xc000000040000000, 0},
+        {0x0e219820, {0xc020000040200000, UINT64_MAX}, {}, 0xc040000040000000, 0},
+        {0x0ea18820, {0xc020000040200000, UINT64_MAX}, {}, 0xc000000040400000, 0},
+        {0x4ea19820, {0xc020000040200000, 0}, {}, 0xc000000040000000, 0},
+        {0x6e218820, {0xc020000040200000, 0}, {}, 0xc040000040400000, 0},
+        {0x6e219820, {0xc020000040200000, 0}, {}, 0xc000000040000000, 16},
+        {0x6ea19820, {0xc020000040200000, 0}, {}, 0xc000000040000000, 0},
+        // Float-to-integer conversions use the instruction's rounding mode and saturate invalid lanes.
+        {0x6e21a820, {0xbf000000bfc00000, 0x402000003fc00000}, {}, 0, 17, 0x0000000200000002},
+        {0x4ea1a820, {0x40200000c0200000, 0}, {}, 0x00000003fffffffe, 16},
+        {0x4e21b820, {0x40200000c0200000, 0}, {}, 0x00000002fffffffd, 16},
+        {0x4e21c820, {0x40200000c0200000, 0}, {}, 0x00000003fffffffd, 16},
+        {0x6e61a820, {0x4004000000000000, 0x400c000000000000}, {}, 2, 16, 4},
+        {0x7e21a820, {0xffffffff3fc00000, UINT64_MAX}, {}, 2, 16},
+        // FCVTL/FCVTN use FP conversion rules and select or preserve the correct register half.
+        {0x0e617820, {0xc00000003fc00000, UINT64_MAX}, {}, 0x3ff8000000000000, 0, 0xc000000000000000},
+        {0x4e617820, {UINT64_MAX, 0x7f80000180000000}, {}, 0x8000000000000000, 1, 0x7ff8000020000000},
+        {0x4e217820, {UINT64_MAX, 0x8000c00040003c00}, {}, 0x400000003f800000, 0, 0x80000000c0000000},
+        {0x0e616820, {0x3ff8000000000000, 0xc000000000000000}, {}, 0xc00000003fc00000, 0},
+        {0x4e616820, {0x3ff8000000000000, 0xc000000000000000}, {}, dest.lo, 0, 0xc00000003fc00000},
+        {0x4e216820, {0x400000003f800000, 0x80000000c0000000}, {}, dest.lo, 0, 0x8000c00040003c00},
+        // Vector fixed-point conversions apply the binary scale separately to each lane.
+        {0x4f30fc20, {0xbf4000003fc00000, 0}, {}, 0xffff400000018000, 0},
+        {0x6f40fc20, {0x3fd0000000000000, 0xbfd0000000000000}, {}, 0x4000000000000000, 1},
+        {0x0f3fe420, {0xfffffffd00000003, UINT64_MAX}, {}, 0xbfc000003fc00000, 0},
+        {0x6f20e420, {0x4000000080000000, 0}, {}, 0x3e8000003f000000, 0},
+        {0x5f40fc20, {0xbfd0000000000000, UINT64_MAX}, {}, 0xc000000000000000, 0},
+        // SHLL takes the low half; SHLL2 takes the high half.
+        {0x2ea13820, {0x0123456789abcdef, UINT64_MAX}, {}, 0x89abcdef00000000, 0, 0x0123456700000000},
+        {0x6e613820, {UINT64_MAX, 0x4444333322221111}, {}, 0x2222000011110000, 0, 0x4444000033330000},
+        // Indexed integer MUL reads the selected lane and truncates each result to the lane width.
+        {0x0fa28020, {0x00000002ffffffff, UINT64_MAX}, {0x0000000300000000, 0}, 0x00000006fffffffd, 0},
+        {0x4f728820,
+         {0x0004000300020001, 0x0008000700060005},
+         {0, 0x0003000000000000},
+         0x000c000900060003,
+         0,
+         0x001800150012000f},
+        // Indexed widening multiplication uses the selected source half and extends each operand.
+        {0x2f42a020,
+         {0xffff800000020001, UINT64_MAX},
+         {0x000000000000ffff, 0},
+         0x0001fffe0000ffff,
+         0,
+         0xfffe00017fff8000},
+        {0x6f72a820,
+         {UINT64_MAX, 0x0008000700060005},
+         {0, 0x0003000000000000},
+         0x000000120000000f,
+         0,
+         0x0000001800000015},
+        {0x4fa2a820,
+         {UINT64_MAX, 0x7ffffffffffffffe},
+         {0, 0x8000000000000000},
+         0x0000000100000000,
+         0,
+         0xc000000080000000},
         // TBX wraps the table registers from v31 to v0, also the destination.
         {0x0e0233e0, {}, {0x1403ff201f100f00, 0}, 0xa413a5a4e7a01f10, 0},
     };
@@ -449,9 +540,14 @@ bool VectorLaneBoundaries() {
         state.v[2] = test.right;
         state.v[31] = table;
         state.fpsr = 2; // DZC stays sticky.
-        if (Run(state, memory, 2).reason != Stop::Breakpoint || state.v[0].lo != test.expected || state.v[0].hi ||
-            state.fpsr != (2 | test.flags))
+        const auto result = Run(state, memory, 2);
+        if (result.reason != Stop::Breakpoint || state.v[0].lo != test.expected || state.v[0].hi != test.expected_hi ||
+            state.fpsr != (2 | test.flags)) {
+            std::fprintf(stderr, "SIMD word 0x%08x: stop=%u, result=%016llx:%016llx, FPSR=%x\n", test.word,
+                         unsigned(result.reason), static_cast<unsigned long long>(state.v[0].hi),
+                         static_cast<unsigned long long>(state.v[0].lo), state.fpsr);
             return false;
+        }
     }
     return true;
 }
@@ -459,6 +555,9 @@ bool VectorLaneBoundaries() {
 bool VectorMultiplyByElement() {
     using namespace fiberish::aarch64::detail;
     constexpr Vector128 SingleInput{0x40800000c0000000, 0xc10000003f800000}; // -2, 4, 1, -8
+    constexpr Vector128 HalfwordInput{0x7fff0000fffe8000, 0x0004fffd0002ffff};
+    constexpr Vector128 WordAccumulator{0xffffffff00000002, 0x80000000ffffffff};
+    constexpr Vector128 WordInput{0x7fffffff80000000, 0x00000002ffffffff};
     struct Case {
         uint32_t word;
         Vector128 left;
@@ -466,6 +565,7 @@ bool VectorMultiplyByElement() {
         Vector128 result;
         uint32_t fpcr = 0;
         uint32_t fpsr = 0;
+        Vector128 accumulator{};
     };
     constexpr Case cases[] = {
         // GCC libtimevar call site, with destination equal to the first source.
@@ -485,7 +585,12 @@ bool VectorMultiplyByElement() {
         {0x4f9f9820,
          SingleInput,
          {0, 0x000000003f000000},
-         {0x40000000bf800000, 0xc08000003f000000}}, // fmul v0.4s, v1.4s, v31.s[2]
+         {0x40000000bf800000, 0xc08000003f000000}},                          // fmul v0.4s, v1.4s, v31.s[2]
+        {0x5fa29820, SingleInput, {0, 0x4000000000000000}, {0xc0800000, 0}}, // fmul s0, s1, v2.s[3]
+        {0x5fc29820,
+         {0x4000000000000000, 0x4010000000000000},
+         {0, 0x3fe0000000000000},
+         {0x3ff0000000000000, 0}}, // fmul d0, d1, v2.d[1]
         {0x4f829020,
          SingleInput,
          {0x7f800001, 0},
@@ -498,6 +603,114 @@ bool VectorMultiplyByElement() {
          {0x3f8000013f800003, 0},
          1u << 22,
          FPInexact}, // Positive rounding mode for a product just above its nearest result.
+        {0x4f931031,
+         SingleInput,
+         {0x40400000, 0},
+         {0x41100000bf800000, 0xc000000000000000},
+         0,
+         0,
+         {0xc040000040a00000, 0x41b00000c0400000}}, // fmla v17.4s, v1.4s, v19.s[0] from libhwui.
+        {0x4f805020,
+         SingleInput,
+         {0x4040000040000000, 0x40a0000040800000},
+         {0xc0a0000040c00000, 0x41a8000040000000}}, // fmls v0.4s, v1.4s, v0.s[0].
+        {0x5f821820,
+         {0x3f800001, 0},
+         {0, 0x3f800001},
+         {0x28800000, 0},
+         0,
+         0,
+         {0xbf800002, UINT64_MAX}}, // Cancellation shows that the product is rounded only after accumulation.
+        // The indexed SMLAL/SMLAL2 pair from Android RenderThread uses a negative halfword factor.
+        {0x0f602313,
+         HalfwordInput,
+         {0x0000fffd00000000, 0},
+         {0x0000000500018002, 0x7ffe8003ffffffff},
+         0,
+         0,
+         WordAccumulator},
+        {0x4f602314,
+         HalfwordInput,
+         {0x0000fffd00000000, 0},
+         {0xfffffff900000005, 0x7ffffff400000008},
+         0,
+         0,
+         WordAccumulator},
+        // Indexed widening subtraction: signed/unsigned, low/high source halves.
+        // Use a negative signed halfword factor and wrapping accumulators.
+        {0x0f5062a6,
+         HalfwordInput,
+         {0xfffd0000, 0},
+         {0xfffffff9fffe8002, 0x80017ffdffffffff},
+         0,
+         0,
+         WordAccumulator}, // SMLSL v6.4s, v21.4h, v0.h[1].
+        {0x0f526020, HalfwordInput, {0xfffd0000, 0}, {0xfffffff9fffe8002, 0x80017ffdffffffff}, 0, 0, WordAccumulator},
+        {0x4f726820,
+         HalfwordInput,
+         {0, 0xfffd000000000000},
+         {0x00000005ffffffff, 0x8000000cfffffff6},
+         0,
+         0,
+         WordAccumulator},
+        {0x2f526020, HalfwordInput, {0xfffd0000, 0}, {0x0004fff980018002, 0x00027ffdffffffff}, 0, 0, WordAccumulator},
+        {0x6f726820,
+         HalfwordInput,
+         {0, 0xfffd000000000000},
+         {0xfffe00050003ffff, 0x7ffc000c0005fff6},
+         0,
+         0,
+         WordAccumulator},
+        {0x0fbf6820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0xbfffffffffffffff, 0xbfffffff80000000},
+         0,
+         0,
+         {UINT64_MAX, 0x8000000000000000}},
+        {0x4fbf6820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0xffffffff7fffffff, 0x8000000100000000},
+         0,
+         0,
+         {UINT64_MAX, 0x8000000000000000}},
+        {0x2fbf6820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0xbfffffffffffffff, 0x4000000080000000},
+         0,
+         0,
+         {UINT64_MAX, 0x8000000000000000}},
+        {0x6fbf6820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0x800000007fffffff, 0x7fffffff00000000},
+         0,
+         0,
+         {UINT64_MAX, 0x8000000000000000}},
+        {0x2f522020,
+         HalfwordInput,
+         {0xfffd0000, 0},
+         {0xfffb00057ffe8002, 0xfffd8003ffffffff},
+         0,
+         0,
+         WordAccumulator}, // UMLAL.
+        // Both word forms index v31.s[3] and add modulo 2^64.
+        {0x0fbf2820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0x3fffffffffffffff, 0x4000000080000000},
+         0,
+         0,
+         {UINT64_MAX, 0x8000000000000000}},
+        {0x4fbf2820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0x000000007fffffff, 0xffffffff00000000},
+         0,
+         0,
+         {UINT64_MAX, 0}},
     };
     constexpr Vector128 Initial{0x1111222233334444, 0x5555666677778888};
     Backing backing;
@@ -510,17 +723,29 @@ bool VectorMultiplyByElement() {
             State state{};
             state.pc = Base;
             state.v.fill(Initial);
+            state.v[Field(test.word, 0, 5)] = test.accumulator;
             state.v[Field(test.word, 5, 5)] = test.left;
-            state.v[Field(test.word, 16, 5)] = test.right;
+            // For halfword indexed widening forms, M encodes the lane, not the register.
+            const auto rm = Field(test.word, 16, 5);
+            const auto opcode = Field(test.word, 12, 4);
+            const bool halfword_widen = Field(test.word, 22, 2) == 1 && (opcode == 2 || opcode == 6 || opcode == 10);
+            state.v[halfword_widen ? rm & 15 : rm] = test.right;
             state.fpcr = test.fpcr;
             state.fpsr = FPDivZero;
             const auto run = Run(state, memory, 2);
             const auto result = state.v[Field(test.word, 0, 5)];
             if (run.reason != Stop::Breakpoint || result.lo != test.result.lo || result.hi != test.result.hi ||
-                state.fpcr != test.fpcr || state.fpsr != (FPDivZero | test.fpsr))
+                state.fpcr != test.fpcr || state.fpsr != (FPDivZero | test.fpsr)) {
+                std::fprintf(
+                    stderr, "indexed multiply %08x cached=%d stop=%d actual=%016llx:%016llx expected=%016llx:%016llx\n",
+                    test.word, cached, int(run.reason), (unsigned long long)result.hi, (unsigned long long)result.lo,
+                    (unsigned long long)test.result.hi, (unsigned long long)test.result.lo);
                 return false;
+            }
         }
-        for (const uint32_t word : {0x0fc29000u, 0x4fe29000u, 0x4f029000u, 0x5fc29000u, 0x6fc29000u}) {
+        for (const uint32_t word :
+             {0x0fc29000u, 0x4fe29000u, 0x4f029000u, 0x1f829000u, 0x5fe29000u, 0x6fc29000u, 0x0f202313u, 0x0fe02313u,
+              0x0f126020u, 0x0fd26020u, 0x4f01c042u, 0x4fc1d042u, 0x1f81c042u}) {
             backing.Code(Base, {word});
             State state{};
             state.pc = Base;
@@ -530,6 +755,364 @@ bool VectorMultiplyByElement() {
             if (run.reason != Stop::Undefined || run.executed || state.pc != Base || state.v[0].lo != Initial.lo ||
                 state.v[0].hi != Initial.hi || state.fpsr != FPDivZero)
                 return false;
+        }
+    }
+    return true;
+}
+
+bool VectorSaturatingDoublingMultiplyByElement() {
+    using namespace fiberish::aarch64::detail;
+    constexpr uint32_t CumulativeSaturation = 1u << 27;
+    constexpr Vector128 Halfwords{0x7fff0001ffff8000, 0x0002fffe0003fffd};
+    constexpr Vector128 HalfwordMinimumAtLane7{0, 0x8000000000000000};
+    constexpr Vector128 HalfAtLane3{0, 0x4000000000000000};
+    constexpr Vector128 Ties{0x00000003fffffffd, 0x00000001ffffffff};
+    struct Case {
+        uint32_t word;
+        Vector128 left;
+        Vector128 right;
+        Vector128 truncated;
+        Vector128 rounded;
+        uint32_t initial_fpsr;
+        uint32_t final_fpsr;
+    };
+    constexpr Case cases[] = {
+        // libhwui instructions, with destination equal to the first source.
+        {0x4f81c042,
+         {0xffffffff80000000, 0x7fffffff00000001},
+         {0x80000000, 0},
+         {0x000000017fffffff, 0x80000001ffffffff},
+         {0x000000017fffffff, 0x80000001ffffffff},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        {0x4f80c084,
+         Ties,
+         {0x40000000, 0},
+         {0x00000001fffffffe, 0x00000000ffffffff},
+         {0x00000002ffffffff, 0x0000000100000000},
+         FPDivZero,
+         FPDivZero},
+        {0x0fbfc820, Ties, HalfAtLane3, {0x00000001fffffffe, 0}, {0x00000002ffffffff, 0}, FPDivZero, FPDivZero},
+        {0x0f7fc820,
+         Halfwords,
+         HalfwordMinimumAtLane7,
+         {0x8001ffff00017fff, 0},
+         {0x8001ffff00017fff, 0},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        {0x4f7fc820,
+         Halfwords,
+         HalfwordMinimumAtLane7,
+         {0x8001ffff00017fff, 0xfffe0002fffd0003},
+         {0x8001ffff00017fff, 0xfffe0002fffd0003},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        {0x5f7fc820,
+         Halfwords,
+         HalfwordMinimumAtLane7,
+         {0x7fff, 0},
+         {0x7fff, 0},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        {0x5fbfc820,
+         Ties,
+         HalfAtLane3,
+         {0xfffffffe, 0},
+         {0xffffffff, 0},
+         FPDivZero | CumulativeSaturation,
+         FPDivZero | CumulativeSaturation},
+    };
+    Backing backing;
+    for (bool cached : {false, true}) {
+        auto memory = backing.Callbacks();
+        if (!cached)
+            memory.executable_page = nullptr;
+        for (const auto& test : cases) {
+            for (bool round : {false, true}) {
+                const auto word = test.word | (round ? 0x1000 : 0);
+                backing.Code(Base, {word, 0xd4200000});
+                State state{};
+                state.pc = Base;
+                state.fpsr = test.initial_fpsr;
+                state.v.fill({UINT64_MAX, UINT64_MAX});
+                state.v[Field(word, 5, 5)] = test.left;
+                state.v[Field(word, 16, Field(word, 22, 2) == 1 ? 4 : 5)] = test.right;
+                const auto run = Run(state, memory, 2);
+                const auto result = state.v[Field(word, 0, 5)];
+                const auto expected = round ? test.rounded : test.truncated;
+                if (run.reason != Stop::Breakpoint || result.lo != expected.lo || result.hi != expected.hi ||
+                    state.fpsr != test.final_fpsr)
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool VectorSaturatingDoublingMultiplyThreeSame() {
+    using namespace fiberish::aarch64::detail;
+    constexpr uint32_t CumulativeSaturation = 1u << 27;
+    struct Case {
+        uint32_t word;
+        Vector128 left;
+        Vector128 right;
+        Vector128 truncated;
+        Vector128 rounded;
+        uint32_t initial_fpsr;
+        uint32_t final_fpsr;
+    };
+    constexpr Case cases[] = {
+        // Exact libhwui.so+0x33cde4 encoding (with U=0 -> SQDMULH, U=1 -> SQRDMULH):
+        // sq(r)dmulh v17.8h, v1.8h, v17.8h
+        {0x4e71b431,
+         {0x7fff0003fffd8000, 0x4000c00080000001},
+         {0x8000400040008000, 0x400040007fff4000},
+         {0x80010001fffe7fff, 0x2000e00080010000},
+         {0x80010002ffff7fff, 0x2000e00080010001},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        // 4H: inactive upper lanes contain INT_MIN * INT_MIN and must not set QC.
+        {0x0e61b402,
+         {0x0003fffd0001ffff, 0x8000800080008000},
+         {0x4000400040004000, 0x8000800080008000},
+         {0x0001fffe0000ffff, 0},
+         {0x0002ffff00010000, 0},
+         FPDivZero,
+         FPDivZero},
+        // 2S: inactive upper lanes contain INT_MIN * INT_MIN and must not set QC.
+        {0x0ea1b402,
+         {0x00000003fffffffd, 0x8000000080000000},
+         {0x4000000040000000, 0x8000000080000000},
+         {0x00000001fffffffe, 0},
+         {0x00000002ffffffff, 0},
+         FPDivZero,
+         FPDivZero},
+        // 4S with saturation in lane 0 and rounding ties in upper lanes.
+        {0x4ea1b402,
+         {0xffffffff80000000, 0x00000003fffffffd},
+         {0x8000000080000000, 0x4000000040000000},
+         {0x000000017fffffff, 0x00000001fffffffe},
+         {0x000000017fffffff, 0x00000002ffffffff},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        // Scalar H without saturation (inactive lanes have INT_MIN * INT_MIN).
+        {0x5e61b402,
+         {0x8000800080000003, 0x8000800080008000},
+         {0x8000800080004000, 0x8000800080008000},
+         {0x0001, 0},
+         {0x0002, 0},
+         FPDivZero,
+         FPDivZero},
+        // Scalar H with saturation in lane 0.
+        {0x5e61b402,
+         {0x0001000100018000, 0},
+         {0x0001000100018000, 0},
+         {0x7fff, 0},
+         {0x7fff, 0},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        // Scalar S without saturation (inactive lanes have INT_MIN * INT_MIN).
+        {0x5ea1b402,
+         {0x80000000fffffffd, 0x8000000080000000},
+         {0x8000000040000000, 0x8000000080000000},
+         {0xfffffffe, 0},
+         {0xffffffff, 0},
+         FPDivZero,
+         FPDivZero},
+        // Scalar S with saturation in lane 0.
+        {0x5ea1b402,
+         {0x0000000180000000, 0},
+         {0x0000000180000000, 0},
+         {0x7fffffff, 0},
+         {0x7fffffff, 0},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+    };
+    Backing backing;
+    for (bool cached : {false, true}) {
+        auto memory = backing.Callbacks();
+        if (!cached)
+            memory.executable_page = nullptr;
+        for (const auto& test : cases) {
+            for (bool round : {false, true}) {
+                const auto word = test.word | (round ? 0x20000000u : 0u);
+                backing.Code(Base, {word, 0xd4200000});
+                State state{};
+                state.pc = Base;
+                state.fpsr = test.initial_fpsr;
+                state.v.fill({UINT64_MAX, UINT64_MAX});
+                state.v[Field(word, 5, 5)] = test.left;
+                state.v[Field(word, 16, 5)] = test.right;
+                const auto run = Run(state, memory, 2);
+                const auto result = state.v[Field(word, 0, 5)];
+                const auto expected = round ? test.rounded : test.truncated;
+                if (run.reason != Stop::Breakpoint || result.lo != expected.lo || result.hi != expected.hi ||
+                    state.fpsr != test.final_fpsr)
+                    return false;
+            }
+        }
+        // Reserved/undefined encodings: size=0 (B), size=3 (D), and unallocated Q=0 scalar forms
+        // (note 0x1e61b402 is valid FP FCCMP, not AdvSIMD scalar).
+        for (uint32_t bad :
+             {0x0e21b402u, 0x2e21b402u, 0x4e21b402u, 0x6e21b402u, 0x0ee1b402u, 0x2ee1b402u, 0x4ee1b402u, 0x6ee1b402u,
+              0x5e21b402u, 0x7e21b402u, 0x5ee1b402u, 0x7ee1b402u, 0x3e61b402u, 0x1ea1b402u, 0x3ea1b402u}) {
+            backing.Code(Base, {bad, 0xd4200000});
+            State state{};
+            state.pc = Base;
+            const auto run = Run(state, memory, 2);
+            if (run.reason != Stop::Undefined || state.pc != Base)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool VectorSaturatingShiftNarrow() {
+    using namespace fiberish::aarch64::detail;
+    constexpr uint32_t QC = 1u << 27;
+    constexpr Vector128 Initial{0x0123456789abcdef, 0xfedcba9876543210};
+    struct Operation {
+        const char* name;
+        uint32_t encoding;
+        bool source_unsigned, dest_unsigned, round;
+    };
+    constexpr Operation operations[] = {
+        {"SQSHRN", 0x0f009400, false, false, false}, {"SQRSHRN", 0x0f009c00, false, false, true},
+        {"UQSHRN", 0x2f009400, true, true, false},   {"UQRSHRN", 0x2f009c00, true, true, true},
+        {"SQSHRUN", 0x2f008400, false, true, false}, {"SQRSHRUN", 0x2f008c00, false, true, true},
+    };
+    // Independent widened arithmetic reference: addition before the
+    // shift cannot overflow, including unsigned 64-bit source values.
+    const auto expected_lane = [](const Operation& operation, uint64_t raw, unsigned width, unsigned shift,
+                                  uint32_t& fpsr) -> uint64_t {
+        const auto source_modulus = __int128_t{1} << (2 * width);
+        auto value = __int128_t(raw);
+        if (!operation.source_unsigned && value >= source_modulus / 2)
+            value -= source_modulus;
+        const auto divisor = __int128_t{1} << shift;
+        if (operation.round)
+            value += divisor / 2;
+        // Mathematical floor division, independently of host arithmetic right shift.
+        value = value < 0 ? (value - (divisor - 1)) / divisor : value / divisor;
+        const auto bound = __int128_t{1} << (width - !operation.dest_unsigned);
+        const auto min = operation.dest_unsigned ? __int128_t{0} : -bound;
+        const auto max = bound - 1;
+        if (value < min || value > max)
+            fpsr |= QC;
+        return uint64_t(std::clamp(value, min, max)) & ((uint64_t{1} << width) - 1);
+    };
+    const auto insert_lane = [](Vector128& v, unsigned width, unsigned i, uint64_t lane) {
+        const unsigned bit = i * width;
+        auto& half = bit < 64 ? v.lo : v.hi;
+        const auto mask = UINT64_MAX >> (64 - width);
+        const unsigned offset = bit % 64;
+        half = (half & ~(mask << offset)) | ((lane & mask) << offset);
+    };
+
+    Backing backing;
+    for (bool cached : {false, true}) {
+        auto memory = backing.Callbacks(cached);
+        const auto check = [&](const Operation& operation, uint32_t word, unsigned width, unsigned shift,
+                               Vector128 source, bool scalar, bool upper, uint32_t initial_fpsr) {
+            backing.Code(Base, {word, 0xd4200000});
+            State state{};
+            state.pc = Base;
+            state.fpsr = initial_fpsr;
+            state.v[0] = Initial;
+            const unsigned rn = (word >> 5) & 31;
+            state.v[rn] = source;
+            Vector128 expected{upper ? state.v[0].lo : 0, 0};
+            uint32_t expected_fpsr = initial_fpsr;
+            const unsigned lanes = scalar ? 1 : 64 / width;
+            const unsigned offset = upper ? 64 / width : 0;
+            const unsigned source_width = width * 2;
+            for (unsigned i = 0; i < lanes; ++i) {
+                const unsigned bit = i * source_width;
+                const auto raw =
+                    ((bit < 64 ? source.lo : source.hi) >> (bit % 64)) & (UINT64_MAX >> (64 - source_width));
+                insert_lane(expected, width, offset + i, expected_lane(operation, raw, width, shift, expected_fpsr));
+            }
+            const auto run = Run(state, memory, 2);
+            if (run.reason != Stop::Breakpoint || state.v[0].lo != expected.lo || state.v[0].hi != expected.hi ||
+                state.fpsr != expected_fpsr ||
+                (rn != 0 && (source.lo != state.v[rn].lo || source.hi != state.v[rn].hi))) {
+                std::fprintf(stderr,
+                             "%s %08x cached=%d stop=%d actual=%016llx:%016llx FPSR=%08x "
+                             "expected=%016llx:%016llx FPSR=%08x\n",
+                             operation.name, word, cached, int(run.reason), (unsigned long long)state.v[0].hi,
+                             (unsigned long long)state.v[0].lo, state.fpsr, (unsigned long long)expected.hi,
+                             (unsigned long long)expected.lo, expected_fpsr);
+                return false;
+            }
+            return true;
+        };
+        // Exact STK instruction: destination, source v21, shift and lane shape.
+        if (!check(operations[1], 0x0f0e9ea0, 8, 2, {0x7fff8000fffe0002, 0x0200fe0001fefffe}, false, false, FPDivZero))
+            return false;
+
+        for (const auto& operation : operations)
+            for (const unsigned width : {8u, 16u, 32u})
+                for (unsigned shift = 1; shift <= width; ++shift) {
+                    const uint64_t source_mask = UINT64_MAX >> (64 - 2 * width);
+                    const uint64_t source_sign = uint64_t{1} << (2 * width - 1);
+                    const uint64_t half = uint64_t{1} << (shift - 1);
+                    const uint64_t bound = uint64_t{1} << (width - !operation.dest_unsigned);
+                    // Extrema, half-way ties (both signs), exact thresholds
+                    // and each side of a rounding-dependent saturation boundary.
+                    const uint64_t values[]{
+                        0,
+                        1,
+                        source_mask,
+                        source_sign,
+                        source_sign - 1,
+                        half - 1,
+                        half,
+                        half + 1,
+                        0 - half - 1,
+                        0 - half,
+                        0 - half + 1,
+                        ((bound - 1) << shift),
+                        (bound << shift) - half - 1,
+                        (bound << shift) - half,
+                        0 - (bound << shift),
+                        0 - (bound << shift) - half - 1,
+                    };
+                    for (unsigned shape = 0; shape < 3; ++shape) {
+                        const bool scalar = shape == 2;
+                        const bool upper = shape == 1;
+                        const uint32_t base = operation.encoding | ((2 * width - shift) << 16) |
+                                              (shape ? 0x40000000 : 0) | (scalar ? 0x10000000 : 0);
+                        for (unsigned pattern = 0; pattern < std::size(values); ++pattern) {
+                            Vector128 source{};
+                            for (unsigned lane = 0; lane < 64 / width; ++lane)
+                                insert_lane(source, 2 * width, lane,
+                                            values[(pattern + lane) % std::size(values)] & source_mask);
+                            // Scalar must ignore a saturating high source lane and
+                            // clear the destination above the single narrow element.
+                            for (unsigned rn : {0u, 1u})
+                                if (!check(operation, base | (rn << 5), width, shift, source, scalar, upper,
+                                           FPDivZero | (pattern % 2 ? QC : 0)))
+                                    return false;
+                        }
+                    }
+                }
+
+        // immh=0 and immh=1000 are invalid for narrow shifts. Some even
+        // opcodes with immh=0 in the vector class alias valid modified
+        // immediates, so test the explicitly reserved encodings only.
+        for (const uint32_t word : {0x0f069ea0u, 0x2f008c20u, 0x5f009420u, 0x0f409420u, 0x7f409c20u}) {
+            backing.Code(Base, {word});
+            State state{};
+            state.pc = Base;
+            state.v[0] = Initial;
+            state.fpsr = FPDivZero;
+            const auto run = Run(state, memory, 1);
+            if (run.reason != Stop::Undefined || run.executed || state.pc != Base || state.v[0].lo != Initial.lo ||
+                state.v[0].hi != Initial.hi || state.fpsr != FPDivZero) {
+                std::fprintf(stderr, "reserved narrow-shift encoding %08x cached=%d stop=%d\n", word, cached,
+                             int(run.reason));
+                return false;
+            }
         }
     }
     return true;
@@ -2729,7 +3312,14 @@ int main() {
 #endif
         {"scalar FP and SIMD structure transfers", FloatingAndVector()},
         {"SIMD lane order, saturation, rounding and table index boundaries", VectorLaneBoundaries()},
-        {"vector FMUL by element, overlap, FP exceptions and reserved encodings", VectorMultiplyByElement()},
+        {"FP multiply and accumulate by element, overlap, exceptions and reserved encodings",
+         VectorMultiplyByElement()},
+        {"indexed saturating doubling multiply high across vector and scalar shapes",
+         VectorSaturatingDoublingMultiplyByElement()},
+        {"three-same saturating doubling multiply high across vector and scalar shapes",
+         VectorSaturatingDoublingMultiplyThreeSame()},
+        {"saturating shift right narrow, rounding, signedness, scalar/vector/alias and reserved encodings",
+         VectorSaturatingShiftNarrow()},
         {"cached instructions after memory callbacks", CodeCoherence()},
         {"dispatch across many blocks and executable pages", DispatchAcrossPages()},
         {"direct branch links compare all 39 PC bits", Va39BlockLink()},

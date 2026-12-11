@@ -1,0 +1,13 @@
+diff --git a/redroid.common.rc b/redroid.common.rc
+--- a/redroid.common.rc
++++ b/redroid.common.rc
+@@ -19,8 +19,7 @@
+     # used to place domain sockets
+     mkdir /ipc 0777
+ 
+-    exec -- /bin/rm -rf /dev/input
+-    # inputflinger require this dir
++    # Preserve the input devices registered by Podish before init starts.
+     mkdir /dev/input
+ 
+     # disable codec2 by default, DMA Heap required

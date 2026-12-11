@@ -1,0 +1,402 @@
+<!doctype html>
+<meta charset="utf-8">
+<pre id="output"></pre>
+<script type="module">
+import createAngle from './angle-webgpu.mjs';
+
+const test = new URLSearchParams(location.search).get('case');
+const output = document.querySelector('#output');
+const log = text => { output.textContent += text + '\n'; console.log(text); };
+const validationErrors = [];
+const pipelineLayouts = [];
+const shaderModules = [];
+const originalShaderModule = GPUDevice.prototype.createShaderModule;
+GPUDevice.prototype.createShaderModule = function(descriptor) {
+    shaderModules.push(descriptor.code);
+    return originalShaderModule.call(this, descriptor);
+};
+let requestedDevice;
+const requestDevice = GPUAdapter.prototype.requestDevice;
+GPUAdapter.prototype.requestDevice = async function(...args) {
+    const device = await requestDevice.apply(this, args);
+    requestedDevice = device;
+    log('WebGPU limits maxVertexAttributes=' + device.limits.maxVertexAttributes +
+        ' maxVertexBuffers=' + device.limits.maxVertexBuffers);
+    device.addEventListener('uncapturederror', event => {
+        validationErrors.push(event.error.message);
+        log('WEBGPU ERROR ' + event.error.message);
+    });
+    return device;
+};
+for (const method of ['createRenderPipeline', 'createRenderPipelineAsync']) {
+    const original = GPUDevice.prototype[method];
+    GPUDevice.prototype[method] = function(descriptor) {
+        const buffers = (descriptor.vertex.buffers || []).map(buffer => buffer && ({
+            arrayStride: buffer.arrayStride,
+            stepMode: buffer.stepMode,
+            attributes: [...buffer.attributes].map(attribute => ({
+                shaderLocation: attribute.shaderLocation, offset: attribute.offset, format: attribute.format,
+            })),
+        }));
+        pipelineLayouts.push(buffers);
+        log('PIPELINE_LAYOUT ' + JSON.stringify(buffers));
+        return original.call(this, descriptor);
+    };
+}
+
+try {
+    const angle = await createAngle({print: log, printErr: log});
+    const device = await angle._podish_angle_webgpu_device();
+    const context = angle._podish_angle_webgpu_create_context(3, 0);
+    if (!device || !context || angle._podish_angle_webgpu_current(context, 0, 0))
+        throw Error('Surfaceless GLES3 context failed');
+    const gl = (name, ...args) => angle['_GL_' + name](...args);
+    const mem = angle._malloc(8192);
+    const view = () => new DataView(angle.HEAPU8.buffer);
+    const bytes = new TextEncoder();
+    const str = text => { angle.HEAPU8.set(bytes.encode(text + '\0'), mem); return mem; };
+    const positions = [-1,-1,1,-1,-1,1,1,1];
+    const rgba = (good, i = 0) => good ? [0,255,255*i,255] : [255,0,0,255];
+    async function gen(name) {
+        await gl(name, 1, mem);
+        return view().getUint32(mem, true);
+    }
+    async function compile(type, source) {
+        const shader = await gl('CreateShader', type);
+        str(source);
+        view().setUint32(mem + 4096, mem, true);
+        await gl('ShaderSource', shader, 1, mem + 4096, 0);
+        await gl('CompileShader', shader);
+        await gl('GetShaderiv', shader, 0x8b81, mem);
+        if (!view().getInt32(mem, true)) {
+            await gl('GetShaderInfoLog', shader, 4096, 0, mem);
+            throw Error(angle.UTF8ToString(mem));
+        }
+        return shader;
+    }
+    async function checkError(label) {
+        const error = await gl('GetError');
+        if (error) throw Error(label + ' glError=' + error);
+    }
+    async function upload(data, buffer = 0) {
+        buffer = buffer || await gen('GenBuffers');
+        await gl('BindBuffer', 0x8892, buffer);
+        angle.HEAPU8.set(new Uint8Array(data.buffer), mem);
+        await gl('BufferData', 0x8892, data.byteLength, mem, 0x88e4);
+        return buffer;
+    }
+    async function attr(location, size, stride, offset, divisor = 0, type = 0x1406, normalized = 0, integral = false) {
+        await gl('EnableVertexAttribArray', location);
+        if (integral) await gl('VertexAttribIPointer', location, size, type, stride, offset);
+        else await gl('VertexAttribPointer', location, size, type, normalized, stride, offset);
+        await gl('VertexAttribDivisor', location, divisor);
+    }
+    await gl('GetIntegerv', 0x8869, mem); // GL_MAX_VERTEX_ATTRIBS
+    const maxAttribs = view().getInt32(mem, true);
+    log('GL_MAX_VERTEX_ATTRIBS=' + maxAttribs);
+
+    const independent = test === 'independent-16';
+    const currentValues = test === 'current-values';
+    const boolMix = test === 'bool-mix';
+    const flatVaryings = test === 'flat-varyings';
+    const isMixed = test === 'mixed-instance' || independent;
+    const locations = boolMix ? [8] : flatVaryings ? [8,9,10] :
+        currentValues ? [9,13,14,15] : test === 'sparse-high' ? [9,15] :
+        Array.from({length: 15}, (_, i) => i + 1);
+    // Distinct values, not merely a successful compile: each attribute must reach its
+    // own shader location. Instance values additionally vary by gl_InstanceID.
+    const declarations = locations.map(i => 'layout(location=' + i + ') in ' +
+        (currentValues ? (i === 13 ? 'ivec4' : i === 14 ? 'uvec4' : 'vec4') : independent && i === 1 ? 'vec4' : independent && i === 2 ? 'int' :
+         independent && i === 3 ? 'uint' : 'float') + ' a' + i + ';').join('\n');
+    const conditions = locations.map(i => {
+        if (currentValues && i === 9) return 'all(equal(a9,vec4(0.,0.,0.,1.)))';
+        if (currentValues && i === 13) return 'all(equal(a13,ivec4(-1,-2,17,4)))';
+        if (currentValues && i === 14) return 'all(equal(a14,uvec4(0xffffffffu,2u,31337u,4u)))';
+        if (currentValues && i === 15) return 'all(equal(a15,vec4(1.,2.,3.,4.)))';
+        if (independent && i === 1) return 'all(equal(a1,vec4(1.,0.,1.,0.)))';
+        if (independent && i === 2) return 'a2==-17';
+        if (independent && i === 3) return 'a3==31337u';
+        return 'a' + i + '==' + i + '.0' +
+            (isMixed && i >= 8 ? (independent ? '+float(gl_InstanceID/2)*16.0' :
+                '+float(gl_InstanceID)*16.0') : '');
+    }).join(' && ');
+    let vertex = '#version 300 es\nprecision highp float; precision highp int; layout(location=0) in vec2 xy;\n' +
+        declarations + '\nout vec4 vcolor; void main(){' +
+        (independent ? 'gl_Position=vec4(xy.x*.25+float(gl_InstanceID)*.5-.75,xy.y,0.,1.);'
+                 : isMixed ? 'gl_Position=vec4(xy.x*.5+float(gl_InstanceID)-.5,xy.y,0.,1.);'
+                 : 'gl_Position=vec4(xy,0.,1.);') +
+        'vcolor=(' + conditions + ')?' +
+        (independent ? 'vec4(float(gl_InstanceID%2),1.,float(gl_InstanceID/2),1.)' :
+            isMixed ? 'vec4(0.,1.,float(gl_InstanceID),1.)' : 'vec4(0.,1.,0.,1.)') +
+        ':vec4(1.,0.,0.,1.);}';
+    let fragment = '#version 300 es\nprecision highp float; in vec4 vcolor; out vec4 color; void main(){color=vcolor;}';
+    if (boolMix) {
+        vertex = `#version 300 es
+precision highp float;
+layout(location=0) in vec2 xy;
+layout(location=8) in vec2 mask;
+out vec2 mixed;
+void main() {
+    gl_Position=vec4(xy,0.,1.);
+    mixed=mix(vec2(0.,1.),vec2(1.,0.),lessThan(mask,vec2(0.)));
+}`;
+        fragment = `#version 300 es
+precision highp float;
+in vec2 mixed; out vec4 color;
+void main(){color=vec4(mixed,1.,1.);}`;
+    } else if (flatVaryings) {
+        vertex = `#version 300 es
+precision highp float; precision highp int;
+layout(location=0) in vec2 xy;
+layout(location=8) in uvec2 ids;
+layout(location=9) in int code;
+layout(location=10) in vec2 tint;
+flat out uvec2 vIds;
+flat out int vCode;
+flat out vec2 vTint;
+void main(){gl_Position=vec4(xy,0.,1.);vIds=ids;vCode=code;vTint=tint;}`;
+        fragment = `#version 300 es
+precision highp float; precision highp int;
+flat in uvec2 vIds;
+flat in int vCode;
+flat in vec2 vTint;
+out vec4 color;
+void main(){
+    color=all(equal(vIds,uvec2(0xffffffffu,31337u))) && vCode==-7 && all(equal(vTint,vec2(.25,.75))) ?
+          vec4(0.,1.,1.,1.) : vec4(1.,0.,0.,1.);
+}`;
+    }
+    const program = await gl('CreateProgram');
+    await gl('AttachShader', program, await compile(0x8b31, vertex));
+    await gl('AttachShader', program, await compile(0x8b30, fragment));
+    await gl('LinkProgram', program);
+    await gl('GetProgramiv', program, 0x8b82, mem);
+    if (!view().getInt32(mem, true)) {
+        await gl('GetProgramInfoLog', program, 4096, 0, mem);
+        throw Error('link failed: ' + angle.UTF8ToString(mem));
+    }
+    await gl('UseProgram', program);
+    if (maxAttribs < 16) throw Error('GLES3 attribute capability below 16');
+    const target = await gen('GenTextures');
+    await gl('BindTexture', 0x0de1, target);
+    await gl('TexImage2D', 0x0de1, 0, 0x8058, 16, 16, 0, 0x1908, 0x1401, 0);
+    const fbo = await gen('GenFramebuffers');
+    await gl('BindFramebuffer', 0x8d40, fbo);
+    await gl('FramebufferTexture2D', 0x8d40, 0x8ce0, 0x0de1, target, 0);
+    if (await gl('CheckFramebufferStatus', 0x8d40) !== 0x8cd5) throw Error('FBO incomplete');
+    await gl('Viewport', 0, 0, 16, 16);
+
+    async function read(label, x, expected) {
+        await gl('ReadPixels', x, 8, 1, 1, 0x1908, 0x1401, mem);
+        const pixel = Array.from(angle.HEAPU8.slice(mem, mem+4));
+        await checkError(label);
+        const ok = JSON.stringify(pixel) === JSON.stringify(expected);
+        log(label + ' pixel=' + JSON.stringify(pixel) + ' expected=' + JSON.stringify(expected) +
+            ' ' + (ok ? 'PASS' : 'FAIL'));
+        return ok;
+    }
+    async function draw(label, expected, expectedRight = null) {
+        await checkError(label + ' setup');
+        await gl('ClearColor', 0,0,0,1);
+        await gl('Clear', 0x4000);
+        if (isMixed)
+            await gl('DrawArraysInstanced', 5, 0, 4, 2);
+        else
+            await gl('DrawArrays', 5, 0, 4);
+        const left = await read(label + ' left', 4, expected);
+        return expectedRight ? await read(label + ' right', 12, expectedRight) && left : left;
+    }
+
+    let passed = true;
+    if (boolMix) {
+        await upload(new Float32Array(positions));
+        await attr(0, 2, 0, 0);
+        const mask = new Float32Array([-1,1,-1,1,-1,1,-1,1]);
+        const buffer = await upload(mask);
+        await attr(8, 2, 0, 0);
+        passed = await draw(test + ' mask=true,false', [255,255,255,255]);
+        await upload(new Float32Array([1,-1,1,-1,1,-1,1,-1]), buffer);
+        passed = await draw(test + ' mask=false,true', [0,0,255,255]) && passed;
+    } else if (flatVaryings) {
+        // Values are constant within each primitive. This gates flat qualifier
+        // translation and typed varyings, not GLES/WebGPU provoking-vertex order.
+        await upload(new Float32Array(positions));
+        await attr(0, 2, 0, 0);
+        await upload(new Uint32Array([0xffffffff,31337,0xffffffff,31337,0xffffffff,31337,0xffffffff,31337]));
+        await attr(8, 2, 0, 0, 0, 0x1405, 0, true);
+        const code = await upload(new Int32Array([-7,-7,-7,-7]));
+        await attr(9, 1, 0, 0, 0, 0x1404, 0, true);
+        await upload(new Float32Array([.25,.75,.25,.75,.25,.75,.25,.75]));
+        await attr(10, 2, 0, 0);
+        passed = await draw(test + ' initial', [0,255,255,255]);
+        await upload(new Int32Array([-1,-1,-1,-1]), code);
+        passed = await draw(test + ' signed update', [255,0,0,255]) && passed;
+        // Float flat inputs must retain their declared interpolation, too;
+        // unlike integral varyings, Dawn would accept omitted float qualifiers.
+        for (const varying of ['vIds','vCode','vTint']) {
+            const matches = shaderModules.flatMap(source => source.split('\n').filter(
+                line => line.includes(varying) && /@interpolate\(flat\b/.test(line)));
+            log('FLAT_WGSL ' + varying + ' ' + JSON.stringify(matches));
+            if (matches.length !== 2) passed = false;
+        }
+    } else if (test === 'sparse-high') {
+        await upload(new Float32Array(positions));
+        await attr(0, 2, 0, 0);
+        // A nonzero base offset beyond a single record must be applied when binding.
+        const data = new Float32Array(20 + 8);
+        for (let row = 0; row < 4; ++row) data.set([9,15], 20 + 2*row);
+        await upload(data);
+        await attr(9, 1, 8, 80);
+        await attr(15, 1, 8, 84);
+        // Enabled but not active: should not reserve a pipeline layout.
+        await attr(7, 1, 8, 84);
+        passed = await draw(test, rgba(true));
+    } else if (currentValues) {
+        await upload(new Float32Array(positions));
+        await attr(0, 2, 0, 0);
+        // Location 9 has the GLES default current value (0,0,0,1);
+        // 13/14/15 have explicit signed/unsigned/float current values.
+        // All these inputs have disabled vertex arrays.
+        await gl('DisableVertexAttribArray', 9);
+        await gl('DisableVertexAttribArray', 15);
+        await gl('DisableVertexAttribArray', 13);
+        await gl('DisableVertexAttribArray', 14);
+        await gl('VertexAttribI4i', 13, -1,-2,17,4);
+        await gl('VertexAttribI4ui', 14, 0xffffffff,2,31337,4);
+        await gl('VertexAttrib4f', 15, 1.,2.,3.,4.);
+        passed = await draw(test + ' initial', rgba(true));
+        await gl('VertexAttrib4f', 15, 4.,3.,2.,1.);
+        passed = await draw(test + ' changed', rgba(false)) && passed;
+        await gl('VertexAttrib4f', 15, 1.,2.,3.,4.);
+        passed = await draw(test + ' restored', rgba(true)) && passed;
+    } else if (test === 'interleaved-16') {
+        const base = 32, stride = 19;
+        const data = new Float32Array(base + 4*stride);
+        for (let row = 0; row < 4; ++row) {
+            const off = base + row*stride;
+            data.set(positions.slice(2*row, 2*row+2), off);
+            for (let i = 1; i < 16; ++i) data[off+1+i] = i;
+        }
+        const vao = await gen('GenVertexArrays');
+        await gl('BindVertexArray', vao);
+        const buffer = await upload(data);
+        await attr(0, 2, stride*4, base*4);
+        for (let i = 1; i < 16; ++i) await attr(i, 1, stride*4, (base+1+i)*4);
+        passed = await draw(test + ' packed', rgba(true));
+        // Reallocate while attributes still reference the same GLES buffer.
+        for (let row = 0; row < 4; ++row) data[base+row*stride+16] = -15;
+        await upload(data, buffer);
+        passed = await draw(test + ' reallocated', rgba(false)) && passed;
+        // Update same GPU allocation, without re-specifying vertex pointers.
+        view().setFloat32(mem, 15, true);
+        for (let row = 0; row < 4; ++row)
+            await gl('BufferSubData', 0x8892, (base+row*stride+16)*4, 4, mem);
+        passed = await draw(test + ' subdata', rgba(true)) && passed;
+        // Repoint just location 15 to a distinct buffer, then restore it. Tests
+        // slot reassignment and same-program pipeline invalidation.
+        await upload(new Float32Array([-15,-15,-15,-15]));
+        await attr(15, 1, 0, 0);
+        passed = await draw(test + ' separate rebound', rgba(false)) && passed;
+        await gl('BindBuffer', 0x8892, buffer);
+        await attr(15, 1, stride*4, (base+16)*4);
+        passed = await draw(test + ' repacked', rgba(true)) && passed;
+        // New VAO, same VBO/format/stride with two attribute offsets exchanged.
+        // The slot map and pipeline must both follow the bound VAO.
+        const alternate = await gen('GenVertexArrays');
+        await gl('BindVertexArray', alternate);
+        await gl('BindBuffer', 0x8892, buffer);
+        await attr(0, 2, stride*4, base*4);
+        for (let i = 1; i < 16; ++i) {
+            const source = i === 1 ? 2 : i === 2 ? 1 : i;
+            await attr(i, 1, stride*4, (base+1+source)*4);
+        }
+        passed = await draw(test + ' alternate VAO', rgba(false)) && passed;
+        await gl('BindVertexArray', vao);
+        passed = await draw(test + ' restored VAO', rgba(true)) && passed;
+    } else if (independent) {
+        // More than eight genuinely independent GLES sources: 8 vertex-rate
+        // buffers, 8 instance-rate buffers, nonzero offsets, and divisor two.
+        // The first two vertices are deliberate garbage, not part of the draw.
+        const positionData = new Float32Array(2 + 6*2);
+        positionData.set(positions, 6);
+        await upload(positionData);
+        await attr(0, 2, 8, 8);
+        const normalized = new Uint8Array(4 + 6*4);
+        for (let row = 2; row < 6; ++row) normalized.set([255,0,255,0],4+row*4);
+        await upload(normalized);
+        await attr(1, 4, 4, 4, 0, 0x1401, 1);
+        const signed = new Int32Array(1+6);
+        signed.fill(-17,3);
+        await upload(signed);
+        await attr(2, 1, 4, 4, 0, 0x1404, 0, true);
+        const unsigned = new Uint32Array(1+6);
+        unsigned.fill(31337,3);
+        await upload(unsigned);
+        await attr(3, 1, 4, 4, 0, 0x1405, 0, true);
+        for (let i = 4; i < 16; ++i) {
+            const data = new Float32Array(i < 8 ? 7 : 3);
+            if (i < 8) data.fill(i,3);
+            else data.set([i,i+16],1);
+            await upload(data);
+            await attr(i, 1, 4, 4, i < 8 ? 0 : 2);
+        }
+        async function drawIndependent(label, indexed) {
+            await checkError(label + ' setup');
+            await gl('ClearColor', 0,0,0,1);
+            await gl('Clear', 0x4000);
+            if (indexed) await gl('DrawElementsInstanced', 5, 4, 0x1403, 4, 4);
+            else await gl('DrawArraysInstanced', 5, 2, 4, 4);
+            let ok = true;
+            for (let i = 0; i < 4; ++i)
+                ok = await read(label + ' instance=' + i, 2+4*i,
+                    [255*(i%2),255,255*Math.floor(i/2),255]) && ok;
+            return ok;
+        }
+        passed = await drawIndependent(test + ' first=2', false);
+        await gl('BindBuffer', 0x8893, await gen('GenBuffers'));
+        const indices = new Uint16Array([65535,65535,2,3,4,5]);
+        angle.HEAPU8.set(new Uint8Array(indices.buffer), mem);
+        await gl('BufferData', 0x8893, indices.byteLength, mem, 0x88e4);
+        passed = await drawIndependent(test + ' indexed offset=4', true) && passed;
+    } else if (isMixed) {
+        // One GLES object contains two disjoint regions with different strides
+        // and step rates. These cannot be a single WebGPU buffer layout.
+        const vertexBase = 24, vertexStride = 11, instanceBase = 96, instanceStride = 10;
+        const data = new Float32Array(instanceBase + 2*instanceStride);
+        for (let row = 0; row < 4; ++row) {
+            const off = vertexBase + row*vertexStride;
+            data.set(positions.slice(2*row, 2*row+2), off);
+            for (let i = 1; i < 8; ++i) data[off+1+i] = i;
+        }
+        for (let instance = 0; instance < 2; ++instance)
+            for (let i = 8; i < 16; ++i) data[instanceBase+instance*instanceStride+i-8] = i+16*instance;
+        await upload(data);
+        await attr(0, 2, vertexStride*4, vertexBase*4);
+        for (let i = 1; i < 8; ++i) await attr(i, 1, vertexStride*4, (vertexBase+1+i)*4);
+        for (let i = 8; i < 16; ++i) await attr(i, 1, instanceStride*4, (instanceBase+i-8)*4, 1);
+        passed = await draw(test, rgba(true), rgba(true,1));
+    } else {
+        throw Error('Unknown case ' + test);
+    }
+    const expectedLocations = [0, ...locations];
+    // At least one real GPU pipeline must expose every shader location. This
+    // rules out satisfying only the GLES cap and rendering with omitted fields.
+    const actual = pipelineLayouts.filter(layout => {
+        const actualLocations = layout.flatMap(buffer => buffer?.attributes.map(a => a.shaderLocation) ?? [])
+            .sort((a,b) => a-b);
+        return JSON.stringify(actualLocations) === JSON.stringify(expectedLocations);
+    });
+    if (!actual.length || actual.some(layout => layout.length > requestedDevice.limits.maxVertexBuffers))
+        throw Error('No conforming GPU pipeline layout for shader locations ' + expectedLocations);
+    if (isMixed && actual.some(layout => new Set(layout.filter(Boolean).map(b => b.stepMode)).size !== 2))
+        throw Error('Mixed instance and vertex layouts must preserve step rates');
+    const counts = actual.map(layout => layout.filter(Boolean).length);
+    if (test === 'interleaved-16' && (!counts.includes(1) || !counts.includes(2)))
+        throw Error('Expected one interleaved slot and two after separate rebound, got ' + counts);
+    if ((test === 'sparse-high' || test === 'mixed-instance') && counts.some(count => count !== 2))
+        throw Error('Expected two compatible groups, got ' + counts);
+    log('Verified pipeline slot counts ' + JSON.stringify(counts));
+    await requestedDevice.queue.onSubmittedWorkDone();
+    log('EXIT ' + Number(!passed || validationErrors.length !== 0));
+} catch (error) { log('EXIT 1: ' + error.stack); }
+</script>

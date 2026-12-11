@@ -37,9 +37,7 @@ public partial class SyscallManager
                 return -(int)Errno.EPROTONOSUPPORT;
 
             var inode = new NetlinkSocketInode(0, MemfdSuperBlock, task.CommonKernel,
-                protocol == LinuxConstants.NETLINK_ROUTE
-                    ? () => NetDeviceSnapshotProvider.Capture(NetworkMode, TryGetPrivateNetNamespace())
-                    : null);
+                protocol == LinuxConstants.NETLINK_ROUTE ? GuestNetworkState : null);
             var fileFlags = FileFlags.O_RDWR;
             if ((type & LinuxConstants.SOCK_NONBLOCK) != 0) fileFlags |= FileFlags.O_NONBLOCK;
             if ((type & LinuxConstants.SOCK_CLOEXEC) != 0) fileFlags |= FileFlags.O_CLOEXEC;
@@ -73,6 +71,9 @@ public partial class SyscallManager
         else if (domain == LinuxConstants.AF_INET6) af = AddressFamily.InterNetworkV6;
         else return -(int)Errno.EAFNOSUPPORT;
 
+        // Browsers expose HTTP but cannot open the host .NET sockets used for these families.
+        if (OperatingSystem.IsBrowser() && NetworkMode != NetworkMode.Private) return -(int)Errno.EAFNOSUPPORT;
+
         if (realType == LinuxConstants.SOCK_STREAM) sockType = SocketType.Stream;
         else if (realType == LinuxConstants.SOCK_DGRAM) sockType = SocketType.Dgram;
         else if (realType == LinuxConstants.SOCK_RAW) sockType = SocketType.Raw;
@@ -80,7 +81,11 @@ public partial class SyscallManager
 
         if (NetworkMode == NetworkMode.Private)
         {
-            if (af != AddressFamily.InterNetwork) return -(int)Errno.EAFNOSUPPORT;
+            if (af != AddressFamily.InterNetwork && af != AddressFamily.InterNetworkV6)
+                return -(int)Errno.EAFNOSUPPORT;
+            var icmp = TryGetPrivateNetNamespace()?.Transport == NetworkNamespaceTransport.Tunnel &&
+                       af == AddressFamily.InterNetwork && sockType == SocketType.Dgram &&
+                       protocol == LinuxConstants.IPPROTO_ICMP;
             if (sockType == SocketType.Stream)
             {
                 if (protocol != 0 && protocol != LinuxConstants.IPPROTO_TCP)
@@ -88,7 +93,7 @@ public partial class SyscallManager
             }
             else if (sockType == SocketType.Dgram)
             {
-                if (protocol != 0 && protocol != LinuxConstants.IPPROTO_UDP)
+                if (!icmp && protocol != 0 && protocol != LinuxConstants.IPPROTO_UDP)
                     return -(int)Errno.EPROTONOSUPPORT;
             }
             else
@@ -96,8 +101,9 @@ public partial class SyscallManager
                 return -(int)Errno.ESOCKTNOSUPPORT;
             }
 
-            var inode = new NetstackSocketInode(0, MemfdSuperBlock, GetOrCreatePrivateNetNamespace(),
-                sockType);
+            var ns = GetOrCreatePrivateNetNamespace();
+            var inode = new NetstackSocketInode(0, MemfdSuperBlock, ns, sockType, af,
+                ns.Transport == NetworkNamespaceTransport.Tunnel ? GuestNetworkState : null, icmp);
             var fileFlags = FileFlags.O_RDWR;
             if ((type & LinuxConstants.SOCK_NONBLOCK) != 0) fileFlags |= FileFlags.O_NONBLOCK;
             if ((type & LinuxConstants.SOCK_CLOEXEC) != 0) fileFlags |= FileFlags.O_CLOEXEC;
@@ -210,6 +216,9 @@ public partial class SyscallManager
         if (file.TryGetSocketEndpointOps(out var ops))
             return await ops.ConnectAsync(file, task, endpoint);
 
+        if (file.OpenedInode is NetlinkSocketInode netlinkConnect && endpoint is NetlinkSocketAddress netlinkPeer)
+            return netlinkConnect.Connect(task, netlinkPeer);
+
         return -(int)Errno.ENOTSOCK;
     }
 
@@ -232,10 +241,7 @@ public partial class SyscallManager
             return ops.Bind(file, task, endpoint);
 
         if (file.OpenedInode is NetlinkSocketInode netlink && endpoint is NetlinkSocketAddress address)
-        {
-            netlink.Address = address with { PortId = address.PortId == 0 ? (uint)task.Process.TGID : address.PortId };
-            return 0;
-        }
+            return netlink.Bind(task, address);
 
         return -(int)Errno.ENOTSOCK;
     }
@@ -310,7 +316,12 @@ public partial class SyscallManager
             return WriteAnySockaddr(engine, file, addrPtr, addrLenPtr, res);
         }
 
-        if (file.OpenedInode is NetlinkSocketInode) return -(int)Errno.ENOTCONN;
+        if (file.OpenedInode is NetlinkSocketInode netlinkPeer)
+        {
+            if (netlinkPeer.Peer == null) return -(int)Errno.ENOTCONN;
+            if (addrPtr == 0 || addrLenPtr == 0) return -(int)Errno.EFAULT;
+            return WriteSockaddrNetlink(engine, addrPtr, addrLenPtr, netlinkPeer.Peer);
+        }
 
         return -(int)Errno.ENOTSOCK;
     }
@@ -421,7 +432,17 @@ public partial class SyscallManager
         }
 
         if (file.OpenedInode is NetlinkSocketInode netlinkInode)
-            return await netlinkInode.SendAsync(file, buf, flags);
+        {
+            if (destAddrPtr != 0)
+            {
+                var (dest, err) = ReadAnySockaddr(engine, file, destAddrPtr, destAddrLen, requireNonNull: true);
+                if (err < 0) return err;
+                if (dest is not NetlinkSocketAddress destAddress || destAddress.PortId != 0)
+                    return -(int)Errno.ECONNREFUSED;
+            }
+
+            return await netlinkInode.SendAsync(file, task, buf, flags);
+        }
 
         return -(int)Errno.ENOTSOCK;
     }
@@ -483,10 +504,21 @@ public partial class SyscallManager
             var buf = ArrayPool<byte>.Shared.Rent(len);
             try
             {
-                var bytes = await netlinkInode.RecvAsync(file, task, buf, flags, len);
-                if (bytes < 0) return bytes;
-                if (bytes > 0 && !task.CPU.CopyToUser(bufPtr, buf.AsSpan(0, bytes))) return -(int)Errno.EFAULT;
-                return bytes;
+                var recvRes = await netlinkInode.RecvPacketAsync(file, task, buf, flags, len);
+                if (recvRes.CopiedBytes < 0) return recvRes.CopiedBytes;
+                if (recvRes.CopiedBytes > 0 &&
+                    !task.CPU.CopyToUser(bufPtr, buf.AsSpan(0, recvRes.CopiedBytes)))
+                    return -(int)Errno.EFAULT;
+                if (srcAddrPtr != 0 && addrLenPtr != 0)
+                {
+                    var addrRc = WriteSockaddrNetlink(engine, srcAddrPtr, addrLenPtr,
+                        new NetlinkSocketAddress(0, recvRes.MulticastGroup));
+                    if (addrRc < 0) return addrRc;
+                }
+
+                return (flags & LinuxConstants.MSG_TRUNC) != 0
+                    ? recvRes.OriginalLength
+                    : recvRes.CopiedBytes;
             }
             finally
             {
@@ -557,7 +589,7 @@ public partial class SyscallManager
         var msg = msgRes.Value;
 
         if (msg.msg_controllen < 0) return -(int)Errno.EINVAL;
-        if (msg.msg_controllen > 0 && msg.msg_controllen < MinControlLength(engine)) return -(int)Errno.EINVAL;
+        if (msg.msg_controllen > 0 && msg.msg_controllen < CmsgHeaderSize(engine)) return -(int)Errno.EINVAL;
         if (msg.msg_control == 0 && msg.msg_controllen != 0) return -(int)Errno.EINVAL;
 
         object? endpoint = null;
@@ -573,7 +605,7 @@ public partial class SyscallManager
         var buf = bufRes.Buffer;
 
         List<LinuxFile>? fds = null;
-        if (msg.msg_control != 0 && msg.msg_controllen >= MinControlLength(engine))
+        if (msg.msg_controllen > 0)
         {
             var res = ReadCmsgFds(engine, msg.msg_control, msg.msg_controllen);
             if (res.Error < 0) return res.Error;
@@ -591,7 +623,7 @@ public partial class SyscallManager
             return await ops.SendMsgAsync(file, task, buf, fds, flags | msg.msg_flags, endpoint);
 
         if (file.OpenedInode is NetlinkSocketInode netlinkInode)
-            return await netlinkInode.SendAsync(file, buf, flags | msg.msg_flags);
+            return await netlinkInode.SendAsync(file, task, buf, flags | msg.msg_flags);
 
         return -(int)Errno.ENOTSOCK;
     }
@@ -624,78 +656,116 @@ public partial class SyscallManager
         foreach (var iov in iovsRes.Iovecs)
             totalLen += (int)iov.Len;
 
-        var buf = new byte[totalLen];
-
-        if (file.TryGetSocketDataOps(out var ops))
+        // Small IPC receives are frequent. Keep a rented buffer for the whole
+        // awaited operation, preserving the caller's original capacity and
+        // returning it on every completion/error path.
+        const int maxPooledReceive = 64 * 1024;
+        var pooled = totalLen is > 0 and <= maxPooledReceive;
+        var buf = pooled ? ArrayPool<byte>.Shared.Rent(totalLen) : new byte[totalLen];
+        if (pooled) buf.AsSpan(0, totalLen).Clear();
+        try
         {
-            // msg_flags is output-only for recvmsg; only the syscall's flags control the receive.
-            var res = await ops.RecvMsgAsync(file, task, buf, flags, totalLen);
-            var bytes = res.BytesRead;
-            if (bytes < 0) return bytes;
-
-            var writeRc = WriteIovecs(engine, buf.AsSpan(0, bytes), iovsRes.Iovecs);
-            if (writeRc < 0)
+            if (file.TryGetSocketDataOps(out var ops))
             {
-                if (res.Fds != null)
-                    foreach (var f in res.Fds)
-                        f.Close();
-                return writeRc;
-            }
+                // msg_flags is output-only for recvmsg; only the syscall's flags control the receive.
+                var res = await ops.RecvMsgAsync(file, task, buf, flags, totalLen);
+                var bytes = res.BytesRead;
+                if (bytes < 0) return bytes;
 
-            if (msg.msg_name != 0 && msg.msg_namelen > 0)
-            {
-                var addrRes = new SocketAddressResult(res.SourceEndPoint, res.SourceSunPathRaw);
-                var addressRc = WriteAnySockaddr(engine, file, msg.msg_name, msgPtr + (uint)GuestWordSize(engine), addrRes);
-                if (addressRc < 0)
+                var writeRc = WriteIovecs(engine, buf.AsSpan(0, totalLen)[..bytes], iovsRes.Iovecs);
+                if (writeRc < 0)
                 {
-                    if (res.Fds != null) foreach (var received in res.Fds) received.Close();
-                    return addressRc;
-                }
-            }
-
-            var outMsgFlags = 0;
-
-            if ((res.Fds is { Count: > 0 } || res.Credentials != null) && msg.msg_control != 0 &&
-                msg.msg_controllen >= MinControlLength(engine))
-            {
-                var cloexec = (flags & LinuxConstants.MSG_CMSG_CLOEXEC) != 0;
-                var cmsgRc = WriteCmsg(engine, msg.msg_control, msg.msg_controllen, res.Fds, res.Credentials, out var outCtlLen,
-                    out var truncated, cloexec);
-                if (cmsgRc < 0) return cmsgRc;
-                if (truncated)
-                    outMsgFlags |= LinuxConstants.MSG_CTRUNC;
-                WriteBackMsgControllen(engine, msgPtr, outCtlLen);
-            }
-            else
-            {
-                if (res.Fds != null)
-                {
-                    if (res.Fds.Count > 0) outMsgFlags |= LinuxConstants.MSG_CTRUNC;
-                    foreach (var f in res.Fds)
-                        f.Close();
+                    if (res.Fds != null)
+                        foreach (var f in res.Fds)
+                            f.Close();
+                    return writeRc;
                 }
 
-                WriteBackMsgControllen(engine, msgPtr, 0);
+                if (msg.msg_name != 0 && msg.msg_namelen > 0)
+                {
+                    var addrRes = new SocketAddressResult(res.SourceEndPoint, res.SourceSunPathRaw);
+                    var addressRc = WriteAnySockaddr(engine, file, msg.msg_name, msgPtr + (uint)GuestWordSize(engine), addrRes);
+                    if (addressRc < 0)
+                    {
+                        if (res.Fds != null) foreach (var received in res.Fds) received.Close();
+                        return addressRc;
+                    }
+                }
+
+                var outMsgFlags = 0;
+
+                if ((res.Fds is { Count: > 0 } || res.Credentials != null) && msg.msg_control != 0 &&
+                    msg.msg_controllen >= MinControlLength(engine))
+                {
+                    var cloexec = (flags & LinuxConstants.MSG_CMSG_CLOEXEC) != 0;
+                    var cmsgRc = WriteCmsg(engine, msg.msg_control, msg.msg_controllen, res.Fds, res.Credentials, out var outCtlLen,
+                        out var truncated, cloexec);
+                    if (cmsgRc < 0) return cmsgRc;
+                    if (truncated)
+                        outMsgFlags |= LinuxConstants.MSG_CTRUNC;
+                    WriteBackMsgControllen(engine, msgPtr, outCtlLen);
+                }
+                else
+                {
+                    if (res.Fds != null)
+                    {
+                        if (res.Fds.Count > 0) outMsgFlags |= LinuxConstants.MSG_CTRUNC;
+                        foreach (var f in res.Fds)
+                            f.Close();
+                    }
+
+                    WriteBackMsgControllen(engine, msgPtr, 0);
+                }
+
+                WriteBackMsgFlags(engine, msgPtr, outMsgFlags);
+
+                return bytes;
             }
 
-            WriteBackMsgFlags(engine, msgPtr, outMsgFlags);
+            if (file.OpenedInode is NetlinkSocketInode netlinkInode)
+            {
+                var recvRes = await netlinkInode.RecvPacketAsync(file, task, buf, flags, totalLen);
+                if (recvRes.CopiedBytes < 0) return recvRes.CopiedBytes;
 
-            return bytes;
+                var writeRc = WriteIovecs(engine, buf.AsSpan(0, recvRes.CopiedBytes), iovsRes.Iovecs);
+                if (writeRc < 0) return writeRc;
+
+                if (msg.msg_name != 0 && msg.msg_namelen > 0)
+                {
+                    var addrRc = WriteSockaddrNetlink(engine, msg.msg_name, msgPtr + (uint)GuestWordSize(engine),
+                        new NetlinkSocketAddress(0, recvRes.MulticastGroup));
+                    if (addrRc < 0) return addrRc;
+                }
+
+                var outMsgFlags = recvRes.OriginalLength > recvRes.CopiedBytes ? LinuxConstants.MSG_TRUNC : 0;
+                if (netlinkInode.PassCred && msg.msg_control != 0 && msg.msg_controllen > 0)
+                {
+                    var cmsgRc = WriteCmsg(engine, msg.msg_control, msg.msg_controllen, null,
+                        new UnixCredentials(0, 0, 0), out var outCtlLen, out var ctlTruncated);
+                    if (cmsgRc < 0) return cmsgRc;
+                    if (ctlTruncated)
+                        outMsgFlags |= LinuxConstants.MSG_CTRUNC;
+                    WriteBackMsgControllen(engine, msgPtr, outCtlLen);
+                }
+                else
+                {
+                    if (netlinkInode.PassCred && msg.msg_controllen > 0)
+                        outMsgFlags |= LinuxConstants.MSG_CTRUNC;
+                    WriteBackMsgControllen(engine, msgPtr, 0);
+                }
+
+                WriteBackMsgFlags(engine, msgPtr, outMsgFlags);
+                return (flags & LinuxConstants.MSG_TRUNC) != 0
+                    ? recvRes.OriginalLength
+                    : recvRes.CopiedBytes;
+            }
+
+            return -(int)Errno.ENOTSOCK;
         }
-
-        if (file.OpenedInode is NetlinkSocketInode netlinkInode)
+        finally
         {
-            var bytes = await netlinkInode.RecvAsync(file, task, buf, flags | msg.msg_flags, buf.Length);
-            if (bytes < 0) return bytes;
-
-            var writeRc = WriteIovecs(engine, buf.AsSpan(0, bytes), iovsRes.Iovecs);
-            if (writeRc < 0) return writeRc;
-
-            WriteBackMsgControllen(engine, msgPtr, 0);
-            return bytes;
+            if (pooled) ArrayPool<byte>.Shared.Return(buf, clearArray: true);
         }
-
-        return -(int)Errno.ENOTSOCK;
     }
 
     private async ValueTask<int> SysSocketPair(Engine engine, uint a1, uint a2, uint a3, ulong a4, uint a5,
@@ -728,6 +798,12 @@ public partial class SyscallManager
         var inode2 = new UnixSocketInode(0, MemfdSuperBlock, sockType, task.CommonKernel);
         inode1.ConnectPair(inode2);
         inode2.ConnectPair(inode1);
+        // unix_socketpair() runs init_peercred() on both ends, so each side's
+        // SO_PEERCRED reports this task rather than -1. Chromium's renderer bridge
+        // and Android's JDWP handoff both read it on a socketpair fd.
+        var pairCredentials = new UnixCredentials(task.Process.TGID, task.Process.EUID, task.Process.EGID);
+        inode1.SetPeerCredentials(pairCredentials);
+        inode2.SetPeerCredentials(pairCredentials);
 
         var file1 = new LinuxFile(new Dentry($"socket:[{inode1.Ino}]", inode1, null, MemfdSuperBlock),
             fileFlags, AnonMount);
@@ -775,9 +851,9 @@ public partial class SyscallManager
             var argsRaw = new byte[argCount * 4];
             if (!engine.CopyFromUser(argsPtr, argsRaw))
             {
-                Logger.LogWarning(
+                Logger.LogWarningDeferred(
                     "[Socket] socketcall failed to read args call={Call} argsPtr=0x{ArgsPtr:X8} argCount={ArgCount}",
-                    call, argsPtr, argCount);
+                    $"{call}{argsPtr}{argCount}");
                 return -(int)Errno.EFAULT;
             }
 
@@ -977,13 +1053,14 @@ public partial class SyscallManager
         return 0;
     }
 
-    private static int MinControlLength(Engine engine) => GuestWordSize(engine) + 12;
+    private static int CmsgHeaderSize(Engine engine) => GuestWordSize(engine) + 8;
+
+    private static int MinControlLength(Engine engine) => CmsgHeaderSize(engine) + sizeof(int);
 
     private (int Error, List<LinuxFile>? Fds) ReadCmsgFds(Engine engine, ulong controlPtr, int controlLen)
     {
-        if (controlLen < MinControlLength(engine) || controlPtr == 0) return (0, null);
         var wordSize = GuestWordSize(engine);
-        var headerSize = wordSize + 8;
+        var headerSize = CmsgHeaderSize(engine);
         var cmRaw = new byte[controlLen];
         if (!engine.CopyFromUser(controlPtr, cmRaw)) return (-(int)Errno.EFAULT, null);
 
@@ -994,7 +1071,8 @@ public partial class SyscallManager
         {
             var header = cmRaw.AsSpan(cmsgOffset, headerSize);
             var length = ReadGuestWord(header, wordSize);
-            if (length < (uint)headerSize || length > (uint)(controlLen - cmsgOffset)) break;
+            if (length < (uint)headerSize || length > (uint)(controlLen - cmsgOffset))
+                return (-(int)Errno.EINVAL, null);
             var cmsgLen = (int)length;
             var cmsgLevel = BinaryPrimitives.ReadInt32LittleEndian(header[wordSize..]);
             var cmsgType = BinaryPrimitives.ReadInt32LittleEndian(header[(wordSize + 4)..]);

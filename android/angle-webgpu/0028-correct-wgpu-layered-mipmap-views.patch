@@ -1,0 +1,70 @@
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -752,6 +752,15 @@
+         }
+     }
+
++    // A single selected layer of a 2D array/cube is a 2D image for render target
++    // and blit helpers. Leaving the view dimension undefined infers 2DArray from
++    // the underlying texture even when arrayLayerCount is one.
++    if (textureViewDesc.dimension == WGPUTextureViewDimension_Undefined &&
++        mTextureDescriptor.dimension == WGPUTextureDimension_2D && arrayLayerCount == 1)
++    {
++        textureViewDesc.dimension = WGPUTextureViewDimension_2D;
++    }
++
+     textureViewOut = TextureViewHandle::Acquire(
+         mProcTable, mProcTable->textureCreateView(mTexture.get(), &textureViewDesc));
+     return angle::Result::Continue;
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+@@ -576,27 +576,36 @@
+     gl::LevelIndex maxLevel = gl::LevelIndex(mState.getMipmapMaxLevel());
+     ASSERT(maxLevel.get() != 0);
+
++    // Cube faces and 2D array layers have independent mip chains. The blit
++    // helper takes a single 2D view, so downsample every layer at each level.
++    const uint32_t layerCount =
++        mImage->getTextureDescriptor().dimension == WGPUTextureDimension_2D
++            ? mImage->getSize().depthOrArrayLayers
++            : 1;
+     for (gl::LevelIndex sourceLevel = baseLevel; sourceLevel < maxLevel; ++sourceLevel)
+     {
+-        webgpu::TextureViewHandle srcView;
+-        ANGLE_TRY(mImage->createTextureViewSingleLevel(
+-            sourceLevel, 0, srcView, WGPUTextureAspect_All, WGPUTextureFormat_Undefined));
+         gl::Extents sourceSize =
+             ComputeMipSize(baseLevelDesc.size, sourceLevel - baseLevel, mState.getType());
+         gl::Rectangle sourceRect(0, 0, sourceSize.width, sourceSize.height);
+-
+         gl::LevelIndex destLevel = sourceLevel + 1;
+-        webgpu::TextureViewHandle dstView;
+-        ANGLE_TRY(mImage->createTextureViewSingleLevel(destLevel, 0, dstView, WGPUTextureAspect_All,
+-                                                       WGPUTextureFormat_Undefined));
+         gl::Extents destSize =
+             ComputeMipSize(baseLevelDesc.size, destLevel - baseLevel, mState.getType());
+         gl::Rectangle destRect(0, 0, destSize.width, destSize.height);
+
+-        ANGLE_TRY(contextWgpu->getUtils()->blit(
+-            contextWgpu, srcView, dstView, sourceRect, destRect, gl_wgpu::GetExtent3D(sourceSize),
+-            gl_wgpu::GetExtent3D(destSize), GL_LINEAR, false, false, 1, format.getIntendedFormat(),
+-            format.getIntendedFormatID(), format.getActualImageFormatID(), nullptr));
++        for (uint32_t layer = 0; layer < layerCount; ++layer)
++        {
++            webgpu::TextureViewHandle srcView;
++            ANGLE_TRY(mImage->createTextureViewSingleLevel(
++                sourceLevel, layer, srcView, WGPUTextureAspect_All, WGPUTextureFormat_Undefined));
++            webgpu::TextureViewHandle dstView;
++            ANGLE_TRY(mImage->createTextureViewSingleLevel(
++                destLevel, layer, dstView, WGPUTextureAspect_All, WGPUTextureFormat_Undefined));
++            ANGLE_TRY(contextWgpu->getUtils()->blit(
++                contextWgpu, srcView, dstView, sourceRect, destRect,
++                gl_wgpu::GetExtent3D(sourceSize), gl_wgpu::GetExtent3D(destSize), GL_LINEAR, false,
++                false, 1, format.getIntendedFormat(), format.getIntendedFormatID(),
++                format.getActualImageFormatID(), nullptr));
++        }
+     }
+
+     return angle::Result::Continue;

@@ -1,6 +1,8 @@
 using System.Formats.Tar;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Fiberish.Memory;
+using Fiberish.Native;
 using Fiberish.VFS;
 using Podish.Core;
 using Podish.Core.Native;
@@ -10,6 +12,101 @@ namespace Fiberish.Tests.Podish;
 
 public sealed class ContainerRestartTests
 {
+    [Fact]
+    public async Task NativeOverlayTmpfsUsesConfiguredGuestMemoryAndActualTrackedUsage()
+    {
+        const long quota = 1536L * 1024 * 1024;
+        const int page = LinuxConstants.PageSize;
+        using var workspace = new TestWorkspace("podish-overlay-memory-");
+        var image = workspace.GetPath("image-store");
+        CreateMinimalOciStore(image, "/bin/ash", TestWorkspace.ResolveHelloStaticPath());
+        using var ctx = new PodishContext(new PodishContextOptions
+        {
+            WorkDir = workspace.RootPath,
+            LogFile = workspace.GetPath("podish.log"),
+            LogLevel = "error"
+        });
+        bool observed = false;
+        var session = await ctx.StartAsync(new PodishRunSpec
+        {
+            Name = "overlay-memory",
+            Image = image,
+            Exe = "/bin/ash",
+            FileSystemBackend = "overlay-tmpfs",
+            MemoryQuotaBytes = quota,
+            Interactive = false,
+            Tty = false,
+            AutoRemove = true,
+            TestSuperBlockObserver = sb =>
+            {
+                if (sb is not OverlaySuperBlock overlay) return;
+                var upper = Assert.IsType<TmpfsSuperBlock>(overlay.UpperSB);
+                var memory = upper.MemoryContext;
+                Assert.Equal(quota, memory.MemoryQuotaBytes);
+                Assert.Same(memory, overlay.MemoryContext);
+                Assert.Same(memory, overlay.LowerSB.MemoryContext);
+                var totalBlocks = (ulong)(quota / page);
+                var before = overlay.GetCapacity();
+                Assert.Equal(totalBlocks, before.Blocks);
+                Assert.Equal((ulong)(Math.Max(0, quota - memory.GetTotalTrackedBytes()) / page),
+                    before.AvailableBlocks);
+
+                // A guest anonymous page consumes the same budget used to
+                // report root overlay capacity.
+                var anon = memory.BackingPagePool.AllocAnonPage(AllocationClass.Anonymous);
+                try
+                {
+                    Assert.Equal(before.AvailableBlocks - 1, overlay.GetCapacity().AvailableBlocks);
+                    var file = new Dentry(FsName.FromString("charge"), null, upper.Root, upper);
+                    Assert.Equal(0, upper.Root.Inode!.Create(file, 0x1a4, 0, 0));
+                    using var open = new LinuxFile(file, FileFlags.O_RDWR, null);
+                    file.Inode!.Open(open);
+                    Assert.Equal(page, file.Inode.WriteFromHost(null, open, new byte[page], 0));
+                    var afterWrite = overlay.GetCapacity();
+                    Assert.True(afterWrite.AvailableBlocks < before.AvailableBlocks - 1);
+                    Assert.Equal((ulong)(Math.Max(0, quota - memory.GetTotalTrackedBytes()) / page),
+                        afterWrite.AvailableBlocks);
+                    Assert.Equal(0, file.Inode.Truncate(0));
+                    Assert.Equal(before.AvailableBlocks - 1, overlay.GetCapacity().AvailableBlocks);
+                }
+                finally
+                {
+                    BackingPageHandle.Release(ref anon);
+                }
+                Assert.Equal(before, overlay.GetCapacity());
+                observed = true;
+            }
+        });
+        Assert.Equal(0, await session.WaitAsync());
+        Assert.True(observed);
+    }
+
+    [Fact]
+    public async Task NativeContainer_WithFourDnsServers_StillStarts()
+    {
+        using var workspace = new TestWorkspace("podish-four-dns-");
+        var image = workspace.GetPath("image-store");
+        CreateMinimalOciStore(image, "/bin/ash", TestWorkspace.ResolveHelloStaticPath());
+        using var ctx = new PodishContext(new PodishContextOptions
+        {
+            WorkDir = workspace.RootPath,
+            LogFile = workspace.GetPath("podish.log"),
+            LogLevel = "error"
+        });
+        var session = await ctx.StartAsync(new PodishRunSpec
+        {
+            Name = "four-dns",
+            Image = image,
+            Exe = "/bin/ash",
+            ExeArgs = Array.Empty<string>(),
+            Dns = ["1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1"],
+            Interactive = false,
+            Tty = false,
+            AutoRemove = true
+        });
+        Assert.Equal(0, await session.WaitAsync());
+    }
+
     [Fact]
     public async Task NativeContainer_ImageBacked_StartWaitStartWait_PreservesExecutable()
     {

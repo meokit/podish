@@ -1,0 +1,44 @@
+diff --git a/redroid.mk b/redroid.mk
+index 0c813c1..be813c5 100644
+--- a/redroid.mk
++++ b/redroid.mk
+@@ -54,10 +54,6 @@ PRODUCT_PACKAGES += \
+     vulkan.pastel \
+ 
+ 
+-# Phone App required
+-PRODUCT_PACKAGES += \
+-    rild
+-
+ # WiFi required by SystemUI
+ PRODUCT_PACKAGES += \
+     android.hardware.wifi@1.0-service
+@@ -92,11 +88,6 @@ endif
+ $(call inherit-product, hardware/redroid/c2/c2.mk)
+ 
+ 
+-DEVICE_MANIFEST_FILE += device/redroid/android.hardware.bluetooth@1.1.xml
+-
+-PRODUCT_PACKAGES += android.hardware.bluetooth@1.1-service.sim
+-
+-
+ PRODUCT_SOONG_NAMESPACES += frameworks/av/services/audiopolicy/config
+ # audio policy
+ PRODUCT_PACKAGES += \
+diff --git a/redroid_arm64_only/BoardConfig.mk b/redroid_arm64_only/BoardConfig.mk
+index 21257a9..cfc1ef0 100644
+--- a/redroid_arm64_only/BoardConfig.mk
++++ b/redroid_arm64_only/BoardConfig.mk
+@@ -4,6 +4,12 @@ TARGET_ARCH_VARIANT := armv8-a
+ TARGET_CPU_VARIANT := generic
+ TARGET_CPU_ABI := arm64-v8a
+ 
++# Podish activates directory APEXes in its single mount namespace.
++TARGET_FLATTEN_APEX := true
++
++# The product cannot run 32-bit apps; re-sign an arm64-only WebView at build time.
++$(call soong_config_set,podish,webview_arm64_only,true)
++
+ include build/make/target/board/BoardConfigGsiCommon.mk
+ 
+ TARGET_USERIMAGES_SPARSE_EXT_DISABLED := true

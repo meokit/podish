@@ -83,8 +83,8 @@ public class LayerSilkOverlayTests
             var fiberIno = session.LookupDentry(etcIno!.Value, Utf8("fiber.txt"));
             Assert.NotNull(fiberIno);
             var livePath = upperRepo.GetLiveInodePath(fiberIno!.Value);
-            Assert.True(File.Exists(livePath));
-            Assert.Equal("hello", ReadAllTextWithUnixCompatibleSharing(livePath));
+            Assert.False(File.Exists(livePath));
+            Assert.Equal("hello", Encoding.UTF8.GetString(session.GetInlineData(fiberIno.Value)!));
 
             var lowerEtc = lowerSb.Root.Inode!.Lookup("etc");
             Assert.NotNull(lowerEtc);
@@ -741,11 +741,4 @@ public class LayerSilkOverlayTests
         }
     }
 
-    private static string ReadAllTextWithUnixCompatibleSharing(string path)
-    {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete);
-        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-        return reader.ReadToEnd();
-    }
 }

@@ -1,0 +1,19 @@
+diff --git a/src/gallium/frontends/dri/dri_context.c b/src/gallium/frontends/dri/dri_context.c
+--- a/src/gallium/frontends/dri/dri_context.c
++++ b/src/gallium/frontends/dri/dri_context.c
+@@ -229,6 +229,15 @@
+       }
+       enable_glthread = user_enable_glthread;
+    }
++   /* Podish's direct GLES bridge supplies transiently pinned client arrays
++    * (AngleDevice.Marshalling.cs), calls non-marshaled extension entrypoints
++    * (e.g. glMapBufferRangeEXT), and invokes private podish_mesa_* hooks on
++    * the display-locked thread. Keep all OpenGL ES contexts (both ES 2.0 and
++    * ES 3.x share API_OPENGLES2 in Mesa) on the synchronous GL API frontend.
++    * Gallium threaded_context and Zink threaded_submit remain enabled.
++    */
++   if (ctx->st->ctx->API == API_OPENGLES2)
++      enable_glthread = false;
+    /* Do this last. */
+    if (enable_glthread) {
+       bool safe = true;

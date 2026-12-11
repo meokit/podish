@@ -61,6 +61,43 @@ void run(EmuState* state, uint64_t pc, uint64_t budget) {
     assert(AArch64_Run(state, 0, budget, 0));
 }
 
+void tagged_data_addresses() {
+    auto* state = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    assert(state);
+    AArch64_Reset(state);
+    alignas(PageSize) std::array<uint8_t, PageSize> code{}, data{};
+    put(code.data(), 0xf8408441u);      // ldr x1, [x2], #8
+    put(code.data() + 4, 0xf8008441u);  // str x1, [x2], #8
+    put(code.data() + 8, 0xc85f7c41u);  // ldxr x1, [x2]
+    put(code.data() + 12, 0xc8037c81u); // stxr w3, x1, [x4]
+    assert(AArch64_MemMapHostPage(state, HighPc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, HighData, data.data(), 3));
+    constexpr uint64_t value = 0x123456789abcdef0ULL;
+    constexpr uint64_t tagged = HighData | (2ULL << 56);
+    put(data.data(), value);
+    AArch64_RegWrite(state, 2, tagged);
+    run(state, HighPc, 2);
+    uint64_t stored;
+    std::memcpy(&stored, data.data() + 8, sizeof(stored));
+    assert(stored == value);
+    assert(AArch64_RegRead(state, 2) == tagged + 16);
+
+    AArch64_RegWrite(state, 2, tagged);
+    AArch64_RegWrite(state, 4, HighData);
+    run(state, HighPc + 8, 2);
+    assert(AArch64_RegRead(state, 3) == 0);
+    AArch64_RegWrite(state, 2, HighData);
+    AArch64_RegWrite(state, 4, tagged);
+    run(state, HighPc + 8, 2);
+    assert(AArch64_RegRead(state, 3) == 0);
+
+    constexpr uint64_t out_of_range = HighData | Top;
+    AArch64_RegWrite(state, 2, out_of_range | (2ULL << 56));
+    run(state, HighPc, 1);
+    assert(X86_GetFaultVector(state) == 14 && AArch64_GetFaultAddress(state) == out_of_range);
+    X86_Destroy(state);
+}
+
 void range_shootdowns_reach_sibling() {
     auto* state = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
     assert(state);
@@ -396,6 +433,7 @@ int main() {
 #endif
     self_modifying_condition_loop();
     profile_block_boundaries();
+    tagged_data_addresses();
     range_shootdowns_reach_sibling();
 #if FIBERCPU_AARCH64_SMP
     concurrent_sibling_code_cache();

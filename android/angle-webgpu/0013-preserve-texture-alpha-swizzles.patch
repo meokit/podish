@@ -1,0 +1,226 @@
+diff --git a/src/libANGLE/renderer/wgpu/DisplayWgpu.cpp b/src/libANGLE/renderer/wgpu/DisplayWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/DisplayWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/DisplayWgpu.cpp
+@@ -99,7 +99,9 @@
+
+     mQueue = webgpu::QueueHandle::Acquire(&mProcTable, mProcTable.deviceGetQueue(mDevice.get()));
+
+-    mFormatTable.initialize();
++    mTextureComponentSwizzle =
++        mProcTable.deviceHasFeature(mDevice.get(), WGPUFeatureName_TextureComponentSwizzle);
++    mFormatTable.initialize(mTextureComponentSwizzle);
+
+     mLimitsWgpu = WGPU_LIMITS_INIT;
+     mProcTable.deviceGetLimits(mDevice.get(), &mLimitsWgpu);
+@@ -498,7 +500,11 @@
+
+     mAdapter = adapterResult.adapter;
+
+-    std::vector<WGPUFeatureName> requiredFeatures;  // empty for now
++    std::vector<WGPUFeatureName> requiredFeatures;
++    if (mProcTable.adapterHasFeature(mAdapter.get(), WGPUFeatureName_TextureComponentSwizzle))
++    {
++        requiredFeatures.push_back(WGPUFeatureName_TextureComponentSwizzle);
++    }
+
+     WGPUDeviceDescriptor deviceDesc = WGPU_DEVICE_DESCRIPTOR_INIT;
+     deviceDesc.requiredFeatureCount = requiredFeatures.size();
+diff --git a/src/libANGLE/renderer/wgpu/DisplayWgpu.h b/src/libANGLE/renderer/wgpu/DisplayWgpu.h
+--- a/src/libANGLE/renderer/wgpu/DisplayWgpu.h
++++ b/src/libANGLE/renderer/wgpu/DisplayWgpu.h
+@@ -115,6 +115,7 @@
+     const angle::FeaturesWgpu &getFeatures() const { return mFeatures; }
+     webgpu::AdapterHandle getAdapter() { return mAdapter; }
+     webgpu::DeviceHandle getDevice() { return mDevice; }
++    bool supportsTextureComponentSwizzle() const { return mTextureComponentSwizzle; }
+     webgpu::QueueHandle getQueue() { return mQueue; }
+     webgpu::InstanceHandle getInstance() { return mInstance; }
+
+@@ -166,6 +167,7 @@
+     ShPixelLocalStorageOptions mPLSOptions;
+
+     webgpu::FormatTable mFormatTable;
++    bool mTextureComponentSwizzle = false;
+
+     angle::FeaturesWgpu mFeatures;
+
+diff --git a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ProgramExecutableWgpu.cpp
+@@ -203,9 +203,7 @@
+                 textureBindGroupEntry.binding            = textureSlot;
+
+                 webgpu::TextureViewHandle textureView;
+-                ANGLE_TRY(textureWgpu->getImage()->createFullTextureView(
+-                    textureView,
+-                    /*desiredViewDimension=*/viewDimension));
++                ANGLE_TRY(textureWgpu->createSamplingView(contextWgpu, viewDimension, textureView));
+                 textureViews.push_back(textureView);
+                 textureBindGroupEntry.textureView = textureView.get();
+                 bindings.push_back(textureBindGroupEntry);
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+@@ -615,6 +615,45 @@
+ angle::Result TextureWgpu::releaseTexImage(const gl::Context *context)
+ {
+     return angle::Result::Continue;
++}
++
++angle::Result TextureWgpu::createSamplingView(ContextWgpu *context,
++                                               WGPUTextureViewDimension dimension,
++                                               webgpu::TextureViewHandle &view) const
++{
++    const gl::SwizzleState &swizzle = mState.getSwizzleState();
++    const bool alphaInRed = mImage->getIntendedFormatID() == angle::FormatID::A8_UNORM &&
++                            mImage->getActualFormatID() == angle::FormatID::R8_UNORM;
++    if ((!alphaInRed && !swizzle.swizzleRequired()) ||
++        !context->getDisplay()->supportsTextureComponentSwizzle())
++    {
++        return mImage->createFullTextureView(view, dimension);
++    }
++
++    auto component = [alphaInRed](GLenum channel) {
++        switch (channel)
++        {
++            case GL_RED:
++                return alphaInRed ? WGPUComponentSwizzle_Zero : WGPUComponentSwizzle_R;
++            case GL_GREEN:
++                return alphaInRed ? WGPUComponentSwizzle_Zero : WGPUComponentSwizzle_G;
++            case GL_BLUE:
++                return alphaInRed ? WGPUComponentSwizzle_Zero : WGPUComponentSwizzle_B;
++            case GL_ALPHA:
++                return alphaInRed ? WGPUComponentSwizzle_R : WGPUComponentSwizzle_A;
++            case GL_ZERO:
++                return WGPUComponentSwizzle_Zero;
++            case GL_ONE:
++                return WGPUComponentSwizzle_One;
++            default:
++                UNREACHABLE();
++                return WGPUComponentSwizzle_Undefined;
++        }
++    };
++    const WGPUTextureComponentSwizzle textureSwizzle = {
++        component(swizzle.swizzleRed), component(swizzle.swizzleGreen),
++        component(swizzle.swizzleBlue), component(swizzle.swizzleAlpha)};
++    return mImage->createFullTextureView(view, dimension, &textureSwizzle);
+ }
+
+ angle::Result TextureWgpu::syncState(const gl::Context *context,
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.h b/src/libANGLE/renderer/wgpu/TextureWgpu.h
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.h
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.h
+@@ -179,6 +179,9 @@
+
+     void releaseOwnershipOfImage(const gl::Context *context);
+     webgpu::ImageHelper *getImage() const { return mImage; }
++    angle::Result createSamplingView(ContextWgpu *context,
++                                     WGPUTextureViewDimension dimension,
++                                     webgpu::TextureViewHandle &view) const;
+
+     // We monitor the ImageHelper and set dirty bits if the ImageHelper changes. This can
+     // support changes in the ImageHelper even outside the TextureWgpu class.
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_format_utils.cpp b/src/libANGLE/renderer/wgpu/wgpu_format_utils.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_format_utils.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_format_utils.cpp
+@@ -47,7 +47,7 @@
+ FormatTable::FormatTable() {}
+ FormatTable::~FormatTable() {}
+
+-void FormatTable::initialize()
++void FormatTable::initialize(bool textureComponentSwizzle)
+ {
+     for (size_t formatIndex = 0; formatIndex < angle::kNumANGLEFormats; ++formatIndex)
+     {
+@@ -57,6 +57,13 @@
+
+         format.initialize(intendedAngleFormat);
+         format.mIntendedFormatID = intendedFormatID;
++
++        // Keep GLES2 alpha-only textures usable on devices without component swizzle.
++        // The existing alpha upload conversion fills the RGBA view's alpha channel.
++        if (!textureComponentSwizzle && intendedFormatID == angle::FormatID::A8_UNORM)
++        {
++            format.mActualImageFormatID = angle::FormatID::R8G8B8A8_UNORM;
++        }
+
+         gl::TextureCaps textureCaps;
+         FillTextureCaps(format.getActualImageFormat(), format.mActualImageFormatID, &textureCaps);
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_format_utils.h b/src/libANGLE/renderer/wgpu/wgpu_format_utils.h
+--- a/src/libANGLE/renderer/wgpu/wgpu_format_utils.h
++++ b/src/libANGLE/renderer/wgpu/wgpu_format_utils.h
+@@ -125,7 +125,7 @@
+     FormatTable();
+     ~FormatTable();
+
+-    void initialize();
++    void initialize(bool textureComponentSwizzle);
+
+     ANGLE_INLINE const Format &operator[](GLenum internalFormat) const
+     {
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -657,12 +657,13 @@
+ }
+
+ angle::Result ImageHelper::createFullTextureView(TextureViewHandle &textureViewOut,
+-                                                 WGPUTextureViewDimension desiredViewDimension)
++                                                 WGPUTextureViewDimension desiredViewDimension,
++                                                 const WGPUTextureComponentSwizzle *swizzle)
+ {
+     return createTextureView(mFirstAllocatedLevel, mTextureDescriptor.mipLevelCount, 0,
+                              mTextureDescriptor.size.depthOrArrayLayers, textureViewOut,
+                              desiredViewDimension, WGPUTextureAspect_All,
+-                             WGPUTextureFormat_Undefined);
++                             WGPUTextureFormat_Undefined, swizzle);
+ }
+
+ angle::Result ImageHelper::createTextureView(
+@@ -673,13 +674,22 @@
+     TextureViewHandle &textureViewOut,
+     Optional<WGPUTextureViewDimension> desiredViewDimension,
+     WGPUTextureAspect aspect,
+-    WGPUTextureFormat format)
++    WGPUTextureFormat format,
++    const WGPUTextureComponentSwizzle *swizzle)
+ {
+     if (!isTextureLevelInAllocatedImage(targetLevel))
+     {
+         return angle::Result::Stop;
+     }
+     WGPUTextureViewDescriptor textureViewDesc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
++    WGPUTextureComponentSwizzleDescriptor swizzleDesc =
++        WGPU_TEXTURE_COMPONENT_SWIZZLE_DESCRIPTOR_INIT;
++    if (swizzle)
++    {
++        swizzleDesc.swizzle          = *swizzle;
++        textureViewDesc.nextInChain = &swizzleDesc.chain;
++        textureViewDesc.usage       = WGPUTextureUsage_TextureBinding;
++    }
+     textureViewDesc.aspect                    = aspect;
+     textureViewDesc.baseArrayLayer =
+         (mTextureDescriptor.dimension == WGPUTextureDimension_3D) ? 0 : layerIndex;
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.h b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.h
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.h
+@@ -198,7 +198,8 @@
+                                                WGPUTextureAspect aspect,
+                                                WGPUTextureFormat format);
+     angle::Result createFullTextureView(TextureViewHandle &textureViewOut,
+-                                        WGPUTextureViewDimension desiredViewDimension);
++                                        WGPUTextureViewDimension desiredViewDimension,
++                                        const WGPUTextureComponentSwizzle *swizzle = nullptr);
+     angle::Result createTextureView(gl::LevelIndex targetLevel,
+                                     uint32_t levelCount,
+                                     uint32_t layerIndex,
+@@ -206,7 +207,8 @@
+                                     TextureViewHandle &textureViewOut,
+                                     Optional<WGPUTextureViewDimension> desiredViewDimension,
+                                     WGPUTextureAspect aspect,
+-                                    WGPUTextureFormat format);
++                                    WGPUTextureFormat format,
++                                    const WGPUTextureComponentSwizzle *swizzle = nullptr);
+     LevelIndex toWgpuLevel(gl::LevelIndex levelIndexGl) const;
+     gl::LevelIndex toGlLevel(LevelIndex levelIndexWgpu) const;
+     bool isTextureLevelInAllocatedImage(gl::LevelIndex textureLevel) const;

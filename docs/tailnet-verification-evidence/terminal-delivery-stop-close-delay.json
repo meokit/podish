@@ -1,0 +1,49 @@
+{
+  "expect": "frame",
+  "imageStore": "/Users/jiangyiheng/repos/x86emu-android13/artifacts/fixtures-hwc/served-hwc",
+  "config": {
+    "version": 1,
+    "name": "P0 verify",
+    "imagePath": "/fixture/image.json",
+    "memoryMiB": 1536,
+    "orientation": "landscape",
+    "fps": 30
+  },
+  "result": {
+    "ok": true,
+    "containerId": "browserwasm",
+    "imageRef": "http://127.0.0.1:59125/fixture/image.json"
+  },
+  "startMs": 93.0,
+  "frames": 1,
+  "errors": [],
+  "firstFrameSeconds": 138.0,
+  "contentReadySeconds": 254.7,
+  "contentReady": true,
+  "terminals": [
+    {
+      "code": 1,
+      "storageStatus": 0,
+      "storageMessage": "",
+      "at": 262185.7899999991
+    }
+  ],
+  "stopTimerFired": false,
+  "terminalHoldLogged": true,
+  "guestOutputTail": "linker: Warning: failed to find generated linker configuration from \"/linkerconfig/ld.config.txt\"\r\nWARNING: linker: Warning: failed to find generated linker configuration from \"/linkerconfig/ld.config.txt\"\r\n",
+  "canvasStats": {
+    "width": 960,
+    "height": 540,
+    "uniqueColors": 451,
+    "samples": 5345,
+    "mean": [
+      20,
+      22,
+      34
+    ]
+  },
+  "pageErrors": [
+    "Failed to load resource: the server responded with a status of 404 (File not found)",
+    "[01:30:25.758] [FAIL] Podish.Core.PodishContext: KernelScheduler returned but main task has not exited. status=Waiting mode=WaitingAsyncSyscall pendingSyscall=True continuation=False"
+  ]
+}

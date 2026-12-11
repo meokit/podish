@@ -1,0 +1,65 @@
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp b/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp
+@@ -13,6 +13,7 @@
+ #include "common/hash_utils.h"
+ #include "common/span.h"
+ #include "libANGLE/Error.h"
++#include "libANGLE/ProgramExecutable.h"
+ #include "libANGLE/renderer/wgpu/ContextWgpu.h"
+
+ namespace rx
+@@ -373,34 +374,41 @@
+     pipelineDesc.primitive.frontFace = UnpackFrontFace(mPrimitiveState.frontFace);
+     pipelineDesc.primitive.cullMode  = static_cast<WGPUCullMode>(mPrimitiveState.cullMode);
+
+-    size_t attribCount = 0;
++    size_t bufferCount = 0;
+     gl::AttribArray<WGPUVertexBufferLayout> vertexBuffers;
+     gl::AttribArray<WGPUVertexAttribute> vertexAttribs;
+-
+-    for (PackedVertexAttribute packedAttrib : mVertexAttributes)
+-    {
++    vertexBuffers.fill(WGPU_VERTEX_BUFFER_LAYOUT_INIT);
++
++    // ContextWgpu binds buffers by GLES attribute location, not by their dense order
++    // among enabled arrays. Keep the same slot numbers in the pipeline layout. Empty
++    // entries (undefined step mode and no attributes) are null WebGPU layouts.
++    // An enabled array unused by this executable must not require a buffer binding.
++    const gl::AttributesMask active =
++        context->getState().getProgramExecutable()->getActiveAttribLocationsMask();
++    for (size_t slot : active)
++    {
++        const PackedVertexAttribute &packedAttrib = mVertexAttributes[slot];
+         if (!packedAttrib.enabled)
+         {
+             continue;
+         }
+
+-        WGPUVertexAttribute &newAttribute   = vertexAttribs[attribCount];
++        WGPUVertexAttribute &newAttribute   = vertexAttribs[slot];
+         newAttribute                        = WGPU_VERTEX_ATTRIBUTE_INIT;
+         newAttribute.format                 = static_cast<WGPUVertexFormat>(packedAttrib.format);
+         newAttribute.offset                 = packedAttrib.offset;
+         newAttribute.shaderLocation         = packedAttrib.shaderLocation;
+
+-        WGPUVertexBufferLayout &newBufferLayout   = vertexBuffers[attribCount];
+-        newBufferLayout                           = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
++        WGPUVertexBufferLayout &newBufferLayout   = vertexBuffers[slot];
+         newBufferLayout.arrayStride               = packedAttrib.stride;
+-        newBufferLayout.stepMode                  = WGPUVertexStepMode_Undefined;
++        newBufferLayout.stepMode                  = WGPUVertexStepMode_Vertex;
+         newBufferLayout.attributeCount            = 1;
+         newBufferLayout.attributes                = &newAttribute;
+
+-        attribCount++;
+-    }
+-
+-    pipelineDesc.vertex.bufferCount = attribCount;
++        bufferCount = std::max(bufferCount, slot + 1);
++    }
++
++    pipelineDesc.vertex.bufferCount = bufferCount;
+     pipelineDesc.vertex.buffers     = vertexBuffers.data();
+
+     WGPUFragmentState fragmentState = WGPU_FRAGMENT_STATE_INIT;

@@ -1,14 +1,16 @@
 using System.Runtime.InteropServices;
 using Fiberish.Core;
+using static Podish.Core.Graphics.GlesOp;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class AngleDevice
 {
-    private const uint Texture2D = 0x0DE1, Texture0 = 0x84C0;
-    private const uint TextureBinding2D = 0x8069, ActiveTexture = 0x84E0;
-    private const uint MagFilter = 0x2800, MinFilter = 0x2801, WrapS = 0x2802, WrapT = 0x2803;
-    private const uint ReadFramebuffer = 0x8CA8, ReadFramebufferBinding = 0x8CAA;
+    private const uint Texture2D = GL_TEXTURE_2D, Texture0 = GL_TEXTURE0;
+    private const uint TextureBinding2D = GL_TEXTURE_BINDING_2D, ActiveTexture = GL_ACTIVE_TEXTURE;
+    private const uint MagFilter = GL_TEXTURE_MAG_FILTER, MinFilter = GL_TEXTURE_MIN_FILTER, WrapS = GL_TEXTURE_WRAP_S, WrapT = GL_TEXTURE_WRAP_T;
+    private const uint ReadFramebuffer = GL_READ_FRAMEBUFFER, ReadFramebufferBinding = GL_READ_FRAMEBUFFER_BINDING;
 
     private sealed record ImageTexture(KmsEglOutput.TextureBo Buffer, uint Sampler);
 
@@ -26,9 +28,9 @@ internal sealed unsafe partial class AngleDevice
         if (name == 0) return Flag(context, InvalidOperation);
         var previous = state.Textures.GetValueOrDefault(name);
         if (previous?.Buffer == buffer) return 0;
-        if (previous == null && state.Textures.Count >= MaxObjects) return Flag(context, 0x0505);
+        if (previous == null && state.Textures.Count >= MaxObjects) return Flag(context, GL_OUT_OF_MEMORY);
         var sampler = previous?.Sampler ?? _kms!.CreateImageSampler();
-        if (sampler == 0) return Flag(context, 0x0505);
+        if (sampler == 0) return Flag(context, GL_OUT_OF_MEMORY);
 
         // Guest texture objects keep their own parameter state while sharing image storage.
         CopyImageSamplerParameter(sampler, MagFilter);
@@ -44,7 +46,7 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private bool DispatchImageTextureGl(Context context, uint op, Span<uint> a, GuestMemory guest, out int value)
+    private bool DispatchImageTextureGl(Context context, uint op, GlesArgs a, GuestMemory guest, out int value)
     {
         var state = context.Managed!;
         value = 0;
@@ -107,7 +109,7 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private int SampleImageTextures(Context context, uint op, Span<uint> args, GuestMemory guest)
+    private int SampleImageTextures(Context context, uint op, GlesArgs args, GuestMemory guest)
     {
         var state = context.Managed!;
         if (!TryGetExternalUnits(context, out var externalUnits)) return Flag(context, InvalidOperation);
@@ -122,7 +124,7 @@ internal sealed unsafe partial class AngleDevice
                 if (externalUnits?.Contains(unit) == true || !state.Textures.TryGetValue(name, out var texture)) continue;
                 if (!texture.Buffer.WaitForSample()) return Flag(context, InvalidOperation);
                 SelectTextureUnit(unit);
-                var sampler = (uint)GetInteger(0x8919); // GL_SAMPLER_BINDING on the active unit
+                var sampler = (uint)GetInteger(GL_SAMPLER_BINDING); // GL_SAMPLER_BINDING on the active unit
                 bindings.Add((unit, (uint)GetInteger(TextureBinding2D), sampler));
                 BindTexture2D(texture.Buffer.Texture);
                 if (sampler == 0) _kms!.BindImageSampler(unit - Texture0, texture.Sampler);
@@ -135,8 +137,8 @@ internal sealed unsafe partial class AngleDevice
                     if (texture.Buffer?.WaitForSample() == false) return Flag(context, InvalidOperation);
                     SelectTextureUnit(unit);
                     var name = texture.Buffer?.Texture ?? EmptyExternalTexture(state);
-                    if (name == 0) return Flag(context, 0x0505);
-                    bindings.Add((unit, (uint)GetInteger(TextureBinding2D), (uint)GetInteger(0x8919)));
+                    if (name == 0) return Flag(context, GL_OUT_OF_MEMORY);
+                    bindings.Add((unit, (uint)GetInteger(TextureBinding2D), (uint)GetInteger(GL_SAMPLER_BINDING)));
                     BindTexture2D(name);
                     _kms!.BindImageSampler(unit - Texture0, texture.Sampler);
                 }
@@ -162,9 +164,9 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private bool DeleteGuestTextures(Context context, Span<uint> args, GuestMemory guest, out int value)
+    private bool DeleteGuestTextures(Context context, GlesArgs args, GuestMemory guest, out int value)
     {
-        var names = MemoryMarshal.Cast<byte, uint>(guest.Input(args[1], Count(args[0], 4)));
+        var names = MemoryMarshal.Cast<byte, uint>(guest.Input(args.Pointer(1), Count(args[0], 4)));
         value = 0;
         var state = context.Managed!;
         foreach (uint name in names)
@@ -182,7 +184,7 @@ internal sealed unsafe partial class AngleDevice
         foreach (var (fbo, name) in state.TextureAttachments.ToArray())
             if (names.Contains(name)) state.TextureAttachments.Remove(fbo);
 
-        var framebuffer = (uint)GetInteger(0x8CA6);
+        var framebuffer = (uint)GetInteger(GL_FRAMEBUFFER_BINDING);
         if (state.Framebuffers.TryGetValue(framebuffer, out var attachment) &&
             attachment.Type == TextureObject && names.Contains(attachment.Name) &&
             state.Textures.TryGetValue(attachment.Name, out var texture) && ReferenceEquals(texture, attachment.Texture))
@@ -203,7 +205,7 @@ internal sealed unsafe partial class AngleDevice
                 .Select(entry => entry.Key).ToArray();
         if (attachments.Length == 0) return;
 
-        var bound = (uint)GetInteger(0x8CA6);
+        var bound = (uint)GetInteger(GL_FRAMEBUFFER_BINDING);
         var bind = (delegate* unmanaged[Cdecl]<uint, uint, void>)Gl("glBindFramebuffer");
         foreach (uint framebuffer in attachments)
         {
@@ -220,7 +222,7 @@ internal sealed unsafe partial class AngleDevice
         bind(DrawFramebuffer, bound);
     }
 
-    private void RespecifyImageTexture(Context context, uint op, Span<uint> args, GuestMemory guest, uint name,
+    private void RespecifyImageTexture(Context context, uint op, GlesArgs args, GuestMemory guest, uint name,
         ImageTexture texture)
     {
         var preserveBaseLevel = op == GlGenerateMipmap || (op != GlTexStorage2D && args[1] != 0);
@@ -240,8 +242,8 @@ internal sealed unsafe partial class AngleDevice
     {
         var texImage = (delegate* unmanaged[Cdecl]<uint, int, int, int, int, int, uint, uint, void*, void>)
             Gl("glTexImage2D");
-        for (int level = 1, width = GetInteger(0x0D33) >> 1; width != 0; level++, width >>= 1)
-            texImage(Texture2D, level, 0x1908, 0, 0, 0, 0x1908, 0x1401, null);
+        for (int level = 1, width = GetInteger(GL_MAX_TEXTURE_SIZE) >> 1; width != 0; level++, width >>= 1)
+            texImage(Texture2D, level, GL_RGBA, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
     }
 
     private bool CopyImageBaseLevel(Context context, KmsEglOutput.TextureBo buffer)
@@ -252,7 +254,7 @@ internal sealed unsafe partial class AngleDevice
         ((delegate* unmanaged[Cdecl]<int, uint*, void>)Gl("glGenFramebuffers"))(1, &framebuffer);
         if (framebuffer == 0)
         {
-            Flag(context, 0x0505);
+            Flag(context, GL_OUT_OF_MEMORY);
             return false;
         }
         try
@@ -260,7 +262,7 @@ internal sealed unsafe partial class AngleDevice
             bind(ReadFramebuffer, framebuffer);
             ((delegate* unmanaged[Cdecl]<uint, uint, uint, uint, int, void>)Gl("glFramebufferTexture2D"))
                 (ReadFramebuffer, ColorAttachment, Texture2D, buffer.Texture, 0);
-            if (((delegate* unmanaged[Cdecl]<uint, uint>)Gl("glCheckFramebufferStatus"))(ReadFramebuffer) != 0x8CD5)
+            if (((delegate* unmanaged[Cdecl]<uint, uint>)Gl("glCheckFramebufferStatus"))(ReadFramebuffer) != GL_FRAMEBUFFER_COMPLETE)
             {
                 Flag(context, InvalidOperation);
                 return false;
@@ -268,7 +270,7 @@ internal sealed unsafe partial class AngleDevice
             var getError = (delegate* unmanaged[Cdecl]<uint>)Gl("glGetError");
             SaveNativeErrors(context, getError);
             ((delegate* unmanaged[Cdecl]<uint, int, uint, int, int, int, int, int, void>)Gl("glCopyTexImage2D"))
-                (Texture2D, 0, buffer.PrimeFormat == 0x34325258 ? 0x1907u : 0x1908u, 0, 0,
+                (Texture2D, 0, buffer.PrimeFormat == 0x34325258 ? (uint)GL_RGB : (uint)GL_RGBA, 0, 0,
                     (int)buffer.Width, (int)buffer.Height, 0);
             return CheckNativeError(context, getError);
         }
@@ -279,7 +281,7 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private bool ForwardTextureOperation(Context context, uint op, Span<uint> args, GuestMemory guest)
+    private bool ForwardTextureOperation(Context context, uint op, GlesArgs args, GuestMemory guest)
     {
         var getError = (delegate* unmanaged[Cdecl]<uint>)Gl("glGetError");
         SaveNativeErrors(context, getError);

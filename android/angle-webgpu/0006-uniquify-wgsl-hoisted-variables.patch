@@ -1,0 +1,15 @@
+diff --git a/src/compiler/translator/tree_ops/wgsl/PullExpressionsIntoFunctions.cpp b/src/compiler/translator/tree_ops/wgsl/PullExpressionsIntoFunctions.cpp
+--- a/src/compiler/translator/tree_ops/wgsl/PullExpressionsIntoFunctions.cpp
++++ b/src/compiler/translator/tree_ops/wgsl/PullExpressionsIntoFunctions.cpp
+@@ -559,8 +559,10 @@
+             TType *globalType = new TType(var->getType());
+             globalType->setQualifier(EvqGlobal);
+
++            // Locals with the same name can be hoisted from different scopes.
+             const TVariable *replacementVariable =
+-                new TVariable(mSymbolTable, var->name(), globalType, var->symbolType());
++                new TVariable(mSymbolTable, kEmptyImmutableString, globalType,
++                              SymbolType::AngleInternal);
+
+             // Make sure to declare global variable replacement. Ignore the init expression, that
+             // will be done in the same place as the temporary declaration.

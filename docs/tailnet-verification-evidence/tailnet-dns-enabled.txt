@@ -1,0 +1,6 @@
+# Tailnet DNS enabled run (exit node selected): webview-dns/enabled.log
+# date: 2026-12-11 05:04-05:30 (host)
+# CONN| LinkAddresses: [ 10.88.0.2/24 ] DnsAddresses: [ /100.100.100.100 ]
+# WVB|DNS_MAGIC|PING podish-official-echo.podish.test (100.64.0.9) 56(84) bytes of data.
+# WVB|DNS_NC_RC=0
+# WVB|DNS_PUBLIC|PING example.com (172.66.147.243) 56(84) bytes of data.

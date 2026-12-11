@@ -1,0 +1,23 @@
+diff --git a/init/service_parser.cpp b/init/service_parser.cpp
+--- a/init/service_parser.cpp
++++ b/init/service_parser.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include <android-base/logging.h>
+ #include <android-base/parseint.h>
++#include <android-base/properties.h>
+ #include <android-base/strings.h>
+ #include <hidl-util/FQName.h>
+ #include <processgroup/processgroup.h>
+@@ -52,6 +53,11 @@
+ namespace init {
+ 
+ Result<void> ServiceParser::ParseCapabilities(std::vector<std::string>&& args) {
++    if (android::base::GetBoolProperty("ro.boot.podish", false)) {
++        service_->capabilities_.reset();
++        return {};
++    }
++
+     service_->capabilities_ = 0;
+ 
+     if (!CapAmbientSupported()) {

@@ -34,7 +34,7 @@ enum class ValType : uint8_t {
 enum class SectionId : uint8_t { Custom = 0, Type = 1, Import = 2, Function = 3, Export = 7, Code = 10 };
 enum class ExternalKind : uint8_t { Function = 0, Table = 1, Memory = 2 };
 enum class TypeForm : uint8_t { Function = 0x60 };
-enum class LimitsFlags : uint8_t { MinOnly = 0 };
+enum class LimitsFlags : uint8_t { MinOnly = 0, SharedMinMax = 3 };
 enum class NameSubsection : uint8_t { Function = 1 };
 
 inline constexpr uint32_t kHandlerTypeIndex = 0;
@@ -361,14 +361,17 @@ public:
     void I32TruncSatF64S() { code_.Op(Opcode::I32TruncSatF64S); }
 
     // SIMD128
+    void SimdOp(Opcode opcode) { code_.Op(opcode); }
+    void SimdLaneOp(Opcode opcode, uint8_t lane) { LaneOp(opcode, lane); }
     void V128Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Load, align, offset); }
     void V128Load64Splat(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Load64Splat, align, offset); }
     void V128Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Store, align, offset); }
-    void V128ConstZero() {
+    void V128Const(uint64_t lo, uint64_t hi) {
         code_.Op(Opcode::V128Const);
-        static constexpr uint8_t kZero[16] = {};
-        code_.Bytes(kZero, 16);
+        for (unsigned i = 0; i < 64; i += 8) code_.Byte(lo >> i);
+        for (unsigned i = 0; i < 64; i += 8) code_.Byte(hi >> i);
     }
+    void V128ConstZero() { V128Const(0, 0); }
     void I8x16Shuffle(const uint8_t lanes[16]) {
         code_.Op(Opcode::I8X16Shuffle);
         code_.Bytes(lanes, 16);
@@ -401,12 +404,28 @@ public:
     void V128Xor() { code_.Op(Opcode::V128Xor); }
     void V128Bitselect() { code_.Op(Opcode::V128BitSelect); }
 
+    void V128Load8Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
+        MemOp(Opcode::V128Load8Lane, align, offset);
+        code_.Byte(lane);
+    }
+    void V128Load16Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
+        MemOp(Opcode::V128Load16Lane, align, offset);
+        code_.Byte(lane);
+    }
     void V128Load32Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
         MemOp(Opcode::V128Load32Lane, align, offset);
         code_.Byte(lane);
     }
     void V128Load64Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
         MemOp(Opcode::V128Load64Lane, align, offset);
+        code_.Byte(lane);
+    }
+    void V128Store8Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
+        MemOp(Opcode::V128Store8Lane, align, offset);
+        code_.Byte(lane);
+    }
+    void V128Store16Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
+        MemOp(Opcode::V128Store16Lane, align, offset);
         code_.Byte(lane);
     }
     void V128Store32Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
@@ -532,8 +551,16 @@ private:
             ByteBuf sec;
             sec.U32(2 + defined_func);
             WriteImport(sec, "memory", ExternalKind::Memory);
+#if defined(__EMSCRIPTEN_PTHREADS__)
+            // Shared wasm32 imports require a matching shared memory type
+            // and a maximum. The owner may have a lower maximum.
+            sec.Byte(static_cast<uint8_t>(LimitsFlags::SharedMinMax));
+            sec.U32(1);
+            sec.U32(65536);
+#else
             sec.Byte(static_cast<uint8_t>(LimitsFlags::MinOnly));
             sec.U32(1);
+#endif
 
             WriteImport(sec, "__indirect_function_table", ExternalKind::Table);
             sec.Byte(static_cast<uint8_t>(ValType::FuncRef));

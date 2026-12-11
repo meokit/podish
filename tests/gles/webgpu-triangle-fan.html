@@ -1,0 +1,77 @@
+<!doctype html><meta charset="utf-8"><pre id="output"></pre>
+<script type="module">
+import createAngle from './angle-webgpu.mjs';
+const mode=new URLSearchParams(location.search).get('case');
+const log=s=>{document.querySelector('#output').textContent+=s+'\n';console.log(s)};
+const errors=[];
+const orig=GPUAdapter.prototype.requestDevice;
+GPUAdapter.prototype.requestDevice=async function(...args){
+    const device=await orig.apply(this,args);
+    device.addEventListener('uncapturederror',e=>{errors.push(e.error.message);log('WEBGPU ERROR '+e.error.message)});
+    return device;
+};
+try {
+    const angle=await createAngle({print:log,printErr:log});
+    if(!await angle._podish_angle_webgpu_device())throw Error('WebGPU device failed');
+    const g=(name,...args)=>angle['_GL_'+name](...args);
+    const es2=mode==='client';
+    const context=await angle._podish_angle_webgpu_create_context(es2?2:3,0);
+    if(!context||angle._podish_angle_webgpu_current(context,0,0))throw Error('Context failed');
+    const mem=angle._malloc(4096), v=()=>new DataView(angle.HEAPU8.buffer);
+    const str=s=>{angle.HEAPU8.set(new TextEncoder().encode(s+'\0'),mem);return mem;};
+    const gen=async(name)=>{await g(name,1,mem);return v().getUint32(mem,true)};
+    const compile=async(type,source)=>{
+        const id=await g('CreateShader',type);str(source);v().setUint32(mem+2048,mem,true);
+        await g('ShaderSource',id,1,mem+2048,0);await g('CompileShader',id);
+        await g('GetShaderiv',id,0x8b81,mem);if(!v().getInt32(mem,true))throw Error('compile failed');
+        return id;
+    };
+    const p=await g('CreateProgram');
+    await g('AttachShader',p,await compile(0x8b31,es2?
+        '#version 100\nattribute vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}' :
+        '#version 300 es\nlayout(location=0) in vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}'));
+    await g('AttachShader',p,await compile(0x8b30,es2?
+        '#version 100\nprecision mediump float;void main(){gl_FragColor=vec4(0.,1.,0.,1.);}' :
+        '#version 300 es\nprecision highp float;out vec4 color;void main(){color=vec4(0.,1.,0.,1.);}'));
+    if(es2)await g('BindAttribLocation',p,0,str('pos'));
+    await g('LinkProgram',p);await g('GetProgramiv',p,0x8b82,mem);
+    if(!v().getInt32(mem,true))throw Error('link failed');
+    await g('UseProgram',p);
+    const tex=await gen('GenTextures');await g('BindTexture',0xde1,tex);
+    await g('TexImage2D',0xde1,0,es2?0x1908:0x8058,16,16,0,0x1908,0x1401,0);
+    await g('BindFramebuffer',0x8d40,await gen('GenFramebuffers'));
+    await g('FramebufferTexture2D',0x8d40,0x8ce0,0xde1,tex,0);
+    if(await g('CheckFramebufferStatus',0x8d40)!==0x8cd5)throw Error('FBO incomplete');
+    await g('Viewport',0,0,16,16);
+    // Non-zero first tests absolute vertex indices. Vertex zero is deliberately off-screen.
+    const xy=new Float32Array([99,99,-1,-1,1,-1,1,1,-1,1]);
+    const verts=angle._malloc(xy.byteLength);
+    angle.HEAPU8.set(new Uint8Array(xy.buffer),verts);
+    if(!es2){
+        await g('BindBuffer',0x8892,await gen('GenBuffers'));await g('BufferData',0x8892,xy.byteLength,verts,0x88e4);
+    }
+    await g('EnableVertexAttribArray',0);await g('VertexAttribPointer',0,2,0x1406,0,0,es2?verts:0);
+    await g('ClearColor',0,0,0,1);await g('Clear',0x4000);
+    if(mode==='indexed'||mode==='restart'){
+        // U16 source EBO, nonzero offset. Restart creates two triangles; the
+        // sentinel must not be an actual vertex and cannot join the fans.
+        const ix=mode==='restart'?new Uint16Array([99,1,2,3,65535,1,3,4]):new Uint16Array([99,1,2,3,4]);
+        angle.HEAPU8.set(new Uint8Array(ix.buffer),mem);
+        await g('BindBuffer',0x8893,await gen('GenBuffers'));
+        angle.HEAPU8.set(new Uint8Array(ix.buffer),mem);await g('BufferData',0x8893,ix.byteLength,mem,0x88e4);
+        if(mode==='restart')await g('Enable',0x8d69);
+        await g('DrawElements',6,ix.length-1,0x1403,2);
+    }else{
+        // Also verifies GLES2's legacy client attribute staging and a plain VBO.
+        await g('DrawArrays',6,1,4);
+    }
+    const samples=[];
+    for(const [x,y] of [[2,2],[13,2],[2,13],[13,13],[8,8]]){
+        await g('ReadPixels',x,y,1,1,0x1908,0x1401,mem);samples.push([...angle.HEAPU8.slice(mem,mem+4)]);
+    }
+    const glError=await g('GetError');
+    const ok=samples.every(s=>s.join(',')==='0,255,0,255')&&!glError&&!errors.length;
+    log(mode+' samples='+JSON.stringify(samples)+' glError='+glError+' '+(ok?'PASS':'FAIL'));
+    log('EXIT '+(ok?0:1));
+}catch(e){log(String(e));log('EXIT 1');}
+</script>

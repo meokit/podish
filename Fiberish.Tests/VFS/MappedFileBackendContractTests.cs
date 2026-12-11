@@ -186,7 +186,10 @@ public sealed class MappedFileBackendContractTests
 
         Assert.Equal(inodeIdentity, record.FileIdentity);
         Assert.Equal(inodeIdentity, binding!.Value.FileIdentity);
-        Assert.Equal(inodeIdentity, binding.Value.Page!.Value.FileIdentity);
+        var resident = binding.Value.Mapping!.PeekVmPage(binding.Value.PageIndex);
+        Assert.True(resident.HasValue);
+        Assert.Equal(inodeIdentity, resident.Value.FileIdentity);
+        Assert.True(binding.Value.HostPage.SameSlot(resident.Value.HostPage));
     }
 
     [Theory]

@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.VFS;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
@@ -8,7 +9,7 @@ internal sealed unsafe partial class AngleDevice
 {
     private const int GbmSlots = 3;
 
-    private sealed class GbmSlot(AngleLibrary angle, KmsEglOutput output, nint surface, int width, int height)
+    private sealed class GbmSlot(HostGlLibrary angle, KmsEglOutput output, nint surface, int width, int height)
         : DrmScanoutBuffer((uint)width, (uint)height, (uint)width * 4)
     {
         internal readonly nint Surface = surface;
@@ -46,14 +47,14 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private int CreateGbmSurface(Session session, FiberTask task, int width, int height, int fd, uint handles,
+    private int CreateGbmSurface(Session session, FiberTask task, int width, int height, int fd, ulong handles,
         GuestMemory guest)
     {
         if (!HasKmsOutput || _kms == null || task.Process.Syscalls.GetFD(fd, task) is not { OpenedInode: DrmCardInode card } file)
-            return -0x300B; // EGL_BAD_NATIVE_WINDOW
-        if (!ValidSize(width, height)) return -0x3004;
+            return -EGL_BAD_NATIVE_WINDOW;
+        if (!ValidSize(width, height)) return -EGL_BAD_ATTRIBUTE;
         if (session.Surfaces.Count >= MaxObjects || !FitsSurfaceBudget(width, height * GbmSlots))
-            return -0x3003;
+            return -EGL_BAD_ALLOC;
 
         var buffers = new GbmBuffers(card, file);
         var added = false;
@@ -69,10 +70,10 @@ internal sealed unsafe partial class AngleDevice
                 var slot = new GbmSlot(_angle, _kms, backing, width, height);
                 buffers.Slots[i] = slot;
                 slot.Handle = card.RegisterGpuBuffer(file, slot);
-                if (slot.Handle == 0) return -0x3003;
+                if (slot.Handle == 0) return -EGL_BAD_ALLOC;
                 ids[i] = slot.Handle;
             }
-            if (!_kms.InitializePbuffers(pbuffers)) return -0x3003; // EGL_BAD_ALLOC
+            if (!_kms.InitializePbuffers(pbuffers)) return -EGL_BAD_ALLOC;
             guest.Write(handles, MemoryMarshal.AsBytes(ids));
             var id = session.NextId++;
             session.Surfaces.Add(id, new Surface(buffers.Slots[0]!.Surface, width, height, Gbm)
@@ -101,7 +102,7 @@ internal sealed unsafe partial class AngleDevice
                 break;
             }
         }
-        if (next < 0) return -0x3002; // The application must release a GBM front buffer.
+        if (next < 0) return -EGL_BAD_ACCESS; // The application must release a GBM front buffer.
 
         var fence = _kms!.Fence();
         if (fence == 0) return AngleError();

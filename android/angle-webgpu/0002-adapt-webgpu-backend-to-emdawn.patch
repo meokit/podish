@@ -1,0 +1,115 @@
+diff --git a/src/common/SimpleMutex.h b/src/common/SimpleMutex.h
+index 7d08e8a..98b5c66 100644
+--- a/src/common/SimpleMutex.h
++++ b/src/common/SimpleMutex.h
+@@ -33,5 +33,5 @@
+ //
+ // There is no TSAN support for futex currently, so it is disabled in that case
+-#if !defined(ANGLE_WITH_TSAN)
++#if !defined(ANGLE_WITH_TSAN) && !defined(__EMSCRIPTEN__)
+ #    if defined(ANGLE_PLATFORM_LINUX) || defined(ANGLE_PLATFORM_ANDROID)
+ // Linux has had futexes for a very long time.  Assume support.
+diff --git a/src/compiler/translator/wgsl/RewritePipelineVariables.cpp b/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
+index c224d70..57824e7 100644
+--- a/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
++++ b/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
+@@ -7,4 +7,5 @@
+ #include "compiler/translator/wgsl/RewritePipelineVariables.h"
+
++#include <iostream>
+ #include <string>
+ #include <utility>
+diff --git a/src/libANGLE/renderer/wgpu/DisplayWgpu.cpp b/src/libANGLE/renderer/wgpu/DisplayWgpu.cpp
+index c71888e..bf3e2d9 100644
+--- a/src/libANGLE/renderer/wgpu/DisplayWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/DisplayWgpu.cpp
+@@ -10,5 +10,9 @@
+ #include "libANGLE/renderer/wgpu/DisplayWgpu.h"
+
+-#include <dawn/dawn_proc.h>
++#if !defined(__EMSCRIPTEN__)
++#    include <dawn/dawn_proc.h>
++#else
++#    include <cstdio>
++#endif
+
+ #include "common/debug.h"
+@@ -55,4 +59,8 @@ DisplayWgpu::~DisplayWgpu() {}
+ egl::Error DisplayWgpu::initialize(egl::Display *display)
+ {
++#if defined(__EMSCRIPTEN__)
++    mProcTable = webgpu::GetDefaultProcTable();
++    ANGLE_TRY(createWgpuDevice());
++#else
+     const egl::AttributeMap &attribs = display->getAttributeMap();
+     mProcTable                       = *reinterpret_cast<DawnProcTable *>(
+@@ -88,4 +96,5 @@ egl::Error DisplayWgpu::initialize(egl::Display *display)
+         ANGLE_TRY(createWgpuDevice());
+     }
++#endif
+
+     mQueue = webgpu::QueueHandle::Acquire(&mProcTable, mProcTable.deviceGetQueue(mDevice.get()));
+@@ -540,4 +549,15 @@ egl::Error DisplayWgpu::createWgpuDevice()
+     mDevice = deviceResult.device;
+
++#if defined(__EMSCRIPTEN__)
++    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
++    if (mProcTable.adapterGetInfo(mAdapter.get(), &info) == WGPUStatus_Success)
++    {
++        std::printf("ANGLE WebGPU adapter vendor=%.*s architecture=%.*s\n",
++               static_cast<int>(info.vendor.length), info.vendor.data,
++               static_cast<int>(info.architecture.length), info.architecture.data);
++        mProcTable.adapterInfoFreeMembers(info);
++    }
++#endif
++
+     return egl::NoError();
+ }
+diff --git a/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp b/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp
+index 979eeb4..930a96a 100644
+--- a/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ProgramWgpu.cpp
+@@ -9,4 +9,6 @@
+
+ #include "libANGLE/renderer/wgpu/ProgramWgpu.h"
++
++#include <iostream>
+ #include "common/unsafe_buffers.h"
+
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_utils.h b/src/libANGLE/renderer/wgpu/wgpu_utils.h
+index 51a6f17..3cc443e 100644
+--- a/src/libANGLE/renderer/wgpu/wgpu_utils.h
++++ b/src/libANGLE/renderer/wgpu/wgpu_utils.h
+@@ -63,4 +63,13 @@
+     PROC(Sync)
+
++#if defined(__EMSCRIPTEN__)
++#    define ANGLE_DAWN_NATIVE_OBJECTS_X(PROC)
++#else
++#    define ANGLE_DAWN_NATIVE_OBJECTS_X(PROC) \
++        PROC(SharedBufferMemory, sharedBufferMemory) \
++        PROC(SharedFence, sharedFence) \
++        PROC(SharedTextureMemory, sharedTextureMemory)
++#endif
++
+ #define ANGLE_WGPU_OBJECTS_X(PROC)                 \
+     PROC(Adapter, adapter)                         \
+@@ -84,7 +93,5 @@
+     PROC(Sampler, sampler)                         \
+     PROC(ShaderModule, shaderModule)               \
+-    PROC(SharedBufferMemory, sharedBufferMemory)   \
+-    PROC(SharedFence, sharedFence)                 \
+-    PROC(SharedTextureMemory, sharedTextureMemory) \
++    ANGLE_DAWN_NATIVE_OBJECTS_X(PROC)               \
+     PROC(Surface, surface)                         \
+     PROC(Texture, texture)                         \
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp b/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp
+index 44d3583..693785d 100644
+--- a/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp
+@@ -7,4 +7,5 @@
+ #include "libANGLE/renderer/wgpu/wgpu_wgsl_util.h"
+
++#include <iostream>
+ #include <sstream>
+ #include <string>

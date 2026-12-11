@@ -1,0 +1,4 @@
+#version 450
+layout(local_size_x = 2) in;
+layout(set = 0, binding = 0, std430) buffer Payload { vec4 result; } data;
+void main() { data.result = vec4(1.0); }

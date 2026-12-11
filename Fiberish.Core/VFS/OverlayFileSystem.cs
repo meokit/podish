@@ -103,6 +103,10 @@ public class OverlaySuperBlock : SuperBlock
     public IReadOnlyList<SuperBlock> LowerSBs { get; }
     public SuperBlock LowerSB { get; }
     public SuperBlock UpperSB { get; }
+
+    // New files and copy-up consume the writable upper, not the read-only
+    // image layers. The upper's actual quota and backing govern statfs.
+    public override FileSystemCapacity GetCapacity() => UpperSB.GetCapacity();
     public IOverlayWhiteoutCodec WhiteoutCodec { get; }
 #if FIBER_AARCH64_SMP
     internal bool SupportsCachedPathReads { get; }
@@ -1038,7 +1042,7 @@ public class OverlayInode : MappingBackedInode
         {
             _ = upperParent.Inode!.Unlink(upperName.Bytes);
             Logging.CreateLogger<OverlayInode>()
-                .LogWarning("CopyUp failed for {Name}: rc={Result}", upperName.ToDebugString(), copyPayloadRc);
+                .LogWarningDeferred("CopyUp failed for {Name}: rc={Result}", $"{upperName.ToDebugString()}{copyPayloadRc}");
             return copyPayloadRc;
         }
 

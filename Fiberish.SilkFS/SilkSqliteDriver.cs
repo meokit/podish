@@ -9,9 +9,9 @@ internal sealed class SilkSqliteConnection : IDisposable
     private sqlite3? _db;
     private bool _disposed;
 
-    public SilkSqliteConnection(string path)
+    public SilkSqliteConnection(string path, string? vfs = null)
     {
-        var rc = raw.sqlite3_open_v2(path, out var db, raw.SQLITE_OPEN_READWRITE | raw.SQLITE_OPEN_CREATE, vfs: null);
+        var rc = raw.sqlite3_open_v2(path, out var db, raw.SQLITE_OPEN_READWRITE | raw.SQLITE_OPEN_CREATE, vfs: vfs);
         if (rc != raw.SQLITE_OK)
         {
             var message = db != null && !db.IsInvalid
@@ -23,9 +23,20 @@ internal sealed class SilkSqliteConnection : IDisposable
         }
 
         _db = db;
-        ThrowIfError(raw.sqlite3_extended_result_codes(db, 1));
-        using var foreignKeys = Prepare("PRAGMA foreign_keys=ON"u8, persistent: false);
-        foreignKeys.ExecuteNonQuery();
+        try
+        {
+            ThrowIfError(raw.sqlite3_extended_result_codes(db, 1));
+            // Exclusive locking must be selected before the first schema access in WAL mode.
+            if (vfs != null) ExecuteNonQuery("PRAGMA locking_mode=EXCLUSIVE"u8);
+            ExecuteNonQuery("PRAGMA foreign_keys=ON"u8);
+            // Inline payload durability uses the same WAL transaction as metadata.
+            ExecuteNonQuery("PRAGMA synchronous=FULL"u8);
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     internal sqlite3 Handle => _db ?? throw new ObjectDisposedException(nameof(SilkSqliteConnection));

@@ -1,0 +1,13 @@
+diff --git a/src/compiler/translator/wgsl/RewritePipelineVariables.cpp b/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
+--- a/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
++++ b/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
+@@ -120,7 +120,8 @@
+             {"gl_FragCoord",
+              GlslToWgslBuiltinMapping{ImmutableString("gl_FragCoord"),
+                                       BuiltinAnnotation{ImmutableString("position")}, IOType::Input,
+-                                      BuiltInVariable::gl_FragCoord(), ImmutableString("vec4<f32>"),
++                                      // ESSL 100 and 300 use different symbols for gl_FragCoord.
++                                      nullptr, ImmutableString("vec4<f32>"),
+                                       ImmutableString(nullptr), ImmutableString(nullptr)}},
+             {"gl_FrontFacing",
+              GlslToWgslBuiltinMapping{ImmutableString("gl_FrontFacing"),

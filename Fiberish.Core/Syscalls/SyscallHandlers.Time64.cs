@@ -648,6 +648,9 @@ public partial class SyscallManager
             intervalSec > long.MaxValue / 1000 || valueSec > long.MaxValue / 1000)
             return -(int)Errno.EINVAL;
 
+        if (timerFd.IsAlarm && !task.Process.HasEffectiveCapability(Process.CapabilityWakeAlarm))
+            return -(int)Errno.EPERM;
+
         if (oldValuePtr != 0)
         {
             var oldRc = await SysTimerFdGetTime64(engine, fd, oldValuePtr, 0, 0, 0, 0);

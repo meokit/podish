@@ -419,6 +419,11 @@ public class TimerFdInode : TmpfsInode
     private Timer? _timer;
     private long _valueTicks; // Absolute expiration tick in the scheduler's real-time domain
 
+    internal static bool IsAlarmClock(int clockId) =>
+        clockId is LinuxConstants.CLOCK_REALTIME_ALARM or LinuxConstants.CLOCK_BOOTTIME_ALARM;
+
+    internal bool IsAlarm => IsAlarmClock(_clockId);
+
     public TimerFdInode(ulong ino, SuperBlock superBlock, int clockId = LinuxConstants.CLOCK_MONOTONIC)
         : base(ino, superBlock)
     {
@@ -450,7 +455,8 @@ public class TimerFdInode : TmpfsInode
         }
     }
 
-    private long AbsoluteNowMs() => _clockId == LinuxConstants.CLOCK_REALTIME
+    // Guest alarm clocks share the scheduler's time sources. The guest does not suspend the host.
+    private long AbsoluteNowMs() => _clockId is LinuxConstants.CLOCK_REALTIME or LinuxConstants.CLOCK_REALTIME_ALARM
         ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         : MonotonicClock.Milliseconds;
 

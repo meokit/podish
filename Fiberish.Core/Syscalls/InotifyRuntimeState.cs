@@ -309,38 +309,143 @@ public sealed class InotifyRuntimeState
     private readonly record struct Target(InotifyInode Owner, int Wd);
 }
 
-/// <summary>Per-guest-network sysctl values (currently /proc/sys/net/ipv4/conf/*/tag).</summary>
+/// <summary>
+///     Per-guest-network sysctl values backing /proc/sys/net/ipv4. Values are stored per
+///     memory context so unrelated guests never share network tuning.
+/// </summary>
 public sealed class NetworkSysctlState
 {
-    private int _lo;
-    private int _default;
-    private int _all;
+    public const string TagKnob = "tag";
+    public const string ScopeIpv4Conf = "ipv4/conf";
+    public const string ScopeIpv4Neigh = "ipv4/neigh";
+    public const string ScopeIpv6Conf = "ipv6/conf";
+    public const string ScopeIpv6Neigh = "ipv6/neigh";
+
+    public static readonly IReadOnlyList<string> ConfInterfaces = ["all", "default", "lo", "eth0"];
+    public static readonly IReadOnlyList<string> ConfKnobs =
+        ["accept_redirects", "send_redirects", "rp_filter", "forwarding", TagKnob];
+    public static readonly IReadOnlyList<string> Ipv6ConfKnobs =
+    [
+        "accept_ra", "accept_ra_rt_info_min_plen", "accept_ra_rt_info_max_plen", "accept_ra_rt_table",
+        "accept_redirects", "addr_gen_mode", "accept_dad", "dad_transmits", "disable_ipv6",
+        "forwarding", "optimistic_dad", "use_optimistic", "use_oif_addrs_only", "use_tempaddr"
+    ];
+    public static readonly IReadOnlyList<string> NeighKnobs =
+        ["base_reachable_time_ms", "retrans_time_ms", "ucast_solicit", "mcast_resolicit"];
+
+    private readonly Lock _gate = new();
+    private readonly Dictionary<(string Scope, string Iface, string Knob), int> _scoped = new();
+    private int _fwmarkReflect;
+    private int _tcpFwmarkAccept;
+    private int _ipForward;
+    private int _tcpDefaultInitRwnd = 60;
+    private int _pingGroupMin;
+    private int _pingGroupMax = 2147483647;
 
     public int GetTag(ProcSysNetworkInterface iface)
     {
-        return iface switch
-        {
-            ProcSysNetworkInterface.Lo => Volatile.Read(ref _lo),
-            ProcSysNetworkInterface.Default => Volatile.Read(ref _default),
-            ProcSysNetworkInterface.All => Volatile.Read(ref _all),
-            _ => 0
-        };
+        return GetConfValue(InterfaceName(iface), TagKnob);
     }
 
     public void SetTag(ProcSysNetworkInterface iface, int value)
     {
-        switch (iface)
+        SetConfValue(InterfaceName(iface), TagKnob, value);
+    }
+
+    public int GetConfValue(string iface, string knob)
+    {
+        return GetScopedValue(ScopeIpv4Conf, iface, knob);
+    }
+
+    public void SetConfValue(string iface, string knob, int value)
+    {
+        SetScopedValue(ScopeIpv4Conf, iface, knob, value);
+    }
+
+    public int GetScopedValue(string scope, string iface, string knob)
+    {
+        lock (_gate)
         {
-            case ProcSysNetworkInterface.Lo:
-                Volatile.Write(ref _lo, value);
-                break;
-            case ProcSysNetworkInterface.Default:
-                Volatile.Write(ref _default, value);
-                break;
-            case ProcSysNetworkInterface.All:
-                Volatile.Write(ref _all, value);
-                break;
+            if (_scoped.TryGetValue((scope, iface, knob), out var value))
+                return value;
         }
+
+        return DefaultFor(scope, knob);
+    }
+
+    public void SetScopedValue(string scope, string iface, string knob, int value)
+    {
+        lock (_gate)
+        {
+            _scoped[(scope, iface, knob)] = value;
+        }
+    }
+
+    public int FwmarkReflect
+    {
+        get => Volatile.Read(ref _fwmarkReflect);
+        set => Volatile.Write(ref _fwmarkReflect, value);
+    }
+
+    public int TcpFwmarkAccept
+    {
+        get => Volatile.Read(ref _tcpFwmarkAccept);
+        set => Volatile.Write(ref _tcpFwmarkAccept, value);
+    }
+
+    public int IpForward
+    {
+        get => Volatile.Read(ref _ipForward);
+        set => Volatile.Write(ref _ipForward, value);
+    }
+
+    public int TcpDefaultInitRwnd
+    {
+        get => Volatile.Read(ref _tcpDefaultInitRwnd);
+        set => Volatile.Write(ref _tcpDefaultInitRwnd, value);
+    }
+
+    public (int Min, int Max) PingGroupRange
+    {
+        get => (Volatile.Read(ref _pingGroupMin), Volatile.Read(ref _pingGroupMax));
+        set
+        {
+            Volatile.Write(ref _pingGroupMin, value.Min);
+            Volatile.Write(ref _pingGroupMax, value.Max);
+        }
+    }
+
+    private static int DefaultFor(string scope, string knob)
+    {
+        if (scope == ScopeIpv4Neigh || scope == ScopeIpv6Neigh)
+            return knob switch
+            {
+                "base_reachable_time_ms" => 30000,
+                "retrans_time_ms" => 1000,
+                "ucast_solicit" => 3,
+                _ => 0
+            };
+
+        return knob switch
+        {
+            "accept_redirects" => 1,
+            "send_redirects" => 1,
+            "rp_filter" => 1,
+            "accept_ra" => 1,
+            "accept_dad" => 1,
+            "dad_transmits" => 1,
+            _ => 0
+        };
+    }
+
+    private static string InterfaceName(ProcSysNetworkInterface iface)
+    {
+        return iface switch
+        {
+            ProcSysNetworkInterface.Lo => "lo",
+            ProcSysNetworkInterface.Default => "default",
+            _ => "all"
+        };
     }
 }
 

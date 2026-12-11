@@ -1,0 +1,5 @@
+T+0s Preparing runtime: Starting a new, temporary guest.
+T+2s Session started · waiting for display: Guest session created. Android cold boot can take several minutes.
+RESULT first_frame_seconds=None final_status=Session started · waiting for display
+CONSOLE error [16:29:30.817] [FAIL] Podish.Core.PodishContext: KernelScheduler returned but main task has not exited. status=Waiting mode=WaitingAsyncSyscall pendingSyscall=True continuation=False
+STOP Guest exited with code 1. Temporary guest data discarded.

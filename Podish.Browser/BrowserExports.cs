@@ -1,11 +1,16 @@
 using System.Buffers;
+using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.JavaScript;
 using System.Runtime.Versioning;
 using System.Text;
+using System.Text.Json;
 using Fiberish.Core;
 using Fiberish.Core.Net;
+using Fiberish.Memory;
+using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
 using Podish.Core;
 
@@ -37,7 +42,7 @@ public static partial class BrowserExports
             BrowserSabInterop.WaitForInterrupt,
             BrowserSabInterop.PollInterrupt,
             DispatchPendingInputEvents,
-            DispatchPendingOutputEvents);
+            DispatchPendingOutputEvents, BrowserSabInterop.IrqTunnel | BrowserSabInterop.IrqDerp, CreateGuestTunnelService);
     }
 
     [JSImport("signalInterrupt", "podish-worker.mjs")]
@@ -102,7 +107,7 @@ public static partial class BrowserExports
                 TerminalRows = (ushort)rows,
                 TerminalCols = (ushort)cols,
                 Strace = false,
-                NetworkMode = NetworkMode.Host
+                NetworkMode = NetworkMode.Private
             }, "uploaded-rootfs.tar", "browserwasm");
 
             var state = new BrowserSessionState(context, session);
@@ -126,7 +131,10 @@ public static partial class BrowserExports
                     return;
 
                 if (payload[0] == ControlStopSession)
+                {
+                    state.StopRequested = true;
                     session.ForceStop();
+                }
             });
             session.SetOutputHandler((_, data) =>
             {
@@ -149,7 +157,166 @@ public static partial class BrowserExports
     }
 
     [JSExport]
-    public static async Task<string> StartStoredImageShell(string imageJsonUrl, int rows = 24, int cols = 80)
+    public static Task<string> StartStoredImageShell(string imageJsonUrl, int rows = 24, int cols = 80) =>
+        StartStoredImage(imageJsonUrl, rows, cols, android: false);
+
+    [JSExport]
+    public static Task<string> StartPersistentStoredImageShell(string imageJsonUrl, int volumeToken,
+        double quotaBytes, int rows = 24, int cols = 80)
+    {
+        if (volumeToken <= 0 || !double.IsFinite(quotaBytes) || quotaBytes < 0 ||
+            quotaBytes != Math.Truncate(quotaBytes) || quotaBytes > 9007199254740991d)
+            return Task.FromResult(Json(false, error: "Invalid persistent volume token or quota."));
+        return StartStoredImage(imageJsonUrl, rows, cols, android: false,
+            volumeToken: volumeToken, volumeQuota: (long)quotaBytes);
+    }
+
+    [JSExport]
+    public static string ImportPersistentDataVolumeFile(int volumeToken, int uploadToken, double quotaBytes, string name)
+    {
+        if (volumeToken <= 0 || uploadToken <= 0 || volumeToken == uploadToken ||
+            !double.IsFinite(quotaBytes) || quotaBytes < 0 || quotaBytes != Math.Truncate(quotaBytes) ||
+            quotaBytes > 9007199254740991d)
+            return Json(false, error: "Invalid file import handles or quota.");
+        using var storage = new BrowserOpfsVolume(volumeToken);
+        using var source = new BrowserOpfsStagingStream(uploadToken, FileAccess.Read);
+        try
+        {
+            using var memory = new MemoryRuntimeContext();
+            var volume = storage.Open(new DeviceNumberManager(), memory, (long)quotaBytes);
+            volume.Get();
+            try { DataVolumeInbox.ImportFile(volume, name, source); }
+            finally { volume.Put(); }
+            return Json(true);
+        }
+        catch (Exception ex)
+        {
+            return Json(false, error: ex.Message);
+        }
+    }
+
+    [JSExport]
+    public static string ExportPersistentDataVolume(int volumeToken, int archiveToken, bool gzip)
+    {
+        if (volumeToken <= 0 || archiveToken <= 0 || volumeToken == archiveToken)
+            return Json(false, error: "Invalid export handles.");
+        // The worker acquires the exclusive source OPFS handle before this call.
+        // The archive is written incrementally into a distinct staging handle.
+        using var source = new BrowserOpfsVolume(volumeToken);
+        using var destination = new BrowserOpfsStagingStream(archiveToken, FileAccess.Write);
+        try
+        {
+            if (destination.Length != 0)
+                throw new IOException("Expected an existing volume and a fresh export file.");
+            using var memory = new MemoryRuntimeContext();
+            var superBlock = source.Open(new DeviceNumberManager(), memory);
+            superBlock.Get();
+            try
+            {
+                var output = destination;
+                if (gzip)
+                {
+                    using var compressor = new GZipStream(output, CompressionLevel.Optimal, leaveOpen: true);
+                    DataVolumeArchive.WriteTar(superBlock, compressor);
+                }
+                else
+                    DataVolumeArchive.WriteTar(superBlock, output);
+                output.Flush();
+            }
+            finally
+            {
+                superBlock.Put();
+            }
+            return Json(true);
+        }
+        catch (Exception ex)
+        {
+            return Json(false, error: ex.Message);
+        }
+    }
+
+    [JSExport]
+    public static Task<string> StartAndroidDesktop(string imageJsonUrl, int rows, int cols) =>
+        StartStoredImage(imageJsonUrl, rows, cols, android: true);
+
+    [JSExport]
+    public static Task<string> StartAndroidDesktopWithAngleWebGpuProbe(string imageJsonUrl, int rows, int cols) =>
+        StartStoredImage(imageJsonUrl, rows, cols, android: true, angleWebGpuProbe: true);
+
+    [JSExport]
+    public static Task<string> StartAndroidDesktopWithWebGpu(string imageJsonUrl, int rows, int cols) =>
+        StartStoredImage(imageJsonUrl, rows, cols, android: true, hardwareDisplay: true);
+
+    /// <summary>
+    ///     Whether this build exports the qualification probes and the tailnet data plane.
+    /// </summary>
+    [JSExport]
+    public static bool QualificationToolsEnabled()
+    {
+#if PODISH_QUALIFICATION
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    /// <summary>
+    ///     Runtime display attribution: a connected Wayland client and a presented frame
+    ///     are separate facts, so "the compositor socket was never connected" is reported
+    ///     differently from "the HWC library is missing" (the latter fails before start).
+    /// </summary>
+    [JSExport]
+    public static string GetDisplayDiagnostics()
+    {
+        // Hand-written so the trimmed browser build does not need the reflection
+        // serializer for three integers and a constant string.
+        return "{\"waylandClients\":" + BrowserAndroidDesktop.AcceptedClients.ToString(
+                   System.Globalization.CultureInfo.InvariantCulture) +
+               ",\"frames\":" + BrowserAndroidDesktop.PresentedFrames.ToString(
+                   System.Globalization.CultureInfo.InvariantCulture) +
+               ",\"waylandSocket\":\"" + ContainerRunRequest.WaylandDisplaySocketPath + "\"}";
+    }
+
+    [JSExport]
+    public static Task<string> StartAndroidDevice(string imageJsonUrl, string configJson, int rows, int cols) =>
+        StartAndroidDeviceCore(imageJsonUrl, configJson, 0, rows, cols);
+
+    [JSExport]
+    public static Task<string> StartPersistentAndroidDevice(string imageJsonUrl, string configJson,
+        int volumeToken, int rows, int cols) =>
+        StartAndroidDeviceCore(imageJsonUrl, configJson, volumeToken, rows, cols);
+
+    [JSExport]
+    public static Task<string> StartPersistentAndroidDeviceWithWebGpu(string imageJsonUrl, string configJson,
+        int volumeToken, int rows, int cols) =>
+        StartAndroidDeviceCore(imageJsonUrl, configJson, volumeToken, rows, cols, hardwareDisplay: true);
+
+    private static Task<string> StartAndroidDeviceCore(string imageJsonUrl, string configJson,
+        int volumeToken, int rows, int cols, bool hardwareDisplay = false)
+    {
+        try
+        {
+            var config = AndroidDeviceConfig.Parse(configJson);
+            var uri = new Uri(imageJsonUrl, UriKind.Absolute);
+            if (uri.Scheme is not ("http" or "https") || uri.AbsolutePath != config.ImagePath ||
+                uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0)
+                return Task.FromResult(Json(false, error: "Image URL does not match the device profile."));
+            if ((config.DataVolumeId != null) != (volumeToken > 0) || volumeToken < 0)
+                return Task.FromResult(Json(false, error: "Persistent profile requires a leased OPFS data volume."));
+            if (hardwareDisplay && volumeToken <= 0)
+                return Task.FromResult(Json(false, error: "Persistent WebGPU profile requires a leased OPFS data volume."));
+            return StartStoredImage(imageJsonUrl, rows, cols, android: true, config: config,
+                hardwareDisplay: hardwareDisplay, volumeToken: volumeToken, volumeQuota: config.DataQuotaBytes);
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.Text.Json.JsonException or InvalidOperationException or FormatException)
+        {
+            return Task.FromResult(Json(false, error: ex.Message));
+        }
+    }
+
+    private static async Task<string> StartStoredImage(string imageJsonUrl, int rows, int cols, bool android,
+        bool angleWebGpuProbe = false, bool hardwareDisplay = false, AndroidDeviceConfig? config = null,
+        int volumeToken = 0, long volumeQuota = 0)
     {
         if (string.IsNullOrWhiteSpace(imageJsonUrl))
             return Json(false, error: "imageJsonUrl is required");
@@ -170,32 +337,59 @@ public static partial class BrowserExports
         var context = new PodishContext(new PodishContextOptions
         {
             WorkDir = workDir,
-            LogLevel = "warn"
+            LogLevel = android && Environment.GetEnvironmentVariable("PODISH_FUSE_PROFILE") == "1" ? "info" : "warn"
         });
 
         context.SetLogObserver(EmitManagedLog);
 
+        var touchscreen = android ? new VirtualConsoleInput() : null;
+        var dataVolume = volumeToken != 0 ? new BrowserOpfsVolume(volumeToken) : null;
         try
         {
-            var session = await context.StartWithRootFileSystemAsync(new PodishRunSpec
+            var device = android ? config ?? AndroidDeviceConfig.Default : null;
+            var dataMount = dataVolume == null ? null : new ContainerFileSystemMount("/data", "browser-data",
+                runtime => dataVolume.Open(runtime.DeviceNumbers, runtime.MemoryContext, volumeQuota));
+            var spec = device is not null
+                ? device.CreateBrowserSpec(imageJsonUrl, (ushort)rows, (ushort)cols, (runtime, scheduler, uts, ownerPid) =>
+                {
+                    touchscreen!.RegisterTouchscreen(runtime.Syscalls, scheduler);
+                    if (!hardwareDisplay)
+                        BrowserAndroidDesktop.Register(runtime, scheduler, uts, ownerPid, device.Width, device.Height);
+                    var transport = hardwareDisplay ? new BrowserAngleSyncTransport(scheduler) : null;
+                    if (angleWebGpuProbe || hardwareDisplay)
+                        BrowserAngleWebGpuProbe.Register(runtime, hardwareDisplay, transport);
+                    if (transport != null)
+                        BrowserAngleGles.Register(runtime, transport);
+#if PODISH_QUALIFICATION
+                }, hardwareDisplay, dataMount, TailnetDnsServers())
+#else
+                // Tailnet DNS belongs to the qualification-only data plane; a Release
+                // Android device starts with the profile's own resolver settings.
+                }, hardwareDisplay, dataMount)
+#endif
+                : new PodishRunSpec
                 {
                     Name = "browser-layer-shell",
                     Hostname = "browser-layer-shell",
                     Rootfs = imageJsonUrl,
                     Exe = "/bin/sh",
-                    ExeArgs = [],
                     Interactive = true,
                     Tty = true,
                     TerminalRows = (ushort)rows,
                     TerminalCols = (ushort)cols,
-                    Strace = false,
-                    NetworkMode = NetworkMode.Host
-                },
-                BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl),
+                    NetworkMode = NetworkMode.Private,
+                    TmpfsMounts = volumeToken == 0 ? [] : ["/tmp", "/run"],
+                    FileSystemMounts = dataMount == null ? [] : [dataMount]
+                };
+            var session = await context.StartWithRootFileSystemAsync(spec,
+                BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl, readOnlyRoot: volumeToken != 0,
+                    androidBootStorage: android && volumeToken != 0,
+                    androidHwTimeoutMultiplier: device?.BrowserHwTimeoutMultiplier,
+                    requireSoftwareHwc: android && !hardwareDisplay),
                 "browserwasm",
                 imageJsonUrl);
 
-            var state = new BrowserSessionState(context, session);
+            var state = new BrowserSessionState(context, session, dataVolume);
             state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventInputBytes, payload =>
             {
                 if (payload.IsEmpty)
@@ -216,13 +410,28 @@ public static partial class BrowserExports
                     return;
 
                 if (payload[0] == ControlStopSession)
+                {
+                    state.StopRequested = true;
                     session.ForceStop();
+                }
             });
             session.SetOutputHandler((_, data) =>
             {
                 if (!data.IsEmpty)
                     state.EnqueueOutput(data);
             });
+
+            if (touchscreen != null)
+            {
+                state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventTouch, payload =>
+                {
+                    if (payload.Length != 5 || payload[4] > 1)
+                        return;
+                    int x = BinaryPrimitives.ReadUInt16LittleEndian(payload);
+                    int y = BinaryPrimitives.ReadUInt16LittleEndian(payload[2..]);
+                    touchscreen.PublishTouch(x, y, device!.Width, device.Height, payload[4] != 0);
+                });
+            }
 
             lock (Sync)
             {
@@ -233,7 +442,8 @@ public static partial class BrowserExports
         }
         catch (Exception ex)
         {
-            context.Dispose();
+            try { context.Dispose(); }
+            finally { dataVolume?.Dispose(); }
             return Json(false, error: ex.ToString());
         }
     }
@@ -256,6 +466,50 @@ public static partial class BrowserExports
         return session.FlushPendingOutput(maxPackets);
     }
 
+    /// <summary>
+    ///     Hands over a terminal packet that the output ring could not accept.
+    /// </summary>
+    /// <returns>
+    ///     Empty when the ring delivered it (or nothing is pending); otherwise a JSON
+    ///     object with the guest exit code and the storage close result.
+    /// </returns>
+    [JSExport]
+    public static string TakePendingTerminal() => TakePendingTerminalJson() ?? "";
+
+    private static string? TakePendingTerminalJson()
+    {
+        var payload = GetSession()?.Terminal.TakePending();
+        if (payload is null) return null;
+        var (code, status, message) = PodishExitNotice.Parse(payload);
+        return "{\"code\":" + code + ",\"storageStatus\":" + status +
+               ",\"storageMessage\":\"" + EscapeJson(message) + "\"}";
+    }
+
+#if PODISH_QUALIFICATION
+    /// <summary>
+    ///     Qualification-only: forces the terminal packet onto the explicit
+    ///     handover path, as if the output ring had stayed full.
+    /// </summary>
+    [JSExport]
+    public static bool SetForcePendingTerminalForTest(bool force)
+    {
+        var session = GetSession();
+        if (session == null) return false;
+        session.ForcePendingTerminal = force;
+        return true;
+    }
+
+    /// <summary>Qualification-only: delays the storage close to test the page's wait bound.</summary>
+    [JSExport]
+    public static bool SetCloseDelayForTest(int milliseconds)
+    {
+        var session = GetSession();
+        if (session == null) return false;
+        session.CloseDelayMsForTest = Math.Clamp(milliseconds, 0, 60_000);
+        return true;
+    }
+#endif
+
     [JSExport]
     public static async Task RunCurrentSession()
     {
@@ -264,6 +518,11 @@ public static partial class BrowserExports
             return;
 
         await session.RunUntilExitAsync();
+        // Post any stranded terminal packet before this method returns: the page
+        // may terminate the worker as soon as the run call completes.
+        var pending = TakePendingTerminalJson();
+        if (pending != null)
+            BrowserSabInterop.PublishTerminal(pending);
     }
 
     internal static async Task<string> StopSession()
@@ -302,7 +561,8 @@ public static partial class BrowserExports
         }
         finally
         {
-            session.Context.Dispose();
+            try { session.Context.Dispose(); }
+            finally { session.DataVolume?.Dispose(); }
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
@@ -495,13 +755,19 @@ public static partial class BrowserExports
         return sb.ToString();
     }
 
-    private sealed class BrowserSessionState(PodishContext context, PodishContainerSession session)
+    private sealed class BrowserSessionState(PodishContext context, PodishContainerSession session,
+        BrowserOpfsVolume? dataVolume = null)
     {
         private readonly Lock _outputLock = new();
         private readonly Queue<(int EventType, byte[] Payload)> _pendingOutputPackets = [];
 
         public PodishContext Context { get; } = context;
+        public BrowserOpfsVolume? DataVolume { get; } = dataVolume;
         public PodishContainerSession Session { get; } = session;
+        public TerminalOutbox Terminal { get; } = new();
+        public bool ForcePendingTerminal { get; set; }
+        public bool StopRequested { get; set; }
+        public int CloseDelayMsForTest { get; set; }
         public BrowserEventDispatcher Dispatcher { get; } = new();
         public int? ExitCode { get; private set; }
         public bool RunStarted { get; private set; }
@@ -566,21 +832,62 @@ public static partial class BrowserExports
             try
             {
                 ExitCode = await Session.WaitAsync();
-                EmitExitPacket(ExitCode ?? -1);
             }
             catch
             {
                 ExitCode = -1;
-                EmitExitPacket(-1);
             }
+
+            if (CloseDelayMsForTest > 0)
+                await Task.Delay(CloseDelayMsForTest);
+            // Release the volume before the terminal packet: the page treats that packet
+            // as "the guest is gone" and would otherwise announce retention while the
+            // flush/close is still running (or has failed). Also releases the OPFS lease
+            // if kernel startup failed before mounting /data.
+            var storage = PodishExitNotice.CloseVolume(DataVolume, message =>
+                EmitDiagnosticLog(LogLevel.Error, message));
+            EmitExitPacket(ExitCode ?? -1, storage.Status, storage.Message);
         }
 
-        private void EmitExitPacket(int exitCode)
+        private const int TerminalDeliveryTimeoutMs = 5000;
+
+        private void EmitExitPacket(int exitCode, byte storageStatus, string message)
         {
-            Span<byte> payload = stackalloc byte[5];
-            payload[0] = ControlSessionExited;
-            BitConverter.TryWriteBytes(payload[1..], exitCode);
-            EnqueueOutput(payload, BrowserSabInterop.EventControl);
+            var payload = PodishExitNotice.Build(ControlSessionExited, exitCode, storageStatus, message);
+            // Stop and forced-test paths must not wait on the ring at all: the page
+            // may terminate the worker while that wait is still running.
+            if (StopRequested || ForcePendingTerminal)
+            {
+                Terminal.Stash(payload);
+                EmitDiagnosticLog(LogLevel.Warning,
+                    "[exit] terminal packet held for the explicit take path " +
+                    (StopRequested ? "(stop requested)" : "(forced)"));
+                return;
+            }
+            // The session has ended, so a packet left in the pending queue has no
+            // guaranteed retry. Drain what can be drained and wait for ring space.
+            var delivered = TerminalDelivery.Deliver(
+                () =>
+                {
+                    FlushPendingOutput(64);
+                    return Dispatcher.Emit(BrowserSabQueueKind.Output, BrowserSabInterop.EventControl,
+                        payload) > 0;
+                },
+                () => BrowserSabInterop.WaitForInterrupt(BrowserSabInterop.IrqOutputDrained, 100),
+                () => Environment.TickCount64,
+                TerminalDeliveryTimeoutMs);
+            if (delivered)
+            {
+                Terminal.MarkDelivered();
+                return;
+            }
+
+            // The ring stayed full for the whole retry window. Keep the packet for
+            // the explicit take path instead of the session-private queue, whose
+            // later drain is not guaranteed once RunUntilExitAsync returns.
+            Terminal.Stash(payload);
+            EmitDiagnosticLog(LogLevel.Warning,
+                "[exit] terminal packet held for the explicit take path after a full ring");
         }
     }
 }

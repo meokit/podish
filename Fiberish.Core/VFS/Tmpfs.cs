@@ -116,6 +116,21 @@ public class TmpfsSuperBlock : IndexedMemorySuperBlock
         }
     }
 
+    public override FileSystemCapacity GetCapacity()
+    {
+        var memoryQuota = MemoryContext.MemoryQuotaBytes;
+        // The mount's actual size= limit and the runtime's actual shared
+        // memory quota both constrain tmpfs writes. Neither is removed.
+        var total = SizeLimitBytes > 0 ? SizeLimitBytes : memoryQuota;
+        if (memoryQuota > 0) total = Math.Min(total, memoryQuota);
+        if (total <= 0) return default;
+
+        var free = SizeLimitBytes > 0 ? Math.Max(0, SizeLimitBytes - UsedDataBytes) : total;
+        if (memoryQuota > 0)
+            free = Math.Min(free, Math.Max(0, memoryQuota - MemoryContext.GetTotalTrackedBytes()));
+        return FileSystemCapacity.FromBytes((ulong)total, (ulong)free, (ulong)free);
+    }
+
     public bool TryReserveDataBytes(long bytes)
     {
         if (bytes <= 0) return true;
@@ -151,7 +166,8 @@ public class TmpfsInode : IndexedMemoryInode
     private const uint F_SEAL_SHRINK = 0x0002;
     private const uint F_SEAL_GROW = 0x0004;
     private const uint F_SEAL_WRITE = 0x0008;
-    private const uint KnownSealMask = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    private const uint F_SEAL_FUTURE_WRITE = 0x0010;
+    private const uint KnownSealMask = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
 
     public TmpfsInode(ulong ino, SuperBlock sb) : base(ino, (IndexedMemorySuperBlock)sb)
     {
@@ -191,7 +207,8 @@ public class TmpfsInode : IndexedMemoryInode
             foreach (var mm in SnapshotMappedAddressSpaces())
                 foreach (var vma in mm.VMAs)
                     if (ReferenceEquals(vma.LogicalInode, this) && (vma.Flags & Memory.MapFlags.Shared) != 0 &&
-                        vma.File != null && (vma.File.Flags & FileFlags.O_RDWR) != 0)
+                        vma.File != null && (vma.File.Flags & FileFlags.O_RDWR) != 0 &&
+                        vma.FileMapping is { SharedWriteSealed: false })
                         return -(int)Errno.EBUSY;
 
         SealFlags |= seals;
@@ -204,13 +221,19 @@ public class TmpfsInode : IndexedMemoryInode
     }
 
     internal bool HasWriteSeal => (SealFlags & F_SEAL_WRITE) != 0;
+    internal bool HasFutureWriteSeal => (SealFlags & F_SEAL_FUTURE_WRITE) != 0;
+    internal bool BlocksNewWrites => HasWriteSeal || HasFutureWriteSeal;
     internal bool HasGrowSeal => (SealFlags & F_SEAL_GROW) != 0;
     internal bool HasSizeLimit => TmpfsSb.SizeLimitBytes > 0;
+
+    // A size-limited tmpfs must take the write path that reserves actual
+    // file growth. Keep the direct mapped path for unbounded tmpfs.
+    protected override bool UseHostMappedWriteV => !HasSizeLimit;
 
     protected override int PrepareHostMappedWrite(LinuxFile? linuxFile, long bufferLength, long offset)
     {
         // The vector/scalar mapped-I/O fast path bypasses WriteToPageCache.
-        if (HasWriteSeal) return -(int)Errno.EPERM;
+        if (BlocksNewWrites) return -(int)Errno.EPERM;
         if (bufferLength > 0 && offset > long.MaxValue - bufferLength) return -(int)Errno.EFBIG;
         if (HasGrowSeal && offset + bufferLength > (long)Size)
             return -(int)Errno.EPERM;
@@ -234,7 +257,7 @@ public class TmpfsInode : IndexedMemoryInode
             return -(int)Errno.EFBIG;
         }
 
-        if ((SealFlags & F_SEAL_WRITE) != 0)
+        if (BlocksNewWrites)
             return -(int)Errno.EPERM;
 
         var oldSize = (long)Size;

@@ -56,7 +56,7 @@ public partial class VMAManager
         try
         {
             ParallelFileBackingRetained?.Invoke(page);
-            PageMapping.EnsureCapacityForFreshBinding();
+            PageMapping.EnsureCapacityForFreshBinding(page);
             var binding = MappedPageBinding.FromAddressSpacePage(mapping, index, resident);
             added = PageMapping.TryAddBindingWithMappingReference(page, binding);
             if (!added) return false;
@@ -159,7 +159,7 @@ public partial class VMAManager
             // Publish the managed resident and mapping references before the
             // native translation. Reserve dictionary capacity before handing
             // the backing to its owner so an allocation failure can unwind.
-            PageMapping.EnsureCapacityForFreshBinding();
+            PageMapping.EnsureCapacityForFreshBinding(page);
             if (anon == null)
             {
                 anon = new AnonVma(MemoryContext);
@@ -173,7 +173,7 @@ public partial class VMAManager
             anon.MarkDirty(index);
             var record = anon.PeekVmPage(index) ?? throw new InvalidOperationException("Anonymous page install failed.");
             var binding = MappedPageBinding.FromAnonVmaPage(anon, index, record);
-            if (!PageMapping.AddBinding(page, binding, out var added) || !added) return false;
+            if (!PageMapping.AddBinding(page, binding, out var added, allowPromotion: false) || !added) return false;
             installed = engine.InstallParallelFaultPage(page, backing, (byte)vma.Perms, shared);
             return installed;
         }
@@ -184,7 +184,7 @@ public partial class VMAManager
                 if (PageMapping.TryGet(page, out var pointer) && pointer == backing)
                     PageMapping.Release(page, preserveOwnerBinding: true);
                 if (anon?.PeekVmPage(index) is { } record && record.Ptr == backing)
-                    anon.RemovePageIfMatches(index, record);
+                    anon.RemovePageIfMatches(index, record.HostPage);
                 if (createdAnon)
                 {
                     vma.VmAnonVma = null;
@@ -247,7 +247,7 @@ public partial class VMAManager
         index = GetVmaPageIndex(vma, page);
         if (vma.VmAnonVma?.PeekVmPage(index) != null) return false;
         return !PageMapping.TryGetBinding(page, out var binding) ||
-               allowZeroBinding && binding?.Page?.HostPage.Kind == HostPageKind.Zero;
+               allowZeroBinding && binding?.HostPage.Kind == HostPageKind.Zero;
     }
 
     private bool TryTakePreparedDemandZeroPage(VmArea vma, ulong page, uint index, out BackingPageHandle handle)

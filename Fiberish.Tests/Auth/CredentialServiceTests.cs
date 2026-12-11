@@ -85,6 +85,27 @@ public class CredentialServiceTests
     }
 
     [Fact]
+    public void StrictIdentityDelegation_NonRootWithoutRangeConstraintCannotChangeIdentity()
+    {
+        var p = new TestProcess(0, 0);
+        CredentialService.InitializeCredentials(p, 0, 0, null, androidServices: true,
+            strictIdentityCapabilities: true);
+        p.SetCapability(Process.CapabilitySetUid, true, true, false);
+        p.SetCapability(Process.CapabilitySetGid, true, true, false);
+        // A non-root process that kept the delegated bits but has no verified
+        // identity-range filter must not be able to switch identities.
+        p.UID = p.EUID = p.SUID = 1000;
+        p.GID = p.EGID = p.SGID = 1000;
+        p.IdentityCapabilityConstraint = null;
+
+        Assert.False(CredentialService.HasIdentityCapabilityConstraint(p));
+        Assert.Equal(-(int)Errno.EPERM, CredentialService.SetResUid(p, 90010, 90010, 90010));
+        Assert.Equal(-(int)Errno.EPERM, CredentialService.SetResGid(p, 90010, 90010, 90010));
+        Assert.Equal(1000, p.EUID);
+        Assert.Equal(1000, p.EGID);
+    }
+
+    [Fact]
     public void SetGroups_Root_Success()
     {
         var p = new TestProcess(0, 0);

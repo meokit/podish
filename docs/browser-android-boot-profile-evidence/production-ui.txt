@@ -1,0 +1,19 @@
+error Failed to load resource: the server responded with a status of 404 (File not found)
+warning [http-rpc/shared] failure slot=0 requestId=1 resultCode=-404
+PASS create, validate, save, reload, export, responsive layout and real missing-image failure
+warning [17:06:04.845] [WARN] Podish.Core.PodishContext: Falling back to public DNS because host DNS servers could not be resolved.
+info [podish/android] first Wayland shm frame 320x540
+warning Canvas2D: Multiple readback operations using getImageData are faster with the willReadFrequently attribute set to true. See: https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-will-read-frequently
+PASS actual synthetic guest SHM frame {'width': 320, 'height': 540, 'pixels': [[233, 72, 67, 255], [86, 191, 134, 255], [43, 117, 219, 255]]}
+error [17:06:05.094] [FAIL] Podish.Core.PodishContext: KernelScheduler returned but main task has not exited. status=Waiting mode=WaitingAsyncSyscall pendingSyscall=True continuation=False
+PASS stop: Guest exited with code 1. Temporary guest data discarded.
+warning [17:06:05.584] [WARN] Podish.Core.PodishContext: Falling back to public DNS because host DNS servers could not be resolved.
+info [podish/android] first Wayland shm frame 540x320
+PASS actual synthetic guest SHM frame {'width': 540, 'height': 320, 'pixels': [[233, 72, 67, 255], [86, 191, 134, 255], [43, 117, 219, 255]]}
+error [17:06:05.822] [FAIL] Podish.Core.PodishContext: KernelScheduler returned but main task has not exited. status=Waiting mode=WaitingAsyncSyscall pendingSyscall=True continuation=False
+PASS stop: Guest exited with code 1. Temporary guest data discarded.
+PASS cancel preparation and fresh worker after previous stop
+warning [17:06:06.298] [WARN] Podish.Core.PodishContext: Falling back to public DNS because host DNS servers could not be resolved.
+PASS actual guest exit code
+PASS import and remove profile
+PASS legacy Android software entry

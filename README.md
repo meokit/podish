@@ -13,7 +13,7 @@ root filesystem to run a shell, compiler, or application.
 
 ### Requirements
 
-- .NET 11 SDK. [global.json](global.json) sets the SDK floor and roll-forward policy.
+- .NET 12 preview SDK, pinned exactly in [global.json](global.json). The browser build uses CoreCLR ReadyToRun.
 - CMake 3.20 or newer, Python 3.10 or newer, and a Clang toolchain with C++23 support.
 - Rust and Cargo for the native network stack.
 
@@ -43,9 +43,10 @@ a different set of instruction tables. The names are size hints calibrated
 on macOS ARM64. See [native build presets](docs/build-presets.md).
 
 For the full solution, follow the CI workflow's macOS job.
-It builds the browser project alongside the native projects and installs the
-`wasm-tools` workload. The [browser build notes](Podish.Browser/README.md)
-cover Emscripten setup. The [Swift app roadmap](docs/podish-swift-app-roadmap.md)
+Native projects use the stock SDK; the separate Browser jobs build the
+[locked shared CoreCLR toolchain](docs/browser-shared-toolchain.md), publish,
+and require the real GLES3 wire smoke. The [browser build notes](Podish.Browser/README.md)
+cover local setup. The [Swift app roadmap](docs/podish-swift-app-roadmap.md)
 lists the Apple build commands.
 
 ### Run

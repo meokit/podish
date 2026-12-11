@@ -15,6 +15,131 @@ internal static partial class NetstackNative
     }
 #pragma warning restore CA2255
 
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_frame_decode")]
+    internal static unsafe partial int DerpFrameDecode(byte* input, nuint length, out byte kind);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_frame_encode")]
+    internal static unsafe partial int DerpFrameEncode(byte kind, byte* payload, nuint length, byte* output, nuint capacity);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_session_create")]
+    internal static partial nuint DerpSessionCreate();
+
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_session_destroy")]
+    internal static partial void DerpSessionDestroy(nuint handle);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_session_receive")]
+    internal static unsafe partial int DerpSessionReceive(nuint handle, byte* input, nuint length,
+        byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_session_ready")]
+    internal static partial int DerpSessionReady(nuint handle);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_derp_session_ping")]
+    internal static unsafe partial int DerpSessionPing(nuint handle, byte* output, nuint capacity);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_public_key")]
+    internal static unsafe partial int WgPublicKey(byte* local, byte* output);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_peer_add")]
+    internal static unsafe partial nuint WgPeerAdd(byte* local, byte* remote, byte* psk, ushort keepalive, uint index);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_peer_destroy")]
+    internal static partial void WgPeerDestroy(nuint handle);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_encapsulate")]
+    internal static unsafe partial int WgEncapsulate(nuint handle, byte* input, nuint length, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_decapsulate")]
+    internal static unsafe partial int WgDecapsulate(nuint handle, byte* input, nuint length, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_tick")]
+    internal static unsafe partial int WgTick(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_control_codec_self_test")]
+    internal static partial int ControlCodecSelfTest();
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_start")]
+    internal static unsafe partial nuint ControlStart(byte* identity, nuint identityLen, byte* controlPublic,
+        byte* auth, nuint authLen, byte* authority, nuint authorityLen, byte* hostname, nuint hostnameLen);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_init_copy")]
+    internal static unsafe partial int ControlInitCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_public_copy")]
+    internal static unsafe partial int ControlPublicCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_private_copy")]
+    internal static unsafe partial int ControlPrivateCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_poll")]
+    internal static unsafe partial int ControlPoll(nuint handle, int transport, byte* input, nuint inputLen,
+        byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_netmap_copy")]
+    internal static unsafe partial int ControlNetmapCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_dns_copy")]
+    internal static unsafe partial int ControlDnsCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_error_copy")]
+    internal static unsafe partial int ControlErrorCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_auth_url_copy")]
+    internal static unsafe partial int ControlAuthUrlCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_stop")]
+    internal static partial int ControlStop(nuint handle);
+
+    // The relay constructors, step and the DNS snapshot exist only in a
+    // qualification build: the Rust side compiles them behind the same feature.
+    // Declaring them unconditionally would leave the default publish with
+    // undefined symbols at the emscripten link step instead of a clean build.
+#if PODISH_QUALIFICATION
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_create")]
+    internal static partial nuint TailnetCreate(nuint controlHandle, uint region);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_create_exit")]
+    internal static unsafe partial nuint TailnetCreateExit(nuint controlHandle, uint region, byte* exitNodePublic);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_step")]
+    internal static unsafe partial int TailnetStep(nuint handle, ulong netns, int transport,
+        byte* input, nuint inputLen, long nowMs, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_dns_copy")]
+    internal static unsafe partial int TailnetDnsCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+#endif
+
+#if !PODISH_QUALIFICATION
+    // Default builds have no relay in the archive, so the managed side gets
+    // declarations that also exist: asking for the data plane fails the same way
+    // an absent JSExport does, instead of failing the emscripten link.
+    internal static nuint TailnetCreate(nuint controlHandle, uint region) => 0;
+
+    internal static unsafe nuint TailnetCreateExit(nuint controlHandle, uint region, byte* exitNodePublic) => 0;
+
+    internal static unsafe int TailnetStep(nuint handle, ulong netns, int transport,
+        byte* input, nuint inputLen, long nowMs, byte* output, nuint capacity, out nuint written)
+    {
+        written = 0;
+        return -95; // ENOTSUP
+    }
+
+    internal static unsafe int TailnetDnsCopy(nuint handle, byte* output, nuint capacity, out nuint written)
+    {
+        written = 0;
+        return -95; // ENOTSUP
+    }
+#endif
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_destroy")]
+    internal static partial void TailnetDestroy(nuint handle);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_stats")]
+    internal static unsafe partial int TailnetStats(nuint handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_wg_self_test")]
+    internal static partial int WgSelfTest();
+
     [LibraryImport(LibName, EntryPoint = "fiber_netns_set_notify_callback")]
     internal static partial int SetNotifyCallback(ulong handle, nint cb, nint userdata);
 
@@ -23,6 +148,15 @@ internal static partial class NetstackNative
 
     [LibraryImport(LibName, EntryPoint = "fiber_netns_create_loopback")]
     internal static partial ulong CreateLoopback(uint ipv4Be, byte prefixLen);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_create_tunnel")]
+    internal static partial ulong CreateTunnel(uint ipv4Be, byte prefixLen, ushort mtu);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_tunnel_rx")]
+    internal static unsafe partial int TunnelRx(ulong netnsHandle, byte* packet, nuint len);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_tunnel_tx")]
+    internal static unsafe partial int TunnelTx(ulong netnsHandle, byte* buffer, nuint capacity, out nuint length);
 
     [LibraryImport(LibName, EntryPoint = "fiber_netns_destroy")]
     internal static partial int Destroy(ulong handle);
@@ -169,6 +303,38 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_udp_socket_get_local_endpoint")]
     internal static partial int UdpSocketGetLocalEndpoint(ulong netnsHandle, ulong socketHandle, out uint ipv4Be,
         out ushort port);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_dns_configure")]
+    internal static unsafe partial int NetnsDnsConfigure(ulong handle, byte* config, nuint length);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_dns_stats")]
+    internal static unsafe partial int NetnsDnsStats(ulong handle, byte* output, nuint capacity, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_tunnel_set_default_gateway")]
+    internal static partial int TunnelSetDefaultGateway(ulong handle, uint gatewayBe);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_create_sized")]
+    internal static partial ulong CreateIcmpSocketSized(ulong handle, nuint sendBytes, nuint recvBytes);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_bind")]
+    internal static partial int IcmpSocketBind(ulong handle, ulong socket, ushort ident);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_send_to")]
+    internal static unsafe partial int IcmpSocketSendTo(ulong handle, ulong socket, uint ipv4Be,
+        byte* data, nuint len, out nuint written);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_recv_from")]
+    internal static unsafe partial int IcmpSocketRecvFrom(ulong handle, ulong socket, byte* data,
+        nuint len, out nuint read, out uint ipv4Be);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_can_read")]
+    internal static partial int IcmpSocketCanRead(ulong handle, ulong socket);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_can_write")]
+    internal static partial int IcmpSocketCanWrite(ulong handle, ulong socket);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_icmp_socket_get_local_endpoint")]
+    internal static partial int IcmpSocketGetLocalEndpoint(ulong handle, ulong socket, out uint ipv4Be, out ushort ident);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void NetnsNotifyCallback(nint userdata);

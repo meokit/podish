@@ -16,6 +16,18 @@ The bundled Wayland EGL backend header is from Wayland 1.22.0 and retains its MI
 
 Podish loads a host-provided ANGLE build for the optional GLES bridge. [ANGLE license](https://chromium.googlesource.com/angle/angle/+/main/LICENSE)
 
+## Apple host Vulkan
+
+`PodishKosmicKrisp.framework` bundles the pinned Mesa 26.2.7 host driver.
+`PodishCompositor.framework` links the driver and DiligentCore, including
+the applicable Mesa, Khronos Vulkan-Headers and DiligentCore dependency
+licenses. [Mesa licenses](https://docs.mesa3d.org/license.html) ·
+[Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers/tree/6802bb4733b63ed5efd3adb308a6c885ef180ea1) ·
+[DiligentCore (Apache 2.0)](https://github.com/DiligentGraphics/DiligentCore/blob/c5cfdc4a4f08f2726c903b9c35782416c1eaccb7/License.txt)
+
+The independent optional Host Zink framework bundles Mesa Zink;
+its framework includes applicable [Mesa licenses](https://docs.mesa3d.org/license.html).
+
 ## C++ Third-Party Libraries
 
 ### simde
@@ -160,6 +172,14 @@ The following Rust crates are transitive dependencies of smoltcp:
 |----------|-------|
 | Version | 2.23.0 |
 | License | MIT |
+
+### SQLite (Browser native amalgamation)
+
+| Property | Value |
+|----------|-------|
+| Version | 3.50.4 |
+| License | Public domain (SQLite blessing) |
+| Source | https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip |
 
 ### SQLitePCLRaw.core
 

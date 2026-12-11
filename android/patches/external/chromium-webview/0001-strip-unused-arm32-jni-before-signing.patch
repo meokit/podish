@@ -1,0 +1,46 @@
+diff --git a/Android.bp b/Android.bp
+index 2114d08..0f3655b 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -30,6 +30,32 @@ license {
+     // large-scale-change unable to identify any license_text files
+ }
+
++// On the Podish 64-bit-only product, remove the unused 32-bit JNI payload
++// before android_app_import performs dexpreopt, JNI alignment and signing.
++// Other arm64 products consume an unchanged copy of the upstream APK.
++soong_config_module_type {
++    name: "podish_webview_genrule",
++    module_type: "genrule",
++    config_namespace: "podish",
++    bool_variables: ["webview_arm64_only"],
++    properties: ["cmd"],
++}
++
++podish_webview_genrule {
++    name: "webview_arm64_input",
++    srcs: ["prebuilt/arm64/webview.apk"],
++    tools: ["zip2zip"],
++    out: ["webview.apk"],
++    soong_config_variables: {
++        webview_arm64_only: {
++            cmd: "$(location zip2zip) -i $(in) -o $(out) -x 'lib/armeabi-v7a/**/*' -x 'lib/armeabi-v7a/'",
++            conditions_default: {
++                cmd: "cp $(in) $(out)",
++            },
++        },
++    },
++}
++
+ android_app_import {
+     name: "webview",
+     product_specific: true,
+@@ -43,7 +69,7 @@ android_app_import {
+             apk: "prebuilt/arm//webview.apk",
+         },
+         arm64: {
+-            apk: "prebuilt/arm64/webview.apk",
++            apk: ":webview_arm64_input",
+         },
+         x86: {
+             apk: "prebuilt/x86/webview.apk",

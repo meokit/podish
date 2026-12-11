@@ -272,6 +272,7 @@ public class LayerSuperBlock : SuperBlock
 {
     private readonly Dictionary<string, ulong> _inoByPath = new(StringComparer.Ordinal);
     private readonly Dictionary<string, LayerInode> _inodeByPath = new(StringComparer.Ordinal);
+    private readonly ulong _logicalBlocks;
 
     public LayerSuperBlock(FileSystemType fsType, LayerIndex index, ILayerContentProvider contentProvider,
         DeviceNumberManager? devManager = null, MemoryRuntimeContext? memoryContext = null,
@@ -282,12 +283,24 @@ public class LayerSuperBlock : SuperBlock
         ContentProvider = contentProvider;
         MinimumReadAheadBytes = Math.Max(0, minimumReadAheadBytes);
         foreach (var path in Index.Entries.Keys.OrderBy(static p => p, StringComparer.Ordinal))
+        {
             _inoByPath[path] = (ulong)(_inoByPath.Count + 1);
+            var entry = Index.Entries[path];
+            if (entry.Type != InodeType.File) continue;
+            var blocks = entry.Size / LinuxConstants.PageSize +
+                         (entry.Size % LinuxConstants.PageSize == 0 ? 0UL : 1UL);
+            _logicalBlocks = blocks > ulong.MaxValue - _logicalBlocks
+                ? ulong.MaxValue : _logicalBlocks + blocks;
+        }
     }
 
     public LayerIndex Index { get; }
     public ILayerContentProvider ContentProvider { get; }
     public int MinimumReadAheadBytes { get; }
+
+    // The indexed image has no writable backing. Report logical occupied
+    // file blocks, not capacity of the host cache or another mounted volume.
+    public override FileSystemCapacity GetCapacity() => new(_logicalBlocks, 0, 0);
 
     public LayerInode GetOrCreateInode(string path)
     {
@@ -493,6 +506,7 @@ public class LayerInode : MappingBackedInode
 #endif
 
     public override bool SupportsAsyncRead => ((LayerSuperBlock)SuperBlock).ContentProvider is IAsyncLayerContentProvider;
+    public override bool SupportsAsyncMappingRead => SupportsAsyncRead;
 
     public override ValueTask<int> ReadToHostAsync(FiberTask? task, LinuxFile? file, Memory<byte> buffer, long offset,
         bool noWait = false)

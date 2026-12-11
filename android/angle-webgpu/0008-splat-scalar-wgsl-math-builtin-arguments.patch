@@ -1,0 +1,93 @@
+diff --git a/src/compiler/translator/wgsl/TranslatorWGSL.cpp b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+--- a/src/compiler/translator/wgsl/TranslatorWGSL.cpp
++++ b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+@@ -85,6 +85,7 @@
+     const char *opName;
+     std::optional<WGSLWrapperFunction> wgslWrapperFn = std::nullopt;
+     bool isPostfix                                   = false;
++    bool splatScalarArgs                             = false;
+
+     bool IsSymbolicOperator() const { return opName && !std::isalnum(opName[0]); }
+ };
+@@ -805,21 +806,17 @@
+         case TOperator::EOpFract:
+             return {"fract"};
+         case TOperator::EOpMin:
+-            return {"min"};
++            return {.opName = "min", .splatScalarArgs = true};
+         case TOperator::EOpMax:
+-            return {"max"};
++            return {.opName = "max", .splatScalarArgs = true};
+         case TOperator::EOpRound:
+             return {
+                 "round"};  // TODO(anglebug.com/42267100): this is wrong and must round away from
+                            // zero if there is a tie. This always rounds to the even number.
+         case TOperator::EOpRoundEven:
+             return {"round"};
+-        // TODO(anglebug.com/42267100):
+-        // https://github.com/gpuweb/gpuweb/discussions/2204#:~:text=clamp(vec2%3Cf32%3E%2C%20f32%2C%20f32)%20works%20in%20GLSL%20but%20not%20WGSL%3B%20etc.
+-        // Need to expand clamp(vec<f32>, low : f32, high : f32) ->
+-        // clamp(vec<f32>, vec<f32>(low), vec<f32>(high))
+         case TOperator::EOpClamp:
+-            return {"clamp"};
++            return {.opName = "clamp", .splatScalarArgs = true};
+         case TOperator::EOpSaturate:
+             return {"saturate"};
+         case TOperator::EOpMix:
+@@ -829,9 +826,9 @@
+             }
+             return {"mix"};
+         case TOperator::EOpStep:
+-            return {"step"};
++            return {.opName = "step", .splatScalarArgs = true};
+         case TOperator::EOpSmoothstep:
+-            return {"smoothstep"};
++            return {.opName = "smoothstep", .splatScalarArgs = true};
+         case TOperator::EOpModf:
+             UNIMPLEMENTED();  // TODO(anglebug.com/42267100): in WGSL this returns a struct, GLSL it
+                               // uses a return value and an outparam
+@@ -2019,7 +2016,8 @@
+     const TIntermSequence &args = *aggregateNode->getSequence();
+     const TFunction *callee     = aggregateNode->getFunction();  // Can be nullptr
+
+-    auto emitArgList = [&]() {
++    const TType &retType = aggregateNode->getType();
++    auto emitArgList = [&](bool splatScalarArgs = false) {
+         mSink << "(";
+
+         bool emitComma = false;
+@@ -2036,13 +2034,23 @@
+             {
+                 mSink << "&";
+             }
++            // Some GLSL overloads accept scalar bounds with vector operands. WGSL requires
++            // matching argument types for those builtins.
++            const bool splat = splatScalarArgs && retType.isVector() && args[i]->getAsTyped()->isScalar();
++            if (splat)
++            {
++                emitType(retType);
++                mSink << "(";
++            }
+             args[i]->traverse(this);
++            if (splat)
++            {
++                mSink << ")";
++            }
+         }
+
+         mSink << ")";
+     };
+-
+-    const TType &retType = aggregateNode->getType();
+
+     if (aggregateNode->isConstructor())
+     {
+@@ -2135,7 +2143,7 @@
+                     // If the operator is not symbolic then it is a builtin that uses function call
+                     // syntax: builtin(arg1, arg2, ..);
+                     mSink << (opInfo.opName == nullptr ? "TODO_Operator" : opInfo.opName);
+-                    emitArgList();
++                    emitArgList(opInfo.splatScalarArgs);
+                 }
+
+                 if (opInfo.wgslWrapperFn)

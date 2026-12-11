@@ -1,0 +1,28 @@
+diff --git a/src/compiler/translator/wgsl/TranslatorWGSL.cpp b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+--- a/src/compiler/translator/wgsl/TranslatorWGSL.cpp
++++ b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+@@ -838,11 +838,19 @@
+             return {"modf"};
+         case TOperator::EOpIsnan:
+         case TOperator::EOpIsinf:
+-            UNIMPLEMENTED();  // TODO(anglebug.com/42267100): WGSL does not allow NaNs or infinity.
+-                              // What to do about shaders that require this?
+-            // Implementations are allowed to assume overflow, infinities, and NaNs are not present
+-            // at runtime, however. https://www.w3.org/TR/WGSL/#floating-point-evaluation
+-            return {"TODO_Operator"};
++        {
++            // Inspect the IEEE-754 bits of the input. WGSL does not expose isnan or isinf and
++            // permits optimizations that assume finite values in floating-point operations.
++            const ImmutableString uintType =
++                argType0->isVector()
++                    ? BuildConcatenatedImmutableString("vec", argType0->getNominalSize(), "<u32>")
++                    : ImmutableString("u32");
++            const ImmutableString bitcast = BuildConcatenatedImmutableString("bitcast<", uintType, ">");
++            const char *comparison         = op == TOperator::EOpIsnan ? " > " : " == ";
++            const ImmutableString suffix    = BuildConcatenatedImmutableString(
++                " & ", uintType, "(0x7fffffffu))", comparison, uintType, "(0x7f800000u))");
++            return {bitcast.data(), WGSLWrapperFunction{ImmutableString("(("), suffix}};
++        }
+         case TOperator::EOpLdexp:
+             // TODO(anglebug.com/42267100): won't accept first arg vector, second arg scalar
+             return {"ldexp"};

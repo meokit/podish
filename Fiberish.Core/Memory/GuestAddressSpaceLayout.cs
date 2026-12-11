@@ -17,6 +17,7 @@ public sealed class GuestAddressSpaceLayout
     public required ulong TaskSize { get; init; }
     public required ulong StackTopMax { get; init; }
     public required ulong InitialStackTop { get; init; }
+    public ulong InitialStackPointer { get; internal set; }
     public required ulong StackLowerBound { get; init; }
     public required ulong MmapBase { get; init; }
     public required ulong LegacyMmapBase { get; init; }
@@ -41,6 +42,7 @@ public sealed class GuestAddressSpaceLayout
             TaskSize = taskSize,
             StackTopMax = StackTopMax,
             InitialStackTop = InitialStackTop,
+            InitialStackPointer = InitialStackPointer,
             StackLowerBound = StackLowerBound,
             MmapBase = MmapBase,
             LegacyMmapBase = LegacyMmapBase,

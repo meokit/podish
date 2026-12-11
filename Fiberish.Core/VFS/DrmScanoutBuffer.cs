@@ -3,6 +3,9 @@ namespace Fiberish.VFS;
 /// <summary>A GPU buffer owned by a rendering backend, with references held by DRM handles and framebuffers.</summary>
 public abstract class DrmScanoutBuffer(uint width, uint height, uint pitch)
 {
+    public const uint Xrgb8888 = 0x34325258, Argb8888 = 0x34325241;
+    public const uint Xbgr8888 = 0x34324258, Abgr8888 = 0x34324241;
+
     private int _references = 1;
     private int _scanoutPins;
 

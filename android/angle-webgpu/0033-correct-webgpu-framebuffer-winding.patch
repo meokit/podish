@@ -1,0 +1,69 @@
+diff --git a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+@@ -819,8 +819,7 @@
+                 invalidateCurrentRenderPipeline();
+                 break;
+             case gl::state::DIRTY_BIT_FRONT_FACE:
+-                mRenderPipelineDesc.setFrontFace(glState.getRasterizerState().frontFace);
+-                invalidateCurrentRenderPipeline();
++                // setupDraw derives effective winding together with the current target origin.
+                 break;
+             case gl::state::DIRTY_BIT_POLYGON_OFFSET_FILL_ENABLED:
+                 break;
+@@ -1216,6 +1215,22 @@
+     }
+
+     const gl::Framebuffer *drawFramebuffer = context->getState().getDrawFramebuffer();
++    // ANGLE flips clip-space Y for bottom-origin FBO storage, but not for
++    // imported top-origin window buffers. The pipeline winding must follow
++    // the same sign used by the vertex shader, including clip control.
++    // Otherwise both culling and the fragment front-facing builtin invert.
++    const bool vertexYFlipped =
++        (mState.getClipOrigin() == gl::ClipOrigin::LowerLeft) !=
++        webgpu::GetImpl(drawFramebuffer)->flipY();
++    GLenum effectiveFrontFace = mState.getRasterizerState().frontFace;
++    if (vertexYFlipped)
++    {
++        effectiveFrontFace = effectiveFrontFace == GL_CCW ? GL_CW : GL_CCW;
++    }
++    if (mRenderPipelineDesc.setFrontFace(effectiveFrontFace))
++    {
++        invalidateCurrentRenderPipeline();
++    }
+     if (mRenderPipelineDesc.setSampleCount(std::max(1, drawFramebuffer->getSamples(context))))
+     {
+         invalidateCurrentRenderPipeline();
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp b/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp
+@@ -175,9 +175,15 @@
+     return changed;
+ }
+
+-void RenderPipelineDesc::setFrontFace(GLenum frontFace)
+-{
+-    SetBitField(mPrimitiveState.frontFace, PackFrontFace(gl_wgpu::GetFrontFace(frontFace)));
++bool RenderPipelineDesc::setFrontFace(GLenum frontFace)
++{
++    const auto packed = PackFrontFace(gl_wgpu::GetFrontFace(frontFace));
++    if (mPrimitiveState.frontFace == packed)
++    {
++        return false;
++    }
++    SetBitField(mPrimitiveState.frontFace, packed);
++    return true;
+ }
+
+ void RenderPipelineDesc::setCullMode(gl::CullFaceMode cullMode, bool cullFaceEnabled)
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.h b/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.h
+--- a/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.h
++++ b/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.h
+@@ -137,6 +137,6 @@
+
+     bool setPrimitiveMode(gl::PrimitiveMode primitiveMode, gl::DrawElementsType indexTypeOrInvalid);
+
+-    void setFrontFace(GLenum frontFace);
++    bool setFrontFace(GLenum frontFace);
+     void setCullMode(gl::CullFaceMode cullMode, bool cullFaceEnabled);
+     bool setColorWriteMask(size_t colorIndex, bool r, bool g, bool b, bool a);

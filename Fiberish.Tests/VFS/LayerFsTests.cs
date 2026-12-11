@@ -5,6 +5,7 @@ using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.Syscalls;
+using Fiberish.Tests.Syscalls;
 using Fiberish.VFS;
 using Xunit;
 
@@ -13,6 +14,37 @@ namespace Fiberish.Tests.VFS;
 public class LayerFsTests
 {
     private readonly TestRuntimeFactory _runtime = new();
+
+    [Fact]
+    public void ImmutableMountCannotBecomeWritableAndExistingMountpointsReturnExist()
+    {
+        using var env = new SyscallTestEnv();
+        const uint path = 0x10000, target = 0x11000;
+        env.PutString(path, "/mnt");
+        Assert.Equal(0, env.Invoke("SysMkdir", path, 0x1ed));
+        env.PutString(target, "/alias");
+        Assert.Equal(0, env.Invoke("SysMkdir", target, 0x1ed));
+        var type = FileSystemRegistry.Get("layerfs")!;
+        var sb = type.CreateFileSystem(env.Sm.DeviceNumbers, env.Sm.MemoryContext)
+            .ReadSuper(type, 0, "layer-test", new LayerMountOptions
+            {
+                Root = LayerNode.Directory("/").AddChild(LayerNode.Directory("existing"))
+            });
+        var mount = env.Sm.CreateDetachedMount(sb, "layer-test", "layerfs", 0);
+        Assert.True(mount.IsReadOnly);
+        Assert.Equal(0, env.Sm.AttachDetachedMount(mount, env.Sm.PathWalk("/mnt")));
+
+        env.PutString(path, "/mnt/existing");
+        Assert.Equal(-(int)Errno.EEXIST, env.Invoke("SysMkdir", path, 0x1ed));
+        Assert.Equal(-(int)Errno.EEXIST, env.Invoke("SysMkdirAt", LinuxConstants.AT_FDCWD, path, 0x1ed));
+        Assert.Equal(0, env.Invoke("SysMount", path, target, 0, LinuxConstants.MS_BIND));
+        Assert.True(env.Sm.PathWalk("/alias").Mount!.IsReadOnly);
+        Assert.Equal(-(int)Errno.EROFS, env.Invoke("SysMount", 0, target, 0, LinuxConstants.MS_REMOUNT));
+        Assert.Equal(0, env.Invoke("SysUmount", target));
+        Assert.True(env.Sm.PathWalk("/mnt/existing").IsValid);
+        env.PutString(path, "/mnt/new");
+        Assert.Equal(-(int)Errno.EROFS, env.Invoke("SysMkdir", path, 0x1ed));
+    }
 
     [Fact]
     public void Lookup_IsCaseSensitive()

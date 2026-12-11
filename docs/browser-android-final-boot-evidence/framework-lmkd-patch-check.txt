@@ -1,0 +1,5 @@
+361:    private static final boolean LMKD_ENABLED = !SystemProperties.getBoolean("ro.boot.podish", false);
+724:                    if (LMKD_ENABLED && !sLmkdConnection.connect()) {
+1416:            Slog.w("ActivityManager", "SLOW OOM ADJ: " + (now-start) + "ms for pid " + pid
+1487:        if (!LMKD_ENABLED) {
+1496:            if (!sLmkdConnection.waitForConnection(3 * LMKD_RECONNECT_DELAY_MS)) {

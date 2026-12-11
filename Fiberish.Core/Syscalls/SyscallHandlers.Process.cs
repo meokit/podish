@@ -89,7 +89,7 @@ public partial class SyscallManager
         }
         catch (InvalidOperationException ex)
         {
-            Logger.LogError(ex, "SysClone InvalidOperationException: {Message}", ex.Message);
+            Logger.LogErrorDeferred(ex, "SysClone InvalidOperationException: {Message}", $"{ex.Message}");
             return -(int)Errno.EFAULT;
         }
 
@@ -575,7 +575,13 @@ public partial class SyscallManager
         BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(8, 4), info.Code);
 
         // SIGPOLL/SIGIO carry si_band (long, 4 bytes on i386) and si_fd.
-        if (info.HasFdPayload)
+        if (info.Signo == (int)Signal.SIGSYS && info.Code == 1)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(12, 4), info.Addr);
+            BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(16, 4), info.Pid);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(20, 4), info.Uid);
+        }
+        else if (info.HasFdPayload)
         {
             BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(12, 4), (int)info.Band);
             BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(16, 4), info.Fd);
@@ -658,15 +664,15 @@ public partial class SyscallManager
         {
             var terminated = task.CommonKernel.TerminateRemainingProcessesForInitExit(task.Process.TGID);
             if (terminated > 0)
-                Logger.LogDebug("[Exit] Init PID {Pid} exited; signaled {Count} remaining processes for termination",
-                    task.Process.TGID, terminated);
+                Logger.LogDebugDeferred("[Exit] Init PID {Pid} exited; signaled {Count} remaining processes for termination",
+                    $"{task.Process.TGID}{terminated}");
         }
         else
         {
             var reparented = task.CommonKernel.ReparentChildrenToInit(task.Process.TGID);
             if (reparented > 0)
-                Logger.LogDebug("[Exit] Reparented {Count} orphaned children from PID {Pid} to init PID {InitPid}",
-                    reparented, task.Process.TGID, task.CommonKernel.InitPid);
+                Logger.LogDebugDeferred("[Exit] Reparented {Count} orphaned children from PID {Pid} to init PID {InitPid}",
+                    $"{reparented}{task.Process.TGID}{task.CommonKernel.InitPid}");
         }
 
         task.Process.StateChangeEvent.Set();
@@ -676,7 +682,7 @@ public partial class SyscallManager
             trace.ReportExit(EncodeWaitExitStatus(task.Process), BuildSigchldInfoForExit(task.Process));
 
         if (task.CommonKernel.TryAutoReapZombie(task.Process))
-            Logger.LogDebug("[Exit] Auto-reaped zombie PID {Pid} by engine init reaper", task.Process.TGID);
+            Logger.LogDebugDeferred("[Exit] Auto-reaped zombie PID {Pid} by engine init reaper", $"{task.Process.TGID}");
     }
 
     private async ValueTask<int> SysExecve(Engine engine, ulong a1, ulong a2, ulong a3, uint a4, uint a5, uint a6)
@@ -684,10 +690,9 @@ public partial class SyscallManager
         var task = engine.Owner as FiberTask;
         if (task == null) return -(int)Errno.EPERM;
 
-        if (Logger.IsEnabled(LogLevel.Debug))
-            Logger.LogDebug(
-                "[SysExecve] engine==task.CPU? {Same}, engine.State=0x{EngState:x}, task.CPU.State=0x{CpuState:x}",
-                ReferenceEquals(engine, task.CPU), engine.State, task.CPU.State);
+        Logger.LogDebugDeferred(
+            "[SysExecve] engine==task.CPU? {Same}, engine.State=0x{EngState:x}, task.CPU.State=0x{CpuState:x}",
+            $"{ReferenceEquals(engine, task.CPU)}{engine.State}{task.CPU.State}");
 
         var pathErr = ReadPathArgumentBytes(a1, out var filename);
         if (pathErr != 0) return pathErr;
@@ -701,11 +706,11 @@ public partial class SyscallManager
         var (envs, envsError) = ReadUserCStringVectorBytes(a3, ref argumentBudget);
         if (envsError < 0) return envsError;
 
-        var lookup = PathWalker.PathWalkWithData(filename.UnsafeBuffer, filename.Length, null, LookupFlags.FollowSymlink);
+        var lookup = PathWalker.PathWalkState(filename.UnsafeBuffer, filename.Length, null, LookupFlags.FollowSymlink);
         if (lookup.HasError)
         {
-            Logger.LogDebug("[SysExecve] Could not resolve '{Filename}' (rc={Rc})",
-                FsEncoding.DecodeUtf8Lossy(filename.Span), lookup.ErrorCode);
+            Logger.LogDebugDeferred("[SysExecve] Could not resolve '{Filename}' (rc={Rc})",
+                $"{FsEncoding.DecodeUtf8Lossy(filename.Span)}{lookup.ErrorCode}");
             return lookup.ErrorCode;
         }
 
@@ -800,7 +805,7 @@ public partial class SyscallManager
             }
 
             var rc = MapExecveExceptionToErrno(ex);
-            Logger.LogDebug(ex, "Execve failed: rc={Rc} path={Path}", rc, FsEncoding.DecodeUtf8Lossy(guestPathRaw));
+            Logger.LogDebugDeferred(ex, "Execve failed: rc={Rc} path={Path}", $"{rc}{FsEncoding.DecodeUtf8Lossy(guestPathRaw)}");
             return rc;
         }
     }

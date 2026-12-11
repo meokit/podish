@@ -4,7 +4,7 @@ Enable i386 SMP on a native host with `-p:FiberI386Smp=true`. The standalone nat
 
 ```sh
 dotnet build Podish.Cli -c Release -p:FiberI386Smp=true
-dotnet Podish.Cli/bin/i386-smp/Release/net11.0/Podish.Cli.dll run --rm --rootfs /path/to/i386-rootfs --vcpus 4 /bin/sh
+dotnet Podish.Cli/bin/i386-smp/Release/net12.0/Podish.Cli.dll run --rm --rootfs /path/to/i386-rootfs --vcpus 4 /bin/sh
 ```
 
 The CLI defaults to one vCPU and accepts up to 64 for an enabled architecture. A request for multiple vCPUs requires SMP support in the build for the architecture of the boot ELF. The guest sees the configured CPU count in `sched_getaffinity`, `/proc/cpuinfo`, `/proc/stat`, and `CPUID`. `getcpu` identifies the lane where the guest entered the syscall, even when vCPU 0 handles the request. i386 uses two 32-bit affinity words when the mask needs more than 32 bits.

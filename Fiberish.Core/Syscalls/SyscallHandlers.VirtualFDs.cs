@@ -20,6 +20,10 @@ public partial class SyscallManager
     private async ValueTask<int> SysEventFd2(Engine engine, uint initval, uint flags, uint a3, uint a4, uint a5,
         uint a6)
     {
+        const uint supported = LinuxConstants.EFD_NONBLOCK | LinuxConstants.EFD_CLOEXEC |
+                               LinuxConstants.EFD_SEMAPHORE;
+        if ((flags & ~supported) != 0) return -(int)Errno.EINVAL;
+
         var eflags = FileFlags.O_RDWR;
         if ((flags & LinuxConstants.EFD_NONBLOCK) != 0) eflags |= FileFlags.O_NONBLOCK;
         if ((flags & LinuxConstants.EFD_CLOEXEC) != 0) eflags |= FileFlags.O_CLOEXEC;
@@ -38,10 +42,14 @@ public partial class SyscallManager
     private async ValueTask<int> SysTimerFdCreate(Engine engine, uint clockId, uint flags, uint a3, uint a4,
         uint a5, uint a6)
     {
-        if (clockId != LinuxConstants.CLOCK_REALTIME && clockId != LinuxConstants.CLOCK_MONOTONIC)
+        if (clockId is not (LinuxConstants.CLOCK_REALTIME or LinuxConstants.CLOCK_MONOTONIC or
+            LinuxConstants.CLOCK_BOOTTIME or LinuxConstants.CLOCK_REALTIME_ALARM or LinuxConstants.CLOCK_BOOTTIME_ALARM))
             return -(int)Errno.EINVAL;
         if ((flags & ~(uint)(LinuxConstants.TFD_NONBLOCK | LinuxConstants.TFD_CLOEXEC)) != 0)
             return -(int)Errno.EINVAL;
+        if (TimerFdInode.IsAlarmClock((int)clockId) &&
+            (engine.Owner is not FiberTask task || !task.Process.HasEffectiveCapability(Process.CapabilityWakeAlarm)))
+            return -(int)Errno.EPERM;
 
         var eflags = FileFlags.O_RDWR;
         if ((flags & LinuxConstants.TFD_NONBLOCK) != 0) eflags |= FileFlags.O_NONBLOCK;
@@ -79,6 +87,8 @@ public partial class SyscallManager
         if (intervalSec < 0 || valueSec < 0 ||
             (uint)intervalNsec >= 1_000_000_000 || (uint)valueNsec >= 1_000_000_000)
             return -(int)Errno.EINVAL;
+        if (timerFd.IsAlarm && !task.Process.HasEffectiveCapability(Process.CapabilityWakeAlarm))
+            return -(int)Errno.EPERM;
 
         if (oldValuePtr != 0)
         {
@@ -220,7 +230,7 @@ public partial class SyscallManager
         var lookupFlags = (mask & LinuxConstants.IN_DONT_FOLLOW) != 0
             ? LookupFlags.None
             : LookupFlags.FollowSymlink;
-        var lookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, lookupFlags);
+        var lookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, lookupFlags);
         if (lookup.HasError) return lookup.ErrorCode;
 
         var loc = lookup.Path;

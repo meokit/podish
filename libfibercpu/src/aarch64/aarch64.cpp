@@ -312,7 +312,14 @@ DecodedOpBinding BindDecodedOp(uint32_t word, const Profile& profile) {
 
     const bool branch = kind >= Kind::BranchImmediate && kind <= Kind::TestBranch;
     const bool arithmetic = kind == Kind::ScalarFloat || (kind == Kind::Vector && (word & 0xbe000000) != 0x0c000000);
-    slot.can_follow = !branch && (IsInteger(kind) || data_transfer || arithmetic || slot.nop || binding.can_follow);
+    const bool contiguous_vector =
+#if FIBERCPU_AARCH64_WASM_JIT
+        kind == Kind::Vector && ContiguousVectorRegisterCount(word);
+#else
+        false;
+#endif
+    slot.can_follow = !branch && (IsInteger(kind) || data_transfer || arithmetic || contiguous_vector || slot.nop ||
+                                  binding.can_follow);
     if (slot.can_follow || branch) slot.flags |= RetainsPage;
     if (branch) slot.flags |= HasBranchLink;
     if (HasExtraOperandSlot(slot.op)) slot.flags |= HasDataSlot;
@@ -351,7 +358,7 @@ struct RunScope {
     detail::RunFrame* saved;
     const BasicBlock* saved_block;
     const mem::SoftTlb* saved_data_tlb;
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     const uintptr_t* saved_flat_tlb;
 #endif
     const bool outer = !std::exchange(active, true);
@@ -362,7 +369,7 @@ struct RunScope {
           saved_block(std::exchange(state.last_block, nullptr)) {
         static const mem::SoftTlb empty_tlb;
         saved_data_tlb = std::exchange(state.data_tlb, frame.memory.data_tlb ? frame.memory.data_tlb : &empty_tlb);
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
         saved_flat_tlb =
             std::exchange(state.arm_flat_tlb, state.data_tlb->arm_flat ? state.data_tlb->arm_flat->addends : nullptr);
 #endif
@@ -372,7 +379,7 @@ struct RunScope {
         state.active_run = saved;
         state.last_block = saved_block;
         state.data_tlb = saved_data_tlb;
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
         state.arm_flat_tlb = saved_flat_tlb;
 #endif
         if (outer) active = false;
@@ -496,6 +503,9 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
 #ifdef ENABLE_TLB_STATS
         if (auto* stats = memory.dispatch_stats) ++stats->block_lookup_hits;
 #endif
+#if FIBERCPU_AARCH64_HOT_PROFILE
+        if (memory.hot_profile) ++memory.hot_profile->decode_hits;
+#endif
         return cached;
     }
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
@@ -504,6 +514,10 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
 
 #ifdef ENABLE_TLB_STATS
     if (auto* stats = memory.dispatch_stats) ++stats->block_lookup_misses;
+#endif
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    if (memory.hot_profile) ++memory.hot_profile->decode_misses;
+    DecodeTimingSample time_decode(memory.hot_profile);
 #endif
     const unsigned limit = std::min(BlockMax, (PageBytes - unsigned(pc & PageMask)) / 4);
     std::array<DecodedOpBinding, BlockMax> decoded;
@@ -809,6 +823,9 @@ static RunResult RunDispatch(State& state, const Memory& memory, uint64_t budget
 
         if (full_block) {
             state.last_block = block;
+#if FIBERCPU_AARCH64_HOT_PROFILE
+            ProfileEntry(state, *block, memory.hot_profile);
+#endif
             frame.SetExitLink(nullptr);
             const auto* slots = block->FirstOp();
 #if FIBERCPU_AARCH64_JIT

@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x=1,local_size_y=1,local_size_z=1) in;
+layout(set=0,binding=3,std430) readonly buffer U0 { vec4 value; } u0[1];
+layout(set=1,binding=3,std430) readonly buffer U1 { vec4 value; } u1[1];
+layout(set=2,binding=3,std430) readonly buffer U2 { vec4 value; } u2[1];
+layout(set=3,binding=7,std430) buffer OutputData { vec4 value; } outputData;
+void main() {
+    outputData.value =
+        u0[0].value*1.0 + u1[0].value*2.0 + u2[0].value*3.0;
+}

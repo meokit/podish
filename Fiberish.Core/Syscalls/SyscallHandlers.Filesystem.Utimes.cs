@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using Fiberish.Core;
 using Fiberish.Native;
+using Fiberish.VFS;
 
 namespace Fiberish.Syscalls;
 
@@ -94,10 +95,28 @@ public partial class SyscallManager
                 msec,
                 musec * 1000);
             if (resolved.Error.HasValue) return resolved.Error.Value;
+            if (loc.Dentry.Inode is FuseInode fuse && engine.Owner is FiberTask task)
+            {
+                var permissionRc = CheckUtimensPermissions(engine, loc, false);
+                if (permissionRc < 0) return permissionRc;
+                var rc = await fuse.SetTimesAsync(task, resolved.Atime, resolved.Mtime);
+                if (rc == 0) RaiseAttrib(loc);
+                return rc;
+            }
+
             return loc.Dentry.Inode.UpdateTimes(resolved.Atime, resolved.Mtime, resolved.Ctime);
         }
 
         var nowResolved = ResolveRequestedTimes(loc.Dentry.Inode.ATime, loc.Dentry.Inode.MTime, true);
+        if (loc.Dentry.Inode is FuseInode fuseNow && engine.Owner is FiberTask taskNow)
+        {
+            var permissionRc = CheckUtimensPermissions(engine, loc, true);
+            if (permissionRc < 0) return permissionRc;
+            var rc = await fuseNow.SetTimesAsync(taskNow, nowResolved.Atime, nowResolved.Mtime);
+            if (rc == 0) RaiseAttrib(loc);
+            return rc;
+        }
+
         return loc.Dentry.Inode.UpdateTimes(nowResolved.Atime, nowResolved.Mtime, nowResolved.Ctime);
     }
 }

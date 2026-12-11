@@ -193,19 +193,34 @@ internal sealed class OwnerRmapTracker
 {
     private readonly record struct OwnerRmapPageBucketKey(uint PageIndex, IntPtr HostPagePtr);
 
+    // Owner kind and page index are common to an owner's page bucket. HostPageRef
+    // validates the owner's binding (kind/index) before forwarding a mutation
+    // here. The index only needs the varying (address-space, VMA) identity;
+    // keep the full entry snapshot and the existing visitor ABI.
+    private readonly record struct AliasIndexKey(VMAManager Mm, VmArea Vma)
+    {
+        public bool Equals(AliasIndexKey other) => ReferenceEquals(Mm, other.Mm) && ReferenceEquals(Vma, other.Vma);
+
+        public override int GetHashCode() => HashCode.Combine(RuntimeHelpers.GetHashCode(Mm),
+            RuntimeHelpers.GetHashCode(Vma));
+    }
+
     private struct OwnerRmapPageBucket
     {
         private const int SmallEntryThreshold = 4;
         private int _count;
         private HostPageRmapRef _singleEntry;
         private HostPageRmapRef[]? _entries;
-        private Dictionary<HostPageRmapKey, int>? _entryIndices;
+        private Dictionary<AliasIndexKey, int>? _entryIndices;
 
         public bool IsEmpty => _count == 0;
 
         public void AddOrUpdate(HostPageRmapRef entry, out HostPageRmapRef previous, out bool existed)
         {
             var key = entry.GetKey();
+            System.Diagnostics.Debug.Assert(_count == 0 ||
+                (_count == 1 ? _singleEntry.OwnerKind == entry.OwnerKind && _singleEntry.PageIndex == entry.PageIndex
+                    : MatchesBucket(key)));
             if (_count == 0)
             {
                 _singleEntry = entry;
@@ -252,7 +267,7 @@ internal sealed class OwnerRmapTracker
 
             if (_entryIndices != null)
             {
-                _entryIndices.Add(key, insertIndex);
+                _entryIndices.Add(new AliasIndexKey(key.Mm, key.Vma), insertIndex);
                 return;
             }
 
@@ -284,7 +299,7 @@ internal sealed class OwnerRmapTracker
             int index;
             if (_entryIndices != null)
             {
-                if (!_entryIndices.Remove(key, out index))
+                if (!MatchesBucket(key) || !_entryIndices.Remove(new AliasIndexKey(key.Mm, key.Vma), out index))
                 {
                     removed = default;
                     return false;
@@ -315,6 +330,7 @@ internal sealed class OwnerRmapTracker
             }
 
             var newKey = newEntry.GetKey();
+            System.Diagnostics.Debug.Assert(oldKey.OwnerKind == newKey.OwnerKind && oldKey.PageIndex == newKey.PageIndex);
             if (_count == 1)
             {
                 if (!_singleEntry.GetKey().Equals(oldKey))
@@ -331,7 +347,7 @@ internal sealed class OwnerRmapTracker
             int index;
             if (_entryIndices != null)
             {
-                if (!_entryIndices.TryGetValue(oldKey, out index))
+                if (!MatchesBucket(oldKey) || !_entryIndices.TryGetValue(new AliasIndexKey(oldKey.Mm, oldKey.Vma), out index))
                 {
                     previous = default;
                     return false;
@@ -339,8 +355,8 @@ internal sealed class OwnerRmapTracker
 
                 if (!oldKey.Equals(newKey))
                 {
-                    _entryIndices.Remove(oldKey);
-                    _entryIndices[newKey] = index;
+                    _entryIndices.Remove(new AliasIndexKey(oldKey.Mm, oldKey.Vma));
+                    _entryIndices[new AliasIndexKey(newKey.Mm, newKey.Vma)] = index;
                 }
             }
             else if (!TryGetIndexLinear(oldKey, out index))
@@ -413,9 +429,22 @@ internal sealed class OwnerRmapTracker
             }
 
             if (_entryIndices != null)
-                return _entryIndices.TryGetValue(key, out index);
+            {
+                if (!MatchesBucket(key))
+                {
+                    index = -1;
+                    return false;
+                }
+                return _entryIndices.TryGetValue(new AliasIndexKey(key.Mm, key.Vma), out index);
+            }
 
             return TryGetIndexLinear(key, out index);
+        }
+
+        private readonly bool MatchesBucket(HostPageRmapKey key)
+        {
+            ref readonly var entry = ref _entries![0];
+            return key.PageIndex == entry.PageIndex && key.OwnerKind == entry.OwnerKind;
         }
 
         private bool TryGetIndexLinear(HostPageRmapKey key, out int index)
@@ -450,10 +479,10 @@ internal sealed class OwnerRmapTracker
 
         private void PromoteToIndexed()
         {
-            var entryIndices = new Dictionary<HostPageRmapKey, int>(_count);
+            var entryIndices = new Dictionary<AliasIndexKey, int>(_count);
             var entries = _entries!;
             for (var i = 0; i < _count; i++)
-                entryIndices.Add(entries[i].GetKey(), i);
+                entryIndices.Add(new AliasIndexKey(entries[i].Mm, entries[i].Vma), i);
 
             _entryIndices = entryIndices;
         }
@@ -467,7 +496,7 @@ internal sealed class OwnerRmapTracker
                 var swapped = entries[lastIndex];
                 entries[index] = swapped;
                 if (_entryIndices != null)
-                    _entryIndices[swapped.GetKey()] = index;
+                    _entryIndices[new AliasIndexKey(swapped.Mm, swapped.Vma)] = index;
             }
 
             entries[lastIndex] = default;
@@ -506,6 +535,7 @@ internal sealed class OwnerRmapTracker
     public void AddOrUpdate(uint pageIndex, IntPtr hostPagePtr, HostPageRmapRef entry, out HostPageRmapRef previous,
         out bool existed)
     {
+        System.Diagnostics.Debug.Assert(pageIndex == entry.PageIndex);
         ref var pageBucket = ref GetOrAddPageBucketRef(pageIndex, hostPagePtr);
         pageBucket.AddOrUpdate(entry, out previous, out existed);
     }
@@ -617,6 +647,8 @@ internal struct HostPageSlot
 internal sealed class HostPageTableState
 {
     public readonly Lock Gate = new();
+    internal BackingRunLease? ActiveBackingRun;
+    internal int RunPinCount(nint pointer) => ActiveBackingRun?.Contains(pointer) == true ? 1 : 0;
     public readonly Dictionary<IntPtr, int> SlotByPtr = [];
     public readonly Stack<int> FreeSlots = [];
 #if FIBER_AARCH64_SMP
@@ -749,6 +781,12 @@ internal struct HostPageRef
 
     internal bool HasStableBacking => TryGetLiveSlot(out var owner, out var slot) &&
                                       owner.GetSlotRef(slot).Page.BackingHandle.IsPooled;
+
+    internal bool SharesPooledSegment(in HostPageRef other)
+        => TryGetLiveSlot(out var owner, out var slot) &&
+           other.TryGetLiveSlot(out var otherOwner, out var otherSlot) &&
+           owner.GetSlotRef(slot).Page.BackingHandle.SharesPooledSegment(
+               otherOwner.GetSlotRef(otherSlot).Page.BackingHandle);
 
 #if FIBER_AARCH64_SMP
     // The caller retains its mapped binding. A distinct live fault can only
@@ -885,14 +923,16 @@ internal struct HostPageRef
             if (!TryGetLiveSlot(out var owner, out var slot))
                 return 0;
 
-            return owner.GetSlotRef(slot).Page.PinCount;
+            ref var page = ref owner.GetSlotRef(slot).Page;
+            return page.PinCount + owner.RunPinCount(page.Ptr);
         }
         set
         {
             if (!TryGetLiveSlot(out var owner, out var slot))
                 return;
 
-            owner.GetSlotRef(slot).Page.PinCount = value;
+            ref var page = ref owner.GetSlotRef(slot).Page;
+            page.PinCount = Math.Max(0, value - owner.RunPinCount(page.Ptr));
         }
     }
 
@@ -1149,9 +1189,11 @@ internal struct HostPageRef
         HostPageKind removedKind = default;
         if (Kind == HostPageKind.Zero)
             return;
-        if (OwnerResidentCount > 0 || MapCount > 0 || PinCount > 0 || HasOwnerRoot)
+        if (OwnerResidentCount > 0 || MapCount > 0 || HasOwnerRoot)
             return;
         if (!TryGetLiveSlot(out var state, out var slot))
+            return;
+        if (state.GetSlotRef(slot).Page.PinCount > 0)
             return;
 
         lock (state.Gate)
@@ -1165,6 +1207,11 @@ internal struct HostPageRef
                 return;
             if (slotRef.Page.HasOwnerRoot)
                 return;
+            if (state.ActiveBackingRun is { } run && run.Contains(slotRef.Page.Ptr))
+            {
+                run.MarkNeedsSweep();
+                return;
+            }
 
             backingHandle = slotRef.Page.BackingHandle;
             removedPtr = slotRef.Page.Ptr;
@@ -1841,13 +1888,13 @@ internal sealed class HostPageManager : IDisposable
                 switch (page.Kind)
                 {
                     case HostPageKind.PageCache:
-                        pageCache.Include(page);
+                        pageCache.Include(page, state.RunPinCount(page.Ptr));
                         break;
                     case HostPageKind.Anon:
-                        anon.Include(page);
+                        anon.Include(page, state.RunPinCount(page.Ptr));
                         break;
                     case HostPageKind.Zero:
-                        zero.Include(page);
+                        zero.Include(page, state.RunPinCount(page.Ptr));
                         break;
                     default:
                         throw new ArgumentOutOfRangeException();
@@ -2038,6 +2085,8 @@ internal sealed class HostPageManager : IDisposable
         List<BackingPageHandle>? handles = null;
         lock (_state.Gate)
         {
+            if (_state.ActiveBackingRun != null)
+                throw new InvalidOperationException("External backing run is still retained.");
             for (var slot = 0; slot < _state.SlotCount; slot++)
             {
                 ref var slotRef = ref _state.GetSlotRef(slot);

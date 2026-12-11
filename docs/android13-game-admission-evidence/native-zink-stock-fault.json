@@ -1,0 +1,43 @@
+{
+  "backend": "native-zink",
+  "run_status": "BLOCKED_AT_BOOT",
+  "boot_bound_seconds": 240,
+  "apk_installed": false,
+  "actual_renderer": "zink Vulkan 1.4(Apple M5 Max (Driver Unknown))",
+  "libhwui_elf_base": "0xe9600000",
+  "observed_stock_faults": [
+    {
+      "package": "com.android.settings",
+      "pid": 616,
+      "tid": 676,
+      "signal": 11,
+      "fault_address": "0x20",
+      "pc": "0xe99efc90",
+      "lr": "0xe98787c4",
+      "libhwui_offset_pc": "0x3efc90",
+      "libhwui_offset_lr": "0x2787c4"
+    },
+    {
+      "package": "com.android.settings",
+      "pid": 773,
+      "tid": 891,
+      "signal": 11,
+      "fault_address": "0x20",
+      "pc": "0xe99efc90",
+      "lr": "0xe98787c4",
+      "libhwui_offset_pc": "0x3efc90",
+      "libhwui_offset_lr": "0x2787c4"
+    },
+    {
+      "package": "com.android.settings",
+      "pid": 1001,
+      "tid": 1055,
+      "signal": 11,
+      "fault_address": "0x20",
+      "pc": "0xe99efc90",
+      "lr": "0xe98787c4",
+      "libhwui_offset_pc": "0x3efc90",
+      "libhwui_offset_lr": "0x2787c4"
+    }
+  ]
+}

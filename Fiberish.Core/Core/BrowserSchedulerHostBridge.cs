@@ -1,9 +1,11 @@
 using System.Runtime.CompilerServices;
+using Fiberish.Core.Net;
 
 namespace Fiberish.Core;
 
 public static class BrowserSchedulerHostBridge
 {
+    private const int PacketBudget = 128;
     private static readonly Lock Sync = new();
     private static Action<int>? _armTimer;
     private static Action? _cancelTimer;
@@ -17,6 +19,9 @@ public static class BrowserSchedulerHostBridge
     private static int _irqTimer;
     private static int _irqSchedulerWake;
     private static int _irqHttpRpc;
+    private static int _irqTunnel;
+    private static Func<LoopbackNetNamespace, Func<bool>>? _tunnelFactory;
+    private static Func<bool>? _tunnelService;
     private static readonly HashSet<HttpWaitRegistration> HttpWaiters = [];
 
     public static bool IsConfigured
@@ -48,7 +53,9 @@ public static class BrowserSchedulerHostBridge
         Func<int, int, int> waitForInterrupt,
         Func<int, int> pollInterrupt,
         Func<int, int> dispatchInput,
-        Func<int, int> flushOutput)
+        Func<int, int> flushOutput,
+        int irqTunnel = 0,
+        Func<LoopbackNetNamespace, Func<bool>>? tunnelFactory = null)
     {
         lock (Sync)
         {
@@ -57,6 +64,8 @@ public static class BrowserSchedulerHostBridge
             _irqTimer = irqTimer;
             _irqSchedulerWake = irqSchedulerWake;
             _irqHttpRpc = irqHttpRpc;
+            _irqTunnel = irqTunnel;
+            _tunnelFactory = tunnelFactory;
             _armTimer = armTimer;
             _cancelTimer = cancelTimer;
             _signalInterrupt = signalInterrupt;
@@ -65,6 +74,37 @@ public static class BrowserSchedulerHostBridge
             _dispatchInput = dispatchInput;
             _flushOutput = flushOutput;
         }
+    }
+
+    // Exactly one guest owner per Browser worker; the registration is released
+    // before the container namespace is destroyed.
+    public static IDisposable AttachTunnel(LoopbackNetNamespace ns)
+    {
+        lock (Sync)
+        {
+            if (_tunnelService != null || _tunnelFactory == null || _irqTunnel == 0)
+                throw new InvalidOperationException("Browser tunnel owner is unavailable.");
+            var service = _tunnelFactory(ns);
+            _tunnelService = service;
+            return new TunnelRegistration(service);
+        }
+    }
+
+    private sealed class TunnelRegistration(Func<bool> service) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (Sync)
+                if (ReferenceEquals(_tunnelService, service))
+                    _tunnelService = null;
+        }
+    }
+
+    private static bool ServiceTunnel()
+    {
+        Func<bool>? service;
+        lock (Sync) service = _tunnelService;
+        return service?.Invoke() ?? false;
     }
 
     public static void SignalSchedulerWake()
@@ -85,6 +125,7 @@ public static class BrowserSchedulerHostBridge
     {
         Action<int>? armTimer;
         Action? cancelTimer;
+        Action<int>? signalInterrupt;
         Func<int, int, int>? waitForInterrupt;
         Func<int, int>? pollInterrupt;
         Func<int, int>? dispatchInput;
@@ -94,11 +135,13 @@ public static class BrowserSchedulerHostBridge
         int irqTimer;
         int irqSchedulerWake;
         int irqHttpRpc;
+        int irqTunnel;
 
         lock (Sync)
         {
             armTimer = _armTimer;
             cancelTimer = _cancelTimer;
+            signalInterrupt = _signalInterrupt;
             waitForInterrupt = _waitForInterrupt;
             pollInterrupt = _pollInterrupt;
             dispatchInput = _dispatchInput;
@@ -108,19 +151,25 @@ public static class BrowserSchedulerHostBridge
             irqTimer = _irqTimer;
             irqSchedulerWake = _irqSchedulerWake;
             irqHttpRpc = _irqHttpRpc;
+            irqTunnel = _tunnelService != null ? _irqTunnel : 0;
         }
 
         if (armTimer == null
             || cancelTimer == null
+            || signalInterrupt == null
             || waitForInterrupt == null
             || pollInterrupt == null
             || dispatchInput == null
             || flushOutput == null)
             throw new InvalidOperationException("Browser scheduler host bridge is not configured.");
 
-        var mask = irqInputReady | irqOutputDrained | irqTimer | irqSchedulerWake | irqHttpRpc;
+        var mask = irqInputReady | irqOutputDrained | irqTimer | irqSchedulerWake | irqHttpRpc | irqTunnel;
 
-        if (ProcessInterrupts(pollInterrupt(mask), irqInputReady, irqOutputDrained, irqHttpRpc, dispatchInput, flushOutput))
+        var ready = ProcessInterrupts(pollInterrupt(mask), irqInputReady, irqOutputDrained, irqHttpRpc,
+            dispatchInput, flushOutput, signalInterrupt);
+        // A bounded step before parking observes guest TX even without a host IRQ.
+        // If it published work, return to the scheduler instead of sleeping over it.
+        if (ServiceTunnel() || ready)
             return;
 
         if (timeoutMs >= 0)
@@ -131,7 +180,9 @@ public static class BrowserSchedulerHostBridge
             while (true)
             {
                 var flags = waitForInterrupt(mask, -1);
-                if (ProcessInterrupts(flags, irqInputReady, irqOutputDrained, irqHttpRpc, dispatchInput, flushOutput))
+                ready = ProcessInterrupts(flags, irqInputReady, irqOutputDrained, irqHttpRpc,
+                    dispatchInput, flushOutput, signalInterrupt);
+                if (ServiceTunnel() || ready)
                     return;
             }
         }
@@ -142,19 +193,41 @@ public static class BrowserSchedulerHostBridge
         }
     }
 
-    internal static void PollHttpRpc()
+    internal static bool PollPendingInterrupts(bool observeSchedulerWake = false)
     {
         Func<int, int>? poll;
-        int mask;
+        Func<int, int>? dispatchInput;
+        Func<int, int>? flushOutput;
+        Action<int>? signalInterrupt;
+        int irqInputReady;
+        int irqOutputDrained;
+        int irqHttpRpc;
+        int irqSchedulerWake;
+        int irqTunnel;
         lock (Sync)
         {
-            if (HttpWaiters.Count == 0) return;
             poll = _pollInterrupt;
-            mask = _irqHttpRpc;
+            dispatchInput = _dispatchInput;
+            flushOutput = _flushOutput;
+            signalInterrupt = _signalInterrupt;
+            irqInputReady = _irqInputReady;
+            irqOutputDrained = _irqOutputDrained;
+            // Preserve a completion IRQ until a waiter exists, as in the old
+            // runnable-path HTTP poll. Timer/wake bits belong to the idle path.
+            irqHttpRpc = HttpWaiters.Count != 0 ? _irqHttpRpc : 0;
+            irqSchedulerWake = observeSchedulerWake ? _irqSchedulerWake : 0;
+            irqTunnel = _tunnelService != null ? _irqTunnel : 0;
         }
 
-        if (poll != null && (poll(mask) & mask) != 0)
-            WakeHttpWaiters();
+        if (poll == null || dispatchInput == null || flushOutput == null || signalInterrupt == null)
+            return false;
+
+        var mask = irqInputReady | irqOutputDrained | irqHttpRpc | irqSchedulerWake | irqTunnel;
+        var flags = poll(mask);
+        ProcessInterrupts(flags, irqInputReady, irqOutputDrained, irqHttpRpc,
+            dispatchInput, flushOutput, signalInterrupt);
+        ServiceTunnel();
+        return (flags & irqSchedulerWake) != 0;
     }
 
     private static void WakeHttpWaiters()
@@ -228,7 +301,8 @@ public static class BrowserSchedulerHostBridge
         int irqOutputDrained,
         int irqHttpRpc,
         Func<int, int> dispatchInput,
-        Func<int, int> flushOutput)
+        Func<int, int> flushOutput,
+        Action<int> signalInterrupt)
     {
         if (flags == 0)
             return false;
@@ -236,19 +310,19 @@ public static class BrowserSchedulerHostBridge
         if ((flags & irqHttpRpc) != 0)
             WakeHttpWaiters();
 
-        var anyWork = false;
-        if ((flags & irqInputReady) != 0)
-        {
-            dispatchInput(128);
-            anyWork = true;
-        }
+        // Taking a SAB IRQ clears a coalesced bit, not a packet count.
+        // If a bounded batch was exhausted, arrange another scheduler turn
+        // even if the producer never signals again.
+        var retry = 0;
+        if ((flags & irqInputReady) != 0 && dispatchInput(PacketBudget) == PacketBudget)
+            retry |= irqInputReady;
 
-        if ((flags & irqOutputDrained) != 0)
-        {
-            flushOutput(128);
-            anyWork = true;
-        }
+        if ((flags & irqOutputDrained) != 0 && flushOutput(PacketBudget) == PacketBudget)
+            retry |= irqOutputDrained;
 
-        return anyWork || flags != 0;
+        if (retry != 0)
+            signalInterrupt(retry);
+
+        return true;
     }
 }

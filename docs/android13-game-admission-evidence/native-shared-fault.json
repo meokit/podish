@@ -1,0 +1,116 @@
+{
+  "related_fatal_events": [
+    {
+      "package": "com.shatteredpixel.shatteredpixeldungeon",
+      "pid": 1547,
+      "tid": 1649,
+      "signal": 11,
+      "address": "0x20",
+      "pc": "0xe31efc90",
+      "lr": "0xe30787c4"
+    }
+  ],
+  "shared_platform_faults": [
+    {
+      "app": {
+        "package": "com.shatteredpixel.shatteredpixeldungeon",
+        "pid": 1547,
+        "tid": 1649,
+        "signal": 11,
+        "address": "0x20",
+        "pc": "0xe31efc90",
+        "lr": "0xe30787c4"
+      },
+      "stock": {
+        "package": "com.android.settings",
+        "pid": 640,
+        "tid": 672,
+        "signal": 11,
+        "address": "0x20",
+        "pc": "0xe31efc90",
+        "lr": "0xe30787c4"
+      }
+    },
+    {
+      "app": {
+        "package": "com.shatteredpixel.shatteredpixeldungeon",
+        "pid": 1547,
+        "tid": 1649,
+        "signal": 11,
+        "address": "0x20",
+        "pc": "0xe31efc90",
+        "lr": "0xe30787c4"
+      },
+      "stock": {
+        "package": "com.android.settings",
+        "pid": 726,
+        "tid": 815,
+        "signal": 11,
+        "address": "0x20",
+        "pc": "0xe31efc90",
+        "lr": "0xe30787c4"
+      }
+    },
+    {
+      "app": {
+        "package": "com.shatteredpixel.shatteredpixeldungeon",
+        "pid": 1547,
+        "tid": 1649,
+        "signal": 11,
+        "address": "0x20",
+        "pc": "0xe31efc90",
+        "lr": "0xe30787c4"
+      },
+      "stock": {
+        "package": "com.android.settings",
+        "pid": 968,
+        "tid": 1030,
+        "signal": 11,
+        "address": "0x20",
+        "pc": "0xe31efc90",
+        "lr": "0xe30787c4"
+      }
+    },
+    {
+      "app": {
+        "package": "com.shatteredpixel.shatteredpixeldungeon",
+        "pid": 1547,
+        "tid": 1649,
+        "signal": 11,
+        "address": "0x20",
+        "pc": "0xe31efc90",
+        "lr": "0xe30787c4"
+      },
+      "stock": {
+        "package": "com.android.settings",
+        "pid": 1061,
+        "tid": 1143,
+        "signal": 11,
+        "address": "0x20",
+        "pc": "0xe31efc90",
+        "lr": "0xe30787c4"
+      }
+    },
+    {
+      "app": {
+        "package": "com.shatteredpixel.shatteredpixeldungeon",
+        "pid": 1547,
+        "tid": 1649,
+        "signal": 11,
+        "address": "0x20",
+        "pc": "0xe31efc90",
+        "lr": "0xe30787c4"
+      },
+      "stock": {
+        "package": "com.android.launcher3",
+        "pid": 774,
+        "tid": 1791,
+        "signal": 11,
+        "address": "0x20",
+        "pc": "0xe31efc90",
+        "lr": "0xe30787c4"
+      }
+    }
+  ],
+  "status": "FAIL_APP_CRASH"
+}

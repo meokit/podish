@@ -29,9 +29,14 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private const int AutomaticBufferCeiling = 2 * 212992;
     private const int MaximumForcedBufferBytes = 8 * 1024 * 1024;
     private const int DefaultKeepAliveIdleSeconds = 7200;
+    private const int DefaultEgressConnectTimeoutMs = 30_000;
+    private const int MaxEgressDatagramSockets = 32;
 
     private readonly LoopbackNetNamespace _namespace;
+    private readonly GuestNetworkState? _tunnelRoutes;
+    private readonly AddressFamily _addressFamily;
     private readonly SocketType _socketType;
+    private readonly bool _icmp;
     private readonly Lock _edgeWaitGate = new();
     private readonly List<PollingWaitRegistration> _edgeRegistrations = [];
     private readonly HashSet<uint> _multicastGroups = [];
@@ -43,6 +48,9 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private int? _receiveTimeoutMs;
     private ushort _reservedTcpPort;
     private bool _reuseAddress;
+    private bool _broadcast;
+    private bool _multicastAll = true;
+    private bool _ipv6Only;
     private int? _sendTimeoutMs;
     private int _sendBufferBytes = DefaultBufferBytes;
     private int _recvBufferBytes = DefaultBufferBytes;
@@ -59,20 +67,33 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private byte[]? _pendingDatagram;
     private int _pendingDatagramLength;
     private IPEndPoint? _pendingDatagramPeer;
+    private PrivateEgressStream? _egressStream;
+    private readonly List<PrivateEgressDatagram> _egressDatagrams = [];
+    private int _egressDrainCursor;
+    private uint _socketMark;
+    private bool _egressErrorLatched;
 
-    public NetstackSocketInode(ulong ino, SuperBlock sb, LoopbackNetNamespace @namespace, SocketType socketType)
+    public NetstackSocketInode(ulong ino, SuperBlock sb, LoopbackNetNamespace @namespace, SocketType socketType,
+        AddressFamily addressFamily = AddressFamily.InterNetwork, GuestNetworkState? tunnelRoutes = null, bool icmp = false)
     {
+        if (@namespace.Transport == NetworkNamespaceTransport.Tunnel &&
+            (tunnelRoutes == null || !ReferenceEquals(tunnelRoutes.SourceNamespace, @namespace)))
+            throw new ArgumentException("Tunnel sockets require the route table of their namespace.", nameof(tunnelRoutes));
+
         Ino = ino;
         SuperBlock = sb;
         _namespace = @namespace;
+        _tunnelRoutes = tunnelRoutes;
+        _addressFamily = addressFamily;
         _socketType = socketType;
+        _icmp = icmp;
         Type = InodeType.Socket;
         Mode = 0x1ED;
     }
 
     private NetstackSocketInode(ulong ino, SuperBlock sb, LoopbackNetNamespace @namespace,
-        LoopbackNetNamespace.TcpStreamSocket stream)
-        : this(ino, sb, @namespace, SocketType.Stream)
+        LoopbackNetNamespace.TcpStreamSocket stream, AddressFamily addressFamily, GuestNetworkState? tunnelRoutes)
+        : this(ino, sb, @namespace, SocketType.Stream, addressFamily, tunnelRoutes)
     {
         _stream = stream;
     }
@@ -93,7 +114,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     }
 
     private LoopbackNetNamespace.UdpDatagramSocket CreateUdpSocket() =>
-        _namespace.CreateUdpSocket(_sendBufferBytes, _recvBufferBytes);
+        _icmp ? _namespace.CreateIcmpSocket(_sendBufferBytes, _recvBufferBytes) : _namespace.CreateUdpSocket(_sendBufferBytes, _recvBufferBytes);
 
     private void ApplyTcpOptions(LoopbackNetNamespace.TcpStreamSocket stream)
     {
@@ -113,6 +134,9 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         var keepAliveMillis = stream.KeepAliveIntervalMillis;
         accepted._keepAlive = keepAliveMillis != 0;
         accepted._keepAliveIdleSeconds = keepAliveMillis != 0 ? keepAliveMillis / 1000 : _keepAliveIdleSeconds;
+        accepted._broadcast = _broadcast;
+        accepted._multicastAll = _multicastAll;
+        accepted._ipv6Only = _ipv6Only;
     }
 
     public bool IsListener => _listener != null;
@@ -124,7 +148,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         _udp?.LocalEndPoint ??
         _boundEndPoint;
 
-    public IPEndPoint? RemoteEndPoint => _stream?.RemoteEndPoint ?? _lastDatagramPeer;
+    public IPEndPoint? RemoteEndPoint =>
+        _egressStream?.GuestRemoteEndPoint ?? _stream?.RemoteEndPoint ?? _lastDatagramPeer;
 
     public async ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags)
     {
@@ -137,6 +162,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
         if (_socketType != SocketType.Stream)
             return -(int)Errno.EDESTADDRREQ;
+        if (_egressStream != null)
+            return await SendEgressAsync(file, task, buffer, flags);
         if (_stream == null)
             return -(int)Errno.EPIPE;
         if (_shutdownWrite)
@@ -199,6 +226,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
         if (_socketType != SocketType.Stream)
             return -(int)Errno.ENOTCONN;
+        if (_egressStream != null)
+            return await RecvEgressAsync(file, task, buffer, flags, recvLen);
         if (_stream == null)
             return -(int)Errno.ENOTCONN;
         if (_shutdownRead)
@@ -301,7 +330,10 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     }
                 }
 
-                if (singleMessageOnly || _stream == null || !_stream.CanRead)
+                if (singleMessageOnly ||
+                    (_stream == null && _egressStream == null) ||
+                    (_stream != null && !_stream.CanRead) ||
+                    (_egressStream != null && !_egressStream.CanRead))
                     break;
             }
 
@@ -328,7 +360,11 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             return 0;
 
         if (_socketType == SocketType.Stream)
+        {
+            if (_egressStream != null)
+                return await WriteVEgressAsync(engine, file, task, iovs, totalLength, flags);
             return await WriteVStreamAsync(engine, file, task, iovs, totalLength, flags);
+        }
 
         if (totalLength > 65536)
             return -(int)Errno.EMSGSIZE;
@@ -481,7 +517,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     {
         if (_socketType == SocketType.Stream)
             return await SendAsync(file, task, buffer, flags);
-        if (endpoint is not IPEndPoint ipEp) return -(int)Errno.EAFNOSUPPORT;
+        if (!TryTranslateSocketEndPoint(endpoint, forBind: false, out var ipEp, out var err))
+            return err;
         return await SendToAsyncImpl(file, task, buffer, ipEp, flags);
     }
 
@@ -492,7 +529,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             return await RecvStreamAsRecvResult(file, task, buffer, flags, maxBytes);
 
         var (bytes, ep) = await RecvFromAsyncImpl(file, task, buffer, flags, maxBytes);
-        return new RecvMessageResult(bytes, null, ep);
+        return new RecvMessageResult(bytes, null, FormatSocketEndPoint(ep));
     }
 
     public async ValueTask<int> SendMsgAsync(LinuxFile file, FiberTask task, byte[] buffer, List<LinuxFile>? fds,
@@ -510,11 +547,12 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         return RecvFromAsync(file, task, buffer, flags, maxBytes);
     }
 
-    public AddressFamily SocketAddressFamily => AddressFamily.InterNetwork;
+    public AddressFamily SocketAddressFamily => _addressFamily;
 
     public int Bind(LinuxFile file, FiberTask task, object endpoint)
     {
-        if (endpoint is not IPEndPoint ipEp) return -(int)Errno.EAFNOSUPPORT;
+        if (!TryTranslateSocketEndPoint(endpoint, forBind: true, out var ipEp, out var err))
+            return err;
         if (ipEp.Port > 0 && ipEp.Port < 1024 &&
             !task.Process.HasEffectiveCapabilityOrRoot(Fiberish.Core.Process.CapabilityNetBindService))
             return -(int)Errno.EACCES;
@@ -559,7 +597,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
     public async ValueTask<int> ConnectAsync(LinuxFile file, FiberTask task, object endpoint)
     {
-        if (endpoint is not IPEndPoint ipEp) return -(int)Errno.EAFNOSUPPORT;
+        if (!TryTranslateSocketEndPoint(endpoint, forBind: false, out var ipEp, out var err))
+            return err;
         return await ConnectAsyncImpl(file, task, ipEp);
     }
 
@@ -597,22 +636,27 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         DriveAndNotify();
         if (!_listener.AcceptPending)
             ClearEdgeBits(PollEvents.POLLIN);
-        var newIno = new NetstackSocketInode(0, SuperBlock, _namespace, accepted);
+        var newIno = new NetstackSocketInode(0, SuperBlock, _namespace, accepted, _addressFamily, _tunnelRoutes);
         CopyInheritedOptionsTo(newIno);
-        return new AcceptedSocketResult(0, newIno, newIno.RemoteEndPoint);
+        return new AcceptedSocketResult(0, newIno, FormatSocketEndPoint(newIno.RemoteEndPoint));
     }
 
 
     public SocketAddressResult GetSockName(LinuxFile file, FiberTask task)
     {
-        return new SocketAddressResult(LocalEndPoint);
+        var ep = LocalEndPoint;
+        if (ep == null)
+            return new SocketAddressResult(_addressFamily == AddressFamily.InterNetworkV6
+                ? new IPEndPoint(IPAddress.IPv6Any, 0)
+                : new IPEndPoint(IPAddress.Any, 0));
+        return new SocketAddressResult(FormatSocketEndPoint(ep));
     }
 
     public SocketAddressResult GetPeerName(LinuxFile file, FiberTask task)
     {
         var ep = RemoteEndPoint;
         if (ep == null) return new SocketAddressResult(Rc: -(int)Errno.ENOTCONN);
-        return new SocketAddressResult(ep);
+        return new SocketAddressResult(FormatSocketEndPoint(ep));
     }
 
     public int Shutdown(LinuxFile file, FiberTask task, int how)
@@ -621,6 +665,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             return -(int)Errno.EINVAL;
         if (_socketType != SocketType.Stream)
             return _connectedDatagramPeer != null ? 0 : -(int)Errno.ENOTCONN;
+        if (_egressStream != null)
+            return ShutdownEgress(how);
         if (_stream == null)
             return -(int)Errno.ENOTCONN;
 
@@ -663,6 +709,10 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     // conflict to relax; Linux also accepts it unconditionally.
                     _reuseAddress = BitConverter.ToInt32(value[..4]) != 0;
                     return 0;
+                case LinuxConstants.SO_BROADCAST:
+                    if (value.Length < 4) return -(int)Errno.EINVAL;
+                    _broadcast = BitConverter.ToInt32(value[..4]) != 0;
+                    return 0;
                 case LinuxConstants.SO_REUSEPORT:
                     // Linux validates optlen before the option handler; keep EINVAL first.
                     if (value.Length < 4) return -(int)Errno.EINVAL;
@@ -704,13 +754,23 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     return 0;
                 }
                 case LinuxConstants.SO_RCVTIMEO:
-                    if (value.Length < 8) return -(int)Errno.EINVAL;
-                    _receiveTimeoutMs = ParseTimevalMs(value);
+                case LinuxConstants.SO_RCVTIMEO_NEW:
+                {
+                    var rc = TryParseTimevalMs(value, IsTimeval64(task, optname), out var timeoutMs);
+                    if (rc != 0) return rc;
+                    _receiveTimeoutMs = timeoutMs;
                     return 0;
+                }
                 case LinuxConstants.SO_SNDTIMEO:
-                    if (value.Length < 8) return -(int)Errno.EINVAL;
-                    _sendTimeoutMs = ParseTimevalMs(value);
+                case LinuxConstants.SO_SNDTIMEO_NEW:
+                {
+                    var rc = TryParseTimevalMs(value, IsTimeval64(task, optname), out var timeoutMs);
+                    if (rc != 0) return rc;
+                    _sendTimeoutMs = timeoutMs;
                     return 0;
+                }
+                case GuestSocketMark.SO_MARK:
+                    return GuestSocketMark.TrySet(task, value, ref _socketMark);
                 default:
                     return -(int)Errno.ENOPROTOOPT;
             }
@@ -766,6 +826,25 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     if (_namespace.Handle != 0) _namespace.LeaveMulticast(group);
                     return 0;
                 }
+                case LinuxConstants.IP_MULTICAST_ALL:
+                    if (value.Length < 4) return -(int)Errno.EINVAL;
+                    _multicastAll = BitConverter.ToInt32(value[..4]) != 0;
+                    return 0;
+                default:
+                    return -(int)Errno.ENOPROTOOPT;
+            }
+        }
+
+        if (level == LinuxConstants.IPPROTO_IPV6 && _addressFamily == AddressFamily.InterNetworkV6)
+        {
+            switch (optname)
+            {
+                case LinuxConstants.IPV6_V6ONLY:
+                    if (value.Length < 4) return -(int)Errno.EINVAL;
+                    if (_boundEndPoint != null || _stream != null || _listener != null || _egressStream != null)
+                        return -(int)Errno.EINVAL;
+                    _ipv6Only = BitConverter.ToInt32(value[..4]) != 0;
+                    return 0;
                 default:
                     return -(int)Errno.ENOPROTOOPT;
             }
@@ -791,8 +870,27 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                         _ => 0
                     });
                     return 0;
+                case LinuxConstants.SO_DOMAIN:
+                    if (destination.Length < 4) return -(int)Errno.EINVAL;
+                    BitConverter.TryWriteBytes(destination,
+                        _addressFamily == AddressFamily.InterNetworkV6 ? LinuxConstants.AF_INET6 : LinuxConstants.AF_INET);
+                    return 0;
+                case LinuxConstants.SO_BROADCAST:
+                    if (destination.Length < 4) return -(int)Errno.EINVAL;
+                    BitConverter.TryWriteBytes(destination, _broadcast ? 1 : 0);
+                    return 0;
+                case LinuxConstants.SO_PROTOCOL:
+                    if (destination.Length < 4) return -(int)Errno.EINVAL;
+                    BitConverter.TryWriteBytes(destination, _socketType switch
+                    {
+                        SocketType.Stream => LinuxConstants.IPPROTO_TCP,
+                        SocketType.Dgram => _icmp ? LinuxConstants.IPPROTO_ICMP : LinuxConstants.IPPROTO_UDP,
+                        _ => 0
+                    });
+                    return 0;
                 case LinuxConstants.SO_ERROR:
                     if (destination.Length < 4) return -(int)Errno.EINVAL;
+                    LatchEgressError();
                     BitConverter.TryWriteBytes(destination, _socketError);
                     _socketError = 0;
                     return 0;
@@ -825,15 +923,27 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     return 0;
                 }
                 case LinuxConstants.SO_RCVTIMEO:
-                    if (destination.Length < 8) return -(int)Errno.EINVAL;
-                    WriteTimevalMs(destination, _receiveTimeoutMs);
-                    written = 8;
+                case LinuxConstants.SO_RCVTIMEO_NEW:
+                {
+                    var guestTime64 = IsTimeval64(task, optname);
+                    var needed = guestTime64 ? 16 : 8;
+                    if (destination.Length < needed) return -(int)Errno.EINVAL;
+                    WriteTimevalMs(destination, guestTime64, _receiveTimeoutMs);
+                    written = needed;
                     return 0;
+                }
                 case LinuxConstants.SO_SNDTIMEO:
-                    if (destination.Length < 8) return -(int)Errno.EINVAL;
-                    WriteTimevalMs(destination, _sendTimeoutMs);
-                    written = 8;
+                case LinuxConstants.SO_SNDTIMEO_NEW:
+                {
+                    var guestTime64 = IsTimeval64(task, optname);
+                    var needed = guestTime64 ? 16 : 8;
+                    if (destination.Length < needed) return -(int)Errno.EINVAL;
+                    WriteTimevalMs(destination, guestTime64, _sendTimeoutMs);
+                    written = needed;
                     return 0;
+                }
+                case GuestSocketMark.SO_MARK:
+                    return GuestSocketMark.TryGet(destination, out written, _socketMark);
                 default:
                     return -(int)Errno.ENOPROTOOPT;
             }
@@ -860,7 +970,28 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         }
 
         if (level == LinuxConstants.IPPROTO_IP)
+        {
+            if (optname == LinuxConstants.IP_MULTICAST_ALL)
+            {
+                if (destination.Length < 4) return -(int)Errno.EINVAL;
+                BitConverter.TryWriteBytes(destination, _multicastAll ? 1 : 0);
+                return 0;
+            }
+
             return -(int)Errno.ENOPROTOOPT;
+        }
+
+        if (level == LinuxConstants.IPPROTO_IPV6 && _addressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (optname == LinuxConstants.IPV6_V6ONLY)
+            {
+                if (destination.Length < 4) return -(int)Errno.EINVAL;
+                BitConverter.TryWriteBytes(destination, _ipv6Only ? 1 : 0);
+                return 0;
+            }
+
+            return -(int)Errno.ENOPROTOOPT;
+        }
 
         return -(int)Errno.EOPNOTSUPP;
     }
@@ -936,11 +1067,20 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         return 0;
     }
 
-    private static void WriteTimevalMs(Span<byte> destination, int? millis)
+    private static void WriteTimevalMs(Span<byte> destination, bool guestTime64, int? millis)
     {
-        var value = millis ?? 0;
-        BinaryPrimitives.WriteInt32LittleEndian(destination, value / 1000);
-        BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(4, 4), value % 1000 * 1000);
+        var value = Math.Max(0, millis ?? 0);
+        var seconds = value / 1000;
+        var microseconds = value % 1000 * 1000;
+        if (guestTime64)
+        {
+            BinaryPrimitives.WriteInt64LittleEndian(destination, seconds);
+            BinaryPrimitives.WriteInt64LittleEndian(destination.Slice(8, 8), microseconds);
+            return;
+        }
+
+        BinaryPrimitives.WriteInt32LittleEndian(destination, seconds);
+        BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(4, 4), microseconds);
     }
 
     private async ValueTask<RecvMessageResult> RecvStreamAsRecvResult(LinuxFile file, FiberTask task, byte[] buffer,
@@ -989,10 +1129,20 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
     private async ValueTask<int> ConnectAsyncImpl(LinuxFile file, FiberTask task, IPEndPoint endpoint)
     {
+        var routeRc = ResolveOutbound(endpoint.Address, out var egressRoute);
+        if (routeRc != 0) return routeRc;
+
         if (_socketType == SocketType.Dgram)
         {
-            if (!IsValidConnectAddress(endpoint.Address))
-                return -(int)Errno.ENETUNREACH;
+            if (egressRoute)
+            {
+                var egressRc = ConnectEgressDatagram(task, endpoint);
+                if (egressRc != 0) return egressRc;
+                _connectedDatagramPeer = endpoint;
+                _lastDatagramPeer = endpoint;
+                return 0;
+            }
+
             if (_boundEndPoint == null)
             {
                 _udp ??= CreateUdpSocket();
@@ -1009,8 +1159,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
         if (_socketType != SocketType.Stream)
             return -(int)Errno.EOPNOTSUPP;
-        if (!IsValidConnectAddress(endpoint.Address))
-            return -(int)Errno.ENETUNREACH;
+        if (egressRoute)
+            return await ConnectEgressAsync(file, task, endpoint);
         if (_stream != null)
         {
             var state = _stream.State;
@@ -1066,8 +1216,15 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         // A cork owns its route, including when the first MSG_MORE send has zero bytes.
         // Later sendto destinations must not redirect data already acknowledged to the caller.
         endpoint = _pendingDatagramPeer ?? endpoint;
-        if (!IsValidConnectAddress(endpoint.Address))
-            return -(int)Errno.ENETUNREACH;
+        var routeRc = ResolveOutbound(endpoint.Address, out var egressRoute);
+        if (routeRc != 0) return routeRc;
+        var hostEndpoint = endpoint;
+        if (egressRoute)
+        {
+            var policyRc = _namespace.EgressPolicy.Evaluate(endpoint.Address, endpoint.Port, _socketMark,
+                task.Process, out hostEndpoint);
+            if (policyRc != 0) return policyRc;
+        }
 
         const int maxDatagramBytes = 65507;
         if (buffer.Length > maxDatagramBytes - _pendingDatagramLength)
@@ -1110,6 +1267,13 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             _pendingDatagramLength = 0;
         }
         _pendingDatagramPeer = null;
+
+        if (egressRoute)
+        {
+            _lastDatagramPeer = endpoint;
+            return await SendEgressDatagramAsync(file, task, endpoint, hostEndpoint, payloadMemory,
+                combined != null ? buffer.Length : payloadMemory.Length, flags);
+        }
 
         Drive();
         if (IsNonBlocking(file, flags) && !_udp.CanWrite)
@@ -1175,39 +1339,106 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         if (recvLen <= 0) return (0, null);
         if (_socketType != SocketType.Dgram)
             return (-(int)Errno.ENOTCONN, null);
-        if (_udp == null)
+        if (_udp == null && _egressDatagrams.Count == 0)
             return (-(int)Errno.EINVAL, null);
 
-        Drive();
-        if (IsNonBlocking(file, flags) && !_udp.CanRead)
+        while (true)
         {
+            Drive();
+            var rc = TryReceiveAnyDatagram(buffer.AsSpan(0, recvLen), out var bytes, out var remoteEndPoint);
+            if (rc == 0)
+            {
+                _lastDatagramPeer = remoteEndPoint;
+                if (!HasReadableDatagram())
+                    ClearEdgeBits(PollEvents.POLLIN);
+                return (bytes, remoteEndPoint);
+            }
+
+            if (rc != -(int)Errno.EAGAIN)
+                return (rc, null);
+
             ClearEdgeBits(PollEvents.POLLIN);
-            return (-(int)Errno.EAGAIN, null);
+            if (IsNonBlocking(file, flags))
+                return (-(int)Errno.EAGAIN, null);
+
+            var waitRc = await WaitForEgressReadyAsync(task, HasReadableDatagram, _receiveTimeoutMs);
+            if (waitRc != 0)
+                return (waitRc, null);
+        }
+    }
+
+    /// <summary>
+    ///     Drains one datagram from whichever source has data, rotating the starting source so a
+    ///     socket that mixes private (smoltcp) and egress (host socket) traffic cannot starve
+    ///     either queue.
+    /// </summary>
+    private int TryReceiveAnyDatagram(Span<byte> buffer, out int read, out IPEndPoint? remoteEndPoint)
+    {
+        read = 0;
+        remoteEndPoint = null;
+
+        var connected = _connectedDatagramPeer;
+        var tunnel = _namespace.Transport == NetworkNamespaceTransport.Tunnel;
+        var connectedIsLocal = tunnel || connected == null || IsLocalDestination(connected.Address);
+        var allowUdp = _udp != null && connectedIsLocal;
+        var allowEgress = !tunnel && (connected == null || !connectedIsLocal);
+        var egressCount = allowEgress ? _egressDatagrams.Count : 0;
+        var total = (allowUdp ? 1 : 0) + egressCount;
+        if (total == 0) return -(int)Errno.EAGAIN;
+
+        var start = (int)((uint)_egressDrainCursor % (uint)total);
+        for (var i = 0; i < total; i++)
+        {
+            var index = (start + i) % total;
+            if (allowUdp && index == 0)
+            {
+                var rc = _udp!.TryReceiveFrom(buffer, out read, out var udpRemote);
+                if (rc == 0)
+                {
+                    remoteEndPoint = udpRemote;
+                    _egressDrainCursor = index + 1;
+                    return 0;
+                }
+
+                if (rc != NetErrWouldBlock) return -(int)Errno.EINVAL;
+                continue;
+            }
+
+            var datagram = _egressDatagrams[index - (allowUdp ? 1 : 0)];
+            if (connected != null && !datagram.GuestEndPoint.Equals(connected)) continue;
+
+            var egressRc = datagram.TryReceive(buffer, out read);
+            if (egressRc == 0)
+            {
+                remoteEndPoint = datagram.GuestEndPoint;
+                _egressDrainCursor = index + 1;
+                return 0;
+            }
+
+            if (egressRc != -(int)Errno.EAGAIN) return egressRc;
         }
 
-        if (!_udp.CanRead)
-        {
-            ClearEdgeBits(PollEvents.POLLIN);
-            var ok = await WaitForAsync(task, PollEvents.POLLIN, () => _udp.CanRead);
-            if (!ok)
-                return (_receiveTimeoutMs > 0 ? -(int)Errno.EINTR : -(int)Errno.ERESTARTSYS, null);
-        }
+        return -(int)Errno.EAGAIN;
+    }
 
-        var rc = _udp.TryReceiveFrom(buffer.AsSpan(0, recvLen), out var bytes, out var remoteEndPoint);
-        if (rc == 0)
-        {
-            _lastDatagramPeer = remoteEndPoint;
-            if (!_udp.CanRead)
-                ClearEdgeBits(PollEvents.POLLIN);
-            return (bytes, remoteEndPoint);
-        }
+    private bool HasReadableDatagram()
+    {
+        if (_udp != null && _udp.CanRead) return true;
+        foreach (var datagram in _egressDatagrams)
+            if (datagram.CanRead)
+                return true;
 
-        if (rc == NetErrWouldBlock)
-        {
-            ClearEdgeBits(PollEvents.POLLIN);
-            return (-(int)Errno.EAGAIN, null);
-        }
-        return (-(int)Errno.EINVAL, null);
+        return false;
+    }
+
+    private bool HasWritableDatagram()
+    {
+        if (_udp != null && _udp.CanWrite) return true;
+        foreach (var datagram in _egressDatagrams)
+            if (datagram.CanWrite)
+                return true;
+
+        return false;
     }
 
     public override short Poll(LinuxFile file, short events)
@@ -1219,12 +1450,25 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private short PollEventsWithoutDrive(short events)
     {
         short revents = 0;
-        if (_udp != null)
+        if (_udp != null || _egressDatagrams.Count > 0)
         {
-            if ((events & PollEvents.POLLIN) != 0 && _udp.CanRead)
+            if ((events & PollEvents.POLLIN) != 0 && HasReadableDatagram())
                 revents |= PollEvents.POLLIN;
-            if ((events & PollEvents.POLLOUT) != 0 && _udp.CanWrite)
+            if ((events & PollEvents.POLLOUT) != 0 && HasWritableDatagram())
                 revents |= PollEvents.POLLOUT;
+            return revents;
+        }
+
+        if (_egressStream != null)
+        {
+            LatchEgressError();
+            revents |= _egressStream.QueryPollEvents(events);
+            if (_shutdownRead)
+            {
+                revents |= PollEvents.POLLIN;
+                if ((events & PollEvents.POLLRDHUP) != 0) revents |= PollEvents.POLLRDHUP;
+            }
+
             return revents;
         }
 
@@ -1333,6 +1577,11 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         _listener?.Dispose();
         _stream?.Dispose();
         _udp?.Dispose();
+        _egressStream?.Dispose();
+        foreach (var datagram in _egressDatagrams)
+            datagram.Dispose();
+        _egressDatagrams.Clear();
+        _egressStream = null;
         _listener = null;
         _stream = null;
         _udp = null;
@@ -1457,13 +1706,99 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         return false;
     }
 
-    private int? ParseTimevalMs(ReadOnlySpan<byte> value)
+    private static bool IsTimeval64(FiberTask task, int optname)
     {
-        if (value.Length < 8)
+        return task.CPU.IsAArch64 || optname is LinuxConstants.SO_RCVTIMEO_NEW or LinuxConstants.SO_SNDTIMEO_NEW;
+    }
+
+    private static int TryParseTimevalMs(ReadOnlySpan<byte> value, bool guestTime64, out int timeoutMs)
+    {
+        timeoutMs = 0;
+        var needed = guestTime64 ? 16 : 8;
+        if (value.Length < needed) return -(int)Errno.EINVAL;
+
+        var sec = guestTime64
+            ? BinaryPrimitives.ReadInt64LittleEndian(value[..8])
+            : BinaryPrimitives.ReadInt32LittleEndian(value[..4]);
+        var usec = guestTime64
+            ? BinaryPrimitives.ReadInt64LittleEndian(value.Slice(8, 8))
+            : BinaryPrimitives.ReadInt32LittleEndian(value.Slice(4, 4));
+        if (usec is < 0 or >= 1_000_000) return -(int)Errno.EDOM;
+        if (sec < 0)
+        {
+            timeoutMs = 0;
             return 0;
-        var sec = BitConverter.ToInt32(value[..4]);
-        var usec = BitConverter.ToInt32(value.Slice(4, 4));
-        return sec * 1000 + usec / 1000;
+        }
+
+        var ms = sec * 1000L + usec / 1000L;
+        timeoutMs = ms >= int.MaxValue ? int.MaxValue : (int)ms;
+        return 0;
+    }
+
+    private bool TryTranslateSocketEndPoint(object endpointObj, bool forBind, out IPEndPoint translated, out int error)
+    {
+        translated = null!;
+        error = 0;
+        if (endpointObj is not IPEndPoint ipEp)
+        {
+            error = -(int)Errno.EAFNOSUPPORT;
+            return false;
+        }
+
+        if (_addressFamily == AddressFamily.InterNetwork)
+        {
+            if (ipEp.AddressFamily != AddressFamily.InterNetwork)
+            {
+                error = -(int)Errno.EAFNOSUPPORT;
+                return false;
+            }
+
+            translated = ipEp;
+            return true;
+        }
+
+        if (ipEp.AddressFamily != AddressFamily.InterNetworkV6)
+        {
+            error = -(int)Errno.EAFNOSUPPORT;
+            return false;
+        }
+
+        if (ipEp.Address.Equals(IPAddress.IPv6Any))
+        {
+            if (_ipv6Only || !forBind)
+            {
+                error = forBind ? -(int)Errno.EADDRNOTAVAIL : -(int)Errno.ENETUNREACH;
+                return false;
+            }
+
+            translated = new IPEndPoint(IPAddress.Any, ipEp.Port);
+            return true;
+        }
+
+        if (ipEp.Address.IsIPv4MappedToIPv6)
+        {
+            if (_ipv6Only)
+            {
+                error = forBind ? -(int)Errno.EINVAL : -(int)Errno.ENETUNREACH;
+                return false;
+            }
+
+            translated = new IPEndPoint(ipEp.Address.MapToIPv4(), ipEp.Port);
+            return true;
+        }
+
+        error = forBind ? -(int)Errno.EADDRNOTAVAIL : -(int)Errno.ENETUNREACH;
+        return false;
+    }
+
+    private IPEndPoint? FormatSocketEndPoint(IPEndPoint? endpoint)
+    {
+        if (endpoint == null) return null;
+        if (_addressFamily != AddressFamily.InterNetworkV6) return endpoint;
+        if (endpoint.AddressFamily == AddressFamily.InterNetworkV6) return endpoint;
+        if (endpoint.Address.Equals(IPAddress.Any))
+            return new IPEndPoint(IPAddress.IPv6Any, endpoint.Port);
+        return new IPEndPoint(endpoint.Address.MapToIPv6(), endpoint.Port);
     }
 
     private uint ToIpv4Be(IPAddress address)
@@ -1484,7 +1819,30 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                address.Equals(_namespace.PrivateIpv4Address);
     }
 
-    private bool IsValidConnectAddress(IPAddress address)
+    private int ResolveOutbound(IPAddress address, out bool egressRoute)
+    {
+        egressRoute = false;
+        if (_namespace.Transport == NetworkNamespaceTransport.Nat)
+        {
+            egressRoute = !IsLocalDestination(address);
+            return 0;
+        }
+
+        // Raw-IP tunnel traffic is never eligible for host NAT. Resolve on
+        // each send/connect against the live namespace table, not the caller's
+        // current process (an fd may have been shared with another process).
+        var route = _tunnelRoutes?.LookupIpv4Route(NormalizeConnectAddress(address));
+        return route?.Type is LinuxConstants.RTN_UNICAST or LinuxConstants.RTN_LOCAL or LinuxConstants.RTN_BROADCAST
+            ? 0
+            : -(int)Errno.ENETUNREACH;
+    }
+
+    /// <summary>
+    ///     Destinations that stay inside the private namespace and are always served by smoltcp:
+    ///     loopback, <c>0.0.0.0</c> and the container private address. Everything else is an egress
+    ///     candidate and must pass <see cref="LoopbackNetNamespace.EgressPolicy" />.
+    /// </summary>
+    private bool IsLocalDestination(IPAddress address)
     {
         return address.Equals(IPAddress.Any) || IPAddress.IsLoopback(address) ||
                address.Equals(_namespace.PrivateIpv4Address);
@@ -1522,6 +1880,319 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             var clearMask = (short)~bits;
             foreach (var reg in _edgeRegistrations)
                 reg.ClearObservedBits(clearMask);
+        }
+    }
+
+    // ── Egress (host OS socket) paths ────────────────────────────────────────
+
+    private int EnsureStreamGuestLocalEndpoint()
+    {
+        if (_boundEndPoint != null) return 0;
+        if (!_namespace.TryAllocateEphemeralPort(out var port))
+            return -(int)Errno.EADDRINUSE;
+
+        _reservedTcpPort = port;
+        _boundEndPoint = new IPEndPoint(_namespace.PrivateIpv4Address, port);
+        return 0;
+    }
+
+    private int ConnectEgressDatagram(FiberTask task, IPEndPoint endpoint)
+    {
+        if (_namespace.Transport != NetworkNamespaceTransport.Nat)
+            return -(int)Errno.ENETUNREACH;
+        var rc = _namespace.EgressPolicy.Evaluate(endpoint.Address, endpoint.Port, _socketMark, task.Process,
+            out var hostEndpoint);
+        if (rc != 0) return rc;
+
+        // Keep a smoltcp socket bound so the same guest socket can still exchange private datagrams.
+        _udp ??= CreateUdpSocket();
+        if (_boundEndPoint == null)
+        {
+            var bindRc = _udp.TryBind(0);
+            if (bindRc != 0) return MapBindError(bindRc);
+            _boundEndPoint = _udp.LocalEndPoint;
+        }
+
+        // UDP connect(..., port 0) is used for route/connectivity probes (e.g. Android DnsUtils.haveIpv4
+        // and Bionic _find_src_addr); macOS rejects connect() to port 0, so defer host socket creation.
+        if (hostEndpoint.Port == 0)
+            return 0;
+
+        var datagram = GetOrCreateEgressDatagram(endpoint, hostEndpoint, out var createRc);
+        return datagram != null ? 0 : createRc != 0 ? createRc : -(int)Errno.ENOBUFS;
+    }
+
+    private PrivateEgressDatagram? GetOrCreateEgressDatagram(IPEndPoint guestEndpoint, IPEndPoint hostEndpoint,
+        out int rc)
+    {
+        if (_namespace.Transport != NetworkNamespaceTransport.Nat)
+        {
+            rc = -(int)Errno.ENETUNREACH;
+            return null;
+        }
+
+        rc = 0;
+        foreach (var existing in _egressDatagrams)
+            if (existing.GuestEndPoint.Equals(guestEndpoint))
+                return existing;
+
+        if (_egressDatagrams.Count >= MaxEgressDatagramSockets)
+        {
+            rc = -(int)Errno.ENOBUFS;
+            return null;
+        }
+
+        rc = PrivateEgressDatagram.TryCreate(guestEndpoint, hostEndpoint, out var created);
+        if (created == null) return null;
+
+        _egressDatagrams.Add(created);
+        return created;
+    }
+
+    private async ValueTask<int> ConnectEgressAsync(LinuxFile file, FiberTask task, IPEndPoint endpoint)
+    {
+        if (_namespace.Transport != NetworkNamespaceTransport.Nat)
+            return -(int)Errno.ENETUNREACH;
+        if (_egressStream != null)
+        {
+            if (!_egressStream.IsConnectSettled)
+            {
+                if ((file.Flags & FileFlags.O_NONBLOCK) != 0) return -(int)Errno.EALREADY;
+                return await WaitForEgressConnectAsync(task);
+            }
+
+            return _egressStream.IsConnected ? -(int)Errno.EISCONN : -_egressStream.ConnectErrno;
+        }
+
+        var rc = _namespace.EgressPolicy.Evaluate(endpoint.Address, endpoint.Port, _socketMark, task.Process,
+            out var hostEndpoint);
+        if (rc != 0) return rc;
+
+        _listener?.Dispose();
+        _listener = null;
+
+        rc = EnsureStreamGuestLocalEndpoint();
+        if (rc != 0) return rc;
+
+        rc = PrivateEgressStream.TryCreate(endpoint, hostEndpoint, out var stream);
+        if (stream == null) return rc;
+        _egressStream = stream;
+
+        if ((file.Flags & FileFlags.O_NONBLOCK) != 0)
+            return stream.IsConnectSettled && stream.IsConnected ? 0 : -(int)Errno.EINPROGRESS;
+
+        return await WaitForEgressConnectAsync(task);
+    }
+
+    private async ValueTask<int> WaitForEgressConnectAsync(FiberTask task)
+    {
+        var stream = _egressStream!;
+        var timeoutMs = _sendTimeoutMs is > 0 ? _sendTimeoutMs.Value : DefaultEgressConnectTimeoutMs;
+        var elapsed = Stopwatch.StartNew();
+        while (true)
+        {
+            stream.SettleFromSocket();
+            if (stream.IsConnectSettled)
+            {
+                if (stream.IsConnected) return 0;
+                LatchEgressError();
+                return -stream.ConnectErrno;
+            }
+
+            if (task.HasInterruptingPendingSignal())
+                return _sendTimeoutMs > 0 ? -(int)Errno.EINTR : -(int)Errno.ERESTARTSYS;
+            if (elapsed.ElapsedMilliseconds >= timeoutMs)
+                return -(int)Errno.ETIMEDOUT;
+            if (await new SleepAwaitable(1, task) == AwaitResult.Interrupted)
+                return _sendTimeoutMs > 0 ? -(int)Errno.EINTR : -(int)Errno.ERESTARTSYS;
+        }
+    }
+
+    private async ValueTask<int> SendEgressAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer,
+        int flags)
+    {
+        var stream = _egressStream!;
+        if (_shutdownWrite) return -(int)Errno.EPIPE;
+
+        while (true)
+        {
+            var rc = stream.TrySend(buffer.Span, out var written);
+            if (rc == 0) return written;
+            if (rc != -(int)Errno.EAGAIN)
+            {
+                if (rc == -(int)Errno.EPIPE && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
+                    task.PostSignal((int)Signal.SIGPIPE);
+                return rc;
+            }
+
+            ClearEdgeBits(PollEvents.POLLOUT);
+            if (IsNonBlocking(file, flags)) return -(int)Errno.EAGAIN;
+
+            var waitRc = await WaitForEgressReadyAsync(task, () => stream.CanWrite, _sendTimeoutMs);
+            if (waitRc != 0) return waitRc;
+        }
+    }
+
+    private async ValueTask<int> RecvEgressAsync(LinuxFile file, FiberTask task, byte[] buffer, int flags,
+        int recvLen)
+    {
+        var stream = _egressStream!;
+        if (_shutdownRead) return 0;
+
+        while (true)
+        {
+            var rc = stream.TryReceive(buffer.AsSpan(0, recvLen), out var read);
+            if (rc == 0) return read;
+            if (rc != -(int)Errno.EAGAIN) return rc;
+
+            ClearEdgeBits(PollEvents.POLLIN);
+            if (IsNonBlocking(file, flags)) return -(int)Errno.EAGAIN;
+
+            var waitRc = await WaitForEgressReadyAsync(task, () => stream.CanRead, _receiveTimeoutMs);
+            if (waitRc != 0) return waitRc;
+        }
+    }
+
+    private async ValueTask<int> WriteVEgressAsync(Engine engine, LinuxFile file, FiberTask task,
+        ArraySegment<Iovec> iovs, long totalLength, int flags)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(totalLength, 64 * 1024));
+        try
+        {
+            var totalWritten = 0;
+            var iovIndex = 0;
+            var iovOffset = 0u;
+
+            while (totalWritten < totalLength)
+            {
+                var gathered = 0;
+                while (iovIndex < iovs.Count && gathered < buffer.Length)
+                {
+                    var iov = iovs[iovIndex];
+                    var remaining = iov.Len - iovOffset;
+                    if (remaining == 0)
+                    {
+                        iovIndex++;
+                        iovOffset = 0;
+                        continue;
+                    }
+
+                    var toCopy = (int)Math.Min(remaining, buffer.Length - gathered);
+                    if (!engine.CopyFromUser(iov.BaseAddr + iovOffset, buffer.AsSpan(gathered, toCopy)))
+                        return totalWritten > 0 ? totalWritten : -(int)Errno.EFAULT;
+
+                    gathered += toCopy;
+                    iovOffset += (uint)toCopy;
+                    if (iovOffset >= iov.Len)
+                    {
+                        iovIndex++;
+                        iovOffset = 0;
+                    }
+                }
+
+                if (gathered == 0) break;
+
+                var bytesWritten = await SendEgressAsync(file, task, buffer.AsMemory(0, gathered), flags);
+                if (bytesWritten == -(int)Errno.EPIPE && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
+                    task.PostSignal((int)Signal.SIGPIPE);
+                if (bytesWritten < 0)
+                {
+                    if (bytesWritten == -(int)Errno.EAGAIN && totalWritten > 0) break;
+                    return totalWritten > 0 ? totalWritten : bytesWritten;
+                }
+
+                totalWritten += bytesWritten;
+                if (bytesWritten < gathered) break;
+            }
+
+            return totalWritten;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private async ValueTask<int> SendEgressDatagramAsync(LinuxFile file, FiberTask task, IPEndPoint endpoint,
+        IPEndPoint hostEndpoint, ReadOnlyMemory<byte> payload, int reportedBytes, int flags)
+    {
+        if (hostEndpoint.Port == 0)
+            return -(int)Errno.EINVAL;
+
+        var datagram = GetOrCreateEgressDatagram(endpoint, hostEndpoint, out var rc);
+        if (datagram == null) return rc;
+
+        while (true)
+        {
+            var sendRc = datagram.TrySend(payload.Span, out var written);
+            if (sendRc == 0) return reportedBytes > 0 ? reportedBytes : written;
+            if (sendRc != -(int)Errno.EAGAIN) return sendRc;
+
+            ClearEdgeBits(PollEvents.POLLOUT);
+            if (IsNonBlocking(file, flags)) return -(int)Errno.EAGAIN;
+
+            var waitRc = await WaitForEgressReadyAsync(task, () => datagram.CanWrite, _sendTimeoutMs);
+            if (waitRc != 0) return waitRc;
+        }
+    }
+
+    private int ShutdownEgress(int how)
+    {
+        switch (how)
+        {
+            case 0:
+                _shutdownRead = true;
+                return 0;
+            case 1:
+                if (!_shutdownWrite)
+                {
+                    _shutdownWrite = true;
+                    return _egressStream!.CloseWrite();
+                }
+
+                return 0;
+            case 2:
+                _shutdownRead = true;
+                if (!_shutdownWrite)
+                {
+                    _shutdownWrite = true;
+                    return _egressStream!.CloseWrite();
+                }
+
+                return 0;
+            default:
+                return -(int)Errno.EINVAL;
+        }
+    }
+
+    /// <summary>
+    ///     Reports a failed egress connect through SO_ERROR exactly once, the way Linux does for
+    ///     a non-blocking connect that completed with an error.
+    /// </summary>
+    private void LatchEgressError()
+    {
+        if (_egressErrorLatched) return;
+        var stream = _egressStream;
+        if (stream == null || !stream.IsConnectSettled || stream.IsConnected) return;
+        var errno = stream.ConnectErrno;
+        if (errno == 0) return;
+
+        _socketError = errno;
+        _egressErrorLatched = true;
+    }
+
+    private async ValueTask<int> WaitForEgressReadyAsync(FiberTask task, Func<bool> ready, int? timeoutMs)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (true)
+        {
+            if (ready()) return 0;
+            if (task.HasInterruptingPendingSignal())
+                return timeoutMs > 0 ? -(int)Errno.EINTR : -(int)Errno.ERESTARTSYS;
+            if (timeoutMs is > 0 && elapsed.ElapsedMilliseconds >= timeoutMs.Value)
+                return -(int)Errno.EAGAIN;
+            if (await new SleepAwaitable(1, task) == AwaitResult.Interrupted)
+                return timeoutMs > 0 ? -(int)Errno.EINTR : -(int)Errno.ERESTARTSYS;
         }
     }
 

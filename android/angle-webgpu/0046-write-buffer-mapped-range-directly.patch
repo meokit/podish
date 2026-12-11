@@ -1,0 +1,73 @@
+diff --git a/src/libANGLE/renderer/wgpu/BufferWgpu.cpp b/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/BufferWgpu.cpp
+@@ -55,7 +55,46 @@
+         default:
+             UNREACHABLE();
+             return WGPUBufferUsage_None;
++    }
++}
++
++// Both callers supply a fresh mapped range and checked native CPU bytes.
++// On Emdawn the ordinary GetMappedRange route creates a Wasm shadow,
++// which is copied to the actual mapped ArrayBuffer on unmap. Use the
++// pinned direct write API only for an exact WebGPU-aligned range.
++angle::Result WriteMappedBytes(ContextWgpu *context,
++                               webgpu::BufferHelper &buffer,
++                               size_t offset,
++                               size_t size,
++                               const void *data)
++{
++#if defined(__EMSCRIPTEN__)
++    const auto *wgpu = webgpu::GetProcs(context);
++    const auto &mapping = buffer.getMappedState();
++    const auto handle = buffer.getBuffer();
++    if (data && size && offset % webgpu::kBufferMapOffsetAlignment == 0 &&
++        size % webgpu::kBufferMapSizeAlignment == 0 && wgpu->bufferWriteMappedRange &&
++        handle.get() && buffer.isMappedForWrite() && mapping.has_value() &&
++        wgpu->bufferGetMapState(handle.get()) == WGPUBufferMapState_Mapped &&
++        offset >= mapping->offset && offset - mapping->offset <= mapping->size &&
++        size <= mapping->size - (offset - mapping->offset) &&
++        offset <= buffer.requestedSize() && size <= buffer.requestedSize() - offset &&
++        offset <= buffer.actualSize() && size <= buffer.actualSize() - offset)
++    {
++        const WGPUStatus status = wgpu->bufferWriteMappedRange(
++            handle.get(), offset, data, size);
++        if (status != WGPUStatus_Success)
++        {
++            ANGLE_TRY(buffer.unmap());
++            ANGLE_CHECK_GL_ALLOC(context, false);
++        }
++        return angle::Result::Continue;
+     }
++#endif
++    uint8_t *destination = buffer.getMapWritePointer(offset, size);
++    ANGLE_CHECK_GL_ALLOC(context, destination != nullptr);
++    ANGLE_UNSAFE_TODO(memcpy(destination, data, size));
++    return angle::Result::Continue;
+ }
+
+ }  // namespace
+@@ -107,9 +146,7 @@
+             ANGLE_TRY(mBuffer.mapImmediate(contextWgpu, WGPUMapMode_Write, 0, size));
+         }
+
+-        uint8_t *mappedData = mBuffer.getMapWritePointer(0, size);
+-        ANGLE_CHECK_GL_ALLOC(contextWgpu, mappedData != nullptr);
+-        ANGLE_UNSAFE_TODO(memcpy(mappedData, dataForImpl, size));
++        ANGLE_TRY(WriteMappedBytes(contextWgpu, mBuffer, 0, size, dataForImpl));
+     }
+
+     return angle::Result::Continue;
+@@ -164,10 +201,7 @@
+     if (mBuffer.canMapForWrite())
+     {
+         ANGLE_TRY(mBuffer.mapImmediate(context, WGPUMapMode_Write, offset, size));
+-        uint8_t *destination = mBuffer.getMapWritePointer(offset, size);
+-        ANGLE_CHECK_GL_ALLOC(context, destination != nullptr);
+-        ANGLE_UNSAFE_TODO(memcpy(destination, data, size));
+-        return angle::Result::Continue;
++        return WriteMappedBytes(context, mBuffer, offset, size, data);
+     }
+
+     // queueWriteBuffer requires 4-byte alignment. Keep the bytes outside an

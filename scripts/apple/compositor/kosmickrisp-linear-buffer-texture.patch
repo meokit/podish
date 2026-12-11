@@ -1,0 +1,10 @@
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -24,2 +24,7 @@
+    case VK_IMAGE_TYPE_2D:
++      /* Buffer-backed Metal textures must be 2D. Vulkan images imported
++       * from Android may still carry the input-attachment usage bit. */
++      if (image->tiling != VK_IMAGE_TILING_OPTIMAL && array_layers == 1)
++         return MTL_TEXTURE_TYPE_2D;
++
+       /* We require input attachments to be arrays */

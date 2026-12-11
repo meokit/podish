@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x=8,local_size_y=1,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer Source { uint value[64]; } inputData;
+layout(set=0,binding=1,std430) buffer Destination { uint value[64]; } outputData;
+shared uint laneValues[8];
+void main() {
+    uint lane=gl_LocalInvocationID.x;
+    uint id=gl_GlobalInvocationID.x;
+    laneValues[lane]=inputData.value[id]*2u+lane;
+    uint sum=laneValues[0]+laneValues[1]+laneValues[2]+laneValues[3]+laneValues[4]+laneValues[5]+laneValues[6]+laneValues[7];
+    outputData.value[id]=sum;
+}

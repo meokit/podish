@@ -997,6 +997,23 @@ internal sealed class OwnerPageSlots
         Func<ResidentPageRecord, bool>? predicate = null)
     {
         if (startPageIndex >= endPageIndex) return 0;
+        if (endPageIndex - startPageIndex == 1)
+        {
+            ResidentPageRecord page;
+            lock (_lock)
+            {
+                if (!_pages.TryGetValue(startPageIndex, out page) ||
+                    (predicate != null && !predicate(page)))
+                    return 0;
+
+                RemovePageLocked(startPageIndex, out _);
+            }
+
+            ApplyPageCountDelta(-1);
+            ReleasePageOwnership(startPageIndex, page, true);
+            return 1;
+        }
+
         List<(uint PageIndex, ResidentPageRecord Page)>? toRelease = null;
         var pageCountDelta = 0;
         lock (_lock)
@@ -1025,19 +1042,20 @@ internal sealed class OwnerPageSlots
         return toRelease.Count;
     }
 
-    public bool RemovePageIfMatches(uint pageIndex, ResidentPageRecord pageRecord)
+    public bool RemovePageIfMatches(uint pageIndex, HostPageRef expectedBacking)
     {
-        var pageCountDelta = 0;
+        ResidentPageRecord removed;
         lock (_lock)
         {
-            if (!_pages.TryGetValue(pageIndex, out var existing)) return false;
-            if (existing.Ptr != pageRecord.Ptr) return false;
-            RemovePageLocked(pageIndex, out _);
-            pageCountDelta = -1;
+            if (!_pages.TryGetValue(pageIndex, out var existing) ||
+                !existing.HostPage.SameSlot(expectedBacking)) return false;
+            if (!RemovePageLocked(pageIndex, out removed)) return false;
         }
 
-        ApplyPageCountDelta(pageCountDelta);
-        ReleasePageOwnership(pageIndex, pageRecord, true);
+        // Release exactly the record extracted under the owner lock. A binding
+        // may outlive its original resident slot and cannot supply this record.
+        ApplyPageCountDelta(-1);
+        ReleasePageOwnership(pageIndex, removed, true);
         return true;
     }
 
@@ -1087,8 +1105,7 @@ internal sealed class OwnerPageSlots
             Ptr = hostPage.Ptr,
             HostPage = hostPage,
             MappingReleaseOwner = releaseOwner,
-            MappingReleaseRecord = releaseRecord,
-            FileIdentity = releaseRecord?.FileIdentity ?? releaseOwner?.GetFilePageIdentity(hostPage.OwnerPageIndex) ?? default
+            MappingReleaseRecord = releaseRecord
         };
     }
 
@@ -1125,7 +1142,9 @@ internal readonly struct ResidentPageRecord
     public required HostPageRef HostPage { get; init; }
     public MappingBackedInode? MappingReleaseOwner { get; init; }
     public InodePageRecord? MappingReleaseRecord { get; init; }
-    public FilePageIdentity FileIdentity { get; init; }
+    // This diagnostic identity belongs to the file backing, not to its resident slot.
+    public FilePageIdentity FileIdentity => MappingReleaseRecord?.FileIdentity ??
+        MappingReleaseOwner?.GetFilePageIdentity(HostPage.OwnerPageIndex) ?? default;
 
     public bool Dirty
     {

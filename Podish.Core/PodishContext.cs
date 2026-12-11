@@ -31,6 +31,12 @@ public sealed class PodishRunSpec
     public string[] ExeArgs { get; init; } = Array.Empty<string>();
     public string? WorkingDir { get; init; }
     public string[] Volumes { get; init; } = Array.Empty<string>();
+    public string? DataVolume { get; init; }
+    public string DataVolumeFormat { get; init; } = "silkfs";
+    public long? DataQuotaBytes { get; init; }
+    public string[] TmpfsMounts { get; init; } = [];
+    [JsonIgnore]
+    public ContainerFileSystemMount[] FileSystemMounts { get; init; } = [];
     public string[] Env { get; init; } = Array.Empty<string>();
     public string[] Dns { get; init; } = Array.Empty<string>();
     public bool Interactive { get; init; }
@@ -45,6 +51,10 @@ public sealed class PodishRunSpec
     public bool Fbdev { get; init; }
     public bool Gles { get; init; }
     public bool KmsDrm { get; init; }
+    public bool UseGuestKmsLibraries { get; init; }
+    public bool AndroidBinder { get; init; }
+    internal Action<KernelRuntime, KernelScheduler, UTSNamespace?, int>? ConfigureVirtualDaemons { get; init; }
+    public string? CompositorLibraryPath { get; init; }
     public int FbdevWidth { get; init; } = 640;
     public int FbdevHeight { get; init; } = 480;
     public long? MemoryQuotaBytes { get; init; }
@@ -463,7 +473,7 @@ public sealed class PodishContext : IDisposable
     }
 
     internal async Task<PodishContainerSession> StartWithRootFileSystemAsync(PodishRunSpec spec,
-        Func<DeviceNumberManager, SuperBlock> rootFileSystemFactory,
+        Func<KernelRuntime, SuperBlock> rootFileSystemFactory,
         string? containerIdOverride = null,
         string? rootFileSystemSource = null)
     {
@@ -525,6 +535,11 @@ public sealed class PodishContext : IDisposable
             ExeArgs = spec.ExeArgs,
             WorkingDir = spec.WorkingDir,
             Volumes = spec.Volumes,
+            DataVolume = spec.DataVolume,
+            DataVolumeFormat = spec.DataVolumeFormat,
+            DataQuotaBytes = spec.DataQuotaBytes,
+            TmpfsMounts = spec.TmpfsMounts,
+            FileSystemMounts = spec.FileSystemMounts,
             Env = spec.Env,
             Dns = spec.Dns,
             Interactive = spec.Interactive,
@@ -539,6 +554,9 @@ public sealed class PodishContext : IDisposable
             Fbdev = spec.Fbdev,
             Gles = spec.Gles,
             KmsDrm = spec.KmsDrm,
+            UseGuestKmsLibraries = spec.UseGuestKmsLibraries,
+            AndroidBinder = spec.AndroidBinder,
+            CompositorLibraryPath = spec.CompositorLibraryPath,
             FbdevWidth = spec.FbdevWidth,
             FbdevHeight = spec.FbdevHeight,
             MemoryQuotaBytes = spec.MemoryQuotaBytes,
@@ -552,15 +570,15 @@ public sealed class PodishContext : IDisposable
             rootfsSpec,
             true,
             containerIdOverride,
-            devNumbers => RootfsArchiveLoader.LoadTmpfsFromTar(new MemoryStream(tarBytes, false), devNumbers,
-                rootfsName),
+            runtime => RootfsArchiveLoader.LoadTmpfsFromTar(new MemoryStream(tarBytes, false), runtime.DeviceNumbers,
+                rootfsName, runtime.MemoryContext),
             rootfsName);
     }
 
 
     private async Task<PodishContainerSession> StartInternalAsync(PodishRunSpec spec, bool attachTerminalBridge,
         string? containerIdOverride = null,
-        Func<DeviceNumberManager, SuperBlock>? rootFileSystemFactory = null,
+        Func<KernelRuntime, SuperBlock>? rootFileSystemFactory = null,
         string? rootFileSystemSource = null,
         bool specAlreadyResolved = false)
     {
@@ -622,7 +640,7 @@ public sealed class PodishContext : IDisposable
         var request = new ContainerRunRequest
         {
             RootfsPath = rootfsPath,
-            RootFileSystemFactory = rootFileSystemFactory,
+            RuntimeRootFileSystemFactory = rootFileSystemFactory,
             RootfsMode = useRootfs,
             FileSystemBackend = ParseContainerFileSystemBackend(effectiveSpec.FileSystemBackend,
                 useRootfs || rootFileSystemFactory != null),
@@ -630,6 +648,11 @@ public sealed class PodishContext : IDisposable
             ExeArgs = effectiveSpec.ExeArgs,
             WorkingDir = effectiveSpec.WorkingDir,
             Volumes = effectiveSpec.Volumes,
+            DataVolume = effectiveSpec.DataVolume,
+            DataVolumeFormat = effectiveSpec.DataVolumeFormat,
+            DataQuotaBytes = effectiveSpec.DataQuotaBytes,
+            TmpfsMounts = effectiveSpec.TmpfsMounts,
+            FileSystemMounts = effectiveSpec.FileSystemMounts,
             GuestEnvs = effectiveSpec.Env,
             DnsServers = effectiveSpec.Dns,
             User = effectiveSpec.User,
@@ -654,10 +677,14 @@ public sealed class PodishContext : IDisposable
             CpuOptions = effectiveSpec.CpuOptions,
             EnablePulseServer = effectiveSpec.PulseServer,
             EnableWaylandServer = effectiveSpec.WaylandServer,
+            ConfigureVirtualDaemons = effectiveSpec.ConfigureVirtualDaemons,
             WaylandDesktopWidth = effectiveSpec.WaylandDesktopWidth,
             WaylandDesktopHeight = effectiveSpec.WaylandDesktopHeight,
             EnableGles = effectiveSpec.Gles,
             EnableKmsDrm = effectiveSpec.KmsDrm,
+            UseGuestKmsLibraries = effectiveSpec.UseGuestKmsLibraries,
+            EnableAndroidBinder = effectiveSpec.AndroidBinder,
+            EnableSharedGpuBacking = effectiveSpec.CompositorLibraryPath != null,
             Framebuffer = effectiveSpec.Fbdev ? new FramebufferDevice(effectiveSpec.FbdevWidth, effectiveSpec.FbdevHeight) : null,
             TerminalRows = effectiveSpec.TerminalRows,
             TerminalCols = effectiveSpec.TerminalCols,
@@ -677,10 +704,11 @@ public sealed class PodishContext : IDisposable
         return await StartInternalAsync(spec, true, containerIdOverride, specAlreadyResolved: true);
     }
 
-    private Task<int> RunInCurrentThreadAsync(ContainerRunRequest request)
+    private async Task<int> RunInCurrentThreadAsync(ContainerRunRequest request)
     {
+        using var _ = Logging.BeginScope(LoggerFactory);
         var service = new ContainerRuntimeService(_logger, LoggerFactory);
-        return service.RunAsync(request);
+        return await service.RunAsync(request);
     }
 
     private Task<int> RunInDedicatedRuntimeThreadAsync(ContainerRunRequest request)
@@ -712,6 +740,7 @@ public sealed class PodishContext : IDisposable
             "hostfs" => ContainerFileSystemBackend.Hostfs,
             "tmpfs" => ContainerFileSystemBackend.Tmpfs,
             "silkfs" => ContainerFileSystemBackend.Silkfs,
+            "layerfs" => ContainerFileSystemBackend.Layerfs,
             "overlay-tmpfs" => ContainerFileSystemBackend.OverlayTmpfs,
             "overlay-silkfs" => ContainerFileSystemBackend.OverlaySilkfs,
             _ => throw new InvalidOperationException($"unsupported filesystem backend: {raw}")

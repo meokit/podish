@@ -99,6 +99,8 @@ public partial class SyscallManager
         var isAnon = (flags & (int)MapFlags.Anonymous) != 0;
         LinuxFile? f = null;
         LinuxFile? mmapFile = null;
+        LinuxFile? binderBacking = null;
+        BinderDeviceInode? binder = null;
         LinuxFile? backing = null;
         // Linux resolves a file descriptor before do_mmap validates length.
         if (!isAnon)
@@ -160,11 +162,25 @@ public partial class SyscallManager
             if ((f.Flags & (FileFlags.O_WRONLY | FileFlags.O_RDWR)) == FileFlags.O_WRONLY)
                 return -(int)Errno.EACCES;
             if (!inode.SupportsMmap) return -(int)Errno.ENODEV;
-            var resolve = inode.ResolveMmapBacking(f, mapLen, ref offset, out backing);
-            if (resolve != 0) return resolve;
+            if (inode is BinderDeviceInode device)
+            {
+                if (engine.Owner is not FiberTask binderTask) return -(int)Errno.EPERM;
+                var validate = device.ValidateMmap(f, binderTask, (Protection)prot, mapLen, (ulong)offset);
+                if (validate != 0) return validate;
+                binder = device;
+                // Binder fills this read-only arena from the kernel side, even when
+                // libbinder requests MAP_PRIVATE. Use the common backing page cache.
+                flags = (flags & ~0xf) | (int)MapFlags.Shared;
+            }
+            else
+            {
+                var resolve = inode.ResolveMmapBacking(f, mapLen, ref offset, out backing);
+                if (resolve != 0) return resolve;
+            }
             if (isShared && (prot & (int)Protection.Write) != 0)
             {
-                if (inode is TmpfsInode { HasWriteSeal: true }) return -(int)Errno.EPERM;
+                if (!inode.SupportsWritableSharedMmap) return -(int)Errno.EOPNOTSUPP;
+                if (inode is TmpfsInode { BlocksNewWrites: true }) return -(int)Errno.EPERM;
                 var canWrite = (f.Flags & (FileFlags.O_WRONLY | FileFlags.O_RDWR)) != 0;
                 if (!canWrite) return -(int)Errno.EACCES;
             }
@@ -185,6 +201,12 @@ public partial class SyscallManager
 
         try
         {
+            if (binder != null)
+            {
+                var owner = ((FiberTask)engine.Owner!).Process;
+                binderBacking = engine.MemoryContext.CreateBinderArenaFile(mapLen, owner.EUID, owner.EGID, AnonMount);
+                backing = binderBacking;
+            }
             if (backing != null)
             {
                 // The mapping keeps its own inode FileMmap reference (as before), but its
@@ -193,7 +215,9 @@ public partial class SyscallManager
                 var barrier = backing.CloseBarrier ??= new LinuxFile.CloseNotificationBarrier(
                     backing.Dentry, backing.OpenedInode, ((int)backing.Flags & 3) != 0);
                 barrier.AddMapping();
-                mmapFile = new LinuxFile(backing.LivePath, backing.Flags, LinuxFile.ReferenceKind.MmapHold, backing.OpenedInode)
+                mmapFile = new LinuxFile(backing.LivePath, backing.Flags, LinuxFile.ReferenceKind.MmapHold,
+                    backing.OpenedInode, mmapIoFile: backing.OpenedInode is MappingBackedInode { RequiresMmapIoFile: true }
+                        ? backing : null)
                 {
                     CloseBarrier = barrier
                 };
@@ -202,6 +226,12 @@ public partial class SyscallManager
             var res = ProcessAddressSpaceSync.Mmap(Mem, engine, addr, len, (Protection)prot, (MapFlags)flags,
                 mmapFile, offset, "MMAP2");
             mmapFile = null; // ownership transferred to VMAs
+            if (binder != null)
+            {
+                Mem.FindVmArea(res)!.DontFork = true;
+                binder.SetArena(f!, res, mapLen, binderBacking!);
+                binderBacking = null; // ownership transferred to the Binder connection
+            }
 
             const int MAP_POPULATE = 0x8000;
             var endAddr = res + mapLen;
@@ -241,11 +271,12 @@ public partial class SyscallManager
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "[SysMmap2] Unexpected exception during mmap: {Message}", ex.Message);
+            Logger.LogErrorDeferred(ex, "[SysMmap2] Unexpected exception during mmap: {Message}", $"{ex.Message}");
             return -(int)Errno.ENOMEM;
         }
         finally
         {
+            binderBacking?.Close();
             if (mmapFile != null)
             {
                 mmapFile.Close();
@@ -262,7 +293,7 @@ public partial class SyscallManager
         if (a2 > taskSize) return -(int)Errno.EINVAL;
         var roundedLength = (a2 + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask64;
         if (a1 >= taskSize || roundedLength > taskSize - a1) return -(int)Errno.EINVAL;
-        var rc = ProcessAddressSpaceSync.Munmap(Mem, engine, a1, a2);
+        var rc = ProcessAddressSpaceSync.Munmap(Mem, engine, a1, roundedLength);
         return rc < 0 ? rc : 0;
     }
 
@@ -298,8 +329,12 @@ public partial class SyscallManager
             for (var i = startIndex; i < endIndexExclusive; i++)
             {
                 var vma = vmas[i];
+                if ((prot & Protection.Write) != 0 && (vma.Flags & MapFlags.Shared) != 0 &&
+                    vma.LogicalInode is { SupportsWritableSharedMmap: false })
+                    return -(int)Errno.EOPNOTSUPP;
                 if ((prot & Protection.Write) != 0 && (vma.Flags & MapFlags.Shared) != 0 && vma.File != null &&
-                    ((vma.File.Flags & FileFlags.O_RDWR) == 0 || vma.LogicalInode is TmpfsInode { HasWriteSeal: true }))
+                    ((vma.File.Flags & FileFlags.O_RDWR) == 0 || vma.LogicalInode is TmpfsInode { HasWriteSeal: true } ||
+                     vma.FileMapping is { SharedWriteSealed: true }))
                     return -(int)Errno.EACCES;
             }
         }
@@ -358,7 +393,7 @@ public partial class SyscallManager
                 var vma = vmas[i];
                 if ((vma.Perms & Protection.Write) == 0 || (vma.Flags & MapFlags.Shared) == 0 || vma.LogicalInode is not TmpfsInode)
                     return -(int)Errno.EINVAL;
-                if (vma.LogicalInode is TmpfsInode { HasWriteSeal: true })
+                if (vma.LogicalInode is TmpfsInode { BlocksNewWrites: true })
                     return -(int)Errno.EPERM;
             }
             return MadviseRemoveRange(engine, a1, end, startIndex, endIndexExclusive);
@@ -681,8 +716,14 @@ public partial class SyscallManager
         if (oldVma == null) return -(int)Errno.EFAULT;
         if (oldLen == 0 && (oldVma.Flags & MapFlags.Shared) == 0) return -(int)Errno.EINVAL;
 
-        // Verify the old range is fully contained within the VMA
-        if (oldAddr + oldLenAligned > oldVma.End) return -(int)Errno.EFAULT;
+        var oldEnd = oldAddr + oldLenAligned;
+        List<VmArea>? sourceSlices = null;
+        if (oldEnd > oldVma.End)
+        {
+            sourceSlices = GetPrivateAnonymousRemapSlices(oldAddr, oldEnd);
+            if (sourceSlices == null) return -(int)Errno.EFAULT;
+        }
+        var lastSourceVma = sourceSlices?[^1] ?? oldVma;
 
         // Case 1: Shrinking
         if (!isFixed && newLenAligned < oldLenAligned)
@@ -715,21 +756,21 @@ public partial class SyscallManager
                     return -(int)Errno.ENOMEM;
             }
 
-            // If oldAddr is at VmArea start and the old region covers the whole VmArea, extend it
-            if (oldAddr == oldVma.Start && oldAddr + oldLenAligned == oldVma.End)
+            // Extend the trailing VMA when the old range contains all of it.
+            if (oldAddr <= lastSourceVma.Start && oldEnd == lastSourceVma.End)
             {
-                oldVma.End = oldAddr + newLenAligned;
-                Mem.ResetVmAreaAttachmentsAfterResize(oldVma);
-                if ((oldVma.Flags & MapFlags.Locked) != 0 && !oldVma.LockOnFault)
+                lastSourceVma.End = oldAddr + newLenAligned;
+                Mem.ResetVmAreaAttachmentsAfterResize(lastSourceVma);
+                if ((lastSourceVma.Flags & MapFlags.Locked) != 0 && !lastSourceVma.LockOnFault)
                 {
                     if (Mem.LockRange(growStart, growLen, false, engine) < 0)
-                        oldVma.Flags &= ~MapFlags.Locked;
+                        lastSourceVma.Flags &= ~MapFlags.Locked;
                 }
                 return (long)oldAddr;
             }
 
-            // For partial-range growth, map the appended slice with the same backing as oldVma.
-            var growRc = TryMapRemapSlice(this, engine, oldVma, growStart, growLen, growStart);
+            // For partial-range growth, map the appended slice with the same backing.
+            var growRc = TryMapRemapSlice(this, engine, lastSourceVma, growStart, growLen, growStart);
             if (growRc == 0)
                 return (long)oldAddr;
             if (growRc != -(int)Errno.ENOMEM)
@@ -779,7 +820,18 @@ public partial class SyscallManager
         var targetVma = Mem.FindVmArea(targetAddr);
         if (targetVma != null)
         {
-            Mem.MigrateVmaPages(oldVma, oldAddr, targetVma, targetAddr, copyLen, engine);
+            if (sourceSlices == null)
+                Mem.MigrateVmaPages(oldVma, oldAddr, targetVma, targetAddr, copyLen, engine);
+            else
+                foreach (var slice in sourceSlices)
+                {
+                    var sliceStart = Math.Max(oldAddr, slice.Start);
+                    var sliceEnd = Math.Min(oldAddr + copyLen, slice.End);
+                    if (sliceStart >= sliceEnd) break;
+                    Mem.MigrateVmaPages(slice, sliceStart, targetVma, targetAddr + (sliceStart - oldAddr),
+                        sliceEnd - sliceStart, engine);
+                }
+
             if ((targetVma.Flags & MapFlags.Locked) != 0 && !targetVma.LockOnFault && newLenAligned > copyLen)
             {
                 var tailStart = targetAddr + copyLen;
@@ -792,6 +844,42 @@ public partial class SyscallManager
         ProcessAddressSpaceSync.Munmap(Mem, engine, oldAddr, oldLenAligned);
 
         return (long)targetAddr;
+    }
+
+    private List<VmArea>? GetPrivateAnonymousRemapSlices(ulong start, ulong end)
+    {
+        if (!Mem.TryGetContiguousVmaWindow(start, end, out var first, out var endExclusive))
+            return null;
+
+        var vmas = Mem.VMAs;
+        var initial = vmas[first];
+        const MapFlags privateAnonymous = MapFlags.Private | MapFlags.Anonymous;
+        if ((initial.Flags & privateAnonymous) != privateAnonymous || initial.FileMapping != null ||
+            initial.HasSyntheticZeroRange)
+            return null;
+
+        // A partial mprotect may leave VMA boundaries after the original protection is restored.
+        // Only treat compatible slices of the same anonymous allocation as a remap source.
+        var slices = new List<VmArea>(endExclusive - first) { initial };
+        var previous = initial;
+        for (var i = first + 1; i < endExclusive; i++)
+        {
+            var next = vmas[i];
+            if (next.FileMapping != null || next.HasSyntheticZeroRange ||
+                !ReferenceEquals(previous.VmMapping, next.VmMapping) ||
+                !ReferenceEquals(previous.VmAnonVma?.ForkOrigin, next.VmAnonVma?.ForkOrigin) ||
+                previous.VmPgoff + previous.Length / LinuxConstants.PageSize != next.VmPgoff ||
+                previous.Perms != next.Perms || previous.Flags != next.Flags || previous.Name != next.Name ||
+                previous.DontFork != next.DontFork || previous.WipeOnFork != next.WipeOnFork ||
+                previous.LockOnFault != next.LockOnFault || previous.GrowDownLimit != next.GrowDownLimit ||
+                previous.GrowDownGuardGap != next.GrowDownGuardGap)
+                return null;
+
+            slices.Add(next);
+            previous = next;
+        }
+
+        return slices;
     }
 
     private async ValueTask<int> SysRemapFilePages(Engine engine, ulong a1, ulong a2, uint a3, ulong a4, uint a5, uint a6)
@@ -848,6 +936,8 @@ public partial class SyscallManager
             {
                 if (!sourceVma.IsFileBacked)
                     targetVma.VmPgoff = sourceVma.GetPageIndex(sourceAddr);
+                if (targetVma.FileMapping != null && sourceVma.FileMapping != null)
+                    targetVma.FileMapping.SharedWriteSealed = sourceVma.FileMapping.SharedWriteSealed;
                 targetVma.DontFork = sourceVma.DontFork;
                 targetVma.WipeOnFork = sourceVma.WipeOnFork;
                 targetVma.LockOnFault = sourceVma.LockOnFault;

@@ -7,14 +7,23 @@ import mimetypes
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 
-DEFAULT_PUBLISH_DIR = Path("Podish.Browser/bin/Release/net11.0/publish/wwwroot")
+DEFAULT_PUBLISH_DIR = Path("artifacts/browser-publish/wwwroot")
 DEFAULT_CLOUDFLARE_DIR = Path("Podish.Browser/cloudflare-pages")
 DEFAULT_ROOTFS_DIR = Path("Podish.Browser/frontend/public/rootfs")
+# Development-only entry points that must never appear in a public Pages
+# deployment. Names come from the audit and qualification tooling: a control
+# probe, the DNS release gate harness and the netstack DNS self-test.
+FORBIDDEN_STAGING_NAMES = (
+    "Podish.ControlProbe",
+    "release-dns-gate.py",
+    "netstack-dns-self-test.py",
+)
 STATIC_IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 IMAGE_CACHE = "public, max-age=60, s-maxage=300"
 
@@ -66,8 +75,15 @@ def main() -> None:
     if not r2_prefix:
         raise SystemExit("--r2-prefix must not be empty")
 
+    # Only Release output may be published: qualification builds export relay and
+    # probe entry points that must not be reachable from a public deployment.
+    # Validate first, so a dry run exercises the same gate a real deployment passes
+    # and a bad tree never leaves the runner.
+    validate_publish_dir(publish_dir)
+
     if args.skip_upload and args.skip_deploy:
-        raise SystemExit("Nothing to do: both --skip-upload and --skip-deploy were provided")
+        print(f"Validated {publish_dir}: no qualification exports, no development files")
+        return
 
     if not args.skip_upload:
         if not rootfs_dir.is_dir():
@@ -118,6 +134,33 @@ def main() -> None:
     if not args.skip_deploy and not args.keep_staging:
         shutil.rmtree(staging_dir, ignore_errors=True)
         print(f"Removed staging directory {staging_dir}")
+
+
+def validate_publish_dir(publish_dir: Path) -> None:
+    """Refuse qualification builds and development-only files."""
+    if not publish_dir.is_dir():
+        raise SystemExit(f"Publish directory not found: {publish_dir}")
+    checker = Path(__file__).with_name("check_release_exports.py")
+    result = subprocess.run(
+        [sys.executable, str(checker), str(publish_dir)],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        raise SystemExit(
+            "Refusing to deploy: this publish contains qualification exports or is not a "
+            "Release build. Publish without --qualification (the relay, DERP, WireGuard and "
+            "self-test entry points must stay out of public deployments).\n"
+            + (result.stdout or "") + (result.stderr or ""))
+    offenders = []
+    for source in publish_dir.rglob("*"):
+        relative = source.relative_to(publish_dir).as_posix()
+        if any(part.startswith(name) or part == name
+               for part in relative.split("/") for name in FORBIDDEN_STAGING_NAMES):
+            offenders.append(relative)
+    if offenders:
+        raise SystemExit(
+            "Refusing to deploy: development-only files are present in the publish tree: "
+            + ", ".join(sorted(offenders)[:10]))
 
 
 def stage_static_assets(publish_dir: Path, staging_dir: Path) -> None:
@@ -254,9 +297,13 @@ def upload_rootfs(
     skip_existing: bool,
 ) -> None:
     files = sorted(
-        path
-        for path in rootfs_dir.rglob("*")
-        if path.is_file() and path.name != ".DS_Store" and path.suffix not in {".br", ".gz"}
+        (
+            path
+            for path in rootfs_dir.rglob("*")
+            if path.is_file() and path.name != ".DS_Store" and path.suffix not in {".br", ".gz", ".tmp"}
+        ),
+        # Publish content first, then the metadata and finally its cache sidecar.
+        key=lambda p: (p.name == "image-cache.json", p.name == "image.json", str(p)),
     )
     if not files:
         raise SystemExit(f"No rootfs files found under {rootfs_dir}")
@@ -265,8 +312,9 @@ def upload_rootfs(
         relative_path = path.relative_to(rootfs_dir).as_posix()
         object_key = "/".join(part for part in (r2_prefix, relative_path) if part)
         content_type = guess_content_type(path)
-        cache_control = IMAGE_CACHE if relative_path == "image.json" else STATIC_IMMUTABLE_CACHE
-        should_skip_existing = skip_existing and relative_path != "image.json"
+        mutable_manifest = path.name in {"image.json", "image-cache.json"}
+        cache_control = IMAGE_CACHE if mutable_manifest else STATIC_IMMUTABLE_CACHE
+        should_skip_existing = skip_existing and not mutable_manifest
 
         if should_skip_existing and remote_object_exists(
             wrangler_bin=wrangler_bin,

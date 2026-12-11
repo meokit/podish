@@ -1,0 +1,15 @@
+diff --git a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+index 66246b6..7f34599 100644
+--- a/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/TextureWgpu.cpp
+@@ -773,4 +773,10 @@ angle::Result TextureWgpu::setSubImageImpl(const gl::Context *context,
+         contextWgpu, webgpuFormat, type, glExtents, inputRowPitch, inputDepthPitch, outputRowPitch,
+         outputDepthPitch, allocationSize, index, pixels, gl::Offset(area.x, area.y, area.z)));
++    if (!mOwnsImage)
++    {
++        // An EGLImage sibling can be used from another context or outside ANGLE.
++        // Encode uploads now so a fence in this context makes the new pixels visible there.
++        ANGLE_TRY(mImage->flushStagedUpdates(contextWgpu));
++    }
+     return angle::Result::Continue;
+ }

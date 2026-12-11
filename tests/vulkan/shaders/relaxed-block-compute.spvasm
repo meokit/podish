@@ -1,0 +1,60 @@
+; SPIR-V
+; Version: 1.0
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 33
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpSource GLSL 450
+               OpName %main "main"
+               OpName %Payload "Payload"
+               OpMemberName %Payload 0 "guard0"
+               OpMemberName %Payload 1 "source"
+               OpMemberName %Payload 2 "guard1"
+               OpMemberName %Payload 3 "destination"
+               OpName %data "data"
+               OpMemberDecorate %Payload 0 Offset 0
+               OpMemberDecorate %Payload 1 Offset 4
+               OpMemberDecorate %Payload 2 Offset 16
+               OpMemberDecorate %Payload 3 Offset 20
+               OpDecorate %Payload BufferBlock
+               OpDecorate %data DescriptorSet 0
+               OpDecorate %data Binding 2
+               OpDecorate %gl_WorkGroupSize BuiltIn WorkgroupSize
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v3float = OpTypeVector %float 3
+    %Payload = OpTypeStruct %float %v3float %float %v3float
+%_ptr_Uniform_Payload = OpTypePointer Uniform %Payload
+       %data = OpVariable %_ptr_Uniform_Payload Uniform
+        %int = OpTypeInt 32 1
+      %int_3 = OpConstant %int 3
+      %int_1 = OpConstant %int 1
+%_ptr_Uniform_v3float = OpTypePointer Uniform %v3float
+    %float_2 = OpConstant %float 2
+    %float_3 = OpConstant %float 3
+    %float_4 = OpConstant %float 4
+         %20 = OpConstantComposite %v3float %float_2 %float_3 %float_4
+      %int_0 = OpConstant %int 0
+%_ptr_Uniform_float = OpTypePointer Uniform %float
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+     %uint_1 = OpConstant %uint 1
+%gl_WorkGroupSize = OpConstantComposite %v3uint %uint_1 %uint_1 %uint_1
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+         %15 = OpAccessChain %_ptr_Uniform_v3float %data %int_1
+         %16 = OpLoad %v3float %15
+         %21 = OpFMul %v3float %16 %20
+         %24 = OpAccessChain %_ptr_Uniform_float %data %int_0
+         %25 = OpLoad %float %24
+         %26 = OpCompositeConstruct %v3float %25 %25 %25
+         %27 = OpFAdd %v3float %21 %26
+         %28 = OpAccessChain %_ptr_Uniform_v3float %data %int_3
+               OpStore %28 %27
+               OpReturn
+               OpFunctionEnd

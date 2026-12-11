@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x=4,local_size_y=4,local_size_z=1) in;
+layout(set=0,binding=0,rgba8) uniform readonly image2D sourceA;
+layout(set=0,binding=1,rgba8) uniform writeonly image2D destA;
+layout(set=0,binding=2,rgba8) uniform readonly image2D sourceB;
+layout(set=0,binding=3,rgba8) uniform writeonly image2D destB;
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    vec4 a=imageLoad(sourceA,p);
+    vec4 b=imageLoad(sourceB,p);
+    imageStore(destA,p,vec4(a.b,b.r,a.g,1));
+    imageStore(destB,p,vec4(b.b,a.r,b.g,1));
+}

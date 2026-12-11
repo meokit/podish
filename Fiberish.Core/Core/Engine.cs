@@ -37,6 +37,39 @@ public partial class Engine : IGuestCpu, IDisposable
     private MmuHandle _currentMmu = null!;
     private bool _disposed;
     private GCHandle _gcHandle;
+    private Func<Engine, uint, bool>? _taskInterruptHandler;
+    private static readonly bool DefaultSyscallFrameEnabled =
+        Environment.GetEnvironmentVariable("FIBERISH_DISABLE_SYSCALL_FRAME") != "1";
+    private bool _syscallFrameEnabled = DefaultSyscallFrameEnabled;
+
+    internal bool SyscallFrameEnabled
+    {
+        get => _syscallFrameEnabled;
+        set
+        {
+            _syscallFrameEnabled = value;
+            RegisterTaskSyscallFrameHook();
+        }
+    }
+
+    internal void InstallTaskInterruptHandler(Func<Engine, uint, bool> handler)
+    {
+        _taskInterruptHandler = handler;
+        InterruptHandler = handler;
+        RegisterTaskSyscallFrameHook();
+    }
+
+    private unsafe void RegisterTaskSyscallFrameHook()
+    {
+        // Both SMP modes have their own deferred-service and owner-window
+        // protocols. Keep their ordinary interrupt ABI until they can consume
+        // frames without retaining a worker's stack pointer across handoff.
+#if !FIBER_AARCH64_SMP && !FIBER_I386_SMP
+        if (_taskInterruptHandler != null && State != IntPtr.Zero && !_disposed)
+            X86Native.SetSyscallFrameHook(State,
+                _syscallFrameEnabled ? &OnNativeSyscallFrame : null, GCHandle.ToIntPtr(_gcHandle));
+#endif
+    }
 
     public unsafe Engine(MemoryRuntimeContext memoryContext)
     {
@@ -338,33 +371,57 @@ public partial class Engine : IGuestCpu, IDisposable
         try
         {
             if (userdata == IntPtr.Zero) return 0;
-            var handle = GCHandle.FromIntPtr(userdata);
-            if (handle.Target is Engine engine)
-            {
-#if FIBER_I386_SMP
-                if (engine.TryDeferI386Interrupt(vector)) return 1;
-#endif
-#if FIBER_AARCH64_SMP
-                if (engine.TryCompleteParallelInterrupt(vector))
-                    return 1;
-                if (engine.TryDeferGuestService(GuestService.Interrupt, vector))
-                    return 1;
-                engine.QuiesceMixedGuestPeers();
-#endif
-                if (engine.InterruptHandler != null)
-                {
-                    engine.InterruptHandler(engine, vector);
-                    return 1; // Always return 1 (handled) as requested
-                }
-
-                return 1; // Default to 1 to avoid native fault
-            }
+            if (GCHandle.FromIntPtr(userdata).Target is Engine engine)
+                return engine.DispatchNativeInterrupt(vector);
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"[Engine] Exception in OnNativeInterrupt: {ex}");
         }
 
+        return 0;
+    }
+
+    private int DispatchNativeInterrupt(uint vector)
+    {
+#if FIBER_I386_SMP
+        if (TryDeferI386Interrupt(vector)) return 1;
+#endif
+#if FIBER_AARCH64_SMP
+        if (TryCompleteParallelInterrupt(vector)) return 1;
+        if (TryDeferGuestService(GuestService.Interrupt, vector)) return 1;
+        QuiesceMixedGuestPeers();
+#endif
+        InterruptHandler?.Invoke(this, vector);
+        return 1; // Preserve the legacy handled result.
+    }
+
+    [UnmanagedCallersOnly]
+    private static unsafe int OnNativeSyscallFrame(nint state, X86Native.SyscallFrame* frame, nint userdata)
+    {
+        try
+        {
+            if (userdata == 0 || GCHandle.FromIntPtr(userdata).Target is not Engine engine)
+                return 0;
+
+            // Call custom/public interrupt handlers through the original path.
+            // Only the exact task-owned handler may consume this frame.
+#if !FIBER_AARCH64_SMP && !FIBER_I386_SMP
+            if (frame != null && engine._syscallFrameEnabled &&
+                engine._taskInterruptHandler != null &&
+                ReferenceEquals(engine.InterruptHandler, engine._taskInterruptHandler) &&
+                engine.Owner is FiberTask task && ReferenceEquals(task.CPU, engine))
+            {
+                task.HandleSyscallFrame(engine, frame);
+                return 1;
+            }
+#endif
+            return engine.DispatchNativeInterrupt(0x80);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Engine] Exception in OnNativeSyscallFrame: {ex}");
+        }
         return 0;
     }
 
@@ -666,6 +723,40 @@ public partial class Engine : IGuestCpu, IDisposable
         }
 
         return segmentCount;
+    }
+
+    // Synchronous preflight for bounded device staging. Resolve each page
+    // with the same read/write permission and fault rules as Copy*User,
+    // without copying data or returning a host pointer. This is not a pin:
+    // callers must remain in the scheduler-owned synchronous operation
+    // and revalidate identity before copying (no async continuation).
+    internal unsafe bool PrepareUserIoRange(ulong address, ulong length, bool write)
+    {
+        if (!IsUserRange(address, length)) return false;
+#if FIBER_AARCH64_SMP
+        if (KernelScheduler.IsParallelSyscallEngine(this))
+        {
+            while (length != 0)
+            {
+                int count = (int)Math.Min(length, 256UL * 1024);
+                if (!(write ? CanCopyToParallelGuest(address, count) : CanCopyFromParallelGuest(address, count)))
+                    return false;
+                address += (uint)count; length -= (uint)count;
+            }
+            return true;
+        }
+#endif
+        EnsureAddressSpaceSynchronized();
+        while (length != 0)
+        {
+            var pointer = ResolveUserPointer(address, write);
+            if (pointer == null && TryResolveUserAccessFault(address, write))
+                pointer = ResolveUserPointer(address, write);
+            if (pointer == null) return false;
+            ulong count = Math.Min(length, (ulong)LinuxConstants.PageSize - (address & LinuxConstants.PageOffsetMask));
+            address += count; length -= count;
+        }
+        return true;
     }
 
     public unsafe bool CopyToUser(ulong vaddr, ReadOnlySpan<byte> data)
@@ -1083,6 +1174,19 @@ public partial class Engine : IGuestCpu, IDisposable
         AssertNotDisposed();
         X86Native.SetCodeCacheBudgetBytes(State, bytes);
     }
+
+#if PODISH_AARCH64_HOT_PROFILE && FIBER_GUEST_AARCH64
+    internal unsafe string? DumpAArch64HotProfile()
+    {
+        if (!IsAArch64) return null;
+        var buf = new byte[8192];
+        fixed (byte* p = buf)
+        {
+            var n = AArch64Native.DumpHotProfile(State, p, (nuint)buf.Length);
+            return n < 0 ? null : Encoding.UTF8.GetString(buf, 0, n);
+        }
+    }
+#endif
 
     public unsafe string? DumpStats()
     {

@@ -2,12 +2,38 @@ using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.VFS;
 using Fiberish.X86.Native;
+using Podish.Core.Graphics;
 using Xunit;
 
 namespace Fiberish.Tests.Core;
 
 public class AsyncWaitQueueTests
 {
+    [Fact]
+    public void GpuRetirementDoesNotInheritGuestSignalOrTaskCancellation()
+    {
+        using var scheduler = new KernelScheduler();
+        var process = TestRuntimeFactory.CreateProcess(99);
+        scheduler.RegisterProcess(process);
+        var task = new FiberTask(100, process, new MockEngine(), scheduler);
+        var completion = new GpuSubmissionCompletion(scheduler);
+        var wait = completion.Fence.WaitForRetirementAsync(task);
+        Assert.False(wait.IsCompleted);
+
+        task.PostSignal((int)Signal.SIGUSR1);
+        Assert.False(wait.IsCompleted);
+        Assert.False(completion.Fence.Signaled);
+
+        // Task exit unregisters the guest continuation; the independently
+        // submitted GPU operation can still complete and retire normally.
+        scheduler.DetachTask(task);
+        completion.Complete(success: true, retired: true);
+        scheduler.Run(100);
+        Assert.True(completion.Fence.Signaled);
+        Assert.False(completion.Fence.Failed);
+        Assert.False(wait.IsCompleted);
+    }
+
     [Fact]
     public void RegisterCancelable_DisposeBeforeSignal_DoesNotInvokeContinuation()
     {

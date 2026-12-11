@@ -439,9 +439,8 @@ public partial class SyscallManager
         PathLocation startLoc, out ValueTask<int>? pending)
     {
         pending = null;
-        if (Logger.IsEnabled(LogLevel.Trace))
-            Logger.LogTrace("[Open] Path='{Path}' Flags={Flags} Mode={Mode}",
-                FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength)), flags, mode);
+        Logger.LogTraceDeferred("[Open] Path='{Path}' Flags={Flags} Mode={Mode}",
+            $"{FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength))}{flags}{mode}");
         const uint O_TMPFILE_MASK = 0x400000;
         var isPathOnly = ((FileFlags)flags & FileFlags.O_PATH) != 0;
         if (isPathOnly)
@@ -457,7 +456,7 @@ public partial class SyscallManager
 
         var lookupFlags = noFollow ? LookupFlags.None : LookupFlags.FollowSymlink;
         var lookupData =
-            sm.PathWalker.PathWalkWithData(pathBytes, pathLength, startLoc.IsValid ? startLoc : null, lookupFlags);
+            sm.PathWalker.PathWalkState(pathBytes, pathLength, startLoc.IsValid ? startLoc : null, lookupFlags);
         if (lookupData.HasError && lookupData.ErrorCode != -(int)Errno.ENOENT)
             return lookupData.ErrorCode;
 
@@ -504,7 +503,7 @@ public partial class SyscallManager
             if (wantCreate)
             {
                 var noFollowData =
-                    sm.PathWalker.PathWalkWithData(pathBytes, pathLength, startLoc.IsValid ? startLoc : null,
+                    sm.PathWalker.PathWalkState(pathBytes, pathLength, startLoc.IsValid ? startLoc : null,
                         LookupFlags.None);
                 if (noFollowData.HasError && noFollowData.ErrorCode != -(int)Errno.ENOENT)
                     return noFollowData.ErrorCode;
@@ -572,9 +571,17 @@ public partial class SyscallManager
                 dentry = new Dentry(name, null, parentDentry, parentDentry.SuperBlock);
                 var create = DacPolicy.ComputeCreationMetadata(sm.CurrentTask?.Process, parentDentry.Inode,
                     (int)mode, false);
+                if (parentDentry.Inode is FuseInode fuseParent && task != null && parentMount != null)
+                {
+                    pending = sm.OpenFuseFileAsync(fuseParent, task, dentry, parentMount,
+                        (FileFlags)flags, true, create.Mode);
+                    return 0;
+                }
                 var createRc2 = parentDentry.Inode.Create(dentry, create.Mode, create.Uid, create.Gid);
                 if (createRc2 < 0)
                     return createRc2;
+                if (!dentry.IsHashed)
+                    parentDentry.CacheChild(dentry, "SysOpen.create");
                 createdHere = true;
                 mount = parentMount;
             }
@@ -635,6 +642,12 @@ public partial class SyscallManager
             }
         }
 
+        if (dentry?.Inode is FuseInode fuse && mount != null && task != null)
+        {
+            pending = sm.OpenFuseFileAsync(fuse, task, dentry, mount, (FileFlags)flags, false);
+            return 0;
+        }
+
         try
         {
             if (!isPathOnly && !createdHere &&
@@ -667,8 +680,8 @@ public partial class SyscallManager
         }
         catch (Exception ex)
         {
-            Logger.LogInformation(ex, "[Open] final open failed path='{Path}' flags={Flags} mode={Mode}",
-                FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength)), flags, mode);
+            Logger.LogInformationDeferred(ex, "[Open] final open failed path='{Path}' flags={Flags} mode={Mode}",
+                $"{FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength))}{flags}{mode}");
             return MapSyscallExceptionToErrno(ex);
         }
     }
@@ -902,7 +915,7 @@ public partial class SyscallManager
     }
 
     private static async ValueTask<(Iovec[]? Iovs, int Error)> ReadFileIovecsAsync(Engine engine, ulong iovAddr,
-        int iovCnt)
+        int iovCnt, bool validateVectorAddresses = true)
     {
         if (iovCnt < 0 || iovCnt > 1024) return (null, -(int)Errno.EINVAL);
 
@@ -916,7 +929,7 @@ public partial class SyscallManager
                 engine.CopyUserIoAsync(iovAddr, iovecBytes.AsMemory(0, byteCount), write: false),
                 engine.Owner as FiberTask);
             if (error != 0) return (null, error);
-            return ParseFileIovecs(iovecBytes, iovCnt, wordSize, engine.UserAddressLimit);
+            return ParseFileIovecs(iovecBytes, iovCnt, wordSize, engine.UserAddressLimit, validateVectorAddresses);
         }
         finally
         {
@@ -925,7 +938,7 @@ public partial class SyscallManager
     }
 
     private static (Iovec[]? Iovs, int Error) ParseFileIovecs(byte[] iovecBytes, int iovCnt, int wordSize,
-        ulong addressLimit)
+        ulong addressLimit, bool validateVectorAddresses = true)
     {
         var iovs = ArrayPool<Iovec>.Shared.Rent(iovCnt);
         const uint MaxRwCount = 0x7FFFF000; // Linux's INT_MAX rounded down to a guest page.
@@ -942,7 +955,7 @@ public partial class SyscallManager
             }
 
             var count = (uint)Math.Min(length, MaxRwCount - total);
-            if (address >= addressLimit || count > addressLimit - address)
+            if (validateVectorAddresses && (address >= addressLimit || count > addressLimit - address))
             {
                 ArrayPool<Iovec>.Shared.Return(iovs);
                 return (null, -(int)Errno.EFAULT);
@@ -1137,6 +1150,14 @@ public partial class SyscallManager
     {
         // IN_CLOSE happens when the last reference to the open file description goes
         // away, which LinuxFile.Close reports; closing one dup'd descriptor must not.
+        var task = engine.Owner as FiberTask;
+        if (task != null && GetFD((int)a1, task) is { OpenedInode: FuseInode inode } file)
+        {
+            using var lease = new FileIoLease(file);
+            // Remove the descriptor before yielding: another thread may reuse it.
+            if (!TryFreeFD((int)a1, task)) return -(int)Errno.EBADF;
+            return await lease.Complete(inode.FlushAsync(task, file), task);
+        }
         if (!TryFreeFD((int)a1)) return -(int)Errno.EBADF;
         return 0;
     }
@@ -1185,8 +1206,7 @@ public partial class SyscallManager
             var forRead = _forRead;
             var task = _task;
             var token = _token;
-            Logger.LogTrace("[IOAwaiter] OnCompleted fd wait start forRead={ForRead} flags=0x{Flags:X}", forRead,
-                (int)file.Flags);
+            Logger.LogTraceDeferred("[IOAwaiter] OnCompleted fd wait start forRead={ForRead} flags=0x{Flags:X}", $"{forRead}{(int)file.Flags}");
 
             if (!task.TryEnterAsyncOperation(token, out var operation) || operation == null)
                 return;
@@ -1207,7 +1227,7 @@ public partial class SyscallManager
 
             // ArmSignalSafetyNet: registers the continuation AND atomically re-checks for
             // signals that arrived before BeginWaitToken was called (TOCTOU-safe).
-            Logger.LogTrace("[IOAwaiter] RegisterWait armed forRead={ForRead}, arming safety net", forRead);
+            Logger.LogTraceDeferred("[IOAwaiter] RegisterWait armed forRead={ForRead}, arming safety net", $"{forRead}");
             task.ArmInterruptingSignalSafetyNet(token, wakeHandler.OnSignal);
         }
 
@@ -1239,7 +1259,7 @@ public partial class SyscallManager
 
             public void OnIoReady()
             {
-                Logger.LogTrace("[IOAwaiter] RegisterWait callback fired forRead={ForRead}", _forRead);
+                Logger.LogTraceDeferred("[IOAwaiter] RegisterWait callback fired forRead={ForRead}", $"{_forRead}");
                 _operation.TryComplete(WakeReason.IO);
             }
 

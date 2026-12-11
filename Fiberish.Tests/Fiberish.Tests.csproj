@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
-        <TargetFramework>net11.0</TargetFramework>
+        <TargetFramework>net12.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
         <IsPackable>false</IsPackable>
@@ -21,6 +21,44 @@
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
             <PrivateAssets>all</PrivateAssets>
         </PackageReference>
+    </ItemGroup>
+
+    <ItemGroup Condition="'$(FiberGuestAArch64)' == 'true'">
+        <EmbeddedResource Include="../tests/vulkan/shaders/descriptor-array-spirv.h" LogicalName="DescriptorArrayShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/mrt-spirv.h" LogicalName="MrtShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/interpolation-spirv.h" LogicalName="InterpolationShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/cube-sample-spirv.h" LogicalName="CubeSampleFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/array-sample-spirv.h" LogicalName="ArraySampleFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/primitive-position-spirv.h" LogicalName="PrimitiveShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/instanced-mesh-spirv.h" LogicalName="InstanceShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/compute-wide-spirv.h" LogicalName="ComputeWideShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/compute-bounded-loop-spirv.h" LogicalName="ComputeBoundedLoopShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/compute-selection-spirv.h" LogicalName="ComputeSelectionShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/workgroup-reduction-spirv.h" LogicalName="WorkgroupReductionShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/storage-image-spirv.h" LogicalName="StorageImageShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/multi-invocation-spirv.h" LogicalName="MultiInvocationShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/vertex-texture-lod-spirv.h" LogicalName="VertexTextureShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/vertex-matrix-spirv.h" LogicalName="VertexMatrixShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/vertex-push-spirv.h" LogicalName="VertexPushShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/vertex-uniform-spirv.h" LogicalName="VertexUniformShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/varying-mesh-spirv.h" LogicalName="VaryingShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/graphics-storage-read-spirv.h" LogicalName="GraphicsStorageReadShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/compute-sampled-image-spirv.h" LogicalName="ComputeSampledImageShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/depth-shadow-spirv.h" LogicalName="DepthShadowShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/input-attachment-spirv.h" LogicalName="InputAttachmentShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/descriptor-storage-minima-spirv.h" LogicalName="StorageMinimaShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/descriptor-sampler-minima-spirv.h" LogicalName="SamplerMinimaShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/descriptor-uniform-minima-spirv.h" LogicalName="UniformMinimaShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/wide-vertex-spirv.h" LogicalName="WideVertexShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/multi-vertex-spirv.h" LogicalName="MultiVertexShaderFixture" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/mip-chain-spirv.h" LogicalName="MipChainShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/sample-texture-spirv.h" LogicalName="SampleTextureShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/four-sets-spirv.h" LogicalName="FourSetsShaderFixture" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/core11-compute-spirv.h" LogicalName="Core11ShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/storage16-compute-spirv.h" LogicalName="Storage16ShaderFixture" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/relaxed-block-spirv.h" LogicalName="RelaxedLayoutShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/layer3-spirv.h" LogicalName="LayerShaderFixture" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/draw-parameters-spirv.h" LogicalName="DrawParametersShaderFixture" />
     </ItemGroup>
 
     <ItemGroup>

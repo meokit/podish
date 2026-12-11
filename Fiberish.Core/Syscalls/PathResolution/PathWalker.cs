@@ -63,10 +63,10 @@ public class PathWalker
     public PathLocation PathWalk(byte[] pathBytes, int pathLength, PathLocation startAt,
         LookupFlags flags = LookupFlags.FollowSymlink)
     {
-        var nd = new NameData(startAt, flags);
-        if (!PathInit(nd, pathBytes, pathLength))
+        var nd = new NameDataState(startAt, flags);
+        if (!PathInit(ref nd, pathBytes, pathLength))
             return PathLocation.None;
-        if (!LinkPathWalk(nd))
+        if (!LinkPathWalk(ref nd))
             return PathLocation.None;
         return nd.Path;
     }
@@ -111,18 +111,24 @@ public class PathWalker
     public NameData PathWalkWithData(byte[] pathBytes, int pathLength, PathLocation? startAt,
         LookupFlags flags = LookupFlags.FollowSymlink)
     {
-        var nd = new NameData(startAt ?? _sm.CurrentWorkingDirectory, flags);
-        if (!PathInit(nd, pathBytes, pathLength))
+        return new NameData(PathWalkState(pathBytes, pathLength, startAt, flags));
+    }
+
+    internal NameDataState PathWalkState(byte[] pathBytes, int pathLength, PathLocation? startAt,
+        LookupFlags flags = LookupFlags.FollowSymlink)
+    {
+        var nd = new NameDataState(startAt ?? _sm.CurrentWorkingDirectory, flags);
+        if (!PathInit(ref nd, pathBytes, pathLength))
             return nd;
-        LinkPathWalk(nd);
+        LinkPathWalk(ref nd);
         return nd;
     }
 
 #if FIBER_AARCH64_SMP
-    internal NameData WalkCachedReadlink(byte[] pathBytes, int pathLength, PathLocation startAt)
+    internal NameDataState WalkCachedReadlink(byte[] pathBytes, int pathLength, PathLocation startAt)
     {
-        var nd = new NameData(startAt, LookupFlags.None) { CachedOnly = true };
-        if (PathInit(nd, pathBytes, pathLength)) LinkPathWalk(nd);
+        var nd = new NameDataState(startAt, LookupFlags.None) { CachedOnly = true };
+        if (PathInit(ref nd, pathBytes, pathLength)) LinkPathWalk(ref nd);
         return nd;
     }
 
@@ -187,7 +193,10 @@ public class PathWalker
     ///     Initialize path resolution. Equivalent to Linux path_init().
     ///     Sets up the starting point based on path type (absolute or relative).
     /// </summary>
-    public bool PathInit(NameData nd, byte[] pathBytes, int pathLength)
+    public bool PathInit(NameData nd, byte[] pathBytes, int pathLength) =>
+        PathInit(ref nd.State, pathBytes, pathLength);
+
+    private bool PathInit(ref NameDataState nd, byte[] pathBytes, int pathLength)
     {
         if (pathBytes == null || pathLength <= 0)
             return nd.SetError(-(int)Errno.ENOENT);
@@ -218,12 +227,36 @@ public class PathWalker
     /// <summary>
     ///     Walk through path components. Equivalent to Linux link_path_walk().
     /// </summary>
-    public bool LinkPathWalk(NameData nd)
+    public bool LinkPathWalk(NameData nd) =>
+        LinkPathWalk(ref nd.State);
+
+    private bool EnsureFuseInodeReady(ref NameDataState nd, Inode? inode)
+    {
+        if (inode is not FuseInode fuse || _sm.CurrentTask is not { } task)
+            return true;
+        if (!fuse.Allows(task))
+            return nd.SetError(-(int)Errno.EACCES);
+#if FIBER_AARCH64_SMP
+        if (nd.CachedOnly)
+            return nd.DeferToOwner();
+#endif
+        if (FuseQueryScope.Current != null)
+        {
+            var rc = fuse.RefreshPath(task);
+            if (rc != 0)
+                return nd.SetError(rc);
+        }
+
+        return true;
+    }
+
+    private bool LinkPathWalk(ref NameDataState nd)
     {
         var effectiveLength = nd.PathLength;
         while (effectiveLength > nd.PathPosition && nd.PathBytes[effectiveLength - 1] == SlashByte)
             effectiveLength--;
 
+        var walkedComponent = false;
         while (nd.PathPosition < effectiveLength)
         {
             while (nd.PathPosition < nd.PathLength && nd.PathBytes[nd.PathPosition] == SlashByte)
@@ -242,24 +275,31 @@ public class PathWalker
             if (component.Length == 1 && component[0] == (byte)'.')
             {
                 nd.LastType = LastType.Dot;
+                walkedComponent = false;
                 continue;
             }
 
             if (component.Length == 2 && component[0] == (byte)'.' && component[1] == (byte)'.')
             {
-                if (!HandleDotDot(nd))
+                if (!HandleDotDot(ref nd))
                     return false;
+                walkedComponent = false;
             }
             else
             {
-                if (!WalkComponent(nd, component, isLast))
+                if (!walkedComponent && !EnsureFuseInodeReady(ref nd, nd.Dentry?.Inode))
                     return false;
+                if (!WalkComponent(ref nd, component, isLast))
+                    return false;
+                walkedComponent = true;
             }
         }
 
 #if FIBER_AARCH64_SMP
         if (nd.CachedOnly && !IsStableCachedPathInode(nd.Dentry?.Inode)) return nd.DeferToOwner();
 #endif
+        if (!walkedComponent && !EnsureFuseInodeReady(ref nd, nd.Dentry?.Inode))
+            return false;
         if ((nd.PathLength > 0 && nd.PathBytes[nd.PathLength - 1] == SlashByte) ||
             (nd.Flags & LookupFlags.Directory) != 0)
             if (nd.Dentry?.Inode?.Type != InodeType.Directory)
@@ -271,7 +311,10 @@ public class PathWalker
     /// <summary>
     ///     Walk a single path component. Equivalent to Linux walk_component().
     /// </summary>
-    public bool WalkComponent(NameData nd, ReadOnlySpan<byte> name, bool isLast)
+    public bool WalkComponent(NameData nd, ReadOnlySpan<byte> name, bool isLast) =>
+        WalkComponent(ref nd.State, name, isLast);
+
+    private bool WalkComponent(ref NameDataState nd, ReadOnlySpan<byte> name, bool isLast)
     {
         var current = nd.Path.Dentry;
         var mount = nd.Path.Mount;
@@ -289,6 +332,8 @@ public class PathWalker
 
         if (currentTask != null)
         {
+            if (current.Inode is FuseInode fuse && !fuse.Allows(currentTask))
+                return nd.SetError(-(int)Errno.EACCES);
             if (current.Inode is HostInode hostInode)
                 hostInode.RefreshProjectedMetadata(currentTask.Process.EUID, currentTask.Process.EGID);
 
@@ -346,22 +391,31 @@ public class PathWalker
             }
         }
 
-        if (next.IsMounted)
+        var resolvedName = next.Name;
+        // IsMounted is only a global hint: a shared dentry may be mounted
+        // through a different parent mount. NoXdev rejects real crossings only.
+        while (next.IsMounted && _sm.FindMount(mount, next) is { } childMount)
         {
             if ((nd.Flags & LookupFlags.NoXdev) != 0)
                 return nd.SetError(-(int)Errno.EXDEV);
 
-            var childMount = _sm.FindMount(mount, next);
-            if (childMount != null)
-            {
-                mount = childMount;
-                next = childMount.Root;
-            }
+            mount = childMount;
+            next = childMount.Root;
         }
 
 #if FIBER_AARCH64_SMP
         if (nd.CachedOnly && !IsStableCachedPathInode(next.Inode)) return nd.DeferToOwner();
 #endif
+        if (next.Inode is FuseInode fuseNext && currentTask != null)
+        {
+            if (!fuseNext.Allows(currentTask)) return nd.SetError(-(int)Errno.EACCES);
+            if (fuseNext.NodeId == 1 && FuseQueryScope.Current != null)
+            {
+                var rc = fuseNext.RefreshPath(currentTask);
+                if (rc != 0) return nd.SetError(rc);
+            }
+        }
+
         if (next.Inode?.Type == InodeType.Symlink)
         {
             var shouldFollow = (nd.Flags & LookupFlags.FollowSymlink) != 0 &&
@@ -379,7 +433,7 @@ public class PathWalker
                         return nd.SetError(-(int)Errno.ELOOP);
                     if (isLast)
                     {
-                        nd.LastName = FsName.FromBytes(name);
+                        nd.LastName = resolvedName.Equals(name) ? resolvedName : FsName.FromBytes(name);
                         nd.LastType = LastType.Normal;
                         nd.Path = new PathLocation(next, mount);
                     }
@@ -404,18 +458,9 @@ public class PathWalker
 
             if (shouldFollow || mustFollow)
             {
-                if (!FollowSymlink(nd, next, mount, currentTask, mustFollow))
+                if (!FollowSymlink(ref nd, next, mount, currentTask, mustFollow))
                     return false;
                 return true;
-            }
-
-            if (isLast)
-            {
-#if FIBER_AARCH64_SMP
-                if (!nd.CachedOnly)
-#endif
-                nd.LastName = FsName.FromBytes(name);
-                nd.LastType = LastType.Normal;
             }
         }
 
@@ -424,7 +469,7 @@ public class PathWalker
 #if FIBER_AARCH64_SMP
             if (!nd.CachedOnly)
 #endif
-            nd.LastName = FsName.FromBytes(name);
+            nd.LastName = resolvedName.Equals(name) ? resolvedName : FsName.FromBytes(name);
             nd.LastType = LastType.Normal;
         }
 
@@ -435,7 +480,10 @@ public class PathWalker
     /// <summary>
     ///     Handle <c>..</c> traversal. Equivalent to Linux handle_dots().
     /// </summary>
-    public bool HandleDotDot(NameData nd)
+    public bool HandleDotDot(NameData nd) =>
+        HandleDotDot(ref nd.State);
+
+    private bool HandleDotDot(ref NameDataState nd)
     {
         var current = nd.Path.Dentry;
         var mount = nd.Path.Mount;
@@ -446,6 +494,8 @@ public class PathWalker
 #if FIBER_AARCH64_SMP
         if (nd.CachedOnly && !IsStableCachedPathInode(current.Inode)) return nd.DeferToOwner();
 #endif
+        if (current.Inode is FuseInode currentFuse && _sm.CurrentTask is { } dotDotTask && !currentFuse.Allows(dotDotTask))
+            return nd.SetError(-(int)Errno.EACCES);
 
         if (current == _sm.ProcessRoot.Dentry && mount == _sm.ProcessRoot.Mount)
         {
@@ -473,6 +523,10 @@ public class PathWalker
     ///     Follow a symbolic link. Equivalent to Linux follow_symlink().
     /// </summary>
     public bool FollowSymlink(NameData nd, Dentry symlink, Mount? currentMount, FiberTask? task = null,
+        bool forceFollowFinal = false) =>
+        FollowSymlink(ref nd.State, symlink, currentMount, task, forceFollowFinal);
+
+    private bool FollowSymlink(ref NameDataState nd, Dentry symlink, Mount? currentMount, FiberTask? task = null,
         bool forceFollowFinal = false)
     {
         if (nd.Depth >= NameData.MaxSymlinkDepth || nd.TotalLinkCount >= NameData.MaxSymlinkDepth)
@@ -520,7 +574,7 @@ public class PathWalker
         if (forceFollowFinal)
             nd.Flags = (nd.Flags | LookupFlags.FollowSymlink) & ~LookupFlags.NoFollow;
 
-        var result = LinkPathWalk(nd);
+        var result = LinkPathWalk(ref nd);
 
         nd.PathBytes = savedBytes;
         nd.PathLength = savedLength;
@@ -577,7 +631,7 @@ public class PathWalker
             _ => (pathBytes, lastSlash)
         };
 
-        var parentLookup = PathWalkWithData(parentBytes.Item1, parentBytes.Item2, startAt,
+        var parentLookup = PathWalkState(parentBytes.Item1, parentBytes.Item2, startAt,
             LookupFlags.FollowSymlink | LookupFlags.Directory);
 
         if (parentLookup.HasError)

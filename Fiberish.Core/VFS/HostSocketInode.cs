@@ -23,6 +23,7 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
     private int _cachedSocketError;
     private int _receiveTimeoutMs;
     private int _sendTimeoutMs;
+    private uint _guestMark;
 
     // AF_INET = 2, AF_INET6 = 10 (Linux)
     // SOCK_STREAM = 1, SOCK_DGRAM = 2
@@ -86,9 +87,9 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
         var recvLen = maxBytes > 0 ? Math.Min(maxBytes, buffer.Length) : buffer.Length;
         if (recvLen <= 0) return 0;
         var hostFlags = TranslateRecvFlags(flags);
-        Logger.LogTrace(
+        Logger.LogTraceDeferred(
             "Host socket recv enter ino={Ino} len={Len} flags=0x{Flags:X} fileFlags=0x{FileFlags:X} connected={Connected}",
-            Ino, recvLen, flags, (int)file.Flags, NativeSocket.Connected);
+            $"{Ino}{recvLen}{flags}{(int)file.Flags}{NativeSocket.Connected}");
 
         while (true)
         {
@@ -97,7 +98,7 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
             {
                 if (n > 0)
                     ClearReadyBits(PollEvents.POLLIN);
-                Logger.LogTrace("Host socket recv done ino={Ino} bytes={Bytes}", Ino, n);
+                Logger.LogTraceDeferred("Host socket recv done ino={Ino} bytes={Bytes}", $"{Ino}{n}");
                 return n;
             }
 
@@ -106,7 +107,7 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                 ClearReadyBits(PollEvents.POLLIN);
                 if (IsNonBlocking(file, flags))
                 {
-                    Logger.LogDebug("Host socket recv would block (ino={Ino}, flags={Flags:X})", Ino, (int)file.Flags);
+                    Logger.LogDebugDeferred("Host socket recv would block (ino={Ino}, flags={Flags:X})", $"{Ino}{(int)file.Flags}");
                     return -(int)Errno.EAGAIN;
                 }
 
@@ -144,8 +145,7 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                 ClearReadyBits(PollEvents.POLLIN);
                 if (IsNonBlocking(file, flags))
                 {
-                    Logger.LogDebug("Host socket recvfrom would block (ino={Ino}, flags={Flags:X})", Ino,
-                        (int)file.Flags);
+                    Logger.LogDebugDeferred("Host socket recvfrom would block (ino={Ino}, flags={Flags:X})", $"{Ino}{(int)file.Flags}");
                     return new RecvMessageResult(-(int)Errno.EAGAIN);
                 }
 
@@ -206,8 +206,7 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                 ClearReadyBits(PollEvents.POLLIN);
                 if (IsNonBlocking(file, flags))
                 {
-                    Logger.LogDebug("Host socket recvfrom would block (ino={Ino}, flags={Flags:X})", Ino,
-                        (int)file.Flags);
+                    Logger.LogDebugDeferred("Host socket recvfrom would block (ino={Ino}, flags={Flags:X})", $"{Ino}{(int)file.Flags}");
                     return ValueTask.FromResult(new RecvMessageResult(-(int)Errno.EAGAIN));
                 }
 
@@ -267,8 +266,7 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                     ClearReadyBits(PollEvents.POLLIN);
                     if (IsNonBlocking(file, flags))
                     {
-                        Logger.LogDebug("Host socket recvfrom would block (ino={Ino}, flags={Flags:X})", Ino,
-                            (int)file.Flags);
+                        Logger.LogDebugDeferred("Host socket recvfrom would block (ino={Ino}, flags={Flags:X})", $"{Ino}{(int)file.Flags}");
                         return new RecvMessageResult(-(int)Errno.EAGAIN);
                     }
 
@@ -299,9 +297,9 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
     public async ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags)
     {
         var hostFlags = TranslateSendFlags(flags);
-        Logger.LogTrace(
+        Logger.LogTraceDeferred(
             "Host socket send enter ino={Ino} len={Len} flags=0x{Flags:X} fileFlags=0x{FileFlags:X} connected={Connected}",
-            Ino, buffer.Length, flags, (int)file.Flags, NativeSocket.Connected);
+            $"{Ino}{buffer.Length}{flags}{(int)file.Flags}{NativeSocket.Connected}");
 
         while (true)
         {
@@ -310,7 +308,7 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
             {
                 if (n > 0)
                     ClearReadyBits(PollEvents.POLLOUT);
-                Logger.LogTrace("Host socket send done ino={Ino} bytes={Bytes}", Ino, n);
+                Logger.LogTraceDeferred("Host socket send done ino={Ino} bytes={Bytes}", $"{Ino}{n}");
                 return n;
             }
 
@@ -319,8 +317,7 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                 ClearReadyBits(PollEvents.POLLOUT);
                 if (IsNonBlocking(file, flags))
                 {
-                    Logger.LogDebug("Host socket send would block (ino={Ino}, flags={Flags:X})", Ino,
-                        (int)file.Flags);
+                    Logger.LogDebugDeferred("Host socket send would block (ino={Ino}, flags={Flags:X})", $"{Ino}{(int)file.Flags}");
                     return -(int)Errno.EAGAIN;
                 }
 
@@ -365,8 +362,7 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                     ClearReadyBits(PollEvents.POLLOUT);
                     if (IsNonBlocking(file, flags))
                     {
-                        Logger.LogDebug("Host socket sendto would block (ino={Ino}, flags={Flags:X})", Ino,
-                            (int)file.Flags);
+                        Logger.LogDebugDeferred("Host socket sendto would block (ino={Ino}, flags={Flags:X})", $"{Ino}{(int)file.Flags}");
                         return -(int)Errno.EAGAIN;
                     }
 
@@ -429,10 +425,9 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
 
                 if ((file.Flags & FileFlags.O_NONBLOCK) != 0)
                 {
-                    Logger.LogDebug(
+                    Logger.LogDebugDeferred(
                         "Host socket connect in progress (ino={Ino}, flags={Flags:X}, endpoint={Endpoint})",
-                        Ino,
-                        (int)file.Flags, endpoint);
+                        $"{Ino}{(int)file.Flags}{endpoint}");
                     return -(int)Errno.EINPROGRESS;
                 }
             }
@@ -731,6 +726,9 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                     case LinuxConstants.SO_REUSEPORT:
                         // Windows has no Linux-style per-port socket distribution.
                         return -(int)Errno.ENOPROTOOPT;
+                    case GuestSocketMark.SO_MARK:
+                        // Stored guest-side only: host sockets reject SO_MARK without privileges.
+                        return GuestSocketMark.TrySet(task, optval, ref _guestMark);
                     case LinuxConstants.SO_RCVTIMEO:
                         if (optval.Length >= 8)
                         {
@@ -867,6 +865,8 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                         WriteTimevalMs(optval, _sendTimeoutMs);
                         written = 8;
                         return 0;
+                    case GuestSocketMark.SO_MARK:
+                        return GuestSocketMark.TryGet(optval, out written, _guestMark);
                     case LinuxConstants.SO_TYPE:
                         BinaryPrimitives.WriteInt32LittleEndian(optval, LinuxSocketType switch
                         {
@@ -874,6 +874,22 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
                             SocketType.Dgram => LinuxConstants.SOCK_DGRAM,
                             SocketType.Raw => LinuxConstants.SOCK_RAW,
                             SocketType.Seqpacket => LinuxConstants.SOCK_SEQPACKET,
+                            _ => 0
+                        });
+                        return 0;
+                    case LinuxConstants.SO_DOMAIN:
+                        BinaryPrimitives.WriteInt32LittleEndian(optval,
+                            HostAddressFamily == AddressFamily.InterNetworkV6
+                                ? LinuxConstants.AF_INET6
+                                : LinuxConstants.AF_INET);
+                        return 0;
+                    case LinuxConstants.SO_PROTOCOL:
+                        BinaryPrimitives.WriteInt32LittleEndian(optval, HostProtocolType switch
+                        {
+                            ProtocolType.Tcp => LinuxConstants.IPPROTO_TCP,
+                            ProtocolType.Udp => LinuxConstants.IPPROTO_UDP,
+                            ProtocolType.Icmp => LinuxConstants.IPPROTO_ICMP,
+                            ProtocolType.IcmpV6 => LinuxConstants.IPPROTO_ICMPV6,
                             _ => 0
                         });
                         return 0;
@@ -1222,6 +1238,15 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
 
     public int MapSocketError(SocketError err)
     {
+        return MapHostSocketError(err);
+    }
+
+    /// <summary>
+    ///     Maps a host <see cref="SocketError" /> to a negative guest errno. Shared with the
+    ///     private-mode egress bridge so both socket paths report identical errors.
+    /// </summary>
+    internal static int MapHostSocketError(SocketError err)
+    {
         return err switch
         {
             SocketError.Success => 0,
@@ -1303,8 +1328,8 @@ public sealed class HostSocketInode : Inode, IDispatcherWaitSource, IDispatcherE
     {
         if (bytes <= 0 || !Logger.IsEnabled(LogLevel.Trace)) return;
         var previewLen = Math.Min(bytes, 64);
-        Logger.LogTrace("Host socket {Op} ino={Ino} bytes={Bytes} preview={Preview}",
-            op, Ino, bytes, HexPreview(data[..previewLen]));
+        Logger.LogTraceDeferred("Host socket {Op} ino={Ino} bytes={Bytes} preview={Preview}",
+            $"{op}{Ino}{bytes}{HexPreview(data[..previewLen])}");
     }
 
     private static string HexPreview(ReadOnlySpan<byte> data)

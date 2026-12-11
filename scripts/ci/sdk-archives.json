@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "sdk_version": "12.0.100-alpha.1.26604.107",
+  "note": "Host SDK archives keyed by .NET runtime identifier. The macOS entry mirrors shared-toolchain.lock.json (role=sdk); the Linux and Windows entries exist so CI can install the same pinned nightly without actions/setup-dotnet. hashes were computed from ci.dot.net on 2026-12-11 and archives were integrity-tested.",
+  "archives": {
+    "osx-arm64": {
+      "file": "dotnet-sdk-12.0.100-alpha.1.26604.107-osx-arm64.tar.gz",
+      "url": "https://ci.dot.net/public/Sdk/12.0.100-alpha.1.26604.107/dotnet-sdk-12.0.100-alpha.1.26604.107-osx-arm64.tar.gz",
+      "sha256": "8b4a0ea069b1c8b849f02740f07bdeca69674cdb27bbceefddb9f61aed4b2574",
+      "size": 188277095
+    },
+    "linux-x64": {
+      "file": "dotnet-sdk-12.0.100-alpha.1.26604.107-linux-x64.tar.gz",
+      "url": "https://ci.dot.net/public/Sdk/12.0.100-alpha.1.26604.107/dotnet-sdk-12.0.100-alpha.1.26604.107-linux-x64.tar.gz",
+      "sha256": "c56fe46e4a09b76890e3a341148baea26f249e7577bb02ec74da15376f24f7a5",
+      "size": 199932845
+    },
+    "win-x64": {
+      "file": "dotnet-sdk-12.0.100-alpha.1.26604.107-win-x64.zip",
+      "url": "https://ci.dot.net/public/Sdk/12.0.100-alpha.1.26604.107/dotnet-sdk-12.0.100-alpha.1.26604.107-win-x64.zip",
+      "sha256": "ac6b9368c355f7257caa2acfcd85a858addc1cb5f5cec9358f93c9ac5b2d4a7a",
+      "size": 320141730
+    }
+  }
+}

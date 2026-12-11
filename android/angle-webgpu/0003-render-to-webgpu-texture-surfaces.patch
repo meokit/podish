@@ -1,0 +1,43 @@
+diff --git a/src/libANGLE/renderer/wgpu/SurfaceWgpu.cpp b/src/libANGLE/renderer/wgpu/SurfaceWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/SurfaceWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/SurfaceWgpu.cpp
+@@ -197,13 +197,15 @@
+                                               mColorAttachment.texture.toWgpuTextureFormat());
+         }
+
+-        if (config->depthStencilFormat != GL_NONE)
+-        {
+-            const webgpu::Format &webgpuFormat = displayWgpu->getFormat(config->depthStencilFormat);
+-            ANGLE_TRY(createDepthStencilAttachment(display, static_cast<uint32_t>(mWidth),
+-                                                   static_cast<uint32_t>(mHeight), webgpuFormat,
+-                                                   device, &mDepthStencilAttachment));
+-        }
++    }
++
++    const egl::Config *config = mState.config;
++    if (config->depthStencilFormat != GL_NONE)
++    {
++        const webgpu::Format &webgpuFormat = displayWgpu->getFormat(config->depthStencilFormat);
++        ANGLE_TRY(createDepthStencilAttachment(display, static_cast<uint32_t>(mWidth),
++                                               static_cast<uint32_t>(mHeight), webgpuFormat,
++                                               device, &mDepthStencilAttachment));
+     }
+
+     return angle::Result::Continue;
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_utils.cpp b/src/libANGLE/renderer/wgpu/wgpu_utils.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_utils.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_utils.cpp
+@@ -219,7 +219,12 @@
+         depthStencilAttachment.depthLoadOp       = packedDepthStencilAttachment.depthLoadOp;
+         depthStencilAttachment.depthStoreOp      = packedDepthStencilAttachment.depthStoreOp;
+         depthStencilAttachment.depthReadOnly     = packedDepthStencilAttachment.depthReadOnly;
+-        depthStencilAttachment.depthClearValue   = packedDepthStencilAttachment.depthClearValue;
++        // Emdawnwebgpu passes this member through WebIDL even for a load.
++        // WebIDL rejects Dawn's NaN sentinel for a restricted float.
++        depthStencilAttachment.depthClearValue =
++            packedDepthStencilAttachment.depthLoadOp == WGPULoadOp_Clear
++                ? packedDepthStencilAttachment.depthClearValue
++                : 0.0f;
+         depthStencilAttachment.stencilLoadOp     = packedDepthStencilAttachment.stencilLoadOp;
+         depthStencilAttachment.stencilStoreOp    = packedDepthStencilAttachment.stencilStoreOp;
+         depthStencilAttachment.stencilReadOnly   = packedDepthStencilAttachment.stencilReadOnly;

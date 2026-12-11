@@ -42,7 +42,8 @@ public readonly record struct DemandZeroPreparationStats(long Prepared, long Com
 
 public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwner
 {
-    private const int PooledSegmentBytes = 4 * 1024 * 1024;
+    // Maximum extent of a single pooled allocation (not a cross-allocation span).
+    internal const int PooledSegmentBytes = 4 * 1024 * 1024;
     private const int PooledSegmentPageCount = PooledSegmentBytes / LinuxConstants.PageSize;
     private const int PooledReleaseTokenCountsBitCount = 1;
     private const int PooledReleaseTokenSourceBitCount = 2;
@@ -324,6 +325,11 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
             ((countsTowardAnonymousAllocationTotals ? 1UL : 0UL) << PooledReleaseTokenCountsShift);
         return unchecked((long)rawToken);
     }
+
+    // A contiguous native span must stay inside a single pool allocation.
+    internal static bool SamePooledSegment(long firstToken, long secondToken)
+        => ((ulong)firstToken >> PooledReleaseTokenSegmentIdShift) ==
+           ((ulong)secondToken >> PooledReleaseTokenSegmentIdShift);
 
     private static PooledReleaseToken DecodePooledReleaseToken(long releaseToken)
     {

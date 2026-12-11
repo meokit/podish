@@ -10,6 +10,8 @@
   <Project Path="Podish.Cli/Podish.Cli.csproj" />
   <Project Path="Podish.Core/Podish.Core.csproj" />
   <Project Path="Podish.Core.Native/Podish.Core.Native.csproj" />
+  <Project Path="Podish.Logging.Generator/Podish.Logging.Generator.csproj" />
+
   <Project Path="Podish.Display/Podish.Display.csproj" />
   <Project Path="Podish.PjdFs/Podish.PjdFs.csproj" />
   <Project Path="Podish.PerfTools/Podish.PerfTools.csproj" />

@@ -42,7 +42,6 @@ ia32_test
 tests/test_safe_access
 Fiberish.X86/build_native
 Fiberish.Netstack/target/
-Fiberish.Netstack/Cargo.lock
 *.DotSettings.user
 tests/alpine-rootfs/
 tests/openssl/rootfs/
@@ -53,3 +52,10 @@ xcuserdata/
 Fiberish.Tests/TestResults/
 Fiberish.X86.Tests/TestResults/
 Podish.PerfTools.Tests/TestResults/
+dist/
+PodishApp/Resources/PodishRootfs/
+PodishApp/Resources/PodishGlesGuest/
+PodishApp/Resources/vulkan/
+PodishApp/Resources/vulkan-host-zink/
+PodishApp/Resources/gles/
+PodishApp/artifacts/

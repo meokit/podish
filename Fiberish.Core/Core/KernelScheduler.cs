@@ -17,6 +17,9 @@ namespace Fiberish.Core;
 public partial class KernelScheduler : IDisposable
 {
     private const int DefaultInstructionLimit = 10_000_000;
+    // The single browser worker also services timers and HTTP/SAB completions.
+    // Bound the instruction interval before other runnable tasks get a turn.
+    private const int BrowserAArch64InstructionLimit = 1_000_000;
     private const int InteractiveBurstBudget = 3;
     private const int InteractiveInstructionLimit = 250_000;
     private const int LatencySensitiveInstructionLimit = 1_000_000;
@@ -47,6 +50,8 @@ public partial class KernelScheduler : IDisposable
 
     private readonly Queue<FiberTask> _foregroundRunQueue = new();
     private readonly Queue<FiberTask> _runQueue = new();
+    // At most one guest slice can request this cooperative handoff.
+    private FiberTask? _deferredFutexWaker;
     private readonly Stopwatch _sw = Stopwatch.StartNew();
     private readonly KernelSyncContext _synchronizationContext;
     private readonly Dictionary<int, FiberTask> _tasks = [];
@@ -56,6 +61,11 @@ public partial class KernelScheduler : IDisposable
     private int _engineInitReaperEnabled;
     private int _initPid;
     private bool _isInsideRunLoop = true;
+    private int _synchronousRunDepth;
+#if PODISH_BROWSER_SYNC
+    private bool _synchronousBrowserHostRun;
+#endif
+    private int _cooperativeHostOperations;
     private int _nextTaskId;
     private int _ownerThreadId;
     private long _runStartTick;
@@ -69,6 +79,7 @@ public partial class KernelScheduler : IDisposable
 
     public KernelScheduler()
     {
+        MonotonicClock.Initialize();
         _synchronizationContext = new KernelSyncContext(this);
     }
 
@@ -111,6 +122,8 @@ public partial class KernelScheduler : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
+        if (OwnsBrowserHostOperations || _cooperativeHostOperations != 0)
+            throw new InvalidOperationException("Stop and await cooperative host operations before disposing the scheduler.");
         _disposed = true;
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
         ReleaseGuestRoundStop();
@@ -325,6 +338,15 @@ public partial class KernelScheduler : IDisposable
         AssertSchedulerThread();
         if (process.MemoryReleased) return true;
 
+        // The before/after diagnostic must snapshot across the release, so keep
+        // one guard around its preparation rather than computing it unconditionally.
+        if (!Logger.IsEnabled(LogLevel.Debug))
+        {
+            process.Mem.ReleaseSharedRef(engine);
+            process.MemoryReleased = true;
+            return true;
+        }
+
         var beforeBytes = process.Mem.MemoryContext.GetTotalTrackedBytes();
         var beforeByClass = process.Mem.MemoryContext.GetAllocationClassStatsSummary();
         var (cowFirstBefore, cowReplaceBefore) = VMAManager.GetCowAllocationCounters();
@@ -334,15 +356,13 @@ public partial class KernelScheduler : IDisposable
         var afterBytes = process.Mem.MemoryContext.GetTotalTrackedBytes();
         var afterByClass = process.Mem.MemoryContext.GetAllocationClassStatsSummary();
         var (cowFirstAfter, cowReplaceAfter) = VMAManager.GetCowAllocationCounters();
-        Logger.LogDebug(
+        Logger.LogDebugDeferred(
             "[MemRelease] PID={Pid} released VM pages bytesBefore={BeforeBytes} bytesAfter={AfterBytes} " +
             "classesBefore=[{BeforeByClass}] classesAfter=[{AfterByClass}] " +
             "refsBefore={RefsBefore} refsAfter={RefsAfter} " +
             "cowCountersBefore=first:{CowFirstBefore},replace:{CowReplaceBefore} " +
             "cowCountersAfter=first:{CowFirstAfter},replace:{CowReplaceAfter}",
-            process.TGID, beforeBytes, afterBytes, beforeByClass, afterByClass,
-            refsBefore, refsAfter,
-            cowFirstBefore, cowReplaceBefore, cowFirstAfter, cowReplaceAfter);
+            $"{process.TGID}{beforeBytes}{afterBytes}{beforeByClass}{afterByClass}{refsBefore}{refsAfter}{cowFirstBefore}{cowReplaceBefore}{cowFirstAfter}{cowReplaceAfter}");
         return true;
     }
 
@@ -654,6 +674,14 @@ public partial class KernelScheduler : IDisposable
         if (task.IsRetiring)
             return;
 
+        // A signal or another event may encounter the just-yielded waker
+        // during the ingress drain. Keep its one pending admission deferred.
+        if (ReferenceEquals(_deferredFutexWaker, task))
+        {
+            task.Status = FiberTaskStatus.Ready;
+            return;
+        }
+
 #if FIBER_AARCH64_SMP
         if (_soloAArch64Engine is { } engine && !ReferenceEquals(engine, task.CPU) && task.CPU.IsAArch64)
             engine.Yield();
@@ -672,9 +700,9 @@ public partial class KernelScheduler : IDisposable
 
             if (!RunQueueContainsTask(task))
             {
-                Logger.LogWarning(
+                Logger.LogWarningDeferred(
                     "Ready-queue token state drift detected for TID={Tid}: IsReadyQueued=true but task missing from run queue. Re-enqueuing.",
-                    task.TID);
+                    $"{task.TID}");
                 EnqueueReadyTask(task);
                 AssertReadyQueueInvariant(task, "EnqueueTask.repair");
                 EnqueueWake();
@@ -698,6 +726,9 @@ public partial class KernelScheduler : IDisposable
 
     private void EnqueueReadyTask(FiberTask task)
     {
+#if PODISH_BOOT_PROFILE
+        task.BootProfileReadySince = Stopwatch.GetTimestamp();
+#endif
         if (ShouldUseForegroundQueue(task))
             _foregroundRunQueue.Enqueue(task);
         else
@@ -773,6 +804,23 @@ public partial class KernelScheduler : IDisposable
         EnqueueTask(task);
     }
 
+    internal void DeferFutexWaker(FiberTask task)
+    {
+        AssertSchedulerThread();
+        Debug.Assert(_deferredFutexWaker == null);
+        _deferredFutexWaker = task;
+    }
+
+    private void AdmitDeferredFutexWaker()
+    {
+        var task = _deferredFutexWaker;
+        _deferredFutexWaker = null;
+        // Do not resurrect a thread that stopped or retired while callbacks
+        // were being processed.
+        if (task is { Status: FiberTaskStatus.Ready })
+            EnqueueTask(task);
+    }
+
     public void ScheduleFromAnyThread(FiberTask task)
     {
         if (IsSchedulerThread)
@@ -846,6 +894,14 @@ public partial class KernelScheduler : IDisposable
         ScheduleFromAnyThread(action, context, urgent);
     }
 
+    internal void CompleteAsyncSyscall(FiberTask task, long generation)
+    {
+        if (IsSchedulerThread && CurrentTask == task)
+            task.CompletePendingSyscall(generation);
+        else
+            EnqueueWorkItem(SchedulerWorkItem.CompleteAsyncSyscall(task, generation));
+    }
+
     public void Schedule(Action continuation, FiberTask? context = null)
     {
         if (IsSchedulerThread)
@@ -873,14 +929,14 @@ public partial class KernelScheduler : IDisposable
             EnqueueWorkItem(item);
     }
 
-    internal void WakeTask(FiberTask task, FiberTask.WaitToken token, WakeReason reason, Action continuation)
+    internal void WakeTask(FiberTask task, FiberTask.WaitToken token, WakeReason reason, Action continuation, bool urgent = false)
     {
         if (IsSchedulerThread)
         {
             if (task.TrySetWaitReason(token, reason, false))
             {
                 NoteInteractiveWake(task);
-                ScheduleContinuation(continuation, task);
+                ScheduleContinuation(continuation, task, urgent);
             }
             return;
         }
@@ -890,12 +946,12 @@ public partial class KernelScheduler : IDisposable
             if (task.TrySetWaitReason(token, reason, false))
             {
                 NoteInteractiveWake(task);
-                ScheduleContinuation(continuation, task);
+                ScheduleContinuation(continuation, task, urgent);
             }
-        }, task, IsForegroundTask(task));
+        }, task, urgent || IsForegroundTask(task));
     }
 
-    internal void ScheduleContinuation(Action continuation, FiberTask task)
+    internal void ScheduleContinuation(Action continuation, FiberTask task, bool urgent = false)
     {
         if (task.IsRetiring)
             return;
@@ -903,7 +959,7 @@ public partial class KernelScheduler : IDisposable
         // Wait/awaiter continuations are scheduler-thread callbacks associated with a task
         // context, not guest instruction slices. Run them through the ingress FIFO so they
         // preserve event order without mutating the task's runnable-slice state machine.
-        Schedule(continuation, task, ShouldScheduleUrgent(task));
+        Schedule(continuation, task, urgent || ShouldScheduleUrgent(task));
     }
 
     internal void PostSynchronizationContext(SendOrPostCallback callback, object? state, FiberTask? context)
@@ -930,6 +986,11 @@ public partial class KernelScheduler : IDisposable
         return CurrentTask;
     }
 
+    // Completion observers are lifetime bookkeeping rather than guest-task
+    // continuations. The scheduler-wide context remains deliverable even
+    // when the observed guest task is retiring.
+    internal SynchronizationContext AsyncSyscallCompletionContext => _synchronizationContext;
+
     private SynchronizationContext GetSynchronizationContextFor(FiberTask? task)
     {
         return task?.GetOrCreateSynchronizationContext() ?? _synchronizationContext;
@@ -951,12 +1012,9 @@ public partial class KernelScheduler : IDisposable
         var earliestTick = _timerSystem.CurrentTick + 1;
         if (targetTick < earliestTick) targetTick = earliestTick;
 
-        if (Logger.IsEnabled(LogLevel.Trace))
-        {
-            Logger.LogTrace(
-                "[Scheduler] ScheduleTimer delayMs={DelayMs} currentTick={CurrentTick} elapsedMs={ElapsedMs} targetTick={TargetTick}",
-                delayMs, _timerSystem.CurrentTick, elapsedMs, targetTick);
-        }
+        Logger.LogTraceDeferred(
+            "[Scheduler] ScheduleTimer delayMs={DelayMs} currentTick={CurrentTick} elapsedMs={ElapsedMs} targetTick={TargetTick}",
+            $"{delayMs}{_timerSystem.CurrentTick}{elapsedMs}{targetTick}");
         var timer = _timerSystem.ScheduleAbsolute(targetTick, callback);
         // If this timer is the new earliest one, or if we were sleeping, we should wake up
         // to re-evaluate our wait time.
@@ -975,13 +1033,53 @@ public partial class KernelScheduler : IDisposable
     [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
     private static extern uint TimeEndPeriod(uint uMilliseconds);
 
-    public void Run(long maxTicks = -1)
+    public void Run(long maxTicks = -1) => Run(maxTicks, OperatingSystem.IsBrowser());
+
+    internal void Run(long maxTicks, bool pollBrowserHost)
+    {
+        // Preserve the established owner-thread synchronous nested runs.
+        Interlocked.Increment(ref _synchronousRunDepth);
+        try
+        {
+            RunLoop(maxTicks, pollBrowserHost);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _synchronousRunDepth);
+        }
+    }
+
+#if PODISH_BROWSER_SYNC
+    internal bool OwnsBrowserHostOperations => _synchronousBrowserHostRun;
+#else
+    internal bool OwnsBrowserHostOperations => false;
+#endif
+    internal void BeginCooperativeHostOperation()
+    {
+        AssertSchedulerThread();
+        if (!OwnsBrowserHostOperations)
+            throw new InvalidOperationException("No active owned browser host run.");
+        ++_cooperativeHostOperations;
+    }
+
+    internal void EndCooperativeHostOperation()
+    {
+        AssertSchedulerThread();
+        if (_cooperativeHostOperations <= 0)
+            throw new InvalidOperationException("Unbalanced host operation.");
+        --_cooperativeHostOperations;
+    }
+
+    private void RunLoop(long maxTicks, bool pollBrowserHost)
     {
         BindOwnerThreadIfNeeded();
         var previousSyncContext = SynchronizationContext.Current;
         SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
         Logger.LogInformation("KernelScheduler started.");
         var exitReason = "running=false";
+#if PODISH_BOOT_PROFILE
+        var bootProfile = new BootProfile();
+#endif
 
         var startTick = _timerSystem.CurrentTick;
         _runStartTick = startTick;
@@ -1003,26 +1101,70 @@ public partial class KernelScheduler : IDisposable
 #endif
         try
         {
-            while (Running)
+            while (Running || (OwnsBrowserHostOperations && _cooperativeHostOperations != 0))
             {
                 _isInsideRunLoop = true;
+#if PODISH_BOOT_PROFILE
+                bootProfile.ReportIfDue(this);
+#endif
 
                 // Advance timer to current physical time (in ms)
-                var nowMs = startTick + _sw.ElapsedMilliseconds;
-                _timerSystem.Advance(nowMs);
-                if (OperatingSystem.IsBrowser())
-                    BrowserSchedulerHostBridge.PollHttpRpc();
+#if PODISH_BROWSER_SYNC
+                bool hostWake = false;
+#endif
+                if (!OwnsBrowserHostOperations || Running)
+                {
+                    var nowMs = startTick + _sw.ElapsedMilliseconds;
+                    _timerSystem.Advance(nowMs);
+                    // Browser SAB ingress must also make progress while guest tasks remain runnable.
+                    if (pollBrowserHost && (!OwnsBrowserHostOperations || Running))
+#if PODISH_BROWSER_SYNC
+                        hostWake = BrowserSchedulerHostBridge.PollPendingInterrupts(_synchronousBrowserHostRun && HasSynchronousHostReplies);
+#else
+                        BrowserSchedulerHostBridge.PollPendingInterrupts();
+#endif
+                }
+#if PODISH_BROWSER_SYNC
+                if (_synchronousBrowserHostRun && HasSynchronousHostReplies &&
+                    (hostWake || !Running || _sw.ElapsedMilliseconds >= _nextSynchronousHostPoll))
+                    PollSynchronousHostReplies();
+#endif
 
                 if (maxTicks > 0 && CurrentTick >= maxTicks)
                 {
                     Logger.LogWarning("KernelScheduler reached max ticks limit. Stopping.");
                     exitReason = "max-ticks";
-                    break;
+                    if (!OwnsBrowserHostOperations || _cooperativeHostOperations == 0) break;
+                    // An opted-in host operation owns resources until actual
+                    // completion. Do not dispatch new guest work after stop.
+                    Running = false;
+                    maxTicks = -1;
+                }
+
+                if (!Running && OwnsBrowserHostOperations)
+                {
+                    // Drain scheduler-owned completion callbacks, but never
+                    // dispatch another guest instruction after a stop.
+                    DrainEventsWithBudget(int.MaxValue);
+                    if (_cooperativeHostOperations == 0) break;
+                    _isInsideRunLoop = false;
+#if PODISH_BROWSER_SYNC
+                    if (!HasPendingHostCallbackWork)
+                        BrowserSchedulerHostBridge.WaitForEvent(_synchronousHostWaitMs);
+#endif
+                    continue;
                 }
 
                 // 0. Process Continuations (High Priority)
-                var hadRunnableTasks = _foregroundRunQueue.Count > 0 || _runQueue.Count > 0;
+                var hadRunnableTasks = _foregroundRunQueue.Count > 0 || _runQueue.Count > 0 ||
+                                       _deferredFutexWaker != null;
                 var drainedEvents = DrainEventsWithBudget(hadRunnableTasks ? RunQueueDrainEventBudget : int.MaxValue);
+                // A successful futex wake posts completion callbacks before
+                // the unlocker's slice ends. Admit that unlocker only after
+                // the normal bounded callback drain: completed waiters get
+                // normal ready-queue admission ahead of it, not a priority
+                // boost or a synthetic wake.
+                AdmitDeferredFutexWaker();
 
                 // 1. Process Timers & Wait
                 if (_foregroundRunQueue.Count == 0 && _runQueue.Count == 0 && !drainedEvents)
@@ -1031,7 +1173,7 @@ public partial class KernelScheduler : IDisposable
                     ValidateSchedulerState();
 
                     var (anyAlive, anyWaiting) = GetTaskLiveness();
-                    if (!anyAlive)
+                    if (!anyAlive && _cooperativeHostOperations == 0)
                     {
                         Logger.LogInformation("No active tasks. Exiting loop.");
                         Running = false;
@@ -1042,7 +1184,7 @@ public partial class KernelScheduler : IDisposable
                     // Calculate wait time
                     var nextTick = _timerSystem.GetNextIdleExpiration();
                     var elapsedMs = _sw.Elapsed.TotalMilliseconds;
-                    var infiniteWait = !nextTick.HasValue && anyWaiting;
+                    var infiniteWait = !nextTick.HasValue && (anyWaiting || _cooperativeHostOperations != 0);
                     var waitTimeMs = 0.5;
                     if (nextTick.HasValue)
                     {
@@ -1062,7 +1204,24 @@ public partial class KernelScheduler : IDisposable
                     }
 
                     _isInsideRunLoop = false;
+#if PODISH_BOOT_PROFILE
+                    var waitStart = Stopwatch.GetTimestamp();
+#endif
+#if PODISH_BROWSER_SYNC
+                    if (_synchronousBrowserHostRun && HasSynchronousHostReplies)
+                    {
+                        waitTimeMs = infiniteWait ? _synchronousHostWaitMs : Math.Min(waitTimeMs, _synchronousHostWaitMs);
+                        infiniteWait = false;
+                    }
+#endif
                     WaitForEvent(waitTimeMs, infiniteWait);
+#if PODISH_BROWSER_SYNC
+                    if (_synchronousBrowserHostRun && HasSynchronousHostReplies)
+                        _nextSynchronousHostPoll = 0; // idle wait may have consumed the IRQ
+#endif
+#if PODISH_BOOT_PROFILE
+                    bootProfile.RecordIdle(waitStart);
+#endif
                     continue;
                 }
 
@@ -1117,8 +1276,17 @@ public partial class KernelScheduler : IDisposable
                             ? InteractiveInstructionLimit
                             : HasForegroundLatencyGrace
                                 ? LatencySensitiveInstructionLimit
-                                : DefaultInstructionLimit;
+                                : OperatingSystem.IsBrowser() && task.CPU.IsAArch64
+                                    ? BrowserAArch64InstructionLimit
+                                    : DefaultInstructionLimit;
+#if PODISH_BOOT_PROFILE
+                        var sliceStart = Stopwatch.GetTimestamp();
+                        var readySince = task.BootProfileReadySince;
+#endif
                         task.RunSlice(instructionLimit);
+#if PODISH_BOOT_PROFILE
+                        bootProfile.RecordSlice(task, sliceStart, readySince);
+#endif
                     }
                     finally
                     {
@@ -1147,6 +1315,7 @@ public partial class KernelScheduler : IDisposable
         }
         finally
         {
+            AdmitDeferredFutexWaker();
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
             virtualCpus?.Dispose();
             ReleaseGuestRoundStop();
@@ -1163,8 +1332,7 @@ public partial class KernelScheduler : IDisposable
             }
 
             SynchronizationContext.SetSynchronizationContext(previousSyncContext);
-            Logger.LogInformation("KernelScheduler stopped. reason={Reason} running={Running} tick={Tick}", exitReason,
-                Running, CurrentTick);
+            Logger.LogInformationDeferred("KernelScheduler stopped. reason={Reason} running={Running} tick={Tick}", $"{exitReason}{Running}{CurrentTick}");
         }
     }
 
@@ -1293,7 +1461,7 @@ public partial class KernelScheduler : IDisposable
 
     private bool HasPendingWakeWork()
     {
-        return _foregroundRunQueue.Count > 0 || _runQueue.Count > 0 ||
+        return _foregroundRunQueue.Count > 0 || _runQueue.Count > 0 || _deferredFutexWaker != null ||
                _events.Reader.TryPeek(out _) || _urgentEvents.Reader.TryPeek(out _);
     }
 
@@ -1336,6 +1504,9 @@ public partial class KernelScheduler : IDisposable
                         item.SendRequest?.SetCompleted();
                     }
 
+                    break;
+                case SchedulerWorkItemKind.CompleteAsyncSyscall:
+                    item.Task?.CompletePendingSyscall(item.AsyncSyscallGeneration);
                     break;
                 case SchedulerWorkItemKind.FinalizeTaskRetirement:
                     item.Task?.TryFinalizeTaskRetirement();

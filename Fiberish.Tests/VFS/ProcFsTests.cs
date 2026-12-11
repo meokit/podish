@@ -111,6 +111,37 @@ public class ProcFsTests
         Assert.Equal(originalRefs + 1, ns.RefCount);
     }
 
+    [Fact]
+    public void Mountinfo_ReportsDistinctParentsForSharedDentryAliases()
+    {
+        using var runtime = CreateTmpfsProcRuntime();
+        var task = AttachTaskContext(runtime, 0, true);
+        var sm = runtime.Syscalls;
+        foreach (var path in new[] { "/mnt", "/mnt/user", "/mnt/user/child", "/storage", "/media" })
+            EnsureDirectory(sm, path);
+        PathLocation Walk(string path) => sm.PathWalkWithFlags(path, LookupFlags.FollowSymlink);
+        var alias = Walk("/mnt/user").Mount!.Clone(Walk("/mnt/user").Dentry);
+        Assert.Equal(0, sm.AttachDetachedMount(alias, Walk("/storage")));
+        var first = Walk("/storage/child");
+        var second = Walk("/mnt/user/child");
+        Assert.Same(first.Dentry, second.Dentry);
+        var source = Walk("/media");
+        var firstMount = source.Mount!.Clone(source.Dentry);
+        var secondMount = source.Mount.Clone(source.Dentry);
+        Assert.Equal(0, sm.AttachDetachedMount(firstMount, first));
+        Assert.Equal(0, sm.AttachDetachedMount(secondMount, second));
+        using var file = new LinuxFile(Walk("/proc/self/mountinfo"), FileFlags.O_RDONLY);
+        BindTaskContext(file, task);
+        var data = new byte[4096];
+        var n = file.OpenedInode!.ReadToHost(task, file, data, 0);
+        Assert.True(n > 0);
+        var lines = Encoding.UTF8.GetString(data, 0, n).Split('\n');
+        Assert.Contains(lines, line => line.StartsWith($"{firstMount.Id} {first.Mount!.Id} ") &&
+                                       line.Split(' ')[4] == "/storage/child");
+        Assert.Contains(lines, line => line.StartsWith($"{secondMount.Id} {second.Mount!.Id} ") &&
+                                       line.Split(' ')[4] == "/mnt/user/child");
+    }
+
     private static Mount MountPollTmpfs(SyscallManager sm)
     {
         EnsureDirectory(sm, "/poll-mount");
@@ -238,6 +269,48 @@ public class ProcFsTests
         Assert.Contains("Pid:\t4242", statusText);
         Assert.StartsWith("4242 (process) R 1 4242 4242", statText);
         Assert.Equal(string.Empty, cmdlineText);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcStatus_ReportsCredentialsForAnUnprivilegedReader(bool threadStatus)
+    {
+        using var runtime = CreateTmpfsProcRuntime();
+        var task = AttachTaskContext(runtime, 2000, grantCapSysAdmin: false);
+        var process = task.Process;
+        process.EUID = 2001;
+        process.SUID = 2002;
+        process.FSUID = 2003;
+        process.GID = 3000;
+        process.EGID = 3001;
+        process.SGID = 3002;
+        process.FSGID = 3003;
+
+        const uint pathAddress = 0x10000;
+        const uint bufferAddress = 0x11000;
+        MapUserPage(runtime, pathAddress);
+        MapUserPage(runtime, bufferAddress);
+        var path = threadStatus
+            ? $"/proc/{process.TGID}/task/{task.TID}/status"
+            : $"/proc/{process.TGID}/status";
+        WriteCString(runtime, pathAddress, path);
+        var fd = await CallSyscall(runtime.Syscalls, "SysOpen", pathAddress, (uint)FileFlags.O_RDONLY);
+        Assert.True(fd >= 0);
+        try
+        {
+            var length = await CallSyscall(runtime.Syscalls, "SysRead", (uint)fd, (ulong)bufferAddress, 512u);
+            Assert.InRange(length, 1, 512);
+            var bytes = new byte[length];
+            Assert.True(runtime.Engine.CopyFromUser(bufferAddress, bytes));
+            var status = Encoding.UTF8.GetString(bytes);
+            Assert.Contains("\nUid:\t2000\t2001\t2002\t2003\n", status);
+            Assert.Contains("\nGid:\t3000\t3001\t3002\t3003\n", status);
+        }
+        finally
+        {
+            Assert.Equal(0, await CallSyscall(runtime.Syscalls, "SysClose", (uint)fd));
+        }
     }
 
     [Fact]

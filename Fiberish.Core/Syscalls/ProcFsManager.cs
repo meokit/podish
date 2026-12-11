@@ -75,7 +75,8 @@ public static class ProcFsManager
             'X' => "X (dead)",
             _ => "R (running)"
         };
-        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{task.TID}\nPPid:\t{process.PPID}\nTracerPid:\t{task.Ptrace?.Tracer.TID ?? 0}\n";
+        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{task.TID}\nPPid:\t{process.PPID}\nTracerPid:\t{task.Ptrace?.Tracer.TID ?? 0}\n" +
+               FormatStatusCredentials(process) + FormatStatusSecurity(process, task);
     }
 
     public static void OnProcessStart(SyscallManager sm, Process process)
@@ -133,8 +134,35 @@ public static class ProcFsManager
                 lockedKb += vmaKb;
         }
 
-        var tracerPid = process.Threads.FirstOrDefault(t => t.TID == process.TGID)?.Ptrace?.Tracer.TID ?? 0;
-        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{process.TGID}\nPPid:\t{process.PPID}\nTracerPid:\t{tracerPid}\nVmSize:\t{vmSizeKb,8} kB\nVmLck:\t{lockedKb,8} kB\nVmRSS:\t{vmRssKb,8} kB\n";
+        var leader = process.Threads.FirstOrDefault(t => t.TID == process.TGID);
+        var tracerPid = leader?.Ptrace?.Tracer.TID ?? 0;
+        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{process.TGID}\nPPid:\t{process.PPID}\nTracerPid:\t{tracerPid}\n" +
+               FormatStatusCredentials(process) + FormatStatusSecurity(process, leader) +
+               $"VmSize:\t{vmSizeKb,8} kB\nVmLck:\t{lockedKb,8} kB\nVmRSS:\t{vmRssKb,8} kB\n";
+    }
+
+    private static string FormatStatusCredentials(Process process) =>
+        $"Uid:\t{(uint)process.UID}\t{(uint)process.EUID}\t{(uint)process.SUID}\t{(uint)process.FSUID}\n" +
+        $"Gid:\t{(uint)process.GID}\t{(uint)process.EGID}\t{(uint)process.SGID}\t{(uint)process.FSGID}\n";
+
+    private static string FormatStatusSecurity(Process process, FiberTask? task)
+    {
+        static ulong Mask(uint[] words) => ((ulong)words[1] << 32) | words[0];
+        var status =
+            $"CapInh:\t{Mask(process.CapInheritable):x16}\n" +
+            $"CapPrm:\t{Mask(process.CapPermitted):x16}\n" +
+            $"CapEff:\t{Mask(process.CapEffective):x16}\n" +
+            $"CapBnd:\t{Mask(process.CapBounding):x16}\n" +
+            $"NoNewPrivs:\t{(process.NoNewPrivs ? 1 : 0)}\n";
+        // Ambient capabilities are not implemented; do not advertise a
+        // fabricated capability set. Live tasks have actual filter state.
+        if (task != null)
+        {
+            int count = 0;
+            for (var filter = task.SeccompFilters; filter != null; filter = filter.Previous) count++;
+            status += $"Seccomp:\t{(count == 0 ? 0 : 2)}\nSeccomp_filters:\t{count}\n";
+        }
+        return status;
     }
 
     public static string GenerateCmdline(Process process)
@@ -167,9 +195,10 @@ public static class ProcFsManager
         var stime = SyscallManager.NanosecondsToUserClockTicks(selfCpu.SystemNs);
         var cutime = SyscallManager.NanosecondsToUserClockTicks(childrenCpu.UserNs);
         var cstime = SyscallManager.NanosecondsToUserClockTicks(childrenCpu.SystemNs);
+        var startStack = process.Mem.Layout?.InitialStackPointer ?? 0;
 
         return
-            $"{process.TGID} ({process.Comm}) {stateChar} {process.PPID} {process.PGID} {process.SID} {ttyNr} {tpgid} 0 0 0 0 0 {utime} {stime} {cutime} {cstime} 0 0 {process.Threads.Count} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0";
+            $"{process.TGID} ({process.Comm}) {stateChar} {process.PPID} {process.PGID} {process.SID} {ttyNr} {tpgid} 0 0 0 0 0 {utime} {stime} {cutime} {cstime} 0 0 {process.Threads.Count} 0 0 0 0 0 0 0 {startStack} 0 0 0 0 0 0 0 0 0 0 0 0";
     }
 
     public static string GenerateMounts(SyscallManager? sm)
@@ -334,7 +363,7 @@ public static class ProcFsManager
         var processes = scheduler?.GetProcessesSnapshot() ?? [];
         var running = processes.Count(p => p.State == ProcessState.Running);
         var total = processes.Count;
-        var uptimeSeconds = (scheduler?.CurrentTick ?? 0) / 1000;
+        var uptimeSeconds = MonotonicClock.Milliseconds / 1000;
         var btime = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - uptimeSeconds;
         var count = scheduler?.GetVirtualCpuCount(isAArch64) ?? 1;
 
@@ -353,7 +382,7 @@ public static class ProcFsManager
 
     public static string GenerateUptime(KernelScheduler? scheduler)
     {
-        var seconds = Math.Max(0, (scheduler?.CurrentTick ?? 0) / 1000.0);
+        var seconds = MonotonicClock.Milliseconds / 1000.0;
         return $"{seconds:F2} {seconds:F2}\n";
     }
 

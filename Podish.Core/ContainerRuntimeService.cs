@@ -29,6 +29,7 @@ public sealed class ContainerRunRequest
 
     public required string RootfsPath { get; init; }
     public Func<DeviceNumberManager, SuperBlock>? RootFileSystemFactory { get; init; }
+    internal Func<KernelRuntime, SuperBlock>? RuntimeRootFileSystemFactory { get; init; }
     public string Hostname { get; init; } = string.Empty;
     public string? ContainerName { get; init; }
     public NetworkMode NetworkMode { get; init; } = NetworkMode.Host;
@@ -36,6 +37,11 @@ public sealed class ContainerRunRequest
     public string[] ExeArgs { get; init; } = Array.Empty<string>();
     public string? WorkingDir { get; init; }
     public string[] Volumes { get; init; } = Array.Empty<string>();
+    public string? DataVolume { get; init; }
+    public string DataVolumeFormat { get; init; } = "silkfs";
+    public long? DataQuotaBytes { get; init; }
+    public string[] TmpfsMounts { get; init; } = [];
+    public ContainerFileSystemMount[] FileSystemMounts { get; init; } = [];
     public string[] GuestEnvs { get; init; } = Array.Empty<string>();
     public string[] DnsServers { get; init; } = Array.Empty<string>();
     public string? User { get; init; }
@@ -65,10 +71,19 @@ public sealed class ContainerRunRequest
     public FramebufferDevice? Framebuffer { get; init; }
     public bool EnableGles { get; init; }
     public bool EnableKmsDrm { get; init; }
+    public bool UseGuestKmsLibraries { get; init; }
+    public bool EnableAndroidBinder { get; init; }
+    public bool EnableSharedGpuBacking { get; init; }
     public KmsEglWindow? KmsWindow { get; init; }
     public VirtualConsoleInput? KmsInput { get; init; }
     public VirtualDrmScanout? CompositorScanout { get; init; }
     internal KmsEglOutput? CompositorTextures { get; init; }
+    public string? AngleLibraryDirectory { get; init; }
+    public string? GlesGuestLibraryDirectory { get; init; }
+    public bool MountRunTmpfs { get; init; }
+    public int RunTmpfsUid { get; init; }
+    public int RunTmpfsGid { get; init; }
+    public int RunTmpfsMode { get; init; } = 0x41FF;
     public ushort? TerminalRows { get; init; }
     public ushort? TerminalCols { get; init; }
     public Action<KernelRuntime, KernelScheduler, UTSNamespace?, int>? ConfigureVirtualDaemons { get; init; }
@@ -81,11 +96,27 @@ public enum ContainerFileSystemBackend
     Tmpfs,
     Silkfs,
     OverlayTmpfs,
-    OverlaySilkfs
+    OverlaySilkfs,
+    Layerfs
 }
 
 public sealed class ContainerRuntimeService
 {
+    // Opt-in for the source-built mandatory-filter image: Native takes it from the
+    // host environment, the Browser worker from a page query (?strictIdentityCaps=1)
+    // that sets the same variable. The page-level form belongs to the visitor's own
+    // guest, grants no host capability, and is not an image or APK property.
+    internal static bool StrictIdentityCapabilitiesEnabled =>
+        Environment.GetEnvironmentVariable("PODISH_ANDROID_STRICT_IDENTITY_CAPS") == "1";
+
+    // The delegation is only meaningful for a guest that also enables the Android
+    // service set: CredentialService.InitializeCredentials ANDs the two again
+    // (`androidServices && strictIdentityCapabilities`). Keep the conjunction here
+    // too so a future caller that reads the resolved property directly cannot
+    // silently drop the binder constraint.
+    internal static bool StrictIdentityCapabilitiesFor(bool androidBinder) =>
+        androidBinder && StrictIdentityCapabilitiesEnabled;
+
     private readonly ILogger _logger;
     private readonly ILoggerFactory _loggerFactory;
     private readonly Func<IPortForwardManager> _portForwardManagerFactory;
@@ -108,13 +139,15 @@ public sealed class ContainerRuntimeService
     public async Task<int> RunAsync(ContainerRunRequest request)
     {
         await Task.CompletedTask;
-        using var memoryContext = new MemoryRuntimeContext();
+        using var memoryContext = new MemoryRuntimeContext { UseAndroidAddressLayout = request.EnableAndroidBinder };
 
         var scheduler = new KernelScheduler(request.AArch64VirtualCpuCount);
         scheduler.LoggerFactory = _loggerFactory;
 
         TtyDiscipline? ttyDiag = null;
         KernelRuntime? runtime = null;
+        IDisposable? immutableLayerProvider = null;
+        IDisposable? dataVolumeLease = null;
         Stream? stdinStream = null;
         CancellationTokenSource? inputCts = null;
         Task? inputTask = null;
@@ -223,18 +256,21 @@ public sealed class ContainerRuntimeService
 
         INetworkBackend? networkBackend = null;
         ContainerNetworkContext? networkContext = null;
-        var effectiveNetworkMode = OperatingSystem.IsBrowser() && request.NetworkMode == NetworkMode.Private
-            ? NetworkMode.Host
-            : request.NetworkMode;
+        IDisposable? browserTunnel = null;
+        var effectiveNetworkMode = request.NetworkMode;
         var actualExe = string.IsNullOrEmpty(request.Exe)
             ? ContainerLaunchSpecResolver.DefaultShellPath
             : request.Exe;
         var initProcessStarted = false;
         var startupPhase = "bootstrap";
         AngleDevice? gles = null;
+#if PODISH_NATIVE_VULKAN
+        DirectVulkanDevice? directVulkan = null;
+#endif
         try
         {
-            if (request.RootFileSystemFactory == null && !Directory.Exists(request.RootfsPath))
+            var hasRootFileSystemFactory = request.RuntimeRootFileSystemFactory != null || request.RootFileSystemFactory != null;
+            if (!hasRootFileSystemFactory && !Directory.Exists(request.RootfsPath))
             {
                 Console.Error.WriteLine($"[Podish Error] RootFS path not found: {request.RootfsPath}");
                 request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit",
@@ -274,7 +310,8 @@ public sealed class ContainerRuntimeService
             runtime.EnableGuestStatsCollection = !string.IsNullOrWhiteSpace(request.GuestStatsExportDir);
 
             if (effectiveNetworkMode == NetworkMode.Private)
-                networkBackend = new PrivateNetworkBackend(new DummySwitch());
+                networkBackend = new PrivateNetworkBackend(new DummySwitch(), OperatingSystem.IsBrowser()
+                    ? NetworkNamespaceTransport.Tunnel : NetworkNamespaceTransport.Nat);
             else
                 networkBackend = new HostNetworkBackend();
 
@@ -282,26 +319,65 @@ public sealed class ContainerRuntimeService
             {
                 networkContext = networkBackend.CreateContainerNetwork(new ContainerNetworkSpec
                     { ContainerId = request.ContainerId });
-                if (publishedPorts.Count > 0)
+                if (networkContext.Namespace.Transport == NetworkNamespaceTransport.Nat)
                 {
-                    _portForwardManager ??= _portForwardManagerFactory();
-                    _portForwardManager.Start(networkContext, publishedPorts);
+                    ConfigureAndroidPrivateEgress(networkContext.Namespace.EgressPolicy,
+                        request.EnableAndroidBinder);
+                    var upstreamDns = GetResolvedUpstreamDnsServers(request.DnsServers, effectiveNetworkMode,
+                        ReadHostResolvConfLines(), GetHostDnsServersFromNetworkInterfaces());
+                    ConfigurePrivateGatewayDns(networkContext.Namespace.EgressPolicy, networkContext.PrivateIpv4,
+                        networkContext.Namespace.PrefixLength, upstreamDns);
+                    if (publishedPorts.Count > 0)
+                    {
+                        _portForwardManager ??= _portForwardManagerFactory();
+                        _portForwardManager.Start(networkContext, publishedPorts);
+                    }
                 }
+                else if (publishedPorts.Count > 0)
+                    throw new ContainerConfigurationException("Browser tunnel does not support host port publishing.");
 
                 runtime.Syscalls.SetPrivateNetNamespace(networkContext.SharedNamespace);
             }
 
             runtime.Syscalls.NetworkMode = effectiveNetworkMode;
-            var fsBackend = request.RootFileSystemFactory != null
+            ApplyGuestDns(runtime.Syscalls.GuestNetworkState, request.DnsServers,
+                request.EnableAndroidBinder);
+            if (networkContext?.Namespace.Transport == NetworkNamespaceTransport.Tunnel)
+            {
+                // The container owner installs the default in GuestNetworkState;
+                // its mutation projects the selected default to smoltcp. No
+                // host DNS/NAT or implicit fallback is involved.
+                var ns = networkContext.Namespace;
+                var gateway = GuestNetworkState.DeriveGateway(networkContext.PrivateIpv4, ns.PrefixLength)
+                              ?? throw new InvalidOperationException("No tunnel gateway address.");
+                var rc = runtime.Syscalls.GuestNetworkState.AddRoute(new NetworkRouteEntry
+                {
+                    Table = LinuxConstants.RT_TABLE_MAIN,
+                    DestinationPrefixLength = 0,
+                    Gateway = gateway,
+                    OutputInterfaceIndex = 2,
+                    Scope = LinuxConstants.RT_SCOPE_UNIVERSE,
+                    Protocol = LinuxConstants.RTPROT_BOOT,
+                    Flags = LinuxConstants.RTF_GATEWAY
+                }, exclusive: true);
+                if (rc != 0) throw new InvalidOperationException($"Tunnel default route failed: {rc}");
+                browserTunnel = BrowserSchedulerHostBridge.AttachTunnel(ns);
+            }
+            var fsBackend = hasRootFileSystemFactory
                 ? ContainerFileSystemBackend.Hostfs
                 : request.FileSystemBackend == ContainerFileSystemBackend.Hostfs && request.UseOverlay
                     ? ContainerFileSystemBackend.OverlaySilkfs
                     : request.FileSystemBackend;
+            var separatedAndroid = request.EnableAndroidBinder &&
+                (request.DataVolume?.EndsWith(":/data", StringComparison.Ordinal) == true ||
+                 request.FileSystemMounts.Any(m => m.GuestPath == "/data"));
+            if (separatedAndroid && !hasRootFileSystemFactory && fsBackend != ContainerFileSystemBackend.Layerfs)
+                throw new ContainerConfigurationException("Persistent Android /data requires an immutable layerfs root.");
             if (fsBackend is ContainerFileSystemBackend.OverlaySilkfs or ContainerFileSystemBackend.OverlayTmpfs)
             {
                 if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
                         out var layerProvider,
-                        out var layerError))
+                        out var layerError, memoryContext: runtime.MemoryContext))
                 {
                     Console.Error.WriteLine($"[Podish Error] {layerError}");
                     request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit",
@@ -315,13 +391,14 @@ public sealed class ContainerRuntimeService
                                   ?? throw new InvalidOperationException("overlay is not registered");
                 var (upperSb, upperDirName) = CreateOverlayUpper(runtime, request, fsBackend);
                 request.TestSuperBlockObserver?.Invoke(upperSb);
-                var overlaySb = overlayType.CreateFileSystem(runtime.DeviceNumbers).ReadSuper(overlayType, 0,
+                var overlaySb = overlayType.CreateFileSystem(runtime.DeviceNumbers, runtime.MemoryContext).ReadSuper(overlayType, 0,
                     "root_overlay",
                     new OverlayMountOptions
                     {
                         Lower = layerLowerSb!,
                         Upper = upperSb
                     });
+                request.TestSuperBlockObserver?.Invoke(overlaySb);
                 runtime.Syscalls.MountRoot(overlaySb, new SyscallManager.RootMountOptions
                 {
                     Source = "overlay",
@@ -339,10 +416,23 @@ public sealed class ContainerRuntimeService
                 string fsType;
                 string source;
 
-                if (request.RootFileSystemFactory != null)
+                if (hasRootFileSystemFactory)
                 {
-                    rootSb = request.RootFileSystemFactory(runtime.DeviceNumbers);
+                    rootSb = request.RuntimeRootFileSystemFactory != null
+                        ? request.RuntimeRootFileSystemFactory(runtime)
+                        : request.RootFileSystemFactory!(runtime.DeviceNumbers);
                     fsType = rootSb.Type?.Name ?? "tmpfs";
+                    source = request.RootfsPath;
+                }
+                else if (fsBackend == ContainerFileSystemBackend.Layerfs)
+                {
+                    if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
+                            out immutableLayerProvider, out var layerError, repairIndexes: false,
+                            memoryContext: runtime.MemoryContext, androidBootStorage: separatedAndroid))
+                        throw new ContainerConfigurationException(layerError);
+
+                    rootSb = layerLowerSb!;
+                    fsType = "layerfs";
                     source = request.RootfsPath;
                 }
                 else if (fsBackend is ContainerFileSystemBackend.Tmpfs or ContainerFileSystemBackend.Silkfs)
@@ -361,16 +451,81 @@ public sealed class ContainerRuntimeService
                     source = request.RootfsPath;
                 }
 
+                if (separatedAndroid && fsType != "layerfs")
+                    throw new ContainerConfigurationException("Persistent Android /data requires an immutable layerfs root.");
+
                 request.TestSuperBlockObserver?.Invoke(rootSb);
                 runtime.Syscalls.MountRoot(rootSb, new SyscallManager.RootMountOptions
                 {
                     Source = source,
                     FsType = fsType,
-                    Options = "rw,relatime"
+                    Options = fsType == "layerfs" ? "ro,relatime" : "rw,relatime"
                 });
-                runtime.Syscalls.MountStandardDev(ttyDiag);
-                runtime.Syscalls.MountStandardProc();
+                if (fsType == "layerfs")
+                {
+                    _ = ContainerStorageMounts.ResolveMountTarget(runtime, "/dev");
+                    _ = ContainerStorageMounts.ResolveMountTarget(runtime, "/proc");
+                }
+                runtime.Syscalls.MountStandardDev(ttyDiag, ensureMountPoint: fsType != "layerfs");
+                runtime.Syscalls.MountStandardProc(ensureMountPoint: fsType != "layerfs");
                 runtime.Syscalls.MountStandardShm();
+            }
+
+            startupPhase = "mount-storage";
+            // Independent persistent stores and temporary filesystems are mounted
+            // after the root but before explicit host shares or guest execution.
+            // Runtime supplied SuperBlocks permit a browser storage adapter without
+            // exposing host paths to the browser.
+            try
+            {
+                var managedMounts = new List<ContainerFileSystemMount>(request.FileSystemMounts);
+                managedMounts.AddRange(request.TmpfsMounts.Select(ContainerStorageMounts.Tmpfs));
+                if (separatedAndroid)
+                    managedMounts.AddRange(AndroidBootStorage.Mounts(runtime));
+                NativeDataVolume? nativeVolume = null;
+                if (request.DataVolumeFormat != "silkfs")
+                    throw new ContainerConfigurationException("Data volume format must be silkfs.");
+                if (request.DataVolume != null)
+                    nativeVolume = NativeDataVolume.Parse(request.DataVolume, request.ContainerDir);
+                var dataQuota = ContainerStorageMounts.ResolveNativeDataQuotaBytes(nativeVolume, request.EnableAndroidBinder,
+                    request.DataQuotaBytes);
+                if (nativeVolume.HasValue)
+                    managedMounts.Add(ContainerStorageMounts.SilkFs(nativeVolume.Value, dataQuota, request.EnableAndroidBinder));
+
+                ContainerStorageMounts.ValidateTargets(managedMounts.Select(mount => mount.GuestPath));
+                foreach (var mount in managedMounts)
+                    _ = ContainerStorageMounts.ResolveMountTarget(runtime, mount.GuestPath);
+                if (request.MountRunTmpfs && managedMounts.Any(mount =>
+                        ContainerStorageMounts.TargetsOverlap(mount.GuestPath, "/run")))
+                    throw new ContainerConfigurationException("Duplicate /run tmpfs mount.");
+                if (managedMounts.Count != 0)
+                    foreach (var hostVolume in request.Volumes)
+                    {
+                        var parts = hostVolume.Split(':');
+                        if (parts.Length < 2) continue;
+                        var hostMountTarget = ContainerStorageMounts.ValidateGuestPath(parts[1]);
+                        if (managedMounts.Any(mount =>
+                                ContainerStorageMounts.TargetsOverlap(mount.GuestPath, hostMountTarget)))
+                            throw new ContainerConfigurationException("A host share must be separate from managed mounts.");
+                    }
+
+                if (nativeVolume is { } volume)
+                    dataVolumeLease = ContainerStorageMounts.AcquireVolumeLease(volume.StorePath);
+
+                foreach (var mount in managedMounts)
+                    ContainerStorageMounts.Mount(runtime, mount);
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or PlatformNotSupportedException)
+            {
+                throw new ContainerConfigurationException(ex.Message);
+            }
+
+            if (request.EnableAndroidBinder)
+            {
+                runtime.Syscalls.RegisterAndroidBinderDevices();
+                runtime.Syscalls.RegisterAndroidDmaHeap();
+                runtime.Syscalls.RegisterAndroidEntropyDevice();
+                runtime.Syscalls.RegisterGuestKmsg();
             }
 
             foreach (var vol in request.Volumes)
@@ -378,7 +533,7 @@ public sealed class ContainerRuntimeService
                 var parts = vol.Split(':');
                 if (parts.Length < 2)
                 {
-                    _logger.LogWarning("Invalid volume format: {Volume}. Expected /host/path:/guest/path[:ro]", vol);
+                    _logger.LogWarningDeferred("Invalid volume format: {Volume}. Expected /host/path:/guest/path[:ro]", $"{vol}");
                     continue;
                 }
 
@@ -388,7 +543,7 @@ public sealed class ContainerRuntimeService
 
                 if (!Directory.Exists(hostPath) && !File.Exists(hostPath))
                 {
-                    _logger.LogWarning("Host path does not exist, skipping mount: {HostPath}", hostPath);
+                    _logger.LogWarningDeferred("Host path does not exist, skipping mount: {HostPath}", $"{hostPath}");
                     continue;
                 }
 
@@ -400,17 +555,50 @@ public sealed class ContainerRuntimeService
                         hostPath = resolved.FullName;
                 }
 
-                _logger.LogInformation("Mounting {HostPath} at {GuestPath} (ro: {ReadOnly})", hostPath, guestPath,
-                    readOnly);
+                _logger.LogInformationDeferred("Mounting {HostPath} at {GuestPath} (ro: {ReadOnly})", $"{hostPath}{guestPath}{readOnly}");
                 runtime.Syscalls.MountHostfs(hostPath, guestPath, readOnly);
             }
 
+            if (request.MountRunTmpfs)
+                runtime.Syscalls.MountStandardRun(request.RunTmpfsUid, request.RunTmpfsGid, request.RunTmpfsMode);
+
+            startupPhase = "mount-graphics";
+            bool independentBacking = OperatingSystem.IsMacOS() &&
+                (request.EnableSharedGpuBacking || SharedGpuBackingDevice.Enabled);
+            bool linearWayland = independentBacking && request.EnableWaylandServer &&
+                                 request.EnableSharedGpuBacking && request.CompositorScanout == null &&
+                                 request.CompositorTextures == null;
+            if (request.EnableGles && request.EnableWaylandServer &&
+                Environment.GetEnvironmentVariable(HostGlLibrary.BackendEnvironment) == "zink" && !linearWayland)
+                throw new ContainerConfigurationException("Direct Host Zink Wayland requires the independent Vulkan compositor and shared GPU backing.");
+            if (independentBacking)
+                runtime.Syscalls.RegisterVirtualCharacterDevice(SharedGpuBackingDevice.Name, sb => new SharedGpuBackingDevice(sb));
             if (request.EnableGles || request.EnableKmsDrm || request.CompositorScanout != null)
             {
-                startupPhase = "mount-graphics";
                 gles = ContainerGraphics.Mount(runtime.Syscalls, scheduler, request.Framebuffer, request.KmsInput,
                     request.EnableGles, request.EnableKmsDrm, request.KmsWindow, request.CompositorScanout,
-                    request.CompositorTextures, _logger);
+                    request.CompositorTextures, _logger, request.AngleLibraryDirectory, linearWayland: linearWayland);
+            }
+
+#if PODISH_NATIVE_VULKAN
+            // Explicit KosmicKrisp opt-in. No native Vulkan driver fallback.
+            if (!OperatingSystem.IsBrowser() &&
+                Environment.GetEnvironmentVariable(DirectVulkanDevice.LibraryEnvironment) is { Length: > 0 } kosmicKrispLibrary)
+            {
+                directVulkan = new DirectVulkanDevice(kosmicKrispLibrary, _logger, nativeBufferBackingAvailable: independentBacking);
+                directVulkan.Mount(runtime.Syscalls);
+            }
+#endif
+
+            startupPhase = "mount-network-sysfs";
+            try
+            {
+                ContainerNetworkDiscovery.Mount(runtime.Syscalls, effectiveNetworkMode, networkContext?.Namespace);
+            }
+            catch (Exception ex)
+            {
+                // Interface discovery is best effort: a minimal rootfs must still start.
+                _logger.LogWarning(ex, "Failed to publish the /sys/class/net discovery hierarchy.");
             }
 
             try
@@ -436,7 +624,7 @@ public sealed class ContainerRuntimeService
                             Encoding.UTF8.GetBytes(BuildHostsFileContent(request.Hostname, request.ContainerName)));
                     }
 
-                    var resolvConf = BuildResolvConfContent(request.DnsServers);
+                    var resolvConf = BuildResolvConfContent(request.DnsServers, effectiveNetworkMode);
                     runtime.Syscalls.WriteFileInDetachedMount(
                         configMount!,
                         "resolv.conf",
@@ -497,11 +685,11 @@ public sealed class ContainerRuntimeService
             if (request.KmsWindow != null || request.CompositorTextures != null)
                 autoEnvs.Add("PODISH_KMSDRM=1");
 
-            if (request.EnableGles || request.EnableKmsDrm)
+            if (request.EnableGles || (request.EnableKmsDrm && !request.UseGuestKmsLibraries))
             {
                 const string prefix = "LD_LIBRARY_PATH=";
                 var previous = request.GuestEnvs.LastOrDefault(env => env.StartsWith(prefix, StringComparison.Ordinal));
-                autoEnvs.Add(prefix + ContainerGraphics.GuestPath +
+                autoEnvs.Add(prefix + ContainerGraphics.GuestPath + ":" + GeneratedGlesLibraries.Aarch64GuestPath +
                              (previous?.Length > prefix.Length ? ":" + previous[prefix.Length..] : ""));
             }
 
@@ -533,8 +721,30 @@ public sealed class ContainerRuntimeService
                         proc,
                         resolvedCredentials.Uid,
                         resolvedCredentials.Gid,
-                        resolvedCredentials.SupplementaryGroups),
+                        resolvedCredentials.SupplementaryGroups,
+                        androidServices: request.EnableAndroidBinder,
+                        // Opt-in for the source-built mandatory-filter image, still
+                        // gated on the Android service set; legacy images keep their
+                        // existing credential behavior. The invariant that keeps a
+                        // binder-less guest strict-free lives in CredentialService.
+                        strictIdentityCapabilities:
+                            StrictIdentityCapabilitiesFor(request.EnableAndroidBinder)),
                 workingDirectory);
+            if (request.EnableAndroidBinder)
+                // The opt-in decides whether a guest can hand an isolated uid/gid to a
+                // sandboxed child, so record the resolved value instead of leaving a
+                // silent difference between two runs of the same image.
+                _logger.LogInformation(
+                    "Android identity delegation: strictIdentityCapabilities={Strict}",
+                    StrictIdentityCapabilitiesFor(request.EnableAndroidBinder));
+            if (request.EnableGles || (request.EnableKmsDrm && !request.UseGuestKmsLibraries))
+            {
+                startupPhase = "mount-guest-graphics-libraries";
+                ContainerGraphics.MountGuestLibraries(runtime.Syscalls, mainTask.CPU.IsAArch64, request.EnableGles,
+                    !request.UseGuestKmsLibraries && (request.EnableKmsDrm || request.CompositorTextures != null),
+                    gles?.RequiresGeneratedGuestLibraries == true || Environment.GetEnvironmentVariable("PODISH_GENERATED_GLES") == "1",
+                    request.GlesGuestLibraryDirectory);
+            }
             if (request.AArch64VirtualCpuCount > 1 && scheduler.GetVirtualCpuCount(mainTask.CPU.IsAArch64) == 1)
             {
                 var feature = mainTask.CPU.IsAArch64 ? "FiberAArch64Smp" : "FiberI386Smp";
@@ -573,30 +783,39 @@ public sealed class ContainerRuntimeService
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-start", request.ContainerId,
                 request.Image));
 
-            _logger.LogDebug(
+            _logger.LogDebugDeferred(
                 "Starting scheduler run containerId={ContainerId} exe={Exe} args={Args} tty={UseTty} volumes={VolumeCount} logDriver={LogDriver} publishedPortCount={PublishedPortCount}",
-                request.ContainerId, request.Exe, string.Join(" ", request.ExeArgs), request.UseTty,
-                request.Volumes.Length,
-                request.LogDriver, publishedPorts.Count);
+                $"{request.ContainerId}{request.Exe}{string.Join(" ", request.ExeArgs)}{request.UseTty}{request.Volumes.Length}{request.LogDriver}{publishedPorts.Count}");
+#if PODISH_BROWSER_SYNC
+            if (scheduler.HasConfiguredBrowserRun)
+                await scheduler.RunConfiguredBrowserAsync();
+            else
+                scheduler.Run();
+#else
             scheduler.Run();
-            _logger.LogDebug(
+#endif
+            _logger.LogDebugDeferred(
                 "Scheduler run returned containerId={ContainerId} mainExited={MainExited}",
-                request.ContainerId, mainTask.Exited);
+                $"{request.ContainerId}{mainTask.Exited}");
 
             memoryContext.FinishCpuRun();
             TryExportGuestStats(runtime, request);
 
             if (!mainTask.Exited)
             {
-                _logger.LogError(
+                _logger.LogErrorDeferred(
                     "KernelScheduler returned but main task has not exited. status={Status} mode={Mode} pendingSyscall={HasPendingSyscall} continuation={HasContinuation}",
-                    mainTask.Status, mainTask.ExecutionMode, mainTask.PendingSyscall != null,
-                    mainTask.Continuation != null);
+                    $"{mainTask.Status}{mainTask.ExecutionMode}{mainTask.PendingSyscall != null}{mainTask.Continuation != null}");
                 request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit",
                     request.ContainerId, request.Image, 1,
                     "scheduler returned before main task exited"));
                 return 1;
             }
+
+            // Do not report a successful guest stop before its data volume is durable.
+            foreach (var volume in runtime.Syscalls.Mounts.Select(m => m.SB)
+                         .OfType<SilkSuperBlock>().Distinct())
+                volume.FlushVolume();
 
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,
                 request.Image,
@@ -610,9 +829,9 @@ public sealed class ContainerRuntimeService
             var message = initProcessStarted
                 ? $"ENOMEM: container ran out of memory while running '{actualExe}'."
                 : $"ENOMEM: container startup failed before init process was ready (phase={startupPhase}, exe='{actualExe}').";
-            _logger.LogError(ex,
+            _logger.LogErrorDeferred(ex,
                 "Container OOM. containerId={ContainerId} initStarted={InitStarted} phase={Phase} exe={Exe}",
-                request.ContainerId, initProcessStarted, startupPhase, actualExe);
+                $"{request.ContainerId}{initProcessStarted}{startupPhase}{actualExe}");
             Console.Error.WriteLine($"[Podish OOM] {message}");
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,
                 request.Image, 1, message));
@@ -620,7 +839,7 @@ public sealed class ContainerRuntimeService
         }
         catch (ContainerConfigurationException ex)
         {
-            _logger.LogWarning(ex, "Container configuration failed during startup phase {Phase}", startupPhase);
+            _logger.LogWarningDeferred(ex, "Container configuration failed during startup phase {Phase}", $"{startupPhase}");
             Console.Error.WriteLine($"[Podish Config] {ex.Message}");
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,
                 request.Image, 125, ex.Message));
@@ -639,7 +858,7 @@ public sealed class ContainerRuntimeService
         {
             request.CompositorScanout?.Detach();
             request.KmsInput?.Detach();
-            _logger.LogDebug("Container teardown starting containerId={ContainerId}", request.ContainerId);
+            _logger.LogDebugDeferred("Container teardown starting containerId={ContainerId}", $"{request.ContainerId}");
             // ConsoleTtyDriver writes and flushes headless output synchronously.
             if (OperatingSystem.IsBrowser())
             {
@@ -651,20 +870,20 @@ public sealed class ContainerRuntimeService
                 Task.Delay(50).Wait();
             }
 
-            _logger.LogTrace("Container teardown flushing stdio containerId={ContainerId}", request.ContainerId);
+            _logger.LogTraceDeferred("Container teardown flushing stdio containerId={ContainerId}", $"{request.ContainerId}");
             Console.Out.Flush();
             Console.Error.Flush();
 
             if (inputCts != null)
             {
-                _logger.LogTrace("Container teardown cancelling input loop containerId={ContainerId}",
-                    request.ContainerId);
+                _logger.LogTraceDeferred("Container teardown cancelling input loop containerId={ContainerId}",
+                    $"{request.ContainerId}");
                 inputCts.Cancel();
                 if (inputTask != null)
                     try
                     {
-                        _logger.LogTrace("Container teardown waiting for input loop containerId={ContainerId}",
-                            request.ContainerId);
+                        _logger.LogTraceDeferred("Container teardown waiting for input loop containerId={ContainerId}",
+                            $"{request.ContainerId}");
                         if (OperatingSystem.IsBrowser()) await Task.WhenAny(inputTask, Task.Delay(100));
                         else Task.WhenAny(inputTask, Task.Delay(100)).Wait();
                     }
@@ -675,20 +894,20 @@ public sealed class ContainerRuntimeService
                 inputCts.Dispose();
             }
 
-            _logger.LogTrace("Container teardown disposing SIGWINCH registration containerId={ContainerId}",
-                request.ContainerId);
+            _logger.LogTraceDeferred("Container teardown disposing SIGWINCH registration containerId={ContainerId}",
+                $"{request.ContainerId}");
             sigwinch?.Dispose();
             if (driver is IDisposable driverDisposable)
             {
-                _logger.LogTrace("Container teardown disposing tty driver type={DriverType} containerId={ContainerId}",
-                    driver.GetType().Name, request.ContainerId);
+                _logger.LogTraceDeferred("Container teardown disposing tty driver type={DriverType} containerId={ContainerId}",
+                    $"{driver.GetType().Name}{request.ContainerId}");
                 driverDisposable.Dispose();
             }
 
             try
             {
-                _logger.LogTrace("Container teardown closing guest syscall managers containerId={ContainerId}",
-                    request.ContainerId);
+                _logger.LogTraceDeferred("Container teardown closing guest syscall managers containerId={ContainerId}",
+                    $"{request.ContainerId}");
                 CloseProcessSyscalls(scheduler);
                 runtime?.Syscalls.Close();
             }
@@ -698,6 +917,9 @@ public sealed class ContainerRuntimeService
             }
 
             gles?.Dispose();
+#if PODISH_NATIVE_VULKAN
+            directVulkan?.Dispose();
+#endif
 
             if (processExitHandler != null)
                 AppDomain.CurrentDomain.ProcessExit -= processExitHandler;
@@ -707,21 +929,22 @@ public sealed class ContainerRuntimeService
 
             if (rawModeEnabled)
             {
-                _logger.LogTrace("Container teardown disabling raw mode containerId={ContainerId}",
-                    request.ContainerId);
+                _logger.LogTraceDeferred("Container teardown disabling raw mode containerId={ContainerId}",
+                    $"{request.ContainerId}");
                 HostTermios.DisableRawMode(0);
                 rawModeEnabled = false;
                 if (OperatingSystem.IsWindows())
                     Console.TreatControlCAsInput = false;
             }
 
-            _logger.LogTrace("Container teardown disposing stdin stream containerId={ContainerId}",
-                request.ContainerId);
+            _logger.LogTraceDeferred("Container teardown disposing stdin stream containerId={ContainerId}",
+                $"{request.ContainerId}");
             stdinStream?.Dispose();
 
-            _logger.LogTrace("Container teardown unbinding controller containerId={ContainerId}", request.ContainerId);
+            _logger.LogTraceDeferred("Container teardown unbinding controller containerId={ContainerId}", $"{request.ContainerId}");
             request.ProcessController?.Unbind();
 
+            browserTunnel?.Dispose();
             if (networkContext != null)
             {
                 var portForwardStopped = _portForwardManager?.Stop(networkContext) ?? true;
@@ -732,9 +955,9 @@ public sealed class ContainerRuntimeService
                 }
                 else
                 {
-                    _logger.LogCritical(
+                    _logger.LogCriticalDeferred(
                         "Port forwarding loop failed to stop gracefully for container {ContainerId}. Leaking network resources to prevent memory corruption.",
-                        request.ContainerId);
+                        $"{request.ContainerId}");
                 }
             }
 
@@ -762,7 +985,9 @@ public sealed class ContainerRuntimeService
                 _logger.LogWarning(ex, "Failed to dispose scheduler during container teardown");
             }
 
-            _logger.LogDebug("Container teardown finished containerId={ContainerId}", request.ContainerId);
+            immutableLayerProvider?.Dispose();
+            dataVolumeLease?.Dispose();
+            _logger.LogDebugDeferred("Container teardown finished containerId={ContainerId}", $"{request.ContainerId}");
         }
     }
 
@@ -790,7 +1015,7 @@ public sealed class ContainerRuntimeService
         Directory.CreateDirectory(silkUpperStore);
         var silkType = FileSystemRegistry.Get("silkfs")
                        ?? throw new InvalidOperationException("silkfs is not registered");
-        var upperSb = silkType.CreateFileSystem(runtime.DeviceNumbers).ReadSuper(silkType, 0, silkUpperStore, null);
+        var upperSb = silkType.CreateFileSystem(runtime.DeviceNumbers, runtime.MemoryContext).ReadSuper(silkType, 0, silkUpperStore, null);
         return (upperSb, "silk-upper");
     }
 
@@ -798,7 +1023,11 @@ public sealed class ContainerRuntimeService
     {
         var tmpfsType = FileSystemRegistry.Get("tmpfs")
                         ?? throw new InvalidOperationException("tmpfs is not registered");
-        var upperSb = tmpfsType.CreateFileSystem(runtime.DeviceNumbers).ReadSuper(tmpfsType, 0, "tmpfs-upper", null);
+        // The root writable upper shares the guest's tracked memory budget
+        // with anonymous pages and other tmpfs mounts, rather than creating a
+        // second MemoryRuntimeContext with its own default quota.
+        var upperSb = tmpfsType.CreateFileSystem(runtime.DeviceNumbers, runtime.MemoryContext)
+            .ReadSuper(tmpfsType, 0, "tmpfs-upper", null);
         return (upperSb, "tmpfs-upper");
     }
 
@@ -824,7 +1053,8 @@ public sealed class ContainerRuntimeService
     {
         var fsType = FileSystemRegistry.Get(fsTypeName)
                      ?? throw new InvalidOperationException($"{fsTypeName} is not registered");
-        return RootfsArchiveLoader.LoadFromTar(tarStream, runtime.DeviceNumbers, fsType, sourceName);
+        return RootfsArchiveLoader.LoadFromTar(tarStream, runtime.DeviceNumbers, fsType, sourceName,
+            memoryContext: runtime.MemoryContext);
     }
 
     private static string PrepareSilkRootStore(ContainerRunRequest request)
@@ -879,7 +1109,7 @@ public sealed class ContainerRuntimeService
 
     private bool TryCreateLayerLower(DeviceNumberManager devNumbers, string ociStoreDir, out SuperBlock? lowerSb,
         out IDisposable? provider,
-        out string error)
+        out string error, bool repairIndexes = true, MemoryRuntimeContext? memoryContext = null, bool androidBootStorage = false)
     {
         lowerSb = null;
         provider = null;
@@ -938,7 +1168,7 @@ public sealed class ContainerRuntimeService
                 return false;
             }
 
-            if (!File.Exists(indexPath))
+            if (!File.Exists(indexPath) && repairIndexes)
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(indexPath) ?? ociStoreDir);
@@ -950,9 +1180,9 @@ public sealed class ContainerRuntimeService
                     File.WriteAllText(indexPath,
                         JsonSerializer.Serialize(persistedEntries,
                             PodishJsonContext.Default.ListLayerIndexEntry));
-                    _logger.LogWarning(
+                    _logger.LogWarningDeferred(
                         "Rebuilt missing layer index '{IndexPath}' from blob '{BlobPath}' for digest {Digest}",
-                        indexPath, blobPath, layer.Digest);
+                        $"{indexPath}{blobPath}{layer.Digest}");
                     metadataChanged = true;
                 }
                 catch (Exception ex)
@@ -995,7 +1225,7 @@ public sealed class ContainerRuntimeService
             normalizedLayers.Add(layer with { BlobPath = storedBlobPath, IndexPath = storedIndexPath });
         }
 
-        if (metadataChanged)
+        if (metadataChanged && repairIndexes)
             try
             {
                 var repaired = storedImage with
@@ -1007,10 +1237,12 @@ public sealed class ContainerRuntimeService
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to persist repaired OCI image metadata at {ImagePath}", imagePath);
+                _logger.LogWarningDeferred(ex, "Failed to persist repaired OCI image metadata at {ImagePath}", $"{imagePath}");
             }
 
         var merged = OciLayerIndexMerger.Merge(layerIndexes);
+        if (androidBootStorage)
+            AndroidBootStorage.PrepareIndex(merged);
         var layerType = FileSystemRegistry.Get("layerfs");
         if (layerType == null)
         {
@@ -1019,19 +1251,30 @@ public sealed class ContainerRuntimeService
         }
 
         provider = new TarBlobLayerContentProvider(digestToBlobPath);
-        lowerSb = layerType.CreateFileSystem(devNumbers).ReadSuper(layerType, 0, "layer-lower",
+        var layerFileSystem = memoryContext != null
+            ? layerType.CreateFileSystem(devNumbers, memoryContext)
+            : layerType.CreateFileSystem(devNumbers);
+        lowerSb = layerFileSystem.ReadSuper(layerType, 0, "layer-lower",
             new LayerMountOptions { Index = merged, ContentProvider = (ILayerContentProvider)provider });
         return true;
     }
 
 
-    private string BuildResolvConfContent(string[] dnsServers)
+    /// <summary>Public resolver used only when no reachable upstream DNS server can be discovered.</summary>
+    private const string FallbackDnsServer = "8.8.8.8";
+
+    private string BuildResolvConfContent(string[] dnsServers, NetworkMode mode)
     {
-        return BuildResolvConfContent(dnsServers, ReadHostResolvConfLines(), GetHostDnsServersFromNetworkInterfaces());
+        return BuildResolvConfContent(dnsServers, ReadHostResolvConfLines(), GetHostDnsServersFromNetworkInterfaces(),
+            mode);
     }
 
     internal string BuildResolvConfContent(string[] dnsServers, IEnumerable<string> hostResolvConfLines,
         IEnumerable<string> interfaceDnsServers)
+        => BuildResolvConfContent(dnsServers, hostResolvConfLines, interfaceDnsServers, NetworkMode.Host);
+
+    internal string BuildResolvConfContent(string[] dnsServers, IEnumerable<string> hostResolvConfLines,
+        IEnumerable<string> interfaceDnsServers, NetworkMode mode)
     {
         var sb = new StringBuilder();
         sb.AppendLine("# Generated by Podish");
@@ -1045,7 +1288,7 @@ public sealed class ContainerRuntimeService
         {
             var passthroughLines = new List<string>();
             var resolvConfNameservers = ParseHostResolvConf(hostResolvConfLines, passthroughLines);
-            var hostDnsServers = GetHostDnsServers(interfaceDnsServers, resolvConfNameservers);
+            var hostDnsServers = GetHostDnsServers(interfaceDnsServers, resolvConfNameservers, mode);
 
             foreach (var hostDnsServer in hostDnsServers)
                 sb.AppendLine($"nameserver {hostDnsServer}");
@@ -1056,11 +1299,93 @@ public sealed class ContainerRuntimeService
             if (hostDnsServers.Count == 0)
             {
                 _logger.LogWarning("Falling back to public DNS because host DNS servers could not be resolved.");
-                sb.AppendLine("nameserver 8.8.8.8");
+                sb.AppendLine($"nameserver {FallbackDnsServer}");
             }
         }
 
         return sb.ToString();
+    }
+
+    /// <summary>
+    ///     Resolves the upstream DNS servers a guest can actually reach. Track C and Android's
+    ///     ConnectivityService/dnsproxyd query this so they agree with the generated
+    ///     <c>/etc/resolv.conf</c> instead of re-deriving host stub resolvers on their own.
+    /// </summary>
+    internal string[] GetResolvedUpstreamDnsServers(string[] dnsServers, NetworkMode mode,
+        IEnumerable<string> hostResolvConfLines, IEnumerable<string> interfaceDnsServers)
+    {
+        if (dnsServers.Length > 0)
+            return [.. dnsServers];
+
+        var passthroughLines = new List<string>();
+        var resolvConfNameservers = ParseHostResolvConf(hostResolvConfLines, passthroughLines);
+        var hostDnsServers = GetHostDnsServers(interfaceDnsServers, resolvConfNameservers, mode);
+        return hostDnsServers.Count == 0 ? [FallbackDnsServer] : [.. hostDnsServers];
+    }
+
+    /// <summary>
+    ///     Enables the Android internet-group requirement on a private NAT namespace.
+    /// </summary>
+    /// <remarks>
+    ///     Native private networking is the path where a guest socket is carried by a host
+    ///     socket, so without this check a guest process that lacks AID_INET still reaches
+    ///     host egress. Android declares network access through that group; plain Linux
+    ///     containers keep the compatibility default (off). This is written here, next to
+    ///     the namespace that evaluates it, so a future Android entry point cannot create a
+    ///     private NAT namespace without the same guard.
+    /// </remarks>
+    /// <summary>
+    ///     Publishes resolver addresses to the guest network state where the guest
+    ///     consumes them from link properties (Android). Plain Linux containers keep
+    ///     their existing resolv.conf path, which has no three-server limit.
+    /// </summary>
+    /// <exception cref="ContainerConfigurationException">
+    ///     An Android profile requests more than the three link-property slots.
+    /// </exception>
+    internal static void ApplyGuestDns(GuestNetworkState state, string[] servers, bool androidContainer)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(servers);
+        if (!androidContainer || servers.Length == 0)
+            return;
+        // Android link properties carry at most three DNS servers; refusing here is
+        // clearer than the state throwing after the container has been assembled.
+        if (servers.Length > 3)
+            throw new ContainerConfigurationException(
+                $"Android link properties support at most three DNS servers; {servers.Length} were requested. " +
+                "Remove or merge the extra servers in the device profile.");
+        state.SetDnsServers(servers);
+    }
+
+    internal static void ConfigureAndroidPrivateEgress(PrivateEgressPolicy policy, bool androidContainer)
+    {
+        if (androidContainer) policy.RequireInternetGroup = true;
+    }
+
+    internal static void ConfigurePrivateGatewayDns(PrivateEgressPolicy policy, IPAddress privateIpv4,
+        byte prefixLength, IEnumerable<string> upstreamServers)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        ArgumentNullException.ThrowIfNull(privateIpv4);
+        ArgumentNullException.ThrowIfNull(upstreamServers);
+
+        var gatewayIp = GuestNetworkState.DeriveGateway(privateIpv4, prefixLength);
+        if (gatewayIp == null) return;
+
+        IPAddress? upstreamIpv4 = null;
+        foreach (var candidate in upstreamServers)
+        {
+            if (IPAddress.TryParse(candidate, out var parsed) &&
+                parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                upstreamIpv4 = parsed;
+                break;
+            }
+        }
+
+        upstreamIpv4 ??= IPAddress.Parse(FallbackDnsServer);
+        policy.GatewayDnsForwarder = new IPEndPoint(gatewayIp, 53);
+        policy.GatewayDnsHostEndpoint = new IPEndPoint(upstreamIpv4, 53);
     }
 
     private IEnumerable<string> ReadHostResolvConfLines()
@@ -1101,19 +1426,20 @@ public sealed class ContainerRuntimeService
         return nameservers;
     }
 
-    private List<string> GetHostDnsServers(IEnumerable<string> interfaceDnsServers, IEnumerable<string> resolvConfNameservers)
+    private List<string> GetHostDnsServers(IEnumerable<string> interfaceDnsServers,
+        IEnumerable<string> resolvConfNameservers, NetworkMode mode)
     {
         var servers = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var address in GetApplePlatformDnsServers())
-            AddDnsServer(servers, seen, address);
+            AddDnsServer(servers, seen, address, mode);
 
         foreach (var address in interfaceDnsServers)
-            AddDnsServer(servers, seen, address);
+            AddDnsServer(servers, seen, address, mode);
 
         foreach (var address in resolvConfNameservers)
-            AddDnsServer(servers, seen, address);
+            AddDnsServer(servers, seen, address, mode);
 
         return servers;
     }
@@ -1163,35 +1489,36 @@ public sealed class ContainerRuntimeService
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Failed to inspect network interface {Name} for DNS discovery.",
-                    networkInterface.Name);
+                _logger.LogDebugDeferred(ex, "Failed to inspect network interface {Name} for DNS discovery.",
+                    $"{networkInterface.Name}");
                 continue;
             }
 
             foreach (var dnsAddress in properties.DnsAddresses)
-                if (TryNormalizeDnsServer(dnsAddress, out var normalized))
+                if (TryNormalizeDnsServer(dnsAddress, NetworkMode.Host, out var normalized))
                     yield return normalized;
         }
     }
 
-    private static void AddDnsServer(ICollection<string> servers, ISet<string> seen, string candidate)
+    private static void AddDnsServer(ICollection<string> servers, ISet<string> seen, string candidate,
+        NetworkMode mode)
     {
-        if (!TryNormalizeDnsServer(candidate, out var normalized) || !seen.Add(normalized))
+        if (!TryNormalizeDnsServer(candidate, mode, out var normalized) || !seen.Add(normalized))
             return;
 
         servers.Add(normalized);
     }
 
-    private static bool TryNormalizeDnsServer(string candidate, out string normalized)
+    private static bool TryNormalizeDnsServer(string candidate, NetworkMode mode, out string normalized)
     {
         normalized = string.Empty;
         if (!IPAddress.TryParse(candidate, out var address))
             return false;
 
-        return TryNormalizeDnsServer(address, out normalized);
+        return TryNormalizeDnsServer(address, mode, out normalized);
     }
 
-    private static bool TryNormalizeDnsServer(IPAddress address, out string normalized)
+    private static bool TryNormalizeDnsServer(IPAddress address, NetworkMode mode, out string normalized)
     {
         normalized = string.Empty;
 
@@ -1202,6 +1529,14 @@ public sealed class ContainerRuntimeService
             address.IsIPv6LinkLocal ||
             address.IsIPv6Multicast ||
             address.IsIPv6SiteLocal)
+            return false;
+
+        // A private guest owns only its own loopback, so an IPv4-mapped host stub resolver
+        // (::ffff:127.0.0.53) is exactly as unreachable as a plain 127.0.0.0/8 stub and would
+        // silently send DNS queries to the guest's own loopback. Host mode keeps the legacy
+        // behaviour because the host stub resolver really is reachable there.
+        if (mode == NetworkMode.Private && address.IsIPv4MappedToIPv6 &&
+            IPAddress.IsLoopback(address.MapToIPv4()))
             return false;
 
         normalized = address.ToString();
@@ -1368,13 +1703,13 @@ public sealed class ContainerRuntimeService
                 JsonSerializer.Serialize(writer, summary, PodishJsonContext.Default.GuestStatsSummary);
             }
 
-            _logger.LogInformation("Exported guest stats for container {ContainerId} to {ExportDir}",
-                request.ContainerId, exportDir);
+            _logger.LogInformationDeferred("Exported guest stats for container {ContainerId} to {ExportDir}",
+                $"{request.ContainerId}{exportDir}");
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to export guest stats for container {ContainerId}",
-                request.ContainerId);
+            _logger.LogWarningDeferred(ex, "Failed to export guest stats for container {ContainerId}",
+                $"{request.ContainerId}");
         }
     }
 

@@ -400,12 +400,14 @@ public sealed class AnonVma
         _memoryContext = memoryContext;
         Parent = parent;
         Root = parent?.Root ?? this;
+        ForkOrigin = this;
         Pages = new OwnerPageSlots(memoryContext, CreateOwnerBinding, OnPageBindingChanged,
             initialCapacity: initialPageCapacity);
     }
 
     internal AnonVma? Parent { get; }
     internal AnonVma Root { get; }
+    internal AnonVma ForkOrigin { get; private init; }
     internal OwnerPageSlots Pages { get; }
     public int PageCount => Pages.PageCount;
 
@@ -423,7 +425,8 @@ public sealed class AnonVma
 
     public AnonVma CloneForFork()
     {
-        var clone = new AnonVma(_memoryContext, this, Pages.PageCount);
+        // Split ranges keep the same remap origin while cloning their page ownership independently.
+        var clone = new AnonVma(_memoryContext, this, Pages.PageCount) { ForkOrigin = this.ForkOrigin };
         Pages.CloneInto(clone.Pages, HostPageKind.Anon);
         return clone;
     }
@@ -493,9 +496,9 @@ public sealed class AnonVma
         return Pages.RemovePagesInRange(startPageIndex, endPageIndex, predicate);
     }
 
-    internal bool RemovePageIfMatches(uint pageIndex, ResidentPageRecord pageRecord)
+    internal bool RemovePageIfMatches(uint pageIndex, HostPageRef expectedBacking)
     {
-        return Pages.RemovePageIfMatches(pageIndex, pageRecord);
+        return Pages.RemovePageIfMatches(pageIndex, expectedBacking);
     }
 
     public bool TryMovePage(uint sourcePageIndex, AnonVma targetAnonVma, uint targetPageIndex)

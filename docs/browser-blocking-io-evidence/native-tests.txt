@@ -1,0 +1,4 @@
+Test run for /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.Tests/bin/1.5m/Release/net12.0/Fiberish.Tests.dll (.NETCoreApp,Version=v12.0)
+A total of 1 test files matched the specified pattern.
+
+Passed!  - Failed:     0, Passed:   160, Skipped:     0, Total:   160, Duration: 534 ms - Fiberish.Tests.dll (net12.0)

@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Loopback, Medium};
+use smoltcp::phy::{Device, Loopback, Medium};
+use smoltcp::socket::icmp::{self, Socket as IcmpSocket};
 use smoltcp::socket::tcp::{self, Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::socket::udp::{
     PacketBuffer as UdpPacketBuffer, PacketMetadata as UdpPacketMetadata, Socket as UdpSocket,
@@ -12,26 +14,37 @@ use smoltcp::socket::udp::{
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address};
 
+mod control;
+mod derp;
+mod dns;
+mod derp_session;
+mod tailnet;
+mod tunnel;
+mod wg;
+use tunnel::TunnelDevice;
+
 type NotifyCallback = extern "C" fn(usize);
 
 const TCP_BUFFER_SIZE: usize = 16 * 1024;
-const UDP_BUFFER_SIZE: usize = 16 * 1024;
+pub(crate) const UDP_BUFFER_SIZE: usize = 16 * 1024;
 const UDP_METADATA_COUNT: usize = 16;
 const MIN_SOCKET_BUFFER_SIZE: usize = 1024;
 const MAX_SOCKET_BUFFER_SIZE: usize = 16 * 1024 * 1024;
-const ERR_INVALID_ARG: i32 = -1;
+pub(crate) const ERR_INVALID_ARG: i32 = -1;
 const ERR_NOT_FOUND: i32 = -2;
 const ERR_INVALID_STATE: i32 = -3;
-const ERR_WOULD_BLOCK: i32 = -4;
+pub(crate) const ERR_WOULD_BLOCK: i32 = -4;
 const ERR_PROTOCOL: i32 = -5;
-const ERR_ADDR_IN_USE: i32 = -6;
-const ERR_MSG_SIZE: i32 = -7;
+pub(crate) const ERR_ADDR_IN_USE: i32 = -6;
+pub(crate) const ERR_MSG_SIZE: i32 = -7;
+pub(crate) const ERR_NOT_SUPPORTED: i32 = -95;
 
 #[derive(Clone)]
 enum SocketObject {
     TcpStream(TcpStreamObject),
     TcpListener(TcpListenerObject),
     UdpSocket(UdpSocketObject),
+    IcmpSocket(IcmpSocketObject),
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +68,12 @@ struct UdpSocketObject {
     local_port: Option<u16>,
 }
 
+#[derive(Clone, Copy)]
+struct IcmpSocketObject {
+    handle: SocketHandle,
+    ident: Option<u16>,
+}
+
 struct ClosingStreamEntry {
     handle: SocketHandle,
     local_port: Option<u16>,
@@ -64,10 +83,15 @@ struct ClosingStreamEntry {
     last_progress_ms: Option<i64>,
 }
 
-struct NamespaceState {
-    iface: Interface,
-    device: Loopback,
-    sockets: SocketSet<'static>,
+enum NamespaceDevice {
+    Loopback(Loopback),
+    Tunnel(TunnelDevice),
+}
+
+pub(crate) struct NamespaceState {
+    pub(crate) iface: Interface,
+    device: NamespaceDevice,
+    pub(crate) sockets: SocketSet<'static>,
     ipv4_be: u32,
     prefix_len: u8,
     next_ephemeral_port: u16,
@@ -77,7 +101,9 @@ struct NamespaceState {
     tcp_outbound_ports: HashMap<u16, u32>,
     tcp_accepted_ports: HashMap<u16, u32>,
     udp_ports: HashMap<u16, u32>,
-    all_ports: HashMap<u16, u32>,
+    icmp_idents: HashSet<u16>,
+    pub(crate) all_ports: HashMap<u16, u32>,
+    pub(crate) dns: Option<Box<dns::DnsService>>,
     closing_streams: Vec<ClosingStreamEntry>,
     multicast_refs: HashMap<u32, u32>,
     objects: HashMap<u64, SocketObject>,
@@ -124,6 +150,10 @@ fn build_namespace(ipv4_be: u32, prefix_len: u8) -> NamespaceState {
             .expect("loopback netns should have capacity for private IPv4 CIDR");
     });
 
+    new_namespace(iface, NamespaceDevice::Loopback(device), ipv4_be, prefix_len)
+}
+
+fn new_namespace(iface: Interface, device: NamespaceDevice, ipv4_be: u32, prefix_len: u8) -> NamespaceState {
     NamespaceState {
         iface,
         device,
@@ -137,7 +167,9 @@ fn build_namespace(ipv4_be: u32, prefix_len: u8) -> NamespaceState {
         tcp_outbound_ports: HashMap::new(),
         tcp_accepted_ports: HashMap::new(),
         udp_ports: HashMap::new(),
+        icmp_idents: HashSet::new(),
         all_ports: HashMap::new(),
+        dns: None,
         closing_streams: Vec::new(),
         multicast_refs: HashMap::new(),
         objects: HashMap::new(),
@@ -165,6 +197,12 @@ fn add_udp_socket_sized(state: &mut NamespaceState, send_bytes: usize, recv_byte
     );
     let socket = UdpSocket::new(rx, tx);
     state.sockets.add(socket)
+}
+
+fn add_icmp_socket_sized(state: &mut NamespaceState, send_bytes: usize, recv_bytes: usize) -> SocketHandle {
+    let rx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; UDP_METADATA_COUNT], vec![0; recv_bytes]);
+    let tx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; UDP_METADATA_COUNT], vec![0; send_bytes]);
+    state.sockets.add(IcmpSocket::new(rx, tx))
 }
 
 fn tcp_stream_create_sized_internal(state: &mut NamespaceState, send_bytes: usize, recv_bytes: usize) -> u64 {
@@ -251,6 +289,7 @@ fn resize_object_buffers(
         Stream,
         Listener,
         Udp,
+        Icmp,
     }
 
     let (kind, socket_handle) = match state.objects.get(&object_handle) {
@@ -266,6 +305,12 @@ fn resize_object_buffers(
                 return ERR_INVALID_STATE;
             }
             (Kind::Udp, udp.handle)
+        }
+        Some(SocketObject::IcmpSocket(icmp)) => {
+            if icmp.ident.is_some() {
+                return ERR_INVALID_STATE;
+            }
+            (Kind::Icmp, icmp.handle)
         }
         None => return ERR_NOT_FOUND,
     };
@@ -298,6 +343,15 @@ fn resize_object_buffers(
                 _ => return ERR_NOT_FOUND,
             }
         }
+        Kind::Icmp => {
+            let old = state.sockets.remove(socket_handle);
+            let new_handle = add_icmp_socket_sized(state, send_bytes, recv_bytes);
+            drop(old);
+            match state.objects.get_mut(&object_handle) {
+                Some(SocketObject::IcmpSocket(icmp)) => icmp.handle = new_handle,
+                _ => return ERR_NOT_FOUND,
+            }
+        }
     }
 
     0
@@ -313,10 +367,29 @@ fn with_namespace<R>(ns_handle: u64, f: impl FnOnce(&mut NamespaceState) -> R) -
 }
 
 fn poll_namespace(state: &mut NamespaceState, now: Instant) {
-    let poll_res = state.iface.poll(now, &mut state.device, &mut state.sockets);
-    let mut changed = !matches!(poll_res, smoltcp::iface::PollResult::None);
     let now_ms = now.total_millis();
     state.last_poll_ms = Some(now_ms);
+    // Resolver timers run before the interface poll so a retry leaves in this
+    // cycle and a timeout reply is delivered by it. No DNS socket or address is
+    // involved; both directions are packet-level.
+    let mut dns_progress = false;
+    if let Some(dns) = state.dns.as_mut() {
+        let (ingress, egress) = dns.step(now_ms);
+        dns_progress = !ingress.is_empty() || !egress.is_empty();
+        if let NamespaceDevice::Tunnel(device) = &mut state.device {
+            for packet in ingress {
+                dns_progress |= device.enqueue_rx(&packet).is_ok();
+            }
+            for packet in egress {
+                let _ = device.enqueue_tx(&packet);
+            }
+        }
+    }
+    let poll_res = match &mut state.device {
+        NamespaceDevice::Loopback(device) => state.iface.poll(now, device, &mut state.sockets),
+        NamespaceDevice::Tunnel(device) => state.iface.poll(now, device, &mut state.sockets),
+    };
+    let mut changed = dns_progress || !matches!(poll_res, smoltcp::iface::PollResult::None);
 
     let listener_handles: Vec<u64> = state
         .objects
@@ -564,6 +637,170 @@ pub extern "C" fn fiber_netns_create_loopback(ipv4_be: u32, prefix_len: u8) -> u
     handle
 }
 
+/// Create a raw IPv4 tunnel namespace with a fixed address and MTU.
+#[no_mangle]
+pub extern "C" fn fiber_netns_create_tunnel(ipv4_be: u32, prefix_len: u8, mtu: u16) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let ip = IpAddress::Ipv4(Ipv4Address::from(ipv4_be.to_be_bytes()));
+        if prefix_len > 32 || mtu < tunnel::MIN_MTU || !ip.is_unicast() {
+            return 0;
+        }
+        let mut device = TunnelDevice::new(mtu);
+        let config = Config::new(HardwareAddress::Ip);
+        let mut iface = Interface::new(config, &mut device, Instant::ZERO);
+        let mut configured = false;
+        iface.update_ip_addrs(|addrs| {
+            configured = addrs.push(IpCidr::new(ip, prefix_len)).is_ok();
+        });
+        if !configured {
+            return 0;
+        }
+        let state = new_namespace(iface, NamespaceDevice::Tunnel(device), ipv4_be, prefix_len);
+        let Ok(mut guard) = namespaces().lock() else {
+            return 0;
+        };
+        let handle = alloc_handle();
+        if handle == 0 || guard.contains_key(&handle) {
+            return 0;
+        }
+        guard.insert(handle, state);
+        handle
+    }))
+    .unwrap_or(0)
+}
+
+// Contain unexpected Rust panics without poisoning the shared namespace mutex.
+// These new APIs do not change the existing Loopback FFI paths.
+fn with_tunnel(handle: u64, f: impl FnOnce(&mut NamespaceState) -> i32) -> i32 {
+    let Ok(mut guard) = namespaces().lock() else {
+        return ERR_INVALID_STATE;
+    };
+    let Some(state) = guard.get_mut(&handle) else {
+        return ERR_NOT_FOUND;
+    };
+    if !matches!(state.device, NamespaceDevice::Tunnel(_)) {
+        return ERR_INVALID_STATE;
+    }
+    catch_unwind(AssertUnwindSafe(|| f(state))).unwrap_or(ERR_INVALID_STATE)
+}
+
+/// Copy one complete IPv4 packet into the bounded ingress queue.
+///
+/// # Safety
+/// For a non-null packet pointer and a length within the accepted MTU, the caller
+/// must provide len readable bytes for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_tunnel_rx(handle: u64, packet: *const u8, len: usize) -> i32 {
+    if packet.is_null() {
+        return ERR_INVALID_ARG;
+    }
+    with_tunnel(handle, |state| {
+        if let NamespaceDevice::Tunnel(device) = &state.device {
+            if let Err(rc) = device.check_rx_len(len) {
+                return rc;
+            }
+        } else {
+            return ERR_INVALID_STATE;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(packet, len) };
+        // An upstream answer for a tracked forward is rewritten to the MagicDNS
+        // endpoint and delivered through ingress; the original is dropped.
+        let rewritten = state.dns.as_mut().and_then(|dns| dns.handle_rx(bytes));
+        let result = {
+            let NamespaceDevice::Tunnel(device) = &mut state.device else {
+                return ERR_INVALID_STATE;
+            };
+            match rewritten {
+                Some(reply) => device.enqueue_rx(&reply),
+                None => device.enqueue_rx(bytes),
+            }
+        };
+        match result {
+            Ok(()) => {
+                state.notify();
+                0
+            }
+            Err(rc) => rc,
+        }
+    })
+}
+
+/// Copy and remove one complete egress packet (1), or return 0 if empty.
+/// A short destination returns ERR_MSG_SIZE without removing the packet and
+/// reports the required capacity in out_len.
+///
+/// # Safety
+/// Non-null out must be writable for cap bytes and out_len must be a writable,
+/// aligned usize pointer. The two output regions must not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_tunnel_tx(
+    handle: u64,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out.is_null() || out_len.is_null() || !out_len.is_aligned() || cap > isize::MAX as usize {
+        return ERR_INVALID_ARG;
+    }
+    unsafe { ptr::write(out_len, 0) };
+    with_tunnel(handle, |state| {
+        // Consume bounded local DNS answers, then hand one packet to the host.
+        // A local answer is smaller than the query budget and cannot loop.
+        for _ in 0..8 {
+            let front = {
+                let NamespaceDevice::Tunnel(device) = &state.device else {
+                    return ERR_INVALID_STATE;
+                };
+                device.tx_front().map(<[u8]>::to_vec)
+            };
+            let Some(packet) = front else {
+                return 0;
+            };
+            let now = state.last_poll_ms.unwrap_or(0);
+            let action = state.dns.as_mut().map(|dns| dns.handle_tx(&packet, now));
+            match action {
+                Some(dns::TxAction::Local(reply)) => {
+                    let NamespaceDevice::Tunnel(device) = &mut state.device else {
+                        return ERR_INVALID_STATE;
+                    };
+                    device.drain_tx();
+                    if device.enqueue_rx(&reply).is_err() {
+                        return ERR_WOULD_BLOCK;
+                    }
+                    state.notify();
+                    continue;
+                }
+                Some(dns::TxAction::Pass(rewritten)) => {
+                    let NamespaceDevice::Tunnel(device) = &mut state.device else {
+                        return ERR_INVALID_STATE;
+                    };
+                    if rewritten != packet {
+                        device.replace_front(rewritten);
+                    }
+                }
+                None => {}
+            }
+            let NamespaceDevice::Tunnel(device) = &mut state.device else {
+                return ERR_INVALID_STATE;
+            };
+            let Some(packet) = device.tx_front() else {
+                return 0;
+            };
+            let len = packet.len();
+            unsafe { ptr::write(out_len, len) };
+            if cap < len {
+                return ERR_MSG_SIZE;
+            }
+            unsafe { ptr::copy_nonoverlapping(packet.as_ptr(), out, len) };
+            if device.drain_tx() {
+                state.notify();
+            }
+            return 1;
+        }
+        0
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn fiber_netns_destroy(handle: u64) -> i32 {
     let removed = namespaces().lock().unwrap().remove(&handle);
@@ -603,6 +840,85 @@ pub extern "C" fn fiber_netns_poll(handle: u64, now_millis: i64, out_next_poll_m
         0
     })
     .unwrap_or_else(|rc| rc)
+}
+
+/// Install the virtual tailnet resolver on a tunnel namespace. The JSON snapshot is
+/// the control summary extended with peer aliases; it never contains credentials.
+///
+/// # Safety
+/// For a non-null `config` and a nonzero length, the caller must provide `len`
+/// readable bytes for the duration of the call.
+#[cfg(feature = "qualification")]
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_dns_configure(
+    handle: u64,
+    config: *const u8,
+    len: usize,
+) -> i32 {
+    if config.is_null() || len == 0 || len > 1 << 20 {
+        return ERR_INVALID_ARG;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(config, len) };
+    with_tunnel(handle, |state| match dns::configure(state, bytes) {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    })
+}
+
+/// Copy bounded resolver counters as JSON. Returns `-2` when the caller's buffer is
+/// too small and reports the required length through `written`.
+///
+/// # Safety
+/// `out`/`written` follow the same copy contract as the other `*_copy` exports.
+#[cfg(feature = "qualification")]
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_dns_stats(
+    handle: u64,
+    out: *mut u8,
+    cap: usize,
+    written: *mut usize,
+) -> i32 {
+    if written.is_null() || (cap > 0 && out.is_null()) {
+        return ERR_INVALID_ARG;
+    }
+    with_namespace(handle, |state| {
+        let data = state
+            .dns
+            .as_ref()
+            .map(|d| d.stats().to_string())
+            .unwrap_or_else(|| "{\"enabled\":false}".to_owned());
+        unsafe { ptr::write(written, data.len()) };
+        if data.len() > cap {
+            return -2;
+        }
+        if !data.is_empty() {
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), out, data.len()) };
+        }
+        0
+    })
+    .unwrap_or_else(|rc| rc)
+}
+
+#[cfg(not(feature = "qualification"))]
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_dns_configure(
+    _handle: u64,
+    _config: *const u8,
+    _len: usize,
+) -> i32 {
+    // Release/netstack builds refuse the qualification-only tailnet resolver.
+    ERR_NOT_SUPPORTED
+}
+
+#[cfg(not(feature = "qualification"))]
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_dns_stats(
+    _handle: u64,
+    _out: *mut u8,
+    _cap: usize,
+    _written: *mut usize,
+) -> i32 {
+    ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
@@ -684,6 +1000,10 @@ pub extern "C" fn fiber_socket_get_buffers(
             }
             Some(SocketObject::UdpSocket(udp)) => {
                 let socket = state.sockets.get::<UdpSocket>(udp.handle);
+                (socket.payload_send_capacity(), socket.payload_recv_capacity())
+            }
+            Some(SocketObject::IcmpSocket(icmp)) => {
+                let socket = state.sockets.get::<IcmpSocket>(icmp.handle);
                 (socket.payload_send_capacity(), socket.payload_recv_capacity())
             }
             None => return ERR_NOT_FOUND,
@@ -973,7 +1293,9 @@ pub extern "C" fn fiber_tcp_stream_connect(
 
         // Linux loopback semantics: connecting to a port with no listener fails
         // immediately with ECONNREFUSED instead of retransmitting SYNs.
-        if !is_tcp_listener_port_in_use(state, remote_port, None) {
+        if matches!(state.device, NamespaceDevice::Loopback(_))
+            && !is_tcp_listener_port_in_use(state, remote_port, None)
+        {
             return ERR_PROTOCOL;
         }
 
@@ -1249,6 +1571,12 @@ pub extern "C" fn fiber_socket_close(ns_handle: u64, socket_handle: u64) -> i32 
                     }
                 }
             }
+            SocketObject::IcmpSocket(icmp) => {
+                state.sockets.remove(icmp.handle);
+                if let Some(ident) = icmp.ident {
+                    state.icmp_idents.remove(&ident);
+                }
+            }
             SocketObject::UdpSocket(udp) => {
                 state.sockets.remove(udp.handle);
                 if let Some(port) = udp.local_port {
@@ -1511,4 +1839,195 @@ pub extern "C" fn fiber_udp_socket_get_local_endpoint(
         }
     })
     .unwrap_or_else(|rc| rc)
+}
+
+/// Explicit owner-installed IPv4 default route for the raw-IP device.
+#[no_mangle]
+pub extern "C" fn fiber_netns_tunnel_set_default_gateway(handle: u64, gateway_be: u32) -> i32 {
+    with_tunnel(handle, |state| {
+        if gateway_be == 0 {
+            state.iface.routes_mut().remove_default_ipv4_route();
+            state.notify();
+            return 0;
+        }
+        let gateway = Ipv4Address::from(gateway_be.to_be_bytes());
+        if !IpAddress::Ipv4(gateway).is_unicast() { return ERR_INVALID_ARG; }
+        if state.iface.routes_mut().add_default_ipv4_route(gateway).is_err() { return ERR_INVALID_STATE; }
+        state.notify();
+        0
+    })
+}
+
+/// Linux ping datagrams, restricted to tunnel namespaces and Echo Request/Reply.
+#[no_mangle]
+pub extern "C" fn fiber_icmp_socket_create_sized(ns_handle: u64, send_bytes: usize, recv_bytes: usize) -> u64 {
+    let mut result = 0;
+    let rc = with_tunnel(ns_handle, |state| {
+        let (send, recv) = normalize_buffer_sizes(send_bytes, recv_bytes);
+        let handle = add_icmp_socket_sized(state, send, recv);
+        result = alloc_handle();
+        state.objects.insert(result, SocketObject::IcmpSocket(IcmpSocketObject { handle, ident: None }));
+        0
+    });
+    if rc == 0 { result } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn fiber_icmp_socket_bind(ns_handle: u64, socket_handle: u64, ident: u16) -> i32 {
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle).cloned() else { return ERR_NOT_FOUND; };
+        if obj.ident.is_some() { return ERR_INVALID_STATE; }
+        let ident = if ident == 0 {
+            let Some(id) = (1..=u16::MAX).find(|id| !state.icmp_idents.contains(id)) else { return ERR_ADDR_IN_USE; };
+            id
+        } else { ident };
+        if state.icmp_idents.contains(&ident) { return ERR_ADDR_IN_USE; }
+        if state.sockets.get_mut::<IcmpSocket>(obj.handle).bind(icmp::Endpoint::Ident(ident)).is_err() {
+            return ERR_INVALID_STATE;
+        }
+        state.icmp_idents.insert(ident);
+        if let Some(SocketObject::IcmpSocket(obj)) = state.objects.get_mut(&socket_handle) { obj.ident = Some(ident); }
+        state.notify();
+        0
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fiber_icmp_socket_send_to(ns_handle: u64, socket_handle: u64, remote_ipv4_be: u32,
+    data: *const u8, len: usize, out_written: *mut usize) -> i32 {
+    if data.is_null() || out_written.is_null() { return ERR_INVALID_ARG; }
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle).cloned() else { return ERR_NOT_FOUND; };
+        let Some(ident) = obj.ident else { return ERR_INVALID_STATE; };
+        let NamespaceDevice::Tunnel(device) = &state.device else { return ERR_INVALID_STATE; };
+        if len < 8 || len > device.capabilities().max_transmission_unit.saturating_sub(20) { return ERR_MSG_SIZE; }
+        let input = unsafe { std::slice::from_raw_parts(data, len) };
+        // SOCK_DGRAM/IPPROTO_ICMP is the Linux ping socket, not arbitrary raw IP.
+        if input[0] != 8 || input[1] != 0 { return ERR_PROTOCOL; }
+        let remote = IpAddress::Ipv4(Ipv4Address::from(remote_ipv4_be.to_be_bytes()));
+        let sock = state.sockets.get_mut::<IcmpSocket>(obj.handle);
+        match sock.send(len, remote) {
+            Ok(packet) => {
+                packet.copy_from_slice(input);
+                packet[4..6].copy_from_slice(&ident.to_be_bytes());
+                let mut icmp = smoltcp::wire::Icmpv4Packet::new_unchecked(packet);
+                icmp.fill_checksum();
+                unsafe { ptr::write(out_written, len) };
+                state.notify();
+                0
+            }
+            Err(icmp::SendError::BufferFull) => ERR_WOULD_BLOCK,
+            Err(_) => ERR_PROTOCOL,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fiber_icmp_socket_recv_from(ns_handle: u64, socket_handle: u64,
+    out: *mut u8, cap: usize, out_read: *mut usize, out_ipv4: *mut u32) -> i32 {
+    if out.is_null() || out_read.is_null() || out_ipv4.is_null() { return ERR_INVALID_ARG; }
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle).cloned() else { return ERR_NOT_FOUND; };
+        let sock = state.sockets.get_mut::<IcmpSocket>(obj.handle);
+        while let Ok((bytes, IpAddress::Ipv4(addr))) = sock.recv() {
+            if bytes.len() < 8 || bytes[0] != 0 || bytes[1] != 0 { continue; }
+            let len = cap.min(bytes.len());
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), out, len);
+                ptr::write(out_read, len);
+                ptr::write(out_ipv4, encode_ipv4_be(addr));
+            }
+            return 0;
+        }
+        ERR_WOULD_BLOCK
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn fiber_icmp_socket_can_read(ns_handle: u64, socket_handle: u64) -> i32 {
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle) else { return ERR_NOT_FOUND; };
+        state.sockets.get::<IcmpSocket>(obj.handle).can_recv() as i32
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn fiber_icmp_socket_can_write(ns_handle: u64, socket_handle: u64) -> i32 {
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle) else { return ERR_NOT_FOUND; };
+        state.sockets.get::<IcmpSocket>(obj.handle).can_send() as i32
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn fiber_icmp_socket_get_local_endpoint(ns_handle: u64, socket_handle: u64,
+    out_ipv4: *mut u32, out_ident: *mut u16) -> i32 {
+    if out_ipv4.is_null() || out_ident.is_null() { return ERR_INVALID_ARG; }
+    with_tunnel(ns_handle, |state| {
+        let Some(SocketObject::IcmpSocket(obj)) = state.objects.get(&socket_handle) else { return ERR_NOT_FOUND; };
+        unsafe { ptr::write(out_ipv4, state.ipv4_be); ptr::write(out_ident, obj.ident.unwrap_or(0)); }
+        0
+    })
+}
+
+#[cfg(test)]
+mod tunnel_ping_tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_ping_socket_routes_and_receives_echo_reply() {
+        let ns = fiber_netns_create_tunnel(0x0a580002, 24, 1280);
+        assert_ne!(ns, 0);
+        assert_eq!(fiber_netns_tunnel_set_default_gateway(ns, 0x0a580001), 0);
+        assert_eq!(with_tunnel(ns, |state| {
+            state.iface.routes_mut().update(|routes| {
+                assert_eq!(routes.len(), 1);
+                assert_eq!(routes[0].via_router, IpAddress::Ipv4(Ipv4Address::new(10,88,0,1)));
+                assert_eq!(routes[0].cidr.prefix_len(),0);
+            });
+            0
+        }), 0);
+        let socket = fiber_icmp_socket_create_sized(ns, 4096, 4096);
+        assert_ne!(socket, 0);
+        assert_eq!(fiber_icmp_socket_bind(ns, socket, 0x1234), 0);
+        let data = [8, 0, 0, 0, 0, 0, 0, 1, 0xab, 0xcd];
+        let mut written = 0;
+        // Off-subnet destination proves the actual smoltcp route is installed.
+        assert_eq!(unsafe { fiber_icmp_socket_send_to(ns, socket, 0xc0000201, data.as_ptr(), data.len(), &mut written) }, 0);
+        assert_eq!(written, data.len());
+        assert_eq!(fiber_netns_poll(ns, 1, ptr::null_mut()), 0);
+        let mut packet = [0u8; 1280];
+        let mut length = 0;
+        assert_eq!(unsafe { fiber_netns_tunnel_tx(ns, packet.as_mut_ptr(), packet.len(), &mut length) }, 1);
+        assert_eq!(length, 30);
+        assert_eq!(&packet[12..20], &[10,88,0,2,192,0,2,1]);
+        assert_eq!(&packet[24..28], &[0x12,0x34,0,1]);
+        // Simulate the test peer's normal echo reply; no external network.
+        let source: [u8;4] = packet[12..16].try_into().unwrap();
+        packet.copy_within(16..20,12);
+        packet[16..20].copy_from_slice(&source);
+        packet[20] = 0;
+        smoltcp::wire::Ipv4Packet::new_unchecked(&mut packet[..20]).fill_checksum();
+        smoltcp::wire::Icmpv4Packet::new_unchecked(&mut packet[20..length]).fill_checksum();
+        assert_eq!(unsafe { fiber_netns_tunnel_rx(ns, packet.as_ptr(), length) }, 0);
+        assert_eq!(fiber_netns_poll(ns, 2, ptr::null_mut()), 0);
+        let mut reply = [0u8;32];
+        let mut read = 0;
+        let mut remote = 0;
+        assert_eq!(unsafe { fiber_icmp_socket_recv_from(ns, socket, reply.as_mut_ptr(), reply.len(), &mut read, &mut remote) }, 0);
+        assert_eq!(read, data.len());
+        assert_eq!(remote, 0xc0000201);
+        assert_eq!(&reply[4..10], &[0x12,0x34,0,1,0xab,0xcd]);
+        assert_eq!(fiber_netns_tunnel_set_default_gateway(ns, 0), 0);
+        assert_eq!(with_tunnel(ns, |state| {
+            state.iface.routes_mut().update(|routes| assert!(routes.is_empty()));
+            0
+        }), 0);
+        assert_eq!(fiber_socket_close(ns, socket), 0);
+        assert_eq!(fiber_netns_destroy(ns), 0);
+        let nat = fiber_netns_create_loopback(0x0a580002,24);
+        assert_eq!(fiber_icmp_socket_create_sized(nat,4096,4096),0);
+        assert_eq!(fiber_netns_tunnel_set_default_gateway(nat,0x0a580001),ERR_INVALID_STATE);
+        assert_eq!(fiber_netns_destroy(nat),0);
+    }
 }

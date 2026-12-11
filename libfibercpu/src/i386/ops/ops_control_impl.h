@@ -48,7 +48,23 @@ inline void RaiseInterrupt(EmuState* state, GprCache& gpr, uint8_t vector, Decod
 
     // Check if hook handles it
     bool handled = false;
-    if (state->interrupt_handlers[vector]) {
+    if (vector == 0x80 && state->syscall_frame_handler) {
+        handled = gpr.WithCanonical(state, [&] {
+            X86_SyscallFrame frame{};
+            frame.pc_after = state->ctx.eip;
+            frame.number = state->ctx.regs[EAX];
+            frame.arguments[0] = state->ctx.regs[EBX];
+            frame.arguments[1] = state->ctx.regs[ECX];
+            frame.arguments[2] = state->ctx.regs[EDX];
+            frame.arguments[3] = state->ctx.regs[ESI];
+            frame.arguments[4] = state->ctx.regs[EDI];
+            frame.arguments[5] = state->ctx.regs[EBP];
+            const int handled = state->syscall_frame_handler(state, &frame, state->syscall_frame_userdata);
+            if (handled && (frame.flags & X86_SYSCALL_RESULT_VALID))
+                state->ctx.regs[EAX] = static_cast<uint32_t>(frame.result);
+            return handled;
+        });
+    } else if (state->interrupt_handlers[vector]) {
         handled = gpr.WithCanonical(
             state, [&] { return state->interrupt_handlers[vector](state, vector, state->interrupt_userdata[vector]); });
     }

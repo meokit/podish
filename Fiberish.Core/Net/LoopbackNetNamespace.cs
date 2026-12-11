@@ -6,31 +6,48 @@ using Timer = Fiberish.Core.Timer;
 
 namespace Fiberish.Core.Net;
 
+public enum NetworkNamespaceTransport
+{
+    Nat,
+    Tunnel
+}
+
 public sealed class LoopbackNetNamespace : IDisposable
 {
     private static readonly NetstackNative.NetnsNotifyCallback NotifyThunk = OnNetnsNotify;
 
     private static readonly nint NotifyThunkPtr =
-        Marshal.GetFunctionPointerForDelegate(NotifyThunk);
+        OperatingSystem.IsBrowser() ? 0 : Marshal.GetFunctionPointerForDelegate(NotifyThunk);
 
     private readonly Lock _pumpGate = new();
     private readonly Dictionary<KernelScheduler, PollPump> _pumps = [];
     private int _pumpCount;
 
-    private LoopbackNetNamespace(ulong handle, uint ipv4Be, byte prefixLen)
+    private LoopbackNetNamespace(ulong handle, uint ipv4Be, byte prefixLen,
+        NetworkNamespaceTransport transport, ushort mtu)
     {
         Handle = handle;
         Ipv4AddressBe = ipv4Be;
         PrefixLength = prefixLen;
+        Transport = transport;
+        Mtu = mtu;
     }
 
     public uint Ipv4AddressBe { get; }
     public byte PrefixLength { get; }
+    public NetworkNamespaceTransport Transport { get; }
+    public ushort Mtu { get; }
     public ulong Handle { get; private set; }
 
     public IPAddress PrivateIpv4Address => new([
         (byte)(Ipv4AddressBe >> 24), (byte)(Ipv4AddressBe >> 16), (byte)(Ipv4AddressBe >> 8), (byte)Ipv4AddressBe
     ]);
+
+    /// <summary>
+    ///     Egress security policy for sockets that leave this namespace through host OS sockets.
+    ///     Local destinations never consult it; see <see cref="PrivateEgressPolicy" />.
+    /// </summary>
+    public PrivateEgressPolicy EgressPolicy { get; set; } = PrivateEgressPolicy.CreateDefault();
 
     public void Dispose()
     {
@@ -66,6 +83,29 @@ public sealed class LoopbackNetNamespace : IDisposable
         if (handle == 0)
             throw new InvalidOperationException("Failed to create loopback net namespace.");
 
+        return FromHandle(handle, NetworkNamespaceTransport.Nat, 1500);
+    }
+
+    public static LoopbackNetNamespace CreateTunnel(uint ipv4Be, byte prefixLen, ushort mtu)
+    {
+        var handle = NetstackNative.CreateTunnel(ipv4Be, prefixLen, mtu);
+        if (handle == 0)
+            throw new InvalidOperationException("Failed to create tunnel net namespace.");
+
+        return FromHandle(handle, NetworkNamespaceTransport.Tunnel, mtu);
+    }
+
+    // GuestNetworkState is the sole owner of default route policy.
+    internal int SetTunnelDefaultGateway(uint gatewayBe)
+    {
+        ThrowIfDisposed();
+        return Transport == NetworkNamespaceTransport.Tunnel
+            ? NetstackNative.TunnelSetDefaultGateway(Handle, gatewayBe)
+            : -3;
+    }
+
+    private static LoopbackNetNamespace FromHandle(ulong handle, NetworkNamespaceTransport transport, ushort mtu)
+    {
         var rc = NetstackNative.GetIpv4(handle, out var actualIp, out var actualPrefix);
         if (rc != 0)
         {
@@ -73,7 +113,7 @@ public sealed class LoopbackNetNamespace : IDisposable
             throw new InvalidOperationException($"Failed to read net namespace address (rc={rc}).");
         }
 
-        return new LoopbackNetNamespace(handle, actualIp, actualPrefix);
+        return new LoopbackNetNamespace(handle, actualIp, actualPrefix, transport, mtu);
     }
 
     public long Poll(long nowMillis)
@@ -230,6 +270,16 @@ public sealed class LoopbackNetNamespace : IDisposable
     {
         ThrowIfDisposed();
         return NetstackNative.LeaveMulticast(Handle, groupIpv4Be);
+    }
+
+    public UdpDatagramSocket CreateIcmpSocket(int sendBytes, int recvBytes)
+    {
+        ThrowIfDisposed();
+        if (Transport != NetworkNamespaceTransport.Tunnel)
+            throw new InvalidOperationException("ICMP datagrams are available only on a tunnel namespace.");
+        var socket = NetstackNative.CreateIcmpSocketSized(Handle, (nuint)sendBytes, (nuint)recvBytes);
+        if (socket == 0) throw new InvalidOperationException("Failed to create ICMP socket.");
+        return new UdpDatagramSocket(this, socket, icmp: true);
     }
 
     private void ThrowIfDisposed()
@@ -619,11 +669,13 @@ public sealed class LoopbackNetNamespace : IDisposable
     {
         private readonly LoopbackNetNamespace _namespace;
         private ulong _handle;
+        private readonly bool _icmp;
 
-        internal UdpDatagramSocket(LoopbackNetNamespace @namespace, ulong handle)
+        internal UdpDatagramSocket(LoopbackNetNamespace @namespace, ulong handle, bool icmp = false)
         {
             _namespace = @namespace;
             _handle = handle;
+            _icmp = icmp;
         }
 
         public bool CanRead
@@ -631,7 +683,7 @@ public sealed class LoopbackNetNamespace : IDisposable
             get
             {
                 ThrowIfDisposed();
-                var rc = NetstackNative.UdpSocketCanRead(_namespace.Handle, _handle);
+                var rc = _icmp ? NetstackNative.IcmpSocketCanRead(_namespace.Handle, _handle) : NetstackNative.UdpSocketCanRead(_namespace.Handle, _handle);
                 if (rc < 0)
                     throw new InvalidOperationException($"Failed to query UDP read readiness (rc={rc}).");
                 return rc != 0;
@@ -643,7 +695,7 @@ public sealed class LoopbackNetNamespace : IDisposable
             get
             {
                 ThrowIfDisposed();
-                var rc = NetstackNative.UdpSocketCanWrite(_namespace.Handle, _handle);
+                var rc = _icmp ? NetstackNative.IcmpSocketCanWrite(_namespace.Handle, _handle) : NetstackNative.UdpSocketCanWrite(_namespace.Handle, _handle);
                 if (rc < 0)
                     throw new InvalidOperationException($"Failed to query UDP write readiness (rc={rc}).");
                 return rc != 0;
@@ -655,8 +707,8 @@ public sealed class LoopbackNetNamespace : IDisposable
             get
             {
                 ThrowIfDisposed();
-                var rc = NetstackNative.UdpSocketGetLocalEndpoint(_namespace.Handle, _handle, out var ipv4Be,
-                    out var port);
+                var rc = _icmp ? NetstackNative.IcmpSocketGetLocalEndpoint(_namespace.Handle, _handle, out var ipv4Be, out var port)
+                    : NetstackNative.UdpSocketGetLocalEndpoint(_namespace.Handle, _handle, out ipv4Be, out port);
                 if (rc != 0)
                     throw new InvalidOperationException($"Failed to query UDP local endpoint (rc={rc}).");
                 return new IPEndPoint(
@@ -693,7 +745,7 @@ public sealed class LoopbackNetNamespace : IDisposable
         public int TryBind(ushort localPort)
         {
             ThrowIfDisposed();
-            return NetstackNative.UdpSocketBind(_namespace.Handle, _handle, localPort);
+            return _icmp ? NetstackNative.IcmpSocketBind(_namespace.Handle, _handle, localPort) : NetstackNative.UdpSocketBind(_namespace.Handle, _handle, localPort);
         }
 
         public void Bind(ushort localPort)
@@ -710,9 +762,8 @@ public sealed class LoopbackNetNamespace : IDisposable
             {
                 fixed (byte* ptr = data)
                 {
-                    var rc = NetstackNative.UdpSocketSendTo(_namespace.Handle, _handle, remoteIpv4Be, remotePort, ptr,
-                        (nuint)data.Length,
-                        out var nativeWritten);
+                    var rc = _icmp ? NetstackNative.IcmpSocketSendTo(_namespace.Handle, _handle, remoteIpv4Be, ptr, (nuint)data.Length, out var nativeWritten)
+                        : NetstackNative.UdpSocketSendTo(_namespace.Handle, _handle, remoteIpv4Be, remotePort, ptr, (nuint)data.Length, out nativeWritten);
                     written = rc == 0 ? checked((int)nativeWritten) : 0;
                     return rc;
                 }
@@ -734,9 +785,9 @@ public sealed class LoopbackNetNamespace : IDisposable
             {
                 fixed (byte* ptr = buffer)
                 {
-                    var rc = NetstackNative.UdpSocketRecvFrom(_namespace.Handle, _handle, ptr, (nuint)buffer.Length,
-                        out var nativeRead,
-                        out var ipv4Be, out var port);
+                    ushort port = 0;
+                    var rc = _icmp ? NetstackNative.IcmpSocketRecvFrom(_namespace.Handle, _handle, ptr, (nuint)buffer.Length, out var nativeRead, out var ipv4Be)
+                        : NetstackNative.UdpSocketRecvFrom(_namespace.Handle, _handle, ptr, (nuint)buffer.Length, out nativeRead, out ipv4Be, out port);
                     if (rc != 0)
                     {
                         read = 0;

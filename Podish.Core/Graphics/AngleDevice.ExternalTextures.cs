@@ -1,11 +1,13 @@
 using System.Buffers.Binary;
+using static Podish.Core.Graphics.GlesOp;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class AngleDevice
 {
-    private const uint TextureExternal = 0x8D65, TextureBindingExternal = 0x8D67, RequiredTextureUnits = 0x8D68;
-    private const int Linear = 0x2601, Nearest = 0x2600, ClampToEdge = 0x812F;
+    private const uint TextureExternal = GL_TEXTURE_EXTERNAL_OES, TextureBindingExternal = GL_TEXTURE_BINDING_EXTERNAL_OES, RequiredTextureUnits = GL_REQUIRED_TEXTURE_IMAGE_UNITS_OES;
+    private const int Linear = GL_LINEAR, Nearest = GL_NEAREST, ClampToEdge = GL_CLAMP_TO_EDGE;
 
     private sealed class ExternalTexture
     {
@@ -14,14 +16,14 @@ internal sealed unsafe partial class AngleDevice
         internal KmsEglOutput.TextureBo? Buffer;
     }
 
-    private bool DispatchExternalTextureGl(Context context, uint op, Span<uint> a, GuestMemory guest, out int value)
+    private bool DispatchExternalTextureGl(Context context, uint op, GlesArgs a, GuestMemory guest, out int value)
     {
         var state = context.Managed!;
         value = 0;
         if (op is GlGetBooleanv or GlGetFloatv or GlGetIntegerv && a[0] == TextureBindingExternal)
         {
             uint name = state.ExternalTextureUnits.GetValueOrDefault((uint)GetInteger(ActiveTexture));
-            WriteTextureQuery(op, guest, a[1], (int)name);
+            WriteTextureQuery(op, guest, a.Pointer(1), (int)name);
             return true;
         }
         if (op == GlIsTexture && a[0] != 0 &&
@@ -59,7 +61,7 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private static void WriteTextureQuery(uint op, GuestMemory guest, uint address, int value)
+    private static void WriteTextureQuery(uint op, GuestMemory guest, ulong address, int value)
     {
         Span<byte> bytes = stackalloc byte[sizeof(int)];
         if (op == GlGetBooleanv)
@@ -89,7 +91,7 @@ internal sealed unsafe partial class AngleDevice
         {
             if (((delegate* unmanaged[Cdecl]<uint, byte>)Gl("glIsTexture"))(name) != 0)
                 return Flag(context, InvalidOperation);
-            if (state.ExternalTextures.Count >= MaxObjects) return Flag(context, 0x0505);
+            if (state.ExternalTextures.Count >= MaxObjects) return Flag(context, GL_OUT_OF_MEMORY);
             // Reserve the name in ANGLE's namespace with an incomplete 2D backing.
             // Its binding stays private and the guest sees it only on the external target.
             var previous = (uint)GetInteger(TextureBinding2D);
@@ -110,48 +112,58 @@ internal sealed unsafe partial class AngleDevice
         return state.ExternalTextures.GetValueOrDefault(name) ?? state.DefaultExternalTexture;
     }
 
-    private int ExternalTextureParameter(Context context, uint op, Span<uint> a, GuestMemory guest)
+    private int ExternalTextureParameter(Context context, uint op, GlesArgs a, GuestMemory guest)
     {
         var texture = ExternalTextureOnUnit(context.Managed!, (uint)GetInteger(ActiveTexture));
+        var result = ExternalSamplerParameter(context, op, a, guest, ref texture.Min, ref texture.Mag);
+        if (texture.Sampler != 0 && op is not (GlGetTexParameterfv or GlGetTexParameteriv) &&
+            a[1] is MagFilter or MinFilter)
+            _kms!.SetImageSamplerParameter(texture.Sampler, a[1], a[1] == MinFilter ? texture.Min : texture.Mag);
+        return result;
+    }
+
+    private static int ExternalSamplerParameter(Context context, uint op, GlesArgs a, GuestMemory guest,
+        ref int min, ref int mag)
+    {
         var parameter = a[1];
         if (op is GlGetTexParameterfv or GlGetTexParameteriv)
         {
             int value = parameter switch
             {
-                MinFilter => texture.Min,
-                MagFilter => texture.Mag,
+                MinFilter => min,
+                MagFilter => mag,
                 WrapS or WrapT => ClampToEdge,
                 RequiredTextureUnits => 1, // The managed RGB image uses one texture.
                 _ => -1,
             };
             if (value < 0) return Flag(context, InvalidEnum);
-            WriteTextureQuery(op, guest, a[2], value);
+            WriteTextureQuery(op, guest, a.Pointer(2), value);
             return 0;
         }
 
-        uint raw = a[2];
+        uint raw;
         if (op is GlTexParameteriv or GlTexParameterfv)
         {
             Span<byte> data = stackalloc byte[sizeof(uint)];
-            guest.Read(a[2], data);
+            guest.Read(a.Pointer(2), data);
             raw = BinaryPrimitives.ReadUInt32LittleEndian(data);
         }
+        else raw = a[2];
         var numeric = op is GlTexParameterf or GlTexParameterfv
             ? BitConverter.UInt32BitsToSingle(raw) : (int)raw;
         switch (parameter)
         {
             case MinFilter when numeric is Linear or Nearest:
-                texture.Min = (int)numeric;
+                min = (int)numeric;
                 break;
             case MagFilter when numeric is Linear or Nearest:
-                texture.Mag = (int)numeric;
+                mag = (int)numeric;
                 break;
             case WrapS or WrapT when numeric == ClampToEdge:
                 break;
             default:
                 return Flag(context, InvalidEnum);
         }
-        if (texture.Sampler != 0) _kms!.SetImageSamplerParameter(texture.Sampler, parameter, (int)numeric);
         return 0;
     }
 
@@ -162,7 +174,7 @@ internal sealed unsafe partial class AngleDevice
         if (texture.Sampler == 0)
         {
             var sampler = _kms!.CreateImageSampler();
-            if (sampler == 0) return Flag(context, 0x0505);
+            if (sampler == 0) return Flag(context, GL_OUT_OF_MEMORY);
             _kms.SetImageSamplerParameter(sampler, MinFilter, texture.Min);
             _kms.SetImageSamplerParameter(sampler, MagFilter, texture.Mag);
             _kms.SetImageSamplerParameter(sampler, WrapS, ClampToEdge);

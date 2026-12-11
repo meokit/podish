@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
-        <TargetFramework>net11.0</TargetFramework>
+        <TargetFramework>net12.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -41,7 +41,7 @@
         <!-- Keep generated inputs outside the CMake tree: changing toolchains may recreate that tree. -->
         <SuperOpcodeGenerationDir>$([System.IO.Path]::Combine('$(MSBuildThisFileDirectory)', '$(BaseIntermediateOutputPath)', 'superopcode'))</SuperOpcodeGenerationDir>
         <SuperOpcodeSource Condition="'$(SuperOpcodeManifest)' != '' And '$(SuperOpcodeSource)' == ''">$(SuperOpcodeGenerationDir)/superopcodes.generated.cpp</SuperOpcodeSource>
-        <SuperOpcodeGeneratorDll>$(MSBuildThisFileDirectory)../Podish.PerfTools/bin/Release/net11.0/Podish.PerfTools.dll</SuperOpcodeGeneratorDll>
+        <SuperOpcodeGeneratorDll>$(MSBuildThisFileDirectory)../Podish.PerfTools/bin/Release/net12.0/Podish.PerfTools.dll</SuperOpcodeGeneratorDll>
          <FibercpuWasmDownloadUrl Condition="'$(FibercpuWasmDownloadUrl)' == ''"></FibercpuWasmDownloadUrl>
          <LibFibercpuSourceDir>$(MSBuildThisFileDirectory)../libfibercpu</LibFibercpuSourceDir>
          <LibFibercpuSourceExists Condition="Exists('$(LibFibercpuSourceDir)/CMakeLists.txt')">true</LibFibercpuSourceExists>
@@ -52,9 +52,9 @@
      </PropertyGroup>
 
     <ImportGroup Condition="'$(IsBrowserWasm)' == 'true' And '$(EmscriptenToolchainFile)' == ''">
-        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Node.net11"/>
-        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Sdk.net11"/>
-        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Cache.net11"/>
+        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Node.net12"/>
+        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Sdk.net12"/>
+        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Cache.net12"/>
     </ImportGroup>
 
     <PropertyGroup Condition="'$(IsBrowserWasm)' == 'true'">
@@ -120,7 +120,7 @@
                Text="Unknown FibercpuBakingPreset '$(NativeBakingPreset)'. Choose custom, 1.5m, 3m or 10m." />
         <MakeDir Directories="$(SuperOpcodeGenerationDir)" />
         <WriteLinesToFile File="$(SuperOpcodeGenerationDir)/native-options.txt"
-            Lines="i386=$(FiberGuestI386);aarch64=$(FiberGuestAArch64);aarch64_smp=$(FiberAArch64SmpEnabled);i386_smp=$(FiberI386SmpEnabled);aarch64_plan=$(AArch64OperandPlanFile);aarch64_pin=$(AArch64PinRegister);aarch64_pins=$(AArch64PinRegisters);baking_preset=$(NativeBakingPreset);fusion=$(FusionStrategy);budget=$(OperandBudget);pin=$(GprPin);pins=$(GprPinRegisters);writeback=$(GprWriteBack);coverage=$(PinSpecialization);plan=$(OperandPlanFile);static=$(StaticInstructionSpecialization);linked_block_cache=$(LinkedBlockCacheFile);i386_jit=$(I386Jit);aarch64_jit=$(AArch64Jit);wasm_jit=$(WasmBlockJit);native_clang=$(NativeClangDir);super=$(EnableSuperOpcodes);source=$(SuperOpcodeSource);handler=$(EnableHandlerProfile);block=$(EnableBlockProfile);sequence=$(EnableSequenceProfile)"
+            Lines="i386=$(FiberGuestI386);aarch64=$(FiberGuestAArch64);aarch64_smp=$(FiberAArch64SmpEnabled);i386_smp=$(FiberI386SmpEnabled);aarch64_plan=$(AArch64OperandPlanFile);aarch64_pin=$(AArch64PinRegister);aarch64_pins=$(AArch64PinRegisters);baking_preset=$(NativeBakingPreset);fusion=$(FusionStrategy);budget=$(OperandBudget);pin=$(GprPin);pins=$(GprPinRegisters);writeback=$(GprWriteBack);coverage=$(PinSpecialization);plan=$(OperandPlanFile);static=$(StaticInstructionSpecialization);linked_block_cache=$(LinkedBlockCacheFile);i386_jit=$(I386Jit);aarch64_jit=$(AArch64Jit);wasm_jit=$(WasmBlockJit);browser_shared=$(IsBrowserWasm);native_clang=$(NativeClangDir);super=$(EnableSuperOpcodes);source=$(SuperOpcodeSource);handler=$(EnableHandlerProfile);block=$(EnableBlockProfile);sequence=$(EnableSequenceProfile)"
             Overwrite="true" WriteOnlyWhenDifferent="true" />
     </Target>
 
@@ -154,6 +154,9 @@
             <CMakeSuperOpcodes Condition="'$(EnableSuperOpcodes)' == 'false'">OFF</CMakeSuperOpcodes>
             <CMakeSuperOpcodes Condition="'$(CMakeSuperOpcodes)' == ''">ON</CMakeSuperOpcodes>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_ENABLE_HANDLER_PROFILE=$(CMakeHandlerProfile)</CMakeArgs>
+            <CMakeHotProfile Condition="'$(PodishAArch64HotProfile)' == 'true'">ON</CMakeHotProfile>
+            <CMakeHotProfile Condition="'$(CMakeHotProfile)' == ''">OFF</CMakeHotProfile>
+            <CMakeArgs>$(CMakeArgs) -DFIBERCPU_AARCH64_HOT_PROFILE=$(CMakeHotProfile)</CMakeArgs>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_ENABLE_BLOCK_PROFILE=$(CMakeBlockProfile)</CMakeArgs>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_ENABLE_SUPEROPCODES=$(CMakeSuperOpcodes)</CMakeArgs>
             <CMakeSequenceProfile Condition="'$(EnableSequenceProfile)' == 'true'">ON</CMakeSequenceProfile>
@@ -168,7 +171,7 @@
             <CMakeArgs Condition="'$(IsBrowserWasm)' != 'true'">$(CMakeArgs) -DFIBERCPU_LINKED_BLOCK_CACHE_FILE=&quot;$(LinkedBlockCacheFile)&quot;</CMakeArgs>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_STATIC_SPECIALIZATION=$(StaticInstructionSpecialization) -DFIBERCPU_ENABLE_AARCH64_JIT=$(AArch64Jit) -DFIBERCPU_ENABLE_I386_JIT=$(I386Jit)</CMakeArgs>
             <CMakeGeneratorArgs Condition="'$(IsBrowserWasm)' == 'true'">-G Ninja</CMakeGeneratorArgs>
-            <CMakeArgs Condition="'$(IsBrowserWasm)' == 'true'">$(CMakeArgs) -DFIBERCPU_ENABLE_WASM_JIT=$(WasmBlockJit) -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_TOOLCHAIN_FILE=&quot;$(EmscriptenToolchainFile)&quot; -DCMAKE_CROSSCOMPILING_EMULATOR=&quot;$(BrowserWasmNodeExecutable)&quot;</CMakeArgs>
+            <CMakeArgs Condition="'$(IsBrowserWasm)' == 'true'">$(CMakeArgs) -DFIBERCPU_ENABLE_WASM_JIT=$(WasmBlockJit) -DCMAKE_C_FLAGS=-pthread -DCMAKE_CXX_FLAGS=-pthread -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_TOOLCHAIN_FILE=&quot;$(EmscriptenToolchainFile)&quot; -DCMAKE_CROSSCOMPILING_EMULATOR=&quot;$(BrowserWasmNodeExecutable)&quot;</CMakeArgs>
         </PropertyGroup>
 
         <Message Text="Building libfibercpu with CMake (Incremental check passed)..." Importance="High"/>

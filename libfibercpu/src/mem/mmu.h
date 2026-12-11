@@ -2447,10 +2447,12 @@ public:
     [[nodiscard]] HostAddr resolve_arm_safe_for_write(uint64_t address);
     [[nodiscard]] Property get_arm_property(uint64_t address) const;
     [[nodiscard]] MemResult<HostAddr> resolve_arm_ptr(uint64_t address, Property permission);
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
     void trace_arm_atomic(uint64_t address, const void* value, size_t size, bool write) {
         if (has_arm_mem_hook()) call_arm_mem_hook(address, value, size, write);
     }
+#endif
+#if FIBERCPU_AARCH64_SMP
     template <bool Write>
     bool copy_arm_guest_no_fault(uint64_t address, size_t size, std::conditional_t<Write, const void*, void*> buffer);
 #endif

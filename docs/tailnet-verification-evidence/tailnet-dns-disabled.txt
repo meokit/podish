@@ -1,0 +1,5 @@
+# Tailnet DNS disabled run (no exit node): webview-dns/disabled.log
+# date: 2026-12-11 05:01-05:15 (host)
+# CONN| LinkAddresses: [ 10.88.0.2/24 ] DnsAddresses: [ /100.100.100.100 ]
+# WVB|DNS_MAGIC|PING podish-official-echo.podish.test (100.64.0.9) 56(84) bytes of data.
+# WVB|DNS_PUBLIC|ping: unknown host example.com

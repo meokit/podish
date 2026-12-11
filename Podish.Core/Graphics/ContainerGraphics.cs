@@ -12,23 +12,19 @@ internal static class ContainerGraphics
 
     internal static AngleDevice? Mount(SyscallManager syscalls, KernelScheduler scheduler,
         FramebufferDevice? framebuffer, VirtualConsoleInput? kmsInput, bool gles, bool kmsDrm,
-        KmsEglWindow? kmsWindow, VirtualDrmScanout? compositorScanout, KmsEglOutput? compositorTextures, ILogger logger)
+        KmsEglWindow? kmsWindow, VirtualDrmScanout? compositorScanout, KmsEglOutput? compositorTextures, ILogger logger,
+        string? angleDirectory = null, bool linearWayland = false)
     {
-        if (gles && (OperatingSystem.IsBrowser() || OperatingSystem.IsIOS()))
-            throw new ContainerConfigurationException("ANGLE GLES is only available in a desktop host process.");
-
-        var angle = Environment.GetEnvironmentVariable("PODISH_ANGLE_DIR");
-        if (gles && string.IsNullOrEmpty(angle))
-            throw new ContainerConfigurationException("Set PODISH_ANGLE_DIR to the host ANGLE EGL/GLES library directory.");
-        var guest = Environment.GetEnvironmentVariable("PODISH_GLES_GUEST_DIR") ??
-                    Path.GetFullPath("artifacts/podish-gles/guest");
+        if (gles && OperatingSystem.IsBrowser())
+            throw new ContainerConfigurationException("ANGLE GLES is not available in browser WebAssembly.");
 
         try
         {
-            if (gles || kmsDrm)
-                MountGuestLibraries(syscalls, guest, gles, kmsDrm || compositorTextures != null);
-
-            var device = gles ? new AngleDevice(Path.GetFullPath(angle!), framebuffer, kmsWindow, logger, compositorTextures) : null;
+            var selection = gles ? HostGlLibrary.ResolveSelection(angleDirectory) : null;
+            if (selection?.IsZink == true &&
+                (framebuffer != null || kmsDrm || kmsWindow != null || compositorScanout != null || compositorTextures != null))
+                throw new InvalidOperationException("Direct Host Zink requires the shared linear GPU presentation path, not ANGLE texture or KMS output.");
+            var device = gles ? new AngleDevice(selection!, framebuffer, kmsWindow, logger, compositorTextures, linearWayland: linearWayland) : null;
             try
             {
                 if (device != null) syscalls.RegisterVirtualCharacterDevice(AngleDevice.Name, device.CreateInode);
@@ -42,8 +38,10 @@ internal static class ContainerGraphics
                     syscalls.RegisterVirtualCharacterDevice("dri/renderD128", _ => card!.CreateRenderNode());
                     var input = framebuffer?.Input ?? kmsInput;
                     input?.RegisterEvdev(syscalls, scheduler);
-                    MountGraphicsSysfs(syscalls, input != null);
                 }
+                if (kmsDrm || compositorScanout != null)
+                    MountGraphicsSysfs(syscalls, kmsDrm || compositorScanout != null,
+                        (framebuffer?.Input ?? kmsInput) != null);
                 return device;
             }
             catch
@@ -53,13 +51,45 @@ internal static class ContainerGraphics
             }
         }
         catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException or
-                                   DllNotFoundException or EntryPointNotFoundException or InvalidOperationException)
+                                   DllNotFoundException or EntryPointNotFoundException or InvalidOperationException or PlatformNotSupportedException)
         {
             throw new ContainerConfigurationException($"Could not start guest graphics. {ex.Message}");
         }
     }
 
-    private static void MountGuestLibraries(SyscallManager syscalls, string guest, bool gles, bool kmsDrm)
+    // Mount the correct ELF only after the initial ELF loader has selected
+    // the guest architecture (including mixed-architecture host builds).
+    internal static void MountGuestLibraries(SyscallManager syscalls, bool aarch64, bool gles, bool kmsDrm,
+        bool generatedGles, string? guestDirectory)
+    {
+        try
+        {
+            if (aarch64)
+            {
+                if (kmsDrm)
+                    throw new PlatformNotSupportedException("Built-in guest GBM glue currently targets IA-32.");
+                if (gles)
+                {
+                    var split = syscalls.PathWalk(GeneratedGlesLibraries.Aarch64VendorPath, followLink: false);
+                    GeneratedGlesLibraries.MountAarch64(syscalls,
+                        exposeVendorDependency: split.Dentry?.Inode?.Type == InodeType.File);
+                }
+                return;
+            }
+
+            var guest = !string.IsNullOrWhiteSpace(guestDirectory) ? guestDirectory :
+                Environment.GetEnvironmentVariable("PODISH_GLES_GUEST_DIR") ??
+                Path.GetFullPath("artifacts/podish-gles/guest");
+            MountI386Libraries(syscalls, guest, gles, kmsDrm, generatedGles);
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException or
+                                   InvalidOperationException or PlatformNotSupportedException)
+        {
+            throw new ContainerConfigurationException($"Could not mount guest graphics libraries. {ex.Message}");
+        }
+    }
+
+    private static void MountI386Libraries(SyscallManager syscalls, string guest, bool gles, bool kmsDrm, bool generatedGles)
     {
         using var source = new MountFile(syscalls.CreateDetachedTmpfsMount("podish-gles"));
         var root = source.Mount!.Root;
@@ -68,7 +98,9 @@ internal static class ContainerGraphics
         if (kmsDrm) libraries.Add(("libgbm.so.1", "libgbm.so"));
         foreach (var (soname, alias) in libraries)
         {
-            var image = File.ReadAllBytes(Path.Combine(guest, soname));
+            var image = soname == GeneratedGlesLibraries.I386Soname && generatedGles
+                ? GeneratedGlesLibraries.ReadI386()
+                : File.ReadAllBytes(Path.Combine(guest, soname));
             if (image.Length < 20 || !image.AsSpan(0, 7).SequenceEqual("\u007fELF\u0001\u0001\u0001"u8) ||
                 image[16] != 3 || image[17] != 0 || image[18] != 3 || image[19] != 0)
                 throw new IOException($"{soname} is not an IA-32 ELF shared library.");
@@ -81,24 +113,32 @@ internal static class ContainerGraphics
         syscalls.BindMountSubtree(source.Mount!, "", GuestPath, readOnly: true);
     }
 
-    private static void MountGraphicsSysfs(SyscallManager syscalls, bool input)
+    private static void MountGraphicsSysfs(SyscallManager syscalls, bool kms, bool input)
     {
         using var source = new MountFile(syscalls.CreateDetachedTmpfsMount("podish-graphics-sysfs"));
         var mount = source.Mount!;
         // libudev verifies the filesystem type of the canonical device directory.
         mount.Root.SuperBlock.Type = new FileSystemType { Name = "sysfs" };
-        const string device = "devices/platform/podish-drm";
-        WriteNode("card0", 0);
-        WriteNode("renderD128", 128);
-        syscalls.WriteFileInDetachedMount(mount, device + "/uevent", "DRIVER=podish\nMODALIAS=platform:podish-drm\n"u8);
+        const string kmsDevice = "devices/platform/podish-drm";
+        if (kms)
+        {
+            WriteNode(kmsDevice, "card0", 0);
+            WriteNode(kmsDevice, "renderD128", 128);
+            WriteDevice(kmsDevice, "DRIVER=podish\nMODALIAS=platform:podish-drm\n"u8);
+        }
         syscalls.WriteFileInDetachedMount(mount, "bus/platform/uevent", []);
-        syscalls.CreateSymlinkInDetachedMount(mount, device + "/subsystem", "/sys/bus/platform");
-
         if (input) MountInputDiscovery(syscalls, mount);
-        foreach (var tree in new[] { "dev/char", "class/drm", device, "bus/platform" })
+        foreach (var tree in new[] { "dev/char", "class/drm", "bus/platform" })
             syscalls.BindMountSubtree(mount, tree, "/sys/" + tree, readOnly: true);
 
-        void WriteNode(string name, int minor)
+        void WriteDevice(string device, ReadOnlySpan<byte> uevent)
+        {
+            syscalls.WriteFileInDetachedMount(mount, device + "/uevent", uevent);
+            syscalls.CreateSymlinkInDetachedMount(mount, device + "/subsystem", "/sys/bus/platform");
+            syscalls.BindMountSubtree(mount, device, "/sys/" + device, readOnly: true);
+        }
+
+        void WriteNode(string device, string name, int minor)
         {
             var path = device + "/drm/" + name;
             var uevent = $"MAJOR=226\nMINOR={minor}\nDEVNAME=dri/{name}\nDEVTYPE=drm_minor\n";

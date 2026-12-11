@@ -1,0 +1,5 @@
+python3 tests/browser/android-software-display.py \
+  --wwwroot artifacts/publish-qual-terminal3/wwwroot \
+  --image-store artifacts/fixtures-hwc/served-hwc \
+  --out artifacts/evidence/p0-verify/terminal-delay \
+  --expect frame --exercise-terminal --close-delay 7000 --page-kill-ms 15000 --timeout 900

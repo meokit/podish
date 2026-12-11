@@ -36,23 +36,11 @@ public partial class SyscallManager
         LinuxConstants.MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED |
         LinuxConstants.MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
 
-    private static readonly long SysinfoUptimeStartTimestamp = Stopwatch.GetTimestamp();
-    private static readonly long TimesStartTimestamp = Stopwatch.GetTimestamp();
+    private static int GetSysinfoUptimeSeconds() =>
+        (int)Math.Min(int.MaxValue, MonotonicClock.Nanoseconds / NanosecondsPerSecond);
 
-    private static int GetSysinfoUptimeSeconds()
-    {
-        var elapsed = Stopwatch.GetTimestamp() - SysinfoUptimeStartTimestamp;
-        if (elapsed <= 0) return 0;
-        var seconds = elapsed / Stopwatch.Frequency;
-        if (seconds > int.MaxValue) return int.MaxValue;
-        return (int)seconds;
-    }
-
-    private static int GetElapsedTimesClockTicks()
-    {
-        var elapsed = Stopwatch.GetTimestamp() - TimesStartTimestamp;
-        return ClampClockTicksToInt(NanosecondsToUserClockTicks(FiberTask.ConvertStopwatchTicksToNanoseconds(elapsed)));
-    }
+    private static int GetElapsedTimesClockTicks() =>
+        ClampClockTicksToInt(NanosecondsToUserClockTicks(MonotonicClock.Nanoseconds));
 
 #pragma warning disable CS1998 // Async method lacks await operators - syscall handlers require async signature
     private async ValueTask<int> SysTime(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
@@ -237,25 +225,38 @@ public partial class SyscallManager
         return 0;
     }
 
-    private async ValueTask<int> SysGetPid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+    private static bool TryDispatchIdentity(uint operation, FiberTask? task, out int result)
     {
-        var task = engine.Owner as FiberTask;
-        return task?.Process.TGID ?? 1;
+        switch (operation)
+        {
+            case X86SyscallNumbers.getpid:
+                result = GetPidResult(task);
+                return true;
+            case X86SyscallNumbers.getppid:
+                result = GetPPidResult(task);
+                return true;
+            case X86SyscallNumbers.gettid:
+                result = GetTidResult(task);
+                return true;
+            default:
+                result = 0;
+                return false;
+        }
     }
 
-    private async ValueTask<int> SysGetPPid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var task = engine.Owner as FiberTask;
-        if (task == null) return -(int)Errno.EPERM;
+    // Share the identity semantics with the ordinary dispatcher and SMP reads.
+    private static int GetPidResult(FiberTask? task) => task?.Process.TGID ?? 1;
+    private static int GetPPidResult(FiberTask? task) => task == null ? -(int)Errno.EPERM : task.Process.PPID;
+    private static int GetTidResult(FiberTask? task) => task?.TID ?? -1;
 
-        return task.Process.PPID;
-    }
+    private ValueTask<int> SysGetPid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => ValueTask.FromResult(GetPidResult(engine.Owner as FiberTask));
 
-    private async ValueTask<int> SysGettid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var task = engine.Owner as FiberTask;
-        return task?.TID ?? -1;
-    }
+    private ValueTask<int> SysGetPPid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => ValueTask.FromResult(GetPPidResult(engine.Owner as FiberTask));
+
+    private ValueTask<int> SysGettid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => ValueTask.FromResult(GetTidResult(engine.Owner as FiberTask));
 
     private async ValueTask<int> SysSchedGetParam(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5,
         uint a6)
@@ -519,77 +520,56 @@ public partial class SyscallManager
         return 0;
     }
 
-    private async ValueTask<int> SysClockGetTime64(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5,
+    private ValueTask<int> SysClockGetTime64(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5,
         uint a6)
     {
         var clockId = (int)a1;
         var tsPtr = a2;
 
         if (!TryGetClockTime(engine, clockId, out var secs, out var nsecs))
-            return -(int)Errno.EINVAL;
+            return ValueTask.FromResult(-(int)Errno.EINVAL);
 
-        var buf = new byte[16];
-        BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(0, 8), secs);
-        BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(8, 8), nsecs);
+        Span<byte> buf = stackalloc byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(buf[..8], secs);
+        BinaryPrimitives.WriteInt64LittleEndian(buf[8..], nsecs);
 
         if (Strace)
-            Logger.LogTrace(
+            Logger.LogTraceDeferred(
                 "[SysClockGetTime64] clockId={ClockId} tsPtr=0x{TsPtr:X} secs={Secs} nsecs={Nsecs} bytes={Bytes}",
-                clockId,
-                tsPtr,
-                secs,
-                nsecs,
-                Convert.ToHexString(buf));
+                $"{clockId}{tsPtr}{secs}{nsecs}{Convert.ToHexString(buf)}");
 
-        if (!engine.CopyToUser(tsPtr, buf)) return -(int)Errno.EFAULT;
+        if (!engine.CopyToUser(tsPtr, buf)) return ValueTask.FromResult(-(int)Errno.EFAULT);
 
-        return 0;
+        return ValueTask.FromResult(0);
     }
 
-    private async ValueTask<int> SysNanosleep(Engine engine, ulong a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+    private ValueTask<int> SysNanosleep(Engine engine, ulong a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
     {
         var wordSize = GuestWordSize(engine);
         Span<byte> reqBuf = stackalloc byte[wordSize * 2];
-        if (!engine.CopyFromUser(a1, reqBuf)) return -(int)Errno.EFAULT;
+        if (!engine.CopyFromUser(a1, reqBuf)) return ValueTask.FromResult(-(int)Errno.EFAULT);
         var sec = wordSize == 8 ? (long)ReadGuestWord(reqBuf, wordSize) : (int)ReadGuestWord(reqBuf, wordSize);
         var nsec = wordSize == 8
             ? (long)ReadGuestWord(reqBuf[wordSize..], wordSize)
             : (int)ReadGuestWord(reqBuf[wordSize..], wordSize);
-        if (sec < 0 || nsec < 0 || nsec >= 1_000_000_000) return -(int)Errno.EINVAL;
+        if (sec < 0 || nsec < 0 || nsec >= 1_000_000_000) return ValueTask.FromResult(-(int)Errno.EINVAL);
 
         if (engine.Owner is FiberTask ownerTask)
-            Logger.LogInformation("[SysNanosleep] pid={Pid} tid={Tid} req={{sec={Sec}, nsec={Nsec}}}",
-                ownerTask.Process.TGID, ownerTask.TID, sec, nsec);
+            Logger.LogTraceDeferred("[SysNanosleep] pid={Pid} tid={Tid} req={{sec={Sec}, nsec={Nsec}}}",
+                $"{ownerTask.Process.TGID}{ownerTask.TID}{sec}{nsec}");
 
-        if (engine.Owner is not FiberTask fiberTask) return -(int)Errno.EPERM;
+        if (engine.Owner is not FiberTask fiberTask) return ValueTask.FromResult(-(int)Errno.EPERM);
         if (!TryConvertTimespecToTimeoutMs(sec, nsec, out var totalMs, out var timeoutErr))
-            return timeoutErr;
+            return ValueTask.FromResult(timeoutErr);
 
         var startNs = GetSleepClockNs(LinuxConstants.CLOCK_MONOTONIC);
         var requestedNs = sec > (long.MaxValue - nsec) / NanosecondsPerSecond
             ? long.MaxValue
             : sec * NanosecondsPerSecond + nsec;
 
-        // Linux nanosleep(2): invalid tv_nsec is EINVAL; interrupted relative sleeps return rem.
-        var res = await new SleepAwaitable(totalMs, fiberTask);
-
-        if (res == AwaitResult.Interrupted)
-        {
-            // Linux nanosleep(2): interrupted relative sleeps report the unslept interval in rem.
-            if (a2 != 0)
-            {
-                var elapsedNs = Math.Max(0L, GetSleepClockNs(LinuxConstants.CLOCK_MONOTONIC) - startNs);
-                var remainingNs = Math.Max(0L, requestedNs - elapsedNs);
-                var copied = engine.IsAArch64
-                    ? WriteTimespec64(engine, a2, remainingNs)
-                    : WriteTimespec32(engine, a2, remainingNs);
-                if (!copied) return -(int)Errno.EFAULT;
-            }
-
-            return -(int)Errno.ERESTARTSYS;
-        }
-
-        return 0;
+        var completion = new SleepSyscallCompletion(engine, LinuxConstants.CLOCK_MONOTONIC, startNs, requestedNs,
+            a2, engine.IsAArch64, -(int)Errno.ERESTARTSYS);
+        return BeginSleepSyscall(fiberTask, totalMs, completion);
     }
 
     private ValueTask<int> SysClockNanosleep(Engine engine, uint a1, uint a2, uint a3, uint a4,
@@ -604,14 +584,14 @@ public partial class SyscallManager
         return ClockNanosleep(engine, a1, a2, a3, a4, true);
     }
 
-    private async ValueTask<int> ClockNanosleep(Engine engine, uint a1, uint a2, ulong a3, ulong a4, bool time64)
+    private ValueTask<int> ClockNanosleep(Engine engine, uint a1, uint a2, ulong a3, ulong a4, bool time64)
     {
         var clockId = (int)a1;
         var flags = (int)a2;
         var reqPtr = a3;
         var remPtr = a4;
 
-        if ((flags & ~1) != 0) return -(int)Errno.EINVAL;
+        if ((flags & ~1) != 0) return ValueTask.FromResult(-(int)Errno.EINVAL);
         switch (clockId)
         {
             case LinuxConstants.CLOCK_REALTIME:
@@ -622,56 +602,75 @@ public partial class SyscallManager
             case LinuxConstants.CLOCK_REALTIME_ALARM:
             case LinuxConstants.CLOCK_BOOTTIME_ALARM:
                 // Valid alarm clocks, but sleeping on them requires CAP_WAKE_ALARM.
-                return -(int)Errno.EPERM;
+                return ValueTask.FromResult(-(int)Errno.EPERM);
             case LinuxConstants.CLOCK_PROCESS_CPUTIME_ID:
             case LinuxConstants.CLOCK_THREAD_CPUTIME_ID:
             case LinuxConstants.CLOCK_MONOTONIC_RAW:
             case LinuxConstants.CLOCK_REALTIME_COARSE:
             case LinuxConstants.CLOCK_MONOTONIC_COARSE:
                 // Valid clocks that cannot be slept on.
-                return -(int)Errno.EOPNOTSUPP;
+                return ValueTask.FromResult(-(int)Errno.EOPNOTSUPP);
             default:
-                return -(int)Errno.EINVAL;
+                return ValueTask.FromResult(-(int)Errno.EINVAL);
         }
 
         var reqBuf = new byte[time64 ? 16 : 8];
-        if (!engine.CopyFromUser(reqPtr, reqBuf)) return -(int)Errno.EFAULT;
+        if (!engine.CopyFromUser(reqPtr, reqBuf)) return ValueTask.FromResult(-(int)Errno.EFAULT);
         long sec = time64 ? BinaryPrimitives.ReadInt64LittleEndian(reqBuf.AsSpan(0, 8))
             : BinaryPrimitives.ReadInt32LittleEndian(reqBuf.AsSpan(0, 4));
         long nsec = time64 ? BinaryPrimitives.ReadInt64LittleEndian(reqBuf.AsSpan(8, 8))
             : BinaryPrimitives.ReadInt32LittleEndian(reqBuf.AsSpan(4, 4));
-        if (sec < 0 || nsec < 0 || nsec >= 1_000_000_000) return -(int)Errno.EINVAL;
+        if (sec < 0 || nsec < 0 || nsec >= 1_000_000_000) return ValueTask.FromResult(-(int)Errno.EINVAL);
 
-        if (engine.Owner is not FiberTask fiberTask) return -(int)Errno.EPERM;
+        if (engine.Owner is not FiberTask fiberTask) return ValueTask.FromResult(-(int)Errno.EPERM);
 
         var absolute = (flags & 1) != 0;
         var nowNs = GetSleepClockNs(clockId);
         var requestNs = checked(sec * 1_000_000_000L + nsec);
         var durationNs = absolute ? Math.Max(0L, requestNs - nowNs) : requestNs;
         if (absolute && durationNs == 0)
-            return 0;
+            return ValueTask.FromResult(0);
 
         var totalMs = durationNs == 0 ? 0 : (int)Math.Min(int.MaxValue, (durationNs + 999_999) / 1_000_000);
         var startNs = nowNs;
 
-        // Linux clock_nanosleep(2): TIMER_ABSTIME sleeps use an absolute deadline and do not write rem.
-        var res = await new SleepAwaitable(totalMs, fiberTask);
+        // Absolute sleeps do not write a remaining interval.
+        var completion = new SleepSyscallCompletion(engine, clockId, startNs, durationNs, absolute ? 0 : remPtr,
+            time64, -(int)Errno.EINTR);
+        return BeginSleepSyscall(fiberTask, totalMs, completion);
+    }
 
-        if (res == AwaitResult.Interrupted)
+    internal readonly record struct SleepSyscallCompletion(Engine Engine, int ClockId, long StartNs, long RequestedNs,
+        ulong RemainingPointer, bool Time64, int InterruptedResult)
+    {
+        internal int Complete(bool completed)
         {
-            // Linux clock_nanosleep(2): rem is only written for relative sleeps.
-            if (!absolute && remPtr != 0)
+            if (completed) return 0;
+            if (RemainingPointer != 0)
             {
-                var elapsedNs = Math.Max(0L, GetSleepClockNs(clockId) - startNs);
-                var remainingNs = Math.Max(0L, durationNs - elapsedNs);
-                if (!(time64 ? WriteTimespec64(engine, remPtr, remainingNs) : WriteTimespec32(engine, remPtr, remainingNs)))
-                    return -(int)Errno.EFAULT;
+                var elapsedNs = Math.Max(0L, GetSleepClockNs(ClockId) - StartNs);
+                var remainingNs = Math.Max(0L, RequestedNs - elapsedNs);
+                var copied = Time64
+                    ? WriteTimespec64(Engine, RemainingPointer, remainingNs)
+                    : WriteTimespec32(Engine, RemainingPointer, remainingNs);
+                if (!copied) return -(int)Errno.EFAULT;
             }
 
-            return -(int)Errno.EINTR;
+            return InterruptedResult;
         }
+    }
 
-        return 0;
+    private static ValueTask<int> BeginSleepSyscall(FiberTask task, int timeoutMs, SleepSyscallCompletion completion)
+    {
+        return task.TrySleepSyscall(timeoutMs, completion, out var pending)
+            ? pending
+            : AwaitSleepSyscall(task, timeoutMs, completion);
+    }
+
+    private static async ValueTask<int> AwaitSleepSyscall(FiberTask task, int timeoutMs, SleepSyscallCompletion completion)
+    {
+        var result = await new SleepAwaitable(timeoutMs, task);
+        return completion.Complete(result != AwaitResult.Interrupted);
     }
 
     private static long GetSleepClockNs(int clockId)
@@ -682,11 +681,7 @@ public partial class SyscallManager
             return ticks * 100;
         }
 
-        var freq = Stopwatch.Frequency;
-        var ticksNow = Stopwatch.GetTimestamp();
-        var secs = ticksNow / freq;
-        var rem = ticksNow % freq;
-        return secs * 1_000_000_000L + rem * 1_000_000_000L / freq;
+        return MonotonicClock.Nanoseconds;
     }
 
     private static bool TryGetClockTime(Engine engine, int clockId, out long secs, out long nsecs)
@@ -710,10 +705,9 @@ public partial class SyscallManager
             {
                 // We currently have one monotonic time source and no suspend accounting,
                 // so RAW/COARSE/BOOTTIME are approximated with the scheduler monotonic clock.
-                var freq = Stopwatch.Frequency;
-                var ticks = Stopwatch.GetTimestamp();
-                secs = ticks / freq;
-                nsecs = ticks % freq * 1_000_000_000L / freq;
+                var ns = MonotonicClock.Nanoseconds;
+                secs = ns / NanosecondsPerSecond;
+                nsecs = ns % NanosecondsPerSecond;
                 return true;
             }
             case LinuxConstants.CLOCK_PROCESS_CPUTIME_ID:
@@ -947,6 +941,9 @@ public partial class SyscallManager
                 var nameLen = Math.Min(len, 15);
                 var procName = Encoding.UTF8.GetString(rawName, 0, nameLen);
                 task.Process.Name = string.IsNullOrEmpty(procName) ? "process" : procName;
+#if PODISH_BOOT_PROFILE
+                if (task.IsBootProfileEglProbe) task.BootProfileThreadName = procName;
+#endif
                 return 0;
             }
 
@@ -1023,9 +1020,19 @@ public partial class SyscallManager
                 return task.Process.ThpDisabled ? 1 : 0;
 
             case LinuxConstants.PR_GET_SECCOMP:
+                return task.SeccompFilters == null ? 0 : 2;
             case LinuxConstants.PR_SET_SECCOMP:
+                return a2 == 2 ? InstallSeccomp(engine, task, a3, 0) : -(int)Errno.EINVAL;
             case LinuxConstants.PR_GET_SPECULATION_CTRL:
                 return -(int)Errno.EINVAL;
+
+            case LinuxConstants.PR_GET_KEEPCAPS:
+                return task.Process.KeepCapabilities ? 1 : 0;
+
+            case LinuxConstants.PR_SET_KEEPCAPS:
+                if (a2 > 1) return -(int)Errno.EINVAL;
+                task.Process.KeepCapabilities = a2 != 0;
+                return 0;
 
             case LinuxConstants.PR_SET_SECUREBITS:
                 if (a3 != 0 || a4 != 0 || a5 != 0)
@@ -1199,6 +1206,10 @@ public partial class SyscallManager
             var effective = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(i * 12, 4));
             var permitted = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(i * 12 + 4, 4));
             var inheritable = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(i * 12 + 8, 4));
+            if (i == 0 && process.StrictIdentityCapabilities && process.EUID != 0 &&
+                (effective & CredentialService.IdentityCapabilityMask) != 0 &&
+                !CredentialService.HasIdentityCapabilityConstraint(process))
+                return -(int)Errno.EPERM;
             if ((effective & ~permitted) != 0 || (permitted & ~process.CapPermitted[i]) != 0 ||
                 (inheritable & ~(process.CapInheritable[i] | process.CapBounding[i])) != 0 ||
                 (!canSetPcap && (inheritable & ~(process.CapInheritable[i] | process.CapPermitted[i])) != 0))

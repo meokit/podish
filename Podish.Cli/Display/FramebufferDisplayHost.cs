@@ -59,7 +59,7 @@ internal sealed class FramebufferDisplayHost(
                     output.Renderer.Blit(texture);
                     output.Present();
                     if (modeChanged)
-                        logger.LogDebug("Presented framebuffer mode {Width}x{Height}", frameWidth, frameHeight);
+                        logger.LogDebugDeferred("Presented framebuffer mode {Width}x{Height}", $"{frameWidth}{frameHeight}");
                 }
 
                 Thread.Sleep(16);

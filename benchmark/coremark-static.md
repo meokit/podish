@@ -30,7 +30,7 @@ with the SDKs required by both checkouts installed, run:
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File ./benchmark/compare_static_coremark.ps1 `
   -BaselineCli 'C:\path\to\baseline\Podish.Cli\bin\Release\net10.0\Podish.Cli.dll' `
-  -ChangedCli './Podish.Cli/bin/Release/net11.0/Podish.Cli.dll' `
+  -ChangedCli './Podish.Cli/bin/Release/net12.0/Podish.Cli.dll' `
   -Rootfs './artifacts/coremark-static'
 ```
 

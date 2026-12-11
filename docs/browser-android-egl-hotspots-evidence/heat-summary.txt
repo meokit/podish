@@ -1,0 +1,28 @@
+tid=198 snapshots=30.687..43.248 thread_samples=25 slice_ms=759.0 ready_ms=8999.6
+retired=71666646
+entries=9338811
+jit_entries=1367968
+decode_hits=640942
+decode_misses=61336
+decode_timing_samples=958
+decode_sample_ns=730000
+eligible=61334
+ineligible=0
+attempts=7760
+empty=16
+denied=0
+installs=7744
+install_failure=0
+bytes=7346706
+build_ns=28010000
+denied_build_ns=0
+install_ns=125470000
+first_samples total=36479: LoadStoreImmediate=11519, AddSubImmediate=6736, LogicalShifted=4054, LoadStorePair=3622, AddSubShifted=2370, CompareBranch=1481, TestBranch=1168, System=1112, BranchImmediate=771, Address=752, MoveWide=731, LogicalImmediate=551, Bitfield=301, Vector=269, BranchRegister=248, Multiply=242, LoadStoreRegister=206, BranchCondition=157, DataOneSource=69, AddSubExtended=39, ConditionalSelect=33, ScalarFloat=19, DataTwoSource=10, Extract=8, LoadStoreExclusive=7, ConditionalCompare=4
+jit_first_samples total=5280: LoadStoreImmediate=1290, AddSubImmediate=1282, AddSubShifted=858, LoadStorePair=557, LogicalShifted=422, CompareBranch=195, BranchImmediate=136, Address=113, TestBranch=86, LogicalImmediate=59, BranchRegister=57, MoveWide=54, LoadStoreRegister=45, Multiply=42, Vector=41, Bitfield=18, BranchCondition=13, AddSubExtended=7, DataOneSource=5
+ineligible_kinds total=0:
+stops total=7760: complete_or_terminal=6887, unsupported_emitter=556, non_retained=317
+empty_stops total=16: unsupported_emitter=13, non_retained=3
+unsupported_prefix total=556: System=467, DataTwoSource=70, Vector=14, ScalarFloat=4, LoadStoreImmediate=1
+sampled_decode_estimate_ms=46.7
+module_builder_ms=28.01 install_ms=125.47 (slice-boundary estimates only)
+Note: entries are dynamic block entries; opcode samples are only first ordinals, not all retired opcodes.

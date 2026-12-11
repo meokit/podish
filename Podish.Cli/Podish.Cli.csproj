@@ -12,6 +12,8 @@
     </ItemGroup>
 
     <ItemGroup>
+        <Compile Include="..\Podish.Core.Native\DesktopSceneRenderer.cs" Link="Wayland/DesktopSceneRenderer.cs"/>
+        <Compile Include="..\Podish.Core.Native\DesktopVulkanRenderer.cs" Link="Wayland/DesktopVulkanRenderer.cs"/>
         <PackageReference Include="System.CommandLine" Version="2.0.0-beta4.22272.1"/>
         <PackageReference Include="Microsoft.Extensions.Logging" Version="8.0.0"/>
         <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="8.0.0"/>
@@ -25,7 +27,7 @@
 
     <PropertyGroup>
         <OutputType>Exe</OutputType>
-        <TargetFramework>net11.0</TargetFramework>
+        <TargetFramework>net12.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -51,9 +53,12 @@
         <PodishNetstackStaticLibPath Condition="'$(PodishNetstackTarget)' == ''">..\Fiberish.Netstack\target\release\$(PodishNetstackLibName)</PodishNetstackStaticLibPath>
     </PropertyGroup>
 
+    <!-- .NET 12 optimized NativeAOT publish skips the full Build target.
+         Prepare RID-specific archives before publish even on that path. -->
     <Target Name="PrepareNativeAotDependencies"
-            BeforeTargets="Build"
-            Condition="'$(DesignTimeBuild)' != 'true' and '$(PublishAot)' == 'true' and '$(RuntimeIdentifier)' != ''">
+            BeforeTargets="Build;PrepareForPublish"
+            Condition="'$(DesignTimeBuild)' != 'true' and '$(NoBuild)' != 'true' and '$(PublishAot)' == 'true' and '$(RuntimeIdentifier)' != ''">
+        <Message Text="Preparing NativeAOT dependencies for $(RuntimeIdentifier)..." Importance="High"/>
         <MSBuild Projects="..\Fiberish.X86\Fiberish.X86.csproj"
                  Targets="BuildNativeLib"
                  BuildInParallel="false"

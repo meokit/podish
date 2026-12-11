@@ -80,12 +80,16 @@ public struct SigAction
 public class Process
 {
     public const int CapabilityKill = 5;
+    public const int CapabilitySetGid = 6;
+    public const int CapabilitySetUid = 7;
     public const int CapabilitySetPcap = 8;
     public const int CapabilityNetBindService = 10;
     public const int CapabilityNetAdmin = 12;
     public const int CapabilitySysAdmin = 21;
     public const int CapabilitySysNice = 23;
     public const int CapabilitySysResource = 24;
+    public const int CapabilityWakeAlarm = 35;
+    public const int CapabilityBlockSuspend = 36;
     public const int CapabilityLast = 40; // CAP_CHECKPOINT_RESTORE
     private static readonly byte[] EmptyCmdline = [];
     private static readonly ResourceLimit[] DefaultResourceLimits = CreateDefaultResourceLimits();
@@ -176,6 +180,10 @@ public class Process
     public bool IsChildSubreaper { get; set; }
     public int Dumpable { get; set; } = 1; // SUID_DUMP_USER
     public bool NoNewPrivs { get; set; }
+    internal bool KeepCapabilities { get; set; }
+    internal bool UseLinuxCapabilityTransitions { get; set; }
+    internal bool StrictIdentityCapabilities { get; set; }
+    internal SeccompFilter? IdentityCapabilityConstraint { get; set; }
     public int TscMode { get; set; } = LinuxConstants.PR_TSC_ENABLE;
     public bool ThpDisabled { get; set; }
     public long TimerSlackNs { get; set; } = 50_000;

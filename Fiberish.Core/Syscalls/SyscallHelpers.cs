@@ -483,6 +483,35 @@ public partial class SyscallManager
 #endif
     }
 
+    // Device ioctls that retain an SCM_RIGHTS/PRIME/sync-file reference
+    // across native calls must pin the actual file description, not its
+    // recyclable descriptor number.
+    internal LinuxFile? PinFD(int fd, FiberTask task)
+    {
+#if FIBER_AARCH64_SMP
+        return GetTaskFdTable(task).PinFile(fd);
+#else
+        var file = GetFD(fd, task);
+        file?.Get();
+        return file;
+#endif
+    }
+
+    internal bool TryFreeMatchingFD(int fd, LinuxFile expected, FiberTask task)
+    {
+        var table = GetTaskFdTable(task);
+#if FIBER_AARCH64_SMP
+        var removed = table.Remove(fd, expected);
+        if (removed == null) return false;
+#else
+        if (!table.Fds.TryGetValue(fd, out var removed) || !ReferenceEquals(removed, expected)) return false;
+        table.CloseOnExec.Remove(fd);
+        table.Fds.Remove(fd);
+#endif
+        CloseOwnedFile(removed, task.Process);
+        return true;
+    }
+
     private LinuxFile? GetIoFD(int fd)
     {
         var file = GetFD(fd);
@@ -677,6 +706,13 @@ public partial class SyscallManager
 
         foreach (var sb in superblocks)
         {
+            if (sb is SilkSuperBlock silk)
+            {
+                try { silk.FlushVolume(); }
+                catch (Exception ex) { Logger.LogWarning(ex, "SilkFS volume sync failed"); }
+                continue;
+            }
+
             List<Inode> inodes;
             lock (sb.Lock)
             {

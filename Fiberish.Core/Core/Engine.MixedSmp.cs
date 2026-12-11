@@ -47,8 +47,8 @@ public partial class Engine
         var end = address + (uint)length;
         for (var page = address & LinuxConstants.PageMask64; page < end; page += LinuxConstants.PageSize)
         {
-            if (!mappings.TryGetBinding(page, out var binding) || binding?.Page is not { } resident ||
-                !resident.HostPage.IsPooledWithoutExecAliasesWhileMapped())
+            if (!mappings.TryGetBinding(page, out var binding) || binding?.HostPage is not { } hostPage ||
+                !hostPage.IsPooledWithoutExecAliasesWhileMapped())
                 return false;
         }
         return true;

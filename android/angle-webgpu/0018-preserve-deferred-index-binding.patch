@@ -1,0 +1,19 @@
+diff --git a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+@@ -1364,13 +1364,12 @@
+             }
+         }
+ 
++        mDirtyBits.reset();
+         if (reAddDirtyIndexBufferBit)
+         {
+             // Re-add the index buffer dirty bit for a future indexed draw call.
+-            mDirtyBits.reset(DIRTY_BIT_INDEX_BUFFER);
++            mDirtyBits.set(DIRTY_BIT_INDEX_BUFFER);
+         }
+-
+-        mDirtyBits.reset();
+     }
+ 
+     return angle::Result::Continue;

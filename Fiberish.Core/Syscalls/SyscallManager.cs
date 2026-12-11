@@ -6,6 +6,8 @@ using Fiberish.Diagnostics;
 using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.VFS;
+using Fiberish.X86.Native;
+
 using Microsoft.Extensions.Logging;
 
 #if FIBER_GUEST_I386 && FIBER_GUEST_AARCH64
@@ -44,8 +46,15 @@ public partial class SyscallManager
 
     private readonly SharedFsState _sharedFsState;
     private readonly SharedUnixSocketNamespace _sharedUnixSocketNamespace;
+    private readonly SharedGuestNetworkState _sharedGuestNetworkState;
     private int _closed;
     private SharedLoopbackNetNamespace? _privateNetNamespace;
+
+    private sealed class SharedGuestNetworkState
+    {
+        public readonly Lock Gate = new();
+        public GuestNetworkState? State;
+    }
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
@@ -66,6 +75,7 @@ public partial class SyscallManager
         _mountNamespace = new MountNamespace();
         _sharedFdTable = new SharedFdTable();
         _sharedUnixSocketNamespace = new SharedUnixSocketNamespace();
+        _sharedGuestNetworkState = new SharedGuestNetworkState();
         _sharedFsState = new SharedFsState();
         DeviceNumbers = deviceNumbers ?? new DeviceNumberManager();
         CurrentSyscallEngine = engine;
@@ -147,6 +157,7 @@ public partial class SyscallManager
 
     private SyscallManager(VMAManager mem, SharedFdTable sharedFdTable,
         SharedUnixSocketNamespace sharedUnixSocketNamespace,
+        SharedGuestNetworkState sharedGuestNetworkState,
         SharedFsState sharedFsState,
         FutexManager futex,
         SysVShmManager sysvShm, SysVSemManager sysvSem, ulong brk,
@@ -168,6 +179,7 @@ public partial class SyscallManager
         MemoryContext = memoryContext;
         _sharedFdTable = sharedFdTable;
         _sharedUnixSocketNamespace = sharedUnixSocketNamespace;
+        _sharedGuestNetworkState = sharedGuestNetworkState;
         DeviceNumbers = deviceNumbers;
         Futex = futex;
         SysVShm = sysvShm;
@@ -264,7 +276,35 @@ public partial class SyscallManager
     public ulong BrkAddr { get; set; }
     public ulong BrkBase { get; }
     public bool Strace { get; set; }
+
+    // Keep the generic dispatcher available for compatibility testing and A/B
+    // measurement. Only the selection changes; handlers share the same logic.
+    private static readonly bool DefaultImmediateSyscalls =
+        Environment.GetEnvironmentVariable("FIBERISH_DISABLE_IMMEDIATE_SYSCALLS") != "1";
+    internal bool ImmediateSyscallsEnabled { get; set; } = DefaultImmediateSyscalls;
     public NetworkMode NetworkMode { get; set; } = NetworkMode.Host;
+
+    /// <summary>
+    ///     Live, mutable guest network state (interfaces, routes, rules) backing the netlink
+    ///     control plane, interface ioctls and /proc/net. Shared across cloned processes in the
+    ///     same container and rebuilt when the network mode or the private namespace identity
+    ///     changes; mutations persist otherwise.
+    /// </summary>
+    public GuestNetworkState GuestNetworkState
+    {
+        get
+        {
+            var ns = TryGetPrivateNetNamespace();
+            lock (_sharedGuestNetworkState.Gate)
+            {
+                if (_sharedGuestNetworkState.State == null ||
+                    _sharedGuestNetworkState.State.SourceMode != NetworkMode ||
+                    !ReferenceEquals(_sharedGuestNetworkState.State.SourceNamespace, ns))
+                    _sharedGuestNetworkState.State = new GuestNetworkState(NetworkMode, ns);
+                return _sharedGuestNetworkState.State;
+            }
+        }
+    }
 
     /// <summary>
     ///     Gets mount information for /proc/mounts.
@@ -304,7 +344,9 @@ public partial class SyscallManager
     public LoopbackNetNamespace GetOrCreatePrivateNetNamespace()
     {
         if (OperatingSystem.IsBrowser())
-            throw new PlatformNotSupportedException("Private netstack is not supported on browser-wasm.");
+            return _privateNetNamespace?.Namespace is { Transport: NetworkNamespaceTransport.Tunnel } tunnel
+                ? tunnel
+                : throw new InvalidOperationException("Browser private networking requires an owner-installed tunnel.");
 
         return (_privateNetNamespace ??= new SharedLoopbackNetNamespace(LoopbackNetNamespace.Create(0x0A590002u, 24)))
             .Namespace;
@@ -358,6 +400,7 @@ public partial class SyscallManager
     {
         options ??= new RootMountOptions();
         var flags = options.Flags ?? ParseMountFlagsFromOptions(options.Options);
+        if (sb is LayerSuperBlock) flags |= LinuxConstants.MS_RDONLY;
         var mountRoot = options.Root ?? sb.Root;
         var mount = new Mount(sb, mountRoot)
         {
@@ -407,12 +450,12 @@ public partial class SyscallManager
     }
 
     public void MountRootOverlayWithLower(SuperBlock lowerSb, string upperFsType, string upperSource,
-        string options = "rw,relatime,lowerdir=/,upperdir=/overlay_upper,workdir=/work")
+        string options = "rw,relatime,lowerdir=/,upperdir=/overlay_upper,workdir=/work", object? upperFileSystemData = null)
     {
         var upperType = FileSystemRegistry.Get(upperFsType) ??
                         throw new Exception($"Upper filesystem not registered: {upperFsType}");
         var overlayFsType = FileSystemRegistry.Get("overlay")!;
-        var upperSb = upperType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(upperType, 0, upperSource, null);
+        var upperSb = upperType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(upperType, 0, upperSource, upperFileSystemData);
 
         var overlayOptions = new OverlayMountOptions { Lower = lowerSb, Upper = upperSb };
         var overlaySb = overlayFsType.CreateFileSystem(DeviceNumbers, MemoryContext)
@@ -439,7 +482,7 @@ public partial class SyscallManager
             var devMount = CreateDetachedMount(devSb, "devtmpfs", "devtmpfs", 0);
             var attachRc = AttachDetachedMount(devMount, devLoc);
             if (attachRc != 0)
-                Logger.LogWarning("Failed to mount devtmpfs at /dev: rc={Rc}", attachRc);
+                Logger.LogWarningDeferred("Failed to mount devtmpfs at /dev: rc={Rc}", $"{attachRc}");
         }
         else
         {
@@ -459,7 +502,8 @@ public partial class SyscallManager
             var devptsMount = CreateDetachedMount(devptsSb, "devpts", "devpts", 0, "gid=5,mode=620");
             var attachRc = AttachDetachedMount(devptsMount, ptsLoc);
             if (attachRc != 0)
-                Logger.LogWarning("Failed to mount devpts at /dev/pts: rc={Rc}", attachRc);
+                Logger.LogWarningDeferred("Failed to mount devpts at /dev/pts: rc={Rc}", $"{attachRc}");
+            RegisterVirtualCharacterDevice("fuse", sb => new FuseDeviceInode(sb));
         }
         else
         {
@@ -505,7 +549,7 @@ public partial class SyscallManager
             var procMount = CreateDetachedMount(procSb, "proc", "proc", 0);
             var attachRc = AttachDetachedMount(procMount, procLoc);
             if (attachRc != 0)
-                Logger.LogWarning("Failed to mount procfs at /proc: rc={Rc}", attachRc);
+                Logger.LogWarningDeferred("Failed to mount procfs at /proc: rc={Rc}", $"{attachRc}");
         }
         else
         {
@@ -527,7 +571,7 @@ public partial class SyscallManager
                 LinuxConstants.MS_NOSUID | LinuxConstants.MS_NODEV);
             var attachRc = AttachDetachedMount(shmMount, shmLoc);
             if (attachRc != 0)
-                Logger.LogWarning("Failed to mount tmpfs at /dev/shm: rc={Rc}", attachRc);
+                Logger.LogWarningDeferred("Failed to mount tmpfs at /dev/shm: rc={Rc}", $"{attachRc}");
         }
         else
         {
@@ -540,6 +584,31 @@ public partial class SyscallManager
     public void CreateStandardTmp(bool ensureMountPoint = true)
     {
         if (ensureMountPoint) EnsureDirectory(Root, FsName.FromString("tmp"));
+    }
+
+    public void MountStandardRun(int uid = 0, int gid = 0, int mode = 0x41FF)
+    {
+        var tmpFsType = FileSystemRegistry.Get("tmpfs");
+        if (tmpFsType == null)
+        {
+            Logger.LogWarning("tmpfs filesystem type is not registered; skipping /run mount.");
+            return;
+        }
+
+        var runSb = tmpFsType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(tmpFsType, 0, "run", null);
+        if (runSb.Root?.Inode != null)
+        {
+            runSb.Root.Inode.Uid = uid;
+            runSb.Root.Inode.Gid = gid;
+            runSb.Root.Inode.Mode = mode;
+        }
+
+        var runLoc = EnsureDirectory(Root, FsName.FromString("run"));
+        var runMount = CreateDetachedMount(runSb, "tmpfs", "tmpfs",
+            LinuxConstants.MS_NOSUID | LinuxConstants.MS_NODEV);
+        var attachRc = AttachDetachedMount(runMount, runLoc);
+        if (attachRc != 0)
+            Logger.LogWarningDeferred("Failed to mount tmpfs at /run: rc={Rc}", $"{attachRc}");
     }
 
     internal void SetupVDSO()
@@ -587,8 +656,7 @@ public partial class SyscallManager
             throw new InvalidOperationException($"Failed to reprotect vDSO page: rc={mprotectRc}");
 
         if (Logger.IsEnabled(LogLevel.Information))
-            Logger.LogInformation("vDSO mapped at 0x{Addr:x}, sigreturn=0x{S:x}, rt_sigreturn=0x{R:x}", vdsoAddr,
-                SigReturnAddr, RtSigReturnAddr);
+            Logger.LogInformationDeferred("vDSO mapped at 0x{Addr:x}, sigreturn=0x{S:x}, rt_sigreturn=0x{R:x}", $"{vdsoAddr}{SigReturnAddr}{RtSigReturnAddr}");
     }
 
     private static PathLocation EnsureDirectory(PathLocation parent, FsName name)
@@ -605,7 +673,7 @@ public partial class SyscallManager
             if (mkdirRc < 0)
             {
                 var nameText = name.ToDebugString();
-                Logger.LogWarning("Failed to create directory {Name}: rc={Rc}", nameText, mkdirRc);
+                Logger.LogWarningDeferred("Failed to create directory {Name}: rc={Rc}", $"{nameText}{mkdirRc}");
                 throw new IOException($"Failed to create directory {nameText}: rc={mkdirRc}");
             }
         }
@@ -636,7 +704,7 @@ public partial class SyscallManager
             var createRc = parentDentry.Inode.Create(dentry, 0x1FF, 0, 0); // 777
             if (createRc < 0)
             {
-                Logger.LogWarning("Failed to create file mount point {Name}: rc={Rc}", name.ToDebugString(), createRc);
+                Logger.LogWarningDeferred("Failed to create file mount point {Name}: rc={Rc}", $"{name.ToDebugString()}{createRc}");
                 dentry.Instantiate(new PlaceholderInode(parentDentry.SuperBlock));
             }
         }
@@ -668,7 +736,7 @@ public partial class SyscallManager
             if (createRc < 0)
             {
                 var nameText = name.ToDebugString();
-                Logger.LogWarning("Failed to create file {Name}: rc={Rc}", nameText, createRc);
+                Logger.LogWarningDeferred("Failed to create file {Name}: rc={Rc}", $"{nameText}{createRc}");
                 throw new IOException($"Failed to create file {nameText}: rc={createRc}");
             }
         }
@@ -911,7 +979,7 @@ public partial class SyscallManager
             : $"{sourceMount.Source}:{relativePath}";
         bindMount.FsType = "none";
         bindMount.Flags = sourceMount.Flags & (LinuxConstants.MS_NOSUID | LinuxConstants.MS_NODEV |
-                                               LinuxConstants.MS_NOEXEC);
+                                               LinuxConstants.MS_NOEXEC | LinuxConstants.MS_RDONLY);
         if (readOnly)
             bindMount.Flags |= LinuxConstants.MS_RDONLY;
         bindMount.Options = BuildMountOptions(bindMount.Flags);
@@ -972,6 +1040,7 @@ public partial class SyscallManager
     public Mount CreateDetachedMount(SuperBlock sb, string source, string fsType, uint flags,
         string? extraOptions = null)
     {
+        if (sb is LayerSuperBlock) flags |= LinuxConstants.MS_RDONLY;
         return new Mount(sb, sb.Root)
         {
             Source = source,
@@ -1191,7 +1260,11 @@ public partial class SyscallManager
     public int AttachDetachedMount(Mount mount, PathLocation toLoc)
     {
         if (!toLoc.IsValid || toLoc.Dentry?.Inode == null || toLoc.Mount == null) return -(int)Errno.ENOENT;
-        if (toLoc.Dentry.IsMounted) return -(int)Errno.EBUSY;
+        // The namespace root is not an ordinary overmount target: path
+        // initialization starts there directly rather than crossing a mountpoint.
+        if (ReferenceEquals(toLoc.Mount, RootMount) && ReferenceEquals(toLoc.Dentry, toLoc.Mount.Root))
+            return -(int)Errno.EBUSY;
+        if (mount.IsAttached || _mountNamespace.HasMountAt(toLoc.Mount, toLoc.Dentry)) return -(int)Errno.EBUSY;
 
         var toDentry = toLoc.Dentry;
         var toMount = toLoc.Mount;
@@ -1201,8 +1274,7 @@ public partial class SyscallManager
         if (isTargetDir && !isSourceDir) return -(int)Errno.ENOTDIR;
         if (!isTargetDir && isSourceDir) return -(int)Errno.ENOTDIR;
 
-        RegisterMount(mount, toMount, toDentry);
-        return 0;
+        return _mountNamespace.TryRegisterMount(mount, toMount, toDentry) ? 0 : -(int)Errno.EBUSY;
     }
 
     /// <summary>
@@ -1393,7 +1465,8 @@ public partial class SyscallManager
         var sharedNamespace = _mountNamespace.Share();
         var sharedFsState = shareFs ? _sharedFsState.AddRef() : _sharedFsState.CloneIsolated("clone");
 
-        var newSys = new SyscallManager(newMem, newSharedFdTable, _sharedUnixSocketNamespace.AddRef(), sharedFsState,
+        var newSys = new SyscallManager(newMem, newSharedFdTable, _sharedUnixSocketNamespace.AddRef(),
+            _sharedGuestNetworkState, sharedFsState,
             Futex, SysVShm, SysVSem, BrkAddr, BrkBase,
             Strace, DevShmRoot, MemfdSuperBlock, AnonMount, Tty, PtyManager,
             sharedNamespace, _privateNetNamespace?.AddRef(), DeviceNumbers, MemoryContext)
@@ -1449,7 +1522,43 @@ public partial class SyscallManager
 
     internal void HandlePtraceDeferredSyscall(FiberTask task) => HandleSyscall(task.CPU, deferred: true);
 
-    private bool HandleSyscall(Engine engine, bool deferred)
+    private unsafe bool HandleSyscall(Engine engine, bool deferred) =>
+        HandleSyscall(engine, deferred, null, 0, 0);
+
+    // Only operations whose ordinary completion writes a result register may
+    // consume an input frame. The same dispatcher and completion logic run for
+    // both ABIs; ptrace and tracing retain the legacy path. An ioctl which
+    // suspends has already dispatched and must not be retried.
+    internal unsafe bool HandleSyscallFrame(Engine engine, X86Native.SyscallFrame* frame)
+    {
+        if (frame == null || Strace ||
+            engine.Owner is not FiberTask { Ptrace: null, IsRetiring: false, Exited: false, PendingSyscall: null })
+            return HandleSyscall(engine, deferred: false);
+
+        var (operation, sizes) = engine.IsAArch64 ? DecodeAArch64Syscall(frame->Number) : (frame->Number, 0u);
+        if (operation is not (X86SyscallNumbers.getpid or X86SyscallNumbers.getppid or X86SyscallNumbers.gettid or
+            X86SyscallNumbers.ioctl or X86SyscallNumbers.clock_gettime or X86SyscallNumbers.clock_gettime64 or
+            X86SyscallNumbers.clock_getres or X86SyscallNumbers.clock_getres_time64 or X86SyscallNumbers.gettimeofday))
+            return HandleSyscall(engine, deferred: false);
+
+        return HandleSyscall(engine, deferred: false, frame, operation, sizes);
+    }
+
+    private static unsafe void StoreSyscallResult(Engine engine, FiberTask? task, X86Native.SyscallFrame* frame, long value)
+    {
+        // A tracer needs the architectural result before reporting its stop.
+        // If one attached during dispatch, preserve the ordinary result store.
+        if (frame != null && task?.Ptrace == null)
+        {
+            frame->Result = unchecked((ulong)value);
+            frame->Flags |= X86Native.SyscallFrame.ResultValid;
+        }
+        else
+            engine.SetSyscallResult(value);
+    }
+
+    private unsafe bool HandleSyscall(Engine engine, bool deferred, X86Native.SyscallFrame* frame, uint frameOperation,
+        uint frameSizes)
     {
         var previous = engine.CurrentSyscallManager;
         engine.CurrentSyscallManager = this;
@@ -1465,11 +1574,22 @@ public partial class SyscallManager
             // The CPU has advanced past the syscall instruction.
             var isAArch64 = engine.IsAArch64;
             if (fiberTask != null && !deferred)
-                fiberTask.SyscallEip = engine.InstructionPointer - (isAArch64 ? 4u : 2u);
+                fiberTask.SyscallEip = (frame != null ? frame->PcAfter : engine.InstructionPointer) - (isAArch64 ? 4u : 2u);
 
             SyscallCpu cpu = engine;
-            Span<ulong> args = stackalloc ulong[6];
-            var number = cpu.ReadSyscall(args);
+            Span<ulong> registerArguments = stackalloc ulong[6];
+            uint number;
+            ReadOnlySpan<ulong> args;
+            if (frame != null)
+            {
+                number = frame->Number;
+                args = new ReadOnlySpan<ulong>(frame->Arguments, 6);
+            }
+            else
+            {
+                number = cpu.ReadSyscall(registerArguments);
+                args = registerArguments;
+            }
             if (deferred)
             {
                 number = fiberTask!.PtraceSyscallNumber;
@@ -1493,9 +1613,9 @@ public partial class SyscallManager
                 }
             }
             if (fiberTask?.Ptrace != null) fiberTask.PtraceSyscallArg0 = args[0];
-            var (operation, sizes) = isAArch64
-                ? DecodeAArch64Syscall(number)
-                : (number, 0u);
+            var (operation, sizes) = frame != null
+                ? (frameOperation, frameSizes)
+                : isAArch64 ? DecodeAArch64Syscall(number) : (number, 0u);
 
             var a1 = (uint)args[0];
             var a2 = (uint)args[1];
@@ -1510,6 +1630,20 @@ public partial class SyscallManager
                         (uint)args[3], (uint)args[4], (uint)args[5]);
             }
 
+            // Filter original guest ABI numbers and full-width arguments, before any
+            // identity fast path, FUSE query, syscall conversion or dispatch.
+            if (fiberTask?.SeccompFilters != null &&
+                CheckSeccomp(fiberTask, number, args, frame != null ? frame->PcAfter : engine.InstructionPointer,
+                    out var denied))
+            {
+                if (!fiberTask.Exited)
+                {
+                    StoreSyscallResult(engine, fiberTask, frame, denied);
+                    if (fiberTask.PtraceSyscallCompleted()) engine.Yield();
+                }
+                return true;
+            }
+
             if (operation is X86SyscallNumbers.exit or X86SyscallNumbers.exit_group &&
                 fiberTask?.Ptrace is { } exitTrace && (exitTrace.Options & PtraceOptions.Exit) != 0 &&
                 exitTrace is not { Event: PtraceEvent.Exit })
@@ -1520,17 +1654,36 @@ public partial class SyscallManager
                 return true;
             }
 
-            ValueTask<int> retTask;
+            ValueTask<int> retTask = default;
             bool handled;
             long? wideResult = null;
             ValueTask<long>? wideTask = null;
+            bool immediate = false;
+            int immediateResult = 0;
             try
             {
-                retTask = isAArch64
-                    ? DispatchAArch64Syscall(number, operation, engine, args, sizes, out handled,
-                        out wideResult, out wideTask)
-                    : DispatchSyscall(operation, engine, a1, a2, a3, (uint)args[3], (uint)args[4], (uint)args[5],
-                        out handled);
+                if (ImmediateSyscallsEnabled && sizes == 0 && operation == X86SyscallNumbers.ioctl)
+                {
+                    handled = true;
+                    immediate = DispatchIoctl(fiberTask, a1, a2, args[2], out immediateResult, out retTask);
+                }
+                else if (ImmediateSyscallsEnabled && sizes == 0 && TryDispatchIdentity(operation, fiberTask, out immediateResult))
+                {
+                    handled = true;
+                    immediate = true;
+                }
+                else if (fiberTask != null && IsFuseQuerySyscall(operation) &&
+                         Mounts.Any(m => m.SB is FuseSuperBlock))
+                {
+                    handled = true;
+                    retTask = DispatchFuseQuerySyscall(number, operation, engine, args.ToArray(), sizes, fiberTask);
+                }
+                else
+                    retTask = isAArch64
+                        ? DispatchAArch64Syscall(number, operation, engine, args, sizes, out handled,
+                            out wideResult, out wideTask)
+                        : DispatchSyscall(operation, engine, a1, a2, a3, (uint)args[3], (uint)args[4], (uint)args[5],
+                            out handled);
             }
             catch (Exception ex)
             {
@@ -1543,9 +1696,15 @@ public partial class SyscallManager
 
             if (!handled && !Strace) LogUnimplementedSyscall(number);
 
-            var isCompleted = wideTask?.IsCompleted ?? retTask.IsCompleted;
+            var isCompleted = immediate || (wideTask?.IsCompleted ?? retTask.IsCompleted);
             long completedRet;
-            if (isCompleted)
+            if (immediate)
+            {
+                completedRet = immediateResult;
+                if (immediateResult == -(int)Errno.ERESTARTSYS)
+                    retTask = ValueTask.FromResult(immediateResult);
+            }
+            else if (isCompleted)
                 try
                 {
                     completedRet = wideTask?.Result ?? retTask.Result;
@@ -1565,7 +1724,7 @@ public partial class SyscallManager
             {
                 var ret = wideResult ?? completedRet;
                 var isSigReturn = operation is X86SyscallNumbers.rt_sigreturn or X86SyscallNumbers.sigreturn;
-                if (!isSigReturn || (isAArch64 && ret < 0)) engine.SetSyscallResult(ret);
+                if (!isSigReturn || (isAArch64 && ret < 0)) StoreSyscallResult(engine, fiberTask, frame, ret);
                 if (Strace)
                     SyscallTracer.TraceExit(Logger, this, tid, operation, ret, a1, a2, a3);
             }
@@ -1598,7 +1757,7 @@ public partial class SyscallManager
 
             void Complete(int result)
             {
-                engine.SetSyscallResult(result);
+                StoreSyscallResult(engine, fiberTask, frame, result);
                 if (Strace)
                     SyscallTracer.TraceExit(Logger, this, tid, operation, result, a1, a2, a3);
             }

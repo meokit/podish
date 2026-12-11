@@ -12,29 +12,130 @@ public partial class SyscallManager
     private static readonly ILogger IoctlLogger = Logging.CreateLogger<SyscallManager>();
 
 #pragma warning disable CS1998 // Async method lacks await operators - syscall handlers require async signature
-    private async ValueTask<int> SysIoctl(Engine engine, uint fd, uint request, ulong arg, uint a4, uint a5,
+    private ValueTask<int> SysIoctl(Engine engine, uint fd, uint request, ulong arg, uint a4, uint a5,
         uint a6)
     {
-        if (!FDs.TryGetValue((int)fd, out var file)) return -(int)Errno.EBADF;
-        if (file.IsPathOnly) return -(int)Errno.EBADF;
+        return DispatchIoctl(engine.Owner as FiberTask, fd, request, arg, out var result, out var pending)
+            ? ValueTask.FromResult(result) : pending;
+    }
 
-        // Delegate to the inode's Ioctl method (polymorphic dispatch)
-        var inode = file.IoInode;
-        if (inode != null)
+    // True means an immediate result; false means the ioctl has already been
+    // dispatched and pending must be consumed. Never retry a dispatched ioctl.
+    private bool DispatchIoctl(FiberTask? task, uint fd, uint request, ulong arg,
+        out int result, out ValueTask<int> pending)
+    {
+        pending = default;
+        if (!FDs.TryGetValue((int)fd, out var file) || file.IsPathOnly)
         {
-            IoctlLogger.LogTrace("[IoctlDispatch] fd={Fd} req=0x{Request:X} arg=0x{Arg:X} inode={InodeType}",
-                fd, request, arg, inode.GetType().Name);
-            var task = engine.Owner as FiberTask;
-            if (task == null)
-                return -(int)Errno.EPERM;
-            var ret = inode.Ioctl(file, task, request, arg);
-            IoctlLogger.LogTrace("[IoctlDispatch] fd={Fd} req=0x{Request:X} inode={InodeType} ret={Ret}",
-                fd, request, inode.GetType().Name, ret);
-            return ret;
+            result = -(int)Errno.EBADF;
+            return true;
+        }
+        if (file.IoInode is not { } inode)
+        {
+            result = -(int)Errno.ENOTTY;
+            return true;
+        }
+        IoctlLogger.LogTraceDeferred("[IoctlDispatch] fd={Fd} req=0x{Request:X} arg=0x{Arg:X} inode={InodeType}",
+            $"{fd}{request}{arg}{inode.GetType().Name}");
+        if (task == null)
+        {
+            result = -(int)Errno.EPERM;
+            return true;
         }
 
-        return -(int)Errno.ENOTTY;
+        if (inode is ICooperativeHostIoctl hostIoctl)
+            return DispatchCooperativeHostIoctl(task, file, hostIoctl, fd, request, arg, inode,
+                out result, out pending);
+
+        if (inode is BinderDeviceInode || inode is IAsyncIoctl)
+        {
+            var operation = inode is BinderDeviceInode binder ? binder.IoctlAsync(file, task, request, arg) :
+                ((IAsyncIoctl)inode).IoctlAsync(file, task, request, arg);
+            if (!operation.IsCompletedSuccessfully)
+            {
+                pending = AwaitIoctl(operation, fd, request, inode);
+                result = 0;
+                return false;
+            }
+            result = operation.Result;
+        }
+        else
+            result = inode.Ioctl(file, task, request, arg);
+        LogIoctlResult(fd, request, inode, result);
+        return true;
     }
+
+    private static bool DispatchCooperativeHostIoctl(FiberTask task, LinuxFile file,
+        ICooperativeHostIoctl hostIoctl, uint fd, uint request, ulong arg, Inode inode,
+        out int result, out ValueTask<int> pending)
+    {
+        pending = default;
+        var scheduler = task.CommonKernel;
+        if (!scheduler.OwnsBrowserHostOperations)
+        {
+            result = -(int)Errno.EOPNOTSUPP;
+            return true;
+        }
+
+        // A late host result must be consumable even after close, signal or
+        // task retirement. Ordinary task continuations may be dropped there.
+        scheduler.BeginCooperativeHostOperation();
+        file.Get();
+        var previousContext = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(scheduler.AsyncSyscallCompletionContext);
+        bool transferred = false;
+        try
+        {
+            var operation = hostIoctl.IoctlAsync(file, task, request, arg);
+            if (!operation.IsCompletedSuccessfully)
+            {
+                transferred = true;
+                pending = AwaitCooperativeHostIoctl(operation, scheduler, file, fd, request, inode);
+                result = 0;
+                return false;
+            }
+
+            result = operation.Result;
+            LogIoctlResult(fd, request, inode, result);
+            return true;
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+            if (!transferred)
+                EndCooperativeHostIoctl(scheduler, file);
+        }
+    }
+
+    private static async ValueTask<int> AwaitCooperativeHostIoctl(ValueTask<int> operation,
+        KernelScheduler scheduler, LinuxFile file, uint fd, uint request, Inode inode)
+    {
+        try
+        {
+            return await AwaitIoctl(operation, fd, request, inode);
+        }
+        finally
+        {
+            EndCooperativeHostIoctl(scheduler, file);
+        }
+    }
+
+    private static void EndCooperativeHostIoctl(KernelScheduler scheduler, LinuxFile file)
+    {
+        try { file.Close(); }
+        finally { scheduler.EndCooperativeHostOperation(); }
+    }
+
+    private static async ValueTask<int> AwaitIoctl(ValueTask<int> operation, uint fd, uint request, Inode inode)
+    {
+        var result = await operation;
+        LogIoctlResult(fd, request, inode, result);
+        return result;
+    }
+
+    private static void LogIoctlResult(uint fd, uint request, Inode inode, int result) =>
+        IoctlLogger.LogTraceDeferred("[IoctlDispatch] fd={Fd} req=0x{Request:X} inode={InodeType} ret={Ret}",
+            $"{fd}{request}{inode.GetType().Name}{result}");
 
     private async ValueTask<int> SysFcntl64(Engine engine, uint fd, uint cmd, ulong arg, uint a4, uint a5, uint a6)
     {

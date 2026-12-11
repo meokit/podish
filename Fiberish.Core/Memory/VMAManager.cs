@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using Fiberish.Core;
 using Fiberish.Diagnostics;
@@ -462,14 +463,43 @@ public partial class VMAManager
 
         // Snapshot the resident entries before running callbacks that acquire
         // reverse-map locks. Large reservations may contain no resident pages.
-        List<(uint Index, IntPtr Ptr, HostPageOwnerKind Owner)> pages = [];
-        privatePages?.VisitResidentPagesInRange(start, end,
-            (index, page) => pages.Add((index, page.Ptr, HostPageOwnerKind.AnonVma)));
-        sharedPages?.VisitResidentPagesInRange(start, end,
-            (index, page) => pages.Add((index, page.Ptr, HostPageOwnerKind.AddressSpace)));
-        foreach (var (index, ptr, owner) in pages)
-            if (owner == HostPageOwnerKind.AnonVma || (privatePages?.PeekPage(index) ?? IntPtr.Zero) == IntPtr.Zero)
-                visitor(index, ptr, owner);
+        var pool = ArrayPool<(uint Index, IntPtr Ptr, HostPageOwnerKind Owner)>.Shared;
+        (uint Index, IntPtr Ptr, HostPageOwnerKind Owner)[]? pages = null;
+        var count = 0;
+
+        void AddPage(uint index, IntPtr ptr, HostPageOwnerKind owner)
+        {
+            if (pages == null)
+                pages = pool.Rent((int)Math.Clamp(backingCount, 1, 256));
+            else if (count == pages.Length)
+            {
+                var larger = pool.Rent(checked(count * 2));
+                Array.Copy(pages, larger, count);
+                pool.Return(pages);
+                pages = larger;
+            }
+            pages[count++] = (index, ptr, owner);
+        }
+
+        try
+        {
+            privatePages?.VisitResidentPagesInRange(start, end,
+                (index, page) => AddPage(index, page.Ptr, HostPageOwnerKind.AnonVma));
+            sharedPages?.VisitResidentPagesInRange(start, end,
+                (index, page) => AddPage(index, page.Ptr, HostPageOwnerKind.AddressSpace));
+            if (pages == null) return;
+            for (var i = 0; i < count; i++)
+            {
+                var (index, ptr, owner) = pages[i];
+                if (owner == HostPageOwnerKind.AnonVma || (privatePages?.PeekPage(index) ?? IntPtr.Zero) == IntPtr.Zero)
+                    visitor(index, ptr, owner);
+            }
+        }
+        finally
+        {
+            if (pages != null)
+                pool.Return(pages);
+        }
     }
 
     private void UpdateTbCohRolesForVmaRange(VmArea vma, ulong guestStart, ulong guestEndExclusive, Protection oldPerms,
@@ -969,14 +999,18 @@ public partial class VMAManager
     }
 
     private static void VisitNativeMappedPages(Engine engine, ulong start, ulong end,
-        Action<X86Native.PageMapping64> visitor)
+        Action<X86Native.PageMapping64> visitor) =>
+        VisitNativeMappedPages(engine, start, end, visitor, static (page, callback) => callback(page));
+
+    private static void VisitNativeMappedPages<TState>(Engine engine, ulong start, ulong end,
+        TState state, Action<X86Native.PageMapping64, TState> visitor)
     {
         Span<X86Native.PageMapping64> buffer = stackalloc X86Native.PageMapping64[256];
         for (var cursor = start; cursor < end;)
         {
             var count = engine.CollectMappedPages(cursor, end - cursor, buffer);
             for (var i = 0; i < count; i++)
-                visitor(buffer[i]);
+                visitor(buffer[i], state);
             if (count < buffer.Length) break;
             cursor = buffer[count - 1].GuestPage + LinuxConstants.PageSize;
         }
@@ -1391,6 +1425,60 @@ public partial class VMAManager
             ProcessAddressSpaceSync.Munmap(this, engine, address, length);
     }
 
+    /// <summary>
+    ///     True when any part of [address, address+length) is still covered by a VMA the caller still owns.
+    ///     A guest mprotect or partial munmap splits the recorded VMA, so identity of the original
+    ///     <see cref="VmArea" /> is not a usable liveness test for a device mapping.
+    ///     Runs under the address-space scope like every other mapping mutation, so the answer and the
+    ///     teardown it authorizes observe the same address-space state on the scheduler thread.
+    /// </summary>
+    public bool HasDeviceMapping(Engine engine, ulong address, ulong length, Func<VmArea, bool> owns)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(owns);
+        using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
+        return HasOwnedDeviceFragment(address, length, owns);
+    }
+
+    private bool HasOwnedDeviceFragment(ulong address, ulong length, Func<VmArea, bool> owns)
+    {
+        if (length == 0) return false;
+        var end = checked(address + length);
+        var live = false;
+        VisitVmAreasInRange(address, end, vma =>
+        {
+            if (owns(vma)) live = true;
+        });
+        return live;
+    }
+
+    private bool HasForeignDeviceFragment(ulong address, ulong length, Func<VmArea, bool> owns)
+    {
+        var end = checked(address + length);
+        var foreign = false;
+        VisitVmAreasInRange(address, end, vma =>
+        {
+            if (!owns(vma)) foreign = true;
+        });
+        return foreign;
+    }
+
+    /// <summary>
+    ///     Unmap [address, address+length) while every VMA covering it still belongs to the caller.
+    ///     Returns false without unmapping anything when an unrelated mapping has taken over part of the
+    ///     range, so a caller never tears down a mapping it does not own. The ownership decision and the
+    ///     teardown it authorizes run in the same address-space scope.
+    /// </summary>
+    public bool TryUnmapDeviceMapping(Engine engine, ulong address, ulong length, Func<VmArea, bool> owns)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(owns);
+        if (length == 0) return true;
+        using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
+        if (HasForeignDeviceFragment(address, length, owns)) return false;
+        return ProcessAddressSpaceSync.Munmap(this, engine, address, length) == 0;
+    }
+
     public ulong Mmap(ulong addr, ulong len, Protection perms, MapFlags flags, LinuxFile? file, long offset,
         string name, Engine engine)
     {
@@ -1558,6 +1646,10 @@ public partial class VMAManager
         skippedDontForkRanges = [];
         var newMM = new VMAManager(MemoryContext);
         newMM.Layout = Layout?.Clone();
+        var inheritedVmaCount = 0;
+        foreach (var vma in _vmas)
+            if (!vma.DontFork) inheritedVmaCount++;
+        newMM._vmas.EnsureCapacity(inheritedVmaCount);
         foreach (var vma in _vmas)
         {
             if (vma.DontFork)
@@ -1594,6 +1686,8 @@ public partial class VMAManager
 
         if (skippedDontForkRanges.Count > 1)
             MergeRangesInPlace(skippedDontForkRanges);
+        else if (skippedDontForkRanges.Count == 0)
+            newMM.PageMapping.EnsureCapacityFrom(PageMapping);
 
         foreach (var pageAddr in PageMapping.SnapshotMappedPages())
         {
@@ -1627,6 +1721,7 @@ public partial class VMAManager
 
             _ = newMM.PageMapping.AddBinding(pageAddr, clonedBinding, out _);
         }
+        newMM.PageMapping.CompleteCloneReservation();
         return newMM;
     }
 
@@ -2422,13 +2517,30 @@ public partial class VMAManager
         if (size == 0)
             return 0;
 
-        // Prefer high addresses for auto-selected mappings so brk growth and low-address
-        // reservations keep a larger contiguous window. Keep the existing layout
-        // for ordinary mmap calls and fall back above 4 GiB for oversized AArch64 maps.
         var taskSize = Layout?.TaskSize ?? defaultTaskSize;
         var lowBase = Layout?.MmapBase ?? Math.Min(taskSize, LinuxConstants.TaskSize32);
-        var candidate = FindFreeRegionBelow(lowBase, LinuxConstants.MinMmapAddr, size);
         const ulong highStart = 1UL << 32;
+        if (taskSize > highStart && MemoryContext.UseAndroidAddressLayout)
+        {
+            // Keep ordinary mappings away from Android 13's ART boot image at 0x70000000
+            // and the adjacent heap reservation. Large mappings that don't fit on
+            // either side can use AArch64's high address space.
+            const ulong artStart = 0x6f000000;
+            const ulong artEnd = 0x80000000;
+            var outsideArt = FindFreeRegionBelow(lowBase, artEnd, size);
+            if (outsideArt != 0) return outsideArt;
+
+            outsideArt = FindFreeRegionBelow(Math.Min(lowBase, artStart), LinuxConstants.MinMmapAddr, size);
+            if (outsideArt != 0) return outsideArt;
+
+            outsideArt = FindFreeRegionBelow(taskSize, highStart, size);
+            if (outsideArt != 0) return outsideArt;
+
+            return FindFreeRegionBelow(lowBase, LinuxConstants.MinMmapAddr, size);
+        }
+
+        // The ordinary guest layout prefers low addresses.
+        var candidate = FindFreeRegionBelow(lowBase, LinuxConstants.MinMmapAddr, size);
         return candidate != 0 || taskSize <= highStart
             ? candidate
             : FindFreeRegionBelow(taskSize, highStart, size);
@@ -2530,9 +2642,9 @@ public partial class VMAManager
             TargetPages);
         if (result.MadeProgress)
         {
-            Logger.LogDebug(
+            Logger.LogDebugDeferred(
                 "[FaultPressure] source={Source} fault=0x{FaultAddr:x} unmappedPages={UnmappedPages} reclaimedBytes={ReclaimedBytes}",
-                source, faultAddr, result.UnmappedPages, result.ReclaimedBytes);
+                $"{source}{faultAddr}{result.UnmappedPages}{result.ReclaimedBytes}");
             return true;
         }
 
@@ -2721,51 +2833,60 @@ public partial class VMAManager
             if (hasSourceBinding)
             {
                 var originalBinding = binding!.Value;
-                engine.MemUnmap(sourcePageAddr, LinuxConstants.PageSize);
-                PageMapping.Release(sourcePageAddr, preserveOwnerBinding: true);
-
-                if (targetVma.Perms == Protection.None)
-                    continue;
-
-                MappedPageBinding newBinding;
-                if (originalBinding.OwnerKind == MappedPageOwnerKind.AnonVma)
+                var targetMapping = targetVma.VmMapping;
+                var targetSharedPage = originalBinding.OwnerKind == MappedPageOwnerKind.AddressSpace &&
+                                       targetVma.Perms != Protection.None
+                    ? targetMapping?.PeekVmPage(targetPageIndex) : null;
+                var needsFallbackPin = originalBinding.OwnerKind == MappedPageOwnerKind.AddressSpace &&
+                                       targetVma.Perms != Protection.None && targetSharedPage == null;
+                // A detached fallback has no target resident record to keep the
+                // old backing alive between dropping the source mapping and
+                // installing the destination mapping. Pin its exact generation
+                // before the source mapping reference is released.
+                if (needsFallbackPin && !originalBinding.HostPage.TryPin())
+                    throw new InvalidOperationException("mremap source mapping lost its backing.");
+                try
                 {
-                    if (targetVma.VmAnonVma?.PeekVmPage(targetPageIndex) is not { } movedAnonPage)
+                    engine.MemUnmap(sourcePageAddr, LinuxConstants.PageSize);
+                    PageMapping.Release(sourcePageAddr, preserveOwnerBinding: true);
+
+                    if (targetVma.Perms == Protection.None)
                         continue;
-                    if (wasDirty)
-                        targetVma.VmAnonVma.MarkDirty(targetPageIndex);
-                    newBinding = MappedPageBinding.FromAnonVmaPage(targetVma.VmAnonVma, targetPageIndex, movedAnonPage);
-                }
-                else
-                {
-                    if (wasDirty)
-                        targetVma.VmMapping?.MarkDirty(targetPageIndex);
-                    var targetSharedPage = targetVma.VmMapping?.PeekVmPage(targetPageIndex) ?? originalBinding.Page;
-                    newBinding = targetSharedPage != null && targetVma.VmMapping != null
-                        ? MappedPageBinding.FromAddressSpacePage(targetVma.VmMapping, targetPageIndex, targetSharedPage.Value)
-                        : new MappedPageBinding
-                        {
-                            Ptr = originalBinding.Ptr,
-                            OwnerKind = originalBinding.OwnerKind,
-                            Mapping = targetVma.VmMapping,
-                            AnonVma = targetVma.VmAnonVma,
-                            Page = originalBinding.Page,
-                            PageIndex = targetPageIndex,
-                            FileIdentity = originalBinding.FileIdentity
-                        };
-                }
 
-                var mappedPerms = targetVma.Perms;
-                if (IsPrivateVma(targetVma))
-                {
-                    if (newBinding.OwnerKind == MappedPageOwnerKind.AddressSpace ||
-                        MemoryContext.HostPages.GetRequired(newBinding.Ptr).OwnerResidentCount > 1)
-                        mappedPerms &= ~Protection.Write;
-                }
+                    MappedPageBinding newBinding;
+                    if (originalBinding.OwnerKind == MappedPageOwnerKind.AnonVma)
+                    {
+                        if (targetVma.VmAnonVma?.PeekVmPage(targetPageIndex) is not { } movedAnonPage)
+                            continue;
+                        if (wasDirty)
+                            targetVma.VmAnonVma.MarkDirty(targetPageIndex);
+                        newBinding = MappedPageBinding.FromAnonVmaPage(targetVma.VmAnonVma, targetPageIndex, movedAnonPage);
+                    }
+                    else
+                    {
+                        if (wasDirty)
+                            targetMapping?.MarkDirty(targetPageIndex);
+                        newBinding = targetMapping != null && targetSharedPage is { } sharedPage
+                            ? MappedPageBinding.FromAddressSpacePage(targetMapping, targetPageIndex, sharedPage)
+                            : originalBinding.RebindAddressSpace(targetMapping, targetPageIndex);
+                    }
 
-                EnsureNativeMapping(targetPageAddr, newBinding, (byte)mappedPerms, engine);
-                if ((targetVma.Perms & Protection.Exec) != 0)
-                    TbCoh.ApplyWx(MemoryContext, newBinding.Ptr);
+                    var mappedPerms = targetVma.Perms;
+                    if (IsPrivateVma(targetVma))
+                    {
+                        if (newBinding.OwnerKind == MappedPageOwnerKind.AddressSpace ||
+                            newBinding.HostPage.OwnerResidentCount > 1)
+                            mappedPerms &= ~Protection.Write;
+                    }
+
+                    EnsureNativeMapping(targetPageAddr, newBinding, (byte)mappedPerms, engine);
+                    if ((targetVma.Perms & Protection.Exec) != 0)
+                        TbCoh.ApplyWx(MemoryContext, newBinding.Ptr);
+                }
+                finally
+                {
+                    if (needsFallbackPin) originalBinding.HostPage.Unpin();
+                }
             }
 
             if ((targetVma.Flags & MapFlags.Locked) != 0)
@@ -2996,6 +3117,10 @@ public partial class VMAManager
         var inode = ResolveCurrentFileMappingBacking(vma.FileMapping);
         if (inode == null)
             return FaultResult.Segv;
+        // The restartable fault path first fills the page asynchronously.
+        // A non-restartable cold fallback may not block on a guest daemon.
+        if (inode.RequiresAsyncMappingRead && !inode.HasResidentMappingPage(pageIndex))
+            return FaultResult.BusError;
 
         if (!TryGetVmMapping(vma, out var mapping))
             return FaultResult.Segv;
@@ -3124,15 +3249,16 @@ public partial class VMAManager
         return area != null && area.Perms == (Protection.Read | Protection.Write) &&
                IsPrivateVma(area) && IsAnonymousPrivateZeroSource(area) &&
                PageMapping.TryGetBinding(page, out var binding) &&
-               binding is { OwnerKind: MappedPageOwnerKind.AnonVma, Page: { } record } &&
+               binding is { OwnerKind: MappedPageOwnerKind.AnonVma, HostPage: var hostPage } &&
                ReferenceEquals(binding.Value.AnonVma, area.VmAnonVma) &&
-               record.HostPage.HasStableBacking && record.HostPage.OwnerResidentCount == 1;
+               hostPage.HasStableBacking && hostPage.OwnerResidentCount == 1;
     }
 #endif
 
     private FaultResult EnsureNativeMapping(ulong pageStart, MappedPageBinding binding, byte perms, Engine engine)
     {
         var pagePtr = binding.Ptr;
+        if (pagePtr == IntPtr.Zero || binding.HostPage.Ptr != pagePtr) return FaultResult.Segv;
         var hasCurrent = PageMapping.TryGet(pageStart, out var mappedPtr);
         if (hasCurrent && mappedPtr == pagePtr)
         {
@@ -3142,14 +3268,14 @@ public partial class VMAManager
 
         // Replace the native translation while the old managed binding still retains its backing.
 #if FIBER_I386_SMP
-        var stableBacking = binding.Page?.HostPage.HasStableBacking == true;
+        var stableBacking = binding.HostPage.HasStableBacking;
 #else
-        var stableBacking = engine.IsAArch64 && binding.Page?.HostPage.HasStableBacking == true;
+        var stableBacking = engine.IsAArch64 && binding.HostPage.HasStableBacking;
 #endif
 #if FIBER_I386_SMP
         var anonymousBacking = !engine.IsAArch64 && stableBacking &&
                                binding.OwnerKind == MappedPageOwnerKind.AnonVma &&
-                               binding.Page?.HostPage.Kind == HostPageKind.Anon;
+                               binding.HostPage.Kind == HostPageKind.Anon;
         if (!engine.MemMapHostPage(pageStart, pagePtr, perms, stableBacking, anonymousBacking)) return FaultResult.Segv;
 #else
         if (!engine.MemMapHostPage(pageStart, pagePtr, perms, stableBacking)) return FaultResult.Segv;
@@ -3199,7 +3325,7 @@ public partial class VMAManager
     {
         if (isWrite && (vma.Perms & Protection.Write) == 0)
         {
-            Logger.LogTrace("Write fault on read-only VMA: {VmaName} at 0x{Addr:x}", vma.Name, addr);
+            Logger.LogTraceDeferred("Write fault on read-only VMA: {VmaName} at 0x{Addr:x}", $"{vma.Name}{addr}");
             return FaultResult.Segv;
         }
 
@@ -3244,7 +3370,7 @@ public partial class VMAManager
             // A write fault on a populated private page must terminate, not be
             // "handled" by reinstalling the same read-only permissions (which
             // makes the instruction fault again forever).
-            Logger.LogTrace("Write fault on read-only private VMA: {VmaName} at 0x{Addr:x}", vma.Name, pageStart);
+            Logger.LogTraceDeferred("Write fault on read-only private VMA: {VmaName} at 0x{Addr:x}", $"{vma.Name}{pageStart}");
             return FaultResult.Segv;
         }
 
@@ -3272,7 +3398,7 @@ public partial class VMAManager
                 if (syntheticSourceResult != FaultResult.Handled)
                     return syntheticSourceResult;
 
-                var syntheticSourceRef = CreateResolvedPageBinding(vma, pageIndex, syntheticSourcePage).Page!.Value.HostPage;
+                var syntheticSourceRef = CreateResolvedPageBinding(vma, pageIndex, syntheticSourcePage).HostPage;
                 if (!TryAllocatePrivateCopyFromSource(engine, pageStart, syntheticSourceRef,
                         "ElfSyntheticZeroPrivateRead", out var syntheticPrivatePageHandle))
                     return FaultResult.Oom;
@@ -3305,7 +3431,7 @@ public partial class VMAManager
         if (sharedSourceResult != FaultResult.Handled)
             return sharedSourceResult;
 
-        var sourceRef = CreateResolvedPageBinding(vma, pageIndex, sourcePage).Page!.Value.HostPage;
+        var sourceRef = CreateResolvedPageBinding(vma, pageIndex, sourcePage).HostPage;
         if (!TryAllocatePrivateCopyFromSource(engine, pageStart, sourceRef, "CowFirstPrivate",
                 out var privatePageHandle))
             return FaultResult.Oom;
@@ -3360,14 +3486,15 @@ public partial class VMAManager
         return true;
     }
 
-    internal readonly record struct FilePageRead(LayerInode Inode, uint PageIndex, long Offset, int Length);
+    internal readonly record struct FilePageRead(MappingBackedInode Inode, VmaFileMapping Mapping,
+        uint PageIndex, long Offset, int Length, long Version);
 
     internal bool TryGetFilePageRead(ulong addr, NativeFaultAccess access, out FilePageRead read)
     {
         read = default;
         var vma = FindVmArea(addr);
-        if (vma is not { IsFileBacked: true } ||
-            ResolveCurrentFileMappingBacking(vma.FileMapping) is not LayerInode { SupportsAsyncRead: true } inode ||
+        if (vma is not { IsFileBacked: true, FileMapping: { } mapping } ||
+            ResolveCurrentFileMappingBacking(mapping) is not { SupportsAsyncMappingRead: true } inode ||
             WantsWritableMappedFilePage(vma))
             return false;
 
@@ -3386,20 +3513,70 @@ public partial class VMAManager
         if (bytesLeft <= 0)
             return false;
 
-        read = new FilePageRead(inode, pageIndex, vma.GetAbsoluteFileOffsetForPageIndex(pageIndex),
-            (int)Math.Min(LinuxConstants.PageSize, bytesLeft));
+        read = new FilePageRead(inode, mapping, pageIndex, vma.GetAbsoluteFileOffsetForPageIndex(pageIndex),
+            (int)Math.Min(LinuxConstants.PageSize, bytesLeft), inode.MappingReadVersion);
         return true;
     }
 
-    // Prepare one cache page without retaining a guest mapping or pointer
-    // across the wait. The caller still resolves permissions and CoW.
+    // Retain only the file mapping reference, not guest pointers or native
+    // mappings. Read into caller-owned managed memory, then replan on resume.
+    // A suspended backend continuation may be discarded during task retirement,
+    // so register its mapping hold in the same cancellation scope as other I/O.
+    internal async ValueTask<int> ReadFilePageDataAsync(FiberTask task, ulong address, NativeFaultAccess access,
+        FilePageRead request, Memory<byte> data, bool noWait = false)
+    {
+        if (task.IsRetiring || task.Exited || !ReferenceEquals(task.Process.Mem, this))
+            return -(int)Errno.EFAULT;
+        if (!TryGetFilePageRead(address, access, out var current) || current != request)
+            return -(int)Errno.EAGAIN;
+
+        var mapping = request.Mapping.AddRef();
+        var ownsMapping = true;
+        try
+        {
+            var operation = request.Inode.ReadMappingPageAsync(task, mapping.File, data, request.Offset, noWait);
+            if (operation.IsCompleted)
+                return await operation;
+
+            var pending = new PendingMappingRead(mapping);
+            ownsMapping = false;
+            TaskAsyncOperationHandle? cleanup = null;
+            try
+            {
+                if (!task.TryEnterAsyncOperation(null, out cleanup) || cleanup == null ||
+                    !cleanup.TryAddRegistration(pending))
+                    return -(int)Errno.EFAULT;
+                return await operation;
+            }
+            finally
+            {
+                cleanup?.TryCompleteWithoutScheduling();
+                pending.Dispose();
+            }
+        }
+        finally
+        {
+            if (ownsMapping) mapping.Release();
+        }
+    }
+
+    private sealed class PendingMappingRead(VmaFileMapping mapping) : ITaskAsyncRegistration
+    {
+        private VmaFileMapping? _mapping = mapping;
+        public bool IsActive => _mapping != null;
+        public void Cancel() => Dispose();
+        public void Dispose() => Interlocked.Exchange(ref _mapping, null)?.Release();
+    }
+
+    // Prepare one cache page without retaining a guest pointer across the wait.
+    // The caller still resolves permissions and CoW.
     internal async ValueTask<int> PrepareFilePageAsync(FiberTask task, ulong address, NativeFaultAccess access,
         bool noWait = false)
     {
         while (TryGetFilePageRead(address, access, out var request))
         {
             var data = new byte[request.Length];
-            var result = await request.Inode.ReadToHostAsync(task, null, data, request.Offset, noWait);
+            var result = await ReadFilePageDataAsync(task, address, access, request, data, noWait);
             if (task.IsRetiring || task.Exited || !ReferenceEquals(task.Process.Mem, this))
                 return -(int)Errno.EFAULT;
             if (result == -(int)Errno.ERESTARTSYS) return result;
@@ -3466,7 +3643,7 @@ public partial class VMAManager
             if (TryGetFilePageRead(address, access, out var read))
             {
                 var bytes = new byte[read.Length];
-                var count = await read.Inode.ReadToHostAsync(task, null, bytes, read.Offset);
+                var count = await ReadFilePageDataAsync(task, address, access, read, bytes);
                 if (task.IsRetiring || task.Exited || !ReferenceEquals(FindVmArea(address), mappedArea))
                     return;
                 if (count == -(int)Errno.ERESTARTSYS)
@@ -3491,7 +3668,7 @@ public partial class VMAManager
         var vma = FindVmArea(addr) ?? TryExpandGrowDownVma(addr);
         if (vma == null)
         {
-            Logger.LogWarning("No VmArea found for address 0x{Addr:x}", addr);
+            Logger.LogWarningDeferred("No VmArea found for address 0x{Addr:x}", $"{addr}");
             return FaultResult.Segv;
         }
 
@@ -3683,13 +3860,14 @@ public partial class VMAManager
 
         var startPage = captureStart & LinuxConstants.PageMask64;
         var endPageExclusive = (captureEnd + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask64;
-        VisitNativeMappedPages(engine, startPage, endPageExclusive, page =>
-        {
-            if (!engine.IsDirty(page.GuestPage)) return;
-            var pageIndex = vma.GetPageIndex(page.GuestPage);
-            mapping.MarkDirty(pageIndex);
-            inode.SetPageDirty(pageIndex);
-        });
+        VisitNativeMappedPages(engine, startPage, endPageExclusive, (engine, vma, mapping, inode),
+            static (page, state) =>
+            {
+                if (!state.engine.IsDirty(page.GuestPage)) return;
+                var pageIndex = state.vma.GetPageIndex(page.GuestPage);
+                state.mapping.MarkDirty(pageIndex);
+                state.inode.SetPageDirty(pageIndex);
+            });
     }
 
     public static void SyncVmArea(VmArea vma, Engine engine)
@@ -3730,10 +3908,12 @@ public partial class VMAManager
 
     public void CaptureDirtySharedPages(Engine engine, ulong rangeStart, ulong rangeEnd)
     {
-        if (rangeStart >= rangeEnd) return;
+        if (!TryGetVmAreaWindow(rangeStart, rangeEnd, out var startIndex, out var endIndex)) return;
 
-        VisitVmAreasInRange(rangeStart, rangeEnd,
-            vma => CaptureDirtySharedFilePages(vma, engine, rangeStart, rangeEnd));
+        // The dirty scan only marks pages; it does not modify VMA topology.
+        // Traverse the existing window directly rather than allocating closures.
+        for (var i = startIndex; i < endIndex; i++)
+            CaptureDirtySharedFilePages(_vmas[i], engine, rangeStart, rangeEnd);
     }
 
     public static void SyncVmArea(VmArea vma, Engine engine, ulong rangeStart, ulong rangeEnd)
@@ -4054,8 +4234,7 @@ public partial class VMAManager
             mappedBindingNullable is { } mappedBinding &&
             mappedBinding.Ptr != IntPtr.Zero)
         {
-            var hostPage = mappedBinding.Page?.HostPage ??
-                           (MemoryContext.HostPages.TryLookup(mappedBinding.Ptr, out var resolved) ? resolved : default);
+            var hostPage = mappedBinding.HostPage;
             entry = new LockedGuestPageEntry(mappedBinding.Ptr, null, 0, false, hostPage);
             return true;
         }
@@ -4153,8 +4332,7 @@ public partial class VMAManager
     {
         Logger.LogInformation("Memory Map:");
         foreach (var vma in _vmas)
-            Logger.LogInformation("0x{Start:x8}-0x{End:x8} {Perms} {Flags} {Name}", vma.Start, vma.End, vma.Perms,
-                vma.Flags, vma.Name);
+            Logger.LogInformationDeferred("0x{Start:x8}-0x{End:x8} {Perms} {Flags} {Name}", $"{vma.Start}{vma.End}{vma.Perms}{vma.Flags}{vma.Name}");
     }
 
     private readonly struct LockedGuestPageEntry : IEquatable<LockedGuestPageEntry>
@@ -4206,6 +4384,12 @@ public partial class VMAManager
         private int _count;
 
         public int Count => _count;
+
+        public void EnsureCapacity(int count)
+        {
+            if (count > _count)
+                EnsureCapacityForInsert(_count, count - _count);
+        }
 
         public VmArea this[int index]
         {

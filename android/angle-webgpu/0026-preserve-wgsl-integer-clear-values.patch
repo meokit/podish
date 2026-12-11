@@ -1,0 +1,61 @@
+--- a/src/libANGLE/renderer/wgpu/FramebufferWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/FramebufferWgpu.cpp
+@@ -134,7 +134,24 @@
+     const bool maskedClearStencil =
+         clearStencil && ((context->getState().getDepthStencilState().stencilWritemask &
+                           allStencilBits) != allStencilBits);
+-    const bool clearWithDraw = scissoredClear || maskedClearColor || maskedClearStencil;
++    // Integer glClearBufferiv/uiv values are stored as raw bits in ColorF.
++    // A WGPUColor load-op interprets the float numerically (NaN/denormals
++    // for ordinary integers), so use the existing typed clear shader instead.
++    // Its uniform/output bitcasts preserve all 32 bits of each component,
++    // including INT_MIN and UINT_MAX.
++    bool integerClearColor = false;
++    for (size_t drawBuffer : clearColorBuffers)
++    {
++        webgpu::ImageHelper *image = mRenderTargetCache.getColorDraw(mState, drawBuffer)->getImage();
++        const angle::Format &format = angle::Format::Get(image->getActualFormatID());
++        if (format.componentType == GL_INT || format.componentType == GL_UNSIGNED_INT)
++        {
++            integerClearColor = true;
++            break;
++        }
++    }
++    const bool clearWithDraw =
++        scissoredClear || maskedClearColor || maskedClearStencil || integerClearColor;
+
+     if (clearWithDraw)
+     {
+--- a/src/libANGLE/renderer/wgpu/UtilsWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/UtilsWgpu.cpp
+@@ -52,7 +52,9 @@
+
+ struct ClearParamsUniforms
+ {
+-    float clearColor[4];
++    // The clear shader bitcasts these raw bits to the color target's
++    // component type; retaining them as integers avoids float NaN handling.
++    uint32_t clearColor[4];
+     float clearDepth;
+     float padding[3];
+ };
+@@ -459,7 +461,7 @@
+     const bool hasColorOutputs = key.actualColorFormats.size() != 0;
+
+     ss << R"(struct ClearUniforms {
+-    color : vec4<f32>,
++    color : vec4<u32>,
+     depth : f32,
+ };
+
+@@ -515,8 +517,8 @@
+             else
+             {
+                 // Take the channel's value directly from the uniform.
+-                // The output may have a component type that isn't f32, but the uniform will always
+-                // be f32. Just bitcast like C++ does.
++                // The uniform retains the raw 32-bit values as u32; bitcast to
++                // the output component type without a numeric conversion.
+                 ss << "bitcast<vec4<" << GetWgslTextureComponentTypeFromFormat(dstColorFormat)
+                    << ">>(clearUniforms.color)";
+             }

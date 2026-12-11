@@ -38,8 +38,8 @@ public sealed class PortForwardManager : IPortForwardManager
         // Wait with timeout to prevent deadlock if the event loop is stuck
         if (!tcs.Task.Wait(TimeSpan.FromSeconds(5)))
         {
-            _logger.LogWarning("Timed out waiting for port forward loop to acknowledge stop for container {Id}",
-                context.ContainerId);
+            _logger.LogWarningDeferred("Timed out waiting for port forward loop to acknowledge stop for container {Id}",
+                $"{context.ContainerId}");
             return false;
         }
 

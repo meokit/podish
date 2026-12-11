@@ -14,7 +14,7 @@ internal static class BrowserLayerRootfs
 {
     private const int MinimumReadAheadBytes = 128 * 1024;
 
-    public static Func<DeviceNumberManager, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1)
+    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1, bool readOnlyRoot = false, bool androidBootStorage = false, int? androidHwTimeoutMultiplier = null, bool requireSoftwareHwc = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imageJsonUrl);
 
@@ -37,25 +37,40 @@ internal static class BrowserLayerRootfs
         }
 
         var mergedIndex = OciLayerIndexMerger.Merge(layerEntries);
-        return devNumbers =>
+        // Fail before /init when the profile asks for the software compositor but the
+        // image cannot provide it; see AndroidSoftwareDisplay for the exact paths.
+        if (requireSoftwareHwc)
+            AndroidSoftwareDisplay.RequireHwc([.. mergedIndex.Entries.Values], storedImage.Architecture, imageJsonUrl);
+        if (androidBootStorage)
+            AndroidBootStorage.PrepareIndex(mergedIndex);
+        var contentProvider = new BrowserHttpLayerContentProvider(digestToBlobUrl, timeoutMs);
+        if (androidHwTimeoutMultiplier is int multiplier)
+            AndroidBrowserBootProperties.ApplyTimeoutMultiplier(mergedIndex, contentProvider, multiplier);
+        return runtime =>
         {
-            var lowerType = new FileSystemType { Name = "layerfs", Factory = static devMgr => new LayerFileSystem(devMgr) };
-            var lowerSuper = new LayerFileSystem(devNumbers).ReadSuper(
+            var devices = runtime.DeviceNumbers;
+            var memory = runtime.MemoryContext;
+            var lowerType = FileSystemRegistry.Get("layerfs")!;
+            var lowerSuper = lowerType.CreateFileSystem(devices, memory).ReadSuper(
                 lowerType,
                 0,
                 imageJsonUrl,
                 new LayerMountOptions
                 {
                     Index = mergedIndex,
-                    ContentProvider = new BrowserHttpLayerContentProvider(digestToBlobUrl, timeoutMs),
+                    ContentProvider = contentProvider,
                     MinimumReadAheadBytes = MinimumReadAheadBytes
                 });
 
-            var upperType = new FileSystemType { Name = "tmpfs", Factory = static devMgr => new Tmpfs(devMgr) };
-            var upperSuper = new Tmpfs(devNumbers).ReadSuper(upperType, 0, "browser-upper-tmpfs", null);
+            if (readOnlyRoot)
+                return lowerSuper;
 
-            var overlayType = new FileSystemType { Name = "overlay", Factory = static devMgr => new OverlayFileSystem(devMgr) };
-            return new OverlayFileSystem(devNumbers).ReadSuper(
+            var upperType = FileSystemRegistry.Get("tmpfs")!;
+            var upperSuper = upperType.CreateFileSystem(devices, memory)
+                .ReadSuper(upperType, 0, "browser-upper-tmpfs", null);
+
+            var overlayType = FileSystemRegistry.Get("overlay")!;
+            return overlayType.CreateFileSystem(devices, memory).ReadSuper(
                 overlayType,
                 0,
                 "browser-overlay-rootfs",

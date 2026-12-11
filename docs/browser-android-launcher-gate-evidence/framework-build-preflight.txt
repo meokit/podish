@@ -1,0 +1,23 @@
+Host preflight, 2026-12-06 CST, baseline 5f32730a, independent branch:
+uname -sm: Darwin arm64
+sysctl -n hw.memsize: 68719476736 (64 GiB)
+df -h workspace: 779 GiB available
+command -v repo: absent
+docker info: Cannot connect to the Docker daemon at unix:///var/folders/.../podman-machine-default-api.sock.
+podman machine list: podman-machine-default (applehv, 7 CPU, 2 GiB RAM, 100 GiB disk, not running)
+No suitable x86_64 Linux AOSP build host, synced repo/Soong tree or source-built framework discovered.
+Search /private/tmp, ~/repos and ~/.paseo/worktrees to depth 6 for build/envsetup.sh, soong_ui.bash and services.jar:
+Only ANGLE's build/android/envsetup.sh and stock-derived rootfs services.jar copies (no Soong).
+Search /private/tmp to depth 7 for services.jar: six copies, all same SHA256:
+c90ba95645f1b4685d1c0740b03a8d2dd06d98604ab8962b061c7b35cc366498
+  podish-android-desktop.O8OzvR/rootfs/system/framework/services.jar
+  podish-redroid-display.qmnP6v/rootfs/system/framework/services.jar
+  podish-redroid-boot.jmYmVo/{rootfs,rootfs-desktop-diag,rootfs-init-probe,rootfs-init-munmap}/system/framework/services.jar
+Earlier scratch podish-aosp-lmkd.NmqrPR is 13 MiB of source files / patch validation, NOT an Android build.
+Also discovered old services-lmkd-skip.odex and append-odex-layer.py in prior native experiment:
+no source-build provenance; deliberately NOT used. No binary modifications, no LMKD socket/service.
+Existing pinned source patch validated in previous merged report (framework-lmkd-patch-check.txt).
+
+bash -n android/build-framework-lmkd-overlay.sh: PASS
+Executing build helper on this host: exit 1, "Requires an x86_64 Linux Android build host (see android/README.md)."
+python3 tests/android/test_framework_overlay.py: PASS (1 test, synthetic tar packaging only)

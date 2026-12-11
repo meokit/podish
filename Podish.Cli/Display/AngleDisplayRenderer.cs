@@ -3,20 +3,52 @@ using System.Text;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
 using Podish.Core.Graphics;
+using Podish.Core.Native;
 using Podish.Display;
 using Podish.Wayland;
 
 namespace Podish.Cli.Display;
 
 /// <summary>Composes into an offscreen GLES3 framebuffer and previews completed virtual KMS flips.</summary>
-internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
+internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
 {
     private const uint Texture2D = 0x0DE1, Rgba = 0x1908, Rgba8 = 0x8058, UnsignedByte = 0x1401;
     private const uint Framebuffer = 0x8D40, ColorAttachment0 = 0x8CE0, FramebufferComplete = 0x8CD5;
     private const uint ReadFramebuffer = 0x8CA8, DrawFramebuffer = 0x8CA9, ColorBufferBit = 0x4000;
-    private readonly AngleLibrary _angle;
+    private readonly HostGlLibrary _angle;
     private readonly KmsEglWindow _window;
     private nint _surface;
+    private EglPhysicalPresentFeedback? _physicalFeedback;
+    private PhysicalPresentBatch? _nextPhysicalBatch;
+
+    internal void ArmPhysicalPresentation(PhysicalPresentBatch? batch)
+    {
+        _nextPhysicalBatch?.Discard();
+        _nextPhysicalBatch = batch;
+    }
+
+    internal void DiscardUnsubmittedPhysicalPresentation()
+    {
+        _nextPhysicalBatch?.Discard();
+        _nextPhysicalBatch = null;
+    }
+
+    private void CompletePhysicalSwap((ulong Id, ulong EarliestNs)? frame)
+    {
+        var batch = _nextPhysicalBatch;
+        _nextPhysicalBatch = null;
+        if (batch == null)
+            return;
+        if (_physicalFeedback == null)
+            batch.Discard();
+        else
+            _physicalFeedback.Track(frame, timestamp =>
+            {
+                if (timestamp == 0) batch.Discard();
+                else batch.Displayed(timestamp);
+            });
+    }
+
     private nint _context;
     private uint _program;
     private uint _framebuffer;
@@ -35,11 +67,8 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
     internal static AngleDisplayRenderer Create(KmsEglWindow window, VirtualDrmScanout scanout, DisplaySize logicalSize, bool enableGles,
         ILogger logger)
     {
-        string? directory = Environment.GetEnvironmentVariable("PODISH_ANGLE_DIR");
-        if (string.IsNullOrWhiteSpace(directory))
-            throw new InvalidOperationException("Set PODISH_ANGLE_DIR to the host ANGLE EGL/GLES library directory.");
-
-        var angle = AngleLibrary.Acquire(Path.GetFullPath(directory), window, hardwareCompositor: true);
+        var selection = HostGlLibrary.ResolveSelection(null);
+        var angle = HostGlLibrary.Acquire(selection, window, hardwareCompositor: true);
         AngleDisplayRenderer? renderer = null;
         try
         {
@@ -64,7 +93,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
         int* configArgs = stackalloc int[]
         {
             0x3033, 0x0004, // EGL_SURFACE_TYPE, EGL_WINDOW_BIT
-            0x3040, AngleLibrary.Es3Bit,
+            0x3040, HostGlLibrary.Es3Bit,
             0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3038
         };
         nint config;
@@ -90,6 +119,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
 
         var interval = (delegate* unmanaged[Cdecl]<nint, int, uint>)_angle.Egl("eglSwapInterval");
         interval(_angle.Display, 0); // Frame cadence comes from virtual KMS.
+        _physicalFeedback = EglPhysicalPresentFeedback.TryCreate(_angle, _surface);
 
         _size = new DisplaySize(scanout.Width, scanout.Height);
         _logicalSize = logicalSize;
@@ -130,8 +160,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
         _glBlendFunc(1 /* GL_ONE */, 0x0303 /* GL_ONE_MINUS_SRC_ALPHA */);
         CheckGl("initialize the compositor");
         scanout.SetGpuBuffers(_scanout[0], _scanout[1]);
-        logger.LogInformation("Wayland GLES3 compositor renderer: {Renderer}, {Version}", renderer,
-            Marshal.PtrToStringUTF8(_glGetString(0x1F02 /* GL_VERSION */)));
+        logger.LogInformationDeferred("Wayland GLES3 compositor renderer: {Renderer}, {Version}", $"{renderer}{Marshal.PtrToStringUTF8(_glGetString(0x1F02 /* GL_VERSION */))}");
     }
 
     private void BindScanout(ScanoutBuffer buffer)
@@ -157,21 +186,21 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
     private bool Present(ScanoutBuffer scanout)
     {
         if (_window.CanPresent?.Invoke() == false)
-            return true;
+            return false;
 
         var query = (delegate* unmanaged[Cdecl]<nint, nint, int, int*, uint>)_angle.Egl("eglQuerySurface");
         int width, height;
         RequireEgl(query(_angle.Display, _surface, 0x3057, &width) != 0, "query preview width");
         RequireEgl(query(_angle.Display, _surface, 0x3056, &height) != 0, "query preview height");
         if (width <= 0 || height <= 0)
-            return true;
+            return false;
 
         var previewSize = new DisplaySize(width, height);
         if (_previewSize != previewSize)
         {
             _previewSize = previewSize;
-            _logger?.LogInformation("Wayland EGL preview {Width}x{Height} pixels for {ScanoutWidth}x{ScanoutHeight} scanout",
-                width, height, _size.Width, _size.Height);
+            _logger?.LogInformationDeferred("Wayland EGL preview {Width}x{Height} pixels for {ScanoutWidth}x{ScanoutHeight} scanout",
+                $"{width}{height}{_size.Width}{_size.Height}");
         }
 
         BindScanout(scanout);
@@ -181,11 +210,13 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
             ? 0x2600u /* GL_NEAREST */ : 0x2601u /* GL_LINEAR */;
         _glBlitFramebuffer(0, 0, _size.Width, _size.Height, 0, 0, width, height, ColorBufferBit, filter);
         CheckGl("blit the virtual KMS framebuffer");
+        var reserved = _nextPhysicalBatch is { Frames.Count: > 0 } ? _physicalFeedback?.Reserve() : null;
         RequireEgl(_angle.SwapBuffers(_angle.Display, _surface) != 0, "present the virtual KMS flip");
+        CompletePhysicalSwap(reserved);
         return true;
     }
 
-    internal void DrawChrome(DisplayRect bounds, DisplayColor border, DisplayColor title, int radius, int inset, int titleHeight)
+    public void DrawChrome(DisplayRect bounds, DisplayColor border, DisplayColor title, int radius, int inset, int titleHeight)
     {
         var pixels = GetPixelBounds(bounds);
         var titlePixels = GetPixelBounds(new DisplayRect(bounds.X + inset, bounds.Y, bounds.Width - 2 * inset, titleHeight));
@@ -196,7 +227,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
         Draw(4, pixels);
     }
 
-    internal void FillRect(DisplayRect rect, DisplayColor color)
+    public void FillRect(DisplayRect rect, DisplayColor color)
     {
         SetColor(_color, color);
         Draw(0, GetPixelBounds(rect));
@@ -208,10 +239,10 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
         _glUniform4f(uniform, color.R / 255f * alpha, color.G / 255f * alpha, color.B / 255f * alpha, alpha);
     }
 
-    internal void Blit(IDisplayTexture texture, DisplayRect destination, WaylandSurfaceMapping? mapping = null)
+    public void Blit(IDisplayTexture texture, DisplayRect destination, WaylandSurfaceMapping? mapping = null)
         => BlitPixels(texture, GetPixelBounds(destination), mapping);
 
-    internal void BlitPixels(IDisplayTexture texture, DisplayRect destination, WaylandSurfaceMapping? mapping = null)
+    public void BlitPixels(IDisplayTexture texture, DisplayRect destination, WaylandSurfaceMapping? mapping = null)
     {
         var image = (Texture)texture;
         var sample = mapping ?? new WaylandSurfaceMapping(0, 0, 0, 0, 1, 0, 0, 1);
@@ -222,7 +253,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
         Draw(image.NativeRgba ? mode + 4 : mode, destination);
     }
 
-    internal DisplayRect GetPixelBounds(DisplayRect logical) => GetPixelBounds(logical, _logicalSize, _size);
+    public DisplayRect GetPixelBounds(DisplayRect logical) => GetPixelBounds(logical, _logicalSize, _size);
 
     internal static DisplayRect GetPixelBounds(DisplayRect bounds, DisplaySize logical, DisplaySize pixels)
     {
@@ -244,7 +275,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
         _glDrawArrays(0x0005 /* GL_TRIANGLE_STRIP */, 0, 4);
     }
 
-    internal IDisplayTexture CreateTexture(DisplayTextureDescriptor descriptor, bool nearest = false) =>
+    public IDisplayTexture CreateTexture(DisplayTextureDescriptor descriptor, bool nearest = false) =>
         new Texture(this, AllocateTexture(descriptor.Width, descriptor.Height, nearest), descriptor);
 
     private uint AllocateTexture(int width, int height, bool nearest = false)
@@ -343,6 +374,8 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
 
     public void Dispose()
     {
+        DiscardUnsubmittedPhysicalPresentation();
+        _physicalFeedback?.Discard();
         if (_context != 0)
         {
             uint framebuffer = _framebuffer;

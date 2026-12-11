@@ -1,0 +1,153 @@
+T+14.257 CONSOLE warning [17:12:17.505] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=11.77 11.77 boot_completed= surfaceflinger=82 zygote=92 system_server= dex2oat=
+T+33.178 CONSOLE warning [17:12:36.426] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/RenderEngine(   82): fence wait timed out
+T+33.178 CONSOLE warning [17:12:36.426] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] E/RenderEngine(   82): Failed to flush RenderEngine commands
+T+34s real guest frame captured
+T+38.941 CONSOLE warning [17:12:42.189] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=36.80 36.80 boot_completed= surfaceflinger=82 zygote=92 system_server= dex2oat=
+T+44.894 CONSOLE warning [17:12:48.141] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/RenderEngine(   82): fence wait timed out
+T+44.894 CONSOLE warning [17:12:48.141] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] E/RenderEngine(   82): Failed to flush RenderEngine commands
+T+60.609 CONSOLE warning [17:13:03.856] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/zygote64(   92): Verified 4417 classes from mainline modules in 4.283s
+T+64.739 CONSOLE warning [17:13:07.987] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=62.42 62.42 boot_completed= surfaceflinger=82 zygote=92 system_server= dex2oat=
+T+90.412 CONSOLE warning [17:13:33.660] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=88.29 88.29 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+92.110 CONSOLE warning [17:13:35.357] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/SystemServer(  262): Entered the Android system server!
+T+116.252 CONSOLE warning [17:13:59.499] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=113.98 113.98 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+142.068 CONSOLE warning [17:14:25.316] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=139.77 139.77 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+167.659 CONSOLE warning [17:14:50.907] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=165.44 165.44 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+189.501 CONSOLE warning [17:15:12.749] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/SystemServer(  262): Reading configuration...
+T+193.485 CONSOLE warning [17:15:16.733] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=191.12 191.12 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+202.202 CONSOLE warning [17:15:25.450] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityManager(  262): Memory class: 256
+T+219.070 CONSOLE warning [17:15:42.318] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=216.84 216.84 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+244.587 CONSOLE warning [17:16:07.836] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=242.29 242.29 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+270.464 CONSOLE warning [17:16:33.712] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=267.95 267.95 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+296.503 CONSOLE warning [17:16:59.752] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=294.12 294.12 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+322.383 CONSOLE warning [17:17:25.632] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=319.87 319.87 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+347.823 CONSOLE warning [17:17:51.072] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3045ms for pid 262 = -900
+T+348.494 CONSOLE warning [17:17:51.742] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=346.07 346.07 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+362.706 CONSOLE warning [17:18:05.955] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/SystemServer(  262): SecondaryZygotePreload
+T+374.272 CONSOLE warning [17:18:17.522] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=372.12 372.12 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+399.477 CONSOLE warning [17:18:42.727] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=397.32 397.32 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+424.823 CONSOLE warning [17:19:08.074] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=422.73 422.73 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+450.158 CONSOLE warning [17:19:33.409] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=447.94 447.94 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+475.788 CONSOLE warning [17:19:59.039] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=473.45 473.45 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+501.912 CONSOLE warning [17:20:25.163] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=499.25 499.25 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+524.503 CONSOLE warning [17:20:47.754] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/SystemServer(  262): Making services ready
+T+528.109 CONSOLE warning [17:20:51.361] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=525.70 525.70 boot_completed= surfaceflinger=82 zygote=262 92 system_server= dex2oat=
+T+535.983 CONSOLE warning [17:20:59.234] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityManager(  262): Start proc 658:com.android.systemui/u0a62 for service {com.android.systemui/com.android.systemui.wallpapers.ImageWallpaper}
+T+536.067 CONSOLE warning [17:20:59.318] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityManager(  262): Start proc 663:com.android.permissioncontroller/u0a70 for service {com.android.permissioncontroller/com.android.permissioncontroller.permission.service.PermissionControllerServiceImpl}
+T+544.353 CONSOLE warning [17:21:07.604] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3027ms for pid 658 = -800
+T+547.633 CONSOLE warning [17:21:10.884] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3026ms for pid 663 = 0
+T+553.958 CONSOLE warning [17:21:17.209] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=551.87 551.87 boot_completed= surfaceflinger=82 zygote=663 262 92 658 system_server= dex2oat=
+T+581.208 CONSOLE warning [17:21:44.459] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=577.04 577.04 boot_completed= surfaceflinger=82 zygote=663 262 92 658 system_server= dex2oat=
+T+583.267 CONSOLE warning [17:21:46.518] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3047ms for pid 663 = 100
+T+600.386 CONSOLE warning [17:22:03.638] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3032ms for pid 814 = -700
+T+609.964 CONSOLE warning [17:22:13.215] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=606.07 606.07 boot_completed= surfaceflinger=82 zygote=663 262 92 658 830 system_server= dex2oat=
+T+618.366 CONSOLE warning [17:22:21.618] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3010ms for pid 663 = 0
+T+621.495 CONSOLE warning [17:22:24.747] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3027ms for pid 865 = -800
+T+624.568 CONSOLE warning [17:22:27.820] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3027ms for pid 663 = 100
+T+624.614 CONSOLE warning [17:22:27.865] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): Timeout executing service: ServiceRecord{cf1e35a u0 com.android.systemui/.wallpapers.ImageWallpaper}
+T+641.681 CONSOLE warning [17:22:44.933] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=637.35 637.35 boot_completed= surfaceflinger=82 zygote=663 262 92 658 830 865 system_server= dex2oat=
+T+648.925 CONSOLE warning [17:22:52.177] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityTaskManager(  262): START u0 {act=android.intent.action.MAIN cat=[android.intent.category.HOME] flg=0x10000100 cmp=com.android.settings/.FallbackHome (has extras)} from uid 0
+T+651.875 CONSOLE warning [17:22:55.127] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] E/ActivityManager(  262): ANR in com.android.systemui
+E/ActivityManager(  262): Reason: executing service com.android.systemui/.wallpapers.ImageWallpaper
+T+669.421 CONSOLE warning [17:23:12.672] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=666.77 666.77 boot_completed= surfaceflinger=82 zygote=663 262 92 937 658 830 865 955 system_server= dex2oat=
+T+673.111 CONSOLE warning [17:23:16.362] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3031ms for pid 937 = -700
+T+676.201 CONSOLE warning [17:23:19.453] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3010ms for pid 955 = -800
+T+678.477 CONSOLE warning [17:23:21.729] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityManager(  262): Process com.android.systemui (pid 658) has died: pers PER
+T+686.155 CONSOLE warning [17:23:29.407] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3032ms for pid 1002 = -800
+T+686.765 CONSOLE warning [17:23:30.017] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityManager(  262): Start proc 1034:com.android.systemui/u0a62 for restart com.android.systemui
+T+689.978 CONSOLE warning [17:23:33.229] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3029ms for pid 1034 = -800
+T+692.962 CONSOLE warning [17:23:36.213] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3018ms for pid 1005 = 0
+T+696.459 CONSOLE warning [17:23:39.710] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=693.18 693.18 boot_completed= surfaceflinger=82 zygote=663 262 92 937 1034 830 1005 865 955 1002 system_server= dex2oat=
+T+715.112 CONSOLE warning [17:23:58.364] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3012ms for pid 663 = 0
+T+717.418 CONSOLE warning [17:24:00.670] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/SurfaceFlinger(   82): Boot is finished (699236 ms)
+T+717.933 CONSOLE warning [17:24:01.185] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] D/BootAnimation(  217): BootAnimationStopTiming start time: 717645ms
+T+718.609 CONSOLE warning [17:24:01.861] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3002ms for pid 663 = 100
+T+718.822 CONSOLE warning [17:24:02.073] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityManager(  262): About to commit checkpoint
+T+722.836 CONSOLE warning [17:24:06.088] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1174)
+T+723.466 CONSOLE warning [17:24:06.717] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1323)
+T+723.466 CONSOLE warning [17:24:06.718] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: starting service 'podish_home_probe'...
+T+723.535 CONSOLE warning [17:24:06.787] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: processing action (sys.boot_completed=1) from (/system/etc/init/flags_health_check.rc:7)
+T+723.548 CONSOLE warning [17:24:06.800] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: processing action (sys.boot_completed=1) from (/system/etc/init/logd.rc:32)
+T+723.599 CONSOLE warning [17:24:06.851] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=720.59 720.59 boot_completed= surfaceflinger=82 zygote=663 262 92 937 1034 830 1005 865 955 1002 system_server= dex2oat=
+T+729.081 CONSOLE warning [17:24:12.333] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3007ms for pid 1144 = 0
+T+732.145 CONSOLE warning [17:24:15.397] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3004ms for pid 1164 = 0
+T+736.077 CONSOLE warning [17:24:19.329] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/RenderEngine(   82): fence wait timed out
+T+736.077 CONSOLE warning [17:24:19.329] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] E/RenderEngine(   82): Failed to flush RenderEngine commands
+T+738.254 CONSOLE warning [17:24:21.506] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3006ms for pid 1144 = 100
+T+740.457 CONSOLE warning [17:24:23.709] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityTaskManager(  262): START u0 {act=android.intent.action.MAIN cat=[android.intent.category.HOME] flg=0x10000000 cmp=com.android.provision/.DefaultActivity} from uid 0
+T+741.308 CONSOLE warning [17:24:24.560] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3010ms for pid 1231 = 0
+T+743.126 CONSOLE warning [17:24:26.378] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityManager(  262): Start proc 1308:com.android.provision/u0a58 for next-activity {com.android.provision/com.android.provision.DefaultActivity}
+T+748.941 CONSOLE warning [17:24:32.192] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3011ms for pid 1308 = 0
+T+749.630 CONSOLE warning [17:24:32.882] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=747.99 747.99 boot_completed=1 surfaceflinger=82 zygote=663 262 92 1231 937 1034 830 1005 865 955 1144 1002 1164 1295 1325 1282 1305 1308 1351 1363 system_server= dex2oat=
+T+753.141 CONSOLE warning [17:24:36.393] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/RenderEngine(   82): fence wait timed out
+T+753.141 CONSOLE warning [17:24:36.393] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] E/RenderEngine(   82): Failed to flush RenderEngine commands
+T+753.558 CONSOLE warning [17:24:36.810] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3063ms for pid 1282 = 0
+T+756.550 CONSOLE warning [17:24:39.802] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3004ms for pid 1325 = 0
+T+759.568 CONSOLE warning [17:24:42.820] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3004ms for pid 1295 = 0
+T+762.611 CONSOLE warning [17:24:45.863] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3001ms for pid 1351 = 0
+T+765.610 CONSOLE warning [17:24:48.862] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3003ms for pid 1305 = 0
+T+768.753 CONSOLE warning [17:24:52.004] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3002ms for pid 1363 = 0
+T+770.037 CONSOLE warning [17:24:53.289] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityTaskManager(  262): START u0 {act=android.intent.action.MAIN cat=[android.intent.category.HOME] flg=0x10000100 cmp=com.android.launcher3/.uioverrides.QuickstepLauncher (has extras)} from uid 0
+T+770.942 CONSOLE warning [17:24:54.194] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityTaskManager(  262): START u0 {act=android.intent.action.MAIN cat=[android.intent.category.HOME] flg=0x10000000 cmp=com.android.launcher3/.uioverrides.QuickstepLauncher} from uid 0
+T+771.937 CONSOLE warning [17:24:55.189] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3003ms for pid 1164 = 905
+T+774.082 CONSOLE warning [17:24:57.334] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=772.39 772.39 boot_completed=1 surfaceflinger=82 zygote=663 262 92 1231 937 1034 830 1005 865 955 1144 1002 1164 1295 1325 1282 1305 1308 1480 1351 1363 system_server= dex2oat=
+T+775.149 CONSOLE warning [17:24:58.401] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3011ms for pid 1295 = 100
+T+775.149 CONSOLE warning [17:24:58.401] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] I/ActivityManager(  262): Start proc 1480:com.android.launcher3/u0a59 for service {com.android.launcher3/com.android.quickstep.TouchInteractionService}
+T+778.409 CONSOLE warning [17:25:01.661] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3003ms for pid 1480 = 0
+T+780.692 CONSOLE warning [17:25:03.938] [WARN] Fiberish.Core.KernelScheduler: [boot profile service] pid=1480 tid=1480 name=droid.launcher3 status=Ready/RunningGuest syscall=0 pc=MMAP2+0x1ea6d0 binder=-
+T+780.693 CONSOLE warning [17:25:03.938] [WARN] Fiberish.Core.KernelScheduler: [boot profile dispatch] pid=1480 slices=211 slice_ms=546 max_slice_ms=19.3 ready_ms=2772 max_ready_ms=96.1
+T+781.718 CONSOLE warning [17:25:04.970] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3049ms for pid 1351 = 100
+T+784.766 CONSOLE warning [17:25:08.018] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3016ms for pid 1325 = 905
+T+791.281 CONSOLE warning [17:25:14.533] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3004ms for pid 1363 = 100
+T+794.243 CONSOLE warning [17:25:17.495] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3009ms for pid 1540 = 0
+T+796.992 CONSOLE warning [17:25:20.244] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=795.58 795.58 boot_completed=1 surfaceflinger=82 zygote=663 262 92 1578 937 1034 830 1005 865 955 1144 1002 1164 1295 1325 1282 1305 1308 1480 1540 1351 1363 system_server= dex2oat=
+T+797.331 CONSOLE warning [17:25:20.583] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3016ms for pid 1005 = 905
+T+800.282 CONSOLE warning [17:25:23.534] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3001ms for pid 1308 = 905
+T+800.722 CONSOLE warning [17:25:23.963] [WARN] Fiberish.Core.KernelScheduler: [boot profile service] pid=1480 tid=1480 name=InteractionJank status=Waiting/WaitingAsyncSyscall syscall=54 pc=MMAP2+0xa23d8 binder=reply target=262:binder:262_11 code=98 incoming=0 threads=53 loopers=17
+T+800.724 CONSOLE warning [17:25:23.964] [WARN] Fiberish.Core.KernelScheduler: [boot profile dispatch] pid=1480 slices=607 slice_ms=420 max_slice_ms=8.6 ready_ms=4776 max_ready_ms=108.6
+T+803.282 CONSOLE warning [17:25:26.533] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3001ms for pid 1005 = 915
+T+806.284 CONSOLE warning [17:25:29.536] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3001ms for pid 1325 = 925
+T+809.447 CONSOLE warning [17:25:32.699] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3003ms for pid 1164 = 935
+T+811.914 CONSOLE warning [17:25:35.164] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/RenderEngine(   82): fence wait timed out
+T+811.914 CONSOLE warning [17:25:35.164] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] E/RenderEngine(   82): Failed to flush RenderEngine commands
+T+812.733 CONSOLE warning [17:25:35.985] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3017ms for pid 1578 = 0
+T+815.765 CONSOLE warning [17:25:39.016] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3004ms for pid 1005 = 905
+T+818.843 CONSOLE warning [17:25:42.095] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3011ms for pid 1308 = 915
+T+819.180 CONSOLE warning [17:25:42.432] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=817.95 817.95 boot_completed=1 surfaceflinger=82 zygote=663 262 92 1578 937 1034 830 1005 865 955 1144 1002 1164 1626 1295 1325 1282 1305 1308 1480 1540 1351 1363 system_server= dex2oat=
+T+820.745 CONSOLE warning [17:25:43.992] [WARN] Fiberish.Core.KernelScheduler: [boot profile service] pid=1480 tid=1480 name=RenderThread status=Waiting/WaitingAsyncSyscall syscall=54 pc=MMAP2+0xa23d8 binder=reply target=262:Thread-18 code=13 incoming=0 threads=54 loopers=17
+T+820.746 CONSOLE warning [17:25:43.992] [WARN] Fiberish.Core.KernelScheduler: [boot profile dispatch] pid=1480 slices=404 slice_ms=360 max_slice_ms=60.7 ready_ms=5576 max_ready_ms=117.4
+T+821.848 CONSOLE warning [17:25:45.100] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3004ms for pid 1626 = 0
+T+824.890 CONSOLE warning [17:25:48.142] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3002ms for pid 1282 = 200
+T+829.816 CONSOLE warning [17:25:53.068] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3008ms for pid 1325 = 0
+T+835.860 CONSOLE warning [17:25:59.112] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3006ms for pid 1164 = 925
+T+838.894 CONSOLE warning [17:26:02.144] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3012ms for pid 1144 = 0
+T+840.746 CONSOLE warning [17:26:03.993] [WARN] Fiberish.Core.KernelScheduler: [boot profile service] pid=1480 tid=1480 name=SharedPreferenc status=Ready/RunningGuest syscall=0 pc=MMAP2+0x2a6594 binder=-
+T+840.748 CONSOLE warning [17:26:03.993] [WARN] Fiberish.Core.KernelScheduler: [boot profile dispatch] pid=1480 slices=2007 slice_ms=5016 max_slice_ms=61.7 ready_ms=6743 max_ready_ms=119.9
+T+841.846 CONSOLE warning [17:26:05.098] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=840.31 840.31 boot_completed=1 surfaceflinger=82 zygote=663 262 92 1578 937 1034 830 1005 865 955 1144 1002 1164 1806 1295 1325 1282 1305 1308 1480 1540 1794 1351 1363 system_server= dex2oat=
+T+842.590 CONSOLE warning [17:26:05.842] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3024ms for pid 663 = 0
+T+845.628 CONSOLE warning [17:26:08.879] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3002ms for pid 663 = 905
+T+848.669 CONSOLE warning [17:26:11.921] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3003ms for pid 1794 = 0
+T+851.731 CONSOLE warning [17:26:14.983] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3003ms for pid 937 = 0
+T+854.766 CONSOLE warning [17:26:18.018] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3001ms for pid 1806 = 0
+T+857.836 CONSOLE warning [17:26:21.088] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3002ms for pid 663 = 0
+T+860.757 CONSOLE warning [17:26:23.997] [WARN] Fiberish.Core.KernelScheduler: [boot profile service] pid=1480 tid=1480 name=SharedPreferenc status=Waiting/WaitingAsyncSyscall syscall=54 pc=MMAP2+0xa23d8 binder=reply target=262:binder:262_12 code=13 incoming=0 threads=57 loopers=18
+T+860.760 CONSOLE warning [17:26:23.998] [WARN] Fiberish.Core.KernelScheduler: [boot profile dispatch] pid=1480 slices=44 slice_ms=20 max_slice_ms=3.0 ready_ms=394 max_ready_ms=23.9
+T+860.863 CONSOLE warning [17:26:24.114] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3006ms for pid 937 = -700
+T+863.980 CONSOLE warning [17:26:27.232] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3046ms for pid 1295 = 0
+T+864.383 CONSOLE warning [17:26:27.635] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=862.84 862.84 boot_completed=1 surfaceflinger=82 zygote=663 262 92 1578 937 1034 830 1005 865 955 1144 1002 1164 1806 1295 1325 1282 1305 1308 1480 1540 1794 1351 1363 system_server= dex2oat=
+T+867.301 CONSOLE warning [17:26:30.553] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3009ms for pid 1540 = 905
+T+870.395 CONSOLE warning [17:26:33.647] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3050ms for pid 1295 = 905
+T+873.412 CONSOLE warning [17:26:36.665] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3004ms for pid 1325 = 905
+T+876.409 CONSOLE warning [17:26:39.662] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3002ms for pid 1540 = 915
+T+879.416 CONSOLE warning [17:26:42.668] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3005ms for pid 1144 = 100
+T+879.497 CONSOLE warning [17:26:42.750] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): Timeout executing service: ServiceRecord{45c7faa u0 com.android.launcher3/com.android.quickstep.TouchInteractionService}
+T+880.789 CONSOLE warning [17:26:44.030] [WARN] Fiberish.Core.KernelScheduler: [boot profile service] pid=1480 tid=1480 name=SharedPreferenc status=Waiting/WaitingAsyncSyscall syscall=54 pc=MMAP2+0xa23d8 binder=reply target=262:AnrConsumer code=13 incoming=0 threads=57 loopers=18
+T+880.793 CONSOLE warning [17:26:44.031] [WARN] Fiberish.Core.KernelScheduler: [boot profile dispatch] pid=1480 slices=12 slice_ms=6 max_slice_ms=1.2 ready_ms=48 max_ready_ms=12.8
+T+882.467 CONSOLE warning [17:26:45.719] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3001ms for pid 1295 = 915
+T+885.478 CONSOLE warning [17:26:48.730] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3003ms for pid 1794 = 925
+T+887.944 CONSOLE warning [17:26:51.197] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] [wasm-boot] uptime=886.40 886.40 boot_completed=1 surfaceflinger=82 zygote=663 262 92 1578 937 1034 830 1005 865 955 1144 1002 1164 1806 1295 1325 1282 1305 1308 1480 1540 1794 1351 1363 system_server= dex2oat=
+T+888.505 CONSOLE warning [17:26:51.757] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3015ms for pid 1005 = 935
+T+891.554 CONSOLE warning [17:26:54.806] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3063ms for pid 1308 = 945
+T+894.578 CONSOLE warning [17:26:57.829] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3003ms for pid 1540 = 955
+T+897.625 CONSOLE warning [17:27:00.877] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/ActivityManager(  262): SLOW OOM ADJ: 3003ms for pid 1164 = 965
+RESULT first_frame_seconds=34 final_status=First frame received guest_boot_completed_seconds=749.6297538329381 guest_launcher_displayed_seconds=None
+STOP Guest exited with code 1. Temporary guest data discarded.

@@ -1,0 +1,61 @@
+diff --git a/rootdir/init.rc b/rootdir/init.rc
+index ff19c9e..ec04e6f 100644
+--- a/rootdir/init.rc
++++ b/rootdir/init.rc
+@@ -47,24 +47,13 @@ on early-init
+     # Allow up to 32K FDs per process
+     setrlimit nofile 32768 32768
+ 
+-    # Set up linker config subdirectories based on mount namespaces
+-    mkdir /linkerconfig/bootstrap 0755
+-    mkdir /linkerconfig/default 0755
+-
+     # Disable dm-verity hash prefetching, since it doesn't help performance
+     # Read more in b/136247322
+     write /sys/module/dm_verity/parameters/prefetch_cluster 0
+ 
+-    # Generate ld.config.txt for early executed processes
+-    exec -- /system/bin/bootstrap/linkerconfig --target /linkerconfig/bootstrap
+-    chmod 644 /linkerconfig/bootstrap/ld.config.txt
+-    copy /linkerconfig/bootstrap/ld.config.txt /linkerconfig/default/ld.config.txt
+-    chmod 644 /linkerconfig/default/ld.config.txt
+-
+-    # Mount bootstrap linker configuration as current
+-    mount none /linkerconfig/bootstrap /linkerconfig bind rec
+-
+-    start ueventd
++    # Podish uses one linker configuration, replaced after flattened APEX activation.
++    exec -- /system/bin/bootstrap/linkerconfig --target /linkerconfig
++    chmod 644 /linkerconfig/ld.config.txt
+ 
+     # Run apexd-bootstrap so that APEXes that provide critical libraries
+     # become available. Note that this is executed as exec_start to ensure that
+@@ -524,9 +513,6 @@ on late-init
+     # /data, which in turn can only be loaded when system properties are present.
+     trigger post-fs-data
+ 
+-    # Should be before netd, but after apex, properties and logging is available.
+-    trigger load_bpf_programs
+-
+     # Now we can start zygote for devices with file based encryption
+     trigger zygote-start
+ 
+@@ -684,9 +670,6 @@ on post-fs-data
+     mkdir /data/vendor/tombstones/wifi 0771 wifi wifi
+     start tombstoned
+ 
+-    # Make sure that apexd is started in the default namespace
+-    enter_default_mount_ns
+-
+     # set up keystore directory structure first so that we can end early boot
+     # and start apexd
+     mkdir /data/misc 01771 system misc encryption=Require
+@@ -1243,6 +1226,8 @@ on property:security.lower_kptr_restrict=0
+ ## Daemon processes to be run by init.
+ ##
+ service ueventd /system/bin/ueventd
++    # Podish creates guest devices before starting init.
++    disabled
+     class core
+     critical
+     seclabel u:r:ueventd:s0

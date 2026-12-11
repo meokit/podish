@@ -1,0 +1,34 @@
+diff --git a/src/mesa/state_tracker/st_cb_texture.c b/src/mesa/state_tracker/st_cb_texture.c
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -2451,6 +2451,15 @@
+    return success;
+ }
+
++/* Link-time qualification marker for the Apple Host Zink package. The GPU
++ * capability is still queried from its real GLES context. */
++uint32_t podish_mesa_astc_pbo_block_copy_revision(void);
++uint32_t
++podish_mesa_astc_pbo_block_copy_revision(void)
++{
++   return 1;
++}
++
+ void
+ st_CompressedTexSubImage(struct gl_context *ctx, GLuint dims,
+                          struct gl_texture_image *texImage,
+@@ -2488,6 +2497,14 @@
+    if (!dst) {
+       goto fallback;
+    }
++
++   /* Podish's Apple Zink host: the block-reinterpreted render-target
++    * upload corrupts ASTC on KosmicKrisp for aligned PBO offsets.
++    * Keep the texture compressed and use Mesa's existing mapped block
++    * copy, just as the unaligned PBO path does. Do not disable native
++    * ASTC sampling or affect other compression formats. */
++   if (util_format_description(dst->format)->layout == UTIL_FORMAT_LAYOUT_ASTC)
++      goto fallback;
+
+    if (!st->pbo.upload_enabled ||
+        !screen->caps.surface_reinterpret_blocks) {

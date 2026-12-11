@@ -1,0 +1,20 @@
+diff --git a/Utils.cpp b/Utils.cpp
+index 27d7084..130553a 100644
+--- a/Utils.cpp
++++ b/Utils.cpp
+@@ -1449,7 +1449,14 @@ bool writeStringToFile(const std::string& payload, const std::string& filename)
+ status_t AbortFuseConnections() {
+     namespace fs = std::filesystem;
+ 
+-    for (const auto& itEntry : fs::directory_iterator("/sys/fs/fuse/connections")) {
++    constexpr char kFuseConnectionsPath[] = "/sys/fs/fuse/connections";
++    // Podish does not expose FUSE connections when the guest has none.
++    if (android::base::GetBoolProperty("ro.boot.podish", false) &&
++        access(kFuseConnectionsPath, F_OK) != 0 && errno == ENOENT) {
++        return OK;
++    }
++
++    for (const auto& itEntry : fs::directory_iterator(kFuseConnectionsPath)) {
+         std::string fsPath = itEntry.path().string() + "/filesystem";
+         std::string fs;
+ 

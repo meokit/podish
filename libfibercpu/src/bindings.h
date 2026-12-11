@@ -1,5 +1,7 @@
 #pragma once
 
+#include "syscall_frame.h"
+
 #ifdef __cplusplus
 #include <cstddef>
 #include <cstdint>
@@ -100,6 +102,7 @@ void X86_SetVirtualCpuTopology(EmuState* state, unsigned index, unsigned count);
 
 // A64 shares the engine lifetime, status, memory and callback interfaces above.
 void AArch64_Reset(EmuState* state);
+int AArch64_DumpHotProfile(EmuState* state, char* buffer, size_t capacity);
 uint32_t AArch64_ReadSyscall(EmuState* state, uint64_t* arguments);
 uint64_t AArch64_RegRead(EmuState* state, int index);
 void AArch64_RegWrite(EmuState* state, int index, uint64_t value);
@@ -266,12 +269,16 @@ int X86_GetStatus(EmuState* state);
 typedef int (*FaultHandler)(EmuState* state, uint32_t addr, int is_write, void* userdata);
 typedef void (*MemHook)(EmuState* state, uint32_t addr, uint32_t size, int is_write, uint64_t val, void* userdata);
 typedef int (*InterruptHandler)(EmuState* state, uint32_t vector, void* userdata);
+typedef int (*X86_SyscallFrameHandler)(EmuState* state, X86_SyscallFrame* frame, void* userdata);
 
 void X86_SetFaultCallback(EmuState* state, FaultHandler handler, void* userdata);
 // The callback's third argument is a bitmask: 1=write, 2=execute, 4=restartable.
 void X86_SetExtendedFaultCallback(EmuState* state, FaultHandler handler, void* userdata);
 void X86_SetMemHook(EmuState* state, MemHook hook, void* userdata);
 void X86_SetInterruptHook(EmuState* state, uint8_t vector, InterruptHandler hook, void* userdata);
+// Optional fast syscall hook, independent of other interrupt vectors. Setting
+// the legacy 0x80 interrupt hook replaces this hook. Passing NULL disables it.
+void X86_SetSyscallFrameHook(EmuState* state, X86_SyscallFrameHandler hook, void* userdata);
 
 // Cache Control
 void X86_ResetAllCodeCache(EmuState* state);

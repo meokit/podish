@@ -39,18 +39,20 @@ public readonly record struct SilkXAttrRecord(
 public sealed class SilkMetadataStore
 {
     public const long RootInode = 1;
-    public const int CurrentSchemaVersion = 3;
+    public const int CurrentSchemaVersion = 4;
     public static ReadOnlySpan<byte> OpaqueMarkerNameBytes => ".wh..wh..opq"u8;
 
-    private static readonly byte[] SchemaVersionUtf8 = "3"u8.ToArray();
+    private static readonly byte[] SchemaVersionUtf8 = "4"u8.ToArray();
     private static readonly Lock SqliteInitLock = new();
     private static bool _sqliteInitialized;
     private readonly string _dbPath;
+    private readonly string? _vfs;
 
-    public SilkMetadataStore(string dbPath)
+    public SilkMetadataStore(string dbPath, string? vfs = null)
     {
         EnsureSqliteProviderInitialized();
         _dbPath = dbPath;
+        _vfs = vfs;
     }
 
     public SilkMetadataSession OpenSession()
@@ -66,17 +68,19 @@ public sealed class SilkMetadataStore
 
         conn.ExecuteNonQuery(SilkMetadataSql.CreateMetaTable);
         var schemaVersion = TryReadSchemaVersion(conn);
-        if (schemaVersion != null && schemaVersion != CurrentSchemaVersion)
+        if (schemaVersion != null && schemaVersion != 3 && schemaVersion != CurrentSchemaVersion)
             throw new InvalidOperationException(
                 $"SilkFS metadata schema v{schemaVersion} is unsupported; expected v{CurrentSchemaVersion}. Rebuild or migrate the repo.");
 
         conn.ExecuteNonQuery(SilkMetadataSql.CreateInodesTable);
         conn.ExecuteNonQuery(SilkMetadataSql.CreateDentriesTable);
+        conn.ExecuteNonQuery(SilkMetadataSql.CreateInlineTable);
         conn.ExecuteNonQuery(SilkMetadataSql.CreateXAttrsTable);
         conn.ExecuteNonQuery(SilkMetadataSql.CreateWhiteoutsTable);
         conn.ExecuteNonQuery(SilkMetadataSql.DropInodeObjectsTable);
         conn.ExecuteNonQuery(SilkMetadataSql.DropObjectsTable);
-        if (schemaVersion == null)
+        // v3 had only external payloads; the additive table is its complete migration.
+        if (schemaVersion != CurrentSchemaVersion)
         {
             using var setSchema = conn.Prepare(SilkMetadataSql.UpsertSchemaVersion, persistent: false);
             setSchema.BindBlob(1, SchemaVersionUtf8);
@@ -97,7 +101,7 @@ public sealed class SilkMetadataStore
 
     internal SilkSqliteConnection OpenConnection()
     {
-        return new SilkSqliteConnection(_dbPath);
+        return new SilkSqliteConnection(_dbPath, _vfs);
     }
 
     private static int? TryReadSchemaVersion(SilkSqliteConnection conn)
@@ -178,6 +182,8 @@ public sealed class SilkMetadataStore
             ExecuteNonQuery(cmd);
         }
 
+        public void SetInlineData(long ino, ReadOnlySpan<byte> data) => _session.SetInlineData(ino, data);
+
         public void UpsertDentry(long parentIno, ReadOnlySpan<byte> name, long ino)
         {
             var cmd = _session.GetUpsertDentryCommand();
@@ -247,11 +253,16 @@ public sealed class SilkMetadataSession : IDisposable
     private SilkSqliteStatement? _createInodeCmd;
     private SilkSqliteStatement? _deleteInodeCmd;
     private SilkSqliteStatement? _getInodeCmd;
+    private SilkSqliteStatement? _getInlineDataCmd;
+    private SilkSqliteStatement? _setInlineDataCmd;
+    private SilkSqliteStatement? _deleteInlineDataCmd;
+    private SilkSqliteStatement? _updateSizeCmd;
     private SilkSqliteStatement? _getXAttrCmd;
     private SilkSqliteStatement? _hasWhiteoutCmd;
     private SilkSqliteStatement? _inodeExistsCmd;
     private SilkSqliteStatement? _isOpaqueCmd;
     private SilkSqliteStatement? _listDentriesByParentCmd;
+    private SilkSqliteStatement? _hasDentriesCmd;
     private SilkSqliteStatement? _listDentriesCmd;
     private SilkSqliteStatement? _listInodesCmd;
     private SilkSqliteStatement? _listOrphanInodesCmd;
@@ -392,6 +403,14 @@ public sealed class SilkMetadataSession : IDisposable
         return ReadDentries(_listDentriesByParentCmd);
     }
 
+    public bool HasDentries(long parentIno)
+    {
+        _hasDentriesCmd ??= PrepareCommand(SilkMetadataSql.HasDentries);
+        _hasDentriesCmd.BindInt64(1, parentIno);
+        try { return _hasDentriesCmd.Step(); }
+        finally { _hasDentriesCmd.Reset(); }
+    }
+
     public void RemoveDentry(long parentIno, ReadOnlySpan<byte> name)
     {
         var ownedName = name.ToArray();
@@ -406,6 +425,51 @@ public sealed class SilkMetadataSession : IDisposable
         _deleteInodeCmd ??= PrepareCommand(SilkMetadataSql.DeleteInode);
         _deleteInodeCmd.BindInt64(1, ino);
         _deleteInodeCmd.ExecuteNonQuery();
+    }
+
+    public byte[]? GetInlineData(long ino)
+    {
+        var cmd = _getInlineDataCmd ??= PrepareCommand("SELECT data FROM inode_inline WHERE ino = ?1"u8);
+        cmd.BindInt64(1, ino);
+        try
+        {
+            return cmd.Step() ? cmd.ColumnBlobToArray(0) : null;
+        }
+        finally
+        {
+            cmd.Reset();
+        }
+    }
+
+    internal void SetInlineData(long ino, ReadOnlySpan<byte> data)
+    {
+        var cmd = _setInlineDataCmd ??= PrepareCommand(SilkMetadataSql.UpsertInlineData);
+        cmd.BindInt64(1, ino);
+        cmd.BindBlob(2, data);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>Commit inline data and logical size, or atomically publish an external payload.</summary>
+    public void UpdateInlinePayload(long ino, byte[]? data, long size)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(size);
+        if (data != null && data.LongLength != size)
+            throw new ArgumentException("Inline payload length must match inode size.", nameof(data));
+
+        using var tx = _conn.BeginTransaction();
+        if (data != null)
+            SetInlineData(ino, data);
+        else
+        {
+            var delete = _deleteInlineDataCmd ??= PrepareCommand("DELETE FROM inode_inline WHERE ino = ?1"u8);
+            delete.BindInt64(1, ino);
+            delete.ExecuteNonQuery();
+        }
+        var update = _updateSizeCmd ??= PrepareCommand("UPDATE inodes SET size = ?2 WHERE ino = ?1"u8);
+        update.BindInt64(1, ino);
+        update.BindInt64(2, size);
+        update.ExecuteNonQuery();
+        tx.Commit();
     }
 
     public void SetXAttr(long ino, ReadOnlySpan<byte> key, ReadOnlySpan<byte> value)
@@ -508,11 +572,16 @@ public sealed class SilkMetadataSession : IDisposable
         DisposeCommand(ref _createInodeCmd);
         DisposeCommand(ref _deleteInodeCmd);
         DisposeCommand(ref _getInodeCmd);
+        DisposeCommand(ref _getInlineDataCmd);
+        DisposeCommand(ref _setInlineDataCmd);
+        DisposeCommand(ref _deleteInlineDataCmd);
+        DisposeCommand(ref _updateSizeCmd);
         DisposeCommand(ref _getXAttrCmd);
         DisposeCommand(ref _hasWhiteoutCmd);
         DisposeCommand(ref _inodeExistsCmd);
         DisposeCommand(ref _isOpaqueCmd);
         DisposeCommand(ref _listDentriesByParentCmd);
+        DisposeCommand(ref _hasDentriesCmd);
         DisposeCommand(ref _listDentriesCmd);
         DisposeCommand(ref _listInodesCmd);
         DisposeCommand(ref _listOrphanInodesCmd);
@@ -644,6 +713,18 @@ internal static class SilkMetadataSql
                                                                )
                                                                """u8;
 
+    internal static ReadOnlySpan<byte> CreateInlineTable => """
+                                                            CREATE TABLE IF NOT EXISTS inode_inline (
+                                                              ino INTEGER PRIMARY KEY REFERENCES inodes(ino) ON DELETE CASCADE,
+                                                              data BLOB NOT NULL
+                                                            )
+                                                            """u8;
+
+    internal static ReadOnlySpan<byte> UpsertInlineData => """
+                                                           INSERT INTO inode_inline(ino, data) VALUES (?1, ?2)
+                                                           ON CONFLICT(ino) DO UPDATE SET data = excluded.data
+                                                           """u8;
+
     internal static ReadOnlySpan<byte> CreateXAttrsTable => """
                                                              CREATE TABLE IF NOT EXISTS xattrs (
                                                                ino INTEGER NOT NULL,
@@ -737,6 +818,9 @@ internal static class SilkMetadataSql
                                                         INSERT INTO whiteouts(parent_ino, name, opaque) VALUES (?1, ?2, 0)
                                                         ON CONFLICT(parent_ino, name) DO UPDATE SET opaque = 0
                                                         """u8;
+
+    internal static ReadOnlySpan<byte> HasDentries =>
+        "SELECT 1 FROM dentries WHERE parent_ino = ?1 LIMIT 1"u8;
 
     internal static ReadOnlySpan<byte> RemoveDentry => "DELETE FROM dentries WHERE parent_ino = ?1 AND name = ?2"u8;
 

@@ -1,0 +1,73 @@
+diff --git a/core/jni/com_android_internal_os_Zygote.cpp b/core/jni/com_android_internal_os_Zygote.cpp
+index c8b85c3..d11479e 100644
+--- a/core/jni/com_android_internal_os_Zygote.cpp
++++ b/core/jni/com_android_internal_os_Zygote.cpp
+@@ -1756,30 +1756,33 @@ static void SpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArray gids,
+             !android::NativeBridgeInitialized() &&
+             android::NeedsNativeBridge(instruction_set.value().c_str());
+ 
+-    MountEmulatedStorage(uid, mount_external, need_pre_initialize_native_bridge, fail_fn);
+-
+-    // Make sure app is running in its own mount namespace before isolating its data directories.
+-    ensureInAppMountNamespace(fail_fn);
+-
+-    // Isolate app data, jit profile and sandbox data directories by overlaying a tmpfs on those
+-    // dirs and bind mount all related packages separately.
+-    if (mount_data_dirs) {
+-        // Sdk sandbox data isolation does not need to occur for app processes since sepolicy
+-        // prevents access to sandbox data anyway.
+-        if (is_sdk_sandbox_uid(uid)) {
+-            isolateSdkSandboxData(env, pkg_data_info_list, uid, process_name, managed_nice_name,
+-                                  fail_fn);
++    // Podish uses the storage mounted by init for the whole Android guest.
++    if (!GetBoolProperty("ro.boot.podish", false)) {
++        MountEmulatedStorage(uid, mount_external, need_pre_initialize_native_bridge, fail_fn);
++
++        // Make sure app is running in its own mount namespace before isolating its data directories.
++        ensureInAppMountNamespace(fail_fn);
++
++        // Isolate app data, jit profile and sandbox data directories by overlaying a tmpfs on those
++        // dirs and bind mount all related packages separately.
++        if (mount_data_dirs) {
++            // Sdk sandbox data isolation does not need to occur for app processes since sepolicy
++            // prevents access to sandbox data anyway.
++            if (is_sdk_sandbox_uid(uid)) {
++                isolateSdkSandboxData(env, pkg_data_info_list, uid, process_name, managed_nice_name,
++                                      fail_fn);
++            }
++            isolateAppData(env, pkg_data_info_list, allowlisted_data_info_list, uid, process_name,
++                           managed_nice_name, fail_fn);
++            isolateJitProfile(env, pkg_data_info_list, uid, process_name, managed_nice_name, fail_fn);
++        }
++        // MOUNT_EXTERNAL_INSTALLER, MOUNT_EXTERNAL_PASS_THROUGH, MOUNT_EXTERNAL_ANDROID_WRITABLE apps
++        // will have mount_storage_dirs == false here (set by ProcessList.needsStorageDataIsolation()),
++        // and hence they won't bind mount storage dirs.
++        if (mount_storage_dirs) {
++            BindMountStorageDirs(env, pkg_data_info_list, uid, process_name, managed_nice_name,
++                                 fail_fn);
+         }
+-        isolateAppData(env, pkg_data_info_list, allowlisted_data_info_list, uid, process_name,
+-                       managed_nice_name, fail_fn);
+-        isolateJitProfile(env, pkg_data_info_list, uid, process_name, managed_nice_name, fail_fn);
+-    }
+-    // MOUNT_EXTERNAL_INSTALLER, MOUNT_EXTERNAL_PASS_THROUGH, MOUNT_EXTERNAL_ANDROID_WRITABLE apps
+-    // will have mount_storage_dirs == false here (set by ProcessList.needsStorageDataIsolation()),
+-    // and hence they won't bind mount storage dirs.
+-    if (mount_storage_dirs) {
+-        BindMountStorageDirs(env, pkg_data_info_list, uid, process_name, managed_nice_name,
+-                             fail_fn);
+     }
+ 
+     // If this zygote isn't root, it won't be able to create a process group,
+@@ -2141,6 +2144,11 @@ std::vector<int> MakeUsapPipeReadFDVector() {
+ }
+ 
+ static void UnmountStorageOnInit(JNIEnv* env) {
++  if (GetBoolProperty("ro.boot.podish", false)) {
++    // Keep the storage mounts configured by init in the shared guest namespace.
++    return;
++  }
++
+   // Zygote process unmount root storage space initially before every child processes are forked.
+   // Every forked child processes (include SystemServer) only mount their own root storage space
+   // and no need unmount storage operation in MountEmulatedStorage method.

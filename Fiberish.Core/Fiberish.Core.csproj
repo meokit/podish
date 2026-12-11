@@ -1,5 +1,9 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
+    <ItemGroup Condition="'$(RuntimeIdentifier)' != 'browser-wasm' and '$(FiberishForceBrowserWasm)' != 'true'">
+        <Compile Remove="Core/KernelScheduler.BrowserSync.cs"/>
+    </ItemGroup>
+
     <ItemGroup>
         <ProjectReference Include="..\Fiberish.X86\Fiberish.X86.csproj">
             <AdditionalProperties Condition="'$(FiberishForceBrowserWasm)' != ''">FiberishForceBrowserWasm=$(FiberishForceBrowserWasm)</AdditionalProperties>
@@ -19,13 +23,15 @@
     </ItemGroup>
 
     <PropertyGroup>
-        <TargetFramework>net11.0</TargetFramework>
+        <TargetFramework>net12.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
         <IsBrowserWasm Condition="'$(RuntimeIdentifier)' == 'browser-wasm' Or '$(FiberishForceBrowserWasm)' == 'true'">true</IsBrowserWasm>
 
+        <DefineConstants Condition="'$(PodishBootProfile)' == 'true'">$(DefineConstants);PODISH_BOOT_PROFILE</DefineConstants>
+        <DefineConstants Condition="'$(PodishAArch64HotProfile)' == 'true' And '$(PodishBootProfile)' == 'true'">$(DefineConstants);PODISH_AARCH64_HOT_PROFILE</DefineConstants>
         <DefineConstants Condition="'$(PublishAot)' == 'true' Or '$(PodishStaticNative)' == 'true'">$(DefineConstants);PODISH_STATIC_NATIVE</DefineConstants>
         <!-- Debug builds default this on so holder-lifecycle tests can assert transient exec/file mappings without paying the cost in Release. -->
         <EnableVfsFileHolderTracking Condition="'$(EnableVfsFileHolderTracking)' == '' and '$(Configuration)' == 'Debug'">true</EnableVfsFileHolderTracking>
@@ -87,4 +93,8 @@
         </Content>
     </ItemGroup>
 
+    <ItemGroup>
+        <ProjectReference Include="../Podish.Logging.Generator/Podish.Logging.Generator.csproj"
+                          OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    </ItemGroup>
 </Project>

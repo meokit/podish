@@ -1,0 +1,8 @@
+layer=sha256:ea535815ad56e91ee068cebedbeb1d9c5b2d8df5e831f05229083190e717d9da sha256=da5910aeabe9ee9c9559dd49f497c741513e856ea34af2626deabc75b7966a90 bytes=19805584
+[18:17:57.404] pid=101 tid=151 pc=/apex/com.android.runtime/lib64/bionic/libc.so+0x4df60 lr=/apex/com.android.runtime/lib64/bionic/libc.so+0x52668 slice_ms=0.1 ready_ms=42.4 /apex/com.android.runtime/lib64/bionic/libc.so+0x4df60
+[18:17:57.906] pid=101 tid=151 pc=/apex/com.android.runtime/lib64/bionic/libc.so+0x4df60 lr=/apex/com.android.runtime/lib64/bionic/libc.so+0x52668 slice_ms=0.0 ready_ms=0.0 /apex/com.android.runtime/lib64/bionic/libc.so+0x4df60
+[18:17:58.414] pid=101 tid=151 pc=/apex/com.android.runtime/lib64/bionic/libc.so+0x4df60 lr=/apex/com.android.runtime/lib64/bionic/libc.so+0x52668 slice_ms=0.0 ready_ms=0.0 /apex/com.android.runtime/lib64/bionic/libc.so+0x4df60
+[18:17:58.932] pid=101 tid=151 pc=0x724e38 lr=/vendor/lib64/hw/vulkan.pastel.so+0x7253ec slice_ms=161.9 ready_ms=117.3 llvm::GetUnderlyingObjects(llvm::Value const*, llvm::SmallVectorImpl<llvm::Value const*>&, llvm::DataLayout const&, llvm::LoopInfo*, unsigned int)
+[18:17:59.445] pid=101 tid=151 pc=0x74d2d8 lr=/vendor/lib64/hw/vulkan.pastel.so+0x744e7c slice_ms=242.7 ready_ms=270.4 SimplifyAssociativeBinOp(llvm::Instruction::BinaryOps, llvm::Value*, llvm::Value*, llvm::SimplifyQuery const&, unsigned int)
+[18:17:59.951] pid=101 tid=151 pc=/apex/com.android.runtime/lib64/bionic/libc.so+0x4df60 lr=/apex/com.android.runtime/lib64/bionic/libc.so+0x52668 slice_ms=93.1 ready_ms=214.1 /apex/com.android.runtime/lib64/bionic/libc.so+0x4df60
+samples=6 summed_slice_ms=497.8 summed_ready_ms=644.2

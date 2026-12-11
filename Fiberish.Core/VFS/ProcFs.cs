@@ -1,5 +1,8 @@
+using System.Buffers.Binary;
+using System.Net;
 using System.Text;
 using Fiberish.Core;
+using Fiberish.Core.Net;
 using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.Syscalls;
@@ -16,7 +19,7 @@ public class ProcFileSystem : FileSystem
 
     public override SuperBlock ReadSuper(FileSystemType fsType, int flags, string devName, object? data)
     {
-        return new ProcSuperBlock(fsType, DevManager, MemoryContext);
+        return new ProcSuperBlock(fsType, DevManager, MemoryContext, data as SyscallManager);
     }
 }
 
@@ -24,11 +27,15 @@ public class ProcSuperBlock : SuperBlock, IDentryCacheDropper
 {
     private ulong _nextIno = 1;
 
+    /// <summary>Owning syscall manager, used by /proc/net views that need live guest state.</summary>
+    public SyscallManager? SyscallManager { get; }
+
     public ProcSuperBlock(FileSystemType type, DeviceNumberManager? devManager = null,
-        MemoryRuntimeContext? memoryContext = null) :
+        MemoryRuntimeContext? memoryContext = null, SyscallManager? syscallManager = null) :
         base(devManager, memoryContext ?? new MemoryRuntimeContext())
     {
         Type = type;
+        SyscallManager = syscallManager;
 
         var rootInode = new ProcRootInode(this);
         Root = new Dentry("/", rootInode, null, this);
@@ -147,6 +154,11 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
             created = new Dentry(childName, new ProcMountsFileInode(_sb, null, false), root, _sb);
         else if (name.SequenceEqual("mountinfo"u8))
             created = new Dentry(childName, new ProcMountsFileInode(_sb, null, true), root, _sb);
+        else if (name.SequenceEqual("filesystems"u8))
+            created = CreateFile(root, childName, 0x124, _ =>
+                string.Concat(FileSystemRegistry.GetAll().Select(fs => fs.Name).Append("fuse")
+                    .Distinct(StringComparer.Ordinal).OrderBy(name => name, StringComparer.Ordinal)
+                    .Select(name => $"nodev\t{name}\n")));
         else if (name.SequenceEqual("cpuinfo"u8))
             created = CreateFile(root, childName, 0x124,
                 ctx => ProcFsManager.GenerateCpuInfo(ctx.Task?.CPU.IsAArch64 == true,
@@ -166,6 +178,8 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
             created = CreateSysDirectory(root, childName);
         else if (name.SequenceEqual("sysvipc"u8))
             created = CreateSysvipcDirectory(root, childName);
+        else if (name.SequenceEqual("net"u8))
+            created = CreateNetDirectory(root, childName);
         else if (name.SequenceEqual("self"u8))
             created = CreateSelfSymlink(root, childName);
 
@@ -207,6 +221,7 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
 
         entries.Add(new DirectoryEntry { Name = FsName.FromString("mounts"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("mountinfo"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("filesystems"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("cpuinfo"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("meminfo"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("version"), Ino = 0, Type = InodeType.File });
@@ -215,6 +230,7 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
         entries.Add(new DirectoryEntry { Name = FsName.FromString("loadavg"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("sys"), Ino = 0, Type = InodeType.Directory });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("sysvipc"), Ino = 0, Type = InodeType.Directory });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("net"), Ino = 0, Type = InodeType.Directory });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("self"), Ino = 0, Type = InodeType.Symlink });
 
         var processes = task.CommonKernel.GetProcessesSnapshot();
@@ -243,6 +259,7 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
             new DirectoryEntry { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory },
             new DirectoryEntry { Name = FsName.FromString("mounts"), Ino = 0, Type = InodeType.File },
             new DirectoryEntry { Name = FsName.FromString("mountinfo"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("filesystems"), Ino = 0, Type = InodeType.File },
             new DirectoryEntry { Name = FsName.FromString("cpuinfo"), Ino = 0, Type = InodeType.File },
             new DirectoryEntry { Name = FsName.FromString("meminfo"), Ino = 0, Type = InodeType.File },
             new DirectoryEntry { Name = FsName.FromString("version"), Ino = 0, Type = InodeType.File },
@@ -250,6 +267,7 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
             new DirectoryEntry { Name = FsName.FromString("uptime"), Ino = 0, Type = InodeType.File },
             new DirectoryEntry { Name = FsName.FromString("loadavg"), Ino = 0, Type = InodeType.File },
             new DirectoryEntry { Name = FsName.FromString("sys"), Ino = 0, Type = InodeType.Directory },
+            new DirectoryEntry { Name = FsName.FromString("net"), Ino = 0, Type = InodeType.Directory },
             new DirectoryEntry { Name = FsName.FromString("self"), Ino = 0, Type = InodeType.Symlink }
         ];
     }
@@ -275,6 +293,12 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
     private Dentry CreateSysvipcDirectory(Dentry parent, FsName name)
     {
         var inode = new ProcSysvipcDirectoryInode(_sb);
+        return new Dentry(name, inode, parent, _sb);
+    }
+
+    private Dentry CreateNetDirectory(Dentry parent, FsName name)
+    {
+        var inode = new ProcNetDirectoryInode(_sb);
         return new Dentry(name, inode, parent, _sb);
     }
 
@@ -1155,20 +1179,27 @@ file enum ProcSysKind
     Net,
     NetIpv4,
     NetIpv4Conf,
-    NetIpv4ConfLo,
-    NetIpv4ConfDefault,
-    NetIpv4ConfAll
+    NetIpv4ConfIface,
+    NetIpv4Neigh,
+    NetIpv4NeighIface,
+    NetIpv6,
+    NetIpv6Conf,
+    NetIpv6ConfIface,
+    NetIpv6Neigh,
+    NetIpv6NeighIface
 }
 
 file sealed class ProcSysRootInode : Inode
 {
     private readonly ProcSysKind _kind;
     private readonly ProcSuperBlock _sb;
+    private readonly string? _ifaceName;
 
-    public ProcSysRootInode(ProcSuperBlock sb, ProcSysKind kind = ProcSysKind.Root)
+    public ProcSysRootInode(ProcSuperBlock sb, ProcSysKind kind = ProcSysKind.Root, string? ifaceName = null)
     {
         _sb = sb;
         _kind = kind;
+        _ifaceName = ifaceName;
         SuperBlock = sb;
         Ino = sb.AllocateIno();
         Type = InodeType.Directory;
@@ -1220,33 +1251,79 @@ file sealed class ProcSysRootInode : Inode
             created = CreateFile(dir, childName, _ => $"{state.MaxUserWatches}\n", 0x1A4,
                 (ctx, data, _) => HandleInotifySysctlWrite(ctx, data, v => state.MaxUserWatches = v, 1, int.MaxValue));
         }
+        else if (_kind == ProcSysKind.Kernel && name.SequenceEqual("kptr_restrict"u8))
+        {
+            var state = _sb.MemoryContext;
+            created = CreateFile(dir, childName, _ => $"{state.KptrRestrict}\n", 0x1A4,
+                (ctx, data, _) => HandleSysctlWrite(ctx, data, 0, 2, value => state.KptrRestrict = value));
+        }
         else if (_kind == ProcSysKind.Kernel && name.SequenceEqual("core_pattern"u8))
             created = CreateFile(dir, childName, _ => "core\n");
         else if (_kind == ProcSysKind.Root && name.SequenceEqual("net"u8))
             created = CreateDir(dir, childName, ProcSysKind.Net);
         else if (_kind == ProcSysKind.Net && name.SequenceEqual("ipv4"u8))
             created = CreateDir(dir, childName, ProcSysKind.NetIpv4);
+        else if (_kind == ProcSysKind.Net && name.SequenceEqual("ipv6"u8))
+            created = CreateDir(dir, childName, ProcSysKind.NetIpv6);
         else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("conf"u8))
             created = CreateDir(dir, childName, ProcSysKind.NetIpv4Conf);
-        else if (_kind == ProcSysKind.NetIpv4Conf && name.SequenceEqual("lo"u8))
-            created = CreateDir(dir, childName, ProcSysKind.NetIpv4ConfLo);
-        else if (_kind == ProcSysKind.NetIpv4Conf && name.SequenceEqual("default"u8))
-            created = CreateDir(dir, childName, ProcSysKind.NetIpv4ConfDefault);
-        else if (_kind == ProcSysKind.NetIpv4Conf && name.SequenceEqual("all"u8))
-            created = CreateDir(dir, childName, ProcSysKind.NetIpv4ConfAll);
-        else if ((_kind is ProcSysKind.NetIpv4ConfLo or ProcSysKind.NetIpv4ConfDefault or ProcSysKind.NetIpv4ConfAll) &&
-                 name.SequenceEqual("tag"u8))
+        else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("neigh"u8))
+            created = CreateDir(dir, childName, ProcSysKind.NetIpv4Neigh);
+        else if (_kind == ProcSysKind.NetIpv6 && name.SequenceEqual("conf"u8))
+            created = CreateDir(dir, childName, ProcSysKind.NetIpv6Conf);
+        else if (_kind == ProcSysKind.NetIpv6 && name.SequenceEqual("neigh"u8))
+            created = CreateDir(dir, childName, ProcSysKind.NetIpv6Neigh);
+        else if (TryGetChildInterfaceKind(_kind, out var childIfaceKind) &&
+                 NetworkSysctlState.ConfInterfaces.Contains(Encoding.ASCII.GetString(name), StringComparer.Ordinal))
         {
-            var tagKind = _kind switch
+            created = CreateDir(dir, childName, childIfaceKind, Encoding.ASCII.GetString(name));
+        }
+        else if (TryGetScopedKnobs(_kind, out var scope, out var validKnobs) &&
+                 _ifaceName != null &&
+                 validKnobs.Contains(Encoding.ASCII.GetString(name), StringComparer.Ordinal))
+        {
+            var knob = Encoding.ASCII.GetString(name);
+            var confSysctls = _sb.MemoryContext.NetworkSysctls;
+            var ifaceName = _ifaceName;
+            var (minVal, maxVal) = GetNetworkKnobRange(knob);
+            created = CreateFile(dir, childName, _ => $"{confSysctls.GetScopedValue(scope, ifaceName, knob)}\n",
+                0x1A4, (ctx, data, _) => HandleNetworkSysctlWrite(ctx, data, minVal, maxVal,
+                    value => confSysctls.SetScopedValue(scope, ifaceName, knob, value)));
+        }
+        else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("fwmark_reflect"u8))
+        {
+            var sysctls = _sb.MemoryContext.NetworkSysctls;
+            created = CreateFile(dir, childName, _ => $"{sysctls.FwmarkReflect}\n", 0x1A4,
+                (ctx, data, _) => HandleNetworkSysctlWrite(ctx, data, 0, 1, value => sysctls.FwmarkReflect = value));
+        }
+        else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("tcp_fwmark_accept"u8))
+        {
+            var sysctls = _sb.MemoryContext.NetworkSysctls;
+            created = CreateFile(dir, childName, _ => $"{sysctls.TcpFwmarkAccept}\n", 0x1A4,
+                (ctx, data, _) =>
+                    HandleNetworkSysctlWrite(ctx, data, 0, 1, value => sysctls.TcpFwmarkAccept = value));
+        }
+        else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("ip_forward"u8))
+        {
+            var sysctls = _sb.MemoryContext.NetworkSysctls;
+            created = CreateFile(dir, childName, _ => $"{sysctls.IpForward}\n", 0x1A4,
+                (ctx, data, _) => HandleNetworkSysctlWrite(ctx, data, 0, 1, value => sysctls.IpForward = value));
+        }
+        else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("tcp_default_init_rwnd"u8))
+        {
+            var sysctls = _sb.MemoryContext.NetworkSysctls;
+            created = CreateFile(dir, childName, _ => $"{sysctls.TcpDefaultInitRwnd}\n", 0x1A4,
+                (ctx, data, _) =>
+                    HandleNetworkSysctlWrite(ctx, data, 1, 65535, value => sysctls.TcpDefaultInitRwnd = value));
+        }
+        else if (_kind == ProcSysKind.NetIpv4 && name.SequenceEqual("ping_group_range"u8))
+        {
+            var sysctls = _sb.MemoryContext.NetworkSysctls;
+            created = CreateFile(dir, childName, _ =>
             {
-                ProcSysKind.NetIpv4ConfLo => ProcSysNetworkInterface.Lo,
-                ProcSysKind.NetIpv4ConfDefault => ProcSysNetworkInterface.Default,
-                _ => ProcSysNetworkInterface.All
-            };
-            var tags = _sb.MemoryContext.NetworkSysctls;
-            created = CreateFile(dir, childName, _ => $"{tags.GetTag(tagKind)}\n", 0x1A4,
-                (ctx, data, _) => HandleSysctlWrite(ctx, data, 0, int.MaxValue,
-                    value => tags.SetTag(tagKind, value)));
+                var (min, max) = sysctls.PingGroupRange;
+                return $"{min} {max}\n";
+            }, 0x1A4, (ctx, data, _) => HandlePingGroupRangeWrite(ctx, data, sysctls));
         }
         else if (_kind == ProcSysKind.Kernel && name.SequenceEqual("hostname"u8))
             created = CreateFile(dir, childName, ctx => ProcFsManager.GenerateSysKernelHostname(ctx.Process));
@@ -1373,22 +1450,39 @@ file sealed class ProcSysRootInode : Inode
                 break;
             case ProcSysKind.Net:
                 entries.Add(new DirectoryEntry { Name = "ipv4", Ino = 0, Type = InodeType.Directory });
+                entries.Add(new DirectoryEntry { Name = "ipv6", Ino = 0, Type = InodeType.Directory });
                 break;
             case ProcSysKind.NetIpv4:
                 entries.Add(new DirectoryEntry { Name = "conf", Ino = 0, Type = InodeType.Directory });
+                entries.Add(new DirectoryEntry { Name = "neigh", Ino = 0, Type = InodeType.Directory });
+                entries.Add(new DirectoryEntry { Name = "fwmark_reflect", Ino = 0, Type = InodeType.File });
+                entries.Add(new DirectoryEntry { Name = "tcp_fwmark_accept", Ino = 0, Type = InodeType.File });
+                entries.Add(new DirectoryEntry { Name = "ip_forward", Ino = 0, Type = InodeType.File });
+                entries.Add(new DirectoryEntry { Name = "tcp_default_init_rwnd", Ino = 0, Type = InodeType.File });
+                entries.Add(new DirectoryEntry { Name = "ping_group_range", Ino = 0, Type = InodeType.File });
+                break;
+            case ProcSysKind.NetIpv6:
+                entries.Add(new DirectoryEntry { Name = "conf", Ino = 0, Type = InodeType.Directory });
+                entries.Add(new DirectoryEntry { Name = "neigh", Ino = 0, Type = InodeType.Directory });
                 break;
             case ProcSysKind.NetIpv4Conf:
-                entries.Add(new DirectoryEntry { Name = "lo", Ino = 0, Type = InodeType.Directory });
-                entries.Add(new DirectoryEntry { Name = "default", Ino = 0, Type = InodeType.Directory });
-                entries.Add(new DirectoryEntry { Name = "all", Ino = 0, Type = InodeType.Directory });
+            case ProcSysKind.NetIpv4Neigh:
+            case ProcSysKind.NetIpv6Conf:
+            case ProcSysKind.NetIpv6Neigh:
+                foreach (var iface in NetworkSysctlState.ConfInterfaces)
+                    entries.Add(new DirectoryEntry { Name = iface, Ino = 0, Type = InodeType.Directory });
                 break;
-            case ProcSysKind.NetIpv4ConfLo:
-            case ProcSysKind.NetIpv4ConfDefault:
-            case ProcSysKind.NetIpv4ConfAll:
-                entries.Add(new DirectoryEntry { Name = "tag", Ino = 0, Type = InodeType.File });
+            case ProcSysKind.NetIpv4ConfIface:
+            case ProcSysKind.NetIpv4NeighIface:
+            case ProcSysKind.NetIpv6ConfIface:
+            case ProcSysKind.NetIpv6NeighIface:
+                if (TryGetScopedKnobs(_kind, out _, out var ifaceKnobs))
+                    foreach (var knob in ifaceKnobs)
+                        entries.Add(new DirectoryEntry { Name = knob, Ino = 0, Type = InodeType.File });
                 break;
             case ProcSysKind.Kernel:
                 entries.Add(new DirectoryEntry { Name = "core_pattern", Ino = 0, Type = InodeType.File });
+                entries.Add(new DirectoryEntry { Name = "kptr_restrict", Ino = 0, Type = InodeType.File });
                 entries.Add(new DirectoryEntry { Name = "hostname", Ino = 0, Type = InodeType.File });
                 entries.Add(new DirectoryEntry { Name = "osrelease", Ino = 0, Type = InodeType.File });
                 entries.Add(new DirectoryEntry { Name = "ostype", Ino = 0, Type = InodeType.File });
@@ -1408,9 +1502,9 @@ file sealed class ProcSysRootInode : Inode
         return entries;
     }
 
-    private Dentry CreateDir(Dentry parent, FsName name, ProcSysKind kind)
+    private Dentry CreateDir(Dentry parent, FsName name, ProcSysKind kind, string? ifaceName = null)
     {
-        var inode = new ProcSysRootInode(_sb, kind);
+        var inode = new ProcSysRootInode(_sb, kind, ifaceName);
         return new Dentry(name, inode, parent, _sb);
     }
 
@@ -1431,6 +1525,96 @@ file sealed class ProcSysRootInode : Inode
         if (!int.TryParse(text, out var val) || val < minValue || val > maxValue)
             return -(int)Errno.EINVAL;
         setter(val);
+        return buffer.Length;
+    }
+
+    private static bool TryGetChildInterfaceKind(ProcSysKind kind, out ProcSysKind childKind)
+    {
+        switch (kind)
+        {
+            case ProcSysKind.NetIpv4Conf:
+                childKind = ProcSysKind.NetIpv4ConfIface;
+                return true;
+            case ProcSysKind.NetIpv4Neigh:
+                childKind = ProcSysKind.NetIpv4NeighIface;
+                return true;
+            case ProcSysKind.NetIpv6Conf:
+                childKind = ProcSysKind.NetIpv6ConfIface;
+                return true;
+            case ProcSysKind.NetIpv6Neigh:
+                childKind = ProcSysKind.NetIpv6NeighIface;
+                return true;
+            default:
+                childKind = default;
+                return false;
+        }
+    }
+
+    private static bool TryGetScopedKnobs(ProcSysKind kind, out string scope, out IReadOnlyList<string> knobs)
+    {
+        switch (kind)
+        {
+            case ProcSysKind.NetIpv4ConfIface:
+                scope = NetworkSysctlState.ScopeIpv4Conf;
+                knobs = NetworkSysctlState.ConfKnobs;
+                return true;
+            case ProcSysKind.NetIpv4NeighIface:
+                scope = NetworkSysctlState.ScopeIpv4Neigh;
+                knobs = NetworkSysctlState.NeighKnobs;
+                return true;
+            case ProcSysKind.NetIpv6ConfIface:
+                scope = NetworkSysctlState.ScopeIpv6Conf;
+                knobs = NetworkSysctlState.Ipv6ConfKnobs;
+                return true;
+            case ProcSysKind.NetIpv6NeighIface:
+                scope = NetworkSysctlState.ScopeIpv6Neigh;
+                knobs = NetworkSysctlState.NeighKnobs;
+                return true;
+            default:
+                scope = string.Empty;
+                knobs = [];
+                return false;
+        }
+    }
+
+    private static (int Min, int Max) GetNetworkKnobRange(string knob)
+    {
+        return knob switch
+        {
+            "accept_ra_rt_table" => (int.MinValue, int.MaxValue),
+            _ => (0, int.MaxValue)
+        };
+    }
+
+    /// <summary>
+    ///     Network sysctls are privileged: an unprivileged write fails instead of silently
+    ///     pretending the knob took effect.
+    /// </summary>
+    private static int HandleNetworkSysctlWrite(ProcOpenContext context, ReadOnlySpan<byte> buffer,
+        int minValue, int maxValue, Action<int> setter)
+    {
+        if (context.Process == null || !context.Process.HasEffectiveCapabilityOrRoot(Process.CapabilityNetAdmin))
+            return -(int)Errno.EACCES;
+        var text = Encoding.UTF8.GetString(buffer).Trim();
+        if (!int.TryParse(text, out var val) || val < minValue || val > maxValue)
+            return -(int)Errno.EINVAL;
+        setter(val);
+        return buffer.Length;
+    }
+
+    private static int HandlePingGroupRangeWrite(ProcOpenContext context, ReadOnlySpan<byte> buffer,
+        NetworkSysctlState sysctls)
+    {
+        if (context.Process == null || !context.Process.HasEffectiveCapabilityOrRoot(Process.CapabilityNetAdmin))
+            return -(int)Errno.EACCES;
+        var text = Encoding.UTF8.GetString(buffer).Trim();
+        var parts = text.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length != 2 || !int.TryParse(parts[0], out var min) || !int.TryParse(parts[1], out var max))
+            return -(int)Errno.EINVAL;
+        if (min < 0 || max < min)
+            return -(int)Errno.EINVAL;
+
+        sysctls.PingGroupRange = (min, max);
         return buffer.Length;
     }
 
@@ -1468,6 +1652,156 @@ file sealed class ProcSysRootInode : Inode
         _ = VfsShrinker.Shrink(context.SyscallManager, shrinkMode);
 
         return buffer.Length;
+    }
+}
+
+file static class ProcNetContent
+{
+    public static string GenerateDev(GuestNetworkState? state)
+    {
+        var sb = new StringBuilder();
+        sb.Append("Inter-|   Receive                                                |  Transmit\n");
+        sb.Append(
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
+        if (state == null) return sb.ToString();
+
+        foreach (var iface in state.GetInterfaces())
+        {
+            sb.Append($"{iface.Name,6}:");
+            for (var i = 0; i < 16; i++)
+                sb.Append($" {0,8}");
+            sb.Append('\n');
+        }
+
+        return sb.ToString();
+    }
+
+    public static string GenerateRoute(GuestNetworkState? state)
+    {
+        var sb = new StringBuilder();
+        sb.Append("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
+        if (state == null) return sb.ToString();
+
+        var interfaces = state.GetInterfaces();
+        foreach (var route in state.GetRoutes())
+        {
+            if (route.Family != LinuxConstants.AF_INET || route.Table != LinuxConstants.RT_TABLE_MAIN) continue;
+
+            var ifaceName = interfaces.FirstOrDefault(i => i.IfIndex == route.OutputInterfaceIndex)?.Name ?? "*";
+            var flags = LinuxConstants.RTF_UP;
+            if (route.Gateway != null) flags |= LinuxConstants.RTF_GATEWAY;
+            if (route.DestinationPrefixLength == 32) flags |= LinuxConstants.RTF_HOST;
+
+            var destination = route.Destination == null ? "00000000" : ToProcHex(route.Destination);
+            var gateway = route.Gateway == null ? "00000000" : ToProcHex(route.Gateway);
+            var mask = ToProcHex(GuestNetworkState.PrefixToNetmask(route.DestinationPrefixLength));
+
+            sb.Append(
+                $"{ifaceName}\t{destination}\t{gateway}\t{flags:X4}\t0\t0\t{route.Priority}\t{mask}\t\t0\t0\t0\n");
+        }
+
+        return sb.ToString();
+    }
+
+    public static string GenerateIfInet6()
+    {
+        return string.Empty;
+    }
+
+    /// <summary>/proc/net/route prints addresses as host-order hex of the little-endian word.</summary>
+    private static string ToProcHex(IPAddress address)
+    {
+        var value = BinaryPrimitives.ReadUInt32LittleEndian(address.GetAddressBytes());
+        return value.ToString("X8");
+    }
+}
+
+file sealed class ProcNetDirectoryInode : Inode, IContextualDirectoryInode
+{
+    private readonly ProcSuperBlock _sb;
+
+    public ProcNetDirectoryInode(ProcSuperBlock sb)
+    {
+        _sb = sb;
+        SuperBlock = sb;
+        Ino = sb.AllocateIno();
+        Type = InodeType.Directory;
+        Mode = 0x16D; // 0555
+        SetInitialLinkCount(2, "ProcNetDirectoryInode.ctor");
+        MTime = ATime = CTime = DateTime.UtcNow;
+    }
+
+    public Dentry? Lookup(FiberTask task, ReadOnlySpan<byte> name)
+    {
+        if (Dentries.Count == 0) return null;
+        var dir = Dentries[0];
+        if (dir.TryGetCachedChild(name, out var cached))
+            return cached;
+
+        var childName = FsName.FromBytes(name);
+        Dentry? created = null;
+        if (name.SequenceEqual("dev"u8))
+            created = CreateFile(dir, childName, 0x124,
+                ctx => ProcNetContent.GenerateDev(ResolveState(ctx)));
+        else if (name.SequenceEqual("route"u8))
+            created = CreateFile(dir, childName, 0x124,
+                ctx => ProcNetContent.GenerateRoute(ResolveState(ctx)));
+        else if (name.SequenceEqual("if_inet6"u8))
+            created = CreateFile(dir, childName, 0x124,
+                _ => ProcNetContent.GenerateIfInet6());
+
+        if (created == null) return null;
+
+        dir.CacheChild(created, "ProcNetDirectoryInode.Lookup.static");
+        return created;
+    }
+
+    public bool RevalidateCachedChild(FiberTask task, Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
+    {
+        return true;
+    }
+
+    public List<DirectoryEntry> GetEntries(FiberTask task)
+    {
+        return BuildStaticEntries();
+    }
+
+    public override Dentry? Lookup(string name)
+    {
+        return null;
+    }
+
+    public override bool RevalidateCachedChild(Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
+    {
+        return false;
+    }
+
+    public override List<DirectoryEntry> GetEntries()
+    {
+        return BuildStaticEntries();
+    }
+
+    private List<DirectoryEntry> BuildStaticEntries()
+    {
+        return
+        [
+            new DirectoryEntry { Name = FsName.FromString("."), Ino = Ino, Type = InodeType.Directory },
+            new DirectoryEntry { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory },
+            new DirectoryEntry { Name = FsName.FromString("dev"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("route"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("if_inet6"), Ino = 0, Type = InodeType.File }
+        ];
+    }
+
+    private GuestNetworkState? ResolveState(ProcOpenContext context)
+    {
+        return (context.SyscallManager ?? _sb.SyscallManager)?.GuestNetworkState;
+    }
+
+    private Dentry CreateFile(Dentry parent, FsName name, int mode, Func<ProcOpenContext, string> contentFactory)
+    {
+        var inode = new ProcDynamicFileInode(_sb, mode, contentFactory);
+        return new Dentry(name, inode, parent, _sb);
     }
 }
 

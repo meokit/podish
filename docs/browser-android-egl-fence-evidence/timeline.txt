@@ -1,0 +1,40 @@
+=== egl ===
+T+27.964 CONSOLE warning [18:06:30.916] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 90) exited with status 1 oneshot service took 17.400999 seconds in background
+F/libc    (   90): FORTIFY: pthread_mutex_lock called on a destroyed mutex (0xeaf9b9f0)
+T+32.507 CONSOLE warning [18:06:35.459] [WARN] Fiberish.Task.82: [boot profile graphics wait] pid=82 tid=82 exe=/system/bin/surfaceflinger pc=/apex/com.android.runtime/lib64/bionic/libc.so+0x4df60 futex=WAIT_BITSET key=Private:7e3000f000:272 uaddr=0x7e3000f110 timeout_ms=2000 elapsed_ms=2005.4 result=-110
+T+32.545 CONSOLE warning [18:06:35.497] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/RenderEngine(   82): fence wait timed out
+T+32.615 CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+41.495 CONSOLE warning [18:06:44.447] [WARN] Fiberish.Task.82: [boot profile graphics wait] pid=82 tid=82 exe=/system/bin/surfaceflinger pc=/apex/com.android.runtime/lib64/bionic/libc.so+0x4df60 futex=WAIT_BITSET key=Private:7e30042000:3280 uaddr=0x7e30042cd0 timeout_ms=2000 elapsed_ms=2006.2 result=-110
+T+41.577 CONSOLE warning [18:06:44.529] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/RenderEngine(   82): fence wait timed out
+RESULT first_frame_seconds=34 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.
+=== egl-logged ===
+T+15.039 CONSOLE warning [18:09:04.491] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+T+21.669 CONSOLE warning [18:09:11.121] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+T+25.947 CONSOLE warning [18:09:15.399] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=1542.60 before=0x30f3 wait=0x30f5 elapsed_ms=2003.73 after=0x30f3
+T+27.973 CONSOLE warning [18:09:17.408] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 second_wait=0x30f5 elapsed_ms=2008.76 after=0x30f3
+T+27.974 CONSOLE warning [18:09:17.408] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: FAIL line=114 egl=0x3000 gl=0
+T+28.150 CONSOLE warning [18:09:17.601] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 91) exited with status 1 oneshot service took 17.344000 seconds in background
+T+32.874 CONSOLE warning [18:09:22.326] [WARN] Fiberish.Task.83: [boot profile graphics wait] pid=83 tid=83 exe=/system/bin/surfaceflinger pc=/apex/com.android.runtime/lib64/bionic/libc.so+0x4df60 futex=WAIT_BITSET key=Private:7e3000c000:1456 uaddr=0x7e3000c5b0 timeout_ms=2000 elapsed_ms=2001.1 result=-110
+T+32.912 CONSOLE warning [18:09:22.364] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/RenderEngine(   83): fence wait timed out
+T+32.988 CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+41.779 CONSOLE warning [18:09:31.231] [WARN] Fiberish.Task.83: [boot profile graphics wait] pid=83 tid=83 exe=/system/bin/surfaceflinger pc=/apex/com.android.runtime/lib64/bionic/libc.so+0x4df60 futex=WAIT_BITSET key=Private:7e3003e000:1520 uaddr=0x7e3003e5f0 timeout_ms=2000 elapsed_ms=2005.5 result=-110
+T+41.872 CONSOLE warning [18:09:31.324] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/RenderEngine(   83): fence wait timed out
+RESULT first_frame_seconds=34 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.
+=== egl-followthrough ===
+T+14.802 CONSOLE warning [18:10:57.327] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+T+21.500 CONSOLE warning [18:11:04.023] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+T+25.848 CONSOLE warning [18:11:08.373] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=1665.43 before=0x30f3 wait=0x30f5 elapsed_ms=2007.40 after=0x30f3
+T+27.861 CONSOLE warning [18:11:10.386] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 second_wait=0x30f5 elapsed_ms=2012.84 after=0x30f3
+T+33.615 CONSOLE warning [18:11:16.140] [WARN] Fiberish.Task.82: [boot profile graphics wait] pid=82 tid=82 exe=/system/bin/surfaceflinger pc=/apex/com.android.runtime/lib64/bionic/libc.so+0x4df60 futex=WAIT_BITSET key=Private:7e3000e000:272 uaddr=0x7e3000e110 timeout_ms=2000 elapsed_ms=2005.0 result=-110
+T+33.691 CONSOLE warning [18:11:16.215] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/RenderEngine(   82): fence wait timed out
+T+33.781 CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+35.880 CONSOLE warning [18:11:18.405] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 followthrough_wait=0x30f5 elapsed_ms=8018.00 after=0x30f3
+T+35.880 CONSOLE warning [18:11:18.405] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: FAIL line=126 egl=0x3000 gl=0
+T+36.097 CONSOLE warning [18:11:18.621] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 90) exited with status 1 oneshot service took 25.525000 seconds in background
+T+40.876 CONSOLE warning [18:11:23.401] [WARN] Fiberish.Task.82: [boot profile graphics wait] pid=82 tid=82 exe=/system/bin/surfaceflinger pc=/apex/com.android.runtime/lib64/bionic/libc.so+0x4df60 futex=WAIT_BITSET key=Private:7e30019000:3792 uaddr=0x7e30019ed0 timeout_ms=2000 elapsed_ms=2001.2 result=-110
+T+40.967 CONSOLE warning [18:11:23.492] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] W/RenderEngine(   82): fence wait timed out
+T+45.216 CONSOLE warning [18:11:27.741] [WARN] Fiberish.Task.82: [boot profile graphics wait] pid=82 tid=82 exe=/system/bin/surfaceflinger pc=/apex/com.android.runtime/lib64/bionic/libc.so+0x4df60 futex=WAIT_BITSET key=Private:7e30017000:2480 uaddr=0x7e300179b0 timeout_ms=2000 elapsed_ms=1081.1 result=0
+RESULT first_frame_seconds=34 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.

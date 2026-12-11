@@ -1,0 +1,8 @@
+Internal ctest changing into directory: /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64
+Test project /Users/jiangyiheng/.paseo/worktrees/379gbvgn/android-emulator-product-gui/Fiberish.X86/build_native/browser-wasm/net12.0/1.5m/aarch64
+    Start 4: aarch64_wasm_jit
+1/1 Test #4: aarch64_wasm_jit .................   Passed    0.06 sec
+
+100% tests passed, 0 tests failed out of 1
+
+Total Test time (real) =   0.07 sec

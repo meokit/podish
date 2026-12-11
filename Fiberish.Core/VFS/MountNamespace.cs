@@ -99,19 +99,33 @@ public class MountNamespace
     /// </summary>
     public void RegisterMount(Mount mount, Mount? parent, Dentry mountPoint)
     {
+        if (!TryRegisterMount(mount, parent, mountPoint))
+            throw new InvalidOperationException("Mount location or mount instance is already registered");
+    }
+
+    internal bool TryRegisterMount(Mount mount, Mount? parent, Dentry mountPoint)
+    {
         using (EnterNamespaceScope())
         {
-            if (!mount.IsAttached)
+            if (_mountHash.ContainsKey((parent, mountPoint)) || _mounts.Contains(mount))
+                return false;
+            if (mount.IsAttached)
+            {
+                if (!ReferenceEquals(mount.Parent, parent) || !ReferenceEquals(mount.MountPoint, mountPoint))
+                    return false;
+            }
+            else
                 mount.Attach(mountPoint, parent);
 
             // Mount namespace owns one reference while attached.
             mount.Get();
 
             _mounts.Add(mount);
-            _mountHash[(parent, mountPoint)] = mount;
+            _mountHash.Add((parent, mountPoint), mount);
             Interlocked.Increment(ref _event);
         }
         _pollNotifications.Signal(PollEvents.POLLPRI | PollEvents.POLLERR);
+        return true;
     }
 
     /// <summary>

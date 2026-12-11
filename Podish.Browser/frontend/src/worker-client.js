@@ -1,3 +1,9 @@
+import {createControlStorage, attachControlStorage, createControlWebSocketTransport} from '../public/control-sab.mjs'
+import {createDerpStorage, attachDerpStorage, createDerpWebSocketTransport} from '../public/derp-sab.mjs'
+import {createTouchQueue} from './desktop-touch.js'
+import {encodeExitPacket} from './exit-notice.js'
+import {imageCacheOptions, PreparedImageCache} from './image-cache.js'
+import {attachTunnelRing, attachTunnelControl, createTunnelRingStorage, createTunnelControlStorage} from '../public/tunnel-sab.mjs'
 import {
     attachQueue,
     createQueueStorage,
@@ -5,6 +11,7 @@ import {
     EVENT_INPUT_BYTES,
     EVENT_OUTPUT_BYTES,
     EVENT_RESIZE,
+    EVENT_TOUCH,
 } from '../public/sab-ring.mjs'
 import {
     attachInterruptController,
@@ -17,6 +24,12 @@ import {
     IRQ_SCHEDULER_WAKE,
     IRQ_TIMER,
     IRQ_TIMER_CONTROL,
+    IRQ_TUNNEL,
+    IRQ_TUNNEL_OUTPUT,
+    IRQ_DERP,
+    IRQ_DERP_OUTPUT,
+    IRQ_CONTROL,
+    IRQ_CONTROL_OUTPUT,
 } from '../public/interrupt-controller.mjs'
 import {
     attachHttpRpcController,
@@ -37,6 +50,7 @@ const INPUT_QUEUE_CAPACITY = 64 * 1024
 const OUTPUT_QUEUE_CAPACITY = 1024 * 1024
 const LOG_QUEUE_CAPACITY = 512 * 1024
 const CONTROL_STOP_SESSION = 1
+const CONTROL_SESSION_EXITED = 2
 const EVENT_LOG_MESSAGE = 5
 const LOG_FLAG_BEGIN = 1 << 0
 const LOG_FLAG_END = 1 << 1
@@ -61,13 +75,23 @@ function attachTimerControl(buffer) {
     }
 }
 
-function createPodishWorkerClient() {
+export function createPodishWorkerClient() {
     const workerUrl = new URL('/podish-worker.mjs', globalThis.location?.href ?? 'http://localhost/')
     const pageSearch = globalThis.location?.search
     if (pageSearch) {
-        const rawWasm = new URLSearchParams(pageSearch).get('rawwasm')
+        const search = new URLSearchParams(pageSearch)
+        const rawWasm = search.get('rawwasm')
+        if (search.get('fuseProfile') === '1')
+            workerUrl.searchParams.set('fuseProfile', '1')
+        // Page-level identity-delegation opt-in for this visitor's Android guest;
+        // the worker turns it back into PODISH_ANDROID_STRICT_IDENTITY_CAPS. It
+        // grants no host capability, and a query string is all it takes to set it.
+        if (search.get('strictIdentityCaps') === '1')
+            workerUrl.searchParams.set('strictIdentityCaps', '1')
         if (rawWasm === '1' || rawWasm === 'true')
             workerUrl.searchParams.set('rawwasm', rawWasm)
+        if (search.has('uploadWaitUs')) workerUrl.searchParams.set('uploadWaitUs', search.get('uploadWaitUs'))
+        if (search.get('uploadTrace') === '1') workerUrl.searchParams.set('uploadTrace', '1')
     }
     const worker = new Worker(workerUrl, {type: 'module'})
     let nextRequestId = 1
@@ -79,6 +103,9 @@ function createPodishWorkerClient() {
         timer: attachTimerControl(createTimerControlStorage()),
         irq: attachInterruptController(createInterruptControllerStorage()),
         httpRpc: attachHttpRpcController(createHttpRpcStorage()),
+        tunnelIngress: attachTunnelRing(createTunnelRingStorage()),
+        tunnelEgress: attachTunnelRing(createTunnelRingStorage()),
+        tunnelControl: attachTunnelControl(createTunnelControlStorage()),
     }
     let onOutputCallback = null
     let onControlCallback = null
@@ -90,14 +117,31 @@ function createPodishWorkerClient() {
     const openingHttpRequests = new Map()
     const readingHttpRequests = new Set()
     let networkActivityCount = 0
+    let imageCache = null
+    const cacheOptions = imageCacheOptions()
+    const cacheAbort = new AbortController()
     let onNetworkActivityChange = null
+    let desktop = null
+    let desktopFrameInFlight = null
+    let desktopHasFrame = false
+    let terminated = false
+    let derpProbe = null
+    let controlSession = null
+    let tailnetRelay = null
+    let tunnelPump = null
+    let guestTunnelActive = false
+    let onFrameCallback = null
+    let onErrorCallback = null
+    let onLogCallback = null
 
     function updateNetworkActivity(delta) {
         networkActivityCount = Math.max(0, networkActivityCount + delta)
         onNetworkActivityChange?.(networkActivityCount > 0)
     }
 
+    let rejectReady
     const ready = new Promise((resolve, reject) => {
+        rejectReady = reject
         const onMessage = event => {
             const message = event.data
             if (message?.type === 'ready') {
@@ -112,6 +156,14 @@ function createPodishWorkerClient() {
         worker.addEventListener('error', event => reject(event.error ?? new Error(event.message)))
     })
 
+    worker.addEventListener('error', event => {
+        if (terminated) return
+        const error = event.error ?? new Error(event.message || 'Worker failed.')
+        for (const entry of pending.values()) entry.reject(error)
+        pending.clear()
+        onErrorCallback?.(error)
+    })
+
     worker.postMessage({
         type: 'init-sab',
         inputBuffer: sabState.input.buffer,
@@ -120,6 +172,9 @@ function createPodishWorkerClient() {
         timerControlBuffer: sabState.timer.buffer,
         irqBuffer: sabState.irq.buffer,
         httpRpcBuffer: sabState.httpRpc.buffer,
+        tunnelIngressBuffer: sabState.tunnelIngress.buffer,
+        tunnelEgressBuffer: sabState.tunnelEgress.buffer,
+        tunnelControlBuffer: sabState.tunnelControl.buffer,
         inputCapacity: INPUT_QUEUE_CAPACITY,
         outputCapacity: OUTPUT_QUEUE_CAPACITY,
         logCapacity: LOG_QUEUE_CAPACITY,
@@ -224,6 +279,7 @@ function createPodishWorkerClient() {
         try {
             await streamState.reader.cancel()
         } catch {
+            // The producer may already have closed the stream.
         }
     }
 
@@ -245,14 +301,20 @@ function createPodishWorkerClient() {
 
             if (request.timeoutMs >= 0)
                 timeoutId = globalThis.setTimeout(() => controller.abort(), request.timeoutMs)
-            const response = await fetch(url, {headers, signal: controller.signal})
+            const cachedResponse = imageCache
+                ? await imageCache.response(new URL(url, globalThis.location.href).href,
+                    request.rangeMode !== HTTP_RPC_RANGE_MODE_NONE
+                        ? {start: Number(rangeStart), length: request.rangeLength, signal: controller.signal}
+                        : {signal: controller.signal})
+                : null
+            const response = cachedResponse ?? await fetch(url, {headers, signal: controller.signal})
             if (!response.ok || !response.body) {
                 void response.body?.cancel().catch(() => {})
                 sabState.httpRpc.completeFailure(slotId, request.requestId, -response.status)
                 sabState.irq.signal(IRQ_HTTP_RPC)
                 return
             }
-            if (sabState.httpRpc.findSlotByRequestId(request.requestId) < 0) {
+            if (terminated || sabState.httpRpc.findSlotByRequestId(request.requestId) < 0) {
                 void response.body.cancel().catch(() => {})
                 return
             }
@@ -378,6 +440,7 @@ function createPodishWorkerClient() {
 
         const level = merged[0] | 0
         const text = merged.length > 1 ? decoder.decode(merged.subarray(1)) : ''
+        onLogCallback?.(level, text)
         switch (level) {
             case 0:
             case 1:
@@ -405,12 +468,18 @@ function createPodishWorkerClient() {
             const packet = sabState.output.tryReadPacket()
             if (!packet)
                 break
+            // Control packets free ring capacity just like output bytes.
+            drainedAny = true
             if (packet.eventType !== EVENT_OUTPUT_BYTES) {
-                if (packet.eventType === EVENT_CONTROL)
+                if (packet.eventType === EVENT_CONTROL) {
+                    if (packet.payload[0] === CONTROL_SESSION_EXITED) {
+                        guestTunnelActive = false
+                        if (tailnetRelay?.timer) clearInterval(tailnetRelay.timer)
+                    }
                     onControlCallback?.(packet.payload)
+                }
                 continue
             }
-            drainedAny = true
             onOutputCallback?.(0, packet.payload)
         }
         if (drainedAny)
@@ -456,8 +525,9 @@ function createPodishWorkerClient() {
         runtimePumpStarted = true
         void (async () => {
             const runtimeMask = IRQ_OUTPUT_READY | IRQ_LOG_READY | IRQ_TIMER_CONTROL
-            while (true) {
+            while (!terminated) {
                 const flags = await sabState.irq.wait(runtimeMask)
+                if (terminated) break
                 if (!flags)
                     continue
                 if (flags & IRQ_OUTPUT_READY)
@@ -475,6 +545,21 @@ function createPodishWorkerClient() {
         if (written > 0)
             sabState.irq.signal(IRQ_INPUT_READY)
         return Promise.resolve(written)
+    }
+
+    const touchQueue = createTouchQueue(({x, y, pressed}) => {
+        const payload = new Uint8Array(5)
+        const view = new DataView(payload.buffer)
+        view.setUint16(0, x, true)
+        view.setUint16(2, y, true)
+        payload[4] = pressed ? 1 : 0
+        const written = sabState.input.tryWritePacketLossy(EVENT_TOUCH, payload)
+        if (written > 0) sabState.irq.signal(IRQ_INPUT_READY)
+        return written > 0
+    })
+
+    function writeTouch(x, y, pressed) {
+        touchQueue.push(x, y, pressed)
     }
 
     function writeResize(rows, cols) {
@@ -504,13 +589,56 @@ function createPodishWorkerClient() {
     }
 
     function startRunLoop() {
+        if (controlSession || derpProbe || tunnelPump || guestTunnelActive) throw new Error('Worker already has an active run loop.')
+        resetTunnel()
+        if (tailnetRelay && !tailnetRelay.ready) throw new Error("Tailnet relay not ready.")
+        if (tailnetRelay) tailnetRelay.timer = setInterval(() => sabState.irq.signal(IRQ_DERP), 1000)
+        guestTunnelActive = true
         worker.postMessage({type: 'run-session'})
     }
 
     worker.addEventListener('message', event => {
+        if (terminated) return
         const message = event.data
+        if (message?.type === 'derp-connect') {
+            derpProbe?.connect()
+            return
+        }
         if (message?.type === 'http-rpc-kick') {
             processHttpRpcKick()
+            return
+        }
+        if (message?.type === 'desktop-frame') {
+            try {
+                const {width, height, pixels} = message
+                if (desktop.canvas.width !== width || desktop.canvas.height !== height) {
+                    desktop.canvas.width = width
+                    desktop.canvas.height = height
+                }
+                desktop.putImageData(new ImageData(pixels, width, height), 0, 0)
+                if (!desktopHasFrame) {
+                    console.info(`[podish/android] first Wayland shm frame ${width}x${height}`)
+                    desktopHasFrame = true
+                    onFrameCallback?.({width, height})
+                }
+            } finally {
+                Atomics.store(desktopFrameInFlight, 0, 0)
+            }
+            return
+        }
+        if (message?.type === 'desktop-clear') {
+            desktop.clearRect(0, 0, desktop.canvas.width, desktop.canvas.height)
+            return
+        }
+        if (message?.type === 'terminal') {
+            // The worker could not put the terminal packet through the ring; the
+            // explicit take path hands it over exactly once.
+            const {code, storageStatus, storageMessage} = message.terminal
+            onControlCallback?.(encodeExitPacket({code, storageStatus, storageMessage}))
+            return
+        }
+        if (message?.type === 'terminal-error') {
+            console.error('[podish] terminal handoff failed:', message.error)
             return
         }
         if (message?.type !== 'response') return
@@ -521,24 +649,402 @@ function createPodishWorkerClient() {
         else entry.reject(new Error(message.error ?? 'Worker invocation failed.'))
     })
 
-    function invoke(method, args = [], transfer = []) {
-        return ready.then(() => new Promise((resolve, reject) => {
+    async function prepareImageCache(imageUrl) {
+        if (cacheOptions.mode === 'off') return
+        updateNetworkActivity(1)
+        try {
+            imageCache = await PreparedImageCache.prepare(imageUrl, {
+                ...cacheOptions, signal: cacheAbort.signal,
+            })
+            if (!imageCache) {
+                if (cacheOptions.mode === 'preload')
+                    throw new Error('Image predownload requires a prepared image-cache.json sidecar.')
+                return
+            }
+            if (cacheOptions.mode === 'preload') {
+                let previousMiB = -1
+                const result = await imageCache.preload({onProgress: ({completedBytes, totalBytes}) => {
+                    const mib = Math.floor(completedBytes / (1024 * 1024))
+                    if (mib !== previousMiB || completedBytes === totalBytes) {
+                        previousMiB = mib
+                        console.info(`[podish/image-cache] predownload ${completedBytes}/${totalBytes} bytes`)
+                    }
+                }})
+                console.info('[podish/image-cache] predownload verified', result)
+            }
+        } finally {
+            updateNetworkActivity(-1)
+        }
+    }
+
+    async function invoke(method, args = [], transfer = []) {
+        await ready
+        if (['StartStoredImageShell', 'StartPersistentStoredImageShell', 'StartAndroidDesktop', 'StartAndroidDesktopWithAngleWebGpuProbe',
+            'StartAndroidDesktopWithWebGpu', 'StartAndroidDevice', 'StartAndroidDeviceWithWebGpu'].includes(method))
+            await prepareImageCache(args[0])
+        if (terminated) throw new Error('Session stopped.')
+        return new Promise((resolve, reject) => {
             const id = nextRequestId++
             pending.set(id, {resolve, reject})
             worker.postMessage({type: 'invoke', id, method, args}, transfer)
-        }))
+        })
+    }
+
+    // Standalone tunnel pump, not concurrent with a running guest session.
+    function resetTunnel() {
+        sabState.tunnelIngress.reset()
+        sabState.tunnelEgress.reset()
+        sabState.tunnelControl.reset()
+        sabState.irq.take(IRQ_TUNNEL | IRQ_TUNNEL_OUTPUT)
+    }
+    function startTunnelPump(seedEcho = false) {
+        if (terminated || tailnetRelay || controlSession || derpProbe || tunnelPump || guestTunnelActive) throw new Error('Tunnel pump is already running or session stopped.')
+        resetTunnel()
+        tunnelPump = invoke('RunTunnelPump', [seedEcho]).finally(() => { tunnelPump = null })
+        return tunnelPump
+    }
+
+    function stopTunnelPump() {
+        if (!tunnelPump) return
+        sabState.tunnelControl.requestStop()
+        sabState.irq.signal(IRQ_TUNNEL)
+    }
+
+    function writeTunnelPacket(packet) {
+        if (tailnetRelay || (!tunnelPump && !guestTunnelActive) || sabState.tunnelControl.stopped()) return -3
+        const written = sabState.tunnelIngress.tryWrite(packet)
+        if (written > 0) sabState.irq.signal(IRQ_TUNNEL)
+        return written
+    }
+
+    function readTunnelPacket() {
+        if (tailnetRelay) return null
+        const packet = sabState.tunnelEgress.tryRead()
+        if (packet) sabState.irq.signal(IRQ_TUNNEL) // freed egress capacity
+        return packet
+    }
+
+    async function waitForTunnelOutput(timeoutMs = 5000) {
+        // Only the page consumes this direction of the IRQ.
+        if (sabState.tunnelEgress.stats().queued) return true
+        return !!(await sabState.irq.wait(IRQ_TUNNEL_OUTPUT, timeoutMs))
+    }
+
+    function tunnelStats() {
+        return {
+            ingress: sabState.tunnelIngress.stats(),
+            egress: sabState.tunnelEgress.stats(),
+            ...sabState.tunnelControl.stats(),
+        }
+    }
+
+    // Explicit standalone probe. The unauthenticated public path stops at
+    // ServerKey; the synthetic Ping/Pong mode is limited to loopback.
+    function runDerpProbe(rawUrl, simulation = false, timeoutMs = 10000) {
+        return runDerpTransport(rawUrl, simulation, timeoutMs, false)
+    }
+
+    function runDerpSessionProbe(rawUrl, timeoutMs = 90000) {
+        return runDerpTransport(rawUrl, false, timeoutMs, true)
+    }
+
+    async function runDerpTransport(rawUrl, simulation, timeoutMs, session) {
+        if (terminated || tailnetRelay || controlSession || derpProbe || tunnelPump || guestTunnelActive)
+            throw new Error('Worker already has an active run loop.')
+        const url = new URL(rawUrl)
+        const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+        if (url.username || url.password || url.hash || url.pathname !== '/derp' ||
+            (url.protocol !== 'wss:' && !(loopback && url.protocol === 'ws:')) ||
+            (simulation && !loopback))
+            throw new Error('DERP probe requires wss://host/derp or a loopback simulator.')
+        if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > (session ? 180000 : 60000))
+            throw new Error('Invalid DERP probe timeout.')
+        const storage = createDerpStorage()
+        const transport = createDerpWebSocketTransport(url.href, attachDerpStorage(storage), sabState.irq)
+        derpProbe = transport
+        try {
+            await ready
+            if (terminated) throw new Error('Session stopped.')
+            sabState.irq.take(IRQ_DERP | IRQ_DERP_OUTPUT)
+            worker.postMessage({type: 'attach-derp', storage})
+            const result = session
+                ? await invoke('RunDerpSessionProbe', [timeoutMs])
+                : await invoke('RunDerpTransportProbe', [simulation, timeoutMs])
+            return {result, ...transport.stats()}
+        } finally {
+            await transport.stop()
+            if (!terminated) worker.postMessage({type: 'detach-derp'})
+            derpProbe = null
+        }
+    }
+
+    // Explicit owner-worker session. Identity export is separate and opt-in;
+    // normal status, stats and netmap never contain credentials.
+    async function startControlSession({url: rawUrl, controlPublic, hostname = 'podish-browser', authKey = '', privateIdentity = ''}) {
+        if (terminated || tailnetRelay || controlSession || derpProbe || tunnelPump || guestTunnelActive)
+            throw new Error('Worker already has an active run loop.')
+        const url = new URL(rawUrl)
+        if (url.protocol !== 'wss:' || url.pathname !== '/ts2021' || url.username || url.password || url.hash || url.search)
+            throw new Error('Control requires wss://host/ts2021 without credentials or query.')
+        if (!/^mkey:[a-f0-9]{64}$/i.test(controlPublic) || !/^(?:[a-f0-9]{128})?$/i.test(privateIdentity) ||
+            typeof authKey !== 'string' || authKey.length > 4096 || typeof hostname !== 'string' || !hostname || hostname.length > 253)
+            throw new Error('Invalid control configuration.')
+        const storage = createControlStorage()
+        const sidecar = attachControlStorage(storage)
+        const session = {transport: null, stopping: false, inFlight: null}
+        controlSession = session
+        try {
+            await ready
+            if (terminated) throw new Error('Session stopped.')
+            sabState.irq.take(IRQ_CONTROL | IRQ_CONTROL_OUTPUT)
+            worker.postMessage({type: 'attach-control', storage})
+            const started = await invoke('StartControlSession', [url.host, hostname, controlPublic.slice(5), authKey, privateIdentity])
+            // No credential in the query, only the authenticated Noise initiation.
+            authKey = privateIdentity = ''
+            if (!/^[a-f0-9]{202}:[a-f0-9]{128}$/i.test(started))
+                throw new Error('Control initialization failed.')
+            const [init, publics] = started.split(':')
+            const binary = Uint8Array.from(init.match(/../g), hex => parseInt(hex, 16))
+            url.searchParams.set('X-Tailscale-Handshake', btoa(String.fromCharCode(...binary)))
+            const transport = createControlWebSocketTransport(url.href, sidecar, sabState.irq)
+            session.transport = transport
+            transport.connect()
+            const states = ['Idle', 'Connecting', 'AuthNeeded', 'Registered', 'Netmap', 'Unauthorized', 'ProtocolError', 'Disconnected', 'MapChanged']
+            function ensureRunning() {
+                if (terminated || session.stopping || controlSession !== session)
+                    throw new Error('Control session stopped.')
+            }
+            function poll(waitMs = 250) {
+                ensureRunning()
+                if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 250 || session.inFlight)
+                    throw new Error('Invalid or concurrent control poll.')
+                const task = (async () => {
+                    const code = await invoke('PollControlSession', [waitMs])
+                    const state = states[code] ?? 'ProtocolError'
+                    if (code < 0) transport.disconnect()
+                    const reason = code < 0 ? 'Control worker I/O error' :
+                        code === 2 || code >= 5 ? await invoke('CopyControlError') : ''
+                    return {state, reason, ...transport.stats()}
+                })()
+                session.inFlight = task
+                return task.finally(() => { if (session.inFlight === task) session.inFlight = null })
+            }
+            const api = {
+                machinePublic: 'mkey:' + publics.slice(0, 64).toLowerCase(),
+                nodePublic: 'nodekey:' + publics.slice(64).toLowerCase(),
+                poll,
+                async netmap() {
+                    ensureRunning()
+                    const text = await invoke('CopyControlNetmap')
+                    return text ? JSON.parse(text) : null
+                },
+                exportPrivateIdentity() {
+                    ensureRunning()
+                    return invoke('ExportControlPrivateIdentity')
+                },
+                authUrl() {
+                    ensureRunning()
+                    return invoke('CopyControlAuthUrl')
+                },
+                disconnect() { transport.disconnect() },
+                stats: transport.stats,
+                async stop() {
+                    if (session.stopping) return
+                    session.stopping = true
+                    await transport.stop()
+                    try {
+                        await session.inFlight?.catch(() => {})
+                        if (!terminated) await invoke('StopControlSession')
+                    } finally {
+                        if (!terminated) worker.postMessage({type: 'detach-control'})
+                        if (controlSession === session) controlSession = null
+                    }
+                },
+            }
+            session.api = api
+            return api
+        } catch {
+            await session.transport?.stop()
+            if (!terminated) {
+                try { await invoke('StopControlSession') } catch {}
+                worker.postMessage({type: 'detach-control'})
+            }
+            if (controlSession === session) controlSession = null
+            throw new Error('Control initialization failed.')
+        }
+    }
+
+    // Explicit handoff: snapshot/keys remain inside Rust; select the DERP
+    // endpoint from the authenticated netmap. No guest route mutation.
+    async function startTailnetRelay(control, region, exitNodeKey = null) {
+        if (terminated || !controlSession || controlSession.api !== control || controlSession.inFlight ||
+            tailnetRelay || derpProbe || tunnelPump || guestTunnelActive)
+            throw new Error('Tailnet relay requires an idle registered control session.')
+        const map = await control.netmap()
+        const relayNode = map?.DERPMap?.find(r => r.RegionID === region)?.Nodes?.[0]
+        if (!relayNode || map.Stale || !Number.isInteger(relayNode.DERPPort) || relayNode.DERPPort < 1 ||
+            relayNode.DERPPort > 65535 || typeof relayNode.HostName !== 'string')
+            throw new Error('No fresh authenticated DERP region.')
+        const url = new URL('wss://' + relayNode.HostName + ':' + relayNode.DERPPort + '/derp')
+        if (url.username || url.password || url.hash || url.search || url.pathname !== '/derp')
+            throw new Error('Invalid DERP endpoint.')
+        if (exitNodeKey !== null) {
+            if (typeof exitNodeKey !== 'string' || !/^nodekey:[a-f0-9]{64}$/.test(exitNodeKey))
+                throw new Error('Exit node selection requires a node public key.')
+            const peer = map.Peers?.find(p => p.Key === exitNodeKey)
+            if (!peer?.ExitNodeOption || peer.Online !== true || !peer.AllowedIPs?.includes('0.0.0.0/0'))
+                throw new Error('Selected exit node is not an approved online IPv4 candidate.')
+        }
+        if (!await invoke('QualificationToolsEnabled', []))
+            throw new Error('Tailnet data plane requires a qualification build ' +
+                '(-p:PodishQualificationTools=true); this publish does not export it.')
+        const prepared = exitNodeKey === null
+            ? await invoke('PrepareTailnetDataPlane', [region])
+            : await invoke('PrepareTailnetExitDataPlane', [region, exitNodeKey])
+        if (!prepared) throw new Error('Tailnet snapshot or exit selection rejected.')
+        const relay = {transport: null, ready: false, timer: null}
+        tailnetRelay = relay
+        try {
+            await control.stop()
+            const storage = createDerpStorage()
+            sabState.irq.take(IRQ_DERP | IRQ_DERP_OUTPUT)
+            worker.postMessage({type: 'attach-derp', storage})
+            relay.transport = createDerpWebSocketTransport(url.href, attachDerpStorage(storage), sabState.irq)
+            relay.transport.connect()
+            const started = performance.now()
+            let stats
+            do {
+                stats = JSON.parse(await invoke('PollTailnetRelay', [250]))
+                if (stats.error) throw new Error('Authenticated DERP session failed: ' + stats.error)
+                if (stats.ready) break
+            } while (performance.now() - started < 15000)
+            if (!stats.ready) throw new Error('Authenticated DERP session timeout.')
+            relay.ready = true
+            return {...stats, elapsedMs: performance.now()-started, transport: relay.transport.stats()}
+        } catch (e) {
+            await stopTailnetRelay()
+            throw e
+        }
+    }
+
+    async function stopTailnetRelay() {
+        if (!tailnetRelay) return
+        if (guestTunnelActive) throw new Error('Stop the guest before releasing its relay.')
+        const relay = tailnetRelay
+        if (relay.timer) clearInterval(relay.timer)
+        await relay.transport?.stop()
+        try {
+            if (!terminated) await invoke('StopTailnetDataPlane')
+        } finally {
+            if (!terminated) worker.postMessage({type: 'detach-derp'})
+            tailnetRelay = null
+        }
+    }
+
+    async function importDataVolumeFile(volumeId, quotaBytes, file) {
+        if (!(file instanceof File)) throw new Error('Select a file to upload')
+        const root = await navigator.storage.getDirectory()
+        const directory = await root.getDirectoryHandle('podish-data-uploads-v1', {create: true})
+        const stagingName = crypto.randomUUID()
+        try {
+            const handle = await directory.getFileHandle(stagingName, {create: true})
+            await file.stream().pipeTo(await handle.createWritable())
+            const result = JSON.parse(await invoke('ImportPersistentDataVolumeFile',
+                [volumeId, quotaBytes, file.name, stagingName]))
+            if (!result.ok) throw new Error(result.error || 'File import failed')
+        } finally {
+            await directory.removeEntry(stagingName).catch(() => {})
+        }
+    }
+
+    async function exportDataVolume(volumeId, gzip = false) {
+        const result = JSON.parse(await invoke('ExportPersistentDataVolume', [volumeId, gzip]))
+        if (!result.ok || !/^[0-9a-f-]{36}\.tar(?:\.gz)?$/.test(result.archiveName))
+            throw new Error(result.error || 'Invalid volume archive response')
+        const root = await navigator.storage.getDirectory()
+        const directory = await root.getDirectoryHandle('podish-data-exports-v1')
+        try {
+            const handle = await directory.getFileHandle(result.archiveName)
+            const file = await handle.getFile()
+            return {
+                file,
+                // Wait until a save/download consumer has finished reading.
+                dispose: () => directory.removeEntry(result.archiveName),
+            }
+        } catch (error) {
+            await directory.removeEntry(result.archiveName).catch(() => {})
+            throw error
+        }
     }
 
     return {
         ready,
         invoke,
+        exportDataVolume,
+        importDataVolumeFile,
+        attachDesktop(canvas, hardwareDisplay = false) {
+            desktopHasFrame = false
+            if (hardwareDisplay) {
+                const target = canvas.transferControlToOffscreen()
+                worker.postMessage({type: 'attach-gpu-desktop', canvas: target}, [target])
+                return
+            }
+            desktop = canvas.getContext('2d', {alpha: false})
+            if (!desktop)
+                throw new Error('Android display requires a Canvas 2D context.')
+            // The emulator can block its worker while waiting for a guest event.
+            // Present on the page and allow at most one frame in transit.
+            desktopFrameInFlight = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
+            worker.postMessage({type: 'attach-desktop', frameState: desktopFrameInFlight.buffer})
+        },
         writeInput,
         writeResize,
+        writeTouch,
         stopSession,
         signalSchedulerWake,
         startRunLoop,
+        runDerpProbe,
+        runDerpSessionProbe,
+        startControlSession,
+        startTailnetRelay,
+        stopTailnetRelay,
+        startTunnelPump,
+        stopTunnelPump,
+        writeTunnelPacket,
+        readTunnelPacket,
+        waitForTunnelOutput,
+        tunnelStats,
+        getImageCacheStats: () => imageCache ? {...imageCache.stats} : null,
         terminate() {
+            if (terminated) return
+            terminated = true
+            derpProbe?.stop()
+            controlSession?.transport?.stop()
+            if (tailnetRelay?.timer) clearInterval(tailnetRelay.timer)
+            tailnetRelay?.transport?.stop()
+            cacheAbort.abort()
+            if (imageCache) console.info('[podish/image-cache] session stats', imageCache.stats)
+            touchQueue.dispose()
             worker.terminate()
+            rejectReady(new Error('Session stopped.'))
+            if (activeTimerId !== null) globalThis.clearTimeout(activeTimerId)
+            for (const controller of openingHttpRequests.values()) controller.abort()
+            for (const requestId of activeHttpStreams.keys()) void disposeHttpStream(requestId)
+            for (const entry of pending.values()) entry.reject(new Error('Session stopped.'))
+            pending.clear()
+            // Wake the page-side async pump so it can release SAB references.
+            sabState.irq.signal(IRQ_OUTPUT_READY | IRQ_TUNNEL_OUTPUT)
+            onOutputCallback = onControlCallback = onNetworkActivityChange = onFrameCallback = onErrorCallback = onLogCallback = null
+        },
+        onFrame(cb) {
+            onFrameCallback = cb
+        },
+        onError(cb) {
+            onErrorCallback = cb
+        },
+        onLog(cb) {
+            onLogCallback = cb
+            ensureRuntimePump()
         },
         onOutput(cb) {
             onOutputCallback = cb
@@ -555,34 +1061,52 @@ function createPodishWorkerClient() {
     }
 }
 
-const podishWorker = createPodishWorkerClient()
+// The legacy console owns a single lazily constructed client. The device
+// library creates a fresh worker per session (including its temporary overlay).
+let legacyWorker
+const getLegacyWorker = () => legacyWorker ??= createPodishWorkerClient()
+const podishWorker = {
+    get ready() { return getLegacyWorker().ready },
+    onOutput: cb => getLegacyWorker().onOutput(cb),
+    onControl: cb => getLegacyWorker().onControl(cb),
+    exportDataVolume: (...args) => getLegacyWorker().exportDataVolume(...args),
+    importDataVolumeFile: (...args) => getLegacyWorker().importDataVolumeFile(...args),
+}
+
+export function attachDesktop(canvas, hardwareDisplay) {
+    getLegacyWorker().attachDesktop(canvas, hardwareDisplay)
+}
 
 export async function callWorker(method, args = [], transfer = []) {
-    return podishWorker.invoke(method, args, transfer)
+    return getLegacyWorker().invoke(method, args, transfer)
 }
 
 export function writeSessionInput(bytes) {
-    return podishWorker.writeInput(bytes)
+    return getLegacyWorker().writeInput(bytes)
+}
+
+export function writeSessionTouch(x, y, pressed) {
+    getLegacyWorker().writeTouch(x, y, pressed)
 }
 
 export function writeSessionResize(rows, cols) {
-    return podishWorker.writeResize(rows, cols)
+    return getLegacyWorker().writeResize(rows, cols)
 }
 
 export function onWorkerNetworkActivityChange(cb) {
-    podishWorker.onNetworkActivityChange(cb)
+    getLegacyWorker().onNetworkActivityChange(cb)
 }
 
 export function startSessionRunLoop() {
-    podishWorker.startRunLoop()
+    getLegacyWorker().startRunLoop()
 }
 
 export function wakeSessionRuntime() {
-    podishWorker.signalSchedulerWake()
+    getLegacyWorker().signalSchedulerWake()
 }
 
 export function stopSessionViaSab() {
-    return podishWorker.stopSession()
+    return getLegacyWorker().stopSession()
 }
 
 export {podishWorker, encoder, decoder}

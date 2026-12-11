@@ -62,8 +62,10 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
     private byte[]? _peerSunPathRaw;
     private bool _peerWriteClosed;
     private int _queuedBytes;
+    private long _receiveTimeoutMs = -1;
     private Action<UnixSocketInode>? _releaseUnbindCallback;
     private UnixCredentials? _sendCredentialsOverride;
+    private long _sendTimeoutMs = -1;
     private bool _shutDownRead;
     private bool _shutDownWrite;
 
@@ -161,10 +163,16 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         }
     }
 
-    public async ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags)
+    public ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags)
     {
-        var rc = await SendMessageAsync(file, task, buffer, null, flags, null);
-        if (rc == -(int)Errno.EPIPE && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
+        return SendAsync(file, task, buffer, flags, GetDeadline(task, _sendTimeoutMs));
+    }
+
+    private async ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags,
+        long? deadline)
+    {
+        var rc = await SendMessageAsync(file, task, buffer, null, flags, null, deadline);
+        if (rc == -(int)Errno.EPIPE && UnixSocketType != SocketType.Dgram && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
             task.PostSignal((int)Signal.SIGPIPE);
         return rc;
     }
@@ -200,7 +208,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         }
 
         var rc = await SendMessageAsync(file, task, buffer, null, flags, explicitPeer);
-        if (rc == -(int)Errno.EPIPE && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
+        if (rc == -(int)Errno.EPIPE && UnixSocketType != SocketType.Dgram && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
             task.PostSignal((int)Signal.SIGPIPE);
         return rc;
     }
@@ -249,7 +257,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         }
 
         var rc = await SendMessageAsync(file, task, buffer, fds, flags, explicitPeer);
-        if (rc == -(int)Errno.EPIPE && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
+        if (rc == -(int)Errno.EPIPE && UnixSocketType != SocketType.Dgram && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
             task.PostSignal((int)Signal.SIGPIPE);
         return rc;
     }
@@ -374,24 +382,35 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         var serverConn = new UnixSocketInode(0, SuperBlock, UnixSocketType, _scheduler);
         ConnectPair(serverConn);
         serverConn.ConnectPair(this);
-        SetPeerSunPathRaw(target.GetLocalSunPathRaw());
         serverConn.SetLocalSunPathRaw(target.GetLocalSunPathRaw());
         serverConn.SetPeerSunPathRaw(GetLocalSunPathRaw());
+        // Linux sets both ends' peer credentials here, and SO_PEERCRED reads them, so a
+        // client that only recorded nothing reports uid -1 to its peer check:
+        //   init_peercred(newsk)      -> the accepted socket sees the connecting task
+        //   copy_peercred(sk, other)  -> the client sees whoever called listen()
+        // The copy is from the listening socket, not from the connecting task, because
+        // unix_listen() latched its own credentials when the server started listening.
         serverConn.SetPeerCredentials(new UnixCredentials(task.Process.TGID, task.Process.EUID, task.Process.EGID));
 
         var enqueueRc = target.EnqueueConnection(serverConn);
         if (enqueueRc < 0)
         {
+            // The connection never existed, so nothing is latched on the client: the
+            // kernel copies the listener's credentials to the client only once the
+            // request is queued, and a failed connect() leaves SO_PEERCRED and
+            // getpeername reporting "no peer" instead of the listener it never reached.
             DisconnectPeer();
             return enqueueRc;
         }
 
+        SetPeerSunPathRaw(target.GetLocalSunPathRaw());
+        SetPeerCredentials(target.GetPeerCredentials());
         return 0;
     }
 
     int ISocketEndpointOps.Listen(LinuxFile file, FiberTask task, int backlog)
     {
-        return Listen(backlog);
+        return Listen(backlog, new UnixCredentials(task.Process.TGID, task.Process.EUID, task.Process.EGID));
     }
 
     async ValueTask<AcceptedSocketResult> ISocketEndpointOps.AcceptAsync(LinuxFile file, FiberTask task, int flags)
@@ -435,6 +454,14 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                     return -(int)Errno.EINVAL;
                 _passCred = BinaryPrimitives.ReadInt32LittleEndian(optval) != 0;
                 return 0;
+            case LinuxConstants.SO_RCVTIMEO:
+            case LinuxConstants.SO_RCVTIMEO_NEW:
+                return SetTimeout(optval, task.CPU.IsAArch64 || optname == LinuxConstants.SO_RCVTIMEO_NEW,
+                    ref _receiveTimeoutMs);
+            case LinuxConstants.SO_SNDTIMEO:
+            case LinuxConstants.SO_SNDTIMEO_NEW:
+                return SetTimeout(optval, task.CPU.IsAArch64 || optname == LinuxConstants.SO_SNDTIMEO_NEW,
+                    ref _sendTimeoutMs);
             default:
                 _ = file;
                 _ = task;
@@ -455,6 +482,10 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
 
         switch (optname)
         {
+            case LinuxConstants.SO_DOMAIN:
+                if (optval.Length < 4) return -(int)Errno.EINVAL;
+                BinaryPrimitives.WriteInt32LittleEndian(optval, LinuxConstants.AF_UNIX);
+                return 0;
             case LinuxConstants.SO_TYPE:
                 if (optval.Length < 4) return -(int)Errno.EINVAL;
                 BinaryPrimitives.WriteInt32LittleEndian(optval, UnixSocketType switch
@@ -478,28 +509,86 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                 if (optval.Length < 4) return -(int)Errno.EINVAL;
                 BinaryPrimitives.WriteInt32LittleEndian(optval, _passCred ? 1 : 0);
                 return 0;
+            case LinuxConstants.SO_RCVTIMEO:
+            case LinuxConstants.SO_RCVTIMEO_NEW:
+                written = GetTimeout(optval, task.CPU.IsAArch64 || optname == LinuxConstants.SO_RCVTIMEO_NEW,
+                    _receiveTimeoutMs);
+                return 0;
+            case LinuxConstants.SO_SNDTIMEO:
+            case LinuxConstants.SO_SNDTIMEO_NEW:
+                written = GetTimeout(optval, task.CPU.IsAArch64 || optname == LinuxConstants.SO_SNDTIMEO_NEW,
+                    _sendTimeoutMs);
+                return 0;
             case LinuxConstants.SO_PEERCRED:
             {
-                written = 12;
-                if (optval.Length < 12) return -(int)Errno.EINVAL;
+                // struct ucred is three little-endian int32s (pid, uid, gid) and the
+                // kernel reports the recorded peer, never the calling task. Only a
+                // socket that never recorded one (no socketpair, no listen, no
+                // connect) falls through to cred_to_ucred(NULL): pid 0, uid/gid -1.
+                // The kernel clamps the reported length to sizeof(struct ucred)
+                // instead of failing, so a short buffer truncates the struct.
+                // The recorded ids are raw kernel ids. Linux converts them with
+                // from_kuid_munged(current_user_ns(), ...) and pid_vnr(), i.e. into
+                // the *caller's* user and pid namespace. Fiberish has no user or pid
+                // namespaces, so reporting the raw ids is equivalent today; adding
+                // namespaces without translating here would disclose host ids.
+                written = Math.Min(12, optval.Length);
                 var cred = _peerCredentials;
-                if (cred != null)
-                {
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(0, 4), cred.Pid);
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(4, 4), cred.Uid);
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(8, 4), cred.Gid);
-                }
-                else
-                {
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(0, 4), 0);
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(4, 4), -1);
-                    BinaryPrimitives.WriteInt32LittleEndian(optval.Slice(8, 4), -1);
-                }
+                Span<byte> ucred = stackalloc byte[12];
+                BinaryPrimitives.WriteInt32LittleEndian(ucred[..4], cred?.Pid ?? 0);
+                BinaryPrimitives.WriteInt32LittleEndian(ucred[4..8], cred?.Uid ?? -1);
+                BinaryPrimitives.WriteInt32LittleEndian(ucred[8..12], cred?.Gid ?? -1);
+                ucred[..written].CopyTo(optval);
                 return 0;
             }
             default:
                 return -(int)Errno.ENOPROTOOPT;
         }
+    }
+
+    private static int SetTimeout(ReadOnlySpan<byte> value, bool guestTime64, ref long timeoutMs)
+    {
+        if (value.Length < (guestTime64 ? 16 : 8)) return -(int)Errno.EINVAL;
+
+        var seconds = guestTime64
+            ? BinaryPrimitives.ReadInt64LittleEndian(value)
+            : BinaryPrimitives.ReadInt32LittleEndian(value);
+        var microseconds = guestTime64
+            ? BinaryPrimitives.ReadInt64LittleEndian(value[8..])
+            : BinaryPrimitives.ReadInt32LittleEndian(value[4..]);
+        if (microseconds is < 0 or >= 1_000_000) return -(int)Errno.EDOM;
+
+        if (seconds < 0)
+            timeoutMs = 0;
+        else if ((seconds == 0 && microseconds == 0) || seconds >= long.MaxValue / 1000 - 1)
+            timeoutMs = -1;
+        else
+            timeoutMs = seconds * 1000 + (microseconds + 999) / 1000;
+
+        return 0;
+    }
+
+    private static int GetTimeout(Span<byte> destination, bool guestTime64, long timeoutMs)
+    {
+        Span<byte> value = stackalloc byte[16];
+        timeoutMs = Math.Max(0, timeoutMs);
+        var seconds = timeoutMs / 1000;
+        var microseconds = timeoutMs % 1000 * 1000;
+        if (guestTime64)
+        {
+            BinaryPrimitives.WriteInt64LittleEndian(value, seconds);
+            BinaryPrimitives.WriteInt64LittleEndian(value[8..], microseconds);
+        }
+        else
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(value, unchecked((int)seconds));
+            BinaryPrimitives.WriteInt32LittleEndian(value[4..], (int)microseconds);
+            value = value[..8];
+        }
+
+        var written = Math.Min(value.Length, destination.Length);
+        value[..written].CopyTo(destination);
+        return written;
     }
 
     public bool RegisterWait(LinuxFile file, FiberTask task, Action callback, short events)
@@ -616,7 +705,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         _writeWaitQueue.Set();
     }
 
-    public int Listen(int backlog)
+    public int Listen(int backlog, UnixCredentials listenerCredentials)
     {
         if (UnixSocketType == SocketType.Dgram) return -(int)Errno.EOPNOTSUPP;
 
@@ -625,6 +714,11 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             if (_peer != null) return -(int)Errno.EINVAL;
             _listening = true;
             _listenBacklog = Math.Max(1, backlog);
+            // unix_listen() latches the listening task's credentials "so connect can
+            // copy them"; without it a client has nothing to report as its peer. The
+            // parameter is required: an omitted argument used to mean "report
+            // 0/-1/-1 to every client", which is the bug this latch exists to avoid.
+            _peerCredentials = listenerCredentials;
             return 0;
         }
     }
@@ -648,6 +742,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             if (!_listening) return (-(int)Errno.EINVAL, null);
         }
 
+        var deadline = GetDeadline(task, _receiveTimeoutMs);
         while (true)
         {
             using (EnterStateScope())
@@ -663,13 +758,8 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             if ((file.Flags & FileFlags.O_NONBLOCK) != 0)
                 return (-(int)Errno.EAGAIN, null);
 
-            if (task.HasInterruptingPendingSignal())
-                return (-(int)Errno.ERESTARTSYS, null);
-
-            await _readWaitQueue.WaitInterruptiblyAsync(task);
-
-            if (task.HasInterruptingPendingSignal())
-                return (-(int)Errno.ERESTARTSYS, null);
+            var wait = await WaitForIoAsync(_readWaitQueue, task, deadline);
+            if (wait < 0) return (wait, null);
         }
     }
 
@@ -700,7 +790,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                 {
                     if (_shutDownWrite) return 0;
                     _shutDownWrite = true;
-                    peerToNotifyWriteClosed = _peer;
+                    if (UnixSocketType != SocketType.Dgram) peerToNotifyWriteClosed = _peer;
                 }
 
                 peerToNotifyWriteClosed?.NotifyPeerWriteClosed();
@@ -717,7 +807,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                     while (_receiveQueue.TryDequeue(out var dropped))
                         ReleaseQueuedFds(dropped.Fds);
                     _queuedBytes = 0;
-                    peerToNotifyWriteClosed = _peer;
+                    if (UnixSocketType != SocketType.Dgram) peerToNotifyWriteClosed = _peer;
                     UpdateWriteWaitQueueState();
                 }
 
@@ -966,6 +1056,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         if (recvLen <= 0) return (0, null, null, null);
         var nonBlocking = (file.Flags & FileFlags.O_NONBLOCK) != 0 ||
                           (flags & LinuxConstants.MSG_DONTWAIT) != 0;
+        var deadline = GetDeadline(task, _receiveTimeoutMs);
         while (true)
         {
             using (EnterStateScope())
@@ -1027,11 +1118,8 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             if (nonBlocking)
                 return (-(int)Errno.EAGAIN, null, null, null);
 
-            if (task.HasInterruptingPendingSignal()) return (-(int)Errno.ERESTARTSYS, null, null, null);
-
-            await _readWaitQueue.WaitInterruptiblyAsync(task);
-
-            if (task.HasInterruptingPendingSignal()) return (-(int)Errno.ERESTARTSYS, null, null, null);
+            var wait = await WaitForIoAsync(_readWaitQueue, task, deadline);
+            if (wait < 0) return (wait, null, null, null);
         }
     }
 
@@ -1041,8 +1129,14 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         return await SendMessageAsync(file, task, data, fds, flags, null);
     }
 
-    public async ValueTask<int> SendMessageAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> data,
+    public ValueTask<int> SendMessageAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> data,
         List<LinuxFile>? fds, int flags, UnixSocketInode? explicitPeer)
+    {
+        return SendMessageAsync(file, task, data, fds, flags, explicitPeer, GetDeadline(task, _sendTimeoutMs));
+    }
+
+    private async ValueTask<int> SendMessageAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> data,
+        List<LinuxFile>? fds, int flags, UnixSocketInode? explicitPeer, long? deadline)
     {
         var nonBlocking = (file.Flags & FileFlags.O_NONBLOCK) != 0 ||
                           (flags & LinuxConstants.MSG_DONTWAIT) != 0;
@@ -1061,7 +1155,8 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         {
             using (peer.EnterStateScope())
             {
-                if (peer._shutDownRead) return -(int)Errno.EPIPE;
+                var peerError = GetPeerWriteError(peer);
+                if (peerError != 0) return peerError;
                 if (peer._queuedBytes < MaxSendBuffer)
                     break;
             }
@@ -1069,7 +1164,8 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             if (nonBlocking)
                 return -(int)Errno.EAGAIN;
 
-            await peer._writeWaitQueue.WaitAsync(task);
+            var wait = await WaitForIoAsync(peer._writeWaitQueue, task, deadline);
+            if (wait < 0) return wait;
 
             using (EnterStateScope())
             {
@@ -1102,11 +1198,44 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         return clonedData.Length;
     }
 
+    private static long? GetDeadline(FiberTask task, long timeoutMs)
+    {
+        if (timeoutMs < 0) return null;
+
+        var now = task.CommonKernel.CurrentRealTick;
+        return now + Math.Min(timeoutMs, long.MaxValue - now);
+    }
+
+    private static async ValueTask<int> WaitForIoAsync(AsyncWaitQueue queue, FiberTask task, long? deadline)
+    {
+        var remaining = deadline - task.CommonKernel.CurrentRealTick;
+        if (remaining <= 0) return -(int)Errno.EAGAIN;
+
+        var interrupted = deadline.HasValue ? Errno.EINTR : Errno.ERESTARTSYS;
+        if (task.HasInterruptingPendingSignal()) return -(int)interrupted;
+
+        var result = remaining.HasValue
+            ? await queue.WaitInterruptiblyAsync(task, (int)Math.Min(remaining.Value, int.MaxValue))
+            : await queue.WaitInterruptiblyAsync(task);
+        if (result == AwaitResult.Interrupted || task.HasInterruptingPendingSignal()) return -(int)interrupted;
+        return 0;
+    }
+
     public async ValueTask<int> SendMessageAsync(LinuxFile file, FiberTask task, byte[] data, List<LinuxFile>? fds,
         int flags,
         UnixSocketInode? explicitPeer)
     {
         return await SendMessageAsync(file, task, data.AsMemory(), fds, flags, explicitPeer);
+    }
+
+    private int GetPeerWriteError(UnixSocketInode peer)
+    {
+        if (UnixSocketType == SocketType.Dgram && peer._lifecycleClosed)
+        {
+            if (ReferenceEquals(_peer, peer)) DisconnectPeer();
+            return -(int)Errno.ECONNREFUSED;
+        }
+        return peer._shutDownRead ? -(int)Errno.EPIPE : 0;
     }
 
     private void CloseLifecycleOnce()
@@ -1119,7 +1248,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             _lifecycleClosed = true;
             callback = _releaseUnbindCallback;
             _releaseUnbindCallback = null;
-            peerToNotify = _peer;
+            peerToNotify = UnixSocketType == SocketType.Dgram ? null : _peer;
             _peer = null;
             _shutDownRead = true;
             _shutDownWrite = true;
@@ -1226,8 +1355,8 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         // Backpressure check for synchronous write
         using (peer.EnterStateScope())
         {
-            if (peer._shutDownRead)
-                return -(int)Errno.EPIPE;
+            var peerError = GetPeerWriteError(peer);
+            if (peerError != 0) return peerError;
             if (peer._queuedBytes >= MaxSendBuffer)
                 return -(int)Errno.EAGAIN;
         }
@@ -1334,6 +1463,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             var totalWritten = 0;
             var iovIndex = 0;
             var iovOffset = 0u;
+            var deadline = GetDeadline(task, _sendTimeoutMs);
 
             while (totalWritten < totalLen)
             {
@@ -1371,13 +1501,9 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                 if ((flags & 0x00000008) != 0 /* RWF_NOWAIT */)
                     sendFlags |= LinuxConstants.MSG_DONTWAIT;
 
-                var n = await SendAsync(file, task, payload, sendFlags);
+                var n = await SendAsync(file, task, payload, sendFlags, deadline);
 
-                if (n == -(int)Errno.EPIPE)
-                {
-                    task.PostSignal((int)Signal.SIGPIPE);
-                    return n;
-                }
+                if (n == -(int)Errno.EPIPE) return n;
 
                 if (n < 0)
                     return totalWritten > 0 ? totalWritten : n;

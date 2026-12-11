@@ -11,12 +11,14 @@
 #include "i386/decoder.h"  // For BasicBlock definition
 #include "logger.h"
 #include "mem/mmu.h"
+#include "syscall_frame.h"
 
 namespace fiberish {
 
 namespace aarch64 {
 struct State;
-}
+struct HotProfile;
+}  // namespace aarch64
 struct EmuState;
 
 #ifdef FIBERCPU_ENABLE_SEQUENCE_PROFILE
@@ -47,6 +49,7 @@ struct HandlerNGramHash {
 using FaultHandler = int (*)(EmuState* state, uint32_t addr, int is_write, void* userdata);
 using MemHook = void (*)(EmuState* state, uint32_t addr, uint32_t size, int is_write, uint64_t val, void* userdata);
 using InterruptHandler = int (*)(EmuState* state, uint32_t vector, void* userdata);
+using SyscallFrameHandler = int (*)(EmuState* state, X86_SyscallFrame* frame, void* userdata);
 
 struct alignas(16) PendingMemoryAccess {
     std::array<std::byte, 16> data;
@@ -119,6 +122,8 @@ struct EmuState {
 
     InterruptHandler interrupt_handlers[256] = {nullptr};
     void* interrupt_userdata[256] = {nullptr};
+    SyscallFrameHandler syscall_frame_handler = nullptr;
+    void* syscall_frame_userdata = nullptr;
 
     LogCallback log_callback = nullptr;
     void* log_userdata = nullptr;
@@ -167,6 +172,9 @@ struct EmuState {
     alignas(16) std::array<uint8_t, 16> wasm_jit_scratch{};
     BasicBlock* jit_hot_block = nullptr;
     std::shared_ptr<aarch64::State> arm;
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    std::shared_ptr<aarch64::HotProfile> arm_hot_profile;
+#endif
     uint64_t arm_fault_address = 0;
 #if FIBERCPU_GUEST_AARCH64
     std::unique_ptr<mem::ArmMmuRuntime> arm_mmu;

@@ -1,5 +1,12 @@
 <Project>
   <PropertyGroup>
+    <!-- Qualification tools (relay data plane, DERP/WireGuard probes, tunnel pump)
+         are compiled out of every default build. The constant has to be visible to
+         Fiberish.Core as well, because the native P/Invoke declarations live there:
+         a declaration whose Rust export was compiled out becomes an undefined symbol
+         at the emscripten link step, not a missing-entry-point exception. -->
+    <PodishQualificationTools Condition="'$(PodishQualificationTools)' == ''">false</PodishQualificationTools>
+    <DefineConstants Condition="'$(PodishQualificationTools)' == 'true'">$(DefineConstants);PODISH_QUALIFICATION</DefineConstants>
     <FiberGuestI386 Condition="'$(FiberGuestI386)' == ''">true</FiberGuestI386>
     <FiberGuestAArch64 Condition="'$(FiberGuestAArch64)' == ''">true</FiberGuestAArch64>
     <FiberAArch64Smp Condition="'$(FiberAArch64Smp)' == ''">false</FiberAArch64Smp>
@@ -19,7 +26,7 @@
     <FibercpuResolvedWasmBakingPreset>$(FibercpuWasmBakingPreset)</FibercpuResolvedWasmBakingPreset>
     <FibercpuResolvedWasmBakingPreset Condition="'$(FibercpuWasmBakingPreset)' == '1.75m'">1.5m</FibercpuResolvedWasmBakingPreset>
     <FibercpuResolvedWasmBakingPreset Condition="'$(FibercpuWasmBakingPreset)' == '3.5m'">3m</FibercpuResolvedWasmBakingPreset>
-    <FibercpuWasmNativeBuildDir>build_native/browser-wasm/net11.0</FibercpuWasmNativeBuildDir>
+    <FibercpuWasmNativeBuildDir>build_native/browser-wasm/net12.0</FibercpuWasmNativeBuildDir>
     <FibercpuWasmNativeBuildDir Condition="'$(FibercpuResolvedWasmBakingPreset)' == '1.5m' Or '$(FibercpuResolvedWasmBakingPreset)' == '10m'">$(FibercpuWasmNativeBuildDir)/$(FibercpuResolvedWasmBakingPreset)</FibercpuWasmNativeBuildDir>
     <FibercpuWasmNativeBuildDir>$(FibercpuWasmNativeBuildDir)$(FibercpuGuestSuffix)</FibercpuWasmNativeBuildDir>
     <FibercpuResolvedBakingPreset>$(FibercpuBakingPreset)</FibercpuResolvedBakingPreset>
@@ -60,11 +67,28 @@
     <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>
   </PropertyGroup>
 
+  <!-- NuGet restores references without their AdditionalProperties.
+       Reuse the restored assets location for forced Browser references;
+       compiled outputs and intermediates remain separate. -->
+  <PropertyGroup Condition="'$(FiberishForceBrowserWasm)' == 'true'">
+    <MSBuildProjectExtensionsPath Condition="'$(MSBuildProjectExtensionsPath)' == '' And '$(BaseIntermediateOutputPath)' != ''">$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
+    <MSBuildProjectExtensionsPath Condition="'$(MSBuildProjectExtensionsPath)' == ''">obj/</MSBuildProjectExtensionsPath>
+  </PropertyGroup>
+
+  <!-- Browser Wasm has one graphics/scheduler ABI: shared memory + sync pump.
+       Keep its outputs separate from native builds. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Podish.Browser' Or '$(RuntimeIdentifier)' == 'browser-wasm' Or '$(FiberishForceBrowserWasm)' == 'true'">
+    <DefineConstants>$(DefineConstants);PODISH_BROWSER_SYNC</DefineConstants>
+    <BaseOutputPath Condition="'$(BaseOutputPath)' == ''">bin/</BaseOutputPath>
+    <BaseIntermediateOutputPath Condition="'$(BaseIntermediateOutputPath)' == ''">obj/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(BaseOutputPath)browser-sync/</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(BaseIntermediateOutputPath)browser-sync/</BaseIntermediateOutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>
+  </PropertyGroup>
+
   <PropertyGroup Condition="'$(FiberishForceBrowserWasm)' == 'true'">
     <BaseOutputPath Condition="'$(BaseOutputPath)' == ''">bin/</BaseOutputPath>
     <BaseIntermediateOutputPath Condition="'$(BaseIntermediateOutputPath)' == ''">obj/</BaseIntermediateOutputPath>
-    <!-- NuGet restores project references without AdditionalProperties. Share the assets file. -->
-    <MSBuildProjectExtensionsPath Condition="'$(MSBuildProjectExtensionsPath)' == ''">$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
     <BaseOutputPath>$(BaseOutputPath)browser-wasm/</BaseOutputPath>
     <BaseIntermediateOutputPath>$(BaseIntermediateOutputPath)browser-wasm/</BaseIntermediateOutputPath>
     <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>

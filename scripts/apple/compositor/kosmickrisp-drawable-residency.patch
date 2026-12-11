@@ -1,0 +1,213 @@
+diff --git a/src/kosmickrisp/bridge/mtl_command_buffer.h b/src/kosmickrisp/bridge/mtl_command_buffer.h
+--- a/src/kosmickrisp/bridge/mtl_command_buffer.h
++++ b/src/kosmickrisp/bridge/mtl_command_buffer.h
+@@ -17,6 +17,9 @@
+                               mtl_command_allocator *allocator);
+ void mtl_end_command_buffer(mtl_command_buffer *command_buffer);
+ 
++void mtl_use_drawable_residency_set(mtl_command_buffer *command_buffer,
++                                    void *drawable);
++
+ void mtl_command_resolve_counter_heap(mtl_command_buffer *command_buffer,
+                                       mtl_counter_heap *heap,
+                                       uint32_t first_index, uint32_t count,
+diff --git a/src/kosmickrisp/bridge/mtl_command_buffer.m b/src/kosmickrisp/bridge/mtl_command_buffer.m
+--- a/src/kosmickrisp/bridge/mtl_command_buffer.m
++++ b/src/kosmickrisp/bridge/mtl_command_buffer.m
+@@ -10,6 +10,7 @@
+ #include <Metal/MTL4CommandAllocator.h>
+ #include <Metal/MTL4CommandBuffer.h>
+ #include <Metal/MTL4Counters.h>
++#include <QuartzCore/CAMetalLayer.h>
+ 
+ void
+ mtl_command_allocator_reset(mtl_command_allocator *allocator)
+@@ -41,6 +42,19 @@
+ }
+ 
+ void
++mtl_use_drawable_residency_set(mtl_command_buffer *command_buffer,
++                               void *drawable)
++{
++   @autoreleasepool {
++      id<MTL4CommandBuffer> cmd_buf = (id<MTL4CommandBuffer>)command_buffer;
++      id<CAMetalDrawable> metal_drawable = (id<CAMetalDrawable>)drawable;
++      id<MTLResidencySet> residency = metal_drawable.layer.residencySet;
++      if (residency)
++         [cmd_buf useResidencySet:residency];
++   }
++}
++
++void
+ mtl_command_resolve_counter_heap(mtl_command_buffer *command_buffer,
+                                  mtl_counter_heap *heap, uint32_t first_index,
+                                  uint32_t count, uint64_t dst_addr)
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c b/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c
+--- a/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c
+@@ -23,6 +23,12 @@
+ }
+ 
+ void
++mtl_use_drawable_residency_set(mtl_command_buffer *command_buffer,
++                               void *drawable)
++{
++}
++
++void
+ mtl_command_resolve_counter_heap(mtl_command_buffer *command_buffer,
+                                  mtl_counter_heap *heap, uint32_t first_index,
+                                  uint32_t count, uint64_t dst_addr)
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -356,6 +356,11 @@
+    }
+ 
+    util_dynarray_clear(&es->ts_resolves);
++
++   /* The WindowServer owns the drawable allocations. Metal 4 needs
++    * the layer's residency set for the command buffers writing them. */
++   if (cmd->drawable)
++      mtl_use_drawable_residency_set(es->cmd_buf, cmd->drawable);
+ 
+    mtl_end_command_buffer(es->cmd_buf);
+ 
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -379,6 +379,9 @@
+          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+       };
+       wsi->BeginCommandBuffer(image->blit.cmd_buffers[i], &begin_info);
++
++      /* The driver needs the drawable while encoding the blit. */
++      wsi->metal.encode_drawable_present(image->blit.cmd_buffers[i], metal_image->drawable);
+ 
+       VkImageMemoryBarrier img_mem_barriers[] = {
+          {
+@@ -469,8 +472,6 @@
+                               img_mem_barrier_count, img_mem_barriers);
+ 
+       result = wsi->EndCommandBuffer(image->blit.cmd_buffers[i]);
+-
+-      wsi->metal.encode_drawable_present(image->blit.cmd_buffers[i], metal_image->drawable);
+    }
+ 
+    /* Release the drawable since command buffers should have retained the drawable. */
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 4fae988..b8d580b 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -307,6 +307,7 @@ wsi_metal_surface_get_present_rectangles(VkIcdSurfaceBase *surface,
+ struct wsi_metal_image {
+    struct wsi_image base;
+    CAMetalDrawable *drawable;
++   CAMetalDrawable *feedback_drawable;
+ };
+
+ struct wsi_metal_swapchain {
+@@ -325,6 +326,28 @@ struct wsi_metal_swapchain {
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_metal_swapchain, base.base, VkSwapchainKHR,
+                                VK_OBJECT_TYPE_SWAPCHAIN_KHR)
+
++/* Borrowed until the corresponding present/release. Match the actual Vulkan
++ * swapchain image rather than the last acquired drawable or a frame counter. */
++VKAPI_ATTR void *VKAPI_CALL
++wsi_podish_get_metal_drawable(VkSwapchainKHR handle, VkImage image)
++{
++   struct wsi_metal_swapchain *chain = wsi_metal_swapchain_from_handle(handle);
++   if (!chain)
++      return NULL;
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      if (chain->images[i].base.image == image)
++         return chain->images[i].feedback_drawable;
++   }
++   return NULL;
++}
++
++static void
++wsi_podish_clear_feedback_drawable(struct wsi_metal_image *image)
++{
++   wsi_metal_release_drawable(image->feedback_drawable);
++   image->feedback_drawable = NULL;
++}
++
+ static struct wsi_image *
+ wsi_metal_swapchain_get_wsi_image(struct wsi_swapchain *wsi_chain,
+                                      uint32_t image_index)
+@@ -500,6 +523,8 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+          struct wsi_metal_image *image = &chain->images[i];
+          *image_index = i;
+          image->drawable = drawable;
++         wsi_podish_clear_feedback_drawable(image);
++         image->feedback_drawable = wsi_podish_retain_drawable(drawable);
+          if (!wsi_chain->wsi->sw) {
+             chain->base.wsi->metal.bind_drawable_to_vkimage(image->base.blit.image,
+                                                             image->drawable);
+@@ -530,6 +555,7 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+
+    for (uint32_t idx = 0; idx < count; idx++) {
+       struct wsi_metal_image *image = &chain->images[indices[idx]];
++      wsi_podish_clear_feedback_drawable(image);
+
+       if (wsi->sw) {
+          /* Directly release drawable */
+@@ -573,6 +599,7 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+    assert(image_index < chain->base.image_count);
+
+    struct wsi_metal_image *image = &chain->images[image_index];
++   wsi_podish_clear_feedback_drawable(image);
+
+    if (wsi_chain->wsi->sw) {
+       wsi_metal_layer_blit_and_present(chain->blit_context,
+@@ -668,6 +695,7 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       struct wsi_metal_image *image = &chain->images[i];
++      wsi_podish_clear_feedback_drawable(image);
+       if (image->drawable) {
+          wsi_metal_release_drawable(image->drawable);
+          image->drawable = NULL;
+@@ -760,6 +788,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+          goto fail_init_images;
+
+       chain->images[i].drawable = NULL;
++      chain->images[i].feedback_drawable = NULL;
+       created_image_count++;
+    }
+
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+index e9473b1..031c3b4 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -36,6 +36,12 @@ wsi_metal_layer_set_hdr_metadata(const CAMetalLayer *metal_layer,
+ CAMetalDrawable *
+ wsi_metal_layer_acquire_drawable(const CAMetalLayer *metal_layer);
+
++VKAPI_ATTR void *VKAPI_CALL
++wsi_podish_get_metal_drawable(VkSwapchainKHR handle, VkImage image);
++
++CAMetalDrawable *
++wsi_podish_retain_drawable(CAMetalDrawable *drawable);
++
+ void
+ wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr);
+
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 67c3e7f..3eec6bc 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -275,6 +275,12 @@ wsi_metal_layer_acquire_drawable(const CAMetalLayer *metal_layer)
+    }
+ }
+
++CAMetalDrawable *
++wsi_podish_retain_drawable(CAMetalDrawable *drawable)
++{
++   return (CAMetalDrawable *)[(id<CAMetalDrawable>)drawable retain];
++}
++
+ void
+ wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr)
+ {

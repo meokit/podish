@@ -164,11 +164,11 @@ public partial class SyscallManager
             }
         }
 
-        public LinuxFile? Remove(int fd)
+        public LinuxFile? Remove(int fd, LinuxFile? expected = null)
         {
             lock (_writers)
             {
-                if (!_slots.TryGetValue(fd, out var slot)) return null;
+                if (!_slots.TryGetValue(fd, out var slot) || expected != null && !ReferenceEquals(slot.File, expected)) return null;
                 Publish(_slots.Remove(fd));
                 return slot.File;
             }
@@ -184,11 +184,11 @@ public partial class SyscallManager
             }
         }
 
-        public List<LinuxFile> ChangeRange(uint first, uint last, bool markCloseOnExec, bool onlyCloseOnExec = false)
+        public IReadOnlyList<LinuxFile> ChangeRange(uint first, uint last, bool markCloseOnExec, bool onlyCloseOnExec = false)
         {
             lock (_writers)
             {
-                List<LinuxFile> retired = [];
+                List<LinuxFile>? retired = null;
                 ImmutableDictionary<int, Slot>.Builder? changed = null;
                 foreach (var (fd, slot) in _slots)
                 {
@@ -201,11 +201,11 @@ public partial class SyscallManager
                     else
                     {
                         changed.Remove(fd);
-                        retired.Add(slot.File);
+                        (retired ??= []).Add(slot.File);
                     }
                 }
                 if (changed != null) Publish(changed.ToImmutable());
-                return retired;
+                return retired ?? (IReadOnlyList<LinuxFile>)Array.Empty<LinuxFile>();
             }
         }
 

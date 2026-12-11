@@ -14,8 +14,8 @@ PODISH_EXPORT void glBlendEquation(GLenum mode) { pg_gl(72, (uint32_t)mode); }
 PODISH_EXPORT void glBlendEquationSeparate(GLenum modeRGB, GLenum modeAlpha) { pg_gl(73, (uint32_t)modeRGB, (uint32_t)modeAlpha); }
 PODISH_EXPORT void glBlendFunc(GLenum sfactor, GLenum dfactor) { pg_gl(74, (uint32_t)sfactor, (uint32_t)dfactor); }
 PODISH_EXPORT void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) { pg_gl(75, (uint32_t)sfactorRGB, (uint32_t)dfactorRGB, (uint32_t)sfactorAlpha, (uint32_t)dfactorAlpha); }
-PODISH_EXPORT void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage) { pg_gl(76, (uint32_t)target, (uint32_t)size, pg_ptr(data), (uint32_t)usage); }
-PODISH_EXPORT void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data) { pg_gl(77, (uint32_t)target, (uint32_t)offset, (uint32_t)size, pg_ptr(data)); }
+PODISH_EXPORT void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage) { pg_gl(76, (uint32_t)target, (pg_arg)size, pg_ptr(data), (uint32_t)usage); }
+PODISH_EXPORT void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data) { pg_gl(77, (uint32_t)target, (pg_arg)offset, (pg_arg)size, pg_ptr(data)); }
 PODISH_EXPORT GLenum glCheckFramebufferStatus(GLenum target) { return (GLenum)pg_gl(78, (uint32_t)target); }
 PODISH_EXPORT void glClear(GLbitfield mask) { pg_gl(79, (uint32_t)mask); }
 PODISH_EXPORT void glClearColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha) { pg_gl(80, pg_float(red), pg_float(green), pg_float(blue), pg_float(alpha)); }
@@ -170,8 +170,8 @@ PODISH_EXPORT void glUniformMatrix4x3fv(GLint location, GLsizei count, GLboolean
 PODISH_EXPORT void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter) { pg_gl(229, (uint32_t)srcX0, (uint32_t)srcY0, (uint32_t)srcX1, (uint32_t)srcY1, (uint32_t)dstX0, (uint32_t)dstY0, (uint32_t)dstX1, (uint32_t)dstY1, (uint32_t)mask, (uint32_t)filter); }
 PODISH_EXPORT void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height) { pg_gl(230, (uint32_t)target, (uint32_t)samples, (uint32_t)internalformat, (uint32_t)width, (uint32_t)height); }
 PODISH_EXPORT void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer) { pg_gl(231, (uint32_t)target, (uint32_t)attachment, (uint32_t)texture, (uint32_t)level, (uint32_t)layer); }
-PODISH_EXPORT void *glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) { uint32_t address = 0; return pg_gl(232, target, offset, length, access, pg_ptr(&address)) == 0 ? (void *)(uintptr_t)address : NULL; }
-PODISH_EXPORT void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length) { pg_gl(233, (uint32_t)target, (uint32_t)offset, (uint32_t)length); }
+PODISH_EXPORT void *glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) { pg_arg address = 0; return pg_gl(232, target, offset, length, access, pg_ptr(&address)) == 0 ? (void *)(uintptr_t)address : NULL; }
+PODISH_EXPORT void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length) { pg_gl(233, (uint32_t)target, (pg_arg)offset, (pg_arg)length); }
 PODISH_EXPORT void glBindVertexArray(GLuint array) { pg_gl(234, (uint32_t)array); }
 PODISH_EXPORT void glDeleteVertexArrays(GLsizei n, const GLuint *arrays) { pg_gl(235, (uint32_t)n, pg_ptr(arrays)); }
 PODISH_EXPORT void glGenVertexArrays(GLsizei n, GLuint *arrays) { pg_gl(236, (uint32_t)n, pg_ptr(arrays)); }
@@ -179,7 +179,7 @@ PODISH_EXPORT GLboolean glIsVertexArray(GLuint array) { return pg_gl(237, (uint3
 PODISH_EXPORT void glGetIntegeri_v(GLenum target, GLuint index, GLint *data) { pg_gl(238, (uint32_t)target, (uint32_t)index, pg_ptr(data)); }
 PODISH_EXPORT void glBeginTransformFeedback(GLenum primitiveMode) { pg_gl(239, (uint32_t)primitiveMode); }
 PODISH_EXPORT void glEndTransformFeedback(void) { pg_gl(240); }
-PODISH_EXPORT void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) { pg_gl(241, (uint32_t)target, (uint32_t)index, (uint32_t)buffer, (uint32_t)offset, (uint32_t)size); }
+PODISH_EXPORT void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) { pg_gl(241, (uint32_t)target, (uint32_t)index, (uint32_t)buffer, (pg_arg)offset, (pg_arg)size); }
 PODISH_EXPORT void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) { pg_gl(242, (uint32_t)target, (uint32_t)index, (uint32_t)buffer); }
 PODISH_EXPORT void glTransformFeedbackVaryings(GLuint program, GLsizei count, const GLchar *const*varyings, GLenum bufferMode) { pg_gl(243, (uint32_t)program, (uint32_t)count, pg_ptr(varyings), (uint32_t)bufferMode); }
 PODISH_EXPORT void glGetTransformFeedbackVarying(GLuint program, GLuint index, GLsizei bufSize, GLsizei *length, GLsizei *size, GLenum *type, GLchar *name) { pg_gl(244, (uint32_t)program, (uint32_t)index, (uint32_t)bufSize, pg_ptr(length), pg_ptr(size), pg_ptr(type), pg_ptr(name)); }
@@ -205,7 +205,7 @@ PODISH_EXPORT void glClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuin
 PODISH_EXPORT void glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat *value) { pg_gl(264, (uint32_t)buffer, (uint32_t)drawbuffer, pg_ptr(value)); }
 PODISH_EXPORT void glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil) { pg_gl(265, (uint32_t)buffer, (uint32_t)drawbuffer, pg_float(depth), (uint32_t)stencil); }
 PODISH_EXPORT const GLubyte *glGetStringi(GLenum name, GLuint index) { return pg_string_index(266, name, index); }
-PODISH_EXPORT void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size) { pg_gl(267, (uint32_t)readTarget, (uint32_t)writeTarget, (uint32_t)readOffset, (uint32_t)writeOffset, (uint32_t)size); }
+PODISH_EXPORT void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size) { pg_gl(267, (uint32_t)readTarget, (uint32_t)writeTarget, (pg_arg)readOffset, (pg_arg)writeOffset, (pg_arg)size); }
 PODISH_EXPORT void glGetUniformIndices(GLuint program, GLsizei uniformCount, const GLchar *const*uniformNames, GLuint *uniformIndices) { pg_gl(268, (uint32_t)program, (uint32_t)uniformCount, pg_ptr(uniformNames), pg_ptr(uniformIndices)); }
 PODISH_EXPORT void glGetActiveUniformsiv(GLuint program, GLsizei uniformCount, const GLuint *uniformIndices, GLenum pname, GLint *params) { pg_gl(269, (uint32_t)program, (uint32_t)uniformCount, pg_ptr(uniformIndices), (uint32_t)pname, pg_ptr(params)); }
 PODISH_EXPORT GLuint glGetUniformBlockIndex(GLuint program, const GLchar *uniformBlockName) { return (GLuint)pg_gl(270, (uint32_t)program, pg_ptr(uniformBlockName)); }

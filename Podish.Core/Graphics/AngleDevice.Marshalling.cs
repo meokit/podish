@@ -2,21 +2,24 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Fiberish.Native;
+using Fiberish.Core;
+using static Podish.Core.Graphics.GlesOp;
+using static Podish.Core.Graphics.GlToken;
 
 namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class AngleDevice
 {
-    private const uint InvalidEnum = 0x0500;
-    private const uint InvalidValue = 0x0501;
-    private const uint InvalidOperation = 0x0502;
-    private const uint ArrayBuffer = 0x8892;
-    private const uint ElementBuffer = 0x8893;
-    private const uint PixelPackBuffer = 0x88EB, PixelUnpackBuffer = 0x88EC;
-    private const uint PixelPackBufferBinding = 0x88ED, PixelUnpackBufferBinding = 0x88EF;
-    private const uint PackAlignment = 0x0D05, UnpackAlignment = 0x0CF5;
+    private const uint InvalidEnum = GL_INVALID_ENUM;
+    private const uint InvalidValue = GL_INVALID_VALUE;
+    private const uint InvalidOperation = GL_INVALID_OPERATION;
+    private const uint ArrayBuffer = GL_ARRAY_BUFFER;
+    private const uint ElementBuffer = GL_ELEMENT_ARRAY_BUFFER;
+    private const uint PixelPackBuffer = GL_PIXEL_PACK_BUFFER, PixelUnpackBuffer = GL_PIXEL_UNPACK_BUFFER;
+    private const uint PixelPackBufferBinding = GL_PIXEL_PACK_BUFFER_BINDING, PixelUnpackBufferBinding = GL_PIXEL_UNPACK_BUFFER_BINDING;
+    private const uint PackAlignment = GL_PACK_ALIGNMENT, UnpackAlignment = GL_UNPACK_ALIGNMENT;
 
-    private readonly record struct Attribute(int Size, uint Type, byte Normalized, int Stride, uint Address, bool Integer);
+    private readonly record struct Attribute(int Size, uint Type, byte Normalized, int Stride, ulong Address, bool Integer);
 
     private nint Gl(string name) => _angle.Gl[Array.IndexOf(GlNames, name)];
 
@@ -47,20 +50,20 @@ internal sealed unsafe partial class AngleDevice
         if ((int)width < 0 || (int)height < 0 || (int)depth < 0) throw new GuestTransferException(Errno.EINVAL);
         var channels = format switch
         {
-            0x1902 or 0x1903 or 0x1906 or 0x1909 or 0x8D94 or 0x84F9 => 1,
-            0x190A or 0x8227 or 0x8228 => 2,
-            0x1907 or 0x8D98 => 3,
-            0x1908 or 0x80E1 or 0x8D99 => 4,
+            GL_DEPTH_COMPONENT or GL_RED or GL_ALPHA or GL_LUMINANCE or GL_RED_INTEGER or GL_DEPTH_STENCIL => 1,
+            GL_LUMINANCE_ALPHA or GL_RG or GL_RG_INTEGER => 2,
+            GL_RGB or GL_RGB_INTEGER => 3,
+            GL_RGBA or GL_BGRA_EXT or GL_RGBA_INTEGER => 4,
             _ => 0,
         };
         var pixelSize = type switch
         {
-            0x1400 or 0x1401 => channels,
-            0x1402 or 0x1403 or 0x140B or 0x8D61 => 2 * channels,
-            0x1404 or 0x1405 or 0x1406 => 4 * channels,
-            0x8033 or 0x8034 or 0x8363 => channels == 0 ? 0 : 2,
-            0x84FA or 0x8368 or 0x8C3B or 0x8C3E => channels == 0 ? 0 : 4,
-            0x8DAD => channels == 0 ? 0 : 8, // FLOAT_32_UNSIGNED_INT_24_8_REV
+            GL_BYTE or GL_UNSIGNED_BYTE => channels,
+            GL_SHORT or GL_UNSIGNED_SHORT or GL_HALF_FLOAT or GL_HALF_FLOAT_OES => 2 * channels,
+            GL_INT or GL_UNSIGNED_INT or GL_FLOAT => 4 * channels,
+            GL_UNSIGNED_SHORT_4_4_4_4 or GL_UNSIGNED_SHORT_5_5_5_1 or GL_UNSIGNED_SHORT_5_6_5 => channels == 0 ? 0 : 2,
+            GL_UNSIGNED_INT_24_8 or GL_UNSIGNED_INT_2_10_10_10_REV or GL_UNSIGNED_INT_10F_11F_11F_REV or GL_UNSIGNED_INT_5_9_9_9_REV => channels == 0 ? 0 : 4,
+            GL_FLOAT_32_UNSIGNED_INT_24_8_REV => channels == 0 ? 0 : 8, // FLOAT_32_UNSIGNED_INT_24_8_REV
             _ => 0,
         };
         if (pixelSize == 0)
@@ -72,13 +75,13 @@ internal sealed unsafe partial class AngleDevice
         var row = Count(width, (uint)pixelSize);
         var align = GetInteger(pack ? PackAlignment : UnpackAlignment);
         var subimage = context.Version >= 3 || (!pack && context.Managed != null);
-        var rowLength = subimage ? GetInteger(pack ? 0x0D02u : 0x0CF2u) : 0;
+        var rowLength = subimage ? GetInteger(pack ? (uint)GL_PACK_ROW_LENGTH : (uint)GL_UNPACK_ROW_LENGTH) : 0;
         var storedRow = rowLength == 0 ? row : Count((uint)rowLength, (uint)pixelSize);
         var stride = (storedRow + align - 1) & -align;
-        var skipRows = subimage ? (uint)GetInteger(pack ? 0x0D03u : 0x0CF3u) : 0;
-        var skipPixels = subimage ? (uint)GetInteger(pack ? 0x0D04u : 0x0CF4u) : 0;
-        var imageHeight = volume ? (uint)GetInteger(0x806E) : 0;
-        var skipImages = volume ? (uint)GetInteger(0x806D) : 0;
+        var skipRows = subimage ? (uint)GetInteger(pack ? (uint)GL_PACK_SKIP_ROWS : (uint)GL_UNPACK_SKIP_ROWS) : 0;
+        var skipPixels = subimage ? (uint)GetInteger(pack ? (uint)GL_PACK_SKIP_PIXELS : (uint)GL_UNPACK_SKIP_PIXELS) : 0;
+        var imageHeight = volume ? (uint)GetInteger(GL_UNPACK_IMAGE_HEIGHT) : 0;
+        var skipImages = volume ? (uint)GetInteger(GL_UNPACK_SKIP_IMAGES) : 0;
         var imageRows = (ulong)(depth - 1 + skipImages) * (imageHeight == 0 ? height : imageHeight);
         if (imageRows > (uint)GuestMemory.MaxTransfer / (uint)stride)
             throw new GuestTransferException(Errno.E2BIG);
@@ -88,13 +91,50 @@ internal sealed unsafe partial class AngleDevice
         return (int)bytes;
     }
 
+    private GuestMemory.PinnedResidentInput? TryBorrowTightTextureInput(Context context, GuestMemory guest,
+        ulong address, int length)
+    {
+        // The byte count alone cannot distinguish all pixel-store layouts.
+        if ((context.Version >= 3 || context.Managed != null) &&
+            (GetInteger(GL_UNPACK_ROW_LENGTH) != 0 || GetInteger(GL_UNPACK_SKIP_ROWS) != 0 ||
+             GetInteger(GL_UNPACK_SKIP_PIXELS) != 0))
+            return null;
+        return guest.TryPinContiguousResidentInput(address, length);
+    }
+
+    private int ReadPixels(Context context, nint proc, GlesArgs a, GuestMemory guest)
+    {
+        var buffered = context.Version >= 3 && GetInteger(PixelPackBufferBinding) != 0;
+        var size = buffered ? 0 : PixelBytes(context, a[2], a[3], 1, a[4], a[5], pack: true);
+        var address = a.Pointer(6);
+        var read = (delegate* unmanaged[Cdecl]<int, int, int, int, uint, uint, void*, void>)proc;
+        if (!buffered && size >= GuestMemory.ResidentInputThreshold)
+        {
+            using var output = guest.TryPinContiguousResidentOutput(address, size);
+            if (output != null)
+            {
+                read((int)a[0], (int)a[1], (int)a[2], (int)a[3], a[4], a[5],
+                    (void*)output.Segments[0].Pointer);
+                return 0;
+            }
+        }
+        var bytes = buffered ? null : guest.Output(address, size);
+        fixed (byte* ptr = bytes)
+        {
+            read((int)a[0], (int)a[1], (int)a[2], (int)a[3], a[4], a[5],
+                buffered ? (void*)(nuint)address : ptr);
+            guest.WriteOutput(address, bytes, size);
+        }
+        return 0;
+    }
+
     private int StateCount(uint name) => name switch
     {
-        0x846D or 0x846E or 0x0B70 or 0x0D3A => 2,
-        0x0C10 or 0x0BA2 or 0x0C22 or 0x0C23 or 0x8005 => 4,
-        0x86A3 => Math.Max(0, GetInteger(0x86A2)), // COMPRESSED_TEXTURE_FORMATS
-        0x8DF8 => Math.Max(0, GetInteger(0x8DF9)), // SHADER_BINARY_FORMATS
-        0x87FF => Math.Max(0, GetInteger(0x87FE)), // PROGRAM_BINARY_FORMATS_OES
+        GL_ALIASED_POINT_SIZE_RANGE or GL_ALIASED_LINE_WIDTH_RANGE or GL_DEPTH_RANGE or GL_MAX_VIEWPORT_DIMS => 2,
+        GL_SCISSOR_BOX or GL_VIEWPORT or GL_COLOR_CLEAR_VALUE or GL_COLOR_WRITEMASK or GL_BLEND_COLOR => 4,
+        GL_COMPRESSED_TEXTURE_FORMATS => Math.Max(0, GetInteger(GL_NUM_COMPRESSED_TEXTURE_FORMATS)), // COMPRESSED_TEXTURE_FORMATS
+        GL_SHADER_BINARY_FORMATS => Math.Max(0, GetInteger(GL_NUM_SHADER_BINARY_FORMATS)), // SHADER_BINARY_FORMATS
+        GL_PROGRAM_BINARY_FORMATS => Math.Max(0, GetInteger(GL_NUM_PROGRAM_BINARY_FORMATS)), // PROGRAM_BINARY_FORMATS_OES
         _ => 1,
     };
 
@@ -104,8 +144,8 @@ internal sealed unsafe partial class AngleDevice
         var getUniform = (delegate* unmanaged[Cdecl]<uint, uint, int, int*, int*, uint*, byte*, void>)Gl("glGetActiveUniform");
         var getLocation = (delegate* unmanaged[Cdecl]<uint, byte*, int>)Gl("glGetUniformLocation");
         int count = 0, maxLength = 0;
-        getProgram(program, 0x8B86, &count);
-        getProgram(program, 0x8B87, &maxLength);
+        getProgram(program, GL_ACTIVE_UNIFORMS, &count);
+        getProgram(program, GL_ACTIVE_UNIFORM_MAX_LENGTH, &maxLength);
         if (location < 0 || count == 0 || maxLength <= 0 || maxLength > 65536) return 1;
         var name = new byte[maxLength + 20];
         fixed (byte* ptr = name)
@@ -117,14 +157,14 @@ internal sealed unsafe partial class AngleDevice
                 getUniform(program, i, maxLength, &length, &elements, &type, ptr);
                 var components = type switch
                 {
-                    0x8B50 or 0x8B53 or 0x8B57 or 0x8DC6 => 2,
-                    0x8B51 or 0x8B54 or 0x8B58 or 0x8DC7 => 3,
-                    0x8B52 or 0x8B55 or 0x8B59 or 0x8B5A or 0x8DC8 => 4,
-                    0x8B65 or 0x8B67 => 6,
-                    0x8B66 or 0x8B69 => 8,
-                    0x8B5B => 9,
-                    0x8B68 or 0x8B6A => 12,
-                    0x8B5C => 16,
+                    GL_FLOAT_VEC2 or GL_INT_VEC2 or GL_BOOL_VEC2 or GL_UNSIGNED_INT_VEC2 => 2,
+                    GL_FLOAT_VEC3 or GL_INT_VEC3 or GL_BOOL_VEC3 or GL_UNSIGNED_INT_VEC3 => 3,
+                    GL_FLOAT_VEC4 or GL_INT_VEC4 or GL_BOOL_VEC4 or GL_FLOAT_MAT2 or GL_UNSIGNED_INT_VEC4 => 4,
+                    GL_FLOAT_MAT2x3 or GL_FLOAT_MAT3x2 => 6,
+                    GL_FLOAT_MAT2x4 or GL_FLOAT_MAT4x2 => 8,
+                    GL_FLOAT_MAT3 => 9,
+                    GL_FLOAT_MAT3x4 or GL_FLOAT_MAT4x3 => 12,
+                    GL_FLOAT_MAT4 => 16,
                     _ => 1,
                 };
                 if (getLocation(program, ptr) == location) return components;
@@ -149,18 +189,18 @@ internal sealed unsafe partial class AngleDevice
         return 1;
     }
 
-    private int PixelStorei(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int PixelStorei(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         var valid = a[0] is PackAlignment or UnpackAlignment ||
-                    ((context.Version >= 3 || context.Managed != null) && a[0] is 0x0CF2 or 0x0CF3 or 0x0CF4) ||
-                    (context.Version >= 3 && a[0] is 0x0D02 or 0x0D03 or 0x0D04 or 0x806D or 0x806E);
+                    ((context.Version >= 3 || context.Managed != null) && a[0] is GL_UNPACK_ROW_LENGTH or GL_UNPACK_SKIP_ROWS or GL_UNPACK_SKIP_PIXELS) ||
+                    (context.Version >= 3 && a[0] is GL_PACK_ROW_LENGTH or GL_PACK_SKIP_ROWS or GL_PACK_SKIP_PIXELS or GL_UNPACK_SKIP_IMAGES or GL_UNPACK_IMAGE_HEIGHT);
         if (!valid)
             return Flag(context, InvalidEnum);
         ((delegate* unmanaged[Cdecl]<uint, int, void>)proc)(a[0], (int)a[1]);
         return 0;
     }
 
-    private static int BindBuffer(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private static int BindBuffer(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         if (context.Version < 3 && a[0] is not (ArrayBuffer or ElementBuffer)) return Flag(context, InvalidEnum);
         ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
@@ -175,16 +215,136 @@ internal sealed unsafe partial class AngleDevice
         "GL_EXT_unpack_subimage\0"u8.ToArray(),
     ];
 
+    // These extensions add formats to existing, generated GL entry points;
+    // do not expose other native extension entry points through this bridge.
+    private byte[][] Extensions(Context context)
+    {
+        if (context.Managed != null) return ManagedExtensions;
+        if (context.ReaderExtensions != null) return context.ReaderExtensions;
+        var names = new List<byte[]>();
+        if (context.LinearReader != null)
+            names.Add("GL_OES_EGL_image_external\0"u8.ToArray());
+        var pointer = ((delegate* unmanaged[Cdecl]<uint, byte*>)Gl("glGetString"))(GL_EXTENSIONS);
+        string? native = Marshal.PtrToStringUTF8((nint)pointer);
+        if (context.LinearReader != null && native != null && native.Split(' ').Contains("GL_OES_rgb8_rgba8"))
+            names.Add("GL_OES_rgb8_rgba8\0"u8.ToArray());
+        // ASTC LDR adds formats to the existing generated image/storage APIs.
+        // Do not advertise HDR or sliced-3D capabilities of the host here.
+        if (_angle.HasQualifiedAstcPboPath && native != null &&
+            native.Split(' ').Contains("GL_KHR_texture_compression_astc_ldr"))
+            names.Add("GL_KHR_texture_compression_astc_ldr\0"u8.ToArray());
+        return context.ReaderExtensions = names.ToArray();
+    }
+
+    private static bool IsAstcLdrFormat(uint format) =>
+        format is >= 0x93b0 and <= 0x93bd or >= 0x93d0 and <= 0x93dd;
+
+    private bool TryFilterLegacyZinkAstc(Context context, uint op, GlesArgs a, GuestMemory guest, out int result)
+    {
+        result = 0;
+        // An explicitly selected legacy host library has no qualified
+        // compressed PBO path. Keep the four uploads and immutable ASTC
+        // calls unavailable, rather than returning fake success.
+        int formatArg = op switch
+        {
+            GlCompressedTexImage2D or GlCompressedTexImage3D or GlTexStorage2D or GlTexStorage3D => 2,
+            GlCompressedTexSubImage2D => 6,
+            GlCompressedTexSubImage3D => 8,
+            _ => -1,
+        };
+        if (formatArg >= 0 && IsAstcLdrFormat(a[formatArg]))
+        {
+            result = Flag(context, InvalidEnum);
+            return true;
+        }
+        if (op is not (GlGetBooleanv or GlGetFloatv or GlGetIntegerv or GlGetInteger64v) ||
+            a[0] is not (GL_NUM_COMPRESSED_TEXTURE_FORMATS or GL_COMPRESSED_TEXTURE_FORMATS))
+            return false;
+
+        // Match the filtered extension string in every GLES state query
+        // representation, preserving all native non-ASTC formats.
+        int count = GetInteger(GL_NUM_COMPRESSED_TEXTURE_FORMATS);
+        if (count < 0 || count > 4096) throw new GuestTransferException(Errno.E2BIG);
+        var formats = new int[count];
+        if (count != 0)
+        {
+            fixed (int* data = formats)
+                ((delegate* unmanaged[Cdecl]<uint, int*, void>)Gl("glGetIntegerv"))(GL_COMPRESSED_TEXTURE_FORMATS, data);
+        }
+        int retained = 0;
+        foreach (int format in formats)
+            if (!IsAstcLdrFormat((uint)format))
+                formats[retained++] = format;
+        ReadOnlySpan<int> values = a[0] == GL_NUM_COMPRESSED_TEXTURE_FORMATS
+            ? new ReadOnlySpan<int>(in retained) : formats.AsSpan(0, retained);
+        switch (op)
+        {
+            case GlGetBooleanv: WriteLegacyFormatValues<byte>(a.Pointer(1), guest, values); break;
+            case GlGetFloatv: WriteLegacyFormatValues<float>(a.Pointer(1), guest, values); break;
+            case GlGetIntegerv: guest.Write(a.Pointer(1), MemoryMarshal.AsBytes(values)); break;
+            case GlGetInteger64v: WriteLegacyFormatValues<long>(a.Pointer(1), guest, values); break;
+        }
+        return true;
+    }
+
+    private static void WriteLegacyFormatValues<T>(ulong address, GuestMemory guest, ReadOnlySpan<int> values)
+        where T : unmanaged, INumberBase<T>
+    {
+        T[] converted = new T[values.Length];
+        for (int i = 0; i < values.Length; i++)
+            converted[i] = T.CreateChecked(typeof(T) == typeof(byte) ? (values[i] != 0 ? 1 : 0) : values[i]);
+        guest.Write(address, MemoryMarshal.AsBytes(converted.AsSpan()));
+    }
+
+    private ReadOnlySpan<byte> ExtensionString(Context context)
+    {
+        if (context.Managed != null) return ManagedExtensionString;
+        return context.ReaderExtensionString ??= System.Text.Encoding.ASCII.GetBytes(
+            string.Join(' ', Extensions(context).Select(name => System.Text.Encoding.ASCII.GetString(name[..^1]))) + '\0');
+    }
+
     private static readonly byte[] ManagedExtensionString = System.Text.Encoding.ASCII.GetBytes(
         string.Join(' ', ManagedExtensions.Select(name => System.Text.Encoding.ASCII.GetString(name[..^1]))) + '\0');
 
-    private static int WriteExtensionCount<T>(Context context, uint address, GuestMemory guest)
+    private static bool IsBridgeState(uint name) => name is GL_MAJOR_VERSION or GL_MINOR_VERSION or GL_NUM_EXTENSIONS;
+
+    private int WriteBridgeState<T>(Context context, uint name, ulong address, GuestMemory guest)
         where T : unmanaged, INumberBase<T>
     {
-        var count = context.Managed == null ? 0 : typeof(T) == typeof(byte) ? 1 : ManagedExtensions.Length;
-        T value = T.CreateChecked(count);
+        if (context.Version < 3) return Flag(context, InvalidEnum);
+        int reported = name switch
+        {
+            GL_MAJOR_VERSION => (int)context.Version,
+            GL_MINOR_VERSION => 0, // GL_MINOR_VERSION: the wire exposes only GLES 3.0
+            _ => Extensions(context).Length,
+        };
+        T value = T.CreateChecked(typeof(T) == typeof(byte) ? (reported != 0 ? 1 : 0) : reported);
         guest.Write(address, MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in value)));
         return 0;
+    }
+
+    // Mesa can return a higher compatible context than was requested.
+    // Only advertise the API actually implemented by the guest bridge.
+    private static ReadOnlySpan<byte> ReportedString(Context context, uint name, byte* pointer)
+    {
+        int length = 0;
+        while (length < 511 && pointer[length] != 0) length++;
+        ReadOnlySpan<byte> text = new(pointer, length);
+        if (name == GL_VERSION)
+        {
+            if (context.Version == 2 && !text.StartsWith("OpenGL ES 2.0"u8))
+                return "OpenGL ES 2.0 Podish bridge"u8;
+            if (context.Version == 3 && !text.StartsWith("OpenGL ES 3.0"u8))
+                return "OpenGL ES 3.0 Podish bridge"u8;
+        }
+        if (name == GL_SHADING_LANGUAGE_VERSION)
+        {
+            if (context.Version == 2 && !text.StartsWith("OpenGL ES GLSL ES 1.0"u8))
+                return "OpenGL ES GLSL ES 1.00 Podish bridge"u8;
+            if (context.Version == 3 && !text.StartsWith("OpenGL ES GLSL ES 3.00"u8))
+                return "OpenGL ES GLSL ES 3.00 Podish bridge"u8;
+        }
+        return text;
     }
 
     private static int UnsupportedGl(Context context, uint op)
@@ -192,58 +352,113 @@ internal sealed unsafe partial class AngleDevice
         Flag(context, InvalidOperation);
         return op switch
         {
-            GlClientWaitSync => 0x911D, // GL_WAIT_FAILED
+            GlClientWaitSync => GL_WAIT_FAILED,
             GlGetStringi => -(int)Errno.EINVAL,
             _ => 0,
         };
     }
 
-    private static int GetString(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private static bool IsStringName(uint name) => name is GL_VENDOR or GL_RENDERER or GL_VERSION or GL_EXTENSIONS or GL_SHADING_LANGUAGE_VERSION;
+
+    // New pointer-return ABI for compiler-free GLES thunks. The legacy
+    // copy-out glGetString/ioctl cases remain unchanged.
+    private int GetGeneratedString(Session session, FiberTask task, uint contextId, Context context,
+        bool indexed, GlesArgs a, GuestMemory guest)
+    {
+        uint name = a[0], index = indexed ? a[1] : 0;
+        ulong output = a.Pointer(2);
+        if (!indexed && !IsStringName(name))
+        {
+            Flag(context, InvalidEnum);
+            return -(int)Errno.EINVAL;
+        }
+        if (indexed && context.Version < 3)
+        {
+            UnsupportedGl(context, GlGetStringi);
+            return -(int)Errno.EINVAL;
+        }
+        if (!session.Strings.TryGet(task, contextId, name, index, indexed, out ulong address))
+        {
+            scoped ReadOnlySpan<byte> text;
+            Span<byte> scratch = stackalloc byte[512];
+            if (indexed)
+            {
+                if (name != GL_EXTENSIONS || index >= Extensions(context).Length)
+                {
+                    Flag(context, name != GL_EXTENSIONS ? InvalidEnum : InvalidValue);
+                    return -(int)Errno.EINVAL;
+                }
+                text = Extensions(context)[index];
+            }
+            else if (name == GL_EXTENSIONS)
+                text = ExtensionString(context);
+            else
+            {
+                var pointer = ((delegate* unmanaged[Cdecl]<uint, byte*>)Gl("glGetString"))(name);
+                if (pointer == null) return -(int)Errno.EINVAL;
+                var reported = ReportedString(context, name, pointer);
+                int length = reported.Length;
+                reported.CopyTo(scratch);
+                scratch[length] = 0;
+                text = scratch[..(length + 1)];
+            }
+            address = session.Strings.Store(task, contextId, name, index, indexed, text);
+            if (address == 0) return -(int)Errno.ENOMEM;
+        }
+        guest.WritePointer(output, address);
+        return 0;
+    }
+
+    private int GetString(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         if (a[2] == 0) return -(int)Errno.EINVAL;
-        if (a[0] == 0x1F03)
+        if (!IsStringName(a[0]))
         {
-            ReadOnlySpan<byte> extensions = context.Managed == null ? "\0"u8 : ManagedExtensionString;
+            Flag(context, InvalidEnum);
+            return -(int)Errno.EINVAL;
+        }
+        if (a[0] == GL_EXTENSIONS)
+        {
+            ReadOnlySpan<byte> extensions = ExtensionString(context);
             if (a[2] < extensions.Length) return -(int)Errno.EINVAL;
-            guest.Write(a[1], extensions);
+            guest.Write(a.Pointer(1), extensions);
             return 0;
         }
         var text = ((delegate* unmanaged[Cdecl]<uint, byte*>)proc)(a[0]);
         if (text == null) return -(int)Errno.EINVAL;
-        var length = 0;
-        var maximum = (int)Math.Min(a[2] - 1, 511);
-        while (length < maximum && text[length] != 0) length++;
-        if ((ulong)a[1] + (uint)length > uint.MaxValue) throw new GuestTransferException(Errno.EFAULT);
-        guest.Write(a[1], new ReadOnlySpan<byte>(text, length));
-        guest.Write(a[1] + (uint)length, "\0"u8);
+        var reported = ReportedString(context, a[0], text);
+        var length = (int)Math.Min(a[2] - 1, (uint)reported.Length);
+        if (a.Pointer(1) > ulong.MaxValue - (uint)length) throw new GuestTransferException(Errno.EFAULT);
+        guest.Write(a.Pointer(1), reported[..length]);
+        guest.Write(a.Pointer(1) + (uint)length, "\0"u8);
         return 0;
     }
 
-    private static int GetStringi(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int GetStringi(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
-        if (a[0] != 0x1F03 || context.Managed == null || a[1] >= ManagedExtensions.Length)
+        if (a[0] != GL_EXTENSIONS || a[1] >= Extensions(context).Length)
         {
-            Flag(context, a[0] != 0x1F03 ? InvalidEnum : InvalidValue);
+            Flag(context, a[0] != GL_EXTENSIONS ? InvalidEnum : InvalidValue);
             return -(int)Errno.EINVAL;
         }
-        var text = ManagedExtensions[a[1]];
+        var text = Extensions(context)[a[1]];
         if (a[3] < text.Length) return -(int)Errno.EINVAL;
-        guest.Write(a[2], text);
+        guest.Write(a.Pointer(2), text);
         return 0;
     }
 
-    private int ShaderSource(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int ShaderSource(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         if (a[1] > 1024) return Flag(context, InvalidValue);
         var count = (int)a[1];
-        Span<uint> addresses = stackalloc uint[count];
+        Span<ulong> addresses = stackalloc ulong[count];
+        guest.ReadPointers(a.Pointer(2), addresses);
         Span<int> lengths = stackalloc int[count];
-        guest.Read(a[2], MemoryMarshal.AsBytes(addresses));
-        if (a[3] == 0) lengths.Fill(-1);
-        else guest.Read(a[3], MemoryMarshal.AsBytes(lengths));
+        if (a.Pointer(3) == 0) lengths.Fill(-1);
+        else guest.Read(a.Pointer(3), MemoryMarshal.AsBytes(lengths));
         var pins = new GCHandle[count];
         var strings = stackalloc nint[count];
-        var segments = context.Managed == null ? null : new byte[count][];
+        var segments = context.ExternalPrograms == null ? null : new byte[count][];
         var total = 0;
         var sourceLength = 0;
         try
@@ -263,7 +478,7 @@ internal sealed unsafe partial class AngleDevice
                 pins[i] = GCHandle.Alloc(text, GCHandleType.Pinned);
                 strings[i] = pins[i].AddrOfPinnedObject();
             }
-            if (context.Managed is { } state && segments != null && IsShader(a[0]))
+            if (context.ExternalPrograms is { } state && segments != null && IsShader(a[0]))
             {
                 var source = new byte[sourceLength];
                 var offset = 0;
@@ -297,25 +512,25 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private int VertexAttribPointer(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
-        VertexAttribPointer(context, proc, a[0], (int)a[1], a[2], (byte)a[3], (int)a[4], a[5], integer: false);
+    private int VertexAttribPointer(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
+        VertexAttribPointer(context, proc, a[0], (int)a[1], a[2], (byte)a[3], (int)a[4], a.Pointer(5), integer: false);
 
-    private int VertexAttribIPointer(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
-        VertexAttribPointer(context, proc, a[0], (int)a[1], a[2], 0, (int)a[3], a[4], integer: true);
+    private int VertexAttribIPointer(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
+        VertexAttribPointer(context, proc, a[0], (int)a[1], a[2], 0, (int)a[3], a.Pointer(4), integer: true);
 
     private int VertexAttribPointer(Context context, nint proc, uint index, int size, uint type,
-        byte normalized, int stride, uint address, bool integer)
+        byte normalized, int stride, ulong address, bool integer)
     {
-        if (index >= GetInteger(0x8869) || size is < 1 or > 4 || stride < 0)
+        if (index >= GetInteger(GL_MAX_VERTEX_ATTRIBS) || size is < 1 or > 4 || stride < 0)
             return Flag(context, InvalidValue);
         if (AttributeTypeSize(type) == 0 ||
-            (context.Version < 3 && type is not (0x1400 or 0x1401 or 0x1402 or 0x1403 or 0x1406 or 0x140C)) ||
-            (integer && type is not (0x1400 or 0x1401 or 0x1402 or 0x1403 or 0x1404 or 0x1405)))
+            (context.Version < 3 && type is not (GL_BYTE or GL_UNSIGNED_BYTE or GL_SHORT or GL_UNSIGNED_SHORT or GL_FLOAT or GL_FIXED)) ||
+            (integer && type is not (GL_BYTE or GL_UNSIGNED_BYTE or GL_SHORT or GL_UNSIGNED_SHORT or GL_INT or GL_UNSIGNED_INT)))
             return Flag(context, InvalidEnum);
-        if (type is 0x8368 or 0x8D9F && size != 4) return Flag(context, InvalidOperation);
+        if (type is GL_UNSIGNED_INT_2_10_10_10_REV or GL_INT_2_10_10_10_REV && size != 4) return Flag(context, InvalidOperation);
 
         var attribute = new Attribute(size, type, normalized, stride, address, integer);
-        var client = GetInteger(0x8894) == 0;
+        var client = GetInteger(GL_ARRAY_BUFFER_BINDING) == 0;
         if (!DefaultVertexArray(context))
         {
             // A non-default VAO never stores client pointers.
@@ -331,21 +546,23 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private int GetVertexAttribPointerv(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int GetVertexAttribPointerv(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         nint pointer = -1;
         ((delegate* unmanaged[Cdecl]<uint, uint, nint*, void>)proc)(a[0], a[1], &pointer);
         if (pointer == -1) return 0;
-        var address = DefaultVertexArray(context) && context.Attributes.TryGetValue(a[0], out var attribute)
-            ? attribute.Address : (uint)pointer;
-        guest.Write(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in address)));
+        ulong address = DefaultVertexArray(context) && context.Attributes.TryGetValue(a[0], out var attribute)
+            ? attribute.Address
+            : GetAttributeInteger(a[0], GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING /* GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */) != 0
+                ? (ulong)(nuint)pointer : 0;
+        guest.WritePointer(a.Pointer(2), address);
         return 0;
     }
 
-    private int DrawArrays(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
+    private int DrawArrays(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
         DrawArrays(context, proc, a[0], (int)a[1], (int)a[2], 1, instanced: false, guest);
 
-    private int DrawArraysInstanced(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
+    private int DrawArraysInstanced(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
         DrawArrays(context, proc, a[0], (int)a[1], (int)a[2], (int)a[3], instanced: true, guest);
 
     private int DrawArrays(Context context, nint proc, uint mode, int first, int count, int instances,
@@ -363,22 +580,31 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private int DrawElements(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
-        DrawElements(context, proc, GlDrawElements, a[0], (int)a[1], a[2], a[3], 1, 0, 0, guest);
+    private int DrawElements(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
+        DrawElements(context, proc, GlDrawElements, a[0], (int)a[1], a[2], a.Pointer(3), 1, 0, 0, guest);
 
-    private int DrawElementsInstanced(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
-        DrawElements(context, proc, GlDrawElementsInstanced, a[0], (int)a[1], a[2], a[3], (int)a[4], 0, 0, guest);
+    private int DrawElementsInstanced(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
+        DrawElements(context, proc, GlDrawElementsInstanced, a[0], (int)a[1], a[2], a.Pointer(3), (int)a[4], 0, 0, guest);
 
-    private int DrawRangeElements(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
-        DrawElements(context, proc, GlDrawRangeElements, a[0], (int)a[3], a[4], a[5], 1, a[1], a[2], guest);
+    private int DrawRangeElements(Context context, nint proc, GlesArgs a, GuestMemory guest)
+    {
+        // The range is a hint for a valid draw; neither ES3 nor ES2
+        // requires drivers to check every index against it. Keep the
+        // end/start validation, guest-memory marshalling and the outer
+        // native reader/writer draw lifetime handling.
+        bool es2 = context.Version == 2;
+        return DrawElements(context, es2 ? Gl("glDrawElements") : proc,
+            es2 ? GlDrawElements : GlDrawRangeElements, a[0], (int)a[3], a[4],
+            a.Pointer(5), 1, a[1], a[2], guest);
+    }
 
     private int DrawElements(Context context, nint proc, int op, uint mode, int count, uint type,
-        uint address, int instances, uint start, uint end, GuestMemory guest)
+        ulong address, int instances, uint start, uint end, GuestMemory guest)
     {
         if (count < 0 || instances < 0 || end < start) return Flag(context, InvalidValue);
-        var elementSize = type switch { 0x1401 => 1, 0x1403 => 2, 0x1405 when context.Version >= 3 => 4, _ => 0 };
+        var elementSize = type switch { GL_UNSIGNED_BYTE => 1, GL_UNSIGNED_SHORT => 2, GL_UNSIGNED_INT when context.Version >= 3 => 4, _ => 0 };
         if (elementSize == 0) return Flag(context, InvalidEnum);
-        var buffered = GetInteger(0x8895) != 0;
+        var buffered = GetInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING) != 0;
         var clientArrays = HasClientArrays(context);
         if (count == 0 || instances == 0 || (buffered && !clientArrays))
         {
@@ -396,7 +622,7 @@ internal sealed unsafe partial class AngleDevice
             var unmap = (delegate* unmanaged[Cdecl]<uint, byte>)
                 (context.Version >= 3 ? Gl("glUnmapBuffer") : _angle.UnmapBuffer);
             if (map == null || unmap == null) return Flag(context, InvalidOperation);
-            var mapped = map(ElementBuffer, (nint)address, length, 0x0001);
+            var mapped = map(ElementBuffer, (nint)address, length, GL_MAP_READ_BIT);
             if (mapped == null) return Flag(context, InvalidOperation);
             try { indices = new ReadOnlySpan<byte>(mapped, length).ToArray(); }
             finally { unmap(ElementBuffer); }
@@ -408,7 +634,7 @@ internal sealed unsafe partial class AngleDevice
         if (clientArrays)
         {
             var restartEnabled = context.Version >= 3 &&
-                ((delegate* unmanaged[Cdecl]<uint, byte>)Gl("glIsEnabled"))(0x8D69) != 0;
+                ((delegate* unmanaged[Cdecl]<uint, byte>)Gl("glIsEnabled"))(GL_PRIMITIVE_RESTART_FIXED_INDEX) != 0;
             var restart = uint.MaxValue >> (32 - elementSize * 8);
             long max = -1;
             for (var i = 0; i < length; i += elementSize)
@@ -451,9 +677,9 @@ internal sealed unsafe partial class AngleDevice
 
     private static int AttributeTypeSize(uint type) => type switch
     {
-        0x1400 or 0x1401 => 1,
-        0x1402 or 0x1403 or 0x140B => 2,
-        0x1404 or 0x1405 or 0x1406 or 0x140C or 0x8368 or 0x8D9F => 4,
+        GL_BYTE or GL_UNSIGNED_BYTE => 1,
+        GL_SHORT or GL_UNSIGNED_SHORT or GL_HALF_FLOAT => 2,
+        GL_INT or GL_UNSIGNED_INT or GL_FLOAT or GL_FIXED or GL_UNSIGNED_INT_2_10_10_10_REV or GL_INT_2_10_10_10_REV => 4,
         _ => 0,
     };
 
@@ -473,11 +699,11 @@ internal sealed unsafe partial class AngleDevice
         return value;
     }
 
-    private bool DefaultVertexArray(Context context) => context.Version < 3 || GetInteger(0x85B5) == 0;
+    private bool DefaultVertexArray(Context context) => context.Version < 3 || GetInteger(GL_VERTEX_ARRAY_BINDING) == 0;
 
     private bool HasClientArrays(Context context) =>
         context.Attributes.Count != 0 && DefaultVertexArray(context) &&
-        context.Attributes.Any(entry => GetAttributeInteger(entry.Key, 0x8622) != 0);
+        context.Attributes.Any(entry => GetAttributeInteger(entry.Key, GL_VERTEX_ATTRIB_ARRAY_ENABLED) != 0);
 
     private List<(uint Index, Attribute Layout, GCHandle Pin)>? ClientArrays(
         Context context, GuestMemory guest, long maxVertex, int count, int instances)
@@ -490,10 +716,10 @@ internal sealed unsafe partial class AngleDevice
         {
             foreach (var (index, attribute) in context.Attributes)
             {
-                if (GetAttributeInteger(index, 0x8622) == 0) continue;
-                var size = attribute.Type is 0x8368 or 0x8D9F ? 4 : attribute.Size * AttributeTypeSize(attribute.Type);
+                if (GetAttributeInteger(index, GL_VERTEX_ATTRIB_ARRAY_ENABLED) == 0) continue;
+                var size = attribute.Type is GL_UNSIGNED_INT_2_10_10_10_REV or GL_INT_2_10_10_10_REV ? 4 : attribute.Size * AttributeTypeSize(attribute.Type);
                 var stride = attribute.Stride == 0 ? size : attribute.Stride;
-                var divisor = context.Version >= 3 ? (uint)GetAttributeInteger(index, 0x88FE) : 0;
+                var divisor = context.Version >= 3 ? (uint)GetAttributeInteger(index, GL_VERTEX_ATTRIB_ARRAY_DIVISOR) : 0;
                 var last = divisor == 0 ? maxVertex : (instances - 1) / divisor;
                 var bytes = last * stride + size;
                 total += bytes;
@@ -516,7 +742,7 @@ internal sealed unsafe partial class AngleDevice
     private void SetClientArrays(List<(uint Index, Attribute Layout, GCHandle Pin)> arrays, bool reset)
     {
         var bind = (delegate* unmanaged[Cdecl]<uint, uint, void>)Gl("glBindBuffer");
-        var previous = (uint)GetInteger(0x8894);
+        var previous = (uint)GetInteger(GL_ARRAY_BUFFER_BINDING);
         if (previous != 0) bind(ArrayBuffer, 0);
         foreach (var (index, layout, pin) in arrays)
             SetAttribute(Gl(layout.Integer ? "glVertexAttribIPointer" : "glVertexAttribPointer"),

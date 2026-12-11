@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk.WebAssembly">
 
     <PropertyGroup>
-        <TargetFramework>net11.0</TargetFramework>
+        <TargetFramework>net12.0</TargetFramework>
         <OutputType>Exe</OutputType>
         <RootNamespace>Podish.Browser</RootNamespace>
         <ImplicitUsings>enable</ImplicitUsings>
@@ -10,12 +10,21 @@
         <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
         <UseMonoRuntime>false</UseMonoRuntime>
         <WasmBuildNative>true</WasmBuildNative>
+        <PublishReadyToRun>true</PublishReadyToRun>
+        <EmccExtraLDFlags>$(EmccExtraLDFlags) -mtail-call</EmccExtraLDFlags>
+        <EmccFlags>$(EmccFlags) -pthread</EmccFlags>
         <WasmInitialHeapSize>536870912</WasmInitialHeapSize>
+        <EmccMaximumHeapSize Condition="'$(EmccMaximumHeapSize)' == ''">4294967296</EmccMaximumHeapSize>
         <EmccStackSize>8MB</EmccStackSize>
         <InvariantGlobalization>true</InvariantGlobalization>
         <PackageId>Podish.Browser</PackageId>
         <PublishTrimmed>true</PublishTrimmed>
         <TrimMode>full</TrimMode>
+        <!-- Qualification probes and the tailnet data plane are opt-in build tools.
+             Release publishes must not export them; see check_release_exports.py.
+             The default and the PODISH_QUALIFICATION constant live in
+             Directory.Build.props so Fiberish.Core compiles the matching P/Invoke
+             declarations under the same switch. -->
     </PropertyGroup>
 
     <PropertyGroup Condition="'$(Configuration)' == 'RelWithDebInfo'">
@@ -35,10 +44,56 @@
 
     <ItemGroup>
         <ProjectReference Include="../Podish.Core/Podish.Core.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
+        <ProjectReference Include="../Podish.Wayland/Podish.Wayland.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
         <ProjectReference Include="../Fiberish.Core/Fiberish.Core.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
         <ProjectReference Include="../Fiberish.X86/Fiberish.X86.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
         <NativeFileReference Include="$(FibercpuWasmNativeDir)/libfibercpu.a"/>
     </ItemGroup>
+
+    <PropertyGroup>
+        <SqliteNativeDir>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', 'obj', 'sqlite-opfs'))</SqliteNativeDir>
+        <EmccExtraLDFlags>$(EmccExtraLDFlags) --js-library &quot;$(MSBuildProjectDirectory)/native/sqlite/opfs_library.js&quot;</EmccExtraLDFlags>
+    </PropertyGroup>
+    <ItemGroup>
+        <NativeFileReference Include="$(SqliteNativeDir)/libsqlite3.a"/>
+        <DirectPInvoke Include="sqlite3"/>
+    </ItemGroup>
+    <Target Name="BuildOpfsSqlite" BeforeTargets="BeforeBuild"
+            Inputs="native/sqlite/CMakeLists.txt;native/sqlite/opfs_vfs.c;$(MSBuildProjectFullPath)" Outputs="$(SqliteNativeDir)/libsqlite3.a">
+        <PropertyGroup>
+            <SqliteNodeSuffix Condition="$([MSBuild]::IsOsPlatform('Windows'))">.exe</SqliteNodeSuffix>
+            <SqliteToolchain>$([MSBuild]::NormalizePath('$(EmscriptenSdkToolsPath)', 'emscripten', 'cmake', 'Modules', 'Platform', 'Emscripten.cmake'))</SqliteToolchain>
+        </PropertyGroup>
+        <ItemGroup>
+            <SqliteEmscriptenEnv Include="DOTNET_EMSCRIPTEN_LLVM_ROOT=$([MSBuild]::NormalizePath('$(EmscriptenSdkToolsPath)', 'bin'))"/>
+            <SqliteEmscriptenEnv Include="DOTNET_EMSCRIPTEN_BINARYEN_ROOT=$(EmscriptenSdkToolsPath)"/>
+            <SqliteEmscriptenEnv Include="DOTNET_EMSCRIPTEN_NODE_JS=$([MSBuild]::NormalizePath('$(EmscriptenNodeToolsPath)', 'bin', 'node$(SqliteNodeSuffix)'))"/>
+            <SqliteEmscriptenEnv Include="EM_CACHE=$(WasmCachePath)"/>
+        </ItemGroup>
+        <Exec Command="cmake -S native/sqlite -B &quot;$(SqliteNativeDir)&quot; -DCMAKE_TOOLCHAIN_FILE=&quot;$(SqliteToolchain)&quot; -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
+              EnvironmentVariables="@(SqliteEmscriptenEnv)"/>
+        <Exec Command="cmake --build &quot;$(SqliteNativeDir)&quot; --config Release" EnvironmentVariables="@(SqliteEmscriptenEnv)"/>
+    </Target>
+
+    <!-- Rust std must be rebuilt with atomics for the shared CoreCLR ABI. -->
+    <PropertyGroup>
+        <NetstackRustToolchain Condition="'$(NetstackRustToolchain)' == ''">stable</NetstackRustToolchain>
+        <NetstackWasmManifest>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '../Fiberish.Netstack/Cargo.toml'))</NetstackWasmManifest>
+        <NetstackQualificationSuffix Condition="'$(PodishQualificationTools)' == 'true'">-qualification</NetstackQualificationSuffix>
+        <NetstackQualificationArg Condition="'$(PodishQualificationTools)' == 'true'">--qualification</NetstackQualificationArg>
+        <NetstackWasmNativeDir>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', 'obj', 'netstack-wasm', '$(NetstackRustToolchain)$(NetstackQualificationSuffix)'))</NetstackWasmNativeDir>
+        <NetstackWasmArchive>$(NetstackWasmNativeDir)/wasm32-unknown-emscripten/release/libfiberish_netstack.a</NetstackWasmArchive>
+    </PropertyGroup>
+    <ItemGroup>
+        <NetstackWasmSource Include="../Fiberish.Netstack/Cargo.toml;../Fiberish.Netstack/Cargo.lock;../Fiberish.Netstack/src/**/*.rs;../Fiberish.Netstack/vendor/boringtun/Cargo.toml;../Fiberish.Netstack/vendor/boringtun/src/**/*.rs"/>
+        <NativeFileReference Include="$(NetstackWasmArchive)"/>
+        <DirectPInvoke Include="fiberish_netstack"/>
+    </ItemGroup>
+    <Target Name="BuildNetstackWasm" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'"
+            Inputs="@(NetstackWasmSource);scripts/build_netstack_wasm.py;$(MSBuildProjectFullPath);$(EmscriptenSdkToolsPath)/emscripten/emcc;$(PodishSharedToolchainRoot)/toolchain-manifest.json"
+            Outputs="$(NetstackWasmArchive)">
+        <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/scripts/build_netstack_wasm.py&quot; --manifest &quot;$(NetstackWasmManifest)&quot; --target-dir &quot;$(NetstackWasmNativeDir)&quot; --toolchain &quot;$(NetstackRustToolchain)&quot; $(NetstackQualificationArg) --emscripten-sdk &quot;$(EmscriptenSdkToolsPath)&quot; --node &quot;$(EmscriptenNodeToolsPath)/bin/node&quot; --cache &quot;$(WasmCachePath)&quot;"/>
+    </Target>
 
     <ItemGroup>
         <TrimmerRootAssembly Include="Podish.Core" RootMode="all"/>
@@ -46,11 +101,18 @@
         <TrimmerRootAssembly Include="Fiberish.X86" RootMode="all"/>
     </ItemGroup>
 
-    <Target Name="FrontendBuild" BeforeTargets="Build"
+    <Target Name="FrontendBuild" BeforeTargets="PrepareForBuild"
             Condition="'$(Configuration)' == 'Release' Or '$(Configuration)' == 'RelWithDebInfo'">
         <Message Importance="high" Text="Building frontend with Vite..."/>
-        <Exec WorkingDirectory="frontend" Command="npm install"/>
+        <Exec WorkingDirectory="frontend" Command="npm ci"/>
         <Exec WorkingDirectory="frontend" Command="npm run build"/>
+        <!-- Vite replaces generated chunks after MSBuild has evaluated Content globs. -->
+        <ItemGroup>
+            <Content Remove="wwwroot/assets/**/*;wwwroot/static-angle-dispatch.mjs*"/>
+            <Content Include="wwwroot/**/*"
+                     Exclude="@(Content);$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder)"
+                     CopyToPublishDirectory="PreserveNewest"/>
+        </ItemGroup>
     </Target>
 
     <Target Name="CleanPublishWwwrootBeforePublish"
@@ -66,4 +128,34 @@
                    Condition="'$(_PublishWwwrootDir)' != '' and '$(_PublishWwwrootDir)' != '$(_ProjectWwwrootDir)' and Exists('$(_PublishWwwrootDir)')"/>
     </Target>
 
+    <!-- Publish is always the qualified shared runtime. Native projects
+         never import these Browser-only checks. -->
+    <Target Name="RequireSharedBrowserToolchain" BeforeTargets="ComputeFilesToPublish">
+        <Error Condition="'$(PodishSharedToolchainRoot)' == ''"
+               Text="Use Podish.Browser/scripts/shared_toolchain.py bootstrap and publish; a stock Wasm SDK cannot publish Podish Browser."/>
+        <Error Condition="'$(PublishReadyToRun)' != 'true' Or '$(PublishReadyToRunComposite)' != 'true' Or '$(WasmEnableWebcil)' != 'true'"
+               Text="Browser publish requires composite shared R2R and WebCIL."/>
+        <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/scripts/shared_toolchain.py&quot; --root &quot;$(PodishSharedToolchainRoot)&quot; verify-msbuild --sdks &quot;$(MSBuildSDKsPath)&quot; --crossgen-pack &quot;$(SharedCrossgen2Pack)&quot; --crossgen &quot;$(Crossgen2Path)&quot; --tasks &quot;$(_WebAssemblySdkTasksAssembly)&quot; --emscripten-sdk &quot;$(EmscriptenSdkToolsPath)&quot; --emscripten-node &quot;$(EmscriptenNodeToolsPath)&quot; --emscripten-python &quot;$(EmscriptenPythonToolsPath)&quot; --runtime-pack &quot;$(MicrosoftNetCoreAppRuntimePackDir)&quot; --targeting-packs &quot;$(NetCoreTargetingPackRoot)&quot;"/>
+    </Target>
+    <Target Name="AuditSharedBrowserPublish" AfterTargets="Publish">
+        <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/scripts/audit_shared_browser.py&quot; &quot;$([MSBuild]::NormalizePath('$(PublishDir)', 'wwwroot'))&quot; --out &quot;$([MSBuild]::NormalizePath('$(PublishDir)', 'browser-abi-manifest.json'))&quot;"/>
+    </Target>
+
+    <!-- The R2R writer must emit shared WebCIL memory imports matching the
+         mandatory shared native runtime. This is a toolchain input, not a
+         selectable transport. -->
+    <Target Name="SelectSharedCrossgen2" BeforeTargets="ResolveReadyToRunCompilers"
+            Condition="'$(PublishReadyToRun)' == 'true'">
+        <Error Condition="'$(SharedCrossgen2Pack)' == '' Or !Exists('$(SharedCrossgen2Pack)')"
+               Text="Podish Browser requires the shared CoreCLR Crossgen2 pack; set SharedCrossgen2Pack to its directory."/>
+        <ItemGroup>
+            <ResolvedCrossgen2Pack Update="@(ResolvedCrossgen2Pack)">
+                <PackageDirectory>$(SharedCrossgen2Pack)</PackageDirectory>
+            </ResolvedCrossgen2Pack>
+        </ItemGroup>
+    </Target>
+
+    <ItemGroup>
+        <WasmOptConfigurationFlags Include="--enable-tail-call"/>
+    </ItemGroup>
 </Project>

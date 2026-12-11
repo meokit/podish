@@ -235,6 +235,30 @@ public class AArch64AddressSpaceTests
         Assert.Equal("sock"u8.ToArray(), ReadUserBytes(env, recvAddress, 4));
     }
 
+    [Theory]
+    [InlineData(LinuxConstants.SO_RCVTIMEO, LinuxConstants.SO_RCVTIMEO_NEW)]
+    [InlineData(LinuxConstants.SO_SNDTIMEO, LinuxConstants.SO_SNDTIMEO_NEW)]
+    public void UnixSocketTimeoutsUse64BitTimevals(int originalOption, int time64Option)
+    {
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        var page = MapHighUserPage(env);
+        var fd = (ulong)Invoke(env, 198, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0);
+        Assert.InRange(fd, 0UL, (ulong)int.MaxValue);
+
+        Span<byte> timeout = stackalloc byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(timeout, 2);
+        BinaryPrimitives.WriteInt64LittleEndian(timeout[8..], 250_000);
+        WriteUserBytes(env, page, timeout);
+        Assert.Equal(0, Invoke(env, 208, fd, LinuxConstants.SOL_SOCKET, (ulong)originalOption, page, 16));
+        Assert.Equal(-(long)Errno.EINVAL,
+            Invoke(env, 208, fd, LinuxConstants.SOL_SOCKET, (ulong)originalOption, page, 8));
+
+        WriteUserBytes(env, page + 32, [16, 0, 0, 0]);
+        Assert.Equal(0, Invoke(env, 209, fd, LinuxConstants.SOL_SOCKET, (ulong)time64Option, page + 16, page + 32));
+        Assert.Equal(timeout.ToArray(), ReadUserBytes(env, page + 16, 16));
+        Assert.Equal(16, BinaryPrimitives.ReadInt32LittleEndian(ReadUserBytes(env, page + 32, 4)));
+    }
+
     private static ulong MapHighUserPage(SyscallTestEnv env)
     {
         const ulong page = (1UL << 37) + 0x1000;

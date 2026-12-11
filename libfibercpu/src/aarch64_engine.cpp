@@ -173,7 +173,7 @@ bool Write(void* opaque, uint64_t address, const void* source, size_t size) {
     return TransferBytes<true>(*static_cast<EmuState*>(opaque), address, const_cast<void*>(source), size);
 }
 
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
 void* ResolveAtomic(void* opaque, uint64_t address, bool read, bool write) {
     auto& engine = *static_cast<EmuState*>(opaque);
     const auto permission =
@@ -319,7 +319,12 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #else
     constexpr bool can_jit_memory = true;
 #endif
-    const bool flat = can_jit_memory && ArmDirectJitEnabled(engine);
+    const bool jit_enabled = can_jit_memory && ArmDirectJitEnabled(engine);
+#if FIBERCPU_AARCH64_WASM_JIT
+    constexpr bool flat = false;
+#else
+    const bool flat = jit_enabled;
+#endif
 #else
     constexpr bool shared_flat = false;
     constexpr bool flat = false;
@@ -334,13 +339,17 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                            LookupCachedBlock,
                            AllocateBlock,
                            CacheBlock};
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
     memory.resolve_atomic = ResolveAtomic;
     memory.trace_atomic = TraceAtomic;
 #endif
 #ifdef ENABLE_TLB_STATS
     memory.stats = &engine.mmu.stats;
     memory.dispatch_stats = &engine.mmu.dispatch_stats;
+#endif
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    memory.hot_profile = engine.arm_hot_profile.get();
+    if (memory.hot_profile) memory.hot_profile->generation = engine.mmu.code_cache().generation;
 #endif
     aarch64::Profile profile{};
 #if FIBERCPU_AARCH64_SMP
@@ -365,7 +374,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #if !FIBERCPU_AARCH64_WASM_JIT
     memory.retain_region_context = flat && ArmDirectRegionEnabled(engine);
 #endif
-    memory.track_jit_entries = flat;
+    memory.track_jit_entries = jit_enabled;
     if (memory.track_jit_entries) {
         memory.observe_hot_block = [](void* opaque, aarch64::detail::BasicBlock& block) {
             ObserveArmDirectHotBlock(*static_cast<EmuState*>(opaque), block);
@@ -388,7 +397,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
     }
 #endif
 #if FIBERCPU_AARCH64_JIT && FIBERCPU_AARCH64_BAKED
-    if (flat && options && options->jit_mode == JitMode::Exact && !options->arm_profile) {
+    if (jit_enabled && options && options->jit_mode == JitMode::Exact && !options->arm_profile) {
         enum class Baking { Full, NoSequences, NoFusions, None };
         static const auto baking = [] {
             const auto* value = std::getenv("FIBERCPU_ARM_FAST_BAKING");
@@ -463,6 +472,9 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #endif
             return aarch64::Run(cpu, memory, slice, profile, mode);
         }();
+#if FIBERCPU_AARCH64_HOT_PROFILE
+        if (memory.hot_profile) memory.hot_profile->retired += result.executed;
+#endif
         remaining -= std::min(remaining, result.executed);
 #if FIBERCPU_AARCH64_SMP
         if constexpr (Cooperative) {
@@ -482,13 +494,29 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
             auto uncached = memory;
             uncached.executable_page = nullptr;
             result = aarch64::Run(cpu, uncached, 1, profile);
+#if FIBERCPU_AARCH64_HOT_PROFILE
+            if (memory.hot_profile) memory.hot_profile->retired += result.executed;
+#endif
             remaining -= result.executed;
         }
         if (engine.status != EmuStatus::Running) break;
         switch (result.reason) {
             case aarch64::Stop::Syscall:
                 cpu.ClearExclusive();
-                if (!engine.hooks.on_interrupt(&engine, 0x80)) engine.status = EmuStatus::Fault;
+                if (engine.syscall_frame_handler) {
+                    X86_SyscallFrame frame{};
+                    frame.pc_after = cpu.pc;
+                    std::copy_n(cpu.x.begin(), 6, frame.arguments);
+                    frame.number = static_cast<uint32_t>(cpu.x[8]);
+                    const bool handled =
+                        engine.syscall_frame_handler(&engine, &frame, engine.syscall_frame_userdata) != 0;
+                    if (!handled)
+                        engine.status = EmuStatus::Fault;
+                    else if (frame.flags & X86_SYSCALL_RESULT_VALID)
+                        cpu.x[0] = frame.result;
+                } else if (!engine.hooks.on_interrupt(&engine, 0x80)) {
+                    engine.status = EmuStatus::Fault;
+                }
                 break;
             case aarch64::Stop::Budget:
                 break;
@@ -552,6 +580,84 @@ int RunCooperativeArmRound(EmuState& state, uint64_t budget, bool shared_memory,
 }
 #endif
 }  // namespace fiberish
+
+int AArch64_DumpHotProfile(EmuState* state, char* buffer, size_t capacity) {
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    if (!state || !buffer || !capacity) return -1;
+    if (!state->arm_hot_profile) state->arm_hot_profile = std::make_shared<fiberish::aarch64::HotProfile>();
+    auto& p = *state->arm_hot_profile;
+    ++p.epoch;
+    std::string output;
+    const auto field = [&](const char* name, uint64_t value) {
+        output += name;
+        output += '=';
+        output += std::to_string(value);
+        output += ' ';
+    };
+    field("retired", p.retired);
+    field("entries", p.entries);
+    field("jit_entries", p.jit_entries);
+    field("decode_hits", p.decode_hits);
+    field("decode_misses", p.decode_misses);
+    field("decode_timing_samples", p.decode_timing_samples);
+    field("decode_sample_ns", p.decode_sample_ns);
+    field("eligible", p.eligible_blocks);
+    field("ineligible", p.ineligible_blocks);
+    field("attempts", p.attempts);
+    field("empty", p.empty);
+    field("denied", p.denied);
+    field("installs", p.installs);
+    field("install_failure", p.install_failure);
+    field("bytes", p.bytes);
+    field("build_ns", p.build_ns);
+    field("denied_build_ns", p.denied_build_ns);
+    field("install_ns", p.install_ns);
+    const auto array = [&](const char* name, const auto& counts) {
+        output += name;
+        output += '=';
+        for (unsigned i = 0; i < counts.size(); ++i) {
+            if (!counts[i]) continue;
+            output += std::to_string(i);
+            output += ':';
+            output += std::to_string(counts[i]);
+            output += ',';
+        }
+        output += ' ';
+    };
+    array("first_samples", p.first_samples);
+    array("jit_first_samples", p.jit_first_samples);
+    array("ineligible_kinds", p.ineligible);
+    array("stops", p.stops);
+    array("empty_stops", p.empty_stops);
+    array("unsupported_prefix", p.unsupported_prefix);
+    auto samples = p.blocks;
+    std::ranges::sort(samples, [](const auto& a, const auto& b) { return a.count - a.error > b.count - b.error; });
+    output += "hot_blocks=";
+    for (unsigned i = 0; i < 12 && samples[i].count; ++i) {
+        const auto& s = samples[i];
+        // decimal PC/hash, estimate/lower bound, observed intervals, cache generations
+        for (uint64_t value :
+             {s.pc, s.hash, s.count, s.count - s.error, uint64_t(s.epochs), s.first_generation, s.last_generation}) {
+            output += std::to_string(value);
+            output += ':';
+        }
+        output += ',';
+    }
+    output += ' ';
+#if FIBERCPU_AARCH64_WASM_JIT
+    output += fiberish::ArmWasmGlobalProfile();
+#endif
+    if (output.size() >= capacity) return -1;
+    std::memcpy(buffer, output.data(), output.size());
+    buffer[output.size()] = 0;
+    return int(output.size());
+#else
+    (void)state;
+    (void)buffer;
+    (void)capacity;
+    return -1;
+#endif
+}
 
 void AArch64_Reset(EmuState* state) {
     state->mmu.enable_arm_address_space();

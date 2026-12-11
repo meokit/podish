@@ -13,6 +13,9 @@ internal static class Program
             return 0;
         }
 
+        if (GetValue(args, "--silkfs-matrix") is { } silkOutput)
+            return SilkFsNativeMatrix.Run(silkOutput);
+
         var filter = GetValue(args, "--filter");
         var category = GetValue(args, "--category");
         var sampleMs = GetIntValue(args, "--sample-ms", 30);
@@ -124,6 +127,7 @@ internal static class Program
                             --no-latency       Skip latency benchmarks.
                             --json <path>      Write results here (default artifacts/benchmarks/<utc>/results.json).
                             --list             List benchmark names without running them.
+                            --silkfs-matrix <new-directory>  Run the native SilkFS storage-mode matrix.
                           """);
     }
 

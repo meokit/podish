@@ -98,8 +98,8 @@ public sealed class JsonFileContainerLogSink : IContainerLogSink
             _writer.BaseStream.WriteByte(10);
         }
 
-        _logger?.LogTrace("Wrote container log entry stream={Stream} bytes={Bytes}",
-            kind == TtyEndpointKind.Stderr ? "stderr" : "stdout", buffer.Length);
+        _logger?.LogTraceDeferred("Wrote container log entry stream={Stream} bytes={Bytes}",
+            $"{(kind == TtyEndpointKind.Stderr ? "stderr" : "stdout")}{buffer.Length}");
     }
 }
 

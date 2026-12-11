@@ -1,0 +1,68 @@
+diff --git a/src/compiler/translator/wgsl/TranslatorWGSL.cpp b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+--- a/src/compiler/translator/wgsl/TranslatorWGSL.cpp
++++ b/src/compiler/translator/wgsl/TranslatorWGSL.cpp
+@@ -41,6 +41,8 @@
+ #include "compiler/translator/tree_util/FindMain.h"
+ #include "compiler/translator/tree_util/IntermNode_util.h"
+ #include "compiler/translator/tree_util/IntermTraverse.h"
++#include "compiler/translator/tree_util/ReplaceVariable.h"
++#include "compiler/translator/tree_util/RunAtTheBeginningOfShader.h"
+ #include "compiler/translator/tree_util/RunAtTheEndOfShader.h"
+ #include "compiler/translator/util.h"
+ #include "compiler/translator/wgsl/OutputUniformBlocks.h"
+@@ -2636,6 +2638,36 @@
+     WriteWgslType(mSink, type, {});
+ }
+ 
++// WebGPU position uses the physical origin. Match the logical GLES coordinates
++// when ANGLE flips the framebuffer, leaving z and w unchanged.
++[[nodiscard]] bool InsertFragCoordCorrection(TCompiler *compiler,
++                                             TIntermBlock *root,
++                                             const DriverUniform &driverUniforms)
++{
++    TSymbolTable &symbols = compiler->getSymbolTable();
++    const auto *fragCoord = static_cast<const TVariable *>(
++        symbols.findBuiltIn(ImmutableString("gl_FragCoord"), compiler->getShaderVersion()));
++    auto *corrected = new TVariable(&symbols, ImmutableString("correctedFragCoord"),
++                                    StaticType::GetForVec<EbtFloat, EbpHigh>(EvqGlobal, 4),
++                                    SymbolType::AngleInternal);
++    DeclareGlobalVariable(root, corrected);
++    if (!ReplaceVariable(compiler, root, fragCoord, corrected))
++    {
++        return false;
++    }
++
++    auto *coordinate = new TIntermSymbol(fragCoord);
++    auto *pivot = driverUniforms.getHalfRenderArea();
++    auto *relative = new TIntermBinary(EOpSub, new TIntermSwizzle(coordinate, {0, 1}), pivot);
++    auto *flipped = new TIntermBinary(
++        EOpMul, relative, driverUniforms.getFlipXY(&symbols, DriverUniformFlip::Fragment));
++    TIntermSequence parts = {new TIntermBinary(EOpAdd, flipped, pivot->deepCopy()),
++                             new TIntermSwizzle(coordinate->deepCopy(), {2, 3})};
++    auto *converted = TIntermAggregate::CreateConstructor(corrected->getType(), &parts);
++    return RunAtTheBeginningOfShader(
++        compiler, root, new TIntermBinary(EOpAssign, new TIntermSymbol(corrected), converted));
++}
++
+ // Unlike Vulkan having auto viewport flipping extension, in WGPU we have to flip gl_Position.y
+ // manually.
+ // This operation performs flipping the gl_Position.y using this expression:
+@@ -2773,6 +2805,18 @@
+         }
+     }
+ 
++    if (getShaderType() == GL_FRAGMENT_SHADER)
++    {
++        for (const ShaderVariable &varying : getInputVaryings())
++        {
++            if (varying.name == "gl_FragCoord" &&
++                !InsertFragCoordCorrection(this, root, driverUniforms))
++            {
++                return false;
++            }
++        }
++    }
++
+     // Samplers are legal as function parameters, but samplers within structs or arrays are not
+     // allowed in WGSL
+     // (https://www.w3.org/TR/WGSL/#function-call-expr:~:text=A%20function%20parameter,a%20sampler%20type).

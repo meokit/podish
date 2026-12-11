@@ -1,0 +1,81 @@
+diff --git a/server/Controllers.cpp b/server/Controllers.cpp
+index c07f1b8..f1dc0ca 100644
+--- a/server/Controllers.cpp
++++ b/server/Controllers.cpp
+@@ -273,20 +273,17 @@ void Controllers::initIptablesRules() {
+     gLog.info("Setting up StrictController hooks: %" PRId64 "us", s.getTimeAndResetUs());
+ }
+ 
+-void Controllers::init() {
+-    initIptablesRules();
+-    Stopwatch s;
+-
+-    if (int ret = bandwidthCtrl.enableBandwidthControl()) {
+-        gLog.error("Failed to initialize BandwidthController (%s)", strerror(-ret));
+-        // A failure to init almost definitely means that iptables failed to load
+-        // our static ruleset, which then basically means network accounting will not work.
+-        // As such simply exit netd.  This may crash loop the system, but by failing
+-        // to bootup we will trigger rollback and thus this offers us protection against
+-        // a mainline update breaking things.
++void Controllers::init(bool enableKernelPacketFilter) {
++    if (enableKernelPacketFilter) {
++        initIptablesRules();
++        Stopwatch s;
++        if (int ret = bandwidthCtrl.enableBandwidthControl()) {
++            gLog.error("Failed to initialize BandwidthController (%s)", strerror(-ret));
++        }
++        gLog.info("Enabling bandwidth control: %" PRId64 "us", s.getTimeAndResetUs());
+     }
+-    gLog.info("Enabling bandwidth control: %" PRId64 "us", s.getTimeAndResetUs());
+ 
++    Stopwatch s;
+     if (int ret = RouteController::Init(NetworkController::LOCAL_NET_ID)) {
+         gLog.error("Failed to initialize RouteController (%s)", strerror(-ret));
+     }
+diff --git a/server/Controllers.h b/server/Controllers.h
+index 8b51ddf..685fc5e 100644
+--- a/server/Controllers.h
++++ b/server/Controllers.h
+@@ -52,7 +52,7 @@ class Controllers {
+     XfrmController xfrmCtrl;
+     TcpSocketMonitor tcpSocketMonitor;
+ 
+-    void init();
++    void init(bool enableKernelPacketFilter);
+ 
+   private:
+     friend class ControllersTest;
+diff --git a/server/main.cpp b/server/main.cpp
+index 50cd67c..f668d28 100644
+--- a/server/main.cpp
++++ b/server/main.cpp
+@@ -127,8 +127,9 @@ int main() {
+         gLog.info("setCloseOnExec(%s)", sock);
+     }
+ 
+-    // Podish has no cgroup-attached BPF programs for network accounting.
+-    if (!android::base::GetBoolProperty("ro.boot.podish", false)) {
++    // Podish provides guest networking without kernel BPF or netfilter.
++    const bool enableKernelPacketFilter = !android::base::GetBoolProperty("ro.boot.podish", false);
++    if (enableKernelPacketFilter) {
+         std::string cg2_path;
+         if (!CgroupGetControllerPath(CGROUPV2_CONTROLLER_NAME, &cg2_path)) {
+             ALOGE("Failed to find cgroup v2 root %s", strerror(errno));
+@@ -149,7 +150,7 @@ int main() {
+     gLog.info("NetlinkManager instanced");
+ 
+     gCtls = new android::net::Controllers();
+-    gCtls->init();
++    gCtls->init(enableKernelPacketFilter);
+ 
+     if (nm->start()) {
+         ALOGE("Unable to start NetlinkManager (%s)", strerror(errno));
+@@ -157,7 +158,7 @@ int main() {
+     }
+ 
+     std::unique_ptr<NFLogListener> logListener;
+-    {
++    if (enableKernelPacketFilter) {
+         auto result = makeNFLogListener();
+         if (!isOk(result)) {
+             ALOGE("Unable to create NFLogListener: %s", toString(result).c_str());

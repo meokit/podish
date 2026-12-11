@@ -1,0 +1,32 @@
+diff --git a/services/core/java/com/android/server/am/ProcessList.java b/services/core/java/com/android/server/am/ProcessList.java
+index 8c9373b..0ef5b34 100644
+--- a/services/core/java/com/android/server/am/ProcessList.java
++++ b/services/core/java/com/android/server/am/ProcessList.java
+@@ -357,6 +357,8 @@ public final class ProcessList {
+
+     // lmkd reconnect delay in msecs
+     private static final long LMKD_RECONNECT_DELAY_MS = 1000;
++    // The lightweight Podish guest runs without a low memory killer daemon.
++    private static final boolean LMKD_ENABLED = !SystemProperties.getBoolean("ro.boot.podish", false);
+
+     /**
+      * Apps have no access to the private data directories of any other app, even if the other
+@@ -719,7 +721,7 @@ public final class ProcessList {
+                     Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
+                     break;
+                 case LMKD_RECONNECT_MSG:
+-                    if (!sLmkdConnection.connect()) {
++                    if (LMKD_ENABLED && !sLmkdConnection.connect()) {
+                         Slog.i(TAG, "Failed to connect to lmkd, retry after " +
+                                 LMKD_RECONNECT_DELAY_MS + " ms");
+                         // retry after LMKD_RECONNECT_DELAY_MS
+@@ -1482,6 +1484,9 @@ public final class ProcessList {
+     }
+
+     private static boolean writeLmkd(ByteBuffer buf, ByteBuffer repl) {
++        if (!LMKD_ENABLED) {
++            return false;
++        }
+         if (!sLmkdConnection.isConnected()) {
+             // try to connect immediately and then keep retrying
+             sKillHandler.sendMessage(

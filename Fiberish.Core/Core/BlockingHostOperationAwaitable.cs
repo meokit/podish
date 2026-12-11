@@ -130,7 +130,7 @@ internal sealed class BlockingHostOperationState
         }
         catch (Exception ex)
         {
-            Logger.LogDebug(ex, "Blocking host operation {OperationName} failed", _operationName);
+            Logger.LogDebugDeferred(ex, "Blocking host operation {OperationName} failed", $"{_operationName}");
             Volatile.Write(ref _result, -(int)Errno.EIO);
         }
 

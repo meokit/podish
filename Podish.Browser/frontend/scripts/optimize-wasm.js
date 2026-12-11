@@ -7,7 +7,7 @@ import {fileURLToPath} from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '../../');
-const DEFAULT_FRAMEWORK_DIR = path.join(PROJECT_ROOT, 'bin/Release/net11.0/publish/wwwroot/_framework');
+const DEFAULT_FRAMEWORK_DIR = path.join(PROJECT_ROOT, 'bin/Release/net12.0/publish/wwwroot/_framework');
 
 function parseArgs(argv) {
     const options = {
@@ -102,6 +102,7 @@ function findWasmOpt(explicitPath) {
         if (pathResult)
             candidates.push(pathResult);
     } catch {
+        // Optional lookup or cleanup failed; continue with the other candidates.
     }
 
     candidates.push('/opt/homebrew/Cellar/emscripten/5.0.4/libexec/binaryen/bin/wasm-opt');
@@ -116,6 +117,7 @@ function findWasmOpt(explicitPath) {
             if (match)
                 candidates.push(match);
         } catch {
+            // Continue looking in other SDK locations.
         }
     }
 
@@ -297,6 +299,7 @@ try {
         if (fileExists(outputPath))
             fs.unlinkSync(outputPath);
     } catch {
+        // Optional lookup or cleanup failed; continue with the other candidates.
     }
     console.error(`Wasm post-process failed: ${error.message}`);
     process.exit(1);

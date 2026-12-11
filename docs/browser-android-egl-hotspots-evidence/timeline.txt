@@ -1,0 +1,90 @@
+=== profile-run ===
+T+15.573 CONSOLE warning [18:38:07.463] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+T+21.654 CONSOLE warning [boot profile modules] {"count":18150,"bytes":14544678,"ms":276.7749956846237,"last":5}
+T+22.712 CONSOLE warning [18:38:14.603] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+T+27.162 CONSOLE warning [18:38:19.052] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=1608.56 before=0x30f3 wait=0x30f5 elapsed_ms=2009.08 after=0x30f3
+T+29.175 CONSOLE warning [18:38:21.065] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 second_wait=0x30f5 elapsed_ms=2012.50 after=0x30f3
+T+36.539 CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+37.193 CONSOLE warning [18:38:29.083] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 followthrough_wait=0x30f5 elapsed_ms=8017.64 after=0x30f3
+T+37.193 CONSOLE warning [18:38:29.083] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: FAIL line=126 egl=0x3000 gl=0
+T+37.367 CONSOLE warning [18:38:29.257] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 90) exited with status 1 oneshot service took 26.415001 seconds in background
+T+40s HOST interval=20.24s renderer_cpu=22.36s chrome_cpu=25.12s renderer_rss=1785167872 chrome_rss=2219130880 ranges=371 requested_bytes=56754176 aggregate_response_ms=523.4
+T+80s HOST interval=20.11s renderer_cpu=21.19s chrome_cpu=22.27s renderer_rss=1780383744 chrome_rss=2215084032 ranges=7 requested_bytes=1310720 aggregate_response_ms=6.6
+T+87.497 CONSOLE warning [boot profile modules] {"count":18270,"bytes":14616940,"ms":279.0649951696396,"last":21437.349999904633}
+RESULT first_frame_seconds=38 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.
+=== fair-run ===
+T+20.220 CONSOLE warning [boot profile modules] {"count":653188,"bytes":619370968,"ms":6047.5799968242645,"last":5.189999938011169}
+T+40.220 CONSOLE warning [boot profile modules] {"count":1397805,"bytes":1353829800,"ms":13307.259993195534,"last":20005.21500003338}
+T+40s HOST interval=20.04s renderer_cpu=24.50s chrome_cpu=34.89s renderer_rss=1821556736 chrome_rss=2239381504 ranges=63 requested_bytes=9306112 aggregate_response_ms=72.0
+T+45.509 CONSOLE warning [18:42:32.881] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+T+60.250 CONSOLE warning [boot profile modules] {"count":2093613,"bytes":1996814960,"ms":19715.284994721413,"last":40005.23000001907}
+T+64.868 CONSOLE warning [18:42:52.240] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+T+74.997 CONSOLE warning [18:43:02.368] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=5941.00 before=0x30f3 wait=0x30f5 elapsed_ms=2062.41 after=0x30f3
+T+77.063 CONSOLE warning [18:43:04.434] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 second_wait=0x30f5 elapsed_ms=2065.55 after=0x30f3
+T+80.252 CONSOLE warning [boot profile modules] {"count":2848356,"bytes":2613370881,"ms":26133.800032138824,"last":60034.43499994278}
+T+80s HOST interval=20.04s renderer_cpu=24.17s chrome_cpu=34.10s renderer_rss=2415886336 chrome_rss=2841837568 ranges=73 requested_bytes=11927552 aggregate_response_ms=90.7
+T+85.066 CONSOLE warning [18:43:12.437] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 followthrough_wait=0x30f5 elapsed_ms=8002.51 after=0x30f3
+T+85.066 CONSOLE warning [18:43:12.438] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: FAIL line=126 egl=0x3000 gl=0
+T+85.315 CONSOLE warning [18:43:12.686] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 90) exited with status 1 oneshot service took 55.900002 seconds in background
+RESULT first_frame_seconds=None final_status=Session started · waiting for display guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.
+=== heat-run ===
+T+18.200 CONSOLE warning [18:44:48.460] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+T+20.223 CONSOLE warning [boot profile modules] {"count":170059,"bytes":180169944,"ms":1971.279996752739,"last":5.235000014305115}
+T+27.091 CONSOLE warning [18:44:57.351] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+T+33.003 CONSOLE warning [18:45:03.263] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=2633.67 before=0x30f3 wait=0x30f5 elapsed_ms=2013.11 after=0x30f3
+T+35.014 CONSOLE warning [18:45:05.274] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 second_wait=0x30f5 elapsed_ms=2010.42 after=0x30f3
+T+40.225 CONSOLE warning [boot profile modules] {"count":376604,"bytes":353175336,"ms":3991.115007042885,"last":20005.37999999523}
+T+40s HOST interval=20.05s renderer_cpu=24.12s chrome_cpu=30.75s renderer_rss=1822130176 chrome_rss=2247868416 ranges=347 requested_bytes=55050240 aggregate_response_ms=465.0
+T+43.041 CONSOLE warning [18:45:13.300] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 followthrough_wait=0x30f5 elapsed_ms=8025.52 after=0x30f3
+T+43.042 CONSOLE warning [18:45:13.300] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: FAIL line=126 egl=0x3000 gl=0
+T+43.345 CONSOLE warning [18:45:13.605] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 91) exited with status 1 oneshot service took 30.868000 seconds in background
+T+47.189 CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+60.225 CONSOLE warning [boot profile modules] {"count":608752,"bytes":563518930,"ms":6507.3699942827225,"last":40007.5}
+T+80.229 CONSOLE warning [boot profile modules] {"count":712060,"bytes":650631068,"ms":7556.530007719994,"last":60007.72000002861}
+T+80s HOST interval=20.13s renderer_cpu=21.49s chrome_cpu=23.64s renderer_rss=2055831552 chrome_rss=2492366848 ranges=0 requested_bytes=0 aggregate_response_ms=0.0
+RESULT first_frame_seconds=48 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.
+=== preflight-run ===
+T+14.655 CONSOLE warning [18:47:56.277] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+T+20.682 CONSOLE warning [boot profile modules] {"count":18092,"bytes":14503964,"ms":281.24000787734985,"last":5.140000104904175}
+T+21.707 CONSOLE warning [18:48:03.329] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+T+26.215 CONSOLE warning [18:48:07.837] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=1769.10 before=0x30f3 wait=0x30f5 elapsed_ms=2010.40 after=0x30f3
+T+28.226 CONSOLE warning [18:48:09.848] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 second_wait=0x30f5 elapsed_ms=2010.30 after=0x30f3
+T+35.209 CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+36.242 CONSOLE warning [18:48:17.864] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 followthrough_wait=0x30f5 elapsed_ms=8016.16 after=0x30f3
+T+36.242 CONSOLE warning [18:48:17.864] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: FAIL line=126 egl=0x3000 gl=0
+T+36.447 CONSOLE warning [18:48:18.069] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 89) exited with status 1 oneshot service took 25.924999 seconds in background
+T+40s HOST interval=20.23s renderer_cpu=22.04s chrome_cpu=24.29s renderer_rss=1791852544 chrome_rss=2226929664 ranges=245 requested_bytes=38928384 aggregate_response_ms=310.7
+T+46.466 CONSOLE warning [boot profile modules] {"count":18201,"bytes":14571506,"ms":283.2600076198578,"last":20492.145000100136}
+T+76.529 CONSOLE warning [boot profile modules] {"count":18202,"bytes":14571695,"ms":283.3000075817108,"last":46277.12000000477}
+T+80s HOST interval=20.13s renderer_cpu=21.21s chrome_cpu=22.31s renderer_rss=1782759424 chrome_rss=2217607168 ranges=6 requested_bytes=1048576 aggregate_response_ms=5.3
+RESULT first_frame_seconds=36 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.
+=== profile-base-repeat ===
+T+15.516 CONSOLE warning [18:50:02.175] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+T+21.756 CONSOLE warning [boot profile modules] {"count":18089,"bytes":14500835,"ms":282.1500086784363,"last":5.115000009536743}
+T+22.837 CONSOLE warning [18:50:09.496] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+T+27.891 CONSOLE warning [18:50:14.550] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=2067.78 before=0x30f3 wait=0x30f5 elapsed_ms=2009.53 after=0x30f3
+T+29.902 CONSOLE warning [18:50:16.561] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 second_wait=0x30f5 elapsed_ms=2011.04 after=0x30f3
+T+37.282 CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+37.927 CONSOLE warning [18:50:24.584] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 followthrough_wait=0x30f5 elapsed_ms=8022.48 after=0x30f3
+T+37.927 CONSOLE warning [18:50:24.584] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: FAIL line=126 egl=0x3000 gl=0
+T+38.160 CONSOLE warning [18:50:24.819] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 90) exited with status 1 oneshot service took 27.125999 seconds in background
+T+40s HOST interval=20.24s renderer_cpu=22.44s chrome_cpu=25.29s renderer_rss=1744502784 chrome_rss=2180055040 ranges=327 requested_bytes=52297728 aggregate_response_ms=422.6
+RESULT first_frame_seconds=38 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.
+=== profile-preflight-repeat ===
+T+14.789 CONSOLE warning [18:50:56.477] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+T+20.736 CONSOLE warning [boot profile modules] {"count":18064,"bytes":14478986,"ms":280.93500876426697,"last":5.120000004768372}
+T+21.744 CONSOLE warning [18:51:03.432] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+T+26.068 CONSOLE warning [18:51:07.756] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=1604.60 before=0x30f3 wait=0x30f5 elapsed_ms=2008.80 after=0x30f3
+T+28.080 CONSOLE warning [18:51:09.768] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 second_wait=0x30f5 elapsed_ms=2011.99 after=0x30f3
+T+34.865 CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+36.133 CONSOLE warning [18:51:17.821] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 followthrough_wait=0x30f5 elapsed_ms=8023.47 after=0x30f3
+T+36.133 CONSOLE warning [18:51:17.821] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: FAIL line=126 egl=0x3000 gl=0
+T+36.403 CONSOLE warning [18:51:18.091] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 90) exited with status 1 oneshot service took 25.846001 seconds in background
+T+40s HOST interval=20.27s renderer_cpu=22.26s chrome_cpu=24.70s renderer_rss=1778565120 chrome_rss=2212233216 ranges=226 requested_bytes=36700160 aggregate_response_ms=275.9
+RESULT first_frame_seconds=36 final_status=First frame received guest_boot_completed_seconds=None guest_launcher_displayed_seconds=None
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.

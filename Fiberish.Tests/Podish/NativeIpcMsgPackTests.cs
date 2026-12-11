@@ -28,7 +28,7 @@ public class NativeIpcMsgPackTests
         using var harness = NativeIpcHarness.Create("info");
         var marker = "ipc-log-" + Guid.NewGuid().ToString("N");
 
-        harness.Context.Context.LoggerFactory.CreateLogger("native-ipc-test").LogInformation("{Marker}", marker);
+        harness.Context.Context.LoggerFactory.CreateLogger("native-ipc-test").LogInformationDeferred("{Marker}", $"{marker}");
 
         for (var i = 0; i < 20; i++)
         {

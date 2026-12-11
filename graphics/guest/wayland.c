@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -56,6 +57,32 @@ static const struct wl_message dmabuf_events[] = {
 static const struct wl_interface dmabuf_interface = {"zwp_linux_dmabuf_v1", 3, 2, dmabuf_requests, 2, dmabuf_events};
 static const uint32_t xrgb8888 = 0x34325258u;
 
+/* Shared Stage 7b allocator and the explicit-sync protocol. Only the
+ * native-window callbacks and Wayland client stay in guest code. */
+#define PG_GPU_VERSION 0x8004b800u
+#define PG_GPU_ALIGN 0x8004b802u
+#define PG_GPU_ALLOC 0xc010b801u
+struct linear_alloc {
+    uint64_t size;
+    uint32_t flags;
+    int32_t fd;
+};
+_Static_assert(sizeof(struct linear_alloc) == 16, "shared GPU ABI");
+static const struct wl_message surface_sync_requests[] = {
+    {"destroy", "", NULL},
+    {"set_acquire_fence", "h", NULL},
+    {"get_release", "n", NULL},
+};
+static const struct wl_interface surface_sync_interface = {
+    "zwp_linux_surface_synchronization_v1", 1, 3, surface_sync_requests, 0, NULL};
+static const struct wl_interface* get_sync_types[] = {&surface_sync_interface, NULL};
+static const struct wl_message explicit_sync_requests[] = {
+    {"destroy", "", NULL},
+    {"get_synchronization", "no", get_sync_types},
+};
+static const struct wl_interface explicit_sync_interface = {
+    "zwp_linux_explicit_synchronization_v1", 1, 2, explicit_sync_requests, 0, NULL};
+
 /* Resolve Wayland only when creating a Wayland surface. fbdev has no Wayland dependency. */
 static struct {
     struct wl_proxy* (*marshal)(struct wl_proxy*, uint32_t, const struct wl_interface*, uint32_t version,
@@ -71,7 +98,7 @@ static struct {
     int (*roundtrip)(struct wl_display*, struct wl_event_queue*);
     int (*dispatch)(struct wl_display*, struct wl_event_queue*);
     int (*flush)(struct wl_display*);
-    const struct wl_interface *registry, *shm, *pool, *buffer;
+    const struct wl_interface *registry, *shm, *pool, *buffer, *surface;
     int ready;
 } wl;
 
@@ -103,8 +130,10 @@ static void load_wayland(void) {
     LOAD(shm, "wl_shm_interface");
     LOAD(pool, "wl_shm_pool_interface");
     LOAD(buffer, "wl_buffer_interface");
+    LOAD(surface, "wl_surface_interface");
 #undef LOAD
     buffer_type[0] = wl.buffer;
+    get_sync_types[1] = wl.surface;
     wl.ready = 1;
     return;
 fail:
@@ -129,6 +158,10 @@ struct pg_wayland {
     struct wl_proxy* surface;
     struct wl_proxy* shm;
     struct wl_proxy* dmabuf;
+    struct wl_proxy* explicit_sync;
+    struct wl_proxy* surface_sync;
+    int linear;
+    uint32_t alignment;
     int render_fd;
     int has_xrgb_dmabuf;
     struct slot slots[GPU_SLOTS];
@@ -144,7 +177,7 @@ static void dmabuf_format(void* data, struct wl_proxy* dmabuf, uint32_t format) 
 static void dmabuf_modifier(void* data, struct wl_proxy* dmabuf, uint32_t format, uint32_t high, uint32_t low) {
     (void)dmabuf;
     struct pg_wayland* window = data;
-    if (format == xrgb8888 && ((uint64_t)high << 32 | low) == DRM_FORMAT_MOD_INVALID)
+    if (format == xrgb8888 && ((uint64_t)high << 32 | low) == (window->linear ? 0 : DRM_FORMAT_MOD_INVALID))
         window->has_xrgb_dmabuf = 1;
 }
 
@@ -157,6 +190,10 @@ static void global(void* data, struct wl_proxy* registry, uint32_t name, const c
     struct pg_wayland* window = data;
     if (!window->shm && strcmp(interface, "wl_shm") == 0)
         window->shm = wl.marshal(registry, 0, wl.shm, 1, 0, name, "wl_shm", 1u, NULL);
+    if (window->linear && !window->explicit_sync && version >= 1 &&
+        strcmp(interface, explicit_sync_interface.name) == 0)
+        window->explicit_sync =
+            wl.marshal(registry, 0, &explicit_sync_interface, 1, 0, name, explicit_sync_interface.name, 1u, NULL);
     if (window->render_fd >= 0 && !window->dmabuf && version >= 3 && strcmp(interface, dmabuf_interface.name) == 0) {
         window->dmabuf = wl.marshal(registry, 0, &dmabuf_interface, 3, 0, name, dmabuf_interface.name, 3u, NULL);
         if (window->dmabuf)
@@ -188,7 +225,7 @@ static void destroyed(void* data) {
     window->window = NULL;
 }
 
-struct pg_wayland* pg_wayland_create(void* display, struct wl_egl_window* native) {
+struct pg_wayland* pg_wayland_create(void* display, struct wl_egl_window* native, int linear) {
     if (!display || !native || native->version != WL_EGL_WINDOW_VERSION || !native->surface || native->driver_private)
         return NULL;
 
@@ -199,9 +236,15 @@ struct pg_wayland* pg_wayland_create(void* display, struct wl_egl_window* native
     if (!window)
         return NULL;
     window->display = display;
-    window->render_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    window->linear = linear;
+    window->render_fd = open(linear ? "/dev/podish-gpu" : "/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     uint32_t caps = 0;
-    if (window->render_fd >= 0 && (ioctl(window->render_fd, DRM_QUERY_GPU, &caps) < 0 || !(caps & 2))) {
+    if (linear) {
+        if (window->render_fd < 0 || ioctl(window->render_fd, PG_GPU_VERSION, &caps) < 0 || caps != 1 ||
+            ioctl(window->render_fd, PG_GPU_ALIGN, &window->alignment) < 0 || !window->alignment ||
+            (window->alignment & (window->alignment - 1)))
+            goto fail;
+    } else if (window->render_fd >= 0 && (ioctl(window->render_fd, DRM_QUERY_GPU, &caps) < 0 || !(caps & 2))) {
         close(window->render_fd);
         window->render_fd = -1;
     }
@@ -220,7 +263,7 @@ struct pg_wayland* pg_wayland_create(void* display, struct wl_egl_window* native
     wl.listen(registry, (void (**)(void))&registry_listener, window);
     int status = wl.roundtrip(display, window->queue);
     wl.destroy(registry);
-    if (status < 0 || !window->shm)
+    if (status < 0 || (!linear && !window->shm))
         goto fail;
     if (window->dmabuf && wl.roundtrip(display, window->queue) < 0)
         goto fail;
@@ -229,6 +272,14 @@ struct pg_wayland* pg_wayland_create(void* display, struct wl_egl_window* native
     if (!window->surface)
         goto fail;
     wl.set_queue(window->surface, window->queue);
+    if (linear) {
+        if (!window->explicit_sync || !window->dmabuf || !window->has_xrgb_dmabuf)
+            goto fail;
+        window->surface_sync =
+            wl.marshal(window->explicit_sync, 1, &surface_sync_interface, 1, 0, NULL, window->surface);
+        if (!window->surface_sync)
+            goto fail;
+    }
     window->window = native;
     native->driver_private = window;
     native->destroy_window_callback = destroyed;
@@ -257,6 +308,10 @@ void pg_wayland_destroy(struct pg_wayland* window) {
     }
     for (int i = 0; i < GPU_SLOTS; ++i)
         clear_slot(&window->slots[i]);
+    if (window->surface_sync)
+        wl.marshal(window->surface_sync, 0, NULL, 1, 1);
+    if (window->explicit_sync)
+        wl.marshal(window->explicit_sync, 0, NULL, 1, 1);
     if (window->shm)
         wl.destroy(window->shm);
     if (window->dmabuf)
@@ -326,23 +381,39 @@ static const struct {
 } params_listener = {buffer_created, buffer_failed};
 
 static int alloc_gpu_slot(struct pg_wayland* window, struct slot* slot, int width, int height) {
-    uint32_t bo[5] = {(uint32_t)width, (uint32_t)height, xrgb8888};
-    if (ioctl(window->render_fd, DRM_CREATE_GPU_BO, bo) < 0)
-        return -1;
-    struct drm_prime_handle prime = {.handle = bo[3], .flags = O_CLOEXEC | O_RDWR, .fd = -1};
-    int exported = ioctl(window->render_fd, DRM_PRIME_HANDLE_TO_FD, &prime);
-    uint32_t close_args[2] = {bo[3], 0};
-    ioctl(window->render_fd, DRM_GEM_CLOSE, close_args);
-    if (exported < 0)
-        return -1;
+    int fd;
+    uint32_t pitch;
+    uint64_t modifier;
+    if (window->linear) {
+        pitch = (uint32_t)width * 4;
+        uint64_t bytes = (uint64_t)pitch * (uint32_t)height;
+        uint64_t alignment = window->alignment;
+        struct linear_alloc alloc = {.size = (bytes + alignment - 1) & ~(alignment - 1), .fd = -1};
+        if (!bytes || alloc.size > 32u * 1024u * 1024u || ioctl(window->render_fd, PG_GPU_ALLOC, &alloc) < 0)
+            return -1;
+        fd = alloc.fd;
+        modifier = 0;
+    } else {
+        uint32_t bo[5] = {(uint32_t)width, (uint32_t)height, xrgb8888};
+        if (ioctl(window->render_fd, DRM_CREATE_GPU_BO, bo) < 0)
+            return -1;
+        struct drm_prime_handle prime = {.handle = bo[3], .flags = O_CLOEXEC | O_RDWR, .fd = -1};
+        int exported = ioctl(window->render_fd, DRM_PRIME_HANDLE_TO_FD, &prime);
+        uint32_t close_args[2] = {bo[3], 0};
+        ioctl(window->render_fd, DRM_GEM_CLOSE, close_args);
+        if (exported < 0)
+            return -1;
+        fd = prime.fd;
+        pitch = bo[4];
+        modifier = DRM_FORMAT_MOD_INVALID;
+    }
 
     struct wl_proxy* buffer = NULL;
     uint32_t version = wl.version(window->dmabuf);
     struct wl_proxy* params = wl.marshal(window->dmabuf, 1, &dmabuf_params, version, 0, NULL);
     if (params) {
         wl.listen(params, (void (**)(void))&params_listener, &buffer);
-        wl.marshal(params, 1, NULL, version, 0, prime.fd, 0u, 0u, bo[4], (uint32_t)(DRM_FORMAT_MOD_INVALID >> 32),
-                   (uint32_t)DRM_FORMAT_MOD_INVALID);
+        wl.marshal(params, 1, NULL, version, 0, fd, 0u, 0u, pitch, (uint32_t)(modifier >> 32), (uint32_t)modifier);
         wl.marshal(params, 2, NULL, version, 0, width, height, xrgb8888, 0u);
         int status = wl.roundtrip(window->display, window->queue);
         wl.marshal(params, 0, NULL, version, 1);
@@ -352,10 +423,10 @@ static int alloc_gpu_slot(struct pg_wayland* window, struct slot* slot, int widt
         }
     }
     if (!buffer) {
-        close(prime.fd);
+        close(fd);
         return -1;
     }
-    *slot = (struct slot){.buffer = buffer, .prime_fd = prime.fd, .pitch = bo[4]};
+    *slot = (struct slot){.buffer = buffer, .prime_fd = fd, .pitch = pitch};
     wl.listen(buffer, (void (**)(void))&buffer_listener, slot);
     return 0;
 }
@@ -389,17 +460,27 @@ int pg_wayland_present(struct pg_wayland* window, uint32_t surface, int width, i
         if (wl.dispatch(window->display, window->queue) < 0)
             return -0x300B;
     }
-    if ((!slot->buffer && window->has_xrgb_dmabuf && alloc_gpu_slot(window, slot, width, height) < 0) ||
-        (slot->pitch && pg_gl(PG_PRESENT_WAYLAND_GPU, surface, (uint32_t)slot->prime_fd, slot->pitch) < 0)) {
-        disable_dmabuf(window);
-        slot = &window->slots[0];
-    }
-    if (!slot->buffer && alloc_shm_slot(window, slot, width, height) < 0)
-        return -0x3003;
-    if (!slot->pitch) {
-        int result = pg_gl(PG_FRAME, surface, pg_ptr(slot->pixels), (uint32_t)slot->bytes);
-        if (result < 0)
-            return result;
+    int acquire = -1;
+    if (window->linear) {
+        /* Never switch explicit GPU backing to wl_shm or PG_FRAME. */
+        if ((!slot->buffer && alloc_gpu_slot(window, slot, width, height) < 0))
+            return -0x3003;
+        acquire = pg_gl(PG_PRESENT_WAYLAND_GPU, surface, (uint32_t)slot->prime_fd, slot->pitch);
+        if (acquire < 0)
+            return acquire;
+    } else {
+        if ((!slot->buffer && window->has_xrgb_dmabuf && alloc_gpu_slot(window, slot, width, height) < 0) ||
+            (slot->pitch && pg_gl(PG_PRESENT_WAYLAND_GPU, surface, (uint32_t)slot->prime_fd, slot->pitch) < 0)) {
+            disable_dmabuf(window);
+            slot = &window->slots[0];
+        }
+        if (!slot->buffer && alloc_shm_slot(window, slot, width, height) < 0)
+            return -0x3003;
+        if (!slot->pitch) {
+            int result = pg_gl(PG_FRAME, surface, pg_ptr(slot->pixels), (uint32_t)slot->bytes);
+            if (result < 0)
+                return result;
+        }
     }
 
     uint32_t version = wl.version(window->surface);
@@ -412,6 +493,10 @@ int pg_wayland_present(struct pg_wayland* window, uint32_t surface, int width, i
         wl.marshal(window->surface, 9, NULL, version, 0, 0, 0, width, height); /* damage_buffer */
     else
         wl.marshal(window->surface, 2, NULL, version, 0, 0, 0, INT32_MAX, INT32_MAX);
+    if (acquire >= 0) {
+        wl.marshal(window->surface_sync, 1, NULL, 1, 0, acquire);
+        close(acquire);
+    }
     wl.marshal(window->surface, 6, NULL, version, 0); /* commit */
     slot->busy = 1;
     window->window->dx = 0;
