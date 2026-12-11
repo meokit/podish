@@ -27,9 +27,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          global-json-file: global.json
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
       - run: dotnet test Podish.PerfTools.Tests/Podish.PerfTools.Tests.csproj -c Release --logger "trx;LogFileName=tooling.trx"
 
   training:
@@ -38,9 +37,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          global-json-file: global.json
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

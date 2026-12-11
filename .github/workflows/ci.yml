@@ -33,19 +33,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          global-json-file: global.json
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
 
       - name: Install native build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-20 cmake ninja-build libc++-20-dev libc++abi-20-dev
-          echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
+        run: scripts/ci/install-clang.sh
 
       - name: Build Linux-compatible projects
         run: |
@@ -65,13 +62,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          global-json-file: global.json
+      - name: Setup pinned .NET SDK
+        run: python scripts/ci/install-dotnet.py
+        shell: pwsh
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
 
       - name: Build Windows-compatible projects
         run: |
@@ -89,13 +87,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          global-json-file: global.json
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
 
       - name: Publish Windows PodishCli NativeAOT
         run: dotnet publish Podish.Cli/Podish.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -m:1
@@ -115,19 +113,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          global-json-file: global.json
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
 
       - name: Install native build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-20 cmake ninja-build libc++-20-dev libc++abi-20-dev
-          echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
+        run: scripts/ci/install-clang.sh
 
       - name: Publish Linux PodishCli NativeAOT
         run: dotnet publish Podish.Cli/Podish.Cli.csproj -c Release -r linux-x64 -p:PublishAot=true -m:1
@@ -146,13 +141,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          global-json-file: global.json
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
 
       - name: Install native build dependencies
         run: brew install cmake ninja
@@ -218,7 +213,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.21.1'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
       - name: Builder prerequisites
         run: |
           test "$(uname -m)" = arm64
@@ -319,13 +316,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          global-json-file: global.json
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
 
       - name: Install native build dependencies
         run: |
