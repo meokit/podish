@@ -1,0 +1,720 @@
+warning: use of deprecated constant `std::usize::MAX`: replaced by the `MAX` associated constant on this type
+   --> vendor/boringtun/src/noise/mod.rs:156:51
+    |
+156 |             (DATA, DATA_OVERHEAD_SZ..=std::usize::MAX) => Packet::PacketData(PacketData {
+    |                                                   ^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+   --> vendor/boringtun/src/noise/handshake.rs:524:30
+    |
+524 |         ring::constant_time::verify_slices_are_equal(
+    |                              ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+  --> vendor/boringtun/src/noise/rate_limiter.rs:18:26
+   |
+18 | use ring::constant_time::verify_slices_are_equal;
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+   --> vendor/boringtun/src/noise/rate_limiter.rs:169:13
+    |
+169 |             verify_slices_are_equal(&computed_mac1[..16], mac1)
+    |             ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+   --> vendor/boringtun/src/noise/rate_limiter.rs:182:20
+    |
+182 |                 if verify_slices_are_equal(&computed_mac2[..16], mac2).is_err() {
+    |                    ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `base64::decode`: Use Engine::decode
+  --> vendor/boringtun/src/serialization.rs:20:50
+   |
+20 |                 if let Ok(decoded_key) = base64::decode(s) {
+   |                                                  ^^^^^^
+
+warning: struct `KeyBytes` is never constructed
+ --> vendor/boringtun/src/serialization.rs:1:19
+  |
+1 | pub(crate) struct KeyBytes(pub [u8; 32]);
+  |                   ^^^^^^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> vendor/boringtun/src/noise/mod.rs:128:39
+    |
+128 |     pub fn parse_incoming_packet(src: &[u8]) -> Result<Packet, WireGuardError> {
+    |                                       ^^^^^            ^^^^^^ the same lifetime is hidden here
+    |                                       |
+    |                                       the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+    = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+    |
+128 |     pub fn parse_incoming_packet(src: &[u8]) -> Result<Packet<'_>, WireGuardError> {
+    |                                                              ++++
+
+warning: `boringtun` (lib) generated 8 warnings (run `cargo fix --lib -p boringtun` to apply 1 suggestion)
+warning: unused import: `control::relay_snapshot`
+ --> src/tailnet.rs:4:5
+  |
+4 |     control::relay_snapshot,
+  |     ^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `relay_snapshot` is never used
+   --> src/control/session.rs:393:15
+    |
+393 | pub(crate) fn relay_snapshot(h: usize) -> Result<(Zeroizing<[u8; 32]>, Value)> {
+    |               ^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: associated items `parse` and `magic_enabled` are never used
+   --> src/dns.rs:45:19
+    |
+ 41 | impl DnsConfig {
+    | -------------- associated items in this implementation
+...
+ 45 |     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+    |                   ^^^^^
+...
+109 |     pub(crate) fn magic_enabled(&self) -> bool {
+    |                   ^^^^^^^^^^^^^
+
+warning: function `aliases` is never used
+   --> src/dns.rs:143:4
+    |
+143 | fn aliases(raw: &str, base: &str) -> Vec<String> {
+    |    ^^^^^^^
+
+warning: function `parse_nameserver` is never used
+   --> src/dns.rs:162:4
+    |
+162 | fn parse_nameserver(raw: &str) -> Option<Ipv4Addr> {
+    |    ^^^^^^^^^^^^^^^^
+
+warning: associated items `new` and `stats` are never used
+   --> src/dns.rs:423:19
+    |
+422 | impl DnsService {
+    | --------------- associated items in this implementation
+423 |     pub(crate) fn new(config: DnsConfig) -> Self {
+    |                   ^^^
+...
+615 |     pub(crate) fn stats(&self) -> Value {
+    |                   ^^^^^
+
+warning: function `configure` is never used
+   --> src/dns.rs:638:15
+    |
+638 | pub(crate) fn configure(state: &mut crate::NamespaceState, bytes: &[u8]) -> Result<(), i32> {
+    |               ^^^^^^^^^
+
+warning: associated items `new_relay`, `preferred`, and `send_packet` are never used
+   --> src/derp_session.rs:64:19
+    |
+ 55 | impl Session {
+    | ------------ associated items in this implementation
+...
+ 64 |     pub(crate) fn new_relay(node: &[u8; 32]) -> Self {
+    |                   ^^^^^^^^^
+...
+186 |     pub(crate) fn preferred(&self, output: &mut [u8]) -> Result<usize, SessionError> {
+    |                   ^^^^^^^^^
+...
+192 |     pub(crate) fn send_packet(
+    |                   ^^^^^^^^^^^
+
+warning: constant `MTU` is never used
+  --> src/tailnet.rs:17:7
+   |
+17 | const MTU: usize = 1280;
+   |       ^^^
+
+warning: constant `WIRE` is never used
+  --> src/tailnet.rs:18:7
+   |
+18 | const WIRE: usize = 1312;
+   |       ^^^^
+
+warning: constant `QUEUE` is never used
+  --> src/tailnet.rs:19:7
+   |
+19 | const QUEUE: usize = 64;
+   |       ^^^^^
+
+warning: constant `EGRESS_CAP` is never used
+  --> src/tailnet.rs:20:7
+   |
+20 | const EGRESS_CAP: usize = 1 << 20;
+   |       ^^^^^^^^^^
+
+warning: constant `TIMEOUT_MS` is never used
+  --> src/tailnet.rs:21:7
+   |
+21 | const TIMEOUT_MS: i64 = 15000;
+   |       ^^^^^^^^^^
+
+warning: constant `TICK_MS` is never used
+  --> src/tailnet.rs:22:7
+   |
+22 | const TICK_MS: i64 = 1000;
+   |       ^^^^^^^
+
+warning: constant `EXIT_FLOW_CAP` is never used
+  --> src/tailnet.rs:23:7
+   |
+23 | const EXIT_FLOW_CAP: usize = 256;
+   |       ^^^^^^^^^^^^^
+
+warning: constant `EXIT_FLOW_IDLE_MS` is never used
+  --> src/tailnet.rs:24:7
+   |
+24 | const EXIT_FLOW_IDLE_MS: i64 = 120000;
+   |       ^^^^^^^^^^^^^^^^^
+
+warning: fields `network` and `bits` are never read
+  --> src/tailnet.rs:28:5
+   |
+27 | struct Prefix {
+   |        ------ fields in this struct
+28 |     network: u32,
+   |     ^^^^^^^
+29 |     bits: u8,
+   |     ^^^^
+   |
+   = note: `Prefix` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: associated items `parse` and `contains` are never used
+  --> src/tailnet.rs:32:8
+   |
+31 | impl Prefix {
+   | ----------- associated items in this implementation
+32 |     fn parse(s: &str) -> Option<Self> {
+   |        ^^^^^
+...
+46 |     fn contains(self, ip: u32) -> bool {
+   |        ^^^^^^^^
+
+warning: function `parse_key` is never used
+  --> src/tailnet.rs:50:4
+   |
+50 | fn parse_key(s: &str) -> Option<[u8; 32]> {
+   |    ^^^^^^^^^
+
+warning: fields `packet`, `since`, and `exit` are never read
+  --> src/tailnet.rs:63:5
+   |
+62 | struct Pending {
+   |        ------- fields in this struct
+63 |     packet: Vec<u8>,
+   |     ^^^^^^
+64 |     since: i64,
+   |     ^^^^^
+65 |     exit: bool,
+   |     ^^^^
+
+warning: fields `prefixes`, `engine`, and `active` are never read
+  --> src/tailnet.rs:69:5
+   |
+67 | struct RoutePeer {
+   |        --------- fields in this struct
+68 |     key: [u8; 32],
+69 |     prefixes: Vec<Prefix>,
+   |     ^^^^^^^^
+70 |     engine: Peer,
+   |     ^^^^^^
+71 |     active: bool,
+   |     ^^^^^^
+
+warning: fields `relay`, `ingress`, `egress`, and `next_tick` are never read
+   --> src/tailnet.rs:99:5
+    |
+ 98 | struct Tailnet {
+    |        ------- fields in this struct
+ 99 |     relay: Session,
+    |     ^^^^^
+...
+109 |     ingress: Vec<u8>,
+    |     ^^^^^^^
+110 |     egress: Vec<u8>,
+    |     ^^^^^^
+...
+114 |     next_tick: i64,
+    |     ^^^^^^^^^
+
+warning: multiple associated items are never used
+   --> src/tailnet.rs:118:8
+    |
+117 | impl Tailnet {
+    | ------------ associated items in this implementation
+118 |     fn create(node: &[u8; 32], map: &Value, region: u64) -> Option<Self> {
+    |        ^^^^^^
+...
+121 |     fn create_with_exit(
+    |        ^^^^^^^^^^^^^^^^
+...
+214 |     fn route_match(&self, ip: u32) -> Option<(usize, u8)> {
+    |        ^^^^^^^^^^^
+...
+249 |     fn push_wire(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+    |        ^^^^^^^^^
+...
+256 |     fn wire(&mut self, idx: usize, packet: &[u8]) -> Result<(), &'static str> {
+    |        ^^^^
+...
+269 |     fn receive(&mut self, input: &[u8], now: i64) -> Result<bool, &'static str> {
+    |        ^^^^^^^
+...
+383 |     fn step(&mut self, ns: u64, status: i32, input: &[u8], now: i64) -> Result<bool, &'static str> {
+    |        ^^^^
+
+warning: function `dns_snapshot` is never used
+   --> src/tailnet.rs:584:4
+    |
+584 | fn dns_snapshot(map: &Value, self_ip: u32) -> Vec<u8> {
+    |    ^^^^^^^^^^^^
+
+warning: function `public_exit_ip` is never used
+   --> src/tailnet.rs:636:4
+    |
+636 | fn public_exit_ip(ip: u32) -> bool {
+    |    ^^^^^^^^^^^^^^
+
+warning: function `exit_flow` is never used
+   --> src/tailnet.rs:662:4
+    |
+662 | fn exit_flow(p: &[u8], outbound: bool) -> Option<ExitFlow> {
+    |    ^^^^^^^^^
+
+warning: function `addresses` is never used
+   --> src/tailnet.rs:701:4
+    |
+701 | fn addresses(p: &[u8]) -> Option<(u32, u32)> {
+    |    ^^^^^^^^^
+
+warning: function `sum` is never used
+   --> src/tailnet.rs:718:4
+    |
+718 | fn sum(bytes: &[u8]) -> u32 {
+    |    ^^^
+
+warning: function `fold` is never used
+   --> src/tailnet.rs:724:4
+    |
+724 | fn fold(mut n: u32) -> u16 {
+    |    ^^^^
+
+warning: function `rewrite` is never used
+   --> src/tailnet.rs:730:4
+    |
+730 | fn rewrite(p: &mut [u8], source: bool, from: u32, to: u32) -> bool {
+    |    ^^^^^^^
+
+warning: `fiberish_netstack` (lib) generated 30 warnings (run `cargo fix --lib -p fiberish_netstack` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.14s
+warning: use of deprecated constant `std::usize::MAX`: replaced by the `MAX` associated constant on this type
+   --> vendor/boringtun/src/noise/mod.rs:156:51
+    |
+156 |             (DATA, DATA_OVERHEAD_SZ..=std::usize::MAX) => Packet::PacketData(PacketData {
+    |                                                   ^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+   --> vendor/boringtun/src/noise/handshake.rs:524:30
+    |
+524 |         ring::constant_time::verify_slices_are_equal(
+    |                              ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+  --> vendor/boringtun/src/noise/rate_limiter.rs:18:26
+   |
+18 | use ring::constant_time::verify_slices_are_equal;
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+   --> vendor/boringtun/src/noise/rate_limiter.rs:169:13
+    |
+169 |             verify_slices_are_equal(&computed_mac1[..16], mac1)
+    |             ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+   --> vendor/boringtun/src/noise/rate_limiter.rs:182:20
+    |
+182 |                 if verify_slices_are_equal(&computed_mac2[..16], mac2).is_err() {
+    |                    ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `base64::decode`: Use Engine::decode
+  --> vendor/boringtun/src/serialization.rs:20:50
+   |
+20 |                 if let Ok(decoded_key) = base64::decode(s) {
+   |                                                  ^^^^^^
+
+warning: struct `KeyBytes` is never constructed
+ --> vendor/boringtun/src/serialization.rs:1:19
+  |
+1 | pub(crate) struct KeyBytes(pub [u8; 32]);
+  |                   ^^^^^^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> vendor/boringtun/src/noise/mod.rs:128:39
+    |
+128 |     pub fn parse_incoming_packet(src: &[u8]) -> Result<Packet, WireGuardError> {
+    |                                       ^^^^^            ^^^^^^ the same lifetime is hidden here
+    |                                       |
+    |                                       the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+    = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+    |
+128 |     pub fn parse_incoming_packet(src: &[u8]) -> Result<Packet<'_>, WireGuardError> {
+    |                                                              ++++
+
+warning: `boringtun` (lib) generated 8 warnings (run `cargo fix --lib -p boringtun` to apply 1 suggestion)
+   Compiling fiberish_netstack v0.1.0 (/Users/jiangyiheng/repos/x86emu-android13/Fiberish.Netstack)
+warning: constant `ERR_NOT_SUPPORTED` is never used
+  --> src/lib.rs:40:18
+   |
+40 | pub(crate) const ERR_NOT_SUPPORTED: i32 = -95;
+   |                  ^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `fiberish_netstack` (lib) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 1.50s
+warning: use of deprecated constant `std::usize::MAX`: replaced by the `MAX` associated constant on this type
+   --> vendor/boringtun/src/noise/mod.rs:156:51
+    |
+156 |             (DATA, DATA_OVERHEAD_SZ..=std::usize::MAX) => Packet::PacketData(PacketData {
+    |                                                   ^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+   --> vendor/boringtun/src/noise/handshake.rs:524:30
+    |
+524 |         ring::constant_time::verify_slices_are_equal(
+    |                              ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+  --> vendor/boringtun/src/noise/rate_limiter.rs:18:26
+   |
+18 | use ring::constant_time::verify_slices_are_equal;
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+   --> vendor/boringtun/src/noise/rate_limiter.rs:169:13
+    |
+169 |             verify_slices_are_equal(&computed_mac1[..16], mac1)
+    |             ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `ring::deprecated_constant_time::verify_slices_are_equal`: To be removed. Internal function not intended for external use with no promises regarding side channels.
+   --> vendor/boringtun/src/noise/rate_limiter.rs:182:20
+    |
+182 |                 if verify_slices_are_equal(&computed_mac2[..16], mac2).is_err() {
+    |                    ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `base64::decode`: Use Engine::decode
+  --> vendor/boringtun/src/serialization.rs:20:50
+   |
+20 |                 if let Ok(decoded_key) = base64::decode(s) {
+   |                                                  ^^^^^^
+
+warning: struct `KeyBytes` is never constructed
+ --> vendor/boringtun/src/serialization.rs:1:19
+  |
+1 | pub(crate) struct KeyBytes(pub [u8; 32]);
+  |                   ^^^^^^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> vendor/boringtun/src/noise/mod.rs:128:39
+    |
+128 |     pub fn parse_incoming_packet(src: &[u8]) -> Result<Packet, WireGuardError> {
+    |                                       ^^^^^            ^^^^^^ the same lifetime is hidden here
+    |                                       |
+    |                                       the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+    = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+    |
+128 |     pub fn parse_incoming_packet(src: &[u8]) -> Result<Packet<'_>, WireGuardError> {
+    |                                                              ++++
+
+warning: `boringtun` (lib) generated 8 warnings (run `cargo fix --lib -p boringtun` to apply 1 suggestion)
+   Compiling fiberish_netstack v0.1.0 (/Users/jiangyiheng/repos/x86emu-android13/Fiberish.Netstack)
+warning: unused import: `control::relay_snapshot`
+ --> src/tailnet.rs:4:5
+  |
+4 |     control::relay_snapshot,
+  |     ^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `relay_snapshot` is never used
+   --> src/control/session.rs:393:15
+    |
+393 | pub(crate) fn relay_snapshot(h: usize) -> Result<(Zeroizing<[u8; 32]>, Value)> {
+    |               ^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: associated items `parse` and `magic_enabled` are never used
+   --> src/dns.rs:45:19
+    |
+ 41 | impl DnsConfig {
+    | -------------- associated items in this implementation
+...
+ 45 |     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+    |                   ^^^^^
+...
+109 |     pub(crate) fn magic_enabled(&self) -> bool {
+    |                   ^^^^^^^^^^^^^
+
+warning: function `aliases` is never used
+   --> src/dns.rs:143:4
+    |
+143 | fn aliases(raw: &str, base: &str) -> Vec<String> {
+    |    ^^^^^^^
+
+warning: function `parse_nameserver` is never used
+   --> src/dns.rs:162:4
+    |
+162 | fn parse_nameserver(raw: &str) -> Option<Ipv4Addr> {
+    |    ^^^^^^^^^^^^^^^^
+
+warning: associated items `new` and `stats` are never used
+   --> src/dns.rs:423:19
+    |
+422 | impl DnsService {
+    | --------------- associated items in this implementation
+423 |     pub(crate) fn new(config: DnsConfig) -> Self {
+    |                   ^^^
+...
+615 |     pub(crate) fn stats(&self) -> Value {
+    |                   ^^^^^
+
+warning: function `configure` is never used
+   --> src/dns.rs:638:15
+    |
+638 | pub(crate) fn configure(state: &mut crate::NamespaceState, bytes: &[u8]) -> Result<(), i32> {
+    |               ^^^^^^^^^
+
+warning: associated items `new_relay`, `preferred`, and `send_packet` are never used
+   --> src/derp_session.rs:64:19
+    |
+ 55 | impl Session {
+    | ------------ associated items in this implementation
+...
+ 64 |     pub(crate) fn new_relay(node: &[u8; 32]) -> Self {
+    |                   ^^^^^^^^^
+...
+186 |     pub(crate) fn preferred(&self, output: &mut [u8]) -> Result<usize, SessionError> {
+    |                   ^^^^^^^^^
+...
+192 |     pub(crate) fn send_packet(
+    |                   ^^^^^^^^^^^
+
+warning: constant `MTU` is never used
+  --> src/tailnet.rs:17:7
+   |
+17 | const MTU: usize = 1280;
+   |       ^^^
+
+warning: constant `WIRE` is never used
+  --> src/tailnet.rs:18:7
+   |
+18 | const WIRE: usize = 1312;
+   |       ^^^^
+
+warning: constant `QUEUE` is never used
+  --> src/tailnet.rs:19:7
+   |
+19 | const QUEUE: usize = 64;
+   |       ^^^^^
+
+warning: constant `EGRESS_CAP` is never used
+  --> src/tailnet.rs:20:7
+   |
+20 | const EGRESS_CAP: usize = 1 << 20;
+   |       ^^^^^^^^^^
+
+warning: constant `TIMEOUT_MS` is never used
+  --> src/tailnet.rs:21:7
+   |
+21 | const TIMEOUT_MS: i64 = 15000;
+   |       ^^^^^^^^^^
+
+warning: constant `TICK_MS` is never used
+  --> src/tailnet.rs:22:7
+   |
+22 | const TICK_MS: i64 = 1000;
+   |       ^^^^^^^
+
+warning: constant `EXIT_FLOW_CAP` is never used
+  --> src/tailnet.rs:23:7
+   |
+23 | const EXIT_FLOW_CAP: usize = 256;
+   |       ^^^^^^^^^^^^^
+
+warning: constant `EXIT_FLOW_IDLE_MS` is never used
+  --> src/tailnet.rs:24:7
+   |
+24 | const EXIT_FLOW_IDLE_MS: i64 = 120000;
+   |       ^^^^^^^^^^^^^^^^^
+
+warning: fields `network` and `bits` are never read
+  --> src/tailnet.rs:28:5
+   |
+27 | struct Prefix {
+   |        ------ fields in this struct
+28 |     network: u32,
+   |     ^^^^^^^
+29 |     bits: u8,
+   |     ^^^^
+   |
+   = note: `Prefix` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: associated items `parse` and `contains` are never used
+  --> src/tailnet.rs:32:8
+   |
+31 | impl Prefix {
+   | ----------- associated items in this implementation
+32 |     fn parse(s: &str) -> Option<Self> {
+   |        ^^^^^
+...
+46 |     fn contains(self, ip: u32) -> bool {
+   |        ^^^^^^^^
+
+warning: function `parse_key` is never used
+  --> src/tailnet.rs:50:4
+   |
+50 | fn parse_key(s: &str) -> Option<[u8; 32]> {
+   |    ^^^^^^^^^
+
+warning: fields `packet`, `since`, and `exit` are never read
+  --> src/tailnet.rs:63:5
+   |
+62 | struct Pending {
+   |        ------- fields in this struct
+63 |     packet: Vec<u8>,
+   |     ^^^^^^
+64 |     since: i64,
+   |     ^^^^^
+65 |     exit: bool,
+   |     ^^^^
+
+warning: fields `prefixes`, `engine`, and `active` are never read
+  --> src/tailnet.rs:69:5
+   |
+67 | struct RoutePeer {
+   |        --------- fields in this struct
+68 |     key: [u8; 32],
+69 |     prefixes: Vec<Prefix>,
+   |     ^^^^^^^^
+70 |     engine: Peer,
+   |     ^^^^^^
+71 |     active: bool,
+   |     ^^^^^^
+
+warning: fields `relay`, `ingress`, `egress`, and `next_tick` are never read
+   --> src/tailnet.rs:99:5
+    |
+ 98 | struct Tailnet {
+    |        ------- fields in this struct
+ 99 |     relay: Session,
+    |     ^^^^^
+...
+109 |     ingress: Vec<u8>,
+    |     ^^^^^^^
+110 |     egress: Vec<u8>,
+    |     ^^^^^^
+...
+114 |     next_tick: i64,
+    |     ^^^^^^^^^
+
+warning: multiple associated items are never used
+   --> src/tailnet.rs:118:8
+    |
+117 | impl Tailnet {
+    | ------------ associated items in this implementation
+118 |     fn create(node: &[u8; 32], map: &Value, region: u64) -> Option<Self> {
+    |        ^^^^^^
+...
+121 |     fn create_with_exit(
+    |        ^^^^^^^^^^^^^^^^
+...
+214 |     fn route_match(&self, ip: u32) -> Option<(usize, u8)> {
+    |        ^^^^^^^^^^^
+...
+249 |     fn push_wire(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+    |        ^^^^^^^^^
+...
+256 |     fn wire(&mut self, idx: usize, packet: &[u8]) -> Result<(), &'static str> {
+    |        ^^^^
+...
+269 |     fn receive(&mut self, input: &[u8], now: i64) -> Result<bool, &'static str> {
+    |        ^^^^^^^
+...
+383 |     fn step(&mut self, ns: u64, status: i32, input: &[u8], now: i64) -> Result<bool, &'static str> {
+    |        ^^^^
+
+warning: function `dns_snapshot` is never used
+   --> src/tailnet.rs:584:4
+    |
+584 | fn dns_snapshot(map: &Value, self_ip: u32) -> Vec<u8> {
+    |    ^^^^^^^^^^^^
+
+warning: function `public_exit_ip` is never used
+   --> src/tailnet.rs:636:4
+    |
+636 | fn public_exit_ip(ip: u32) -> bool {
+    |    ^^^^^^^^^^^^^^
+
+warning: function `exit_flow` is never used
+   --> src/tailnet.rs:662:4
+    |
+662 | fn exit_flow(p: &[u8], outbound: bool) -> Option<ExitFlow> {
+    |    ^^^^^^^^^
+
+warning: function `addresses` is never used
+   --> src/tailnet.rs:701:4
+    |
+701 | fn addresses(p: &[u8]) -> Option<(u32, u32)> {
+    |    ^^^^^^^^^
+
+warning: function `sum` is never used
+   --> src/tailnet.rs:718:4
+    |
+718 | fn sum(bytes: &[u8]) -> u32 {
+    |    ^^^
+
+warning: function `fold` is never used
+   --> src/tailnet.rs:724:4
+    |
+724 | fn fold(mut n: u32) -> u16 {
+    |    ^^^^
+
+warning: function `rewrite` is never used
+   --> src/tailnet.rs:730:4
+    |
+730 | fn rewrite(p: &mut [u8], source: bool, from: u32, to: u32) -> bool {
+    |    ^^^^^^^
+
+warning: `fiberish_netstack` (lib) generated 30 warnings (run `cargo fix --lib -p fiberish_netstack` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.99s
+OK   default staticlib has none of: fiber_tailnet_create, fiber_tailnet_create_exit, fiber_tailnet_step
+OK   qualification staticlib exports: fiber_tailnet_create, fiber_tailnet_create_exit, fiber_tailnet_step

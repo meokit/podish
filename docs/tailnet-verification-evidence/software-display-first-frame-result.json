@@ -1,0 +1,38 @@
+{
+  "expect": "frame",
+  "imageStore": "/Users/jiangyiheng/repos/x86emu-android13/artifacts/fixtures-hwc/served-hwc",
+  "config": {
+    "version": 1,
+    "name": "P0 verify",
+    "imagePath": "/fixture/image.json",
+    "memoryMiB": 1536,
+    "orientation": "landscape",
+    "fps": 30
+  },
+  "result": {
+    "ok": true,
+    "containerId": "browserwasm",
+    "imageRef": "http://127.0.0.1:56847/fixture/image.json"
+  },
+  "startMs": 91.1,
+  "frames": 1,
+  "errors": [],
+  "firstFrameSeconds": 133.3,
+  "contentReadySeconds": 249.5,
+  "contentReady": true,
+  "guestOutputTail": "linker: Warning: failed to find generated linker configuration from \"/linkerconfig/ld.config.txt\"\r\nWARNING: linker: Warning: failed to find generated linker configuration from \"/linkerconfig/ld.config.txt\"\r\n",
+  "canvasStats": {
+    "width": 960,
+    "height": 540,
+    "uniqueColors": 536,
+    "samples": 5345,
+    "mean": [
+      25,
+      27,
+      38
+    ]
+  },
+  "pageErrors": [
+    "Failed to load resource: the server responded with a status of 404 (File not found)"
+  ]
+}

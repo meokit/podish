@@ -91,7 +91,11 @@ the previous one:
 
 Evidence directories named in the design document are historical records of
 what was measured on a machine using temporary directories; those specific
-paths are not re-readable. New evidence goes under `artifacts/evidence/`.
+paths are not re-readable. New evidence goes under `artifacts/evidence/`, and
+the selected conclusions (WebView screenshots, software-display preflight,
+terminal delivery, release export checks, DNS controls) are archived with
+sha256 and reproduction commands in
+[`docs/tailnet-verification-evidence/`](tailnet-verification-evidence/README.md).
 
 ## 1. Start Headscale and the official exit node
 

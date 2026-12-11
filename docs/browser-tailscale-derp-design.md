@@ -2716,7 +2716,10 @@ renderer 启动失败后的连带 abort），未单独定位。
 镜像重跑，确认 **0005 生效、WebView renderer 可以启动、WebView 自己发出的 HTTP 经 tailnet
 落到 fixture**；同时把公网 HTTPS 的新现象如实记录：browser 档能显示 example.com 正文，
 native 档同一 URL 仍报 `ERR_SOCKET_NOT_CONNECTED`，google 在本环境的出口网络上不可达。
-证据目录 `artifacts/evidence/webview-tailnet-v5/`。
+证据目录 `artifacts/evidence/webview-tailnet-v5/`（原始运行产物）；
+精选证据与索引已归档在 [`docs/tailnet-verification-evidence/`](tailnet-verification-evidence/README.md)，
+包含 example.com 正文、apple.com 导航、白页反例、`:80` marker 与服务端 UA 摘录、
+无出口负对照。
 
 ### 17.1 镜像身份与 0005 标记
 
@@ -3235,10 +3238,11 @@ tests/browser/exit-notice.test.mjs` 覆盖 `encodeExitPacket` 往返与"NOT reta
 - 停止 + 关闭耗时 **7 s**（超过旧的 5 s 页面计时器）、页面计时器 15 s：
   `android-software-display.py --exercise-terminal --close-delay 7000 --page-kill-ms 15000`
   → `terminalHoldLogged=true`（停止路径立即 stash）、`stopTimerFired=false`、`terminals`
-  恰好 1 条且 `storageStatus=0`（证据
-  `artifacts/evidence/p0-verify/terminal-delay/result.json`）。
-- 资格钩子强制 stash：`--force-pending-terminal` 同样 1 条（证据
-  `artifacts/evidence/p0-verify/terminal-pending/result.json`）。
+  恰好 1 条且 `storageStatus=0`（归档证据
+  [`terminal-delivery-stop-close-delay.json`](tailnet-verification-evidence/terminal-delivery-stop-close-delay.json)
+  与同目录 `command.txt`；原始 `artifacts/evidence/p0-verify/terminal-delay/result.json`）。
+- 资格钩子强制 stash：`--force-pending-terminal` 同样 1 条（归档证据
+  [`terminal-delivery-forced-pending.json`](tailnet-verification-evidence/terminal-delivery-forced-pending.json)）。
 
 ### 18.3 持久 `/data` 关闭与"已保留"（P0-3）
 
@@ -3302,7 +3306,10 @@ overlay layer (or use the hardware/WebGPU display profile). …
 
 有库方向：启动返回 `ok`；`firstFrameSeconds=133.3`，`contentReadySeconds=249.5`，
 `frames=1`，canvas `uniqueColors=536`、均值 `[25,27,38]`，`final.png` 是 Launcher 与
-Google 搜索栏（非纯色、非启动图）。
+Google 搜索栏（非纯色、非启动图）。归档证据：
+[`software-display-missing-hwc-result.json`](tailnet-verification-evidence/software-display-missing-hwc-result.json)、
+[`software-display-first-frame.png`](tailnet-verification-evidence/software-display-first-frame.png)、
+[`software-display-first-frame-result.json`](tailnet-verification-evidence/software-display-first-frame-result.json)。
 
 仍存在的前提：没有"无诊断 overlay 且自带该 HWC"的可发布镜像，因此本轮**没有**做
 "缺库立即失败 / 有库出首帧"的整机启动验证；只做了索引校验与诊断导出的代码级验证。
@@ -3436,6 +3443,10 @@ WVB|DNS_NC|HTTP/1.1 200 OK
 WVB|DNS_PUBLIC|ping: unknown host example.com
 ```
 
+归档证据：[`tailnet-dns-enabled.txt`](tailnet-verification-evidence/tailnet-dns-enabled.txt)、
+[`tailnet-dns-disabled.txt`](tailnet-verification-evidence/tailnet-dns-disabled.txt)（从对应
+harness 日志摘录的 `WVB|DNS_*` 与 `DnsAddresses` 行）。
+
 对应的 relay 统计为 `answered=2, forwarded=114, timeouts=114, exitIpTx=0,
 exitIpRx=0`；选中出口时 `forwarded=13, upstreamAnswers=13`，官方 exit 日志
 出现 `wrote UDP packet 8.8.8.8:53 -> 100.64.0.x:<port>`。
@@ -3470,7 +3481,9 @@ Tailnet DNS 属于 tailnet 数据面，因此与 relay 共用同一个编译开�
 - `worker-client.js` 在建立 relay 前调用 `QualificationToolsEnabled`；Release 直接
   拒绝，不会创建数据面。
 
-Release 实测（`artifacts/evidence/release-dns-gate/result.json`）：
+Release 实测（原始 `artifacts/evidence/release-dns-gate/result.json`；归档：
+[`release-exports-ok.txt`](tailnet-verification-evidence/release-exports-ok.txt)、
+[`qualification-symbols.txt`](tailnet-verification-evidence/qualification-symbols.txt)）：
 
 ```text
 qualification=false
