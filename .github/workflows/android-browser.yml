@@ -83,7 +83,7 @@ jobs:
         run: |
           python3 Podish.Browser/scripts/shared_toolchain.py \
             --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 \
-            publish --out artifacts/browser-publish
+            publish --guest-arch aarch64 --out artifacts/browser-publish
 
       - name: Test Android release and verify qualification exports are absent
         run: |

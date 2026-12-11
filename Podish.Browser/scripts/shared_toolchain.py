@@ -41,6 +41,15 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def guest_build_options(guest_arch, key):
+    require(guest_arch in ("dual", "aarch64", "i386"), f"Invalid guest architecture: {guest_arch}")
+    return [
+        f"-p:FiberGuestI386={'true' if guest_arch != 'aarch64' else 'false'}",
+        f"-p:FiberGuestAArch64={'true' if guest_arch != 'i386' else 'false'}",
+        f"-p:FibercpuWasmNativeBuildDir=build_native/browser-shared/{key}/1.5m/{guest_arch}",
+    ]
+
+
 class Toolchain:
     def __init__(self, root):
         self.root = root.resolve()
@@ -298,7 +307,8 @@ class Toolchain:
             require(actual is not None and actual.resolve() == expected.resolve(),
                     f"MSBuild shared toolchain path mismatch: expected {expected.name}")
 
-    def publish(self, output, jobs, boot_profile=False, qualification=False):
+    def publish(self, output, jobs, boot_profile=False, qualification=False, guest_arch="dual"):
+        guest_options = guest_build_options(guest_arch, self.lock_hash[:16])
         self.verify()
         output = output.resolve()
         require(output != self.root and output not in self.root.parents and self.root not in output.parents
@@ -307,22 +317,22 @@ class Toolchain:
         require(not output.exists(), "Publish directory must be new")
         output.parent.mkdir(parents=True, exist_ok=True)
         # Don't overwrite either source or a successful prior output. Native
-        # build directories are keyed by the lock, not shared with stock wasm.
+        # build directories are keyed by the lock and guest architecture,
+        # not shared with stock wasm or another guest configuration.
         stage = Path(tempfile.mkdtemp(prefix=output.name + ".pending-", dir=output.parent))
         with tempfile.TemporaryDirectory(prefix="publish-cache-", dir=self.root) as tmp:
             cache = Path(tmp) / "cache"
             shutil.copytree(self.cache, cache, symlinks=True)
             env = dict(self.env, EM_CACHE=str(cache), CMAKE_BUILD_PARALLEL_LEVEL=str(jobs))
             key = self.lock_hash[:16]
-            native_dir = f"build_native/browser-shared/{key}/1.5m/aarch64"
             sqlite_dir = REPO / "Podish.Browser/obj" / f"sqlite-opfs-{key}"
             run(self.dotnet, "publish", REPO / "Podish.Browser/Podish.Browser.csproj",
                 "-c", "Release", "-o", stage, "-m:1",
-                "-p:FiberGuestI386=false", "-p:FibercpuBakingPreset=1.5m", "-p:WasmBlockJit=ON",
+                *guest_options, "-p:FibercpuBakingPreset=1.5m", "-p:WasmBlockJit=ON",
                 "-p:PublishReadyToRun=true", "-p:PublishReadyToRunComposite=true",
                 "-p:WasmEnableWebcil=true", "-p:InvariantTimezone=true",
                 f"-p:PodishSharedToolchainRoot={self.root}",
-                f"-p:FibercpuWasmNativeBuildDir={native_dir}", f"-p:SqliteNativeDir={sqlite_dir}",
+                f"-p:SqliteNativeDir={sqlite_dir}",
                 f"-p:SharedCrossgen2Pack={self.crossgen.parent}", f"-p:Crossgen2Path={self.crossgen / 'crossgen2'}",
                 f"-p:MicrosoftNetCoreAppRuntimePackDir={self.pack}",
                 f"-p:_WebAssemblySdkTasksAssembly={self.pack_tasks / 'Microsoft.NET.Sdk.WebAssembly.Pack.Tasks.dll'}",
@@ -352,6 +362,8 @@ def main():
         m.add_argument("--" + name, type=Path, required=True)
     p = sub.add_parser("publish")
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--guest-arch", choices=("dual", "aarch64", "i386"), default="dual",
+                   help="Guest CPU architecture (default: both Linux i386 and Android AArch64)")
     p.add_argument("--boot-profile", action="store_true", help="Enable existing diagnostic guest boot profiling")
     p.add_argument("--qualification", action="store_true",
                    help="include test probes and the tailnet data plane (not for Release)")
@@ -367,7 +379,7 @@ def main():
                                  a.emscripten_sdk, a.emscripten_node, a.emscripten_python,
                                  a.runtime_pack, a.targeting_packs)
     else:
-        toolchain.publish(a.out, a.jobs, a.boot_profile, a.qualification)
+        toolchain.publish(a.out, a.jobs, a.boot_profile, a.qualification, a.guest_arch)
 
 
 if __name__ == "__main__":

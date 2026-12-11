@@ -12,7 +12,8 @@ symbol tables (`FIBERCPU_ENABLE_HANDLER_REFLECTION=OFF`). Set
 
 ## Build and serve
 
-The qualified Browser build is AArch64, 1.5m baked tables, Wasm block JIT,
+The shared Browser build supports both i386 Linux and AArch64 Android by
+default, with 1.5m baked tables, Wasm block JIT,
 composite R2R WebCIL, and the shared synchronous GLES transport. A stock
 `wasm-tools` workload is not compatible. On macOS arm64 install Python 3.12+,
 Node.js 22.21.1, CMake, Ninja and Git, then run from the repository root:
@@ -83,7 +84,7 @@ camera, Bluetooth and printing support along with bundled apps such as the
 browser and gallery. Use the full image for apps that require those features.
 
 ```sh
-python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" publish --out /tmp/podish-browser
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" publish --guest-arch aarch64 --out /tmp/podish-browser
 ln -s "$PWD/.fiberpod/oci/images/localhost_podish-android13_browser" /tmp/podish-browser/wwwroot/android
 python3 scripts/serve_browserwasm.py --dir /tmp/podish-browser/wwwroot
 ```
@@ -117,7 +118,7 @@ an additional 8 MiB allocation for each guest thread.
 ## Run in Node.js
 
 The historical i386 benchmark requires an i386-capable archived publish (not the
-current qualified AArch64-only build). Run a noninteractive i386 guest command from an uncompressed rootfs tar. The
+Android-only AArch64 build). Run a noninteractive i386 guest command from an uncompressed rootfs tar. The
 runner uses the same published Wasm bundle as the browser, writes guest output
 to Node's standard streams, and returns the guest exit status. Guest stdin is
 closed and the native host JIT is disabled.
