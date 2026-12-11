@@ -85,3 +85,6 @@ cache denial and scalar progress, oldest-quiescent victim selection, and
 charge release after reset/destruction. AArch64 and i386 coverage passed
 alongside syscall, MMU transfer, memory and Android device policy tests
 (152 tests in the selected regression run).
+The dual AArch64/i386 SMP build also passed all 18 selected SMP/cache tests,
+including charging and retiring the distinct engine-private arenas of
+threads sharing an address space.

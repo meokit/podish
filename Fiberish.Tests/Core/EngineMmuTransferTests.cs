@@ -72,6 +72,39 @@ public class EngineMmuTransferTests : IDisposable
 #endif
 
 #if FIBER_GUEST_AARCH64
+#if FIBER_AARCH64_SMP
+    [Fact]
+    public void AArch64_GlobalBudgetCountsAndReclaimsEnginePrivateArenas()
+    {
+        using var code = new UnmanagedPageFixture([
+            0x00, 0x04, 0x00, 0x91, // add x0, x0, #1
+            0x01, 0x00, 0x00, 0x14  // b +4
+        ]);
+        using var memory = new MemoryRuntimeContext();
+        memory.ConfigureCpu(["JitMode=off", "GlobalBlockCacheSize=1m"]);
+        using var first = new Engine(memory);
+        first.SelectArchitecture(GuestArchitecture.AArch64);
+        MapHostPage(first, CodeAddr, code.Pointer, Protection.Read | Protection.Exec);
+        first.InstructionPointer = CodeAddr;
+        first.RunAArch64GuestSlice(2, stepping: false, sharedMemory: true);
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out var firstBytes, out _, out _));
+        Assert.True(firstBytes > 0);
+        using var sibling = first.Clone(true);
+        sibling.InstructionPointer = CodeAddr;
+        sibling.RunAArch64GuestSlice(2, stepping: false, sharedMemory: true);
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out var used, out _, out _));
+        Assert.Equal(2 * firstBytes, used);
+        Assert.Equal(firstBytes, first.ReclaimBlockCacheAtSafePoint());
+        Assert.Equal(firstBytes, sibling.ReclaimBlockCacheAtSafePoint());
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out used, out _, out _));
+        Assert.Equal(0UL, used);
+        sibling.WriteArmRegister(0, 0);
+        sibling.InstructionPointer = CodeAddr;
+        sibling.RunAArch64GuestSlice(2, stepping: false, sharedMemory: true);
+        Assert.Equal(1UL, sibling.ReadArmRegister(0));
+    }
+#endif
+
     [Fact]
     public void AArch64_GlobalBlockCacheCapReclaimsOldestQuiescentAddressSpace()
     {
@@ -89,7 +122,13 @@ public class EngineMmuTransferTests : IDisposable
         static void Warm(Engine cpu)
         {
             cpu.InstructionPointer = CodeAddr;
+#if FIBER_AARCH64_SMP
+            // Match the Android single-vCPU owner path. The low-level Run API
+            // defaults to an engine-private arena in an SMP build.
+            cpu.RunAArch64GuestSlice(2, stepping: false, sharedMemory: false);
+#else
             cpu.Run(maxInsts: 2);
+#endif
         }
 
         ulong blockBytes;
