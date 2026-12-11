@@ -1,9 +1,12 @@
 """Production deployment gates, with simulated HTTPS/Cloudflare responses."""
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +16,45 @@ import ensure_andish_domain
 
 
 class DeploymentSmokeTest(unittest.TestCase):
+    def test_http_transport_preserves_range_and_bounds_download(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "1048576")
+                self.end_headers()
+
+            def do_GET(self):
+                if self.headers.get("Range") == "bytes=4-7":
+                    self.send_response(206)
+                    self.send_header("Content-Range", "bytes 4-7/1048576")
+                    self.send_header("Content-Length", "4")
+                    self.end_headers()
+                    self.wfile.write(b"data")
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "1048576")
+                    self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/blob"
+                with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
+                    status, headers, body = check_andish_deployment.response(url, method="HEAD")
+                    self.assertEqual((status, headers["Content-Length"], body), (200, "1048576", b""))
+                    status, headers, body = check_andish_deployment.response(
+                        url, headers={"Range": "bytes=4-7"}, max_bytes=4)
+                    self.assertEqual((status, headers["Content-Range"], body), (206, "bytes 4-7/1048576", b"data"))
+                    with self.assertRaisesRegex(OSError, "curl GET"):
+                        check_andish_deployment.response(url, max_bytes=4)
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_release_smoke_binds_exact_range_and_manifest(self):
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
