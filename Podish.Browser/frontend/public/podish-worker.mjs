@@ -1,6 +1,6 @@
 import {attachQueue,} from './sab-ring.mjs';
 import {attachTunnelRing, attachTunnelControl} from './tunnel-sab.mjs';
-import {attachDerpStorage} from './derp-sab.mjs';
+import {attachDerpStorage, DERP_CLOSED} from './derp-sab.mjs';
 import {attachControlStorage} from './control-sab.mjs';
 import {commandAngleGles, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, MaxResidentTextureSegments, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus, submitAngleGpuFence, pollAngleGpuFence} from './angle-webgpu-probe.mjs';
 import {submitAngleResidentUpload, pollAngleResidentUpload, submitAngleReadback, pollAngleReadback, decideAngleReadback, finishAngleReadback} from './angle-webgpu-probe.mjs';
@@ -193,6 +193,12 @@ function derpRequestConnect() {
     return true;
 }
 function derpStatus() { return derp?.status() ?? -1; }
+function derpRevoke() {
+    if (!derp) return;
+    derp.setStatus(DERP_CLOSED);
+    signalInterrupt(IRQ_DERP_OUTPUT);
+    self.postMessage({type: 'derp-revoked'});
+}
 function derpCloseCode() { return derp?.closeCode() ?? 0; }
 function derpRxIntoMemory(ptr, cap) {
     if (!derp || !runtimeInstance) return -1;
@@ -356,6 +362,8 @@ async function getBrowserExports() {
         const pageQuery = new URL(self.location.href).searchParams;
         if (pageQuery.get('fuseProfile') === '1')
             builder.withEnvironmentVariable('PODISH_FUSE_PROFILE', '1');
+        if (pageQuery.get('networkProfile') === '1')
+            builder.withEnvironmentVariable('PODISH_NETWORK_PROFILE', '1');
         // The Native CLI takes the Android identity-delegation opt-in from the
         // trusted host environment; a browser worker has no environment, so the
         // explicit host choice arrives as a page parameter that only sets the
@@ -439,6 +447,7 @@ async function getBrowserExports() {
             controlTxFromMemory,
             derpRequestConnect,
             derpStatus,
+            derpRevoke,
             derpCloseCode,
             derpRxIntoMemory,
             derpTxFromMemory,

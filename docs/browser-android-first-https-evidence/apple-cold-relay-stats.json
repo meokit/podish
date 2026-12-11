@@ -1,0 +1,59 @@
+{
+  "note": "Latest aggregate relay stats preceding each marker. Counts cover all guest traffic, not just Apple; no attribution to a particular flow.",
+  "records": {
+    "AM1_BEGIN": {
+      "timeUtc": "07:21:10.106",
+      "ready": true,
+      "exitIpRx": 101,
+      "exitIpTx": 184,
+      "exitFlowRejected": 2,
+      "expired": 0,
+      "invalid": 0,
+      "noRoute": 25,
+      "queueRejected": 0,
+      "rxBackpressure": 0,
+      "engineErrors": 0,
+      "nonWg": 0,
+      "ipRx": 101,
+      "ipTx": 184,
+      "pendingRx": 0,
+      "peakQueue": 2
+    },
+    "AM1_END": {
+      "timeUtc": "07:22:06.938",
+      "ready": true,
+      "exitIpRx": 115,
+      "exitIpTx": 194,
+      "exitFlowRejected": 2,
+      "expired": 0,
+      "invalid": 0,
+      "noRoute": 25,
+      "queueRejected": 0,
+      "rxBackpressure": 0,
+      "engineErrors": 0,
+      "nonWg": 0,
+      "ipRx": 115,
+      "ipTx": 194,
+      "pendingRx": 0,
+      "peakQueue": 2
+    },
+    "FOCUS1": {
+      "timeUtc": "07:24:08.243",
+      "ready": true,
+      "exitIpRx": 155,
+      "exitIpTx": 230,
+      "exitFlowRejected": 3,
+      "expired": 0,
+      "invalid": 0,
+      "noRoute": 25,
+      "queueRejected": 0,
+      "rxBackpressure": 0,
+      "engineErrors": 0,
+      "nonWg": 0,
+      "ipRx": 155,
+      "ipTx": 230,
+      "pendingRx": 0,
+      "peakQueue": 2
+    }
+  }
+}

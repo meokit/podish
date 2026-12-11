@@ -1,0 +1,10 @@
+2026/12/11 15:22:02 TCP ForwarderRequest: 100.64.0.2:49314 -> 140.206.210.204:443
+2026/12/11 15:22:02 netstack: forwarding incoming connection to 140.206.210.204:443
+2026/12/11 15:22:02 TCP ForwarderRequest: 100.64.0.2:49315 -> 140.206.210.204:443
+2026/12/11 15:22:02 netstack: forwarding incoming connection to 140.206.210.204:443
+2026/12/11 15:22:24 netstack: forwarder connection to 140.206.210.204:443 closed
+2026/12/11 15:22:24 backend -> client close connection: close tcp [exit-host-LAN]:55789->140.206.210.204:443: shutdown: socket is not connected
+2026/12/11 15:22:26 backend -> client close connection: close tcp [exit-host-LAN]:55781->140.206.210.204:443: shutdown: socket is not connected
+2026/12/11 15:22:27 netstack: forwarder connection to 140.206.210.204:443 closed
+
+Host direct test of same observed address (TLS verification enabled): status=200 ip=140.206.210.204 verify=0 tls=0.068256s

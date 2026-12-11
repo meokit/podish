@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createDerpStorage, attachDerpStorage, DERP_STREAM_CAPACITY, DERP_OPEN} from '../public/derp-sab.mjs'
+import {createDerpStorage, attachDerpStorage, createDerpWebSocketTransport, DERP_STREAM_CAPACITY, DERP_OPEN, DERP_CLOSED} from '../public/derp-sab.mjs'
 import {createInterruptControllerStorage, attachInterruptController, IRQ_DERP, IRQ_DERP_OUTPUT, IRQ_TUNNEL} from '../public/interrupt-controller.mjs'
 
 test('independent byte streams preserve split writes and wrap without packet padding', () => {
@@ -35,4 +35,52 @@ test('DERP IRQs are independent of tunnel and both directions', () => {
     assert.equal(irq.take(IRQ_DERP), IRQ_DERP)
     assert.equal(irq.take(IRQ_DERP_OUTPUT), IRQ_DERP_OUTPUT)
     assert.equal(irq.take(IRQ_TUNNEL), IRQ_TUNNEL)
+})
+
+test('shared revocation stops draining queued DERP output', async () => {
+    const saved = globalThis.WebSocket
+    let socket
+    const sent = []
+    class FakeWebSocket {
+        static OPEN = 1
+        static CLOSING = 2
+        constructor() {
+            socket = this
+            this.readyState = 0
+            this.protocol = 'derp'
+            this.bufferedAmount = 0
+        }
+        send(bytes) { sent.push(...bytes) }
+        close() { this.readyState = 2 }
+    }
+    globalThis.WebSocket = FakeWebSocket
+    const storage = createDerpStorage()
+    const page = attachDerpStorage(storage), worker = attachDerpStorage(storage)
+    // Deterministic async wake. The underlying status is still actual SAB.
+    let wake
+    const irq = {
+        wait: () => new Promise(resolve => { wake = resolve }),
+        signal(mask) {
+            if (mask & IRQ_DERP_OUTPUT) { const next = wake; wake = null; next?.() }
+        }
+    }
+    const transport = createDerpWebSocketTransport('wss://fixture.invalid/derp', page, irq)
+    try {
+        transport.connect()
+        socket.readyState = FakeWebSocket.OPEN
+        socket.onopen()
+        worker.egress.tryWriteLossy(Uint8Array.of(1))
+        irq.signal(IRQ_DERP_OUTPUT)
+        await Promise.resolve()
+        assert.deepEqual(sent, [1])
+        worker.egress.tryWriteLossy(Uint8Array.of(2,3))
+        worker.setStatus(DERP_CLOSED)
+        irq.signal(IRQ_DERP_OUTPUT)
+        await Promise.resolve()
+        assert.deepEqual(sent, [1])
+        assert.equal(page.status(), DERP_CLOSED)
+    } finally {
+        await transport.stop()
+        globalThis.WebSocket = saved
+    }
 })

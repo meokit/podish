@@ -83,6 +83,9 @@ impl NoiseClient {
     pub fn ready(&self) -> bool {
         self.transport.is_some() && !self.failed
     }
+    pub fn has_pending_input(&self) -> bool {
+        !self.rx.is_empty()
+    }
     fn fail(&mut self) {
         self.failed = true;
         self.handshake = None;

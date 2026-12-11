@@ -1,0 +1,97 @@
+name: Build Andish macOS
+
+on:
+  workflow_call:
+    inputs:
+      image_run_id:
+        description: Successful Build Andish Android images run ID (andish-android-images artifact)
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      image_run_id:
+        description: Successful Build Andish Android images run ID (andish-android-images artifact)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: andish-macos
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the self-contained macOS ARM64 Android emulator
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require Apple silicon
+        run: test "$(uname -m)" = arm64
+
+      - name: Download Android release image stores
+        uses: actions/download-artifact@v4
+        with:
+          name: andish-android-images
+          path: artifacts/andish-images
+          run-id: ${{ inputs.image_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify image release provenance and checksums
+        run: python3 android/prepare-release-images.py verify artifacts/andish-images
+
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
+
+      - name: Install pinned Native Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --target aarch64-apple-darwin
+
+      - name: Install build dependencies
+        run: brew install cmake ninja
+
+      - name: Publish Release NativeAOT runtime
+        env:
+          NetstackRustToolchain: '1.99.1'
+          CMAKE_BUILD_PARALLEL_LEVEL: '4'
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+        run: |
+          set -euo pipefail
+          dotnet publish Podish.Cli/Podish.Cli.csproj -c Release -r osx-arm64 \
+            -p:PublishAot=true -p:PodishQualificationTools=false \
+            -p:FiberGuestI386=false -p:AArch64Jit=ON -p:FibercpuBakingPreset=3m -m:1 \
+            -o artifacts/andish-cli-publish 2>&1 | tee artifacts/andish-cli-publish.log
+          if grep -E "was built for newer .*macOS.* version" artifacts/andish-cli-publish.log; then
+            echo "Native object deployment target exceeds the requested macOS target" >&2
+            exit 1
+          fi
+
+      - name: Run package contract tests
+        run: python3 -m unittest discover -s scripts/tests -p 'test_andish_macos.py' -v
+
+      - name: Create and verify complete Andish app and DMG
+        # Ad-hoc signed CI build. Developer ID + notarization are a separate
+        # distribution gate, not implied by successful packaging.
+        run: |
+          python3 scripts/apple/package-andish.py \
+            --images artifacts/andish-images \
+            --publish-dir artifacts/andish-cli-publish \
+            --expected-runtime-commit "$(git rev-parse HEAD)" \
+            --out artifacts/andish-macos
+
+      - name: Upload complete macOS installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: andish-macos-arm64
+          path: |
+            artifacts/andish-macos/Andish-arm64.dmg
+            artifacts/andish-macos/sha256.txt
+            artifacts/andish-macos/package-manifest.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

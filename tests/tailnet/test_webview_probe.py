@@ -7,6 +7,8 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -28,6 +30,71 @@ EXTRACT = importlib.util.module_from_spec(EXTRACT_SPEC)
 EXTRACT_SPEC.loader.exec_module(EXTRACT)
 
 SCRATCH = ROOT / "artifacts/tmp"
+
+
+class NavigationScriptTest(unittest.TestCase):
+    def test_apple_first_cold_observes_one_navigation_without_retry(self):
+        script = PROBE.navigation_script(
+            site1="https://www.apple.com/", cold_webview=True, first_only=True)
+        self.assertIn("if [ 0 = 1 ]; then", script)
+        self.assertIn("PREWARM_SKIPPED", script)
+        self.assertIn("am start -W -a android.intent.action.VIEW -d https://www.apple.com/", script)
+        self.assertIn("sleep 120", script)
+        self.assertNotIn("RETRY_BEGIN", script)
+        self.assertNotIn("AM2_BEGIN", script)
+        self.assertNotIn(PROBE.SITE2, script)
+        self.assertTrue(script.endswith('k "PROBE_DONE"\n'))
+
+    def test_default_probe_keeps_warmup_and_both_retries(self):
+        script = PROBE.navigation_script()
+        self.assertIn("if [ 1 = 1 ]; then", script)
+        self.assertIn("sleep 60", script)
+        self.assertIn("RETRY_BEGIN", script)
+        self.assertIn("AM2_BEGIN", script)
+        self.assertIn("RETRY2_BEGIN", script)
+        self.assertIn(PROBE.SITE1, script)
+        self.assertIn(PROBE.SITE2, script)
+
+    def test_urls_remain_shell_literals_even_with_query_punctuation(self):
+        import shlex
+        site = "https://example.test/?name=O'Brian&marker=SITE2"
+        script = PROBE.navigation_script(site1=site)
+        command = next(line for line in script.splitlines()
+                       if line.startswith("am start -W "))
+        self.assertEqual(site, shlex.split(command)[6])
+        self.assertEqual(3, script.count("marker=SITE2"))  # DNS + first + retry
+
+
+@unittest.skipUnless(shutil.which("openssl"), "fixture certificate generation requires OpenSSL")
+class HttpsFixtureTest(unittest.TestCase):
+    def test_fixture_root_is_public_ca_and_leaf_identity_is_verified(self):
+        from https_fixture import make_fixture
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as scratch:
+            out = Path(scratch) / "https-fixture"
+            make_fixture(out, "100.64.0.3")
+            root = out / "root.pem"
+            name, data = PROBE.fixture_ca_entry(root)
+            self.assertRegex(name, r"system/etc/security/cacerts/[0-9a-f]{8}\.0")
+            self.assertEqual(root.read_bytes(), data)
+            self.assertEqual(0o600, (out / "leaf.key").stat().st_mode & 0o777)
+            with self.assertRaisesRegex(SystemExit, "must be a valid CA"):
+                PROBE.fixture_ca_entry(out / "leaf.pem")
+            with self.assertRaisesRegex(SystemExit, "exactly one public PEM"):
+                PROBE.fixture_ca_entry(out / "root.key")
+            verify = ["openssl", "verify", "-CAfile", str(root), "-purpose", "sslserver"]
+            leaf = str(out / "leaf.pem")
+            self.assertEqual(0, subprocess.run(
+                verify + ["-verify_ip", "100.64.0.3", leaf], capture_output=True).returncode)
+            self.assertNotEqual(0, subprocess.run(
+                verify + ["-verify_ip", "100.64.0.4", leaf], capture_output=True).returncode)
+
+    def test_fixture_names_are_confined_to_local_tailnet(self):
+        from https_fixture import fixture_san
+        self.assertEqual("DNS:peer.podish.test", fixture_san("peer.podish.test"))
+        for host in ("www.apple.com", "127.0.0.1", "100.128.0.1", "spoof.podish.test.example.com"):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                fixture_san(host)
 
 
 class BuildPropTest(unittest.TestCase):

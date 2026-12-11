@@ -4,6 +4,7 @@ using System.Text.Json;
 using Fiberish.Core;
 using Fiberish.Core.Net;
 using Fiberish.Diagnostics;
+using Fiberish.Memory;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -1396,9 +1397,12 @@ internal class Program
         var deviceConfigOption = new Option<string>("--config", "Device v1 JSON file") { IsRequired = true };
         var deviceImageOption = new Option<string>("--image", "Prepared Android ARM64 OCI image or store directory") { IsRequired = true };
         var deviceDryRunOption = new Option<bool>("--dry-run", "Print the resolved native CLI argument array without launching");
+        var deviceCheckRuntimeOption = new Option<bool>("--check-runtime",
+            "With --dry-run, verify the current runtime supports and can configure the Android CPU profile");
         androidRunCommand.AddOption(deviceConfigOption);
         androidRunCommand.AddOption(deviceImageOption);
         androidRunCommand.AddOption(deviceDryRunOption);
+        androidRunCommand.AddOption(deviceCheckRuntimeOption);
         var deviceDataOption = new Option<string?>("--data-volume", "Persistent SilkFS HOST_DIRECTORY:/data");
         var deviceQuotaOption = new Option<long?>("--data-quota-bytes", "Override logical data quota in bytes (4 GiB by default; 0 = legacy unlimited)");
         androidRunCommand.AddOption(deviceDataOption);
@@ -1413,6 +1417,25 @@ internal class Program
                 var device = AndroidDeviceConfig.Parse(await File.ReadAllTextAsync(configPath));
                 var runArgs = device.NativeSoftwareRunArguments(context.ParseResult.GetValueForOption(deviceImageOption)!,
                     context.ParseResult.GetValueForOption(deviceDataOption), context.ParseResult.GetValueForOption(deviceQuotaOption));
+                if (context.ParseResult.GetValueForOption(deviceCheckRuntimeOption))
+                {
+                    if (!context.ParseResult.GetValueForOption(deviceDryRunOption))
+                        throw new ArgumentException("--check-runtime requires --dry-run.");
+#if !FIBER_GUEST_AARCH64
+                    throw new InvalidOperationException("Native Android requires an AArch64 guest build.");
+#else
+                    // Use the actual native CPU option parser, not a build stamp
+                    // or an optimistic command-line-only check. This fails on
+                    // non-JIT builds before packaging opens any display.
+                    var cpuOptions = new List<string>();
+                    for (var i = 0; i + 1 < runArgs.Length; i++)
+                        if (runArgs[i] == "--cpu-opt")
+                            cpuOptions.Add(runArgs[++i]);
+                    using var cpuRuntime = new MemoryRuntimeContext();
+                    cpuRuntime.ConfigureCpu(cpuOptions.ToArray());
+                    cpuRuntime.FinishCpuRun();
+#endif
+                }
                 if (context.ParseResult.GetValueForOption(deviceDryRunOption))
                 {
                     Console.WriteLine(JsonSerializer.Serialize(runArgs, PodishCliJsonContext.Default.StringArray));
@@ -2042,12 +2065,20 @@ internal class Program
                 catch (Exception ex)
                 {
                     Logger.LogError(ex, "Wayland display failed");
+                    return 125;
+                }
+                finally
+                {
+                    // WindowClosed stops only the Wayland virtual daemon.
+                    // Terminate the guest init and await regular container
+                    // cleanup, including flushing the independent /data
+                    // SilkFS store. Otherwise closing the app leaves the
+                    // runtime alive forever, holding the device lock.
                     if (!runtimeTask.IsCompleted)
                     {
                         processController!.TrySignalInitProcess((int)LinuxSignal.SIGKILL);
                         runtimeTask.GetAwaiter().GetResult();
                     }
-                    return 125;
                 }
             }
 

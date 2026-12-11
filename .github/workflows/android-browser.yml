@@ -1,0 +1,198 @@
+name: Build Andish Browser
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_run_id:
+        description: Successful Build Andish Android images workflow run ID (andish-android-images artifact)
+        required: true
+        type: string
+      deploy:
+        description: Publish to the andish Cloudflare Pages project (requires production credentials)
+        default: false
+        type: boolean
+      r2_bucket:
+        description: R2 bucket provisioned for Andish Android images
+        default: andish
+        type: string
+
+  workflow_call:
+    inputs:
+      image_run_id:
+        required: true
+        type: string
+      deploy:
+        default: false
+        type: boolean
+      r2_bucket:
+        default: andish
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: andish-browser
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build complete Android Browser runtime and image bundle
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Android release image stores
+        uses: actions/download-artifact@v4
+        with:
+          name: andish-android-images
+          path: artifacts/andish-images
+          run-id: ${{ inputs.image_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify image release provenance and checksums
+        run: python3 android/prepare-release-images.py verify artifacts/andish-images
+
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
+
+      - name: Install pinned Browser Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --component rust-src --target wasm32-unknown-emscripten
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.21.1"
+
+      - name: Install build dependencies
+        run: brew install cmake ninja
+
+      - name: Bootstrap and verify shared Browser toolchain
+        run: |
+          python3 Podish.Browser/scripts/shared_toolchain.py \
+            --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 bootstrap
+          python3 Podish.Browser/scripts/shared_toolchain.py \
+            --root "$HOME/.podish/toolchain/browser-shared" verify
+
+      - name: Publish Release Browser runtime
+        env:
+          NetstackRustToolchain: '1.99.1'
+        run: |
+          python3 Podish.Browser/scripts/shared_toolchain.py \
+            --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 \
+            publish --out artifacts/browser-publish
+
+      - name: Test Android release and verify qualification exports are absent
+        run: |
+          python3 -m unittest discover -s scripts/tests -p 'test_android_pages.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_andish_deploy_smoke.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_deploy_pages.py' -v
+          node --experimental-strip-types --test Podish.Browser/cloudflare-pages/test/android-image.test.mjs
+          python3 Podish.Browser/scripts/check_release_exports.py artifacts/browser-publish/wwwroot
+
+      - name: Generate complete local bundle and validate Pages staging
+        env:
+          R2_BUCKET: ${{ inputs.r2_bucket }}
+        run: |
+          python3 Podish.Browser/scripts/deploy_pages.py \
+            --project-name andish --r2-bucket "$R2_BUCKET" \
+            --publish-dir artifacts/browser-publish/wwwroot \
+            --android-release-dir artifacts/andish-images \
+            --android-bundle-out artifacts/andish-browser \
+            --skip-upload --skip-deploy
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: andish-browser
+          path: artifacts/andish-browser/
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Retain original audited raw publish for deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: andish-browser-publish
+          path: artifacts/browser-publish/wwwroot/
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Deploy Andish Browser to Cloudflare Pages and R2
+    if: inputs.deploy
+    needs: build
+    runs-on: macos-latest
+    environment: ${{ vars.ANDISH_DEPLOY_ENV || 'cloudflare-pages' }}
+    timeout-minutes: 90
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: ${{ inputs.r2_bucket }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require scoped Pages and R2 credentials
+        shell: bash
+        run: |
+          set -eu
+          for key in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+            # Copy/pasted credentials can contain trailing whitespace. The
+            # S3 endpoint and Pages API require the canonical token/ID.
+            value="$(printf '%s' "${!key:-}" | tr -d '[:space:]')"
+            [[ -n "$value" ]] || { echo "Missing Cloudflare deployment environment credential: $key" >&2; exit 1; }
+            printf '::add-mask::%s\n' "$value"
+            printf '%s=%s\n' "$key" "$value" >> "$GITHUB_ENV"
+          done
+
+      - name: Download original audited publish (uncompressed Wasm present)
+        uses: actions/download-artifact@v4
+        with:
+          name: andish-browser-publish
+          path: artifacts/browser-publish/wwwroot
+
+      - name: Download original release images for independent verification
+        uses: actions/download-artifact@v4
+        with:
+          name: andish-android-images
+          path: artifacts/andish-images
+          run-id: ${{ inputs.image_run_id }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.21.1"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned deployment clients
+        run: |
+          npm install --global wrangler@4.42.0
+          python3 -m pip install boto3==1.43.78
+          python3 -m unittest discover -s scripts/tests -p 'test_android_pages.py' -v
+
+      - name: Ensure the dedicated Pages project exists
+        run: python3 Podish.Browser/scripts/ensure_andish_domain.py --project-only
+
+      - name: Deploy andish Pages project (Release only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 Podish.Browser/scripts/deploy_pages.py \
+            --project-name andish --r2-bucket "$R2_BUCKET" \
+            --publish-dir artifacts/browser-publish/wwwroot \
+            --android-release-dir artifacts/andish-images \
+            --branch main --commit-hash "$GITHUB_SHA" --keep-staging
+
+      - name: Ensure the production custom domain is attached
+        run: python3 Podish.Browser/scripts/ensure_andish_domain.py
+
+      - name: Validate production custom domain and image range serving
+        run: |
+          python3 Podish.Browser/scripts/check_andish_deployment.py https://andish.meokit.com \
+            --expected-image Podish.Browser/cloudflare-pages/.dist/android/image.json --wait-seconds 600

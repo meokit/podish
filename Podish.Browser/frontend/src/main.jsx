@@ -7,10 +7,13 @@ import './android-devices.css'
 applyColorScheme()
 
 const params = new URLSearchParams(globalThis.location.search)
-const productMode = params.get('devices') === 'android' && !params.has('android') && !params.has('import')
+// The Android-only Pages release injects a static product marker. The Linux
+// deployment and local diagnostic query entrypoints keep their existing behaviour.
+const dedicatedAndroid = document.querySelector('meta[name="podish-product"]')?.content === 'android'
+const productMode = dedicatedAndroid || (params.get('devices') === 'android' && !params.has('android') && !params.has('import'))
 
 if (productMode) {
-    document.title = 'Podish — Android Devices'
+    document.title = dedicatedAndroid ? 'Andish — Android Devices' : 'Podish — Android Devices'
     document.querySelector('meta[name="description"]')?.setAttribute('content', 'Local Android 13 device workspace.')
 } else {
     // Keep the Linux console's existing font styling. The Android device
@@ -26,6 +29,6 @@ root.render(<div role="status" className="p-6">Opening Podish…</div>)
 const loadAndroid = () => import('./AndroidDevices')
 const loadLinux = () => import('./App')
 const entry = productMode ? loadAndroid() : loadLinux()
-void entry.then(({default: App}) => root.render(createElement(App)), error => {
+void entry.then(({default: App}) => root.render(createElement(App, {dedicatedAndroid})), error => {
     root.render(<div role="alert" className="p-6">Podish could not load: {String(error.message || error)}</div>)
 })

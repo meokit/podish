@@ -371,6 +371,12 @@ public sealed class ContainerRuntimeService
             var separatedAndroid = request.EnableAndroidBinder &&
                 (request.DataVolume?.EndsWith(":/data", StringComparison.Ordinal) == true ||
                  request.FileSystemMounts.Any(m => m.GuestPath == "/data"));
+            // The native virtual KMS compositor creates its guest sysfs
+            // hierarchy before init, unlike Browser software Wayland. On
+            // immutable Android rootfs, give it an empty writable boot-only
+            // /sys mount rather than trying to mutate the source image.
+            var nativeGraphicsSysfs = separatedAndroid && !OperatingSystem.IsBrowser() &&
+                                      (request.EnableKmsDrm || request.CompositorScanout != null);
             if (separatedAndroid && !hasRootFileSystemFactory && fsBackend != ContainerFileSystemBackend.Layerfs)
                 throw new ContainerConfigurationException("Persistent Android /data requires an immutable layerfs root.");
             if (fsBackend is ContainerFileSystemBackend.OverlaySilkfs or ContainerFileSystemBackend.OverlayTmpfs)
@@ -428,7 +434,8 @@ public sealed class ContainerRuntimeService
                 {
                     if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
                             out immutableLayerProvider, out var layerError, repairIndexes: false,
-                            memoryContext: runtime.MemoryContext, androidBootStorage: separatedAndroid))
+                            memoryContext: runtime.MemoryContext, androidBootStorage: separatedAndroid,
+                            nativeGraphicsSysfs: nativeGraphicsSysfs))
                         throw new ContainerConfigurationException(layerError);
 
                     rootSb = layerLowerSb!;
@@ -481,7 +488,7 @@ public sealed class ContainerRuntimeService
                 var managedMounts = new List<ContainerFileSystemMount>(request.FileSystemMounts);
                 managedMounts.AddRange(request.TmpfsMounts.Select(ContainerStorageMounts.Tmpfs));
                 if (separatedAndroid)
-                    managedMounts.AddRange(AndroidBootStorage.Mounts(runtime));
+                    managedMounts.AddRange(AndroidBootStorage.Mounts(runtime, nativeGraphicsSysfs));
                 NativeDataVolume? nativeVolume = null;
                 if (request.DataVolumeFormat != "silkfs")
                     throw new ContainerConfigurationException("Data volume format must be silkfs.");
@@ -1109,7 +1116,8 @@ public sealed class ContainerRuntimeService
 
     private bool TryCreateLayerLower(DeviceNumberManager devNumbers, string ociStoreDir, out SuperBlock? lowerSb,
         out IDisposable? provider,
-        out string error, bool repairIndexes = true, MemoryRuntimeContext? memoryContext = null, bool androidBootStorage = false)
+        out string error, bool repairIndexes = true, MemoryRuntimeContext? memoryContext = null,
+        bool androidBootStorage = false, bool nativeGraphicsSysfs = false)
     {
         lowerSb = null;
         provider = null;
@@ -1242,7 +1250,7 @@ public sealed class ContainerRuntimeService
 
         var merged = OciLayerIndexMerger.Merge(layerIndexes);
         if (androidBootStorage)
-            AndroidBootStorage.PrepareIndex(merged);
+            AndroidBootStorage.PrepareIndex(merged, nativeGraphicsSysfs);
         var layerType = FileSystemRegistry.Get("layerfs");
         if (layerType == null)
         {

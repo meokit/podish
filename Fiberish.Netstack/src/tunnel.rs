@@ -18,6 +18,11 @@ pub(crate) struct TunnelDevice {
 }
 
 impl TunnelDevice {
+    pub(crate) fn clear_queued_packets(&mut self) {
+        self.rx.clear();
+        self.tx.clear();
+    }
+
     pub(crate) fn new(mtu: u16) -> Self {
         Self {
             mtu: usize::from(mtu),

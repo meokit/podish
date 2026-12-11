@@ -1,0 +1,89 @@
+{
+  "mode": "enabled",
+  "sites": [
+    "https://100.64.0.3/first-visit"
+  ],
+  "coldWebView": true,
+  "firstOnly": true,
+  "completed": true,
+  "bootCompleted": true,
+  "firstFrameSeconds": 196.62538774999848,
+  "pageConclusionValid": true,
+  "attempts": [
+    {
+      "name": "site1-first",
+      "url": "https://100.64.0.3/first-visit",
+      "status": "ok",
+      "totalTimeMs": 46326,
+      "focus": "[08:01:23.159] [INFO] Fiberish.Syscalls.SyscallManager: [guest kmsg] WVB|FOCUS1 window=  mCurrentFocus=Window{fa1751a u0 org.chromium.webview_shell/org.chromium.webview_shell.WebViewBrowserActivity}   mFocusedApp=ActivityRecord{91098b u0 org.chromium.webview_shell/.WebViewBrowserActivity} t8} ",
+      "focusWebView": true,
+      "errorCodes": "",
+      "errCount": 0,
+      "shots": [
+        "site1-3s",
+        "site1-20s",
+        "site1-45s",
+        "site1-75s",
+        "site1-105s",
+        "site1-150s",
+        "site1-final"
+      ]
+    }
+  ],
+  "shotDetails": [
+    {
+      "tag": "site1-3s",
+      "file": "site1-3s.png",
+      "seconds": 411.4,
+      "focus": "",
+      "focusWebView": false
+    },
+    {
+      "tag": "site1-20s",
+      "file": "site1-20s.png",
+      "seconds": 427.4,
+      "focus": "",
+      "focusWebView": false
+    },
+    {
+      "tag": "site1-45s",
+      "file": "site1-45s.png",
+      "seconds": 452.8,
+      "focus": "",
+      "focusWebView": false
+    },
+    {
+      "tag": "site1-75s",
+      "file": "site1-75s.png",
+      "seconds": 482.4,
+      "focus": "",
+      "focusWebView": false
+    },
+    {
+      "tag": "site1-105s",
+      "file": "site1-105s.png",
+      "seconds": 513.5,
+      "focus": "",
+      "focusWebView": false
+    },
+    {
+      "tag": "site1-150s",
+      "file": "site1-150s.png",
+      "seconds": 558.4,
+      "focus": "",
+      "focusWebView": false
+    },
+    {
+      "tag": "site1-final",
+      "file": "site1-final.png",
+      "seconds": 605.3,
+      "focus": "[08:01:23.159] [INFO] Fiberish.Syscalls.SyscallManager: [guest kmsg] WVB|FOCUS1 window=  mCurrentFocus=Window{fa1751a u0 org.chromium.webview_shell/org.chromium.webview_shell.WebViewBrowserActivity}   mFocusedApp=ActivityRecord{91098b u0 org.chromium.webview_shell/.WebViewBrowserActivity} t8} ",
+      "focusWebView": true
+    }
+  ],
+  "displayDiagnostics": {
+    "error": "display diagnostic timeout"
+  },
+  "networkProfileEvents": 164,
+  "networkProfileSha256": "f7bca1f9f038cd3148f514c008990afb576b4a276768ef51c0d5c8a7d2fe740b"
+}

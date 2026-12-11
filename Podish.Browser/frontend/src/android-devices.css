@@ -117,3 +117,6 @@
     .android-welcome { min-height: 55dvh; padding: 14px; }
 }
 @media (prefers-color-scheme: light) { .android-app { color-scheme: dark; } }
+
+.android-tailnet { margin-top: 16px; }
+.android-tailnet .android-secondary, .android-tailnet .android-primary { margin: 6px 8px 0 0; }

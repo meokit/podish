@@ -1,0 +1,77 @@
+{
+  "mode": "enabled",
+  "sites": [
+    "https://www.apple.com/"
+  ],
+  "coldWebView": true,
+  "firstOnly": true,
+  "completed": true,
+  "bootCompleted": true,
+  "firstFrameSeconds": 205.86747050000122,
+  "pageConclusionValid": true,
+  "attempts": [
+    {
+      "name": "site1-first",
+      "url": "https://www.apple.com/",
+      "status": "timeout",
+      "totalTimeMs": null,
+      "focus": "[07:24:08.243] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] WVB|FOCUS1 window=  mCurrentFocus=Window{7134a4c u0 org.chromium.webview_shell/org.chromium.webview_shell.WebViewBrowserActivity}   mFocusedApp=ActivityRecord{74aced8 u0 org.chromium.webview_shell/.WebViewBrowserActivity} t8} ",
+      "focusWebView": true,
+      "errorCodes": "",
+      "errCount": 0,
+      "shots": [
+        "site1-3s",
+        "site1-20s",
+        "site1-45s",
+        "site1-75s",
+        "site1-105s",
+        "site1-150s"
+      ]
+    }
+  ],
+  "shotDetails": [
+    {
+      "tag": "site1-3s",
+      "file": "site1-3s.png",
+      "seconds": 431.8,
+      "focus": "",
+      "focusWebView": false
+    },
+    {
+      "tag": "site1-20s",
+      "file": "site1-20s.png",
+      "seconds": 448.3,
+      "focus": "",
+      "focusWebView": false
+    },
+    {
+      "tag": "site1-45s",
+      "file": "site1-45s.png",
+      "seconds": 472.7,
+      "focus": "",
+      "focusWebView": false
+    },
+    {
+      "tag": "site1-75s",
+      "file": "site1-75s.png",
+      "seconds": 503.4,
+      "focus": "",
+      "focusWebView": false
+    },
+    {
+      "tag": "site1-105s",
+      "file": "site1-105s.png",
+      "seconds": 532.6,
+      "focus": "",
+      "focusWebView": false
+    },
+    {
+      "tag": "site1-150s",
+      "file": "site1-150s.png",
+      "seconds": 577.2,
+      "focus": "",
+      "focusWebView": false
+    }
+  ],
+  "note": "Guest probe completed and snapshots captured. Historical optional display RPC hung; result was preserved by interrupt and only that test process terminated. Activity timeout or zero logcat net::ERR count is not a success criterion."
+}

@@ -83,6 +83,9 @@ export function createPodishWorkerClient() {
         const rawWasm = search.get('rawwasm')
         if (search.get('fuseProfile') === '1')
             workerUrl.searchParams.set('fuseProfile', '1')
+        // Explicit diagnostics opt-in, only bounded local TCP metadata.
+        if (search.get('networkProfile') === '1')
+            workerUrl.searchParams.set('networkProfile', '1')
         // Page-level identity-delegation opt-in for this visitor's Android guest;
         // the worker turns it back into PODISH_ANDROID_STRICT_IDENTITY_CAPS. It
         // grants no host capability, and a query string is all it takes to set it.
@@ -589,10 +592,14 @@ export function createPodishWorkerClient() {
     }
 
     function startRunLoop() {
-        if (controlSession || derpProbe || tunnelPump || guestTunnelActive) throw new Error('Worker already has an active run loop.')
+        const liveControl = tailnetRelay?.live && tailnetRelay.control === controlSession?.api &&
+            !controlSession.stopping && !controlSession.inFlight
+        if (((controlSession || tailnetRelay?.live) && !liveControl) || derpProbe || tunnelPump || guestTunnelActive)
+            throw new Error('Worker already has an active run loop or its live control session ended.')
         resetTunnel()
         if (tailnetRelay && !tailnetRelay.ready) throw new Error("Tailnet relay not ready.")
-        if (tailnetRelay) tailnetRelay.timer = setInterval(() => sabState.irq.signal(IRQ_DERP), 1000)
+        if (tailnetRelay) tailnetRelay.timer = setInterval(() =>
+            sabState.irq.signal(IRQ_DERP | (tailnetRelay?.live ? IRQ_CONTROL : 0)), 1000)
         guestTunnelActive = true
         worker.postMessage({type: 'run-session'})
     }
@@ -602,6 +609,13 @@ export function createPodishWorkerClient() {
         const message = event.data
         if (message?.type === 'derp-connect') {
             derpProbe?.connect()
+            return
+        }
+        if (message?.type === 'derp-revoked') {
+            if (tailnetRelay?.live) {
+                tailnetRelay.ready = false
+                void tailnetRelay.transport?.stop()
+            }
             return
         }
         if (message?.type === 'http-rpc-kick') {
@@ -634,6 +648,8 @@ export function createPodishWorkerClient() {
             // The worker could not put the terminal packet through the ring; the
             // explicit take path hands it over exactly once.
             const {code, storageStatus, storageMessage} = message.terminal
+            guestTunnelActive = false
+            if (tailnetRelay?.timer) clearInterval(tailnetRelay.timer)
             onControlCallback?.(encodeExitPacket({code, storageStatus, storageMessage}))
             return
         }
@@ -791,7 +807,8 @@ export function createPodishWorkerClient() {
             throw new Error('Invalid control configuration.')
         const storage = createControlStorage()
         const sidecar = attachControlStorage(storage)
-        const session = {transport: null, stopping: false, inFlight: null}
+        const session = {transport: null, stopping: false, inFlight: null, stopPromise: null,
+            state: 'Connecting', relayOwned: false}
         controlSession = session
         try {
             await ready
@@ -814,51 +831,68 @@ export function createPodishWorkerClient() {
                 if (terminated || session.stopping || controlSession !== session)
                     throw new Error('Control session stopped.')
             }
-            function poll(waitMs = 250) {
+            function call(operation) {
                 ensureRunning()
-                if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 250 || session.inFlight)
-                    throw new Error('Invalid or concurrent control poll.')
-                const task = (async () => {
+                if (session.relayOwned) throw new Error('The live relay owns the control stream.')
+                if (session.inFlight) throw new Error('Concurrent control operation.')
+                const task = Promise.resolve().then(operation)
+                session.inFlight = task
+                return task.finally(() => { if (session.inFlight === task) session.inFlight = null })
+            }
+            function poll(waitMs = 250) {
+                if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 250)
+                    throw new Error('Invalid control poll.')
+                return call(async () => {
                     const code = await invoke('PollControlSession', [waitMs])
                     const state = states[code] ?? 'ProtocolError'
+                    if (state !== 'Idle') session.state = state
                     if (code < 0) transport.disconnect()
                     const reason = code < 0 ? 'Control worker I/O error' :
                         code === 2 || code >= 5 ? await invoke('CopyControlError') : ''
                     return {state, reason, ...transport.stats()}
-                })()
-                session.inFlight = task
-                return task.finally(() => { if (session.inFlight === task) session.inFlight = null })
+                })
             }
             const api = {
                 machinePublic: 'mkey:' + publics.slice(0, 64).toLowerCase(),
                 nodePublic: 'nodekey:' + publics.slice(64).toLowerCase(),
                 poll,
-                async netmap() {
-                    ensureRunning()
-                    const text = await invoke('CopyControlNetmap')
-                    return text ? JSON.parse(text) : null
+                netmap() {
+                    return call(async () => {
+                        const text = await invoke('CopyControlNetmap')
+                        return text ? JSON.parse(text) : null
+                    })
                 },
                 exportPrivateIdentity() {
-                    ensureRunning()
-                    return invoke('ExportControlPrivateIdentity')
+                    return call(() => invoke('ExportControlPrivateIdentity'))
                 },
                 authUrl() {
-                    ensureRunning()
-                    return invoke('CopyControlAuthUrl')
+                    return call(() => invoke('CopyControlAuthUrl'))
+                },
+                continueAuthorization() {
+                    return call(async () => {
+                        if (session.state !== 'AuthNeeded')
+                            throw new Error('Control session is not awaiting authorization.')
+                        if (!await invoke('ContinueControlAuthorization'))
+                            throw new Error('Control authorization could not be resumed.')
+                        session.state = 'Authorizing'
+                    })
                 },
                 disconnect() { transport.disconnect() },
                 stats: transport.stats,
-                async stop() {
-                    if (session.stopping) return
+                stop() {
+                    if (session.stopPromise) return session.stopPromise
                     session.stopping = true
-                    await transport.stop()
-                    try {
-                        await session.inFlight?.catch(() => {})
-                        if (!terminated) await invoke('StopControlSession')
-                    } finally {
-                        if (!terminated) worker.postMessage({type: 'detach-control'})
-                        if (controlSession === session) controlSession = null
-                    }
+                    session.stopPromise = (async () => {
+                        try {
+                            await transport.stop()
+                            await session.inFlight?.catch(() => {})
+                            if (!terminated) await invoke('StopControlSession')
+                        } finally {
+                            if (!terminated) worker.postMessage({type: 'detach-control'})
+                            if (controlSession === session) controlSession = null
+                        }
+                    })()
+                    return session.stopPromise
                 },
             }
             session.api = api
@@ -876,16 +910,26 @@ export function createPodishWorkerClient() {
 
     // Explicit handoff: snapshot/keys remain inside Rust; select the DERP
     // endpoint from the authenticated netmap. No guest route mutation.
-    async function startTailnetRelay(control, region, exitNodeKey = null) {
+    function startTailnetRelay(control, region, exitNodeKey = null) {
+        return startTailnetRelayCore(control, region, exitNodeKey, false)
+    }
+
+    function startLiveTailnetRelay(control, region, exitNodeKey = null) {
+        return startTailnetRelayCore(control, region, exitNodeKey, true)
+    }
+
+    async function startTailnetRelayCore(control, region, exitNodeKey, live) {
         if (terminated || !controlSession || controlSession.api !== control || controlSession.inFlight ||
-            tailnetRelay || derpProbe || tunnelPump || guestTunnelActive)
+            controlSession.stopping || controlSession.relayOwned || tailnetRelay || derpProbe || tunnelPump || guestTunnelActive)
             throw new Error('Tailnet relay requires an idle registered control session.')
+        const owner = controlSession
         const map = await control.netmap()
         const relayNode = map?.DERPMap?.find(r => r.RegionID === region)?.Nodes?.[0]
-        if (!relayNode || map.Stale || !Number.isInteger(relayNode.DERPPort) || relayNode.DERPPort < 1 ||
-            relayNode.DERPPort > 65535 || typeof relayNode.HostName !== 'string')
+        const port = live && (relayNode?.DERPPort === 0 || relayNode?.DERPPort == null) ? 443 : relayNode?.DERPPort
+        if (!relayNode || map.Stale || !Number.isInteger(port) || port < 1 ||
+            port > 65535 || typeof relayNode.HostName !== 'string')
             throw new Error('No fresh authenticated DERP region.')
-        const url = new URL('wss://' + relayNode.HostName + ':' + relayNode.DERPPort + '/derp')
+        const url = new URL('wss://' + relayNode.HostName + ':' + port + '/derp')
         if (url.username || url.password || url.hash || url.search || url.pathname !== '/derp')
             throw new Error('Invalid DERP endpoint.')
         if (exitNodeKey !== null) {
@@ -898,14 +942,22 @@ export function createPodishWorkerClient() {
         if (!await invoke('QualificationToolsEnabled', []))
             throw new Error('Tailnet data plane requires a qualification build ' +
                 '(-p:PodishQualificationTools=true); this publish does not export it.')
-        const prepared = exitNodeKey === null
-            ? await invoke('PrepareTailnetDataPlane', [region])
-            : await invoke('PrepareTailnetExitDataPlane', [region, exitNodeKey])
-        if (!prepared) throw new Error('Tailnet snapshot or exit selection rejected.')
-        const relay = {transport: null, ready: false, timer: null}
+        if (terminated || controlSession !== owner || owner.inFlight || owner.stopping || tailnetRelay)
+            throw new Error('Tailnet control session changed.')
+        if (live) owner.relayOwned = true
+        const relay = {transport: null, ready: false, timer: null, live,
+            control: live ? control : null, stopPromise: null}
         tailnetRelay = relay
         try {
-            await control.stop()
+            const prepared = live
+                ? await invoke('PrepareLiveTailnetDataPlane', [region, exitNodeKey ?? ''])
+                : exitNodeKey === null
+                    ? await invoke('PrepareTailnetDataPlane', [region])
+                    : await invoke('PrepareTailnetExitDataPlane', [region, exitNodeKey])
+            if (!prepared) throw new Error(live ?
+                'Live Tailnet policy, peer or exit selection is unsupported or stale.' :
+                'Tailnet snapshot or exit selection rejected.')
+            if (!live) await control.stop()
             const storage = createDerpStorage()
             sabState.irq.take(IRQ_DERP | IRQ_DERP_OUTPUT)
             worker.postMessage({type: 'attach-derp', storage})
@@ -919,6 +971,8 @@ export function createPodishWorkerClient() {
                 if (stats.ready) break
             } while (performance.now() - started < 15000)
             if (!stats.ready) throw new Error('Authenticated DERP session timeout.')
+            if (tailnetRelay !== relay || relay.stopPromise)
+                throw new Error('Tailnet relay stopped.')
             relay.ready = true
             return {...stats, elapsedMs: performance.now()-started, transport: relay.transport.stats()}
         } catch (e) {
@@ -931,14 +985,19 @@ export function createPodishWorkerClient() {
         if (!tailnetRelay) return
         if (guestTunnelActive) throw new Error('Stop the guest before releasing its relay.')
         const relay = tailnetRelay
-        if (relay.timer) clearInterval(relay.timer)
-        await relay.transport?.stop()
-        try {
-            if (!terminated) await invoke('StopTailnetDataPlane')
-        } finally {
-            if (!terminated) worker.postMessage({type: 'detach-derp'})
-            tailnetRelay = null
-        }
+        relay.stopPromise ??= (async () => {
+            if (relay.timer) clearInterval(relay.timer)
+            relay.ready = false
+            try {
+                await relay.transport?.stop()
+                if (!terminated) await invoke('StopTailnetDataPlane')
+            } finally {
+                if (!terminated) worker.postMessage({type: 'detach-derp'})
+                try { await relay.control?.stop() }
+                finally { if (tailnetRelay === relay) tailnetRelay = null }
+            }
+        })()
+        return relay.stopPromise
     }
 
     async function importDataVolumeFile(volumeId, quotaBytes, file) {
@@ -1007,6 +1066,7 @@ export function createPodishWorkerClient() {
         runDerpSessionProbe,
         startControlSession,
         startTailnetRelay,
+        startLiveTailnetRelay,
         stopTailnetRelay,
         startTunnelPump,
         stopTunnelPump,

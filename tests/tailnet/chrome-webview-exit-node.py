@@ -19,6 +19,7 @@ without any tailnet session: it only boots the software display, so a run can
 attribute a missing frame to the image instead of the network path.
 """
 import argparse
+import base64
 import functools
 from http.server import ThreadingHTTPServer
 import hashlib
@@ -27,6 +28,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import ssl
 import subprocess
@@ -49,6 +51,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from serve_browserwasm import CoopCoepHandler  # noqa: E402
 from static_files import StaticRoutes  # noqa: E402
 from fixture_state import STATE  # noqa: E402
+from https_fixture import fixture_san  # noqa: E402
 from webview_provider import MEMBERS as WEBVIEW_PROVIDER_MEMBERS  # noqa: E402
 
 # Built out of tree by android/build-wayland-hwc.sh; the browser-lite rootfs
@@ -94,8 +97,10 @@ while [ "$i" -lt 12 ]; do
     i=$((i+1)); sleep 5
 done
 # Distinctive destination: only the probe uses this port on this host.
+if [ 'EXTRA_CONTROLS_ENABLED' = 1 ]; then
 /system/bin/timeout 6 /system/bin/toybox nc -w 3 1.1.1.1 47123 >/dev/null 2>&1
 k "SIGNAL_PORT_RC=$?"
+fi
 if waitprop sys.boot_completed 600 1; then k "BOOT_COMPLETED=1"; else k "BOOT_TIMEOUT boot=$(getprop sys.boot_completed)"; fi
 
 k "PKG_WEBVIEW_BEGIN"
@@ -141,15 +146,19 @@ if [ -n "$dnsp" ]; then
     k "DNS_NC_RC=$?"
     head -4 /data/local/tmp/wv-dns-out.txt | while IFS= read -r l; do k "DNS_NC|$l"; done
 fi
+if [ 'EXTRA_CONTROLS_ENABLED' = 1 ]; then
 k "DNS_PUBLIC|$(timeout 10 ping -c 1 -W 3 example.com 2>&1 | grep -m1 -E 'PING |unknown host|bad address|Name or service')"
+fi
 k "DNS_END"
 
 # Guest-side control for the exit path, independent of WebView.
+if [ 'EXTRA_CONTROLS_ENABLED' = 1 ]; then
 k "NC_BEGIN"
 printf '%s\r\n' 'GET / HTTP/1.1' 'Host: 1.1.1.1' 'Connection: close' '' > /data/local/tmp/wv-nc.txt
 /system/bin/timeout 15 /system/bin/toybox nc -w 10 1.1.1.1 80 < /data/local/tmp/wv-nc.txt > /data/local/tmp/wv-nc-out.txt 2>&1
 k "NC_RC=$?"
 head -6 /data/local/tmp/wv-nc-out.txt | while IFS= read -r l; do k "NC|$l"; done
+fi
 
 # Name resolution is part of the public-site failure story: a poisoned or
 # rewritten answer points the client at the wrong host, and the TLS handshake
@@ -157,6 +166,7 @@ head -6 /data/local/tmp/wv-nc-out.txt | while IFS= read -r l; do k "NC|$l"; done
 # addresses the guest actually gets, next to the literal-IP control above.
 k "RESOLVE_BEGIN"
 for u in 'SITE1' 'SITE2'; do
+    [ -n "$u" ] || continue
     hostport=${u#*://}
     name=${hostport%%/*}
     k "RESOLVE|$name|$(ping -c 1 -W 2 "$name" 2>&1 | grep -m1 -E 'PING |unknown host')"
@@ -188,12 +198,14 @@ k "ZYGOTE pid=$z"
 k "MULTIPROCESS_CMD $(cmd webviewupdate enable-multiprocess false 2>&1)"
 k "MULTIPROCESS_STATE $(dumpsys webviewupdate 2>/dev/null | grep -i 'multiprocess' | tr '\n' ' ')"
 
-# Warm the WebView client once before the timed launches. On this guest the
+# Warm the WebView client once before the timed launches (unless investigating
+# the actual first cold navigation). On this guest the
 # first cold start loads the provider, spins up the child zygote and starts the
 # sandboxed renderer, which takes well over the fixed `am start -W` budget
 # (~52s), so a cold timed launch reports `Status: timeout` even when the page
 # appears later. The warm-up is a plain VIEW intent to about:blank; it changes
 # no product behaviour and makes the measured launches measure the page.
+if [ 'PREWARM_ENABLED' = 1 ]; then
 k "PREWARM_BEGIN"
 am start -n org.chromium.webview_shell/.WebViewBrowserActivity -a android.intent.action.VIEW -d 'about:blank' 2>&1 |
     while IFS= read -r l; do k "PREWARM|$l"; done
@@ -216,6 +228,9 @@ k "PREWARM_FOCUS iterations=$n warm=$warm focus=$focus"
 # about:blank once the activity is focused.
 sleep 20
 k "PREWARM_END"
+else
+    k "PREWARM_SKIPPED"
+fi
 
 # Record what the guest's own ConnectivityService thinks of the network, and
 # give the system a fixed settle window, before the first timed navigation. A
@@ -227,19 +242,25 @@ sleep 45
 k "STATE_SETTLED ts=$(date +%s) load=$(cat /proc/loadavg) partial=$(dumpsys connectivity 2>/dev/null | grep -c PARTIAL_CONNECTIVITY) validated=$(dumpsys connectivity 2>/dev/null | grep -c VALIDATED) active=$(dumpsys connectivity 2>/dev/null | grep -m1 'Active default network')"
 
 # Site 1: explicit VIEW intent for the real public site.
-logcat -c 2>/dev/null
-k "AM1_BEGIN"
+logcat -c -b all 2>/dev/null
+k "AM1_BEGIN ts=$(date +%s)"
 am start -W -a android.intent.action.VIEW -d 'SITE1' 2>&1 | while IFS= read -r l; do k "AM1|$l"; done
-k "AM1_END"
-sleep 60
+k "AM1_END ts=$(date +%s)"
+sleep 'SITE1_OBSERVATION_SECONDS'
 k "FOCUS1 window=$(dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp' | tr '\n' ' ')"
 app=$(pidof com.android.webview_shell 2>/dev/null || pidof org.chromium.webview_shell)
 k "APPSTAT $( [ -n "$app" ] && grep -E '^(Uid|Gid|CapEff|NoNewPrivs|Seccomp):' /proc/$app/status 2>/dev/null | tr '\n' ' ')"
 logcat -d -v brief 2>/dev/null | grep -iE 'net::ERR_|WebViewFactory|cr_LibraryLoader|webview|chromium|setresgid|setresuid|SIGABRT|FATAL' | tail -60 |
     while IFS= read -r l; do k "LOG1|$l"; done
+# The events buffer is distinct from main/system. Keep time-stamped relevant
+# connectivity transitions from this navigation; never infer stability from
+# only the before/after dumpsys snapshots.
+logcat -d -b events -v epoch 2>/dev/null | grep -iE 'connectivity|netd|network.*(state|agent)' | tail -60 |
+    while IFS= read -r l; do k "NET1|$l"; done
 k "ERR1_CODES=$(errcodes | tr '\n' ',')"
 k "ERR1_COUNT=$(errcodes | wc -l | tr -d ' ')"
 k "STAGE1_DONE"
+# FIRST_ONLY_END
 
 # Same-boot retry with the same URL. If the first navigation aborted while the
 # guest was still settling, a second attempt on a quiet system succeeds; if the
@@ -432,7 +453,7 @@ PAGE = r"""<!doctype html><meta charset=utf-8><link rel=icon href=data:,><canvas
 <script type=module>
 import {createPodishWorkerClient} from '/src/worker-client.js';
 const client=createPodishWorkerClient(), dec=new TextDecoder();
-const ev=window.evidence={output:"",kmsg:[],allLogs:[],stats:[],events:[],errors:[],frames:0};
+const ev=window.evidence={output:"",kmsg:[],allLogs:[],networkProfile:[],stats:[],events:[],errors:[],frames:0};
 const pre=document.querySelector("pre");
 let buf="";
 // /dev/kmsg writes from the guest arrive on the console output stream, so the
@@ -447,6 +468,7 @@ client.onOutput((_,data)=>{
 });
 client.onLog((_,m)=>{
     if(ev.allLogs.length<200000) ev.allLogs.push(m);
+    if(m.includes("NET_PROFILE ") && ev.networkProfile.length<4096) ev.networkProfile.push(m);
     if(m.includes("WVB|")){ev.kmsg.push(m); pre.textContent+=m+"\n";}
     let i=m.indexOf("TAILNET_STATS ");
     if(i>=0){try{ev.stats.push(JSON.parse(m.slice(i+14)));}catch{ev.errors.push("stats parse");}}
@@ -510,11 +532,11 @@ window.canvasStats=()=>{
 </script>"""
 
 
-def make_static_routes(fixture, wwwroot):
+def make_static_routes(fixture, wwwroot, client_src=None):
     """Every tree this harness serves; nothing else is reachable."""
     return StaticRoutes([
         ("/fixture/", fixture),
-        ("/src/", ROOT / "Podish.Browser/frontend/src"),
+        ("/src/", client_src or ROOT / "Podish.Browser/frontend/src"),
         ("/public/", wwwroot),
     ])
 
@@ -808,25 +830,49 @@ def layer_add_provider(tar, contents, source):
         os.close(root)
 
 
+def navigation_script(site1=SITE1, site2=SITE2, peer_url="", http_ip_url="",
+                      dns_peer_name="", cold_webview=False, first_only=False):
+    """Render the guest script with one isolated first navigation when requested."""
+    script = PROBE_SH
+    if first_only:
+        script = script.split("# FIRST_ONLY_END", 1)[0] + 'k "PROBE_DONE"\n'
+    script = script.replace("# PEER_SITE\n", PEER_SH if peer_url else "")
+    script = script.replace("# IPHTTP_SITE\n", IPHTTP_SH if http_ip_url else "")
+    values = {
+        "SITE1": site1, "SITE2": "" if first_only else site2, "PEER": peer_url,
+        "IPHTTP_SITE": http_ip_url, "DNSPEER": dns_peer_name,
+        "PREWARM_ENABLED": "0" if cold_webview else "1",
+        # First-only is for attribution, not shell public-network smoke tests.
+        "EXTRA_CONTROLS_ENABLED": "0" if first_only else "1",
+        # Give a cold application time to paint *after* am start -W returned;
+        # a timeout still does not mean that the page failed.
+        "SITE1_OBSERVATION_SECONDS": "120" if first_only else "60",
+    }
+    # A one-pass replacement keeps values shell literals and cannot turn a
+    # placeholder embedded in a URL into a different endpoint.
+    return re.sub(r"'([A-Z0-9_]+)'",
+                  lambda m: shlex.quote(values[m[1]]) if m[1] in values else m[0],
+                  script)
+
+
 def make_fixture(base, out, include_webview, hw_timeout_multiplier=0, display_only=False,
                  hwc_so=None, webview_provider=None, peer_url="", http_ip_url="", site2=SITE2,
-                 dns_peer_name=""):
+                 dns_peer_name="", site1=SITE1, cold_webview=False, first_only=False,
+                 https_fixture_ca=None):
     """Append one diagnostic layer: the probe service, plus what the image lacks."""
     archive = out / "diagnostic.tar"
     contents = {}
     with tarfile.open(archive, "w", format=tarfile.USTAR_FORMAT) as tar:
-        script = (DISPLAY_PROBE_SH if display_only else PROBE_SH)
-        # Splice the optional peer-URL block in first, then substitute its URL:
-        # the other order leaves the literal placeholder inside the block.
-        script = script.replace("'SITE1'", f"'{SITE1}'").replace("'SITE2'", f"'{site2}'")
-        script = script.replace("# PEER_SITE\n", PEER_SH if peer_url else "")
-        script = script.replace("'PEER'", f"'{peer_url}'")
-        script = script.replace("# IPHTTP_SITE\n", IPHTTP_SH if http_ip_url else "")
-        script = script.replace("'IPHTTP_SITE'", f"'{http_ip_url}'")
-        script = script.replace("'DNSPEER'", f"'{dns_peer_name}'")
-        script = script.replace("dnsp='DNSPEER'", f"dnsp='{dns_peer_name}'")
+        script = (DISPLAY_PROBE_SH if display_only else
+                  navigation_script(site1, site2, peer_url, http_ip_url,
+                                    dns_peer_name, cold_webview, first_only))
         layer_add(tar, contents, "system/bin/podish-wv-probe.sh", script.encode(), 0o755)
         layer_add(tar, contents, "system/etc/init/podish-wv-probe.rc", PROBE_RC.encode(), 0o644)
+        if https_fixture_ca:
+            name, data = fixture_ca_entry(https_fixture_ca)
+            if base_file(base, "/" + name) is not None:
+                raise SystemExit("Refusing to overwrite any CA in the base image")
+            layer_add(tar, contents, name, data, 0o644)
         if hwc_so:
             # /vendor/lib64/hw/hwcomposer.podish.so is built out of tree and is
             # not in any browser-lite export; without it gpu_config.sh leaves
@@ -900,6 +946,38 @@ def verify_build_prop(archive, key, value):
         raise SystemExit(f"Overlay build.prop has {key}={actual!r}, expected {value!r}")
 
 
+def fixture_ca_entry(path):
+    """Only a public CA certificate, not a key, may enter the isolated guest."""
+    directory = open_directory(path.parent)
+    try:
+        data = read_regular(directory, path.name, "HTTPS fixture CA")
+    finally:
+        os.close(directory)
+    if len(data) > 16384 or not re.fullmatch(
+            rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\r?\n?",
+            data):
+        raise SystemExit("HTTPS fixture requires exactly one public PEM certificate")
+    try:
+        info = subprocess.run(["openssl", "x509", "-noout", "-subject_hash_old", "-ext", "basicConstraints"],
+                              input=data, check=True, capture_output=True).stdout.decode()
+    except subprocess.CalledProcessError as error:
+        raise SystemExit("Invalid HTTPS fixture CA certificate") from error
+    cert_hash = info.splitlines()[0] if info else ""
+    if not re.fullmatch(r"[0-9a-f]{8}", cert_hash) or "CA:TRUE" not in info:
+        raise SystemExit("HTTPS fixture certificate must be a valid CA with subject_hash_old")
+    # Android 13's Conscrypt uses OpenSSL's legacy subject-name hash.
+    return f"system/etc/security/cacerts/{cert_hash}.0", data
+
+
+def host_fixture_spki(cert):
+    """Pin the local Headscale transport certificate in host Chrome only."""
+    public_key = subprocess.run(["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"],
+                                check=True, capture_output=True).stdout
+    der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"],
+                         input=public_key, check=True, capture_output=True).stdout
+    return base64.b64encode(hashlib.sha256(der).digest()).decode("ascii")
+
+
 def redact(text, secret):
     """Remove a fixture credential; an empty secret must not rewrite every byte."""
     return text.replace(secret, "[redacted]") if secret else text
@@ -931,6 +1009,8 @@ def host_since(path, offset):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--wwwroot", type=Path, required=True)
+    p.add_argument("--client-src", type=Path, default=ROOT / "Podish.Browser/frontend/src",
+                   help="matching frontend source for a historical publish (not the compiled assets)")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--android-image", type=Path, required=True)
     p.add_argument("--exit-stable-id", default="",
@@ -954,6 +1034,14 @@ def main():
                    help="provider tree from android/extract-webview-provider.py")
     p.add_argument("--site2", default=SITE2,
                    help="second public site; the default origin is unreachable from some exit networks")
+    p.add_argument("--site1", default=SITE1,
+                   help="first navigation target (use Apple directly to test Apple-first)")
+    p.add_argument("--cold-webview", action="store_true",
+                   help="do not start WebView on about:blank before site 1")
+    p.add_argument("--first-only", action="store_true",
+                   help="capture site 1 without any retry or later navigation")
+    p.add_argument("--https-fixture-ca", type=Path,
+                   help="test CA from https_fixture.py; only for --first-only to an isolated tailnet peer")
     p.add_argument("--dns-peer-name", default="",
                    help="MagicDNS name resolved in the guest (short or FQDN)")
     p.add_argument("--peer-url", default="",
@@ -968,6 +1056,21 @@ def main():
     p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     p.add_argument("--timeout", type=int, default=1200)
     a = p.parse_args()
+    if a.first_only and (a.kill_exit_mid_run or a.peer_url or a.http_ip_url or a.display_only):
+        p.error("--first-only is incompatible with later-site/control or display-only probes")
+    if a.https_fixture_ca:
+        try:
+            target = urlsplit(a.site1)
+            target_port = target.port
+        except ValueError as error:
+            p.error(str(error))
+        if (not a.first_only or target.scheme != "https" or target.username is not None
+                or target.password is not None or target_port not in (None, 443)):
+            p.error("--https-fixture-ca requires --first-only with a credential-free HTTPS URL on port 443")
+        try:
+            fixture_san(target.hostname or "")
+        except ValueError as error:
+            p.error(str(error))
     if a.http_ip_url:
         # The cleartext control is only a control if it cannot silently become
         # something else: it must be plain http to an IPv4 literal on port 80,
@@ -997,7 +1100,8 @@ def main():
             p.error(f"missing {required}: {hint}")
     fixture, overlay = make_fixture(a.android_image, a.out, a.with_webview, a.hw_timeout_multiplier,
                                     a.display_only, a.hwc_so, a.webview_provider, a.peer_url,
-                                    a.http_ip_url, a.site2, a.dns_peer_name)
+                                    a.http_ip_url, a.site2, a.dns_peer_name, a.site1,
+                                    a.cold_webview, a.first_only, a.https_fixture_ca)
     public = auth = ""
     if not a.display_only:
         ctx = ssl.create_default_context(cafile=str(STATE / "cert.pem"))
@@ -1009,7 +1113,7 @@ def main():
     if a.kill_exit_mid_run and not (enable and a.exit_pid_file and a.host_log):
         p.error("--kill-exit-mid-run needs --mode enabled with --exit-pid-file and --host-log")
 
-    routes = make_static_routes(fixture, a.wwwroot)
+    routes = make_static_routes(fixture, a.wwwroot, a.client_src)
 
     class Handler(CoopCoepHandler):
         def translate_path(self, raw):
@@ -1033,14 +1137,22 @@ def main():
             pass
 
     result = {"mode": a.mode, "withWebview": a.with_webview,
-              "sites": [] if a.display_only else [x for x in (SITE1, a.site2, a.peer_url) if x],
+              "sites": [] if a.display_only else ([a.site1] if a.first_only else
+                       [x for x in (a.site1, a.site2, a.peer_url) if x]),
+              "coldWebView": a.cold_webview, "firstOnly": a.first_only,
               "displayOnly": a.display_only, "query": a.query, "image": str(a.android_image),
-              "overlay": overlay, "shots": []}
+              "overlay": overlay, "shots": [], "clientSrc": str(a.client_src),
+              "clientSha256": hashlib.sha256((a.client_src / "worker-client.js").read_bytes()).hexdigest()}
     with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(a.wwwroot))) as server, \
             sync_playwright() as pw:
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        browser = pw.chromium.launch(executable_path=a.chrome, args=["--ignore-certificate-errors"])
+        # The non-public Headscale fixture is verified by Python above and
+        # pinned by SPKI in the ephemeral host Chrome context. Do not disable
+        # certificate checking for unrelated host sites or for guest WebView.
+        chrome_args = [] if a.display_only else [
+            "--ignore-certificate-errors-spki-list=" + host_fixture_spki(STATE / "cert.pem")]
+        browser = pw.chromium.launch(executable_path=a.chrome, args=chrome_args)
         page = browser.new_page(viewport={"width": 1100, "height": 760})
         errlog = (a.out / "console.log").open("w")
         errors = []
@@ -1119,25 +1231,40 @@ def main():
                         last_focus = line
                     if "AM1_BEGIN" in line and am1 is None:
                         am1 = time.monotonic()
+                        last_focus = ""
                         # A cold WebView in this guest needs well over a minute
                         # before it can paint, so keep observing past the first
                         # ten seconds instead of only capturing the splash.
                         schedule = [(am1 + d, f"site1-{int(d)}s") for d in (3, 20, 45, 75, 105, 150)]
                     if "RETRY_BEGIN" in line:
+                        # A shot after the next intent cannot be attributed to
+                        # the previous navigation (especially site1-105/150s).
+                        schedule.clear()
+                        last_focus = ""
                         now0 = time.monotonic()
                         schedule += [(now0 + d, f"retry-{int(d)}s") for d in (10, 30, 55)]
                     if "RETRY2_BEGIN" in line:
+                        schedule.clear()
+                        last_focus = ""
                         now0 = time.monotonic()
                         schedule += [(now0 + d, f"retry2-{int(d)}s") for d in (10, 30, 55)]
                     if "IPHTTP_BEGIN" in line:
+                        schedule.clear()
+                        last_focus = ""
                         now0 = time.monotonic()
                         schedule += [(now0 + d, f"iphttp-{int(d)}s") for d in (10, 30)]
                     if "AM2_BEGIN" in line and am2 is None:
+                        schedule.clear()
+                        last_focus = ""
                         am2 = time.monotonic()
                         schedule += [(am2 + d, f"site2-{int(d)}s") for d in (3, 20, 45)]
                     if "AM3_BEGIN" in line and am3 is None:
+                        schedule.clear()
+                        last_focus = ""
                         am3 = time.monotonic()
                         schedule += [(am3 + d, f"site3-{int(d)}s") for d in (10, 30, 50)]
+                    if a.first_only and "STAGE1_DONE" in line and "site1-final.png" not in shots:
+                        shoot("site1-final")
                     if a.kill_exit_mid_run and not killed and "FOCUS1 " in line:
                         stop_fixture_only(a.exit_pid_file)
                         killed = True
@@ -1226,20 +1353,25 @@ def main():
                 # entries keep the retries distinguishable from it in the JSON.
                 result["sitesAreFirstAttempts"] = True
                 result["attempts"] = [
-                    attempt("example-first", "AM1", "FOCUS1", "ERR1", SITE1, "site1-"),
-                    attempt("example-retry", "RETRY", "RETRY_FOCUS", "RETRY_ERR", SITE1, "retry-"),
+                    attempt("example-first" if a.site1 == SITE1 else "site1-first",
+                            "AM1", "FOCUS1", "ERR1", a.site1, "site1-"),
+                    attempt("example-retry" if a.site1 == SITE1 else "site1-retry",
+                            "RETRY", "RETRY_FOCUS", "RETRY_ERR", a.site1, "retry-"),
                     attempt("site2-first", "AM2", "FOCUS2", "ERR2", a.site2, "site2-"),
                     attempt("site2-retry", "RETRY2", "RETRY2_FOCUS", "RETRY2_ERR", a.site2, "retry2-"),
                     attempt("peer", "AM3", "FOCUS3", "ERR3", a.peer_url, "site3-"),
                 ] + ([attempt("http-ip", "IPHTTP", "", "IPHTTP_ERR", a.http_ip_url, "iphttp-")]
                      if a.http_ip_url else [])
                 result["attempts"] = [x for x in result["attempts"] if x["url"]]
+                if a.first_only:
+                    result["attempts"] = result["attempts"][:1]
                 prewarm_line = first("PREWARM_FOCUS")
                 result["prewarm"] = prewarm_line or None
-                result["pageConclusionValid"] = "warm=1" in prewarm_line
+                result["pageConclusionValid"] = ("WebViewBrowserActivity" in first("FOCUS1 window=")
+                                                 if a.cold_webview else "warm=1" in prewarm_line)
                 if not result["pageConclusionValid"]:
                     print("PAGE CONCLUSION INVALID: the WebView client was not focused "
-                          "after the warm-up", flush=True)
+                          "after the first launch/warm-up", flush=True)
 
             result.update({
                 "events": e["events"], "candidate": e.get("candidate"), "relay": e.get("relay"),
@@ -1266,8 +1398,26 @@ def main():
                     result["canvasStats"] = {"error": str(error)}
             (a.out / "guest.txt").write_text("\n".join(kmsg) + "\n" + result["guestOutput"])
             (a.out / "worker-logs.txt").write_text("\n".join(e.get("allLogs", [])) + "\n")
+            profile = e.get("networkProfile", [])
+            result["networkProfileEvents"] = len(profile)
+            if profile:
+                log = a.out / "network-profile.txt"
+                payload = ("\n".join(profile) + "\n").encode()
+                log.write_bytes(payload)
+                result["networkProfileSha256"] = hashlib.sha256(payload).hexdigest()
+            result["guestKmsgForwarded"] = sum(1 for x in e.get("allLogs", []) if "guest kmsg" in x)
+            if a.host_log:
+                forwards = [x for x in host_since(a.host_log, host_offset).splitlines()
+                            if "forwarding incoming connection" in x or "startPacketCopy" in x]
+                result["hostForward"] = forwards
+            # Preserve the guest/navigation evidence even when a historical
+            # publish lacks a compatible display diagnostic RPC.
+            (a.out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
             try:
-                diagnostics = page.evaluate("window.displayDiagnostics()")
+                diagnostics = page.evaluate("""() => Promise.race([
+                    window.displayDiagnostics(),
+                    new Promise(resolve => setTimeout(() => resolve({error: "display diagnostic timeout"}), 5000))
+                ])""")
                 result["displayDiagnostics"] = diagnostics
                 if isinstance(diagnostics, dict) and "error" not in diagnostics:
                     if diagnostics.get("frames", 0) == 0:
@@ -1281,11 +1431,6 @@ def main():
             except Exception as error:
                 result["displayDiagnostics"] = {"error": str(error)}
                 print("DISPLAY DIAG failed", error, flush=True)
-            result["guestKmsgForwarded"] = sum(1 for x in e.get("allLogs", []) if "guest kmsg" in x)
-            if a.host_log:
-                forwards = [x for x in host_since(a.host_log, host_offset).splitlines()
-                            if "forwarding incoming connection" in x or "startPacketCopy" in x]
-                result["hostForward"] = forwards
             print(json.dumps({k: v for k, v in result.items() if k not in ("kmsg", "guestOutput", "stats")},
                              indent=2), flush=True)
         finally:

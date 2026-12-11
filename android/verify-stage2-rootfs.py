@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 import tarfile
 import zipfile
+from xml.etree import ElementTree
 
 
 def load_script(name):
@@ -19,6 +20,7 @@ def load_script(name):
 
 trim = load_script('trim-browser-rootfs')
 zygote = load_script('prepare-browser-zygote-image')
+webview_provider = load_script('webview_provider')
 CRITICAL = (
     'system/bin/init',
     'system/framework/services.jar',
@@ -54,6 +56,13 @@ def read(archive, entries, name):
     member = entries.get(name)
     require(member is not None and member.isfile() and member.size > 0, f'Missing regular file: {name}')
     return archive.extractfile(member).read()
+
+
+def member_digest(archive, entries, name):
+    member = entries.get(name)
+    require(member is not None and member.isfile() and member.size > 0, f'Missing regular file: {name}')
+    with archive.extractfile(member) as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def metadata(member):
@@ -131,20 +140,39 @@ def verify_round2_nfc(entries):
             'retained_optional_components': list(ROUND2_NFC_RETAINED)}
 
 
-def verify(native_path, browser_path, round2=False, round2_nfc=False):
+def verify_webview(archive, entries):
+    """A static content gate, not a WebView process/boot test."""
+    hashes = {name: member_digest(archive, entries, name) for name in webview_provider.MEMBERS}
+    feature = ElementTree.fromstring(read(archive, entries, 'system/etc/permissions/android.software.webview.xml'))
+    require(any(el.tag == 'feature' and el.attrib.get('name') == 'android.software.webview'
+                for el in feature), 'Missing WebView feature declaration')
+    for name, member in entries.items():
+        if not member.isfile() or not name.endswith('.xml') or '/etc/permissions/' not in name:
+            continue
+        payload = archive.extractfile(member).read()
+        if b'android.software.webview' in payload:
+            document = ElementTree.fromstring(payload)
+            require(not any(el.tag == 'unavailable-feature' and el.attrib.get('name') == 'android.software.webview'
+                            for el in document.iter()),
+                    f'WebView feature disabled by {name}')
+    return hashes
+
+
+def verify(native_path, browser_path, round2=False, round2_nfc=False, browser_profile="lite"):
+    files = trim.profile_files(browser_profile)
     with tarfile.open(native_path, 'r:') as native, tarfile.open(browser_path, 'r:') as browser:
         n, b = members(native), members(browser)
-        removed = {name for name in n if trim.is_removed(name)}
-        expected = (set(n) - removed) | set(trim.PROFILE_FILES)
+        removed = {name for name in n if trim.is_removed(name, browser_profile)}
+        expected = (set(n) - removed) | set(files)
         require(set(b) == expected, 'Unexpected Browser paths or missing retained entries')
         require(any(name.startswith('system/product/app/webview/') and name.endswith('.apk') for name in n),
                 'Native WebView APK is missing')
         require(native_path.stat().st_size > browser_path.stat().st_size, 'Browser tar did not shrink')
-        for name in set(n) & set(b) - {trim.VENDOR_PROPERTIES, *trim.PROFILE_FILES}:
+        for name in set(n) & set(b) - {trim.VENDOR_PROPERTIES, *files}:
             require(metadata(n[name]) == metadata(b[name]), f'Changed retained metadata: {name}')
         require(read(browser, b, trim.VENDOR_PROPERTIES) == trim.update_properties(read(native, n, trim.VENDOR_PROPERTIES)),
                 'Incorrect Browser properties')
-        for name, contents in trim.PROFILE_FILES.items():
+        for name, contents in files.items():
             require(read(browser, b, name) == contents, f'Incorrect Browser profile: {name}')
         hashes = {}
         for name in CRITICAL:
@@ -171,6 +199,10 @@ def verify(native_path, browser_path, round2=False, round2_nfc=False):
         if round2_nfc:
             round2_report.update(verify_round2_nfc(n))
             verify_round2_nfc(b)
+        if browser_profile == "webview":
+            provider = verify_webview(native, n)
+            require(provider == verify_webview(browser, b), 'WebView provider/client contents differ between images')
+            round2_report.update(browser_profile=browser_profile, webview_sha256=provider)
         return {
             **round2_report,
             'native_tar_bytes': native_path.stat().st_size,
@@ -193,8 +225,10 @@ def main():
     profile.add_argument('--round2', action='store_true', help='Require Round 2 ABI and Vulkan trim')
     profile.add_argument('--round2-nfc', action='store_true',
                          help='Also require NFC-only trim and retained optional services')
+    parser.add_argument('--browser-profile', choices=trim.BROWSER_PROFILES, default='lite')
     args = parser.parse_args()
-    print(json.dumps(verify(args.native, args.browser, round2=args.round2, round2_nfc=args.round2_nfc), indent=2, sort_keys=True))
+    print(json.dumps(verify(args.native, args.browser, round2=args.round2, round2_nfc=args.round2_nfc,
+                            browser_profile=args.browser_profile), indent=2, sort_keys=True))
 
 
 if __name__ == '__main__':

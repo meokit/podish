@@ -9,4 +9,8 @@
 - [Android 13 guests](docs/android13-guests.md)
 - [Android 13 Native private networking](docs/android13-native-private-network.md)
 - [Release and Cloudflare Pages](docs/release.md)
+- [Andish macOS release](docs/android-macos-release.md)
+- [Browser Tailscale interactive login](docs/browser-tailscale-login.md)
+- [Browser Tailscale live policy](docs/browser-tailscale-live-policy.md)
+- [Browser Android first HTTPS navigation](docs/browser-android-first-https.md)
 - [i386 Linux guests](docs/i386-guests.md)

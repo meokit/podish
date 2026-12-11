@@ -42,7 +42,7 @@ public static partial class BrowserExports
             BrowserSabInterop.WaitForInterrupt,
             BrowserSabInterop.PollInterrupt,
             DispatchPendingInputEvents,
-            DispatchPendingOutputEvents, BrowserSabInterop.IrqTunnel | BrowserSabInterop.IrqDerp, CreateGuestTunnelService);
+            DispatchPendingOutputEvents, BrowserSabInterop.IrqTunnel | BrowserSabInterop.IrqDerp | BrowserSabInterop.IrqControl, CreateGuestTunnelService);
     }
 
     [JSImport("signalInterrupt", "podish-worker.mjs")]

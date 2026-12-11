@@ -87,6 +87,9 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_ctl_auth_url_copy")]
     internal static unsafe partial int ControlAuthUrlCopy(nuint handle, byte* output, nuint capacity, out nuint written);
 
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_auth_followup")]
+    internal static partial int ControlAuthFollowup(nuint handle);
+
     [LibraryImport(LibName, EntryPoint = "fiber_ctl_stop")]
     internal static partial int ControlStop(nuint handle);
 
@@ -95,6 +98,15 @@ internal static partial class NetstackNative
     // Declaring them unconditionally would leave the default publish with
     // undefined symbols at the emscripten link step instead of a clean build.
 #if PODISH_QUALIFICATION
+    [LibraryImport(LibName, EntryPoint = "fiber_ctl_live_status")]
+    internal static partial int ControlLiveStatus(nuint handle);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_create_live")]
+    internal static unsafe partial nuint TailnetCreateLive(nuint controlHandle, uint region, byte* exitNodePublic);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_revoke")]
+    internal static partial void TailnetRevoke(nuint handle);
+
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_create")]
     internal static partial nuint TailnetCreate(nuint controlHandle, uint region);
 
@@ -246,6 +258,10 @@ internal static partial class NetstackNative
 
     [LibraryImport(LibName, EntryPoint = "fiber_tcp_stream_recv")]
     internal static unsafe partial int TcpStreamRecv(ulong netnsHandle, ulong socketHandle, byte* buffer, nuint len,
+        out nuint read);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tcp_stream_peek")]
+    internal static unsafe partial int TcpStreamPeek(ulong netnsHandle, ulong socketHandle, byte* buffer, nuint len,
         out nuint read);
 
     [LibraryImport(LibName, EntryPoint = "fiber_tcp_stream_can_read")]

@@ -74,6 +74,11 @@
         <DirectPInvoke Include="fiberish_netstack"/>
         <NativeLibrary Include="$(PodishNativeBuildDir)\libfibercpu.a" Condition="$([MSBuild]::IsOsPlatform('Windows')) != 'true'"/>
         <NativeLibrary Include="$(PodishNativeBuildDir)\Release\fibercpu.lib" Condition="$([MSBuild]::IsOsPlatform('Windows'))"/>
+        <!-- Native static fibercpu links AsmJit as a separate CMake archive
+             when the ARM64 JIT is enabled. NativeAOT does not consume
+             CMake's transitive link interface. -->
+        <NativeLibrary Include="$(PodishNativeBuildDir)/_deps/asmjit-build/libasmjit.a"
+                       Condition="$([MSBuild]::IsOsPlatform('OSX')) and ('$(AArch64Jit)' == 'ON' or '$(I386Jit)' == 'ON')"/>
         <NativeLibrary Include="$(PodishNetstackStaticLibPath)"/>
     </ItemGroup>
 

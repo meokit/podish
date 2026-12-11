@@ -102,10 +102,13 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         _backend = new SdlDisplayBackend(_loggerFactory.CreateLogger<SdlDisplayBackend>());
         _backend.ConfigureTextInput();
         _backend.ConfigureHighDpi();
+        var title = Environment.GetEnvironmentVariable("PODISH_WAYLAND_WINDOW_TITLE");
         var output = _backend.CreateEglOutput(new DisplayOutputOptions(
             _desktopOptions.Width,
             _desktopOptions.Height,
-            UsesVulkan ? "Podish Wayland (Vulkan)" : "Podish Wayland (Virtual KMS)",
+            string.IsNullOrWhiteSpace(title)
+                ? (UsesVulkan ? "Podish Wayland (Vulkan)" : "Podish Wayland (Virtual KMS)")
+                : title,
             DisplayVSyncMode.Disabled,
             AllowHighDpi: true,
             Resizable: false,
