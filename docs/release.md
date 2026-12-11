@@ -82,7 +82,8 @@ Inputs:
 | `project_name` | Cloudflare Pages project |
 | `r2_bucket` | R2 bucket for rootfs objects |
 | `branch` | Optional Pages preview branch (empty = production) |
-| `skip_upload` | Skip the R2 rootfs upload |
+| `skip_upload` | Skip the R2 rootfs upload (default `true`: a checkout has no rootfs assets) |
+| `rootfs_dir` | Directory with `image.json`/`indexes`/`blobs` to upload when `skip_upload=false` |
 | `skip_deploy` | Build + validate only, no `wrangler pages deploy` |
 
 Secrets (repository or environment): `CLOUDFLARE_API_TOKEN` (Pages:Edit +

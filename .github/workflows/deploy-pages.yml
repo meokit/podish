@@ -26,10 +26,15 @@ on:
         default: ""
         type: string
       skip_upload:
-        description: Skip uploading rootfs objects to R2
+        description: Skip uploading rootfs objects to R2 (the checkout has no rootfs assets)
         required: false
-        default: false
+        default: true
         type: boolean
+      rootfs_dir:
+        description: Local directory with the rootfs image.json/indexes/blobs to upload (only with skip_upload=false)
+        required: false
+        default: ""
+        type: string
       skip_deploy:
         description: Build and validate only, do not run wrangler pages deploy
         required: false
@@ -129,11 +134,16 @@ jobs:
           PREVIEW_BRANCH: ${{ inputs.branch }}
           SKIP_UPLOAD: ${{ inputs.skip_upload }}
           SKIP_DEPLOY: ${{ inputs.skip_deploy }}
+          ROOTFS_DIR: ${{ inputs.rootfs_dir }}
         run: |
           set -eu
           set -- --project-name "$PROJECT_NAME" --r2-bucket "$R2_BUCKET" \
                  --publish-dir artifacts/browser-publish/wwwroot
           [ -n "$PREVIEW_BRANCH" ] && set -- "$@" --branch "$PREVIEW_BRANCH"
+          if [ -n "$ROOTFS_DIR" ]; then
+            [ -d "$ROOTFS_DIR" ] || { echo "rootfs_dir does not exist: $ROOTFS_DIR" >&2; exit 1; }
+            set -- "$@" --rootfs-dir "$ROOTFS_DIR"
+          fi
           [ "$SKIP_UPLOAD" = "true" ] && set -- "$@" --skip-upload
           [ "$SKIP_DEPLOY" = "true" ] && set -- "$@" --skip-deploy
           python3 Podish.Browser/scripts/deploy_pages.py "$@"
