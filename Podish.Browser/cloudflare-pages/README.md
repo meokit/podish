@@ -71,6 +71,15 @@ it to a legacy deployed image, generate the sidecar from the exact served
 manifest, index and TAR bytes (see `scripts/build_image_cache_manifest.py`);
 upload only the sidecar after verifying the remote objects' hashes.
 
+The optional `--gzip-pack` sidecar generator also emits immutable
+`rootfs/packs/<sha256>.gzpack` objects. Include the pack files in the R2
+upload before publishing their sidecar; keep the original TARs for fallback.
+The route serves pack bytes with `application/octet-stream`,
+`Cache-Control: ... no-transform`, no HTTP Content-Encoding, and the exact
+compressed-byte range. Test actual CDN Range behavior before adopting it.
+This does not enable pack generation for the separate Android release
+pipeline by default.
+
 ## Andish Android-only deployment
 
 The separate Android workflow is documented in
@@ -93,7 +102,7 @@ Remove the skip flags (and use a new output directory or omit
 transferred by the R2 S3 multipart API, not Wrangler's single-object uploader;
 install the same boto3 version as CI and supply the bucket-scoped S3
 credentials. The Pages project receives two small manifest files and a static
-Android entry marker. `functions/android/{blobs,indexes}/[[path]].ts` expose
+Android entry marker. `functions/android/{blobs,indexes,packs}/[[path]].ts` expose
 only the canonical content-addressed files under the configured
 `ANDROID_IMAGE_PREFIX`. No image bytes are compressed before R2 upload, so
 the existing TAR index offsets and Range reads remain valid. The legacy

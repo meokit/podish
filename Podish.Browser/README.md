@@ -162,6 +162,12 @@ and page reloads. Missing sidecars preserve the legacy HTTP range path.
 The browser still revalidates the sidecar when selecting an image; this is
 **not** an offline app shell or an offline-start contract.
 
+The current page-side default adds a 32 MiB session-local LRU of previously
+verified bytes, and bounded overlapping reads of layer indexes and explicit
+multi-block ranges. It does not guess a global startup workload. Use
+`?imageIo=baseline` to compare the previous serial cache path, or
+`?imageCacheMemoryMiB=8` for a smaller tier (0–32 MiB).
+
 - `?imageCache=preload` requests bounded parallel complete download of all
   referenced TAR blocks and index/metadata objects before guest creation.
   Progress and verified totals are logged to browser console. Completed
@@ -184,8 +190,44 @@ any time. If storage is unavailable or a demand write fails, the guest can
 still consume verified network blocks. OPFS budget scans and SHA verification
 cost time; no optimal throughput or boot-time gain is claimed yet.
 
-The implementation is page-side HTTP RPC plumbing and is independent of the
-guest filesystem mount layout. It does not cache mutable guest user data.
-A VFS/provider-level working-set prefetch manifest, contiguous multi-block
-range coalescing, pinning across active images, cache management UI and
-service-worker/app-shell offline support are future work.
+### Optional workload profiles and compressed transport
+
+Capture a first-use block trace with `?imageCacheTrace=1`, using the
+storage benchmark harness to save the cache stats. Install a named,
+hash-bound profile into a **copy** of the sidecar:
+
+```sh
+python3 Podish.Browser/scripts/add_image_prefetch_profile.py \
+  /path/to/store/image-cache.json /path/to/results.json gcc-full
+```
+
+Select `?imageCacheProfile=gcc-full` only for a matching workload.
+The scheduler follows its first-use order with an eight-block rolling horizon
+and at most three speculative operations; it does not fetch the full image.
+Profiles can amplify traffic on unrelated programs, so selection is opt-in.
+
+For a bandwidth-limited link, build immutable independently compressed
+blocks (the original TAR and index are kept):
+
+```sh
+python3 Podish.Browser/scripts/build_image_cache_manifest.py \
+  /path/to/store/image.json --gzip-pack
+```
+
+Alternatively set `PODISH_ROOTFS_GZIP_PACK=1` when running
+`build-rootfs.sh` to generate the optional pack alongside a new rootfs.
+
+This creates `packs/<sha256>.gzpack` objects and a matching sidecar.
+Serve the pack as opaque bytes with exact Range responses and no HTTP
+`Content-Encoding`; publish it before the sidecar. The cache verifies the
+decompressed raw bytes and stores them under the original block hashes.
+Raw fallback is retained; `?imageCacheCompression=off` explicitly disables
+pack transport. Regenerating the sidecar removes its optional profiles, so
+install profiles after generating packs.
+
+The implementation is page-side HTTP RPC plumbing, independent of the
+guest filesystem mount layout, and never caches mutable guest user data.
+Contiguous multi-block range coalescing, pinning across active images, cache
+management UI and service-worker/app-shell offline support remain future work.
+See the [I/O experiments and tradeoffs](../docs/browser-image-io-optimization.md)
+for actual guest measurements, limitations, and reproduction.

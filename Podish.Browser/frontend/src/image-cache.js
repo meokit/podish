@@ -1,8 +1,15 @@
 // Browser-only immutable prepared image cache. No guest/private data lives
 // here. Every object (including cached blocks) is verified against the
 // trusted sidecar for the selected image. No persistence is required to boot.
+import {fetchGzipPackBlock, validateGzipPack} from './image-cache-compression.js'
+
 const BLOCK_SIZE = 1024 * 1024
 const MAX_METADATA = 64 * 1024 * 1024
+const DEFAULT_MEMORY_BUDGET = 32 * BLOCK_SIZE
+const MAX_PREFETCH = 3
+const MAX_PROFILE_BLOCKS = 128
+const PROFILE_LOOKAHEAD = 8
+const MAX_TRACE_BLOCKS = 2048
 const CACHE_DIRECTORY = 'podish-image-cache-v1'
 const CACHE_LOCK = 'podish-image-cache-v1-write'
 const HEX = /^[a-f0-9]{64}$/
@@ -75,7 +82,18 @@ export function imageCacheOptions(search = globalThis.location?.search ?? '') {
     const raw = Number(params.get('imageCacheMiB'))
     const budget = params.has('imageCacheMiB') && Number.isInteger(raw) && raw >= 1 && raw <= 16384
         ? raw * 1024 * 1024 : 2048 * 1024 * 1024
-    return {mode, budget}
+    const memoryMiB = Number(params.get('imageCacheMemoryMiB'))
+    const memoryBudget = params.has('imageCacheMemoryMiB') && Number.isInteger(memoryMiB)
+        && memoryMiB >= 0 && memoryMiB <= DEFAULT_MEMORY_BUDGET / BLOCK_SIZE
+        ? memoryMiB * BLOCK_SIZE : DEFAULT_MEMORY_BUDGET
+    const policy = params.get('imageIo')
+    return {
+        mode, budget, memoryBudget,
+        policy: policy === 'baseline' ? 'baseline' : 'parallel',
+        trace: params.get('imageCacheTrace') === '1',
+        profile: params.get('imageCacheProfile') || undefined,
+        compression: params.get('imageCacheCompression') !== 'off',
+    }
 }
 
 // OPFS uses content hashes as opaque filenames. createWritable publishes only
@@ -186,7 +204,11 @@ export class OpfsImageStore {
 }
 
 export class PreparedImageCache {
-    constructor(imageUrl, {store, fetcher = globalThis.fetch.bind(globalThis), signal} = {}) {
+    constructor(imageUrl, {
+        store, fetcher = globalThis.fetch.bind(globalThis), signal,
+        policy = 'parallel', memoryBudget = DEFAULT_MEMORY_BUDGET,
+        trace = false, profile, mode, compression = true,
+    } = {}) {
         this.imageUrl = new URL(imageUrl, globalThis.location?.href)
         this.store = store
         this.fetcher = fetcher
@@ -194,7 +216,40 @@ export class PreparedImageCache {
         this.blobs = new Map()
         this.metadata = new Map()
         this.inFlight = new Map()
-        this.stats = {hits: 0, misses: 0, networkBytes: 0, cacheBytes: 0, storedBytes: 0}
+        this.compression = compression
+        this.packUrls = new Map()
+        this.failedPacks = new Set()
+        this.policy = policy === 'baseline' ? 'baseline' : 'parallel'
+        this.memoryBudget = this.policy === 'baseline' ? 0 : Number.isSafeInteger(memoryBudget)
+            ? Math.max(0, Math.min(DEFAULT_MEMORY_BUDGET, memoryBudget)) : DEFAULT_MEMORY_BUDGET
+        this.memory = new Map() // verified immutable bytes, oldest first
+        this.memoryBytes = 0
+        this.parallel = mode !== 'preload' && this.policy === 'parallel'
+        this.profile = this.parallel ? profile : undefined
+        this.prefetchActive = 0
+        this.prefetchMarked = new Set()
+        this.profileItems = []
+        this.profilePositions = new Map()
+        this.profileNext = 0
+        this.profileDemandPosition = -1
+        this.indexOrder = []
+        this.indexAttempted = new Set()
+        this.traceSeen = trace ? new Set() : null
+        this.stats = {
+            hits: 0, misses: 0, networkBytes: 0, cacheBytes: 0, storedBytes: 0,
+            policy: this.policy, memoryHits: 0, memoryBytes: 0, memoryResidentBytes: 0,
+            memoryPeakBytes: 0, prefetchIssued: 0, prefetchDemandHits: 0, prefetchErrors: 0,
+            demandBlockReads: 0, demandBytes: 0, wireBlockBytes: 0, compressedBlocks: 0, packFallbacks: 0,
+        }
+        if (trace) this.stats.demandTrace = []
+        // The page can retain a terminated client object. Free its payload
+        // tier promptly, rather than waiting for the surrounding UI to GC it.
+        this.signal?.addEventListener('abort', () => {
+            this.memory.clear()
+            this.memoryBytes = 0
+            this.stats.memoryResidentBytes = 0
+            this.prefetchMarked.clear()
+        }, {once: true})
     }
 
     static async prepare(imageUrl, options = {}) {
@@ -255,11 +310,74 @@ export class PreparedImageCache {
                 'conflicting metadata identity')
             assert(!this.metadata.has(blobUrl) && !this.blobs.has(indexUrl), 'blob/metadata URL collision')
             this.blobs.set(blobUrl, blob)
+            this.packUrls.delete(blobUrl)
+            if (this.compression && blob.pack && typeof globalThis.DecompressionStream === 'function') {
+                // Optional representation: malformed/unavailable packs may
+                // never weaken the raw, hash-verified fallback.
+                try {
+                    this.packUrls.set(blobUrl, validateGzipPack(blob, this.imageUrl.href))
+                } catch {
+                    this.stats.packFallbacks++
+                }
+            }
             this.metadata.set(indexUrl, index)
+            if (!previousIndex) this.indexOrder.push(indexUrl)
         }
+        if (this.profile) {
+            const profiles = sidecar.prefetchProfiles
+            assert(profiles && Object.hasOwn(profiles, this.profile), 'unknown prefetch profile')
+            const items = profiles[this.profile]
+            assert(Array.isArray(items) && items.length <= MAX_PROFILE_BLOCKS, 'invalid prefetch profile')
+            for (const item of items) {
+                assert(Array.isArray(item) && item.length === 3, 'invalid prefetch item')
+                const [path, block, sha256] = item
+                const url = sameStoreUrl(path, this.imageUrl)
+                const blob = this.blobs.get(url)
+                assert(blob && Number.isSafeInteger(block) && block >= 0
+                    && block < blob.blocks.length && blob.blocks[block] === sha256, 'stale prefetch item')
+                const key = url + '#' + block
+                assert(!this.profilePositions.has(key), 'duplicate prefetch item')
+                this.profilePositions.set(key, this.profileItems.length)
+                this.profileItems.push({url, block})
+            }
+        }
+        // Warm the first indexes while the worker starts mounting the image.
+        // No unbounded fanout for large multi-layer Android images.
+        this.warmIndexes(this.imageUrl.href)
+        this.pumpProfile()
+    }
+
+    remember(descriptor, bytes) {
+        if (this.signal?.aborted || !this.memoryBudget || bytes.byteLength > this.memoryBudget) return
+        const old = this.memory.get(descriptor.sha256)
+        if (old) {
+            this.memoryBytes -= old.byteLength
+            this.memory.delete(descriptor.sha256)
+        }
+        while (this.memoryBytes + bytes.byteLength > this.memoryBudget) {
+            const key = this.memory.keys().next().value
+            this.memoryBytes -= this.memory.get(key).byteLength
+            this.memory.delete(key)
+            this.prefetchMarked.delete(key)
+        }
+        this.memory.set(descriptor.sha256, bytes)
+        this.memoryBytes += bytes.byteLength
+        this.stats.memoryResidentBytes = this.memoryBytes
+        this.stats.memoryPeakBytes = Math.max(this.stats.memoryPeakBytes, this.memoryBytes)
     }
 
     async lookup(descriptor, readNetwork, {required = false, protectedHashes} = {}) {
+        abortIfNeeded(this.signal)
+        // Only reuse verified bytes in this particular session. Preload must
+        // still establish actual persistence, not just a RAM hit.
+        const resident = !required && this.memory.get(descriptor.sha256)
+        if (resident && resident.byteLength === descriptor.size) {
+            this.memory.delete(descriptor.sha256)
+            this.memory.set(descriptor.sha256, resident)
+            this.stats.memoryHits++
+            this.stats.memoryBytes += resident.byteLength
+            return resident
+        }
         // Dedupe overlapping ranges, concurrent reads and prefetches in this
         // client by the verified byte identity (not URL or requested length).
         let promise = this.inFlight.get(descriptor.sha256)
@@ -270,6 +388,7 @@ export class PreparedImageCache {
                 if (bytes) {
                     this.stats.hits++
                     this.stats.cacheBytes += bytes.length
+                    this.remember(descriptor, bytes)
                     return {bytes, persisted: true}
                 }
                 this.stats.misses++
@@ -279,6 +398,7 @@ export class PreparedImageCache {
                 this.stats.networkBytes += bytes.length
                 const persisted = await this.store?.put(descriptor, bytes, {protectedHashes}) ?? false
                 if (persisted) this.stats.storedBytes += bytes.length
+                this.remember(descriptor, bytes)
                 return {bytes, persisted}
             })().finally(() => this.inFlight.delete(descriptor.sha256))
             this.inFlight.set(descriptor.sha256, promise)
@@ -309,6 +429,21 @@ export class PreparedImageCache {
         const blob = this.blobs.get(url)
         const descriptor = this.blockDescriptor(blob, i)
         return this.lookup(descriptor, async () => {
+            const packUrl = this.packUrls.get(url)
+            if (packUrl && !this.failedPacks.has(url) && blob.pack.chunks[i].length < descriptor.size) {
+                try {
+                    const bytes = await fetchGzipPackBlock(blob, this.imageUrl.href, i, {
+                        signal: this.signal, fetchImpl: this.fetcher, packUrl,
+                    })
+                    this.stats.wireBlockBytes += blob.pack.chunks[i].length
+                    this.stats.compressedBlocks++
+                    return bytes
+                } catch {
+                    abortIfNeeded(this.signal)
+                    this.failedPacks.add(url)
+                    this.stats.packFallbacks++
+                }
+            }
             const start = i * BLOCK_SIZE
             const end = start + descriptor.size - 1
             const response = await this.fetcher(url, {
@@ -324,14 +459,90 @@ export class PreparedImageCache {
                 await response.body?.cancel().catch(() => {})
                 throw new Error(`Image cache: unexpected range response ${response.status}: ${expected}`)
             }
-            return boundedBody(response, descriptor.size)
+            const bytes = await boundedBody(response, descriptor.size)
+            this.stats.wireBlockBytes += bytes.byteLength
+            return bytes
         }, options)
+    }
+
+    // A shared bounded speculative queue. Demand never waits for a prefetch
+    // slot; overlapping work joins the verified content promise in lookup().
+    prefetch(descriptor, read) {
+        if (this.signal?.aborted || this.prefetchActive >= MAX_PREFETCH) return false
+        if (this.memory.has(descriptor.sha256) || this.inFlight.has(descriptor.sha256)) return false
+        // Without OPFS, never issue speculation we cannot retain.
+        if (descriptor.size > this.memoryBudget && (!this.store || descriptor.size > this.store.budget)) return false
+        this.prefetchActive++
+        this.prefetchMarked.add(descriptor.sha256)
+        this.stats.prefetchIssued++
+        void read().catch(() => {
+            this.stats.prefetchErrors++
+            this.prefetchMarked.delete(descriptor.sha256)
+        }).finally(() => {
+            this.prefetchActive--
+            if (!this.memory.has(descriptor.sha256)) this.prefetchMarked.delete(descriptor.sha256)
+            this.pumpProfile()
+        })
+        return true
+    }
+
+    prefetchBlock(url, block) {
+        const blob = this.blobs.get(url)
+        if (block < 0 || block >= blob.blocks.length) return false
+        return this.prefetch(this.blockDescriptor(blob, block), () => this.getBlock(url, block))
+    }
+
+    pumpProfile() {
+        // Learn the *order*, not just a static boot bundle. Keep the next few
+        // blocks in flight, but only advance the prediction horizon when the
+        // guest actually touches a profiled block. Wrong workloads do not
+        // force download of the entire training run before starting.
+        const end = Math.min(this.profileItems.length, this.profileDemandPosition + 1 + PROFILE_LOOKAHEAD)
+        while (!this.signal?.aborted && this.prefetchActive < MAX_PREFETCH && this.profileNext < end) {
+            const {url, block} = this.profileItems[this.profileNext++]
+            this.prefetchBlock(url, block)
+        }
+    }
+
+    warmIndexes(url) {
+        if (!this.parallel) return
+        const start = url === this.imageUrl.href ? 0 : this.indexOrder.indexOf(url) + 1
+        for (let i = start; i < Math.min(this.indexOrder.length, start + MAX_PREFETCH); i++) {
+            const indexUrl = this.indexOrder[i]
+            if (this.indexAttempted.has(indexUrl)) continue
+            if (this.prefetchActive >= MAX_PREFETCH) break
+            this.indexAttempted.add(indexUrl)
+            this.prefetch(this.metadata.get(indexUrl), () => this.getMetadata(indexUrl))
+        }
+    }
+
+    noteDemand(url, block) {
+        const blob = this.blobs.get(url)
+        const sha256 = blob.blocks[block]
+        const key = url + '#' + block
+        const position = this.profilePositions.get(key)
+        if (position !== undefined && position > this.profileDemandPosition) {
+            this.profileDemandPosition = position
+            this.profileNext = Math.max(this.profileNext, position + 1)
+        }
+        this.stats.demandBlockReads++
+        if (this.prefetchMarked.delete(sha256)) this.stats.prefetchDemandHits++
+        if (this.traceSeen && this.traceSeen.size < MAX_TRACE_BLOCKS) {
+            if (!this.traceSeen.has(key)) {
+                this.traceSeen.add(key)
+                this.stats.demandTrace.push([blob.path, block, sha256])
+            }
+        }
     }
 
     async response(url, {start, length, signal} = {}) {
         if (this.metadata.has(url)) {
             assert(start === undefined, 'metadata must be fetched in full')
-            return byteResponse(await this.getMetadata(url))
+            const descriptor = this.metadata.get(url)
+            if (this.prefetchMarked.delete(descriptor.sha256)) this.stats.prefetchDemandHits++
+            const pending = this.getMetadata(url)
+            this.warmIndexes(url)
+            return byteResponse(await pending)
         }
         const blob = this.blobs.get(url)
         if (!blob) return null
@@ -351,12 +562,22 @@ export class PreparedImageCache {
                 }
                 const i = Math.floor(offset / BLOCK_SIZE)
                 const skip = offset - i * BLOCK_SIZE
-                const block = await cache.getBlock(url, i)
+                cache.noteDemand(url, i)
+                const pending = cache.getBlock(url, i)
+                cache.pumpProfile()
+                if (cache.parallel) {
+                    const last = Math.min(Math.floor((end - 1) / BLOCK_SIZE), i + MAX_PREFETCH)
+                    for (let next = i + 1; next <= last; next++) cache.prefetchBlock(url, next)
+                }
+                const block = await pending
                 if (cancelled) return
                 abortIfNeeded(signal)
                 const n = Math.min(end - offset, block.length - skip)
                 assert(n > 0, 'short verified block')
-                controller.enqueue(block.subarray(skip, skip + n))
+                cache.stats.demandBytes += n
+                // Do not expose a mutable view of session-verified bytes to
+                // stream consumers (or allow them to detach its buffer).
+                controller.enqueue(cache.memoryBudget ? block.slice(skip, skip + n) : block.subarray(skip, skip + n))
                 offset += n
             },
             cancel() { cancelled = true },

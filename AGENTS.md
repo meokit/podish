@@ -13,4 +13,5 @@
 - [Browser Tailscale interactive login](docs/browser-tailscale-login.md)
 - [Browser Tailscale live policy](docs/browser-tailscale-live-policy.md)
 - [Browser Android first HTTPS navigation](docs/browser-android-first-https.md)
+- [Browser immutable-image I/O optimization](docs/browser-image-io-optimization.md)
 - [i386 Linux guests](docs/i386-guests.md)

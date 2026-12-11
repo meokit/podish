@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # build-rootfs.sh — Build an Alpine i386 browser rootfs and export OCI store assets.
 # Output: image.json, indexes/, blobs/ in frontend/public/rootfs (ready for static deployment).
+# PODISH_ROOTFS_GZIP_PACK=1 additionally generates the optional packs/ transport.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -76,14 +77,18 @@ echo "==> Copying OCI browser assets..."
 mkdir -p "$OUTPUT_DIR"
 rm -f "$OUTPUT_DIR/rootfs.tar.gz"
 rm -f "$OUTPUT_DIR/image.json" "$OUTPUT_DIR/image-cache.json"
-rm -rf "$OUTPUT_DIR/indexes" "$OUTPUT_DIR/blobs"
+rm -rf "$OUTPUT_DIR/indexes" "$OUTPUT_DIR/blobs" "$OUTPUT_DIR/packs"
 rm -f "$PUBLIC_DIR/rootfs.tar.gz"
 rm -f "$PUBLIC_DIR/image.json"
 rm -rf "$PUBLIC_DIR/indexes" "$PUBLIC_DIR/blobs"
 cp "$STORE_DIR/image.json" "$OUTPUT_DIR/image.json"
 cp -R "$STORE_DIR/indexes" "$OUTPUT_DIR/indexes"
 cp -R "$STORE_DIR/blobs" "$OUTPUT_DIR/blobs"
-python3 "$SCRIPT_DIR/scripts/build_image_cache_manifest.py" "$OUTPUT_DIR/image.json"
+if [[ "${PODISH_ROOTFS_GZIP_PACK:-0}" == 1 ]]; then
+  python3 "$SCRIPT_DIR/scripts/build_image_cache_manifest.py" "$OUTPUT_DIR/image.json" --gzip-pack
+else
+  python3 "$SCRIPT_DIR/scripts/build_image_cache_manifest.py" "$OUTPUT_DIR/image.json"
+fi
 
 IMAGE_SIZE=$(du -sh "$OUTPUT_DIR/blobs" | cut -f1)
 echo "==> Done! OCI assets saved to: $OUTPUT_DIR (blob payload $IMAGE_SIZE)"

@@ -1,0 +1,3973 @@
+{
+  "host": "macOS 27.2.1 arm64; Chrome 158.0.8127.108",
+  "shaping": "100 ms fixed server delay per fixture request; optional aggregate body rate, not TCP RTT",
+  "runtime": "real published Browser WebAssembly in Chromium, archived runtime matrix and fresh current i386 publish confirmation; page source under test",
+  "baseGccImageSha256": "b1334e89ecd3c879fbd01acbf0f2d929d3c9d82c1d8731f3210b1887272516da",
+  "baseGccLayerBytes": 297078784,
+  "compactNote": "Derived from actual successful per-run results.json records. A checksum list digest compares the exact ordered list of guest output checksums; no timing inference from one-sample or overlapping trials. Historical adaptive and memory-only policies have been removed; their rows document ablations, not current switches.",
+  "measurements": [
+    {
+      "run": "browser-io-100ms-baseline2",
+      "case": "cache-1-off-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 5723.924,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 45,
+          "bytes": 8593408
+        },
+        "index": {
+          "count": 1,
+          "bytes": 190039
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 720
+        },
+        "manifest": {
+          "count": 0,
+          "bytes": 0
+        }
+      },
+      "cache": null,
+      "checksumCount": 3,
+      "checksumListSha256": "0c593d99dbe557fd2fdd33a9f7c68fa80717bf0d14605a5e897af2dd5180b614"
+    },
+    {
+      "run": "browser-io-100ms-baseline2",
+      "case": "cache-1-off-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 5698.201,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 45,
+          "bytes": 8593408
+        },
+        "index": {
+          "count": 1,
+          "bytes": 190039
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 720
+        },
+        "manifest": {
+          "count": 0,
+          "bytes": 0
+        }
+      },
+      "cache": null,
+      "checksumCount": 3,
+      "checksumListSha256": "0c593d99dbe557fd2fdd33a9f7c68fa80717bf0d14605a5e897af2dd5180b614"
+    },
+    {
+      "run": "browser-io-100ms-baseline2",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 1517.082,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 4,
+          "bytes": 3641344
+        },
+        "index": {
+          "count": 1,
+          "bytes": 190039
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 720
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 1196
+        }
+      },
+      "cache": {
+        "hits": 45,
+        "misses": 6,
+        "networkBytes": 3832103,
+        "cacheBytes": 42267344,
+        "storedBytes": 3832103
+      },
+      "checksumCount": 3,
+      "checksumListSha256": "0c593d99dbe557fd2fdd33a9f7c68fa80717bf0d14605a5e897af2dd5180b614"
+    },
+    {
+      "run": "browser-io-100ms-baseline2",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 850.328,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 1196
+        }
+      },
+      "cache": {
+        "hits": 51,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 46099447,
+        "storedBytes": 0
+      },
+      "checksumCount": 3,
+      "checksumListSha256": "0c593d99dbe557fd2fdd33a9f7c68fa80717bf0d14605a5e897af2dd5180b614"
+    },
+    {
+      "run": "browser-io-100ms-baseline2",
+      "case": "cache-1-preload-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 2027.91,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 10,
+          "bytes": 9932800
+        },
+        "index": {
+          "count": 1,
+          "bytes": 190039
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 720
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 1196
+        }
+      },
+      "cache": {
+        "hits": 51,
+        "misses": 12,
+        "networkBytes": 10123559,
+        "cacheBytes": 46099447,
+        "storedBytes": 10123559
+      },
+      "checksumCount": 3,
+      "checksumListSha256": "0c593d99dbe557fd2fdd33a9f7c68fa80717bf0d14605a5e897af2dd5180b614"
+    },
+    {
+      "run": "browser-io-100ms-baseline2",
+      "case": "cache-1-preload-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 866.98,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 1196
+        }
+      },
+      "cache": {
+        "hits": 63,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 56223006,
+        "storedBytes": 0
+      },
+      "checksumCount": 3,
+      "checksumListSha256": "0c593d99dbe557fd2fdd33a9f7c68fa80717bf0d14605a5e897af2dd5180b614"
+    },
+    {
+      "run": "browser-io-config-inline100",
+      "case": "cache-1-off-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 7231.666,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 53,
+          "bytes": 8912896
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2061648
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 0,
+          "bytes": 0
+        }
+      },
+      "cache": null,
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-config-inline100",
+      "case": "cache-1-off-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 7168.509,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 53,
+          "bytes": 8912896
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2061648
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 0,
+          "bytes": 0
+        }
+      },
+      "cache": null,
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-config-inline100",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 2834.005,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 13,
+          "bytes": 13631488
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2061648
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 0,
+        "misses": 16,
+        "networkBytes": 15694070,
+        "cacheBytes": 0,
+        "storedBytes": 15694070,
+        "policy": "parallel",
+        "memoryHits": 45,
+        "memoryBytes": 45089962,
+        "memoryResidentBytes": 15694070,
+        "memoryPeakBytes": 15694070,
+        "prefetchIssued": 2,
+        "prefetchDemandHits": 2,
+        "prefetchErrors": 0,
+        "demandBlockReads": 56,
+        "demandBytes": 8912896
+      },
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-config-inline100",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 1200.905,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 15694070,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 46,
+        "memoryBytes": 47151350,
+        "memoryResidentBytes": 15694070,
+        "memoryPeakBytes": 15694070,
+        "prefetchIssued": 2,
+        "prefetchDemandHits": 2,
+        "prefetchErrors": 0,
+        "demandBlockReads": 56,
+        "demandBytes": 8912896
+      },
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-config-pack-parallel",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 2818.512,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 13,
+          "bytes": 6235606
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 0,
+        "misses": 16,
+        "networkBytes": 15658152,
+        "cacheBytes": 0,
+        "storedBytes": 15658152,
+        "policy": "parallel",
+        "memoryHits": 45,
+        "memoryBytes": 45089985,
+        "memoryResidentBytes": 15658152,
+        "memoryPeakBytes": 15658152,
+        "prefetchIssued": 2,
+        "prefetchDemandHits": 2,
+        "prefetchErrors": 0,
+        "demandBlockReads": 56,
+        "demandBytes": 8912896,
+        "wireBlockBytes": 6235606,
+        "compressedBlocks": 13,
+        "packFallbacks": 0
+      },
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-config-pack-parallel",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 1136.134,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 15658152,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 46,
+        "memoryBytes": 47115432,
+        "memoryResidentBytes": 15658152,
+        "memoryPeakBytes": 15658152,
+        "prefetchIssued": 2,
+        "prefetchDemandHits": 2,
+        "prefetchErrors": 0,
+        "demandBlockReads": 56,
+        "demandBytes": 8912896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-config-pack-profile",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 2439.248,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 27,
+          "bytes": 11704194
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 0,
+        "misses": 30,
+        "networkBytes": 30338216,
+        "cacheBytes": 0,
+        "storedBytes": 30338216,
+        "policy": "parallel",
+        "memoryHits": 48,
+        "memoryBytes": 48235713,
+        "memoryResidentBytes": 30338216,
+        "memoryPeakBytes": 30338216,
+        "prefetchIssued": 20,
+        "prefetchDemandHits": 6,
+        "prefetchErrors": 0,
+        "demandBlockReads": 56,
+        "demandBytes": 8912896,
+        "wireBlockBytes": 11704194,
+        "compressedBlocks": 27,
+        "packFallbacks": 0
+      },
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-config-pack-profile",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 1150.438,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 30,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 30338216,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 50,
+        "memoryBytes": 51309736,
+        "memoryResidentBytes": 30338216,
+        "memoryPeakBytes": 30338216,
+        "prefetchIssued": 20,
+        "prefetchDemandHits": 6,
+        "prefetchErrors": 0,
+        "demandBlockReads": 56,
+        "demandBytes": 8912896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-config100",
+      "case": "cache-1-off-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 7133.644,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 53,
+          "bytes": 8912896
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 0,
+          "bytes": 0
+        }
+      },
+      "cache": null,
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-config100",
+      "case": "cache-1-off-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 7400.798,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 53,
+          "bytes": 8912896
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 0,
+          "bytes": 0
+        }
+      },
+      "cache": null,
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-config100",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 3142.487,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 13,
+          "bytes": 13631488
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 44,
+        "misses": 16,
+        "networkBytes": 15658152,
+        "cacheBytes": 45089702,
+        "storedBytes": 15658152
+      },
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-config100",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 1234.21,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 60,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 60747854,
+        "storedBytes": 0
+      },
+      "checksumCount": 87,
+      "checksumListSha256": "4408c8956f04550d56993798543d40c9f642a23ef6e72e8bc111bc7ea98cc6b8"
+    },
+    {
+      "run": "browser-io-current-baseline8m",
+      "case": "cache-1-on-cold",
+      "runtime": "current i386 publish",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=baseline&imageCacheTrace=1",
+      "wallMs": 25002.626,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 616,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 644875174,
+        "storedBytes": 80669864,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-current-baseline8m",
+      "case": "cache-1-on-warm",
+      "runtime": "current i386 publish",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=baseline&imageCacheTrace=1",
+      "wallMs": 2401.683,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 694,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 725545038,
+        "storedBytes": 0,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-current-layout-expected",
+      "case": "cache-1-on-cold",
+      "runtime": "current i386 publish",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel",
+      "wallMs": 5601.963,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 15,
+          "bytes": 15728640
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 3,
+          "bytes": 2230108
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 1270
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 24879
+        }
+      },
+      "cache": {
+        "hits": 0,
+        "misses": 19,
+        "networkBytes": 17960018,
+        "cacheBytes": 0,
+        "storedBytes": 17960018,
+        "policy": "parallel",
+        "memoryHits": 69,
+        "memoryBytes": 69411947,
+        "memoryResidentBytes": 17960018,
+        "memoryPeakBytes": 17960018,
+        "prefetchIssued": 5,
+        "prefetchDemandHits": 5,
+        "prefetchErrors": 0,
+        "demandBlockReads": 81,
+        "demandBytes": 13500416,
+        "wireBlockBytes": 15728640,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1024,
+      "checksumListSha256": "f7dad56852462090786dfd8a1c3085ee6b10f5e304450bcbb5d7fb6f08d631db",
+      "layoutOverlay": {
+        "layout": "packed",
+        "requests": 3,
+        "bodyBytes": 3145728
+      }
+    },
+    {
+      "run": "browser-io-current-layout-expected",
+      "case": "cache-1-on-warm",
+      "runtime": "current i386 publish",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel",
+      "wallMs": 931.898,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 24879
+        }
+      },
+      "cache": {
+        "hits": 19,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 17960018,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 70,
+        "memoryBytes": 71437394,
+        "memoryResidentBytes": 17960018,
+        "memoryPeakBytes": 17960018,
+        "prefetchIssued": 5,
+        "prefetchDemandHits": 5,
+        "prefetchErrors": 0,
+        "demandBlockReads": 81,
+        "demandBytes": 13500416,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1024,
+      "checksumListSha256": "f7dad56852462090786dfd8a1c3085ee6b10f5e304450bcbb5d7fb6f08d631db",
+      "layoutOverlay": {
+        "layout": "packed",
+        "requests": 0,
+        "bodyBytes": 0
+      }
+    },
+    {
+      "run": "browser-io-current-packrolling8m",
+      "case": "cache-1-on-cold",
+      "runtime": "current i386 publish",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 6381.926,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 75,
+          "bytes": 30523794
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 16777216,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 621,
+        "memoryBytes": 649069761,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 78,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 30523794,
+        "compressedBlocks": 75,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-current-packrolling8m",
+      "case": "cache-1-on-warm",
+      "runtime": "current i386 publish",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 2052.639,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 116,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 120515752,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 655,
+        "memoryBytes": 685698216,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 61,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-adaptive-unlimited",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=adaptive&imageCacheTrace=1",
+      "wallMs": 11407.366,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 83,
+          "bytes": 87031808
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 20,
+        "misses": 86,
+        "networkBytes": 89058472,
+        "cacheBytes": 20971520,
+        "storedBytes": 89058472,
+        "policy": "adaptive",
+        "memoryHits": 608,
+        "memoryBytes": 635438273,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 32,
+        "prefetchDemandHits": 20,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 87031808,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-adaptive-unlimited",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=adaptive&imageCacheTrace=1",
+      "wallMs": 1703.023,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 106,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 110029992,
+        "storedBytes": 0,
+        "policy": "adaptive",
+        "memoryHits": 618,
+        "memoryBytes": 646900904,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 32,
+        "prefetchDemandHits": 20,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-baseline-8m",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=baseline&imageCacheTrace=1",
+      "wallMs": 24103.085,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 616,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 644875174,
+        "storedBytes": 80669864,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-baseline-8m",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=baseline&imageCacheTrace=1",
+      "wallMs": 2469.619,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 694,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 725545038,
+        "storedBytes": 0,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-baseline-8m-repeat",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=baseline&imageCacheTrace=1",
+      "wallMs": 25658.917,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 616,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 644875174,
+        "storedBytes": 80669864,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-baseline-8m-repeat",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=baseline&imageCacheTrace=1",
+      "wallMs": 2352.505,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 694,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 725545038,
+        "storedBytes": 0,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-inline-on100",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=baseline",
+      "wallMs": 11347.059,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2061648
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 616,
+        "misses": 78,
+        "networkBytes": 80705782,
+        "cacheBytes": 644875174,
+        "storedBytes": 80705782,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-inline-on100",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=baseline",
+      "wallMs": 2449.939,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 694,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 725580956,
+        "storedBytes": 0,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-inline100",
+      "case": "cache-1-off-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=baseline",
+      "wallMs": 74115.794,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 667,
+          "bytes": 107216896
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2061648
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 0,
+          "bytes": 0
+        }
+      },
+      "cache": null,
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-memory-16m",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheMemoryMiB=16",
+      "wallMs": 10589.43,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 92,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 96468992,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 526,
+        "memoryBytes": 549455041,
+        "memoryResidentBytes": 16777216,
+        "memoryPeakBytes": 16777216,
+        "prefetchIssued": 13,
+        "prefetchDemandHits": 13,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-memory-16m",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheMemoryMiB=16",
+      "wallMs": 1851.548,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 170,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 177138856,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 527,
+        "memoryBytes": 551480488,
+        "memoryResidentBytes": 16777216,
+        "memoryPeakBytes": 16777216,
+        "prefetchIssued": 13,
+        "prefetchDemandHits": 13,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-memory-32m",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheMemoryMiB=32",
+      "wallMs": 10436.255,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 16777216,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 601,
+        "memoryBytes": 628098241,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 10,
+        "prefetchDemandHits": 10,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-memory-32m",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheMemoryMiB=32",
+      "wallMs": 1733.921,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 94,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 97447080,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 602,
+        "memoryBytes": 630123688,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 10,
+        "prefetchDemandHits": 10,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-memory-8m",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheMemoryMiB=8",
+      "wallMs": 10770.87,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 180,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 188743680,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 438,
+        "memoryBytes": 457180353,
+        "memoryResidentBytes": 8388608,
+        "memoryPeakBytes": 8388608,
+        "prefetchIssued": 16,
+        "prefetchDemandHits": 16,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-memory-8m",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheMemoryMiB=8",
+      "wallMs": 1965.493,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 258,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 269413544,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 439,
+        "memoryBytes": 459205800,
+        "memoryResidentBytes": 8388608,
+        "memoryPeakBytes": 8388608,
+        "prefetchIssued": 16,
+        "prefetchDemandHits": 16,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-memory-unlimited",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=memory&imageCacheTrace=1",
+      "wallMs": 11498.365,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 16777216,
+        "storedBytes": 80669864,
+        "policy": "memory",
+        "memoryHits": 600,
+        "memoryBytes": 628097958,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-memory-unlimited",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=memory&imageCacheTrace=1",
+      "wallMs": 1731.253,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 94,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 97447080,
+        "storedBytes": 0,
+        "policy": "memory",
+        "memoryHits": 600,
+        "memoryBytes": 628097958,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-packbaseline-8m",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=baseline&imageCacheTrace=1",
+      "wallMs": 16648.162,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 75,
+          "bytes": 30523794
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 616,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 644875174,
+        "storedBytes": 80669864,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 30523794,
+        "compressedBlocks": 75,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-packbaseline-8m",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=baseline&imageCacheTrace=1",
+      "wallMs": 2385.327,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 694,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 725545038,
+        "storedBytes": 0,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-packrolling-8m",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 6271.866,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 75,
+          "bytes": 30523794
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 16777216,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 621,
+        "memoryBytes": 649069761,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 78,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 30523794,
+        "compressedBlocks": 75,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-packrolling-8m",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 1750.916,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 116,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 120515752,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 655,
+        "memoryBytes": 685698216,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 61,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-packrolling-8m",
+      "case": "cache-2-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 6587.833,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 75,
+          "bytes": 30523794
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 16777216,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 628,
+        "memoryBytes": 656409793,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 78,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 30523794,
+        "compressedBlocks": 75,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-packrolling-8m",
+      "case": "cache-2-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 1798.939,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 116,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 120515752,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 655,
+        "memoryBytes": 685698216,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 61,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-profile-full100",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 8814.917,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 36063
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 16777216,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 604,
+        "memoryBytes": 631243969,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 78,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-profile-full100",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 1770.541,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 36063
+        }
+      },
+      "cache": {
+        "hits": 116,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 120515752,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 655,
+        "memoryBytes": 685698216,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 61,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-profile100",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc&imageCacheTrace=1",
+      "wallMs": 9968.829,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 24822
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 16777216,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 602,
+        "memoryBytes": 629146817,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 35,
+        "prefetchDemandHits": 35,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-profile100",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc&imageCacheTrace=1",
+      "wallMs": 1748.859,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 36063
+        }
+      },
+      "cache": {
+        "hits": 128,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 131002729,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 600,
+        "memoryBytes": 630122471,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 42,
+        "prefetchDemandHits": 9,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-rolling-8m",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 10568.877,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 36063
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 16777216,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 605,
+        "memoryBytes": 632292545,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 78,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-rolling-8m",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 1752.493,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 36063
+        }
+      },
+      "cache": {
+        "hits": 116,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 120515752,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 655,
+        "memoryBytes": 685698216,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 61,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-rolling-8m-repeat",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 10603.507,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 36063
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 16777216,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 604,
+        "memoryBytes": 631243969,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 78,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-rolling-8m-repeat",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 1719.153,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 36063
+        }
+      },
+      "cache": {
+        "hits": 116,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 120515752,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 655,
+        "memoryBytes": 685698216,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 61,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-trace-baseline",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=baseline&imageCacheTrace=1",
+      "wallMs": 11401.952,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 616,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 644875174,
+        "storedBytes": 80669864,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-trace-baseline",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=baseline&imageCacheTrace=1",
+      "wallMs": 2517.962,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 694,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 725545038,
+        "storedBytes": 0,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-trace-parallel",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 10537.957,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 16777216,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 602,
+        "memoryBytes": 629146817,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 10,
+        "prefetchDemandHits": 10,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc-trace-parallel",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 1802.612,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 94,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 97447080,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 602,
+        "memoryBytes": 630123688,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 10,
+        "prefetchDemandHits": 10,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc100",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 11373.619,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 616,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 644875174,
+        "storedBytes": 80669864
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-gcc100",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 2416.455,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 694,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 725545038,
+        "storedBytes": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-headers200-pack-parallel",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 3505.409,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 13,
+          "bytes": 5989507
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 0,
+        "misses": 16,
+        "networkBytes": 15658152,
+        "cacheBytes": 0,
+        "storedBytes": 15658152,
+        "policy": "parallel",
+        "memoryHits": 63,
+        "memoryBytes": 63964353,
+        "memoryResidentBytes": 15658152,
+        "memoryPeakBytes": 15658152,
+        "prefetchIssued": 2,
+        "prefetchDemandHits": 2,
+        "prefetchErrors": 0,
+        "demandBlockReads": 82,
+        "demandBytes": 13369344,
+        "wireBlockBytes": 5989507,
+        "compressedBlocks": 13,
+        "packFallbacks": 0
+      },
+      "checksumCount": 200,
+      "checksumListSha256": "1e59040f35314a35cff46ff4a90f17264a4570e6956ad94ceae554c7119678ff"
+    },
+    {
+      "run": "browser-io-headers200-pack-parallel",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 1735.49,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 15658152,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 65,
+        "memoryBytes": 67038376,
+        "memoryResidentBytes": 15658152,
+        "memoryPeakBytes": 15658152,
+        "prefetchIssued": 2,
+        "prefetchDemandHits": 2,
+        "prefetchErrors": 0,
+        "demandBlockReads": 83,
+        "demandBytes": 13500416,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 200,
+      "checksumListSha256": "1e59040f35314a35cff46ff4a90f17264a4570e6956ad94ceae554c7119678ff"
+    },
+    {
+      "run": "browser-io-layout-packed-8m",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 5768.387,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 15,
+          "bytes": 15728640
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 3,
+          "bytes": 2230108
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 1270
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 24879
+        }
+      },
+      "cache": {
+        "hits": 0,
+        "misses": 19,
+        "networkBytes": 17960018,
+        "cacheBytes": 0,
+        "storedBytes": 17960018,
+        "policy": "parallel",
+        "memoryHits": 69,
+        "memoryBytes": 69411947,
+        "memoryResidentBytes": 17960018,
+        "memoryPeakBytes": 17960018,
+        "prefetchIssued": 5,
+        "prefetchDemandHits": 5,
+        "prefetchErrors": 0,
+        "demandBlockReads": 81,
+        "demandBytes": 13500416,
+        "wireBlockBytes": 15728640,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1024,
+      "checksumListSha256": "f7dad56852462090786dfd8a1c3085ee6b10f5e304450bcbb5d7fb6f08d631db",
+      "layoutOverlay": {
+        "layout": "packed",
+        "requests": 3,
+        "bodyBytes": 3145728
+      }
+    },
+    {
+      "run": "browser-io-layout-packed-8m",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 972.139,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 24879
+        }
+      },
+      "cache": {
+        "hits": 19,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 17960018,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 70,
+        "memoryBytes": 71437394,
+        "memoryResidentBytes": 17960018,
+        "memoryPeakBytes": 17960018,
+        "prefetchIssued": 5,
+        "prefetchDemandHits": 5,
+        "prefetchErrors": 0,
+        "demandBlockReads": 81,
+        "demandBytes": 13500416,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1024,
+      "checksumListSha256": "f7dad56852462090786dfd8a1c3085ee6b10f5e304450bcbb5d7fb6f08d631db",
+      "layoutOverlay": {
+        "layout": "packed",
+        "requests": 0,
+        "bodyBytes": 0
+      }
+    },
+    {
+      "run": "browser-io-layout-packed-8m",
+      "case": "cache-2-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 5803.902,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 15,
+          "bytes": 15728640
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 3,
+          "bytes": 2230108
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 1270
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 24879
+        }
+      },
+      "cache": {
+        "hits": 0,
+        "misses": 19,
+        "networkBytes": 17960018,
+        "cacheBytes": 0,
+        "storedBytes": 17960018,
+        "policy": "parallel",
+        "memoryHits": 69,
+        "memoryBytes": 69411947,
+        "memoryResidentBytes": 17960018,
+        "memoryPeakBytes": 17960018,
+        "prefetchIssued": 5,
+        "prefetchDemandHits": 5,
+        "prefetchErrors": 0,
+        "demandBlockReads": 81,
+        "demandBytes": 13500416,
+        "wireBlockBytes": 15728640,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1024,
+      "checksumListSha256": "f7dad56852462090786dfd8a1c3085ee6b10f5e304450bcbb5d7fb6f08d631db",
+      "layoutOverlay": {
+        "layout": "packed",
+        "requests": 3,
+        "bodyBytes": 3145728
+      }
+    },
+    {
+      "run": "browser-io-layout-packed-8m",
+      "case": "cache-2-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 970.723,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 24879
+        }
+      },
+      "cache": {
+        "hits": 19,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 17960018,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 70,
+        "memoryBytes": 71437394,
+        "memoryResidentBytes": 17960018,
+        "memoryPeakBytes": 17960018,
+        "prefetchIssued": 5,
+        "prefetchDemandHits": 5,
+        "prefetchErrors": 0,
+        "demandBlockReads": 81,
+        "demandBytes": 13500416,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1024,
+      "checksumListSha256": "f7dad56852462090786dfd8a1c3085ee6b10f5e304450bcbb5d7fb6f08d631db",
+      "layoutOverlay": {
+        "layout": "packed",
+        "requests": 0,
+        "bodyBytes": 0
+      }
+    },
+    {
+      "run": "browser-io-layout-scattered-8m",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 24670.531,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 78,
+          "bytes": 81788928
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 3,
+          "bytes": 2231416
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 1273
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 24879
+        }
+      },
+      "cache": {
+        "hits": 2,
+        "misses": 82,
+        "networkBytes": 84021617,
+        "cacheBytes": 2097152,
+        "storedBytes": 84021617,
+        "policy": "parallel",
+        "memoryHits": 64,
+        "memoryBytes": 64170378,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 5,
+        "prefetchDemandHits": 5,
+        "prefetchErrors": 0,
+        "demandBlockReads": 141,
+        "demandBytes": 20840448,
+        "wireBlockBytes": 81788928,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1024,
+      "checksumListSha256": "f7dad56852462090786dfd8a1c3085ee6b10f5e304450bcbb5d7fb6f08d631db",
+      "layoutOverlay": {
+        "layout": "scattered",
+        "requests": 66,
+        "bodyBytes": 69206016
+      }
+    },
+    {
+      "run": "browser-io-layout-scattered-8m",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 1072.209,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 24879
+        }
+      },
+      "cache": {
+        "hits": 84,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 86118769,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 66,
+        "memoryBytes": 67244401,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 5,
+        "prefetchDemandHits": 5,
+        "prefetchErrors": 0,
+        "demandBlockReads": 141,
+        "demandBytes": 20840448,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1024,
+      "checksumListSha256": "f7dad56852462090786dfd8a1c3085ee6b10f5e304450bcbb5d7fb6f08d631db",
+      "layoutOverlay": {
+        "layout": "scattered",
+        "requests": 0,
+        "bodyBytes": 0
+      }
+    },
+    {
+      "run": "browser-io-layout-scattered-8m",
+      "case": "cache-2-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 24288.602,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 78,
+          "bytes": 81788928
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 3,
+          "bytes": 2231416
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 1273
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 24879
+        }
+      },
+      "cache": {
+        "hits": 2,
+        "misses": 82,
+        "networkBytes": 84021617,
+        "cacheBytes": 2097152,
+        "storedBytes": 84021617,
+        "policy": "parallel",
+        "memoryHits": 64,
+        "memoryBytes": 64170378,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 5,
+        "prefetchDemandHits": 5,
+        "prefetchErrors": 0,
+        "demandBlockReads": 141,
+        "demandBytes": 20840448,
+        "wireBlockBytes": 81788928,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1024,
+      "checksumListSha256": "f7dad56852462090786dfd8a1c3085ee6b10f5e304450bcbb5d7fb6f08d631db",
+      "layoutOverlay": {
+        "layout": "scattered",
+        "requests": 66,
+        "bodyBytes": 69206016
+      }
+    },
+    {
+      "run": "browser-io-layout-scattered-8m",
+      "case": "cache-2-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 1085.196,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 24879
+        }
+      },
+      "cache": {
+        "hits": 84,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 86118769,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 66,
+        "memoryBytes": 67244401,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 5,
+        "prefetchDemandHits": 5,
+        "prefetchErrors": 0,
+        "demandBlockReads": 141,
+        "demandBytes": 20840448,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1024,
+      "checksumListSha256": "f7dad56852462090786dfd8a1c3085ee6b10f5e304450bcbb5d7fb6f08d631db",
+      "layoutOverlay": {
+        "layout": "scattered",
+        "requests": 0,
+        "bodyBytes": 0
+      }
+    },
+    {
+      "run": "browser-io-python-pack-parallel",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 5832.203,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 29,
+          "bytes": 11280886
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 0,
+        "misses": 32,
+        "networkBytes": 32435368,
+        "cacheBytes": 0,
+        "storedBytes": 32435368,
+        "policy": "parallel",
+        "memoryHits": 112,
+        "memoryBytes": 115344577,
+        "memoryResidentBytes": 32435368,
+        "memoryPeakBytes": 32435368,
+        "prefetchIssued": 2,
+        "prefetchDemandHits": 2,
+        "prefetchErrors": 0,
+        "demandBlockReads": 139,
+        "demandBytes": 23199744,
+        "wireBlockBytes": 11280886,
+        "compressedBlocks": 29,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "d67dbbcba22fcdcf1d6f0ecdb4bfdb6f5f1f4843e6b0e1fc19eba1b75158d9b1"
+    },
+    {
+      "run": "browser-io-python-pack-parallel",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "imageIo=parallel&imageCacheTrace=1",
+      "wallMs": 2017.376,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 32,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 32435368,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 113,
+        "memoryBytes": 117370024,
+        "memoryResidentBytes": 32435368,
+        "memoryPeakBytes": 32435368,
+        "prefetchIssued": 2,
+        "prefetchDemandHits": 2,
+        "prefetchErrors": 0,
+        "demandBlockReads": 139,
+        "demandBytes": 23199744,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "d67dbbcba22fcdcf1d6f0ecdb4bfdb6f5f1f4843e6b0e1fc19eba1b75158d9b1"
+    },
+    {
+      "run": "browser-io-python100",
+      "case": "cache-1-off-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 16917.394,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 136,
+          "bytes": 23199744
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 0,
+          "bytes": 0
+        }
+      },
+      "cache": null,
+      "checksumCount": 1,
+      "checksumListSha256": "d67dbbcba22fcdcf1d6f0ecdb4bfdb6f5f1f4843e6b0e1fc19eba1b75158d9b1"
+    },
+    {
+      "run": "browser-io-python100",
+      "case": "cache-1-off-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 16949.35,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 136,
+          "bytes": 23199744
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 0,
+          "bytes": 0
+        }
+      },
+      "cache": null,
+      "checksumCount": 1,
+      "checksumListSha256": "d67dbbcba22fcdcf1d6f0ecdb4bfdb6f5f1f4843e6b0e1fc19eba1b75158d9b1"
+    },
+    {
+      "run": "browser-io-python100",
+      "case": "cache-1-on-cold",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 5506.641,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 29,
+          "bytes": 30408704
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 0,
+        "misses": 32,
+        "networkBytes": 32435368,
+        "cacheBytes": 0,
+        "storedBytes": 32435368,
+        "policy": "parallel",
+        "memoryHits": 112,
+        "memoryBytes": 115344577,
+        "memoryResidentBytes": 32435368,
+        "memoryPeakBytes": 32435368,
+        "prefetchIssued": 2,
+        "prefetchDemandHits": 2,
+        "prefetchErrors": 0,
+        "demandBlockReads": 139,
+        "demandBytes": 23199744,
+        "wireBlockBytes": 30408704,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "d67dbbcba22fcdcf1d6f0ecdb4bfdb6f5f1f4843e6b0e1fc19eba1b75158d9b1"
+    },
+    {
+      "run": "browser-io-python100",
+      "case": "cache-1-on-warm",
+      "runtime": "archived runtime",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 0.0,
+      "query": "",
+      "wallMs": 2148.328,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 32,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 32435368,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 113,
+        "memoryBytes": 117370024,
+        "memoryResidentBytes": 32435368,
+        "memoryPeakBytes": 32435368,
+        "prefetchIssued": 2,
+        "prefetchDemandHits": 2,
+        "prefetchErrors": 0,
+        "demandBlockReads": 139,
+        "demandBytes": 23199744,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "d67dbbcba22fcdcf1d6f0ecdb4bfdb6f5f1f4843e6b0e1fc19eba1b75158d9b1"
+    },
+    {
+      "run": "browser-io-cleanup-raw",
+      "case": "cache-1-on-cold",
+      "runtime": "current i386 publish, final policy cleanup",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=baseline&imageCacheTrace=1&imageCacheCompression=off",
+      "wallMs": 25010.222,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 75,
+          "bytes": 78643200
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 616,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 644875174,
+        "storedBytes": 80669864,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 78643200,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-cleanup-raw",
+      "case": "cache-1-on-warm",
+      "runtime": "current i386 publish, final policy cleanup",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageIo=baseline&imageCacheTrace=1&imageCacheCompression=off",
+      "wallMs": 2689.714,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 20004
+        }
+      },
+      "cache": {
+        "hits": 694,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 725545038,
+        "storedBytes": 0,
+        "policy": "baseline",
+        "memoryHits": 0,
+        "memoryBytes": 0,
+        "memoryResidentBytes": 0,
+        "memoryPeakBytes": 0,
+        "prefetchIssued": 0,
+        "prefetchDemandHits": 0,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-cleanup-pack",
+      "case": "cache-1-on-cold",
+      "runtime": "current i386 publish, final policy cleanup",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 6466.998,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 75,
+          "bytes": 30523794
+        },
+        "index": {
+          "count": 2,
+          "bytes": 2025730
+        },
+        "metadata": {
+          "count": 1,
+          "bytes": 934
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 16,
+        "misses": 78,
+        "networkBytes": 80669864,
+        "cacheBytes": 16777216,
+        "storedBytes": 80669864,
+        "policy": "parallel",
+        "memoryHits": 623,
+        "memoryBytes": 651166913,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 78,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 30523794,
+        "compressedBlocks": 75,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    },
+    {
+      "run": "browser-io-cleanup-pack",
+      "case": "cache-1-on-warm",
+      "runtime": "current i386 publish, final policy cleanup",
+      "latencyMsPerRequest": 100.0,
+      "aggregateMiBPerSec": 8.0,
+      "query": "imageCacheProfile=gcc-full&imageCacheTrace=1",
+      "wallMs": 1927.048,
+      "requestCountsAndBodyBytes": {
+        "blob": {
+          "count": 0,
+          "bytes": 0
+        },
+        "pack": {
+          "count": 0,
+          "bytes": 0
+        },
+        "index": {
+          "count": 0,
+          "bytes": 0
+        },
+        "metadata": {
+          "count": 0,
+          "bytes": 0
+        },
+        "manifest": {
+          "count": 1,
+          "bytes": 41949
+        }
+      },
+      "cache": {
+        "hits": 116,
+        "misses": 0,
+        "networkBytes": 0,
+        "cacheBytes": 120515752,
+        "storedBytes": 0,
+        "policy": "parallel",
+        "memoryHits": 655,
+        "memoryBytes": 685698216,
+        "memoryResidentBytes": 33554432,
+        "memoryPeakBytes": 33554432,
+        "prefetchIssued": 78,
+        "prefetchDemandHits": 61,
+        "prefetchErrors": 0,
+        "demandBlockReads": 690,
+        "demandBytes": 107216896,
+        "wireBlockBytes": 0,
+        "compressedBlocks": 0,
+        "packFallbacks": 0
+      },
+      "checksumCount": 1,
+      "checksumListSha256": "a63b61db6285ff32de33c7b52a0561a2a7529bf25ac54a41b3d273fb31b71775"
+    }
+  ],
+  "successCount": 81
+}
