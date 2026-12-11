@@ -114,7 +114,7 @@ def run(cli, args, image, command, trace):
     started = time.monotonic()
     process = subprocess.run(
         cli + [
-            "run", "--rm", "--log-driver", "none", "--fs-backend", "overlay-tmpfs",
+            "--root", str(args.store / ".fiberpod"), "run", "--rm", "--log-driver", "none", "--fs-backend", "overlay-tmpfs",
             "--platform", "linux/arm64", "--vcpus", str(args.vcpus), *jit_args,
             image, "--", *command,
         ],

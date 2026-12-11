@@ -47,7 +47,7 @@ export ZIG_LOCAL_CACHE_DIR="$scratch/zig-local-cache"
     -I"$repo/tests/android" -I"$repo/graphics/guest/include" \
     ${defines[@]+"${defines[@]}"} "$repo/tests/gles/$source.c" -o "$scratch/root/init"
 tar -C "$scratch/root" --format ustar -cf "$scratch/root.tar" init
-(cd "$scratch"; "${DOTNET:-dotnet}" "$cli" import "$scratch/root.tar" "localhost/$fixture:probe")
+(cd "$scratch"; "${DOTNET:-dotnet}" "$cli" --root "$scratch/.fiberpod" import "$scratch/root.tar" "localhost/$fixture:probe")
 # Preserve the source site and module. Use APFS clones where available.
 if [[ "$(uname -s)" = Darwin ]]; then
     cp -cR "$wwwroot" "$scratch/wwwroot"

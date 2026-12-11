@@ -89,7 +89,7 @@ export TMPDIR="$tmp_base"
             source_arguments += ["--platform", args.platform]
         image = [args.gcc_image]
     command = cli + [
-        "run", "--rm", "--log-driver", "none", *source_arguments, "--vcpus", str(vcpus),
+        "--root", str(args.store / ".fiberpod"), "run", "--rm", "--log-driver", "none", *source_arguments, "--vcpus", str(vcpus),
         f"-XX:JitMode={args.jit_mode}", *mounts,
         *image, "--", "/bin/bash", "-ec", TIMING + script,
         "make-benchmark", str(jobs), args.gcc, args.cflags,

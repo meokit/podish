@@ -25,7 +25,7 @@ dotnet "$cli" run --rm --fs-backend layerfs \
   --data-volume "$volume:/data" --tmpfs /tmp --tmpfs /run \
   "$image" /bin/sh -c 'cat /data/hello; test ! -e /tmp/session-only; ! touch /etc/forbidden'
 
-dotnet "$cli" data-export "$volume" --output /path/outside-volume/data.tar.gz
+dotnet "$cli" volume export "$volume" --output /path/outside-volume/data.tar.gz
 ```
 
 `--fs-backend layerfs` mounts the merged prepared TAR index as the read-only root,
@@ -56,7 +56,7 @@ metadata. Existing generic filesystem backends remain available.
 
 ## Full data-volume archive
 
-`data-export` takes the lease on a stopped SilkFS data store, traverses its
+`volume export` takes the lease on a stopped SilkFS data store, traverses its
 superblock (not the guest's live mount namespace) and writes a PAX tar or
 gzip-compressed tar. Files are read through a bounded stream, not retained in
 one in-memory byte array. The archive includes inode directory entries,

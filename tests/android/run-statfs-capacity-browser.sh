@@ -21,7 +21,7 @@ with tarfile.open(out / "rootfs.tar", "w", format=tarfile.USTAR_FORMAT) as tar:
     with (out / "root/init").open("rb") as source:
         tar.addfile(info, source)
 PY
-(cd "$out"; "$DOTNET" "$cli" import "$out/rootfs.tar" localhost/statfs-capacity:probe)
+(cd "$out"; "$DOTNET" "$cli" --root "$out/.fiberpod" import "$out/rootfs.tar" localhost/statfs-capacity:probe)
 # Private copied publish and image, never modify caller's assets.
 cp -R "$wwwroot" "$out/wwwroot"
 image="$out/.fiberpod/oci/images/arm64@localhost_statfs-capacity_probe"

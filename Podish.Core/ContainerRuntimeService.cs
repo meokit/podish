@@ -1127,7 +1127,7 @@ public sealed class ContainerRuntimeService
         if (!File.Exists(imagePath))
         {
             error =
-                $"overlay mode expects OCI image store, but '{ociStoreDir}' has no image.json. Pull with `fiberpod pull --store-oci IMAGE`.";
+                $"overlay mode expects OCI image store, but '{ociStoreDir}' has no image.json. Pull with `podish pull IMAGE`.";
             return false;
         }
 

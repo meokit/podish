@@ -17,44 +17,65 @@ public sealed class ImageArchiveService
     };
 
     private readonly string _eventsPath;
-    private readonly string _fiberpodDir;
+    private readonly string _storageRoot;
     private readonly string _ociImagesDir;
 
-    public ImageArchiveService(string projectRoot)
+    public ImageArchiveService(string projectRoot) : this(
+        Path.Combine(projectRoot, ".fiberpod", "oci", "images"),
+        Path.Combine(projectRoot, ".fiberpod"))
+    {
+    }
+
+    public static ImageArchiveService ForStorageRoot(string storageRoot) =>
+        new(Path.Combine(storageRoot, "oci", "images"), storageRoot);
+
+    private ImageArchiveService(string ociImagesDir, string storageRoot)
     {
         EnsureFileSystemsRegistered();
-        _fiberpodDir = Path.Combine(projectRoot, ".fiberpod");
-        _ociImagesDir = Path.Combine(_fiberpodDir, "oci", "images");
-        _eventsPath = Path.Combine(_fiberpodDir, "events.jsonl");
-        Directory.CreateDirectory(_ociImagesDir);
+        _storageRoot = storageRoot;
+        _ociImagesDir = ociImagesDir;
+        _eventsPath = Path.Combine(_storageRoot, "events.jsonl");
     }
 
     public void Save(string outputArchive, IReadOnlyList<string> imageReferences)
     {
-        if (imageReferences.Count == 0)
-            throw new InvalidOperationException("at least one image is required");
-
         var outputDir = Path.GetDirectoryName(outputArchive);
         if (!string.IsNullOrEmpty(outputDir))
             Directory.CreateDirectory(outputDir);
 
-        var tmp = outputArchive + ".tmp";
-        if (File.Exists(tmp))
+        var tmp = $"{outputArchive}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var output = File.Create(tmp))
+                Save(output, imageReferences);
+            File.Move(tmp, outputArchive, true);
+        }
+        finally
+        {
             File.Delete(tmp);
-        SaveOciArchive(tmp, imageReferences);
-        File.Move(tmp, outputArchive, true);
+        }
+    }
+
+    public void Save(Stream output, IReadOnlyList<string> imageReferences)
+    {
+        if (imageReferences.Count == 0)
+            throw new InvalidOperationException("at least one image is required");
+        SaveOciArchive(output, imageReferences);
     }
 
     public IReadOnlyList<string> Load(string inputArchive)
     {
-        if (!File.Exists(inputArchive))
-            throw new FileNotFoundException($"archive not found: {inputArchive}");
+        using var input = File.OpenRead(inputArchive);
+        return Load(input);
+    }
 
+    public IReadOnlyList<string> Load(Stream input)
+    {
         var extractedRoot = Path.Combine(Path.GetTempPath(), $"fiberpod-load-{Guid.NewGuid():N}");
         Directory.CreateDirectory(extractedRoot);
         try
         {
-            ExtractTarToDirectory(inputArchive, extractedRoot);
+            ExtractTarToDirectory(input, extractedRoot);
             if (!File.Exists(Path.Combine(extractedRoot, "oci-layout")) ||
                 !File.Exists(Path.Combine(extractedRoot, "index.json")))
                 throw new InvalidOperationException("unsupported archive format: expected OCI archive layout");
@@ -73,7 +94,7 @@ public sealed class ImageArchiveService
         }
     }
 
-    private void SaveOciArchive(string archivePath, IReadOnlyList<string> imageReferences)
+    private void SaveOciArchive(Stream output, IReadOnlyList<string> imageReferences)
     {
         var layoutRoot = Path.Combine(Path.GetTempPath(), $"fiberpod-oci-layout-{Guid.NewGuid():N}");
         Directory.CreateDirectory(layoutRoot);
@@ -165,7 +186,7 @@ public sealed class ImageArchiveService
                 PodishJsonContext.Default.OciIndex);
             File.WriteAllBytes(Path.Combine(layoutRoot, "index.json"), index);
 
-            CreateTarFromDirectory(layoutRoot, archivePath);
+            CreateTarFromDirectory(layoutRoot, output);
         }
         finally
         {
@@ -376,11 +397,11 @@ public sealed class ImageArchiveService
         if (string.IsNullOrWhiteSpace(containerId))
             throw new InvalidOperationException("container id is required");
 
-        var imageRef = ResolveImageReferenceForContainer(containerId);
+        var (id, imageRef) = ResolveContainerExportSource(containerId);
         if (string.IsNullOrWhiteSpace(imageRef))
             throw new InvalidOperationException($"container not found: {containerId}");
 
-        var containerDir = Path.Combine(_fiberpodDir, "containers", containerId);
+        var containerDir = Path.Combine(_storageRoot, "containers", id);
         var upperStore = Path.Combine(containerDir, "silk-upper");
         var outputDir = Path.GetDirectoryName(outputArchive);
         if (!string.IsNullOrEmpty(outputDir))
@@ -391,7 +412,7 @@ public sealed class ImageArchiveService
 
         using (var fs = File.Create(tmp))
         {
-            ExportInternal(containerId, imageRef, upperStore, fs);
+            ExportInternal(imageRef, upperStore, fs);
         }
 
         File.Move(tmp, outputArchive, true);
@@ -423,12 +444,12 @@ public sealed class ImageArchiveService
         if (output == null || !output.CanWrite)
             throw new InvalidOperationException("output stream is not writable");
 
-        var imageRef = ResolveImageReferenceForContainer(containerId);
+        var (id, imageRef) = ResolveContainerExportSource(containerId);
         if (string.IsNullOrWhiteSpace(imageRef))
             throw new InvalidOperationException($"container not found: {containerId}");
-        var containerDir = Path.Combine(_fiberpodDir, "containers", containerId);
+        var containerDir = Path.Combine(_storageRoot, "containers", id);
         var upperStore = Path.Combine(containerDir, "silk-upper");
-        ExportInternal(containerId, imageRef, upperStore, output);
+        ExportInternal(imageRef, upperStore, output);
     }
 
     public void ExportImageRootToStream(string imageReferenceOrPath, Stream output)
@@ -450,9 +471,8 @@ public sealed class ImageArchiveService
         }
     }
 
-    private void ExportInternal(string containerId, string imageRef, string upperStore, Stream output)
+    private void ExportInternal(string imageRef, string upperStore, Stream output)
     {
-        _ = containerId;
         var (rootDentry, exportMount, disposer) = OpenExportView(imageRef, upperStore);
         try
         {
@@ -665,16 +685,17 @@ public sealed class ImageArchiveService
         return (storeDir, safeName);
     }
 
-    private string? ResolveImageReferenceForContainer(string containerId)
+    private (string Id, string? Image) ResolveContainerExportSource(string query)
     {
-        var metadata = PodishContainerMetadataStore.Resolve(Path.Combine(_fiberpodDir, "containers"), containerId);
+        var metadata = PodishContainerMetadataStore.Resolve(Path.Combine(_storageRoot, "containers"), query);
+        var containerId = metadata?.ContainerId ?? query;
         if (metadata?.Spec is { ImagePlatform: not null, Image: not null } spec)
-            return ContainerLaunchSpecResolver.ResolveExistingRootfsPath(_ociImagesDir, spec);
+            return (containerId, ContainerLaunchSpecResolver.ResolveExistingRootfsPath(_ociImagesDir, spec));
 
+        var image = metadata?.Image;
         if (!File.Exists(_eventsPath))
-            return null;
+            return (containerId, image);
 
-        string? image = null;
         foreach (var line in File.ReadLines(_eventsPath))
         {
             if (string.IsNullOrWhiteSpace(line))
@@ -695,13 +716,12 @@ public sealed class ImageArchiveService
                 image = evt.Image;
         }
 
-        return image;
+        return (containerId, image);
     }
 
-    private static void ExtractTarToDirectory(string tarPath, string outputDir)
+    private static void ExtractTarToDirectory(Stream input, string outputDir)
     {
-        using var fs = File.OpenRead(tarPath);
-        using var reader = new TarReader(fs);
+        using var reader = new TarReader(input, leaveOpen: true);
         TarEntry? entry;
         while ((entry = reader.GetNextEntry()) != null)
         {
@@ -859,10 +879,9 @@ public sealed class ImageArchiveService
                 "unsupported import archive format: expected tar or tar.gz");
     }
 
-    private static void CreateTarFromDirectory(string sourceDir, string tarPath)
+    private static void CreateTarFromDirectory(string sourceDir, Stream output)
     {
-        using var fs = File.Create(tarPath);
-        using var writer = new TarWriter(fs, TarEntryFormat.Pax);
+        using var writer = new TarWriter(output, TarEntryFormat.Pax, leaveOpen: true);
         foreach (var path in Directory.EnumerateFileSystemEntries(sourceDir, "*", SearchOption.AllDirectories)
                      .OrderBy(p => p, StringComparer.Ordinal))
         {

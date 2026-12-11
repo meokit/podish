@@ -88,7 +88,7 @@ with tarfile.open(out / "rootfs.tar", "w", format=tarfile.USTAR_FORMAT) as tar:
         tar.addfile(info, io.BytesIO(props))
 PY
 cd "$out"
-dotnet "$cli" import "$out/rootfs.tar" localhost/podish-device-probe:test
+dotnet "$cli" --root "$out/.fiberpod" import "$out/rootfs.tar" localhost/podish-device-probe:test
 # Generic tar import does not set the architecture. This fixture is known
 # ARM64 (zig target above), so label its test-only metadata for HWC preflight.
 python3 - "$out" <<'PYMETA'

@@ -22,12 +22,12 @@ For an indexed prepared Android image, select the read-only `layerfs` backend
 and a distinct native SilkFS store:
 
 ```sh
-podish android-run --config device.json --image /absolute/prepared-image \
+podish android run --config device.json --image /absolute/prepared-image \
   --data-volume /absolute/device-data:/data --data-quota-bytes 8589934592
 ```
 
 A native build supporting the profile's exact JIT options is required for
-`android-run`. The equivalent general `run` command uses
+`android run`. The equivalent general `run` command uses
 `--android-binder --fs-backend layerfs --data-volume /absolute/device-data:/data`
 and the usual ReDroid boot arguments. Without an explicit volume, the legacy
 temporary overlay launch remains available. Browser device profiles opt in

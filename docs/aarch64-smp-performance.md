@@ -152,7 +152,7 @@ To run the tracked fixture, set `PODISH_CLI` to an absolute CLI DLL path, and se
 fixture_dir=$(cd tests/aarch64 && pwd)
 cd "$PODISH_STORE"
 for cpus in 1 4; do
-  dotnet "$PODISH_CLI" run --rm --log-driver none --vcpus "$cpus" \
+  dotnet "$PODISH_CLI" --root "$PODISH_STORE/.fiberpod" run --rm --log-driver none --vcpus "$cpus" \
     --fs-backend overlay-tmpfs --platform linux/arm64 \
     -XX:JitMode=exact -XX:JitWorkers=2 -XX:JitHotThreshold=32 \
     -v "$fixture_dir:/profile:ro" docker.io/library/node:16-bullseye-slim \

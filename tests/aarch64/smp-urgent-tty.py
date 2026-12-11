@@ -50,7 +50,7 @@ def next_marker(incoming, pattern, timeout):
 
 def run(args, name, cli, label, workers, requests, seed):
     command = [
-        args.dotnet, str(cli), "run", "--rm", "--interactive", "--tty", "--log-driver", "none",
+        args.dotnet, str(cli), "--root", str(args.store / ".fiberpod"), "run", "--rm", "--interactive", "--tty", "--log-driver", "none",
         "--fs-backend", "overlay-tmpfs", "--platform", "linux/arm64", "--vcpus", str(args.vcpus),
         f"-XX:JitMode={args.jit_mode}", "-v", f"./{args.guest_dir.as_posix()}:/probe:ro", IMAGE, "--",
         "/probe/smp-urgent-tty", str(workers), str(requests),

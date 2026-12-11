@@ -129,7 +129,7 @@ if [[ ${PODISH_ANDROID_SF_SCREENSHOT:-0} == 1 ]]; then
 fi
 set +e
 gtimeout "${PODISH_ANDROID_BOOT_TIMEOUT:-120}s" "${DOTNET:-dotnet}" "$cli" \
-    --log-level "${PODISH_ANDROID_LOG_LEVEL:-debug}" --log-file "$trial/engine.log" \
+    --root "$scratch/android-state/.fiberpod" --log-level "${PODISH_ANDROID_LOG_LEVEL:-debug}" --log-file "$trial/engine.log" \
     run --rm --android-binder --network private --fs-backend overlay-tmpfs \
     --cpu-opt "${PODISH_ANDROID_CPU_OPT:-JitMode=exact}" --gles --wayland-server \
     --wayland-desktop-size 540x320 --compositor "$compositor" \

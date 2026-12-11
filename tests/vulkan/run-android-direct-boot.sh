@@ -167,7 +167,7 @@ export PODISH_KOSMICKRISP_LIBRARY="$driver" PODISH_DIRECT_VULKAN_SPIRV_TOOLS_LIB
 cd "$scratch/android-state"
 # The SurfaceControl test must show actual correct pixels, not just a
 # successful vkQueuePresentKHR. Capture the exact CLI process's window.
-command=("${DOTNET:-dotnet}" "$cli")
+command=("${DOTNET:-dotnet}" "$cli" --root "$scratch/android-state/.fiberpod")
 capture_pid=
 if [[ "$probe" == surfacecontrol ]]; then
     swiftc "$repo/tests/gles/surfaceflinger-window.swift" -o "$scratch/window-id"
