@@ -144,6 +144,9 @@ jobs:
         # updates have changed them. Bump deliberately with the script.
         run: npm install --global wrangler@4.42.0
 
+      - name: Test the stable loader compatibility route
+        run: node --experimental-strip-types --test Podish.Browser/cloudflare-pages/test/dotnet-loader.test.mjs
+
       - name: Deploy to Cloudflare Pages
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

@@ -90,7 +90,7 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_android_pages.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_andish_deploy_smoke.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_deploy_pages.py' -v
-          node --experimental-strip-types --test Podish.Browser/cloudflare-pages/test/android-image.test.mjs
+          node --experimental-strip-types --test Podish.Browser/cloudflare-pages/test/*.test.mjs
           python3 Podish.Browser/scripts/check_release_exports.py artifacts/browser-publish/wwwroot
 
       - name: Generate complete local bundle and validate Pages staging

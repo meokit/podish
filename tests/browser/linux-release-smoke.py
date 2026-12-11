@@ -59,9 +59,12 @@ class Handler(CoopCoepHandler):
 def smoke(args):
     args.out.mkdir(parents=True, exist_ok=True)
     logs = []
+    requested = []
     with tempfile.TemporaryDirectory(prefix="podish-linux-release-") as scratch:
         site = Path(scratch) / "site"
         stage_static_assets(args.wwwroot, site)
+        loaders = list((site / "_framework").glob("dotnet.loader.*.js"))
+        assert len(loaders) == 1, loaders
         if args.rootfs_dir:
             (site / "rootfs").symlink_to(args.rootfs_dir.resolve(strict=True), target_is_directory=True)
         else:
@@ -79,6 +82,7 @@ def smoke(args):
                     browser = pw.chromium.launch(executable_path=args.chrome, headless=True)
                     page = browser.new_page(viewport={"width": 1440, "height": 900})
                     page.on("console", lambda msg: logs.append(f"{msg.type}: {msg.text}"))
+                    page.on("request", lambda request: requested.append(request.url))
                     page.on("pageerror", lambda err: logs.append(f"PAGE ERROR: {err}"))
                     page.on("requestfailed", lambda request: logs.append(
                         f"REQUEST FAILED: {request.url}: {request.failure}"))
@@ -97,6 +101,10 @@ def smoke(args):
                         result = page.locator("body").inner_text()
                         if "Process exited with code 37" not in result:
                             raise RuntimeError(f"Default Linux console did not execute i386 guest:\n{result}")
+                        if not any(url.endswith("/_framework/" + loaders[0].name) for url in requested):
+                            raise RuntimeError("Linux console did not load its content-addressed startup script")
+                        if any(url.endswith("/_framework/dotnet.js") for url in requested):
+                            raise RuntimeError("Linux console requested the mutable dotnet.js alias")
                         print("PASS: staged Release Linux console executed i386 guest (exit 37)")
                     finally:
                         page.screenshot(path=str(args.out / "console.png"))
