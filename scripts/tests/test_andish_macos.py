@@ -76,10 +76,11 @@ class AndishMacosTest(unittest.TestCase):
                 'Podish.Cli:\n\t/opt/homebrew/lib/libfoo.dylib (compatibility version 1.0.0)\n')):
             with self.assertRaisesRegex(ValueError, 'External native dependency'):
                 PACKAGE.verify_macho(path, set())
-        with patch.object(PACKAGE, 'run'), patch.object(PACKAGE, 'output', return_value=(
+        with patch.object(PACKAGE, 'run') as run, patch.object(PACKAGE, 'output', return_value=(
                 'Podish.Cli:\n\t/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation (compatibility version 1.0.0)\n'
                 '\t@loader_path/libfoo.dylib (compatibility version 1.0.0)\n')):
             PACKAGE.verify_macho(path, {'libfoo.dylib'})
+            run.assert_called_once_with(['lipo', path, '-verify_arch', 'arm64'])
 
     def test_preflight_must_point_to_bundled_image_and_persistent_volume(self):
         app = self.root / 'Andish.app'

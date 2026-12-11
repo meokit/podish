@@ -68,7 +68,10 @@ def native_version(runtime):
 
 
 def verify_macho(path, available_libraries, dylib=False):
-    run(['lipo', '-verify_arch', 'arm64', path])
+    # -verify_arch accepts a variadic architecture list. Xcode 26.6's lipo
+    # treats a trailing file argument as another architecture; put the
+    # input file first, as documented, without weakening the arm64 check.
+    run(['lipo', path, '-verify_arch', 'arm64'])
     # The first dylib line is the library's install ID rather than a dependency.
     lines = output(['otool', '-arch', 'arm64', '-L', path]).splitlines()[1:]
     for line in lines[1:] if dylib else lines:
