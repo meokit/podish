@@ -90,14 +90,16 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_ctl_stop")]
     internal static partial int ControlStop(nuint handle);
 
+    // The relay constructors, step and the DNS snapshot exist only in a
+    // qualification build: the Rust side compiles them behind the same feature.
+    // Declaring them unconditionally would leave the default publish with
+    // undefined symbols at the emscripten link step instead of a clean build.
+#if PODISH_QUALIFICATION
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_create")]
     internal static partial nuint TailnetCreate(nuint controlHandle, uint region);
 
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_create_exit")]
     internal static unsafe partial nuint TailnetCreateExit(nuint controlHandle, uint region, byte* exitNodePublic);
-
-    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_destroy")]
-    internal static partial void TailnetDestroy(nuint handle);
 
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_step")]
     internal static unsafe partial int TailnetStep(nuint handle, ulong netns, int transport,
@@ -105,6 +107,32 @@ internal static partial class NetstackNative
 
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_dns_copy")]
     internal static unsafe partial int TailnetDnsCopy(nuint handle, byte* output, nuint capacity, out nuint written);
+#endif
+
+#if !PODISH_QUALIFICATION
+    // Default builds have no relay in the archive, so the managed side gets
+    // declarations that also exist: asking for the data plane fails the same way
+    // an absent JSExport does, instead of failing the emscripten link.
+    internal static nuint TailnetCreate(nuint controlHandle, uint region) => 0;
+
+    internal static unsafe nuint TailnetCreateExit(nuint controlHandle, uint region, byte* exitNodePublic) => 0;
+
+    internal static unsafe int TailnetStep(nuint handle, ulong netns, int transport,
+        byte* input, nuint inputLen, long nowMs, byte* output, nuint capacity, out nuint written)
+    {
+        written = 0;
+        return -95; // ENOTSUP
+    }
+
+    internal static unsafe int TailnetDnsCopy(nuint handle, byte* output, nuint capacity, out nuint written)
+    {
+        written = 0;
+        return -95; // ENOTSUP
+    }
+#endif
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_destroy")]
+    internal static partial void TailnetDestroy(nuint handle);
 
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_stats")]
     internal static unsafe partial int TailnetStats(nuint handle, byte* output, nuint capacity, out nuint written);

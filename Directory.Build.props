@@ -1,5 +1,12 @@
 <Project>
   <PropertyGroup>
+    <!-- Qualification tools (relay data plane, DERP/WireGuard probes, tunnel pump)
+         are compiled out of every default build. The constant has to be visible to
+         Fiberish.Core as well, because the native P/Invoke declarations live there:
+         a declaration whose Rust export was compiled out becomes an undefined symbol
+         at the emscripten link step, not a missing-entry-point exception. -->
+    <PodishQualificationTools Condition="'$(PodishQualificationTools)' == ''">false</PodishQualificationTools>
+    <DefineConstants Condition="'$(PodishQualificationTools)' == 'true'">$(DefineConstants);PODISH_QUALIFICATION</DefineConstants>
     <FiberGuestI386 Condition="'$(FiberGuestI386)' == ''">true</FiberGuestI386>
     <FiberGuestAArch64 Condition="'$(FiberGuestAArch64)' == ''">true</FiberGuestAArch64>
     <FiberAArch64Smp Condition="'$(FiberAArch64Smp)' == ''">false</FiberAArch64Smp>

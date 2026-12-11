@@ -117,13 +117,24 @@ public sealed class PhysicalPresentSemanticsTests
             Assert.Contains(sent, m => DecodeHeader(m) is { ObjectId: 12, Opcode: 2 });
             Assert.DoesNotContain(sent, m => DecodeHeader(m).ObjectId == 13);
 
-            const ulong physicalTime = 123_456_789_012_345UL;
+            // The renderer reports in the host monotonic domain; wp_presentation advertises
+            // the guest clock, so the boundary subtracts the boot origin. Assert the
+            // translation instead of the raw value: a fixed constant here would encode the
+            // host origin of whichever machine ran the test.
+            ulong physicalTime = Fiberish.Core.MonotonicClock.HostNanoseconds;
             presenter.Tracker.Capture([presenter.LastFrame.Value.SceneSurfaceId]).Displayed(physicalTime);
             await server.HandlePhysicalPresentationAsync();
             var presented = sent.Single(m => DecodeHeader(m) is { ObjectId: 13, Opcode: 1 });
             var reader = new WaylandWireReader(presented.Buffer[8..]);
             ulong seconds = ((ulong)reader.ReadUInt() << 32) | reader.ReadUInt();
-            Assert.Equal(physicalTime, seconds * 1_000_000_000UL + reader.ReadUInt());
+            ulong presentedNs = seconds * 1_000_000_000UL + reader.ReadUInt();
+            Assert.Equal(Fiberish.Core.MonotonicClock.FromHostNanoseconds(physicalTime), presentedNs);
+            // Independent check that the advertised value really is the guest clock:
+            // "host now" maps to "guest now", i.e. both are within a scheduling jitter.
+            Assert.InRange(
+                Math.Abs((long)presentedNs - Fiberish.Core.MonotonicClock.Nanoseconds),
+                0L,
+                5_000_000_000L);
 
             await Feedback(14);
             await SendRequestAsync(client, 7, 6, _ => { });

@@ -21,6 +21,13 @@ public static class MonotonicClock
 
     public static long Milliseconds => Nanoseconds / 1_000_000;
 
+    /// <summary>
+    ///     The host Stopwatch timestamp in nanoseconds, i.e. the domain the renderer
+    ///     and fence writers report in. Guests only ever see <see cref="Nanoseconds"/>;
+    ///     this exists so boundary code and its tests can name the input domain.
+    /// </summary>
+    public static ulong HostNanoseconds => (ulong)ToNanoseconds(Stopwatch.GetTimestamp());
+
     private static long ToNanoseconds(long ticks)
     {
         var frequency = Stopwatch.Frequency;

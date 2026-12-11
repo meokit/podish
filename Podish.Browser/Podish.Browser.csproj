@@ -21,9 +21,10 @@
         <PublishTrimmed>true</PublishTrimmed>
         <TrimMode>full</TrimMode>
         <!-- Qualification probes and the tailnet data plane are opt-in build tools.
-             Release publishes must not export them; see check_release_exports.py. -->
-        <PodishQualificationTools Condition="'$(PodishQualificationTools)' == ''">false</PodishQualificationTools>
-        <DefineConstants Condition="'$(PodishQualificationTools)' == 'true'">$(DefineConstants);PODISH_QUALIFICATION</DefineConstants>
+             Release publishes must not export them; see check_release_exports.py.
+             The default and the PODISH_QUALIFICATION constant live in
+             Directory.Build.props so Fiberish.Core compiles the matching P/Invoke
+             declarations under the same switch. -->
     </PropertyGroup>
 
     <PropertyGroup Condition="'$(Configuration)' == 'RelWithDebInfo'">
