@@ -70,6 +70,17 @@ class AndishMacosTest(unittest.TestCase):
         self.assertEqual((self.notices / 'LICENSE.ANGLE').read_bytes(), b'license fixture')
         self.assertFalse((self.root / 'outside').exists())
 
+    def test_downloaded_angle_does_not_leave_archive_inside_app(self):
+        archive = self.angle_archive()
+        bundle = self.root / 'Andish.app' / 'Contents'
+        bin_dir = bundle / 'MacOS'
+        bin_dir.mkdir(parents=True)
+        with patch.object(PACKAGE, 'ANGLE_SHA256', PACKAGE.digest(archive)), \
+                patch.object(PACKAGE.urllib.request, 'urlopen', return_value=io.BytesIO(archive.read_bytes())):
+            PACKAGE.obtain_angle(None, bin_dir, self.notices)
+        self.assertEqual({p.name for p in bin_dir.iterdir()}, PACKAGE.ANGLE_LIBS)
+        self.assertEqual({p.name for p in bundle.iterdir()}, {'MacOS'})
+
     def test_external_native_dependency_is_rejected(self):
         path = self.root / 'Podish.Cli'
         with patch.object(PACKAGE, 'run'), patch.object(PACKAGE, 'output', return_value=(
