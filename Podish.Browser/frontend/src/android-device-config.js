@@ -44,6 +44,8 @@ export function validateDevice(device) {
         return 'A nonnegative integer quota requires a persistent volume ID.'
     if (Object.hasOwn(device, 'externalStorage') && !['guest', 'bind', 'fuse'].includes(device.externalStorage))
         return 'Choose a supported external storage mode.'
+    if (Object.hasOwn(device, 'browserHostNavigation') && typeof device.browserHostNavigation !== 'boolean')
+        return 'Browser host navigation must be enabled or disabled.'
     if (Object.hasOwn(device, 'browserHwTimeoutMultiplier') && !policy.hwTimeoutMultipliers.includes(device.browserHwTimeoutMultiplier))
         return 'Choose a supported Browser framework timeout multiplier.'
     return ''
@@ -74,4 +76,26 @@ export function runtimeBlocker() {
     if (typeof Worker === 'undefined' || typeof WebAssembly === 'undefined' || typeof Atomics === 'undefined')
         return 'This browser does not provide the required worker, WebAssembly and Atomics APIs.'
     return ''
+}
+
+// Single-device product preferences. Keep the old library intact so updating
+// Andish never deletes or renames an existing persistent volume.
+export const preferencesKey = 'podish.android.preferences.v1'
+
+export function readPreferences(storage, makeId = () => globalThis.crypto.randomUUID(), orientation = contract.defaults.orientation) {
+    const value = storage.getItem(preferencesKey)
+    if (value !== null) {
+        const device = JSON.parse(value)
+        const error = validateDevice(device)
+        if (error) throw new Error(error)
+        return device
+    }
+    const previous = readLibrary(storage)[0]?.device
+    return previous ?? withDataVolumeId({...defaultDevice(), orientation}, 'andish-' + makeId())
+}
+
+export function savePreferences(storage, device) {
+    const error = validateDevice(device)
+    if (error) throw new Error(error)
+    storage.setItem(preferencesKey, JSON.stringify(device))
 }

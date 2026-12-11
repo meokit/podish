@@ -79,8 +79,19 @@ internal sealed class WaylandDisplayServerState : IDisposable
 
                 if (inputEvent.Kind == DisplayInputEventKind.PointerButton && inputEvent.Button == DisplayPointerButton.Left)
                 {
-                    touching = inputEvent.Pressed;
-                    androidTouch.PublishTouch(inputEvent.X, inputEvent.Y, DesktopOptions.Width, DesktopOptions.Height, touching);
+                    // Ignore new touches in fullscreen letterbox margins, but
+                    // always release a touch that began inside the guest.
+                    if (inputEvent.Pressed && inputEvent.X >= 0 && inputEvent.Y >= 0 &&
+                        inputEvent.X < DesktopOptions.Width && inputEvent.Y < DesktopOptions.Height)
+                    {
+                        touching = true;
+                        androidTouch.PublishTouch(inputEvent.X, inputEvent.Y, DesktopOptions.Width, DesktopOptions.Height, true);
+                    }
+                    else if (!inputEvent.Pressed && touching)
+                    {
+                        touching = false;
+                        androidTouch.PublishTouch(inputEvent.X, inputEvent.Y, DesktopOptions.Width, DesktopOptions.Height, false);
+                    }
                 }
                 else if (touching && inputEvent.Kind == DisplayInputEventKind.PointerMotion)
                 {

@@ -40,7 +40,8 @@ internal sealed unsafe partial class AngleDisplayRenderer
     private readonly delegate* unmanaged[Cdecl]<int, int, int, int, int, int, int, int, uint, uint, void> _glBlitFramebuffer;
     private readonly delegate* unmanaged[Cdecl]<void> _glFlush, _glFinish;
     private readonly delegate* unmanaged[Cdecl]<uint, nint, void> _glImageTargetTexture;
-    private readonly delegate* unmanaged[Cdecl]<uint, void> _glEnable;
+    private readonly delegate* unmanaged[Cdecl]<uint, void> _glEnable, _glClear;
+    private readonly delegate* unmanaged[Cdecl]<float, float, float, float, void> _glClearColor;
     private readonly delegate* unmanaged[Cdecl]<uint, uint, void> _glBlendFunc;
     private readonly delegate* unmanaged[Cdecl]<uint, int, int, void> _glDrawArrays;
 
@@ -87,6 +88,8 @@ internal sealed unsafe partial class AngleDisplayRenderer
         var getProc = (delegate* unmanaged[Cdecl]<byte*, nint>)angle.Egl("eglGetProcAddress");
         fixed (byte* name = "glEGLImageTargetTexture2DOES\0"u8)
             _glImageTargetTexture = (delegate* unmanaged[Cdecl]<uint, nint, void>)getProc(name);
+        _glClear = (delegate* unmanaged[Cdecl]<uint, void>)angle.Gles("glClear");
+        _glClearColor = (delegate* unmanaged[Cdecl]<float, float, float, float, void>)angle.Gles("glClearColor");
         _glEnable = (delegate* unmanaged[Cdecl]<uint, void>)angle.Gles("glEnable");
         _glBlendFunc = (delegate* unmanaged[Cdecl]<uint, uint, void>)angle.Gles("glBlendFunc");
         _glDrawArrays = (delegate* unmanaged[Cdecl]<uint, int, int, void>)angle.Gles("glDrawArrays");

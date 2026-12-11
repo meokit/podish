@@ -32,6 +32,7 @@ internal static partial class BrowserSabInterop
     internal const int EventLogMessage = 5;
     internal const int EventHttpRequest = 6;
     internal const int EventTouch = 7;
+    internal const int EventNavigation = 8;
 
     internal const int HttpRpcResultOk = 0;
     internal const int HttpRpcResultTimeout = -1;

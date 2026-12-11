@@ -353,6 +353,7 @@ public static partial class BrowserExports
                 ? device.CreateBrowserSpec(imageJsonUrl, (ushort)rows, (ushort)cols, (runtime, scheduler, uts, ownerPid) =>
                 {
                     touchscreen!.RegisterTouchscreen(runtime.Syscalls, scheduler);
+                    touchscreen.RegisterAndroidNavigation(runtime.Syscalls, scheduler);
                     if (!hardwareDisplay)
                         BrowserAndroidDesktop.Register(runtime, scheduler, uts, ownerPid, device.Width, device.Height);
                     var transport = hardwareDisplay ? new BrowserAngleSyncTransport(scheduler) : null;
@@ -385,7 +386,8 @@ public static partial class BrowserExports
                 BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl, readOnlyRoot: volumeToken != 0,
                     androidBootStorage: android && volumeToken != 0,
                     androidHwTimeoutMultiplier: device?.BrowserHwTimeoutMultiplier,
-                    requireSoftwareHwc: android && !hardwareDisplay),
+                    requireSoftwareHwc: android && !hardwareDisplay,
+                    hostNavigation: device?.BrowserHostNavigation == true),
                 "browserwasm",
                 imageJsonUrl);
 
@@ -423,6 +425,11 @@ public static partial class BrowserExports
 
             if (touchscreen != null)
             {
+                state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventNavigation, payload =>
+                {
+                    if (payload.Length == 2)
+                        touchscreen.PublishAndroidNavigation(BinaryPrimitives.ReadUInt16LittleEndian(payload));
+                });
                 state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventTouch, payload =>
                 {
                     if (payload.Length != 5 || payload[4] > 1)

@@ -46,27 +46,33 @@ Open `http://127.0.0.1:8081/?import=1` to upload a rootfs archive. To serve the
 default streamed rootfs, use `build-rootfs.sh` to prepare `image.json`,
 `indexes/`, and `blobs/` under `frontend/public/rootfs/` before publishing.
 
-## Android device library preview
+## Android emulator
 
-Visit `?devices=android` to create and save a local Android 13 ARM64
-profile, select a prepared same-origin `image.json`, adjust the guest
-budget/display, and explicitly start a software-rendered session. Temporary
-guest storage remains the default, sharing the guest memory budget. For large
-APKs, enter a unique persistent data volume ID to use a read-only prepared
-image, boot tmpfs and independent OPFS SilkFS /data. The default persistent
-quota is 4 GiB (logical file lengths, independent of the RAM budget); profiles
-can specify a different byte limit. Explicit zero retains unlimited mode,
-in which available space is unknown to the guest. The quota does not reserve
-browser disk capacity. Reopening that ID after a session stops reuses
-its data; deleting a profile does not delete the volume. Profiles can be
-exported as JSON for the native CLI (which requires an explicit host store).
-The legacy `?android=...` and Linux console/import routes remain.
-APK installation, pause and production hardware rendering are not exposed
-in this preview. The external storage preference is a boot property honored
-only by a compatible rebuilt vold; see [storage Phase C](../docs/silkfs-unification-phase-c.md). The guest's first
-Wayland frame is not proof that Android has finished booting.
+Visit `?devices=android` (or the dedicated Andish site). The welcome page
+only asks for the screen orientation and guest memory budget. Start Android
+saves the preferences locally and opens the guest display; new narrow portrait
+viewports default to a portrait guest. The display scales to the viewport
+without changing guest resolution. A safe-area-aware HTML bar provides Back,
+Home, Recent apps and emulator Settings. These navigation actions send
+Android evdev key taps, not simulated taps on guest pixels. The Browser
+product asks Android to hide its own navigation bar to avoid duplicate
+controls. Advanced settings can restore the guest bar.
 
-See the [product design](../docs/android-emulator-product.md) and
+Settings can stop/cancel the session, apply display/memory changes on a clean
+restart, show bounded diagnostics or reset local Android data. Other device
+preferences, including the prepared same-origin `image.json` path, are under
+Advanced settings on the welcome page. Fresh installations use a persistent
+OPFS SilkFS `/data` volume (4 GiB logical quota); the old first saved device
+profile, including its volume ID, is reused if present. Other old profiles
+and volumes remain untouched. An empty volume ID opts into temporary storage.
+
+Reset asks for confirmation, stops a running guest, then erases only the
+selected volume while holding its exclusive lease; another open tab cannot
+reset a running volume. The prepared image, image cache and emulator settings
+remain intact. The legacy `?android=...` and Linux console/import routes remain.
+The first Wayland frame is not proof that Android has finished booting.
+
+See [product design](../docs/android-emulator-product.md) and
 [smoke tests and known limitations](../docs/android-device-ui-verification.md).
 
 ## Boot an Android 13 image

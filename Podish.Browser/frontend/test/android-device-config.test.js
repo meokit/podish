@@ -83,3 +83,27 @@ test('Browser timeout multiplier remains optional and is a bounded integer', () 
     for (const value of [0, -1, 11, 1.5, '5', null])
         assert.notEqual(validateDevice(mutation({browserHwTimeoutMultiplier: value})), '')
 })
+
+test('single-device preferences migrate without overwriting legacy profiles, default to persistent data', async () => {
+    const {preferencesKey, readPreferences, savePreferences, storageKey} = await import('../src/android-device-config.js')
+    const values = new Map()
+    const storage = {getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value)}
+    const fresh = readPreferences(storage, () => 'example')
+    assert.equal(fresh.dataVolumeId, 'andish-example')
+    assert.equal(effectiveDataQuotaBytes(fresh), defaultPersistentDataQuotaBytes)
+    const old = [ {id: 'first', device: withDataVolumeId(defaultDevice(), 'old-volume')}, {id: 'second', device: defaultDevice()} ]
+    saveLibrary(storage, old)
+    const migrated = readPreferences(storage)
+    assert.equal(migrated.dataVolumeId, 'old-volume')
+    savePreferences(storage, {...migrated, orientation: 'portrait'})
+    assert.equal(readPreferences(storage).orientation, 'portrait')
+    assert.equal(readPreferences(storage).dataVolumeId, 'old-volume')
+    assert.deepEqual(JSON.parse(values.get(storageKey)), old)
+    values.set(preferencesKey, '{}')
+    assert.throws(() => readPreferences(storage))
+})
+
+test('browser mainkeys preference is optional and boolean', () => {
+    for (const value of [false, true]) assert.equal(validateDevice(mutation({browserHostNavigation: value})), '')
+    for (const value of [null, 1, 'true']) assert.notEqual(validateDevice(mutation({browserHostNavigation: value})), '')
+})

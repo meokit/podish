@@ -13,11 +13,11 @@ const dedicatedAndroid = document.querySelector('meta[name="podish-product"]')?.
 const productMode = dedicatedAndroid || (params.get('devices') === 'android' && !params.has('android') && !params.has('import'))
 
 if (productMode) {
-    document.title = dedicatedAndroid ? 'Andish — Android Devices' : 'Podish — Android Devices'
-    document.querySelector('meta[name="description"]')?.setAttribute('content', 'Local Android 13 device workspace.')
+    document.title = dedicatedAndroid ? 'Andish — Android' : 'Podish — Android'
+    document.querySelector('meta[name="description"]')?.setAttribute('content', 'Run Android 13 locally in your browser.')
 } else {
     // Keep the Linux console's existing font styling. The Android device
-    // library uses system fonts and makes no third-party font requests.
+    // welcome page uses system fonts and makes no third-party font requests.
     const fonts = document.createElement('link')
     fonts.rel = 'stylesheet'
     fonts.href = 'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap'

@@ -108,11 +108,11 @@ WebAssembly.Module = new Proxy(WebAssembly.Module, {
     page.on("pageerror", lambda exc: print("PAGE ERROR", exc, flush=True))
     page.on("dialog", lambda dialog: dialog.accept())
     page.goto(args.url.rstrip("/") + "/?devices=android")
-    page.get_by_role("button", name="Create your first device").click()
-    page.get_by_label("Device name").fill("Android 13 software boot")
+    page.get_by_text("Advanced settings", exact=True).click()
     page.get_by_label("Prepared image path").fill(args.image)
-    page.get_by_role("button", name="Save device").click()
-    page.get_by_role("button", name="Start device").click()
+    page.get_by_label("Persistent data volume ID").fill("")  # historical temporary boot baseline
+    page.get_by_role("button", name="Start Android", exact=True).click()
+    expect(page.locator(".android-status")).to_be_attached()
     start = time.monotonic()
     if args.profile_host:
         sample_host(0)
@@ -128,7 +128,7 @@ WebAssembly.Module = new Proxy(WebAssembly.Module, {
             next_sample = elapsed + 20
         status = page.locator(".android-status").inner_text()
         if status != previous:
-            print(f"T+{elapsed}s {status}: {page.locator('.android-session-detail').inner_text()}", flush=True)
+            print(f"T+{elapsed}s {status}: {page.locator('.android-session-detail').all_text_contents()}", flush=True)
             previous = status
         if status == "First frame received":
             if first is None:
@@ -155,11 +155,13 @@ WebAssembly.Module = new Proxy(WebAssembly.Module, {
     print(f"RESULT first_frame_seconds={first} final_status={status} "
           f"guest_boot_completed_seconds={observed['boot_completed']} "
           f"guest_launcher_displayed_seconds={observed['launcher_displayed']}", flush=True)
-    if status in ("First frame received", "Session started · waiting for display"):
-        page.get_by_role("button", name="Stop session").click()
+    if status in ("First frame received", "Starting Android"):
+        page.get_by_role("button", name="Settings", exact=True).click()
+        page.get_by_role("button", name="Stop Android", exact=True).click()
         expect(page.locator(".android-status")).to_have_text("Stopped", timeout=15000)
         print("STOP", page.locator(".android-session-detail").inner_text(), flush=True)
-    elif status in ("Preparing runtime", "Loading image"):
+    elif status in ("Preparing runtime", "Loading Android"):
+        page.get_by_role("button", name="Settings", exact=True).click()
         page.get_by_role("button", name="Cancel launch").click()
     browser.close()
     if args.require_boot_completed and observed["boot_completed"] is None:

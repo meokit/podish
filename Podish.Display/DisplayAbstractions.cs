@@ -29,7 +29,19 @@ public enum DisplayPixelFormat
 public readonly record struct DisplayColor(byte R, byte G, byte B, byte A);
 
 public readonly record struct DisplayRect(int X, int Y, int Width, int Height);
-public readonly record struct DisplaySize(int Width, int Height);
+public readonly record struct DisplaySize(int Width, int Height)
+{
+    // Center a source display inside a destination without changing its aspect ratio.
+    public DisplayRect FitInside(DisplaySize destination)
+    {
+        if (Width <= 0 || Height <= 0 || destination.Width <= 0 || destination.Height <= 0)
+            return default;
+        double scale = Math.Min((double)destination.Width / Width, (double)destination.Height / Height);
+        int width = Math.Clamp((int)Math.Round(Width * scale), 1, destination.Width);
+        int height = Math.Clamp((int)Math.Round(Height * scale), 1, destination.Height);
+        return new DisplayRect((destination.Width - width) / 2, (destination.Height - height) / 2, width, height);
+    }
+}
 
 public enum DisplayPointerButton : uint
 {
@@ -76,7 +88,8 @@ public readonly record struct DisplayOutputOptions(
     bool AllowHighDpi = false,
     bool Resizable = true,
     bool Hidden = false,
-    bool HideSystemCursor = false);
+    bool HideSystemCursor = false,
+    bool Fullscreen = false);
 
 public readonly record struct DisplayTextureDescriptor(
     int Width,

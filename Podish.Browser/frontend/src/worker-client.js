@@ -12,6 +12,7 @@ import {
     EVENT_OUTPUT_BYTES,
     EVENT_RESIZE,
     EVENT_TOUCH,
+    EVENT_NAVIGATION,
 } from '../public/sab-ring.mjs'
 import {
     attachInterruptController,
@@ -565,6 +566,15 @@ export function createPodishWorkerClient() {
         touchQueue.push(x, y, pressed)
     }
 
+    function writeNavigation(key) {
+        if (![158, 172, 580].includes(key) || terminated) return false
+        const payload = new Uint8Array(2)
+        new DataView(payload.buffer).setUint16(0, key, true)
+        const written = sabState.input.tryWritePacketLossy(EVENT_NAVIGATION, payload)
+        if (written > 0) sabState.irq.signal(IRQ_INPUT_READY)
+        return written > 0
+    }
+
     function writeResize(rows, cols) {
         const payload = new Uint8Array(4)
         const view = new DataView(payload.buffer)
@@ -1059,6 +1069,7 @@ export function createPodishWorkerClient() {
         writeInput,
         writeResize,
         writeTouch,
+        writeNavigation,
         stopSession,
         signalSchedulerWake,
         startRunLoop,

@@ -1,5 +1,55 @@
 # Android device UI — verification and remaining gates
 
+## Single-device welcome / fullscreen UI (current)
+
+The original profile-library UI below is historical. Current Browser launch:
+open `?devices=android`, choose orientation and memory, then Start Android.
+Advanced settings can select fixture image paths and temporary storage
+(empty volume ID). Click Settings in the navigation bar to stop/cancel,
+change orientation or memory, see diagnostics, or confirm data reset.
+
+Frontend-only verification (synthetic worker, real SAB ring and OPFS):
+
+```sh
+(cd Podish.Browser/frontend && npm ci && npm run dev -- --port 5174)
+# Another terminal:
+python3 tests/android/browser-welcome-ui.py --out artifacts/android-ui-check
+```
+
+This checks desktop/mobile layouts, edge margins, host rotation, all three
+navigation packet values, settings restart, cancellation of reset, selective
+data removal and refusal to reset a volume leased by another tab.
+`Fiberish.Tests/VFS/EvdevTests.cs` separately verifies the actual evdev
+capabilities and down/up records. After a full Wasm publish, the
+browser-device and touch fixture scripts exercise real SHM and guest input.
+The separate navigation fixture verifies all three Linux key press/release
+pairs and the per-session `qemu.hw.mainkeys=1` override in a real guest process:
+
+```sh
+tests/android/build-browser-device-fixture.sh "$cli" /tmp/device-navigation navigation
+# Serve the resulting image directory as /navigation alongside the Wasm build.
+python3 tests/android/browser-navigation-ui.py --url http://127.0.0.1:8081
+```
+
+The refactor was validated with a qualified ARM64 Browser publish (37/37
+shared memories verified), real synthetic guest portrait and landscape SHM
+frames, stop/cancel/exit, product and legacy touchscreen delivery, and all
+three HTML navigation actions delivered to guest evdev. The mobile UI and
+OPFS reset tests also passed, as did the NativeAOT ARM64 publish, AppKit
+launcher compilation, evdev and display aspect-fit unit tests, and local
+fixture DMG packaging (including bundle and mounted-image preflight).
+A separate disposable Browser session using the historical prepared Android
+image with persistent storage received its first frame at T+170.4 s and
+showed Android wallpaper/search/navigation by T+330 s. Reset from the
+running session completed successfully. The full boot-completed and Launcher
+log milestones were not observed in that window. This observation preceded
+the mainkeys refinement; the final property override and navigation delivery
+were verified by the synthetic guest fixture, not by a second full Android
+boot. The packaged macOS fullscreen window still needs visual qualification.
+
+
+## Historical initial implementation
+
 Tested on macOS arm64, Xcode 27.2, Chrome 158, Node 22.21.1, and the
 `global.json` .NET 12 preview SDK/workload. All work was in
 `feature/android-emulator-product-gui` based on `8be2f310`. No host
@@ -12,8 +62,8 @@ Build the ARM64 browser bundle, prepare a supported Android image following
 then serve its indexed tar store under the deployed site's origin:
 
 ```sh
-dotnet publish Podish.Browser -c Release -p:FiberGuestI386=false \
-    -p:FibercpuBakingPreset=1.5m -p:WasmBlockJit=ON -o /tmp/podish-device-web
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" \
+    publish --guest-arch aarch64 --out /tmp/podish-device-web
 # Link or copy a trusted prepared image store to .../wwwroot/android
 python3 scripts/serve_browserwasm.py --dir /tmp/podish-device-web/wwwroot
 ```
@@ -50,16 +100,14 @@ cli="$PWD/Podish.Cli/bin/1.5m/Release/net12.0/Podish.Cli.dll"
 # Requires zig, Python 3, Playwright + a compatible Chromium.
 tests/android/build-browser-device-fixture.sh "$cli" /tmp/device-probe blocking
 tests/android/build-browser-device-fixture.sh "$cli" /tmp/device-exit exit
-ln -s /tmp/device-probe/.fiberpod/oci/images/arm64@localhost_podish-device-probe_test \
+ln -s /tmp/device-probe/.fiberpod/oci/images/localhost_podish-device-probe_test \
     /tmp/podish-device-web/wwwroot/probe
-ln -s /tmp/device-exit/.fiberpod/oci/images/arm64@localhost_podish-device-probe_test \
+ln -s /tmp/device-exit/.fiberpod/oci/images/localhost_podish-device-probe_test \
     /tmp/podish-device-web/wwwroot/exit
 python3 scripts/serve_browserwasm.py --dir /tmp/podish-device-web/wwwroot
 # Separate terminal:
 python3 tests/android/browser-device-ui.py --out /tmp/device-evidence \
     --image /probe/image.json --exit-image /exit/image.json
-dotnet "$cli" android-run --config /tmp/device-evidence/exported-profile.json \
-    --image localhost/podish-android13:dev --dry-run
 ```
 
 `--dry-run` validates and emits structured CLI argv. The effective

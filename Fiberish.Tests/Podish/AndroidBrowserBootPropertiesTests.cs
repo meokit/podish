@@ -40,6 +40,20 @@ public sealed class AndroidBrowserBootPropertiesTests
         Assert.Single(index.GetChildren("/system"));
     }
 
+    [Theory]
+    [InlineData(false, "qemu.hw.mainkeys = 0\nro.other=x\nro.hw_timeout_multiplier=5\n")]
+    [InlineData(true, "ro.other=x\nro.hw_timeout_multiplier=5\nqemu.hw.mainkeys=1\n")]
+    public void HostNavigationOnlyOverridesTheBrowserProductProperty(bool hostNavigation, string expected)
+    {
+        var index = new LayerIndex();
+        var data = Encoding.UTF8.GetBytes("qemu.hw.mainkeys = 0\nro.other=x\n");
+        const string path = "/system/build.prop";
+        index.AddEntry(new LayerIndexEntry(path, InodeType.File, 384, Size: (ulong)data.Length, InlineData: data));
+        AndroidBrowserBootProperties.ApplyTimeoutMultiplier(index, new InMemoryLayerContentProvider(), 5, hostNavigation);
+        Assert.True(index.TryGetEntry(path, out var changed));
+        Assert.Equal(expected, Encoding.UTF8.GetString(changed.InlineData!));
+    }
+
     [Fact]
     public void LeavesANonAndroidImageUntouched()
     {
