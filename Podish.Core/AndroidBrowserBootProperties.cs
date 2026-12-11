@@ -15,7 +15,12 @@ internal static class AndroidBrowserBootProperties
     {
         if (multiplier is < 1 or > 10)
             throw new ArgumentOutOfRangeException(nameof(multiplier));
-        if (!index.TryGetEntry(Path, out var entry) || entry.Type != InodeType.File || entry.Size > 1024 * 1024)
+        // Images without /system/build.prop are not Android guests (synthetic or
+        // non-Android browser fixtures), so there is nothing to scale. A present but
+        // unusable file is still an error: that one is a corrupted Android image.
+        if (!index.TryGetEntry(Path, out var entry))
+            return;
+        if (entry.Type != InodeType.File || entry.Size > 1024 * 1024)
             throw new ContainerConfigurationException($"Browser Android requires a regular {Path} (at most 1 MiB).");
 
         var bytes = new byte[(int)entry.Size];

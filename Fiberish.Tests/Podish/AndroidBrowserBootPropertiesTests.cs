@@ -41,11 +41,23 @@ public sealed class AndroidBrowserBootPropertiesTests
     }
 
     [Fact]
-    public void RejectsMissingOrUnreadableBuildProp()
+    public void LeavesANonAndroidImageUntouched()
+    {
+        // Synthetic browser fixtures have no /system/build.prop: there is no Android
+        // boot property to scale, and the wire smoke must still boot.
+        var index = new LayerIndex();
+        index.AddEntry(new LayerIndexEntry("/init", InodeType.File, 493, Size: 1,
+            MTime: DateTime.UnixEpoch, InlineData: [0x7f], DataOffset: 0, BlobDigest: "digest"));
+        AndroidBrowserBootProperties.ApplyTimeoutMultiplier(index, new InMemoryLayerContentProvider(), 5);
+        Assert.False(index.TryGetEntry("/system/build.prop", out _));
+        Assert.True(index.TryGetEntry("/init", out _));
+    }
+
+    [Fact]
+    public void RejectsAnUnreadableBuildProp()
     {
         var index = new LayerIndex();
         var provider = new InMemoryLayerContentProvider();
-        Assert.Throws<ContainerConfigurationException>(() => AndroidBrowserBootProperties.ApplyTimeoutMultiplier(index, provider, 5));
         index.AddEntry(new LayerIndexEntry("/system/build.prop", InodeType.File, 384, Size: 10));
         Assert.Throws<ContainerConfigurationException>(() => AndroidBrowserBootProperties.ApplyTimeoutMultiplier(index, provider, 5));
     }
