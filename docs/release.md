@@ -170,7 +170,14 @@ uploads two artifacts:
 * `andish-browser-publish`: original audited Wasm publish for the deployment
   step (before compressing/staging for Pages).
 
-To deploy, explicitly set `deploy=true`. The job uses the existing
+To deploy, explicitly set `deploy=true`. The Browser build invokes the
+independent **Deploy Andish Browser** workflow (`android-deploy.yml`) on
+an Ubuntu runner; it does not need another Apple-silicon build runner.
+For a deploy-only retry, dispatch that workflow with `image_run_id` and
+`browser_run_id` identifying the previous successful artifact-producing
+jobs. It restricts these inputs to manually dispatched main-branch
+Andish release workflows and checks out the Browser producer commit.
+The job uses the existing
 `cloudflare-pages` environment by default (set repository variable
 `ANDISH_DEPLOY_ENV` to use a separate environment). It needs the Cloudflare
 account ID and Pages:Edit API token, plus a pre-created R2 bucket
