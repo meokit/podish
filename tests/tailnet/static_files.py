@@ -40,13 +40,26 @@ def resolve_within(root, relative, require_file=True):
 
 
 def denied_path(root):
-    """A path inside `root` that does not exist and cannot resolve outside it."""
+    """A path inside `root` that no request path can reach, including via negotiation.
+
+    The refusal placeholder must not become a file the handler later serves.
+    `send_head` appends `.br`/`.gz` when the client offers them, so those variants
+    are checked too: if any of the three exists (or is a symlink) the next name is
+    tried, and every variant must resolve inside the root.
+    """
     root = Path(root).resolve()
-    candidate = root / f".denied-{os.getpid()}-{abs(hash(root)) & 0xffff:x}"
-    resolved = resolve_within(root, candidate.name, require_file=False)
-    if resolved != candidate or candidate.is_symlink():
-        raise UnsafePathError(f"Cannot pick a contained placeholder under {root}")
-    return candidate
+    for attempt in range(16):
+        candidate = root / f".denied-{os.getpid()}-{abs(hash(root)) & 0xffff:x}-{attempt}"
+        for suffix in ("", ".br", ".gz"):
+            probe = Path(str(candidate) + suffix)
+            if probe.exists() or probe.is_symlink():
+                break
+            relative = Path(str(candidate.name) + suffix)
+            if resolve_within(root, relative.as_posix(), require_file=False) != probe:
+                break
+        else:
+            return candidate
+    raise UnsafePathError(f"Cannot pick a contained placeholder under {root}")
 
 
 class StaticRoutes:
@@ -94,11 +107,13 @@ class StaticRoutes:
                 if probe.exists() or probe.is_symlink():
                     resolve_within(root, probe.relative_to(root.resolve()).as_posix())
             # A directory request is answered from an index file that send_head
-            # opens later; that file needs the same containment check.
+            # opens later. Mirror the stdlib choice exactly (`isfile`, html before
+            # htm) and contain the file it will actually open; a broken symlink is
+            # not a file there either, so the next candidate is the one to check.
             if resolved.is_dir():
                 for index in ("index.html", "index.htm"):
                     candidate = resolved / index
-                    if candidate.exists() or candidate.is_symlink():
+                    if candidate.is_file():
                         resolve_within(root, candidate.relative_to(root.resolve()).as_posix())
                         break
         except (UnsafePathError, FileNotFoundError, ValueError):

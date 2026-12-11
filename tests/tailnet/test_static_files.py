@@ -174,6 +174,47 @@ class StaticRoutesOverHttpTest(unittest.TestCase):
             self.assertEqual(404, status, name)
             self.assertNotIn("SECRET", body, name)
 
+    def test_denied_placeholder_ignores_compression_negotiation(self):
+        # Refusal paths must not become servable through send_head's .br/.gz
+        # negotiation; ask with both encodings and check the body.
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            for path in ("/..%2foutside.txt", "/fixture/escape"):
+                status, body = self._get(port, path, {"Accept-Encoding": "gzip, br"})
+                self.assertEqual(404, status, f"{name} {path}")
+                self.assertNotIn("SECRET", body, f"{name} {path}")
+
+    def test_only_htm_index_outside_is_rejected(self):
+        sub = self.wwwroot / "only-htm"
+        sub.mkdir()
+        (sub / "index.htm").symlink_to(self.outside)
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            status, body = self._get(port, "/only-htm/")
+            self.assertEqual(404, status, name)
+            self.assertNotIn("SECRET", body, name)
+
+    def test_regular_htm_index_is_served_when_html_is_absent(self):
+        sub = self.wwwroot / "plain-htm"
+        sub.mkdir()
+        (sub / "index.htm").write_text("htm-index")
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            self.assertEqual((200, "htm-index"), self._get(port, "/plain-htm/"), name)
+
+    def test_html_index_is_used_even_when_htm_escapes(self):
+        # The stdlib picks index.html first; the unchecked .htm link must not
+        # poison a request that will actually open the html file.
+        sub = self.wwwroot / "html-wins"
+        sub.mkdir()
+        (sub / "index.html").write_text("html-index")
+        (sub / "index.htm").symlink_to(self.outside)
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            status, body = self._get(port, "/html-wins/")
+            self.assertEqual((200, "html-index"), (status, body), name)
+            self.assertNotIn("SECRET", body, name)
+
     def test_declared_prefix_resolver_still_rejects_escapes(self):
         routes = HARNESSES["chrome-exit-node"].make_static_routes(self.fixture, self.wwwroot)
         with self.assertRaises(UnsafePathError):
