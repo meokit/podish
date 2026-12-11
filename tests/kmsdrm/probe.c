@@ -26,7 +26,11 @@ static unsigned flips;
 
 static void flipped(int fd, unsigned sequence, unsigned sec, unsigned usec, unsigned crtc, void* opaque) {
     (void)fd;
-    require(sec > 0 && usec < 1000000, "validate monotonic flip timestamp");
+    /* The kernel reports the flip timestamp from CLOCK_MONOTONIC, which is
+       counted from boot: a flip in the first second after boot legitimately
+       reads sec == 0. Validate the shape of the timestamp, not that the guest
+       has been up for a whole second. */
+    require(usec < 1000000, "validate monotonic flip timestamp");
     require(flips == 0 || sequence > last_sequence, "validate flip sequence");
     last_sequence = sequence;
     event_crtc = crtc;
