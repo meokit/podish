@@ -46,7 +46,7 @@ client.onControl(payload=>{
     ev.terminals.push({code,storageStatus,storageMessage,at:performance.now()});
 });
 client.attachDesktop(document.querySelector('canvas'));
-window.start=async(imageUrl,config,forcePending)=>{
+window.start=async(imageUrl,config,forcePending,closeDelay)=>{
     try{
         await client.ready;
         const t=performance.now();
@@ -55,9 +55,16 @@ window.start=async(imageUrl,config,forcePending)=>{
         if(r.ok){
             if(forcePending)
                 ev.forced=await client.invoke('SetForcePendingTerminalForTest',[true]);
+            if(closeDelay>0)
+                ev.closeDelay=await client.invoke('SetCloseDelayForTest',[closeDelay]);
             client.startRunLoop(); ev.started=true;
         }
     }catch(e){ev.errors.push(String(e));}
+};
+window.armStopTimer=(ms)=>{
+    ev.stopTimerFired=false;
+    clearTimeout(ev.stopTimer);
+    ev.stopTimer=setTimeout(()=>{ev.stopTimerFired=true;},ms);
 };
 window.stopAndBlock=async(preMs, postMs)=>{
     // First keep the ring consumer (this page) busy while the guest is still
@@ -90,6 +97,10 @@ def main():
     parser.add_argument("--expect", choices=("error", "frame"), required=True)
     parser.add_argument("--force-pending-terminal", action="store_true",
                         help="qualification publish: force the terminal onto the explicit take path")
+    parser.add_argument("--close-delay", type=int, default=0,
+                        help="qualification publish: delay the storage close by this many ms")
+    parser.add_argument("--page-kill-ms", type=int, default=15000,
+                        help="model the UI stop timer; the run fails if it fires before the terminal")
     parser.add_argument("--exercise-terminal", action="store_true",
                         help="after the first content frame, stop the guest while blocking the "
                              "page and require exactly one terminal packet")
@@ -141,8 +152,8 @@ def main():
             page.goto(f"http://127.0.0.1:{server.server_port}/probe")
             page.wait_for_function("typeof window.start==='function'")
             image_url = f"http://127.0.0.1:{server.server_port}/fixture/image.json"
-            page.evaluate("([u,c,f])=>{void window.start(u,c,f)}",
-                          [image_url, config, args.force_pending_terminal])
+            page.evaluate("([u,c,f,d])=>{void window.start(u,c,f,d)}",
+                          [image_url, config, args.force_pending_terminal, args.close_delay])
             started = time.monotonic()
             first_frame_at = None
             content_ok = False
@@ -172,13 +183,15 @@ def main():
                 page.wait_for_timeout(500)
             result["contentReady"] = content_ok
             if args.exercise_terminal and content_ok:
-                page.evaluate("window.stopAndBlock(0, 3000)")
+                page.evaluate(f"window.armStopTimer({args.page_kill_ms})")
+                page.evaluate("window.stopAndBlock(0, 0)")
                 deadline = time.monotonic() + 60
                 while time.monotonic() < deadline:
                     if page.evaluate("window.evidence.terminals.length") > 0:
                         break
                     page.wait_for_timeout(250)
                 result["terminals"] = page.evaluate("window.evidence.terminals")
+                result["stopTimerFired"] = page.evaluate("window.evidence.stopTimerFired")
                 result["terminalHoldLogged"] = any(
                     "held for the explicit take path" in line
                     for line in page.evaluate("window.evidence.logs"))
@@ -208,7 +221,8 @@ def main():
             and result.get("contentReady") is True
         if args.exercise_terminal:
             terminals = result.get("terminals") or []
-            ok = ok and len(terminals) == 1 and "storageStatus" in terminals[0]
+            ok = ok and len(terminals) == 1 and "storageStatus" in terminals[0] \
+                and result.get("stopTimerFired") is False
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

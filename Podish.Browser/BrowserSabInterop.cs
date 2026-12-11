@@ -74,6 +74,9 @@ internal static partial class BrowserSabInterop
     [JSImport("writeOutputPacketFromMemory", "podish-worker.mjs")]
     internal static unsafe partial int WriteOutputPacketFromMemory(int eventType, nint buffer, int length);
 
+    [JSImport("publishTerminal", "podish-worker.mjs")]
+    internal static partial void PublishTerminal(string json);
+
     [JSImport("writeLogPacketFromMemory", "podish-worker.mjs")]
     internal static unsafe partial int WriteLogPacketFromMemory(int eventType, nint buffer, int length, int flags);
 

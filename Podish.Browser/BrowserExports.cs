@@ -131,7 +131,10 @@ public static partial class BrowserExports
                     return;
 
                 if (payload[0] == ControlStopSession)
+                {
+                    state.StopRequested = true;
                     session.ForceStop();
+                }
             });
             session.SetOutputHandler((_, data) =>
             {
@@ -407,7 +410,10 @@ public static partial class BrowserExports
                     return;
 
                 if (payload[0] == ControlStopSession)
+                {
+                    state.StopRequested = true;
                     session.ForceStop();
+                }
             });
             session.SetOutputHandler((_, data) =>
             {
@@ -468,10 +474,12 @@ public static partial class BrowserExports
     ///     object with the guest exit code and the storage close result.
     /// </returns>
     [JSExport]
-    public static string TakePendingTerminal()
+    public static string TakePendingTerminal() => TakePendingTerminalJson() ?? "";
+
+    private static string? TakePendingTerminalJson()
     {
         var payload = GetSession()?.Terminal.TakePending();
-        if (payload is null) return "";
+        if (payload is null) return null;
         var (code, status, message) = PodishExitNotice.Parse(payload);
         return "{\"code\":" + code + ",\"storageStatus\":" + status +
                ",\"storageMessage\":\"" + EscapeJson(message) + "\"}";
@@ -490,6 +498,16 @@ public static partial class BrowserExports
         session.ForcePendingTerminal = force;
         return true;
     }
+
+    /// <summary>Qualification-only: delays the storage close to test the page's wait bound.</summary>
+    [JSExport]
+    public static bool SetCloseDelayForTest(int milliseconds)
+    {
+        var session = GetSession();
+        if (session == null) return false;
+        session.CloseDelayMsForTest = Math.Clamp(milliseconds, 0, 60_000);
+        return true;
+    }
 #endif
 
     [JSExport]
@@ -500,6 +518,11 @@ public static partial class BrowserExports
             return;
 
         await session.RunUntilExitAsync();
+        // Post any stranded terminal packet before this method returns: the page
+        // may terminate the worker as soon as the run call completes.
+        var pending = TakePendingTerminalJson();
+        if (pending != null)
+            BrowserSabInterop.PublishTerminal(pending);
     }
 
     internal static async Task<string> StopSession()
@@ -743,6 +766,8 @@ public static partial class BrowserExports
         public PodishContainerSession Session { get; } = session;
         public TerminalOutbox Terminal { get; } = new();
         public bool ForcePendingTerminal { get; set; }
+        public bool StopRequested { get; set; }
+        public int CloseDelayMsForTest { get; set; }
         public BrowserEventDispatcher Dispatcher { get; } = new();
         public int? ExitCode { get; private set; }
         public bool RunStarted { get; private set; }
@@ -813,6 +838,8 @@ public static partial class BrowserExports
                 ExitCode = -1;
             }
 
+            if (CloseDelayMsForTest > 0)
+                await Task.Delay(CloseDelayMsForTest);
             // Release the volume before the terminal packet: the page treats that packet
             // as "the guest is gone" and would otherwise announce retention while the
             // flush/close is still running (or has failed). Also releases the OPFS lease
@@ -827,11 +854,14 @@ public static partial class BrowserExports
         private void EmitExitPacket(int exitCode, byte storageStatus, string message)
         {
             var payload = PodishExitNotice.Build(ControlSessionExited, exitCode, storageStatus, message);
-            if (ForcePendingTerminal)
+            // Stop and forced-test paths must not wait on the ring at all: the page
+            // may terminate the worker while that wait is still running.
+            if (StopRequested || ForcePendingTerminal)
             {
                 Terminal.Stash(payload);
                 EmitDiagnosticLog(LogLevel.Warning,
-                    "[exit] terminal packet held for the explicit take path (forced)");
+                    "[exit] terminal packet held for the explicit take path " +
+                    (StopRequested ? "(stop requested)" : "(forced)"));
                 return;
             }
             // The session has ended, so a packet left in the pending queue has no

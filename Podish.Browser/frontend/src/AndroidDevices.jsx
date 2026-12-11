@@ -261,7 +261,12 @@ export default function AndroidDevices() {
         session.stage = 'stopping'
         setStatus('stopping')
         setDetail('Requesting guest stop…')
-        session.stopTimer = setTimeout(() => finish(session, 'stopped', draft.dataVolumeId ? 'Stop did not acknowledge; worker terminated. Persistent data may require recovery.' : 'Stop did not acknowledge; worker terminated. Temporary guest data discarded.'), 5000)
+        // The worker closes storage before it posts the terminal packet, and that
+        // can take longer than the old five seconds. Wait longer than the worker's
+        // worst case (5 s ring retry + close), and only kill when no terminal came.
+        session.stopTimer = setTimeout(() => finish(session, 'stopped', draft.dataVolumeId
+            ? 'Stop did not acknowledge and the terminal event was not delivered; worker terminated. Persistent data may require recovery.'
+            : 'Stop did not acknowledge and the terminal event was not delivered; worker terminated. Temporary guest data discarded.'), 15000)
         void session.client.stopSession().catch(() => finish(session, 'stopped', draft.dataVolumeId ? 'Worker terminated. Persistent data may require recovery.' : 'Worker terminated. Temporary guest data discarded.'))
     }
 

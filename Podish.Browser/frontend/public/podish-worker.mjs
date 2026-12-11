@@ -212,6 +212,10 @@ function derpTxFromMemory(ptr, len) {
 
 function controlStatus() { return controlStream?.status() ?? -1; }
 function controlTxWritable() { return controlStream?.egress.writableBytes() ?? -1; }
+function publishTerminal(json) {
+    self.postMessage({type: 'terminal', terminal: JSON.parse(json)});
+}
+
 function controlRxIntoMemory(ptr, cap) {
     if (!controlStream || !runtimeInstance) return -1;
     const bytes = controlStream.ingress.tryRead(cap);
@@ -430,6 +434,7 @@ async function getBrowserExports() {
             waitForInterruptSync,
             controlStatus,
             controlTxWritable,
+            publishTerminal,
             controlRxIntoMemory,
             controlTxFromMemory,
             derpRequestConnect,
@@ -622,17 +627,10 @@ self.onmessage = async event => {
 
     if (message?.type === 'run-session') {
         const browserExports = await getBrowserExports();
+        // RunCurrentSession posts any stranded terminal packet through
+        // publishTerminal() before it returns, so the page cannot terminate the
+        // worker while the terminal is still waiting to be handed over.
         await browserExports.RunCurrentSession();
-        // A terminal packet that the ring could not accept is handed over here,
-        // after the session returned, so the page receives it even if the ring
-        // stayed full through the managed retry window.
-        try {
-            const pending = await browserExports.TakePendingTerminal();
-            if (pending)
-                self.postMessage({type: 'terminal', terminal: JSON.parse(pending)});
-        } catch (error) {
-            self.postMessage({type: 'terminal-error', error: String(error?.message ?? error)});
-        }
         return;
     }
 
