@@ -78,6 +78,80 @@ public class NetControlPlaneTests
 
     // ── netlink: dumps ──────────────────────────────────────────────────────
 
+    [Theory]
+    [InlineData(LinuxConstants.RTM_GETLINK)]
+    [InlineData(LinuxConstants.RTM_GETADDR)]
+    [InlineData(LinuxConstants.RTM_GETROUTE)]
+    [InlineData(LinuxConstants.RTM_GETRULE)]
+    [InlineData(LinuxConstants.RTM_GETNEIGH)]
+    public async Task Netlink_Dump_CompletionMatchesRequestingPortAndSequence(ushort type)
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        var fd = await OpenRouteNetlink(env);
+        WriteNetlinkAddr(env, AddrBuf, 0, 0);
+        Assert.Equal(0, await CallSysBind(env, fd, AddrBuf, 12));
+
+        const uint seq = 123;
+        var port = (uint)env.Process.TGID;
+        var request = BuildRequest(type,
+            LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_DUMP, seq, new byte[16]);
+        BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(12), port);
+        await SendNetlink(env, fd, request);
+
+        var messages = await Drain(env, fd);
+        Assert.NotEmpty(messages);
+        // Applications such as fastfetch validate both fields before checking
+        // NLMSG_DONE. A mismatched terminator leads to a blocking recv forever.
+        Assert.All(messages, msg =>
+        {
+            Assert.Equal(seq, BinaryPrimitives.ReadUInt32LittleEndian(msg.AsSpan(8)));
+            Assert.Equal(port, BinaryPrimitives.ReadUInt32LittleEndian(msg.AsSpan(12)));
+            Assert.NotEqual(0, BinaryPrimitives.ReadUInt16LittleEndian(msg.AsSpan(6))
+                & LinuxConstants.NLM_F_MULTI);
+        });
+        var done = messages[^1];
+        Assert.Equal(LinuxConstants.NLMSG_DONE, MessageType(done));
+        Assert.Equal(20u, BinaryPrimitives.ReadUInt32LittleEndian(done));
+        Assert.Equal(20, done.Length);
+        Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(done.AsSpan(16)));
+    }
+
+    [Fact]
+    public async Task Netlink_Dump_RepliesUseBoundPortNotUntrustedRequestHeader()
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        var fd = await OpenRouteNetlink(env);
+        const uint port = 0x4242;
+        WriteNetlinkAddr(env, AddrBuf, port, 0);
+        Assert.Equal(0, await CallSysBind(env, fd, AddrBuf, 12));
+        // The request header's pid is zero, but the socket is explicitly bound.
+        await SendNetlink(env, fd, BuildRequest(LinuxConstants.RTM_GETROUTE,
+            LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_DUMP, 7, BuildRtmsg(0, 0)));
+        var messages = await Drain(env, fd);
+        Assert.NotEmpty(messages);
+        Assert.Equal(LinuxConstants.NLMSG_DONE, MessageType(messages[^1]));
+        Assert.All(messages,
+            message => Assert.Equal(port, BinaryPrimitives.ReadUInt32LittleEndian(message.AsSpan(12))));
+    }
+
+    [Fact]
+    public async Task Netlink_FirstSendAutoBindsAndUsesLocalPortForReplies()
+    {
+        using var env = new TestEnv(NetworkMode.Private);
+        var fd = await OpenRouteNetlink(env);
+        await SendNetlink(env, fd, BuildRequest(LinuxConstants.RTM_GETROUTE,
+            LinuxConstants.NLM_F_REQUEST | LinuxConstants.NLM_F_DUMP, 8, BuildRtmsg(0, 0)));
+        env.WriteInt32(AddrBuf + 8, 12);
+        Assert.Equal(0, await CallSysGetSockName(env, fd, AddrBuf, AddrBuf + 8));
+        var port = BinaryPrimitives.ReadUInt32LittleEndian(env.ReadBytes(AddrBuf + 4, 4));
+        Assert.Equal((uint)env.Process.TGID, port);
+        var messages = await Drain(env, fd);
+        Assert.NotEmpty(messages);
+        Assert.Equal(LinuxConstants.NLMSG_DONE, MessageType(messages[^1]));
+        Assert.All(messages,
+            message => Assert.Equal(port, BinaryPrimitives.ReadUInt32LittleEndian(message.AsSpan(12))));
+    }
+
     [Fact]
     public async Task Netlink_GetRoute_Dump_ReturnsRoutesThenDone()
     {

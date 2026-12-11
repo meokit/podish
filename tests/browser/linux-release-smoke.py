@@ -94,6 +94,11 @@ def smoke(args):
                             if page.locator(".status-badge").inner_text().strip() != "Running":
                                 raise RuntimeError(page.locator("body").inner_text())
                             page.locator(".xterm-helper-textarea").focus()
+                            if args.fastfetch:
+                                page.keyboard.type("fastfetch; printf '\\nFASTFETCH_%s\\n' \"$?\"")
+                                page.keyboard.press("Enter")
+                                page.wait_for_function("document.body.innerText.includes('FASTFETCH_0')",
+                                                       timeout=30000)
                             page.keyboard.type('case "$(uname -m)" in i?86) exit 37;; *) exit 1;; esac')
                             page.keyboard.press("Enter")
                         page.wait_for_function("""['Stopped', 'Error'].includes(
@@ -120,5 +125,10 @@ if __name__ == "__main__":
     parser.add_argument("--wwwroot", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--rootfs-dir", type=Path)
+    parser.add_argument("--fastfetch", action="store_true",
+                        help="Run the real rootfs's fastfetch and require it to return to the interactive shell")
     parser.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-    smoke(parser.parse_args())
+    options = parser.parse_args()
+    if options.fastfetch and not options.rootfs_dir:
+        parser.error("--fastfetch requires a real --rootfs-dir with fastfetch installed")
+    smoke(options)

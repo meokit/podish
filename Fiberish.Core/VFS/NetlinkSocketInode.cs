@@ -525,6 +525,17 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         if (payload.Length < 16)
             return -(int)Errno.EINVAL;
 
+        // Linux auto-binds an unbound socket on its first send. Netlink
+        // replies identify the requesting socket's local port, not the
+        // caller-supplied nlmsg_pid field in the request header.
+        uint portId;
+        using (EnterStateScope())
+        {
+            if (Address.PortId == 0 && task != null)
+                Address = Address with { PortId = (uint)task.Process.TGID };
+            portId = Address.PortId;
+        }
+
         var responses = new List<byte[]>();
         var offset = 0;
         while (offset + 16 <= payload.Length)
@@ -533,7 +544,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
             if (nlmsgLen < 16 || nlmsgLen > payload.Length - offset)
                 return -(int)Errno.EINVAL;
 
-            var rc = ProcessRequest(task, payload.Slice(offset, (int)nlmsgLen), responses);
+            var rc = ProcessRequest(task, payload.Slice(offset, (int)nlmsgLen), portId, responses);
             if (rc < 0) return rc;
             offset += Align4((int)nlmsgLen);
         }
@@ -554,12 +565,11 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         return payload.Length;
     }
 
-    private int ProcessRequest(FiberTask? task, ReadOnlySpan<byte> msg, List<byte[]> responses)
+    private int ProcessRequest(FiberTask? task, ReadOnlySpan<byte> msg, uint pid, List<byte[]> responses)
     {
         var type = BinaryPrimitives.ReadUInt16LittleEndian(msg.Slice(4, 2));
         var flags = BinaryPrimitives.ReadUInt16LittleEndian(msg.Slice(6, 2));
         var seq = BinaryPrimitives.ReadUInt32LittleEndian(msg.Slice(8, 4));
-        var pid = BinaryPrimitives.ReadUInt32LittleEndian(msg.Slice(12, 4));
         var wantsAck = (flags & LinuxConstants.NLM_F_ACK) != 0;
         var isDump = (flags & LinuxConstants.NLM_F_DUMP) == LinuxConstants.NLM_F_DUMP;
 
@@ -602,7 +612,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
             foreach (var iface in _state.GetInterfaces())
                 responses.Add(BuildLinkMessage(iface, LinuxConstants.RTM_NEWLINK, LinuxConstants.NLM_F_MULTI, seq,
                     pid));
-            responses.Add(BuildDone(seq));
+            responses.Add(BuildDone(seq, pid));
             return 0;
         }
 
@@ -634,7 +644,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
                 }
             }
 
-            responses.Add(BuildDone(seq));
+            responses.Add(BuildDone(seq, pid));
             return 0;
         }
 
@@ -664,7 +674,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
                 pid));
         }
 
-        responses.Add(BuildDone(seq));
+        responses.Add(BuildDone(seq, pid));
         return 0;
     }
 
@@ -680,7 +690,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
             responses.Add(BuildRuleMessage(rule, LinuxConstants.RTM_NEWRULE, LinuxConstants.NLM_F_MULTI, seq, pid));
         }
 
-        responses.Add(BuildDone(seq));
+        responses.Add(BuildDone(seq, pid));
         return 0;
     }
 
@@ -697,7 +707,7 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
                 pid));
         }
 
-        responses.Add(BuildDone(seq));
+        responses.Add(BuildDone(seq, pid));
         return 0;
     }
 
@@ -1254,10 +1264,13 @@ public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWait
         return msg.AsSpan(0, totalLen).ToArray();
     }
 
-    private static byte[] BuildDone(uint seq)
+    private static byte[] BuildDone(uint seq, uint pid)
     {
-        var done = new byte[16];
-        WriteNlmsgHeader(done, 16, LinuxConstants.NLMSG_DONE, 0, seq, 0);
+        // Multipart completion carries the same sequence and recipient port as
+        // the preceding replies, plus a signed status word (zero on success).
+        // Clients that filter by both fields would otherwise wait indefinitely.
+        var done = new byte[20];
+        WriteNlmsgHeader(done, (uint)done.Length, LinuxConstants.NLMSG_DONE, LinuxConstants.NLM_F_MULTI, seq, pid);
         return done;
     }
 
