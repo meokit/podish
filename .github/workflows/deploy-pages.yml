@@ -1,0 +1,126 @@
+name: Deploy Cloudflare Pages
+
+# Manual only: a Pages deployment is an operator action, not a per-push side
+# effect. The workflow builds a **Release** publish only. Qualification builds
+# export the relay/DERP/WireGuard probes and the tailnet data plane, and those
+# must never be exposed publicly; deploy_pages.py re-checks this before staging.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to build and deploy
+        required: true
+        default: main
+        type: string
+      project_name:
+        description: Cloudflare Pages project name
+        required: true
+        type: string
+      r2_bucket:
+        description: R2 bucket for rootfs objects
+        required: true
+        type: string
+      branch:
+        description: Optional Pages preview branch (empty = production)
+        required: false
+        default: ""
+        type: string
+      skip_upload:
+        description: Skip uploading rootfs objects to R2
+        required: false
+        default: false
+        type: boolean
+      skip_deploy:
+        description: Build and validate only, do not run wrangler pages deploy
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudflare-pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build Release publish and deploy
+    runs-on: macos-14
+    environment: cloudflare-pages
+    steps:
+      - name: Require Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eu
+          missing=""
+          [ -n "${CLOUDFLARE_API_TOKEN:-}" ] || missing="$missing CLOUDFLARE_API_TOKEN"
+          [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID"
+          if [ -n "$missing" ]; then
+            echo "Missing repository/environment secrets:$missing" >&2
+            echo "Set them on the '${{ github.event.repository.name }}' repository (Settings →" >&2
+            echo "Secrets and variables → Actions) or on the 'cloudflare-pages' environment:" >&2
+            echo "  CLOUDFLARE_API_TOKEN  - API token with Cloudflare Pages:Edit and Workers R2 Storage:Edit" >&2
+            echo "  CLOUDFLARE_ACCOUNT_ID - the account ID shown in the Cloudflare dashboard" >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Setup pinned .NET SDK
+        run: python3 scripts/ci/install-dotnet.py
+
+      - name: Bootstrap and verify the shared Browser toolchain
+        # The publish is built by the same qualified toolchain as local runs;
+        # bootstrap is idempotent and verify fails on a lock/manifest mismatch.
+        run: |
+          python3 Podish.Browser/scripts/shared_toolchain.py \
+            --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 bootstrap
+          python3 Podish.Browser/scripts/shared_toolchain.py \
+            --root "$HOME/.podish/toolchain/browser-shared" verify
+
+      - name: Release publish (no qualification tools)
+        run: |
+          python3 Podish.Browser/scripts/shared_toolchain.py \
+            --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 \
+            publish --out artifacts/browser-publish
+
+      - name: Verify the publish exports no qualification entry points
+        # Explicit step even though publish already runs this check: the deploy
+        # gate must be visible in the workflow log.
+        run: python3 Podish.Browser/scripts/check_release_exports.py artifacts/browser-publish/wwwroot
+
+      - name: Setup Node for wrangler
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pinned wrangler
+        # Pin the Pages/R2 CLI: the deploy script depends on `wrangler pages
+        # deploy` and `wrangler r2 object put` option shapes, and floating major
+        # updates have changed them. Bump deliberately with the script.
+        run: npm install --global wrangler@4.42.0
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PROJECT_NAME: ${{ inputs.project_name }}
+          R2_BUCKET: ${{ inputs.r2_bucket }}
+          PREVIEW_BRANCH: ${{ inputs.branch }}
+          SKIP_UPLOAD: ${{ inputs.skip_upload }}
+          SKIP_DEPLOY: ${{ inputs.skip_deploy }}
+        run: |
+          set -eu
+          set -- --project-name "$PROJECT_NAME" --r2-bucket "$R2_BUCKET" \
+                 --publish-dir artifacts/browser-publish/wwwroot
+          [ -n "$PREVIEW_BRANCH" ] && set -- "$@" --branch "$PREVIEW_BRANCH"
+          [ "$SKIP_UPLOAD" = "true" ] && set -- "$@" --skip-upload
+          [ "$SKIP_DEPLOY" = "true" ] && set -- "$@" --skip-deploy
+          python3 Podish.Browser/scripts/deploy_pages.py "$@"

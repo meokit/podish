@@ -8,4 +8,5 @@
 - [AArch64 Linux guests and conformance tests](docs/aarch64-guests.md)
 - [Android 13 guests](docs/android13-guests.md)
 - [Android 13 Native private networking](docs/android13-native-private-network.md)
+- [Release and Cloudflare Pages](docs/release.md)
 - [i386 Linux guests](docs/i386-guests.md)
