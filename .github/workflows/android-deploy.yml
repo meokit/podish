@@ -1,0 +1,150 @@
+name: Deploy Andish Browser
+
+# Deploy an already built, audited Browser release independently of the
+# Apple-silicon compiler queue. This job is pure Python/Node + HTTP.
+on:
+  workflow_dispatch:
+    inputs:
+      image_run_id:
+        description: Run ID containing the verified andish-android-images artifact
+        required: true
+        type: string
+      browser_run_id:
+        description: Run ID containing the audited andish-browser-publish artifact
+        required: true
+        type: string
+      r2_bucket:
+        description: R2 bucket provisioned for Andish
+        default: andish
+        type: string
+  workflow_call:
+    inputs:
+      image_run_id:
+        required: true
+        type: string
+      browser_run_id:
+        required: true
+        type: string
+      r2_bucket:
+        default: andish
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: andish-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Andish Browser to Cloudflare Pages and R2
+    runs-on: ubuntu-latest
+    environment: ${{ vars.ANDISH_DEPLOY_ENV || 'cloudflare-pages' }}
+    timeout-minutes: 90
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: ${{ inputs.r2_bucket }}
+    steps:
+      - name: Verify the selected artifact runs
+        id: provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_RUN_ID: ${{ inputs.image_run_id }}
+          BROWSER_RUN_ID: ${{ inputs.browser_run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          verify_run() {
+            local id="$1" workflow="$2" job="$3" run commit
+            [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid artifact run ID" >&2; return 1; }
+            run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id")" || return 1
+            # Only manually dispatched, trusted main-branch release workflows
+            # can supply this production environment. A sibling job (e.g.
+            # macOS packaging) may fail while the selected producer succeeds.
+            commit="$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg workflow "$workflow" '
+              select(.head_branch == "main" and .event == "workflow_dispatch"
+                and .head_repository.full_name == $repo
+                and (.path == $workflow or .path == ".github/workflows/android-release.yml")
+                and (.head_sha | test("^[0-9a-f]{40}$")))
+              | .head_sha' <<<"$run")" || { echo "Untrusted artifact run: $id" >&2; return 1; }
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "success") | .name' \
+              | grep -E "(^| / )$job$" >/dev/null || { echo "Required artifact producer did not succeed: $id" >&2; return 1; }
+            printf '%s\n' "$commit"
+          }
+          verify_run "$IMAGE_RUN_ID" ".github/workflows/android-images.yml" "Build and verify Android 13 release images" >/dev/null
+          browser_commit="$(verify_run "$BROWSER_RUN_ID" ".github/workflows/android-browser.yml" "Build complete Android Browser runtime and image bundle")"
+          printf 'browser_commit=%s\n' "$browser_commit" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.provenance.outputs.browser_commit }}
+
+      - name: Require scoped Pages and R2 credentials
+        shell: bash
+        run: |
+          set -eu
+          for key in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+            # Copy/pasted credentials can contain trailing whitespace. The
+            # S3 endpoint and Pages API require the canonical token/ID.
+            value="$(printf '%s' "${!key:-}" | tr -d '[:space:]')"
+            [[ -n "$value" ]] || { echo "Missing Cloudflare deployment environment credential: $key" >&2; exit 1; }
+            printf '::add-mask::%s\n' "$value"
+            printf '%s=%s\n' "$key" "$value" >> "$GITHUB_ENV"
+          done
+
+      - name: Download original audited publish (uncompressed Wasm present)
+        uses: actions/download-artifact@v4
+        with:
+          name: andish-browser-publish
+          path: artifacts/browser-publish/wwwroot
+          run-id: ${{ inputs.browser_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download original release images for independent verification
+        uses: actions/download-artifact@v4
+        with:
+          name: andish-android-images
+          path: artifacts/andish-images
+          run-id: ${{ inputs.image_run_id }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.21.1"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned deployment clients
+        run: |
+          npm install --global wrangler@4.42.0
+          python3 -m pip install boto3==1.43.78
+          python3 -m unittest discover -s scripts/tests -p 'test_android_pages.py' -v
+
+      - name: Ensure the dedicated Pages project exists
+        run: python3 Podish.Browser/scripts/ensure_andish_domain.py --project-only
+
+      - name: Deploy andish Pages project (Release only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 Podish.Browser/scripts/deploy_pages.py \
+            --project-name andish --r2-bucket "$R2_BUCKET" \
+            --publish-dir artifacts/browser-publish/wwwroot \
+            --android-release-dir artifacts/andish-images \
+            --branch main --commit-hash "$(git rev-parse HEAD)" --keep-staging
+
+      - name: Ensure the production custom domain is attached
+        run: python3 Podish.Browser/scripts/ensure_andish_domain.py
+
+      - name: Validate production custom domain and image range serving
+        run: |
+          python3 Podish.Browser/scripts/check_andish_deployment.py https://andish.meokit.com \
+            --expected-image Podish.Browser/cloudflare-pages/.dist/android/image.json --wait-seconds 600
