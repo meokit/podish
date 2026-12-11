@@ -1,6 +1,7 @@
 import {createControlStorage, attachControlStorage, createControlWebSocketTransport} from '../public/control-sab.mjs'
 import {createDerpStorage, attachDerpStorage, createDerpWebSocketTransport} from '../public/derp-sab.mjs'
 import {createTouchQueue} from './desktop-touch.js'
+import {encodeExitPacket} from './exit-notice.js'
 import {imageCacheOptions, PreparedImageCache} from './image-cache.js'
 import {attachTunnelRing, attachTunnelControl, createTunnelRingStorage, createTunnelControlStorage} from '../public/tunnel-sab.mjs'
 import {
@@ -627,6 +628,17 @@ export function createPodishWorkerClient() {
         }
         if (message?.type === 'desktop-clear') {
             desktop.clearRect(0, 0, desktop.canvas.width, desktop.canvas.height)
+            return
+        }
+        if (message?.type === 'terminal') {
+            // The worker could not put the terminal packet through the ring; the
+            // explicit take path hands it over exactly once.
+            const {code, storageStatus, storageMessage} = message.terminal
+            onControlCallback?.(encodeExitPacket({code, storageStatus, storageMessage}))
+            return
+        }
+        if (message?.type === 'terminal-error') {
+            console.error('[podish] terminal handoff failed:', message.error)
             return
         }
         if (message?.type !== 'response') return

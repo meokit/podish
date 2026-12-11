@@ -30,21 +30,45 @@ PAGE = r"""<!doctype html><meta charset=utf-8><link rel=icon href=data:,>
 <script type=module>
 import {createPodishWorkerClient} from '/src/worker-client.js';
 const client=createPodishWorkerClient(), dec=new TextDecoder();
-const ev=window.evidence={started:false,result:null,startMs:null,frames:0,output:'',logs:[],errors:[]};
+const ev=window.evidence={started:false,result:null,startMs:null,frames:0,output:'',logs:[],errors:[],terminals:[]};
 const pre=document.querySelector('pre');
 client.onOutput((_,d)=>{ev.output+=dec.decode(d,{stream:true}); if(ev.output.length>200000)ev.output=ev.output.slice(-200000);});
 client.onLog((level,m)=>{if(ev.logs.length<20000)ev.logs.push(m);});
 client.onError(e=>ev.errors.push(String(e)));
 client.onFrame(()=>{ev.frames++;});
+client.onControl(payload=>{
+    if(!payload || payload[0]!==2 || payload.length<5) return;
+    const view=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);
+    const code=view.getInt32(1,true);
+    const storageStatus=payload.length>=6?payload[5]:-1;
+    let storageMessage='';
+    if(payload.length>6){try{storageMessage=new TextDecoder().decode(payload.subarray(6));}catch{}}
+    ev.terminals.push({code,storageStatus,storageMessage,at:performance.now()});
+});
 client.attachDesktop(document.querySelector('canvas'));
-window.start=async(imageUrl,config)=>{
+window.start=async(imageUrl,config,forcePending)=>{
     try{
         await client.ready;
         const t=performance.now();
         const r=JSON.parse(await client.invoke('StartAndroidDevice',[imageUrl,config,24,80]));
         ev.result=r; ev.startMs=performance.now()-t;
-        if(r.ok){client.startRunLoop(); ev.started=true;}
+        if(r.ok){
+            if(forcePending)
+                ev.forced=await client.invoke('SetForcePendingTerminalForTest',[true]);
+            client.startRunLoop(); ev.started=true;
+        }
     }catch(e){ev.errors.push(String(e));}
+};
+window.stopAndBlock=async(preMs, postMs)=>{
+    // First keep the ring consumer (this page) busy while the guest is still
+    // running, so boot output fills the output ring. Then request the stop and
+    // stay blocked past the managed retry window so the terminal packet must
+    // take the explicit handover path.
+    let end=performance.now()+preMs;
+    while(performance.now()<end){}
+    try{ await client.stopSession(); }catch(e){ ev.errors.push(String(e)); }
+    end=performance.now()+postMs;
+    while(performance.now()<end){}
 };
 window.canvasStats=()=>{
     const c=document.querySelector('canvas'),ctx=c.getContext('2d');
@@ -64,6 +88,11 @@ def main():
     parser.add_argument("--image-store", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--expect", choices=("error", "frame"), required=True)
+    parser.add_argument("--force-pending-terminal", action="store_true",
+                        help="qualification publish: force the terminal onto the explicit take path")
+    parser.add_argument("--exercise-terminal", action="store_true",
+                        help="after the first content frame, stop the guest while blocking the "
+                             "page and require exactly one terminal packet")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     args = parser.parse_args()
@@ -112,7 +141,8 @@ def main():
             page.goto(f"http://127.0.0.1:{server.server_port}/probe")
             page.wait_for_function("typeof window.start==='function'")
             image_url = f"http://127.0.0.1:{server.server_port}/fixture/image.json"
-            page.evaluate("([u,c])=>{void window.start(u,c)}", [image_url, config])
+            page.evaluate("([u,c,f])=>{void window.start(u,c,f)}",
+                          [image_url, config, args.force_pending_terminal])
             started = time.monotonic()
             first_frame_at = None
             content_ok = False
@@ -141,6 +171,17 @@ def main():
                     break
                 page.wait_for_timeout(500)
             result["contentReady"] = content_ok
+            if args.exercise_terminal and content_ok:
+                page.evaluate("window.stopAndBlock(0, 3000)")
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    if page.evaluate("window.evidence.terminals.length") > 0:
+                        break
+                    page.wait_for_timeout(250)
+                result["terminals"] = page.evaluate("window.evidence.terminals")
+                result["terminalHoldLogged"] = any(
+                    "held for the explicit take path" in line
+                    for line in page.evaluate("window.evidence.logs"))
             result["frames"] = page.evaluate("window.evidence.frames")
             result["guestOutputTail"] = page.evaluate("window.evidence.output")[-4000:]
             result["canvasStats"] = page.evaluate("window.canvasStats()")
@@ -165,6 +206,9 @@ def main():
     else:
         ok = bool(result.get("result", {}).get("ok")) and result.get("frames", 0) > 0 \
             and result.get("contentReady") is True
+        if args.exercise_terminal:
+            terminals = result.get("terminals") or []
+            ok = ok and len(terminals) == 1 and "storageStatus" in terminals[0]
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

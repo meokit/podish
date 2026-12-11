@@ -22,6 +22,18 @@ export function parseExitPacket(payload) {
     return {code, storageStatus, storageMessage}
 }
 
+// Builds the same binary control packet the ring path carries, for the
+// explicit take path after the worker sees the session end.
+export function encodeExitPacket({code, storageStatus, storageMessage = ''}) {
+    const text = new TextEncoder().encode(storageMessage)
+    const payload = new Uint8Array(6 + text.length)
+    payload[0] = 2
+    new DataView(payload.buffer).setInt32(1, code, true)
+    payload[5] = storageStatus
+    payload.set(text, 6)
+    return payload
+}
+
 export function formatExitNotice({code, hasVolume, storageStatus, storageMessage}) {
     const base = `Guest exited with code ${code}.`
     if (!hasVolume) return `${base} Temporary guest data discarded.`

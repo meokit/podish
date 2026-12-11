@@ -623,6 +623,16 @@ self.onmessage = async event => {
     if (message?.type === 'run-session') {
         const browserExports = await getBrowserExports();
         await browserExports.RunCurrentSession();
+        // A terminal packet that the ring could not accept is handed over here,
+        // after the session returned, so the page receives it even if the ring
+        // stayed full through the managed retry window.
+        try {
+            const pending = await browserExports.TakePendingTerminal();
+            if (pending)
+                self.postMessage({type: 'terminal', terminal: JSON.parse(pending)});
+        } catch (error) {
+            self.postMessage({type: 'terminal-error', error: String(error?.message ?? error)});
+        }
         return;
     }
 

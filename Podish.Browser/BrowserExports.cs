@@ -460,6 +460,38 @@ public static partial class BrowserExports
         return session.FlushPendingOutput(maxPackets);
     }
 
+    /// <summary>
+    ///     Hands over a terminal packet that the output ring could not accept.
+    /// </summary>
+    /// <returns>
+    ///     Empty when the ring delivered it (or nothing is pending); otherwise a JSON
+    ///     object with the guest exit code and the storage close result.
+    /// </returns>
+    [JSExport]
+    public static string TakePendingTerminal()
+    {
+        var payload = GetSession()?.Terminal.TakePending();
+        if (payload is null) return "";
+        var (code, status, message) = PodishExitNotice.Parse(payload);
+        return "{\"code\":" + code + ",\"storageStatus\":" + status +
+               ",\"storageMessage\":\"" + EscapeJson(message) + "\"}";
+    }
+
+#if PODISH_QUALIFICATION
+    /// <summary>
+    ///     Qualification-only: forces the terminal packet onto the explicit
+    ///     handover path, as if the output ring had stayed full.
+    /// </summary>
+    [JSExport]
+    public static bool SetForcePendingTerminalForTest(bool force)
+    {
+        var session = GetSession();
+        if (session == null) return false;
+        session.ForcePendingTerminal = force;
+        return true;
+    }
+#endif
+
     [JSExport]
     public static async Task RunCurrentSession()
     {
@@ -709,6 +741,8 @@ public static partial class BrowserExports
         public PodishContext Context { get; } = context;
         public BrowserOpfsVolume? DataVolume { get; } = dataVolume;
         public PodishContainerSession Session { get; } = session;
+        public TerminalOutbox Terminal { get; } = new();
+        public bool ForcePendingTerminal { get; set; }
         public BrowserEventDispatcher Dispatcher { get; } = new();
         public int? ExitCode { get; private set; }
         public bool RunStarted { get; private set; }
@@ -793,6 +827,13 @@ public static partial class BrowserExports
         private void EmitExitPacket(int exitCode, byte storageStatus, string message)
         {
             var payload = PodishExitNotice.Build(ControlSessionExited, exitCode, storageStatus, message);
+            if (ForcePendingTerminal)
+            {
+                Terminal.Stash(payload);
+                EmitDiagnosticLog(LogLevel.Warning,
+                    "[exit] terminal packet held for the explicit take path (forced)");
+                return;
+            }
             // The session has ended, so a packet left in the pending queue has no
             // guaranteed retry. Drain what can be drained and wait for ring space.
             var delivered = TerminalDelivery.Deliver(
@@ -805,13 +846,18 @@ public static partial class BrowserExports
                 () => BrowserSabInterop.WaitForInterrupt(BrowserSabInterop.IrqOutputDrained, 100),
                 () => Environment.TickCount64,
                 TerminalDeliveryTimeoutMs);
-            if (delivered) return;
+            if (delivered)
+            {
+                Terminal.MarkDelivered();
+                return;
+            }
 
-            // Last resort, and only after the bounded wait: keep the diagnostic and
-            // the old queue path rather than dropping the event silently.
+            // The ring stayed full for the whole retry window. Keep the packet for
+            // the explicit take path instead of the session-private queue, whose
+            // later drain is not guaranteed once RunUntilExitAsync returns.
+            Terminal.Stash(payload);
             EmitDiagnosticLog(LogLevel.Warning,
-                "[exit] terminal packet could not be delivered within the bounded wait");
-            EnqueueOutput(payload, BrowserSabInterop.EventControl);
+                "[exit] terminal packet held for the explicit take path after a full ring");
         }
     }
 }
