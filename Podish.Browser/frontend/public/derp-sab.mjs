@@ -105,6 +105,7 @@ export function createDerpWebSocketTransport(url, sidecar, irq) {
                 if (!stopped) fail(DERP_ERROR, 'DERP WebSocket error (browser hides handshake details)')
             }
             socket.onclose = event => {
+                if (stopped) return
                 sidecar.setCloseCode(event.code)
                 if (!stopped && sidecar.status() < DERP_CLOSED)
                     fail(DERP_CLOSED, `DERP WebSocket closed code=${event.code} reason=${event.reason}`)
@@ -120,7 +121,8 @@ export function createDerpWebSocketTransport(url, sidecar, irq) {
         stop() {
             stopped = true
             if (socket && socket.readyState < WebSocket.CLOSING) socket.close()
-            irq.signal(IRQ_DERP_OUTPUT)
+            if (sidecar.status() < DERP_CLOSED) sidecar.setStatus(DERP_CLOSED)
+            irq.signal(IRQ_DERP | IRQ_DERP_OUTPUT)
             return drainTask
         },
         stats: () => ({

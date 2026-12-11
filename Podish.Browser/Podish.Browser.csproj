@@ -20,8 +20,7 @@
         <PackageId>Podish.Browser</PackageId>
         <PublishTrimmed>true</PublishTrimmed>
         <TrimMode>full</TrimMode>
-        <!-- Qualification probes and the tailnet data plane are opt-in build tools.
-             Release publishes must not export them; see check_release_exports.py.
+        <!-- Qualification probes are opt-in. Release includes the live Tailnet relay.
              The default and the PODISH_QUALIFICATION constant live in
              Directory.Build.props so Fiberish.Core compiles the matching P/Invoke
              declarations under the same switch. -->
@@ -81,6 +80,8 @@
         <NetstackWasmManifest>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '../Fiberish.Netstack/Cargo.toml'))</NetstackWasmManifest>
         <NetstackQualificationSuffix Condition="'$(PodishQualificationTools)' == 'true'">-qualification</NetstackQualificationSuffix>
         <NetstackQualificationArg Condition="'$(PodishQualificationTools)' == 'true'">--qualification</NetstackQualificationArg>
+        <NetstackQualificationSuffix Condition="'$(PodishQualificationTools)' != 'true'">-browser-tailnet</NetstackQualificationSuffix>
+        <NetstackQualificationArg Condition="'$(PodishQualificationTools)' != 'true'">--browser-tailnet</NetstackQualificationArg>
         <NetstackWasmNativeDir>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', 'obj', 'netstack-wasm', '$(NetstackRustToolchain)$(NetstackQualificationSuffix)'))</NetstackWasmNativeDir>
         <NetstackWasmArchive>$(NetstackWasmNativeDir)/wasm32-unknown-emscripten/release/libfiberish_netstack.a</NetstackWasmArchive>
     </PropertyGroup>

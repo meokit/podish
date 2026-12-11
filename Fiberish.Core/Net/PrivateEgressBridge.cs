@@ -6,12 +6,43 @@ using Fiberish.VFS;
 
 namespace Fiberish.Core.Net;
 
+internal interface IPrivateEgressStream : IDisposable
+{
+    IPEndPoint GuestRemoteEndPoint { get; }
+    bool IsConnectSettled { get; }
+    bool IsConnected { get; }
+    int ConnectErrno { get; }
+    void SettleFromSocket();
+    int TrySend(ReadOnlySpan<byte> data, out int written);
+    int TryReceive(Span<byte> buffer, out int read);
+    bool CanRead { get; }
+    bool CanWrite { get; }
+    bool HasReadEof { get; }
+    short QueryPollEvents(short events);
+    int CloseWrite();
+}
+
+internal interface IPrivateEgressDatagram : IDisposable
+{
+    IPEndPoint GuestEndPoint { get; }
+    int TrySend(ReadOnlySpan<byte> data, out int written);
+    int TryReceive(Span<byte> buffer, out int read);
+    bool CanRead { get; }
+    bool CanWrite { get; }
+}
+
+internal interface IPrivateTailnetTransport : IDisposable
+{
+    int OpenStream(IPEndPoint guest, IPEndPoint remote, out IPrivateEgressStream? stream);
+    int OpenDatagram(IPEndPoint guest, IPEndPoint remote, out IPrivateEgressDatagram? datagram);
+}
+
 /// <summary>
 ///     Host-OS TCP connection that backs a native private-mode guest stream socket (Option A:
 ///     socket-level egress NAT). The host kernel performs the NAT; the guest only ever sees the
 ///     private namespace addresses exposed by <see cref="Fiberish.VFS.NetstackSocketInode" />.
 /// </summary>
-internal sealed class PrivateEgressStream : IDisposable
+internal sealed class PrivateEgressStream : IPrivateEgressStream
 {
     private const int StatePending = 0;
     private const int StateConnected = 1;
@@ -370,7 +401,7 @@ internal sealed class PrivateEgressStream : IDisposable
 ///     keeps the reply source endpoint exact, so <c>recvfrom</c> can report the address the guest
 ///     actually sent to while the host kernel handles NAT.
 /// </summary>
-internal sealed class PrivateEgressDatagram : IDisposable
+internal sealed class PrivateEgressDatagram : IPrivateEgressDatagram
 {
     private readonly Socket _socket;
     private bool _disposed;

@@ -143,7 +143,7 @@ export async function beginTailscaleLogin(client, {
                 if (state === 'Netmap' || state === 'MapChanged') deadline = 0
                 reason = state === 'AuthNeeded' ? 'Complete the Tailscale authorization in a new tab.' :
                     state === 'Unauthorized' ? 'Tailscale authorization was denied, expired or requires device approval.' :
-                    state === 'MapChanged' ? 'The network configuration changed; reconnect before starting a guest.' :
+                    state === 'MapChanged' ? 'The network configuration changed. Sign in again to reconnect.' :
                     state === 'ProtocolError' ? 'Tailscale control protocol failed.' :
                     state === 'Disconnected' ? 'Disconnected from Tailscale.' : ''
                 // Do not expose server-supplied reason/stats/URLs in product UI.

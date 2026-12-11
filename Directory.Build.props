@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <!-- Qualification tools (relay data plane, DERP/WireGuard probes, tunnel pump)
+    <!-- Qualification tools (snapshot relay, DERP/WireGuard probes, tunnel pump)
          are compiled out of every default build. The constant has to be visible to
          Fiberish.Core as well, because the native P/Invoke declarations live there:
          a declaration whose Rust export was compiled out becomes an undefined symbol

@@ -86,6 +86,13 @@
         <NativeSystemLibrary Include="c++"/>
     </ItemGroup>
 
+    <!-- tailscale-rs' Rust staticlib uses Apple's system resolver/encoding
+         frameworks. NativeAOT does not infer Rust's native-static-libs. -->
+    <ItemGroup Condition="'$(PublishAot)' == 'true' and '$(PodishNativeTailnet)' == 'true' and $([MSBuild]::IsOsPlatform('OSX'))">
+        <NativeFramework Include="CoreFoundation"/>
+        <NativeSystemLibrary Include="iconv"/>
+    </ItemGroup>
+
     <ItemGroup Condition="'$(PublishAot)' == 'true' and $([MSBuild]::IsOsPlatform('Linux'))">
         <NativeSystemLibrary Include="c++abi"/>
     </ItemGroup>
