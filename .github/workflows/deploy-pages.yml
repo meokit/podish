@@ -137,6 +137,13 @@ jobs:
           ROOTFS_DIR: ${{ inputs.rootfs_dir }}
         run: |
           set -eu
+          # Secrets are pasted by hand: a trailing newline or space becomes %20 in
+          # the API path and Cloudflare answers [code: 7003] "object identifier is
+          # invalid", which looks like a permissions problem. Strip whitespace.
+          CLOUDFLARE_API_TOKEN="$(printf '%s' "${CLOUDFLARE_API_TOKEN}" | tr -d '[:space:]')"
+          CLOUDFLARE_ACCOUNT_ID="$(printf '%s' "${CLOUDFLARE_ACCOUNT_ID}" | tr -d '[:space:]')"
+          export CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || { echo "CLOUDFLARE_ACCOUNT_ID is empty after trimming" >&2; exit 1; }
           set -- --project-name "$PROJECT_NAME" --r2-bucket "$R2_BUCKET" \
                  --publish-dir artifacts/browser-publish/wwwroot
           [ -n "$PREVIEW_BRANCH" ] && set -- "$@" --branch "$PREVIEW_BRANCH"
