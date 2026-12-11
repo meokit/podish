@@ -89,13 +89,14 @@ export TMPDIR="$tmp_base"
             source_arguments += ["--platform", args.platform]
         image = [args.gcc_image]
     command = cli + [
-        "--root", str(args.store / ".fiberpod"), "run", "--rm", "--log-driver", "none", *source_arguments, "--vcpus", str(vcpus),
+        "run", "--rm", "--log-driver", "none", *source_arguments, "--vcpus", str(vcpus),
         f"-XX:JitMode={args.jit_mode}", *mounts,
         *image, "--", "/bin/bash", "-ec", TIMING + script,
         "make-benchmark", str(jobs), args.gcc, args.cflags,
     ]
     before = host_cpu_start()
     started = time.monotonic()
+    env = dict(env, PODISH_PREFIX=str(args.store.resolve() / ".fiberpod"))
     with subprocess.Popen(command, cwd=args.store, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, encoding="utf-8", errors="replace") as process:
         try:

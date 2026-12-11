@@ -114,12 +114,12 @@ def run(cli, args, image, command, trace):
     started = time.monotonic()
     process = subprocess.run(
         cli + [
-            "--root", str(args.store / ".fiberpod"), "run", "--rm", "--log-driver", "none", "--fs-backend", "overlay-tmpfs",
+            "run", "--rm", "--log-driver", "none", "--fs-backend", "overlay-tmpfs",
             "--platform", "linux/arm64", "--vcpus", str(args.vcpus), *jit_args,
             image, "--", *command,
         ],
         cwd=args.store,
-        env=env,
+        env=dict(env, PODISH_PREFIX=str(args.store.resolve() / ".fiberpod")),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

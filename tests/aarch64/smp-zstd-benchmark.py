@@ -103,14 +103,14 @@ def cpu_seconds():
 
 def podish_build(args, fixture, jobs, label, trace=False):
     command = [
-        str(args.dotnet), str(args.cli), "--root", str(args.store / ".fiberpod"), "run", "--rm", "--log-driver", "none",
+        str(args.dotnet), str(args.cli), "run", "--rm", "--log-driver", "none",
         "--vcpus", "4", "--fs-backend", "overlay-tmpfs", "--platform", "linux/arm64",
         "-XX:JitMode=exact", "-v", f"./{fixture.name}:/benchmark:ro", IMAGE_TAG,
         "--", "/bin/bash", "/benchmark/smp-zstd-build.sh", str(jobs),
     ]
     if trace:
         command.append("trace")
-    environment = os.environ.copy()
+    environment = dict(os.environ, PODISH_PREFIX=str(args.store / ".fiberpod"))
     for flag in ("FIBERCPU_ARM_JIT_TRACE", "PODISH_QUIESCENCE_TRACE"):
         environment.pop(flag, None)
     cpu_begin = cpu_seconds()
