@@ -618,7 +618,7 @@ public partial class SyscallManager
                     settingTask.Process.TimerSlackNs = slack <= 0 ? settingTask.Process.DefaultTimerSlackNs : slack;
                     return default;
                 }
-                return SysPrctl(engine, a1, args[1], a3, a4, a5, a6);
+                return SysPrctl(engine, a1, args[1], args[2], args[3], args[4], a6);
             case X86SyscallNumbers.ftruncate64:
                 a3 = (uint)(args[1] >> 32);
                 break;

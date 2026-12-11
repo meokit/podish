@@ -939,6 +939,7 @@ public partial class SyscallManager
                 if (targetVma.FileMapping != null && sourceVma.FileMapping != null)
                     targetVma.FileMapping.SharedWriteSealed = sourceVma.FileMapping.SharedWriteSealed;
                 targetVma.DontFork = sourceVma.DontFork;
+                targetVma.AnonymousName = sourceVma.AnonymousName;
                 targetVma.WipeOnFork = sourceVma.WipeOnFork;
                 targetVma.LockOnFault = sourceVma.LockOnFault;
                 targetVma.GrowDownLimit = sourceVma.GrowDownLimit;
