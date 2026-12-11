@@ -8,6 +8,7 @@ for traversal before normalization, resolved, and then required to stay under
 the root it was declared against.
 """
 from http.server import SimpleHTTPRequestHandler
+import os
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -35,6 +36,16 @@ def resolve_within(root, relative, require_file=True):
         raise UnsafePathError(f"Path escapes {root}: {relative!r}")
     if require_file and not candidate.is_file():
         raise FileNotFoundError(f"No such static file under {root}: {relative!r}")
+    return candidate
+
+
+def denied_path(root):
+    """A path inside `root` that does not exist and cannot resolve outside it."""
+    root = Path(root).resolve()
+    candidate = root / f".denied-{os.getpid()}-{abs(hash(root)) & 0xffff:x}"
+    resolved = resolve_within(root, candidate.name, require_file=False)
+    if resolved != candidate or candidate.is_symlink():
+        raise UnsafePathError(f"Cannot pick a contained placeholder under {root}")
     return candidate
 
 
@@ -70,7 +81,7 @@ class StaticRoutes:
                     return str(self.resolve(raw_path))
                 except (UnsafePathError, FileNotFoundError):
                     # A path outside the declaration is simply absent, not a 500.
-                    return str(Path(handler.directory or ".") / ".denied")
+                    return str(denied_path(handler.directory or "."))
 
         root = Path(handler.directory or ".")
         relative = path.lstrip("/")
@@ -82,6 +93,14 @@ class StaticRoutes:
                 probe = Path(str(resolved) + suffix)
                 if probe.exists() or probe.is_symlink():
                     resolve_within(root, probe.relative_to(root.resolve()).as_posix())
+            # A directory request is answered from an index file that send_head
+            # opens later; that file needs the same containment check.
+            if resolved.is_dir():
+                for index in ("index.html", "index.htm"):
+                    candidate = resolved / index
+                    if candidate.exists() or candidate.is_symlink():
+                        resolve_within(root, candidate.relative_to(root.resolve()).as_posix())
+                        break
         except (UnsafePathError, FileNotFoundError, ValueError):
-            return str(root / ".denied")
+            return str(denied_path(root))
         return str(resolved)

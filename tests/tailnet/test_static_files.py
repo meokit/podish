@@ -134,6 +134,46 @@ class StaticRoutesOverHttpTest(unittest.TestCase):
             self.assertEqual(404, status, name)
             self.assertNotIn("SECRET", body, name)
 
+    def test_directory_requests_serve_a_contained_index(self):
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            self.assertEqual((200, "index"), self._get(port, "/"), name)
+            self.assertEqual((200, "dir-index"), self._get(port, "/dir/"), name)
+
+    def test_root_index_symlink_outside_is_rejected(self):
+        (self.wwwroot / "index.html").unlink()
+        (self.wwwroot / "index.html").symlink_to(self.outside)
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            status, body = self._get(port, "/")
+            self.assertEqual(404, status, name)
+            self.assertNotIn("SECRET", body, name)
+
+    def test_subdirectory_index_symlink_outside_is_rejected(self):
+        (self.wwwroot / "dir" / "index.html").unlink()
+        (self.wwwroot / "dir" / "index.html").symlink_to(self.outside)
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            status, body = self._get(port, "/dir/")
+            self.assertEqual(404, status, name)
+            self.assertNotIn("SECRET", body, name)
+
+    def test_gzip_variant_outside_is_rejected(self):
+        (self.wwwroot / "asset.js.gz").symlink_to(self.outside)
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            status, body = self._get(port, "/asset.js", {"Accept-Encoding": "gzip"})
+            self.assertEqual(404, status, name)
+            self.assertNotIn("SECRET", body, name)
+
+    def test_denied_placeholder_is_never_a_served_symlink(self):
+        (self.wwwroot / ".denied").symlink_to(self.outside)
+        for name, module in HARNESSES.items():
+            port = self._serve(module)
+            status, body = self._get(port, "/..%2foutside.txt")
+            self.assertEqual(404, status, name)
+            self.assertNotIn("SECRET", body, name)
+
     def test_declared_prefix_resolver_still_rejects_escapes(self):
         routes = HARNESSES["chrome-exit-node"].make_static_routes(self.fixture, self.wwwroot)
         with self.assertRaises(UnsafePathError):
