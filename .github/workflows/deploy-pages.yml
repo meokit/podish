@@ -81,6 +81,12 @@ jobs:
       - name: Setup pinned .NET SDK
         run: python3 scripts/ci/install-dotnet.py
 
+      # The Netstack archive is compiled during publish and refuses any rustc
+      # other than the qualified one, so pin it here instead of inheriting the
+      # runner's default.
+      - name: Install the pinned Browser Netstack Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --component rust-src --target wasm32-unknown-emscripten
+
       - name: Bootstrap and verify the shared Browser toolchain
         # The publish is built by the same qualified toolchain as local runs;
         # bootstrap is idempotent and verify fails on a lock/manifest mismatch.
@@ -91,6 +97,8 @@ jobs:
             --root "$HOME/.podish/toolchain/browser-shared" verify
 
       - name: Release publish (no qualification tools)
+        env:
+          NetstackRustToolchain: '1.99.1'
         run: |
           python3 Podish.Browser/scripts/shared_toolchain.py \
             --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 \
