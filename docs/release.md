@@ -193,18 +193,26 @@ the dedicated Pages project if absent, deploys to its `main` production
 branch, and attaches `andish.meokit.com`. If external DNS serves
 `meokit.com`, provision the custom domain's CNAME to `andish.pages.dev`.
 It does not replace existing unrelated DNS records. The final HTTPS smoke
-check verifies the exact release manifest, COOP/COEP, canonical R2 HEAD and
-Range reads, and first-block and index checksums from
+check verifies the exact staged manifest and cache sidecar, COOP/COEP,
+canonical R2 HEAD and Range reads, and first-block and index checksums from
 `https://andish.meokit.com`. This is deployment evidence, not proof of Android
 boot or successful guest Internet access.
 
-The Android path uploads large canonical, uncompressed TAR blobs with the
-R2 S3 multipart API. Neither the TAR nor index is a Pages static asset.
-`/android/image.json` and `image-cache.json` live in the Pages deployment
-rather than a mutable R2 key. The immutable `/android/blobs/<sha>.tar` and
-`/android/indexes/<sha>.index.json` URLs remain usable by running clients
-across website upgrades. Do not delete old objects while old sessions may
-still use them. The Linux deployment path is unchanged.
+For Browser producers with gzip pack support, the workflow passes
+`--android-gzip-pack` to the deployment script. The verified Browser TAR
+is encoded in independent 1 MiB blocks in temporary storage. The R2 S3
+multipart upload path verifies the immutable `packs/<sha>.gzpack`, raw
+TAR, and index objects before the Pages deploy publishes the manifests.
+The raw TAR provides the Browser fallback and retains its original
+file offsets. The HTTPS gate verifies the first and last gzip members
+via exact Range responses and checks their decoded block hashes.
+Deploy-only retries from older Browser producers retain their raw image
+format. Use `--android-gzip-pack` with `--skip-upload --skip-deploy` to
+exercise generation and staging in a local build.
+
+`/android/image.json` and `/android/image-cache.json` live in the Pages
+deployment. The content-addressed TAR, index, and pack URLs in R2 stay
+usable by running clients across website upgrades.
 
 **Release gating:** the workflow retains the existing prohibition on
 qualification builds and debug probes. An image verification or deployment

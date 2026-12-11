@@ -77,8 +77,6 @@ upload before publishing their sidecar; keep the original TARs for fallback.
 The route serves pack bytes with `application/octet-stream`,
 `Cache-Control: ... no-transform`, no HTTP Content-Encoding, and the exact
 compressed-byte range. Test actual CDN Range behavior before adopting it.
-This does not enable pack generation for the separate Android release
-pipeline by default.
 
 ## Andish Android-only deployment
 
@@ -92,7 +90,7 @@ python3 Podish.Browser/scripts/deploy_pages.py \
   --project-name andish --r2-bucket andish \
   --publish-dir artifacts/browser-publish/wwwroot \
   --android-release-dir artifacts/andish-images \
-  --android-bundle-out artifacts/andish-browser \
+  --android-bundle-out artifacts/andish-browser --android-gzip-pack \
   --skip-upload --skip-deploy
 ```
 
@@ -104,8 +102,12 @@ install the same boto3 version as CI and supply the bucket-scoped S3
 credentials. The Pages project receives two small manifest files and a static
 Android entry marker. `functions/android/{blobs,indexes,packs}/[[path]].ts` expose
 only the canonical content-addressed files under the configured
-`ANDROID_IMAGE_PREFIX`. No image bytes are compressed before R2 upload, so
-the existing TAR index offsets and Range reads remain valid. The legacy
+`ANDROID_IMAGE_PREFIX`. The Andish deploy workflow enables
+`--android-gzip-pack` for supporting Browser builds. It generates packs in
+temporary storage, uploads them alongside the original TARs and indexes,
+and publishes the matching sidecar. The exact raw TAR and its Range reads
+are available for fallback. The deployment gate compares the staged sidecar
+and verifies the first and last member of each pack. The legacy
 `/rootfs/*` route is disabled in an Android-only deployment.
 
 The Pages deployment's stable manifest always points to immutable objects;

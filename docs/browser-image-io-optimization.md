@@ -95,9 +95,10 @@ verify against the original raw block hash. Cache the original bytes under
 the original key. Missing/malformed/failed packs fall back to raw, and a
 failed pack is disabled for this session's blob. Clients lacking
 `DecompressionStream` still use raw. Keep the original TAR and publish the
-pack before the sidecar. No production CDN cache-hit or Android boot
-improvement is claimed; Android release image generation remains raw by
-default.
+pack before the sidecar. The Andish deploy workflow now generates and
+publishes packs for supporting Browser releases and verifies their Range
+responses and decoded hashes. The benchmark results below apply to Linux
+guests over the local shaped connection.
 
 The page cache stats distinguish `networkBytes` (verified logical raw
 metadata and block bytes) from `wireBlockBytes` (completed raw/packed block

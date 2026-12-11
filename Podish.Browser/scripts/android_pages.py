@@ -14,16 +14,17 @@ from pathlib import Path
 import re
 import shutil
 
-from build_image_cache_manifest import BLOCK_SIZE, describe, safe_path
+from build_image_cache_manifest import BLOCK_SIZE, describe, make_gzip_pack, safe_path
 
 PAGE_ASSET_LIMIT = 25 * 1024 * 1024
 
 
-def prepare_image(image_dir: Path) -> tuple[bytes, bytes, dict[str, tuple[Path, dict]]]:
+def prepare_image(image_dir: Path, *, pack_store: Path | None = None) -> tuple[bytes, bytes, dict[str, tuple[Path, dict]]]:
     """Return served manifest, cache sidecar, and content-addressed uploads.
 
     The caller must first verify the complete Android release bundle with the
     image pipeline's release verifier. Never upload diagnostic fixture files.
+    If provided, pack_store receives the generated packs outside that bundle.
     """
     image_dir = image_dir.resolve(strict=True)
     image_path = safe_path(image_dir, "image.json")
@@ -31,6 +32,7 @@ def prepare_image(image_dir: Path) -> tuple[bytes, bytes, dict[str, tuple[Path, 
     if image.get("Architecture") != "arm64" or not image.get("Layers"):
         raise ValueError("Expected a prepared Android ARM64 image store")
     objects = {}
+    packs = {}
     layers = []
     for layer in image["Layers"]:
         blob_path = safe_path(image_dir, layer["BlobPath"])
@@ -46,6 +48,12 @@ def prepare_image(image_dir: Path) -> tuple[bytes, bytes, dict[str, tuple[Path, 
         layer["BlobPath"], layer["IndexPath"] = blob_key, index_key
         objects[blob_key] = (blob_path, blob)
         objects[index_key] = (index_path, index)
+        if pack_store is not None:
+            if blob_key not in packs:
+                pack = make_gzip_pack(blob_path, pack_store, blob["blocks"])
+                packs[blob_key] = pack
+                objects[pack["path"]] = (pack_store / pack["path"], pack)
+            blob = {**blob, "pack": packs[blob_key]}
         layers.append({"blob": {"path": blob_key, **blob}, "index": {"path": index_key, **index}})
     manifest = (json.dumps(image, indent=2) + "\n").encode()
     sidecar = (json.dumps({
@@ -162,9 +170,12 @@ def upload_objects(*, bucket: str, prefix: str, objects: dict,
         if verify_only:
             raise ValueError(f"Missing Android image object: {key}")
         print(f"+ Upload Android image object: {key} ({record['size']} bytes)")
+        cache_control = "public, max-age=31536000, immutable"
+        if key.endswith(".gzpack"):
+            cache_control += ", no-transform"
         client.upload_file(str(path), bucket, key, ExtraArgs={
             "ContentType": "application/json" if key.endswith(".json") else "application/octet-stream",
-            "CacheControl": "public, max-age=31536000, immutable",
+            "CacheControl": cache_control,
             "Metadata": {"sha256": record["sha256"]},
         }, Config=config)
         if not matches(client.head_object(Bucket=bucket, Key=key)):
