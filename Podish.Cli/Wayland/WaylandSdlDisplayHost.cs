@@ -23,6 +23,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
     private PhysicalPresentBatch? _scanoutPresentation;
     private readonly WaylandUiTheme _theme;
     private readonly bool _enableGles;
+    private readonly bool _immersive;
     private readonly string? _compositorLibraryPath;
     private readonly List<ulong> _zOrder = [];
     private SdlDisplayBackend? _backend;
@@ -43,6 +44,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
     {
         _loggerFactory = loggerFactory;
         _desktopOptions = desktopOptions;
+        _immersive = compositorLibraryPath == null && Environment.GetEnvironmentVariable("PODISH_WAYLAND_IMMERSIVE") == "1";
         _enableGles = enableGles;
         _compositorLibraryPath = compositorLibraryPath;
         _theme = desktopOptions.Theme;
@@ -111,8 +113,9 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
                 : title,
             DisplayVSyncMode.Disabled,
             AllowHighDpi: true,
-            Resizable: false,
-            Hidden: true));
+            Resizable: _immersive,
+            Hidden: true,
+            Fullscreen: _immersive));
         _output = output;
         var pixels = output.GetPixelSize();
         double displayScale = Math.Min((double)pixels.Width / output.Width, (double)pixels.Height / output.Height);
@@ -126,7 +129,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         {
             Scanout = new VirtualDrmScanout(ToPixels(logical.Width), ToPixels(logical.Height));
             output.ResizeNativeEglWindow();
-            _renderer = AngleDisplayRenderer.Create(output.KmsWindow, Scanout, logical, _enableGles, _logger);
+            _renderer = AngleDisplayRenderer.Create(output.KmsWindow, Scanout, logical, _enableGles, _logger, _immersive);
         }
         _output.StopTextInput();
         output.Show();
@@ -155,6 +158,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
 
     private void FitPreviewToScanout()
     {
+        if (_immersive) return;
         var output = _output!;
         var drawable = output.GetPixelSize();
         if (drawable.Width <= 0 || drawable.Height <= 0)
@@ -285,11 +289,14 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         if (events.Count == 0 || width <= 0 || height <= 0 || (width == _desktopOptions.Width && height == _desktopOptions.Height))
             return events;
 
+        var bounds = _immersive
+            ? new DisplaySize(_desktopOptions.Width, _desktopOptions.Height).FitInside(new DisplaySize(width, height))
+            : new DisplayRect(0, 0, width, height);
         return events.Select(input => input.Kind is DisplayInputEventKind.PointerMotion or DisplayInputEventKind.PointerButton
             ? input with
             {
-                X = ScaleCoordinate(input.X, _desktopOptions.Width, width),
-                Y = ScaleCoordinate(input.Y, _desktopOptions.Height, height)
+                X = input.X < bounds.X ? -1 : ScaleCoordinate(input.X - bounds.X, _desktopOptions.Width, bounds.Width),
+                Y = input.Y < bounds.Y ? -1 : ScaleCoordinate(input.Y - bounds.Y, _desktopOptions.Height, bounds.Height)
             }
             : input).ToArray();
     }

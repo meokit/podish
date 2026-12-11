@@ -1,71 +1,106 @@
-import {desktopTouchHandlers} from './desktop-touch.js'
 import {useEffect, useRef, useState} from 'react'
-import {defaultDevice, defaultBrowserHwTimeoutMultiplier, effectiveDataQuotaBytes, policy, readLibrary, runtimeBlocker, saveLibrary, validateDevice, withDataVolumeId} from './android-device-config.js'
+import {desktopTouchHandlers} from './desktop-touch.js'
+import {defaultDevice, defaultBrowserHwTimeoutMultiplier, effectiveDataQuotaBytes, policy, readPreferences, runtimeBlocker, savePreferences, validateDevice, withDataVolumeId} from './android-device-config.js'
+import {resetAndroidData} from './android-data-reset.js'
 import {createPodishWorkerClient} from './worker-client.js'
-import {formatExitNotice, parseExitPacket} from './exit-notice.js'
+import {EXIT_CLOSED, formatExitNotice, parseExitPacket} from './exit-notice.js'
 import {useTailnetQualification, TailnetQualificationPanel} from './tailscale-qualification.jsx'
 
 const activeStates = new Set(['preparing', 'loading', 'waiting', 'display', 'stopping'])
 const statusNames = {
-    idle: 'Not running', preparing: 'Preparing runtime', loading: 'Loading image',
-    waiting: 'Session started · waiting for display', display: 'First frame received',
-    stopping: 'Stopping session', stopped: 'Stopped', cancelled: 'Cancelled',
-    failed: 'Session failed', exited: 'Session exited'
-}
-const maxLogLength = 48000
-
-function DeviceIcon({portrait = false}) {
-    return <svg width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-        <rect x={portrait ? 10 : 4} y={portrait ? 3 : 9} width={portrait ? 16 : 28} height={portrait ? 30 : 18} rx="5" stroke="currentColor" strokeWidth="1.7"/>
-        <path d={portrait ? 'M16 28h4' : 'M14 23h8'} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"/>
-        <circle cx="18" cy={portrait ? 14 : 15} r="3" fill="currentColor" opacity=".65"/>
-    </svg>
+    idle: 'Ready to start', preparing: 'Preparing runtime', loading: 'Loading Android',
+    waiting: 'Starting Android', display: 'First frame received', stopping: 'Stopping Android',
+    stopped: 'Stopped', cancelled: 'Cancelled', failed: 'Session failed', exited: 'Session exited'
 }
 
 function loadInitial() {
-    try { return {items: readLibrary(globalThis.localStorage), error: ''} }
-    catch (error) { return {items: [], error: `Saved profiles could not be read: ${error.message}. Export any new profile before leaving this page.`} }
+    const orientation = globalThis.matchMedia?.('(max-width: 700px) and (orientation: portrait)').matches ? 'portrait' : 'landscape'
+    try {
+        const device = readPreferences(localStorage, undefined, orientation)
+        return {device: {...device, browserHostNavigation: device.browserHostNavigation ?? true}, error: ''}
+    }
+    catch (error) {
+        return {device: withDataVolumeId({...defaultDevice(), orientation, browserHostNavigation: true}, 'andish-' + (globalThis.crypto?.randomUUID?.() ?? Date.now())),
+            error: `Saved settings could not be read: ${error.message}`}
+    }
 }
 
-function saveDownload(device) {
-    const link = document.createElement('a')
-    const url = URL.createObjectURL(new Blob([JSON.stringify(device, null, 2) + '\n'], {type: 'application/json'}))
-    link.href = url
-    link.download = 'podish-android-device.json'
-    link.click()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
+function Icon({name}) {
+    return <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        {name === 'back' && <path d="m15 5-11 7 11 7Z"/>}
+        {name === 'home' && <circle cx="12" cy="12" r="7"/>}
+        {name === 'recents' && <rect x="5" y="5" width="14" height="14" rx="2"/>}
+        {name === 'settings' && <><path d="m10 3-.5 2.4-2 .9-2.1-1.3-2 3.5 1.9 1.7v2.3l-1.9 1.7 2 3.5 2.1-1.3 2 .9.5 2.4h4l.5-2.4 2-.9 2.1 1.3 2-3.5-1.9-1.7v-2.3l1.9-1.7-2-3.5-2.1 1.3-2-.9L14 3Z"/><circle cx="12" cy="11.3" r="3"/></>}
+        {name === 'device' && <><rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 19h2"/></>}
+    </svg>
+}
+
+function Preferences({draft, onChange, disabled, advanced = true}) {
+    const update = (field, value) => onChange({...draft, [field]: value})
+    return <fieldset className="android-config" disabled={disabled}>
+        <label>Screen orientation
+            <select value={draft.orientation} onChange={e => update('orientation', e.target.value)}>
+                {Object.keys(policy.orientations).map(key => <option key={key} value={key}>{key === 'landscape' ? 'Landscape' : 'Portrait'}</option>)}
+            </select>
+        </label>
+        <label>Memory
+            <select value={draft.memoryMiB} onChange={e => update('memoryMiB', Number(e.target.value))}>
+                {policy.memoryMiB.map(value => <option key={value} value={value}>{value / 1024} GiB{value === 1536 ? ' (recommended)' : ''}</option>)}
+            </select>
+        </label>
+        {advanced && <details className="android-advanced">
+            <summary>Advanced settings</summary>
+            <label>Prepared image path<input value={draft.imagePath} maxLength={512} spellCheck={false} onChange={e => update('imagePath', e.target.value)}/></label>
+            <label>Persistent data volume ID<input value={draft.dataVolumeId ?? ''} maxLength={80} spellCheck={false} onChange={e => onChange(withDataVolumeId(draft, e.target.value))} placeholder="Empty = temporary session"/></label>
+            {draft.dataVolumeId && <label>Data quota (bytes, 0 = unlimited)<input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER} value={effectiveDataQuotaBytes(draft)} onChange={e => update('dataQuotaBytes', Number(e.target.value))}/></label>}
+            <label className="android-toggle"><input type="checkbox" checked={!draft.browserHostNavigation} onChange={e => update('browserHostNavigation', !e.target.checked)}/> Show Android's own navigation bar</label>
+            <label>Requested frame rate<select value={draft.fps} onChange={e => update('fps', Number(e.target.value))}>{policy.fps.map(value => <option key={value} value={value}>{value} fps</option>)}</select></label>
+            <label>External storage mode<select value={draft.externalStorage ?? 'guest'} onChange={e => update('externalStorage', e.target.value)}><option value="guest">Guest default</option><option value="bind">Direct bind (patched vold)</option><option value="fuse">FUSE (patched vold)</option></select></label>
+            <label>Framework timeout multiplier<select value={draft.browserHwTimeoutMultiplier ?? defaultBrowserHwTimeoutMultiplier} onChange={e => update('browserHwTimeoutMultiplier', Number(e.target.value))}>{policy.hwTimeoutMultipliers.map(value => <option key={value} value={value}>{value}×</option>)}</select></label>
+        </details>}
+    </fieldset>
+}
+
+function SettingsDialog({children, onClose}) {
+    const ref = useRef(null)
+    useEffect(() => {
+        const dialog = ref.current
+        dialog.showModal()
+        return () => dialog.close()
+    }, [])
+    return <dialog ref={ref} className="android-dialog" aria-label="Emulator settings" onCancel={e => {e.preventDefault(); onClose()}}>
+        <div className="android-dialog-heading"><h2>Settings</h2><button type="button" className="android-secondary" onClick={onClose}>Done</button></div>
+        {children}
+    </dialog>
 }
 
 export default function AndroidDevices({dedicatedAndroid = false}) {
     const [initial] = useState(loadInitial)
-    const [items, setItems] = useState(initial.items)
-    const [selected, setSelected] = useState(initial.items[0]?.id ?? null)
-    const [draft, setDraft] = useState(initial.items[0]?.device ?? null)
+    const [draft, setDraft] = useState(initial.device)
     const [storageError, setStorageError] = useState(initial.error)
     const [notice, setNotice] = useState('')
     const [status, setStatus] = useState('idle')
     const [frameSeen, setFrameSeen] = useState(false)
     const [detail, setDetail] = useState('')
     const [log, setLog] = useState('')
-    const [showLog, setShowLog] = useState(false)
-    const [network, setNetwork] = useState(false)
+    const [settingsDraft, setSettingsDraft] = useState(null)
+    const [resetting, setResetting] = useState(false)
     const canvas = useRef(null)
     const desktopPointer = useRef(null)
     const current = useRef(null)
+    const resetInProgress = useRef(false)
     const logBuffer = useRef('')
     const logTimer = useRef(null)
-    const importInput = useRef(null)
+    const tailnet = useTailnetQualification(new URLSearchParams(location.search).get('tailnet-qualification') === '1')
     const busy = activeStates.has(status)
-    const tailnet = useTailnetQualification(new URLSearchParams(globalThis.location.search).get('tailnet-qualification') === '1')
-    const saved = items.find(item => item.id === selected)?.device
-    const dirty = Boolean(draft && (!saved || JSON.stringify(saved) !== JSON.stringify(draft)))
-    const invalid = draft ? validateDevice(draft) : ''
-    const displayVisible = status === 'display' || (status === 'stopping' && frameSeen)
+    const invalid = validateDevice(draft)
+    const displayVisible = frameSeen && busy
     const blocker = runtimeBlocker()
-    const dimensions = policy.orientations[draft?.orientation] || policy.orientations.landscape
+    const dimensions = policy.orientations[draft.orientation] || policy.orientations.landscape
+    const brand = dedicatedAndroid ? 'Andish' : 'Podish'
 
     function appendLog(message) {
-        logBuffer.current = (logBuffer.current + message).slice(-maxLogLength)
+        logBuffer.current = (logBuffer.current + message).slice(-48000)
         if (logTimer.current === null)
             logTimer.current = setTimeout(() => {
                 logTimer.current = null
@@ -73,16 +108,40 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
             }, 250)
     }
 
-    function finish(session, state, message) {
+    async function resetVolume(id) {
+        if (resetInProgress.current) return
+        resetInProgress.current = true
+        setResetting(true)
+        setNotice('')
+        try {
+            await resetAndroidData(id)
+            setNotice('Android data reset. The next launch will start fresh.')
+        } catch (error) {
+            setNotice(`Data reset failed: ${error.message}`)
+        } finally {
+            resetInProgress.current = false
+            setResetting(false)
+        }
+    }
+
+    function finish(session, state, message, cleanStop = false) {
         if (current.current !== session) return
         current.current = null
         clearTimeout(session.stopTimer)
         session.client?.terminate()
         tailnet.guestEnded()
-        setNetwork(false)
+        desktopPointer.current = null
+        setSettingsDraft(null)
+        setFrameSeen(false)
         setStatus(state)
         setDetail(message)
         appendLog(`\n[Podish] ${message}\n`)
+        if (session.resetVolume) void resetVolume(session.resetVolume)
+        else if (session.restart) {
+            setDraft(session.restart)
+            // A failed close must not automatically reopen uncertain storage.
+            if (cleanStop && !tailnet.enabled) void start(session.restart)
+        }
     }
 
     useEffect(() => {
@@ -103,101 +162,34 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
     }, [])
 
     useEffect(() => {
-        if (!busy && !dirty) return
+        if (!busy && !resetting) return
         const warn = event => {
             event.preventDefault()
             event.returnValue = ''
         }
         globalThis.addEventListener('beforeunload', warn)
         return () => globalThis.removeEventListener('beforeunload', warn)
-    }, [busy, dirty])
+    }, [busy, resetting])
 
-    function clearSession() {
-        desktopPointer.current = null
-        setFrameSeen(false)
-        setStatus('idle')
-        setDetail('')
-        setNotice('')
-        setLog('')
-        logBuffer.current = ''
-    }
-
-    function mayDiscard() {
-        return !dirty || globalThis.confirm('Discard unsaved device changes?')
-    }
-
-    function selectDevice(item) {
-        if (busy || !mayDiscard()) return
-        setSelected(item.id)
-        setDraft({...item.device})
-        clearSession()
-    }
-
-    function createDevice(imported) {
-        if (busy || !mayDiscard()) return
-        if (items.length >= 40) {
-            setNotice('The local library has reached its 40-profile limit.')
-            return
-        }
-        setSelected(null)
-        setDraft(imported ?? defaultDevice())
-        clearSession()
-    }
-
-    function saveDevice() {
-        if (!draft || invalid || busy) return
-        if (!selected && items.length >= 40) return
-        const id = selected ?? (globalThis.crypto?.randomUUID?.() || `local-${Date.now()}-${Math.random().toString(36).slice(2)}`)
-        const updated = selected
-            ? items.map(item => item.id === selected ? {id, device: {...draft}} : item)
-            : [...items, {id, device: {...draft}}]
+    async function start(profile = draft) {
+        if (validateDevice(profile) || blocker || current.current || resetInProgress.current || tailnet.blocksStart) return
         try {
-            if (initial.error) throw new Error('The unreadable library was left untouched.')
-            saveLibrary(globalThis.localStorage, updated)
+            savePreferences(localStorage, profile)
             setStorageError('')
         } catch (error) {
-            setStorageError(`Local storage unavailable: ${error.message}. This profile is only kept in this tab; export it to retain it.`)
+            setStorageError(`Settings could not be saved: ${error.message}. Allow local storage before starting.`)
+            return
         }
-        setItems(updated)
-        setSelected(id)
-        setNotice('Settings saved. They apply at the next start.')
-    }
-
-    function removeDevice() {
-        if (busy || !selected || !globalThis.confirm('Remove this saved profile? No guest image files will be deleted.')) return
-        const updated = items.filter(item => item.id !== selected)
-        try {
-            if (initial.error) throw new Error('The unreadable library was left untouched.')
-            saveLibrary(globalThis.localStorage, updated); setStorageError('')
-        }
-        catch (error) { setStorageError(`Could not update local storage: ${error.message}`) }
-        setItems(updated)
-        setSelected(updated[0]?.id ?? null)
-        setDraft(updated[0]?.device ?? null)
-        clearSession()
-    }
-
-    async function importDevice(file) {
-        if (!file || busy) return
-        try {
-            if (file.size > 4096) throw new Error('Profile exceeds 4 KiB.')
-            const imported = JSON.parse(await file.text())
-            const error = validateDevice(imported)
-            if (error) throw new Error(error)
-            createDevice(imported)
-        } catch (error) { setNotice(`Import failed: ${error.message}`) }
-    }
-
-    async function start() {
-        if (!draft || invalid || busy || dirty || blocker || current.current || tailnet.blocksStart) return
-        const session = {client: null, stage: 'preparing', stopTimer: null}
+        setDraft(profile)
+        const session = {client: null, stage: 'preparing', stopTimer: null, resetVolume: null, restart: null}
         current.current = session
         desktopPointer.current = null
         logBuffer.current = ''
         setLog('')
         setNotice('')
-        setDetail(draft.dataVolumeId ? 'Starting with persistent /data.' : 'Starting a new, temporary guest.')
+        setDetail('Preparing Android…')
         setFrameSeen(false)
+        setSettingsDraft(null)
         setStatus('preparing')
         try {
             const client = tailnet.takeClient() ?? createPodishWorkerClient()
@@ -210,151 +202,133 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
             client.onLog((level, message) => {
                 if (current.current === session && level >= 2) appendLog(message + '\n')
             })
-            client.onNetworkActivityChange(value => {
-                if (current.current === session) setNetwork(value)
-            })
             client.onControl(payload => {
                 const packet = parseExitPacket(payload)
                 if (!packet) return
                 finish(session, session.stage === 'stopping' ? 'stopped' : packet.code === 0 ? 'exited' : 'failed',
                     formatExitNotice({
-                        code: packet.code,
-                        hasVolume: Boolean(draft.dataVolumeId),
-                        storageStatus: packet.storageStatus,
-                        storageMessage: packet.storageMessage
-                    }))
+                        code: packet.code, hasVolume: Boolean(profile.dataVolumeId),
+                        storageStatus: packet.storageStatus, storageMessage: packet.storageMessage
+                    }), session.stage === 'stopping' && (!profile.dataVolumeId || packet.storageStatus === EXIT_CLOSED))
             })
             client.onFrame(({width, height}) => {
                 if (current.current !== session || session.stage === 'stopping') return
                 session.stage = 'display'
                 setFrameSeen(true)
                 setStatus('display')
-                setDetail(`Observed a ${width} × ${height} Wayland frame. Android boot completion and input are not verified.`)
+                setDetail('')
                 appendLog(`\n[Podish] First display frame: ${width} × ${height}\n`)
             })
             await client.ready
             if (current.current !== session) return
             session.stage = 'loading'
             setStatus('loading')
-            setDetail('Reading prepared image metadata and indexes…')
-            const imageUrl = new URL(draft.imagePath, globalThis.location.origin)
-            if (imageUrl.origin !== globalThis.location.origin) throw new Error('Image must be same-origin.')
+            setDetail('Reading the Android image…')
+            const imageUrl = new URL(profile.imagePath, location.origin)
+            if (imageUrl.origin !== location.origin) throw new Error('Image must be same-origin.')
             client.attachDesktop(canvas.current)
-            const result = JSON.parse(await client.invoke('StartAndroidDevice', [imageUrl.href, JSON.stringify(draft), 24, 80]))
+            const result = JSON.parse(await client.invoke('StartAndroidDevice', [imageUrl.href, JSON.stringify(profile), 24, 80]))
             if (current.current !== session) return
             if (!result.ok) throw new Error(result.error || 'Image could not be started.')
             session.stage = 'waiting'
             setStatus('waiting')
-            setDetail('Guest session created. Android cold boot can take several minutes.')
+            setDetail('First boot may take several minutes.')
             appendLog(`[Podish] Session ${result.containerId} created; waiting for frames.\n`)
-            // Preserve the legacy console's initial resize/wake notification.
             void client.writeResize(24, 80)
             client.startRunLoop()
         } catch (error) { finish(session, 'failed', String(error.message || error)) }
     }
 
-    function stop() {
+    function stop(resetId = null, restart = null) {
         const session = current.current
         if (!session || session.stage === 'stopping') return
-        if (!globalThis.confirm(draft.dataVolumeId ? 'Stop this session? Persistent /data will be retained.' : 'Stop this temporary session? Guest changes will be discarded.')) return
+        session.resetVolume = resetId
+        session.restart = restart
         if (session.stage === 'preparing' || session.stage === 'loading') {
-            finish(session, 'cancelled', 'Preparation cancelled; worker released.')
+            finish(session, 'cancelled', 'Launch cancelled.')
             return
         }
         session.stage = 'stopping'
         setStatus('stopping')
-        setDetail('Requesting guest stop…')
-        // The worker closes storage before it posts the terminal packet, and that
-        // can take longer than the old five seconds. Wait longer than the worker's
-        // worst case (5 s ring retry + close), and only kill when no terminal came.
-        session.stopTimer = setTimeout(() => finish(session, 'stopped', draft.dataVolumeId
-            ? 'Stop did not acknowledge and the terminal event was not delivered; worker terminated. Persistent data may require recovery.'
-            : 'Stop did not acknowledge and the terminal event was not delivered; worker terminated. Temporary guest data discarded.'), 15000)
-        void session.client.stopSession().catch(() => finish(session, 'stopped', draft.dataVolumeId ? 'Worker terminated. Persistent data may require recovery.' : 'Worker terminated. Temporary guest data discarded.'))
+        setDetail('Closing Android and its data volume…')
+        // Wait for the worker's storage-close terminal packet before releasing
+        // it. The reset worker independently refuses any still-leased volume.
+        session.stopTimer = setTimeout(() => finish(session, 'stopped', 'Worker did not acknowledge stop; persistent data may require recovery.'), 15000)
+        void session.client.stopSession().catch(() => finish(session, 'stopped', 'Worker terminated; persistent data may require recovery.'))
     }
 
-    const update = (field, value) => setDraft(previous => ({...previous, [field]: value}))
+    function requestReset() {
+        const id = draft.dataVolumeId
+        if (!id || invalid || resetting || status === 'stopping') return
+        if (!globalThis.confirm(`Permanently erase all Android apps, files and settings in “${id}”? This cannot be undone.`)) return
+        if (current.current) stop(id)
+        else void resetVolume(id)
+    }
 
-    return <div className="android-app">
-        <header className="android-header">
-            <div className="android-brand"><span className="android-mark" aria-hidden="true">{dedicatedAndroid ? 'A' : 'P'}</span><div><strong>{dedicatedAndroid ? 'Andish' : 'Podish'}</strong><small>ANDROID WORKSPACE</small></div></div>
-            <div className="android-header-right"><span className="android-tag"><span className="android-dot"/> Preview</span>{!dedicatedAndroid && <a href="/" onClick={event => {
-                if ((busy || dirty) && !globalThis.confirm('Leave this workspace? Active guest and unsaved changes will be discarded.')) event.preventDefault()
-            }}>Linux console ↗</a>}</div>
-        </header>
-        <div className="android-workspace">
-            <aside className="android-library">
-                <div className="android-library-head"><div><span className="android-kicker">LIBRARY</span><h2>Devices <span>{items.length}</span></h2></div><button type="button" className="android-icon-button" title="Create device" aria-label="Create device" disabled={busy || items.length >= 40} onClick={() => createDevice()}>+</button></div>
-                <div className="android-device-list">
-                    {items.map(item => <button type="button" key={item.id} disabled={busy} aria-pressed={selected === item.id}
-                        onClick={() => selectDevice(item)} className={`android-device-item ${selected === item.id ? 'selected' : ''}`}>
-                        <span className="android-device-icon"><DeviceIcon portrait={item.device.orientation === 'portrait'}/></span><span className="android-device-text"><strong>{item.device.name}</strong><small>Android 13 · ARM64</small></span>
-                        {selected === item.id && <span className={`android-dot ${busy ? 'running' : ''}`}/>}
-                    </button>)}
-                    {!selected && draft && <div className="android-device-item selected"><span className="android-device-icon"><DeviceIcon/></span><span className="android-device-text"><strong>New device</strong><small>Unsaved profile</small></span></div>}
-                    {!items.length && !draft && <p className="android-empty-list">Your saved profiles appear here.</p>}
-                </div>
-                <button type="button" className="android-secondary android-import" disabled={busy || items.length >= 40} onClick={() => importInput.current.click()}>Import profile <span>↗</span></button>
-                <input ref={importInput} type="file" accept=".json,application/json" hidden onChange={event => {void importDevice(event.target.files?.[0]); event.target.value = ''}}/>
-                <div className="android-library-footer"><span className="android-kicker">LOCAL WORKSPACE</span><p>Profiles stay in this browser. Persistent /data is optional.</p></div>
-            </aside>
-            <main className="android-main">
-                {(storageError || notice) && <div className={`android-notice ${storageError ? 'warning' : ''}`} role="status">{storageError || notice}</div>}
-                {!draft ? <section className="android-welcome">
-                    <span className="android-kicker">ANDROID 13 / API 33</span>
-                    <div className="android-welcome-icon"><DeviceIcon/></div>
-                    <h1>Make room for<br/>a little Android.</h1>
-                    <p>Create a lightweight device profile for a prepared ARM64 image. Start a local software-rendered session when you’re ready.</p>
-                    <button className="android-primary" type="button" onClick={() => createDevice()}>+ Create your first device</button>
-                    <small>Preview · experimental single touch · no APK installation yet</small>
-                </section> : <>
-                    <div className="android-main-heading"><div><div className="android-kicker">DEVICE / ANDROID 13</div><h1>{draft.name || 'New device'}</h1><p>ARM64 · Software graphics · {draft.dataVolumeId ? 'Persistent storage' : 'Temporary storage'}</p></div>
-                        <div className="android-heading-actions"><button type="button" className="android-secondary" disabled={busy || Boolean(invalid)} onClick={() => saveDownload(draft)}>Export JSON</button>
-                            {selected && <button type="button" className="android-text-button" disabled={busy} onClick={removeDevice}>Remove</button>}</div></div>
-                    <div className="android-device-grid">
-                        <section className="android-panel android-preview">
-                            <div className="android-panel-head"><div><span className="android-kicker">SESSION</span><h2>Display</h2></div><span className={`android-status ${status}`} role="status"><span className="android-dot"/>{statusNames[status]}</span></div>
-                            <div className="android-screen-zone">
-                                <div className={`android-screen ${draft.orientation === 'portrait' ? 'android-portrait' : ''}`} style={{aspectRatio: `${dimensions.width} / ${dimensions.height}`}}>
-                                    <canvas ref={canvas} width={dimensions.width} height={dimensions.height} aria-label="Android guest display" {...desktopTouchHandlers(desktopPointer, (x, y, pressed) => current.current?.client?.writeTouch(x, y, pressed), () => current.current?.stage === 'display')} className={displayVisible ? '' : 'android-canvas-hidden'}/>
-                                    {!displayVisible && <div className="android-screen-message"><DeviceIcon portrait={draft.orientation === 'portrait'}/><strong>{busy ? 'Waiting for guest frames' : 'Display offline'}</strong><small>{dimensions.width} × {dimensions.height} · {policy.dpi} dpi</small></div>}
-                                </div>
-                            </div>
-                            <div className="android-session-detail" role="status">{detail || 'Start a saved device to view actual guest frames.'}{network && <span className="android-network"> · Streaming image</span>}</div>
-                            <div className="android-session-actions">
-                                {busy ? <button type="button" className="android-stop" disabled={status === 'stopping'} onClick={stop}>{status === 'preparing' || status === 'loading' ? 'Cancel launch' : 'Stop session'}</button> :
-                                    <button type="button" className="android-primary" disabled={Boolean(invalid || dirty || blocker || tailnet.blocksStart)} onClick={() => void start()}><span aria-hidden="true">▶</span> Start device</button>}
-                                <button type="button" className="android-secondary" aria-expanded={showLog} onClick={() => setShowLog(value => !value)}>{showLog ? 'Hide diagnostics' : 'Diagnostics'}</button>
-                            </div>
-                            {blocker && <p className="android-warning">{blocker}</p>}
-                            {!busy && dirty && <p className="android-hint">Save this profile before starting.</p>}
-                        </section>
-                        <section className="android-panel android-config">
-                            <div className="android-panel-head"><div><span className="android-kicker">PROFILE</span><h2>Device settings</h2></div><span className="android-mini-tag">{busy ? 'Locked' : dirty ? 'Unsaved' : 'Saved'}</span></div>
-                            <fieldset disabled={busy}>
-                                <label>Device name<input value={draft.name} maxLength={60} onChange={event => update('name', event.target.value)}/></label>
-                                <label>Prepared image path<input value={draft.imagePath} maxLength={512} onChange={event => update('imagePath', event.target.value)} spellCheck={false} autoComplete="off" placeholder="/android/image.json"/></label>
-                                <p className="android-hint">Same-origin image.json with Android 13 software Wayland HWC. <a href="https://github.com/meokit/podish" target="_blank" rel="noreferrer">Build source ↗</a></p>
-                                <div className="android-field"><span>Guest memory budget</span><div className="android-segments">{policy.memoryMiB.map(value => <button type="button" key={value} aria-pressed={draft.memoryMiB === value} onClick={() => update('memoryMiB', value)}>{value / 1024} GiB</button>)}</div><p className="android-hint">1.5 GiB reference. Other budgets are experimental; not total host memory.</p></div>
-                                <div className="android-field"><span>Screen orientation</span><div className="android-segments">{Object.entries(policy.orientations).map(([key, size]) => <button type="button" key={key} aria-pressed={draft.orientation === key} onClick={() => update('orientation', key)}><span>{key === 'landscape' ? 'Landscape' : 'Portrait'}</span><small>{size.width} × {size.height}</small></button>)}</div></div>
-                                <label>Persistent data volume ID<input value={draft.dataVolumeId ?? ''} maxLength={80} spellCheck={false} autoComplete="off" onChange={event => setDraft(value => withDataVolumeId(value, event.target.value))} placeholder="Optional · per-device ID"/></label>
-                                {draft.dataVolumeId && <label>Data quota (bytes, 0 = unlimited)<input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER} value={effectiveDataQuotaBytes(draft)} onChange={event => update('dataQuotaBytes', Number(event.target.value))}/></label>}
-                                <p className="android-hint">Persistent mode uses an immutable prepared image and a separate OPFS SilkFS /data. The default 4 GiB logical quota is independent of guest memory and does not reserve browser disk space. Choose a unique ID per device; reusing an ID reopens that volume.</p>
-                                {draft.dataVolumeId ? effectiveDataQuotaBytes(draft) === 0 &&
-                                    <p className="android-hint">An unlimited volume has no logical capacity limit; available space is unknown to the guest. Use a finite quota for Android package installation.</p> :
-                                    <p className="android-hint">Temporary storage shares the guest memory budget. For large APKs and retained app data, choose persistent storage.</p>}
-                                <label>External storage mode<select value={draft.externalStorage ?? 'guest'} onChange={event => update('externalStorage', event.target.value)}><option value="guest">Guest default</option><option value="bind">Direct bind (patched vold)</option><option value="fuse">FUSE (patched vold)</option></select></label>
-                                <details className="android-advanced"><summary>Advanced preferences</summary><div className="android-field"><span>Requested frame rate</span><div className="android-segments">{policy.fps.map(value => <button type="button" key={value} aria-pressed={draft.fps === value} onClick={() => update('fps', value)}>{value} fps</button>)}</div><p className="android-hint">Guest boot property, not measured FPS.</p></div><label>Framework timeout multiplier<select value={draft.browserHwTimeoutMultiplier ?? defaultBrowserHwTimeoutMultiplier} onChange={event => update('browserHwTimeoutMultiplier', Number(event.target.value))}>{policy.hwTimeoutMultipliers.map(value => <option key={value} value={value}>{value}×{value === defaultBrowserHwTimeoutMultiplier ? ' (default)' : value === 1 ? ' (unscaled)' : ''}</option>)}</select></label><p className="android-hint">Browser only. Applied on the next Android boot.</p></details>
-                            </fieldset>
-                            {invalid && <p className="android-warning" role="alert">{invalid}</p>}
-                            <button type="button" className="android-save" disabled={busy || Boolean(invalid) || !dirty} onClick={saveDevice}>{selected ? 'Save changes' : 'Save device'}</button>
-                        </section>
-                    </div>
-                    <section className="android-capabilities"><div><span className="android-kicker">MANAGED BY PODISH</span><h2>Runtime profile</h2></div><dl><div><dt>Processor</dt><dd>1 vCPU · Exact Wasm profile</dd></div><div><dt>Graphics</dt><dd>Software / Wayland SHM</dd></div><div><dt>Storage</dt><dd>{draft.dataVolumeId ? 'Read-only root + SilkFS /data' : 'Temporary tmpfs'}</dd></div><div><dt>Network</dt><dd>{['ready', 'attached'].includes(tailnet.view.phase) ? 'Live Tailnet (qualification)' : 'Browser host bridge'}</dd></div></dl><p>Single-touch input is experimental. Audio, APK installation, and pause are not available in this preview. Hardware graphics remain experimental.</p></section>
-                    <TailnetQualificationPanel tailnet={tailnet} busy={busy}/>
-                    {showLog && <section className="android-panel android-diagnostics"><div className="android-panel-head"><div><span className="android-kicker">LOCAL LOGS</span><h2>Boot diagnostics</h2></div><button type="button" className="android-secondary" disabled={!log || !navigator.clipboard} onClick={() => void navigator.clipboard.writeText(log).then(() => setNotice('Diagnostics copied. Review for private paths before sharing.'), error => setNotice(`Copy failed: ${error.message}`))}>Copy output</button></div><pre>{log || 'No boot output yet.'}</pre><p className="android-hint">Last 48,000 characters; not saved or uploaded. Engine output may include image paths.</p></section>}
-                </>}
-            </main>
-        </div>
-    </div>
+    function openSettings() {
+        const pointer = desktopPointer.current
+        desktopPointer.current = null
+        if (pointer) current.current?.client?.writeTouch(pointer.x, pointer.y, false)
+        setSettingsDraft({...draft})
+    }
+
+    const changed = settingsDraft && JSON.stringify(settingsDraft) !== JSON.stringify(draft)
+    function applySettings() {
+        if (!changed || validateDevice(settingsDraft) || status === 'stopping') return
+        if (!draft.dataVolumeId && !globalThis.confirm('Restart Android? Temporary guest data will be lost.')) return
+        // Persist the explicitly applied choice even if the guest stop fails.
+        try {
+            savePreferences(localStorage, settingsDraft)
+        } catch (error) {
+            setStorageError(`Settings could not be saved: ${error.message}`)
+            return
+        }
+        stop(null, settingsDraft)
+    }
+
+    const diagnostics = <details className="android-diagnostics"><summary>Diagnostics</summary><pre>{log || 'No boot output yet.'}</pre></details>
+    const resetButton = <button type="button" className="android-danger" disabled={!draft.dataVolumeId || Boolean(invalid) || resetting || status === 'stopping'} onClick={requestReset}>{resetting ? 'Resetting data…' : 'Reset Android data'}</button>
+
+    return <main className={`android-app${busy ? ' android-running' : ''}`}>
+        {!busy && <div className="android-welcome">
+            <div className="android-card">
+                <div className="android-welcome-icon"><Icon name="device"/></div>
+                <div className="android-intro"><h1>Welcome to {brand}</h1><p>Android 13, right in your browser.</p></div>
+                <Preferences draft={draft} onChange={setDraft} disabled={resetting}/>
+                <TailnetQualificationPanel tailnet={tailnet} busy={resetting}/>
+                {(invalid || blocker || storageError) && <p className="android-warning" role="alert">{invalid || blocker || storageError}</p>}
+                {notice && <p className="android-hint" role="status">{notice}</p>}
+                {status !== 'idle' && <p className="android-session-detail" role="status"><strong className="android-status">{statusNames[status]}</strong><br/>{detail}</p>}
+                <button type="button" className="android-primary" disabled={Boolean(invalid || blocker || resetting || tailnet.blocksStart)} onClick={() => void start()}>Start Android <span aria-hidden="true">→</span></button>
+                <div className="android-card-footer"><p className="android-hint">{draft.dataVolumeId ? 'Your apps and data are saved on this device.' : 'Temporary session · data is discarded on stop.'}</p>{resetButton}</div>
+                {status !== 'idle' && diagnostics}
+            </div>
+            {!dedicatedAndroid && <a className="android-linux-link" href="/">Linux console ↗</a>}
+        </div>}
+
+        {/* Keep the same canvas mounted through async startup and every settings sheet. */}
+        <section className="android-stage" hidden={!busy} aria-label="Android session">
+            <div className="android-display" style={{'--guest-aspect': dimensions.width / dimensions.height}}>
+                <canvas ref={canvas} width={dimensions.width} height={dimensions.height} aria-label="Android guest display" className={displayVisible ? '' : 'android-canvas-hidden'} {...desktopTouchHandlers(desktopPointer, (x, y, pressed) => current.current?.client?.writeTouch(x, y, pressed), () => current.current?.stage === 'display' && !settingsDraft)}/>
+                {busy && status !== 'display' && <div className="android-screen-message" role="status"><span className="android-spinner" aria-hidden="true"/><strong className="android-status">{statusNames[status]}</strong><p className="android-session-detail">{detail}</p></div>}
+                {status === 'display' && <span className="android-sr-only android-status" role="status">First frame received</span>}
+            </div>
+            <nav className="android-nav" aria-label="Android navigation">
+                {[['back', 'Back', 158], ['home', 'Home', 172], ['recents', 'Recent apps', 580]].map(([icon, label, key]) => <button type="button" key={key} aria-label={label} title={label} disabled={status !== 'display'} onClick={() => current.current?.client?.writeNavigation(key)}><Icon name={icon}/></button>)}
+                <button type="button" className="android-settings-button" aria-label="Settings" title="Settings" onClick={openSettings}><Icon name="settings"/></button>
+            </nav>
+        </section>
+
+        {settingsDraft && busy && <SettingsDialog onClose={() => setSettingsDraft(null)}>
+            <p className="android-hint">Display and memory changes take effect on the next boot.</p>
+            <Preferences draft={settingsDraft} onChange={setSettingsDraft} disabled={status === 'stopping'} advanced={false}/>
+            {storageError && <p className="android-warning" role="alert">{storageError}</p>}
+            {changed && <button type="button" className="android-primary android-wide android-apply" disabled={status === 'stopping' || Boolean(validateDevice(settingsDraft))} onClick={applySettings}>{tailnet.enabled || status === 'preparing' || status === 'loading' ? 'Apply & stop' : 'Apply & restart'}</button>}
+            <button type="button" className="android-secondary android-wide" disabled={status === 'stopping'} onClick={() => {
+                if (draft.dataVolumeId || globalThis.confirm('Stop Android? Temporary guest data will be lost.')) stop()
+            }}>{status === 'preparing' || status === 'loading' ? 'Cancel launch' : 'Stop Android'}</button>
+            {resetButton}
+            {diagnostics}
+        </SettingsDialog>}
+    </main>
 }

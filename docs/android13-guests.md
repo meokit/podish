@@ -30,8 +30,9 @@ A native build supporting the profile's exact JIT options is required for
 `android-run`. The equivalent general `run` command uses
 `--android-binder --fs-backend layerfs --data-volume /absolute/device-data:/data`
 and the usual ReDroid boot arguments. Without an explicit volume, the legacy
-temporary overlay launch remains available. Browser device profiles may opt in
-by specifying their own persistent volume ID and optional logical quota; each
+temporary overlay launch remains available. Browser device profiles opt in
+by specifying their own persistent volume ID and optional logical quota; the
+single-device welcome screen assigns a persistent volume to new devices. Each
 volume is exclusively leased by its worker and stored in OPFS SilkFS.
 
 `/system`, `/vendor`, and the image root remain immutable. The runtime

@@ -12,7 +12,7 @@ public sealed class VirtualConsoleInput
     private volatile KernelScheduler? _scheduler;
     private TtyDiscipline? _terminal;
     private Ps2MouseInode? _mouse;
-    private EvdevInode? _evdevKeyboard, _evdevPointer, _evdevTouchscreen;
+    private EvdevInode? _evdevKeyboard, _evdevPointer, _evdevTouchscreen, _evdevNavigation;
     private int _keyboardMode = 1;
     private int _displayMode;
     private byte _leds;
@@ -54,6 +54,26 @@ public sealed class VirtualConsoleInput
         syscalls.RegisterVirtualCharacterDevice("input/event2",
             sb => _evdevTouchscreen = new EvdevInode(sb, scheduler, EvdevInode.Kind.Touchscreen));
         _scheduler = scheduler;
+    }
+
+    public void RegisterAndroidNavigation(SyscallManager syscalls, KernelScheduler scheduler)
+    {
+        syscalls.RegisterVirtualCharacterDevice("input/event3",
+            sb => _evdevNavigation = new EvdevInode(sb, scheduler, EvdevInode.Kind.Navigation));
+        _scheduler = scheduler;
+    }
+
+    public void PublishAndroidNavigation(uint key)
+    {
+        if (key is not (158 or 172 or 580)) return;
+        var scheduler = _scheduler;
+        scheduler?.RunIngress(() =>
+        {
+            if (!ReferenceEquals(_scheduler, scheduler)) return;
+            // A single host action delivers a complete press/release pair.
+            _evdevNavigation?.PublishKey(key, true);
+            _evdevNavigation?.PublishKey(key, false);
+        });
     }
 
     public void PublishTouch(int x, int y, int width, int height, bool pressed)

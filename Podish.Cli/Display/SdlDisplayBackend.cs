@@ -96,6 +96,7 @@ internal sealed unsafe class SdlDisplayOutput : IDisplayOutput
     private bool _textInputEnabled;
     private DisplayRect? _lastTextInputRect;
     private readonly bool _hideSystemCursor;
+    private readonly bool _startFullscreen;
     private readonly bool _restoreCursorVisibility;
 
     public SdlDisplayOutput(Sdl sdl, ILogger logger, DisplayOutputOptions options, bool egl = false)
@@ -103,6 +104,7 @@ internal sealed unsafe class SdlDisplayOutput : IDisplayOutput
         _sdl = sdl;
         _logger = logger;
         VSyncMode = options.VSyncMode;
+        _startFullscreen = options.Fullscreen;
         Width = options.Width;
         Height = options.Height;
 
@@ -147,6 +149,19 @@ internal sealed unsafe class SdlDisplayOutput : IDisplayOutput
     {
         _sdl.ShowWindow(_window);
         Volatile.Write(ref _visible, 1);
+        if (_startFullscreen)
+        {
+            // SDL_WINDOW_FULLSCREEN_DESKTOP: use the current display mode.
+            if (_sdl.SetWindowFullscreen(_window, 0x1001) != 0)
+                throw new InvalidOperationException($"SDL fullscreen failed: {GetError()}");
+            int width, height;
+            _sdl.GetWindowSize(_window, &width, &height);
+            if (width > 0 && height > 0)
+            {
+                Width = width;
+                Height = height;
+            }
+        }
     }
 
     internal DisplaySize GetPixelSize()

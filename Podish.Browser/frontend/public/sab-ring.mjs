@@ -10,6 +10,7 @@ export const EVENT_OUTPUT_BYTES = 2
 export const EVENT_RESIZE = 3
 export const EVENT_CONTROL = 4
 export const EVENT_TOUCH = 7
+export const EVENT_NAVIGATION = 8
 
 function align4(value) {
     return (value + 3) & ~3

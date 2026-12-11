@@ -49,6 +49,9 @@ Play Store, Google services, x86 APK translation or game compatibility.
 
 ## Capability matrix
 
+The following is the original first-slice design matrix; the current product
+flow and storage defaults are described in UX below.
+
 **C** common user choice, **A** advanced/diagnostic, **Auto** by capability,
 **Later** hidden or explicitly unavailable. This is a design matrix,
 not a feature checklist; “slice” is the first implementation.
@@ -76,40 +79,44 @@ three shared GPU frames and headless Vulkan work are not Android game
 compatibility. Native generated GLES, ANGLE Metal for Debian, browser
 ANGLE/WebGPU and Host GL/Zink experiments have different prerequisites.
 Host GL/shared allocator interfaces remain WIP on their owner's branch.
-No backend implementation or speculative API binding in this GUI branch.
+Rendering backend qualification remains independent of the UI.
 
 ## UX
 
-* Desktop: compact device rail with create/select, editable profile and live
-  screen in a spacious workspace, diagnostics secondary. Empty state starts
-  with “Create device”; no download/boot until explicit Start.
-* Phone and narrow browser: stacked workspace, display/stop above
-  diagnostics while running, full-width buttons and native scrolling, touch
-  sized controls; no desktop-only hover gestures. Host viewport resizes/rotates
-  the canvas, not guest properties. Apple native entry will be a separate
-  device sheet/library reached without changing Debian's existing start.
-* Before Start show the selected source, temporary or persistent storage mode and
-  capability status. For each session: preparing runtime → loading image →
-  session started (waiting for display) → first frame observed; never call
-  it Android ready from start result alone. Failure/exit/stop retain
-  bounded diagnostics. Editing disabled during preparation/run/stop;
-  settings apply to the next session, no implicit reboot. No pause,
-  restart snapshot, APK install, reset-user-data or input buttons until
-  those operations are real. Stop warns about temporary data or retains opted-in /data, stops guest
-  with SAB control where possible, releases worker; cancel before session
-  start is worker termination. A new start is a fresh session.
-* Configuration persistence in localStorage (per origin); optional guest /data
-  resides separately in OPFS, leased to one worker at a time. No remote account.
-  Device names are plain text. Image path is
-  restricted to root-relative same-origin prepared image.json with safe
-  path segments, no credentials, queries, fragments or traversal. Trust
-  the served image and its indexes/blobs (they can reference other URLs
-  in the legacy loader); serve only prepared trusted images. No arbitrary
-  host command, mount, environment variable, URL fetch on profile edit,
-  or user-controlled guest init args. No analytics; no guest logs or image
-  data in profile store. Export JSON only on user request. CLI consumes
-  the same profile but requires an explicit trusted native image
-  reference; it does not turn a browser path into a host path.
+The product now uses one local device rather than a desktop-style profile
+manager. Browser and the packaged macOS Andish app show one welcome screen
+with screen orientation, memory, Start Android and a confirmed data reset.
+Other Browser preferences are collapsed under Advanced settings. New Browser
+devices default to portrait on narrow portrait displays, and otherwise to the
+shared landscape profile. The selected settings are saved at launch.
+
+* While Android is running, Browser displays only an aspect-preserving canvas
+  and a small HTML navigation bar (Back, Home, Recent apps, Settings). Canvas
+  and bar are inset from the viewport and its safe areas so host system
+  gestures are not intercepted. The HTML buttons send complete Android
+  navigation key taps over SAB to a separate evdev input device. Browser
+  product sessions hide the guest bar using the per-session emulator mainkeys
+  property; Advanced settings can restore it. Native and legacy launches
+  retain their guest navigation.
+* Settings is a modal over the running display. Orientation and memory changes
+  apply on an explicit restart (only after a confirmed clean storage close);
+  an incomplete close returns to the welcome screen instead. Stop, cancel and
+  reset use the same lifecycle. Boot/exit errors and bounded diagnostics remain
+  available without showing a terminal alongside Android. First frame is not
+  Android boot completion.
+* Andish's native macOS launcher stores the selected profile in Application
+  Support and execs the bundled runtime into SDL desktop fullscreen. Aspect
+  fit and pointer coordinates share the same display geometry. Close/reopen
+  Andish to change preferences or reset its data. The Linux CLI and Debian
+  PodishApp are separate paths and are not changed.
+* New Browser profiles use a persistent local OPFS volume; first-launch
+  migration reuses the first previous saved profile without deleting any
+  other profile or volume. Reset is destructive only after explicit
+  confirmation and exclusive lease acquisition. Neither platform erases the
+  immutable image or its cache on reset.
+* Configuration is local, with no remote account. Prepared Browser image paths
+  must be root-relative, same-origin `image.json` paths. The runtime still
+  validates the complete V1 profile and accepts no arbitrary guest commands.
 
 ## V1 contract and implementation sequence
 
@@ -129,7 +136,7 @@ with explicit native image (private networking; no wasm property); CLI and
 browser sources are deliberately not interchangeable. Use a prepared
 Android 13 image containing the software Wayland HWC for visible output.
 The optional version-1 `browserHwTimeoutMultiplier` preference (integer 1–10,
-default 5 if omitted) is available under **Advanced preferences → Framework
+default 5 if omitted) is available under **Advanced settings → Framework
 timeout multiplier**. It only changes Browser Android's per-session
 `/system/build.prop` before init; it neither modifies the prepared image
 nor affects Native. Choose 1 (unscaled) and restart for a baseline run.
@@ -137,16 +144,18 @@ See the [measured rationale and boot retest](browser-tailscale-derp-design.md#71
 
 
 Implemented: browser product entry `?devices=android` (also linked from
-the existing console), React local multi-profile library, independent
+the existing console), React single-device welcome page, independent
 managed validation, actual worker/canvas, stop/cancel/exit and bounded
 diagnostics; `podish android-run --config FILE --image IMAGE [--dry-run]`.
-The exported profile name is a UI label, not an arbitrary host or guest
+The profile name is a UI label, not an arbitrary host or guest
 hostname. The native CLI uses the existing Wayland display path, which
 may require trusted packaged host ANGLE libraries even with a guest
 software renderer, and an AArch64 JIT build for this fixed reference
 profile. `--dry-run` prints an argument array, never a shell command.
 
-Native Apple now has a shared SwiftUI **configuration-only** preview,
+The separate native macOS Andish package runs Android as described in
+[the release guide](android-macos-release.md). The Debian PodishApp also
+has a shared SwiftUI **configuration-only** preview,
 available under the macOS Desktop menu and the expanded iOS floating
 toolbar. It saves one portable profile in app preferences and exports
 the same JSON; the policy is generated from the authoritative contract
@@ -162,7 +171,7 @@ SwiftUI prototype, not an Android runtime.
 See [reproduction, current evidence and remaining gates](android-device-ui-verification.md).
 
 Subsequent gates: actual fresh software launcher/input/APK test on each
-supported platform; durable /data identity and reset semantics; device
+supported platform, including the complete persistent-data lifecycle; device
 capability detection (build flags, memory, browser isolation, graphics
 probe); performance measurements at low DPI/FPS; input mapping/audio;
 hardware render profiles only after end-to-end SurfaceFlinger/game frames.

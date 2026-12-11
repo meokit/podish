@@ -92,16 +92,21 @@ signature.
 ## User launch and storage
 
 Open the DMG and drag `Andish.app` to Applications, then launch the app.
-The native bootstrapper sets the bundled ANGLE path and execs the actual
-NativeAOT process; SDL and Wayland handle the screen and pointer input.
+The native welcome screen offers orientation, memory and Start Android.
 The default 960 × 540 landscape device profile comes from
-`spec/android/device-v1.json`.
+`spec/android/device-v1.json`. The launcher saves the selected preferences,
+sets the bundled ANGLE path, then execs the NativeAOT runtime into SDL
+desktop fullscreen. The guest preserves its aspect ratio with black margins
+where needed. Close and reopen the app to change settings or choose
+Reset Android data. Reset requires confirmation and holds the session lock
+while removing only the guest data directory.
 
 The immutable guest rootfs remains in the app. Guest `/data` uses the
 existing persistent SilkFS layerfs volume (4 GiB default quota). The app
 does not need write access to Applications or the image bundle. The
 following are under the user's `~/Library/Application Support/Andish/`:
 
+- `device.json`: locally selected GUI preferences.
 - `data/`: persistent Android guest data.
 - `.fiberpod/`: runtime state.
 - `logs/console.log`, `logs/engine.log`: current session diagnostics.

@@ -45,6 +45,45 @@ public class EvdevTests
     }
 
     [Fact]
+    public void AndroidNavigation_AdvertisesOnlyThreeKeysAndDeliversCompleteTaps()
+    {
+        using var env = new SyscallTestEnv();
+        env.Sm.MountStandardDev();
+        var input = new VirtualConsoleInput();
+        input.RegisterAndroidNavigation(env.Sm, env.Scheduler);
+        using var navigation = new LinuxFile(env.Sm.PathWalk("/dev/input/event3"),
+            FileFlags.O_RDONLY | FileFlags.O_NONBLOCK);
+        const uint address = 0x10000;
+        Span<byte> bits = stackalloc byte[96];
+        Assert.Equal(96, navigation.IoInode!.Ioctl(navigation, env.Task, 0x80604521, address));
+        Assert.True(env.Engine.CopyFromUser(address, bits));
+        for (int code = 0; code < bits.Length * 8; code++)
+            Assert.Equal(code is 158 or 172 or 580, (bits[code / 8] & (1 << (code % 8))) != 0);
+
+        env.Scheduler.RegisterProcess(env.Process);
+        env.Task.Continuation = () =>
+        {
+            input.PublishAndroidNavigation(30); // reject arbitrary key injection
+            foreach (uint key in new uint[] { 158, 172, 580 })
+            {
+                input.PublishAndroidNavigation(key);
+                Span<byte> events = new byte[4 * 16];
+                Assert.Equal(events.Length, navigation.IoInode!.ReadToHost(env.Task, navigation, events, 0));
+                AssertEvent(events, 0, 1, (ushort)key, 1);
+                AssertEvent(events, 1, 0, 0, 0);
+                AssertEvent(events, 2, 1, (ushort)key, 0);
+                AssertEvent(events, 3, 0, 0, 0);
+            }
+            Assert.Equal(0, navigation.IoInode!.Poll(navigation, LinuxConstants.POLLIN));
+            env.Task.Exited = true;
+            env.Task.Status = FiberTaskStatus.Terminated;
+        };
+        env.Scheduler.RegisterTask(env.Task);
+        env.Scheduler.Run(100);
+        Assert.True(env.Task.Exited);
+    }
+
+    [Fact]
     public void AbsoluteMouse_ReportsPositionBeforeButtonAndKeepsWheelEvents()
     {
         using var env = new SyscallTestEnv();

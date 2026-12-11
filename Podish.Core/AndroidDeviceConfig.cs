@@ -16,7 +16,7 @@ public sealed class AndroidDeviceConfig
     private static readonly JsonElement Contract = LoadContract();
     private static JsonElement Policy => Contract.GetProperty("browser");
 
-    private AndroidDeviceConfig(string name, string imagePath, int memoryMiB, string orientation, int fps, string? dataVolumeId, long dataQuotaBytes, string externalStorage, int browserHwTimeoutMultiplier)
+    private AndroidDeviceConfig(string name, string imagePath, int memoryMiB, string orientation, int fps, string? dataVolumeId, long dataQuotaBytes, string externalStorage, int browserHwTimeoutMultiplier, bool browserHostNavigation)
     {
         Name = name;
         ImagePath = imagePath;
@@ -27,6 +27,7 @@ public sealed class AndroidDeviceConfig
         DataQuotaBytes = dataQuotaBytes;
         ExternalStorage = externalStorage;
         BrowserHwTimeoutMultiplier = browserHwTimeoutMultiplier;
+        BrowserHostNavigation = browserHostNavigation;
     }
 
     public string Name { get; }
@@ -38,6 +39,7 @@ public sealed class AndroidDeviceConfig
     public long DataQuotaBytes { get; }
     public string ExternalStorage { get; }
     public int BrowserHwTimeoutMultiplier { get; }
+    public bool BrowserHostNavigation { get; }
     public int Width => Policy.GetProperty("orientations").GetProperty(Orientation).GetProperty("width").GetInt32();
     public int Height => Policy.GetProperty("orientations").GetProperty(Orientation).GetProperty("height").GetInt32();
     public int Dpi => Policy.GetProperty("dpi").GetInt32();
@@ -95,7 +97,14 @@ public sealed class AndroidDeviceConfig
             (multiplierValue.ValueKind != JsonValueKind.Number || !multiplierValue.TryGetInt32(out multiplier)
              || !Policy.GetProperty("hwTimeoutMultipliers").EnumerateArray().Any(x => x.GetInt32() == multiplier)))
             throw new ArgumentException("Unsupported Browser hardware timeout multiplier (expected integer 1–10).");
-        return new AndroidDeviceConfig(name, path, memory, orientation, fps, id, quota, external, multiplier);
+        bool hostNavigation = Contract.GetProperty("optional").GetProperty("browserHostNavigation").GetBoolean();
+        if (root.TryGetProperty("browserHostNavigation", out var navigationValue))
+        {
+            if (navigationValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new ArgumentException("Browser host navigation must be a boolean.");
+            hostNavigation = navigationValue.GetBoolean();
+        }
+        return new AndroidDeviceConfig(name, path, memory, orientation, fps, id, quota, external, multiplier, hostNavigation);
     }
 
     // The browser's trimmed CoreCLR build need not carry the regex engine

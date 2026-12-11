@@ -14,7 +14,8 @@ let androidDeviceContractJSON = #"""
     "dataVolumeId": null,
     "dataQuotaBytes": 0,
     "externalStorage": "guest",
-    "browserHwTimeoutMultiplier": 5
+    "browserHwTimeoutMultiplier": 5,
+    "browserHostNavigation": false
   },
   "browser": {
     "memoryMiB": [

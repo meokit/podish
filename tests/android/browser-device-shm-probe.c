@@ -54,6 +54,30 @@ static int check_touch(int fd) {
 }
 #endif
 
+#ifdef PODISH_DEVICE_NAVIGATION
+static int check_navigation(int fd) {
+    const uint16_t keys[] = {158, 172, 580};
+    struct event {
+        int64_t time[2];
+        uint16_t type, code;
+        int32_t value;
+    } event;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        for (int record = 0; record < 4; ++record) {
+            struct pollfd p = {.fd = fd, .events = POLLIN};
+            if (poll(&p, 1, 30000) != 1 || read(fd, &event, sizeof(event)) != sizeof(event))
+                return 6;
+            int sync = record % 2;
+            if (event.type != (sync ? 0 : 1) || event.code != (sync ? 0 : keys[i]) ||
+                event.value != (record == 0 ? 1 : 0))
+                return 6;
+        }
+    }
+    puts("NAVIGATION_PASS actual guest BACK, HOME and APP_SWITCH");
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv) {
     const int w = property(argc, argv, "androidboot.redroid_width");
     const int h = property(argc, argv, "androidboot.redroid_height");
@@ -73,6 +97,27 @@ int main(int argc, char** argv) {
     if (touch_fd < 0) {
         perror("open touchscreen");
         return 5;
+    }
+#endif
+#ifdef PODISH_DEVICE_NAVIGATION
+    FILE* props = fopen("/system/build.prop", "r");
+    char line[128];
+    int host_navigation = 0;
+    if (!props)
+        return 6;
+    while (fgets(line, sizeof(line), props)) {
+        if (!strcmp(line, "qemu.hw.mainkeys=1\n"))
+            host_navigation++;
+        if (!strcmp(line, "qemu.hw.mainkeys=0\n"))
+            return 6;
+    }
+    fclose(props);
+    if (host_navigation != 1)
+        return 6;
+    int navigation_fd = open("/dev/input/event3", O_RDONLY | O_NONBLOCK);
+    if (navigation_fd < 0) {
+        perror("open navigation");
+        return 6;
     }
 #endif
     const int stride = w * 4, size = h * stride;
@@ -101,6 +146,8 @@ int main(int argc, char** argv) {
             fflush(stdout);
 #ifdef PODISH_DEVICE_TOUCH
             return check_touch(touch_fd);
+#elif defined(PODISH_DEVICE_NAVIGATION)
+            return check_navigation(navigation_fd);
 #else
             sleep(90);
             return 0;

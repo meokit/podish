@@ -166,7 +166,7 @@ merely because the login controller reaches Netmap.
 
 ## Qualification UI and release gate
 
-Open the Android device library with `?devices=android&tailnet-qualification=1`
+Open the Android welcome page with `?devices=android&tailnet-qualification=1`
 (or add `?tailnet-qualification=1` to the dedicated Andish entry). The panel
 checks the managed `QualificationToolsEnabled` capability **before** opening
 a Tailscale control connection. A Release runtime has no interactive route

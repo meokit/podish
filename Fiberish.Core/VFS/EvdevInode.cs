@@ -15,7 +15,7 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
     private const ushort Synchronize = 0, Key = 1, Relative = 2, Absolute = 3;
     private const ushort BtnTouch = 0x14a;
     internal const int AbsoluteMaximum = 32767;
-    internal enum Kind { Keyboard, Mouse, Touchscreen }
+    internal enum Kind { Keyboard, Mouse, Touchscreen, Navigation }
     private readonly KernelScheduler _scheduler;
     private readonly byte[] _name, _keys = new byte[96], _pressed = new byte[96];
     private readonly Kind _kind;
@@ -44,6 +44,7 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
         {
             Kind.Mouse => "Podish Mouse\0",
             Kind.Touchscreen => "Podish Touchscreen\0",
+            Kind.Navigation => "Podish Navigation\0",
             _ => "Podish Keyboard\0"
         });
         switch (kind)
@@ -53,6 +54,11 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
                 break;
             case Kind.Touchscreen:
                 SetBit(_keys, BtnTouch, true);
+                break;
+            case Kind.Navigation:
+                // Android Generic.kl: BACK, HOME and APP_SWITCH. Do not
+                // advertise an alphabetic keyboard (which can hide the IME).
+                foreach (int code in new[] { 158, 172, 580 }) SetBit(_keys, code, true);
                 break;
             default:
                 for (var code = 1; code < 256; code++) SetBit(_keys, code, true);
@@ -79,7 +85,7 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
 
     internal void PublishKey(uint code, bool pressed)
     {
-        if (code is 0 or >= 256 || HasBit(_pressed, (int)code) == pressed) return;
+        if (code >= _keys.Length * 8 || !HasBit(_keys, (int)code) || HasBit(_pressed, (int)code) == pressed) return;
         SetBit(_pressed, (int)code, pressed);
         Publish([(Key, (ushort)code, pressed ? 1 : 0), (Synchronize, 0, 0)]);
     }
@@ -234,7 +240,7 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
         if (request >> 30 != 2) return -(int)Errno.ENOTTY;
 
         var number = request & 0xff;
-        if (_kind != Kind.Keyboard && number is 0x40 or 0x41) // EVIOCGABS(ABS_X/ABS_Y)
+        if ((_kind is Kind.Mouse or Kind.Touchscreen) && (number is 0x40 or 0x41)) // EVIOCGABS(ABS_X/ABS_Y)
         {
             Span<byte> info = stackalloc byte[24];
             info.Clear();
@@ -255,7 +261,7 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
             0x20 => _kind switch { Kind.Mouse => [15, 0, 0, 0], Kind.Touchscreen => [11, 0, 0, 0], _ => [3, 0, 0, 0] },
             0x21 => _keys,
             0x22 when _kind == Kind.Mouse => [0x40, 1], // REL_HWHEEL, REL_WHEEL
-            0x23 when _kind != Kind.Keyboard => [3, 0, 0, 0], // ABS_X, ABS_Y
+            0x23 when _kind is Kind.Mouse or Kind.Touchscreen => [3, 0, 0, 0], // ABS_X, ABS_Y
             >= 0x22 and <= 0x3f => [0, 0, 0, 0],
             _ => []
         };

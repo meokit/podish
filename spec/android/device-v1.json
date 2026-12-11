@@ -12,7 +12,8 @@
     "dataVolumeId": null,
     "dataQuotaBytes": 0,
     "externalStorage": "guest",
-    "browserHwTimeoutMultiplier": 5
+    "browserHwTimeoutMultiplier": 5,
+    "browserHostNavigation": false
   },
   "browser": {
     "memoryMiB": [1024, 1536, 2048],

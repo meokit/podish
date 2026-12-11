@@ -78,6 +78,19 @@ public sealed class AndroidDeviceConfigTests
     }
 
     [Fact]
+    public void BrowserHostNavigationIsOptInAndDoesNotChangeNativeArguments()
+    {
+        var normal = AndroidDeviceConfig.Parse(DefaultJson);
+        var hostKeys = AndroidDeviceConfig.Parse(DefaultJson.TrimEnd()[..^1] +
+            ",\"browserHostNavigation\":true}");
+        Assert.False(normal.BrowserHostNavigation);
+        Assert.True(hostKeys.BrowserHostNavigation);
+        Assert.Equal(normal.NativeSoftwareRunArguments("image"), hostKeys.NativeSoftwareRunArguments("image"));
+        Assert.Throws<ArgumentException>(() => AndroidDeviceConfig.Parse(DefaultJson.TrimEnd()[..^1] +
+            ",\"browserHostNavigation\":1}"));
+    }
+
+    [Fact]
     public void BrowserTimeoutMultiplierDefaultsToFiveAndDoesNotChangeNativeArguments()
     {
         var normal = AndroidDeviceConfig.Parse(DefaultJson);
