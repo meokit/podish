@@ -1158,6 +1158,15 @@ public partial class Engine : IGuestCpu, IDisposable
         X86Native.ResetAllCodeCache(State);
     }
 
+    internal ulong BlockCacheUseStamp => X86Native.GetBlockCacheUseStamp(State);
+
+    internal ulong ReclaimBlockCacheAtSafePoint()
+    {
+        AssertNotDisposed();
+        AssertSchedulerThread();
+        return X86Native.ReclaimBlockCacheAtSafePoint(State);
+    }
+
     /// <summary>
     ///     Reset entire native MMU page directory + translated block cache.
     ///     Used during execve to clear all stale native pages before loading new binary.

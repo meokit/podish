@@ -52,6 +52,16 @@ the pool in the same call. The block budget counts requested block bytes.
 `-XX:BlockCacheSize` sets that budget for the core. A block too large for an
 empty pool can use stack execution without a flush loop.
 
+`-XX:GlobalBlockCacheSize` optionally caps the total requested decoded-block
+storage in a CPU run (one emulator session). All serial and parallel cache
+arenas reserve bytes against this shared counter before allocation and return
+them when the arena is destroyed. If a reservation fails, scalar fallback
+preserves progress and the outer scheduler dispatch boundary reclaims cold,
+quiescent address spaces, preferring to preserve the next selected one. The
+owner releases enough to recover a small amount of headroom; no running
+decoder or worker lane is reclaimed. Independent emulator runs are isolated.
+This is a decoded allocation budget, not an RSS or executable JIT arena cap.
+
 The MMU keys cached blocks by host page base and guest EIP. It tries the
 engine's small lookup cache before consulting the core's per-host-page hash
 index. The core tracks which host pages each block spans so an executable

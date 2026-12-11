@@ -18,7 +18,7 @@ public sealed class AndroidDeviceConfigTests
         Assert.Equal("/init", spec.Exe);
         Assert.Equal(1536L * 1024 * 1024, spec.MemoryQuotaBytes);
         Assert.Equal(1, spec.AArch64VirtualCpuCount);
-        Assert.Equal(new[] { "JitMode=exact", "BlockCacheSize=8m" }, spec.CpuOptions);
+        Assert.Equal(new[] { "JitMode=exact", "BlockCacheSize=64m", "GlobalBlockCacheSize=384m" }, spec.CpuOptions);
         Assert.True(spec.AndroidBinder);
         Assert.True(spec.WaylandServer);
         Assert.Equal(960, spec.WaylandDesktopWidth);

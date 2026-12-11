@@ -18,6 +18,7 @@ public sealed class MemoryRuntimeContext : IDisposable
     private long _aslrSequence;
     private bool _disposed;
     private IntPtr _cpuRun;
+    private bool _globalBlockCacheEnabled;
     private long _nextSharedAnonymousBackingId;
     private SuperBlock? _shmSuperBlock;
     private ZeroInode? _zeroInode;
@@ -133,6 +134,16 @@ public sealed class MemoryRuntimeContext : IDisposable
             _cpuRun = X86Native.CreateRun(args, (nuint)utf8.Length, error, 1024);
         if (_cpuRun == IntPtr.Zero)
             throw new ArgumentException(Marshal.PtrToStringUTF8((IntPtr)error));
+        _globalBlockCacheEnabled = X86Native.GetRunBlockCacheBudget(_cpuRun, out _, out _, out _, 0) != 0;
+    }
+
+    internal bool TryGetGlobalBlockCacheBudget(out ulong used, out ulong limit, out ulong pressure,
+        bool takePressure = false)
+    {
+        used = limit = pressure = 0;
+        return _globalBlockCacheEnabled && _cpuRun != IntPtr.Zero &&
+               X86Native.GetRunBlockCacheBudget(_cpuRun, out used, out limit, out pressure,
+                   takePressure ? 1 : 0) != 0;
     }
 
     internal IntPtr CreateCpuState() =>

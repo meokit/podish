@@ -57,6 +57,10 @@ EmuState* X86_CreateForRun(const X86_RunContext* run);
 // Call after this run's CPUs have stopped. Returns 1 on success.
 int X86_FinishRun(const X86_RunContext* run, char* error, size_t error_size);
 void X86_DestroyRun(X86_RunContext* run);
+// Return 1 for a configured run-wide decoded-block budget. Taking pressure
+// consumes the largest denied reservation since the last owner safe point.
+int X86_GetRunBlockCacheBudget(const X86_RunContext* run, uint64_t* used, uint64_t* limit, uint64_t* pressure,
+                               int take_pressure);
 // Options affect this creation only; no environment variables are modified.
 EmuState* X86_CreateWithOptions(uint32_t options);
 // share_mem=1 shares the MMU. share_mem=0 copies its mappings and borrows the same backing pages.
@@ -290,6 +294,8 @@ void X86_InvalidateCodeCacheHostPages(EmuState* state, const void* const* host_p
 // Configure a fresh MMU. Zero selects the default for each budget and leaves the shared arena implicit.
 int X86_ConfigureCodeCache(EmuState* state, uint64_t block_bytes, uint64_t arena_bytes);
 void X86_SetCodeCacheBudgetBytes(EmuState* state, uint64_t bytes);
+uint64_t X86_GetBlockCacheUseStamp(EmuState* state);
+uint64_t X86_ReclaimBlockCacheAtSafePoint(EmuState* state);
 
 // Diagnostics
 int32_t X86_GetFaultVector(EmuState* state);

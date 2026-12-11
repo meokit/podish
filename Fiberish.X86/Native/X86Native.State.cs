@@ -74,6 +74,16 @@ public unsafe partial class X86Native
     [LibraryImport(LibName, EntryPoint = "X86_DestroyRun")]
     public static partial void DestroyRun(IntPtr run);
 
+    [LibraryImport(LibName, EntryPoint = "X86_GetRunBlockCacheBudget")]
+    public static partial int GetRunBlockCacheBudget(IntPtr run, out ulong used, out ulong limit,
+        out ulong pressure, int takePressure);
+
+    [LibraryImport(LibName, EntryPoint = "X86_GetBlockCacheUseStamp")]
+    public static partial ulong GetBlockCacheUseStamp(IntPtr state);
+
+    [LibraryImport(LibName, EntryPoint = "X86_ReclaimBlockCacheAtSafePoint")]
+    public static partial ulong ReclaimBlockCacheAtSafePoint(IntPtr state);
+
     [LibraryImport(LibName, EntryPoint = "X86_GetFCW")]
     public static partial ushort GetFCW(IntPtr state);
 

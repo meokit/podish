@@ -302,6 +302,41 @@ public partial class KernelScheduler : IDisposable
         return _processes.Values.ToList();
     }
 
+    // Called at the outer scheduler dispatch boundary, after any previous
+    // parallel round has joined. Never reclaim from a running syscall/decoder.
+    internal void ReclaimGlobalCodeCacheIfNeeded(FiberTask next)
+    {
+        var memory = next.CPU.MemoryContext;
+        if (!memory.TryGetGlobalBlockCacheBudget(out var used, out var limit, out var denied, takePressure: true) ||
+            denied == 0 || used <= limit - Math.Min(denied, limit))
+            return;
+
+        // Recover a little headroom in one pass. Protect the next selected
+        // address space when possible, and prefer least-recently-executed
+        // MMUs; threads sharing an MMU are a single victim.
+        var target = limit - Math.Min(limit, Math.Max(denied, limit / 8));
+        var nextMmu = next.CPU.CurrentMmuIdentity;
+        var victims = _tasks.Values
+            .Where(task => !task.Exited && task.CPU.State != IntPtr.Zero && ReferenceEquals(task.CPU.MemoryContext, memory))
+            .GroupBy(task => task.CPU.CurrentMmuIdentity)
+            .Select(group => (Mmu: group.Key, Stamp: group.First().CPU.BlockCacheUseStamp, Tasks: group.ToArray()))
+            .OrderBy(victim => victim.Mmu == nextMmu)
+            .ThenBy(victim => victim.Stamp)
+            .ToArray();
+
+        ulong reclaimed = 0;
+        foreach (var victim in victims)
+        {
+            foreach (var task in victim.Tasks)
+                reclaimed += task.CPU.ReclaimBlockCacheAtSafePoint();
+            if (reclaimed >= used - target) break;
+        }
+
+        if (reclaimed > 0)
+            Logger.LogWarning("[GlobalCodeCacheReclaimed] budget={Budget} bytes_before={Used} reclaimed={Reclaimed} denied={Denied}",
+                limit, used, reclaimed, denied);
+    }
+
     internal long GetPendingSignalCountForUser(int uid)
     {
         AssertSchedulerThread();
@@ -1232,6 +1267,8 @@ public partial class KernelScheduler : IDisposable
                     // after it was enqueued (e.g., async syscall path). Skip safely.
                     if (task.Status != FiberTaskStatus.Ready)
                         continue;
+
+                    ReclaimGlobalCodeCacheIfNeeded(task);
 
 #if FIBER_AARCH64_SMP
                     if (AArch64VirtualCpuCount > 1 && task.CPU.IsAArch64 && HasQueuedAArch64Task())

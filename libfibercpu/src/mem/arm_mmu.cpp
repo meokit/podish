@@ -864,8 +864,8 @@ void* Mmu::try_allocate_arm_block_bytes(size_t size, uint64_t pc) {
         return nullptr;
     }
 
-    void* block = cache.block_pool.allocate(size, alignof(aarch64::detail::BasicBlock));
-    cache.NoteAllocatedBlockBytes(size);
+    void* block = cache.AllocateBlockStorage(size, alignof(aarch64::detail::BasicBlock));
+    if (!block) return nullptr;
 #ifdef ENABLE_TLB_STATS
     ++dispatch_stats.block_allocations;
     dispatch_stats.block_allocated_bytes += size;

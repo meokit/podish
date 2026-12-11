@@ -110,7 +110,12 @@ The Wasm heap can grow to 4 GiB. Android's 1.5 GiB page budget includes the
 streamed root filesystem cache. Reclaim can discard clean file pages once they
 are unmapped and unpinned. Subsequent accesses reload them from the HTTP range
 cache or the source tar. Reclaim makes space reusable inside the Wasm heap.
-Each Android address space has an 8 MiB decoded block cache budget.
+Each single-vCPU Android address space has a 64 MiB decoded block cache
+budget, allocated on demand, with a separate 384 MiB aggregate cap per
+emulator session (`GlobalBlockCacheSize`). The scheduler reclaims least
+recently executed quiescent address spaces when the aggregate cap is
+reached. These limits count decoded block allocation bytes, not total browser
+RSS, guest RAM or the executable JIT arena.
 The AArch64 Wasm build excludes the native direct-index TLB. The Wasm JIT
 uses the tagged software TLB that the interpreter already maintains, saving
 an additional 8 MiB allocation for each guest thread.
