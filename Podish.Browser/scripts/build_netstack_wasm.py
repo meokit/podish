@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--toolchain", default="stable")
     parser.add_argument("--qualification", action="store_true",
                         help="build the qualification-only tailnet DNS/data-plane feature")
+    parser.add_argument("--browser-tailnet", action="store_true", help="strict live DERP relay only")
     args = parser.parse_args()
     toolchain = args.toolchain
     install = (f"rustup toolchain install {RUST_VERSION} --profile minimal "
@@ -73,7 +74,8 @@ def main():
              "-Z", "build-std=std,panic_unwind", "--manifest-path",
              str(args.manifest.resolve()), "--release", "--locked",
              "--target", TARGET, "--lib", "--crate-type", "staticlib",
-             *(["--features", "qualification"] if args.qualification else [])],
+             *(["--features", "qualification"] if args.qualification else
+               ["--features", "browser-tailnet"] if args.browser_tailnet else [])],
             env=env, check=True)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"Netstack WASM build failed: {error}\n"

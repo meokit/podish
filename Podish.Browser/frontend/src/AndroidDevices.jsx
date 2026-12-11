@@ -4,7 +4,8 @@ import {defaultDevice, defaultBrowserHwTimeoutMultiplier, effectiveDataQuotaByte
 import {resetAndroidData} from './android-data-reset.js'
 import {createPodishWorkerClient} from './worker-client.js'
 import {EXIT_CLOSED, formatExitNotice, parseExitPacket} from './exit-notice.js'
-import {useTailnetQualification, TailnetQualificationPanel} from './tailscale-qualification.jsx'
+import {TailnetNetworkPanel} from './tailscale-network.jsx'
+import {useTailnetNetwork} from './use-tailnet-network.js'
 
 const activeStates = new Set(['preparing', 'loading', 'waiting', 'display', 'stopping'])
 const statusNames = {
@@ -91,7 +92,7 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
     const resetInProgress = useRef(false)
     const logBuffer = useRef('')
     const logTimer = useRef(null)
-    const tailnet = useTailnetQualification(new URLSearchParams(location.search).get('tailnet-qualification') === '1')
+    const tailnet = useTailnetNetwork('andish-browser')
     const busy = activeStates.has(status)
     const invalid = validateDevice(draft)
     const displayVisible = frameSeen && busy
@@ -140,7 +141,7 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
         else if (session.restart) {
             setDraft(session.restart)
             // A failed close must not automatically reopen uncertain storage.
-            if (cleanStop && !tailnet.enabled) void start(session.restart)
+            if (cleanStop && !session.tailnet) void start(session.restart)
         }
     }
 
@@ -181,7 +182,7 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
             return
         }
         setDraft(profile)
-        const session = {client: null, stage: 'preparing', stopTimer: null, resetVolume: null, restart: null}
+        const session = {client: null, stage: 'preparing', stopTimer: null, resetVolume: null, restart: null, tailnet: tailnet.view.phase === 'ready'}
         current.current = session
         desktopPointer.current = null
         logBuffer.current = ''
@@ -192,8 +193,11 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
         setSettingsDraft(null)
         setStatus('preparing')
         try {
-            const client = tailnet.takeClient() ?? createPodishWorkerClient()
+            const selected = tailnet.takeClient()
+            if (session.tailnet && !selected) throw new Error('Tailscale connection lost; sign in again.')
+            const client = selected ?? createPodishWorkerClient()
             session.client = client
+            tailnet.attachGuest(client)
             client.onError(error => finish(session, 'failed', error.message))
             const terminalDecoder = new TextDecoder()
             client.onOutput((_, chunk) => {
@@ -295,7 +299,7 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
                 <div className="android-welcome-icon"><Icon name="device"/></div>
                 <div className="android-intro"><h1>Welcome to {brand}</h1><p>Android 13, right in your browser.</p></div>
                 <Preferences draft={draft} onChange={setDraft} disabled={resetting}/>
-                <TailnetQualificationPanel tailnet={tailnet} busy={resetting}/>
+                <TailnetNetworkPanel tailnet={tailnet} busy={resetting}/>
                 {(invalid || blocker || storageError) && <p className="android-warning" role="alert">{invalid || blocker || storageError}</p>}
                 {notice && <p className="android-hint" role="status">{notice}</p>}
                 {status !== 'idle' && <p className="android-session-detail" role="status"><strong className="android-status">{statusNames[status]}</strong><br/>{detail}</p>}
@@ -313,6 +317,8 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
                 {busy && status !== 'display' && <div className="android-screen-message" role="status"><span className="android-spinner" aria-hidden="true"/><strong className="android-status">{statusNames[status]}</strong><p className="android-session-detail">{detail}</p></div>}
                 {status === 'display' && <span className="android-sr-only android-status" role="status">First frame received</span>}
             </div>
+            {!settingsDraft && tailnet.view.phase === 'disconnected' &&
+                <p className="android-warning" role="status">Tailscale disconnected. Open Settings to sign in again.</p>}
             <nav className="android-nav" aria-label="Android navigation">
                 {[['back', 'Back', 158], ['home', 'Home', 172], ['recents', 'Recent apps', 580]].map(([icon, label, key]) => <button type="button" key={key} aria-label={label} title={label} disabled={status !== 'display'} onClick={() => current.current?.client?.writeNavigation(key)}><Icon name={icon}/></button>)}
                 <button type="button" className="android-settings-button" aria-label="Settings" title="Settings" onClick={openSettings}><Icon name="settings"/></button>
@@ -322,8 +328,9 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
         {settingsDraft && busy && <SettingsDialog onClose={() => setSettingsDraft(null)}>
             <p className="android-hint">Display and memory changes take effect on the next boot.</p>
             <Preferences draft={settingsDraft} onChange={setSettingsDraft} disabled={status === 'stopping'} advanced={false}/>
+            <TailnetNetworkPanel tailnet={tailnet} busy={status !== 'display'}/>
             {storageError && <p className="android-warning" role="alert">{storageError}</p>}
-            {changed && <button type="button" className="android-primary android-wide android-apply" disabled={status === 'stopping' || Boolean(validateDevice(settingsDraft))} onClick={applySettings}>{tailnet.enabled || status === 'preparing' || status === 'loading' ? 'Apply & stop' : 'Apply & restart'}</button>}
+            {changed && <button type="button" className="android-primary android-wide android-apply" disabled={status === 'stopping' || Boolean(validateDevice(settingsDraft))} onClick={applySettings}>{current.current?.tailnet || status === 'preparing' || status === 'loading' ? 'Apply & stop' : 'Apply & restart'}</button>}
             <button type="button" className="android-secondary android-wide" disabled={status === 'stopping'} onClick={() => {
                 if (draft.dataVolumeId || globalThis.confirm('Stop Android? Temporary guest data will be lost.')) stop()
             }}>{status === 'preparing' || status === 'loading' ? 'Cancel launch' : 'Stop Android'}</button>

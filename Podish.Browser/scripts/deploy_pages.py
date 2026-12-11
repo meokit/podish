@@ -216,8 +216,8 @@ def validate_publish_dir(publish_dir: Path) -> None:
     if result.returncode != 0:
         raise SystemExit(
             "Refusing to deploy: this publish contains qualification exports or is not a "
-            "Release build. Publish without --qualification (the relay, DERP, WireGuard and "
-            "self-test entry points must stay out of public deployments).\n"
+            "Release build. Publish without --qualification (snapshot relay and diagnostic "
+            "entry points must stay out of public deployments).\n"
             + (result.stdout or "") + (result.stderr or ""))
     offenders = []
     for source in publish_dir.rglob("*"):

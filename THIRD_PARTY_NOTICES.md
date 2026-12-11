@@ -58,6 +58,18 @@ its framework includes applicable [Mesa licenses](https://docs.mesa3d.org/licens
 
 ## Rust Third-Party Libraries
 
+### tailscale-rs (optional Native private network)
+
+| Property | Value |
+|----------|-------|
+| Repository | https://github.com/tailscale/tailscale-rs |
+| Crate/version | tailscale 0.7.1 |
+| License | [BSD-3-Clause](licenses/Tailscale-rs-BSD-3-Clause.txt) |
+| Additional grant | [PATENTS](licenses/Tailscale-rs-PATENTS.txt) |
+
+The opt-in Native transport also uses the library's locked transitive dependencies
+and Tokio. It does not include or invoke the host Tailscale application.
+
 ### smoltcp
 
 | Property | Value |

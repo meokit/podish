@@ -67,8 +67,8 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
     private byte[]? _pendingDatagram;
     private int _pendingDatagramLength;
     private IPEndPoint? _pendingDatagramPeer;
-    private PrivateEgressStream? _egressStream;
-    private readonly List<PrivateEgressDatagram> _egressDatagrams = [];
+    private IPrivateEgressStream? _egressStream;
+    private readonly List<IPrivateEgressDatagram> _egressDatagrams = [];
     private int _egressDrainCursor;
     private uint _socketMark;
     private bool _egressErrorLatched;
@@ -1976,7 +1976,7 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
         return datagram != null ? 0 : createRc != 0 ? createRc : -(int)Errno.ENOBUFS;
     }
 
-    private PrivateEgressDatagram? GetOrCreateEgressDatagram(IPEndPoint guestEndpoint, IPEndPoint hostEndpoint,
+    private IPrivateEgressDatagram? GetOrCreateEgressDatagram(IPEndPoint guestEndpoint, IPEndPoint hostEndpoint,
         out int rc)
     {
         if (_namespace.Transport != NetworkNamespaceTransport.Nat)
@@ -1996,7 +1996,7 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
             return null;
         }
 
-        rc = PrivateEgressDatagram.TryCreate(guestEndpoint, hostEndpoint, out var created);
+        rc = _namespace.OpenEgressDatagram(guestEndpoint, hostEndpoint, out var created);
         if (created == null) return null;
 
         _egressDatagrams.Add(created);
@@ -2028,7 +2028,7 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
         rc = EnsureStreamGuestLocalEndpoint();
         if (rc != 0) return rc;
 
-        rc = PrivateEgressStream.TryCreate(endpoint, hostEndpoint, out var stream);
+        rc = _namespace.OpenEgressStream(endpoint, hostEndpoint, out var stream);
         if (stream == null) return rc;
         _egressStream = stream;
 

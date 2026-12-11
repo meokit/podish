@@ -158,6 +158,8 @@ internal class Program
             new[] { "--network" },
             () => "host",
             "Network mode (host|private)");
+        var tailscaleOption = new Option<bool>("--tailscale",
+            "Join a Tailnet as a temporary independent node (private mode, experimental).");
         var publishOption = new Option<string[]>(
             new[] { "--publish", "-p" },
             "Publish a container's port(s) to the host (e.g. hostPort:containerPort)")
@@ -224,6 +226,7 @@ internal class Program
         runCommand.AddOption(autoRemoveOption);
         runCommand.AddOption(hostnameOption);
         runCommand.AddOption(networkOption);
+        runCommand.AddOption(tailscaleOption);
         runCommand.AddOption(publishOption);
         runCommand.AddOption(guestStatsExportDirOption);
         runCommand.AddOption(pulseServerOption);
@@ -398,6 +401,14 @@ internal class Program
                 return;
             }
 
+            var tailscale = context.ParseResult.GetValueForOption(tailscaleOption);
+            if (tailscale && networkMode != NetworkMode.Private)
+            {
+                Console.Error.WriteLine("[Podish.Cli] --tailscale requires --network private.");
+                context.ExitCode = 125;
+                return;
+            }
+
             if (networkMode == NetworkMode.Host && publishRaw.Length > 0)
             {
                 Console.Error.WriteLine("[Podish.Cli] Error: --publish/-p is not supported in host network mode.");
@@ -497,6 +508,7 @@ internal class Program
                 Hostname = hostname,
                 AutoRemove = autoRemove,
                 NetworkMode = networkMode,
+                Tailscale = tailscale,
                 Image = image,
                 ImagePlatform = platform,
                 Rootfs = rootfs,
@@ -596,6 +608,7 @@ internal class Program
                 containerName,
                 hostname,
                 spec.NetworkMode,
+                spec.Tailscale,
                 imageRef,
                 containerDir,
                 containerLogDriver,
@@ -831,6 +844,7 @@ internal class Program
                 metadata.Name,
                 spec.Hostname ?? ResolveContainerHostname(null, metadata.Name, containerId),
                 spec.NetworkMode,
+                spec.Tailscale,
                 imageRef,
                 containerDir,
                 containerLogDriver,
@@ -1407,6 +1421,8 @@ internal class Program
         var deviceQuotaOption = new Option<long?>("--data-quota-bytes", "Override logical data quota in bytes (4 GiB by default; 0 = legacy unlimited)");
         androidRunCommand.AddOption(deviceDataOption);
         androidRunCommand.AddOption(deviceQuotaOption);
+        var deviceTailscaleOption = new Option<bool>("--tailscale", "Join an independent Tailnet as a temporary node.");
+        androidRunCommand.AddOption(deviceTailscaleOption);
         androidRunCommand.SetHandler(async context =>
         {
             try
@@ -1416,7 +1432,8 @@ internal class Program
                     throw new ArgumentException("Device configuration is too large.");
                 var device = AndroidDeviceConfig.Parse(await File.ReadAllTextAsync(configPath));
                 var runArgs = device.NativeSoftwareRunArguments(context.ParseResult.GetValueForOption(deviceImageOption)!,
-                    context.ParseResult.GetValueForOption(deviceDataOption), context.ParseResult.GetValueForOption(deviceQuotaOption));
+                    context.ParseResult.GetValueForOption(deviceDataOption), context.ParseResult.GetValueForOption(deviceQuotaOption),
+                    tailscale: context.ParseResult.GetValueForOption(deviceTailscaleOption));
                 if (context.ParseResult.GetValueForOption(deviceCheckRuntimeOption))
                 {
                     if (!context.ParseResult.GetValueForOption(deviceDryRunOption))
@@ -1888,7 +1905,7 @@ internal class Program
         string? dataVolume, string dataVolumeFormat, long? dataQuotaBytes, string[] tmpfsMounts, string[] guestEnvs, string? user, string[] dnsServers, bool rootfsMode, bool useTty, bool strace, bool useEngineInit,
         ContainerFileSystemBackend fsBackend,
         string containersDir,
-        string containerId, string? containerName, string hostname, NetworkMode networkMode, string image,
+        string containerId, string? containerName, string hostname, NetworkMode networkMode, bool tailscale, string image,
         string containerDir, ContainerLogDriver logDriver,
         ContainerEventStore eventStore, IReadOnlyList<PublishedPortSpec> publishedPorts, string? guestStatsExportDir,
         long? memoryQuotaBytes, int virtualCpuCount, string[] cpuOptions, bool enablePulseServer, bool enableWaylandServer,
@@ -1980,6 +1997,7 @@ internal class Program
                 ContainerId = containerId,
                 Hostname = hostname,
                 NetworkMode = networkMode,
+                Tailscale = tailscale,
                 Image = image,
                 ContainerDir = containerDir,
                 LogDriver = logDriver,
