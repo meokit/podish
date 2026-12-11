@@ -46,7 +46,9 @@ concurrency:
 jobs:
   deploy:
     name: Build Release publish and deploy
-    runs-on: macos-14
+    # macos-latest is the arm64 image this repository can schedule; the explicit
+    # macos-14 label is rejected here as an unsupported runner configuration.
+    runs-on: macos-latest
     environment: cloudflare-pages
     steps:
       # A validation run (both skips on) builds and audits the publish but touches
