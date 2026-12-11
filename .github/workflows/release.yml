@@ -189,8 +189,18 @@ jobs:
         run: |
           set -euo pipefail
           tag="${RELEASE_TAG}"
+          # A pre-release suffix must not publish as a stable release: consumers
+          # treat the stable list as shippable. Match the conventional suffixes
+          # anywhere in the version, e.g. v0.3.1-rc2 or v1.0.0-beta.3.
+          prerelease=""
+          if printf '%s' "$tag" | grep -qiE '(^|[-.])[0-9]*(rc|pre|alpha|beta|dev)[.-]?[0-9]*$'; then
+            prerelease="--prerelease"
+            echo "Tag $tag is a pre-release"
+          fi
           if ! gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "$GH_REPO" --title "$tag" --generate-notes
+            gh release create "$tag" --repo "$GH_REPO" --title "$tag" --generate-notes $prerelease
+          elif [ -n "$prerelease" ]; then
+            gh release edit "$tag" --repo "$GH_REPO" --prerelease
           fi
           gh release upload "$tag" --repo "$GH_REPO" \
             release-artifacts/podishcli-*-linux-x64-nativeaot-publish.tar.gz \
