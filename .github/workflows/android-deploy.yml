@@ -144,7 +144,17 @@ jobs:
       - name: Ensure the production custom domain is attached
         run: python3 Podish.Browser/scripts/ensure_andish_domain.py
 
+      # Release payload and deployment code stay pinned to the audited producer.
+      # The deployment gate is infrastructure code belonging to this workflow,
+      # so fixes to it can validate previously built artifacts without rebuilding.
+      - name: Checkout current deployment gate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .andish-deployment-gate
+          persist-credentials: false
+
       - name: Validate production custom domain and image range serving
         run: |
-          python3 Podish.Browser/scripts/check_andish_deployment.py https://andish.meokit.com \
+          python3 .andish-deployment-gate/Podish.Browser/scripts/check_andish_deployment.py https://andish.meokit.com \
             --expected-image Podish.Browser/cloudflare-pages/.dist/android/image.json --wait-seconds 600

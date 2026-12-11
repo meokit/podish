@@ -1,19 +1,55 @@
 #!/usr/bin/env python3
 """HTTPS smoke check for an Android Pages deployment (no Tailscale credentials)."""
 import argparse
+from email.parser import BytesHeaderParser
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import tempfile
 import time
-from urllib.request import Request, urlopen
 from urllib.parse import urljoin, urlsplit
 
 
 def response(url, *, method="GET", headers=None, max_bytes=25 * 1024 ** 2):
-    with urlopen(Request(url, method=method, headers=headers or {}), timeout=30) as req:
-        # Never download a complete gigabyte-scale object if a broken Range
-        # route returns 200. Bound smoke-test memory and network use.
-        return req.status, req.headers, req.read(max_bytes + 1)
+    # Use a standard curl HTTPS client, as used for production HTTP diagnostics.
+    # Keep TLS verification enabled and never fetch a complete gigabyte-scale
+    # object if a broken Range route returns 200.
+    with tempfile.TemporaryDirectory() as temp:
+        header_file = Path(temp) / "headers"
+        body_file = Path(temp) / "body"
+        command = ["curl", "--silent", "--show-error", "--connect-timeout", "15",
+                   "--max-time", "45", "--dump-header", str(header_file),
+                   "--output", str(body_file), "--write-out", "%{http_code}"]
+        if method == "HEAD":
+            command.append("--head")
+        else:
+            command += ["--max-filesize", str(max_bytes)]
+        for key, value in (headers or {}).items():
+            command += ["--header", f"{key}: {value}"]
+        try:
+            result = subprocess.run(command + [url], capture_output=True, text=True,
+                                    timeout=50, check=False)
+        except subprocess.TimeoutExpired as error:
+            raise OSError(f"Request timed out: {url}") from error
+        if result.returncode:
+            raise OSError(f"curl {method} {url}: {result.stderr.strip()}")
+        # CONNECT proxies and informational responses can emit more than one
+        # header block. Parse the final HTTP response, not the proxy response.
+        blocks = header_file.read_bytes().replace(b"\r\n", b"\n").split(b"\n\n")
+        final = next((block for block in reversed(blocks) if block.startswith(b"HTTP/")), None)
+        if final is None:
+            raise ValueError(f"Missing HTTP response headers: {url}")
+        info = BytesHeaderParser().parsebytes(final.partition(b"\n")[2])
+        status = int(result.stdout.strip())
+        if status >= 400:
+            raise ValueError(f"HTTP {status}: {url}")
+        if method == "HEAD":
+            return status, info, b""
+        with body_file.open("rb") as body:
+            data = body.read(max_bytes + 1)
+        require(len(data) <= max_bytes, f"Response exceeded byte limit: {url}")
+        return status, info, data
 
 
 def require(condition, message):
