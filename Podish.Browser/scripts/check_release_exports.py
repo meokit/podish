@@ -15,6 +15,7 @@ FORBIDDEN = {
     "RunWireGuardSelfTest",
     "PrepareTailnetDataPlane",
     "PrepareTailnetExitDataPlane",
+    "PrepareLiveTailnetDataPlane",
     "PollTailnetRelay",
     "StopTailnetDataPlane",
 }

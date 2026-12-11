@@ -46,6 +46,10 @@ export function createDerpWebSocketTransport(url, sidecar, irq) {
         while (!stopped && sidecar.status() === DERP_OPEN) {
             const bytes = sidecar.egress.tryRead()
             if (bytes) {
+                // The owner worker can revoke its policy while this page is
+                // draining previously queued packets. Never submit another
+                // send after observing the shared closed state.
+                if (sidecar.status() !== DERP_OPEN) break
                 if (socket.readyState !== WebSocket.OPEN ||
                     socket.bufferedAmount + bytes.length > DERP_STREAM_CAPACITY) {
                     fail(DERP_OVERFLOW, 'DERP WebSocket outbound buffer unavailable/full')

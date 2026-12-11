@@ -1,0 +1,39 @@
+name: Build Andish Android release
+
+# Manual orchestration for a new source image and both complete runtimes.
+# The two consumer workflows can also be dispatched independently to reuse
+# an existing verified source-image artifact without rebuilding AOSP.
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_browser:
+        description: Publish the Browser bundle to andish.meokit.com after build
+        default: false
+        type: boolean
+      r2_bucket:
+        description: R2 bucket provisioned for Andish
+        default: andish
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  images:
+    uses: ./.github/workflows/android-images.yml
+
+  macos:
+    needs: images
+    uses: ./.github/workflows/android-macos.yml
+    with:
+      image_run_id: ${{ github.run_id }}
+
+  browser:
+    needs: images
+    uses: ./.github/workflows/android-browser.yml
+    with:
+      image_run_id: ${{ github.run_id }}
+      deploy: ${{ inputs.deploy_browser }}
+      r2_bucket: ${{ inputs.r2_bucket }}
+    secrets: inherit

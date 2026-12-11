@@ -1,5 +1,44 @@
 # Android 13 image pipeline consolidation plan
 
+## Release bundle handoff (2026-12-11)
+
+The Native and Browser packaging jobs can now share a verified, versioned
+two-store artifact created by
+[`android/prepare-release-images.py`](../android/prepare-release-images.py).
+The exact producer invocation and artifact contract are documented in
+[Android release image bundle](../android/README.md#andish-native-and-browser-release-image-bundle).
+This is an additive release producer, not a migration of the historical
+fixture, overlay and `lite` commands listed below.
+
+The new Browser `webview` trim deliberately retains the matched source
+provider/client, preopt and feature; both physical tar blobs have the
+software Wayland HAL. The trimmer makes the same other removals as the
+existing `lite` profile. Both stores are indexed and content-addressed.
+Producer verification checks the original Round 2/NFC Stage 2 checksums,
+receipt and pinned build provenance, then the complete release bundle.
+Consumers must reject fixtures and must not modify the image paths or blobs.
+
+A real-size local fixture run used the historical secure2 Native 0005 tar
+(`5e58e5a42c1fa471eb8d71a71387ecaf97186285d61faab8350d9f61a90b0765`)
+and the existing AArch64 HWC
+(`c66e2955ce7261f81877acb55e02f7534f0d8438c3f3baf70e618c26556033c9`).
+The complete Stage 2 partition/checksum/source receipt was not available
+locally, so this was explicitly a fixture, not a newly source-built release.
+The preparation and separate full verification passed:
+
+| Store | Physical blob size | Blob SHA-256 |
+| --- | ---: | --- |
+| Native | 1,219,553,280 B | `396d4d8f37608b274b4a8ef33d0eaee151fed0cba429a49206d14484bcfe73f5` |
+| Browser webview | 1,169,766,400 B | `724672ff9aa8dd50827cb6a3ca7b773391b5f2e0041af4e8bf83abf3ca831ee3` |
+
+The default release verification refused the same fixture. The static
+gate validates byte-identical WebView/Browser2 payloads and metadata,
+feature permissions, Round 2/NFC, native HWC ABI and source selection,
+and index offsets (without booting Android). The real-size fixture is
+available for runtime testing. A fresh source build on the pinned Linux
+builder and both Native and Browser runtime smoke tests remain separate
+release gates.
+
 Keep the Linux build and export commands as the producers of the two partition images and two rootfs tars. Give the test host one interface for choosing a verified tar, preparing a store or Native fixture, and appending a diagnostic layer. The first migration target is an existing artifact: the same full Native tar must still boot the Native runner, supply the WebView provider, and serve as a Browser-indexed base for the tailnet harness.
 
 ## Inventory

@@ -10,7 +10,7 @@ using Fiberish.Syscalls;
 
 namespace Fiberish.VFS;
 
-public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatcherEdgeWaitSource, ITaskWaitSource,
+public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatcherEdgeWaitSource, ITaskWaitSource,
     ISocketEndpointOps, ISocketDataOps, ISocketOptionOps, ISocketStreamInfo
 {
     private const int NetErrInvalidArg = -1;
@@ -72,6 +72,10 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     private int _egressDrainCursor;
     private uint _socketMark;
     private bool _egressErrorLatched;
+    // A raw-IP smoltcp stream can transition from SYN_SENT to CLOSED before
+    // epoll wakes the caller. Retain that outcome until Linux SO_ERROR or the
+    // first I/O consumes it; CLOSED is not evidence of a connected stream.
+    private bool _streamConnectPending;
 
     public NetstackSocketInode(ulong ino, SuperBlock sb, LoopbackNetNamespace @namespace, SocketType socketType,
         AddressFamily addressFamily = AddressFamily.InterNetwork, GuestNetworkState? tunnelRoutes = null, bool icmp = false)
@@ -151,7 +155,11 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     public IPEndPoint? RemoteEndPoint =>
         _egressStream?.GuestRemoteEndPoint ?? _stream?.RemoteEndPoint ?? _lastDatagramPeer;
 
-    public async ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags)
+    public ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags) =>
+        _networkProfile == null ? SendCoreAsync(file, task, buffer, flags) :
+        ProfileIoAsync(SendCoreAsync(file, task, buffer, flags), task, "send", buffer.Length, flags);
+
+    private async ValueTask<int> SendCoreAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags)
     {
         if (_socketType == SocketType.Dgram)
         {
@@ -169,6 +177,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         if (_shutdownWrite)
             return -(int)Errno.EPIPE;
         Drive();
+        var connectError = ConsumeStreamConnectError();
+        if (connectError != 0) return connectError;
         if (IsTerminalWriteClosed())
             return -(int)Errno.EPIPE;
 
@@ -184,6 +194,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             var ok = await WaitForAsync(task, PollEvents.POLLOUT, () => _stream.CanWrite || IsTerminalWriteClosed());
             if (!ok)
                 return _sendTimeoutMs > 0 ? -(int)Errno.EINTR : -(int)Errno.ERESTARTSYS;
+            connectError = ConsumeStreamConnectError();
+            if (connectError != 0) return connectError;
             if (_shutdownWrite || IsTerminalWriteClosed())
                 return -(int)Errno.EPIPE;
         }
@@ -202,7 +214,12 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         return MapNetstackIoError(rc, forSend: true);
     }
 
-    public async ValueTask<int> RecvAsync(LinuxFile file, FiberTask task, byte[] buffer, int flags, int maxBytes = -1)
+    public ValueTask<int> RecvAsync(LinuxFile file, FiberTask task, byte[] buffer, int flags, int maxBytes = -1) =>
+        _networkProfile == null ? RecvCoreAsync(file, task, buffer, flags, maxBytes) :
+        ProfileIoAsync(RecvCoreAsync(file, task, buffer, flags, maxBytes), task, "recv",
+            maxBytes > 0 ? Math.Min(buffer.Length, maxBytes) : buffer.Length, flags);
+
+    private async ValueTask<int> RecvCoreAsync(LinuxFile file, FiberTask task, byte[] buffer, int flags, int maxBytes)
     {
         var recvLen = maxBytes > 0 ? Math.Min(maxBytes, buffer.Length) : buffer.Length;
         if (recvLen <= 0) return 0;
@@ -233,6 +250,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         if (_shutdownRead)
             return 0;
         Drive();
+        var connectError = ConsumeStreamConnectError();
+        if (connectError != 0) return connectError;
         if (HasReadEof())
             return 0;
 
@@ -250,11 +269,16 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             var ok = await WaitForAsync(task, PollEvents.POLLIN, () => _stream.CanRead || HasReadEof());
             if (!ok)
                 return _receiveTimeoutMs > 0 ? -(int)Errno.EINTR : -(int)Errno.ERESTARTSYS;
+            connectError = ConsumeStreamConnectError();
+            if (connectError != 0) return connectError;
             if (HasReadEof())
                 return 0;
         }
 
-        var rc = _stream.TryReceive(buffer.AsSpan(0, recvLen), out var read);
+        int read;
+        var rc = (flags & LinuxConstants.MSG_PEEK) != 0
+            ? _stream.TryPeek(buffer.AsSpan(0, recvLen), out read)
+            : _stream.TryReceive(buffer.AsSpan(0, recvLen), out read);
         if (rc == 0)
         {
             Drive();
@@ -363,7 +387,9 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         {
             if (_egressStream != null)
                 return await WriteVEgressAsync(engine, file, task, iovs, totalLength, flags);
-            return await WriteVStreamAsync(engine, file, task, iovs, totalLength, flags);
+            var operation = WriteVStreamAsync(engine, file, task, iovs, totalLength, flags);
+            return _networkProfile == null ? await operation :
+                await ProfileIoAsync(operation, task, "writev", totalLength, flags);
         }
 
         if (totalLength > 65536)
@@ -410,6 +436,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         }
 
         Drive();
+        var connectError = ConsumeStreamConnectError();
+        if (connectError != 0) return connectError;
         if (IsTerminalWriteClosed())
         {
             if ((flags & LinuxConstants.MSG_NOSIGNAL) == 0)
@@ -426,6 +454,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             var ok = await WaitForAsync(task, PollEvents.POLLOUT, () => _stream.CanWrite || IsTerminalWriteClosed());
             if (!ok)
                 return _sendTimeoutMs > 0 ? -(int)Errno.EINTR : -(int)Errno.ERESTARTSYS;
+            connectError = ConsumeStreamConnectError();
+            if (connectError != 0) return connectError;
             if (_shutdownWrite || IsTerminalWriteClosed())
             {
                 if ((flags & LinuxConstants.MSG_NOSIGNAL) == 0)
@@ -599,7 +629,10 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
     {
         if (!TryTranslateSocketEndPoint(endpoint, forBind: false, out var ipEp, out var err))
             return err;
-        return await ConnectAsyncImpl(file, task, ipEp);
+        BeginNetworkProfile(task, ipEp);
+        var rc = await ConnectAsyncImpl(file, task, ipEp);
+        if (_networkProfile != null) EmitNetworkProfile("connect.return", $"rc={rc}");
+        return rc;
     }
 
     public async ValueTask<AcceptedSocketResult> AcceptAsync(LinuxFile file, FiberTask task, int flags)
@@ -661,6 +694,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
     public int Shutdown(LinuxFile file, FiberTask task, int how)
     {
+        if (_networkProfile != null) EmitNetworkProfile("shutdown", $"how={how}");
         if (how is < 0 or > 2)
             return -(int)Errno.EINVAL;
         if (_socketType != SocketType.Stream)
@@ -770,7 +804,9 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     return 0;
                 }
                 case GuestSocketMark.SO_MARK:
-                    return GuestSocketMark.TrySet(task, value, ref _socketMark);
+                    var markRc = GuestSocketMark.TrySet(task, value, ref _socketMark);
+                    if (_networkProfile != null) EmitNetworkProfile("mark", $"rc={markRc} mark=0x{_socketMark:x}");
+                    return markRc;
                 default:
                     return -(int)Errno.ENOPROTOOPT;
             }
@@ -890,7 +926,10 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                     return 0;
                 case LinuxConstants.SO_ERROR:
                     if (destination.Length < 4) return -(int)Errno.EINVAL;
+                    if (_streamConnectPending) Drive();
+                    LatchStreamConnectError();
                     LatchEgressError();
+                    if (_networkProfile != null) EmitNetworkProfile("so_error", $"errno={_socketError}");
                     BitConverter.TryWriteBytes(destination, _socketError);
                     _socketError = 0;
                     return 0;
@@ -1182,9 +1221,14 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         if (rc != 0)
             return MapConnectError(rc);
 
+        _socketError = 0;
+        _streamConnectPending = true;
+        if (_networkProfile != null) ProfileStreamEndpoints();
         DriveAndNotify();
+        var connectError = ConsumeStreamConnectError();
+        if (connectError != 0) return connectError;
         if ((file.Flags & FileFlags.O_NONBLOCK) != 0)
-            return _stream.State == 4 ? 0 : -(int)Errno.EINPROGRESS;
+            return _stream.State >= 4 ? 0 : -(int)Errno.EINPROGRESS;
 
         var sawEstablished = _stream.State >= 4;
         var ok = await WaitForAsync(task, PollEvents.POLLOUT, () =>
@@ -1200,6 +1244,9 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             return _sendTimeoutMs > 0 ? -(int)Errno.EINTR : -(int)Errno.ERESTARTSYS;
         if (!sawEstablished)
         {
+            // A blocking caller receives the error directly via connect().
+            // Do not report the same failure again as a pending SO_ERROR.
+            _ = ConsumeStreamConnectError();
             _stream.Dispose();
             _stream = null;
             return -(int)Errno.ECONNREFUSED;
@@ -1481,6 +1528,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
         if (_stream != null)
         {
+            LatchStreamConnectError();
+            if (_networkProfile != null) ProfileStreamState();
             if ((events & PollEvents.POLLIN) != 0 && (_stream.CanRead || HasReadEof()))
                 revents |= PollEvents.POLLIN;
             if ((events & PollEvents.POLLOUT) != 0 && !_shutdownWrite && _stream.CanWrite)
@@ -1491,6 +1540,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
                 revents |= PollEvents.POLLHUP;
             if ((_shutdownWrite && !_stream.CanWrite) || IsTerminalWriteClosed())
                 revents |= PollEvents.POLLERR;
+            if (_networkProfile != null) ProfilePoll(events, revents);
         }
 
         return revents;
@@ -1565,6 +1615,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
     private void CloseSocketHandles()
     {
+        if (_networkProfile != null) EndNetworkProfile();
         if (_stream != null && _lingerEnabled && _lingerSeconds == 0)
         {
             // SO_LINGER {on,0}: abort with RST instead of a graceful FIN handshake.
@@ -1584,6 +1635,7 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
         _egressStream = null;
         _listener = null;
         _stream = null;
+        _streamConnectPending = false;
         _udp = null;
         _pendingDatagram = null;
         _pendingDatagramLength = 0;
@@ -1661,6 +1713,8 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
             if (_namespace.Poll(nowMs) > 0)
                 break;
         }
+        LatchStreamConnectError();
+        if (_networkProfile != null) ProfileStreamState();
     }
 
     private void DriveAndNotify()
@@ -2179,6 +2233,31 @@ public sealed class NetstackSocketInode : Inode, IDispatcherWaitSource, IDispatc
 
         _socketError = errno;
         _egressErrorLatched = true;
+    }
+
+    /// <summary>
+    /// Observe the nonblocking smoltcp handshake outcome whether a direct
+    /// syscall or the asynchronous namespace wait pump sees it first.
+    /// The backend exposes TCP states, not the close cause: match the
+    /// existing blocking-connect ECONNREFUSED mapping for an unsuccessful
+    /// handshake. Do not relatch after SO_ERROR has consumed the error.
+    /// </summary>
+    private void LatchStreamConnectError()
+    {
+        if (!_streamConnectPending || _stream == null) return;
+        var state = _stream.State;
+        if (state is 2 or 3) return; // SYN_SENT / SYN_RECEIVED
+        _streamConnectPending = false;
+        if (state == 0) _socketError = (int)Errno.ECONNREFUSED;
+    }
+
+    private int ConsumeStreamConnectError()
+    {
+        LatchStreamConnectError();
+        if (_egressStream != null || _socketError == 0) return 0;
+        var error = _socketError;
+        _socketError = 0;
+        return -error;
     }
 
     private async ValueTask<int> WaitForEgressReadyAsync(FiberTask task, Func<bool> ready, int? timeoutMs)

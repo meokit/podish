@@ -5,6 +5,7 @@ using System.Reflection;
 using Fiberish.Core.Native;
 using Fiberish.Core.Net;
 using Fiberish.Native;
+using Fiberish.Syscalls;
 using Fiberish.Tests.Syscalls;
 using Fiberish.VFS;
 using Xunit;
@@ -125,6 +126,140 @@ public sealed class TunnelNetstackTests
         Assert.Equal((ushort)80, BinaryPrimitives.ReadUInt16BigEndian(tcp.AsSpan(2)));
         Assert.Equal(0x02, tcp[13] & 0x12); // SYN, not ACK.
         _output.WriteLine($"tunnel_tx: IPv4 TCP SYN {local} -> {destination}, {packet.Length} bytes, flags=0x{tcp[13]:x2}");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Tunnel_NonblockingConnectRefusedByPeerReportsSocketErrorOnce(bool pollFirst)
+    {
+        using var env = NewTunnelEnv(out var ns);
+        InstallDefaultRoute(env);
+        // A second, wholly local namespace with no listener naturally rejects
+        // the connection. No host socket or external network is involved.
+        using var peer = LoopbackNetNamespace.CreateTunnel(RemoteIp, 24, Mtu);
+        var (file, inode) = CreateSocket(env, LinuxConstants.SOCK_STREAM | LinuxConstants.SOCK_NONBLOCK);
+        var destination = new IPEndPoint(IPAddress.Parse("100.64.0.1"), 443);
+        Assert.Equal(-(int)Errno.EINPROGRESS, await inode.ConnectAsync(file, env.Task, destination));
+        Assert.Equal(0, ReadSocketError(inode, file, env));
+        Assert.Equal(0, inode.Poll(file, PollEvents.POLLOUT) & PollEvents.POLLOUT);
+
+        Assert.Equal(0, Inject(peer, TakePacket(ns)));
+        peer.Poll(Environment.TickCount64);
+        Assert.Equal(0, Inject(ns, TakePacket(peer)));
+
+        // Readiness must not look like a successful connection to a caller
+        // that polls and then reads SOL_SOCKET/SO_ERROR (e.g. Chromium).
+        if (pollFirst)
+        {
+            var ready = inode.Poll(file, PollEvents.POLLOUT);
+            Assert.NotEqual(0, ready & PollEvents.POLLERR);
+        }
+        Assert.Equal((int)Errno.ECONNREFUSED, ReadSocketError(inode, file, env));
+        Assert.Equal(0, ReadSocketError(inode, file, env));
+        AssertNoHostSockets(inode);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Tunnel_FirstIoAfterRefusedConnectConsumesError(bool send)
+    {
+        using var env = NewTunnelEnv(out var ns);
+        InstallDefaultRoute(env);
+        using var peer = LoopbackNetNamespace.CreateTunnel(RemoteIp, 24, Mtu);
+        var (file, inode) = CreateSocket(env, LinuxConstants.SOCK_STREAM | LinuxConstants.SOCK_NONBLOCK);
+        Assert.Equal(-(int)Errno.EINPROGRESS,
+            await inode.ConnectAsync(file, env.Task, new IPEndPoint(IPAddress.Parse("100.64.0.1"), 443)));
+        Assert.Equal(0, Inject(peer, TakePacket(ns)));
+        peer.Poll(Environment.TickCount64);
+        Assert.Equal(0, Inject(ns, TakePacket(peer)));
+
+        var rc = send
+            ? await inode.SendAsync(file, env.Task, new byte[1], LinuxConstants.MSG_DONTWAIT)
+            : await inode.RecvAsync(file, env.Task, new byte[1], LinuxConstants.MSG_DONTWAIT);
+        Assert.Equal(-(int)Errno.ECONNREFUSED, rc);
+        Assert.Equal(0, ReadSocketError(inode, file, env));
+        AssertNoHostSockets(inode);
+    }
+
+    [Fact]
+    public async Task Tunnel_NonblockingConnectAcceptedByPeerReportsZeroSocketError()
+    {
+        using var env = NewTunnelEnv(out var ns);
+        InstallDefaultRoute(env);
+        using var peer = LoopbackNetNamespace.CreateTunnel(RemoteIp, 24, Mtu);
+        using var listener = peer.CreateTcpListener();
+        Assert.Equal(0, listener.TryListen(443, 1));
+        var (file, inode) = CreateSocket(env, LinuxConstants.SOCK_STREAM | LinuxConstants.SOCK_NONBLOCK);
+        var destination = new IPEndPoint(IPAddress.Parse("100.64.0.1"), 443);
+        Assert.Equal(-(int)Errno.EINPROGRESS, await inode.ConnectAsync(file, env.Task, destination));
+        Assert.Equal(0, Inject(peer, TakePacket(ns)));
+        peer.Poll(Environment.TickCount64);
+        Assert.Equal(0, Inject(ns, TakePacket(peer)));
+        var ready = inode.Poll(file, PollEvents.POLLOUT);
+        Assert.NotEqual(0, ready & PollEvents.POLLOUT);
+        Assert.Equal(0, ready & PollEvents.POLLERR);
+        Assert.Equal(0, ReadSocketError(inode, file, env));
+        // Deliver the final ACK to complete the peer's handshake.
+        Assert.Equal(0, Inject(peer, TakePacket(ns)));
+        peer.Poll(Environment.TickCount64);
+        Assert.True(listener.AcceptPending);
+        using var accepted = listener.Accept();
+        AssertNoHostSockets(inode);
+    }
+
+    [Fact]
+    public async Task Tunnel_StreamMsgPeekDoesNotConsumeBytesOrReadiness()
+    {
+        using var env = NewTunnelEnv(out var ns);
+        InstallDefaultRoute(env);
+        using var peer = LoopbackNetNamespace.CreateTunnel(RemoteIp, 24, Mtu);
+        using var listener = peer.CreateTcpListener();
+        Assert.Equal(0, listener.TryListen(443, 1));
+        var (file, inode) = CreateSocket(env, LinuxConstants.SOCK_STREAM | LinuxConstants.SOCK_NONBLOCK);
+        Assert.Equal(-(int)Errno.EINPROGRESS,
+            await inode.ConnectAsync(file, env.Task, new IPEndPoint(IPAddress.Parse("100.64.0.1"), 443)));
+        Assert.Equal(0, Inject(peer, TakePacket(ns)));
+        peer.Poll(Environment.TickCount64);
+        Assert.Equal(0, Inject(ns, TakePacket(peer)));
+        Assert.NotEqual(0, inode.Poll(file, PollEvents.POLLOUT) & PollEvents.POLLOUT);
+        Assert.Equal(0, Inject(peer, TakePacket(ns)));
+        peer.Poll(Environment.TickCount64);
+        using var accepted = listener.Accept();
+
+        var body = new byte[] { 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58 };
+        Assert.Equal(0, accepted.TrySend(body, out var written));
+        Assert.Equal(body.Length, written);
+        peer.Poll(Environment.TickCount64);
+        var packet = new byte[Mtu];
+        while (Drain(peer, packet, out var length) == 1)
+            Assert.Equal(0, Inject(ns, packet.AsSpan(0, checked((int)length)).ToArray()));
+        Assert.NotEqual(0, inode.Poll(file, PollEvents.POLLIN) & PollEvents.POLLIN);
+
+        var first = new byte[4];
+        var entire = new byte[body.Length];
+        var peek = LinuxConstants.MSG_PEEK | LinuxConstants.MSG_DONTWAIT;
+        Assert.Equal(first.Length, await inode.RecvAsync(file, env.Task, first, peek));
+        Assert.Equal(body[..4], first);
+        Assert.NotEqual(0, inode.Poll(file, PollEvents.POLLIN) & PollEvents.POLLIN);
+        Assert.Equal(body.Length, await inode.RecvAsync(file, env.Task, entire, peek));
+        Assert.Equal(body, entire);
+        Assert.NotEqual(0, inode.Poll(file, PollEvents.POLLIN) & PollEvents.POLLIN);
+        Assert.Equal(body.Length, await inode.RecvAsync(file, env.Task, entire, LinuxConstants.MSG_DONTWAIT));
+        Assert.Equal(body, entire);
+        Assert.Equal(0, inode.Poll(file, PollEvents.POLLIN) & PollEvents.POLLIN);
+        Assert.Equal(-(int)Errno.EAGAIN, await inode.RecvAsync(file, env.Task, first, peek));
+        AssertNoHostSockets(inode);
+    }
+
+    private static int ReadSocketError(NetstackSocketInode inode, LinuxFile file, SyscallTestEnv env)
+    {
+        Span<byte> error = stackalloc byte[4];
+        Assert.Equal(0, inode.GetSocketOption(file, env.Task, LinuxConstants.SOL_SOCKET, LinuxConstants.SO_ERROR,
+            error, out var written));
+        Assert.Equal(4, written);
+        return BinaryPrimitives.ReadInt32LittleEndian(error);
     }
 
     [Fact]

@@ -13,9 +13,12 @@ public static class AndroidBootStorage
         "/second_stage_resources"
     ];
 
-    public static void PrepareIndex(LayerIndex index)
+    private static IEnumerable<string> GetBootPaths(bool nativeGraphicsSysfs) =>
+        nativeGraphicsSysfs ? BootPaths.Append("/sys") : BootPaths;
+
+    public static void PrepareIndex(LayerIndex index, bool nativeGraphicsSysfs = false)
     {
-        foreach (var path in BootPaths.Append("/data"))
+        foreach (var path in GetBootPaths(nativeGraphicsSysfs).Append("/data"))
         {
             if (!index.TryGetEntry(path, out var entry))
             {
@@ -29,9 +32,9 @@ public static class AndroidBootStorage
         }
     }
 
-    internal static IEnumerable<ContainerFileSystemMount> Mounts(KernelRuntime runtime)
+    internal static IEnumerable<ContainerFileSystemMount> Mounts(KernelRuntime runtime, bool nativeGraphicsSysfs = false)
     {
-        foreach (var path in BootPaths)
+        foreach (var path in GetBootPaths(nativeGraphicsSysfs))
         {
             var inode = ContainerStorageMounts.ResolveMountTarget(runtime, path).Dentry!.Inode!;
             yield return ContainerStorageMounts.Tmpfs(path, inode.Mode, inode.Uid, inode.Gid);

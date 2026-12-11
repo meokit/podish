@@ -1,0 +1,27 @@
+warning [07:48:34.445] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314444 event=connect.begin pid=2124 uid=10047 mark=64 local=? remote=100.64.0.3:443 target=100.64.0.3:443 tid=2262
+warning [07:48:34.445] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314444 event=endpoints pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443
+warning [07:48:34.445] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314444 event=state pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 old=-1 state=2
+warning [07:48:34.445] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314444 event=connect.return pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 rc=-115
+warning [07:48:34.447] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314445 event=mark pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 rc=0 mark=0x64
+warning [07:48:34.449] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314448 event=state pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 old=2 state=4
+warning [07:48:34.449] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314448 event=poll pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 requested=0x4 returned=0x4
+warning [07:48:34.449] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314448 event=so_error pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 errno=0
+warning [07:48:34.454] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314453 event=so_error pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 errno=0
+warning [07:48:34.507] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314505 event=recv pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=1 flags=0x2 rc=-11
+warning [07:48:34.681] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314680 event=recv pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=1 flags=0x2 rc=-11
+warning [07:48:34.797] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314795 event=send pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=517 flags=0x4000 rc=517
+warning [07:48:34.834] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975314832 event=recv pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=17408 flags=0x0 rc=996
+warning [07:48:55.735] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975335734 event=send pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=64 flags=0x4000 rc=64
+warning [07:48:55.827] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975335825 event=recv pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=17408 flags=0x0 rc=61
+warning [07:48:55.827] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975335826 event=recv pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=1 flags=0x2 rc=-11
+warning [07:48:56.321] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975336320 event=recv pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=1 flags=0x2 rc=-11
+warning [07:48:56.442] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975336440 event=send pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=104 flags=0x4000 rc=104
+warning [07:48:56.971] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975336970 event=recv pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=1 flags=0x2 rc=1
+warning [07:48:57.031] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975337029 event=recv pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=1 flags=0x2 rc=1
+warning [07:48:57.031] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975337029 event=recv pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=1 flags=0x2 rc=1
+warning [07:48:57.072] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975337071 event=recv pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=1 flags=0x2 rc=1
+warning [07:48:57.478] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975337476 event=send pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=31 flags=0x4000 rc=31
+warning [07:48:57.616] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975337614 event=send pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=430 flags=0x4000 rc=430
+warning [07:48:57.616] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975337615 event=recv pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=17408 flags=0x0 rc=62
+warning [07:48:57.651] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975337649 event=send pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443 tid=2262 requested=24 flags=0x4000 rc=24
+warning [07:48:58.729] [WARN] Fiberish.NetworkProfile: NET_PROFILE id=9 ms=1796975338727 event=close pid=2124 uid=10047 mark=64 local=10.88.0.2:49294 remote=100.64.0.3:443

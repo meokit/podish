@@ -115,3 +115,117 @@ script.
 The default publish directory of `deploy_pages.py` is
 `artifacts/browser-publish/wwwroot`, matching `shared_toolchain.py publish
 --out artifacts/browser-publish`.
+
+## 4. Andish Android release pipeline
+
+Andish is independent of the Podish Linux Pages/CLI release. To produce both
+runtimes from a fresh source image in one run, dispatch **Build Andish Android
+release** (`android-release.yml`): the image job finishes before the macOS and
+Browser builds run in parallel. Once an image artifact is available, the two
+consumer workflows can also be dispatched individually. Its source image
+producer is `.github/workflows/android-images.yml` (**manual only**, on the
+trusted `self-hosted, linux, x64, android-aosp` runner). Provision a fresh
+pinned clean AOSP checkout, matching ReDroid patch checkout, API 33 NDK, and
+read-only ext4 loop-mount permission for the export step. Set repository
+variables `ANDISH_AOSP_SOURCE`, `ANDISH_REDROID_PATCHES`, `ANDISH_ANDROID_NDK`
+and optionally `ANDISH_AOSP_JOBS` (default 24) and
+`ANDISH_AOSP_BUILDER_IMAGE` (a pinned image ID in a **guest-local** Docker
+daemon). The image job only accepts a manual main-branch run. Provision a
+fresh isolated one-job VM rather than a persistent public-repository
+runner with access to host Docker or private networks; see the
+[isolated runner runbook](../scripts/ci/isolated-runner/README.md).
+A successful build exports the
+matching Stage 2 images with preserved guest metadata, physically integrates
+software Wayland HWC, preserves WebView in the Browser image, and uploads the
+`andish-android-images` artifact. See
+[image pipeline](android-image-pipeline-plan.md) for exact format and local
+qualification fixtures. The release artifact is content-addressed, includes
+both indexed stores and checksums, and is reverified by each consumer.
+
+### macOS build and installer
+
+**Build Andish macOS** (`android-macos.yml`) consumes the same verified image
+artifact and produces `andish-macos-arm64` containing the standalone
+`Andish-arm64.dmg`, package manifest and checksums. The runtime is built with
+the AArch64 JIT and bundled with the software display dependencies and Native
+image. See [macOS build and release contract](android-macos-release.md) for
+local qualification, packaging, and signing/notarization requirements.
+
+### Web build and deployment
+
+Run **Build Andish Browser** (`android-browser.yml`) with the successful image
+workflow run ID. By default it does **not** contact Cloudflare. It publishes
+using the pinned shared Browser toolchain, audits the Release exports, verifies
+the selected image bundle (historical fixture bundles are rejected), and
+uploads two artifacts:
+
+* `andish-browser`: the complete runtime, indexed Browser image, Android-only
+  entry, checksums and a loopback server. Extract it and run
+  `python3 serve.py --dir wwwroot`, then visit `http://127.0.0.1:8081`.
+* `andish-browser-publish`: original audited Wasm publish for the deployment
+  step (before compressing/staging for Pages).
+
+To deploy, explicitly set `deploy=true`. The job uses the existing
+`cloudflare-pages` environment by default (set repository variable
+`ANDISH_DEPLOY_ENV` to use a separate environment). It needs the Cloudflare
+account ID and Pages:Edit API token, plus a pre-created R2 bucket
+(default `andish`) and bucket-scoped, read/write S3-compatible R2 credentials:
+
+- `CLOUDFLARE_ACCOUNT_ID`
+- `CLOUDFLARE_API_TOKEN`
+- `CLOUDFLARE_R2_ACCESS_KEY_ID`
+- `CLOUDFLARE_R2_SECRET_ACCESS_KEY`
+
+The deploy job verifies the original publish and selected images again, creates
+the dedicated Pages project if absent, deploys to its `main` production
+branch, and attaches `andish.meokit.com`. If external DNS serves
+`meokit.com`, provision the custom domain's CNAME to `andish.pages.dev`.
+It does not replace existing unrelated DNS records. The final HTTPS smoke
+check verifies the exact release manifest, COOP/COEP, canonical R2 HEAD and
+Range reads, and first-block and index checksums from
+`https://andish.meokit.com`. This is deployment evidence, not proof of Android
+boot or successful guest Internet access.
+
+The Android path uploads large canonical, uncompressed TAR blobs with the
+R2 S3 multipart API. Neither the TAR nor index is a Pages static asset.
+`/android/image.json` and `image-cache.json` live in the Pages deployment
+rather than a mutable R2 key. The immutable `/android/blobs/<sha>.tar` and
+`/android/indexes/<sha>.index.json` URLs remain usable by running clients
+across website upgrades. Do not delete old objects while old sessions may
+still use them. The Linux deployment path is unchanged.
+
+**Release gating:** the workflow retains the existing prohibition on
+qualification builds and debug probes. An image verification or deployment
+smoke pass does not authorize exposing the experimental Tailnet data plane;
+public user login/routing requires its own control-plane, authorization and
+route-revocation tests.
+
+### Local qualification status
+
+Fresh ordinary and qualification Browser publishes, including the later
+MSG_PEEK follow-up builds, passed the shared-memory ABI audit (37/37 modules). The release export checker accepted
+the ordinary publish and rejected the qualification publish including the strict
+live Tailnet entry point. A real Chromium check of the staged Andish root
+confirmed the Android library, cross-origin isolation, and that asking for the
+qualification login on a Release runtime does not initiate an external request.
+The actual-size historical fixture projection used a 1,169,766,400-byte TAR
+and a 1,397,220-byte index; both are R2 objects, not Pages assets. The local
+bundle served an exact matching first 1 MiB range and the hashed index/manifest
+contract. The release verifier still rejects that historical fixture. An
+approved, clean source image build and the actual Pages/R2 production deploy
+are separate gates.
+
+The local real-image Browser smoke run used the fixture's physical WebView/HWC
+store with the new ordinary Release runtime (before the later independent
+MSG_PEEK follow-up). It accepted the image in 100.1 ms, rendered its first
+Wayland frame in 158.3 s and showed Launcher wallpaper/search at 283.6 s.
+The stop test received one terminal without firing the page timer. The
+terminal code was 1, and the guest logged a scheduler/main-task failure on
+stop; this does not establish graceful guest exit. See the
+[actual frame](andish-release-evidence/browser-fixture-first-content.png)
+and [result](andish-release-evidence/browser-fixture-result.json).
+
+The post-MSG_PEEK ordinary Release output was also assembled into a local
+historical-fixture Browser bundle with all runtime and image bytes, local
+server, and checksum manifest; its full checksum listing verified. This
+does not make the old source fixture eligible for publishing.

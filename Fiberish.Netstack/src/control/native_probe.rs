@@ -3,13 +3,16 @@ use super::{h2::H2Client, noise::NoiseClient, *};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     fs,
-    net::TcpStream,
+    net::{TcpStream, ToSocketAddrs},
     path::Path,
     time::{Duration, Instant},
 };
 use tungstenite::{
     client::IntoClientRequest,
-    http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderValue},
+    http::{
+        header::{ORIGIN, SEC_WEBSOCKET_PROTOCOL},
+        HeaderValue,
+    },
     stream::MaybeTlsStream,
     Connector, Message, WebSocket,
 };
@@ -226,5 +229,79 @@ fn control_native_headscale() -> Result<()> {
     );
     run(root, &remote, auth.trim(), true)?;
     run(root, &remote, "invalid-podish-rust-fixture", false)?;
+    Ok(())
+}
+
+/// Opt-in public transport preflight. No /machine/register or /machine/map
+/// request, user account, auth key, or device enrollment is performed.
+#[test]
+#[ignore = "public Tailscale control transport only; requires current TLS-fetched public key in TS_OFFICIAL_CONTROL_PUBLIC"]
+fn control_native_official_transport_only() -> Result<()> {
+    let remote = parse_public_key(
+        &std::env::var("TS_OFFICIAL_CONTROL_PUBLIC").map_err(|_| "public key required")?,
+    )?;
+    let machine = fresh_key()?;
+    let (mut noise, init) = NoiseClient::start(&machine, &remote)?;
+    let handshake = STANDARD
+        .encode(init)
+        .replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D");
+    let mut req =
+        format!("wss://controlplane.tailscale.com/ts2021?X-Tailscale-Handshake={handshake}")
+            .into_client_request()
+            .map_err(|_| "WS request")?;
+    req.headers_mut().insert(
+        SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_static("tailscale-control-protocol"),
+    );
+    req.headers_mut().insert(
+        ORIGIN,
+        HeaderValue::from_static("https://andish.meokit.com"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let tcp = ("controlplane.tailscale.com", 443)
+        .to_socket_addrs()
+        .map_err(|_| "DNS")?
+        .filter(|a| a.is_ipv4())
+        .take(3)
+        .find_map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(4)).ok())
+        .ok_or("control TCP connect")?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|_| "TCP read timeout")?;
+    tcp.set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|_| "TCP write timeout")?;
+    let tls = native_tls::TlsConnector::new().map_err(|_| "TLS config")?;
+    let (mut ws, response) =
+        tungstenite::client_tls_with_config(req, tcp, None, Some(Connector::NativeTls(tls)))
+            .map_err(|e| match e {
+                tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) => {
+                    format!("WS HTTP {}", r.status())
+                }
+                _ => "WS/TLS connect failed".into(),
+            })?;
+    if response
+        .headers()
+        .get(SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        != Some("tailscale-control-protocol")
+    {
+        return Err("WS subprotocol not accepted".into());
+    }
+    println!(
+        "TLS verified, WS HTTP {} and control subprotocol accepted",
+        response.status()
+    );
+    let mut h2 = H2Client::with_authority("controlplane.tailscale.com");
+    while !noise.ready() {
+        h2.feed(&recv(&mut ws, &mut noise, deadline)?)?;
+    }
+    println!("Noise IK control transport accepted");
+    flush(&mut ws, &mut noise, &mut h2)?;
+    while !h2.settings_received() {
+        pump(&mut ws, &mut noise, &mut h2, deadline)?;
+    }
+    println!("HTTP/2 SETTINGS accepted; stopped before device registration");
+    ws.close(None).map_err(|_| "WS close failed")?;
     Ok(())
 }

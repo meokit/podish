@@ -62,40 +62,53 @@ public static partial class BrowserExports
     public static unsafe int PollControlSession(int waitMs)
     {
         if (_controlHandle == 0 || waitMs is < 0 or > 250) return -1;
-        int Step(out bool progress)
-        {
-            fixed (byte* p = ControlInput, q = ControlOutput)
-            {
-                int status = BrowserSabInterop.ControlStatus();
-                int read = BrowserSabInterop.ControlRxIntoMemory((nint)p, ControlInput.Length);
-                int writable = BrowserSabInterop.ControlTxWritable();
-                if (read < 0 || writable < 0) { progress = false; return -1; }
-                int rc = NetstackNative.ControlPoll(_controlHandle, status, p, (nuint)read, q,
-                    (nuint)Math.Min(writable, ControlOutput.Length), out nuint written);
-                progress = read > 0 || written > 0;
-                if (written > 0 && BrowserSabInterop.ControlTxFromMemory((nint)q, (int)written) != (int)written)
-                    return -2; // unrecoverable stream write; caller closes transport
-                return rc;
-            }
-        }
-        int result = Step(out bool progress);
+        int result = StepControlSession(out bool progress, out _);
         if (result != 0 || progress || waitMs == 0) return result;
         BrowserSabInterop.WaitForInterrupt(BrowserSabInterop.IrqControl, waitMs);
-        return Step(out _);
+        return StepControlSession(out _, out _);
+    }
+
+    // The same nonblocking control pump is used before any strict relay
+    // forwarding. Do not schedule a competing JS poll while the guest owns it.
+    private static unsafe int StepControlSession(out bool progress, out int read)
+    {
+        progress = false;
+        read = 0;
+        if (_controlHandle == 0) return -1;
+        fixed (byte* p = ControlInput, q = ControlOutput)
+        {
+            int status = BrowserSabInterop.ControlStatus();
+            read = BrowserSabInterop.ControlRxIntoMemory((nint)p, ControlInput.Length);
+            int writable = BrowserSabInterop.ControlTxWritable();
+            if (read < 0 || writable < 0) return -1;
+            int rc = NetstackNative.ControlPoll(_controlHandle, status, p, (nuint)read, q,
+                (nuint)Math.Min(writable, ControlOutput.Length), out nuint written);
+            progress = read > 0 || written > 0;
+            if (written > 0 && BrowserSabInterop.ControlTxFromMemory((nint)q, (int)written) != (int)written)
+                return -2; // unrecoverable stream write; caller closes transport
+            return rc;
+        }
     }
 
     private unsafe delegate int ControlCopy(nuint handle, byte* output, nuint capacity, out nuint written);
 
-    private static unsafe string CopyControlText(ControlCopy copy, int max)
+    private static unsafe string CopyControlText(ControlCopy copy, int max, bool sensitive = false)
     {
         if (_controlHandle == 0) return "";
         int rc = copy(_controlHandle, null, 0, out nuint size);
         if (size == 0) return "";
         if (rc != -2 || size > (nuint)max) return "";
         byte[] bytes = new byte[(int)size];
-        fixed (byte* p = bytes)
-            if (copy(_controlHandle, p, size, out nuint actual) != 0 || actual != size) return "";
-        return Encoding.UTF8.GetString(bytes);
+        try
+        {
+            fixed (byte* p = bytes)
+                if (copy(_controlHandle, p, size, out nuint actual) != 0 || actual != size) return "";
+            return Encoding.UTF8.GetString(bytes);
+        }
+        finally
+        {
+            if (sensitive) CryptographicOperations.ZeroMemory(bytes);
+        }
     }
 
     [JSExport]
@@ -152,7 +165,14 @@ public static partial class BrowserExports
 
     // Both sensitive exports are opt-in. Never include them in status or console.
     [JSExport]
-    public static unsafe string CopyControlAuthUrl() => CopyControlText(NetstackNative.ControlAuthUrlCopy, 4096);
+    public static unsafe string CopyControlAuthUrl() =>
+        CopyControlText(NetstackNative.ControlAuthUrlCopy, 4096, sensitive: true);
+
+    // Continue the same registration on the same control session. No URL or
+    // credential from the page is sent back: Rust owns the authenticated URL.
+    [JSExport]
+    public static bool ContinueControlAuthorization() =>
+        _controlHandle != 0 && NetstackNative.ControlAuthFollowup(_controlHandle) == 0;
 
     [JSExport]
     public static unsafe string ExportControlPrivateIdentity()

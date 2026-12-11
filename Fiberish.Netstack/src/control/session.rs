@@ -1,12 +1,15 @@
 //! Explicit, caller-driven control session; no sockets, routes, or guest attachment.
 use super::{h2::H2Client, noise::NoiseClient, *};
+use crate::acl::PacketPolicy;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
+    net::Ipv4Addr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Mutex, OnceLock,
     },
+    time::{Duration, Instant},
 };
 use zeroize::Zeroize;
 
@@ -20,12 +23,16 @@ const DISCONNECTED: i32 = 7;
 const MAP_CHANGED: i32 = 8;
 const MAX_MAP: usize = 8 << 20;
 const IO_CAP: usize = 1 << 20;
+// A live relay must not outlive authenticated control-stream liveness. The
+// owner worker pumps the control channel before sending any relay packets.
+const MAP_LEASE: Duration = Duration::from_secs(120);
 
 #[derive(PartialEq)]
 enum Phase {
     Handshake,
     Settings,
     Register,
+    AwaitingAuthorization,
     Map,
     Ready,
     Ended,
@@ -36,6 +43,9 @@ struct Session {
     node: [u8; 32],
     disco: [u8; 32],
     auth: Zeroizing<String>,
+    // A fresh interactive registration is tab-scoped. Fixture auth-key and
+    // explicitly imported identities keep their existing persistent semantics.
+    ephemeral: bool,
     hostname: String,
     noise: NoiseClient,
     init: Vec<u8>,
@@ -46,8 +56,10 @@ struct Session {
     map: Vec<u8>,
     dns: Vec<u8>,
     map_dirty: bool,
+    live_map: Option<(Value, PacketPolicy)>,
+    last_map_frame: Option<Instant>,
     error: String,
-    auth_url: String,
+    auth_url: Zeroizing<String>,
 }
 impl Session {
     fn create(
@@ -84,6 +96,7 @@ impl Session {
             node,
             disco,
             auth: Zeroizing::new(auth.to_owned()),
+            ephemeral: identity.is_none() && auth.is_empty(),
             hostname: hostname.to_owned(),
             noise,
             init,
@@ -94,16 +107,61 @@ impl Session {
             map: vec![],
             dns: serde_json::to_vec(&empty_dns()).unwrap(),
             map_dirty: false,
+            live_map: None,
+            last_map_frame: None,
             error: String::new(),
-            auth_url: String::new(),
+            auth_url: Zeroizing::new(String::new()),
         })
     }
     fn finish(&mut self, event: i32, reason: &str) {
         self.phase = Phase::Ended;
         self.auth.zeroize();
+        self.auth_url.zeroize();
+        self.h2.clear_response_body();
+        self.live_map = None;
+        self.last_map_frame = None;
         self.output.clear();
         self.error = reason.to_owned();
         self.events.push_back(event);
+    }
+    fn register(&mut self, followup: bool) -> Result<()> {
+        let mut request = json!({"Version":131,"NodeKey":key_text("nodekey",&self.node),
+            "Hostinfo":{"Hostname":self.hostname,"OS":"js","IPNVersion":"1.92.5"}});
+        if self.ephemeral {
+            request["Ephemeral"] = json!(true);
+        }
+        if followup {
+            // The URL is returned by the authenticated coordination server, not
+            // supplied by the UI. Followup is a register long poll, not an HTTP
+            // request to that URL. It must use the SAME machine and node keys.
+            request["Followup"] = json!(self.auth_url.as_str());
+        } else if !self.auth.is_empty() {
+            request["Auth"] = json!({"AuthKey":self.auth.as_str()});
+        }
+        let bytes =
+            Zeroizing::new(serde_json::to_vec(&request).map_err(|_| "register serialization")?);
+        self.auth.zeroize();
+        self.h2.request_with_node(
+            "/machine/register",
+            &bytes,
+            Some(&key_text("nodekey", &self.node)),
+        )?;
+        self.phase = Phase::Register;
+        Ok(())
+    }
+    fn continue_authorization(&mut self) -> i32 {
+        // Explicit caller action rather than an unbounded automatic retry loop
+        // if the coordination server returns another authorization URL.
+        if self.phase != Phase::AwaitingAuthorization || self.auth_url.is_empty() {
+            return -1;
+        }
+        if let Err(e) = self.register(true).and_then(|_| self.flush()) {
+            self.finish(PROTOCOL_ERROR, &e);
+            return -2;
+        }
+        self.auth_url.zeroize();
+        self.error.clear();
+        0
     }
     fn flush(&mut self) -> Result<()> {
         let plain = Zeroizing::new(self.h2.take_output());
@@ -132,7 +190,7 @@ impl Session {
         }
     }
     fn advance(&mut self, input: &[u8]) -> Result<()> {
-        let plain = self.noise.receive(input)?;
+        let plain = Zeroizing::new(self.noise.receive(input)?);
         if self.phase == Phase::Handshake {
             if !self.noise.ready() {
                 return Ok(());
@@ -141,57 +199,77 @@ impl Session {
         }
         self.h2.feed(&plain)?;
         if self.phase == Phase::Settings && self.h2.settings_received() {
-            let mut request = json!({"Version":131,"NodeKey":key_text("nodekey",&self.node),
-                "Hostinfo":{"Hostname":self.hostname,"OS":"js","IPNVersion":"1.92.5"}});
-            if !self.auth.is_empty() {
-                request["Auth"] = json!({"AuthKey":self.auth.as_str()});
-            }
-            let bytes =
-                Zeroizing::new(serde_json::to_vec(&request).map_err(|_| "register serialization")?);
-            self.auth.zeroize();
-            self.h2.request("/machine/register", &bytes)?;
-            self.phase = Phase::Register;
+            self.register(false)?;
         }
         if self.phase == Phase::Register && self.h2.response().is_some_and(|r| r.ended) {
             let r = self.h2.response().unwrap();
-            let data: Value =
-                serde_json::from_slice(&r.body).map_err(|_| "register response JSON")?;
-            let authorized = data["MachineAuthorized"]
-                .as_bool()
-                .ok_or("MachineAuthorized missing")?;
-            let error = data["Error"].as_str().unwrap_or("");
-            let url = data["AuthURL"].as_str().unwrap_or("");
-            if !error.is_empty() || !authorized {
-                if error.is_empty() && !url.is_empty() {
-                    if url.len() > 4096 {
-                        return Err("AuthURL length".into());
-                    }
-                    self.auth_url = url.to_owned();
-                    self.finish(AUTH_NEEDED, "interactive authorization required");
-                } else {
-                    self.finish(
-                        UNAUTHORIZED,
-                        if error == "invalid pre auth key" {
-                            "invalid pre auth key"
-                        } else {
-                            "registration unauthorized"
-                        },
-                    );
-                }
-                return Ok(());
-            }
             if r.status != 200 {
                 return Err(format!("register HTTP {}", r.status));
             }
+            let data = serde_json::from_slice::<Value>(&r.body);
+            // RegisterResponse may contain an authorization URL. Only the
+            // pending session retains it; don't keep another copy in H2.
+            self.h2.clear_response_body();
+            let data = data.map_err(|_| "register response JSON")?;
+            let authorized = data["MachineAuthorized"]
+                .as_bool()
+                .ok_or("MachineAuthorized missing")?;
+            let error = optional_string(&data, "Error")?;
+            let url = optional_string(&data, "AuthURL")?;
+            if !error.is_empty() {
+                self.finish(
+                    UNAUTHORIZED,
+                    if error == "invalid pre auth key" {
+                        "invalid pre auth key"
+                    } else {
+                        "registration unauthorized"
+                    },
+                );
+                return Ok(());
+            }
+            if data["NodeKeyExpired"] == true {
+                self.finish(UNAUTHORIZED, "node key expired; sign in again");
+                return Ok(());
+            }
+            if !matches!(&data["NodeKeySignature"], Value::Null) && data["NodeKeySignature"] != "" {
+                self.finish(UNAUTHORIZED, "network lock registration is not supported");
+                return Ok(());
+            }
+            // AuthURL means pending even when MachineAuthorized is already
+            // true. Never expose a netmap until both conditions are satisfied.
+            if !url.is_empty() {
+                if url.len() > 4096
+                    || !url.starts_with("https://")
+                    || !url.bytes().all(|b| b.is_ascii_graphic())
+                {
+                    return Err("invalid AuthURL".into());
+                }
+                self.auth_url.zeroize();
+                *self.auth_url = url.to_owned();
+                self.phase = Phase::AwaitingAuthorization;
+                self.error = "interactive authorization required".into();
+                self.events.push_back(AUTH_NEEDED);
+                return self.flush();
+            }
+            if !authorized {
+                self.finish(
+                    UNAUTHORIZED,
+                    "registration unauthorized or awaiting device approval",
+                );
+                return Ok(());
+            }
+            self.auth_url.zeroize();
+            self.error.clear();
             self.events.push_back(REGISTERED);
             // Headscale sends the initial full map on a streaming request.
             // Later deltas only invalidate the snapshot until a fresh session.
             let body = json!({"Version":131,"NodeKey":key_text("nodekey",&self.node),
                 "DiscoKey":key_text("discokey",&self.disco),"Stream":true,
                 "Hostinfo":{"Hostname":self.hostname,"OS":"js","IPNVersion":"1.92.5"}});
-            self.h2.request(
+            self.h2.request_with_node(
                 "/machine/map",
                 &serde_json::to_vec(&body).map_err(|_| "map serialization")?,
+                Some(&key_text("nodekey", &self.node)),
             )?;
             self.phase = Phase::Map;
         }
@@ -222,14 +300,20 @@ impl Session {
                 self.h2.consume_response_bytes(4 + len);
                 if self.phase == Phase::Map {
                     let (map, dns) = summarize_map(&data, &self.node, len)?;
+                    self.live_map = strict_initial_map(&data, &map).ok();
+                    self.last_map_frame = Some(Instant::now());
                     self.map = map;
                     self.dns = dns;
                     self.phase = Phase::Ready;
                     self.events.push_back(NETMAP);
-                } else if data["KeepAlive"] != true && !self.map_dirty {
+                } else if safe_keepalive(&data) && !self.map_dirty {
+                    self.last_map_frame = Some(Instant::now());
+                } else if !self.map_dirty {
                     // Later deltas are not folded into the initial snapshot.
                     // Expose invalidation, not an apparently fresh stale map.
                     self.map_dirty = true;
+                    self.live_map = None;
+                    self.last_map_frame = None;
                     let mut summary: Value =
                         serde_json::from_slice(&self.map).map_err(|_| "map summary")?;
                     summary["Stale"] = json!(true);
@@ -248,6 +332,201 @@ impl Session {
         ));
         out[32..].copy_from_slice(&self.node);
         out
+    }
+}
+
+// Even an authenticated map must have supported semantics before it can be
+// used for the strict live path. This deliberately leaves the existing
+// snapshot-only fixture path separate.
+fn safe_keepalive(data: &Value) -> bool {
+    data["KeepAlive"] == true
+        && data.as_object().is_some_and(|o| {
+            o.keys()
+                .all(|k| matches!(k.as_str(), "KeepAlive" | "ControlTime"))
+        })
+}
+
+fn no_expiry(value: &Value) -> bool {
+    value.is_null() || value.as_str().is_some_and(|s| s == "0001-01-01T00:00:00Z")
+}
+
+fn no_text(value: &Value) -> bool {
+    value.is_null() || value.as_str() == Some("")
+}
+fn false_or_absent(value: &Value) -> bool {
+    value.is_null() || value == false
+}
+
+fn strict_node(node: &Value) -> bool {
+    node["MachineAuthorized"] == true
+        && false_or_absent(&node["Expired"])
+        && no_expiry(&node["KeyExpiry"])
+        && false_or_absent(&node["UnsignedPeerAPIOnly"])
+        && false_or_absent(&node["IsWireGuardOnly"])
+        && node["SelfNodeV4MasqAddrForThisPeer"].is_null()
+        && node["SelfNodeV6MasqAddrForThisPeer"].is_null()
+        && no_text(&node["KeySignature"])
+        && no_text(&node["DataPlaneAuditLogID"])
+}
+
+fn direct_ipv4(s: &str) -> Option<u32> {
+    let (ip, bits) = s.split_once('/')?;
+    if bits != "32" {
+        return None;
+    }
+    ip.parse::<Ipv4Addr>().ok().map(u32::from)
+}
+
+fn simple_dns_config(dns: &Value) -> bool {
+    if dns.is_null() {
+        return true;
+    }
+    let Some(obj) = dns.as_object() else {
+        return false;
+    };
+    // Reject DNS proxy/policy semantics we cannot honor (split routes, record
+    // overlays, exit-filtered domains, bootstrap resolvers and DoH URLs).
+    if !obj.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "Resolvers"
+                | "Nameservers"
+                | "Domains"
+                | "Proxied"
+                | "Routes"
+                | "FallbackResolvers"
+                | "ExtraRecords"
+                | "CertDomains"
+                | "ExitNodeFilteredSet"
+                | "TempCorpIssue13969"
+        )
+    }) {
+        return false;
+    }
+    for field in ["FallbackResolvers", "ExtraRecords", "ExitNodeFilteredSet"] {
+        if !dns[field].is_null() && !dns[field].as_array().is_some_and(Vec::is_empty) {
+            return false;
+        }
+    }
+    if !dns["Routes"].is_null()
+        && !dns["Routes"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+    {
+        return false;
+    }
+    if !no_text(&dns["TempCorpIssue13969"]) {
+        return false;
+    }
+    for field in ["Resolvers", "Nameservers"] {
+        if dns[field].is_null() {
+            continue;
+        }
+        let Some(values) = dns[field].as_array() else {
+            return false;
+        };
+        if values.len() > 3 {
+            return false;
+        }
+        for value in values {
+            let address = if field == "Resolvers" {
+                let Some(o) = value.as_object() else {
+                    return false;
+                };
+                if !o.keys().all(|k| k == "Addr") {
+                    return false;
+                }
+                value["Addr"].as_str()
+            } else {
+                value.as_str()
+            };
+            if address.is_none_or(|addr| {
+                addr.strip_suffix(":53")
+                    .unwrap_or(addr)
+                    .parse::<Ipv4Addr>()
+                    .is_err()
+            }) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn strict_initial_map(raw: &Value, summary: &[u8]) -> Result<(Value, PacketPolicy)> {
+    // Subset: no finite node expiry (until control-clock expiry is supported),
+    // Tailnet Lock, per-node audit logging, or special address masquerading.
+    if !strict_node(&raw["Node"])
+        || !raw["TKAInfo"].is_null()
+        || !no_text(&raw["DomainDataPlaneAuditLogID"])
+        || !simple_dns_config(&raw["DNSConfig"])
+    {
+        return Err("unsupported live netmap policy".into());
+    }
+    let policy = PacketPolicy::from_map(raw)?;
+    let mut map: Value = serde_json::from_slice(summary).map_err(|_| "map summary")?;
+    let mut own_ips = map["Node"]["Addresses"]
+        .as_array()
+        .ok_or("self addresses")?
+        .iter()
+        .filter_map(|v| direct_ipv4(v.as_str()?));
+    let own_ip = own_ips.next().ok_or("missing IPv4 identity")?;
+    if own_ips.next().is_some() || !policy.usable_for(own_ip) {
+        return Err("no supported outbound policy".into());
+    }
+    let raw_peers = raw["Peers"].as_array().ok_or("missing peer list")?;
+    let summary_peers = map["Peers"]
+        .as_array_mut()
+        .ok_or("missing summary peer list")?;
+    if raw_peers.len() != summary_peers.len() {
+        return Err("peer list mismatch".into());
+    }
+    let mut peers = Vec::new();
+    for (p, original) in summary_peers.iter().zip(raw_peers) {
+        if !strict_node(original) {
+            continue;
+        }
+        let Some(addresses) = p["Addresses"].as_array() else {
+            continue;
+        };
+        let direct: Vec<_> = addresses
+            .iter()
+            .filter_map(|v| direct_ipv4(v.as_str()?))
+            .collect();
+        let Some(allowed) = p["AllowedIPs"].as_array() else {
+            continue;
+        };
+        // No subnet route admission. Keep just the peer's own explicitly
+        // authorized /32(s), plus the explicit, online IPv4 exit candidate.
+        let allowed: Vec<_> = allowed
+            .iter()
+            .filter(|v| {
+                v.as_str().is_some_and(|s| {
+                    (s == "0.0.0.0/0" && p["Online"] == true)
+                        || direct_ipv4(s).is_some_and(|ip| direct.contains(&ip))
+                })
+            })
+            .cloned()
+            .collect();
+        if allowed.is_empty() {
+            continue;
+        }
+        let mut peer = p.clone();
+        peer["AllowedIPs"] = json!(allowed);
+        peers.push(peer);
+    }
+    if peers.is_empty() {
+        return Err("no supported authorized peers".into());
+    }
+    *summary_peers = peers;
+    Ok((map, policy))
+}
+
+fn optional_string<'a>(data: &'a Value, field: &str) -> Result<&'a str> {
+    match &data[field] {
+        Value::Null => Ok(""),
+        Value::String(s) => Ok(s.as_str()),
+        _ => Err(format!("invalid {field}")),
     }
 }
 
@@ -302,7 +581,10 @@ fn normalize_dns(map: &Value) -> Value {
         .collect();
     let mut routes = serde_json::Map::new();
     for (suffix, list) in cfg["Routes"].as_object().into_iter().flat_map(|r| r.iter()) {
-        routes.insert(suffix.trim_end_matches('.').to_owned(), json!(resolver_addrs(list)));
+        routes.insert(
+            suffix.trim_end_matches('.').to_owned(),
+            json!(resolver_addrs(list)),
+        );
     }
     let extra: Vec<Value> = cfg["ExtraRecords"]
         .as_array()
@@ -400,6 +682,45 @@ pub(crate) fn relay_snapshot(h: usize) -> Result<(Zeroizing<[u8; 32]>, Value)> {
     node.copy_from_slice(&session.identity[32..]);
     let data = serde_json::from_slice(&session.map).map_err(|_| "control map summary")?;
     Ok((node, data))
+}
+
+fn live_fresh(s: &Session) -> bool {
+    s.phase == Phase::Ready
+        && !s.map_dirty
+        && s.live_map.is_some()
+        && s.last_map_frame.is_some_and(|t| t.elapsed() < MAP_LEASE)
+}
+fn live_status(s: &Session) -> i32 {
+    if !live_fresh(s) { return -1; }
+    // Pause forwarding until a partial authenticated map message is completed.
+    // It may be a withdrawal. Do not expose prior state while parsing it.
+    if s.noise.has_pending_input() || s.h2.has_pending_input() { 0 } else { 1 }
+}
+
+pub(crate) fn live_relay_snapshot(h: usize) -> Result<(Zeroizing<[u8; 32]>, Value, PacketPolicy)> {
+    let store = sessions().lock().map_err(|_| "control handle store")?;
+    let session = store.get(&h).ok_or("control handle")?;
+    if live_status(session) != 1 {
+        return Err("live control policy unavailable or stale".into());
+    }
+    let (map, policy) = session.live_map.as_ref().ok_or("live map policy")?;
+    let mut node = Zeroizing::new([0; 32]);
+    node.copy_from_slice(&session.identity[32..]);
+    Ok((node, map.clone(), policy.clone()))
+}
+
+pub(crate) fn live_relay_valid(h: usize) -> bool {
+    sessions()
+        .lock()
+        .ok()
+        .and_then(|s| s.get(&h).map(|s| live_status(s) == 1))
+        .unwrap_or(false)
+}
+
+#[cfg(feature = "qualification")]
+#[no_mangle]
+pub extern "C" fn fiber_ctl_live_status(h: usize) -> i32 {
+    with_session(h, |s| live_status(s))
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<usize, Session>>> = OnceLock::new();
@@ -584,6 +905,11 @@ pub unsafe extern "C" fn fiber_ctl_auth_url_copy(
 ) -> i32 {
     with_session(h, |s| output(s.auth_url.as_bytes(), out, cap, written))
 }
+/// Resume only an authenticated session waiting for user authorization.
+#[no_mangle]
+pub extern "C" fn fiber_ctl_auth_followup(h: usize) -> i32 {
+    with_session(h, Session::continue_authorization)
+}
 #[no_mangle]
 pub extern "C" fn fiber_ctl_stop(h: usize) -> i32 {
     match sessions().lock() {
@@ -617,10 +943,14 @@ mod tests {
         assert_eq!(b.events.pop_back(), Some(PROTOCOL_ERROR));
     }
     fn paired() -> (Session, NoiseClient) {
+        let (session, server, _) = paired_with_auth("fixture-auth");
+        (session, server)
+    }
+
+    fn paired_with_auth(auth: &str) -> (Session, NoiseClient, Value) {
         let sk = [7; 32];
         let public = public_from_private(&sk);
-        let mut session =
-            Session::create(None, &public, "fixture-auth", "localhost:18443", "test").unwrap();
+        let mut session = Session::create(None, &public, auth, "localhost:18443", "test").unwrap();
         let (reply, mut server) = NoiseClient::test_responder(&sk, &session.init).unwrap();
         assert_eq!(session.events.pop_front(), Some(CONNECTING));
         session.step(1, &reply);
@@ -631,8 +961,268 @@ mod tests {
         let settings = server.encode(&h2::frame(4, 0, 0, &[])).unwrap();
         session.step(1, &settings);
         let wire = std::mem::take(&mut session.output);
-        assert!(!server.receive(&wire).unwrap().is_empty());
-        (session, server)
+        let request = request_body(&server.receive(&wire).unwrap(), 1);
+        (session, server, request)
+    }
+
+    fn request_body(mut frames: &[u8], stream_id: u32) -> Value {
+        while frames.len() >= 9 {
+            let size = u32::from_be_bytes([0, frames[0], frames[1], frames[2]]) as usize;
+            assert!(frames.len() >= 9 + size);
+            let stream = u32::from_be_bytes(frames[5..9].try_into().unwrap());
+            if frames[3] == 0 && stream == stream_id {
+                return serde_json::from_slice(&frames[9..9 + size]).unwrap();
+            }
+            frames = &frames[9 + size..];
+        }
+        panic!("missing H2 request DATA");
+    }
+
+    fn register_response(server: &mut NoiseClient, stream: u32, body: Value) -> Vec<u8> {
+        let mut response = h2::frame(1, 4, stream, &[0x88]); // :status 200
+        response.extend(h2::frame(0, 1, stream, &serde_json::to_vec(&body).unwrap()));
+        server.encode(&response).unwrap()
+    }
+
+    fn map_frame(stream: u32, data: &Value) -> Vec<u8> {
+        let bytes = serde_json::to_vec(data).unwrap();
+        let mut payload = (bytes.len() as u32).to_le_bytes().to_vec();
+        payload.extend(bytes);
+        h2::frame(0, 0, stream, &payload)
+    }
+    fn authorized_map(s: &Session) -> Value {
+        json!({"Node":{"Key":key_text("nodekey",&s.node),"StableID":"fixture",
+            "MachineAuthorized":true,"Addresses":["100.64.0.1/32"]},
+            "Peers":[{"Key":key_text("nodekey",&public_from_private(&[9;32])),
+                "StableID":"peer","MachineAuthorized":true,
+                "Addresses":["100.64.0.9/32"],"AllowedIPs":["100.64.0.9/32","10.1.0.0/16","0.0.0.0/0"],
+                "Online":true,"HomeDERP":999},
+                {"Key":key_text("nodekey",&public_from_private(&[10;32])),
+                "StableID":"unauthorized","MachineAuthorized":false,
+                "Addresses":["100.64.0.10/32"],"AllowedIPs":["100.64.0.10/32"],
+                "Online":true,"HomeDERP":999}],
+            "DERPMap":{"Regions":{"999":{"RegionID":999,"Nodes":[]}}},
+            "PacketFilter":[{"SrcIPs":["100.64.0.1/32"],
+                "DstPorts":[{"IP":"100.64.0.9/32","Ports":{"First":443,"Last":443}}],"IPProto":[6]}]})
+    }
+    fn ready_live_fixture() -> (Session, NoiseClient) {
+        let (mut s, mut server) = paired();
+        let response = register_response(&mut server, 1, json!({"MachineAuthorized": true}));
+        s.step(1, &response);
+        assert_eq!(s.events.pop_front(), Some(REGISTERED));
+        server.receive(&std::mem::take(&mut s.output)).unwrap();
+        let map = authorized_map(&s);
+        let mut response = h2::frame(1, 4, 3, &[0x88]);
+        response.extend(map_frame(3, &map));
+        s.step(1, &server.encode(&response).unwrap());
+        assert_eq!(s.events.pop_front(), Some(NETMAP));
+        assert!(live_fresh(&s));
+        (s, server)
+    }
+
+    #[test]
+    fn strict_initial_map_does_not_turn_visibility_into_permission() {
+        let (s, _) = paired();
+        let raw = authorized_map(&s);
+        let summarize = |map: &Value| summarize_map(map,&s.node, 64).unwrap().0;
+        let (map, policy) = strict_initial_map(&raw, &summarize(&raw)).unwrap();
+        assert_eq!(map["Peers"].as_array().unwrap().len(), 1);
+        assert_eq!(map["Peers"][0]["AllowedIPs"], json!(["100.64.0.9/32","0.0.0.0/0"]));
+        assert!(policy.allows(0x6440_0001,0x6440_0009,6,443));
+        assert!(!policy.allows(0x6440_0001,0x0101_0101,6,443));
+        for (field, value) in [
+            ("PacketFilter", Value::Null),
+            ("PacketFilter", json!([])),
+            ("TKAInfo", json!({"Head":"fixture"})),
+            ("DNSConfig", json!({"ExitNodeFilteredSet":["fixture.test"]})),
+            ("DNSConfig", json!({"Resolvers":[{"Addr":"https://fixture.test/dns-query"}]})),
+            ("DomainDataPlaneAuditLogID", json!("fixture-id")),
+        ] {
+            let mut changed = raw.clone();
+            changed[field] = value;
+            assert!(strict_initial_map(&changed, &summarize(&changed)).is_err(), "{field}");
+        }
+        let mut changed = raw.clone();
+        changed["Node"]["KeyExpiry"] = json!("2027-01-01T00:00:00Z");
+        assert!(strict_initial_map(&changed,&summarize(&changed)).is_err());
+        changed["Node"]["KeyExpiry"] = Value::Null;
+        changed["Node"]["MachineAuthorized"] = json!(false);
+        assert!(strict_initial_map(&changed,&summarize(&changed)).is_err());
+    }
+
+    #[test]
+    fn partial_frames_defer_and_any_policy_update_or_disconnect_revokes() {
+        let (mut s, mut server) = ready_live_fixture();
+        let keepalive = server.encode(&map_frame(3,&json!({"KeepAlive":true}))).unwrap();
+        s.step(1,&keepalive[..2]);
+        assert_eq!(live_status(&s),0);
+        s.step(1,&keepalive[2..]);
+        assert_eq!(live_status(&s),1);
+        assert!(s.events.is_empty());
+        // Never ignore a security-relevant update hidden inside a keepalive.
+        let withdrawal = server.encode(&map_frame(3,&json!({"KeepAlive":true,"PacketFilter":[]}))).unwrap();
+        s.step(1,&withdrawal);
+        assert_eq!(s.events.pop_front(),Some(MAP_CHANGED));
+        assert_eq!(live_status(&s),-1);
+        assert!(s.live_map.is_none());
+        let (mut s, _) = ready_live_fixture();
+        s.step(2,&[]);
+        assert_eq!(live_status(&s), -1);
+        let (mut s, _) = ready_live_fixture();
+        s.last_map_frame = Instant::now().checked_sub(MAP_LEASE + Duration::from_secs(1));
+        assert_eq!(live_status(&s), -1);
+    }
+
+    #[cfg(feature = "qualification")]
+    #[test]
+    fn live_relay_ffi_checks_same_control_handle_and_refuses_after_withdrawal() {
+        let (s,mut server) = ready_live_fixture();
+        let h = NEXT.fetch_add(1,Ordering::Relaxed);
+        sessions().lock().unwrap().insert(h,s);
+        assert_eq!(fiber_ctl_live_status(h),1);
+        let relay = unsafe { crate::tailnet::fiber_tailnet_create_live(h,999,std::ptr::null()) };
+        assert_ne!(relay,0);
+        let mut out = [0u8;4096];
+        let mut written = 99;
+        // No DERP yet, but the authorized control lease exists.
+        assert_eq!(unsafe { crate::tailnet::fiber_tailnet_step(relay,0,0,std::ptr::null(),0,0,
+            out.as_mut_ptr(),out.len(),&mut written) },0);
+        let update = server.encode(&map_frame(3,&json!({"PeersRemoved":[9]}))).unwrap();
+        assert_eq!(unsafe { fiber_ctl_poll(h,1,update.as_ptr(),update.len(),out.as_mut_ptr(),
+            out.len(),&mut written) },MAP_CHANGED);
+        assert_eq!(fiber_ctl_live_status(h),-1);
+        assert_eq!(unsafe { crate::tailnet::fiber_tailnet_create_live(h,999,std::ptr::null()) },0);
+        assert_eq!(unsafe { crate::tailnet::fiber_tailnet_step(relay,0,1,std::ptr::null(),0,0,
+            out.as_mut_ptr(),out.len(),&mut written) },-2);
+        assert_eq!(written,0);
+        assert_eq!(unsafe { crate::tailnet::fiber_tailnet_stats(relay,out.as_mut_ptr(),out.len(),&mut written) },0);
+        let stats: Value = serde_json::from_slice(&out[..written]).unwrap();
+        assert_eq!(stats["ready"],false);
+        assert_eq!(stats["livePolicy"],true);
+        assert_eq!(stats["peers"],0);
+        assert_eq!(stats["liveFlows"],0);
+        assert!(!stats["error"].is_null());
+        unsafe { crate::tailnet::fiber_tailnet_destroy(relay); }
+        assert_eq!(fiber_ctl_stop(h),0);
+    }
+
+    #[test]
+    fn interactive_authorization_follows_up_on_same_identity_without_credentials() {
+        let (mut s, mut server, initial) = paired_with_auth("");
+        let public = s.public();
+        assert_eq!(initial["Ephemeral"], true);
+        assert!(initial.get("Auth").is_none());
+        assert!(initial.get("Followup").is_none());
+        assert_eq!(s.continue_authorization(), -1);
+        let url = "https://login.tailscale.com/a/fixture";
+        let response = register_response(
+            &mut server,
+            1,
+            json!({
+                "MachineAuthorized": true, "AuthURL": url
+            }),
+        );
+        s.step(1, &response);
+        assert_eq!(s.events.pop_front(), Some(AUTH_NEEDED));
+        assert_eq!(s.auth_url.as_str(), url);
+        // Polling the pending session never automatically resends a request.
+        server.receive(&std::mem::take(&mut s.output)).unwrap();
+        for _ in 0..5 {
+            s.step(1, &[]);
+            assert!(s.output.is_empty());
+            assert!(s.events.is_empty());
+        }
+        assert_eq!(s.continue_authorization(), 0);
+        assert_eq!(s.continue_authorization(), -1);
+        assert!(s.auth_url.is_empty());
+        let followup = request_body(&server.receive(&std::mem::take(&mut s.output)).unwrap(), 3);
+        assert_eq!(followup["NodeKey"], initial["NodeKey"]);
+        assert_eq!(followup["Hostinfo"], initial["Hostinfo"]);
+        assert_eq!(followup["Followup"], url);
+        assert_eq!(followup["Ephemeral"], true);
+        assert!(followup.get("Auth").is_none());
+        assert_eq!(s.public(), public);
+        assert!(s.map.is_empty());
+        let response = register_response(&mut server, 3, json!({"MachineAuthorized": true}));
+        s.step(1, &response);
+        assert_eq!(s.events.pop_front(), Some(REGISTERED));
+        let request = request_body(&server.receive(&std::mem::take(&mut s.output)).unwrap(), 5);
+        assert_eq!(request["NodeKey"], initial["NodeKey"]);
+        assert_eq!(request["Stream"], true);
+        let map = json!({"Node":{"Key":initial["NodeKey"],"StableID":"fixture",
+            "Addresses":["100.64.0.1/32"]},"Peers":[],"DERPMap":{"Regions":{}}});
+        let bytes = serde_json::to_vec(&map).unwrap();
+        let mut payload = (bytes.len() as u32).to_le_bytes().to_vec();
+        payload.extend(bytes);
+        let mut response = h2::frame(1, 4, 5, &[0x88]);
+        response.extend(h2::frame(0, 0, 5, &payload));
+        s.step(1, &server.encode(&response).unwrap());
+        assert_eq!(s.events.pop_front(), Some(NETMAP));
+        assert!(s.auth_url.is_empty());
+    }
+
+    #[test]
+    fn authorization_pending_retry_and_disconnect_are_fail_closed() {
+        let (mut s, mut server, initial) = paired_with_auth("");
+        let response = register_response(
+            &mut server,
+            1,
+            json!({
+                "MachineAuthorized": false, "AuthURL":"https://login.tailscale.com/a/first"
+            }),
+        );
+        s.step(1, &response);
+        assert_eq!(s.events.pop_front(), Some(AUTH_NEEDED));
+        assert_eq!(s.continue_authorization(), 0);
+        assert_eq!(
+            request_body(&server.receive(&std::mem::take(&mut s.output)).unwrap(), 3)["NodeKey"],
+            initial["NodeKey"]
+        );
+        let response = register_response(
+            &mut server,
+            3,
+            json!({
+                "MachineAuthorized": false, "AuthURL":"https://login.tailscale.com/a/second"
+            }),
+        );
+        s.step(1, &response);
+        assert_eq!(s.events.pop_front(), Some(AUTH_NEEDED));
+        assert_eq!(s.auth_url.as_str(), "https://login.tailscale.com/a/second");
+        s.step(2, &[]);
+        assert_eq!(s.events.pop_front(), Some(DISCONNECTED));
+        assert!(s.auth_url.is_empty());
+        assert!(s.map.is_empty());
+        assert_eq!(s.continue_authorization(), -1);
+    }
+
+    #[test]
+    fn invalid_authorization_and_unsupported_node_key_states_are_rejected() {
+        for (body, event) in [
+            (json!({"MachineAuthorized":false}), UNAUTHORIZED),
+            (
+                json!({"MachineAuthorized":true,"NodeKeyExpired":true}),
+                UNAUTHORIZED,
+            ),
+            (
+                json!({"MachineAuthorized":true,"NodeKeySignature":"fixture"}),
+                UNAUTHORIZED,
+            ),
+            (
+                json!({"MachineAuthorized":false,"AuthURL":"javascript:alert(1)"}),
+                PROTOCOL_ERROR,
+            ),
+            (
+                json!({"MachineAuthorized":false,"AuthURL":"https://login.tailscale.com/\nfixture"}),
+                PROTOCOL_ERROR,
+            ),
+        ] {
+            let (mut s, mut server, _) = paired_with_auth("");
+            s.step(1, &register_response(&mut server, 1, body));
+            assert_eq!(s.events.pop_front(), Some(event));
+            assert!(s.auth_url.is_empty());
+            assert!(s.map.is_empty());
+            assert_eq!(s.continue_authorization(), -1);
+        }
     }
 
     #[test]
@@ -706,7 +1296,11 @@ mod tests {
         assert_eq!(dns["MagicDNS"], false);
         assert_eq!(dns["Nameservers"], json!(["9.9.9.9"]));
 
-        for absent in [json!({}), json!({"DNSConfig":{}}), json!({"DNSConfig":null})] {
+        for absent in [
+            json!({}),
+            json!({"DNSConfig":{}}),
+            json!({"DNSConfig":null}),
+        ] {
             let dns = normalize_dns(&absent);
             assert_eq!(dns["Present"], false, "{absent}");
             assert_eq!(dns["MagicDNS"], false);

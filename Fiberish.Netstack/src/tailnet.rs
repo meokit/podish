@@ -1,7 +1,8 @@
 //! Explicit snapshot-scoped IPv4 guest transport. Optional approved exit node;
 //! no host sockets, routing-table mutation, or fallback outside the peer map.
 use crate::{
-    control::relay_snapshot,
+    acl::PacketPolicy,
+    control::{live_relay_snapshot, live_relay_valid, relay_snapshot},
     derp::{decode, HEADER_LEN, MAX_PAYLOAD},
     derp_session::{Event, Session},
     fiber_netns_dns_configure, fiber_netns_get_ipv4, fiber_netns_poll, fiber_netns_tunnel_rx,
@@ -94,6 +95,67 @@ struct Counters {
     exit_ip_tx: u64,
     exit_ip_rx: u64,
     exit_flow_rejected: u64,
+    policy_rejected: u64,
+}
+struct LivePolicy {
+    control: usize,
+    filter: PacketPolicy,
+    // Reply-only state for ALL allowed destinations (not just exit traffic).
+    flows: HashMap<(usize, ExitFlow), i64>,
+}
+
+impl LivePolicy {
+    fn outbound(&self, own_ip: u32, peer: usize, packet: &[u8]) -> bool {
+        let Some(flow) = exit_flow(packet, true) else {
+            return false;
+        };
+        if !self
+            .filter
+            .allows(own_ip, flow.remote, flow.protocol, flow.remote_port)
+        {
+            return false;
+        }
+        // A TCP flow starts with a SYN; a random ACK or response packet does
+        // not open a receive permission. UDP is tracked by the exact tuple.
+        if self.flows.contains_key(&(peer, flow)) {
+            return true;
+        }
+        self.flows.len() < EXIT_FLOW_CAP
+            && match flow.protocol {
+                6 => tcp_starts_flow(packet),
+                17 => true,
+                _ => false,
+            }
+    }
+    fn record_sent(&mut self, peer: usize, packet: &[u8], now: i64) -> bool {
+        let Some(flow) = exit_flow(packet, true) else {
+            return false;
+        };
+        if self.flows.len() >= EXIT_FLOW_CAP && !self.flows.contains_key(&(peer, flow)) {
+            return false;
+        }
+        self.flows.insert((peer, flow), now);
+        true
+    }
+    fn reply(&mut self, own_ip: u32, peer: usize, packet: &[u8], now: i64) -> bool {
+        let Some(flow) = exit_flow(packet, false) else {
+            return false;
+        };
+        if !self
+            .filter
+            .allows(own_ip, flow.remote, flow.protocol, flow.remote_port)
+            || (flow.protocol == 6 && tcp_starts_flow(packet))
+        {
+            return false;
+        }
+        self.flows.get_mut(&(peer, flow)).is_some_and(|last| {
+            if now.saturating_sub(*last) >= EXIT_FLOW_IDLE_MS {
+                return false;
+            }
+            *last = now;
+            true
+        })
+    }
 }
 struct Tailnet {
     relay: Session,
@@ -113,6 +175,7 @@ struct Tailnet {
     dns_installed: bool,
     next_tick: i64,
     counters: Counters,
+    live: Option<LivePolicy>,
 }
 impl Tailnet {
     fn create(node: &[u8; 32], map: &Value, region: u64) -> Option<Self> {
@@ -209,7 +272,48 @@ impl Tailnet {
             dns_installed: false,
             next_tick: 0,
             counters: Counters::default(),
+            live: None,
         })
+    }
+    fn create_live(control: usize, region: u64, selected: Option<[u8; 32]>) -> Option<Self> {
+        let (node, map, filter) = live_relay_snapshot(control).ok()?;
+        let mut relay = Self::create_with_exit(&*node, &map, region, selected)?;
+        if relay.peers.is_empty() || !filter.usable_for(relay.self_ip) {
+            return None;
+        }
+        // Strict DNS must not introduce a non-authoritative public fallback.
+        let mut dns: Value = serde_json::from_slice(&relay.dns).ok()?;
+        dns["Strict"] = json!(true);
+        relay.dns = if dns["Present"] == true {
+            serde_json::to_vec(&dns).ok()?
+        } else {
+            vec![]
+        };
+        relay.live = Some(LivePolicy {
+            control,
+            filter,
+            flows: HashMap::new(),
+        });
+        Some(relay)
+    }
+
+    fn revoke(&mut self, reason: &'static str) {
+        self.failed = Some(reason);
+        self.ready = false;
+        self.egress.clear();
+        if let Some(live) = self.live.as_mut() {
+            live.flows.clear();
+            self.incoming.clear();
+            self.ingress.clear();
+            self.exit_flows.clear();
+            self.peers.clear(); // releases WG keys and pending per-peer packets
+            self.exit_peer = None;
+            self.dns.clear();
+            if let Some((ns, _)) = self.guest {
+                crate::revoke_tailnet_namespace(ns);
+            }
+            self.dns_installed = false;
+        }
     }
     fn route_match(&self, ip: u32) -> Option<(usize, u8)> {
         let mut best: Option<(usize, u8)> = None;
@@ -334,6 +438,12 @@ impl Tailnet {
                                     continue;
                                 }
                                 let exit = bits == 0;
+                                if let Some(live) = self.live.as_mut() {
+                                    if !live.reply(self.self_ip, idx, &ip[..n], now) {
+                                        self.counters.policy_rejected += 1;
+                                        continue;
+                                    }
+                                }
                                 if exit {
                                     let allowed = exit_flow(&ip[..n], false)
                                         .and_then(|flow| self.exit_flows.get_mut(&flow))
@@ -381,6 +491,13 @@ impl Tailnet {
         Ok(progress)
     }
     fn step(&mut self, ns: u64, status: i32, input: &[u8], now: i64) -> Result<bool, &'static str> {
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| !live_relay_valid(live.control))
+        {
+            return Err("live control policy unavailable or stale");
+        }
         if status >= 2 || status < 0 {
             return Err("DERP transport disconnected or rejected");
         }
@@ -400,10 +517,11 @@ impl Tailnet {
                 }
                 self.guest = Some((ns, ip));
             }
-            if !self.dns_installed {
+            if !self.dns_installed && !self.dns.is_empty() {
                 // MagicDNS is local to the namespace; public names still follow
                 // the same exit route as any other guest UDP flow.
-                let rc = unsafe { fiber_netns_dns_configure(ns, self.dns.as_ptr(), self.dns.len()) };
+                let rc =
+                    unsafe { fiber_netns_dns_configure(ns, self.dns.as_ptr(), self.dns.len()) };
                 if rc != 0 {
                     return Err("virtual DNS install");
                 }
@@ -412,6 +530,10 @@ impl Tailnet {
         }
         self.exit_flows
             .retain(|_, last| now.saturating_sub(*last) < EXIT_FLOW_IDLE_MS);
+        if let Some(live) = self.live.as_mut() {
+            live.flows
+                .retain(|_, last| now.saturating_sub(*last) < EXIT_FLOW_IDLE_MS);
+        }
         let mut progress = self.receive(input, now)?;
         if !self.ready || ns == 0 {
             return Ok(progress);
@@ -467,6 +589,14 @@ impl Tailnet {
                 continue;
             };
             let exit = bits == 0;
+            if self
+                .live
+                .as_ref()
+                .is_some_and(|live| !live.outbound(self.self_ip, idx, &packet[..n]))
+            {
+                self.counters.policy_rejected += 1;
+                continue;
+            }
             if exit && exit_flow(&packet[..n], true).is_none() {
                 self.counters.exit_flow_rejected += 1;
                 continue;
@@ -510,6 +640,16 @@ impl Tailnet {
                 }
                 let exit = p.exit;
                 let p = p.packet.clone();
+                if self
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| !live.outbound(self.self_ip, i, &p))
+                {
+                    self.peers[i].queue.pop_front();
+                    self.counters.policy_rejected += 1;
+                    progress = true;
+                    continue;
+                }
                 let (rc, n) = self.peers[i].engine.encapsulate(&p, &mut out);
                 if rc == 1 || rc == 4 {
                     if rc == 1 && exit {
@@ -528,6 +668,13 @@ impl Tailnet {
                         self.counters.exit_ip_tx += 1;
                     }
                     self.wire(i, &out[..n])?;
+                    if rc == 1 {
+                        if let Some(live) = self.live.as_mut() {
+                            if !live.record_sent(i, &p, now) {
+                                return Err("live flow tracking");
+                            }
+                        }
+                    }
                     progress = true;
                     if rc == 1 {
                         self.peers[i].queue.pop_front();
@@ -555,7 +702,12 @@ impl Tailnet {
             .filter(|_| self.dns_installed)
             .and_then(|(ns, _)| {
                 let rc = unsafe {
-                    crate::fiber_netns_dns_stats(ns, dns_buf.as_mut_ptr(), dns_buf.len(), &mut dns_written)
+                    crate::fiber_netns_dns_stats(
+                        ns,
+                        dns_buf.as_mut_ptr(),
+                        dns_buf.len(),
+                        &mut dns_written,
+                    )
                 };
                 (rc == 0)
                     .then(|| serde_json::from_slice::<Value>(&dns_buf[..dns_written]).ok())
@@ -574,6 +726,8 @@ impl Tailnet {
             "rxBackpressure":c.rx_backpressure,"engineErrors":c.engine_errors,
             "exitNodeKey":self.exit_peer.map(|i|format!("nodekey:{}",self.peers[i].key.iter().map(|b|format!("{b:02x}")).collect::<String>())),
             "exitIpTx":c.exit_ip_tx,"exitIpRx":c.exit_ip_rx,"exitFlowRejected":c.exit_flow_rejected,"exitFlows":self.exit_flows.len(),
+            "livePolicy":self.live.is_some(),"policyRejected":c.policy_rejected,
+            "liveFlows":self.live.as_ref().map_or(0, |l| l.flows.len()),
             "dnsInstalled":self.dns_installed,"dnsBytes":self.dns.len(),"dns":dns}).to_string().into_bytes()
     }
 }
@@ -715,6 +869,13 @@ fn addresses(p: &[u8]) -> Option<(u32, u32)> {
         u32::from_be_bytes(p[16..20].try_into().unwrap()),
     ))
 }
+fn tcp_starts_flow(p: &[u8]) -> bool {
+    if addresses(p).is_none() || p[9] != 6 {
+        return false;
+    }
+    let h = (p[0] & 15) as usize * 4;
+    p.get(h + 13).is_some_and(|flags| *flags & 0x17 == 0x02)
+}
 fn sum(bytes: &[u8]) -> u32 {
     bytes
         .chunks(2)
@@ -791,6 +952,31 @@ pub unsafe extern "C" fn fiber_tailnet_create_exit(
         .map(|p| Box::into_raw(Box::new(p)) as usize)
         .unwrap_or(0)
 }
+/// Unlike the fixture snapshot-only interface, this relay continuously
+/// depends on the same authenticated control handle and its policy lease.
+#[cfg(feature = "qualification")]
+#[no_mangle]
+pub unsafe extern "C" fn fiber_tailnet_create_live(
+    control: usize,
+    region: u32,
+    exit_public: *const u8,
+) -> usize {
+    let selected = if exit_public.is_null() {
+        None
+    } else {
+        Some(*(exit_public as *const [u8; 32]))
+    };
+    Tailnet::create_live(control, region as u64, selected)
+        .map(|p| Box::into_raw(Box::new(p)) as usize)
+        .unwrap_or(0)
+}
+#[cfg(feature = "qualification")]
+#[no_mangle]
+pub unsafe extern "C" fn fiber_tailnet_revoke(h: usize) {
+    if h != 0 {
+        (*(h as *mut Tailnet)).revoke("live control transport failed");
+    }
+}
 /// Copy the resolver snapshot built from this netmap (MagicDNS name table and
 /// forwarding resolvers). It contains no credentials and no packet data.
 #[cfg(feature = "qualification")]
@@ -830,7 +1016,11 @@ pub unsafe extern "C" fn fiber_tailnet_dns_copy(
 #[no_mangle]
 pub unsafe extern "C" fn fiber_tailnet_destroy(h: usize) {
     if h != 0 {
-        drop(Box::from_raw(h as *mut Tailnet));
+        let mut relay = Box::from_raw(h as *mut Tailnet);
+        if relay.live.is_some() {
+            relay.revoke("live relay stopped");
+        }
+        drop(relay);
     }
 }
 #[cfg(feature = "qualification")]
@@ -879,9 +1069,7 @@ pub unsafe extern "C" fn fiber_tailnet_step(
             }
         }
         Err(e) => {
-            p.failed = Some(e);
-            p.ready = false;
-            p.egress.clear();
+            p.revoke(e);
             -2
         }
     }
@@ -944,10 +1132,16 @@ mod tests {
         assert_eq!(dns["Self"]["Name"], "guest.podish.test.");
         assert_eq!(dns["Peers"].as_array().unwrap().len(), 1);
         assert_eq!(dns["Peers"][0]["IPv4"], "100.64.0.9");
-        assert_eq!(dns["Peers"][0]["Names"][0], "podish-official-echo.podish.test.");
+        assert_eq!(
+            dns["Peers"][0]["Names"][0],
+            "podish-official-echo.podish.test."
+        );
         // The snapshot is directly consumable by the namespace resolver.
         let parsed = crate::dns::DnsConfig::parse(dns.to_string().as_bytes()).unwrap();
-        assert_eq!(parsed.lookup("podish-official-echo"), crate::dns::Lookup::Address(0x6440_0009));
+        assert_eq!(
+            parsed.lookup("podish-official-echo"),
+            crate::dns::Lookup::Address(0x6440_0009)
+        );
     }
 
     #[test]
@@ -1055,5 +1249,75 @@ mod tests {
         assert_ne!(exit_flow(&packet, false), Some(flow));
         packet[24..26].copy_from_slice(&99u16.to_be_bytes());
         assert!(exit_flow(&packet, false).is_none());
+    }
+
+    #[test]
+    fn live_policy_allows_only_exact_outgoing_flows_and_their_replies() {
+        let self_ip = 0x6440_0001;
+        let remote = 0x6440_0009;
+        let filter = PacketPolicy::from_map(&json!({"PacketFilter":[
+            {"SrcIPs":["100.64.0.1"],"DstPorts":[{"IP":"100.64.0.9","Ports":{"First":443,"Last":443}}],
+                "IPProto":[6,17]}
+        ]})).unwrap();
+        let mut live = LivePolicy { control: 0, filter, flows: HashMap::new() };
+        let tcp = |src: u32, dst: u32, sport: u16, dport: u16, flags: u8| {
+            let mut p = vec![0u8;40];
+            p[0] = 0x45; p[2..4].copy_from_slice(&40u16.to_be_bytes());
+            p[9] = 6;
+            p[12..16].copy_from_slice(&src.to_be_bytes());
+            p[16..20].copy_from_slice(&dst.to_be_bytes());
+            p[20..22].copy_from_slice(&sport.to_be_bytes());
+            p[22..24].copy_from_slice(&dport.to_be_bytes());
+            p[32] = 0x50; p[33] = flags;
+            p
+        };
+        let syn = tcp(self_ip,remote,49152,443,2);
+        let response = tcp(remote,self_ip,443,49152,0x12);
+        assert!(live.outbound(self_ip,1,&syn));
+        assert!(!live.outbound(self_ip,1,&tcp(self_ip,remote,49152,443,0x10)));
+        assert!(!live.outbound(self_ip,1,&tcp(self_ip,remote,49152,444,2)));
+        assert!(!live.reply(self_ip,1,&response,0));
+        assert!(live.record_sent(1,&syn,0));
+        assert!(live.reply(self_ip,1,&response,1));
+        assert!(!live.reply(self_ip,2,&response,2));
+        assert!(!live.reply(self_ip,1,&tcp(remote,self_ip,443,49153,0x10),2));
+        assert!(!live.reply(self_ip,1,&tcp(remote,self_ip,443,49152,2),2));
+        assert!(!live.reply(self_ip,1,&response,EXIT_FLOW_IDLE_MS+2));
+        live.flows.clear();
+        assert!(!live.reply(self_ip,1,&response,1));
+    }
+
+    #[cfg(feature = "qualification")]
+    #[test]
+    fn live_revocation_drops_queued_packets_and_installed_resolver() {
+        let map = json!({"Stale":false,"Node":{"Addresses":["100.64.0.1/32"]},
+            "DERPMap":[{"RegionID":999}],"Peers":[{"Key":key_text(9),
+            "AllowedIPs":["100.64.0.9/32"],"HomeDERP":999}]});
+        let mut relay = Tailnet::create(&[7;32],&map,999).unwrap();
+        relay.live = Some(LivePolicy {
+            control: 0, filter: PacketPolicy::from_map(&json!({"PacketFilter":[]})).unwrap(),
+            flows: HashMap::new(),
+        });
+        relay.peers[0].queue.push_back(Pending{packet:vec![0;20],since:0,exit:false});
+        relay.incoming.push_back((vec![0;20],false));
+        relay.ingress.extend_from_slice(&[1,2,3]);
+        relay.egress.extend_from_slice(&[4,5,6]);
+        let ns = crate::fiber_netns_create_tunnel(0x0a580002,24,1280);
+        assert_ne!(ns,0);
+        relay.guest = Some((ns,0x0a580002));
+        let dns = b"{\"MagicDNS\":true,\"Nameservers\":[\"8.8.8.8\"]}";
+        assert_eq!(unsafe { fiber_netns_dns_configure(ns,dns.as_ptr(),dns.len()) },0);
+        relay.dns_installed = true;
+        relay.ready = true;
+        relay.revoke("fixture withdrawal");
+        assert!(relay.peers.is_empty());
+        assert!(relay.incoming.is_empty());
+        assert!(relay.ingress.is_empty());
+        assert!(relay.egress.is_empty());
+        assert!(!relay.ready);
+        assert!(!relay.dns_installed);
+        assert_eq!(relay.failed,Some("fixture withdrawal"));
+        assert!(crate::with_namespace(ns, |state| { assert!(state.dns.is_none()); 0 }).is_ok());
+        assert_eq!(crate::fiber_netns_destroy(ns),0);
     }
 }

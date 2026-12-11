@@ -6,7 +6,9 @@ using Fiberish.Native;
 using Fiberish.SilkFS;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
+using Microsoft.Extensions.Logging.Abstractions;
 using Podish.Core;
+using Podish.Core.Graphics;
 using Xunit;
 
 namespace Fiberish.Tests.Podish;
@@ -255,6 +257,46 @@ public sealed class DataVolumeMountTests
         var symlink = new LayerIndex();
         symlink.AddEntry(new LayerIndexEntry("/data", InodeType.Symlink, 0x1ff, SymlinkTarget: "/system"));
         Assert.Throws<ContainerConfigurationException>(() => AndroidBootStorage.PrepareIndex(symlink));
+    }
+
+    [Fact]
+    public void AndroidNativeGraphicsOnImmutableRootGetsWritableSysfsMountpoint()
+    {
+        using var memory = new MemoryRuntimeContext();
+        using var runtime = KernelRuntime.BootstrapBare(false, memoryContext: memory);
+        using var scheduler = new KernelScheduler();
+        var ordinary = new LayerIndex();
+        AndroidBootStorage.PrepareIndex(ordinary);
+        Assert.False(ordinary.TryGetEntry("/sys", out _)); // Browser/default behavior stays unchanged.
+
+        var index = new LayerIndex();
+        index.AddEntry(new LayerIndexEntry("/dev", InodeType.Directory, 0x1ed));
+        index.AddEntry(new LayerIndexEntry("/sys", InodeType.Directory, 0x1ed));
+        index.AddEntry(new LayerIndexEntry("/system/bin/init", InodeType.File, 0x1ed));
+        AndroidBootStorage.PrepareIndex(index, nativeGraphicsSysfs: true);
+        var type = FileSystemRegistry.Get("layerfs")!;
+        var lower = type.CreateFileSystem(runtime.DeviceNumbers, memory).ReadSuper(type, 0, "android",
+            new LayerMountOptions { Index = index });
+        runtime.Syscalls.MountRoot(lower, new SyscallManager.RootMountOptions { FsType = "layerfs", Options = "ro,relatime" });
+        try
+        {
+            runtime.Syscalls.MountStandardDev(ensureMountPoint: false);
+            foreach (var mount in AndroidBootStorage.Mounts(runtime, nativeGraphicsSysfs: true).ToArray())
+                ContainerStorageMounts.Mount(runtime, mount);
+            ContainerGraphics.Mount(runtime.Syscalls, scheduler, null, null, false, false, null,
+                new VirtualDrmScanout(960, 540), null, NullLogger.Instance);
+            Assert.Equal("tmpfs", runtime.Syscalls.PathWalk("/sys").Mount!.FsType);
+            Assert.True(runtime.Syscalls.PathWalk("/sys/class/drm").Mount!.IsReadOnly);
+            Assert.True(runtime.Syscalls.PathWalk("/sys/class/drm/card0/dev").IsValid);
+            Assert.True(runtime.Syscalls.PathWalk("/system/bin/init").Mount!.IsReadOnly);
+        }
+        finally { runtime.Syscalls.Close(); }
+
+        var nonempty = new LayerIndex();
+        nonempty.AddEntry(new LayerIndexEntry("/sys", InodeType.Directory, 0x1ed));
+        nonempty.AddEntry(new LayerIndexEntry("/sys/old-state", InodeType.File, 0x1a4));
+        Assert.Throws<ContainerConfigurationException>(() =>
+            AndroidBootStorage.PrepareIndex(nonempty, nativeGraphicsSysfs: true));
     }
 
     [Fact]

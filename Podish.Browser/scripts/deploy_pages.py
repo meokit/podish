@@ -46,6 +46,13 @@ def parse_args() -> argparse.Namespace:
         help="Directory that contains the Pages Function source.",
     )
     parser.add_argument("--r2-prefix", default="rootfs", help="Object prefix inside the R2 bucket.")
+    parser.add_argument("--android-release-dir", type=Path,
+                        help="Verified Android release bundle (native/ and browser/ stores). "
+                             "Deploy the Android-only entry instead of the Linux console/rootfs.")
+    parser.add_argument("--android-bundle-out", type=Path,
+                        help="Optional new local Browser bundle with image, runtime and server.")
+    parser.add_argument("--android-r2-prefix", default="andish/android",
+                        help="Immutable Android image prefix inside the R2 bucket.")
     parser.add_argument("--branch", help="Optional Pages branch name for preview deployments.")
     parser.add_argument("--commit-hash", help="Optional commit hash to pass through to wrangler.")
     parser.add_argument(
@@ -80,6 +87,14 @@ def main() -> None:
     # Validate first, so a dry run exercises the same gate a real deployment passes
     # and a bad tree never leaves the runner.
     validate_publish_dir(publish_dir)
+
+    # Android is a separate product entry. A release verifier must approve the
+    # *whole* image bundle before its Browser projection can leave the runner.
+    if args.android_bundle_out and args.android_release_dir is None:
+        raise SystemExit("--android-bundle-out requires --android-release-dir")
+    if args.android_release_dir is not None:
+        deploy_android(args, publish_dir, cloudflare_dir)
+        return
 
     if args.skip_upload and args.skip_deploy:
         print(f"Validated {publish_dir}: no qualification exports, no development files")
@@ -136,6 +151,62 @@ def main() -> None:
         print(f"Removed staging directory {staging_dir}")
 
 
+def deploy_android(args, publish_dir: Path, cloudflare_dir: Path) -> None:
+    import re
+    from android_pages import create_local_bundle, prepare_image, stage_entry, upload_objects
+
+    prefix = args.android_r2_prefix.strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", prefix):
+        raise SystemExit("Invalid --android-r2-prefix")
+    release = args.android_release_dir.resolve(strict=True)
+    verifier = Path(__file__).resolve().parents[2] / "android" / "prepare-release-images.py"
+    run([sys.executable, str(verifier), "verify", str(release)], cwd=release)
+    manifest, sidecar, objects = prepare_image(release / "browser")
+    if not cloudflare_dir.is_dir():
+        raise SystemExit(f"Cloudflare directory not found: {cloudflare_dir}")
+
+    # A credential-free dry run validates both the runtime and the complete
+    # image, including the actual Pages stage and asset-size limit.
+    if args.skip_deploy:
+        with tempfile.TemporaryDirectory(prefix="andish-validate-") as scratch:
+            stage = Path(scratch) / ".dist"
+            stage_static_assets(publish_dir, stage, android=True)
+            stage_entry(stage, manifest, sidecar)
+            if args.android_bundle_out:
+                create_local_bundle(args.android_bundle_out.resolve(), stage, objects, release)
+        print(f"Validated Android release {release} and Pages stage")
+        if not args.skip_upload:
+            upload_objects(bucket=args.r2_bucket, prefix=prefix, objects=objects,
+                           skip_existing=not args.force_rootfs_upload)
+        return
+
+    staging_dir = cloudflare_dir / ".dist"
+    try:
+        if not args.skip_deploy:
+            stage_static_assets(publish_dir, staging_dir, android=True)
+            stage_entry(staging_dir, manifest, sidecar)
+            if args.android_bundle_out:
+                create_local_bundle(args.android_bundle_out.resolve(), staging_dir, objects, release)
+        # A deploy-only run is valid only if every content-addressed object
+        # already exists and matches the release image.
+        upload_objects(bucket=args.r2_bucket, prefix=prefix, objects=objects,
+                       skip_existing=not args.force_rootfs_upload, verify_only=args.skip_upload)
+        if not args.skip_deploy:
+            write_wrangler_config(cloudflare_dir=cloudflare_dir, project_name=args.project_name,
+                                  bucket_name=args.r2_bucket,
+                                  compatibility_date=resolve_compatibility_date(
+                                      cloudflare_dir=cloudflare_dir,
+                                      requested_compatibility_date=args.compatibility_date),
+                                  rootfs_prefix=args.r2_prefix.strip("/"),
+                                  android_prefix=prefix)
+            deploy_pages(wrangler_bin=args.wrangler_bin, project_name=args.project_name,
+                         staging_dir=staging_dir, cwd=cloudflare_dir,
+                         branch=args.branch, commit_hash=args.commit_hash)
+    finally:
+        if not args.skip_deploy and not args.keep_staging and staging_dir.exists():
+            shutil.rmtree(staging_dir)
+
+
 def validate_publish_dir(publish_dir: Path) -> None:
     """Refuse qualification builds and development-only files."""
     if not publish_dir.is_dir():
@@ -163,14 +234,14 @@ def validate_publish_dir(publish_dir: Path) -> None:
             + ", ".join(sorted(offenders)[:10]))
 
 
-def stage_static_assets(publish_dir: Path, staging_dir: Path) -> None:
+def stage_static_assets(publish_dir: Path, staging_dir: Path, *, android: bool = False) -> None:
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     for source in publish_dir.rglob("*"):
         relative_path = source.relative_to(publish_dir)
-        if should_skip_publish_path(source, relative_path):
+        if (android and relative_path.parts[0] == "android") or should_skip_publish_path(source, relative_path):
             continue
         destination = staging_dir / relative_path
         if source.is_dir():
@@ -267,6 +338,7 @@ def write_wrangler_config(
     bucket_name: str,
     compatibility_date: str,
     rootfs_prefix: str,
+    android_prefix: str | None = None,
 ) -> None:
     config = {
         "$schema": "../frontend/node_modules/wrangler/config-schema.json",
@@ -283,6 +355,8 @@ def write_wrangler_config(
             }
         ],
     }
+    if android_prefix is not None:
+        config["vars"]["ANDROID_IMAGE_PREFIX"] = android_prefix
     config_path = cloudflare_dir / "wrangler.jsonc"
     config_path.write_text(f"{json.dumps(config, indent=2)}\n", encoding="utf-8")
 

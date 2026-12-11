@@ -1,0 +1,35 @@
+{
+  "expect": "frame",
+  "startMs": 100.1,
+  "frames": 1,
+  "errors": [],
+  "firstFrameSeconds": 158.3,
+  "contentReadySeconds": 283.6,
+  "contentReady": true,
+  "terminals": [
+    {
+      "code": 1,
+      "storageStatus": 0,
+      "storageMessage": ""
+    }
+  ],
+  "stopTimerFired": false,
+  "terminalHoldLogged": true,
+  "canvasStats": {
+    "width": 960,
+    "height": 540,
+    "uniqueColors": 535,
+    "samples": 5345,
+    "mean": [
+      25,
+      27,
+      38
+    ]
+  },
+  "pageErrors": [
+    "Failed to load resource: the server responded with a status of 404 (File not found)",
+    "[07:43:34.855] [FAIL] Podish.Core.PodishContext: KernelScheduler returned but main task has not exited. status=Waiting mode=WaitingAsyncSyscall pendingSyscall=True continuation=False"
+  ],
+  "runtime": "fresh Release Browser (pre-MSG_PEEK followup)",
+  "image": "historical release-shaped fixture; not eligible for source release"
+}

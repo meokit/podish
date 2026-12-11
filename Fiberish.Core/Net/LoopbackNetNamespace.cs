@@ -563,15 +563,21 @@ public sealed class LoopbackNetNamespace : IDisposable
             return written;
         }
 
-        public int TryReceive(Span<byte> buffer, out int read)
+        public int TryReceive(Span<byte> buffer, out int read) => TryRead(buffer, out read, peek: false);
+
+        public int TryPeek(Span<byte> buffer, out int read) => TryRead(buffer, out read, peek: true);
+
+        private int TryRead(Span<byte> buffer, out int read, bool peek)
         {
             ThrowIfDisposed();
             unsafe
             {
                 fixed (byte* ptr = buffer)
                 {
-                    var rc = NetstackNative.TcpStreamRecv(_namespace.Handle, _handle, ptr, (nuint)buffer.Length,
-                        out var nativeRead);
+                    nuint nativeRead;
+                    var rc = peek
+                        ? NetstackNative.TcpStreamPeek(_namespace.Handle, _handle, ptr, (nuint)buffer.Length, out nativeRead)
+                        : NetstackNative.TcpStreamRecv(_namespace.Handle, _handle, ptr, (nuint)buffer.Length, out nativeRead);
                     read = rc == 0 ? checked((int)nativeRead) : 0;
                     return rc;
                 }

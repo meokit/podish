@@ -35,6 +35,7 @@ pub(crate) struct DnsConfig {
     magic: bool,
     base: String,
     nameservers: Vec<Ipv4Addr>,
+    fallback: bool,
     names: HashMap<String, u32>,
 }
 
@@ -102,6 +103,7 @@ impl DnsConfig {
             magic,
             base,
             nameservers,
+            fallback: json["Strict"] != true,
             names,
         })
     }
@@ -114,7 +116,7 @@ impl DnsConfig {
         self.nameservers
             .iter()
             .copied()
-            .chain(std::iter::once(FALLBACK_NAMESERVER))
+            .chain(self.fallback.then_some(FALLBACK_NAMESERVER))
     }
 
     pub(crate) fn lookup(&self, name: &str) -> Lookup {
@@ -510,7 +512,14 @@ impl DnsService {
                 }
                 let Some(nameserver) = self.config.nameservers().next() else {
                     self.errors += 1;
-                    return TxAction::Pass(packet.to_vec());
+                    let at = build_rcode(payload, 2, &mut out); // SERVFAIL, never fall back
+                    return TxAction::Local(udp_packet(
+                        MAGIC_IPV4,
+                        src.to_be_bytes(),
+                        DNS_PORT,
+                        sport,
+                        &out[..at],
+                    ));
                 };
                 let mut forwarded = packet.to_vec();
                 let payload_offset = payload.as_ptr() as usize - packet.as_ptr() as usize;
@@ -662,8 +671,13 @@ mod tests {
     fn servfail_copies_a_long_question_without_panicking() {
         // Five 55-byte labels: the question is far longer than the old fixed
         // 64-byte buffer, and the timeout path must still answer with SERVFAIL.
-        let name = ["a".repeat(50), "b".repeat(50), "c".repeat(50),
-                    "d".repeat(50)].join(".");
+        let name = [
+            "a".repeat(50),
+            "b".repeat(50),
+            "c".repeat(50),
+            "d".repeat(50),
+        ]
+        .join(".");
         let request = query(0x1234, &name, 1);
         assert!(request.len() > 64, "test query must exceed the old buffer");
         let reply = servfail(&request).expect("valid question");
@@ -768,6 +782,14 @@ mod tests {
             );
         }
         assert!(DnsConfig::parse(b"not json").is_none());
+    }
+
+    #[test]
+    fn strict_resolver_never_adds_public_fallback() {
+        let no_resolvers = DnsConfig::parse(br#"{"Strict":true,"MagicDNS":true}"#).unwrap();
+        assert_eq!(no_resolvers.nameservers().count(),0);
+        let explicit = DnsConfig::parse(br#"{"Strict":true,"Nameservers":["1.1.1.1"]}"#).unwrap();
+        assert_eq!(explicit.nameservers().collect::<Vec<_>>(), vec![Ipv4Addr::new(1,1,1,1)]);
     }
 
     fn query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
@@ -993,7 +1015,9 @@ mod tests {
             crate::ERR_NOT_SUPPORTED
         );
         assert_eq!(
-            unsafe { crate::tailnet::fiber_tailnet_dns_copy(1, out.as_mut_ptr(), out.len(), &mut written) },
+            unsafe {
+                crate::tailnet::fiber_tailnet_dns_copy(1, out.as_mut_ptr(), out.len(), &mut written)
+            },
             crate::ERR_NOT_SUPPORTED
         );
         assert_eq!(crate::fiber_netns_destroy(ns), 0);

@@ -1,0 +1,115 @@
+name: Build Andish Android images
+
+# The AOSP build requires a trusted, provisioned Linux x86_64 runner with
+# a clean pinned ReDroid/AOSP checkout, API 33 NDK and export-only loop mounts.
+# Never run arbitrary pull-request code on this privileged builder.
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: andish-aosp-image-builder
+  cancel-in-progress: false
+
+jobs:
+  images:
+    name: Build and verify Android 13 release images
+    # A public-repository runner is available only for a deliberately
+    # dispatched, trusted main-branch job in a fresh, isolated VM.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, android-aosp]
+    timeout-minutes: 1440
+    env:
+      ANDISH_AOSP_SOURCE: ${{ vars.ANDISH_AOSP_SOURCE }}
+      ANDISH_REDROID_PATCHES: ${{ vars.ANDISH_REDROID_PATCHES }}
+      ANDISH_ANDROID_NDK: ${{ vars.ANDISH_ANDROID_NDK }}
+      ANDISH_AOSP_JOBS: ${{ vars.ANDISH_AOSP_JOBS || '24' }}
+      ANDISH_AOSP_BUILDER_IMAGE: ${{ vars.ANDISH_AOSP_BUILDER_IMAGE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate builder inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ANDISH_AOSP_SOURCE:?Set ANDISH_AOSP_SOURCE to a fresh clean pinned AOSP source checkout}"
+          : "${ANDISH_REDROID_PATCHES:?Set ANDISH_REDROID_PATCHES to the pinned ReDroid patch checkout}"
+          : "${ANDISH_ANDROID_NDK:?Set ANDISH_ANDROID_NDK to the Android NDK with API 33 clang}"
+          test -d "$ANDISH_AOSP_SOURCE/.repo"
+          test -d "$ANDISH_REDROID_PATCHES/.git"
+          test -d "$ANDISH_ANDROID_NDK/toolchains/llvm"
+          BUILD_ROOT="$RUNNER_TEMP/andish-image-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          test ! -e "$BUILD_ROOT"
+          echo "BUILD_ROOT=$BUILD_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "$BUILD_ROOT"
+
+      - name: Build source system and vendor partitions
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          if [[ -n "$ANDISH_AOSP_BUILDER_IMAGE" ]]; then
+            # This Docker daemon is inside the disposable KVM guest; never
+            # connect a public-repo runner to a workstation's Docker socket.
+            [[ "$ANDISH_AOSP_BUILDER_IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]]
+            image="$(docker image inspect "$ANDISH_AOSP_BUILDER_IMAGE" --format '{{.Id}}')"
+            test "$image" = "$ANDISH_AOSP_BUILDER_IMAGE"
+            docker run --rm --network none --user "$(id -u):$(id -g)" \
+              --env HOME=/tmp --entrypoint /bin/bash \
+              --mount "type=bind,source=$GITHUB_WORKSPACE,target=$GITHUB_WORKSPACE,readonly" \
+              --mount "type=bind,source=$ANDISH_AOSP_SOURCE,target=$ANDISH_AOSP_SOURCE" \
+              --mount "type=bind,source=$ANDISH_REDROID_PATCHES,target=$ANDISH_REDROID_PATCHES,readonly" \
+              --mount "type=bind,source=$BUILD_ROOT,target=$BUILD_ROOT" \
+              "$image" "$GITHUB_WORKSPACE/android/build-stage2-images.sh" \
+              "$ANDISH_AOSP_SOURCE" "$ANDISH_REDROID_PATCHES" \
+              "$BUILD_ROOT/stage2" "$commit" "$ANDISH_AOSP_JOBS"
+            printf 'builder_image=%s\n' "$image" >> "$BUILD_ROOT/stage2/source-provenance.txt"
+          else
+            bash android/build-stage2-images.sh \
+              "$ANDISH_AOSP_SOURCE" "$ANDISH_REDROID_PATCHES" \
+              "$BUILD_ROOT/stage2" "$commit" "$ANDISH_AOSP_JOBS"
+          fi
+
+      - name: Export verified Stage 2 partition and rootfs artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This runner must grant only the export step the ability to mount
+          # the built ext4 partition images read-only.
+          sudo -n bash android/export-stage2-rootfs.sh \
+            "$BUILD_ROOT/stage2/soong/target/product/redroid_arm64_only" \
+            "$BUILD_ROOT/stage2-export" --round2-nfc
+          (cd "$BUILD_ROOT/stage2-export"; sha256sum -c sha256.txt)
+
+      - name: Build software Wayland HWC
+        run: |
+          bash android/build-wayland-hwc.sh "$ANDISH_ANDROID_NDK" \
+            "$ANDISH_AOSP_SOURCE" "$BUILD_ROOT/hwc"
+
+      - name: Prepare self-contained Native and Browser Android image stores
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 android/prepare-release-images.py prepare \
+            --stage2-dir "$BUILD_ROOT/stage2-export" \
+            --hwc-so "$BUILD_ROOT/hwc/hwcomposer.podish.so" \
+            --source-provenance "$BUILD_ROOT/stage2/source-provenance.txt" \
+            --expected-podish-commit "$(git rev-parse HEAD)" \
+            --out "$BUILD_ROOT/release"
+          python3 android/prepare-release-images.py verify "$BUILD_ROOT/release" \
+            --expected-podish-commit "$(git rev-parse HEAD)"
+
+      - name: Upload content-addressed release image stores
+        uses: actions/upload-artifact@v4
+        with:
+          name: andish-android-images
+          path: ${{ env.BUILD_ROOT }}/release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

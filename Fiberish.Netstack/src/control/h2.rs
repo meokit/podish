@@ -2,6 +2,7 @@
 //! HPACK/Huffman are delegated to httlib-hpack.
 use super::Result;
 use httlib_hpack::{Decoder, Encoder};
+use zeroize::Zeroize;
 
 const MAX_FRAME: usize = 16384;
 const MAX_HEADER: usize = 64 * 1024;
@@ -76,12 +77,32 @@ impl H2Client {
     pub fn response(&self) -> Option<&Response> {
         self.response.as_ref()
     }
+    pub fn has_pending_input(&self) -> bool {
+        !self.incoming.is_empty() || self.continuation
+            || self.response.as_ref().is_some_and(|r| !r.body.is_empty())
+    }
     pub fn consume_response_bytes(&mut self, count: usize) {
         if let Some(r) = self.response.as_mut() {
             r.body.drain(..count);
         }
     }
+    pub fn clear_response_body(&mut self) {
+        if let Some(r) = self.response.as_mut() {
+            r.body.zeroize();
+        }
+    }
     pub fn request(&mut self, path: &str, body: &[u8]) -> Result<()> {
+        self.request_with_node(path, body, None)
+    }
+
+    // Tailscale's coordination server uses Ts-Lb for node-affine routing.
+    // Only send our public node key, never the authorization URL or key.
+    pub fn request_with_node(
+        &mut self,
+        path: &str,
+        body: &[u8],
+        node_key: Option<&str>,
+    ) -> Result<()> {
         if !self.settings || self.response.as_ref().is_some_and(|r| !r.ended) {
             return Err("H2 not ready or stream active".into());
         }
@@ -113,6 +134,18 @@ impl H2Client {
                     (
                         n.as_bytes().to_vec(),
                         v.as_bytes().to_vec(),
+                        Encoder::NEVER_INDEXED,
+                    ),
+                    &mut block,
+                )
+                .map_err(|e| format!("HPACK encode {e:?}"))?;
+        }
+        if let Some(key) = node_key {
+            self.encoder
+                .encode(
+                    (
+                        b"ts-lb".to_vec(),
+                        key.as_bytes().to_vec(),
                         Encoder::NEVER_INDEXED,
                     ),
                     &mut block,

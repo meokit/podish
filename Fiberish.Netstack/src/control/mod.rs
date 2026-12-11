@@ -5,7 +5,7 @@ mod h2;
 mod native_probe;
 mod noise;
 mod session;
-pub(crate) use session::relay_snapshot;
+pub(crate) use session::{live_relay_snapshot, live_relay_valid, relay_snapshot};
 
 use zeroize::Zeroizing;
 

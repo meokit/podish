@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"io"
@@ -95,15 +96,28 @@ func main() {
 	handler := func(port string) http.Handler {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			log.Printf("HTTP_RX port=%s method=%s uri=%q host=%q ua=%q remote=%v",
-				port, r.Method, r.RequestURI, r.Host, r.UserAgent(), r.RemoteAddr)
+			if r.TLS != nil {
+				log.Printf("HTTPS_RX port=%s tls=0x%04x proto=%s method=%s uri=%q host=%q ua=%q remote=%v",
+					port, r.TLS.Version, r.Proto, r.Method, r.RequestURI, r.Host, r.UserAgent(), r.RemoteAddr)
+			} else {
+				log.Printf("HTTP_RX port=%s method=%s uri=%q host=%q ua=%q remote=%v",
+					port, r.Method, r.RequestURI, r.Host, r.UserAgent(), r.RemoteAddr)
+			}
 			marker := "PODISH_HTTP" + port + "_MARKER"
+			if r.TLS != nil {
+				marker = "PODISH_HTTPS" + port + "_MARKER"
+			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
-			_, _ = io.WriteString(w, "<!doctype html><meta charset=utf-8>"+
+			n, writeErr := io.WriteString(w, "<!doctype html><meta charset=utf-8>"+
 				"<title>podish tailnet fixture</title>"+
 				"<h1>podish tailnet fixture</h1><p>request received</p>"+
 				"<p id=marker>"+marker+"</p>\n")
+			if r.TLS != nil {
+				// The handler accepted the bytes; this is not proof that
+				// the response has reached or rendered on the guest.
+				log.Printf("HTTPS_TX port=%s bytes=%d err=%v remote=%v", port, n, writeErr, r.RemoteAddr)
+			}
 		})
 		return mux
 	}
@@ -121,6 +135,33 @@ func main() {
 				log.Printf("http serve :%s stopped: %v", port, err)
 			}
 		}(port, ln, srv)
+	}
+	// Optional HTTPS endpoint on the disposable, isolated tailnet. The
+	// leaf and CA come from https_fixture.py; the guest verifies TLS
+	// using that test CA only. Neither the server key nor CA key is served.
+	cert, key := os.Getenv("PODISH_HTTPS_FIXTURE_CERT"), os.Getenv("PODISH_HTTPS_FIXTURE_KEY")
+	if (cert == "") != (key == "") {
+		log.Fatal("HTTPS fixture requires both a certificate and a key")
+	}
+	if cert != "" {
+		pair, err := tls.LoadX509KeyPair(cert, key)
+		if err != nil {
+			log.Fatal("HTTPS fixture certificate/key not usable: ", err)
+		}
+		ln, err := s.Listen("tcp", ":443")
+		if err != nil {
+			log.Fatal("HTTPS fixture listen: ", err)
+		}
+		defer ln.Close()
+		srv := &http.Server{Handler: handler("443"),
+			TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12},
+			ErrorLog:  log.New(os.Stderr, "https: ", 0)}
+		log.Printf("OFFICIAL_HTTPS_READY port=443 IPs=%v", state.TailscaleIPs)
+		go func() {
+			if err := srv.ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {
+				log.Printf("https serve :443 stopped: %v", err)
+			}
+		}()
 	}
 	ln, err := s.Listen("tcp", ":9000")
 	if err != nil {

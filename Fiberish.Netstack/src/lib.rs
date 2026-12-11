@@ -14,6 +14,7 @@ use smoltcp::socket::udp::{
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address};
 
+mod acl;
 mod control;
 mod derp;
 mod dns;
@@ -682,6 +683,19 @@ fn with_tunnel(handle: u64, f: impl FnOnce(&mut NamespaceState) -> i32) -> i32 {
         return ERR_INVALID_STATE;
     }
     catch_unwind(AssertUnwindSafe(|| f(state))).unwrap_or(ERR_INVALID_STATE)
+}
+
+// Revoke local queued packets and resolver state before the managed owner
+// stops the guest. Do not destroy the namespace underneath its socket owners.
+pub(crate) fn revoke_tailnet_namespace(handle: u64) {
+    let _ = with_tunnel(handle, |state| {
+        state.dns = None;
+        if let NamespaceDevice::Tunnel(device) = &mut state.device {
+            device.clear_queued_packets();
+        }
+        state.notify();
+        0
+    });
 }
 
 /// Copy one complete IPv4 packet into the bounded ingress queue.
@@ -1388,6 +1402,30 @@ pub extern "C" fn fiber_tcp_stream_recv(
     len: usize,
     out_read: *mut usize,
 ) -> i32 {
+    read_tcp_stream(ns_handle, socket_handle, buffer, len, out_read, false)
+}
+
+/// Read without advancing the smoltcp receive queue or opening its TCP
+/// receive window. Linux MSG_PEEK is not a consuming receive.
+#[no_mangle]
+pub extern "C" fn fiber_tcp_stream_peek(
+    ns_handle: u64,
+    socket_handle: u64,
+    buffer: *mut u8,
+    len: usize,
+    out_read: *mut usize,
+) -> i32 {
+    read_tcp_stream(ns_handle, socket_handle, buffer, len, out_read, true)
+}
+
+fn read_tcp_stream(
+    ns_handle: u64,
+    socket_handle: u64,
+    buffer: *mut u8,
+    len: usize,
+    out_read: *mut usize,
+    peek: bool,
+) -> i32 {
     if buffer.is_null() || out_read.is_null() {
         return ERR_INVALID_ARG;
     }
@@ -1408,10 +1446,17 @@ pub extern "C" fn fiber_tcp_stream_recv(
         }
 
         let slice = unsafe { std::slice::from_raw_parts_mut(buffer, len) };
-        match socket.recv_slice(slice) {
+        let result = if peek {
+            socket.peek_slice(slice)
+        } else {
+            socket.recv_slice(slice)
+        };
+        match result {
             Ok(read) => {
                 unsafe { ptr::write(out_read, read) };
-                state.notify();
+                if !peek {
+                    state.notify();
+                }
                 0
             }
             Err(tcp::RecvError::InvalidState) => ERR_INVALID_STATE,

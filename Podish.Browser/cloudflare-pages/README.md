@@ -58,3 +58,35 @@ time zone is ahead of UTC.
   delivery.
 - R2 receives canonical `rootfs/` objects only, which keeps byte-range reads
   aligned with the offsets expected by the browser rootfs loader.
+
+## Andish Android-only deployment
+
+The separate Android workflow is documented in
+[Release and Cloudflare Pages](../../docs/release.md#4-andish-android-release-pipeline).
+It consumes a verified complete Android release bundle, not a diagnostic
+fixture or the legacy Linux rootfs directory:
+
+```sh
+python3 Podish.Browser/scripts/deploy_pages.py \
+  --project-name andish --r2-bucket andish \
+  --publish-dir artifacts/browser-publish/wwwroot \
+  --android-release-dir artifacts/andish-images \
+  --android-bundle-out artifacts/andish-browser \
+  --skip-upload --skip-deploy
+```
+
+This is a credential-free staging validation and runnable local bundle.
+Remove the skip flags (and use a new output directory or omit
+`--android-bundle-out`) only for an approved deployment. Android images are
+transferred by the R2 S3 multipart API, not Wrangler's single-object uploader;
+install the same boto3 version as CI and supply the bucket-scoped S3
+credentials. The Pages project receives two small manifest files and a static
+Android entry marker. `functions/android/{blobs,indexes}/[[path]].ts` expose
+only the canonical content-addressed files under the configured
+`ANDROID_IMAGE_PREFIX`. No image bytes are compressed before R2 upload, so
+the existing TAR index offsets and Range reads remain valid. The legacy
+`/rootfs/*` route is disabled in an Android-only deployment.
+
+The Pages deployment's stable manifest always points to immutable objects;
+upload those before deploying the manifest. This avoids changing the contents
+under an existing URL when an app is updated.

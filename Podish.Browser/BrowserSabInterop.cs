@@ -98,6 +98,11 @@ internal static partial class BrowserSabInterop
     [JSImport("derpTxFromMemory", "podish-worker.mjs")]
     internal static partial int DerpTxFromMemory(nint buffer, int length);
 
+#if PODISH_QUALIFICATION
+    [JSImport("derpRevoke", "podish-worker.mjs")]
+    internal static partial void DerpRevoke();
+#endif
+
     [JSImport("controlStatus", "podish-worker.mjs")]
     internal static partial int ControlStatus();
 

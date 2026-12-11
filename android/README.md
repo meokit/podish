@@ -286,6 +286,103 @@ framework preopt files, libandroid_runtime, netd, vold, gralloc, or
 `gpu_config.sh` overrides. Run the unchanged Native runner on independent
 fresh clones, without `--framework-overlay`, serially for ANGLE and Zink.
 
+### Andish Native and Browser release image bundle
+
+The historical Stage 2 export and fixture commands above are preserved.
+The **release** image producer consumes the matched, checksummed
+`--round2-nfc` Stage 2 export and builds two directly usable indexed image
+stores. It adds the source-built guest software Wayland HWC to the physical
+Native tar before indexing, then derives the Browser **webview** profile
+from that same tar. This profile retains the source WebView provider,
+Browser2 client, both preoptimized DEX trees and the WebView feature XML.
+It still omits unnecessary apps and features and keeps the Browser low-RAM
+properties. The old `lite` profile remains the default of
+`trim-browser-rootfs.py` and the Stage 2 exporter for existing diagnostics.
+Neither release store depends on a diagnostic overlay or a host bind mount
+of the HAL or WebView.
+
+On the Android build host after the pinned full Stage 2 build and
+`export-stage2-rootfs.sh ... --round2-nfc`, build the HAL with an API 33
+Android NDK and the *same* AOSP source headers:
+
+```bash
+bash "$podish/android/build-wayland-hwc.sh" \
+    "$ANDROID_NDK" "$build_root/source" "$build_root/hwc"
+revision="$(git -C "$podish" rev-parse HEAD)"
+python3 "$podish/android/prepare-release-images.py" prepare \
+    --stage2-dir "$build_root/stage2-artifacts" \
+    --source-provenance "$build_root/stage2/source-provenance.txt" \
+    --hwc-so "$build_root/hwc/hwcomposer.podish.so" \
+    --expected-podish-commit "$revision" \
+    --out "$build_root/andish-images"
+python3 "$podish/android/prepare-release-images.py" verify \
+    "$build_root/andish-images" --expected-podish-commit "$revision"
+```
+
+The artifact contract is versioned independently of the runtime's image
+schema:
+
+```text
+andish-images/
+  manifest.json                # schemaVersion 1, qualification, sources, image paths/digests
+  sha256.txt                   # every other file in the bundle
+  source-provenance.txt        # pinned Build Stage 2 receipt
+  source-sha256.txt            # original export checksums
+  rootfs-verification.json     # physical Native/Browser content gate
+  native/
+    image.json
+    index-verification.json
+    blobs/<blob SHA-256>.tar
+    indexes/<index SHA-256>.index.json
+  browser/
+    image.json
+    index-verification.json
+    blobs/<blob SHA-256>.tar
+    indexes/<index SHA-256>.index.json
+```
+
+Pass the `native/` store directory to the Native Android launcher. Deploy
+the `browser/` store as one unit, with `image.json` and its relative blob
+and index paths served at the same logical origin/path; the tar blob is
+uncompressed so byte-range offsets stay valid. The content-addressed blob
+and index names must not be changed by a packager. The manifest's
+`images.native` and `images.browser` each contain the bundle-relative
+`imagePath`, `blobPath`, `indexPath`, corresponding SHA-256 digests and
+`blobBytes`. Consumers should run `verify` on the **whole bundle** before
+selecting a store. Keep the original build logs, resolved source manifest,
+patch hash list, raw partition images and APK signature/alignment
+verification on the builder for source audit. They are not runtime assets.
+
+Preparation first checks the export checksums and recomputes the matched
+Round 2/NFC verification report. It also checks the build receipt's pinned
+AOSP/ReDroid revisions, product, dexpreopt and Podish revision. It rejects
+unexpected pre-existing HWC bytes, non-AArch64 shared objects, missing
+software graphics support, missing WebView components and disabled
+WebView features. Both indexes, metadata, content-addressed filenames,
+and complete bundle checksums are verified before atomically publishing
+to a new directory. This is an integrity/static-content gate, not a
+signature or runtime attestation; use a trusted CI image builder and
+require real cold boot, frame/touch and WebView tests before public
+release.
+
+A cached historical Native tar and HAL are usable for local testing only:
+
+```bash
+python3 "$podish/android/prepare-release-images.py" prepare-fixture \
+    --native-tar /path/to/native-rootfs-0005.tar \
+    --native-sha256 5e58e5a42c1fa471eb8d71a71387ecaf97186285d61faab8350d9f61a90b0765 \
+    --hwc-so /path/to/hwcomposer.podish.so \
+    --hwc-sha256 c66e2955ce7261f81877acb55e02f7534f0d8438c3f3baf70e618c26556033c9 \
+    --out "$build_root/fixture-images"
+python3 "$podish/android/prepare-release-images.py" verify \
+    "$build_root/fixture-images" --allow-fixture
+```
+
+This creates an explicit `qualification=fixture` manifest. Default
+`verify` refuses such bundles, even though they have the same store layout
+and pass the static image gates. Do not pass `--allow-fixture` in a release
+or deployment workflow.
+
 ### Stage 2 build evidence (2026-12-07)
 
 The full pinned build completed successfully and the local artifact manifest

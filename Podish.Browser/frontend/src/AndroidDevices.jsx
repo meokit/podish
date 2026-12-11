@@ -3,6 +3,7 @@ import {useEffect, useRef, useState} from 'react'
 import {defaultDevice, defaultBrowserHwTimeoutMultiplier, effectiveDataQuotaBytes, policy, readLibrary, runtimeBlocker, saveLibrary, validateDevice, withDataVolumeId} from './android-device-config.js'
 import {createPodishWorkerClient} from './worker-client.js'
 import {formatExitNotice, parseExitPacket} from './exit-notice.js'
+import {useTailnetQualification, TailnetQualificationPanel} from './tailscale-qualification.jsx'
 
 const activeStates = new Set(['preparing', 'loading', 'waiting', 'display', 'stopping'])
 const statusNames = {
@@ -35,7 +36,7 @@ function saveDownload(device) {
     setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-export default function AndroidDevices() {
+export default function AndroidDevices({dedicatedAndroid = false}) {
     const [initial] = useState(loadInitial)
     const [items, setItems] = useState(initial.items)
     const [selected, setSelected] = useState(initial.items[0]?.id ?? null)
@@ -55,6 +56,7 @@ export default function AndroidDevices() {
     const logTimer = useRef(null)
     const importInput = useRef(null)
     const busy = activeStates.has(status)
+    const tailnet = useTailnetQualification(new URLSearchParams(globalThis.location.search).get('tailnet-qualification') === '1')
     const saved = items.find(item => item.id === selected)?.device
     const dirty = Boolean(draft && (!saved || JSON.stringify(saved) !== JSON.stringify(draft)))
     const invalid = draft ? validateDevice(draft) : ''
@@ -76,6 +78,7 @@ export default function AndroidDevices() {
         current.current = null
         clearTimeout(session.stopTimer)
         session.client?.terminate()
+        tailnet.guestEnded()
         setNetwork(false)
         setStatus(state)
         setDetail(message)
@@ -186,7 +189,7 @@ export default function AndroidDevices() {
     }
 
     async function start() {
-        if (!draft || invalid || busy || dirty || blocker || current.current) return
+        if (!draft || invalid || busy || dirty || blocker || current.current || tailnet.blocksStart) return
         const session = {client: null, stage: 'preparing', stopTimer: null}
         current.current = session
         desktopPointer.current = null
@@ -197,7 +200,7 @@ export default function AndroidDevices() {
         setFrameSeen(false)
         setStatus('preparing')
         try {
-            const client = createPodishWorkerClient()
+            const client = tailnet.takeClient() ?? createPodishWorkerClient()
             session.client = client
             client.onError(error => finish(session, 'failed', error.message))
             const terminalDecoder = new TextDecoder()
@@ -274,10 +277,10 @@ export default function AndroidDevices() {
 
     return <div className="android-app">
         <header className="android-header">
-            <div className="android-brand"><span className="android-mark" aria-hidden="true">P</span><div><strong>Podish</strong><small>ANDROID WORKSPACE</small></div></div>
-            <div className="android-header-right"><span className="android-tag"><span className="android-dot"/> Preview</span><a href="/" onClick={event => {
+            <div className="android-brand"><span className="android-mark" aria-hidden="true">{dedicatedAndroid ? 'A' : 'P'}</span><div><strong>{dedicatedAndroid ? 'Andish' : 'Podish'}</strong><small>ANDROID WORKSPACE</small></div></div>
+            <div className="android-header-right"><span className="android-tag"><span className="android-dot"/> Preview</span>{!dedicatedAndroid && <a href="/" onClick={event => {
                 if ((busy || dirty) && !globalThis.confirm('Leave this workspace? Active guest and unsaved changes will be discarded.')) event.preventDefault()
-            }}>Linux console ↗</a></div>
+            }}>Linux console ↗</a>}</div>
         </header>
         <div className="android-workspace">
             <aside className="android-library">
@@ -320,7 +323,7 @@ export default function AndroidDevices() {
                             <div className="android-session-detail" role="status">{detail || 'Start a saved device to view actual guest frames.'}{network && <span className="android-network"> · Streaming image</span>}</div>
                             <div className="android-session-actions">
                                 {busy ? <button type="button" className="android-stop" disabled={status === 'stopping'} onClick={stop}>{status === 'preparing' || status === 'loading' ? 'Cancel launch' : 'Stop session'}</button> :
-                                    <button type="button" className="android-primary" disabled={Boolean(invalid || dirty || blocker)} onClick={() => void start()}><span aria-hidden="true">▶</span> Start device</button>}
+                                    <button type="button" className="android-primary" disabled={Boolean(invalid || dirty || blocker || tailnet.blocksStart)} onClick={() => void start()}><span aria-hidden="true">▶</span> Start device</button>}
                                 <button type="button" className="android-secondary" aria-expanded={showLog} onClick={() => setShowLog(value => !value)}>{showLog ? 'Hide diagnostics' : 'Diagnostics'}</button>
                             </div>
                             {blocker && <p className="android-warning">{blocker}</p>}
@@ -347,7 +350,8 @@ export default function AndroidDevices() {
                             <button type="button" className="android-save" disabled={busy || Boolean(invalid) || !dirty} onClick={saveDevice}>{selected ? 'Save changes' : 'Save device'}</button>
                         </section>
                     </div>
-                    <section className="android-capabilities"><div><span className="android-kicker">MANAGED BY PODISH</span><h2>Runtime profile</h2></div><dl><div><dt>Processor</dt><dd>1 vCPU · Exact Wasm profile</dd></div><div><dt>Graphics</dt><dd>Software / Wayland SHM</dd></div><div><dt>Storage</dt><dd>{draft.dataVolumeId ? 'Read-only root + SilkFS /data' : 'Temporary tmpfs'}</dd></div><div><dt>Network</dt><dd>Browser host bridge</dd></div></dl><p>Single-touch input is experimental. Audio, APK installation, and pause are not available in this preview. Hardware graphics remain experimental.</p></section>
+                    <section className="android-capabilities"><div><span className="android-kicker">MANAGED BY PODISH</span><h2>Runtime profile</h2></div><dl><div><dt>Processor</dt><dd>1 vCPU · Exact Wasm profile</dd></div><div><dt>Graphics</dt><dd>Software / Wayland SHM</dd></div><div><dt>Storage</dt><dd>{draft.dataVolumeId ? 'Read-only root + SilkFS /data' : 'Temporary tmpfs'}</dd></div><div><dt>Network</dt><dd>{['ready', 'attached'].includes(tailnet.view.phase) ? 'Live Tailnet (qualification)' : 'Browser host bridge'}</dd></div></dl><p>Single-touch input is experimental. Audio, APK installation, and pause are not available in this preview. Hardware graphics remain experimental.</p></section>
+                    <TailnetQualificationPanel tailnet={tailnet} busy={busy}/>
                     {showLog && <section className="android-panel android-diagnostics"><div className="android-panel-head"><div><span className="android-kicker">LOCAL LOGS</span><h2>Boot diagnostics</h2></div><button type="button" className="android-secondary" disabled={!log || !navigator.clipboard} onClick={() => void navigator.clipboard.writeText(log).then(() => setNotice('Diagnostics copied. Review for private paths before sharing.'), error => setNotice(`Copy failed: ${error.message}`))}>Copy output</button></div><pre>{log || 'No boot output yet.'}</pre><p className="android-hint">Last 48,000 characters; not saved or uploaded. Engine output may include image paths.</p></section>}
                 </>}
             </main>
