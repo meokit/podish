@@ -208,12 +208,19 @@ fn parse_question(msg: &[u8]) -> Option<Question> {
         labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
         at += len;
     }
+    // QTYPE and QCLASS are two 16-bit fields after the name. Both must be in
+    // bounds: a query truncated inside QCLASS previously produced an `end` past
+    // the input, so any later copy of query[..end] read outside the packet.
     let qtype = u16::from_be_bytes([*msg.get(at)?, *msg.get(at + 1)?]);
-    at += 4; // qtype + qclass
+    let _qclass = u16::from_be_bytes([*msg.get(at + 2)?, *msg.get(at + 3)?]);
+    let end = at + 4;
+    if end > msg.len() {
+        return None;
+    }
     Some(Question {
         name: labels.join("."),
         qtype,
-        end: at,
+        end,
     })
 }
 
@@ -266,16 +273,21 @@ fn build_rcode(query: &[u8], rcode: u8, out: &mut [u8]) -> usize {
     reply_header(query, out, rcode, 0, false)
 }
 
-/// SERVFAIL for a query whose upstream timed out.
+/// SERVFAIL for a query whose upstream timed out, or `None` for a malformed one.
 ///
-/// Allocated from the question length rather than a fixed buffer: a valid
-/// question can exceed 64 bytes, and `reply_header` copies it verbatim.
-fn servfail(query: &[u8]) -> Vec<u8> {
-    let q_end = parse_question(query).map_or(12, |q| q.end).min(MAX_DNS);
+/// The buffer is allocated from the parsed question length, not a fixed 64
+/// bytes, and the question must parse end-to-end (name, QTYPE and QCLASS in
+/// bounds) before it is echoed. A truncated query never reaches `forwards`; if
+/// one is presented anyway, dropping it is deliberate: answering it would
+/// fabricate a well-formed reply for a packet the guest did not send intact,
+/// and there is no safe length to echo.
+fn servfail(query: &[u8]) -> Option<Vec<u8>> {
+    let parsed = parse_question(query)?;
+    let q_end = parsed.end.min(MAX_DNS);
     let mut out = vec![0u8; q_end.max(12)];
-    let at = build_rcode(&query[..q_end.min(query.len())], 2, &mut out);
+    let at = build_rcode(&query[..q_end], 2, &mut out);
     out.truncate(at);
-    out
+    Some(out)
 }
 
 fn build_truncated(query: &[u8], out: &mut [u8]) -> usize {
@@ -579,15 +591,17 @@ impl DnsService {
                 index += 1;
             } else {
                 let forward = self.forwards.remove(index);
-                let out = servfail(&forward.packet[28..]);
-                ingress.push(udp_packet(
-                    MAGIC_IPV4,
-                    forward.client_ip.to_be_bytes(),
-                    DNS_PORT,
-                    forward.client_port,
-                    &out,
-                ));
                 self.timeouts += 1;
+                match servfail(&forward.packet[28..]) {
+                    Some(out) => ingress.push(udp_packet(
+                        MAGIC_IPV4,
+                        forward.client_ip.to_be_bytes(),
+                        DNS_PORT,
+                        forward.client_port,
+                        &out,
+                    )),
+                    None => self.errors += 1,
+                }
             }
         }
         (ingress, egress)
@@ -647,7 +661,7 @@ mod tests {
                     "d".repeat(50)].join(".");
         let request = query(0x1234, &name, 1);
         assert!(request.len() > 64, "test query must exceed the old buffer");
-        let reply = servfail(&request);
+        let reply = servfail(&request).expect("valid question");
         assert!(reply.len() > 64);
         assert_eq!(&reply[0..2], &0x1234u16.to_be_bytes());
         assert_eq!(u16::from_be_bytes([reply[2], reply[3]]) & 0x000f, 2);
@@ -662,7 +676,27 @@ mod tests {
             let at = build_rcode(&request, 2, &mut out);
             out[..at].to_vec()
         };
-        assert_eq!(servfail(&request), direct);
+        assert_eq!(servfail(&request).expect("valid question"), direct);
+    }
+
+    #[test]
+    fn truncated_qclass_is_rejected_without_panicking_or_replying() {
+        let full = query(9, "example.com", 1);
+        // Drop QCLASS entirely, then keep only its first byte.
+        for cut in [2, 1] {
+            let truncated = &full[..full.len() - cut];
+            assert!(parse_question(truncated).is_none(), "cut={cut}");
+            assert!(servfail(truncated).is_none(), "cut={cut}");
+        }
+    }
+
+    #[test]
+    fn question_ending_exactly_at_the_packet_end_is_valid() {
+        let exact = query(11, "example.com", 1);
+        let parsed = parse_question(&exact).expect("exact question");
+        assert_eq!(parsed.end, exact.len());
+        let reply = servfail(&exact).expect("exact question replies");
+        assert_eq!(reply.len(), exact.len());
     }
 
     #[test]

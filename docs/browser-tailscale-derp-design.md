@@ -3209,14 +3209,26 @@ section，出现任一上述名字即失败；`shared_toolchain.py publish` 在*
 将来遗漏。该 DNS 代码属于另一位 agent 的未提交工作，我只补门控、未删除、也未替它提交；
 门控补丁留档在 `artifacts/evidence/p0-2/tailnet-dns-qualification-gate.patch`。
 
-**终态包的可靠投递**：`Session.WaitAsync()` 返回时输出环可能正好是满的，把终态包放进
-`_pendingOutputPackets` 依赖"稍后还有调度"这一前提，而此时 session 已结束。现在
-`Podish.Core/TerminalDelivery.cs` 提供有界重试：先冲刷待发输出，写环失败就等待
-`IrqOutputDrained`（100 ms 粒度）后重试，最多 5 s；成功即唯一一次写入，超时才记录
-warning 并退回旧队列路径（不静默丢事件）。测试
-`TerminalDeliveryTests.TerminalPacket_IsDeliveredExactlyOnceWhenTheOutputRingIsFull`
-固定"环满两次后成功、恰好写一次"，`TerminalPacket_StopsAtTheDeadlineInsteadOfSpinningForever`
-固定有界退出。
+**终态包的可靠投递（机制，不是重试窗口）**：`Session.WaitAsync()` 返回时输出环可能
+持续满，放进会话私有队列依赖"稍后还有调度"，而 session 已经结束。现改为两条路径，
+**两者互斥**：
+
+1. 环路径：先冲刷待发输出，写环失败则等 `IrqOutputDrained`（100 ms 粒度）重试，最多
+   5 s；写成功即唯一一次投递，并清空 pending。
+2. 显式交接路径：重试窗口过期后把终态包放进 `Podish.Core/TerminalOutbox`；worker 在
+   `RunCurrentSession()` 返回后立即调用 `TakePendingTerminal()`，把
+   `{code,storageStatus,storageMessage}` 以独立于 SAB 输出环的消息发到页面，页面用
+   `encodeExitPacket()` 还原同一个控制包并只派发一次。取走一次即清除，环路径成功时
+   pending 为空，因此页面**恰好收到一次**，且一定带存储关闭结果。
+
+单测：`TerminalDeliveryTests`（环满两次后恰好写一次；有界退出）、
+`TerminalOutboxTests`（取走一次、环路径成功时丢弃 stash）；`node --test
+tests/browser/exit-notice.test.mjs` 覆盖 `encodeExitPacket` 往返与"NOT retained"文案。
+端到端（资格发布 + 真实浏览器）：用资格构建的
+`SetForcePendingTerminalForTest(true)` 模拟"环持续满"，`android-software-display.py
+--exercise-terminal --force-pending-terminal` 在同一 boot 里启动、出首帧、停止 guest；
+结果 `terminalHoldLogged=true`、`terminals` 恰好 1 条且含 `storageStatus`（证据
+`artifacts/evidence/p0-verify/terminal-pending/result.json`）。
 
 ### 18.3 持久 `/data` 关闭与"已保留"（P0-3）
 
@@ -3293,14 +3305,17 @@ Google 搜索栏（非纯色、非启动图）。
 绝对路径与 `..` 段，再 `resolve()` 并要求仍在声明根内；只返回普通文件。**未声明前缀的
 回退路径也走同一套检查**（以 publish 目录为根，允许目录/index 与预压缩 `.br`/`.gz`
 变体，但每个变体在交给 `send_head` 打开前都先 `resolve()` 并校验根归属），因此
-`wwwroot` 内指向根外的符号链接同样被拒。三个脚本
+`wwwroot` 内指向根外的符号链接同样被拒。目录请求由 `send_head` 打开的
+`index.html`/`index.htm` 也先做同样的归属检查；拒绝分支返回的占位路径
+（`denied_path`）同样落在根内、不是链接。三个脚本
 （`chrome-webview-exit-node.py`、`chrome-tailnet-guest.py`、`chrome-exit-node.py`）
 改为调用同一个 `StaticRoutes.translate`，仍只绑定 `127.0.0.1`。
 
-验证：`tests/tailnet/test_static_files.py`（6 条）**通过真实 HTTP 请求**对三个脚本各断言：
+验证：`tests/tailnet/test_static_files.py`（11 条）**通过真实 HTTP 请求**对三个脚本各断言：
 声明文件可取；`..%2f`、绝对路径、根外符号链接（末级与祖先）、未声明前缀都被 404；
-`Accept-Encoding: br` 协商到的 `/escape.js.br`（指向根外）也被 404，响应体不含根外内容。
-不再只调用 `resolve()` 断言。
+`Accept-Encoding: br` 协商到的 `/escape.js.br`（指向根外）也被 404；根路径与子目录的
+`index.html` 指向根外时，`/` 与 `/sub/` 均 404；`.gz` 协商、以及 `.denied` 占位路径被
+预先替换成根外链接时，响应体都不含根外内容。不再只调用 `resolve()` 断言。
 
 ## 19. Tailnet DNS / MagicDNS（2026-12-11）
 
@@ -3348,10 +3363,16 @@ smoltcp 或宿主 socket：
   回包经 `fiber_netns_tunnel_rx` 进入时，`DnsService::handle_rx` 按
   `(resolver, guest port, DNS id)` 匹配并把源改写回 `100.100.100.100:53` 后
   注入 ingress；未知回包原样通过。
+- question 解析做完整边界检查：NAME 各标签、QTYPE 与 **QCLASS** 都必须在输入内，
+  `q_end > query.len()` 按解析失败处理；截断查询不会产生越界的 `end`。
 - SERVFAIL 的响应缓冲按问题段长度分配（上限 `1232`），不再使用固定 64 字节；
-  长域名超时路径不会越界 panic，`servfail()` 是可直接测试的纯函数。回归用例
-  `dns::tests::servfail_copies_a_long_question_without_panicking`（221 字节问题段，
-  断言 SERVFAIL 与问题段回显）和 `servfail_is_identical_to_a_direct_rcode_reply_for_normal_queries`。
+  `servfail()` 对合法查询返回 `Some`，对非法/截断查询返回 `None` 并由 `step()`
+  丢弃并计入 `errors`——理由：截断查询不会进入 `forwards`，替它编造一个"格式正确"的
+  应答会掩盖输入损坏，且没有安全的长度可回显。回归用例：
+  `servfail_copies_a_long_question_without_panicking`（221 字节问题段）、
+  `truncated_qclass_is_rejected_without_panicking_or_replying`（QCLASS 前/中截断）、
+  `question_ending_exactly_at_the_packet_end_is_valid`（`q_end == len` 边界）、
+  `servfail_is_identical_to_a_direct_rcode_reply_for_normal_queries`。
 - 重传、超时和截断都在 `fiber_netns_poll` 的既有 tick 中推进：
   `2000 ms` 后轮换 resolver 重试一次，再超时返回 SERVFAIL；超过
   `1232` 字节的上游响应设置 `TC=1` 并保留问题段。没有新增循环、线程或忙等。
