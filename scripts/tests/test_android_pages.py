@@ -1,4 +1,5 @@
 """Android Pages artifact projection and staging tests (no credentials/network)."""
+import gzip
 import hashlib
 import importlib.util
 import os
@@ -64,7 +65,13 @@ class AndroidPagesTest(unittest.TestCase):
         self.assertEqual(cache["layers"][0]["index"]["path"], index_key)
 
     def test_stage_static_metadata_only_and_local_bundle_includes_objects(self):
-        manifest, sidecar, objects = android_pages.prepare_image(self.store)
+        manifest, sidecar, objects = android_pages.prepare_image(self.store, pack_store=self.root)
+        pack = json.loads(sidecar)["layers"][0]["blob"]["pack"]
+        pack_path, record = objects[pack["path"]]
+        self.assertEqual(pack_path, self.root / pack["path"])
+        self.assertEqual(record["sha256"], hashlib.sha256(pack_path.read_bytes()).hexdigest())
+        self.assertEqual(gzip.decompress(pack_path.read_bytes()), self.blob)
+        self.assertFalse((self.store / "packs").exists())
         stage = self.root / "stage"
         deploy_pages.stage_static_assets(self.publish, stage, android=True)
         android_pages.stage_entry(stage, manifest, sidecar)
@@ -107,7 +114,8 @@ class AndroidPagesTest(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("boto3"), "optional S3 deployment client unavailable")
     def test_immutable_s3_upload_and_verification(self):
         from botocore.exceptions import ClientError
-        _, _, objects = android_pages.prepare_image(self.store)
+        _, sidecar, objects = android_pages.prepare_image(self.store, pack_store=self.root)
+        pack_path = json.loads(sidecar)["layers"][0]["blob"]["pack"]["path"]
         stored = {}
         client = Mock()
 
@@ -120,6 +128,10 @@ class AndroidPagesTest(unittest.TestCase):
             self.assertEqual(bucket, "andish")
             self.assertEqual(Config.multipart_threshold, 64 * 1024 ** 2)
             self.assertEqual(Config.multipart_chunksize, 32 * 1024 ** 2)
+            if key.endswith(".gzpack"):
+                self.assertEqual(ExtraArgs["ContentType"], "application/octet-stream")
+                self.assertIn("no-transform", ExtraArgs["CacheControl"])
+                self.assertNotIn("ContentEncoding", ExtraArgs)
             stored[key] = {"ContentLength": Path(path).stat().st_size, "Metadata": ExtraArgs["Metadata"]}
 
         client.head_object.side_effect = head
@@ -129,13 +141,16 @@ class AndroidPagesTest(unittest.TestCase):
                 patch("boto3.client", return_value=client):
             kwargs = dict(bucket="andish", prefix="andish/android", objects=objects, skip_existing=True)
             android_pages.upload_objects(**kwargs)
-            self.assertEqual(client.upload_file.call_count, 2)
+            self.assertEqual(client.upload_file.call_count, 3)
             android_pages.upload_objects(**kwargs, verify_only=True)
-            self.assertEqual(client.upload_file.call_count, 2)
+            self.assertEqual(client.upload_file.call_count, 3)
+            del stored[f"andish/android/{pack_path}"]
+            with self.assertRaisesRegex(ValueError, r"Missing Android image object: .+\.gzpack"):
+                android_pages.upload_objects(**kwargs, verify_only=True)
             next(iter(stored.values()))["Metadata"]["sha256"] = "bad"
             with self.assertRaisesRegex(ValueError, "different size/digest"):
                 android_pages.upload_objects(**kwargs)
-            self.assertEqual(client.upload_file.call_count, 2)
+            self.assertEqual(client.upload_file.call_count, 3)
             stored.clear()
             with self.assertRaisesRegex(ValueError, "Missing Android image object"):
                 android_pages.upload_objects(**kwargs, verify_only=True)

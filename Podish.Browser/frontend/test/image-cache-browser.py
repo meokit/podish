@@ -58,6 +58,7 @@ def run(store: Path, channel: str, work: Path):
     site.mkdir()
     shutil.copytree(store, site / "rootfs")
     shutil.copyfile(MODULE, site / "image-cache.js")
+    shutil.copyfile(MODULE.with_name("image-cache-compression.js"), site / "image-cache-compression.js")
     (site / "index.html").write_text('<html><meta charset="utf-8"><body>Image cache test</body></html>')
     (site / "incorrect.bin").write_bytes(b"x")
     subprocess.run([sys.executable, GENERATOR, site / "rootfs/image.json"], check=True)
@@ -78,7 +79,9 @@ def run(store: Path, channel: str, work: Path):
                 page.goto(url)
                 page.evaluate("""async () => {
                     const {PreparedImageCache} = await import('/image-cache.js')
-                    window.cache = await PreparedImageCache.prepare('/rootfs/image.json', {budget: 32 * 1024 * 1024})
+                    window.cache = await PreparedImageCache.prepare('/rootfs/image.json', {
+                        budget: 32 * 1024 * 1024, policy: 'baseline'
+                    })
                     if (!window.cache) throw new Error('No image cache')
                     if (!window.cache.store) throw new Error('No OPFS cache')
                     window.readBytes = async (start, length) => {

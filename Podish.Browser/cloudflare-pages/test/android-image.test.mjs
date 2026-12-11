@@ -64,3 +64,21 @@ test('only canonical object names are exposed by configured Android route', asyn
     assert.equal((await serveAndroidObject(context, 'blobs')).status, 404)
     assert.equal(calls.length, 0)
 })
+
+test('gzip pack range is opaque immutable content and only canonical names are exposed', async () => {
+    const pack = 'b'.repeat(64) + '.gzpack'
+    const {context, calls} = fixture([pack], 'GET', 'bytes=1-3')
+    const r = await serveAndroidObject(context, 'packs')
+    assert.equal(r.status, 206)
+    assert.equal(r.headers.get('content-range'), 'bytes 1-3/6')
+    assert(r.headers.get('cache-control').includes('no-transform'))
+    assert.equal(r.headers.get('content-type'), 'application/octet-stream')
+    assert.equal(r.headers.get('content-encoding'), null)
+    assert.deepEqual(new Uint8Array(await r.arrayBuffer()), content.slice(1, 4))
+    assert.equal(calls[0][1], 'andish/android/packs/' + pack)
+    for (const path of [[fileName], ['../' + pack], ['..', pack]]) {
+        const rejected = fixture(path)
+        assert.equal((await serveAndroidObject(rejected.context, 'packs')).status, 404)
+        assert.equal(rejected.calls.length, 0)
+    }
+})
