@@ -175,7 +175,7 @@ def deploy_android(args, publish_dir: Path, cloudflare_dir: Path) -> None:
             stage_static_assets(publish_dir, stage, android=True)
             stage_entry(stage, manifest, sidecar)
             if args.android_bundle_out:
-                create_local_bundle(args.android_bundle_out.resolve(), stage, objects, release)
+                create_local_bundle(args.android_bundle_out.resolve(), stage, objects, release, publish_dir)
         print(f"Validated Android release {release} and Pages stage")
         if not args.skip_upload:
             upload_objects(bucket=args.r2_bucket, prefix=prefix, objects=objects,
@@ -188,7 +188,7 @@ def deploy_android(args, publish_dir: Path, cloudflare_dir: Path) -> None:
             stage_static_assets(publish_dir, staging_dir, android=True)
             stage_entry(staging_dir, manifest, sidecar)
             if args.android_bundle_out:
-                create_local_bundle(args.android_bundle_out.resolve(), staging_dir, objects, release)
+                create_local_bundle(args.android_bundle_out.resolve(), staging_dir, objects, release, publish_dir)
         # A deploy-only run is valid only if every content-addressed object
         # already exists and matches the release image.
         upload_objects(bucket=args.r2_bucket, prefix=prefix, objects=objects,

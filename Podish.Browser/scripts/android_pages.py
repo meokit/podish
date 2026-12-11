@@ -78,12 +78,19 @@ def stage_entry(staging_dir: Path, manifest: bytes, sidecar: bytes) -> None:
     validate_asset_sizes(staging_dir)
 
 
-def create_local_bundle(bundle: Path, staging_dir: Path, objects: dict, release: Path) -> None:
+def create_local_bundle(bundle: Path, staging_dir: Path, objects: dict, release: Path,
+                        publish_dir: Path) -> None:
     """Include all bytes needed to run on loopback, without Cloudflare."""
     bundle.mkdir(parents=True, exist_ok=False)
     try:
         wwwroot = bundle / "wwwroot"
         shutil.copytree(staging_dir, wwwroot)
+        # Pages uses explicit Brotli URLs to stay within the per-asset limit.
+        # A standalone HTTP server must also support clients that do not
+        # negotiate Brotli (notably Chrome on a non-loopback LAN address).
+        for compressed in (wwwroot / "_framework").glob("*.wasm.br"):
+            relative = compressed.relative_to(wwwroot).with_suffix("")
+            shutil.copyfile(publish_dir / relative, wwwroot / relative)
         for relative, (source, _) in objects.items():
             target = wwwroot / "android" / relative
             target.parent.mkdir(parents=True, exist_ok=True)

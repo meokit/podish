@@ -1,18 +1,24 @@
 """Android Pages artifact projection and staging tests (no credentials/network)."""
 import hashlib
+import functools
+import http.client
+import http.server
 import importlib.util
 import os
 import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "Podish.Browser/scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(SCRIPTS.parents[1] / "scripts"))
 import android_pages
 import deploy_pages
+from serve_browserwasm import CoopCoepHandler
 
 
 class AndroidPagesTest(unittest.TestCase):
@@ -33,6 +39,8 @@ class AndroidPagesTest(unittest.TestCase):
         (self.publish / "index.html").write_text("<html><head></head></html>")
         (self.publish / "_framework").mkdir()
         (self.publish / "_framework/dotnet.js").write_text("export const dotnet = {};")
+        (self.publish / "_framework/runtime.wasm").write_bytes(b"\x00asm-raw")
+        (self.publish / "_framework/runtime.wasm.br").write_bytes(b"compressed-wasm-fixture")
         (self.publish / "podish-worker.mjs").write_text("import {dotnet} from './_framework/dotnet.js';")
         (self.publish / "android").mkdir()
         (self.publish / "android/stale.tar").write_bytes(b"not part of release")
@@ -76,7 +84,12 @@ class AndroidPagesTest(unittest.TestCase):
         for relative in objects:
             self.assertFalse((stage / "android" / relative).exists())
         bundle = self.root / "bundle"
-        android_pages.create_local_bundle(bundle, stage, objects, self.release)
+        android_pages.create_local_bundle(bundle, stage, objects, self.release, self.publish)
+        # The Pages asset limit is unchanged; raw Wasm belongs only to the
+        # standalone local runtime.
+        self.assertFalse((stage / "_framework/runtime.wasm").exists())
+        self.assertEqual((bundle / "wwwroot/_framework/runtime.wasm").read_bytes(), b"\x00asm-raw")
+        self.assertEqual((bundle / "wwwroot/_framework/runtime.wasm.br").read_bytes(), b"compressed-wasm-fixture")
         for relative, (source, _) in objects.items():
             self.assertEqual((bundle / "wwwroot/android" / relative).read_bytes(), source.read_bytes())
         self.assertTrue((bundle / "serve.py").is_file())
@@ -84,7 +97,34 @@ class AndroidPagesTest(unittest.TestCase):
             digest, relative = line.split("  ", 1)
             self.assertEqual(hashlib.sha256((bundle / relative).read_bytes()).hexdigest(), digest)
         with self.assertRaises(FileExistsError):
-            android_pages.create_local_bundle(bundle, stage, objects, self.release)
+            android_pages.create_local_bundle(bundle, stage, objects, self.release, self.publish)
+
+    def test_local_http_explicit_brotli_url_negotiates_raw_wasm(self):
+        handler = functools.partial(CoopCoepHandler, directory=str(self.publish))
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for accept, expected, encoding in [
+                    ("gzip, deflate", b"\x00asm-raw", None),
+                    ("br;q=0, gzip", b"\x00asm-raw", None),
+                    ("gzip, br", b"compressed-wasm-fixture", "br"),
+                ]:
+                    with self.subTest(accept=accept):
+                        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                        try:
+                            conn.request("GET", "/_framework/runtime.wasm.br", headers={"Accept-Encoding": accept})
+                            response = conn.getresponse()
+                            self.assertEqual(response.status, 200)
+                            self.assertEqual(response.getheader("Content-Type"), "application/wasm")
+                            self.assertEqual(response.getheader("Content-Encoding"), encoding)
+                            self.assertEqual(response.getheader("Vary"), "Accept-Encoding")
+                            self.assertEqual(response.read(), expected)
+                        finally:
+                            conn.close()
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_wrong_digest_rejected(self):
         self.write_image(digest="0" * 64)
