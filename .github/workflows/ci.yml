@@ -253,7 +253,7 @@ jobs:
       - name: Publish and audit shared Browser
         env:
           NetstackRustToolchain: '1.99.1'
-        run: python3 Podish.Browser/scripts/shared_toolchain.py --root "$RUNNER_TEMP/podish-shared" --jobs 2 publish --out "$RUNNER_TEMP/podish-browser"
+        run: python3 Podish.Browser/scripts/shared_toolchain.py --root "$RUNNER_TEMP/podish-shared" --jobs 2 publish --guest-arch aarch64 --out "$RUNNER_TEMP/podish-browser"
       - uses: actions/download-artifact@v4
         with:
           name: podish-angle-webgpu-ci

@@ -90,9 +90,14 @@ Secrets (repository or environment): `CLOUDFLARE_API_TOKEN` (Pages:Edit +
 Workers R2 Storage:Edit) and `CLOUDFLARE_ACCOUNT_ID`. The first step fails
 explicitly and prints where to set them; it never skips silently.
 
-The runner is `macos-14` because the pinned Browser toolchain lock is
+The runner is `macos-latest` because the pinned Browser toolchain lock is
 `darwin-arm64`: the workflow bootstraps and verifies it with
-`shared_toolchain.py`, then publishes **without** `--qualification`.
+`shared_toolchain.py`, then publishes **without** `--qualification` and with
+`--guest-arch dual`. The default Linux image is i386; excluding it results
+in an immediate ELF loader failure (process exit 1). The workflow stages the
+actual Pages assets and smoke-tests the default console in real Chrome with
+an embedded i386 executable before allowing deployment. Andish uses its own
+AArch64-only workflow.
 
 ### Why Release only
 

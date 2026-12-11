@@ -11,6 +11,25 @@ SCRIPT = Path(__file__).resolve().parents[2] / "Podish.Browser/scripts/audit_sha
 spec = importlib.util.spec_from_file_location("shared_browser_audit", SCRIPT)
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
+toolchain_spec = importlib.util.spec_from_file_location(
+    "shared_toolchain", SCRIPT.with_name("shared_toolchain.py"))
+toolchain = importlib.util.module_from_spec(toolchain_spec)
+toolchain_spec.loader.exec_module(toolchain)
+
+
+class GuestBuildTests(unittest.TestCase):
+    def test_guest_profiles(self):
+        for profile, i386, aarch64 in (
+            ("dual", "true", "true"), ("aarch64", "false", "true"), ("i386", "true", "false")
+        ):
+            with self.subTest(profile=profile):
+                self.assertEqual(toolchain.guest_build_options(profile, "lock"), [
+                    f"-p:FiberGuestI386={i386}",
+                    f"-p:FiberGuestAArch64={aarch64}",
+                    f"-p:FibercpuWasmNativeBuildDir=build_native/browser-shared/lock/1.5m/{profile}",
+                ])
+        with self.assertRaisesRegex(RuntimeError, "Invalid guest architecture"):
+            toolchain.guest_build_options("unknown", "lock")
 
 
 def leb(value):

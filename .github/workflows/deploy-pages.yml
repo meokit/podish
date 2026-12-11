@@ -107,12 +107,31 @@ jobs:
         run: |
           python3 Podish.Browser/scripts/shared_toolchain.py \
             --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 \
-            publish --out artifacts/browser-publish
+            publish --guest-arch dual --out artifacts/browser-publish
 
       - name: Verify the publish exports no qualification entry points
         # Explicit step even though publish already runs this check: the deploy
         # gate must be visible in the workflow log.
         run: python3 Podish.Browser/scripts/check_release_exports.py artifacts/browser-publish/wwwroot
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Smoke test the default i386 Linux console in Chrome
+        run: |
+          python3 -m pip install playwright==1.49.1
+          python3 tests/browser/linux-release-smoke.py \
+            --wwwroot artifacts/browser-publish/wwwroot \
+            --out artifacts/browser-linux-smoke
+
+      - name: Preserve Linux console diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: podish-linux-console-smoke
+          path: artifacts/browser-linux-smoke/
+          if-no-files-found: ignore
 
       - name: Setup Node for wrangler
         uses: actions/setup-node@v4
