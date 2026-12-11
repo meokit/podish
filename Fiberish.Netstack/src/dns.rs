@@ -390,6 +390,9 @@ struct Forward {
     dns_id: u16,
     // Original guest query packet, already addressed to the first resolver.
     packet: Vec<u8>,
+    // Offset of the DNS payload inside `packet` (IPv4 IHL + 8), so the timeout
+    // path parses the same bytes the ingress path did even with IPv4 options.
+    payload_offset: usize,
     sent_ms: i64,
     attempts: u8,
 }
@@ -510,6 +513,7 @@ impl DnsService {
                     return TxAction::Pass(packet.to_vec());
                 };
                 let mut forwarded = packet.to_vec();
+                let payload_offset = payload.as_ptr() as usize - packet.as_ptr() as usize;
                 self.forwarded += 1;
                 let id = self.next_id;
                 self.next_id = self.next_id.wrapping_add(1).max(0x4000);
@@ -521,6 +525,7 @@ impl DnsService {
                     nameserver_index: 0,
                     dns_id: u16::from_be_bytes([payload[0], payload[1]]),
                     packet: forwarded.clone(),
+                    payload_offset,
                     sent_ms: now_ms,
                     attempts: 1,
                 });
@@ -592,7 +597,7 @@ impl DnsService {
             } else {
                 let forward = self.forwards.remove(index);
                 self.timeouts += 1;
-                match servfail(&forward.packet[28..]) {
+                match servfail(&forward.packet[forward.payload_offset..]) {
                     Some(out) => ingress.push(udp_packet(
                         MAGIC_IPV4,
                         forward.client_ip.to_be_bytes(),
@@ -700,6 +705,25 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_options_query_times_out_with_servfail_instead_of_an_error() {
+        let mut service = DnsService::new(DnsConfig::parse(&snapshot()).unwrap());
+        let packet = guest_query_with_options("opt.example", 0x5151);
+        // The ingress parser must accept the option-bearing header.
+        let TxAction::Pass(_) = service.handle_tx(&packet, 0) else {
+            panic!("expected forward with IPv4 options");
+        };
+        let (_, egress) = service.step(UPSTREAM_TIMEOUT_MS);
+        assert_eq!(egress.len(), 1);
+        let (ingress, _) = service.step(2 * UPSTREAM_TIMEOUT_MS);
+        assert_eq!(1, ingress.len());
+        assert_eq!(0, service.errors);
+        assert_eq!(1, service.timeouts);
+        let (_, _, _, _, payload) = ipv4_udp(&ingress[0]).unwrap();
+        assert_eq!(&payload[0..2], &[0x51, 0x51]);
+        assert_eq!(payload[3] & 0x0f, 2);
+    }
+
+    #[test]
     fn magic_names_resolve_short_and_full() {
         let config = DnsConfig::parse(&snapshot()).unwrap();
         assert_eq!(config.lookup("exit"), Lookup::Address(0x6440_0015));
@@ -769,6 +793,30 @@ mod tests {
         q.extend_from_slice(&qtype.to_be_bytes());
         q.extend_from_slice(&[0, 1]);
         q
+    }
+
+    fn guest_query_with_options(name: &str, id: u16) -> Vec<u8> {
+        let base = udp_packet(
+            [10, 88, 0, 2],
+            MAGIC_IPV4,
+            40000,
+            DNS_PORT,
+            &query(id, name, 1),
+        );
+        // IHL=6 with four NOP option bytes. The UDP pseudo-header (addresses,
+        // protocol, length) is unchanged, so its checksum stays valid; only the
+        // IPv4 total length and header checksum need updating.
+        let mut packet = Vec::with_capacity(base.len() + 4);
+        packet.extend_from_slice(&base[..20]);
+        packet.extend_from_slice(&[1, 1, 1, 1]);
+        packet.extend_from_slice(&base[20..]);
+        packet[0] = 0x46;
+        let total = packet.len() as u16;
+        packet[2..4].copy_from_slice(&total.to_be_bytes());
+        packet[10..12].fill(0);
+        let header = checksum(&packet[..24]);
+        packet[10..12].copy_from_slice(&header.to_be_bytes());
+        packet
     }
 
     fn guest_query(name: &str, id: u16) -> Vec<u8> {
