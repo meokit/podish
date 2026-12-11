@@ -75,13 +75,15 @@ def main() -> None:
     if not r2_prefix:
         raise SystemExit("--r2-prefix must not be empty")
 
-    if args.skip_upload and args.skip_deploy:
-        raise SystemExit("Nothing to do: both --skip-upload and --skip-deploy were provided")
-
     # Only Release output may be published: qualification builds export relay and
     # probe entry points that must not be reachable from a public deployment.
-    # Validate before any upload or staging so a bad tree never leaves the runner.
+    # Validate first, so a dry run exercises the same gate a real deployment passes
+    # and a bad tree never leaves the runner.
     validate_publish_dir(publish_dir)
+
+    if args.skip_upload and args.skip_deploy:
+        print(f"Validated {publish_dir}: no qualification exports, no development files")
+        return
 
     if not args.skip_upload:
         if not rootfs_dir.is_dir():
