@@ -31,6 +31,9 @@ class AndroidPagesTest(unittest.TestCase):
         self.publish = self.root / "publish"
         self.publish.mkdir()
         (self.publish / "index.html").write_text("<html><head></head></html>")
+        (self.publish / "_framework").mkdir()
+        (self.publish / "_framework/dotnet.js").write_text("export const dotnet = {};")
+        (self.publish / "podish-worker.mjs").write_text("import {dotnet} from './_framework/dotnet.js';")
         (self.publish / "android").mkdir()
         (self.publish / "android/stale.tar").write_bytes(b"not part of release")
 

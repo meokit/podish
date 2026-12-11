@@ -38,10 +38,16 @@ Static caching is split by file type:
   `/_framework/*.wasm`, `/_framework/*.wasm.br`,
   `/_framework/dotnet.native*.js`, and `/_framework/dotnet.runtime*.js` are
   served as long-lived immutable assets.
-- Stable entrypoints such as `/index.html`, `/_framework/dotnet.js`, and the
-  root-level helper modules (`/*.mjs`, `/*.js`) are served with
-  `no-cache, must-revalidate` so a new deploy does not strand browsers on an
-  old loader that points at removed hashed runtime files.
+- The Pages stage copies the generated `dotnet.js` boot manifest to
+  `/_framework/dotnet.loader.<sha256>.js` and rewrites the worker import to
+  that immutable URL. The hash changes only when the loader bytes change;
+  existing cached Wasm, runtime JS and rootfs objects remain reusable.
+  This avoids stale boot manifests even on custom domains whose minimum
+  Browser Cache TTL overrides static asset revalidation headers.
+- Stable HTML and worker modules (`/*.mjs`) revalidate on navigation.
+  The old `/_framework/dotnet.js` alias remains for compatibility and is
+  served through a narrowly scoped Pages Function with `no-store`. It is
+  not used by new staged browser sessions.
 
 By default, the deployment script reuses the existing `compatibility_date` from
 `wrangler.jsonc`. If the file does not exist yet, it falls back to the current
@@ -58,6 +64,12 @@ time zone is ahead of UTC.
   delivery.
 - R2 receives canonical `rootfs/` objects only, which keeps byte-range reads
   aligned with the offsets expected by the browser rootfs loader.
+
+The optional `rootfs/image-cache.json` sidecar enables the browser's verified
+OPFS image-block cache without changing the rootfs TAR or index. When adding
+it to a legacy deployed image, generate the sidecar from the exact served
+manifest, index and TAR bytes (see `scripts/build_image_cache_manifest.py`);
+upload only the sidecar after verifying the remote objects' hashes.
 
 ## Andish Android-only deployment
 

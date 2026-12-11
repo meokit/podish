@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import mimetypes
 import os
@@ -26,6 +27,7 @@ FORBIDDEN_STAGING_NAMES = (
 )
 STATIC_IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 IMAGE_CACHE = "public, max-age=60, s-maxage=300"
+DOTNET_LOADER_IMPORT = "'./_framework/dotnet.js'"
 
 
 def parse_args() -> argparse.Namespace:
@@ -250,7 +252,28 @@ def stage_static_assets(publish_dir: Path, staging_dir: Path, *, android: bool =
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
 
+    fingerprint_dotnet_loader(staging_dir)
     write_headers_file(staging_dir / "_headers")
+
+
+def fingerprint_dotnet_loader(staging_dir: Path) -> None:
+    """Bind the worker to the exact loader/boot manifest in this release.
+
+    The custom domain's minimum browser TTL may override no-cache for
+    static JS. A content-addressed URL makes that irrelevant and leaves
+    unchanged native/runtime Wasm asset URLs (and their caches) intact.
+    """
+    loader = staging_dir / "_framework/dotnet.js"
+    worker = staging_dir / "podish-worker.mjs"
+    if not loader.is_file() or not worker.is_file():
+        raise ValueError("Pages publish is missing dotnet.js or podish-worker.mjs")
+    content = loader.read_bytes()
+    name = f"dotnet.loader.{hashlib.sha256(content).hexdigest()}.js"
+    text = worker.read_text(encoding="utf-8")
+    if text.count(DOTNET_LOADER_IMPORT) != 1:
+        raise ValueError("Expected exactly one stable dotnet.js import in podish-worker.mjs")
+    loader.with_name(name).write_bytes(content)
+    worker.write_text(text.replace(DOTNET_LOADER_IMPORT, f"'./_framework/{name}'"), encoding="utf-8")
 
 
 def should_skip_publish_path(source_path: Path, relative_path: Path) -> bool:
@@ -281,7 +304,10 @@ def write_headers_file(headers_path: Path) -> None:
   Cache-Control: no-cache, must-revalidate
 
 /_framework/dotnet.js
-  Cache-Control: no-cache, must-revalidate
+  Cache-Control: no-store, max-age=0, must-revalidate
+
+/_framework/dotnet.loader.*.js
+  Cache-Control: public, max-age=31536000, immutable
 
 /_framework/dotnet.native*.js
   Cache-Control: public, max-age=31536000, immutable
@@ -301,9 +327,6 @@ def write_headers_file(headers_path: Path) -> None:
   Cache-Control: public, max-age=31536000, immutable
 
 /*.mjs
-  Cache-Control: no-cache, must-revalidate
-
-/*.js
   Cache-Control: no-cache, must-revalidate
 
 /*.css
