@@ -92,10 +92,16 @@ def read_min_os(path):
 
 def obtain_angle(archive, destination, notices):
     if archive is None:
-        archive = destination.parent / 'angle-macos-arm64.tar.gz'
-        request = urllib.request.Request(ANGLE_URL, headers={'User-Agent': 'andish-macos-packager'})
-        with urllib.request.urlopen(request, timeout=180) as response, archive.open('wb') as stream:
-            shutil.copyfileobj(response, stream)
+        # Keep the downloaded archive outside the app's Contents directory.
+        # codesign treats unexpected files there as nested code and rejects
+        # the unsigned archive. Only the verified dylibs and license belong
+        # in the package; the temporary download is discarded on both paths.
+        with tempfile.TemporaryDirectory(prefix='andish-angle-') as scratch:
+            downloaded = Path(scratch) / 'angle-macos-arm64.tar.gz'
+            request = urllib.request.Request(ANGLE_URL, headers={'User-Agent': 'andish-macos-packager'})
+            with urllib.request.urlopen(request, timeout=180) as response, downloaded.open('wb') as stream:
+                shutil.copyfileobj(response, stream)
+            return obtain_angle(downloaded, destination, notices)
     require(archive.is_file() and not archive.is_symlink() and digest(archive) == ANGLE_SHA256,
             'Pinned macOS ANGLE archive SHA-256 mismatch')
     expected = {name: destination / name for name in ANGLE_LIBS}
