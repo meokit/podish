@@ -102,11 +102,13 @@ public static class ProcessFactory
     }
 
     public static FiberTask CreateVirtualDaemonProcess(SyscallManager templateSyscalls, KernelScheduler scheduler,
-        string name, UTSNamespace? uts = null, int parentPid = 0)
+        string name, UTSNamespace? uts = null, int parentPid = 0, int? restoredPid = null)
     {
         scheduler.AssertSchedulerThread();
 
-        var pid = scheduler.AllocateTaskId();
+        var pid = restoredPid ?? scheduler.AllocateTaskId();
+        if (pid <= 0 || scheduler.GetProcess(pid) != null || scheduler.GetTask(pid) != null)
+            throw new InvalidDataException("Invalid virtual daemon process ID.");
         var mem = new VMAManager(templateSyscalls.MemoryContext);
         var engine = new Engine(templateSyscalls.MemoryContext);
         var syscalls = templateSyscalls.Clone(mem, false, true);

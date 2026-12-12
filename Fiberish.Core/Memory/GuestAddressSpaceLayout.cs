@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text.Json.Serialization;
 using Fiberish.Core;
 using Fiberish.Native;
 
@@ -17,6 +18,7 @@ public sealed class GuestAddressSpaceLayout
     public required ulong TaskSize { get; init; }
     public required ulong StackTopMax { get; init; }
     public required ulong InitialStackTop { get; init; }
+    [JsonInclude]
     public ulong InitialStackPointer { get; internal set; }
     public required ulong StackLowerBound { get; init; }
     public required ulong MmapBase { get; init; }

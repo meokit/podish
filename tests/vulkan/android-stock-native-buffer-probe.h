@@ -1,12 +1,14 @@
 // Actual gralloc.podish HAL using the stock loader for its layout device;
 // import its allocated PGR1 handle on the stock-created app device.
 #include <hardware/gralloc.h>
+#include <linux/sync_file.h>
 #include <poll.h>
 #include <sys/mman.h>
 #ifdef PODISH_VK_STOCK_COLOR_BUFFER
 #include "android-stock-native-color-draw.h"
 #ifdef PODISH_VK_STOCK_PRESENT
 #include "wayland.h"
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -32,6 +34,49 @@ static void* consumer_acquire_worker(void* opaque) {
     p->result = p->acquire(p->device, p->image, p->fd, 0, 0);
     __atomic_store_n(&p->done, 1, __ATOMIC_RELEASE);
     return NULL;
+}
+#endif
+#ifdef PODISH_VK_CHECKPOINT_ACTIVE_PRESENT
+static int checkpoint_active_present_done;
+static int checkpoint_active_present(int retire_fd, int prime_fd) {
+    struct pollfd retirement = {retire_fd, POLLIN, 0};
+    CHECK(retire_fd >= 0 && poll(&retirement, 1, 0) == 0);
+    int fd = open("/sys/podish/checkpoint", 2);
+    CHECK(fd >= 0);
+    checkpoint_active_present_done = 1;
+    line("READY: checkpoint with active PGR1 Wayland attachment and explicit retirement fence");
+    CHECK(write(fd, "1\n", 2) == 2);
+    for (;;) {
+        char state[16] = {0};
+        CHECK(lseek(fd, 0, SEEK_SET) == 0);
+        ssize_t n = read(fd, state, sizeof(state));
+        if (n == 5 && !memcmp(state, "idle\n", 5))
+            break;
+        if (n != 8 || memcmp(state, "pending\n", 8)) {
+            line("FAIL: active presentation checkpoint rejected");
+            line(state);
+            return 1;
+        }
+        usleep(10000);
+    }
+    close(fd);
+    CHECK(podish_wayland_test_roundtrip());
+    retirement.revents = 0;
+    int retirement_status = poll(&retirement, 1, 0);
+    result("restored active retirement poll result", retirement_status);
+    result("restored active retirement poll revents", retirement.revents);
+    CHECK(retirement_status == 1 && retirement.revents == POLLIN);
+    struct sync_file_info sync_info = {0};
+    CHECK(ioctl(retire_fd, SYNC_IOC_FILE_INFO, &sync_info) == 0);
+    CHECK(sync_info.status == -EIO);
+    struct pollfd prime = {prime_fd, POLLIN, 0};
+    CHECK(poll(&prime, 1, 0) == 1 && prime.revents == POLLERR);
+    uint64_t sync_flags = 1; // DMA_BUF_SYNC_READ | DMA_BUF_SYNC_START
+    errno = 0;
+    CHECK(ioctl(prime_fd, 0x40086200UL, &sync_flags) == -1 && errno == EIO);
+    line("PASS: restored pending release fence and old PGR1 PRIME report loss");
+    line("PASS: restored active PGR1 Wayland connection remains usable");
+    return 0;
 }
 #endif
 static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) {
@@ -284,6 +329,25 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
             close(pending);
         }
         CHECK(podish_wayland_test_roundtrip());
+#ifdef PODISH_VK_CHECKPOINT_ACTIVE_PRESENT
+        if (frame == 2 && !checkpoint_active_present_done) {
+            CHECK(checkpoint_active_present(retire[k], colorHandles[k]->data[0]) == 0);
+            // Close the restored attachment before freeing its PGR1 backing.
+            podish_wayland_close();
+            for (unsigned j = 0; j < 2; ++j) {
+                if (retire[j] >= 0)
+                    close(retire[j]);
+                destroy(device, colorImages[j], NULL);
+                CHECK(allocator->free(allocator, colorHandles[j]) == 0);
+            }
+            vkDestroyCommandPool(device, pool, NULL);
+            destroy(device, image, NULL);
+            CHECK(allocator->free(allocator, handle) == 0);
+            CHECK(allocator->common.close(&allocator->common) == 0);
+            CHECK(hal->common.close(&hal->common) == 0);
+            return 0;
+        }
+#endif
         if (frame == 0) {
             line("PASS: published GPU backing accepted by late Wayland commit while writer waits on guest dependency");
             CHECK(!ioctl(syncDevice, 0x4004b702UL, &writerSignal));

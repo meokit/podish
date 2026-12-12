@@ -69,7 +69,7 @@ class BrowserAbiTests(unittest.TestCase):
         return self.framework / (logical + ".abcdefghij.wasm")
 
     def test_qualified(self):
-        self.assertEqual(audit.audit(self.site)["shared_count"], 37)
+        self.assertEqual(audit.audit(self.site)["shared_count"], len(audit.EXPECTED))
 
     def test_missing_and_unexpected(self):
         self.file("Podish.Core").unlink()
@@ -125,7 +125,7 @@ class BrowserAbiTests(unittest.TestCase):
             (angle / name_).write_text("test")
         path = angle / "angle-webgpu.wasm"
         path.write_bytes(module(None, 1, 282, 32768))
-        self.assertEqual(audit.audit(self.site, angle)["shared_count"], 37)
+        self.assertEqual(audit.audit(self.site, angle)["shared_count"], len(audit.EXPECTED))
         path.write_bytes(module("env"))
         with self.assertRaisesRegex(ValueError, "independent private"):
             audit.audit(self.site, angle)

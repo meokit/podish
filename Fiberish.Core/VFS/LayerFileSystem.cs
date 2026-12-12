@@ -419,6 +419,8 @@ public class LayerInode : MappingBackedInode
         SetInitialLinkCount(ComputeInitialLinkCount(sb, path, entry), "LayerInode.ctor");
     }
 
+    internal string CheckpointPath => _path;
+
     public override bool SupportsMmap => _entry.Type == InodeType.File;
 
     public override Dentry? Lookup(string name)

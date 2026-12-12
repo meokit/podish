@@ -29,6 +29,7 @@ public sealed class PhysicalPresentReceipt(Action<PhysicalPresentResult>? onComp
 public sealed class PhysicalPresentTracker
 {
     private readonly Dictionary<ulong, (ulong Lease, PhysicalPresentReceipt Receipt)> _pending = [];
+    public bool HasPending => _pending.Count != 0;
 
     public void Commit(ulong surface, ulong lease, PhysicalPresentReceipt? receipt)
     {

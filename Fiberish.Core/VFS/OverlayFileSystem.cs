@@ -199,6 +199,15 @@ public class OverlaySuperBlock : SuperBlock
         }
     }
 
+    internal void AssertCheckpointDirectoryStateCovered(HashSet<InodeKey> seen)
+    {
+        lock (Lock)
+        {
+            if (_whiteouts.Any(p => p.Value.Count != 0 && !seen.Contains(p.Key)) || _opaqueDirs.Any(k => !seen.Contains(k)))
+                throw new NotSupportedException("Overlay has unreachable logical whiteout or opaque state.");
+        }
+    }
+
     public void AddWhiteout(InodeKey dirKey, ReadOnlySpan<byte> name)
     {
         lock (Lock)
@@ -559,6 +568,31 @@ public sealed class OverlayNodeState
 public class OverlayInode : MappingBackedInode
 {
     private readonly Dictionary<LinuxFile, Inode> _openBackingByFile = [];
+
+    // A file opened before copy-up may still refer to immutable lower data.
+    internal bool TryGetCheckpointLowerBacking(LinuxFile file, out LayerInode? lower)
+    {
+        lower = _openBackingByFile.TryGetValue(file, out var backing) ? backing as LayerInode : null;
+        return lower != null;
+    }
+
+    // Unlike the visible-path codec, this returns the actual open backing even
+    // when a rename/unlink has detached the overlay node from the namespace.
+    internal TmpfsInode? GetCheckpointPinnedUpperBacking(LinuxFile file) =>
+        _openBackingByFile.TryGetValue(file, out var backing) ? backing as TmpfsInode : null;
+
+    internal bool TryGetCheckpointUpperBacking(LinuxFile file, out TmpfsInode? upper)
+    {
+        upper = _openBackingByFile.TryGetValue(file, out var backing) ? backing as TmpfsInode : null;
+        return upper != null && ReferenceEquals(UpperInode, upper);
+    }
+
+    internal bool TryGetCheckpointDirectoryBacking(LinuxFile file, out Inode? backing)
+    {
+        backing = _openBackingByFile.TryGetValue(file, out var current) ? current : null;
+        return backing != null && ReferenceEquals(backing, UpperInode ?? LowerInode);
+    }
+
     private readonly OverlayNodeState _state;
 
     internal override PipeInode? NamedPipe
@@ -577,15 +611,19 @@ public class OverlayInode : MappingBackedInode
     {
     }
 
-    private OverlayInode(SuperBlock sb, IReadOnlyList<Dentry>? lowers, Dentry? upper, OverlayNodeState? state)
+    private OverlayInode(SuperBlock sb, IReadOnlyList<Dentry>? lowers, Dentry? upper, OverlayNodeState? state, bool checkpointPin = false)
     {
         SuperBlock = sb;
         _state = state ?? ((lowers == null || lowers.Count == 0) && upper == null
             ? new OverlayNodeState(null, null)
             : ((OverlaySuperBlock)sb).GetOrCreateNodeState(lowers, upper));
         _state.RegisterAlias(this);
+        if (checkpointPin) AcquireRef(InodeRefKind.KernelInternal, "OverlayCheckpoint.pinned");
         InitializeOverlayLinkCount("OverlayInode.ctor");
     }
+
+    internal static OverlayInode CreateCheckpointPinned(SuperBlock sb, Dentry upper) =>
+        new(sb, null, upper, null, checkpointPin: true);
 
     private Inode? SourceInode => UpperInode ?? LowerInode ?? GetAnyOpenBackingInode();
     public override bool SupportsMmap => Type == InodeType.File && (SourceInode?.SupportsMmap ?? false);

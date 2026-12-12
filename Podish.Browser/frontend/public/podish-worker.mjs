@@ -23,6 +23,7 @@ import {
 } from './http-rpc-shared.mjs';
 import {dotnet} from './_framework/dotnet.js';
 import {openDataVolume, closeDataVolume, dataVolumeImports, createVolumeExport, discardVolumeExport, openVolumeUpload, sqliteIo} from './podish-data-volume.mjs';
+import {createCheckpointSession} from './podish-checkpoint-session.mjs';
 
 let browserExportsPromise = null;
 let runtimeInstance = null;
@@ -41,6 +42,7 @@ let liveDerp = null;
 let desktopFrameInFlight = null;
 let desktopGpuTarget = null;
 let desktopGpuReady = false;
+const checkpoint = createCheckpointSession();
 
 const BROWSER_ASSEMBLY_NAME = 'Podish.Browser';
 const SAB_PACKET_BUFFER_SIZE = 64 * 1024;
@@ -109,7 +111,9 @@ export async function runSchedulerSlices() {
     // the first synchronous export is called.
     const browser = await getBrowserExports();
     const hostScheduler = globalThis.scheduler;
-    const channel = typeof hostScheduler?.yield === 'function' ? null : new MessageChannel();
+    // Checkpoint commands arrive on the Worker message queue. Give that
+    // queue a turn between slices even when scheduler.yield is available.
+    const channel = !checkpoint.active && typeof hostScheduler?.yield === 'function' ? null : new MessageChannel();
     const yieldWorker = channel
         ? () => new Promise(resolve => {
             channel.port1.onmessage = () => resolve();
@@ -558,6 +562,9 @@ async function prepareAndroidGpuDisplay() {
 
 async function invoke(method, args) {
     const browserExports = await getBrowserExports();
+    if (method === 'StartSnapshotLinux') return checkpoint.start(browserExports, ...args);
+    if (method === 'WaitSnapshotReady') return checkpoint.ready(browserExports);
+    if (method === 'SaveSnapshot') return checkpoint.save(browserExports, ...args);
     if (method === 'GetTailnetControlStorage') {
         return attachLiveTailnetStorage(false, allocateHostTransport(browserExports, 1, streamTransportBytes(CONTROL_STREAM_CAPACITY)));
     }
@@ -733,7 +740,7 @@ self.onmessage = async event => {
 
     try {
         // The running guest services Tailnet operations through its input ring.
-        if (sessionRun) await sessionRun;
+        if (sessionRun && message.method !== 'SaveSnapshot' && message.method !== 'WaitSnapshotReady') await sessionRun;
         const result = await invoke(message.method, message.args ?? []);
         self.postMessage(
             {type: 'response', id: message.id, ok: true, result},
@@ -744,6 +751,7 @@ self.onmessage = async event => {
             type: 'response',
             id: message.id,
             ok: false,
+            code: error?.code,
             error: error instanceof Error ? `${error.message}\n${error.stack ?? ''}` : String(error)
         });
     }

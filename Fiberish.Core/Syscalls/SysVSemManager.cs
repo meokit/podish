@@ -148,6 +148,7 @@ public class SysVSemManager
     private readonly Dictionary<int, SemaphoreSet> _setsBySemid = new();
     private readonly Dictionary<int, SemaphoreSet> _setsByIndex = new();
     private readonly HashSet<Process> _activeProcesses = new();
+    internal bool IsCheckpointEmpty => _setsBySemid.Count == 0 && _activeProcesses.Count == 0;
 
     public int SemGet(int key, int nsems, int semflg, int uid, int gid, Process? process = null)
     {

@@ -326,6 +326,163 @@ public class NetworkTests
     }
 
     [Fact]
+    public void EpollCheckpoint_OnlyCapturedEpollRegistrationsAreAllowed()
+    {
+        using var env = new TestEnv();
+        var epoll = new EpollInode(1, env.MemfdSuperBlock, env.Scheduler);
+        var other = new EpollInode(2, env.MemfdSuperBlock, env.Scheduler);
+        var eventFd = new EventFdInode(3, env.MemfdSuperBlock, env.Scheduler, 0, FileFlags.O_RDWR);
+        var file = new LinuxFile(new Dentry(FsName.FromString("eventfd"), eventFd, null, env.MemfdSuperBlock),
+            FileFlags.O_RDWR | FileFlags.O_NONBLOCK, null!);
+        Assert.Equal(0, epoll.Ctl(env.Task, LinuxConstants.EPOLL_CTL_ADD, 8, file, LinuxConstants.EPOLLIN, 1));
+        Assert.Throws<NotSupportedException>(() => eventFd.CaptureCheckpoint());
+        using (EpollCheckpointRegistrations.CaptureScope(new HashSet<EpollInode> { other }))
+            Assert.Throws<NotSupportedException>(() => eventFd.CaptureCheckpoint());
+        using (EpollCheckpointRegistrations.CaptureScope(new HashSet<EpollInode> { epoll }))
+            Assert.NotNull(eventFd.CaptureCheckpoint());
+        file.Close();
+    }
+
+    [Fact]
+    public void InotifyCheckpoint_RejectsUnownedWaitersAndUnidentifiedWatches()
+    {
+        using var env = new TestEnv();
+        var inotify = new InotifyInode(1, env.MemfdSuperBlock);
+        var file = new LinuxFile(new Dentry(FsName.FromString("inotify"), inotify, null, env.MemfdSuperBlock),
+            FileFlags.O_RDWR | FileFlags.O_NONBLOCK, null!);
+        using (inotify.RegisterWaitHandle(file, () => { }, LinuxConstants.POLLIN))
+            Assert.Throws<NotSupportedException>(() => inotify.ValidateCheckpointWaiters());
+        var epoll = new EpollInode(2, env.MemfdSuperBlock, env.Scheduler);
+        Assert.Equal(0, epoll.Ctl(env.Task, LinuxConstants.EPOLL_CTL_ADD, 8, file, LinuxConstants.EPOLLIN, 1));
+        using (EpollCheckpointRegistrations.CaptureScope(new HashSet<EpollInode> { epoll }))
+            inotify.ValidateCheckpointWaiters();
+        Assert.Equal(1, inotify.AddWatch(LinuxConstants.IN_CREATE, true, env.MemfdSuperBlock, 99));
+        Assert.Throws<NotSupportedException>(() => inotify.CaptureCheckpoint(_ => new CheckpointMountedInode(1, 99)));
+        file.Close();
+    }
+
+    [Fact]
+    public void InotifyCheckpoint_RestoresWatchesQueueOverflowAndDescriptorSequence()
+    {
+        using var source = new TestEnv();
+        using var target = new TestEnv();
+        source.MemfdSuperBlock.MemoryContext.Inotify.MaxQueuedEvents = 2;
+        target.MemfdSuperBlock.MemoryContext.Inotify.MaxQueuedEvents = 2;
+        var watched = new TmpfsInode(11, source.MemfdSuperBlock) { Type = InodeType.Directory };
+        var sourceInotify = new InotifyInode(1, source.MemfdSuperBlock);
+        var sourceFile = new LinuxFile(new Dentry(FsName.FromString("inotify"), sourceInotify, null, source.MemfdSuperBlock),
+            FileFlags.O_RDWR | FileFlags.O_NONBLOCK, null!);
+        Assert.Equal(1, sourceInotify.AddWatch(LinuxConstants.IN_CREATE, true, watched.SuperBlock, watched.Ino, watched));
+        InotifyEvents.Raise(watched, LinuxConstants.IN_CREATE, "one");
+        InotifyEvents.Raise(watched, LinuxConstants.IN_CREATE, "two");
+        InotifyEvents.Raise(watched, LinuxConstants.IN_CREATE, "overflow");
+        var snapshot = sourceInotify.CaptureCheckpoint(inode =>
+        {
+            Assert.Same(watched, inode);
+            return new CheckpointMountedInode(1, 11);
+        });
+        var restoredWatch = new TmpfsInode(11, target.MemfdSuperBlock) { Type = InodeType.Directory };
+        var restored = InotifyInode.CreateCheckpoint(target.MemfdSuperBlock, snapshot);
+        var restoredFile = new LinuxFile(new Dentry(FsName.FromString("inotify"), restored, null, target.MemfdSuperBlock),
+            FileFlags.O_RDWR | FileFlags.O_NONBLOCK, null!);
+        restored.RestoreCheckpointWatches(snapshot, _ => restoredWatch);
+        var payload = new byte[256];
+        var read = restored.ReadToHost(null, restoredFile, payload, 0);
+        Assert.Equal(56, read); // two 20-byte named records and one 16-byte overflow
+        Assert.Equal(1, BinaryPrimitives.ReadInt32LittleEndian(payload));
+        Assert.Equal(1, BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(20)));
+        Assert.Equal(-1, BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(40)));
+        Assert.Equal(LinuxConstants.IN_Q_OVERFLOW, BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(44)));
+        Assert.Equal(-(int)Errno.EAGAIN, restored.ReadToHost(null, restoredFile, payload, 0));
+        InotifyEvents.Raise(restoredWatch, LinuxConstants.IN_CREATE, "next");
+        Assert.Equal(24, restored.ReadToHost(null, restoredFile, payload, 0));
+        Assert.Equal(1, BinaryPrimitives.ReadInt32LittleEndian(payload));
+        var another = new TmpfsInode(12, target.MemfdSuperBlock) { Type = InodeType.File };
+        Assert.Equal(2, restored.AddWatch(LinuxConstants.IN_MODIFY, false, another.SuperBlock, another.Ino, another));
+        sourceFile.Close();
+        restoredFile.Close();
+    }
+
+    [Fact]
+    public void SignalFdCheckpoint_RejectsUnownedAndStaleMaskWaiters()
+    {
+        using var env = new TestEnv();
+        var signal = new SignalFdInode(1, env.MemfdSuperBlock, 1UL << 9);
+        using (signal.RegisterWaitHandle(env.Task, () => { }, LinuxConstants.POLLIN))
+            Assert.Throws<NotSupportedException>(() => signal.ValidateCheckpointWaiters());
+        var epoll = new EpollInode(2, env.MemfdSuperBlock, env.Scheduler);
+        var file = new LinuxFile(new Dentry(FsName.FromString("signalfd"), signal, null, env.MemfdSuperBlock),
+            FileFlags.O_RDWR | FileFlags.O_NONBLOCK, null!);
+        Assert.Equal(0, epoll.Ctl(env.Task, LinuxConstants.EPOLL_CTL_ADD, 8, file, LinuxConstants.EPOLLIN, 1));
+        using (EpollCheckpointRegistrations.CaptureScope(new HashSet<EpollInode> { epoll }))
+        {
+            signal.ValidateCheckpointWaiters();
+            signal.SetMask(1UL << 14);
+            Assert.Throws<NotSupportedException>(() => signal.ValidateCheckpointWaiters());
+        }
+        file.Close();
+    }
+
+    [Fact]
+    public void EpollCheckpoint_PreservesConsumedEdge()
+    {
+        using var source = new TestEnv();
+        using var destination = new TestEnv();
+        var epoll = new EpollInode(1, source.MemfdSuperBlock, source.Scheduler);
+        var sourceEvent = new EventFdInode(2, source.MemfdSuperBlock, source.Scheduler, 1, FileFlags.O_RDWR);
+        var sourceFile = new LinuxFile(new Dentry(FsName.FromString("eventfd"), sourceEvent, null, source.MemfdSuperBlock),
+            FileFlags.O_RDWR | FileFlags.O_NONBLOCK, null!);
+        Assert.Equal(0, epoll.Ctl(source.Task, LinuxConstants.EPOLL_CTL_ADD, 8, sourceFile,
+            LinuxConstants.EPOLLIN | LinuxConstants.EPOLLET, 7));
+        var buffer = new byte[12];
+        Assert.Equal(1, epoll.TryHarvestNow(buffer, 1));
+        var state = epoll.CaptureCheckpoint(_ => 5);
+        var destinationEvent = new EventFdInode(2, destination.MemfdSuperBlock, destination.Scheduler, 1, FileFlags.O_RDWR);
+        var destinationFile = new LinuxFile(new Dentry(FsName.FromString("eventfd"), destinationEvent, null, destination.MemfdSuperBlock),
+            FileFlags.O_RDWR | FileFlags.O_NONBLOCK, null!);
+        var restored = new EpollInode(1, destination.MemfdSuperBlock, destination.Scheduler);
+        restored.RestoreCheckpoint(state, _ => destinationFile);
+        Assert.Equal(0, restored.TryHarvestNow(buffer, 1));
+        Assert.Equal(8, destinationEvent.ReadToHost(null, destinationFile, new byte[8], 0));
+        Assert.Equal(8, destinationEvent.WriteFromHost(null, destinationFile, [1, 0, 0, 0, 0, 0, 0, 0], 0));
+        destination.DrainEvents();
+        Assert.Equal(1, restored.TryHarvestNow(buffer, 1));
+        AssertEpollEvent(buffer, LinuxConstants.EPOLLIN, 7);
+        sourceFile.Close();
+        destinationFile.Close();
+    }
+
+    [Fact]
+    public void EpollCheckpoint_RestoresReadyOrderAndDuplicatedDescriptionKeys()
+    {
+        using var source = new TestEnv();
+        using var destination = new TestEnv();
+        var epoll = new EpollInode(1, source.MemfdSuperBlock, source.Scheduler);
+        var sourceEvent = new EventFdInode(2, source.MemfdSuperBlock, source.Scheduler, 1, FileFlags.O_RDWR);
+        var sourceFile = new LinuxFile(new Dentry(FsName.FromString("eventfd"), sourceEvent, null, source.MemfdSuperBlock),
+            FileFlags.O_RDWR | FileFlags.O_NONBLOCK, null!);
+        Assert.Equal(0, epoll.Ctl(source.Task, LinuxConstants.EPOLL_CTL_ADD, 8, sourceFile, LinuxConstants.EPOLLIN | LinuxConstants.EPOLLONESHOT, 11));
+        Assert.Equal(0, epoll.Ctl(source.Task, LinuxConstants.EPOLL_CTL_ADD, 9, sourceFile, LinuxConstants.EPOLLIN | LinuxConstants.EPOLLONESHOT, 22));
+        var state = epoll.CaptureCheckpoint(_ => 5);
+        var destinationEvent = new EventFdInode(2, destination.MemfdSuperBlock, destination.Scheduler, 1, FileFlags.O_RDWR);
+        var destinationFile = new LinuxFile(new Dentry(FsName.FromString("eventfd"), destinationEvent, null, destination.MemfdSuperBlock),
+            FileFlags.O_RDWR | FileFlags.O_NONBLOCK, null!);
+        var restored = new EpollInode(1, destination.MemfdSuperBlock, destination.Scheduler);
+        restored.RestoreCheckpoint(state, id => { Assert.Equal(5, id); return destinationFile; });
+        var buffer = new byte[12];
+        Assert.Equal(1, restored.TryHarvestNow(buffer, 1));
+        AssertEpollEvent(buffer, LinuxConstants.EPOLLIN, 11);
+        Assert.Equal(1, restored.TryHarvestNow(buffer, 1));
+        AssertEpollEvent(buffer, LinuxConstants.EPOLLIN, 22);
+        Assert.Equal(0, restored.TryHarvestNow(buffer, 1));
+        Assert.Equal(0, restored.Ctl(destination.Task, LinuxConstants.EPOLL_CTL_MOD, 9, destinationFile, LinuxConstants.EPOLLIN, 33));
+        Assert.Equal(1, restored.TryHarvestNow(buffer, 1));
+        AssertEpollEvent(buffer, LinuxConstants.EPOLLIN, 33);
+        sourceFile.Close();
+        destinationFile.Close();
+    }
+
+    [Fact]
     public async Task EpollInode_EventFdLevelTriggeredRead_RemainsReadableUntilDrain()
     {
         using var env = new TestEnv();

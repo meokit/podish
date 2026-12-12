@@ -46,6 +46,52 @@ internal sealed class WaylandDisplayServerState : IDisposable
     internal uint Scale120 => _host.Scale120;
     internal bool UsesVulkan => _host.UsesVulkan;
 
+    internal WaylandPresenterCheckpoint CaptureCheckpoint()
+    {
+        lock (_commandLock)
+        {
+            if (_disposed || !_commands.IsEmpty) throw new InvalidOperationException("Display commands are not quiescent.");
+            var presenter = (WaylandSdlFramePresenter)Presenter;
+            var checkpoint = _host.CaptureCheckpoint(presenter.CheckpointAutoCentered, presenter.CheckpointLost);
+            if (checkpoint.Surfaces.Length != presenter.CheckpointSurfaceCount || presenter.CheckpointFrameSequence == ulong.MaxValue)
+                throw new InvalidOperationException("Display and presenter scenes differ.");
+            return checkpoint with { FrameSequence = presenter.CheckpointFrameSequence };
+        }
+    }
+
+    internal void RestoreCheckpoint(WaylandPresenterCheckpoint checkpoint)
+    {
+        if (checkpoint == null || checkpoint.Version != 1 || checkpoint.FrameSequence == ulong.MaxValue || checkpoint.Surfaces == null || checkpoint.Surfaces.Length > 4096 ||
+            checkpoint.Surfaces.Any(frame => frame == null || frame.SceneSurfaceId == 0 || frame.Width <= 0 || frame.Height <= 0 ||
+                frame.Stride < (long)frame.Width * 4 || (long)frame.Stride * frame.Height > 64 * 1024 * 1024 ||
+                frame.Pixels == null || (frame.LostGpu ? frame.Pixels.Length != 0 : frame.Pixels.LongLength != (long)frame.Stride * frame.Height) ||
+                frame.Format is not (WlShmFormat.Argb8888 or WlShmFormat.Xrgb8888) ||
+                frame.Bounds.Width <= 0 || frame.Bounds.Height <= 0 ||
+                !Enum.IsDefined(frame.Layer) ||
+                (frame.Mapping is { } mapping && (mapping.Width <= 0 || mapping.Height <= 0 ||
+                    !float.IsFinite(mapping.U) || !float.IsFinite(mapping.V) || !float.IsFinite(mapping.Ux) ||
+                    !float.IsFinite(mapping.Vx) || !float.IsFinite(mapping.Uy) || !float.IsFinite(mapping.Vy)))) ||
+            checkpoint.Surfaces.Select(frame => frame.SceneSurfaceId).Distinct().Count() != checkpoint.Surfaces.Length)
+            throw new InvalidDataException("Invalid presenter checkpoint.");
+        for (int i = 1; i < checkpoint.Surfaces.Length; i++)
+            if (checkpoint.Surfaces[i - 1].Layer > checkpoint.Surfaces[i].Layer)
+                throw new InvalidDataException("Invalid presenter layer order.");
+        if (checkpoint.Surfaces.Sum(frame => (long)frame.Pixels.Length) > 256 * 1024 * 1024)
+            throw new InvalidDataException("Retained display pixels exceed checkpoint limit.");
+        lock (_commandLock)
+        {
+            if (_disposed || !_commands.IsEmpty) throw new InvalidOperationException("Display is not fresh.");
+            var copies = checkpoint.Surfaces.Select(frame =>
+            {
+                var decoration = frame.Decoration;
+                if (decoration.ApplicationIcon is { } icon)
+                    decoration = decoration with { ApplicationIcon = new WaylandApplicationIcon(icon.Data.ToArray(), icon.IsSvg) };
+                return frame with { Pixels = (byte[])frame.Pixels.Clone(), Decoration = decoration };
+            }).ToArray();
+            ((WaylandSdlFramePresenter)Presenter).RestoreCheckpoint(new WaylandPresenterCheckpoint(1, copies, checkpoint.FrameSequence));
+        }
+    }
+
     public void Start()
     {
         _host.Start();
@@ -60,10 +106,12 @@ internal sealed class WaylandDisplayServerState : IDisposable
         bool wasVisible = false;
         while (!runtimeTask.IsCompleted)
         {
-            bool dirty = DrainCommands(out List<ulong> consumed);
+            bool dirty = DrainCommands(out List<ulong> consumed, out List<ulong> readySurfaces);
 
             foreach (ulong leaseToken in consumed)
                 ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.BufferConsumed, LeaseToken: leaseToken));
+            foreach (ulong sceneSurfaceId in readySurfaces)
+                ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.SurfaceReady, SceneSurfaceId: sceneSurfaceId));
 
             IReadOnlyList<DisplayInputEvent> inputEvents = _host.PumpInputEvents();
             if (inputEvents.Count > 0)
@@ -117,7 +165,9 @@ internal sealed class WaylandDisplayServerState : IDisposable
             wasVisible = visible;
             if (UsesVulkan)
             {
-                if (needsFrame && _host.TryPresentVulkanFrame(out uint timestamp, out ulong frameSequence))
+                uint timestamp = 0; ulong frameSequence = 0; bool presented;
+                lock (_commandLock) presented = needsFrame && _host.TryPresentVulkanFrame(out timestamp, out frameSequence);
+                if (presented)
                 {
                     ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.VSyncTick,
                         Timestamp: timestamp, FrameSequence: frameSequence));
@@ -126,11 +176,17 @@ internal sealed class WaylandDisplayServerState : IDisposable
             }
             else
             {
-                if (_host.TryPresentScanout(out uint timestamp, out ulong frameSequence))
+                uint timestamp; ulong frameSequence; bool presented, queued;
+                lock (_commandLock)
+                {
+                    presented = _host.TryPresentScanout(out timestamp, out frameSequence);
+                    queued = needsFrame && _host.TryQueueScanoutFrame();
+                }
+                if (presented)
                     ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.VSyncTick,
                         Timestamp: timestamp, FrameSequence: frameSequence));
 
-                if (needsFrame && _host.TryQueueScanoutFrame())
+                if (queued)
                     needsFrame = false;
             }
 
@@ -183,9 +239,15 @@ internal sealed class WaylandDisplayServerState : IDisposable
                 _wake.Set();
     }
 
-    private bool DrainCommands(out List<ulong> consumed)
+    private bool DrainCommands(out List<ulong> consumed, out List<ulong> readySurfaces)
+    {
+        lock (_commandLock) return DrainCommandsLocked(out consumed, out readySurfaces);
+    }
+
+    private bool DrainCommandsLocked(out List<ulong> consumed, out List<ulong> readySurfaces)
     {
         consumed = [];
+        readySurfaces = [];
 
         var batch = new List<WaylandDisplayCommand>();
         while (_commands.TryDequeue(out WaylandDisplayCommand command))
@@ -193,7 +255,7 @@ internal sealed class WaylandDisplayServerState : IDisposable
 
         try
         {
-            return _host.DrainCommands(batch, consumed);
+            return _host.DrainCommands(batch, consumed, readySurfaces);
         }
         catch
         {

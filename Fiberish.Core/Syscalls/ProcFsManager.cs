@@ -123,8 +123,8 @@ public static class ProcFsManager
         var lockedKb = 0L;
         var vmSizeKb = 0L;
         var vmRssKb = 0L;
-        var vmas = process.Mem.VMAs;
-        for (var i = 0; i < vmas.Count; i++)
+        var vmas = process.IsCheckpointZombie ? null : process.Mem.VMAs;
+        for (var i = 0; vmas != null && i < vmas.Count; i++)
         {
             var vma = vmas[i];
             var vmaKb = (long)(vma.Length / 1024);
@@ -195,7 +195,7 @@ public static class ProcFsManager
         var stime = SyscallManager.NanosecondsToUserClockTicks(selfCpu.SystemNs);
         var cutime = SyscallManager.NanosecondsToUserClockTicks(childrenCpu.UserNs);
         var cstime = SyscallManager.NanosecondsToUserClockTicks(childrenCpu.SystemNs);
-        var startStack = process.Mem.Layout?.InitialStackPointer ?? 0;
+        var startStack = process.IsCheckpointZombie ? 0 : process.Mem.Layout?.InitialStackPointer ?? 0;
 
         return
             $"{process.TGID} ({process.Comm}) {stateChar} {process.PPID} {process.PGID} {process.SID} {ttyNr} {tpgid} 0 0 0 0 0 {utime} {stime} {cutime} {cstime} 0 0 {process.Threads.Count} 0 0 0 0 0 0 0 {startStack} 0 0 0 0 0 0 0 0 0 0 0 0";
@@ -363,7 +363,7 @@ public static class ProcFsManager
         var processes = scheduler?.GetProcessesSnapshot() ?? [];
         var running = processes.Count(p => p.State == ProcessState.Running);
         var total = processes.Count;
-        var uptimeSeconds = MonotonicClock.Milliseconds / 1000;
+        var uptimeSeconds = (scheduler?.GuestMonotonicMilliseconds ?? MonotonicClock.Milliseconds) / 1000;
         var btime = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - uptimeSeconds;
         var count = scheduler?.GetVirtualCpuCount(isAArch64) ?? 1;
 
@@ -382,7 +382,7 @@ public static class ProcFsManager
 
     public static string GenerateUptime(KernelScheduler? scheduler)
     {
-        var seconds = MonotonicClock.Milliseconds / 1000.0;
+        var seconds = (scheduler?.GuestMonotonicMilliseconds ?? MonotonicClock.Milliseconds) / 1000.0;
         return $"{seconds:F2} {seconds:F2}\n";
     }
 
@@ -479,7 +479,7 @@ public static class ProcFsManager
 
     public static string GenerateMaps(Process? process)
     {
-        if (process == null) return string.Empty;
+        if (process == null || process.IsCheckpointZombie) return string.Empty;
         var sb = new StringBuilder();
         var vmas = process.Mem.VMAs;
         for (var i = 0; i < vmas.Count; i++)
@@ -489,7 +489,7 @@ public static class ProcFsManager
 
     public static string GenerateSmaps(Process? process)
     {
-        if (process == null) return string.Empty;
+        if (process == null || process.IsCheckpointZombie) return string.Empty;
         var sb = new StringBuilder();
         var vmas = process.Mem.VMAs;
         for (var i = 0; i < vmas.Count; i++)
@@ -527,7 +527,7 @@ public static class ProcFsManager
 
     public static int ReadPagemap(Process? process, long offset, Span<byte> destination)
     {
-        if (process == null || destination.Length <= 0 || offset < 0) return 0;
+        if (process == null || process.IsCheckpointZombie || destination.Length <= 0 || offset < 0) return 0;
         var taskSize = process.Mem.Layout?.TaskSize ??
                        (process.Threads.FirstOrDefault()?.CPU.IsAArch64 == true
                            ? LinuxConstants.TaskSizeAArch64

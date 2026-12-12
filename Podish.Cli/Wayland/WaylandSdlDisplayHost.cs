@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using Fiberish.VFS;
@@ -184,7 +183,8 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
             Fit(window.Height, drawable.Height, scanout.Height));
     }
 
-    public bool DrainCommands(IEnumerable<WaylandDisplayCommand> commands, List<ulong> consumedLeases)
+    public bool DrainCommands(IEnumerable<WaylandDisplayCommand> commands, List<ulong> consumedLeases,
+        List<ulong> readySurfaces)
     {
         EnsureStarted();
         var dirty = false;
@@ -194,13 +194,21 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
             {
                 case WaylandDisplayCommandKind.PresentSurface:
                     dirty = true;
+                    bool notifyShm = _surfaces.TryGetValue(command.SceneSurfaceId, out var oldShm) && oldShm.NeedsAvailabilityNotice;
                     UpsertSurface(command.SceneSurfaceId, command.Frame, command.Bounds);
+                    if (notifyShm) { _surfaces[command.SceneSurfaceId].NeedsAvailabilityNotice = false; readySurfaces.Add(command.SceneSurfaceId); }
                     _physicalPresent.Commit(command.SceneSurfaceId, command.Frame.LeaseToken, command.Frame.PhysicalPresent);
                     consumedLeases.Add(command.Frame.LeaseToken);
                     break;
+                case WaylandDisplayCommandKind.RestoreSurface:
+                    dirty = true;
+                    RestoreSurface(command.RestoredSurface ?? throw new InvalidDataException("Missing retained frame."));
+                    break;
                 case WaylandDisplayCommandKind.PresentGpuSurface:
+                    bool notifyGpu = _surfaces.TryGetValue(command.SceneSurfaceId, out var oldGpu) && oldGpu.NeedsAvailabilityNotice;
                     if (UpsertGpuSurface(command.SceneSurfaceId, command.GpuFrame, command.Bounds))
                     {
+                        if (notifyGpu) { _surfaces[command.SceneSurfaceId].NeedsAvailabilityNotice = false; readySurfaces.Add(command.SceneSurfaceId); }
                         _physicalPresent.Commit(command.SceneSurfaceId, command.GpuFrame.LeaseToken, command.GpuFrame.PhysicalPresent);
                         dirty = true;
                     }
@@ -408,7 +416,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
 
     private void UpsertSurface(ulong sceneSurfaceId, WaylandShmFrame frame, WaylandSurfaceBounds bounds)
     {
-        if (frame.Width <= 0 || frame.Height <= 0 || frame.Stride <= 0)
+        if (frame.Width <= 0 || frame.Height <= 0 || frame.Stride < (long)frame.Width * 4)
             throw new InvalidOperationException(
                 $"Invalid Wayland shm frame geometry: {frame.Width}x{frame.Height} stride={frame.Stride}.");
 
@@ -420,7 +428,11 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         };
 
         var state = EnsureSurfaceTexture(sceneSurfaceId, frame.Width, frame.Height, pixelFormat);
-        UpdateTexture(sceneSurfaceId, state.Texture!, frame);
+        var pixels = UpdateTexture(state.Texture!, frame);
+        state.RetainedPixels = pixels;
+        state.LostGpu = false;
+        state.RetainedStride = frame.Stride;
+        state.RetainedFormat = frame.Format;
         state.Mapping = frame.Mapping;
         PlacePresentedSurface(sceneSurfaceId, state, bounds);
     }
@@ -450,6 +462,8 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
             state.Format = format;
         }
         state.UsesImportedTexture = UsesVulkan;
+        state.RetainedPixels = null;
+        state.LostGpu = true;
         PlacePresentedSurface(sceneSurfaceId, state, bounds);
         state.Mapping = frame.Mapping;
         _logger.LogDebugDeferred("Composited a Wayland GPU buffer {Width}x{Height}", $"{frame.Buffer.Width}{frame.Buffer.Height}");
@@ -978,25 +992,77 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         return new DisplayColor(color.R, color.G, color.B, color.A);
     }
 
-    private void UpdateTexture(ulong sceneSurfaceId, IDisplayTexture texture, WaylandShmFrame frame)
+    internal static byte[] UpdateTexture(IDisplayTexture texture, WaylandShmFrame frame)
     {
         const int maxChunkRows = 64;
-        var maxChunkBytes = frame.Stride * Math.Min(frame.Height, maxChunkRows);
-        var scratch = ArrayPool<byte>.Shared.Rent(maxChunkBytes);
-        try
+        int length = checked(frame.Stride * frame.Height);
+        var pixels = new byte[length];
+        int usedLength = checked(frame.Stride * (frame.Height - 1) + frame.Width * 4);
+        ReadExactly(frame, 0, pixels, usedLength);
+        for (var y = 0; y < frame.Height; y += maxChunkRows)
         {
-            for (var y = 0; y < frame.Height; y += maxChunkRows)
-            {
-                var rows = Math.Min(maxChunkRows, frame.Height - y);
-                var chunkBytes = frame.Stride * rows;
-                ReadExactly(frame, y, scratch, chunkBytes);
-                texture.Update(new DisplayRect(0, y, frame.Width, rows), scratch.AsSpan(0, chunkBytes), frame.Stride);
-            }
+            var rows = Math.Min(maxChunkRows, frame.Height - y);
+            texture.Update(new DisplayRect(0, y, frame.Width, rows), pixels.AsSpan(y * frame.Stride, frame.Stride * rows), frame.Stride);
         }
-        finally
+        return pixels;
+    }
+
+    internal WaylandPresenterCheckpoint CaptureCheckpoint(Func<ulong, bool> autoCentered, Func<ulong, bool> isLost)
+    {
+        if (HasPendingGpuUploads || _physicalPresent.HasPending || _scanoutPresentation is { Frames.Count: > 0 })
+            throw new InvalidOperationException("Display presentation is not quiescent.");
+        var surfaces = new List<WaylandPresenterSurfaceCheckpoint>();
+        long totalBytes = 0;
+        foreach (ulong id in _zOrder)
         {
-            ArrayPool<byte>.Shared.Return(scratch);
+            var state = _surfaces[id];
+            if (state.NeedsAvailabilityNotice != isLost(id))
+                throw new InvalidOperationException("Display availability notification is pending.");
+            if ((!state.LostGpu && (state.RetainedPixels == null || state.Texture == null || state.UsesImportedTexture ||
+                state.RetainedPixels.Length > 64 * 1024 * 1024)) || (state.LostGpu && state.Texture == null && state.RetainedPixels != null))
+                throw new NotSupportedException("Display surface has no retained shm frame.");
+            byte[] pixels = state.LostGpu ? [] : (byte[])state.RetainedPixels!.Clone();
+            totalBytes += pixels.Length;
+            if (totalBytes > 256 * 1024 * 1024) throw new NotSupportedException("Retained display pixels exceed checkpoint limit.");
+            var decoration = state.Decoration;
+            if (decoration.ApplicationIcon is { } icon)
+                decoration = decoration with { ApplicationIcon = new WaylandApplicationIcon(icon.Data.ToArray(), icon.IsSvg) };
+            surfaces.Add(new WaylandPresenterSurfaceCheckpoint(id, state.Width, state.Height,
+                state.LostGpu ? checked(state.Width * 4) : state.RetainedStride,
+                state.LostGpu ? (state.Format == DisplayPixelFormat.Argb8888 ? WlShmFormat.Argb8888 : WlShmFormat.Xrgb8888) : state.RetainedFormat,
+                pixels, state.Bounds, state.Mapping, decoration, state.Hidden, state.Layer, autoCentered(id), state.LostGpu));
         }
+        if (surfaces.Count != _surfaces.Count) throw new NotSupportedException("Unordered display surface.");
+        return new WaylandPresenterCheckpoint(1, surfaces.ToArray());
+    }
+
+    private void RestoreSurface(WaylandPresenterSurfaceCheckpoint frame)
+    {
+        if (frame.LostGpu)
+        {
+            var lost = EnsureSurfaceState(frame.SceneSurfaceId);
+            lost.Texture?.Dispose(); lost.Texture = null; lost.RetainedPixels = null; lost.LostGpu = true;
+            lost.NeedsAvailabilityNotice = true;
+            lost.Width = frame.Width; lost.Height = frame.Height;
+            lost.Format = frame.Format == WlShmFormat.Argb8888 ? DisplayPixelFormat.Argb8888 : DisplayPixelFormat.Xrgb8888;
+            lost.Mapping = frame.Mapping; lost.Bounds = frame.Bounds; lost.Hidden = frame.Hidden; lost.Layer = frame.Layer;
+            UpdateDecoration(frame.SceneSurfaceId, frame.Decoration);
+            PlaceAtTopOfLayer(frame.SceneSurfaceId, frame.Layer);
+            return;
+        }
+        var format = frame.Format == WlShmFormat.Argb8888 ? DisplayPixelFormat.Argb8888 : DisplayPixelFormat.Xrgb8888;
+        var state = EnsureSurfaceTexture(frame.SceneSurfaceId, frame.Width, frame.Height, format);
+        state.Texture!.Update(frame.Pixels, frame.Stride);
+        state.RetainedPixels = (byte[])frame.Pixels.Clone();
+        state.LostGpu = false;
+        state.RetainedStride = frame.Stride;
+        state.RetainedFormat = frame.Format;
+        state.Mapping = frame.Mapping;
+        state.Bounds = frame.Bounds;
+        state.Hidden = frame.Hidden;
+        state.Layer = frame.Layer;
+        UpdateDecoration(frame.SceneSurfaceId, frame.Decoration);
+        PlaceAtTopOfLayer(frame.SceneSurfaceId, frame.Layer);
     }
 
     private static void ReadExactly(WaylandShmFrame frame, int rowOffset, byte[] destination, int length)
@@ -1041,6 +1107,11 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
     private sealed class SurfaceTextureState(IDisplayTexture? texture, int width, int height, DisplayPixelFormat format)
     {
         public bool UsesImportedTexture { get; set; }
+        public byte[]? RetainedPixels { get; set; }
+        public bool LostGpu { get; set; }
+        public bool NeedsAvailabilityNotice { get; set; }
+        public int RetainedStride { get; set; }
+        public WlShmFormat RetainedFormat { get; set; }
         public IDisplayTexture? Texture { get; set; } = texture;
         public IDisplayTexture? TitleTexture { get; set; }
         public IDisplayTexture? ApplicationIconTexture { get; set; }

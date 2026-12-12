@@ -1233,12 +1233,20 @@ public partial class KernelScheduler : IDisposable
                 var hadRunnableTasks = _foregroundRunQueue.Count > 0 || _runQueue.Count > 0 ||
                                        _deferredFutexWaker != null;
                 var drainedEvents = DrainEventsWithBudget(hadRunnableTasks ? RunQueueDrainEventBudget : int.MaxValue);
+                // An ingress callback may request a stop at this exact boundary.
+                if (!Running && !(OwnsBrowserHostOperations && _cooperativeHostOperations != 0))
+                    continue;
                 // A successful futex wake posts completion callbacks before
                 // the unlocker's slice ends. Admit that unlocker only after
                 // the normal bounded callback drain: completed waiters get
                 // normal ready-queue admission ahead of it, not a priority
                 // boost or a synthetic wake.
                 AdmitDeferredFutexWaker();
+                RunCheckpointRequests();
+#if PODISH_BROWSER_SYNC
+                if (sliced && _browserCheckpointPaused) return result = SliceResult.Yield;
+#endif
+                if (!Running) continue;
 
                 // 1. Process Timers & Wait
                 if (_foregroundRunQueue.Count == 0 && _runQueue.Count == 0 && !drainedEvents)

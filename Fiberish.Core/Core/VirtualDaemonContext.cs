@@ -41,6 +41,15 @@ public sealed class VirtualDaemonContext
         _runtime.ScheduleChild(action);
     }
 
+    /// <summary>Resume a saved connection on its original host-service task ID.
+    /// Ownership of <paramref name="file"/> transfers to the connection.</summary>
+    public void ResumeChild(int tid, LinuxFile file, Func<VirtualDaemonConnection, ValueTask> action) =>
+        _runtime.ResumeChild(tid, file, null, action);
+
+    /// <summary>Prepare synchronously while checkpoint graph references remain available.</summary>
+    public void ResumeChild(int tid, LinuxFile file, Action<VirtualDaemonConnection> prepare,
+        Func<VirtualDaemonConnection, ValueTask> action) => _runtime.ResumeChild(tid, file, prepare, action);
+
     public ValueTask<(int Rc, VirtualDaemonConnection? Connection)> AcceptAsync(int flags = 0)
     {
         return _runtime.AcceptAsync(Task, flags);

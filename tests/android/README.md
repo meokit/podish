@@ -14,6 +14,51 @@ Found 1 services:
 0       manager: []
 ```
 
+## Android checkpoint and SurfaceFlinger restore
+
+The [SurfaceFlinger checkpoint probe](../../docs/emulator-snapshots.md#android-13-surfaceflinger)
+uses a prepared Native ARM64 image. It exercises the Android save and restore
+admission checks, records the scheduler's registered and waiting task counts,
+and verifies that rejection leaves the running SurfaceFlinger service
+responsive. The probe retains its before and after observations in the
+output directory, along with the wait and FD inventory, captured mount and
+overlay diagnostics, timer clocks, and private socket state. It opens
+Android Settings before sampling SurfaceFlinger. A successful rejection
+probe means the running device remained responsive and no image was
+published.
+
+The end-to-end runner adds an observer through an OCI layer
+and collects the samples from guest `/dev/kmsg`. It writes to
+`/sys/podish/checkpoint`, waits for the saving host process to exit, and
+starts a second CLI process with the saved image. It checks that the
+SurfaceFlinger and Settings PIDs survive and that a new Settings activity
+produces different visible pixels at the same display dimensions.
+Pass `--early-boot` to checkpoint init before SurfaceFlinger starts and
+verify boot completion and a visible Settings frame on the restored host.
+The post-boot scenario passed on macOS arm64 with the `native-0005` image
+using software rendering and private networking. The output directory
+contains `android.checkpoint`, `before.png`, `after.png`, and both host logs.
+
+```sh
+python3 tests/android/test_surfaceflinger_restore.py \
+  --image /absolute/prepared-android-image --output /absolute/new-test-output -- \
+  dotnet Podish.Cli/bin/Debug/net12.0/Podish.Cli.dll
+```
+
+To test the native graphics profile, prepare an image containing the Podish
+EGL, gralloc and Wayland HWC libraries, configure the host Zink driver, and
+pass `--compositor /absolute/PodishCompositor`. Add
+`--vulkan-driver /absolute/PodishKosmicKrisp` with a prepared Direct Vulkan HAL
+to enable that guest Vulkan profile. The runner records the SurfaceFlinger
+renderer and matching loss messages from logcat.
+
+`--active-graphics-only` uses the SurfaceFlinger renderer, Binder service,
+Settings layer and original process IDs to check a hardware-mode restore
+without relying on `screencap`. It requires a new physical GPU presentation
+in the restored host. Combine it with `--early-boot` to verify that Android
+initializes the hardware display and renders in the new host. The default
+image-based check also requires visible pixels before and after.
+
 ## Use the upstream ReDroid OCI image
 
 Run this from a Bash shell with an available Docker daemon. Export a stopped container to put the pinned ReDroid ARM64 userspace in a scratch directory.

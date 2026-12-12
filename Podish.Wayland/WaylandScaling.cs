@@ -87,6 +87,7 @@ internal sealed class ViewporterResource(WaylandClient client, uint id, uint ver
 internal sealed class ViewportResource(WaylandClient client, uint id, uint version, WlSurfaceResource surface)
     : WaylandResource(client, id, version, WpViewportProtocol.InterfaceName)
 {
+    internal WlSurfaceResource Surface => surface;
     public override IReadOnlyList<WaylandMessageMetadata> Requests => WpViewportProtocol.Requests;
 
     public override ValueTask DispatchAsync(WaylandIncomingMessage message)
@@ -168,6 +169,7 @@ internal sealed class FractionalScaleManagerResource(WaylandClient client, uint 
 internal sealed class FractionalScaleResource(WaylandClient client, uint id, uint version, WlSurfaceResource surface)
     : WaylandResource(client, id, version, WpFractionalScaleV1Protocol.InterfaceName)
 {
+    internal WlSurfaceResource Surface => surface;
     public override IReadOnlyList<WaylandMessageMetadata> Requests => WpFractionalScaleV1Protocol.Requests;
 
     public override ValueTask DispatchAsync(WaylandIncomingMessage message)

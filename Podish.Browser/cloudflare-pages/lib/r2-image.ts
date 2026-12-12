@@ -53,7 +53,7 @@ function buildObjectHeaders(objectKey: string, object: R2Object | R2ObjectBody):
   const headers = buildBaseHeaders(cacheControl);
   // A gzip pack is an opaque range-addressed representation, NOT an HTTP
   // Content-Encoding. Transparent transformation would invalidate offsets.
-  const contentType = objectKey.endsWith(".gzpack")
+  const contentType = (objectKey.endsWith(".gzpack") || objectKey.endsWith(".podish-snapshot"))
     ? "application/octet-stream" : object.httpMetadata?.contentType ?? inferContentType(objectKey);
   if (contentType) {
     headers["Content-Type"] = contentType;
@@ -74,7 +74,7 @@ function buildBaseHeaders(cacheControl: string): Record<string, string> {
 }
 
 function cacheControlForKey(objectKey: string): string {
-  if (objectKey.endsWith(".gzpack")) return IMMUTABLE_CACHE_CONTROL + ", no-transform";
+  if ((objectKey.endsWith(".gzpack") || objectKey.endsWith(".podish-snapshot"))) return IMMUTABLE_CACHE_CONTROL + ", no-transform";
   return objectKey.endsWith("/image.json") || objectKey.endsWith("/image-cache.json")
     ? IMAGE_CACHE_CONTROL : IMMUTABLE_CACHE_CONTROL;
 }

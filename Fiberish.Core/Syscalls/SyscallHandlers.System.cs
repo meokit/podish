@@ -36,11 +36,11 @@ public partial class SyscallManager
         LinuxConstants.MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED |
         LinuxConstants.MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
 
-    private static int GetSysinfoUptimeSeconds() =>
-        (int)Math.Min(int.MaxValue, MonotonicClock.Nanoseconds / NanosecondsPerSecond);
+    private static int GetSysinfoUptimeSeconds(KernelScheduler? scheduler) =>
+        (int)Math.Min(int.MaxValue, (scheduler?.GuestMonotonicNanoseconds ?? MonotonicClock.Nanoseconds) / NanosecondsPerSecond);
 
-    private static int GetElapsedTimesClockTicks() =>
-        ClampClockTicksToInt(NanosecondsToUserClockTicks(MonotonicClock.Nanoseconds));
+    private static int GetElapsedTimesClockTicks(KernelScheduler? scheduler) =>
+        ClampClockTicksToInt(NanosecondsToUserClockTicks(scheduler?.GuestMonotonicNanoseconds ?? MonotonicClock.Nanoseconds));
 
 #pragma warning disable CS1998 // Async method lacks await operators - syscall handlers require async signature
     private async ValueTask<int> SysTime(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
@@ -61,7 +61,7 @@ public partial class SyscallManager
         var selfSystemTicks = ClampClockTicksToInt(NanosecondsToUserClockTicks(self.SystemNs));
         var childrenUserTicks = ClampClockTicksToInt(NanosecondsToUserClockTicks(children.UserNs));
         var childrenSystemTicks = ClampClockTicksToInt(NanosecondsToUserClockTicks(children.SystemNs));
-        var ticks = GetElapsedTimesClockTicks();
+        var ticks = GetElapsedTimesClockTicks(task?.CommonKernel);
 
         if (a1 != 0)
         {
@@ -183,7 +183,7 @@ public partial class SyscallManager
         {
             Span<byte> buf = stackalloc byte[112];
             buf.Clear();
-            BinaryPrimitives.WriteInt64LittleEndian(buf, GetSysinfoUptimeSeconds());
+            BinaryPrimitives.WriteInt64LittleEndian(buf, GetSysinfoUptimeSeconds(scheduler));
             BinaryPrimitives.WriteUInt64LittleEndian(buf[8..], 65536);
             BinaryPrimitives.WriteUInt64LittleEndian(buf[16..], 65536);
             BinaryPrimitives.WriteUInt64LittleEndian(buf[24..], 65536);
@@ -204,7 +204,7 @@ public partial class SyscallManager
         {
             Span<byte> buffer = stackalloc byte[SysInfo32Size];
             buffer.Clear();
-            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(0, 4), GetSysinfoUptimeSeconds());
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(0, 4), GetSysinfoUptimeSeconds(scheduler));
             BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(4, 4), 65536);
             BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(8, 4), 65536);
             BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(12, 4), 65536);
@@ -562,13 +562,13 @@ public partial class SyscallManager
         if (!TryConvertTimespecToTimeoutMs(sec, nsec, out var totalMs, out var timeoutErr))
             return ValueTask.FromResult(timeoutErr);
 
-        var startNs = GetSleepClockNs(LinuxConstants.CLOCK_MONOTONIC);
+        var startNs = GetSleepClockNs(LinuxConstants.CLOCK_MONOTONIC, engine);
         var requestedNs = sec > (long.MaxValue - nsec) / NanosecondsPerSecond
             ? long.MaxValue
             : sec * NanosecondsPerSecond + nsec;
 
         var completion = new SleepSyscallCompletion(engine, LinuxConstants.CLOCK_MONOTONIC, startNs, requestedNs,
-            a2, engine.IsAArch64, -(int)Errno.ERESTARTSYS);
+            a2, engine.IsAArch64, -(int)Errno.ERESTARTSYS, true);
         return BeginSleepSyscall(fiberTask, totalMs, completion);
     }
 
@@ -625,7 +625,7 @@ public partial class SyscallManager
         if (engine.Owner is not FiberTask fiberTask) return ValueTask.FromResult(-(int)Errno.EPERM);
 
         var absolute = (flags & 1) != 0;
-        var nowNs = GetSleepClockNs(clockId);
+        var nowNs = GetSleepClockNs(clockId, engine);
         var requestNs = checked(sec * 1_000_000_000L + nsec);
         var durationNs = absolute ? Math.Max(0L, requestNs - nowNs) : requestNs;
         if (absolute && durationNs == 0)
@@ -636,19 +636,28 @@ public partial class SyscallManager
 
         // Absolute sleeps do not write a remaining interval.
         var completion = new SleepSyscallCompletion(engine, clockId, startNs, durationNs, absolute ? 0 : remPtr,
-            time64, -(int)Errno.EINTR);
+            time64, -(int)Errno.EINTR, (!absolute && clockId == LinuxConstants.CLOCK_MONOTONIC) ||
+                (absolute && clockId is LinuxConstants.CLOCK_REALTIME or LinuxConstants.CLOCK_MONOTONIC),
+            absolute && clockId == LinuxConstants.CLOCK_REALTIME ? requestNs : null,
+            absolute && clockId == LinuxConstants.CLOCK_MONOTONIC ? requestNs : null);
         return BeginSleepSyscall(fiberTask, totalMs, completion);
     }
 
     internal readonly record struct SleepSyscallCompletion(Engine Engine, int ClockId, long StartNs, long RequestedNs,
-        ulong RemainingPointer, bool Time64, int InterruptedResult)
+        ulong RemainingPointer, bool Time64, int InterruptedResult, bool CheckpointSupported,
+        long? RealtimeDeadlineNs = null, long? MonotonicDeadlineNs = null)
     {
+        internal long CheckpointRemainingNs() => Math.Max(0L, RequestedNs - Math.Max(0L, GetSleepClockNs(ClockId, Engine) - StartNs));
+
+        internal static SleepSyscallCompletion Restore(Engine engine, int clockId, long remainingNs, ulong pointer, bool time64, int interruptedResult, long? realtimeDeadlineNs = null, long? monotonicDeadlineNs = null) =>
+            new(engine, clockId, GetSleepClockNs(clockId, engine), remainingNs, pointer, time64, interruptedResult, true, realtimeDeadlineNs, monotonicDeadlineNs);
+
         internal int Complete(bool completed)
         {
             if (completed) return 0;
             if (RemainingPointer != 0)
             {
-                var elapsedNs = Math.Max(0L, GetSleepClockNs(ClockId) - StartNs);
+                var elapsedNs = Math.Max(0L, GetSleepClockNs(ClockId, Engine) - StartNs);
                 var remainingNs = Math.Max(0L, RequestedNs - elapsedNs);
                 var copied = Time64
                     ? WriteTimespec64(Engine, RemainingPointer, remainingNs)
@@ -673,7 +682,7 @@ public partial class SyscallManager
         return completion.Complete(result != AwaitResult.Interrupted);
     }
 
-    private static long GetSleepClockNs(int clockId)
+    internal static long GetSleepClockNs(int clockId, Engine? engine = null)
     {
         if (clockId is LinuxConstants.CLOCK_REALTIME or LinuxConstants.CLOCK_TAI)
         {
@@ -681,7 +690,7 @@ public partial class SyscallManager
             return ticks * 100;
         }
 
-        return MonotonicClock.Nanoseconds;
+        return (engine?.Owner as FiberTask)?.CommonKernel.GuestMonotonicNanoseconds ?? MonotonicClock.Nanoseconds;
     }
 
     private static bool TryGetClockTime(Engine engine, int clockId, out long secs, out long nsecs)
@@ -705,7 +714,7 @@ public partial class SyscallManager
             {
                 // We currently have one monotonic time source and no suspend accounting,
                 // so RAW/COARSE/BOOTTIME are approximated with the scheduler monotonic clock.
-                var ns = MonotonicClock.Nanoseconds;
+                var ns = GetSleepClockNs(clockId, engine);
                 secs = ns / NanosecondsPerSecond;
                 nsecs = ns % NanosecondsPerSecond;
                 return true;

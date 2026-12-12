@@ -5,7 +5,7 @@ namespace Podish.Browser;
 
 /// <summary>Sequential staging I/O for stopped-volume import and export.</summary>
 [SupportedOSPlatform("browser")]
-internal sealed partial class BrowserOpfsStagingStream(int token, FileAccess access) : Stream
+internal sealed partial class BrowserOpfsStagingStream(int token, FileAccess access, bool leaveOpen = false, long maxLength = long.MaxValue) : Stream
 {
     private long _position;
     private bool _closed;
@@ -32,6 +32,8 @@ internal sealed partial class BrowserOpfsStagingStream(int token, FileAccess acc
     public override unsafe void Write(ReadOnlySpan<byte> buffer)
     {
         if (!CanWrite) throw new NotSupportedException();
+        if (buffer.Length > maxLength - _position)
+            throw new InvalidDataException("Checkpoint file exceeds the size limit.");
         while (!buffer.IsEmpty)
         {
             int n;
@@ -50,7 +52,7 @@ internal sealed partial class BrowserOpfsStagingStream(int token, FileAccess acc
         if (disposing && !_closed)
         {
             _closed = true;
-            BrowserOpfsInterop.Close(token);
+            if (!leaveOpen) BrowserOpfsInterop.Close(token);
         }
         base.Dispose(disposing);
     }

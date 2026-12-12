@@ -82,3 +82,20 @@ test('gzip pack range is opaque immutable content and only canonical names are e
         assert.equal(rejected.calls.length, 0)
     }
 })
+
+test('startup snapshot routes serve only canonical immutable byte ranges', async () => {
+    const name = 'c'.repeat(64) + '.podish-snapshot'
+    const {context, calls} = fixture([name], 'GET', 'bytes=1-3')
+    const response = await serveAndroidObject(context, 'snapshots')
+    assert.equal(response.status, 206)
+    assert.equal(response.headers.get('content-range'), 'bytes 1-3/6')
+    assert.match(response.headers.get('cache-control'), /no-transform/)
+    assert.equal(response.headers.get('content-encoding'), null)
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), content.slice(1, 4))
+    assert.equal(calls[0][1], 'andish/android/snapshots/' + name)
+    for (const path of [[fileName], ['../' + name], ['..', name]]) {
+        const rejected = fixture(path)
+        assert.equal((await serveAndroidObject(rejected.context, 'snapshots')).status, 404)
+        assert.equal(rejected.calls.length, 0)
+    }
+})

@@ -32,6 +32,8 @@ internal sealed class LinuxSurfaceSyncResource(
 {
     private VirtualGpuFence? _acquire;
     internal VirtualGpuFence? Acquire => _acquire;
+    internal WlSurfaceResource Surface => surface;
+    internal void DiscardAcquire() => _acquire = null;
 
     public override IReadOnlyList<WaylandMessageMetadata> Requests =>
         ZwpLinuxSurfaceSynchronizationV1Protocol.Requests;

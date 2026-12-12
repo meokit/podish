@@ -469,8 +469,16 @@ int pg_wayland_present(struct pg_wayland* window, uint32_t surface, int width, i
         if (acquire < 0)
             return acquire;
     } else {
-        if ((!slot->buffer && window->has_xrgb_dmabuf && alloc_gpu_slot(window, slot, width, height) < 0) ||
-            (slot->pitch && pg_gl(PG_PRESENT_WAYLAND_GPU, surface, (uint32_t)slot->prime_fd, slot->pitch) < 0)) {
+        int gpu_result = 0;
+        if (!slot->buffer && window->has_xrgb_dmabuf)
+            gpu_result = alloc_gpu_slot(window, slot, width, height);
+        if (gpu_result >= 0 && slot->pitch)
+            gpu_result = pg_gl(PG_PRESENT_WAYLAND_GPU, surface, (uint32_t)slot->prime_fd, slot->pitch);
+        // Context loss is terminal for this rendering session; do not hide it
+        // behind the ordinary dmabuf-to-shm compatibility fallback.
+        if (gpu_result == -0x300E)
+            return gpu_result;
+        if (gpu_result < 0) {
             disable_dmabuf(window);
             slot = &window->slots[0];
         }

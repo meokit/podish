@@ -28,6 +28,11 @@ internal sealed class PollNotificationQueue
     private readonly Queue<Publication> _runs = new();
     private bool _pumping;
 
+    internal bool HasCheckpointWork
+    {
+        get { lock (_gate) return _subscriptions.Any(subscription => !EpollCheckpointRegistrations.Includes(subscription.EpollOwner, subscription.PollTask)) || _pending.Count != 0 || _pumping; }
+    }
+
     internal IDisposable Subscribe(IReadyDispatcher dispatcher, Func<short, bool> notify, short interests,
         bool exclusive)
     {
@@ -105,6 +110,8 @@ internal sealed class PollNotificationQueue
         Func<short, bool> notify, short interests, bool exclusive) : IDisposable
     {
         private int _disposed;
+        internal EpollInode? EpollOwner { get; } = EpollCheckpointRegistrations.RegisteringOwner;
+        internal FiberTask? PollTask { get; } = EpollCheckpointRegistrations.RegisteringPollTask;
         internal Delivery? PendingDelivery;
         internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
         internal IReadyDispatcher Dispatcher => dispatcher;

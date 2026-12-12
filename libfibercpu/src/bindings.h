@@ -197,6 +197,7 @@ uint64_t AArch64_GetFaultAddress(EmuState* state);
 void AArch64_ResetCodeCacheByRange(EmuState* state, uint64_t address, uint64_t size);
 
 // Register Access
+uint32_t X86_SnapshotAbiVersion();
 uint32_t X86_RegRead(EmuState* state, int reg_index);
 void X86_RegWrite(EmuState* state, int reg_index, uint32_t val);
 

@@ -7,6 +7,8 @@ namespace Fiberish.Core.VFS.TTY;
 ///     Manages the allocation and lifecycle of PTY (Pseudo-Terminal) pairs.
 ///     Each PTY consists of a master side (ptmx) and a slave side (pts/N).
 /// </summary>
+public sealed record PtyAllocatorCheckpoint(int NextIndex);
+
 public class PtyManager
 {
     /// <summary>
@@ -30,6 +32,7 @@ public class PtyManager
     public const int MAX_PTYS = 1024;
 
     private readonly ILogger _logger;
+    private readonly Lock _checkpointGate = new();
 
     private readonly ConcurrentDictionary<int, PtyPair> _ptyPairs = new();
     private int _nextPtyIndex;
@@ -94,25 +97,24 @@ public class PtyManager
     /// <returns>The newly allocated PTY pair, or null if allocation failed.</returns>
     public PtyPair? AllocatePty()
     {
-        var index = Interlocked.Increment(ref _nextPtyIndex) - 1;
-        if (index >= MAX_PTYS)
+        lock (_checkpointGate)
         {
-            Interlocked.Decrement(ref _nextPtyIndex);
-            _logger.LogWarning("[PtyManager] Maximum PTY count reached, cannot allocate more");
-            return null;
+            var index = Interlocked.Increment(ref _nextPtyIndex) - 1;
+            if (index >= MAX_PTYS)
+            {
+                Interlocked.Decrement(ref _nextPtyIndex);
+                _logger.LogWarning("[PtyManager] Maximum PTY count reached, cannot allocate more");
+                return null;
+            }
+
+            var scheduler = _scheduler ?? throw new InvalidOperationException(
+                "PtyManager must be bound to a KernelScheduler before allocating PTYs.");
+            var pair = new PtyPair(index, this, _logger, scheduler);
+            _ptyPairs[index] = pair;
+            _logger.LogInformationDeferred("[PtyManager] Allocated PTY index={Index}", $"{index}");
+            OnPtyCreated?.Invoke(index, pair);
+            return pair;
         }
-
-        var scheduler = _scheduler ?? throw new InvalidOperationException(
-            "PtyManager must be bound to a KernelScheduler before allocating PTYs.");
-        var pair = new PtyPair(index, this, _logger, scheduler);
-        _ptyPairs[index] = pair;
-
-        _logger.LogInformationDeferred("[PtyManager] Allocated PTY index={Index}", $"{index}");
-
-        // Notify listeners (e.g., devpts) about the new PTY
-        OnPtyCreated?.Invoke(index, pair);
-
-        return pair;
     }
 
     /// <summary>
@@ -120,10 +122,13 @@ public class PtyManager
     /// </summary>
     public void ReleasePty(int index)
     {
-        if (_ptyPairs.TryRemove(index, out _))
+        lock (_checkpointGate)
         {
-            _logger.LogInformationDeferred("[PtyManager] Released PTY index={Index}", $"{index}");
-            OnPtyDestroyed?.Invoke(index);
+            if (_ptyPairs.TryRemove(index, out _))
+            {
+                _logger.LogInformationDeferred("[PtyManager] Released PTY index={Index}", $"{index}");
+                OnPtyDestroyed?.Invoke(index);
+            }
         }
     }
 
@@ -138,6 +143,41 @@ public class PtyManager
     /// <summary>
     ///     Checks if a PTY with the given index exists.
     /// </summary>
+    // The next index is observable after the last PTY closes, so a consumed
+    // allocator cannot be recreated as pristine even when no pair remains.
+    internal bool SupportsPristineCheckpoint { get { lock (_checkpointGate) return _ptyPairs.IsEmpty && _nextPtyIndex == 0; } }
+
+    /// <summary>Number of live allocator entries; released pairs may still have open slave handles.</summary>
+    public int ActivePtyCount { get { lock (_checkpointGate) return _ptyPairs.Count; } }
+
+    /// <summary>Capture a quiescent allocator only when it has no active pairs.</summary>
+    public PtyAllocatorCheckpoint CaptureEmptyCheckpoint()
+    {
+        lock (_checkpointGate)
+        {
+            if (!_ptyPairs.IsEmpty)
+                throw new NotSupportedException($"PTY allocator has {_ptyPairs.Count} active pairs.");
+            var next = Volatile.Read(ref _nextPtyIndex);
+            if (next < 0 || next > MAX_PTYS)
+                throw new InvalidOperationException("Invalid PTY allocator state.");
+            return new PtyAllocatorCheckpoint(next);
+        }
+    }
+
+    /// <summary>Restore an empty allocator into a pristine destination.</summary>
+    public void RestoreEmptyCheckpoint(PtyAllocatorCheckpoint snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (snapshot.NextIndex < 0 || snapshot.NextIndex > MAX_PTYS)
+            throw new InvalidDataException("Invalid PTY allocator checkpoint.");
+        lock (_checkpointGate)
+        {
+            if (!_ptyPairs.IsEmpty || _nextPtyIndex != 0)
+                throw new InvalidOperationException("PTY allocator restore requires a pristine destination.");
+            _nextPtyIndex = snapshot.NextIndex;
+        }
+    }
+
     public bool PtyExists(int index)
     {
         return _ptyPairs.ContainsKey(index);

@@ -399,7 +399,7 @@ public sealed class MemoryRuntimeContext : IDisposable
     {
         var name = $".dmaheap.{Interlocked.Increment(ref _nextSharedAnonymousBackingId)}";
         return CreateUnlinkedShmFile(name, length, 0x180, uid, gid, flags & FileFlags.O_ACCMODE, mount,
-            LinuxFile.ReferenceKind.Normal);
+            LinuxFile.ReferenceKind.Normal, inode => inode.IsDmaHeapBacking = true);
     }
 
     internal LinuxFile CreateMemfdFile(string displayName, FileFlags fileFlags, int mode, int uid, int gid,

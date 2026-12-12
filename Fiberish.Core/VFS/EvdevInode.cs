@@ -8,7 +8,7 @@ using Fiberish.Native;
 namespace Fiberish.VFS;
 
 /// <summary>An evdev input device with an independent queue per open.</summary>
-internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSource
+internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSource, IFilePrivateSnapshot
 {
     private const int EventSize32 = 16, EventSize64 = 24, MaxQueuedEvents = 256;
     private const int QueueLimit = MaxQueuedEvents * EventSize64;
@@ -23,6 +23,63 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
     private LinuxFile? _grab;
     private int _buttons;
     private (int X, int Y)? _absolutePosition;
+    private bool _checkpointDeviceRestored;
+
+    public string SnapshotKind => $"fiberish.evdev.{_kind.ToString().ToLowerInvariant()}.v1";
+
+    public byte[] CaptureFilePrivateSnapshot(LinuxFile file)
+    {
+        if (!_clients.TryGetValue(file, out var client) || !ReferenceEquals(file.PrivateData, client))
+            throw new NotSupportedException("Invalid evdev open state.");
+        if (_buttons != 0 || _pressed.Any(value => value != 0))
+            throw new NotSupportedException("Evdev device has pressed host inputs.");
+        if (_grab != null && (_clients.Count != 1 || !ReferenceEquals(_grab, file)))
+            throw new NotSupportedException("Evdev grab has other open clients.");
+        if (client.Queue.DataAvailable.HasCheckpointWaiters)
+            throw new NotSupportedException("Evdev has an unsupported read waiter.");
+        byte[] bytes = client.Queue.CaptureBinaryRecords();
+        if (bytes.Length > QueueLimit || bytes.Length % EventSize64 != 0 || (client.Revoked && bytes.Length != 0))
+            throw new NotSupportedException("Invalid evdev event queue.");
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        writer.Write((byte)1); writer.Write((byte)_kind); writer.Write(client.Clock);
+        writer.Write(client.Revoked); writer.Write(ReferenceEquals(_grab, file));
+        writer.Write(_absolutePosition.HasValue);
+        if (_absolutePosition is { } position) { writer.Write(position.X); writer.Write(position.Y); }
+        writer.Write(bytes.Length); writer.Write(bytes);
+        return stream.ToArray();
+    }
+
+    public void RestoreFilePrivateSnapshot(LinuxFile file, ReadOnlySpan<byte> record)
+    {
+        if (!_clients.TryGetValue(file, out var client) || !ReferenceEquals(file.PrivateData, client))
+            throw new InvalidDataException("Invalid evdev open state.");
+        try
+        {
+            using var stream = new MemoryStream(record.ToArray(), writable: false);
+            using var reader = new BinaryReader(stream);
+            if (reader.ReadByte() != 1 || reader.ReadByte() != (byte)_kind)
+                throw new InvalidDataException("Invalid evdev checkpoint version or device.");
+            int clock = reader.ReadInt32(); bool revoked = reader.ReadBoolean(); bool grabbed = reader.ReadBoolean();
+            bool hasPosition = reader.ReadBoolean();
+            (int X, int Y)? position = hasPosition ? (reader.ReadInt32(), reader.ReadInt32()) : null;
+            int length = reader.ReadInt32();
+            if (clock is not (0 or 1 or 7) || length < 0 || length > QueueLimit || length % EventSize64 != 0 ||
+                length != stream.Length - stream.Position || (revoked && (grabbed || length != 0)) ||
+                (_kind is not (Kind.Mouse or Kind.Touchscreen) && position != null) ||
+                (grabbed && _grab != null) || (_checkpointDeviceRestored && _absolutePosition != position) ||
+                _buttons != 0 || _pressed.Any(value => value != 0))
+                throw new InvalidDataException("Invalid evdev checkpoint state.");
+            byte[] bytes = reader.ReadBytes(length);
+            client.Queue.RestoreBinaryRecords(bytes);
+            client.Clock = clock; client.Revoked = revoked;
+            if (revoked) client.Queue.DataAvailable.Set();
+            if (grabbed) _grab = file;
+            _absolutePosition = position;
+            _checkpointDeviceRestored = true;
+        }
+        catch (EndOfStreamException ex) { throw new InvalidDataException("Truncated evdev checkpoint.", ex); }
+    }
 
     private sealed class Client(KernelScheduler scheduler)
     {
@@ -157,7 +214,7 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
             var queue = client.Queue;
             var time = client.Clock == 0
                 ? (DateTime.UtcNow - DateTime.UnixEpoch).Ticks / 10
-                : MonotonicClock.Nanoseconds / 1_000;
+                : _scheduler.GuestMonotonicNanoseconds / 1_000;
             var seconds = (long)(time / 1_000_000);
             var micros = (long)(time % 1_000_000);
             var overflow = queue.Count + events.Length * EventSize64 > QueueLimit;

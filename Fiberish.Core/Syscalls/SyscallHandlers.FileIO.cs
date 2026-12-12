@@ -671,7 +671,7 @@ public partial class SyscallManager
                 return 0;
             }
             var f = new LinuxFile(dentry, (FileFlags)openFlags, mount ?? sm.RootMount!);
-            if (task != null && f.OpenedInode is ITaskContextBoundInode taskBoundInode)
+            if (!f.IsPathOnly && task != null && f.OpenedInode is ITaskContextBoundInode taskBoundInode)
                 taskBoundInode.BindTaskContext(f, task);
             if (createdHere && dentry.Parent?.Inode != null)
                 InotifyEvents.Raise(dentry.Parent.Inode, LinuxConstants.IN_CREATE, dentry.Name.Bytes);
@@ -967,19 +967,44 @@ public partial class SyscallManager
         return (iovs, 0);
     }
 
-    internal async ValueTask<int> SysRead(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+    internal ValueTask<int> SysRead(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+    {
+        if (TryBeginCheckpointUnixRead(engine, (int)a1, a2, a3, out var unixRead)) return unixRead;
+        if (engine.Owner is FiberTask inotifyTask && a3 > 0 &&
+            GetFD((int)a1, inotifyTask) is { } inotifyFile && !inotifyFile.IsPathOnly &&
+            (inotifyFile.Flags & FileFlags.O_ACCMODE) != FileFlags.O_WRONLY &&
+            (inotifyFile.Flags & FileFlags.O_NONBLOCK) == 0 &&
+            inotifyFile.IoInode is InotifyInode inotify && inotify.CanStartCheckpointRead)
+        {
+            var wait = new CheckpointInotifyRead(inotifyTask, inotifyFile, inotify, (int)a1, a2, a3);
+            try { if (inotifyTask.TryWaitFile(wait, out var pending)) return pending; }
+            catch { wait.Dispose(); throw; }
+            wait.Dispose();
+        }
+        if (engine.Owner is FiberTask task && a3 > 0 &&
+            GetFD((int)a1, task) is { } file && !file.IsPathOnly &&
+            (file.Flags & FileFlags.O_ACCMODE) != FileFlags.O_WRONLY && (file.Flags & FileFlags.O_NONBLOCK) == 0 &&
+            file.IoInode is PipeInode pipe && pipe.CanStartCheckpointRead &&
+            engine.GetPhysicalAddressSafe(a2, true) != IntPtr.Zero)
+        {
+            var wait = new CheckpointPipeRead(task, file, pipe, (int)a1, a2, a3);
+            try
+            {
+                if (task.TryWaitFile(wait, out var pending)) return pending;
+            }
+            catch { wait.Dispose(); throw; }
+            wait.Dispose();
+        }
+        return SysReadLegacy(engine, a1, a2, a3);
+    }
+
+    private async ValueTask<int> SysReadLegacy(Engine engine, uint a1, ulong a2, uint a3)
     {
         var iovs = ArrayPool<Iovec>.Shared.Rent(1);
         var rented = new TaskIoBuffer<Iovec>(iovs);
         iovs[0] = new Iovec { BaseAddr = a2, Len = a3 };
-        try
-        {
-            return await rented.Track(DoReadV(this, engine, (int)a1, iovs, 1, -1, 0), engine.Owner as FiberTask);
-        }
-        finally
-        {
-            rented.Dispose();
-        }
+        try { return await rented.Track(DoReadV(this, engine, (int)a1, iovs, 1, -1, 0), engine.Owner as FiberTask); }
+        finally { rented.Dispose(); }
     }
 
     internal async ValueTask<int> SysWrite(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)

@@ -16,3 +16,5 @@
 - [Browser Android first HTTPS navigation](docs/browser-android-first-https.md)
 - [Browser immutable-image I/O optimization](docs/browser-image-io-optimization.md)
 - [i386 Linux guests](docs/i386-guests.md)
+- [Emulator checkpoint and restore design](docs/emulator-snapshots.md)
+- [Browser checkpoint and restore design](docs/browser-snapshots.md)

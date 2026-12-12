@@ -6,7 +6,7 @@ using Microsoft.Extensions.Logging;
 
 namespace Fiberish.Core.VFS.TTY;
 
-public class TtyDiscipline
+public partial class TtyDiscipline
 {
     // Termios Special Characters Indices (Linux)
     private const int VINTR = 0;
@@ -1420,6 +1420,50 @@ internal sealed class TtyInputQueue
     }
 
     public AsyncWaitQueue DataAvailable { get; }
+
+    internal bool CaptureCheckpointClosed()
+    {
+        lock (_lock)
+        {
+            if (_queue.Count != 0 || _hasCanonicalLine || _hasPendingEof)
+                throw new NotSupportedException("Buffered terminal input is not supported in checkpoints.");
+            return _isClosed;
+        }
+    }
+
+    internal void RestoreCheckpointClosed(bool closed)
+    {
+        lock (_lock)
+        {
+            if (_queue.Count != 0 || _hasCanonicalLine || _hasPendingEof)
+                throw new InvalidOperationException("Restore requires an empty terminal input queue.");
+            _isClosed = closed;
+        }
+        if (closed) DataAvailable.Set(); else DataAvailable.Reset();
+    }
+
+    // Evdev stores fixed-width binary records in this queue. Only its bytes
+    // are meaningful there; canonical EOF and closed states are not valid.
+    internal byte[] CaptureBinaryRecords()
+    {
+        lock (_lock)
+        {
+            if (_hasPendingEof || _isClosed)
+                throw new NotSupportedException("Binary input queue has an EOF or closed state.");
+            return _queue.ToArray();
+        }
+    }
+
+    internal void RestoreBinaryRecords(byte[] bytes)
+    {
+        lock (_lock)
+        {
+            if (_queue.Count != 0 || _hasPendingEof || _isClosed)
+                throw new InvalidDataException("Binary input queue is not fresh.");
+            foreach (byte value in bytes) _queue.Enqueue(value);
+        }
+        if (bytes.Length != 0) DataAvailable.Set(); else DataAvailable.Reset();
+    }
 
     public void Clear()
     {

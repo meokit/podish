@@ -1,5 +1,6 @@
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using Fiberish.Native;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
@@ -12,6 +13,7 @@ public sealed class VirtualDaemonRuntime
     private int _exiting;
     private int _listenFd = -1;
     private UnixSocketInode? _listenInode;
+    private IReadOnlyDictionary<int, LinuxFile>? _checkpointSockets;
 
     internal VirtualDaemonRuntime(KernelScheduler scheduler, FiberTask task, IVirtualDaemon daemon)
     {
@@ -30,6 +32,41 @@ public sealed class VirtualDaemonRuntime
     public IVirtualDaemon Daemon { get; }
     public LinuxFile? ListenFile => _listenFd >= 0 ? Syscalls.GetFD(_listenFd) : null;
     internal Exception? LastScheduledFailure { get; private set; }
+    internal int ListenFd => _listenFd;
+
+    internal JsonElement CaptureCheckpoint(Func<LinuxFile, int> captureFile, Action<LinuxFile, FiberTask> approveSocket)
+    {
+        Scheduler.AssertSchedulerThread();
+        if (_exiting != 0 || Task.Exited || ListenFile == null || _listenInode == null ||
+            Daemon is not ICheckpointVirtualDaemon checkpoint)
+            throw new NotSupportedException("Virtual daemon is not checkpointable or is exiting.");
+        void Approve(LinuxFile file, FiberTask task)
+        {
+            if (!ReferenceEquals(task.Process, Process) || task.ExecutionMode != TaskExecutionMode.HostService ||
+                !ReferenceEquals(Scheduler.GetTask(task.TID), task) || file.OpenedInode is not UnixSocketInode)
+                throw new NotSupportedException("Virtual daemon approved an unrelated socket or task.");
+            approveSocket(file, task);
+        }
+        Approve(ListenFile!, Task);
+        return checkpoint.CaptureCheckpoint(captureFile, Approve).Clone();
+    }
+
+    internal void ResumeCheckpoint(int listenFd, JsonElement state, Func<int, LinuxFile> resolveFile,
+        IReadOnlyDictionary<int, LinuxFile> checkpointSockets)
+    {
+        Scheduler.AssertSchedulerThread();
+        if (_listenFd >= 0 || listenFd < 0 || Syscalls.GetFD(listenFd)?.OpenedInode is not UnixSocketInode inode ||
+            Daemon is not ICheckpointVirtualDaemon checkpoint)
+            throw new InvalidDataException("Invalid virtual daemon listener.");
+        _listenFd = listenFd;
+        _listenInode = inode;
+        if (!checkpointSockets.TryGetValue(Task.TID, out var expectedListener) ||
+            !ReferenceEquals(expectedListener, ListenFile))
+            throw new InvalidDataException("Virtual daemon listener identity mismatch.");
+        _checkpointSockets = checkpointSockets;
+        try { checkpoint.ResumeCheckpoint(CreateContext(Task), state, resolveFile); }
+        finally { _checkpointSockets = null; }
+    }
 
     public void Start(int backlog = 16)
     {
@@ -208,9 +245,42 @@ public sealed class VirtualDaemonRuntime
         return new VirtualDaemonContext(this, task);
     }
 
-    private FiberTask CreateChildTask()
+    internal void ResumeChild(int tid, LinuxFile file, Action<VirtualDaemonConnection>? prepare,
+        Func<VirtualDaemonConnection, ValueTask> action)
     {
         Scheduler.AssertSchedulerThread();
+        ArgumentNullException.ThrowIfNull(file);
+        ArgumentNullException.ThrowIfNull(action);
+        FiberTask childTask;
+        LinuxFile listener;
+        try
+        {
+            if (_checkpointSockets == null || !_checkpointSockets.TryGetValue(tid, out var expected) ||
+                !ReferenceEquals(expected, file))
+                throw new InvalidDataException("Virtual daemon connection identity mismatch.");
+            listener = ListenFile ?? throw new InvalidOperationException("Virtual daemon has no listener.");
+            childTask = CreateChildTask(tid);
+        }
+        catch { file.Close(); throw; }
+        var connection = new VirtualDaemonConnection(this, childTask, file, listener);
+        try { prepare?.Invoke(connection); }
+        catch
+        {
+            connection.Dispose();
+            Scheduler.DetachTask(childTask);
+            childTask.TryFinalizeTaskRetirement();
+            throw;
+        }
+        var childContext = CreateContext(childTask);
+        Scheduler.Schedule(() => StartScheduledAction(childContext, _ => action(connection), childTask), childTask);
+    }
+
+    private FiberTask CreateChildTask(int? restoredTid = null)
+    {
+        Scheduler.AssertSchedulerThread();
+
+        var tid = restoredTid ?? Scheduler.AllocateTaskId();
+        if (tid <= 0 || Scheduler.GetTask(tid) != null) throw new InvalidDataException("Invalid virtual daemon task ID.");
 
         var engine = new Engine(Syscalls.MemoryContext)
         {
@@ -219,7 +289,6 @@ public sealed class VirtualDaemonRuntime
         engine.ShareMmuFrom(Task.CPU);
         Syscalls.RegisterEngine(engine);
 
-        var tid = Scheduler.AllocateTaskId();
         var task = new FiberTask(tid, Process, engine, Scheduler)
         {
             ExecutionMode = TaskExecutionMode.HostService,

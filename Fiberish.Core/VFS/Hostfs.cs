@@ -2048,6 +2048,59 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
             state.DisposeHandles();
     }
 
+    // A missing name can still have other hard links. Windows orphan paths may retain a host link.
+    internal bool TryCaptureUnlinkedSnapshot(LinuxFile file, int maximumBytes, out byte[]? bytes)
+    {
+        bytes = null;
+        if (Type != InodeType.File || file.IsPathOnly) return false;
+        try
+        {
+            var handle = GetOpenHandleFromFile(file);
+            if (handle == null || !HostInodeIdentityResolver.TryGetOpenLinkCount(handle, out var links) ||
+                (links != 0 && !(OperatingSystem.IsWindows() && IsNamespaceUnlinked)))
+                return false;
+            var length = RandomAccess.GetLength(handle);
+            if (HasDirtyPageCachePages()) length = Math.Max(length, checked((long)base.Size));
+            if (length < 0 || length > maximumBytes) return false;
+            var content = new byte[(int)length];
+            long offset = 0;
+            while (offset < length)
+            {
+                var count = (int)Math.Min(65536, length - offset);
+                var read = ReadToHost(null, file, content.AsSpan((int)offset, count), offset);
+                if (read != count) return false;
+                offset += count;
+            }
+            bytes = content;
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException or OverflowException)
+        {
+            return false;
+        }
+    }
+
+    internal bool TryGetOpenGeneration(LinuxFile file, out string generation)
+    {
+        generation = string.Empty;
+        try
+        {
+            var handle = GetOpenHandleFromFile(file);
+            return handle != null && HostInodeIdentityResolver.TryResolveOpenGeneration(handle, out generation);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    internal bool TryGetOpenIdentity(LinuxFile file, out HostInodeKey identity)
+    {
+        identity = default;
+        var handle = GetOpenHandleFromFile(file);
+        return handle != null && HostInodeIdentityResolver.TryResolveOpenHandle(handle, out identity);
+    }
+
     protected override SafeFileHandle? GetOpenHandle(LinuxFile? linuxFile)
     {
         return GetOpenHandleFromFile(linuxFile);
@@ -2954,6 +3007,34 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
             return false;
 
         return !HasDirtyPageCachePages();
+    }
+
+    internal void FlushCheckpointData(LinuxFile file)
+    {
+        if (!HasDirtyPageCachePages()) return;
+        if (!TryGetOpenIdentity(file, out var identity) || identity != Identity)
+            throw new IOException("Cannot verify the backing file for checkpoint writeback: " + HostPath);
+
+        var mapping = Mapping ?? throw new IOException("Missing page cache for checkpoint writeback: " + HostPath);
+        var pages = mapping.GetDirtyPageIndicesInRangeOrdered(0, long.MaxValue);
+        bool completed = false;
+        try
+        {
+            var status = WritePages(file, new WritePagesRequest(0, long.MaxValue));
+            if (status < 0 || HasDirtyPageCachePages())
+                throw new IOException($"Checkpoint writeback failed for {HostPath} (errno {(status < 0 ? (Errno)(-status) : Errno.EIO)}).");
+            completed = true;
+        }
+        finally
+        {
+            // WritePages can clear individual dirty bits before a later write or fsync fails.
+            if (!completed)
+                foreach (var page in pages)
+                {
+                    mapping.MarkDirty(page);
+                    SetPageDirty(page);
+                }
+        }
     }
 
     private static void FlushHandleToDiskIfNeeded(LinuxFile? linuxFile)

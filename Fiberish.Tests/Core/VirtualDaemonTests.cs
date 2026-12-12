@@ -1,6 +1,7 @@
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
@@ -12,6 +13,101 @@ namespace Fiberish.Tests.Core;
 
 public sealed class VirtualDaemonTests
 {
+    [Fact]
+    public async Task CheckpointCapturesDaemonIdentityIndependentlyFromChangedParent()
+    {
+        using var env = new TestEnv();
+        await env.InvokeOnSchedulerAsync(() =>
+        {
+            var owner = env.CreateClientTask("owner");
+            var process = owner.Task.Process;
+            process.UID = process.EUID = 12;
+            process.SupplementaryGroups.Add(4);
+            var originalUts = process.UTS;
+            var daemon = env.Registry.Spawn(new CheckpointIdleDaemon("/virt-checkpoint.sock"),
+                parentPid: process.TGID, uts: originalUts);
+            process.UID = process.EUID = 34;
+            process.SupplementaryGroups.Add(5);
+            process.UTS = process.UTS.Clone();
+            process.UTS.NodeName = "changed-parent";
+            var image = Assert.Single(env.Registry.CaptureCheckpoint(_ => 0, (_, _) => { },
+                value => ReferenceEquals(value, originalUts) ? 7 : null));
+            Assert.Equal(7, image.UtsId);
+            Assert.Null(image.DetachedUtsId);
+            Assert.NotNull(image.Credentials);
+            Assert.Equal(12, image.Credentials!.Uid);
+            Assert.Equal(new[] { 4 }, image.Credentials.Groups);
+            daemon.Process.UID = daemon.Process.EUID = 99;
+            daemon.Process.SupplementaryGroups.Clear();
+            VirtualDaemonRegistry.RestoreCredentials(daemon.Process, process, image.Credentials);
+            Assert.Equal(12, daemon.Process.UID);
+            Assert.Equal(new[] { 4 }, daemon.Process.SupplementaryGroups);
+            var detached = Assert.Single(env.Registry.CaptureCheckpoint(_ => 0, (_, _) => { }));
+            Assert.Equal(0, detached.DetachedUtsId);
+            Assert.Equal(originalUts.NodeName, detached.DetachedUts!.NodeName);
+            return ValueTask.FromResult(true);
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CheckpointRestoresDaemonCredentialsAndSharedUtsBeforeResume(bool graphShared)
+    {
+        using var source = new TestEnv();
+        using var target = new TestEnv();
+        var image = await source.InvokeOnSchedulerAsync(() =>
+        {
+            var owner = source.CreateClientTask("owner");
+            var peer = source.CreateClientTask("peer");
+            owner.Process.UID = owner.Process.EUID = 12;
+            owner.Process.UTS = peer.Process.UTS;
+            source.Registry.Spawn(new CheckpointIdleDaemon("/virt-checkpoint.sock"),
+                parentPid: owner.Process.TGID, uts: peer.Process.UTS);
+            owner.Process.UID = owner.Process.EUID = 34;
+            owner.Process.UTS = owner.Process.UTS.Clone();
+            var record = Assert.Single(source.Registry.CaptureCheckpoint(_ => 0, (_, _) => { },
+                value => graphShared && ReferenceEquals(value, peer.Process.UTS) ? 7 : null));
+            using var serialized = new MemoryStream();
+            new GuestProcessGraphSnapshot { VirtualDaemons = [record] }.Write(serialized);
+            serialized.Position = 0;
+            return ValueTask.FromResult(Assert.Single(GuestProcessGraphSnapshot.Read(serialized).VirtualDaemons));
+        });
+        await target.InvokeOnSchedulerAsync(() =>
+        {
+            var owner = target.CreateClientTask("owner");
+            var peer = target.CreateClientTask("peer");
+            owner.Process.UID = owner.Process.EUID = 34;
+            var inode = new UnixSocketInode(0, target.Runtime.Syscalls.MemfdSuperBlock, SocketType.Stream, target.Scheduler);
+            Assert.Equal(0, inode.Listen(16, new UnixCredentials(1, 0, 0)));
+            using var listener = new LinuxFile(new Dentry("listener", inode,
+                target.Runtime.Syscalls.MemfdSuperBlock.Root, target.Runtime.Syscalls.MemfdSuperBlock),
+                FileFlags.O_RDWR, target.Runtime.Syscalls.AnonMount);
+            target.Registry.RestoreCheckpoint([image], (_, path, _) => new CheckpointIdleDaemon(path),
+                id => { Assert.Equal(0, id); listener.Get(); return listener; }, id => id == 7 ? peer.Process.UTS : null);
+            var restored = target.Registry.LookupByPid(image.Pid)!;
+            Assert.Equal(12, restored.Process.UID);
+            Assert.Equal(12, restored.Process.EUID);
+            Assert.Equal(34, owner.Process.UID);
+            if (graphShared) Assert.Same(peer.Process.UTS, restored.Process.UTS);
+            else { Assert.NotSame(peer.Process.UTS, restored.Process.UTS); Assert.Equal(peer.Process.UTS.NodeName, restored.Process.UTS.NodeName); }
+            Assert.NotSame(owner.Process.UTS, restored.Process.UTS);
+            return ValueTask.FromResult(true);
+        });
+    }
+
+    private sealed class CheckpointIdleDaemon(string path) : ICheckpointVirtualDaemon
+    {
+        public string Name => "checkpoint-idle";
+        public string UnixPath => path;
+        public void OnStart(VirtualDaemonContext context) { }
+        public void OnSignal(VirtualDaemonContext context, int signal) => context.Exit(128 + signal);
+        public void OnStop(VirtualDaemonContext context) { }
+        public JsonElement CaptureCheckpoint(Func<LinuxFile, int> captureFile, Action<LinuxFile, FiberTask> approveSocket) =>
+            JsonSerializer.SerializeToElement(1);
+        public void ResumeCheckpoint(VirtualDaemonContext context, JsonElement state, Func<int, LinuxFile> resolveFile) { }
+    }
+
     [Fact]
     public async Task VirtualDaemon_EchoesOverUnixSocket()
     {

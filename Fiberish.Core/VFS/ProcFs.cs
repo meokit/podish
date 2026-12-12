@@ -312,6 +312,7 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
 file sealed class ProcPidDirectoryInode : Inode, IContextualDirectoryInode
 {
     private readonly int _pid;
+    internal int Pid => _pid;
     private readonly ProcSuperBlock _sb;
 
     public ProcPidDirectoryInode(ProcSuperBlock sb, int pid)
@@ -359,11 +360,7 @@ file sealed class ProcPidDirectoryInode : Inode, IContextualDirectoryInode
                     ? process.AuxiliaryVector : [];
             });
         else if (name.SequenceEqual("stat"u8))
-            created = CreateFile(dir, childName, 0x124, _ =>
-            {
-                var p = task.CommonKernel.GetProcess(_pid);
-                return p == null ? string.Empty : ProcFsManager.GenerateStat(p);
-            });
+            created = ProcStatCheckpoint.CreateEntry(_sb, dir, _pid);
         else if (name.SequenceEqual("comm"u8))
             created = CreateFile(dir, childName, 0x1A4, _ =>
             {
@@ -400,13 +397,13 @@ file sealed class ProcPidDirectoryInode : Inode, IContextualDirectoryInode
             created = CreateSymlink(dir, childName, p =>
             {
                 var proc = p.Syscalls;
-                return proc.GetAbsolutePathBytes(proc.CurrentWorkingDirectory);
+                return proc == null ? [] : proc.GetAbsolutePathBytes(proc.CurrentWorkingDirectory);
             });
         else if (name.SequenceEqual("root"u8))
             created = CreateSymlink(dir, childName, p =>
             {
                 var proc = p.Syscalls;
-                return proc.GetAbsolutePathBytes(proc.ProcessRoot);
+                return proc == null ? [] : proc.GetAbsolutePathBytes(proc.ProcessRoot);
             });
 
         if (created != null)
@@ -630,7 +627,7 @@ file sealed class ProcPidFdDirectoryInode : Inode, IContextualDirectoryInode
     {
         if (Dentries.Count == 0) return null;
         var process = task.CommonKernel.GetProcess(_pid);
-        if (process == null) return null;
+        if (process == null || process.IsCheckpointZombie) return null;
         if (!FsEncoding.TryParseAsciiInt32(name, out var fd)) return null;
         if (!process.Syscalls.FDs.ContainsKey(fd))
             return null;
@@ -648,7 +645,7 @@ file sealed class ProcPidFdDirectoryInode : Inode, IContextualDirectoryInode
     public bool RevalidateCachedChild(FiberTask task, Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
     {
         var process = task.CommonKernel.GetProcess(_pid);
-        if (process == null) return false;
+        if (process == null || process.IsCheckpointZombie) return false;
         if (!FsEncoding.TryParseAsciiInt32(name, out var fd)) return false;
         return process.Syscalls.FDs.ContainsKey(fd);
     }
@@ -662,7 +659,7 @@ file sealed class ProcPidFdDirectoryInode : Inode, IContextualDirectoryInode
         };
 
         var process = task.CommonKernel.GetProcess(_pid);
-        if (process == null) return entries;
+        if (process == null || process.IsCheckpointZombie) return entries;
 
         foreach (var fd in process.Syscalls.FDs.Keys.OrderBy(k => k))
             entries.Add(new DirectoryEntry
@@ -711,7 +708,7 @@ file sealed class ProcPidFdInfoDirectoryInode : Inode, IContextualDirectoryInode
     {
         if (Dentries.Count == 0) return null;
         var process = task.CommonKernel.GetProcess(_pid);
-        if (process == null) return null;
+        if (process == null || process.IsCheckpointZombie) return null;
         if (!FsEncoding.TryParseAsciiInt32(name, out var fd)) return null;
         if (!process.Syscalls.FDs.ContainsKey(fd)) return null;
 
@@ -728,7 +725,7 @@ file sealed class ProcPidFdInfoDirectoryInode : Inode, IContextualDirectoryInode
     public bool RevalidateCachedChild(FiberTask task, Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
     {
         var process = task.CommonKernel.GetProcess(_pid);
-        if (process == null) return false;
+        if (process == null || process.IsCheckpointZombie) return false;
         if (!FsEncoding.TryParseAsciiInt32(name, out var fd)) return false;
         return process.Syscalls.FDs.ContainsKey(fd);
     }
@@ -742,7 +739,7 @@ file sealed class ProcPidFdInfoDirectoryInode : Inode, IContextualDirectoryInode
         };
 
         var process = task.CommonKernel.GetProcess(_pid);
-        if (process == null) return entries;
+        if (process == null || process.IsCheckpointZombie) return entries;
 
         foreach (var fd in process.Syscalls.FDs.Keys.OrderBy(k => k))
             entries.Add(new DirectoryEntry { Name = FsName.FromString(fd.ToString()), Ino = 0, Type = InodeType.File });
@@ -1035,7 +1032,7 @@ file sealed class ProcPidFdSymlinkInode : Inode, IMagicSymlinkInode, IContextual
     public bool TryResolveLink(FiberTask task, out PathLocation path)
     {
         var process = task.CommonKernel.GetProcess(_pid);
-        if (process == null)
+        if (process == null || process.IsCheckpointZombie)
         {
             path = PathLocation.None;
             return false;
@@ -1060,7 +1057,7 @@ file sealed class ProcPidFdSymlinkInode : Inode, IMagicSymlinkInode, IContextual
     public byte[] Readlink(FiberTask task)
     {
         var process = task.CommonKernel.GetProcess(_pid);
-        if (process == null) return [];
+        if (process == null || process.IsCheckpointZombie) return [];
         if (!process.Syscalls.FDs.TryGetValue(_fd, out var file)) return [];
 
         if (file.Mount?.FsType == "anon_inodefs" && file.OpenedInode is not TmpfsInode { IsMemfd: true })
@@ -1151,7 +1148,7 @@ file sealed class ProcPidFdInfoFileInode : Inode, ITaskContextBoundInode
 
         var process = task.CommonKernel.GetProcess(_pid);
         string text;
-        if (process == null || !process.Syscalls.FDs.TryGetValue(_fd, out var file))
+        if (process == null || process.IsCheckpointZombie || !process.Syscalls.FDs.TryGetValue(_fd, out var file))
         {
             text = string.Empty;
         }
@@ -1847,7 +1844,7 @@ file sealed class ProcSelfSymlinkInode : Inode, IContextualSymlinkInode
     }
 }
 
-file sealed class ProcMountsFileInode : Inode, ITaskContextBoundInode, IPollNotificationSource, ITaskWaitSource
+internal sealed class ProcMountsFileInode : Inode, ITaskContextBoundInode, IPollNotificationSource, ITaskWaitSource
 {
     private readonly int? _pid;
     private readonly bool _mountInfo;
@@ -1867,9 +1864,77 @@ file sealed class ProcMountsFileInode : Inode, ITaskContextBoundInode, IPollNoti
     {
         if (file.PrivateData is MountsOpenState) return;
         var target = _pid.HasValue ? task.CommonKernel.GetProcess(_pid.Value) : task.Process;
-        if (target == null) throw new FileNotFoundException("The procfs target process no longer exists.");
-        file.PrivateData = new MountsOpenState(target.Syscalls.MountNamespace, target.Syscalls.ProcessRoot);
+        if (target == null || target.IsCheckpointZombie) throw new FileNotFoundException("The procfs target process has no mount namespace.");
+        file.PrivateData = new MountsOpenState(target, target.Syscalls.MountNamespace, target.Syscalls.ProcessRoot);
     }
+
+    internal bool SupportsGraphCheckpoint => _pid == null && !_mountInfo;
+
+    internal byte[] CaptureCheckpoint(LinuxFile file)
+    {
+        if ((file.Flags & (FileFlags.O_PATH | FileFlags.O_ACCMODE)) != FileFlags.O_RDONLY || file.PrivateData is not MountsOpenState state ||
+            !ReferenceEquals(state.Target.Syscalls.MountNamespace, state.Namespace) ||
+            !ReferenceEquals(state.Target.Syscalls.ProcessRoot.Mount, state.Root.Mount) ||
+            !ReferenceEquals(state.Target.Syscalls.ProcessRoot.Dentry, state.Root.Dentry) ||
+            (_pid != null && _pid != state.Target.TGID) ||
+            !state.Target.Threads.Any(thread => ReferenceEquals(thread.CommonKernel.GetProcess(state.Target.TGID), state.Target)))
+            throw new NotSupportedException("Proc mounts open context is no longer attached to its process root.");
+        lock (state.Gate)
+        {
+            var content = state.Content;
+            if (content?.Length > 16 * 1024 * 1024) throw new NotSupportedException("Proc mounts buffer exceeds checkpoint limit.");
+            var record = new byte[14 + (content?.Length ?? 0)];
+            BinaryPrimitives.WriteInt32LittleEndian(record, state.Target.TGID);
+            record[4] = _mountInfo ? (byte)1 : (byte)0;
+            record[5] = state.SeenEvent == state.Namespace.Event ? (byte)0 : (byte)1;
+            BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(6), _pid ?? 0);
+            BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(10), content?.Length ?? -1);
+            content?.CopyTo(record, 14);
+            return record;
+        }
+    }
+
+    internal void StageCheckpoint(LinuxFile file, ReadOnlySpan<byte> record)
+    {
+        if (file.PrivateData != null || record.Length < 14 ||
+            (file.Flags & (FileFlags.O_PATH | FileFlags.O_ACCMODE)) != FileFlags.O_RDONLY)
+            throw new InvalidDataException("Invalid proc mounts checkpoint.");
+        var targetPid = BinaryPrimitives.ReadInt32LittleEndian(record);
+        var pathPid = BinaryPrimitives.ReadInt32LittleEndian(record[6..]);
+        var length = BinaryPrimitives.ReadInt32LittleEndian(record[10..]);
+        if (targetPid <= 0 || pathPid < 0 || (_pid ?? 0) != pathPid || (_pid != null && _pid != targetPid) ||
+            record[4] > 1 || (record[4] != 0) != _mountInfo || record[5] > 1 ||
+            length < -1 || length > 16 * 1024 * 1024 || record.Length != 14 + Math.Max(length, 0))
+            throw new InvalidDataException("Invalid proc mounts checkpoint state.");
+        file.PrivateData = new StagedMountsState(targetPid, record[5] != 0,
+            length < 0 ? null : record[14..].ToArray());
+    }
+
+    internal void BindCheckpoint(LinuxFile file, KernelScheduler scheduler)
+    {
+        if (file.PrivateData is not StagedMountsState staged || scheduler.GetProcess(staged.TargetPid) is not { } target)
+            throw new InvalidDataException("Missing proc mounts target process.");
+        var state = new MountsOpenState(target, target.Syscalls.MountNamespace, target.Syscalls.ProcessRoot)
+        {
+            Content = staged.Content,
+            CheckpointPollDirty = staged.Changed,
+            SeenEvent = staged.Changed ? unchecked(target.Syscalls.MountNamespace.Event - 1) : target.Syscalls.MountNamespace.Event
+        };
+        file.PrivateData = state;
+    }
+
+    internal void FinishCheckpointRestore(LinuxFile file)
+    {
+        if (file.PrivateData is not MountsOpenState state || state.CheckpointPollDirty is not bool dirty)
+            throw new InvalidDataException("Invalid proc mounts restore state.");
+        lock (state.Gate)
+        {
+            state.SeenEvent = dirty ? unchecked(state.Namespace.Event - 1) : state.Namespace.Event;
+            state.CheckpointPollDirty = null;
+        }
+    }
+
+    private sealed record StagedMountsState(int TargetPid, bool Changed, byte[]? Content);
 
     public override short Poll(LinuxFile file, short events)
     {
@@ -1936,15 +2001,18 @@ file sealed class ProcMountsFileInode : Inode, ITaskContextBoundInode, IPollNoti
 
     private sealed class MountsOpenState : IDisposable
     {
+        internal readonly Fiberish.Core.Process Target;
         internal readonly MountNamespace Namespace;
         internal readonly PathLocation Root;
         internal readonly Lock Gate = new();
         internal long SeenEvent;
+        internal bool? CheckpointPollDirty;
         internal byte[]? Content;
         private int _disposed;
 
-        internal MountsOpenState(MountNamespace ns, PathLocation root)
+        internal MountsOpenState(Fiberish.Core.Process target, MountNamespace ns, PathLocation root)
         {
+            Target = target;
             Namespace = ns.Share();
             Root = root;
             root.Mount?.Get();
@@ -1964,10 +2032,78 @@ file sealed class ProcMountsFileInode : Inode, ITaskContextBoundInode, IPollNoti
     }
 }
 
+internal static class ProcStatCheckpoint
+{
+    internal const string Kind = "fiberish.proc.stat.v1";
+    internal static bool Supports(Inode? inode) => inode is ProcDynamicFileInode { CheckpointStatPid: not null };
+
+    internal static Dentry CreateEntry(ProcSuperBlock sb, Dentry parent, int pid)
+    {
+        var inode = new ProcDynamicFileInode(sb, 0x124, context =>
+        {
+            var process = context.Scheduler?.GetProcess(pid);
+            return process == null ? string.Empty : ProcFsManager.GenerateStat(process);
+        }) { CheckpointStatPid = pid };
+        return new Dentry(FsName.FromString("stat"), inode, parent, sb);
+    }
+
+    internal static byte[] Capture(LinuxFile file)
+    {
+        if (file.OpenedInode is not ProcDynamicFileInode { CheckpointStatPid: int pid } ||
+            (file.Flags & (FileFlags.O_PATH | FileFlags.O_ACCMODE)) != FileFlags.O_RDONLY ||
+            file.PrivateData is not ProcOpenData data || data.Content.Length > 1_048_576 ||
+            data.Context.Scheduler?.GetProcess(pid) is not { State: not (ProcessState.Zombie or ProcessState.Dead) })
+            throw new NotSupportedException("Unsupported proc stat checkpoint state.");
+        var record = new byte[4 + data.Content.Length];
+        BinaryPrimitives.WriteInt32LittleEndian(record, pid);
+        data.Content.CopyTo(record, 4);
+        return record;
+    }
+
+    internal static LinuxFile OpenStaged(PathLocation procRoot, FileFlags flags, ReadOnlySpan<byte> record)
+    {
+        if (procRoot.Mount?.SB is not ProcSuperBlock sb || !ReferenceEquals(procRoot.Dentry, procRoot.Mount.Root) ||
+            !ReferenceEquals(procRoot.Dentry?.Inode, sb.Root.Inode) || record.Length < 4 || record.Length > 1_048_580 ||
+            (flags & (FileFlags.O_PATH | FileFlags.O_ACCMODE)) != FileFlags.O_RDONLY)
+            throw new InvalidDataException("Invalid proc stat checkpoint.");
+        int pid = BinaryPrimitives.ReadInt32LittleEndian(record);
+        if (pid <= 0) throw new InvalidDataException("Invalid proc stat PID.");
+        var root = procRoot.Dentry!;
+        var pidName = FsName.FromString(pid.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (!root.TryGetCachedChild(pidName.Bytes, out var dir))
+        {
+            dir = new Dentry(pidName, new ProcPidDirectoryInode(sb, pid), root, sb);
+            root.CacheChild(dir, "ProcStatCheckpoint.OpenStaged.pid");
+        }
+        if (dir.Inode is not ProcPidDirectoryInode directory || directory.Pid != pid || dir.IsMounted)
+            throw new InvalidDataException("Invalid proc stat PID directory.");
+        if (!dir.TryGetCachedChild("stat"u8, out var entry))
+        {
+            entry = CreateEntry(sb, dir, pid);
+            dir.CacheChild(entry, "ProcStatCheckpoint.OpenStaged.stat");
+        }
+        if (entry.IsMounted || entry.Inode is not ProcDynamicFileInode { CheckpointStatPid: int entryPid } || entryPid != pid)
+            throw new InvalidDataException("Invalid proc stat inode.");
+        var file = new LinuxFile(new PathLocation(entry, procRoot.Mount), flags);
+        file.PrivateData = new ProcOpenData(new ProcOpenContext(null, null, null, null), record[4..].ToArray());
+        return file;
+    }
+
+    internal static void Bind(LinuxFile file, KernelScheduler scheduler)
+    {
+        if (file.OpenedInode is not ProcDynamicFileInode { CheckpointStatPid: int pid } ||
+            file.PrivateData is not ProcOpenData data || data.Context.Scheduler != null ||
+            scheduler.GetProcess(pid) is not { State: not (ProcessState.Zombie or ProcessState.Dead) } target)
+            throw new InvalidDataException("Proc stat target is missing or not live.");
+        file.PrivateData = new ProcOpenData(new ProcOpenContext(scheduler, null, target, target.Syscalls), data.Content);
+    }
+}
+
 file sealed class ProcDynamicFileInode : Inode, ITaskContextBoundInode
 {
     private readonly Func<ProcOpenContext, string> _contentFactory;
     private readonly ProcWriteHandler? _writeHandler;
+    internal int? CheckpointStatPid { get; set; }
 
     public ProcDynamicFileInode(ProcSuperBlock sb, int mode, Func<ProcOpenContext, string> contentFactory,
         ProcWriteHandler? writeHandler = null)

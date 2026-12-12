@@ -82,6 +82,24 @@ internal sealed class FiberTaskAsyncScope
         _task = task;
     }
 
+    internal bool IsCheckpointQuiescent
+    {
+        get { lock (_gate) return _state == AsyncScopeState.Open && _operations.Count == 0; }
+    }
+
+    internal bool HasOnlyCheckpointOperation(TaskAsyncOperationHandle operation)
+    {
+        lock (_gate) return _state == AsyncScopeState.Open && _operations.Count == 1 &&
+            _operations.TryGetValue(operation.OperationId, out var existing) && ReferenceEquals(existing, operation);
+    }
+
+    internal (string State, int OperationCount, bool ContainsOperation) CheckpointDiagnostics(TaskAsyncOperationHandle? operation)
+    {
+        lock (_gate)
+            return (_state.ToString(), _operations.Count, operation != null &&
+                _operations.TryGetValue(operation.OperationId, out var current) && ReferenceEquals(current, operation));
+    }
+
     public bool IsClosing
     {
         get
@@ -202,6 +220,7 @@ internal sealed class TaskAsyncOperationHandle
     public int OperationId { get; }
     public FiberTask.WaitToken? Token { get; }
     public bool IsActive => Volatile.Read(ref _state) == 0;
+    internal int CheckpointOperationState => Volatile.Read(ref _state);
 
     public bool TryInitialize(Action continuation)
     {

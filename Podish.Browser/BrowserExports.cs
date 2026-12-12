@@ -186,6 +186,87 @@ public static partial class BrowserExports
     }
 
     [JSExport]
+    public static async Task<string> StartSnapshotLinux(string imageJsonUrl, string exe, string argsJson, int restoreToken)
+    {
+        if (string.IsNullOrWhiteSpace(imageJsonUrl) || string.IsNullOrWhiteSpace(exe) || restoreToken < 0)
+            return Json(false, error: "Invalid snapshot Linux launch arguments.");
+        if (GetSession() != null) return Json(false, error: "A session is already active.");
+        PodishContext? context = null;
+        try
+        {
+            using var document = JsonDocument.Parse(argsJson);
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+                throw new ArgumentException("argsJson must be an array of strings.");
+            var args = document.RootElement.EnumerateArray().Select(item => item.GetString() ??
+                throw new ArgumentException("argsJson must be an array of strings.")).ToArray();
+            var controller = new BrowserCheckpointController();
+            OverlayCheckpoint? restoring = null;
+            OverlayCheckpointRestore? restored = null;
+            var factory = BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl,
+                checkpoint: () => restoring, restored: value => restored = value, requireAarch64: true);
+            context = new PodishContext(new PodishContextOptions
+            { WorkDir = Path.Combine(Environment.CurrentDirectory, ".browserwasm"), LogLevel = "warn" });
+            context.SetLogObserver(EmitManagedLog);
+            var spec = new PodishRunSpec
+            {
+                Name = "browser-snapshot-linux", Hostname = "browser-snapshot-linux", Rootfs = imageJsonUrl,
+                Exe = exe, ExeArgs = args, NetworkMode = NetworkMode.Host,
+                BrowserCheckpoint = controller,
+                BrowserRestore = restoreToken == 0 ? null : () => new BrowserOpfsStagingStream(restoreToken, FileAccess.Read, leaveOpen: true),
+                BrowserCheckpointRoot = (runtime, saved) =>
+                {
+                    restoring = saved; restored = null;
+                    var root = factory(runtime);
+                    return (root, restored);
+                }
+            };
+            var session = await context.StartWithRootFileSystemAsync(spec, factory, "browserwasm", imageJsonUrl);
+            var state = new BrowserSessionState(context, session) { Checkpoint = controller };
+            state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventControl, payload =>
+            {
+                if (!payload.IsEmpty && payload[0] == ControlStopSession)
+                { state.StopRequested = true; session.ForceStop(); }
+            });
+            lock (Sync) { _session = state; }
+            return Json(true, containerId: session.ContainerId, imageRef: session.ImageRef);
+        }
+        catch (Exception ex) { context?.Dispose(); return Json(false, error: ex.ToString()); }
+    }
+
+    [JSExport]
+    public static async Task<string> WaitSnapshotReady()
+    {
+        var controller = GetSession()?.Checkpoint;
+        if (controller == null) return Json(false, error: "Current session does not support snapshots.");
+        try { await controller.WaitReadyAsync(); return Json(true); }
+        catch (Exception ex) { return Json(false, error: ex.ToString()); }
+    }
+
+    [JSExport]
+    public static async Task<string> CaptureSnapshot(int token)
+    {
+        if (token <= 0) return Json(false, error: "Invalid snapshot staging token.");
+        var controller = GetSession()?.Checkpoint;
+        if (controller == null) return Json(false, error: "Current session does not support snapshots.");
+        try
+        {
+            using var output = new BrowserOpfsStagingStream(token, FileAccess.Write, leaveOpen: true, maxLength: 512L * 1024 * 1024);
+            await controller.CaptureAsync(output);
+            return Json(true);
+        }
+        catch (Exception ex) { return Json(false, error: ex.ToString()); }
+    }
+
+    [JSExport]
+    public static string FinishSnapshot(bool commit)
+    {
+        var controller = GetSession()?.Checkpoint;
+        if (controller == null) return Json(false, error: "Current session does not support snapshots.");
+        try { controller.Finish(commit); return Json(true); }
+        catch (Exception ex) { return Json(false, error: ex.ToString()); }
+    }
+
+    [JSExport]
     public static Task<string> StartStoredImageShell(string imageJsonUrl, int rows = 24, int cols = 80) =>
         StartStoredImage(imageJsonUrl, rows, cols, android: false);
 
@@ -593,6 +674,7 @@ public static partial class BrowserExports
     {
         try
         {
+            session.Checkpoint?.AbortIfFrozen();
             session.Session.ForceStop();
             await session.Session.WaitAsync();
         }
@@ -801,6 +883,7 @@ public static partial class BrowserExports
         private readonly Lock _outputLock = new();
         private readonly Queue<(int EventType, byte[] Payload)> _pendingOutputPackets = [];
 
+        public BrowserCheckpointController? Checkpoint { get; init; }
         public PodishContext Context { get; } = context;
         public BrowserOpfsVolume? DataVolume { get; } = dataVolume;
         public PodishContainerSession Session { get; } = session;

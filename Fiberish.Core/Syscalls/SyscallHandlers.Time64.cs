@@ -12,11 +12,11 @@ public partial class SyscallManager
     private const int ITIMER_PROF = 2;
     private const int USEC_PER_SEC = 1_000_000;
 
-    private static long AbsoluteClockDelayMs(int clockId, long absoluteMs)
+    private static long AbsoluteClockDelayMs(KernelScheduler scheduler, int clockId, long absoluteMs)
     {
         var nowMs = clockId == LinuxConstants.CLOCK_REALTIME
             ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-            : MonotonicClock.Milliseconds;
+            : scheduler.GuestMonotonicMilliseconds;
         var delay = absoluteMs - nowMs;
         return delay < 0 ? 0 : delay;
     }
@@ -132,25 +132,56 @@ public partial class SyscallManager
         return engine.CopyToUser(ptr, buf);
     }
 
+    private static void CancelProcessTimer(Timer? timer)
+    {
+        if (timer == null) return;
+        timer.Cancel();
+        // A cancelled wheel entry can remain in a distant bucket. Release its
+        // process-capturing closure now rather than retaining the dead process.
+        timer.Callback = null;
+    }
+
+    // Only called after the last live thread exits. Interval timers belong to
+    // the process, so a leader exiting while siblings remain must not cancel them.
+    internal static void CancelExitedProcessTimers(Process proc)
+    {
+        CancelProcessTimer(proc.AlarmTimer);
+        proc.AlarmTimer = null;
+        proc.ItimerRealIntervalMs = 0;
+        foreach (var timer in proc.PosixTimers.Values)
+        {
+            CancelProcessTimer(timer.ActiveTimer);
+            timer.ActiveTimer = null;
+        }
+        proc.PosixTimers.Clear();
+        Array.Clear(proc.CpuItimers);
+    }
+
     private static void ArmItimerReal(Process proc, KernelScheduler scheduler, long firstMs, long intervalMs)
     {
-        proc.AlarmTimer?.Cancel();
+        CancelProcessTimer(proc.AlarmTimer);
         proc.AlarmTimer = null;
         proc.ItimerRealIntervalMs = intervalMs;
 
         if (firstMs <= 0) return;
 
+        Timer? current = null;
         void Fire()
         {
+            // A stale callback must not signal a reused PID or replace a newer
+            // alarm, even if cancellation coincides with callback delivery.
+            if (!ReferenceEquals(proc.AlarmTimer, current) || proc.State is ProcessState.Zombie or ProcessState.Dead)
+                return;
             scheduler.SignalProcess(proc.TGID, LinuxConstants.SIGALRM);
-
+            if (!ReferenceEquals(proc.AlarmTimer, current) || proc.State is ProcessState.Zombie or ProcessState.Dead)
+                return;
             if (proc.ItimerRealIntervalMs > 0)
-                proc.AlarmTimer = scheduler.ScheduleTimer(proc.ItimerRealIntervalMs, Fire);
+                proc.AlarmTimer = current = scheduler.ScheduleTimer(proc.ItimerRealIntervalMs, Fire);
             else
                 proc.AlarmTimer = null;
         }
 
-        proc.AlarmTimer = scheduler.ScheduleTimer(firstMs, Fire);
+        proc.AlarmTimer = current = scheduler.ScheduleTimer(firstMs, Fire);
     }
 
 #pragma warning disable CS1998 // Async method lacks await operators
@@ -459,7 +490,7 @@ public partial class SyscallManager
 
             var targetDelayMs = (long)valueMs;
             if ((flags & 1) != 0) // TIMER_ABSTIME
-                targetDelayMs = AbsoluteClockDelayMs(timer.ClockId, (long)valueMs);
+                targetDelayMs = AbsoluteClockDelayMs(scheduler, timer.ClockId, (long)valueMs);
 
             if (targetDelayMs == 0 && valueMs > 0) targetDelayMs = 1; // Fire ASAP
 
@@ -523,7 +554,7 @@ public partial class SyscallManager
             // TIMER_ABSTIME (1): valueMs is an absolute CLOCK_REALTIME/MONOTONIC value.
             var targetDelayMs = (long)valueMs;
             if ((flags & 1) != 0)
-                targetDelayMs = AbsoluteClockDelayMs(timer.ClockId, (long)valueMs);
+                targetDelayMs = AbsoluteClockDelayMs(scheduler, timer.ClockId, (long)valueMs);
 
             if (targetDelayMs == 0 && valueMs > 0) targetDelayMs = 1; // Fire ASAP
 
@@ -662,7 +693,8 @@ public partial class SyscallManager
         var intervalMs = (ulong)(intervalSec * 1000 + intervalNsec / 1000000);
         var valueMs = (ulong)(valueSec * 1000 + valueNsec / 1000000);
 
-        timerFd.SetTime(task, (long)intervalMs, (long)valueMs, isAbsolute);
+        timerFd.SetTime(task, (long)intervalMs, (long)valueMs, isAbsolute,
+            (flags & LinuxConstants.TFD_TIMER_CANCEL_ON_SET) != 0);
 
         return 0;
     }

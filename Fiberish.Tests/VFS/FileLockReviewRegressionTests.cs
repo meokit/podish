@@ -8,6 +8,102 @@ namespace Fiberish.Tests.VFS;
 
 public class FileLockReviewRegressionTests
 {
+    [Fact]
+    public async Task CheckpointRestoresRecordAndFlockOwnersAndCloseReleases()
+    {
+        var sourceRuntime = new TestRuntimeFactory();
+        var targetRuntime = new TestRuntimeFactory();
+        var sourceProcess = sourceRuntime.CreateOwnedProcess(100);
+        var sourceSecond = sourceRuntime.CreateOwnedProcess(200);
+        var targetProcess = targetRuntime.CreateOwnedProcess(100);
+        var targetSecond = targetRuntime.CreateOwnedProcess(200);
+        var sourceDentry = CreateOverlay(CreateLower()).Root.Inode!.Lookup("file")!;
+        var targetDentry = CreateOverlay(CreateLower()).Root.Inode!.Lookup("file")!;
+        using var sourceFile = new LinuxFile(sourceDentry, FileFlags.O_RDWR, null);
+        var targetFile = new LinuxFile(targetDentry, FileFlags.O_RDWR, null);
+        using var contender = new LinuxFile(targetDentry, FileFlags.O_RDWR, null);
+        var source = sourceDentry.Inode!.GetOrCreateFileLockState();
+        Assert.Equal(0, await source.SetLockAsync(sourceProcess, 100, FileLockState.F_WRLCK, 0, 9, false, null));
+        Assert.Equal(0, await source.SetLockAsync(sourceFile, -1, FileLockState.F_RDLCK, 20, 29, false, null));
+        Assert.Equal(0, await source.SetLockAsync(sourceSecond, 200, FileLockState.F_RDLCK, 20, 29, false, null));
+        Assert.Equal(0, await source.FlockAsync(sourceFile, null, LinuxConstants.LOCK_EX));
+        var image = source.CaptureCheckpoint(process => process.TGID, file =>
+        {
+            Assert.Same(sourceFile, file);
+            return 0;
+        });
+        image = System.Text.Json.JsonSerializer.Deserialize<FileLockCheckpoint>(System.Text.Json.JsonSerializer.Serialize(image))!;
+        var restored = targetDentry.Inode!.GetOrCreateFileLockState();
+        restored.RestoreCheckpoint(image, id => id == 100 ? targetProcess : id == 200 ? targetSecond : null,
+            id => id == 0 ? targetFile : null);
+        var firstConflict = restored.GetLock(new object(), FileLockState.F_WRLCK, 20, 29);
+        Assert.True(firstConflict.HasConflict);
+        Assert.Equal(-1, firstConflict.Pid); // original record insertion order
+        Assert.True(restored.GetLock(new object(), FileLockState.F_RDLCK, 0, 9).HasConflict);
+        Assert.Equal(-(int)Errno.EAGAIN, await restored.FlockAsync(contender, null, LinuxConstants.LOCK_SH | LinuxConstants.LOCK_NB));
+        targetDentry.Inode.ReleasePosixLocks(targetProcess);
+        Assert.False(restored.GetLock(new object(), FileLockState.F_RDLCK, 0, 9).HasConflict);
+        targetFile.Close();
+        var secondConflict = restored.GetLock(new object(), FileLockState.F_WRLCK, 20, 29);
+        Assert.True(secondConflict.HasConflict);
+        Assert.Equal(200, secondConflict.Pid);
+        Assert.Equal(0, await restored.FlockAsync(contender, null, LinuxConstants.LOCK_EX | LinuxConstants.LOCK_NB));
+        targetDentry.Inode.ReleasePosixLocks(targetSecond);
+        Assert.False(restored.GetLock(new object(), FileLockState.F_WRLCK, 20, 29).HasConflict);
+    }
+
+    [Fact]
+    public async Task CheckpointRestoresMultipleSharedFlocksIndependently()
+    {
+        var sourceDentry = CreateOverlay(CreateLower()).Root.Inode!.Lookup("file")!;
+        var targetDentry = CreateOverlay(CreateLower()).Root.Inode!.Lookup("file")!;
+        using var sourceFirst = new LinuxFile(sourceDentry, FileFlags.O_RDWR, null);
+        using var sourceSecond = new LinuxFile(sourceDentry, FileFlags.O_RDWR, null);
+        var targetFirst = new LinuxFile(targetDentry, FileFlags.O_RDWR, null);
+        var targetSecond = new LinuxFile(targetDentry, FileFlags.O_RDWR, null);
+        using var contender = new LinuxFile(targetDentry, FileFlags.O_RDWR, null);
+        var original = sourceDentry.Inode!.GetOrCreateFileLockState();
+        Assert.Equal(0, await original.FlockAsync(sourceFirst, null, LinuxConstants.LOCK_SH));
+        Assert.Equal(0, await original.FlockAsync(sourceSecond, null, LinuxConstants.LOCK_SH));
+        var state = original.CaptureCheckpoint(_ => throw new InvalidOperationException(),
+            file => ReferenceEquals(file, sourceFirst) ? 0 : ReferenceEquals(file, sourceSecond) ? 1 : -1);
+        var restored = targetDentry.Inode!.GetOrCreateFileLockState();
+        restored.RestoreCheckpoint(state, _ => null, id => id == 0 ? targetFirst : id == 1 ? targetSecond : null);
+        Assert.Equal(-(int)Errno.EAGAIN, await restored.FlockAsync(contender, null, LinuxConstants.LOCK_EX | LinuxConstants.LOCK_NB));
+        targetFirst.Close();
+        Assert.Equal(-(int)Errno.EAGAIN, await restored.FlockAsync(contender, null, LinuxConstants.LOCK_EX | LinuxConstants.LOCK_NB));
+        targetSecond.Close();
+        Assert.Equal(0, await restored.FlockAsync(contender, null, LinuxConstants.LOCK_EX | LinuxConstants.LOCK_NB));
+    }
+
+    [Fact]
+    public async Task CheckpointRejectsActiveWaitersAndMalformedConflicts()
+    {
+        var runtime = new TestRuntimeFactory();
+        using var cpu = runtime.CreateEngine();
+        using var scheduler = new KernelScheduler();
+        var owner = runtime.CreateOwnedProcess(100);
+        var waiterProcess = runtime.CreateOwnedProcess(200);
+        var waiter = new FiberTask(200, waiterProcess, cpu, scheduler);
+        var state = new FileLockState();
+        Assert.Equal(0, await state.SetLockAsync(owner, 100, FileLockState.F_WRLCK, 0, 9, false, null));
+        var blocked = state.SetLockAsync(waiterProcess, 200, FileLockState.F_WRLCK, 0, 9, true, waiter).AsTask();
+        Assert.False(blocked.IsCompleted);
+        Assert.Throws<NotSupportedException>(() => state.CaptureCheckpoint(p => p.TGID, _ => 0));
+        state.ReleasePosixLocks(owner);
+        var drain = typeof(KernelScheduler).GetMethod("DrainEvents", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        for (var i = 0; i < 50 && !blocked.IsCompleted; i++)
+        {
+            drain.Invoke(scheduler, null);
+            await Task.Delay(1);
+        }
+        Assert.Equal(0, await blocked);
+        var bad = new FileLockCheckpoint { Records = [
+            new() { OwnerKind = "posix", OwnerId = 100, Pid = 100, Start = 0, End = 9, Type = FileLockState.F_WRLCK },
+            new() { OwnerKind = "posix", OwnerId = 200, Pid = 200, Start = 5, End = 15, Type = FileLockState.F_RDLCK }] };
+        Assert.Throws<InvalidDataException>(() => FileLockState.ValidateCheckpoint(bad));
+    }
+
     // Review #5: data copy-up must not change the identity used by any lock flavor.
     [Theory]
     [InlineData("flock")]

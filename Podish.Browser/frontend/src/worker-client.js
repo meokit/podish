@@ -626,7 +626,7 @@ export function createPodishWorkerClient() {
         if (!entry) return
         pending.delete(message.id)
         if (message.ok) entry.resolve(message.result)
-        else entry.reject(new Error(message.error ?? 'Worker invocation failed.'))
+        else entry.reject(Object.assign(new Error(message.error ?? 'Worker invocation failed.'), {code: message.code}))
     })
 
     async function prepareImageCache(imageUrl) {
@@ -660,7 +660,7 @@ export function createPodishWorkerClient() {
 
     async function invoke(method, args = [], transfer = []) {
         await ready
-        if (['StartStoredImageShell', 'StartPersistentStoredImageShell', 'StartAndroidDesktop', 'StartAndroidDesktopWithAngleWebGpuProbe',
+        if (['StartSnapshotLinux', 'StartStoredImageShell', 'StartPersistentStoredImageShell', 'StartAndroidDesktop', 'StartAndroidDesktopWithAngleWebGpuProbe',
             'StartAndroidDesktopWithWebGpu', 'StartAndroidDevice', 'StartAndroidDeviceWithWebGpu'].includes(method))
             await prepareImageCache(args[0])
         if (terminated) throw new Error('Session stopped.')
@@ -1034,6 +1034,9 @@ export function createPodishWorkerClient() {
     const client = {
         ready,
         invoke,
+        startSnapshotLinux: (image, executable, args, snapshotId) => invoke('StartSnapshotLinux', [image, executable, args, snapshotId]),
+        waitSnapshotReady: () => invoke('WaitSnapshotReady'),
+        saveSnapshot: (sessionId, requestId, name) => invoke('SaveSnapshot', [sessionId, requestId, name]),
         exportDataVolume,
         importDataVolumeFile,
         attachDesktop(canvas, hardwareDisplay = false) {

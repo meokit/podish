@@ -22,6 +22,62 @@ public class AsyncWaitQueue
     internal bool Urgent => _urgent;
     private PollNotificationQueue? _pollNotifications;
 
+    internal bool HasCheckpointWaiters
+    {
+        get
+        {
+            AssertSchedulerThread();
+            lock (_gate)
+                return _waiters.Any(waiter => !EpollCheckpointRegistrations.Includes(waiter.EpollOwner, waiter.PollTask)) ||
+                    _pollNotifications?.HasCheckpointWork == true;
+        }
+    }
+
+    internal bool HasCheckpointWaitersExcept(IReadOnlySet<FiberTask>? approved)
+    {
+        AssertSchedulerThread();
+        lock (_gate)
+            return _waiters.Where(waiter => waiter.Context != null && approved?.Contains(waiter.Context) == true)
+                    .GroupBy(waiter => waiter.Context).Any(group => group.Count() > 1) ||
+                _waiters.Any(waiter => !EpollCheckpointRegistrations.Includes(waiter.EpollOwner, waiter.PollTask) &&
+                (waiter.Context == null || approved == null || !approved.Contains(waiter.Context))) ||
+                _pollNotifications?.HasCheckpointWork == true;
+    }
+
+    internal void ValidateExclusivePipeReaderQueue()
+    {
+        lock (_gate)
+            if (_pollNotifications?.HasCheckpointWork == true || _waiters.Any(waiter => !waiter.PipeReader))
+                throw new InvalidDataException("Mixed pipe readiness waiters cannot be restored.");
+    }
+
+    internal int CheckpointPipeReaderOrdinal(FiberTask task)
+    {
+        lock (_gate)
+        {
+            if (_pollNotifications?.HasCheckpointWork == true || _waiters.Any(waiter => !waiter.PipeReader))
+                throw new NotSupportedException("Mixed pipe readiness waiters cannot be checkpointed.");
+            var index = _waiters.FindIndex(waiter => ReferenceEquals(waiter.PollTask, task));
+            if (index < 0 || _waiters.Count(waiter => ReferenceEquals(waiter.PollTask, task)) != 1)
+                throw new CheckpointNotQuiescentException("Pipe reader registration changed.");
+            return index;
+        }
+    }
+
+    internal int CheckpointPipeReaderCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var count = _waiters.Count(waiter => waiter.PipeReader);
+                if (count != 0 && (_waiters.Count != count || _pollNotifications?.HasCheckpointWork == true))
+                    throw new NotSupportedException("Mixed pipe readiness waiters cannot be checkpointed.");
+                return count;
+            }
+        }
+    }
+
     internal IDisposable SubscribePoll(IReadyDispatcher dispatcher, Func<short, bool> notify,
         short interests, bool exclusive)
     {
@@ -174,7 +230,7 @@ public class AsyncWaitQueue
 
             var id = ++_nextWaiterId;
             var requiredSignalSequence = wakeImmediatelyIfSignaled ? 0 : _signalSequence + 1;
-            _waiters.Add(new WaiterEntry(id, continuation, context, token, scheduler, requiredSignalSequence, completeInline));
+            _waiters.Add(new WaiterEntry(id, continuation, context, token, scheduler, requiredSignalSequence, completeInline, EpollCheckpointRegistrations.RegisteringOwner, EpollCheckpointRegistrations.RegisteringPollTask, EpollCheckpointRegistrations.RegisteringPipeRead));
             return new WaitRegistration(this, id);
         }
     }
@@ -257,8 +313,11 @@ public class AsyncWaitQueue
     private readonly struct WaiterEntry
     {
         public WaiterEntry(long id, Action continuation, FiberTask? context, FiberTask.WaitToken? token,
-            KernelScheduler scheduler, long requiredSignalSequence, bool completeInline)
+            KernelScheduler scheduler, long requiredSignalSequence, bool completeInline, EpollInode? epollOwner, FiberTask? pollTask, bool pipeReader)
         {
+            EpollOwner = epollOwner;
+            PollTask = pollTask;
+            PipeReader = pipeReader;
             Id = id;
             Continuation = continuation;
             Context = context;
@@ -268,6 +327,9 @@ public class AsyncWaitQueue
             CompleteInline = completeInline;
         }
 
+        internal EpollInode? EpollOwner { get; }
+        internal FiberTask? PollTask { get; }
+        internal bool PipeReader { get; }
         public long Id { get; }
         public Action Continuation { get; }
         public FiberTask? Context { get; }

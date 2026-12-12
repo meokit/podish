@@ -66,7 +66,9 @@ internal sealed class PrivateEgressStream : IPrivateEgressStream
     public IPEndPoint GuestRemoteEndPoint { get; }
     public IPEndPoint HostRemoteEndPoint { get; }
 
-    public bool IsConnectSettled => Volatile.Read(ref _connectSettled) != 0;
+    // 0 = pending, 1 = a callback is publishing the result, 2 = published.
+    public bool IsConnectPending => Volatile.Read(ref _connectSettled) == 0;
+    public bool IsConnectSettled => Volatile.Read(ref _connectSettled) == 2;
     public bool IsConnected => Volatile.Read(ref _connectState) == StateConnected;
 
     /// <summary>Positive errno recorded when the host connect failed, otherwise 0.</summary>
@@ -151,7 +153,7 @@ internal sealed class PrivateEgressStream : IPrivateEgressStream
 
     private void CompleteConnect(SocketError error)
     {
-        if (Interlocked.Exchange(ref _connectSettled, 1) != 0) return;
+        if (Interlocked.CompareExchange(ref _connectSettled, 1, 0) != 0) return;
 
         var args = Interlocked.Exchange(ref _connectArgs, null);
         if (args != null)
@@ -164,11 +166,13 @@ internal sealed class PrivateEgressStream : IPrivateEgressStream
         if (error is SocketError.Success or SocketError.IsConnected)
         {
             Volatile.Write(ref _connectState, StateConnected);
+            Volatile.Write(ref _connectSettled, 2);
             return;
         }
 
         Volatile.Write(ref _connectErrno, ToPositiveErrno(HostSocketInode.MapHostSocketError(error)));
         Volatile.Write(ref _connectState, StateFailed);
+        Volatile.Write(ref _connectSettled, 2);
     }
 
     /// <summary>
@@ -178,7 +182,7 @@ internal sealed class PrivateEgressStream : IPrivateEgressStream
     /// </summary>
     public void SettleFromSocket()
     {
-        if (IsConnectSettled) return;
+        if (!IsConnectPending) return;
 
         SocketError error;
         try

@@ -6,6 +6,9 @@
 #include "direct-hal-abi.h"
 #include <stddef.h>
 #include <stdint.h>
+#ifdef PODISH_VK_CHECKPOINT_PRESENT
+#include <string.h>
+#endif
 #include <vulkan/vulkan.h>
 extern void* dlopen(const char*, int);
 extern void* dlsym(void*, const char*);
@@ -82,6 +85,76 @@ static int configure_property(void) {
     line("PASS: real Bionic property area selects fixture HAL");
     return 0;
 }
+#ifdef PODISH_VK_CHECKPOINT_PRESENT
+// The native-buffer fixture has completed a real Vulkan-to-Wayland frame and
+// retired its temporary buffers. Keep the stock-loader instance/device alive
+// across the checkpoint, then repeat the same presentation with fresh objects.
+static int checkpoint_present_restore(void* loader, VkInstance instance, VkDevice device) {
+    LOAD(vkDeviceWaitIdle);
+    LOAD(vkDestroyDevice);
+    LOAD(vkDestroyInstance);
+    LOAD(vkCreateInstance);
+    LOAD(vkEnumeratePhysicalDevices);
+    LOAD(vkGetPhysicalDeviceQueueFamilyProperties);
+    LOAD(vkCreateDevice);
+#ifndef PODISH_VK_CHECKPOINT_ACTIVE_PRESENT
+    int fd = open("/sys/podish/checkpoint", 2);
+    CHECK(fd >= 0 && write(fd, "1\n", 2) == 2);
+    for (;;) {
+        char state[16] = {0};
+        CHECK(lseek(fd, 0, SEEK_SET) == 0);
+        ssize_t n = read(fd, state, sizeof(state));
+        if (n == 5 && !memcmp(state, "idle\n", 5))
+            break;
+        if (n != 8 || memcmp(state, "pending\n", 8)) {
+            line("FAIL: checkpoint request rejected");
+            line(state);
+            return 1;
+        }
+        usleep(10000);
+    }
+    close(fd);
+#endif
+    CHECK(vkDeviceWaitIdle(device) == VK_ERROR_DEVICE_LOST);
+    line("PASS: restored stock Android Vulkan device reports VK_ERROR_DEVICE_LOST");
+    vkDestroyDevice(device, NULL);
+    vkDestroyInstance(instance, NULL);
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_0};
+    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkInstance fresh = NULL;
+    CHECK(vkCreateInstance(&ci, NULL, &fresh) == VK_SUCCESS && fresh);
+    uint32_t count = 1;
+    VkPhysicalDevice physical = NULL;
+    CHECK(vkEnumeratePhysicalDevices(fresh, &count, &physical) == VK_SUCCESS && count == 1);
+    VkQueueFamilyProperties families[32];
+    count = 32;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families);
+    uint32_t family = 0;
+    while (family < count && !(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+        family++;
+    CHECK(family < count);
+    float priority = 1;
+    VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                  .queueFamilyIndex = family,
+                                  .queueCount = 1,
+                                  .pQueuePriorities = &priority};
+    const char* extensions[] = {"VK_KHR_swapchain"};
+    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                             .queueCreateInfoCount = 1,
+                             .pQueueCreateInfos = &qi,
+                             .enabledExtensionCount = 1,
+                             .ppEnabledExtensionNames = extensions};
+    VkDevice replacement = NULL;
+    CHECK(vkCreateDevice(physical, &di, NULL, &replacement) == VK_SUCCESS && replacement);
+    CHECK(stock_native_gralloc(loader, replacement, family) == 0);
+    CHECK(vkDeviceWaitIdle(replacement) == VK_SUCCESS);
+    vkDestroyDevice(replacement, NULL);
+    vkDestroyInstance(fresh, NULL);
+    line("PASS: restored stock Android Vulkan native-buffer Wayland presentation recreated");
+    return 0;
+}
+#endif
+
 int main(void) {
     CHECK(configure_property() == 0);
     void* log = dlopen("liblog.so", 2);
@@ -331,6 +404,9 @@ int main(void) {
     CHECK(vkGetDeviceProcAddr(device, "vkCreateSwapchainKHR") && vkGetDeviceProcAddr(device, "vkAcquireNextImageKHR") &&
           vkGetDeviceProcAddr(device, "vkQueuePresentKHR"));
     CHECK(stock_native_gralloc(loader, device, family) == 0);
+#ifdef PODISH_VK_CHECKPOINT_PRESENT
+    return checkpoint_present_restore(loader, instance, device);
+#endif
 #endif
     int gpuResult = stock_gpu(loader, physical, device, family, instanceFd);
 #ifdef PODISH_VK_STOCK_WINDOW

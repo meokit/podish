@@ -8,6 +8,7 @@ internal enum WaylandDisplayIngressKind
 {
     Input,
     BufferConsumed,
+    SurfaceReady,
     PhysicalPresentation,
     WindowClosed,
     VSyncTick
@@ -18,11 +19,13 @@ internal readonly record struct WaylandDisplayIngressEvent(
     DisplayInputEvent InputEvent = default,
     ulong LeaseToken = 0,
     uint Timestamp = 0,
-    ulong FrameSequence = 0);
+    ulong FrameSequence = 0,
+    ulong SceneSurfaceId = 0);
 
 internal enum WaylandDisplayCommandKind
 {
     PresentSurface,
+    RestoreSurface,
     PresentGpuSurface,
     UpdateSurfaceBounds,
     UpdateSurfaceMapping,
@@ -54,7 +57,8 @@ internal readonly record struct WaylandDisplayCommand(
     WaylandSceneLayer Layer = WaylandSceneLayer.Window,
     ulong FrameSequence = 0,
     WaylandGpuFrame GpuFrame = default,
-    WaylandSurfaceMapping? Mapping = null)
+    WaylandSurfaceMapping? Mapping = null,
+    WaylandPresenterSurfaceCheckpoint? RestoredSurface = null)
 {
     public LinuxFile? SharedMemoryFile => Kind switch
     {

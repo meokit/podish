@@ -137,11 +137,17 @@ export async function resetDataVolume(id) {
     }
 }
 
-async function openFileHandle(file) {
+export async function openStagingFileHandle(file) {
     const access = await file.createSyncAccessHandle();
     const token = nextToken++;
     staging.set(token, access);
     return token;
+}
+
+export function flushStagingFile(token) {
+    const access = staging.get(token);
+    if (!access) throw new Error('Invalid staging token');
+    access.flush();
 }
 
 // Backups and upload staging are separate ephemeral OPFS files.
@@ -151,7 +157,7 @@ export async function createVolumeExport(gzip) {
     const name = crypto.randomUUID() + (gzip ? '.tar.gz' : '.tar');
     try {
         const file = await directory.getFileHandle(name, {create: true});
-        return {name, token: await openFileHandle(file)};
+        return {name, token: await openStagingFileHandle(file)};
     } catch (error) {
         await directory.removeEntry(name).catch(() => {});
         throw error;
@@ -169,7 +175,7 @@ export async function openVolumeUpload(name) {
         throw new Error('Invalid upload staging token');
     const root = await navigator.storage.getDirectory();
     const directory = await root.getDirectoryHandle('podish-data-uploads-v1');
-    return openFileHandle(await directory.getFileHandle(name));
+    return openStagingFileHandle(await directory.getFileHandle(name));
 }
 
 export function closeDataVolume(token) {

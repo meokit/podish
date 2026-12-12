@@ -39,6 +39,7 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
     private readonly bool _icmp;
     private readonly Lock _edgeWaitGate = new();
     private readonly List<PollingWaitRegistration> _edgeRegistrations = [];
+    private int _checkpointWaitRegistrations;
     private readonly HashSet<uint> _multicastGroups = [];
     private int _backlog;
     private IPEndPoint? _boundEndPoint;
@@ -72,6 +73,9 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
     private int _egressDrainCursor;
     private uint _socketMark;
     private bool _egressErrorLatched;
+    private bool _checkpointExternalStreamLost;
+    private bool _checkpointLostPendingConnect;
+    private bool _checkpointExternalDatagramLost;
     // A raw-IP smoltcp stream can transition from SYN_SENT to CLOSED before
     // epoll wakes the caller. Retain that outcome until Linux SO_ERROR or the
     // first I/O consumes it; CLOSED is not evidence of a connected stream.
@@ -170,6 +174,11 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
 
         if (_socketType != SocketType.Stream)
             return -(int)Errno.EDESTADDRREQ;
+        if (_checkpointExternalStreamLost)
+        {
+            if ((flags & LinuxConstants.MSG_NOSIGNAL) == 0) task.PostSignal((int)Signal.SIGPIPE);
+            return -(int)Errno.EPIPE;
+        }
         if (_egressStream != null)
             return await SendEgressAsync(file, task, buffer, flags);
         if (_stream == null)
@@ -243,6 +252,7 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
 
         if (_socketType != SocketType.Stream)
             return -(int)Errno.ENOTCONN;
+        if (_checkpointExternalStreamLost) return 0;
         if (_egressStream != null)
             return await RecvEgressAsync(file, task, buffer, flags, recvLen);
         if (_stream == null)
@@ -426,6 +436,11 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
     private async ValueTask<int> WriteVStreamAsync(Engine engine, LinuxFile file, FiberTask task,
         ArraySegment<Iovec> iovs, long totalLength, int flags)
     {
+        if (_checkpointExternalStreamLost)
+        {
+            if ((flags & LinuxConstants.MSG_NOSIGNAL) == 0) task.PostSignal((int)Signal.SIGPIPE);
+            return -(int)Errno.EPIPE;
+        }
         if (_stream == null)
             return -(int)Errno.ENOTCONN;
         if (_shutdownWrite)
@@ -687,6 +702,7 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
 
     public SocketAddressResult GetPeerName(LinuxFile file, FiberTask task)
     {
+        if (_checkpointLostPendingConnect) return new SocketAddressResult(Rc: -(int)Errno.ENOTCONN);
         var ep = RemoteEndPoint;
         if (ep == null) return new SocketAddressResult(Rc: -(int)Errno.ENOTCONN);
         return new SocketAddressResult(FormatSocketEndPoint(ep));
@@ -699,6 +715,12 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
             return -(int)Errno.EINVAL;
         if (_socketType != SocketType.Stream)
             return _connectedDatagramPeer != null ? 0 : -(int)Errno.ENOTCONN;
+        if (_checkpointExternalStreamLost)
+        {
+            if (how is 0 or 2) _shutdownRead = true;
+            if (how is 1 or 2) _shutdownWrite = true;
+            return 0;
+        }
         if (_egressStream != null)
             return ShutdownEgress(how);
         if (_stream == null)
@@ -1168,6 +1190,7 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
 
     private async ValueTask<int> ConnectAsyncImpl(LinuxFile file, FiberTask task, IPEndPoint endpoint)
     {
+        if (_checkpointExternalStreamLost) return -(int)(_checkpointLostPendingConnect ? Errno.ECONNRESET : Errno.EISCONN);
         var routeRc = ResolveOutbound(endpoint.Address, out var egressRoute);
         if (routeRc != 0) return routeRc;
 
@@ -1497,8 +1520,15 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
     private short PollEventsWithoutDrive(short events)
     {
         short revents = 0;
+        if (_checkpointExternalStreamLost)
+        {
+            revents = (short)(PollEvents.POLLHUP | (events & (PollEvents.POLLIN | PollEvents.POLLOUT | PollEvents.POLLRDHUP)));
+            if (_socketError != 0) revents |= PollEvents.POLLERR;
+            return revents;
+        }
         if (_udp != null || _egressDatagrams.Count > 0)
         {
+            if (_socketError != 0) revents |= PollEvents.POLLERR;
             if ((events & PollEvents.POLLIN) != 0 && HasReadableDatagram())
                 revents |= PollEvents.POLLIN;
             if ((events & PollEvents.POLLOUT) != 0 && HasWritableDatagram())
@@ -2283,23 +2313,31 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
         private readonly NetstackSocketInode _inode;
         private readonly short _mask;
         private readonly KernelScheduler _scheduler;
+        private readonly Func<bool>? _readinessGate;
+        internal readonly EpollInode? CheckpointOwner;
+        internal readonly FiberTask? CheckpointPollTask;
         private bool _disposed;
         private short _lastObservedEvents;
 
         public PollingWaitRegistration(NetstackSocketInode inode, LinuxFile file, KernelScheduler scheduler,
-            Action callback, short events, bool edgeTriggered)
+            Action callback, short events, bool edgeTriggered, Func<bool>? readinessGate = null)
         {
             _ = file;
             _inode = inode;
             _scheduler = scheduler;
             _callback = callback;
+            _readinessGate = readinessGate;
+            CheckpointOwner = EpollCheckpointRegistrations.RegisteringOwner;
+            CheckpointPollTask = EpollCheckpointRegistrations.RegisteringPollTask;
             _events = events;
             _edgeTriggered = edgeTriggered;
             _mask = (short)(events | PollEvents.POLLERR | PollEvents.POLLHUP);
-            if (edgeTriggered)
+            var initial = edgeTriggered ? (short)(_inode.PollEventsWithoutDrive(_events) & _mask) : (short)0;
+            lock (_inode._edgeWaitGate)
             {
-                var initial = (short)(_inode.PollEventsWithoutDrive(_events) & _mask);
-                lock (_inode._edgeWaitGate)
+                _inode._checkpointWaitRegistrations++;
+                _inode._checkpointReadinessTargets.Add(this);
+                if (edgeTriggered)
                 {
                     _lastObservedEvents = initial;
                     _inode._edgeRegistrations.Add(this);
@@ -2321,12 +2359,11 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
 
             _disposed = true;
             _inode._namespace.UnregisterWaitTarget(_scheduler, this);
-            if (_edgeTriggered)
+            lock (_inode._edgeWaitGate)
             {
-                lock (_inode._edgeWaitGate)
-                {
-                    _inode._edgeRegistrations.Remove(this);
-                }
+                _inode._checkpointWaitRegistrations--;
+                _inode._checkpointReadinessTargets.Remove(this);
+                if (_edgeTriggered) _inode._edgeRegistrations.Remove(this);
             }
         }
 
@@ -2342,6 +2379,8 @@ public sealed partial class NetstackSocketInode : Inode, IDispatcherWaitSource, 
         {
             if (_disposed)
                 return false;
+
+            if (_readinessGate != null && !_readinessGate()) return false;
 
             var current = (short)(_inode.PollEventsWithoutDrive(_events) & _mask);
             if (_edgeTriggered)

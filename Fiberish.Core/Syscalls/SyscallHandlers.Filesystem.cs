@@ -861,6 +861,7 @@ public partial class SyscallManager
         var f = GetIoFD(fd);
         if (f == null || f.OpenedInode == null) return -(int)Errno.EBADF;
         if (f.OpenedInode.Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
+        if (f.OpenedInode is StaleSnapshotInode) return -(int)Errno.EIO;
 
         try
         {
@@ -2038,6 +2039,7 @@ LocResolvedUtimens64:
 
         var f = GetIoFD(fd);
         if (f == null || f.OpenedInode == null) return ValueTask.FromResult(-(int)Errno.EBADF);
+        if (f.OpenedInode is StaleSnapshotInode) return ValueTask.FromResult(-(int)Errno.EIO);
         if (f.OpenedInode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
             return FuseGetdents64(engine, f, fuseDir, fuseTask, bufAddr, count);
 

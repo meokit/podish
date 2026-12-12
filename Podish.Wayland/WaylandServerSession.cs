@@ -9,6 +9,7 @@ public sealed class WaylandServerSession
     private readonly WaylandConnection _connection;
     private readonly WaylandClient _client;
     private readonly ILogger _logger;
+    private bool _restoreStartupPending;
 
     public WaylandServerSession(VirtualDaemonConnection connection, WaylandServer server, ILogger logger)
     {
@@ -38,9 +39,30 @@ public sealed class WaylandServerSession
 
     public WaylandClient Client => _client;
 
+    // Call only from the owning scheduler at a daemon dispatch/ingress boundary.
+    // An outstanding receive that has consumed no bytes is restartable.
+    public WaylandClientCheckpoint CaptureCheckpoint(Func<LinuxFile, int>? captureFile = null,
+        bool allowPresentedSurface = false, bool allowGpuLoss = false)
+    {
+        if (_restoreStartupPending || !_connection.IsCheckpointIdle)
+            throw new CheckpointNotQuiescentException("Wayland session has a partial message, pending descriptors or send.");
+        return _client.CaptureCheckpoint(captureFile, allowPresentedSurface, allowGpuLoss);
+    }
+
+    public void RestoreCheckpoint(WaylandClientCheckpoint checkpoint, Func<int, LinuxFile>? restoreFile = null,
+        bool allowPresentedSurface = false, bool allowGpuLoss = false)
+    {
+        if (!_connection.IsCheckpointIdle)
+            throw new InvalidOperationException("Wayland session is not idle.");
+        _client.RestoreCheckpoint(checkpoint, restoreFile, allowPresentedSurface, allowGpuLoss);
+        _restoreStartupPending = true;
+    }
+
     public async Task RunAsync(Func<ValueTask>? afterDispatch = null)
     {
         _connection.RawConnection.File.Flags &= ~FileFlags.O_NONBLOCK;
+        await _client.ReleaseLostBuffersAfterRestoreAsync();
+        _restoreStartupPending = false;
         _logger.LogDebug("Wayland session entering receive loop");
         while (true)
         {
@@ -74,6 +96,7 @@ public sealed class WaylandServerSession
                 await _client.ProcessMessageAsync(message);
                 if (afterDispatch != null)
                     await afterDispatch();
+                _connection.CompleteMessage();
                 _logger.LogDebugDeferred("Wayland dispatch completed object={ObjectId} interface={Interface} opcode={Opcode} message={Message}",
                     $"{message.Header.ObjectId}{interfaceName}{message.Header.Opcode}{messageName}");
             }

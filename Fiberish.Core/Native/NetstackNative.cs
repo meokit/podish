@@ -305,6 +305,27 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_tcp_stream_close")]
     internal static partial int TcpStreamClose(ulong netnsHandle, ulong socketHandle);
 
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_checkpoint_fresh_empty")]
+    internal static partial int CheckpointFreshEmpty(ulong netnsHandle);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_checkpoint_aggregate")]
+    internal static unsafe partial int CheckpointAggregate(ulong netnsHandle, ulong* listeners, nuint listenerCount,
+        ulong* udp, nuint udpCount, ushort* ports, nuint portCount, out ushort cursor);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_checkpoint_aggregate_reason")]
+    internal static unsafe partial int CheckpointAggregateReason(ulong netnsHandle, ulong* listeners, nuint listenerCount,
+        ulong* udp, nuint udpCount, ushort* ports, nuint portCount);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_netns_checkpoint_install_cursor")]
+    internal static unsafe partial int CheckpointInstallCursor(ulong netnsHandle, ulong* listeners, nuint listenerCount,
+        ulong* udp, nuint udpCount, ushort* ports, nuint portCount, ushort cursor);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tcp_listener_checkpoint_fresh")]
+    internal static partial int TcpListenerCheckpointFresh(ulong netnsHandle, ulong socketHandle);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_tcp_listener_checkpoint_empty")]
+    internal static partial int TcpListenerCheckpointEmpty(ulong netnsHandle, ulong socketHandle);
+
     [LibraryImport(LibName, EntryPoint = "fiber_tcp_listener_accept_pending")]
     internal static partial int TcpListenerAcceptPending(ulong netnsHandle, ulong socketHandle);
 
@@ -332,6 +353,9 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_udp_socket_recv_from")]
     internal static unsafe partial int UdpSocketRecvFrom(ulong netnsHandle, ulong socketHandle, byte* buffer, nuint len,
         out nuint read, out uint ipv4Be, out ushort port);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_udp_socket_checkpoint_empty")]
+    internal static partial int UdpSocketCheckpointEmpty(ulong netnsHandle, ulong socketHandle);
 
     [LibraryImport(LibName, EntryPoint = "fiber_udp_socket_can_read")]
     internal static partial int UdpSocketCanRead(ulong netnsHandle, ulong socketHandle);

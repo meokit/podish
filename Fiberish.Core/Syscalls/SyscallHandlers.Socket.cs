@@ -262,10 +262,8 @@ public partial class SyscallManager
         return -(int)Errno.ENOTSOCK;
     }
 
-    private async ValueTask<int> SysAccept(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        return await SysAccept4(engine, a1, a2, a3, 0, 0, 0);
-    }
+    private ValueTask<int> SysAccept(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6) =>
+        SysAccept4(engine, a1, a2, a3, 0, 0, 0);
 
     private static int ValidateOptionalSockaddrPair(ulong addrPtr, ulong addrLenPtr)
     {
@@ -326,52 +324,65 @@ public partial class SyscallManager
         return -(int)Errno.ENOTSOCK;
     }
 
-    private async ValueTask<int> SysAccept4(Engine engine, uint a1, ulong a2, ulong a3, uint a4, uint a5, uint a6)
+    private ValueTask<int> SysAccept4(Engine engine, uint a1, ulong a2, ulong a3, uint a4, uint a5, uint a6)
     {
-        var task = engine.Owner as FiberTask;
-        if (task == null) return -(int)Errno.EPERM;
+        if (engine.Owner is not FiberTask task) return new ValueTask<int>(-(int)Errno.EPERM);
         var fd = (int)a1;
-        var addrPtr = a2;
-        var addrLenPtr = a3;
         var flags = (int)a4;
-
-        var pairRc = ValidateOptionalSockaddrPair(addrPtr, addrLenPtr);
-        if (pairRc < 0) return pairRc;
-
+        var pairRc = ValidateOptionalSockaddrPair(a2, a3);
+        if (pairRc < 0) return new ValueTask<int>(pairRc);
         var file = GetFD(fd);
-        if (file == null) return -(int)Errno.EBADF;
-        // O_PATH descriptors and open_tree(2) mounts carry no struct file to accept from,
-        // so Linux fails them with EBADF before the socket check.
-        if ((file.Flags & FileFlags.O_PATH) != 0 || file is MountFile) return -(int)Errno.EBADF;
-
-        if (file.TryGetSocketEndpointOps(out var ops))
+        if (file == null || (file.Flags & FileFlags.O_PATH) != 0 || file is MountFile)
+            return new ValueTask<int>(-(int)Errno.EBADF);
+        if (!file.TryGetSocketEndpointOps(out var ops)) return new ValueTask<int>(-(int)Errno.ENOTSOCK);
+        if (file.IoInode is NetstackSocketInode netstack && (file.Flags & FileFlags.O_NONBLOCK) == 0 &&
+            netstack.PrepareCheckpointAcceptWait())
         {
-            var accepted = await ops.AcceptAsync(file, task, flags);
-            if (accepted.Rc != 0 || accepted.Inode == null)
-                return accepted.Rc;
-
-            var fileFlags = FileFlags.O_RDWR;
-            if ((flags & LinuxConstants.SOCK_NONBLOCK) != 0 || (flags & 0x800) != 0) fileFlags |= FileFlags.O_NONBLOCK;
-            if ((flags & LinuxConstants.SOCK_CLOEXEC) != 0 || (flags & 0x80000) != 0) fileFlags |= FileFlags.O_CLOEXEC;
-
-            var dentry = new Dentry($"socket:[{accepted.Inode.Ino}]", accepted.Inode, null, MemfdSuperBlock);
-            var newFile = new LinuxFile(dentry, fileFlags, AnonMount);
-
-            if (addrPtr != 0 && addrLenPtr != 0)
-            {
-                var addrRes = new SocketAddressResult(accepted.PeerEndPoint, accepted.PeerUnixAddressRaw);
-                var writeRc = WriteAnySockaddr(engine, file, addrPtr, addrLenPtr, addrRes);
-                if (writeRc < 0)
-                {
-                    newFile.Close();
-                    return writeRc;
-                }
-            }
-
-            return AllocFD(newFile, task: task);
+            var wait = new CheckpointNetstackAcceptWait(this, task, file, netstack, fd, a2, a3, flags);
+            try { if (task.TryWaitFile(wait, out var pending)) return pending; }
+            catch { wait.Dispose(); throw; }
+            wait.Dispose();
         }
+        if (file.IoInode is UnixSocketInode unix)
+        {
+            var rc = unix.TryCheckpointAccept(out var accepted, out var timeout);
+            if (rc == 0)
+                return new ValueTask<int>(CompleteAcceptedSocket(task, file, flags, a2, a3,
+                    new AcceptedSocketResult(0, accepted, null, accepted!.GetPeerSunPathRaw())));
+            if (rc != -(int)Errno.EAGAIN || (file.Flags & FileFlags.O_NONBLOCK) != 0 || timeout == 0)
+                return new ValueTask<int>(rc);
+            if (timeout < 0 || timeout <= int.MaxValue)
+            {
+                var wait = new CheckpointUnixAcceptWait(task, file, unix, fd, a2, a3, flags, timeout >= 0);
+                if (task.TryWaitFile(wait, out var pending, timeout >= 0 ? (int)timeout : null)) return pending;
+            }
+        }
+        return AwaitAcceptLegacy(task, file, ops, flags, a2, a3);
+    }
 
-        return -(int)Errno.ENOTSOCK;
+    private async ValueTask<int> AwaitAcceptLegacy(FiberTask task, LinuxFile file, ISocketEndpointOps ops,
+        int flags, ulong address, ulong addressLength)
+    {
+        var accepted = await ops.AcceptAsync(file, task, flags);
+        return CompleteAcceptedSocket(task, file, flags, address, addressLength, accepted);
+    }
+
+    private int CompleteAcceptedSocket(FiberTask task, LinuxFile file, int flags, ulong address, ulong addressLength,
+        AcceptedSocketResult accepted)
+    {
+        if (accepted.Rc != 0 || accepted.Inode == null) return accepted.Rc;
+        var fileFlags = FileFlags.O_RDWR;
+        if ((flags & LinuxConstants.SOCK_NONBLOCK) != 0 || (flags & 0x800) != 0) fileFlags |= FileFlags.O_NONBLOCK;
+        if ((flags & LinuxConstants.SOCK_CLOEXEC) != 0 || (flags & 0x80000) != 0) fileFlags |= FileFlags.O_CLOEXEC;
+        var dentry = new Dentry($"socket:[{accepted.Inode.Ino}]", accepted.Inode, null, MemfdSuperBlock);
+        var newFile = new LinuxFile(dentry, fileFlags, AnonMount);
+        if (address != 0 && addressLength != 0)
+        {
+            var addrRes = new SocketAddressResult(accepted.PeerEndPoint, accepted.PeerUnixAddressRaw);
+            var writeRc = WriteAnySockaddr(task.CPU, file, address, addressLength, addrRes);
+            if (writeRc < 0) { newFile.Close(); return writeRc; }
+        }
+        return AllocFD(newFile, task: task);
     }
 
     private async ValueTask<int> SysSend(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
@@ -447,7 +458,14 @@ public partial class SyscallManager
         return -(int)Errno.ENOTSOCK;
     }
 
-    private async ValueTask<int> SysRecvFrom(Engine engine, uint a1, ulong a2, uint a3, uint a4, ulong a5, ulong a6)
+    private ValueTask<int> SysRecvFrom(Engine engine, uint a1, ulong a2, uint a3, uint a4, ulong a5, ulong a6)
+    {
+        if (TryBeginCheckpointUnixRecvFrom(engine, (int)a1, a2, a3, (int)a4, a5, a6, out var pending))
+            return pending;
+        return SysRecvFromLegacy(engine, a1, a2, a3, a4, a5, a6);
+    }
+
+    private async ValueTask<int> SysRecvFromLegacy(Engine engine, uint a1, ulong a2, uint a3, uint a4, ulong a5, ulong a6)
     {
         var task = engine.Owner as FiberTask;
         if (task == null) return -(int)Errno.EPERM;
@@ -628,7 +646,14 @@ public partial class SyscallManager
         return -(int)Errno.ENOTSOCK;
     }
 
-    private async ValueTask<int> SysRecvMsg(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+    private ValueTask<int> SysRecvMsg(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+    {
+        if (TryBeginCheckpointNetlinkReceive(engine, (int)a1, a2, (int)a3, out var result) ||
+            TryBeginCheckpointUnixReceive(engine, (int)a1, a2, (int)a3, out result)) return result;
+        return SysRecvMsgLegacy(engine, a1, a2, a3, a4, a5, a6);
+    }
+
+    private async ValueTask<int> SysRecvMsgLegacy(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
     {
         var task = engine.Owner as FiberTask;
         if (task == null) return -(int)Errno.EPERM;
@@ -669,57 +694,7 @@ public partial class SyscallManager
             {
                 // msg_flags is output-only for recvmsg; only the syscall's flags control the receive.
                 var res = await ops.RecvMsgAsync(file, task, buf, flags, totalLen);
-                var bytes = res.BytesRead;
-                if (bytes < 0) return bytes;
-
-                var writeRc = WriteIovecs(engine, buf.AsSpan(0, totalLen)[..bytes], iovsRes.Iovecs);
-                if (writeRc < 0)
-                {
-                    if (res.Fds != null)
-                        foreach (var f in res.Fds)
-                            f.Close();
-                    return writeRc;
-                }
-
-                if (msg.msg_name != 0 && msg.msg_namelen > 0)
-                {
-                    var addrRes = new SocketAddressResult(res.SourceEndPoint, res.SourceSunPathRaw);
-                    var addressRc = WriteAnySockaddr(engine, file, msg.msg_name, msgPtr + (uint)GuestWordSize(engine), addrRes);
-                    if (addressRc < 0)
-                    {
-                        if (res.Fds != null) foreach (var received in res.Fds) received.Close();
-                        return addressRc;
-                    }
-                }
-
-                var outMsgFlags = 0;
-
-                if ((res.Fds is { Count: > 0 } || res.Credentials != null) && msg.msg_control != 0 &&
-                    msg.msg_controllen >= MinControlLength(engine))
-                {
-                    var cloexec = (flags & LinuxConstants.MSG_CMSG_CLOEXEC) != 0;
-                    var cmsgRc = WriteCmsg(engine, msg.msg_control, msg.msg_controllen, res.Fds, res.Credentials, out var outCtlLen,
-                        out var truncated, cloexec);
-                    if (cmsgRc < 0) return cmsgRc;
-                    if (truncated)
-                        outMsgFlags |= LinuxConstants.MSG_CTRUNC;
-                    WriteBackMsgControllen(engine, msgPtr, outCtlLen);
-                }
-                else
-                {
-                    if (res.Fds != null)
-                    {
-                        if (res.Fds.Count > 0) outMsgFlags |= LinuxConstants.MSG_CTRUNC;
-                        foreach (var f in res.Fds)
-                            f.Close();
-                    }
-
-                    WriteBackMsgControllen(engine, msgPtr, 0);
-                }
-
-                WriteBackMsgFlags(engine, msgPtr, outMsgFlags);
-
-                return bytes;
+                return CompleteSocketRecvMsg(engine, file, msgPtr, flags, msg, iovsRes.Iovecs, buf, totalLen, res);
             }
 
             if (file.OpenedInode is NetlinkSocketInode netlinkInode)
@@ -727,37 +702,8 @@ public partial class SyscallManager
                 var recvRes = await netlinkInode.RecvPacketAsync(file, task, buf, flags, totalLen);
                 if (recvRes.CopiedBytes < 0) return recvRes.CopiedBytes;
 
-                var writeRc = WriteIovecs(engine, buf.AsSpan(0, recvRes.CopiedBytes), iovsRes.Iovecs);
-                if (writeRc < 0) return writeRc;
-
-                if (msg.msg_name != 0 && msg.msg_namelen > 0)
-                {
-                    var addrRc = WriteSockaddrNetlink(engine, msg.msg_name, msgPtr + (uint)GuestWordSize(engine),
-                        new NetlinkSocketAddress(0, recvRes.MulticastGroup));
-                    if (addrRc < 0) return addrRc;
-                }
-
-                var outMsgFlags = recvRes.OriginalLength > recvRes.CopiedBytes ? LinuxConstants.MSG_TRUNC : 0;
-                if (netlinkInode.PassCred && msg.msg_control != 0 && msg.msg_controllen > 0)
-                {
-                    var cmsgRc = WriteCmsg(engine, msg.msg_control, msg.msg_controllen, null,
-                        new UnixCredentials(0, 0, 0), out var outCtlLen, out var ctlTruncated);
-                    if (cmsgRc < 0) return cmsgRc;
-                    if (ctlTruncated)
-                        outMsgFlags |= LinuxConstants.MSG_CTRUNC;
-                    WriteBackMsgControllen(engine, msgPtr, outCtlLen);
-                }
-                else
-                {
-                    if (netlinkInode.PassCred && msg.msg_controllen > 0)
-                        outMsgFlags |= LinuxConstants.MSG_CTRUNC;
-                    WriteBackMsgControllen(engine, msgPtr, 0);
-                }
-
-                WriteBackMsgFlags(engine, msgPtr, outMsgFlags);
-                return (flags & LinuxConstants.MSG_TRUNC) != 0
-                    ? recvRes.OriginalLength
-                    : recvRes.CopiedBytes;
+                return CompleteNetlinkRecvMsg(engine, file, netlinkInode, msgPtr, flags, msg,
+                    iovsRes.Iovecs, buf, recvRes);
             }
 
             return -(int)Errno.ENOTSOCK;
@@ -766,6 +712,81 @@ public partial class SyscallManager
         {
             if (pooled) ArrayPool<byte>.Shared.Return(buf, clearArray: true);
         }
+    }
+
+    private int CompleteSocketRecvMsg(Engine engine, LinuxFile file, ulong msgPtr, int flags, MsgHdr msg,
+        Iovec[] iovs, byte[] buffer, int totalLength, RecvMessageResult result)
+    {
+        var bytes = result.BytesRead;
+        if (bytes < 0) return bytes;
+        var writeRc = WriteIovecs(engine, buffer.AsSpan(0, totalLength)[..bytes], iovs);
+        if (writeRc < 0)
+        {
+            if (result.Fds != null) foreach (var received in result.Fds) received.Close();
+            return writeRc;
+        }
+        if (msg.msg_name != 0 && msg.msg_namelen > 0)
+        {
+            var addr = new SocketAddressResult(result.SourceEndPoint, result.SourceSunPathRaw);
+            var rc = WriteAnySockaddr(engine, file, msg.msg_name, msgPtr + (uint)GuestWordSize(engine), addr);
+            if (rc < 0)
+            {
+                if (result.Fds != null) foreach (var received in result.Fds) received.Close();
+                return rc;
+            }
+        }
+        var outFlags = 0;
+        if ((result.Fds is { Count: > 0 } || result.Credentials != null) && msg.msg_control != 0 &&
+            msg.msg_controllen >= MinControlLength(engine))
+        {
+            var cloexec = (flags & LinuxConstants.MSG_CMSG_CLOEXEC) != 0;
+            var rc = WriteCmsg(engine, msg.msg_control, msg.msg_controllen, result.Fds, result.Credentials,
+                out var length, out var truncated, cloexec);
+            if (rc < 0) return rc;
+            if (truncated) outFlags |= LinuxConstants.MSG_CTRUNC;
+            WriteBackMsgControllen(engine, msgPtr, length);
+        }
+        else
+        {
+            if (result.Fds != null)
+            {
+                if (result.Fds.Count > 0) outFlags |= LinuxConstants.MSG_CTRUNC;
+                foreach (var received in result.Fds) received.Close();
+            }
+            WriteBackMsgControllen(engine, msgPtr, 0);
+        }
+        WriteBackMsgFlags(engine, msgPtr, outFlags);
+        return bytes;
+    }
+
+    private int CompleteNetlinkRecvMsg(Engine engine, LinuxFile file, NetlinkSocketInode netlinkInode,
+        ulong msgPtr, int flags, MsgHdr msg, Iovec[] iovs, byte[] buffer, NetlinkRecvResult result)
+    {
+        if (result.CopiedBytes < 0) return result.CopiedBytes;
+        var writeRc = WriteIovecs(engine, buffer.AsSpan(0, result.CopiedBytes), iovs);
+        if (writeRc < 0) return writeRc;
+        if (msg.msg_name != 0 && msg.msg_namelen > 0)
+        {
+            var addrRc = WriteSockaddrNetlink(engine, msg.msg_name, msgPtr + (uint)GuestWordSize(engine),
+                new NetlinkSocketAddress(0, result.MulticastGroup));
+            if (addrRc < 0) return addrRc;
+        }
+        var outFlags = result.OriginalLength > result.CopiedBytes ? LinuxConstants.MSG_TRUNC : 0;
+        if (netlinkInode.PassCred && msg.msg_control != 0 && msg.msg_controllen > 0)
+        {
+            var rc = WriteCmsg(engine, msg.msg_control, msg.msg_controllen, null, new UnixCredentials(0, 0, 0),
+                out var length, out var truncated);
+            if (rc < 0) return rc;
+            if (truncated) outFlags |= LinuxConstants.MSG_CTRUNC;
+            WriteBackMsgControllen(engine, msgPtr, length);
+        }
+        else
+        {
+            if (netlinkInode.PassCred && msg.msg_controllen > 0) outFlags |= LinuxConstants.MSG_CTRUNC;
+            WriteBackMsgControllen(engine, msgPtr, 0);
+        }
+        WriteBackMsgFlags(engine, msgPtr, outFlags);
+        return (flags & LinuxConstants.MSG_TRUNC) != 0 ? result.OriginalLength : result.CopiedBytes;
     }
 
     private async ValueTask<int> SysSocketPair(Engine engine, uint a1, uint a2, uint a3, ulong a4, uint a5,

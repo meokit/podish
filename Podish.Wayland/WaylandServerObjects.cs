@@ -182,7 +182,7 @@ internal enum WlSurfaceRole
     Layer
 }
 
-internal sealed class WlSurfaceResource : WaylandResource
+internal sealed partial class WlSurfaceResource : WaylandResource
 {
     private readonly WlSurfaceState _pending = new();
     private readonly WlSurfaceState _current = new();
@@ -199,12 +199,13 @@ internal sealed class WlSurfaceResource : WaylandResource
     internal List<PhysicalPresentationFeedbackResource> PendingPresentationFeedback { get; } = [];
     internal VirtualGpuFence? PendingHwcRetirement { get; set; }
     private HwcRetirement? _currentHwcRetirement;
+    internal HwcRetirement? CurrentHwcRetirement => _currentHwcRetirement;
     private WaylandSurfaceMapping? _mapping;
 
-    public WlSurfaceResource(WaylandClient client, uint objectId, uint version)
+    public WlSurfaceResource(WaylandClient client, uint objectId, uint version, ulong? restoredSceneId = null)
         : base(client, objectId, version, WlSurfaceProtocol.InterfaceName)
     {
-        SceneSurfaceId = client.Server.AllocateSceneSurfaceId();
+        SceneSurfaceId = restoredSceneId is { } id ? client.Server.ReserveSceneSurfaceId(id) : client.Server.AllocateSceneSurfaceId();
         client.Server.RegisterSceneSurface(this);
     }
 
@@ -386,6 +387,34 @@ internal sealed class WlSurfaceResource : WaylandResource
     private async ValueTask CommitAsync()
     {
         var attachedBuffer = _pendingAttachment ? _pending.Buffer : null;
+        if (_pending.Buffer is { IsLostGpu: true } lostBuffer)
+        {
+            // No host import or GPU work survives restore. Discard this
+            // attachment without disconnecting the client or reporting a
+            // presentation; the buffer is immediately safe for the client.
+            ExplicitSync?.DiscardAcquire();
+            bool lostAttachment = _pendingAttachment;
+            _pendingAttachment = false;
+            _pending.Buffer = _current.Buffer;
+            _pending.Damages.Clear();
+            _pending.BufferDamages.Clear();
+            XdgSurface?.CommitWindowGeometry();
+            if (lostAttachment) await lostBuffer.SendReleaseAsync();
+            if (PendingExplicitRelease is { } lostRelease)
+            {
+                PendingExplicitRelease = null;
+                await lostRelease.CompleteAsync();
+            }
+            foreach (var item in PendingPresentationFeedback.ToArray())
+                await item.CompleteAsync(0);
+            PendingPresentationFeedback.Clear();
+            PendingHwcRetirement?.Fail();
+            PendingHwcRetirement = null;
+            var lostCallbacks = _pending.FrameCallbacks.ToArray();
+            _pending.FrameCallbacks.Clear();
+            Client.Server.EnqueueFrameCallbacks(lostCallbacks);
+            return;
+        }
         var epochs = (attachedBuffer?.Gpu as LinearPrimeScanoutBuffer)?.Epochs;
         ulong? published = epochs?.SnapshotForAcquire(ExplicitSync?.Acquire);
         if (attachedBuffer is { RequiresAcquireFence: true, Destroyed: true })
@@ -1673,7 +1702,7 @@ internal sealed class WlShmPoolResource : WaylandResource
     }
 }
 
-internal sealed class WlBufferResource : WaylandResource
+internal sealed partial class WlBufferResource : WaylandResource
 {
     private readonly HashSet<ulong> _displayLeaseTokens = [];
     private bool _synchronizedShm;
@@ -1701,8 +1730,35 @@ internal sealed class WlBufferResource : WaylandResource
         YInverted = yInverted;
     }
 
+    // A restored retired DMA-BUF has no usable host import. Its protocol ID
+    // remains valid until the client destroys it, including across loss recovery.
+    public WlBufferResource(WaylandClient client, uint objectId, LinuxFile file,
+        int width = 0, int height = 0, int stride = 0, bool releasePending = false, uint explicitReleaseId = 0)
+        : base(client, objectId, 1, WlBufferProtocol.InterfaceName)
+    {
+        File = file;
+        IsLostGpu = true;
+        Width = width; Height = height; Stride = stride;
+        ReleaseAfterRestore = releasePending;
+        ExplicitReleaseAfterRestore = explicitReleaseId;
+    }
+
     public LinuxFile File { get; }
     public DrmScanoutBuffer? Gpu { get; }
+    internal bool IsLostGpu { get; }
+    internal IEnumerable<ulong> CheckpointLeaseTokens => _displayLeaseTokens;
+    internal bool ReleaseAfterRestore { get; private set; }
+    internal uint ExplicitReleaseAfterRestore { get; private set; }
+    internal async ValueTask ReleaseLostAfterRestoreAsync()
+    {
+        if (ExplicitReleaseAfterRestore != 0)
+        {
+            var release = Client.Objects.Require<LinuxBufferReleaseResource>(ExplicitReleaseAfterRestore);
+            await release.CompleteAsync();
+            ExplicitReleaseAfterRestore = 0;
+        }
+        if (ReleaseAfterRestore) { await SendReleaseAsync(); ReleaseAfterRestore = false; }
+    }
     public bool RequiresAcquireFence => Gpu is LinearPrimeScanoutBuffer;
     private bool YInverted { get; }
     public int Offset { get; }
@@ -2331,7 +2387,7 @@ internal sealed class WlKeyboardResource : WaylandResource
     }
 }
 
-internal sealed class XdgWmBaseResource : WaylandResource
+internal sealed partial class XdgWmBaseResource : WaylandResource
 {
     public XdgWmBaseResource(WaylandClient client, uint objectId, uint version)
         : base(client, objectId, version, XdgWmBaseProtocol.InterfaceName)
@@ -2382,7 +2438,7 @@ internal sealed class XdgWmBaseResource : WaylandResource
     }
 }
 
-internal sealed class XdgSurfaceResource : WaylandResource
+internal sealed partial class XdgSurfaceResource : WaylandResource
 {
     private readonly List<uint> _outstandingConfigureSerials = [];
     private WaylandSurfaceBounds? _pendingWindowGeometry;
@@ -2479,7 +2535,7 @@ internal sealed class XdgSurfaceResource : WaylandResource
     }
 }
 
-internal sealed class XdgToplevelResource : WaylandResource
+internal sealed partial class XdgToplevelResource : WaylandResource
 {
     private WaylandSurfaceBounds? _restoreBounds;
     private WaylandSurfaceBounds? _beforeFullscreenBounds;

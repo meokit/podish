@@ -10,6 +10,23 @@ public readonly record struct RecordLockQueryResult(
     long Length,
     int Pid);
 
+public sealed class FileLockCheckpoint
+{
+    public List<FileRecordLockCheckpoint> Records { get; set; } = [];
+    public List<int> SharedFlockDescriptions { get; set; } = [];
+    public int? ExclusiveFlockDescription { get; set; }
+}
+
+public sealed class FileRecordLockCheckpoint
+{
+    public string OwnerKind { get; set; } = "";
+    public int OwnerId { get; set; }
+    public int Pid { get; set; }
+    public long Start { get; set; }
+    public long End { get; set; }
+    public short Type { get; set; }
+}
+
 public sealed class FileLockState
 {
     public const short F_RDLCK = 0;
@@ -26,6 +43,136 @@ public sealed class FileLockState
     private int _flockType; // 0 = none, 1 = SH, 2 = EX
     private readonly List<LockWaiter> _flockWaiters = [];
     private readonly List<LockWaiter> _recordWaiters = [];
+
+    internal bool HasSnapshotUnsupportedState()
+    {
+        lock (_gate)
+            return _recordLocks.Count != 0 || _flockShared.Count != 0 || _flockExclusive != null ||
+                   _recordWaiters.Count != 0 || _flockWaiters.Count != 0;
+    }
+
+    /// <summary>Callbacks identify owners in the complete checkpoint graph and must reject
+    /// process or description owners that cannot be tied to this lock's inode.</summary>
+    internal FileLockCheckpoint CaptureCheckpoint(Func<Process, int> processId, Func<LinuxFile, int> fileId)
+    {
+        ArgumentNullException.ThrowIfNull(processId);
+        ArgumentNullException.ThrowIfNull(fileId);
+        lock (_gate)
+        {
+            if (_recordWaiters.Count != 0 || _flockWaiters.Count != 0)
+                throw new NotSupportedException("Blocked or waking file lockers cannot be checkpointed.");
+            if (_recordLocks.Count > 4096 || _flockShared.Count > 65536 ||
+                (_flockType == 0 && (_flockExclusive != null || _flockShared.Count != 0)) ||
+                (_flockType == 1 && (_flockExclusive != null || _flockShared.Count == 0)) ||
+                (_flockType == 2 && (_flockExclusive == null || _flockShared.Count != 0)) || _flockType is < 0 or > 2)
+                throw new NotSupportedException("Unsupported file lock state.");
+            var state = new FileLockCheckpoint();
+            foreach (var entry in _recordLocks)
+            {
+                var (kind, id) = entry.OwnerKey switch
+                {
+                    Process process when entry.Pid == process.TGID => ("posix", processId(process)),
+                    LinuxFile file when entry.Pid == -1 => ("ofd", fileId(file)),
+                    _ => throw new NotSupportedException("Unsupported record lock owner.")
+                };
+                state.Records.Add(new FileRecordLockCheckpoint { OwnerKind = kind, OwnerId = id, Pid = entry.Pid,
+                    Start = entry.Start, End = entry.End, Type = entry.Type });
+            }
+            foreach (var file in _flockShared) state.SharedFlockDescriptions.Add(fileId(file));
+            if (_flockExclusive != null) state.ExclusiveFlockDescription = fileId(_flockExclusive);
+            ValidateCheckpoint(state);
+            return state;
+        }
+    }
+
+    internal static void ValidateCheckpoint(FileLockCheckpoint? state)
+    {
+        if (state?.Records == null || state.SharedFlockDescriptions == null || state.Records.Count > 4096 ||
+            state.SharedFlockDescriptions.Count > 65536 ||
+            (state.ExclusiveFlockDescription != null && state.SharedFlockDescriptions.Count != 0) ||
+            (state.ExclusiveFlockDescription is int exclusive && exclusive < 0) ||
+            state.SharedFlockDescriptions.Any(id => id < 0) ||
+            state.SharedFlockDescriptions.Distinct().Count() != state.SharedFlockDescriptions.Count)
+            throw new InvalidDataException("Invalid flock checkpoint.");
+        for (var i = 0; i < state.Records.Count; i++)
+        {
+            var entry = state.Records[i];
+            if (entry == null || entry.OwnerId < 0 || entry.Start < 0 || entry.End < entry.Start ||
+                entry.Type is not (F_RDLCK or F_WRLCK) ||
+                (entry.OwnerKind == "posix" ? entry.OwnerId <= 0 || entry.Pid != entry.OwnerId :
+                    entry.OwnerKind != "ofd" || entry.Pid != -1))
+                throw new InvalidDataException("Invalid record lock checkpoint.");
+            for (var j = 0; j < i; j++)
+            {
+                var other = state.Records[j];
+                if (entry.Start > other.End || other.Start > entry.End) continue;
+                var sameOwner = entry.OwnerKind == other.OwnerKind && entry.OwnerId == other.OwnerId;
+                if (sameOwner || entry.Type == F_WRLCK || other.Type == F_WRLCK)
+                    throw new InvalidDataException("Overlapping conflicting record locks.");
+            }
+        }
+    }
+
+    /// <summary>The resolvers must return only owners belonging to this exact restored inode;
+    /// process owners must retain an eligible description so ordinary close releases their locks.</summary>
+    internal void RestoreCheckpoint(FileLockCheckpoint state, Func<int, Process?> process, Func<int, LinuxFile?> file)
+    {
+        ArgumentNullException.ThrowIfNull(process);
+        ArgumentNullException.ThrowIfNull(file);
+        ValidateCheckpoint(state);
+        var descriptionIds = new Dictionary<LinuxFile, int>(ReferenceEqualityComparer.Instance);
+        var descriptions = new Dictionary<int, LinuxFile>();
+        LinuxFile ResolveDescription(int id)
+        {
+            var value = file(id);
+            if (value == null || value.IsClosed ||
+                (descriptions.TryGetValue(id, out var sameId) && !ReferenceEquals(value, sameId)) ||
+                (descriptionIds.TryGetValue(value, out var sameFile) && sameFile != id))
+                throw new InvalidDataException("Invalid lock description identity.");
+            descriptions[id] = value;
+            descriptionIds[value] = id;
+            return value;
+        }
+        var records = new List<RecordLockEntry>(state.Records.Count);
+        foreach (var saved in state.Records)
+        {
+            object owner;
+            if (saved.OwnerKind == "posix")
+            {
+                var restored = process(saved.OwnerId);
+                if (restored == null || restored.TGID != saved.Pid)
+                    throw new InvalidDataException("Missing POSIX lock owner.");
+                owner = restored;
+            }
+            else
+            {
+                owner = ResolveDescription(saved.OwnerId);
+            }
+            records.Add(new RecordLockEntry(owner, saved.Pid, saved.Start, saved.End, saved.Type));
+        }
+        var shared = new HashSet<LinuxFile>(ReferenceEqualityComparer.Instance);
+        foreach (var id in state.SharedFlockDescriptions)
+        {
+            var restored = ResolveDescription(id);
+            if (!shared.Add(restored))
+                throw new InvalidDataException("Invalid shared flock owner.");
+        }
+        LinuxFile? exclusive = null;
+        if (state.ExclusiveFlockDescription is int description)
+        {
+            exclusive = ResolveDescription(description);
+        }
+        lock (_gate)
+        {
+            if (_recordLocks.Count != 0 || _flockType != 0 || _flockShared.Count != 0 || _flockExclusive != null ||
+                _recordWaiters.Count != 0 || _flockWaiters.Count != 0)
+                throw new InvalidDataException("Cannot restore file locks into a nonempty lock domain.");
+            _recordLocks.AddRange(records);
+            foreach (var owner in shared) _flockShared.Add(owner);
+            _flockExclusive = exclusive;
+            _flockType = exclusive != null ? 2 : shared.Count != 0 ? 1 : 0;
+        }
+    }
 
     public async ValueTask<int> FlockAsync(LinuxFile linuxFile, FiberTask? task, int operation)
     {

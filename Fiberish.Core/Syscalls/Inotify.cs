@@ -7,7 +7,7 @@ using Fiberish.VFS;
 
 namespace Fiberish.Syscalls;
 
-public sealed class InotifyInode : TmpfsInode
+public sealed partial class InotifyInode : TmpfsInode
 {
     private const int InotifyEventHeaderSize = 16;
 
@@ -15,7 +15,14 @@ public sealed class InotifyInode : TmpfsInode
     private readonly Queue<byte[]> _pendingEvents = new();
     private readonly Dictionary<int, WatchState> _watchesByDescriptor = [];
     private readonly Dictionary<(SuperBlock Sb, ulong Ino), int> _watchDescriptorsByInode = [];
-    private readonly List<Action> _waiters = [];
+    private sealed class CheckpointWaiter(Action callback, EpollInode? owner, FiberTask? pollTask, bool directRead)
+    {
+        internal Action Callback { get; } = callback;
+        internal EpollInode? Owner { get; } = owner;
+        internal FiberTask? PollTask { get; } = pollTask;
+        internal bool DirectRead { get; } = directRead;
+    }
+    private readonly List<CheckpointWaiter> _waiters = [];
     private readonly bool _instanceSlotHeld;
     private int _instanceSlotReleased;
 
@@ -41,7 +48,8 @@ public sealed class InotifyInode : TmpfsInode
     public int OwnerUid { get; }
     public bool InstanceSlotHeld => _instanceSlotHeld;
 
-    public int AddWatch(uint mask, bool isDirectory, SuperBlock watchSb, ulong watchIno, Inode? targetInode = null)
+    public int AddWatch(uint mask, bool isDirectory, SuperBlock watchSb, ulong watchIno, Inode? targetInode = null,
+        Dentry? targetDentry = null, Mount? targetMount = null)
     {
         if (watchIno == 0)
             return -(int)Errno.EINVAL;
@@ -64,7 +72,8 @@ public sealed class InotifyInode : TmpfsInode
                 _watchesByDescriptor[existingWd] = existingWatch with
                 {
                     Mask = nextMask, IsDirectory = isDirectory,
-                    TargetInode = targetInode ?? existingWatch.TargetInode
+                    TargetInode = targetInode ?? existingWatch.TargetInode,
+                    TargetDentry = targetDentry ?? existingWatch.TargetDentry, TargetMount = targetMount ?? existingWatch.TargetMount
                 };
                 return existingWd;
             }
@@ -75,7 +84,7 @@ public sealed class InotifyInode : TmpfsInode
             var wd = _nextWatchDescriptor++;
             var state = new WatchState(wd, mask, isDirectory, watchSb, watchIno)
             {
-                TargetInode = targetInode
+                TargetInode = targetInode, TargetDentry = targetDentry, TargetMount = targetMount
             };
             _watchesByDescriptor[wd] = state;
             _watchDescriptorsByInode[key] = wd;
@@ -326,19 +335,18 @@ public sealed class InotifyInode : TmpfsInode
 
     public override IDisposable? RegisterWaitHandle(LinuxFile file, Action callback, short events)
     {
-        var invokeNow = false;
         lock (_lock)
         {
             if ((events & LinuxConstants.POLLIN) == 0)
                 return null;
 
-            if (_pendingEvents.Count > 0)
-                invokeNow = true;
-            else
-                _waiters.Add(callback);
-
-            if (!invokeNow)
-                return new CallbackRegistration(this, _waiters, callback);
+            if (_pendingEvents.Count == 0)
+            {
+                var waiter = new CheckpointWaiter(callback, EpollCheckpointRegistrations.RegisteringOwner,
+                    EpollCheckpointRegistrations.RegisteringPollTask, EpollCheckpointRegistrations.RegisteringPipeRead);
+                _waiters.Add(waiter);
+                return new CallbackRegistration(this, waiter);
+            }
         }
 
         callback();
@@ -352,8 +360,10 @@ public sealed class InotifyInode : TmpfsInode
             if ((events & LinuxConstants.POLLIN) == 0)
                 return null;
 
-            _waiters.Add(callback);
-            return new CallbackRegistration(this, _waiters, callback);
+            var waiter = new CheckpointWaiter(callback, EpollCheckpointRegistrations.RegisteringOwner,
+                EpollCheckpointRegistrations.RegisteringPollTask, EpollCheckpointRegistrations.RegisteringPipeRead);
+            _waiters.Add(waiter);
+            return new CallbackRegistration(this, waiter);
         }
     }
 
@@ -411,7 +421,7 @@ public sealed class InotifyInode : TmpfsInode
             if (!wasEmptyOverflow)
                 return null;
 
-            List<Action> overflowWaiters = [.._waiters];
+            List<Action> overflowWaiters = _waiters.Select(waiter => waiter.Callback).ToList();
             _waiters.Clear();
             return overflowWaiters;
         }
@@ -438,7 +448,7 @@ public sealed class InotifyInode : TmpfsInode
         if (!wasEmpty)
             return null;
 
-        List<Action> waiters = [.._waiters];
+        List<Action> waiters = _waiters.Select(waiter => waiter.Callback).ToList();
         _waiters.Clear();
         return waiters;
     }
@@ -479,27 +489,14 @@ public sealed class InotifyInode : TmpfsInode
             waiter();
     }
 
-    private sealed class CallbackRegistration : IDisposable
+    private sealed class CallbackRegistration(InotifyInode owner, CheckpointWaiter waiter) : IDisposable
     {
-        private readonly Action _callback;
-        private readonly InotifyInode _owner;
-        private List<Action>? _waiters;
-
-        public CallbackRegistration(InotifyInode owner, List<Action> waiters, Action callback)
-        {
-            _owner = owner;
-            _waiters = waiters;
-            _callback = callback;
-        }
-
+        private InotifyInode? _owner = owner;
         public void Dispose()
         {
-            var waiters = Interlocked.Exchange(ref _waiters, null);
-            if (waiters == null) return;
-            lock (_owner._lock)
-            {
-                waiters.Remove(_callback);
-            }
+            var target = Interlocked.Exchange(ref _owner, null);
+            if (target == null) return;
+            lock (target._lock) target._waiters.Remove(waiter);
         }
     }
 
@@ -507,6 +504,8 @@ public sealed class InotifyInode : TmpfsInode
         SuperBlock WatchSb, ulong WatchIno)
     {
         public Inode? TargetInode { get; init; }
+        public Dentry? TargetDentry { get; init; }
+        public Mount? TargetMount { get; init; }
     }
 }
 

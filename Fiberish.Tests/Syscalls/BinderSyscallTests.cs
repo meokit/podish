@@ -3,6 +3,8 @@ using System.Buffers.Binary;
 using System.Text;
 using Fiberish.Core;
 using Fiberish.Native;
+using Fiberish.VFS;
+using System.Text.Json;
 using Xunit;
 
 namespace Fiberish.Tests.Syscalls;
@@ -16,6 +18,267 @@ public sealed class BinderSyscallTests
     private const uint Transaction = 0x40406300, Reply = 0x40406301;
     private const uint BrTransaction = 0x80407202, BrReply = 0x80407203;
     private const uint DeadReply = 0x7205, Complete = 0x7206;
+
+    [Fact]
+    public void BinderPathOnlyOpenDoesNotCreateOrLeakConnection()
+    {
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.Scheduler.RegisterProcess(env.Process);
+        env.Sm.MountStandardDev(); env.Sm.RegisterAndroidBinderDevices();
+        var binder = Assert.IsType<BinderDeviceInode>(env.Sm.PathWalk("/dev/binder").Dentry!.Inode);
+        Assert.True(env.Task.CPU.CopyToUser(Path, Encoding.ASCII.GetBytes("/dev/binder\0")));
+        var fd = Invoke(env.Task, 56, unchecked((ulong)-100L), Path, (ulong)FileFlags.O_PATH);
+        Assert.True(fd >= 0);
+        var file = env.Sm.GetFD((int)fd, env.Task)!;
+        Assert.True(file.IsPathOnly); Assert.Null(file.PrivateData);
+        Assert.Empty(binder.CaptureIdleCheckpoint(new Dictionary<int, LinuxFile>()).Connections);
+        Assert.Equal(0, Invoke(env.Task, 57, (ulong)fd));
+        Assert.Empty(binder.CaptureIdleCheckpoint(new Dictionary<int, LinuxFile>()).Connections);
+    }
+
+    [Fact]
+    public async Task IdleBinderCheckpointRestoresManagerAndClientProtocol()
+    {
+        using var source = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        source.Scheduler.RegisterProcess(source.Process);
+        source.Sm.MountStandardDev();
+        source.Sm.RegisterAndroidBinderDevices();
+        var sourceClient = await source.Task.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var sourceServerFd = (uint)Open(source.Task, "/dev/binder");
+        var sourceClientFd = (uint)Open(sourceClient, "/dev/binder");
+        Assert.Equal(0, Invoke(source.Task, 29, sourceServerFd, SetContextManager, 0));
+        Assert.Empty(WriteRead(source.Task, sourceServerFd, Command(EnterLooper)));
+        var serverFile = source.Task.Process.Syscalls.GetFD((int)sourceServerFd, source.Task)!;
+        var clientFile = sourceClient.Process.Syscalls.GetFD((int)sourceClientFd, sourceClient)!;
+        var binder = Assert.IsType<BinderDeviceInode>(serverFile.OpenedInode);
+        Assert.Throws<NotSupportedException>(() => binder.CaptureIdleCheckpoint(
+            new Dictionary<int, LinuxFile> { [10] = serverFile }));
+        var state = binder.CaptureIdleCheckpoint(new Dictionary<int, LinuxFile> { [10] = serverFile, [11] = clientFile });
+        state = JsonSerializer.Deserialize<BinderIdleCheckpoint>(JsonSerializer.Serialize(state))!;
+
+        using var target = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        target.Scheduler.RegisterProcess(target.Process);
+        target.Sm.MountStandardDev();
+        target.Sm.RegisterAndroidBinderDevices();
+        var client = await target.Task.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var serverFd = (uint)Open(target.Task, "/dev/binder");
+        var clientFd = (uint)Open(client, "/dev/binder");
+        var restoredServer = target.Task.Process.Syscalls.GetFD((int)serverFd, target.Task)!;
+        var restoredClient = client.Process.Syscalls.GetFD((int)clientFd, client)!;
+        var restoredBinder = Assert.IsType<BinderDeviceInode>(restoredServer.OpenedInode);
+        restoredBinder.RestoreIdleCheckpoint(state, new Dictionary<int, LinuxFile> { [10] = restoredServer, [11] = restoredClient },
+            new Dictionary<int, FiberTask> { [target.Task.TID] = target.Task, [client.TID] = client });
+        Assert.Equal(-(long)Errno.EBUSY, Invoke(client, 29, clientFd, SetContextManager, 0));
+        var serverArena = MapArena(target.Task, serverFd, 0x30000);
+        MapArena(client, clientFd, 0x40000);
+        Assert.Equal(Complete, U32(WriteRead(client, clientFd, MakeTransaction(client, Transaction, 42, "hello"), read: true)));
+        var request = WriteRead(target.Task, serverFd, [], read: true);
+        Assert.Equal(BrTransaction, U32(request));
+        Assert.Equal("hello", Encoding.ASCII.GetString(Read(target.Task, serverArena, 5)));
+        Assert.Equal(Complete, U32(WriteRead(target.Task, serverFd, MakeTransaction(target.Task, Reply, 0, "ok"), read: true)));
+        Assert.Equal(BrReply, U32(WriteRead(client, clientFd, [], read: true)));
+        Assert.Throws<NotSupportedException>(() => restoredBinder.CaptureIdleCheckpoint(
+            new Dictionary<int, LinuxFile> { [10] = restoredServer, [11] = restoredClient }));
+    }
+
+    [Fact]
+    public async Task BinderCheckpointRestoresDeliveredSynchronousTransaction()
+    {
+        using var source = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        source.Scheduler.RegisterProcess(source.Process);
+        source.Sm.MountStandardDev();
+        source.Sm.RegisterAndroidBinderDevices();
+        var sourceClient = await source.Task.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var serverFd = (uint)Open(source.Task, "/dev/binder");
+        var clientFd = (uint)Open(sourceClient, "/dev/binder");
+        MapArena(source.Task, serverFd, 0x30000);
+        MapArena(sourceClient, clientFd, 0x40000);
+        Assert.Equal(0, Invoke(source.Task, 29, serverFd, SetContextManager, 0));
+        Assert.Empty(WriteRead(source.Task, serverFd, Command(EnterLooper)));
+        Assert.Empty(WriteRead(sourceClient, clientFd,
+            MakeTransaction(sourceClient, Transaction, 42, "request")));
+        var request = WriteRead(source.Task, serverFd, [], read: true);
+        Assert.Equal(BrTransaction, U32(request));
+        var requestBuffer = U64(request, 52);
+        var sourceFiles = new Dictionary<int, LinuxFile>
+        {
+            [1] = source.Task.Process.Syscalls.GetFD((int)serverFd, source.Task)!,
+            [2] = sourceClient.Process.Syscalls.GetFD((int)clientFd, sourceClient)!
+        };
+        var bytes = new Dictionary<int, byte[]>();
+        var next = 0;
+        var snapshot = ((BinderDeviceInode)sourceFiles[1].OpenedInode!).CaptureIdleCheckpoint(sourceFiles, file =>
+        {
+            var image = new byte[4096];
+            Assert.Equal(4096, file.OpenedInode!.ReadToHost(null, file, image, 0));
+            bytes.Add(next, image);
+            return next++;
+        });
+        snapshot = JsonSerializer.Deserialize<BinderIdleCheckpoint>(JsonSerializer.Serialize(snapshot))!;
+        Assert.Single(snapshot.Transactions);
+
+        using var target = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        target.Scheduler.RegisterProcess(target.Process);
+        target.Sm.MountStandardDev();
+        target.Sm.RegisterAndroidBinderDevices();
+        var client = await target.Task.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var owners = new[] { target.Task, client };
+        var backings = new Dictionary<int, LinuxFile>();
+        var restoredFiles = new Dictionary<int, LinuxFile>();
+        var fds = new uint[2];
+        for (var i = 0; i < owners.Length; i++)
+        {
+            var temporary = (uint)Open(owners[i], "/dev/binder");
+            var address = (ulong)(0x30000 + i * 0x10000);
+            MapArena(owners[i], temporary, address);
+            var backing = owners[i].Process.Mem.FindVmArea(address)!.File!;
+            var arenaId = snapshot.Connections.Single(c => c.Description == i + 1).ArenaFile!.Value;
+            Assert.Equal(4096, backing.OpenedInode!.WriteFromHost(null, backing, bytes[arenaId], 0));
+            backings.Add(arenaId, backing);
+            Assert.Equal(0, Invoke(owners[i], 57, temporary));
+            fds[i] = (uint)Open(owners[i], "/dev/binder");
+            restoredFiles.Add(i + 1, owners[i].Process.Syscalls.GetFD((int)fds[i], owners[i])!);
+        }
+        var restored = (BinderDeviceInode)restoredFiles[1].OpenedInode!;
+        var tasks = owners.ToDictionary(t => t.TID);
+        var transaction = snapshot.Transactions[0];
+        transaction.Parent = transaction.Id;
+        Assert.Throws<InvalidDataException>(() => restored.RestoreIdleCheckpoint(snapshot, restoredFiles, tasks, id => backings[id]));
+        transaction.Parent = null;
+        var savedMessages = snapshot.Connections.Single(connection => connection.Description == 2)
+            .Threads.Single().Messages;
+        Assert.Equal(Complete, Assert.Single(savedMessages));
+        savedMessages.Add(BrTransaction); // parcel work requires its own graph codec
+        Assert.Throws<InvalidDataException>(() => restored.RestoreIdleCheckpoint(snapshot, restoredFiles, tasks, id => backings[id]));
+        savedMessages.RemoveAt(savedMessages.Count - 1);
+        restored.RestoreIdleCheckpoint(snapshot, restoredFiles, tasks, id => backings[id]);
+        Assert.Equal(Complete, U32(WriteRead(client, fds[1], [], read: true)));
+        Assert.Equal(-(long)Errno.EAGAIN, ExchangeResult(client, fds[1], [], read: true));
+        Assert.Equal("request", Encoding.ASCII.GetString(Read(target.Task, requestBuffer, 7)));
+        Assert.Equal(Complete, U32(WriteRead(target.Task, fds[0],
+            [.. Command(FreeBuffer, requestBuffer), .. MakeTransaction(target.Task, Reply, 0, "reply")], read: true)));
+        var reply = WriteRead(client, fds[1], [], read: true);
+        Assert.Equal(BrReply, U32(reply));
+        Assert.Equal("reply", Encoding.ASCII.GetString(Read(client, U64(reply, 52), 5)));
+        Assert.Equal(-(long)Errno.EAGAIN, ExchangeResult(client, fds[1], [], read: true));
+    }
+
+    [Fact]
+    public async Task MappedBinderCheckpointRestoresDeliveredBuffersAndAllocator()
+    {
+        using var source = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        source.Scheduler.RegisterProcess(source.Process);
+        source.Sm.MountStandardDev();
+        source.Sm.RegisterAndroidBinderDevices();
+        var sourceClient = await source.Task.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var serverFd = (uint)Open(source.Task, "/dev/binder");
+        var clientFd = (uint)Open(sourceClient, "/dev/binder");
+        var serverAddress = MapArena(source.Task, serverFd, 0x30000);
+        var clientAddress = MapArena(sourceClient, clientFd, 0x40000);
+        Assert.Equal(0, Invoke(source.Task, 29, serverFd, SetContextManager, 0));
+        Assert.Empty(WriteRead(source.Task, serverFd, Command(EnterLooper)));
+        Assert.Equal(Complete, U32(WriteRead(sourceClient, clientFd, MakeTransaction(sourceClient, Transaction, 7, "old"), read: true)));
+        Assert.Equal(BrTransaction, U32(WriteRead(source.Task, serverFd, [], read: true)));
+        Assert.Equal(Complete, U32(WriteRead(source.Task, serverFd, MakeTransaction(source.Task, Reply, 0, "reply"), read: true)));
+        Assert.Equal(BrReply, U32(WriteRead(sourceClient, clientFd, [], read: true)));
+        var sourceServer = source.Task.Process.Syscalls.GetFD((int)serverFd, source.Task)!;
+        var sourceClientFile = sourceClient.Process.Syscalls.GetFD((int)clientFd, sourceClient)!;
+        var binder = Assert.IsType<BinderDeviceInode>(sourceServer.OpenedInode);
+        var data = new Dictionary<int, byte[]>();
+        var next = 0;
+        var state = binder.CaptureIdleCheckpoint(new Dictionary<int, LinuxFile> { [10] = sourceServer, [11] = sourceClientFile }, file =>
+        {
+            var bytes = new byte[4096];
+            Assert.Equal(bytes.Length, file.OpenedInode!.ReadToHost(null, file, bytes, 0));
+            var id = next++;
+            data.Add(id, bytes);
+            return id;
+        });
+        state = JsonSerializer.Deserialize<BinderIdleCheckpoint>(JsonSerializer.Serialize(state))!;
+
+        using var target = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        target.Scheduler.RegisterProcess(target.Process);
+        target.Sm.MountStandardDev();
+        target.Sm.RegisterAndroidBinderDevices();
+        var client = await target.Task.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var temporaryServerFd = (uint)Open(target.Task, "/dev/binder");
+        var temporaryClientFd = (uint)Open(client, "/dev/binder");
+        Assert.Equal(serverAddress, MapArena(target.Task, temporaryServerFd, serverAddress));
+        Assert.Equal(clientAddress, MapArena(client, temporaryClientFd, clientAddress));
+        var serverBacking = target.Task.Process.Mem.FindVmArea(serverAddress)!.File!;
+        var clientBacking = client.Process.Mem.FindVmArea(clientAddress)!.File!;
+        Assert.Equal(0, Invoke(target.Task, 57, temporaryServerFd));
+        Assert.Equal(0, Invoke(client, 57, temporaryClientFd));
+        var restoredServerFd = (uint)Open(target.Task, "/dev/binder");
+        var restoredClientFd = (uint)Open(client, "/dev/binder");
+        var restoredServer = target.Task.Process.Syscalls.GetFD((int)restoredServerFd, target.Task)!;
+        var restoredClient = client.Process.Syscalls.GetFD((int)restoredClientFd, client)!;
+        var backings = new Dictionary<int, LinuxFile>();
+        foreach (var connection in state.Connections)
+        {
+            var backing = connection.Description == 10 ? serverBacking : clientBacking;
+            var bytes = data[connection.ArenaFile!.Value];
+            Assert.Equal(bytes.Length, backing.OpenedInode!.WriteFromHost(null, backing, bytes, 0));
+            backings.Add(connection.ArenaFile.Value, backing);
+        }
+        var restored = Assert.IsType<BinderDeviceInode>(restoredServer.OpenedInode);
+        restored.RestoreIdleCheckpoint(state, new Dictionary<int, LinuxFile> { [10] = restoredServer, [11] = restoredClient },
+            new Dictionary<int, FiberTask> { [target.Task.TID] = target.Task, [client.TID] = client }, id => backings[id]);
+        Assert.Equal("old", Encoding.ASCII.GetString(Read(target.Task, serverAddress, 3)));
+        Assert.Equal("reply", Encoding.ASCII.GetString(Read(client, clientAddress, 5)));
+        Assert.Empty(WriteRead(target.Task, restoredServerFd, Command(FreeBuffer, serverAddress)));
+        Assert.Empty(WriteRead(client, restoredClientFd, Command(FreeBuffer, clientAddress)));
+        Assert.Equal(Complete, U32(WriteRead(client, restoredClientFd, MakeTransaction(client, Transaction, 8, "new"), read: true)));
+        var request = WriteRead(target.Task, restoredServerFd, [], read: true);
+        Assert.Equal(serverAddress, U64(request, 52));
+        Assert.Equal("new", Encoding.ASCII.GetString(Read(target.Task, serverAddress, 3)));
+    }
+
+    [Fact]
+    public async Task BinderDeviceGraphRestoresStickyUidAndRollsBackFailedRestore()
+    {
+        using var source = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        source.Scheduler.RegisterProcess(source.Process);
+        source.Sm.MountStandardDev();
+        source.Sm.RegisterAndroidBinderDevices();
+        var binderFd = (uint)Open(source.Task, "/dev/binder");
+        var hardwareFd = (uint)Open(source.Task, "/dev/hwbinder");
+        Assert.Equal(0, Invoke(source.Task, 29, binderFd, SetContextManager, 0));
+        Assert.Equal(0, Invoke(source.Task, 29, hardwareFd, SetContextManager, 0));
+        Assert.Equal(0, Invoke(source.Task, 57, hardwareFd));
+        hardwareFd = (uint)Open(source.Task, "/dev/hwbinder");
+        var state = source.Sm.CaptureBinderCheckpoint(new Dictionary<int, LinuxFile>
+        {
+            [1] = source.Sm.GetFD((int)binderFd, source.Task)!,
+            [2] = source.Sm.GetFD((int)hardwareFd, source.Task)!
+        });
+        Assert.Equal(3, state.Count);
+        using var serialized = new MemoryStream();
+        new GuestCheckpointSnapshot { FileGraph = new Fiberish.Syscalls.FileGraphSnapshot { BinderDevices = state } }.Write(serialized);
+        serialized.Position = 0;
+        state = GuestCheckpointSnapshot.Read(serialized).FileGraph.BinderDevices;
+        var hardware = state.Single(x => x.Path == "/dev/hwbinder");
+        Assert.Equal(0, hardware.State.ManagerUid);
+        Assert.Null(hardware.State.ManagerDescription);
+
+        using var target = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        target.Scheduler.RegisterProcess(target.Process);
+        target.Sm.MountStandardDev();
+        target.Sm.RegisterAndroidBinderDevices();
+        using var binder = new LinuxFile(target.Sm.PathWalk("/dev/binder"), FileFlags.O_RDWR);
+        using var hw = new LinuxFile(target.Sm.PathWalk("/dev/hwbinder"), FileFlags.O_RDWR);
+        var files = new Dictionary<int, LinuxFile> { [1] = binder, [2] = hw };
+        var tasks = new Dictionary<int, FiberTask> { [target.Task.TID] = target.Task };
+        hardware.State.Connections[0].Threads.Add(new BinderIdleThreadCheckpoint { Tid = -1 });
+        Assert.Throws<InvalidDataException>(() => target.Sm.RestoreBinderCheckpoint(state, files, tasks));
+        Assert.Null(binder.PrivateData);
+        Assert.Null(hw.PrivateData);
+        hardware.State.Connections[0].Threads.Clear();
+        target.Sm.RestoreBinderCheckpoint(state, files, tasks);
+        Assert.Equal(-(int)Errno.EBUSY, await ((BinderDeviceInode)binder.OpenedInode!).IoctlAsync(binder, target.Task, SetContextManager, 0));
+        target.Process.EUID = 1;
+        Assert.Equal(-(int)Errno.EPERM, await ((BinderDeviceInode)hw.OpenedInode!).IoctlAsync(hw, target.Task, SetContextManager, 0));
+    }
 
     [Theory]
     [InlineData(7)]
@@ -127,14 +390,18 @@ public sealed class BinderSyscallTests
         Assert.Equal(BrReply, U32(WriteRead(first, firstFd, [], read: true)));
     }
 
-    [Fact]
-    public async Task BinderObjectsCanBePublishedForwardedCalledAndWatched()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task BinderObjectsCanBePublishedForwardedCalledAndWatched(int deathStage)
     {
         const uint typeBinder = 0x73622a85, typeHandle = 0x73682a85;
         const uint incRefs = 0x40046304, acquire = 0x40046305;
         const uint incRefsDone = 0x40106308, acquireDone = 0x40106309;
         const uint brIncRefs = 0x80107207, brAcquire = 0x80107208;
-        const uint requestDeath = 0x400c630e, deadBinderDone = 0x40086310, brDeadBinder = 0x8008720f;
+        const uint requestDeath = 0x400c630e, clearDeath = 0x400c630f, deadBinderDone = 0x40086310, brDeadBinder = 0x8008720f;
         const ulong binderPointer = 0x1122, binderCookie = 0x3344, deathCookie = 0x12345678;
 
         using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
@@ -157,7 +424,19 @@ public sealed class BinderSyscallTests
 
         // Export a local object to a registry. Kernel reference notifications pin the local object.
         var export = MakeObjectTransaction(publisher, Transaction, 1, typeBinder, binderPointer, binderCookie);
-        var notification = WriteRead(publisher, publisherFd, export, read: true);
+        Assert.Empty(WriteRead(publisher, publisherFd, export));
+        var register = WriteRead(manager, managerFd, [], read: true);
+        var earlyFiles = new Dictionary<int, LinuxFile>
+        {
+            [1] = manager.Process.Syscalls.GetFD((int)managerFd, manager)!,
+            [2] = publisher.Process.Syscalls.GetFD((int)publisherFd, publisher)!,
+            [3] = consumer.Process.Syscalls.GetFD((int)consumerFd, consumer)!
+        };
+        int earlyArena = 0;
+        var earlyGraph = ((BinderDeviceInode)earlyFiles[1].OpenedInode!).CaptureIdleCheckpoint(earlyFiles, _ => earlyArena++);
+        var pendingCommands = earlyGraph.Connections.Single(c => c.Description == 2).Threads.Single().NodeMessages!;
+        Assert.Equal(new[] { brIncRefs, brAcquire, Complete }, pendingCommands.Select(message => message.Command));
+        var notification = WriteRead(publisher, publisherFd, [], read: true);
         Assert.Equal(brIncRefs, U32(notification));
         Assert.Equal(binderPointer, U64(notification, 4));
         Assert.Equal(binderCookie, U64(notification, 12));
@@ -165,7 +444,6 @@ public sealed class BinderSyscallTests
         Assert.Equal(Complete, U32(notification, 40));
         Assert.Empty(WriteRead(publisher, publisherFd,
             [.. PairCommand(incRefsDone, binderPointer, binderCookie), .. PairCommand(acquireDone, binderPointer, binderCookie)]));
-        var register = WriteRead(manager, managerFd, [], read: true);
         Assert.Equal(BrTransaction, U32(register));
         var registrationData = U64(register, 52);
         var objectData = Read(manager, registrationData, 24);
@@ -197,9 +475,89 @@ public sealed class BinderSyscallTests
         Put32(watch, 0, requestDeath);
         Put32(watch, 4, consumerHandle);
         Put64(watch, 8, deathCookie);
+        var clearWatch = watch.ToArray(); Put32(clearWatch, 0, clearDeath);
         Assert.Empty(WriteRead(consumer, consumerFd,
             [.. HandleCommand(incRefs, consumerHandle), .. HandleCommand(acquire, consumerHandle),
-                .. Command(FreeBuffer, resolvedBuffer), .. watch]));
+                .. watch, .. clearWatch, .. watch]));
+
+        // Preserve the live object graph and death watch across a checkpoint.
+        var originalFiles = new Dictionary<int, LinuxFile>
+        {
+            [1] = manager.Process.Syscalls.GetFD((int)managerFd, manager)!,
+            [2] = publisher.Process.Syscalls.GetFD((int)publisherFd, publisher)!,
+            [3] = consumer.Process.Syscalls.GetFD((int)consumerFd, consumer)!
+        };
+        var arenaBytes = new Dictionary<int, byte[]>();
+        var arenaId = 0;
+        var graph = ((BinderDeviceInode)originalFiles[1].OpenedInode!).CaptureIdleCheckpoint(originalFiles, file =>
+        {
+            var bytes = new byte[4096];
+            Assert.Equal(bytes.Length, file.OpenedInode!.ReadToHost(null, file, bytes, 0));
+            arenaBytes.Add(arenaId, bytes);
+            return arenaId++;
+        });
+        graph = JsonSerializer.Deserialize<BinderIdleCheckpoint>(JsonSerializer.Serialize(graph))!;
+        Assert.Contains(graph.Connections.SelectMany(c => c.Allocations), allocation => allocation.References?.Count > 0);
+        Assert.Contains(graph.Connections.Single(c => c.Description == 3).Threads.SelectMany(t => t.NodeMessages ?? []),
+            message => message.Command == 0x80087210 && message.Cookie == deathCookie);
+        var pendingNode = graph.Nodes.Single(node => node.Pointer == binderPointer);
+        pendingNode.WeakAwaitingAck = true;
+        pendingNode.StrongAwaitingAck = true;
+        graph.Connections.Single(c => c.Description == 2).IncomingNodeMessages =
+        [
+            new BinderNodeMessageCheckpoint { Command = brIncRefs, Pointer = binderPointer, Cookie = binderCookie },
+            new BinderNodeMessageCheckpoint { Command = brAcquire, Pointer = binderPointer, Cookie = binderCookie }
+        ];
+        using var restoredEnv = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        restoredEnv.Scheduler.RegisterProcess(restoredEnv.Process);
+        restoredEnv.Sm.MountStandardDev();
+        restoredEnv.Sm.RegisterAndroidBinderDevices();
+        manager = restoredEnv.Task;
+        publisher = await manager.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        consumer = await manager.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var owners = new[] { manager, publisher, consumer };
+        var addresses = new ulong[] { 0x30000, 0x40000, 0x50000 };
+        var backings = new Dictionary<int, LinuxFile>();
+        var restoredFiles = new Dictionary<int, LinuxFile>();
+        var restoredFds = new uint[3];
+        for (var i = 0; i < owners.Length; i++)
+        {
+            var temporary = (uint)Open(owners[i], "/dev/binder");
+            MapArena(owners[i], temporary, addresses[i]);
+            var backing = owners[i].Process.Mem.FindVmArea(addresses[i])!.File!;
+            var saved = graph.Connections.Single(c => c.Description == i + 1);
+            Assert.Equal(4096, backing.OpenedInode!.WriteFromHost(null, backing, arenaBytes[saved.ArenaFile!.Value], 0));
+            backings.Add(saved.ArenaFile.Value, backing);
+            Assert.Equal(0, Invoke(owners[i], 57, temporary));
+            restoredFds[i] = (uint)Open(owners[i], "/dev/binder");
+            restoredFiles.Add(i + 1, owners[i].Process.Syscalls.GetFD((int)restoredFds[i], owners[i])!);
+        }
+        managerFd = restoredFds[0]; publisherFd = restoredFds[1]; consumerFd = restoredFds[2];
+        var restoredBinder = (BinderDeviceInode)restoredFiles[1].OpenedInode!;
+        var restoredTasks = owners.ToDictionary(t => t.TID);
+        graph.References[0].StrongCount++;
+        Assert.Throws<InvalidDataException>(() => restoredBinder.RestoreIdleCheckpoint(graph, restoredFiles, restoredTasks, id => backings[id]));
+        graph.References[0].StrongCount--;
+        var escrow = graph.Connections.SelectMany(c => c.Allocations).SelectMany(a => a.References ?? []).First();
+        var savedHandle = escrow.Handle;
+        escrow.Handle = uint.MaxValue;
+        Assert.Throws<InvalidDataException>(() => restoredBinder.RestoreIdleCheckpoint(graph, restoredFiles, restoredTasks, id => backings[id]));
+        escrow.Handle = savedHandle;
+        restoredBinder.RestoreIdleCheckpoint(graph, restoredFiles, restoredTasks, id => backings[id]);
+        var clearDone = WriteRead(consumer, consumerFd, [], read: true);
+        Assert.Equal(0x80087210u, U32(clearDone)); Assert.Equal(deathCookie, U64(clearDone, 4));
+        Assert.Equal(-(long)Errno.EAGAIN, ExchangeResult(consumer, consumerFd, [], read: true));
+        var recaptured = restoredBinder.CaptureIdleCheckpoint(restoredFiles,
+            file => backings.Single(pair => ReferenceEquals(pair.Value, file)).Key);
+        Assert.Equal(new[] { brIncRefs, brAcquire }, recaptured.Connections.Single(c => c.Description == 2)
+            .IncomingNodeMessages!.Select(message => message.Command));
+        var restoredNotifications = WriteRead(publisher, publisherFd, [], read: true);
+        Assert.Equal(brIncRefs, U32(restoredNotifications));
+        Assert.Equal(brAcquire, U32(restoredNotifications, 20));
+        Assert.Empty(WriteRead(publisher, publisherFd,
+            [.. PairCommand(incRefsDone, binderPointer, binderCookie), .. PairCommand(acquireDone, binderPointer, binderCookie)]));
+        Assert.Equal(-(long)Errno.EAGAIN, ExchangeResult(publisher, publisherFd, [], read: true));
+        Assert.Empty(WriteRead(consumer, consumerFd, Command(FreeBuffer, resolvedBuffer)));
 
         var call = MakeTransaction(consumer, Transaction, 77, "hello");
         Put32(call, 4, consumerHandle);
@@ -236,15 +594,138 @@ public sealed class BinderSyscallTests
         Assert.Equal(77u, U32(first, 20));
         Assert.Equal(0u, U32(first, 28)); // a one-way transaction has no calling PID
         Assert.Equal(-(long)Errno.EAGAIN, ExchangeResult(publisher, publisherFd, [], read: true));
+        if (deathStage == 3)
+        {
+            // Closing the target drops its queued one-way and frees its delivered buffer.
+            // The node's in-flight bit remains set on this closed owner, but cannot run again.
+            Assert.Equal(0, Invoke(publisher, 57, publisherFd));
+            restoredFiles.Remove(2);
+            var retiredOwner = restoredBinder.CaptureIdleCheckpoint(restoredFiles,
+                file => backings.Single(pair => ReferenceEquals(pair.Value, file)).Key);
+            Assert.Single(retiredOwner.ClosedOwners!);
+            Assert.False(Assert.Single(retiredOwner.Nodes.Where(node => node.Pointer == binderPointer)).OneWayInFlight);
+            var deathNotice = WriteRead(consumer, consumerFd, [], read: true);
+            Assert.Equal(brDeadBinder, U32(deathNotice)); Assert.Equal(deathCookie, U64(deathNotice, 4));
+            Assert.Empty(WriteRead(consumer, consumerFd, Command(deadBinderDone, deathCookie)));
+            Assert.Equal(0, Invoke(consumer, 57, consumerFd)); Assert.Equal(0, Invoke(manager, 57, managerFd));
+            return;
+        }
+        var oneWayBytes = new Dictionary<int, byte[]>();
+        int oneWayArena = 0;
+        var oneWayGraph = restoredBinder.CaptureIdleCheckpoint(restoredFiles, file =>
+        {
+            var bytes = new byte[4096];
+            Assert.Equal(bytes.Length, file.OpenedInode!.ReadToHost(null, file, bytes, 0));
+            oneWayBytes.Add(oneWayArena, bytes);
+            return oneWayArena++;
+        });
+        oneWayGraph = JsonSerializer.Deserialize<BinderIdleCheckpoint>(JsonSerializer.Serialize(oneWayGraph))!;
+        Assert.Single(oneWayGraph.Nodes.Where(node => node.OneWayInFlight));
+        using var oneWayEnv = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        oneWayEnv.Scheduler.RegisterProcess(oneWayEnv.Process);
+        oneWayEnv.Sm.MountStandardDev(); oneWayEnv.Sm.RegisterAndroidBinderDevices();
+        manager = oneWayEnv.Task;
+        publisher = await manager.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        consumer = await manager.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        owners = [manager, publisher, consumer];
+        backings = new Dictionary<int, LinuxFile>(); restoredFiles = new Dictionary<int, LinuxFile>();
+        for (var i = 0; i < owners.Length; i++)
+        {
+            var temporary = (uint)Open(owners[i], "/dev/binder");
+            MapArena(owners[i], temporary, addresses[i]);
+            var backing = owners[i].Process.Mem.FindVmArea(addresses[i])!.File!;
+            var saved = oneWayGraph.Connections.Single(c => c.Description == i + 1);
+            Assert.Equal(4096, backing.OpenedInode!.WriteFromHost(null, backing, oneWayBytes[saved.ArenaFile!.Value], 0));
+            backings.Add(saved.ArenaFile.Value, backing);
+            Assert.Equal(0, Invoke(owners[i], 57, temporary));
+            restoredFds[i] = (uint)Open(owners[i], "/dev/binder");
+            restoredFiles.Add(i + 1, owners[i].Process.Syscalls.GetFD((int)restoredFds[i], owners[i])!);
+        }
+        managerFd = restoredFds[0]; publisherFd = restoredFds[1]; consumerFd = restoredFds[2];
+        restoredBinder = (BinderDeviceInode)restoredFiles[1].OpenedInode!;
+        var queuedOneWay = Assert.Single(Assert.Single(oneWayGraph.Nodes.Where(node => node.OneWayInFlight)).DeferredOneWay!);
+        var savedBuffer = queuedOneWay.Buffer;
+        queuedOneWay.Buffer++;
+        Assert.Throws<InvalidDataException>(() => restoredBinder.RestoreIdleCheckpoint(oneWayGraph, restoredFiles,
+            owners.ToDictionary(t => t.TID), id => backings[id]));
+        queuedOneWay.Buffer = savedBuffer;
+        restoredBinder.RestoreIdleCheckpoint(oneWayGraph, restoredFiles, owners.ToDictionary(t => t.TID), id => backings[id]);
         var second = WriteRead(publisher, publisherFd, Command(FreeBuffer, U64(first, 52)), read: true);
         Assert.Equal(78u, U32(second, 20));
         Assert.Empty(WriteRead(publisher, publisherFd, Command(FreeBuffer, U64(second, 52))));
 
         Assert.Equal(0, Invoke(publisher, 57, publisherFd));
-        var dead = WriteRead(consumer, consumerFd, [], read: true);
-        Assert.Equal(brDeadBinder, U32(dead));
-        Assert.Equal(deathCookie, U64(dead, 4));
-        Assert.Empty(WriteRead(consumer, consumerFd, Command(deadBinderDone, deathCookie)));
+        if (deathStage != 1)
+        {
+            var dead = WriteRead(consumer, consumerFd, [], read: true);
+            Assert.Equal(brDeadBinder, U32(dead)); Assert.Equal(deathCookie, U64(dead, 4));
+        }
+        if (deathStage == 0)
+        {
+            Assert.Empty(WriteRead(consumer, consumerFd, Command(deadBinderDone, deathCookie)));
+            var deadClear = WriteRead(consumer, consumerFd, clearWatch, read: true);
+            Assert.Equal(0x80087210u, U32(deadClear)); Assert.Equal(deathCookie, U64(deadClear, 4));
+        }
+        else Assert.Empty(WriteRead(consumer, consumerFd, clearWatch));
+        restoredFiles.Remove(2);
+        var deadBytes = new Dictionary<int, byte[]>(); int deadArena = 0;
+        var deadGraph = restoredBinder.CaptureIdleCheckpoint(restoredFiles, file =>
+        {
+            var bytes = new byte[4096];
+            Assert.Equal(bytes.Length, file.OpenedInode!.ReadToHost(null, file, bytes, 0));
+            deadBytes.Add(deadArena, bytes); return deadArena++;
+        });
+        deadGraph = JsonSerializer.Deserialize<BinderIdleCheckpoint>(JsonSerializer.Serialize(deadGraph))!;
+        Assert.Single(deadGraph.ClosedOwners!);
+        using var deadEnv = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        deadEnv.Scheduler.RegisterProcess(deadEnv.Process); deadEnv.Sm.MountStandardDev(); deadEnv.Sm.RegisterAndroidBinderDevices();
+        manager = deadEnv.Task;
+        _ = await manager.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0); // Preserve the consumer PID gap.
+        consumer = await manager.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var deadFiles = new Dictionary<int, LinuxFile>(); var deadBackings = new Dictionary<int, LinuxFile>();
+        foreach (var (id, owner, address) in new[] { (1, manager, 0x30000UL), (3, consumer, 0x50000UL) })
+        {
+            var temporary = (uint)Open(owner, "/dev/binder"); MapArena(owner, temporary, address);
+            var backing = owner.Process.Mem.FindVmArea(address)!.File!;
+            var saved = deadGraph.Connections.Single(c => c.Description == id);
+            Assert.Equal(4096, backing.OpenedInode!.WriteFromHost(null, backing, deadBytes[saved.ArenaFile!.Value], 0));
+            deadBackings.Add(saved.ArenaFile.Value, backing);
+            Assert.Equal(0, Invoke(owner, 57, temporary));
+            var fd = (uint)Open(owner, "/dev/binder");
+            if (id == 1) managerFd = fd; else consumerFd = fd;
+            deadFiles.Add(id, owner.Process.Syscalls.GetFD((int)fd, owner)!);
+        }
+        var deadBinder = (BinderDeviceInode)deadFiles[1].OpenedInode!;
+        var deadOwner = Assert.Single(deadGraph.ClosedOwners!); var savedOwnerPid = deadOwner.Pid;
+        deadOwner.Pid = 0;
+        Assert.Throws<InvalidDataException>(() => deadBinder.RestoreIdleCheckpoint(deadGraph, deadFiles,
+            new[] { manager, consumer }.ToDictionary(t => t.TID), id => deadBackings[id]));
+        deadOwner.Pid = savedOwnerPid;
+        if (deathStage == 1)
+        {
+            var queuedDeath = Assert.Single(deadGraph.Connections.Single(connection => connection.Description == 3).IncomingNodeMessages!);
+            var queuedList = deadGraph.Connections.Single(connection => connection.Description == 3).IncomingNodeMessages!;
+            queuedList.Add(new BinderNodeMessageCheckpoint { Command = queuedDeath.Command, Cookie = queuedDeath.Cookie });
+            Assert.Throws<InvalidDataException>(() => deadBinder.RestoreIdleCheckpoint(deadGraph, deadFiles,
+                new[] { manager, consumer }.ToDictionary(t => t.TID), id => deadBackings[id]));
+            queuedList.RemoveAt(queuedList.Count - 1);
+        }
+        deadBinder.RestoreIdleCheckpoint(deadGraph, deadFiles, new[] { manager, consumer }.ToDictionary(t => t.TID), id => deadBackings[id]);
+        if (deathStage != 0)
+        {
+            if (deathStage == 1)
+            {
+                var deadNotification = WriteRead(consumer, consumerFd, [], read: true);
+                Assert.Equal(brDeadBinder, U32(deadNotification)); Assert.Equal(deathCookie, U64(deadNotification, 4));
+            }
+            var completion = WriteRead(consumer, consumerFd, Command(deadBinderDone, deathCookie), read: true);
+            Assert.Equal(0x80087210u, U32(completion)); Assert.Equal(deathCookie, U64(completion, 4));
+            Assert.Equal(-(long)Errno.EAGAIN, ExchangeResult(consumer, consumerFd, [], read: true));
+        }
+        var deadCall = MakeTransaction(consumer, Transaction, 99, ""); Put32(deadCall, 4, consumerHandle);
+        Assert.Equal(DeadReply, U32(WriteRead(consumer, consumerFd, deadCall, read: true)));
+        Assert.Empty(WriteRead(consumer, consumerFd,
+            [.. HandleCommand(0x40046306, consumerHandle), .. HandleCommand(0x40046307, consumerHandle)]));
         Assert.Equal(0, Invoke(consumer, 57, consumerFd));
         Assert.Equal(0, Invoke(manager, 57, managerFd));
     }
@@ -437,12 +918,82 @@ public sealed class BinderSyscallTests
         Assert.Equal(4, Invoke(client, 63, receiverZero, Data, 4));
         Assert.Equal(0, Invoke(client, 63, receiverNull, Data, 4));
         var duplicate = (uint)Invoke(client, 25, receiverZero, 1030, 0);
+        var sourceBinderFiles = new Dictionary<int, LinuxFile>
+        {
+            [1] = server.Process.Syscalls.GetFD((int)serverFd, server)!,
+            [2] = client.Process.Syscalls.GetFD((int)clientFd, client)!
+        };
+        var arenas = new Dictionary<int, byte[]>(); int arenaId = 0;
+        var parcelFiles = new Dictionary<int, LinuxFile>();
+        var sourceBinder = (BinderDeviceInode)sourceBinderFiles[1].OpenedInode!;
+        var graph = sourceBinder.CaptureIdleCheckpoint(sourceBinderFiles, backing =>
+        {
+            var bytes = new byte[4096]; Assert.Equal(4096, backing.OpenedInode!.ReadToHost(null, backing, bytes, 0));
+            arenas.Add(arenaId, bytes); return arenaId++;
+        }, parcel =>
+        {
+            var existing = parcelFiles.FirstOrDefault(pair => ReferenceEquals(pair.Value, parcel));
+            if (existing.Value != null) return existing.Key;
+            int id = parcelFiles.Count + 100; parcelFiles.Add(id, parcel); return id;
+        });
+        graph = JsonSerializer.Deserialize<BinderIdleCheckpoint>(JsonSerializer.Serialize(graph))!;
+        Assert.Equal(2, Assert.Single(graph.Connections.Single(c => c.Description == 2).Allocations
+            .Where(a => a.ParcelFdObligations != null)).ParcelFdObligations!.Count);
+        using (var destination = new SyscallTestEnv(architecture: GuestArchitecture.AArch64))
+        {
+            destination.Scheduler.RegisterProcess(destination.Process);
+            destination.Sm.MountStandardDev(); destination.Sm.RegisterAndroidBinderDevices();
+            var targetServer = destination.Task;
+            var targetClient = await targetServer.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+            var targets = new[] { targetServer, targetClient };
+            var restoredFiles = new Dictionary<int, LinuxFile>(); var restoredArenas = new Dictionary<int, LinuxFile>();
+            uint targetClientFd = 0;
+            for (int i = 0; i < targets.Length; i++)
+            {
+                var temporary = (uint)Open(targets[i], "/dev/hwbinder"); MapArena(targets[i], temporary, i == 0 ? 0x30000UL : 0x40000UL);
+                var backing = targets[i].Process.Mem.FindVmArea(i == 0 ? 0x30000UL : 0x40000UL)!.File!;
+                var saved = graph.Connections.Single(c => c.Description == i + 1);
+                Assert.Equal(4096, backing.OpenedInode!.WriteFromHost(null, backing, arenas[saved.ArenaFile!.Value], 0));
+                restoredArenas.Add(saved.ArenaFile.Value, backing);
+                Assert.Equal(0, Invoke(targets[i], 57, temporary));
+                var binderFd = (uint)Open(targets[i], "/dev/hwbinder"); if (i == 1) targetClientFd = binderFd;
+                restoredFiles.Add(i + 1, targets[i].Process.Syscalls.GetFD((int)binderFd, targets[i])!);
+            }
+            var targetParcelFiles = new Dictionary<int, LinuxFile>();
+            foreach (var item in graph.Connections.Single(c => c.Description == 2).Allocations
+                         .SelectMany(a => a.ParcelFdObligations ?? []))
+            {
+                var path = parcelFiles[item.File].Dentry.Name.ToString();
+                var targetFd = (uint)Open(targetClient, path == "zero" ? "/dev/zero" : "/dev/null");
+                Assert.Equal(item.Fd, (int)targetFd);
+                targetParcelFiles.Add(item.File, targetClient.Process.Syscalls.GetFD(item.Fd, targetClient)!);
+            }
+            var targetDuplicate = (uint)Invoke(targetClient, 25, receiverZero, 1030, 0);
+            var targetBinder = (BinderDeviceInode)restoredFiles[1].OpenedInode!;
+            targetBinder.RestoreIdleCheckpoint(graph, restoredFiles, targets.ToDictionary(task => task.TID),
+                id => restoredArenas[id], id => targetParcelFiles[id]);
+            Assert.Equal(0, Invoke(targetClient, 57, receiverZero));
+            Assert.Equal(receiverZero, (uint)Invoke(targetClient, 24, targetDuplicate, receiverZero, 0));
+            Assert.Empty(WriteRead(targetClient, targetClientFd, Command(FreeBuffer, buffer)));
+            Assert.Equal(4, Invoke(targetClient, 63, receiverZero, Data, 4));
+            Assert.Equal(-(long)Errno.EBADF, Invoke(targetClient, 25, receiverNull, 1));
+        }
+        // Reinstall the same open file description in the original numeric slot.
+        // The parcel owns the old slot incarnation, not this replacement.
+        Assert.Equal(0, Invoke(client, 57, receiverZero));
+        Assert.Equal(receiverZero, (uint)Invoke(client, 24, duplicate, receiverZero, 0));
+        int recaptureArena = 0;
+        var afterReuse = sourceBinder.CaptureIdleCheckpoint(sourceBinderFiles, _ => recaptureArena++,
+            parcel => parcelFiles.Single(pair => ReferenceEquals(pair.Value, parcel)).Key);
+        Assert.Single(Assert.Single(afterReuse.Connections.Single(c => c.Description == 2).Allocations
+            .Where(a => a.ParcelFdObligations != null)).ParcelFdObligations!);
 
         Assert.Empty(WriteRead(client, clientFd, Command(FreeBuffer, buffer)));
-        Assert.Equal(-(long)Errno.EBADF, Invoke(client, 25, receiverZero, 1));
+        Assert.Equal(4, Invoke(client, 63, receiverZero, Data, 4));
         Assert.Equal(-(long)Errno.EBADF, Invoke(client, 25, receiverNull, 1));
         Assert.Equal(4, Invoke(client, 63, duplicate, Data, 4));
         Assert.Equal(0, Invoke(client, 57, duplicate));
+        Assert.Equal(0, Invoke(client, 57, receiverZero));
 
         // With one free slot, the two-FD delivery fails and leaves the slot available.
         Assert.Equal(Complete, U32(WriteRead(client, clientFd, request, read: true)));

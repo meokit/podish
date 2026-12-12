@@ -47,7 +47,7 @@ internal sealed class LinuxDmabufResource(WaylandClient client, uint objectId, u
     }
 }
 
-internal sealed class LinuxBufferParamsResource(WaylandClient client, uint objectId, uint version)
+internal sealed partial class LinuxBufferParamsResource(WaylandClient client, uint objectId, uint version)
     : WaylandResource(client, objectId, version, ZwpLinuxBufferParamsV1Protocol.InterfaceName)
 {
     private LinuxFile? _file;

@@ -215,6 +215,12 @@ exercise generation and staging in a local build.
 deployment. The content-addressed TAR, index, and pack URLs in R2 stay
 usable by running clients across website upgrades.
 
+The [planned Browser startup snapshot stage](browser-snapshots.md#预构建启动快照与发布管线)
+exports from a booted Release Browser runtime. It pairs the snapshot with
+its image and runtime artifacts, verifies a fresh-worker restore, and
+publishes the immutable package to R2 before Pages exposes its startup
+manifest.
+
 **Release gating:** the workflow retains the existing prohibition on
 qualification builds and debug probes. An image verification or deployment
 smoke pass does not authorize exposing the experimental Tailnet data plane;

@@ -90,7 +90,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
     internal Inode CreateInode(SuperBlock superBlock) => new DeviceInode(superBlock, this);
 
-    private sealed class DeviceInode : Inode, IAsyncIoctl
+    private sealed class DeviceInode : Inode, IAsyncIoctl, IFilePrivateSnapshot
     {
         private readonly AngleDevice _device;
 
@@ -121,6 +121,41 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             base.Release(file);
         }
 
+        public string SnapshotKind => "podish.gles.v1";
+
+        public byte[] CaptureFilePrivateSnapshot(LinuxFile file)
+        {
+            using (_device._angle.EnterDisplayLock())
+            {
+                if (file.PrivateData is not Session session || !_device._sessions.Contains(session))
+                    throw new InvalidOperationException("Graphics file has no live session.");
+                return GraphicsFileSnapshot.CaptureGles(session.NextId,
+                    session.Lost ? session.LostContexts : session.Contexts.Where(e => !e.Value.Deleted).Select(e => e.Key),
+                    session.Lost ? session.LostSurfaces : session.Surfaces.Where(e => !e.Value.Deleted).Select(e => e.Key),
+                    session.Lost ? session.LostImages : session.Images.Keys.Concat(session.LinearImages.Keys).Distinct(),
+                    session.Lost ? session.LostBindings : session.Bindings.Keys.Where(t => !t.Exited).Select(t => (uint)t.TID));
+            }
+        }
+
+        public void RestoreFilePrivateSnapshot(LinuxFile file, ReadOnlySpan<byte> record)
+        {
+            var snapshot = GraphicsFileSnapshot.ReadGles(record);
+            using (_device._angle.EnterDisplayLock())
+            {
+                // The coordinator opens the file first, then restores its state.
+                // Refuse to overwrite a session that has already reached the guest.
+                if (file.PrivateData is not Session session || !_device._sessions.Contains(session) ||
+                    session.Owner != null || session.Contexts.Count != 0 || session.Surfaces.Count != 0)
+                    throw new InvalidOperationException("Graphics restore requires a fresh file session.");
+                session.NextId = snapshot.NextId;
+                session.LostContexts.UnionWith(snapshot.Contexts);
+                session.LostSurfaces.UnionWith(snapshot.Surfaces);
+                session.LostImages.UnionWith(snapshot.Images);
+                session.LostBindings.UnionWith(snapshot.Bindings);
+                session.Lost = snapshot.Contexts.Count + snapshot.Surfaces.Count + snapshot.Images.Count + snapshot.Bindings.Count != 0;
+            }
+        }
+
         private static bool MatchesRequest(FiberTask task, uint request) =>
             task.CPU.IsAArch64 ? request == Request64 : request is RequestV1 or RequestV2;
 
@@ -144,6 +179,11 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         internal readonly Dictionary<uint, LinearImage> LinearImages = [];
         internal readonly Dictionary<LinearImageKey, LinearImage> LinearImageCache = [];
         internal Process? Owner;
+        internal bool Lost;
+        internal bool LossLogged;
+        internal readonly HashSet<uint> LostContexts = [], LostSurfaces = [], LostImages = [], LostBindings = [];
+        // Lost nonzero MakeCurrent is rejected, so each restored binding stays on its TID.
+        internal readonly HashSet<uint> LostErrorDrained = [];
         internal readonly GuestGraphicsStringCache Strings = new();
         internal uint NextId = 1;
     }
@@ -228,6 +268,38 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                 if (!ReferenceEquals(session.Owner, task.Process)) return -(int)Errno.EPERM;
                 bool stringAddress = extended && op is GeneratedGlesAbi.StringAddress or GeneratedGlesAbi.StringIndexAddress;
                 bool glCall = stringAddress || op >= GlFirst && op - GlFirst < GlNames.Length;
+                if (session.Lost)
+                {
+                    // Never dispatch an old logical ID to the native backend. Destruction
+                    // and unbinding are harmless so guest libraries can release objects.
+                    value = ResolveLostCall(op, args[0], (uint)task.TID, glCall,
+                        session.LostContexts, session.LostSurfaces, session.LostImages,
+                        session.LostBindings, session.LostErrorDrained, out bool recovered);
+                    if (recovered)
+                    {
+                        session.Lost = false;
+                        session.LostErrorDrained.Clear();
+                    }
+                    int result = WriteIoctlResult(task, address, value, false);
+                    if (result == 0 && !session.LossLogged &&
+                        (glCall ? op == GlGetError && value == 0x0507 : value == -EGL_CONTEXT_LOST))
+                    {
+                        session.LossLogged = true;
+                        string operation = glCall ? GlNames[(int)(op - GlFirst)] : (EglOperation)op switch
+                        {
+                            EglOperation.Initialize => "eglInitialize",
+                            EglOperation.CreateContext => "eglCreateContext",
+                            EglOperation.MakeCurrent => "eglMakeCurrent",
+                            EglOperation.SwapBuffers => "eglSwapBuffers",
+                            _ => Enum.GetName(typeof(EglOperation), op) ?? $"opcode {op}"
+                        };
+                        _logger.LogInformation("Restored graphics session reported {Error}: PID {Pid}, TID {Tid}, operation {Operation}",
+                            glCall ? "GL_CONTEXT_LOST" : "EGL_CONTEXT_LOST", task.PID, task.TID, operation);
+                    }
+                    return result;
+                }
+                if (!glCall && RequiresNewId(op) && !CanAllocateId(session.NextId))
+                    return WriteIoctlResult(task, address, -EGL_BAD_ALLOC, false);
                 // EGL presentation, image lifetime and queue fence operations
                 // may consume or publish the backing on the current binding.
                 if (!glCall) FlushAliasBatch("egl");
@@ -297,6 +369,50 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         {
             return -(int)ex.Errno;
         }
+    }
+
+    internal static bool CanAllocateId(uint nextId) => nextId is > 0 and <= int.MaxValue;
+
+    private static bool RequiresNewId(uint op) => (EglOperation)op is
+        EglOperation.CreateContext or EglOperation.CreateSurface or EglOperation.CreateGbmSurface or
+        EglOperation.CreateAndroidWindow or EglOperation.ImportImage or EglOperation.ImportAndroidBuffer;
+
+    // Pure with respect to native graphics: also usable by headless snapshot tests.
+    // The sets are the restored logical IDs and bound guest thread IDs.
+    internal static int ResolveLostCall(uint op, uint first, uint tid, bool glCall,
+        HashSet<uint> contexts, HashSet<uint> surfaces, HashSet<uint> images,
+        HashSet<uint> bindings, HashSet<uint> drained, out bool recovered)
+    {
+        // Image binding entry points are GLES calls carried in the EGL opcode range.
+        bool lostGlCall = glCall || op is (uint)EglOperation.ImageTexture or (uint)EglOperation.ImageRenderbuffer;
+        int value;
+        if (lostGlCall)
+        {
+            if (op == GlGetError && glCall)
+                value = bindings.Contains(tid) && drained.Add(tid) ? 0x0507 : 0;
+            else
+            {
+                drained.Remove(tid);
+                value = 0;
+            }
+        }
+        else value = op switch
+        {
+            (uint)EglOperation.DestroyContext => contexts.Remove(first) ? 0 : -EGL_BAD_CONTEXT,
+            (uint)EglOperation.DestroySurface => surfaces.Remove(first) ? 0 : -EGL_BAD_SURFACE,
+            (uint)EglOperation.DestroyImage => images.Remove(first) ? 0 : -EGL_BAD_PARAMETER,
+            (uint)EglOperation.ReleaseThread => 0,
+            (uint)EglOperation.MakeCurrent when first == 0 => 0,
+            _ => -EGL_CONTEXT_LOST
+        };
+        if (!lostGlCall && (op == (uint)EglOperation.ReleaseThread ||
+            (op == (uint)EglOperation.MakeCurrent && first == 0)))
+        {
+            bindings.Remove(tid);
+            drained.Remove(tid);
+        }
+        recovered = contexts.Count + surfaces.Count + images.Count + bindings.Count == 0;
+        return value;
     }
 
     private int DispatchOrdinaryGl(Context context, uint op, GlesArgs args, GuestMemory guest)

@@ -476,7 +476,23 @@ int X86_Destroy(EmuState* state) {
 // Register Access
 // ----------------------------------------------------------------------------
 
+uint32_t X86_SnapshotAbiVersion() { return 1; }
+
 uint32_t X86_RegRead(EmuState* state, int reg_index) {
+    switch (reg_index) {
+        case 8:
+            return state->ctx.fpu_ip;
+        case 9:
+            return state->ctx.fpu_dp;
+        case 10:
+            return state->ctx.fpu_opcode;
+        case 11:
+            return state->ctx.fpu_cs;
+        case 12:
+            return state->ctx.fpu_ds;
+        case 13:
+            return state->ctx.eflags_mask;
+    }
     if (reg_index >= 0 && reg_index < 8) {
         return state->ctx.regs[reg_index];
     }
@@ -484,6 +500,26 @@ uint32_t X86_RegRead(EmuState* state, int reg_index) {
 }
 
 void X86_RegWrite(EmuState* state, int reg_index, uint32_t val) {
+    switch (reg_index) {
+        case 8:
+            state->ctx.fpu_ip = val;
+            return;
+        case 9:
+            state->ctx.fpu_dp = val;
+            return;
+        case 10:
+            state->ctx.fpu_opcode = static_cast<uint16_t>(val);
+            return;
+        case 11:
+            state->ctx.fpu_cs = static_cast<uint16_t>(val);
+            return;
+        case 12:
+            state->ctx.fpu_ds = static_cast<uint16_t>(val);
+            return;
+        case 13:
+            state->ctx.eflags_mask = val;
+            return;
+    }
     if (reg_index >= 0 && reg_index < 8) {
         state->ctx.regs[reg_index] = val;
     }

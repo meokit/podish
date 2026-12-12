@@ -46,6 +46,10 @@ public partial class VMAManager
     public GuestAddressSpaceLayout? Layout { get; set; }
     internal ProcessAddressSpaceHandle? AddressSpaceHandle { get; private set; }
     internal MemoryRuntimeContext MemoryContext { get; }
+#if FIBER_I386_SMP
+    // Restore prefaults executable pages before the engine has a task owner.
+    internal bool CheckpointI386SmpPrefault { get; set; }
+#endif
     public bool LockFutureMappings { get; set; }
     public bool LockFutureOnFault { get; set; }
 
@@ -995,7 +999,7 @@ public partial class VMAManager
 
         var pageIndex = vma.GetPageIndex(pageAddr);
         var privatePage = privateObject.PeekVmPage(pageIndex);
-        return privatePage == null || privatePage.Value.HostPage.OwnerResidentCount > 1;
+        return privatePage == null || privatePage.Value.HostPage.Kind == HostPageKind.Zero || privatePage.Value.HostPage.OwnerResidentCount > 1;
     }
 
     private static void VisitNativeMappedPages(Engine engine, ulong start, ulong end,
@@ -1409,12 +1413,20 @@ public partial class VMAManager
     // A device staging allocation belongs to the current guest address space and is
     // recreated by the driver after fork, independently of the parent's device session.
     public VmArea MapDeviceStaging(Engine engine, ulong length, string name)
+        => MapDevicePrivateRegion(engine, length, name, deviceContents: true);
+
+    // Guest-visible dispatch/string metadata contains no native device memory.
+    public VmArea MapDeviceGuestMetadata(Engine engine, ulong length, string name)
+        => MapDevicePrivateRegion(engine, length, name, deviceContents: false);
+
+    private VmArea MapDevicePrivateRegion(Engine engine, ulong length, string name, bool deviceContents)
     {
         using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
         var address = Mmap(0, length, Protection.Read | Protection.Write,
             MapFlags.Private | MapFlags.Anonymous, null, 0, name, engine);
         var area = FindVmArea(address)!;
         area.DontFork = true;
+        area.IsDeviceStaging = deviceContents;
         return area;
     }
 
@@ -1843,6 +1855,7 @@ public partial class VMAManager
                 Offset = vma.File != null ? oldOffset + midDiff : 0,
                 VmPgoff = vma.GetPageIndex(overlapStart),
                 DontFork = vma.DontFork,
+                IsDeviceStaging = vma.IsDeviceStaging,
                 WipeOnFork = vma.WipeOnFork,
                 LockOnFault = vma.LockOnFault,
                 GrowDownLimit = vma.GrowDownLimit,
@@ -1883,6 +1896,7 @@ public partial class VMAManager
                     Offset = vma.File != null ? oldOffset + rightDiff : 0,
                     VmPgoff = vma.GetPageIndex(overlapEnd),
                     DontFork = vma.DontFork,
+                    IsDeviceStaging = vma.IsDeviceStaging,
                     WipeOnFork = vma.WipeOnFork,
                     LockOnFault = vma.LockOnFault,
                     GrowDownLimit = vma.GrowDownLimit,
@@ -1909,6 +1923,7 @@ public partial class VMAManager
                 vma.Offset = mid.Offset;
                 vma.VmPgoff = mid.VmPgoff;
                 vma.DontFork = mid.DontFork;
+                vma.IsDeviceStaging = mid.IsDeviceStaging;
                 vma.WipeOnFork = mid.WipeOnFork;
                 vma.LockOnFault = mid.LockOnFault;
                 vma.GrowDownLimit = mid.GrowDownLimit;
@@ -2158,6 +2173,7 @@ public partial class VMAManager
                             VmAnonVma = ShareVmAnonVmaForSplit(vma),
                             VmPgoff = vma.GetPageIndex(tailStart),
                             DontFork = vma.DontFork,
+                            IsDeviceStaging = vma.IsDeviceStaging,
                             WipeOnFork = vma.WipeOnFork,
                             LockOnFault = vma.LockOnFault,
                             GrowDownLimit = vma.GrowDownLimit,
@@ -2340,6 +2356,7 @@ public partial class VMAManager
                     FileMapping = null,
                     Offset = vma.File != null ? oldOffset + midDiff : 0,
                     DontFork = vma.DontFork,
+                    IsDeviceStaging = vma.IsDeviceStaging,
                     WipeOnFork = vma.WipeOnFork,
                     LockOnFault = vma.LockOnFault,
                     GrowDownLimit = vma.GrowDownLimit,
@@ -2382,6 +2399,7 @@ public partial class VMAManager
                         FileMapping = originalFileMapping?.AddRef(),
                         Offset = vma.File != null ? oldOffset + rightDiff : 0,
                         DontFork = vma.DontFork,
+                        IsDeviceStaging = vma.IsDeviceStaging,
                         WipeOnFork = vma.WipeOnFork,
                         LockOnFault = vma.LockOnFault,
                         GrowDownLimit = vma.GrowDownLimit,
@@ -2409,6 +2427,7 @@ public partial class VMAManager
                     vma.FileMapping = mid.FileMapping;
                     vma.Offset = mid.Offset;
                     vma.DontFork = mid.DontFork;
+                    vma.IsDeviceStaging = mid.IsDeviceStaging;
                     vma.WipeOnFork = mid.WipeOnFork;
                     vma.LockOnFault = mid.LockOnFault;
                     vma.GrowDownLimit = mid.GrowDownLimit;
@@ -2903,7 +2922,7 @@ public partial class VMAManager
                     if (IsPrivateVma(targetVma))
                     {
                         if (newBinding.OwnerKind == MappedPageOwnerKind.AddressSpace ||
-                            newBinding.HostPage.OwnerResidentCount > 1)
+                            newBinding.HostPage.Kind == HostPageKind.Zero || newBinding.HostPage.OwnerResidentCount > 1)
                             mappedPerms &= ~Protection.Write;
                     }
 
@@ -2972,6 +2991,7 @@ public partial class VMAManager
                         AnonymousName = vma.AnonymousName,
                         VmMapping = vma.VmMapping,
                         DontFork = vma.DontFork,
+                        IsDeviceStaging = vma.IsDeviceStaging,
                         WipeOnFork = vma.WipeOnFork,
                         LockOnFault = vma.LockOnFault,
                         GrowDownLimit = vma.GrowDownLimit,
@@ -2990,6 +3010,7 @@ public partial class VMAManager
                         AnonymousName = vma.AnonymousName,
                         VmMapping = vma.VmMapping,
                         DontFork = vma.DontFork,
+                        IsDeviceStaging = vma.IsDeviceStaging,
                         WipeOnFork = vma.WipeOnFork,
                         LockOnFault = vma.LockOnFault,
                         GrowDownLimit = vma.GrowDownLimit,
@@ -3022,6 +3043,7 @@ public partial class VMAManager
                         AnonymousName = vma.AnonymousName,
                         VmMapping = vma.VmMapping,
                         DontFork = vma.DontFork,
+                        IsDeviceStaging = vma.IsDeviceStaging,
                         WipeOnFork = vma.WipeOnFork,
                         LockOnFault = vma.LockOnFault,
                         GrowDownLimit = vma.GrowDownLimit,
@@ -3050,6 +3072,7 @@ public partial class VMAManager
                         AnonymousName = vma.AnonymousName,
                         VmMapping = vma.VmMapping,
                         DontFork = vma.DontFork,
+                        IsDeviceStaging = vma.IsDeviceStaging,
                         WipeOnFork = vma.WipeOnFork,
                         LockOnFault = vma.LockOnFault,
                         GrowDownLimit = vma.GrowDownLimit,
@@ -3163,7 +3186,7 @@ public partial class VMAManager
         if (!preferWritableMappedPage && inode is HostInode hostInode && IsPrivateVma(vma) &&
             (vma.Perms & Protection.Write) == 0 &&
             absoluteFileOffset == (long)pageIndex * LinuxConstants.PageSize &&
-            !engine.IsAArch64 && engine.Owner is FiberTask { CommonKernel.I386VirtualCpuCount: > 1 } &&
+            !engine.IsAArch64 && (CheckpointI386SmpPrefault || engine.Owner is FiberTask { CommonKernel.I386VirtualCpuCount: > 1 }) &&
             ((vma.Perms & Protection.Exec) != 0 || HasExecutableVmaForBacking(hostInode)))
         {
             // Use the inode's canonical page cache so file writes, shrink, and
@@ -3328,7 +3351,7 @@ public partial class VMAManager
     {
         var pageRecord = privateObject.PeekVmPage(pageIndex) ?? throw new InvalidOperationException("Page must exist.");
         var ownerResidentCount = pageRecord.HostPage.OwnerResidentCount;
-        if (ownerResidentCount <= 1)
+        if (pageRecord.HostPage.Kind != HostPageKind.Zero && ownerResidentCount <= 1)
         {
             privateObject.MarkDirty(pageIndex);
             TbCoh.OnWriteFault(this, pageStart, pageRecord.Ptr);
@@ -3490,10 +3513,12 @@ public partial class VMAManager
             var count = Math.Min(word.Length, (int)LinuxConstants.PageSize - offset);
             var privateMapping = IsPrivateVma(vma);
             if (write && !privateMapping && (vma.Perms & Protection.Write) == 0) return false;
-            if (vma.IsFileBacked) SyncFileBackedVmaMapping(vma, engine);
+            var index = GetVmaPageIndex(vma, page);
+            var staleBacking = vma.LogicalInode is StaleSnapshotInode || vma.File?.OpenedInode is StaleSnapshotInode;
+            if (staleBacking && (!privateMapping || vma.VmAnonVma?.PeekVmPage(index) == null)) return false;
+            if (vma.IsFileBacked && !staleBacking) SyncFileBackedVmaMapping(vma, engine);
             ApplyPendingMetadataOnlyNativeRemap(page, engine);
 
-            var index = GetVmaPageIndex(vma, page);
             if (write || !PageMapping.TryGet(page, out _))
             {
                 var result = privateMapping
@@ -3690,6 +3715,65 @@ public partial class VMAManager
         }
     }
 
+    /// <summary>Restore an independently saved private COW page without reading its file backing.</summary>
+    internal unsafe void RestoreSnapshotPrivatePage(VmArea vma, ulong page, ReadOnlySpan<byte> data)
+    {
+        if (!IsPrivateVma(vma) || page < vma.Start || page >= vma.End ||
+            (page & LinuxConstants.PageOffsetMask) != 0 || data.Length != LinuxConstants.PageSize)
+            throw new ArgumentException("Invalid private snapshot page.");
+        var index = GetVmaPageIndex(vma, page);
+        var anon = EnsurePrivateObject(vma);
+        if (anon.PeekVmPage(index) != null)
+            throw new InvalidDataException("Duplicate private snapshot page.");
+        if (!MemoryContext.BackingPagePool.TryAllocAnonPageMayFail(out var handle, AllocationClass.Cow,
+                AllocationSource.CowFirstPrivate))
+            throw new OutOfMemoryException("Cannot restore private snapshot page.");
+        try
+        {
+            data.CopyTo(new Span<byte>((void*)handle.Pointer, LinuxConstants.PageSize));
+            anon.SetPage(index, ref handle);
+            anon.MarkDirty(index);
+        }
+        finally
+        {
+            BackingPageHandle.Release(ref handle);
+        }
+    }
+
+    // Install another owner of the same backing. Normal anonymous fault handling
+    // detects multiple owners and breaks CoW on the first write.
+    internal IntPtr RestoreSnapshotSharedPrivatePage(VmArea vma, ulong page, ReadOnlySpan<byte> data, IntPtr existing)
+    {
+        if (existing == IntPtr.Zero)
+        {
+            RestoreSnapshotPrivatePage(vma, page, data);
+            return vma.VmAnonVma!.PeekPage(GetVmaPageIndex(vma, page));
+        }
+        if (!IsPrivateVma(vma) || page < vma.Start || page >= vma.End ||
+            (page & LinuxConstants.PageOffsetMask) != 0)
+            throw new ArgumentException("Invalid private snapshot page.");
+        var index = GetVmaPageIndex(vma, page);
+        var anon = EnsurePrivateObject(vma);
+        if (anon.PeekVmPage(index) != null) throw new InvalidDataException("Duplicate private snapshot page.");
+        anon.Pages.InstallExistingHostPage(index, existing, HostPageKind.Anon);
+        anon.MarkDirty(index);
+        return existing;
+    }
+
+    internal void RestoreSnapshotZeroPage(VmArea vma, ulong page)
+    {
+        if (!IsPrivateVma(vma) || page < vma.Start || page >= vma.End ||
+            (page & LinuxConstants.PageOffsetMask) != 0)
+            throw new ArgumentException("Invalid private snapshot page.");
+        var index = GetVmaPageIndex(vma, page);
+        var anon = EnsurePrivateObject(vma);
+        if (anon.PeekVmPage(index) != null) throw new InvalidDataException("Duplicate private snapshot page.");
+        var zero = MemoryContext.AcquireZeroMappingPage(0);
+        if (zero == IntPtr.Zero) throw new OutOfMemoryException("Cannot restore zero snapshot page.");
+        anon.Pages.InstallExistingHostPage(index, zero, HostPageKind.Zero);
+        anon.MarkDirty(index);
+    }
+
     public FaultResult HandleFaultDetailed(ulong addr, bool isWrite, Engine engine)
     {
         return HandleFaultDetailedCore(addr, isWrite, engine, autoLock: true);
@@ -3709,10 +3793,20 @@ public partial class VMAManager
         if (vma.Perms == Protection.None)
             return FaultResult.Segv;
 
-        if (vma.IsFileBacked)
+        var pageStart = addr & LinuxConstants.PageMask64;
+        var staleBacking = vma.LogicalInode is StaleSnapshotInode || vma.File?.OpenedInode is StaleSnapshotInode;
+        if (staleBacking)
+        {
+            if (isWrite && (vma.Perms & Protection.Write) == 0)
+                return FaultResult.Segv;
+            // Private COW pages have their own backing and survive the loss of the file.
+            var index = GetVmaPageIndex(vma, pageStart);
+            if (!IsPrivateVma(vma) || vma.VmAnonVma?.PeekVmPage(index) == null)
+                return FaultResult.BusError;
+        }
+        else if (vma.IsFileBacked)
             SyncFileBackedVmaMapping(vma, engine);
 
-        var pageStart = addr & LinuxConstants.PageMask64;
         ApplyPendingMetadataOnlyNativeRemap(pageStart, engine);
         var pageIndex = GetVmaPageIndex(vma, pageStart);
 

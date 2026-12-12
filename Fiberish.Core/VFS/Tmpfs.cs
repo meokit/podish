@@ -176,6 +176,7 @@ public class TmpfsInode : IndexedMemoryInode
     protected override bool PinNamespaceDentries => true;
 
     public bool IsMemfd { get; set; }
+    internal bool IsDmaHeapBacking { get; set; }
     public bool AllowSealing { get; set; }
     public uint SealFlags { get; private set; } = F_SEAL_SEAL;
     public bool IsMemfdExecutable { get; private set; }
@@ -192,6 +193,28 @@ public class TmpfsInode : IndexedMemoryInode
         IsMemfdExecutable = executable;
         IsMemfdNoExecSealed = noExecSeal;
         MemfdDisplayName = string.IsNullOrEmpty(displayName) ? "anon" : displayName;
+    }
+
+    internal static void ValidateMemfdCheckpoint(TmpfsCheckpointInode record)
+    {
+        if (!record.IsMemfd)
+        {
+            if (record.AllowSealing || record.SealFlags != F_SEAL_SEAL || record.IsMemfdExecutable || record.IsMemfdNoExecSealed)
+                throw new InvalidDataException("Invalid non-memfd seal state.");
+            return;
+        }
+        if (record.Type != InodeType.File || (record.SealFlags & ~KnownSealMask) != 0 ||
+            (!record.AllowSealing && record.SealFlags != F_SEAL_SEAL) ||
+            (record.IsMemfdExecutable && record.IsMemfdNoExecSealed))
+            throw new InvalidDataException("Invalid memfd state.");
+    }
+
+    internal void RestoreMemfdCheckpoint(TmpfsCheckpointInode record)
+    {
+        ValidateMemfdCheckpoint(record);
+        if (!record.IsMemfd) return;
+        InitializeMemfd(record.MemfdDisplayName, record.AllowSealing, record.IsMemfdExecutable, record.IsMemfdNoExecSealed);
+        SealFlags = record.SealFlags;
     }
 
     public int AddSeals(uint seals)

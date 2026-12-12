@@ -11,6 +11,10 @@ on:
         description: Publish to the andish Cloudflare Pages project (requires production credentials)
         default: false
         type: boolean
+      startup_snapshot:
+        description: Run real Android startup snapshot qualification (experimental)
+        default: false
+        type: boolean
       r2_bucket:
         description: R2 bucket provisioned for Andish Android images
         default: andish
@@ -22,6 +26,9 @@ on:
         required: true
         type: string
       deploy:
+        default: false
+        type: boolean
+      startup_snapshot:
         default: false
         type: boolean
       r2_bucket:
@@ -136,6 +143,7 @@ jobs:
       - name: Test Android release and verify qualification exports are absent
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_android_pages.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_startup_snapshot.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_andish_deploy_smoke.py' -v
           python3 -m unittest discover -s scripts/tests -p 'test_deploy_pages.py' -v
           node --experimental-strip-types --test Podish.Browser/cloudflare-pages/test/*.test.mjs
@@ -151,6 +159,27 @@ jobs:
             --android-release-dir artifacts/andish-images \
             --android-bundle-out artifacts/andish-browser \
             --skip-upload --skip-deploy
+
+      # The real-runtime harness is intentionally required and not simulated.
+      # It must export startup.podish-snapshot and qualification.json.
+      - name: Capture and qualify Android startup snapshot
+        if: inputs.startup_snapshot
+        run: |
+          test -f tests/android/browser_startup_snapshot_qualification.py || { echo "Real Android startup snapshot qualification is not available" >&2; exit 1; }
+          python3 tests/android/browser_startup_snapshot_qualification.py --bundle artifacts/andish-browser --out artifacts/startup-qualification
+          python3 Podish.Browser/scripts/startup_snapshot.py \
+            --package artifacts/startup-qualification/startup.podish-snapshot \
+            --qualification artifacts/startup-qualification/qualification.json \
+            --publish-dir artifacts/browser-publish/wwwroot --image-release-dir artifacts/andish-images \
+            --browser-run-id "$GITHUB_RUN_ID" --out artifacts/andish-browser-startup-snapshots
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.startup_snapshot
+        with:
+          name: andish-browser-startup-snapshots
+          path: artifacts/andish-browser-startup-snapshots/
+          compression-level: 0
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
@@ -174,5 +203,6 @@ jobs:
     with:
       image_run_id: ${{ inputs.image_run_id }}
       browser_run_id: ${{ github.run_id }}
+      startup_snapshot: ${{ inputs.startup_snapshot }}
       r2_bucket: ${{ inputs.r2_bucket }}
     secrets: inherit

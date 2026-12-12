@@ -221,7 +221,7 @@ public interface IGuestNetworkListener
 ///     <see cref="Generation" /> and notify subscribed listeners so bound netlink sockets can
 ///     deliver multicast change notifications.
 /// </summary>
-public sealed class GuestNetworkState
+public sealed partial class GuestNetworkState
 {
     public const int MinMtu = 68;
     public const int MaxMtu = 65536;

@@ -178,6 +178,44 @@ public class TimeWheel
 
     public long? GetNextExpiration() => FindNextExpirations(includeCanceled: false).Live;
 
+    // Enumerate in insertion order within each current wheel bucket. Re-inserting
+    // in this order recreates the bucket traversal order, including equal deadlines.
+    internal List<Timer> CaptureLiveTimers()
+    {
+        var result = new List<Timer>();
+        foreach (var level in new[] { _tv1, _tv2, _tv3, _tv4, _tv5 })
+            foreach (var head in level)
+            {
+                var bucket = new List<Timer>();
+                for (var timer = head; timer != null; timer = timer.Next)
+                    if (!timer.Canceled) bucket.Add(timer);
+                bucket.Reverse();
+                result.AddRange(bucket);
+            }
+        return result;
+    }
+
+    internal void RemoveCheckpointTimers(IEnumerable<Timer> timers)
+    {
+        var remove = timers.ToHashSet(ReferenceEqualityComparer.Instance);
+        foreach (var level in new[] { _tv1, _tv2, _tv3, _tv4, _tv5 })
+            for (var i = 0; i < level.Length; i++)
+                for (var timer = level[i]; timer != null;)
+                {
+                    var next = timer.Next;
+                    if (remove.Contains(timer))
+                    {
+                        if (timer.Prev == null) level[i] = next;
+                        else timer.Prev.Next = next;
+                        if (next != null) next.Prev = timer.Prev;
+                        timer.Next = timer.Prev = null;
+                        timer.Cancel();
+                        _count--;
+                    }
+                    timer = next;
+                }
+    }
+
     internal long? GetNextIdleExpiration()
     {
         var deadlines = FindNextExpirations(includeCanceled: true);

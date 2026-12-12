@@ -17,7 +17,7 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
     private readonly ulong _sequence = sequence;
     // sync_fence_info.timestamp_ns uses CLOCK_MONOTONIC, not the scheduler's
     // relative timer or the time at which libsync happens to query the fd.
-    private ulong _timestampNs = signaled ? MonotonicNanoseconds() : 0;
+    private ulong _timestampNs = signaled ? (ulong)scheduler.GuestMonotonicNanoseconds : 0;
     private volatile int _status = signaled ? 1 : 0;
     private List<WeakReference<VirtualGpuFence>>? _dependents;
     private (VirtualGpuFence First, VirtualGpuFence Second)? _dependencies;
@@ -50,7 +50,18 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
         get { lock (_gate) return (_status, _timestampNs); }
     }
 
-    private static ulong MonotonicNanoseconds() => (ulong)MonotonicClock.Nanoseconds;
+    internal static VirtualGpuFence FromSnapshot(KernelScheduler scheduler, int status, ulong timestampNs)
+    {
+        if (status is not (1 or -(int)Errno.EIO)) throw new InvalidDataException("Invalid GPU fence status.");
+        var fence = new VirtualGpuFence(scheduler);
+        fence._status = status;
+        fence._timestampNs = timestampNs;
+        return fence;
+    }
+
+    private ulong MonotonicNanoseconds() => (ulong)scheduler.GuestMonotonicNanoseconds;
+
+    internal ulong TranslateHostTimestamp(ulong timestampNs) => scheduler.GuestMonotonicFromHostNanoseconds(timestampNs);
 
     // A pending write may be admitted only by its own real completion
     // dependency (including a sync_file merge). Never trust a guest's
@@ -191,7 +202,7 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
             lock (fence._gate)
             {
                 if (fence.Signaled) continue;
-                fence._timestampNs = item.TimestampNs ?? MonotonicNanoseconds();
+                fence._timestampNs = item.TimestampNs ?? fence.MonotonicNanoseconds();
                 fence._status = item.Status;
                 dependents = fence._dependents;
                 fence._dependents = null;
@@ -220,6 +231,24 @@ internal static class VirtualGpuSyncFile
     private static uint U32(ReadOnlySpan<byte> data, int offset) => BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]);
     private static void Put(Span<byte> data, int offset, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(data[offset..], value);
 
+    internal static LinuxFile RestoreSnapshot(SyscallManager syscalls, KernelScheduler scheduler, ReadOnlySpan<byte> record)
+    {
+        if (record.Length != 49 || record[0] != 1) throw new InvalidDataException("Invalid GPU fence snapshot.");
+        int status = BinaryPrimitives.ReadInt32LittleEndian(record[1..]);
+        ulong timestamp = BinaryPrimitives.ReadUInt64LittleEndian(record[5..]);
+        var fence = VirtualGpuFence.FromSnapshot(scheduler, status, timestamp);
+        var name = record[13..45].ToArray();
+        if (name[^1] != 0 || record[45] > 1 || record[46] != 0 || record[47] != 0 || record[48] != 0)
+            throw new InvalidDataException("Invalid GPU fence snapshot.");
+        return CreateFile(syscalls, fence, record[45] != 0, name);
+    }
+
+    internal static LinuxFile CreateFile(SyscallManager syscalls, VirtualGpuFence fence, bool guestSignal = false, byte[]? name = null)
+    {
+        var inode = new FenceInode(syscalls.MemfdSuperBlock, fence, guestSignal, name);
+        return new LinuxFile(new Dentry("anon_inode:[sync_file]", inode, null, inode.SuperBlock), FileFlags.O_RDONLY, syscalls.AnonMount);
+    }
+
     internal static int CreateGuestReleaseFence(FiberTask task, ulong arg)
     {
         Span<byte> result = stackalloc byte[4];
@@ -245,9 +274,7 @@ internal static class VirtualGpuSyncFile
     internal static int CreateFenceFd(FiberTask task, VirtualGpuFence? fence, bool guestSignal = false, byte[]? name = null)
     {
         var syscalls = task.Process.Syscalls;
-        var inode = new FenceInode(syscalls.MemfdSuperBlock, fence ?? new VirtualGpuFence(task.CommonKernel, signaled: true),
-            guestSignal, name);
-        var file = new LinuxFile(new Dentry("anon_inode:[sync_file]", inode, null, inode.SuperBlock), FileFlags.O_RDONLY, syscalls.AnonMount);
+        var file = CreateFile(syscalls, fence ?? new VirtualGpuFence(task.CommonKernel, signaled: true), guestSignal, name);
         return syscalls.AllocFD(file, closeOnExec: true, task: task);
     }
 
@@ -273,7 +300,7 @@ internal static class VirtualGpuSyncFile
     internal static VirtualGpuFence? GetGuestReleaseFence(LinuxFile? file) =>
         file?.OpenedInode is FenceInode { GuestSignal: true } inode && !inode.Fence.Signaled ? inode.Fence : null;
 
-    private sealed class FenceInode : Inode, ITaskWaitSource, IPollNotificationSource
+    private sealed class FenceInode : Inode, ITaskWaitSource, IPollNotificationSource, IDeviceAnonymousSnapshot
     {
         private readonly byte[]? _name;
 
@@ -291,14 +318,33 @@ internal static class VirtualGpuSyncFile
         internal VirtualGpuFence Fence { get; }
         internal bool GuestSignal { get; }
 
+        string IDeviceAnonymousSnapshot.SnapshotDevicePath => "/dev/" + SharedGpuBackingDevice.Name;
+        byte[] IDeviceAnonymousSnapshot.CaptureAnonymousSnapshot()
+        {
+            var (status, timestamp) = Fence.Completion;
+            // In-flight host work and guest-signaled dependencies cannot retain
+            // their producer across restore. Report an explicit terminal error.
+            if (status == 0) { status = -(int)Errno.EIO; timestamp = 0; }
+            var record = new byte[49];
+            record[0] = 1;
+            BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(1), status);
+            BinaryPrimitives.WriteUInt64LittleEndian(record.AsSpan(5), timestamp);
+            if (_name is { } name) name.CopyTo(record, 13);
+            else "podish-gpu-completion"u8.CopyTo(record.AsSpan(13));
+            record[45] = GuestSignal ? (byte)1 : (byte)0;
+            return record;
+        }
+
         public override void Release(LinuxFile file)
         {
             base.Release(file);
             AnonymousInodeLifecycle.CloseAliasesAndFinalize(this, "GPU sync file close");
         }
 
+        // Linux sync_file_poll reports readable for every terminal fence, including errors.
+        // The fence status remains available through SYNC_IOC_FILE_INFO.
         public override short Poll(LinuxFile file, short events) =>
-            Fence.Failed ? PollEvents.POLLERR : Fence.Signaled ? (short)(events & PollEvents.POLLIN) : (short)0;
+            Fence.Signaled ? (short)(events & PollEvents.POLLIN) : (short)0;
 
         public bool RegisterWait(LinuxFile file, FiberTask task, Action callback, short events) =>
             RegisterWaitHandle(file, task, callback, events) != null;
