@@ -1,5 +1,6 @@
 /* Android 13 HWC1 display bridge for ReDroid's HWC2-on-1 service. */
 #define _GNU_SOURCE
+#include "pgr1_backing.h"
 #include "podish_webgpu_buffer.h"
 #include "wayland.h"
 
@@ -261,13 +262,15 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
     hwc_display_contents_1_t* display = count > 0 ? displays[HWC_DISPLAY_PRIMARY] : NULL;
     int retire = -1;
     bool submitted = false;
+    bool lost_target = false;
     if (display && display->numHwLayers > 0) {
         hwc_layer_1_t* target_layer = &display->hwLayers[display->numHwLayers - 1];
         struct target target;
-        if (target_layer->compositionType == HWC_FRAMEBUFFER_TARGET && target_info(target_layer, &target) &&
-            podish_wayland_ready()) {
+        if (target_layer->compositionType == HWC_FRAMEBUFFER_TARGET && target_info(target_layer, &target)) {
             uint32_t format = fourcc(target.format);
-            if (target.prime && format && podish_wayland_has_dmabuf()) {
+            lost_target = target.prime && podish_pgr1_backing_lost(target.fd);
+            bool wayland_ready = !lost_target && podish_wayland_ready();
+            if (!lost_target && wayland_ready && target.prime && format && podish_wayland_has_dmabuf()) {
                 retire = podish_wayland_present_hwc_dmabuf(target.fd, target.width, target.height, target.stride,
                                                            target.offset, format, target_layer->acquireFenceFd);
                 if (retire >= 0) {
@@ -278,7 +281,7 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
                     submitted = true;
                 }
             }
-            if (!submitted && !direct_gpu_only && !target.prime)
+            if (!submitted && wayland_ready && !direct_gpu_only && !target.prime)
                 submitted = present_shm(target_layer, &target);
             if (submitted && (++frame_count == 1 || frame_count % 120 == 0))
                 __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Presented Android frame %u via %s %ux%u", frame_count,
@@ -286,6 +289,8 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
         }
     }
     int rc = stock_set(device, count, displays);
+    if (lost_target && !rc)
+        rc = -EIO;
     if (direct_gpu_only && display && display->numHwLayers && !submitted) {
         // The direct profile has no CPU presentation relay. Preserve the
         // stock HWC descriptor cleanup, but report the failed GPU path.

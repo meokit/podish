@@ -34,6 +34,11 @@ internal sealed partial class WaylandFocusManager
     public ulong? FocusedPointerSceneSurfaceId => _focusedPointerSceneSurfaceId;
     public ulong? GrabbedPointerSceneSurfaceId => _grabbedPointerSceneSurfaceId;
     public ulong? FocusedKeyboardSceneSurfaceId => _focusedKeyboardSceneSurfaceId;
+    internal bool IsCheckpointIdle => _grabbedPopup == null && _exclusiveLayer == null &&
+        _dismissedPopupButton == null && _focusedPointerSceneSurfaceId == null &&
+        _grabbedPointerSceneSurfaceId == null && _focusedKeyboardSceneSurfaceId == null &&
+        _pressedPointerButtons == 0 && _interactiveMode == InteractiveMode.PassThrough &&
+        _hoveredDecoration == default && _pressedDecoration == default;
 
     public async ValueTask HandlePointerMotionAsync(int desktopX, int desktopY, uint time)
     {

@@ -403,10 +403,11 @@ EGLBoolean eglInitialize(EGLDisplay display, EGLint* major, EGLint* minor) {
         // Optional appended capability. Legacy hosts (including Browser)
         // never write it, so their original single-config ABI is unchanged.
         d->opaque_surfaces = 0;
-        if (pg_gl(PG_INIT, PG_ABI, pg_ptr(&d->renderable), pg_ptr(&d->surface_types), pg_ptr(&d->conformant),
-                  pg_ptr(&d->presentation), pg_ptr(&d->native_visual), PG_ASYNC_FENCE_ABI,
-                  pg_ptr(&d->opaque_surfaces)) != PG_ABI)
-            return fail(EGL_NOT_INITIALIZED);
+        int init_result =
+            pg_gl(PG_INIT, PG_ABI, pg_ptr(&d->renderable), pg_ptr(&d->surface_types), pg_ptr(&d->conformant),
+                  pg_ptr(&d->presentation), pg_ptr(&d->native_visual), PG_ASYNC_FENCE_ABI, pg_ptr(&d->opaque_surfaces));
+        if (init_result != PG_ABI)
+            return fail(init_result == -EGL_CONTEXT_LOST ? EGL_CONTEXT_LOST : EGL_NOT_INITIALIZED);
         if (d->conformant < 0)
             d->conformant = d->renderable;
         d->initialized = 1;

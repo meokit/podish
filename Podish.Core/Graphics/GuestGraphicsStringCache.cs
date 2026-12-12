@@ -71,7 +71,7 @@ public sealed class GuestGraphicsStringCache : IDisposable
         if (length > MaxMapped - _mapped) return 0;
         var memory = task.Process.Mem;
         VmArea area;
-        try { area = memory.MapDeviceStaging(task.CPU, (ulong)length, "GLES string cache"); }
+        try { area = memory.MapDeviceGuestMetadata(task.CPU, (ulong)length, "GLES string cache"); }
         catch (OutOfMemoryException) { return 0; }
         var mapping = new Mapping(task.Process, memory, area, area.Start, length);
         if (!task.CPU.IsAArch64 && area.End > (1UL << 32) ||

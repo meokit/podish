@@ -150,7 +150,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         syscalls.RegisterVirtualCharacterDevice(Name, sb => new DeviceInode(sb, this));
     }
 
-    private sealed class DeviceInode : Inode, IAsyncIoctl
+    private sealed class DeviceInode : Inode, IAsyncIoctl, IFilePrivateSnapshot
     {
         private readonly DirectVulkanDevice _owner;
         internal DeviceInode(SuperBlock sb, DirectVulkanDevice owner)
@@ -169,6 +169,37 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (file.PrivateData is Session s) _owner.Close(s);
             base.Release(file);
         }
+        public string SnapshotKind => "podish.vulkan.v1";
+
+        public byte[] CaptureFilePrivateSnapshot(LinuxFile file)
+        {
+            lock (_owner._lifecycleGate)
+            {
+                if (file.PrivateData is not Session session || !_owner._sessions.Contains(session) || session.Active != 0)
+                    throw new InvalidOperationException("Vulkan snapshot requires a quiescent file session.");
+                byte[] record = new byte[13];
+                GraphicsFileSnapshot.Record(2).CopyTo(record, 0);
+                BinaryPrimitives.WriteUInt32LittleEndian(record.AsSpan(5), _owner._dispatchSerial);
+                BinaryPrimitives.WriteUInt32LittleEndian(record.AsSpan(9), _owner._handles.SnapshotGenerationCeiling());
+                return record;
+            }
+        }
+        public void RestoreFilePrivateSnapshot(LinuxFile file, ReadOnlySpan<byte> record)
+        {
+            if (record.Length != 13) throw new InvalidDataException("Invalid Vulkan snapshot record.");
+            GraphicsFileSnapshot.Validate(record[..5], 2);
+            uint dispatchSerial = BinaryPrimitives.ReadUInt32LittleEndian(record[5..]);
+            uint generationCeiling = BinaryPrimitives.ReadUInt32LittleEndian(record[9..]);
+            lock (_owner._lifecycleGate)
+            {
+                if (file.PrivateData is not Session session || !_owner._sessions.Contains(session) ||
+                    session.Owner != null || session.Active != 0 || session.Objects.Count != 0)
+                    throw new InvalidOperationException("Vulkan restore requires a fresh file session.");
+                _owner._dispatchSerial = Math.Max(_owner._dispatchSerial, dispatchSerial);
+                _owner._handles.AdvancePastGeneration(generationCeiling);
+                session.Lost = true;
+            }
+        }
         public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong address) =>
             file.PrivateData is Session s ? _owner.Invoke(s, file, task, request, address, false, out _) : -(int)Errno.ENOTTY;
         ValueTask<int> IAsyncIoctl.IoctlAsync(LinuxFile file, FiberTask task, uint request, ulong address)
@@ -182,7 +213,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private sealed class Session
     {
         internal Process? Owner;
-        internal bool Hal, ModeSet, Control, Closing, CleanupStarted, Quarantined;
+        internal bool Hal, ModeSet, Control, Closing, CleanupStarted, Quarantined, Lost;
+        internal int LossLogged;
         internal Task? CleanupTask;
         internal uint Fd, Api;
         internal ulong HalDevice;
@@ -237,7 +269,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                     if (Valid(free)) return free;
             ulong aligned = ((ulong)bytes + 31) & ~31ul;
             if (_segments.Count == 0 || _segments[^1].Used + aligned > _segments[^1].Area.Length)
-                _segments.Add((Memory.MapDeviceStaging(task.CPU, Math.Max(256ul * 1024, aligned), "Vulkan dispatch wrappers"), 0));
+                _segments.Add((Memory.MapDeviceGuestMetadata(task.CPU, Math.Max(256ul * 1024, aligned), "Vulkan dispatch wrappers"), 0));
             var s = _segments[^1];
             ulong address = s.Area.Start + s.Used;
             if (!Valid(address)) throw new GuestTransferException(Errno.EFAULT);
@@ -366,6 +398,19 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (frame[7] > int.MaxValue || !ReferenceEquals(task.Process.Syscalls.GetFD((int)frame[7], task), file))
                 return -(int)Errno.EBADF;
             s.Fd = (uint)frame[7];
+            if (s.Lost)
+            {
+                // No handle lookup, native call, or asynchronous wait is safe after restore.
+                // Only VkResult calls may return VK_ERROR_DEVICE_LOST. Void commands
+                // (including destruction) and scalar/pointer queries return zero.
+                if (!TryResolveLostCall(frame[0], words, hal, out ulong lostResult))
+                    return -(int)Errno.EINVAL;
+                Write64(task, address, lostResult);
+                if (lostResult == unchecked((ulong)-4L) && Interlocked.CompareExchange(ref s.LossLogged, 1, 0) == 0)
+                    _logger.LogInformation("Restored graphics session reported VK_ERROR_DEVICE_LOST: PID {Pid}, TID {Tid}, operation {Operation}",
+                        task.PID, task.TID, G.Commands[(G.Operation)frame[0]].Name);
+                return 0;
+            }
             ulong result;
             try
             {
@@ -412,6 +457,19 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         }
         catch (GuestTransferException ex) { return -(int)ex.Errno; }
         finally { EndCall(s); }
+    }
+
+    // The same frame validation and result selection used by the ioctl path,
+    // without loading an ICD or allocating guest/native handles.
+    internal static bool TryResolveLostCall(ulong op, int words, bool hal, out ulong result)
+    {
+        if (op == HalClose && hal && words == 8) result = 0;
+        else if ((op == HalOpen && hal || op == ResolverCheck) && words == 8)
+            result = unchecked((ulong)(long)InitializationFailed);
+        else if (op <= uint.MaxValue && G.Commands.TryGetValue((G.Operation)op, out var command) && command.FrameWords == words)
+            result = command.ReturnType == "VkResult" ? unchecked((ulong)-4L) : 0;
+        else { result = 0; return false; }
+        return true;
     }
 
     private int OpenHal(Session s, FiberTask task, ReadOnlySpan<ulong> frame)

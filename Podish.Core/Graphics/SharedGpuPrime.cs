@@ -32,7 +32,7 @@ internal interface ILinearGpuBacking
 }
 
 /// <summary>Expose a shared host allocation directly to the emulated MMU, retaining its mapped pages.</summary>
-internal sealed class SharedGpuMappedInode : MappingBackedInode
+internal sealed class SharedGpuMappedInode : MappingBackedInode, ILostDeviceMappingSnapshot
 {
     private readonly nint _pointer;
     private int _mapReferences = 1;
@@ -51,6 +51,8 @@ internal sealed class SharedGpuMappedInode : MappingBackedInode
     }
 
     public override bool SupportsMmap => true;
+    string IDeviceAnonymousSnapshot.SnapshotDevicePath => "/dev/" + SharedGpuBackingDevice.Name;
+    byte[] IDeviceAnonymousSnapshot.CaptureAnonymousSnapshot() => SharedGpuBackingDevice.CaptureLostRecord(2, Size);
     internal override bool PreferHostMappedMappingPage(PageCacheAccessMode accessMode) => true;
 
     public override bool TryAcquireMappedPageHandle(LinuxFile? file, long pageIndex, long offset,

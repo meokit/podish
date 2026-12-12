@@ -226,6 +226,13 @@ public sealed class WaylandConnection
     private byte[] _scratch = new byte[4096];
     private byte[] _body = Array.Empty<byte>();
     private readonly List<LinuxFile> _pendingFds = [];
+    private bool _messageInProgress;
+    private int _sendsInProgress;
+
+    // A receive suspended before its first byte is a restartable idle read.
+    // Once any byte or FD has arrived, its parser continuation is not saved.
+    internal bool IsCheckpointIdle => !_messageInProgress && _pendingFds.Count == 0 && _sendsInProgress == 0;
+    internal void CompleteMessage() => _messageInProgress = false;
 
     public WaylandConnection(VirtualDaemonConnection connection)
     {
@@ -259,9 +266,11 @@ public sealed class WaylandConnection
             Array.Empty<LinuxFile>());
     }
 
-    public ValueTask<int> SendAsync(WaylandOutgoingMessage message)
+    public async ValueTask<int> SendAsync(WaylandOutgoingMessage message)
     {
-        return _connection.SendMsgAsync(message.Buffer, message.Fds?.ToList());
+        _sendsInProgress++;
+        try { return await _connection.SendMsgAsync(message.Buffer, message.Fds?.ToList()); }
+        finally { _sendsInProgress--; }
     }
 
     public IReadOnlyList<LinuxFile> TakePendingFds(int count)
@@ -286,6 +295,8 @@ public sealed class WaylandConnection
             int requested = needed - total;
             EnsureScratchCapacity(requested);
             RecvMessageResult recv = await _connection.RecvMsgAsync(_scratch, 0, requested);
+            if (recv.BytesRead > 0 || recv.Fds is { Count: > 0 })
+                _messageInProgress = true;
             if (recv.Fds is { Count: > 0 })
                 _pendingFds.AddRange(recv.Fds);
 
@@ -491,6 +502,14 @@ public sealed partial class WaylandServer
     private readonly Dictionary<uint, bool> _imeKeySuppression = [];
     private long _nextDisplayLeaseToken;
     private long _nextSceneSurfaceId;
+
+    internal ulong ReserveSceneSurfaceId(ulong id)
+    {
+        if (id == 0 || id > long.MaxValue || _sceneSurfaces.ContainsKey(id))
+            throw new InvalidDataException("Invalid restored Wayland scene surface ID.");
+        _nextSceneSurfaceId = Math.Max(_nextSceneSurfaceId, (long)id);
+        return id;
+    }
 
     public WaylandServer(IWaylandFramePresenter? framePresenter = null, OutputInfo? output = null, ILogger? logger = null,
         Func<string, WaylandApplicationIcon?>? resolveApplicationIcon = null, bool enableGpuBuffers = false,
@@ -1041,7 +1060,9 @@ public sealed partial class WaylandServer
 
             _logger?.LogTraceDeferred("Wayland frame callback done clientHash={ClientHash} callbackObjectId={ObjectId} timeMs={TimeMs}",
                 $"{callback.Client.GetHashCode()}{callback.ObjectId}{timeMs}");
-            await callback.SendDoneAndDisposeAsync(timeMs);
+            var guestTime = callback.Client.ConnectionTask?.CommonKernel is { } scheduler
+                ? unchecked((uint)scheduler.GuestMonotonicMilliseconds) : timeMs;
+            await callback.SendDoneAndDisposeAsync(guestTime);
         }
     }
 
@@ -1063,14 +1084,10 @@ public sealed partial class WaylandServer
                 $"{result.SurfaceId}{result.LeaseToken}{result.Displayed}{result.TimestampNs}");
             // Renderer timestamps are in the host monotonic domain. Both guest
             // retire fences and wp_presentation advertise the guest clock.
-            var guestResult = result with
-            {
-                TimestampNs = Fiberish.Core.MonotonicClock.FromHostNanoseconds(result.TimestampNs)
-            };
-            replaced?.Replacement(guestResult.TimestampNs);
+            replaced?.ReplacementHostTimestamp(result.TimestampNs);
             if (feedback.Length == 0)
                 return;
-            _physicalFeedback.Enqueue((guestResult, feedback));
+            _physicalFeedback.Enqueue((result, feedback));
             PhysicalPresentationReady?.Invoke();
         });
     }
@@ -1079,7 +1096,12 @@ public sealed partial class WaylandServer
     {
         while (_physicalFeedback.TryDequeue(out var entry))
             foreach (var feedback in entry.Feedback)
-                await feedback.CompleteAsync(entry.Result.TimestampNs);
+            {
+                var timestamp = feedback.Client.ConnectionTask?.CommonKernel is { } scheduler
+                    ? scheduler.GuestMonotonicFromHostNanoseconds(entry.Result.TimestampNs)
+                    : Fiberish.Core.MonotonicClock.FromHostNanoseconds(entry.Result.TimestampNs);
+                await feedback.CompleteAsync(timestamp);
+            }
     }
 
     private readonly Dictionary<ulong, HwcRetirement> _hwcRetirements = [];
@@ -1088,6 +1110,22 @@ public sealed partial class WaylandServer
 
     internal void TrackExplicitBufferRelease(ulong leaseToken, LinuxBufferReleaseResource release) =>
         _explicitBufferReleases.Add(leaseToken, release);
+
+    internal bool TryAbandonGpuLease(ulong leaseToken, WaylandClient client, HwcRetirement? retirement,
+        out LinuxBufferReleaseResource? release)
+    {
+        _explicitBufferReleases.TryGetValue(leaseToken, out release);
+        return (release == null || (release.Client == client && !release.Destroyed)) &&
+            (!_hwcRetirements.TryGetValue(leaseToken, out var tracked) || ReferenceEquals(tracked, retirement)) &&
+            _physicalFeedback.IsEmpty;
+    }
+
+    internal bool HasOnlyGpuLeaseState(IEnumerable<ulong> tokens)
+    {
+        var captured = tokens.ToHashSet();
+        return _physicalFeedback.IsEmpty && _explicitBufferReleases.Keys.All(captured.Contains) &&
+            _hwcRetirements.Keys.All(captured.Contains);
+    }
 
     public async ValueTask HandleBufferConsumedAsync(ulong leaseToken)
     {
@@ -1109,7 +1147,7 @@ public sealed partial class WaylandServer
     }
 }
 
-public sealed class WaylandClient
+public sealed partial class WaylandClient
 {
     private readonly Func<WaylandOutgoingMessage, ValueTask<int>> _sendAsync;
     internal FiberTask? ConnectionTask { get; init; }

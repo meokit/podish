@@ -16,6 +16,30 @@ internal sealed class WaylandSdlFramePresenter : IWaylandPhysicalFramePresenter,
     private readonly Dictionary<ulong, SurfaceState> _surfaces = [];
     private readonly List<ulong> _zOrder = [];
     private ulong _frameSequence;
+    internal int CheckpointSurfaceCount => _surfaces.Count;
+    internal ulong CheckpointFrameSequence => _frameSequence;
+
+    internal bool CheckpointAutoCentered(ulong id) => _surfaces.TryGetValue(id, out var state)
+        ? state.AutoCentered : throw new NotSupportedException("Display and presenter scenes differ.");
+    internal bool CheckpointLost(ulong id) => _surfaces.TryGetValue(id, out var state)
+        ? state.LostGpu : throw new NotSupportedException("Display and presenter scenes differ.");
+
+    internal void RestoreCheckpoint(WaylandPresenterCheckpoint checkpoint)
+    {
+        if (_surfaces.Count != 0 || _zOrder.Count != 0) throw new InvalidOperationException("Presenter is not fresh.");
+        _frameSequence = checkpoint.FrameSequence;
+        foreach (var frame in checkpoint.Surfaces)
+        {
+            _surfaces.Add(frame.SceneSurfaceId, new SurfaceState(frame.Bounds.Width, frame.Bounds.Height)
+            {
+                SceneSurfaceId = frame.SceneSurfaceId, ContentBounds = frame.Bounds, AutoCentered = frame.AutoCentered,
+                Decoration = frame.Decoration, Hidden = frame.Hidden, Layer = frame.Layer, LostGpu = frame.LostGpu
+            });
+            _zOrder.Add(frame.SceneSurfaceId);
+            _enqueueCommand(new WaylandDisplayCommand(WaylandDisplayCommandKind.RestoreSurface,
+                frame.SceneSurfaceId, RestoredSurface: frame));
+        }
+    }
 
     public WaylandSdlFramePresenter(WaylandDesktopOptions desktopOptions, Action<WaylandDisplayCommand> enqueueCommand)
     {
@@ -123,6 +147,11 @@ internal sealed class WaylandSdlFramePresenter : IWaylandPhysicalFramePresenter,
         return state.ContentBounds;
     }
 
+    internal void MarkSurfaceReady(ulong sceneSurfaceId)
+    {
+        if (_surfaces.TryGetValue(sceneSurfaceId, out var state)) state.LostGpu = false;
+    }
+
     public ValueTask UpdateCursorAsync(ulong sceneSurfaceId, WaylandCursorFrame? cursor, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -185,7 +214,7 @@ internal sealed class WaylandSdlFramePresenter : IWaylandPhysicalFramePresenter,
         for (int i = _zOrder.Count - 1; i >= 0; i--)
         {
             ulong sceneSurfaceId = _zOrder[i];
-            if (!_surfaces.TryGetValue(sceneSurfaceId, out SurfaceState? surface) || surface.Hidden)
+            if (!_surfaces.TryGetValue(sceneSurfaceId, out SurfaceState? surface) || surface.Hidden || surface.LostGpu)
                 continue;
 
             if (TryHitSurface(surface, desktopX, desktopY, out hit))
@@ -471,6 +500,7 @@ internal sealed class WaylandSdlFramePresenter : IWaylandPhysicalFramePresenter,
         public bool AutoCentered { get; set; }
         public WaylandDecorationSceneState Decoration { get; set; }
         public bool Hidden { get; set; }
+        public bool LostGpu { get; set; }
         public WaylandSceneLayer Layer { get; set; }
     }
 }

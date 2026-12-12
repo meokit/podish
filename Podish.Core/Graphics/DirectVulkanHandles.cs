@@ -14,14 +14,35 @@ internal sealed class DirectVulkanHandleTable<T> where T : class
     private readonly object _lock = new();
     private readonly List<Slot> _slots = [];
     private readonly Stack<int> _free = [];
+    // A restore advances this floor past every generation ever issued in the
+    // captured process, including slots that were already retired.
+    private ulong _minimumGeneration = 1;
+    private uint _generationCeiling;
+
+    internal uint SnapshotGenerationCeiling()
+    {
+        lock (_lock)
+            return (uint)Math.Max(_minimumGeneration - 1, _generationCeiling);
+    }
+
+    internal void AdvancePastGeneration(uint ceiling)
+    {
+        lock (_lock) _minimumGeneration = Math.Max(_minimumGeneration, (ulong)ceiling + 1);
+    }
 
     internal ulong Add(T value)
     {
         lock (_lock)
         {
+            if (_minimumGeneration > uint.MaxValue) throw new OutOfMemoryException("Vulkan handle generations exhausted.");
             int index;
-            if (_free.TryPop(out index)) _slots[index].Value = value;
-            else { index = _slots.Count; _slots.Add(new Slot { Value = value }); }
+            if (_free.TryPop(out index))
+            {
+                _slots[index].Generation = Math.Max(_slots[index].Generation, (uint)_minimumGeneration);
+                _slots[index].Value = value;
+            }
+            else { index = _slots.Count; _slots.Add(new Slot { Value = value, Generation = (uint)_minimumGeneration }); }
+            _generationCeiling = Math.Max(_generationCeiling, _slots[index].Generation);
             return ((ulong)_slots[index].Generation << 32) | ((uint)index + 1u);
         }
     }

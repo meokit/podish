@@ -209,6 +209,9 @@ internal class Program
             "--fbdev-size",
             () => "640x480",
             "Guest framebuffer size as WIDTHxHEIGHT");
+        var checkpointFileOption = new Option<string?>("--checkpoint-file", "Enable /sys/podish/checkpoint to atomically save and stop the guest at this file");
+        var checkpointAfterOption = new Option<double?>("--checkpoint-after", "Elapsed seconds before requesting a checkpoint");
+        var restoreCheckpointOption = new Option<string?>("--restore-checkpoint", "Restore a previously saved guest checkpoint");
         var runImageArgument = new Argument<string?>("image",
             "Image to run, followed by optional guest command and arguments")
         {
@@ -253,6 +256,9 @@ internal class Program
         runCommand.AddOption(androidBinderOption);
         runCommand.AddOption(compositorLibraryOption);
         runCommand.AddOption(fbdevSizeOption);
+        runCommand.AddOption(checkpointFileOption);
+        runCommand.AddOption(checkpointAfterOption);
+        runCommand.AddOption(restoreCheckpointOption);
         runCommand.AddArgument(runImageArgument);
 
         runCommand.SetHandler(async context =>
@@ -319,6 +325,34 @@ internal class Program
                 return;
             }
 
+            var checkpointFile = context.ParseResult.GetValueForOption(checkpointFileOption);
+            var checkpointAfter = context.ParseResult.GetValueForOption(checkpointAfterOption);
+            var restoreCheckpoint = context.ParseResult.GetValueForOption(restoreCheckpointOption);
+            bool checkpointMode = checkpointFile != null || checkpointAfter.HasValue || restoreCheckpoint != null;
+            bool privateAndroidCheckpoint = string.Equals(networkRaw.Trim(), "private", StringComparison.OrdinalIgnoreCase) && !useRootfs &&
+                context.ParseResult.GetValueForOption(androidBinderOption);
+            if (checkpointFile == null && checkpointAfter.HasValue ||
+                checkpointAfter is double seconds && (!double.IsFinite(seconds) || seconds < 0 || seconds > int.MaxValue / 1000.0) ||
+                checkpointMode && (interactive || tty || useInit || volumes.Length != 0 ||
+                    context.ParseResult.GetValueForOption(dataVolumeOption) != null ||
+                    (context.ParseResult.GetValueForOption(tmpfsMountOption)?.Length ?? 0) != 0 ||
+                    enablePulseServer || enableFbdev || (enableWaylandServer && useRootfs) ||
+                    (!enableWaylandServer && (context.ParseResult.GetValueForOption(kmsDrmOption) ||
+                        context.ParseResult.GetValueForOption(kmsDrmDevicesOption))) ||
+                    (!string.Equals(networkRaw.Trim(), "host", StringComparison.OrdinalIgnoreCase) && !privateAndroidCheckpoint) ||
+                    context.ParseResult.GetValueForOption(tailscaleOption) || publishRaw.Length != 0))
+            {
+                Console.Error.WriteLine("[Podish.Cli] Checkpoint requires --checkpoint-file (optionally with --checkpoint-after) or --restore-checkpoint. Wayland requires OCI overlay-tmpfs. TTY, extra mounts, published ports, Tailscale, Pulse and standalone displays are unsupported. Private networking requires Android OCI overlay-tmpfs.");
+                context.ExitCode = 125;
+                return;
+            }
+            if (restoreCheckpoint != null && (guestArgs.Length != 0 ||
+                    guestEnvs.Length != 0 || requestedUser != null || explicitHostname != null))
+            {
+                Console.Error.WriteLine("[Podish.Cli] Restore uses the saved guest command, environment, credentials and hostname; do not supply replacements.");
+                context.ExitCode = 125;
+                return;
+            }
             var platform = context.ParseResult.GetValueForOption(runPlatformOption);
             if (!OciPullService.TryParsePlatform(platform, out _) || (useRootfs && platform != null))
             {
@@ -332,6 +366,13 @@ internal class Program
                 context.ExitCode = 125;
                 return;
             }
+            if (checkpointMode && (useRootfs ? fsBackend != ContainerFileSystemBackend.Hostfs :
+                    fsBackend != ContainerFileSystemBackend.OverlayTmpfs))
+            {
+                Console.Error.WriteLine("[Podish.Cli] Checkpoint requires a direct Hostfs root or an OCI image with --fs-backend overlay-tmpfs.");
+                context.ExitCode = 125;
+                return;
+            }
             if (image != null && File.Exists(Path.Combine(image, "image.json")))
                 image = Path.GetFullPath(image);
             var exe = guestArgs.FirstOrDefault();
@@ -339,6 +380,12 @@ internal class Program
 
             long? memoryQuotaBytes = null;
             var virtualCpuCount = context.ParseResult.GetValueForOption(virtualCpusOption);
+            if (checkpointMode && (virtualCpuCount != 1 || (context.ParseResult.GetValueForOption(cpuOptions)?.Length ?? 0) != 0))
+            {
+                Console.Error.WriteLine("[Podish.Cli] Checkpoint requires one vCPU and default CPU options.");
+                context.ExitCode = 125;
+                return;
+            }
             if (!ValidateVirtualCpuCount(virtualCpuCount))
             {
                 context.ExitCode = 125;
@@ -620,7 +667,8 @@ internal class Program
                 spec.WaylandServer,
                 waylandDesktopOptions,
                 spec.Fbdev ? new DisplaySize(spec.FbdevWidth, spec.FbdevHeight) : null, spec.Gles, spec.KmsDrm,
-                spec.UseGuestKmsLibraries, spec.AndroidBinder, spec.CompositorLibraryPath));
+                spec.UseGuestKmsLibraries, spec.AndroidBinder, spec.CompositorLibraryPath,
+                checkpointFile, checkpointAfter, restoreCheckpoint));
             metadata.State = "exited";
             metadata.Running = false;
             metadata.ExitCode = exitCode;
@@ -1964,7 +2012,8 @@ internal class Program
         ContainerEventStore eventStore, IReadOnlyList<PublishedPortSpec> publishedPorts, string? guestStatsExportDir,
         long? memoryQuotaBytes, int virtualCpuCount, string[] cpuOptions, bool enablePulseServer, bool enableWaylandServer,
         WaylandDesktopOptions waylandDesktopOptions, DisplaySize? fbdevSize, bool enableGles,
-        bool enableKmsDrm, bool useGuestKmsLibraries, bool enableAndroidBinder, string? compositorLibraryPath)
+        bool enableKmsDrm, bool useGuestKmsLibraries, bool enableAndroidBinder, string? compositorLibraryPath,
+        string? checkpointFile = null, double? checkpointAfter = null, string? restoreCheckpoint = null)
     {
         using var _logScope = Logging.BeginScope(ProgramLoggerFactory);
         using var runtimeThread = new ContainerRuntimeThread(Logger, ProgramLoggerFactory);
@@ -1987,6 +2036,7 @@ internal class Program
                 OperatingSystem.IsMacOS() ? compositorLibraryPath : null)
             : null;
         var waylandIngressBridge = enableWaylandServer ? new WaylandDisplayIngressBridge() : null;
+        bool checkpointWayland = enableWaylandServer && (checkpointFile != null || restoreCheckpoint != null);
         var androidTouch = enableWaylandServer && enableAndroidBinder ? new VirtualConsoleInput() : null;
         var framebuffer = fbdevSize is DisplaySize size ? new FramebufferDevice(size.Width, size.Height) : null;
         var enableKmsOutput = enableKmsDrm && enableGles && framebuffer == null && !enableWaylandServer;
@@ -2030,6 +2080,9 @@ internal class Program
             var runtimeTask = runtimeThread.Start(new ContainerRunRequest
             {
                 RootfsPath = rootfsPath,
+                CheckpointFile = checkpointFile,
+                CheckpointAfter = checkpointAfter.HasValue ? TimeSpan.FromSeconds(checkpointAfter.Value) : null,
+                RestoreCheckpoint = restoreCheckpoint,
                 ContainerName = containerName,
                 Exe = exe,
                 ExeArgs = exeArgs,
@@ -2076,7 +2129,13 @@ internal class Program
                 EnableWaylandServer = enableWaylandServer,
                 WaylandDesktopWidth = waylandDesktopOptions.Width,
                 WaylandDesktopHeight = waylandDesktopOptions.Height,
-                ConfigureVirtualDaemons = enablePulseServer || enableWaylandServer
+                WaylandScale120 = waylandDisplayState?.Scale120 ?? 120,
+                WaylandCompositorLibrary = compositorLibraryPath == null ? null : Path.GetFullPath(compositorLibraryPath),
+                CheckpointWaylandFactory = checkpointWayland ? ownerPid => CreateWaylandDaemon(ownerPid,
+                    waylandDesktopOptions, waylandDisplayState, waylandIngressBridge) : null,
+                ConfigureCheckpointWaylandInput = checkpointWayland && androidTouch != null ?
+                    (runtime, scheduler) => androidTouch.RegisterTouchscreen(runtime.Syscalls, scheduler) : null,
+                ConfigureVirtualDaemons = enablePulseServer || (enableWaylandServer && !checkpointWayland)
                     ? (runtime, scheduler, uts, parentPid) =>
                     {
                         androidTouch?.RegisterTouchscreen(runtime.Syscalls, scheduler);
@@ -2183,21 +2242,18 @@ internal class Program
         {
             CleanupVirtualSocket(rootfsPath, runtime, ContainerRunRequest.WaylandDisplaySocketPath,
                 "Podish.RegisterVirtualDaemons.wayland.cleanup");
-            var waylandDaemon = new PodishWaylandVirtualDaemon(ContainerRunRequest.WaylandDisplaySocketPath,
-                ownerPid,
-                ProgramLoggerFactory,
-                waylandDisplayState?.Presenter,
-                waylandIngressBridge,
-                waylandDisplayState != null,
-                waylandDesktopOptions,
-                enableGpuBuffers: waylandDisplayState?.GuestTextures != null,
-                scale120: waylandDisplayState?.Scale120 ?? 120,
-                enableLinearPrime: waylandDisplayState?.UsesVulkan == true);
+            var waylandDaemon = CreateWaylandDaemon(ownerPid, waylandDesktopOptions, waylandDisplayState, waylandIngressBridge);
             var waylandRuntime = registry.Spawn(waylandDaemon, parentPid: ownerPid, uts: uts);
             Logger.LogInformationDeferred("Registered Podish virtual Wayland daemon pid={Pid} ownerPid={OwnerPid} path={Path}",
                 $"{waylandRuntime.Process.TGID}{ownerPid}{waylandDaemon.UnixPath}");
         }
     }
+
+    private static PodishWaylandVirtualDaemon CreateWaylandDaemon(int ownerPid, WaylandDesktopOptions options,
+        WaylandDisplayServerState? display, WaylandDisplayIngressBridge? ingress) => new(
+        ContainerRunRequest.WaylandDisplaySocketPath, ownerPid, ProgramLoggerFactory, display?.Presenter,
+        ingress, display != null, options, enableGpuBuffers: display?.GuestTextures != null,
+        scale120: display?.Scale120 ?? 120, enableLinearPrime: display?.UsesVulkan == true, displayState: display);
 
     private static void CleanupVirtualSocket(string rootfsPath, KernelRuntime runtime, string unixPath, string reason)
     {

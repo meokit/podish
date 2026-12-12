@@ -22,6 +22,8 @@ internal sealed class HwcRetirement(VirtualGpuFence fence)
         }
     }
 
+    internal void ReplacementHostTimestamp(ulong timestampNs) => Replacement(fence.TranslateHostTimestamp(timestampNs));
+
     internal void Replacement(ulong timestampNs)
     {
         lock (_gate)

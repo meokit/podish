@@ -7,7 +7,7 @@ using Fiberish.VFS;
 namespace Podish.Core.Graphics;
 
 /// <summary>Container-local, opt-in shared linear backing allocator. No graphics protocol context.</summary>
-internal sealed class SharedGpuBackingDevice : Inode
+internal sealed class SharedGpuBackingDevice : Inode, IDeviceAnonymousSnapshotFactory, IFilePrivateSnapshot
 {
     internal const string Name = "podish-gpu";
     internal static bool Enabled => OperatingSystem.IsMacOS() &&
@@ -27,6 +27,38 @@ internal sealed class SharedGpuBackingDevice : Inode
         Rdev = 0xf003;
         Mode = 0x1b6;
         SetInitialLinkCount(1, "Shared GPU backing device");
+    }
+
+    public string SnapshotKind => "podish.gpu-backing.v1";
+    public byte[] CaptureFilePrivateSnapshot(LinuxFile file) => [];
+    public void RestoreFilePrivateSnapshot(LinuxFile file, ReadOnlySpan<byte> record)
+    {
+        if (!record.IsEmpty) throw new InvalidDataException("Invalid GPU backing device snapshot.");
+    }
+
+    LinuxFile IDeviceAnonymousSnapshotFactory.RestoreAnonymousSnapshot(SyscallManager syscalls,
+        KernelScheduler scheduler, ReadOnlySpan<byte> record)
+    {
+        if (record.Length != 13 || !record[..4].SequenceEqual("PGL\u0001"u8))
+            return VirtualGpuSyncFile.RestoreSnapshot(syscalls, scheduler, record);
+        byte kind = record[4];
+        ulong size = BinaryPrimitives.ReadUInt64LittleEndian(record[5..]);
+        if (size == 0 || size > long.MaxValue || (size & 4095) != 0 || kind is not (1 or 2) ||
+            (kind == 1 && size > MaxAllocation))
+            throw new InvalidDataException("Invalid lost GPU allocation record.");
+        var sb = (TmpfsSuperBlock)syscalls.MemfdSuperBlock;
+        Inode inode = kind == 1 ? new LostPrimeInode(syscalls, size) : new LostMappingInode(sb, size);
+        return new LinuxFile(new Dentry(kind == 1 ? "dmabuf:podish-gpu-lost" : "anon_inode:[gpu-lost]",
+            inode, null, sb), FileFlags.O_RDWR, syscalls.AnonMount);
+    }
+
+    internal static byte[] CaptureLostRecord(byte kind, ulong size)
+    {
+        var record = new byte[13];
+        "PGL\u0001"u8.CopyTo(record);
+        record[4] = kind;
+        BinaryPrimitives.WriteUInt64LittleEndian(record.AsSpan(5), size);
+        return record;
     }
 
     public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong arg)
@@ -152,7 +184,7 @@ internal sealed class SharedGpuBackingDevice : Inode
         }
     }
 
-    private sealed class PrimeInode : Inode, ILinearGpuPrimeFile, ITaskWaitSource
+    private sealed class PrimeInode : Inode, ILinearGpuPrimeFile, ITaskWaitSource, ISingleDescriptionDeviceSnapshot
     {
         private readonly OwnedBacking _resource;
 
@@ -167,6 +199,8 @@ internal sealed class SharedGpuBackingDevice : Inode
             AnonymousInodeLifecycle.Initialize(this, "Shared GPU PRIME allocation");
         }
         ILinearGpuBacking ILinearGpuPrimeFile.LinearBacking => _resource;
+        string IDeviceAnonymousSnapshot.SnapshotDevicePath => "/dev/" + Name;
+        byte[] IDeviceAnonymousSnapshot.CaptureAnonymousSnapshot() => CaptureLostRecord(1, Size);
         public override bool SupportsMmap => true;
         public override void Open(LinuxFile file) { base.Open(file); _resource.Retain(); }
         public override void Release(LinuxFile file)
@@ -214,6 +248,76 @@ internal sealed class SharedGpuBackingDevice : Inode
                 return 0;
             }
             finally { input.Close(); }
+        }
+    }
+
+    // No data or native import survives: a zero-sized mapping inode ensures
+    // the ordinary file-fault path delivers SIGBUS, including existing VMAs.
+    private sealed class LostMappingInode : MappingBackedInode, ILostDeviceMappingSnapshot
+    {
+        private readonly ulong _originalSize;
+        internal LostMappingInode(TmpfsSuperBlock sb, ulong originalSize)
+        {
+            _originalSize = originalSize; SuperBlock = sb; Ino = sb.AllocateInodeNumber();
+            Type = InodeType.File; Mode = 0x180; Size = 0;
+            AnonymousInodeLifecycle.Initialize(this, "Lost GPU mapping");
+        }
+        public override bool SupportsMmap => true;
+        string IDeviceAnonymousSnapshot.SnapshotDevicePath => "/dev/" + Name;
+        byte[] IDeviceAnonymousSnapshot.CaptureAnonymousSnapshot() => CaptureLostRecord(2, _originalSize);
+        public override void Release(LinuxFile file)
+        {
+            base.Release(file);
+            if (file.Kind != LinuxFile.ReferenceKind.MmapHold && FileOpenRefCount <= 1)
+                AnonymousInodeLifecycle.CloseAliasesAndFinalize(this, "Lost GPU mapping close");
+        }
+    }
+
+    private sealed class LostPrimeInode : Inode, ISingleDescriptionDeviceSnapshot
+    {
+        private readonly LinuxFile _backing;
+        internal LostPrimeInode(SyscallManager syscalls, ulong size)
+        {
+            var sb = (TmpfsSuperBlock)syscalls.MemfdSuperBlock;
+            SuperBlock = sb; Ino = sb.AllocateInodeNumber(); Type = InodeType.File; Mode = 0x180; Size = size;
+            AnonymousInodeLifecycle.Initialize(this, "Lost GPU PRIME allocation");
+            var inode = new LostMappingInode(sb, size);
+            _backing = new LinuxFile(new Dentry("anon_inode:[gpu-lost]", inode, null, sb), FileFlags.O_RDWR, syscalls.AnonMount);
+        }
+        public override bool SupportsMmap => true;
+        string IDeviceAnonymousSnapshot.SnapshotDevicePath => "/dev/" + Name;
+        byte[] IDeviceAnonymousSnapshot.CaptureAnonymousSnapshot() => CaptureLostRecord(1, Size);
+        public override int ResolveMmapBacking(LinuxFile file, ulong length, ref long offset, out LinuxFile backing)
+        {
+            backing = _backing;
+            return offset >= 0 && (ulong)offset <= Size && length <= Size - (ulong)offset ? 0 : -(int)Errno.EINVAL;
+        }
+        public override short Poll(LinuxFile file, short events) => PollEvents.POLLERR;
+        public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong arg)
+        {
+            if (request is not (0x40086200 or 0xc0086202 or 0x40086203)) return -(int)Errno.ENOTTY;
+            Span<byte> data = stackalloc byte[8];
+            if (!task.CPU.CopyFromUser(arg, data)) return -(int)Errno.EFAULT;
+            if (request == 0x40086200)
+            {
+                ulong flags = BinaryPrimitives.ReadUInt64LittleEndian(data);
+                if ((flags & ~7UL) != 0 || (flags & 3) == 0) return -(int)Errno.EINVAL;
+            }
+            else if (BinaryPrimitives.ReadUInt32LittleEndian(data) is 0 or > 3) return -(int)Errno.EINVAL;
+            if (request == 0x40086203)
+            {
+                var input = task.Process.Syscalls.PinFD(BinaryPrimitives.ReadInt32LittleEndian(data[4..]), task);
+                if (input == null) return -(int)Errno.EBADF;
+                try { if (VirtualGpuSyncFile.GetFence(input) == null) return -(int)Errno.EINVAL; }
+                finally { input.Close(); }
+            }
+            return -(int)Errno.EIO;
+        }
+        public override void Release(LinuxFile file)
+        {
+            _backing.Close();
+            base.Release(file);
+            AnonymousInodeLifecycle.CloseAliasesAndFinalize(this, "Lost GPU PRIME close");
         }
     }
 
