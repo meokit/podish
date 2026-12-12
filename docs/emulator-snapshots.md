@@ -636,11 +636,46 @@ The post-boot hardware test published v6 images while SurfaceFlinger was
 composing through Wayland HWC. In the new host, the original SurfaceFlinger
 PID 101 ran, the restored Wayland session released its old GPU attachment,
 and the graphics bridge reported `EGL_CONTEXT_LOST` during image texture
-binding. In one run the original Settings process also received
-`GL_CONTEXT_LOST` from `glGetError`. The stock Android desktop did not
-resume Settings or deliver a new GPU frame within the test window. The
-native-buffer and public API tests above cover the device and resource
-recreation path with clients that handle loss.
+binding. A repeat on the rebased branch saved a 346 MiB image after
+`sys.boot_completed=1` with Settings Homepage resumed. Host Zink reported
+Apple M5 Max, the direct Vulkan HAL was selected, and HWC logged physical
+presentation before save. The source exited with status 75. The restored
+Settings process (PID 807) received `GL_CONTEXT_LOST` from `glGetError`.
+The About phone launch returned `Status: ok`. Over 300 seconds the observer
+saw no resumed Settings activity and the destination compositor logged zero
+new GPU imports or displayed frames. The separate Bionic and native-buffer
+Wayland tests verified Vulkan device loss, creation of a fresh device, and
+new GPU presentation with clients that handle the loss.
+
+In a separate diagnostic run, the restored guest requested
+`setprop ctl.restart surfaceflinger`. Android init stopped the restored
+SurfaceFlinger, restarted zygote, and started a new SurfaceFlinger process
+with PID 1970. The destination compositor displayed a new 540 × 960 GPU
+frame about 43 seconds after init accepted the request. The Android launcher
+became the resumed activity and the compositor continued to display GPU
+frames. The 240-second diagnostic window ended without a resumed About phone
+activity. This path restarts Android graphics and application processes.
+
+To reproduce the post-boot run on macOS arm64, use the prepared native
+Android image with the Podish Wayland HWC, host GLES adapter, and direct
+Vulkan HAL. Set the four paths in the command to that OCI image directory
+and the three host framework executables. The observer waits for Android
+boot completion and a resumed Settings Homepage before requesting the
+checkpoint. After restarting the host process, it looks for the original
+SurfaceFlinger and Settings PIDs, a new Settings activity and a physically
+presented GPU frame.
+
+```sh
+. scripts/podish-env.sh
+PODISH_HOST_GL_BACKEND=zink \
+PODISH_HOST_ZINK_LIBRARY="$zink" \
+PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY="$kosmickrisp" \
+python3 tests/android/test_surfaceflinger_restore.py \
+  --image "$android_image" --output artifacts/android-postboot-hardware \
+  --compositor "$compositor" --vulkan-driver "$kosmickrisp" \
+  --active-graphics-only --timeout 300 -- \
+  dotnet Podish.Cli/bin/Debug/net12.0/Podish.Cli.dll
+```
 
 The Android 13 HWUI swap path treats EGL errors outside its invalid-surface
 cases as fatal. The emulator delivers context loss through the public

@@ -21,7 +21,8 @@ import zlib
 OBSERVER = Path(__file__).with_name("checkpoint-observer.sh")
 MARKER = b"PODISH_ANDROID_CHECKPOINT "
 RETRYABLE_CAPTURE = ("wait has already completed", "checkpoint timers are not quiescent",
-                     "scheduler has queued work", "a checkpoint timer is due", "unsupported active wait")
+                     "scheduler has queued work", "a checkpoint timer is due", "unsupported active wait",
+                     "wayland daemon has pending dispatch or display ingress")
 INIT_SERVICE = b"""on property:init.svc.surfaceflinger=running
     start podish-checkpoint-acceptance
 
