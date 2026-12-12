@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Fiberish.Native;
 using Fiberish.Core.VFS.TTY;
+using Fiberish.Memory;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
 
@@ -84,14 +85,43 @@ public static class GuestCheckpoint
             throw new NotSupportedException("Only the runtime's main task is supported.");
         var (foreground, normal) = scheduler.CaptureCheckpointRunQueues();
         var captureTime = GuestCheckpointWaits.CaptureTime.AtBoundary(scheduler);
+        FlushCheckpointFileBackings([task]);
         var graph = new FileGraphCaptureContext(guestPath, syscalls: runtime.Syscalls);
         var snapshot = CaptureProcess(task, scheduler, graph, 1, false);
         CheckpointSeccomp.Capture(snapshot.SeccompFilters, [(task, snapshot.Task)], [(task.Process, snapshot.Process)]);
         snapshot.Parked = GuestCheckpointWaits.Capture(scheduler, tasks, foreground, normal, graph, captureTime);
         snapshot.FileGraph = GuestCheckpointWaits.FinishFileGraph(scheduler, foreground, normal, graph);
         snapshot.Version = CheckpointSeccomp.Version(GuestCheckpointWaits.ImageVersion(snapshot.Parked), snapshot.SeccompFilters.Count);
-        snapshot.Version += snapshot.FileGraph.FeatureVersionOffset + snapshot.Process.CpuAccountingVersionOffset;
+        snapshot.Version += snapshot.FileGraph.FeatureVersionOffset + snapshot.Process.CpuAccountingVersionOffset +
+            snapshot.Engine.PrivateBackingVersionOffset;
         return snapshot;
+    }
+
+    internal static void FlushCheckpointFileBackings(IEnumerable<FiberTask> addressSpaces)
+    {
+        var hostFiles = new Dictionary<HostInode, LinuxFile>(ReferenceEqualityComparer.Instance);
+        void Collect(LinuxFile? file)
+        {
+            file = file?.MmapIoFile ?? file;
+            if (file?.OpenedInode is not HostInode { Type: InodeType.File } host || file.IsPathOnly)
+                return;
+            if (!hostFiles.TryGetValue(host, out var previous) ||
+                ((previous.Flags & FileFlags.O_ACCMODE) == FileFlags.O_RDONLY &&
+                 (file.Flags & FileFlags.O_ACCMODE) != FileFlags.O_RDONLY))
+                hostFiles[host] = file;
+        }
+
+        foreach (var task in addressSpaces)
+        {
+            task.Process.Mem.CaptureDirtySharedPages(task.CPU);
+            foreach (var vma in task.Process.Mem.VMAs)
+                if ((vma.Flags & MapFlags.Shared) != 0) Collect(vma.File);
+            foreach (var file in task.Process.Syscalls.FDs.Values)
+                Collect(file);
+        }
+
+        foreach (var (inode, file) in hostFiles)
+            inode.FlushCheckpointData(file);
     }
 
     internal static GuestCheckpointSnapshot CaptureProcess(FiberTask task, KernelScheduler scheduler,
@@ -107,7 +137,6 @@ public static class GuestCheckpoint
         if (sys.ProcessRoot.Mount != sys.RootMount || sys.ProcessRoot.Dentry != sys.RootMount?.Root)
             throw new NotSupportedException("A changed process root is not supported.");
         var process = task.Process.CaptureCheckpoint(allowChildren);
-        memory.CaptureDirtySharedPages(task.CPU);
         var descriptors = capturedDescriptors ?? sys.CaptureFileDescriptors(graph, attachmentCount > 1);
         if (!binderCaptured) graph.CaptureBinderState(sys);
         var engine = EngineSnapshotCodec.CaptureForTask(task.CPU, memory, graph, attachmentCount);
@@ -141,7 +170,9 @@ public static class GuestCheckpoint
         ArgumentNullException.ThrowIfNull(snapshot); ArgumentNullException.ThrowIfNull(runtime);
         ArgumentNullException.ThrowIfNull(scheduler); ArgumentNullException.ThrowIfNull(resolve);
         if (snapshot.Task == null || snapshot.Parked == null || snapshot.FileGraph == null || snapshot.Process == null ||
-            !CheckpointSeccomp.MatchesVersion(snapshot.Version - snapshot.FileGraph.FeatureVersionOffset - snapshot.Process.CpuAccountingVersionOffset,
+            snapshot.Engine == null ||
+            !CheckpointSeccomp.MatchesVersion(snapshot.Version - snapshot.FileGraph.FeatureVersionOffset -
+                snapshot.Process.CpuAccountingVersionOffset - snapshot.Engine.PrivateBackingVersionOffset,
                 snapshot.Parked, snapshot.SeccompFilters))
             throw new InvalidDataException("Invalid checkpoint task state or version.");
         GuestCheckpointWaits.Validate(snapshot.Parked, [snapshot.Task.Tid], snapshot.Parked.Count == 0 ? [snapshot.Task.Tid] : []);
@@ -171,7 +202,8 @@ public static class GuestCheckpoint
     {
         var fileGraph = sharedGraph ?? snapshot.FileGraph;
         var kernelVersion = snapshot.Version >= 128 ? snapshot.Version - (fileGraph?.FeatureVersionOffset ?? 0) -
-            (snapshot.Process?.CpuAccountingVersionOffset ?? 0) : snapshot.Version;
+            (snapshot.Process?.CpuAccountingVersionOffset ?? 0) -
+            (snapshot.Engine?.PrivateBackingVersionOffset ?? 0) : snapshot.Version;
         if (!(GuestCheckpointWaits.MatchesImageVersion(kernelVersion, snapshot.Parked) || CheckpointSeccomp.MatchesVersion(kernelVersion, snapshot.Parked, snapshot.SeccompFilters)) ||
             snapshot.Engine == null || snapshot.Process == null || snapshot.Task == null ||
             fileGraph == null || snapshot.Cwd == null || snapshot.Descriptors == null || snapshot.Process.Pid <= 0 ||

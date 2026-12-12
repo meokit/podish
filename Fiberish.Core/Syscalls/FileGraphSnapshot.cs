@@ -5,6 +5,8 @@ using System.Text;
 using System.Text.Json.Serialization;
 using Fiberish.Core;
 using Fiberish.Native;
+using AnonVma = Fiberish.Memory.AnonVma;
+using MemoryRuntimeContext = Fiberish.Memory.MemoryRuntimeContext;
 using Fiberish.VFS;
 
 namespace Fiberish.Syscalls;
@@ -12,6 +14,7 @@ namespace Fiberish.Syscalls;
 /// <summary>One graph of open descriptions shared by descriptor tables and VMAs.</summary>
 public sealed class FileGraphSnapshot
 {
+    public List<byte[]> PrivatePages { get; set; } = [];
     public ushort? AggregatePrivateNetworkCursor { get; set; }
     [JsonInclude] internal List<List<int>> SharedFutexFiles { get; set; } = [];
     public List<FileDescriptionSnapshot> Descriptions { get; set; } = [];
@@ -96,6 +99,25 @@ public sealed class FileGraphCaptureContext(Func<LinuxFile, string> guestPath, C
     bool allowExternalTcpLoss = false, bool allowPrivateDatagrams = false, bool allowExternalUdpLoss = false,
     bool aggregatePrivateNetwork = false)
 {
+    private readonly Dictionary<AnonVma, int> _snapshotAnonRoots = new(ReferenceEqualityComparer.Instance);
+    internal int CaptureAnonRoot(AnonVma root)
+    {
+        if (_snapshotAnonRoots.TryGetValue(root, out var id)) return id;
+        id = _snapshotAnonRoots.Count + 1;
+        _snapshotAnonRoots.Add(root, id);
+        return id;
+    }
+    private readonly Dictionary<IntPtr, int> _snapshotPrivatePages = [];
+    internal unsafe int CapturePrivatePage(IntPtr pointer)
+    {
+        if (_snapshotPrivatePages.TryGetValue(pointer, out var id)) return id;
+        var data = new ReadOnlySpan<byte>((void*)pointer, LinuxConstants.PageSize);
+        id = data.IndexOfAnyExcept((byte)0) < 0 ? 0 : _snapshot.PrivatePages.Count + 1;
+        _snapshotPrivatePages.Add(pointer, id);
+        if (id != 0) _snapshot.PrivatePages.Add(data.ToArray());
+        return id;
+    }
+
     public const string HostKind = "fiberish.hostfs.v1";
     public const string ConsoleKind = "fiberish.console.v1";
     internal const string ControllingTtyKind = "fiberish.controlling-tty.v1";
@@ -311,7 +333,10 @@ public sealed class FileGraphCaptureContext(Func<LinuxFile, string> guestPath, C
     internal bool IsSharedBacking(LinuxFile? file)
     {
         file = file?.MmapIoFile ?? file;
-        return file?.OpenedInode is ILostDeviceMappingSnapshot || IsDetachedSharedBacking(file?.OpenedInode) || IsImmutableSharedBacking(file) || IsCapturedOverlayUpperSharedBacking(file) ||
+        return file?.OpenedInode is ILostDeviceMappingSnapshot ||
+            (file?.OpenedInode is HostInode or GhostSnapshotInode or StaleSnapshotInode &&
+                file.OpenedInode.Type == InodeType.File && !file.IsPathOnly) ||
+            IsDetachedSharedBacking(file?.OpenedInode) || IsImmutableSharedBacking(file) || IsCapturedOverlayUpperSharedBacking(file) ||
             (file?.OpenedInode is TmpfsInode { Type: InodeType.File } mounted &&
                 file.Mount is { } mount && mounts?.TryGetCapturedFilesystem(mount, out _) == true &&
                 ReferenceEquals(mounted, file.Dentry.Inode) && ReferenceEquals(mounted.SuperBlock, mount.SB));
@@ -976,6 +1001,35 @@ public sealed class FileGraphCaptureContext(Func<LinuxFile, string> guestPath, C
 /// returns an additional reference for the caller to transfer to its FD or VMA.</summary>
 public sealed class FileGraphRestoreContext : IDisposable
 {
+    private readonly Dictionary<int, AnonVma> _snapshotAnonRoots = [];
+    internal AnonVma RestoreAnonRoot(int id, MemoryRuntimeContext context)
+    {
+        if (id <= 0) throw new InvalidDataException("Invalid checkpoint anonymous root ID.");
+        if (!_snapshotAnonRoots.TryGetValue(id, out var root))
+            _snapshotAnonRoots.Add(id, root = new AnonVma(context));
+        return root;
+    }
+    private readonly Dictionary<int, (int Root, uint Index)> _snapshotPrivateBindings = [];
+    internal void ValidatePrivateBinding(int backingId, int rootId, uint index)
+    {
+        var binding = (rootId, index);
+        if (_snapshotPrivateBindings.TryGetValue(backingId, out var existing))
+        {
+            if (existing != binding) throw new InvalidDataException("Checkpoint private backing has conflicting owners.");
+        }
+        else _snapshotPrivateBindings.Add(backingId, binding);
+    }
+    private readonly Dictionary<int, IntPtr> _snapshotPrivatePages = [];
+    private IReadOnlyList<byte[]> _snapshotPrivatePageData = [];
+    internal byte[] PrivatePageData(int id) => id > 0 && id <= _snapshotPrivatePageData.Count && _snapshotPrivatePageData[id - 1]?.Length == 4096
+        ? _snapshotPrivatePageData[id - 1] : throw new InvalidDataException("Invalid checkpoint private backing ID.");
+    internal bool TryGetPrivatePage(int id, out IntPtr pointer) => _snapshotPrivatePages.TryGetValue(id, out pointer);
+    internal void RememberPrivatePage(int id, IntPtr pointer)
+    {
+        if (id <= 0 || !_snapshotPrivatePages.TryAdd(id, pointer))
+            throw new InvalidDataException("Duplicate checkpoint private backing ID.");
+    }
+
     private readonly IReadOnlyList<List<int>> _sharedFutexFiles;
     private readonly Dictionary<int, FileDescriptionSnapshot> _entries = [];
     private readonly Dictionary<int, LinuxFile> _files = [];
@@ -1021,6 +1075,7 @@ public sealed class FileGraphRestoreContext : IDisposable
         bool allowPrivateDatagrams = false, bool allowExternalUdpLoss = false, bool aggregatePrivateNetwork = false)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        _snapshotPrivatePageData = snapshot.PrivatePages ?? throw new InvalidDataException("Invalid private page table.");
         _sharedFutexFiles = snapshot.SharedFutexFiles ?? throw new InvalidDataException("Missing shared futex identity table.");
         if ((snapshot.AggregatePrivateNetworkCursor != null) != aggregatePrivateNetwork ||
             snapshot.AggregatePrivateNetworkCursor is < 49152)
@@ -1467,6 +1522,8 @@ public sealed class FileGraphRestoreContext : IDisposable
     internal bool IsSharedBacking(int id) => _entries.TryGetValue(id, out var entry) &&
         ((entry.Kind is FileGraphCaptureContext.LostDeviceMappingKind or FileGraphCaptureContext.ImmutableLayerKind or FileGraphCaptureContext.OverlayUpperKind or
             FileGraphCaptureContext.OverlayPinnedKind or FileGraphCaptureContext.OverlayHistoricalPinnedKind) ||
+            (entry.Kind == FileGraphCaptureContext.HostKind && entry.Hostfs?.Type == InodeType.File &&
+                (entry.Flags & FileFlags.O_PATH) == 0) ||
             (entry.AnonymousId is int anonymousId && _anonymousFiles[anonymousId].Shmem != null) ||
             (entry.MountedInode is { } mounted && ResolveMountedInode(mounted) is TmpfsInode { Type: InodeType.File }));
 

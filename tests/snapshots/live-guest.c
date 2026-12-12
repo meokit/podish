@@ -13,6 +13,7 @@ enum {
     nr_ioctl = 29,
     nr_brk = 214,
     nr_mmap = 222,
+    nr_mprotect = 226,
     nr_sigaction = 134,
     nr_fcntl = 25,
     nr_pipe = 59,
@@ -70,6 +71,7 @@ enum {
     nr_ioctl = 54,
     nr_brk = 45,
     nr_mmap = 192,
+    nr_mprotect = 125,
     nr_sigaction = 174,
     nr_fcntl = 55,
     nr_pipe = 331,
@@ -143,6 +145,25 @@ static void bus_handler(int signal, struct siginfo_prefix* info, void* context) 
     finish(42);
 }
 
+static void mark_ready(void) {
+    long ready = OPEN("/ready", 0xc1);
+    if (ready < 0 || SYS(nr_close, ready, 0, 0) != 0)
+        finish(170);
+}
+
+static void wait_for_restore(void) {
+    const word pause[2] = {0, 1000000};
+    for (;;) {
+        long gate = OPEN("/go", 0);
+        if (gate >= 0) {
+            SYS(nr_close, gate, 0, 0);
+            return;
+        }
+        if (gate != -2 || SYS(nr_nanosleep, pause, 0, 0) != 0)
+            finish(171);
+    }
+}
+
 static volatile int usr1_seen;
 
 static void usr1_handler(int signal) {
@@ -153,6 +174,94 @@ struct sigaction {
     word handler, flags, restorer;
     u64 mask;
 };
+
+static __attribute__((noreturn)) void checkpoint_hostfs_pages(int lost) {
+    const word sample = 4096 + 17;
+    long fd = OPEN("/payload", 2);
+    if (fd < 0)
+        finish(172);
+    word shared_address = call(nr_mmap, 0, 8192, 3, 1, fd, 0);
+    word private_address = call(nr_mmap, 0, 8192, 3, 2, fd, 0);
+    if (shared_address >= (word)-4095 || private_address >= (word)-4095)
+        finish(173);
+    volatile unsigned char* shared = (volatile unsigned char*)shared_address;
+    volatile unsigned char* private = (volatile unsigned char*)private_address;
+    shared[sample] = 'D';
+    for (word position = 4096; position < 8192; position++)
+        private[position] = 0;
+    struct sigaction action = {(word)bus_handler, 4, 0, 0};
+    if (call(nr_sigaction, 7, (word)&action, 0, 8, 0, 0) != 0)
+        finish(174);
+
+    mark_ready();
+    wait_for_restore();
+    for (word position = 4096; position < 8192; position++)
+        if (private[position] != 0)
+            finish(175);
+
+    char byte;
+    if (lost) {
+        if (SYS(nr_read, fd, &byte, 1) != -5 || OPEN("/payload", 0) != -2)
+            finish(176);
+        mapped = shared;
+        (void)shared[sample];
+        finish(177);
+    }
+    if (shared[sample] != 'D')
+        finish(178);
+    shared[sample] = 'E';
+    if (SYS(nr_lseek, fd, sample, 0) != sample || SYS(nr_read, fd, &byte, 1) != 1 || byte != 'E' ||
+        private[sample] != 0)
+        finish(179);
+    finish(42);
+}
+
+static __attribute__((noreturn)) void checkpoint_cow_pages(void) {
+    const word nonzero_size = 18 * 1024 * 1024;
+    const word zero_size = 8 * 1024 * 1024;
+    word address = call(nr_mmap, 0, nonzero_size + zero_size, 3, 0x22, (word)-1, 0);
+    if (address >= (word)-4095)
+        finish(180);
+    volatile unsigned char* pages = (volatile unsigned char*)address;
+    for (word offset = 0; offset < nonzero_size; offset += 4096)
+        pages[offset] = 37 + (offset / 4096) % 193;
+    for (word offset = nonzero_size; offset < nonzero_size + zero_size; offset += 4096)
+        pages[offset] = 0;
+    long child = call(nr_clone, 17, 0, 0, 0, 0, 0);
+    if (child < 0)
+        finish(182);
+    if (child == 0) {
+        wait_for_restore();
+        for (word offset = 0; offset < nonzero_size; offset += 4096)
+            if (pages[offset] != 37 + (offset / 4096) % 193)
+                finish(184);
+        for (word offset = nonzero_size; offset < nonzero_size + zero_size; offset += 4096)
+            if (pages[offset] != 0)
+                finish(185);
+        pages[4096] = 100;
+        pages[nonzero_size + 4096] = 101;
+        finish(0);
+    }
+    mark_ready();
+    wait_for_restore();
+    if (pages[0] != 37 || pages[nonzero_size] != 0 || SYS(nr_mprotect, address + nonzero_size, 4096, 1) != 0 ||
+        SYS(nr_mprotect, address + nonzero_size, 4096, 3) != 0)
+        finish(187);
+    pages[0] = 99;
+    pages[nonzero_size] = 98;
+    int status = -1;
+    if (SYS(nr_wait4, child, &status, 0) != child || status != 0 || pages[0] != 99 || pages[nonzero_size] != 98 ||
+        pages[4096] != 38 || pages[nonzero_size + 4096] != 0)
+        finish(186);
+    long again = call(nr_clone, 17, 0, 0, 0, 0, 0);
+    if (again == 0) {
+        pages[nonzero_size + 4096] = 102;
+        finish(0);
+    }
+    if (again < 0 || SYS(nr_wait4, again, &status, 0) != again || status != 0 || pages[nonzero_size + 4096] != 0)
+        finish(188);
+    finish(42);
+}
 
 struct epoll_event {
     unsigned events;
@@ -199,6 +308,10 @@ __attribute__((used, noreturn)) void guest_main(word* stack) {
     const char* test = (const char*)stack[2];
     int wayland = test[0] == 'W';
     char mode = wayland ? test[1] : test[0];
+    if (mode == '4' || mode == '5')
+        checkpoint_hostfs_pages(mode == '5');
+    if (mode == '6')
+        checkpoint_cow_pages();
     long wayland_fd = wayland ? open_wayland(mode == 'M') : -1;
     int check_clock_epoch = mode == 'm' || mode == '2';
     if (mode == 'i') {

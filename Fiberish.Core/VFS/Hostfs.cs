@@ -3009,6 +3009,34 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
         return !HasDirtyPageCachePages();
     }
 
+    internal void FlushCheckpointData(LinuxFile file)
+    {
+        if (!HasDirtyPageCachePages()) return;
+        if (!TryGetOpenIdentity(file, out var identity) || identity != Identity)
+            throw new IOException("Cannot verify the backing file for checkpoint writeback: " + HostPath);
+
+        var mapping = Mapping ?? throw new IOException("Missing page cache for checkpoint writeback: " + HostPath);
+        var pages = mapping.GetDirtyPageIndicesInRangeOrdered(0, long.MaxValue);
+        bool completed = false;
+        try
+        {
+            var status = WritePages(file, new WritePagesRequest(0, long.MaxValue));
+            if (status < 0 || HasDirtyPageCachePages())
+                throw new IOException($"Checkpoint writeback failed for {HostPath} (errno {(status < 0 ? (Errno)(-status) : Errno.EIO)}).");
+            completed = true;
+        }
+        finally
+        {
+            // WritePages can clear individual dirty bits before a later write or fsync fails.
+            if (!completed)
+                foreach (var page in pages)
+                {
+                    mapping.MarkDirty(page);
+                    SetPageDirty(page);
+                }
+        }
+    }
+
     private static void FlushHandleToDiskIfNeeded(LinuxFile? linuxFile)
     {
         if (GetOpenHandleFromFile(linuxFile) is { } handle)

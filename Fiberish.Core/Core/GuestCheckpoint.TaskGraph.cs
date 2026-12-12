@@ -49,6 +49,7 @@ public static class GuestTaskGraphCheckpoint
         if (main == null || !ReferenceEquals(main.CPU, runtime.Engine) ||
             !runtime.Syscalls.CheckpointTasksShareFileTable(tasks))
             throw new NotSupportedException("The main engine and a shared descriptor table are required.");
+        GuestCheckpoint.FlushCheckpointFileBackings([main]);
         var graph = new FileGraphCaptureContext(guestPath, syscalls: runtime.Syscalls);
         var mainState = GuestCheckpoint.CaptureProcess(main, scheduler, graph, tasks.Length, false);
         var snapshot = new GuestTaskGraphSnapshot {
@@ -62,7 +63,8 @@ public static class GuestTaskGraphCheckpoint
         CheckpointSeccomp.Capture(snapshot.SeccompFilters, taskStates, [(main.Process, snapshot.Main.Process)]);
         mainState.FileGraph = GuestCheckpointWaits.FinishFileGraph(scheduler, foreground, normal, graph);
         snapshot.Version = CheckpointSeccomp.Version(GuestCheckpointWaits.ImageVersion(snapshot.Parked), snapshot.SeccompFilters.Count);
-        snapshot.Version += mainState.FileGraph.FeatureVersionOffset + mainState.Process.CpuAccountingVersionOffset;
+        snapshot.Version += mainState.FileGraph.FeatureVersionOffset + mainState.Process.CpuAccountingVersionOffset +
+            mainState.Engine.PrivateBackingVersionOffset;
         return snapshot;
     }
 
@@ -73,7 +75,8 @@ public static class GuestTaskGraphCheckpoint
         ArgumentNullException.ThrowIfNull(snapshot); ArgumentNullException.ThrowIfNull(runtime);
         ArgumentNullException.ThrowIfNull(scheduler); ArgumentNullException.ThrowIfNull(resolve);
         if (!CheckpointSeccomp.MatchesVersion(snapshot.Version - (snapshot.Main?.FileGraph?.FeatureVersionOffset ?? 0) -
-                (snapshot.Main?.Process?.CpuAccountingVersionOffset ?? 0),
+                (snapshot.Main?.Process?.CpuAccountingVersionOffset ?? 0) -
+                (snapshot.Main?.Engine?.PrivateBackingVersionOffset ?? 0),
                 snapshot.Parked, snapshot.SeccompFilters) ||
             snapshot.Main?.Task == null || snapshot.Main.Version != 1 || snapshot.Main.Parked?.Count != 0 ||
             snapshot.Main.Engine == null || snapshot.Main.SeccompFilters?.Count != 0 || snapshot.Threads == null ||

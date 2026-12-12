@@ -995,7 +995,7 @@ public partial class VMAManager
 
         var pageIndex = vma.GetPageIndex(pageAddr);
         var privatePage = privateObject.PeekVmPage(pageIndex);
-        return privatePage == null || privatePage.Value.HostPage.OwnerResidentCount > 1;
+        return privatePage == null || privatePage.Value.HostPage.Kind == HostPageKind.Zero || privatePage.Value.HostPage.OwnerResidentCount > 1;
     }
 
     private static void VisitNativeMappedPages(Engine engine, ulong start, ulong end,
@@ -2918,7 +2918,7 @@ public partial class VMAManager
                     if (IsPrivateVma(targetVma))
                     {
                         if (newBinding.OwnerKind == MappedPageOwnerKind.AddressSpace ||
-                            newBinding.HostPage.OwnerResidentCount > 1)
+                            newBinding.HostPage.Kind == HostPageKind.Zero || newBinding.HostPage.OwnerResidentCount > 1)
                             mappedPerms &= ~Protection.Write;
                     }
 
@@ -3347,7 +3347,7 @@ public partial class VMAManager
     {
         var pageRecord = privateObject.PeekVmPage(pageIndex) ?? throw new InvalidOperationException("Page must exist.");
         var ownerResidentCount = pageRecord.HostPage.OwnerResidentCount;
-        if (ownerResidentCount <= 1)
+        if (pageRecord.HostPage.Kind != HostPageKind.Zero && ownerResidentCount <= 1)
         {
             privateObject.MarkDirty(pageIndex);
             TbCoh.OnWriteFault(this, pageStart, pageRecord.Ptr);
@@ -3734,6 +3734,40 @@ public partial class VMAManager
         {
             BackingPageHandle.Release(ref handle);
         }
+    }
+
+    // Install another owner of the same backing. Normal anonymous fault handling
+    // detects multiple owners and breaks CoW on the first write.
+    internal IntPtr RestoreSnapshotSharedPrivatePage(VmArea vma, ulong page, ReadOnlySpan<byte> data, IntPtr existing)
+    {
+        if (existing == IntPtr.Zero)
+        {
+            RestoreSnapshotPrivatePage(vma, page, data);
+            return vma.VmAnonVma!.PeekPage(GetVmaPageIndex(vma, page));
+        }
+        if (!IsPrivateVma(vma) || page < vma.Start || page >= vma.End ||
+            (page & LinuxConstants.PageOffsetMask) != 0)
+            throw new ArgumentException("Invalid private snapshot page.");
+        var index = GetVmaPageIndex(vma, page);
+        var anon = EnsurePrivateObject(vma);
+        if (anon.PeekVmPage(index) != null) throw new InvalidDataException("Duplicate private snapshot page.");
+        anon.Pages.InstallExistingHostPage(index, existing, HostPageKind.Anon);
+        anon.MarkDirty(index);
+        return existing;
+    }
+
+    internal void RestoreSnapshotZeroPage(VmArea vma, ulong page)
+    {
+        if (!IsPrivateVma(vma) || page < vma.Start || page >= vma.End ||
+            (page & LinuxConstants.PageOffsetMask) != 0)
+            throw new ArgumentException("Invalid private snapshot page.");
+        var index = GetVmaPageIndex(vma, page);
+        var anon = EnsurePrivateObject(vma);
+        if (anon.PeekVmPage(index) != null) throw new InvalidDataException("Duplicate private snapshot page.");
+        var zero = MemoryContext.AcquireZeroMappingPage(0);
+        if (zero == IntPtr.Zero) throw new OutOfMemoryException("Cannot restore zero snapshot page.");
+        anon.Pages.InstallExistingHostPage(index, zero, HostPageKind.Zero);
+        anon.MarkDirty(index);
     }
 
     public FaultResult HandleFaultDetailed(ulong addr, bool isWrite, Engine engine)

@@ -175,8 +175,7 @@ public static class GuestProcessGraphCheckpoint
                 process.Children.Any(id => !processes.TryGetValue(id, out var child) || child.PPID != process.TGID) ||
                 (processes.TryGetValue(process.PPID, out var parent) && !parent.Children.Contains(process.TGID)))
                 throw new NotSupportedException("Inconsistent or external child relationship.");
-        // Materialize every process's shared dirty pages before capturing any backing file.
-        foreach (var task in leaders) task.Process.Mem.CaptureDirtySharedPages(task.CPU);
+        GuestCheckpoint.FlushCheckpointFileBackings(leaders);
         var mounts = mountBaseline == null ? null : runtime.Syscalls.CaptureCheckpointDynamicMounts(mountBaseline);
         OverlayCheckpoint? rootOverlay = null;
         if (mountBaseline != null && runtime.Syscalls.RootMount?.SB is OverlaySuperBlock overlay)
@@ -266,6 +265,7 @@ public static class GuestProcessGraphCheckpoint
         result.Version += result.Processes.Max(process => process.State.Process.CpuAccountingVersionOffset);
         if (zombies.Count > 0) result.Version += ZombieVersionOffset;
         result.Version += GuestClockVersionOffset;
+        result.Version += EngineSnapshotCodec.PrivateBackingVersionOffset;
         if (privateNetwork != null) result.Version += PrivateNetworkVersionOffset;
         if (result.Processes.Any(p => p.RepresentativeTid != null)) result.Version += LeaderlessGroupVersionOffset;
         if (result.VirtualDaemons.Count != 0) result.Version += VirtualDaemonVersionOffset;
@@ -290,6 +290,8 @@ public static class GuestProcessGraphCheckpoint
             .DefaultIfEmpty().Max() ?? 0;
         if (snapshot.Zombies?.Count > 0) kernelVersion -= ZombieVersionOffset;
         if (snapshot.GuestMonotonicNs != null) kernelVersion -= GuestClockVersionOffset;
+        if (snapshot.Processes?.Any(p => p?.State?.Engine?.Version == 2) == true)
+            kernelVersion -= EngineSnapshotCodec.PrivateBackingVersionOffset;
         if (snapshot.PrivateNetwork != null) kernelVersion -= PrivateNetworkVersionOffset;
         if (snapshot.Processes?.Any(p => p?.RepresentativeTid != null) == true) kernelVersion -= LeaderlessGroupVersionOffset;
         if (snapshot.VirtualDaemons?.Count > 0) kernelVersion -= VirtualDaemonVersionOffset;
@@ -309,8 +311,10 @@ public static class GuestProcessGraphCheckpoint
             snapshot.VirtualDaemons.Count > 16 || snapshot.VirtualDaemons.Any(daemon => daemon == null || daemon.TaskIds == null) ||
             (snapshot.VirtualDaemons.Count != 0 && (virtualDaemons == null || daemonFactory == null)) ||
             snapshot.Processes.Count > 65536 || snapshot.Zombies.Count > 65536 - snapshot.Processes.Count ||
-            snapshot.ForegroundQueue == null || snapshot.NormalQueue == null || snapshot.Processes.Any(p => p?.State?.Process == null || p.State.Task == null || p.Children == null || p.Threads == null || p.Threads.Any(t => t?.Task == null || t.Cpu == null) || p.UtsId < 0))
+            snapshot.ForegroundQueue == null || snapshot.NormalQueue == null || snapshot.Processes.Any(p => p?.State?.Process == null || p.State.Engine == null || p.State.Task == null || p.Children == null || p.Threads == null || p.Threads.Any(t => t?.Task == null || t.Cpu == null) || p.UtsId < 0))
             throw new InvalidDataException("Invalid process graph.");
+        if (snapshot.Processes.Any(p => p.State.Engine.Version != snapshot.Processes[0].State.Engine.Version))
+            throw new InvalidDataException("Mixed private backing snapshot versions.");
         if (snapshot.Processes.Select(p => p.State.Process.Pid).Distinct().Count() != snapshot.Processes.Count)
             throw new InvalidDataException("Duplicate process ID.");
         if (snapshot.Processes.Any(p => p.State.Version != 1 || p.State.Parked?.Count != 0 || p.State.SeccompFilters?.Count != 0))

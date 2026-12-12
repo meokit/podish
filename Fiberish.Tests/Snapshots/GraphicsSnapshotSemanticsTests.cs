@@ -163,7 +163,9 @@ public sealed class GraphicsSnapshotSemanticsTests
         var image = EngineSnapshotCodec.CaptureForTask(env.Engine, env.Mem, graph);
         var saved = Assert.Single(image.Mappings.Where(mapping => mapping.Start == area.Start));
         Assert.True(saved.DontFork);
-        Assert.Equal(new byte[] { 0xde, 0xc0, 0xdc, 0x01 }, saved.Pages[0].Data[..4]);
+        var page = Assert.Single(saved.Pages);
+        var backingId = Assert.IsType<int>(page.BackingId);
+        Assert.Equal(new byte[] { 0xde, 0xc0, 0xdc, 0x01 }, graph.Snapshot.PrivatePages[backingId - 1][..4]);
         Assert.Equal(0, env.Mem.Munmap(area.Start, 4096, env.Engine));
     }
 

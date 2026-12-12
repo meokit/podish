@@ -304,7 +304,8 @@ internal sealed class OwnerPageSlots
                 target._pages.EnsureCapacity(target._pages.Count + _pages.Count);
                 foreach (var (pageIndex, page) in _pages)
                 {
-                    var hostPage = target._memoryContext.HostPages.GetOrCreate(page.Ptr, hostPageKind);
+                    var hostPage = target._memoryContext.HostPages.GetOrCreate(page.Ptr,
+                        page.HostPage.Kind == HostPageKind.Zero ? HostPageKind.Zero : hostPageKind);
                     hostPage.BindOwnerRoot(target._ownerBindingFactory(pageIndex));
                     var clonedPage = CreateVmPage(hostPage, null, null);
                     target._pages.Add(pageIndex, clonedPage);

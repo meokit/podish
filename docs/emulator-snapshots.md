@@ -257,19 +257,35 @@ Implementation entry points are
 
 ### Resident pages and dirty tracking
 
-Each image is a sparse full snapshot. The engine saves resident anonymous
-pages and private copy-on-write pages by virtual address in 4 KiB records.
-Unallocated anonymous pages remain sparse and fault in as zeroes. Clean
-pages in file mappings are supplied by the restored backing file. Executable
-file pages can retain their residency offsets without storing their bytes.
+Each image is a sparse full snapshot. The guest checkpoint stores each
+resident copy-on-write backing once across all processes and records the
+virtual mappings that reference it. Restore keeps those mappings shared
+until a process writes. Resident private zero pages use compact markers
+and a shared read-only zero backing, including pages that mask nonzero
+file contents. Unallocated anonymous pages fault in as zeroes. Clean pages
+in file mappings are supplied by the restored backing file. The checkpoint
+retains residency offsets for executable file pages without storing their
+bytes.
 
-Before saving any backing files, the process graph scans native dirty bits
-and marks affected shared file pages dirty in the backing's page cache.
-Supported tmpfs and overlay upper files save their resident page contents
-once per backing inode, including clean resident pages within the file's
-size. Restored VMAs fault against the same reconstructed backing. The image
-contains neither native dirty bits nor an incremental page chain.
-Writable shared Hostfs mappings are outside this capture scope.
+Before capturing backing files, the guest checkpoint scans native dirty
+bits and marks the affected shared file pages in the backing's page cache.
+Regular Hostfs files write dirty pages back and synchronize the open file.
+Capture fails if that writeback fails. Restored shared VMAs fault from the
+verified Hostfs file. The bounded ghost mechanism still covers eligible
+files unlinked before capture. Private COW changes stay in the checkpoint.
+Supported tmpfs and overlay upper files save resident page contents once
+per backing inode. Those in-memory files require snapshot data to restore
+their contents.
+
+On the Android 13 AArch64 Wayland hardware fixture, the original 1.5 GiB
+quota was sufficient to capture and restore across host processes. The
+80.5 MiB checkpoint stored 81,764 nonzero private backings, 309,833
+references to them, and 7,004 zero markers. First guest memory accounting
+after restore reported 412.5 MiB, compared with 1,547.3 MiB in the earlier
+3 GiB diagnostic replay of the same fixture with the older format. The
+older image was 453.2 MiB. These measurements report guest backing use
+near scheduler start. The older format remains readable and its existing
+images retain their original reconstruction cost.
 
 ## Limits
 
@@ -288,7 +304,7 @@ Writable shared Hostfs mappings are outside this capture scope.
   tmpfs contents remain restricted to the eligible devtmpfs changes below.
   Shared mappings can use memfds, guest-backed DMA heap buffers, eligible
   captured tmpfs and overlay upper files, and verified read-only immutable
-  layers. Writable Hostfs shared mappings are rejected. A checkpoint request
+  layers and identity-checked regular Hostfs files. A checkpoint request
   retries brief scheduler activity for up to two seconds.
 - Hostfs files outside guest memory remain external. The image never rolls
   back the host filesystem. The alias search stays within the mount root
@@ -299,7 +315,7 @@ Writable shared Hostfs mappings are outside this capture scope.
   per file and 64 MiB per image. If copying fails or exceeds the limit,
   restoration uses stale I/O and mapping fault semantics. Storage changed
   after the source checkpoint remains the host's current storage.
-- Private resident page data is bounded to 256 MiB per address space.
+- Private resident page records cover up to 256 MiB per address space.
   Captured pipe capacity is bounded to 16 MiB per pipe and 64 MiB per
   image. Detached shared-memory
   pages are bounded to 64 MiB per image. Total checkpoint file
@@ -340,6 +356,8 @@ execution as available.
 | --- | --- |
 | CPU continuation, i386 and AArch64 | Saved PC/registers and guest memory drive the same instruction result after restoring in a new engine. |
 | Anonymous memory | Modified resident pages and untouched sparse pages restore correctly; protection and bounds remain enforced. |
+| CoW under quota | Fork with more mapping bytes than the quota, share a single restored backing per original page, and isolate writes in both processes. Resident zero pages use one backing and continue to mask private file contents. |
+| Hostfs writeback | Dirty shared bytes reach the file before publication while private writes survive independently. Deleting the external backing after capture returns EIO on the saved description and SIGBUS on the shared VMA. |
 | Hostfs unchanged | Reopen original object with saved access flags and offset; read remaining bytes, no retruncation. |
 | Hostfs moved/replaced/removed | Recover an identifiable alias where possible; never use replacement bytes as the old open description; stale read/write fail and close succeeds; new lookup has ordinary path semantics. |
 | Lost mapping | Retain mapped range; access generates synchronous SIGBUS and correct siginfo address/code; actual unmapped or disallowed accesses remain SIGSEGV. |

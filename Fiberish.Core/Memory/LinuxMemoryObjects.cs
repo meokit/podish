@@ -723,6 +723,9 @@ public sealed class AnonVma
     {
         if (!ReferenceEquals(attachment.Vma.VmAnonVma, this))
             return;
+        // The shared zero page has no owner root or owner reverse map.
+        if (_memoryContext.HostPages.TryLookup(hostPagePtr, out var hostPage) && hostPage.Kind == HostPageKind.Zero)
+            return;
 
         var changed = _memoryContext.HostPages.AddOrUpdateRmapRef(hostPagePtr, HostPageKind.Anon, attachment.Mm,
             attachment.Vma, HostPageOwnerKind.AnonVma, pageIndex, attachment.Vma.GetGuestPageStart(pageIndex));

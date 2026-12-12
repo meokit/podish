@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Checkpoint a running Linux ELF and resume it in a new Podish host process."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -18,7 +19,8 @@ ARCHITECTURES = {
 STANDARD_CASES = ("same", "moved", "lost", "replacement", "ghost", "pending", "anonymous-ipc", "descriptor-epoll",
                   "connected-socket", "shared-memfd", "forked-graph", "unreaped-child", "oci-overlay", "oci-shared-futex", "exec-replaced",
                   "kernel-sleep", "futex-timeout", "clock-epoch", "proc-stat", "trigger", "quick-trigger",
-                  "nonroot", "unsupported", "overwrite", "writable-tmpfs")
+                  "nonroot", "unsupported", "overwrite", "writable-tmpfs",
+                  "hostfs-writeback", "hostfs-writeback-lost", "cow-quota")
 GUEST_SUCCESS = 42
 CHECKPOINT_SAVED = 75
 TIMEOUT_SECONDS = 20
@@ -71,6 +73,8 @@ def run_case(work, cli, guest, mode, vulkan_driver=None):
         image.write_bytes(b"previous checkpoint")
     log = case / "source.log"
     run = [*cli, "--root", str(case / "store"), "run", "--rm", "--rootfs", str(root)]
+    if mode == "cow-quota":
+        run.extend(("--memory", "32M"))
     if mode == "egl":
         run.append("--gles")
     if mode in ("binder-idle", "dma-heap", "boottime-alarm"):
@@ -83,7 +87,8 @@ def run_case(work, cli, guest, mode, vulkan_driver=None):
                       "exec-replaced", "proc-stat", *clock_cases)
     delay = [] if mode in guest_triggers else ["--checkpoint-after", "1.0"]
     guest_mode = {"forked-graph": "z", "unreaped-child": "x", "dma-heap": "j",
-                  "exec-replaced": "i", "clock-epoch": "m", "boottime-alarm": "2", "proc-stat": "3"}.get(mode, mode)
+                  "exec-replaced": "i", "clock-epoch": "m", "boottime-alarm": "2", "proc-stat": "3",
+                  "hostfs-writeback": "4", "hostfs-writeback-lost": "5", "cow-quota": "6"}.get(mode, mode)
     with log.open("w+") as output:
         src = subprocess.Popen([
             *run, "--checkpoint-file", str(image), *delay, "/probe", guest_mode,
@@ -127,9 +132,27 @@ def run_case(work, cli, guest, mode, vulkan_driver=None):
         return
     assert image.is_file() and image.stat().st_size != 0, "checkpoint is missing or empty"
     assert stat.S_IMODE(image.stat().st_mode) == 0o600, "checkpoint must be readable only by its owner"
-    if mode in ("forked-graph", "unreaped-child", *clock_cases):
+    if mode in ("forked-graph", "unreaped-child", "cow-quota", *clock_cases):
         with image.open("rb") as stream:
             assert stream.read(9) == b"PODISHCP\x03", "expected a process graph checkpoint"
+
+    if mode in ("hostfs-writeback", "hostfs-writeback-lost", "cow-quota"):
+        raw = image.read_bytes()
+        payload_start = b'{"Version":' if mode == "cow-quota" else b'{"Parked":'
+        state = json.loads(raw[raw.index(payload_start):])
+        if mode == "cow-quota":
+            engines = [process["State"]["Engine"] for process in state["Processes"]]
+            pages = [[page for mapping in engine["Mappings"] for page in mapping["Pages"]] for engine in engines]
+            referenced = [{page["BackingId"] for page in process if "BackingId" in page} for process in pages]
+            assert len(referenced[0] & referenced[1]) >= 4608, "fork-shared pages lack common backing IDs"
+            assert all(sum(page.get("Zero", False) for page in process) >= 2048 for process in pages)
+            assert len(state["Files"]["PrivatePages"]) < 4700, "checkpoint repeated shared page payloads"
+        else:
+            assert (root / "payload").read_bytes()[4096 + 17] == ord("D"), "dirty shared bytes were not written back"
+            mappings = state["Engine"]["Mappings"]
+            shared = [mapping for mapping in mappings if mapping["Flags"] & 1]
+            assert shared and all(not mapping["Pages"] for mapping in shared), "checkpoint copied shared file pages"
+            assert any(page.get("Zero", False) for mapping in mappings for page in mapping["Pages"])
 
     if mode == "binder-idle":
         invalid = subprocess.run([*run[:-1], "--restore-checkpoint", str(image)], capture_output=True,
@@ -139,7 +162,7 @@ def run_case(work, cli, guest, mode, vulkan_driver=None):
 
     if mode == "moved":
         (root / "payload").rename(root / "renamed")
-    elif mode == "lost":
+    elif mode in ("lost", "hostfs-writeback-lost"):
         (root / "payload").unlink()
     elif mode == "replacement":
         (root / "payload").rename(case / "original-outside-root")

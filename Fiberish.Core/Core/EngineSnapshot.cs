@@ -14,6 +14,7 @@ namespace Fiberish.Core;
 public sealed class EngineSnapshot
 {
     public int Version { get; set; } = 1;
+    [JsonIgnore] internal int PrivateBackingVersionOffset => Version == 2 ? EngineSnapshotCodec.PrivateBackingVersionOffset : 0;
     public GuestArchitecture Architecture { get; set; }
     public GuestAddressSpaceLayout? Layout { get; set; }
     public ulong[] Registers { get; set; } = [];
@@ -46,6 +47,8 @@ public sealed class EngineSnapshotMapping
     public ulong GrowDownLimit { get; set; }
     public ulong GrowDownGuardGap { get; set; }
     public ulong Length { get; set; }
+    public int? AnonRootId { get; set; }
+    public ulong? AnonPageOffset { get; set; }
     public ulong SyntheticZeroStart { get; set; }
     public ulong SyntheticZeroEnd { get; set; }
     public List<ulong> ResidentExecutablePages { get; set; } = [];
@@ -56,6 +59,8 @@ public sealed class EngineSnapshotPage
 {
     public ulong Offset { get; set; }
     public byte[] Data { get; set; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public int? BackingId { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Zero { get; set; }
 }
 
 [JsonSerializable(typeof(EngineSnapshot))]
@@ -68,6 +73,7 @@ internal partial class EngineSnapshotJsonContext : JsonSerializerContext;
 /// </summary>
 public static class EngineSnapshotCodec
 {
+    internal const int PrivateBackingVersionOffset = 8388608;
     private const long MaximumBytes = 256L * 1024 * 1024;
     private static void CheckAbi()
     {
@@ -117,9 +123,10 @@ public static class EngineSnapshotCodec
 
         }
         CheckAbi();
-        var result = new EngineSnapshot { Architecture = engine.Architecture, Layout = memory.Layout?.Clone() };
+        var result = new EngineSnapshot { Version = graph == null ? 1 : 2, Architecture = engine.Architecture, Layout = memory.Layout?.Clone() };
         CaptureCpu(engine, result);
         var files = new Dictionary<LinuxFile, int>(ReferenceEqualityComparer.Instance);
+        Span<byte> data = stackalloc byte[LinuxConstants.PageSize];
         foreach (var vma in memory.VMAs)
         {
             int? fileId = null;
@@ -139,7 +146,9 @@ public static class EngineSnapshotCodec
             var mapping = new EngineSnapshotMapping { Start = vma.Start, Length = vma.Length, FileId = fileId, Offset = vma.Offset, Protection = vma.Perms, Flags = vma.Flags,
                 Name = vma.Name, DontFork = vma.DontFork, WipeOnFork = vma.WipeOnFork, LockOnFault = vma.LockOnFault,
                 GrowDownLimit = vma.GrowDownLimit, GrowDownGuardGap = vma.GrowDownGuardGap,
-                SyntheticZeroStart = vma.SyntheticZeroStart, SyntheticZeroEnd = vma.SyntheticZeroEnd };
+                SyntheticZeroStart = vma.SyntheticZeroStart, SyntheticZeroEnd = vma.SyntheticZeroEnd,
+                AnonRootId = graph != null && vma.VmAnonVma != null ? graph.CaptureAnonRoot(vma.VmAnonVma.Root) : null,
+                AnonPageOffset = graph != null ? vma.VmPgoff : null };
             var indices = new HashSet<ulong>();
             if (vma.VmAnonVma != null)
                 foreach (var page in vma.VmAnonVma.SnapshotPageStates())
@@ -161,9 +170,23 @@ public static class EngineSnapshotCodec
                     throw new NotSupportedException("A restored shared-memory mapping cannot contain private pages.");
                 total = checked(total + 4096);
                 if (total > MaximumBytes) throw new NotSupportedException("Snapshot exceeds 256 MiB of resident pages.");
-                var data = new byte[4096];
-                if (!memory.AccessPtraceWord(engine, address, data, false)) throw new IOException($"Cannot read page at 0x{address:x}.");
-                mapping.Pages.Add(new EngineSnapshotPage { Offset = address - vma.Start, Data = data });
+                var offset = address - vma.Start;
+                var pointer = vma.VmAnonVma?.PeekPage(vma.GetPageIndex(address)) ?? IntPtr.Zero;
+                if (graph != null && pointer != IntPtr.Zero)
+                {
+                    var id = graph.CapturePrivatePage(pointer);
+                    mapping.Pages.Add(id == 0 ? new EngineSnapshotPage { Offset = offset, Zero = true } :
+                        new EngineSnapshotPage { Offset = offset, BackingId = id });
+                }
+                else
+                {
+                    if (!memory.AccessPtraceWord(engine, address, data, false))
+                        throw new IOException($"Cannot read page at 0x{address:x}.");
+                    // Keep residency and override file contents while sharing one zero backing.
+                    mapping.Pages.Add(graph != null && data.IndexOfAnyExcept((byte)0) < 0
+                        ? new EngineSnapshotPage { Offset = offset, Zero = true }
+                        : new EngineSnapshotPage { Offset = offset, Data = data.ToArray() });
+                }
             }
             result.Mappings.Add(mapping);
         }
@@ -301,7 +324,7 @@ public static class EngineSnapshotCodec
         ArgumentNullException.ThrowIfNull(snapshot);
         if (runtime.Memory.VMAs.Count != 0 || runtime.Engine.Owner != null)
             throw new InvalidOperationException("Restore requires an empty detached address space.");
-        if (snapshot.Version != 1 || snapshot.Registers == null || snapshot.Mappings == null || snapshot.Files == null ||
+        if (snapshot.Version is not (1 or 2) || snapshot.Registers == null || snapshot.Mappings == null || snapshot.Files == null ||
             snapshot.FloatingPoint == null || snapshot.Segments == null || snapshot.Files.Count != 0 ||
             snapshot.Architecture is not (GuestArchitecture.I386 or GuestArchitecture.AArch64) ||
             (snapshot.Architecture == GuestArchitecture.I386 && (snapshot.Registers.Length != 15 || snapshot.Segments.Length != 6 || snapshot.FloatingPoint.Length != 208 || snapshot.Registers.Any(x => x > uint.MaxValue))) ||
@@ -324,6 +347,9 @@ public static class EngineSnapshotCodec
                     (graph.IsImmutableSharedBacking(id) && (m.Protection & Protection.Write) != 0))) ||
                 (m.FileId == null ? (m.Flags & MapFlags.Anonymous) == 0 : (m.Flags & MapFlags.Anonymous) != 0 || m.FileId < 0 || m.Offset < 0 || (m.Offset & 4095) != 0) ||
                 ((int)m.Protection & ~7) != 0 ||
+                (snapshot.Version == 1 && (m.AnonRootId != null || m.AnonPageOffset != null)) ||
+                (snapshot.Version == 2 && (m.AnonPageOffset == null || m.AnonPageOffset > uint.MaxValue || m.AnonRootId is <= 0 ||
+                    (m.Pages.Any(p => p?.BackingId != null) && m.AnonRootId == null))) ||
                 ((m.SyntheticZeroStart != 0 || m.SyntheticZeroEnd != 0) &&
                  (m.SyntheticZeroStart < m.Start || m.SyntheticZeroEnd > m.Start + m.Length || m.SyntheticZeroStart >= m.SyntheticZeroEnd)))
                 throw new InvalidDataException("Invalid checkpoint mapping.");
@@ -331,7 +357,11 @@ public static class EngineSnapshotCodec
             var offsets = new HashSet<ulong>();
             foreach (var page in m.Pages)
             {
-                if (page == null || page.Data == null || page.Data.Length != 4096 || (page.Offset & 4095) != 0 || page.Offset >= m.Length || !offsets.Add(page.Offset))
+                if (page == null || page.Data == null || (page.Offset & 4095) != 0 || page.Offset >= m.Length || !offsets.Add(page.Offset) ||
+                    (snapshot.Version == 1 && (page.Zero || page.BackingId != null)) ||
+                    (snapshot.Version == 2 && page.Offset / 4096 > uint.MaxValue - m.AnonPageOffset!.Value) ||
+                    (page.Zero ? page.Data.Length != 0 || page.BackingId != null :
+                        page.BackingId is int backingId ? backingId <= 0 || page.Data.Length != 0 : page.Data.Length != 4096))
                     throw new InvalidDataException("Invalid checkpoint page.");
                 total = checked(total + 4096);
                 if (total > MaximumBytes) throw new InvalidDataException("Checkpoint exceeds resident memory limit.");
@@ -361,11 +391,28 @@ public static class EngineSnapshotCodec
                 vma.DontFork = m.DontFork; vma.WipeOnFork = m.WipeOnFork;
                 vma.GrowDownLimit = m.GrowDownLimit; vma.GrowDownGuardGap = m.GrowDownGuardGap;
                 vma.SetSyntheticZeroRange(m.SyntheticZeroStart, m.SyntheticZeroEnd);
+                if (m.AnonPageOffset is ulong pageOffset) vma.VmPgoff = pageOffset;
+                if (m.AnonRootId is int rootId)
+                    runtime.Memory.EnsurePrivateObject(vma, graph.RestoreAnonRoot(rootId, runtime.MemoryContext));
                 var probe = new byte[1];
                 foreach (var page in m.Pages)
                 {
                     var address = m.Start + page.Offset;
-                    runtime.Memory.RestoreSnapshotPrivatePage(vma, address, page.Data);
+                    if (page.Zero)
+                    {
+                        runtime.Memory.RestoreSnapshotZeroPage(vma, address);
+                    }
+                    else if (page.BackingId is int backingId)
+                    {
+                        graph.ValidatePrivateBinding(backingId, m.AnonRootId!.Value, vma.GetPageIndex(address));
+                        if (!graph.TryGetPrivatePage(backingId, out var pointer))
+                        {
+                            pointer = runtime.Memory.RestoreSnapshotSharedPrivatePage(vma, address, graph.PrivatePageData(backingId), IntPtr.Zero);
+                            graph.RememberPrivatePage(backingId, pointer);
+                        }
+                        else runtime.Memory.RestoreSnapshotSharedPrivatePage(vma, address, [], pointer);
+                    }
+                    else runtime.Memory.RestoreSnapshotPrivatePage(vma, address, page.Data);
                     if ((m.Protection & Protection.Exec) != 0 && !runtime.Memory.AccessPtraceWord(engine, address, probe, false))
                         throw new IOException("Cannot install executable private page.");
                 }

@@ -154,7 +154,7 @@ public sealed class EngineSnapshotIntegrationTests
             process.IdentityCapabilityConstraint = baseline;
             main.SeccompFilters = sibling.SeccompFilters = top;
             var snapshot = GuestTaskGraphCheckpoint.Capture(source, scheduler, _ => throw new InvalidOperationException());
-            Assert.Equal(3, snapshot.Version);
+            Assert.Equal(3 + EngineSnapshotCodec.PrivateBackingVersionOffset, snapshot.Version);
             snapshot.Write(image);
             source.Syscalls.UnshareFdTable(sibling);
             Assert.Throws<NotSupportedException>(() => GuestTaskGraphCheckpoint.Capture(source, scheduler, _ => throw new InvalidOperationException()));
