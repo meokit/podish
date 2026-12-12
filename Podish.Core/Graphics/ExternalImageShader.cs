@@ -11,10 +11,13 @@ internal static class ExternalImageShader
         if (source.IndexOf("samplerExternalOES"u8) < 0) return false;
 
         var scanner = new Scanner(source);
-        var edits = new List<(int Start, int Length, bool Directive)>();
+        var edits = new List<(int Start, int Length, string? Replacement)>();
         var names = new HashSet<string>(StringComparer.Ordinal);
         var enabled = false;
         var uniform = false;
+        var uniformPrecision = false;
+        var externalPrecision = "lowp"; // The extension predeclares this default in both shader stages.
+        var depth = 0;
         while (true)
         {
             int previousEnd = scanner.LastTokenEnd;
@@ -59,29 +62,59 @@ internal static class ExternalImageShader
                 enabled = true;
                 // Replace only the directive tokens. Keep any trailing comment, including a multi-line comment.
                 var directiveLength = 1 + directive.LastTokenEnd;
-                edits.Add((offset, directiveLength, true));
+                edits.Add((offset, directiveLength, null));
                 scanner.SkipTo(offset + directiveLength);
                 continue;
             }
 
+            if (token.SequenceEqual("{"u8)) depth++;
+            if (token.SequenceEqual("}"u8)) depth--;
+            if (token.SequenceEqual("precision"u8))
+            {
+                var lookahead = scanner;
+                if (lookahead.Next(out var qualifier, out var qualifierOffset) &&
+                    lookahead.Next(out var type, out var typeOffset) && type.SequenceEqual("samplerExternalOES"u8))
+                {
+                    if (!enabled || depth != 0 ||
+                        (!qualifier.SequenceEqual("lowp"u8) && !qualifier.SequenceEqual("mediump"u8) &&
+                         !qualifier.SequenceEqual("highp"u8)) ||
+                        !lookahead.Next(out var semicolon, out var semicolonOffset) || !semicolon.SequenceEqual(";"u8))
+                        return false;
+                    externalPrecision = Encoding.ASCII.GetString(qualifier);
+                    edits.Add((offset, token.Length, null));
+                    edits.Add((qualifierOffset, qualifier.Length, null));
+                    edits.Add((typeOffset, type.Length, null));
+                    edits.Add((semicolonOffset, semicolon.Length, null));
+                    scanner = lookahead;
+                    uniform = false;
+                    continue;
+                }
+            }
             if (token.SequenceEqual("samplerExternalOES"u8))
             {
                 if (!enabled || !uniform || !ReadUniformNames(ref scanner, names)) return false;
-                edits.Add((offset, token.Length, false));
+                edits.Add((offset, token.Length, uniformPrecision ? "sampler2D" : externalPrecision + " sampler2D"));
                 uniform = false;
                 continue;
             }
-            if (!token.SequenceEqual("lowp"u8) && !token.SequenceEqual("mediump"u8) && !token.SequenceEqual("highp"u8))
+            if (token.SequenceEqual("lowp"u8) || token.SequenceEqual("mediump"u8) || token.SequenceEqual("highp"u8))
+            {
+                if (uniform) uniformPrecision = true;
+            }
+            else
+            {
                 uniform = token.SequenceEqual("uniform"u8);
+                uniformPrecision = false;
+            }
         }
 
         if (names.Count == 0) return false;
         rewritten = source.ToArray();
-        foreach (var (start, length, directive) in edits)
+        foreach (var (start, length, replacement) in edits)
         {
             var range = rewritten.AsSpan(start, length);
             range.Fill((byte)' ');
-            if (!directive) "sampler2D"u8.CopyTo(range);
+            if (replacement != null) Encoding.ASCII.GetBytes(replacement, range);
         }
         uniforms = names;
         return true;
