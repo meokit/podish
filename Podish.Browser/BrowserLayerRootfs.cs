@@ -14,13 +14,15 @@ internal static class BrowserLayerRootfs
 {
     private const int MinimumReadAheadBytes = 128 * 1024;
 
-    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1, bool readOnlyRoot = false, bool androidBootStorage = false, int? androidHwTimeoutMultiplier = null, bool requireSoftwareHwc = false, bool hostNavigation = false)
+    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1, bool readOnlyRoot = false, bool androidBootStorage = false, int? androidHwTimeoutMultiplier = null, bool requireSoftwareHwc = false, bool hostNavigation = false, Func<OverlayCheckpoint?>? checkpoint = null, Action<OverlayCheckpointRestore>? restored = null, bool requireAarch64 = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imageJsonUrl);
 
         var imageUri = new Uri(imageJsonUrl, UriKind.Absolute);
         var storedImage = ReadJson(imageUri.ToString(), PodishJsonContext.Default.OciStoredImage, timeoutMs)
                           ?? throw new InvalidOperationException($"Failed to parse stored image metadata from '{imageJsonUrl}'.");
+        if (requireAarch64 && !string.Equals(storedImage.Architecture, "arm64", StringComparison.Ordinal))
+            throw new NotSupportedException("Browser checkpoints require an AArch64 image.");
         if (storedImage.Layers.Count == 0)
             throw new InvalidOperationException($"Stored image '{imageJsonUrl}' has no layers.");
 
@@ -64,6 +66,14 @@ internal static class BrowserLayerRootfs
 
             if (readOnlyRoot)
                 return lowerSuper;
+
+            if (checkpoint?.Invoke() is { } savedOverlay)
+            {
+                var result = savedOverlay.Restore([(LayerSuperBlock)lowerSuper], FileSystemRegistry.Get("overlay")!,
+                    FileSystemRegistry.Get("tmpfs")!, devices, memory);
+                restored?.Invoke(result);
+                return result.SuperBlock;
+            }
 
             var upperType = FileSystemRegistry.Get("tmpfs")!;
             var upperSuper = upperType.CreateFileSystem(devices, memory)

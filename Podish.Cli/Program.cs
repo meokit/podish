@@ -380,12 +380,6 @@ internal class Program
 
             long? memoryQuotaBytes = null;
             var virtualCpuCount = context.ParseResult.GetValueForOption(virtualCpusOption);
-            if (checkpointMode && (virtualCpuCount != 1 || (context.ParseResult.GetValueForOption(cpuOptions)?.Length ?? 0) != 0))
-            {
-                Console.Error.WriteLine("[Podish.Cli] Checkpoint requires one vCPU and default CPU options.");
-                context.ExitCode = 125;
-                return;
-            }
             if (!ValidateVirtualCpuCount(virtualCpuCount))
             {
                 context.ExitCode = 125;

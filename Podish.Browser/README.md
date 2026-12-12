@@ -27,7 +27,7 @@ python3 scripts/serve_browserwasm.py
 
 Choose a new output directory on subsequent publishes. Bootstrap verifies the
 public input hashes and builds the patched runtime, Crossgen2 and WebCIL tools;
-publish verifies the toolchain and all 37 shared-memory Wasm modules before
+publish verifies the toolchain and every shared-memory framework Wasm module before
 exposing the output. See [toolchain lock and CI](../docs/browser-shared-toolchain.md).
 
 For GLES/WebGPU, build the **independent** ANGLE module with the existing pinned

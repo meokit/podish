@@ -1,5 +1,6 @@
 using System.Text;
 using System.Runtime.InteropServices;
+using Fiberish.Core;
 using Fiberish.Core.Net;
 using Podish.Core.Graphics;
 
@@ -17,13 +18,14 @@ internal static class ContainerCheckpointFile
     private static readonly byte[] PrivateAndroidGraphMagic = "PODISHCP\u0004"u8.ToArray();
     private static readonly byte[] CompressedPrivateAndroidGraphMagic = "PODISHCP\u0005"u8.ToArray();
     private static readonly byte[] CompressedWaylandGraphMagic = "PODISHCP\u0006"u8.ToArray();
+    private static readonly byte[] SmpMagic = "PODISHCP\u0007"u8.ToArray();
     internal sealed record WaylandConfiguration(int Width, int Height, uint Scale120, bool KmsDrm,
         bool UseGuestKmsLibraries, bool SharedGpuBacking, string Compositor);
     internal sealed record Configuration(string Rootfs, bool Gles, string GlLocation, string GlDriver,
         string VulkanLibrary, string VulkanHal, string GraphicsSettings, long? MemoryQuota,
         string? HostnameContent = null, string? HostsContent = null, string? ResolvContent = null,
         bool AndroidBinder = false, bool AndroidStrictIdentityCapabilities = false, bool PrivateAndroidNetwork = false,
-        WaylandConfiguration? Wayland = null);
+        WaylandConfiguration? Wayland = null, int VirtualCpuCount = 1);
 
     internal static Configuration Current(ContainerRunRequest request)
     {
@@ -40,16 +42,14 @@ internal static class ContainerCheckpointFile
             PrivateAndroidNetwork: request.EnableAndroidBinder && request.NetworkMode == NetworkMode.Private,
             Wayland: request.EnableWaylandServer ? new WaylandConfiguration(request.WaylandDesktopWidth,
                 request.WaylandDesktopHeight, request.WaylandScale120, request.EnableKmsDrm,
-                request.UseGuestKmsLibraries, request.EnableSharedGpuBacking, request.WaylandCompositorLibrary ?? "") : null);
+                request.UseGuestKmsLibraries, request.EnableSharedGpuBacking, request.WaylandCompositorLibrary ?? "") : null,
+            VirtualCpuCount: request.AArch64VirtualCpuCount);
     }
 
     internal static void Publish(string path, Configuration configuration, Action<Stream> writePayload, bool processGraph = false)
     {
         if (OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Checkpoint publication requires a native POSIX host.");
-        bool compress = configuration.PrivateAndroidNetwork || configuration.Wayland != null;
-        if (compress && !processGraph)
-            throw new InvalidOperationException("Private Android and Wayland checkpoints require a process graph.");
         string destination = Path.GetFullPath(path);
         string directory = Path.GetDirectoryName(destination) ?? throw new IOException("Checkpoint has no parent directory.");
         string temporary = Path.Combine(directory, ".podish-checkpoint-" + Guid.NewGuid().ToString("N") + ".tmp");
@@ -58,41 +58,7 @@ internal static class ContainerCheckpointFile
         {
             using (var file = new FileStream(temporary, new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite }))
             {
-                using (var writer = new BinaryWriter(file, Encoding.UTF8, leaveOpen: true))
-                {
-                    writer.Write(configuration.Wayland != null ? CompressedWaylandGraphMagic :
-                        configuration.PrivateAndroidNetwork ? CompressedPrivateAndroidGraphMagic : processGraph ? ProcessGraphMagic : Magic);
-                    WriteString(writer, configuration.Rootfs);
-                    writer.Write(configuration.Gles);
-                    WriteString(writer, configuration.GlLocation);
-                    WriteString(writer, configuration.GlDriver);
-                    WriteString(writer, configuration.VulkanLibrary);
-                    WriteString(writer, configuration.VulkanHal);
-                    WriteString(writer, configuration.GraphicsSettings);
-                    writer.Write(configuration.MemoryQuota.HasValue);
-                    if (configuration.MemoryQuota.HasValue) writer.Write(configuration.MemoryQuota.Value);
-                    WriteOptionalString(writer, configuration.HostnameContent);
-                    WriteOptionalString(writer, configuration.HostsContent);
-                    WriteOptionalString(writer, configuration.ResolvContent);
-                    writer.Write(configuration.AndroidBinder);
-                    writer.Write(configuration.AndroidStrictIdentityCapabilities);
-                    if (configuration.Wayland is { } wayland)
-                    {
-                        writer.Write(configuration.PrivateAndroidNetwork);
-                        writer.Write(wayland.Width);
-                        writer.Write(wayland.Height);
-                        writer.Write(wayland.Scale120);
-                        writer.Write(wayland.KmsDrm);
-                        writer.Write(wayland.UseGuestKmsLibraries);
-                        writer.Write(wayland.SharedGpuBacking);
-                        WriteString(writer, wayland.Compositor);
-                    }
-                }
-                if (compress)
-                    CompressedCheckpointPayload.Write(file, writePayload, MaximumFileBytes, MaximumUncompressedBytes);
-                else
-                    writePayload(file);
-                if (file.Length > MaximumFileBytes) throw new InvalidDataException("Checkpoint file exceeds the size limit.");
+                Write(file, configuration, writePayload, processGraph);
                 file.Flush(flushToDisk: true);
             }
             File.Move(temporary, destination, overwrite: false);
@@ -107,6 +73,60 @@ internal static class ContainerCheckpointFile
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
+    // The caller owns the stream and its publication transaction. This is also used by
+    // Browser staging streams, which do not have a POSIX path or rename operation.
+    internal static void Write(Stream destination, Configuration configuration, Action<Stream> writePayload, bool processGraph = false)
+    {
+        bool compress = configuration.PrivateAndroidNetwork || configuration.Wayland != null;
+        bool smp = configuration.VirtualCpuCount > 1;
+        if (compress && !processGraph)
+            throw new InvalidOperationException("Private Android and Wayland checkpoints require a process graph.");
+        using (var writer = new BinaryWriter(destination, Encoding.UTF8, leaveOpen: true))
+        {
+            writer.Write(smp ? SmpMagic :
+                configuration.Wayland != null ? CompressedWaylandGraphMagic :
+                configuration.PrivateAndroidNetwork ? CompressedPrivateAndroidGraphMagic :
+                processGraph ? ProcessGraphMagic : Magic);
+            if (smp)
+            {
+                writer.Write(configuration.VirtualCpuCount);
+                writer.Write(processGraph);
+                writer.Write(configuration.PrivateAndroidNetwork);
+                writer.Write(configuration.Wayland != null);
+            }
+            WriteString(writer, configuration.Rootfs);
+            writer.Write(configuration.Gles);
+            WriteString(writer, configuration.GlLocation);
+            WriteString(writer, configuration.GlDriver);
+            WriteString(writer, configuration.VulkanLibrary);
+            WriteString(writer, configuration.VulkanHal);
+            WriteString(writer, configuration.GraphicsSettings);
+            writer.Write(configuration.MemoryQuota.HasValue);
+            if (configuration.MemoryQuota.HasValue) writer.Write(configuration.MemoryQuota.Value);
+            WriteOptionalString(writer, configuration.HostnameContent);
+            WriteOptionalString(writer, configuration.HostsContent);
+            WriteOptionalString(writer, configuration.ResolvContent);
+            writer.Write(configuration.AndroidBinder);
+            writer.Write(configuration.AndroidStrictIdentityCapabilities);
+            if (configuration.Wayland is { } wayland)
+            {
+                writer.Write(configuration.PrivateAndroidNetwork);
+                writer.Write(wayland.Width);
+                writer.Write(wayland.Height);
+                writer.Write(wayland.Scale120);
+                writer.Write(wayland.KmsDrm);
+                writer.Write(wayland.UseGuestKmsLibraries);
+                writer.Write(wayland.SharedGpuBacking);
+                WriteString(writer, wayland.Compositor);
+            }
+        }
+        if (compress)
+            CompressedCheckpointPayload.Write(destination, writePayload, MaximumFileBytes, MaximumUncompressedBytes);
+        else
+            writePayload(destination);
+        if (destination.Length > MaximumFileBytes) throw new InvalidDataException("Checkpoint file exceeds the size limit.");
+    }
+
     internal static Configuration VerifyHeader(Stream source, Configuration expected, out bool processGraph) =>
         VerifyHeader(source, expected, out processGraph, out _);
 
@@ -115,12 +135,19 @@ internal static class ContainerCheckpointFile
         using var reader = new BinaryReader(source, Encoding.UTF8, leaveOpen: true);
         var magic = reader.ReadBytes(Magic.Length);
         bool legacy = magic.AsSpan().SequenceEqual(LegacyMagic);
-        bool waylandGraph = magic.AsSpan().SequenceEqual(CompressedWaylandGraphMagic);
+        bool smp = magic.AsSpan().SequenceEqual(SmpMagic);
+        int cpuCount = smp ? reader.ReadInt32() : 1;
+        bool smpGraph = smp && reader.ReadBoolean();
+        bool smpPrivate = smp && reader.ReadBoolean();
+        bool smpWayland = smp && reader.ReadBoolean();
+        if (smp && (cpuCount < 2 || cpuCount > KernelScheduler.CheckpointMaximumVirtualCpuCount || ((smpPrivate || smpWayland) && !smpGraph)))
+            throw new InvalidDataException("Invalid checkpoint CPU topology or payload flags.");
+        bool waylandGraph = smpWayland || magic.AsSpan().SequenceEqual(CompressedWaylandGraphMagic);
         bool compressedAndroidGraph = magic.AsSpan().SequenceEqual(CompressedPrivateAndroidGraphMagic);
-        compressed = waylandGraph || compressedAndroidGraph;
-        bool privateAndroidNetwork = compressedAndroidGraph || magic.AsSpan().SequenceEqual(PrivateAndroidGraphMagic);
-        processGraph = waylandGraph || privateAndroidNetwork || magic.AsSpan().SequenceEqual(ProcessGraphMagic);
-        if (!legacy && !processGraph && !magic.AsSpan().SequenceEqual(Magic))
+        compressed = waylandGraph || compressedAndroidGraph || smpPrivate;
+        bool privateAndroidNetwork = smpPrivate || compressedAndroidGraph || magic.AsSpan().SequenceEqual(PrivateAndroidGraphMagic);
+        processGraph = smpGraph || waylandGraph || privateAndroidNetwork || magic.AsSpan().SequenceEqual(ProcessGraphMagic);
+        if (!legacy && !smp && !processGraph && !magic.AsSpan().SequenceEqual(Magic))
             throw new InvalidDataException("Unsupported checkpoint file format.");
         string rootfs = ReadString(reader);
         bool gles = reader.ReadBoolean();
@@ -129,7 +156,7 @@ internal static class ContainerCheckpointFile
         var actual = new Configuration(rootfs, gles, location, driver, vulkan, hal, settings, quota,
             ReadOptionalString(reader), ReadOptionalString(reader), ReadOptionalString(reader),
             AndroidBinder: !legacy && reader.ReadBoolean(), AndroidStrictIdentityCapabilities: !legacy && reader.ReadBoolean(),
-            PrivateAndroidNetwork: privateAndroidNetwork);
+            PrivateAndroidNetwork: privateAndroidNetwork, VirtualCpuCount: cpuCount);
         if (waylandGraph)
             actual = actual with
             {
@@ -137,7 +164,10 @@ internal static class ContainerCheckpointFile
                 Wayland = new WaylandConfiguration(reader.ReadInt32(), reader.ReadInt32(), reader.ReadUInt32(),
                     reader.ReadBoolean(), reader.ReadBoolean(), reader.ReadBoolean(), ReadString(reader))
             };
-        if ((actual with { HostnameContent = null, HostsContent = null, ResolvContent = null }) != expected)
+        if (smp && waylandGraph && actual.PrivateAndroidNetwork != smpPrivate)
+            throw new InvalidDataException("Inconsistent checkpoint network flags.");
+        if ((actual with { HostnameContent = null, HostsContent = null, ResolvContent = null,
+                VirtualCpuCount = expected.VirtualCpuCount }) != expected)
             throw new InvalidDataException("Checkpoint rootfs, graphics or Android configuration differs from the current run.");
         if ((actual.HostnameContent == null) != (actual.HostsContent == null) || actual.ResolvContent == null)
             throw new InvalidDataException("Checkpoint network configuration is incomplete.");

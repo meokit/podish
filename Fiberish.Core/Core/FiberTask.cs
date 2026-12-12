@@ -155,6 +155,7 @@ public partial class FiberTask
 
     public int ExitStatus { get; set; }
 
+    internal int LastVirtualCpu { get; set; }
     public long UserCpuTimeNs { get; private set; }
 
     public long SystemCpuTimeNs { get; private set; }
@@ -2079,7 +2080,6 @@ public partial class FiberTask
         CompleteGuestSlice(stepping);
     }
 
-    internal int LastVirtualCpu { get; set; }
     internal int LastGuestHostThreadId { get; set; }
 
 #if FIBER_I386_SMP

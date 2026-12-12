@@ -123,9 +123,11 @@ public sealed class CompressedCheckpointPayloadTests
     private static ContainerCheckpointFile.Configuration Config() => new("/root", false, "", "", "", "", "", null);
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void WaylandEnvelopePreservesDisplayAndNetworkConfiguration(bool privateAndroidNetwork)
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(false, 4)]
+    [InlineData(true, 4)]
+    public void WaylandEnvelopePreservesDisplayNetworkAndCpuConfiguration(bool privateAndroidNetwork, int vcpus)
     {
         if (OperatingSystem.IsWindows()) return;
         var directory = Directory.CreateTempSubdirectory("podish-wayland-");
@@ -134,19 +136,20 @@ public sealed class CompressedCheckpointPayloadTests
             string file = Path.Combine(directory.FullName, "wayland.checkpoint");
             var wayland = new ContainerCheckpointFile.WaylandConfiguration(540, 960, 240, false, false, true, "/compositor");
             var expected = Config() with { Gles = true, AndroidBinder = privateAndroidNetwork,
-                PrivateAndroidNetwork = privateAndroidNetwork, Wayland = wayland };
+                PrivateAndroidNetwork = privateAndroidNetwork, Wayland = wayland, VirtualCpuCount = vcpus };
             ContainerCheckpointFile.Publish(file, expected with { ResolvContent = "dns" },
                 payload => payload.Write("wayland graph"u8), processGraph: true);
             using var stream = File.OpenRead(file);
             Span<byte> magic = stackalloc byte[9];
             stream.ReadExactly(magic);
-            Assert.True(magic.SequenceEqual("PODISHCP\x06"u8));
+            Assert.True(magic.SequenceEqual(vcpus == 1 ? "PODISHCP\x06"u8 : "PODISHCP\x07"u8));
             stream.Position = 0;
             var actual = ContainerCheckpointFile.VerifyHeader(stream, expected, out bool graph, out bool compressed);
             Assert.True(graph);
             Assert.True(compressed);
             Assert.Equal(privateAndroidNetwork, actual.PrivateAndroidNetwork);
             Assert.Equal(wayland, actual.Wayland);
+            Assert.Equal(vcpus, actual.VirtualCpuCount);
             using (var payload = CompressedCheckpointPayload.Open(stream, ContainerCheckpointFile.MaximumFileBytes,
                        ContainerCheckpointFile.MaximumUncompressedBytes))
             using (var text = new StreamReader(payload))
@@ -154,6 +157,10 @@ public sealed class CompressedCheckpointPayloadTests
             stream.Position = 0;
             Assert.Throws<InvalidDataException>(() => ContainerCheckpointFile.VerifyHeader(stream,
                 expected with { Wayland = wayland with { Scale120 = 120 } }, out _));
+            stream.Position = 0;
+            var resized = ContainerCheckpointFile.VerifyHeader(stream,
+                expected with { VirtualCpuCount = vcpus == 1 ? 4 : 1 }, out _);
+            Assert.Equal(vcpus, resized.VirtualCpuCount);
         }
         finally { directory.Delete(recursive: true); }
     }

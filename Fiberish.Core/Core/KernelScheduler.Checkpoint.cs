@@ -2,6 +2,12 @@ namespace Fiberish.Core;
 
 public partial class KernelScheduler
 {
+    // The persisted format allows up to 64 CPUs regardless of this build's SMP feature gates.
+    public const int CheckpointMaximumVirtualCpuCount = 64;
+
+    internal int RestoreCheckpointVirtualCpu(int cpu, bool isAArch64) =>
+        cpu < GetVirtualCpuCount(isAArch64) ? cpu : 0;
+
     private Action? _checkpointAtSliceBoundary;
 
     public void ScheduleAtCheckpointBoundary(Action capture)
@@ -25,6 +31,10 @@ public partial class KernelScheduler
         while (_events.Reader.TryPeek(out var wake) && wake.Kind == SchedulerWorkItemKind.WakeScheduler &&
                _events.Reader.TryRead(out _))
             _wakePending = 0;
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        if (_guestExecutionActive)
+            throw new CheckpointNotQuiescentException("Guest vCPU execution is still active.");
+#endif
         if (CurrentTask != null || _processes.Values.Any(p => p.RunningTask != null) ||
             _synchronousRunDepth > 1 || _deferredFutexWaker != null)
             throw new CheckpointNotQuiescentException("Scheduler has active execution.");
@@ -63,6 +73,10 @@ public partial class KernelScheduler
         if (all.Distinct(ReferenceEqualityComparer.Instance).Count() != all.Length ||
             all.Any(t => !_tasks.TryGetValue(t.TID, out var registered) || !ReferenceEquals(t, registered)))
             throw new InvalidDataException("Invalid restored run queues.");
+        // Registration schedules each restored task before parked waits and the
+        // saved queues are installed. Discard those provisional tokens together
+        // with their queue entries, including tokens for restored waiting tasks.
+        foreach (var task in _foregroundRunQueue.Concat(_runQueue)) task.IsReadyQueued = false;
         _foregroundRunQueue.Clear(); _runQueue.Clear();
         foreach (var task in foreground) { task.IsReadyQueued = true; _foregroundRunQueue.Enqueue(task); }
         foreach (var task in normal) { task.IsReadyQueued = true; _runQueue.Enqueue(task); }

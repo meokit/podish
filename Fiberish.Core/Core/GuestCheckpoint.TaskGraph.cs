@@ -112,6 +112,7 @@ public static class GuestTaskGraphCheckpoint
         var t = thread.Task;
         if (thread.Cpu.Version != 1 || thread.Cpu.Layout != null || thread.Cpu.Mappings == null || thread.Cpu.Mappings.Count != 0 ||
             thread.Cpu.Files == null || thread.Cpu.Files.Count != 0 ||
+            t.LastVirtualCpu < 0 || t.LastVirtualCpu >= KernelScheduler.CheckpointMaximumVirtualCpuCount ||
             t.UserCpuTimeNs < 0 || t.SystemCpuTimeNs < 0 || t.InterruptingSignal is < 1 or > 64)
             throw new InvalidDataException("Invalid thread state.");
         CheckpointSignalInfo.Validate(t.PendingQueue, t.PendingSignals);
@@ -134,6 +135,7 @@ public static class GuestTaskGraphCheckpoint
         task.PtraceInSyscall = s.PtraceInSyscall; task.PtraceSyscallNumber = s.PtraceSyscallNumber; task.PtraceSyscallArg0 = s.PtraceSyscallArg0;
         task.RestoreCheckpointInterruptingSignal(s.InterruptingSignal); task.PendingSignals = s.PendingSignals;
         task.PendingSignalQueue.Lock(q => q.AddRange(s.PendingQueue.Select(x => x.Restore())));
+        task.LastVirtualCpu = scheduler.RestoreCheckpointVirtualCpu(s.LastVirtualCpu, cpu.IsAArch64);
         task.AddCpuTime(s.UserCpuTimeNs, s.SystemCpuTimeNs);
         EngineSnapshotCodec.RestoreCpu(cpu, thread.Cpu);
         return task;

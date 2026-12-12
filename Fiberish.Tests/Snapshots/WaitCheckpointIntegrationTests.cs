@@ -145,6 +145,8 @@ public sealed class WaitCheckpointIntegrationTests
         var key = FutexKey.Private(target.Memory, Data, 4);
         Assert.True(Parked(firstRestored));
         Assert.True(Parked(secondRestored));
+        Assert.False(firstRestored.IsReadyQueued);
+        Assert.False(secondRestored.IsReadyQueued);
         Assert.Equal(2, Capture(target, resumed).Parked.Count);
         Assert.Equal(0, target.Syscalls.Futex.Wake(FutexKey.Private(target.Memory, Data, 0), 2));
         Assert.Equal(0, target.Syscalls.Futex.Wake(key, 2, WaitMask << 1));

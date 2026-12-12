@@ -28,6 +28,9 @@ public sealed class ContainerRunRequest
     public const string XdgRuntimeDirEnvVar = "XDG_RUNTIME_DIR";
 
     public required string RootfsPath { get; init; }
+    internal BrowserCheckpointController? BrowserCheckpoint { get; init; }
+    internal Func<Stream>? BrowserRestore { get; init; }
+    internal Func<KernelRuntime, OverlayCheckpoint?, (SuperBlock Root, OverlayCheckpointRestore? Restored)>? BrowserCheckpointRoot { get; init; }
     public string? CheckpointFile { get; init; }
     public TimeSpan? CheckpointAfter { get; init; }
     public string? RestoreCheckpoint { get; init; }
@@ -302,7 +305,8 @@ public sealed class ContainerRuntimeService
         RestoredGuestProcessGraph? restoredGraph = null;
         VirtualDaemonRegistry? checkpointDaemons = null;
         OverlayCheckpointRestore? restoredRootOverlay = null;
-        bool overlayCheckpointProfile = !request.RootfsMode &&
+        bool browserCheckpoint = request.BrowserCheckpoint != null;
+        bool overlayCheckpointProfile = browserCheckpoint || !request.RootfsMode &&
             request.FileSystemBackend == ContainerFileSystemBackend.OverlayTmpfs;
         bool privateAndroidCheckpoint = overlayCheckpointProfile && request.EnableAndroidBinder &&
             request.NetworkMode == NetworkMode.Private;
@@ -314,6 +318,8 @@ public sealed class ContainerRuntimeService
         byte[]? checkpointMountDigest = null;
         Exception? checkpointMountError = null;
         bool checkpointSaved = false;
+        uint browserNetworkGeneration = 0;
+        TaskCompletionSource? browserCapturePending = null;
         using var checkpointCancellation = new CancellationTokenSource();
         var startupPhase = "bootstrap";
         AngleDevice? gles = null;
@@ -331,22 +337,22 @@ public sealed class ContainerRuntimeService
                     (!overlayCheckpointProfile && (!request.RootfsMode ||
                      request.FileSystemBackend != ContainerFileSystemBackend.Hostfs || request.UseOverlay)) ||
                     request.RootFileSystemFactory != null || request.RuntimeRootFileSystemFactory != null || request.UseTty ||
-                    request.TerminalBridge != null || request.UseEngineInit || request.AArch64VirtualCpuCount != 1 ||
-                    request.CpuOptions.Length != 0 || request.Volumes.Length != 0 || request.TmpfsMounts.Length != 0 ||
+                    request.TerminalBridge != null || request.UseEngineInit ||
+                    request.Volumes.Length != 0 || request.TmpfsMounts.Length != 0 ||
                     request.FileSystemMounts.Length != 0 || request.DataVolume != null ||
                     (request.NetworkMode != NetworkMode.Host && !privateAndroidCheckpoint) ||
                     publishedPorts.Count != 0 || request.EnablePulseServer || request.ConfigureVirtualDaemons != null ||
                     request.Framebuffer != null || request.KmsWindow != null ||
                     (request.EnableWaylandServer ? !overlayCheckpointProfile || request.CheckpointWaylandFactory == null :
                         request.CompositorScanout != null || request.CompositorTextures != null || request.EnableKmsDrm))
-                    throw new ContainerConfigurationException("Live checkpoint requires one vCPU, direct Hostfs or OCI overlay-tmpfs, and no extra mounts, TTY, published ports or standalone KMS/Framebuffer. Wayland requires an OCI overlay checkpoint compositor. Private networking requires Android OCI overlay-tmpfs.");
+                    throw new ContainerConfigurationException("Live checkpoint requires direct Hostfs or OCI overlay-tmpfs, and no extra mounts, TTY, published ports or standalone KMS/Framebuffer. Wayland requires an OCI overlay checkpoint compositor. Private networking requires Android OCI overlay-tmpfs.");
             }
 
-            if (request.RestoreCheckpoint != null)
+            if (request.RestoreCheckpoint != null || request.BrowserRestore != null)
             {
                 // The display thread can enqueue its initial flip as soon as the card attaches.
                 request.CompositorScanout?.SetSubmissionsPaused(true);
-                using var checkpointInput = File.OpenRead(request.RestoreCheckpoint);
+                using var checkpointInput = request.BrowserRestore != null ? request.BrowserRestore() : File.OpenRead(request.RestoreCheckpoint!);
                 if (checkpointInput.Length > ContainerCheckpointFile.MaximumFileBytes)
                     throw new InvalidDataException("Checkpoint file exceeds the size limit.");
                 restoredCheckpointConfig = ContainerCheckpointFile.VerifyHeader(checkpointInput,
@@ -372,6 +378,24 @@ public sealed class ContainerRuntimeService
                     throw new InvalidDataException("Checkpoint Wayland companion does not match the current run.");
                 if (restoreSnapshot.Engine == null || restoreSnapshot.Engine.Architecture is not (GuestArchitecture.I386 or GuestArchitecture.AArch64))
                     throw new InvalidDataException("Checkpoint has an unsupported guest architecture.");
+                // Validate against the source topology before remapping removed CPUs during restore.
+                static void ValidateSourceCpu(CheckpointTask? task, int count)
+                {
+                    if (task == null || task.LastVirtualCpu < 0 || task.LastVirtualCpu >= count)
+                        throw new InvalidDataException("Invalid checkpoint task CPU index.");
+                }
+                if (restoreGraphSnapshot != null)
+                {
+                    if (restoreGraphSnapshot.Processes == null) throw new InvalidDataException("Missing checkpoint processes.");
+                    foreach (var process in restoreGraphSnapshot.Processes)
+                    {
+                        ValidateSourceCpu(process?.State?.Task, restoredCheckpointConfig.VirtualCpuCount);
+                        if (process?.Threads == null) throw new InvalidDataException("Missing checkpoint threads.");
+                        foreach (var thread in process.Threads)
+                            ValidateSourceCpu(thread?.Task, restoredCheckpointConfig.VirtualCpuCount);
+                    }
+                }
+                else ValidateSourceCpu(restoreSnapshot.Task, restoredCheckpointConfig.VirtualCpuCount);
                 if (request.EnableAndroidBinder && restoreSnapshot.Engine.Architecture != GuestArchitecture.AArch64)
                     throw new InvalidDataException("Binder checkpoint restoration requires an AArch64 guest.");
             }
@@ -552,9 +576,16 @@ public sealed class ContainerRuntimeService
 
                 if (hasRootFileSystemFactory)
                 {
-                    rootSb = request.RuntimeRootFileSystemFactory != null
-                        ? request.RuntimeRootFileSystemFactory(runtime)
-                        : request.RootFileSystemFactory!(runtime.DeviceNumbers);
+                    if (request.BrowserCheckpointRoot != null)
+                    {
+                        var root = request.BrowserCheckpointRoot(runtime, restoreGraphSnapshot?.RootOverlay);
+                        rootSb = root.Root;
+                        restoredRootOverlay = root.Restored;
+                    }
+                    else
+                        rootSb = request.RuntimeRootFileSystemFactory != null
+                            ? request.RuntimeRootFileSystemFactory(runtime)
+                            : request.RootFileSystemFactory!(runtime.DeviceNumbers);
                     fsType = rootSb.Type?.Name ?? "tmpfs";
                     source = request.RootfsPath;
                 }
@@ -697,7 +728,7 @@ public sealed class ContainerRuntimeService
             if (request.MountRunTmpfs)
                 runtime.Syscalls.MountStandardRun(request.RunTmpfsUid, request.RunTmpfsGid, request.RunTmpfsMode);
 
-            if (request.CheckpointFile != null || restoreSnapshot != null)
+            if (request.CheckpointFile != null || request.BrowserCheckpoint != null || restoreSnapshot != null)
                 checkpointControl = CheckpointControl.Mount(runtime.Syscalls);
             if (request.CheckpointWaylandFactory != null)
             {
@@ -932,6 +963,8 @@ public sealed class ContainerRuntimeService
                     gles?.RequiresGeneratedGuestLibraries == true || Environment.GetEnvironmentVariable("PODISH_GENERATED_GLES") == "1",
                     request.GlesGuestLibraryDirectory);
             }
+            if (browserCheckpoint && !mainTask.CPU.IsAArch64)
+                throw new ContainerConfigurationException("Browser checkpoints require an AArch64 guest.");
             if (checkpointControl != null && request.EnableAndroidBinder && !mainTask.CPU.IsAArch64)
                 throw new ContainerConfigurationException("Binder checkpointing requires an AArch64 guest.");
             if (restoreSnapshot == null && checkpointControl != null)
@@ -976,6 +1009,78 @@ public sealed class ContainerRuntimeService
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-start", request.ContainerId,
                 request.Image));
 
+#if PODISH_BROWSER_SYNC
+            if (request.BrowserCheckpoint is { } browserController)
+            {
+                browserNetworkGeneration = runtime.Syscalls.GuestNetworkState.Generation;
+                var baselineSysctls = runtime.MemoryContext.NetworkSysctls.CaptureCheckpoint();
+                bool SameNetworkSysctls()
+                {
+                    var current = runtime.MemoryContext.NetworkSysctls.CaptureCheckpoint();
+                    return current.Version == baselineSysctls.Version && current.FwmarkReflect == baselineSysctls.FwmarkReflect &&
+                        current.TcpFwmarkAccept == baselineSysctls.TcpFwmarkAccept && current.IpForward == baselineSysctls.IpForward &&
+                        current.TcpDefaultInitRwnd == baselineSysctls.TcpDefaultInitRwnd && current.PingGroupMin == baselineSysctls.PingGroupMin &&
+                        current.PingGroupMax == baselineSysctls.PingGroupMax &&
+                        current.Scoped.Select(x => (x.Scope, x.Interface, x.Knob, x.Value)).Order().SequenceEqual(
+                            baselineSysctls.Scoped.Select(x => (x.Scope, x.Interface, x.Knob, x.Value)).Order());
+                }
+                bool pending = false, frozen = false;
+                browserController.Register(output =>
+                {
+                    if (pending || frozen) throw new InvalidOperationException("A checkpoint is already in progress.");
+                    if (!scheduler.Running) throw new InvalidOperationException("The guest is not running.");
+                    pending = true;
+                    var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    browserCapturePending = completion;
+                    long firstAttempt = System.Diagnostics.Stopwatch.GetTimestamp();
+                    void ScheduleAttempt() => scheduler.ScheduleAtCheckpointBoundary(() =>
+                    {
+                        bool retry = false;
+                        try
+                        {
+                            if (checkpointMountError != null || checkpointMountBaseline == null || checkpointMountDigest == null)
+                                throw new NotSupportedException("Cannot snapshot launch mounts: " + checkpointMountError?.Message);
+                            if (!checkpointNetworkConfigReady) throw new NotSupportedException("Generated network configuration mounts were not initialized.");
+                            if (runtime.Syscalls.GuestNetworkState.Generation != browserNetworkGeneration || !SameNetworkSysctls())
+                                throw new NotSupportedException("The Browser checkpoint profile does not support changes to network configuration.");
+                            string ResolvePath(LinuxFile file) => file.TryGetGuestPath(out var path) ? path :
+                                throw new NotSupportedException("An open file has no restorable guest path.");
+                            var snapshot = GuestProcessGraphCheckpoint.Capture(runtime, scheduler, ResolvePath,
+                                checkpointMountBaseline);
+                            var config = ContainerCheckpointFile.Current(request) with
+                            { HostnameContent = checkpointHostname, HostsContent = checkpointHosts, ResolvContent = checkpointResolv };
+                            scheduler.SetBrowserCheckpointPaused(true);
+                            try
+                            {
+                                ContainerCheckpointFile.Write(output, config, snapshot.Write, processGraph: true);
+                                output.Flush();
+                                frozen = true;
+                            }
+                            catch { scheduler.SetBrowserCheckpointPaused(false); throw; }
+                            completion.SetResult();
+                        }
+                        catch (CheckpointNotQuiescentException) when (
+                            System.Diagnostics.Stopwatch.GetElapsedTime(firstAttempt) < TimeSpan.FromSeconds(2))
+                        {
+                            retry = true;
+                            _ = Task.Delay(10, checkpointCancellation.Token).ContinueWith(timer =>
+                            { if (!timer.IsCanceled && !completion.Task.IsCompleted) ScheduleAttempt(); },
+                                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                        }
+                        catch (Exception ex) { completion.TrySetException(ex); }
+                        finally { if (!retry) { pending = false; browserCapturePending = null; } }
+                    });
+                    ScheduleAttempt();
+                    return completion.Task;
+                }, commit =>
+                {
+                    if (!frozen) throw new InvalidOperationException("No frozen checkpoint is awaiting completion.");
+                    frozen = false;
+                    if (commit) { checkpointSaved = true; scheduler.Running = false; }
+                    scheduler.SetBrowserCheckpointPaused(false);
+                });
+            }
+#endif
             if (request.CheckpointFile != null)
             {
                 var checkpointPath = request.CheckpointFile;
@@ -1056,6 +1161,7 @@ public sealed class ContainerRuntimeService
 
             if (restoreSnapshot != null)
                 request.CompositorScanout?.SetSubmissionsPaused(false);
+            request.BrowserCheckpoint?.MarkReady();
             _logger.LogDebugDeferred(
                 "Starting scheduler run containerId={ContainerId} exe={Exe} args={Args} tty={UseTty} volumes={VolumeCount} logDriver={LogDriver} publishedPortCount={PublishedPortCount}",
                 $"{request.ContainerId}{request.Exe}{string.Join(" ", request.ExeArgs)}{request.UseTty}{request.Volumes.Length}{request.LogDriver}{publishedPorts.Count}");
@@ -1072,6 +1178,7 @@ public sealed class ContainerRuntimeService
                 $"{request.ContainerId}{mainTask.Exited}");
 
             checkpointCancellation.Cancel();
+            request.BrowserCheckpoint?.Clear();
             memoryContext.FinishCpuRun();
             if (checkpointSaved)
             {
@@ -1106,6 +1213,7 @@ public sealed class ContainerRuntimeService
         }
         catch (OutOfMemoryException ex)
         {
+            request.BrowserCheckpoint?.Fail(ex);
             var message = initProcessStarted
                 ? $"ENOMEM: container ran out of memory while running '{actualExe}'."
                 : $"ENOMEM: container startup failed before init process was ready (phase={startupPhase}, exe='{actualExe}').";
@@ -1119,6 +1227,7 @@ public sealed class ContainerRuntimeService
         }
         catch (ContainerConfigurationException ex)
         {
+            request.BrowserCheckpoint?.Fail(ex);
             _logger.LogWarningDeferred(ex, "Container configuration failed during startup phase {Phase}", $"{startupPhase}");
             Console.Error.WriteLine($"[Podish Config] {ex.Message}");
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,
@@ -1127,6 +1236,7 @@ public sealed class ContainerRuntimeService
         }
         catch (Exception ex)
         {
+            request.BrowserCheckpoint?.Fail(ex);
             _logger.LogCritical(ex, "Critical Error during container emulation");
             Console.Error.WriteLine($"[Podish] Error: {ex}");
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,
@@ -1136,6 +1246,8 @@ public sealed class ContainerRuntimeService
         }
         finally
         {
+            browserCapturePending?.TrySetException(new InvalidOperationException("Guest exited while checkpoint was pending."));
+            request.BrowserCheckpoint?.Clear();
             request.CompositorScanout?.Detach();
             request.KmsInput?.Detach();
             _logger.LogDebugDeferred("Container teardown starting containerId={ContainerId}", $"{request.ContainerId}");

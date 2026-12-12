@@ -21,6 +21,14 @@ STANDARD_CASES = ("same", "moved", "lost", "replacement", "ghost", "pending", "a
                   "kernel-sleep", "futex-timeout", "clock-epoch", "proc-stat", "trigger", "quick-trigger",
                   "nonroot", "unsupported", "overwrite", "writable-tmpfs",
                   "hostfs-writeback", "hostfs-writeback-lost", "cow-quota")
+SMP_CASES = {
+    "smp-guest-trigger": (4, 4, True, None, None),
+    "smp-host-timer": (4, 4, False, None, None),
+    "smp-shrink": (4, 1, True, "off", None),
+    "smp-grow": (1, 4, False, None, "off"),
+    "smp-jit-to-interpreter": (4, 2, True, "exact", "off"),
+    "smp-interpreter-to-jit": (1, 4, True, "off", "exact"),
+}
 GUEST_SUCCESS = 42
 CHECKPOINT_SAVED = 75
 TIMEOUT_SECONDS = 20
@@ -31,8 +39,9 @@ def build_guest(work, architecture, vulkan_headers=None):
     obj = work / (architecture + ".o")
     binary = work / architecture
     vulkan = ["-DSNAPSHOT_VULKAN", "-I", str(vulkan_headers)] if vulkan_headers else []
+    target_options = ["-mno-outline-atomics"] if architecture == "aarch64" else []
     subprocess.run([
-        os.environ.get("CLANG", "clang"), f"--target={triple}", "-O1", *vulkan,
+        os.environ.get("CLANG", "clang"), f"--target={triple}", "-O1", *target_options, *vulkan,
         "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fno-pic",
         "-fomit-frame-pointer", "-c", str(SOURCE), "-o", str(obj),
     ], check=True, timeout=TIMEOUT_SECONDS)
@@ -61,6 +70,20 @@ def assert_status(result, expected, label):
         )
 
 
+def prepare_cpu_files(root, cpu_count):
+    cpu = root / "sys/devices/system/cpu"
+    cpu.mkdir(parents=True, exist_ok=True)
+    (cpu / "online").write_text("0\n" if cpu_count == 1 else f"0-{cpu_count - 1}\n")
+    for index in range(4):
+        directory = cpu / f"cpu{index}"
+        if index < cpu_count:
+            topology = directory / "topology"
+            topology.mkdir(parents=True, exist_ok=True)
+            (topology / "core_id").write_text(f"{index}\n")
+        elif directory.exists():
+            shutil.rmtree(directory)
+
+
 def run_case(work, cli, guest, mode, vulkan_driver=None):
     case = work / f"{guest.name}-{mode}"
     root = case / "root"
@@ -73,6 +96,7 @@ def run_case(work, cli, guest, mode, vulkan_driver=None):
         image.write_bytes(b"previous checkpoint")
     log = case / "source.log"
     run = [*cli, "--root", str(case / "store"), "run", "--rm", "--rootfs", str(root)]
+    smp = SMP_CASES.get(mode)
     if mode == "cow-quota":
         run.extend(("--memory", "32M"))
     if mode == "egl":
@@ -89,9 +113,23 @@ def run_case(work, cli, guest, mode, vulkan_driver=None):
     guest_mode = {"forked-graph": "z", "unreaped-child": "x", "dma-heap": "j",
                   "exec-replaced": "i", "clock-epoch": "m", "boottime-alarm": "2", "proc-stat": "3",
                   "hostfs-writeback": "4", "hostfs-writeback-lost": "5", "cow-quota": "6"}.get(mode, mode)
+    source_run = run
+    restore_run = run
+    if smp:
+        from_cpus, to_cpus, guest_trigger, from_jit, to_jit = smp
+        prepare_cpu_files(root, from_cpus)
+        source_run = [*run, "--vcpus", str(from_cpus)]
+        restore_run = [*run, "--vcpus", str(to_cpus)]
+        if from_jit:
+            source_run.append(f"-XX:JitMode={from_jit}")
+        if to_jit:
+            restore_run.extend(("--cpu-opt", f"JitMode={to_jit}"))
+        if guest_trigger:
+            delay = []
+        guest_mode = f"{'7' if guest_trigger else '8'}{from_cpus}{to_cpus}"
     with log.open("w+") as output:
         src = subprocess.Popen([
-            *run, "--checkpoint-file", str(image), *delay, "/probe", guest_mode,
+            *source_run, "--checkpoint-file", str(image), *delay, "/probe", guest_mode,
         ], stdout=output, stderr=output, text=True, env=env, cwd=case)
         try:
             wait_until((root / "ready").exists, src, "guest readiness")
@@ -132,6 +170,32 @@ def run_case(work, cli, guest, mode, vulkan_driver=None):
         return
     assert image.is_file() and image.stat().st_size != 0, "checkpoint is missing or empty"
     assert stat.S_IMODE(image.stat().st_mode) == 0o600, "checkpoint must be readable only by its owner"
+    if smp:
+        raw = image.read_bytes()
+        if from_cpus > 1:
+            assert raw.startswith(b"PODISHCP\x07"), "expected a topology-aware checkpoint"
+            assert int.from_bytes(raw[9:13], "little") == from_cpus, "expected the saved vCPU count"
+        else:
+            assert raw.startswith(b"PODISHCP\x03"), "expected a legacy single-vCPU process graph"
+        assert raw.count(b'"Kind":"futex"') == 1, "expected one parked futex waiter"
+        payload_start = raw.index(b'{"Version":')
+        state = json.loads(raw[payload_start:])
+        if from_cpus > 1:
+            last_cpus = []
+            for process in state["Processes"]:
+                last_cpus.append(process["State"]["Task"].get("LastVirtualCpu", 0))
+                last_cpus.extend(thread["Task"].get("LastVirtualCpu", 0) for thread in process["Threads"])
+            assert max(last_cpus) >= (to_cpus if to_cpus < from_cpus else 1), last_cpus
+        if to_cpus != from_cpus:
+            prepare_cpu_files(root, to_cpus)
+        if mode == "smp-shrink":
+            state["Processes"][0]["State"]["Task"]["LastVirtualCpu"] = from_cpus
+            corrupt = case / "invalid-cpu.checkpoint"
+            corrupt.write_bytes(raw[:payload_start] + json.dumps(state, separators=(",", ":")).encode())
+            invalid = subprocess.run([*restore_run, "--restore-checkpoint", str(corrupt)], capture_output=True,
+                                     text=True, timeout=TIMEOUT_SECONDS, env=env, cwd=case)
+            assert invalid.returncode not in (0, GUEST_SUCCESS, CHECKPOINT_SAVED)
+            assert "Invalid checkpoint task CPU index" in invalid.stdout + invalid.stderr
     if mode in ("forked-graph", "unreaped-child", "cow-quota", *clock_cases):
         with image.open("rb") as stream:
             assert stream.read(9) == b"PODISHCP\x03", "expected a process graph checkpoint"
@@ -180,7 +244,7 @@ def run_case(work, cli, guest, mode, vulkan_driver=None):
     (root / "go").touch()
 
     result = subprocess.run([
-        *run, "--restore-checkpoint", str(image),
+        *restore_run, "--restore-checkpoint", str(image),
     ], capture_output=True, text=True, timeout=TIMEOUT_SECONDS, env=env, cwd=case)
     assert_status(result, GUEST_SUCCESS, f"{guest.name}/{mode} restore")
     assert "guest resumed" in result.stdout
@@ -252,7 +316,7 @@ def run_overlay_case(work, cli, guest, private_android=False, shared_futex=False
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=ARCHITECTURES, action="append")
-    parser.add_argument("--case", choices=(*STANDARD_CASES, "binder-idle", "dma-heap", "boottime-alarm",
+    parser.add_argument("--case", choices=(*STANDARD_CASES, *SMP_CASES, "binder-idle", "dma-heap", "boottime-alarm",
                                            "oci-android-private", "egl", "vulkan"), action="append")
     parser.add_argument("--egl", action="store_true", help="exercise a real headless ANGLE context on AArch64")
     parser.add_argument("--vulkan-driver", type=Path, help="exercise an actual KosmicKrisp ICD on AArch64")
@@ -271,6 +335,8 @@ def main():
             headers = args.vulkan_headers if architecture == "aarch64" else None
             guest = build_guest(work, architecture, headers)
             modes = list(STANDARD_CASES)
+            if args.case:
+                modes.extend(SMP_CASES)
             if architecture == "aarch64":
                 modes.extend(("binder-idle", "dma-heap", "boottime-alarm", "oci-android-private"))
             if args.egl and architecture == "aarch64":

@@ -82,6 +82,9 @@ public sealed class PodishRunSpec
     public ushort? TerminalRows { get; init; }
     public ushort? TerminalCols { get; init; }
     internal Action<SuperBlock>? TestSuperBlockObserver { get; init; }
+    internal BrowserCheckpointController? BrowserCheckpoint { get; init; }
+    internal Func<Stream>? BrowserRestore { get; init; }
+    internal Func<KernelRuntime, OverlayCheckpoint?, (SuperBlock Root, OverlayCheckpointRestore? Restored)>? BrowserCheckpointRoot { get; init; }
     public IReadOnlyList<PublishedPortSpec> PublishedPorts { get; init; } = Array.Empty<PublishedPortSpec>();
 }
 
@@ -695,6 +698,9 @@ public sealed class PodishContext : IDisposable
             Framebuffer = effectiveSpec.Fbdev ? new FramebufferDevice(effectiveSpec.FbdevWidth, effectiveSpec.FbdevHeight) : null,
             TerminalRows = effectiveSpec.TerminalRows,
             TerminalCols = effectiveSpec.TerminalCols,
+            BrowserCheckpoint = spec.BrowserCheckpoint,
+            BrowserRestore = spec.BrowserRestore,
+            BrowserCheckpointRoot = spec.BrowserCheckpointRoot,
             TestSuperBlockObserver = effectiveSpec.TestSuperBlockObserver
         };
         if (OperatingSystem.IsBrowser())

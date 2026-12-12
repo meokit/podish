@@ -46,7 +46,9 @@ enum {
     nr_memfd_create = 279,
     nr_ftruncate = 46,
     nr_nanosleep = 101,
-    nr_futex = 98
+    nr_futex = 98,
+    nr_getcpu = 168,
+    nr_sched_getaffinity = 123
 };
 __asm__(".global _start\n_start:\nmov x0, sp\nbl guest_main\nbrk #0\n");
 static inline long call(long nr, word a, word b, word c, word d, word e, word f) {
@@ -104,7 +106,9 @@ enum {
     nr_memfd_create = 356,
     nr_ftruncate = 93,
     nr_nanosleep = 162,
-    nr_futex = 240
+    nr_futex = 240,
+    nr_getcpu = 318,
+    nr_sched_getaffinity = 242
 };
 __asm__(".global _start\n_start:\nmov %esp, %eax\nand $-16, %esp\nsub $12, %esp\npush %eax\ncall guest_main\nud2\n");
 static inline long call(long nr, word a, word b, word c, word d, word e, word f) {
@@ -300,6 +304,8 @@ static long gpu_call(long fd, word operation, word a, word b, word c, word d) {
 #if defined(SNAPSHOT_VULKAN)
 #include "live-vulkan.h"
 #endif
+#include "browser-guest.h"
+#include "live-smp.h"
 #include "live-wayland.h"
 
 __attribute__((used, noreturn)) void guest_main(word* stack) {
@@ -312,6 +318,10 @@ __attribute__((used, noreturn)) void guest_main(word* stack) {
         checkpoint_hostfs_pages(mode == '5');
     if (mode == '6')
         checkpoint_cow_pages();
+    if (mode == '7' || mode == '8')
+        checkpoint_smp(mode == '7', test[1] - '0', test[2] - '0');
+    if (mode == 'B')
+        checkpoint_browser();
     long wayland_fd = wayland ? open_wayland(mode == 'M') : -1;
     int check_clock_epoch = mode == 'm' || mode == '2';
     if (mode == 'i') {

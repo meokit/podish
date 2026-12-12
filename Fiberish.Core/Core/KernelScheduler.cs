@@ -1243,6 +1243,9 @@ public partial class KernelScheduler : IDisposable
                 // boost or a synthetic wake.
                 AdmitDeferredFutexWaker();
                 RunCheckpointRequests();
+#if PODISH_BROWSER_SYNC
+                if (sliced && _browserCheckpointPaused) return result = SliceResult.Yield;
+#endif
                 if (!Running) continue;
 
                 // 1. Process Timers & Wait

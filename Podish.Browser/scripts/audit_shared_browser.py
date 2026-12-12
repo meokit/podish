@@ -28,7 +28,8 @@ EXPECTED = {
     "Podish.Browser", "Podish.Browser.r2r", "Podish.Core", "Podish.Wayland",
     "SQLitePCLRaw.core", "SQLitePCLRaw.provider.sqlite3", "SQLitePCLRaw.provider.winsqlite3",
     "System.Collections.Concurrent", "System.Collections", "System.ComponentModel",
-    "System.Console", "System.Formats.Tar", "System.IO.Compression", "System.IO.Pipelines",
+    "System.Console", "System.Formats.Tar", "System.IO.Compression", "System.IO.Compression.Brotli",
+    "System.IO.Pipelines",
     "System.Linq", "System.Memory", "System.Net.Http", "System.Net.NetworkInformation",
     "System.Net.Primitives", "System.Net.Sockets", "System.Private.CoreLib",
     "System.Private.Uri", "System.Runtime.InteropServices.JavaScript",
@@ -106,7 +107,7 @@ for (const p of process.argv.slice(1)) {
     result = dict(schema=1, expected_count=len(EXPECTED), shared_count=len(report), modules=report,
                   startup_sha256=sha(framework/"dotnet.js"), compressed_wasm_sha256=compressed)
     # ANGLE has its own private memory owner; do not include this independent
-    # module in the 37/37 accounting or demand that it be shared.
+    # module in the framework accounting or demand that it be shared.
     if angle is not None:
         module = angle / "angle-webgpu.wasm"
         mems = inventory.inspect(memoryview(module.read_bytes()))["memories"]

@@ -46,6 +46,10 @@ public partial class VMAManager
     public GuestAddressSpaceLayout? Layout { get; set; }
     internal ProcessAddressSpaceHandle? AddressSpaceHandle { get; private set; }
     internal MemoryRuntimeContext MemoryContext { get; }
+#if FIBER_I386_SMP
+    // Restore prefaults executable pages before the engine has a task owner.
+    internal bool CheckpointI386SmpPrefault { get; set; }
+#endif
     public bool LockFutureMappings { get; set; }
     public bool LockFutureOnFault { get; set; }
 
@@ -3182,7 +3186,7 @@ public partial class VMAManager
         if (!preferWritableMappedPage && inode is HostInode hostInode && IsPrivateVma(vma) &&
             (vma.Perms & Protection.Write) == 0 &&
             absoluteFileOffset == (long)pageIndex * LinuxConstants.PageSize &&
-            !engine.IsAArch64 && engine.Owner is FiberTask { CommonKernel.I386VirtualCpuCount: > 1 } &&
+            !engine.IsAArch64 && (CheckpointI386SmpPrefault || engine.Owner is FiberTask { CommonKernel.I386VirtualCpuCount: > 1 }) &&
             ((vma.Perms & Protection.Exec) != 0 || HasExecutableVmaForBacking(hostInode)))
         {
             // Use the inode's canonical page cache so file writes, shrink, and

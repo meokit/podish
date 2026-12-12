@@ -1421,6 +1421,27 @@ internal sealed class TtyInputQueue
 
     public AsyncWaitQueue DataAvailable { get; }
 
+    internal bool CaptureCheckpointClosed()
+    {
+        lock (_lock)
+        {
+            if (_queue.Count != 0 || _hasCanonicalLine || _hasPendingEof)
+                throw new NotSupportedException("Buffered terminal input is not supported in checkpoints.");
+            return _isClosed;
+        }
+    }
+
+    internal void RestoreCheckpointClosed(bool closed)
+    {
+        lock (_lock)
+        {
+            if (_queue.Count != 0 || _hasCanonicalLine || _hasPendingEof)
+                throw new InvalidOperationException("Restore requires an empty terminal input queue.");
+            _isClosed = closed;
+        }
+        if (closed) DataAvailable.Set(); else DataAvailable.Reset();
+    }
+
     // Evdev stores fixed-width binary records in this queue. Only its bytes
     // are meaningful there; canonical EOF and closed states are not valid.
     internal byte[] CaptureBinaryRecords()

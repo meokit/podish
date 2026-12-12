@@ -30,6 +30,7 @@ public sealed class CheckpointTask
     public bool PtraceInSyscall { get; set; }
     public uint PtraceSyscallNumber { get; set; }
     public ulong PtraceSyscallArg0 { get; set; }
+    public int LastVirtualCpu { get; set; }
     public long UserCpuTimeNs { get; set; }
     public long SystemCpuTimeNs { get; set; }
 }
@@ -160,7 +161,7 @@ public static class GuestCheckpoint
                 RobustListHead = task.RobustListHead, RobustListSize = task.RobustListSize, SyscallEip = task.SyscallEip,
                 SyscallNr = task.SyscallNr, SyscallArg1 = task.SyscallArg1, SyscallArg2 = task.SyscallArg2,
                 SyscallArg3 = task.SyscallArg3, PtraceInSyscall = task.PtraceInSyscall, PtraceSyscallNumber = task.PtraceSyscallNumber,
-                PtraceSyscallArg0 = task.PtraceSyscallArg0, UserCpuTimeNs = task.UserCpuTimeNs, SystemCpuTimeNs = task.SystemCpuTimeNs };
+                PtraceSyscallArg0 = task.PtraceSyscallArg0, LastVirtualCpu = task.LastVirtualCpu, UserCpuTimeNs = task.UserCpuTimeNs, SystemCpuTimeNs = task.SystemCpuTimeNs };
     }
 
     /// <summary>Restore into an empty scheduler and address space after the frontend has mounted resources.</summary>
@@ -209,6 +210,7 @@ public static class GuestCheckpoint
             fileGraph == null || snapshot.Cwd == null || snapshot.Descriptors == null || snapshot.Process.Pid <= 0 ||
             snapshot.Task.Tid <= 0 || (!allowMissingGroupLeader && snapshot.Task.Tid != snapshot.Process.Pid) ||
             snapshot.NextTaskId < snapshot.Task.Tid || snapshot.NextTaskId < snapshot.Process.Pid || snapshot.InitPid < 0 ||
+            snapshot.Task.LastVirtualCpu < 0 || snapshot.Task.LastVirtualCpu >= KernelScheduler.CheckpointMaximumVirtualCpuCount ||
             snapshot.Task.UserCpuTimeNs < 0 || snapshot.Task.SystemCpuTimeNs < 0 || snapshot.BrkBase != runtime.Syscalls.BrkBase ||
             (snapshot.HasControllingTty && (runtime.Syscalls.Tty == null || snapshot.Tty == null)) ||
             (snapshot.Tty != null && runtime.Syscalls.Tty == null) ||
@@ -235,7 +237,13 @@ public static class GuestCheckpoint
         try
         {
             foreach (var (fd, _, _) in previous) sys.TryFreeFD(fd);
+#if FIBER_I386_SMP
+            runtime.Memory.CheckpointI386SmpPrefault = snapshot.Engine.Architecture == GuestArchitecture.I386 && scheduler.I386VirtualCpuCount > 1;
+            try { EngineSnapshotCodec.RestoreForTask(snapshot.Engine, runtime, graph); }
+            finally { runtime.Memory.CheckpointI386SmpPrefault = false; }
+#else
             EngineSnapshotCodec.RestoreForTask(snapshot.Engine, runtime, graph);
+#endif
             sys.RestoreFileDescriptors(graph, snapshot.Descriptors);
             sys.RestoreCheckpointCwd(snapshot.Cwd, graph);
             sys.BrkAddr = snapshot.BrkAddr;
@@ -256,6 +264,7 @@ public static class GuestCheckpoint
             task.RestoreCheckpointInterruptingSignal(snapshot.Task.InterruptingSignal);
             task.PendingSignals = snapshot.Task.PendingSignals;
             task.PendingSignalQueue.Lock(q => q.AddRange(snapshot.Task.PendingQueue.Select(x => x.Restore())));
+            task.LastVirtualCpu = scheduler.RestoreCheckpointVirtualCpu(snapshot.Task.LastVirtualCpu, task.CPU.IsAArch64);
             task.AddCpuTime(snapshot.Task.UserCpuTimeNs, snapshot.Task.SystemCpuTimeNs);
             scheduler.RestoreCheckpointIds(snapshot.Process.Pid, snapshot.NextTaskId, snapshot.InitPid);
             ProcFsManager.OnProcessStart(sys, process); procStarted = true;

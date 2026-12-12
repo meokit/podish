@@ -6,6 +6,24 @@ public partial class KernelScheduler
     private static KernelScheduler? _browserSliceOwner;
     private ExecutionContext? _browserSliceContext;
     private int _browserSliceBudget;
+    private bool _browserCheckpointPaused;
+    private long _browserCheckpointMonotonicNs;
+
+    public void SetBrowserCheckpointPaused(bool paused)
+    {
+        if (_browserCheckpointPaused == paused) return;
+        _browserCheckpointPaused = paused;
+        if (paused)
+        {
+            _browserCheckpointMonotonicNs = GuestMonotonicNanoseconds;
+            _sw.Stop();
+        }
+        else
+        {
+            RebaseGuestMonotonic(_browserCheckpointMonotonicNs);
+            _sw.Start();
+        }
+    }
     private SliceResult _browserSliceResult;
     private bool _browserSliceStarted;
 #if PODISH_BOOT_PROFILE
@@ -19,6 +37,7 @@ public partial class KernelScheduler
     {
         var owner = _browserSliceOwner ?? throw new InvalidOperationException("No active Browser scheduler.");
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(milliseconds);
+        if (owner._browserCheckpointPaused) return (int)SliceResult.Yield;
         owner._browserSliceBudget = milliseconds;
         if (owner._browserSliceContext is { } context)
             ExecutionContext.Run(context, static state => ((KernelScheduler)state!).RunBrowserSliceCore(), owner);
