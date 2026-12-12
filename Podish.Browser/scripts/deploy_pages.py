@@ -53,6 +53,8 @@ def parse_args() -> argparse.Namespace:
                              "Deploy the Android-only entry instead of the Linux console/rootfs.")
     parser.add_argument("--android-bundle-out", type=Path,
                         help="Optional new local Browser bundle with image, runtime and server.")
+    parser.add_argument("--startup-snapshot-dir", type=Path, help="Qualified startup snapshot artifact (opt-in).")
+    parser.add_argument("--browser-run-id", help="Expected Browser producer run ID for snapshot provenance.")
     parser.add_argument("--android-gzip-pack", action="store_true",
                         help="Generate and publish independently compressed Android image blocks.")
     parser.add_argument("--android-r2-prefix", default="andish/android",
@@ -94,6 +96,8 @@ def main() -> None:
 
     # Android is a separate product entry. A release verifier must approve the
     # *whole* image bundle before its Browser projection can leave the runner.
+    if args.startup_snapshot_dir and (not args.android_release_dir or not args.browser_run_id):
+        raise SystemExit("--startup-snapshot-dir requires --android-release-dir and --browser-run-id")
     if args.android_release_dir is None and (args.android_bundle_out or args.android_gzip_pack):
         option = "--android-gzip-pack" if args.android_gzip_pack else "--android-bundle-out"
         raise SystemExit(f"{option} requires --android-release-dir")
@@ -174,10 +178,20 @@ def deploy_android(args, publish_dir: Path, cloudflare_dir: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="andish-deploy-") as scratch:
         pack_store = Path(scratch) if args.android_gzip_pack else None
         manifest, sidecar, objects = prepare_image(release / "browser", pack_store=pack_store)
+        if args.startup_snapshot_dir:
+            from startup_snapshot import verify
+            identity_manifest, identity_sidecar, _ = prepare_image(release / "browser")
+            entry, package = verify(args.startup_snapshot_dir, publish_dir, identity_manifest, identity_sidecar, args.browser_run_id)
+            objects["snapshots/" + entry["sha256"] + ".podish-snapshot"] = (package, {"size": entry["byteLength"], "sha256": entry["sha256"]})
         staging_dir = (Path(scratch) if args.skip_deploy else cloudflare_dir) / ".dist"
         try:
             stage_static_assets(publish_dir, staging_dir, android=True)
             stage_entry(staging_dir, manifest, sidecar)
+            if args.startup_snapshot_dir:
+                (staging_dir / "android" / "startup-snapshots.json").write_text(
+                    json.dumps({"formatVersion": 1, "snapshots": [entry]}, separators=(",", ":")) + "\n")
+                with (staging_dir / "_headers").open("a") as headers:
+                    headers.write("\n/android/startup-snapshots.json\n  Cache-Control: no-cache, must-revalidate\n")
             if args.android_bundle_out:
                 create_local_bundle(args.android_bundle_out.resolve(), staging_dir, objects, release)
             if args.skip_deploy:

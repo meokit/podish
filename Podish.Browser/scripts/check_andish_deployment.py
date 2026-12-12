@@ -98,7 +98,49 @@ def check_pack(origin: str, blob: dict, blob_size: int) -> None:
                 and hashlib.sha256(raw).hexdigest() == blob["blocks"][i], "Gzip pack block checksum mismatch")
 
 
-def check(origin: str, expected_image: bytes, *, expected_cache: bytes | None = None):
+def check_startup_snapshot(origin: str, expected_manifest: bytes, package: Path) -> None:
+    status, _, served = response(origin + "/android/startup-snapshots.json")
+    require(status == 200 and served == expected_manifest, "Startup manifest differs from this release")
+    manifest = json.loads(expected_manifest)
+    entries = manifest.get("snapshots")
+    require(manifest.get("formatVersion") == 1 and isinstance(entries, list) and len(entries) == 1,
+            "Invalid startup manifest")
+    entry = entries[0]
+    digest = entry.get("sha256")
+    require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
+            "Invalid startup snapshot digest")
+    path = f"/android/snapshots/{digest}.podish-snapshot"
+    require(entry.get("id") == digest and entry.get("url") == path, "Invalid startup snapshot identity")
+    size = package.stat().st_size
+    require(size > 0 and entry.get("byteLength") == size, "Startup snapshot local length mismatch")
+    with package.open("rb") as stream:
+        actual_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    require(actual_digest == digest, "Startup snapshot local digest mismatch")
+    url = origin + path
+    status, headers, _ = response(url, method="HEAD")
+    require(status == 200 and headers.get("Content-Length") == str(size)
+            and headers.get("Content-Encoding") is None
+            and "no-transform" in headers.get("Cache-Control", "").lower(),
+            "Bad startup snapshot HEAD")
+    chunk_size = min(BLOCK_SIZE, size)
+    with package.open("rb") as stream:
+        for start in sorted({0, size - chunk_size}):
+            stream.seek(start)
+            local = stream.read(chunk_size)
+            end = start + chunk_size - 1
+            status, headers, body = response(url, headers={"Range": f"bytes={start}-{end}"},
+                                             max_bytes=chunk_size)
+            require(status == 206 and headers.get("Content-Range") == f"bytes {start}-{end}/{size}"
+                    and headers.get("Content-Length") == str(chunk_size)
+                    and headers.get("Content-Encoding") is None
+                    and "no-transform" in headers.get("Cache-Control", "").lower()
+                    and len(body) == chunk_size
+                    and hashlib.sha256(body).digest() == hashlib.sha256(local).digest(),
+                    "Bad startup snapshot range or checksum")
+
+
+def check(origin: str, expected_image: bytes, *, expected_cache: bytes | None = None,
+          expected_startup: bytes | None = None, startup_package: Path | None = None):
     status, headers, page = response(origin + "/")
     require(status == 200, "Unexpected page status")
     require(headers.get("Cross-Origin-Opener-Policy") == "same-origin", "Missing COOP")
@@ -138,6 +180,9 @@ def check(origin: str, expected_image: bytes, *, expected_cache: bytes | None = 
         status, _, index = response(index_url)
         require(status == 200 and hashlib.sha256(index).hexdigest() == entry["index"]["sha256"],
                 "R2 index checksum mismatch")
+    if expected_startup is not None:
+        require(startup_package is not None, "Missing local startup package")
+        check_startup_snapshot(origin, expected_startup, startup_package)
     print(f"OK {origin}: Android entry, COOP/COEP, release manifest and R2 ranges")
 
 
@@ -146,6 +191,8 @@ def main():
     parser.add_argument("origin")
     parser.add_argument("--expected-image", required=True, type=Path)
     parser.add_argument("--expected-cache", type=Path, help="Exact staged image-cache.json")
+    parser.add_argument("--expected-startup", type=Path, help="Exact staged startup-snapshots.json")
+    parser.add_argument("--startup-package", type=Path, help="Local package to verify startup object ranges")
     parser.add_argument("--wait-seconds", type=int, default=0)
     args = parser.parse_args()
     origin = args.origin.rstrip("/")
@@ -153,12 +200,16 @@ def main():
     if (url.scheme != "https" or not url.netloc or url.username or url.password
             or url.path or url.query or url.fragment):
         parser.error("origin must be an HTTPS origin without path/query/fragment")
+    if bool(args.expected_startup) != bool(args.startup_package):
+        parser.error("--expected-startup and --startup-package must be supplied together")
+    expected_startup = args.expected_startup.read_bytes() if args.expected_startup else None
     expected = args.expected_image.read_bytes()
     expected_cache = args.expected_cache.read_bytes() if args.expected_cache else None
     deadline = time.monotonic() + args.wait_seconds
     while True:
         try:
-            check(origin, expected, expected_cache=expected_cache)
+            check(origin, expected, expected_cache=expected_cache,
+                  expected_startup=expected_startup, startup_package=args.startup_package)
             return
         except (OSError, ValueError, KeyError) as error:
             if time.monotonic() >= deadline:

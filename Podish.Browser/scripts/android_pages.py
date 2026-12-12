@@ -171,7 +171,7 @@ def upload_objects(*, bucket: str, prefix: str, objects: dict,
             raise ValueError(f"Missing Android image object: {key}")
         print(f"+ Upload Android image object: {key} ({record['size']} bytes)")
         cache_control = "public, max-age=31536000, immutable"
-        if key.endswith(".gzpack"):
+        if key.endswith((".gzpack", ".podish-snapshot")):
             cache_control += ", no-transform"
         client.upload_file(str(path), bucket, key, ExtraArgs={
             "ContentType": "application/json" if key.endswith(".json") else "application/octet-stream",

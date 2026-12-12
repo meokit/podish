@@ -113,3 +113,25 @@ and verifies the first and last member of each pack. The legacy
 The Pages deployment's stable manifest always points to immutable objects;
 upload those before deploying the manifest. This avoids changing the contents
 under an existing URL when an app is updated.
+
+### Optional Android startup snapshot
+
+Startup snapshots are disabled by default. The `startup_snapshot` workflow input
+requires `tests/android/browser_startup_snapshot_qualification.py`; until that
+real-runtime harness exists the requested build fails. The harness is called with
+`--bundle` and `--out` and must capture/export a normal portable package as
+`startup.podish-snapshot` and write `qualification.json` with `startupPoint` and
+boolean `checks`: `cleanProfile`, `emptyData`, `noExternalCredentials`,
+`freshWorkerRestore`, `visibleFrameAndTouch`, `independentInstances`, and
+`endToEndFaster`. These are attestations from actual qualification, not switches
+that replace it. The packager checks all of them and binds the package to the
+Browser run, complete runtime tree, and normalized image and index metadata.
+
+Deploying a snapshot requires the explicit deployment input of the same name;
+the artifact must come from the selected Browser run and match the selected
+image and runtime. The immutable R2 object is addressed by its complete SHA-256
+and served at `/android/snapshots/<sha256>.podish-snapshot`; the deployment
+publishes `/android/startup-snapshots.json` only after validating inputs and
+uploading or verifying objects. Releases without the input remain cold-start
+releases. Do not expose this feature to users until the real Android restore,
+instance isolation, and end-to-end performance qualification are implemented.

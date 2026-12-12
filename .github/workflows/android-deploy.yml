@@ -13,6 +13,10 @@ on:
         description: Run ID containing the audited andish-browser-publish artifact
         required: true
         type: string
+      startup_snapshot:
+        description: Deploy qualified startup snapshot from the selected Browser run
+        default: false
+        type: boolean
       r2_bucket:
         description: R2 bucket provisioned for Andish
         default: andish
@@ -25,6 +29,9 @@ on:
       browser_run_id:
         required: true
         type: string
+      startup_snapshot:
+        default: false
+        type: boolean
       r2_bucket:
         default: andish
         type: string
@@ -49,6 +56,8 @@ jobs:
       AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
       R2_BUCKET: ${{ inputs.r2_bucket }}
+      STARTUP_SNAPSHOT: ${{ inputs.startup_snapshot }}
+      BROWSER_RUN_ID: ${{ inputs.browser_run_id }}
     steps:
       - name: Verify the selected artifact runs
         id: provenance
@@ -114,6 +123,15 @@ jobs:
           run-id: ${{ inputs.image_run_id }}
           github-token: ${{ github.token }}
 
+      - name: Download qualified startup snapshot
+        if: inputs.startup_snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: andish-browser-startup-snapshots
+          path: artifacts/andish-browser-startup-snapshots
+          run-id: ${{ inputs.browser_run_id }}
+          github-token: ${{ github.token }}
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22.21.1"
@@ -127,6 +145,7 @@ jobs:
           npm install --global wrangler@4.42.0
           python3 -m pip install boto3==1.43.78
           python3 -m unittest discover -s scripts/tests -p 'test_android_pages.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_startup_snapshot.py' -v
 
       - name: Ensure the dedicated Pages project exists
         run: python3 Podish.Browser/scripts/ensure_andish_domain.py --project-only
@@ -136,6 +155,9 @@ jobs:
         run: |
           set -euo pipefail
           pack_args=()
+          if [[ "$STARTUP_SNAPSHOT" == "true" ]]; then
+            pack_args+=(--startup-snapshot-dir artifacts/andish-browser-startup-snapshots --browser-run-id "$BROWSER_RUN_ID")
+          fi
           # Deploy-only retries can use producers predating gzip packs. Use
           # the uploader and client shipped together by the selected producer.
           deploy_help="$(python3 Podish.Browser/scripts/deploy_pages.py --help)"
@@ -165,7 +187,14 @@ jobs:
           persist-credentials: false
 
       - name: Validate production custom domain and image range serving
+        shell: bash
         run: |
+          set -euo pipefail
+          startup_args=()
+          if [[ "$STARTUP_SNAPSHOT" == "true" ]]; then
+            startup_args+=(--expected-startup Podish.Browser/cloudflare-pages/.dist/android/startup-snapshots.json
+              --startup-package artifacts/andish-browser-startup-snapshots/startup.podish-snapshot)
+          fi
           python3 .andish-deployment-gate/Podish.Browser/scripts/check_andish_deployment.py https://andish.meokit.com \
             --expected-image Podish.Browser/cloudflare-pages/.dist/android/image.json \
-            --expected-cache Podish.Browser/cloudflare-pages/.dist/android/image-cache.json --wait-seconds 600
+            --expected-cache Podish.Browser/cloudflare-pages/.dist/android/image-cache.json "${startup_args[@]}" --wait-seconds 600

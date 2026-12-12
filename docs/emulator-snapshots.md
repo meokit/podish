@@ -16,6 +16,9 @@ logical object and its loss state, not the native object. This is distinct
 from silently dropping an internal object. Native headless Android 13 is
 covered by the process-graph checkpoint profile described below.
 
+The [Browser checkpoint design](browser-snapshots.md) covers the Worker
+boundary, OPFS publication, Android UI and Browser acceptance plan.
+
 ## Research and semantics
 
 - [QEMU VMState](https://www.qemu.org/docs/master/devel/migration/main.html)
@@ -48,11 +51,12 @@ covered by the process-graph checkpoint profile described below.
   as guest data; do not let a stale shared host pointer leak through a native
   MMU. Kernel copy_from_user/copy_to_user failure remains a syscall error
   rather than an artificial guest instruction fault.
-- [EGL 1.5](https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf) defines
-  EGL_CONTEXT_LOST (0x300e), and [OpenGL reset behavior](https://registry.khronos.org/OpenGL/specs/gl/glspec46.core.pdf)
-  defines GL_CONTEXT_LOST (0x0507). Return the error through the EGL/GL ABI;
-  queries must not dereference stale native context pointers. Guest code needs
-  to be able to unbind/destroy lost objects and recreate client state.
+- EGL reports `EGL_CONTEXT_LOST` (0x300e). GLES reports `GL_CONTEXT_LOST`
+  (0x0507) through `glGetError` and clears the error flag on read. The next
+  ignored GL command on the lost context sets the flag again. Guest code can
+  unbind and destroy old objects and recreate client state.
+  [EGL 1.5](https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf) ·
+  [OpenGL ES 3.2, §§2.3.1–2.3.2](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.withchanges.pdf#page=32)
 - [Vulkan lost device](https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-lost-device)
   specifies VK_ERROR_DEVICE_LOST (-4) for operations that admit runtime
   errors, bounded completion of waits, and cleanup of device child objects.
@@ -226,6 +230,37 @@ The header records the output dimensions, scale, compositor and graphics
 launch settings. The restore uses these settings to recreate the host
 display before resuming the guest.
 
+The destination `--vcpus` sets the restored guest topology and can be
+larger or smaller than the source count. It defaults to one. For more
+than one vCPU, use a native build with `-p:FiberAArch64Smp=true` or
+`-p:FiberI386Smp=true` for the corresponding guest architecture.
+Multi-vCPU images use a version 7 header with the source vCPU count and
+payload profile. Older headers imply one source vCPU. Restore validates
+saved task CPU IDs against the source count.
+
+```sh
+podish run --vcpus 4 --rootfs ./rootfs --checkpoint-file ./guest-smp.checkpoint \
+  --checkpoint-after 2 -- /probe
+podish run --vcpus 2 --rootfs ./rootfs --restore-checkpoint ./guest-smp.checkpoint
+```
+
+The scheduler captures between rounds. It joins all vCPU workers,
+commits staged memory faults, replays deferred work on the scheduler
+thread and admits the deferred futex waker before running the checkpoint
+callback. It checks for active execution and pending scheduler ingress
+before serializing the queues. Each task keeps its accumulated CPU time
+and its last virtual CPU if that CPU exists at the destination. A saved
+CPU ID outside the destination topology is set to CPU 0 pending the next
+dispatch. `/proc/cpuinfo`, `/proc/stat` and `sched_getaffinity` report the
+destination topology.
+
+Both runs can use independent `--cpu-opt` or `-XX:` settings supported by
+their builds. Guest registers and memory are restored into fresh CPU
+engines. JIT code, decoded blocks and native cache state are rebuilt as
+needed. A rootfs or mount that provides `/sys/devices/system/cpu` follows
+the normal filesystem restore rules. Podish does not generate that CPU
+tree or rewrite its contents from the scheduler topology.
+
 ## Implemented state
 
 | Component | State saved or reconstructed |
@@ -289,7 +324,10 @@ images retain their original reconstruction cost.
 
 ## Limits
 
-- The CLI supports native POSIX hosts, one vCPU, and non-TTY console mode.
+- The CLI supports native POSIX hosts and non-TTY console mode. A run
+  configured with more than one vCPU needs its guest architecture's SMP
+  build switch. CPU execution options must be supported by that run's
+  build, and the guest instruction set is preserved across restore.
   It can save eligible process and thread trees with a common mount namespace.
   Browser, Windows, host extra mounts and
   volumes, and engine-init process trees are outside the current restore
@@ -337,8 +375,9 @@ images retain their original reconstruction cost.
   input and pending acquire, presentation feedback or uncommitted release
   requests block capture. For a single tracked GPU lease, restore can
   release the abandoned buffer on the fresh host. The pending HWC
-  retirement sync-file reports `EIO` and `POLLERR`. Legacy DRM sessions
-  with guest buffer objects remain outside the checkpoint scope.
+  retirement sync-file becomes readable and reports `-EIO` in
+  `SYNC_IOC_FILE_INFO`. Legacy DRM sessions with guest buffer objects
+  remain outside the checkpoint scope.
   The destination must provide the configured graphics driver.
 - The Android Binder graph preserves close obligations for already-delivered
   FD arrays. It uses FD slot identity and open-description identity to avoid
@@ -468,8 +507,9 @@ capture and keeps the Vulkan device live. It verifies device loss in the
 new host and composes three GPU frames after creating a fresh device.
 The active scenario captures with a real PGR1 attachment and pending
 explicit release fence. The original Wayland connection completes a
-round trip after restore. The fence and old PRIME descriptor poll with
-`POLLERR`, and the PRIME synchronization ioctl returns `EIO`. The old
+round trip after restore. The fence polls with `POLLIN` and its status
+ioctl reports `-EIO`. The old PRIME descriptor polls with `POLLERR`, and
+the PRIME synchronization ioctl returns `EIO`. The old
 Vulkan device returns `VK_ERROR_DEVICE_LOST`. After cleanup, a new device
 and Wayland connection present a fresh native buffer. This coverage uses
 Android Vulkan native buffers.
@@ -665,6 +705,27 @@ new GPU imports or displayed frames. The separate Bionic and native-buffer
 Wayland tests verified Vulkan device loss, creation of a fresh device, and
 new GPU presentation with clients that handle the loss.
 
+Two replays of the same post-boot image isolated a GLES error-handling bug.
+The original SurfaceFlinger main thread reached `glCheckFramebufferStatus`
+on a lost context and then repeatedly read `GL_CONTEXT_LOST` without any
+intervening GL work. The original Settings render thread showed the same
+error-read loop. Android 13's GLES RenderEngine drains GL errors until
+`GL_NO_ERROR` and returns the framebuffer failure to the composition engine.
+[AOSP GLESRenderEngine, Android 13 r83](https://android.googlesource.com/platform/frameworks/native/+/refs/tags/android-13.0.0_r83/libs/renderengine/gl/GLESRenderEngine.cpp#1015)
+
+With the corrected error flag, the same SurfaceFlinger thread read
+`GL_CONTEXT_LOST` followed by `GL_NO_ERROR` and proceeded to subsequent
+composition attempts. It continued to fail framebuffer binding on the
+restored context. The lifecycle trace recorded cleanup of old images and
+no destruction or creation of an EGL context by SurfaceFlinger. Android's
+RenderEngine logged the composition abort and Podish HWC logged that the
+client target was not submitted as a dma-buf. The new host still logged
+zero displayed frames over the 150-second replay. Settings retried
+`eglMakeCurrent` with its old context. Its RenderThread logged a fatal
+`EGL_CONTEXT_LOST` and terminated with `SIGABRT`. The same-process recovery
+check still requires rebuilding the guest graphics resources.
+[AOSP EglManager, Android 13 r83](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-13.0.0_r83/libs/hwui/renderthread/EglManager.cpp#532)
+
 In a separate diagnostic run, the restored guest requested
 `setprop ctl.restart surfaceflinger`. Android init stopped the restored
 SurfaceFlinger, restarted zygote, and started a new SurfaceFlinger process
@@ -673,6 +734,558 @@ frame about 43 seconds after init accepted the request. The Android launcher
 became the resumed activity and the compositor continued to display GPU
 frames. The 240-second diagnostic window ended without a resumed About phone
 activity. This path restarts Android graphics and application processes.
+
+Another diagnostic image removed only the zygote restart hook from the
+SurfaceFlinger init service. After a post-boot restore, the replacement
+SurfaceFlinger PID was visible in 3.0 seconds and its Binder service in
+4.2 seconds, timed from init accepting the restart. During the Settings
+relaunch, system_server crashed and zygote exited 14.9 seconds after the
+request. The first physically displayed GPU frame came at 46.6 seconds,
+and About phone resumed at 52.5 seconds, both after zygote restarted.
+These timings establish service availability and desktop recovery after
+a cascading restart. The AOSP zygote signal handler exits when its
+system_server child dies.
+[AOSP zygote, Android 13 r83](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-13.0.0_r83/core/jni/com_android_internal_os_Zygote.cpp#458)
+
+A second run with the same service override observed the display without
+starting an activity after restore. The replacement SurfaceFlinger PID
+appeared at 2.7 seconds and the Binder service answered at 3.7 seconds.
+The original zygote PID was still running at the last guest check, 83.3
+seconds after the request. The host recorded no new GPU import or
+physical presentation through the end of the 85-second observation.
+
+#### Binder and fence controls
+
+The same Android image was run continuously and after restoration into
+a fresh host, with the zygote restart hook removed in both cases. In each
+run a Bionic client registered a death recipient on SurfaceFlinger before
+the restart. In the restore cases the registration was already present at
+capture. The same client observed one death callback, received
+`STATUS_DEAD_OBJECT` from the old Binder object, and successfully pinged
+the replacement from the service manager. A fresh GLES/Vulkan client
+could create resources and submit work inside the full guest.
+
+| Case | Result after the restart |
+| --- | --- |
+| Continuous guest, restart SurfaceFlinger | New Binder service responded. Zygote stayed up. The host displayed no new GPU frame. |
+| Restored guest, restart SurfaceFlinger | The pre-capture death recipient fired and the replacement service responded. Zygote stayed up. The host displayed no new GPU frame. |
+| Restored guest, restart Composer and SurfaceFlinger | Both guest service PIDs changed and the old Wayland connection closed. The replacement Binder service responded. Zygote stayed up. The host displayed no new GPU frame. |
+
+The fence investigation found a Linux ABI discrepancy. The virtual
+`sync_file` previously returned `POLLERR` for an errored fence, which
+Android's `sync_wait` treated as an invalid descriptor. Linux reports a
+terminal fence through `POLLIN` and exposes a negative terminal status
+through `SYNC_IOC_FILE_INFO`. The active Vulkan Wayland test verifies both
+operations after restore and displays a frame with a newly allocated
+buffer. Replaying the full-system images with only this fence correction
+left the Android desktop without a new frame in both restart cases.
+[Android common kernel sync_file](https://android.googlesource.com/kernel/common/+/refs/heads/android13-5.15/drivers/dma-buf/sync_file.c#204) ·
+[AOSP libsync](https://android.googlesource.com/platform/system/core/+/refs/tags/android-13.0.0_r83/libsync/sync.c#136)
+
+A second continuous-versus-restored comparison requested Android's
+`bootanim` service after the SurfaceFlinger restart and then relaunched
+Settings after a force-stop. Boot animation exited normally in under
+one second in both runs. The zygote PID remained unchanged, About phone
+did not resume, and the host displayed no GPU frames. These tests
+exercise Binder death delivery, replacement lookup and fresh offscreen
+rendering.
+
+#### Cause of the black screen after a SurfaceFlinger-only restart
+
+With zygote left running, the new SurfaceFlinger reported the powered-on
+physical display in both the continuous and restored guests. WindowManager
+still retained the old display's window state. In both runs, a Settings
+launch failed in `WindowContainer.setInitialSurfaceControlProperties` with
+`Surface.OutOfResourcesException: DEAD_OBJECT` from
+`SurfaceControl.nativeCreate`. A separate Java client carried a
+`SurfaceSession` across the checkpoint. That same process could create a
+layer before the compositor restart. After the restart, the preserved
+session returned `DEAD_OBJECT` and a newly constructed session immediately
+created the same layer. The system service lookup can reconnect while a
+per-session `ISurfaceComposerClient` remains bound to the previous
+SurfaceFlinger process. WindowManager's `DisplayContent` keeps a
+`SurfaceSession` and uses it when building child layers. These transactions
+still target the old compositor after service lookup starts finding the
+replacement.
+[AOSP SurfaceComposerClient, Android 13 r83](https://android.googlesource.com/platform/frameworks/native/+/refs/tags/android-13.0.0_r83/libs/gui/SurfaceComposerClient.cpp#2109) ·
+[AOSP DisplayContent, Android 13 r83](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-13.0.0_r83/services/core/java/com/android/server/wm/DisplayContent.java#5221)
+
+A fresh client created a synthetic color layer on the already powered
+display. Reapplying power and the display projection produced no frame.
+On another restore, the same color-layer probe produced two GPU imports
+immediately after an explicit `BOOT_FINISHED` transaction with the zygote
+PID unchanged. Neither import received a positive physical presentation
+receipt in that run. The Settings launch still failed at window-layer
+creation. SurfaceFlinger guards composition while in `BOOTLOADER`; a
+first latched buffer or boot completion lets it leave that state.
+[AOSP SurfaceFlinger, Android 13 r83](https://android.googlesource.com/platform/frameworks/native/+/refs/tags/android-13.0.0_r83/services/surfaceflinger/SurfaceFlinger.cpp#2182)
+
+A separate restore used a fresh BLAST queue and Hardware Canvas without
+sending `BOOT_FINISHED`. The first 540 × 960 buffer reached the host over
+the restored HWC Wayland connection 0.22 seconds after the producer
+posted it. The host drew the surface and returned discarded physical
+presentation feedback.
+
+A follow-up restore left the zygote restart hook disabled, restarted
+SurfaceFlinger, sent `BOOT_FINISHED`, and ran an independent fullscreen
+Hardware Canvas producer that posted alternating colors through a fresh
+BLAST queue. The first physical frame was confirmed 13.8 seconds after
+init accepted the restart. The host confirmed 81 presented frames over
+the run and zygote kept PID 145. Starting Settings still failed with
+`DEAD_OBJECT`. A fresh producer can use the replacement compositor while
+the surviving WindowManager retains the old connection and layer tree.
+This test recovers the independent producer's visible output. The
+original Android desktop and window state remain unavailable.
+
+In another hardware restore, both guest samples reported the original
+SurfaceFlinger, zygote and `system_server` PIDs 101, 145 and 227. The
+original SurfaceFlinger accepted a
+synthetic primary-display hotplug (`1037`) and a forced composite (`1004`).
+It still reported `GL_CONTEXT_LOST`, and the host recorded no new GPU buffer
+import or physical presentation during the 130-second observation. A
+fresh Hardware Canvas producer posted its first buffer to this process.
+The display hotplug path reallocates display state and framebuffers.
+The RenderEngine is created in `SurfaceFlinger::init` and survives the
+hotplug, including its lost graphics context.
+[AOSP SurfaceFlinger, Android 13 r83](https://android.googlesource.com/platform/frameworks/native/+/refs/tags/android-13.0.0_r83/services/surfaceflinger/SurfaceFlinger.cpp#6086)
+
+The Android 13 patch for `ro.hardware.egl=podish_host` keeps the existing
+RenderEngine interface and remembers surface texture names across context
+loss. After `GL_CONTEXT_LOST`, the next draw recreates the GLES backend and
+maps those names to textures in the new context. Existing `ExternalTexture`
+references continue to point to the same interface. This preserves the
+compositor Binder objects used by WindowManager. A one-shot request also
+reconnects the primary physical display through SurfaceFlinger's existing
+hotplug path to replace the lost client targets. This changes the display
+sequence while keeping its existing Binder token. The patch targets the
+non-threaded GLES configuration on the primary display. Application
+buffers still need valid backing. Applications must recreate graphics
+resources or be relaunched individually if they exit on context loss.
+[Android RenderEngine patch](../android/patches/frameworks/native/0001-podish-recover-gles-context.patch) ·
+[Podish HWC](../android/hwc/hwcomposer.c#L202)
+
+The first rebuild-only version was compiled on `jiang-workstation` and
+tested with Host Zink and the direct Vulkan HAL. The original
+SurfaceFlinger PID 101 received `GL_CONTEXT_LOST` and recreated its
+RenderEngine. Old client targets continued to fail framebuffer binding.
+Injecting one primary reconnect let the host physically present new
+hardware frames with SurfaceFlinger, zygote and `system_server` still at
+PIDs 101, 145 and 227. ActivityManager briefly reported About phone
+resumed after relaunching Settings. The host did not show a finished
+Settings page. A later `SIGABRT` terminated `system_server` and Android
+restarted zygote. The capture used a diagnostic CLI size limit and the
+replay used a header-only copy with 3 GiB of memory, since restoring under
+the original 1.5 GiB quota ran out of memory before Android resumed.
+
+The automatic reconnect version was also built on `jiang-workstation` as
+an AArch64 Android 13 `surfaceflinger`. In a post-boot restore with a 3 GiB
+diagnostic quota, the original SurfaceFlinger reconnected the primary
+display and recreated the GLES backend without a test-issued hotplug.
+The host confirmed a new physical frame about 18 seconds after the new
+CLI started. The test first redrew a fresh Hardware Canvas layer, then
+force-stopped only Settings and opened About phone. The destination host
+window showed the complete page. Three navigation icons still appeared as
+black squares. The Settings process was relaunched, while SurfaceFlinger,
+zygote and `system_server` retained PIDs 101, 145 and 227 across the
+107-second observation. The host confirmed 208 physical presentations.
+The patch must be present in the guest image before capture. The final
+checkpoint was 453 MiB. A separate replay of the original file with the
+stock CLI and the original 1.5 GiB quota still failed while restoring
+private pages, before SurfaceFlinger could run. The diagnostic copy
+differed only in the stored memory quota.
+
+The 1.5 GiB quota applies to live guest backing pages. A running zygote
+and its forked children can share one copy-on-write backing page. The
+older capture format recorded the contents separately for each private
+virtual mapping and then compressed the payload in the host. Its restore
+allocated a separately charged COW page for each private record and
+eagerly mapped previously resident executable file pages. That snapshot
+contained 371,893 private page records
+(1,452.7 MiB at 4 KiB each), leaving 83.3 MiB under the original quota.
+The first memory accounting after the process graph was restored in the
+3 GiB run reported 1,547.3 MiB in use, including 94.6 MiB in file cache
+and readahead classes. The original quota failed during graph construction.
+The allocation classes include demanded file pages. Identical payloads
+across processes do not establish which pages shared a physical backing.
+An earlier checkpoint from the same Android profile contained 405,788
+private records. Those records alone required 1,585.1 MiB on restore.
+The restore command validates that the configured quota matches the
+checkpoint header.
+[Fork backing](../Fiberish.Core/Memory/OwnerPageSlots.cs#L290) ·
+[Capture and restore](../Fiberish.Core/Core/EngineSnapshot.cs#L143) ·
+[COW allocation](../Fiberish.Core/Memory/VMAManager.cs#L3715) ·
+[Configuration validation](../Podish.Core/ContainerCheckpointFile.cs#L128)
+
+The navigation icon artifact also appears in a cold boot with unmodified
+SurfaceFlinger and no checkpoint. Android 13 SystemUI rasterizes its button
+drawables into bitmaps and caches hardware copies when drawing on a hardware
+Canvas. A standalone hardware Canvas probe drew an `ARGB_8888` bitmap and
+its hardware copy side by side, with and without the SystemUI tint.
+The original retained its transparent corners. The hardware copy rendered
+as an opaque black square in both rows. Reading it back showed
+`0xff000000` at both the formerly transparent corner and the colored center.
+The Host GL trace recorded a successful writable EGLImage publication
+and a subsequent external reader import with no corresponding refresh of
+the reader texture for the probe bitmap. Tracing the original SystemUI
+draws showed the same sequence for the 42×46 navigation bitmaps. Skia
+declares a default precision for `samplerExternalOES`. The shader
+rewriter expects that token in a uniform declaration and declines to
+rewrite the shader when it encounters the precision declaration. No
+external sampler is registered for that program, so the draw skips
+refreshing the reader texture from the published backing.
+[AOSP KeyButtonDrawable, Android 13 r83](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-13.0.0_r83/packages/SystemUI/src/com/android/systemui/navigationbar/buttons/KeyButtonDrawable.java#329) ·
+[Podish shader rewriter](../Podish.Core/Graphics/ExternalImageShader.cs#L67) ·
+[Podish external image reader](../Podish.Core/Graphics/AngleDevice.LinearReader.cs#L440)
+
+The Host GL shader rewriter now retains the external sampler's declared
+precision when rewriting each unqualified uniform. Explicit qualifiers
+and the ordinary `sampler2D` default remain intact. Android with stock
+SurfaceFlinger showed all three navigation icons at cold boot and the
+hardware bitmap probe read the original transparent corner and red
+center. The 1.5 GiB restore used the rebuilt SurfaceFlinger and the same
+shader rewriter. It showed the first fresh physical frame about 16 seconds
+after launch. Settings was restarted individually and About phone
+displayed the navigation icons. SurfaceFlinger, zygote and
+`system_server` kept PIDs 101, 145 and 231 throughout the 101-second
+observation.
+
+The first physical frame is timed from the host CLI's image-start log.
+In the 16.4-second replay, the guest scheduler started at 5.1 seconds.
+The display probe requested composition and SurfaceFlinger reported
+`GL_CONTEXT_LOST` at 11.1 seconds. It finished rebuilding RenderEngine
+at 12.9 seconds. The probe powered on the display at 15.3 seconds and
+Wayland confirmed a new GPU buffer at 16.4 seconds. This scenario used a
+diagnostic display transaction and power-on. A replay without the probe
+ran the guest and switched to Quickstep through HOME. Throughout that
+observation, the host window showed its background while ActivityManager
+reported the Launcher activity as resumed. A second no-probe checkpoint
+presented its first GPU frame at 31.3 seconds, before the test requested
+HOME. A repeat of the probe-assisted replay presented at 14.8 seconds
+before the probe's power call, so first-frame timing varies with the
+composition activity.
+An instrumented replay of the same Settings checkpoint spent 1.5 seconds
+reading, decoding and verifying the checkpoint, 0.5 seconds restoring the
+overlay upper, and 1.6 seconds restoring the process graph. The guest
+scheduler started 5.3 seconds after the CLI's image-start log.
+
+Launcher may exit after restoring its lost graphics session. In the
+16.4-second run, the saved Quickstep process (PID 871, identified by its
+APK mapping) terminated with SIGABRT after the first physical frame. In
+the no-probe run, Quickstep PID 851 received `GL_CONTEXT_LOST`, exited,
+and ActivityManager started PID 2903. The thread that received the GL
+error terminated with SIGABRT. ActivityManager's exit record left the
+native abort reason unknown. In the second no-probe run, the original
+Launcher PID 861 stayed alive in the background for the first 30 seconds.
+Requesting HOME caused its render thread to report `GL_CONTEXT_LOST` and
+terminate with SIGABRT. The next process, PID 2889, showed the Launcher
+desktop while SurfaceFlinger retained PID 101.
+
+Two guest recovery experiment sets separated physical presentation from
+desktop readiness. With one shared 1.5 GiB checkpoint, passive resume
+and a forced SurfaceFlinger composite had no new physical frame in
+their 13-second tests. Relaunching Launcher alone also left the host
+background visible. Combining the forced composite and Launcher
+relaunch presented a black GPU frame at 14.3 seconds. A positive
+presentation receipt can therefore arrive while the desktop is unusable.
+With a second checkpoint, reapplying display projection and requesting
+fresh composition could produce frames or bring back Launcher content.
+In the short observation windows, all five variants sampled
+`mCurrentFocus=null` after requesting HOME. These runs did not establish a
+repeatable interactive recovery. The exit criterion must include a visible
+Launcher window, window focus, and a displayed response to input.
+
+An isolated diagnostic build extended the scheduler's `PodishBootProfile`
+to report every 500 ms during restore. It sampled the guest PC on slice
+boundaries at intervals of at least 10 ms, associated it with an ELF
+mapping, and reported the wait syscall, process and thread IDs.
+Across the 20 full windows before the probe-assisted first frame,
+10.38 of 10.54 seconds were spent inside scheduler dispatch slices.
+The diagnostic `app_process` alone accounted for about 2.77 seconds of
+slice wall time, including samples in the Android linker and LZ4.
+SurfaceFlinger had threads waiting in `epoll_pwait`, `futex` and
+`ioctl` across those windows. The sampler reports wall time in the
+dispatch path and observes PCs at slice boundaries.
+
+A follow-up replay used one 88.6 MiB hardware checkpoint and a 1.5 GiB
+guest quota. The observer reapplied display projection, powered on the
+display, and submitted changing content to request composition. It then
+force-stopped the saved Launcher process and started HOME explicitly.
+Two fresh host processes physically presented a GPU buffer at 10.2 and
+12.7 seconds. WindowManager first reported a focused Launcher window at
+28.0 and 30.5 seconds, about nine seconds after `am start -W` reported
+success in each run. In both runs, an Android `input swipe` opened the
+application drawer on the host window. The new Launcher PID remained
+the same across the swipe and SurfaceFlinger kept its saved PID.
+
+Restarting Settings first and then sending the HOME key to the saved
+Launcher briefly produced a focused Launcher window at 24.5 seconds.
+The saved Launcher received `EGL_CONTEXT_LOST`, ActivityManager started
+a replacement, and the host showed the wallpaper at the post-input
+sample. With Settings first and an explicit Launcher force-stop, the
+HOME key left Settings focused at the end of the focus polling window.
+The original SystemUI also exited after EGL errors in the direct HOME
+runs. Its replacement had not drawn both system bars by the time the
+Launcher was interactive. The two direct runs validate the Android
+input-injection path and visible Launcher response. Native host pointer
+delivery and automatic recovery of the saved foreground app still need
+verification in this scenario.
+
+A second 91.9 MiB checkpoint at the same quota tested whether display
+recovery and HOME startup could overlap. The serial control obtained
+Launcher focus at 28.7 seconds and still showed the desktop after the
+swipe. Two overlapping replays obtained Launcher focus at 28.0 and 27.6
+seconds. Their post-input screenshots at 34.9 and 33.8 seconds showed the
+application drawer. The overlapping runs sent HOME about five seconds
+earlier, but their first physical GPU frames arrived about three seconds
+later. In one overlapping run the observer also tried to locate SystemUI
+before HOME and found no PID. The event log showed that ActivityManager
+restarted SystemUI on its own, so the run measures overlap alone. A
+focused window is an intermediate milestone. The screenshot after input
+is the check for a visible response.
+
+A third 92.3 MiB checkpoint compared package force-stop with sending
+`SIGKILL` to only the saved Launcher PID. Each replay ran the display
+probe first and then explicitly started HOME. Force-stop produced a
+focused Launcher at 26.7 seconds and the screenshot showed the drawer
+at the 33.2-second sample. Terminating only the process took 28.3 and
+35.1 seconds at the same milestones. Both replays logged a Launcher
+pause timeout and kept SurfaceFlinger alive. The app drawer remained
+visible in the final samples at 39.4 and 41.5 seconds. Those screenshots
+also showed the SystemUI status clock after ActivityManager restarted
+SystemUI. The observer sampled the navigation bar in `DRAW_PENDING`
+earlier in both runs, and these cases did not exercise its controls.
+
+The existing Android 13 HWUI RenderThread teardown path can release its
+Skia context and notify pipelines to destroy their EGL surfaces.
+Recovering an app in place also requires detecting loss at its EGL entry
+points, recreating the context and surfaces, and scheduling a complete
+redraw. The hardware trials above use the stock HWUI lifecycle.
+[AOSP RenderThread, Android 13 r83](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-13.0.0_r83/libs/hwui/renderthread/RenderThread.cpp#310)
+
+#### Choosing a checkpoint during startup
+
+For a reusable desktop checkpoint, the timing tests use the first host
+CLI image-start message as time zero. They record the first confirmed GPU
+presentation, WindowManager focus on the actual Quickstep Launcher window,
+and whether a guest input produces a visible result on the host. Settings
+`FallbackHome` is a separate window. It can still have focus after
+`sys.boot_completed=1` on this image.
+
+The 1.5 GiB hardware fixture reached Launcher focus at 90.5 seconds on
+cold boot. Capturing after `boot_progress_pms_ready` produced a 30.5 MiB
+checkpoint and reached Launcher focus at 69.1 seconds in a new host.
+The first physical GPU frame came at 40.5 seconds. Both tests showed the
+Launcher desktop. The post-swipe screenshots still showed the desktop,
+so these two figures measure desktop focus and presentation. The first
+PackageManager capture attempt encountered an active Binder message and
+the retry published the image. SurfaceFlinger was already running at
+capture and the restored session reported `GL_CONTEXT_LOST` during
+the remainder of boot.
+[AOSP PackageManagerService, Android 13 r83](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-13.0.0_r83/services/core/java/com/android/server/pm/PackageManagerService.java#2136)
+
+The `boot_progress_ams_ready` event precedes the initial HOME launch.
+Capturing on that event produced a 40.5 MiB checkpoint. The new host
+physically presented a GPU buffer at 24.0 seconds and reached Launcher
+focus at 49.9 seconds. The following screenshot showed the desktop at
+55.3 seconds. Both intermediate checkpoints used a diagnostic display
+transaction after restore. They still passed through the startup
+`FallbackHome` window before Quickstep took focus.
+[AOSP ActivityManagerService, Android 13 r83](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-13.0.0_r83/services/core/java/com/android/server/am/ActivityManagerService.java#8146)
+
+The first-focused-Launcher test waited for Android to report boot
+completion and the boot animation to stop. It then waited two seconds
+after Quickstep obtained window focus and requested capture with HOME
+still in front. The 80.2 MiB checkpoint presented a new GPU buffer at
+9.5 seconds in the destination. After the diagnostic display transaction
+and a Launcher relaunch, the desktop regained window focus at 34.4
+seconds. The 39.2-second screenshot showed the drawer after a swipe and
+an immersive-mode prompt over the top of the drawer. The test used no
+foreground Settings activity.
+
+The pre-Launcher checkpoint waited for boot completion and user 0's
+credential-encrypted storage, while `FallbackHome` still held focus. An
+initial capture failed with an outstanding NTP socket. An independent
+capture at the same milestone published a 67.7 MiB checkpoint. Replaying
+it without the diagnostic display transaction had no new displayed GPU
+frame or Launcher focus through 27.5 seconds. Replaying with the display
+transaction produced a physical GPU frame at 11.2 seconds and still had
+no Launcher focus at 29.9 seconds. Both runs issued an explicit HOME
+request during observation.
+
+The first-focused-Launcher checkpoint restored Launcher content over
+the host compositor's blue backdrop. The cold-boot and earlier startup
+checkpoint screenshots showed the guest wallpaper, status clock and
+navigation buttons. The pre-Launcher replay without the display probe
+showed the same blue backdrop while the compositor reported zero drawn
+guest surfaces. A complete desktop check includes the guest wallpaper
+and system bars as well as the Launcher and its response to input.
+
+A longer desktop replay reproduced the missing wallpaper and bars and
+captured their recovery without switching away from HOME. The 84.6 MiB
+source recorded `HAS_DRAWN` for `ImageWallpaper`, `StatusBar` and
+`NavigationBar0` before capture. The old SystemUI process reported
+`GL_CONTEXT_LOST` after restore and ActivityManager restarted it.
+Quickstep regained focus at 31.3 seconds, with the host backdrop still
+visible. The wallpaper service connection was null in this interval.
+The 43.4-second screenshot showed the Android wallpaper and both bars.
+The following WindowManager dump reported `HAS_DRAWN` for all three
+windows and WallpaperManager again reported a live service connection.
+[AOSP ImageWallpaper, Android 13 r83](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-13.0.0_r83/packages/SystemUI/src/com/android/systemui/wallpapers/ImageWallpaper.java#231)
+
+One replay of those same checkpoint bytes terminated the saved SystemUI
+process at 5.3 seconds. ActivityManager started the replacement.
+Quickstep regained focus at 27.3 seconds, again over the host backdrop.
+The 39.5-second screenshot showed the Android wallpaper, status bar and
+navigation buttons, and the following WindowManager dump confirmed each
+surface had drawn. The force-stop of Launcher and the display transaction
+were the same in the two replays. Each SystemUI strategy was measured
+once. For this fixture, capture after the actual Launcher has focus and
+the three desktop surfaces have drawn. Measure restore readiness after
+they are visible again and the Launcher can respond to input.
+
+#### Native AArch64 SMP comparison
+
+A native macOS arm64 CLI built with `-p:FiberAArch64Smp=true` and the
+default interpreter cold-booted the same hardware Android image at a
+1.5 GiB guest quota with each `--vcpus` setting. A static AArch64 guest
+probe verified affinity masks `0x1`, `0x3` and `0xf`. These timings are
+one run per setting on the same binary and start at the CLI's image-start
+message.
+
+| Guest vCPUs | First physical GPU frame | Boot completed | Launcher focus |
+| ---: | ---: | ---: | ---: |
+| 1 | 53.3 s | 100.8 s | 119.8 s |
+| 2 | 44.0 s | 56.7 s | 73.8 s |
+| 4 | 39.9 s | 51.2 s | 67.2 s |
+
+The one- and four-vCPU screenshots confirmed that a guest swipe opened
+the application drawer. The two-vCPU run showed the Launcher desktop
+after the swipe. At the time of these cold-boot comparisons, the former
+one-vCPU checkpoint guard rejected four-vCPU capture and restore
+requests with status 125. The SMP build with
+`--vcpus 1` restored the existing 84.6 MiB desktop checkpoint. With the
+same diagnostic display transaction and Launcher relaunch, Quickstep
+regained focus at 29.7 seconds. The 42.0-second screenshot showed the
+wallpaper, status bar and navigation buttons, and the following window
+dump confirmed that all three surfaces had drawn.
+[AArch64 SMP build and runtime options](aarch64-guests.md#aarch64-smp)
+
+#### Native AArch64 JIT comparison
+
+The SMP CLI was rebuilt with `-p:AArch64Jit=ON`. The cold runs used the
+same binary, hardware Android fixture and 1.5 GiB quota with
+`-XX:JitMode=off` or `-XX:JitMode=exact`. Each table entry is one run,
+timed from the CLI's image-start message with JIT tracing disabled.
+
+| Guest vCPUs | JIT mode | First physical GPU frame | Boot completed | Launcher focus |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Off | 52.1 s | 63.0 s | 82.5 s |
+| 1 | Exact | 45.1 s | 52.2 s | 67.0 s |
+| 4 | Off | 39.8 s | 51.4 s | 70.2 s |
+| 4 | Exact | 40.6 s | 47.4 s | 64.5 s |
+
+In a separate four-vCPU Exact run, the compiler trace recorded
+installation during a shared-memory slice. Two host thread samples
+contained 52 and 58 distinct addresses in executable blocks recorded by
+that trace, confirming guest execution of generated code. Launcher
+gained focus at 64.4 seconds in the traced run.
+[Native JIT build and runtime options](build-presets.md#native-jit-host-matrix)
+
+#### Multi-vCPU checkpoint acceptance
+
+The native Linux test exercises both host-timer and guest control-file
+capture. Three workers update counters in a shared memfd while a fourth
+child is parked on a shared futex. It checks that all workers resume, the
+waiter wakes once, and the aggregate matches the sum of the worker
+counters. The restore also checks `getcpu`, `sched_getaffinity` and
+`/proc/cpuinfo` against the destination topology.
+
+The hostfs fixture changes `/sys/devices/system/cpu/online` in place and
+adds or removes CPU directories between host runs. The old `online`
+descriptor retains its offset and reads the updated backing file. A
+fresh lookup of a removed entry returns `ENOENT`, while reads through
+its former descriptor return `EIO` if the backing cannot be reopened.
+A fresh lookup can open a newly added CPU entry.
+
+```sh
+python3 tests/snapshots/test_live_checkpoint.py --arch aarch64 \
+  --case smp-guest-trigger --case smp-host-timer --case smp-shrink --case smp-grow \
+  -- dotnet /path/to/Podish.Cli.dll
+```
+
+With the native JIT built for the guest instruction set, add
+`--case smp-jit-to-interpreter --case smp-interpreter-to-jit` to
+exercise independent execution settings on the two hosts.
+
+The AArch64 run passed the four topology cases and both JIT switch
+directions. The i386 run passed the four topology cases using workers
+in one address space and also checked the destination topology through
+CPUID. A four-vCPU i386 checkpoint also resumed at one vCPU in a build
+without SMP. On i386, restore prefaults eligible executable pages into the
+canonical pooled file cache when the destination uses SMP. This keeps
+restored code eligible for dispatch on worker CPUs when the engine is
+attached to a task.
+
+On macOS arm64, a 1.5 GiB Android 13 guest with four vCPUs, Host Zink
+and Wayland saved a 96.0 MiB version 7 checkpoint after Android had
+booted and drawn the desktop. The source exited with status 75. A
+separate host with the same vCPU count confirmed a fresh GPU frame
+11.5 seconds after launch and Launcher window focus at 30.2 seconds.
+The test used the diagnostic display transaction and a Launcher
+relaunch. SystemUI restarted twice in this run. The 66.8-second capture
+showed the Android wallpaper, status bar and navigation controls.
+
+A second independent four-vCPU hardware capture produced a 98.8 MiB
+image. After restoring in a new host, the desktop screenshot at 64.0
+seconds showed all three desktop surfaces. A guest tap on the Gallery
+icon moved WindowManager focus to Gallery at 70.1 seconds and the
+destination displayed its album screen. This verifies Android input
+injection in the restored instance.
+
+The two-vCPU early-boot hardware test restored Android init from a
+version 7 image into a separate host. SurfaceFlinger started, reported
+the host Zink renderer and direct Vulkan HAL, and the host confirmed a
+new GPU frame. Settings reached the foreground. The separate early-boot
+software headless check reached a live Settings activity and
+SurfaceFlinger service at two vCPUs, with a black guest screenshot at
+its first visual assertion. The repeat waited for Settings to take
+window focus and report `HAS_DRAWN`. The first screenshot command failed
+and the retry captured a visible 540 × 960 Settings frame. A two-vCPU
+headless cold boot also produced a black screenshot after the same
+window checks. A single-vCPU headless restore passed the visual check.
+The same SMP-enabled binary restored an existing v6 Android checkpoint
+at one vCPU and reached Launcher focus on the host window.
+
+Cross-topology hardware validation used two Android 13 snapshots. An
+early-boot image saved at one vCPU with JIT off resumed at four vCPUs
+with native Exact JIT. The guest reported four processors, and
+SurfaceFlinger with host Zink and the direct Vulkan HAL presented a new
+frame with Settings in the foreground. An existing 98.8 MiB post-boot
+image saved at four vCPUs resumed at two vCPUs with Exact JIT. The first
+host GPU frame arrived at 9.0 seconds, Launcher took focus at 28.0
+seconds, and a 59.7-second screenshot showed the wallpaper and system
+bars. Guest touch input opened Gallery at 65.0 seconds. The desktop
+fixture used the same diagnostic display transaction and Launcher
+relaunch as the equal-topology hardware run. The native JIT trace
+recorded generated code installed in shared-memory slices in both
+destination runs.
+
+A separate software-rendered Android fixture restored its visible UI
+through Wayland while preserving zygote PID 145, `system_server` PID 230,
+SurfaceFlinger PID 101, and Settings PID 832. The source saved a 314 MiB
+checkpoint with Settings Homepage visible. The destination drew the saved
+surface after 5.8 seconds, received new `wl_shm` commits and confirmed a
+physically presented new frame after 15.8 seconds. It then resumed the
+About phone activity in the same Settings process. Screenshots of the
+source and destination host windows showed the two distinct pages.
+
+This test used an isolated HWC prototype. It keeps the current `wl_shm`
+buffer alive after `wl_buffer.release` until a replacement is committed, and
+omits explicit synchronization on the software-only surface. With the
+stock HWC, capture rejected the destroyed current buffer. Retaining the
+buffer alone advanced capture to the check that rejects synchronized SHM
+buffers. The prototype was built into the test image before capture. It
+does not convert existing hardware-rendered snapshots.
 
 To reproduce the post-boot run on macOS arm64, use the prepared native
 Android image with the Podish Wayland HWC, host GLES adapter, and direct

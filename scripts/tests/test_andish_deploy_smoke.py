@@ -125,6 +125,49 @@ class DeploymentSmokeTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Gzip pack block checksum mismatch"):
                     check_andish_deployment.check(origin, manifest)
 
+    def test_startup_manifest_and_exact_ranges(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "startup.podish-snapshot"
+            payload = bytes(check_andish_deployment.BLOCK_SIZE) + b"tail"
+            package.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            path = f"/android/snapshots/{digest}.podish-snapshot"
+            manifest = json.dumps({"formatVersion": 1, "snapshots": [{
+                "id": digest, "sha256": digest, "url": path, "byteLength": len(payload)}]}).encode()
+            failure = None
+            ranges = []
+
+            def serve(url, *, method="GET", headers=None, max_bytes=None):
+                if url.endswith("/android/startup-snapshots.json"):
+                    return 200, {}, b"wrong" if failure == "manifest" else manifest
+                self.assertTrue(url.endswith(path))
+                if method == "HEAD":
+                    return 200, {"Content-Length": str(len(payload)),
+                                 "Cache-Control": "public, immutable, no-transform"}, b""
+                start, end = map(int, headers["Range"][6:].split("-"))
+                ranges.append((start, end))
+                result = payload[start:end + 1]
+                if failure == "corrupt":
+                    result = bytes([result[0] ^ 1]) + result[1:]
+                reply = {"Content-Range": f"bytes {start}-{end}/{len(payload)}",
+                         "Content-Length": str(len(result)),
+                         "Cache-Control": "public, immutable, no-transform"}
+                if failure == "transform":
+                    reply["Content-Encoding"] = "gzip"
+                return 206, reply, result
+
+            with patch.object(check_andish_deployment, "response", side_effect=serve):
+                check_andish_deployment.check_startup_snapshot("https://example.com", manifest, package)
+                self.assertEqual(ranges, [(0, check_andish_deployment.BLOCK_SIZE - 1),
+                                          (4, len(payload) - 1)])
+                for failure in ("manifest", "corrupt", "transform"):
+                    with self.assertRaises(ValueError):
+                        check_andish_deployment.check_startup_snapshot("https://example.com", manifest, package)
+                failure = None
+                package.write_bytes(payload + b"changed")
+                with self.assertRaisesRegex(ValueError, "local length"):
+                    check_andish_deployment.check_startup_snapshot("https://example.com", manifest, package)
+
     def test_domain_attachment_is_idempotent(self):
         with patch.object(sys, "argv", ["ensure_andish_domain.py"]), patch("builtins.print"), \
                 patch.object(ensure_andish_domain, "request", side_effect=[
