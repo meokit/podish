@@ -93,3 +93,7 @@ installs and page group installs. Use FIBERCPU_LINKED_BLOCK_CACHE=0 to measure
 the interpreter in the same build, or FIBERCPU_LINKED_PAGE_REGIONS=0 to
 measure individual cached block installs. The cache source is a build input
 with the same trust requirements as other C++ sources.
+
+The Browser AArch64 build accepts the same profile and build option names.
+See browser-aarch64-linked-block-cache.md for its recipe layout, direct
+branches, and shared Browser publish command.

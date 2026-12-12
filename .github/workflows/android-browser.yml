@@ -113,7 +113,8 @@ jobs:
         run: |
           python3 Podish.Browser/scripts/shared_toolchain.py \
             --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 \
-            publish --guest-arch aarch64 --webgpu-hal-dir "$RUNNER_TEMP/andish-webgpu-hal" \
+            publish --guest-arch aarch64 --android-boot-block-cache \
+            --webgpu-hal-dir "$RUNNER_TEMP/andish-webgpu-hal" \
             --out artifacts/browser-publish
 
       - uses: actions/download-artifact@v4

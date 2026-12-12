@@ -1,6 +1,12 @@
 #include "jit/block_cache_profile.h"
-#include "jit/block_cache_output.h"
 #include "runtime_options.h"
+#include "state.h"
+#if FIBERCPU_BLOCK_CACHE_PROFILE
+#include "jit/block_cache_format.h"
+#endif
+#if FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
+#include "jit/arm_block_cache_format.h"
+#endif
 
 #include <atomic>
 #include <limits>
@@ -12,6 +18,7 @@ void AddWeight(uint64_t& total, uint64_t count) {
     total += std::min(count, std::numeric_limits<uint64_t>::max() - total);
 }
 
+#if FIBERCPU_BLOCK_CACHE_PROFILE
 uint64_t ReadWeight(const BlockCacheProfile::Entry& entry) {
     // The profile mutex protects the lifetime of the counter, and executors
     // increment it without taking the profile mutex.
@@ -40,9 +47,11 @@ std::string CollectRecipe(EmuState& state, BasicBlock& block) {
     cache.has_weighted_profile = true;
     return key;
 }
+#endif
 
 }  // namespace
 
+#if FIBERCPU_BLOCK_CACHE_PROFILE
 void CountBlockCacheProfileEntry(EmuState* state, BasicBlock* block, BasicBlockChainPrefix chain) {
     std::atomic_ref(block->ExecCountStorage()).fetch_add(1, std::memory_order_relaxed);
     if (chain.jit_hot_count > 1) {
@@ -101,21 +110,82 @@ void RetireBlockCacheProfile(const mem::CodeCacheState& cache) {
         profile.live.erase(found);
     }
 }
+#endif
+
+#if FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
+void CollectHotBlockRecipe(EmuState& state, aarch64::detail::BasicBlock& block, uint16_t weight) {
+    namespace arm = aarch64::detail::block_recipe;
+    auto& mmu = state.mmu;
+    const auto page = block.start_pc() & ~uint64_t{mem::PAGE_MASK};
+    const auto stamp = mmu.arm_page_region_stamp(page);
+    if (!stamp || stamp->backing != reinterpret_cast<uintptr_t>(block.executable_page)) return;
+    auto& profile = *mmu.code_cache().run_options->profile;
+    const auto collect = [](const aarch64::detail::BasicBlock& member) -> std::string {
+        std::array<char, 2 + arm::kStepBytes * aarch64::detail::BlockMax> key;
+        if (!member.IsValid() || !arm::EncodeKey(member, key)) return {};
+        return {key.data(), 2 + arm::kStepBytes * member.inst_count()};
+    };
+    auto key = collect(block);
+    if (key.empty()) return;
+
+    block_recipe::PageRecipe members;
+    if (profile.same_page) {
+        const auto& blocks = *mmu.code_cache().arm_blocks;
+        if (const auto found = blocks.pages.find(stamp->backing); found != blocks.pages.end()) {
+            // Offset order gives a stable key when the same page loads at another guest VA.
+            for (const auto* member : found->second) {
+                if (member->start_pc() - page >= mem::PAGE_SIZE ||
+                    blocks.Find({stamp->backing, member->start_pc()}) != member)
+                    continue;
+                if (auto recipe = collect(*member); !recipe.empty())
+                    members.emplace_back(member->start_pc() - page, std::move(recipe));
+            }
+            std::ranges::sort(members);
+            const auto duplicate = std::ranges::unique(members, {}, &block_recipe::PageRecipe::value_type::first);
+            members.erase(duplicate.begin(), duplicate.end());
+            if (members.size() > aarch64::detail::BasicBlock::MaxRegionMembers)
+                members.resize(aarch64::detail::BasicBlock::MaxRegionMembers);
+        }
+    }
+    std::lock_guard lock(profile.mutex);
+    AddWeight(profile.arm_weights[std::move(key)], weight);
+    if (members.size() >= 2) profile.arm_pages.insert(std::move(members));
+}
+#endif
 
 bool WriteBlockCacheProfile(BlockCacheProfile& profile, const std::string& path, std::string& error) {
     std::map<std::string, uint64_t> weights;
     std::set<block_recipe::PageRecipe> pages;
+    std::string header;
     {
         std::lock_guard lock(profile.mutex);
-        weights = profile.retired;
-        for (const auto& [block, entry] : profile.live) AddWeight(weights[entry.recipe], ReadWeight(entry));
-        pages = profile.pages;
+#if FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
+        if (!profile.arm_weights.empty()) {
+            weights = profile.arm_weights;
+            pages = profile.arm_pages;
+            header = aarch64::detail::block_recipe::kProfileVersion;
+        }
+#endif
+#if FIBERCPU_BLOCK_CACHE_PROFILE
+        if (!header.empty() && (!profile.retired.empty() || !profile.live.empty())) {
+            error = "weighted block profiles require a single guest architecture";
+            return false;
+        }
+        if (header.empty()) {
+            header = std::string(block_recipe::kProfileVersion) + ' ' + std::string(block_recipe::kOpIdFingerprint);
+            weights = profile.retired;
+            for (const auto& [block, entry] : profile.live) AddWeight(weights[entry.recipe], ReadWeight(entry));
+            pages = profile.pages;
+        }
+#else
+        if (header.empty()) header = aarch64::detail::block_recipe::kProfileVersion;
+#endif
     }
 
     return block_recipe::WriteCacheFile(
         path,
         [&](std::ostream& out) {
-            out << block_recipe::kProfileVersion << ' ' << block_recipe::kOpIdFingerprint << '\n';
+            out << header << '\n';
             for (const auto& [key, weight] : weights) {
                 out << "block " << std::max(uint64_t{1}, weight) << ' ';
                 block_recipe::WriteHex(out, key);

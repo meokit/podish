@@ -2,11 +2,24 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace fiberish::block_recipe {
+
+using PageRecipe = std::vector<std::pair<uint32_t, std::string>>;
+
+inline void WriteHex(std::ostream& out, std::string_view bytes) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    for (const auto byte : bytes) {
+        out.put(digits[uint8_t(byte) >> 4]);
+        out.put(digits[uint8_t(byte) & 15]);
+    }
+}
 
 template <class Write>
 bool WriteCacheFile(const std::filesystem::path& path, Write write, std::string& error) {

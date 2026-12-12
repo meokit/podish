@@ -1,3 +1,5 @@
+#include "jit/arm_block_cache_format.h"
+#include "jit/arm_linked_block_key.h"
 #include "jit/block_cache_format.h"
 #include "jit/block_cache_output.h"
 
@@ -13,6 +15,7 @@ namespace fiberish::block_recipe {
 namespace {
 
 struct Profiles {
+    bool arm = false;
     std::map<std::string, uint64_t> weights;
     std::set<PageRecipe> pages;
 };
@@ -20,19 +23,26 @@ struct Profiles {
 bool ReadProfile(std::istream& in, Profiles& profiles, std::string& error) {
     std::string line;
     const auto header = std::string(kProfileVersion) + " " + std::string(kOpIdFingerprint);
-    if (!std::getline(in, line) || line != header) {
+    namespace arm = aarch64::detail::block_recipe;
+    if (!std::getline(in, line) || (line != header && line != arm::kProfileVersion)) {
         error = "incompatible block cache profile or instruction catalog. Collect a new profile with this build";
         return false;
     }
+    profiles.arm = line == arm::kProfileVersion;
     size_t line_number = 1;
     const auto invalid_row = [&] {
         error = "invalid block cache profile record on line " + std::to_string(line_number);
         return false;
     };
-    const auto read_key = [](std::istream& row, std::string& key) {
+    const auto read_key = [&](std::istream& row, std::string& key) {
         std::string hex;
+        if (!(row >> hex) || !ReadHex(hex, key)) return false;
+        if (profiles.arm) {
+            arm::Plan plan;
+            return arm::DecodeKey(key, plan);
+        }
         Plan plan;
-        return (row >> hex) && ReadHex(hex, key) && DecodeKey(key, plan);
+        return DecodeKey(key, plan);
     };
     while (std::getline(in, line)) {
         ++line_number;
@@ -48,11 +58,15 @@ bool ReadProfile(std::istream& in, Profiles& profiles, std::string& error) {
                 return invalid_row();
         } else if (kind == "page") {
             PageRecipe page;
+            const auto max_members =
+                profiles.arm ? aarch64::detail::BasicBlock::MaxRegionMembers : BasicBlock::MaxRegionMembers;
             while (row >> std::ws && !row.eof()) {
                 uint32_t offset;
                 std::string key;
                 if (!(row >> offset) || offset > mem::PAGE_MASK || (!page.empty() && offset <= page.back().first) ||
-                    page.size() == BasicBlock::MaxRegionMembers || !read_key(row, key))
+                    page.size() == max_members || !read_key(row, key))
+                    return invalid_row();
+                if (profiles.arm && (offset % 4 || offset + uint8_t(key.front()) * 4 > mem::PAGE_SIZE))
                     return invalid_row();
                 page.emplace_back(offset, std::move(key));
             }
@@ -67,6 +81,16 @@ bool ReadProfile(std::istream& in, Profiles& profiles, std::string& error) {
         return false;
     }
     return true;
+}
+
+using WeightedKey = std::pair<std::string_view, uint64_t>;
+
+std::vector<WeightedKey> RankRecipes(const Profiles& profiles, size_t limit) {
+    std::vector<WeightedKey> ranked(profiles.weights.begin(), profiles.weights.end());
+    std::ranges::sort(ranked,
+                      [](auto a, auto b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+    if (limit && ranked.size() > limit) ranked.resize(limit);
+    return ranked;
 }
 
 void EmitHandler(std::ostream& out, size_t index, BlockKeyView key) {
@@ -113,11 +137,7 @@ void EmitKey(std::ostream& out, size_t index, BlockKeyView key) {
 }
 
 size_t EmitSource(std::ostream& out, const Profiles& profiles, size_t limit) {
-    using WeightedKey = std::pair<std::string_view, uint64_t>;
-    std::vector<WeightedKey> ranked(profiles.weights.begin(), profiles.weights.end());
-    std::ranges::sort(ranked,
-                      [](auto a, auto b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
-    if (limit && ranked.size() > limit) ranked.resize(limit);
+    const auto ranked = RankRecipes(profiles, limit);
 
     struct Recipe {
         std::string_view encoded;
@@ -173,6 +193,158 @@ size_t EmitSource(std::ostream& out, const Profiles& profiles, size_t limit) {
     return recipes.size();
 }
 
+namespace arm {
+
+using namespace aarch64;
+namespace recipe = detail::block_recipe;
+
+struct Recipe {
+    recipe::Plan plan;
+    uint64_t weight = 0;
+    // One likely direct successor for each branch, plus the fallthrough.
+    std::array<std::optional<size_t>, BlockMax + 1> links{};
+};
+
+std::optional<unsigned> IntraBlockTarget(const recipe::Plan& plan, unsigned ordinal,
+                                         const aarch64::DecodedInstruction& op) {
+    if (!detail::HasBranchTarget(op.kind)) return std::nullopt;
+    const auto target = int64_t(ordinal) + int64_t(op.immediate) / 4;
+    if (target >= 0 && target < plan.covered && plan.slots[target] != recipe::kNoSlot) return unsigned(target);
+    return std::nullopt;
+}
+
+void EmitHandler(std::ostream& out, size_t index, const Recipe& entry) {
+    const auto& plan = entry.plan;
+    std::array<bool, BlockMax> labels{};
+    for (unsigned i = 0; i < plan.covered; ++i)
+        if (const auto target = IntraBlockTarget(plan, i, detail::DecodeFields(plan.words[i]))) labels[*target] = true;
+
+    out << "FIBERCPU_AARCH64_HANDLER_ABI int64_t CachedBlock" << index << "(A64_HANDLER_PARAMS) {\n"
+        << "    const auto* const first = current;\n";
+    for (unsigned i = 0; i < plan.covered; ++i) {
+        if (plan.slots[i] == recipe::kNoSlot || (plan.words[i] == detail::NopWord && !labels[i])) continue;
+        if (labels[i]) out << "step" << i << ":\n";
+        if (plan.words[i] == detail::NopWord) continue;
+        const auto op = detail::DecodeFields(plan.words[i]);
+        const auto branch = detail::BranchPolicy(op.kind);
+        out << "    {\n        current = first->Advance(" << unsigned(plan.slots[i]) << ");\n"
+            << "        FIBERCPU_CACHED_STEP(" << plan.words[i] << "u);\n";
+        if (branch != detail::DispatchBranch::None) {
+            const bool conditional = branch == detail::DispatchBranch::DirectConditional;
+            if (conditional) out << "        if (step.reason == Stop::Branch) {\n";
+            const auto local_target = IntraBlockTarget(plan, i, op);
+            if (local_target && *local_target > i) {
+                out << "        instr_limit += " << *local_target - i - 1 << ";\n"
+                    << "        goto step" << *local_target << ";\n";
+                if (conditional) out << "        }\n";
+                out << "    }\n";
+                continue;
+            }
+            out << "        instr_limit += " << plan.count - i - 1 << ";\n";
+            if (local_target) {
+                const auto length = plan.count - *local_target;
+                out << "        if (instr_limit >= " << length - 1 << ") {\n"
+                    << "            instr_limit -= " << length << ";\n"
+                    << "            goto step" << *local_target << ";\n"
+                    << "        }\n";
+            }
+            out << "        const auto& branch = GetExtraOperands(*current);\n";
+            if (branch == detail::DispatchBranch::Indirect) {
+                out << "        A64_RESOLVE_BRANCH_TARGET_INLINE(step.address == branch.primary + 4 ? "
+                    << "current->NextOp<true>()->payload : branch.secondary, step.address, true);\n";
+            } else if (const auto target = entry.links[i]) {
+                out << "        FIBERCPU_CACHED_LINK(CachedBlock" << *target
+                    << ", branch.secondary, branch.primary);\n";
+            } else {
+                out << "        A64_RESOLVE_BRANCH_TARGET_INLINE(branch.secondary, branch.primary, false);\n";
+            }
+            if (conditional) out << "        }\n";
+        }
+        out << "    }\n";
+    }
+    if (plan.covered < plan.count) {
+        out << "    A64_DISPATCH_NEXT(first->Advance(" << (plan.slots[plan.covered] & ~recipe::kReplay) << "));\n";
+    } else if (plan.has_sentinel) {
+        out << "    current = first->Advance(" << unsigned(plan.sentinel) << ");\n";
+        if (const auto target = entry.links[plan.count])
+            out << "    FIBERCPU_CACHED_LINK(CachedBlock" << *target
+                << ", current->payload, state.last_block->end_pc());\n";
+        else
+            out << "    ATTR_MUSTTAIL return OpExitBlock(A64_HANDLER_ARGS);\n";
+    }
+    out << "}\n\n";
+}
+
+size_t EmitSource(std::ostream& out, const Profiles& profiles, size_t limit) {
+    auto ranked = RankRecipes(profiles, limit);
+    std::ranges::sort(ranked, {}, &WeightedKey::first);
+    std::vector<Recipe> recipes;
+    std::map<std::string_view, size_t> indices;
+    std::set<uint64_t> tags;
+    using Lookup = std::pair<recipe::LinkedBlockKey, size_t>;
+    std::vector<Lookup> lookup;
+    lookup.reserve(ranked.size());
+    for (const auto& [key, weight] : ranked) {
+        indices.emplace(key, recipes.size());
+        auto& entry = recipes.emplace_back();
+        entry.weight = weight;
+        recipe::DecodeKey(key, entry.plan);
+        const auto tag = recipe::LinkedBlockTag(entry.plan.words[0], entry.plan.count);
+        tags.insert(tag);
+        lookup.emplace_back(recipe::MakeLinkedBlockKey(tag, key), recipes.size() - 1);
+    }
+    std::ranges::sort(lookup, {}, &Lookup::first);
+    if (std::ranges::adjacent_find(lookup, {}, &Lookup::first) != lookup.end()) {
+        std::cerr << "AArch64 linked block cache key collision\n";
+        out.setstate(std::ios::failbit);
+        return 0;
+    }
+    // Page records provide hints. At execution the live link still has to
+    // validate and the destination must have the expected cached handler.
+    for (const auto& page : profiles.pages) {
+        for (const auto& [offset, key] : page) {
+            const auto source = indices.find(key);
+            if (source == indices.end()) continue;
+            auto& entry = recipes[source->second];
+            const auto record_link = [&](unsigned ordinal, int64_t address) {
+                if (address < 0 || address > mem::PAGE_MASK) return;
+                const auto candidate =
+                    std::ranges::lower_bound(page, uint32_t(address), {}, &PageRecipe::value_type::first);
+                if (candidate == page.end() || candidate->first != address) return;
+                const auto target = indices.find(candidate->second);
+                if (target == indices.end()) return;
+                auto& link = entry.links[ordinal];
+                if (!link || recipes[*link].weight < recipes[target->second].weight) link = target->second;
+            };
+            for (unsigned i = 0; i < entry.plan.covered; ++i) {
+                const auto op = detail::DecodeFields(entry.plan.words[i]);
+                if (detail::HasBranchTarget(op.kind) && !IntraBlockTarget(entry.plan, i, op))
+                    record_link(i, offset + int64_t(i) * 4 + int64_t(op.immediate));
+            }
+            if (entry.plan.covered == entry.plan.count && entry.plan.has_sentinel)
+                record_link(entry.plan.count, offset + entry.plan.count * 4);
+        }
+    }
+    out << "// Generated by fibercpu_block_cache for AArch64.\n"
+        << "static_assert(block_recipe::kGeneratedSourceVersion == " << recipe::kGeneratedSourceVersion << ");\n";
+    for (size_t i = 0; i < recipes.size(); ++i)
+        out << "FIBERCPU_AARCH64_HANDLER_ABI int64_t CachedBlock" << i << "(A64_HANDLER_PARAMS);\n";
+    for (size_t i = 0; i < recipes.size(); ++i) EmitHandler(out, i, recipes[i]);
+    out << "constexpr std::array<uint64_t, " << tags.size() << "> linked_cache_tags{\n";
+    for (const auto tag : tags) out << "    " << tag << "ull,\n";
+    out << "};\nconstexpr std::array<block_recipe::LinkedBlockKey, " << lookup.size() << "> linked_cache_keys{{\n";
+    for (const auto& entry : lookup) {
+        const auto& [tag, high, low] = entry.first;
+        out << "    {" << tag << "ull, " << high << "ull, " << low << "ull},\n";
+    }
+    out << "}};\nconstexpr std::array<HandlerFunc, " << lookup.size() << "> linked_cache_entries{\n";
+    for (const auto& entry : lookup) out << "    CachedBlock" << entry.second << ",\n";
+    out << "};\n";
+    return recipes.size();
+}
+
+}  // namespace arm
+
 }  // namespace
 }  // namespace fiberish::block_recipe
 
@@ -201,7 +373,12 @@ int main(int argc, char** argv) {
     in.close();
 
     size_t count = 0;
-    if (!WriteCacheFile(argv[2], [&](std::ostream& out) { count = EmitSource(out, profiles, limit); }, error)) {
+    if (!WriteCacheFile(
+            argv[2],
+            [&](std::ostream& out) {
+                count = profiles.arm ? arm::EmitSource(out, profiles, limit) : EmitSource(out, profiles, limit);
+            },
+            error)) {
         std::cerr << argv[2] << ": " << error << '\n';
         return 1;
     }

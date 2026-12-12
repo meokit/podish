@@ -32,6 +32,12 @@
 #endif
 #include "runtime_options.h"
 #include "state.h"
+#if FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
+#include "jit/block_cache_profile.h"
+#endif
+#if FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
+#include "jit/arm_linked_block_cache.h"
+#endif
 
 namespace fiberish::aarch64::detail {
 
@@ -979,6 +985,14 @@ void ObserveArmDirectHotBlock(EmuState& engine, ArmBlock& block) {
         block.header.chain.jit_hot_count = 1;
         return;
     }
+#if FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
+    if (const auto& options = engine.mmu.code_cache().run_options; options && options->profile) {
+        const auto weight = options->hot_threshold.value_or(uint16_t{64});
+        CollectHotBlockRecipe(engine, block, weight);
+        block.header.chain.jit_hot_count = weight;
+        return;
+    }
+#endif
 
     auto& jit = engine.mmu.code_cache().arm_direct_jit;
     if (!jit) jit = std::make_shared<ArmDirectJit>();
@@ -1086,10 +1100,20 @@ void PublishArmDirectBlocks(EmuState& engine) {
 #endif
 
 void InitializeArmDirectBlock(EmuState& engine, ArmBlock& block) {
-    if (!ArmDirectJitEnabled(engine) || !CanCompileMemory(engine)) return;
+    if (!CanCompileMemory(engine)) return;
 #if FIBERCPU_AARCH64_SMP
     // Staged executable entries have no base radix mapping until publication.
     if (!engine.mmu.arm_block_can_compile(block.start_pc() & ~PageMask, block.executable_page)) return;
+#endif
+#if FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
+    if (const auto& options = engine.mmu.code_cache().run_options; options && options->profile) {
+        if (CanCompile(block.Word(0))) block.header.chain.jit_hot_count = options->hot_threshold.value_or(uint16_t{64});
+        return;
+    }
+#endif
+    if (!ArmDirectJitEnabled(engine)) return;
+#if FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
+    if (aarch64::detail::TryLinkedBlockCache(engine, block)) return;
 #endif
 #if !FIBERCPU_AARCH64_WASM_JIT
     const auto& pool = engine.mmu.code_cache().run_options->native_jit;

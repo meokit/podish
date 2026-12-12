@@ -1,0 +1,39 @@
+{
+  "architecture": "aarch64",
+  "profile_format": "FIBCPP-AARCH64-01",
+  "generated_source_version": 2,
+  "top": 8000,
+  "training": {
+    "image_manifest_digest": "sha256:ae05c795afb65b6f4b8ef476e6454b830af509fe7a03f16cfe7df9786cfb29bd",
+    "image_layer_digests": [
+      "sha256:692f19b9d4505feb42b4fee078559a43c3c492f25a4c378f4b80dd36558b6c37",
+      "sha256:fbd3cf9fd4510b3610d4204c1fc62cbd414a5f9b39af87fe3a9b51a609b08daf"
+    ],
+    "mode": "interpreter block profiling",
+    "jit_hot_threshold": 256,
+    "nominal_boot_capture_seconds": 95,
+    "recipes": 29512,
+    "page_records": 16663,
+    "raw_profile": {
+      "bytes": 41329039,
+      "sha256": "ecaa81aaa587836b2de551417e8280f5e7f063bad9145a6a2cfe1a0bdb9b7be7"
+    }
+  },
+  "release_profile": {
+    "file": "android-boot-8k.profile.gz",
+    "recipes": 8000,
+    "page_records": 6918,
+    "compressed": {
+      "bytes": 899675,
+      "sha256": "59b339960dabb313d74adfc4486476d8f1a72dcb4b5bab233427ebfb0ed2b933"
+    },
+    "uncompressed": {
+      "bytes": 7422256,
+      "sha256": "86b30530bcd4b95481c7da62a80ba2f745553e82d40785284a41291cb8f17137"
+    }
+  },
+  "expected_generated_cpp": {
+    "bytes": 13036866,
+    "sha256": "256638e4de53cea0e379e21ee0df96f423ceb33d0ed5381407d3ba3f08a6f2b4"
+  }
+}

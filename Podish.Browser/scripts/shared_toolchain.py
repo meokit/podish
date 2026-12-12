@@ -6,6 +6,7 @@ commit and reviewable source patch. Never change the installed stock SDK or
 NuGet cache. A manifest is written only after successful source builds.
 """
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 LOCK = HERE / "shared-toolchain.lock.json"
+ANDROID_BOOT_CACHE_MANIFEST = REPO / "android/profiles/browser/manifest.json"
 
 
 def digest(path):
@@ -39,6 +41,41 @@ def capture(*args, cwd=None, env=None):
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def verify_profile_artifact(path, expected):
+    require(path.stat().st_size == expected["bytes"] and digest(path) == expected["sha256"],
+            f"Android boot block cache size or SHA-256 mismatch: {path.name}")
+
+
+def prepare_android_boot_block_cache(jobs):
+    manifest = json.loads(ANDROID_BOOT_CACHE_MANIFEST.read_text())
+    profile = manifest["release_profile"]
+    expected_cpp = manifest["expected_generated_cpp"]
+    require(manifest["architecture"] == "aarch64" and manifest["top"] == profile["recipes"],
+            "Invalid Android boot block cache manifest")
+    compressed = ANDROID_BOOT_CACHE_MANIFEST.with_name(profile["file"])
+    verify_profile_artifact(compressed, profile["compressed"])
+
+    work = REPO / "Podish.Browser/obj/android-boot-block-cache"
+    host_build = work / "host"
+    run("cmake", "-S", REPO / "libfibercpu", "-B", host_build, "-G", "Ninja",
+        "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=/usr/bin/clang",
+        "-DCMAKE_CXX_COMPILER=/usr/bin/clang++", "-DFIBERCPU_GUEST_I386=ON")
+    run("cmake", "--build", host_build, "--parallel", jobs, "--target", "fibercpu_block_cache")
+
+    linked = work / f"{expected_cpp['sha256']}.inc"
+    with tempfile.TemporaryDirectory(prefix="generate-", dir=work) as tmp:
+        raw = Path(tmp) / compressed.stem
+        with gzip.open(compressed, "rb") as source, raw.open("wb") as out:
+            shutil.copyfileobj(source, out)
+        verify_profile_artifact(raw, profile["uncompressed"])
+        generated = Path(tmp) / "linked_block_cache.inc"
+        run(host_build / "fibercpu_block_cache", raw, generated, "--top", manifest["top"])
+        verify_profile_artifact(generated, expected_cpp)
+        if not linked.is_file() or digest(linked) != expected_cpp["sha256"]:
+            generated.replace(linked)
+    return linked
 
 
 def guest_build_options(guest_arch, key, hot_profile=False):
@@ -308,21 +345,29 @@ class Toolchain:
                     f"MSBuild shared toolchain path mismatch: expected {expected.name}")
 
     def publish(self, output, jobs, boot_profile=False, qualification=False, guest_arch="dual", hot_profile=False,
-                webgpu_hal_dir=None):
+                webgpu_hal_dir=None, linked_block_cache_file=None, android_boot_block_cache=False):
         require(not hot_profile or (boot_profile and guest_arch != "i386"),
                 "Hot profiling requires --boot-profile and an AArch64 guest")
+        require(guest_arch != "i386" or not (android_boot_block_cache or linked_block_cache_file is not None),
+                "The linked block cache requires an AArch64 guest")
         if webgpu_hal_dir is not None:
             webgpu_hal_dir = webgpu_hal_dir.resolve()
             require(guest_arch != "i386", "The WebGPU HAL bundle requires an AArch64 guest")
             for name in ("egl/libGLES_podish_webgpu.so", "hw/gralloc.podish_webgpu.so"):
                 require((webgpu_hal_dir / name).is_file(), f"Missing WebGPU HAL file: {name}")
         guest_options = guest_build_options(guest_arch, self.lock_hash[:16], hot_profile)
-        self.verify()
         output = output.resolve()
         require(output != self.root and output not in self.root.parents and self.root not in output.parents
                 and output != REPO and output not in REPO.parents,
                 "Invalid publish directory")
         require(not output.exists(), "Publish directory must be new")
+        self.verify()
+        if android_boot_block_cache:
+            linked_block_cache_file = prepare_android_boot_block_cache(jobs)
+        if linked_block_cache_file is not None:
+            linked_block_cache_file = linked_block_cache_file.resolve()
+            require(linked_block_cache_file.is_file(), f"Missing block cache file: {linked_block_cache_file}")
+            guest_options.append(f"-p:LinkedBlockCacheFile={linked_block_cache_file}")
         output.parent.mkdir(parents=True, exist_ok=True)
         # Don't overwrite either source or a successful prior output. Native
         # build directories are keyed by the lock and guest architecture,
@@ -355,6 +400,8 @@ class Toolchain:
             # A Release publish must not carry the probes or the relay data plane.
             run(sys.executable, HERE / "check_release_exports.py", stage / "wwwroot")
         shutil.copy2(self.manifest, stage / "toolchain-manifest.json")
+        if android_boot_block_cache:
+            shutil.copy2(ANDROID_BOOT_CACHE_MANIFEST, stage / "android-boot-block-cache-manifest.json")
         stage.rename(output)
         print(f"Qualified browser publish: {output}", flush=True)
 
@@ -378,6 +425,10 @@ def main():
     p.add_argument("--hot-profile", action="store_true", help="Enable bounded AArch64 hot-thread/JIT diagnostics (requires --boot-profile)")
     p.add_argument("--webgpu-hal-dir", type=Path,
                    help="Bundle Android WebGPU EGL and gralloc for read-only bind mounts at boot")
+    cache = p.add_mutually_exclusive_group()
+    cache.add_argument("--linked-block-cache-file", type=Path, help="Link C++ recipes generated by fibercpu_block_cache")
+    cache.add_argument("--android-boot-block-cache", action="store_true",
+                       help="Generate and link the versioned Android boot profile for AArch64")
     p.add_argument("--qualification", action="store_true",
                    help="include test probes and the tailnet data plane (not for Release)")
     a = parser.parse_args()
@@ -393,7 +444,8 @@ def main():
                                  a.runtime_pack, a.targeting_packs)
     else:
         toolchain.publish(a.out, a.jobs, a.boot_profile, a.qualification, a.guest_arch, a.hot_profile,
-                          webgpu_hal_dir=a.webgpu_hal_dir)
+                          webgpu_hal_dir=a.webgpu_hal_dir, linked_block_cache_file=a.linked_block_cache_file,
+                          android_boot_block_cache=a.android_boot_block_cache)
 
 
 if __name__ == "__main__":
