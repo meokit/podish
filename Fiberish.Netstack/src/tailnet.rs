@@ -954,7 +954,7 @@ pub unsafe extern "C" fn fiber_tailnet_create_exit(
 }
 /// Unlike the fixture snapshot-only interface, this relay continuously
 /// depends on the same authenticated control handle and its policy lease.
-#[cfg(feature = "qualification")]
+#[cfg(feature = "browser-tailnet")]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_tailnet_create_live(
     control: usize,
@@ -970,7 +970,7 @@ pub unsafe extern "C" fn fiber_tailnet_create_live(
         .map(|p| Box::into_raw(Box::new(p)) as usize)
         .unwrap_or(0)
 }
-#[cfg(feature = "qualification")]
+#[cfg(feature = "browser-tailnet")]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_tailnet_revoke(h: usize) {
     if h != 0 {
@@ -979,7 +979,7 @@ pub unsafe extern "C" fn fiber_tailnet_revoke(h: usize) {
 }
 /// Copy the resolver snapshot built from this netmap (MagicDNS name table and
 /// forwarding resolvers). It contains no credentials and no packet data.
-#[cfg(feature = "qualification")]
+#[cfg(feature = "browser-tailnet")]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_tailnet_dns_copy(
     h: usize,
@@ -1001,7 +1001,7 @@ pub unsafe extern "C" fn fiber_tailnet_dns_copy(
     0
 }
 
-#[cfg(not(feature = "qualification"))]
+#[cfg(not(feature = "browser-tailnet"))]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_tailnet_dns_copy(
     _h: usize,
@@ -1023,7 +1023,7 @@ pub unsafe extern "C" fn fiber_tailnet_destroy(h: usize) {
         drop(relay);
     }
 }
-#[cfg(feature = "qualification")]
+#[cfg(feature = "browser-tailnet")]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_tailnet_step(
     h: usize,
@@ -1287,7 +1287,7 @@ mod tests {
         assert!(!live.reply(self_ip,1,&response,1));
     }
 
-    #[cfg(feature = "qualification")]
+    #[cfg(feature = "browser-tailnet")]
     #[test]
     fn live_revocation_drops_queued_packets_and_installed_resolver() {
         let map = json!({"Stale":false,"Node":{"Addresses":["100.64.0.1/32"]},

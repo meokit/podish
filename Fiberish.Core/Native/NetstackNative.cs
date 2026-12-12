@@ -15,6 +15,33 @@ internal static partial class NetstackNative
     }
 #pragma warning restore CA2255
 
+    [LibraryImport(LibName, EntryPoint = "fiber_native_tailnet_supported")]
+    internal static partial int NativeTailnetSupported();
+
+    [LibraryImport(LibName, EntryPoint = "fiber_native_tailnet_start")]
+    internal static partial nuint NativeTailnetStart();
+
+    [LibraryImport(LibName, EntryPoint = "fiber_native_tailnet_status")]
+    internal static unsafe partial int NativeTailnetStatus(nuint session, byte* output, nuint capacity);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_native_tailnet_stop")]
+    internal static partial void NativeTailnetStop(nuint session);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_native_tailnet_open")]
+    internal static partial nuint NativeTailnetOpen(nuint session, uint ip, ushort port, int udp);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_native_tailnet_poll")]
+    internal static partial int NativeTailnetPoll(nuint flow);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_native_tailnet_send")]
+    internal static unsafe partial int NativeTailnetSend(nuint flow, byte* data, nuint length);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_native_tailnet_recv")]
+    internal static unsafe partial int NativeTailnetReceive(nuint flow, byte* output, nuint capacity);
+
+    [LibraryImport(LibName, EntryPoint = "fiber_native_tailnet_close")]
+    internal static partial void NativeTailnetClose(nuint flow);
+
     [LibraryImport(LibName, EntryPoint = "fiber_derp_frame_decode")]
     internal static unsafe partial int DerpFrameDecode(byte* input, nuint length, out byte kind);
 
@@ -93,11 +120,10 @@ internal static partial class NetstackNative
     [LibraryImport(LibName, EntryPoint = "fiber_ctl_stop")]
     internal static partial int ControlStop(nuint handle);
 
-    // The relay constructors, step and the DNS snapshot exist only in a
-    // qualification build: the Rust side compiles them behind the same feature.
-    // Declaring them unconditionally would leave the default publish with
-    // undefined symbols at the emscripten link step instead of a clean build.
-#if PODISH_QUALIFICATION
+    // Snapshot relay constructors remain qualification-only. The strict live
+    // relay and DNS are also available in the explicit Browser preview build.
+    // Keep the declarations aligned with the matching Rust features.
+#if PODISH_QUALIFICATION || PODISH_BROWSER_TAILNET
     [LibraryImport(LibName, EntryPoint = "fiber_ctl_live_status")]
     internal static partial int ControlLiveStatus(nuint handle);
 
@@ -106,29 +132,31 @@ internal static partial class NetstackNative
 
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_revoke")]
     internal static partial void TailnetRevoke(nuint handle);
+#endif
 
+#if PODISH_QUALIFICATION
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_create")]
     internal static partial nuint TailnetCreate(nuint controlHandle, uint region);
 
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_create_exit")]
     internal static unsafe partial nuint TailnetCreateExit(nuint controlHandle, uint region, byte* exitNodePublic);
+#endif
 
+#if PODISH_QUALIFICATION || PODISH_BROWSER_TAILNET
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_step")]
     internal static unsafe partial int TailnetStep(nuint handle, ulong netns, int transport,
         byte* input, nuint inputLen, long nowMs, byte* output, nuint capacity, out nuint written);
 
-    [LibraryImport(LibName, EntryPoint = "fiber_tailnet_dns_copy")]
-    internal static unsafe partial int TailnetDnsCopy(nuint handle, byte* output, nuint capacity, out nuint written);
 #endif
 
 #if !PODISH_QUALIFICATION
-    // Default builds have no relay in the archive, so the managed side gets
-    // declarations that also exist: asking for the data plane fails the same way
-    // an absent JSExport does, instead of failing the emscripten link.
+    // Non-qualification builds cannot construct a snapshot-only relay.
     internal static nuint TailnetCreate(nuint controlHandle, uint region) => 0;
 
     internal static unsafe nuint TailnetCreateExit(nuint controlHandle, uint region, byte* exitNodePublic) => 0;
+#endif
 
+#if !PODISH_QUALIFICATION && !PODISH_BROWSER_TAILNET
     internal static unsafe int TailnetStep(nuint handle, ulong netns, int transport,
         byte* input, nuint inputLen, long nowMs, byte* output, nuint capacity, out nuint written)
     {
@@ -136,11 +164,6 @@ internal static partial class NetstackNative
         return -95; // ENOTSUP
     }
 
-    internal static unsafe int TailnetDnsCopy(nuint handle, byte* output, nuint capacity, out nuint written)
-    {
-        written = 0;
-        return -95; // ENOTSUP
-    }
 #endif
 
     [LibraryImport(LibName, EntryPoint = "fiber_tailnet_destroy")]

@@ -30,6 +30,7 @@
         <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
         <IsBrowserWasm Condition="'$(RuntimeIdentifier)' == 'browser-wasm' Or '$(FiberishForceBrowserWasm)' == 'true'">true</IsBrowserWasm>
 
+        <DefineConstants Condition="'$(IsBrowserWasm)' == 'true'">$(DefineConstants);PODISH_BROWSER_TAILNET</DefineConstants>
         <DefineConstants Condition="'$(PodishBootProfile)' == 'true'">$(DefineConstants);PODISH_BOOT_PROFILE</DefineConstants>
         <DefineConstants Condition="'$(PodishAArch64HotProfile)' == 'true' And '$(PodishBootProfile)' == 'true'">$(DefineConstants);PODISH_AARCH64_HOT_PROFILE</DefineConstants>
         <DefineConstants Condition="'$(PublishAot)' == 'true' Or '$(PodishStaticNative)' == 'true'">$(DefineConstants);PODISH_STATIC_NATIVE</DefineConstants>
@@ -46,6 +47,7 @@
         <NetstackProfile Condition="'$(NetstackProfile)' == ''">debug</NetstackProfile>
         <NetstackCargoArgs Condition="'$(Configuration)' == 'Release'">--release</NetstackCargoArgs>
         <NetstackCargoArgs Condition="'$(NetstackCargoArgs)' == ''"></NetstackCargoArgs>
+        <NetstackCargoArgs Condition="'$(PodishNativeTailnet)' == 'true'">$(NetstackCargoArgs) --locked --features native-tailnet</NetstackCargoArgs>
         <BuildNetstackStatic Condition="('$(PublishAot)' == 'true' Or '$(PodishStaticNative)' == 'true') And '$(IsBrowserWasm)' != 'true'">true</BuildNetstackStatic>
         <BuildNetstackStatic Condition="'$(BuildNetstackStatic)' == ''">false</BuildNetstackStatic>
         <NetstackCargoTarget Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">aarch64-apple-darwin</NetstackCargoTarget>
@@ -67,9 +69,20 @@
         <NetstackStaticLibPath Condition="'$(NetstackCargoTarget)' == ''">$(NetstackTargetDir)\$(NetstackProfile)\$(NetstackStaticLibName)</NetstackStaticLibPath>
     </PropertyGroup>
 
+    <!-- Pin Native Tailscale's C/assembly dependencies to the same default
+         macOS minimum as NativeAOT, not the version of the build host SDK. -->
+    <PropertyGroup Condition="'$(PodishNativeTailnet)' == 'true' And $([MSBuild]::IsOsPlatform('OSX')) And ('$(RuntimeIdentifier)' == '' Or '$(RuntimeIdentifier)' == 'osx-arm64')">
+        <NetstackMacOSDeploymentTarget Condition="'$(MACOSX_DEPLOYMENT_TARGET)' != ''">$(MACOSX_DEPLOYMENT_TARGET)</NetstackMacOSDeploymentTarget>
+        <NetstackMacOSDeploymentTarget Condition="'$(NetstackMacOSDeploymentTarget)' == ''">14.0</NetstackMacOSDeploymentTarget>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(NetstackMacOSDeploymentTarget)' != ''">
+        <NetstackBuildEnvironment Include="MACOSX_DEPLOYMENT_TARGET=$(NetstackMacOSDeploymentTarget)"/>
+    </ItemGroup>
+
     <Target Name="BuildNetstackNative" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true' And '$(IsBrowserWasm)' != 'true'">
         <Message Text="Building Fiberish.Netstack with Cargo..." Importance="High"/>
-        <Exec Command="cargo build --manifest-path $(NetstackCargoManifest) $(NetstackCargoArgs) $(NetstackCargoTargetArg)" WorkingDirectory="$(MSBuildThisFileDirectory)"/>
+        <Exec Command="cargo build --manifest-path $(NetstackCargoManifest) $(NetstackCargoArgs) $(NetstackCargoTargetArg)" WorkingDirectory="$(MSBuildThisFileDirectory)"
+              EnvironmentVariables="@(NetstackBuildEnvironment)"/>
     </Target>
 
     <ItemGroup Condition="'$(BuildNetstackStatic)' == 'true' And $([MSBuild]::IsOsPlatform('OSX'))">

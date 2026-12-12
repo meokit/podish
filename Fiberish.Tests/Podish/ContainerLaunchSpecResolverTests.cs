@@ -12,6 +12,51 @@ namespace Fiberish.Tests.Podish;
 public sealed class ContainerLaunchSpecResolverTests
 {
     [Fact]
+    public void ResolveEffectiveSpec_PreservesTailnetOptInAndHostCallback()
+    {
+        var root = TestWorkspace.CreateUniqueDirectory("podish-tailnet-spec-");
+        try
+        {
+            Action<string> authorize = _ => throw new InvalidOperationException("No login during spec resolution");
+            var spec = new PodishRunSpec
+            {
+                Rootfs = root,
+                Exe = "/bin/sh",
+                NetworkMode = Fiberish.Core.Net.NetworkMode.Private,
+                Tailscale = true,
+                TailscaleAuthorization = authorize
+            };
+            var resolved = ContainerLaunchSpecResolver.ResolveEffectiveSpec(spec, root, rootfsMode: true);
+            Assert.True(resolved.Tailscale);
+            Assert.Same(authorize, resolved.TailscaleAuthorization);
+        }
+        finally { TestWorkspace.DeleteDirectory(root); }
+    }
+
+    [Fact]
+    public async Task RuntimeRejectsHostTailnetBeforeStartingAnyLogin()
+    {
+        var root = TestWorkspace.CreateUniqueDirectory("podish-tailnet-host-");
+        try
+        {
+            var service = new ContainerRuntimeService(NullLogger.Instance, NullLoggerFactory.Instance);
+            var request = new ContainerRunRequest
+            {
+                RootfsPath = root,
+                ContainerId = "test",
+                Image = "test",
+                ContainerDir = root,
+                EventStore = new ContainerEventStore(Path.Combine(root, "events.jsonl")),
+                NetworkMode = Fiberish.Core.Net.NetworkMode.Host,
+                Tailscale = true,
+                TailscaleAuthorization = _ => throw new InvalidOperationException("Host mode must not authorize")
+            };
+            Assert.Equal(125, await service.RunAsync(request));
+        }
+        finally { TestWorkspace.DeleteDirectory(root); }
+    }
+
+    [Fact]
     public void ResolveEffectiveSpec_UsesOciEntrypointCmdEnvAndWorkingDir()
     {
         var root = TestWorkspace.CreateUniqueDirectory("podish-launch-resolve-");

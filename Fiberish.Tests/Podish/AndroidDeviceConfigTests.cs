@@ -57,6 +57,17 @@ public sealed class AndroidDeviceConfigTests
     }
 
     [Fact]
+    public void NativeTailnetIsExplicitAndUsesPrivateNetwork()
+    {
+        var device = AndroidDeviceConfig.Default;
+        Assert.DoesNotContain("--tailscale", device.NativeSoftwareRunArguments("image"));
+        var args = device.NativeSoftwareRunArguments("image", tailscale: true);
+        Assert.Contains("--tailscale", args);
+        Assert.Equal("private", args[Array.IndexOf(args, "--network") + 1]);
+        Assert.True(Array.IndexOf(args, "--tailscale") < Array.IndexOf(args, "image"));
+    }
+
+    [Fact]
     public void BrowserAndNativeReceiveIdenticalPortableSettings()
     {
         var device = AndroidDeviceConfig.Parse(DefaultJson.Replace("1536", "2048")

@@ -1,4 +1,4 @@
-"""New strict live Tailnet APIs must remain qualification-only."""
+"""Release includes live Tailnet APIs and keeps snapshot relays in qualification builds."""
 from pathlib import Path
 import subprocess
 import sys
@@ -10,22 +10,25 @@ CHECKER = ROOT / "Podish.Browser/scripts/check_release_exports.py"
 
 
 class LiveRelayReleaseGate(unittest.TestCase):
-    def test_live_relay_export_rejected(self):
+    def test_snapshot_relay_export_rejected(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
             framework = root / "_framework"
             framework.mkdir()
-            (framework / "unsafe.wasm").write_bytes(b"\0asm\x01\0\0\0PrepareLiveTailnetDataPlane")
+            (framework / "unsafe.wasm").write_bytes(b"\0asm\x01\0\0\0PrepareTailnetDataPlane")
             result = subprocess.run([sys.executable, str(CHECKER), str(root)], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("PrepareLiveTailnetDataPlane", result.stderr)
+            self.assertIn("PrepareTailnetDataPlane", result.stderr)
 
-    def test_control_followup_is_not_a_data_plane_export(self):
+    def test_live_relay_and_control_exports_are_accepted(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
             framework = root / "_framework"
             framework.mkdir()
-            (framework / "login.wasm").write_bytes(b"\0asm\x01\0\0\0ContinueControlAuthorization")
+            (framework / "live.wasm").write_bytes(
+                b"\0asm\x01\0\0\0ContinueControlAuthorization\0PrepareLiveTailnetDataPlane"
+                b"\0PollTailnetRelay\0StopTailnetDataPlane"
+            )
             result = subprocess.run([sys.executable, str(CHECKER), str(root)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 

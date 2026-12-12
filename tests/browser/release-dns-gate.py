@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove a Release publish does not expose the tailnet DNS/data-plane entry points."""
+"""Verify the live Tailnet exports and qualification-only boundary in a Release publish."""
 import argparse
 import functools
 from http.server import ThreadingHTTPServer
@@ -26,11 +26,13 @@ try {
     await worker.ready;
     result.dataset.ready = "true";
     out.qualification = await worker.invoke("QualificationToolsEnabled");
+    out.browserTailnet = await worker.invoke("BrowserTailnetEnabled");
     for (const [name, args] of [
         ["CopyControlDns", []],
         ["RunNetnsDnsSelfTest", []],
         ["PrepareTailnetDataPlane", [999]],
         ["PrepareTailnetExitDataPlane", [999, "nodekey:" + "0".repeat(64)]],
+        ["PrepareLiveTailnetDataPlane", [999, ""]],
         ["PollTailnetRelay", [0]],
         ["StopTailnetDataPlane", []],
     ]) {
@@ -54,7 +56,13 @@ try {
 class Handler(CoopCoepHandler):
     def translate_path(self, path):
         path = urlsplit(path).path
-        if path in ("/src/worker-client.js", "/src/desktop-touch.js", "/src/image-cache.js"):
+        if path in (
+            "/src/worker-client.js",
+            "/src/desktop-touch.js",
+            "/src/exit-notice.js",
+            "/src/image-cache.js",
+            "/src/image-cache-compression.js",
+        ):
             return str(ROOT / "Podish.Browser/frontend/src" / Path(path).name)
         if path.startswith("/public/"):
             return super().translate_path(path.removeprefix("/public"))
@@ -98,17 +106,24 @@ def main():
         browser.close()
     (args.out / "result.json").write_text(text + "\n")
     print(text)
-    # A Release publish must report false and refuse every tailnet entry point.
+    # Release exposes the live relay and rejects qualification-only operations.
     import json
     payload = json.loads(text)
     if payload.get("qualification") is not False:
         print("FAIL QualificationToolsEnabled did not report false", file=sys.stderr)
         return 1
-    allowed = [name for name, call in payload["calls"].items() if call["ok"]]
-    if allowed:
-        print(f"FAIL Release still accepts: {', '.join(allowed)}", file=sys.stderr)
+    if payload.get("browserTailnet") is not True:
+        print("FAIL BrowserTailnetEnabled did not report true", file=sys.stderr)
         return 1
-    print("PASS release refuses tailnet DNS and data-plane entry points")
+    live = {"PrepareLiveTailnetDataPlane", "PollTailnetRelay", "StopTailnetDataPlane"}
+    allowed = {name for name, call in payload["calls"].items() if call["ok"]}
+    if allowed != live:
+        print(f"FAIL Release Tailnet exports: {', '.join(sorted(allowed))}", file=sys.stderr)
+        return 1
+    if payload["calls"]["PrepareLiveTailnetDataPlane"]["value"] is not False:
+        print("FAIL Live relay started without an authenticated control session", file=sys.stderr)
+        return 1
+    print("PASS Release ships the live Tailnet relay and rejects qualification diagnostics")
     return 0
 
 

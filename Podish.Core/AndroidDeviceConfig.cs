@@ -202,7 +202,7 @@ public sealed class AndroidDeviceConfig
 
     /// <summary>Structured arguments to the existing native CLI run handler. Never a host shell string.</summary>
     public string[] NativeSoftwareRunArguments(string image, string? dataVolume = null, long? quotaBytes = null,
-        IReadOnlyList<string>? dnsServers = null)
+        IReadOnlyList<string>? dnsServers = null, bool tailscale = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(image);
         if (image.StartsWith('-') || image.Any(char.IsControl))
@@ -222,6 +222,7 @@ public sealed class AndroidDeviceConfig
             "--memory", MemoryMiB.ToString(CultureInfo.InvariantCulture) + "M",
             "--vcpus", Policy.GetProperty("vcpus").GetInt32().ToString(CultureInfo.InvariantCulture)
         ];
+        if (tailscale) args.Add("--tailscale");
         if (dataVolume != null)
         {
             args.AddRange(["--data-volume", dataVolume, "--data-volume-format", "silkfs"]);

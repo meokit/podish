@@ -96,3 +96,7 @@
 .android-wide { width: 100%; }
 .android-apply { margin-bottom: 8px; justify-content: center; }
 .android-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* The terminal Settings dialog shares network controls, not Android layout. */
+.linux-network-settings { --and-surface: #1a2229; --and-border: #34404a; --and-text: #f1f4f4; --and-muted: #aebbc5; --and-accent: #c5edaa; --and-warn: #ffb9ad; color: var(--and-text); color-scheme: dark; }
+.linux-network-settings button:disabled { opacity: .45; cursor: default; }

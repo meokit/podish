@@ -196,6 +196,8 @@ public static class ContainerLaunchSpecResolver
             Hostname = spec.Hostname,
             AutoRemove = spec.AutoRemove,
             NetworkMode = spec.NetworkMode,
+            Tailscale = spec.Tailscale,
+            TailscaleAuthorization = spec.TailscaleAuthorization,
             Image = spec.Image,
             ImagePlatform = spec.ImagePlatform,
             Rootfs = spec.Rootfs,

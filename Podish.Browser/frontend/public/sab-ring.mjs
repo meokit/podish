@@ -11,6 +11,7 @@ export const EVENT_RESIZE = 3
 export const EVENT_CONTROL = 4
 export const EVENT_TOUCH = 7
 export const EVENT_NAVIGATION = 8
+export const EVENT_TAILNET_REQUEST = 9
 
 function align4(value) {
     return (value + 3) & ~3
@@ -284,5 +285,9 @@ export function attachQueue(buffer, capacity) {
         tryRead,
         tryReadPacket,
         droppedWrites,
+        // The owner can reuse this ring once both endpoints are quiescent.
+        reset() {
+            for (let i = 0; i < HEADER_I32_COUNT; i++) Atomics.store(i32, i, 0)
+        },
     }
 }

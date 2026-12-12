@@ -717,7 +717,7 @@ pub(crate) fn live_relay_valid(h: usize) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(feature = "qualification")]
+#[cfg(feature = "browser-tailnet")]
 #[no_mangle]
 pub extern "C" fn fiber_ctl_live_status(h: usize) -> i32 {
     with_session(h, |s| live_status(s))
@@ -1073,7 +1073,7 @@ mod tests {
         assert_eq!(live_status(&s), -1);
     }
 
-    #[cfg(feature = "qualification")]
+    #[cfg(feature = "browser-tailnet")]
     #[test]
     fn live_relay_ffi_checks_same_control_handle_and_refuses_after_withdrawal() {
         let (s,mut server) = ready_live_fixture();

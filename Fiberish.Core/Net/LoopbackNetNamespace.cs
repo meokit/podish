@@ -49,6 +49,32 @@ public sealed class LoopbackNetNamespace : IDisposable
     /// </summary>
     public PrivateEgressPolicy EgressPolicy { get; set; } = PrivateEgressPolicy.CreateDefault();
 
+    // Only configured by the Native private-mode container owner before guest
+    // startup. Host mode never creates a private namespace.
+    internal IPrivateTailnetTransport? Tailnet { get; set; }
+
+    internal bool UseTailnet(IPEndPoint guest, IPEndPoint remote) =>
+        Tailnet != null && (NativeTailnetSession.IsTailnetAddress(guest.Address) ||
+                            NativeTailnetSession.IsTailnetAddress(remote.Address));
+
+    internal int OpenEgressStream(IPEndPoint guest, IPEndPoint remote, out IPrivateEgressStream? stream)
+    {
+        if (UseTailnet(guest, remote))
+            return Tailnet!.OpenStream(guest, remote, out stream);
+        var rc = PrivateEgressStream.TryCreate(guest, remote, out var host);
+        stream = host;
+        return rc;
+    }
+
+    internal int OpenEgressDatagram(IPEndPoint guest, IPEndPoint remote, out IPrivateEgressDatagram? datagram)
+    {
+        if (UseTailnet(guest, remote))
+            return Tailnet!.OpenDatagram(guest, remote, out datagram);
+        var rc = PrivateEgressDatagram.TryCreate(guest, remote, out var host);
+        datagram = host;
+        return rc;
+    }
+
     public void Dispose()
     {
         if (Handle == 0)
@@ -75,6 +101,8 @@ public sealed class LoopbackNetNamespace : IDisposable
         var handle = Handle;
         Handle = 0;
         NetstackNative.Destroy(handle);
+        Tailnet?.Dispose();
+        Tailnet = null;
     }
 
     public static LoopbackNetNamespace Create(uint ipv4Be, byte prefixLen)
