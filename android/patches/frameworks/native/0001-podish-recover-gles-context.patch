@@ -1,0 +1,271 @@
+diff --git a/libs/renderengine/RenderEngine.cpp b/libs/renderengine/RenderEngine.cpp
+index c7ad058..9d41eeb 100644
+--- a/libs/renderengine/RenderEngine.cpp
++++ b/libs/renderengine/RenderEngine.cpp
+@@ -18,6 +18,10 @@
+
+ #include <cutils/properties.h>
+ #include <log/log.h>
++#include <cstring>
++#include <mutex>
++#include <unordered_map>
++#include <utility>
+ #include "gl/GLESRenderEngine.h"
+ #include "threaded/RenderEngineThreaded.h"
+
+@@ -26,6 +30,143 @@
+ namespace android {
+ namespace renderengine {
+
++// Keep ExternalTexture references and SurfaceFlinger texture names stable across
++// a Podish graphics-session reset.
++class PodishGlesFacade final : public RenderEngine {
++public:
++    explicit PodishGlesFacade(const RenderEngineCreationArgs& args)
++          : RenderEngine(RenderEngineType::GLES),
++            mArgs(args),
++            mBackend(gl::GLESRenderEngine::create(args)) {}
++    std::future<void> primeCache() override {
++        std::lock_guard lock(mMutex);
++        return mBackend->primeCache();
++    }
++    void dump(std::string& out) override {
++        std::lock_guard lock(mMutex);
++        mBackend->dump(out);
++    }
++    void genTextures(size_t count, uint32_t* names) override {
++        std::lock_guard lock(mMutex);
++        for (size_t i = 0; i < count; ++i) {
++            uint32_t physical = 0;
++            mBackend->genTextures(1, &physical);
++            names[i] = mNextTexture++;
++            mTextures.emplace(names[i], physical);
++        }
++    }
++    void deleteTextures(size_t count, const uint32_t* names) override {
++        std::lock_guard lock(mMutex);
++        for (size_t i = 0; i < count; ++i) {
++            auto it = mTextures.find(names[i]);
++            if (it == mTextures.end()) continue;
++            if (it->second) mBackend->deleteTextures(1, &it->second);
++            mTextures.erase(it);
++        }
++    }
++    size_t getMaxTextureSize() const override {
++        std::lock_guard lock(mMutex);
++        return mBackend->getMaxTextureSize();
++    }
++    size_t getMaxViewportDims() const override {
++        std::lock_guard lock(mMutex);
++        return mBackend->getMaxViewportDims();
++    }
++    bool isProtected() const override {
++        std::lock_guard lock(mMutex);
++        return mBackend->isProtected();
++    }
++    bool supportsProtectedContent() const override {
++        std::lock_guard lock(mMutex);
++        return mBackend->supportsProtectedContent();
++    }
++    void useProtectedContext(bool value) override {
++        std::lock_guard lock(mMutex);
++        mBackend->useProtectedContext(value);
++    }
++    void cleanupPostRender() override {
++        std::lock_guard lock(mMutex);
++        mBackend->cleanupPostRender();
++    }
++    void cleanFramebufferCache() override {
++        std::lock_guard lock(mMutex);
++        mBackend->cleanFramebufferCache();
++    }
++    int getContextPriority() override {
++        std::lock_guard lock(mMutex);
++        return mBackend->getContextPriority();
++    }
++    bool supportsBackgroundBlur() override {
++        std::lock_guard lock(mMutex);
++        return mBackend->supportsBackgroundBlur();
++    }
++    void onActiveDisplaySizeChanged(ui::Size size) override {
++        std::lock_guard lock(mMutex);
++        mBackend->onActiveDisplaySizeChanged(size);
++    }
++    bool takeDisplayBufferResetRequest() override {
++        std::lock_guard lock(mMutex);
++        return std::exchange(mDisplayBufferResetRequested, false);
++    }
++    void setEnableTracing(bool enabled) override {
++        std::lock_guard lock(mMutex);
++        mBackend->setEnableTracing(enabled);
++    }
++
++protected:
++    void mapExternalTextureBuffer(const sp<GraphicBuffer>& buffer, bool renderable) override {
++        std::lock_guard lock(mMutex);
++        mBackend->mapExternalTextureBuffer(buffer, renderable);
++    }
++    void unmapExternalTextureBuffer(const sp<GraphicBuffer>& buffer) override {
++        std::lock_guard lock(mMutex);
++        mBackend->unmapExternalTextureBuffer(buffer);
++    }
++    bool canSkipPostRenderCleanup() const override {
++        std::lock_guard lock(mMutex);
++        return mBackend->canSkipPostRenderCleanup();
++    }
++    void drawLayersInternal(const std::shared_ptr<std::promise<RenderEngineResult>>&& result,
++                            const DisplaySettings& display,
++                            const std::vector<LayerSettings>& layers,
++                            const std::shared_ptr<ExternalTexture>& buffer, bool cache,
++                            base::unique_fd&& fence) override {
++        RenderEngineResult outcome{};
++        {
++            std::lock_guard lock(mMutex);
++            if (mBackend->contextLost()) {
++                ALOGW("Podish: rebuilding GLES RenderEngine after context loss");
++                mBackend.reset();
++                mBackend = gl::GLESRenderEngine::create(mArgs);
++                ALOGI("Podish: GLES RenderEngine recreated");
++                for (auto& entry : mTextures) entry.second = 0;
++            }
++            auto mapped = layers;
++            for (auto& layer : mapped) {
++                auto it = mTextures.find(layer.source.buffer.textureName);
++                if (it == mTextures.end()) continue;
++                if (!it->second) mBackend->genTextures(1, &it->second);
++                layer.source.buffer.textureName = it->second;
++            }
++            outcome = mBackend->drawLayers(display, mapped, buffer, cache, std::move(fence)).get();
++            if (mBackend->contextLost()) {
++                mDisplayBufferResetRequested = true;
++                outcome.status = INVALID_OPERATION;
++                outcome.drawFence.reset();
++            }
++        }
++        result->set_value(std::move(outcome));
++    }
++
++private:
++    const RenderEngineCreationArgs mArgs;
++    mutable std::mutex mMutex;
++    std::unique_ptr<gl::GLESRenderEngine> mBackend;
++    std::unordered_map<uint32_t, uint32_t> mTextures;
++    uint32_t mNextTexture = 1;
++    bool mDisplayBufferResetRequested = false;
++};
++
+ std::unique_ptr<RenderEngine> RenderEngine::create(const RenderEngineCreationArgs& args) {
+     switch (args.renderEngineType) {
+         case RenderEngineType::THREADED:
+@@ -47,6 +188,9 @@ std::unique_ptr<RenderEngine> RenderEngine::create(const RenderEngineCreationArg
+         case RenderEngineType::GLES:
+         default:
+             ALOGD("RenderEngine with GLES Backend");
++            char egl[PROPERTY_VALUE_MAX];
++            property_get("ro.hardware.egl", egl, "");
++            if (!strcmp(egl, "podish_host")) return std::make_unique<PodishGlesFacade>(args);
+             return renderengine::gl::GLESRenderEngine::create(args);
+     }
+ }
+diff --git a/libs/renderengine/gl/GLESRenderEngine.cpp b/libs/renderengine/gl/GLESRenderEngine.cpp
+index 6dc01b9..eb9dfd5 100644
+--- a/libs/renderengine/gl/GLESRenderEngine.cpp
++++ b/libs/renderengine/gl/GLESRenderEngine.cpp
+@@ -475,8 +475,11 @@ GLESRenderEngine::GLESRenderEngine(const RenderEngineCreationArgs& args, EGLDisp
+ }
+
+ GLESRenderEngine::~GLESRenderEngine() {
+-    // Destroy the image manager first.
++    // Stop workers and release GL helpers before EGL teardown.
+     mImageManager = nullptr;
++    mFlushTracer = nullptr;
++    delete mBlurFilter;
++    mBlurFilter = nullptr;
+     mShadowTexture = nullptr;
+     cleanFramebufferCache();
+     ProgramCache::getInstance().purgeCaches();
+@@ -1017,6 +1020,7 @@ void GLESRenderEngine::checkErrors(const char* tag) const {
+         // there could be more than one error flag
+         GLenum error = glGetError();
+         if (error == GL_NO_ERROR) break;
++        if (error == GL_CONTEXT_LOST_KHR) mContextLost.store(true);
+         if (tag == nullptr) {
+             ALOGE("GL error 0x%04x", int(error));
+         } else {
+diff --git a/libs/renderengine/gl/GLESRenderEngine.h b/libs/renderengine/gl/GLESRenderEngine.h
+index 1d7c2ca..008509e 100644
+--- a/libs/renderengine/gl/GLESRenderEngine.h
++++ b/libs/renderengine/gl/GLESRenderEngine.h
+@@ -17,6 +17,7 @@
+ #ifndef SF_GLESRENDERENGINE_H_
+ #define SF_GLESRENDERENGINE_H_
+
++#include <atomic>
+ #include <condition_variable>
+ #include <deque>
+ #include <mutex>
+@@ -43,6 +44,7 @@ namespace renderengine {
+ class Mesh;
+ class Texture;
+
++class PodishGlesFacade;
+ namespace gl {
+
+ class GLImage;
+@@ -56,6 +58,7 @@ public:
+                      EGLContext ctxt, EGLSurface stub, EGLContext protectedContext,
+                      EGLSurface protectedStub);
+     ~GLESRenderEngine() override EXCLUDES(mRenderingMutex);
++    bool contextLost() const { return mContextLost.load(); }
+
+     std::future<void> primeCache() override;
+     void genTextures(size_t count, uint32_t* names) override;
+@@ -110,6 +113,8 @@ protected:
+
+ private:
+     friend class BindNativeBufferAsFramebuffer;
++    friend class ::android::renderengine::PodishGlesFacade;
++    mutable std::atomic<bool> mContextLost{false};
+
+     enum GlesVersion {
+         GLES_VERSION_1_0 = 0x10000,
+diff --git a/libs/renderengine/include/renderengine/RenderEngine.h b/libs/renderengine/include/renderengine/RenderEngine.h
+index 3e7f69c..5cf71f3 100644
+--- a/libs/renderengine/include/renderengine/RenderEngine.h
++++ b/libs/renderengine/include/renderengine/RenderEngine.h
+@@ -196,6 +196,9 @@ public:
+
+     virtual void setEnableTracing(bool /*tracingEnabled*/) {}
+
++    // Request replacement of display buffers after a backend-specific loss.
++    virtual bool takeDisplayBufferResetRequest() { return false; }
++
+ protected:
+     RenderEngine() : RenderEngine(RenderEngineType::GLES) {}
+
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 494aa2c..983454f 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -2242,6 +2242,21 @@ void SurfaceFlinger::composite(nsecs_t frameTime, int64_t vsyncId)
+
+     mCompositionEngine->present(refreshArgs);
+
++    if (mCompositionEngine->getRenderEngine().takeDisplayBufferResetRequest()) {
++        bool reconnected = false;
++        {
++            Mutex::Autolock lock(mStateLock);
++            const auto display = getDefaultDisplayDeviceLocked();
++            if (display && getHwComposer().isConnected(display->getPhysicalId())) {
++                ALOGI("Recreating primary display after RenderEngine context loss");
++                onComposerHalHotplug(getHwComposer().getPrimaryHwcDisplayId(),
++                                     hal::Connection::CONNECTED);
++                reconnected = true;
++            }
++        }
++        if (reconnected) scheduleComposite(FrameHint::kNone);
++    }
++
+     mTimeStats->recordFrameDuration(frameTime, systemTime());
+
+     // Send a power hint hint after presentation is finished

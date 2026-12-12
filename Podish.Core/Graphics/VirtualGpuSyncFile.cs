@@ -341,8 +341,10 @@ internal static class VirtualGpuSyncFile
             AnonymousInodeLifecycle.CloseAliasesAndFinalize(this, "GPU sync file close");
         }
 
+        // Linux sync_file_poll reports readable for every terminal fence, including errors.
+        // The fence status remains available through SYNC_IOC_FILE_INFO.
         public override short Poll(LinuxFile file, short events) =>
-            Fence.Failed ? PollEvents.POLLERR : Fence.Signaled ? (short)(events & PollEvents.POLLIN) : (short)0;
+            Fence.Signaled ? (short)(events & PollEvents.POLLIN) : (short)0;
 
         public bool RegisterWait(LinuxFile file, FiberTask task, Action callback, short events) =>
             RegisterWaitHandle(file, task, callback, events) != null;

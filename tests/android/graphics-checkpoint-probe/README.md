@@ -85,8 +85,9 @@ closed before capture, while the Vulkan device and instance remained live. The
 restored old device returned `VK_ERROR_DEVICE_LOST`, then a fresh device and
 PGR1 buffers produced physically presented frames. `--active` also passed with
 the final attachment, Wayland connection, and guest-owned explicit release
-fence live. The source fence was pending at capture. After restore it and the
-old PRIME fd reported `POLLERR`, a PRIME sync ioctl returned `EIO`, and the old
-Vulkan device reported loss. The old attachment was released without another
+fence live. The source fence was pending at capture. After restore it
+reported `POLLIN` and its status ioctl returned `-EIO`. The old PRIME fd
+reported `POLLERR`, a PRIME sync ioctl returned `EIO`, and the old Vulkan
+device reported loss. The old attachment was released without another
 physical presentation; a fresh device and buffer were then physically presented.
 This is not an HWC presentation-fence or Android swapchain test.

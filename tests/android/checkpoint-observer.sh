@@ -66,6 +66,21 @@ observe() {
     fi
     report "$phase activity $activity" || return 1
     if [ "${PODISH_CHECKPOINT_ACTIVE_GRAPHICS_ONLY:-0}" != 1 ]; then
+        focused=$(dumpsys -t 8 window displays | grep -m 1 'mCurrentFocus=' || true)
+        case "$focused" in
+            *mCurrentFocus=Window*com.android.settings/*) ;;
+            *) report "$phase status waiting-for-settings-focus $focused"; return 1 ;;
+        esac
+        window_id=$(echo "$focused" | sed -n 's/.*mCurrentFocus=Window{\([^ ]*\) .*/\1/p')
+        if [ -z "$window_id" ] || ! dumpsys -t 8 window windows | awk -v id="$window_id" '
+            /Window #[0-9]+ Window/ { focused = index($0, "Window{" id " ") != 0 }
+            focused && /mDrawState=HAS_DRAWN/ { drawn = 1 }
+            END { exit !drawn }
+        '; then
+            report "$phase status waiting-for-focused-window-draw $window_id"
+            return 1
+        fi
+        report "$phase status focused-window-drawn $window_id"
         screenshot=/data/local/tmp/podish-checkpoint-screen.png
         if ! screencap -p > "$screenshot" 2> "$screenshot.error"; then
             report "$phase status screencap-failed $(tail -n 1 "$screenshot.error")"
@@ -83,6 +98,8 @@ observe() {
         done
         rm "$screenshot" "$screenshot.error" || return 1
     fi
+    cpus=$(grep -c '^processor[[:space:]]*:' /proc/cpuinfo) || return 1
+    report "$phase vcpus $cpus" || return 1
     report "$phase pids $pid $settings_pid"
 }
 

@@ -1,6 +1,7 @@
 // Real Android EGL loader and Vulkan HAL client spanning a process checkpoint.
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -169,6 +170,14 @@ int main(int argc, char** argv) {
         nanosleep(&delay, NULL);
     }
     close(fd);
+    GLenum lost = glGetError();
+    GLenum drained = glGetError();
+    glClear(GL_COLOR_BUFFER_BIT);
+    GLenum rearmed = glGetError();
+    GLenum drained_again = glGetError();
+    report("GL_LOSS_DRAIN first=%#x drained=%#x rearmed=%#x drained_again=%#x", lost, drained, rearmed, drained_again);
+    REQUIRE(lost == GL_CONTEXT_LOST_KHR && drained == GL_NO_ERROR && rearmed == GL_CONTEXT_LOST_KHR &&
+            drained_again == GL_NO_ERROR);
     EGLBoolean swap = eglSwapBuffers(egl.display, egl.surface);
     EGLint e = eglGetError();
     VkResult device = vkDeviceWaitIdle(vk.device);

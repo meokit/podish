@@ -182,6 +182,8 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         internal bool Lost;
         internal bool LossLogged;
         internal readonly HashSet<uint> LostContexts = [], LostSurfaces = [], LostImages = [], LostBindings = [];
+        // Lost nonzero MakeCurrent is rejected, so each restored binding stays on its TID.
+        internal readonly HashSet<uint> LostErrorDrained = [];
         internal readonly GuestGraphicsStringCache Strings = new();
         internal uint NextId = 1;
     }
@@ -272,8 +274,12 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                     // and unbinding are harmless so guest libraries can release objects.
                     value = ResolveLostCall(op, args[0], (uint)task.TID, glCall,
                         session.LostContexts, session.LostSurfaces, session.LostImages,
-                        session.LostBindings, out bool recovered);
-                    if (recovered) session.Lost = false;
+                        session.LostBindings, session.LostErrorDrained, out bool recovered);
+                    if (recovered)
+                    {
+                        session.Lost = false;
+                        session.LostErrorDrained.Clear();
+                    }
                     int result = WriteIoctlResult(task, address, value, false);
                     if (result == 0 && !session.LossLogged &&
                         (glCall ? op == GlGetError && value == 0x0507 : value == -EGL_CONTEXT_LOST))
@@ -375,9 +381,22 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     // The sets are the restored logical IDs and bound guest thread IDs.
     internal static int ResolveLostCall(uint op, uint first, uint tid, bool glCall,
         HashSet<uint> contexts, HashSet<uint> surfaces, HashSet<uint> images,
-        HashSet<uint> bindings, out bool recovered)
+        HashSet<uint> bindings, HashSet<uint> drained, out bool recovered)
     {
-        int value = glCall ? (op == GlGetError ? 0x0507 : 0) : op switch
+        // Image binding entry points are GLES calls carried in the EGL opcode range.
+        bool lostGlCall = glCall || op is (uint)EglOperation.ImageTexture or (uint)EglOperation.ImageRenderbuffer;
+        int value;
+        if (lostGlCall)
+        {
+            if (op == GlGetError && glCall)
+                value = bindings.Contains(tid) && drained.Add(tid) ? 0x0507 : 0;
+            else
+            {
+                drained.Remove(tid);
+                value = 0;
+            }
+        }
+        else value = op switch
         {
             (uint)EglOperation.DestroyContext => contexts.Remove(first) ? 0 : -EGL_BAD_CONTEXT,
             (uint)EglOperation.DestroySurface => surfaces.Remove(first) ? 0 : -EGL_BAD_SURFACE,
@@ -386,9 +405,12 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             (uint)EglOperation.MakeCurrent when first == 0 => 0,
             _ => -EGL_CONTEXT_LOST
         };
-        if (!glCall && (op == (uint)EglOperation.ReleaseThread ||
+        if (!lostGlCall && (op == (uint)EglOperation.ReleaseThread ||
             (op == (uint)EglOperation.MakeCurrent && first == 0)))
+        {
             bindings.Remove(tid);
+            drained.Remove(tid);
+        }
         recovered = contexts.Count + surfaces.Count + images.Count + bindings.Count == 0;
         return value;
     }

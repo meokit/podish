@@ -41,6 +41,7 @@ class Observation:
     activity: str
     png: bytes
     graphics: str | None = None
+    vcpus: int | None = None
 
 
 def prepare_image(fixture, destination, active_graphics_only=False):
@@ -100,6 +101,7 @@ class ObservationReader:
         self.chunks = {}
         self.activity = None
         self.graphics = None
+        self.vcpus = None
         self.saw_gpu_import = False
         self.saw_physical_presentation = False
 
@@ -128,6 +130,8 @@ class ObservationReader:
                     self.chunks.clear()
                 elif field == "graphics":
                     self.graphics = value
+                elif field == "vcpus":
+                    self.vcpus = int(value)
                 elif field == "png-indexed":
                     index_string, chunk = value.split(" ", 1)
                     index = int(index_string)
@@ -142,7 +146,7 @@ class ObservationReader:
                         raise AssertionError(f"Missing {phase} screenshot chunks")
                     png = base64.b64decode("".join(self.chunks[index] for index in range(len(self.chunks))),
                                            validate=True)
-                    return Observation(compositor_pid, settings_pid, self.activity, png, self.graphics)
+                    return Observation(compositor_pid, settings_pid, self.activity, png, self.graphics, self.vcpus)
         return None
 
 
@@ -272,6 +276,10 @@ def main():
     parser.add_argument("--image", required=True, type=Path, help="prepared Native ARM64 OCI image")
     parser.add_argument("--output", required=True, type=Path, help="new output directory")
     parser.add_argument("--timeout", type=float, default=300)
+    parser.add_argument("--vcpus", type=int, default=1, help="source guest vCPU count")
+    parser.add_argument("--restore-vcpus", type=int, help="destination vCPU count, defaults to the source count")
+    parser.add_argument("--source-cpu-opt", action="append", default=[], metavar="NAME=VALUE")
+    parser.add_argument("--restore-cpu-opt", action="append", default=[], metavar="NAME=VALUE")
     parser.add_argument("--prepare-only", action="store_true", help="create the instrumented image without booting")
     parser.add_argument("--early-boot", action="store_true", help="save init early and verify Android completes boot after restore")
     parser.add_argument("--compositor", type=Path, help="select the native Wayland compositor and Android Host GL profile")
@@ -280,6 +288,9 @@ def main():
                         help="require a live host renderer and Settings layer without calling Android screencap")
     parser.add_argument("cli", nargs=argparse.REMAINDER, help="Podish CLI executable and arguments after --")
     args = parser.parse_args()
+    restore_vcpus = args.vcpus if args.restore_vcpus is None else args.restore_vcpus
+    if not (1 <= args.vcpus <= 64 and 1 <= restore_vcpus <= 64):
+        parser.error("--vcpus and --restore-vcpus must be between 1 and 64")
     cli = args.cli[1:] if args.cli and args.cli[0] == "--" else args.cli
     if not args.prepare_only and not cli:
         parser.error("pass the Podish CLI invocation after --")
@@ -313,8 +324,10 @@ def main():
         env["PODISH_DIRECT_VULKAN_HAL"] = "1"
         env["PODISH_DIRECT_VULKAN_NATIVE_BUFFER"] = "1"
         boot.append("androidboot.podish_direct_vulkan=1")
-    save = [*run, "--checkpoint-file", str(checkpoint)]
-    restore = [*run, "--restore-checkpoint", str(checkpoint), str(image)]
+    save = [*run, "--vcpus", str(args.vcpus), *(f"-XX:{option}" for option in args.source_cpu_opt),
+            "--checkpoint-file", str(checkpoint)]
+    restore = [*run, "--vcpus", str(restore_vcpus), *(f"-XX:{option}" for option in args.restore_cpu_opt),
+               "--restore-checkpoint", str(checkpoint), str(image)]
     if args.early_boot:
         run_stage(cli, output, "source", [*save, "--checkpoint-after", "0.05", *boot], args.timeout, checkpoint, env)
         before = None
@@ -323,13 +336,22 @@ def main():
                            retry_guest_capture=True)
         if before is None:
             raise AssertionError("Android saved without the pre-checkpoint SurfaceFlinger sample")
+        if before.vcpus != args.vcpus:
+            raise AssertionError(f"Source Android reports {before.vcpus} vCPUs, expected {args.vcpus}")
     with checkpoint.open("rb") as stream:
-        expected_headers = (b"PODISHCP\x06",) if args.compositor else (b"PODISHCP\x04", b"PODISHCP\x05")
+        if args.vcpus > 1:
+            expected_headers = (b"PODISHCP\x07",)
+        else:
+            expected_headers = (b"PODISHCP\x06",) if args.compositor else (b"PODISHCP\x04", b"PODISHCP\x05")
         if stream.read(9) not in expected_headers:
             raise AssertionError("Expected a private Android process-graph checkpoint")
+        if args.vcpus > 1 and int.from_bytes(stream.read(4), "little") != args.vcpus:
+            raise AssertionError("Checkpoint header has the wrong vCPU count")
     if args.early_boot:
         restored = run_stage(cli, output, "before", restore, args.timeout, env=env,
                              require_gpu_frame=bool(args.compositor))
+        if restored.vcpus != restore_vcpus:
+            raise AssertionError(f"Restored Android reports {restored.vcpus} vCPUs, expected {restore_vcpus}")
         if args.compositor:
             validate_renderer(restored, env, args.vulkan_driver)
             print(f"SurfaceFlinger renderer after early-boot restore {restored.graphics}")
@@ -343,6 +365,8 @@ def main():
               f"settings_pid={restored.settings_pid} display={width}x{height} image={checkpoint}")
         return
     after = run_stage(cli, output, "after", restore, args.timeout, env=env, require_gpu_frame=bool(args.compositor))
+    if after.vcpus != restore_vcpus:
+        raise AssertionError(f"Restored Android reports {after.vcpus} vCPUs, expected {restore_vcpus}")
     if before.compositor_pid != after.compositor_pid or before.settings_pid != after.settings_pid:
         raise AssertionError("SurfaceFlinger or Settings PID changed across restore")
     if before.activity == after.activity:

@@ -28,7 +28,21 @@ public sealed class GraphicsSnapshotSemanticsTests
         using var restored = VirtualGpuSyncFile.RestoreSnapshot(runtime.Syscalls, scheduler, record);
         Assert.Equal(0, retirement.Status);
         Assert.Equal(-(int)Errno.EIO, VirtualGpuSyncFile.GetFence(restored)!.Status);
-        Assert.Equal(PollEvents.POLLERR, restored.OpenedInode!.Poll(restored, PollEvents.POLLIN));
+        Assert.Equal(PollEvents.POLLIN, restored.OpenedInode!.Poll(restored, PollEvents.POLLIN));
+    }
+
+    [Fact]
+    public void FailedFenceBecomesReadableWithoutReportingPollError()
+    {
+        using var runtime = KernelRuntime.BootstrapBare(false, null, null, initializeVdso: false);
+        using var scheduler = new KernelScheduler();
+        var fence = new VirtualGpuFence(scheduler);
+        using var file = VirtualGpuSyncFile.CreateFile(runtime.Syscalls, fence);
+        Assert.Equal(0, file.OpenedInode!.Poll(file, PollEvents.POLLIN));
+        fence.Fail();
+        Assert.Equal(PollEvents.POLLIN, file.OpenedInode.Poll(file, PollEvents.POLLIN));
+        Assert.Equal(0, file.OpenedInode.Poll(file, 0));
+        Assert.Equal(-(int)Errno.EIO, fence.Status);
     }
 
     [Theory]
@@ -45,7 +59,7 @@ public sealed class GraphicsSnapshotSemanticsTests
         var restoredFence = VirtualGpuSyncFile.GetFence(restored)!;
         Assert.Equal(completed ? 1 : -(int)Errno.EIO, restoredFence.Status);
         Assert.Equal(completed ? fence.Completion.TimestampNs : 0UL, restoredFence.Completion.TimestampNs);
-        Assert.Equal(completed ? PollEvents.POLLIN : PollEvents.POLLERR,
+        Assert.Equal(PollEvents.POLLIN,
             restored.OpenedInode!.Poll(restored, PollEvents.POLLIN));
         Assert.Throws<InvalidDataException>(() => VirtualGpuSyncFile.RestoreSnapshot(runtime.Syscalls, scheduler, record[..^1]));
     }
@@ -68,7 +82,7 @@ public sealed class GraphicsSnapshotSemanticsTests
         using var second = graph.GetOwnedReference(id);
         Assert.Same(first, second);
         Assert.Equal(-(int)Errno.EIO, VirtualGpuSyncFile.GetFence(first)!.Status);
-        Assert.Equal(PollEvents.POLLERR, first.OpenedInode!.Poll(first, PollEvents.POLLIN));
+        Assert.Equal(PollEvents.POLLIN, first.OpenedInode!.Poll(first, PollEvents.POLLIN));
     }
 
     [Fact]
@@ -263,9 +277,10 @@ public sealed class GraphicsSnapshotSemanticsTests
         Assert.Equal(19U, restored.NextId);
         Assert.True(AngleDevice.CanAllocateId(restored.NextId));
 
+        var drained = new HashSet<uint>();
         int Call(uint op, uint first, uint tid, bool gl, out bool recovered) =>
             AngleDevice.ResolveLostCall(op, first, tid, gl, restored.Contexts, restored.Surfaces,
-                restored.Images, restored.Bindings, out recovered);
+                restored.Images, restored.Bindings, drained, out recovered);
 
         Assert.Equal(-0x300e, Call(PgOp.PG_SWAP, 3, 101, false, out var recovered));
         Assert.False(recovered);
@@ -288,6 +303,34 @@ public sealed class GraphicsSnapshotSemanticsTests
     }
 
     [Fact]
+    public void LostGlesErrorDrainsPerBoundThreadAndRearmsOnCommands()
+    {
+        var contexts = new HashSet<uint> { 1 };
+        var bindings = new HashSet<uint> { 101, 102 };
+        var drained = new HashSet<uint>();
+        int Call(uint op, uint tid, bool gl) => AngleDevice.ResolveLostCall(op, 1, tid, gl,
+            contexts, [], [], bindings, drained, out _);
+
+        Assert.Equal(0x0507, Call(GlesOp.GlGetError, 101, true));
+        Assert.Equal(0, Call(GlesOp.GlGetError, 101, true));
+        Assert.Equal(0x0507, Call(GlesOp.GlGetError, 102, true));
+        Assert.Equal(0, Call(GlesOp.GlGetError, 102, true));
+        Assert.Equal(0, Call(GlesOp.GlClear, 101, true));
+        Assert.Equal(0x0507, Call(GlesOp.GlGetError, 101, true));
+        Assert.Equal(0, Call(GlesOp.GlGetError, 101, true));
+        Assert.Equal(0, Call(PgOp.PG_IMAGE_TEXTURE, 101, false));
+        Assert.Equal(0x0507, Call(GlesOp.GlGetError, 101, true));
+        Assert.Equal(0, Call(PgOp.PG_IMAGE_RENDERBUFFER, 101, false));
+        Assert.Equal(0x0507, Call(GlesOp.GlGetError, 101, true));
+        Assert.Equal(-0x300e, Call(PgOp.PG_MAKE_CURRENT, 101, false));
+        Assert.Equal(0, Call(GlesOp.GlGetError, 101, true));
+        Assert.Equal(0, Call(GlesOp.GlGetError, 999, true));
+        Assert.DoesNotContain(999U, drained);
+        Assert.Equal(new uint[] { 1 }, contexts);
+        Assert.Equal(2, bindings.Count);
+    }
+
+    [Fact]
     public void GlesSnapshotRejectsTruncatedOrReusedIds()
     {
         var valid = GraphicsFileSnapshot.CaptureGles(8, [1], [2], [], [19]);
@@ -305,7 +348,7 @@ public sealed class GraphicsSnapshotSemanticsTests
     {
         var bindings = new HashSet<uint> { 101 };
         Assert.Equal(0, AngleDevice.ResolveLostCall(PgOp.PG_RELEASE_THREAD, 0, 101, true,
-            [], [], [], bindings, out bool recovered));
+            [], [], [], bindings, [], out bool recovered));
         Assert.False(recovered);
         Assert.Contains(101U, bindings);
     }

@@ -1,6 +1,7 @@
 // Actual gralloc.podish HAL using the stock loader for its layout device;
 // import its allocated PGR1 handle on the stock-created app device.
 #include <hardware/gralloc.h>
+#include <linux/sync_file.h>
 #include <poll.h>
 #include <sys/mman.h>
 #ifdef PODISH_VK_STOCK_COLOR_BUFFER
@@ -64,7 +65,10 @@ static int checkpoint_active_present(int retire_fd, int prime_fd) {
     int retirement_status = poll(&retirement, 1, 0);
     result("restored active retirement poll result", retirement_status);
     result("restored active retirement poll revents", retirement.revents);
-    CHECK(retirement_status == 1 && retirement.revents == POLLERR);
+    CHECK(retirement_status == 1 && retirement.revents == POLLIN);
+    struct sync_file_info sync_info = {0};
+    CHECK(ioctl(retire_fd, SYNC_IOC_FILE_INFO, &sync_info) == 0);
+    CHECK(sync_info.status == -EIO);
     struct pollfd prime = {prime_fd, POLLIN, 0};
     CHECK(poll(&prime, 1, 0) == 1 && prime.revents == POLLERR);
     uint64_t sync_flags = 1; // DMA_BUF_SYNC_READ | DMA_BUF_SYNC_START
