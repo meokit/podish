@@ -21,7 +21,7 @@ python3 tests/storage/prepare-alpine.py alpine-minirootfs-3.22.0-aarch64.tar.gz 
   --sha256 74eaa1f80aceb35a69f26a7772cd22848a51921323a32b2ae057b2a4c8188fd5 \
   --probe /tmp/browser-storage-probe
 # In a new disposable directory; use the existing Podish native CLI
-podish import /tmp/alpine-storage-stress.tar localhost/alpine-storage-stress:3.22.0
+podish --root .fiberpod import /tmp/alpine-storage-stress.tar localhost/alpine-storage-stress:3.22.0
 python3 /path/to/worktree/Podish.Browser/scripts/build_image_cache_manifest.py \
   .fiberpod/oci/images/localhost_alpine-storage-stress_3.22.0/image.json
 ```

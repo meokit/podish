@@ -32,7 +32,7 @@ mkdir -p "$build_root/probe-rootfs"
 bash android/build-angle-webgpu-wasm.sh "$build_root" "$wwwroot/angle-webgpu"
 "$ndk_clang" -static -O2 tests/android/angle-webgpu-ioctl-probe.c -o "$build_root/probe-rootfs/init"
 tar -C "$build_root/probe-rootfs" --format ustar -cf "$build_root/probe-rootfs.tar" init
-dotnet "$podish_cli" import "$build_root/probe-rootfs.tar" localhost/angle-webgpu-gles3:dev
+dotnet "$podish_cli" --root .fiberpod import "$build_root/probe-rootfs.tar" localhost/angle-webgpu-gles3:dev
 cp -R .fiberpod/oci/images/localhost_angle-webgpu-gles3_dev "$wwwroot/angle-probe"
 python3 scripts/serve_browserwasm.py --dir "$wwwroot" --port 8081
 ```

@@ -109,7 +109,8 @@ def prepare(rootfs, output, graphics, dotnet, cli):
     volumes = ['hwcomposer.podish.so:/vendor/lib64/hw/hwcomposer.podish.so:ro',
                'egl-host:/vendor/lib64/egl:ro']
     (services / 'volumes.txt').write_text('\n'.join(volumes) + '\n')
-    subprocess.run([str(dotnet), str(cli), 'import', str(rootfs), 'localhost/podish-redroid13:stock'],
+    subprocess.run([str(dotnet), str(cli), '--root', str(state / '.fiberpod'),
+                    'import', str(rootfs), 'localhost/podish-redroid13:stock'],
                    cwd=state, check=True)
     (output / 'fixture-provenance.json').write_text(json.dumps({
         'rootfs_sha256': digest(rootfs), 'artifacts': records,

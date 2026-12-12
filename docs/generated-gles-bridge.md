@@ -224,7 +224,7 @@ mkdir -p "$probe_root"
     -DPODISH_GLES_STATIC_TEST_LOADER -Igraphics/guest/include \
     tests/android/generated-gles-probe.c -o "$probe_root/init"
 tar -C "$probe_root" --format ustar -cf "$probe_root.tar" init
-dotnet "$cli" import "$probe_root.tar" localhost/generated-gles-probe:dev
+dotnet "$cli" --root .fiberpod import "$probe_root.tar" localhost/generated-gles-probe:dev
 cp -R .fiberpod/oci/images/localhost_generated-gles-probe_dev "$wwwroot/generated-gles-probe"
 node tests/android/run-generated-gles-browser.mjs "$wwwroot" generated-gles.png
 ```
@@ -275,7 +275,7 @@ mkdir -p "$client_root"
 "$ndk_clang" -static -O2 -Wall -Wextra -Werror -Igraphics/guest/include \
     tests/android/generated-gles-client-arrays-probe.c -o "$client_root/init"
 tar -C "$client_root" --format ustar -cf "$client_root.tar" init
-dotnet "$cli" import "$client_root.tar" localhost/generated-gles-client:dev
+dotnet "$cli" --root .fiberpod import "$client_root.tar" localhost/generated-gles-client:dev
 cp -R .fiberpod/oci/images/arm64@localhost_generated-gles-client_dev "$wwwroot/generated-gles-client"
 GLES_PROBE_IMAGE=/generated-gles-client/image.json \
 GLES_PROBE_EXPECTED='PASS: GLES2 client arrays and real sparse EBO range on Browser WebGPU' \

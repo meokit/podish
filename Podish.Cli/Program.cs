@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.CommandLine;
+using System.CommandLine.Parsing;
 using System.Text.Json;
 using Fiberish.Core;
 using Fiberish.Core.Net;
@@ -61,7 +62,7 @@ internal class Program
 
     private static async Task<int> InvokeCommandAsync(string[] args)
     {
-        var rootCommand = new RootCommand("Podish.Cli - Podman-like CLI for x86emu");
+        var rootCommand = new RootCommand("Run Linux containers and manage Podish images");
 
         // Global Options
         var logLevelOption = new Option<string>(
@@ -73,6 +74,15 @@ internal class Program
             () => null,
             "Path to a file where Podish.Cli engine logs will be written");
 
+        var rootOption = new Option<string?>(["--root", "--prefix"],
+            "Storage root (default: PODISH_PREFIX, then $HOME/.podish)") { ArgumentHelpName = "directory" };
+        rootOption.AddValidator(result =>
+        {
+            if (string.IsNullOrWhiteSpace(result.GetValueOrDefault<string>()))
+                result.ErrorMessage = "--root requires a non-empty directory.";
+        });
+        CliStorage GetStorage(ParseResult result) => new(result.GetValueForOption(rootOption));
+        rootCommand.AddGlobalOption(rootOption);
         rootCommand.AddGlobalOption(logLevelOption);
         rootCommand.AddGlobalOption(logFileOption);
 
@@ -99,7 +109,11 @@ internal class Program
             "Run with an engine-managed PID 1 reaper (podman --init compatible)");
         var rootfsOption = new Option<string?>(
             new[] { "--rootfs" },
-            "Use a local root filesystem path (Podman-compatible rootfs mode)");
+            "Use a local root filesystem directory")
+        {
+            ArgumentHelpName = "directory",
+            Arity = ArgumentArity.ZeroOrOne
+        };
         var runPlatformOption = new Option<string?>("--platform", "Select the image platform (linux/386 or linux/arm64)");
         var fsBackendOption = new Option<string?>(
             new[] { "--fs-backend" },
@@ -120,7 +134,7 @@ internal class Program
         var virtualCpusOption = new Option<int>("--vcpus", () => 1,
             "Number of guest virtual CPUs (requires SMP support for the guest architecture for more than one)");
         var cpuOptions = new Option<string[]>(CpuOption,
-            "Pass Name=Value to libfibercpu. Repeat as needed, or use -XX:Name=Value.")
+            "Pass Name=Value to libfibercpu. Repeat for each setting.")
         {
             ArgumentHelpName = "Name=Value",
             AllowMultipleArgumentsPerToken = false
@@ -152,7 +166,7 @@ internal class Program
             new[] { "--rm" },
             "Automatically remove the container when it exits");
         var hostnameOption = new Option<string?>(
-            new[] { "--hostname", "-h" },
+            new[] { "--hostname" },
             "Set the container hostname (defaults to --name, then short container id)");
         var networkOption = new Option<string>(
             new[] { "--network" },
@@ -195,13 +209,12 @@ internal class Program
             "--fbdev-size",
             () => "640x480",
             "Guest framebuffer size as WIDTHxHEIGHT");
-        var runArgsArgument = new Argument<string[]>(
-            "run-args",
-            () => Array.Empty<string>(),
-            "IMAGE [COMMAND [ARG...]] (or COMMAND [ARG...] with --rootfs)")
+        var runImageArgument = new Argument<string?>("image",
+            "Image to run, followed by optional guest command and arguments")
         {
-            Arity = ArgumentArity.ZeroOrMore
+            Arity = ArgumentArity.ZeroOrOne
         };
+        string[] guestArgs = [];
 
         runCommand.AddOption(volumeOption);
         runCommand.AddOption(interactiveOption);
@@ -240,7 +253,7 @@ internal class Program
         runCommand.AddOption(androidBinderOption);
         runCommand.AddOption(compositorLibraryOption);
         runCommand.AddOption(fbdevSizeOption);
-        runCommand.AddArgument(runArgsArgument);
+        runCommand.AddArgument(runImageArgument);
 
         runCommand.SetHandler(async context =>
         {
@@ -284,8 +297,28 @@ internal class Program
                 return;
             }
 
-            var runArgs = context.ParseResult.GetValueForArgument(runArgsArgument) ?? Array.Empty<string>();
-            var useRootfs = !string.IsNullOrWhiteSpace(rootfs);
+            var image = context.ParseResult.GetValueForArgument(runImageArgument);
+            var useRootfs = context.ParseResult.FindResultFor(rootfsOption) != null;
+            if (useRootfs)
+            {
+                rootfs ??= image;
+                if (string.IsNullOrWhiteSpace(rootfs))
+                {
+                    Console.Error.WriteLine("[Podish.Cli] --rootfs requires a directory");
+                    context.ExitCode = 125;
+                    return;
+                }
+
+                rootfs = Path.GetFullPath(rootfs);
+                image = null;
+            }
+            else if (string.IsNullOrWhiteSpace(image))
+            {
+                Console.Error.WriteLine("[Podish.Cli] image is required unless --rootfs is set");
+                context.ExitCode = 125;
+                return;
+            }
+
             var platform = context.ParseResult.GetValueForOption(runPlatformOption);
             if (!OciPullService.TryParsePlatform(platform, out _) || (useRootfs && platform != null))
             {
@@ -299,30 +332,10 @@ internal class Program
                 context.ExitCode = 125;
                 return;
             }
-            string? image = null;
-            string? exe = null;
-            var exeArgs = Array.Empty<string>();
-
-            if (useRootfs)
-            {
-                if (runArgs.Length > 0)
-                {
-                    exe = runArgs[0];
-                    exeArgs = runArgs.Skip(1).ToArray();
-                }
-            }
-            else
-            {
-                if (runArgs.Length > 0)
-                {
-                    image = runArgs[0];
-                    if (runArgs.Length > 1)
-                    {
-                        exe = runArgs[1];
-                        exeArgs = runArgs.Skip(2).ToArray();
-                    }
-                }
-            }
+            if (image != null && File.Exists(Path.Combine(image, "image.json")))
+                image = Path.GetFullPath(image);
+            var exe = guestArgs.FirstOrDefault();
+            var exeArgs = guestArgs.Skip(1).ToArray();
 
             long? memoryQuotaBytes = null;
             var virtualCpuCount = context.ParseResult.GetValueForOption(virtualCpusOption);
@@ -366,15 +379,10 @@ internal class Program
                 return;
             }
 
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var imagesDir = Path.Combine(fiberpodDir, "images");
-            var ociStoreImagesDir = Path.Combine(fiberpodDir, "oci", "images");
-            var logsDir = Path.Combine(fiberpodDir, "logs");
-            var containersDir = Path.Combine(fiberpodDir, "containers");
-            Directory.CreateDirectory(imagesDir);
-            Directory.CreateDirectory(ociStoreImagesDir);
-            Directory.CreateDirectory(logsDir);
-            Directory.CreateDirectory(containersDir);
+            var storage = GetStorage(context.ParseResult);
+            var ociStoreImagesDir = storage.OciImages;
+            var logsDir = storage.Logs;
+            var containersDir = storage.Containers;
 
             if (!TryParsePodmanLogLevel(logLevelRaw, out var logLevel))
             {
@@ -452,28 +460,18 @@ internal class Program
             var containerId = Guid.NewGuid().ToString("N")[..12];
             var hostname = ResolveContainerHostname(explicitHostname, containerName, containerId);
             var containerDir = Path.Combine(containersDir, containerId);
-            Directory.CreateDirectory(containerDir);
-            var eventStore = new ContainerEventStore(Path.Combine(fiberpodDir, "events.jsonl"));
+            var eventStore = new ContainerEventStore(storage.Events);
 
             var imageRef = image ?? rootfs ?? "<unknown>";
             var rootfsPath = rootfs ?? image ?? string.Empty;
-            var safeImageName = OciPullService.GetImageCacheName(imageRef, platform);
-            var ociStoreDir = Path.Combine(ociStoreImagesDir, safeImageName);
-
-            if (!useRootfs)
+            if (image != null)
             {
-                if (string.IsNullOrWhiteSpace(image))
-                {
-                    Console.Error.WriteLine("[Podish.Cli] image is required unless --rootfs is set");
-                    context.ExitCode = 125;
-                    return;
-                }
-
-                if (!Directory.Exists(rootfsPath) && Directory.Exists(ociStoreDir))
+                var ociStoreDir = GetImageStoreDirectory(ociStoreImagesDir, image, platform);
+                if (!File.Exists(Path.Combine(rootfsPath, "image.json")) && File.Exists(Path.Combine(ociStoreDir, "image.json")))
                 {
                     rootfsPath = ociStoreDir;
                 }
-                else if (!Directory.Exists(rootfsPath))
+                else if (!File.Exists(Path.Combine(rootfsPath, "image.json")))
                 {
                     Console.Error.WriteLine($"[Podish.Cli] Unable to find image '{image}' locally");
                     Console.Error.WriteLine($"[Podish.Cli] Trying to pull {image}...");
@@ -665,7 +663,7 @@ internal class Program
             var logFile = context.ParseResult.GetValueForOption(logFileOption);
             var guestStatsExportDir = context.ParseResult.GetValueForOption(guestStatsExportDirOption);
             var startStrace = context.ParseResult.GetValueForOption(startStraceOption);
-            var startArgs = context.ParseResult.GetValueForArgument(startArgsArgument) ?? Array.Empty<string>();
+            var startArgs = guestArgs;
             var hasEntrypointOverride = startArgs.Length > 0;
             string? exeOverride = null;
             string[] exeArgsOverride = Array.Empty<string>();
@@ -675,15 +673,10 @@ internal class Program
                 exeArgsOverride = startArgs.Skip(1).ToArray();
             }
 
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var imagesDir = Path.Combine(fiberpodDir, "images");
-            var ociStoreImagesDir = Path.Combine(fiberpodDir, "oci", "images");
-            var logsDir = Path.Combine(fiberpodDir, "logs");
-            var containersDir = Path.Combine(fiberpodDir, "containers");
-            Directory.CreateDirectory(imagesDir);
-            Directory.CreateDirectory(ociStoreImagesDir);
-            Directory.CreateDirectory(logsDir);
-            Directory.CreateDirectory(containersDir);
+            var storage = GetStorage(context.ParseResult);
+            var ociStoreImagesDir = storage.OciImages;
+            var logsDir = storage.Logs;
+            var containersDir = storage.Containers;
 
             if (!TryParsePodmanLogLevel(logLevelRaw, out var logLevel))
             {
@@ -741,9 +734,7 @@ internal class Program
             }
             var imageRef = metadata.Image ?? spec.Image ?? spec.Rootfs ?? "<unknown>";
             var rootfsPath = spec.Rootfs ?? spec.Image ?? string.Empty;
-            var safeImageName = OciPullService.GetImageCacheName(imageRef, spec.ImagePlatform);
-            var ociStoreDir = Path.Combine(ociStoreImagesDir, safeImageName);
-            var eventStore = new ContainerEventStore(Path.Combine(fiberpodDir, "events.jsonl"));
+            var eventStore = new ContainerEventStore(storage.Events);
 
             if (!useRootfs)
             {
@@ -754,11 +745,12 @@ internal class Program
                     return;
                 }
 
-                if (!Directory.Exists(rootfsPath) && Directory.Exists(ociStoreDir))
+                var ociStoreDir = GetImageStoreDirectory(ociStoreImagesDir, spec.Image, spec.ImagePlatform);
+                if (!File.Exists(Path.Combine(rootfsPath, "image.json")) && File.Exists(Path.Combine(ociStoreDir, "image.json")))
                 {
                     rootfsPath = ociStoreDir;
                 }
-                else if (!Directory.Exists(rootfsPath))
+                else if (!File.Exists(Path.Combine(rootfsPath, "image.json")))
                 {
                     Console.Error.WriteLine($"[Podish.Cli] Unable to find image '{spec.Image}' locally");
                     Console.Error.WriteLine($"[Podish.Cli] Trying to pull {spec.Image}...");
@@ -870,17 +862,25 @@ internal class Program
         // --- Pull Command ---
         var pullCommand = new Command("pull", "Pull an image from a registry");
         var pullImageArgument = new Argument<string>("image", "Image name to pull");
-        var pullStoreOciOption = new Option<bool>(
-            new[] { "--store-oci" },
-            "Store image as OCI blobs + layer indexes (no host filesystem extraction)");
+        var pullStoreOciOption = new Option<bool>("--store-oci", () => true) { IsHidden = true };
+        var pullExtractOption = new Option<bool>("--extract", "Unpack the image to the storage root's images directory");
         var pullPlatformOption = new Option<string?>("--platform", "Select the image platform (linux/386 or linux/arm64)");
         pullCommand.AddArgument(pullImageArgument);
         pullCommand.AddOption(pullStoreOciOption);
+        pullCommand.AddOption(pullExtractOption);
         pullCommand.AddOption(pullPlatformOption);
         pullCommand.SetHandler(async context =>
         {
             var image = context.ParseResult.GetValueForArgument(pullImageArgument);
             var storeOci = context.ParseResult.GetValueForOption(pullStoreOciOption);
+            var extract = context.ParseResult.GetValueForOption(pullExtractOption);
+            if (extract && storeOci && context.ParseResult.FindResultFor(pullStoreOciOption) is { IsImplicit: false })
+            {
+                Console.Error.WriteLine("[Podish.Cli] --extract and --store-oci are mutually exclusive.");
+                context.ExitCode = 125;
+                return;
+            }
+
             var platform = context.ParseResult.GetValueForOption(pullPlatformOption);
             if (!OciPullService.TryParsePlatform(platform, out _))
             {
@@ -891,13 +891,8 @@ internal class Program
             var logLevelRaw = context.ParseResult.GetValueForOption(logLevelOption) ?? "warn";
             var logFile = context.ParseResult.GetValueForOption(logFileOption);
 
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var imagesDir = Path.Combine(fiberpodDir, "images");
-            var logsDir = Path.Combine(fiberpodDir, "logs");
-            var ociStoreImagesDir = Path.Combine(fiberpodDir, "oci", "images");
-            Directory.CreateDirectory(imagesDir);
-            Directory.CreateDirectory(logsDir);
-            Directory.CreateDirectory(ociStoreImagesDir);
+            var storage = GetStorage(context.ParseResult);
+            var logsDir = storage.Logs;
 
             if (!TryParsePodmanLogLevel(logLevelRaw, out var logLevel))
             {
@@ -914,21 +909,21 @@ internal class Program
 
             var pullService = new OciPullService(Logger);
             var safeImageName = OciPullService.GetImageCacheName(image, platform);
-            var outputDir = Path.Combine(imagesDir, safeImageName);
+
 
             try
             {
-                if (storeOci)
+                if (extract || !storeOci)
                 {
-                    var storeDir = Path.Combine(ociStoreImagesDir, safeImageName);
-                    var stored = await pullService.PullAndStoreImageAsync(image, storeDir, platform);
-                    Console.WriteLine(
-                        $"[Podish.Cli] Image {image} stored as OCI layers at {stored.StoreDirectory} ({stored.Layers.Count} layers)");
+                    var outputDir = Path.Combine(storage.ExtractedImages, safeImageName);
+                    await pullService.PullAndExtractImageAsync(image, outputDir, platform);
+                    Console.WriteLine(outputDir);
                 }
                 else
                 {
-                    await pullService.PullAndExtractImageAsync(image, outputDir, platform);
-                    Console.WriteLine($"[Podish.Cli] Image {image} pulled successfully to {outputDir}");
+                    var storeDir = Path.Combine(storage.OciImages, safeImageName);
+                    await pullService.PullAndStoreImageAsync(image, storeDir, platform);
+                    Console.WriteLine(image);
                 }
             }
             catch (Exception ex)
@@ -940,10 +935,8 @@ internal class Program
 
         // --- Save Command ---
         var saveCommand = new Command("save", "Save image(s) to an archive");
-        var saveOutputOption = new Option<string>(
-                new[] { "--output", "-o" },
-                "Write to an archive file")
-            { IsRequired = true };
+        var saveOutputOption = new Option<string?>(["--output", "-o"],
+            "Write the OCI archive to a file (default: stdout)");
         var saveImagesArgument = new Argument<string[]>("images", "Image references")
         {
             Arity = ArgumentArity.OneOrMore
@@ -954,12 +947,11 @@ internal class Program
         {
             var logLevelRaw = context.ParseResult.GetValueForOption(logLevelOption) ?? "warn";
             var logFile = context.ParseResult.GetValueForOption(logFileOption);
-            var output = context.ParseResult.GetValueForOption(saveOutputOption)!;
+            var output = context.ParseResult.GetValueForOption(saveOutputOption);
             var images = context.ParseResult.GetValueForArgument(saveImagesArgument) ?? Array.Empty<string>();
 
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var logsDir = Path.Combine(fiberpodDir, "logs");
-            Directory.CreateDirectory(logsDir);
+            var storage = GetStorage(context.ParseResult);
+            var logsDir = storage.Logs;
             if (!TryParsePodmanLogLevel(logLevelRaw, out var logLevel))
             {
                 Console.Error.WriteLine(
@@ -974,9 +966,17 @@ internal class Program
             using var _logScope = Logging.BeginScope(ProgramLoggerFactory);
             try
             {
-                var svc = new ImageArchiveService(Directory.GetCurrentDirectory());
-                svc.Save(output, images);
-                Console.WriteLine(output);
+                var svc = ImageArchiveService.ForStorageRoot(storage.Root);
+                if (output is null or "-")
+                {
+                    using var stdout = Console.OpenStandardOutput();
+                    svc.Save(stdout, images);
+                }
+                else
+                {
+                    svc.Save(output, images);
+                    Console.WriteLine(output);
+                }
             }
             catch (Exception ex)
             {
@@ -987,20 +987,17 @@ internal class Program
 
         // --- Load Command ---
         var loadCommand = new Command("load", "Load image(s) from an archive");
-        var loadInputOption = new Option<string>(
-                new[] { "--input", "-i" },
-                "Read from archive file")
-            { IsRequired = true };
+        var loadInputOption = new Option<string?>(["--input", "-i"],
+            "Read an OCI archive from a file (default: stdin)");
         loadCommand.AddOption(loadInputOption);
         loadCommand.SetHandler(context =>
         {
             var logLevelRaw = context.ParseResult.GetValueForOption(logLevelOption) ?? "warn";
             var logFile = context.ParseResult.GetValueForOption(logFileOption);
-            var input = context.ParseResult.GetValueForOption(loadInputOption)!;
+            var input = context.ParseResult.GetValueForOption(loadInputOption);
 
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var logsDir = Path.Combine(fiberpodDir, "logs");
-            Directory.CreateDirectory(logsDir);
+            var storage = GetStorage(context.ParseResult);
+            var logsDir = storage.Logs;
             if (!TryParsePodmanLogLevel(logLevelRaw, out var logLevel))
             {
                 Console.Error.WriteLine(
@@ -1015,9 +1012,9 @@ internal class Program
             using var _logScope = Logging.BeginScope(ProgramLoggerFactory);
             try
             {
-                var svc = new ImageArchiveService(Directory.GetCurrentDirectory());
-                var loaded = svc.Load(input);
-                foreach (var image in loaded)
+                var svc = ImageArchiveService.ForStorageRoot(storage.Root);
+                using var archive = input is null or "-" ? Console.OpenStandardInput() : File.OpenRead(input);
+                foreach (var image in svc.Load(archive))
                     Console.WriteLine(image);
             }
             catch (Exception ex)
@@ -1042,9 +1039,8 @@ internal class Program
             var reference = context.ParseResult.GetValueForArgument(importReferenceArgument)
                             ?? "localhost/fiberpod-import:latest";
 
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var logsDir = Path.Combine(fiberpodDir, "logs");
-            Directory.CreateDirectory(logsDir);
+            var storage = GetStorage(context.ParseResult);
+            var logsDir = storage.Logs;
             if (!TryParsePodmanLogLevel(logLevelRaw, out var logLevel))
             {
                 Console.Error.WriteLine(
@@ -1059,7 +1055,7 @@ internal class Program
             using var _logScope = Logging.BeginScope(ProgramLoggerFactory);
             try
             {
-                var svc = new ImageArchiveService(Directory.GetCurrentDirectory());
+                var svc = ImageArchiveService.ForStorageRoot(storage.Root);
                 var image = svc.Import(source, reference);
                 Console.WriteLine(image);
             }
@@ -1075,7 +1071,7 @@ internal class Program
         var exportOutputOption = new Option<string?>(
             new[] { "--output", "-o" },
             "Write to an archive file (default: stdout)");
-        var exportContainerArgument = new Argument<string>("container", "Container ID");
+        var exportContainerArgument = new Argument<string>("container", "Container name or ID");
         exportCommand.AddOption(exportOutputOption);
         exportCommand.AddArgument(exportContainerArgument);
         exportCommand.SetHandler(context =>
@@ -1085,9 +1081,8 @@ internal class Program
             var output = context.ParseResult.GetValueForOption(exportOutputOption);
             var container = context.ParseResult.GetValueForArgument(exportContainerArgument);
 
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var logsDir = Path.Combine(fiberpodDir, "logs");
-            Directory.CreateDirectory(logsDir);
+            var storage = GetStorage(context.ParseResult);
+            var logsDir = storage.Logs;
             if (!TryParsePodmanLogLevel(logLevelRaw, out var logLevel))
             {
                 Console.Error.WriteLine(
@@ -1102,8 +1097,8 @@ internal class Program
             using var _logScope = Logging.BeginScope(ProgramLoggerFactory);
             try
             {
-                var svc = new ImageArchiveService(Directory.GetCurrentDirectory());
-                if (string.IsNullOrWhiteSpace(output))
+                var svc = ImageArchiveService.ForStorageRoot(storage.Root);
+                if (output is null or "-")
                 {
                     using var stdout = Console.OpenStandardOutput();
                     svc.ExportToStream(container, stdout);
@@ -1135,8 +1130,8 @@ internal class Program
         {
             var showAll = context.ParseResult.GetValueForOption(psAllOption);
             var format = context.ParseResult.GetValueForOption(psFormatOption) ?? "table";
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var containersDir = Path.Combine(fiberpodDir, "containers");
+            var storage = GetStorage(context.ParseResult);
+            var containersDir = storage.Containers;
             var rows = PodishContainerMetadataStore.ReadAll(containersDir)
                 .Where(x => showAll || string.Equals(x.State, "running", StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(x => x.UpdatedAt)
@@ -1178,8 +1173,8 @@ internal class Program
         {
             var oldQuery = context.ParseResult.GetValueForArgument(renameOldArgument);
             var newName = context.ParseResult.GetValueForArgument(renameNewArgument);
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var containersDir = Path.Combine(fiberpodDir, "containers");
+            var storage = GetStorage(context.ParseResult);
+            var containersDir = storage.Containers;
 
             if (!PodishContainerMetadataStore.IsValidName(newName))
             {
@@ -1226,9 +1221,9 @@ internal class Program
         {
             var targets = context.ParseResult.GetValueForArgument(rmContainersArgument) ?? Array.Empty<string>();
             var force = context.ParseResult.GetValueForOption(rmForceOption);
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var containersDir = Path.Combine(fiberpodDir, "containers");
-            var eventStore = new ContainerEventStore(Path.Combine(fiberpodDir, "events.jsonl"));
+            var storage = GetStorage(context.ParseResult);
+            var containersDir = storage.Containers;
+            var eventStore = new ContainerEventStore(storage.Events);
 
             foreach (var query in targets)
             {
@@ -1263,8 +1258,8 @@ internal class Program
         var imagesCommand = new Command("images", "List local images");
         imagesCommand.SetHandler(context =>
         {
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var ociStoreImagesDir = Path.Combine(fiberpodDir, "oci", "images");
+            var storage = GetStorage(context.ParseResult);
+            var ociStoreImagesDir = storage.OciImages;
             if (!Directory.Exists(ociStoreImagesDir))
                 return;
 
@@ -1306,16 +1301,12 @@ internal class Program
         imageRmCommand.SetHandler(context =>
         {
             var targets = context.ParseResult.GetValueForArgument(imageRmTargets) ?? Array.Empty<string>();
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var ociStoreImagesDir = Path.Combine(fiberpodDir, "oci", "images");
-            var imagesDir = Path.Combine(fiberpodDir, "images");
+            var storage = GetStorage(context.ParseResult);
+            var ociStoreImagesDir = storage.OciImages;
+            var imagesDir = storage.ExtractedImages;
             foreach (var target in targets)
             {
-                var safe = target.Replace("/", "_").Replace(":", "_");
-                var direct = Path.Combine(ociStoreImagesDir, safe);
-                var matched = Directory.Exists(direct)
-                    ? direct
-                    : FindImageDirectoryByReference(ociStoreImagesDir, target);
+                var matched = FindImageDirectoryByReference(ociStoreImagesDir, target);
                 if (matched == null)
                 {
                     Console.Error.WriteLine($"[Podish.Cli] image not found: {target}");
@@ -1335,7 +1326,7 @@ internal class Program
         // --- Logs Command ---
         var logsCommand = new Command("logs", "Fetch container logs");
         var logsContainerArgument = new Argument<string>("container", "Container name or ID");
-        var logsTimestampsOption = new Option<bool>(new[] { "--timestamps" }, "Show timestamps");
+        var logsTimestampsOption = new Option<bool>(new[] { "--timestamps", "-t" }, "Show timestamps");
         logsCommand.AddArgument(logsContainerArgument);
         logsCommand.AddOption(logsTimestampsOption);
         logsCommand.SetHandler(context =>
@@ -1343,12 +1334,12 @@ internal class Program
             var containerQuery = context.ParseResult.GetValueForArgument(logsContainerArgument);
             var showTimestamps = context.ParseResult.GetValueForOption(logsTimestampsOption);
 
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var containersDir = Path.Combine(fiberpodDir, "containers");
+            var storage = GetStorage(context.ParseResult);
+            var containersDir = storage.Containers;
             var container = PodishContainerMetadataStore.Resolve(containersDir, containerQuery);
             var containerId = container?.ContainerId ?? containerQuery;
-            var logPath = Path.Combine(fiberpodDir, "containers", containerId, "ctr.log");
-            if (!File.Exists(logPath))
+            var logPath = Path.Combine(containersDir, containerId, "ctr.log");
+            if (!PodishContainerMetadataStore.IsValidName(containerId) || !File.Exists(logPath))
             {
                 Console.Error.WriteLine($"[Podish.Cli] log file not found for container {containerQuery}");
                 context.ExitCode = 1;
@@ -1388,8 +1379,8 @@ internal class Program
         {
             var format = context.ParseResult.GetValueForOption(eventsFormatOption) ?? "default";
 
-            var fiberpodDir = Path.Combine(Directory.GetCurrentDirectory(), ".fiberpod");
-            var store = new ContainerEventStore(Path.Combine(fiberpodDir, "events.jsonl"));
+            var storage = GetStorage(context.ParseResult);
+            var store = new ContainerEventStore(storage.Events);
             foreach (var evt in store.ReadAll())
             {
                 if (string.Equals(format, "json", StringComparison.OrdinalIgnoreCase))
@@ -1458,12 +1449,13 @@ internal class Program
                     Console.WriteLine(JsonSerializer.Serialize(runArgs, PodishCliJsonContext.Default.StringArray));
                     return;
                 }
+                var root = GetStorage(context.ParseResult).Root;
                 var level = context.ParseResult.GetValueForOption(logLevelOption) ?? "warn";
                 var logFile = context.ParseResult.GetValueForOption(logFileOption);
                 string[] launchArgs = logFile is null
-                    ? ["--log-level", level, .. runArgs]
-                    : ["--log-level", level, "--log-file", logFile, .. runArgs];
-                context.ExitCode = await rootCommand.InvokeAsync(NormalizeContainerArgsForPodman(launchArgs));
+                    ? ["--root", root, "--log-level", level, .. runArgs]
+                    : ["--root", root, "--log-level", level, "--log-file", logFile, .. runArgs];
+                context.ExitCode = await InvokeCommandAsync(launchArgs);
             }
             catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException)
             {
@@ -1471,7 +1463,11 @@ internal class Program
                 context.ExitCode = 125;
             }
         });
+        var androidCommand = new Command("android", "Manage Android device profiles");
+        AddCommandAlias(androidCommand, "run", androidRunCommand);
+        androidRunCommand.IsHidden = true;
         rootCommand.AddCommand(androidRunCommand);
+        rootCommand.AddCommand(androidCommand);
 
         rootCommand.AddCommand(runCommand);
         rootCommand.AddCommand(startCommand);
@@ -1485,9 +1481,21 @@ internal class Program
         rootCommand.AddCommand(loadCommand);
         rootCommand.AddCommand(importCommand);
         rootCommand.AddCommand(exportCommand);
+
+        var containerCommand = new Command("container", "Manage containers");
+        foreach (var command in new[] { runCommand, startCommand, rmCommand, renameCommand, exportCommand, logsCommand })
+            AddCommandAlias(containerCommand, command.Name, command);
+        AddCommandAlias(containerCommand, "ls", psCommand, "list", "ps");
+        rootCommand.AddCommand(containerCommand);
+
+        foreach (var command in new[] { pullCommand, saveCommand, loadCommand, importCommand })
+            AddCommandAlias(imageCommand, command.Name, command);
+        AddCommandAlias(imageCommand, "ls", imagesCommand, "list");
+        AddCommandAlias(rootCommand, "rmi", imageRmCommand);
+
         var volumeExportCommand = new Command("data-export", "Export a stopped native data volume as tar");
         var volumeStoreArgument = new Argument<string>("data-store", "Absolute native data volume directory");
-        var volumeOutputOption = new Option<string>("--output", "Output .tar/.tar.gz/.tgz archive (must not exist)")
+        var volumeOutputOption = new Option<string>(["--output", "-o"], "Output .tar/.tar.gz/.tgz archive (must not exist)")
         {
             IsRequired = true
         };
@@ -1508,13 +1516,35 @@ internal class Program
                 context.ExitCode = 1;
             }
         });
+        var volumeCommand = new Command("volume", "Manage Podish data volumes");
+        AddCommandAlias(volumeCommand, "export", volumeExportCommand);
+        volumeExportCommand.IsHidden = true;
         rootCommand.AddCommand(volumeExportCommand);
+        rootCommand.AddCommand(volumeCommand);
 
         rootCommand.AddCommand(logsCommand);
         rootCommand.AddCommand(eventsCommand);
 
-        var normalizedArgs = NormalizeContainerArgsForPodman(args);
-        return await rootCommand.InvokeAsync(normalizedArgs);
+        var hostArgs = SplitGuestArguments(rootCommand, args, out guestArgs, out var unknownOption);
+        if (unknownOption != null)
+        {
+            Console.Error.WriteLine($"[Podish.Cli] unknown option: {unknownOption}");
+            return 125;
+        }
+
+        return await rootCommand.InvokeAsync(hostArgs);
+    }
+
+    private static void AddCommandAlias(Command parent, string name, Command source, params string[] aliases)
+    {
+        var command = new Command(name, source.Description) { Handler = source.Handler };
+        foreach (var argument in source.Arguments)
+            command.AddArgument(argument);
+        foreach (var option in source.Options.Where(option => option.Parents.Contains(source)))
+            command.AddOption(option);
+        foreach (var alias in aliases)
+            command.AddAlias(alias);
+        parent.AddCommand(command);
     }
 
     private static void SetupLogging(LogLevel logLevel, string? logFile)
@@ -1535,160 +1565,183 @@ internal class Program
         Logger = ProgramLoggerFactory.CreateLogger<Program>();
     }
 
-    private static string[] NormalizeContainerArgsForPodman(string[] args)
+    private static string[] SplitGuestArguments(Command root, string[] args,
+        out string[] guestArgs, out string? unknownOption)
     {
-        // Skip root options before locating the host subcommand. The guest
-        // argv may itself contain "run", "start", or JVM options.
-        var commandIndex = 0;
-        while (commandIndex < args.Length)
+        guestArgs = [];
+        unknownOption = null;
+        var command = root;
+        var index = 0;
+        while (index < args.Length)
         {
-            var token = args[commandIndex];
-            if (token is "-l" or "--log-level" or "--log-file")
-                commandIndex += 2;
-            else if (token.StartsWith("--log-level=", StringComparison.Ordinal) ||
-                     token.StartsWith("--log-file=", StringComparison.Ordinal))
-                commandIndex++;
-            else
-                break;
-        }
-
-        if (commandIndex >= args.Length || args[commandIndex] is not ("run" or "start"))
-            return args;
-        var isStart = args[commandIndex] == "start";
-        var explicitSeparator = Array.IndexOf(args, "--", commandIndex + 1);
-        var normalized = args;
-
-        var optionsWithValue = new HashSet<string>(StringComparer.Ordinal)
-        {
-            "-l",
-            "--log-level",
-            "--log-file",
-            "-v",
-            "--volume",
-            "-m",
-            "--memory",
-            "--vcpus",
-            "--fs-backend",
-            "--data-volume",
-            "--data-volume-format",
-            "--data-quota-bytes",
-            "--tmpfs",
-            CpuOption,
-            "-e",
-            "--env",
-            "-u",
-            "--user",
-            "--dns",
-            "--log-driver",
-            "--rootfs",
-            "--platform",
-            "--name",
-            "--hostname",
-            "--network",
-            "-p",
-            "--publish",
-            "--guest-stats-dir",
-            "--wayland-desktop-size",
-            "--wayland-theme",
-            "--fbdev-size",
-            "--compositor"
-        };
-        var optionsNoValue = new HashSet<string>(StringComparer.Ordinal)
-        {
-            "-i",
-            "--interactive",
-            "-t",
-            "--tty",
-            "-s",
-            "--strace",
-            "--rm",
-            "--init",
-            "--pulse-server",
-            "--virt-pulse",
-            "--wayland-server",
-            "--virt-wayland",
-            "--fbdev",
-            "--gles",
-            "--kmsdrm",
-            "--kmsdrm-devices-only",
-            "--android-binder"
-        };
-
-        var hasRootfs = false;
-        var foundContainer = false;
-        for (var i = commandIndex + 1; i < args.Length; i++)
-        {
-            var token = args[i];
-            if (token == "--")
-                return normalized;
-
-            var equals = token.IndexOf('=');
-            var name = equals < 0 ? token : token[..equals];
-            if (token.StartsWith("-XX:", StringComparison.Ordinal))
+            var token = args[index++];
+            var name = token.Split('=', 2)[0];
+            var option = root.Options.FirstOrDefault(option => option.HasAlias(name));
+            if (option != null)
             {
-                if (ReferenceEquals(normalized, args))
-                    normalized = (string[])args.Clone();
-                normalized[i] = CpuOption + "=" + token[4..];
+                if (name == token)
+                    index++;
                 continue;
             }
 
-            // Legacy CLI shorthands. New native options use the generic channel.
-            var legacyName = name switch
+            var subcommand = command.Subcommands.FirstOrDefault(child => child.HasAlias(token));
+            if (subcommand == null)
+                return args;
+            command = subcommand;
+            if (command.Subcommands.Count == 0)
+                break;
+        }
+
+        if (command.Name is not ("run" or "start") || !command.Arguments.Any())
+            return args;
+
+        var options = command.Options.Concat(root.Options)
+            .SelectMany(option => option.Aliases.Select(alias => (alias, option)))
+            .DistinctBy(pair => pair.alias)
+            .ToDictionary(pair => pair.alias, pair => pair.option, StringComparer.Ordinal);
+        var hostArgs = new List<string>(args.Take(index));
+        var rootfs = false;
+        var startContainerFound = false;
+        for (; index < args.Length; index++)
+        {
+            var token = args[index];
+            var equals = token.IndexOf('=');
+            var name = equals < 0 ? token : token[..equals];
+
+            if (token.StartsWith("-XX:", StringComparison.Ordinal))
+            {
+                hostArgs.Add(CpuOption + "=" + token[4..]);
+                continue;
+            }
+
+            // Translate the CPU shorthands used by older launch scripts.
+            var legacyCpuName = name switch
             {
                 "--block-cache-size" => "BlockCacheSize",
                 "--jit-arena-size" => "JitArenaSize",
                 _ => null
             };
-            if (legacyName is not null)
+            if (legacyCpuName != null)
             {
-                if (ReferenceEquals(normalized, args))
-                    normalized = (string[])args.Clone();
-                if (equals >= 0)
-                    normalized[i] = CpuOption + "=" + legacyName + token[equals..];
-                else
+                if (equals < 0 && (index + 1 >= args.Length || args[index + 1] == "--"))
                 {
-                    normalized[i] = CpuOption;
-                    if (++i < args.Length)
-                        normalized[i] = legacyName + "=" + args[i];
+                    hostArgs.Add(CpuOption);
+                    break;
                 }
+
+                var value = equals < 0 ? args[++index] : token[(equals + 1)..];
+                hostArgs.Add($"{CpuOption}={legacyCpuName}={value}");
                 continue;
             }
-            if (optionsWithValue.Contains(name))
+
+            if (options.TryGetValue(name, out var option))
             {
-                hasRootfs |= name == "--rootfs";
-                if (equals < 0)
-                    i++;
+                hostArgs.Add(token);
+                if (name == "--rootfs")
+                {
+                    // Accept --rootfs as a switch before other options, as well
+                    // as the original --rootfs DIRECTORY / --rootfs=DIRECTORY forms.
+                    if (equals < 0 && (index + 1 >= args.Length || args[index + 1].StartsWith('-')))
+                        continue;
+                    rootfs = true;
+                }
+
+                if (equals < 0 && index + 1 < args.Length &&
+                    (option.ValueType != typeof(bool) || bool.TryParse(args[index + 1], out _)))
+                    hostArgs.Add(args[++index]);
                 continue;
             }
 
-            if (optionsNoValue.Contains(name) ||
-                (equals < 0 && token.Length > 2 && token[0] == '-' &&
-                 token[1..].All(ch => ch is 'i' or 't' or 's')))
-                continue;
-
-            if (token.StartsWith("-", StringComparison.Ordinal))
-                return normalized;
-
-            if (isStart && !foundContainer)
+            if (token == "--")
             {
-                foundContainer = true;
+                index++;
+                if (!rootfs && !startContainerFound && index < args.Length)
+                {
+                    hostArgs.Add("--");
+                    hostArgs.Add(args[index++]);
+                }
+
+                guestArgs = args[index..];
+                break;
+            }
+
+            if (token.StartsWith('-'))
+            {
+                if (token is "--help" or "-h" or "-?")
+                    return hostArgs.Append(token).ToArray();
+
+                // Keep POSIX short option bundles, including a value attached
+                // to the last option. Let System.CommandLine parse the bundle.
+                var shortOption = ShortOptionWithValue(name, options, out var isBundle);
+                if (!isBundle)
+                {
+                    unknownOption = token;
+                    return args;
+                }
+
+                hostArgs.Add(token);
+                if (shortOption && equals < 0 && index + 1 < args.Length)
+                    hostArgs.Add(args[++index]);
                 continue;
             }
 
-            var passThroughStart = isStart || hasRootfs ? i : i + 1;
-            // Honor a separator before the command or immediately after its
-            // name. A later separator is part of the guest arguments.
-            if (passThroughStart >= args.Length || explicitSeparator == passThroughStart ||
-                explicitSeparator == passThroughStart + 1)
-                return normalized;
-            var rewritten = new List<string>(args.Length + 1);
-            rewritten.AddRange(normalized.Take(passThroughStart));
-            rewritten.Add("--");
-            rewritten.AddRange(normalized.Skip(passThroughStart));
-            return rewritten.ToArray();
+            if (command.Name == "start" && !startContainerFound)
+            {
+                startContainerFound = true;
+                hostArgs.Add(token);
+                continue;
+            }
+
+            // With a valued --rootfs or after the container name in start,
+            // this positional is already the guest command.
+            if (!rootfs && !startContainerFound)
+            {
+                hostArgs.Add(token);
+                index++;
+                if (index < args.Length && args[index] == "--")
+                    index++;
+            }
+
+            guestArgs = args[index..];
+            break;
+        }
+        return hostArgs.ToArray();
+    }
+
+    private static bool ShortOptionWithValue(string name, IReadOnlyDictionary<string, Option> options,
+        out bool isBundle)
+    {
+        isBundle = false;
+        if (name.Length <= 2 || name[1] == '-')
+            return false;
+
+        for (var index = 1; index < name.Length; index++)
+        {
+            if (!options.TryGetValue($"-{name[index]}", out var option))
+                return false;
+            if (option.ValueType != typeof(bool))
+            {
+                isBundle = true;
+                return index == name.Length - 1;
+            }
         }
 
-        return normalized;
+        isBundle = true;
+        return false;
+    }
+
+    private static string GetImageStoreDirectory(string imagesDir, string image, string? platform)
+    {
+        var store = Path.Combine(imagesDir, OciPullService.GetImageCacheName(image, platform));
+        if (platform == null && !File.Exists(Path.Combine(store, "image.json")))
+        {
+            var defaultPlatformStore = Path.Combine(imagesDir,
+                OciPullService.GetImageCacheName(image, OciPullService.DefaultArchitecture));
+            if (File.Exists(Path.Combine(defaultPlatformStore, "image.json")))
+                return defaultPlatformStore;
+        }
+
+        return store;
     }
 
     private static (string Repository, string Tag) SplitImageReference(string imageRef)
@@ -1716,7 +1769,8 @@ internal class Program
             {
                 var image = JsonSerializer.Deserialize(File.ReadAllText(imagePath),
                     PodishCliJsonContext.Default.OciStoredImage);
-                if (image != null && string.Equals(image.ImageReference, imageRef, StringComparison.Ordinal))
+                if (image != null && (string.Equals(image.ImageReference, imageRef, StringComparison.Ordinal) ||
+                                      string.Equals(Path.GetFileName(dir), imageRef, StringComparison.Ordinal)))
                     return dir;
             }
             catch

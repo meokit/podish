@@ -29,5 +29,5 @@ touch "$root/vendor/lib64/egl/libGLES_podish_thunks.so" # embedded actual ELF ov
     "$glue/libGLES_podish_webgpu.so" "$glue/libGLES_podish_thunks.so" \
     -Wl,-rpath,/vendor/lib64/egl -llog -ldl -o "$root/init"
 tar -C "$root" --format ustar -cf "$scratch/root.tar" apex system vendor init
-(cd "$scratch"; "${DOTNET:-dotnet}" "$cli" import "$scratch/root.tar" localhost/generated-gles-window:dev)
+(cd "$scratch"; "${DOTNET:-dotnet}" "$cli" --root "$scratch/.fiberpod" import "$scratch/root.tar" localhost/generated-gles-window:dev)
 printf 'OCI fixture: %s\n' "$scratch/.fiberpod/oci/images/arm64@localhost_generated-gles-window_dev"

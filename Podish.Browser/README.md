@@ -80,7 +80,7 @@ See [product design](../docs/android-emulator-product.md) and
 Use the [Android 13 arm64 image](../android/README.md) with `hwcomposer.podish.so`
 at `/vendor/lib64/hw/hwcomposer.podish.so`. The [HWC build instructions](../android/README.md#present-android-in-the-cli-window)
 produce this library. Add it to the rootfs before importing the tar with
-`Podish.Cli import rootfs.tar localhost/podish-android13:browser`.
+`Podish.Cli --root .fiberpod import rootfs.tar localhost/podish-android13:browser`.
 
 For a smaller ReDroid 13 image for standalone games, run
 `python3 android/trim-browser-rootfs.py rootfs.tar rootfs-browser-lite.tar`

@@ -1,7 +1,7 @@
 # Andish for Apple silicon
 
 Andish is an independent Android 13 emulator app, not the Debian desktop
-`PodishApp`. It packages the existing `Podish.Cli android-run` runtime with
+`PodishApp`. It packages the existing `Podish.Cli android run` runtime with
 the portable device profile, physical Android Native tarfs image, SDL,
 SkiaSharp, HarfBuzz, and ANGLE (Metal presentation). The guest still uses
 its own software EGL and Wayland HWC. No .NET installation, Homebrew
@@ -38,7 +38,7 @@ The package step verifies the ARM64 slice and host link dependencies of
 each Mach-O, checks the copied image, builds the native launcher, signs
 all nested binaries and the app, and runs `Andish --preflight`. This
 preflight uses only system PATH, loads the actual bundled dylibs, and
-runs the real CLI's `android-run --dry-run --check-runtime`, which
+runs the real CLI's `android run --dry-run --check-runtime`, which
 configures the CPU profile through the native options parser (including
 the required JIT). The packager then verifies the DMG checksum, mounts it
 read-only, verifies the app's signature and install alias, and repeats

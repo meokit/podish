@@ -194,11 +194,12 @@ int main(int argc, const char *argv[])
         NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
         if (!support) return fail(@"Cannot find the user Application Support directory.", gui);
         NSString *state = stateOverride ?: [support stringByAppendingPathComponent:fixture ? @"Andish Fixture" : @"Andish"];
+        NSString *runtimeRoot = [state stringByAppendingPathComponent:@".fiberpod"];
         NSString *data = [state stringByAppendingPathComponent:@"data"];
         NSString *logs = [state stringByAppendingPathComponent:@"logs"];
         NSString *engineLog = [logs stringByAppendingPathComponent:@"engine.log"];
         NSString *volume = [data stringByAppendingString:@":/data"];
-        NSArray<NSString *> *run = @[runtime, @"android-run", @"--config", profile,
+        NSArray<NSString *> *run = @[runtime, @"--root", runtimeRoot, @"android", @"run", @"--config", profile,
                                      @"--image", image, @"--data-volume", volume,
                                      @"--log-level", @"info", @"--log-file", engineLog];
 
@@ -233,7 +234,7 @@ int main(int argc, const char *argv[])
                 close(lockfd);
                 return error ? fail(error.localizedDescription, YES) : 0;
             }
-            run = @[runtime, @"android-run", @"--config", savedProfile,
+            run = @[runtime, @"--root", runtimeRoot, @"android", @"run", @"--config", savedProfile,
                     @"--image", image, @"--data-volume", volume,
                     @"--log-level", @"info", @"--log-file", engineLog];
             setenv("PODISH_WAYLAND_IMMERSIVE", "1", 1);

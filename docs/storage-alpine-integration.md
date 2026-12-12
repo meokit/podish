@@ -94,7 +94,7 @@ podish run --rm --fs-backend layerfs \
   --data-volume-format persistentfs --data-quota-bytes 67108864 \
   --tmpfs /tmp --tmpfs /run IMAGE /bin/sh
 # Exit, then run again with the same directory and a new quota if desired.
-podish data-export /absolute/device-volume --output /absolute/backup.tar.gz
+podish volume export /absolute/device-volume --output /absolute/backup.tar.gz
 ```
 
 Optional `--volume /host/shared:/mnt/share[:ro]` is a separate native hostfs

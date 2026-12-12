@@ -64,7 +64,7 @@ podman export "$CONTAINER_NAME" > "$TEMP_TAR"
 
 echo "==> Importing rootfs into local Podish OCI store..."
 pushd "$REPO_ROOT" > /dev/null
-dotnet run --project "$REPO_ROOT/Podish.Cli/Podish.Cli.csproj" -- import "$TEMP_TAR" "$IMAGE_REF"
+dotnet run --project "$REPO_ROOT/Podish.Cli/Podish.Cli.csproj" -- --root "$REPO_ROOT/.fiberpod" import "$TEMP_TAR" "$IMAGE_REF"
 popd > /dev/null
 
 STORE_DIR="$REPO_ROOT/.fiberpod/oci/images/$SAFE_IMAGE_NAME"

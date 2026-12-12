@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -47,7 +48,8 @@ def run(cli, args, fixture, vcpus, artifact):
     observations = []
     cpu_start = BENCHMARK_TOOLS["host_cpu_start"]()
     started = time.monotonic_ns()
-    with subprocess.Popen(command, cwd=args.store, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    env = dict(os.environ, PODISH_PREFIX=str(args.store.resolve() / ".fiberpod"))
+    with subprocess.Popen(command, cwd=args.store, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, encoding="utf-8", errors="replace") as process:
         def observe():
             with artifact.open("w", encoding="utf-8", buffering=1) as log:

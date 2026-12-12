@@ -241,7 +241,7 @@ def podish_command(cli, fs_backend, work, binaries, env, executable, image_ref=N
     if fs_backend in IMAGE_BACKENDS:
         if image_ref is None:
             raise ValueError("Image backend requires an imported image")
-        command.extend(["--fs-backend", fs_backend, image_ref])
+        command.extend(["--fs-backend", fs_backend])
     else:
         root = work / "rootfs"
         for directory in ("opt/ltp/testcases/bin", "tmp", "dev", "proc", "etc", "run"):
@@ -254,6 +254,8 @@ def podish_command(cli, fs_backend, work, binaries, env, executable, image_ref=N
         command.append("--strace")
     for key, value in env.items():
         command.extend(["--env", f"{key}={value}"])
+    if fs_backend in IMAGE_BACKENDS:
+        command.append(image_ref)
     command.append(executable)
     return command
 
@@ -413,6 +415,7 @@ def main():
     if args.backend == "podish" and fs_backend in IMAGE_BACKENDS:
         image_work = run_dir / "image-store"
         image_work.mkdir()
+        base_env["PODISH_PREFIX"] = str(image_work / "store")
         image_root = run_dir / "image-root"
         for directory in ("opt/ltp/testcases/bin", "tmp", "dev", "proc", "etc", "run",
                           "bin", "sbin", "usr/bin", "usr/sbin", "root", "home",

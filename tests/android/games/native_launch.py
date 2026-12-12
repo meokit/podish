@@ -103,7 +103,8 @@ def command(cli, trial, volumes, compositor, direct_vulkan=False, fs_backend="ov
     if fs_backend not in ("overlay-tmpfs", "overlay-silkfs"):
         raise ValueError("Unsupported disposable overlay backend")
     quota = memory_mib(fs_backend, memory_override)
-    return [str(cli), "--log-level", "info", "--log-file", str(trial/"engine.log"),
+    return [str(cli), "--root", str(trial.parent / "android-state/.fiberpod"),
+            "--log-level", "info", "--log-file", str(trial/"engine.log"),
             "run", "--rm", "--android-binder", "--network", "private",
             *(["--memory", f"{quota}M"] if quota is not None else []),
             "--fs-backend", fs_backend, "--cpu-opt", "JitMode=exact", "--gles",

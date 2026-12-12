@@ -22,6 +22,7 @@ $Cli = (Resolve-Path $Cli).Path
 if ($RootfsTar -ne "") { $RootfsTar = (Resolve-Path $RootfsTar).Path }
 $work = Join-Path $repo ("artifacts\verification\node-" + [guid]::NewGuid().ToString("N"))
 $env:DOTNET_ROLL_FORWARD = "LatestMajor"
+$env:PODISH_PREFIX = Join-Path $repo ".fiberpod"
 
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
@@ -47,7 +48,6 @@ function Invoke-Repro {
     $started = Get-Date
     # ProcessStartInfo.Arguments is a command line on Windows PowerShell 5, so quote each argument.
     $quoted = $arguments | ForEach-Object { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }
-    # Podish stores images relative to the working directory; use the SAME worktree for import/run.
     # Start-Process -PassThru can lose ExitCode after WaitForExit on Windows PowerShell 5.
     # Own the process handle and drain both pipes asynchronously to preserve the REAL exit code.
     $info = New-Object System.Diagnostics.ProcessStartInfo
