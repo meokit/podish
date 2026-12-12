@@ -88,3 +88,23 @@ alongside syscall, MMU transfer, memory and Android device policy tests
 The dual AArch64/i386 SMP build also passed all 18 selected SMP/cache tests,
 including charging and retiring the distinct engine-private arenas of
 threads sharing an address space.
+
+## Warm WebGPU boot, 64 versus 128 MiB per address space
+
+Two paired M5 Max / Chrome 158 runs cloned the same Browser data and warm
+OPFS image cache. A diagnostic launch witness confirmed the address-space
+budget in each run. The global budget stayed at 384 MiB and the image
+network byte count was zero. The test order was 64, 128, 128, 64 MiB.
+
+| Pair | First WebGPU frame 64 / 128 MiB | Init boot-completed action 64 / 128 MiB |
+| --- | ---: | ---: |
+| 1 | 87.256 / 89.609 s | 101.575 / 103.905 s |
+| 2 | 81.991 / 82.359 s | 95.773 / 95.407 s |
+
+The 64 MiB runs each flushed one address space at T+76–80 s. The 128 MiB
+runs had zero local flushes in the observation window. Global reclamation
+through the post-boot stop increased from one event to two per run. The
+larger budget increased the maximum sampled renderer RSS through init by
+about 151 MiB in the first pair and 40 MiB in the second. The init timing
+changes differed in direction and the 64 MiB policy remains the baseline.
+Evidence is in `artifacts/aarch64-linked-boot-investigation/budget-summary.json`.

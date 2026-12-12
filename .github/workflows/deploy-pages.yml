@@ -85,6 +85,9 @@ jobs:
       - name: Setup pinned .NET SDK
         run: python3 scripts/ci/install-dotnet.py
 
+      - name: Install build dependencies
+        run: brew install cmake ninja
+
       # The Netstack archive is compiled during publish and refuses any rustc
       # other than the qualified one, so pin it here instead of inheriting the
       # runner's default.
@@ -106,7 +109,7 @@ jobs:
         run: |
           python3 Podish.Browser/scripts/shared_toolchain.py \
             --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 \
-            publish --guest-arch dual --out artifacts/browser-publish
+            publish --guest-arch dual --android-boot-block-cache --out artifacts/browser-publish
 
       - name: Verify the publish exports no qualification entry points
         # Explicit step even though publish already runs this check: the deploy

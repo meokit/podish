@@ -25,6 +25,10 @@ def attribution(frame, symbols):
         name = symbols.get(int(index[1]), name)
         if "BrowserIrqWait" in name:
             category = "IRQ wait"
+        elif re.search(r"::CachedBlock\d+\(", name):
+            category = "linked guest Wasm blocks"
+        elif "TryLinkedBlockCache" in name:
+            category = "linked block installation lookup"
         elif "ProfileEntry" in name or "ProfileGlobalWasmEntry" in name or "HotProfile" in name:
             category = "diagnostic hot counters"
         elif "ArmWasmJitBranch" in name or "TryChainBlock" in name or "ResolveBranchTargetSlow" in name:

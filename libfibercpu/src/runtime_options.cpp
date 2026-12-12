@@ -1,6 +1,6 @@
 #include "runtime_options.h"
 #include "bindings.h"
-#if FIBERCPU_BLOCK_CACHE_PROFILE
+#if FIBERCPU_BLOCK_CACHE_PROFILE || FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
 #include "jit/block_cache_profile.h"
 #endif
 
@@ -198,13 +198,13 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
     }
 
     if (values[ProfilePath]) {
-#if FIBERCPU_BLOCK_CACHE_PROFILE
+#if FIBERCPU_BLOCK_CACHE_PROFILE || FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
         std::error_code ec;
         run->profile_path = std::filesystem::absolute(std::filesystem::path(*values[ProfilePath]), ec).string();
         if (ec) return fail(ec.message());
         options->profile = std::make_shared<BlockCacheProfile>(profile_same_page);
 #else
-        return fail("WeightedProfilePath requires a native IA-32 build with block cache profiling");
+        return fail("WeightedProfilePath requires a build with block cache profiling");
 #endif
     }
 #if !FIBERCPU_AARCH64_JIT && !FIBERCPU_I386_NATIVE_JIT && !FIBERCPU_WASM_JIT

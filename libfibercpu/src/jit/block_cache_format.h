@@ -1,5 +1,6 @@
 #pragma once
 
+#include "jit/block_cache_output.h"
 #include "jit/block_recipe.h"
 
 #include <ostream>
@@ -12,8 +13,6 @@ namespace fiberish::block_recipe {
 inline constexpr std::string_view kProfileVersion = "FIBCPP01";
 inline constexpr unsigned kGeneratedSourceVersion = 1;
 inline constexpr size_t kStepBytes = 28;
-
-using PageRecipe = std::vector<std::pair<uint32_t, std::string>>;
 
 inline std::string EncodeKey(BlockKeyView key) {
     std::string bytes;
@@ -78,14 +77,6 @@ inline bool DecodeKey(std::string_view bytes, Plan& plan) {
     }
     plan.covered = count;
     return true;
-}
-
-inline void WriteHex(std::ostream& out, std::string_view bytes) {
-    constexpr std::string_view digits = "0123456789abcdef";
-    for (const auto byte : bytes) {
-        out.put(digits[uint8_t(byte) >> 4]);
-        out.put(digits[uint8_t(byte) & 15]);
-    }
 }
 
 inline bool ReadHex(std::string_view hex, std::string& bytes) {

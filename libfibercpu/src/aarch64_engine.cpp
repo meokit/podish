@@ -378,6 +378,9 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
     memory.retain_region_context = flat && ArmDirectRegionEnabled(engine);
 #endif
     memory.track_jit_entries = jit_enabled;
+#if FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
+    memory.track_jit_entries |= can_jit_memory && options && options->profile;
+#endif
     if (memory.track_jit_entries) {
         memory.observe_hot_block = [](void* opaque, aarch64::detail::BasicBlock& block) {
             ObserveArmDirectHotBlock(*static_cast<EmuState*>(opaque), block);

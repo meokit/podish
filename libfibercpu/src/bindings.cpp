@@ -21,8 +21,11 @@
 #if FIBERCPU_BLOCK_COMPILATION
 #include "jit/block_recipe.h"
 #endif
-#if FIBERCPU_BLOCK_CACHE_PROFILE
+#if FIBERCPU_BLOCK_CACHE_PROFILE || FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
 #include "jit/block_cache_profile.h"
+#endif
+#if FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
+#include "jit/arm_linked_block_cache.h"
 #endif
 #if FIBERCPU_I386_NATIVE_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
 #include "jit/executable_arena.h"
@@ -2079,6 +2082,8 @@ int32_t X86_GetInstructionVariant(int32_t, X86_InstructionVariant*) { return 0; 
 uint64_t X86_GetLinkedBlockHitCount() {
 #if FIBERCPU_LINKED_BLOCK_CACHE
     return LinkedBlockHitCount();
+#elif FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
+    return aarch64::detail::LinkedBlockHitCount();
 #else
     return 0;
 #endif
@@ -2087,6 +2092,8 @@ uint64_t X86_GetLinkedBlockHitCount() {
 uint64_t X86_GetLinkedPageRegionHitCount() {
 #if FIBERCPU_LINKED_BLOCK_CACHE
     return LinkedPageRegionHitCount();
+#elif FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
+    return aarch64::detail::LinkedPageRegionHitCount();
 #else
     return 0;
 #endif
@@ -2095,6 +2102,9 @@ uint64_t X86_GetLinkedPageRegionHitCount() {
 int X86_FinishRun(const X86_RunContext* run, char* error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!run) return 0;
+#if FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
+    aarch64::detail::LogLinkedBlockCacheProfile();
+#endif
 #if FIBERCPU_GUEST_AARCH64
     if (const auto& profile = run->options->arm_profile) {
         if (g_native_execution_active) return 0;
@@ -2139,7 +2149,7 @@ int X86_FinishRun(const X86_RunContext* run, char* error, size_t error_size) {
         }
     }
 #endif
-#if FIBERCPU_BLOCK_CACHE_PROFILE
+#if FIBERCPU_BLOCK_CACHE_PROFILE || FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
     if (run->options->profile) {
         std::string diagnostic;
         if (g_native_execution_active) {
