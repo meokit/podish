@@ -669,7 +669,7 @@ export default function App() {
                         </span>
                     )}
                     <StatusBadge status={status} networkActive={networkActive}/>
-                    {!hardwareDisplay && <button type="button" className="import-link text-sm font-medium underline underline-offset-4 transition"
+                    {!preferWebGpu && <button type="button" className="import-link text-sm font-medium underline underline-offset-4 transition"
                         onClick={() => setSettingsOpen(true)}>Settings</button>}
                     <a href="?devices=android" className="import-link text-sm font-medium underline underline-offset-4 transition">
                         Android devices
