@@ -57,6 +57,11 @@ jobs:
       - name: Test CLI storage and command syntax
         run: python3 tests/cli/smoke.py Podish.Cli/bin/Debug/net12.0/Podish.Cli.dll
 
+      - name: Test SilkFS storage
+        run: |
+          dotnet test Fiberish.SilkFS.Tests/Fiberish.SilkFS.Tests.csproj -c Debug --no-build
+          dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Debug --no-build --filter "FullyQualifiedName~SilkFs|FullyQualifiedName~SilkOverlay|FullyQualifiedName~LayerSilk|FullyQualifiedName~DataVolumeMountTests"
+
       - name: Test guest network control plane
         run: dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Debug --no-build --filter FullyQualifiedName~NetControlPlaneTests
 
