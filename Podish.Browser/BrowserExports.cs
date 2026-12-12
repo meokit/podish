@@ -27,6 +27,7 @@ public static partial class BrowserExports
 
     private static readonly Lock Sync = new();
     private static BrowserSessionState? _session;
+    private static readonly (nint Address, int Size)[] HostTransports = new (nint, int)[4];
 
     static BrowserExports()
     {
@@ -36,8 +37,8 @@ public static partial class BrowserExports
             BrowserSabInterop.IrqTimer,
             BrowserSabInterop.IrqSchedulerWake,
             BrowserSabInterop.IrqHttpRpc,
-            RequestTimer,
-            CancelTimer,
+            null,
+            null,
             SignalInterrupt,
             BrowserSabInterop.WaitForInterrupt,
             BrowserSabInterop.PollInterrupt,
@@ -57,14 +58,28 @@ public static partial class BrowserExports
         return address;
     }
 
+    // The JS owning Worker allocates a bounded number of transport arenas.
+    // Their addresses stay valid until the entire runtime is discarded.
+    [JSExport]
+    public static unsafe int AllocateHostTransport(int kind, int byteLength)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(byteLength);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(byteLength, 16 * 1024 * 1024);
+        ArgumentOutOfRangeException.ThrowIfNegative(kind);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(kind, HostTransports.Length);
+        lock (Sync)
+        {
+            ref var transport = ref HostTransports[kind];
+            if (transport.Address == 0)
+                transport = ((nint)NativeMemory.AllocZeroed((nuint)byteLength), byteLength);
+            if (transport.Size != byteLength)
+                throw new InvalidOperationException("Shared transport size changed.");
+            return unchecked((int)transport.Address);
+        }
+    }
+
     [JSExport]
     public static int RunSchedulerSlice(int milliseconds) => KernelScheduler.RunBrowserSlice(milliseconds);
-
-    [JSImport("requestTimer", "podish-worker.mjs")]
-    internal static partial void RequestTimer(int delayMs);
-
-    [JSImport("cancelTimer", "podish-worker.mjs")]
-    internal static partial void CancelTimer();
 
     [JSExport]
     public static string GetRuntimeInfo()

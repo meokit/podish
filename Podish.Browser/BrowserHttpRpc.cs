@@ -12,7 +12,7 @@ namespace Podish.Browser;
 internal static class BrowserHttpRpc
 {
     private const int StackUrlUtf8Threshold = 1024;
-    private const int StreamChunkSize = BrowserSabInterop.HttpRpcResponseCapacity;
+    private const int StreamChunkSize = BrowserSabInterop.HttpRpcChunkCapacity;
 
     public static unsafe int BeginStreamGet(string url, long rangeStart = -1, int rangeLength = -1, int timeoutMs = -1,
         bool asynchronous = false)
@@ -87,8 +87,8 @@ internal static class BrowserHttpRpc
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(scratch);
             CloseRequest(requestId);
+            ArrayPool<byte>.Shared.Return(scratch);
         }
     }
 
@@ -143,13 +143,15 @@ internal static class BrowserHttpRpc
         }
         if (requestId <= 0) return requestId == 0 ? BrowserSabInterop.HttpRpcResultNetworkError : requestId;
 
-        using var request = BrowserSchedulerHostBridge.TrackHttpRequest(task, new RequestLease(requestId));
+        var lease = new RequestLease(requestId, destination);
+        using var request = BrowserSchedulerHostBridge.TrackHttpRequest(task, lease);
         var bytesRead = 0;
         while (bytesRead < destination.Length)
         {
             var startedAt = Environment.TickCount64;
             int result;
-            while ((result = TryReadStreamChunk(requestId, destination.Span[bytesRead..])) ==
+            while ((result = BrowserSabInterop.HttpRpcTryReadStreamChunk(requestId, lease.Pointer + bytesRead,
+                       destination.Length - bytesRead)) ==
                    BrowserSabInterop.HttpRpcResultPending)
             {
                 var remaining = ComputeRemainingTimeout(startedAt, timeoutMs);
@@ -167,14 +169,36 @@ internal static class BrowserHttpRpc
         return bytesRead;
     }
 
-    private sealed class RequestLease(int requestId) : IDisposable
+    private sealed class RequestLease : IDisposable
     {
-        private int _requestId = requestId;
+        private int _requestId;
+        private MemoryHandle _pin;
+        public nint Pointer { get; }
+
+        public unsafe RequestLease(int requestId, Memory<byte> destination)
+        {
+            try
+            {
+                _pin = destination.Pin();
+                Pointer = (nint)_pin.Pointer;
+                _requestId = requestId;
+            }
+            catch
+            {
+                CloseRequest(requestId);
+                throw;
+            }
+        }
 
         public void Dispose()
         {
             var id = Interlocked.Exchange(ref _requestId, 0);
-            if (id > 0 && CloseRequest(id) > 0)
+            if (id <= 0) return;
+            // Close fences a write already claimed by the page before the
+            // guest can retire its file I/O buffer or return a pooled array.
+            var closed = CloseRequest(id);
+            _pin.Dispose();
+            if (closed > 0)
                 BrowserExports.SignalInterrupt(BrowserSabInterop.IrqHttpRpc);
         }
     }
@@ -187,23 +211,6 @@ internal static class BrowserHttpRpc
         return BrowserSabInterop.HttpRpcGetRequestFlags(requestId);
     }
 
-    public static unsafe int TryReadStreamChunk(int requestId, Span<byte> destination)
-    {
-        if (requestId <= 0)
-            return BrowserSabInterop.HttpRpcResultInvalidRequest;
-
-        if (destination.IsEmpty)
-            return BrowserSabInterop.HttpRpcTryReadStreamChunkIntoMemory(requestId, 0, 0);
-
-        fixed (byte* destinationPtr = destination)
-        {
-            return BrowserSabInterop.HttpRpcTryReadStreamChunkIntoMemory(
-                requestId,
-                (nint)destinationPtr,
-                destination.Length);
-        }
-    }
-
     public static int CloseRequest(int requestId)
     {
         if (requestId <= 0)
@@ -212,20 +219,36 @@ internal static class BrowserHttpRpc
         return BrowserSabInterop.HttpRpcCloseRequest(requestId);
     }
 
-    public static int WaitAndReadStreamChunk(int requestId, Span<byte> destination, int timeoutMs = -1)
+    private static unsafe int WaitAndReadStreamChunk(int requestId, Span<byte> destination, int timeoutMs)
     {
         var startedAt = Environment.TickCount64;
-        while (true)
+        fixed (byte* pointer = destination)
         {
-            var result = TryReadStreamChunk(requestId, destination);
-            if (result != BrowserSabInterop.HttpRpcResultPending)
-                return result;
+            var borrowed = true;
+            try
+            {
+                while (true)
+                {
+                    var result = BrowserSabInterop.HttpRpcTryReadStreamChunk(requestId, (nint)pointer, destination.Length);
+                    if (result != BrowserSabInterop.HttpRpcResultPending)
+                    {
+                        borrowed = false;
+                        return result;
+                    }
 
-            var remainingTimeout = ComputeRemainingTimeout(startedAt, timeoutMs);
-            if (timeoutMs >= 0 && remainingTimeout == 0)
-                return BrowserSabInterop.HttpRpcResultTimeout;
+                    var remainingTimeout = ComputeRemainingTimeout(startedAt, timeoutMs);
+                    if (remainingTimeout == 0)
+                        return BrowserSabInterop.HttpRpcResultTimeout;
 
-            BrowserSchedulerHostBridge.WaitForEvent(remainingTimeout, "http-rpc");
+                    BrowserSchedulerHostBridge.WaitForEvent(remainingTimeout, "http-rpc");
+                }
+            }
+            finally
+            {
+                // The synchronous pager can lend stack or unmanaged memory.
+                // A timeout or exception revokes the loan inside the fixed scope.
+                if (borrowed) CloseRequest(requestId);
+            }
         }
     }
 

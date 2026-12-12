@@ -1,3 +1,5 @@
+import {sharedRegion} from './shared-region.mjs'
+
 const HEADER_I32_COUNT = 4
 const READ_INDEX = 0
 const WRITE_INDEX = 1
@@ -33,10 +35,12 @@ export function createQueueStorage(capacity) {
     return buffer
 }
 
-export function attachQueue(buffer, capacity) {
-    const i32 = new Int32Array(buffer, 0, HEADER_I32_COUNT)
-    const u8 = new Uint8Array(buffer, HEADER_I32_COUNT * 4)
-    const dataView = new DataView(buffer, HEADER_I32_COUNT * 4)
+export function attachQueue(storage, capacity) {
+    const {buffer, byteOffset} = sharedRegion(storage, getRequiredBytes(capacity))
+    const i32 = new Int32Array(buffer, byteOffset, HEADER_I32_COUNT)
+    const bytesAt = byteOffset + HEADER_I32_COUNT * 4
+    const u8 = new Uint8Array(buffer, bytesAt, capacity)
+    const dataView = new DataView(buffer, bytesAt, capacity)
 
     function writeBytesAt(cursor, data, dataOffset = 0, dataLength = (data?.length ?? 0) - dataOffset) {
         if (!dataLength)
@@ -200,23 +204,30 @@ export function attachQueue(buffer, capacity) {
         return totalLength
     }
 
-    function tryRead(maxBytes = capacity) {
+    function tryReadInto(destination) {
         const writeCursor = Atomics.load(i32, WRITE_INDEX) >>> 0
         const readCursor = Atomics.load(i32, READ_INDEX) >>> 0
         const readable = (writeCursor - readCursor) >>> 0
-        if (!readable)
-            return null
+        const length = Math.min(destination.length, readable)
+        if (!length)
+            return 0
 
-        const length = Math.min(maxBytes, readable)
-        const result = new Uint8Array(length)
         const offset = readCursor % capacity
         const first = Math.min(length, capacity - offset)
-        result.set(u8.subarray(offset, offset + first), 0)
+        destination.set(u8.subarray(offset, offset + first), 0)
         if (length > first)
-            result.set(u8.subarray(0, length - first), first)
+            destination.set(u8.subarray(0, length - first), first)
 
         Atomics.store(i32, READ_INDEX, (readCursor + length) >>> 0)
         Atomics.notify(i32, READ_INDEX)
+        return length
+    }
+
+    function tryRead(maxBytes = capacity) {
+        const length = Math.min(maxBytes, readableBytes())
+        if (!length) return null
+        const result = new Uint8Array(length)
+        tryReadInto(result)
         return result
     }
 
@@ -264,7 +275,7 @@ export function attachQueue(buffer, capacity) {
 
         return {
             eventType: header.eventType,
-            payload: packet.slice(PACKET_HEADER_BYTES, header.totalLength),
+            payload: packet.subarray(PACKET_HEADER_BYTES, header.totalLength),
             totalLength: header.totalLength,
         }
     }
@@ -283,6 +294,7 @@ export function attachQueue(buffer, capacity) {
         tryWritePacketPartsLossy,
         tryWritePacketLeadingByteLossy,
         tryRead,
+        tryReadInto,
         tryReadPacket,
         droppedWrites,
         // The owner can reuse this ring once both endpoints are quiescent.

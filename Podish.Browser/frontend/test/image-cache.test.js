@@ -121,6 +121,30 @@ test('verified RAM cache gives independent caller-owned bytes and dedupes overla
     assert.equal(cache.stats.ramResidentBytes, MiB)
 })
 
+test('the HTTP reader borrows each verified block across bounded Wasm writes', async () => {
+    const {cache, requests} = fixture()
+    const reader = await cache.openHttpReader(blobUrl, {start: MiB - 6, length: 10})
+    assert.equal(reader.status, 206)
+    const memory = new WebAssembly.Memory({initial: 1, maximum: 2, shared: true})
+    const destination = new Uint8Array(memory.buffer, 64, 10)
+    const ranges = []
+    let offset = 0
+    const consume = bytes => {
+        ranges.push({buffer: bytes.buffer, offset: bytes.byteOffset})
+        destination.set(bytes, offset)
+        offset += bytes.byteLength
+    }
+    assert.equal(await reader.readInto(4, consume), true)
+    assert.equal(await reader.readInto(4, consume), true)
+    assert.equal(await reader.readInto(4, consume), true)
+    assert.equal(await reader.readInto(4, consume), false)
+    assert.deepEqual(destination, Uint8Array.of(7, 7, 7, 7, 7, 7, 11, 11, 11, 11))
+    assert.equal(ranges[0].buffer, ranges[1].buffer)
+    assert.equal(ranges[1].offset, ranges[0].offset + 4)
+    assert.notEqual(ranges[1].buffer, ranges[2].buffer)
+    assert.deepEqual(requests, [0, MiB])
+})
+
 test('LRU eviction uses exact byte sizes, including the last short TAR block', async () => {
     const {cache, requests} = fixture({ramBudget: MiB + 19})
     await cache.getBlock(blobUrl, 0)

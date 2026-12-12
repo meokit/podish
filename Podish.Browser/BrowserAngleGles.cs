@@ -899,6 +899,25 @@ internal static partial class BrowserAngleGles
                 if (transferred is { } bufferResult)
                     return bufferResult;
             }
+            if (op == GlReadPixels && size >= ResidentBufferThreshold && size <= MaxTransfer &&
+                args[4] == GL_RGBA && args[5] == GL_UNSIGNED_BYTE &&
+                (ulong)args[2] * args[3] * 4 == (ulong)size)
+            {
+                // The direct path writes the entire guest result. Snapshot the
+                // original bytes only if ANGLE needs to preserve fallback gaps.
+                payload = new byte[(int)size];
+                var guest = CreateGuestMemory(task);
+                var area = guest.ResidentOutputArea(destination, (int)size);
+                var readback = await _transport.CallReadbackAsync(op,
+                    _contexts.GetValueOrDefault(current.Context).Handle,
+                    _surfaces.GetValueOrDefault(current.Draw)?.BufferId ?? 0,
+                    _surfaces.GetValueOrDefault(current.Read)?.BufferId ?? 0,
+                    args, payload, guest, destination, area);
+                if (readback.Result < 0) return ClientError(current, GL_INVALID_OPERATION);
+                Access?.Check();
+                if (readback.Direct) return readback.Result;
+                return WriteGuest(task, destination, payload) ? readback.Result : ClientError(current, GL_INVALID_OPERATION);
+            }
             if (size != 0)
             {
                 if (source == 0 && op is (GlDeleteQueries or GlDrawBuffers or GlClearBufferiv or GlClearBufferuiv or GlClearBufferfv or GlInvalidateFramebuffer or GlInvalidateSubFramebuffer))
@@ -916,23 +935,6 @@ internal static partial class BrowserAngleGles
                         op is GlCompressedTexImage2D or GlCompressedTexSubImage2D or
                             GlCompressedTexImage3D or GlCompressedTexSubImage3D
                             ? FailTextureSource(current) : -(int)Errno.EFAULT;
-            }
-            if (op == GlReadPixels && payload != null &&
-                size >= ResidentBufferThreshold && size <= MaxTransfer &&
-                args[4] == GL_RGBA && args[5] == GL_UNSIGNED_BYTE &&
-                (ulong)args[2] * args[3] * 4 == (ulong)size)
-            {
-                var guest = CreateGuestMemory(task);
-                var area = guest.ResidentOutputArea(destination, (int)size);
-                var readback = await _transport.CallReadbackAsync(op,
-                    _contexts.GetValueOrDefault(current.Context).Handle,
-                    _surfaces.GetValueOrDefault(current.Draw)?.BufferId ?? 0,
-                    _surfaces.GetValueOrDefault(current.Read)?.BufferId ?? 0,
-                    args, payload, guest, destination, area);
-                if (readback.Result < 0) return ClientError(current, GL_INVALID_OPERATION);
-                Access?.Check();
-                if (readback.Direct) return readback.Result;
-                return WriteGuest(task, destination, payload) ? readback.Result : ClientError(current, GL_INVALID_OPERATION);
             }
             (BufferMapping? previousMapping, (int Group, uint Name) previousKey) =
                 op == GlBufferData ? await BoundBufferMappingAsync(current, args[0]) : default;

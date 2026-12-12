@@ -1,12 +1,10 @@
-import {createControlStorage, attachControlStorage, createControlWebSocketTransport} from '../public/control-sab.mjs'
-import {createDerpStorage, attachDerpStorage, createDerpWebSocketTransport} from '../public/derp-sab.mjs'
+import {attachBrowserTransport} from '../public/browser-transport.mjs'
+import {attachControlStorage, createControlWebSocketTransport} from '../public/control-sab.mjs'
+import {attachDerpStorage, createDerpWebSocketTransport} from '../public/derp-sab.mjs'
 import {createTouchQueue} from './desktop-touch.js'
 import {encodeExitPacket} from './exit-notice.js'
 import {imageCacheOptions, PreparedImageCache} from './image-cache.js'
-import {attachTunnelRing, attachTunnelControl, createTunnelRingStorage, createTunnelControlStorage} from '../public/tunnel-sab.mjs'
 import {
-    attachQueue,
-    createQueueStorage,
     EVENT_CONTROL,
     EVENT_INPUT_BYTES,
     EVENT_OUTPUT_BYTES,
@@ -17,15 +15,12 @@ import {
 } from '../public/sab-ring.mjs'
 import {
     attachInterruptController,
-    createInterruptControllerStorage,
     IRQ_HTTP_RPC,
     IRQ_INPUT_READY,
     IRQ_LOG_READY,
     IRQ_OUTPUT_DRAINED,
     IRQ_OUTPUT_READY,
     IRQ_SCHEDULER_WAKE,
-    IRQ_TIMER,
-    IRQ_TIMER_CONTROL,
     IRQ_TUNNEL,
     IRQ_TUNNEL_OUTPUT,
     IRQ_DERP,
@@ -34,8 +29,6 @@ import {
     IRQ_CONTROL_OUTPUT,
 } from '../public/interrupt-controller.mjs'
 import {
-    attachHttpRpcController,
-    createHttpRpcStorage,
     HTTP_RPC_CHUNK_CAPACITY,
     HTTP_RPC_OPCODE_STREAM_GET,
     HTTP_RPC_RANGE_MODE_BOUNDED,
@@ -48,12 +41,10 @@ import {
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
-const INPUT_QUEUE_CAPACITY = 64 * 1024
-const OUTPUT_QUEUE_CAPACITY = 1024 * 1024
-const LOG_QUEUE_CAPACITY = 512 * 1024
 const CONTROL_STOP_SESSION = 1
 const CONTROL_SESSION_EXITED = 2
 const liveTailnetRequests = new Set([
+    'GetTailnetControlStorage', 'GetTailnetDerpStorage',
     'StartControlSession', 'PollControlSession', 'CopyControlNetmap', 'CopyControlError', 'CopyControlAuthUrl',
     'ContinueControlAuthorization', 'StopControlSession', 'PrepareLiveTailnetDataPlane',
     'PollTailnetRelay', 'StopTailnetDataPlane',
@@ -61,26 +52,6 @@ const liveTailnetRequests = new Set([
 const EVENT_LOG_MESSAGE = 5
 const LOG_FLAG_BEGIN = 1 << 0
 const LOG_FLAG_END = 1 << 1
-const TIMER_COMMAND_NONE = 0
-const TIMER_COMMAND_ARM = 1
-const TIMER_COMMAND_CANCEL = 2
-
-function createTimerControlStorage() {
-    return new SharedArrayBuffer(3 * 4)
-}
-
-function attachTimerControl(buffer) {
-    const i32 = new Int32Array(buffer, 0, 3)
-    return {
-        buffer,
-        readCommand() {
-            return Atomics.exchange(i32, 0, TIMER_COMMAND_NONE)
-        },
-        readDelayMs() {
-            return Atomics.load(i32, 1) | 0
-        },
-    }
-}
 
 export function createPodishWorkerClient() {
     const workerUrl = new URL('/podish-worker.mjs', globalThis.location?.href ?? 'http://localhost/')
@@ -106,33 +77,25 @@ export function createPodishWorkerClient() {
     const worker = new Worker(workerUrl, {type: 'module'})
     let nextRequestId = 1
     const pending = new Map()
-    const sabState = {
-        input: attachQueue(createQueueStorage(INPUT_QUEUE_CAPACITY), INPUT_QUEUE_CAPACITY),
-        output: attachQueue(createQueueStorage(OUTPUT_QUEUE_CAPACITY), OUTPUT_QUEUE_CAPACITY),
-        log: attachQueue(createQueueStorage(LOG_QUEUE_CAPACITY), LOG_QUEUE_CAPACITY),
-        timer: attachTimerControl(createTimerControlStorage()),
-        irq: attachInterruptController(createInterruptControllerStorage()),
-        httpRpc: attachHttpRpcController(createHttpRpcStorage()),
-        tunnelIngress: attachTunnelRing(createTunnelRingStorage()),
-        tunnelEgress: attachTunnelRing(createTunnelRingStorage()),
-        tunnelControl: attachTunnelControl(createTunnelControlStorage()),
-    }
+    const sabState = {}
     let onOutputCallback = null
     let onControlCallback = null
     let runtimePumpStarted = false
-    let activeTimerId = null
     let pendingLogChunks = []
     let pendingLogBytes = 0
     const activeHttpStreams = new Map()
     const openingHttpRequests = new Map()
     const readingHttpRequests = new Set()
+    const httpRpcCopyStats = {
+        payloadBytes: 0, stagingCopyBytes: 0, fetchBoundaryCopyBytes: 0, verifiedCacheCopyBytes: 0,
+    }
     let networkActivityCount = 0
     let imageCache = null
     const cacheOptions = imageCacheOptions()
     const cacheAbort = new AbortController()
     let onNetworkActivityChange = null
     let desktop = null
-    let desktopFrameInFlight = null
+    let desktopAttachment = 0
     let desktopGpuFrameTimer = null
     let desktopHasFrame = false
     let terminated = false
@@ -143,8 +106,6 @@ export function createPodishWorkerClient() {
     let guestTunnelActive = false
     let guestUsesLiveTailnet = false
     let onTailnetDisconnect = null
-    const controlStorage = createControlStorage()
-    const liveDerpStorage = createDerpStorage()
     let onFrameCallback = null
     let onErrorCallback = null
     let onLogCallback = null
@@ -162,11 +123,8 @@ export function createPodishWorkerClient() {
             if (message?.type === 'ready') {
                 worker.removeEventListener('message', onMessage)
                 try {
-                    if (message.sharedHostControl) {
-                        const bootstrapFlags = sabState.irq.consume()
-                        sabState.irq = attachInterruptController(message.sharedHostControl)
-                        if (bootstrapFlags) sabState.irq.signal(bootstrapFlags)
-                    }
+                    Object.assign(sabState, attachBrowserTransport(message.hostTransport))
+                    sabState.irq = attachInterruptController(message.sharedHostControl)
                     resolve()
                 } catch (error) { reject(error) }
             } else if (message?.type === 'ready-error') {
@@ -186,112 +144,58 @@ export function createPodishWorkerClient() {
         onErrorCallback?.(error)
     })
 
-    worker.postMessage({
-        type: 'init-sab',
-        inputBuffer: sabState.input.buffer,
-        outputBuffer: sabState.output.buffer,
-        logBuffer: sabState.log.buffer,
-        timerControlBuffer: sabState.timer.buffer,
-        irqBuffer: sabState.irq.buffer,
-        httpRpcBuffer: sabState.httpRpc.buffer,
-        tunnelIngressBuffer: sabState.tunnelIngress.buffer,
-        tunnelEgressBuffer: sabState.tunnelEgress.buffer,
-        tunnelControlBuffer: sabState.tunnelControl.buffer,
-        inputCapacity: INPUT_QUEUE_CAPACITY,
-        outputCapacity: OUTPUT_QUEUE_CAPACITY,
-        logCapacity: LOG_QUEUE_CAPACITY,
-        controlStorage,
-        liveDerpStorage,
-    })
+    async function waitForHttpRead(read, timeoutMs) {
+        if (timeoutMs < 0) return read
+        let timer
+        try {
+            return await Promise.race([
+                read,
+                new Promise((_, reject) => {
+                    timer = globalThis.setTimeout(() => reject(new Error('timeout')), timeoutMs)
+                }),
+            ])
+        } finally {
+            globalThis.clearTimeout(timer)
+        }
+    }
 
-    async function readStreamChunk(streamState, requestedLength) {
-        const chunkLength = Math.max(1, Math.min(requestedLength || 1, HTTP_RPC_CHUNK_CAPACITY))
-
-        if (streamState.remainingBytes === 0)
+    async function readStreamChunk(stream, requestedLength) {
+        const chunkLength = Math.min(requestedLength, HTTP_RPC_CHUNK_CAPACITY)
+        if (stream.remainingBytes === 0)
             return null
 
         while (true) {
-            if (streamState.pendingChunk) {
-                if (streamState.skipBytesRemaining > 0n) {
-                    const pendingRemaining = streamState.pendingChunk.length - streamState.pendingOffset
-                    const bytesToSkip = Number(streamState.skipBytesRemaining > BigInt(pendingRemaining)
-                        ? BigInt(pendingRemaining)
-                        : streamState.skipBytesRemaining)
-                    streamState.pendingOffset += bytesToSkip
-                    streamState.skipBytesRemaining -= BigInt(bytesToSkip)
-                    if (streamState.pendingOffset >= streamState.pendingChunk.length) {
-                        streamState.pendingChunk = null
-                        streamState.pendingOffset = 0
-                        continue
-                    }
-                }
-
-            const remaining = streamState.pendingChunk.length - streamState.pendingOffset
-            const toCopy = Math.min(
-                chunkLength,
-                remaining,
-                streamState.remainingBytes >= 0 ? streamState.remainingBytes : remaining,
-            )
-            const payload = streamState.pendingChunk.subarray(
-                streamState.pendingOffset,
-                streamState.pendingOffset + toCopy,
-            ).slice()
-            streamState.pendingOffset += toCopy
-            if (streamState.remainingBytes >= 0)
-                streamState.remainingBytes -= toCopy
-            if (streamState.pendingOffset >= streamState.pendingChunk.length) {
-                streamState.pendingChunk = null
-                streamState.pendingOffset = 0
-            }
-            return payload
-            }
-
-            let timeoutId = null
-            try {
-                const readPromise = streamState.reader.read()
-                const result = streamState.timeoutMs >= 0
-                    ? await Promise.race([
-                        readPromise,
-                        new Promise((_, reject) => {
-                            timeoutId = globalThis.setTimeout(() => reject(new Error('timeout')), streamState.timeoutMs)
-                        }),
-                    ])
-                    : await readPromise
-
+            if (!stream.pendingChunk) {
+                const result = await waitForHttpRead(stream.reader.read(), stream.timeoutMs)
                 if (result.done)
                     return null
-
-                let value = result.value instanceof Uint8Array ? result.value : new Uint8Array(result.value)
-                if (streamState.skipBytesRemaining > 0n) {
-                    const bytesToSkip = Number(streamState.skipBytesRemaining > BigInt(value.length)
-                        ? BigInt(value.length)
-                        : streamState.skipBytesRemaining)
-                    streamState.skipBytesRemaining -= BigInt(bytesToSkip)
-                    if (bytesToSkip >= value.length) {
-                        continue
-                    }
-                    value = value.subarray(bytesToSkip)
-                }
-
-                const allowedLength = streamState.remainingBytes >= 0
-                    ? Math.min(value.length, streamState.remainingBytes)
-                    : value.length
-                const limitedValue = allowedLength === value.length ? value : value.subarray(0, allowedLength)
-                if (limitedValue.length <= chunkLength) {
-                    if (streamState.remainingBytes >= 0)
-                        streamState.remainingBytes -= limitedValue.length
-                    return limitedValue
-                }
-
-                streamState.pendingChunk = limitedValue
-                streamState.pendingOffset = chunkLength
-                if (streamState.remainingBytes >= 0)
-                    streamState.remainingBytes -= chunkLength
-                return limitedValue.subarray(0, chunkLength).slice()
-            } finally {
-                if (timeoutId !== null)
-                    globalThis.clearTimeout(timeoutId)
+                stream.pendingChunk = result.value instanceof Uint8Array
+                    ? result.value : new Uint8Array(result.value)
+                stream.pendingOffset = 0
             }
+
+            const bytes = stream.pendingChunk
+            let available = bytes.length - stream.pendingOffset
+            if (stream.skipBytesRemaining > 0n) {
+                const skipped = Number(BigInt(available) > stream.skipBytesRemaining
+                    ? stream.skipBytesRemaining : BigInt(available))
+                stream.pendingOffset += skipped
+                stream.skipBytesRemaining -= BigInt(skipped)
+                available -= skipped
+            }
+            if (available === 0) {
+                stream.pendingChunk = null
+                continue
+            }
+
+            const length = Math.min(chunkLength, available, stream.remainingBytes >= 0 ? stream.remainingBytes : available)
+            const payload = bytes.subarray(stream.pendingOffset, stream.pendingOffset + length)
+            stream.pendingOffset += length
+            if (stream.remainingBytes >= 0)
+                stream.remainingBytes -= length
+            if (stream.pendingOffset === bytes.length)
+                stream.pendingChunk = null
+            return payload
         }
     }
 
@@ -325,29 +229,31 @@ export function createPodishWorkerClient() {
 
             if (request.timeoutMs >= 0)
                 timeoutId = globalThis.setTimeout(() => controller.abort(), request.timeoutMs)
-            const cachedResponse = imageCache
-                ? await imageCache.response(new URL(url, globalThis.location.href).href,
+            const cachedReader = imageCache
+                ? await imageCache.openHttpReader(new URL(url, globalThis.location.href).href,
                     request.rangeMode !== HTTP_RPC_RANGE_MODE_NONE
                         ? {start: Number(rangeStart), length: request.rangeLength, signal: controller.signal}
                         : {signal: controller.signal})
                 : null
-            const response = cachedResponse ?? await fetch(url, {headers, signal: controller.signal})
-            if (!response.ok || !response.body) {
+            const response = cachedReader ? null : await fetch(url, {headers, signal: controller.signal})
+            if (response && (!response.ok || !response.body)) {
                 void response.body?.cancel().catch(() => {})
                 sabState.httpRpc.completeFailure(slotId, request.requestId, -response.status)
                 sabState.irq.signal(IRQ_HTTP_RPC)
                 return
             }
             if (terminated || sabState.httpRpc.findSlotByRequestId(request.requestId) < 0) {
-                void response.body.cancel().catch(() => {})
+                if (cachedReader) cachedReader.cancel()
+                else void response.body.cancel().catch(() => {})
                 return
             }
 
-            const skipBytesRemaining = request.rangeMode !== HTTP_RPC_RANGE_MODE_NONE && response.status === 200
+            const skipBytesRemaining = request.rangeMode !== HTTP_RPC_RANGE_MODE_NONE && response?.status === 200
                 ? rangeStart
                 : 0n
             activeHttpStreams.set(request.requestId, {
-                reader: response.body.getReader(),
+                reader: cachedReader ?? response.body.getReader(),
+                fromImageCache: cachedReader !== null,
                 pendingChunk: null,
                 pendingOffset: 0,
                 skipBytesRemaining,
@@ -357,8 +263,10 @@ export function createPodishWorkerClient() {
             if (skipBytesRemaining > 0n)
                 console.warn('[http-rpc/worker] range-fallback requestId=%s url=%s skipBytes=%s',
                     request.requestId, url, skipBytesRemaining.toString())
-            sabState.httpRpc.markStarted(slotId, request.requestId, response.status | 0)
-            sabState.irq.signal(IRQ_HTTP_RPC)
+            if (sabState.httpRpc.markStarted(slotId, request.requestId))
+                sabState.irq.signal(IRQ_HTTP_RPC)
+            else
+                void disposeHttpStream(request.requestId)
         } catch (error) {
             const result = error?.name === 'AbortError' || error?.message === 'timeout'
                 ? HTTP_RPC_RESULT_TIMEOUT
@@ -373,29 +281,66 @@ export function createPodishWorkerClient() {
         }
     }
 
-    async function serviceHttpRead(slotId, request, stream) {
-        readingHttpRequests.add(request.requestId)
+    async function serviceHttpRead(request, stream, backing) {
+        const {slotId, requestId, generation} = request
+        readingHttpRequests.add(requestId)
         try {
-            const payload = await readStreamChunk(stream, request.requestedLength)
-            if (payload === null) {
-                void disposeHttpStream(request.requestId)
-                sabState.httpRpc.markEof(slotId, request.requestId)
+            const publish = payload => {
+                if (terminated) return
+                if (!sabState.httpRpc.writeChunk(request, payload, backing)) {
+                    void disposeHttpStream(requestId)
+                    return
+                }
+                httpRpcCopyStats.payloadBytes += payload.byteLength
+                if (stream.fromImageCache)
+                    httpRpcCopyStats.verifiedCacheCopyBytes += payload.byteLength
+                else
+                    httpRpcCopyStats.fetchBoundaryCopyBytes += payload.byteLength
+            }
+            if (stream.fromImageCache) {
+                if (await waitForHttpRead(stream.reader.readInto(request.requestedLength, publish), stream.timeoutMs))
+                    return
             } else {
-                sabState.httpRpc.writeChunk(slotId, request.requestId, payload)
+                const payload = await readStreamChunk(stream, request.requestedLength)
+                if (payload !== null) {
+                    publish(payload)
+                    return
+                }
+            }
+            if (!terminated) {
+                void disposeHttpStream(requestId)
+                sabState.httpRpc.markEof(slotId, requestId, generation)
             }
         } catch (error) {
-            void disposeHttpStream(request.requestId)
+            void disposeHttpStream(requestId)
             const result = error?.name === 'AbortError' || error?.message === 'timeout'
                 ? HTTP_RPC_RESULT_TIMEOUT
                 : HTTP_RPC_RESULT_NETWORK_ERROR
-            sabState.httpRpc.completeFailure(slotId, request.requestId, result)
+            if (!terminated)
+                sabState.httpRpc.completeFailure(slotId, requestId, result, generation)
         } finally {
-            readingHttpRequests.delete(request.requestId)
-            sabState.irq.signal(IRQ_HTTP_RPC)
+            readingHttpRequests.delete(requestId)
+            if (!terminated)
+                sabState.irq.signal(IRQ_HTTP_RPC)
         }
     }
 
-    function processHttpRpcKick() {
+    function processHttpRpcKick(read) {
+        if (read) {
+            const {slotId, requestId, generation, backing} = read
+            const request = sabState.httpRpc.readPendingChunkRequest(slotId, requestId, generation)
+            if (!request || readingHttpRequests.has(requestId))
+                return
+            const stream = activeHttpStreams.get(requestId)
+            if (stream) {
+                void serviceHttpRead(request, stream, backing)
+            } else {
+                sabState.httpRpc.completeFailure(slotId, requestId, HTTP_RPC_RESULT_INVALID_REQUEST, generation)
+                sabState.irq.signal(IRQ_HTTP_RPC)
+            }
+            return
+        }
+
         if (sabState.httpRpc.reclaimClosedRequests())
             sabState.irq.signal(IRQ_HTTP_RPC)
         for (const [requestId, controller] of openingHttpRequests) {
@@ -410,21 +355,8 @@ export function createPodishWorkerClient() {
         for (let slotId = 0; slotId < sabState.httpRpc.slotCount; slotId += 1) {
             const opening = sabState.httpRpc.readBeginRequest(slotId)
             if (opening && opening.opcode === HTTP_RPC_OPCODE_STREAM_GET
-                && !openingHttpRequests.has(opening.requestId) && !activeHttpStreams.has(opening.requestId)) {
+                && !openingHttpRequests.has(opening.requestId) && !activeHttpStreams.has(opening.requestId))
                 void openHttpStream(slotId, opening)
-                continue
-            }
-
-            const request = sabState.httpRpc.readPendingChunkRequest(slotId)
-            if (!request || openingHttpRequests.has(request.requestId) || readingHttpRequests.has(request.requestId))
-                continue
-            const stream = activeHttpStreams.get(request.requestId)
-            if (stream) {
-                void serviceHttpRead(slotId, request, stream)
-            } else {
-                sabState.httpRpc.completeFailure(slotId, request.requestId, HTTP_RPC_RESULT_INVALID_REQUEST)
-                sabState.irq.signal(IRQ_HTTP_RPC)
-            }
         }
     }
 
@@ -517,38 +449,14 @@ export function createPodishWorkerClient() {
         }
     }
 
-    function handleTimerControl() {
-        const command = sabState.timer.readCommand()
-        if (command === TIMER_COMMAND_NONE)
-            return
-        if (command === TIMER_COMMAND_CANCEL) {
-            if (activeTimerId !== null) {
-                globalThis.clearTimeout(activeTimerId)
-                activeTimerId = null
-            }
-            return
-        }
-        if (command === TIMER_COMMAND_ARM) {
-            if (activeTimerId !== null)
-                globalThis.clearTimeout(activeTimerId)
-            const delayMs = Math.max(0, sabState.timer.readDelayMs())
-            activeTimerId = globalThis.setTimeout(() => {
-                activeTimerId = null
-                sabState.irq.signal(IRQ_TIMER)
-            }, delayMs)
-        }
-    }
-
     function ensureRuntimePump() {
         if (runtimePumpStarted)
             return
 
         runtimePumpStarted = true
         void (async () => {
-            // Never park on the bootstrap SAB: the real worker relocates
-            // the IRQ words into its shared native linear memory at ready.
             try { await ready } catch { return }
-            const runtimeMask = IRQ_OUTPUT_READY | IRQ_LOG_READY | IRQ_TIMER_CONTROL
+            const runtimeMask = IRQ_OUTPUT_READY | IRQ_LOG_READY
             while (!terminated) {
                 const flags = await sabState.irq.wait(runtimeMask)
                 if (terminated) break
@@ -558,14 +466,12 @@ export function createPodishWorkerClient() {
                     drainOutputQueue()
                 if (flags & IRQ_LOG_READY)
                     drainLogQueue()
-                if (flags & IRQ_TIMER_CONTROL)
-                    handleTimerControl()
             }
         })()
     }
 
     function writeInput(bytes) {
-        const written = sabState.input.tryWritePacketLossy(EVENT_INPUT_BYTES, bytes)
+        const written = (sabState.input?.tryWritePacketLossy(EVENT_INPUT_BYTES, bytes) ?? 0)
         if (written > 0)
             sabState.irq.signal(IRQ_INPUT_READY)
         return Promise.resolve(written)
@@ -577,7 +483,7 @@ export function createPodishWorkerClient() {
         view.setUint16(0, x, true)
         view.setUint16(2, y, true)
         payload[4] = pressed ? 1 : 0
-        const written = sabState.input.tryWritePacketLossy(EVENT_TOUCH, payload)
+        const written = sabState.input?.tryWritePacketLossy(EVENT_TOUCH, payload)
         if (written > 0) sabState.irq.signal(IRQ_INPUT_READY)
         return written > 0
     })
@@ -590,7 +496,7 @@ export function createPodishWorkerClient() {
         if (![158, 172, 580].includes(key) || terminated) return false
         const payload = new Uint8Array(2)
         new DataView(payload.buffer).setUint16(0, key, true)
-        const written = sabState.input.tryWritePacketLossy(EVENT_NAVIGATION, payload)
+        const written = sabState.input?.tryWritePacketLossy(EVENT_NAVIGATION, payload)
         if (written > 0) sabState.irq.signal(IRQ_INPUT_READY)
         return written > 0
     }
@@ -600,14 +506,14 @@ export function createPodishWorkerClient() {
         const view = new DataView(payload.buffer)
         view.setUint16(0, rows, true)
         view.setUint16(2, cols, true)
-        const written = sabState.input.tryWritePacketLossy(EVENT_RESIZE, payload)
+        const written = (sabState.input?.tryWritePacketLossy(EVENT_RESIZE, payload) ?? 0)
         if (written > 0)
             sabState.irq.signal(IRQ_INPUT_READY)
         return Promise.resolve(written)
     }
 
     function writeControl(payload) {
-        const written = sabState.input.tryWritePacketLossy(EVENT_CONTROL, payload)
+        const written = (sabState.input?.tryWritePacketLossy(EVENT_CONTROL, payload) ?? 0)
         if (written > 0)
             sabState.irq.signal(IRQ_INPUT_READY)
         return Promise.resolve(written)
@@ -618,7 +524,7 @@ export function createPodishWorkerClient() {
     }
 
     function signalSchedulerWake() {
-        sabState.irq.signal(IRQ_SCHEDULER_WAKE)
+        sabState.irq?.signal(IRQ_SCHEDULER_WAKE)
     }
 
     function finishGuestRun() {
@@ -652,7 +558,7 @@ export function createPodishWorkerClient() {
         if (terminated) return
         const message = event.data
         if (message?.type === 'derp-connect') {
-            derpProbe?.connect()
+            derpProbe?.connect?.()
             return
         }
         if (message?.type === 'derp-revoked') {
@@ -665,7 +571,7 @@ export function createPodishWorkerClient() {
             return
         }
         if (message?.type === 'http-rpc-kick') {
-            processHttpRpcKick()
+            processHttpRpcKick(message.read)
             return
         }
         if (message?.type === 'desktop-frame') {
@@ -682,7 +588,7 @@ export function createPodishWorkerClient() {
                     onFrameCallback?.({width, height})
                 }
             } finally {
-                Atomics.store(desktopFrameInFlight, 0, 0)
+                Atomics.store(sabState.frame, 0, 0)
             }
             return
         }
@@ -699,10 +605,16 @@ export function createPodishWorkerClient() {
             return
         }
         if (message?.type === 'worker-fatal') {
-            const error = new Error(message.error ?? 'Exclusive Wasm owner failed.')
+            const error = new Error(message.error ?? 'The Browser runtime Worker failed.')
             for (const entry of pending.values()) entry.reject(error)
             pending.clear()
-            onErrorCallback?.(error)
+            try {
+                onErrorCallback?.(error)
+            } finally {
+                // An I/O worker may still own a pinned Wasm address.
+                // Discard the runtime even if the caller has no error handler.
+                client.terminate()
+            }
             return
         }
         if (message?.type === 'terminal-error') {
@@ -772,7 +684,7 @@ export function createPodishWorkerClient() {
         // A paste can temporarily fill the input ring. Wait for the owner to
         // drain it before sending the request, especially during disconnect.
         while (!terminated && guestTunnelActive) {
-            if (sabState.input.tryWritePacketLossy(EVENT_TAILNET_REQUEST, payload) > 0) {
+            if (sabState.input?.tryWritePacketLossy(EVENT_TAILNET_REQUEST, payload) > 0) {
                 const response = new Promise((resolve, reject) => {
                     pending.set(id, {resolve, reject, inGuest: true})
                 })
@@ -853,12 +765,15 @@ export function createPodishWorkerClient() {
             throw new Error('DERP probe requires wss://host/derp or a loopback simulator.')
         if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > (session ? 180000 : 60000))
             throw new Error('Invalid DERP probe timeout.')
-        const storage = createDerpStorage()
-        const transport = createDerpWebSocketTransport(url.href, attachDerpStorage(storage), sabState.irq)
-        derpProbe = transport
+        const probe = {connect: null, stop: null}
+        derpProbe = probe
+        let transport
         try {
-            await ready
+            const storage = await invoke('GetDiagnosticDerpStorage')
             if (terminated) throw new Error('Session stopped.')
+            transport = createDerpWebSocketTransport(url.href, attachDerpStorage(storage), sabState.irq)
+            probe.connect = transport.connect
+            probe.stop = transport.stop
             sabState.irq.take(IRQ_DERP | IRQ_DERP_OUTPUT)
             worker.postMessage({type: 'attach-derp', storage})
             const result = session
@@ -866,8 +781,8 @@ export function createPodishWorkerClient() {
                 : await invoke('RunDerpTransportProbe', [simulation, timeoutMs])
             return {result, ...transport.stats()}
         } finally {
-            await transport.stop()
-            if (!terminated) worker.postMessage({type: 'detach-derp'})
+            await transport?.stop()
+            if (!terminated && transport) worker.postMessage({type: 'detach-derp'})
             derpProbe = null
         }
     }
@@ -883,13 +798,14 @@ export function createPodishWorkerClient() {
         if (!/^mkey:[a-f0-9]{64}$/i.test(controlPublic) || !/^(?:[a-f0-9]{128})?$/i.test(privateIdentity) ||
             typeof authKey !== 'string' || authKey.length > 4096 || typeof hostname !== 'string' || !hostname || hostname.length > 253)
             throw new Error('Invalid control configuration.')
-        const sidecar = attachControlStorage(controlStorage)
         const session = {transport: null, stopping: false, inFlight: null, stopPromise: null,
             state: 'Connecting', relayOwned: false}
         controlSession = session
         try {
             await ready
             if (terminated) throw new Error('Session stopped.')
+            const sidecar = attachControlStorage(await invoke('GetTailnetControlStorage'))
+            if (terminated || session.stopping || controlSession !== session) throw new Error('Session stopped.')
             sabState.irq.take(IRQ_CONTROL | IRQ_CONTROL_OUTPUT)
             const started = await invoke('StartControlSession', [url.host, hostname, controlPublic.slice(5), authKey, privateIdentity])
             // No credential in the query, only the authenticated Noise initiation.
@@ -1024,6 +940,8 @@ export function createPodishWorkerClient() {
             control: live ? control : null, stopPromise: null}
         tailnetRelay = relay
         try {
+            const storage = await invoke(live ? 'GetTailnetDerpStorage' : 'GetDiagnosticDerpStorage')
+            if (terminated || tailnetRelay !== relay || relay.stopPromise) throw new Error('Tailnet relay stopped.')
             const prepared = live
                 ? await invoke('PrepareLiveTailnetDataPlane', [region, exitNodeKey ?? ''])
                 : exitNodeKey === null
@@ -1033,7 +951,6 @@ export function createPodishWorkerClient() {
                 'Live Tailnet policy, peer or exit selection is unsupported or stale.' :
                 'Tailnet snapshot or exit selection rejected.')
             if (!live) await control.stop()
-            const storage = live ? liveDerpStorage : createDerpStorage()
             sabState.irq.take(IRQ_DERP | IRQ_DERP_OUTPUT)
             if (live) guestUsesLiveTailnet = true
             else worker.postMessage({type: 'attach-derp', storage})
@@ -1114,22 +1031,24 @@ export function createPodishWorkerClient() {
         }
     }
 
-    return {
+    const client = {
         ready,
         invoke,
         exportDataVolume,
         importDataVolumeFile,
         attachDesktop(canvas, hardwareDisplay = false) {
+            const attachment = ++desktopAttachment
             desktopHasFrame = false
             clearTimeout(desktopGpuFrameTimer)
             desktopGpuFrameTimer = null
+            if (sabState.frame) Atomics.store(sabState.frame, 0, 0)
             if (hardwareDisplay) {
                 const target = canvas.transferControlToOffscreen()
-                const frame = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT))
-                worker.postMessage({type: 'attach-gpu-desktop', canvas: target, frameState: frame.buffer}, [target])
-                // Width is published last by the GPU worker. The page can observe
-                // the frame even if the emulator is parked or a wake is missed.
+                worker.postMessage({type: 'attach-gpu-desktop', canvas: target}, [target])
+                // Observe the first frame while the emulator is blocked in Wasm.
                 const checkFirstFrame = () => {
+                    if (terminated || attachment !== desktopAttachment) return
+                    const frame = sabState.frame
                     const width = Atomics.load(frame, 0)
                     if (!width) {
                         desktopGpuFrameTimer = setTimeout(checkFirstFrame, 100)
@@ -1141,16 +1060,13 @@ export function createPodishWorkerClient() {
                     console.info(`[podish/android] first WebGPU frame ${width}x${height}`)
                     onFrameCallback?.({width, height})
                 }
-                desktopGpuFrameTimer = setTimeout(checkFirstFrame, 100)
+                void ready.then(checkFirstFrame).catch(() => {})
                 return
             }
             desktop = canvas.getContext('2d', {alpha: false})
             if (!desktop)
                 throw new Error('Android display requires a Canvas 2D context.')
-            // The emulator can block its worker while waiting for a guest event.
-            // Present on the page and allow at most one frame in transit.
-            desktopFrameInFlight = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
-            worker.postMessage({type: 'attach-desktop', frameState: desktopFrameInFlight.buffer})
+            worker.postMessage({type: 'attach-desktop'})
         },
         writeInput,
         writeResize,
@@ -1173,14 +1089,16 @@ export function createPodishWorkerClient() {
         waitForTunnelOutput,
         tunnelStats,
         getImageCacheStats: () => imageCache ? {...imageCache.stats} : null,
+        getHttpRpcCopyStats: () => ({...httpRpcCopyStats}),
         terminate() {
             if (terminated) return
             terminated = true
-            derpProbe?.stop()
+            derpProbe?.stop?.()
             controlSession?.transport?.stop()
             if (tailnetRelay?.timer) clearInterval(tailnetRelay.timer)
             tailnetRelay?.transport?.stop()
             if (imageCache) console.info('[podish/image-cache] session stats', imageCache.stats)
+            if (httpRpcCopyStats.payloadBytes) console.info('[podish/http-rpc] copy stats', httpRpcCopyStats)
             cacheAbort.abort()
             imageCache?.dispose()
             touchQueue.dispose()
@@ -1188,13 +1106,12 @@ export function createPodishWorkerClient() {
             desktopGpuFrameTimer = null
             worker.terminate()
             rejectReady(new Error('Session stopped.'))
-            if (activeTimerId !== null) globalThis.clearTimeout(activeTimerId)
             for (const controller of openingHttpRequests.values()) controller.abort()
             for (const requestId of activeHttpStreams.keys()) void disposeHttpStream(requestId)
             for (const entry of pending.values()) entry.reject(new Error('Session stopped.'))
             pending.clear()
             // Wake the page-side async pump so it can release SAB references.
-            sabState.irq.signal(IRQ_OUTPUT_READY | IRQ_TUNNEL_OUTPUT)
+            sabState.irq?.signal(IRQ_OUTPUT_READY | IRQ_TUNNEL_OUTPUT)
             onOutputCallback = onControlCallback = onNetworkActivityChange = onFrameCallback = onErrorCallback = onLogCallback = onTailnetDisconnect = null
         },
         onFrame(cb) {
@@ -1220,6 +1137,7 @@ export function createPodishWorkerClient() {
             cb?.(networkActivityCount > 0)
         }
     }
+    return client
 }
 
 // The legacy console owns a single lazily constructed client. The device

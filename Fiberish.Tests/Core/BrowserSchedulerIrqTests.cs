@@ -21,15 +21,17 @@ public sealed class BrowserSchedulerIrqTests
     private const int HttpRpc = 64;
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void NativeDeadlineWaitDoesNotRoundTripPageTimer(bool completedJit)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void NativeDeadlineWaitDoesNotRoundTripPageTimer(bool completedJit, bool configureFallbackTimer)
     {
         const int jitReady = 1 << 14;
         int waits = 0;
         BrowserSchedulerHostBridge.Configure(InputReady, OutputDrained, Timer, SchedulerWake, HttpRpc,
-            _ => throw new InvalidOperationException("Native wait must not arm a page timer."),
-            () => throw new InvalidOperationException("Native wait must not cancel a page timer."),
+            configureFallbackTimer ? _ => throw new InvalidOperationException("Native wait armed a page timer.") : null,
+            configureFallbackTimer ? () => throw new InvalidOperationException("Native wait cancelled a page timer.") : null,
             _ => { },
             (mask, timeout) =>
             {
@@ -39,7 +41,9 @@ public sealed class BrowserSchedulerIrqTests
                 return completedJit ? jitReady : 0;
             },
             _ => 0, _ => 0, _ => 0, irqJitReady: jitReady);
+        Assert.Equal(configureFallbackTimer, BrowserSchedulerHostBridge.IsConfigured);
         BrowserSchedulerHostBridge.EnableNativeWaitTimeout();
+        Assert.True(BrowserSchedulerHostBridge.IsConfigured);
         BrowserSchedulerHostBridge.WaitForEvent(40);
         Assert.Equal(1, waits);
     }

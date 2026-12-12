@@ -1,8 +1,8 @@
-import {attachQueue,} from './sab-ring.mjs';
+import {attachBrowserTransport, browserTransportBytes, splitStreamTransport, streamTransportBytes} from './browser-transport.mjs';
+import {sharedRegion} from './shared-region.mjs';
 import {createJitCompiler} from './jit-compiler-client.mjs';
-import {attachTunnelRing, attachTunnelControl} from './tunnel-sab.mjs';
-import {attachDerpStorage, DERP_CLOSED} from './derp-sab.mjs';
-import {attachControlStorage} from './control-sab.mjs';
+import {attachDerpStorage, DERP_CLOSED, DERP_STREAM_CAPACITY} from './derp-sab.mjs';
+import {attachControlStorage, CONTROL_STREAM_CAPACITY} from './control-sab.mjs';
 import {commandAngleGles, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, MaxResidentTextureSegments, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus, submitAngleGpuFence, pollAngleGpuFence} from './angle-webgpu-probe.mjs';
 import {submitAngleResidentUpload, pollAngleResidentUpload, submitAngleReadback, pollAngleReadback, decideAngleReadback, finishAngleReadback} from './angle-webgpu-probe.mjs';
 import {residentUploadWaitUs} from './resident-upload-source.mjs';
@@ -13,15 +13,13 @@ import {
     IRQ_HTTP_RPC,
     IRQ_LOG_READY,
     IRQ_OUTPUT_READY,
-    IRQ_TIMER_CONTROL,
     IRQ_TUNNEL,
     IRQ_TUNNEL_OUTPUT,
     IRQ_DERP_OUTPUT,
     IRQ_CONTROL_OUTPUT,
 } from './interrupt-controller.mjs';
 import {
-    attachHttpRpcController,
-    HTTP_RPC_RESULT_PENDING,
+    HTTP_RPC_RESULT_INVALID_REQUEST,
 } from './http-rpc-shared.mjs';
 import {dotnet} from './_framework/dotnet.js';
 import {openDataVolume, closeDataVolume, dataVolumeImports, createVolumeExport, discardVolumeExport, openVolumeUpload, sqliteIo} from './podish-data-volume.mjs';
@@ -33,7 +31,8 @@ let interruptController = null;
 let sharedHostControl = null;
 let jitCompilerPromise = null;
 let sessionRun = null;
-let timerControl = null;
+let hostTransport = null;
+let frameState = null;
 let httpRpc = null;
 let tunnel = null;
 let derp = null;
@@ -79,20 +78,6 @@ function resolveBootResource(type, name, defaultUri) {
     if (shouldUseRawWasm() || /\.(?:br|gz)(?:[?#]|$)/.test(defaultUri))
         return defaultUri;
     return `${defaultUri}.br`;
-}
-
-function attachTimerControl(buffer) {
-    const i32 = new Int32Array(buffer, 0, 3);
-    return {
-        arm(delayMs) {
-            Atomics.store(i32, 1, delayMs | 0);
-            Atomics.store(i32, 0, 1);
-        },
-        cancel() {
-            Atomics.store(i32, 0, 2);
-        },
-        buffer,
-    };
 }
 
 function writePacketIntoMemory(packet, ptr, maxBytes = 0) {
@@ -157,20 +142,6 @@ export async function runSchedulerSlices() {
 export function signalInterrupt(bits) {
     if (interruptController)
         interruptController.signal(bits);
-}
-
-export function requestTimer(delayMs) {
-    if (!timerControl || !interruptController)
-        return;
-    timerControl.arm(delayMs);
-    interruptController.signal(IRQ_TIMER_CONTROL);
-}
-
-export function cancelTimer() {
-    if (!timerControl || !interruptController)
-        return;
-    timerControl.cancel();
-    interruptController.signal(IRQ_TIMER_CONTROL);
 }
 
 export function pollInterrupt(mask = 0xFFFFFFFF) {
@@ -249,10 +220,8 @@ function derpRevoke() {
 function derpCloseCode() { return derp?.closeCode() ?? 0; }
 function derpRxIntoMemory(ptr, cap) {
     if (!derp || !runtimeInstance) return -1;
-    const bytes = derp.ingress.tryRead(cap);
-    if (!bytes) return 0;
-    runtimeInstance.Module.HEAPU8.set(bytes, ptr >>> 0);
-    return bytes.length;
+    const start = ptr >>> 0;
+    return derp.ingress.tryReadInto(runtimeInstance.Module.HEAPU8.subarray(start, start + cap));
 }
 function derpTxWritable() { return derp?.egress.writableBytes() ?? -1; }
 function derpTxFromMemory(ptr, len) {
@@ -277,6 +246,18 @@ function publishTailnetResponse(id, ok, value, json) {
     else self.postMessage({type: 'response', id, ok, error: value});
 }
 
+function attachLiveTailnetStorage(relay, arena) {
+    const storage = splitStreamTransport(arena, relay ? DERP_STREAM_CAPACITY : CONTROL_STREAM_CAPACITY);
+    if (relay) liveDerp ??= attachDerpStorage(storage);
+    else controlStream ??= attachControlStorage(storage);
+    return storage;
+}
+
+function publishTailnetStorage(id, relay, address, byteLength) {
+    const arena = sharedRegion({buffer: runtimeInstance.Module.HEAPU8.buffer, byteOffset: address >>> 0, byteLength}, byteLength);
+    self.postMessage({type: 'response', id, ok: true, result: attachLiveTailnetStorage(relay, arena)});
+}
+
 function controlStatus() { return controlStream?.status() ?? -1; }
 function controlTxWritable() { return controlStream?.egress.writableBytes() ?? -1; }
 function publishTerminal(json) {
@@ -285,10 +266,8 @@ function publishTerminal(json) {
 
 function controlRxIntoMemory(ptr, cap) {
     if (!controlStream || !runtimeInstance) return -1;
-    const bytes = controlStream.ingress.tryRead(cap);
-    if (!bytes) return 0;
-    runtimeInstance.Module.HEAPU8.set(bytes, ptr >>> 0);
-    return bytes.length;
+    const start = ptr >>> 0;
+    return controlStream.ingress.tryReadInto(runtimeInstance.Module.HEAPU8.subarray(start, start + cap));
 }
 function controlTxFromMemory(ptr, len) {
     if (!controlStream || !runtimeInstance) return -1;
@@ -392,17 +371,22 @@ export function httpRpcGetRequestFlags(requestId) {
     return httpRpc.getRequestFlags(requestId | 0);
 }
 
-export function httpRpcTryReadStreamChunkIntoMemory(requestId, destination, destinationLength) {
-    if (!runtimeInstance || !httpRpc)
-        return HTTP_RPC_RESULT_PENDING;
+function requestHttpRead(slotId, requestId, generation) {
+    // A heap growth can replace the fixed-length view obtained at startup.
+    // Send the backing that covers this lease with its publication token.
+    self.postMessage({type: 'http-rpc-kick', read: {
+        slotId, requestId, generation, backing: runtimeInstance.Module.HEAPU8.buffer,
+    }});
+}
 
-    const destinationView = destinationLength > 0
-        ? runtimeInstance.Module.HEAPU8.subarray(destination >>> 0, (destination >>> 0) + (destinationLength >>> 0))
-        : null;
-    const result = httpRpc.tryReadStreamChunkInto(requestId | 0, destinationView, 0, destinationLength | 0);
-    if (result === HTTP_RPC_RESULT_PENDING)
-        self.postMessage({type: 'http-rpc-kick'});
-    return result;
+export function httpRpcTryReadStreamChunk(requestId, destination, destinationLength) {
+    if (!runtimeInstance || !httpRpc)
+        return HTTP_RPC_RESULT_INVALID_REQUEST;
+
+    const start = destination >>> 0;
+    if (destinationLength <= 0 || start + destinationLength > runtimeInstance.Module.HEAPU8.byteLength)
+        return HTTP_RPC_RESULT_INVALID_REQUEST;
+    return httpRpc.tryReadStreamChunk(requestId | 0, start, destinationLength, requestHttpRead);
 }
 
 export function httpRpcCloseRequest(requestId) {
@@ -412,6 +396,12 @@ export function httpRpcCloseRequest(requestId) {
     if (closed)
         self.postMessage({type: 'http-rpc-kick'});
     return closed;
+}
+
+function allocateHostTransport(browser, kind, byteLength) {
+    const byteOffset = browser.AllocateHostTransport(kind, byteLength) >>> 0;
+    if (!byteOffset) throw new Error('Could not allocate shared Wasm transport');
+    return sharedRegion({buffer: runtimeInstance.Module.HEAPU8.buffer, byteOffset, byteLength}, byteLength);
 }
 
 async function getBrowserExports() {
@@ -448,9 +438,12 @@ async function getBrowserExports() {
             pollAngleGpuFence,
             commandAngleGles: (op, context, draw, read, args, payload, length) => {
                 const heap = runtimeInstance.Module.HEAPU8;
+                const argsAt = args >>> 0, at = payload >>> 0;
+                if (!Number.isInteger(length) || length < 0 || argsAt % 4 ||
+                    argsAt > heap.length || GlesWords * 4 > heap.length - argsAt ||
+                    at > heap.length || length > heap.length - at) return -22;
                 return commandAngleGles(op, context, draw, read,
-                    new Uint32Array(heap.buffer, args >>> 0, GlesWords),
-                    heap.subarray(payload >>> 0, (payload >>> 0) + length));
+                    new Uint32Array(heap.buffer, argsAt, GlesWords), heap.subarray(at, at + length));
             },
             traceSharedAnglePins: () => new URL(self.location.href).searchParams.get('uploadTrace') === '1',
             reportResidentPin: (bytes, segments, pinMs, releaseMs) =>
@@ -480,26 +473,22 @@ async function getBrowserExports() {
                     interruptController?.storage, new URL(self.location.href).searchParams.get('uploadTrace') === '1');
             },
             pollAngleReadback,
-            decideAngleReadback: (token, segments, count) => {
-                if (!count) return decideAngleReadback(token);
+            decideAngleReadback: (token, segments, count, seeded) => {
+                if (!count) return decideAngleReadback(token, null, null, seeded);
                 const heap = runtimeInstance.Module.HEAPU8, at = segments >>> 0;
                 if (!Number.isInteger(count) || count <= 0 || count > MaxResidentTextureSegments ||
                     at % 4 || at > heap.length || count * 8 > heap.length - at) return -22;
                 return decideAngleReadback(token, heap, new Uint32Array(heap.buffer, at, count * 2));
             },
-            finishAngleReadback: (token, payload, length, direct) => {
-                const heap = runtimeInstance.Module.HEAPU8, at = payload >>> 0, flag = direct >>> 0;
-                if (!Number.isInteger(length) || length <= 0 || at > heap.length ||
-                    length > heap.length - at || flag % 4 || flag > heap.length || 4 > heap.length - flag)
+            finishAngleReadback: (token, direct) => {
+                const heap = runtimeInstance.Module.HEAPU8, flag = direct >>> 0;
+                if (flag % 4 || flag > heap.length || 4 > heap.length - flag)
                     return -2147483648;
-                return finishAngleReadback(token, heap.subarray(at, at + length),
-                    new Int32Array(heap.buffer, flag, 1));
+                return finishAngleReadback(token, new Int32Array(heap.buffer, flag, 1));
             },
             pollAngleResidentUpload,
             signalInterrupt,
             runSchedulerSlices,
-            requestTimer,
-            cancelTimer,
             pollInterrupt,
             waitForInterruptSync,
             controlStatus,
@@ -512,6 +501,7 @@ async function getBrowserExports() {
             derpRevoke,
             resetTailnetTransport,
             publishTailnetResponse,
+            publishTailnetStorage,
             derpCloseCode,
             derpRxIntoMemory,
             derpTxFromMemory,
@@ -529,7 +519,7 @@ async function getBrowserExports() {
             writeLogPacketFromMemory,
             httpRpcBeginStreamGet,
             httpRpcGetRequestFlags,
-            httpRpcTryReadStreamChunkIntoMemory,
+            httpRpcTryReadStreamChunk,
             httpRpcCloseRequest,
         });
 
@@ -542,13 +532,15 @@ async function getBrowserExports() {
         const exports = await runtime.getAssemblyExports(BROWSER_ASSEMBLY_NAME);
         const browser = exports.Podish.Browser.BrowserExports;
         const byteOffset = browser.ActivateSharedHostControl() >>> 0;
+        hostTransport = allocateHostTransport(browser, 0, browserTransportBytes);
         const buffer = runtime.Module.HEAPU8.buffer;
-        if (byteOffset % 4 || byteOffset + HOST_CONTROL_WORDS * 4 > buffer.byteLength)
-            throw new Error('Native shared host controller lies outside CoreCLR linear memory');
-        sharedHostControl = {buffer, byteOffset};
-        const bootstrapFlags = interruptController?.consume() ?? 0;
+        sharedHostControl = sharedRegion({buffer, byteOffset, byteLength: HOST_CONTROL_WORDS * 4}, HOST_CONTROL_WORDS * 4);
         interruptController = attachInterruptController(sharedHostControl);
-        if (bootstrapFlags) interruptController.signal(bootstrapFlags);
+        sidecarQueues = attachBrowserTransport(hostTransport);
+        frameState = sidecarQueues.frame;
+        httpRpc = sidecarQueues.httpRpc;
+        tunnel = {ingress: sidecarQueues.tunnelIngress, egress: sidecarQueues.tunnelEgress,
+            control: sidecarQueues.tunnelControl};
         return browser;
     })();
 
@@ -560,12 +552,28 @@ async function prepareAndroidGpuDisplay() {
         return true;
     const target = desktopGpuTarget;
     desktopGpuTarget = null;
-    desktopGpuReady = target != null && await prepareAngleWebGpuProbe(target.canvas, target.frameState);
+    desktopGpuReady = target != null && await prepareAngleWebGpuProbe(target, frameState);
     return desktopGpuReady;
 }
 
 async function invoke(method, args) {
     const browserExports = await getBrowserExports();
+    if (method === 'GetTailnetControlStorage') {
+        return attachLiveTailnetStorage(false, allocateHostTransport(browserExports, 1, streamTransportBytes(CONTROL_STREAM_CAPACITY)));
+    }
+    if (method === 'GetTailnetDerpStorage') {
+        return attachLiveTailnetStorage(true, allocateHostTransport(browserExports, 2, streamTransportBytes(DERP_STREAM_CAPACITY)));
+    }
+    if (method === 'GetDiagnosticDerpStorage') {
+        const storage = splitStreamTransport(allocateHostTransport(browserExports, 3,
+            streamTransportBytes(DERP_STREAM_CAPACITY)), DERP_STREAM_CAPACITY);
+        const stream = attachDerpStorage(storage);
+        stream.ingress.reset();
+        stream.egress.reset();
+        stream.setCloseCode(0);
+        stream.setStatus(0);
+        return storage;
+    }
     if (method === 'PrepareAndroidWebGpu') {
         if (!args[0] && !browserExports.HasBundledAndroidWebGpuHal?.()) {
             desktopGpuTarget = null;
@@ -687,12 +695,14 @@ function collectTransferables(result) {
 self.onmessage = async event => {
     const message = event.data;
     if (message?.type === 'attach-gpu-desktop') {
-        desktopGpuTarget = {canvas: message.canvas, frameState: message.frameState};
+        desktopGpuTarget = message.canvas;
+        desktopFrameInFlight = null;
         desktopGpuReady = false;
         return;
     }
     if (message?.type === 'attach-desktop') {
-        desktopFrameInFlight = new Int32Array(message.frameState);
+        await getBrowserExports();
+        desktopFrameInFlight = frameState;
         return;
     }
     if (message?.type === 'attach-derp') {
@@ -703,32 +713,6 @@ self.onmessage = async event => {
         derp = null;
         return;
     }
-    if (message?.type === 'init-sab') {
-        sidecarQueues = {
-            input: attachQueue(message.inputBuffer, message.inputCapacity),
-            output: attachQueue(message.outputBuffer, message.outputCapacity),
-            log: attachQueue(message.logBuffer, message.logCapacity),
-        }
-        timerControl = attachTimerControl(message.timerControlBuffer)
-        if (!sharedHostControl)
-            interruptController = attachInterruptController(message.irqBuffer)
-        else {
-            const bootstrapFlags = attachInterruptController(message.irqBuffer).consume();
-            if (bootstrapFlags) interruptController.signal(bootstrapFlags);
-        }
-        httpRpc = attachHttpRpcController(message.httpRpcBuffer)
-        controlStream = attachControlStorage(message.controlStorage);
-        liveDerp = attachDerpStorage(message.liveDerpStorage);
-        if (message.tunnelIngressBuffer && message.tunnelEgressBuffer && message.tunnelControlBuffer) {
-            tunnel = {
-                ingress: attachTunnelRing(message.tunnelIngressBuffer),
-                egress: attachTunnelRing(message.tunnelEgressBuffer),
-                control: attachTunnelControl(message.tunnelControlBuffer),
-            };
-        }
-        return
-    }
-
     if (message?.type === 'run-session') {
         if (sessionRun) return;
         // Keep session lifecycle operations serialized across Worker yields.
@@ -748,7 +732,7 @@ self.onmessage = async event => {
         return;
 
     try {
-        // SAB traffic, including Stop, remains available during a guest run.
+        // The running guest services Tailnet operations through its input ring.
         if (sessionRun) await sessionRun;
         const result = await invoke(message.method, message.args ?? []);
         self.postMessage(
@@ -767,7 +751,7 @@ self.onmessage = async event => {
 
 getBrowserExports()
     .then(() => {
-        self.postMessage({type: 'ready', sharedHostControl});
+        self.postMessage({type: 'ready', sharedHostControl, hostTransport});
     })
     .catch(error => {
         self.postMessage({

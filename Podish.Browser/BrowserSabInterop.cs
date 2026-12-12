@@ -10,7 +10,7 @@ internal static partial class BrowserSabInterop
 {
     internal const int LogChunkSize = 4096;
     internal const int QueuePacketBufferSize = 64 * 1024;
-    internal const int HttpRpcResponseCapacity = 128 * 1024;
+    internal const int HttpRpcChunkCapacity = 128 * 1024;
     internal const int LogFlagBegin = 1 << 0;
     internal const int LogFlagEnd = 1 << 1;
     internal const int IrqInputReady = 1 << 0;
@@ -148,6 +148,9 @@ internal static partial class BrowserSabInterop
     [JSImport("publishTailnetResponse", "podish-worker.mjs")]
     internal static partial void PublishTailnetResponse(int id, bool ok, string value, bool json);
 
+    [JSImport("publishTailnetStorage", "podish-worker.mjs")]
+    internal static partial void PublishTailnetStorage(int id, bool relay, int address, int size);
+
     [JSImport("controlStatus", "podish-worker.mjs")]
     internal static partial int ControlStatus();
 
@@ -189,8 +192,8 @@ internal static partial class BrowserSabInterop
     [JSImport("httpRpcGetRequestFlags", "podish-worker.mjs")]
     internal static partial int HttpRpcGetRequestFlags(int requestId);
 
-    [JSImport("httpRpcTryReadStreamChunkIntoMemory", "podish-worker.mjs")]
-    internal static unsafe partial int HttpRpcTryReadStreamChunkIntoMemory(
+    [JSImport("httpRpcTryReadStreamChunk", "podish-worker.mjs")]
+    internal static partial int HttpRpcTryReadStreamChunk(
         int requestId,
         nint destination,
         int destinationLength);

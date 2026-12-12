@@ -1,7 +1,6 @@
 export const HTTP_RPC_SLOT_COUNT = 32
 export const HTTP_RPC_REQUEST_TEXT_CAPACITY = 4096
-export const HTTP_RPC_RESPONSE_CAPACITY = 128 * 1024
-export const HTTP_RPC_CHUNK_CAPACITY = HTTP_RPC_RESPONSE_CAPACITY
+export const HTTP_RPC_CHUNK_CAPACITY = 128 * 1024
 
 export const HTTP_RPC_RANGE_MODE_NONE = 0
 export const HTTP_RPC_RANGE_MODE_OPEN_ENDED = 1
@@ -16,6 +15,8 @@ export const HTTP_RPC_STATE_EOF = 5
 export const HTTP_RPC_STATE_ERROR = 6
 export const HTTP_RPC_STATE_CANCELLED = 7
 const HTTP_RPC_STATE_ALLOCATING = 8
+const HTTP_RPC_STATE_PUBLISHING = 9
+const HTTP_RPC_STATE_CLOSING = 10
 
 export const HTTP_RPC_OPCODE_STREAM_GET = 1
 
@@ -37,7 +38,7 @@ export const HTTP_RPC_FLAG_CANCELLED = 1 << 4
 
 const HEADER_NEXT_REQUEST_ID_INDEX = 0
 const HEADER_I32_COUNT = 1
-const SLOT_META_I32_COUNT = 15
+const SLOT_META_I32_COUNT = 17
 
 const SLOT_META_STATE = 0
 const SLOT_META_REQUEST_ID = 1
@@ -54,26 +55,25 @@ const SLOT_META_RANGE_START_LOW = 11
 const SLOT_META_RANGE_START_HIGH = 12
 const SLOT_META_RANGE_LENGTH = 13
 const SLOT_META_CLOSE_PENDING = 14
+const SLOT_META_DESTINATION = 15
+const SLOT_META_READ_GENERATION = 16
+
+const METADATA_BYTES = HTTP_RPC_SLOT_COUNT * SLOT_META_I32_COUNT * 4
+const REQUEST_BYTES = HTTP_RPC_SLOT_COUNT * HTTP_RPC_REQUEST_TEXT_CAPACITY
+export const HTTP_RPC_STORAGE_BYTES = HEADER_I32_COUNT * 4 + METADATA_BYTES + REQUEST_BYTES
 
 export function createHttpRpcStorage() {
-    const metadataBytes = HTTP_RPC_SLOT_COUNT * SLOT_META_I32_COUNT * 4
-    const requestBytes = HTTP_RPC_SLOT_COUNT * HTTP_RPC_REQUEST_TEXT_CAPACITY
-    const responseBytes = HTTP_RPC_SLOT_COUNT * HTTP_RPC_RESPONSE_CAPACITY
-    const totalBytes = HEADER_I32_COUNT * 4 + metadataBytes + requestBytes + responseBytes
-    const buffer = new SharedArrayBuffer(totalBytes)
-    const header = new Int32Array(buffer, 0, HEADER_I32_COUNT)
-    Atomics.store(header, HEADER_NEXT_REQUEST_ID_INDEX, 0)
-    return buffer
+    return new SharedArrayBuffer(HTTP_RPC_STORAGE_BYTES)
 }
 
-export function attachHttpRpcController(buffer) {
-    const header = new Int32Array(buffer, 0, HEADER_I32_COUNT)
-    const metadataOffset = HEADER_I32_COUNT * 4
+export function attachHttpRpcController(buffer, byteOffset = 0) {
+    if (!(buffer instanceof SharedArrayBuffer) || !Number.isSafeInteger(byteOffset) || byteOffset < 0 ||
+        byteOffset % 4 || byteOffset + HTTP_RPC_STORAGE_BYTES > buffer.byteLength)
+        throw new RangeError('HTTP RPC descriptors outside shared memory')
+    const header = new Int32Array(buffer, byteOffset, HEADER_I32_COUNT)
+    const metadataOffset = byteOffset + HEADER_I32_COUNT * 4
     const metadata = new Int32Array(buffer, metadataOffset, HTTP_RPC_SLOT_COUNT * SLOT_META_I32_COUNT)
-    const requestOffset = metadataOffset + HTTP_RPC_SLOT_COUNT * SLOT_META_I32_COUNT * 4
-    const responseOffset = requestOffset + HTTP_RPC_SLOT_COUNT * HTTP_RPC_REQUEST_TEXT_CAPACITY
-    const requestArena = new Uint8Array(buffer, requestOffset, HTTP_RPC_SLOT_COUNT * HTTP_RPC_REQUEST_TEXT_CAPACITY)
-    const responseArena = new Uint8Array(buffer, responseOffset, HTTP_RPC_SLOT_COUNT * HTTP_RPC_RESPONSE_CAPACITY)
+    const requestArena = new Uint8Array(buffer, metadataOffset + METADATA_BYTES, REQUEST_BYTES)
 
     function slotBase(slotId) {
         return slotId * SLOT_META_I32_COUNT
@@ -87,8 +87,12 @@ export function attachHttpRpcController(buffer) {
         return slotId * HTTP_RPC_REQUEST_TEXT_CAPACITY
     }
 
-    function responseOffsetForSlot(slotId) {
-        return slotId * HTTP_RPC_RESPONSE_CAPACITY
+    function load(slotId, field) {
+        return Atomics.load(metadata, slotFieldIndex(slotId, field))
+    }
+
+    function store(slotId, field, value) {
+        Atomics.store(metadata, slotFieldIndex(slotId, field), value)
     }
 
     function resetSlot(slotId) {
@@ -108,6 +112,17 @@ export function attachHttpRpcController(buffer) {
 
     function getFlags(slotId) {
         return Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_FLAGS)) | 0
+    }
+
+    function takeRequestId() {
+        let value = Atomics.load(header, HEADER_NEXT_REQUEST_ID_INDEX)
+        while (value < 0x7fffffff) {
+            const observed = Atomics.compareExchange(header, HEADER_NEXT_REQUEST_ID_INDEX, value, value + 1)
+            if (observed === value)
+                return value + 1
+            value = observed
+        }
+        return HTTP_RPC_RESULT_INVALID_REQUEST
     }
 
     function tryBeginStreamRequest(urlBytes, rangeMode = HTTP_RPC_RANGE_MODE_NONE, rangeStartLow = 0, rangeStartHigh = 0, rangeLength = -1, timeoutMs = -1, asynchronous = false) {
@@ -131,7 +146,11 @@ export function attachHttpRpcController(buffer) {
             if (Atomics.compareExchange(metadata, stateIndex, HTTP_RPC_STATE_FREE, HTTP_RPC_STATE_ALLOCATING) !== HTTP_RPC_STATE_FREE)
                 continue
 
-            const requestId = (Atomics.add(header, HEADER_NEXT_REQUEST_ID_INDEX, 1) + 1) | 0
+            const requestId = takeRequestId()
+            if (requestId < 0) {
+                resetSlot(slotId)
+                return requestId
+            }
             const requestBase = requestOffsetForSlot(slotId)
             requestArena.fill(0, requestBase, requestBase + HTTP_RPC_REQUEST_TEXT_CAPACITY)
             requestArena.set(urlBytes, requestBase)
@@ -163,7 +182,8 @@ export function attachHttpRpcController(buffer) {
         for (let slotId = 0; slotId < HTTP_RPC_SLOT_COUNT; slotId += 1) {
             if ((Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_REQUEST_ID)) | 0) !== (requestId | 0))
                 continue
-            if (getSlotState(slotId) === HTTP_RPC_STATE_FREE)
+            const state = getSlotState(slotId)
+            if (state === HTTP_RPC_STATE_FREE || state === HTTP_RPC_STATE_CLOSING)
                 continue
             return slotId
         }
@@ -175,39 +195,6 @@ export function attachHttpRpcController(buffer) {
         if (slotId < 0)
             return 0
         return getFlags(slotId)
-    }
-
-    function tryScheduleRead(requestId, requestedLength) {
-        if (requestedLength < 0) {
-            console.warn(`[http-rpc/shared] schedule-invalid requestId=${requestId} requestedLength=${requestedLength}`)
-            return HTTP_RPC_RESULT_INVALID_REQUEST
-        }
-        const slotId = findSlotByRequestId(requestId)
-        if (slotId < 0) {
-            console.warn(`[http-rpc/shared] schedule-missing requestId=${requestId} requestedLength=${requestedLength}`)
-            return HTTP_RPC_RESULT_INVALID_REQUEST
-        }
-        const state = getSlotState(slotId)
-        if (state === HTTP_RPC_STATE_BEGIN_PENDING || state === HTTP_RPC_STATE_READ_PENDING)
-            return HTTP_RPC_RESULT_PENDING
-        if (state === HTTP_RPC_STATE_CHUNK_READY || state === HTTP_RPC_STATE_EOF)
-            return HTTP_RPC_RESULT_OK
-        if (state === HTTP_RPC_STATE_ERROR || state === HTTP_RPC_STATE_CANCELLED)
-            return Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_RESULT_CODE)) | 0
-        if (state !== HTTP_RPC_STATE_OPEN) {
-            console.warn(`[http-rpc/shared] schedule-bad-state requestId=${requestId} slot=${slotId} state=${state}`)
-            return HTTP_RPC_RESULT_INVALID_REQUEST
-        }
-
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_REQUESTED_LENGTH), requestedLength | 0)
-        return Atomics.compareExchange(
-            metadata,
-            slotFieldIndex(slotId, SLOT_META_STATE),
-            HTTP_RPC_STATE_OPEN,
-            HTTP_RPC_STATE_READ_PENDING
-        ) === HTTP_RPC_STATE_OPEN
-            ? HTTP_RPC_RESULT_PENDING
-            : HTTP_RPC_RESULT_PENDING
     }
 
     function readBeginRequest(slotId) {
@@ -242,126 +229,155 @@ export function attachHttpRpcController(buffer) {
         }
     }
 
-    function readPendingChunkRequest(slotId) {
-        if (slotId < 0 || slotId >= HTTP_RPC_SLOT_COUNT)
-            return null
-        if (getSlotState(slotId) !== HTTP_RPC_STATE_READ_PENDING ||
-            Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_CLOSE_PENDING)))
+    function readPendingChunkRequest(slotId, requestId, generation) {
+        if (slotId < 0 || slotId >= HTTP_RPC_SLOT_COUNT ||
+            getSlotState(slotId) !== HTTP_RPC_STATE_READ_PENDING ||
+            load(slotId, SLOT_META_REQUEST_ID) !== requestId ||
+            load(slotId, SLOT_META_READ_GENERATION) !== generation)
             return null
 
         return {
             slotId,
-            requestId: Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_REQUEST_ID)) | 0,
-            requestedLength: Math.max(0, Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_REQUESTED_LENGTH)) | 0),
-            timeoutMs: Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_TIMEOUT_MS)) | 0,
+            requestId,
+            generation,
+            destination: load(slotId, SLOT_META_DESTINATION) >>> 0,
+            requestedLength: load(slotId, SLOT_META_REQUESTED_LENGTH),
         }
     }
 
-    function markStarted(slotId, requestId, statusCode = 200) {
-        if ((Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_REQUEST_ID)) | 0) !== (requestId | 0))
+    function claimPublish(slotId, requestId, generation) {
+        if (slotId < 0 || slotId >= HTTP_RPC_SLOT_COUNT || load(slotId, SLOT_META_REQUEST_ID) !== requestId)
             return false
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_STATUS_CODE), statusCode | 0)
-        setFlags(slotId, HTTP_RPC_FLAG_STARTED)
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_STATE), HTTP_RPC_STATE_OPEN)
-        return true
+        const state = generation === undefined ? HTTP_RPC_STATE_BEGIN_PENDING : HTTP_RPC_STATE_READ_PENDING
+        if (generation !== undefined && load(slotId, SLOT_META_READ_GENERATION) !== generation)
+            return false
+        return Atomics.compareExchange(metadata, slotFieldIndex(slotId, SLOT_META_STATE),
+            state, HTTP_RPC_STATE_PUBLISHING) === state
     }
 
-    function writeChunk(slotId, requestId, payloadBytes, statusCode = 200) {
-        if ((Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_REQUEST_ID)) | 0) !== (requestId | 0))
-            return false
-        if (payloadBytes.length > HTTP_RPC_RESPONSE_CAPACITY)
-            return completeFailure(slotId, requestId, HTTP_RPC_RESULT_TOO_LARGE)
-
-        const responseBase = responseOffsetForSlot(slotId)
-        responseArena.fill(0, responseBase, responseBase + HTTP_RPC_RESPONSE_CAPACITY)
-        responseArena.set(payloadBytes, responseBase)
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_STATUS_CODE), statusCode | 0)
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_RESULT_CODE), HTTP_RPC_RESULT_OK)
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_RESPONSE_LENGTH), payloadBytes.length | 0)
-        setFlags(slotId, HTTP_RPC_FLAG_STARTED | HTTP_RPC_FLAG_CHUNK_READY)
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_STATE), HTTP_RPC_STATE_CHUNK_READY)
-        return true
-    }
-
-    function markEof(slotId, requestId) {
-        if ((Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_REQUEST_ID)) | 0) !== (requestId | 0))
-            return false
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_RESULT_CODE), HTTP_RPC_RESULT_OK)
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_RESPONSE_LENGTH), 0)
-        setFlags(slotId, HTTP_RPC_FLAG_STARTED | HTTP_RPC_FLAG_EOF)
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_STATE), HTTP_RPC_STATE_EOF)
-        return true
-    }
-
-    function completeFailure(slotId, requestId, resultCode) {
-        if ((Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_REQUEST_ID)) | 0) !== (requestId | 0))
-            return false
-        console.warn(`[http-rpc/shared] failure slot=${slotId} requestId=${requestId} resultCode=${resultCode}`)
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_RESULT_CODE), resultCode | 0)
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_RESPONSE_LENGTH), 0)
-        Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_REQUESTED_LENGTH), 0)
-        const flags = resultCode === HTTP_RPC_RESULT_CANCELLED
-            ? HTTP_RPC_FLAG_STARTED | HTTP_RPC_FLAG_CANCELLED
-            : HTTP_RPC_FLAG_STARTED | HTTP_RPC_FLAG_ERROR
+    function finishPublish(slotId, state, flags, result, length = 0) {
+        store(slotId, SLOT_META_RESULT_CODE, result)
+        store(slotId, SLOT_META_RESPONSE_LENGTH, length)
         setFlags(slotId, flags)
-        Atomics.store(
-            metadata,
-            slotFieldIndex(slotId, SLOT_META_STATE),
-            resultCode === HTTP_RPC_RESULT_CANCELLED ? HTTP_RPC_STATE_CANCELLED : HTTP_RPC_STATE_ERROR
-        )
+        const index = slotFieldIndex(slotId, SLOT_META_STATE)
+        Atomics.store(metadata, index, state)
+        Atomics.notify(metadata, index)
+    }
+
+    function markStarted(slotId, requestId) {
+        if (!claimPublish(slotId, requestId))
+            return false
+        finishPublish(slotId, HTTP_RPC_STATE_OPEN, HTTP_RPC_FLAG_STARTED, HTTP_RPC_RESULT_OK)
         return true
     }
 
-    function tryReadStreamChunkInto(requestId, destinationView, destinationOffset = 0, destinationLength = destinationView?.length ?? 0) {
-        const slotId = findSlotByRequestId(requestId)
-        if (slotId < 0) {
-            console.warn(`[http-rpc/shared] read-missing requestId=${requestId} destinationLength=${destinationLength}`)
-            return HTTP_RPC_RESULT_INVALID_REQUEST
+    function writeChunk(request, payload, backing) {
+        const {slotId, requestId, generation} = request
+        if (!claimPublish(slotId, requestId, generation))
+            return false
+
+        // The owner's pin stays alive through PUBLISHING. The page claims
+        // and writes in one synchronous turn, after all reads have settled.
+        const destination = load(slotId, SLOT_META_DESTINATION) >>> 0
+        const capacity = load(slotId, SLOT_META_REQUESTED_LENGTH)
+        try {
+            if (!(backing instanceof SharedArrayBuffer) || !(payload instanceof Uint8Array) ||
+                destination + capacity > backing.byteLength || payload.byteLength > capacity)
+                throw new RangeError('HTTP RPC destination outside the published buffer')
+            new Uint8Array(backing, destination, payload.byteLength).set(payload)
+        } catch {
+            publishFailure(slotId, HTTP_RPC_RESULT_INVALID_REQUEST)
+            return false
         }
+        finishPublish(slotId, HTTP_RPC_STATE_CHUNK_READY, HTTP_RPC_FLAG_STARTED | HTTP_RPC_FLAG_CHUNK_READY,
+            HTTP_RPC_RESULT_OK, payload.byteLength)
+        return true
+    }
+
+    function markEof(slotId, requestId, generation) {
+        if (!claimPublish(slotId, requestId, generation))
+            return false
+        finishPublish(slotId, HTTP_RPC_STATE_EOF, HTTP_RPC_FLAG_STARTED | HTTP_RPC_FLAG_EOF, HTTP_RPC_RESULT_OK)
+        return true
+    }
+
+    function publishFailure(slotId, resultCode) {
+        const cancelled = resultCode === HTTP_RPC_RESULT_CANCELLED
+        finishPublish(slotId, cancelled ? HTTP_RPC_STATE_CANCELLED : HTTP_RPC_STATE_ERROR,
+            HTTP_RPC_FLAG_STARTED | (cancelled ? HTTP_RPC_FLAG_CANCELLED : HTTP_RPC_FLAG_ERROR), resultCode)
+    }
+
+    function completeFailure(slotId, requestId, resultCode, generation) {
+        if (!claimPublish(slotId, requestId, generation))
+            return false
+        publishFailure(slotId, resultCode)
+        return true
+    }
+
+    function tryReadStreamChunk(requestId, destination, destinationLength, schedule) {
+        if (!destination || destinationLength <= 0)
+            return HTTP_RPC_RESULT_INVALID_REQUEST
+
+        const slotId = findSlotByRequestId(requestId)
+        if (slotId < 0)
+            return HTTP_RPC_RESULT_INVALID_REQUEST
 
         const state = getSlotState(slotId)
-        if (state === HTTP_RPC_STATE_BEGIN_PENDING || state === HTTP_RPC_STATE_READ_PENDING)
+        if (state === HTTP_RPC_STATE_BEGIN_PENDING || state === HTTP_RPC_STATE_READ_PENDING ||
+            state === HTTP_RPC_STATE_PUBLISHING)
             return HTTP_RPC_RESULT_PENDING
 
         if (state === HTTP_RPC_STATE_OPEN) {
-            const scheduled = tryScheduleRead(requestId, destinationLength)
-            return scheduled === HTTP_RPC_RESULT_OK ? HTTP_RPC_RESULT_PENDING : scheduled
+            const generation = load(slotId, SLOT_META_READ_GENERATION) + 1
+            if (generation > 0x7fffffff)
+                return HTTP_RPC_RESULT_INVALID_REQUEST
+            store(slotId, SLOT_META_READ_GENERATION, generation)
+            store(slotId, SLOT_META_DESTINATION, destination)
+            store(slotId, SLOT_META_REQUESTED_LENGTH, Math.min(destinationLength, HTTP_RPC_CHUNK_CAPACITY))
+            Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_STATE), HTTP_RPC_STATE_READ_PENDING)
+            schedule(slotId, requestId, generation)
+            return HTTP_RPC_RESULT_PENDING
         }
 
         if (state === HTTP_RPC_STATE_CHUNK_READY) {
-            const responseLength = Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_RESPONSE_LENGTH)) | 0
-            if (responseLength > destinationLength) {
-                return HTTP_RPC_RESULT_TOO_LARGE
-            }
-            if (responseLength > 0 && destinationView) {
-                const responseBase = responseOffsetForSlot(slotId)
-                destinationView.set(responseArena.subarray(responseBase, responseBase + responseLength), destinationOffset)
-            }
-            Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_RESPONSE_LENGTH), 0)
+            const length = load(slotId, SLOT_META_RESPONSE_LENGTH)
+            if ((load(slotId, SLOT_META_DESTINATION) >>> 0) !== destination || length > destinationLength)
+                return HTTP_RPC_RESULT_INVALID_REQUEST
+
             setFlags(slotId, HTTP_RPC_FLAG_STARTED)
-            Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_STATE), HTTP_RPC_STATE_OPEN)
-            return responseLength
+            store(slotId, SLOT_META_STATE, HTTP_RPC_STATE_OPEN)
+            return length
         }
 
         if (state === HTTP_RPC_STATE_EOF)
             return 0
 
-        return Atomics.load(metadata, slotFieldIndex(slotId, SLOT_META_RESULT_CODE)) | 0 || HTTP_RPC_RESULT_NETWORK_ERROR
+        return load(slotId, SLOT_META_RESULT_CODE) || HTTP_RPC_RESULT_NETWORK_ERROR
     }
 
     function closeRequest(requestId) {
         const slotId = findSlotByRequestId(requestId)
         if (slotId < 0)
             return false
-        const state = getSlotState(slotId)
-        if (state === HTTP_RPC_STATE_BEGIN_PENDING || state === HTTP_RPC_STATE_READ_PENDING) {
-            // The browser thread may be publishing into the shared response arena.
-            // Let that thread reclaim the slot before the worker can reuse it.
-            Atomics.store(metadata, slotFieldIndex(slotId, SLOT_META_CLOSE_PENDING), 1)
-        } else {
-            resetSlot(slotId)
+
+        const index = slotFieldIndex(slotId, SLOT_META_STATE)
+        while (load(slotId, SLOT_META_REQUEST_ID) === requestId) {
+            const state = Atomics.load(metadata, index)
+            if (state === HTTP_RPC_STATE_FREE || state === HTTP_RPC_STATE_CLOSING)
+                return false
+            if (state === HTTP_RPC_STATE_PUBLISHING) {
+                // This executes on the emulator Worker. A pending Fetch is
+                // cancellable immediately. Only a claimed synchronous write
+                // requires waiting before unpinning its destination.
+                Atomics.wait(metadata, index, HTTP_RPC_STATE_PUBLISHING, 100)
+                continue
+            }
+            if (Atomics.compareExchange(metadata, index, state, HTTP_RPC_STATE_CLOSING) === state) {
+                store(slotId, SLOT_META_CLOSE_PENDING, 1)
+                return true
+            }
         }
-        return true
+        return false
     }
 
     function reclaimClosedRequests() {
@@ -382,14 +398,13 @@ export function attachHttpRpcController(buffer) {
         getRequestFlags,
         tryBeginStreamRequest,
         findSlotByRequestId,
-        tryScheduleRead,
         readBeginRequest,
         readPendingChunkRequest,
         markStarted,
         writeChunk,
         markEof,
         completeFailure,
-        tryReadStreamChunkInto,
+        tryReadStreamChunk,
         closeRequest,
         reclaimClosedRequests,
     }

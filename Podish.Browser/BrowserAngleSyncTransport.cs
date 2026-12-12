@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices.JavaScript;
 using System.Runtime.Versioning;
 using System.Diagnostics;
@@ -15,6 +16,9 @@ namespace Podish.Browser;
 [SupportedOSPlatform("browser")]
 internal sealed partial class BrowserAngleSyncTransport
 {
+    private const int ReadbackReady = 1;
+    private const int ReadbackComplete = 2;
+    private const int ReadbackSeedFallback = 3;
     private readonly KernelScheduler _scheduler;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly List<Cleanup> _resources = [];
@@ -170,12 +174,34 @@ internal sealed partial class BrowserAngleSyncTransport
         uint[] args, byte[] payload, GuestMemory guest, ulong destination, VmArea? expectedArea)
     {
         if (_failed) return (-(int)Errno.EIO, false);
-        int token = SubmitReadback(op, context, draw, read, args, payload);
-        if (token <= 0) return (token < 0 ? token : -(int)Errno.EIO, false);
+        // ANGLE can read or write this view until its terminal receipt.
+        // A fixed scope confined to the submit import would end too soon.
+        using var payloadPin = payload.AsMemory().Pin();
         try
         {
+            int token = SubmitReadback(op, context, draw, read, args, payloadPin, payload.Length);
+            if (token < 0) return (token, false);
+            if (token == 0) throw new InvalidOperationException("Missing readback submission receipt.");
             int status = await ReadbackStatusAsync(token);
-            if (status == 1)
+            if (status == ReadbackSeedFallback)
+            {
+                _scheduler.AssertSchedulerThread();
+                bool seeded = false;
+                try
+                {
+                    if (expectedArea == null ||
+                        ReferenceEquals(guest.ResidentOutputArea(destination, payload.Length), expectedArea))
+                    {
+                        guest.Read(destination, payload);
+                        seeded = true;
+                    }
+                }
+                catch (GuestTransferException) { }
+                if (DecideReadback(token, 0, 0, seeded) < 0)
+                    throw new InvalidOperationException("Readback seed decision not accepted.");
+                status = await ReadbackStatusAsync(token);
+            }
+            if (status == ReadbackReady)
             {
                 _scheduler.AssertSchedulerThread();
                 GuestMemory.PinnedResidentOutput? lease = null;
@@ -215,14 +241,14 @@ internal sealed partial class BrowserAngleSyncTransport
                 else lease?.Dispose();
                 if (decision < 0)
                 {
-                    if (DecideReadback(token, 0, 0) < 0)
+                    if (DecideReadback(token, 0, 0, true) < 0)
                         throw new InvalidOperationException("Readback decision not accepted.");
                     status = await ReadbackStatusAsync(token);
                 }
                 else status = PollReadback(token);
             }
-            if (status != 2) throw new InvalidOperationException("No readback terminal receipt.");
-            return FinishReadback(token, payload);
+            if (status != ReadbackComplete) throw new InvalidOperationException("No readback terminal receipt.");
+            return FinishReadback(token);
         }
         catch (Exception)
         {
@@ -241,28 +267,25 @@ internal sealed partial class BrowserAngleSyncTransport
             _scheduler.WaitSynchronousHostReply(() => PollReadback(token));
     }
 
-    private static unsafe int SubmitReadback(int op, int context, int draw, int read, uint[] args, byte[] payload)
+    private static unsafe int SubmitReadback(int op, int context, int draw, int read, uint[] args,
+        MemoryHandle payloadPin, int length)
     {
         fixed (uint* words = args)
-        fixed (byte* bytes = payload)
-            return SubmitReadbackNative(op, context, draw, read, (nint)words, (nint)bytes, payload.Length);
+            return SubmitReadbackNative(op, context, draw, read, (nint)words, (nint)payloadPin.Pointer, length);
     }
 
     private static unsafe int CommitReadback(int token, uint[] descriptors)
     {
         fixed (uint* segments = descriptors)
-            return DecideReadback(token, (nint)segments, descriptors.Length / 2);
+            return DecideReadback(token, (nint)segments, descriptors.Length / 2, true);
     }
 
-    private static unsafe (int Result, bool Direct) FinishReadback(int token, byte[] payload)
+    private static unsafe (int Result, bool Direct) FinishReadback(int token)
     {
         int direct = 0;
-        fixed (byte* bytes = payload)
-        {
-            int result = FinishReadbackNative(token, (nint)bytes, payload.Length, (nint)(&direct));
-            if (result == int.MinValue) throw new InvalidOperationException("Missing readback result.");
-            return (result, direct != 0);
-        }
+        int result = FinishReadbackNative(token, (nint)(&direct));
+        if (result == int.MinValue) throw new InvalidOperationException("Missing readback result.");
+        return (result, direct != 0);
     }
 
     private static unsafe int SubmitResident(int op, int context, int draw, int read, uint[] args, uint[] descriptors, int length)
@@ -325,9 +348,9 @@ internal sealed partial class BrowserAngleSyncTransport
     [JSImport("pollAngleReadback", "podish-worker.mjs")]
     private static partial int PollReadback(int token);
     [JSImport("decideAngleReadback", "podish-worker.mjs")]
-    private static partial int DecideReadback(int token, nint descriptors, int count);
+    private static partial int DecideReadback(int token, nint descriptors, int count, bool seeded);
     [JSImport("finishAngleReadback", "podish-worker.mjs")]
-    private static partial int FinishReadbackNative(int token, nint payload, int length, nint direct);
+    private static partial int FinishReadbackNative(int token, nint direct);
     [JSImport("submitAngleResidentUpload", "podish-worker.mjs")]
     private static partial int SubmitResidentUpload(int op, int context, int draw, int read, nint args, nint descriptors, int count, int length);
     [JSImport("pollAngleResidentUpload", "podish-worker.mjs")]

@@ -84,10 +84,6 @@ async function boundedBody(response, maxLength) {
     return result
 }
 
-function byteResponse(bytes) {
-    return new Response(bytes, {status: 200})
-}
-
 export function imageCacheOptions(search = globalThis.location?.search ?? '') {
     const params = new URLSearchParams(search)
     const requested = params.get('imageCache')
@@ -651,14 +647,28 @@ export class PreparedImageCache {
         }
     }
 
-    async response(url, {start, length, signal} = {}) {
+    async #openSource(url, {start, length, signal} = {}) {
+        let cancelled = false
+        const cancel = () => { cancelled = true }
         if (this.metadata.has(url)) {
             assert(start === undefined, 'metadata must be fetched in full')
             const descriptor = this.metadata.get(url)
             if (this.prefetchMarked.delete(cacheKey(descriptor))) this.counters.prefetchDemandHits++
             const pending = this.#getMetadata(url)
             this.warmIndexes(url)
-            return byteResponse(await pending)
+            const bytes = await pending
+            let offset = 0
+            return {
+                status: 200, cancel,
+                async pull(maxLength) {
+                    abortIfNeeded(signal)
+                    if (cancelled || offset === bytes.length) return null
+                    const next = Math.min(bytes.length, offset + maxLength)
+                    const view = bytes.subarray(offset, next)
+                    offset = next
+                    return view
+                },
+            }
         }
         const blob = this.blobs.get(url)
         if (!blob) return null
@@ -666,41 +676,70 @@ export class PreparedImageCache {
             'TAR read requires a bounded byte range')
         let offset = Math.min(start, blob.size)
         const end = offset + Math.min(length, blob.size - offset)
+        let lastIndex = -1
+        let block
         const cache = this
-        let cancelled = false
-        const stream = new ReadableStream({
-            async pull(controller) {
-                if (cancelled) return
+        return {
+            // A caller whose requested range passes the TAR length sees EOF.
+            status: 206, cancel,
+            async pull(maxLength) {
                 abortIfNeeded(signal)
-                if (offset >= end) {
-                    controller.close()
-                    return
+                if (cancelled || offset >= end) return null
+                const index = Math.floor(offset / BLOCK_SIZE)
+                const skip = offset - index * BLOCK_SIZE
+                if (index !== lastIndex) {
+                    cache.noteDemand(url, index)
+                    const pending = cache.#getBlock(url, index)
+                    cache.pumpProfile()
+                    if (cache.parallel) {
+                        const last = Math.min(Math.floor((end - 1) / BLOCK_SIZE), index + MAX_PREFETCH)
+                        for (let next = index + 1; next <= last; next++) cache.prefetchBlock(url, next)
+                    }
+                    block = await pending
+                    lastIndex = index
                 }
-                const i = Math.floor(offset / BLOCK_SIZE)
-                const skip = offset - i * BLOCK_SIZE
-                cache.noteDemand(url, i)
-                const pending = cache.#getBlock(url, i)
-                cache.pumpProfile()
-                if (cache.parallel) {
-                    const last = Math.min(Math.floor((end - 1) / BLOCK_SIZE), i + MAX_PREFETCH)
-                    for (let next = i + 1; next <= last; next++) cache.prefetchBlock(url, next)
-                }
-                const block = await pending
-                if (cancelled) return
+                if (cancelled) return null
                 abortIfNeeded(signal)
-                const n = Math.min(end - offset, block.length - skip)
+                const n = Math.min(maxLength, end - offset, block.length - skip)
                 assert(n > 0, 'short verified block')
                 cache.counters.demandBytes += n
-                // ReadableStream exposes its chunks to callers. Copy only
-                // the requested slice, never hand out a mutable cache view.
-                controller.enqueue(block.slice(skip, skip + n))
                 offset += n
+                return block.subarray(skip, skip + n)
             },
-            cancel() { cancelled = true },
+        }
+    }
+
+    // Trusted RPC consumer. The callback copies from the verified view
+    // synchronously into a claimed Wasm destination before returning.
+    async openHttpReader(url, options) {
+        const source = await this.#openSource(url, options)
+        if (!source) return null
+        return {
+            status: source.status,
+            cancel: source.cancel,
+            async readInto(maxLength, consume) {
+                assert(Number.isSafeInteger(maxLength) && maxLength > 0, 'invalid RPC read length')
+                const bytes = await source.pull(maxLength)
+                if (bytes === null) return false
+                consume(bytes)
+                return true
+            },
+        }
+    }
+
+    async response(url, options) {
+        const source = await this.#openSource(url, options)
+        if (!source) return null
+        const stream = new ReadableStream({
+            async pull(controller) {
+                const bytes = await source.pull(Infinity)
+                if (bytes === null) controller.close()
+                else controller.enqueue(bytes.slice())
+            },
+            // Public consumers receive independently owned bytes.
+            cancel: source.cancel,
         }, {highWaterMark: 0})
-        // The RPC reader expects EOF if its requested window passes TAR EOF;
-        // do not create Content-Range for an empty body.
-        return new Response(stream, {status: 206})
+        return new Response(stream, {status: source.status})
     }
 
     async preload({concurrency = 4, onProgress = () => {}} = {}) {

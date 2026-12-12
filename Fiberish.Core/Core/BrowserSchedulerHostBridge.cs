@@ -35,8 +35,7 @@ public static class BrowserSchedulerHostBridge
         {
             lock (Sync)
             {
-                return _armTimer != null
-                       && _cancelTimer != null
+                return (_nativeWaitTimeout || (_armTimer != null && _cancelTimer != null))
                        && _signalInterrupt != null
                        && _waitForInterrupt != null
                        && _pollInterrupt != null
@@ -52,8 +51,8 @@ public static class BrowserSchedulerHostBridge
         int irqTimer,
         int irqSchedulerWake,
         int irqHttpRpc,
-        Action<int> armTimer,
-        Action cancelTimer,
+        Action<int>? armTimer,
+        Action? cancelTimer,
         Action<int> signalInterrupt,
         Func<int, int, int> waitForInterrupt,
         Func<int, int> pollInterrupt,
@@ -85,7 +84,7 @@ public static class BrowserSchedulerHostBridge
     }
 
     // Native memory.atomic.wait32 supports a deadline directly. The
-    // bootstrap/qualification JS pump still uses the existing timer IRQ.
+    // Qualification hosts may provide a JS timer instead.
     public static void EnableNativeWaitTimeout()
     {
         lock (Sync) _nativeWaitTimeout = true;
@@ -221,8 +220,7 @@ public static class BrowserSchedulerHostBridge
             nativeWaitTimeout = _nativeWaitTimeout;
         }
 
-        if (armTimer == null
-            || cancelTimer == null
+        if ((!nativeWaitTimeout && (armTimer == null || cancelTimer == null))
             || signalInterrupt == null
             || waitForInterrupt == null
             || pollInterrupt == null
@@ -257,7 +255,7 @@ public static class BrowserSchedulerHostBridge
         }
 
         if (timeoutMs >= 0)
-            armTimer(timeoutMs);
+            armTimer!(timeoutMs);
         try
         {
             while (true)
@@ -272,7 +270,7 @@ public static class BrowserSchedulerHostBridge
         finally
         {
             if (timeoutMs >= 0)
-                cancelTimer();
+                cancelTimer!();
         }
     }
 
