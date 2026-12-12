@@ -90,6 +90,20 @@ internal sealed class SeccompFilter
         return new SeccompFilter(instructions, previous);
     }
 
+    internal byte[] CaptureBytes()
+    {
+        var bytes = new byte[_instructions.Length * 8];
+        for (int i = 0; i < _instructions.Length; i++)
+        {
+            var insn = _instructions[i];
+            var raw = bytes.AsSpan(i * 8, 8);
+            BinaryPrimitives.WriteUInt16LittleEndian(raw, insn.Code);
+            raw[2] = insn.Jt; raw[3] = insn.Jf;
+            BinaryPrimitives.WriteUInt32LittleEndian(raw[4..], insn.K);
+        }
+        return bytes;
+    }
+
     // Admission proof for the Android strict identity profile. Recognize
     // the entire exact Bionic setresuid/setresgid range policy, not merely
     // a filter count or sample evaluation. Other cBPF programs still execute

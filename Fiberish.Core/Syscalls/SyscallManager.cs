@@ -306,6 +306,14 @@ public partial class SyscallManager
         }
     }
 
+    internal void InstallCheckpointGuestNetworkState(GuestNetworkState state)
+    {
+        if (state.SourceMode != NetworkMode || !ReferenceEquals(state.SourceNamespace, TryGetPrivateNetNamespace()))
+            throw new InvalidDataException("Restored guest network state belongs to a different namespace.");
+        lock (_sharedGuestNetworkState.Gate)
+            _sharedGuestNetworkState.State = state;
+    }
+
     /// <summary>
     ///     Gets mount information for /proc/mounts.
     ///     Dynamically generated from the current mount namespace state.
@@ -1919,6 +1927,9 @@ public partial class SyscallManager
         return _sharedUnixSocketNamespace.TryBindAbstract(key, inode);
     }
 
+    internal bool TryGetUnixPathSocketKey(UnixSocketInode socket, out (uint Dev, ulong Ino) key) =>
+        _sharedUnixSocketNamespace.TryGetPathKey(socket, out key);
+
     internal UnixSocketInode? LookupUnixPathSocket(Inode pathInode)
     {
         return _sharedUnixSocketNamespace.LookupPath(pathInode);
@@ -1944,16 +1955,33 @@ public partial class SyscallManager
     }
 
 #if !FIBER_AARCH64_SMP
-    private sealed class SharedFdTable
+    internal sealed class SharedFdTable
     {
         private int _refCount = 1;
         private HashSet<int>? _reserved;
+        private readonly Dictionary<int, object> _binderSlotIdentities = [];
+
+        public object? BinderSlotIdentity(int fd, LinuxFile file)
+        {
+            if (!Fds.TryGetValue(fd, out var current) || !ReferenceEquals(current, file)) return null;
+            if (!_binderSlotIdentities.TryGetValue(fd, out var identity))
+                _binderSlotIdentities.Add(fd, identity = new object());
+            return identity;
+        }
+        public void InvalidateBinderSlot(int fd) => _binderSlotIdentities.Remove(fd);
+        public LinuxFile? RemoveBinderSlot(int fd, LinuxFile file, object identity)
+        {
+            if (!_binderSlotIdentities.TryGetValue(fd, out var currentIdentity) || !ReferenceEquals(identity, currentIdentity) ||
+                !Fds.TryGetValue(fd, out var current) || !ReferenceEquals(current, file)) return null;
+            _binderSlotIdentities.Remove(fd); Fds.Remove(fd); CloseOnExec.Remove(fd); return current;
+        }
 
         public bool IsReserved(int fd) => _reserved?.Contains(fd) == true;
         public void Reserve(int fd) => (_reserved ??= []).Add(fd);
         public void Unreserve(int fd) => _reserved?.Remove(fd);
 
         public bool IsShared => Volatile.Read(ref _refCount) > 1;
+        public int CheckpointReferenceCount => Volatile.Read(ref _refCount);
 
         public Dictionary<int, LinuxFile> Fds { get; } = [];
         public HashSet<int> CloseOnExec { get; } = [];
@@ -2033,6 +2061,11 @@ public partial class SyscallManager
                 _abstractKeysBySocket[socketInode] = key;
                 return true;
             }
+        }
+
+        public bool TryGetPathKey(UnixSocketInode socket, out (uint Dev, ulong Ino) key)
+        {
+            using (EnterNamespaceScope()) return _pathInodesBySocket.TryGetValue(socket, out key);
         }
 
         public UnixSocketInode? LookupPath(Inode pathInode)

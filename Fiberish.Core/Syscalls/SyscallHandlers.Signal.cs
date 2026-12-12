@@ -364,41 +364,62 @@ public partial class SyscallManager
         return (int)task.CPU.RegRead(Reg.EAX);
     }
 
-    private async ValueTask<int> SysRtSigSuspend(Engine engine, ulong a1, uint a2, uint a3, uint a4, uint a5,
+    private ValueTask<int> SysRtSigSuspend(Engine engine, ulong a1, uint a2, uint a3, uint a4, uint a5,
         uint a6)
     {
-        var task = engine.Owner as FiberTask;
-        if (task == null) return -(int)Errno.EPERM;
-
-        var maskPtr = a1;
-        var sigsetsize = a2;
-
-        if (sigsetsize != 8) return -(int)Errno.EINVAL;
-
-        var maskBuf = new byte[8];
-        if (!task.CPU.CopyFromUser(maskPtr, maskBuf)) return -(int)Errno.EFAULT;
-        var mask = BinaryPrimitives.ReadUInt64LittleEndian(maskBuf);
-
-        // SIGKILL and SIGSTOP cannot be blocked
-        mask &= ~(1UL << 8); // SIGKILL (9)
-        mask &= ~(1UL << 18); // SIGSTOP (19)
-
+        if (engine.Owner is not FiberTask task) return new ValueTask<int>(-(int)Errno.EPERM);
+        if (a2 != 8) return new ValueTask<int>(-(int)Errno.EINVAL);
+        Span<byte> bytes = stackalloc byte[8];
+        if (!task.CPU.CopyFromUser(a1, bytes)) return new ValueTask<int>(-(int)Errno.EFAULT);
         var oldMask = task.SignalMask;
-        task.SignalMask = mask;
-        task.DeferSignalMaskRestore(oldMask);
-
-        // Log
-        if (Strace) Logger.LogTraceDeferred(" [rt_sigsuspend] Mask set to {Mask:X}, waiting...", $"{mask}");
-
-        // Pre-set EAX to -EINTR so if signal handler runs (even with SA_RESTART), it saves -EINTR
+        task.SignalMask = BinaryPrimitives.ReadUInt64LittleEndian(bytes) & ~((1UL << 8) | (1UL << 18));
         task.CPU.RegWrite(Reg.EAX, unchecked((uint)-(int)Errno.EINTR));
+        try
+        {
+            if (task.TryWaitFile(new CheckpointSignalSuspend(task, oldMask), out var pending)) return pending;
+            task.DeferSignalMaskRestore(oldMask);
+            return AwaitSignalSuspendLegacy(engine, task);
+        }
+        catch { task.SignalMask = oldMask; throw; }
+    }
 
-        var rc = await SysPause(engine, 0, 0, 0, 0, 0, 0); // Reuse SysPause which now uses PauseAwaiter
-        if (rc >= 0) task.RestoreDeferredSignalMaskIfAny();
+    private async ValueTask<int> AwaitSignalSuspendLegacy(Engine engine, FiberTask task)
+    {
+        var result = await SysPause(engine, 0, 0, 0, 0, 0, 0);
+        if (result >= 0) task.RestoreDeferredSignalMaskIfAny();
+        return result;
+    }
 
-        // Return ERESTARTSYS so the pending signal handler runs; the syscall is
-        // listed as never-restarted and therefore resumes with -EINTR.
-        return rc;
+    internal static ICheckpointFileWait RestoreSignalSuspend(FiberTask task, CheckpointWait wait)
+    {
+        if (wait.Kind != "signal-suspend" || wait.FileData?.Length != 8 || wait.FileTimed)
+            throw new InvalidDataException("Invalid signal suspend checkpoint.");
+        return new CheckpointSignalSuspend(task, BinaryPrimitives.ReadUInt64LittleEndian(wait.FileData));
+    }
+
+    private sealed class CheckpointSignalSuspend(FiberTask task, ulong oldMask) : ICheckpointSignalWait
+    {
+        public ulong SignalSet => 0;
+        public bool InterruptingOnly => true;
+        public CheckpointWait Capture()
+        {
+            if (task.HasInterruptingPendingSignal()) throw new CheckpointNotQuiescentException("Signal suspend is ready to wake.");
+            var data = new byte[8];
+            BinaryPrimitives.WriteUInt64LittleEndian(data, oldMask);
+            return new CheckpointWait { Kind = "signal-suspend", FileData = data };
+        }
+        public IDisposable Register(Action ready) => EmptySignalWaitRegistration.Instance;
+        public int? Complete(WakeReason reason)
+        {
+            task.DeferSignalMaskRestore(oldMask);
+            return -(int)Errno.ERESTARTSYS;
+        }
+    }
+
+    private sealed class EmptySignalWaitRegistration : IDisposable
+    {
+        internal static readonly EmptySignalWaitRegistration Instance = new();
+        public void Dispose() { }
     }
 
     private async ValueTask<int> SysRtSigQueueInfo(Engine engine, uint a1, uint a2, ulong a3, uint a4, uint a5,
@@ -548,134 +569,83 @@ public partial class SyscallManager
     ///     rt_sigtimedwait - wait for a signal with timeout (32-bit timespec)
     ///     syscall 177
     /// </summary>
-    private async ValueTask<int> SysRtSigTimedWait(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+    private ValueTask<int> SysRtSigTimedWait(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6) =>
+        BeginRtSigTimedWait(engine, a1, a2, a3, a4, time64: false);
+
+    private ValueTask<int> SysRtSigTimedWaitTime64(Engine engine, ulong a1, ulong a2, ulong a3, uint a4, uint a5,
+        uint a6) => BeginRtSigTimedWait(engine, a1, a2, a3, a4, time64: true);
+
+    private ValueTask<int> BeginRtSigTimedWait(Engine engine, ulong setPtr, ulong infoPtr, ulong timeoutPtr,
+        uint sigsetsize, bool time64)
     {
-        var setPtr = a1;
-        var infoPtr = a2;
-        var timeoutPtr = a3;
-        var sigsetsize = a4;
-
-        if (engine.Owner is not FiberTask task) return -(int)Errno.EPERM;
-        if (sigsetsize != 8) return -(int)Errno.EINVAL;
-
-        // Read the signal set using ArrayPool
-        var setBuf = ArrayPool<byte>.Shared.Rent(8);
-        try
+        if (engine.Owner is not FiberTask task) return new ValueTask<int>(-(int)Errno.EPERM);
+        if (sigsetsize != 8) return new ValueTask<int>(-(int)Errno.EINVAL);
+        Span<byte> set = stackalloc byte[8];
+        if (!engine.CopyFromUser(setPtr, set)) return new ValueTask<int>(-(int)Errno.EFAULT);
+        var waitSet = BinaryPrimitives.ReadUInt64LittleEndian(set) & ~((1UL << 8) | (1UL << 18));
+        long? timeoutMs = null;
+        if (timeoutPtr != 0)
         {
-            if (!engine.CopyFromUser(setPtr, setBuf.AsSpan(0, 8))) return -(int)Errno.EFAULT;
-            var waitSet = BinaryPrimitives.ReadUInt64LittleEndian(setBuf.AsSpan(0, 8));
-
-            // Read timeout (32-bit timespec)
-            long? timeoutMs = null;
-            if (timeoutPtr != 0)
-            {
-                var tsBuf = ArrayPool<byte>.Shared.Rent(8);
-                try
-                {
-                    if (!engine.CopyFromUser(timeoutPtr, tsBuf.AsSpan(0, 8))) return -(int)Errno.EFAULT;
-                    var sec = BinaryPrimitives.ReadInt32LittleEndian(tsBuf.AsSpan(0, 4));
-                    var nsec = BinaryPrimitives.ReadInt32LittleEndian(tsBuf.AsSpan(4, 4));
-                    if (sec < 0 || nsec < 0 || nsec >= 1_000_000_000) return -(int)Errno.EINVAL;
-                    timeoutMs = sec * 1000L + nsec / 1_000_000L;
-                    if (timeoutMs < 0) timeoutMs = 0;
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(tsBuf);
-                }
-            }
-
-            return await DoRtSigTimedWait(engine, task, waitSet, timeoutMs, infoPtr);
+            Span<byte> ts = stackalloc byte[16];
+            var size = time64 ? 16 : 8;
+            if (!engine.CopyFromUser(timeoutPtr, ts[..size])) return new ValueTask<int>(-(int)Errno.EFAULT);
+            var sec = time64 ? BinaryPrimitives.ReadInt64LittleEndian(ts) : BinaryPrimitives.ReadInt32LittleEndian(ts);
+            var nsec = time64 ? BinaryPrimitives.ReadInt64LittleEndian(ts[8..]) : BinaryPrimitives.ReadInt32LittleEndian(ts[4..]);
+            if (sec < 0 || nsec < 0 || nsec >= 1_000_000_000) return new ValueTask<int>(-(int)Errno.EINVAL);
+            timeoutMs = sec * 1000L + nsec / 1_000_000L;
+            if (timeoutMs < 0) timeoutMs = 0;
         }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(setBuf);
-        }
+        if (TryConsumePendingSignal(task, waitSet, out var consumed))
+            return new ValueTask<int>(infoPtr != 0 && !WriteSigInfoForTask(engine, task, infoPtr, consumed)
+                ? -(int)Errno.EFAULT : consumed.Signo);
+        if (timeoutMs == 0) return new ValueTask<int>(-(int)Errno.EAGAIN);
+        if (timeoutMs is null or <= int.MaxValue && task.TryWaitFile(
+            new CheckpointSignalWait(task, waitSet, infoPtr, timeoutMs.HasValue), out var pending,
+            timeoutMs is long timeout ? (int)timeout : null)) return pending;
+        return AwaitRtSigTimedWaitLegacy(engine, task, waitSet, timeoutMs, infoPtr);
     }
 
-    /// <summary>
-    ///     rt_sigtimedwait_time64 - wait for a signal with timeout (64-bit timespec)
-    ///     syscall 421
-    /// </summary>
-    private async ValueTask<int> SysRtSigTimedWaitTime64(Engine engine, ulong a1, ulong a2, ulong a3, uint a4, uint a5,
-        uint a6)
+    private static async ValueTask<int> AwaitRtSigTimedWaitLegacy(Engine engine, FiberTask task, ulong waitSet,
+        long? timeoutMs, ulong infoPtr)
     {
-        var setPtr = a1;
-        var infoPtr = a2;
-        var timeoutPtr = a3;
-        var sigsetsize = a4;
-
-        if (engine.Owner is not FiberTask task) return -(int)Errno.EPERM;
-        if (sigsetsize != 8) return -(int)Errno.EINVAL;
-
-        // Read the signal set using ArrayPool
-        var setBuf = ArrayPool<byte>.Shared.Rent(8);
-        try
-        {
-            if (!engine.CopyFromUser(setPtr, setBuf.AsSpan(0, 8))) return -(int)Errno.EFAULT;
-            var waitSet = BinaryPrimitives.ReadUInt64LittleEndian(setBuf.AsSpan(0, 8));
-
-            // Read timeout (64-bit timespec)
-            long? timeoutMs = null;
-            if (timeoutPtr != 0)
-            {
-                var tsBuf = ArrayPool<byte>.Shared.Rent(16);
-                try
-                {
-                    if (!engine.CopyFromUser(timeoutPtr, tsBuf.AsSpan(0, 16))) return -(int)Errno.EFAULT;
-                    var sec = BinaryPrimitives.ReadInt64LittleEndian(tsBuf.AsSpan(0, 8));
-                    var nsec = BinaryPrimitives.ReadInt64LittleEndian(tsBuf.AsSpan(8, 8));
-                    if (sec < 0 || nsec < 0 || nsec >= 1_000_000_000) return -(int)Errno.EINVAL;
-                    timeoutMs = sec * 1000L + nsec / 1_000_000L;
-                    if (timeoutMs < 0) timeoutMs = 0;
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(tsBuf);
-                }
-            }
-
-            return await DoRtSigTimedWait(engine, task, waitSet, timeoutMs, infoPtr);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(setBuf);
-        }
-    }
-
-    /// <summary>
-    ///     Shared implementation for rt_sigtimedwait syscalls.
-    /// </summary>
-    private async ValueTask<int> DoRtSigTimedWait(Engine engine, FiberTask task, ulong waitSet, long? timeoutMs,
-        ulong infoPtr)
-    {
-        // SIGKILL and SIGSTOP can never be caught, but an empty wait set is
-        // valid: like Linux, the wait can still be interrupted by a handler.
-        waitSet &= ~(1UL << 8); // SIGKILL (9)
-        waitSet &= ~(1UL << 18); // SIGSTOP (19)
-
-        // Check for already pending signals matching the wait set
-        if (TryConsumePendingSignal(task, waitSet, out var consumedInfo))
-        {
-            if (infoPtr != 0 && !WriteSigInfoForTask(engine, task, infoPtr, consumedInfo))
-                return -(int)Errno.EFAULT;
-            return consumedInfo.Signo;
-        }
-
-        // If timeout is 0, return immediately (no blocking)
-        if (timeoutMs == 0) return -(int)Errno.EAGAIN;
-
-        // Block and wait for signal or timeout (-1 means infinite wait)
         var result = await new SigTimedWaitAwaitable(task, waitSet, timeoutMs ?? -1);
-
         if (result.SignalNumber > 0)
         {
-            if (infoPtr != 0 && !WriteSigInfoForTask(engine, task, infoPtr, result.Info))
-                return -(int)Errno.EFAULT;
+            if (infoPtr != 0 && !WriteSigInfoForTask(engine, task, infoPtr, result.Info)) return -(int)Errno.EFAULT;
             return result.SignalNumber;
         }
-
         return result.TimedOut ? -(int)Errno.EAGAIN : -(int)Errno.EINTR;
+    }
+
+    internal static ICheckpointFileWait RestoreSignalWait(FiberTask task, CheckpointWait wait)
+    {
+        if (wait.Kind != "signal-wait" || wait.FileData?.Length != 8)
+            throw new InvalidDataException("Invalid signal wait checkpoint.");
+        var set = BinaryPrimitives.ReadUInt64LittleEndian(wait.FileData);
+        if ((set & ((1UL << 8) | (1UL << 18))) != 0)
+            throw new InvalidDataException("Invalid signal wait set.");
+        return new CheckpointSignalWait(task, set, wait.FileArgument, wait.FileTimed);
+    }
+
+    private sealed class CheckpointSignalWait(FiberTask task, ulong set, ulong pointer, bool timed) : ICheckpointSignalWait
+    {
+        public ulong SignalSet => set;
+        public bool InterruptingOnly => false;
+        public CheckpointWait Capture()
+        {
+            if ((task.GetVisiblePendingSignals() & set) != 0)
+                throw new CheckpointNotQuiescentException("A selected signal is already pending.");
+            var data = new byte[8];
+            BinaryPrimitives.WriteUInt64LittleEndian(data, set);
+            return new CheckpointWait { Kind = "signal-wait", FileArgument = pointer, FileData = data, FileTimed = timed };
+        }
+        public IDisposable Register(Action ready) => new SigTimedWaitSignalRegistration(task, set, ready);
+        public int? Complete(WakeReason reason)
+        {
+            if (TryConsumePendingSignal(task, set, out var info))
+                return pointer != 0 && !WriteSigInfoForTask(task.CPU, task, pointer, info) ? -(int)Errno.EFAULT : info.Signo;
+            return reason == WakeReason.Timer ? -(int)Errno.EAGAIN : -(int)Errno.EINTR;
+        }
     }
 
     private static bool WriteSigInfoForTask(Engine engine, FiberTask task, ulong addr, SigInfo info)

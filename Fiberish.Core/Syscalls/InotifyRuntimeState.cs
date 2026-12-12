@@ -313,6 +313,26 @@ public sealed class InotifyRuntimeState
 ///     Per-guest-network sysctl values backing /proc/sys/net/ipv4. Values are stored per
 ///     memory context so unrelated guests never share network tuning.
 /// </summary>
+public sealed class NetworkSysctlCheckpoint
+{
+    public int Version { get; set; }
+    public int FwmarkReflect { get; set; }
+    public int TcpFwmarkAccept { get; set; }
+    public int IpForward { get; set; }
+    public int TcpDefaultInitRwnd { get; set; }
+    public int PingGroupMin { get; set; }
+    public int PingGroupMax { get; set; }
+    public List<NetworkScopedSysctlCheckpoint> Scoped { get; set; } = [];
+}
+
+public sealed class NetworkScopedSysctlCheckpoint
+{
+    public string Scope { get; set; } = "";
+    public string Interface { get; set; } = "";
+    public string Knob { get; set; } = "";
+    public int Value { get; set; }
+}
+
 public sealed class NetworkSysctlState
 {
     public const string TagKnob = "tag";
@@ -341,6 +361,55 @@ public sealed class NetworkSysctlState
     private int _tcpDefaultInitRwnd = 60;
     private int _pingGroupMin;
     private int _pingGroupMax = 2147483647;
+
+    public NetworkSysctlCheckpoint CaptureCheckpoint()
+    {
+        lock (_gate)
+        {
+            var (min, max) = PingGroupRange;
+            var state = new NetworkSysctlCheckpoint { Version = 1, FwmarkReflect = FwmarkReflect,
+                TcpFwmarkAccept = TcpFwmarkAccept, IpForward = IpForward, TcpDefaultInitRwnd = TcpDefaultInitRwnd,
+                PingGroupMin = min, PingGroupMax = max,
+                Scoped = _scoped.Select(pair => new NetworkScopedSysctlCheckpoint { Scope = pair.Key.Scope,
+                    Interface = pair.Key.Iface, Knob = pair.Key.Knob, Value = pair.Value }).ToList() };
+            ValidateCheckpoint(state);
+            return state;
+        }
+    }
+
+    public static void ValidateCheckpoint(NetworkSysctlCheckpoint? state)
+    {
+        if (state == null || state.Version != 1 || state.FwmarkReflect is < 0 or > 1 ||
+            state.TcpFwmarkAccept is < 0 or > 1 || state.IpForward is < 0 or > 1 ||
+            state.TcpDefaultInitRwnd is < 1 or > 65535 || state.PingGroupMin < 0 ||
+            state.PingGroupMax < state.PingGroupMin || state.Scoped == null || state.Scoped.Count > 1024)
+            throw new InvalidDataException("Invalid network sysctl checkpoint.");
+        var keys = new HashSet<(string, string, string)>();
+        foreach (var item in state.Scoped)
+        {
+            if (item == null) throw new InvalidDataException("Invalid network sysctl entry.");
+            var knobs = item.Scope switch { ScopeIpv4Conf => ConfKnobs, ScopeIpv6Conf => Ipv6ConfKnobs,
+                ScopeIpv4Neigh or ScopeIpv6Neigh => NeighKnobs, _ => null };
+            if (knobs == null || !ConfInterfaces.Contains(item.Interface, StringComparer.Ordinal) ||
+                !knobs.Contains(item.Knob, StringComparer.Ordinal) ||
+                (item.Knob != "accept_ra_rt_table" && item.Value < 0) ||
+                !keys.Add((item.Scope, item.Interface, item.Knob)))
+                throw new InvalidDataException("Invalid or duplicate network scoped sysctl.");
+        }
+    }
+
+    public void RestoreCheckpoint(NetworkSysctlCheckpoint state)
+    {
+        ValidateCheckpoint(state);
+        lock (_gate)
+        {
+            _scoped.Clear();
+            foreach (var item in state.Scoped) _scoped.Add((item.Scope, item.Interface, item.Knob), item.Value);
+            FwmarkReflect = state.FwmarkReflect; TcpFwmarkAccept = state.TcpFwmarkAccept;
+            IpForward = state.IpForward; TcpDefaultInitRwnd = state.TcpDefaultInitRwnd;
+            PingGroupRange = (state.PingGroupMin, state.PingGroupMax);
+        }
+    }
 
     public int GetTag(ProcSysNetworkInterface iface)
     {

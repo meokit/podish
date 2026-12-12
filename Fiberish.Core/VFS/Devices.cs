@@ -28,6 +28,8 @@ public class ConsoleInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDisp
     /// </summary>
     public bool IsTty => _discipline != null;
 
+    internal bool IsSnapshotInput => _isInput;
+
     bool IDispatcherWaitSource.RegisterWait(LinuxFile linuxFile, IReadyDispatcher dispatcher, Action callback,
         short events)
     {

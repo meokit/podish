@@ -176,6 +176,51 @@ public sealed class LoopbackNetNamespace : IDisposable
         NetstackNative.ClearNotify(Handle);
     }
 
+    internal bool IsCheckpointFreshEmpty()
+    {
+        ThrowIfDisposed();
+        return NetstackNative.CheckpointFreshEmpty(Handle) == 1;
+    }
+
+    internal unsafe ushort CaptureAggregateCheckpoint(IReadOnlyList<TcpListenerSocket> listeners,
+        IReadOnlyList<UdpDatagramSocket> udp, IReadOnlyList<ushort> reservedPorts)
+    {
+        ThrowIfDisposed();
+        var listenerHandles = listeners.Select(socket => socket.CheckpointHandle(this)).ToArray();
+        var udpHandles = udp.Select(socket => socket.CheckpointHandle(this)).ToArray();
+        var ports = reservedPorts.ToArray();
+        fixed (ulong* listenerPtr = listenerHandles, udpPtr = udpHandles)
+        fixed (ushort* portPtr = ports)
+        {
+            var status = NetstackNative.CheckpointAggregate(Handle, listenerPtr, (nuint)listenerHandles.Length,
+                udpPtr, (nuint)udpHandles.Length, portPtr, (nuint)ports.Length, out var cursor);
+            if (status != 1)
+            {
+                var reason = NetstackNative.CheckpointAggregateReason(Handle, listenerPtr, (nuint)listenerHandles.Length,
+                    udpPtr, (nuint)udpHandles.Length, portPtr, (nuint)ports.Length);
+                var category = reason switch { 0 => "state changed after witness", 1 => "loopback traffic, history, or unsupported device",
+                    2 => "other native state", 3 => "socket coverage", 4 => "port map mismatch",
+                    5 => "native socket type", 6 => "socket readiness", _ => "diagnostic unavailable" };
+                throw new NotSupportedException($"Private namespace has unrepresented native state: {category} (status={status}, reason={reason}, listeners={listenerHandles.Length}, udp={udpHandles.Length}, reservedPorts={ports.Length}).");
+            }
+            return cursor;
+        }
+    }
+
+    internal unsafe void InstallAggregateCheckpointCursor(IReadOnlyList<TcpListenerSocket> listeners,
+        IReadOnlyList<UdpDatagramSocket> udp, IReadOnlyList<ushort> reservedPorts, ushort cursor)
+    {
+        ThrowIfDisposed();
+        var listenerHandles = listeners.Select(socket => socket.CheckpointHandle(this)).ToArray();
+        var udpHandles = udp.Select(socket => socket.CheckpointHandle(this)).ToArray();
+        var ports = reservedPorts.ToArray();
+        fixed (ulong* listenerPtr = listenerHandles, udpPtr = udpHandles)
+        fixed (ushort* portPtr = ports)
+            if (NetstackNative.CheckpointInstallCursor(Handle, listenerPtr, (nuint)listenerHandles.Length,
+                udpPtr, (nuint)udpHandles.Length, portPtr, (nuint)ports.Length, cursor) != 0)
+                throw new InvalidDataException("Private namespace restore inventory or cursor is invalid.");
+    }
+
     public bool TryAllocateEphemeralPort(out ushort port)
     {
         ThrowIfDisposed();
@@ -236,6 +281,22 @@ public sealed class LoopbackNetNamespace : IDisposable
         }
 
         pump?.Remove(target);
+    }
+
+    internal Timer? CaptureCheckpointAcceptPump(KernelScheduler scheduler, IReadOnlyCollection<INetstackWaitTarget> targets)
+    {
+        lock (_pumpGate)
+        {
+            foreach (var (owner, pump) in _pumps)
+                if (!ReferenceEquals(owner, scheduler) && pump.HasCheckpointActivity)
+                    throw new CheckpointNotQuiescentException("Private network has another active scheduler pump.");
+            if (!_pumps.TryGetValue(scheduler, out var current))
+            {
+                if (targets.Count != 0) throw new CheckpointNotQuiescentException("Missing private network wait pump.");
+                return null;
+            }
+            return current.CaptureCheckpointTimer(targets);
+        }
     }
 
     internal void NudgeWaitPumps()
@@ -325,6 +386,25 @@ public sealed class LoopbackNetNamespace : IDisposable
         {
             _namespace = @namespace;
             _handle = handle;
+        }
+
+        internal ulong CheckpointHandle(LoopbackNetNamespace expected)
+        {
+            ThrowIfDisposed();
+            if (!ReferenceEquals(_namespace, expected)) throw new NotSupportedException("Listener belongs to another namespace.");
+            return _handle;
+        }
+
+        internal bool IsCheckpointFresh()
+        {
+            ThrowIfDisposed();
+            return NetstackNative.TcpListenerCheckpointFresh(_namespace.Handle, _handle) == 1;
+        }
+
+        internal bool IsCheckpointLocallyEmpty()
+        {
+            ThrowIfDisposed();
+            return NetstackNative.TcpListenerCheckpointEmpty(_namespace.Handle, _handle) == 1;
         }
 
         public bool AcceptPending
@@ -712,6 +792,19 @@ public sealed class LoopbackNetNamespace : IDisposable
             _icmp = icmp;
         }
 
+        internal ulong CheckpointHandle(LoopbackNetNamespace expected)
+        {
+            ThrowIfDisposed();
+            if (_icmp || !ReferenceEquals(_namespace, expected)) throw new NotSupportedException("UDP socket belongs to another namespace or is ICMP.");
+            return _handle;
+        }
+
+        internal bool IsCheckpointEmpty()
+        {
+            ThrowIfDisposed();
+            return !_icmp && NetstackNative.UdpSocketCheckpointEmpty(_namespace.Handle, _handle) == 1;
+        }
+
         public bool CanRead
         {
             get
@@ -864,6 +957,18 @@ public sealed class LoopbackNetNamespace : IDisposable
 
     private sealed class PollPump : IDisposable
     {
+        internal bool HasCheckpointActivity { get { lock (_gate) return _targets.Count != 0 || _timerScheduled || _nudgePending != 0; } }
+        internal Timer? CaptureCheckpointTimer(IReadOnlyCollection<INetstackWaitTarget> expected)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _nudgePending != 0 || _readyScratch.Count != 0 || _targets.Count != expected.Count ||
+                    !_targets.ToHashSet(ReferenceEqualityComparer.Instance).SetEquals(expected) ||
+                    (_targets.Count != 0) != _timerScheduled || _timerScheduled != (_timer != null))
+                    throw new CheckpointNotQuiescentException($"Private network wait pump changed or contains unsupported targets (disposed={_disposed}, nudge={_nudgePending}, ready={_readyScratch.Count}, targets={_targets.Count}, expected={expected.Count}, timer={_timerScheduled}/{_timer != null}).");
+                return _timer;
+            }
+        }
         private readonly long _baseWallMs;
         private readonly Lock _gate = new();
         private readonly LoopbackNetNamespace _namespace;

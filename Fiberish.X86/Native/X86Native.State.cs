@@ -4,6 +4,9 @@ namespace Fiberish.X86.Native;
 
 public unsafe partial class X86Native
 {
+    [LibraryImport(LibName, EntryPoint = "X86_SnapshotAbiVersion")]
+    public static partial uint SnapshotAbiVersion();
+
     // Mirrors libfibercpu/src/syscall_frame.h, independent of host pointer width.
     // The native stack frame may not escape the synchronous callback.
     [StructLayout(LayoutKind.Explicit, Size = 72)]

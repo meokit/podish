@@ -10,6 +10,7 @@ public sealed class VirtualDrmScanout
     private int _front;
     private bool _flipPending;
     private bool _hasNewFrame;
+    private bool _submissionsPaused;
     private uint _flipTimestamp;
 
     public VirtualDrmScanout(int width, int height)
@@ -47,6 +48,11 @@ public sealed class VirtualDrmScanout
             _card = card;
     }
 
+    public void SetSubmissionsPaused(bool paused)
+    {
+        lock (_gate) _submissionsPaused = paused;
+    }
+
     /// <summary>Releases the compositor session on the kernel scheduler thread.</summary>
     public void Detach()
     {
@@ -79,7 +85,7 @@ public sealed class VirtualDrmScanout
         lock (_gate)
         {
             card = _card;
-            if (card == null || _flipPending || _hasNewFrame)
+            if (card == null || _submissionsPaused || _flipPending || _hasNewFrame)
                 return false;
 
             back = 1 - _front;

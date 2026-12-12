@@ -31,7 +31,7 @@ internal sealed class EpollItem
     public IDisposable? NotificationRegistration;
 }
 
-public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWaitSource
+public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWaitSource
 {
     private const int EpollEventSize = 12;
     private const int MaxEpollNestingEdges = 4;
@@ -40,8 +40,8 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
     private readonly List<EpollItem> _readyList = new();
     private readonly KernelScheduler _scheduler;
     private readonly AsyncWaitQueue _waitQueue;
-    private readonly Dictionary<LinuxFile, EpollItem> _watches = new();
-    private readonly LinkedList<EpollAwaitState> _blockedWaiters = new();
+    private readonly Dictionary<(int Fd, LinuxFile File), EpollItem> _watches = new();
+    private readonly LinkedList<IBlockedWaiter> _blockedWaiters = new();
     private readonly Lock _lifetimeGate = new();
     private int _released;
 
@@ -137,14 +137,14 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
         return QueueReadinessRegistration.RegisterHandleOnNextSignal(callback, scheduler, events, readWatch);
     }
 
-    public int Ctl(FiberTask task, int op, int fd, LinuxFile targetFile, uint events, ulong data)
+    public int Ctl(FiberTask? task, int op, int fd, LinuxFile targetFile, uint events, ulong data)
     {
         AssertSchedulerThread();
         if (Volatile.Read(ref _released) != 0 || targetFile.IsClosed) return -(int)Errno.EBADF;
         var dispatcher = new SchedulerReadyDispatcher(_scheduler);
         if (op == LinuxConstants.EPOLL_CTL_ADD)
         {
-            if (_watches.ContainsKey(targetFile)) return -(int)Errno.EEXIST;
+            if (_watches.ContainsKey((fd, targetFile))) return -(int)Errno.EEXIST;
 
             if (targetFile.OpenedInode is EpollInode childEpoll)
             {
@@ -162,7 +162,7 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
             lock (_lifetimeGate)
             {
                 if (_released != 0) return -(int)Errno.EBADF;
-                _watches[targetFile] = item;
+                _watches[(fd, targetFile)] = item;
                 item.TargetClosing = () => OnTargetClosing(item);
                 targetFile.FinalClosing += item.TargetClosing;
             }
@@ -173,12 +173,12 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
         }
         else if (op == LinuxConstants.EPOLL_CTL_DEL)
         {
-            if (!_watches.TryGetValue(targetFile, out var oldItem)) return -(int)Errno.ENOENT;
+            if (!_watches.TryGetValue((fd, targetFile), out var oldItem)) return -(int)Errno.ENOENT;
             RemoveWatch(oldItem);
         }
         else if (op == LinuxConstants.EPOLL_CTL_MOD)
         {
-            if (!_watches.TryGetValue(targetFile, out var item)) return -(int)Errno.ENOENT;
+            if (!_watches.TryGetValue((fd, targetFile), out var item)) return -(int)Errno.ENOENT;
             if ((item.Events & LinuxConstants.EPOLLEXCLUSIVE) != 0) return -(int)Errno.EINVAL;
             item.Events = events;
             item.OneShotDisarmed = false;
@@ -212,6 +212,7 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
     private void CheckAndRegister(EpollItem item)
     {
         AssertSchedulerThread();
+        using var scope = EpollCheckpointRegistrations.RegistrationScope(this);
         lock (item.LifetimeGate) CheckAndRegisterAlive(item);
     }
 
@@ -334,6 +335,7 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
     private void RearmEdgeTriggeredItem(EpollItem item)
     {
         AssertSchedulerThread();
+        using var scope = EpollCheckpointRegistrations.RegistrationScope(this);
         lock (item.LifetimeGate) RearmLiveEdgeTriggeredItem(item);
     }
 
@@ -477,7 +479,7 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
     private void RemoveWatch(EpollItem item)
     {
         if (!IsWatchRegistered(item)) return;
-        lock (_lifetimeGate) _watches.Remove(item.File);
+        lock (_lifetimeGate) _watches.Remove((item.Fd, item.File));
         item.File.FinalClosing -= item.TargetClosing;
         item.TargetClosing = null;
         item.WaitRegistration?.Dispose();
@@ -486,7 +488,9 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
         item.NeedsEdgeRearm = item.IsEdgeArmed = false;
         _readyList.Remove(item);
         item.IsReady = false;
-        if (item.File.OpenedInode is EpollInode child) child._parents.Remove(this);
+        if (item.File.OpenedInode is EpollInode child &&
+            !_watches.Values.Any(watch => ReferenceEquals(watch.File.OpenedInode, child)))
+            child._parents.Remove(this);
         if (_readyList.Count == 0) _waitQueue.Reset();
     }
 
@@ -514,7 +518,7 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
 
     private bool IsWatchRegistered(EpollItem item)
     {
-        return _watches.TryGetValue(item.File, out var current) && ReferenceEquals(current, item);
+        return _watches.TryGetValue((item.Fd, item.File), out var current) && ReferenceEquals(current, item);
     }
 
     private bool IsWatchActive(EpollItem item) => Volatile.Read(ref _released) == 0 &&
@@ -737,6 +741,52 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
         // TODO: inject KernelScheduler
     }
 
+    internal interface IBlockedWaiter
+    {
+        bool TryWakeForReady();
+        void UnregisterWaiter();
+    }
+
+    internal sealed class CheckpointWaitRegistration : IDisposable, IBlockedWaiter
+    {
+        private readonly EpollInode _inode;
+        private readonly Func<bool> _wake;
+        private LinkedListNode<IBlockedWaiter>? _node;
+
+        internal CheckpointWaitRegistration(EpollInode inode, Func<bool> wake)
+        {
+            _inode = inode;
+            _wake = wake;
+            _node = inode._blockedWaiters.AddLast(this);
+        }
+
+        internal int Ordinal
+        {
+            get
+            {
+                var index = 0;
+                foreach (var waiter in _inode._blockedWaiters)
+                {
+                    if (ReferenceEquals(waiter, this)) return index;
+                    index++;
+                }
+                throw new InvalidOperationException("Epoll waiter is not registered.");
+            }
+        }
+
+        public bool TryWakeForReady() => _wake();
+        public void UnregisterWaiter()
+        {
+            if (_node == null) return;
+            _inode._blockedWaiters.Remove(_node);
+            _node = null;
+        }
+        public void Dispose() => UnregisterWaiter();
+    }
+
+    internal CheckpointWaitRegistration RegisterCheckpointWait(Func<bool> wake) => new(this, wake);
+    internal int CheckpointWaiterCount => _blockedWaiters.Count;
+
     public readonly struct EpollAwaitable
     {
         private readonly EpollAwaitState _state;
@@ -775,7 +825,7 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
         }
     }
 
-    internal sealed class EpollAwaitState
+    internal sealed class EpollAwaitState : IBlockedWaiter
     {
         private readonly byte[] _buffer;
         private readonly EpollInode _inode;
@@ -788,7 +838,7 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
         private bool _hasTimedOut;
         private TaskAsyncOperationHandle? _operation;
         private IDisposable? _queueWaitRegistration;
-        private LinkedListNode<EpollAwaitState>? _waiterNode;
+        private LinkedListNode<IBlockedWaiter>? _waiterNode;
         private int _reschedulePending;
         private int _result;
         private Timer? _timer;
@@ -840,7 +890,7 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
                 _scheduler.ScheduleContinuation(OnRePollScheduled, _task);
         }
 
-        internal bool TryWakeForReady()
+        public bool TryWakeForReady()
         {
             if (_completed || _hasTimedOut || _operation is not { IsActive: true } ||
                 _task.IsRetiring || _task.HasInterruptingPendingSignal() ||
@@ -852,7 +902,7 @@ public class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWait
             return true;
         }
 
-        internal void UnregisterWaiter()
+        public void UnregisterWaiter()
         {
             if (_waiterNode == null) return;
             _inode._blockedWaiters.Remove(_waiterNode);

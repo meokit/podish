@@ -43,7 +43,7 @@ internal sealed class DmaHeapDeviceInode : Inode
         return new LinuxFile(dentry, flags, backing.Mount);
     }
 
-    private sealed class DmaHeapBufferInode : Inode
+    internal sealed class DmaHeapBufferInode : Inode
     {
         private const uint BufferSync = 0x40086200; // DMA_BUF_IOCTL_SYNC
         private readonly LinuxFile _backing;
@@ -61,6 +61,8 @@ internal sealed class DmaHeapDeviceInode : Inode
             Type = InodeType.File;
             AnonymousInodeLifecycle.Initialize(this, "System DMA heap allocation");
         }
+
+        internal LinuxFile CheckpointBacking => _backing;
 
         public override bool SupportsMmap => true;
 

@@ -59,6 +59,7 @@ public class SysVShmManager
     private readonly Dictionary<int, SysVShmSegment> _segmentsByKey = new();
     private readonly Dictionary<int, SysVShmSegment> _segmentsByShmid = new();
     private int _nextShmid = 1;
+    internal bool IsCheckpointEmpty => _nextShmid == 1 && _segmentsByShmid.Count == 0 && _attaches.Count == 0;
 
     internal SysVShmManager(MemoryRuntimeContext memoryContext, DeviceNumberManager? deviceNumbers = null)
     {

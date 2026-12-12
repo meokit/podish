@@ -1900,6 +1900,14 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         return Interlocked.CompareExchange(ref _fileLockState, created, null) ?? created;
     }
 
+    internal bool HasSnapshotUnsupportedLocks()
+    {
+        var target = GetLockTargetInode();
+        return target.GetFileLockState(false)?.HasSnapshotUnsupportedState() == true || target.GetLease() != 2;
+    }
+
+    internal FileLockState? GetCheckpointFileLocks() => GetLockTargetInode().GetFileLockState(false);
+
     public void ReleasePosixLocks(Process ownerProcess)
     {
         GetLockTargetInode().GetFileLockState(false)?.ReleasePosixLocks(ownerProcess);
@@ -5260,7 +5268,10 @@ public class LinuxFile : IDisposable
         return guestPath;
     }
 
-    private static bool TryBuildGuestPath(Dentry? dentry, Mount? mount, out string path)
+    /// <summary>Build the guest-visible location without host path annotations.</summary>
+    public bool TryGetGuestPath(out string path) => TryBuildGuestPath(Dentry, Mount, out path);
+
+    internal static bool TryBuildGuestPath(Dentry? dentry, Mount? mount, out string path)
     {
         path = string.Empty;
         if (dentry == null)

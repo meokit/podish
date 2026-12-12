@@ -202,7 +202,7 @@ public readonly record struct MemoryStatsSnapshot(
         long inactiveAnon = 0;
         long activeFilePrivate = 0;
         long inactiveFilePrivate = 0;
-        foreach (var process in processes)
+        foreach (var process in processes.Where(process => !process.IsCheckpointZombie))
         foreach (var vma in process.Mem.VMAs)
         {
             if ((vma.Flags & MapFlags.Private) == 0) continue;

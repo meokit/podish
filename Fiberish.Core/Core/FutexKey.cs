@@ -22,6 +22,7 @@ internal readonly struct FutexKey : IEquatable<FutexKey>
         OffsetWithinPage = offsetWithinPage;
     }
 
+    internal object Identity => _identity;
     public FutexKeyKind Kind { get; }
     public ulong PageValue { get; }
     public ushort OffsetWithinPage { get; }

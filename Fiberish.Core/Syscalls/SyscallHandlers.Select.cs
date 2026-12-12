@@ -22,14 +22,8 @@ public partial class SyscallManager
     private const int FD_SETSIZE = 1024;
     private const uint NSEC_PER_SEC = 1_000_000_000;
 
-    private async ValueTask<int> SysPoll(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var fdsAddr = a1;
-        var nfds = a2;
-        var timeout = (int)a3; // milliseconds
-
-        return await DoPoll(this, engine, fdsAddr, nfds, timeout);
-    }
+    private ValueTask<int> SysPoll(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6) =>
+        DoPoll(this, engine, a1, a2, (int)a3);
 
     private async ValueTask<int> SysSelect(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
@@ -71,22 +65,12 @@ public partial class SyscallManager
         return result;
     }
 
-    private async ValueTask<int> SysPpoll(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+    private ValueTask<int> SysPpoll(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
-        if (engine.Owner is not FiberTask task) return -(int)Errno.EPERM;
-
-        if (!TryReadTimespec32TimeoutMs(engine, a3, out var timeoutMs, out var tsErr)) return tsErr;
-        if (!TryReadDirectSigmask(engine, a4, a5, out var hasMask, out var newMask, out var maskErr)) return maskErr;
-
-        var oldMask = task.SignalMask;
-        if (hasMask) task.SignalMask = newMask;
-        var result = await DoPoll(this, engine, a1, a2, timeoutMs);
-        if (hasMask)
-            if (result == -(int)Errno.ERESTARTSYS)
-                task.DeferSignalMaskRestore(oldMask);
-            else
-                task.SignalMask = oldMask;
-        return result;
+        if (engine.Owner is not FiberTask task) return new ValueTask<int>(-(int)Errno.EPERM);
+        if (!TryReadTimespec32TimeoutMs(engine, a3, out var timeout, out var error)) return new ValueTask<int>(error);
+        if (!TryReadDirectSigmask(engine, a4, a5, out var hasMask, out var mask, out error)) return new ValueTask<int>(error);
+        return BeginPoll(task, engine, a1, a2, timeout, hasMask ? mask : null);
     }
 
     private async ValueTask<int> SysPselect6Time64(Engine engine, uint a1, ulong a2, ulong a3, ulong a4, ulong a5,
@@ -108,23 +92,13 @@ public partial class SyscallManager
         return result;
     }
 
-    private async ValueTask<int> SysPpollTime64(Engine engine, ulong a1, uint a2, ulong a3, ulong a4, uint a5,
+    private ValueTask<int> SysPpollTime64(Engine engine, ulong a1, uint a2, ulong a3, ulong a4, uint a5,
         uint a6)
     {
-        if (engine.Owner is not FiberTask task) return -(int)Errno.EPERM;
-
-        if (!TryReadTimespec64TimeoutMs(engine, a3, out var timeoutMs, out var tsErr)) return tsErr;
-        if (!TryReadDirectSigmask(engine, a4, a5, out var hasMask, out var newMask, out var maskErr)) return maskErr;
-
-        var oldMask = task.SignalMask;
-        if (hasMask) task.SignalMask = newMask;
-        var result = await DoPoll(this, engine, a1, a2, timeoutMs);
-        if (hasMask)
-            if (result == -(int)Errno.ERESTARTSYS)
-                task.DeferSignalMaskRestore(oldMask);
-            else
-                task.SignalMask = oldMask;
-        return result;
+        if (engine.Owner is not FiberTask task) return new ValueTask<int>(-(int)Errno.EPERM);
+        if (!TryReadTimespec64TimeoutMs(engine, a3, out var timeout, out var error)) return new ValueTask<int>(error);
+        if (!TryReadDirectSigmask(engine, a4, a5, out var hasMask, out var mask, out error)) return new ValueTask<int>(error);
+        return BeginPoll(task, engine, a1, a2, timeout, hasMask ? mask : null);
     }
 
     private static async ValueTask<int> DoSelect(SyscallManager sm, Engine engine, int n, ulong inp, ulong outp,
@@ -182,45 +156,50 @@ public partial class SyscallManager
         }
     }
 
-    private static async ValueTask<int> DoPoll(SyscallManager sm, Engine engine, ulong fdsAddr, uint nfds,
-        int timeoutMs)
+    private ValueTask<int> BeginPoll(FiberTask task, Engine engine, ulong address, uint count, int timeout, ulong? mask)
+    {
+        if (mask == null) return DoPoll(this, engine, address, count, timeout);
+        var oldMask = task.SignalMask;
+        task.SignalMask = mask.Value;
+        try
+        {
+            var context = new EpollMaskContext(oldMask);
+            var result = DoPoll(this, engine, address, count, timeout, context);
+            if (context.HandledByWait || !result.IsCompletedSuccessfully) return result;
+            var value = result.Result;
+            RestoreEpollSignalMask(task, oldMask, value);
+            return new ValueTask<int>(value);
+        }
+        catch { task.SignalMask = oldMask; throw; }
+    }
+
+    private static ValueTask<int> DoPoll(SyscallManager sm, Engine engine, ulong fdsAddr, uint nfds,
+        int timeoutMs, EpollMaskContext? maskContext = null)
     {
         var task = engine.Owner as FiberTask;
-        var maxNfds = task != null &&
-                      task.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var nofileLimit)
-            ? nofileLimit.Soft
-            : 1024UL;
-        if (nfds > maxNfds)
-            return -(int)Errno.EINVAL;
+        var maxNfds = task != null && task.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var limit)
+            ? limit.Soft : 1024UL;
+        if (nfds > maxNfds) return new ValueTask<int>(-(int)Errno.EINVAL);
         if (nfds != 0 && !engine.IsUserRange(fdsAddr, (ulong)nfds * (uint)Marshal.SizeOf<Pollfd>()))
-            return -(int)Errno.EFAULT;
-
-        // 1. Scan
+            return new ValueTask<int>(-(int)Errno.EFAULT);
         var ready = ScanPoll(sm, engine, fdsAddr, nfds, task);
-        if (ready > 0 || timeoutMs == 0) return ready;
-
-        // 2. Await
-        if (task == null) return -(int)Errno.EPERM;
-#if PODISH_BOOT_PROFILE
-        if (timeoutMs >= 500 && task.IsBootProfileGraphicsTask)
+        if (ready > 0 || timeoutMs == 0) return new ValueTask<int>(ready);
+        if (task == null) return new ValueTask<int>(-(int)Errno.EPERM);
+        if (maskContext != null) maskContext.HandledByWait = true;
+        if (nfds <= 65536)
         {
-            var descriptors = new List<string>();
-            for (uint i = 0; i < Math.Min(nfds, 4u); i++)
-            {
-                var pfd = ReadStruct<Pollfd>(engine, fdsAddr + i * (uint)Marshal.SizeOf<Pollfd>());
-                if (sm.FDs.TryGetValue(pfd.Fd, out var file))
-                    descriptors.Add($"{pfd.Fd}:{file.IoInode?.GetType().Name}:{file.GetBestEffortPath()}:{pfd.Events:x}");
-            }
-            var start = System.Diagnostics.Stopwatch.GetTimestamp();
-            var result = await new PollAwaitable(task, sm.FDs, fdsAddr, nfds, timeoutMs);
-            if (result == 0)
-                Logger.LogWarning("[boot profile graphics poll] pid={Pid} tid={Tid} exe={Exe} nfds={Nfds} fds={Fds} timeout_ms={Timeout} elapsed_ms={Elapsed:F1}",
-                    task.PID, task.TID, task.Process.ExecutablePath, nfds, string.Join(",", descriptors),
-                    timeoutMs, System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
-            return result;
+            var fileWait = new CheckpointPollWait(task, sm, fdsAddr, nfds, maskContext?.OldMask, timeoutMs > 0);
+            if (task.TryWaitFile(fileWait, out var pending, timeoutMs > 0 ? timeoutMs : null)) return pending;
         }
-#endif
-        return await new PollAwaitable(task, sm.FDs, fdsAddr, nfds, timeoutMs);
+        return AwaitPollLegacy(task, sm.FDs, fdsAddr, nfds, timeoutMs, maskContext?.OldMask);
+    }
+
+    private static async ValueTask<int> AwaitPollLegacy(FiberTask task, DescriptorView fds, ulong address,
+        uint count, int timeout, ulong? oldMask)
+    {
+        var result = await new PollAwaitable(task, fds, address, count, timeout);
+        if (oldMask is ulong mask) RestoreEpollSignalMask(task, mask, result);
+        return result;
     }
 
     private static bool TryReadPselectSigmask(Engine engine, ulong sigArgPtr, out bool hasMask, out ulong mask,

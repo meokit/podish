@@ -53,7 +53,7 @@ public partial class SyscallManager
     }
 
     internal int InstallBinderTransferFiles(FiberTask task, IReadOnlyList<LinuxFile> files,
-        bool[] parcelOwned, Func<int[], bool> writeFixups, out Action? releaseParcelFds)
+        bool[] parcelOwned, Func<int[], bool> writeFixups, out BinderParcelFdObligation? releaseParcelFds)
     {
         releaseParcelFds = null;
         var table = GetTaskFdTable(task);
@@ -61,6 +61,7 @@ public partial class SyscallManager
         var limit = owner.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var nofile)
             ? nofile.Soft : ulong.MaxValue;
         var fds = new int[files.Count];
+        var slotIdentities = new object?[files.Count];
         var reservations = 0;
         try
         {
@@ -84,14 +85,15 @@ public partial class SyscallManager
                 var file = files[i];
                 file.Get();
 #if FIBER_AARCH64_SMP
-                table.PublishReserved(fds[i], file, closeOnExec: true);
+                slotIdentities[i] = table.PublishReserved(fds[i], file, closeOnExec: true);
 #else
                 table.Fds.Add(fds[i], file);
                 table.CloseOnExec.Add(fds[i]);
+                slotIdentities[i] = table.BinderSlotIdentity(fds[i], file);
 #endif
             }
             if (Array.IndexOf(parcelOwned, true) >= 0)
-                releaseParcelFds = () => ReleaseBinderParcelFds(table, owner, files, fds, parcelOwned);
+                releaseParcelFds = BinderParcelFdObligation.Create(table, owner, files, fds, parcelOwned, slotIdentities);
             return 0;
         }
         finally
@@ -100,24 +102,45 @@ public partial class SyscallManager
         }
     }
 
-    private static void ReleaseBinderParcelFds(SharedFdTable table, Process owner, IReadOnlyList<LinuxFile> files,
-        int[] fds, bool[] parcelOwned)
+    internal sealed class BinderParcelFdObligation
     {
-        for (var i = 0; i < fds.Length; i++)
+        private readonly SharedFdTable _table;
+        private readonly Process _owner;
+        private readonly List<(int Fd, LinuxFile File, object Identity)> _entries;
+        private BinderParcelFdObligation(SharedFdTable table, Process owner, List<(int, LinuxFile, object)> entries)
+        { _table = table; _owner = owner; _entries = entries; }
+
+        internal static BinderParcelFdObligation Create(SharedFdTable table, Process owner,
+            IReadOnlyList<LinuxFile> files, int[] fds, bool[] parcelOwned, object?[] slotIdentities)
         {
-            if (!parcelOwned[i]) continue;
-            var fd = fds[i];
-            var expected = files[i];
-            // An FD can already be closed or the receiving task can have retired.
-#if FIBER_AARCH64_SMP
-            if (!ReferenceEquals(table.GetFile(fd), expected)) continue;
-            _ = table.Remove(fd);
-#else
-            if (!table.Fds.TryGetValue(fd, out var current) || !ReferenceEquals(current, expected)) continue;
-            table.Fds.Remove(fd);
-            table.CloseOnExec.Remove(fd);
-#endif
-            CloseOwnedFile(expected, owner);
+            var entries = new List<(int, LinuxFile, object)>();
+            for (int i = 0; i < fds.Length; i++)
+                if (parcelOwned[i]) entries.Add((fds[i], files[i], slotIdentities[i]
+                    ?? throw new InvalidOperationException("Binder parcel FD disappeared during installation.")));
+            return new BinderParcelFdObligation(table, owner, entries);
+        }
+
+        internal List<(int Fd, LinuxFile File)> Capture(Process expectedOwner)
+        {
+            if (!ReferenceEquals(_owner, expectedOwner) || !ReferenceEquals(_table, expectedOwner.Syscalls.CurrentFdTable))
+                throw new NotSupportedException("Binder parcel FD table is not the captured owner table.");
+            return _entries.Where(entry => ReferenceEquals(_table.BinderSlotIdentity(entry.Fd, entry.File), entry.Identity))
+                .Select(entry => (entry.Fd, entry.File)).ToList();
+        }
+
+        internal static BinderParcelFdObligation Restore(FiberTask task, IEnumerable<(int Fd, LinuxFile File)> entries)
+        {
+            var table = task.Process.Syscalls.GetTaskFdTable(task);
+            var result = new List<(int, LinuxFile, object)>();
+            foreach (var (fd, file) in entries)
+                result.Add((fd, file, table.BinderSlotIdentity(fd, file) ?? throw new InvalidDataException("Binder parcel FD slot identity mismatch.")));
+            return new BinderParcelFdObligation(table, task.Process, result);
+        }
+
+        internal void Release()
+        {
+            foreach (var (fd, file, identity) in _entries)
+                if (_table.RemoveBinderSlot(fd, file, identity) is { } removed) CloseOwnedFile(removed, _owner);
         }
     }
 }

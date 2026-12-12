@@ -16,6 +16,54 @@ public class PtyTests
     private static KernelScheduler NewScheduler() => new();
 
     [Fact]
+    public void EmptyUsedAllocatorRestoresNextIndexAndRejectsLivePairs()
+    {
+        using var sourceScheduler = NewScheduler();
+        using var targetScheduler = NewScheduler();
+        var source = new PtyManager(_logger, sourceScheduler);
+        var sourcePts = new DevPtsSuperBlock(source, new MockSignalBroadcaster(), _logger);
+        var first = Assert.IsType<PtyPair>(source.AllocatePty());
+        var second = Assert.IsType<PtyPair>(source.AllocatePty());
+        Assert.Equal(2, source.ActivePtyCount);
+        Assert.Throws<NotSupportedException>(() => source.CaptureEmptyCheckpoint());
+        first.CloseMaster();
+        Assert.Equal(1, source.ActivePtyCount);
+        second.CloseMaster();
+        Assert.Equal(0, source.ActivePtyCount);
+        var snapshot = System.Text.Json.JsonSerializer.Deserialize<PtyAllocatorCheckpoint>(
+            System.Text.Json.JsonSerializer.Serialize(source.CaptureEmptyCheckpoint()))!;
+        Assert.Equal(2, snapshot.NextIndex);
+        var target = new PtyManager(_logger, targetScheduler);
+        var targetPts = new DevPtsSuperBlock(target, new MockSignalBroadcaster(), _logger);
+        Assert.Throws<InvalidDataException>(() => target.RestoreEmptyCheckpoint(new PtyAllocatorCheckpoint(-1)));
+        Assert.Throws<InvalidDataException>(() => target.RestoreEmptyCheckpoint(new PtyAllocatorCheckpoint(PtyManager.MAX_PTYS + 1)));
+        target.RestoreEmptyCheckpoint(snapshot);
+        Assert.Throws<InvalidOperationException>(() => target.RestoreEmptyCheckpoint(snapshot));
+        var nextSource = Assert.IsType<PtyPair>(source.AllocatePty());
+        var nextTarget = Assert.IsType<PtyPair>(target.AllocatePty());
+        Assert.Equal(2, nextSource.Index);
+        Assert.Equal(nextSource.Index, nextTarget.Index);
+        Assert.False(nextTarget.IsLocked);
+        Assert.True(sourcePts.Root.TryGetCachedChild("2", out var sourceSlave));
+        Assert.True(targetPts.Root.TryGetCachedChild("2", out var targetSlave));
+        Assert.Equal(sourceSlave.Inode!.Mode, targetSlave.Inode!.Mode);
+        Assert.Equal(sourceSlave.Inode.Uid, targetSlave.Inode.Uid);
+        Assert.Equal(sourceSlave.Inode.Gid, targetSlave.Inode.Gid);
+        Assert.Equal(PtyManager.GetPtsRdev(nextSource.Index), PtyManager.GetPtsRdev(nextTarget.Index));
+        nextSource.CloseMaster(); nextTarget.CloseMaster();
+    }
+
+    [Fact]
+    public void ExhaustedEmptyAllocatorRemainsExhaustedAfterRestore()
+    {
+        using var scheduler = NewScheduler();
+        var target = new PtyManager(_logger, scheduler);
+        target.RestoreEmptyCheckpoint(new PtyAllocatorCheckpoint(PtyManager.MAX_PTYS));
+        Assert.Null(target.AllocatePty());
+        Assert.Equal(PtyManager.MAX_PTYS, target.CaptureEmptyCheckpoint().NextIndex);
+    }
+
+    [Fact]
     public void PtyManager_EncodeRdev_CorrectEncoding()
     {
         // Test encoding

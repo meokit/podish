@@ -38,6 +38,7 @@ public class VmArea
     public long Offset { get; set; }
     public ulong VmPgoff { get; set; }
     public bool DontFork { get; set; }
+    public bool IsDeviceStaging { get; set; }
     public bool WipeOnFork { get; set; }
     public bool LockOnFault { get; set; }
     public ulong GrowDownLimit { get; set; }
@@ -178,6 +179,7 @@ public class VmArea
             Offset = Offset,
             VmPgoff = VmPgoff,
             DontFork = DontFork,
+            IsDeviceStaging = IsDeviceStaging,
             WipeOnFork = WipeOnFork,
             LockOnFault = LockOnFault,
             GrowDownLimit = GrowDownLimit,

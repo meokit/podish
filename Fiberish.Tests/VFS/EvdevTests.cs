@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using Fiberish.Core;
 using Fiberish.Native;
+using Fiberish.Syscalls;
 using Fiberish.Tests.Syscalls;
 using Fiberish.VFS;
 using Xunit;
@@ -9,6 +10,62 @@ namespace Fiberish.Tests.VFS;
 
 public class EvdevTests
 {
+    [Fact]
+    public void CheckpointCapturesEvdevWatchedByCapturedEpoll()
+    {
+        using var env = new SyscallTestEnv();
+        env.Sm.MountStandardDev();
+        var input = new VirtualConsoleInput();
+        input.RegisterTouchscreen(env.Sm, env.Scheduler);
+        using var file = new LinuxFile(env.Sm.PathWalk("/dev/input/event2"), FileFlags.O_RDONLY | FileFlags.O_NONBLOCK);
+        var epoll = new EpollInode(901, env.Sb, env.Scheduler);
+        using var epollFile = new LinuxFile(new Dentry("epoll", epoll, env.Sb.Root, env.Sb), FileFlags.O_RDWR, env.Sm.AnonMount);
+        Assert.Equal(0, epoll.Ctl(env.Task, LinuxConstants.EPOLL_CTL_ADD, 7, file, LinuxConstants.EPOLLIN, 9));
+        var capture = new FileGraphCaptureContext(_ => "/dev/input/event2", syscalls: env.Sm);
+        capture.Capture(epollFile);
+        var snapshot = capture.Snapshot;
+        Assert.Contains(snapshot.Descriptions, item => item.Kind == "fiberish.evdev.touchscreen.v1" && item.PrivateData!.Length > 0);
+    }
+
+    [Fact]
+    public void CheckpointPreservesPerOpenQueuePositionAndGrab()
+    {
+        using var env = new SyscallTestEnv();
+        var source = new EvdevInode(env.Sb, env.Scheduler, EvdevInode.Kind.Touchscreen);
+        var target = new EvdevInode(env.Sb, env.Scheduler, EvdevInode.Kind.Touchscreen);
+        using var original = new LinuxFile(new Dentry("event2", source, env.Sb.Root, env.Sb),
+            FileFlags.O_RDONLY | FileFlags.O_NONBLOCK, env.Sm.AnonMount);
+        using var restored = new LinuxFile(new Dentry("event2", target, env.Sb.Root, env.Sb),
+            FileFlags.O_RDONLY | FileFlags.O_NONBLOCK, env.Sm.AnonMount);
+        source.PublishTouch((120, 200), true);
+        Assert.Throws<NotSupportedException>(() => source.CaptureFilePrivateSnapshot(original));
+        source.PublishTouch(null, false);
+        Assert.Equal(0, source.Ioctl(original, env.Task, 0x40044590, 1));
+        var snapshot = source.CaptureFilePrivateSnapshot(original);
+        target.RestoreFilePrivateSnapshot(restored, snapshot);
+        Span<byte> expected = stackalloc byte[128];
+        Span<byte> actual = stackalloc byte[128];
+        int count = source.ReadToHost(env.Task, original, expected, 0);
+        Assert.Equal(count, target.ReadToHost(env.Task, restored, actual, 0));
+        Assert.Equal(expected[..count].ToArray(), actual[..count].ToArray());
+        Assert.Equal(0, target.Ioctl(restored, env.Task, 0x40044590, 0));
+        Assert.Throws<InvalidDataException>(() => target.RestoreFilePrivateSnapshot(restored, snapshot[..^1]));
+    }
+
+    [Fact]
+    public void CheckpointPreservesRevocation()
+    {
+        using var env = new SyscallTestEnv();
+        var source = new EvdevInode(env.Sb, env.Scheduler, EvdevInode.Kind.Keyboard);
+        var target = new EvdevInode(env.Sb, env.Scheduler, EvdevInode.Kind.Keyboard);
+        using var original = new LinuxFile(new Dentry("event0", source, env.Sb.Root, env.Sb), FileFlags.O_RDONLY, env.Sm.AnonMount);
+        using var restored = new LinuxFile(new Dentry("event0", target, env.Sb.Root, env.Sb), FileFlags.O_RDONLY, env.Sm.AnonMount);
+        Assert.Equal(0, source.Ioctl(original, env.Task, 0x40044591, 0));
+        target.RestoreFilePrivateSnapshot(restored, source.CaptureFilePrivateSnapshot(original));
+        Assert.Equal(-((int)Errno.ENODEV), target.ReadToHost(env.Task, restored, new byte[16], 0));
+        Assert.NotEqual(0, target.Poll(restored, LinuxConstants.POLLIN));
+    }
+
     [Fact]
     public void EvdevSeatWithoutFramebuffer_DeliversHostKeyAndPointer()
     {

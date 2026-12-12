@@ -195,6 +195,10 @@ uint64_t* ArmSlot(aarch64::State& cpu, int index) {
             return &cpu.pc;
         case 33:
             return &cpu.tpidr_el0;
+        case 38:
+            return &cpu.tpidrro_el0;
+        case 39:
+            return &cpu.exclusive_address;
     }
     if (index >= 64 && index < 128) {
         auto& vec = cpu.v[(index - 64) / 2];
@@ -706,6 +710,14 @@ uint64_t AArch64_RegRead(EmuState* state, int index) {
             return cpu.fpcr;
         case 36:
             return cpu.fpsr;
+        case 40:
+            return cpu.exclusive_size;
+        case 41:
+        case 42: {
+            uint64_t value;
+            std::memcpy(&value, cpu.exclusive_value.data() + (index - 41) * 8, 8);
+            return value;
+        }
         default:
             return 0;
     }
@@ -722,4 +734,8 @@ void AArch64_RegWrite(EmuState* state, int index, uint64_t value) {
         cpu.fpcr = static_cast<uint32_t>(value);
     else if (index == 36)
         cpu.fpsr = static_cast<uint32_t>(value);
+    else if (index == 40)
+        cpu.exclusive_size = static_cast<uint8_t>(value);
+    else if (index == 41 || index == 42)
+        std::memcpy(cpu.exclusive_value.data() + (index - 41) * 8, &value, 8);
 }

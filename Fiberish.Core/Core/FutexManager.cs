@@ -79,6 +79,9 @@ public class Waiter
     }
 
     internal FutexKey Key { get; set; }
+    internal bool CheckpointSupported { get; set; } = true;
+    internal long? CheckpointRealtimeDeadlineNs { get; set; }
+    internal long? CheckpointMonotonicDeadlineNs { get; set; }
     internal uint BitsetMask { get; init; } = LinuxConstants.FUTEX_BITSET_MATCH_ANY;
     internal FutexQueue? Queue { get; set; }
     internal Waiter? Prev { get; set; }
@@ -204,6 +207,18 @@ public class FutexManager
 
         RemoveQueueIfEmpty(sourceQueue);
         return moved;
+    }
+
+    internal int CheckpointTotalWaiterCount => _queues.Values.Sum(queue => queue.Count);
+
+    internal int CheckpointOrdinal(Waiter waiter)
+    {
+        if (waiter.IsCompleted || waiter.Queue is not { } queue || !queue.Key.Equals(waiter.Key))
+            throw new CheckpointNotQuiescentException("Futex waiter is not pending in its queue.");
+        var ordinal = 0;
+        for (var current = queue.Head; current != null; current = current.Next, ordinal++)
+            if (ReferenceEquals(current, waiter)) return ordinal;
+        throw new CheckpointNotQuiescentException("Futex waiter is missing from its queue.");
     }
 
     internal int GetWaiterCount(FutexKey key)

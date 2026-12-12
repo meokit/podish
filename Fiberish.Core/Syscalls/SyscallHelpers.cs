@@ -505,6 +505,7 @@ public partial class SyscallManager
         if (removed == null) return false;
 #else
         if (!table.Fds.TryGetValue(fd, out var removed) || !ReferenceEquals(removed, expected)) return false;
+        table.InvalidateBinderSlot(fd);
         table.CloseOnExec.Remove(fd);
         table.Fds.Remove(fd);
 #endif
@@ -603,6 +604,7 @@ public partial class SyscallManager
 #else
         table.CloseOnExec.Remove(fd);
         if (!table.Fds.Remove(fd, out var f)) return false;
+        table.InvalidateBinderSlot(fd);
 #endif
         var ownerProcess = (task ?? CurrentTask)?.Process ?? CurrentProcess;
         CloseOwnedFile(f, ownerProcess);

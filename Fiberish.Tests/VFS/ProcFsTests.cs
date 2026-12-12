@@ -12,6 +12,34 @@ namespace Fiberish.Tests.VFS;
 [Collection("ExternalPageManagerSerial")]
 public class ProcFsTests
 {
+    [Fact]
+    public void ProcStatCheckpointStagesBeforeProcessAndPreservesSample()
+    {
+        using var source = CreateTmpfsProcRuntime();
+        var task = AttachTaskContext(source, 0, true);
+        var root = source.Syscalls.PathWalk("/proc");
+        var dir = Lookup(task, root.Dentry!, task.PID.ToString())!;
+        var stat = Lookup(task, dir, "stat")!;
+        using var original = new LinuxFile(stat, FileFlags.O_RDONLY, root.Mount!);
+        BindTaskContext(original, task);
+        var record = ProcStatCheckpoint.Capture(original);
+        original.Position = 5;
+        var expected = new byte[512];
+        var count = original.OpenedInode!.ReadToHost(task, original, expected, original.Position);
+        using var target = CreateTmpfsProcRuntime();
+        using var restored = ProcStatCheckpoint.OpenStaged(target.Syscalls.PathWalk("/proc"), FileFlags.O_RDONLY, record);
+        using var missing = new KernelScheduler();
+        Assert.Throws<InvalidDataException>(() => ProcStatCheckpoint.Bind(restored, missing));
+        var targetTask = AttachTaskContext(target, 0, true);
+        targetTask.Process.Name = "changed";
+        ProcStatCheckpoint.Bind(restored, targetTask.CommonKernel);
+        restored.Position = original.Position;
+        var actual = new byte[512];
+        Assert.Equal(count, restored.OpenedInode!.ReadToHost(targetTask, restored, actual, restored.Position));
+        Assert.Equal(expected.AsSpan(0, count).ToArray(), actual.AsSpan(0, count).ToArray());
+        Assert.Throws<InvalidDataException>(() => ProcStatCheckpoint.OpenStaged(target.Syscalls.PathWalk("/proc"), FileFlags.O_PATH, record));
+    }
+
     [Theory]
     [InlineData("/proc/mounts")]
     [InlineData("/proc/self/mounts")]
@@ -47,6 +75,68 @@ public class ProcFsTests
         file.Get();
         file.Close(); // A surviving dup still uses the SAME poll cursor.
         Assert.Equal(0, inode.Poll(file, 0) & priority);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ProcMountsCheckpointRetainsBufferAndPollCursor(bool changed)
+    {
+        using var source = CreateTmpfsProcRuntime();
+        var sourceTask = AttachTaskContext(source, 0, true);
+        using var original = new LinuxFile(source.Syscalls.PathWalk("/proc/mounts"), FileFlags.O_RDONLY);
+        BindTaskContext(original, sourceTask);
+        var prefix = new byte[9];
+        Assert.Equal(prefix.Length, original.OpenedInode!.ReadToHost(sourceTask, original, prefix, 0));
+        original.Position = prefix.Length;
+        if (changed) MountPollTmpfs(source.Syscalls);
+        var expected = new byte[256];
+        var expectedCount = original.OpenedInode.ReadToHost(sourceTask, original, expected, original.Position);
+        var data = ProcMountsCheckpoint.Capture(original);
+
+        using var target = CreateTmpfsProcRuntime();
+        var targetTask = AttachTaskContext(target, 0, true);
+        using var restored = new LinuxFile(target.Syscalls.PathWalk("/proc/mounts"), FileFlags.O_RDONLY)
+            { Position = original.Position };
+        ProcMountsCheckpoint.Stage(restored, data);
+        ProcMountsCheckpoint.Bind(restored, targetTask.CommonKernel);
+        // Simulate the consuming poll performed while epoll registrations are rebuilt.
+        _ = restored.OpenedInode!.Poll(restored, 0);
+        ProcMountsCheckpoint.Finish(restored);
+        var actual = new byte[256];
+        Assert.Equal(expectedCount, restored.OpenedInode.ReadToHost(targetTask, restored, actual, restored.Position));
+        Assert.Equal(expected.AsSpan(0, expectedCount).ToArray(), actual.AsSpan(0, expectedCount).ToArray());
+        const short priority = PollEvents.POLLPRI | PollEvents.POLLERR;
+        Assert.Equal(changed ? priority : 0, restored.OpenedInode.Poll(restored, 0) & priority);
+        Assert.Equal(0, restored.OpenedInode.Poll(restored, 0) & priority);
+        MountPollTmpfs(target.Syscalls);
+        Assert.Equal(priority, restored.OpenedInode.Poll(restored, 0) & priority);
+        var corrupt = data.ToArray(); corrupt[4] = 9;
+        using var invalid = new LinuxFile(target.Syscalls.PathWalk("/proc/mounts"), FileFlags.O_RDONLY);
+        Assert.Throws<InvalidDataException>(() => ProcMountsCheckpoint.Stage(invalid, corrupt));
+    }
+
+    [Fact]
+    public void ProcMountsCheckpointRetainsUngeneratedState()
+    {
+        using var source = CreateTmpfsProcRuntime();
+        var sourceTask = AttachTaskContext(source, 0, true);
+        using var file = new LinuxFile(source.Syscalls.PathWalk("/proc/mounts"), FileFlags.O_RDONLY);
+        BindTaskContext(file, sourceTask);
+        var data = ProcMountsCheckpoint.Capture(file);
+        Assert.Equal(-1, System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(10)));
+        using var target = CreateTmpfsProcRuntime();
+        var targetTask = AttachTaskContext(target, 0, true);
+        using var restored = new LinuxFile(target.Syscalls.PathWalk("/proc/mounts"), FileFlags.O_RDONLY);
+        ProcMountsCheckpoint.Stage(restored, data);
+        ProcMountsCheckpoint.Bind(restored, targetTask.CommonKernel);
+        ProcMountsCheckpoint.Finish(restored);
+        Assert.Equal(-1, System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(
+            ProcMountsCheckpoint.Capture(restored).AsSpan(10)));
+        var buffer = new byte[8];
+        Assert.True(restored.OpenedInode!.ReadToHost(targetTask, restored, buffer, 0) > 0);
+        Assert.True(System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(
+            ProcMountsCheckpoint.Capture(restored).AsSpan(10)) > 0);
     }
 
     [Theory]

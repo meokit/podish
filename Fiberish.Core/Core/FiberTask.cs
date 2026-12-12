@@ -688,6 +688,12 @@ public partial class FiberTask
     {
         var isWrite = (access & NativeFaultAccess.Write) != 0;
         var memory = Process.Mem;
+        // Fault access retains the execute bit here; the generic VM fault API
+        // only receives isWrite. Protection faults take priority over lost backing.
+        if ((access & NativeFaultAccess.Execute) != 0 && memory.FindVmArea(addr) is { } area &&
+            (area.LogicalInode is StaleSnapshotInode || area.File?.OpenedInode is StaleSnapshotInode) &&
+            (area.Perms & Protection.Exec) == 0)
+            return HandlePageFaultCore(addr, isWrite, FaultResult.Segv);
         if ((access & NativeFaultAccess.Restartable) == 0 ||
             !memory.TryGetFilePageRead(addr, access, out var read))
             return HandlePageFault(addr, isWrite);
@@ -1334,7 +1340,9 @@ public partial class FiberTask
 
         using (EnterTaskStateScope())
         {
-            oldMask = SignalMask;
+            oldMask = _hasDeferredSignalMaskRestore ? _deferredSignalMaskRestore : SignalMask;
+            _hasDeferredSignalMaskRestore = false;
+            _deferredSignalMaskRestore = 0;
 
             // Dequeue from pending queue (prevents ProcessPendingSignals from re-delivering)
             var target = ResolvePendingTargetUnsafe(sig);
@@ -3314,9 +3322,7 @@ public partial class FiberTask
     {
         ExecutionMode = TaskExecutionMode.RunningGuest;
         Status = FiberTaskStatus.Ready;
-        // Async completion is a real runnable transition. Clear any stale reservation state so
-        // the scheduler must recreate a concrete run-queue entry for this wakeup.
-        IsReadyQueued = false;
+        // EnqueueTask reuses an existing dequeue token and repairs a missing entry.
     }
 
     private void StorePendingAsyncSyscallCompletion(int result, Exception? error)

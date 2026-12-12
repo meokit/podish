@@ -13,7 +13,7 @@ public partial class SyscallManager
     private const int StackEpollBufferLimit = 256;
 
 #pragma warning disable CS1998
-    private static int ValidateAndNormalizeEpollCtlEvents(ref uint events)
+    internal static int ValidateAndNormalizeEpollCtlEvents(ref uint events)
     {
         const uint supportedEvents = LinuxConstants.EPOLLIN |
                                      LinuxConstants.EPOLLPRI |
@@ -125,7 +125,7 @@ public partial class SyscallManager
         return epollInode.Ctl(task, op, fd, targetFile, events, data);
     }
 
-    private static bool IsEpollSupportedInode(Inode? inode)
+    internal static bool IsEpollSupportedInode(Inode? inode)
     {
         return inode is IPollNotificationSource or IDispatcherWaitSource or ITaskWaitSource or InotifyInode or TimerFdInode;
     }
@@ -133,50 +133,74 @@ public partial class SyscallManager
     private ValueTask<int> SysEpollWait(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6) =>
         DoEpollWait(this, engine, a1, a2, a3, (int)a4, X86SyscallNumbers.epoll_wait);
 
-    private async ValueTask<int> SysEpollPwait(Engine engine, uint a1, ulong a2, uint a3, uint a4, ulong a5,
+    private ValueTask<int> SysEpollPwait(Engine engine, uint a1, ulong a2, uint a3, uint a4, ulong a5,
         uint a6)
     {
-        // a1: epfd, a2: events, a3: maxevents, a4: timeout, a5: sigmask, a6: sigsetsize
         var task = engine.Owner as FiberTask;
-        if (task == null) return -(int)Errno.EPERM;
-
-        if (!TryReadDirectSigmask(engine, a5, a6, out var hasMask, out var newMask, out var maskErr)) return maskErr;
-
-        var oldMask = task.SignalMask;
-        if (hasMask) task.SignalMask = newMask;
-        var result = await DoEpollWait(this, engine, a1, a2, a3, (int)a4, X86SyscallNumbers.epoll_pwait);
-        if (hasMask)
-            if (result == -(int)Errno.ERESTARTSYS)
-                task.DeferSignalMaskRestore(oldMask);
-            else
-                task.SignalMask = oldMask;
-        return result;
+        if (task == null) return new ValueTask<int>(-(int)Errno.EPERM);
+        if (!TryReadDirectSigmask(engine, a5, a6, out var hasMask, out var newMask, out var maskErr))
+            return new ValueTask<int>(maskErr);
+        return hasMask
+            ? DoMaskedEpollWait(task, engine, a1, a2, a3, (int)a4, X86SyscallNumbers.epoll_pwait, newMask)
+            : DoEpollWait(this, engine, a1, a2, a3, (int)a4, X86SyscallNumbers.epoll_pwait);
     }
 
-    private async ValueTask<int> SysEpollPwait2(Engine engine, uint a1, ulong a2, uint a3, ulong a4, ulong a5,
+    private ValueTask<int> SysEpollPwait2(Engine engine, uint a1, ulong a2, uint a3, ulong a4, ulong a5,
         uint a6)
     {
-        // a1: epfd, a2: events, a3: maxevents, a4: timespec64*, a5: sigmask, a6: sigsetsize
         var task = engine.Owner as FiberTask;
-        if (task == null) return -(int)Errno.EPERM;
+        if (task == null) return new ValueTask<int>(-(int)Errno.EPERM);
+        if (!TryReadTimespec64TimeoutMs(engine, a4, out var timeoutMs, out var tsErr)) return new ValueTask<int>(tsErr);
+        if (!TryReadDirectSigmask(engine, a5, a6, out var hasMask, out var newMask, out var maskErr))
+            return new ValueTask<int>(maskErr);
+        return hasMask
+            ? DoMaskedEpollWait(task, engine, a1, a2, a3, timeoutMs, X86SyscallNumbers.epoll_pwait2, newMask)
+            : DoEpollWait(this, engine, a1, a2, a3, timeoutMs, X86SyscallNumbers.epoll_pwait2);
+    }
 
-        if (!TryReadTimespec64TimeoutMs(engine, a4, out var timeoutMs, out var tsErr)) return tsErr;
-        if (!TryReadDirectSigmask(engine, a5, a6, out var hasMask, out var newMask, out var maskErr)) return maskErr;
-
+    private ValueTask<int> DoMaskedEpollWait(FiberTask task, Engine engine, uint fd, ulong events,
+        uint maxEvents, int timeout, uint syscallNr, ulong newMask)
+    {
         var oldMask = task.SignalMask;
-        if (hasMask) task.SignalMask = newMask;
-        var result = await DoEpollWait(this, engine, a1, a2, a3, timeoutMs, X86SyscallNumbers.epoll_pwait2);
-        if (hasMask)
-            if (result == -(int)Errno.ERESTARTSYS)
-                task.DeferSignalMaskRestore(oldMask);
-            else
-                task.SignalMask = oldMask;
+        task.SignalMask = newMask;
+        try
+        {
+            var mask = new EpollMaskContext(oldMask);
+            var pending = DoEpollWait(this, engine, fd, events, maxEvents, timeout, syscallNr, mask);
+            if (mask.HandledByWait || !pending.IsCompletedSuccessfully) return pending;
+            var result = pending.Result;
+            RestoreEpollSignalMask(task, oldMask, result);
+            return new ValueTask<int>(result);
+        }
+        catch
+        {
+            task.SignalMask = oldMask;
+            throw;
+        }
+    }
 
+    private sealed class EpollMaskContext(ulong oldMask)
+    {
+        internal ulong OldMask { get; } = oldMask;
+        internal bool HandledByWait { get; set; }
+    }
+
+    private static void RestoreEpollSignalMask(FiberTask task, ulong oldMask, int result)
+    {
+        if (result == -(int)Errno.ERESTARTSYS) task.DeferSignalMaskRestore(oldMask);
+        else task.SignalMask = oldMask;
+    }
+
+    private static async ValueTask<int> DoMaskedEpollWaitSlow(FiberTask task, EpollInode inode, ulong pointer,
+        int maxEvents, int bytes, int timeout, uint syscallNr, ulong oldMask)
+    {
+        var result = await DoEpollWaitSlow(task, inode, pointer, maxEvents, bytes, timeout, syscallNr);
+        RestoreEpollSignalMask(task, oldMask, result);
         return result;
     }
 
     private static ValueTask<int> DoEpollWait(SyscallManager sm, Engine engine, uint epfdArg, ulong eventsPtr,
-        uint maxeventsArg, int timeoutMs, uint syscallNr)
+        uint maxeventsArg, int timeoutMs, uint syscallNr, EpollMaskContext? maskContext = null)
     {
         var task = engine.Owner as FiberTask;
         if (task == null) return new ValueTask<int>(-(int)Errno.EPERM);
@@ -199,7 +223,68 @@ public partial class SyscallManager
         if (ready > 0 || timeoutMs == 0)
             return new ValueTask<int>(ready);
 
-        return DoEpollWaitSlow(task, epollInode, eventsPtr, maxevents, bytesNeeded, timeoutMs, syscallNr);
+        if (maskContext != null) maskContext.HandledByWait = true;
+        if (task.TryWaitFile(
+                new CheckpointEpollWait(task, epFile, epollInode, epfd, eventsPtr, maxevents, maskContext?.OldMask, timeoutMs > 0),
+                out var pending, timeoutMs > 0 ? timeoutMs : null))
+            return pending;
+        return maskContext?.OldMask is ulong mask
+            ? DoMaskedEpollWaitSlow(task, epollInode, eventsPtr, maxevents, bytesNeeded, timeoutMs, syscallNr, mask)
+            : DoEpollWaitSlow(task, epollInode, eventsPtr, maxevents, bytesNeeded, timeoutMs, syscallNr);
+    }
+
+    internal static ICheckpointFileWait RestoreEpollWait(FiberTask task, LinuxFile file, CheckpointWait wait)
+    {
+        if (file.OpenedInode is not EpollInode inode || wait.FileDescriptor < 0 || wait.Bitset == 0 ||
+            wait.Bitset > int.MaxValue || wait.Ordinal < 0 || (wait.FileData != null && wait.FileData.Length != 8) ||
+            wait.Bitset > int.MaxValue / (task.CPU.IsAArch64 ? 16 : EpollEventSize) ||
+            inode.CheckpointWaiterCount != wait.Ordinal)
+            throw new InvalidDataException("Invalid epoll wait checkpoint.");
+        var oldMask = wait.FileData == null ? (ulong?)null : BinaryPrimitives.ReadUInt64LittleEndian(wait.FileData);
+        return new CheckpointEpollWait(task, file, inode, wait.FileDescriptor, wait.FileArgument, (int)wait.Bitset, oldMask, wait.FileTimed);
+    }
+
+    private sealed class CheckpointEpollWait(FiberTask task, LinuxFile file, EpollInode inode,
+        int fd, ulong pointer, int maxEvents, ulong? oldMask, bool timed) : ICheckpointFileWait
+    {
+        private EpollInode.CheckpointWaitRegistration? _registration;
+
+        public CheckpointWait Capture()
+        {
+            if (!ReferenceEquals(task.Process.Syscalls.GetFD(fd, task), file) || _registration == null)
+                throw new NotSupportedException("Epoll wait no longer has its original descriptor.");
+            byte[]? savedMask = null;
+            if (oldMask is ulong mask)
+            {
+                savedMask = new byte[8];
+                BinaryPrimitives.WriteUInt64LittleEndian(savedMask, mask);
+            }
+            return new CheckpointWait { Kind = "epoll", FileDescriptor = fd, FileArgument = pointer,
+                Bitset = (uint)maxEvents, Ordinal = _registration.Ordinal, FileData = savedMask, FileTimed = timed };
+        }
+
+        public IDisposable Register(Action ready)
+        {
+            _registration = inode.RegisterCheckpointWait(() => { ready(); return true; });
+            return _registration;
+        }
+
+        public int? Complete(WakeReason reason)
+        {
+            _registration = null;
+            if (reason == WakeReason.Signal) return Finish(-(int)Errno.ERESTARTSYS);
+            var bytes = maxEvents * (task.CPU.IsAArch64 ? 16 : EpollEventSize);
+            var count = TryHarvestEpollEvents(task, inode, pointer, maxEvents, bytes, out var error);
+            if (error != 0) return Finish(error);
+            if (count != 0 || reason == WakeReason.Timer) return Finish(count);
+            return null;
+        }
+
+        private int Finish(int result)
+        {
+            if (oldMask is ulong mask) RestoreEpollSignalMask(task, mask, result);
+            return result;
+        }
     }
 
     private static int TryHarvestEpollEvents(FiberTask task, EpollInode epollInode, ulong eventsPtr, int maxevents,

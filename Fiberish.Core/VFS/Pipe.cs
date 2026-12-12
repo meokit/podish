@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using Fiberish.Core;
 using Fiberish.Native;
+using Fiberish.Syscalls;
 using WaitHandle = Fiberish.Core.AsyncWaitQueue;
 
 // For Errno
@@ -118,6 +119,75 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         }
         // Initially writable (empty)
         _writeHandle.Set();
+    }
+
+    internal bool CanStartCheckpointRead
+    {
+        get { using (EnterStateScope()) return _namedOwner == null && !_packetMode && !_lifecycleClosed &&
+            _count == 0 && !_writersClosed; }
+    }
+
+    internal IDisposable RegisterCheckpointRead(FiberTask task, Action ready)
+    {
+        using (EnterStateScope())
+            if (_count == 0 && !_writersClosed && _readHandle.IsSignaled) _readHandle.Reset();
+        using var scope = EpollCheckpointRegistrations.PipeReadScope(task);
+        return _readHandle.RegisterCancelable(ready, task.CommonKernel)
+            ?? throw new InvalidOperationException("Cannot register pipe read wait.");
+    }
+
+    internal void ValidateCheckpointReadQueue() => _readHandle.ValidateExclusivePipeReaderQueue();
+    internal int CheckpointReadOrdinal(FiberTask task) => _readHandle.CheckpointPipeReaderOrdinal(task);
+    internal int CheckpointReadWaiterCount => _readHandle.CheckpointPipeReaderCount;
+
+    internal PipeFileCheckpoint CaptureCheckpoint()
+    {
+        _waitQueues.Scheduler.AssertSchedulerThread();
+        if (_namedOwner != null || _lifecycleClosed || _capacity > PipeFileCheckpoint.MaximumCapacity ||
+            _asyncReaders?.Count > 0 || _readHandle.HasCheckpointWaiters || _writeHandle.HasCheckpointWaiters ||
+            _readersClosed != (_readerCount == 0) || _writersClosed != (_writerCount == 0))
+            throw new NotSupportedException("Pipe has unsupported capacity, endpoint or wait state.");
+        var bytes = new byte[_count];
+        int first = Math.Min(_count, _capacity - _tail);
+        _buffer.AsSpan(_tail, first).CopyTo(bytes);
+        _buffer.AsSpan(0, _count - first).CopyTo(bytes.AsSpan(first));
+        var packetLengths = _packetLengths.ToArray();
+        if (_packetReadOffset != 0) packetLengths[0] -= _packetReadOffset;
+        return new PipeFileCheckpoint
+        {
+            Capacity = _capacity, AccountingUid = _pipeAccountUid, Readers = _readerCount, Writers = _writerCount,
+            PacketMode = _packetMode, Bytes = bytes, PacketLengths = packetLengths
+        };
+    }
+
+    internal static PipeInode RestoreCheckpoint(SuperBlock superBlock, KernelScheduler scheduler, PipeFileCheckpoint snapshot)
+    {
+        scheduler.AssertSchedulerThread();
+        if (scheduler.CurrentTask != null) throw new InvalidOperationException("Restore pipes outside a guest slice.");
+        var pipe = new PipeInode(scheduler, snapshot.PacketMode) { SuperBlock = superBlock };
+        try
+        {
+            if (pipe.SetPipeSize(snapshot.Capacity, isPrivileged: true) != snapshot.Capacity)
+                throw new IOException("Cannot allocate restored pipe capacity.");
+            if (!scheduler.TryReservePipePages(snapshot.AccountingUid, snapshot.Capacity / PipeBuf))
+                throw new IOException("Restored pipe exceeds the scheduler's per-user page limit.");
+            pipe._pipeAccountUid = snapshot.AccountingUid;
+            pipe._pipeAccountPages = snapshot.Capacity / PipeBuf;
+            pipe._readersClosed = snapshot.Readers == 0;
+            pipe._writersClosed = snapshot.Writers == 0;
+            pipe._count = snapshot.Bytes.Length;
+            pipe._head = pipe._count % pipe._capacity;
+            snapshot.Bytes.CopyTo(pipe._buffer, 0);
+            foreach (var length in snapshot.PacketLengths) pipe._packetLengths.Enqueue(length);
+            if (pipe._count > 0 || pipe._writersClosed) pipe._readHandle.Set();
+            if (!pipe._readersClosed && !pipe.HasWritableBuffer()) pipe._writeHandle.Reset();
+            return pipe;
+        }
+        catch
+        {
+            pipe.CloseLifecycleOnce();
+            throw;
+        }
     }
 
     private static int NormalizePipeCapacity(int requested)

@@ -110,6 +110,118 @@ internal static partial class HostInodeIdentityResolver
     [LibraryImport("libc", EntryPoint = "lstat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int lstat_darwin(string path, out DarwinStat stat);
 
+    [LibraryImport("libc", EntryPoint = "fstat", SetLastError = true)]
+    private static partial int fstat_linux_x64(int fd, out LinuxStatX64 stat);
+    [LibraryImport("libc", EntryPoint = "fstat", SetLastError = true)]
+    private static partial int fstat_linux_arm64(int fd, out LinuxStatArm64 stat);
+    [LibraryImport("libc", EntryPoint = "fstat", SetLastError = true)]
+    private static partial int fstat_darwin(int fd, out DarwinStat stat);
+
+    internal static bool TryResolveOpenHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle, out HostInodeKey identity)
+    {
+        identity = default;
+        if (handle.IsInvalid || handle.IsClosed) return false;
+        if (OperatingSystem.IsWindows())
+        {
+            if (!GetFileInformationByHandle(handle, out var info)) return false;
+            identity = HostInodeKey.Windows(info.DwVolumeSerialNumber,
+                ((ulong)info.NFileIndexHigh << 32) | info.NFileIndexLow);
+            return true;
+        }
+        var fd = handle.DangerousGetHandle().ToInt32();
+        if (OperatingSystem.IsLinux())
+        {
+            if (RuntimeInformation.ProcessArchitecture == Architecture.X64 && fstat_linux_x64(fd, out var x64) == 0)
+            {
+                identity = HostInodeKey.Unix(x64.StDev, x64.StIno);
+                return true;
+            }
+            if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64 && fstat_linux_arm64(fd, out var arm64) == 0)
+            {
+                identity = HostInodeKey.Unix(arm64.StDev, arm64.StIno);
+                return true;
+            }
+        }
+        else if ((OperatingSystem.IsMacOS() || OperatingSystem.IsIOS() || OperatingSystem.IsTvOS() ||
+                  OperatingSystem.IsWatchOS() || OperatingSystem.IsMacCatalyst()) && fstat_darwin(fd, out var darwin) == 0)
+        {
+            identity = HostInodeKey.Unix(unchecked((uint)darwin.StDev), darwin.StIno);
+            return true;
+        }
+        return false;
+    }
+
+    internal static bool TryGetOpenLinkCount(Microsoft.Win32.SafeHandles.SafeFileHandle handle, out ulong count)
+    {
+        count = 0;
+        if (handle.IsInvalid || handle.IsClosed) return false;
+        if (OperatingSystem.IsWindows())
+        {
+            if (!GetFileInformationByHandle(handle, out var info)) return false;
+            count = info.NNumberOfLinks;
+            return true;
+        }
+        var fd = handle.DangerousGetHandle().ToInt32();
+        if (OperatingSystem.IsLinux())
+        {
+            if (RuntimeInformation.ProcessArchitecture == Architecture.X64 && fstat_linux_x64(fd, out var x) == 0)
+            { count = x.StNlink; return true; }
+            if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64 && fstat_linux_arm64(fd, out var a) == 0)
+            { count = a.StNlink; return true; }
+        }
+        else if ((OperatingSystem.IsMacOS() || OperatingSystem.IsIOS() || OperatingSystem.IsTvOS() ||
+                  OperatingSystem.IsWatchOS() || OperatingSystem.IsMacCatalyst()) && fstat_darwin(fd, out var d) == 0)
+        { count = d.StNlink; return true; }
+        return false;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    private struct LinuxStatx
+    {
+        [FieldOffset(0)] public uint Mask;
+        [FieldOffset(80)] public long BirthSeconds;
+        [FieldOffset(88)] public uint BirthNanoseconds;
+    }
+
+    [LibraryImport("libc", EntryPoint = "statx", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int statx_handle(int dirfd, string path, int flags, uint mask, out LinuxStatx stat);
+
+    internal static bool TryResolveOpenGeneration(Microsoft.Win32.SafeHandles.SafeFileHandle handle, out string generation)
+    {
+        generation = string.Empty;
+        if (handle.IsInvalid || handle.IsClosed) return false;
+        if (OperatingSystem.IsWindows())
+        {
+            if (!GetFileInformationByHandle(handle, out var info) ||
+                (info.FtCreationTime.DwHighDateTime == 0 && info.FtCreationTime.DwLowDateTime == 0)) return false;
+            generation = $"windows:{info.FtCreationTime.DwHighDateTime}:{info.FtCreationTime.DwLowDateTime}";
+            return true;
+        }
+        var fd = handle.DangerousGetHandle().ToInt32();
+        if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                const uint statxBirthTime = 0x800;
+                const int atEmptyPath = 0x1000;
+                if (statx_handle(fd, "", atEmptyPath, statxBirthTime, out var st) != 0 ||
+                    (st.Mask & statxBirthTime) == 0) return false;
+                generation = $"linux:{st.BirthSeconds}:{st.BirthNanoseconds}";
+                return true;
+            }
+            catch (EntryPointNotFoundException) { return false; }
+        }
+        if ((OperatingSystem.IsMacOS() || OperatingSystem.IsIOS() || OperatingSystem.IsTvOS() ||
+             OperatingSystem.IsWatchOS() || OperatingSystem.IsMacCatalyst()) &&
+            fstat_darwin(fd, out var darwin) == 0 &&
+            (darwin.StBirthtimespec.TvSec != 0 || darwin.StBirthtimespec.TvNsec != 0 || darwin.StGen != 0))
+        {
+            generation = $"darwin:{darwin.StBirthtimespec.TvSec}:{darwin.StBirthtimespec.TvNsec}:{darwin.StGen}";
+            return true;
+        }
+        return false;
+    }
+
     // Darwin getattrlistbulk can return names and the same device/inode identity that lstat returns.
     // Only use the bulk identity for regular files. The kernel can report the covered node of a directory mount.
     private const uint DarwinName = 0x00000001;

@@ -21,13 +21,22 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
     public EventFdInode(ulong ino, SuperBlock superBlock, KernelScheduler? scheduler, ulong initval, FileFlags flags) :
         base(ino, superBlock)
     {
+        _counter = initval;
         if (scheduler != null)
             EnsureWaitQueues(scheduler);
-        _counter = initval;
         _isSemaphore = (flags & (FileFlags)LinuxConstants.EFD_SEMAPHORE) != 0;
         AnonymousInodeLifecycle.Initialize(this, "EventFdInode.ctor");
-        _writeHandle?.Set();
     }
+
+    internal EventFdFileCheckpoint CaptureCheckpoint()
+    {
+        if (_lifecycleClosed || _readHandle?.HasCheckpointWaiters == true || _writeHandle?.HasCheckpointWaiters == true)
+            throw new NotSupportedException("Eventfd has live wait registrations or has already closed.");
+        return new EventFdFileCheckpoint(_counter, _isSemaphore);
+    }
+
+    internal static EventFdInode RestoreCheckpoint(SuperBlock superBlock, EventFdFileCheckpoint snapshot) =>
+        new(0, superBlock, null, snapshot.Counter, snapshot.Semaphore ? (FileFlags)LinuxConstants.EFD_SEMAPHORE : 0);
 
     private StateScope EnterStateScope([CallerMemberName] string? caller = null)
     {
@@ -407,16 +416,27 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
     }
 }
 
+public sealed record TimerFdCheckpointInventory(int ClockId, FileFlags FileFlags, bool Armed, bool Absolute,
+    bool CancelOnSetRequested, long IntervalMs, long AbsoluteDeadlineMs, long SchedulerDeadlineTick,
+    ulong Expirations, int LastSetPid, int WaiterCount);
+
 public class TimerFdInode : TmpfsInode
 {
     private readonly Lock _lock = new();
-    private readonly List<Action> _waiters = [];
+    private int _openDescriptions;
+    private long _timerGeneration;
+    private readonly List<TimerFdWaiter> _waiters = [];
+    private sealed record TimerFdWaiter(Action Callback, EpollInode? Owner, FiberTask? PollTask);
     private ulong _expirations;
 
     private readonly int _clockId;
     private long _intervalTicks;
     private KernelScheduler? _scheduler;
     private Timer? _timer;
+    private bool _absoluteTimer;
+    private bool _cancelOnSetRequested;
+    private long _absoluteDeadlineMs;
+    private int _lastSetPid;
     private long _valueTicks; // Absolute expiration tick in the scheduler's real-time domain
 
     internal static bool IsAlarmClock(int clockId) =>
@@ -430,15 +450,126 @@ public class TimerFdInode : TmpfsInode
         _clockId = clockId;
     }
 
-    public void SetTime(FiberTask task, long intervalTicks, long valueTicks, bool isAbsolute)
+    public override void Open(LinuxFile file)
+    {
+        base.Open(file);
+        lock (_lock) _openDescriptions++;
+    }
+
+    public override void Release(LinuxFile file)
+    {
+        lock (_lock)
+        {
+            if (_openDescriptions > 0 && --_openDescriptions == 0) RetireTimerLocked();
+        }
+        base.Release(file);
+    }
+
+    protected override void OnEvictCache()
+    {
+        lock (_lock) RetireTimerLocked();
+        base.OnEvictCache();
+    }
+
+    private void RetireTimerLocked()
+    {
+        _timerGeneration++;
+        _timer?.Cancel();
+        _timer = null;
+        _scheduler = null;
+        _valueTicks = 0;
+        _intervalTicks = 0;
+        _absoluteTimer = false;
+        _absoluteDeadlineMs = 0;
+        _cancelOnSetRequested = false;
+        _waiters.Clear();
+    }
+
+    public TimerFdCheckpointInventory InspectCheckpointInventory(LinuxFile file)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        if (!ReferenceEquals(file.OpenedInode, this)) throw new ArgumentException("Timerfd file mismatch.", nameof(file));
+        lock (_lock)
+            return new TimerFdCheckpointInventory(_clockId, file.Flags, _timer != null, _absoluteTimer,
+                _cancelOnSetRequested, _intervalTicks, _absoluteDeadlineMs, _valueTicks, _expirations, _lastSetPid, _waiters.Count);
+    }
+
+    internal bool CheckpointIsArmed { get { lock (_lock) return _timer != null; } }
+
+    internal TimerFdFileCheckpoint CaptureCheckpoint()
+    {
+        lock (_lock)
+        {
+            if (_timer is { Canceled: true } || (_timer == null) != (_valueTicks == 0) ||
+                (_timer != null && (_cancelOnSetRequested || (_absoluteTimer && _clockId is not
+                    (LinuxConstants.CLOCK_MONOTONIC or LinuxConstants.CLOCK_BOOTTIME or LinuxConstants.CLOCK_BOOTTIME_ALARM)))))
+                throw new NotSupportedException($"Unsupported timerfd state: clock={_clockId}, absolute={_absoluteTimer}, armed={_timer != null}, ownerPid={_lastSetPid}, waiters={_waiters.Count}.");
+            return new TimerFdFileCheckpoint(_clockId, _intervalTicks, _expirations)
+            { MonotonicDeadlineMs = _timer != null && _absoluteTimer ? _absoluteDeadlineMs : null,
+                CancelOnSetRequested = _cancelOnSetRequested };
+        }
+    }
+
+    internal void ValidateCheckpointWaiters()
+    {
+        lock (_lock)
+            if (_waiters.Any(waiter => !EpollCheckpointRegistrations.Includes(waiter.Owner, waiter.PollTask)))
+                throw new NotSupportedException("Timerfd has unsupported wait registrations.");
+    }
+
+    internal Timer? CaptureCheckpointTimer(TimerFdFileCheckpoint state, KernelScheduler scheduler)
+    {
+        lock (_lock)
+        {
+            if ((_timer != null && (!ReferenceEquals(_scheduler, scheduler) || _timer.Canceled)) ||
+                state.ClockId != _clockId || state.IntervalMs != _intervalTicks || state.Expirations != _expirations ||
+                state.CancelOnSetRequested != _cancelOnSetRequested ||
+                state.MonotonicDeadlineMs != (_timer != null && _absoluteTimer ? _absoluteDeadlineMs : null))
+                throw new CheckpointNotQuiescentException("Timerfd changed during capture.");
+            return _timer;
+        }
+    }
+
+    internal void RestoreCheckpointTimer(KernelScheduler scheduler, Timer timer, long delay)
+    {
+        lock (_lock)
+        {
+            if (_timer != null || _valueTicks != 0 || delay <= 0)
+                throw new InvalidDataException("Invalid restored timerfd timer.");
+            _scheduler = scheduler;
+            _timer = timer;
+            _valueTicks = checked(scheduler.CurrentRealTick + delay);
+        }
+    }
+
+    internal Action CreateCheckpointTimerCallback()
+    {
+        lock (_lock)
+        {
+            var generation = _timerGeneration;
+            return () => TimerCallbackForGeneration(generation);
+        }
+    }
+
+    internal static TimerFdInode RestoreCheckpoint(SuperBlock superBlock, TimerFdFileCheckpoint snapshot) =>
+        new(0, superBlock, snapshot.ClockId) { _intervalTicks = snapshot.IntervalMs, _expirations = snapshot.Expirations,
+            _absoluteTimer = snapshot.MonotonicDeadlineMs != null, _absoluteDeadlineMs = snapshot.MonotonicDeadlineMs ?? 0,
+            _cancelOnSetRequested = snapshot.CancelOnSetRequested };
+
+    public void SetTime(FiberTask task, long intervalTicks, long valueTicks, bool isAbsolute, bool cancelOnSetRequested = false)
     {
         lock (_lock)
         {
             _timer?.Cancel();
             _timer = null;
+            var generation = ++_timerGeneration;
             var scheduler = task.CommonKernel;
             _scheduler = scheduler;
             _intervalTicks = intervalTicks;
+            _absoluteTimer = isAbsolute && valueTicks > 0;
+            _cancelOnSetRequested = cancelOnSetRequested;
+            _absoluteDeadlineMs = _absoluteTimer ? valueTicks : 0;
+            _lastSetPid = task.PID;
 
             if (valueTicks > 0)
             {
@@ -446,7 +577,7 @@ public class TimerFdInode : TmpfsInode
                     ? Math.Max(0, valueTicks - AbsoluteNowMs())
                     : valueTicks;
                 _valueTicks = scheduler.CurrentRealTick + delay;
-                _timer = scheduler.ScheduleTimer(delay, TimerCallback);
+                _timer = scheduler.ScheduleTimer(delay, () => TimerCallbackForGeneration(generation));
             }
             else
             {
@@ -458,7 +589,7 @@ public class TimerFdInode : TmpfsInode
     // Guest alarm clocks share the scheduler's time sources. The guest does not suspend the host.
     private long AbsoluteNowMs() => _clockId is LinuxConstants.CLOCK_REALTIME or LinuxConstants.CLOCK_REALTIME_ALARM
         ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-        : MonotonicClock.Milliseconds;
+        : _scheduler?.GuestMonotonicMilliseconds ?? MonotonicClock.Milliseconds;
 
     public void GetTime(FiberTask task, out long intervalTicks, out long valueTicks)
     {
@@ -479,32 +610,45 @@ public class TimerFdInode : TmpfsInode
 
     private void TimerCallback()
     {
-        List<Action> toWake;
+        long generation;
+        lock (_lock) generation = _timerGeneration;
+        TimerCallbackForGeneration(generation);
+    }
+
+    private void TimerCallbackForGeneration(long generation)
+    {
+        List<TimerFdWaiter> toWake;
         lock (_lock)
         {
+            if (generation != _timerGeneration) return;
             _expirations++;
 
             if (_intervalTicks > 0)
             {
                 _valueTicks += _intervalTicks;
+                if (_absoluteTimer)
+                    _absoluteDeadlineMs = _absoluteDeadlineMs > long.MaxValue - _intervalTicks
+                        ? long.MaxValue : _absoluteDeadlineMs + _intervalTicks;
                 var scheduler = _scheduler;
                 if (scheduler != null)
                 {
                     var delay = Math.Max(0, _valueTicks - scheduler.CurrentRealTick);
-                    _timer = scheduler.ScheduleTimer(delay, TimerCallback);
+                    _timer = scheduler.ScheduleTimer(delay, () => TimerCallbackForGeneration(generation));
                 }
             }
             else
             {
                 _valueTicks = 0;
                 _timer = null;
+                _absoluteTimer = false;
+                _absoluteDeadlineMs = 0;
             }
 
             toWake = [.._waiters];
             _waiters.Clear();
         }
 
-        foreach (var w in toWake) w();
+        foreach (var w in toWake) w.Callback();
     }
 
     public override int ReadToHost(FiberTask? task, LinuxFile file, Span<byte> buffer, long offset)
@@ -572,10 +716,11 @@ public class TimerFdInode : TmpfsInode
                 return NoopWaitRegistration.Instance;
             }
 
-            _waiters.Add(callback);
+            var waiter = new TimerFdWaiter(callback, EpollCheckpointRegistrations.RegisteringOwner,
+                EpollCheckpointRegistrations.RegisteringPollTask);
+            _waiters.Add(waiter);
+            return new CallbackRegistration(this, _waiters, waiter);
         }
-
-        return new CallbackRegistration(this, _waiters, callback);
     }
 
     public override IDisposable? RegisterEdgeTriggeredWaitHandle(LinuxFile file, Action callback, short events)
@@ -585,10 +730,11 @@ public class TimerFdInode : TmpfsInode
             if ((events & LinuxConstants.POLLIN) == 0)
                 return null;
 
-            _waiters.Add(callback);
+            var waiter = new TimerFdWaiter(callback, EpollCheckpointRegistrations.RegisteringOwner,
+                EpollCheckpointRegistrations.RegisteringPollTask);
+            _waiters.Add(waiter);
+            return new CallbackRegistration(this, _waiters, waiter);
         }
-
-        return new CallbackRegistration(this, _waiters, callback);
     }
 
     public override async ValueTask<AwaitResult> WaitForRead(LinuxFile file, FiberTask task)
@@ -606,15 +752,15 @@ public class TimerFdInode : TmpfsInode
 
     private sealed class CallbackRegistration : IDisposable
     {
-        private readonly Action _callback;
+        private readonly TimerFdWaiter _waiter;
         private readonly TimerFdInode _owner;
-        private List<Action>? _waiters;
+        private List<TimerFdWaiter>? _waiters;
 
-        public CallbackRegistration(TimerFdInode owner, List<Action> waiters, Action callback)
+        public CallbackRegistration(TimerFdInode owner, List<TimerFdWaiter> waiters, TimerFdWaiter waiter)
         {
             _owner = owner;
             _waiters = waiters;
-            _callback = callback;
+            _waiter = waiter;
         }
 
         public void Dispose()
@@ -623,7 +769,7 @@ public class TimerFdInode : TmpfsInode
             if (waiters == null) return;
             lock (_owner._lock)
             {
-                waiters.Remove(_callback);
+                waiters.Remove(_waiter);
             }
         }
     }

@@ -564,7 +564,7 @@ public sealed partial class DrmCardInode : Inode, ITaskWaitSource, IPollNotifica
     private void ScheduleFlip(PendingFlip flip)
     {
         _pending = flip;
-        var now = MonotonicClock.Milliseconds;
+        var now = _scheduler.GuestMonotonicMilliseconds;
         var next = ((now * 60 / 1000 + 1) * 1000 + 59) / 60;
         flip.Owner.Timer = _scheduler.ScheduleTimer(next - now, CompleteFlip);
     }
@@ -585,7 +585,7 @@ public sealed partial class DrmCardInode : Inode, ITaskWaitSource, IPollNotifica
         {
             flip.Gpu?.Unpin();
         }
-        var now = MonotonicClock.Milliseconds;
+        var now = _scheduler.GuestMonotonicMilliseconds;
         if (session == _compositorSession)
             _compositorOutput!.CompleteFlip((int)(flip.Fb - _compositorFirstFramebuffer), unchecked((uint)now));
         if (!flip.Event) return;

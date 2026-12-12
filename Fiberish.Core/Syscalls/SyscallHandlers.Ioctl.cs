@@ -47,6 +47,18 @@ public partial class SyscallManager
             return DispatchCooperativeHostIoctl(task, file, hostIoctl, fd, request, arg, inode,
                 out result, out pending);
 
+        if (inode is BinderDeviceInode checkpointBinder &&
+            checkpointBinder.TryCheckpointableRead(file, task, fd, request, arg, out pending))
+        {
+            if (pending.IsCompletedSuccessfully)
+            {
+                result = pending.Result;
+                pending = default;
+                return true;
+            }
+            result = 0;
+            return false;
+        }
         if (inode is BinderDeviceInode || inode is IAsyncIoctl)
         {
             var operation = inode is BinderDeviceInode binder ? binder.IoctlAsync(file, task, request, arg) :

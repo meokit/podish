@@ -52,7 +52,7 @@ public partial class SyscallManager
             }
 
             return FutexWait(engine, uaddr, val, timeoutMs, isPrivate, LinuxConstants.FUTEX_BITSET_MATCH_ANY,
-                "WAIT");
+                "WAIT", checkpointSupported: true);
         }
 
         if (opCode == 1) // WAKE
@@ -67,23 +67,22 @@ public partial class SyscallManager
         if (opCode == LinuxConstants.FUTEX_WAIT_BITSET)
         {
             if (a6 == 0) return new ValueTask<int>(-(int)Errno.EINVAL);
-
             int? timeoutMs = null;
+            long? realtimeDeadline = null;
+            long? monotonicDeadline = null;
             if (a4 != 0)
             {
                 var clockId = useClockRealtime ? LinuxConstants.CLOCK_REALTIME : LinuxConstants.CLOCK_MONOTONIC;
                 var ok = isTime64
-                    ? TryReadAbsoluteTimespec64TimeoutMs(engine, a4, clockId, out var parsedTimeout,
-                        out var timeoutErr)
-                    : TryReadAbsoluteTimespec32TimeoutMs(engine, a4, clockId, out parsedTimeout,
-                        out timeoutErr);
-                if (!ok)
-                    return new ValueTask<int>(timeoutErr);
-
+                    ? TryReadAbsoluteTimespec64TimeoutMs(engine, a4, clockId, out var parsedTimeout, out var timeoutErr, out var deadline)
+                    : TryReadAbsoluteTimespec32TimeoutMs(engine, a4, clockId, out parsedTimeout, out timeoutErr, out deadline);
+                if (!ok) return new ValueTask<int>(timeoutErr);
                 timeoutMs = parsedTimeout;
+                if (useClockRealtime) realtimeDeadline = deadline;
+                else monotonicDeadline = deadline;
             }
-
-            return FutexWait(engine, uaddr, val, timeoutMs, isPrivate, a6, "WAIT_BITSET");
+            return FutexWait(engine, uaddr, val, timeoutMs, isPrivate, a6, "WAIT_BITSET",
+                checkpointSupported: true, realtimeDeadline: realtimeDeadline, monotonicDeadline: monotonicDeadline);
         }
 
         if (opCode == LinuxConstants.FUTEX_WAKE_BITSET)
@@ -111,9 +110,9 @@ public partial class SyscallManager
                 var clockId = useClockRealtime ? LinuxConstants.CLOCK_REALTIME : LinuxConstants.CLOCK_MONOTONIC;
                 var ok = isTime64
                     ? TryReadAbsoluteTimespec64TimeoutMs(engine, a4, clockId, out var parsedTimeout,
-                        out var timeoutErr)
+                        out var timeoutErr, out _)
                     : TryReadAbsoluteTimespec32TimeoutMs(engine, a4, clockId, out parsedTimeout,
-                        out timeoutErr);
+                        out timeoutErr, out _);
                 if (!ok)
                     return new ValueTask<int>(timeoutErr);
 
@@ -121,7 +120,7 @@ public partial class SyscallManager
             }
 
             return FutexWait(engine, uaddr, val, timeoutMs, isPrivate, LinuxConstants.FUTEX_BITSET_MATCH_ANY,
-                "WAIT_REQUEUE_PI");
+                "WAIT_REQUEUE_PI", checkpointSupported: false);
         }
 
         if (opCode == LinuxConstants.FUTEX_REQUEUE)
@@ -265,7 +264,7 @@ public partial class SyscallManager
 
     private ValueTask<int> FutexWait(Engine engine, ulong uaddr, uint expectedValue, int? timeoutMs,
         bool isPrivate,
-        uint bitsetMask, string opName)
+        uint bitsetMask, string opName, bool checkpointSupported, long? realtimeDeadline = null, long? monotonicDeadline = null)
     {
         if (!TryReadUserUInt32(engine, uaddr, out var currentVal)) return new ValueTask<int>(-(int)Errno.EFAULT);
         if (currentVal != expectedValue) return new ValueTask<int>(-(int)Errno.EAGAIN);
@@ -278,6 +277,9 @@ public partial class SyscallManager
             return new ValueTask<int>(-(int)Errno.EINVAL);
 
         var waiter = Futex.PrepareWait(waitKey, bitsetMask);
+        waiter.CheckpointSupported = checkpointSupported;
+        waiter.CheckpointRealtimeDeadlineNs = realtimeDeadline;
+        waiter.CheckpointMonotonicDeadlineNs = monotonicDeadline;
         var registration = Futex.CreateWaitRegistration(waitKey, waiter);
 
         // Linux FUTEX_WAIT compare-and-block must not lose a racing wake, so re-check after enqueue.
@@ -438,10 +440,11 @@ public partial class SyscallManager
     }
 
     private static bool TryReadAbsoluteTimespec32TimeoutMs(Engine engine, ulong timespecPtr, int clockId,
-        out int timeoutMs, out int err)
+        out int timeoutMs, out int err, out long deadlineNs)
     {
         timeoutMs = -1;
         err = 0;
+        deadlineNs = 0;
         if (timespecPtr == 0) return true;
 
         Span<byte> buf = stackalloc byte[8];
@@ -459,18 +462,19 @@ public partial class SyscallManager
             return false;
         }
 
-        var deadlineNs = checked(sec * 1_000_000_000L + nsec);
-        var nowNs = GetSleepClockNs(clockId);
+        deadlineNs = checked(sec * 1_000_000_000L + nsec);
+        var nowNs = GetSleepClockNs(clockId, engine);
         var remainingNs = Math.Max(0L, deadlineNs - nowNs);
         return TryConvertTimespecToTimeoutMs(remainingNs / 1_000_000_000L, remainingNs % 1_000_000_000L,
             out timeoutMs, out err);
     }
 
     private static bool TryReadAbsoluteTimespec64TimeoutMs(Engine engine, ulong timespecPtr, int clockId,
-        out int timeoutMs, out int err)
+        out int timeoutMs, out int err, out long deadlineNs)
     {
         timeoutMs = -1;
         err = 0;
+        deadlineNs = 0;
         if (timespecPtr == 0) return true;
 
         Span<byte> buf = stackalloc byte[16];
@@ -491,11 +495,12 @@ public partial class SyscallManager
         if (sec >= long.MaxValue / 1_000_000_000L)
         {
             timeoutMs = int.MaxValue;
+            deadlineNs = long.MaxValue;
             return true;
         }
 
-        var deadlineNs = sec * 1_000_000_000L + nsec;
-        var nowNs = GetSleepClockNs(clockId);
+        deadlineNs = sec * 1_000_000_000L + nsec;
+        var nowNs = GetSleepClockNs(clockId, engine);
         var remainingNs = Math.Max(0L, deadlineNs - nowNs);
         return TryConvertTimespecToTimeoutMs(remainingNs / 1_000_000_000L, remainingNs % 1_000_000_000L,
             out timeoutMs, out err);

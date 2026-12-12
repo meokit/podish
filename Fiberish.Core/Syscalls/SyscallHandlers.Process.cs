@@ -613,6 +613,7 @@ public partial class SyscallManager
 
         var sm = task.Process.Syscalls;
 
+        CancelExitedProcessTimers(task.Process);
         sm.ReleasePosixLocksForProcess(task.Process);
         sm.Close();
         ProcFsManager.OnProcessExit(sm, task.Process.TGID);

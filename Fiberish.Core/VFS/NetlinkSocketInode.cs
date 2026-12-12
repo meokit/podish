@@ -14,7 +14,7 @@ internal sealed record NetlinkSocketAddress(uint PortId, uint Groups);
 
 public readonly record struct NetlinkRecvResult(int CopiedBytes, int OriginalLength, uint MulticastGroup);
 
-public sealed class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource,
+public sealed partial class NetlinkSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource,
     IDispatcherEdgeWaitSource, ISocketOptionOps, IGuestNetworkListener
 {
     private const int MaxAckOriginalLength = 1024;

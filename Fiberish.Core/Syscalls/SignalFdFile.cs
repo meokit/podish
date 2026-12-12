@@ -9,6 +9,18 @@ namespace Fiberish.Syscalls;
 public class SignalFdInode : TmpfsInode, ITaskWaitSource
 {
     private ulong _sigMask;
+    private readonly Lock _checkpointWaitersGate = new();
+    private readonly HashSet<SignalWaitRegistration> _checkpointWaiters = [];
+
+    internal ulong CaptureCheckpointMask() => GetMask();
+
+    internal void ValidateCheckpointWaiters()
+    {
+        lock (_checkpointWaitersGate)
+            if (_checkpointWaiters.Any(waiter => waiter.Mask != _sigMask ||
+                !EpollCheckpointRegistrations.Includes(waiter.Owner, waiter.PollTask)))
+                throw new NotSupportedException("Signalfd has unsupported wait registrations.");
+    }
 
     public SignalFdInode(ulong ino, SuperBlock superBlock, ulong sigMask) : base(ino, superBlock)
     {
@@ -98,7 +110,13 @@ public class SignalFdInode : TmpfsInode, ITaskWaitSource
             }
         }
 
-        return new SignalWaitRegistration(task, GetMask(), callback);
+        var registration = new SignalWaitRegistration(this, task, GetMask(), callback);
+        lock (_checkpointWaitersGate)
+        {
+            _checkpointWaiters.Add(registration);
+            registration.Attach();
+        }
+        return registration;
     }
 
     public SignalFdAwaitable WaitAsync(FiberTask task)
@@ -201,24 +219,31 @@ public class SignalFdInode : TmpfsInode, ITaskWaitSource
 
     private sealed class SignalWaitRegistration : IDisposable
     {
+        private readonly SignalFdInode _inode;
+        internal EpollInode? Owner { get; } = EpollCheckpointRegistrations.RegisteringOwner;
+        internal FiberTask? PollTask { get; } = EpollCheckpointRegistrations.RegisteringPollTask;
         private readonly Action _callback;
         private readonly ulong _mask;
+        internal ulong Mask => _mask;
         private readonly FiberTask _task;
         private int _disposed;
 
-        public SignalWaitRegistration(FiberTask task, ulong mask, Action callback)
+        public SignalWaitRegistration(SignalFdInode inode, FiberTask task, ulong mask, Action callback)
         {
+            _inode = inode;
             _task = task;
             _mask = mask;
             _callback = callback;
-            _task.SignalPosted += OnSignalPosted;
         }
+
+        internal void Attach() => _task.SignalPosted += OnSignalPosted;
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
             _task.SignalPosted -= OnSignalPosted;
+            lock (_inode._checkpointWaitersGate) _inode._checkpointWaiters.Remove(this);
         }
 
         private void OnSignalPosted(int sig)

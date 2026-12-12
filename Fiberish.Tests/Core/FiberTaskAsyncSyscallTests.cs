@@ -89,8 +89,10 @@ public class FiberTaskAsyncSyscallTests
         Assert.Equal(unchecked((uint)-(int)Errno.ENOMEM), engine.RegRead(Reg.EAX));
     }
 
-    [Fact]
-    public void FinalizeAsyncSyscall_WhenStaleReadyQueuedFlagExists_MustForceFreshRunQueueEntry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FinalizeAsyncSyscall_ResumesWithExactlyOneRunQueueEntry(bool existingEntry)
     {
         var scheduler = new KernelScheduler();
         var engine = new MockEngine();
@@ -103,7 +105,13 @@ public class FiberTaskAsyncSyscallTests
             Status = FiberTaskStatus.Waiting
         };
 
-        SetIsReadyQueued(task, true);
+        if (existingEntry)
+        {
+            scheduler.Schedule(task);
+            Assert.True(DrainSchedulerEvents(scheduler));
+            task.Status = FiberTaskStatus.Waiting;
+        }
+        else SetIsReadyQueued(task, true);
 
         var finalize = typeof(FiberTask).GetMethod("FinalizeAsyncSyscall",
             BindingFlags.Instance | BindingFlags.NonPublic);
@@ -117,6 +125,7 @@ public class FiberTaskAsyncSyscallTests
 
         var dequeued = TryDequeueTask(scheduler);
         Assert.Same(task, dequeued);
+        Assert.Null(TryDequeueTask(scheduler));
         Assert.False(task.IsReadyQueued);
         Assert.Equal(123u, engine.RegRead(Reg.EAX));
     }
@@ -449,8 +458,7 @@ public class FiberTaskAsyncSyscallTests
         Assert.NotNull(method);
         var args = new object?[] { null };
         var dequeued = (bool)method!.Invoke(scheduler, args)!;
-        Assert.True(dequeued);
-        return Assert.IsType<FiberTask>(args[0]);
+        return dequeued ? Assert.IsType<FiberTask>(args[0]) : null;
     }
 
     private static void SetIsReadyQueued(FiberTask task, bool value)

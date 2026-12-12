@@ -27,9 +27,9 @@ public partial class SyscallManager
         var eflags = FileFlags.O_RDWR;
         if ((flags & LinuxConstants.EFD_NONBLOCK) != 0) eflags |= FileFlags.O_NONBLOCK;
         if ((flags & LinuxConstants.EFD_CLOEXEC) != 0) eflags |= FileFlags.O_CLOEXEC;
-        if ((flags & LinuxConstants.EFD_SEMAPHORE) != 0) eflags |= (FileFlags)LinuxConstants.EFD_SEMAPHORE;
         var task = engine.Owner as FiberTask;
-        var inode = new EventFdInode(0, MemfdSuperBlock, task?.CommonKernel, initval, eflags);
+        var inode = new EventFdInode(0, MemfdSuperBlock, task?.CommonKernel, initval,
+            (FileFlags)(flags & LinuxConstants.EFD_SEMAPHORE));
         var dentry = new Dentry(FsName.FromString("anon_inode:[eventfd]"), inode, null, MemfdSuperBlock);
         var file = new LinuxFile(dentry, eflags, AnonMount);
 
@@ -103,7 +103,8 @@ public partial class SyscallManager
         if (intervalMs > long.MaxValue || valueMs > long.MaxValue)
             return -(int)Errno.EINVAL;
 
-        timerFd.SetTime(task, (long)intervalMs, (long)valueMs, isAbsolute);
+        timerFd.SetTime(task, (long)intervalMs, (long)valueMs, isAbsolute,
+            (flags & LinuxConstants.TFD_TIMER_CANCEL_ON_SET) != 0);
 
         return 0;
     }
@@ -248,7 +249,7 @@ public partial class SyscallManager
         }
 
         return inotify.AddWatch(mask, watchedInode.Type == InodeType.Directory,
-            watchedInode.SuperBlock, watchedInode.Ino, watchedInode);
+            watchedInode.SuperBlock, watchedInode.Ino, watchedInode, loc.Dentry, loc.Mount);
     }
 
     private async ValueTask<int> SysInotifyRmWatch(Engine engine, uint fd, uint wd, uint a3, uint a4, uint a5,

@@ -5,6 +5,7 @@ using Stopwatch = System.Diagnostics.Stopwatch;
 using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
+using Fiberish.Syscalls;
 
 namespace Fiberish.VFS;
 
@@ -30,6 +31,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
     private const short PollIn = 0x0001;
 
     private int? _managerUid;
+    private readonly HashSet<Connection> _connections = new();
 
     internal BinderDeviceInode(SuperBlock superBlock, uint minor)
     {
@@ -45,7 +47,12 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
 
     public void BindTaskContext(LinuxFile file, FiberTask task)
     {
-        file.PrivateData ??= new Connection(task);
+        if (file.PrivateData == null)
+        {
+            var connection = new Connection(task, file);
+            file.PrivateData = connection;
+            _connections.Add(connection);
+        }
     }
 
     private static bool TryGetConnection(LinuxFile file, FiberTask task, out Connection connection)
@@ -558,6 +565,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         if (file.PrivateData is Connection connection)
         {
             connection.Closed = true;
+            _connections.Remove(connection);
             if (_contextNode is { } context && ReferenceEquals(context.Owner, connection))
             {
                 foreach (var reference in context.References) NotifyDeath(reference);
@@ -574,6 +582,9 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                 if (message.Pending != null) ReplyWithError(message.Pending, BrDeadReply);
             connection.Incoming.Clear();
             connection.ReleaseBuffers();
+            // No work can be accepted by a closed owner. Deferred messages and all
+            // their allocations have been retired, so no one-way remains in flight.
+            foreach (var node in connection.Nodes.Values) node.OneWayInFlight = false;
             foreach (var reference in connection.HandlesByNode.Values.ToArray())
             {
                 // Any temporary buffer references were released above.
@@ -627,16 +638,29 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
     private static void Put64(Span<byte> data, int offset, ulong value) =>
         BinaryPrimitives.WriteUInt64LittleEndian(data[offset..], value);
 
-    private sealed class Connection(FiberTask opener)
+    private sealed class Connection
     {
-        internal readonly Process Owner = opener.Process;
-        internal readonly AsyncWaitQueue Readable = new(opener.CommonKernel);
+        private readonly Process? _owner;
+        internal Process Owner => _owner ?? throw new InvalidOperationException("A closed Binder owner has no live process.");
+        internal readonly int OwnerPid;
+        internal readonly WeakReference<LinuxFile>? Description;
+        internal readonly AsyncWaitQueue Readable;
+        internal Connection(FiberTask opener, LinuxFile file)
+        {
+            _owner = opener.Process; OwnerPid = opener.PID;
+            Description = new WeakReference<LinuxFile>(file); Readable = new AsyncWaitQueue(opener.CommonKernel);
+        }
+        internal Connection(int ownerPid, KernelScheduler scheduler)
+        {
+            if (ownerPid <= 0) throw new ArgumentOutOfRangeException(nameof(ownerPid));
+            OwnerPid = ownerPid; Readable = new AsyncWaitQueue(scheduler); Closed = true;
+        }
         internal readonly Dictionary<int, BinderThread> Threads = new();
         internal readonly Queue<Message> Incoming = new();
         internal readonly Dictionary<uint, HandleReference> Handles = new();
         internal readonly Dictionary<BinderNode, HandleReference> HandlesByNode = new();
         internal readonly Dictionary<ulong, BinderNode> Nodes = new();
-        private uint _nextHandle = 1;
+        internal uint NextHandle = 1;
         internal bool Closed;
         internal LinuxFile? Arena;
         internal ulong ArenaStart;
@@ -645,6 +669,25 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         internal uint RegisteredLoopers;
         internal bool LooperRequested;
         private readonly SortedDictionary<int, Allocation> _allocations = new();
+        internal int CheckpointAllocationCount => _allocations.Count;
+
+        internal void AccumulateAllocationInventory(Dictionary<string, int> counts)
+        {
+            void Add(string key, int n = 1) => counts[key] = counts.GetValueOrDefault(key) + n;
+            foreach (var allocation in _allocations.Values)
+            {
+                Add(allocation.Delivered ? "alloc.delivered" : "alloc.undelivered");
+                if (allocation.OneWayNode != null) Add("alloc.oneway");
+                if (allocation.References != null)
+                {
+                    Add("alloc.references", allocation.References.Count);
+                    foreach (var reference in allocation.References)
+                        Add(reference.Strong ? "alloc.strong_refs" : "alloc.weak_refs");
+                }
+                if (allocation.FileTransfer != null) Add("alloc.fd_transfer");
+                if (allocation.ReleaseParcelFds != null) Add("alloc.fd_release_callback");
+            }
+        }
 
         internal BinderThread GetThread(FiberTask task)
         {
@@ -680,7 +723,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         }
 
         internal HandleReference GetOrAddHandle(BinderNode node) =>
-            HandlesByNode.TryGetValue(node, out var found) ? found : AddHandle(node, node.Pointer == 0 ? 0 : _nextHandle++);
+            HandlesByNode.TryGetValue(node, out var found) ? found : AddHandle(node, node.Pointer == 0 ? 0 : NextHandle++);
 
         internal HandleReference AddHandle(BinderNode node, uint handle)
         {
@@ -694,7 +737,71 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             return reference;
         }
 
-        private bool IsArenaMapped() =>
+        internal List<BinderIdleAllocationCheckpoint> CaptureIdleAllocations(Func<LinuxFile, int>? captureFile)
+        {
+            var result = new List<BinderIdleAllocationCheckpoint>();
+            foreach (var (offset, allocation) in _allocations)
+            {
+                if (allocation.FileTransfer != null)
+                    throw new NotSupportedException($"Binder arena allocation pid={Owner.TGID} offset=0x{offset:x} size={allocation.Size} " +
+                        $"delivered={allocation.Delivered} fdTransfer={allocation.FileTransfer != null} fdReleaseCallback={allocation.ReleaseParcelFds != null}.");
+                if (allocation.OneWayNode is { } oneWayNode && !ReferenceEquals(oneWayNode.Owner, this))
+                    throw new NotSupportedException("Binder one-way allocation has the wrong owner.");
+                if (allocation.References?.Any(r => !ReferenceEquals(r.Reference.Holder, this) ||
+                    !ReferenceEquals(Handles.GetValueOrDefault(r.Reference.Handle), r.Reference)) == true)
+                    throw new NotSupportedException("Binder allocation contains an unowned reference.");
+                result.Add(new BinderIdleAllocationCheckpoint { Offset = offset, Size = allocation.Size,
+                    Clear = allocation.Clear, Delivered = allocation.Delivered,
+                    OneWayNodePointer = allocation.OneWayNode?.Pointer,
+                    ParcelFdObligations = allocation.ReleaseParcelFds == null ? null :
+                        allocation.ReleaseParcelFds.Capture(Owner).Select(entry => new BinderParcelFdCheckpoint
+                        { Fd = entry.Fd, File = captureFile?.Invoke(entry.File) ?? throw new NotSupportedException("Binder parcel FD needs a file graph.") }).ToList(),
+                    References = allocation.References?.Select(r => new BinderAllocationReferenceCheckpoint
+                        { Handle = r.Reference.Handle, Strong = r.Strong }).ToList() });
+            }
+            return result;
+        }
+
+        internal void RestoreIdleAllocations(List<BinderIdleAllocationCheckpoint> allocations)
+        {
+            foreach (var item in allocations)
+                _allocations.Add(item.Offset, new Allocation(item.Size, item.Clear, null, null) { Delivered = item.Delivered });
+        }
+
+        internal void RestoreAllocationReferences(List<BinderIdleAllocationCheckpoint> allocations)
+        {
+            foreach (var item in allocations)
+            {
+                if (item.References == null) continue;
+                var references = new List<BufferReference>(item.References.Count);
+                foreach (var itemReference in item.References)
+                {
+                    var reference = Handles[itemReference.Handle];
+                    if (itemReference.Strong) reference.TransferStrong++;
+                    else reference.TransferWeak++;
+                    references.Add(new BufferReference(reference, itemReference.Strong));
+                }
+                _allocations[item.Offset] = _allocations[item.Offset] with { References = references };
+            }
+        }
+
+        internal void RestoreOneWayAllocations(List<BinderIdleAllocationCheckpoint> allocations, Func<ulong, BinderNode> resolveNode)
+        {
+            foreach (var item in allocations)
+                if (item.OneWayNodePointer is ulong pointer)
+                    _allocations[item.Offset] = _allocations[item.Offset] with { OneWayNode = resolveNode(pointer) };
+        }
+
+        internal void RestoreParcelFdObligations(List<BinderIdleAllocationCheckpoint> allocations, FiberTask task,
+            Func<int, LinuxFile>? resolveFile)
+        {
+            foreach (var item in allocations)
+                if (item.ParcelFdObligations != null)
+                    _allocations[item.Offset].ReleaseParcelFds = SyscallManager.BinderParcelFdObligation.Restore(task,
+                        item.ParcelFdObligations.Select(fd => (fd.Fd, resolveFile!(fd.File))));
+        }
+
+        internal bool IsArenaMapped() =>
             Arena?.OpenedInode != null && Owner.Mem.FindVmArea(ArenaStart) is { } area
             && ReferenceEquals(area.LogicalInode, Arena.OpenedInode) && area.Start == ArenaStart
             && area.Length == (ulong)ArenaLength && (area.Perms & Protection.Read) != 0;
@@ -771,7 +878,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                 return false;
             _allocations.Remove(offset);
             allocation.FileTransfer?.Release();
-            allocation.ReleaseParcelFds?.Invoke();
+            allocation.ReleaseParcelFds?.Release();
             if (allocation.Clear)
                 Arena!.OpenedInode!.WriteFromHost(null, Arena, new byte[allocation.Size], offset);
             if (allocation.References != null)
@@ -863,6 +970,6 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
     {
         internal bool Delivered;
         internal FdTransfer? FileTransfer;
-        internal Action? ReleaseParcelFds;
+        internal SyscallManager.BinderParcelFdObligation? ReleaseParcelFds;
     }
 }

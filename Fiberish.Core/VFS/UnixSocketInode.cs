@@ -36,7 +36,7 @@ internal sealed record UnixSocketDebugDequeueResult(
     int FdCount,
     UnixSocketDebugState StateAfter);
 
-public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatcherEdgeWaitSource,
+public partial class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatcherEdgeWaitSource,
     ISocketEndpointOps, ISocketDataOps, ISocketOptionOps
 {
     // Backpressure: track queued bytes to limit memory usage
@@ -729,6 +729,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         {
             if (!_listening) return -(int)Errno.ECONNREFUSED;
             if (_pendingConnections.Count >= _listenBacklog) return -(int)Errno.EAGAIN;
+            accepted._checkpointExternalOwner = _checkpointExternalOwner;
             _pendingConnections.Enqueue(accepted);
             _readWaitQueue.Set();
             return 0;
@@ -1046,17 +1047,21 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         _writeWaitQueue.Signal();
     }
 
-    public async
-        ValueTask<(int BytesRead, List<LinuxFile>? Fds, byte[]? SourceSunPathRaw, UnixCredentials? Credentials)>
-        RecvMessageAsync(
-            LinuxFile file, FiberTask task,
-            byte[] buffer, int flags, int maxBytes = -1)
+    public ValueTask<(int BytesRead, List<LinuxFile>? Fds, byte[]? SourceSunPathRaw, UnixCredentials? Credentials)>
+        RecvMessageAsync(LinuxFile file, FiberTask task, byte[] buffer, int flags, int maxBytes = -1) =>
+        RecvMessageCore(file, task, buffer, maxBytes,
+            (file.Flags & FileFlags.O_NONBLOCK) != 0 || (flags & LinuxConstants.MSG_DONTWAIT) != 0,
+            GetDeadline(task, _receiveTimeoutMs));
+
+    internal ValueTask<(int BytesRead, List<LinuxFile>? Fds, byte[]? SourceSunPathRaw, UnixCredentials? Credentials)>
+        ResumeCheckpointReceive(LinuxFile file, FiberTask task, byte[] buffer, int maxBytes) =>
+        RecvMessageCore(file, task, buffer, maxBytes, nonBlocking: false, deadline: null);
+
+    private async ValueTask<(int BytesRead, List<LinuxFile>? Fds, byte[]? SourceSunPathRaw, UnixCredentials? Credentials)>
+        RecvMessageCore(LinuxFile file, FiberTask task, byte[] buffer, int maxBytes, bool nonBlocking, long? deadline)
     {
         var recvLen = maxBytes > 0 ? Math.Min(maxBytes, buffer.Length) : buffer.Length;
         if (recvLen <= 0) return (0, null, null, null);
-        var nonBlocking = (file.Flags & FileFlags.O_NONBLOCK) != 0 ||
-                          (flags & LinuxConstants.MSG_DONTWAIT) != 0;
-        var deadline = GetDeadline(task, _receiveTimeoutMs);
         while (true)
         {
             using (EnterStateScope())

@@ -8,9 +8,9 @@ namespace Fiberish.Syscalls;
 
 public partial class SyscallManager
 {
-    private sealed class SharedFdTable
+    internal sealed class SharedFdTable
     {
-        private readonly record struct Slot(LinuxFile File, bool CloseOnExec);
+        private readonly record struct Slot(LinuxFile File, bool CloseOnExec, object Identity);
 
         private readonly Lock _writers = new();
         private ImmutableDictionary<int, Slot> _slots = ImmutableDictionary<int, Slot>.Empty;
@@ -22,6 +22,7 @@ public partial class SyscallManager
         private ImmutableDictionary<int, Slot> Snapshot => Volatile.Read(ref _slots);
         public IReadOnlyDictionary<int, LinuxFile> Fds { get; }
         public bool IsShared => Volatile.Read(ref _refCount) > 1;
+        public int CheckpointReferenceCount => Volatile.Read(ref _refCount);
 
         public SharedFdTable AddRef()
         {
@@ -99,7 +100,7 @@ public partial class SyscallManager
             lock (_writers)
             {
                 var fd = FindFree(minFd, limit);
-                if (fd >= 0) Publish(_slots.Add(fd, new Slot(file, closeOnExec)));
+                if (fd >= 0) Publish(_slots.Add(fd, new Slot(file, closeOnExec, new object())));
                 return fd;
             }
         }
@@ -130,10 +131,12 @@ public partial class SyscallManager
             lock (_writers) _reserved?.Remove(fd);
         }
 
-        public void PublishReserved(int fd, LinuxFile file, bool closeOnExec)
+        public object PublishReserved(int fd, LinuxFile file, bool closeOnExec)
         {
+            var identity = new object();
             lock (_writers)
-                Publish(_slots.Add(fd, new Slot(file, closeOnExec)));
+                Publish(_slots.Add(fd, new Slot(file, closeOnExec, identity)));
+            return identity;
         }
 
         public LinuxFile? Install(int fd, LinuxFile file)
@@ -141,7 +144,7 @@ public partial class SyscallManager
             lock (_writers)
             {
                 _slots.TryGetValue(fd, out var previous);
-                Publish(_slots.SetItem(fd, new Slot(file, false)));
+                Publish(_slots.SetItem(fd, new Slot(file, false, new object())));
                 return previous.File;
             }
         }
@@ -156,7 +159,7 @@ public partial class SyscallManager
                 if (_reserved?.Contains(target) == true) return -(int)Errno.EBUSY;
 
                 _slots.TryGetValue(target, out var previous);
-                var next = _slots.SetItem(target, sourceSlot with { CloseOnExec = closeOnExec });
+                var next = _slots.SetItem(target, sourceSlot with { CloseOnExec = closeOnExec, Identity = new object() });
                 sourceSlot.File.Get();
                 Publish(next);
                 retired = previous.File;
@@ -169,6 +172,20 @@ public partial class SyscallManager
             lock (_writers)
             {
                 if (!_slots.TryGetValue(fd, out var slot) || expected != null && !ReferenceEquals(slot.File, expected)) return null;
+                Publish(_slots.Remove(fd));
+                return slot.File;
+            }
+        }
+
+        public object? BinderSlotIdentity(int fd, LinuxFile file) =>
+            Snapshot.TryGetValue(fd, out var slot) && ReferenceEquals(slot.File, file) ? slot.Identity : null;
+
+        public LinuxFile? RemoveBinderSlot(int fd, LinuxFile file, object identity)
+        {
+            lock (_writers)
+            {
+                if (!_slots.TryGetValue(fd, out var slot) || !ReferenceEquals(slot.File, file) ||
+                    !ReferenceEquals(slot.Identity, identity)) return null;
                 Publish(_slots.Remove(fd));
                 return slot.File;
             }

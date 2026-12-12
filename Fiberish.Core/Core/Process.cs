@@ -77,7 +77,7 @@ public struct SigAction
     public ulong Mask;
 }
 
-public class Process
+public partial class Process
 {
     public const int CapabilityKill = 5;
     public const int CapabilitySetGid = 6;

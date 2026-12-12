@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, Loopback, Medium};
+use smoltcp::phy::Device;
 use smoltcp::socket::icmp::{self, Socket as IcmpSocket};
 use smoltcp::socket::tcp::{self, Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::socket::udp::{
@@ -13,6 +13,9 @@ use smoltcp::socket::udp::{
 };
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address};
+
+mod checkpoint_loopback;
+use checkpoint_loopback::CheckpointLoopback;
 
 mod acl;
 mod control;
@@ -68,6 +71,7 @@ struct TcpListenerObject {
 struct UdpSocketObject {
     handle: SocketHandle,
     local_port: Option<u16>,
+    checkpoint_sent_native: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -86,7 +90,7 @@ struct ClosingStreamEntry {
 }
 
 enum NamespaceDevice {
-    Loopback(Loopback),
+    Loopback(CheckpointLoopback),
     Tunnel(TunnelDevice),
 }
 
@@ -138,7 +142,7 @@ fn alloc_handle() -> u64 {
 }
 
 fn build_namespace(ipv4_be: u32, prefix_len: u8) -> NamespaceState {
-    let mut device = Loopback::new(Medium::Ip);
+    let mut device = CheckpointLoopback::new();
     let config = Config::new(HardwareAddress::Ip);
     let mut iface = Interface::new(config, &mut device, Instant::ZERO);
     let [a, b, c, d] = ipv4_be.to_be_bytes();
@@ -244,6 +248,7 @@ fn udp_socket_create_sized_internal(state: &mut NamespaceState, send_bytes: usiz
         SocketObject::UdpSocket(UdpSocketObject {
             handle,
             local_port: None,
+            checkpoint_sent_native: false,
         }),
     );
     object_handle
@@ -1564,6 +1569,143 @@ pub extern "C" fn fiber_tcp_stream_close(ns_handle: u64, socket_handle: u64) -> 
     .unwrap_or_else(|rc| rc)
 }
 
+// Strict read-only witness for the initial checkpoint tier. No polling,
+// draining or mutation occurs. The caller separately excludes external host
+// producers and published-port bridges.
+fn checkpoint_namespace_fresh(state: &NamespaceState) -> bool {
+    matches!(&state.device, NamespaceDevice::Loopback(device) if device.never_transmitted_and_empty()) &&
+        state.dns.is_none() && state.closing_streams.is_empty() && state.multicast_refs.is_empty() &&
+        state.next_ephemeral_port == 49152 && !state.notify_pending.load(Ordering::Acquire) &&
+        state.tcp_outbound_ports.is_empty() && state.tcp_accepted_ports.is_empty() &&
+        state.udp_ports.is_empty() && state.icmp_idents.is_empty()
+}
+
+// Aggregate read-only witness. Host TCP sockets are not native objects here;
+// their reservations must still appear explicitly in `reserved_ports`.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckpointAggregateReason { Ok = 0, LoopbackTraffic = 1, OtherNativeState = 2, SocketCoverage = 3,
+    PortMismatch = 4, SocketType = 5, Readiness = 6 }
+
+fn checkpoint_namespace_aggregate_reason(state: &NamespaceState, listeners: &[u64], udp: &[u64], reserved_ports: &[u16]) -> CheckpointAggregateReason {
+    use CheckpointAggregateReason::*;
+    if !matches!(&state.device, NamespaceDevice::Loopback(device) if device.never_transmitted_and_empty()) { return LoopbackTraffic; }
+    if state.dns.is_some() || !state.closing_streams.is_empty() || !state.multicast_refs.is_empty() ||
+        state.next_ephemeral_port < 49152 || state.notify_pending.load(Ordering::Acquire) ||
+        !state.tcp_outbound_ports.is_empty() || !state.tcp_accepted_ports.is_empty() || !state.icmp_idents.is_empty() { return OtherNativeState; }
+    if state.objects.len() != listeners.len() + udp.len() || state.sockets.iter().count() != state.objects.len() { return SocketCoverage; }
+    let handles: HashSet<u64> = listeners.iter().chain(udp).copied().collect();
+    let ports: HashSet<u16> = reserved_ports.iter().copied().collect();
+    if handles.len() != listeners.len() + udp.len() || handles.contains(&0) { return SocketCoverage; }
+    if ports.len() != reserved_ports.len() || ports.contains(&0) || ports != state.reserved_tcp_ports { return PortMismatch; }
+    let mut listener_ports = HashMap::new();
+    let mut udp_ports = HashMap::new();
+    let mut all_ports = HashMap::new();
+    for &port in reserved_ports { inc_port(&mut all_ports, port); }
+    for handle in listeners {
+        let Some(SocketObject::TcpListener(listener)) = state.objects.get(handle) else { return SocketType; };
+        let Some(port) = listener.local_port else { return Readiness; };
+        if !ports.contains(&port) { return PortMismatch; }
+        if !listener.pending_accepts.is_empty() ||
+            state.sockets.get::<TcpSocket>(listener.handle).state() != TcpState::Listen { return Readiness; }
+        inc_port(&mut listener_ports, port);
+        inc_port(&mut all_ports, port);
+    }
+    for handle in udp {
+        let Some(SocketObject::UdpSocket(socket)) = state.objects.get(handle) else { return SocketType; };
+        let Some(port) = socket.local_port else { return Readiness; };
+        if socket.checkpoint_sent_native || state.sockets.get::<UdpSocket>(socket.handle).can_recv() { return Readiness; }
+        inc_port(&mut udp_ports, port);
+        inc_port(&mut all_ports, port);
+    }
+    if listener_ports != state.tcp_listener_ports || udp_ports != state.udp_ports || all_ports != state.all_ports { return PortMismatch; }
+    Ok
+}
+
+fn checkpoint_namespace_aggregate(state: &NamespaceState, listeners: &[u64], udp: &[u64], reserved_ports: &[u16]) -> bool {
+    checkpoint_namespace_aggregate_reason(state, listeners, udp, reserved_ports) == CheckpointAggregateReason::Ok
+}
+
+// Pointer arrays are validated at the FFI boundary; failures never mutate the namespace.
+unsafe fn checkpoint_aggregate_inputs<'a>(listeners: *const u64, listener_count: usize, udp: *const u64,
+    udp_count: usize, ports: *const u16, port_count: usize) -> Option<(&'a [u64], &'a [u64], &'a [u16])> {
+    if listener_count > 65536 || udp_count > 65536 || port_count > 65536 ||
+        (listener_count != 0 && listeners.is_null()) || (udp_count != 0 && udp.is_null()) ||
+        (port_count != 0 && ports.is_null()) { return None; }
+    Some((if listener_count == 0 { &[] } else { std::slice::from_raw_parts(listeners, listener_count) },
+        if udp_count == 0 { &[] } else { std::slice::from_raw_parts(udp, udp_count) },
+        if port_count == 0 { &[] } else { std::slice::from_raw_parts(ports, port_count) }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_checkpoint_aggregate(ns: u64, listeners: *const u64, listener_count: usize,
+    udp: *const u64, udp_count: usize, ports: *const u16, port_count: usize, out_cursor: *mut u16) -> i32 {
+    if out_cursor.is_null() { return ERR_INVALID_ARG; }
+    let Some((listeners, udp, ports)) = checkpoint_aggregate_inputs(listeners, listener_count, udp, udp_count, ports, port_count)
+        else { return ERR_INVALID_ARG; };
+    with_namespace(ns, |state| {
+        if !checkpoint_namespace_aggregate(state, listeners, udp, ports) { return 0; }
+        ptr::write(out_cursor, state.next_ephemeral_port);
+        1
+    }).unwrap_or_else(|rc| rc)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_checkpoint_aggregate_reason(ns: u64, listeners: *const u64, listener_count: usize,
+    udp: *const u64, udp_count: usize, ports: *const u16, port_count: usize) -> i32 {
+    let Some((listeners, udp, ports)) = checkpoint_aggregate_inputs(listeners, listener_count, udp, udp_count, ports, port_count)
+        else { return ERR_INVALID_ARG; };
+    with_namespace(ns, |state| checkpoint_namespace_aggregate_reason(state, listeners, udp, ports) as i32)
+        .unwrap_or_else(|rc| rc)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fiber_netns_checkpoint_install_cursor(ns: u64, listeners: *const u64, listener_count: usize,
+    udp: *const u64, udp_count: usize, ports: *const u16, port_count: usize, cursor: u16) -> i32 {
+    if cursor < 49152 { return ERR_INVALID_ARG; }
+    let Some((listeners, udp, ports)) = checkpoint_aggregate_inputs(listeners, listener_count, udp, udp_count, ports, port_count)
+        else { return ERR_INVALID_ARG; };
+    with_namespace(ns, |state| {
+        if state.next_ephemeral_port != 49152 || !checkpoint_namespace_aggregate(state, listeners, udp, ports) {
+            return ERR_INVALID_STATE;
+        }
+        state.next_ephemeral_port = cursor;
+        0
+    }).unwrap_or_else(|rc| rc)
+}
+
+#[no_mangle]
+pub extern "C" fn fiber_netns_checkpoint_fresh_empty(ns_handle: u64) -> i32 {
+    with_namespace(ns_handle, |state| {
+        if checkpoint_namespace_fresh(state) && state.objects.is_empty() && state.reserved_tcp_ports.is_empty() &&
+            state.tcp_listener_ports.is_empty() && state.all_ports.is_empty() { 1 } else { 0 }
+    }).unwrap_or_else(|rc| rc)
+}
+
+#[no_mangle]
+pub extern "C" fn fiber_tcp_listener_checkpoint_fresh(ns_handle: u64, socket_handle: u64) -> i32 {
+    with_namespace(ns_handle, |state| {
+        if !checkpoint_namespace_fresh(state) || state.objects.len() != 1 { return 0; }
+        let Some(SocketObject::TcpListener(listener)) = state.objects.get(&socket_handle) else { return ERR_NOT_FOUND; };
+        let Some(port) = listener.local_port else { return 0; };
+        let clean_ports = state.reserved_tcp_ports.len() == 1 && state.reserved_tcp_ports.contains(&port) &&
+            state.tcp_listener_ports.len() == 1 && state.tcp_listener_ports.get(&port) == Some(&1) &&
+            state.all_ports.len() == 1 && state.all_ports.get(&port) == Some(&2);
+        if clean_ports && listener.pending_accepts.is_empty() && state.sockets.get::<TcpSocket>(listener.handle).state() == TcpState::Listen { 1 } else { 0 }
+    }).unwrap_or_else(|rc| rc)
+}
+
+// Only a per-listener predicate; the coordinator must separately verify the
+// aggregate namespace witness before and after using this result.
+#[no_mangle]
+pub extern "C" fn fiber_tcp_listener_checkpoint_empty(ns_handle: u64, socket_handle: u64) -> i32 {
+    with_namespace(ns_handle, |state| {
+        let Some(SocketObject::TcpListener(listener)) = state.objects.get(&socket_handle) else { return ERR_NOT_FOUND; };
+        if listener.local_port.is_some() && listener.pending_accepts.is_empty() &&
+            state.sockets.get::<TcpSocket>(listener.handle).state() == TcpState::Listen { 1 } else { 0 }
+    }).unwrap_or_else(|rc| rc)
+}
+
 #[no_mangle]
 pub extern "C" fn fiber_tcp_listener_accept_pending(ns_handle: u64, socket_handle: u64) -> i32 {
     with_namespace(ns_handle, |state| {
@@ -1790,6 +1932,9 @@ pub extern "C" fn fiber_udp_socket_send_to(
 
         match socket.send_slice(slice, endpoint) {
             Ok(()) => {
+                if let Some(SocketObject::UdpSocket(current)) = state.objects.get_mut(&socket_handle) {
+                    current.checkpoint_sent_native = true;
+                }
                 unsafe { ptr::write(out_written, len) };
                 0
             }
@@ -1833,6 +1978,19 @@ pub extern "C" fn fiber_udp_socket_recv_from(
         }
     })
     .unwrap_or_else(|rc| rc)
+}
+
+// Read-only conservative witness: no native sends (including empty datagrams),
+// no loopback packet has ever been emitted, and the receive queue is empty.
+// The coordinator must independently exclude external producers and mutations.
+#[no_mangle]
+pub extern "C" fn fiber_udp_socket_checkpoint_empty(ns_handle: u64, socket_handle: u64) -> i32 {
+    with_namespace(ns_handle, |state| {
+        let Some(SocketObject::UdpSocket(udp)) = state.objects.get(&socket_handle) else { return ERR_NOT_FOUND; };
+        let socket = state.sockets.get::<UdpSocket>(udp.handle);
+        if udp.local_port.is_some() && !udp.checkpoint_sent_native && !socket.can_recv() &&
+            matches!(&state.device, NamespaceDevice::Loopback(device) if device.never_transmitted_and_empty()) { 1 } else { 0 }
+    }).unwrap_or_else(|rc| rc)
 }
 
 #[no_mangle]
@@ -2025,6 +2183,72 @@ pub extern "C" fn fiber_icmp_socket_get_local_endpoint(ns_handle: u64, socket_ha
         unsafe { ptr::write(out_ipv4, state.ipv4_be); ptr::write(out_ident, obj.ident.unwrap_or(0)); }
         0
     })
+}
+
+#[cfg(test)]
+mod checkpoint_aggregate_tests {
+    use super::*;
+
+    unsafe fn witness(ns: u64, listeners: &[u64], udp: &[u64], ports: &[u16]) -> (i32, u16) {
+        let mut cursor = 0;
+        let rc = fiber_netns_checkpoint_aggregate(ns, listeners.as_ptr(), listeners.len(), udp.as_ptr(), udp.len(),
+            ports.as_ptr(), ports.len(), &mut cursor);
+        (rc, cursor)
+    }
+
+    unsafe fn reason(ns: u64, listeners: &[u64], udp: &[u64], ports: &[u16]) -> i32 {
+        fiber_netns_checkpoint_aggregate_reason(ns, listeners.as_ptr(), listeners.len(), udp.as_ptr(), udp.len(),
+            ports.as_ptr(), ports.len())
+    }
+
+    #[test]
+    fn exact_inventory_and_cursor_restore_are_read_only_and_fail_closed() {
+        let source = fiber_netns_create_loopback(0x0a590002, 24);
+        let listener = fiber_tcp_listener_create(source);
+        let datagram = fiber_udp_socket_create(source);
+        assert_eq!(fiber_netns_reserve_tcp_port(source, 5555), 0);
+        assert_eq!(fiber_tcp_listener_listen(source, listener, 5555, 4), 0);
+        assert_eq!(fiber_udp_socket_bind(source, datagram, 5353), 0);
+        let mut host_port = 0;
+        assert_eq!(fiber_netns_allocate_ephemeral_port(source, &mut host_port), 0);
+        assert_eq!(host_port, 49152);
+        let listeners = [listener]; let udp = [datagram]; let ports = [5555, host_port];
+        assert_eq!(unsafe { witness(source, &listeners, &udp, &ports) }, (1, 49153));
+        assert_eq!(unsafe { reason(source, &listeners, &udp, &ports) }, CheckpointAggregateReason::Ok as i32);
+        assert_eq!(unsafe { reason(source, &listeners, &[], &ports) }, CheckpointAggregateReason::SocketCoverage as i32);
+        assert_eq!(unsafe { reason(source, &listeners, &udp, &[5555]) }, CheckpointAggregateReason::PortMismatch as i32);
+        assert_eq!(unsafe { reason(source, &udp, &listeners, &ports) }, CheckpointAggregateReason::SocketType as i32);
+        assert_eq!(unsafe { witness(source, &listeners, &[], &ports) }.0, 0);
+        assert_eq!(unsafe { witness(source, &listeners, &udp, &[5555]) }.0, 0);
+        assert_eq!(unsafe { witness(source, &[listener, listener], &udp, &ports) }.0, 0);
+        assert_eq!(unsafe { witness(source, &listeners, &udp, &ports) }, (1, 49153));
+
+        let target = fiber_netns_create_loopback(0x0a590002, 24);
+        let target_listener = fiber_tcp_listener_create(target);
+        let target_udp = fiber_udp_socket_create(target);
+        assert_eq!(fiber_netns_reserve_tcp_port(target, 5555), 0);
+        assert_eq!(fiber_tcp_listener_listen(target, target_listener, 5555, 4), 0);
+        assert_eq!(fiber_udp_socket_bind(target, target_udp, 5353), 0);
+        assert_eq!(fiber_netns_reserve_tcp_port(target, host_port), 0);
+        let tl = [target_listener]; let tu = [target_udp];
+        assert_eq!(unsafe { witness(target, &tl, &tu, &ports) }, (1, 49152));
+        assert_eq!(unsafe { fiber_netns_checkpoint_install_cursor(target, tl.as_ptr(), 1, tu.as_ptr(), 1,
+            ports.as_ptr(), 1, 49153) }, ERR_INVALID_STATE);
+        assert_eq!(unsafe { witness(target, &tl, &tu, &ports) }, (1, 49152));
+        assert_eq!(unsafe { fiber_netns_checkpoint_install_cursor(target, tl.as_ptr(), 1, tu.as_ptr(), 1,
+            ports.as_ptr(), 2, 49153) }, 0);
+        assert_eq!(unsafe { witness(target, &tl, &tu, &ports) }, (1, 49153));
+        let unknown = fiber_udp_socket_create(source);
+        assert_eq!(unsafe { witness(source, &listeners, &udp, &ports) }.0, 0);
+        assert_eq!(unsafe { reason(source, &listeners, &[datagram, unknown], &ports) }, CheckpointAggregateReason::Readiness as i32);
+        assert_eq!(fiber_socket_close(source, unknown), 0);
+        let payload = [42u8]; let mut written = 0;
+        assert_eq!(unsafe { fiber_udp_socket_send_to(source, datagram, 0x0a590002, 5353,
+            payload.as_ptr(), payload.len(), &mut written) }, 0);
+        assert_eq!(unsafe { witness(source, &listeners, &udp, &ports) }.0, 0);
+        assert_eq!(fiber_netns_destroy(source), 0);
+        assert_eq!(fiber_netns_destroy(target), 0);
+    }
 }
 
 #[cfg(test)]
