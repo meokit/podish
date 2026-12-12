@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <wayland-egl.h>
@@ -120,10 +121,39 @@ static int find_new_slot(uint64_t before) {
     return found;
 }
 
+static int await_checkpoint_restore(void) {
+    const char* path = "/sys/podish/checkpoint";
+    int control = open(path, O_RDWR | O_CLOEXEC);
+    if (control < 0)
+        return 0;
+    int restored = 0;
+    if (write(control, "1\n", 2) == 2) {
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            char status[16];
+            if (lseek(control, 0, SEEK_SET) != 0)
+                break;
+            ssize_t size = read(control, status, sizeof(status));
+            if (size == 5 && !memcmp(status, "idle\n", 5)) {
+                restored = 1;
+                break;
+            }
+            if (size != 8 || memcmp(status, "pending\n", 8))
+                break;
+            const struct timespec delay = {.tv_nsec = 10000000};
+            if (clock_nanosleep(CLOCK_MONOTONIC, 0, &delay, NULL) != 0)
+                break;
+        }
+    }
+    close(control);
+    return restored;
+}
+
 int main(void) {
+    const int checkpoint = getenv("PODISH_TEST_WAYLAND_CHECKPOINT") != NULL;
     /* GL-only container: the common allocator is present, not old transport
      * devices or an independently selected guest Vulkan driver. */
-    CHECK(access("/dev/podish-gpu", F_OK) == 0);
+    if (!checkpoint)
+        CHECK(access("/dev/podish-gpu", F_OK) == 0);
     CHECK(access("/dev/dri/renderD129", F_OK) != 0);
     CHECK(access("/dev/podish-vulkan", F_OK) != 0);
     CHECK(access("/dev/podish-vulkan-direct", F_OK) != 0);
@@ -178,7 +208,7 @@ int main(void) {
         del(1, &vao);
         CHECK(glGetError() == GL_NO_ERROR);
     }
-    {
+    if (!checkpoint) {
         const int invalid_fd = open("/dev/null", O_RDWR);
         CHECK(invalid_fd >= 0);
         // Typed backing validation and pitch validation must fail without
@@ -190,7 +220,8 @@ int main(void) {
     }
     const char* epoch_test = getenv("PODISH_TEST_GPU_EPOCH");
     uint64_t original_fds = epoch_test ? open_fds() : 0;
-    for (int i = 0; i < (epoch_test ? 1 : 8); ++i) {
+    const int frame_count = epoch_test ? 1 : checkpoint ? 3 : 8;
+    for (int i = 0; i < frame_count; ++i) {
         int width = i < 4 ? 64 : 96;
         int height = 64;
         if (i == 4) {
@@ -210,6 +241,24 @@ int main(void) {
         CHECK(eglSwapBuffers(d, s) && wl_display_roundtrip(display) >= 0 && !closed && glGetError() == GL_NO_ERROR);
         printf("Submitted frame %d (%dx%d)\n", i + 1, width, height);
         usleep(30000);
+    }
+    if (checkpoint) {
+        CHECK(await_checkpoint_restore());
+        CHECK(!eglSwapBuffers(d, s) && eglGetError() == EGL_CONTEXT_LOST);
+        CHECK(wl_display_roundtrip(display) >= 0 && !closed);
+        CHECK(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+        CHECK(eglDestroySurface(d, s) && eglDestroyContext(d, context));
+        context = eglCreateContext(d, config, EGL_NO_CONTEXT, context_attrs);
+        s = eglCreateWindowSurface(d, config, (EGLNativeWindowType)window, NULL);
+        CHECK(context != EGL_NO_CONTEXT && s != EGL_NO_SURFACE && eglMakeCurrent(d, s, s, context));
+        for (int i = 0; i < 3; i++) {
+            glClearColor(1, 0, 1, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            CHECK(glGetError() == GL_NO_ERROR);
+            CHECK(eglSwapBuffers(d, s) && wl_display_roundtrip(display) >= 0 && !closed);
+            usleep(50000);
+        }
+        puts("PASS: Wayland EGL_CONTEXT_LOST and new window surface on the original connection");
     }
     if (epoch_test) {
         // Deliberately omit the usual wl_buffer.release gate in this test.
@@ -248,7 +297,7 @@ int main(void) {
     wl_compositor_destroy(compositor);
     CHECK(wl_display_roundtrip(display) >= 0);
     wl_display_disconnect(display);
-    if (!epoch_test)
+    if (!epoch_test && !checkpoint)
         puts("PASS: real Wayland GLES window, eight frames and resize");
     return 0;
 }

@@ -1,0 +1,8 @@
+on property:init.svc.surfaceflinger=running
+    start checkpoint-observer
+
+service checkpoint-observer /system/bin/sh /checkpoint-probe/observe.sh
+    disabled
+    oneshot
+    user root
+    group root graphics shell log
