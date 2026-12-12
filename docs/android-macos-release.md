@@ -1,7 +1,7 @@
 # Andish for Apple silicon
 
 Andish is an independent Android 13 emulator app, not the Debian desktop
-`PodishApp`. It packages the existing `Podish.Cli android-run` runtime with
+`PodishApp`. It packages the existing `Podish.Cli android run` runtime with
 the portable device profile, physical Android Native tarfs image, SDL,
 SkiaSharp, HarfBuzz, and ANGLE (Metal presentation). The guest still uses
 its own software EGL and Wayland HWC. No .NET installation, Homebrew
@@ -38,7 +38,7 @@ The package step verifies the ARM64 slice and host link dependencies of
 each Mach-O, checks the copied image, builds the native launcher, signs
 all nested binaries and the app, and runs `Andish --preflight`. This
 preflight uses only system PATH, loads the actual bundled dylibs, and
-runs the real CLI's `android-run --dry-run --check-runtime`, which
+runs the real CLI's `android run --dry-run --check-runtime`, which
 configures the CPU profile through the native options parser (including
 the required JIT). The packager then verifies the DMG checksum, mounts it
 read-only, verifies the app's signature and install alias, and repeats
@@ -92,16 +92,21 @@ signature.
 ## User launch and storage
 
 Open the DMG and drag `Andish.app` to Applications, then launch the app.
-The native bootstrapper sets the bundled ANGLE path and execs the actual
-NativeAOT process; SDL and Wayland handle the screen and pointer input.
+The native welcome screen offers orientation, memory and Start Android.
 The default 960 × 540 landscape device profile comes from
-`spec/android/device-v1.json`.
+`spec/android/device-v1.json`. The launcher saves the selected preferences,
+sets the bundled ANGLE path, then execs the NativeAOT runtime into SDL
+desktop fullscreen. The guest preserves its aspect ratio with black margins
+where needed. Close and reopen the app to change settings or choose
+Reset Android data. Reset requires confirmation and holds the session lock
+while removing only the guest data directory.
 
 The immutable guest rootfs remains in the app. Guest `/data` uses the
 existing persistent SilkFS layerfs volume (4 GiB default quota). The app
 does not need write access to Applications or the image bundle. The
 following are under the user's `~/Library/Application Support/Andish/`:
 
+- `device.json`: locally selected GUI preferences.
 - `data/`: persistent Android guest data.
 - `.fiberpod/`: runtime state.
 - `logs/console.log`, `logs/engine.log`: current session diagnostics.

@@ -101,6 +101,7 @@ export function createControlWebSocketTransport(url, sidecar, irq) {
                 if (!stopped) fail(CONTROL_ERROR, 'Control WebSocket connection/TLS error (browser hides handshake details)')
             }
             socket.onclose = event => {
+                if (stopped) return
                 sidecar.setCloseCode(event.code)
                 if (!stopped && sidecar.status() < CONTROL_CLOSED)
                     fail(CONTROL_CLOSED, `Control WebSocket closed code=${event.code}`)

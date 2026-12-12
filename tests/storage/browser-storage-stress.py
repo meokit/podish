@@ -251,6 +251,7 @@ def main():
     p.add_argument("--wwwroot", required=True, type=Path)
     p.add_argument("--image", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--frontend-root", type=Path, default=ROOT / "Podish.Browser/frontend", help="Source frontend tree to serve for the client modules")
     p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     p.add_argument("--blocks", type=int, default=2048)
     p.add_argument("--files", type=int, default=256)
@@ -263,6 +264,11 @@ def main():
     p.add_argument("--persistent-profile", action="store_true", help="Use owned persistent Chromium profile; restart browser between crash and recovery (storage-only)")
     p.add_argument("--cache-pressure", action="store_true", help="Also test constrained 2 MiB cache and explicit preload refusal")
     p.add_argument("--cache-only", action="store_true")
+    p.add_argument("--cache-script-file", type=Path, help="Guest shell workload for cache comparisons; must print SHA256 lines")
+    p.add_argument("--min-checksums", type=int, default=1, help="Minimum SHA256 output lines for a custom workload")
+    p.add_argument("--expected-checksums-file", type=Path, help="Independent expected SHA256 lines for a custom cache workload")
+    p.add_argument("--cache-modes", nargs="+", choices=("off", "on", "preload"), default=("off", "on", "preload"))
+    p.add_argument("--image-query", default="", help="Additional URL query parameters, e.g. imageIo=baseline")
     p.add_argument("--cpu-profile", action="store_true", help="Separate workload run with CDP V8 CPU sampling of guest worker")
     args = p.parse_args()
     if not (32 <= args.blocks <= 16384 and 4 <= args.files <= 4096 and args.files % 4 == 0
@@ -273,6 +279,19 @@ def main():
         p.error("--cpu-profile requires --storage-only without --persistent-profile")
     if args.persistent_profile and not args.storage_only:
         p.error("--persistent-profile requires --storage-only")
+    if args.cache_script_file and (args.storage_only or args.min_checksums < 1):
+        p.error("custom cache workloads require cache trials and at least one checksum")
+    if args.expected_checksums_file and not args.cache_script_file:
+        p.error("--expected-checksums-file requires a custom cache workload")
+    expected_file_checksums = None
+    if args.expected_checksums_file:
+        expected_file_checksums = re.findall(r"(?m)^([0-9a-f]{64}) +(/[^\r\n]+)",
+                                            args.expected_checksums_file.read_text())
+        if len(expected_file_checksums) < args.min_checksums:
+            p.error("Insufficient expected checksum lines")
+    cache_script = args.cache_script_file.read_text() if args.cache_script_file else (
+        "set -e; test $(cat /etc/alpine-release) = 3.22.0; /bin/ls -l /bin >/tmp/ls; "
+        "/bin/busybox sha256sum /bin/podish-storage-probe /bin/busybox /lib/ld-musl-aarch64.so.1 >/tmp/hash; cat /tmp/hash")
     args.out.mkdir(parents=True, exist_ok=False)
     module = (args.wwwroot / "podish-data-volume.mjs").read_text()
     expected = "export function dataVolumeImports(getHeap)"
@@ -290,9 +309,9 @@ def main():
             if path.startswith("/fixture/"):
                 return str(args.image / path.removeprefix("/fixture/"))
             if path.startswith("/src/"):
-                return str(ROOT / "Podish.Browser/frontend/src" / path.removeprefix("/src/"))
+                return str(args.frontend_root / "src" / path.removeprefix("/src/"))
             if path.startswith("/public/"):
-                return super().translate_path(path.removeprefix("/public"))
+                return str(args.frontend_root / "public" / path.removeprefix("/public/"))
             return super().translate_path(path)
 
         def payload(self, data, content_type):
@@ -410,6 +429,9 @@ def main():
                     assert "exit" not in record["page"], "unexpected graceful exit before crash"
                 else:
                     assert page.locator("pre").get_attribute("data-exit") == "0", output
+                if name.startswith("cache-"):
+                    minimum = args.min_checksums if args.cache_script_file else 3
+                    assert len(record["cache_checksums"]) >= minimum, record["cache_checksums"]
                 # Terminate owned worker, not graceful-stop. This is also the
                 # way the harness releases leases for normal exited sessions.
                 page.evaluate("window.end()")
@@ -436,6 +458,7 @@ def main():
                     req = request_log[begin_req:]
                     record["requests"] = {}
                     for name2, selector in (("blob", lambda r: "/blobs/" in r["path"]),
+                                             ("pack", lambda r: "/packs/" in r["path"]),
                                              ("index", lambda r: "/indexes/" in r["path"]),
                                              ("metadata", lambda r: "/image.json" in r["path"]),
                                              ("manifest", lambda r: "/image-cache.json" in r["path"])):
@@ -488,24 +511,23 @@ def main():
                     # Different contexts = different isolated cache storage
                     # per repetition and policy. Warm runs reuse first context
                     # only; every run creates a fresh worker/page.
-                    expected_checksums = None
+                    expected_checksums = expected_file_checksums
                     for rep in range(1, args.cache_repeats+1):
-                        for mode in ("off", "on", "preload"):
+                        for mode in args.cache_modes:
                             context = browser.new_context()
                             for temp in ("cold", "warm"):
                                 rate = Rate(args.rtt_ms, args.mib_sec)
                                 row = run_case(browser, context, f"cache-{rep}-{mode}-{temp}",
-                                         f"rawwasm=1&imageCache={mode}", "StartStoredImageShell",
+                                         f"rawwasm=1&imageCache={mode}&{args.image_query}", "StartStoredImageShell",
                                          [image, 24, 80],
-                                         "set -e; test $(cat /etc/alpine-release) = 3.22.0; /bin/ls -l /bin >/tmp/ls; /bin/busybox sha256sum /bin/podish-storage-probe /bin/busybox /lib/ld-musl-aarch64.so.1 >/tmp/hash; cat /tmp/hash")
-                                assert len(row["cache_checksums"]) == 3, row["cache_checksums"]
+                                         cache_script)
                                 if expected_checksums is None:
                                     expected_checksums = row["cache_checksums"]
                                 else:
                                     assert row["cache_checksums"] == expected_checksums
                                 if temp == "warm" and mode != "off":
                                     assert all(row["requests"][part]["count"] == 0
-                                               for part in ("blob", "index", "metadata")), row["requests"]
+                                               for part in ("blob", "pack", "index", "metadata")), row["requests"]
                             context.close()
                     if args.cache_pressure:
                         context = browser.new_context()

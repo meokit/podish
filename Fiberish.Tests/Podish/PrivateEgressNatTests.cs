@@ -675,6 +675,90 @@ public sealed class PrivateEgressNatTests
     }
 #endif
 
+    [Theory]
+    [InlineData(LinuxConstants.SOCK_STREAM)]
+    [InlineData(LinuxConstants.SOCK_DGRAM)]
+    public async Task TailnetEgress_RefusalDoesNotFallBackToHost(uint socketType)
+    {
+        using var host = new Socket(AddressFamily.InterNetwork,
+            socketType == LinuxConstants.SOCK_STREAM ? SocketType.Stream : SocketType.Dgram,
+            socketType == LinuxConstants.SOCK_STREAM ? ProtocolType.Tcp : ProtocolType.Udp);
+        host.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        if (socketType == LinuxConstants.SOCK_STREAM) host.Listen(1);
+        var hostEndpoint = (IPEndPoint)host.LocalEndPoint!;
+        using var env = NewPrivateEnv(out var ns);
+        var transport = new RefusingTailnet();
+        ns.Tailnet = transport;
+        ns.EgressPolicy.EndpointResolver = (_, _) => hostEndpoint;
+        ns.EgressPolicy.AllowHostLoopbackEndpoints = true;
+        var (_, file, inode) = CreateSocket(env, socketType | LinuxConstants.SOCK_NONBLOCK);
+        var peer = new IPEndPoint(IPAddress.Parse("100.64.0.42"), 443);
+        Assert.Equal(-(int)Errno.ENETUNREACH, await inode.ConnectAsync(file, env.Task, peer));
+        Assert.Equal(1, transport.OpenCount);
+        Assert.False(host.Poll(0, SelectMode.SelectRead));
+    }
+
+    [Fact]
+    public async Task TailnetEgress_PrivatePolicyStillPrecedesTransportSelection()
+    {
+        using var env = NewPrivateEnv(out var ns);
+        var transport = new RefusingTailnet();
+        ns.Tailnet = transport;
+        ns.EgressPolicy.BlockedCidrs.Add(Ipv4Cidr.Parse("100.64.0.0/10"));
+        var (_, file, inode) = CreateSocket(env, LinuxConstants.SOCK_STREAM | LinuxConstants.SOCK_NONBLOCK);
+        Assert.Equal(-(int)Errno.EACCES, await inode.ConnectAsync(file, env.Task,
+            new IPEndPoint(IPAddress.Parse("100.64.0.42"), 443)));
+        Assert.Equal(0, transport.OpenCount);
+    }
+
+    [Fact]
+    public async Task TailnetEgress_PublicTrafficRetainsPrivateNat()
+    {
+        using var env = NewPrivateEnv(out var ns);
+        var transport = new RefusingTailnet();
+        ns.Tailnet = transport;
+        using var host = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        host.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        host.Listen(1);
+        ns.EgressPolicy.EndpointResolver = (_, _) => (IPEndPoint)host.LocalEndPoint!;
+        ns.EgressPolicy.AllowHostLoopbackEndpoints = true;
+        var (_, file, inode) = CreateSocket(env, LinuxConstants.SOCK_STREAM | LinuxConstants.SOCK_NONBLOCK);
+        var rc = await inode.ConnectAsync(file, env.Task, new IPEndPoint(ExternalIp, 443));
+        Assert.True(rc is 0 or -(int)Errno.EINPROGRESS);
+        WaitUntil(() => host.Poll(0, SelectMode.SelectRead));
+        using var accepted = host.Accept();
+        Assert.Equal(0, transport.OpenCount);
+    }
+
+    [Fact]
+    public void TailnetEgress_DoesNotInheritHostTailnetDns()
+    {
+        Assert.Equal<string[]>(["192.0.2.53"], ContainerRuntimeService.SelectNativeTailnetDnsServers(
+            ["100.100.100.100", "fd7a:115c:a1e0::53", "192.0.2.53"], android: false));
+        Assert.Equal<string[]>(["8.8.8.8"], ContainerRuntimeService.SelectNativeTailnetDnsServers(
+            ["100.100.100.100"], android: true));
+    }
+
+    private sealed class RefusingTailnet : IPrivateTailnetTransport
+    {
+        public int OpenCount { get; private set; }
+        public int OpenStream(IPEndPoint guest, IPEndPoint remote, out IPrivateEgressStream? stream)
+        {
+            OpenCount++;
+            stream = null;
+            return -(int)Errno.ENETUNREACH;
+        }
+
+        public int OpenDatagram(IPEndPoint guest, IPEndPoint remote, out IPrivateEgressDatagram? datagram)
+        {
+            OpenCount++;
+            datagram = null;
+            return -(int)Errno.ENETUNREACH;
+        }
+
+        public void Dispose() { }
+    }
+
     // ── Helpers ─────────────────────────────────────────────────────────────
 
     private static SyscallTestEnv NewPrivateEnv(out LoopbackNetNamespace ns)

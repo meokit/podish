@@ -87,6 +87,39 @@ export async function openDataVolume(id, create = true) {
     }
 }
 
+// Reset only the selected volume, using the same exclusive sync-access lease
+// as a boot or export. Keep the lease file/directory in place: deleting the
+// lock itself could allow a competing tab to acquire a different lock.
+export async function resetDataVolume(id) {
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id))
+        throw new Error('Invalid data volume ID');
+    if (!navigator.storage?.getDirectory)
+        throw new Error('OPFS persistent data storage is unavailable');
+    const root = await navigator.storage.getDirectory();
+    let parent, directory;
+    try { parent = await root.getDirectoryHandle('podish-data-volumes-v1'); }
+    catch (error) { if (error.name === 'NotFoundError') return; throw error; }
+    // The retired flat-file format has no compatible directory lease. Do not
+    // report a successful reset while that data is still present.
+    try {
+        await parent.getFileHandle(id + '.volume');
+        throw new Error('Unsupported old data volume layout; choose a new volume ID.');
+    } catch (error) { if (error.name !== 'NotFoundError') throw error; }
+    try { directory = await parent.getDirectoryHandle(id); }
+    catch (error) { if (error.name === 'NotFoundError') return; throw error; }
+    const lock = await directory.getFileHandle('lease.lock', {create: true});
+    let lease;
+    try { lease = await lock.createSyncAccessHandle(); }
+    catch { throw new Error('Data is in use by another session. Close it before resetting.'); }
+    try {
+        const entries = [];
+        for await (const name of directory.keys()) if (name !== 'lease.lock') entries.push(name);
+        for (const name of entries) await directory.removeEntry(name, {recursive: true});
+    } finally {
+        lease.close();
+    }
+}
+
 async function openFileHandle(file) {
     const access = await file.createSyncAccessHandle();
     const token = nextToken++;

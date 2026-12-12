@@ -38,6 +38,7 @@ let httpRpc = null;
 let tunnel = null;
 let derp = null;
 let controlStream = null;
+let liveDerp = null;
 let desktopFrameInFlight = null;
 let desktopGpuTarget = null;
 let desktopGpuReady = false;
@@ -260,6 +261,20 @@ function derpTxFromMemory(ptr, len) {
     const n = derp.egress.tryWriteLossy(runtimeInstance.Module.HEAPU8.subarray(start, start + len));
     if (n > 0) signalInterrupt(IRQ_DERP_OUTPUT);
     return n;
+}
+
+function resetTailnetTransport(relay) {
+    const stream = relay ? liveDerp : controlStream;
+    stream.ingress.reset();
+    stream.egress.reset();
+    stream.setCloseCode(0);
+    stream.setStatus(0);
+    if (relay) derp = liveDerp;
+}
+
+function publishTailnetResponse(id, ok, value, json) {
+    if (ok) self.postMessage({type: 'response', id, ok, result: json ? JSON.parse(value) : value});
+    else self.postMessage({type: 'response', id, ok, error: value});
 }
 
 function controlStatus() { return controlStream?.status() ?? -1; }
@@ -495,6 +510,8 @@ async function getBrowserExports() {
             derpRequestConnect,
             derpStatus,
             derpRevoke,
+            resetTailnetTransport,
+            publishTailnetResponse,
             derpCloseCode,
             derpRxIntoMemory,
             derpTxFromMemory,
@@ -678,14 +695,6 @@ self.onmessage = async event => {
         desktopFrameInFlight = new Int32Array(message.frameState);
         return;
     }
-    if (message?.type === 'attach-control') {
-        controlStream = attachControlStorage(message.storage);
-        return;
-    }
-    if (message?.type === 'detach-control') {
-        controlStream = null;
-        return;
-    }
     if (message?.type === 'attach-derp') {
         derp = attachDerpStorage(message.storage);
         return;
@@ -708,6 +717,8 @@ self.onmessage = async event => {
             if (bootstrapFlags) interruptController.signal(bootstrapFlags);
         }
         httpRpc = attachHttpRpcController(message.httpRpcBuffer)
+        controlStream = attachControlStorage(message.controlStorage);
+        liveDerp = attachDerpStorage(message.liveDerpStorage);
         if (message.tunnelIngressBuffer && message.tunnelEgressBuffer && message.tunnelControlBuffer) {
             tunnel = {
                 ingress: attachTunnelRing(message.tunnelIngressBuffer),

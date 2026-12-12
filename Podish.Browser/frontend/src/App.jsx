@@ -12,6 +12,8 @@ import {
     encoder,
     onWorkerNetworkActivityChange,
     podishWorker,
+    replaceLegacyWorker,
+    terminateLegacyWorker,
     startSessionRunLoop,
     wakeSessionRuntime,
     writeSessionInput,
@@ -19,6 +21,8 @@ import {
     writeSessionTouch
 } from './worker-client'
 import {getTerminalTheme} from './color-scheme'
+import {TailnetNetworkPanel} from './tailscale-network.jsx'
+import {useTailnetNetwork} from './use-tailnet-network.js'
 
 const CONTROL_SESSION_EXITED = 2
 
@@ -183,6 +187,10 @@ export default function App() {
     const [networkActive, setNetworkActive] = useState(false)
     const [volumeBusy, setVolumeBusy] = useState(false)
     const [preparedBackup, setPreparedBackup] = useState(null)
+    const [settingsOpen, setSettingsOpen] = useState(false)
+    const tailnet = useTailnetNetwork()
+    const {guestEnded: tailnetGuestEnded, attachGuest: attachTailnetGuest} = tailnet
+    const tailnetOwner = useRef(false)
 
     const searchParams = useMemo(() => new URLSearchParams(globalThis.location?.search || ''), [])
     const importMode = searchParams.get('import') === '1'
@@ -197,6 +205,8 @@ export default function App() {
     const preferWebGpu = Boolean(androidImage) && searchParams.get('angleWebGpu') !== '0' &&
         (!angleWebGpuProbe || requireWebGpu)
     const isBusy = status === 'downloading' || status === 'booting'
+    const guestActive = isBusy || status === 'running'
+    const prebootNetworkSettings = searchParams.get('network') === 'tailscale'
 
     const focusTerminal = useCallback(() => {
         xtermRef.current?.focus()
@@ -233,19 +243,30 @@ export default function App() {
                 xtermRef.current?.writeln(`\x1b[31m✗\x1b[0m Boot failed: ${result.error}`)
                 setStatus('error')
                 setSessionMessage('Boot failed')
+                if (tailnetOwner.current) {
+                    terminateLegacyWorker()
+                    tailnetOwner.current = false
+                    tailnetGuestEnded()
+                }
                 return
             }
             setStatus('running')
             setSessionMessage(`Container started: ${result.containerId}`)
             void writeSessionResize(rows, cols).catch(() => {
             })
+            attachTailnetGuest(podishWorker.current)
             startSessionRunLoop()
         } catch (error) {
             xtermRef.current?.writeln(`\x1b[31m✗\x1b[0m ${error}`)
             setStatus('error')
             setSessionMessage('Boot failed')
+            if (tailnetOwner.current) {
+                terminateLegacyWorker()
+                tailnetOwner.current = false
+                tailnetGuestEnded()
+            }
         }
-    }, [settleTerminalLayout])
+    }, [settleTerminalLayout, attachTailnetGuest, tailnetGuestEnded])
 
     const bootDefault = useCallback(async () => {
         setStatus('downloading')
@@ -287,14 +308,20 @@ export default function App() {
             setSessionMessage(`Container started: ${result.containerId}`)
             void writeSessionResize(rows, cols).catch(() => {
             })
+            attachTailnetGuest(podishWorker.current)
             startSessionRunLoop()
         } catch (error) {
             xtermRef.current?.writeln(`\x1b[31m✗\x1b[0m ${failureMessage}: ${error}`)
             setStatus('error')
             setSessionMessage(failureMessage)
+            if (tailnetOwner.current) {
+                terminateLegacyWorker()
+                tailnetOwner.current = false
+                tailnetGuestEnded()
+            }
         }
     }, [androidImage, angleWebGpuProbe, preferWebGpu, requireWebGpu, freshCanvas, settleTerminalLayout, trackNetworkRequest,
-        volumeId, volumeQuotaBytes])
+        volumeId, volumeQuotaBytes, attachTailnetGuest, tailnetGuestEnded])
 
     const uploadVolumeFile = async event => {
         const file = event.target.files?.[0]
@@ -334,14 +361,56 @@ export default function App() {
         } finally { setVolumeBusy(false) }
     }
 
+    function prepareNextGuest() {
+        if (guestActive || tailnet.blocksStart || volumeBusy || preparedBackup) return false
+        const connected = tailnet.view.phase === 'ready'
+        const selected = tailnet.takeClient()
+        if (connected && !selected) {
+            setSessionMessage('Tailscale session was lost; sign in again.')
+            tailnetGuestEnded()
+            return false
+        }
+        // Every new guest after settings gets a fresh worker, or the exact
+        // worker holding its authenticated control session and DERP transport.
+        try { replaceLegacyWorker(selected ?? undefined) }
+        catch {
+            selected?.terminate()
+            tailnetGuestEnded()
+            setStatus('error')
+            setSessionMessage('Could not initialize a new guest worker.')
+            return false
+        }
+        tailnetOwner.current = Boolean(selected)
+        setSettingsOpen(false)
+        return true
+    }
+
+    function startNextGuest() {
+        if (guestActive || tailnet.blocksStart || volumeBusy || preparedBackup) return
+        if (importMode) {
+            setImportFallbackPending(false)
+            setSelectedImportFile(null)
+            setSettingsOpen(false)
+            setImportModalOpen(true)
+            return
+        }
+        if (prepareNextGuest()) void bootDefault()
+    }
+
+    function signInForNextGuest() {
+        if (!workerReady || isBusy || volumeBusy || preparedBackup) return
+        if (!guestActive) terminateLegacyWorker()
+        void tailnet.signIn()
+    }
+
     const openImportTab = useCallback(() => {
         const importUrl = new URL(globalThis.location.href)
         importUrl.searchParams.set('import', '1')
         globalThis.open(importUrl.toString(), '_blank', 'noopener,noreferrer')
     }, [])
 
-    const handleImportFallback = useCallback(() => {
-        if (importFallbackPending)
+    const handleImportFallback = () => {
+        if (importFallbackPending || !prepareNextGuest())
             return
 
         setImportFallbackPending(true)
@@ -350,10 +419,10 @@ export default function App() {
         xtermRef.current?.writeln('\x1b[38;5;244mImport cancelled, starting default rootfs instead...\x1b[0m')
         focusTerminal()
         void bootDefault()
-    }, [bootDefault, focusTerminal, importFallbackPending])
+    }
 
-    const confirmImportRootfs = useCallback(async () => {
-        if (!selectedImportFile)
+    const confirmImportRootfs = async () => {
+        if (!selectedImportFile || !prepareNextGuest())
             return
 
         setImportModalOpen(false)
@@ -371,8 +440,13 @@ export default function App() {
             xtermRef.current?.writeln(`\x1b[31m✗\x1b[0m Import failed: ${error}`)
             setStatus('error')
             setSessionMessage('Import failed')
+            if (tailnetOwner.current) {
+                terminateLegacyWorker()
+                tailnetOwner.current = false
+                tailnetGuestEnded()
+            }
         }
-    }, [bootWithBytes, focusTerminal, selectedImportFile])
+    }
 
     useEffect(() => {
         let webglAddon = null
@@ -424,7 +498,10 @@ export default function App() {
         xtermRef.current = terminal
         fitRef.current = fitAddon
 
-        podishWorker.ready
+        if (prebootNetworkSettings) {
+            setWorkerReady(true)
+            setSettingsOpen(true)
+        } else podishWorker.ready
             .then(async () => {
                 logStartup('.NET runtime ready')
                 const info = await callWorker('GetRuntimeInfo')
@@ -483,7 +560,23 @@ export default function App() {
             const exitCode = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getInt32(1, true)
             xtermRef.current?.writeln(`\r\n\x1b[38;5;244m[process exited: ${exitCode}]\x1b[0m`)
             setStatus('stopped')
+            if (tailnetOwner.current) {
+                tailnetOwner.current = false
+                // Guest owns the relay through its final storage-close packet.
+                // Then close both transports and release the ephemeral identity.
+                terminateLegacyWorker()
+            } else {
+                void podishWorker.current?.stopTailnetRelay().catch(() => {})
+            }
+            tailnetGuestEnded()
             setSessionMessage(`Process exited with code ${exitCode}`)
+        })
+        podishWorker.onError(() => {
+            setStatus('error')
+            setSessionMessage('Guest worker stopped unexpectedly.')
+            terminateLegacyWorker()
+            tailnetOwner.current = false
+            tailnetGuestEnded()
         })
         onWorkerNetworkActivityChange(setNetworkActive)
 
@@ -502,6 +595,7 @@ export default function App() {
             dataDisposable.dispose()
             resizeDisposable.dispose()
             onWorkerNetworkActivityChange(null)
+            terminateLegacyWorker()
             try {
                 webglAddon?.dispose()
             } catch {
@@ -511,20 +605,21 @@ export default function App() {
             xtermRef.current = null
             fitRef.current = null
         }
-    }, [androidImage, angleWebGpuProbe, preferWebGpu, importMode])
+    }, [androidImage, angleWebGpuProbe, preferWebGpu, importMode, prebootNetworkSettings, tailnetGuestEnded])
 
     useEffect(() => {
         if (!workerReady || bootFlowStartedRef.current)
             return
 
         bootFlowStartedRef.current = true
+        if (prebootNetworkSettings) return
         if (importMode) {
             setImportModalOpen(true)
             return
         }
 
         void bootDefault()
-    }, [bootDefault, importMode, workerReady])
+    }, [bootDefault, importMode, workerReady, prebootNetworkSettings])
 
     return (
         <div className="app-shell flex h-dvh min-h-0 flex-col overflow-hidden">
@@ -537,6 +632,23 @@ export default function App() {
                 onConfirm={confirmImportRootfs}
             />
 
+            {settingsOpen && <div className="modal-overlay fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+                <section className="linux-network-settings glass-panel border-theme w-full max-w-lg rounded-2xl p-6 shadow-2xl max-h-[90dvh] overflow-auto" role="dialog" aria-label="Terminal settings" aria-modal="true">
+                    <div className="flex items-center justify-between gap-4 mb-3">
+                        <h2 className="text-theme-primary text-xl font-semibold">Settings</h2>
+                        <button type="button" className="modal-dismiss rounded-full px-3 py-1 text-xs font-medium" onClick={() => setSettingsOpen(false)}>Done</button>
+                    </div>
+                    <TailnetNetworkPanel tailnet={{...tailnet, signIn: signInForNextGuest}}
+                        busy={!workerReady || isBusy || volumeBusy || Boolean(preparedBackup)}/>
+                    {!guestActive && <button type="button" className="button-primary rounded-xl px-4 py-2 text-sm font-semibold mt-4"
+                        disabled={!workerReady || tailnet.blocksStart || volumeBusy || Boolean(preparedBackup)}
+                        onClick={startNextGuest}>{tailnet.view.phase === 'ready' ? 'Start with Tailscale' : 'Start guest without Tailscale'}</button>}
+                    <p className="text-theme-muted text-xs mt-3" role="status">{sessionMessage}</p>
+                </section>
+            </div>}
+
+            {!settingsOpen && tailnet.view.phase === 'disconnected' &&
+                <p className="text-theme-muted px-4 py-2 text-sm" role="status">Tailscale disconnected. Open Settings to sign in again.</p>}
             <header className="glass z-10 flex items-center justify-between px-4 py-3 sm:px-6">
                 <div className="flex min-w-0 items-center gap-3">
                     <h1 className="app-wordmark hidden bg-clip-text text-lg font-bold tracking-tight text-transparent sm:block">
@@ -557,6 +669,8 @@ export default function App() {
                         </span>
                     )}
                     <StatusBadge status={status} networkActive={networkActive}/>
+                    {!hardwareDisplay && <button type="button" className="import-link text-sm font-medium underline underline-offset-4 transition"
+                        onClick={() => setSettingsOpen(true)}>Settings</button>}
                     <a href="?devices=android" className="import-link text-sm font-medium underline underline-offset-4 transition">
                         Android devices
                     </a>
@@ -589,10 +703,10 @@ export default function App() {
                             <label className="import-link">
                                 Upload file to /data/inbox
                                 <input aria-label="Upload file to data volume" type="file"
-                                       disabled={volumeBusy} onChange={uploadVolumeFile}/>
+                                       disabled={volumeBusy || tailnet.view.phase !== 'idle'} onChange={uploadVolumeFile}/>
                             </label>
                             {!preparedBackup ? (
-                                <button type="button" className="import-link underline" disabled={volumeBusy}
+                                <button type="button" className="import-link underline" disabled={volumeBusy || tailnet.view.phase !== 'idle'}
                                         onClick={prepareVolumeBackup}>Prepare /data backup</button>
                             ) : (
                                 <>

@@ -3337,11 +3337,12 @@ public abstract class MappingBackedInode : Inode
         if (pagePtr != IntPtr.Zero) return (pagePtr, 0);
 
         var pageFileOffset = (long)pageIndex * LinuxConstants.PageSize;
-        if (SuperBlock.MemoryContext.HostMemoryMapGeometry.SupportsMappedFileBackend)
-        {
-            Debug.Assert(pageFileOffset <= fileSize,
-                $"paged writes must pre-extend EOF before touching page {pageIndex} (offset {pageFileOffset}, size {fileSize})");
-        }
+        // Software cache pages can be allocated past EOF before writeback grows the backing file.
+        Debug.Assert(pageFileOffset <= fileSize ||
+                     pageCache.Kind != AddressSpaceKind.File ||
+                     !SuperBlock.MemoryContext.HostMemoryMapGeometry.SupportsMappedFileBackend ||
+                     !PreferHostMappedMappingPage(PageCacheAccessMode.Write),
+            $"host-mapped writes must pre-extend EOF before touching page {pageIndex} (offset {pageFileOffset}, size {fileSize})");
         var pageReadLen = 0;
         byte[]? tempPage = null;
 

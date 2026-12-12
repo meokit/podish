@@ -1,15 +1,31 @@
-// User-authorized login UI for the isolated live Tailnet qualification flow.
-// Release never starts this path: check the managed capability before any
-// registration. A selected network must succeed; never silently fall back.
-import {useEffect, useRef, useState} from 'react'
+// User-authorized login UI shared by the Linux and Android settings.
+import {useCallback, useEffect, useRef, useState} from 'react'
 import {beginTailscaleLogin} from './tailscale-login.js'
 import {createPodishWorkerClient} from './worker-client.js'
 
 const idle = {phase: 'idle', message: '', link: '', exits: [], selection: '', tailnetOnly: false}
 const publicHost = name => typeof name === 'string' ? name.slice(0, 253) : 'Exit node'
 
-export function useTailnetQualification(enabled) {
+const disconnected = {...idle, phase: 'disconnected',
+    message: 'Tailscale connection lost. The guest is still running. Sign in again to reconnect.'}
+
+async function closeAttempt(record) {
+    record.abort.abort()
+    if (record.ownsClient) {
+        record.client.terminate()
+        return
+    }
+    // The existing guest owns this worker. Release only the network attempt.
+    await record.starting?.catch(() => {})
+    await record.client.stopTailnetRelay().catch(() => {})
+    await record.preparing?.catch(() => {})
+    await record.login?.stop().catch(() => {})
+}
+
+export function useTailnetNetwork(hostname = 'podish-browser') {
     const active = useRef(null)
+    const guest = useRef(null)
+    const closing = useRef(null)
     const [view, setView] = useState(idle)
     const current = record => active.current === record
     function update(record, next) {
@@ -17,30 +33,35 @@ export function useTailnetQualification(enabled) {
     }
     function dispose(record) {
         if (current(record)) active.current = null
-        record.abort.abort()
-        // stop() may be waiting on a request in a worker; termination ensures
-        // the local endpoint and private identity are released immediately.
-        void record.login?.stop().catch(() => {})
-        record.client.terminate()
+        const task = closeAttempt(record)
+        closing.current = task
+        return task.finally(() => { if (closing.current === task) closing.current = null })
     }
-    function cancel() {
-        if (active.current) dispose(active.current)
+
+    async function cancel() {
+        const record = active.current
+        if (record) {
+            setView({...idle, phase: 'closing', message: 'Disconnecting…'})
+            await dispose(record)
+        }
         setView(idle)
     }
+
     useEffect(() => () => {
+        guest.current?.onTailnetDisconnect(null)
         const record = active.current
-        if (!record) return
         active.current = null
-        record.abort.abort()
-        void record.login?.stop().catch(() => {})
-        record.client.terminate()
+        if (record) void closeAttempt(record)
     }, [])
 
     async function fail(record, message) {
         if (!current(record)) return
-        dispose(record)
-        setView({...idle, phase: 'failed', message})
+        setView({...idle, phase: 'closing', message: 'Closing the failed connection…'})
+        await dispose(record)
+        if (!active.current && (!record.guestClient || guest.current === record.client))
+            setView({...idle, phase: 'failed', message})
     }
+
     async function poll(record) {
         while (current(record)) {
             const event = await record.login.poll(250)
@@ -77,25 +98,23 @@ export function useTailnetQualification(enabled) {
         }
     }
     async function signIn() {
-        if (!enabled || active.current) return
+        if (active.current || closing.current) return
+        const guestClient = guest.current
         let client
-        try { client = createPodishWorkerClient() }
+        try { client = guestClient ?? createPodishWorkerClient() }
         catch {
             setView({...idle, phase: 'failed', message: 'Could not initialize the Browser runtime.'})
             return
         }
-        const record = {abort: new AbortController(), client, login: null, map: null}
+        const record = {abort: new AbortController(), client, guestClient, ownsClient: !guestClient,
+            login: null, map: null, starting: null, preparing: null}
         active.current = record
-        update(record, {...idle, phase: 'connecting', message: 'Checking the runtime…'})
+        update(record, {...idle, phase: 'connecting', message: 'Connecting to Tailscale…'})
         try {
-            await record.client.ready
+            await client.ready
             if (!current(record)) return
-            if (!await record.client.invoke('QualificationToolsEnabled', [])) {
-                return fail(record, 'Tailscale live routing is not available in this Release runtime.')
-            }
-            if (!current(record)) return
-            record.login = await beginTailscaleLogin(record.client, {signal: record.abort.signal})
-            update(record, {message: 'Connecting to the official Tailscale control plane…'})
+            record.starting = beginTailscaleLogin(client, {hostname, signal: record.abort.signal})
+            record.login = await record.starting
             await poll(record)
         } catch {
             await fail(record, 'Could not start or complete Tailscale authorization.')
@@ -117,7 +136,7 @@ export function useTailnetQualification(enabled) {
     }
     async function prepareRelay() {
         const record = active.current
-        if (!record || view.phase !== 'select' || !view.selection) return
+        if (!record || record.preparing || view.phase !== 'select' || !view.selection) return
         const choice = view.exits.find(exit => exit.key === view.selection)
         if (!choice && !view.tailnetOnly) return
         const regions = (record.map.DERPMap ?? []).filter(region => Number.isInteger(region.RegionID) &&
@@ -128,10 +147,16 @@ export function useTailnetQualification(enabled) {
         }
         update(record, {phase: 'preparing', message: 'Checking live network policy and relay…'})
         try {
-            await record.client.startLiveTailnetRelay(record.login.getControlSession(), region, choice?.key ?? null)
-            update(record, {phase: 'ready', message: choice ?
-                'Live Tailnet connection ready. Android will use the selected exit node.' :
-                'Live Tailnet connection ready. No public-Internet exit selected.'})
+            record.preparing = record.client.startLiveTailnetRelay(record.login.getControlSession(), region, choice?.key ?? null)
+            await record.preparing
+            if (!current(record)) return
+            if (record.guestClient) {
+                active.current = null
+                setView({...idle, phase: 'attached', message: 'Connected through DERP.'})
+            } else {
+                update(record, {phase: 'ready', message: choice ?
+                    'The guest will use the selected exit node.' : 'Connected to the Tailnet. No Internet exit selected.'})
+            }
         } catch {
             // Server-supplied errors can contain private network details.
             // Keep UI diagnostics generic; no token, map or endpoint in logs.
@@ -144,42 +169,43 @@ export function useTailnetQualification(enabled) {
         // Guest lifecycle now owns worker and control transport, including
         // fail-closed data-plane shutdown. Do not abort this record here.
         active.current = null
-        setView(previous => ({...previous, phase: 'attached', exits: [], selection: '', link: ''}))
+        setView({...idle, phase: 'attached', message: 'Connected through DERP.'})
         return record.client
     }
-    function guestEnded() {
-        setView(previous => previous.phase === 'attached' ? idle : previous)
-    }
-    return {
-        enabled, view, signIn, followup, cancel, selectExit, prepareRelay, takeClient, guestEnded,
-        blocksStart: enabled && !['idle', 'ready', 'attached'].includes(view.phase),
-    }
-}
+    const attachGuest = useCallback(client => {
+        guest.current = client
+        client.onTailnetDisconnect(() => {
+            if (guest.current === client) setView(disconnected)
+        })
+    }, [])
 
-export function TailnetQualificationPanel({tailnet, busy}) {
-    if (!tailnet.enabled) return null
-    const {view} = tailnet
-    return <section className="android-panel android-tailnet">
-        <div className="android-panel-head"><div><span className="android-kicker">QUALIFICATION ONLY</span><h2>Tailscale</h2></div></div>
-        <p className="android-hint">Use your own Tailscale account. This temporary device is authorized on the official login page. Live routing remains experimental; unsupported policies are refused.</p>
-        {view.message && <p role="status" className={view.phase === 'failed' ? 'android-warning' : 'android-hint'}>{view.message}</p>}
-        {view.phase === 'idle' && <button type="button" className="android-secondary" disabled={busy}
-            onClick={() => void tailnet.signIn()}>Sign in with Tailscale</button>}
-        {view.phase === 'auth' && <>
-            <a className="android-secondary" href={view.link} target="_blank" rel="noopener noreferrer">Open Tailscale authorization ↗</a>{' '}
-            <button type="button" className="android-primary" onClick={() => void tailnet.followup()}>Continue after authorization</button>
-        </>}
-        {view.phase === 'select' && <div className="android-config">
-            <label>Network route<select value={view.selection} onChange={e => tailnet.selectExit(e.target.value)}>
-                <option value="">Choose a route</option>
-                <option value="tailnet-only">Tailnet only (no Internet exit)</option>
-                {view.exits.map(exit => <option key={exit.key} value={exit.key}>{exit.label}</option>)}
-            </select></label>
-            <button type="button" className="android-primary" disabled={!view.selection}
-                onClick={() => void tailnet.prepareRelay()}>Connect selected route</button>
-        </div>}
-        {!['idle', 'attached'].includes(view.phase) && <button type="button" className="android-secondary"
-            onClick={tailnet.cancel}>{view.phase === 'failed' ? 'Dismiss / use offline mode' : 'Disconnect'}</button>}
-        {view.phase === 'attached' && <p className="android-hint">The running Android session owns this connection. Stop the guest to disconnect.</p>}
-    </section>
+    const guestEnded = useCallback(() => {
+        const client = guest.current
+        guest.current = null
+        client?.onTailnetDisconnect(null)
+        const record = active.current
+        if (record?.guestClient === client && client) {
+            active.current = null
+            void closeAttempt(record)
+        }
+        setView(previous => record?.ownsClient ? previous : idle)
+    }, [])
+
+    async function disconnect() {
+        const client = guest.current
+        if (!client) return
+        setView({...idle, phase: 'closing', message: 'Disconnecting…'})
+        try {
+            await client.stopTailnetRelay()
+            if (guest.current === client) setView(idle)
+        } catch {
+            if (guest.current === client)
+                setView({...idle, phase: 'failed', message: 'Could not close the Tailscale connection.'})
+        }
+    }
+
+    return {
+        view, signIn, followup, cancel, disconnect, selectExit, prepareRelay, takeClient, attachGuest, guestEnded,
+        blocksStart: !['idle', 'ready', 'disconnected', 'attached'].includes(view.phase),
+    }
 }

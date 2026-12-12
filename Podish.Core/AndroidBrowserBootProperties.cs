@@ -10,8 +10,9 @@ internal static class AndroidBrowserBootProperties
 {
     private const string Path = "/system/build.prop";
     private const string Property = "ro.hw_timeout_multiplier";
+    private const string MainKeysProperty = "qemu.hw.mainkeys";
 
-    public static void ApplyTimeoutMultiplier(LayerIndex index, ILayerContentProvider provider, int multiplier)
+    public static void ApplyTimeoutMultiplier(LayerIndex index, ILayerContentProvider provider, int multiplier, bool hostNavigation = false)
     {
         if (multiplier is < 1 or > 10)
             throw new ArgumentOutOfRangeException(nameof(multiplier));
@@ -35,12 +36,18 @@ internal static class AndroidBrowserBootProperties
         {
             var candidate = line.AsSpan().Trim().TrimStart('\uFEFF');
             int equals = candidate.IndexOf('=');
-            return equals < 0 || !candidate[..equals].Trim().SequenceEqual(Property);
+            if (equals < 0) return true;
+            var key = candidate[..equals].Trim();
+            return !key.SequenceEqual(Property) && (!hostNavigation || !key.SequenceEqual(MainKeysProperty));
         });
         var updated = string.Join("\n", lines);
         if (updated.Length != 0 && !updated.EndsWith('\n'))
             updated += "\n";
         updated += Property + "=" + multiplier.ToString(CultureInfo.InvariantCulture) + "\n";
+        // Android DisplayPolicy recognizes the emulator's physical navigation
+        // keys via this property. Keep the system's original bar on legacy or
+        // diagnostic launches; only the product HTML navigation opts in.
+        if (hostNavigation) updated += MainKeysProperty + "=1\n";
         var data = encoding.GetBytes(updated);
         index.AddEntry(entry with { InlineData = data, Size = (ulong)data.Length, DataOffset = -1, BlobDigest = "" });
     }

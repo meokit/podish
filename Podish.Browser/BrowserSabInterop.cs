@@ -34,6 +34,8 @@ internal static partial class BrowserSabInterop
     internal const int EventLogMessage = 5;
     internal const int EventHttpRequest = 6;
     internal const int EventTouch = 7;
+    internal const int EventNavigation = 8;
+    internal const int EventTailnetRequest = 9;
 
     internal const int HttpRpcResultOk = 0;
     internal const int HttpRpcResultTimeout = -1;
@@ -137,10 +139,14 @@ internal static partial class BrowserSabInterop
     [JSImport("derpTxFromMemory", "podish-worker.mjs")]
     internal static partial int DerpTxFromMemory(nint buffer, int length);
 
-#if PODISH_QUALIFICATION
     [JSImport("derpRevoke", "podish-worker.mjs")]
     internal static partial void DerpRevoke();
-#endif
+
+    [JSImport("resetTailnetTransport", "podish-worker.mjs")]
+    internal static partial void ResetTailnetTransport(bool relay);
+
+    [JSImport("publishTailnetResponse", "podish-worker.mjs")]
+    internal static partial void PublishTailnetResponse(int id, bool ok, string value, bool json);
 
     [JSImport("controlStatus", "podish-worker.mjs")]
     internal static partial int ControlStatus();

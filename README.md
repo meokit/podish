@@ -58,10 +58,14 @@ dotnet run --project Podish.Cli/Podish.Cli.csproj -- --help
 dotnet run --project Podish.Cli/Podish.Cli.csproj -- run --rm docker.io/i386/alpine:latest /bin/uname -m
 ```
 
+The CLI stores state in `$HOME/.podish` by default. Set `PODISH_PREFIX` or pass
+`--root DIRECTORY` to select a different store. See the [CLI reference](docs/cli.md)
+for command groups, storage layout, and how to reuse an existing `.fiberpod` store.
+
 Use `--rootfs` to open a shell in a local IA-32 root filesystem.
 
 ```bash
-dotnet run --project Podish.Cli/Podish.Cli.csproj -- run --rm -i -t --rootfs /path/to/rootfs /bin/sh
+dotnet run --project Podish.Cli/Podish.Cli.csproj -- run --rootfs --rm -it /path/to/rootfs /bin/sh
 ```
 
 On macOS, hostfs mounts without sidecar metadata can read names and file
@@ -72,10 +76,10 @@ and Linux use host directory enumeration with per-path checks.
 
 | Option | Behavior |
 | --- | --- |
-| `-i -t` | Keep standard input open and allocate a guest TTY. |
+| `-it` | Keep standard input open and allocate a guest TTY. |
 | `-v /host:/guest` | Bind-mount a host path in the guest. |
 | `--network private -p hostPort:containerPort` | Use private networking and publish a port to the host. |
-| `-s` | Log guest syscalls. |
+| `--strace` | Log guest syscalls. |
 | `--init` | Start an engine-managed PID 1 reaper. |
 | `--fbdev --fbdev-size 800x600` | Open a host window for the guest framebuffer and forward input. [Framebuffer and X11 examples](tests/fbdev-games/README.md) |
 

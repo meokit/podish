@@ -204,7 +204,7 @@ For the Zstd pair, stage the pinned release archive, `smp-zstd-build.sh` and `sm
 sudo taskset -c 0-3 chroot "$VM_ROOT/gcc" /bin/bash /benchmark/smp-zstd-build.sh 4
 
 cd "$PODISH_STORE"
-DOTNET_TieredCompilation=0 PODISH_SKIP_BLOCKS_EXPORT=1 "$DOTNET" "$PODISH_DLL" run \
+PODISH_PREFIX="$PWD/.fiberpod" DOTNET_TieredCompilation=0 PODISH_SKIP_BLOCKS_EXPORT=1 "$DOTNET" "$PODISH_DLL" run \
   --rm --log-driver none --vcpus 4 --fs-backend overlay-tmpfs --platform linux/arm64 \
   -v ./podish-native-gap-zstd:/benchmark:ro docker.io/library/gcc:13-bookworm \
   -- /bin/bash /benchmark/smp-zstd-build.sh 4

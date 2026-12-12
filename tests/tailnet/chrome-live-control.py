@@ -37,7 +37,7 @@ PAGE = """<!doctype html><meta charset=utf-8>
 import {createPodishWorkerClient} from '/src/worker-client.js';
 const client = createPodishWorkerClient();
 let current;
-const evidence={output:"", stats:[], logs:[], exited:false};
+const evidence={output:"", stats:[], logs:[], exited:false, disconnects:0};
 const dec=new TextDecoder();
 client.onOutput((_,data)=>{evidence.output+=dec.decode(data,{stream:true});});
 client.onLog((_,m)=>{
@@ -46,6 +46,7 @@ client.onLog((_,m)=>{
   else if(evidence.startingGuest && evidence.logs.length<30 && evidence.output.length<2000)evidence.logs.push(m.slice(0,500));
 });
 client.onControl(data=>{if(data[0]===2){evidence.exited=true;evidence.exitCode=new DataView(data.buffer,data.byteOffset).getInt32(1,true);}});
+client.onTailnetDisconnect(()=>evidence.disconnects++);
 await client.ready;
 self.probeReady = true;
 self.startControl = async cfg => { current = await client.startControlSession(cfg); };
@@ -98,19 +99,21 @@ self.waitGuestReady=async()=>{
     lastStats:evidence.stats.map(s=>({error:s.error,ready:s.ready,policyRejected:s.policyRejected,handshakeTx:s.handshakeTx})).slice(-3),
     guestLogs:evidence.logs.filter(m=>!m.includes("AuthURL")&&!m.includes("tskey-"))};
 };
-self.waitGuestRevoked=async()=>{
-  const limit=performance.now()+20000;
-  while(performance.now()<limit&&!evidence.exited) await new Promise(r=>setTimeout(r,100));
-  const revoked=evidence.stats.findIndex(s=>s.error&&s.livePolicy&&!s.ready);
+self.disconnectControl=()=>current.disconnect();
+self.waitGuestRevoked=async(expected)=>{
+  const limit = performance.now()+15000;
+  while(performance.now()<limit && evidence.disconnects<expected && !evidence.exited)
+    await new Promise(r=>setTimeout(r,100));
+  const revoked=evidence.stats.findLast(s=>s.error&&s.livePolicy&&!s.ready);
   const ticks=(evidence.output.match(/LIVE_GUEST_TICK/g)||[]).length;
-  await new Promise(r=>setTimeout(r,1000));
-  const later=evidence.stats.slice(revoked+1);
-  return {exited:evidence.exited,exitCode:evidence.exitCode,
-    revoked:revoked>=0,queuesEmpty:revoked>=0&&evidence.stats[revoked].peers===0&&evidence.stats[revoked].queued===0&&evidence.stats[revoked].liveFlows===0,
-    handshakeAttempted:revoked>=0&&evidence.stats[revoked].handshakeTx>0,
-    subsequentRoute:revoked>=0&&later.some(s=>s.ready||s.derpSend>evidence.stats[revoked].derpSend),
-    guestStoppedTicking:(evidence.output.match(/LIVE_GUEST_TICK/g)||[]).length===ticks};
+  await new Promise(r=>setTimeout(r,700));
+  return {exited:evidence.exited, disconnects:evidence.disconnects,
+    queuesEmpty:!!revoked&&revoked.peers===0&&revoked.queued===0&&revoked.liveFlows===0,
+    guestKeptTicking:(evidence.output.match(/LIVE_GUEST_TICK/g)||[]).length>ticks,
+    offlineReflectorBlocked:client.readTunnelPacket()===null};
 };
+self.guestContinuity=()=>({exited:evidence.exited,
+  guestStarts:(evidence.output.match(/LIVE_GUEST_READY/g)||[]).length});
 self.stopLive=()=>client.stopTailnetRelay();
 self.terminate=()=>client.terminate();
 </script>"""
@@ -277,7 +280,7 @@ def main():
     p.add_argument("--grpc-port", type=int, default=19444)
     p.add_argument("--stun-port", type=int, default=14478)
     p.add_argument("--chromium", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-    p.add_argument("--guest", action="store_true", help="also run a small real AArch64 guest until control withdrawal")
+    p.add_argument("--guest", action="store_true", help="reconnect a running AArch64 guest, then withdraw its fixture peer")
     a = p.parse_args()
     result = {}
     with fixture(a.headscale.resolve(),a.port,a.grpc_port,a.stun_port) as (cli,public,auth,pin), \
@@ -322,24 +325,24 @@ def main():
                 peer_ip = next(x for x in local[0]["ip_addresses"] if ":" not in x)
                 make_guest_image(Path(guest_tmp),peer_ip)
             page2 = page()
-            page2.evaluate("cfg=>self.startControl(cfg)", {"url":endpoint,"controlPublic":public,
-                "hostname":"live-interactive"})
-            result["interactiveInitial"] = page2.evaluate("self.untilEvent(['AuthNeeded'])")
-            print("Interactive start:", result["interactiveInitial"], flush=True)
-            assert result["interactiveInitial"][-1] == "AuthNeeded"
-            # Verify the link belongs only to our local fixture, never open it.
-            link = urlsplit(page2.evaluate("self.authUrl()"))
-            assert link.scheme == "https" and link.hostname == "localhost" and link.port == a.port
-            registration = link.path.rstrip("/").split("/")[-1]
-            if not registration:
-                raise RuntimeError("Local fixture authorization id missing")
-            page2.evaluate("self.followup()")
-            # Explicitly authorize only this local fixture device using its
-            # disposable test user's account. No official service touched.
-            cli("auth","register","--auth-id",registration,"--user","podish-live-fixture")
-            result["interactiveFollowup"] = page2.evaluate("self.untilEvent(['Netmap'])")
-            print("Interactive followup:", result["interactiveFollowup"], flush=True)
-            assert result["interactiveFollowup"][-1] == "Netmap"
+            def authorize(hostname):
+                page2.evaluate("cfg=>self.startControl(cfg)", {"url":endpoint,"controlPublic":public,
+                    "hostname":hostname})
+                initial = page2.evaluate("self.untilEvent(['AuthNeeded'])")
+                assert initial[-1] == "AuthNeeded", initial
+                link = urlsplit(page2.evaluate("self.authUrl()"))
+                assert link.scheme == "https" and link.hostname == "localhost" and link.port == a.port
+                registration = link.path.rstrip("/").split("/")[-1]
+                if not registration:
+                    raise RuntimeError("Local fixture authorization id missing")
+                page2.evaluate("self.followup()")
+                # Only authorize the disposable localhost fixture account.
+                cli("auth","register","--auth-id",registration,"--user","podish-live-fixture")
+                followup = page2.evaluate("self.untilEvent(['Netmap'])")
+                assert followup[-1] == "Netmap", followup
+                return initial, followup
+
+            result["interactiveInitial"], result["interactiveFollowup"] = authorize("live-interactive")
             result["live"] = page2.evaluate("self.startLive()")
             assert result["live"] == {"ready":True,"livePolicy":True}
             if a.guest:
@@ -347,11 +350,21 @@ def main():
                 result["guestBeforeWithdrawal"] = page2.evaluate("self.waitGuestReady()")
                 print("Guest state:", result["guestBeforeWithdrawal"], flush=True)
                 assert result["guestBeforeWithdrawal"] == {"ready":True,"exited":False}
+            if a.guest:
+                page2.evaluate("self.disconnectControl()")
+                result["guestAfterDisconnect"] = page2.evaluate("self.waitGuestRevoked(1)")
+                g = result["guestAfterDisconnect"]
+                assert not g["exited"] and g["disconnects"] == 1 and g["queuesEmpty"] and g["guestKeptTicking"] and g["offlineReflectorBlocked"], g
+                result["reloginInitial"], result["reloginFollowup"] = authorize("live-reconnected")
+                result["reconnected"] = page2.evaluate("self.startLive()")
+                assert result["reconnected"] == {"ready":True,"livePolicy":True}
+                result["sameGuest"] = page2.evaluate("self.guestContinuity()")
+                assert result["sameGuest"] == {"exited":False,"guestStarts":1}
             cli("nodes","delete","--identifier",peer_id,"--force")
             if a.guest:
-                result["guestRevocation"] = page2.evaluate("self.waitGuestRevoked()")
-                g = result["guestRevocation"]
-                assert g["exited"] and g["revoked"] and g["queuesEmpty"] and not g["subsequentRoute"] and g["guestStoppedTicking"], g
+                result["guestAfterWithdrawal"] = page2.evaluate("self.waitGuestRevoked(2)")
+                g = result["guestAfterWithdrawal"]
+                assert not g["exited"] and g["disconnects"] == 2 and g["queuesEmpty"] and g["guestKeptTicking"] and g["offlineReflectorBlocked"], g
             else:
                 result["withdrawn"] = page2.evaluate("self.waitWithdrawal()")
                 assert result["withdrawn"] == {"ready":False,"livePolicy":True,"peers":0,"liveFlows":0}

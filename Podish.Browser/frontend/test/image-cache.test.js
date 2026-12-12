@@ -94,7 +94,8 @@ function fixture({store, signal, ramBudget = 2 * MiB, blocks = [
 
 test('image cache supports a separate RAM budget', () => {
     assert.equal(imageCacheOptions('').ramBudget, 128 * MiB)
-    assert.deepEqual(imageCacheOptions('?imageCacheRamMiB=0&imageCacheMiB=42'), {
+    const {mode, budget, ramBudget} = imageCacheOptions('?imageCacheRamMiB=0&imageCacheMiB=42')
+    assert.deepEqual({mode, budget, ramBudget}, {
         mode: 'on', budget: 42 * MiB, ramBudget: 0,
     })
     assert.equal(imageCacheOptions('?imageCacheRamMiB=-1').ramBudget, 128 * MiB)

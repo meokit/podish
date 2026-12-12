@@ -57,6 +57,17 @@ public sealed class AndroidDeviceConfigTests
     }
 
     [Fact]
+    public void NativeTailnetIsExplicitAndUsesPrivateNetwork()
+    {
+        var device = AndroidDeviceConfig.Default;
+        Assert.DoesNotContain("--tailscale", device.NativeSoftwareRunArguments("image"));
+        var args = device.NativeSoftwareRunArguments("image", tailscale: true);
+        Assert.Contains("--tailscale", args);
+        Assert.Equal("private", args[Array.IndexOf(args, "--network") + 1]);
+        Assert.True(Array.IndexOf(args, "--tailscale") < Array.IndexOf(args, "image"));
+    }
+
+    [Fact]
     public void BrowserAndNativeReceiveIdenticalPortableSettings()
     {
         var device = AndroidDeviceConfig.Parse(DefaultJson.Replace("1536", "2048")
@@ -76,6 +87,19 @@ public sealed class AndroidDeviceConfigTests
         foreach (var option in spec.CpuOptions)
             if (option.StartsWith("WasmJitBatch=") || option.StartsWith("WasmJitBatchSlots=") || option.StartsWith("JitHotThreshold=")) Assert.DoesNotContain(option, args);
             else Assert.Contains(option, args);
+    }
+
+    [Fact]
+    public void BrowserHostNavigationIsOptInAndDoesNotChangeNativeArguments()
+    {
+        var normal = AndroidDeviceConfig.Parse(DefaultJson);
+        var hostKeys = AndroidDeviceConfig.Parse(DefaultJson.TrimEnd()[..^1] +
+            ",\"browserHostNavigation\":true}");
+        Assert.False(normal.BrowserHostNavigation);
+        Assert.True(hostKeys.BrowserHostNavigation);
+        Assert.Equal(normal.NativeSoftwareRunArguments("image"), hostKeys.NativeSoftwareRunArguments("image"));
+        Assert.Throws<ArgumentException>(() => AndroidDeviceConfig.Parse(DefaultJson.TrimEnd()[..^1] +
+            ",\"browserHostNavigation\":1}"));
     }
 
     [Fact]

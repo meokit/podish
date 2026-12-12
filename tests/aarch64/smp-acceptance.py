@@ -119,7 +119,7 @@ def run(cli, args, image, command, trace):
             image, "--", *command,
         ],
         cwd=args.store,
-        env=env,
+        env=dict(env, PODISH_PREFIX=str(args.store.resolve() / ".fiberpod")),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

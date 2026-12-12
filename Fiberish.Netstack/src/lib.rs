@@ -20,6 +20,7 @@ mod derp;
 mod dns;
 mod derp_session;
 mod tailnet;
+mod native_tailnet;
 mod tunnel;
 mod wg;
 use tunnel::TunnelDevice;
@@ -685,11 +686,22 @@ fn with_tunnel(handle: u64, f: impl FnOnce(&mut NamespaceState) -> i32) -> i32 {
     catch_unwind(AssertUnwindSafe(|| f(state))).unwrap_or(ERR_INVALID_STATE)
 }
 
-// Revoke local queued packets and resolver state before the managed owner
-// stops the guest. Do not destroy the namespace underneath its socket owners.
+// Revoke queued packets, resolver state and routed TCP connections while
+// keeping the namespace and guest-local connections alive.
 pub(crate) fn revoke_tailnet_namespace(handle: u64) {
     let _ = with_tunnel(handle, |state| {
         state.dns = None;
+        let local_ip = Ipv4Address::from(state.ipv4_be.to_be_bytes());
+        for (_, socket) in state.sockets.iter_mut() {
+            if let smoltcp::socket::Socket::Tcp(stream) = socket {
+                if stream.remote_endpoint().is_some_and(|remote| {
+                    let IpAddress::Ipv4(addr) = remote.addr;
+                    addr != local_ip && !addr.is_loopback()
+                }) {
+                    stream.abort();
+                }
+            }
+        }
         if let NamespaceDevice::Tunnel(device) = &mut state.device {
             device.clear_queued_packets();
         }
@@ -862,7 +874,7 @@ pub extern "C" fn fiber_netns_poll(handle: u64, now_millis: i64, out_next_poll_m
 /// # Safety
 /// For a non-null `config` and a nonzero length, the caller must provide `len`
 /// readable bytes for the duration of the call.
-#[cfg(feature = "qualification")]
+#[cfg(feature = "browser-tailnet")]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_netns_dns_configure(
     handle: u64,
@@ -884,7 +896,7 @@ pub unsafe extern "C" fn fiber_netns_dns_configure(
 ///
 /// # Safety
 /// `out`/`written` follow the same copy contract as the other `*_copy` exports.
-#[cfg(feature = "qualification")]
+#[cfg(feature = "browser-tailnet")]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_netns_dns_stats(
     handle: u64,
@@ -913,7 +925,7 @@ pub unsafe extern "C" fn fiber_netns_dns_stats(
     .unwrap_or_else(|rc| rc)
 }
 
-#[cfg(not(feature = "qualification"))]
+#[cfg(not(feature = "browser-tailnet"))]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_netns_dns_configure(
     _handle: u64,
@@ -924,7 +936,7 @@ pub unsafe extern "C" fn fiber_netns_dns_configure(
     ERR_NOT_SUPPORTED
 }
 
-#[cfg(not(feature = "qualification"))]
+#[cfg(not(feature = "browser-tailnet"))]
 #[no_mangle]
 pub unsafe extern "C" fn fiber_netns_dns_stats(
     _handle: u64,

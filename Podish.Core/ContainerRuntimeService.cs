@@ -33,6 +33,8 @@ public sealed class ContainerRunRequest
     public string Hostname { get; init; } = string.Empty;
     public string? ContainerName { get; init; }
     public NetworkMode NetworkMode { get; init; } = NetworkMode.Host;
+    public bool Tailscale { get; init; }
+    public Action<string>? TailscaleAuthorization { get; init; }
     public string Exe { get; init; } = string.Empty;
     public string[] ExeArgs { get; init; } = Array.Empty<string>();
     public string? WorkingDir { get; init; }
@@ -139,6 +141,29 @@ public sealed class ContainerRuntimeService
     public async Task<int> RunAsync(ContainerRunRequest request)
     {
         await Task.CompletedTask;
+        if (request.Tailscale && (request.NetworkMode != NetworkMode.Private || OperatingSystem.IsBrowser()))
+        {
+            Console.Error.WriteLine("Native Tailscale requires private network mode.");
+            return 125;
+        }
+        NativeTailnetSession? tailnet = null;
+        if (request.Tailscale)
+        {
+            try
+            {
+                // Authorize before entering raw terminal mode or starting the
+                // guest, so the URL never enters guest stdout/container logs.
+                tailnet = NativeTailnetSession.ConnectAsync(request.TailscaleAuthorization ??
+                    (url => Console.Error.WriteLine($"Authorize this temporary Podish device: {url}")))
+                    .GetAwaiter().GetResult();
+            }
+            catch (InvalidOperationException ex)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 125;
+            }
+        }
+        using var tailnetOwner = tailnet;
         using var memoryContext = new MemoryRuntimeContext { UseAndroidAddressLayout = request.EnableAndroidBinder };
 
         var scheduler = new KernelScheduler(request.AArch64VirtualCpuCount);
@@ -258,6 +283,7 @@ public sealed class ContainerRuntimeService
         ContainerNetworkContext? networkContext = null;
         IDisposable? browserTunnel = null;
         var effectiveNetworkMode = request.NetworkMode;
+        var effectiveDnsServers = request.DnsServers;
         var actualExe = string.IsNullOrEmpty(request.Exe)
             ? ContainerLaunchSpecResolver.DefaultShellPath
             : request.Exe;
@@ -269,6 +295,15 @@ public sealed class ContainerRuntimeService
 #endif
         try
         {
+            // The host's Tailscale resolver (100.100.100.100) belongs to its
+            // identity, not the independently enrolled guest. Do not inherit it
+            // or host search domains when choosing automatic Native DNS servers.
+            if (tailnet != null && effectiveDnsServers.Length == 0)
+            {
+                effectiveDnsServers = SelectNativeTailnetDnsServers(GetResolvedUpstreamDnsServers(
+                    [], effectiveNetworkMode, ReadHostResolvConfLines(), GetHostDnsServersFromNetworkInterfaces()),
+                    request.EnableAndroidBinder);
+            }
             var hasRootFileSystemFactory = request.RuntimeRootFileSystemFactory != null || request.RootFileSystemFactory != null;
             if (!hasRootFileSystemFactory && !Directory.Exists(request.RootfsPath))
             {
@@ -321,9 +356,10 @@ public sealed class ContainerRuntimeService
                     { ContainerId = request.ContainerId });
                 if (networkContext.Namespace.Transport == NetworkNamespaceTransport.Nat)
                 {
+                    networkContext.Namespace.Tailnet = tailnet;
                     ConfigureAndroidPrivateEgress(networkContext.Namespace.EgressPolicy,
                         request.EnableAndroidBinder);
-                    var upstreamDns = GetResolvedUpstreamDnsServers(request.DnsServers, effectiveNetworkMode,
+                    var upstreamDns = GetResolvedUpstreamDnsServers(effectiveDnsServers, effectiveNetworkMode,
                         ReadHostResolvConfLines(), GetHostDnsServersFromNetworkInterfaces());
                     ConfigurePrivateGatewayDns(networkContext.Namespace.EgressPolicy, networkContext.PrivateIpv4,
                         networkContext.Namespace.PrefixLength, upstreamDns);
@@ -340,7 +376,7 @@ public sealed class ContainerRuntimeService
             }
 
             runtime.Syscalls.NetworkMode = effectiveNetworkMode;
-            ApplyGuestDns(runtime.Syscalls.GuestNetworkState, request.DnsServers,
+            ApplyGuestDns(runtime.Syscalls.GuestNetworkState, effectiveDnsServers,
                 request.EnableAndroidBinder);
             if (networkContext?.Namespace.Transport == NetworkNamespaceTransport.Tunnel)
             {
@@ -631,7 +667,7 @@ public sealed class ContainerRuntimeService
                             Encoding.UTF8.GetBytes(BuildHostsFileContent(request.Hostname, request.ContainerName)));
                     }
 
-                    var resolvConf = BuildResolvConfContent(request.DnsServers, effectiveNetworkMode);
+                    var resolvConf = BuildResolvConfContent(effectiveDnsServers, effectiveNetworkMode);
                     runtime.Syscalls.WriteFileInDetachedMount(
                         configMount!,
                         "resolv.conf",
@@ -796,11 +832,11 @@ public sealed class ContainerRuntimeService
 #if PODISH_BROWSER_SYNC
             if (scheduler.HasConfiguredBrowserRun)
                 await scheduler.RunConfiguredBrowserAsync();
-            else
+            else if (BrowserSchedulerHostBridge.IsConfigured)
                 await scheduler.RunBrowserAsync();
-#else
-            scheduler.Run();
+            else
 #endif
+                scheduler.Run();
             _logger.LogDebugDeferred(
                 "Scheduler run returned containerId={ContainerId} mainExited={MainExited}",
                 $"{request.ContainerId}{mainTask.Exited}");
@@ -1127,7 +1163,7 @@ public sealed class ContainerRuntimeService
         if (!File.Exists(imagePath))
         {
             error =
-                $"overlay mode expects OCI image store, but '{ociStoreDir}' has no image.json. Pull with `fiberpod pull --store-oci IMAGE`.";
+                $"overlay mode expects OCI image store, but '{ociStoreDir}' has no image.json. Pull with `podish pull IMAGE`.";
             return false;
         }
 
@@ -1270,6 +1306,14 @@ public sealed class ContainerRuntimeService
 
     /// <summary>Public resolver used only when no reachable upstream DNS server can be discovered.</summary>
     private const string FallbackDnsServer = "8.8.8.8";
+
+    internal static string[] SelectNativeTailnetDnsServers(IEnumerable<string> candidates, bool android)
+    {
+        var servers = candidates.Where(candidate => IPAddress.TryParse(candidate, out var ip) &&
+            ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+            !NativeTailnetSession.IsTailnetAddress(ip)).Distinct().Take(android ? 3 : int.MaxValue).ToArray();
+        return servers.Length == 0 ? [FallbackDnsServer] : servers;
+    }
 
     private string BuildResolvConfContent(string[] dnsServers, NetworkMode mode)
     {

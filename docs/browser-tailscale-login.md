@@ -93,8 +93,8 @@ is not a guarantee of synchronous server-side device removal.
 `Podish.Browser/frontend/src/tailscale-login.js` is a separate login
 controller for later product integration:
 
-1. Call `beginTailscaleLogin(client, {hostname, signal})` only when a
-   device is not running. Key discovery uses the fixed official HTTPS
+1. Call `beginTailscaleLogin(client, {hostname, signal})` on the guest's
+   worker, or on the worker that will start it. Key discovery uses the fixed official HTTPS
    endpoint, no redirects, credentials or caching.
 2. Poll the returned object (`poll(250)`) sequentially. Ordinary
    state contains only safe status/reason, not the account credentials,
@@ -114,9 +114,9 @@ controller for later product integration:
    Any `MapChanged` invalidates the current snapshot; stale or
    disconnected sessions cannot be used through the product adapter.
 
-All product connection actions must still be separate from device launch
-until the route and packet-filter lifecycle is implemented. The Release
-`PODISH_QUALIFICATION` restrictions remain unchanged.
+The live relay validates routes and packet filters after authorization.
+For a running guest the owner scheduler handles Tailnet requests alongside
+terminal and emulator input.
 
 ## Tests and outstanding gates
 
@@ -157,30 +157,10 @@ and authenticated netmap are still untested and require a consenting
 test user. No Tailscale password, account or auth URL is logged in
 the public preflight.
 
-Remaining separate qualification: live control stream during guest run,
-applicable ACL/PacketFilter policy, route/key withdrawals and termination
-on loss/staleness, DERP/DNS handling, and explicit user choice of an
-approved online exit node. Do not remove the Release data-plane gate
-merely because the login controller reaches Netmap.
+## Browser settings
 
+Linux and Android ship the live DERP path in their ordinary Release builds.
+Open **Settings** to authorize a Tailnet or reconnect a running guest after
+a disconnect. Qualification builds expose additional diagnostic entry points.
 
-## Qualification UI and release gate
-
-Open the Android device library with `?devices=android&tailnet-qualification=1`
-(or add `?tailnet-qualification=1` to the dedicated Andish entry). The panel
-checks the managed `QualificationToolsEnabled` capability **before** opening
-a Tailscale control connection. A Release runtime has no interactive route
-in its ordinary UI, and refuses this explicit test entry before any request
-to Tailscale. On a qualification runtime, the user deliberately opens the
-official authorization link, continues authorization, selects a Tailnet-only
-route or an online advertised exit node, and waits for the strict live relay
-to accept the policy. The guest uses the same owner-worker; it never silently
-falls back to a different route if the selected connection fails. Cancellation
-terminates the local session and discards the in-memory authorization link.
-
-Actual local Chromium verification against both the historical Release runtime
-with the new frontend and a fresh Release publish confirmed that the normal root hides the qualification
-panel, and attempting the explicit qualification entry reports that live
-routing is unavailable **with zero Tailscale HTTP requests**. This is a
-Release negative test, not a positive official-account registration or data
-plane acceptance.
+See [Browser setup and the local test fixture](tailscale-network.md).

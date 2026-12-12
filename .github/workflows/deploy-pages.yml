@@ -1,9 +1,8 @@
 name: Deploy Cloudflare Pages
 
-# Manual only: a Pages deployment is an operator action, not a per-push side
-# effect. The workflow builds a **Release** publish only. Qualification builds
-# export the relay/DERP/WireGuard probes and the tailnet data plane, and those
-# must never be exposed publicly; deploy_pages.py re-checks this before staging.
+# Pages deployments run only by manual dispatch. The workflow publishes Release
+# with live Tailnet routing. Qualification-only relay and protocol probes are
+# excluded, and deploy_pages.py verifies that before staging.
 on:
   workflow_dispatch:
     inputs:

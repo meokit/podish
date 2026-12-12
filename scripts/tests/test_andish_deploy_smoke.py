@@ -1,4 +1,5 @@
 """Production deployment gates, with simulated HTTPS/Cloudflare responses."""
+import gzip
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -58,7 +59,8 @@ class DeploymentSmokeTest(unittest.TestCase):
     def test_release_smoke_binds_exact_range_and_manifest(self):
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
-            blob = b"verified tar fixture"
+            block_size = check_andish_deployment.BLOCK_SIZE
+            blob = bytes(block_size) + b"verified tail block"
             index = b"index"
             (directory / "blob.tar").write_bytes(blob)
             (directory / "index.json").write_bytes(index)
@@ -67,9 +69,14 @@ class DeploymentSmokeTest(unittest.TestCase):
                     "BlobPath": "blob.tar", "IndexPath": "index.json",
                     "Digest": "sha256:" + hashlib.sha256(blob).hexdigest(), "Size": len(blob)}]}))
             from android_pages import prepare_image
-            manifest, sidecar, _ = prepare_image(directory)
+            manifest, sidecar, objects = prepare_image(directory, pack_store=directory)
             layer = json.loads(manifest)["Layers"][0]
+            pack = json.loads(sidecar)["layers"][0]["blob"]["pack"]
+            packed = objects[pack["path"]][0].read_bytes()
             origin = "https://andish.meokit.com"
+            range_requests = []
+            failure = None
+
             def serve(url, *, method="GET", headers=None, max_bytes=None):
                 suffix = url.removeprefix(origin)
                 if suffix == "/":
@@ -84,14 +91,39 @@ class DeploymentSmokeTest(unittest.TestCase):
                 if suffix == "/android/" + layer["BlobPath"] and method == "HEAD":
                     return 200, {"Content-Length": str(len(blob))}, b""
                 if suffix == "/android/" + layer["BlobPath"] and method == "GET":
-                    self.assertEqual(headers, {"Range": f"bytes=0-{len(blob)-1}"})
-                    self.assertEqual(max_bytes, len(blob))
-                    return 206, {"Content-Range": f"bytes 0-{len(blob)-1}/{len(blob)}"}, blob
+                    self.assertEqual(headers, {"Range": f"bytes=0-{block_size - 1}"})
+                    self.assertEqual(max_bytes, block_size)
+                    return 206, {"Content-Range": f"bytes 0-{block_size - 1}/{len(blob)}"}, blob[:block_size]
+                if suffix == "/android/" + pack["path"] and method == "HEAD":
+                    return 200, {"Content-Length": str(len(packed))}, b""
+                if suffix == "/android/" + pack["path"] and method == "GET":
+                    start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+                    range_requests.append((start, end))
+                    self.assertEqual(max_bytes, end - start + 1)
+                    reply_headers = {"Content-Range": f"bytes {start}-{end}/{len(packed)}"}
+                    frame = packed[start:end + 1]
+                    if failure == "encoding":
+                        reply_headers["Content-Encoding"] = "gzip"
+                    if failure == "wrong-block" and start == 0:
+                        frame = gzip.compress(bytes([1]) * block_size, compresslevel=6, mtime=0)
+                        self.assertEqual(len(frame), max_bytes)
+                    return 206, reply_headers, frame
                 self.fail(f"Unexpected request: {url}")
             with patch.object(check_andish_deployment, "response", side_effect=serve), patch("builtins.print"):
-                check_andish_deployment.check(origin, manifest)
+                check_andish_deployment.check(origin, manifest, expected_cache=sidecar)
+                self.assertEqual(range_requests, [
+                    (chunk["offset"], chunk["offset"] + chunk["length"] - 1) for chunk in pack["chunks"]
+                ])
                 with self.assertRaisesRegex(ValueError, "Image differs"):
                     check_andish_deployment.check(origin, b"wrong manifest")
+                with self.assertRaisesRegex(ValueError, "sidecar differs"):
+                    check_andish_deployment.check(origin, manifest, expected_cache=b"wrong sidecar")
+                failure = "encoding"
+                with self.assertRaisesRegex(ValueError, "Bad gzip pack range"):
+                    check_andish_deployment.check(origin, manifest)
+                failure = "wrong-block"
+                with self.assertRaisesRegex(ValueError, "Gzip pack block checksum mismatch"):
+                    check_andish_deployment.check(origin, manifest)
 
     def test_domain_attachment_is_idempotent(self):
         with patch.object(sys, "argv", ["ensure_andish_domain.py"]), patch("builtins.print"), \

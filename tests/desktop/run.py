@@ -102,6 +102,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="podish-lxqt-") as directory:
         work = Path(directory)
+        command += ["--root", str(work / "store")]
         guest = work / "guest"
         guest.mkdir()
         shutil.copyfile(HERE / "labwc.xml", guest / "labwc.xml")

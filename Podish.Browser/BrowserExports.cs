@@ -119,7 +119,8 @@ public static partial class BrowserExports
                 TerminalRows = (ushort)rows,
                 TerminalCols = (ushort)cols,
                 Strace = false,
-                NetworkMode = NetworkMode.Private
+                NetworkMode = NetworkMode.Private,
+                Dns = TailnetDnsServers()
             }, "uploaded-rootfs.tar", "browserwasm");
 
             var state = new BrowserSessionState(context, session);
@@ -148,6 +149,7 @@ public static partial class BrowserExports
                     session.ForceStop();
                 }
             });
+            state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventTailnetRequest, DispatchTailnetRequest);
             session.SetOutputHandler((_, data) =>
             {
                 if (!data.IsEmpty)
@@ -272,6 +274,9 @@ public static partial class BrowserExports
 #endif
     }
 
+    [JSExport]
+    public static bool BrowserTailnetEnabled() => true;
+
     /// <summary>
     ///     Runtime display attribution: a connected Wayland client and a presented frame
     ///     are separate facts, so "the compositor socket was never connected" is reported
@@ -370,6 +375,7 @@ public static partial class BrowserExports
                 ? device.CreateBrowserSpec(imageJsonUrl, (ushort)rows, (ushort)cols, (runtime, scheduler, uts, ownerPid) =>
                 {
                     touchscreen!.RegisterTouchscreen(runtime.Syscalls, scheduler);
+                    touchscreen.RegisterAndroidNavigation(runtime.Syscalls, scheduler);
                     if (!hardwareDisplay)
                         BrowserAndroidDesktop.Register(runtime, scheduler, uts, ownerPid, device.Width, device.Height);
                     var transport = hardwareDisplay ? new BrowserAngleSyncTransport(scheduler) : null;
@@ -377,13 +383,7 @@ public static partial class BrowserExports
                         BrowserAngleWebGpuProbe.Register(runtime, hardwareDisplay, transport);
                     if (transport != null)
                         BrowserAngleGles.Register(runtime, transport);
-#if PODISH_QUALIFICATION
                 }, hardwareDisplay, dataMount, TailnetDnsServers())
-#else
-                // Tailnet DNS belongs to the qualification-only data plane; a Release
-                // Android device starts with the profile's own resolver settings.
-                }, hardwareDisplay, dataMount)
-#endif
                 : new PodishRunSpec
                 {
                     Name = "browser-layer-shell",
@@ -395,6 +395,7 @@ public static partial class BrowserExports
                     TerminalRows = (ushort)rows,
                     TerminalCols = (ushort)cols,
                     NetworkMode = NetworkMode.Private,
+                    Dns = TailnetDnsServers(),
                     TmpfsMounts = volumeToken == 0 ? [] : ["/tmp", "/run"],
                     FileSystemMounts = dataMount == null ? [] : [dataMount]
                 };
@@ -402,7 +403,8 @@ public static partial class BrowserExports
                 BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl, readOnlyRoot: volumeToken != 0,
                     androidBootStorage: android && volumeToken != 0,
                     androidHwTimeoutMultiplier: device?.BrowserHwTimeoutMultiplier,
-                    requireSoftwareHwc: android && !hardwareDisplay),
+                    requireSoftwareHwc: android && !hardwareDisplay,
+                    hostNavigation: device?.BrowserHostNavigation == true),
                 "browserwasm",
                 imageJsonUrl);
 
@@ -432,6 +434,7 @@ public static partial class BrowserExports
                     session.ForceStop();
                 }
             });
+            state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventTailnetRequest, DispatchTailnetRequest);
             session.SetOutputHandler((_, data) =>
             {
                 if (!data.IsEmpty)
@@ -440,6 +443,11 @@ public static partial class BrowserExports
 
             if (touchscreen != null)
             {
+                state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventNavigation, payload =>
+                {
+                    if (payload.Length == 2)
+                        touchscreen.PublishAndroidNavigation(BinaryPrimitives.ReadUInt16LittleEndian(payload));
+                });
                 state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventTouch, payload =>
                 {
                     if (payload.Length != 5 || payload[4] > 1)

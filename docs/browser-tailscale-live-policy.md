@@ -1,9 +1,7 @@
-# Strict live Tailnet qualification path
+# Browser live Tailnet policy
 
-This is the next safety boundary after [interactive control login](browser-tailscale-login.md).
-It is **still qualification-only**. It is an intentionally conservative IPv4
-outbound TCP/UDP subset, not full Tailscale client compatibility or a
-qualification result for a live user's tailnet.
+Browser Release builds include the live IPv4 TCP/UDP relay. See the
+[Tailscale settings and build instructions](tailscale-network.md).
 
 ## Routing and policy contract
 
@@ -12,8 +10,7 @@ takes the same control session used for authorization. There is no credential
 or policy injection from JS. Rust uses the authenticated initial MapResponse
 and its packet filter to create the strict relay. The old snapshot-only
 `startTailnetRelay` is retained solely for existing qualification fixtures;
-the product UI must not use it. Both remain forbidden in Release via
-`PODISH_QUALIFICATION` and the publish export scan.
+the release export audit rejects the snapshot API and diagnostic probes.
 
 - `PacketFilter` and initial named `PacketFilters` are combined according
   to the pinned tailcfg semantics (base replacement, named deletion, reset).
@@ -75,9 +72,9 @@ No implemented path attempts to use these restrictions as a permission.
 - Revocation clears queued DERP/IP packets, per-peer WireGuard engines,
   reply tuples, and the namespace's DNS state and tunnel packet queues.
   The managed worker changes the DERP SAB status to closed and notifies
-  the page to close its WebSocket. The guest is force-stopped rather than
-  retaining established sockets with an obsolete route. There is no host
-  socket fallback.
+  the page to close its WebSocket. Routed TCP connections close and the
+  guest keeps running. The settings panel offers a fresh login on the
+  same worker once the previous session has closed.
 
 Packets already submitted to the browser's WebSocket or transmitted
 before a control update arrives cannot be unsent. The page transport checks
@@ -100,11 +97,9 @@ disconnect, and the live relay FFI rejecting a revoked control handle and
 returning zero payload. The destructive withdrawal simulation uses only
 local fixture state and clears the DNS resolver and queued packets.
 
-The combined Node login, Control SAB and DERP SAB tests have 13 passes;
-the new SAB test checks pending output is not sent after shared status
-closure. Two Python synthetic publish-scanner tests verify the new live
-entry point causes Release rejection while the control-only followup does
-not.
+The Node tests cover login and control/DERP transport behavior. The Release
+export test checks that the live relay is available and that snapshot
+constructors and diagnostic probes are absent.
 
 ### Rebuilt Chromium integration (2026-12-11)
 
@@ -116,7 +111,7 @@ touches the main qualification fixture or a real account.
 
 ```sh
 python3 tests/tailnet/chrome-live-control.py \
-  artifacts/andish-browser-qualification/wwwroot \
+  artifacts/browser-tailnet/wwwroot \
   --headscale /path/to/sha256-verified/headscale
 ```
 
@@ -134,44 +129,9 @@ peer withdrawal:
 }
 ```
 
-The same test with `--guest` compiles a small real AArch64 Linux
-userspace program with Zig, packages an inline synthetic rootfs, and uses
-`StartStoredImageShell`. The guest sends only to the registered local
-fixture peer. The harness deliberately deletes that fixture peer after
-observing the guest's READY and TICK markers while it is still running.
-Observed:
-
-```json
-{
-  "guestBeforeWithdrawal": {"ready": true, "exited": false},
-  "guestRevocation": {
-    "exited": true,
-    "exitCode": 1,
-    "revoked": true,
-    "queuesEmpty": true,
-    "handshakeAttempted": true,
-    "subsequentRoute": false,
-    "guestStoppedTicking": true
-  },
-  "status": "PASS"
-}
-```
-
-Exit code 1 is the observed forced-stop path, not a clean guest
-self-termination. `subsequentRoute` and `guestStoppedTicking` are
-assertions over observed relay status and guest output after revocation,
-not a packet capture of the network. The peer had no responding guest
-data plane; this verifies a real WG handshake attempt and guest
-termination, **not an established TCP/UDP data flow**. Earlier runs
-also observed unsolicited control invalidation before or shortly after
-guest startup (with no deliberate withdrawal). These stopped the guest
-instead of forwarding on a stale policy. The conservative invalidation
-of ordinary updates is a demonstrated availability limitation, not an
-end-to-end delta implementation.
-
-No actual external tailnet policy has been granted or modified. The
-official transport probe in the login document stopped before enrollment.
-Real official account authorization, a sustained supported guest TCP/DNS
-data flow, safe handling of ordinary harmless netmap updates, and
-concurrent packet revocation latency remain release gates. Public release
-is not enabled by this work.
+With `--guest`, the test compiles a small AArch64 Linux program and boots
+it with `StartStoredImageShell`. It disconnects the active control stream,
+checks that the guest continues emitting ticks, authorizes a new session
+on the same worker, and checks that the relay reports ready. It then
+deletes the fixture peer and checks that the guest remains running while
+the relay's pending packets and flows are cleared.

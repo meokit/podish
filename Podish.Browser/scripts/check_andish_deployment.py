@@ -5,10 +5,14 @@ from email.parser import BytesHeaderParser
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
 from urllib.parse import urljoin, urlsplit
+import zlib
+
+from build_image_cache_manifest import BLOCK_SIZE
 
 
 def response(url, *, method="GET", headers=None, max_bytes=25 * 1024 ** 2):
@@ -57,7 +61,44 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def check(origin: str, expected_image: bytes):
+def check_pack(origin: str, blob: dict, blob_size: int) -> None:
+    pack = blob["pack"]
+    digest = pack["sha256"]
+    path = f"packs/{digest}.gzpack"
+    require(pack["encoding"] == "gzip" and re.fullmatch(r"[0-9a-f]{64}", digest)
+            and pack["path"] == path, "Unexpected gzip pack descriptor")
+    pack_size = pack["size"]
+    chunks = pack["chunks"]
+    require(len(chunks) == (blob_size + BLOCK_SIZE - 1) // BLOCK_SIZE, "Wrong gzip pack block count")
+    offset = 0
+    for chunk in chunks:
+        require(chunk["offset"] == offset and 0 < chunk["length"] <= BLOCK_SIZE + 65536,
+                "Invalid gzip pack chunk")
+        offset += chunk["length"]
+    require(offset == pack_size, "Wrong gzip pack size in sidecar")
+
+    url = f"{origin}/android/{path}"
+    status, headers, _ = response(url, method="HEAD")
+    require(status == 200 and headers.get("Content-Length") == str(pack_size), "Wrong gzip pack object size")
+    # Cover a nonzero offset and the final block length when the pack spans
+    # multiple blocks, while keeping the smoke check independent of image size.
+    for i in sorted({0, len(chunks) - 1}):
+        start, length = chunks[i]["offset"], chunks[i]["length"]
+        end = start + length - 1
+        status, headers, encoded = response(url, headers={"Range": f"bytes={start}-{end}"}, max_bytes=length)
+        require(status == 206 and headers.get("Content-Range") == f"bytes {start}-{end}/{pack_size}"
+                and headers.get("Content-Encoding") is None and len(encoded) == length, "Bad gzip pack range")
+        block_size = min(BLOCK_SIZE, blob_size - i * BLOCK_SIZE)
+        decoder = zlib.decompressobj(wbits=31)
+        try:
+            raw = decoder.decompress(encoded, block_size + 1)
+        except zlib.error as error:
+            raise ValueError("Invalid gzip pack member") from error
+        require(decoder.eof and not decoder.unused_data and len(raw) == block_size
+                and hashlib.sha256(raw).hexdigest() == blob["blocks"][i], "Gzip pack block checksum mismatch")
+
+
+def check(origin: str, expected_image: bytes, *, expected_cache: bytes | None = None):
     status, headers, page = response(origin + "/")
     require(status == 200, "Unexpected page status")
     require(headers.get("Cross-Origin-Opener-Policy") == "same-origin", "Missing COOP")
@@ -68,10 +109,13 @@ def check(origin: str, expected_image: bytes):
     require(status == 200 and image == expected_image, "Image differs from this release")
     manifest = json.loads(image)
     status, _, sidecar = response(origin + "/android/image-cache.json")
+    if expected_cache is not None:
+        require(sidecar == expected_cache, "Image cache sidecar differs from this release")
     cache = json.loads(sidecar)
     require(status == 200 and cache["image"]["sha256"] == hashlib.sha256(image).hexdigest(),
             "Image cache sidecar is not bound to this release")
     require(manifest["Architecture"] == "arm64", "Not an ARM64 Android image")
+    require(cache["blockSize"] == BLOCK_SIZE, "Unexpected cache block size")
     require(len(manifest["Layers"]) == len(cache["layers"]) > 0, "Layer counts differ")
     for layer, entry in zip(manifest["Layers"], cache["layers"]):
         blob = layer["BlobPath"]
@@ -87,6 +131,8 @@ def check(origin: str, expected_image: bytes):
         require(status == 206 and headers.get("Content-Range") == f"bytes 0-{end}/{size}", "Bad R2 range")
         require(len(body) == end + 1 and hashlib.sha256(body).hexdigest() == entry["blob"]["blocks"][0],
                 "R2 first block checksum mismatch")
+        if "pack" in entry["blob"]:
+            check_pack(origin, entry["blob"], size)
         index_url = urljoin(image_url, layer["IndexPath"])
         require(index_url.startswith(origin + "/android/indexes/"), "Unexpected index URL")
         status, _, index = response(index_url)
@@ -99,6 +145,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("origin")
     parser.add_argument("--expected-image", required=True, type=Path)
+    parser.add_argument("--expected-cache", type=Path, help="Exact staged image-cache.json")
     parser.add_argument("--wait-seconds", type=int, default=0)
     args = parser.parse_args()
     origin = args.origin.rstrip("/")
@@ -107,10 +154,11 @@ def main():
             or url.path or url.query or url.fragment):
         parser.error("origin must be an HTTPS origin without path/query/fragment")
     expected = args.expected_image.read_bytes()
+    expected_cache = args.expected_cache.read_bytes() if args.expected_cache else None
     deadline = time.monotonic() + args.wait_seconds
     while True:
         try:
-            check(origin, expected)
+            check(origin, expected, expected_cache=expected_cache)
             return
         except (OSError, ValueError, KeyError) as error:
             if time.monotonic() >= deadline:

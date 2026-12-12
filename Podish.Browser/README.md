@@ -46,29 +46,37 @@ Open `http://127.0.0.1:8081/?import=1` to upload a rootfs archive. To serve the
 default streamed rootfs, use `build-rootfs.sh` to prepare `image.json`,
 `indexes/`, and `blobs/` under `frontend/public/rootfs/` before publishing.
 
-## Android device library preview
+## Android emulator
 
-Visit `?devices=android` to create and save a local Android 13 ARM64
-profile, select a prepared same-origin `image.json`, adjust the guest
-budget/display, and start the device. The Andish Browser release defaults to
-ANGLE/WebGPU. Browsers that cannot initialize it use the Wayland software
-display. Add `angleWebGpu=0` to choose software explicitly. Temporary
-guest storage remains the default, sharing the guest memory budget. For large
-APKs, enter a unique persistent data volume ID to use a read-only prepared
-image, boot tmpfs and independent OPFS SilkFS /data. The default persistent
-quota is 4 GiB (logical file lengths, independent of the RAM budget); profiles
-can specify a different byte limit. Explicit zero retains unlimited mode,
-in which available space is unknown to the guest. The quota does not reserve
-browser disk capacity. Reopening that ID after a session stops reuses
-its data; deleting a profile does not delete the volume. Profiles can be
-exported as JSON for the native CLI (which requires an explicit host store).
-The legacy `?android=...` and Linux console/import routes remain.
-APK installation and pause are not exposed in this preview. The external
-storage preference is a boot property honored only by a compatible rebuilt
-vold. See [storage Phase C](../docs/silkfs-unification-phase-c.md). The first
-display frame can arrive while Android is still starting.
+Visit `?devices=android` (or the dedicated Andish site). The welcome page
+only asks for the screen orientation and guest memory budget. Start Android
+saves the preferences locally and opens the guest display; new narrow portrait
+viewports default to a portrait guest. The display scales to the viewport
+without changing guest resolution. A safe-area-aware HTML bar provides Back,
+Home, Recent apps and emulator Settings. These navigation actions send
+Android evdev key taps, not simulated taps on guest pixels. The Browser
+product asks Android to hide its own navigation bar to avoid duplicate
+controls. Advanced settings can restore the guest bar.
 
-See the [product design](../docs/android-emulator-product.md) and
+The Andish release prefers ANGLE/WebGPU and falls back to the Wayland
+software display when WebGPU fails to initialize. Use `angleWebGpu=0` to
+select software.
+
+Settings can stop/cancel the session, apply display/memory changes on a clean
+restart, show bounded diagnostics or reset local Android data. Other device
+preferences, including the prepared same-origin `image.json` path, are under
+Advanced settings on the welcome page. Fresh installations use a persistent
+OPFS SilkFS `/data` volume (4 GiB logical quota); the old first saved device
+profile, including its volume ID, is reused if present. Other old profiles
+and volumes remain untouched. An empty volume ID opts into temporary storage.
+
+Reset asks for confirmation, stops a running guest, then erases only the
+selected volume while holding its exclusive lease; another open tab cannot
+reset a running volume. The prepared image, image cache and emulator settings
+remain intact. The legacy `?android=...` and Linux console/import routes remain.
+The first Wayland frame is not proof that Android has finished booting.
+
+See [product design](../docs/android-emulator-product.md) and
 [smoke tests and known limitations](../docs/android-device-ui-verification.md).
 
 ## Boot an Android 13 image
@@ -76,7 +84,7 @@ See the [product design](../docs/android-emulator-product.md) and
 Use the [Android 13 arm64 image](../android/README.md) with `hwcomposer.podish.so`
 at `/vendor/lib64/hw/hwcomposer.podish.so`. The [HWC build instructions](../android/README.md#present-android-in-the-cli-window)
 produce this library. Add it to the rootfs before importing the tar with
-`Podish.Cli import rootfs.tar localhost/podish-android13:browser`.
+`Podish.Cli --root .fiberpod import rootfs.tar localhost/podish-android13:browser`.
 
 For a smaller ReDroid 13 image for standalone games, run
 `python3 android/trim-browser-rootfs.py rootfs.tar rootfs-browser-lite.tar`
@@ -133,12 +141,7 @@ The Wasm heap can grow to 4 GiB. Android's 1.5 GiB page budget includes the
 streamed root filesystem cache. Reclaim can discard clean file pages once they
 are unmapped and unpinned. Subsequent accesses reload them from the HTTP range
 cache or the source tar. Reclaim makes space reusable inside the Wasm heap.
-Each single-vCPU Android address space has a 64 MiB decoded block cache
-budget, allocated on demand, with a separate 384 MiB aggregate cap per
-emulator session (`GlobalBlockCacheSize`). The scheduler reclaims least
-recently executed quiescent address spaces when the aggregate cap is
-reached. These limits count decoded block allocation bytes, not total browser
-RSS, guest RAM or the executable JIT arena.
+Browser Android uses a 64 MiB decoded block budget per address space and a 384 MiB global budget.
 The AArch64 Wasm build excludes the native direct-index TLB. The Wasm JIT
 uses the tagged software TLB that the interpreter already maintains, saving
 an additional 8 MiB allocation for each guest thread.
@@ -184,6 +187,12 @@ and page reloads. Missing sidecars preserve the legacy HTTP range path.
 The browser still revalidates the sidecar when selecting an image; this is
 **not** an offline app shell or an offline-start contract.
 
+The current page-side default adds a 128 MiB session-local LRU of previously
+verified bytes, and bounded overlapping reads of layer indexes and explicit
+multi-block ranges. It does not guess a global startup workload. Use
+`?imageIo=baseline` to compare the previous serial cache path, or
+`?imageCacheRamMiB=8` for a smaller tier (0–1024 MiB).
+
 - `?imageCache=preload` requests bounded parallel complete download of all
   referenced TAR blocks and index/metadata objects before guest creation.
   Progress and verified totals are logged to browser console. Completed
@@ -194,15 +203,10 @@ The browser still revalidates the sidecar when selecting an image; this is
   default 2048 MiB). Unneeded oldest-written entries are evicted first; actual
   OPFS quota exhaustion can cause additional eviction. This is **not** guest
   `/data` quota. No writable device storage is in this cache directory.
-- `?imageCacheRamMiB=128` is the per-session verified TAR block RAM budget
-  (0–1024 MiB, default 128 MiB). Zero disables this LRU without disabling
-  OPFS. The RAM tier keeps private verified bytes, copies requested ranges,
-  and is not populated or consulted by required predownloads.
 - `?imageCache=off` retains the original direct HTTP behavior.
 
 Reads use fixed-size content-keyed chunks, in-flight deduplication per client,
-and verify every block read from OPFS or downloaded. Repeated RAM hits reuse
-the already verified bytes for the current session only. Genuine range responses must
+and verify cached as well as downloaded bytes. Genuine range responses must
 match the exact expected `Content-Range`, size and SHA-256. A server ignoring
 Range for a multi-block blob fails rather than repeatedly consuming its whole
 body. Caching uses asynchronous OPFS file publication, Web Locks for
@@ -211,8 +215,44 @@ any time. If storage is unavailable or a demand write fails, the guest can
 still consume verified network blocks. OPFS budget scans and SHA verification
 cost time; no optimal throughput or boot-time gain is claimed yet.
 
-The implementation is page-side HTTP RPC plumbing and is independent of the
-guest filesystem mount layout. It does not cache mutable guest user data.
-A VFS/provider-level working-set prefetch manifest, contiguous multi-block
-range coalescing, pinning across active images, cache management UI and
-service-worker/app-shell offline support are future work.
+### Optional workload profiles and compressed transport
+
+Capture a first-use block trace with `?imageCacheTrace=1`, using the
+storage benchmark harness to save the cache stats. Install a named,
+hash-bound profile into a **copy** of the sidecar:
+
+```sh
+python3 Podish.Browser/scripts/add_image_prefetch_profile.py \
+  /path/to/store/image-cache.json /path/to/results.json gcc-full
+```
+
+Select `?imageCacheProfile=gcc-full` only for a matching workload.
+The scheduler follows its first-use order with an eight-block rolling horizon
+and at most three speculative operations; it does not fetch the full image.
+Profiles can amplify traffic on unrelated programs, so selection is opt-in.
+
+For a bandwidth-limited link, build immutable independently compressed
+blocks (the original TAR and index are kept):
+
+```sh
+python3 Podish.Browser/scripts/build_image_cache_manifest.py \
+  /path/to/store/image.json --gzip-pack
+```
+
+Alternatively set `PODISH_ROOTFS_GZIP_PACK=1` when running
+`build-rootfs.sh` to generate the optional pack alongside a new rootfs.
+
+This creates `packs/<sha256>.gzpack` objects and a matching sidecar.
+Serve the pack as opaque bytes with exact Range responses and no HTTP
+`Content-Encoding`; publish it before the sidecar. The cache verifies the
+decompressed raw bytes and stores them under the original block hashes.
+Raw fallback is retained; `?imageCacheCompression=off` explicitly disables
+pack transport. Regenerating the sidecar removes its optional profiles, so
+install profiles after generating packs.
+
+The implementation is page-side HTTP RPC plumbing, independent of the
+guest filesystem mount layout, and never caches mutable guest user data.
+Contiguous multi-block range coalescing, pinning across active images, cache
+management UI and service-worker/app-shell offline support remain future work.
+See the [I/O experiments and tradeoffs](../docs/browser-image-io-optimization.md)
+for actual guest measurements, limitations, and reproduction.

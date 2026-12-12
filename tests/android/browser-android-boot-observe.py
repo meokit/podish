@@ -214,22 +214,11 @@ WebAssembly.Module = new Proxy(WebAssembly.Module, {
     page.on("pageerror", lambda exc: print("PAGE ERROR", exc, flush=True))
     page.on("dialog", lambda dialog: dialog.accept())
     page.goto(navigation_url)
-    create = page.get_by_role("button", name="Create your first device")
-    start_device = page.get_by_role("button", name="Start device")
-    expect(create.or_(start_device)).to_be_visible()
-    if create.is_visible():
-        create.click()
-        page.get_by_label("Device name").fill("Android 13 software boot")
-        page.get_by_label("Prepared image path").fill(args.image)
-        page.get_by_role("button", name="Save device").click()
-    else:
-        # Never operate on an arbitrary saved or persistent Android data volume.
-        devices = page.evaluate("JSON.parse(localStorage.getItem('podish.android.devices.v1') || '[]')")
-        if (len(devices) != 1 or devices[0]["device"]["name"] != "Android 13 software boot"
-            or devices[0]["device"]["imagePath"] != args.image
-            or devices[0]["device"].get("dataVolumeId") is not None):
-            raise RuntimeError("Profile directory is not this observer's temporary Android device")
-    start_device.click()
+    page.get_by_text("Advanced settings", exact=True).click()
+    page.get_by_label("Prepared image path").fill(args.image)
+    page.get_by_label("Persistent data volume ID").fill("")  # historical temporary boot baseline
+    page.get_by_role("button", name="Start Android", exact=True).click()
+    expect(page.locator(".android-status")).to_be_attached()
     start = time.monotonic()
     if args.profile_host:
         sample_host(0)
@@ -280,7 +269,7 @@ WebAssembly.Module = new Proxy(WebAssembly.Module, {
             next_sample = elapsed + 20
         status = page.locator(".android-status").inner_text()
         if status != previous:
-            print(f"T+{elapsed}s {status}: {page.locator('.android-session-detail').inner_text()}", flush=True)
+            print(f"T+{elapsed}s {status}: {page.locator('.android-session-detail').all_text_contents()}", flush=True)
             previous = status
         if status == "First frame received":
             if first is None:
@@ -315,11 +304,13 @@ WebAssembly.Module = new Proxy(WebAssembly.Module, {
           f"guest_boot_completed_seconds={observed['boot_completed']} "
           f"guest_init_boot_completed_action_seconds={observed['init_boot_completed_action']} "
           f"guest_launcher_displayed_seconds={observed['launcher_displayed']}", flush=True)
-    if status in ("First frame received", "Session started · waiting for display"):
-        page.get_by_role("button", name="Stop session").click()
+    if status in ("First frame received", "Starting Android"):
+        page.get_by_role("button", name="Settings", exact=True).click()
+        page.get_by_role("button", name="Stop Android", exact=True).click()
         expect(page.locator(".android-status")).to_have_text("Stopped", timeout=15000)
         print("STOP", page.locator(".android-session-detail").inner_text(), flush=True)
-    elif status in ("Preparing runtime", "Loading image"):
+    elif status in ("Preparing runtime", "Loading Android"):
+        page.get_by_role("button", name="Settings", exact=True).click()
         page.get_by_role("button", name="Cancel launch").click()
     (args.out / "result.json").write_text(json.dumps({
         "url": navigation_url, "image": args.image,

@@ -123,14 +123,13 @@ public sealed class ContainerEventStore
     {
         _path = path;
         _lockPath = path + ".lock";
-        var dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        if (!File.Exists(path)) File.WriteAllText(path, string.Empty);
     }
 
     public void Append(ContainerEvent evt)
     {
         var json = JsonSerializer.Serialize(evt, PodishJsonContext.Default.ContainerEvent);
+        var dir = Path.GetDirectoryName(_path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         using var fileLock = CooperativeFileLock.Acquire(_lockPath);
         lock (_gate)
         {

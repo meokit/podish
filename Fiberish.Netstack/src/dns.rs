@@ -868,7 +868,7 @@ mod tests {
         (rc == 0).then(|| (buf[..read].to_vec(), remote, port))
     }
 
-    #[cfg(feature = "qualification")]
+    #[cfg(feature = "browser-tailnet")]
     #[test]
     fn namespace_delivers_magic_answers_to_the_guest_socket() {
         let cfg = snapshot();
@@ -927,7 +927,7 @@ mod tests {
         assert_eq!(crate::fiber_netns_destroy(ns), 0);
     }
 
-    #[cfg(feature = "qualification")]
+    #[cfg(feature = "browser-tailnet")]
     #[test]
     fn namespace_forwards_and_rewrites_the_upstream_answer() {
         let cfg = snapshot();
@@ -998,7 +998,7 @@ mod tests {
         assert_eq!(crate::fiber_netns_destroy(ns), 0);
     }
 
-    #[cfg(not(feature = "qualification"))]
+    #[cfg(not(feature = "browser-tailnet"))]
     #[test]
     fn release_build_rejects_tailnet_dns_entry_points() {
         let cfg = snapshot();

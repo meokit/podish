@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail a Release publish that still exports qualification probes or the data plane."""
+"""Fail a Release publish that still exports qualification probes and snapshot relay exports."""
 import argparse
 import sys
 from pathlib import Path
@@ -15,9 +15,6 @@ FORBIDDEN = {
     "RunWireGuardSelfTest",
     "PrepareTailnetDataPlane",
     "PrepareTailnetExitDataPlane",
-    "PrepareLiveTailnetDataPlane",
-    "PollTailnetRelay",
-    "StopTailnetDataPlane",
 }
 
 
@@ -84,7 +81,7 @@ def main():
             print(f"FAIL  {name} exports qualification symbols: {', '.join(leaked)}", file=sys.stderr)
         print("Rebuild without PodishQualificationTools for a Release publish.", file=sys.stderr)
         return 1
-    print(f"OK  {len(modules)} wasm modules export no qualification symbols")
+    print(f"OK  {len(modules)} wasm modules export no forbidden qualification symbols")
     return 0
 
 

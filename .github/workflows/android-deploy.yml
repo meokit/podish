@@ -135,10 +135,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          pack_args=()
+          # Deploy-only retries can use producers predating gzip packs. Use
+          # the uploader and client shipped together by the selected producer.
+          deploy_help="$(python3 Podish.Browser/scripts/deploy_pages.py --help)"
+          if [[ "$deploy_help" == *--android-gzip-pack* ]]; then
+            pack_args+=(--android-gzip-pack)
+          else
+            echo "Selected Browser release predates gzip packs. Deploying its raw image."
+          fi
           python3 Podish.Browser/scripts/deploy_pages.py \
             --project-name andish --r2-bucket "$R2_BUCKET" \
             --publish-dir artifacts/browser-publish/wwwroot \
             --android-release-dir artifacts/andish-images \
+            "${pack_args[@]}" \
             --branch main --commit-hash "$(git rev-parse HEAD)" --keep-staging
 
       - name: Ensure the production custom domain is attached
@@ -157,4 +167,5 @@ jobs:
       - name: Validate production custom domain and image range serving
         run: |
           python3 .andish-deployment-gate/Podish.Browser/scripts/check_andish_deployment.py https://andish.meokit.com \
-            --expected-image Podish.Browser/cloudflare-pages/.dist/android/image.json --wait-seconds 600
+            --expected-image Podish.Browser/cloudflare-pages/.dist/android/image.json \
+            --expected-cache Podish.Browser/cloudflare-pages/.dist/android/image-cache.json --wait-seconds 600

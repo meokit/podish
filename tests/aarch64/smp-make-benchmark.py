@@ -96,6 +96,7 @@ export TMPDIR="$tmp_base"
     ]
     before = host_cpu_start()
     started = time.monotonic()
+    env = dict(env, PODISH_PREFIX=str(args.store.resolve() / ".fiberpod"))
     with subprocess.Popen(command, cwd=args.store, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, encoding="utf-8", errors="replace") as process:
         try:

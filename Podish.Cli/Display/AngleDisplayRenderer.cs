@@ -57,6 +57,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
     private DisplaySize _size;
     private DisplaySize _logicalSize;
     private DisplaySize _previewSize;
+    private bool _aspectFitPreview;
     private ILogger? _logger;
     private int _viewport, _destination, _mode, _color, _titleColor, _chrome;
     private int _textureOrigin, _textureBasis;
@@ -65,7 +66,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
     internal KmsEglOutput? GuestTextures { get; private set; }
 
     internal static AngleDisplayRenderer Create(KmsEglWindow window, VirtualDrmScanout scanout, DisplaySize logicalSize, bool enableGles,
-        ILogger logger)
+        ILogger logger, bool aspectFitPreview = false)
     {
         var selection = HostGlLibrary.ResolveSelection(null);
         var angle = HostGlLibrary.Acquire(selection, window, hardwareCompositor: true);
@@ -73,6 +74,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
         try
         {
             renderer = new AngleDisplayRenderer(angle, window);
+            renderer._aspectFitPreview = aspectFitPreview;
             renderer.Initialize(scanout, logicalSize, enableGles, logger);
             return renderer;
         }
@@ -174,7 +176,13 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
         BindScanout((ScanoutBuffer)buffer);
         _glViewport(0, 0, _size.Width, _size.Height);
         _glUniform2f(_viewport, _size.Width, _size.Height);
-        Draw(3, new DisplayRect(0, 0, _size.Width, _size.Height));
+        if (_aspectFitPreview)
+        {
+            _glClearColor(0, 0, 0, 1);
+            _glClear(ColorBufferBit);
+        }
+        else
+            Draw(3, new DisplayRect(0, 0, _size.Width, _size.Height));
     }
 
     internal void EndScene()
@@ -205,10 +213,18 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
 
         BindScanout(scanout);
         _glBindFramebuffer(DrawFramebuffer, 0);
-        // Avoid filtering when the preview matches scanout within native window-size rounding.
-        uint filter = Math.Abs(width - _size.Width) <= 1 && Math.Abs(height - _size.Height) <= 1
+        var destination = _aspectFitPreview ? _logicalSize.FitInside(previewSize) : new DisplayRect(0, 0, width, height);
+        // Avoid filtering when the fitted preview matches scanout within rounding.
+        uint filter = Math.Abs(destination.Width - _size.Width) <= 1 && Math.Abs(destination.Height - _size.Height) <= 1
             ? 0x2600u /* GL_NEAREST */ : 0x2601u /* GL_LINEAR */;
-        _glBlitFramebuffer(0, 0, _size.Width, _size.Height, 0, 0, width, height, ColorBufferBit, filter);
+        if (_aspectFitPreview)
+        {
+            _glClearColor(0, 0, 0, 1);
+            _glClear(ColorBufferBit);
+        }
+        // glBlitFramebuffer uses a bottom-left origin.
+        _glBlitFramebuffer(0, 0, _size.Width, _size.Height, destination.X, height - destination.Y - destination.Height,
+            destination.X + destination.Width, height - destination.Y, ColorBufferBit, filter);
         CheckGl("blit the virtual KMS framebuffer");
         var reserved = _nextPhysicalBatch is { Frames.Count: > 0 } ? _physicalFeedback?.Reserve() : null;
         RequireEgl(_angle.SwapBuffers(_angle.Display, _surface) != 0, "present the virtual KMS flip");

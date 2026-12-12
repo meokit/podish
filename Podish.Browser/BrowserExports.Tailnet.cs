@@ -53,7 +53,6 @@ public static partial class BrowserExports
         catch { return false; }
     }
 
-#if PODISH_QUALIFICATION
     // Strict, outbound-only, live authorization path. Retain the same control
     // handle throughout relay preflight and guest execution.
     [JSExport]
@@ -77,16 +76,22 @@ public static partial class BrowserExports
             _tailnetLive = _tailnetHandle != 0;
             _tailnetFailed = false;
             _tailnetNextLog = 0;
-            return _tailnetLive;
+            if (!_tailnetLive) return false;
+            BrowserSabInterop.ResetTailnetTransport(relay: true);
+            return true;
         }
-        catch { return false; }
+        catch
+        {
+            StopTailnetDataPlane();
+            return false;
+        }
     }
 
     private static int FailLiveTailnet()
     {
         NetstackNative.TailnetRevoke(_tailnetHandle);
-        BrowserSabInterop.DerpRevoke();
         _tailnetFailed = true;
+        BrowserSabInterop.DerpRevoke();
         return -2;
     }
 
@@ -104,12 +109,10 @@ public static partial class BrowserExports
         }
         return NetstackNative.ControlLiveStatus(_controlHandle);
     }
-#endif
 
     private static unsafe int StepTailnet(ulong netns)
     {
         if (_tailnetHandle == 0 || _tailnetFailed) return -1;
-#if PODISH_QUALIFICATION
         if (_tailnetLive)
         {
             int live = PumpLiveControl();
@@ -117,16 +120,13 @@ public static partial class BrowserExports
             if (live == 0) return 0; // partial map/control frame, wait for completion
             if (live == 2) return 1; // input budget exhausted, pump again before forwarding
         }
-#endif
         fixed (byte* p = TailnetInput, q = TailnetOutput)
         {
             int read = BrowserSabInterop.DerpRxIntoMemory((nint)p, TailnetInput.Length);
             int writable = BrowserSabInterop.DerpTxWritable();
             if (read < 0 || writable < 0)
             {
-#if PODISH_QUALIFICATION
                 if (_tailnetLive) return FailLiveTailnet();
-#endif
                 return -1;
             }
             int rc = NetstackNative.TailnetStep(_tailnetHandle, netns, BrowserSabInterop.DerpStatus(),
@@ -134,21 +134,14 @@ public static partial class BrowserExports
                 (nuint)Math.Min(writable, TailnetOutput.Length), out nuint written);
             if (written > 0 && BrowserSabInterop.DerpTxFromMemory((nint)q, (int)written) != (int)written)
             {
-#if PODISH_QUALIFICATION
                 if (_tailnetLive) return FailLiveTailnet();
-#endif
                 return -2;
             }
-#if PODISH_QUALIFICATION
-            if (rc < 0 && _tailnetLive) BrowserSabInterop.DerpRevoke();
-#endif
+            if (rc < 0 && _tailnetLive) return FailLiveTailnet();
             return rc;
         }
     }
 
-    // Not a JS export: PollTailnetRelay already returns these stats, and keeping
-    // the name out of the export table lets the Release scan prove the data plane
-    // is absent without a false positive from guest-path logging.
     internal static unsafe string CopyTailnetStats()
     {
         if (_tailnetHandle == 0) return "{\"ready\":false,\"error\":\"no relay\"}";
@@ -163,9 +156,7 @@ public static partial class BrowserExports
 
     // Preflight only: no guest loop is running. The later guest uses exactly
     // the same bounded StepTailnet in the scheduler's park/poll hook.
-#if PODISH_QUALIFICATION
     [JSExport]
-#endif
     public static string PollTailnetRelay(int waitMs)
     {
         if (waitMs is < 0 or > 250) return "{\"ready\":false,\"error\":\"invalid wait\"}";
@@ -179,26 +170,11 @@ public static partial class BrowserExports
         return CopyTailnetStats();
     }
 
-    private static void StopGuestOnLiveRevocation()
-    {
-        if (!_tailnetLive) return;
-        // Stop the guest rather than leave established sockets on a
-        // permanently revoked namespace. No host-network fallback.
-        var session = GetSession();
-        if (session != null && !session.StopRequested)
-        {
-            session.StopRequested = true;
-            session.Session.ForceStop();
-        }
-    }
-
     private static bool ServiceTailnetGuest(LoopbackNetNamespace ns)
     {
-        if (_tailnetFailed)
-        {
-            StopGuestOnLiveRevocation();
-            return false; // never fall back to reflector or host sockets
-        }
+        if (_tailnetHandle == 0 || _tailnetFailed)
+            return DrainDisconnectedTunnel(ns);
+
         int rc = StepTailnet(ns.Handle);
         long now = Environment.TickCount64;
         if (rc < 0 || now >= _tailnetNextLog)
@@ -207,19 +183,32 @@ public static partial class BrowserExports
                 "TAILNET_STATS " + CopyTailnetStats());
             _tailnetNextLog = now + 1000;
         }
-        if (rc < 0)
-        {
-            _tailnetFailed = true;
-            StopGuestOnLiveRevocation();
-        }
+        if (rc < 0) _tailnetFailed = true;
         if (rc > 0) ns.NudgeWaitPumps();
         return rc > 0;
     }
 
-    // Called only after the guest exits, or after failed preflight.
-#if PODISH_QUALIFICATION
+    // Keep the network namespace alive and discard outbound packets while
+    // disconnected. A later relay must start with an empty IP queue.
+    private static unsafe bool DrainDisconnectedTunnel(LoopbackNetNamespace ns)
+    {
+        if (NetstackNative.Poll(ns.Handle, Environment.TickCount64, out _) != 0)
+            return false;
+        bool progress = false;
+        fixed (byte* packet = TailnetInput)
+        {
+            for (int i = 0; i < BrowserSabInterop.TunnelSlotCount; i++)
+            {
+                if (NetstackNative.TunnelTx(ns.Handle, packet, BrowserSabInterop.TunnelPacketCapacity, out _) != 1)
+                    break;
+                progress = true;
+            }
+        }
+        if (progress) ns.NudgeWaitPumps();
+        return progress;
+    }
+
     [JSExport]
-#endif
     public static void StopTailnetDataPlane()
     {
         if (_tailnetHandle == 0) return;

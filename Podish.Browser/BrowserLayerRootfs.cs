@@ -14,7 +14,7 @@ internal static class BrowserLayerRootfs
 {
     private const int MinimumReadAheadBytes = 128 * 1024;
 
-    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1, bool readOnlyRoot = false, bool androidBootStorage = false, int? androidHwTimeoutMultiplier = null, bool requireSoftwareHwc = false)
+    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1, bool readOnlyRoot = false, bool androidBootStorage = false, int? androidHwTimeoutMultiplier = null, bool requireSoftwareHwc = false, bool hostNavigation = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imageJsonUrl);
 
@@ -45,7 +45,7 @@ internal static class BrowserLayerRootfs
             AndroidBootStorage.PrepareIndex(mergedIndex);
         var contentProvider = new BrowserHttpLayerContentProvider(digestToBlobUrl, timeoutMs);
         if (androidHwTimeoutMultiplier is int multiplier)
-            AndroidBrowserBootProperties.ApplyTimeoutMultiplier(mergedIndex, contentProvider, multiplier);
+            AndroidBrowserBootProperties.ApplyTimeoutMultiplier(mergedIndex, contentProvider, multiplier, hostNavigation);
         return runtime =>
         {
             var devices = runtime.DeviceNumbers;

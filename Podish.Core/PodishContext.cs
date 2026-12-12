@@ -22,6 +22,9 @@ public sealed class PodishRunSpec
     public string? Hostname { get; init; }
     public bool AutoRemove { get; init; }
     public NetworkMode NetworkMode { get; init; } = NetworkMode.Host;
+    public bool Tailscale { get; init; }
+    [JsonIgnore]
+    public Action<string>? TailscaleAuthorization { get; init; }
     public string? Image { get; init; }
     public string? ImagePlatform { get; init; }
     public string? Rootfs { get; init; }
@@ -526,6 +529,8 @@ public sealed class PodishContext : IDisposable
             Hostname = spec.Hostname,
             AutoRemove = spec.AutoRemove,
             NetworkMode = spec.NetworkMode,
+            Tailscale = spec.Tailscale,
+            TailscaleAuthorization = spec.TailscaleAuthorization,
             Image = spec.Image,
             ImagePlatform = spec.ImagePlatform,
             Rootfs = rootfsName,
@@ -660,6 +665,8 @@ public sealed class PodishContext : IDisposable
             Strace = effectiveSpec.Strace,
             UseOverlay = !useRootfs && rootFileSystemFactory == null,
             NetworkMode = effectiveSpec.NetworkMode,
+            Tailscale = effectiveSpec.Tailscale,
+            TailscaleAuthorization = effectiveSpec.TailscaleAuthorization,
             Hostname = effectiveSpec.Hostname ?? effectiveSpec.Name ?? containerId,
             ContainerName = effectiveSpec.Name,
             ContainerId = containerId,

@@ -238,6 +238,7 @@ class BackendRoutingTests(unittest.TestCase):
 
         with patch.object(sys, "argv", argv), patch.object(run, "execute", side_effect=fake_execute), \
                 patch.object(run.subprocess, "check_output", side_effect=fake_git_output), \
+                patch.object(run.platform, "platform", return_value="test-host"), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             return run.main()
 
@@ -296,6 +297,9 @@ class BackendRoutingTests(unittest.TestCase):
         for option in ("--rm", "--init", "--strace", "--log-file"):
             self.assertIn(option, command)
         self.assertIn("TMPDIR=/tmp", command)
+        image = self.commands[0][0][-1]
+        self.assertEqual(command[-2], image)
+        self.assertLess(command.index("TMPDIR=/tmp"), command.index(image))
         self.assertTrue(command[-1].endswith("/mmap01"))
 
 

@@ -110,7 +110,7 @@ def podish_build(args, fixture, jobs, label, trace=False):
     ]
     if trace:
         command.append("trace")
-    environment = os.environ.copy()
+    environment = dict(os.environ, PODISH_PREFIX=str(args.store / ".fiberpod"))
     for flag in ("FIBERCPU_ARM_JIT_TRACE", "PODISH_QUIESCENCE_TRACE"):
         environment.pop(flag, None)
     cpu_begin = cpu_seconds()

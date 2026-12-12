@@ -19,7 +19,7 @@ export TMPDIR="$scratch/tmp" ZIG_GLOBAL_CACHE_DIR="$scratch/zig-global-cache" ZI
     -I"$repo/tests/android" -I"$repo/graphics/guest/include" -I"$reference" \
     -DASTC_BROWSER -DASTC_REFERENCE "$here/native-astc.c" -o "$scratch/root/init"
 tar -C "$scratch/root" --format ustar -cf "$scratch/root.tar" init
-(cd "$scratch"; "${DOTNET:-dotnet}" "$cli" import "$scratch/root.tar" "localhost/astc-ldr:probe")
+(cd "$scratch"; "${DOTNET:-dotnet}" "$cli" --root "$scratch/.fiberpod" import "$scratch/root.tar" "localhost/astc-ldr:probe")
 if [[ "$(uname -s)" = Darwin ]]; then cp -cR "$wwwroot" "$scratch/wwwroot"; else cp -R "$wwwroot" "$scratch/wwwroot"; fi
 mkdir -p "$scratch/wwwroot/angle-webgpu"
 for file in angle-webgpu.mjs angle-webgpu.wasm gles-commands.mjs; do

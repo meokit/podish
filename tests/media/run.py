@@ -82,7 +82,7 @@ def main():
     command = [shutil.which(args.dotnet) or args.dotnet, str(cli)] if cli.suffix == ".dll" else [str(cli)]
     with tempfile.TemporaryDirectory(prefix="podish-media-") as work:
         def invoke(arguments, timeout):
-            return subprocess.run(command + arguments, cwd=work, env=env, stdin=subprocess.DEVNULL,
+            return subprocess.run(command + ["--root", str(Path(work) / "store"), *arguments], cwd=work, env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
 
         rootfs = args.stk_rootfs.resolve() if args.stk_rootfs else fixture / "rootfs.tar"
