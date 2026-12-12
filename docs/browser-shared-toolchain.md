@@ -102,13 +102,13 @@ binary is a CI dependency.
 ## ABI and real guest gates
 
 The ABI audit is read-only and fail-closed. It checks the exact logical
-inventory of **37** fingerprinted Wasm modules, not a subset of modules
-found to be shared. All must import one wasm32 shared memory (flags 3,
+inventory of fingerprinted Wasm modules recorded in `audit_shared_browser.py`.
+All must import one wasm32 shared memory (flags 3,
 maximum 65536 pages); the runtime owns env.memory with initial 8192 pages,
 and all WebCIL/R2R modules import webcil.memory with compatible minima.
 Duplicates, missing/extra/nested modules, mismatched memories and orphan or
 inconsistent gzip/Brotli Wasm variants are rejected. The independent ANGLE
-Wasm defines its own private memory and is not counted among the 37.
+Wasm defines its own private memory and is counted separately.
 The JSON report records file SHA-256 and memory metadata. It is not a
 signature or full runtime correctness proof.
 
