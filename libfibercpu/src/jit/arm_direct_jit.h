@@ -9,6 +9,7 @@ namespace fiberish::aarch64::detail {
 extern "C" FIBERCPU_AARCH64_HANDLER_ABI int64_t FiberArmJitLeave(A64_HANDLER_PARAMS);
 #if FIBERCPU_AARCH64_WASM_JIT
 FIBERCPU_AARCH64_HANDLER_ABI int64_t ArmWasmJitBranchIndirect(A64_HANDLER_PARAMS);
+FIBERCPU_AARCH64_HANDLER_ABI int64_t ArmWasmJitBranchDirect(A64_HANDLER_PARAMS);
 #endif
 }  // namespace fiberish::aarch64::detail
 
@@ -23,6 +24,8 @@ void ObserveArmDirectHotBlock(EmuState& state, aarch64::detail::BasicBlock& bloc
 void PublishArmDirectBlocks(EmuState& state);
 #endif
 #if FIBERCPU_AARCH64_WASM_JIT
+void ArmWasmJitPoll();
+bool ArmWasmJitNeedsEventLoop();
 void ArmWasmJitOnBlockInvalidate(aarch64::detail::BasicBlock& block);
 #if FIBERCPU_AARCH64_HOT_PROFILE
 std::string ArmWasmGlobalProfile();

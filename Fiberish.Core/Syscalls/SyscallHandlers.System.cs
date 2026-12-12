@@ -889,7 +889,7 @@ public partial class SyscallManager
         return 0;
     }
 
-    private async ValueTask<int> SysPrctl(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+    private async ValueTask<int> SysPrctl(Engine engine, uint a1, ulong a2, ulong a3, ulong a4, ulong a5, uint a6)
     {
         if (engine.Owner is not FiberTask task) return -(int)Errno.EPERM;
 
@@ -1026,6 +1026,21 @@ public partial class SyscallManager
             case LinuxConstants.PR_GET_SPECULATION_CTRL:
                 return -(int)Errno.EINVAL;
 
+            case LinuxConstants.PR_SET_VMA:
+                return SetAnonymousVmaName(engine, a2, a3, a4, a5);
+
+            case LinuxConstants.PR_SET_TAGGED_ADDR_CTRL:
+            case LinuxConstants.PR_GET_TAGGED_ADDR_CTRL:
+                // The emulator does not implement the arm64 tagged-address ABI
+                // or MTE. Keep Linux's unsupported-feature result so Android
+                // falls back to untagged pointers, without logging a known probe.
+                return -(int)Errno.EINVAL;
+
+            case LinuxConstants.PR_SET_PTRACER:
+                // There is no Yama LSM. Do not change the existing ptrace
+                // authorization rules or claim to have installed an exception.
+                return -(int)Errno.EINVAL;
+
             case LinuxConstants.PR_GET_KEEPCAPS:
                 return task.Process.KeepCapabilities ? 1 : 0;
 
@@ -1060,6 +1075,33 @@ public partial class SyscallManager
                 LogUnhandledPrctlOption(option);
                 return -(int)Errno.EINVAL;
         }
+    }
+
+    private int SetAnonymousVmaName(Engine engine, ulong attr, ulong addr, ulong length, ulong nameAddress)
+    {
+        const ulong pageMask = LinuxConstants.PageSize - 1;
+        if (attr != LinuxConstants.PR_SET_VMA_ANON_NAME || (addr & pageMask) != 0 ||
+            length > ulong.MaxValue - pageMask)
+            return -(int)Errno.EINVAL;
+        length = (length + pageMask) & ~pageMask;
+        if (length > ulong.MaxValue - addr) return -(int)Errno.EINVAL;
+
+        string? name = null;
+        if (nameAddress != 0)
+        {
+            Span<byte> buffer = stackalloc byte[80];
+            if (!ReadNullTerminatedUserBytes(nameAddress, buffer, out var size, out var terminated))
+                return -(int)Errno.EFAULT;
+            if (!terminated) return -(int)Errno.EINVAL;
+            foreach (var ch in buffer[..size])
+                if (ch < 0x20 || ch > 0x7e || ch is (byte)'[' or (byte)']' or (byte)'\\' or (byte)'$' or (byte)'`')
+                    return -(int)Errno.EINVAL;
+            name = Encoding.ASCII.GetString(buffer[..size]);
+        }
+
+        if (length == 0) return 0;
+        if (addr + length > Mem.GetTaskSize(engine)) return -(int)Errno.ENOMEM;
+        return Mem.SetAnonymousVmaName(addr, length, name);
     }
 
     private async ValueTask<int> SysMembarrier(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,

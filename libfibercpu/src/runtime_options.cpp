@@ -81,11 +81,27 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
 
     // Keep only the final value of each key before validating values. This is
     // also how a start-time value overrides an option saved by run.
-    enum Key { BlockSize, ArenaSize, Mode, Threshold, Workers, ProfilePath, ProfileSamePage, ArmProfilePath, Count };
+    enum Key {
+        BlockSize,
+        GlobalBlockSize,
+        ArenaSize,
+        Mode,
+        Threshold,
+        WasmBatch,
+        WasmBatchSlots,
+        Workers,
+        ProfilePath,
+        ProfileSamePage,
+        ArmProfilePath,
+        Count
+    };
     constexpr std::string_view names[] = {
-        "BlockCacheSize",          "JitArenaSize",       "JitMode",
-        "JitHotThreshold",         "JitWorkers",         "WeightedProfilePath",
-        "WeightedProfileSamePage", "AArch64ProfilePath",
+        "BlockCacheSize",      "GlobalBlockCacheSize",
+        "JitArenaSize",        "JitMode",
+        "JitHotThreshold",     "WasmJitBatch",
+        "WasmJitBatchSlots",   "JitWorkers",
+        "WeightedProfilePath", "WeightedProfileSamePage",
+        "AArch64ProfilePath",
     };
     static_assert(std::size(names) == Count);
     std::optional<std::string_view> values[Count];
@@ -119,6 +135,12 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
     size_t arena_bytes = 0;
     if (values[BlockSize] && !ReadSize(*values[BlockSize], options->block_cache_bytes))
         return fail("BlockCacheSize requires a positive size in bytes, optionally suffixed with k, m or g");
+    size_t global_block_bytes = 0;
+    if (values[GlobalBlockSize]) {
+        if (!ReadSize(*values[GlobalBlockSize], global_block_bytes))
+            return fail("GlobalBlockCacheSize requires a positive size in bytes, optionally suffixed with k, m or g");
+        options->global_block_cache = std::make_shared<GlobalBlockCacheBudget>(global_block_bytes);
+    }
     if (values[ArenaSize] && !ReadSize(*values[ArenaSize], arena_bytes))
         return fail("JitArenaSize requires a positive size in bytes, optionally suffixed with k, m or g");
     if (values[Mode]) {
@@ -139,6 +161,22 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
         if (!ReadNumber(*values[Threshold], threshold) || !threshold)
             return fail("JitHotThreshold requires an integer in 1..65535");
         options->hot_threshold = threshold;
+    }
+    if (values[WasmBatch]) {
+        const auto value = *values[WasmBatch];
+        if (value != "0" && value != "1") return fail("WasmJitBatch requires 0 or 1");
+#if FIBERCPU_AARCH64_WASM_JIT
+        options->wasm_jit_batch = value == "1";
+#else
+        if (value == "1") return fail("WasmJitBatch requires the AArch64 Wasm JIT");
+#endif
+    }
+    if (values[WasmBatchSlots]) {
+        uint32_t slots = 0;
+        if (!ReadNumber(*values[WasmBatchSlots], slots) || slots < 256 || slots > 32768)
+            return fail("WasmJitBatchSlots requires an integer in 256..32768");
+        if (!options->wasm_jit_batch) return fail("WasmJitBatchSlots requires WasmJitBatch=1");
+        options->wasm_jit_batch_slots = slots;
     }
     if (values[ProfilePath] && values[ProfilePath]->empty()) values[ProfilePath].reset();
     if (values[ProfilePath]) {
@@ -201,4 +239,17 @@ void X86_DestroyRun(X86_RunContext* run) {
     if (run && run->options->native_jit) run->options->native_jit->Stop();
 #endif
     delete run;
+}
+
+int X86_GetRunBlockCacheBudget(const X86_RunContext* run, uint64_t* used, uint64_t* limit, uint64_t* pressure,
+                               int take_pressure) {
+    if (!used || !limit || !pressure) return 0;
+    *used = *limit = *pressure = 0;
+    if (!run || !run->options || !run->options->global_block_cache) return 0;
+    const auto& budget = *run->options->global_block_cache;
+    *limit = budget.limit;
+    *used = budget.used.load(std::memory_order_relaxed);
+    *pressure = take_pressure ? run->options->global_block_cache->pressure_bytes.exchange(0, std::memory_order_relaxed)
+                              : budget.pressure_bytes.load(std::memory_order_relaxed);
+    return 1;
 }

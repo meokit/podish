@@ -1,5 +1,8 @@
 # Android 13 browser software boot: scheduler and service profiling
 
+The 2026-12-11 grouped-JIT and shared Worker control follow-up is documented in
+[Browser AArch64 grouped JIT and shared host control](browser-android-jit-worker.md).
+
 This is a diagnostic follow-up to [the blocking I/O fix](browser-blocking-io.md). See the [bounded final boot follow-up](browser-android-final-boot.md) for real property completion after the 540-second reference window.
 It does **not** equate a Wayland frame or boot animation with a booted Android
 system. Completion requires an actual guest `getprop sys.boot_completed`

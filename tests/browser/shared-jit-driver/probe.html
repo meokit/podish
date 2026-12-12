@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>Shared JIT compiler qualification</title>
+<pre id="result">running</pre>
+<script type="module">
+    const worker = new Worker('./probe-worker.mjs', {type: 'module'});
+    const finish = data => {
+        globalThis.probeResult = data;
+        document.getElementById('result').textContent = JSON.stringify(data);
+    };
+    worker.onmessage = ({data}) => finish(data);
+    worker.onerror = e => finish({ok:false, error:e.message});
+</script>

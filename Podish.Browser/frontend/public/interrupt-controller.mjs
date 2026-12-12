@@ -16,8 +16,27 @@ export const IRQ_DERP = 1 << 10 // host -> worker: transport status / ingress / 
 export const IRQ_DERP_OUTPUT = 1 << 11 // worker -> host: stream egress
 export const IRQ_CONTROL = 1 << 12 // host -> worker: control transport status / ingress / space
 export const IRQ_CONTROL_OUTPUT = 1 << 13 // worker -> host: control stream egress
+export const IRQ_JIT_READY = 1 << 14 // compiler -> owner: a module receipt is queued
+
+// Shared native control ABI: first two words retain the ordinary IRQ layout.
+export const HOST_CONTROL_WORDS = 5
+export const HOST_JIT_READY_INDEX = 2
+export const HOST_JIT_RECEIVED_INDEX = 3
+export const HOST_JIT_ACTIVE_INDEX = 4
 
 const WAIT_SLICE_MS = 100
+
+// A committed status survives a missed notification. Preserve the caller's deadline.
+export function waitForSharedStatus(state, index, expected, timeoutMs = -1) {
+    const deadline = timeoutMs < 0 ? Infinity : performance.now() + timeoutMs
+    while (Atomics.load(state, index) === expected) {
+        const remaining = deadline - performance.now()
+        if (remaining <= 0)
+            break
+        Atomics.wait(state, index, expected, Math.min(remaining, WAIT_SLICE_MS))
+    }
+    return Atomics.load(state, index)
+}
 
 export function createInterruptControllerStorage() {
     const buffer = new SharedArrayBuffer(IRQ_I32_COUNT * 4)
@@ -27,8 +46,19 @@ export function createInterruptControllerStorage() {
     return buffer
 }
 
-export function attachInterruptController(buffer) {
-    const i32 = new Int32Array(buffer, 0, IRQ_I32_COUNT)
+export function isInterruptControllerStorage(storage) {
+    if (storage instanceof SharedArrayBuffer) return storage.byteLength === IRQ_I32_COUNT * 4
+    const buffer = storage?.buffer
+    const byteOffset = storage?.byteOffset
+    return buffer instanceof SharedArrayBuffer && Number.isSafeInteger(byteOffset) &&
+        byteOffset >= 0 && byteOffset % 4 === 0 && byteOffset + IRQ_I32_COUNT * 4 <= buffer.byteLength
+}
+
+export function attachInterruptController(storage) {
+    if (!isInterruptControllerStorage(storage)) throw new TypeError('Invalid IRQ storage')
+    const buffer = storage instanceof SharedArrayBuffer ? storage : storage.buffer
+    const byteOffset = storage instanceof SharedArrayBuffer ? 0 : storage.byteOffset
+    const i32 = new Int32Array(buffer, byteOffset, IRQ_I32_COUNT)
 
     function signal(bits) {
         if (!bits)
@@ -127,6 +157,8 @@ export function attachInterruptController(buffer) {
 
     return {
         buffer,
+        byteOffset,
+        storage,
         signal,
         take,
         consume,

@@ -389,6 +389,11 @@ public static class LinuxConstants
     public const int PR_GET_THP_DISABLE = 42;
     public const int PR_CAP_AMBIENT = 47;
     public const int PR_GET_SPECULATION_CTRL = 52;
+    public const int PR_SET_TAGGED_ADDR_CTRL = 55;
+    public const int PR_GET_TAGGED_ADDR_CTRL = 56;
+    public const int PR_SET_VMA = 0x53564d41;
+    public const int PR_SET_VMA_ANON_NAME = 0;
+    public const int PR_SET_PTRACER = 0x59616d61;
     public const int PR_TSC_ENABLE = 1;
     public const int PR_TSC_SIGSEGV = 2;
 

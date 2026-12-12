@@ -56,7 +56,7 @@ Older sidecars and missing sidecars still work.
 | `imageCache=off` | Original range path, no prepared-image cache |
 | `imageIo=baseline` | Original serial OPFS lookup/verification strategy, without a workload profile; raw transport can be selected independently |
 | `imageIo=parallel` (default) | Memory LRU, bounded ahead-of-demand index reads, and parallel blocks within the requested byte range |
-| `imageCacheMemoryMiB=0..32` | Session payload-byte budget, default 32 MiB; separate from persistent cache quota |
+| `imageCacheRamMiB=0..1024` | Session payload-byte budget, default 128 MiB; separate from persistent cache quota |
 | `imageCacheTrace=1` | Bounded first-use trace (up to 2,048 distinct block addresses), opt-in local diagnostics |
 | `imageCacheProfile=gcc-full` | Opt-in named block profile bound to the sidecar, not a default boot workload |
 | `imageCacheCompression=off` | Force original raw TAR transport even with a packed sidecar |
@@ -301,8 +301,7 @@ for 1 MiB). Configs have a tie at 512 KiB and 1 MiB (2.925 s), Python
 prefers 512 KiB by only 25 ms. Thus retain the compatible 1 MiB granularity
 for now rather than increasing transfer amplification globally.
 The same model gives GCC repeat OPFS-read payload 615 / 180 / 92 / 16 MiB
-for 0 / 8 / 16 / 32 MiB RAM at 1 MiB blocks. This motivates the default
-32 MiB tier and a lower-memory override.
+for 0 / 8 / 16 / 32 MiB RAM at 1 MiB blocks. These benchmarks used a 32 MiB tier. Android startup profiling later selected a 128 MiB default.
 
 The actual guest budget sensitivity (separate serial invocations, raw
 parallel, unlimited bandwidth, 100 ms/request, one cold/warm pair each)

@@ -72,7 +72,7 @@ public partial class KernelScheduler
                 if (_cooperativeHostOperations == 0) break;
                 _isInsideRunLoop = false;
                 if (!HasPendingHostCallbackWork)
-                    BrowserSchedulerHostBridge.WaitForEvent(_synchronousHostWaitMs);
+                    BrowserSchedulerHostBridge.WaitForEvent(_synchronousHostWaitMs, "host-drain");
             }
         }
         finally { SynchronizationContext.SetSynchronizationContext(previous); }
@@ -82,7 +82,10 @@ public partial class KernelScheduler
         if (_configuredBrowserShutdown == null)
             throw new InvalidOperationException("No configured browser run.");
         _synchronousBrowserHostRun = true;
-        try { Run(); }
+        try
+        {
+            await RunBrowserAsync();
+        }
         finally
         {
             try { DrainSynchronousHostReplies(); }

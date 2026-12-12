@@ -1,4 +1,5 @@
 import {attachQueue,} from './sab-ring.mjs';
+import {createJitCompiler} from './jit-compiler-client.mjs';
 import {attachTunnelRing, attachTunnelControl} from './tunnel-sab.mjs';
 import {attachDerpStorage, DERP_CLOSED} from './derp-sab.mjs';
 import {attachControlStorage} from './control-sab.mjs';
@@ -7,6 +8,7 @@ import {submitAngleResidentUpload, pollAngleResidentUpload, submitAngleReadback,
 import {residentUploadWaitUs} from './resident-upload-source.mjs';
 import {
     attachInterruptController,
+    HOST_CONTROL_WORDS,
     IRQ_INPUT_READY,
     IRQ_HTTP_RPC,
     IRQ_LOG_READY,
@@ -28,6 +30,9 @@ let browserExportsPromise = null;
 let runtimeInstance = null;
 let sidecarQueues = null;
 let interruptController = null;
+let sharedHostControl = null;
+let jitCompilerPromise = null;
+let sessionRun = null;
 let timerControl = null;
 let httpRpc = null;
 let tunnel = null;
@@ -35,7 +40,8 @@ let derp = null;
 let controlStream = null;
 let liveDerp = null;
 let desktopFrameInFlight = null;
-let desktopGpuCanvas = null;
+let desktopGpuTarget = null;
+let desktopGpuReady = false;
 
 const BROWSER_ASSEMBLY_NAME = 'Podish.Browser';
 const SAB_PACKET_BUFFER_SIZE = 64 * 1024;
@@ -106,6 +112,46 @@ function writePacketIntoMemory(packet, ptr, maxBytes = 0) {
     if (payloadLength > 0)
         runtimeInstance.Module.HEAPU8.set(payload.subarray(0, payloadLength), base + 8);
     return totalLength;
+}
+
+const schedulerSliceMs = 8;
+const sliceCompleted = 0;
+const sliceYield = 1;
+const sliceJitReceipt = 2;
+
+export async function runSchedulerSlices() {
+    // Awaiting the exports lets the managed session setup unwind before
+    // the first synchronous export is called.
+    const browser = await getBrowserExports();
+    const hostScheduler = globalThis.scheduler;
+    const channel = typeof hostScheduler?.yield === 'function' ? null : new MessageChannel();
+    const yieldWorker = channel
+        ? () => new Promise(resolve => {
+            channel.port1.onmessage = () => resolve();
+            channel.port2.postMessage(null);
+        })
+        : () => hostScheduler.yield();
+
+    try {
+        for (;;) {
+            const result = browser.RunSchedulerSlice(schedulerSliceMs);
+            switch (result) {
+                case sliceCompleted:
+                    return;
+                case sliceYield:
+                    await yieldWorker();
+                    break;
+                case sliceJitReceipt:
+                    await (globalThis.__podishJitCompiler?.waitForReceipt() ?? yieldWorker());
+                    break;
+                default:
+                    throw new Error(`Invalid Browser scheduler slice result: ${result}`);
+            }
+        }
+    } finally {
+        channel?.port1.close();
+        channel?.port2.close();
+    }
 }
 
 export function signalInterrupt(bits) {
@@ -420,7 +466,7 @@ async function getBrowserExports() {
                 const waitUs = residentUploadWaitUs(length, options.get('uploadWaitUs'));
                 return submitAngleResidentUpload(op, context, draw, read,
                     new Uint32Array(heap.buffer, argsOffset, GlesWords), heap,
-                    new Uint32Array(heap.buffer, offset, count * 2), length, interruptController?.buffer, waitUs,
+                    new Uint32Array(heap.buffer, offset, count * 2), length, interruptController?.storage, waitUs,
                     options.get('uploadTrace') === '1');
             },
             submitAngleReadback: (op, context, draw, read, args, payload, length) => {
@@ -431,7 +477,7 @@ async function getBrowserExports() {
                     at > heap.length || length > heap.length - at) return -22;
                 return submitAngleReadback(op, context, draw, read,
                     new Uint32Array(heap.buffer, argsAt, GlesWords), heap.subarray(at, at + length),
-                    interruptController?.buffer, new URL(self.location.href).searchParams.get('uploadTrace') === '1');
+                    interruptController?.storage, new URL(self.location.href).searchParams.get('uploadTrace') === '1');
             },
             pollAngleReadback,
             decideAngleReadback: (token, segments, count) => {
@@ -451,6 +497,7 @@ async function getBrowserExports() {
             },
             pollAngleResidentUpload,
             signalInterrupt,
+            runSchedulerSlices,
             requestTimer,
             cancelTimer,
             pollInterrupt,
@@ -493,14 +540,51 @@ async function getBrowserExports() {
         void runtime.runMain();
 
         const exports = await runtime.getAssemblyExports(BROWSER_ASSEMBLY_NAME);
-        return exports.Podish.Browser.BrowserExports;
+        const browser = exports.Podish.Browser.BrowserExports;
+        const byteOffset = browser.ActivateSharedHostControl() >>> 0;
+        const buffer = runtime.Module.HEAPU8.buffer;
+        if (byteOffset % 4 || byteOffset + HOST_CONTROL_WORDS * 4 > buffer.byteLength)
+            throw new Error('Native shared host controller lies outside CoreCLR linear memory');
+        sharedHostControl = {buffer, byteOffset};
+        const bootstrapFlags = interruptController?.consume() ?? 0;
+        interruptController = attachInterruptController(sharedHostControl);
+        if (bootstrapFlags) interruptController.signal(bootstrapFlags);
+        return browser;
     })();
 
     return browserExportsPromise;
 }
 
+async function prepareAndroidGpuDisplay() {
+    if (desktopGpuReady)
+        return true;
+    const target = desktopGpuTarget;
+    desktopGpuTarget = null;
+    desktopGpuReady = target != null && await prepareAngleWebGpuProbe(target.canvas, target.frameState);
+    return desktopGpuReady;
+}
+
 async function invoke(method, args) {
     const browserExports = await getBrowserExports();
+    if (method === 'PrepareAndroidWebGpu') {
+        if (!args[0] && !browserExports.HasBundledAndroidWebGpuHal?.()) {
+            desktopGpuTarget = null;
+            return false;
+        }
+        try {
+            return await prepareAndroidGpuDisplay();
+        } catch (error) {
+            console.warn('Android WebGPU display initialization failed', error);
+            return false;
+        }
+    }
+    if (method.startsWith('Start') && method.includes('Android')) {
+        jitCompilerPromise ??= createJitCompiler(sharedHostControl).catch(error => {
+            console.warn('Independent JIT compiler unavailable', error);
+            return null;
+        });
+        globalThis.__podishJitCompiler = await jitCompilerPromise;
+    }
     if (method === 'ImportPersistentDataVolumeFile') {
         const [volumeId, quota, name, stagingName] = args;
         if (!Number.isSafeInteger(quota) || quota < 0)
@@ -560,16 +644,11 @@ async function invoke(method, args) {
             throw new Error('Device image must be served from the same origin');
         const config = JSON.parse(configJson);
         const hardware = method === 'StartAndroidDeviceWithWebGpu';
-        if (hardware && config.dataVolumeId == null)
-            throw new Error('Persistent WebGPU device requires a data volume ID');
+        if (hardware && !await prepareAndroidGpuDisplay())
+            throw new Error('Android WebGPU display initialization failed');
         if (config.dataVolumeId != null) {
             const token = await openDataVolume(config.dataVolumeId);
             try {
-                if (hardware) {
-                    if (!desktopGpuCanvas || !await prepareAngleWebGpuProbe(desktopGpuCanvas))
-                        throw new Error('Android WebGPU display initialization failed');
-                    desktopGpuCanvas = null;
-                }
                 const start = hardware ? browserExports.StartPersistentAndroidDeviceWithWebGpu
                     : browserExports.StartPersistentAndroidDevice;
                 const result = await start(imageUrl, configJson, token, rows, cols);
@@ -585,9 +664,8 @@ async function invoke(method, args) {
     if (typeof fn !== 'function')
         throw new Error(`Unknown BrowserExports method: ${method}`);
     if (method === 'StartAndroidDesktopWithWebGpu') {
-        if (!desktopGpuCanvas || !await prepareAngleWebGpuProbe(desktopGpuCanvas))
+        if (!await prepareAndroidGpuDisplay())
             throw new Error('Android WebGPU display initialization failed');
-        desktopGpuCanvas = null;
     } else if (method === 'StartAndroidDesktopWithAngleWebGpuProbe') {
         try {
             await prepareAngleWebGpuProbe();
@@ -609,7 +687,8 @@ function collectTransferables(result) {
 self.onmessage = async event => {
     const message = event.data;
     if (message?.type === 'attach-gpu-desktop') {
-        desktopGpuCanvas = message.canvas;
+        desktopGpuTarget = {canvas: message.canvas, frameState: message.frameState};
+        desktopGpuReady = false;
         return;
     }
     if (message?.type === 'attach-desktop') {
@@ -631,7 +710,12 @@ self.onmessage = async event => {
             log: attachQueue(message.logBuffer, message.logCapacity),
         }
         timerControl = attachTimerControl(message.timerControlBuffer)
-        interruptController = attachInterruptController(message.irqBuffer)
+        if (!sharedHostControl)
+            interruptController = attachInterruptController(message.irqBuffer)
+        else {
+            const bootstrapFlags = attachInterruptController(message.irqBuffer).consume();
+            if (bootstrapFlags) interruptController.signal(bootstrapFlags);
+        }
         httpRpc = attachHttpRpcController(message.httpRpcBuffer)
         controlStream = attachControlStorage(message.controlStorage);
         liveDerp = attachDerpStorage(message.liveDerpStorage);
@@ -646,11 +730,17 @@ self.onmessage = async event => {
     }
 
     if (message?.type === 'run-session') {
-        const browserExports = await getBrowserExports();
-        // RunCurrentSession posts any stranded terminal packet through
-        // publishTerminal() before it returns, so the page cannot terminate the
-        // worker while the terminal is still waiting to be handed over.
-        await browserExports.RunCurrentSession();
+        if (sessionRun) return;
+        // Keep session lifecycle operations serialized across Worker yields.
+        // RunCurrentSession delivers the terminal packet before returning.
+        sessionRun = getBrowserExports().then(browser => browser.RunCurrentSession());
+        try {
+            await sessionRun;
+        } catch (error) {
+            self.postMessage({type: 'worker-fatal', error: String(error)});
+        } finally {
+            sessionRun = null;
+        }
         return;
     }
 
@@ -658,6 +748,8 @@ self.onmessage = async event => {
         return;
 
     try {
+        // SAB traffic, including Stop, remains available during a guest run.
+        if (sessionRun) await sessionRun;
         const result = await invoke(message.method, message.args ?? []);
         self.postMessage(
             {type: 'response', id: message.id, ok: true, result},
@@ -675,7 +767,7 @@ self.onmessage = async event => {
 
 getBrowserExports()
     .then(() => {
-        self.postMessage({type: 'ready'});
+        self.postMessage({type: 'ready', sharedHostControl});
     })
     .catch(error => {
         self.postMessage({

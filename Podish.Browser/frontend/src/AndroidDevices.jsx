@@ -2,6 +2,7 @@ import {useEffect, useRef, useState} from 'react'
 import {desktopTouchHandlers} from './desktop-touch.js'
 import {defaultDevice, defaultBrowserHwTimeoutMultiplier, effectiveDataQuotaBytes, policy, readPreferences, runtimeBlocker, savePreferences, validateDevice, withDataVolumeId} from './android-device-config.js'
 import {resetAndroidData} from './android-data-reset.js'
+import {attachAndroidDisplay, useAndroidCanvas} from './android-display.js'
 import {createPodishWorkerClient} from './worker-client.js'
 import {EXIT_CLOSED, formatExitNotice, parseExitPacket} from './exit-notice.js'
 import {TailnetNetworkPanel} from './tailscale-network.jsx'
@@ -86,7 +87,7 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
     const [log, setLog] = useState('')
     const [settingsDraft, setSettingsDraft] = useState(null)
     const [resetting, setResetting] = useState(false)
-    const canvas = useRef(null)
+    const {canvas, canvasKey, freshCanvas} = useAndroidCanvas()
     const desktopPointer = useRef(null)
     const current = useRef(null)
     const resetInProgress = useRef(false)
@@ -230,8 +231,13 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
             setDetail('Reading the Android image…')
             const imageUrl = new URL(profile.imagePath, location.origin)
             if (imageUrl.origin !== location.origin) throw new Error('Image must be same-origin.')
-            client.attachDesktop(canvas.current)
-            const result = JSON.parse(await client.invoke('StartAndroidDevice', [imageUrl.href, JSON.stringify(profile), 24, 80]))
+            const webGpu = new URLSearchParams(location.search).get('angleWebGpu')
+            const hardware = await attachAndroidDisplay(client, freshCanvas, {
+                preferWebGpu: webGpu !== '0', requireWebGpu: webGpu === '1',
+            })
+            if (current.current !== session) return
+            const method = hardware ? 'StartAndroidDeviceWithWebGpu' : 'StartAndroidDevice'
+            const result = JSON.parse(await client.invoke(method, [imageUrl.href, JSON.stringify(profile), 24, 80]))
             if (current.current !== session) return
             if (!result.ok) throw new Error(result.error || 'Image could not be started.')
             session.stage = 'waiting'
@@ -310,10 +316,10 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
             {!dedicatedAndroid && <a className="android-linux-link" href="/">Linux console ↗</a>}
         </div>}
 
-        {/* Keep the same canvas mounted through async startup and every settings sheet. */}
+        {/* Keep the canvas mounted while the session and its settings sheet are open. */}
         <section className="android-stage" hidden={!busy} aria-label="Android session">
             <div className="android-display" style={{'--guest-aspect': dimensions.width / dimensions.height}}>
-                <canvas ref={canvas} width={dimensions.width} height={dimensions.height} aria-label="Android guest display" className={displayVisible ? '' : 'android-canvas-hidden'} {...desktopTouchHandlers(desktopPointer, (x, y, pressed) => current.current?.client?.writeTouch(x, y, pressed), () => current.current?.stage === 'display' && !settingsDraft)}/>
+                <canvas key={canvasKey} ref={canvas} width={dimensions.width} height={dimensions.height} aria-label="Android guest display" className={displayVisible ? '' : 'android-canvas-hidden'} {...desktopTouchHandlers(desktopPointer, (x, y, pressed) => current.current?.client?.writeTouch(x, y, pressed), () => current.current?.stage === 'display' && !settingsDraft)}/>
                 {busy && status !== 'display' && <div className="android-screen-message" role="status"><span className="android-spinner" aria-hidden="true"/><strong className="android-status">{statusNames[status]}</strong><p className="android-session-detail">{detail}</p></div>}
                 {status === 'display' && <span className="android-sr-only android-status" role="status">First frame received</span>}
             </div>

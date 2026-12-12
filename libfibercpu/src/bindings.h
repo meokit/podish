@@ -26,6 +26,13 @@ typedef struct X86_RunContext X86_RunContext;
 extern "C" {
 #endif
 
+// Browser-only shared linear-memory host interrupt ABI (fixed native
+// storage for the lifetime of the Wasm instance).
+uintptr_t X86_BrowserSharedControlAddress();
+uint32_t X86_BrowserIrqTake(uint32_t mask);
+uint32_t X86_BrowserIrqWait(uint32_t mask, int timeout_ms);
+void X86_BrowserIrqSignal(uint32_t bits);
+
 typedef struct {
     uint32_t guest_page;
     uint8_t perms;
@@ -57,6 +64,10 @@ EmuState* X86_CreateForRun(const X86_RunContext* run);
 // Call after this run's CPUs have stopped. Returns 1 on success.
 int X86_FinishRun(const X86_RunContext* run, char* error, size_t error_size);
 void X86_DestroyRun(X86_RunContext* run);
+// Return 1 for a configured run-wide decoded-block budget. Taking pressure
+// consumes the largest denied reservation since the last owner safe point.
+int X86_GetRunBlockCacheBudget(const X86_RunContext* run, uint64_t* used, uint64_t* limit, uint64_t* pressure,
+                               int take_pressure);
 // Options affect this creation only; no environment variables are modified.
 EmuState* X86_CreateWithOptions(uint32_t options);
 // share_mem=1 shares the MMU. share_mem=0 copies its mappings and borrows the same backing pages.
@@ -103,6 +114,9 @@ void X86_SetVirtualCpuTopology(EmuState* state, unsigned index, unsigned count);
 // A64 shares the engine lifetime, status, memory and callback interfaces above.
 void AArch64_Reset(EmuState* state);
 int AArch64_DumpHotProfile(EmuState* state, char* buffer, size_t capacity);
+// Poll asynchronous Wasm results at an owner checkpoint. Nonzero means the
+// JS event loop must get a turn before the next poll (including cancellations).
+int AArch64_PollWasmJit();
 uint32_t AArch64_ReadSyscall(EmuState* state, uint64_t* arguments);
 uint64_t AArch64_RegRead(EmuState* state, int index);
 void AArch64_RegWrite(EmuState* state, int index, uint64_t value);
@@ -290,6 +304,8 @@ void X86_InvalidateCodeCacheHostPages(EmuState* state, const void* const* host_p
 // Configure a fresh MMU. Zero selects the default for each budget and leaves the shared arena implicit.
 int X86_ConfigureCodeCache(EmuState* state, uint64_t block_bytes, uint64_t arena_bytes);
 void X86_SetCodeCacheBudgetBytes(EmuState* state, uint64_t bytes);
+uint64_t X86_GetBlockCacheUseStamp(EmuState* state);
+uint64_t X86_ReclaimBlockCacheAtSafePoint(EmuState* state);
 
 // Diagnostics
 int32_t X86_GetFaultVector(EmuState* state);

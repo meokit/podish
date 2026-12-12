@@ -117,7 +117,8 @@ def run(store: Path, channel: str, work: Path):
             assert sum(Handler.requests.values()) == count
             Handler.deny_blobs = False
 
-            # Corrupt one persisted object; digest mismatch must force refetch.
+            # Corrupt one persisted object. Current RAM holds verified bytes
+            # independently of OPFS; a new session must revalidate/refetch.
             page.evaluate("""async (sha) => {
                 const root = await navigator.storage.getDirectory()
                 const dir = await root.getDirectoryHandle('podish-image-cache-v1')
@@ -126,6 +127,13 @@ def run(store: Path, channel: str, work: Path):
                 await writer.write(new Uint8Array(1024 * 1024))
                 await writer.close()
             }""", blob["blocks"][0])
+            assert bytes(page.evaluate("([s,n]) => readBytes(s,n)", [start, length])) == expected[start:start + length]
+            assert sum(Handler.requests.values()) == count
+            page.evaluate("""async () => {
+                const {PreparedImageCache} = await import('/image-cache.js')
+                cache.dispose()
+                window.cache = await PreparedImageCache.prepare('/rootfs/image.json', {budget: 32 * 1024 * 1024})
+            }""")
             assert bytes(page.evaluate("([s,n]) => readBytes(s,n)", [start, length])) == expected[start:start + length]
             assert sum(Handler.requests.values()) == count + 1
 

@@ -76,12 +76,21 @@ async function operation({op, name, offset, length, mode}) {
 
 self.onmessage = async ({data}) => {
     if (data.op === 'init') {
-        directory = data.directory;
-        mailbox = data.mailbox;
-        state = new Int32Array(mailbox, 0, 1);
-        result = new Float64Array(mailbox, 8, 1);
-        bytes = new Uint8Array(mailbox, 16);
-        self.postMessage('ready');
+        try {
+            if (typeof data.volumeId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(data.volumeId))
+                throw new Error('Invalid data volume ID');
+            const storage = await navigator.storage.getDirectory();
+            const parent = await storage.getDirectoryHandle('podish-data-volumes-v1');
+            const volume = await parent.getDirectoryHandle(data.volumeId);
+            directory = await volume.getDirectoryHandle('live');
+            mailbox = data.mailbox;
+            state = new Int32Array(mailbox, 0, 1);
+            result = new Float64Array(mailbox, 8, 1);
+            bytes = new Uint8Array(mailbox, 16);
+            self.postMessage({ready: true});
+        } catch (error) {
+            self.postMessage({ready: false, error: String(error)});
+        }
         return;
     }
     try { result[0] = await operation(data); }

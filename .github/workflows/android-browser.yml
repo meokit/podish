@@ -37,9 +37,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  angle:
+    name: Build independent ANGLE WebGPU module
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.21.1"
+      - name: Install ANGLE build dependencies
+        run: brew install cmake ninja
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/podish-angle-module
+          key: browser-angle-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('android/build-angle-webgpu*.sh', 'android/angle-webgpu/**', 'graphics/guest/include/GLES3/**', 'graphics/bridge/**', 'Podish.Browser/scripts/angle_module.py') }}
+      - name: Build or verify the locked ANGLE module
+        run: python3 Podish.Browser/scripts/angle_module.py --out "$RUNNER_TEMP/podish-angle-module" --build-root "$RUNNER_TEMP/podish-angle-src"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: andish-browser-angle
+          path: ${{ runner.temp }}/podish-angle-module/
+          if-no-files-found: error
+
   build:
     name: Build complete Android Browser runtime and image bundle
     runs-on: macos-latest
+    needs: angle
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +97,9 @@ jobs:
       - name: Install build dependencies
         run: brew install cmake ninja
 
+      - name: Build Android WebGPU EGL and gralloc for boot-time bind mounts
+        run: bash scripts/ci/build-browser-webgpu-hal.sh "$RUNNER_TEMP/andish-webgpu-hal"
+
       - name: Bootstrap and verify shared Browser toolchain
         run: |
           python3 Podish.Browser/scripts/shared_toolchain.py \
@@ -83,7 +113,24 @@ jobs:
         run: |
           python3 Podish.Browser/scripts/shared_toolchain.py \
             --root "$HOME/.podish/toolchain/browser-shared" --jobs 4 \
-            publish --guest-arch aarch64 --out artifacts/browser-publish
+            publish --guest-arch aarch64 --webgpu-hal-dir "$RUNNER_TEMP/andish-webgpu-hal" \
+            --out artifacts/browser-publish
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: andish-browser-angle
+          path: ${{ runner.temp }}/podish-angle-module
+
+      - name: Bundle and audit the independent ANGLE module
+        shell: bash
+        run: |
+          angle="$RUNNER_TEMP/podish-angle-module"
+          site=artifacts/browser-publish/wwwroot
+          python3 Podish.Browser/scripts/angle_module.py --out "$angle" --verify-only
+          mkdir "$site/angle-webgpu"
+          cp "$angle/"{angle-webgpu.wasm,angle-webgpu.mjs,gles-commands.mjs,probe.html} "$site/angle-webgpu/"
+          python3 Podish.Browser/scripts/audit_shared_browser.py "$site" --angle-dir "$site/angle-webgpu" \
+            --out artifacts/browser-publish/browser-abi-manifest.json
 
       - name: Test Android release and verify qualification exports are absent
         run: |

@@ -4,9 +4,13 @@
 #include <bit>
 #include <cassert>
 #include <cstdio>
+#include <emscripten.h>
+#include <emscripten/em_js.h>
 #include <initializer_list>
+#include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "aarch64/block.h"
 #include "aarch64/integer.h"
@@ -27,6 +31,9 @@ constexpr uint64_t HighData = 0x12'0002'0000;
 constexpr auto Exact = "JitMode=exact\0JitHotThreshold=1\0"sv;
 constexpr auto Off = "JitMode=off\0"sv;
 constexpr uint32_t Brk = 0xd4200000;
+
+EM_JS(int, TestTableEntryIsNull, (uint32_t slot), { return wasmTable.get(slot) == = null; });
+EM_JS(int, TestTableLength, (), { return wasmTable.length; });
 
 struct Machine {
     X86_RunContext* run;
@@ -1059,9 +1066,273 @@ void CheckFullTableNoOwner() {
     newcomer.Compiled(Pc + 8, newcomer_code.data());
     assert(AArch64_RegRead(newcomer.cpu, 0) == 3);
 }
+// Run a second CTest in a fresh JS instance. The legacy synchronous tests
+// above exercise the same emitter; this state machine yields to the real
+// WebAssembly.instantiate promise between native owner checkpoints.
+struct AsyncBatchTest {
+    static constexpr auto Options = "JitMode=exact\0JitHotThreshold=4096\0WasmJitBatch=1\0"sv;
+    static constexpr auto options = Options;
+    static constexpr unsigned capacity = 1024;
+    const int initial_table_length = TestTableLength();
+    struct alignas(PageBytes) Page {
+        std::array<uint32_t, PageBytes / sizeof(uint32_t)> words{};
+        void Set(unsigned index, unsigned add) {
+            words[index] = 0x91000000 | (add << 10); // ADD X0,X0,#add
+            words[index + 1] = Brk;
+        }
+    };
+    Page group{}, cancelled{}, replacement{}, legacy_code{};
+    std::unique_ptr<Machine> machine, legacy, donor, other, newcomer;
+    std::vector<Page> full;
+    ArmBlock *a = nullptr, *b = nullptr, *branch = nullptr, *destination = nullptr, *conditional = nullptr,
+             *latest = nullptr;
+    unsigned stage = 0, submitted = 0, published = 0;
+    const double start = emscripten_get_now();
+    AsyncBatchTest()
+        : machine(std::make_unique<Machine>(options)) {}
+
+    static ArmBlock& Decode(Machine& m, uint64_t pc, Page& page) {
+        m.Run(pc, 16);
+        auto* block = m.cpu->mmu.lookup_arm_block(pc, reinterpret_cast<const uint8_t*>(page.words.data()));
+        assert(block && block->IsValid());
+        return *block;
+    }
+    static void Submit(Machine& m, ArmBlock& block) {
+        fiberish::ObserveArmDirectHotBlock(*m.cpu, block);
+    }
+    static bool PendingOrLive(const ArmBlock& b) {
+        return b.flags & ArmBlock::WasmBatchMemberFlag;
+    }
+    static bool Live(const ArmBlock& b) {
+        return b.flags & ArmBlock::FastJitFlag;
+    }
+    static uint32_t Entry(const ArmBlock& b) {
+        return reinterpret_cast<uintptr_t>(b.header.entry);
+    }
+    static void CheckRun(Machine& m, uint64_t pc, unsigned expected) {
+        AArch64_RegWrite(m.cpu, 0, 0);
+        m.Run(pc, 16);
+        assert(AArch64_RegRead(m.cpu, 0) == expected);
+    }
+    void Schedule() {
+        emscripten_async_call([](void* self) { static_cast<AsyncBatchTest*>(self)->Tick(); }, this, 1);
+    }
+    void Tick() {
+        assert(emscripten_get_now() - start < 60000);
+        AArch64_PollWasmJit();
+        switch (stage) {
+        case 0: {
+            group.Set(0, 1);
+            group.Set(2, 5);
+            // B +8 to a separately decoded ADD/BRK block.
+            group.words[4] = 0x14000002;
+            group.Set(6, 7);
+            group.words[8] = 0xb4ffffc1; // CBZ X1, #-8
+            group.Set(9, 13);
+            machine->Map(Pc, group.words.data(), 5);
+            a = &Decode(*machine, Pc, group);
+            b = &Decode(*machine, Pc + 8, group);
+            branch = &Decode(*machine, Pc + 16, group);
+            destination = &Decode(*machine, Pc + 24, group);
+            conditional = &Decode(*machine, Pc + 32, group);
+            Submit(*machine, *a);
+            assert(PendingOrLive(*a) && PendingOrLive(*b) && !Live(*a) && !Live(*b));
+            assert(PendingOrLive(*branch) && PendingOrLive(*destination) && PendingOrLive(*conditional));
+            assert(AArch64_PollWasmJit() != 0);
+            // Execution during background compilation must stay interpreted.
+            CheckRun(*machine, Pc, 1);
+            CheckRun(*machine, Pc + 8, 5);
+            stage = 1;
+            break;
+        }
+        case 1: {
+            if (!Live(*a))
+                break;
+            assert(AArch64_PollWasmJit() == 0);
+            assert(TestTableLength() == initial_table_length + int(capacity));
+            assert(Live(*b) && Live(*branch) && Live(*destination) && Live(*conditional));
+            std::array<uint32_t, 5> old_entries{};
+            const auto base = Entry(*a);
+            unsigned i = 0;
+            for (const auto* member : {a, b, branch, destination, conditional}) {
+                assert(member->header.wasm_entry_index < old_entries.size());
+                assert(Entry(*member) == base);
+                assert(!TestTableEntryIsNull(Entry(*member)));
+                old_entries[i++] = Entry(*member);
+            }
+            CheckRun(*machine, Pc, 1);
+            CheckRun(*machine, Pc + 8, 5);
+            auto& link = GetExtraOperands(*branch->FirstOp()).secondary;
+            link = BlockLink(&ArmBlock::Invalid);
+            AArch64_RegWrite(machine->cpu, 0, 0);
+            machine->Run(Pc + 16, 2 * BlockMax);
+            assert(AArch64_RegRead(machine->cpu, 0) == 7);
+            // Leave room for the exact run's reserved budget so the JIT edge can take its fast path.
+            assert(LoadBlockLink(link) == &ArmBlock::Invalid);
+            Machine reference{Off};
+            reference.Map(Pc, group.words.data(), 5);
+            for (const auto budget : {1, 2, 3, 16, 64}) {
+                for (auto* m : {machine.get(), &reference}) {
+                    AArch64_RegWrite(m->cpu, 0, 0);
+                    m->Run(Pc + 16, budget);
+                }
+                Compare(*machine, reference);
+                for (unsigned x1 : {0, 1}) {
+                    for (auto* m : {machine.get(), &reference}) {
+                        AArch64_RegWrite(m->cpu, 0, 0);
+                        AArch64_RegWrite(m->cpu, 1, x1);
+                        m->Run(Pc + 32, budget);
+                    }
+                    Compare(*machine, reference);
+                }
+            }
+            // The legacy single-block pool may coexist in the same
+            // Worker. Group invalidation/reset must not touch its slots.
+            legacy = std::make_unique<Machine>(Exact);
+            legacy_code.Set(0, 23);
+            legacy->Map(Pc, legacy_code.words.data(), 5);
+            CheckRun(*legacy, Pc, 23);
+            const auto legacy_entry = Entry(legacy->Compiled(Pc, legacy_code.words.data()));
+            assert(legacy_entry < base || legacy_entry >= initial_table_length + capacity);
+            // Invalidating just one member invalidates the whole module,
+            // including live siblings, without invalidating their decode.
+            destination->Invalidate();
+            assert(b->IsValid() && !Live(*b) && !PendingOrLive(*b));
+            assert(b->header.entry == b->FirstOp()->handler);
+            assert(!Live(*branch) && !Live(*destination) && !Live(*conditional));
+            for (auto old : old_entries)
+                assert(TestTableEntryIsNull(old));
+            assert(!TestTableEntryIsNull(legacy_entry));
+            group.Set(6, 9);
+            CheckRun(*machine, Pc + 8, 5);
+            CheckRun(*machine, Pc + 16, 9);
+
+            const auto addr = Pc + PageBytes;
+            cancelled.Set(0, 7);
+            cancelled.Set(2, 8);
+            machine->Map(addr, cancelled.words.data(), 5);
+            auto& old = Decode(*machine, addr, cancelled);
+            auto& old_sibling = Decode(*machine, addr + 8, cancelled);
+            Submit(*machine, old);
+            assert(PendingOrLive(old) && !Live(old));
+            assert(PendingOrLive(old_sibling) && !Live(old_sibling));
+            AArch64_MemUnmap(machine->cpu, addr, PageBytes);
+            replacement.Set(0, 11);
+            machine->Map(addr, replacement.words.data(), 5);
+            latest = &Decode(*machine, addr, replacement);
+            Submit(*machine, *latest);
+            assert(PendingOrLive(*latest) && !Live(*latest));
+            stage = 2;
+            break;
+        }
+        case 2: {
+            if (!Live(*latest))
+                break;
+            // An old promise may finish after the slot has been reused.
+            // It must never install into the replacement slot.
+            CheckRun(*machine, Pc + PageBytes, 11);
+            machine.reset();
+            donor = std::make_unique<Machine>(options);
+            other = std::make_unique<Machine>(options);
+            newcomer = std::make_unique<Machine>(options);
+            full.resize(capacity + 1);
+            stage = 3;
+            break;
+        }
+        case 3: {
+            while (published < submitted) {
+                auto& m = published < capacity / 2 ? *donor : *other;
+                const auto pc = Pc + uint64_t(published) * PageBytes;
+                const auto* block =
+                    m.cpu->mmu.lookup_arm_block(pc, reinterpret_cast<const uint8_t*>(full[published].words.data()));
+                if (!block || !Live(*block))
+                    break;
+                ++published;
+            }
+            while (submitted < capacity - 2 && submitted - published < 4) {
+                auto& page = full[submitted];
+                auto& m = submitted < capacity / 2 ? *donor : *other;
+                const auto pc = Pc + uint64_t(submitted) * PageBytes;
+                page.Set(0, 1 + submitted % 13);
+                m.Map(pc, page.words.data(), 5);
+                auto& block = Decode(m, pc, page);
+                if (submitted == 0) {
+                    page.Set(2, 29);
+                    Decode(m, pc + 8, page);
+                }
+                Submit(m, block);
+                if (!PendingOrLive(block))
+                    break;
+                ++submitted;
+            }
+            if (published != capacity - 2)
+                break;
+
+            // Fill the last two slots with pending (not published)
+            // promises. The full-cache reset must cancel them as well.
+            std::array<ArmBlock*, 2> pending{};
+            for (unsigned i = capacity - 2; i < capacity; ++i) {
+                auto& page = full[i];
+                const auto pc = Pc + uint64_t(i) * PageBytes;
+                page.Set(0, 17);
+                other->Map(pc, page.words.data(), 5);
+                pending[i - (capacity - 2)] = &Decode(*other, pc, page);
+                Submit(*other, *pending[i - (capacity - 2)]);
+                assert(PendingOrLive(*pending[i - (capacity - 2)]) && !Live(*pending[i - (capacity - 2)]));
+            }
+
+            a = &Decode(*donor, Pc, full[0]);
+            b = &Decode(*other, Pc + uint64_t(capacity / 2) * PageBytes, full[capacity / 2]);
+            assert(Live(*a) && Live(*b));
+            auto& sibling = Decode(*donor, Pc + 8, full[0]);
+            assert(Live(sibling));
+            const auto a_entry = Entry(*a), b_entry = Entry(*b), sibling_entry = Entry(sibling);
+            auto& page = full.back();
+            page.Set(0, 19);
+            const auto pc = Pc + uint64_t(capacity) * PageBytes;
+            newcomer->Map(pc, page.words.data(), 5);
+            latest = &Decode(*newcomer, pc, page);
+            Submit(*newcomer, *latest);
+            // Full-table reset must detach every arena, not just the
+            // oldest or submitting address space.
+            assert(!Live(*a) && !PendingOrLive(*a) && !Live(*b) && !PendingOrLive(*b));
+            assert(!Live(sibling) && !PendingOrLive(sibling));
+            for (auto entry : {a_entry, b_entry, sibling_entry})
+                assert(TestTableEntryIsNull(entry));
+            for (auto* block : pending)
+                assert(!PendingOrLive(*block) && !Live(*block));
+            assert(a->header.chain.jit_hot_count == 4096 && b->header.chain.jit_hot_count == 4096);
+            assert(PendingOrLive(*latest) && !Live(*latest));
+            donor.reset();
+            other.reset();
+            stage = 4;
+            break;
+        }
+        case 4:
+            if (!Live(*latest))
+                break;
+            CheckRun(*newcomer, Pc + uint64_t(capacity) * PageBytes, 19);
+            CheckRun(*legacy, Pc, 23);
+            legacy->Compiled(Pc, legacy_code.words.data());
+            newcomer.reset();
+            legacy.reset();
+            std::puts("Async batch: shared dispatch, cancellation, invalidation and full-table reset passed");
+            delete this;
+            emscripten_force_exit(0);
+            return;
+        }
+        Schedule();
+    }
+};
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "batch") {
+        auto* test = new AsyncBatchTest;
+        test->Schedule();
+        emscripten_exit_with_live_runtime();
+    }
     CheckConditions();
     CheckIndirectBranches();
     CheckIntegerInstructions();

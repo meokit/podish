@@ -226,6 +226,69 @@ bool CheckSpecializations() {
            Run<Kind::LogicalImmediate, true, 64, 3, -1, IntegerForm::InlineLogical64>(logical, state, 0);
 }
 
+template <unsigned width, int operation>
+bool CheckDataTwoSourceCase(uint64_t left, uint64_t right, uint64_t value) {
+    // Construct the instruction with Rn=0, Rm=1, Rd=2; check the generic
+    // builder against a known result, then the fixed-width/opcode scalar and
+    // threaded interpreter paths against that same builder.
+    const auto word = uint32_t{0x1ac10002} | (uint32_t(operation) << 10) | (width == 64 ? 0x80000000u : 0);
+    const auto op = DecodeFields(word);
+    if (op.kind != Kind::DataTwoSource || op.width != width || op.operation != operation)
+        return false;
+    State initial{};
+    initial.x[0] = left;
+    initial.x[1] = right;
+    initial.x[2] = ~uint64_t{0};
+    initial.sp = 0x12345678;
+    initial.nzcv = FlagMask;
+    auto expected = initial;
+    expected.x[2] = value;
+    auto actual = initial;
+    ConcreteBuilder oracle{actual, op, 0x1000};
+    BuildInteger<Kind::DataTwoSource, false>(oracle);
+    return Match(op, false, "data-two-source oracle", initial, expected, actual, StepResult{}, oracle.result) &&
+           Run<Kind::DataTwoSource, false, width, operation>(op, initial, 0x1000);
+}
+
+bool CheckDataTwoSourceSpecializations() {
+    // Variable shifts mask the shift count to 5 or 6 bits. A 32-bit result
+    // must clear the high half of Rd, even when the inputs have high bits set.
+    constexpr uint64_t w = 0xdeadbeef80000001, x = 0x8000000000000001;
+    constexpr uint64_t wshift = 0xfedcba9800000021;
+    if (!CheckDataTwoSourceCase<32, 8>(w, wshift, 2) ||           // LSLV
+        !CheckDataTwoSourceCase<32, 9>(w, wshift, 0x40000000) ||  // LSRV
+        !CheckDataTwoSourceCase<32, 10>(w, wshift, 0xc0000000) || // ASRV
+        !CheckDataTwoSourceCase<32, 11>(w, wshift, 0xc0000000) || // RORV
+        !CheckDataTwoSourceCase<32, 11>(w, 32, 0x80000001) || !CheckDataTwoSourceCase<64, 8>(x, 65, 2) ||
+        !CheckDataTwoSourceCase<64, 9>(x, 65, 0x4000000000000000) ||
+        !CheckDataTwoSourceCase<64, 10>(x, 65, 0xc000000000000000) ||
+        !CheckDataTwoSourceCase<64, 11>(x, 65, 0xc000000000000000) || !CheckDataTwoSourceCase<64, 11>(x, 64, x))
+        return false;
+
+    // AArch64 division by zero returns zero; signed INT_MIN / -1 returns
+    // INT_MIN without trapping. Include normal divisions at both widths.
+    if (!CheckDataTwoSourceCase<32, 2>(w, 3, 0x2aaaaaab) || !CheckDataTwoSourceCase<32, 2>(w, 0x100000000, 0) ||
+        !CheckDataTwoSourceCase<32, 3>(0x80000000, 0xffffffff, 0x80000000) ||
+        !CheckDataTwoSourceCase<32, 3>(0xfffffff9, 3, 0xfffffffe) || !CheckDataTwoSourceCase<32, 3>(w, 0, 0) ||
+        !CheckDataTwoSourceCase<64, 2>(x, 3, 0x2aaaaaaaaaaaaaab) || !CheckDataTwoSourceCase<64, 2>(x, 0, 0) ||
+        !CheckDataTwoSourceCase<64, 3>(0x8000000000000000, ~uint64_t{0}, 0x8000000000000000) ||
+        !CheckDataTwoSourceCase<64, 3>(~uint64_t{6}, 3, ~uint64_t{1}) || !CheckDataTwoSourceCase<64, 3>(x, 0, 0))
+        return false;
+
+    // Independent CRC-32/CRC-32C reflected-polynomial vectors for the first
+    // 1, 2, 4 and 8 bytes of "12345678", seeded with all ones, no final XOR.
+    // The accumulator and result are 32-bit even for the X (64-bit data) form.
+    constexpr uint64_t accum = 0xdeadbeefffffffff, data = 0x3837363534333231;
+    return CheckDataTwoSourceCase<32, 16>(accum, data, 0x7c231048) &&
+           CheckDataTwoSourceCase<32, 17>(accum, data, 0xb0acbb32) &&
+           CheckDataTwoSourceCase<32, 18>(accum, data, 0x641c1f5c) &&
+           CheckDataTwoSourceCase<64, 19>(accum, data, 0x651f2550) &&
+           CheckDataTwoSourceCase<32, 20>(accum, data, 0x6f0a661c) &&
+           CheckDataTwoSourceCase<32, 21>(accum, data, 0x8caa3b9f) &&
+           CheckDataTwoSourceCase<32, 22>(accum, data, 0x09c50b11) &&
+           CheckDataTwoSourceCase<64, 23>(accum, data, 0x9f787f65);
+}
+
 bool Dispatch(const DecodedInstruction& op, const State& state, uint64_t pc) {
     switch (op.kind) {
 #define ARM_INTEGER(name)                                                                                              \
@@ -288,6 +351,10 @@ int main() {
     }
     if (!CheckSpecializations()) {
         std::fputs("AArch64 builder specialization test failed\n", stderr);
+        return 1;
+    }
+    if (!CheckDataTwoSourceSpecializations()) {
+        std::fputs("AArch64 DataTwoSource specialization test failed\n", stderr);
         return 1;
     }
     std::puts("AArch64 builder differential test passed");

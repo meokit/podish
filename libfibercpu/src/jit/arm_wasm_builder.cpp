@@ -1,9 +1,11 @@
 #include "jit/arm_wasm_builder.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cassert>
 #include <cstddef>
+#include <optional>
 
 #include "aarch64/block.h"
 #include "aarch64/block_operands.h"
@@ -46,6 +48,8 @@ class BlockEmitter {
     HandlerFunc leave_;
     WasmCodeEmitter w_;
     bool self_loop_;
+    bool link_direct_;
+    std::span<BasicBlock* const> batch_members_;
     std::array<uint32_t, 32> registers_{};
     uint32_t initialized_ = 0;
     uint32_t dirty_ = 0;
@@ -271,7 +275,34 @@ class BlockEmitter {
         w_.ReturnCallIndirect(kHandlerTypeIndex, kDispatchTableIndex);
     }
 
-    void Transfer(uint64_t target, unsigned refund, unsigned nested_ifs) {
+    void TransferWithinBatch(uint64_t target) {
+        if (target == block_.start_pc()) return;
+        const auto member = std::find_if(batch_members_.begin(), batch_members_.end(),
+                                         [target](const BasicBlock* block) { return block->start_pc() == target; });
+        if (member == batch_members_.end()) return;
+        const auto* block = *member;
+        // An owner can enter a compiled body only after the whole batch is
+        // published. Invalidating any member retires the batch. Generated code
+        // yields to native callbacks by tail exit, so the live member cannot
+        // be replaced while a body is executing on the single guest CPU.
+        w_.LocalGet(Limit);
+        w_.I64Const(0);
+        w_.I64GeS();
+        w_.If();
+        w_.LocalGet(Cpu);
+        w_.I32ConstU(reinterpret_cast<uintptr_t>(block));
+        w_.I32Store(offsetof(State, last_block), 2);
+        w_.LocalGet(Cpu);
+        w_.I32ConstU(reinterpret_cast<uintptr_t>(block->FirstOp()));
+        w_.LocalGet(Limit);
+        w_.I64Const(block->inst_count());
+        w_.I64Sub();
+        w_.LocalGet(Nzcv);
+        w_.ReturnCall(uint32_t(member - batch_members_.begin()) + 1);
+        w_.End();
+    }
+
+    void Transfer(const DecodedOp* slot, uint64_t target, unsigned refund, unsigned nested_ifs) {
         // The loop header runs first-touch loads again. On an early exit in a
         // later iteration, registers untouched in that iteration are in State.
         FlushRegisters(dirty_);
@@ -287,6 +318,17 @@ class BlockEmitter {
             ChangeLimit(-int64_t(block_.inst_count()));
             w_.Br(nested_ifs + 1);
             w_.End();
+        }
+        if (link_direct_ && slot->Has(HasBranchLink)) {
+            if (!batch_members_.empty()) TransferWithinBatch(target);
+            // Taken direct branches can reuse the existing fixed-link
+            // validation and target budget charge, including JIT targets
+            // in another grouped module. Advance to the branch's own link.
+            AdvanceSlot(slot);
+            TailArgs();
+            w_.I32ConstU(reinterpret_cast<uintptr_t>(&ArmWasmJitBranchDirect));
+            w_.ReturnCallIndirect(kHandlerTypeIndex, kDispatchTableIndex);
+            return;
         }
         w_.LocalGet(Cpu);
         w_.I64ConstU(target);
@@ -1104,12 +1146,12 @@ class BlockEmitter {
             const auto refund = e.block_.inst_count() - slot->GuestIndex() - 1;
             if (predicate.kind == Value::Kind::Constant) {
                 if (!predicate.data) return;
-                e.Transfer(target.Immediate(), refund, 0);
+                e.Transfer(slot, target.Immediate(), refund, 0);
                 terminal = true;
             } else {
                 e.Push32(predicate);
                 e.w_.If();
-                e.Transfer(target.Immediate(), refund, 1);
+                e.Transfer(slot, target.Immediate(), refund, 1);
                 e.w_.End();
             }
         }
@@ -1455,10 +1497,15 @@ class BlockEmitter {
     }
 
 public:
-    BlockEmitter(const BasicBlock& block, HandlerFunc leave, bool allow_self_loop)
-        : block_(block), leave_(leave), self_loop_(allow_self_loop && HasSelfLoop(block)) {}
+    BlockEmitter(const BasicBlock& block, HandlerFunc leave, bool allow_self_loop, bool link_direct = false,
+                 std::span<BasicBlock* const> batch_members = {})
+        : block_(block),
+          leave_(leave),
+          self_loop_(allow_self_loop && HasSelfLoop(block)),
+          link_direct_(link_direct),
+          batch_members_(batch_members) {}
 
-    std::vector<uint8_t> Compile(std::string_view debug_name, ArmWasmCompileStats* stats) {
+    std::optional<WasmCodeEmitter> CompileBody(ArmWasmCompileStats* stats) {
         w_.ResetAll(kArmHandlerParamCount);
         if (self_loop_) w_.Loop();
         ArmWasmCompileStats emitted;
@@ -1473,7 +1520,12 @@ public:
             w_.End();
             w_.Unreachable();
         }
-        return w_.BuildArmModule(debug_name);
+        return std::move(w_);
+    }
+
+    std::vector<uint8_t> Compile(std::string_view debug_name, ArmWasmCompileStats* stats) {
+        auto body = CompileBody(stats);
+        return body ? body->BuildArmModule(debug_name) : std::vector<uint8_t>{};
     }
 };
 
@@ -1485,6 +1537,67 @@ std::vector<uint8_t> CompileArmWasmBlock(const aarch64::detail::BasicBlock& bloc
     static_assert(FIBERCPU_AARCH64_PIN_COUNT == 0 && !FIBERCPU_AARCH64_MICRO_TLB);
     static_assert(sizeof(uintptr_t) == 4);
     return BlockEmitter(block, leave, allow_self_loop).Compile(debug_name, stats);
+}
+
+ArmWasmBatch CompileArmWasmBatch(std::span<BasicBlock* const> candidates, HandlerFunc leave, bool allow_self_loop) {
+    ArmWasmBatch result;
+    std::vector<WasmCodeEmitter> bodies;
+    std::vector<uint32_t> emitted_masks;
+    bodies.reserve(candidates.size());
+    emitted_masks.reserve(candidates.size());
+    for (auto* block : candidates) {
+        ArmWasmCompileStats stats;
+        auto body = BlockEmitter(*block, leave, allow_self_loop, true).CompileBody(&stats);
+        if (!body) continue;
+        result.members.push_back(block);
+        bodies.push_back(std::move(*body));
+        emitted_masks.push_back(stats.emitted_mask);
+    }
+    if (bodies.empty()) return result;
+    // Ordinals are final after unsupported members are dropped. Only
+    // rebuild bodies that emitted a branch to a different live member.
+    for (size_t i = 0; i < result.members.size(); ++i) {
+        const auto* source = result.members[i];
+        for (auto* op = source->FirstOp(); op != source->Sentinel(); op = op->NextOp()) {
+            if (!(emitted_masks[i] & (uint32_t{1} << op->GuestIndex())) || !op->Has(HasBranchLink) ||
+                DecodeFields(source->Word(op->GuestIndex())).kind == Kind::BranchRegister)
+                continue;
+            const auto pc = GetExtraOperands(*op).primary;
+            if (pc == source->start_pc() || std::none_of(result.members.begin(), result.members.end(),
+                                                         [pc](const auto* block) { return block->start_pc() == pc; }))
+                continue;
+            if (auto linked = BlockEmitter(*source, leave, allow_self_loop, true, result.members).CompileBody(nullptr))
+                bodies[i] = std::move(*linked);
+            break;
+        }
+    }
+    // Each block has the existing four-argument handler ABI. The dispatcher
+    // reads the entry ordinal from the header immediately before FirstOp.
+    // One table slot per batch. Direct edges embed only member addresses
+    // whose lifetime is tied to this module.
+    WasmCodeEmitter dispatcher;
+    dispatcher.ResetAll(kArmHandlerParamCount);
+    std::vector<uint32_t> depths;
+    for (uint32_t i = 0; i < bodies.size(); ++i) {
+        dispatcher.Block();
+        depths.push_back(i);
+    }
+    dispatcher.Block();  // one extra label for the unreachable fallback below
+    // Innermost label is entry 0; default exits one more level.
+    dispatcher.LocalGet(Slot);
+    dispatcher.I32ConstU(sizeof(BasicBlock));
+    dispatcher.I32Sub();
+    dispatcher.I32Load(offsetof(BasicBlock, header) + offsetof(BasicBlockHeader, wasm_entry_index), 2);
+    dispatcher.BrTable(depths, static_cast<uint32_t>(bodies.size()));
+    for (uint32_t i = 0; i < bodies.size(); ++i) {
+        dispatcher.End();
+        for (uint32_t arg = 0; arg < kArmHandlerParamCount; ++arg) dispatcher.LocalGet(arg);
+        dispatcher.ReturnCall(i + 1);
+    }
+    dispatcher.End();
+    dispatcher.Unreachable();
+    result.bytes = dispatcher.BuildArmModule({}, bodies);
+    return result;
 }
 
 }  // namespace fiberish::arm_jit

@@ -1247,6 +1247,31 @@ bool ExactIntegerToDoubleEnvironment() {
 }
 #endif
 
+bool FloatingNaNPrecedence() {
+    using namespace fiberish::aarch64::detail;
+    for (const unsigned width : {32u, 64u}) {
+        const auto f = FPBits(width);
+        const auto quiet_addend = f.exponent | f.quiet | 3;
+        const auto quiet_a = f.sign | f.exponent | f.quiet | 1;
+        const auto signal_a = f.sign | f.exponent | 1;
+        const auto signal_b = f.exponent | 2;
+        State state;
+        state.fpsr = FPInexact;
+        if (FPArithmetic(state, width, FPOp::Fused, quiet_a, quiet_a, quiet_addend) != quiet_addend ||
+            state.fpsr != FPInexact)
+            return false;
+        if (FPArithmetic(state, width, FPOp::Fused, signal_a, signal_b, quiet_addend) != (signal_a | f.quiet) ||
+            state.fpsr != (FPInexact | FPInvalid))
+            return false;
+        state.fpcr = 1u << 25;
+        state.fpsr = 0;
+        if (FPArithmetic(state, width, FPOp::Fused, signal_a, signal_b, quiet_addend) != (f.exponent | f.quiet) ||
+            state.fpsr != FPInvalid)
+            return false;
+    }
+    return true;
+}
+
 bool FloatingAndVector() {
     Backing backing;
     backing.Code(Base, {
@@ -3311,6 +3336,7 @@ int main() {
         {"exact integer to double preserves guest and host FP state", ExactIntegerToDoubleEnvironment()},
 #endif
         {"scalar FP and SIMD structure transfers", FloatingAndVector()},
+        {"fused FP prioritizes signaling NaNs over the quiet addend", FloatingNaNPrecedence()},
         {"SIMD lane order, saturation, rounding and table index boundaries", VectorLaneBoundaries()},
         {"FP multiply and accumulate by element, overlap, exceptions and reserved encodings",
          VectorMultiplyByElement()},

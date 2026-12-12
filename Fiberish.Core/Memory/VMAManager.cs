@@ -1730,6 +1730,27 @@ public partial class VMAManager
         return ApplyVmaFlagRange(addr, len, vma => vma.DontFork = dontFork);
     }
 
+    public int SetAnonymousVmaName(ulong addr, ulong len, string? name)
+    {
+        if (len == 0) return 0;
+        if (len > ulong.MaxValue - addr ||
+            !TryGetContiguousVmaWindow(addr, addr + len, out var start, out var end))
+            return -(int)Errno.ENOMEM;
+
+        var unchanged = true;
+        for (var i = start; i < end; i++)
+        {
+            if (_vmas[i].IsFileBacked || (_vmas[i].Flags & MapFlags.Anonymous) == 0)
+                return -(int)Errno.EINVAL;
+            unchanged &= string.Equals(_vmas[i].AnonymousName, name, StringComparison.Ordinal);
+        }
+        if (unchanged) return 0;
+
+        // Naming is metadata only: reuse the VMA range splitter so partially
+        // covered mappings retain their permissions, backing and page identity.
+        return ApplyVmaFlagRange(addr, len, vma => vma.AnonymousName = name);
+    }
+
     public int MadviseWipeOnFork(ulong addr, ulong len, bool wipeOnFork)
     {
         if (len == 0) return 0;
@@ -1827,6 +1848,7 @@ public partial class VMAManager
                 GrowDownLimit = vma.GrowDownLimit,
                 GrowDownGuardGap = vma.GrowDownGuardGap,
                 Name = vma.Name,
+                AnonymousName = vma.AnonymousName,
                 VmMapping = vma.VmMapping,
                 VmAnonVma = ShareVmAnonVmaForSplit(vma),
                 SyntheticZeroStart = vma.SyntheticZeroStart,
@@ -1866,6 +1888,7 @@ public partial class VMAManager
                     GrowDownLimit = vma.GrowDownLimit,
                     GrowDownGuardGap = vma.GrowDownGuardGap,
                     Name = vma.Name,
+                    AnonymousName = vma.AnonymousName,
                     VmMapping = vma.VmMapping,
                     VmAnonVma = ShareVmAnonVmaForSplit(vma),
                     SyntheticZeroStart = vma.SyntheticZeroStart,
@@ -1891,6 +1914,7 @@ public partial class VMAManager
                 vma.GrowDownLimit = mid.GrowDownLimit;
                 vma.GrowDownGuardGap = mid.GrowDownGuardGap;
                 vma.Name = mid.Name;
+                vma.AnonymousName = mid.AnonymousName;
                 vma.VmMapping = mid.VmMapping;
                 vma.VmAnonVma = mid.VmAnonVma;
                 vma.SyntheticZeroStart = mid.SyntheticZeroStart;
@@ -2129,6 +2153,7 @@ public partial class VMAManager
                             FileMapping = vma.FileMapping?.AddRef(),
                             Offset = tailOffset,
                             Name = vma.Name,
+                            AnonymousName = vma.AnonymousName,
                             VmMapping = vma.VmMapping,
                             VmAnonVma = ShareVmAnonVmaForSplit(vma),
                             VmPgoff = vma.GetPageIndex(tailStart),
@@ -2320,6 +2345,7 @@ public partial class VMAManager
                     GrowDownLimit = vma.GrowDownLimit,
                     GrowDownGuardGap = vma.GrowDownGuardGap,
                     Name = vma.Name,
+                    AnonymousName = vma.AnonymousName,
                     VmMapping = vma.VmMapping,
                     VmAnonVma = ShareVmAnonVmaForSplit(vma),
                     VmPgoff = vma.GetPageIndex(overlapStart),
@@ -2361,6 +2387,7 @@ public partial class VMAManager
                         GrowDownLimit = vma.GrowDownLimit,
                         GrowDownGuardGap = vma.GrowDownGuardGap,
                         Name = vma.Name,
+                        AnonymousName = vma.AnonymousName,
                         VmMapping = vma.VmMapping,
                         VmAnonVma = ShareVmAnonVmaForSplit(vma),
                         VmPgoff = vma.GetPageIndex(overlapEnd),
@@ -2387,6 +2414,7 @@ public partial class VMAManager
                     vma.GrowDownLimit = mid.GrowDownLimit;
                     vma.GrowDownGuardGap = mid.GrowDownGuardGap;
                     vma.Name = mid.Name;
+                    vma.AnonymousName = mid.AnonymousName;
                     vma.VmPgoff = mid.VmPgoff;
                     vma.VmMapping = mid.VmMapping;
                     vma.VmAnonVma = mid.VmAnonVma;
@@ -2941,6 +2969,7 @@ public partial class VMAManager
                         Offset = newOffset,
                         VmPgoff = newPgoff,
                         Name = vma.Name,
+                        AnonymousName = vma.AnonymousName,
                         VmMapping = vma.VmMapping,
                         DontFork = vma.DontFork,
                         WipeOnFork = vma.WipeOnFork,
@@ -2958,6 +2987,7 @@ public partial class VMAManager
                         Offset = vma.Offset + (long)(end - vma.Start),
                         VmPgoff = vma.GetPageIndex(end),
                         Name = vma.Name,
+                        AnonymousName = vma.AnonymousName,
                         VmMapping = vma.VmMapping,
                         DontFork = vma.DontFork,
                         WipeOnFork = vma.WipeOnFork,
@@ -2989,6 +3019,7 @@ public partial class VMAManager
                         Offset = newOffset,
                         VmPgoff = newPgoff,
                         Name = vma.Name,
+                        AnonymousName = vma.AnonymousName,
                         VmMapping = vma.VmMapping,
                         DontFork = vma.DontFork,
                         WipeOnFork = vma.WipeOnFork,
@@ -3016,6 +3047,7 @@ public partial class VMAManager
                         Offset = newOffset + (long)(vma.Start - addr),
                         VmPgoff = newPgoff + (vma.Start - addr) / LinuxConstants.PageSize,
                         Name = vma.Name,
+                        AnonymousName = vma.AnonymousName,
                         VmMapping = vma.VmMapping,
                         DontFork = vma.DontFork,
                         WipeOnFork = vma.WipeOnFork,

@@ -832,11 +832,11 @@ public sealed class ContainerRuntimeService
 #if PODISH_BROWSER_SYNC
             if (scheduler.HasConfiguredBrowserRun)
                 await scheduler.RunConfiguredBrowserAsync();
+            else if (BrowserSchedulerHostBridge.IsConfigured)
+                await scheduler.RunBrowserAsync();
             else
-                scheduler.Run();
-#else
-            scheduler.Run();
 #endif
+                scheduler.Run();
             _logger.LogDebugDeferred(
                 "Scheduler run returned containerId={ContainerId} mainExited={MainExited}",
                 $"{request.ContainerId}{mainTask.Exited}");

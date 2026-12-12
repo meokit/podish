@@ -58,6 +58,10 @@ Android evdev key taps, not simulated taps on guest pixels. The Browser
 product asks Android to hide its own navigation bar to avoid duplicate
 controls. Advanced settings can restore the guest bar.
 
+The Andish release prefers ANGLE/WebGPU and falls back to the Wayland
+software display when WebGPU fails to initialize. Use `angleWebGpu=0` to
+select software.
+
 Settings can stop/cancel the session, apply display/memory changes on a clean
 restart, show bounded diagnostics or reset local Android data. Other device
 preferences, including the prepared same-origin `image.json` path, are under
@@ -95,10 +99,31 @@ ln -s "$PWD/.fiberpod/oci/images/localhost_podish-android13_browser" /tmp/podish
 python3 scripts/serve_browserwasm.py --dir /tmp/podish-browser/wwwroot
 ```
 
+The Browser Worker drives the guest scheduler through synchronous RunSlice
+calls with an 8 ms scheduling budget. Android uses grouped AArch64 JIT with
+same-module direct calls and a separate compiler Worker. The independent
+ANGLE WebGPU module uses JSPI for its graphics calls.
+
+For the WebGPU guest display, build the Android EGL and gralloc libraries
+with the Android API 33 NDK and the Mesa 26.2.7 headers, then publish with
+the HAL bundle. Stage the independent ANGLE module as above.
+
+```sh
+bash android/build-webgpu-guest.sh "$ndk" "$mesa_source" artifacts/webgpu-hal
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" \
+  publish --guest-arch aarch64 --webgpu-hal-dir artifacts/webgpu-hal --out artifacts/browser-webgpu
+```
+
+WebGPU startup bind-mounts the bundled libraries read-only under
+`/vendor/lib64` before Android init. Use the same prepared Android image with
+the existing HWC and WebGPU boot selection script. The bundled WebGPU path
+is selected by default on a capable browser. Use `angleWebGpu=1` to require
+WebGPU explicitly, including with images that supply their own HALs.
+
 Open `http://127.0.0.1:8081/?android=/android/image.json`. The page streams the
 image, starts `/init` with Binder enabled, and shows boot output below the default 960 × 540
-display (540 × 960 in a portrait device profile). Android uses its guest software renderer and sends frames through the
-Wayland HWC bridge over `wl_shm`. Browser pointer and touch input are pending.
+display (540 × 960 in a portrait device profile). In software mode, Android
+sends frames through the Wayland HWC bridge over `wl_shm`.
 
 The trimmed ReDroid 13 OCI image with the Android compatibility overlays reached
 a visible Launcher3 desktop in headless Chromium using guest ANGLE and
@@ -116,7 +141,7 @@ The Wasm heap can grow to 4 GiB. Android's 1.5 GiB page budget includes the
 streamed root filesystem cache. Reclaim can discard clean file pages once they
 are unmapped and unpinned. Subsequent accesses reload them from the HTTP range
 cache or the source tar. Reclaim makes space reusable inside the Wasm heap.
-Each Android address space has an 8 MiB decoded block cache budget.
+Browser Android uses a 64 MiB decoded block budget per address space and a 384 MiB global budget.
 The AArch64 Wasm build excludes the native direct-index TLB. The Wasm JIT
 uses the tagged software TLB that the interpreter already maintains, saving
 an additional 8 MiB allocation for each guest thread.
@@ -162,11 +187,11 @@ and page reloads. Missing sidecars preserve the legacy HTTP range path.
 The browser still revalidates the sidecar when selecting an image; this is
 **not** an offline app shell or an offline-start contract.
 
-The current page-side default adds a 32 MiB session-local LRU of previously
+The current page-side default adds a 128 MiB session-local LRU of previously
 verified bytes, and bounded overlapping reads of layer indexes and explicit
 multi-block ranges. It does not guess a global startup workload. Use
 `?imageIo=baseline` to compare the previous serial cache path, or
-`?imageCacheMemoryMiB=8` for a smaller tier (0–32 MiB).
+`?imageCacheRamMiB=8` for a smaller tier (0–1024 MiB).
 
 - `?imageCache=preload` requests bounded parallel complete download of all
   referenced TAR blocks and index/metadata objects before guest creation.

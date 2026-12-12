@@ -11,6 +11,66 @@ namespace Fiberish.Tests.Syscalls;
 public class AArch64SyscallTests
 {
     [Fact]
+    public void PrctlNamesOnlySelectedAnonymousPagesAtFullWidthAddresses()
+    {
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        const ulong start = 0x40_1234_0000;
+        const ulong page = LinuxConstants.PageSize;
+        const ulong length = 4 * page;
+        Assert.Equal(start, ProcessAddressSpaceSync.Mmap(env.Mem, env.Engine, start, length,
+            Protection.Read | Protection.Write, MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous,
+            null, 0, "original"));
+        Assert.True(env.Mem.PrefaultRange(start, length, env.Engine, true));
+        Assert.True(env.Engine.CopyToUser(start, "dalvik-main space\0"u8));
+        Assert.True(env.Engine.CopyToUser(start + page, [0x5a]));
+
+        const ulong option = LinuxConstants.PR_SET_VMA;
+        Assert.Equal(0, Invoke(env, 167, option, 0, start + page, page + 1, start));
+        Assert.Null(env.Mem.FindVmArea(start)!.AnonymousName);
+        Assert.Equal("dalvik-main space", env.Mem.FindVmArea(start + page)!.AnonymousName);
+        Assert.Equal("dalvik-main space", env.Mem.FindVmArea(start + 2 * page)!.AnonymousName);
+        Assert.Null(env.Mem.FindVmArea(start + 3 * page)!.AnonymousName);
+        Assert.Equal("original", env.Mem.FindVmArea(start + page)!.Name);
+        Assert.Equal(0x5a, Read(env, start + page, 1)[0]);
+        Assert.Contains("[anon:dalvik-main space]", Fiberish.Syscalls.ProcFsManager.GenerateMaps(env.Process));
+
+        Assert.Equal(0, ProcessAddressSpaceSync.Mprotect(env.Mem, env.Engine, start + page, page, Protection.Read));
+        Assert.Equal("dalvik-main space", env.Mem.FindVmArea(start + page)!.AnonymousName);
+        Assert.Equal("dalvik-main space", env.Mem.FindVmArea(start + 2 * page)!.AnonymousName);
+        Assert.Equal(0, Invoke(env, 167, option, 0, start + page, page, 0));
+        Assert.Null(env.Mem.FindVmArea(start + page)!.AnonymousName);
+        Assert.Equal("dalvik-main space", env.Mem.FindVmArea(start + 2 * page)!.AnonymousName);
+    }
+
+    [Fact]
+    public void PrctlRejectsInvalidVmaNamesAndUnsupportedFeatureProbes()
+    {
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        const ulong option = LinuxConstants.PR_SET_VMA;
+        const ulong page = LinuxConstants.PageSize;
+        env.PutString(0x10000, "bad[name]");
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, 167, option, 0, 0x11000, page, 0x10000));
+        env.PutString(0x10000, new string('a', 80));
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, 167, option, 0, 0x11000, page, 0x10000));
+        env.PutString(0x10000, "valid");
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, 167, option, 1, 0x11000, page, 0x10000));
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, 167, option, 0, 0x11001, page, 0x10000));
+        Assert.Equal(-(long)Errno.ENOMEM, Invoke(env, 167, option, 0, 0x14000, 2 * page, 0x10000));
+        Assert.Equal(-(long)Errno.EFAULT, Invoke(env, 167, option, 0, 0x11000, page, 0x20000));
+        Assert.Null(env.Mem.FindVmArea(0x11000)!.AnonymousName);
+        env.PutString(0x10000, "/named-file");
+        var fd = OpenFile(env);
+        Assert.Equal(0, Invoke(env, 46, fd, page));
+        Assert.Equal(0x30000L, Invoke(env, 222, 0x30000, page, (ulong)Protection.Read,
+            (ulong)(MapFlags.Private | MapFlags.Fixed), fd, 0));
+        env.PutString(0x10000, "valid");
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, 167, option, 0, 0x30000, page, 0x10000));
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, 167, LinuxConstants.PR_SET_TAGGED_ADDR_CTRL, 1));
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, 167, LinuxConstants.PR_GET_TAGGED_ADDR_CTRL));
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, 167, LinuxConstants.PR_SET_PTRACER, ulong.MaxValue));
+    }
+
+    [Fact]
     public void SvcUsesX8AndReturnsFullWidthErrorsInX0()
     {
         using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);

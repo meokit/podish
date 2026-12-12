@@ -1,4 +1,7 @@
 using System.Runtime.CompilerServices;
+#if PODISH_BOOT_PROFILE
+using System.Diagnostics;
+#endif
 using Fiberish.Core.Net;
 
 namespace Fiberish.Core;
@@ -20,6 +23,8 @@ public static class BrowserSchedulerHostBridge
     private static int _irqSchedulerWake;
     private static int _irqHttpRpc;
     private static int _irqTunnel;
+    private static int _irqJitReady;
+    private static bool _nativeWaitTimeout;
     private static Func<LoopbackNetNamespace, Func<bool>>? _tunnelFactory;
     private static Func<bool>? _tunnelService;
     private static readonly HashSet<HttpWaitRegistration> HttpWaiters = [];
@@ -55,7 +60,8 @@ public static class BrowserSchedulerHostBridge
         Func<int, int> dispatchInput,
         Func<int, int> flushOutput,
         int irqTunnel = 0,
-        Func<LoopbackNetNamespace, Func<bool>>? tunnelFactory = null)
+        Func<LoopbackNetNamespace, Func<bool>>? tunnelFactory = null,
+        int irqJitReady = 0)
     {
         lock (Sync)
         {
@@ -65,6 +71,8 @@ public static class BrowserSchedulerHostBridge
             _irqSchedulerWake = irqSchedulerWake;
             _irqHttpRpc = irqHttpRpc;
             _irqTunnel = irqTunnel;
+            _irqJitReady = irqJitReady;
+            _nativeWaitTimeout = false;
             _tunnelFactory = tunnelFactory;
             _armTimer = armTimer;
             _cancelTimer = cancelTimer;
@@ -75,6 +83,20 @@ public static class BrowserSchedulerHostBridge
             _flushOutput = flushOutput;
         }
     }
+
+    // Native memory.atomic.wait32 supports a deadline directly. The
+    // bootstrap/qualification JS pump still uses the existing timer IRQ.
+    public static void EnableNativeWaitTimeout()
+    {
+        lock (Sync) _nativeWaitTimeout = true;
+    }
+
+#if PODISH_BROWSER_SYNC
+    private static Func<Task>? _runSlices;
+    public static void ConfigureSliceRunner(Func<Task> runner) => _runSlices = runner;
+    internal static Task RunSlicesAsync() =>
+        (_runSlices ?? throw new InvalidOperationException("The Browser slice runner is not configured."))();
+#endif
 
     // Exactly one guest owner per Browser worker; the registration is released
     // before the container namespace is destroyed.
@@ -121,7 +143,48 @@ public static class BrowserSchedulerHostBridge
             signalInterrupt?.Invoke(irqSchedulerWake);
     }
 
-    public static void WaitForEvent(int timeoutMs)
+#if PODISH_BOOT_PROFILE
+    private sealed class WaitProfileEntry
+    {
+        internal long Count, Ticks, MaxTicks;
+    }
+    private static readonly Dictionary<(string Source, int Flags), WaitProfileEntry> WaitProfile = [];
+
+    internal static string TakeWaitProfile()
+    {
+        lock (Sync)
+        {
+            var text = string.Join(",", WaitProfile.OrderByDescending(p => p.Value.Ticks)
+                .Select(p => $"{p.Key.Source}:0x{p.Key.Flags:x}={p.Value.Count}/" +
+                             $"{p.Value.Ticks * 1000.0 / Stopwatch.Frequency:F1}/" +
+                             $"{p.Value.MaxTicks * 1000.0 / Stopwatch.Frequency:F1}"));
+            WaitProfile.Clear();
+            return text;
+        }
+    }
+#endif
+
+    private static int WaitInterruptProfiled(Func<int, int, int> wait, int mask, int timeoutMs, string source)
+    {
+#if PODISH_BOOT_PROFILE
+        long started = Stopwatch.GetTimestamp();
+        int flags = wait(mask, timeoutMs);
+        long duration = Stopwatch.GetTimestamp() - started;
+        lock (Sync)
+        {
+            if (!WaitProfile.TryGetValue((source, flags), out var stat))
+                WaitProfile[(source, flags)] = stat = new WaitProfileEntry();
+            stat.Count++;
+            stat.Ticks += duration;
+            stat.MaxTicks = Math.Max(stat.MaxTicks, duration);
+        }
+        return flags;
+#else
+        return wait(mask, timeoutMs);
+#endif
+    }
+
+    public static void WaitForEvent(int timeoutMs, string source = "host")
     {
         Action<int>? armTimer;
         Action? cancelTimer;
@@ -136,6 +199,8 @@ public static class BrowserSchedulerHostBridge
         int irqSchedulerWake;
         int irqHttpRpc;
         int irqTunnel;
+        int irqJitReady;
+        bool nativeWaitTimeout;
 
         lock (Sync)
         {
@@ -152,6 +217,8 @@ public static class BrowserSchedulerHostBridge
             irqSchedulerWake = _irqSchedulerWake;
             irqHttpRpc = _irqHttpRpc;
             irqTunnel = _tunnelService != null ? _irqTunnel : 0;
+            irqJitReady = _irqJitReady;
+            nativeWaitTimeout = _nativeWaitTimeout;
         }
 
         if (armTimer == null
@@ -163,7 +230,7 @@ public static class BrowserSchedulerHostBridge
             || flushOutput == null)
             throw new InvalidOperationException("Browser scheduler host bridge is not configured.");
 
-        var mask = irqInputReady | irqOutputDrained | irqTimer | irqSchedulerWake | irqHttpRpc | irqTunnel;
+        var mask = irqInputReady | irqOutputDrained | irqTimer | irqSchedulerWake | irqHttpRpc | irqTunnel | irqJitReady;
 
         var ready = ProcessInterrupts(pollInterrupt(mask), irqInputReady, irqOutputDrained, irqHttpRpc,
             dispatchInput, flushOutput, signalInterrupt);
@@ -172,14 +239,30 @@ public static class BrowserSchedulerHostBridge
         if (ServiceTunnel() || ready)
             return;
 
+        if (nativeWaitTimeout)
+        {
+            // The timeout is a real native wait deadline, not a second
+            // page timer/IRQ round trip. A matching notification still wins.
+            var start = Environment.TickCount64;
+            while (true)
+            {
+                int remaining = timeoutMs < 0 ? -1
+                    : (int)Math.Max(0, timeoutMs - (Environment.TickCount64 - start));
+                var flags = WaitInterruptProfiled(waitForInterrupt, mask, remaining, source);
+                if (flags == 0) return;
+                ready = ProcessInterrupts(flags, irqInputReady, irqOutputDrained, irqHttpRpc,
+                    dispatchInput, flushOutput, signalInterrupt);
+                if (ServiceTunnel() || ready) return;
+            }
+        }
+
         if (timeoutMs >= 0)
             armTimer(timeoutMs);
-
         try
         {
             while (true)
             {
-                var flags = waitForInterrupt(mask, -1);
+                var flags = WaitInterruptProfiled(waitForInterrupt, mask, -1, source);
                 ready = ProcessInterrupts(flags, irqInputReady, irqOutputDrained, irqHttpRpc,
                     dispatchInput, flushOutput, signalInterrupt);
                 if (ServiceTunnel() || ready)

@@ -225,7 +225,7 @@ internal static class BrowserHttpRpc
             if (timeoutMs >= 0 && remainingTimeout == 0)
                 return BrowserSabInterop.HttpRpcResultTimeout;
 
-            BrowserSchedulerHostBridge.WaitForEvent(remainingTimeout);
+            BrowserSchedulerHostBridge.WaitForEvent(remainingTimeout, "http-rpc");
         }
     }
 

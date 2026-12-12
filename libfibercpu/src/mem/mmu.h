@@ -30,6 +30,7 @@
 #include "mem/page_region.h"
 #include "mem/tlb.h"
 #include "mem/types.h"
+#include "runtime_options.h"
 
 namespace fiberish {
 namespace mem {
@@ -495,6 +496,15 @@ struct CodeCacheState {
         return page_to_blocks.size();
     }
 
+    // Destroy the accounting charge after the block pool and its indexes,
+    // so concurrent allocations cannot spend bytes still in a retired pool.
+    struct GlobalCharge {
+        std::shared_ptr<GlobalBlockCacheBudget> budget;
+        size_t bytes = 0;
+        ~GlobalCharge() {
+            if (budget && bytes) budget->Release(bytes);
+        }
+    } global_charge;
     std::pmr::monotonic_buffer_resource block_pool;
     BlockPageHashIndex<BlockCacheKey> block_cache;
     std::vector<BlockCacheEntry> block_entries;
@@ -596,6 +606,23 @@ struct CodeCacheState {
         }
 
         requested_block_bytes += alloc_size;
+    }
+
+    // Caller has already checked the per-cache budget. A failed global
+    // reservation never allocates; the interpreter takes its scalar fallback
+    // and returns CachePressure so the owner can reclaim at a safe point.
+    void* AllocateBlockStorage(size_t size, size_t alignment) {
+        auto global = run_options ? run_options->global_block_cache : nullptr;
+        if (global && !global->TryReserve(size)) return nullptr;
+        GlobalCharge reservation{global, global ? size : 0};
+        void* storage = block_pool.allocate(size, alignment);
+        if (global) {
+            global_charge.budget = std::move(global);
+            global_charge.bytes += size;
+            reservation.bytes = 0;
+        }
+        NoteAllocatedBlockBytes(size);
+        return storage;
     }
 
     void RememberAllocatedBlock(BasicBlock* block) {
@@ -931,6 +958,7 @@ struct MmuCore {
     uintptr_t identity = 0;
     uint32_t state_flags = 0;
     CodeCacheState code_cache;
+    std::atomic<uint64_t> last_block_cache_use{0};
     // Execution is serialized by the host scheduler. Callback-time cache resets
     // may invalidate reachability, but must not release this core's block pool.
     bool execution_active = false;
@@ -1891,6 +1919,13 @@ public:
     [[nodiscard]] bool code_cache_flush_pending() const { return code_cache().pending_flush; }
 
     void begin_execution() {
+        if (const auto& options = core_->code_cache.run_options; options && options->global_block_cache) {
+            const auto stamp = options->global_block_cache->Touch();
+            auto previous = core_->last_block_cache_use.load(std::memory_order_relaxed);
+            while (previous < stamp &&
+                   !core_->last_block_cache_use.compare_exchange_weak(previous, stamp, std::memory_order_relaxed)) {
+            }
+        }
 #if FIBERCPU_I386_SMP
         if (i386_lane_cache_) {
             core_->i386_executors.fetch_add(1, std::memory_order_relaxed);
@@ -2073,6 +2108,50 @@ public:
         }
         code_cache().HardResetReleaseAll(1, 0);
         on_code_cache_hard_reset();
+    }
+
+    // Scheduler-owner safe point only: no guest lane may still borrow any
+    // of the selected core's decoded blocks. Reclaim serial as well as all
+    // resident parallel arenas, preserving generation and run options.
+    size_t reclaim_block_cache_at_safe_point() {
+        if (!core_ || core_->IsExecutionActive() || owning_engine_is_executing()) return 0;
+        const auto& options = core_->code_cache.run_options;
+        if (!options || !options->global_block_cache) return 0;
+        auto budget = options->global_block_cache;
+        const auto before = budget->used.load(std::memory_order_relaxed);
+        bool has_blocks = core_->code_cache.requested_block_bytes != 0;
+#if FIBERCPU_I386_SMP
+        if (i386_lane_cache_) return 0;
+        for (const auto& lane : core_->i386_lane_code_caches)
+            has_blocks |= lane.cache && lane.cache->requested_block_bytes != 0;
+#endif
+#if FIBERCPU_AARCH64_SMP
+        if (active_arm_core_) return 0;
+        if (has_arm_address_space()) {
+            for (const auto& lane : core_->arm_lane_code_caches)
+                has_blocks |= lane.state && lane.state->requested_block_bytes != 0;
+            has_blocks |= arm_cache_ && arm_cache_->requested_block_bytes != 0;
+        }
+#endif
+        if (!has_blocks) return 0;
+#if FIBERCPU_AARCH64_SMP
+        if (has_arm_address_space()) select_arm_code_cache(false);
+#endif
+        reset_code_cache();
+#if FIBERCPU_AARCH64_SMP
+        if (has_arm_address_space()) {
+            for (auto& lane : core_->arm_lane_code_caches) {
+                if (lane.state && lane.state->requested_block_bytes) lane.state->HardResetReleaseAll(1, 0);
+                lane.seen = core_->arm_code_shootdowns.sequence;
+            }
+            // A separate engine-local arena can remain after switching from
+            // shared to serial execution. It is not owned by another thread.
+            if (arm_cache_ && arm_cache_->requested_block_bytes) arm_cache_->HardResetReleaseAll(1, 0);
+            arm_code_seen_ = core_->arm_code_shootdowns.sequence;
+        }
+#endif
+        const auto after = budget->used.load(std::memory_order_relaxed);
+        return before > after ? before - after : 0;
     }
 
     void erase_cached_block(uint32_t guest_eip) {

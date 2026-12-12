@@ -2,6 +2,7 @@
 
 #include <emscripten/em_js.h>
 #include <cassert>
+#include <unordered_set>
 #include <utility>
 
 namespace fiberish {
@@ -51,6 +52,109 @@ EM_JS(int, fiber_wasm_compile_and_install_js,
               return 0;
           }
       });
+
+EM_JS(int, fiber_wasm_async_has_capacity_js, (int capacity), {
+    var tbl = (typeof wasmTable !== 'undefined')
+                  ? wasmTable
+                  : (typeof __indirect_function_table !== 'undefined' ? __indirect_function_table : null);
+    if (!tbl || typeof wasmMemory === 'undefined') return 0;
+    var tickets = globalThis.__fiberWasmAsyncTickets?.get(tbl);
+    return !tickets || tickets.size < capacity;
+});
+
+EM_JS(int, fiber_wasm_submit_async_js, (uint32_t ticket, const uint8_t* ptr, int len, int capacity), {
+    var tbl = (typeof wasmTable !== 'undefined')
+                  ? wasmTable
+                  : (typeof __indirect_function_table !== 'undefined' ? __indirect_function_table : null);
+    if (!tbl || typeof wasmMemory === 'undefined') return 0;
+    ticket >>>= 0;
+    var all = globalThis.__fiberWasmAsyncTickets;
+    if (!all) all = globalThis.__fiberWasmAsyncTickets = new WeakMap();
+    var tickets = all.get(tbl);
+    if (!tickets) { tickets = new Map(); all.set(tbl, tickets); }
+    if (tickets.size >= capacity || tickets.has(ticket)) return 0;
+    var entry = {state:0, module:null, cancelled:false};
+    tickets.set(ticket, entry);
+    var settle = function(module, error) {
+        if (tickets.get(ticket) !== entry) return;
+        entry.state = error ? -1 : 1;
+        if (!entry.cancelled) {
+            entry.module = module;
+            if (error) console.error('[WasmJIT] async compilation failed:', error);
+        }
+    };
+    try {
+        var driver = globalThis.__podishJitCompiler;
+        if (driver) {
+            // Native retains the vector unchanged until the terminal receipt.
+            // Structured-cloning the SharedArrayBuffer does not copy its bytes.
+            if (!driver.submit(ticket, HEAPU8.buffer, ptr >>> 0, len, settle)) {
+                tickets.delete(ticket);
+                return 0;
+            }
+        } else {
+            // Standalone Node/Wasm conformance fixture (no browser driver).
+            WebAssembly.compile(HEAPU8.slice(ptr >>> 0, (ptr >>> 0) + len)).then(
+                function(module) { settle(module, null); },
+                function(error) { settle(null, error); });
+        }
+        return 1;
+    } catch (error) {
+        tickets.delete(ticket);
+        console.error('[WasmJIT] async submission failed:', error);
+        return 0;
+    }
+});
+
+EM_JS(int, fiber_wasm_poll_async_js, (uint32_t ticket, int slot), {
+    var tbl = (typeof wasmTable !== 'undefined')
+                  ? wasmTable
+                  : (typeof __indirect_function_table !== 'undefined' ? __indirect_function_table : null);
+    var tickets = globalThis.__fiberWasmAsyncTickets?.get(tbl);
+    var entry = tickets?.get(ticket >>> 0);
+    if (!entry) return -1;
+    if (entry.state === 0) return 0;
+    tickets.delete(ticket >>> 0);
+    if (entry.state < 0 || entry.cancelled) return -1;
+    try {
+        var inst = new WebAssembly.Instance(entry.module, {env:{memory:wasmMemory, __indirect_function_table:tbl}});
+        tbl.set(slot, inst.exports.f);
+        return 1;
+    } catch (error) {
+        console.error('[WasmJIT] async publication failed:', error);
+        return -1;
+    }
+});
+
+EM_JS(int, fiber_wasm_cancel_async_js, (uint32_t ticket), {
+    var tbl = (typeof wasmTable !== 'undefined')
+                  ? wasmTable
+                  : (typeof __indirect_function_table !== 'undefined' ? __indirect_function_table : null);
+    var tickets = globalThis.__fiberWasmAsyncTickets?.get(tbl);
+    var entry = tickets?.get(ticket >>> 0);
+    if (!entry) return 1;
+    if (entry.state !== 0) {
+        tickets.delete(ticket >>> 0);
+        return 1;
+    }
+    // The driver is still reading the pinned allocation. Cancellation
+    // invalidates publication, but must NOT free the source before receipt.
+    entry.cancelled = true;
+    return 0;
+});
+
+EM_JS(uint32_t, fiber_wasm_reap_async_js, (), {
+    var tbl = (typeof wasmTable !== 'undefined')
+                  ? wasmTable
+                  : (typeof __indirect_function_table !== 'undefined' ? __indirect_function_table : null);
+    var tickets = globalThis.__fiberWasmAsyncTickets?.get(tbl);
+    if (tickets) for (var [ticket, entry] of tickets) {
+        if (!entry.cancelled || entry.state === 0) continue;
+        tickets.delete(ticket);
+        return ticket >>> 0;
+    }
+    return 0;
+});
 
 EM_JS(void, fiber_wasm_table_clear_slot_js, (int table_slot), {
     var tbl = (typeof wasmTable !== 'undefined')
@@ -108,7 +212,10 @@ EM_JS(void, fiber_wasm_profile_install_js, (int slot, const uint8_t* ptr, int le
 });
 EM_JS(void, fiber_wasm_profile_clear_js, (int slot), {
     var p=globalThis.__podishWasmReuseProfile;
-    if(p) p.retire(slot,false,performance.now());
+    if(p) {
+        var now=performance.now();
+        p.retire(slot,false,now);
+    }
 });
 #endif
 
@@ -125,6 +232,49 @@ int fiber_wasm_compile_and_install(int table_slot, const uint8_t* bytes, int siz
     if (result) fiber_wasm_profile_install_js(table_slot, bytes, size);
 #endif
     return result;
+}
+
+namespace {
+struct PinnedWasmSources {
+    std::unordered_map<uint32_t, std::vector<uint8_t>> sources;
+    std::unordered_set<uint32_t> cancelled;
+};
+PinnedWasmSources& AsyncSources() {
+    static auto* const state = new PinnedWasmSources;
+    return *state;
+}
+}  // namespace
+
+int fiber_wasm_async_has_capacity(int capacity) { return fiber_wasm_async_has_capacity_js(capacity); }
+bool SubmitWasmAsync(uint32_t ticket, std::vector<uint8_t>&& bytes, int capacity) {
+    auto& sources = AsyncSources().sources;
+    auto [it, inserted] = sources.emplace(ticket, std::move(bytes));
+    if (!inserted) return false;
+    if (fiber_wasm_submit_async_js(ticket, it->second.data(), static_cast<int>(it->second.size()), capacity))
+        return true;
+    sources.erase(it);
+    return false;
+}
+int fiber_wasm_poll_async(uint32_t ticket, int table_slot) {
+    const int result = fiber_wasm_poll_async_js(ticket, table_slot);
+    if (result != 0) AsyncSources().sources.erase(ticket);
+    return result;
+}
+void fiber_wasm_cancel_async(uint32_t ticket) {
+    auto& state = AsyncSources();
+    if (fiber_wasm_cancel_async_js(ticket))
+        state.sources.erase(ticket);
+    else
+        state.cancelled.insert(ticket);
+}
+void ReapWasmAsync() {
+    auto& state = AsyncSources();
+    while (!state.cancelled.empty()) {
+        const auto ticket = fiber_wasm_reap_async_js();
+        if (!ticket) break;
+        state.cancelled.erase(ticket);
+        state.sources.erase(ticket);
+    }
 }
 
 void fiber_wasm_table_clear_slot(int table_slot) {
@@ -191,6 +341,7 @@ int WasmTablePool::NextVictim(const void* arena) {
 }
 
 void* WasmTablePool::ReplaceOwner(int slot, void* owner) {
+    // Replacement is used by the legacy single-entry pools only.
     assert(Contains(slot) && slots_[slot - base_].owner);
     auto& entry = slots_[slot - base_];
 #if FIBERCPU_AARCH64_HOT_PROFILE
@@ -201,7 +352,7 @@ void* WasmTablePool::ReplaceOwner(int slot, void* owner) {
     return std::exchange(entry.owner, owner);
 }
 
-bool WasmTablePool::Release(int slot, const void* expected_owner) {
+bool WasmTablePool::Release(int slot, const void* expected_owner, bool clear_entries) {
     if (!Contains(slot)) return false;
     auto& entry = slots_[slot - base_];
     if (!entry.owner || entry.owner != expected_owner) return false;
@@ -214,7 +365,7 @@ bool WasmTablePool::Release(int slot, const void* expected_owner) {
         if (--found->second == 0) arena_counts_.erase(found);
     }
     entry = {};
-    fiber_wasm_table_clear_slot(slot);
+    if (clear_entries) fiber_wasm_table_clear_slot(slot);
     free_slots_.push_back(slot);
     return true;
 }
@@ -236,8 +387,8 @@ void WasmTablePool::Reset(void (*detach)(void*, int, void*), void* context) {
 #if FIBERCPU_AARCH64_HOT_PROFILE
         ProfileRetire(entry, false);
 #endif
-        entry = {};
         fiber_wasm_table_clear_slot(slot);
+        entry = {};
     }
     arena_counts_.clear();
     RebuildFreeSlots();
@@ -249,7 +400,8 @@ unsigned UseBucket(uint64_t uses) { return uses == 0 ? 0 : uses == 1 ? 1 : uses 
 }
 void WasmTablePool::ProfileEntry(uintptr_t slot) {
     if (!Contains(slot)) return;
-    auto& entry = slots_[slot - base_];
+    const auto offset = slot - base_;
+    auto& entry = slots_[offset];
     if (!entry.owner) return;
     ++entry.sample_uses;
     ++sampled_uses_;
@@ -262,7 +414,7 @@ std::string WasmTablePool::ProfileSnapshot() const {
     for (const auto& slot : slots_)
         if (slot.owner) ++live[UseBucket(slot.sample_uses)];
     std::string result = "global_samples=" + std::to_string(sampled_uses_) +
-                         " global_live=" + std::to_string(LiveSlots()) +
+                         " global_live=" + std::to_string(LiveSlots()) + " global_capacity=" + std::to_string(Size()) +
                          " global_arenas=" + std::to_string(arena_counts_.size()) + " ";
     const auto append = [&](const char* name, const auto& counts) {
         result += name;

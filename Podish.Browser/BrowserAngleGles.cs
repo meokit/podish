@@ -3,7 +3,9 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Fiberish.Core;
 using Fiberish.Native;
+using Fiberish.Syscalls;
 using Fiberish.VFS;
+using Microsoft.Extensions.Logging;
 using Podish.Core.Graphics;
 using static Podish.Core.Graphics.GlesOp;
 using static Podish.Core.Graphics.GlToken;
@@ -13,13 +15,54 @@ namespace Podish.Browser;
 [SupportedOSPlatform("browser")]
 internal static partial class BrowserAngleGles
 {
+    private const string Egl = "libGLES_podish_webgpu.so";
+    private const string Gralloc = "gralloc.podish_webgpu.so";
+    private const string ResourcePrefix = "Podish.Browser.WebGpu.";
+
+    internal static bool HasBundledHal =>
+        typeof(BrowserAngleGles).Assembly.GetManifestResourceInfo(ResourcePrefix + Egl) != null &&
+        typeof(BrowserAngleGles).Assembly.GetManifestResourceInfo(ResourcePrefix + Gralloc) != null;
+
     internal static void Register(KernelRuntime runtime, BrowserAngleSyncTransport transport)
     {
-        // Explicit opt-in in the guest: the existing Android HAL is not replaced.
-        var split = runtime.Syscalls.PathWalk(Podish.Core.Graphics.GeneratedGlesLibraries.Aarch64VendorPath, followLink: false);
-        Podish.Core.Graphics.GeneratedGlesLibraries.MountAarch64(runtime.Syscalls,
-            exposeVendorDependency: split.Dentry?.Inode?.Type == InodeType.File);
+        var syscalls = runtime.Syscalls;
+        var exposeVendorDependency = MountAndroidWebGpuHal(syscalls) ||
+            syscalls.PathWalk(GeneratedGlesLibraries.Aarch64VendorPath, followLink: false).Dentry?.Inode?.Type == InodeType.File;
+        GeneratedGlesLibraries.MountAarch64(syscalls,
+            exposeVendorDependency);
         runtime.Syscalls.RegisterVirtualCharacterDevice("podish-gles", sb => new GlesInode(sb, transport));
+    }
+
+    private static bool MountAndroidWebGpuHal(SyscallManager syscalls)
+    {
+        const string eglDir = "/vendor/lib64/egl";
+        const string grallocDir = "/vendor/lib64/hw";
+        var assembly = typeof(BrowserAngleGles).Assembly;
+        using var eglStream = assembly.GetManifestResourceStream(ResourcePrefix + Egl);
+        if (eglStream == null)
+            return false; // Unbundled builds can still use guest-provided libraries.
+        // Minimal GLES wire fixtures have no Android vendor partition.
+        if (syscalls.PathWalk(eglDir).Dentry?.Inode?.Type != InodeType.Directory ||
+            syscalls.PathWalk(grallocDir).Dentry?.Inode?.Type != InodeType.Directory)
+            return false;
+        using var grallocStream = assembly.GetManifestResourceStream(ResourcePrefix + Gralloc)
+            ?? throw new InvalidOperationException("The Browser WebGPU HAL bundle is missing gralloc.");
+
+        using var source = new MountFile(syscalls.CreateDetachedTmpfsMount("podish-webgpu-hal"));
+        var mount = source.Mount!;
+        foreach (var (name, directory, stream) in new[] { (Egl, eglDir, eglStream), (Gralloc, grallocDir, grallocStream) })
+        {
+            var data = new byte[checked((int)stream.Length)];
+            stream.ReadExactly(data);
+            if (data.Length < 64 || !data.AsSpan(0, 7).SequenceEqual("\u007fELF\u0002\u0001\u0001"u8) ||
+                BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(16)) != 3 ||
+                BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(18)) != 183)
+                throw new InvalidDataException($"{name} is not an AArch64 ELF shared library.");
+            syscalls.WriteFileInDetachedMount(mount, name, data);
+            syscalls.BindMountSubtree(mount, name, directory + "/" + name, readOnly: true);
+        }
+        BrowserExports.EmitDiagnosticLog(LogLevel.Information, "Mounted Browser WebGPU EGL and gralloc read-only.");
+        return true;
     }
 
     private sealed class GlesInode : Inode, ICooperativeHostIoctl

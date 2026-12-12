@@ -432,7 +432,9 @@ public static class ProcFsManager
         sb.Append((vma.Perms & Protection.Write) != 0 ? 'w' : '-');
         sb.Append((vma.Perms & Protection.Exec) != 0 ? 'x' : '-');
         sb.Append((vma.Flags & MapFlags.Shared) != 0 ? 's' : 'p');
-        sb.Append($" {vma.Offset:x8} {dev >> 20:x2}:{dev & 0xFFFFF:x2} {ino,-8} {vma.Name}\n");
+        var name = vma.AnonymousName == null ? vma.Name :
+            $"[{((vma.Flags & MapFlags.Shared) != 0 ? "anon_shmem" : "anon")}:{vma.AnonymousName}]";
+        sb.Append($" {vma.Offset:x8} {dev >> 20:x2}:{dev & 0xFFFFF:x2} {ino,-8} {name}\n");
     }
 
     private static long CountVmaResidentKb(Process process, VmArea vma)

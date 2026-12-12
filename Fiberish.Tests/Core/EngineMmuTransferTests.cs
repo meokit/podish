@@ -33,7 +33,166 @@ public class EngineMmuTransferTests : IDisposable
         return backing.Pointer;
     }
 
+#if FIBER_GUEST_I386
+    [Fact]
+    public void I386_GlobalBlockCacheCapNeverAllocatesPastLimitAndReleasesOnReset()
+    {
+        using var code = new UnmanagedPageFixture([0x40, 0xeb, 0x00]); // inc eax; jmp next
+        ulong blockBytes;
+        using (var probeMemory = new MemoryRuntimeContext())
+        using (var probe = new Engine(probeMemory))
+        {
+            MapHostPage(probe, CodeAddr, code.Pointer, Protection.Read | Protection.Exec);
+            blockBytes = RunSingleBlock(probe, CodeAddr, CodeAddr + 3);
+        }
+
+        using var memory = new MemoryRuntimeContext();
+        memory.ConfigureCpu(["JitMode=off", $"GlobalBlockCacheSize={blockBytes}"]);
+        using var first = new Engine(memory);
+        using var second = new Engine(memory);
+        MapHostPage(first, CodeAddr, code.Pointer, Protection.Read | Protection.Exec);
+        MapHostPage(second, CodeAddr, code.Pointer, Protection.Read | Protection.Exec);
+        Assert.Equal(blockBytes, RunSingleBlock(first, CodeAddr, CodeAddr + 3));
+        second.Eip = CodeAddr;
+        second.Run(CodeAddr + 3, 32);
+        Assert.Equal(EmuStatus.CachePressure, second.Status);
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out var used, out var limit, out var pressure));
+        Assert.Equal(blockBytes, used);
+        Assert.Equal(blockBytes, limit);
+        Assert.True(pressure > 0);
+        Assert.Equal(0UL, ReadCodeCacheStats(second).CodeCacheBytesRequested);
+        Assert.Equal(blockBytes, first.ReclaimBlockCacheAtSafePoint());
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out used, out _, out _, takePressure: true));
+        Assert.Equal(0UL, used);
+        Assert.Equal(blockBytes, RunSingleBlock(second, CodeAddr, CodeAddr + 3));
+        second.ResetAllCodeCache();
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out used, out _, out _));
+        Assert.Equal(0UL, used);
+    }
+#endif
+
 #if FIBER_GUEST_AARCH64
+#if FIBER_AARCH64_SMP
+    [Fact]
+    public void AArch64_GlobalBudgetCountsAndReclaimsEnginePrivateArenas()
+    {
+        using var code = new UnmanagedPageFixture([
+            0x00, 0x04, 0x00, 0x91, // add x0, x0, #1
+            0x01, 0x00, 0x00, 0x14  // b +4
+        ]);
+        using var memory = new MemoryRuntimeContext();
+        memory.ConfigureCpu(["JitMode=off", "GlobalBlockCacheSize=1m"]);
+        using var first = new Engine(memory);
+        first.SelectArchitecture(GuestArchitecture.AArch64);
+        MapHostPage(first, CodeAddr, code.Pointer, Protection.Read | Protection.Exec);
+        first.InstructionPointer = CodeAddr;
+        first.RunAArch64GuestSlice(2, stepping: false, sharedMemory: true);
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out var firstBytes, out _, out _));
+        Assert.True(firstBytes > 0);
+        using var sibling = first.Clone(true);
+        sibling.InstructionPointer = CodeAddr;
+        sibling.RunAArch64GuestSlice(2, stepping: false, sharedMemory: true);
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out var used, out _, out _));
+        Assert.Equal(2 * firstBytes, used);
+        Assert.Equal(firstBytes, first.ReclaimBlockCacheAtSafePoint());
+        Assert.Equal(firstBytes, sibling.ReclaimBlockCacheAtSafePoint());
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out used, out _, out _));
+        Assert.Equal(0UL, used);
+        sibling.WriteArmRegister(0, 0);
+        sibling.InstructionPointer = CodeAddr;
+        sibling.RunAArch64GuestSlice(2, stepping: false, sharedMemory: true);
+        Assert.Equal(1UL, sibling.ReadArmRegister(0));
+    }
+#endif
+
+    [Fact]
+    public void AArch64_GlobalBlockCacheCapReclaimsOldestQuiescentAddressSpace()
+    {
+        using var code = new UnmanagedPageFixture([
+            0x00, 0x04, 0x00, 0x91, // add x0, x0, #1
+            0x01, 0x00, 0x00, 0x14  // b +4
+        ]);
+        Engine CreateMapped(MemoryRuntimeContext memory)
+        {
+            var cpu = new Engine(memory);
+            cpu.SelectArchitecture(GuestArchitecture.AArch64);
+            MapHostPage(cpu, CodeAddr, code.Pointer, Protection.Read | Protection.Exec);
+            return cpu;
+        }
+        static void Warm(Engine cpu)
+        {
+            cpu.InstructionPointer = CodeAddr;
+#if FIBER_AARCH64_SMP
+            // Match the Android single-vCPU owner path. The low-level Run API
+            // defaults to an engine-private arena in an SMP build.
+            cpu.RunAArch64GuestSlice(2, stepping: false, sharedMemory: false);
+#else
+            cpu.Run(maxInsts: 2);
+#endif
+        }
+
+        ulong blockBytes;
+        using (var probeMemory = new MemoryRuntimeContext())
+        using (var probe = CreateMapped(probeMemory))
+        {
+            Warm(probe);
+            blockBytes = ReadCodeCacheStats(probe).CodeCacheBytesRequested;
+            Assert.True(blockBytes > 0);
+        }
+
+        using var memory = new MemoryRuntimeContext();
+        memory.ConfigureCpu(["JitMode=off", "BlockCacheSize=1m", $"GlobalBlockCacheSize={2 * blockBytes}"]);
+        using var scheduler = new KernelScheduler();
+        using var first = CreateMapped(memory);
+        using var second = CreateMapped(memory);
+        using var third = CreateMapped(memory);
+        _ = new FiberTask(101, TestRuntimeFactory.CreateProcess(101, memory), first, scheduler);
+        _ = new FiberTask(102, TestRuntimeFactory.CreateProcess(102, memory), second, scheduler);
+        var next = new FiberTask(103, TestRuntimeFactory.CreateProcess(103, memory), third, scheduler);
+
+        Warm(first);
+        using (var shared = first.Clone(true))
+        {
+            Warm(shared);
+            Assert.True(memory.TryGetGlobalBlockCacheBudget(out var sharedBytes, out _, out _));
+            Assert.Equal(blockBytes, sharedBytes);
+        }
+        Warm(second);
+        Warm(third);
+        Assert.Equal(EmuStatus.CachePressure, third.Status);
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out var used, out var limit, out var pressure));
+        Assert.Equal(2 * blockBytes, used);
+        Assert.Equal(2 * blockBytes, limit);
+        Assert.True(pressure > 0);
+        Assert.Equal(0UL, ReadCodeCacheStats(third).CodeCacheBytesRequested);
+
+        scheduler.ReclaimGlobalCodeCacheIfNeeded(next);
+        Assert.Equal(0UL, ReadCodeCacheStats(first).CodeCacheBytesRequested);
+        Assert.Equal(blockBytes, ReadCodeCacheStats(second).CodeCacheBytesRequested);
+        Warm(third);
+        Assert.Equal(blockBytes, ReadCodeCacheStats(third).CodeCacheBytesRequested);
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out used, out _, out pressure));
+        Assert.Equal(limit, used);
+        Assert.Equal(0UL, pressure);
+
+        // Independent emulator sessions do not consume one another's budget.
+        using var independentMemory = new MemoryRuntimeContext();
+        independentMemory.ConfigureCpu(["JitMode=off", $"GlobalBlockCacheSize={blockBytes}"]);
+        using var independent = CreateMapped(independentMemory);
+        Warm(independent);
+        Assert.True(independentMemory.TryGetGlobalBlockCacheBudget(out var independentUsed, out _, out _));
+        Assert.Equal(blockBytes, independentUsed);
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out used, out _, out _));
+        Assert.Equal(limit, used);
+
+        second.ResetAllCodeCache();
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out used, out _, out _));
+        Assert.Equal(blockBytes, used);
+        third.Dispose();
+        Assert.True(memory.TryGetGlobalBlockCacheBudget(out used, out _, out _));
+        Assert.Equal(0UL, used);
+    }
+
     [Fact]
     public void DisposedAArch64EngineCanBeFormatted()
     {

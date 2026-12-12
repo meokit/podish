@@ -14,6 +14,9 @@ public partial class KernelScheduler
         private long _idle;
         private long _slices;
         private readonly Dictionary<(int Pid, string Name), long> _byProcess = new();
+#if PODISH_AARCH64_HOT_PROFILE && FIBER_GUEST_AARCH64
+        private readonly Dictionary<int, long> _byThread = new();
+#endif
         private readonly Dictionary<int, DispatchStats> _dispatch = new();
         private readonly Dictionary<int, DispatchStats> _probeDispatch = new();
         private bool _probeSeen;
@@ -36,6 +39,9 @@ public partial class KernelScheduler
             _slices += delta;
             var key = (process.TGID, process.Comm);
             _byProcess[key] = _byProcess.GetValueOrDefault(key) + delta;
+#if PODISH_AARCH64_HOT_PROFILE && FIBER_GUEST_AARCH64
+            _byThread[task.TID] = _byThread.GetValueOrDefault(task.TID) + delta;
+#endif
             var stats = _dispatch.GetValueOrDefault(process.TGID);
             stats.Slices++;
             stats.SliceTicks += delta;
@@ -117,6 +123,22 @@ public partial class KernelScheduler
             Logger.LogWarning("[boot profile] elapsed_ms={Elapsed:F0} interval_ms={Interval:F0} slice_ms={Slice:F0} idle_ms={Idle:F0} other_ms={Other:F0} allocated={Allocated} cached={Cached} quota={Quota} processes_ms={Processes} task_snapshot={Waits} service_snapshot={Services}",
                 Ms(now - _start), Ms(now - _last), Ms(_slices), Ms(_idle), Ms(now - _last - _slices - _idle),
                 memory?.GetAllocatedBytes(), memory?.GetCachedBytes(), memory?.MemoryQuotaBytes, processes, waits, services);
+            if (OperatingSystem.IsBrowser())
+                Logger.LogWarning("[boot profile host waits] source:wakebits=count/total_ms/max_ms {Waits}",
+                    BrowserSchedulerHostBridge.TakeWaitProfile());
+            if (memory != null && memory.TryGetGlobalBlockCacheBudget(out var used, out var limit, out var denied))
+                Logger.LogWarning("[boot profile global cache] used={Used} limit={Limit} pressure={Pressure}", used, limit, denied);
+#if PODISH_AARCH64_HOT_PROFILE && FIBER_GUEST_AARCH64
+            // Activate per-state counters only for the hottest actual threads.
+            // Reports are cumulative for a selected thread after its first sample.
+            foreach (var (tid, ticks) in _byThread.OrderByDescending(p => p.Value).Take(6))
+            {
+                if (!kernel._tasks.TryGetValue(tid, out var task) || task.Exited || !task.CPU.IsAArch64) continue;
+                Logger.LogWarning("[boot profile hot thread] pid={Pid} tid={Tid} name={Name} exe={Exe} slice_ms={Slice:F0} {Stats}",
+                    task.PID, tid, task.Process.Comm, task.Process.ExecutablePath, Ms(ticks), task.CPU.DumpAArch64HotProfile());
+            }
+            _byThread.Clear();
+#endif
             foreach (var p in _byProcess.OrderByDescending(p => p.Value).Take(3))
             {
                 var task = kernel._tasks.Values.FirstOrDefault(t => t.PID == p.Key.Pid && !t.Exited);

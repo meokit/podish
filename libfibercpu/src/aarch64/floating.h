@@ -52,9 +52,7 @@ A64_FORCE_INLINE constexpr FPLayout FPBits(unsigned width) {
             uint64_t{1} << (fraction - 1)};
 }
 
-A64_FORCE_INLINE bool FPNaN(uint64_t bits, FPLayout f) {
-    return (bits & f.exponent) == f.exponent && (bits & f.fraction) != 0;
-}
+A64_FORCE_INLINE bool FPNaN(uint64_t bits, FPLayout f) { return (bits & (f.exponent | f.fraction)) > f.exponent; }
 
 A64_FORCE_INLINE bool FPSignalingNaN(uint64_t bits, FPLayout f) { return FPNaN(bits, f) && !(bits & f.quiet); }
 
@@ -85,20 +83,20 @@ inline uint64_t FPQuietNaN(State& state, uint64_t bits, FPLayout f) {
 }
 
 inline bool FPHandleNaNs(State& state, FPLayout f, std::initializer_list<uint64_t> inputs, uint64_t& result) {
+    uint64_t first_quiet = 0;
     for (const auto bits : inputs) {
-        if (FPSignalingNaN(bits, f)) {
+        if (!FPNaN(bits, f)) continue;
+        if (!(bits & f.quiet)) {
             state.fpsr |= FPInvalid;
             result = FPQuietNaN(state, bits, f);
             return true;
         }
+        // An earlier quiet NaN propagates only if there is no signaling NaN.
+        if (!first_quiet) first_quiet = bits;
     }
-    for (const auto bits : inputs) {
-        if (FPNaN(bits, f)) {
-            result = FPQuietNaN(state, bits, f);
-            return true;
-        }
-    }
-    return false;
+    if (!first_quiet) return false;
+    result = FPQuietNaN(state, first_quiet, f);
+    return true;
 }
 
 A64_FORCE_INLINE int FPCompare(uint64_t left, uint64_t right, FPLayout f) {

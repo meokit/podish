@@ -253,30 +253,31 @@ FIBERCPU_FORCE_INLINE void BuildInteger(Builder& b) {
         }
     } else if constexpr (kind == Kind::DataTwoSource) {
         const auto left = read(rn), right = read(rm);
-        const auto result = [&] {
-            if constexpr (requires { b.data_two_source(left, right, operation, width); }) {
-                return b.data_two_source(left, right, operation, width);
-            } else {
-                const auto udiv = b.udiv(left, right);
-                const auto sdiv = b.sdiv(sign_extend(left, width), sign_extend(right, width));
-                const auto variable_shift =
-                    shift_value(left, b.sub(operation, c(8)), b.bit_and(right, b.sub(width, one)));
-                auto crc = b.bit_and(left, c(0xffffffff));
-                auto data = right;
-                const auto polynomial = b.select(bit(operation, 2), c(0x82f63b78), c(0xedb88320));
-                const auto size = b.shl(c(8), b.bit_and(operation, c(3)));
-                for (unsigned i = 0; i < 64; ++i) {
-                    const auto reduce = b.bit_and(b.bit_xor(crc, data), one);
-                    const auto next = b.bit_xor(b.lsr(crc, one), b.select(reduce, polynomial, zero));
-                    crc = b.select(b.ult(c(i), size), next, crc);
-                    data = b.lsr(data, one);
-                }
-                const auto other =
-                    b.select(b.bit_and(b.ule(c(8), operation), b.ule(operation, c(11))), variable_shift, crc);
-                return b.select(b.eq(operation, c(2)), udiv, b.select(b.eq(operation, c(3)), sdiv, other));
+        if constexpr (requires { b.data_two_source(left, right, operation, width); }) {
+            // Keep the native operation in this scope so the interpreter's
+            // constant width and opcode survive inlining (including on Wasm).
+            // CRC instructions always write a 32-bit result, even for CRC32X.
+            const auto result = b.data_two_source(left, right, operation, width);
+            b.write_gpr(rd, zero, b.bit_and(result, b.select(b.ule(c(16), operation), c(0xffffffff), mask)));
+        } else {
+            const auto udiv = b.udiv(left, right);
+            const auto sdiv = b.sdiv(sign_extend(left, width), sign_extend(right, width));
+            const auto variable_shift = shift_value(left, b.sub(operation, c(8)), b.bit_and(right, b.sub(width, one)));
+            auto crc = b.bit_and(left, c(0xffffffff));
+            auto data = right;
+            const auto polynomial = b.select(bit(operation, 2), c(0x82f63b78), c(0xedb88320));
+            const auto size = b.shl(c(8), b.bit_and(operation, c(3)));
+            for (unsigned i = 0; i < 64; ++i) {
+                const auto reduce = b.bit_and(b.bit_xor(crc, data), one);
+                const auto next = b.bit_xor(b.lsr(crc, one), b.select(reduce, polynomial, zero));
+                crc = b.select(b.ult(c(i), size), next, crc);
+                data = b.lsr(data, one);
             }
-        }();
-        b.write_gpr(rd, zero, b.bit_and(result, b.select(b.ule(c(16), operation), c(0xffffffff), mask)));
+            const auto other =
+                b.select(b.bit_and(b.ule(c(8), operation), b.ule(operation, c(11))), variable_shift, crc);
+            const auto result = b.select(b.eq(operation, c(2)), udiv, b.select(b.eq(operation, c(3)), sdiv, other));
+            b.write_gpr(rd, zero, b.bit_and(result, b.select(b.ule(c(16), operation), c(0xffffffff), mask)));
+        }
     } else if constexpr (kind == Kind::Multiply) {
         const auto left = read(rn), right = read(rm);
         if constexpr (requires { b.multiply(left, right, operation, mode, width); }) {

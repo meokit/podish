@@ -166,6 +166,12 @@ public:
         code_.Op(Opcode::BrIf);
         code_.U32(depth);
     }
+    void BrTable(std::span<const uint32_t> depths, uint32_t fallback) {
+        code_.Op(Opcode::BrTable);
+        code_.U32(static_cast<uint32_t>(depths.size()));
+        for (auto depth : depths) code_.U32(depth);
+        code_.U32(fallback);
+    }
     void Return() { code_.Op(Opcode::Return); }
     void Call(uint32_t func_idx) {
         code_.Op(Opcode::Call);
@@ -497,10 +503,11 @@ public:
         return SerializeModule(handler, imports, debug_func_name);
     }
 
-    std::vector<uint8_t> BuildArmModule(std::string_view debug_func_name = {}) const {
+    std::vector<uint8_t> BuildArmModule(std::string_view debug_func_name = {},
+                                        std::span<const WasmCodeEmitter> additional = {}) const {
         using enum ValType;
         static constexpr std::array<ValType, kArmHandlerParamCount> handler{I32, I32, I64, I32};
-        return SerializeModule(handler, {}, debug_func_name);
+        return SerializeModule(handler, {}, debug_func_name, additional);
     }
 
 private:
@@ -530,7 +537,8 @@ private:
 
     std::vector<uint8_t> SerializeModule(std::span<const ValType> params,
                                          std::span<const FunctionImport> function_imports,
-                                         std::string_view debug_func_name) const {
+                                         std::string_view debug_func_name,
+                                         std::span<const WasmCodeEmitter> additional = {}) const {
         ByteBuf out;
         out.Reserve(code_.Size() + 160);
 
@@ -576,8 +584,8 @@ private:
 
         {
             ByteBuf sec;
-            sec.U32(1);
-            sec.U32(kHandlerTypeIndex);
+            sec.U32(1 + static_cast<uint32_t>(additional.size()));
+            for (size_t i = 0; i <= additional.size(); ++i) sec.U32(kHandlerTypeIndex);
             out.Section(SectionId::Function, sec);
         }
 
@@ -591,30 +599,31 @@ private:
         }
 
         {
-            std::vector<std::pair<uint32_t, ValType>> runs;
-            for (ValType t : local_types_) {
-                if (!runs.empty() && runs.back().second == t) {
-                    runs.back().first++;
-                } else {
-                    runs.emplace_back(1, t);
-                }
-            }
-
-            ByteBuf body;
-            body.Reserve(code_.Size() + 16);
-            body.U32(static_cast<uint32_t>(runs.size()));
-            for (const auto& [count, type] : runs) {
-                body.U32(count);
-                body.Byte(static_cast<uint8_t>(type));
-            }
-            body.Bytes(code_.data.data(), code_.Size());
-            body.Op(Opcode::End);
-
             ByteBuf sec;
-            sec.Reserve(body.Size() + 8);
-            sec.U32(1);
-            sec.U32(static_cast<uint32_t>(body.Size()));
-            sec.Bytes(body.data.data(), body.Size());
+            sec.U32(1 + static_cast<uint32_t>(additional.size()));
+            const auto append_body = [&](const WasmCodeEmitter& emitter) {
+                std::vector<std::pair<uint32_t, ValType>> runs;
+                for (ValType t : emitter.local_types_) {
+                    if (!runs.empty() && runs.back().second == t) {
+                        runs.back().first++;
+                    } else {
+                        runs.emplace_back(1, t);
+                    }
+                }
+                ByteBuf body;
+                body.Reserve(emitter.code_.Size() + 16);
+                body.U32(static_cast<uint32_t>(runs.size()));
+                for (const auto& [count, type] : runs) {
+                    body.U32(count);
+                    body.Byte(static_cast<uint8_t>(type));
+                }
+                body.Bytes(emitter.code_.data.data(), emitter.code_.Size());
+                body.Op(Opcode::End);
+                sec.U32(static_cast<uint32_t>(body.Size()));
+                sec.Bytes(body.data.data(), body.Size());
+            };
+            append_body(*this);
+            for (const auto& emitter : additional) append_body(emitter);
             out.Section(SectionId::Code, sec);
         }
 

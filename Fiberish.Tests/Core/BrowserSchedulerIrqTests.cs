@@ -20,6 +20,30 @@ public sealed class BrowserSchedulerIrqTests
     private const int SchedulerWake = 16;
     private const int HttpRpc = 64;
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeDeadlineWaitDoesNotRoundTripPageTimer(bool completedJit)
+    {
+        const int jitReady = 1 << 14;
+        int waits = 0;
+        BrowserSchedulerHostBridge.Configure(InputReady, OutputDrained, Timer, SchedulerWake, HttpRpc,
+            _ => throw new InvalidOperationException("Native wait must not arm a page timer."),
+            () => throw new InvalidOperationException("Native wait must not cancel a page timer."),
+            _ => { },
+            (mask, timeout) =>
+            {
+                Assert.NotEqual(0, mask & jitReady);
+                Assert.InRange(timeout, 0, 40);
+                waits++;
+                return completedJit ? jitReady : 0;
+            },
+            _ => 0, _ => 0, _ => 0, irqJitReady: jitReady);
+        BrowserSchedulerHostBridge.EnableNativeWaitTimeout();
+        BrowserSchedulerHostBridge.WaitForEvent(40);
+        Assert.Equal(1, waits);
+    }
+
     [Fact]
     public void RunnableHostReplyObserverConsumesWakeOnlyWhenRequested()
     {

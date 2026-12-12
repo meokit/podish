@@ -44,6 +44,8 @@ public class VmArea
     public ulong GrowDownGuardGap { get; set; }
 
     public string Name { get; set; } = string.Empty;
+    // User-assigned anonymous mapping label; separate from internal mapping names.
+    public string? AnonymousName { get; set; }
     public AddressSpace? VmMapping { get; set; }
 
     /// <summary>
@@ -181,6 +183,7 @@ public class VmArea
             GrowDownLimit = GrowDownLimit,
             GrowDownGuardGap = GrowDownGuardGap,
             Name = Name,
+            AnonymousName = AnonymousName,
             VmMapping = VmMapping,
             VmAnonVma = privateObj,
             SyntheticZeroStart = SyntheticZeroStart,

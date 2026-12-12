@@ -1,3 +1,5 @@
+import {waitForSharedStatus} from './interrupt-controller.mjs';
+
 // Only the dedicated emulator worker opens an exclusive volume lease. SQLite
 // metadata handles live here; a child worker manages the asynchronous acquisition
 // and bounded LRU of external payload handles. No guest path reaches OPFS directly.
@@ -13,14 +15,18 @@ function errno(error) {
     return error?.name === 'QuotaExceededError' ? ENOSPC : EIO;
 }
 
-async function openPayloadPool(directory) {
+async function openPayloadPool(volumeId) {
     const mailbox = new SharedArrayBuffer(mailboxCapacity + 16);
     const worker = new Worker(new URL('./podish-opfs-payload-worker.mjs', import.meta.url), {type: 'module'});
     try {
         await new Promise((resolve, reject) => {
-            worker.onmessage = resolve;
+            worker.onmessage = ({data}) => {
+                if (data?.ready) resolve();
+                else reject(new Error(data?.error ?? 'OPFS payload worker failed to open the volume'));
+            };
             worker.onerror = reject;
-            worker.postMessage({op: 'init', directory, mailbox});
+            // WebKit rejects cloning the directory handle to a nested worker.
+            worker.postMessage({op: 'init', volumeId, mailbox});
         });
     } catch (error) { worker.terminate(); throw error; }
     return {worker, state: new Int32Array(mailbox, 0, 1),
@@ -33,7 +39,7 @@ function payloadCall(pool, message, buffer) {
     if (message.op === 'write') pool.bytes.set(buffer);
     Atomics.store(pool.state, 0, 0);
     pool.worker.postMessage(message);
-    if (Atomics.wait(pool.state, 0, 0, 30000) === 'timed-out') {
+    if (waitForSharedStatus(pool.state, 0, 0, 30000) === 0) {
         pool.poisoned = true;
         pool.worker.terminate();
         return EIO;
@@ -68,8 +74,8 @@ export async function openDataVolume(id, create = true) {
             if (!create && name === metadataNames[0] && access.getSize() === 0)
                 throw new Error('Expected an initialized data volume.');
         }
-        const live = await directory.getDirectoryHandle('live', {create: true});
-        pool = await openPayloadPool(live);
+        await directory.getDirectoryHandle('live', {create: true});
+        pool = await openPayloadPool(id);
         const token = nextToken++;
         volumes.set(token, {lease, metadata, pool});
         return token;
