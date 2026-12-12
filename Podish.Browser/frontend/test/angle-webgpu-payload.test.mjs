@@ -4,14 +4,14 @@ import { GlesOp, BrowserGlesContract } from '../public/gles-contract.mjs';
 import { commandAngleGles, prepareAngleWebGpuProbe, GlesPayloadOffset, GlesWords, ProbeStatus }
     from '../public/angle-webgpu-probe.mjs';
 
-// Exercise the actual caller's SAB framing and Atomics reply contract, using a
-// synchronous worker stand-in only to make the returned bytes observable.
-test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
+// Shared payload writes are observable even when structured clone produces
+// a different wrapper. The independent reply contains argument words only.
+test('generic GLES shares the bounded caller view and allocates only a command header', async () => {
     const initial = Uint8Array.of(1, 2, 3, 4, 5, 6);
     const output = Uint8Array.of(7, 8, 9, 10, 11, 12);
     const args = Uint32Array.from({ length: GlesWords }, (_, i) => i + 1);
     let posts = 0, reply = 0, status = ProbeStatus.Complete, expectedOp;
-    let verifyPayload = staged => { assert.deepEqual(staged, initial); staged.set(output); };
+    let verifyPayload = borrowed => assert.deepEqual(borrowed, initial);
     globalThis.self = { crossOriginIsolated: true };
     globalThis.Worker = class {
         postMessage(message) {
@@ -20,12 +20,13 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
                 return;
             }
             posts++;
-            const { glesOp, context, draw, read, response } = message;
+            const { glesOp, context, draw, read, response, borrowedPayload } = structuredClone(message);
             assert.equal(glesOp, expectedOp);
             assert.deepEqual([context, draw, read], [4, 5, 6]);
+            assert.equal(response.byteLength, GlesPayloadOffset);
             assert.deepEqual(new Uint32Array(response, 8, GlesWords), args);
-            const staged = new Uint8Array(response, GlesPayloadOffset);
-            verifyPayload(staged);
+            assert.equal(borrowedPayload.byteOffset, 8);
+            verifyPayload(borrowedPayload);
             new Int32Array(response, 0, 2)[1] = reply;
             Atomics.store(new Int32Array(response, 0, 1), 0, status);
         }
@@ -35,9 +36,14 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
         assert.equal(await prepareAngleWebGpuProbe(), true);
         const invoke = (op, expected, expectedResult) => {
             expectedOp = op;
-            const payload = initial.slice();
+            const backing = new Uint8Array(new SharedArrayBuffer(initial.length + 16));
+            backing.fill(29);
+            const payload = backing.subarray(8, 8 + initial.length);
+            payload.set(initial);
             assert.equal(commandAngleGles(op, 4, 5, 6, args, payload), expectedResult);
             assert.deepEqual(payload, expected);
+            assert.ok(backing.subarray(0, 8).every(x => x === 29));
+            assert.ok(backing.subarray(8 + initial.length).every(x => x === 29));
         };
         for (const op of [GlesOp.GlTexImage2D, GlesOp.GlTexSubImage2D,
             GlesOp.GlTexImage3D, GlesOp.GlTexSubImage3D,
@@ -49,9 +55,7 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
             invoke(op, initial, -12);
         }
 
-        // Queries, maps, readback with gaps, mixed reflection, and commands
-        // without a reviewed direction (even the internal index range) retain
-        // exact response bytes and raw return values.
+        verifyPayload = borrowed => { assert.deepEqual(borrowed, initial); borrowed.set(output); };
         for (const op of [GlesOp.GlReadPixels, GlesOp.GlMapBufferRange, GlesOp.GlGetIntegerv,
             GlesOp.GlGetUniformIndices, GlesOp.GlGetActiveUniformsiv, GlesOp.GlUnmapBuffer,
             GlesOp.GlDeleteBuffers, BrowserGlesContract.ClientIndexRange, 9999]) {
@@ -60,13 +64,14 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
         }
 
         const beforeInvalid = posts;
-        // Recoverable allocation failure in the compressed CPU staging path
-        // must return ENOMEM, without posting a worker command or modifying
-        // the guest payload. This is a controlled failure, not a RAM stress test.
         const SharedBuffer = globalThis.SharedArrayBuffer;
         try {
             globalThis.SharedArrayBuffer = class {
-                constructor() { throw new RangeError("test staging allocation failure"); }
+                static [Symbol.hasInstance](instance) { return instance instanceof SharedBuffer; }
+                constructor(size) {
+                    if (size === GlesPayloadOffset) throw new RangeError("test reply allocation failure");
+                    return new SharedBuffer(size);
+                }
             };
             for (const op of [GlesOp.GlCompressedTexImage2D, GlesOp.GlCompressedTexSubImage2D,
                 GlesOp.GlCompressedTexImage3D, GlesOp.GlCompressedTexSubImage3D])
@@ -76,18 +81,17 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
             globalThis.SharedArrayBuffer = SharedBuffer;
         }
 
-        // Failed worker status must not copy back even for an output command.
+        verifyPayload = borrowed => assert.deepEqual(borrowed, initial);
         status = ProbeStatus.Failed;
         invoke(GlesOp.GlReadPixels, initial, -5);
         invoke(GlesOp.GlTexImage2D, initial, -5);
 
-        // Exercise the exact 2160x2400 and 4096-square tight RGBA8 payload
-        // lengths on the real SAB framing path (not a GPU performance test).
+        // The reply stays the same size for both large RGBA8 dimensions.
         status = ProbeStatus.Complete;
         reply = 0;
         expectedOp = GlesOp.GlTexImage2D;
         for (const length of [2160 * 2400 * 4, 4096 * 4096 * 4]) {
-            const bigHeap = new Uint8Array(length);
+            const bigHeap = new Uint8Array(new SharedArrayBuffer(length + 16)).subarray(8, length + 8);
             const half = length / 2;
             bigHeap[0] = 31;
             bigHeap[half - 1] = 32;
@@ -97,7 +101,6 @@ test('only proven input-only GLES payloads bypass SAB copy-back', async () => {
                 assert.equal(staged.length, length);
                 assert.deepEqual([staged[0], staged[half - 1], staged[half], staged[length - 1]],
                     [31, 32, 41, 42]);
-                staged[0] = 99;
             };
             assert.equal(commandAngleGles(expectedOp, 4, 5, 6, args, bigHeap), 0);
             assert.equal(bigHeap[0], 31);

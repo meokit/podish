@@ -1,9 +1,11 @@
 // The emulator worker runs synchronous VFS calls. OPFS handle acquisition and
 // directory deletion are asynchronous, so a dedicated child worker owns the
-// bounded pool and communicates through a single bounded synchronous mailbox.
+// bounded pool and communicates through a control-only synchronous mailbox.
+import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_RESULT_OFFSET, PayloadState} from './podish-opfs-payload-protocol.mjs';
+
 const maxHandles = 48;
 const handles = new Map();
-let directory, mailbox, state, result, bytes;
+let directory, state, result;
 
 function errno(error) {
     if (error?.name === 'NotFoundError') return -2;
@@ -42,7 +44,7 @@ async function exists(name) {
     catch (error) { if (error.name === 'NotFoundError') return false; throw error; }
 }
 
-async function operation({op, name, offset, length, mode}) {
+async function operation({op, name, offset, length, mode, backing, byteOffset}) {
     if (op === 'closeAll') {
         let rc = 0;
         for (const key of [...handles.keys()]) {
@@ -63,11 +65,22 @@ async function operation({op, name, offset, length, mode}) {
         if (mode === 2 || mode === 5) access.truncate(0);
         return 0;
     }
+    if (op === 'read' || op === 'write') {
+        if (!(backing instanceof SharedArrayBuffer) || !Number.isSafeInteger(byteOffset) ||
+            !Number.isSafeInteger(length) || byteOffset < 0 || length <= 0 ||
+            byteOffset > backing.byteLength - length || !Number.isSafeInteger(offset) ||
+            offset < 0 || offset > Number.MAX_SAFE_INTEGER - length) return -5;
+        const access = await getHandle(name);
+        // Claim after handle acquisition and immediately before touching the
+        // pinned Wasm bytes. A cancelled request can never enter this call.
+        if (Atomics.compareExchange(state, 0, PayloadState.Pending, PayloadState.Active) !== PayloadState.Pending)
+            return -5;
+        const bytes = new Uint8Array(backing, byteOffset, length);
+        return access[op](bytes, {at: offset});
+    }
     const access = await getHandle(name);
     switch (op) {
         case 'size': return access.getSize();
-        case 'read': return access.read(bytes.subarray(0, length), {at: offset});
-        case 'write': return access.write(bytes.subarray(0, length), {at: offset});
         case 'truncate': access.truncate(offset); return 0;
         case 'flush': access.flush(); return 0;
         default: return -5;
@@ -79,24 +92,27 @@ self.onmessage = async ({data}) => {
         try {
             if (typeof data.volumeId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(data.volumeId))
                 throw new Error('Invalid data volume ID');
+            if (state || !(data.mailbox instanceof SharedArrayBuffer) || data.mailbox.byteLength !== PAYLOAD_COMPLETION_BYTES)
+                throw new Error('Invalid OPFS completion mailbox');
             const storage = await navigator.storage.getDirectory();
             const parent = await storage.getDirectoryHandle('podish-data-volumes-v1');
             const volume = await parent.getDirectoryHandle(data.volumeId);
             directory = await volume.getDirectoryHandle('live');
-            mailbox = data.mailbox;
-            state = new Int32Array(mailbox, 0, 1);
-            result = new Float64Array(mailbox, 8, 1);
-            bytes = new Uint8Array(mailbox, 16);
+            state = new Int32Array(data.mailbox, 0, 1);
+            result = new Float64Array(data.mailbox, PAYLOAD_RESULT_OFFSET, 1);
             self.postMessage({ready: true});
         } catch (error) {
             self.postMessage({ready: false, error: String(error)});
         }
         return;
     }
+    if (!state || Atomics.load(state, 0) !== PayloadState.Pending) return;
     try { result[0] = await operation(data); }
     catch (error) { result[0] = errno(error); }
     finally {
-        Atomics.store(state, 0, 1);
+        const current = Atomics.load(state, 0);
+        if (current === PayloadState.Pending || current === PayloadState.Active)
+            Atomics.compareExchange(state, 0, current, PayloadState.Complete);
         Atomics.notify(state, 0);
     }
 };

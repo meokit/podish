@@ -1,0 +1,23 @@
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_helpers.cpp
+@@ -37,4 +37,5 @@
+                                            uint32_t pitch,
+                                            uint32_t allocationSize,
+                                            uint32_t reverseRows);
++extern "C" int podish_seed_read_pixels_fallback(const void *destination);
+ extern "C" int podish_write_mapped_rows(WGPUBuffer buffer,
+@@ -1042,5 +1043,13 @@
+             return angle::Result::Continue;
+         }
+     }
++    // The browser only snapshots the original guest bytes for this native
++    // packing path. Preserve clipping and pack gaps before any native write.
++    if (podish_seed_read_pixels_fallback(pixels) < 0)
++    {
++        ANGLE_TRY(bufferHelper.unmap());
++        ANGLE_CHECK_GL_ALLOC(contextWgpu, false);
++    }
++
+ #endif
+     const uint8_t *readPixelBuffer = bufferHelper.getMapReadPointer(0, allocationSize);

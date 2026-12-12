@@ -42,10 +42,9 @@ receipt; a late Module cannot publish into a reused slot.
 
 ## Shared linear-memory control ABI
 
-The initial bootstrap SAB is replaced at the real Worker ready handshake
-with a byte-offset descriptor into the native statically allocated region
-of CoreCLR's shared WebAssembly memory. The five aligned little-endian
-32-bit atomic words are:
+The Worker ready handshake publishes a byte-offset descriptor into the
+native statically allocated region of CoreCLR's shared WebAssembly memory.
+The five aligned little-endian 32-bit atomic words are:
 
 | index | owner/protocol |
 | --- | --- |
@@ -77,10 +76,14 @@ rejects a shared BufferSource), returns a structured-cloned
 **after** posting the receipt. Only the guest owner can instantiate and
 install the function-table entry. Native polling avoids JS calls until
 the received sequence changes. This is the same pin/receipt lifetime
-pattern as existing resident GPU input/output leases. Other payload
-rings (terminal, HTTP, tunnel) still have their separate ABI; moving
-their payload storage and producer/consumer operations into the same
-memory is a separate follow-up, not claimed complete here.
+pattern as existing resident GPU input/output leases. The terminal, log,
+frame state, HTTP request descriptors and tunnel rings occupy bounded
+regions of the same backing. Tailnet control and DERP allocate their
+regions when opened. HTTP publishes a pinned Wasm destination for each
+read. The page writes the received or verified cache view there in one
+turn and publishes completion before the owner releases the pin.
+Persistent Android file payloads use that Wasm backing directly in the
+OPFS worker, with a 16-byte completion mailbox per open volume.
 
 ## Synchronous RunSlice scheduling
 

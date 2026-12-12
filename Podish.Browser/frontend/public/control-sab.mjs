@@ -2,6 +2,7 @@
 // queue layout, not the terminal packet records or the tunnel packet slots.
 import {attachQueue, createQueueStorage} from './sab-ring.mjs'
 import {IRQ_CONTROL, IRQ_CONTROL_OUTPUT} from './interrupt-controller.mjs'
+import {sharedRegion} from './shared-region.mjs'
 
 export const CONTROL_STREAM_CAPACITY = 2 * 1024 * 1024
 export const CONTROL_PENDING = 0, CONTROL_OPEN = 1, CONTROL_CLOSED = 2,
@@ -17,7 +18,8 @@ export function createControlStorage() {
 }
 
 export function attachControlStorage({ingressBuffer, egressBuffer, controlBuffer}) {
-    const words = new Int32Array(controlBuffer)
+    const control = sharedRegion(controlBuffer, 8)
+    const words = new Int32Array(control.buffer, control.byteOffset, 2)
     return {
         ingress: attachQueue(ingressBuffer, CONTROL_STREAM_CAPACITY),
         egress: attachQueue(egressBuffer, CONTROL_STREAM_CAPACITY),

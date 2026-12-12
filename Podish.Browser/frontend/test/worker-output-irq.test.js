@@ -1,18 +1,18 @@
+import {sharedTransportFixture} from './shared-transport-fixture.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createPodishWorkerClient} from '../src/worker-client.js'
-import {attachQueue, EVENT_CONTROL} from '../public/sab-ring.mjs'
+import {EVENT_CONTROL} from '../public/sab-ring.mjs'
 import {attachInterruptController, IRQ_OUTPUT_READY, IRQ_OUTPUT_DRAINED} from '../public/interrupt-controller.mjs'
 
 test('the browser observes the first GPU frame without a worker message', {timeout: 2000}, async () => {
-    let frame
+    const {data, transport: {frame}} = sharedTransportFixture()
     class FakeWorker extends EventTarget {
-        postMessage(message) {
-            if (message.type === 'init-sab')
-                queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {data: {type: 'ready'}})))
-            if (message.type === 'attach-gpu-desktop')
-                frame = new Int32Array(message.frameState)
+        constructor() {
+            super()
+            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {data})))
         }
+        postMessage() {}
         terminate() {}
     }
 
@@ -33,13 +33,13 @@ test('the browser observes the first GPU frame without a worker message', {timeo
 })
 
 test('a control-only output drain signals freed SAB capacity', {timeout: 2000}, async () => {
-    let storage
+    const {data, transport: {output}} = sharedTransportFixture()
     class FakeWorker extends EventTarget {
-        postMessage(message) {
-            if (message.type !== 'init-sab') return
-            storage = message
-            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {data: {type: 'ready'}})))
+        constructor() {
+            super()
+            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {data})))
         }
+        postMessage() {}
         terminate() {}
     }
 
@@ -48,8 +48,7 @@ test('a control-only output drain signals freed SAB capacity', {timeout: 2000}, 
     const client = createPodishWorkerClient()
     try {
         await client.ready
-        const output = attachQueue(storage.outputBuffer, storage.outputCapacity)
-        const irq = attachInterruptController(storage.irqBuffer)
+        const irq = attachInterruptController(data.sharedHostControl)
         const delivered = new Promise(resolve => client.onControl(resolve))
         assert.ok(output.tryWritePacketLossy(EVENT_CONTROL, Uint8Array.of(1)))
         irq.signal(IRQ_OUTPUT_READY)
@@ -63,30 +62,27 @@ test('a control-only output drain signals freed SAB capacity', {timeout: 2000}, 
     }
 })
 
-test('ready switches IRQ pump to a region in shared Wasm memory, and fatal owner errors propagate', {timeout: 2000}, async () => {
-    let storage, fake
-    const memory = new WebAssembly.Memory({initial:1, maximum:2, shared:true})
-    const descriptor = {buffer: memory.buffer, byteOffset:64}
+test('the shared Wasm IRQ survives growth and delivers fatal owner errors', {timeout: 2000}, async () => {
+    let fake
+    const {memory, data, transport: {output}} = sharedTransportFixture()
     class FakeWorker extends EventTarget {
-        constructor() { super(); fake = this }
-        postMessage(message) {
-            if (message.type !== 'init-sab') return
-            storage = message
-            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
-                data: {type:'ready', sharedHostControl:descriptor}
-            })))
+        constructor() {
+            super()
+            fake = this
+            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {data})))
         }
-        terminate() {}
+        postMessage() {}
+        terminate() { this.terminated = true }
     }
     const previousWorker = globalThis.Worker
     globalThis.Worker = FakeWorker
     const client = createPodishWorkerClient()
     try {
-        // Register before ready: a pump must not sleep on the old SAB.
+        // A callback registered before the shared region arrives still receives output.
         const delivered = new Promise(resolve => client.onControl(resolve))
         await client.ready
-        const output = attachQueue(storage.outputBuffer, storage.outputCapacity)
-        const irq = attachInterruptController(descriptor)
+        memory.grow(1)
+        const irq = attachInterruptController({...data.sharedHostControl, buffer: memory.buffer})
         output.tryWritePacketLossy(EVENT_CONTROL, Uint8Array.of(3))
         irq.signal(IRQ_OUTPUT_READY)
         assert.deepEqual(await delivered, Uint8Array.of(3))
@@ -94,6 +90,7 @@ test('ready switches IRQ pump to a region in shared Wasm memory, and fatal owner
         const failure = new Promise(resolve => client.onError(resolve))
         fake.dispatchEvent(new MessageEvent('message', {data:{type:'worker-fatal', error:'stack parked'}}))
         assert.equal((await failure).message, 'stack parked')
+        assert.equal(fake.terminated, true)
     } finally {
         client.terminate()
         globalThis.Worker = previousWorker

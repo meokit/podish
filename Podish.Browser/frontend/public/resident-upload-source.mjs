@@ -55,13 +55,3 @@ export function residentUploadSource(backing, descriptors, length) {
     }
     return total === length ? { segments, length } : null;
 }
-
-export function copyResidentUpload(source) {
-    const payload = new Uint8Array(source.length);
-    let offset = 0;
-    for (const segment of source.segments) {
-        payload.set(segment, offset);
-        offset += segment.length;
-    }
-    return payload;
-}

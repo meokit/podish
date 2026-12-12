@@ -48,10 +48,19 @@ export async function prepareAngleWebGpuProbe(canvas = null, frameState = null) 
     }
 }
 
-function waitForAngleReply(response) {
+function waitForAngleReply(response, borrowed = false) {
     const state = new Int32Array(response, 0, 1);
     const status = waitForSharedStatus(state, 0, 0, 10000);
     if (status === 0) {
+        if (borrowed) {
+            // The caller's synchronous managed frame keeps this view pinned.
+            // A timeout cannot prove that ANGLE has stopped using the view.
+            try {
+                self.postMessage({ type: 'worker-fatal', error: 'ANGLE GLES command timed out with a live Wasm view.' });
+            } finally {
+                for (;;) Atomics.wait(state, 0, Atomics.load(state, 0));
+            }
+        }
         worker.terminate();
         worker = null;
         console.warn('ANGLE WebGPU ioctl timed out');
@@ -68,41 +77,27 @@ export function commandAngleWebGpuDisplay(op, id, first, second) {
     return waitForAngleReply(response) === ProbeStatus.Complete ? new Int32Array(response)[1] : -2;
 }
 
-// Only these staged payloads are proven input-only: invokeGles passes the
-// bytes to a const GL pointer and returns without writing a payload response.
-// Unknown commands, queries, mapped buffers, readback (with preserved gaps),
-// and mixed input/output reflection all keep the existing copy-back contract.
-const inputOnlyGlesPayloads = new Set([
-    GlesOp.GlTexImage2D, GlesOp.GlTexSubImage2D,
-    GlesOp.GlTexImage3D, GlesOp.GlTexSubImage3D,
-    GlesOp.GlCompressedTexImage2D, GlesOp.GlCompressedTexSubImage2D,
-    GlesOp.GlCompressedTexImage3D, GlesOp.GlCompressedTexSubImage3D,
-    GlesOp.GlBufferData, GlesOp.GlBufferSubData,
-]);
-
 export function commandAngleGles(op, context, draw, read, args, payload) {
     if (!worker)
         return -95; // EOPNOTSUPP
+    if (!(payload instanceof Uint8Array) ||
+        (payload.length && !(payload.buffer instanceof SharedArrayBuffer))) return -22;
     let response;
     try {
-        response = new SharedArrayBuffer(GlesPayloadOffset + payload.length);
+        response = new SharedArrayBuffer(GlesPayloadOffset);
     } catch (error) {
-        // Allocation can fail on memory-constrained hosts even for a legal
-        // CPU texture upload. Return ENOMEM rather than trap the guest.
-        if (error instanceof RangeError && payload.length && (op === GlesOp.GlTexImage2D || op === GlesOp.GlTexSubImage2D ||
-            op === GlesOp.GlCompressedTexImage2D || op === GlesOp.GlCompressedTexSubImage2D ||
-            op === GlesOp.GlCompressedTexImage3D || op === GlesOp.GlCompressedTexSubImage3D))
-            return -12;
+        if (error instanceof RangeError) return -12;
         throw error;
     }
     new Uint32Array(response, 8, GlesWords).set(args);
-    const staged = new Uint8Array(response, GlesPayloadOffset);
-    staged.set(payload);
-    worker.postMessage({ glesOp: op, context, draw, read, response });
-    if (waitForAngleReply(response) !== ProbeStatus.Complete)
+    try {
+        worker.postMessage({ glesOp: op, context, draw, read, response,
+            borrowedPayload: payload.length ? payload : null });
+    } catch {
+        return -5;
+    }
+    if (waitForAngleReply(response, payload.length !== 0) !== ProbeStatus.Complete)
         return -5; // EIO
-    if (!inputOnlyGlesPayloads.has(op))
-        payload.set(staged);
     return new Int32Array(response, 0, 2)[1];
 }
 
@@ -169,6 +164,8 @@ export function pollAngleResidentUpload(token) {
 // GPU wait and CPU commit are separate. No writable backing descriptor
 // leaves the scheduler until the worker has positively announced readiness.
 let readbackPending = null;
+export const ReadbackControlWords = 4;
+export const ReadbackState = Object.freeze({ Pending: 0, Ready: 1, Complete: 2, SeedFallback: 3 });
 export function residentReadbackCommand(op, args, length) {
     return args instanceof Uint32Array && args.length === GlesWords &&
         Number.isInteger(length) && length >= 256 * 1024 && length <= 16 * 1024 * 1024 &&
@@ -181,24 +178,25 @@ export function residentReadbackCommand(op, args, length) {
 
 export function submitAngleReadback(op, context, draw, read, args, payload, irqBuffer, trace = false) {
     if (!worker || readbackPending || residentPending || nextResidentToken >= 0x7fffffff) return -95;
-    if (!(payload instanceof Uint8Array) || !residentReadbackCommand(op, args, payload.length) ||
+    if (!(payload instanceof Uint8Array) || !(payload.buffer instanceof SharedArrayBuffer) ||
+        !residentReadbackCommand(op, args, payload.length) ||
         !isInterruptControllerStorage(irqBuffer)) return -22;
     let response, control;
     try {
-        response = new SharedArrayBuffer(GlesPayloadOffset + payload.length);
-        control = new SharedArrayBuffer(8);
+        response = new SharedArrayBuffer(GlesPayloadOffset);
+        control = new SharedArrayBuffer(ReadbackControlWords * Int32Array.BYTES_PER_ELEMENT);
         new Uint32Array(response, 8, GlesWords).set(args);
-        if (op === GlesOp.GlReadPixels)
-            new Uint8Array(response, GlesPayloadOffset).set(payload); // preserve fallback bytes
     } catch (error) {
         if (error instanceof RangeError) return -12;
         throw error;
     }
     const token = nextResidentToken++;
     readbackPending = { token, response, control: new Int32Array(control), length: payload.length,
-        op, trace, started: performance.now(), ready: false, decided: false };
+        op, trace, started: performance.now(), ready: false, decided: ReadbackState.Pending, seeded: false };
     try {
-        worker.postMessage({ glesOp: op, context, draw, read, response, readback: { token, control, irqBuffer } });
+        // Structured cloning a view of shared Wasm memory keeps the same backing.
+        worker.postMessage({ glesOp: op, context, draw, read, response,
+            readback: { token, control, irqBuffer, payload } });
     } catch {
         readbackPending = null;
         return -5;
@@ -210,51 +208,60 @@ export function pollAngleReadback(token) {
     const p = readbackPending;
     if (!p || p.token !== token) return PendingResidentResult;
     const state = Atomics.load(p.control, 0);
-    if (state === 1 && !p.decided) {
+    if (state === ReadbackState.Ready && p.decided !== state) {
         p.ready = true;
-        return 1;
+        return state;
     }
-    return state === 2 ? 2 : PendingResidentResult;
+    if (state === ReadbackState.SeedFallback && p.decided !== state)
+        return state;
+    return state === ReadbackState.Complete ? state : PendingResidentResult;
 }
 
 // Only the scheduler owner may call this with a freshly checked output
 // lease. It must not run another Guest task until terminal acknowledgment.
 // A fallback decision carries no backing and can wait cooperatively.
-export function decideAngleReadback(token, heap = null, descriptors = null) {
+export function decideAngleReadback(token, heap = null, descriptors = null, seeded = true) {
     const p = readbackPending;
-    if (!p || p.token !== token || p.decided || Atomics.load(p.control, 0) !== 1) return -22;
+    if (!p || p.token !== token) return -22;
+    const phase = Atomics.load(p.control, 0);
+    if (p.decided === phase || (phase !== ReadbackState.Ready && phase !== ReadbackState.SeedFallback))
+        return -22;
     let commit = null;
     if (heap && descriptors) {
-        if (!(heap instanceof Uint8Array) || !(heap.buffer instanceof SharedArrayBuffer) ||
+        if (phase !== ReadbackState.Ready || !(heap instanceof Uint8Array) ||
+            !(heap.buffer instanceof SharedArrayBuffer) ||
             !residentUploadSource(heap.buffer, descriptors, p.length)) return -22;
         commit = { backing: heap.buffer, descriptors: new Uint32Array(descriptors) };
     }
-    try { worker.postMessage({ readbackDecision: token, commit }); }
+    try { worker.postMessage({ readbackDecision: token, phase, commit, seeded }); }
     catch { return -5; }
-    p.decided = true;
+    p.decided = phase;
+    if (phase === ReadbackState.SeedFallback) p.seeded = seeded;
     if (!commit) return 0;
     // No timeout is a proof that the writable consumer has stopped.
     // Only the actual terminal reply permits releasing the lease.
     for (;;) {
         const state = Atomics.load(p.control, 0);
-        if (state === 2) break;
+        if (state === ReadbackState.Complete) break;
         waitForSharedStatus(p.control, 0, state);
     }
     return 0;
 }
 
-export function finishAngleReadback(token, payload, direct) {
+export function finishAngleReadback(token, direct) {
     const p = readbackPending;
-    if (!p || p.token !== token || Atomics.load(p.control, 0) !== 2 ||
-        !(payload instanceof Uint8Array) || payload.length !== p.length ||
+    if (!p || p.token !== token || Atomics.load(p.control, 0) !== ReadbackState.Complete ||
         !(direct instanceof Int32Array) || direct.length !== 1)
         return PendingResidentResult;
     const status = new Int32Array(p.response, 0, 2);
     const result = Atomics.load(status, 0) === ProbeStatus.Complete ? status[1] : -5;
     direct[0] = Atomics.load(p.control, 1);
-    if (result >= 0 && !direct[0]) payload.set(new Uint8Array(p.response, GlesPayloadOffset));
     if (p.trace) console.info('READBACK_SETTLED', JSON.stringify({
         op: p.op, bytes: p.length, ready: p.ready, direct: Boolean(direct[0]),
+        guestSnapshotBytes: p.seeded ? p.length : 0,
+        angleHeapCopyBytes: Atomics.load(p.control, 2),
+        mappedGpuCopyBytes: Atomics.load(p.control, 3),
+        sabStagingCopyBytes: 0,
         result, elapsedMs: performance.now() - p.started
     }));
     readbackPending = null;

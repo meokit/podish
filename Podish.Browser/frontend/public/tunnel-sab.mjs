@@ -1,3 +1,5 @@
+import {sharedRegion} from './shared-region.mjs'
+
 // A packet-oriented SPSC sidecar, separate from the terminal byte ring.
 // Like sab-ring.mjs: read/write cursors, rejected writes, reserved header word.
 export const TUNNEL_SLOT_COUNT = 16
@@ -8,18 +10,19 @@ export const TUNNEL_MSG_SIZE = -7
 const HEADER_WORDS = 4
 const READ = 0, WRITE = 1, DROPPED = 2
 const STRIDE = 4 + TUNNEL_PACKET_CAPACITY
-const STORAGE_BYTES = HEADER_WORDS * 4 + TUNNEL_SLOT_COUNT * STRIDE
+export const TUNNEL_RING_BYTES = HEADER_WORDS * 4 + TUNNEL_SLOT_COUNT * STRIDE
 
 export function createTunnelRingStorage() {
-    return new SharedArrayBuffer(STORAGE_BYTES)
+    return new SharedArrayBuffer(TUNNEL_RING_BYTES)
 }
 
-export function attachTunnelRing(buffer) {
-    if (!(buffer instanceof SharedArrayBuffer) || buffer.byteLength !== STORAGE_BYTES)
-        throw new Error('Invalid tunnel ring storage')
-    const header = new Int32Array(buffer, 0, HEADER_WORDS)
-    const data = new Uint8Array(buffer, HEADER_WORDS * 4)
-    const lengths = new Int32Array(buffer, HEADER_WORDS * 4)
+export function attachTunnelRing(storage) {
+    const {buffer, byteOffset} = sharedRegion(storage, TUNNEL_RING_BYTES)
+    const header = new Int32Array(buffer, byteOffset, HEADER_WORDS)
+    const payloadAt = byteOffset + HEADER_WORDS * 4
+    const payloadBytes = TUNNEL_RING_BYTES - HEADER_WORDS * 4
+    const data = new Uint8Array(buffer, payloadAt, payloadBytes)
+    const lengths = new Int32Array(buffer, payloadAt, payloadBytes / 4)
     const offset = cursor => (cursor % TUNNEL_SLOT_COUNT) * STRIDE
     const readable = () => (Atomics.load(header, WRITE) - Atomics.load(header, READ)) >>> 0
 
@@ -79,15 +82,15 @@ export function attachTunnelRing(buffer) {
 // Control is independent of ring capacity, so stop wakes even on full queues.
 const STOP = 0, WAITING = 1, WAITS = 2, NOTIFIED = 3, LAST_WAIT_US = 4
 const CONTROL_WORDS = 5
+export const TUNNEL_CONTROL_BYTES = CONTROL_WORDS * 4
 
 export function createTunnelControlStorage() {
-    return new SharedArrayBuffer(CONTROL_WORDS * 4)
+    return new SharedArrayBuffer(TUNNEL_CONTROL_BYTES)
 }
 
-export function attachTunnelControl(buffer) {
-    if (!(buffer instanceof SharedArrayBuffer) || buffer.byteLength !== CONTROL_WORDS * 4)
-        throw new Error('Invalid tunnel control storage')
-    const words = new Int32Array(buffer)
+export function attachTunnelControl(storage) {
+    const {buffer, byteOffset} = sharedRegion(storage, TUNNEL_CONTROL_BYTES)
+    const words = new Int32Array(buffer, byteOffset, CONTROL_WORDS)
     return {
         buffer,
         reset() { words.fill(0) },

@@ -211,6 +211,25 @@ mergeInto(LibraryManager.library, {
     },
 });
 
+// A matched module can defer seeding the native output until the ordinary
+// pack path. Clipping or GL pack state may advance the native pointer from
+// the real allocation start while the entire original span remains relevant.
+mergeInto(LibraryManager.library, {
+    podish_seed_read_pixels_fallback__async: true,
+    podish_seed_read_pixels_fallback__sig: 'ip',
+    podish_seed_read_pixels_fallback__postset: 'Module["podishLazyReadbackFallback"] = true;',
+    podish_seed_read_pixels_fallback: function (destination) {
+        const output = Module['podishReadPixelsOutput'];
+        destination >>>= 0;
+        if (!output?.seedFallback || output.attempted || destination < output.address ||
+            destination - output.address >= output.bytes.length) return 0;
+        return Asyncify.handleAsync(async () => {
+            try { return await output.seedFallback() ? 1 : -1; }
+            catch { return -1; }
+        });
+    },
+});
+
 // Only the validated read-only MapBufferRange backend calls this import.
 // The actual GPU buffer remains mapped until the scoped delivery returns.
 mergeInto(LibraryManager.library, {

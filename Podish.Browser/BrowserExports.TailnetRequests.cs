@@ -6,6 +6,9 @@ namespace Podish.Browser;
 
 public static partial class BrowserExports
 {
+    // Two 2 MiB byte rings with four-word headers, plus two transport status words.
+    private const int TailnetTransportSize = 2 * (2 * 1024 * 1024 + 4 * sizeof(int)) + 2 * sizeof(int);
+
     // The guest scheduler services these requests through the input ring.
     // It can be parked in Atomics.wait, where worker messages cannot run.
     private static void DispatchTailnetRequest(ReadOnlySpan<byte> payload)
@@ -19,6 +22,12 @@ public static partial class BrowserExports
             var args = request.RootElement[1];
             switch (method)
             {
+                case "GetTailnetControlStorage":
+                    BrowserSabInterop.PublishTailnetStorage(id, false, AllocateHostTransport(1, TailnetTransportSize), TailnetTransportSize);
+                    break;
+                case "GetTailnetDerpStorage":
+                    BrowserSabInterop.PublishTailnetStorage(id, true, AllocateHostTransport(2, TailnetTransportSize), TailnetTransportSize);
+                    break;
                 case nameof(StartControlSession):
                     Reply(StartControlSession(Arg(0), Arg(1), Arg(2), Arg(3), Arg(4)));
                     break;

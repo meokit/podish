@@ -1,4 +1,5 @@
-import { GlesPayloadOffset, GlesWords, ProbeStatus, ProbePixelOffset, ProbePixelBytes, residentReadbackCommand } from './angle-webgpu-probe.mjs';
+import { GlesPayloadOffset, GlesWords, ProbeStatus, ProbePixelOffset, ProbePixelBytes,
+    ReadbackControlWords, ReadbackState, residentReadbackCommand } from './angle-webgpu-probe.mjs';
 import { createGpuDisplay } from './angle-webgpu-display.mjs';
 import { residentUploadSource, residentUploadCommand } from './resident-upload-source.mjs';
 import { attachInterruptController, isInterruptControllerStorage, IRQ_SCHEDULER_WAKE } from './interrupt-controller.mjs';
@@ -25,11 +26,17 @@ async function loadAngle() {
 // Always finish the previous context operation before starting the next.
 let commandTail = null;
 let activeReadback = null;
+const readbackControlBytes = ReadbackControlWords * Int32Array.BYTES_PER_ELEMENT;
 function decideReadback(data) {
     const active = activeReadback;
-    if (!active || active.token !== data.readbackDecision || !active.resolve) return;
+    if (!active || active.token !== data.readbackDecision || active.phase !== data.phase || !active.resolve)
+        return;
     const resolve = active.resolve;
     active.resolve = null;
+    if (data.phase === ReadbackState.SeedFallback) {
+        resolve(data.seeded === true);
+        return;
+    }
     const target = data.commit && residentUploadSource(data.commit.backing, data.commit.descriptors, active.length);
     resolve(target ? target.segments : null);
 }
@@ -46,7 +53,8 @@ self.onmessage = event => {
 };
 
 async function handleCommand({ data: { prepare, canvas, frameState, displayOp, id, first, second, glesOp, context, draw, read,
-                                  esMajor, foreground, background, response, fenceOp, completion, residentUpload, readback } }) {
+                                  esMajor, foreground, background, response, fenceOp, completion, residentUpload,
+                                  readback, borrowedPayload } }) {
     if (prepare) {
         if (runtimeFailed) {
             self.postMessage({ ready: false });
@@ -55,7 +63,8 @@ async function handleCommand({ data: { prepare, canvas, frameState, displayOp, i
         try {
             const angle = await (modulePromise ??= loadAngle());
             if (angle && canvas) {
-                const frame = frameState ? new Int32Array(frameState) : null;
+                const frame = frameState instanceof Int32Array ? frameState :
+                    frameState ? new Int32Array(frameState) : null;
                 display = await createGpuDisplay(angle, canvas, frame && ((width, height) => {
                     Atomics.store(frame, 1, height);
                     Atomics.store(frame, 0, width);
@@ -97,27 +106,41 @@ async function handleCommand({ data: { prepare, canvas, frameState, displayOp, i
                 resident.trace = residentUpload.trace === true;
             }
             let output = null;
+            let payload = new Uint8Array(response, GlesPayloadOffset);
+            if (borrowedPayload != null) {
+                if (residentUpload || readback || response.byteLength !== GlesPayloadOffset ||
+                    !(borrowedPayload instanceof Uint8Array) || !(borrowedPayload.buffer instanceof SharedArrayBuffer))
+                    return;
+                payload = borrowedPayload;
+            }
             if (readback) {
-                const length = response.byteLength - GlesPayloadOffset;
-                if (activeReadback || !(readback.control instanceof SharedArrayBuffer) ||
-                    readback.control.byteLength !== 8 || !Number.isInteger(readback.token) ||
+                payload = readback.payload;
+                if (activeReadback || response.byteLength !== GlesPayloadOffset ||
+                    !(readback.control instanceof SharedArrayBuffer) ||
+                    readback.control.byteLength !== readbackControlBytes || !Number.isInteger(readback.token) ||
+                    !(payload instanceof Uint8Array) || !(payload.buffer instanceof SharedArrayBuffer) ||
                     !isInterruptControllerStorage(readback.irqBuffer) ||
-                    !residentReadbackCommand(glesOp, new Uint32Array(response, 8, GlesWords), length)) return;
+                    !residentReadbackCommand(glesOp, new Uint32Array(response, 8, GlesWords), payload.length)) return;
                 const control = new Int32Array(readback.control);
-                activeReadback = { token: readback.token, length, resolve: null };
+                const active = activeReadback = { token: readback.token, length: payload.length, resolve: null, phase: 0 };
+                const requestDecision = phase => new Promise(resolve => {
+                    active.resolve = resolve;
+                    active.phase = phase;
+                    Atomics.store(control, 0, phase);
+                    Atomics.notify(control, 0);
+                    attachInterruptController(readback.irqBuffer).signal(IRQ_SCHEDULER_WAKE);
+                });
                 output = {
-                    chooseTarget: () => new Promise(resolve => {
-                        activeReadback.resolve = resolve;
-                        Atomics.store(control, 0, 1);
-                        Atomics.notify(control, 0);
-                        attachInterruptController(readback.irqBuffer).signal(IRQ_SCHEDULER_WAKE);
-                    }),
+                    chooseTarget: () => requestDecision(ReadbackState.Ready),
+                    seedFallback: () => requestDecision(ReadbackState.SeedFallback),
                     markDirect: () => Atomics.store(control, 1, 1),
+                    recordHeapCopy: bytes => Atomics.add(control, 2, bytes),
+                    recordMappedCopy: bytes => Atomics.add(control, 3, bytes),
                 };
             }
             new Int32Array(response, 0, 2)[1] = await display.gles(
                 glesOp, context, draw, read, new Uint32Array(response, 8, GlesWords),
-                new Uint8Array(response, GlesPayloadOffset), resident, output);
+                payload, resident, output);
             status = ProbeStatus.Complete;
             return;
         }
@@ -175,10 +198,10 @@ async function handleCommand({ data: { prepare, canvas, frameState, displayOp, i
     } finally {
         Atomics.store(state, 0, status);
         Atomics.notify(state, 0);
-        if (readback?.control instanceof SharedArrayBuffer && readback.control.byteLength === 8) {
+        if (readback?.control instanceof SharedArrayBuffer && readback.control.byteLength === readbackControlBytes) {
             activeReadback = null;
             const control = new Int32Array(readback.control);
-            Atomics.store(control, 0, 2);
+            Atomics.store(control, 0, ReadbackState.Complete);
             Atomics.notify(control, 0);
             if (isInterruptControllerStorage(readback.irqBuffer))
                 attachInterruptController(readback.irqBuffer).signal(IRQ_SCHEDULER_WAKE);

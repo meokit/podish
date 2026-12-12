@@ -1,4 +1,5 @@
 import {waitForSharedStatus} from './interrupt-controller.mjs';
+import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_RESULT_OFFSET, PayloadState} from './podish-opfs-payload-protocol.mjs';
 
 // Only the dedicated emulator worker opens an exclusive volume lease. SQLite
 // metadata handles live here; a child worker manages the asynchronous acquisition
@@ -9,14 +10,14 @@ let nextToken = 1;
 const EIO = -5;
 const ENOSPC = -28;
 const metadataNames = ['metadata.sqlite3', 'metadata.sqlite3-wal', 'metadata.sqlite3-shm', 'metadata.sqlite3-journal'];
-const mailboxCapacity = 512 * 1024;
+const payloadTimeoutMs = 30000;
 function errno(error) {
     if (error?.name === 'NotFoundError') return -2;
     return error?.name === 'QuotaExceededError' ? ENOSPC : EIO;
 }
 
 async function openPayloadPool(volumeId) {
-    const mailbox = new SharedArrayBuffer(mailboxCapacity + 16);
+    const mailbox = new SharedArrayBuffer(PAYLOAD_COMPLETION_BYTES);
     const worker = new Worker(new URL('./podish-opfs-payload-worker.mjs', import.meta.url), {type: 'module'});
     try {
         await new Promise((resolve, reject) => {
@@ -30,23 +31,39 @@ async function openPayloadPool(volumeId) {
         });
     } catch (error) { worker.terminate(); throw error; }
     return {worker, state: new Int32Array(mailbox, 0, 1),
-        result: new Float64Array(mailbox, 8, 1), bytes: new Uint8Array(mailbox, 16), poisoned: false};
+        result: new Float64Array(mailbox, PAYLOAD_RESULT_OFFSET, 1), poisoned: false};
 }
 
-function payloadCall(pool, message, buffer) {
+function payloadCall(pool, message) {
     if (pool.poisoned) return EIO;
-    if (buffer && buffer.length > mailboxCapacity) return EIO;
-    if (message.op === 'write') pool.bytes.set(buffer);
-    Atomics.store(pool.state, 0, 0);
+    const {state} = pool;
+    const deadline = performance.now() + payloadTimeoutMs;
+    const remaining = () => Math.max(0, deadline - performance.now());
+    Atomics.store(state, 0, PayloadState.Pending);
     pool.worker.postMessage(message);
-    if (waitForSharedStatus(pool.state, 0, 0, 30000) === 0) {
+    let status = waitForSharedStatus(state, 0, PayloadState.Pending, remaining());
+    if (status === PayloadState.Pending) {
+        status = Atomics.compareExchange(state, 0, PayloadState.Pending, PayloadState.Cancelled);
+    }
+    if (status === PayloadState.Pending) {
         pool.poisoned = true;
         pool.worker.terminate();
         return EIO;
     }
-    const n = pool.result[0];
-    if (message.op === 'read' && n > 0) buffer.set(pool.bytes.subarray(0, n));
-    return n;
+    if (status === PayloadState.Active) {
+        status = waitForSharedStatus(state, 0, PayloadState.Active, remaining());
+        if (status === PayloadState.Active) {
+            // The synchronous managed import still pins the caller's memory.
+            // The page may discard this runtime, but this frame must stay
+            // parked while the child could still access that memory.
+            try {
+                self.postMessage({type: 'worker-fatal', error: 'OPFS payload I/O timed out with an active Wasm buffer.'});
+            } finally {
+                for (;;) Atomics.wait(state, 0, Atomics.load(state, 0));
+            }
+        }
+    }
+    return status === PayloadState.Complete ? pool.result[0] : EIO;
 }
 
 export async function openDataVolume(id, create = true) {
@@ -239,26 +256,21 @@ export function dataVolumeImports(getHeap) {
         if (!Number.isSafeInteger(offset) || offset < 0) return EIO;
         return operation(token, access => access[method](transferBuffer(ptr, length), {at: offset}));
     }
-    function payload(token, ino, op, extra = {}, buffer) {
+    function payload(token, ino, op, extra = {}) {
         const volume = volumes.get(token);
         if (!volume || typeof ino !== 'string' || !/^[0-9]+$/.test(ino)) return EIO;
-        try { return payloadCall(volume.pool, {op, name: ino + '.bin', ...extra}, buffer); }
+        try { return payloadCall(volume.pool, {op, name: ino + '.bin', ...extra}); }
         catch (error) { return errno(error); }
     }
     function payloadTransfer(token, ino, offset, ptr, length, op) {
-        if (!Number.isSafeInteger(offset) || offset < 0) return EIO;
-        let buffer = transferBuffer(ptr, length);
-        let total = 0;
-        while (buffer.length) {
-            const chunk = buffer.subarray(0, mailboxCapacity);
-            const n = payload(token, ino, op, {offset, length: chunk.length}, chunk);
-            if (n < 0) return n;
-            total += n;
-            if (n !== chunk.length) break;
-            offset += n;
-            buffer = buffer.subarray(n);
-        }
-        return total;
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0 ||
+            offset > Number.MAX_SAFE_INTEGER - length) return EIO;
+        if (!length) return 0;
+        try {
+            const bytes = transferBuffer(ptr, length);
+            if (!(bytes.buffer instanceof SharedArrayBuffer)) return EIO;
+            return payload(token, ino, op, {offset, length, backing: bytes.buffer, byteOffset: bytes.byteOffset});
+        } catch (error) { return errno(error); }
     }
     return {
         dataVolumeLength: token => operation(token, access => access.getSize()),

@@ -1,7 +1,8 @@
+import {sharedTransportFixture} from './shared-transport-fixture.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createPodishWorkerClient, podishWorker, replaceLegacyWorker, terminateLegacyWorker, writeSessionInput} from '../src/worker-client.js'
-import {attachQueue, EVENT_CONTROL} from '../public/sab-ring.mjs'
+import {EVENT_CONTROL} from '../public/sab-ring.mjs'
 import {attachInterruptController, IRQ_OUTPUT_READY} from '../public/interrupt-controller.mjs'
 
 test('Linux console adopts the same authenticated worker, preserving terminal callbacks', {timeout: 2000}, async () => {
@@ -9,13 +10,11 @@ test('Linux console adopts the same authenticated worker, preserving terminal ca
     class FakeWorker extends EventTarget {
         constructor() {
             super()
+            this.fixture = sharedTransportFixture()
             workers.push(this)
+            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {data: this.fixture.data})))
         }
-        postMessage(message) {
-            if (message.type !== 'init-sab') return
-            this.storage = message
-            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {data: {type: 'ready'}})))
-        }
+        postMessage() {}
         terminate() { this.terminated = true }
     }
     const previous = globalThis.Worker
@@ -34,9 +33,8 @@ test('Linux console adopts the same authenticated worker, preserving terminal ca
         assert.equal(replaceLegacyWorker(authorized), authorized)
         assert.equal(workers[0].terminated, true)
         assert.equal(workers[1].terminated, undefined)
-        const storage = workers[1].storage
-        const output = attachQueue(storage.outputBuffer, storage.outputCapacity)
-        const irq = attachInterruptController(storage.irqBuffer)
+        const {data, transport: {output}} = workers[1].fixture
+        const irq = attachInterruptController(data.sharedHostControl)
         assert.ok(output.tryWritePacketLossy(EVENT_CONTROL, Uint8Array.of(2)))
         irq.signal(IRQ_OUTPUT_READY)
         assert.deepEqual(await delivered, Uint8Array.of(2))

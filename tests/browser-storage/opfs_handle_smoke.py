@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real Chromium OPFS adapter smoke, no guest/Wasm required; fresh browser profile."""
+"""Real browser smoke for OPFS I/O into shared Wasm memory."""
 import argparse
 import functools
 import http.server
@@ -24,21 +24,54 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--channel", default="chrome")
+    parser.add_argument("--engine", choices=("chromium", "webkit"), default="chromium")
     args = parser.parse_args()
     module = pathlib.Path(__file__).resolve().parents[2] / "Podish.Browser/frontend/public/podish-data-volume.mjs"
     with tempfile.TemporaryDirectory(prefix="podish-opfs-smoke-") as directory:
         root = pathlib.Path(directory)
         shutil.copyfile(module, root / "podish-data-volume.mjs")
         shutil.copyfile(module.with_name("podish-opfs-payload-worker.mjs"), root / "podish-opfs-payload-worker.mjs")
+        shutil.copyfile(module.with_name("podish-opfs-payload-protocol.mjs"), root / "podish-opfs-payload-protocol.mjs")
         shutil.copyfile(module.with_name("interrupt-controller.mjs"), root / "interrupt-controller.mjs")
         (root / "index.html").write_text("<!doctype html>", encoding="utf8")
         (root / "test-worker.mjs").write_text("""
 import {openDataVolume, closeDataVolume, dataVolumeImports, sqliteIo} from './podish-data-volume.mjs';
-const heap = new Uint8Array(32);
-const io = dataVolumeImports(() => heap);
+import {PAYLOAD_COMPLETION_BYTES, PayloadState} from './podish-opfs-payload-protocol.mjs';
+const memory = new WebAssembly.Memory({initial: 2, maximum: 24, shared: true});
+const largeOffset = memory.buffer.byteLength + 16;
+const largeLength = 1024 * 1024 + 19;
+const io = dataVolumeImports(() => new Uint8Array(memory.buffer));
+const WorkerType = Worker;
+let rejectNextRead = false;
+let timeoutState = null;
+let completionState;
+globalThis.Worker = class extends WorkerType {
+    postMessage(message) {
+        if (message.op === 'init') {
+            if (message.mailbox.byteLength !== PAYLOAD_COMPLETION_BYTES)
+                throw Error('Payload capacity was reserved in the mailbox');
+            completionState = new Int32Array(message.mailbox, 0, 1);
+        }
+        if (message.op === 'read' || message.op === 'write') {
+            if (message.backing !== memory.buffer || !Number.isSafeInteger(message.byteOffset))
+                throw Error('Guest bytes were not passed by shared Wasm descriptor');
+            if (rejectNextRead && message.op === 'read') {
+                rejectNextRead = false;
+                message = {...message, byteOffset: message.backing.byteLength};
+            }
+            if (timeoutState !== null) {
+                Atomics.store(completionState, 0, timeoutState);
+                return;
+            }
+        }
+        super.postMessage(message);
+    }
+};
+const payloadByte = i => (i * 29 + (i >>> 9)) & 255;
 let token;
 onmessage = async ({data}) => {
     try {
+        const heap = new Uint8Array(memory.buffer);
         if (data === 'open') token = await openDataVolume('smoke');
         if (data === 'write') {
             heap.set([1, 2, 3, 4, 5], 4);
@@ -52,6 +85,13 @@ onmessage = async ({data}) => {
                 if (io.payloadOpen(token, String(i), 4) !== 0) throw Error('LRU open failed');
                 if (io.payloadWrite(token, String(i), 0, 4, 5) !== 5) throw Error('LRU write failed');
             }
+            memory.grow(18);
+            const large = new Uint8Array(memory.buffer, largeOffset, largeLength);
+            for (let i = 0; i < large.length; i++) large[i] = payloadByte(i);
+            if (io.payloadOpen(token, '160', 4) !== 0) throw Error('large open failed');
+            if (io.payloadWrite(token, '160', 0, largeOffset, largeLength) !== largeLength)
+                throw Error('large write failed');
+            if (io.payloadFlush(token, '160') !== 0) throw Error('large flush failed');
         }
         if (data === 'read') {
             heap.fill(9);
@@ -63,8 +103,33 @@ onmessage = async ({data}) => {
                 throw Error('metadata not durable');
             if (io.payloadRead(token, '100', 0, 4, 5) !== 5 || heap.slice(4,9).join(',') !== '1,2,3,4,5')
                 throw Error('evicted handle bytes lost');
+            rejectNextRead = true;
+            if (io.payloadRead(token, '42', 8190, 20, 5) !== -5 || !heap.subarray(20, 25).every(byte => byte === 9))
+                throw Error('malformed worker-side span was accepted');
+            if (io.payloadRead(token, '42', 8190, heap.length - 1, 2) !== -5)
+                throw Error('out-of-bounds Wasm span was accepted');
+            memory.grow(18);
+            const large = new Uint8Array(memory.buffer, largeOffset, largeLength);
+            if (io.payloadRead(token, '160', 0, largeOffset, largeLength) !== largeLength ||
+                !large.every((byte, i) => byte === payloadByte(i))) throw Error('large direct read mismatch');
+            const eof = new Uint8Array(memory.buffer, 20, 5);
+            eof.fill(9);
+            if (io.payloadRead(token, '160', largeLength - 2, 20, eof.length) !== 2 ||
+                eof[0] !== payloadByte(largeLength - 2) || eof[1] !== payloadByte(largeLength - 1) ||
+                !eof.subarray(2).every(byte => byte === 9)) throw Error('short read modified untaken bytes');
         }
         if (data === 'close') closeDataVolume(token);
+        if (data === 'timeout-before-claim' || data === 'timeout-after-claim') {
+            timeoutState = data === 'timeout-before-claim' ? PayloadState.Pending : PayloadState.Active;
+            const now = performance.now.bind(performance);
+            let reads = 0;
+            Object.defineProperty(performance, 'now', {configurable: true, value: () => now() + (++reads > 1 ? 31000 : 0)});
+            try {
+                if (io.payloadRead(token, '42', 8190, 4, 5) !== -5 ||
+                    Atomics.load(completionState, 0) !== PayloadState.Cancelled)
+                    throw Error('Unclaimed payload was not safely withdrawn');
+            } finally { delete performance.now; }
+        }
         postMessage({ok:true});
     } catch (error) { postMessage({ok:false, error:String(error)}); }
 };
@@ -75,7 +140,9 @@ onmessage = async ({data}) => {
         thread.start()
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch(channel=args.channel, headless=True)
+                engine = getattr(p, args.engine)
+                options = {"channel": args.channel} if args.engine == "chromium" else {}
+                browser = engine.launch(headless=True, **options)
                 page = browser.new_page()
                 page.goto(f"http://127.0.0.1:{server.server_port}/")
                 result = page.evaluate("""async () => {
@@ -104,7 +171,23 @@ onmessage = async ({data}) => {
                     require(await cmd(b,'read'));
                     require(await cmd(b,'close'));
                     b.terminate();
-                    return 'PASS: exclusive OPFS lease, cross-worker durable offset I/O';
+                    const c = worker();
+                    require(await cmd(c, 'open'));
+                    require(await cmd(c, 'timeout-before-claim'));
+                    c.terminate();
+                    const d = worker();
+                    for (let i=0; i<30; ++i) {
+                        result = await cmd(d,'open');
+                        if (result.ok) break;
+                        await new Promise(r => setTimeout(r, 50));
+                    }
+                    require(result);
+                    try {
+                        const fatal = await cmd(d, 'timeout-after-claim');
+                        if (fatal.type !== 'worker-fatal' || !fatal.error.includes('active Wasm buffer'))
+                            throw Error('A claimed buffer escaped a timed-out import');
+                    } finally { d.terminate(); }
+                    return 'PASS: OPFS lease, direct Wasm I/O across growth, and safe timeout handling';
                 }""")
                 print(result)
                 browser.close()

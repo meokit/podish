@@ -99,12 +99,86 @@ test('readback invocation: direct completion, native fallback, and failed attemp
     assert.equal(frees, 3);
 });
 
+test('matched ANGLE snapshots pixels only when the native pack path can write', async () => {
+    const length = 512 * 128 * 4, address = 8;
+    const payload = new Uint8Array(new SharedArrayBuffer(length));
+    const guest = new Uint8Array(new SharedArrayBuffer(length));
+    const heap = new Uint8Array(length + 16);
+    const commands = { [GlesOp.GlReadPixels]: ['glReadPixels', 'iiiiiip'] };
+    const args = Uint32Array.of(0, 0, 512, 128, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, 0, 0, 0, 0, 0);
+    const mapped = new Uint8Array(length);
+    mapped.fill(8);
+    const LibraryManager = { library: {} };
+    let mode, snapshots, stagedBytes, mappedBytes, direct;
+    const angle = {
+        podishLazyReadbackFallback: true,
+        HEAPU8: heap, _malloc: () => address, _free: () => {},
+        async _GL_ReadPixels(...values) {
+            assert.equal(values[6], address);
+            const output = angle.podishReadPixelsOutput;
+            assert.ok(heap.subarray(address, address + length).every(x => x === 92));
+            if (mode === 'mapped') {
+                output.attempted = true;
+                assert.equal(deliverReadback(output, mapped, length, 1, length, false,
+                    await output.chooseTarget()), 1);
+            } else if (mode !== 'no-op') {
+                // ANGLE advances the pointer when the requested rectangle is clipped.
+                const seed = LibraryManager.library.podish_seed_read_pixels_fallback;
+                assert.equal(seed(address + length), 0);
+                const result = await seed(address + 12);
+                if (mode === 'denied') {
+                    assert.equal(result, -1);
+                    return;
+                }
+                assert.equal(result, 1);
+                assert.ok(heap.subarray(address, address + length).every(x => x === 17));
+                heap.fill(6, address + 12, address + 16);
+            }
+        },
+    };
+    vm.runInNewContext(librarySource, { Module: angle, LibraryManager, mergeInto: Object.assign,
+        Asyncify: { handleAsync: callback => callback() } });
+    const output = {
+        chooseTarget: async () => [guest.subarray(0, 17), guest.subarray(17)],
+        seedFallback: async () => {
+            ++snapshots;
+            if (mode === 'denied') return false;
+            payload.set(guest);
+            return true;
+        },
+        markDirect: () => direct = true,
+        recordHeapCopy: n => stagedBytes += n,
+        recordMappedCopy: n => mappedBytes += n,
+    };
+    for (mode of ['mapped', 'fallback', 'no-op', 'denied']) {
+        direct = false;
+        snapshots = stagedBytes = mappedBytes = 0;
+        heap.fill(92); guest.fill(17); payload.fill(19);
+        const result = await invokeGles(angle, commands, GlesOp.GlReadPixels, args, payload, null, null, output);
+        assert.equal(result, mode === 'denied' ? -5 : 0);
+        assert.equal(direct, mode === 'mapped' || mode === 'no-op');
+        assert.equal(snapshots, mode === 'fallback' || mode === 'denied' ? 1 : 0);
+        assert.equal(stagedBytes, mode === 'fallback' ? length * 2 : 0);
+        assert.equal(mappedBytes, mode === 'mapped' ? length : 0);
+        assert.ok(guest.every(x => x === (mode === 'mapped' ? 8 : 17)));
+        if (mode === 'fallback') {
+            assert.ok(payload.subarray(0, 12).every(x => x === 17));
+            assert.ok(payload.subarray(12, 16).every(x => x === 6));
+            assert.ok(payload.subarray(16).every(x => x === 17));
+        } else assert.ok(payload.every(x => x === 19));
+    }
+});
+
 test('two-phase reply publishes writable segments only after GPU readiness', async () => {
     const { prepareAngleWebGpuProbe, submitAngleReadback, pollAngleReadback,
-        decideAngleReadback, finishAngleReadback, GlesWords, GlesPayloadOffset, ProbeStatus }
+        decideAngleReadback, finishAngleReadback, GlesWords, GlesPayloadOffset, ProbeStatus, ReadbackControlWords,
+        ReadbackState }
         = await import('../public/angle-webgpu-probe.mjs');
     const length = 256 * 1024;
-    const payload = new Uint8Array(length); payload.fill(11);
+    const scratch = new Uint8Array(new SharedArrayBuffer(length + 32));
+    scratch.fill(13);
+    const payload = scratch.subarray(12, 12 + length);
+    payload.fill(11);
     const args = new Uint32Array(GlesWords);
     args.set([0, 0, 512, 128, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE]);
     const backing = new Uint8Array(new SharedArrayBuffer(length + 32));
@@ -120,13 +194,20 @@ test('two-phase reply publishes writable segments only after GPU readiness', asy
                 ++decisions;
                 assert.equal(message.readbackDecision, request.readback.token);
                 const output = new Int32Array(request.readback.control);
+                if (message.phase === ReadbackState.SeedFallback) {
+                    assert.equal(message.seeded, true);
+                    assert.equal(message.commit, null);
+                    assert.ok(request.readback.payload.every(x => x === 23));
+                    Atomics.store(output, 0, ReadbackState.Ready);
+                    return;
+                }
                 if (message.commit) {
                     assert.equal(message.commit.backing, backing.buffer);
                     assert.notEqual(message.commit.descriptors.buffer, desc.buffer);
                     backing.fill(25, 7, 7 + length);
                     Atomics.store(output, 1, 1);
                 } else {
-                    new Uint8Array(request.response, GlesPayloadOffset).fill(28);
+                    request.readback.payload.fill(28);
                 }
                 const result = new Int32Array(request.response, 0, 2);
                 result[1] = 0;
@@ -135,7 +216,12 @@ test('two-phase reply publishes writable segments only after GPU readiness', asy
                 Atomics.notify(output, 0);
                 return;
             }
-            request = message;
+            request = structuredClone(message);
+            assert.equal(request.response.byteLength, GlesPayloadOffset);
+            assert.equal(request.readback.control.byteLength, ReadbackControlWords * 4);
+            assert.equal(request.readback.payload.byteOffset, 12);
+            assert.equal(request.readback.payload.length, length);
+            assert.notEqual(request.readback.payload.buffer, payload.buffer);
             assert.equal(message.readback.backing, undefined);
             assert.equal(message.readback.descriptors, undefined);
         }
@@ -158,20 +244,26 @@ test('two-phase reply publishes writable segments only after GPU readiness', asy
         assert.equal(decideAngleReadback(token, backing, desc), 0);
         const direct = new Int32Array(1);
         assert.equal(pollAngleReadback(token), 2);
-        assert.equal(finishAngleReadback(token, payload, direct), 0);
+        assert.equal(finishAngleReadback(token, direct), 0);
         assert.equal(direct[0], 1);
         assert.ok(payload.every(x => x === 11));
         assert.ok(backing.subarray(7, 7 + length).every(x => x === 25));
         assert.ok(backing.subarray(0, 7).every(x => x === 19));
         assert.equal(decideAngleReadback(token, backing, desc), -22);
         const fallback = submit();
-        Atomics.store(new Int32Array(request.readback.control), 0, 1);
-        assert.equal(pollAngleReadback(fallback), 1);
+        Atomics.store(new Int32Array(request.readback.control), 0, ReadbackState.SeedFallback);
+        assert.equal(pollAngleReadback(fallback), ReadbackState.SeedFallback);
+        assert.equal(decideAngleReadback(fallback, backing, desc), -22);
+        payload.fill(23);
         assert.equal(decideAngleReadback(fallback), 0);
-        assert.equal(finishAngleReadback(fallback, payload, direct), 0);
+        assert.equal(pollAngleReadback(fallback), ReadbackState.Ready);
+        assert.equal(decideAngleReadback(fallback), 0);
+        assert.equal(finishAngleReadback(fallback, direct), 0);
         assert.equal(direct[0], 0);
         assert.ok(payload.every(x => x === 28));
-        assert.equal(decisions, 2);
+        assert.ok(scratch.subarray(0, 12).every(x => x === 13));
+        assert.ok(scratch.subarray(12 + length).every(x => x === 13));
+        assert.equal(decisions, 3);
     } finally {
         delete globalThis.self;
         delete globalThis.Worker;

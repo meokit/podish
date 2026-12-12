@@ -26,7 +26,7 @@ replacement = """            pollAngleReadback: token => {
 if s.count(needle) != 1:
     raise RuntimeError("missing readback poll hook")
 s = s.replace(needle, replacement)
-needle = "                if (!count) return decideAngleReadback(token);"
+needle = "                if (!count) return decideAngleReadback(token, null, null, seeded);"
 replacement = """                if (lifecycleSubmitted) {
                     if (count) throw new Error('Cancelled readback tried to publish a writable run');
                     console.info('LIFECYCLE readback fallback without output lease');
@@ -35,10 +35,8 @@ replacement = """                if (lifecycleSubmitted) {
 if s.count(needle) != 1:
     raise RuntimeError("missing readback decision hook")
 s = s.replace(needle, replacement)
-needle = """                return finishAngleReadback(token, heap.subarray(at, at + length),
-                    new Int32Array(heap.buffer, flag, 1));"""
-replacement = """                const result = finishAngleReadback(token, heap.subarray(at, at + length),
-                    new Int32Array(heap.buffer, flag, 1));
+needle = """                return finishAngleReadback(token, new Int32Array(heap.buffer, flag, 1));"""
+replacement = """                const result = finishAngleReadback(token, new Int32Array(heap.buffer, flag, 1));
                 if (lifecycleSubmitted) console.info('LIFECYCLE readback settled', result);
                 return result;"""
 if s.count(needle) != 1:

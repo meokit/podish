@@ -93,13 +93,17 @@ try {
         previousTerminal = terminal;
         if (process.env.GLES_SHARED_LIFECYCLE_TEST === 'readback-stop' && terminal.includes('[process exited: 1]')) {
             const needed = ['LIFECYCLE readback submitted', 'LIFECYCLE readback stop queued',
-                'LIFECYCLE readback fallback without output lease', 'LIFECYCLE readback settled 0'];
+                'LIFECYCLE readback fallback without output lease'];
             let previous = -1;
             for (const marker of needed) {
                 const index = lifecycleLog.indexOf(marker);
                 if (index <= previous) throw new Error('Missing/out-of-order readback lifecycle marker: ' + marker);
                 previous = index;
             }
+            // An older ANGLE module can ask for the initial destination
+            // snapshot after Stop. A revoked guest read correctly settles EIO.
+            if (!lifecycleLog.slice(previous + 1).some(marker => /^LIFECYCLE readback settled (0|-5)$/.test(marker)))
+                throw new Error('Missing readback terminal receipt after Stop');
             if ((guestOutput + terminal).includes(expected)) throw new Error('Guest continued after forced stop');
             console.log('PASS: real shared readback stop/drain without output lease');
             break;
