@@ -30,6 +30,7 @@ def main():
         root = pathlib.Path(directory)
         shutil.copyfile(module, root / "podish-data-volume.mjs")
         shutil.copyfile(module.with_name("podish-opfs-payload-worker.mjs"), root / "podish-opfs-payload-worker.mjs")
+        shutil.copyfile(module.with_name("interrupt-controller.mjs"), root / "interrupt-controller.mjs")
         (root / "index.html").write_text("<!doctype html>", encoding="utf8")
         (root / "test-worker.mjs").write_text("""
 import {openDataVolume, closeDataVolume, dataVolumeImports, sqliteIo} from './podish-data-volume.mjs';

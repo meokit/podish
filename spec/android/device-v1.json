@@ -25,6 +25,7 @@
     "dpi": 120,
     "vcpus": 1,
     "cpuOptions": ["JitMode=exact", "BlockCacheSize=64m", "GlobalBlockCacheSize=384m"],
+    "wasmCpuOptions": ["WasmJitBatch=1", "WasmJitBatchSlots=4096", "JitHotThreshold=2048"],
     "renderer": "software",
     "androidVersion": 13,
     "architecture": "arm64",

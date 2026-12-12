@@ -19,6 +19,7 @@
 #include "aarch64/hot_profile.h"
 #endif
 #if FIBERCPU_AARCH64_WASM_JIT
+#include "browser_host_control.h"
 #include "jit/arm_wasm_builder.h"
 #include "jit/wasm_runtime.h"
 #else
@@ -44,11 +45,16 @@ extern "C" FIBERCPU_AARCH64_HANDLER_ABI int64_t FiberArmJitLeave(A64_HANDLER_PAR
 }
 
 #if FIBERCPU_AARCH64_WASM_JIT
+FIBERCPU_AARCH64_HANDLER_ABI int64_t ArmWasmJitBranchDirect(A64_HANDLER_PARAMS) {
+    const auto& branch = GetExtraOperands(*current);
+    A64_RESOLVE_BRANCH_TARGET_INLINE(branch.secondary, branch.primary, false, true);
+}
+
 FIBERCPU_AARCH64_HANDLER_ABI int64_t ArmWasmJitBranchIndirect(A64_HANDLER_PARAMS) {
     const auto target = state.pc;
     const auto& extra = GetExtraOperands(*current);
     A64_RESOLVE_BRANCH_TARGET_INLINE(target == extra.primary + 4 ? current->NextOp<true>()->payload : extra.secondary,
-                                     target, true);
+                                     target, true, true);
 }
 #endif
 
@@ -97,9 +103,234 @@ void DetachWasmBlock(BasicBlock& block, uint16_t rearm_threshold) {
     block.header.chain.jit_hot_count = rearm_threshold;
 }
 
+// Android/browser uses page-local groups. Each logical module slot reserves
+// one dispatcher. Both reservation and
+// publication are owned by the same Wasm worker as MMU invalidation.
+// JS promises only hold a result; they never mutate guest state.
+constexpr uint32_t kArmWasmBatchMembers = 32;
+constexpr uint32_t kArmWasmBatchPending = 4;
+
+class ArmWasmBatchCache {
+    struct Module {
+        std::vector<BasicBlock*> members;
+        const void* arena;
+        uint16_t rearm;
+        uint32_t ticket;
+        bool pending = true;
+    };
+
+public:
+    void Submit(const void* arena, EmuState& engine, BasicBlock& root, bool region, uint16_t rearm_threshold) {
+        if (root.flags & BasicBlock::WasmBatchMemberFlag) return;
+        if (pending_.size() >= kArmWasmBatchPending || !fiber_wasm_async_has_capacity(kArmWasmBatchPending)) {
+            root.header.chain.jit_hot_count = rearm_threshold;
+            ++deferred_;
+            return;
+        }
+
+        // Use only live decoded blocks from the same virtual/host page. Root
+        // is always first; prefer the most frequently entered neighboring
+        // blocks, then use spare room for other decoded eligible entries.
+        std::vector<BasicBlock*> candidates{&root};
+        const auto& cache = engine.mmu.code_cache();
+        const auto capacity = cache.run_options->wasm_jit_batch_slots;
+        const auto hot_threshold = cache.run_options->hot_threshold.value_or(uint16_t{8});
+        if (cache.arm_blocks) {
+            const auto page = cache.arm_blocks->pages.find(reinterpret_cast<uintptr_t>(root.executable_page));
+            if (page != cache.arm_blocks->pages.end()) {
+                for (auto* block : page->second) {
+                    if (block == &root || !block->IsValid() ||
+                        (block->start_pc() & ~aarch64::detail::PageMask) !=
+                            (root.start_pc() & ~aarch64::detail::PageMask) ||
+                        !(block->flags & BasicBlock::NativeJitEligibleFlag) ||
+                        block->header.chain.jit_hot_count == hot_threshold ||
+                        (block->flags & (BasicBlock::FastJitFlag | BasicBlock::WasmBatchMemberFlag)) ||
+                        block->header.entry != block->FirstOp()->handler ||
+                        engine.mmu.lookup_arm_block(block->start_pc(), block->executable_page) != block)
+                        continue;
+                    candidates.push_back(block);
+                }
+                const auto order = [](const BasicBlock* a, const BasicBlock* b) {
+                    return std::tie(a->header.chain.jit_hot_count, a->header.chain.pc_low) <
+                           std::tie(b->header.chain.jit_hot_count, b->header.chain.pc_low);
+                };
+                const auto end = candidates.begin() + std::min<size_t>(kArmWasmBatchMembers, candidates.size());
+                std::partial_sort(candidates.begin() + 1, end, candidates.end(), order);
+                candidates.resize(static_cast<size_t>(end - candidates.begin()));
+            }
+        }
+        auto batch = CompileArmWasmBatch(candidates, &aarch64::detail::FiberArmJitLeave, region);
+        for (auto* block : candidates) {
+            if (std::find(batch.members.begin(), batch.members.end(), block) != batch.members.end()) continue;
+            block->flags &= ~BasicBlock::NativeJitEligibleFlag;
+            block->header.chain.jit_hot_count = 0;
+        }
+        if (batch.bytes.empty()) {
+            // Unsupported root: don't repeatedly submit an empty module.
+            root.header.chain.jit_hot_count = 0;
+            ++empty_;
+            return;
+        }
+
+        // Like v86, cap the number of live modules, not the number of
+        // translated blocks. Full means retire ALL modules across arenas
+        // before allocating the next ticket, including pending results.
+        if (table_.Size() && table_.LiveSlots() == table_.Size()) {
+            ++flushes_;
+            while (!modules_.empty()) Retire(modules_.begin()->first);
+        }
+
+        if (next_ticket_ == 0) ++next_ticket_;
+        auto module =
+            std::make_unique<Module>(Module{std::move(batch.members), arena, rearm_threshold, next_ticket_++});
+        auto* owner = module.get();
+        // Capacity is per browser Worker, fixed when its first module pool
+        // is initialized. Each Android device has its own owner Worker.
+        const int slot = table_.Acquire(capacity, owner, arena);
+        if (slot < 0) {
+            root.header.chain.jit_hot_count = rearm_threshold;
+            ++failures_;
+            return;
+        }
+        const auto byte_count = batch.bytes.size();
+        if (!SubmitWasmAsync(owner->ticket, std::move(batch.bytes), kArmWasmBatchPending)) {
+            table_.Release(slot, owner, false);  // Never installed.
+            root.header.chain.jit_hot_count = rearm_threshold;
+            ++failures_;
+            return;
+        }
+        ++submitted_;
+        submitted_blocks_ += owner->members.size();
+        submitted_bytes_ += byte_count;
+        for (auto* block : owner->members) {
+            block->flags |= BasicBlock::WasmBatchMemberFlag;
+            block->header.chain.jit_hot_count = 0;
+            membership_.emplace(block, slot);
+        }
+        if (!(root.flags & BasicBlock::WasmBatchMemberFlag)) root.header.chain.jit_hot_count = 0;
+        modules_.emplace(slot, std::move(module));
+        pending_.push_back(slot);
+        TraceFastCode(root.start_pc(), uintptr_t(slot), byte_count, owner->members.size());
+    }
+
+    // Called only at the outer engine boundary, never during execution of a
+    // generated handler. Every pending member is detached by invalidation
+    // before its decoded storage can be destroyed.
+    void Poll() {
+        for (size_t i = 0; i < pending_.size();) {
+            const int slot = pending_[i];
+            auto& module = *modules_.at(slot);
+            const int result = fiber_wasm_poll_async(module.ticket, slot);
+            if (!result) {
+                ++i;
+                continue;
+            }
+            pending_[i] = pending_.back();
+            pending_.pop_back();
+            module.pending = false;
+            if (result < 0) {
+                ++failures_;
+                Retire(slot);
+                continue;
+            }
+            for (uint32_t entry = 0; entry < module.members.size(); ++entry) {
+                auto& block = *module.members[entry];
+                assert(block.IsValid() && (block.flags & BasicBlock::WasmBatchMemberFlag));
+                block.header.wasm_entry_index = entry;
+                block.header.chain.jit_hot_count = 0;
+                block.header.entry = reinterpret_cast<HandlerFunc>(uintptr_t(slot));
+                block.flags |= BasicBlock::FastJitFlag;
+            }
+            ++published_;
+            published_blocks_ += module.members.size();
+        }
+    }
+
+    void Invalidate(BasicBlock& block) {
+        auto it = membership_.find(&block);
+        if (it != membership_.end()) Retire(it->second);
+    }
+
+    void ReleaseArena(const void* arena) {
+        for (auto it = modules_.begin(); it != modules_.end();) {
+            const auto slot = it->first;
+            const bool owned = it->second->arena == arena;
+            ++it;
+            if (owned) Retire(slot);
+        }
+    }
+
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    bool Used() const { return submitted_ != 0; }
+    void ProfileEntry(uintptr_t slot) { table_.ProfileEntry(slot); }
+    std::string ProfileSnapshot() const {
+        const auto branch_fields = [](std::string prefix, const aarch64::WasmBranchProfile& p) {
+            return prefix + "attempts=" + std::to_string(p.attempts) + " " + prefix +
+                   "budget_exits=" + std::to_string(p.budget_exits) + " " + prefix +
+                   "linked=" + std::to_string(p.linked) + " " + prefix + "jit_linked=" + std::to_string(p.jit_linked) +
+                   " " + prefix + "same_module=" + std::to_string(p.same_module) + " " + prefix +
+                   "other_module_same_page=" + std::to_string(p.other_module_same_page) + " ";
+        };
+        return table_.ProfileSnapshot() + "batch_submitted=" + std::to_string(submitted_) +
+               " batch_submitted_blocks=" + std::to_string(submitted_blocks_) +
+               " batch_submitted_bytes=" + std::to_string(submitted_bytes_) +
+               " batch_published=" + std::to_string(published_) +
+               " batch_published_blocks=" + std::to_string(published_blocks_) +
+               " batch_live_blocks=" + std::to_string(membership_.size()) +
+               " batch_pending=" + std::to_string(pending_.size()) + " batch_deferred=" + std::to_string(deferred_) +
+               " batch_empty=" + std::to_string(empty_) + " batch_failures=" + std::to_string(failures_) +
+               " batch_flushes=" + std::to_string(flushes_) + " batch_cancelled=" + std::to_string(cancelled_) + " " +
+               branch_fields("wasm_direct_", aarch64::wasm_direct_branches) +
+               branch_fields("wasm_indirect_", aarch64::wasm_indirect_branches);
+    }
+#endif
+
+private:
+    void Retire(int slot) {
+        auto it = modules_.find(slot);
+        assert(it != modules_.end());
+        auto& module = *it->second;
+        if (module.pending) {
+            fiber_wasm_cancel_async(module.ticket);
+            std::erase(pending_, slot);
+            ++cancelled_;
+        }
+        for (auto* block : module.members) {
+            membership_.erase(block);
+            block->flags &= ~BasicBlock::WasmBatchMemberFlag;
+            block->header.wasm_entry_index = 0;
+            DetachWasmBlock(*block, block->IsValid() ? module.rearm : 0);
+        }
+        // Detach every member before clearing the installed dispatcher.
+        table_.Release(slot, &module, !module.pending);
+        modules_.erase(it);
+    }
+
+    WasmTablePool table_;
+    std::unordered_map<int, std::unique_ptr<Module>> modules_;
+    std::unordered_map<BasicBlock*, int> membership_;
+    std::vector<int> pending_;
+    uint32_t next_ticket_ = 1;
+    uint64_t submitted_ = 0, submitted_blocks_ = 0, submitted_bytes_ = 0;
+    uint64_t published_ = 0, published_blocks_ = 0, deferred_ = 0, empty_ = 0;
+    uint64_t failures_ = 0, flushes_ = 0, cancelled_ = 0;
+};
+
+ArmWasmBatchCache& ArmBatchCache() {
+    static auto* const cache = new ArmWasmBatchCache;
+    return *cache;
+}
+
 class ArmWasmArena {
 public:
-    ~ArmWasmArena() { ArmTable().ReleaseArena(this); }
+    ~ArmWasmArena() {
+        ArmBatchCache().ReleaseArena(this);
+        ArmTable().ReleaseArena(this);
+    }
+
+    void SubmitBatch(EmuState& engine, BasicBlock& block, bool region, uint16_t rearm_threshold) {
+        ArmBatchCache().Submit(this, engine, block, region, rearm_threshold);
+    }
 
     HandlerFunc Compile(BasicBlock& block, bool region, uint16_t rearm_threshold
 #if FIBERCPU_AARCH64_HOT_PROFILE
@@ -187,10 +418,40 @@ public:
 
 #if FIBERCPU_AARCH64_WASM_JIT
 #if FIBERCPU_AARCH64_HOT_PROFILE
-void aarch64::ProfileGlobalWasmEntry(uintptr_t slot) { arm_jit::ArmTable().ProfileEntry(slot); }
-std::string ArmWasmGlobalProfile() { return arm_jit::ArmTable().ProfileSnapshot(); }
+void aarch64::ProfileGlobalWasmEntry(uintptr_t slot) {
+    arm_jit::ArmTable().ProfileEntry(slot);
+    arm_jit::ArmBatchCache().ProfileEntry(slot);
+}
+std::string ArmWasmGlobalProfile() {
+    // Batch fields are only present on the new path; retain old diagnostics
+    // for qualification fixtures using the synchronous single-block path.
+    if (arm_jit::ArmBatchCache().Used()) return arm_jit::ArmBatchCache().ProfileSnapshot();
+    return arm_jit::ArmTable().ProfileSnapshot();
+}
 #endif
+void ArmWasmJitPoll() {
+    // In Browser the driver writes the received sequence directly into
+    // native memory. Avoid JS poll calls in every guest slice while the
+    // compiler works. The standalone test path still polls its local Promise.
+    static uint32_t last_received = 0;
+    if (BrowserJitDriverReady()) {
+        const auto received = BrowserJitReceived();
+        if (received == last_received) return;
+        last_received = received;
+    }
+    ReapWasmAsync();
+    arm_jit::ArmBatchCache().Poll();
+}
+bool ArmWasmJitNeedsEventLoop() {
+    if (BrowserJitDriverReady()) return BrowserJitNeedsReceipt();
+    // Node qualification uses a same-worker Promise rather than the driver.
+    return !fiber_wasm_async_has_capacity(1);
+}
 void ArmWasmJitOnBlockInvalidate(aarch64::detail::BasicBlock& block) {
+    if (block.flags & aarch64::detail::BasicBlock::WasmBatchMemberFlag) {
+        arm_jit::ArmBatchCache().Invalidate(block);
+        return;
+    }
     const int slot = static_cast<int>(reinterpret_cast<uintptr_t>(block.header.entry));
     if (arm_jit::ArmTable().Release(slot, &block)) arm_jit::DetachWasmBlock(block, 0);
 }
@@ -735,6 +996,10 @@ void ObserveArmDirectHotBlock(EmuState& engine, ArmBlock& block) {
     if (block.flags & ArmBlock::FastJitFlag) return;
 #if FIBERCPU_AARCH64_WASM_JIT
     const auto rearm_threshold = std::max<uint16_t>(HotThreshold(engine), 64);
+    if (engine.mmu.code_cache().run_options->wasm_jit_batch) {
+        jit->arena.SubmitBatch(engine, block, region, rearm_threshold);
+        return;
+    }
     const auto entry = jit->arena.Compile(block, region, rearm_threshold
 #if FIBERCPU_AARCH64_HOT_PROFILE
                                           ,
@@ -854,7 +1119,9 @@ void InitializeArmDirectBlock(EmuState& engine, ArmBlock& block) {
 #endif
     if (eligible) {
         block.header.chain.jit_hot_count = HotThreshold(engine);
-#if !FIBERCPU_AARCH64_WASM_JIT
+#if FIBERCPU_AARCH64_WASM_JIT
+        if (engine.mmu.code_cache().run_options->wasm_jit_batch) block.flags |= ArmBlock::NativeJitEligibleFlag;
+#else
         if (engine.mmu.code_cache().run_options->native_jit) block.flags |= ArmBlock::NativeJitEligibleFlag;
 #endif
     }

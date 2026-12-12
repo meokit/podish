@@ -8,6 +8,9 @@ using Fiberish.Core.VFS.TTY;
 using Fiberish.Diagnostics;
 using Fiberish.Memory;
 using Fiberish.Native;
+#if PODISH_BROWSER_SYNC && FIBER_GUEST_AARCH64
+using Fiberish.Cpu.Native;
+#endif
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -1105,19 +1108,35 @@ public partial class KernelScheduler : IDisposable
         --_cooperativeHostOperations;
     }
 
-    private void RunLoop(long maxTicks, bool pollBrowserHost)
+    private enum SliceResult { Completed, Yield, JitReceipt }
+
+    private SliceResult RunLoop(long maxTicks, bool pollBrowserHost, int sliceMs = 0)
     {
         BindOwnerThreadIfNeeded();
         var previousSyncContext = SynchronizationContext.Current;
         SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
-        Logger.LogInformation("KernelScheduler started.");
+        bool sliced = sliceMs > 0;
+        bool resuming = false;
+#if PODISH_BROWSER_SYNC
+        resuming = sliced && _browserSliceStarted;
+        if (sliced) _browserSliceStarted = true;
+#endif
+        if (!resuming)
+        {
+            _runStartTick = _timerSystem.CurrentTick;
+            Logger.LogInformation("KernelScheduler started.");
+        }
+        var startTick = _runStartTick;
+        var deadline = sliced ? _sw.Elapsed.TotalMilliseconds + sliceMs : 0;
+        var result = SliceResult.Completed;
         var exitReason = "running=false";
 #if PODISH_BOOT_PROFILE
+#if PODISH_BROWSER_SYNC
+        var bootProfile = sliced ? (_browserBootProfile ??= new BootProfile()) : new BootProfile();
+#else
         var bootProfile = new BootProfile();
 #endif
-
-        var startTick = _timerSystem.CurrentTick;
-        _runStartTick = startTick;
+#endif
         var winTimerActive = false;
         if (OperatingSystem.IsWindows())
         {
@@ -1132,13 +1151,24 @@ public partial class KernelScheduler : IDisposable
         }
 
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
+#if PODISH_BROWSER_SYNC
+        GuestVirtualCpus? virtualCpus = sliced ? _browserVirtualCpus : null;
+#else
         GuestVirtualCpus? virtualCpus = null;
+#endif
 #endif
         try
         {
             while (Running || (OwnsBrowserHostOperations && _cooperativeHostOperations != 0))
             {
                 _isInsideRunLoop = true;
+                var elapsed = sliced ? _sw.Elapsed.TotalMilliseconds : 0;
+                if (sliced && elapsed >= deadline)
+                    return result = SliceResult.Yield;
+#if PODISH_BROWSER_SYNC && FIBER_GUEST_AARCH64
+                if (sliced && Running && AArch64Native.PollWasmJit() != 0)
+                    return result = SliceResult.JitReceipt;
+#endif
 #if PODISH_BOOT_PROFILE
                 bootProfile.ReportIfDue(this);
 #endif
@@ -1149,7 +1179,7 @@ public partial class KernelScheduler : IDisposable
 #endif
                 if (!OwnsBrowserHostOperations || Running)
                 {
-                    var nowMs = startTick + _sw.ElapsedMilliseconds;
+                    var nowMs = startTick + (sliced ? (long)elapsed : _sw.ElapsedMilliseconds);
                     _timerSystem.Advance(nowMs);
                     // Browser SAB ingress must also make progress while guest tasks remain runnable.
                     if (pollBrowserHost && (!OwnsBrowserHostOperations || Running))
@@ -1185,7 +1215,16 @@ public partial class KernelScheduler : IDisposable
                     _isInsideRunLoop = false;
 #if PODISH_BROWSER_SYNC
                     if (!HasPendingHostCallbackWork)
-                        BrowserSchedulerHostBridge.WaitForEvent(_synchronousHostWaitMs);
+                    {
+                        var waitMs = _synchronousHostWaitMs;
+                        if (sliced)
+                        {
+                            var remaining = deadline - _sw.Elapsed.TotalMilliseconds;
+                            if (remaining <= 0) return result = SliceResult.Yield;
+                            waitMs = Math.Min(waitMs, (int)Math.Ceiling(remaining));
+                        }
+                        BrowserSchedulerHostBridge.WaitForEvent(waitMs, "host-drain");
+                    }
 #endif
                     continue;
                 }
@@ -1219,6 +1258,9 @@ public partial class KernelScheduler : IDisposable
                     // Calculate wait time
                     var nextTick = _timerSystem.GetNextIdleExpiration();
                     var elapsedMs = _sw.Elapsed.TotalMilliseconds;
+                    var remainingSliceMs = deadline - elapsedMs;
+                    if (sliced && remainingSliceMs <= 0)
+                        return result = SliceResult.Yield;
                     var infiniteWait = !nextTick.HasValue && (anyWaiting || _cooperativeHostOperations != 0);
                     var waitTimeMs = 0.5;
                     if (nextTick.HasValue)
@@ -1249,6 +1291,11 @@ public partial class KernelScheduler : IDisposable
                         infiniteWait = false;
                     }
 #endif
+                    if (sliced)
+                    {
+                        waitTimeMs = infiniteWait ? remainingSliceMs : Math.Min(waitTimeMs, remainingSliceMs);
+                        infiniteWait = false;
+                    }
                     WaitForEvent(waitTimeMs, infiniteWait);
 #if PODISH_BROWSER_SYNC
                     if (_synchronousBrowserHostRun && HasSynchronousHostReplies)
@@ -1352,10 +1399,16 @@ public partial class KernelScheduler : IDisposable
         }
         finally
         {
-            AdmitDeferredFutexWaker();
+            if (result == SliceResult.Completed) AdmitDeferredFutexWaker();
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
-            virtualCpus?.Dispose();
-            ReleaseGuestRoundStop();
+#if PODISH_BROWSER_SYNC
+            if (sliced) _browserVirtualCpus = virtualCpus;
+            else
+#endif
+            {
+                virtualCpus?.Dispose();
+                ReleaseGuestRoundStop();
+            }
 #endif
             if (winTimerActive)
             {
@@ -1369,8 +1422,11 @@ public partial class KernelScheduler : IDisposable
             }
 
             SynchronizationContext.SetSynchronizationContext(previousSyncContext);
-            Logger.LogInformationDeferred("KernelScheduler stopped. reason={Reason} running={Running} tick={Tick}", $"{exitReason}{Running}{CurrentTick}");
+            if (sliced) _isInsideRunLoop = false;
+            if (result == SliceResult.Completed)
+                Logger.LogInformationDeferred("KernelScheduler stopped. reason={Reason} running={Running} tick={Tick}", $"{exitReason}{Running}{CurrentTick}");
         }
+        return result;
     }
 
     private void CheckProcessCpuAccounting(Process process)
@@ -1476,7 +1532,7 @@ public partial class KernelScheduler : IDisposable
 
         if (OperatingSystem.IsBrowser() && BrowserSchedulerHostBridge.IsConfigured)
         {
-            BrowserSchedulerHostBridge.WaitForEvent(infinite ? -1 : (int)Math.Clamp(Math.Ceiling(timeoutMs), 1, int.MaxValue));
+            BrowserSchedulerHostBridge.WaitForEvent(infinite ? -1 : (int)Math.Clamp(Math.Ceiling(timeoutMs), 1, int.MaxValue), "scheduler-idle");
             return;
         }
 

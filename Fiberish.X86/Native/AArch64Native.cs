@@ -16,6 +16,9 @@ internal static unsafe partial class AArch64Native
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RegWrite")]
     internal static partial void Write(nint state, int index, ulong value);
 
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_PollWasmJit")]
+    internal static partial int PollWasmJit();
+
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_DumpHotProfile")]
     internal static partial int DumpHotProfile(nint state, byte* buffer, nuint capacity);
 

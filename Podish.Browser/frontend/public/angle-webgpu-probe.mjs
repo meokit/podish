@@ -1,5 +1,6 @@
 import { BrowserGlesContract, GlesOp, GlToken } from './gles-contract.mjs';
 import { residentUploadSource, residentUploadCommand } from './resident-upload-source.mjs';
+import { isInterruptControllerStorage, waitForSharedStatus } from './interrupt-controller.mjs';
 export const ProbeStatus = Object.freeze({ Unavailable: 1, Failed: 2, Complete: 3 });
 export const ProbePixelOffset = Int32Array.BYTES_PER_ELEMENT;
 export const ProbePixelBytes = 8;
@@ -10,8 +11,8 @@ let worker;
 let nextCompletion = 1;
 const completions = new Map();
 
-export async function prepareAngleWebGpuProbe(canvas = null) {
-    if (worker)
+export async function prepareAngleWebGpuProbe(canvas = null, frameState = null) {
+    if (worker && !canvas)
         return true;
     if (!self.crossOriginIsolated || typeof Worker !== 'function')
         return false;
@@ -30,29 +31,33 @@ export async function prepareAngleWebGpuProbe(canvas = null) {
                 console.warn('ANGLE WebGPU worker startup timed out');
                 resolve(false);
             }, 10000);
-            candidate.postMessage({ prepare: true, canvas }, canvas ? [canvas] : []);
+            candidate.postMessage({ prepare: true, canvas, frameState }, canvas ? [canvas] : []);
         });
-        if (ready && !worker)
+        if (ready) {
+            worker?.terminate();
             worker = candidate;
-        return Boolean(worker);
+        }
+        return Boolean(ready);
     } finally {
         clearTimeout(timer);
         candidate.onmessage = null;
         candidate.onerror = null;
-        if (worker !== candidate)
+        if (worker !== candidate) {
             candidate.terminate();
+        }
     }
 }
 
 function waitForAngleReply(response) {
     const state = new Int32Array(response, 0, 1);
-    if (Atomics.wait(state, 0, 0, 10000) === 'timed-out') {
+    const status = waitForSharedStatus(state, 0, 0, 10000);
+    if (status === 0) {
         worker.terminate();
         worker = null;
         console.warn('ANGLE WebGPU ioctl timed out');
         return ProbeStatus.Failed;
     }
-    return Atomics.load(state, 0);
+    return status;
 }
 
 export function commandAngleWebGpuDisplay(op, id, first, second) {
@@ -115,7 +120,7 @@ export function submitAngleResidentUpload(op, context, draw, read, args, heap, d
     if (!(args instanceof Uint32Array) || args.length !== GlesWords ||
         !residentUploadCommand(op, args, length) ||
         !(heap instanceof Uint8Array) || !(heap.buffer instanceof SharedArrayBuffer) ||
-        !(irqBuffer instanceof SharedArrayBuffer) || irqBuffer.byteLength !== 8 ||
+        !isInterruptControllerStorage(irqBuffer) ||
         !residentUploadSource(heap.buffer, descriptors, length))
         return -22;
     let response, copiedDescriptors;
@@ -177,7 +182,7 @@ export function residentReadbackCommand(op, args, length) {
 export function submitAngleReadback(op, context, draw, read, args, payload, irqBuffer, trace = false) {
     if (!worker || readbackPending || residentPending || nextResidentToken >= 0x7fffffff) return -95;
     if (!(payload instanceof Uint8Array) || !residentReadbackCommand(op, args, payload.length) ||
-        !(irqBuffer instanceof SharedArrayBuffer) || irqBuffer.byteLength !== 8) return -22;
+        !isInterruptControllerStorage(irqBuffer)) return -22;
     let response, control;
     try {
         response = new SharedArrayBuffer(GlesPayloadOffset + payload.length);
@@ -233,7 +238,7 @@ export function decideAngleReadback(token, heap = null, descriptors = null) {
     for (;;) {
         const state = Atomics.load(p.control, 0);
         if (state === 2) break;
-        Atomics.wait(p.control, 0, state);
+        waitForSharedStatus(p.control, 0, state);
     }
     return 0;
 }

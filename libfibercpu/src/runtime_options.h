@@ -62,6 +62,8 @@ struct CpuRunOptions {
     std::shared_ptr<GlobalBlockCacheBudget> global_block_cache;
     std::optional<JitMode> jit_mode;
     std::optional<uint16_t> hot_threshold;
+    bool wasm_jit_batch = false;
+    uint32_t wasm_jit_batch_slots = 1024;
     std::shared_ptr<BlockCacheProfile> profile;
     std::shared_ptr<NativeJitPool> native_jit;
 };

@@ -3,6 +3,8 @@
 // trusted sidecar for the selected image. No persistence is required to boot.
 const BLOCK_SIZE = 1024 * 1024
 const MAX_METADATA = 64 * 1024 * 1024
+const DEFAULT_RAM_BUDGET = 128 * 1024 * 1024
+const OPFS_METADATA_CONCURRENCY = 32
 const CACHE_DIRECTORY = 'podish-image-cache-v1'
 const CACHE_LOCK = 'podish-image-cache-v1-write'
 const HEX = /^[a-f0-9]{64}$/
@@ -21,8 +23,16 @@ async function hash(bytes) {
     return Array.from(new Uint8Array(value), b => b.toString(16).padStart(2, '0')).join('')
 }
 
-async function verify(bytes, descriptor) {
-    return bytes.byteLength === descriptor.size && await hash(bytes) === descriptor.sha256
+async function verify(bytes, descriptor, metrics, prefix) {
+    if (bytes.byteLength !== descriptor.size) return false
+    const start = performance.now()
+    try {
+        return await hash(bytes) === descriptor.sha256
+    } finally {
+        metrics[prefix + 'HashCalls']++
+        metrics[prefix + 'HashBytes'] += bytes.byteLength
+        metrics[prefix + 'HashMs'] += performance.now() - start
+    }
 }
 
 function sameStoreUrl(path, imageUrl) {
@@ -75,7 +85,10 @@ export function imageCacheOptions(search = globalThis.location?.search ?? '') {
     const raw = Number(params.get('imageCacheMiB'))
     const budget = params.has('imageCacheMiB') && Number.isInteger(raw) && raw >= 1 && raw <= 16384
         ? raw * 1024 * 1024 : 2048 * 1024 * 1024
-    return {mode, budget}
+    const rawRam = Number(params.get('imageCacheRamMiB'))
+    const ramBudget = params.has('imageCacheRamMiB') && Number.isInteger(rawRam) && rawRam >= 0 && rawRam <= 1024
+        ? rawRam * 1024 * 1024 : DEFAULT_RAM_BUDGET
+    return {mode, budget, ramBudget}
 }
 
 // OPFS uses content hashes as opaque filenames. createWritable publishes only
@@ -86,6 +99,13 @@ export class OpfsImageStore {
         this.directory = directory
         this.locks = locks
         this.budget = budget
+        this.metrics = {
+            opfsReadCalls: 0, opfsReadBytes: 0, opfsReadMs: 0,
+            opfsHashCalls: 0, opfsHashBytes: 0, opfsHashMs: 0,
+            opfsPutCalls: 0, opfsPutMs: 0,
+            opfsWriteCalls: 0, opfsWriteMs: 0,
+            opfsEntriesCalls: 0, opfsEntriesFiles: 0, opfsEntriesMs: 0,
+        }
     }
 
     static async open(budget) {
@@ -104,7 +124,7 @@ export class OpfsImageStore {
 
     async trim() {
         await this.locks.request(CACHE_LOCK, async () => {
-            const entries = (await this.entries()).sort((a, b) => a.timestamp - b.timestamp)
+            const entries = (await this.entries({strict: true})).sort((a, b) => a.timestamp - b.timestamp)
             let total = entries.reduce((sum, entry) => sum + entry.size, 0)
             for (const entry of entries) {
                 if (total <= this.budget) break
@@ -115,57 +135,101 @@ export class OpfsImageStore {
     }
 
     async get(descriptor) {
+        let bytes
+        const start = performance.now()
         try {
             const handle = await this.directory.getFileHandle(descriptor.sha256)
             const file = await handle.getFile()
             if (file.size !== descriptor.size) return null
-            const bytes = new Uint8Array(await file.arrayBuffer())
-            return await verify(bytes, descriptor) ? bytes : null
+            bytes = new Uint8Array(await file.arrayBuffer())
+            this.metrics.opfsReadBytes += bytes.byteLength
+        } catch {
+            return null
+        } finally {
+            this.metrics.opfsReadCalls++
+            this.metrics.opfsReadMs += performance.now() - start
+        }
+        try {
+            return await verify(bytes, descriptor, this.metrics, 'opfs') ? bytes : null
         } catch {
             return null
         }
     }
 
-    async remove(name) {
-        await this.directory.removeEntry(name).catch(() => {})
-    }
-
-    async entries() {
+    async entries({strict = false} = {}) {
+        const start = performance.now()
         const entries = []
-        for await (const [name, handle] of this.directory.entries()) {
-            if (handle.kind !== 'file' || !HEX.test(name)) continue
+        const pending = []
+        let failure
+        async function readEntry(name, handle) {
             try {
                 const file = await handle.getFile()
-                entries.push({name, size: file.size, timestamp: file.lastModified})
-            } catch {
-                // Another process or the browser may have removed it.
+                return {name, size: file.size, timestamp: file.lastModified}
+            } catch (error) {
+                // A disappeared entry is harmless. A strict inventory must
+                // account for every other file before making space for a write.
+                if (strict && error.name !== 'NotFoundError') failure ??= error
+                return null
             }
         }
-        return entries
+        async function collectEntries() {
+            for (const entry of await Promise.all(pending)) {
+                if (entry) entries.push(entry)
+            }
+            pending.length = 0
+            if (failure) throw failure
+        }
+        try {
+            for await (const [name, handle] of this.directory.entries()) {
+                if (handle.kind !== 'file' || !HEX.test(name)) continue
+                this.metrics.opfsEntriesFiles++
+                pending.push(readEntry(name, handle))
+                if (pending.length === OPFS_METADATA_CONCURRENCY) await collectEntries()
+            }
+            await collectEntries()
+            return entries
+        } finally {
+            // If iteration failed, settle the already issued reads before
+            // releasing the inventory's Web Lock.
+            await Promise.all(pending)
+            this.metrics.opfsEntriesCalls++
+            this.metrics.opfsEntriesMs += performance.now() - start
+        }
     }
 
     async put(descriptor, bytes, {protectedHashes = new Set()} = {}) {
         if (descriptor.size > this.budget) return false
-        return this.locks.request(CACHE_LOCK, async () => {
-            try {
-                // Concurrent sessions may already have published this object.
+        const start = performance.now()
+        this.metrics.opfsPutCalls++
+        try {
+            return await this.locks.request(CACHE_LOCK, async () => {
                 if (await this.get(descriptor)) return true
-                await this.remove(descriptor.sha256)
-                const entries = (await this.entries()).sort((a, b) => a.timestamp - b.timestamp)
+                const remove = async name => {
+                    try {
+                        await this.directory.removeEntry(name)
+                    } catch (error) {
+                        if (error.name !== 'NotFoundError') throw error
+                    }
+                }
+                await remove(descriptor.sha256)
+                const entries = await this.entries({strict: true})
                 let total = entries.reduce((sum, entry) => sum + entry.size, 0)
                 const candidates = entries.filter(entry => !protectedHashes.has(entry.name))
-                async function evictOldest(store) {
-                    if (!candidates.length) return false
-                    const entry = candidates.shift()
-                    await store.directory.removeEntry(entry.name)
-                    total -= entry.size
+                    .sort((a, b) => a.timestamp - b.timestamp)
+                const evictOldest = async () => {
+                    const victim = candidates.shift()
+                    if (!victim) return false
+                    await remove(victim.name)
+                    total -= victim.size
                     return true
                 }
+
                 while (total + descriptor.size > this.budget) {
-                    if (!await evictOldest(this)) return false
+                    if (!await evictOldest()) return false
                 }
                 for (;;) {
                     let stream
+                    const writeStart = performance.now()
                     try {
                         const handle = await this.directory.getFileHandle(descriptor.sha256, {create: true})
                         stream = await handle.createWritable()
@@ -174,27 +238,73 @@ export class OpfsImageStore {
                         return true
                     } catch (error) {
                         await stream?.abort().catch(() => {})
-                        await this.remove(descriptor.sha256)
-                        if (error.name !== 'QuotaExceededError' || !await evictOldest(this)) return false
+                        await remove(descriptor.sha256)
+                        if (error.name !== 'QuotaExceededError' || !await evictOldest()) return false
+                    } finally {
+                        this.metrics.opfsWriteCalls++
+                        this.metrics.opfsWriteMs += performance.now() - writeStart
                     }
                 }
-            } catch {
-                return false
-            }
-        }).catch(() => false)
+            })
+        } catch {
+            return false
+        } finally {
+            this.metrics.opfsPutMs += performance.now() - start
+        }
     }
 }
 
 export class PreparedImageCache {
-    constructor(imageUrl, {store, fetcher = globalThis.fetch.bind(globalThis), signal} = {}) {
+    #ram = new Map()
+    #inFlight = new Map()
+    #disposed = false
+    #onAbort = () => this.dispose()
+
+    constructor(imageUrl, {store, fetcher = globalThis.fetch.bind(globalThis), signal, ramBudget = DEFAULT_RAM_BUDGET} = {}) {
         this.imageUrl = new URL(imageUrl, globalThis.location?.href)
         this.store = store
         this.fetcher = fetcher
         this.signal = signal
+        assert(Number.isSafeInteger(ramBudget) && ramBudget >= 0, 'invalid memory cache budget')
+        this.ramBudget = ramBudget
         this.blobs = new Map()
         this.metadata = new Map()
-        this.inFlight = new Map()
-        this.stats = {hits: 0, misses: 0, networkBytes: 0, cacheBytes: 0, storedBytes: 0}
+        this.counters = {
+            // Keep the original hit/cacheBytes fields as OPFS hit metrics.
+            hits: 0, misses: 0, networkBytes: 0, cacheBytes: 0, storedBytes: 0,
+            opfsHits: 0, opfsBytes: 0, ramHits: 0, ramBytes: 0,
+            ramResidentBytes: 0, ramPeakBytes: 0, ramEvictions: 0,
+            networkMs: 0, networkHashCalls: 0, networkHashBytes: 0, networkHashMs: 0,
+        }
+        signal?.addEventListener('abort', this.#onAbort, {once: true})
+    }
+
+    get stats() {
+        return {...this.counters, ...this.store?.metrics, ramBudget: this.ramBudget}
+    }
+
+    dispose() {
+        this.#disposed = true
+        this.signal?.removeEventListener('abort', this.#onAbort)
+        this.#ram.clear()
+        this.counters.ramResidentBytes = 0
+    }
+
+    #remember(key, bytes) {
+        if (this.#disposed || bytes.byteLength > this.ramBudget || this.ramBudget === 0) return
+        if (this.#ram.delete(key)) {
+            this.#ram.set(key, bytes)
+            return
+        }
+        while (this.counters.ramResidentBytes + bytes.byteLength > this.ramBudget) {
+            const [oldKey, oldBytes] = this.#ram.entries().next().value
+            this.#ram.delete(oldKey)
+            this.counters.ramResidentBytes -= oldBytes.byteLength
+            this.counters.ramEvictions++
+        }
+        this.#ram.set(key, bytes)
+        this.counters.ramResidentBytes += bytes.byteLength
+        this.counters.ramPeakBytes = Math.max(this.counters.ramPeakBytes, this.counters.ramResidentBytes)
     }
 
     static async prepare(imageUrl, options = {}) {
@@ -224,10 +334,16 @@ export class PreparedImageCache {
             return null // dev SPA fallback for absent sidecar
         }
         const sidecar = JSON.parse(decoder.decode(await boundedBody(response, MAX_METADATA)))
-        const store = options.store ?? await OpfsImageStore.open(options.budget ?? imageCacheOptions().budget)
-        const cache = new PreparedImageCache(url, {...options, store, fetcher})
-        await cache.initialize(sidecar)
-        return cache
+        const settings = {...imageCacheOptions(), ...options}
+        const store = options.store ?? await OpfsImageStore.open(settings.budget)
+        const cache = new PreparedImageCache(url, {...settings, store, fetcher})
+        try {
+            await cache.initialize(sidecar)
+            return cache
+        } catch (error) {
+            cache.dispose()
+            throw error
+        }
     }
 
     async initialize(sidecar) {
@@ -235,7 +351,7 @@ export class PreparedImageCache {
             && Array.isArray(sidecar.layers) && sidecar.layers.length > 0, 'unsupported sidecar')
         validateDescriptor(sidecar.image, MAX_METADATA)
         this.metadata.set(this.imageUrl.href, sidecar.image)
-        const image = JSON.parse(decoder.decode(await this.getMetadata(this.imageUrl.href)))
+        const image = JSON.parse(decoder.decode(await this.#getMetadata(this.imageUrl.href)))
         assert(Array.isArray(image.Layers) && sidecar.layers.length === image.Layers.length, 'image layers differ')
         for (let i = 0; i < image.Layers.length; i += 1) {
             const {blob, index} = sidecar.layers[i]
@@ -259,43 +375,75 @@ export class PreparedImageCache {
         }
     }
 
-    async lookup(descriptor, readNetwork, {required = false, protectedHashes} = {}) {
+    async #lookup(descriptor, readNetwork, {required = false, protectedHashes} = {}, dataBlock = false) {
+        abortIfNeeded(this.signal)
+        assert(!this.#disposed, 'session disposed')
+        const key = descriptor.sha256 + ':' + descriptor.size
+        // Required/preload callers must verify current persistent storage,
+        // even if the same bytes are already verified in this session's RAM.
+        const useRam = dataBlock && !required && this.ramBudget > 0
+        if (useRam) {
+            const bytes = this.#ram.get(key)
+            if (bytes) {
+                this.#ram.delete(key)
+                this.#ram.set(key, bytes)
+                this.counters.ramHits++
+                this.counters.ramBytes += bytes.length
+                return bytes
+            }
+        }
         // Dedupe overlapping ranges, concurrent reads and prefetches in this
         // client by the verified byte identity (not URL or requested length).
-        let promise = this.inFlight.get(descriptor.sha256)
+        // Keep required persistence independent from ordinary demand reads.
+        const flightKey = required ? 'required:' + key : key
+        let promise = this.#inFlight.get(flightKey)
         if (!promise) {
             promise = (async () => {
-                abortIfNeeded(this.signal)
                 let bytes = await this.store?.get(descriptor)
                 if (bytes) {
-                    this.stats.hits++
-                    this.stats.cacheBytes += bytes.length
+                    this.counters.hits++
+                    this.counters.cacheBytes += bytes.length
+                    this.counters.opfsHits++
+                    this.counters.opfsBytes += bytes.length
                     return {bytes, persisted: true}
                 }
-                this.stats.misses++
-                bytes = await readNetwork()
+                this.counters.misses++
+                const start = performance.now()
+                try {
+                    bytes = await readNetwork()
+                } finally {
+                    this.counters.networkMs += performance.now() - start
+                }
                 abortIfNeeded(this.signal)
-                assert(await verify(bytes, descriptor), 'content digest or size mismatch')
-                this.stats.networkBytes += bytes.length
+                assert(await verify(bytes, descriptor, this.counters, 'network'), 'content digest or size mismatch')
+                this.counters.networkBytes += bytes.length
+                abortIfNeeded(this.signal)
                 const persisted = await this.store?.put(descriptor, bytes, {protectedHashes}) ?? false
-                if (persisted) this.stats.storedBytes += bytes.length
+                if (persisted) this.counters.storedBytes += bytes.length
                 return {bytes, persisted}
-            })().finally(() => this.inFlight.delete(descriptor.sha256))
-            this.inFlight.set(descriptor.sha256, promise)
+            })().finally(() => this.#inFlight.delete(flightKey))
+            this.#inFlight.set(flightKey, promise)
         }
         const result = await promise
+        abortIfNeeded(this.signal)
+        assert(!this.#disposed, 'session disposed')
         assert(!required || result.persisted, 'persistent cache storage exhausted or unavailable')
+        if (useRam) this.#remember(key, result.bytes)
         return result.bytes
     }
 
-    getMetadata(url, options) {
+    #getMetadata(url, options) {
         const descriptor = this.metadata.get(url)
         assert(descriptor, 'unrecognized metadata')
-        return this.lookup(descriptor, async () => {
+        return this.#lookup(descriptor, async () => {
             const response = await this.fetcher(url, {signal: this.signal, cache: 'no-cache'})
             assert(response.status === 200, `HTTP ${response.status} reading metadata`)
             return boundedBody(response, descriptor.size)
         }, options)
+    }
+
+    async getMetadata(url, options) {
+        return (await this.#getMetadata(url, options)).slice()
     }
 
     blockDescriptor(blob, i) {
@@ -305,10 +453,10 @@ export class PreparedImageCache {
         }
     }
 
-    getBlock(url, i, options) {
+    #getBlock(url, i, options) {
         const blob = this.blobs.get(url)
         const descriptor = this.blockDescriptor(blob, i)
-        return this.lookup(descriptor, async () => {
+        return this.#lookup(descriptor, async () => {
             const start = i * BLOCK_SIZE
             const end = start + descriptor.size - 1
             const response = await this.fetcher(url, {
@@ -325,13 +473,18 @@ export class PreparedImageCache {
                 throw new Error(`Image cache: unexpected range response ${response.status}: ${expected}`)
             }
             return boundedBody(response, descriptor.size)
-        }, options)
+        }, options, true)
+    }
+
+    async getBlock(url, i, options) {
+        // Do not expose a mutable view of verified session-local storage.
+        return (await this.#getBlock(url, i, options)).slice()
     }
 
     async response(url, {start, length, signal} = {}) {
         if (this.metadata.has(url)) {
             assert(start === undefined, 'metadata must be fetched in full')
-            return byteResponse(await this.getMetadata(url))
+            return byteResponse(await this.#getMetadata(url))
         }
         const blob = this.blobs.get(url)
         if (!blob) return null
@@ -351,12 +504,14 @@ export class PreparedImageCache {
                 }
                 const i = Math.floor(offset / BLOCK_SIZE)
                 const skip = offset - i * BLOCK_SIZE
-                const block = await cache.getBlock(url, i)
+                const block = await cache.#getBlock(url, i)
                 if (cancelled) return
                 abortIfNeeded(signal)
                 const n = Math.min(end - offset, block.length - skip)
                 assert(n > 0, 'short verified block')
-                controller.enqueue(block.subarray(skip, skip + n))
+                // ReadableStream exposes its chunks to callers. Copy only
+                // the requested slice, never hand out a mutable cache view.
+                controller.enqueue(block.slice(skip, skip + n))
                 offset += n
             },
             cancel() { cancelled = true },
@@ -370,12 +525,12 @@ export class PreparedImageCache {
         assert(this.store, 'preload requires OPFS and Web Locks')
         const items = new Map()
         for (const [url, descriptor] of this.metadata) {
-            items.set(descriptor.sha256, {descriptor, read: options => this.getMetadata(url, options)})
+            items.set(descriptor.sha256, {descriptor, read: options => this.#getMetadata(url, options)})
         }
         for (const [url, blob] of this.blobs) {
             for (let i = 0; i < blob.blocks.length; i++) {
                 const descriptor = this.blockDescriptor(blob, i)
-                items.set(descriptor.sha256, {descriptor, read: options => this.getBlock(url, i, options)})
+                items.set(descriptor.sha256, {descriptor, read: options => this.#getBlock(url, i, options)})
             }
         }
         const tasks = [...items.values()]

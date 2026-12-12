@@ -126,6 +126,7 @@ export function createPodishWorkerClient() {
     let onNetworkActivityChange = null
     let desktop = null
     let desktopFrameInFlight = null
+    let desktopGpuFrameTimer = null
     let desktopHasFrame = false
     let terminated = false
     let derpProbe = null
@@ -149,7 +150,14 @@ export function createPodishWorkerClient() {
             const message = event.data
             if (message?.type === 'ready') {
                 worker.removeEventListener('message', onMessage)
-                resolve()
+                try {
+                    if (message.sharedHostControl) {
+                        const bootstrapFlags = sabState.irq.consume()
+                        sabState.irq = attachInterruptController(message.sharedHostControl)
+                        if (bootstrapFlags) sabState.irq.signal(bootstrapFlags)
+                    }
+                    resolve()
+                } catch (error) { reject(error) }
             } else if (message?.type === 'ready-error') {
                 worker.removeEventListener('message', onMessage)
                 reject(new Error(message.error ?? 'Worker failed to initialize.'))
@@ -527,6 +535,9 @@ export function createPodishWorkerClient() {
 
         runtimePumpStarted = true
         void (async () => {
+            // Never park on the bootstrap SAB: the real worker relocates
+            // the IRQ words into its shared native linear memory at ready.
+            try { await ready } catch { return }
             const runtimeMask = IRQ_OUTPUT_READY | IRQ_LOG_READY | IRQ_TIMER_CONTROL
             while (!terminated) {
                 const flags = await sabState.irq.wait(runtimeMask)
@@ -653,6 +664,13 @@ export function createPodishWorkerClient() {
             onControlCallback?.(encodeExitPacket({code, storageStatus, storageMessage}))
             return
         }
+        if (message?.type === 'worker-fatal') {
+            const error = new Error(message.error ?? 'Exclusive Wasm owner failed.')
+            for (const entry of pending.values()) entry.reject(error)
+            pending.clear()
+            onErrorCallback?.(error)
+            return
+        }
         if (message?.type === 'terminal-error') {
             console.error('[podish] terminal handoff failed:', message.error)
             return
@@ -669,6 +687,7 @@ export function createPodishWorkerClient() {
         if (cacheOptions.mode === 'off') return
         updateNetworkActivity(1)
         try {
+            imageCache?.dispose()
             imageCache = await PreparedImageCache.prepare(imageUrl, {
                 ...cacheOptions, signal: cacheAbort.signal,
             })
@@ -1043,9 +1062,27 @@ export function createPodishWorkerClient() {
         importDataVolumeFile,
         attachDesktop(canvas, hardwareDisplay = false) {
             desktopHasFrame = false
+            clearTimeout(desktopGpuFrameTimer)
+            desktopGpuFrameTimer = null
             if (hardwareDisplay) {
                 const target = canvas.transferControlToOffscreen()
-                worker.postMessage({type: 'attach-gpu-desktop', canvas: target}, [target])
+                const frame = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT))
+                worker.postMessage({type: 'attach-gpu-desktop', canvas: target, frameState: frame.buffer}, [target])
+                // Width is published last by the GPU worker. The page can observe
+                // the frame even if the emulator is parked or a wake is missed.
+                const checkFirstFrame = () => {
+                    const width = Atomics.load(frame, 0)
+                    if (!width) {
+                        desktopGpuFrameTimer = setTimeout(checkFirstFrame, 100)
+                        return
+                    }
+                    desktopGpuFrameTimer = null
+                    desktopHasFrame = true
+                    const height = Atomics.load(frame, 1)
+                    console.info(`[podish/android] first WebGPU frame ${width}x${height}`)
+                    onFrameCallback?.({width, height})
+                }
+                desktopGpuFrameTimer = setTimeout(checkFirstFrame, 100)
                 return
             }
             desktop = canvas.getContext('2d', {alpha: false})
@@ -1082,9 +1119,12 @@ export function createPodishWorkerClient() {
             controlSession?.transport?.stop()
             if (tailnetRelay?.timer) clearInterval(tailnetRelay.timer)
             tailnetRelay?.transport?.stop()
-            cacheAbort.abort()
             if (imageCache) console.info('[podish/image-cache] session stats', imageCache.stats)
+            cacheAbort.abort()
+            imageCache?.dispose()
             touchQueue.dispose()
+            clearTimeout(desktopGpuFrameTimer)
+            desktopGpuFrameTimer = null
             worker.terminate()
             rejectReady(new Error('Session stopped.'))
             if (activeTimerId !== null) globalThis.clearTimeout(activeTimerId)

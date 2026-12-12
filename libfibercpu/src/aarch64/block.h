@@ -24,9 +24,6 @@ enum SlotFlag : uint8_t {
 
 struct alignas(16) DecodedOp {
     HandlerFunc handler = nullptr;
-#if INTPTR_MAX == INT32_MAX
-    uint32_t thread_padding = 0;
-#endif
     // Conditional branches store their fallthrough instruction count in
     // unused bits of the operand field.
     // The sentinel uses the entire payload for its fallthrough link.
@@ -125,6 +122,7 @@ inline const BasicBlock* LoadBlockLink(uint64_t link) {
 inline uint64_t BlockLink(const BasicBlock* block) { return reinterpret_cast<uintptr_t>(block); }
 
 static_assert(sizeof(DecodedOp) == 16 && offsetof(DecodedOp, handler) == 0);
+static_assert(offsetof(DecodedOp, payload) == 8);
 static_assert(sizeof(DecodedOpWithDataSlot) == 32);
 
 struct BasicBlockChainPrefix {
@@ -157,7 +155,8 @@ struct alignas(16) BasicBlockHeader {
     BasicBlockChainPrefix chain{};
     HandlerFunc entry = nullptr;
 #if INTPTR_MAX == INT32_MAX
-    uint32_t entry_padding = 0;
+    // Entry ordinal of the shared Wasm module; used only on wasm32.
+    uint32_t wasm_entry_index = 0;
 #endif
     uint64_t start_pc() const { return chain.start_pc(); }
     unsigned inst_count() const { return chain.inst_count(); }
@@ -168,7 +167,13 @@ struct alignas(16) BasicBlock {
     static constexpr size_t MaxRegionMembers = 24;
     static const BasicBlock Invalid;
 
-    enum : uint8_t { HasSentinelFlag = 1, HasInlineWordsFlag = 2, FastJitFlag = 4, NativeJitEligibleFlag = 8 };
+    enum : uint8_t {
+        HasSentinelFlag = 1,
+        HasInlineWordsFlag = 2,
+        FastJitFlag = 4,
+        NativeJitEligibleFlag = 8,
+        WasmBatchMemberFlag = 16
+    };
 
     BasicBlockHeader header;
     const uint8_t* executable_page = nullptr;

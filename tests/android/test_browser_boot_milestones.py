@@ -29,6 +29,12 @@ class BootMilestonesTests(unittest.TestCase):
         )
         self.assertEqual(boot_milestones("[guest kmsg] Resolved HOME=com.android.launcher3/.QuickstepLauncher"), ())
 
+    def test_formal_init_property_action_is_distinct_from_getprop(self):
+        self.assertEqual(boot_milestones("[guest kmsg] <6>init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1165)"),
+                         ("init_boot_completed_action",))
+        self.assertEqual(boot_milestones("[guest kmsg] init: processing action (sys.boot_completed=10) from (/init.rc:1)"), ())
+        self.assertEqual(boot_milestones("[guest kmsg] init: registered action (sys.boot_completed=1)"), ())
+
 
 if __name__ == "__main__":
     unittest.main()

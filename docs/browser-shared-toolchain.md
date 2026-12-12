@@ -84,8 +84,10 @@ directories are retained for diagnostics.
 Publish is composite R2R + WebCIL, 1.5m tables and Wasm JIT.
 The default `--guest-arch dual` includes both i386 Linux and AArch64 Android;
 Podish Pages requires this profile. Andish and the AArch64 GLES qualification
-CI use `--guest-arch aarch64` explicitly. `--guest-arch i386` builds a
-Linux-only runtime. Native CPU build directories are separated by profile.
+CI use `--guest-arch aarch64` explicitly. `--guest-arch i386` builds a Linux-only
+runtime. Every Browser profile runs the guest scheduler through synchronous
+RunSlice calls. Both profiles that include AArch64 use grouped JIT for Android.
+Native CPU build directories are separated by profile.
 For existing Android boot profiling use `publish --boot-profile --out ...`;
 this is instrumentation, not an alternate transport. MSBuild itself rejects
 missing lock, non-composite/non-WebCIL builds and mismatched toolchain paths

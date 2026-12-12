@@ -87,6 +87,8 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
         ArenaSize,
         Mode,
         Threshold,
+        WasmBatch,
+        WasmBatchSlots,
         Workers,
         ProfilePath,
         ProfileSamePage,
@@ -94,8 +96,11 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
         Count
     };
     constexpr std::string_view names[] = {
-        "BlockCacheSize",     "GlobalBlockCacheSize", "JitArenaSize",        "JitMode",
-        "JitHotThreshold",    "JitWorkers",           "WeightedProfilePath", "WeightedProfileSamePage",
+        "BlockCacheSize",      "GlobalBlockCacheSize",
+        "JitArenaSize",        "JitMode",
+        "JitHotThreshold",     "WasmJitBatch",
+        "WasmJitBatchSlots",   "JitWorkers",
+        "WeightedProfilePath", "WeightedProfileSamePage",
         "AArch64ProfilePath",
     };
     static_assert(std::size(names) == Count);
@@ -156,6 +161,22 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
         if (!ReadNumber(*values[Threshold], threshold) || !threshold)
             return fail("JitHotThreshold requires an integer in 1..65535");
         options->hot_threshold = threshold;
+    }
+    if (values[WasmBatch]) {
+        const auto value = *values[WasmBatch];
+        if (value != "0" && value != "1") return fail("WasmJitBatch requires 0 or 1");
+#if FIBERCPU_AARCH64_WASM_JIT
+        options->wasm_jit_batch = value == "1";
+#else
+        if (value == "1") return fail("WasmJitBatch requires the AArch64 Wasm JIT");
+#endif
+    }
+    if (values[WasmBatchSlots]) {
+        uint32_t slots = 0;
+        if (!ReadNumber(*values[WasmBatchSlots], slots) || slots < 256 || slots > 32768)
+            return fail("WasmJitBatchSlots requires an integer in 256..32768");
+        if (!options->wasm_jit_batch) return fail("WasmJitBatchSlots requires WasmJitBatch=1");
+        options->wasm_jit_batch_slots = slots;
     }
     if (values[ProfilePath] && values[ProfilePath]->empty()) values[ProfilePath].reset();
     if (values[ProfilePath]) {

@@ -712,6 +712,9 @@ if(FIBERCPU_BUILD_STATIC)
 endif()
 
 add_library(fibercpu ${FIBERCPU_LIBRARY_TYPE} ${FIBERCPU_FINAL_SOURCES})
+if(EMSCRIPTEN)
+    target_sources(fibercpu PRIVATE src/browser_host_control.cpp)
+endif()
 target_compile_definitions(fibercpu PRIVATE FIBERCPU_ENABLE_HANDLER_REFLECTION=$<BOOL:${FIBERCPU_ENABLE_HANDLER_REFLECTION}>)
 if(EMSCRIPTEN)
     target_compile_options(fibercpu PRIVATE
@@ -1093,6 +1096,8 @@ if(FIBERCPU_GUEST_AARCH64 AND FIBERCPU_TEST_AARCH64)
         target_link_options(fibercpu_aarch64_wasm_jit_test PRIVATE
             -mtail-call -msimd128 -sALLOW_TABLE_GROWTH=1 -sALLOW_MEMORY_GROWTH=1 -sWASM_BIGINT=1)
         add_test(NAME aarch64_wasm_jit COMMAND fibercpu_aarch64_wasm_jit_test)
+        add_test(NAME aarch64_wasm_jit_batch COMMAND fibercpu_aarch64_wasm_jit_test batch)
+        set_tests_properties(aarch64_wasm_jit_batch PROPERTIES TIMEOUT 90)
     endif()
     if(FIBERCPU_AARCH64_SMP)
         find_package(Threads REQUIRED)

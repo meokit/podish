@@ -1,7 +1,7 @@
 import { GlesPayloadOffset, GlesWords, ProbeStatus, ProbePixelOffset, ProbePixelBytes, residentReadbackCommand } from './angle-webgpu-probe.mjs';
 import { createGpuDisplay } from './angle-webgpu-display.mjs';
 import { residentUploadSource, residentUploadCommand } from './resident-upload-source.mjs';
-import { attachInterruptController, IRQ_SCHEDULER_WAKE } from './interrupt-controller.mjs';
+import { attachInterruptController, isInterruptControllerStorage, IRQ_SCHEDULER_WAKE } from './interrupt-controller.mjs';
 
 let modulePromise;
 let display;
@@ -45,7 +45,7 @@ self.onmessage = event => {
     queued.then(() => { if (commandTail === queued) commandTail = null; });
 };
 
-async function handleCommand({ data: { prepare, canvas, displayOp, id, first, second, glesOp, context, draw, read,
+async function handleCommand({ data: { prepare, canvas, frameState, displayOp, id, first, second, glesOp, context, draw, read,
                                   esMajor, foreground, background, response, fenceOp, completion, residentUpload, readback } }) {
     if (prepare) {
         if (runtimeFailed) {
@@ -54,8 +54,13 @@ async function handleCommand({ data: { prepare, canvas, displayOp, id, first, se
         }
         try {
             const angle = await (modulePromise ??= loadAngle());
-            if (angle && canvas)
-                display = await createGpuDisplay(angle, canvas);
+            if (angle && canvas) {
+                const frame = frameState ? new Int32Array(frameState) : null;
+                display = await createGpuDisplay(angle, canvas, frame && ((width, height) => {
+                    Atomics.store(frame, 1, height);
+                    Atomics.store(frame, 0, width);
+                }));
+            }
             self.postMessage({ ready: Boolean(angle) });
         } catch (error) {
             console.warn('ANGLE GPU display initialization failed', error);
@@ -96,7 +101,7 @@ async function handleCommand({ data: { prepare, canvas, displayOp, id, first, se
                 const length = response.byteLength - GlesPayloadOffset;
                 if (activeReadback || !(readback.control instanceof SharedArrayBuffer) ||
                     readback.control.byteLength !== 8 || !Number.isInteger(readback.token) ||
-                    !(readback.irqBuffer instanceof SharedArrayBuffer) || readback.irqBuffer.byteLength !== 8 ||
+                    !isInterruptControllerStorage(readback.irqBuffer) ||
                     !residentReadbackCommand(glesOp, new Uint32Array(response, 8, GlesWords), length)) return;
                 const control = new Int32Array(readback.control);
                 activeReadback = { token: readback.token, length, resolve: null };
@@ -175,7 +180,7 @@ async function handleCommand({ data: { prepare, canvas, displayOp, id, first, se
             const control = new Int32Array(readback.control);
             Atomics.store(control, 0, 2);
             Atomics.notify(control, 0);
-            if (readback.irqBuffer instanceof SharedArrayBuffer && readback.irqBuffer.byteLength === 8)
+            if (isInterruptControllerStorage(readback.irqBuffer))
                 attachInterruptController(readback.irqBuffer).signal(IRQ_SCHEDULER_WAKE);
         }
         if (residentUpload?.irqBuffer)

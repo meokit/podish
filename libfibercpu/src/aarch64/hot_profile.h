@@ -81,6 +81,12 @@ struct DecodeTimingSample {
 #if FIBERCPU_AARCH64_WASM_JIT
 void ProfileGlobalWasmEntry(uintptr_t slot);
 inline uint32_t global_wasm_sample_tick = 0;
+
+struct WasmBranchProfile {
+    uint64_t attempts = 0, budget_exits = 0, linked = 0, jit_linked = 0;
+    uint64_t same_module = 0, other_module_same_page = 0;
+};
+inline WasmBranchProfile wasm_direct_branches, wasm_indirect_branches;
 #endif
 inline void ProfileEntry(State& state, const detail::BasicBlock& block, HotProfile* profile) {
     (void)state;

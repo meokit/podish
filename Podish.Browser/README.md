@@ -50,7 +50,9 @@ default streamed rootfs, use `build-rootfs.sh` to prepare `image.json`,
 
 Visit `?devices=android` to create and save a local Android 13 ARM64
 profile, select a prepared same-origin `image.json`, adjust the guest
-budget/display, and explicitly start a software-rendered session. Temporary
+budget/display, and start the device. The Andish Browser release defaults to
+ANGLE/WebGPU. Browsers that cannot initialize it use the Wayland software
+display. Add `angleWebGpu=0` to choose software explicitly. Temporary
 guest storage remains the default, sharing the guest memory budget. For large
 APKs, enter a unique persistent data volume ID to use a read-only prepared
 image, boot tmpfs and independent OPFS SilkFS /data. The default persistent
@@ -61,10 +63,10 @@ browser disk capacity. Reopening that ID after a session stops reuses
 its data; deleting a profile does not delete the volume. Profiles can be
 exported as JSON for the native CLI (which requires an explicit host store).
 The legacy `?android=...` and Linux console/import routes remain.
-APK installation, pause and production hardware rendering are not exposed
-in this preview. The external storage preference is a boot property honored
-only by a compatible rebuilt vold; see [storage Phase C](../docs/silkfs-unification-phase-c.md). The guest's first
-Wayland frame is not proof that Android has finished booting.
+APK installation and pause are not exposed in this preview. The external
+storage preference is a boot property honored only by a compatible rebuilt
+vold. See [storage Phase C](../docs/silkfs-unification-phase-c.md). The first
+display frame can arrive while Android is still starting.
 
 See the [product design](../docs/android-emulator-product.md) and
 [smoke tests and known limitations](../docs/android-device-ui-verification.md).
@@ -89,10 +91,31 @@ ln -s "$PWD/.fiberpod/oci/images/localhost_podish-android13_browser" /tmp/podish
 python3 scripts/serve_browserwasm.py --dir /tmp/podish-browser/wwwroot
 ```
 
+The Browser Worker drives the guest scheduler through synchronous RunSlice
+calls with an 8 ms scheduling budget. Android uses grouped AArch64 JIT with
+same-module direct calls and a separate compiler Worker. The independent
+ANGLE WebGPU module uses JSPI for its graphics calls.
+
+For the WebGPU guest display, build the Android EGL and gralloc libraries
+with the Android API 33 NDK and the Mesa 26.2.7 headers, then publish with
+the HAL bundle. Stage the independent ANGLE module as above.
+
+```sh
+bash android/build-webgpu-guest.sh "$ndk" "$mesa_source" artifacts/webgpu-hal
+python3 Podish.Browser/scripts/shared_toolchain.py --root "$TOOLCHAIN" \
+  publish --guest-arch aarch64 --webgpu-hal-dir artifacts/webgpu-hal --out artifacts/browser-webgpu
+```
+
+WebGPU startup bind-mounts the bundled libraries read-only under
+`/vendor/lib64` before Android init. Use the same prepared Android image with
+the existing HWC and WebGPU boot selection script. The bundled WebGPU path
+is selected by default on a capable browser. Use `angleWebGpu=1` to require
+WebGPU explicitly, including with images that supply their own HALs.
+
 Open `http://127.0.0.1:8081/?android=/android/image.json`. The page streams the
 image, starts `/init` with Binder enabled, and shows boot output below the default 960 × 540
-display (540 × 960 in a portrait device profile). Android uses its guest software renderer and sends frames through the
-Wayland HWC bridge over `wl_shm`. Browser pointer and touch input are pending.
+display (540 × 960 in a portrait device profile). In software mode, Android
+sends frames through the Wayland HWC bridge over `wl_shm`.
 
 The trimmed ReDroid 13 OCI image with the Android compatibility overlays reached
 a visible Launcher3 desktop in headless Chromium using guest ANGLE and
@@ -171,10 +194,15 @@ The browser still revalidates the sidecar when selecting an image; this is
   default 2048 MiB). Unneeded oldest-written entries are evicted first; actual
   OPFS quota exhaustion can cause additional eviction. This is **not** guest
   `/data` quota. No writable device storage is in this cache directory.
+- `?imageCacheRamMiB=128` is the per-session verified TAR block RAM budget
+  (0–1024 MiB, default 128 MiB). Zero disables this LRU without disabling
+  OPFS. The RAM tier keeps private verified bytes, copies requested ranges,
+  and is not populated or consulted by required predownloads.
 - `?imageCache=off` retains the original direct HTTP behavior.
 
 Reads use fixed-size content-keyed chunks, in-flight deduplication per client,
-and verify cached as well as downloaded bytes. Genuine range responses must
+and verify every block read from OPFS or downloaded. Repeated RAM hits reuse
+the already verified bytes for the current session only. Genuine range responses must
 match the exact expected `Content-Range`, size and SHA-256. A server ignoring
 Range for a multi-block blob fails rather than repeatedly consuming its whole
 body. Caching uses asynchronous OPFS file publication, Web Locks for

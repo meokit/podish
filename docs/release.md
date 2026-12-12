@@ -97,7 +97,8 @@ The runner is `macos-latest` because the pinned Browser toolchain lock is
 in an immediate ELF loader failure (process exit 1). The workflow stages the
 actual Pages assets and smoke-tests the default console in real Chrome with
 an embedded i386 executable before allowing deployment. Andish uses its own
-AArch64-only workflow.
+AArch64-only workflow. Both releases use synchronous RunSlice scheduling,
+and Android uses grouped JIT with an independent compiler Worker.
 
 ### Why Release only
 

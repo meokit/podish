@@ -15,12 +15,21 @@ int fiber_wasm_table_pool_grow(int pool_size);
 int fiber_wasm_compile_and_install(int table_slot, const uint8_t* bytes, int size, int read_slow_idx = -1,
                                    int write_slow_idx = -1);
 void fiber_wasm_table_clear_slot(int table_slot);
+// A ticket belongs to the owner worker. The promise never writes to the
+// function table: only a subsequent, validated poll may publish its export.
+int fiber_wasm_async_has_capacity(int capacity);
+int fiber_wasm_poll_async(uint32_t ticket, int table_slot);
+void fiber_wasm_cancel_async(uint32_t ticket);
 double fiber_wasm_now_ms();
 }
 
+// Retains the immutable source region in shared linear memory until the
+// independent compiler's outstanding read is actually finished.
+bool SubmitWasmAsync(uint32_t ticket, std::vector<uint8_t>&& bytes, int capacity);
+void ReapWasmAsync();
+
 class WasmTablePool {
 public:
-    // Slot numbers are absolute indices into the indirect function table.
     uint32_t Size() const { return static_cast<uint32_t>(slots_.size()); }
     uint32_t LiveSlots() const { return Size() - static_cast<uint32_t>(free_slots_.size()); }
     bool Contains(uintptr_t slot) const;
@@ -31,7 +40,8 @@ public:
     int NextVictim(const void* arena = nullptr);
     // Leave the function table entry intact for callers that install first.
     void* ReplaceOwner(int slot, void* owner);
-    bool Release(int slot, const void* expected_owner);
+    // clear_entries=false is only safe for a reserved, never installed slot.
+    bool Release(int slot, const void* expected_owner, bool clear_entries = true);
     void ReleaseArena(const void* arena);
     void Reset(void (*detach)(void* owner, int slot, void* context), void* context);
 #if FIBERCPU_AARCH64_HOT_PROFILE

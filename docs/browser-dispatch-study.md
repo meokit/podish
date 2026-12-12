@@ -1,0 +1,250 @@
+# Browser AArch64 interpreter dispatch study
+
+## Question and test version
+
+A tail call removes the Wasm call stack growth, not necessarily the
+cost of an indirect call. The owner Worker uses a shared CoreCLR Wasm
+memory and table, and the scalar AArch64 interpreter dispatches a
+16-byte decoded slot using a four-argument handler ABI. The decoded
+handler is a Wasm table index in linear memory, not a first-class GC
+function reference.
+
+The locally tested Chrome release is 158.0.8127.108 (macOS arm64).
+Chromium's [pinned V8 dependency](https://raw.githubusercontent.com/chromium/chromium/158.0.8127.108/DEPS#L308)
+identifies V8 revision `87d7094b57ea42ac78cc43b88db46808eca9829f`,
+[15.8.62.84](https://github.com/v8/v8/blob/87d7094b57ea42ac78cc43b88db46808eca9829f/include/v8-version.h).
+
+## Relevant V8 lowering
+
+- [Liftoff baseline](https://github.com/v8/v8/blob/87d7094b57ea42ac78cc43b88db46808eca9829f/src/wasm/baseline/liftoff-compiler.cc):
+  `ReturnCallIndirect` performs the tail-call tier-up check and
+  `CallIndirectImpl` obtains the dispatch table, checks bounds and
+  canonical signature/null, loads code target and implicit instance,
+  then prepares the call and tail calls. With indirect-call inlining
+  feedback enabled, it also uses `Builtin::kCallIndirectIC`.
+  The signature/null test can share a comparison on the common path;
+  do not count two independent hot-path tests when the trap type is
+  only distinguished in the slow path.
+- [Turboshaft optimizing compiler](https://github.com/v8/v8/blob/87d7094b57ea42ac78cc43b88db46808eca9829f/src/wasm/turboshaft-graph-interface.cc):
+  speculative same-instance and target equality guards can inline a
+  small set of predicted targets; the dynamic fallback must still
+  validate the table target. High-polymorphism handler slots do not
+  guarantee useful inlining.
+- [ARM64 machine-code helper](https://github.com/v8/v8/blob/87d7094b57ea42ac78cc43b88db46808eca9829f/src/codegen/arm64/macro-assembler-arm64.cc):
+  Wasm code-pointer lookup and an additional sandbox CFI signature hash
+  are distinct from Wasm's language-level function type check.
+- A fixed-length table can eliminate a mutable length load. An exact
+  non-null typed function table can eliminate semantic signature/null
+  tests, but not necessarily target lookup, bounds checks, sandbox
+  checks or feedback collection. First-class typed references avoid
+  table lookup only when the holder really is a reference. Loading one
+  through `table.get` from an integer slot introduces bounds,
+  WasmTableObject entry lookup and possible lazy reference creation;
+  then `return_call_ref` obtains the internal function and target.
+  Function references cannot be embedded in the existing decoded
+  slots in linear memory without redesigning their representation.
+- These costs arise in synchronous Wasm dispatch. The historical JSPI
+  prototype used the same dispatch between suspension points.
+
+The browser release build exposed function tier and code sizes with
+`--print-wasm-code`, but not native assembly text. The representative optimized h0 native instruction body sizes were 280 B (growable generic), 272 B (fixed generic), 248 B (nullable typed), and 224 B (non-null typed). Thus the above is
+an exact-revision source analysis, not a claim that each individual
+machine instruction was independently timed in Chrome. Older Node
+disassembly is supporting evidence only.
+
+## Isolated microbenchmark
+
+The reproducible fixture in [tests/browser/dispatch-study](../tests/browser/dispatch-study/) builds
+same-module and cross-module shared-memory Wasm handlers, 16-byte
+slots, a wrapping trace, a deterministic checksum and an exact
+instruction retirement budget. Every case also validates a 31-op
+partial budget. All cases passed in a cross-origin-isolated dedicated
+Chrome Worker. Each timing retires 524288 virtual operations;
+reported values are the median of three trials. All 67 cases per Chrome mode passed. The random64 trace has about 5.19 bits conditional next-target entropy (2605 distinct transition pairs). Compilation and table
+setup are out of the timed region. Default V8 may tier up during warmup
+or measurement; `--liftoff-only` and `--no-liftoff` are separate
+qualification-only comparisons, not proposed production flags.
+
+| 64 targets, high-entropy trace (ns/retire) | Liftoff | Optimized | Default |
+| --- | ---: | ---: | ---: |
+| growable funcref table / return_call_indirect | 12.77 | 8.88 | 11.48 |
+| fixed-size funcref table | 12.21 | 8.39 | 11.56 |
+| exact nullable typed table | 12.13 | 9.37 | 11.19 |
+| exact non-null typed table | 12.34 | 8.69 | 11.66 |
+| table.get + return_call_ref (nullable) | 15.19 | 14.61 | 14.11 |
+| table.get + return_call_ref (non-null) | 15.49 | 14.20 | 14.72 |
+| loop + br_table | 2.88 | 5.65 | 5.61 |
+| four-op illustrative fusion | 1.63 | 1.83 | 1.67 |
+| cross-instance indirect | 12.87 | 9.35 | 10.37 |
+
+The fusion case uses a simple ID-dependent accumulator for the three
+extra operations, not real AArch64 handlers: it is an optimistic
+dispatch-amortization experiment, not a claim of a sixfold CPU
+speedup for Android.
+
+For a 4-target cycle, default indirect is 1.50 ns, direct tail is
+1.31 ns and loop 0.68 ns. For a 64-target cycle, default indirect is
+4.80 ns vs loop 6.56 ns; the optimized-only corresponding values are
+3.83 and 6.49 ns. The right design depends on transition entropy and
+code size; one enormous global switch is not automatically faster.
+The optimized-only random64 JSPI-promising wrapper, without actual
+suspension, also showed indirect 9.33 ns, exact non-null 8.86 ns,
+table.get+ref 14.13 ns, cross-instance 9.44 ns.
+
+The test isolates dispatch using trivial semantic work rather than
+the actual interpreter's register/TLB/exception logic. Do not apply
+the absolute nanoseconds directly to guest CPI.
+
+## Emulator experiments
+
+The Browser trials measured AArch64 baked sequences followed by a
+local loop that groups common integer handlers. The microbenchmark
+above provides a controlled measure of target entropy. Android
+startup measurements use the formal image and warmed OPFS.
+
+## Reproduction
+
+The fixture source is at [tests/browser/dispatch-study](../tests/browser/dispatch-study/README.md). Original raw JSON, source snapshot and Chrome logs are under the ignored
+`artifacts/dispatch-study/` directory. The harness supports target
+count and cycle/random/skew trace choices, same/cross instance,
+and shared/unshared memory. Run
+sequentially with other benchmark browsers stopped. The timing flags
+do not alter production builds.
+
+```sh
+cd tests/browser/dispatch-study
+python3 generate.py --wasm-as /path/to/qualified/emsdk/bin/wasm-as
+python3 bench-chrome.py --mode liftoff --n 524288 --warmups 1 --repeats 3
+python3 bench-chrome.py --mode optimized --n 524288 --warmups 1 --repeats 3
+python3 bench-chrome.py --mode default --n 524288 --warmups 2 --repeats 3
+```
+
+## Retired Android-trained baked fusion experiment
+
+The Browser trial used 40 pairs, 27 three-word and 29 four-word
+integer sequences selected from real interpreter entries. The
+96-binding plan added 26,985 bytes to the native Wasm module.
+The small Browser plan, its controls and its ranking tools have
+been removed. The raw measurements are retained below.
+
+### Warm browser A/B (same binary, no hot counters)
+
+Serial ABBA order on the M5 Max with Chrome 158.0.8127.108. The
+formal image manifest and OPFS origin/profile were identical; all
+four sessions had zero network cache misses. The only setting
+changed was `armFusion`; each fresh owner verified its actual native
+mode. Profile counters remained off for timing.
+
+| run (execution order) | first Wayland frame | init boot_completed action |
+| --- | ---: | ---: |
+| off #1 | 121.319 s | 140.694 s |
+| on #1 | 117.427 s | 137.919 s |
+| on #2 | 124.243 s | 144.128 s |
+| off #2 | 119.417 s | 138.127 s |
+| off mean | 120.368 s | 139.411 s |
+| on mean | 120.835 s | 141.024 s |
+
+The first pair favored fusion by 3.2% for first frame and
+2.0% for the init action. The reversed pair favored the control.
+The plan was retired after the two pairs. Logs and result JSON use
+the names `fusion-off-1`, `fusion-on-1`, `fusion-on-2` and `fusion-off-2`.
+
+### Executed coverage (separate hot-profile run)
+
+A separate Full-mode diagnostic build with exactly the same plan
+observed 26 threads through the T+180 report. Cumulative counters
+were taken once per observed thread, not summed across repeated
+reports. Only the reported threads and initialized hot-profile
+intervals are included.
+
+| metric | diagnostic result |
+| --- | ---: |
+| interpreter fusion entries | 774,375,708 |
+| fused guest operations | 2,787,393,241 |
+| mean operations per fused entry | 3.60 |
+| nominal indirect dispatches eliminated | 2,013,017,533 |
+| share of accounted interpreter operations eliminated as dispatches | 24.33% |
+| share of all observed retired operations executed in fusions | 12.92% |
+| servicemanager share of eliminated dispatches | 95.01% |
+
+For the nonfaulting integer plan each span accounts for `span - 1`
+nominal eliminated handler transitions. This is measured entry
+coverage in a diagnostic run, not a wall-time attribution or a
+system-wide count. servicemanager alone eliminated 32.00% of its
+accounted interpreter dispatches. The highest other reported app
+threads had 1.7–17.3% reductions, and the hottest affected
+SurfaceFlinger thread only 0.85%. Expanding the same exact-word plan
+by raw frequency would likely keep favoring a single process;
+the difference between measured coverage and A/B wall time does
+not establish which other costs offset the savings.
+
+Coverage artifacts include `fusion-coverage.log`,
+`fusion-coverage/result.json` and `fusion-execution-counts.json`.
+
+## Retired local-region dispatch
+
+The Browser prototype grouped runs of two or more eligible decoded
+slots using eight ADD/SUB and logical register kernels. The shared loop
+advanced through tags in the four bytes of wasm32 slot padding. It kept
+the original operand offsets, slot size and guest ordinals. The standalone
+fixture exercised JIT prefix replay, partial budgets and entry into the
+middle of a run.
+
+### Warm Android A/B
+
+The four timed runs used the same binary, prepared Android image,
+warmed OPFS profile, 128 MiB RAM cache and grouped JIT. Each
+session fetched zero image bytes from the network. The timed
+binary excluded hot-handler counters. The native Wasm object
+contains a single eight-way `br_table` and one
+`return_call_indirect` at the loop exit.
+
+| Run order | Local regions | First Wayland frame | Init boot-completed action |
+| --- | --- | ---: | ---: |
+| 1 | Off | 120.694 s | 138.988 s |
+| 2 | On | 113.195 s | 131.917 s |
+| 3 | On | 116.619 s | 134.985 s |
+| 4 | Off | 109.677 s | 127.686 s |
+| Off mean | | 115.186 s | 133.337 s |
+| On mean | | 114.907 s | 133.451 s |
+
+The first comparison improved both milestones by 7 seconds. The
+reverse comparison favored the control by similar amounts. The
+warm control's first-frame times differed by 11 seconds across
+the session. These runs give no repeatable end-to-end speedup.
+The implementation and its opt-in switch were removed.
+The raw results are in `artifacts/android-browser-profile/local-regions-{1,2,3,4}/`.
+
+### Executed local regions
+
+The separate hot-profile run observed 25 Android threads
+through the 180-second report. This calculation uses the last
+cumulative snapshot per thread and covers the initialized profiling
+intervals for the threads shown in the boot report.
+
+| Metric | Diagnostic result |
+| --- | ---: |
+| Local region entries | 59,453,021 |
+| Integer operations executed in regions | 144,126,951 |
+| Mean operations per region entry | 2.42 |
+| Two-operation region entries | 75.27% |
+| Handler transitions avoided | 84,673,930 |
+| Region coverage among counted interpreter operations | 1.80% |
+| Avoided transitions per counted interpreter operation | 1.06% |
+
+Servicemanager accounted for 32.72% of the avoided transitions.
+Three `app_process64` processes accounted for almost all of the
+remainder. SurfaceFlinger had zero observed local region entries.
+The selected forms reached several processes, with short runs and
+sparse coverage. The retained training windows show frequent
+pairs involving one-source integer operations, logical immediates,
+variable shifts and conditional compares. The eight-case prototype
+covers few of those pairs. The next case selection should be
+based on adjacent forms across processes.
+
+The native instruction and Wasm suites passed 4/4. The frontend
+suite passed 58/58 and the Chrome OPFS regression verified reload,
+hash validation, durable predownload and quota isolation after
+removing write batching. Raw coverage measurements are in
+`artifacts/android-browser-profile/local-regions-coverage.log` and
+`local-regions-coverage-counts.json`.

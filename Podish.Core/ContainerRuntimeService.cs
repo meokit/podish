@@ -797,7 +797,7 @@ public sealed class ContainerRuntimeService
             if (scheduler.HasConfiguredBrowserRun)
                 await scheduler.RunConfiguredBrowserAsync();
             else
-                scheduler.Run();
+                await scheduler.RunBrowserAsync();
 #else
             scheduler.Run();
 #endif

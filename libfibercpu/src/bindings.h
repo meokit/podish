@@ -26,6 +26,13 @@ typedef struct X86_RunContext X86_RunContext;
 extern "C" {
 #endif
 
+// Browser-only shared linear-memory host interrupt ABI (fixed native
+// storage for the lifetime of the Wasm instance).
+uintptr_t X86_BrowserSharedControlAddress();
+uint32_t X86_BrowserIrqTake(uint32_t mask);
+uint32_t X86_BrowserIrqWait(uint32_t mask, int timeout_ms);
+void X86_BrowserIrqSignal(uint32_t bits);
+
 typedef struct {
     uint32_t guest_page;
     uint8_t perms;
@@ -107,6 +114,9 @@ void X86_SetVirtualCpuTopology(EmuState* state, unsigned index, unsigned count);
 // A64 shares the engine lifetime, status, memory and callback interfaces above.
 void AArch64_Reset(EmuState* state);
 int AArch64_DumpHotProfile(EmuState* state, char* buffer, size_t capacity);
+// Poll asynchronous Wasm results at an owner checkpoint. Nonzero means the
+// JS event loop must get a turn before the next poll (including cancellations).
+int AArch64_PollWasmJit();
 uint32_t AArch64_ReadSyscall(EmuState* state, uint64_t* arguments);
 uint64_t AArch64_RegRead(EmuState* state, int index);
 void AArch64_RegWrite(EmuState* state, int index, uint64_t value);

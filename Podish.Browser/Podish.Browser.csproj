@@ -50,6 +50,13 @@
         <NativeFileReference Include="$(FibercpuWasmNativeDir)/libfibercpu.a"/>
     </ItemGroup>
 
+    <ItemGroup Condition="'$(PodishBrowserWebGpuHalDir)' != ''">
+        <EmbeddedResource Include="$(PodishBrowserWebGpuHalDir)/egl/libGLES_podish_webgpu.so"
+                          LogicalName="Podish.Browser.WebGpu.libGLES_podish_webgpu.so" WithCulture="false"/>
+        <EmbeddedResource Include="$(PodishBrowserWebGpuHalDir)/hw/gralloc.podish_webgpu.so"
+                          LogicalName="Podish.Browser.WebGpu.gralloc.podish_webgpu.so" WithCulture="false"/>
+    </ItemGroup>
+
     <PropertyGroup>
         <SqliteNativeDir>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', 'obj', 'sqlite-opfs'))</SqliteNativeDir>
         <EmccExtraLDFlags>$(EmccExtraLDFlags) --js-library &quot;$(MSBuildProjectDirectory)/native/sqlite/opfs_library.js&quot;</EmccExtraLDFlags>

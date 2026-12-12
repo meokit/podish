@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.JavaScript;
 using System.Runtime.Versioning;
 
@@ -22,6 +23,7 @@ internal static partial class BrowserSabInterop
     internal const int IrqTunnelOutput = 1 << 9;
     internal const int IrqDerp = 1 << 10;
     internal const int IrqControl = 1 << 12;
+    internal const int IrqJitReady = 1 << 14;
     internal const int TunnelPacketCapacity = 1536;
     internal const int TunnelSlotCount = 16;
 
@@ -53,11 +55,48 @@ internal static partial class BrowserSabInterop
     internal const int HttpRpcRangeModeOpenEnded = 1;
     internal const int HttpRpcRangeModeBounded = 2;
 
-    [JSImport("pollInterrupt", "podish-worker.mjs")]
-    internal static partial int PollInterrupt(int mask = -1);
+    // The real Browser worker activates the static native region during its
+    // ready handshake. Standalone qualification hosts can retain the
+    // original JS IRQ imports without publishing an unrelated address.
+    private static bool SharedControlActive;
 
+    [LibraryImport("fibercpu", EntryPoint = "X86_BrowserSharedControlAddress")]
+    private static partial nint SharedControlAddress();
+    [LibraryImport("fibercpu", EntryPoint = "X86_BrowserIrqTake")]
+    private static partial int NativePollInterrupt(int mask);
+    [LibraryImport("fibercpu", EntryPoint = "X86_BrowserIrqWait")]
+    private static partial int NativeWaitForInterrupt(int mask, int timeoutMs);
+    [LibraryImport("fibercpu", EntryPoint = "X86_BrowserIrqSignal")]
+    private static partial void NativeSignalInterrupt(int bits);
+
+    [JSImport("pollInterrupt", "podish-worker.mjs")]
+    private static partial int JsPollInterrupt(int mask);
     [JSImport("waitForInterruptSync", "podish-worker.mjs")]
-    internal static partial int WaitForInterrupt(int mask = -1, int timeoutMs = -1);
+    private static partial int JsWaitForInterrupt(int mask, int timeoutMs);
+    [JSImport("signalInterrupt", "podish-worker.mjs")]
+    private static partial void JsSignalInterrupt(int bits);
+
+    [JSImport("runSchedulerSlices", "podish-worker.mjs")]
+    internal static partial Task RunSlicesAsync();
+
+    internal static int ActivateSharedControl()
+    {
+        nint address = SharedControlAddress();
+        if (address == 0 || ((nuint)address & 3) != 0)
+            throw new InvalidOperationException("Invalid native shared host control address.");
+        SharedControlActive = true;
+        return unchecked((int)address);
+    }
+
+    internal static int PollInterrupt(int mask = -1) =>
+        SharedControlActive ? NativePollInterrupt(mask) : JsPollInterrupt(mask);
+    internal static int WaitForInterrupt(int mask = -1, int timeoutMs = -1) =>
+        SharedControlActive ? NativeWaitForInterrupt(mask, timeoutMs) : JsWaitForInterrupt(mask, timeoutMs);
+    internal static void SignalInterrupt(int bits)
+    {
+        if (SharedControlActive) NativeSignalInterrupt(bits);
+        else JsSignalInterrupt(bits);
+    }
 
     [JSImport("pollInputPacketInto", "podish-worker.mjs")]
     internal static unsafe partial int PollInputPacketInto(nint buffer, int maxBytes = QueuePacketBufferSize);

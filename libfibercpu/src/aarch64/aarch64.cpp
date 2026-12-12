@@ -32,7 +32,7 @@ void BasicBlock::Invalidate() {
     header.chain.metadata &= ~BasicBlockChainPrefix::Valid;
     ++invalidation_revision;
 #if FIBERCPU_AARCH64_WASM_JIT
-    if (flags & FastJitFlag) ArmWasmJitOnBlockInvalidate(*this);
+    if (flags & (FastJitFlag | WasmBatchMemberFlag)) ArmWasmJitOnBlockInvalidate(*this);
 #endif
 }
 

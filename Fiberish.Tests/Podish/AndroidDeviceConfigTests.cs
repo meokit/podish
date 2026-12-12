@@ -18,7 +18,7 @@ public sealed class AndroidDeviceConfigTests
         Assert.Equal("/init", spec.Exe);
         Assert.Equal(1536L * 1024 * 1024, spec.MemoryQuotaBytes);
         Assert.Equal(1, spec.AArch64VirtualCpuCount);
-        Assert.Equal(new[] { "JitMode=exact", "BlockCacheSize=64m", "GlobalBlockCacheSize=384m" }, spec.CpuOptions);
+        Assert.Equal(new[] { "JitMode=exact", "BlockCacheSize=64m", "GlobalBlockCacheSize=384m", "WasmJitBatch=1", "WasmJitBatchSlots=4096", "JitHotThreshold=2048" }, spec.CpuOptions);
         Assert.True(spec.AndroidBinder);
         Assert.True(spec.WaylandServer);
         Assert.Equal(960, spec.WaylandDesktopWidth);
@@ -74,7 +74,8 @@ public sealed class AndroidDeviceConfigTests
         foreach (var value in spec.ExeArgs.Where(x => !x.Contains("podish_wasm") && !x.Contains("podish_webgpu")))
             Assert.Contains(value, args);
         foreach (var option in spec.CpuOptions)
-            Assert.Contains(option, args);
+            if (option.StartsWith("WasmJitBatch=") || option.StartsWith("WasmJitBatchSlots=") || option.StartsWith("JitHotThreshold=")) Assert.DoesNotContain(option, args);
+            else Assert.Contains(option, args);
     }
 
     [Fact]

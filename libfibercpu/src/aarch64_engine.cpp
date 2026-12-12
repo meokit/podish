@@ -304,6 +304,9 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                             [[maybe_unused]] std::atomic<unsigned>* initial_lanes = nullptr,
                             [[maybe_unused]] uint64_t extra_limit = 0) {
     if (!engine.arm) AArch64_Reset(&engine);
+#if FIBERCPU_AARCH64_WASM_JIT
+    ArmWasmJitPoll();
+#endif
     auto& cpu = *engine.arm;
     engine.status = EmuStatus::Running;
     engine.fault_vector = 0xff;
@@ -580,6 +583,15 @@ int RunCooperativeArmRound(EmuState& state, uint64_t budget, bool shared_memory,
 }
 #endif
 }  // namespace fiberish
+
+int AArch64_PollWasmJit() {
+#if FIBERCPU_AARCH64_WASM_JIT
+    fiberish::ArmWasmJitPoll();
+    return fiberish::ArmWasmJitNeedsEventLoop() ? 1 : 0;
+#else
+    return 0;
+#endif
+}
 
 int AArch64_DumpHotProfile(EmuState* state, char* buffer, size_t capacity) {
 #if FIBERCPU_AARCH64_HOT_PROFILE

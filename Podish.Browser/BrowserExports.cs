@@ -42,11 +42,23 @@ public static partial class BrowserExports
             BrowserSabInterop.WaitForInterrupt,
             BrowserSabInterop.PollInterrupt,
             DispatchPendingInputEvents,
-            DispatchPendingOutputEvents, BrowserSabInterop.IrqTunnel | BrowserSabInterop.IrqDerp | BrowserSabInterop.IrqControl, CreateGuestTunnelService);
+            DispatchPendingOutputEvents, BrowserSabInterop.IrqTunnel | BrowserSabInterop.IrqDerp | BrowserSabInterop.IrqControl, CreateGuestTunnelService,
+            irqJitReady: BrowserSabInterop.IrqJitReady);
     }
 
-    [JSImport("signalInterrupt", "podish-worker.mjs")]
-    internal static partial void SignalInterrupt(int bits);
+    internal static void SignalInterrupt(int bits) => BrowserSabInterop.SignalInterrupt(bits);
+
+    [JSExport]
+    public static int ActivateSharedHostControl()
+    {
+        int address = BrowserSabInterop.ActivateSharedControl();
+        BrowserSchedulerHostBridge.EnableNativeWaitTimeout();
+        BrowserSchedulerHostBridge.ConfigureSliceRunner(BrowserSabInterop.RunSlicesAsync);
+        return address;
+    }
+
+    [JSExport]
+    public static int RunSchedulerSlice(int milliseconds) => KernelScheduler.RunBrowserSlice(milliseconds);
 
     [JSImport("requestTimer", "podish-worker.mjs")]
     internal static partial void RequestTimer(int delayMs);
@@ -282,6 +294,13 @@ public static partial class BrowserExports
         StartAndroidDeviceCore(imageJsonUrl, configJson, 0, rows, cols);
 
     [JSExport]
+    public static bool HasBundledAndroidWebGpuHal() => BrowserAngleGles.HasBundledHal;
+
+    [JSExport]
+    public static Task<string> StartAndroidDeviceWithWebGpu(string imageJsonUrl, string configJson, int rows, int cols) =>
+        StartAndroidDeviceCore(imageJsonUrl, configJson, 0, rows, cols, hardwareDisplay: true);
+
+    [JSExport]
     public static Task<string> StartPersistentAndroidDevice(string imageJsonUrl, string configJson,
         int volumeToken, int rows, int cols) =>
         StartAndroidDeviceCore(imageJsonUrl, configJson, volumeToken, rows, cols);
@@ -303,8 +322,6 @@ public static partial class BrowserExports
                 return Task.FromResult(Json(false, error: "Image URL does not match the device profile."));
             if ((config.DataVolumeId != null) != (volumeToken > 0) || volumeToken < 0)
                 return Task.FromResult(Json(false, error: "Persistent profile requires a leased OPFS data volume."));
-            if (hardwareDisplay && volumeToken <= 0)
-                return Task.FromResult(Json(false, error: "Persistent WebGPU profile requires a leased OPFS data volume."));
             return StartStoredImage(imageJsonUrl, rows, cols, android: true, config: config,
                 hardwareDisplay: hardwareDisplay, volumeToken: volumeToken, volumeQuota: config.DataQuotaBytes);
         }

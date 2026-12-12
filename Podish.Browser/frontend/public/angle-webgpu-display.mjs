@@ -20,7 +20,7 @@ struct VertexOutput {
 }
 `;
 
-export async function createGpuDisplay(angle, canvas) {
+export async function createGpuDisplay(angle, canvas, onFirstFrame) {
     const deviceHandle = await angle._podish_angle_webgpu_device();
     const device = angle.WebGPU.getJsObject(deviceHandle);
     const context = canvas.getContext('webgpu');
@@ -126,8 +126,15 @@ export async function createGpuDisplay(angle, canvas) {
             else
                 await device.queue.onSubmittedWorkDone();
             if (!hasPresented) {
-                console.info('Android displayed its first WebGPU client target');
                 hasPresented = true;
+                const firstFrame = () => {
+                    console.info('Android displayed its first WebGPU client target');
+                    onFirstFrame?.(buffer.width, buffer.height);
+                };
+                if (completion)
+                    void device.queue.onSubmittedWorkDone().then(firstFrame, () => { hasPresented = false; });
+                else
+                    firstFrame();
             }
             return true;
         },

@@ -1,4 +1,5 @@
 import {desktopTouchHandlers} from './desktop-touch.js'
+import {attachAndroidDisplay, useAndroidCanvas} from './android-display.js'
 import {policy as androidPolicy} from './android-device-config.js'
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react'
 import {Terminal} from '@xterm/xterm'
@@ -166,7 +167,7 @@ function ImportRootfsModal({open, busy, selectedFileName, onPickFile, onCancel, 
 
 export default function App() {
     const terminalRef = useRef(null)
-    const desktopRef = useRef(null)
+    const {canvas: desktopRef, canvasKey, freshCanvas} = useAndroidCanvas()
     const desktopPointer = useRef(null)
     const xtermRef = useRef(null)
     const fitRef = useRef(null)
@@ -192,7 +193,9 @@ export default function App() {
     const volumeQuotaBytes = searchParams.has('dataQuotaBytes')
         ? Number(searchParams.get('dataQuotaBytes')) : 1024 * 1024 * 1024
     const angleWebGpuProbe = Boolean(androidImage) && searchParams.get('angleWebGpuProbe') === '1'
-    const hardwareDisplay = Boolean(androidImage) && searchParams.get('angleWebGpu') === '1'
+    const requireWebGpu = Boolean(androidImage) && searchParams.get('angleWebGpu') === '1'
+    const preferWebGpu = Boolean(androidImage) && searchParams.get('angleWebGpu') !== '0' &&
+        (!angleWebGpuProbe || requireWebGpu)
     const isBusy = status === 'downloading' || status === 'booting'
 
     const focusTerminal = useCallback(() => {
@@ -266,8 +269,8 @@ export default function App() {
             failureMessage = 'Boot failed'
             const {rows, cols} = await settleTerminalLayout()
             logStartup('found OCI metadata, booting streamed rootfs', {imageJsonUrl, rows, cols})
-            if (androidImage)
-                attachDesktop(desktopRef.current, hardwareDisplay)
+            const hardwareDisplay = androidImage && await attachAndroidDisplay({attachDesktop, invoke: callWorker},
+                freshCanvas, {preferWebGpu, requireWebGpu})
             let method = 'StartStoredImageShell'
             if (hardwareDisplay)
                 method = 'StartAndroidDesktopWithWebGpu'
@@ -290,7 +293,8 @@ export default function App() {
             setStatus('error')
             setSessionMessage(failureMessage)
         }
-    }, [androidImage, angleWebGpuProbe, hardwareDisplay, settleTerminalLayout, trackNetworkRequest, volumeId, volumeQuotaBytes])
+    }, [androidImage, angleWebGpuProbe, preferWebGpu, requireWebGpu, freshCanvas, settleTerminalLayout, trackNetworkRequest,
+        volumeId, volumeQuotaBytes])
 
     const uploadVolumeFile = async event => {
         const file = event.target.files?.[0]
@@ -383,7 +387,7 @@ export default function App() {
         terminal.loadAddon(fitAddon)
         terminal.open(terminalRef.current)
 
-        if (!angleWebGpuProbe && !hardwareDisplay) {
+        if (!angleWebGpuProbe && !preferWebGpu) {
             try {
                 webglAddon = new WebglAddon()
                 terminal.loadAddon(webglAddon)
@@ -507,7 +511,7 @@ export default function App() {
             xtermRef.current = null
             fitRef.current = null
         }
-    }, [androidImage, angleWebGpuProbe, hardwareDisplay, importMode])
+    }, [androidImage, angleWebGpuProbe, preferWebGpu, importMode])
 
     useEffect(() => {
         if (!workerReady || bootFlowStartedRef.current)
@@ -605,7 +609,7 @@ export default function App() {
             )}
             <main className="flex min-h-0 flex-1 flex-col px-0 pb-0 pt-0 sm:px-4 sm:pb-4 sm:pt-3">
                 {androidImage && (
-                    <canvas ref={desktopRef} width={androidPolicy.orientations.landscape.width} height={androidPolicy.orientations.landscape.height} aria-label="Android desktop"
+                    <canvas key={canvasKey} ref={desktopRef} width={androidPolicy.orientations.landscape.width} height={androidPolicy.orientations.landscape.height} aria-label="Android desktop"
                             {...desktopTouchHandlers(desktopPointer, writeSessionTouch)}
                             className="mx-auto mb-3 max-h-[65dvh] max-w-full touch-none bg-black"/>
                 )}

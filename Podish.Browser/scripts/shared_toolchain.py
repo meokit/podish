@@ -41,12 +41,12 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def guest_build_options(guest_arch, key):
+def guest_build_options(guest_arch, key, hot_profile=False):
     require(guest_arch in ("dual", "aarch64", "i386"), f"Invalid guest architecture: {guest_arch}")
     return [
         f"-p:FiberGuestI386={'true' if guest_arch != 'aarch64' else 'false'}",
         f"-p:FiberGuestAArch64={'true' if guest_arch != 'i386' else 'false'}",
-        f"-p:FibercpuWasmNativeBuildDir=build_native/browser-shared/{key}/1.5m/{guest_arch}",
+        f"-p:FibercpuWasmNativeBuildDir=build_native/browser-shared/{key}/1.5m/{guest_arch}{'-hot-profile' if hot_profile else ''}",
     ]
 
 
@@ -307,8 +307,16 @@ class Toolchain:
             require(actual is not None and actual.resolve() == expected.resolve(),
                     f"MSBuild shared toolchain path mismatch: expected {expected.name}")
 
-    def publish(self, output, jobs, boot_profile=False, qualification=False, guest_arch="dual"):
-        guest_options = guest_build_options(guest_arch, self.lock_hash[:16])
+    def publish(self, output, jobs, boot_profile=False, qualification=False, guest_arch="dual", hot_profile=False,
+                webgpu_hal_dir=None):
+        require(not hot_profile or (boot_profile and guest_arch != "i386"),
+                "Hot profiling requires --boot-profile and an AArch64 guest")
+        if webgpu_hal_dir is not None:
+            webgpu_hal_dir = webgpu_hal_dir.resolve()
+            require(guest_arch != "i386", "The WebGPU HAL bundle requires an AArch64 guest")
+            for name in ("egl/libGLES_podish_webgpu.so", "hw/gralloc.podish_webgpu.so"):
+                require((webgpu_hal_dir / name).is_file(), f"Missing WebGPU HAL file: {name}")
+        guest_options = guest_build_options(guest_arch, self.lock_hash[:16], hot_profile)
         self.verify()
         output = output.resolve()
         require(output != self.root and output not in self.root.parents and self.root not in output.parents
@@ -338,7 +346,9 @@ class Toolchain:
                 f"-p:_WebAssemblySdkTasksAssembly={self.pack_tasks / 'Microsoft.NET.Sdk.WebAssembly.Pack.Tasks.dll'}",
                 f"-p:WasmCachePath={cache}",
                 *(["-p:PodishBootProfile=true"] if boot_profile else []),
-                *(["-p:PodishQualificationTools=true"] if qualification else []), cwd=REPO, env=env)
+                *(["-p:PodishAArch64HotProfile=true"] if hot_profile else []),
+                *(["-p:PodishQualificationTools=true"] if qualification else []),
+                *([f"-p:PodishBrowserWebGpuHalDir={webgpu_hal_dir}"] if webgpu_hal_dir is not None else []), cwd=REPO, env=env)
         run(sys.executable, HERE / "audit_shared_browser.py", stage / "wwwroot",
             "--out", stage / "browser-abi-manifest.json")
         if not qualification:
@@ -365,6 +375,9 @@ def main():
     p.add_argument("--guest-arch", choices=("dual", "aarch64", "i386"), default="dual",
                    help="Guest CPU architecture (default: both Linux i386 and Android AArch64)")
     p.add_argument("--boot-profile", action="store_true", help="Enable existing diagnostic guest boot profiling")
+    p.add_argument("--hot-profile", action="store_true", help="Enable bounded AArch64 hot-thread/JIT diagnostics (requires --boot-profile)")
+    p.add_argument("--webgpu-hal-dir", type=Path,
+                   help="Bundle Android WebGPU EGL and gralloc for read-only bind mounts at boot")
     p.add_argument("--qualification", action="store_true",
                    help="include test probes and the tailnet data plane (not for Release)")
     a = parser.parse_args()
@@ -379,7 +392,8 @@ def main():
                                  a.emscripten_sdk, a.emscripten_node, a.emscripten_python,
                                  a.runtime_pack, a.targeting_packs)
     else:
-        toolchain.publish(a.out, a.jobs, a.boot_profile, a.qualification, a.guest_arch)
+        toolchain.publish(a.out, a.jobs, a.boot_profile, a.qualification, a.guest_arch, a.hot_profile,
+                          webgpu_hal_dir=a.webgpu_hal_dir)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,9 @@
 支持时挂起。本轮未改生产 scheduler、GLES transport、Guest ABI、
 MMU 或 CoreCLR runtime。
 
+2026-12-12，Browser CPU 调度切换至同步 RunSlice。以下研究记录涵盖
+曾验证的 JSPI 方案。独立 ANGLE WebGPU 模块仍使用 JSPI。
+
 ## 1. 延迟来源：本地 pinned runtime 的证据
 
 主线当前 SDK `12.0.100-alpha.1.26604.107`，链接产物
@@ -30,7 +33,7 @@ JS 调度等待，不能把 6ms 计成恢复 C# 栈执行的 CPU cycles。
 
 ## 2. 原生 JSPI 的独立微基准
 
-[probe](../benchmark/scheduler-browser/jspi/) 用相同 pinned SDK
+原探针使用同一套 pinned SDK
 内的 Clang 编译纯标量 C 循环为 standalone wasm32。无 CoreCLR、
 对象引用、Guest、WebGPU、共享内存或可重入调用，只有一个
 Wasm 计算；`WebAssembly.promising` export 调用一个
@@ -59,12 +62,6 @@ JSPI 对 timer clamp 没有魔法：仍约 5.6ms。纯 microtask
 （environment、rows、summary、compiled fixture）。
 Wasm SHA256
 `116a98b48647b8e2f7bdb1680f759151b0625470d9af6a17a8d728c9ebaf346d`。
-复现（授权独占一次 Chrome，不跑全系统）：
-
-```sh
-python3 benchmark/scheduler-browser/jspi/run.py \
-  --clang "$CLANG" --chrome "$CHROME" --out "$E/jspi-research"
-```
 
 ## 3. C# 能否直接使用 JSPI？
 
@@ -99,7 +96,7 @@ python3 benchmark/scheduler-browser/jspi/run.py \
 stack/GC/exception/TLS/thread states 以及 native resource
 lifetime 等契约。单 vCPU 并不取消这些要求。
 
-## 4. 推荐最小下一阶段：native JSPI + 同步 managed batch
+## 4. 当时的候选架构
 
 先保留 Podish managed scheduler 的状态所有权和同步执行
 hot path，改变外围驱动而不是任意堆栈：
@@ -134,3 +131,51 @@ completion 与原 idle IRQ 的对照证明它有效，再进入 ANGLE。
 已经实现或验收。若目标最终是通用 C# stackful JSPI，
 应另开 CoreCLR runtime/compiler 研究，先有明确受支持的
 挂起与 GC 所有权模型，且不得直接替换现生产运行方式。
+
+## 5. 独占 owner 的栈挂起原型
+
+一个 managed await 通过 `WebAssembly.promising` 进入原生入口，再调用已注册
+的 reverse P/Invoke，恢复容器的 ExecutionContext。Guest 完成一个调度步后，
+原生代码比较共享内存中的 ready 和 received 序号。如果对应回执已发出，
+`WebAssembly.Suspending` 导入等待该条 JS 消息。恢复后，原生代码清除挂起标记，
+校验 ticket 再安装模块。
+
+挂起期间只有 JS 编译回执处理可运行。普通 managed 请求和已知的 CoreCLR
+timer、background、finalizer 回调延后，其他 interop 以及线性内存栈分配入口
+拒绝重入。原生入口返回后才排空延后的回调。若挂起的入口发生 trap，丢弃
+整个 owner Worker。
+
+在同一套 CoreCLR R2R runtime 和共享内存上，原探针在 256 次挂起中核对
+了 stackalloc canary、managed 引用和 owner 线程 ID，包含 16 次
+`GC.Collect`，总耗时 3.475 ms。Chrome 158 预热后的 9 组测试均通过
+校验。
+
+| 操作 | 每组次数 | 每次耗时中位数 | 最小–最大 |
+| --- | ---: | ---: | ---: |
+| JS → 原生 Wasm → JS 空调用 | 500,000 | 1.78 ns | 1.62–4.80 ns |
+| JS → 原生 Wasm → managed UCO → JS 空调用 | 500,000 | 8.74 ns | 8.61–10.76 ns |
+| 带校验的 managed 循环，同步导入 | 4,096 | 0.867 µs | 0.835–1.199 µs |
+| 同样的循环，等待 MessageChannel 回执并通过 JSPI 挂起 | 4,096 | 2.443 µs | 2.267–3.352 µs |
+
+两个带校验循环相差 1.576 µs/次，其中包含真实消息投递。空调用反映的是
+精简边界的成本。
+
+## 6. 退出再进入与栈挂起的对照
+
+两个方案使用同一个 CoreCLR Release build，在 Apple M5 Max 的 Chrome
+158 Worker 里执行相同的回执操作，每种操作测试两轮，每轮 20 组配对。
+
+| 回执 | 同步退出/重进（µs/次） | JSPI（µs/次） | 配对差值（µs/次） |
+| --- | ---: | ---: | ---: |
+| 已解决的 Promise | 1.038–1.048 | 0.086–0.087 | 0.952–0.961 |
+| MessageChannel | 2.286–2.357 | 1.152–1.185 | 1.142–1.154 |
+
+这些是配对微基准的中位数。以每 8 ms 一次同类切换估算，RunSlice 每秒
+多花约 0.12–0.14 ms。真实 Android 启动和计算负载的交错测试没有显示
+稳定的 JSPI 优势。Browser 因此采用同步 RunSlice，保留异步 JIT 编译
+Worker、共享内存 IRQ 和同步等待。
+
+本地原始数据位于忽略的 `artifacts/scheduler-boundary/` 和
+`artifacts/chrome-run-slice/`。将来如果重新研究 CPU 调度的栈挂起，
+应验证目标浏览器的 CLR 栈、GC、线性内存重入和宿主回调约束，并与相同
+唤醒策略下的真实负载对照。

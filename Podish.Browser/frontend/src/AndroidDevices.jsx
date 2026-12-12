@@ -2,6 +2,7 @@ import {desktopTouchHandlers} from './desktop-touch.js'
 import {useEffect, useRef, useState} from 'react'
 import {defaultDevice, defaultBrowserHwTimeoutMultiplier, effectiveDataQuotaBytes, policy, readLibrary, runtimeBlocker, saveLibrary, validateDevice, withDataVolumeId} from './android-device-config.js'
 import {createPodishWorkerClient} from './worker-client.js'
+import {attachAndroidDisplay, useAndroidCanvas} from './android-display.js'
 import {formatExitNotice, parseExitPacket} from './exit-notice.js'
 import {useTailnetQualification, TailnetQualificationPanel} from './tailscale-qualification.jsx'
 
@@ -49,14 +50,16 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
     const [log, setLog] = useState('')
     const [showLog, setShowLog] = useState(false)
     const [network, setNetwork] = useState(false)
-    const canvas = useRef(null)
+    const {canvas, canvasKey, freshCanvas} = useAndroidCanvas()
     const desktopPointer = useRef(null)
     const current = useRef(null)
     const logBuffer = useRef('')
     const logTimer = useRef(null)
     const importInput = useRef(null)
     const busy = activeStates.has(status)
-    const tailnet = useTailnetQualification(new URLSearchParams(globalThis.location.search).get('tailnet-qualification') === '1')
+    const searchParams = new URLSearchParams(globalThis.location.search)
+    const webGpuOption = searchParams.get('angleWebGpu')
+    const tailnet = useTailnetQualification(searchParams.get('tailnet-qualification') === '1')
     const saved = items.find(item => item.id === selected)?.device
     const dirty = Boolean(draft && (!saved || JSON.stringify(saved) !== JSON.stringify(draft)))
     const invalid = draft ? validateDevice(draft) : ''
@@ -229,8 +232,9 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
                 session.stage = 'display'
                 setFrameSeen(true)
                 setStatus('display')
-                setDetail(`Observed a ${width} × ${height} Wayland frame. Android boot completion and input are not verified.`)
-                appendLog(`\n[Podish] First display frame: ${width} × ${height}\n`)
+                const renderer = session.webGpu ? 'WebGPU' : 'Wayland'
+                setDetail(`Received a ${width} × ${height} ${renderer} frame. Android may still be starting.`)
+                appendLog(`\n[Podish] First ${renderer} frame: ${width} × ${height}\n`)
             })
             await client.ready
             if (current.current !== session) return
@@ -239,8 +243,12 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
             setDetail('Reading prepared image metadata and indexes…')
             const imageUrl = new URL(draft.imagePath, globalThis.location.origin)
             if (imageUrl.origin !== globalThis.location.origin) throw new Error('Image must be same-origin.')
-            client.attachDesktop(canvas.current)
-            const result = JSON.parse(await client.invoke('StartAndroidDevice', [imageUrl.href, JSON.stringify(draft), 24, 80]))
+            session.webGpu = await attachAndroidDisplay(client, freshCanvas, {
+                preferWebGpu: webGpuOption !== '0', requireWebGpu: webGpuOption === '1'
+            })
+            if (current.current !== session) return
+            const method = session.webGpu ? 'StartAndroidDeviceWithWebGpu' : 'StartAndroidDevice'
+            const result = JSON.parse(await client.invoke(method, [imageUrl.href, JSON.stringify(draft), 24, 80]))
             if (current.current !== session) return
             if (!result.ok) throw new Error(result.error || 'Image could not be started.')
             session.stage = 'waiting'
@@ -304,11 +312,11 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
                     <span className="android-kicker">ANDROID 13 / API 33</span>
                     <div className="android-welcome-icon"><DeviceIcon/></div>
                     <h1>Make room for<br/>a little Android.</h1>
-                    <p>Create a lightweight device profile for a prepared ARM64 image. Start a local software-rendered session when you’re ready.</p>
+                    <p>Create a lightweight device profile for a prepared ARM64 image and start a local session.</p>
                     <button className="android-primary" type="button" onClick={() => createDevice()}>+ Create your first device</button>
                     <small>Preview · experimental single touch · no APK installation yet</small>
                 </section> : <>
-                    <div className="android-main-heading"><div><div className="android-kicker">DEVICE / ANDROID 13</div><h1>{draft.name || 'New device'}</h1><p>ARM64 · Software graphics · {draft.dataVolumeId ? 'Persistent storage' : 'Temporary storage'}</p></div>
+                    <div className="android-main-heading"><div><div className="android-kicker">DEVICE / ANDROID 13</div><h1>{draft.name || 'New device'}</h1><p>ARM64 · {draft.dataVolumeId ? 'Persistent storage' : 'Temporary storage'}</p></div>
                         <div className="android-heading-actions"><button type="button" className="android-secondary" disabled={busy || Boolean(invalid)} onClick={() => saveDownload(draft)}>Export JSON</button>
                             {selected && <button type="button" className="android-text-button" disabled={busy} onClick={removeDevice}>Remove</button>}</div></div>
                     <div className="android-device-grid">
@@ -316,7 +324,7 @@ export default function AndroidDevices({dedicatedAndroid = false}) {
                             <div className="android-panel-head"><div><span className="android-kicker">SESSION</span><h2>Display</h2></div><span className={`android-status ${status}`} role="status"><span className="android-dot"/>{statusNames[status]}</span></div>
                             <div className="android-screen-zone">
                                 <div className={`android-screen ${draft.orientation === 'portrait' ? 'android-portrait' : ''}`} style={{aspectRatio: `${dimensions.width} / ${dimensions.height}`}}>
-                                    <canvas ref={canvas} width={dimensions.width} height={dimensions.height} aria-label="Android guest display" {...desktopTouchHandlers(desktopPointer, (x, y, pressed) => current.current?.client?.writeTouch(x, y, pressed), () => current.current?.stage === 'display')} className={displayVisible ? '' : 'android-canvas-hidden'}/>
+                                    <canvas key={canvasKey} ref={canvas} width={dimensions.width} height={dimensions.height} aria-label="Android guest display" {...desktopTouchHandlers(desktopPointer, (x, y, pressed) => current.current?.client?.writeTouch(x, y, pressed), () => current.current?.stage === 'display')} className={displayVisible ? '' : 'android-canvas-hidden'}/>
                                     {!displayVisible && <div className="android-screen-message"><DeviceIcon portrait={draft.orientation === 'portrait'}/><strong>{busy ? 'Waiting for guest frames' : 'Display offline'}</strong><small>{dimensions.width} × {dimensions.height} · {policy.dpi} dpi</small></div>}
                                 </div>
                             </div>

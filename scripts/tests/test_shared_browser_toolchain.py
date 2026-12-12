@@ -30,6 +30,8 @@ class GuestBuildTests(unittest.TestCase):
                 ])
         with self.assertRaisesRegex(RuntimeError, "Invalid guest architecture"):
             toolchain.guest_build_options("unknown", "lock")
+        self.assertEqual(toolchain.guest_build_options("aarch64", "lock", hot_profile=True)[-1],
+                         "-p:FibercpuWasmNativeBuildDir=build_native/browser-shared/lock/1.5m/aarch64-hot-profile")
 
 
 def leb(value):
