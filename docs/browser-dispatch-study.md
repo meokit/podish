@@ -1,5 +1,22 @@
 # Browser AArch64 interpreter dispatch study
 
+## Retained Browser Android settings
+
+| Setting | Release behavior | Evidence |
+| --- | --- | --- |
+| Interpreter | 768-slot window, five guarded successors, carry the next handler ID | [Linked loop measurements](#carrying-the-next-handler-id) and [additional guards](#extending-direct-successor-predictions) |
+| Wasm JIT | Preserve BTI hints and load TPIDR_EL0 from the active guest state | [Compiler replay](#offline-compiler-replay) |
+| Android hot count | 2048 | [Threshold comparison](#android-jit-threshold-sweep) |
+| Android dynamic table | 4096 slots per vCPU, from the existing `WasmJitBatchSlots` policy | [Lane capacity and reentry](#browser-smp-lane-capacity) |
+| Android instruction baking | Leave the Android-specific fusion and specialization trials disabled | [Baking comparison](#retired-android-baking-and-handler-sharing-experiments) |
+
+The [Android device policy](../spec/android/device-v1.json) supplies the
+two JIT values. Other devices without an explicit capacity retain 1024
+slots per lane. The Android release workflow also links the existing
+boot cache. The timing studies below describe their own build revisions.
+The selected settings balance code coverage, installation cost and frame
+intervals. Single-run FPS differences are inconclusive.
+
 ## Question and test version
 
 A tail call removes the Wasm call stack growth, not necessarily the
@@ -623,3 +640,364 @@ All three completed without reported guest errors or JIT install failures.
 Keep carry for the consistent scalar throughput improvement. The Android
 runs are directional only. Frame rate and time per frame vary together,
 and these samples cannot establish a repeatable Android speedup.
+
+### Extending direct successor predictions
+
+The five-edge baseline is `85403005`. In the original Settings training
+windows, 102,935 decoded positions had a redirected handler. The five
+guards matched 7,304 adjacent pairs (7.10%). Four more guards brought
+that estimate to 14,309 (13.90%). These counts include decoded slots
+after taken branches. They do not measure executed guard hits.
+
+| New edge | Matches | Source observations | Match rate |
+| --- | ---: | ---: | ---: |
+| 9036 → 8928 | 2,551 | 5,712 | 44.7% |
+| 8606 → 8606 | 1,137 | 2,041 | 55.7% |
+| 8924 → 8924 | 1,105 | 2,026 | 54.5% |
+| 8826 → 8826 | 2,212 | 8,561 | 25.8% |
+
+The first edge connects 8310 → 9036 and 8928 → 8917. Of its 2,551
+matches, 2,532 occur in that exact four-handler sequence (1,457 during
+ordinary drags and 1,075 during profiled drags). The sequence is a better
+signal than 9036 alone. The terminal conditional branch retains its
+original taken path.
+
+Wasm forward branches require the sources to precede their targets.
+The experiment orders guard sources by dependency and uses a nested
+loop for a self edge. A self hit reinitializes the handler's scratch
+locals, while a miss returns to the outer switch. In the d8 ARM64
+single-slot warmup, all three chain hits fall through. A self hit
+executes a conditional branch back to the handler including V8's
+interrupt check. The miss also needs a register move and a branch
+through a shared stub.
+
+| Variant | AArch64 Wasm B | d8 warm ARM64 B |
+| --- | ---: | ---: |
+| Five | 29,196 | 27,736 |
+| Five plus chain | 29,213 | 27,744 |
+| Five plus three self edges | 29,237 | 27,976 |
+| Chain plus two load self edges | 29,241 | 27,904 |
+| All nine | 29,252 | 27,984 |
+
+In a separate Chrome boot trace the nine-edge variant generated 82,588 B
+of Liftoff instructions and 32,512 B of TurboFan instructions. TurboFan
+grew by 248 B over the five-edge carry build.
+
+The experimental guard benchmark
+used d8 15.8.62 and the same AArch64 boot-cache module. Each number is
+the median of three process medians, each based on 21 measured batches
+with rotating module order. Units are ns/slot. The layout control emits
+the five baseline guards with the nine-edge case ordering. The six-edge
+variant adds only 9036 → 8928 to the baseline.
+
+| Stream | Five | Layout control | Six | Nine |
+| --- | ---: | ---: | ---: | ---: |
+| Chain with scalar end | 0.735 | 0.737 | 0.670 | 0.712 |
+| Repeated integer | 0.932 | 0.930 | 0.930 | 0.793 |
+| Repeated load pairs | 1.591 | 1.586 | 1.586 | 1.455 |
+| Mixed six IDs | 5.416 | 5.424 | 5.270 | 4.868 |
+| Hot eight | 5.335 | 5.287 | 5.310 | 5.220 |
+| Settings integer weights | 5.511 | 5.473 | 5.489 | 5.287 |
+| Integer cycle | 1.241 | 1.256 | 1.253 | 1.254 |
+| 8310 → 9036 alternating | 0.465 | 0.468 | 0.484 | 0.484 |
+| Uniform integer | 6.083 | 6.083 | 6.108 | 6.084 |
+
+The alternating pair always misses the new prediction after 9036.
+It took 4.1% longer with nine guards. Repeated integer and load streams
+improved by 14.8% and 8.5%. Neither isolates end-to-end guest behavior.
+
+Chrome ran Android 13 with WebGPU and two vCPUs on the M5 Max. The first
+row is the previous carry trial. The next two are fresh launches, with
+eight timed drags and six extra profiled drags. CPU columns sum both
+vCPU workers per profiled frame and the interpreter includes the loop.
+
+| Build | First frame s | Home s | FPS | p95 ms | Profile FPS | Interpreter ms | Loop ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Five, previous | 61.55 | 106.76 | 31.16 | 47.06 | 29.57 | 6.28 | 3.47 |
+| Nine | 62.18 | 122.19 | 29.31 | 50.81 | 30.30 | 6.48 | 3.48 |
+| Five, repeat | 65.19 | 104.60 | 29.47 | 46.74 | 28.50 | 6.48 | 3.67 |
+
+There were no reported guest errors or JIT install failures. The nine
+guards reduced sampled loop time against the repeat but left total
+interpreter time flat. One new run per configuration gives insufficient
+evidence to attribute boot or FPS differences to the change. Keep the
+five production guards. The additional four and the experimental emitter were retired.
+
+## Browser AArch64 JIT coverage
+
+### Why a hot block can stay in the interpreter
+
+On the SMP path a linked-cache miss reaches the first-word eligibility
+test in [InitializeArmDirectBlock](../libfibercpu/src/jit/arm_direct_jit.cpp).
+A recognized system hint passes `BindOperation`. Once the hot count
+expires, `CompileBrowserLane` requests shared Wasm code. If the builder
+returns empty bytes, there is no install attempt and the block continues
+to use the interpreter. This case does not increment the JS install
+failure count.
+
+The original [Wasm emitter](../libfibercpu/src/jit/arm_wasm_builder.cpp)
+recognized a literal NOP but had no emitter for BTI. The first BTI
+therefore stopped the prefix with zero instructions. Two six-word
+probes used BTI c, ADRP, LDRB, CBZ, an atomic operation and RET. The
+LDADDL and CASA cases both passed the eligibility test and returned
+zero bytes. Changing only BTI c to NOP produced a 321-byte module in
+both cases. After the BTI change the original words produced 321 bytes
+with mask 0x0f. A taken CBZ leaves through the existing branch path.
+On fallthrough the atomic operation still replays in the interpreter.
+
+The fix follows the existing interpreter semantics for all four BTI
+hints and keeps guest ordinals intact. A second change lowers MRS
+TPIDR_EL0 to a load from the current CPU state. The value is read on
+each execution so shared code observes thread changes. XZR discards
+the result. Other system operations retain their existing behavior.
+
+### Offline compiler replay
+
+The independent Android word capture used for baking validation
+(`capture2`) sampled interpreter entries. The boot window ends at
+desktop. Eight ordinary drags and six separately profiled drags use
+the recorded input windows. The first word was BTI c in 100,539 of
+206,592 boot samples and 2,195 of 10,624 ordinary scroll samples.
+One exact block starting with BTI c and EOR accounted for 69,507
+boot samples, so this mix is very workload dependent.
+
+The replay deduplicated to 44,519 word sequences, retained frequency
+weights and ran each through the Browser SMP decoder and the shared
+Wasm compiler in Node. Each sequence ended at a synthetic page boundary
+to preserve the recorded length. No guest code was executed. Nonempty
+counts modules with any compiled prefix. Full counts prefixes reaching
+the end of the decoded words. Position coverage sums prefix lengths
+including skipped hints and NOPs. Early exits, actual memory hits,
+admission thresholds, installation and eviction are outside this replay.
+
+| Window | Compiler | Nonempty blocks | Full blocks | Covered positions |
+| --- | --- | ---: | ---: | ---: |
+| Boot | Baseline | 43.65% | 39.76% | 28.83% |
+| Boot | BTI | 92.32% | 76.98% | 92.46% |
+| Boot | BTI and thread pointer | 93.93% | 79.86% | 94.47% |
+| Scroll | Baseline | 63.49% | 57.01% | 65.03% |
+| Scroll | BTI | 84.15% | 58.64% | 79.27% |
+| Scroll | BTI and thread pointer | 86.88% | 64.22% | 86.18% |
+| Profile | Baseline | 56.34% | 50.45% | 61.92% |
+| Profile | BTI | 79.78% | 51.20% | 76.16% |
+| Profile | BTI and thread pointer | 82.97% | 56.84% | 82.85% |
+
+After both changes, 1,104 of 1,394 empty scroll samples began with DC
+ZVA. They account for only 1,104 of the 12,469 uncovered positions.
+A further 2,407 blocks compiled partially. The atomic helper family
+alone contributed 1,922 six-word blocks in the scroll window. Counting
+block entries alone understates the cost of interpreter suffixes.
+
+[Raw replay counts](../tests/browser/dispatch-study/jit-coverage-replay.csv)
+include all three builds and the number of blocks starting with each
+of BTI c, MRS TPIDR_EL0 and DC ZVA. These are entry-weighted counts
+from the original capture, not the post-change runtime distribution.
+
+### Android timing
+
+Release AArch64, Android 13, two vCPUs, WebGPU, boot cache and the five
+original guards on Chrome 158.0.8127.108, M5 Max. Eight drags supply
+FPS and p95. The last three columns sum sampled CPU self time on the
+two vCPUs per frame in six extra profiled drags. The second baseline
+is the nearest control. All four runs finished without reported guest
+errors or JIT installation failures.
+
+| Build | First frame s | Home s | FPS | p95 ms | Profile FPS | Interpreter ms | JIT ms | Linked ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline 1 | 61.55 | 106.76 | 31.16 | 47.06 | 29.57 | 6.28 | 8.10 | 4.15 |
+| Baseline 2 | 65.19 | 104.60 | 29.47 | 46.74 | 28.50 | 6.48 | 8.62 | 4.26 |
+| BTI | 63.78 | 109.74 | 32.36 | 41.80 | 28.50 | 6.11 | 8.27 | 4.25 |
+| BTI and thread pointer | 60.92 | 100.29 | 31.37 | 47.35 | 29.25 | 5.90 | 8.70 | 4.06 |
+
+The interpreter share dropped, while the combined CPU totals for BTI
+and BTI plus thread pointer were nearly identical at 18.63 and 18.66 ms
+per frame. Each change has one timing run. The data supports broader
+compiler coverage but does not establish a stable FPS improvement.
+
+The final release link shifted the native function table by one slot.
+The five guards resolved by symbol as expected. The dispatch loop
+was function 15672 with window base 8287, scalar warmup slot 8311
+and a 29,196-byte body. Earlier absolute indices in this study apply
+only to the earlier links.
+
+### Live block entries
+
+A separate local diagnostic build of the combined change sampled
+`CountJitBlockEntry` before decrementing the hot counter. Each thread
+used a randomized interval averaging 4,096 observed entries. A record
+contains the lane, route, decoded length, first word and remaining hot
+count. The logger batched 256 samples per console message. The batch
+timestamp determines its phase, so samples near drag boundaries can
+land in a neighboring window. All lanes were included.
+
+The diagnostic added a thread-local counter and a call on the sampled
+path. A local copy of the guarded emitter preserved these two extra
+operations in conditional handlers. The release emitter and timing builds
+contain no coverage probe. This run is excluded from the timing table.
+
+A block with FastJitFlag counts as dynamic JIT. A remaining entry equal
+to the first handler counts as interpreter. Other entries use linked
+code. These [sample counts](../tests/browser/dispatch-study/jit-coverage-live.csv)
+describe observed entry routes only. A JIT prefix can replay a suffix,
+self loops inside generated code bypass the hook and a taken branch
+can retire fewer instructions than the decoded length.
+
+| Window | Samples | Dynamic JIT | Linked cache | Interpreter |
+| --- | ---: | ---: | ---: | ---: |
+| Boot | 167,168 | 18.59% | 60.22% | 21.19% |
+| Eight drags | 11,520 | 38.52% | 37.63% | 23.85% |
+| Six profiled drags | 5,888 | 40.85% | 36.94% | 22.21% |
+
+During ordinary drags 97 of 108 BTI c starts and 97 of 104 TPIDR_EL0
+reads at block start entered dynamic JIT. The original offline capture
+and this live sample have different selection criteria. Their percentages
+cannot be subtracted to estimate a change in total JIT coverage.
+
+The [Android preset](../spec/android/device-v1.json) uses a starting
+count of 2,048. Of 2,748 interpreter entries during ordinary drags, 2,667
+still had a positive counter, including 2,013 with more than 1,024 to go.
+A positive counter can reflect a new or rearmed block. Zero can include
+ineligible or pending entries as well as empty compilations. Among the 81
+zero-count samples, 26 began with FADD, 12 with FCMP and 12 with DC ZVA.
+The next useful comparison is to vary the threshold while measuring code
+generation CPU, evictions, interpreter suffixes and frame intervals.
+
+### Android JIT threshold sweep
+
+The release above with BTI and TPIDR_EL0 support supplied the same native
+module and symbol map for every run. Only the threshold in the embedded
+Android policy and the corresponding resource hash and compressed copies
+changed. Each case used a fresh local origin and Chrome profile. Short
+independent diagnostic launches observed the expected maximum counter
+at all four settings. The timed runs used the original release without
+the coverage hook, with the same function-specific print flag as the
+earlier control.
+
+The [local test tools](../tests/browser/dispatch-study/README.md#compare-android-jit-thresholds)
+prepare a copy and summarize [individual runs](../tests/browser/dispatch-study/jit-threshold-results.csv).
+Run order was 2048, 1024, 512, 256, 1024, 2048. The final two runs repeat
+the closest candidates in reverse order. The previous control above is
+excluded from these comparisons.
+
+Each launch included two warmups, eight ordinary Settings drags for
+frame timings and six extra drags for CPU profiles. The last three
+timing columns below sum worker samples per profiled frame. Emit covers
+the inclusive CompileArmWasmBlock stack. Install covers InstallBrowserModule
+including cache lookups, synchronous compilation on misses, instantiation
+and publication. Background V8 compiler threads are outside these samples.
+Short stacks have few samples, so the times are approximate.
+
+The two repeated settings use arithmetic means of the per-run metrics,
+including the per-run p95, without pooling individual frames.
+
+| Threshold | Runs | First frame s | Home s | FPS | p95 ms | Interpreter ms | Emit ms | Install ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2048 | 2 | 61.43 | 102.01 | 29.41 | 50.90 | 5.602 | 0.021 | 0.115 |
+| 1024 | 2 | 63.09 | 105.44 | 28.61 | 53.11 | 5.591 | 0.086 | 0.238 |
+| 512 | 1 | 68.82 | 108.43 | 26.91 | 52.33 | 5.623 | 0.257 | 0.764 |
+| 256 | 1 | 71.92 | 129.46 | 22.65 | 61.90 | 5.561 | 0.580 | 1.844 |
+
+The [Android scheduler](../Fiberish.Core/Core/KernelScheduler.BrowserSmp.cs)
+reports new compilations as installations minus local and peer reuse.
+The following counters span the entire session. The two repeated
+settings again use per-run averages.
+
+| Threshold | Compilations | Peer reuse | Local reuse | JIT evictions | Global cache reclaims |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2048 | 6,945.5 | 3,969 | 6,546 | 12,299.5 | 11 |
+| 1024 | 15,799 | 7,942.5 | 16,184.5 | 36,054 | 12 |
+| 512 | 45,153 | 20,951 | 38,551 | 100,803 | 12 |
+| 256 | 144,663 | 53,314 | 82,875 | 274,459 | 12 |
+
+[Each Browser SMP lane](../libfibercpu/src/browser_smp.h) has 1,024
+direct JIT slots. [The lane path](../libfibercpu/src/jit/arm_direct_jit.cpp)
+runs before the owner batch path. WasmJitBatchSlots=4096 does not set
+lane capacity. Replacing an occupied slot returns the old block to
+the interpreter and rearms its hot count. Cached modules can therefore
+avoid compilation while still paying for emission and installation.
+The global code cache operates separately. Its logged reclaim count
+changed much less than the per-lane replacement count.
+
+Keep 2048 for now. Both 1024 FPS measurements fell inside the range of
+the two controls (27.87 to 30.95 FPS). At 1024 the sampled interpreter
+cost fell by only 0.011 ms/frame while compilations increased 2.27x
+and evictions 2.93x. At 256 the emitter and installer together cost
+2.424 ms/frame compared with 0.135 at 2048. These CPU samples do not
+measure the fraction of block entries reaching JIT. To distinguish
+capacity pressure from cold blocks, vary lane capacity at 2048 and
+1024 and count reentries after eviction during drags separately from
+first visits.
+
+### Browser SMP lane capacity
+
+The [SMP implementation](../libfibercpu/src/jit/arm_direct_jit.cpp) now
+uses `WasmJitBatchSlots` for each vCPU's dynamic table range. The Android
+policy already specifies 4096. No policy files changed. The previous
+sweep used 1024 effective slots throughout. Module LRU limits, linked
+boot handlers, clock replacement and eviction rearm thresholds are
+unchanged. The range is allocated on first use. A reused worker can
+reuse a sufficiently large reservation or grow a new contiguous range.
+Each lane tracks only the requested number of slots.
+
+The [capacity runs](../tests/browser/dispatch-study/jit-capacity-results.csv)
+used the same release Wasm binary, native symbols, guest image, Chrome
+version and scroll protocol across configurations. Case names are
+`s<slots>h<threshold>`. The first 4096/2048 boot overlapped the separate
+diagnostic build, so the table uses the clean repeat. The CSV retains
+both. Each other cell has one run. FPS and p95 are from eight ordinary
+drags. Interpreter and emit + install times are summed vCPU worker
+samples per frame during six extra drags. Compiles and evictions include
+boot through shutdown.
+
+| Hot count | Slots | Home s | FPS | p95 ms | Interpreter ms | Emit + install ms | Compiles | Evictions |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2048 | 1024 | 100.02 | 31.33 | 47.22 | 6.406 | 0.176 | 6,634 | 12,515 |
+| 2048 | 2048 | 103.70 | 31.41 | 45.96 | 5.476 | 0.085 | 6,988 | 6,246 |
+| 2048 | 4096 | 105.33 | 30.79 | 45.54 | 5.352 | 0.064 | 6,522 | 1,029 |
+| 2048 | 8192 | 101.61 | 29.33 | 50.51 | 5.448 | 0.088 | 7,191 | 0 |
+| 1024 | 1024 | 107.38 | 28.01 | 57.14 | 6.459 | 0.293 | 17,459 | 39,260 |
+| 1024 | 2048 | 101.18 | 28.80 | 53.46 | 5.554 | 0.421 | 15,582 | 25,897 |
+| 1024 | 4096 | 99.35 | 28.32 | 54.45 | 5.033 | 0.206 | 16,690 | 15,025 |
+| 1024 | 8192 | 108.51 | 28.94 | 52.01 | 4.964 | 0.252 | 15,491 | 0 |
+
+At 2048 hot entries, increasing capacity from 1024 to 4096 reduced
+evictions by 91.8%. Installs fell from 16,357 to 14,791, while new
+compilations moved only from 6,634 to 6,522. An eviction counts a slot
+replacement even if the victim never runs again. An install can also
+follow address space invalidation or a switch to another lane. At 8192
+slots there were no lane evictions at either threshold, yet lowering
+the threshold still more than doubled new compilations. Retain the
+Android policy of 4096 slots and a 2048 threshold. This sweep does not
+establish a repeatable FPS improvement from increasing capacity.
+
+#### Interpreter entries following lane eviction
+
+For two separate diagnostic launches at threshold 2048, the coverage
+probe marked a live block on lane eviction and cleared the mark on
+successful lane reinstall. A newly decoded block starts unmarked, even
+at the same guest PC. The mark identifies interpreter visits after
+eviction during that block's lifetime. It does not track code lost to
+global reclamation, invalidate/redecode cycles or another lane's copy.
+The count includes repeated visits while the block heats up again.
+The probe samples approximately one in 4096 block entries and assigns
+batches of 256 samples to drag windows by log time. Boundary error
+and run variation limit precision. RenderThread instrumentation was
+active on both launches. Their frame rates are excluded above.
+
+[Sample counts](../tests/browser/dispatch-study/jit-capacity-coverage.csv)
+include both SMP lanes and solo dispatch. The first three percentages
+use all sampled block entries as the denominator. The last column
+counts marked entries among interpreter entries only.
+
+| Drags | Slots | Dynamic JIT | Linked | Interpreter | Previously evicted / interpreter |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 1024 | 48.21% | 33.22% | 18.57% | 47 / 2,948 (1.59%) |
+| Ordinary | 4096 | 49.47% | 33.78% | 16.75% | 5 / 2,573 (0.19%) |
+| Profiled | 1024 | 50.07% | 33.98% | 15.95% | 164 / 1,756 (9.34%) |
+| Profiled | 4096 | 55.92% | 31.04% | 13.05% | 0 / 1,336 (0%) |
+
+Even with 1024 slots, most interpreter entries in these windows had
+no observed prior eviction on the same live block. With 4096 slots,
+2,513 of 2,573 ordinary interpreter entries had a positive hot counter.
+The [Settings RenderThread breakdown](browser-android-renderthread.md)
+separates HWUI execution from gaps after GLES and futex calls.

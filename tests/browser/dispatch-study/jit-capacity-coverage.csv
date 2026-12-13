@@ -1,0 +1,7 @@
+run,phase,samples,jit,linked,interpreter,interp_positive,interp_zero,previously_evicted,evicted_positive,evicted_zero
+diag1024,boot,227328,47035,142619,37674,36138,1536,127,125,2
+diag1024,scroll,15872,7652,5272,2948,2834,114,47,47,0
+diag1024,profile,11008,5512,3740,1756,1693,63,164,164,0
+diag4096,boot,214784,44972,134540,35272,33851,1421,0,0,0
+diag4096,scroll,15360,7598,5189,2573,2513,60,5,5,0
+diag4096,profile,10240,5726,3178,1336,1282,54,0,0,0

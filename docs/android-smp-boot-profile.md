@@ -4,6 +4,9 @@
 
 ## Browser
 
+下文的每核 1,024 个动态槽位是测量时的固定值。当前 Android 使用
+[设备策略指定的每核 4,096 个槽位](browser-dispatch-study.md#browser-smp-lane-capacity)。
+
 另见 [WebGPU 全优化冷启动和设置页滑动测试](browser-android-settings-perf.md)，包含正式计时、逐帧数据和复现命令。
 
 [各阶段原始数据](android-smp-browser-boot.csv) 包括原生模块指纹、CPU 秒、请求和缓存事件。四次运行都使用本次工作树的测试页和 Worker 客户端，分别加载被测发布包的 Worker、CoreCLR 及 Guest CPU。均为 AArch64 Release、1.5m、exact JIT、1536 MiB、960×540、30 fps、软件显示、新 Chrome 配置和临时 Guest 数据。使用同一份 Android 13 镜像，`image.json` 的 SHA-256 为 `bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e`。镜像无 `image-cache.json`，走本机 HTTP Range。没有链接发布流水线的 Android 启动块缓存。

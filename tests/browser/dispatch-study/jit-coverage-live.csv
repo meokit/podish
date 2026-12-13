@@ -1,0 +1,10 @@
+phase,entry,samples,decoded_words,bti_c_starts,tpidr_el0_starts,count_zero,count_one,count_2_1024,count_1025_2048
+boot,interpreter,35424,381902,235,152,1307,893,4766,28458
+boot,jit,31078,412052,644,1613,,,,
+boot,linked,100666,951603,0,0,,,,
+scroll,interpreter,2748,27251,11,7,81,12,642,2013
+scroll,jit,4437,64092,97,97,,,,
+scroll,linked,4335,42718,0,0,,,,
+profile,interpreter,1308,12796,9,6,60,1,299,948
+profile,jit,2405,25479,70,59,,,,
+profile,linked,2175,15725,0,0,,,,

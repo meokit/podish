@@ -149,3 +149,61 @@ the sentinel pointer, flags and registers after each batch. Each JSON line
 contains median nanoseconds per slot and individual timings. The weighted
 stream samples the histogram independently. The pair stream alternates
 8310 and 9036 to exercise a trained guard. Neither models a full guest.
+
+### Compare Android JIT thresholds
+
+Use one AArch64 SMP release with WebGPU, the Android boot cache and a
+matching native symbol map. The site directory must contain `wwwroot`
+including the ANGLE assets. For local tests only, `threshold_site.py`
+copies the site and edits the device policy embedded in Podish.Core.
+It pads shorter numbers outside the JSON string to preserve Webcil
+offsets, updates the loader hash and rewrites both compressed variants.
+Asset names stay fixed. Use a fresh Chrome profile and HTTP origin for
+each run. Do not deploy the patched sites.
+
+From this directory, set `site`, `image`, `symbols` and a fresh output
+directory `out`. The official default site serves as the 2048 control.
+
+```sh
+mkdir -p "$out"
+for n in 2048 1024 512 256; do
+    trial="$site"
+    if [ "$n" != 2048 ]; then
+        trial="$out/site$n"
+        python3 threshold_site.py "$site" "$trial" "$n"
+    fi
+    python3 ../smp/android_boot.py "$trial/wwwroot" "$image" "$out/r$n" \
+        --settings --cpu-profile scroll --trace-stalls
+done
+python3 threshold_report.py "$symbols" "$out/r2048" "$out/r1024" \
+    "$out/r512" "$out/r256" > "$out/thresholds.csv"
+```
+
+The report compares the Chrome version, native Wasm filename, image,
+config and query across the supplied runs. It uses eight regular drags
+for FPS and frame intervals, and six additional drags for CPU samples.
+Emitter and installer times include their callees on both vCPU workers.
+The installer also instantiates cached modules. Neither measurement
+captures background V8 compilation. Compilation, reuse and eviction
+counts cover the full run through shutdown.
+
+To vary per-vCPU JIT capacity as well, use a build with configurable
+Browser SMP lane slots. The Android preset supplies `WasmJitBatch=1`.
+The local copy must have enough decimal digits for each replacement.
+For example, the four-digit Android policy accepts all of these cases.
+
+```sh
+for slots in 1024 2048 4096 8192; do
+    for hot in 2048 1024; do
+        case_id="s${slots}h${hot}"
+        trial="$out/site-$case_id"
+        python3 threshold_site.py "$site" "$trial" "$hot" --slots "$slots"
+        python3 ../smp/android_boot.py "$trial/wwwroot" "$image" "$out/$case_id" \
+            --settings --cpu-profile scroll --trace-stalls
+    done
+done
+python3 threshold_report.py "$symbols" "$out"/s[0-9]*h[0-9]* > "$out/capacity.csv"
+```
+
+The directory name identifies the policy in the CSV. Keep instrumented
+diagnostic builds in a separate report.
