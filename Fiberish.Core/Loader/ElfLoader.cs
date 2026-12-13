@@ -283,7 +283,7 @@ public class ElfLoader
             LinuxConstants.AT_BASE, interpBase,
             LinuxConstants.AT_FLAGS, 0,
             LinuxConstants.AT_SECURE, identity.Secure ? 1u : 0u,
-            LinuxConstants.AT_HWCAP, isAArch64 ? 0u : 0x0fcbfbfd,
+            LinuxConstants.AT_HWCAP, isAArch64 ? LinuxConstants.HWCAP_AARCH64_DEFAULT : 0x0fcbfbfd,
             LinuxConstants.AT_HWCAP2, 0,
             LinuxConstants.AT_CLKTCK, 100,
             LinuxConstants.AT_NULL, 0

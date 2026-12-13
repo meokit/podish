@@ -226,6 +226,12 @@ public static class LinuxConstants
     public const uint AT_HWCAP2 = 26;
     public const uint AT_EXECFN = 31;
 
+    // AArch64 AT_HWCAP flags (Linux arch/arm64/include/uapi/asm/hwcap.h)
+    public const uint HWCAP_AARCH64_FP = 1u << 0;
+    public const uint HWCAP_AARCH64_ASIMD = 1u << 1;
+    public const uint HWCAP_AARCH64_ATOMICS = 1u << 8;
+    public const uint HWCAP_AARCH64_DEFAULT = HWCAP_AARCH64_FP | HWCAP_AARCH64_ASIMD | HWCAP_AARCH64_ATOMICS;
+
     // Clone flags
     public const uint CLONE_VM = 0x00000100;
     public const uint CLONE_FS = 0x00000200;

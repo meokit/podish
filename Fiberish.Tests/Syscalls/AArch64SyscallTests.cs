@@ -696,6 +696,7 @@ public class AArch64SyscallTests
         Assert.InRange(bytes, 1, 256);
         var cpuInfo = System.Text.Encoding.UTF8.GetString(Read(env, 0x11000, (int)bytes));
         Assert.Contains("AArch64", cpuInfo);
+        Assert.Contains("atomics", cpuInfo);
         Assert.DoesNotContain("GenuineIntel", cpuInfo);
     }
 

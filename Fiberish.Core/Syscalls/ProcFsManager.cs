@@ -242,10 +242,10 @@ public static class ProcFsManager
         if (isAArch64)
         {
             if (virtualCpuCount == 1)
-                return "processor\t: 0\nmodel name\t: AArch64\nCPU architecture: 8\n\n";
+                return "processor\t: 0\nmodel name\t: AArch64\nFeatures\t: fp asimd atomics\nCPU architecture: 8\n\n";
             var info = new StringBuilder();
             for (var cpu = 0; cpu < virtualCpuCount; ++cpu)
-                info.Append($"processor\t: {cpu}\nmodel name\t: AArch64\nCPU architecture: 8\n\n");
+                info.Append($"processor\t: {cpu}\nmodel name\t: AArch64\nFeatures\t: fp asimd atomics\nCPU architecture: 8\n\n");
             return info.ToString();
         }
 

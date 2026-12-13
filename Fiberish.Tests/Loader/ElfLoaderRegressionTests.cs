@@ -153,6 +153,107 @@ public class ElfLoaderRegressionTests
         Assert.Equal(hasLoadSegment ? 1 : 0, loc.Dentry.Inode!.FileOpenRefCount);
     }
 
+    [Fact]
+    public void AArch64ProcessAuxvExposesAtomicsHwcap()
+    {
+        using var runtime = KernelRuntime.BootstrapBare(false);
+        var tmpfsType = new FileSystemType
+        {
+            Name = "tmpfs",
+            Factory = static _ => new Tmpfs(),
+            FactoryWithContext = static (_, memoryContext) => new Tmpfs(memoryContext: memoryContext)
+        };
+        var rootSb = tmpfsType.CreateAnonymousFileSystem(runtime.MemoryContext).ReadSuper(tmpfsType, 0,
+            "elf-aarch64-hwcap-root", null);
+        runtime.Syscalls.MountRoot(rootSb, new SyscallManager.RootMountOptions
+        {
+            Source = "tmpfs",
+            FsType = "tmpfs",
+            Options = "rw"
+        });
+        runtime.Syscalls.WriteFileInDetachedMount(runtime.Syscalls.RootMount!, "a64-minimal.elf",
+            BuildMinimalAArch64ElfImage(), 0x1ED);
+
+        var scheduler = new KernelScheduler();
+        var (loc, resolvedGuestPath) = runtime.Syscalls.ResolvePath("/a64-minimal.elf", true);
+        Assert.True(loc.IsValid);
+
+        var task = ProcessFactory.CreateInitProcess(
+            runtime,
+            loc.Dentry!,
+            resolvedGuestPath,
+            [resolvedGuestPath],
+            [],
+            scheduler,
+            null,
+            loc.Mount);
+
+        var sp = task.Process.Mem.Layout!.InitialStackPointer;
+        var stackTop = task.Process.Mem.Layout!.InitialStackTop;
+        Assert.NotEqual(0UL, sp);
+        Assert.True(stackTop > sp);
+        var stackBytes = new byte[checked((int)Math.Min(4096UL, stackTop - sp))];
+        Assert.True(runtime.Engine.CopyFromUser(sp, stackBytes));
+
+        var offset = 0;
+        var argc = BinaryPrimitives.ReadUInt64LittleEndian(stackBytes.AsSpan(offset, 8));
+        offset += 8;
+        offset += checked((int)(argc + 1)) * 8; // argv + null
+        while (BinaryPrimitives.ReadUInt64LittleEndian(stackBytes.AsSpan(offset, 8)) != 0)
+            offset += 8;
+        offset += 8; // envp null terminator
+
+        ulong? hwcap = null;
+        while (offset + 16 <= stackBytes.Length)
+        {
+            var type = BinaryPrimitives.ReadUInt64LittleEndian(stackBytes.AsSpan(offset, 8));
+            var value = BinaryPrimitives.ReadUInt64LittleEndian(stackBytes.AsSpan(offset + 8, 8));
+            offset += 16;
+            if (type == LinuxConstants.AT_NULL)
+                break;
+            if (type == LinuxConstants.AT_HWCAP)
+                hwcap = value;
+        }
+
+        Assert.Equal(LinuxConstants.HWCAP_AARCH64_DEFAULT, hwcap);
+    }
+
+    private static byte[] BuildMinimalAArch64ElfImage()
+    {
+        const ulong baseVa = 0x00400000;
+        var image = new byte[0x2000];
+        var span = image.AsSpan();
+        span[0] = 0x7F;
+        span[1] = (byte)'E';
+        span[2] = (byte)'L';
+        span[3] = (byte)'F';
+        span[4] = 2; // ELFCLASS64
+        span[5] = 1; // ELFDATA2LSB
+        span[6] = 1; // EV_CURRENT
+
+        BinaryPrimitives.WriteUInt16LittleEndian(span[16..18], 2);   // ET_EXEC
+        BinaryPrimitives.WriteUInt16LittleEndian(span[18..20], 183); // EM_AARCH64
+        BinaryPrimitives.WriteUInt32LittleEndian(span[20..24], 1);
+        BinaryPrimitives.WriteUInt64LittleEndian(span[24..32], baseVa);
+        BinaryPrimitives.WriteUInt64LittleEndian(span[32..40], 0x40); // e_phoff
+        BinaryPrimitives.WriteUInt16LittleEndian(span[52..54], 64);   // e_ehsize
+        BinaryPrimitives.WriteUInt16LittleEndian(span[54..56], 56);   // e_phentsize
+        BinaryPrimitives.WriteUInt16LittleEndian(span[56..58], 1);    // e_phnum
+
+        var ph = span[0x40..0x78];
+        BinaryPrimitives.WriteUInt32LittleEndian(ph[0..4], 1);        // PT_LOAD
+        BinaryPrimitives.WriteUInt32LittleEndian(ph[4..8], 5);        // PF_R | PF_X
+        BinaryPrimitives.WriteUInt64LittleEndian(ph[8..16], 0x1000);  // p_offset
+        BinaryPrimitives.WriteUInt64LittleEndian(ph[16..24], baseVa); // p_vaddr
+        BinaryPrimitives.WriteUInt64LittleEndian(ph[24..32], baseVa); // p_paddr
+        BinaryPrimitives.WriteUInt64LittleEndian(ph[32..40], 4);      // p_filesz
+        BinaryPrimitives.WriteUInt64LittleEndian(ph[40..48], 4);      // p_memsz
+        BinaryPrimitives.WriteUInt64LittleEndian(ph[48..56], 0x1000); // p_align
+
+        BinaryPrimitives.WriteUInt32LittleEndian(span[0x1000..0x1004], 0xd4200000u); // brk #0
+        return image;
+    }
+
     private static byte[] BuildTailBssElfImage()
     {
         var image = new byte[checked((int)(SegmentFileOffset + LinuxConstants.PageSize))];
