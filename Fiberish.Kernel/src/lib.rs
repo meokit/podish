@@ -1,10 +1,12 @@
 mod dac;
+mod dcache;
 mod epoll;
 mod event;
 mod fd;
 mod file_lock;
 mod futex;
 mod lanes;
+mod mount;
 mod pipe;
 mod registry;
 mod resident;

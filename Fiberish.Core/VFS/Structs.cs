@@ -4373,7 +4373,11 @@ public class Dentry
     public Inode? Inode { get; private set; }
     public Dentry? Parent { get; set; }
     public SuperBlock SuperBlock { get; set; }
+#if FIBER_NATIVE_KERNEL
+    public NativeDentryChildren Children { get; } = new();
+#else
     public FsNameMap<Dentry> Children { get; } = new();
+#endif
     public int DentryRefCount { get; private set; }
     public bool IsOnLru { get; private set; }
     public bool IsTrackedBySuperBlock { get; private set; }

@@ -14,12 +14,16 @@ public class MountNamespace
     ///     Hash-based lookup for child mounts: (parent_mount, mount_point_dentry) -> child_mount.
     ///     Equivalent to Linux's mount hash table.
     /// </summary>
+#if !FIBER_NATIVE_KERNEL
     private readonly Dictionary<(Mount?, Dentry), Mount> _mountHash = [];
 
     /// <summary>
     ///     List of all Mount objects in this namespace.
     /// </summary>
     private readonly List<Mount> _mounts = [];
+#else
+    private readonly NativeMountIndex _index = new();
+#endif
     private readonly Lock _gate = new();
     private readonly PollNotificationQueue _pollNotifications = new();
     private long _event;
@@ -68,7 +72,7 @@ public class MountNamespace
         {
             using (EnterNamespaceScope())
             {
-                return _mounts.ToArray();
+                return MountSnapshot();
             }
         }
     }
@@ -84,10 +88,36 @@ public class MountNamespace
         {
             using (EnterNamespaceScope())
             {
-                return _mounts.Count;
+                return MountCount;
             }
         }
     }
+
+#if FIBER_NATIVE_KERNEL
+    private int MountCount => _index.Count;
+    private Mount[] MountSnapshot() => _index.Snapshot();
+    private bool ContainsMount(Mount mount) => _index.Contains(mount);
+    private Mount? FindMountCore(Mount? parent, Dentry dentry) => _index.Find(parent, dentry);
+    private bool HasMountAtCore(Mount? parent, Dentry dentry) => FindMountCore(parent, dentry) != null;
+    private void AddMount(Mount mount, Mount? parent, Dentry point) => _index.Add(mount, parent, point);
+    private void RemoveMount(Mount mount, Mount? parent, Dentry? point) => _index.Remove(mount);
+#else
+    private int MountCount => _mounts.Count;
+    private Mount[] MountSnapshot() => _mounts.ToArray();
+    private bool ContainsMount(Mount mount) => _mounts.Contains(mount);
+    private Mount? FindMountCore(Mount? parent, Dentry dentry) => _mountHash.GetValueOrDefault((parent, dentry));
+    private bool HasMountAtCore(Mount? parent, Dentry dentry) => _mountHash.ContainsKey((parent, dentry));
+    private void AddMount(Mount mount, Mount? parent, Dentry point)
+    {
+        _mounts.Add(mount);
+        _mountHash.Add((parent, point), mount);
+    }
+    private void RemoveMount(Mount mount, Mount? parent, Dentry? point)
+    {
+        _mounts.Remove(mount);
+        if (point != null) _mountHash.Remove((parent, point));
+    }
+#endif
 
     private Lock.Scope EnterNamespaceScope([CallerMemberName] string? caller = null)
     {
@@ -107,7 +137,7 @@ public class MountNamespace
     {
         using (EnterNamespaceScope())
         {
-            if (_mountHash.ContainsKey((parent, mountPoint)) || _mounts.Contains(mount))
+            if (HasMountAtCore(parent, mountPoint) || ContainsMount(mount))
                 return false;
             if (mount.IsAttached)
             {
@@ -120,8 +150,7 @@ public class MountNamespace
             // Mount namespace owns one reference while attached.
             mount.Get();
 
-            _mounts.Add(mount);
-            _mountHash.Add((parent, mountPoint), mount);
+            AddMount(mount, parent, mountPoint);
             Interlocked.Increment(ref _event);
         }
         _pollNotifications.Signal(PollEvents.POLLPRI | PollEvents.POLLERR);
@@ -135,15 +164,12 @@ public class MountNamespace
     {
         using (EnterNamespaceScope())
         {
-            if (!_mounts.Contains(mount)) return;
+            if (!ContainsMount(mount)) return;
             var parent = mount.Parent;
             var mountPoint = mount.MountPoint;
 
             mount.Detach();
-            _mounts.Remove(mount);
-
-            if (mountPoint != null)
-                _mountHash.Remove((parent, mountPoint));
+            RemoveMount(mount, parent, mountPoint);
 
             // Drop mount namespace ownership.
             mount.Put();
@@ -159,7 +185,7 @@ public class MountNamespace
     {
         using (EnterNamespaceScope())
         {
-            return _mountHash.GetValueOrDefault((parent, dentry));
+            return FindMountCore(parent, dentry);
         }
     }
 
@@ -170,7 +196,7 @@ public class MountNamespace
     {
         using (EnterNamespaceScope())
         {
-            return _mountHash.ContainsKey((parent, dentry));
+            return HasMountAtCore(parent, dentry);
         }
     }
 
@@ -191,7 +217,7 @@ public class MountNamespace
     {
         using (EnterNamespaceScope())
         {
-            return _mounts.ToList().GetEnumerator();
+            return MountSnapshot().ToList().GetEnumerator();
         }
     }
 
@@ -233,7 +259,7 @@ public class MountNamespace
         List<Mount> mountsSnapshot;
         using (EnterNamespaceScope())
         {
-            mountsSnapshot = _mounts.ToList();
+            mountsSnapshot = MountSnapshot().ToList();
         }
 
         foreach (var mount in mountsSnapshot)
@@ -248,7 +274,7 @@ public class MountNamespace
         List<Mount> mountsSnapshot;
         using (EnterNamespaceScope())
         {
-            mountsSnapshot = _mounts.ToList();
+            mountsSnapshot = MountSnapshot().ToList();
         }
 
         foreach (var mount in mountsSnapshot)
@@ -272,7 +298,7 @@ public class MountNamespace
         lock (_gate)
         {
             var entries = new List<MountInfoEntry>();
-            foreach (var mount in _mounts)
+            foreach (var mount in MountSnapshot())
             {
                 var containsRoot = ReferenceEquals(mount, root.Mount);
                 var target = "/";
@@ -339,7 +365,7 @@ public class MountNamespace
         List<Mount> mountsToRelease;
         using (EnterNamespaceScope())
         {
-            mountsToRelease = _mounts.ToList();
+            mountsToRelease = MountSnapshot().ToList();
         }
 
         foreach (var mount in mountsToRelease)
