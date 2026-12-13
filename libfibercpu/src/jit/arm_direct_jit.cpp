@@ -20,6 +20,14 @@
 #endif
 #if FIBERCPU_AARCH64_WASM_JIT
 #include "browser_host_control.h"
+#if FIBERCPU_BROWSER_SMP
+#include <emscripten/em_js.h>
+#include "bindings.h"
+#include "browser_smp.h"
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+#include <emscripten/emscripten.h>
+#endif
+#endif
 #include "jit/arm_wasm_builder.h"
 #include "jit/wasm_runtime.h"
 #else
@@ -59,8 +67,8 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ArmWasmJitBranchDirect(A64_HANDLER_PARAMS) 
 FIBERCPU_AARCH64_HANDLER_ABI int64_t ArmWasmJitBranchIndirect(A64_HANDLER_PARAMS) {
     const auto target = state.pc;
     const auto& extra = GetExtraOperands(*current);
-    A64_RESOLVE_BRANCH_TARGET_INLINE(target == extra.primary + 4 ? current->NextOp<true>()->payload : extra.secondary,
-                                     target, true, true);
+    A64_RESOLVE_BRANCH_TARGET_INLINE(
+        target == extra.primary + 4 ? current->NextOp<true>()->FallthroughLink() : extra.secondary, target, true, true);
 }
 #endif
 
@@ -103,11 +111,119 @@ WasmTablePool& ArmTable() {
     return *table;
 }
 
+bool SecondChance(BasicBlock& block) {
+    if (!(block.flags & BasicBlock::WasmReferencedFlag)) return false;
+    block.flags &= ~BasicBlock::WasmReferencedFlag;
+    return true;
+}
+
 void DetachWasmBlock(BasicBlock& block, uint16_t rearm_threshold) {
     block.header.entry = block.FirstOp()->handler;
-    block.flags &= ~BasicBlock::FastJitFlag;
+    block.flags &= ~(BasicBlock::FastJitFlag | BasicBlock::WasmReferencedFlag);
     block.header.chain.jit_hot_count = rearm_threshold;
 }
+
+#if FIBERCPU_BROWSER_SMP
+// Emscripten reuses the worker instance across pthread lifetimes. Reserve
+// its table range once, separately from the owner-only async batch slots.
+EM_JS(int, BrowserTableBase, (int count), {
+    var table = typeof wasmTable != = 'undefined' ? wasmTable : __indirect_function_table;
+    if (!globalThis.__fiberLaneTables) globalThis.__fiberLaneTables = new WeakMap();
+    var tables = globalThis.__fiberLaneTables;
+    if (!tables.has(table)) {
+        try {
+            tables.set(table, table.grow(count));
+        } catch (_) {
+            return -1;
+        }
+    }
+    return tables.get(table);
+});
+
+// Compare the complete emitted program, including helper indices and all
+// immediates. A remap at the same guest PC cannot alias a different program.
+// clang-format off
+EM_JS(int, InstallBrowserModule, (unsigned* pending, int slot, const uint8_t* ptr, int len), {
+    var table = typeof wasmTable !== 'undefined' ? wasmTable : __indirect_function_table;
+    try {
+        var bytes = HEAPU8.slice(ptr, ptr + len);
+        var buses = globalThis.__fiberJitBuses;
+        var bus = len <= 16384 && buses && buses.get(pending);
+        var key = bus && String.fromCharCode.apply(null, bytes);
+        var cached = bus && bus.get(key);
+        var mod = cached ? cached.mod : new WebAssembly.Module(bytes);
+        var inst = new WebAssembly.Instance(mod, {env: {memory: wasmMemory, __indirect_function_table: table}});
+        table.set(slot, inst.exports.f);
+        if (bus && !cached) {
+            if (bus.localEnabled) bus.remember(key, mod, 3);
+            bus.publish(key, mod);
+        }
+        var result = cached ? cached.origin : 1;
+        if (cached && bus.localEnabled) cached.origin = 3;
+        return result;
+    } catch (e) {
+        console.error('[WasmJIT] SMP install failed', e);
+        return 0;
+    }
+});
+// clang-format on
+
+void CompileBrowserLane(BrowserLane& lane, BasicBlock& block, bool region, uint16_t rearm) {
+    if (lane.table_base < 0) lane.table_base = BrowserTableBase(lane.slots.size());
+    if (lane.table_base < 0) return;
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    const auto emit_start = emscripten_get_now();
+#endif
+    auto bytes = CompileArmWasmBlock(block, &aarch64::detail::FiberArmJitLeave, {}, region, nullptr, true);
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    lane.emit_ms += emscripten_get_now() - emit_start;
+#endif
+    if (bytes.empty()) return;
+    // Invalidated blocks leave holes. Never detach a live block if a
+    // slot is already free, even if the hole precedes the clock hand.
+    auto index = lane.cursor;
+    for (unsigned i = 0; i < lane.slots.size(); ++i) {
+        if (!lane.slots[index]) break;
+        index = (index + 1) % lane.slots.size();
+    }
+    while (lane.slots[index] && SecondChance(*lane.slots[index])) index = (index + 1) % lane.slots.size();
+    const int slot = lane.table_base + index;
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    const auto install_start = emscripten_get_now();
+#endif
+    const int installed = InstallBrowserModule(lane.pending, slot, bytes.data(), int(bytes.size()));
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    lane.install_ms += emscripten_get_now() - install_start;
+#endif
+    if (!installed) return;
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    if (browser_cache_trace) {
+        auto& mmu = lane.slice->state->mmu;
+        uint64_t digest = 14695981039346656037ull;
+        for (auto byte : bytes) digest = (digest ^ byte) * 1099511628211ull;
+        TraceCache(installed == 2   ? CacheEvent::Peer
+                   : installed == 3 ? CacheEvent::LocalReuse
+                                    : CacheEvent::Compile,
+                   mmu.page_directory_identity(), mmu.code_cache().generation, block.start_pc(), digest,
+                   reinterpret_cast<uintptr_t>(&block));
+    }
+#endif
+    if (installed == 2) ++lane.slice->jit_peer_reuses;
+    if (installed == 3) ++lane.slice->jit_local_reuses;
+    lane.cursor = (index + 1) % lane.slots.size();
+    auto& owner = lane.slots[index];
+    if (owner) {
+        ++lane.slice->jit_evictions;
+        owner->browser_slot = nullptr;
+        DetachWasmBlock(*owner, rearm);
+    }
+    owner = &block;
+    block.browser_slot = &owner;
+    block.header.entry = reinterpret_cast<HandlerFunc>(uintptr_t(slot));
+    block.flags |= BasicBlock::FastJitFlag;
+    ++lane.slice->jit_installs;
+}
+#endif
 
 // Android/browser uses page-local groups. Each logical module slot reserves
 // one dispatcher. Both reservation and
@@ -178,12 +294,23 @@ public:
             return;
         }
 
-        // Like v86, cap the number of live modules, not the number of
-        // translated blocks. Full means retire ALL modules across arenas
-        // before allocating the next ticket, including pending results.
+        // A pending compilation cannot be evicted. A hit on any member
+        // protects the whole module for one sweep of the clock.
         if (table_.Size() && table_.LiveSlots() == table_.Size()) {
-            ++flushes_;
-            while (!modules_.empty()) Retire(modules_.begin()->first);
+            const int victim = table_.ClockVictim(nullptr, [](void* raw) {
+                auto& module = *static_cast<Module*>(raw);
+                if (module.pending) return true;
+                bool referenced = false;
+                for (auto* member : module.members) referenced |= SecondChance(*member);
+                return referenced;
+            });
+            if (victim < 0) {
+                root.header.chain.jit_hot_count = rearm_threshold;
+                ++deferred_;
+                return;
+            }
+            ++evictions_;
+            Retire(victim);
         }
 
         if (next_ticket_ == 0) ++next_ticket_;
@@ -205,6 +332,15 @@ public:
             ++failures_;
             return;
         }
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+        if (browser_cache_trace) {
+            const auto mmu = engine.mmu.page_directory_identity();
+            TraceCache(CacheEvent::Batch, mmu, cache.generation, root.start_pc(), owner->members.size(), byte_count);
+            for (const auto* block : owner->members)
+                TraceCache(CacheEvent::BatchMember, mmu, cache.generation, block->start_pc(), TraceBlockDigest(*block),
+                           reinterpret_cast<uintptr_t>(block));
+        }
+#endif
         ++submitted_;
         submitted_blocks_ += owner->members.size();
         submitted_bytes_ += byte_count;
@@ -285,8 +421,8 @@ public:
                " batch_live_blocks=" + std::to_string(membership_.size()) +
                " batch_pending=" + std::to_string(pending_.size()) + " batch_deferred=" + std::to_string(deferred_) +
                " batch_empty=" + std::to_string(empty_) + " batch_failures=" + std::to_string(failures_) +
-               " batch_flushes=" + std::to_string(flushes_) + " batch_cancelled=" + std::to_string(cancelled_) + " " +
-               branch_fields("wasm_direct_", aarch64::wasm_direct_branches) +
+               " batch_evictions=" + std::to_string(evictions_) + " batch_cancelled=" + std::to_string(cancelled_) +
+               " " + branch_fields("wasm_direct_", aarch64::wasm_direct_branches) +
                branch_fields("wasm_indirect_", aarch64::wasm_indirect_branches);
     }
 #endif
@@ -319,7 +455,7 @@ private:
     uint32_t next_ticket_ = 1;
     uint64_t submitted_ = 0, submitted_blocks_ = 0, submitted_bytes_ = 0;
     uint64_t published_ = 0, published_blocks_ = 0, deferred_ = 0, empty_ = 0;
-    uint64_t failures_ = 0, flushes_ = 0, cancelled_ = 0;
+    uint64_t failures_ = 0, evictions_ = 0, cancelled_ = 0;
 };
 
 ArmWasmBatchCache& ArmBatchCache() {
@@ -352,7 +488,8 @@ public:
         // bytes. Retain the old local-victim policy without doing wasted
         // builder work for an arena that has no installable slot.
         const bool full = table.Size() && table.LiveSlots() == table.Size();
-        const int victim = full ? table.NextVictim(this) : -1;
+        const int victim =
+            full ? table.ClockVictim(this, [](void* raw) { return SecondChance(*static_cast<BasicBlock*>(raw)); }) : -1;
         if (full && victim < 0) {
 #if FIBERCPU_AARCH64_HOT_PROFILE
             if (profile) ++profile->denied;
@@ -454,6 +591,16 @@ bool ArmWasmJitNeedsEventLoop() {
     return !fiber_wasm_async_has_capacity(1);
 }
 void ArmWasmJitOnBlockInvalidate(aarch64::detail::BasicBlock& block) {
+#if FIBERCPU_BROWSER_SMP
+    if (block.browser_slot) {
+        // Invalidation can run on the scheduler owner after the join. The
+        // worker's table entry is unreachable until that worker replaces it.
+        *block.browser_slot = nullptr;
+        block.browser_slot = nullptr;
+        arm_jit::DetachWasmBlock(block, block.IsValid() ? 64 : 0);
+        return;
+    }
+#endif
     if (block.flags & aarch64::detail::BasicBlock::WasmBatchMemberFlag) {
         arm_jit::ArmBatchCache().Invalidate(block);
         return;
@@ -970,7 +1117,9 @@ bool ArmDirectRegionEnabled(const EmuState& engine) {
 }
 
 bool ArmDirectSharedEnabled() {
-#if FIBERCPU_AARCH64_JIT_X64 || FIBERCPU_AARCH64_WASM_JIT
+#if FIBERCPU_BROWSER_SMP
+    return browser_lane != nullptr;
+#elif FIBERCPU_AARCH64_JIT_X64 || FIBERCPU_AARCH64_WASM_JIT
     return false;
 #else
     return arm_jit::FastArmSharedEnabled();
@@ -994,6 +1143,14 @@ void ObserveArmDirectHotBlock(EmuState& engine, ArmBlock& block) {
     }
 #endif
 
+#if FIBERCPU_BROWSER_SMP
+    if (browser_lane) {
+        if (!(block.flags & ArmBlock::FastJitFlag))
+            arm_jit::CompileBrowserLane(*browser_lane, block, ArmDirectRegionEnabled(engine),
+                                        std::max<uint16_t>(HotThreshold(engine), 64));
+        return;
+    }
+#endif
     auto& jit = engine.mmu.code_cache().arm_direct_jit;
     if (!jit) jit = std::make_shared<ArmDirectJit>();
     const bool region = ArmDirectRegionEnabled(engine);
@@ -1038,9 +1195,15 @@ void RetireArmNativeJit(mem::CodeCacheState& cache) {
     // A process can install a published prefix without submitting a task or
     // creating an ArmDirectJit mailbox of its own.
     if (auto& blocks = cache.arm_blocks) {
-        blocks->regions.InvalidateAll();
+        const auto& pool = cache.run_options->native_jit;
+        const auto retired = [&](const ArmBlock& block) {
+            return !pool || !pool->SlabSurvived(block.native_slab, cache.native_jit_generation);
+        };
+        blocks->regions.InvalidateRetired(retired);
         const auto threshold = cache.run_options->hot_threshold.value_or(kDefaultHotThreshold);
         for (auto* block : blocks->entries) {
+            if (!retired(*block)) continue;
+            block->native_slab = 0;
             if (block->flags & ArmBlock::FastJitFlag) {
                 block->header.entry = block->FirstOp()->handler;
                 block->flags &= ~ArmBlock::FastJitFlag;
@@ -1067,6 +1230,7 @@ void PublishArmDirectBlocks(EmuState& engine) {
         const auto& code = pending.ticket->Code();
         if (code.entries.size() == 1) {
             if (root.header.entry == root.FirstOp()->handler) {
+                root.native_slab = code.slab;
                 root.header.entry = reinterpret_cast<ArmHandler>(code.entries[0]);
                 root.flags |= ArmBlock::FastJitFlag;
                 // The interpreter can discover more members while the first
@@ -1087,6 +1251,7 @@ void PublishArmDirectBlocks(EmuState& engine) {
             live[i].handler = reinterpret_cast<ArmHandler>(code.entries[i]);
         }
         if (engine.mmu.publish_arm_page_region(*pending.stamp, std::span(live).first(code.entries.size()))) {
+            for (size_t i = 0; i < code.entries.size(); ++i) live[i].block->native_slab = code.slab;
             if (auto* trace = arm_jit::DirectJitTrace())
                 std::fprintf(trace, "arm_region_install,%llu,%zu\n",
                              static_cast<unsigned long long>(pending.stamp->guest_page), code.entries.size());
@@ -1113,7 +1278,10 @@ void InitializeArmDirectBlock(EmuState& engine, ArmBlock& block) {
 #endif
     if (!ArmDirectJitEnabled(engine)) return;
 #if FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
-    if (aarch64::detail::TryLinkedBlockCache(engine, block)) return;
+#if FIBERCPU_BROWSER_SMP
+    if (!browser_lane)
+#endif
+        if (aarch64::detail::TryLinkedBlockCache(engine, block)) return;
 #endif
 #if !FIBERCPU_AARCH64_WASM_JIT
     const auto& pool = engine.mmu.code_cache().run_options->native_jit;
@@ -1121,6 +1289,7 @@ void InitializeArmDirectBlock(EmuState& engine, ArmBlock& block) {
         if (const auto* entry = pool->FindReadyCode(ArmPrefixReuseHint(block));
             entry && ArmSnapshot::MatchesExactKey(block, entry->key)) {
             assert(entry->code && entry->code->entries.size() == 1);
+            block.native_slab = entry->code->slab;
             block.header.entry = reinterpret_cast<ArmHandler>(entry->code->entries.front());
             block.flags |= ArmBlock::FastJitFlag | ArmBlock::NativeJitEligibleFlag;
             TraceInstall(engine);

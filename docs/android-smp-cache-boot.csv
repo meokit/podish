@@ -1,0 +1,7 @@
+build,vcpus,native_module,event,wall_s,renderer_cpu_s,cdp_bytes,cdp_requests,local_cache_flushes,global_cache_reclaims,exit_compiles,exit_peer_reuses,exit_local_reuses,exit_evictions,exit_repeated,exit_migrations,exit_solo_dispatches
+prior,2,dotnet.native.krku4suqw1.wasm,firstFrame,129.37,174.65,1607555441,10166,0,0,,,,,,,
+prior,2,dotnet.native.krku4suqw1.wasm,content,246.35,338.72,1748463020,11073,0,12,141321,42523,0,144288,1091615,150556,119138
+ring,2,dotnet.native.lpyow8uik4.wasm,firstFrame,128.81,172.66,1277572134,7904,0,3,,,,,,,
+ring,2,dotnet.native.lpyow8uik4.wasm,content,237.74,329.01,1341164273,8253,1,16,170985,43430,0,203164,1050214,144694,110188
+combined,2,dotnet.native.lpyow8uik4.wasm,firstFrame,116.1,155.09,1631835980,10836,0,3,,,,,,,
+combined,2,dotnet.native.lpyow8uik4.wasm,content,220.01,302.38,1769318105,11703,1,17,88019,29608,84703,191130,963025,135662,121574

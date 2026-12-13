@@ -10,6 +10,11 @@ constexpr uint64_t Ones(unsigned bits) { return bits == 64 ? ~uint64_t{0} : (uin
 
 constexpr uint32_t Field(uint32_t word, unsigned low, unsigned bits) { return (word >> low) & Ones(bits); }
 
+constexpr bool IsDataBarrier(uint32_t word) {
+    const auto opcode = word & 0xfffff0ff;
+    return opcode == 0xd503309f || opcode == 0xd50330bf;  // DSB, DMB
+}
+
 constexpr uint64_t SignExtend(uint64_t value, unsigned bits) {
     const auto sign = uint64_t{1} << (bits - 1);
     return (value ^ sign) - sign;

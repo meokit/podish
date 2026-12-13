@@ -1,0 +1,4 @@
+name,module,vcpus,first_frame_s,content_s,renderer_cpu_s,requests,network_bytes,local_flushes,global_reclaims,reclaimed_bytes,repeated,migrations,compiles,peer_reuses,local_reuses,evictions,solo_dispatches
+old,dotnet.native.w381nb4hz5.wasm,2,117.64,219.48,301.63,11045,1723416311,1,18,1143007120,975966,135113,78064,28358,87656,182731,121626
+new,dotnet.native.od9dv4h76t.wasm,2,118.13,220.99,303.25,10507,1646634124,0,14,825765488,972079,134855,89550,31275,87665,199729,120015
+trace,dotnet.native.p8zh141cf6.wasm,2,119.67,231.15,316.66,10413,1632043764,0,13,763138848,1042795,142863,94610,33239,89315,208217,123959

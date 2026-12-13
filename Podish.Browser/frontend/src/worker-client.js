@@ -53,12 +53,25 @@ const EVENT_LOG_MESSAGE = 5
 const LOG_FLAG_BEGIN = 1 << 0
 const LOG_FLAG_END = 1 << 1
 
+// Set before the first worker, including one acquired for Tailnet login.
+let defaultVcpus = 1
+export function setDefaultVcpus(count) {
+    defaultVcpus = count
+}
+
 export function createPodishWorkerClient() {
     const workerUrl = new URL('/podish-worker.mjs', globalThis.location?.href ?? 'http://localhost/')
+    if (defaultVcpus > 1) workerUrl.searchParams.set('vcpus', String(defaultVcpus))
     const pageSearch = globalThis.location?.search
     if (pageSearch) {
         const search = new URLSearchParams(pageSearch)
         const rawWasm = search.get('rawwasm')
+        if (/^[1-4]$/.test(search.get('vcpus'))) workerUrl.searchParams.set('vcpus', search.get('vcpus'))
+        if (search.get('smpProfile') === '1') workerUrl.searchParams.set('smpProfile', '1')
+        if (search.get('moduleCache') === '0') workerUrl.searchParams.set('moduleCache', '0')
+        if (search.get('decodeCache') === '1') workerUrl.searchParams.set('decodeCache', '1')
+        if (search.get('arenaReclaim') === '1') workerUrl.searchParams.set('arenaReclaim', '1')
+        if (search.get('cacheTrace') === '1') workerUrl.searchParams.set('cacheTrace', '1')
         if (search.get('fuseProfile') === '1')
             workerUrl.searchParams.set('fuseProfile', '1')
         // Explicit diagnostics opt-in, only bounded local TCP metadata.

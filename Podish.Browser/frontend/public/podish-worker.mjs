@@ -411,6 +411,12 @@ async function getBrowserExports() {
     browserExportsPromise = (async () => {
         const builder = dotnet.withResourceLoader(resolveBootResource);
         const pageQuery = new URL(self.location.href).searchParams;
+        if (/^[1-4]$/.test(pageQuery.get('vcpus')))
+            builder.withEnvironmentVariable('PODISH_BROWSER_VCPUS', pageQuery.get('vcpus'));
+        if (pageQuery.get('arenaReclaim') === '1')
+            builder.withEnvironmentVariable('PODISH_ARENA_RECLAIM', '1');
+        if (pageQuery.get('smpProfile') === '1')
+            builder.withEnvironmentVariable('PODISH_BROWSER_SMP_PROFILE', '1');
         if (pageQuery.get('fuseProfile') === '1')
             builder.withEnvironmentVariable('PODISH_FUSE_PROFILE', '1');
         if (pageQuery.get('networkProfile') === '1')

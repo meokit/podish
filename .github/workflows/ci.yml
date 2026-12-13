@@ -272,7 +272,7 @@ jobs:
       - name: Verify the separate ANGLE module and final ABI
         run: |
           python3 Podish.Browser/scripts/angle_module.py --out "$RUNNER_TEMP/podish-angle-module" --verify-only
-          python3 Podish.Browser/scripts/audit_shared_browser.py "$RUNNER_TEMP/podish-browser/wwwroot" --angle-dir "$RUNNER_TEMP/podish-angle-module" --out "$RUNNER_TEMP/podish-browser/browser-abi-manifest.json"
+          python3 Podish.Browser/scripts/audit_shared_browser.py --smp "$RUNNER_TEMP/podish-browser/wwwroot" --angle-dir "$RUNNER_TEMP/podish-angle-module" --out "$RUNNER_TEMP/podish-browser/browser-abi-manifest.json"
       - name: Install pinned Zig for the actual AArch64 fixture
         run: |
           archive="$RUNNER_TEMP/zig.tar.xz"
@@ -307,7 +307,7 @@ jobs:
           mkdir "$site/angle-webgpu"
           cp "$RUNNER_TEMP/podish-angle-module/"{angle-webgpu.wasm,angle-webgpu.mjs,gles-commands.mjs,probe.html} "$site/angle-webgpu/"
           cp "$RUNNER_TEMP/podish-angle-module/angle-module-manifest.json" "$RUNNER_TEMP/podish-browser/"
-          python3 Podish.Browser/scripts/audit_shared_browser.py "$site" --angle-dir "$site/angle-webgpu" --out "$RUNNER_TEMP/podish-browser/browser-abi-manifest.json"
+          python3 Podish.Browser/scripts/audit_shared_browser.py --smp "$site" --angle-dir "$site/angle-webgpu" --out "$RUNNER_TEMP/podish-browser/browser-abi-manifest.json"
       - name: Upload Browser publish only after ABI and real wire gate
         uses: actions/upload-artifact@v4
         with:

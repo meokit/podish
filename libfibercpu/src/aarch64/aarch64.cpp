@@ -13,6 +13,10 @@
 #include <unordered_map>
 #endif
 
+#if FIBERCPU_BROWSER_SMP
+#include "aarch64/browser_decode_cache.h"
+#include "browser_smp.h"
+#endif
 #include "aarch64/compare_branch.h"
 #include "aarch64/flag_liveness.h"
 #include "aarch64/indirect_branch_cache.h"
@@ -198,7 +202,7 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS)
 }
 
 FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitBlock(A64_HANDLER_PARAMS) {
-    A64_RESOLVE_BRANCH_TARGET_INLINE(current->payload, state.last_block->end_pc(), false);
+    A64_RESOLVE_BRANCH_TARGET_INLINE(current->FallthroughLink(), state.last_block->end_pc(), false);
 }
 
 FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitSingleStep(A64_HANDLER_PARAMS) {
@@ -320,6 +324,12 @@ DecodedOpBinding BindDecodedOp(uint32_t word, const Profile& profile) {
 #endif
     slot.can_follow = !branch && (IsInteger(kind) || data_transfer || arithmetic || contiguous_vector || slot.nop ||
                                   binding.can_follow);
+#if FIBERCPU_BROWSER_SMP
+    // Keep the exclusive pair and its retry branch in one translatable block.
+    if (profile.shared_memory && kind == Kind::LoadStoreExclusive && slot.op.mode == ExclusivePair &&
+        slot.op.width == 64)
+        slot.can_follow = true;
+#endif
     if (slot.can_follow || branch) slot.flags |= RetainsPage;
     if (branch) slot.flags |= HasBranchLink;
     if (HasExtraOperandSlot(slot.op)) slot.flags |= HasDataSlot;
@@ -519,6 +529,33 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
     if (memory.hot_profile) ++memory.hot_profile->decode_misses;
     DecodeTimingSample time_decode(memory.hot_profile);
 #endif
+#if FIBERCPU_BROWSER_SMP && FIBERCPU_AARCH64_JIT
+    auto* templates = browser_lane && profile.shared_memory && !profile.baked_shared_memory && !profile.record &&
+                              !has_inline_words && memory.track_jit_entries && !memory.retain_region_context
+                          ? browser_lane->templates
+                          : nullptr;
+    if (templates) {
+        ++browser_lane->template_lookups;
+        BrowserDecodeCache::Snapshot snapshot;
+        if (templates->Load(pc, code, profile, snapshot)) {
+            auto* storage = memory.allocate_block(memory.context, sizeof(BasicBlock) + snapshot.size, pc);
+            if (!storage) return nullptr;
+            auto* block = new (storage) BasicBlock;
+            block->header.chain = BasicBlockChainPrefix::Pack(pc, snapshot.count, false);
+            block->executable_page = executable;
+            block->sentinel_slot_index = snapshot.units;
+            block->flags = snapshot.flags;
+            std::memcpy(block + 1, snapshot.ops, snapshot.size);
+            block->header.entry = block->FirstOp()->handler;
+            if (snapshot.producer == browser_lane->index)
+                ++browser_lane->template_local;
+            else
+                ++browser_lane->template_peer;
+            memory.cache_block(memory.context, block);
+            return block;
+        }
+    }
+#endif
     const unsigned limit = std::min(BlockMax, (PageBytes - unsigned(pc & PageMask)) / 4);
     std::array<DecodedOpBinding, BlockMax> decoded;
     std::array<uint32_t, BlockMax> words;
@@ -543,7 +580,11 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
     while (count < limit) {
         uint32_t raw_word;
         std::memcpy(&raw_word, code + count * 4, sizeof(raw_word));
+#if FIBERCPU_BROWSER_SMP && FIBERCPU_AARCH64_JIT
+        if (templates || has_inline_words) words[count] = raw_word;
+#else
         if (has_inline_words) words[count] = raw_word;
+#endif
         auto word = raw_word;
         if constexpr (std::endian::native == std::endian::big) word = std::byteswap(word);
         const auto& binding = DecodeOpBinding(word, profile);
@@ -676,6 +717,9 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
         if (retain_region_context) block.SetRegionContext(nullptr);
         if (has_inline_words) std::memcpy(const_cast<uint32_t*>(block.Words()), words.data(), count * sizeof(uint32_t));
         block.header.entry = block.FirstOp()->handler;
+#if FIBERCPU_BROWSER_SMP && FIBERCPU_AARCH64_JIT
+        if (templates) templates->Store(block, size, words.data(), profile, browser_lane->index);
+#endif
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
         if (memory.cache_block)
             memory.cache_block(memory.context, &block);
@@ -764,7 +808,7 @@ static RunResult RunDispatch(State& state, const Memory& memory, uint64_t budget
 #endif
     uint64_t mapped_page = 0;
     const BasicBlock* previous = nullptr;
-    uint64_t* previous_link = nullptr;
+    BlockLinkWord* previous_link = nullptr;
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
     std::optional<LocalBlockCache> local;
     if (!memory.lookup_cached_block && memory.executable_page) local.emplace();

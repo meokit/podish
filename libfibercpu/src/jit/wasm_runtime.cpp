@@ -340,6 +340,17 @@ int WasmTablePool::NextVictim(const void* arena) {
     return victim == Size() ? -1 : base_ + static_cast<int>(victim);
 }
 
+int WasmTablePool::ClockVictim(const void* arena, bool (*skip)(void*)) {
+    if (!free_slots_.empty() || (arena && !arena_counts_.contains(arena))) return -1;
+    for (uint64_t i = 0; i < uint64_t{2} * Size(); ++i) {
+        const auto offset = eviction_cursor_;
+        eviction_cursor_ = (offset + 1) % Size();
+        auto& slot = slots_[offset];
+        if ((!arena || slot.arena == arena) && !skip(slot.owner)) return base_ + static_cast<int>(offset);
+    }
+    return -1;
+}
+
 void* WasmTablePool::ReplaceOwner(int slot, void* owner) {
     // Replacement is used by the legacy single-entry pools only.
     assert(Contains(slot) && slots_[slot - base_].owner);

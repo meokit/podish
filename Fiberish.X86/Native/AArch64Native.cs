@@ -32,6 +32,28 @@ internal static unsafe partial class AArch64Native
     internal static partial int RunSlice(nint state, ulong budget);
 
 #if FIBER_AARCH64_SMP
+#if PODISH_BROWSER_SYNC
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct BrowserSlice
+    {
+        public nint State;
+        public int Service;
+        public uint ElapsedUs;
+        public uint JitInstalls;
+        public uint JitPeerReuses;
+        public uint JitEvictions;
+        public uint JitLocalReuses;
+    }
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_CreateBrowserPool")]
+    internal static partial nint CreateBrowserPool(int lanes);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_DestroyBrowserPool")]
+    internal static partial void DestroyBrowserPool(nint pool);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunBrowserRound")]
+    internal static partial int RunBrowserRound(nint pool, BrowserSlice* slices, int count, uint budget, uint maxUs, nint stop);
+#endif
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunSliceWithMemoryMode")]
     internal static partial int RunSliceWithMemoryMode(nint state, ulong budget, int singleStep, int sharedMemory);
 

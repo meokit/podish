@@ -1899,6 +1899,10 @@ uint64_t X86_GetBlockCacheUseStamp(EmuState* state) {
     return core ? core->last_block_cache_use.load(std::memory_order_relaxed) : 0;
 }
 
+uint64_t X86_OldestBlockCacheAtSafePoint(EmuState* state, int shared, uint64_t expected) {
+    return state ? state->mmu.oldest_block_cache_at_safe_point(shared != 0, expected) : 0;
+}
+
 uint64_t X86_ReclaimBlockCacheAtSafePoint(EmuState* state) {
     return state ? state->mmu.reclaim_block_cache_at_safe_point() : 0;
 }

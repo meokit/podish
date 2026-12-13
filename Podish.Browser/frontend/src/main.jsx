@@ -1,5 +1,7 @@
 import {createElement} from 'react'
 import ReactDOM from 'react-dom/client'
+import {policy as androidPolicy} from './android-device-config.js'
+import {setDefaultVcpus} from './worker-client.js'
 import {applyColorScheme} from './color-scheme'
 import './index.css'
 import './android-devices.css'
@@ -11,6 +13,9 @@ const params = new URLSearchParams(globalThis.location.search)
 // deployment and local diagnostic query entrypoints keep their existing behaviour.
 const dedicatedAndroid = document.querySelector('meta[name="podish-product"]')?.content === 'android'
 const productMode = dedicatedAndroid || (params.get('devices') === 'android' && !params.has('android') && !params.has('import'))
+
+if (productMode || (params.get('import') !== '1' && params.get('android')))
+    setDefaultVcpus(androidPolicy.vcpus)
 
 if (productMode) {
     document.title = dedicatedAndroid ? 'Andish — Android' : 'Podish — Android'

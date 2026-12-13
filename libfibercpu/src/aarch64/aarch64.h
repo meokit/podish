@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -92,6 +93,9 @@ struct Memory {
     void (*observe_hot_block)(void*, detail::BasicBlock&) = nullptr;
     bool retain_region_context = false;
     bool track_jit_entries = false;
+#if !FIBERCPU_AARCH64_WASM_JIT
+    std::atomic<uint8_t>* jit_references = nullptr;
+#endif
 #endif
 #ifdef ENABLE_TLB_STATS
     mem::TlbStats* stats = nullptr;

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "browser_smp.h"
 
 namespace fiberish::mem {
 
@@ -34,6 +35,11 @@ extern "C" bool FiberArmAtomicCompareExchange(void* host, void* expected, const 
 inline bool ArmNativeMemory(const void* host, uint64_t address) {
     // A full guest page normally has at least 16-byte-aligned host backing.
     // Use the same fallback for every access to a less-aligned mapping.
+#if FIBERCPU_BROWSER_SMP
+    static_assert(ArmNativeScalars);
+    if (browser_lane)
+        return ((reinterpret_cast<uintptr_t>(host) - address) & 15) == 0 && !browser_lane->pages->Has(host);
+#endif
     return ArmNativeScalars && FiberArmNativePairs && ((reinterpret_cast<uintptr_t>(host) - address) & 15) == 0;
 }
 

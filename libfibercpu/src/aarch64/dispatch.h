@@ -38,10 +38,10 @@ struct RunFrame {
     const BasicBlock* jit_hot_block = nullptr;
 #endif
 
-    void SetExitLink(uint64_t* link, bool indirect = false) {
+    void SetExitLink(BlockLinkWord* link, bool indirect = false) {
         exit_link = reinterpret_cast<uintptr_t>(link) | uintptr_t(indirect);
     }
-    uint64_t* ExitLink() const { return reinterpret_cast<uint64_t*>(exit_link & ~uintptr_t{1}); }
+    BlockLinkWord* ExitLink() const { return reinterpret_cast<BlockLinkWord*>(exit_link & ~uintptr_t{1}); }
     bool ExitIsIndirect() const { return (exit_link & 1) != 0; }
 };
 
@@ -110,6 +110,16 @@ inline int64_t ReturnFromBlock(State& state, const DecodedOp* current, int64_t i
 
 #if FIBERCPU_AARCH64_JIT
 A64_FORCE_INLINE void CountJitBlockEntry(State& state, const BasicBlock& block, BasicBlockChainPrefix chain) {
+#if FIBERCPU_AARCH64_WASM_JIT
+    if ((block.flags & (BasicBlock::FastJitFlag | BasicBlock::WasmReferencedFlag)) == BasicBlock::FastJitFlag)
+        block.flags |= BasicBlock::WasmReferencedFlag;
+#else
+    if (block.native_slab) {
+        if (auto* bits = state.active_run->memory.jit_references;
+            bits && !bits[block.native_slab].load(std::memory_order_relaxed))
+            bits[block.native_slab].store(1, std::memory_order_relaxed);
+    }
+#endif
     const auto count = chain.jit_hot_count;
     if (!count) [[likely]]
         return;
@@ -299,7 +309,7 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t DispatchWrapper(A64_HANDLER_PARAMS) {
             if constexpr (Policy.branch == DispatchBranch::Indirect) {
                 const auto& extra = GetExtraOperands(*current);
                 A64_RESOLVE_BRANCH_TARGET_INLINE(
-                    step.address == extra.primary + 4 ? current->NextOp<true>()->payload : extra.secondary,
+                    step.address == extra.primary + 4 ? current->NextOp<true>()->FallthroughLink() : extra.secondary,
                     step.address, true);
             } else {
                 if constexpr (Policy.branch == DispatchBranch::DirectConditional)

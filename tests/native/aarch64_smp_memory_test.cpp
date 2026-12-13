@@ -17,6 +17,7 @@
 #include <semaphore>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -373,6 +374,65 @@ void TestCooperativeRoundCheckpoints() {
     AArch64_DestroyRoundStop(stop);
 }
 
+void TestSelectiveReclaim() {
+    constexpr char config[] = "GlobalBlockCacheSize=1m";
+    char error[256]{};
+    auto* run = X86_CreateRun(config, sizeof(config), error, sizeof(error));
+    assert(run);
+    auto* cpu = X86_CreateForRun(run);
+    assert(cpu);
+    AArch64_Reset(cpu);
+    alignas(PageSize) std::array<uint32_t, PageSize / 4> code{0x14000000}; // b .
+    assert(AArch64_MemMapHostPage(cpu, Code, code.data(), 5));
+    AArch64_PrepareParallelCodeCache(cpu, 2, 0);
+    auto used = [&] {
+        uint64_t bytes, limit, pressure;
+        assert(X86_GetRunBlockCacheBudget(run, &bytes, &limit, &pressure, 0));
+        return bytes;
+    };
+    auto execute = [&](int lane) {
+        AArch64_RegWrite(cpu, 32, Code);
+        if (lane >= 0)
+            assert(AArch64_RunSliceOnVirtualCpu(cpu, 1, 0, lane, 2, 0));
+        else
+            assert(AArch64_RunSliceWithMemoryMode(cpu, 1, 0, lane == -2));
+        assert(AArch64_RegRead(cpu, 32) == Code);
+        return X86_GetBlockCacheUseStamp(cpu);
+    };
+    const auto first = execute(0);
+    const auto lane_bytes = used();
+    const auto serial = execute(-1);
+    const auto second = execute(1);
+    const auto hot = execute(0);
+    assert(lane_bytes && first < serial && serial < second && second < hot);
+    assert(!X86_OldestBlockCacheAtSafePoint(cpu, 0, 0));
+    assert(X86_OldestBlockCacheAtSafePoint(cpu, 1, 0) == serial);
+    const auto total = used();
+    assert(!X86_OldestBlockCacheAtSafePoint(cpu, 1, first)); // stale snapshot
+    const auto freed = X86_OldestBlockCacheAtSafePoint(cpu, 1, serial);
+    assert(freed && used() == total - freed);
+    assert(X86_OldestBlockCacheAtSafePoint(cpu, 1, 0) == second);
+    execute(0);
+    execute(1);
+    assert(used() == total - freed); // serial eviction did not publish a reset
+    execute(-1);
+    assert(used() == total);
+    const auto oldest = X86_OldestBlockCacheAtSafePoint(cpu, 1, 0);
+    assert(X86_OldestBlockCacheAtSafePoint(cpu, 1, oldest) == lane_bytes);
+    execute(1);
+    execute(-1);
+    assert(used() == total - lane_bytes);
+    execute(0);
+    assert(used() == total);
+    const auto local = execute(-2);
+    assert(X86_OldestBlockCacheAtSafePoint(cpu, 0, 0) == local);
+    assert(X86_OldestBlockCacheAtSafePoint(cpu, 0, local));
+    assert(used() == total);
+    assert(X86_ReclaimBlockCacheAtSafePoint(cpu) == total && !used());
+    X86_Destroy(cpu);
+    X86_DestroyRun(run);
+}
+
 void TestExclusiveParallelCacheBudget(const X86_RunContext* jit_run = nullptr) {
     constexpr int LaneCount = 4;
     constexpr uint64_t Budget = 24 * 1024;
@@ -442,6 +502,79 @@ void TestExclusiveParallelCacheBudget(const X86_RunContext* jit_run = nullptr) {
     X86_Destroy(peer);
     X86_Destroy(engine);
 }
+
+#if FIBERCPU_AARCH64_JIT
+void TestArmShootdownOverflow() {
+    // A dormant lane must retain unrelated blocks, invalidate a modified
+    // backing, and honor a full-reset marker even after the exact ring wraps.
+    constexpr uint64_t OtherCode = Code + PageSize;
+    alignas(PageSize) std::array<uint32_t, PageSize / 4> code{0xd2800540, 0x14000000};  // mov x0, 42; b .
+    alignas(PageSize) std::array<uint32_t, PageSize / 4> other{0xd28000e1, 0x14000000}; // mov x1, 7; b .
+    auto* reader = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    auto* publisher = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    assert(reader && publisher);
+    AArch64_Reset(reader);
+    AArch64_Reset(publisher);
+    assert(AArch64_MemMapHostPage(reader, Code, code.data(), 5));
+    assert(AArch64_MemMapHostPage(reader, OtherCode, other.data(), 5));
+    auto* mmu = X86_EngineGetMmu(reader);
+    assert(mmu && X86_EngineAttachMmu(publisher, mmu));
+    X86_MmuRelease(mmu);
+    assert(!AArch64_PrepareParallelCodeCache(reader, 2, 0));
+    auto run = [&](uint64_t pc) {
+        AArch64_RegWrite(reader, 32, pc);
+        assert(AArch64_RunSliceOnVirtualCpu(reader, 1, 0, 0, 2, 0));
+    };
+    run(Code);
+    run(OtherCode);
+    auto lookup = [&](uint64_t pc, const void* page) {
+        return reader->mmu.lookup_arm_block(pc, static_cast<const uint8_t*>(page));
+    };
+    const auto* saved = lookup(OtherCode, other.data());
+    assert(saved);
+
+    // Avoid a false positive for OtherCode so its survival is deterministic.
+    const auto target =
+        fiberish::mem::MmuCore::ArmCodeShootdowns::Hash(reinterpret_cast<uintptr_t>(other.data())) & 32767;
+    std::vector<const void*> pages;
+    for (uintptr_t address = PageSize; pages.size() < 5000; address += PageSize)
+        if ((fiberish::mem::MmuCore::ArmCodeShootdowns::Hash(address) & 32767) != target &&
+            address != reinterpret_cast<uintptr_t>(code.data()) && address != reinterpret_cast<uintptr_t>(other.data()))
+            pages.push_back(reinterpret_cast<const void*>(address));
+    X86_InvalidateCodeCacheHostPages(publisher, pages.data(), pages.size());
+    run(OtherCode);
+    assert(lookup(OtherCode, other.data()) == saved);
+
+    code[0] = 0xd2800560; // mov x0, 43
+    pages.front() = code.data();
+    X86_InvalidateCodeCacheHostPages(publisher, pages.data(), pages.size());
+    run(Code);
+    assert(AArch64_RegRead(reader, 0) == 43);
+    assert(lookup(OtherCode, other.data()) == saved);
+
+    // A reset marker predating a ring wrap must still force a full reset.
+    const auto generation = reader->mmu.code_cache().generation;
+    X86_ResetAllCodeCache(publisher);
+    X86_InvalidateCodeCacheHostPages(publisher, pages.data(), pages.size());
+    run(OtherCode);
+    assert(reader->mmu.code_cache().generation > generation);
+
+    // A reader that falls beyond the bounded summaries must still discard
+    // every block. Include the code page in the lost part of the history.
+    const auto expired_generation = reader->mmu.code_cache().generation;
+    pages.clear();
+    pages.push_back(code.data());
+    for (uintptr_t address = PageSize; pages.size() < 37000; address += PageSize)
+        if (address != reinterpret_cast<uintptr_t>(code.data()) && address != reinterpret_cast<uintptr_t>(other.data()))
+            pages.push_back(reinterpret_cast<const void*>(address));
+    X86_InvalidateCodeCacheHostPages(publisher, pages.data(), pages.size());
+    run(OtherCode);
+    assert(reader->mmu.code_cache().generation > expired_generation);
+
+    X86_Destroy(publisher);
+    X86_Destroy(reader);
+}
+#endif
 
 void TestBudgetContinuation(uint64_t extra_limit = 0) {
     constexpr uint64_t Budget = 2 * fiberish::kArmRoundCheckpoint;
@@ -1066,7 +1199,11 @@ void TestMixedBackingConflict() {
 
 } // namespace
 
+#if FIBERCPU_EMBED_SMP_TEST
+int RunArmMemoryTests(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
     if (argc == 2) {
         TestSharedResidentFileFaultInstall(argv[1]);
         return 0;
@@ -1083,10 +1220,15 @@ int main(int argc, char** argv) {
     TestPauseAfterCommittedSvc();
     TestBudgetContinuation();
     TestBudgetContinuation(1'000'000);
+    TestSelectiveReclaim();
     TestExclusiveParallelCacheBudget();
+#if FIBERCPU_AARCH64_JIT
+    TestArmShootdownOverflow();
+#endif
     TestShortPausePreservesExclusiveReservation();
     TestUrgentCachePressureDoesNotRetireExtraInstruction();
 #if FIBERCPU_GUEST_I386
     TestMixedBackingConflict();
 #endif
+    return 0;
 }

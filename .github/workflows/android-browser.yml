@@ -130,7 +130,7 @@ jobs:
           python3 Podish.Browser/scripts/angle_module.py --out "$angle" --verify-only
           mkdir "$site/angle-webgpu"
           cp "$angle/"{angle-webgpu.wasm,angle-webgpu.mjs,gles-commands.mjs,probe.html} "$site/angle-webgpu/"
-          python3 Podish.Browser/scripts/audit_shared_browser.py "$site" --angle-dir "$site/angle-webgpu" \
+          python3 Podish.Browser/scripts/audit_shared_browser.py --smp "$site" --angle-dir "$site/angle-webgpu" \
             --out artifacts/browser-publish/browser-abi-manifest.json
 
       - name: Test Android release and verify qualification exports are absent

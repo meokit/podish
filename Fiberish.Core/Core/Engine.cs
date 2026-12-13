@@ -1160,6 +1160,13 @@ public partial class Engine : IGuestCpu, IDisposable
 
     internal ulong BlockCacheUseStamp => X86Native.GetBlockCacheUseStamp(State);
 
+    internal ulong OldestBlockCacheAtSafePoint(bool shared, ulong expected = 0)
+    {
+        AssertNotDisposed();
+        AssertSchedulerThread();
+        return X86Native.OldestBlockCacheAtSafePoint(State, shared ? 1 : 0, expected);
+    }
+
     internal ulong ReclaimBlockCacheAtSafePoint()
     {
         AssertNotDisposed();

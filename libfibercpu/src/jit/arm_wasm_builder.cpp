@@ -47,8 +47,14 @@ class BlockEmitter {
     const BasicBlock& block_;
     HandlerFunc leave_;
     WasmCodeEmitter w_;
+    bool shared_ = false;
     bool self_loop_;
     bool link_direct_;
+    enum class LoopPass { Normal, First, Repeat };
+    LoopPass pass_ = LoopPass::Normal;
+    // Avoid doubling large bodies and their per-Worker module cache cost.
+    static constexpr unsigned MaxPeeledOps = 16;
+    std::array<uint32_t, BlockMax> loop_addresses_{};
     std::span<BasicBlock* const> batch_members_;
     std::array<uint32_t, 32> registers_{};
     uint32_t initialized_ = 0;
@@ -303,10 +309,10 @@ class BlockEmitter {
     }
 
     void Transfer(const DecodedOp* slot, uint64_t target, unsigned refund, unsigned nested_ifs) {
-        // The loop header runs first-touch loads again. On an early exit in a
-        // later iteration, registers untouched in that iteration are in State.
-        FlushRegisters(dirty_);
-        FlushVectors(dirty_vectors_);
+        if (pass_ == LoopPass::Normal) {
+            FlushRegisters(dirty_);
+            FlushVectors(dirty_vectors_);
+        }
         if (refund) ChangeLimit(refund);
         if (self_loop_ && target == block_.start_pc()) {
             // This is the same test used by threaded block links. An exact
@@ -318,6 +324,11 @@ class BlockEmitter {
             ChangeLimit(-int64_t(block_.inst_count()));
             w_.Br(nested_ifs + 1);
             w_.End();
+        }
+        if (pass_ != LoopPass::Normal) {
+            // The next iteration consumes locals directly. Spill only on an exit.
+            FlushRegisters(dirty_);
+            FlushVectors(dirty_vectors_);
         }
         if (link_direct_ && slot->Has(HasBranchLink)) {
             if (!batch_members_.empty()) TransferWithinBatch(target);
@@ -888,13 +899,42 @@ class BlockEmitter {
     void MemoryTransfer(const DecodedInstruction& op, unsigned reg, unsigned offset) {
         auto& w = w_;
         const unsigned bytes = op.width / 8;
+        if (shared_ && Field(op.word, 26, 1)) {
+            const bool store = op.operation == Store;
+            if (!store) w.V128ConstZero();
+            for (unsigned i = 0; i < bytes; i += 8) {
+                w.LocalGet(memory_address_);
+                if (store) {
+                    PushVector(reg);
+                    if (bytes >= 8)
+                        w.I64x2ExtractLane(i / 8);
+                    else
+                        w.I32x4ExtractLane(0);
+                }
+                w.AtomicMemory(std::min(bytes, 8u), store, offset + i);
+                if (!store) {
+                    if (bytes >= 8)
+                        w.I64x2ReplaceLane(i / 8);
+                    else
+                        w.I32x4ReplaceLane(0);
+                }
+            }
+            if (!store) WriteVector(reg);
+            return;
+        }
         w.LocalGet(memory_address_);
         if (Field(op.word, 26, 1)) {
             VectorMemoryTransfer(op, reg, offset);
             return;
         }
         if (op.operation == Store) {
-            if (bytes == 8) {
+            if (shared_) {
+                if (bytes == 8)
+                    Push64(Gpr(reg));
+                else
+                    Push32(Gpr(reg));
+                w.AtomicMemory(bytes, true, offset);
+            } else if (bytes == 8) {
                 Push64(Gpr(reg));
                 w.I64Store(offset);
             } else {
@@ -910,7 +950,11 @@ class BlockEmitter {
         }
 
         const bool sign = op.operation >= LoadSigned64;
-        if (bytes == 1) {
+        if (shared_) {
+            w.AtomicMemory(bytes, false, offset);
+            if (sign && bytes == 1) w.I32Extend8S();
+            if (sign && bytes == 2) w.I32Extend16S();
+        } else if (bytes == 1) {
             if (sign)
                 w.I32Load8S(offset);
             else
@@ -942,10 +986,25 @@ class BlockEmitter {
         const auto replay_dirty = dirty_;
         const auto replay_dirty_vectors = dirty_vectors_;
         auto& w = w_;
-        if (!memory_address_) {
-            memory_address_ = w.AddLocal(ValType::I32);
-            memory_page_tag_ = w.AddLocal(ValType::I32);
+        // The first iteration executed every guard in program order. No
+        // callback, TLB invalidation or change of exclusive state is possible
+        // on a Wasm backedge. Reuse only the translation, never the value.
+        constexpr bool fixed_offset =
+            kind == Kind::LoadStoreImmediate || kind == Kind::LoadStorePair || kind == Kind::LoadLiteral;
+        if constexpr (fixed_offset) {
+            if (shared_ && pass_ == LoopPass::Repeat &&
+                (kind == Kind::LoadLiteral || !(dirty_ & (uint32_t{1} << op.rn)))) {
+                memory_address_ = loop_addresses_[slot->GuestIndex()];
+                MemoryTransfer(op, op.rd, 0);
+                if constexpr (kind == Kind::LoadStorePair) MemoryTransfer(op, op.ra, op.width / 8);
+                return;
+            }
         }
+        if (!memory_page_tag_) memory_page_tag_ = w.AddLocal(ValType::I32);
+        // Reserve a distinct address local for each shared access in the
+        // peeled loop. Other paths never read a previous translation.
+        if (!memory_address_ || (shared_ && pass_ != LoopPass::Normal)) memory_address_ = w.AddLocal(ValType::I32);
+        if (shared_ && pass_ == LoopPass::First) loop_addresses_[slot->GuestIndex()] = memory_address_;
         w.Block();  // Completed access continues at the next decoded operation.
         w.Block();  // All failed checks reach one interpreter replay.
 
@@ -1004,12 +1063,22 @@ class BlockEmitter {
                 guest = op.mode == PostIndex ? base : writeback;
             }
         }
-        // Probe the whole span before either element of a pair becomes visible.
+        // Check VA39 and natural atomic alignment together. A single
+        // aligned scalar cannot cross a page. Pairs and split vectors
+        // still need a full-span check before the first element is visible.
+        const unsigned alignment = shared_ ? std::min(bytes, 8u) : 1;
         Push64(guest);
-        w.I64ConstU(UINT32_MAX);
-        w.I64GtU();
+        if (alignment > 1) {
+            w.I64ConstU(~uint64_t{mem::ArmTaskSize - 1} | (alignment - 1));
+            w.I64And();
+            w.I64Const(0);
+            w.I64Ne();
+        } else {
+            w.I64ConstU(mem::ArmTaskSize - 1);
+            w.I64GtU();
+        }
         w.BrIf(0);
-        if (span > 1) {
+        if (span > alignment) {
             Push32(guest);
             w.I32ConstU(PageMask);
             w.I32And();
@@ -1023,9 +1092,10 @@ class BlockEmitter {
         const auto tag_offset = offsetof(mem::MicroTLB, tags) + (write ? sizeof(uint32_t) : 0);
         w.LocalGet(Cpu);
         w.I32Load(offsetof(State, data_tlb), 2);
-        Push32(guest);
-        w.I32Const(mem::PAGE_SHIFT);
-        w.I32ShrU();
+        Push64(guest);
+        w.I64Const(mem::PAGE_SHIFT);
+        w.I64ShrU();
+        w.I32WrapI64();
         w.LocalTee(memory_page_tag_);
         w.I32ConstU(mem::TLB_INDEX_MASK);
         w.I32And();
@@ -1035,6 +1105,10 @@ class BlockEmitter {
         w.LocalTee(memory_address_);
         w.I32Load(table_offset + tag_offset, 2);
         w.LocalGet(memory_page_tag_);
+        if (shared_) {
+            w.I32ConstU(mem::ArmSharedAccessBit);
+            w.I32Or();
+        }
         w.I32Ne();
         w.BrIf(0);
         w.LocalGet(memory_address_);
@@ -1349,6 +1423,167 @@ class BlockEmitter {
         return Compare<&WasmCodeEmitter::I64Ne>(a, b, [](auto x, auto y) { return x != y; });
     }
 
+#if FIBERCPU_BROWSER_SMP
+    // Match only an unmodified pair readback or the discarded load of a
+    // release store. Keep the CBNZ slot for ordinary branch accounting.
+    bool PairLoop(const DecodedOp* slot) const {
+        const unsigned i = slot->GuestIndex();
+        if (!shared_ || i + 2 >= block_.inst_count() || slot->Span() != 1) return false;
+        const auto* store = slot->NextOp();
+        if (store == block_.Sentinel() || store->GuestIndex() != i + 1 || store->Span() != 1 ||
+            !store->Has(RetainsPage))
+            return false;
+        const auto* retry = store->NextOp();
+        if (retry == block_.Sentinel() || retry->GuestIndex() != i + 2 || !retry->Has(HasBranchLink)) return false;
+        const auto a = block_.Word(i), b = block_.Word(i + 1);
+        const unsigned base = Field(a, 5, 5), status = Field(b, 16, 5);
+        const unsigned first = Field(a, 0, 5), second = Field(a, 10, 5);
+        if (base == 31 || status == 31 || base == status || Field(b, 5, 5) != base ||
+            block_.Word(i + 2) != (0x35ffffc0u | status))
+            return false;
+        if ((a & 0xffff8000u) == 0xc87f8000u && (b & 0xffe08000u) == 0xc8200000u)
+            return (a & 0x7fff) == (b & 0x7fff) && first != second && first != 31 && second != 31 && base != first &&
+                   base != second && status != first && status != second;
+        return (a & 0xffff801fu) == 0xc87f001fu && (b & 0xffe08000u) == 0xc8208000u && second == status &&
+               status != Field(b, 0, 5) && status != Field(b, 10, 5);
+    }
+
+    static void EmitPairLoop(Builder& builder, bool) {
+        auto& e = builder.e;
+        auto& w = e.w_;
+        const auto* slot = builder.slot;
+        const auto b = e.block_.Word(slot->GuestIndex() + 1);
+        const bool write = Field(b, 15, 1);
+        const auto dirty = e.dirty_;
+        const auto guest = e.Gpr(Field(b, 5, 5));
+        const auto entry = w.AddLocal(ValType::I32);
+        const auto host = w.AddLocal(ValType::I32);
+        const auto lock = w.AddLocal(ValType::I32);
+        const auto spins = w.AddLocal(ValType::I32);
+        w.Block();
+        w.Block();  // Every exit before acquiring the lock replays the original load.
+        e.Push64(guest);
+        w.I64ConstU(~uint64_t{mem::ArmTaskSize - 1} | 15);
+        w.I64And();
+        w.I64Const(0);
+        w.I64Ne();
+        w.BrIf(0);
+
+        // A single writable TLB entry must have both permissions, dirty
+        // tracking completed and no outstanding COW or code invalidation.
+        w.LocalGet(Cpu);
+        w.I32Load(offsetof(State, data_tlb), 2);
+        e.Push64(guest);
+        w.I64Const(mem::PAGE_SHIFT);
+        w.I64ShrU();
+        w.I32WrapI64();
+        w.LocalTee(entry);
+        w.I32ConstU(mem::TLB_INDEX_MASK);
+        w.I32And();
+        w.I32ConstU(sizeof(mem::MicroTLB));
+        w.I32Mul();
+        w.I32Add();
+        w.LocalSet(host);
+        constexpr unsigned offset = offsetof(mem::SoftTlb, write_tlb);
+        for (unsigned part : {0u, 4u}) {
+            w.LocalGet(host);
+            w.I32Load(offset + offsetof(mem::MicroTLB, tags) + part, 2);
+            w.LocalGet(entry);
+            w.I32ConstU(mem::ArmSharedAccessBit | mem::ArmSharedSlowBit);
+            w.I32Or();
+            w.I32Ne();
+            w.BrIf(0);
+        }
+        w.LocalGet(host);
+        w.I32Load(offset + offsetof(mem::MicroTLB, addend), 2);
+        e.Push32(guest);
+        w.I32Add();
+        w.LocalTee(host);
+        w.I32Const(15);
+        w.I32And();
+        w.BrIf(0);
+        w.LocalGet(Cpu);
+        w.I32Load(offsetof(State, data_tlb), 2);
+        w.I32Load(offsetof(mem::SoftTlb, pair_pages), 2);
+        w.LocalGet(host);
+        w.I32Const(BrowserPairPages::Shift);
+        w.I32ShrU();
+        w.I32Add();
+        w.I32Load8U();
+        w.I32Eqz();
+        w.BrIf(0);
+
+        // Same hash as PairLockFor. Only the process-global stripe table
+        // address is embedded in modules shared between worker instances.
+        static_assert(sizeof(BrowserPairLock) == 64 && offsetof(BrowserPairLock, held) == 0);
+        w.LocalGet(host);
+        w.I32Const(4);
+        w.I32ShrU();
+        w.LocalTee(lock);
+        w.LocalGet(lock);
+        w.I32Const(12);
+        w.I32ShrU();
+        w.I32Xor();
+        w.I32Const(PairLockCount - 1);
+        w.I32And();
+        w.I32Const(6);
+        w.I32Shl();
+        w.I32ConstU(reinterpret_cast<uintptr_t>(pair_locks));
+        w.I32Add();
+        w.LocalSet(lock);
+        w.I32Const(8);
+        w.LocalSet(spins);
+        w.Block();
+        w.Loop();
+        w.LocalGet(lock);
+        w.I32Const(0);
+        w.I32Const(1);
+        w.AtomicCompareExchange32();
+        w.I32Eqz();
+        w.BrIf(1);
+        w.LocalGet(spins);
+        w.I32Const(1);
+        w.I32Sub();
+        w.LocalTee(spins);
+        w.BrIf(0);
+        w.Br(2);
+        w.End();
+        w.End();
+
+        for (unsigned i : {0u, 1u}) {
+            const auto reg = Field(b, i ? 10 : 0, 5);
+            w.LocalGet(host);
+            if (write) e.Push64(e.Gpr(reg));
+            w.AtomicMemory(8, write, i * 8);
+            if (!write) e.WriteRegister(reg);
+        }
+        w.LocalGet(lock);
+        w.I32Const(0);
+        w.AtomicMemory(4, true, 0);
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+        const auto counter = write ? 4u : 0u;
+        w.LocalGet(Cpu);
+        w.I32Load(offsetof(State, data_tlb), 2);
+        w.I32Load(offsetof(mem::SoftTlb, fused_pairs), 2);
+        w.LocalTee(entry);
+        w.LocalGet(entry);
+        w.I32Load(counter, 2);
+        w.I32Const(1);
+        w.I32Add();
+        w.I32Store(counter, 2);
+#endif
+        w.LocalGet(Cpu);
+        w.I32Const(0);
+        w.I32Store8(offsetof(State, exclusive_size));
+        w.I64Const(0);
+        e.WriteRegister(Field(b, 16, 5));
+        w.Br(1);
+        w.End();
+        e.Replay(slot, dirty, e.dirty_vectors_);
+        w.End();
+    }
+#endif
+
     using EmitFn = void (*)(Builder&, bool);
 
     template <Kind kind>
@@ -1452,7 +1687,22 @@ class BlockEmitter {
 #endif
                 break;
             }
+            // Solo blocks run with exclusive guest access. Round handoff
+            // synchronizes peers before shared code can run. Keep the guest
+            // instruction in the retirement count, just like a NOP.
+            if (!shared_ && IsDataBarrier(word)) {
+                stats.emitted_mask |= uint32_t{1} << slot->GuestIndex();
+                continue;
+            }
             auto op = DecodeFields(word);
+#if FIBERCPU_BROWSER_SMP
+            if (op.kind == Kind::LoadStoreExclusive && PairLoop(slot)) {
+                prefix[count++] = {slot, op, EmitPairLoop};
+                slot = slot->NextOp();
+                stats.emitted_mask |= uint32_t{1} << slot->GuestIndex();
+                continue;
+            }
+#endif
             const auto emit = FindEmitter(op);
             if (!emit) {
 #if FIBERCPU_AARCH64_HOT_PROFILE
@@ -1474,18 +1724,57 @@ class BlockEmitter {
             if (OmitNZCV(prefix[i].op, live)) dead |= uint32_t{1} << i;
         }
 #endif
-        for (unsigned i = 0; i < count; ++i) {
-            const auto& [current, op, emit] = prefix[i];
-            const auto bit = uint32_t{1} << current->GuestIndex();
-            const bool dead_flags = (dead >> i) & 1;
-            used_ = 0;
-            Builder b{*this, current, op};
-            emit(b, dead_flags);
-            b.CommitFlags();
-            stats.emitted_mask |= bit;
-            if (dead_flags) stats.dead_nzcv_mask |= bit;
-            if (b.terminal) return true;
+        const auto emit_range = [&](unsigned begin, unsigned end) {
+            for (unsigned i = begin; i < end; ++i) {
+                const auto& [current, op, emit] = prefix[i];
+                const auto bit = uint32_t{1} << current->GuestIndex();
+                const bool dead_flags = (dead >> i) & 1;
+                used_ = 0;
+                Builder b{*this, current, op};
+                emit(b, dead_flags);
+                b.CommitFlags();
+                stats.emitted_mask |= bit;
+                if (dead_flags) stats.dead_nzcv_mask |= bit;
+                if (b.terminal) return true;
+            }
+            return false;
+        };
+
+        // A straight-line loop ending at the first branch can keep its
+        // registers in Wasm locals. Emit one checked iteration first so all
+        // definitions dominate the backedge, including early fault spills.
+        // Cap duplication and emit the fallthrough suffix only once.
+        unsigned loop_end = 0;
+        if (self_loop_) {
+            for (unsigned i = 0; i < count && i < MaxPeeledOps; ++i) {
+                const auto& op = prefix[i].op;
+                if (op.kind == Kind::BranchRegister) break;
+                if (!HasBranchTarget(op.kind)) continue;
+                if (op.target_pc == block_.start_pc()) loop_end = i + 1;
+                break;
+            }
         }
+        if (loop_end) {
+            w_.Block();  // untaken first branch skips the repeated body
+            w_.Block();  // taken first branch enters the repeated body
+            pass_ = LoopPass::First;
+            if (!emit_range(0, loop_end)) w_.Br(1);
+            w_.End();
+            w_.Loop();
+            pass_ = LoopPass::Repeat;
+            const bool terminal = emit_range(0, loop_end);
+            w_.End();
+            w_.End();
+            pass_ = LoopPass::Normal;
+            self_loop_ = false;
+            if (terminal) {
+                w_.Unreachable();
+                return true;
+            }
+        } else if (self_loop_) {
+            w_.Loop();
+        }
+        if (emit_range(loop_end, count)) return true;
         if (!count || (slot == block_.Sentinel() && !block_.HasSentinel())) {
 #if FIBERCPU_AARCH64_HOT_PROFILE
             if (!stats.stop) stats.stop = 3;
@@ -1498,16 +1787,16 @@ class BlockEmitter {
 
 public:
     BlockEmitter(const BasicBlock& block, HandlerFunc leave, bool allow_self_loop, bool link_direct = false,
-                 std::span<BasicBlock* const> batch_members = {})
+                 std::span<BasicBlock* const> batch_members = {}, bool shared = false)
         : block_(block),
           leave_(leave),
+          shared_(shared),
           self_loop_(allow_self_loop && HasSelfLoop(block)),
           link_direct_(link_direct),
           batch_members_(batch_members) {}
 
     std::optional<WasmCodeEmitter> CompileBody(ArmWasmCompileStats* stats) {
         w_.ResetAll(kArmHandlerParamCount);
-        if (self_loop_) w_.Loop();
         ArmWasmCompileStats emitted;
         if (!EmitBody(emitted)) {
 #if FIBERCPU_AARCH64_HOT_PROFILE
@@ -1532,11 +1821,11 @@ public:
 }  // namespace
 
 std::vector<uint8_t> CompileArmWasmBlock(const aarch64::detail::BasicBlock& block, aarch64::detail::HandlerFunc leave,
-                                         std::string_view debug_name, bool allow_self_loop,
-                                         ArmWasmCompileStats* stats) {
+                                         std::string_view debug_name, bool allow_self_loop, ArmWasmCompileStats* stats,
+                                         bool shared) {
     static_assert(FIBERCPU_AARCH64_PIN_COUNT == 0 && !FIBERCPU_AARCH64_MICRO_TLB);
     static_assert(sizeof(uintptr_t) == 4);
-    return BlockEmitter(block, leave, allow_self_loop).Compile(debug_name, stats);
+    return BlockEmitter(block, leave, allow_self_loop, false, {}, shared).Compile(debug_name, stats);
 }
 
 ArmWasmBatch CompileArmWasmBatch(std::span<BasicBlock* const> candidates, HandlerFunc leave, bool allow_self_loop) {

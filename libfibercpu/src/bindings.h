@@ -148,6 +148,24 @@ void AArch64_BeginBudgetRoundWithLimit(AArch64_RoundStop* stop, unsigned partici
 int AArch64_PrepareParallelCodeCache(EmuState* state, int lane_count, int exclusive);
 int AArch64_RunCooperativeSlice(EmuState* state, uint64_t budget, int step, int cache_lane, int lane_count,
                                 int mixed_owner, AArch64_RoundStop* stop);
+#if FIBERCPU_BROWSER_SMP
+// Only the scheduler owner submits a round. Null states are idle lanes.
+// Results are published after all workers have left native execution.
+typedef struct BrowserSmpSlice {
+    EmuState* state;
+    int service;  // 0 = ordinary exit, 1 = SVC (PC advanced), 2 = retry on owner
+    uint32_t elapsed_us;
+    uint32_t jit_installs;
+    uint32_t jit_peer_reuses;
+    uint32_t jit_evictions;
+    uint32_t jit_local_reuses;
+} BrowserSmpSlice;
+typedef struct BrowserSmpPool BrowserSmpPool;
+BrowserSmpPool* AArch64_CreateBrowserPool(int lanes);
+void AArch64_DestroyBrowserPool(BrowserSmpPool* pool);
+int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int count, uint32_t budget, uint32_t max_us,
+                            AArch64_RoundStop* stop);
+#endif
 // Only the faulting callback may install. The caller owns a fresh pooled
 // backing and sets shared whenever another scheduled engine uses the MMU.
 int AArch64_CanInstallFaultPage(EmuState* state, uint64_t address, int shared);
@@ -305,6 +323,7 @@ void X86_InvalidateCodeCacheHostPages(EmuState* state, const void* const* host_p
 int X86_ConfigureCodeCache(EmuState* state, uint64_t block_bytes, uint64_t arena_bytes);
 void X86_SetCodeCacheBudgetBytes(EmuState* state, uint64_t bytes);
 uint64_t X86_GetBlockCacheUseStamp(EmuState* state);
+uint64_t X86_OldestBlockCacheAtSafePoint(EmuState* state, int shared, uint64_t expected);
 uint64_t X86_ReclaimBlockCacheAtSafePoint(EmuState* state);
 
 // Diagnostics

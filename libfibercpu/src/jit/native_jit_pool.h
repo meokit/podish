@@ -31,6 +31,7 @@ struct NativeJitCode {
     std::vector<uintptr_t> entries;
     std::vector<uint16_t> arm_page_offsets;
     size_t prefix_instructions = 0;
+    uint32_t slab = 0;  // one-based, valid only under the generation lease
 };
 
 struct NativeJitPlan {
@@ -77,6 +78,9 @@ public:
     std::shared_ptr<const NativeJitTicket> Submit(Prepare prepare, std::shared_ptr<NativeJitMailbox> mailbox);
     // The guest must hold a NativeJitExecution lease and check the recipe key.
     const NativeJitReadyCode* FindReadyCode(uint64_t hint) const;
+    std::atomic<uint8_t>* ReferenceBits() const;
+    // Under a guest lease. Also handles caches that skipped multiple generations.
+    bool SlabSurvived(uint32_t slab, uint64_t previous_generation) const;
     bool FlushRequested() const;
     uint64_t Generation() const;
     void Stop();

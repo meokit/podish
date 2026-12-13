@@ -38,6 +38,9 @@ public:
     // At capacity, rotate through unscoped slots or pick the oldest slot in
     // the requesting arena.
     int NextVictim(const void* arena = nullptr);
+    // Give a recently used owner one second chance. A null arena permits
+    // global replacement, used by the shared batch table.
+    int ClockVictim(const void* arena, bool (*skip)(void*));
     // Leave the function table entry intact for callers that install first.
     void* ReplaceOwner(int slot, void* owner);
     // clear_entries=false is only safe for a reserved, never installed slot.

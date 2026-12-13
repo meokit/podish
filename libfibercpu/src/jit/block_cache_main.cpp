@@ -251,7 +251,7 @@ void EmitHandler(std::ostream& out, size_t index, const Recipe& entry) {
             out << "        const auto& branch = GetExtraOperands(*current);\n";
             if (branch == detail::DispatchBranch::Indirect) {
                 out << "        A64_RESOLVE_BRANCH_TARGET_INLINE(step.address == branch.primary + 4 ? "
-                    << "current->NextOp<true>()->payload : branch.secondary, step.address, true);\n";
+                    << "current->NextOp<true>()->FallthroughLink() : branch.secondary, step.address, true);\n";
             } else if (const auto target = entry.links[i]) {
                 out << "        FIBERCPU_CACHED_LINK(CachedBlock" << *target
                     << ", branch.secondary, branch.primary);\n";
@@ -268,7 +268,7 @@ void EmitHandler(std::ostream& out, size_t index, const Recipe& entry) {
         out << "    current = first->Advance(" << unsigned(plan.sentinel) << ");\n";
         if (const auto target = entry.links[plan.count])
             out << "    FIBERCPU_CACHED_LINK(CachedBlock" << *target
-                << ", current->payload, state.last_block->end_pc());\n";
+                << ", current->FallthroughLink(), state.last_block->end_pc());\n";
         else
             out << "    ATTR_MUSTTAIL return OpExitBlock(A64_HANDLER_ARGS);\n";
     }

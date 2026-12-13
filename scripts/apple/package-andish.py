@@ -158,7 +158,7 @@ def validate_app(app, expected_version):
     args = json.loads(output([launcher, '--preflight'], env=clean_environment()))
     require(args and args[0] == 'run' and '--android-binder' in args and '--wayland-server' in args,
             'Packaged native Android display flags are missing')
-    for flag, value in (('--network', 'private'), ('--data-volume-format', 'silkfs'), ('--fs-backend', 'layerfs')):
+    for flag, value in (('--vcpus', '4'), ('--network', 'private'), ('--data-volume-format', 'silkfs'), ('--fs-backend', 'layerfs')):
         require(flag in args and args[args.index(flag) + 1] == value, f'Invalid launcher {flag} argument')
     require(str(app / 'Contents/Resources/native') in args,
             'Packaged launcher does not use its bundled image')

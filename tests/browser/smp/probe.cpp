@@ -1,0 +1,480 @@
+// Same guest programs and fixed work on Native and Browser. Only the
+// dispatch wrapper differs. Both run real translations of AArch64 code.
+#include "bindings.h"
+
+#undef NDEBUG
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <semaphore>
+#include <thread>
+
+namespace {
+constexpr int Lanes = 4;
+constexpr int Rounds = 16;
+constexpr int Trials = 7;
+constexpr int Budget = 262144;
+constexpr uint64_t Code = 0x100000000, Data = 0x200000000;
+using Clock = std::chrono::steady_clock;
+
+#ifdef __EMSCRIPTEN__
+void TestWorkerClock() {
+    // Compile exactly at the threshold, so only a subsequent execution
+    // sets the reference bit. Then overflow an actual Worker table.
+    alignas(4096) std::array<uint32_t, 3 * 1024> code{};
+    for (unsigned i = 0; i < code.size(); i += 2) {
+        code[i] = 0x91000400;     // add x0, x0, #1
+        code[i + 1] = 0x17ffffff; // b .-4
+    }
+    char error[256]{};
+    constexpr char options[] = "JitMode=region\0JitHotThreshold=2\0";
+    auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
+    assert(run);
+    auto* engine = X86_CreateForRun(run);
+    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* stop = AArch64_CreateRoundStop();
+    assert(engine && pool && stop);
+    AArch64_Reset(engine);
+    for (unsigned i = 0; i < 3; ++i)
+        assert(AArch64_MemMapHostPage(engine, Code + 4096 * i, code.data() + 1024 * i, 5));
+    BrowserSmpSlice slices[2]{{}, {engine}};
+    auto execute = [&](unsigned block, unsigned budget, unsigned installs, unsigned evictions) {
+        AArch64_RegWrite(engine, 0, 0);
+        AArch64_RegWrite(engine, 32, Code + 8 * block);
+        AArch64_BeginBudgetRound(stop, 0);
+        assert(AArch64_RunBrowserRound(pool, slices, 2, budget, 0, stop));
+        assert(!slices[1].service && AArch64_RegRead(engine, 0) == budget / 2);
+        if (slices[1].jit_installs != installs || slices[1].jit_evictions != evictions)
+            std::printf("block %u installs %u evictions %u\n", block, slices[1].jit_installs, slices[1].jit_evictions);
+        assert(slices[1].jit_installs == installs && slices[1].jit_evictions == evictions);
+    };
+    for (unsigned i = 0; i < 1024; ++i)
+        execute(i, 4, 1, 0);
+    execute(0, 256, 0, 0);
+    execute(1024, 4, 1, 1);
+    execute(0, 256, 0, 0);
+    execute(1, 256, 1, 1);
+    // The decoded block was evicted from the executable table, but its
+    // complete Wasm bytes remain in this Worker's separate module cache.
+    assert(slices[1].jit_local_reuses == 1 && !slices[1].jit_peer_reuses);
+    AArch64_MemUnmap(engine, Code + 4096, 4096);
+    execute(1025, 4, 1, 0);
+    // Reusing a guest PC with new bytes must build the new program, even
+    // while the old program's module is still present in the local LRU.
+    AArch64_MemUnmap(engine, Code, 4096);
+    code[0] = 0x91000800; // add x0, x0, #2
+    assert(AArch64_MemMapHostPage(engine, Code, code.data(), 5));
+    AArch64_RegWrite(engine, 0, 0);
+    AArch64_RegWrite(engine, 32, Code);
+    AArch64_BeginBudgetRound(stop, 0);
+    assert(AArch64_RunBrowserRound(pool, slices, 2, 256, 0, stop));
+    assert(!slices[1].service && AArch64_RegRead(engine, 0) == 256);
+    assert(slices[1].jit_installs == 1 && !slices[1].jit_local_reuses && !slices[1].jit_peer_reuses);
+    AArch64_DestroyBrowserPool(pool);
+    AArch64_DestroyRoundStop(stop);
+    X86_Destroy(engine);
+    X86_DestroyRun(run);
+}
+
+void TestWorkerLoop() {
+    alignas(4096) std::array<uint32_t, 1024> code{
+        0xf9400065, // ldr x5, [x3]
+        0xf9400086, // ldr x6, [x4]
+        0x8b0600a5, // add x5, x5, x6
+        0xf9000065, // str x5, [x3]
+        0x91002084, // add x4, x4, #8
+        0xf1000400, // subs x0, x0, #1
+        0x54ffff41, // b.ne -24
+        0x91001ca1, // add x1, x5, #7
+        0xd4000001, // svc #0
+    };
+    alignas(4096) std::array<uint64_t, 512> data{}, replacement{};
+    char error[256]{};
+    constexpr char options[] = "JitMode=region\0JitHotThreshold=1\0";
+    auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
+    assert(run);
+    auto* engine = X86_CreateForRun(run);
+    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* stop = AArch64_CreateRoundStop();
+    assert(engine && pool && stop);
+    AArch64_Reset(engine);
+    assert(AArch64_MemMapHostPage(engine, Code, code.data(), 5));
+    BrowserSmpSlice slices[2]{{}, {engine}};
+    auto run_loop = [&](unsigned count, unsigned service, uint64_t base = Data) {
+        AArch64_RegWrite(engine, 0, count);
+        AArch64_RegWrite(engine, 3, base);
+        AArch64_RegWrite(engine, 4, Data + 4096 - 24);
+        AArch64_RegWrite(engine, 32, Code);
+        AArch64_BeginBudgetRound(stop, 0);
+        assert(AArch64_RunBrowserRound(pool, slices, 2, 128, 0, stop));
+        assert(slices[1].service == int(service));
+    };
+    assert(AArch64_MemMapHostPage(engine, Data, data.data(), 3 | 64));
+    data[509] = 2;
+    data[510] = 3;
+    data[511] = 5;
+    run_loop(3, 1);
+    assert(slices[1].jit_installs && data[0] == 10 && AArch64_RegRead(engine, 1) == 17);
+    run_loop(1, 1);
+    assert(data[0] == 12 && AArch64_RegRead(engine, 1) == 19);
+    // Replay a misaligned scalar before issuing a trapping Wasm atomic.
+    run_loop(2, 1, Data + 9);
+    assert(data[1] == (5u << 8) && AArch64_RegRead(engine, 1) == 12);
+    // Noncanonical high bits must not alias the same low TLB tag.
+    const uint64_t invalid = Data | (uint64_t{1} << 48);
+    run_loop(1, 0, invalid);
+    assert(X86_GetFaultVector(engine) == 14 && AArch64_GetFaultAddress(engine) == invalid);
+    assert(AArch64_RegRead(engine, 32) == Code && data[0] == 12);
+    // The same compiled code must translate again on a new invocation.
+    AArch64_MemUnmap(engine, Data, 4096);
+    assert(AArch64_MemMapHostPage(engine, Data, replacement.data(), 3 | 64));
+    replacement[509] = 20;
+    replacement[510] = 30;
+    replacement[511] = 50;
+    run_loop(4, 2);
+    assert(!slices[1].jit_installs && replacement[0] == 100 && data[0] == 12);
+    assert(AArch64_RegRead(engine, 32) == Code + 4 && AArch64_RegRead(engine, 0) == 1);
+    assert(AArch64_RegRead(engine, 4) == Data + 4096 && AArch64_RegRead(engine, 5) == 100);
+    AArch64_DestroyBrowserPool(pool);
+    AArch64_DestroyRoundStop(stop);
+    X86_Destroy(engine);
+    X86_DestroyRun(run);
+}
+
+void TestPairAliases() {
+    // Separate MMUs, different guest addresses, identical backing. Start with
+    // a warm scalar translation on lane 0 before lane 1 promotes the page.
+    alignas(4096) std::array<uint64_t, 512> data{};
+    alignas(4096) std::array<uint32_t, 1024> code{
+        0xc87fa137, 0xc82a2137, 0x35ffffca, // ldaxp; stxp (readback); cbnz
+        0xca0802e5, 0xaa0500c6, 0x17fffffb, // eor; orr x6 (accumulate torn snapshots); b
+        0xc87f291f, 0xc82aa513, 0x35ffffca, // ldxp; stlxp (publish); cbnz
+        0x91000673, 0xaa1303e9, 0x17fffffb, // add; mov; b
+        0xc87f0861, 0x91000421, 0xc8240861, // ldxp; add; stxp (must not fuse)
+        0x35ffffa4, 0x910004a5, 0x17fffffb, // cbnz; add x5 (count successes); b
+        0xf8210062, 0x910004a5, 0x17fffffe, // ldadd; add x5; b
+        0xf9400060, 0xf9400461, 0xeb01001f, // ldr low; ldr high; cmp
+        0x9a8694c6, 0x17fffffc,             // cinc x6, x6, hi; b
+    };
+    char error[256]{};
+    constexpr char options[] = "JitMode=region\0JitHotThreshold=2\0";
+    auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
+    assert(run);
+    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* stop = AArch64_CreateRoundStop();
+    auto* reader = X86_CreateForRun(run);
+    auto* writer = X86_CreateForRun(run);
+    assert(pool && stop && reader && writer);
+    for (auto* engine : {reader, writer}) {
+        AArch64_Reset(engine);
+        const auto alias = engine == reader ? Data : Data + 4096;
+        assert(AArch64_MemMapHostPage(engine, Code, code.data(), 5));
+        assert(AArch64_MemMapHostPage(engine, alias, data.data(), 3 | 64));
+        AArch64_RegWrite(engine, 3, alias);
+    }
+    BrowserSmpSlice lanes[2]{{reader}, {writer}};
+    auto round = [&](unsigned count, unsigned budget) {
+        AArch64_BeginBudgetRound(stop, 0);
+        assert(AArch64_RunBrowserRound(pool, lanes, count, budget, 0, stop));
+    };
+    AArch64_RegWrite(reader, 32, Code + 84);
+    round(1, 128);
+    assert(lanes[0].jit_installs);
+    AArch64_RegWrite(writer, 8, Data + 4096);
+    AArch64_RegWrite(writer, 32, Code + 24);
+    round(2, 128);
+    assert(lanes[1].service == 2 && AArch64_RegRead(writer, 32) == Code + 24);
+    AArch64_RegWrite(reader, 9, Data);
+    AArch64_RegWrite(reader, 32, Code);
+    AArch64_RegWrite(writer, 19, 1);
+    AArch64_RegWrite(writer, 9, 1);
+    round(2, Budget);
+    assert(!lanes[0].service && !lanes[1].service);
+    assert(AArch64_RegRead(reader, 6) == 0 && data[0] == data[1] && data[0] > 100);
+    assert(lanes[0].jit_installs && lanes[1].jit_installs);
+
+    // Re-enter the scalar module warmed before promotion. For a monotonic
+    // publisher, low followed by high may observe low < high but never low > high.
+    AArch64_RegWrite(reader, 32, Code + 84);
+    AArch64_RegWrite(writer, 32, Code + 24);
+    AArch64_RegWrite(writer, 19, data[0] + 1);
+    AArch64_RegWrite(writer, 9, data[0] + 1);
+    round(2, Budget);
+    assert(!lanes[0].service && !lanes[1].service);
+    assert(!lanes[0].jit_installs && !AArch64_RegRead(reader, 6));
+    assert(AArch64_RegRead(reader, 0) && data[0] == data[1]);
+
+    // Scalar atomic RMW and a non-fusible exclusive loop must serialize.
+    data[0] = data[1] = 0;
+    AArch64_RegWrite(reader, 32, Code + 48);
+    AArch64_RegWrite(writer, 32, Code + 72);
+    AArch64_RegWrite(writer, 1, 1);
+    for (auto* engine : {reader, writer})
+        AArch64_RegWrite(engine, 5, 0);
+    round(2, Budget);
+    assert(!lanes[0].service && !lanes[1].service);
+    const auto counted = AArch64_RegRead(reader, 5) + AArch64_RegRead(writer, 5);
+    assert(counted > 100 && data[0] >= counted && data[0] <= counted + 2 && !data[1]);
+    // The readback loop still has a guest store. After write protection,
+    // LDAXP must retire and STXP must fault at its own PC without writing.
+    const auto before = data[0];
+    AArch64_MemProtect(reader, Data, 4096, 1);
+    AArch64_RegWrite(reader, 32, Code);
+    round(1, 128);
+    assert(lanes[0].service == 2 && AArch64_RegRead(reader, 32) == Code + 4);
+    assert(AArch64_RegRead(reader, 23) == before && data[0] == before);
+    // A hot module must not reuse a previous page's promotion on remap.
+    alignas(4096) std::array<uint64_t, 512> other{11, 12};
+    AArch64_MemUnmap(reader, Data, 4096);
+    assert(AArch64_MemMapHostPage(reader, Data, other.data(), 3 | 64));
+    AArch64_RegWrite(reader, 32, Code);
+    round(1, 128);
+    assert(lanes[0].service == 2 && AArch64_RegRead(reader, 32) == Code);
+    round(1, 128);
+    assert(!lanes[0].service && AArch64_RegRead(reader, 23) == 11 && AArch64_RegRead(reader, 8) == 12);
+    AArch64_DestroyBrowserPool(pool);
+    AArch64_DestroyRoundStop(stop);
+    X86_Destroy(reader);
+    X86_Destroy(writer);
+    X86_DestroyRun(run);
+}
+
+void TestWorkerExits() {
+    alignas(4096) std::array<uint32_t, 1024> code{
+        0xd4000001, // svc #0
+        0xf9400060, // ldr x0, [x3]
+        0xc87fb46a, // ldaxp x10, x13, [x3]
+        0xc82b9062, // stlxp w11, x2, x4, [x3]
+        0xd4000001, // svc #0
+        0x4860fc82, // caspal x0, x1, x2, x3, [x4]
+        0xd4000001, // svc #0
+    };
+    alignas(4096) std::array<uint64_t, 512> data{10, 20};
+    auto* engine = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* stop = AArch64_CreateRoundStop();
+    assert(engine && pool && stop);
+    AArch64_Reset(engine);
+    assert(AArch64_MemMapHostPage(engine, Code, code.data(), 5));
+    BrowserSmpSlice slices[2]{{}, {engine}};
+    auto check = [&](unsigned pc, int service) {
+        AArch64_BeginBudgetRound(stop, 0);
+        assert(AArch64_RunBrowserRound(pool, slices, 2, 32, 0, stop));
+        assert(slices[1].service == service);
+        assert(AArch64_RegRead(engine, 32) == Code + pc);
+    };
+    auto replay = [&] { assert(AArch64_RunSliceWithMemoryMode(engine, 1, 1, 0) >= 0); };
+    AArch64_RegWrite(engine, 32, Code);
+    AArch64_RegWrite(engine, 3, Data);
+    check(4, 1); // SVC already committed.
+    check(4, 2); // Missing page, uncommitted.
+    assert(AArch64_MemMapHostPage(engine, Data, data.data(), 3 | 64));
+    replay();
+    assert(AArch64_RegRead(engine, 0) == 10);
+    check(8, 2);
+    replay();
+    assert(AArch64_RegRead(engine, 13) == 20);
+    AArch64_RegWrite(engine, 2, 30);
+    AArch64_RegWrite(engine, 4, 40);
+    check(20, 1); // The promoted page no longer requires owner replay.
+    assert(data[0] == 30 && data[1] == 40);
+    AArch64_RegWrite(engine, 0, 30);
+    AArch64_RegWrite(engine, 1, 40);
+    AArch64_RegWrite(engine, 2, 50);
+    AArch64_RegWrite(engine, 3, 60);
+    AArch64_RegWrite(engine, 4, Data);
+    check(28, 1);
+    assert(data[0] == 50 && data[1] == 60);
+    X86_Destroy(engine);
+    AArch64_DestroyBrowserPool(pool);
+    AArch64_DestroyRoundStop(stop);
+}
+#endif
+
+void Measure(bool memory) {
+    alignas(4096) std::array<uint64_t, 512> data{};
+    alignas(4096) std::array<uint32_t, 1024> code{0x91000400, 0x17ffffff}; // add; b
+    if (memory)
+        code = {0xf9400060, 0x91000400, 0xf9000060, 0x17fffffd}; // ldr; add; str; b
+    auto* stop = AArch64_CreateRoundStop();
+    char error[256]{};
+    constexpr char options[] = "JitMode=region\0JitHotThreshold=2\0"
+#ifndef __EMSCRIPTEN__
+                               "JitWorkers=0\0"
+#endif
+        ;
+    auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
+    if (!run)
+        std::fprintf(stderr, "%s\n", error);
+    assert(run && stop);
+    EmuState* engines[Lanes]{};
+    for (auto& engine : engines) {
+        engine = X86_CreateForRun(run);
+        assert(engine);
+        AArch64_Reset(engine);
+    }
+    assert(AArch64_MemMapHostPage(engines[0], Code, code.data(), 5));
+    assert(AArch64_MemMapHostPage(engines[0], Data, data.data(), 3 | 64));
+    auto* mmu = X86_EngineGetMmu(engines[0]);
+    for (int i = 1; i < Lanes; ++i)
+        assert(X86_EngineAttachMmu(engines[i], mmu));
+    X86_MmuRelease(mmu);
+
+#ifdef __EMSCRIPTEN__
+    BrowserSmpSlice slices[Lanes]{};
+    unsigned installs[Lanes]{};
+    auto* pool = AArch64_CreateBrowserPool(Lanes);
+    assert(pool);
+    for (int i = 0; i < Lanes; ++i)
+        slices[i].state = engines[i];
+    // Warm just one lane before its peers see this PC. The other tables
+    // must instantiate the already compiled module on their own Workers.
+    for (int i = 0; i < Lanes; ++i) {
+        AArch64_RegWrite(engines[i], 3, Data + 128 * i);
+        AArch64_RegWrite(engines[i], 32, Code);
+    }
+    AArch64_BeginBudgetRound(stop, 0);
+    assert(AArch64_RunBrowserRound(pool, slices, 1, Budget, 0, stop));
+    assert(slices[0].jit_installs && !slices[0].jit_peer_reuses);
+    installs[0] += slices[0].jit_installs;
+    AArch64_BeginBudgetRound(stop, 0);
+    assert(AArch64_RunBrowserRound(pool, slices, Lanes, Budget, 0, stop));
+    for (int i = 1; i < Lanes; ++i) {
+        std::printf("lane %d peer modules %u\n", i, slices[i].jit_peer_reuses);
+        assert(slices[i].jit_peer_reuses && !slices[i].jit_evictions);
+        installs[i] += slices[i].jit_installs;
+    }
+    auto parallel = [&](int count) {
+        assert(AArch64_RunBrowserRound(pool, slices, count, Budget, 0, stop));
+        for (int i = 0; i < count; ++i) {
+            assert(!slices[i].service);
+            installs[i] += slices[i].jit_installs;
+        }
+    };
+#else
+    struct Sync {
+        std::binary_semaphore start{0}, done{0};
+    } gates[Lanes];
+    std::thread threads[Lanes];
+    bool finish = false;
+    auto execute = [&](int i) { assert(AArch64_RunCooperativeSlice(engines[i], Budget, 0, i, Lanes, 0, stop)); };
+    for (int i = 1; i < Lanes; ++i)
+        threads[i] = std::thread([&, i] {
+            for (;;) {
+                gates[i].start.acquire();
+                if (finish)
+                    return;
+                execute(i);
+                gates[i].done.release();
+            }
+        });
+    auto parallel = [&](int count) {
+        AArch64_PrepareParallelCodeCache(engines[0], Lanes, 0);
+        for (int i = 1; i < count; ++i)
+            gates[i].start.release();
+        execute(0);
+        for (int i = 1; i < count; ++i)
+            gates[i].done.acquire();
+    };
+#endif
+    const auto measure = [&](int count) {
+        for (int i = 0; i < Lanes; ++i) {
+            data[16 * i] = 0;
+            AArch64_RegWrite(engines[i], 0, 0);
+            AArch64_RegWrite(engines[i], 3, Data + 128 * i);
+            AArch64_RegWrite(engines[i], 32, Code);
+        }
+        const auto begin = Clock::now();
+        for (int r = 0; r < Rounds * Lanes / count; ++r) {
+            AArch64_BeginBudgetRound(stop, 0);
+            if (count == 1)
+                assert(AArch64_RunInterruptibleSoloSlice(engines[0], Budget, stop));
+            else
+                parallel(count);
+        }
+        const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+        const uint64_t expected = Budget * Rounds * Lanes / count / (memory ? 4 : 2);
+        for (int i = 0; i < count; ++i) {
+            assert(AArch64_RegRead(engines[i], 32) == Code);
+            assert(AArch64_RegRead(engines[i], 0) == expected);
+            assert(data[16 * i] == (memory ? expected : 0));
+        }
+        return ms;
+    };
+    for (int trial = 0; trial <= Trials; ++trial) {
+        double ms[3];
+        for (int i = 0; i < 3; ++i) {
+            int slot = (trial + i) % 3;
+            ms[slot] = measure(1 << slot);
+        }
+        if (trial)
+            std::printf("sample %s %.3f %.3f %.3f\n", memory ? "memory" : "register", ms[0], ms[1], ms[2]);
+    }
+#ifdef __EMSCRIPTEN__
+    for (int i = 0; i < Lanes; ++i) {
+        std::printf("lane %d installs %u\n", i, installs[i]);
+        assert(installs[i] != 0);
+    }
+    // Reuse PC and backing with different instructions. Warm on a pthread
+    // this time, then transfer directly to a peer while the owner is blocked.
+    AArch64_MemUnmap(engines[0], Code, 4096);
+    code = {0x91000800, 0x17ffffff}; // add x0, x0, #2; b
+    assert(AArch64_MemMapHostPage(engines[0], Code, code.data(), 5));
+    for (int i : {1, 2}) {
+        BrowserSmpSlice one[Lanes]{};
+        one[i].state = engines[i];
+        AArch64_RegWrite(engines[i], 0, 0);
+        AArch64_RegWrite(engines[i], 32, Code);
+        AArch64_BeginBudgetRound(stop, 0);
+        assert(AArch64_RunBrowserRound(pool, one, Lanes, Budget, 0, stop));
+        assert(AArch64_RegRead(engines[i], 0) == Budget);
+        assert(one[i].jit_installs == 1 && one[i].jit_peer_reuses == unsigned(i == 2));
+    }
+    // Shoot down a JIT block, reuse the very same backing and exercise
+    // contended LSE on all lanes. Old entries must be unreachable.
+    AArch64_MemUnmap(engines[0], Code, 4096);
+    code = {0xf8e1006a, 0x17ffffff}; // ldaddal x1, x10, [x3]; b
+    assert(AArch64_MemMapHostPage(engines[0], Code, code.data(), 5));
+    data[0] = 0;
+    for (auto* engine : engines) {
+        AArch64_RegWrite(engine, 1, 1);
+        AArch64_RegWrite(engine, 3, Data);
+        AArch64_RegWrite(engine, 32, Code);
+    }
+    AArch64_BeginBudgetRound(stop, 0);
+    parallel(Lanes);
+    assert(data[0] == Lanes * Budget / 2);
+    AArch64_DestroyBrowserPool(pool);
+#else
+    finish = true;
+    for (int i = 1; i < Lanes; ++i) {
+        gates[i].start.release();
+        threads[i].join();
+    }
+#endif
+    for (auto* engine : engines)
+        X86_Destroy(engine);
+    AArch64_DestroyRoundStop(stop);
+    X86_DestroyRun(run);
+}
+} // namespace
+
+#ifdef __EMSCRIPTEN__
+int RunArmMemoryTests(int argc, char** argv);
+extern "C" int SmpProbe() {
+    assert(RunArmMemoryTests(0, nullptr) == 0);
+    TestWorkerExits();
+    TestPairAliases();
+#else
+int main() {
+#endif
+    Measure(false);
+    Measure(true);
+#ifdef __EMSCRIPTEN__
+    // Do not pre-fill the reused pthread's table before timing the kernels.
+    TestWorkerClock();
+    TestWorkerLoop();
+#endif
+    return 0;
+}

@@ -338,7 +338,10 @@ internal class Program
             var exeArgs = guestArgs.Skip(1).ToArray();
 
             long? memoryQuotaBytes = null;
-            var virtualCpuCount = context.ParseResult.GetValueForOption(virtualCpusOption);
+            var virtualCpuCount = context.ParseResult.GetValueForOption(androidBinderOption) &&
+                                  context.ParseResult.FindResultFor(virtualCpusOption) is not { IsImplicit: false }
+                ? AndroidDeviceConfig.NativeVirtualCpuCount
+                : context.ParseResult.GetValueForOption(virtualCpusOption);
             if (!ValidateVirtualCpuCount(virtualCpuCount))
             {
                 context.ExitCode = 125;
@@ -1404,6 +1407,9 @@ internal class Program
         var deviceDryRunOption = new Option<bool>("--dry-run", "Print the resolved native CLI argument array without launching");
         var deviceCheckRuntimeOption = new Option<bool>("--check-runtime",
             "With --dry-run, verify the current runtime supports and can configure the Android CPU profile");
+        var deviceCpusOption = new Option<int>("--vcpus", () => AndroidDeviceConfig.NativeVirtualCpuCount,
+            "Number of Android guest virtual CPUs");
+        androidRunCommand.AddOption(deviceCpusOption);
         androidRunCommand.AddOption(deviceConfigOption);
         androidRunCommand.AddOption(deviceImageOption);
         androidRunCommand.AddOption(deviceDryRunOption);
@@ -1422,9 +1428,12 @@ internal class Program
                 if (new FileInfo(configPath).Length > 16384)
                     throw new ArgumentException("Device configuration is too large.");
                 var device = AndroidDeviceConfig.Parse(await File.ReadAllTextAsync(configPath));
+                var deviceCpus = context.ParseResult.GetValueForOption(deviceCpusOption);
+                if (deviceCpus < 1 || deviceCpus > KernelScheduler.MaxAArch64VirtualCpuCount)
+                    throw new ArgumentException($"--vcpus must be between 1 and {KernelScheduler.MaxAArch64VirtualCpuCount}.");
                 var runArgs = device.NativeSoftwareRunArguments(context.ParseResult.GetValueForOption(deviceImageOption)!,
                     context.ParseResult.GetValueForOption(deviceDataOption), context.ParseResult.GetValueForOption(deviceQuotaOption),
-                    tailscale: context.ParseResult.GetValueForOption(deviceTailscaleOption));
+                    tailscale: context.ParseResult.GetValueForOption(deviceTailscaleOption), virtualCpus: deviceCpus);
                 if (context.ParseResult.GetValueForOption(deviceCheckRuntimeOption))
                 {
                     if (!context.ParseResult.GetValueForOption(deviceDryRunOption))

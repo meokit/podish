@@ -1,5 +1,9 @@
 #include "runtime_options.h"
 #include "bindings.h"
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+#include <emscripten/emscripten.h>
+#include "browser_smp.h"
+#endif
 #if FIBERCPU_BLOCK_CACHE_PROFILE || FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
 #include "jit/block_cache_profile.h"
 #endif
@@ -231,12 +235,19 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
     if (values[Workers]) return fail("JitWorkers requires a native JIT build");
 #endif
     run->options = std::move(options);
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    browser_cache_trace =
+        EM_ASM_INT({ return new URLSearchParams(globalThis.location.search).get('cacheTrace') == = '1'; });
+#endif
     return run.release();
 }
 
 void X86_DestroyRun(X86_RunContext* run) {
 #if FIBERCPU_I386_NATIVE_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
     if (run && run->options->native_jit) run->options->native_jit->Stop();
+#endif
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    FlushCacheTrace();
 #endif
     delete run;
 }

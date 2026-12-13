@@ -1,0 +1,39 @@
+#if FIBER_AARCH64_SMP
+using System.Diagnostics;
+using Fiberish.Core;
+using Xunit;
+
+namespace Fiberish.Tests.Core;
+
+public sealed class BrowserSmpBackoffTests
+{
+    [Theory]
+    [InlineData(99, true, 5, 32)]
+    [InlineData(100, true, 8, 0)]
+    [InlineData(1, false, 8, 0)]
+    [InlineData(1, true, 4, 0)]
+    public void OnlyFrequentShortServicesPauseParallelDispatch(int us, bool deferred, int count, int expected)
+    {
+        var policy = new BrowserSmpBackoff();
+        for (int i = 0; i < 8; i++)
+        {
+            Assert.False(policy.TrySolo(0));
+            policy.Observe((uint)us, i < count && deferred);
+        }
+        for (int i = 0; i < expected; i++) Assert.True(policy.TrySolo(0));
+        Assert.False(policy.TrySolo(0));
+        for (int i = 0; i < 8; i++) policy.Observe(2000, false);
+        Assert.False(policy.TrySolo(0));
+    }
+
+    [Fact]
+    public void TimeBudgetExpiresEvenWithUnusedDispatches()
+    {
+        var policy = new BrowserSmpBackoff();
+        for (int i = 0; i < 8; i++) policy.Observe(1, true);
+        Assert.True(policy.TrySolo(Stopwatch.Frequency / 500 - 1));
+        Assert.False(policy.TrySolo(Stopwatch.Frequency / 500));
+        Assert.False(policy.TrySolo(0));
+    }
+}
+#endif

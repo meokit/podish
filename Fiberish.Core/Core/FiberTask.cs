@@ -2071,6 +2071,11 @@ public partial class FiberTask
         CompleteGuestSlice(stepping);
     }
 
+    // Owner-only services and solo slices run on CPU 0 without losing the
+    // affinity of the last parallel dispatch.
+#if FIBER_AARCH64_SMP
+    internal int PreferredVirtualCpu { get; set; } = -1;
+#endif
     internal int LastVirtualCpu { get; set; }
     internal int LastGuestHostThreadId { get; set; }
 

@@ -144,6 +144,22 @@ public partial class Engine
         }
     }
 
+#if PODISH_BROWSER_SYNC
+    // Only the owner enters managed code, after the native pool has joined.
+    internal void SetBrowserService(int service)
+    {
+        _completedParallelSyscall = false;
+        _deferredGuestService = service switch
+        {
+            0 => GuestService.None,
+            1 => GuestService.Interrupt,
+            2 => GuestService.Fault,
+            _ => throw new InvalidOperationException("Browser guest execution failed.")
+        };
+        _deferredInterruptVector = 0x80;
+    }
+#endif
+
     private bool TryCompleteParallelInterrupt(uint vector)
     {
         if (!_deferGuestServices || _stepParallelGuest || vector != 0x80 ||

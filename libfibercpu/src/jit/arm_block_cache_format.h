@@ -9,7 +9,7 @@
 namespace fiberish::aarch64::detail::block_recipe {
 
 inline constexpr std::string_view kProfileVersion = "FIBCPP-AARCH64-01";
-inline constexpr unsigned kGeneratedSourceVersion = 2;
+inline constexpr unsigned kGeneratedSourceVersion = 3;
 inline constexpr size_t kStepBytes = 5;
 inline constexpr uint8_t kNoSlot = 255;
 inline constexpr uint8_t kReplay = 128;

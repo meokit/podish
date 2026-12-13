@@ -614,6 +614,20 @@ inline StepResult ResolveAtomic(State& state, const Memory& memory, const Decode
         host = memory.resolve_atomic(memory.context, address, load || exclusive || lse || cas, !load);
         if (!host) return Fault(address, access);
     }
+#if FIBERCPU_BROWSER_SMP
+    if (browser_lane && !unmatched_store &&
+        (((reinterpret_cast<uintptr_t>(host) - address) & 15) || (size > 8 && !browser_lane->pages->Has(host)))) {
+        if (size > 8 && !(reinterpret_cast<uintptr_t>(host) & 15)) browser_lane->promote = host;
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+        if (size > 8)
+            ++browser_lane->wide_atomics;
+        else
+            ++browser_lane->unaligned_backings;
+#endif
+        BrowserDefer(2);
+        return Fault(address, access);
+    }
+#endif
     const HostAtomicTransfers transfers{state, host, host, &memory};
     if constexpr (lse)
         return AtomicMemoryOp(op, address, registers, transfers);

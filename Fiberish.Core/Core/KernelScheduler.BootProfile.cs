@@ -32,6 +32,54 @@ public partial class KernelScheduler
 
         public void RecordIdle(long start) => _idle += Stopwatch.GetTimestamp() - start;
 
+#if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
+        // The normal RecordSlice path is bypassed on SMP dispatch. Count elapsed
+        // time once per dispatch, including preparation and deferred services.
+        private long _roundTicks, _poolTicks, _longestUs, _laneUs, _installLaneUs;
+        private long _dispatches, _rounds, _shortRounds, _interrupts, _faults, _installs, _peer, _localReuses, _evictions;
+
+        public void RecordRound(long start)
+        {
+            var elapsed = Stopwatch.GetTimestamp() - start;
+            _slices += elapsed;
+            _roundTicks += elapsed;
+            ++_dispatches;
+        }
+
+        public void RecordPool(long start, ReadOnlySpan<Fiberish.Cpu.Native.AArch64Native.BrowserSlice> lanes)
+        {
+            _poolTicks += Stopwatch.GetTimestamp() - start;
+            ++_rounds;
+            uint longest = 0;
+            foreach (ref readonly var lane in lanes)
+            {
+                if (lane.State == 0) continue;
+                longest = Math.Max(longest, lane.ElapsedUs);
+                _laneUs += lane.ElapsedUs;
+                if (lane.Service == 1) ++_interrupts;
+                if (lane.Service == 2) ++_faults;
+                // Upper bound only. A lane that installs a module also runs guest code.
+                if (lane.JitInstalls != 0) _installLaneUs += lane.ElapsedUs;
+                _installs += lane.JitInstalls;
+                _peer += lane.JitPeerReuses;
+                _localReuses += lane.JitLocalReuses;
+                _evictions += lane.JitEvictions;
+            }
+            _longestUs += longest;
+            if (longest < 50) ++_shortRounds;
+        }
+
+        private void ReportRounds()
+        {
+            if (_dispatches == 0) return;
+            Logger.LogWarning("[boot profile smp] dispatches={Dispatches} dispatch_ms={DispatchMs:F1} rounds={Rounds} pool_ms={PoolMs:F1} longest_lane_ms={LongestMs:F1} total_lane_ms={LaneMs:F1} installing_lane_ms={InstallingMs:F1} under_50us={Short} svc={Svc} replay={Replay} installs={Installs} peer={Peer} local_reuses={LocalReuses} evictions={Evictions}",
+                _dispatches, Ms(_roundTicks), _rounds, Ms(_poolTicks), _longestUs / 1000.0, _laneUs / 1000.0,
+                _installLaneUs / 1000.0, _shortRounds, _interrupts, _faults, _installs, _peer, _localReuses, _evictions);
+            _roundTicks = _poolTicks = _longestUs = _laneUs = _installLaneUs = 0;
+            _dispatches = _rounds = _shortRounds = _interrupts = _faults = _installs = _peer = _localReuses = _evictions = 0;
+        }
+#endif
+
         public void RecordSlice(FiberTask task, long start, long readySince)
         {
             var process = task.Process;
@@ -123,6 +171,9 @@ public partial class KernelScheduler
             Logger.LogWarning("[boot profile] elapsed_ms={Elapsed:F0} interval_ms={Interval:F0} slice_ms={Slice:F0} idle_ms={Idle:F0} other_ms={Other:F0} allocated={Allocated} cached={Cached} quota={Quota} processes_ms={Processes} task_snapshot={Waits} service_snapshot={Services}",
                 Ms(now - _start), Ms(now - _last), Ms(_slices), Ms(_idle), Ms(now - _last - _slices - _idle),
                 memory?.GetAllocatedBytes(), memory?.GetCachedBytes(), memory?.MemoryQuotaBytes, processes, waits, services);
+#if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
+            ReportRounds();
+#endif
             if (OperatingSystem.IsBrowser())
                 Logger.LogWarning("[boot profile host waits] source:wakebits=count/total_ms/max_ms {Waits}",
                     BrowserSchedulerHostBridge.TakeWaitProfile());

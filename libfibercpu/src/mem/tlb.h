@@ -176,6 +176,13 @@ public:
     // Split 3-way TLB
     std::array<MicroTLB, TLB_ENTRIES> read_tlb;
     std::array<MicroTLB, TLB_ENTRIES> write_tlb;
+#if FIBERCPU_BROWSER_SMP
+    const uint8_t* pair_pages = nullptr;
+    uint64_t pair_generation = 0;
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    uint32_t* fused_pairs = nullptr;
+#endif
+#endif
     std::array<TlbEntry, EXEC_TLB_ENTRIES> exec_tlb;
 #if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     ArmFlatTlb* arm_flat = nullptr;
@@ -272,6 +279,10 @@ public:
             // An AArch64 guest page starts at a multiple of 16. Record the
             // host eligibility once so the native handler only tests guest operand alignment.
             if (!ArmNativeMemory(host_page, 0)) data_tag |= ArmSharedSlowBit;
+#if FIBERCPU_BROWSER_SMP
+            // Host pages can start part way through a Wasm 4 KiB granule.
+            if (browser_lane && browser_lane->pages->Has(host_page + PAGE_MASK)) data_tag |= ArmSharedSlowBit;
+#endif
         }
 #endif
         const MicroTLB entry{

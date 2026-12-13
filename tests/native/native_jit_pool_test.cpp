@@ -92,6 +92,43 @@ auto QueueSlab(NativeJitPool& pool, unsigned key, const std::atomic<bool>* proce
         std::make_shared<NativeJitMailbox>());
 }
 
+void CheckPartialReclamation() {
+    auto pool = NativeJitPool::Create(1, 4 * 64 * 1024);
+    assert(pool);
+    const auto before = pool->Generation();
+    uintptr_t hot;
+    {
+        const NativeJitExecution lease(pool);
+        for (unsigned i = 1; i <= 4; ++i) {
+            auto ticket = QueueSlab(*pool, i);
+            Until([&] { return ticket && ticket->GetStatus() == Status::Ready; });
+        }
+        auto* ready = pool->FindReadyCode(1);
+        assert(ready);
+        hot = ready->code->entries.front();
+        assert(QueueSlab(*pool, 5));
+        Until([&] { return pool->FlushRequested(); });
+        assert(before == pool->Generation());
+    }
+    // Keep using slab 1 as the hand wraps repeatedly. Reusing an ID
+    // must not bring back a recipe from its previous occupant.
+    for (unsigned cycle = 1; cycle <= 12; ++cycle) {
+        const NativeJitExecution lease(pool);
+        assert(before + cycle == pool->Generation());
+        auto* ready = pool->FindReadyCode(1);
+        assert(ready && ready->code->entries.front() == hot);
+        for (unsigned i = 2; i <= cycle + 1; ++i)
+            assert(!pool->FindReadyCode(i));
+        auto installed = QueueSlab(*pool, cycle + 4);
+        Until([&] { return installed && installed->GetStatus() == Status::Ready; });
+        assert(pool->Generation() == before + cycle);
+        if (cycle == 12)
+            break;
+        assert(QueueSlab(*pool, cycle + 5));
+        Until([&] { return pool->FlushRequested(); });
+    }
+}
+
 void CheckFlushBarrier() {
     auto pool = NativeJitPool::Create(1, 64 * 1024);
     assert(pool);
@@ -266,11 +303,29 @@ void CheckReadyOnlyArmFlush() {
         Until([&] { return ticket->GetStatus() != Status::Pending; });
     }
     Until([&] { return pool->Generation() != before; });
-    // A partial budget synchronizes the generation before rearming this block.
+    // An adopted hot prefix survives the first pressure event. Leave
+    // this cache idle until the original slab ID has been recycled.
     execute(*right, 1);
-    assert(lookup(*right) == adopted);
-    assert(adopted->header.entry == adopted->FirstOp()->handler);
-    assert(!(adopted->flags & aarch64::detail::BasicBlock::FastJitFlag));
+    assert(lookup(*right) == adopted && adopted->header.entry == lookup(*left)->header.entry);
+    const auto slab = adopted->native_slab;
+    const auto generation = right->mmu.code_cache().native_jit_generation;
+    bool recycled = false;
+    for (unsigned i = 10; i < 48 && !recycled; ++i) {
+        const NativeJitExecution lease(pool);
+        const auto ticket = QueueSlab(*pool, i);
+        assert(ticket);
+        Until([&] { return ticket->GetStatus() != Status::Pending; });
+        recycled = ticket->GetStatus() == Status::Ready && ticket->Code().slab == slab;
+    }
+    assert(recycled);
+    {
+        const NativeJitExecution lease(pool);
+        assert(lease.Generation() > generation + 1 && !pool->SlabSurvived(slab, generation));
+        right->mmu.sync_native_jit_generation(lease.Generation());
+        assert(lookup(*right) == adopted);
+        assert(adopted->header.entry == adopted->FirstOp()->handler);
+        assert(!(adopted->flags & aarch64::detail::BasicBlock::FastJitFlag));
+    }
     execute(*right, 3);
 }
 #endif
@@ -330,7 +385,10 @@ void CheckGuestCaches() {
         return arm_entry(*arm_first, pc) && arm_entry(*arm_second, alias);
     });
     assert(arm_entry(*arm_first, pc) == arm_entry(*arm_second, alias));
+    warm_arm(*arm_first, pc);
     const auto* arm_decoded = arm_block(*arm_first, pc);
+    const auto hot_entry = arm_decoded->header.entry;
+    const auto hot_region = arm_decoded->RegionContext();
     const auto arm_decode_generation = arm_first->mmu.code_cache().generation;
 #endif
 
@@ -381,7 +439,7 @@ void CheckGuestCaches() {
         arm_first->mmu.sync_native_jit_generation(execution.Generation());
         assert(arm_first->mmu.code_cache().generation == arm_decode_generation);
         assert(arm_first->mmu.lookup_arm_block(pc, reinterpret_cast<const uint8_t*>(arm_code.data())) == arm_decoded);
-        assert(!arm_decoded->RegionContext() && arm_decoded->header.entry == arm_decoded->FirstOp()->handler);
+        assert(arm_decoded->RegionContext() == hot_region && arm_decoded->header.entry == hot_entry);
     }
     Until([&] {
         warm_arm(*arm_first, pc);
@@ -457,5 +515,6 @@ int main() {
     CheckReadyOnlyArmFlush();
 #endif
     CheckManyPublishers();
+    CheckPartialReclamation();
     CheckFlushBarrier();
 }

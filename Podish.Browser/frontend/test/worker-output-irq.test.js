@@ -1,7 +1,7 @@
 import {sharedTransportFixture} from './shared-transport-fixture.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createPodishWorkerClient} from '../src/worker-client.js'
+import {createPodishWorkerClient, setDefaultVcpus} from '../src/worker-client.js'
 import {EVENT_CONTROL} from '../public/sab-ring.mjs'
 import {attachInterruptController, IRQ_OUTPUT_READY, IRQ_OUTPUT_DRAINED} from '../public/interrupt-controller.mjs'
 
@@ -94,5 +94,35 @@ test('the shared Wasm IRQ survives growth and delivers fatal owner errors', {tim
     } finally {
         client.terminate()
         globalThis.Worker = previousWorker
+    }
+})
+
+test('Android defaults reach the worker before startup and respect explicit CPU counts', async () => {
+    const previousWorker = globalThis.Worker
+    const previousLocation = globalThis.location
+    let url
+    globalThis.Worker = class extends EventTarget {
+        constructor(workerUrl) {
+            super()
+            url = workerUrl
+            const {data} = sharedTransportFixture()
+            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {data})))
+        }
+        postMessage() {}
+        terminate() {}
+    }
+    try {
+        setDefaultVcpus(2)
+        for (const [search, count] of [['', '2'], ['?vcpus=1', '1'], ['?vcpus=4', '4'], ['?vcpus=0', '2']]) {
+            globalThis.location = new URL('https://localhost/' + search)
+            const client = createPodishWorkerClient()
+            await client.ready
+            client.terminate()
+            assert.equal(url.searchParams.get('vcpus'), count)
+        }
+    } finally {
+        setDefaultVcpus(1)
+        globalThis.Worker = previousWorker
+        globalThis.location = previousLocation
     }
 })

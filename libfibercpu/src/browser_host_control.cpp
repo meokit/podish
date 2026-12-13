@@ -25,6 +25,7 @@ uint32_t Take(uint32_t mask) {
 }  // namespace
 
 namespace fiberish {
+uint32_t BrowserInterruptSequence() { return Load(BrowserIrqSequence); }
 bool BrowserJitDriverReady() { return Load(BrowserJitDriverActive) != 0; }
 uint32_t BrowserJitReceived() { return Load(BrowserJitReceivedSequence); }
 bool BrowserJitNeedsReceipt() {
