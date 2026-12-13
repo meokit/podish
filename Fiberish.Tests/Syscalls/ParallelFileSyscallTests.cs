@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
+using Fiberish.Syscalls;
 using Fiberish.VFS;
 using Xunit;
 
@@ -12,6 +13,57 @@ public class ParallelFileSyscallTests
 {
     private const int SharedThread = (int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_FS |
         LinuxConstants.CLONE_SIGHAND | LinuxConstants.CLONE_THREAD | LinuxConstants.CLONE_FILES);
+
+    [Fact]
+    public void AllocationReusesLowestHoleAfterDuplicateCloseRangeCloseAndDrain()
+    {
+        using var env = CreateEnvironment();
+        var file = env.Sm.GetFD(OpenMemfd(env), env.Task)!;
+        var table = new SyscallManager.SharedFdTable();
+        file.Get();
+        Assert.Equal(0, table.Allocate(file, 0, 16, false));
+        for (var i = 1; i < 10; i++)
+            Assert.Equal(i, table.Duplicate(0, 0, 16, i % 2 == 0));
+
+        Assert.Equal(-(int)Errno.EMFILE, table.Duplicate(0, 0, 5, false));
+        Assert.True(table.TryCloseDuplicate(2));
+        Assert.Equal(12, table.Duplicate(0, 12, 16, false));
+        Assert.Equal(2, table.Duplicate(0, 0, 16, false));
+        Assert.Equal(10, table.Duplicate(0, 0, 16, false));
+        foreach (var retired in table.ChangeRange(3, 9, markCloseOnExec: false, onlyCloseOnExec: true))
+            retired.Close();
+        Assert.Equal(4, table.Duplicate(0, 0, 16, false));
+        table.Remove(1)!.Close();
+        Assert.Equal(1, table.Duplicate(0, 0, 16, false));
+        foreach (var retired in table.Drain()) retired.Close();
+        Assert.Equal(0, table.Reserve(1));
+        table.Unreserve(0);
+    }
+
+    [Fact]
+    public void BinderReservationHolesAreLocalToTableAndReusedAfterRollback()
+    {
+        using var env = CreateEnvironment();
+        var file = env.Sm.GetFD(OpenMemfd(env), env.Task)!;
+        var table = new SyscallManager.SharedFdTable();
+        Assert.Equal(0, table.Reserve(3));
+        Assert.Equal(1, table.Reserve(3));
+        Assert.Equal(2, table.Reserve(3));
+        var child = table.Copy();
+        Assert.Equal(0, child.Reserve(1));
+        child.Unreserve(0);
+        table.Unreserve(0);
+        Assert.Equal(0, table.Reserve(1));
+        file.Get();
+        var identity = table.PublishReserved(0, file, true);
+        table.Unreserve(0);
+        Assert.Equal(3, table.Reserve(4));
+        Assert.Null(table.RemoveBinderSlot(0, file, new object()));
+        Assert.Equal(-(int)Errno.EMFILE, table.Reserve(4));
+        table.RemoveBinderSlot(0, file, identity)!.Close();
+        Assert.Equal(0, table.Reserve(4));
+        for (var i = 0; i < 4; i++) table.Unreserve(i);
+    }
 
     [Fact]
     public async Task ConcurrentDupAndCloseKeepOneOwnedReferenceAndSeparateDescriptorFlags()

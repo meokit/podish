@@ -17,6 +17,9 @@ public partial class SyscallManager
         private readonly Lock _writers = new();
         private ImmutableDictionary<int, Slot> _slots = ImmutableDictionary<int, Slot>.Empty;
         private HashSet<int>? _reserved;
+        // Under _writers, every lower descriptor is occupied or reserved.
+        // Copies start at 0 because they do not inherit Binder reservations.
+        private int _firstCandidate;
         private int _refCount = 1;
 
         public SharedFdTable() => Fds = new FileView(this);
@@ -144,7 +147,7 @@ public partial class SyscallManager
 
                 // Keep the proven sibling alive until the decrement. Pins
                 // alone would not prove that a worker cannot run CloseFinal.
-                Publish(_slots.Remove(fd));
+                RemoveSlot(fd);
                 current.File.Close();
                 return true;
             }
@@ -162,9 +165,18 @@ public partial class SyscallManager
 
         private int FindFree(int fd, ulong limit)
         {
+            // High F_DUPFD minima can skip a hole. Only a search starting at
+            // the known prefix may extend it, and the result can still fail
+            // to be installed (e.g. TryGet on the source file).
+            var extendPrefix = (uint)fd <= (uint)_firstCandidate;
+            if (extendPrefix) fd = _firstCandidate;
             while ((ulong)fd < limit)
             {
-                if (!_slots.ContainsKey(fd) && _reserved?.Contains(fd) != true) return fd;
+                if (!_slots.ContainsKey(fd) && _reserved?.Contains(fd) != true)
+                {
+                    if (extendPrefix) _firstCandidate = fd;
+                    return fd;
+                }
                 if (fd == int.MaxValue) break;
                 fd++;
             }
@@ -173,7 +185,17 @@ public partial class SyscallManager
 
         public void Unreserve(int fd)
         {
-            lock (_writers) _reserved?.Remove(fd);
+            lock (_writers)
+            {
+                if (_reserved?.Remove(fd) == true && fd < _firstCandidate)
+                    _firstCandidate = fd;
+            }
+        }
+
+        private void RemoveSlot(int fd)
+        {
+            Publish(_slots.Remove(fd));
+            if ((uint)fd < (uint)_firstCandidate) _firstCandidate = fd;
         }
 
         public object PublishReserved(int fd, LinuxFile file, bool closeOnExec)
@@ -217,7 +239,7 @@ public partial class SyscallManager
             lock (_writers)
             {
                 if (!_slots.TryGetValue(fd, out var slot) || expected != null && !ReferenceEquals(slot.File, expected)) return null;
-                Publish(_slots.Remove(fd));
+                RemoveSlot(fd);
                 return slot.File;
             }
         }
@@ -231,7 +253,7 @@ public partial class SyscallManager
             {
                 if (!_slots.TryGetValue(fd, out var slot) || !ReferenceEquals(slot.File, file) ||
                     !ReferenceEquals(slot.Identity, identity)) return null;
-                Publish(_slots.Remove(fd));
+                RemoveSlot(fd);
                 return slot.File;
             }
         }
@@ -242,6 +264,7 @@ public partial class SyscallManager
             {
                 var old = _slots;
                 Publish(ImmutableDictionary<int, Slot>.Empty);
+                _firstCandidate = 0;
                 return Files(old);
             }
         }
@@ -266,7 +289,11 @@ public partial class SyscallManager
                         (retired ??= []).Add(slot.File);
                     }
                 }
-                if (changed != null) Publish(changed.ToImmutable());
+                if (changed != null)
+                {
+                    Publish(changed.ToImmutable());
+                    if (!markCloseOnExec && first < (uint)_firstCandidate) _firstCandidate = (int)first;
+                }
                 return retired ?? (IReadOnlyList<LinuxFile>)Array.Empty<LinuxFile>();
             }
         }

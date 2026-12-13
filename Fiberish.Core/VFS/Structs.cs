@@ -631,7 +631,15 @@ public abstract class SuperBlock
     {
         lock (Lock)
         {
-            Inodes.Remove(inode);
+            // Short-lived anonymous inodes (notably GPU fences) are usually
+            // near the tail. Preserve enumeration order and bound the extra
+            // work for old inodes that still need the forward search.
+            var inodes = Inodes;
+            var first = Math.Max(0, inodes.Count - 8);
+            var i = inodes.Count - 1;
+            while (i >= first && !ReferenceEquals(inodes[i], inode)) i--;
+            if (i >= first) inodes.RemoveAt(i);
+            else inodes.Remove(inode);
             AllInodes.Remove(inode);
         }
     }

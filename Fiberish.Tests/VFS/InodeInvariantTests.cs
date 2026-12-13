@@ -7,6 +7,26 @@ namespace Fiberish.Tests.VFS;
 public class InodeInvariantTests
 {
     [Fact]
+    public void RemovingRecentAndOlderInodesPreservesTrackingOrder()
+    {
+        var sb = new TestSuperBlock();
+        var nodes = Enumerable.Range(0, 24).Select(i => new TestInode((ulong)i, sb)).ToList();
+        foreach (var inode in nodes) sb.EnsureInodeTracked(inode);
+        foreach (var index in new[] { 23, 17, 0, 10 })
+        {
+            var inode = nodes[index];
+            sb.RemoveInodeFromTracking(inode);
+            sb.RemoveInodeFromTracking(inode);
+            nodes.RemoveAt(index);
+            Assert.Equal<Inode>(nodes, sb.Inodes);
+            sb.EnsureInodeTracked(inode);
+            sb.EnsureInodeTracked(inode);
+            nodes.Add(inode);
+            Assert.Equal<Inode>(nodes, sb.Inodes);
+        }
+    }
+
+    [Fact]
     public void ReleaseRef_Underflow_ThrowsInStrictMode()
     {
         var strictBefore = VfsDebugTrace.StrictInvariants;
