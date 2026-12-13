@@ -73,14 +73,14 @@ def run(store: Path, channel: str, work: Path):
     profile = work / "profile"
     try:
         with sync_playwright() as p:
-            def reopen():
+            def reopen(policy="baseline"):
                 browser = p.chromium.launch_persistent_context(str(profile), channel=channel, headless=True)
                 page = browser.pages[0]
                 page.goto(url)
-                page.evaluate("""async () => {
+                page.evaluate("""async policy => {
                     const {PreparedImageCache} = await import('/image-cache.js')
                     window.cache = await PreparedImageCache.prepare('/rootfs/image.json', {
-                        budget: 32 * 1024 * 1024, policy: 'baseline'
+                        budget: 32 * 1024 * 1024, policy
                     })
                     if (!window.cache) throw new Error('No image cache')
                     if (!window.cache.store) throw new Error('No OPFS cache')
@@ -89,7 +89,7 @@ def run(store: Path, channel: str, work: Path):
                         const response = await window.cache.response(blobUrl, {start, length})
                         return Array.from(new Uint8Array(await response.arrayBuffer()))
                     }
-                }""")
+                }""", policy)
                 return browser, page
 
             browser, page = reopen()
@@ -112,7 +112,7 @@ def run(store: Path, channel: str, work: Path):
             # New browser context using the same profile: cache survives.
             Handler.deny_blobs = True
             count = sum(Handler.requests.values())
-            browser, page = reopen()
+            browser, page = reopen("parallel")
             assert bytes(page.evaluate("([s,n]) => readBytes(s,n)", [start, length])) == expected[start:start + length]
             assert sum(Handler.requests.values()) == count
             Handler.deny_blobs = False

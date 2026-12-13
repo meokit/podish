@@ -1,0 +1,1695 @@
+{
+  "revision": "b4af05e9 + local runtime changes",
+  "environment": "Apple M5 Max, 64 GiB, macOS arm64, headless Chrome, WebGPU Metal",
+  "sha256": {
+    "image/image-cache.json": "0e77281c2e9f8debf3c24072a7d9435984e8a02b2c9e1c7f5794ec773e5255df",
+    "angle-webgpu/angle-webgpu.wasm": "a9b1c9e14ebb371a704221014f7cdce0a936eec62d1fdd67ed680f0423dcfabb",
+    "opt-native.symbols": "1fc54f3bb9e04e9b76f31a36cbed24f51bbfa154b8e75ba28b0a386a141f7a4b",
+    "opt-site/wwwroot/_framework/dotnet.native.0oect1ijwa.wasm": "409600fbeef810ff2f1aee44167c4dc497f164c13edb6b15e97de5bf226da8ed",
+    "image-cache.js": "3c84cade1028f75ef0f661d0f75bcf01fdc7a2d51a86c9bb69af2879858acf4f",
+    "angle-webgpu-probe.mjs": "8e5eb8fdd4ed647c38f5373ed2ab5752e0be66613ca9c88dc7cd7b2c9f028ceb",
+    "angle-webgpu-worker.mjs": "cb00670c1637805ac7f8b758dd6470869041032e3ae3c0f0bb7c4d59e0f5cf9e",
+    "dotnet.native.up1s9kl44s.js": "b2c018f5210133a9430a09ba34693bae0253c8be532a888658f01cc98f012558"
+  },
+  "scalarRoundTripUs": {
+    "before": [
+      9.992500001192093,
+      9.81550000011921,
+      9.734000000357629,
+      9.722999998927117,
+      9.68599999845028,
+      9.58299999833107,
+      9.521000000834466,
+      10.261999997496606,
+      10.013999998569489,
+      9.650500002503396
+    ],
+    "after": [
+      8.65750000178814,
+      8.690999999642372,
+      8.455000001192094,
+      8.572499999403954,
+      8.578999999165536,
+      8.575,
+      8.476000002026558,
+      8.47349999845028,
+      8.468000000715255,
+      8.470500001311303
+    ]
+  },
+  "opt1": {
+    "chrome": "158.0.8127.108",
+    "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+    "config": {
+      "version": 1,
+      "name": "Pocket 13",
+      "imagePath": "/fixture/image.json",
+      "memoryMiB": 1536,
+      "orientation": "landscape",
+      "fps": 60
+    },
+    "native": "dotnet.native.0oect1ijwa.wasm",
+    "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot",
+    "milestones": {
+      "firstFrame": 74.06943500000239,
+      "desktop": 123.85360499998927,
+      "drawer": 152.8445149999857,
+      "settings": 158.9660149999857,
+      "dismissed": 164.73276999998092
+    },
+    "workers": [
+      "podish-worker.mjs?vcpus=2&smpProfile=1&decodeCache=1&arenaReclaim=1",
+      "dotnet.native.up1s9kl44s.js",
+      "angle-webgpu-worker.mjs",
+      "jit-compiler-worker.mjs"
+    ],
+    "smp": [
+      "[browser-smp] lane=1 jit_installed",
+      "[browser-smp] lane=0 jit_installed",
+      "[browser-smp] lane=1 jit_peer_reused",
+      "[browser-smp] lane=0 jit_peer_reused",
+      "[browser-smp] lane=0 linked_lookups=1701852 linked_installs=372303",
+      "[browser-smp] lane=1 linked_lookups=1737937 linked_installs=379676",
+      "[browser-smp] lane=0 template_lookups=1701855 template_local=142853 template_peer=382702",
+      "[browser-smp] lane=1 template_lookups=1737942 template_local=155051 template_peer=368625",
+      "[browser-smp] repeated=824989 migrations=100281 compiles=7718 peer_reuses=4205 local_reuses=6714 evictions=14142 solo_dispatches=230234"
+    ],
+    "forcedStopCode": 1,
+    "benchmarkCompleted": true,
+    "vcpus": 2,
+    "jitInstallFailures": [],
+    "bootCache": {
+      "hits": 0,
+      "misses": 779,
+      "networkBytes": 815706474,
+      "cacheBytes": 0,
+      "storedBytes": 815706474,
+      "opfsHits": 0,
+      "opfsBytes": 0,
+      "ramHits": 25264,
+      "ramBytes": 26483143018,
+      "ramResidentBytes": 815706474,
+      "ramPeakBytes": 815706474,
+      "ramEvictions": 0,
+      "networkMs": 5138.574999332428,
+      "networkHashCalls": 779,
+      "networkHashBytes": 815706474,
+      "networkHashMs": 313.11500003933907,
+      "policy": "parallel",
+      "prefetchIssued": 203,
+      "prefetchDemandHits": 203,
+      "prefetchErrors": 0,
+      "demandBlockReads": 25930,
+      "demandBytes": 3707551744,
+      "wireBlockBytes": 323358898,
+      "compressedBlocks": 773,
+      "packFallbacks": 0,
+      "opfsReadCalls": 1558,
+      "opfsReadBytes": 0,
+      "opfsReadMs": 860.9350008070469,
+      "opfsHashCalls": 0,
+      "opfsHashBytes": 0,
+      "opfsHashMs": 0,
+      "opfsPutCalls": 779,
+      "opfsPutMs": 13138.420000553131,
+      "opfsWriteCalls": 779,
+      "opfsWriteMs": 1644.0250000357628,
+      "opfsEntriesCalls": 417,
+      "opfsEntriesFiles": 171498,
+      "opfsEntriesMs": 5635.1000001728535,
+      "pendingWrites": 0,
+      "ramBudget": 1073741824,
+      "memoryHits": 25264,
+      "memoryBytes": 26483143018,
+      "memoryResidentBytes": 815706474,
+      "memoryPeakBytes": 815706474
+    },
+    "reclaimsBeforeDesktop": [
+      [
+        77.0876,
+        51011584
+      ],
+      [
+        100.5924,
+        51435328
+      ],
+      [
+        104.5678,
+        62276224
+      ],
+      [
+        109.5714,
+        52552800
+      ],
+      [
+        114.4445,
+        50446944
+      ],
+      [
+        119.4644,
+        50353936
+      ]
+    ],
+    "cpuSamples_sec_rendererCpuSec_gpuProcessCpuSec": [
+      [
+        0.519,
+        1.059,
+        0.059
+      ],
+      [
+        5.594,
+        6.396,
+        0.085
+      ],
+      [
+        10.675,
+        12.884,
+        0.106
+      ],
+      [
+        15.748,
+        19.972,
+        0.175
+      ],
+      [
+        20.813,
+        27.078,
+        0.252
+      ],
+      [
+        25.881,
+        34.04,
+        0.27
+      ],
+      [
+        30.964,
+        40.329,
+        0.285
+      ],
+      [
+        36.031,
+        46.859,
+        0.302
+      ],
+      [
+        41.099,
+        53.957,
+        0.32
+      ],
+      [
+        46.168,
+        60.157,
+        0.338
+      ],
+      [
+        51.267,
+        66.774,
+        0.355
+      ],
+      [
+        56.339,
+        73.326,
+        0.372
+      ],
+      [
+        61.416,
+        79.7,
+        0.391
+      ],
+      [
+        66.517,
+        86.16,
+        0.41
+      ],
+      [
+        71.584,
+        92.36,
+        0.428
+      ],
+      [
+        76.852,
+        99.112,
+        0.469
+      ],
+      [
+        82.182,
+        106.161,
+        0.507
+      ],
+      [
+        87.518,
+        113.693,
+        0.541
+      ],
+      [
+        92.85,
+        120.324,
+        0.58
+      ],
+      [
+        98.183,
+        126.75,
+        0.635
+      ],
+      [
+        103.517,
+        132.962,
+        0.678
+      ],
+      [
+        108.867,
+        139.56,
+        0.732
+      ],
+      [
+        114.201,
+        146.053,
+        0.793
+      ],
+      [
+        119.535,
+        152.706,
+        0.857
+      ],
+      [
+        142.424,
+        180.076,
+        1.325
+      ],
+      [
+        147.852,
+        186.564,
+        1.387
+      ],
+      [
+        154.457,
+        196.104,
+        1.454
+      ],
+      [
+        164.14,
+        208.365,
+        1.785
+      ],
+      [
+        170.332,
+        215.831,
+        2.112
+      ],
+      [
+        177.133,
+        223.902,
+        2.516
+      ],
+      [
+        183.897,
+        231.469,
+        2.964
+      ],
+      [
+        190.865,
+        238.612,
+        3.385
+      ],
+      [
+        197.647,
+        245.184,
+        3.8
+      ],
+      [
+        203.581,
+        250.404,
+        4.106
+      ]
+    ],
+    "scroll": {
+      "seconds": 12.037385000020265,
+      "frames": 322,
+      "fps": 26.749995950072037,
+      "intervalsMs": {
+        "median": 35.35009765625,
+        "p95": 56.97021484375,
+        "maximum": 108.885009765625
+      },
+      "queueDoneMs": {
+        "median": 0.72998046875,
+        "p95": 0.81005859375,
+        "maximum": 2.304931640625
+      },
+      "firstSubmitMs": {
+        "median": 34.95255859196186,
+        "p95": 161.23010742664337,
+        "maximum": 161.23010742664337
+      },
+      "gapsOver50Ms": 28,
+      "intervals": 314
+    },
+    "profile": {
+      "seconds": 9.01370000001788,
+      "frames": 231,
+      "fps": 25.62765567963675,
+      "intervalsMs": {
+        "median": 37.655029296875,
+        "p95": 57.380126953125,
+        "maximum": 86.614990234375
+      },
+      "queueDoneMs": {
+        "median": 0.7548828125,
+        "p95": 0.844970703125,
+        "maximum": 1.02978515625
+      },
+      "firstSubmitMs": {
+        "median": 31.794980481266975,
+        "p95": 42.96004882454872,
+        "maximum": 42.96004882454872
+      },
+      "gapsOver50Ms": 17,
+      "intervals": 225
+    },
+    "activeGlesWaits": {
+      "GlDrawElements": {
+        "count": 928,
+        "ms": 434.6699997782707
+      },
+      "GlDrawArrays": {
+        "count": 2793,
+        "ms": 81.67500039935112
+      },
+      "GlGetError": {
+        "count": 6285,
+        "ms": 77.14999911189079
+      },
+      "GlVertexAttribPointer": {
+        "count": 4956,
+        "ms": 48.17500105500221
+      },
+      "GlBindTexture": {
+        "count": 4711,
+        "ms": 46.530000895261765
+      },
+      "GlTexParameteri": {
+        "count": 4176,
+        "ms": 32.425000071525574
+      },
+      "GlUniformMatrix3fv": {
+        "count": 2622,
+        "ms": 30.084999591112137
+      },
+      "GlUseProgram": {
+        "count": 2251,
+        "ms": 26.085000157356262
+      },
+      "GlBufferSubData": {
+        "count": 698,
+        "ms": 23.855000257492065
+      },
+      "GlUniform4fv": {
+        "count": 1927,
+        "ms": 23.57499983906746
+      },
+      "GlDeleteTextures": {
+        "count": 929,
+        "ms": 19.475000321865082
+      },
+      "GlClear": {
+        "count": 465,
+        "ms": 19.015000134706497
+      },
+      "20": {
+        "count": 932,
+        "ms": 16.575000315904617
+      },
+      "16": {
+        "count": 1631,
+        "ms": 15.595000922679901
+      },
+      "GlGenTextures": {
+        "count": 932,
+        "ms": 13.119999676942825
+      },
+      "14": {
+        "count": 928,
+        "ms": 10.30000051856041
+      },
+      "GlBufferData": {
+        "count": 698,
+        "ms": 10.070000171661377
+      },
+      "GlBindBuffer": {
+        "count": 929,
+        "ms": 10.059999763965607
+      },
+      "GlGetIntegerv": {
+        "count": 928,
+        "ms": 9.789999306201935
+      },
+      "GlBindFramebuffer": {
+        "count": 698,
+        "ms": 9.019999146461487
+      },
+      "GlDeleteFramebuffers": {
+        "count": 233,
+        "ms": 4.3549995720386505
+      },
+      "GlDisableVertexAttribArray": {
+        "count": 402,
+        "ms": 4.014999836683273
+      },
+      "GlEnableVertexAttribArray": {
+        "count": 402,
+        "ms": 3.964999943971634
+      },
+      "GlGenFramebuffers": {
+        "count": 233,
+        "ms": 3.5050001442432404
+      },
+      "GlFramebufferTexture2D": {
+        "count": 233,
+        "ms": 3.3550001978874207
+      },
+      "GlCheckFramebufferStatus": {
+        "count": 233,
+        "ms": 3.1250003278255463
+      },
+      "GlFlush": {
+        "count": 232,
+        "ms": 2.7249997556209564
+      },
+      "GlActiveTexture": {
+        "count": 232,
+        "ms": 2.504999816417694
+      },
+      "GlBindSampler": {
+        "count": 232,
+        "ms": 2.299999862909317
+      },
+      "GlDeleteBuffers": {
+        "count": 1,
+        "ms": 0.05500000715255737
+      }
+    },
+    "activeGlesCalls": {
+      "GlDrawElements": {
+        "count": 928,
+        "ms": 428.27999952435493
+      },
+      "GlDrawArrays": {
+        "count": 2793,
+        "ms": 61.860000640153885
+      },
+      "GlGetError": {
+        "count": 6285,
+        "ms": 23.750000476837158
+      },
+      "GlBufferSubData": {
+        "count": 698,
+        "ms": 15.600000113248825
+      },
+      "GlClear": {
+        "count": 465,
+        "ms": 15.245000153779984
+      },
+      "GlVertexAttribPointer": {
+        "count": 4956,
+        "ms": 14.94000044465065
+      },
+      "GlBindTexture": {
+        "count": 4711,
+        "ms": 12.105000734329224
+      },
+      "20": {
+        "count": 932,
+        "ms": 9.110000342130661
+      },
+      "GlDeleteTextures": {
+        "count": 929,
+        "ms": 8.58999964594841
+      },
+      "GlUniformMatrix3fv": {
+        "count": 2622,
+        "ms": 8.304999351501465
+      },
+      "GlUseProgram": {
+        "count": 2251,
+        "ms": 8.195000380277634
+      },
+      "GlTexParameteri": {
+        "count": 4176,
+        "ms": 7.549999922513962
+      },
+      "GlUniform4fv": {
+        "count": 1927,
+        "ms": 6.505000352859497
+      },
+      "16": {
+        "count": 1631,
+        "ms": 5.4350002110004425
+      },
+      "GlBufferData": {
+        "count": 698,
+        "ms": 4.384999990463257
+      },
+      "GlGenTextures": {
+        "count": 932,
+        "ms": 4.230000436306
+      },
+      "GlBindFramebuffer": {
+        "count": 698,
+        "ms": 3.134999930858612
+      },
+      "14": {
+        "count": 928,
+        "ms": 3.1300007104873657
+      },
+      "GlBindBuffer": {
+        "count": 929,
+        "ms": 3.06499981880188
+      },
+      "GlGetIntegerv": {
+        "count": 928,
+        "ms": 2.384999632835388
+      },
+      "GlDeleteFramebuffers": {
+        "count": 233,
+        "ms": 1.9349997341632843
+      },
+      "GlFramebufferTexture2D": {
+        "count": 233,
+        "ms": 1.5649999380111694
+      },
+      "GlCheckFramebufferStatus": {
+        "count": 233,
+        "ms": 1.4450002908706665
+      },
+      "GlDisableVertexAttribArray": {
+        "count": 402,
+        "ms": 1.1799999177455902
+      },
+      "GlEnableVertexAttribArray": {
+        "count": 402,
+        "ms": 1.105000078678131
+      },
+      "GlGenFramebuffers": {
+        "count": 233,
+        "ms": 1.0600000321865082
+      },
+      "GlFlush": {
+        "count": 232,
+        "ms": 0.804999977350235
+      },
+      "GlActiveTexture": {
+        "count": 232,
+        "ms": 0.779999852180481
+      },
+      "GlBindSampler": {
+        "count": 232,
+        "ms": 0.7249998450279236
+      },
+      "GlDeleteBuffers": {
+        "count": 1,
+        "ms": 0.025000005960464478
+      }
+    },
+    "scrollProfile": {
+      "samples": 9301,
+      "wall_us": 13633945,
+      "categories": [
+        {
+          "category": "generated guest Wasm JIT",
+          "ms": 2677.262,
+          "wall_percent": 19.63673756935355,
+          "work_percent": 22.19685581671917
+        },
+        {
+          "category": "threaded interpreter handlers",
+          "ms": 2059.588,
+          "wall_percent": 15.106324691789501,
+          "work_percent": 17.07579530051411
+        },
+        {
+          "category": "other guest native CPU/MMU",
+          "ms": 2030.588,
+          "wall_percent": 14.893620298453602,
+          "work_percent": 16.83535980384443
+        },
+        {
+          "category": "JS host/interop",
+          "ms": 1776.6,
+          "wall_percent": 13.03071121381229,
+          "work_percent": 14.729575978736216
+        },
+        {
+          "category": "IRQ wait",
+          "ms": 1546.231,
+          "wall_percent": 11.341038855591687,
+          "work_percent": null
+        },
+        {
+          "category": "CoreCLR R2R managed (stripped)",
+          "ms": 1179.024,
+          "wall_percent": 8.64770981546427,
+          "work_percent": 9.775145552602437
+        },
+        {
+          "category": "linked guest Wasm blocks",
+          "ms": 1042.336,
+          "wall_percent": 7.645153328695399,
+          "work_percent": 8.641881857127093
+        },
+        {
+          "category": "other native runtime",
+          "ms": 454.633,
+          "wall_percent": 3.334566774326873,
+          "work_percent": 3.769307281290545
+        },
+        {
+          "category": "guest decode/cache lookup",
+          "ms": 325.903,
+          "wall_percent": 2.3903793069430748,
+          "work_percent": 2.702022402453039
+        },
+        {
+          "category": "other/unattributed",
+          "ms": 227.781,
+          "wall_percent": 1.6706903247739373,
+          "work_percent": 1.8885047540315851
+        },
+        {
+          "category": "guest branch/link dispatch",
+          "ms": 178.43,
+          "wall_percent": 1.3087187897560097,
+          "work_percent": 1.4793415748541614
+        },
+        {
+          "category": "CoreCLR GC",
+          "ms": 56.843,
+          "wall_percent": 0.416922614841119,
+          "work_percent": 0.4712784461101558
+        },
+        {
+          "category": "idle/unattributed",
+          "ms": 26.267,
+          "wall_percent": 0.19265883792255287,
+          "work_percent": null
+        },
+        {
+          "category": "V8 GC",
+          "ms": 21.488,
+          "wall_percent": 0.15760662082764745,
+          "work_percent": 0.17815441215303604
+        },
+        {
+          "category": "JIT builder/cache",
+          "ms": 19.251,
+          "wall_percent": 0.14119904400377148,
+          "work_percent": 0.15960771539268878
+        },
+        {
+          "category": "guest outer dispatch/run",
+          "ms": 11.72,
+          "wall_percent": 0.08596191344471464,
+          "work_percent": 0.09716910417133201
+        }
+      ],
+      "topLeaves": [
+        {
+          "name": "X86_BrowserIrqWait",
+          "wall_percent": 11.341038855591687
+        },
+        {
+          "name": "waitForSharedStatus interrupt-controller.mjs",
+          "wall_percent": 10.610003194233217
+        },
+        {
+          "name": "AArch64_RunBrowserRound",
+          "wall_percent": 6.143518988817983
+        },
+        {
+          "name": "int RunArm<true>(fiberish::EmuState*, unsigned long long, unsigned long long, bool, bool, bool, int, int, bool, AArch64_RoundStop*)",
+          "wall_percent": 3.2328207279697843
+        },
+        {
+          "name": "fiberish::aarch64::detail::FPArithmetic(fiberish::aarch64::State&, unsigned int, fiberish::aarch64::detail::FPOp, unsigned long long, unsigned long long, unsign",
+          "wall_percent": 1.0986475301169252
+        },
+        {
+          "name": "X86_BrowserIrqSignal",
+          "wall_percent": 1.0436891156594807
+        },
+        {
+          "name": "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::LoadStoreLogic<(fiberish::aarch64::Kind)21, 64u, ",
+          "wall_percent": 0.978403536173866
+        },
+        {
+          "name": "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::IntegerLogic<(fiberish::aarch64::Kind)17, 0u, -1,",
+          "wall_percent": 0.9127218864385913
+        }
+      ]
+    }
+  },
+  "opt2": {
+    "chrome": "158.0.8127.108",
+    "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+    "config": {
+      "version": 1,
+      "name": "Pocket 13",
+      "imagePath": "/fixture/image.json",
+      "memoryMiB": 1536,
+      "orientation": "landscape",
+      "fps": 60
+    },
+    "native": "dotnet.native.0oect1ijwa.wasm",
+    "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot",
+    "milestones": {
+      "firstFrame": 70.29907000002265,
+      "desktop": 114.95252500000596,
+      "drawer": 141.84882000002264,
+      "settings": 147.40096500000357,
+      "dismissed": 153.13484499999882
+    },
+    "workers": [
+      "podish-worker.mjs?vcpus=2&smpProfile=1&decodeCache=1&arenaReclaim=1",
+      "dotnet.native.up1s9kl44s.js",
+      "angle-webgpu-worker.mjs",
+      "jit-compiler-worker.mjs"
+    ],
+    "smp": [
+      "[browser-smp] lane=1 jit_installed",
+      "[browser-smp] lane=0 jit_installed",
+      "[browser-smp] lane=1 jit_peer_reused",
+      "[browser-smp] lane=0 jit_peer_reused",
+      "[browser-smp] lane=0 linked_lookups=1593393 linked_installs=348623",
+      "[browser-smp] lane=1 linked_lookups=1641528 linked_installs=355968",
+      "[browser-smp] lane=0 template_lookups=1593397 template_local=127795 template_peer=343879",
+      "[browser-smp] lane=1 template_lookups=1641531 template_local=128677 template_peer=360678",
+      "[browser-smp] repeated=728428 migrations=87269 compiles=6421 peer_reuses=3922 local_reuses=5953 evictions=12006 solo_dispatches=211897"
+    ],
+    "forcedStopCode": 1,
+    "benchmarkCompleted": true,
+    "vcpus": 2,
+    "jitInstallFailures": [],
+    "bootCache": {
+      "hits": 0,
+      "misses": 772,
+      "networkBytes": 808366442,
+      "cacheBytes": 0,
+      "storedBytes": 808366442,
+      "opfsHits": 0,
+      "opfsBytes": 0,
+      "ramHits": 24940,
+      "ramBytes": 26141667690,
+      "ramResidentBytes": 808366442,
+      "ramPeakBytes": 808366442,
+      "ramEvictions": 0,
+      "networkMs": 3560.064999729395,
+      "networkHashCalls": 772,
+      "networkHashBytes": 808366442,
+      "networkHashMs": 308.87500035762787,
+      "policy": "parallel",
+      "prefetchIssued": 189,
+      "prefetchDemandHits": 189,
+      "prefetchErrors": 0,
+      "demandBlockReads": 25590,
+      "demandBytes": 3646341120,
+      "wireBlockBytes": 320467579,
+      "compressedBlocks": 766,
+      "packFallbacks": 0,
+      "opfsReadCalls": 1544,
+      "opfsReadBytes": 0,
+      "opfsReadMs": 969.1800000965595,
+      "opfsHashCalls": 0,
+      "opfsHashBytes": 0,
+      "opfsHashMs": 0,
+      "opfsPutCalls": 772,
+      "opfsPutMs": 12225.024999767542,
+      "opfsWriteCalls": 772,
+      "opfsWriteMs": 1661.8899995684624,
+      "opfsEntriesCalls": 416,
+      "opfsEntriesFiles": 166334,
+      "opfsEntriesMs": 5117.379999905825,
+      "pendingWrites": 0,
+      "ramBudget": 1073741824,
+      "memoryHits": 24940,
+      "memoryBytes": 26141667690,
+      "memoryResidentBytes": 808366442,
+      "memoryPeakBytes": 808366442
+    },
+    "reclaimsBeforeDesktop": [
+      [
+        80.5842,
+        50444800
+      ],
+      [
+        89.229,
+        50590064
+      ],
+      [
+        97.8866,
+        54712656
+      ],
+      [
+        101.7516,
+        50586304
+      ],
+      [
+        105.6401,
+        54043824
+      ]
+    ],
+    "cpuSamples_sec_rendererCpuSec_gpuProcessCpuSec": [
+      [
+        0.42,
+        0.941,
+        0.057
+      ],
+      [
+        5.502,
+        6.173,
+        0.082
+      ],
+      [
+        10.572,
+        12.74,
+        0.101
+      ],
+      [
+        15.654,
+        19.97,
+        0.119
+      ],
+      [
+        20.721,
+        26.687,
+        0.246
+      ],
+      [
+        25.787,
+        33.02,
+        0.262
+      ],
+      [
+        30.858,
+        39.408,
+        0.278
+      ],
+      [
+        35.962,
+        46.38,
+        0.296
+      ],
+      [
+        41.049,
+        53.239,
+        0.314
+      ],
+      [
+        46.116,
+        59.422,
+        0.331
+      ],
+      [
+        51.189,
+        65.852,
+        0.35
+      ],
+      [
+        56.27,
+        72.413,
+        0.368
+      ],
+      [
+        61.348,
+        78.76,
+        0.389
+      ],
+      [
+        66.425,
+        85.074,
+        0.408
+      ],
+      [
+        71.571,
+        91.67,
+        0.439
+      ],
+      [
+        76.954,
+        99.499,
+        0.482
+      ],
+      [
+        82.288,
+        106.032,
+        0.522
+      ],
+      [
+        87.621,
+        112.495,
+        0.561
+      ],
+      [
+        92.954,
+        118.986,
+        0.626
+      ],
+      [
+        98.288,
+        125.369,
+        0.668
+      ],
+      [
+        103.621,
+        131.719,
+        0.732
+      ],
+      [
+        108.971,
+        138.327,
+        0.792
+      ],
+      [
+        114.387,
+        145.005,
+        0.865
+      ],
+      [
+        133.527,
+        167.835,
+        1.252
+      ],
+      [
+        138.951,
+        174.547,
+        1.323
+      ],
+      [
+        144.034,
+        181.871,
+        1.381
+      ],
+      [
+        152.559,
+        192.727,
+        1.675
+      ],
+      [
+        158.735,
+        200.294,
+        2.009
+      ],
+      [
+        165.501,
+        208.391,
+        2.41
+      ],
+      [
+        172.286,
+        216.185,
+        2.817
+      ]
+    ],
+    "scroll": {
+      "seconds": 12.025110000014305,
+      "frames": 313,
+      "fps": 26.028867927164715,
+      "intervalsMs": {
+        "median": 35.405029296875,
+        "p95": 54.52001953125,
+        "maximum": 241.465087890625
+      },
+      "queueDoneMs": {
+        "median": 0.739990234375,
+        "p95": 0.81494140625,
+        "maximum": 2.235107421875
+      },
+      "firstSubmitMs": {
+        "median": 31.37008300423622,
+        "p95": 33.50007811188698,
+        "maximum": 33.50007811188698
+      },
+      "gapsOver50Ms": 21,
+      "intervals": 305
+    }
+  },
+  "solo": {
+    "chrome": "158.0.8127.108",
+    "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+    "config": {
+      "version": 1,
+      "name": "Pocket 13",
+      "imagePath": "/fixture/image.json",
+      "memoryMiB": 1536,
+      "orientation": "landscape",
+      "fps": 60
+    },
+    "native": "dotnet.native.0oect1ijwa.wasm",
+    "query": "vcpus=1&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot",
+    "milestones": {
+      "firstFrame": 67.92068999999762,
+      "desktop": 114.54686500000953,
+      "drawer": 141.32738999998568,
+      "settings": 146.8985,
+      "dismissed": 152.64965000000595
+    },
+    "workers": [
+      "podish-worker.mjs?vcpus=1&smpProfile=1&decodeCache=1&arenaReclaim=1",
+      "angle-webgpu-worker.mjs",
+      "jit-compiler-worker.mjs"
+    ],
+    "smp": [],
+    "forcedStopCode": 1,
+    "benchmarkCompleted": true,
+    "vcpus": 1,
+    "jitInstallFailures": [],
+    "bootCache": {
+      "hits": 0,
+      "misses": 772,
+      "networkBytes": 808366442,
+      "cacheBytes": 0,
+      "storedBytes": 808366442,
+      "opfsHits": 0,
+      "opfsBytes": 0,
+      "ramHits": 25218,
+      "ramBytes": 26434474346,
+      "ramResidentBytes": 808366442,
+      "ramPeakBytes": 808366442,
+      "ramEvictions": 0,
+      "networkMs": 3599.6200001835823,
+      "networkHashCalls": 772,
+      "networkHashBytes": 808366442,
+      "networkHashMs": 309.7249992489815,
+      "policy": "parallel",
+      "prefetchIssued": 186,
+      "prefetchDemandHits": 186,
+      "prefetchErrors": 0,
+      "demandBlockReads": 25879,
+      "demandBytes": 3689463808,
+      "wireBlockBytes": 320339780,
+      "compressedBlocks": 766,
+      "packFallbacks": 0,
+      "opfsReadCalls": 1544,
+      "opfsReadBytes": 0,
+      "opfsReadMs": 914.3449994623661,
+      "opfsHashCalls": 0,
+      "opfsHashBytes": 0,
+      "opfsHashMs": 0,
+      "opfsPutCalls": 772,
+      "opfsPutMs": 11842.565000087023,
+      "opfsWriteCalls": 772,
+      "opfsWriteMs": 1542.4249996244907,
+      "opfsEntriesCalls": 445,
+      "opfsEntriesFiles": 178420,
+      "opfsEntriesMs": 5535.179999917746,
+      "pendingWrites": 0,
+      "ramBudget": 1073741824,
+      "memoryHits": 25218,
+      "memoryBytes": 26434474346,
+      "memoryResidentBytes": 808366442,
+      "memoryPeakBytes": 808366442
+    },
+    "reclaimsBeforeDesktop": [],
+    "cpuSamples_sec_rendererCpuSec_gpuProcessCpuSec": [
+      [
+        0.389,
+        0.875,
+        0.052
+      ],
+      [
+        5.476,
+        5.771,
+        0.083
+      ],
+      [
+        10.541,
+        12.533,
+        0.102
+      ],
+      [
+        15.633,
+        19.329,
+        0.219
+      ],
+      [
+        20.721,
+        25.362,
+        0.238
+      ],
+      [
+        25.831,
+        31.338,
+        0.256
+      ],
+      [
+        30.905,
+        37.596,
+        0.275
+      ],
+      [
+        36.004,
+        44.13,
+        0.294
+      ],
+      [
+        41.066,
+        50.086,
+        0.313
+      ],
+      [
+        46.149,
+        55.869,
+        0.333
+      ],
+      [
+        51.243,
+        61.588,
+        0.351
+      ],
+      [
+        56.328,
+        67.424,
+        0.367
+      ],
+      [
+        61.393,
+        73.406,
+        0.384
+      ],
+      [
+        66.49,
+        79.223,
+        0.4
+      ],
+      [
+        71.768,
+        84.967,
+        0.436
+      ],
+      [
+        77.102,
+        90.659,
+        0.464
+      ],
+      [
+        82.433,
+        96.193,
+        0.494
+      ],
+      [
+        87.785,
+        102.125,
+        0.536
+      ],
+      [
+        93.135,
+        108.136,
+        0.582
+      ],
+      [
+        98.465,
+        113.878,
+        0.63
+      ],
+      [
+        103.818,
+        119.797,
+        0.672
+      ],
+      [
+        109.149,
+        125.775,
+        0.728
+      ],
+      [
+        114.516,
+        131.619,
+        0.81
+      ],
+      [
+        133.122,
+        152.147,
+        1.05
+      ],
+      [
+        138.466,
+        158.01,
+        1.118
+      ],
+      [
+        143.518,
+        163.933,
+        1.168
+      ],
+      [
+        152.057,
+        173.407,
+        1.397
+      ],
+      [
+        158.215,
+        180.345,
+        1.712
+      ],
+      [
+        165.014,
+        187.85,
+        2.131
+      ],
+      [
+        171.798,
+        194.275,
+        2.55
+      ],
+      [
+        178.731,
+        200.49,
+        2.972
+      ],
+      [
+        185.497,
+        206.601,
+        3.393
+      ],
+      [
+        198.147,
+        212.513,
+        3.763
+      ]
+    ],
+    "scroll": {
+      "seconds": 12.072139999985694,
+      "frames": 334,
+      "fps": 27.667008500596896,
+      "intervalsMs": {
+        "median": 33.7774658203125,
+        "p95": 51.8349609375,
+        "maximum": 118.7001953125
+      },
+      "queueDoneMs": {
+        "median": 0.675048828125,
+        "p95": 0.760009765625,
+        "maximum": 2.260009765625
+      },
+      "firstSubmitMs": {
+        "median": 27.564931645989418,
+        "p95": 46.12491211295128,
+        "maximum": 46.12491211295128
+      },
+      "gapsOver50Ms": 22,
+      "intervals": 326
+    },
+    "profile": {
+      "seconds": 9.0197349999547,
+      "frames": 243,
+      "fps": 26.940924539492617,
+      "intervalsMs": {
+        "median": 35.284912109375,
+        "p95": 50.2548828125,
+        "maximum": 57.449951171875
+      },
+      "queueDoneMs": {
+        "median": 0.7001953125,
+        "p95": 0.760009765625,
+        "maximum": 0.89013671875
+      },
+      "firstSubmitMs": {
+        "median": 23.625019535422325,
+        "p95": 134.08507812023163,
+        "maximum": 134.08507812023163
+      },
+      "gapsOver50Ms": 13,
+      "intervals": 237
+    },
+    "activeGlesWaits": {
+      "GlDrawElements": {
+        "count": 991,
+        "ms": 471.4350001513958
+      },
+      "GlDrawArrays": {
+        "count": 2974,
+        "ms": 86.1700002849102
+      },
+      "GlGetError": {
+        "count": 6602,
+        "ms": 83.77499797940254
+      },
+      "GlVertexAttribPointer": {
+        "count": 5289,
+        "ms": 53.51500102877617
+      },
+      "GlBindTexture": {
+        "count": 4992,
+        "ms": 48.514999747276306
+      },
+      "GlTexParameteri": {
+        "count": 4374,
+        "ms": 34.63500019907951
+      },
+      "GlUniformMatrix3fv": {
+        "count": 2797,
+        "ms": 33.41500008106232
+      },
+      "GlUseProgram": {
+        "count": 2392,
+        "ms": 28.085000336170197
+      },
+      "GlUniform4fv": {
+        "count": 2067,
+        "ms": 27.445000290870667
+      },
+      "GlBufferSubData": {
+        "count": 738,
+        "ms": 24.904999345541
+      },
+      "GlClear": {
+        "count": 491,
+        "ms": 20.21000012755394
+      },
+      "GlDeleteTextures": {
+        "count": 976,
+        "ms": 20.134999871253967
+      },
+      "20": {
+        "count": 976,
+        "ms": 17.539999961853027
+      },
+      "16": {
+        "count": 1708,
+        "ms": 16.53000110387802
+      },
+      "GlGenTextures": {
+        "count": 976,
+        "ms": 13.834999799728394
+      },
+      "GlBindBuffer": {
+        "count": 990,
+        "ms": 12.704999506473541
+      },
+      "14": {
+        "count": 976,
+        "ms": 10.880000293254852
+      },
+      "GlBufferData": {
+        "count": 738,
+        "ms": 10.440000236034393
+      },
+      "GlGetIntegerv": {
+        "count": 991,
+        "ms": 10.42499977350235
+      },
+      "GlBindFramebuffer": {
+        "count": 735,
+        "ms": 9.714999407529831
+      },
+      "GlDeleteFramebuffers": {
+        "count": 243,
+        "ms": 4.724999874830246
+      },
+      "GlEnableVertexAttribArray": {
+        "count": 426,
+        "ms": 4.574999839067459
+      },
+      "GlDisableVertexAttribArray": {
+        "count": 426,
+        "ms": 4.124999761581421
+      },
+      "GlGenFramebuffers": {
+        "count": 244,
+        "ms": 3.6049997806549072
+      },
+      "GlFramebufferTexture2D": {
+        "count": 244,
+        "ms": 3.5999997556209564
+      },
+      "GlCheckFramebufferStatus": {
+        "count": 244,
+        "ms": 3.2450000643730164
+      },
+      "GlFlush": {
+        "count": 243,
+        "ms": 2.819999933242798
+      },
+      "GlActiveTexture": {
+        "count": 243,
+        "ms": 2.604999840259552
+      },
+      "GlBindSampler": {
+        "count": 243,
+        "ms": 2.410000056028366
+      }
+    },
+    "activeGlesCalls": {
+      "GlDrawElements": {
+        "count": 991,
+        "ms": 464.2549999654293
+      },
+      "GlDrawArrays": {
+        "count": 2974,
+        "ms": 64.60500058531761
+      },
+      "GlGetError": {
+        "count": 6601,
+        "ms": 25.914999812841415
+      },
+      "GlBufferSubData": {
+        "count": 738,
+        "ms": 16.344999939203262
+      },
+      "GlClear": {
+        "count": 491,
+        "ms": 16.249999821186066
+      },
+      "GlVertexAttribPointer": {
+        "count": 5289,
+        "ms": 15.990000516176224
+      },
+      "GlBindTexture": {
+        "count": 4992,
+        "ms": 12.605000048875809
+      },
+      "20": {
+        "count": 976,
+        "ms": 9.805000007152557
+      },
+      "GlUniformMatrix3fv": {
+        "count": 2797,
+        "ms": 8.389999777078629
+      },
+      "GlDeleteTextures": {
+        "count": 976,
+        "ms": 8.370000153779984
+      },
+      "GlTexParameteri": {
+        "count": 4374,
+        "ms": 8.349999725818634
+      },
+      "GlUseProgram": {
+        "count": 2392,
+        "ms": 8.215000629425049
+      },
+      "GlUniform4fv": {
+        "count": 2067,
+        "ms": 6.8950004279613495
+      },
+      "16": {
+        "count": 1708,
+        "ms": 5.5700006783008575
+      },
+      "GlBufferData": {
+        "count": 738,
+        "ms": 4.440000981092453
+      },
+      "GlGenTextures": {
+        "count": 976,
+        "ms": 4.21000012755394
+      },
+      "GlBindFramebuffer": {
+        "count": 735,
+        "ms": 3.374999761581421
+      },
+      "14": {
+        "count": 976,
+        "ms": 3.325000286102295
+      },
+      "GlBindBuffer": {
+        "count": 990,
+        "ms": 2.9949997067451477
+      },
+      "GlGetIntegerv": {
+        "count": 991,
+        "ms": 2.3850000500679016
+      },
+      "GlDeleteFramebuffers": {
+        "count": 243,
+        "ms": 2.0349997878074646
+      },
+      "GlFramebufferTexture2D": {
+        "count": 244,
+        "ms": 1.7850001156330109
+      },
+      "GlCheckFramebufferStatus": {
+        "count": 244,
+        "ms": 1.5450001060962677
+      },
+      "GlDisableVertexAttribArray": {
+        "count": 426,
+        "ms": 1.1499996781349182
+      },
+      "GlGenFramebuffers": {
+        "count": 244,
+        "ms": 1.109999805688858
+      },
+      "GlEnableVertexAttribArray": {
+        "count": 426,
+        "ms": 1.1000000536441803
+      },
+      "GlActiveTexture": {
+        "count": 243,
+        "ms": 0.7949999570846558
+      },
+      "GlBindSampler": {
+        "count": 243,
+        "ms": 0.7700001299381256
+      },
+      "GlFlush": {
+        "count": 243,
+        "ms": 0.7649999856948853
+      }
+    },
+    "scrollProfile": {
+      "samples": 9251,
+      "wall_us": 13610571,
+      "categories": [
+        {
+          "category": "generated guest Wasm JIT",
+          "ms": 3490.673,
+          "wall_percent": 25.64677852237059,
+          "work_percent": 29.97424600968574
+        },
+        {
+          "category": "IRQ wait",
+          "ms": 1901.009,
+          "wall_percent": 13.967150974048039,
+          "work_percent": null
+        },
+        {
+          "category": "threaded interpreter handlers",
+          "ms": 1848.713,
+          "wall_percent": 13.5829202169402,
+          "work_percent": 15.874812181864113
+        },
+        {
+          "category": "JS host/interop",
+          "ms": 1688.15,
+          "wall_percent": 12.403226874170084,
+          "work_percent": 14.49606520039287
+        },
+        {
+          "category": "linked guest Wasm blocks",
+          "ms": 1274.097,
+          "wall_percent": 9.361084116162356,
+          "work_percent": 10.940611428857006
+        },
+        {
+          "category": "CoreCLR R2R managed (stripped)",
+          "ms": 1065.272,
+          "wall_percent": 7.826798743417892,
+          "work_percent": 9.147440907592877
+        },
+        {
+          "category": "other guest native CPU/MMU",
+          "ms": 533.078,
+          "wall_percent": 3.9166468475128635,
+          "work_percent": 4.577515887151634
+        },
+        {
+          "category": "guest outer dispatch/run",
+          "ms": 501.964,
+          "wall_percent": 3.6880451231619893,
+          "work_percent": 4.310341422415074
+        },
+        {
+          "category": "other native runtime",
+          "ms": 415.377,
+          "wall_percent": 3.051870490958829,
+          "work_percent": 3.5668228976948666
+        },
+        {
+          "category": "guest decode/cache lookup",
+          "ms": 348.626,
+          "wall_percent": 2.5614355194943697,
+          "work_percent": 2.993635178480683
+        },
+        {
+          "category": "other/unattributed",
+          "ms": 200.618,
+          "wall_percent": 1.4739866534622243,
+          "work_percent": 1.7226973955942404
+        },
+        {
+          "category": "guest branch/link dispatch",
+          "ms": 194.568,
+          "wall_percent": 1.4295359099923142,
+          "work_percent": 1.6707463281758375
+        },
+        {
+          "category": "idle/unattributed",
+          "ms": 63.988,
+          "wall_percent": 0.4701345740748129,
+          "work_percent": null
+        },
+        {
+          "category": "CoreCLR GC",
+          "ms": 56.108,
+          "wall_percent": 0.4122383991090455,
+          "work_percent": 0.48179677532425624
+        },
+        {
+          "category": "V8 GC",
+          "ms": 15.978,
+          "wall_percent": 0.11739404614251672,
+          "work_percent": 0.13720233970433746
+        },
+        {
+          "category": "JIT builder/cache",
+          "ms": 12.352,
+          "wall_percent": 0.09075298898187299,
+          "work_percent": 0.10606604706646491
+        }
+      ],
+      "topLeaves": [
+        {
+          "name": "X86_BrowserIrqWait",
+          "wall_percent": 13.967150974048039
+        },
+        {
+          "name": "waitForSharedStatus interrupt-controller.mjs",
+          "wall_percent": 10.413435262929086
+        },
+        {
+          "name": "fiberish::aarch64::Run(fiberish::aarch64::State&, fiberish::aarch64::Memory const&, unsigned long long, fiberish::aarch64::Profile const&, fiberish::aarch64::Bu",
+          "wall_percent": 2.487933827317017
+        },
+        {
+          "name": "fiberish::RunArmEngine(fiberish::EmuState&, unsigned long long, unsigned long long, bool, bool, bool)",
+          "wall_percent": 1.178150424401739
+        },
+        {
+          "name": "fiberish::aarch64::detail::FPArithmetic(fiberish::aarch64::State&, unsigned int, fiberish::aarch64::detail::FPOp, unsigned long long, unsigned long long, unsign",
+          "wall_percent": 1.0360476426742127
+        },
+        {
+          "name": "fiberish::aarch64::detail::ArmWasmJitBranchIndirect(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)",
+          "wall_percent": 1.0180836645281084
+        },
+        {
+          "name": "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::LoadStoreLogic<(fiberish::aarch64::Kind)21, 64u, ",
+          "wall_percent": 0.9999066167025615
+        },
+        {
+          "name": "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::IntegerLogic<(fiberish::aarch64::Kind)17, 0u, -1,",
+          "wall_percent": 0.8375916043492958
+        }
+      ]
+    }
+  }
+}

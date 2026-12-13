@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
+import {setImmediate} from 'node:timers'
 import {imageCacheOptions, OpfsImageStore, PreparedImageCache} from '../src/image-cache.js'
 
 const MiB = 1024 * 1024
@@ -246,14 +247,14 @@ test('concurrent OPFS publications and tabs enforce their budget under lock', as
     const desc = bytes.map(descriptor)
     const tab1 = new OpfsImageStore(directory, locks, 24)
     assert.deepEqual(await Promise.all(desc.slice(0, 3).map((d, i) => tab1.put(d, bytes[i]))), [true, true, true])
-    assert.equal(tab1.metrics.opfsEntriesCalls, 3)
+    assert.equal(tab1.metrics.opfsEntriesCalls, 1)
     assert.equal(directory.size, 24)
 
     const tab2 = new OpfsImageStore(directory, locks, 16)
     assert.equal(await tab2.put(desc[3], bytes[3]), true)
     assert.equal(directory.size, 16)
     assert.equal(await tab1.put(desc[4], bytes[4]), true)
-    assert.equal(tab1.metrics.opfsEntriesCalls, 4)
+    assert.equal(tab1.metrics.opfsEntriesCalls, 2)
     assert.equal(directory.size, 24)
     assert.ok(await tab1.get(desc[4]))
 })
@@ -303,4 +304,42 @@ test('OPFS writes respect protected hashes, quota failure and failed inventory a
     directory.getFileFailure = desc[1].sha256
     assert.equal(await store.put(desc[2], bytes[2]), false)
     assert.equal(directory.size, 8)
+})
+
+test('parallel demand can consume verified bytes before close, preload waits for publication', async () => {
+    const directory = new MemoryDirectory()
+    const store = new OpfsImageStore(directory, new MemoryLocks(), 4 * MiB)
+    const {cache, requests} = fixture({store, blocks: [new Uint8Array(MiB).fill(11)]})
+    let finish
+    directory.closeGate = new Promise(resolve => { finish = resolve })
+    const response = await cache.response(blobUrl, {start: 0, length: 4})
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array(4).fill(11))
+    assert.equal(cache.stats.pendingWrites, 1)
+    assert.equal(cache.stats.storedBytes, 0)
+    const preload = cache.preload()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(directory.size, 0)
+    finish()
+    await preload
+    assert.equal(directory.size, MiB)
+    assert.equal(cache.stats.pendingWrites, 0)
+    assert.equal(cache.stats.storedBytes, MiB)
+    assert.deepEqual(requests, [0])
+})
+
+test('OPFS batches yield the lock and recheck protected entries on quota pressure', async () => {
+    const directory = new MemoryDirectory()
+    const locks = new MemoryLocks()
+    const store = new OpfsImageStore(directory, locks, 256)
+    const bytes = Array.from({length: 10}, (_, i) => new Uint8Array(8).fill(i))
+    directory.quota = 8
+    const protectedHashes = new Set([descriptor(bytes[0]).sha256])
+    assert.deepEqual(await Promise.all(bytes.slice(0, 2).map(b =>
+        store.put(descriptor(b), b, {protectedHashes}))), [true, false])
+    assert.ok(await store.get(descriptor(bytes[0])))
+    directory.quota = Infinity
+    const before = store.metrics.opfsEntriesCalls
+    assert.ok((await Promise.all(bytes.slice(1).map(b => store.put(descriptor(b), b)))).every(Boolean))
+    assert.equal(store.metrics.opfsEntriesCalls - before, 2)
+    assert.equal(directory.size, 80)
 })

@@ -110,3 +110,40 @@ test('generic GLES shares the bounded caller view and allocates only a command h
         delete globalThis.self;
     }
 });
+
+test('synchronous scalar GLES reuses one reply per worker and resets status between calls', async () => {
+    const args = new Uint32Array(GlesWords).fill(0xffffffff);
+    const commands = [];
+    globalThis.self = { crossOriginIsolated: true };
+    globalThis.Worker = class {
+        postMessage(message) {
+            if (message.prepare) {
+                this.slot = structuredClone(message.scalar);
+                commands.push(this.slot);
+                this.onmessage({ data: { ready: true, scalarReady: true } });
+                return;
+            }
+            assert.equal(message, GlesOp.GlGetError);
+            assert.equal(Atomics.load(this.slot, 0), 0);
+            assert.deepEqual(new Uint32Array(this.slot.buffer, 8, GlesWords), args);
+            assert.deepEqual([...this.slot.slice(-3)], [4, 5, 6]);
+            this.slot[1] = args[0];
+            Atomics.store(this.slot, 0, ProbeStatus.Complete);
+        }
+        terminate() {}
+    };
+    try {
+        for (let i = 0; i < 2; i++) {
+            assert.equal(await prepareAngleWebGpuProbe({}), true);
+            for (const value of [77, 0, 0xffffffff]) {
+                args[0] = value;
+                assert.equal(commandAngleGles(GlesOp.GlGetError, 4, 5, 6, args, new Uint8Array()), value | 0);
+            }
+        }
+        assert.equal(commands.length, 2);
+        assert.notEqual(commands[0].buffer, commands[1].buffer);
+    } finally {
+        delete globalThis.Worker;
+        delete globalThis.self;
+    }
+});

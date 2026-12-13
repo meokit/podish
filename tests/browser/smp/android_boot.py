@@ -19,9 +19,10 @@ display = runpy.run_path(str(HERE.parent / 'android-software-display.py'))
 ROOT = display['ROOT']
 
 
-def run(pw, site, image, out, cpus, timeout, cache_trace=False, module_cache=True, decode_cache=False,
-        arena_reclaim=False, worker_block_cache=True):
-    out.mkdir(parents=True)
+def probe_server(site, image, page, scripts=None):
+    resources = {'/probe': ('text/html; charset=utf-8', page)}
+    for path, source in (scripts or {}).items():
+        resources[path] = ('text/javascript', source)
     routes = display['StaticRoutes']([('/fixture/', image), ('/spec/android/', ROOT / 'spec/android'),
                                      ('/src/', ROOT / 'Podish.Browser/frontend/src'), ('/public/', site)])
 
@@ -30,14 +31,16 @@ def run(pw, site, image, out, cpus, timeout, cache_trace=False, module_cache=Tru
             return routes.translate(self, path)
 
         def do_GET(self):
-            if urlsplit(self.path).path != '/probe':
+            path = urlsplit(self.path).path
+            if path not in resources:
                 try:
                     return super().do_GET()
                 except (ConnectionResetError, BrokenPipeError):
                     return
-            body = display['PAGE'].encode()
+            content_type, text = resources[path]
+            body = text.encode()
             self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -48,13 +51,19 @@ def run(pw, site, image, out, cpus, timeout, cache_trace=False, module_cache=Tru
     class Server(display['ThreadingHTTPServer']):
         request_queue_size = 128
 
+    return Server(('127.0.0.1', 0), functools.partial(Handler, directory=str(site)))
+
+
+def run(pw, site, image, out, cpus, timeout, cache_trace=False, module_cache=True, decode_cache=False,
+        arena_reclaim=False, worker_block_cache=True):
+    out.mkdir(parents=True)
     config = dict(json.loads((ROOT / 'spec/android/device-v1.json').read_text())['defaults'],
                   imagePath='/fixture/image.json')
     native = next((site / '_framework').glob('dotnet.native.*.wasm'))
     result = dict(vcpus=cpus, workerBlockCache=worker_block_cache, moduleCache=module_cache, decodeCache=decode_cache,
                   arenaReclaim=arena_reclaim, native=native.name, config=config, workers=[], smp=[], errors=[],
                   image=hashlib.sha256((image / 'image.json').read_bytes()).hexdigest(), samples=[])
-    with Server(('127.0.0.1', 0), functools.partial(Handler, directory=str(site))) as server:
+    with probe_server(site, image, display['PAGE']) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         host = f'http://127.0.0.1:{server.server_port}'
         browser = pw.chromium.launch(channel='chrome')
@@ -151,12 +160,21 @@ def check_worker_cache(result):
     print('Worker block installs', dict(hits))
 
 
-if __name__ == '__main__':
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('site', type=Path)
     parser.add_argument('image', type=Path)
     parser.add_argument('out', type=Path)
-    parser.add_argument('--vcpus', type=int, choices=range(1, 5), required=True)
+    default_cpus = json.loads((ROOT / 'spec/android/device-v1.json').read_text())['browser']['vcpus']
+    parser.add_argument('--vcpus', type=int, choices=range(1, 5), default=default_cpus)
+    parser.add_argument('--optimized', action='store_true',
+                        help='Require WebGPU and enable SMP caches, arena reclaim and parallel image I/O')
+    parser.add_argument('--settings', action='store_true',
+                        help='Include Settings scrolls after optimized boot (Pocket 13 landscape)')
+    parser.add_argument('--boot-log', action='store_true',
+                        help='Enable verbose guest logging for the init sys.boot_completed event (diagnostic)')
+    parser.add_argument('--cpu-profile', choices=('boot', 'scroll', 'both'),
+                        help='Sample the owner Worker at 10–30s or in extra Settings drags with GLES timing')
     parser.add_argument('--cache-trace', action='store_true', help='Capture cache.bin from a --boot-profile publish')
     parser.add_argument('--no-module-cache', action='store_true', help='Disable local module reuse for comparison')
     parser.add_argument('--decode-cache', action='store_true', help='Enable shared decode templates')
@@ -167,8 +185,23 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.check_worker_cache and args.vcpus < 2:
         parser.error('--check-worker-cache requires at least two vCPUs')
+    if args.cpu_profile in ('scroll', 'both') and not args.settings:
+        parser.error('Scroll profiling requires --settings')
+    if args.settings or args.optimized:
+        if args.cache_trace or args.no_module_cache or args.no_worker_block_cache:
+            parser.error('Optimized mode requires release caches and is incompatible with cache tracing')
+        from android_settings import benchmark
+        with sync_playwright() as pw:
+            benchmark(pw, args)
+        return
+    if args.cpu_profile or args.boot_log:
+        parser.error('--cpu-profile and --boot-log require --optimized or --settings')
     with sync_playwright() as pw:
         result = run(pw, args.site.resolve(), args.image.resolve(), args.out, args.vcpus, args.timeout, args.cache_trace,
                      not args.no_module_cache, args.decode_cache, args.arena_reclaim, not args.no_worker_block_cache)
     if args.check_worker_cache:
         check_worker_cache(result)
+
+
+if __name__ == '__main__':
+    main()

@@ -7,6 +7,7 @@ const BLOCK_SIZE = 1024 * 1024
 const MAX_METADATA = 64 * 1024 * 1024
 const DEFAULT_RAM_BUDGET = 128 * 1024 * 1024
 const OPFS_METADATA_CONCURRENCY = 32
+const OPFS_BATCH_SIZE = 8
 const MAX_PREFETCH = 3
 const MAX_PROFILE_BLOCKS = 128
 const PROFILE_LOOKAHEAD = 8
@@ -215,59 +216,99 @@ export class OpfsImageStore {
         }
     }
 
+    #batch = null
+
     async put(descriptor, bytes, {protectedHashes = new Set()} = {}) {
-        if (descriptor.size > this.budget) return false
+        if (descriptor.size > this.budget || descriptor.size !== bytes.byteLength) return false
         const start = performance.now()
         this.metrics.opfsPutCalls++
         try {
-            return await this.locks.request(CACHE_LOCK, async () => {
-                if (await this.get(descriptor)) return true
-                const remove = async name => {
-                    try {
-                        await this.directory.removeEntry(name)
-                    } catch (error) {
-                        if (error.name !== 'NotFoundError') throw error
-                    }
-                }
-                await remove(descriptor.sha256)
-                const entries = await this.entries({strict: true})
-                let total = entries.reduce((sum, entry) => sum + entry.size, 0)
-                const candidates = entries.filter(entry => !protectedHashes.has(entry.name))
-                    .sort((a, b) => a.timestamp - b.timestamp)
-                const evictOldest = async () => {
-                    const victim = candidates.shift()
-                    if (!victim) return false
-                    await remove(victim.name)
-                    total -= victim.size
-                    return true
-                }
-
-                while (total + descriptor.size > this.budget) {
-                    if (!await evictOldest()) return false
-                }
-                for (;;) {
-                    let stream
-                    const writeStart = performance.now()
-                    try {
-                        const handle = await this.directory.getFileHandle(descriptor.sha256, {create: true})
-                        stream = await handle.createWritable()
-                        await stream.write(bytes)
-                        await stream.close()
-                        return true
-                    } catch (error) {
-                        await stream?.abort().catch(() => {})
-                        await remove(descriptor.sha256)
-                        if (error.name !== 'QuotaExceededError' || !await evictOldest()) return false
-                    } finally {
-                        this.metrics.opfsWriteCalls++
-                        this.metrics.opfsWriteMs += performance.now() - writeStart
-                    }
+            return await new Promise(resolve => {
+                const job = {descriptor, bytes, protectedHashes, resolve}
+                if (this.#batch && this.#batch.length < OPFS_BATCH_SIZE) {
+                    this.#batch.push(job)
+                } else {
+                    this.#batch = [job]
+                    void this.#publish(this.#batch)
                 }
             })
-        } catch {
-            return false
         } finally {
             this.metrics.opfsPutMs += performance.now() - start
+        }
+    }
+
+    async #publish(batch) {
+        try {
+            await this.locks.request(CACHE_LOCK, async () => {
+                // Only reuse space accounting inside this exclusive lock. Admit
+                // arrivals during I/O, but never wait for more work under lock.
+                let free = 0
+                for (const job of batch) {
+                    try {
+                        const remaining = await this.#write(job, free)
+                        job.resolve(remaining !== null)
+                        free = remaining ?? 0
+                    } catch {
+                        free = 0
+                        job.resolve(false)
+                    }
+                }
+                if (this.#batch === batch) this.#batch = null
+            })
+        } catch {
+            if (this.#batch === batch) this.#batch = null
+            for (const job of batch) job.resolve(false)
+        }
+    }
+
+    async #write({descriptor, bytes, protectedHashes}, free) {
+        if (await this.get(descriptor)) return free
+        const remove = async name => {
+            try {
+                await this.directory.removeEntry(name)
+            } catch (error) {
+                if (error.name !== 'NotFoundError') throw error
+            }
+        }
+        // Removing a corrupt object can only increase our lower bound on free
+        // space. Re-inventory for eviction to include earlier writes in this batch.
+        await remove(descriptor.sha256)
+        let candidates
+        const inventory = async () => {
+            const entries = await this.entries({strict: true})
+            free = this.budget - entries.reduce((sum, entry) => sum + entry.size, 0)
+            candidates = entries.filter(entry => !protectedHashes.has(entry.name))
+                .sort((a, b) => a.timestamp - b.timestamp)
+        }
+        const evictOldest = async () => {
+            if (!candidates) await inventory()
+            const victim = candidates.shift()
+            if (!victim) return false
+            await remove(victim.name)
+            free += victim.size
+            return true
+        }
+        if (free < descriptor.size) await inventory()
+        while (free < descriptor.size) {
+            if (!await evictOldest()) return null
+        }
+        for (;;) {
+            let stream
+            const writeStart = performance.now()
+            try {
+                const handle = await this.directory.getFileHandle(descriptor.sha256, {create: true})
+                stream = await handle.createWritable()
+                await stream.write(bytes)
+                await stream.close()
+                return free - descriptor.size
+            } catch (error) {
+                await stream?.abort().catch(() => {})
+                await remove(descriptor.sha256)
+                if (error.name !== 'QuotaExceededError' || !await evictOldest()) return null
+            } finally {
+                this.metrics.opfsWriteCalls++
+                this.metrics.opfsWriteMs += performance.now() - writeStart
+            }
         }
     }
 }
@@ -276,6 +317,7 @@ export class PreparedImageCache {
     #ram = new Map()
     #inFlight = new Map()
     #disposed = false
+    #pendingWrites = new Map()
     #onAbort = () => this.dispose()
 
     constructor(imageUrl, {
@@ -321,7 +363,7 @@ export class PreparedImageCache {
 
     get stats() {
         return {
-            ...this.counters, ...this.store?.metrics, ramBudget: this.ramBudget,
+            ...this.counters, ...this.store?.metrics, pendingWrites: this.#pendingWrites.size, ramBudget: this.ramBudget,
             memoryHits: this.counters.ramHits, memoryBytes: this.counters.ramBytes,
             memoryResidentBytes: this.counters.ramResidentBytes, memoryPeakBytes: this.counters.ramPeakBytes,
         }
@@ -454,7 +496,7 @@ export class PreparedImageCache {
         this.pumpProfile()
     }
 
-    async #lookup(descriptor, readNetwork, {required = false, protectedHashes} = {}) {
+    async #lookup(descriptor, readNetwork, {required = false, protectedHashes, deferWrite = false} = {}) {
         abortIfNeeded(this.signal)
         assert(!this.#disposed, 'session disposed')
         const key = cacheKey(descriptor)
@@ -478,6 +520,10 @@ export class PreparedImageCache {
         let promise = this.#inFlight.get(flightKey)
         if (!promise) {
             promise = (async () => {
+                // A required read or an LRU miss may race a previous deferred
+                // write. Let it settle, then verify the actual file as usual.
+                const writing = this.#pendingWrites.get(key)
+                if (writing) await writing
                 let bytes = await this.store?.get(descriptor)
                 if (bytes) {
                     this.counters.hits++
@@ -497,9 +543,21 @@ export class PreparedImageCache {
                 assert(await verify(bytes, descriptor, this.counters, 'network'), 'content digest or size mismatch')
                 this.counters.networkBytes += bytes.length
                 abortIfNeeded(this.signal)
-                const persisted = await this.store?.put(descriptor, bytes, {protectedHashes}) ?? false
-                if (persisted) this.counters.storedBytes += bytes.length
-                return {bytes, persisted}
+                if (!this.store) return {bytes, persisted: false}
+                const publish = async () => {
+                    const persisted = await this.store.put(descriptor, bytes, {protectedHashes})
+                    if (persisted) this.counters.storedBytes += bytes.length
+                    return persisted
+                }
+                // Serve verified TAR bytes while OPFS publishes them. Bound
+                // retained buffers and backpressure demand when storage lags.
+                if (deferWrite && this.parallel && !required && bytes.length <= this.ramBudget &&
+                    this.#pendingWrites.size < OPFS_BATCH_SIZE) {
+                    this.#pendingWrites.set(key, publish().catch(() => false)
+                        .finally(() => this.#pendingWrites.delete(key)))
+                    return {bytes, persisted: false}
+                }
+                return {bytes, persisted: await publish()}
             })().finally(() => this.#inFlight.delete(flightKey))
             this.#inFlight.set(flightKey, promise)
         }
@@ -601,7 +659,7 @@ export class PreparedImageCache {
     prefetchBlock(url, block) {
         const blob = this.blobs.get(url)
         if (block < 0 || block >= blob.blocks.length) return false
-        return this.prefetch(this.blockDescriptor(blob, block), () => this.#getBlock(url, block))
+        return this.prefetch(this.blockDescriptor(blob, block), () => this.#getBlock(url, block, {deferWrite: true}))
     }
 
     pumpProfile() {
@@ -689,7 +747,7 @@ export class PreparedImageCache {
                 const skip = offset - index * BLOCK_SIZE
                 if (index !== lastIndex) {
                     cache.noteDemand(url, index)
-                    const pending = cache.#getBlock(url, index)
+                    const pending = cache.#getBlock(url, index, {deferWrite: true})
                     cache.pumpProfile()
                     if (cache.parallel) {
                         const last = Math.min(Math.floor((end - 1) / BLOCK_SIZE), index + MAX_PREFETCH)

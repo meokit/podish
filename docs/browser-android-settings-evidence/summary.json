@@ -1,0 +1,1545 @@
+{
+  "revision": "b4af05e9",
+  "environment": "Apple M5 Max, 64 GiB, macOS arm64, headless Chrome, WebGPU Metal",
+  "sha256": {
+    "image/image-cache.json": "0e77281c2e9f8debf3c24072a7d9435984e8a02b2c9e1c7f5794ec773e5255df",
+    "angle-webgpu/angle-webgpu.wasm": "a9b1c9e14ebb371a704221014f7cdce0a936eec62d1fdd67ed680f0423dcfabb",
+    "native.symbols": "1fc54f3bb9e04e9b76f31a36cbed24f51bbfa154b8e75ba28b0a386a141f7a4b",
+    "site/wwwroot/_framework/dotnet.native.aaou09tzij.wasm": "722aab3cb8af197f630939bee93ec12ae0317d4f9b4c588016ed3a114c266ae4"
+  },
+  "cold1": {
+    "chrome": "158.0.8127.108",
+    "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+    "config": {
+      "version": 1,
+      "name": "Pocket 13",
+      "imagePath": "/fixture/image.json",
+      "memoryMiB": 1536,
+      "orientation": "landscape",
+      "fps": 60
+    },
+    "native": "dotnet.native.aaou09tzij.wasm",
+    "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot",
+    "milestones": {
+      "firstFrame": 72.94549000000954,
+      "desktop": 120.24779000002145,
+      "drawer": 152.4435150000155,
+      "settings": 157.9973300000131
+    },
+    "workers": [
+      "podish-worker.mjs?vcpus=2&smpProfile=1&decodeCache=1&arenaReclaim=1",
+      "dotnet.native.eed0xec781.js",
+      "angle-webgpu-worker.mjs",
+      "jit-compiler-worker.mjs"
+    ],
+    "smp": [
+      "[browser-smp] lane=1 jit_installed",
+      "[browser-smp] lane=0 jit_installed",
+      "[browser-smp] lane=1 jit_peer_reused",
+      "[browser-smp] lane=0 jit_peer_reused",
+      "[browser-smp] lane=0 linked_lookups=1728208 linked_installs=379656",
+      "[browser-smp] lane=1 linked_lookups=1763740 linked_installs=382396",
+      "[browser-smp] lane=0 template_lookups=1728214 template_local=153299 template_peer=387197",
+      "[browser-smp] lane=1 template_lookups=1763742 template_local=152082 template_peer=368846",
+      "[browser-smp] repeated=752450 migrations=92124 compiles=6947 peer_reuses=3686 local_reuses=6521 evictions=11840 solo_dispatches=199608"
+    ],
+    "jitInstallFailures": [],
+    "bootCache": {
+      "hits": 0,
+      "misses": 770,
+      "networkBytes": 806269290,
+      "cacheBytes": 0,
+      "storedBytes": 806269290,
+      "opfsHits": 0,
+      "opfsBytes": 0,
+      "ramHits": 24972,
+      "ramBytes": 26176958826,
+      "ramResidentBytes": 806269290,
+      "ramPeakBytes": 806269290,
+      "ramEvictions": 0,
+      "networkMs": 3372.269999563694,
+      "networkHashCalls": 770,
+      "networkHashBytes": 806269290,
+      "networkHashMs": 308.2750004529953,
+      "policy": "parallel",
+      "prefetchIssued": 200,
+      "prefetchDemandHits": 200,
+      "prefetchErrors": 0,
+      "demandBlockReads": 25664,
+      "demandBytes": 3674652672,
+      "wireBlockBytes": 318443297,
+      "compressedBlocks": 764,
+      "packFallbacks": 0,
+      "opfsReadCalls": 1540,
+      "opfsReadBytes": 0,
+      "opfsReadMs": 725.2149999141693,
+      "opfsHashCalls": 0,
+      "opfsHashBytes": 0,
+      "opfsHashMs": 0,
+      "opfsPutCalls": 770,
+      "opfsPutMs": 14888.58500033617,
+      "opfsWriteCalls": 770,
+      "opfsWriteMs": 1387.080000013113,
+      "opfsEntriesCalls": 771,
+      "opfsEntriesFiles": 296065,
+      "opfsEntriesMs": 8644.139999955893,
+      "ramBudget": 1073741824,
+      "memoryHits": 24972,
+      "memoryBytes": 26176958826,
+      "memoryResidentBytes": 806269290,
+      "memoryPeakBytes": 806269290
+    },
+    "reclaimsBeforeDesktop": [
+      [
+        77.4903,
+        50670224
+      ],
+      [
+        99.5973,
+        50490816
+      ],
+      [
+        104.8802,
+        57203472
+      ],
+      [
+        109.0349,
+        50952928
+      ],
+      [
+        114.3966,
+        55428608
+      ],
+      [
+        119.0991,
+        51439184
+      ]
+    ],
+    "cpuSamples_sec_rendererCpuSec_gpuProcessCpuSec": [
+      [
+        0.426,
+        0.923,
+        0.054
+      ],
+      [
+        5.51,
+        6.321,
+        0.079
+      ],
+      [
+        10.591,
+        13.229,
+        0.1
+      ],
+      [
+        15.662,
+        20.607,
+        0.222
+      ],
+      [
+        20.73,
+        27.915,
+        0.241
+      ],
+      [
+        25.803,
+        34.724,
+        0.258
+      ],
+      [
+        30.907,
+        41.012,
+        0.275
+      ],
+      [
+        35.999,
+        47.67,
+        0.293
+      ],
+      [
+        41.15,
+        54.705,
+        0.312
+      ],
+      [
+        46.215,
+        60.975,
+        0.331
+      ],
+      [
+        51.299,
+        67.462,
+        0.349
+      ],
+      [
+        56.443,
+        74.195,
+        0.367
+      ],
+      [
+        61.518,
+        80.483,
+        0.386
+      ],
+      [
+        66.596,
+        87.17,
+        0.405
+      ],
+      [
+        71.671,
+        93.72,
+        0.423
+      ],
+      [
+        76.952,
+        100.79,
+        0.47
+      ],
+      [
+        82.285,
+        108.739,
+        0.512
+      ],
+      [
+        87.617,
+        115.58,
+        0.553
+      ],
+      [
+        92.949,
+        122.011,
+        0.594
+      ],
+      [
+        98.298,
+        128.675,
+        0.655
+      ],
+      [
+        103.65,
+        134.878,
+        0.699
+      ],
+      [
+        108.982,
+        141.327,
+        0.759
+      ],
+      [
+        114.346,
+        147.827,
+        0.84
+      ],
+      [
+        119.681,
+        154.503,
+        0.922
+      ],
+      [
+        132.822,
+        170.674,
+        1.226
+      ],
+      [
+        138.217,
+        177.108,
+        1.306
+      ],
+      [
+        143.583,
+        183.325,
+        1.346
+      ],
+      [
+        149.05,
+        190.43,
+        1.391
+      ],
+      [
+        154.055,
+        197.394,
+        1.442
+      ],
+      [
+        163.313,
+        208.818,
+        1.746
+      ],
+      [
+        170.077,
+        217.108,
+        2.054
+      ],
+      [
+        176.862,
+        224.662,
+        2.475
+      ],
+      [
+        183.648,
+        232.145,
+        2.894
+      ]
+    ],
+    "scroll": {
+      "seconds": 12.035629999995232,
+      "frames": 325,
+      "fps": 27.003156461284433,
+      "intervalsMs": {
+        "median": 35.3798828125,
+        "p95": 50.0849609375,
+        "maximum": 113.27978515625
+      },
+      "queueDoneMs": {
+        "median": 0.719970703125,
+        "p95": 0.824951171875,
+        "maximum": 1.72509765625
+      },
+      "firstSubmitMs": {
+        "median": 28.904838860034943,
+        "p95": 137.42992186546326,
+        "maximum": 137.42992186546326
+      },
+      "gapsOver50Ms": 16,
+      "intervals": 317
+    }
+  },
+  "cold2": {
+    "chrome": "158.0.8127.108",
+    "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+    "config": {
+      "version": 1,
+      "name": "Pocket 13",
+      "imagePath": "/fixture/image.json",
+      "memoryMiB": 1536,
+      "orientation": "landscape",
+      "fps": 60
+    },
+    "native": "dotnet.native.aaou09tzij.wasm",
+    "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot",
+    "milestones": {
+      "firstFrame": 72.58090999999642,
+      "desktop": 124.14856000000239
+    },
+    "workers": [
+      "podish-worker.mjs?vcpus=2&smpProfile=1&decodeCache=1&arenaReclaim=1",
+      "dotnet.native.eed0xec781.js",
+      "angle-webgpu-worker.mjs",
+      "jit-compiler-worker.mjs"
+    ],
+    "smp": [
+      "[browser-smp] lane=1 jit_installed",
+      "[browser-smp] lane=0 jit_installed",
+      "[browser-smp] lane=1 jit_peer_reused",
+      "[browser-smp] lane=0 jit_peer_reused"
+    ],
+    "jitInstallFailures": [],
+    "bootCache": {
+      "hits": 0,
+      "misses": 779,
+      "networkBytes": 815706474,
+      "cacheBytes": 0,
+      "storedBytes": 815706474,
+      "opfsHits": 0,
+      "opfsBytes": 0,
+      "ramHits": 25193,
+      "ramBytes": 26407825770,
+      "ramResidentBytes": 815706474,
+      "ramPeakBytes": 815706474,
+      "ramEvictions": 0,
+      "networkMs": 3432.284999728203,
+      "networkHashCalls": 779,
+      "networkHashBytes": 815706474,
+      "networkHashMs": 313.06000050902367,
+      "policy": "parallel",
+      "prefetchIssued": 203,
+      "prefetchDemandHits": 203,
+      "prefetchErrors": 0,
+      "demandBlockReads": 25902,
+      "demandBytes": 3711483904,
+      "wireBlockBytes": 324084794,
+      "compressedBlocks": 773,
+      "packFallbacks": 0,
+      "opfsReadCalls": 1558,
+      "opfsReadBytes": 0,
+      "opfsReadMs": 1036.9350001513958,
+      "opfsHashCalls": 0,
+      "opfsHashBytes": 0,
+      "opfsHashMs": 0,
+      "opfsPutCalls": 779,
+      "opfsPutMs": 15100.279999405146,
+      "opfsWriteCalls": 779,
+      "opfsWriteMs": 1392.8300002515316,
+      "opfsEntriesCalls": 780,
+      "opfsEntriesFiles": 303031,
+      "opfsEntriesMs": 8808.449999630451,
+      "ramBudget": 1073741824,
+      "memoryHits": 25193,
+      "memoryBytes": 26407825770,
+      "memoryResidentBytes": 815706474,
+      "memoryPeakBytes": 815706474
+    },
+    "reclaimsBeforeDesktop": [
+      [
+        89.0502,
+        57063424
+      ],
+      [
+        96.1568,
+        57416000
+      ],
+      [
+        103.5946,
+        52280576
+      ],
+      [
+        112.3325,
+        55372960
+      ],
+      [
+        117.0282,
+        51798512
+      ],
+      [
+        124.1074,
+        54363600
+      ]
+    ],
+    "cpuSamples_sec_rendererCpuSec_gpuProcessCpuSec": [
+      [
+        0.473,
+        1.024,
+        0.053
+      ],
+      [
+        5.561,
+        6.455,
+        0.082
+      ],
+      [
+        10.647,
+        13.17,
+        0.102
+      ],
+      [
+        15.72,
+        20.573,
+        0.22
+      ],
+      [
+        20.799,
+        27.892,
+        0.245
+      ],
+      [
+        25.865,
+        34.664,
+        0.262
+      ],
+      [
+        30.936,
+        40.972,
+        0.279
+      ],
+      [
+        36.02,
+        47.539,
+        0.297
+      ],
+      [
+        41.158,
+        54.569,
+        0.318
+      ],
+      [
+        46.248,
+        60.912,
+        0.336
+      ],
+      [
+        51.33,
+        67.495,
+        0.355
+      ],
+      [
+        56.402,
+        73.88,
+        0.373
+      ],
+      [
+        61.478,
+        80.396,
+        0.393
+      ],
+      [
+        66.642,
+        87.426,
+        0.414
+      ],
+      [
+        71.699,
+        93.782,
+        0.433
+      ],
+      [
+        77.051,
+        100.593,
+        0.478
+      ],
+      [
+        82.4,
+        107.907,
+        0.521
+      ],
+      [
+        87.734,
+        114.83,
+        0.558
+      ],
+      [
+        93.069,
+        121.558,
+        0.596
+      ],
+      [
+        98.4,
+        128.205,
+        0.654
+      ],
+      [
+        103.75,
+        134.657,
+        0.695
+      ],
+      [
+        109.083,
+        140.966,
+        0.744
+      ],
+      [
+        114.417,
+        147.742,
+        0.809
+      ],
+      [
+        119.8,
+        154.272,
+        0.89
+      ],
+      [
+        136.724,
+        174.554,
+        1.313
+      ],
+      [
+        142.083,
+        180.834,
+        1.389
+      ],
+      [
+        147.417,
+        187.739,
+        1.433
+      ],
+      [
+        152.71,
+        194.228,
+        1.486
+      ],
+      [
+        157.991,
+        199.865,
+        1.518
+      ],
+      [
+        163.105,
+        201.588,
+        1.573
+      ],
+      [
+        168.327,
+        202.274,
+        1.636
+      ],
+      [
+        173.562,
+        202.786,
+        1.703
+      ],
+      [
+        178.744,
+        203.248,
+        1.766
+      ],
+      [
+        183.941,
+        203.627,
+        1.827
+      ],
+      [
+        189.13,
+        204.171,
+        1.895
+      ],
+      [
+        194.31,
+        204.678,
+        1.963
+      ]
+    ],
+    "excludedFromScroll": "Drawer timed out after Launcher was visible"
+  },
+  "cold3": {
+    "chrome": "158.0.8127.108",
+    "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+    "config": {
+      "version": 1,
+      "name": "Pocket 13",
+      "imagePath": "/fixture/image.json",
+      "memoryMiB": 1536,
+      "orientation": "landscape",
+      "fps": 60
+    },
+    "native": "dotnet.native.aaou09tzij.wasm",
+    "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot",
+    "milestones": {
+      "firstFrame": 74.61862999999524,
+      "desktop": 123.56311500000953,
+      "drawer": 147.19210499998928,
+      "settings": 153.31252000001072,
+      "dismissed": 159.08409000000358
+    },
+    "workers": [
+      "podish-worker.mjs?vcpus=2&smpProfile=1&decodeCache=1&arenaReclaim=1",
+      "dotnet.native.eed0xec781.js",
+      "angle-webgpu-worker.mjs",
+      "jit-compiler-worker.mjs"
+    ],
+    "smp": [
+      "[browser-smp] lane=1 jit_installed",
+      "[browser-smp] lane=0 jit_installed",
+      "[browser-smp] lane=0 jit_peer_reused",
+      "[browser-smp] lane=1 jit_peer_reused",
+      "[browser-smp] lane=0 linked_lookups=1676940 linked_installs=373783",
+      "[browser-smp] lane=1 linked_lookups=1692272 linked_installs=370855",
+      "[browser-smp] lane=0 template_lookups=1676948 template_local=152227 template_peer=356798",
+      "[browser-smp] lane=1 template_lookups=1692277 template_local=139644 template_peer=376550",
+      "[browser-smp] repeated=792487 migrations=91332 compiles=8067 peer_reuses=4224 local_reuses=6454 evictions=14101 solo_dispatches=219249"
+    ],
+    "forcedStopCode": 1,
+    "jitInstallFailures": [
+      "144.598s [WasmJIT] SMP install failed CompileError: WebAssembly.Module(): expected magic word 00 61 73 6d, found ff ff ff ff @+0",
+      "144.611s [WasmJIT] SMP install failed CompileError: WebAssembly.Module(): expected magic word 00 61 73 6d, found ff ff ff ff @+0",
+      "144.612s [WasmJIT] SMP install failed CompileError: WebAssembly.Module(): expected magic word 00 61 73 6d, found ff ff ff ff @+0",
+      "144.616s [WasmJIT] SMP install failed CompileError: WebAssembly.Module(): expected magic word 00 61 73 6d, found ff ff ff ff @+0",
+      "144.689s [WasmJIT] SMP install failed CompileError: WebAssembly.Module(): expected magic word 00 61 73 6d, found 00 00 00 00 @+0",
+      "151.152s [WasmJIT] SMP install failed CompileError: WebAssembly.Module(): expected magic word 00 61 73 6d, found 00 00 00 00 @+0",
+      "151.201s [WasmJIT] SMP install failed CompileError: WebAssembly.Module(): expected magic word 00 61 73 6d, found 00 00 00 00 @+0"
+    ],
+    "bootCache": {
+      "hits": 0,
+      "misses": 787,
+      "networkBytes": 824095082,
+      "cacheBytes": 0,
+      "storedBytes": 824095082,
+      "opfsHits": 0,
+      "opfsBytes": 0,
+      "ramHits": 25311,
+      "ramBytes": 26531557738,
+      "ramResidentBytes": 824095082,
+      "ramPeakBytes": 824095082,
+      "ramEvictions": 0,
+      "networkMs": 3365.5049995183945,
+      "networkHashCalls": 787,
+      "networkHashBytes": 824095082,
+      "networkHashMs": 316.3750010728836,
+      "policy": "parallel",
+      "prefetchIssued": 211,
+      "prefetchDemandHits": 211,
+      "prefetchErrors": 0,
+      "demandBlockReads": 26025,
+      "demandBytes": 3730882560,
+      "wireBlockBytes": 326796675,
+      "compressedBlocks": 781,
+      "packFallbacks": 0,
+      "opfsReadCalls": 1574,
+      "opfsReadBytes": 0,
+      "opfsReadMs": 980.0950005352497,
+      "opfsHashCalls": 0,
+      "opfsHashBytes": 0,
+      "opfsHashMs": 0,
+      "opfsPutCalls": 787,
+      "opfsPutMs": 16266.129999578,
+      "opfsWriteCalls": 787,
+      "opfsWriteMs": 1445.2349995970726,
+      "opfsEntriesCalls": 788,
+      "opfsEntriesFiles": 309291,
+      "opfsEntriesMs": 9603.32000002265,
+      "ramBudget": 1073741824,
+      "memoryHits": 25311,
+      "memoryBytes": 26531557738,
+      "memoryResidentBytes": 824095082,
+      "memoryPeakBytes": 824095082
+    },
+    "reclaimsBeforeDesktop": [
+      [
+        80.3498,
+        51463904
+      ],
+      [
+        98.5582,
+        53760864
+      ],
+      [
+        104.4048,
+        51483504
+      ],
+      [
+        107.5655,
+        53864032
+      ],
+      [
+        112.9167,
+        51827824
+      ],
+      [
+        117.7619,
+        51342560
+      ],
+      [
+        122.9379,
+        57892864
+      ]
+    ],
+    "cpuSamples_sec_rendererCpuSec_gpuProcessCpuSec": [
+      [
+        0.414,
+        0.914,
+        0.056
+      ],
+      [
+        5.494,
+        6.476,
+        0.081
+      ],
+      [
+        10.566,
+        12.987,
+        0.102
+      ],
+      [
+        15.63,
+        20.454,
+        0.204
+      ],
+      [
+        20.701,
+        27.8,
+        0.252
+      ],
+      [
+        25.772,
+        34.96,
+        0.271
+      ],
+      [
+        30.847,
+        41.225,
+        0.29
+      ],
+      [
+        35.939,
+        47.373,
+        0.307
+      ],
+      [
+        41.098,
+        54.737,
+        0.325
+      ],
+      [
+        46.161,
+        60.925,
+        0.342
+      ],
+      [
+        51.297,
+        67.761,
+        0.361
+      ],
+      [
+        56.365,
+        74.147,
+        0.38
+      ],
+      [
+        61.451,
+        80.531,
+        0.398
+      ],
+      [
+        66.569,
+        87.33,
+        0.418
+      ],
+      [
+        71.648,
+        93.438,
+        0.438
+      ],
+      [
+        76.899,
+        100.281,
+        0.477
+      ],
+      [
+        82.265,
+        107.258,
+        0.519
+      ],
+      [
+        87.615,
+        114.812,
+        0.561
+      ],
+      [
+        92.981,
+        121.458,
+        0.613
+      ],
+      [
+        98.331,
+        127.82,
+        0.661
+      ],
+      [
+        103.679,
+        134.559,
+        0.705
+      ],
+      [
+        109.027,
+        140.962,
+        0.759
+      ],
+      [
+        114.362,
+        147.672,
+        0.822
+      ],
+      [
+        119.797,
+        154.553,
+        0.885
+      ],
+      [
+        142.136,
+        181.124,
+        1.278
+      ],
+      [
+        148.803,
+        190.631,
+        1.371
+      ],
+      [
+        158.485,
+        202.874,
+        1.695
+      ],
+      [
+        164.799,
+        210.688,
+        1.975
+      ],
+      [
+        171.614,
+        218.268,
+        2.373
+      ],
+      [
+        178.48,
+        226.117,
+        2.769
+      ],
+      [
+        185.43,
+        233.182,
+        3.177
+      ],
+      [
+        192.231,
+        239.845,
+        3.572
+      ],
+      [
+        197.502,
+        244.445,
+        3.824
+      ]
+    ],
+    "scroll": {
+      "seconds": 12.068345000058413,
+      "frames": 303,
+      "fps": 25.107005144328692,
+      "intervalsMs": {
+        "median": 38.125,
+        "p95": 65.22998046875,
+        "maximum": 104.41015625
+      },
+      "queueDoneMs": {
+        "median": 0.695068359375,
+        "p95": 0.780029296875,
+        "maximum": 1.0498046875
+      },
+      "firstSubmitMs": {
+        "median": 25.18252930045128,
+        "p95": 37.58014649152756,
+        "maximum": 37.58014649152756
+      },
+      "gapsOver50Ms": 32,
+      "intervals": 295
+    },
+    "profile": {
+      "seconds": 9.040399999976158,
+      "frames": 209,
+      "fps": 23.118446086517324,
+      "intervalsMs": {
+        "median": 40.635009765625,
+        "p95": 62.655029296875,
+        "maximum": 132.31005859375
+      },
+      "queueDoneMs": {
+        "median": 0.705078125,
+        "p95": 0.820068359375,
+        "maximum": 1.0048828125
+      },
+      "firstSubmitMs": {
+        "median": 31.57255858182907,
+        "p95": 41.56006836891174,
+        "maximum": 41.56006836891174
+      },
+      "gapsOver50Ms": 32,
+      "intervals": 203
+    },
+    "activeGlesWaits": {
+      "GlDrawElements": {
+        "count": 849,
+        "ms": 379.51499992609024
+      },
+      "GlDrawArrays": {
+        "count": 2631,
+        "ms": 81.22500029206276
+      },
+      "GlGetError": {
+        "count": 5687,
+        "ms": 76.13499999046326
+      },
+      "GlVertexAttribPointer": {
+        "count": 4576,
+        "ms": 49.73500031232834
+      },
+      "GlBindTexture": {
+        "count": 4349,
+        "ms": 46.60500067472458
+      },
+      "GlTexParameteri": {
+        "count": 3780,
+        "ms": 35.519999980926514
+      },
+      "GlUniformMatrix3fv": {
+        "count": 2461,
+        "ms": 28.205000191926956
+      },
+      "GlUseProgram": {
+        "count": 2073,
+        "ms": 26.97999969124794
+      },
+      "GlBufferSubData": {
+        "count": 638,
+        "ms": 25.009999841451645
+      },
+      "GlUniform4fv": {
+        "count": 1831,
+        "ms": 22.880000293254852
+      },
+      "GlClear": {
+        "count": 424,
+        "ms": 18.760000467300415
+      },
+      "GlDeleteTextures": {
+        "count": 836,
+        "ms": 18.43000039458275
+      },
+      "20": {
+        "count": 840,
+        "ms": 16.510000497102737
+      },
+      "16": {
+        "count": 1470,
+        "ms": 16.23499983549118
+      },
+      "GlGenTextures": {
+        "count": 840,
+        "ms": 12.155000358819962
+      },
+      "14": {
+        "count": 836,
+        "ms": 11.229999601840973
+      },
+      "GlGetIntegerv": {
+        "count": 849,
+        "ms": 10.334999114274979
+      },
+      "GlBindBuffer": {
+        "count": 852,
+        "ms": 10.269999772310257
+      },
+      "GlBufferData": {
+        "count": 638,
+        "ms": 10.014999717473984
+      },
+      "GlBindFramebuffer": {
+        "count": 634,
+        "ms": 9.120000153779984
+      },
+      "GlDisableVertexAttribArray": {
+        "count": 383,
+        "ms": 4.160000056028366
+      },
+      "GlEnableVertexAttribArray": {
+        "count": 385,
+        "ms": 4.135000169277191
+      },
+      "GlDeleteFramebuffers": {
+        "count": 210,
+        "ms": 3.9050000607967377
+      },
+      "GlFramebufferTexture2D": {
+        "count": 210,
+        "ms": 3.245000332593918
+      },
+      "GlGenFramebuffers": {
+        "count": 210,
+        "ms": 3.1349996626377106
+      },
+      "GlCheckFramebufferStatus": {
+        "count": 210,
+        "ms": 2.9749999940395355
+      },
+      "GlFlush": {
+        "count": 210,
+        "ms": 2.404999852180481
+      },
+      "GlActiveTexture": {
+        "count": 210,
+        "ms": 2.3999997973442078
+      },
+      "GlBindSampler": {
+        "count": 210,
+        "ms": 2.244999945163727
+      }
+    },
+    "scrollProfile": {
+      "samples": 9531,
+      "wall_us": 13677722,
+      "categories": [
+        {
+          "category": "generated guest Wasm JIT",
+          "ms": 2379.583,
+          "wall_percent": 17.397509614539615,
+          "work_percent": 20.3488524229041
+        },
+        {
+          "category": "other guest native CPU/MMU",
+          "ms": 2289.194,
+          "wall_percent": 16.736661265669824,
+          "work_percent": 19.575896648025104
+        },
+        {
+          "category": "IRQ wait",
+          "ms": 1975.722,
+          "wall_percent": 14.444817638492726,
+          "work_percent": null
+        },
+        {
+          "category": "threaded interpreter handlers",
+          "ms": 1708.459,
+          "wall_percent": 12.490815356533785,
+          "work_percent": 14.60977829375244
+        },
+        {
+          "category": "JS host/interop",
+          "ms": 1620.14,
+          "wall_percent": 11.845101106748624,
+          "work_percent": 13.85452399199517
+        },
+        {
+          "category": "CoreCLR R2R managed (stripped)",
+          "ms": 1232.664,
+          "wall_percent": 9.012202470557597,
+          "work_percent": 10.541047663824568
+        },
+        {
+          "category": "linked guest Wasm blocks",
+          "ms": 1133.943,
+          "wall_percent": 8.290437545082433,
+          "work_percent": 9.696841321771563
+        },
+        {
+          "category": "other native runtime",
+          "ms": 440.664,
+          "wall_percent": 3.221764559917214,
+          "work_percent": 3.768310121599714
+        },
+        {
+          "category": "guest decode/cache lookup",
+          "ms": 331.153,
+          "wall_percent": 2.421112229068554,
+          "work_percent": 2.831833781970186
+        },
+        {
+          "category": "other/unattributed",
+          "ms": 241.011,
+          "wall_percent": 1.7620697364663502,
+          "work_percent": 2.060990211854993
+        },
+        {
+          "category": "guest branch/link dispatch",
+          "ms": 169.208,
+          "wall_percent": 1.237106588363179,
+          "work_percent": 1.4469714318747262
+        },
+        {
+          "category": "CoreCLR GC",
+          "ms": 118.181,
+          "wall_percent": 0.8640400791886251,
+          "work_percent": 1.0106172922697922
+        },
+        {
+          "category": "V8 GC",
+          "ms": 13.569,
+          "wall_percent": 0.09920511617358505,
+          "work_percent": 0.11603443902834476
+        },
+        {
+          "category": "JIT builder/cache",
+          "ms": 12.104,
+          "wall_percent": 0.08849426827069595,
+          "work_percent": 0.10350658486248691
+        },
+        {
+          "category": "idle/unattributed",
+          "ms": 8.058,
+          "wall_percent": 0.058913319045379046,
+          "work_percent": null
+        },
+        {
+          "category": "guest outer dispatch/run",
+          "ms": 4.069,
+          "wall_percent": 0.029749105881812777,
+          "work_percent": 0.03479579426680926
+        }
+      ],
+      "topLeaves": [
+        {
+          "name": "X86_BrowserIrqWait",
+          "wall_percent": 14.444817638492726
+        },
+        {
+          "name": "waitForSharedStatus interrupt-controller.mjs",
+          "wall_percent": 9.513404351982004
+        },
+        {
+          "name": "AArch64_RunBrowserRound",
+          "wall_percent": 9.108249166052651
+        },
+        {
+          "name": "int RunArm<true>(fiberish::EmuState*, unsigned long long, unsigned long long, bool, bool, bool, int, int, bool, AArch64_RoundStop*)",
+          "wall_percent": 2.7845864976638652
+        },
+        {
+          "name": "X86_BrowserIrqSignal",
+          "wall_percent": 0.9001133375864783
+        },
+        {
+          "name": "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::LoadStoreLogic<(fiberish::aarch64::Kind)21, 64u, ",
+          "wall_percent": 0.8656046672099346
+        },
+        {
+          "name": "fiberish::aarch64::detail::MemoryOpGeneric(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)",
+          "wall_percent": 0.8599604524788558
+        },
+        {
+          "name": "AArch64_RunInterruptibleSoloSlice",
+          "wall_percent": 0.7779292487447836
+        }
+      ]
+    }
+  },
+  "bootdiag": {
+    "chrome": "158.0.8127.108",
+    "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+    "config": {
+      "version": 1,
+      "name": "Pocket 13",
+      "imagePath": "/fixture/image.json",
+      "memoryMiB": 1536,
+      "orientation": "landscape",
+      "fps": 60
+    },
+    "native": "dotnet.native.aaou09tzij.wasm",
+    "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=1&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot",
+    "milestones": {
+      "init_boot_completed_action": 94.61279500001669,
+      "firstFrame": 71.72531000000238,
+      "desktop": 115.54960500001907
+    },
+    "workers": [
+      "podish-worker.mjs?vcpus=2&smpProfile=1&decodeCache=1&arenaReclaim=1&fuseProfile=1",
+      "dotnet.native.eed0xec781.js",
+      "angle-webgpu-worker.mjs",
+      "jit-compiler-worker.mjs"
+    ],
+    "smp": [
+      "[browser-smp] lane=1 jit_installed",
+      "[browser-smp] lane=0 jit_installed",
+      "[browser-smp] lane=1 jit_peer_reused",
+      "[browser-smp] lane=0 jit_peer_reused",
+      "[browser-smp] lane=0 linked_lookups=1164399 linked_installs=243494",
+      "[browser-smp] lane=1 linked_lookups=1160826 linked_installs=244747",
+      "[browser-smp] lane=0 template_lookups=1164400 template_local=75649 template_peer=238565",
+      "[browser-smp] lane=1 template_lookups=1160827 template_local=75579 template_peer=229889",
+      "[browser-smp] repeated=438278 migrations=51244 compiles=3921 peer_reuses=1639 local_reuses=2274 evictions=4025 solo_dispatches=130711"
+    ],
+    "forcedStopCode": 1,
+    "jitInstallFailures": [],
+    "bootCache": {
+      "hits": 0,
+      "misses": 772,
+      "networkBytes": 808366442,
+      "cacheBytes": 0,
+      "storedBytes": 808366442,
+      "opfsHits": 0,
+      "opfsBytes": 0,
+      "ramHits": 24634,
+      "ramBytes": 25821671786,
+      "ramResidentBytes": 808366442,
+      "ramPeakBytes": 808366442,
+      "ramEvictions": 0,
+      "networkMs": 3267.589999496937,
+      "networkHashCalls": 772,
+      "networkHashBytes": 808366442,
+      "networkHashMs": 309.9150000810623,
+      "policy": "parallel",
+      "prefetchIssued": 195,
+      "prefetchDemandHits": 195,
+      "prefetchErrors": 0,
+      "demandBlockReads": 25326,
+      "demandBytes": 3616587776,
+      "wireBlockBytes": 320517593,
+      "compressedBlocks": 766,
+      "packFallbacks": 0,
+      "opfsReadCalls": 1544,
+      "opfsReadBytes": 0,
+      "opfsReadMs": 807.4399999678135,
+      "opfsHashCalls": 0,
+      "opfsHashBytes": 0,
+      "opfsHashMs": 0,
+      "opfsPutCalls": 772,
+      "opfsPutMs": 15023.295000612736,
+      "opfsWriteCalls": 772,
+      "opfsWriteMs": 1343.12999984622,
+      "opfsEntriesCalls": 773,
+      "opfsEntriesFiles": 297606,
+      "opfsEntriesMs": 8911.615000247955,
+      "ramBudget": 1073741824,
+      "memoryHits": 24634,
+      "memoryBytes": 25821671786,
+      "memoryResidentBytes": 808366442,
+      "memoryPeakBytes": 808366442
+    },
+    "reclaimsBeforeDesktop": [
+      [
+        77.7374,
+        58929872
+      ],
+      [
+        97.8489,
+        52529680
+      ],
+      [
+        102.5285,
+        54016112
+      ],
+      [
+        107.0868,
+        50804480
+      ],
+      [
+        110.555,
+        51136672
+      ]
+    ],
+    "cpuSamples_sec_rendererCpuSec_gpuProcessCpuSec": [
+      [
+        0.418,
+        0.93,
+        0.052
+      ],
+      [
+        5.504,
+        6.417,
+        0.081
+      ],
+      [
+        10.64,
+        13.318,
+        0.103
+      ],
+      [
+        15.731,
+        20.764,
+        0.227
+      ],
+      [
+        20.8,
+        28.12,
+        0.247
+      ],
+      [
+        25.866,
+        34.949,
+        0.266
+      ],
+      [
+        31.029,
+        41.359,
+        0.284
+      ],
+      [
+        36.115,
+        48.086,
+        0.304
+      ],
+      [
+        41.255,
+        55.323,
+        0.323
+      ],
+      [
+        46.323,
+        61.51,
+        0.341
+      ],
+      [
+        51.388,
+        68.073,
+        0.36
+      ],
+      [
+        56.499,
+        74.569,
+        0.379
+      ],
+      [
+        61.638,
+        81.145,
+        0.399
+      ],
+      [
+        66.781,
+        87.816,
+        0.419
+      ],
+      [
+        71.851,
+        94.411,
+        0.446
+      ],
+      [
+        76.92,
+        100.748,
+        0.465
+      ],
+      [
+        81.99,
+        109.76,
+        0.477
+      ],
+      [
+        87.061,
+        116.26,
+        0.509
+      ],
+      [
+        92.126,
+        122.534,
+        0.543
+      ],
+      [
+        97.349,
+        128.802,
+        0.585
+      ],
+      [
+        102.684,
+        135.229,
+        0.639
+      ],
+      [
+        108.016,
+        141.893,
+        0.694
+      ],
+      [
+        113.35,
+        148.174,
+        0.769
+      ]
+    ],
+    "bootProfile": {
+      "samples": 13737,
+      "wall_us": 20080404,
+      "categories": [
+        {
+          "category": "linked guest Wasm blocks",
+          "ms": 5246.2,
+          "wall_percent": 26.12596838191104,
+          "work_percent": 26.42941353624062
+        },
+        {
+          "category": "threaded interpreter handlers",
+          "ms": 4599.631,
+          "wall_percent": 22.90606802532459,
+          "work_percent": 23.17211501908276
+        },
+        {
+          "category": "other guest native CPU/MMU",
+          "ms": 3049.426,
+          "wall_percent": 15.18607892550369,
+          "work_percent": 15.362460600465878
+        },
+        {
+          "category": "CoreCLR R2R managed (stripped)",
+          "ms": 2010.101,
+          "wall_percent": 10.010261745729817,
+          "work_percent": 10.126527882774353
+        },
+        {
+          "category": "JS host/interop",
+          "ms": 1266.597,
+          "wall_percent": 6.307627077622542,
+          "work_percent": 6.380888242301429
+        },
+        {
+          "category": "generated guest Wasm JIT",
+          "ms": 1206.252,
+          "wall_percent": 6.0071102155116005,
+          "work_percent": 6.07688096849478
+        },
+        {
+          "category": "CoreCLR GC",
+          "ms": 815.745,
+          "wall_percent": 4.062393366189246,
+          "work_percent": 4.10957682610663
+        },
+        {
+          "category": "other native runtime",
+          "ms": 602.95,
+          "wall_percent": 3.0026786313661815,
+          "work_percent": 3.037553827851832
+        },
+        {
+          "category": "guest decode/cache lookup",
+          "ms": 515.783,
+          "wall_percent": 2.568588759469182,
+          "work_percent": 2.5984221344902587
+        },
+        {
+          "category": "other/unattributed",
+          "ms": 321.554,
+          "wall_percent": 1.601332323791892,
+          "work_percent": 1.6199313103260105
+        },
+        {
+          "category": "IRQ wait",
+          "ms": 154.313,
+          "wall_percent": 0.7684755744954136,
+          "work_percent": null
+        },
+        {
+          "category": "guest branch/link dispatch",
+          "ms": 92.126,
+          "wall_percent": 0.458785590170397,
+          "work_percent": 0.46411424487051645
+        },
+        {
+          "category": "idle/unattributed",
+          "ms": 76.237,
+          "wall_percent": 0.379658696109899,
+          "work_percent": null
+        },
+        {
+          "category": "JIT builder/cache",
+          "ms": 59.83,
+          "wall_percent": 0.2979521726754103,
+          "work_percent": 0.30141279628555456
+        },
+        {
+          "category": "guest outer dispatch/run",
+          "ms": 27.858,
+          "wall_percent": 0.13873226853403944,
+          "work_percent": 0.14034360151968875
+        },
+        {
+          "category": "V8 GC",
+          "ms": 22.081,
+          "wall_percent": 0.10996292704071094,
+          "work_percent": 0.11124011289957095
+        },
+        {
+          "category": "memory copy/clear",
+          "ms": 13.72,
+          "wall_percent": 0.06832531855434781,
+          "work_percent": 0.0691188962901188
+        }
+      ],
+      "topLeaves": [
+        {
+          "name": "AArch64_RunBrowserRound",
+          "wall_percent": 5.489082789370174
+        },
+        {
+          "name": "int RunArm<true>(fiberish::EmuState*, unsigned long long, unsigned long long, bool, bool, bool, int, int, bool, AArch64_RoundStop*)",
+          "wall_percent": 5.268260538981187
+        },
+        {
+          "name": "_emscripten_get_now dotnet.native.eed0xec781.js",
+          "wall_percent": 2.9681723535044413
+        },
+        {
+          "name": "fiberish::aarch64::detail::MemoryOpGeneric(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)",
+          "wall_percent": 1.7300050337632649
+        },
+        {
+          "name": "WKS::gc_heap::mark_object_simple1(unsigned char*, unsigned char*)",
+          "wall_percent": 1.6745430022224652
+        },
+        {
+          "name": "waitForSharedStatus interrupt-controller.mjs",
+          "wall_percent": 1.2621608609069817
+        },
+        {
+          "name": "fiberish::aarch64::detail::DecodeFields(unsigned int)",
+          "wall_percent": 1.2254285322147902
+        },
+        {
+          "name": "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::IntegerLogic<(fiberish::aarch64::Kind)7, 64u, 1, ",
+          "wall_percent": 1.099265731904597
+        }
+      ]
+    }
+  }
+}

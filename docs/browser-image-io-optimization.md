@@ -70,6 +70,20 @@ budget counts retained payloads only; in-flight downloads, index parsing,
 SAB transfers, and Wasm guest memory are additional. Full predownload still
 requires actual persistence and a final storage check, never a RAM-only hit.
 
+In parallel mode, verified TAR blocks that fit the RAM budget can reach the
+reader while OPFS writes finish. At most eight deferred blocks (8 MiB) per
+session may remain referenced beyond LRU eviction. Further reads wait for
+their own writes when this queue fills. Preload and later misses for the same
+hash and size wait for any pending publication and revalidate the stored
+file. Closing the tab early can leave these optional writes incomplete.
+`pendingWrites` counts outstanding deferred publications. `storedBytes`
+advances only after a successful publication or verification under the lock.
+
+One exclusive Web Lock covers up to eight queued publications. The writer
+reuses a conservative free-space estimate only within that lock. It checks
+the directory again before eviction and after a lock handoff. Each write
+applies its own protected hashes. A failed write invalidates the estimate.
+
 Demand never waits for a speculative queue slot. Overlap joins the existing
 per-content in-flight promise; idle speculative slots are limited to three.
 Indexes and explicit multi-block reads can be collected in advance without

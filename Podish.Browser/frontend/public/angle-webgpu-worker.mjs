@@ -25,6 +25,7 @@ async function loadAngle() {
 // Commands can now arrive while a texture upload awaits native WebGPU.
 // Always finish the previous context operation before starting the next.
 let commandTail = null;
+let scalarCommand;
 let activeReadback = null;
 const readbackControlBytes = ReadbackControlWords * Int32Array.BYTES_PER_ELEMENT;
 function decideReadback(data) {
@@ -41,6 +42,13 @@ function decideReadback(data) {
     resolve(target ? target.segments : null);
 }
 self.onmessage = event => {
+    if (typeof event.data === 'number') {
+        const slot = scalarCommand;
+        if (!slot || Atomics.load(slot, 0) !== 0) return;
+        // Keep scalar commands in the same FIFO as uploads and readbacks.
+        event = { data: { glesOp: event.data, response: slot.buffer,
+            context: slot[2 + GlesWords], draw: slot[3 + GlesWords], read: slot[4 + GlesWords] } };
+    }
     if (event.data.readbackDecision) return decideReadback(event.data);
     if (!event.data.residentUpload && !event.data.readback && !commandTail)
         return handleCommand(event); // fast small command; no outstanding transaction
@@ -52,7 +60,7 @@ self.onmessage = event => {
     queued.then(() => { if (commandTail === queued) commandTail = null; });
 };
 
-async function handleCommand({ data: { prepare, canvas, frameState, displayOp, id, first, second, glesOp, context, draw, read,
+async function handleCommand({ data: { prepare, canvas, frameState, scalar, displayOp, id, first, second, glesOp, context, draw, read,
                                   esMajor, foreground, background, response, fenceOp, completion, residentUpload,
                                   readback, borrowedPayload } }) {
     if (prepare) {
@@ -70,7 +78,8 @@ async function handleCommand({ data: { prepare, canvas, frameState, displayOp, i
                     Atomics.store(frame, 0, width);
                 }));
             }
-            self.postMessage({ ready: Boolean(angle) });
+            scalarCommand = scalar;
+            self.postMessage({ ready: Boolean(angle), scalarReady: Boolean(scalar) });
         } catch (error) {
             console.warn('ANGLE GPU display initialization failed', error);
             self.postMessage({ ready: false });
@@ -106,7 +115,8 @@ async function handleCommand({ data: { prepare, canvas, frameState, displayOp, i
                 resident.trace = residentUpload.trace === true;
             }
             let output = null;
-            let payload = new Uint8Array(response, GlesPayloadOffset);
+            let payload = response === scalarCommand?.buffer
+                ? new Uint8Array(response, GlesPayloadOffset, 0) : new Uint8Array(response, GlesPayloadOffset);
             if (borrowedPayload != null) {
                 if (residentUpload || readback || response.byteLength !== GlesPayloadOffset ||
                     !(borrowedPayload instanceof Uint8Array) || !(borrowedPayload.buffer instanceof SharedArrayBuffer))

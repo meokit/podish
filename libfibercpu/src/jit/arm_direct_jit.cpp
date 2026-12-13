@@ -146,6 +146,8 @@ EM_JS(int, BrowserTableBase, (int count), {
 EM_JS(int, InstallBrowserModule, (unsigned* pending, int slot, const uint8_t* ptr, int len), {
     var table = typeof wasmTable !== 'undefined' ? wasmTable : __indirect_function_table;
     try {
+        // Wasm i32 pointers above 2 GiB would index backwards from the heap end.
+        ptr >>>= 0;
         var bytes = HEAPU8.slice(ptr, ptr + len);
         var buses = globalThis.__fiberJitBuses;
         var bus = len <= 16384 && buses && buses.get(pending);

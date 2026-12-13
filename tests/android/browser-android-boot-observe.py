@@ -9,6 +9,7 @@ import time
 from urllib.parse import parse_qsl, urlencode
 from playwright.sync_api import sync_playwright, expect
 from browser_boot_milestones import boot_milestones
+from browser_worker_profiler import WorkerCpuProfiler
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--url", required=True)
@@ -31,7 +32,8 @@ args.out.mkdir(parents=True, exist_ok=True)
 def parse_windows(value):
     windows = []
     for item in value.split(","):
-        if not item: continue
+        if not item:
+            continue
         start, end = map(int, item.split(":"))
         if not 0 <= start < end:
             raise ValueError("CPU profile windows require start < end")
@@ -39,54 +41,6 @@ def parse_windows(value):
     if any(a[1] > b[0] for a, b in zip(windows, windows[1:])):
         raise ValueError("CPU profile windows must be ordered and disjoint")
     return windows
-
-
-class WorkerCpuProfiler:
-    """The CDP session is scoped to this browser's own emulator Worker."""
-    def __init__(self, browser, page, url):
-        self.page = page
-        self.cdp = browser.new_browser_cdp_session() if browser else page.context.new_cdp_session(page)
-        self.responses, self.seq, self.session_id = {}, 0, None
-        self.cdp.on("Target.receivedMessageFromTarget", self.on_message)
-        deadline = time.monotonic() + 10
-        while True:
-            targets = self.cdp.send("Target.getTargets")["targetInfos"]
-            worker = next((t for t in targets if t["type"] == "worker"
-                           and t["url"].startswith(url.rstrip("/") + "/podish-worker.mjs")), None)
-            if worker: break
-            if time.monotonic() >= deadline: raise TimeoutError("No emulator Worker target")
-            page.wait_for_timeout(20)
-        self.session_id = self.cdp.send("Target.attachToTarget",
-            {"targetId": worker["targetId"], "flatten": False})["sessionId"]
-        self.send("Profiler.enable")
-        self.send("Profiler.setSamplingInterval", {"interval": 1000})
-        self.send("Profiler.start")
-
-    def on_message(self, event):
-        if event["sessionId"] == self.session_id:
-            response = json.loads(event["message"])
-            if "id" in response: self.responses[response["id"]] = response
-
-    def send(self, method, params=None):
-        self.seq += 1
-        seq = self.seq
-        self.cdp.send("Target.sendMessageToTarget", {"sessionId": self.session_id,
-            "message": json.dumps({"id": seq, "method": method, "params": params or {}})})
-        deadline = time.monotonic() + 15
-        while seq not in self.responses:
-            if time.monotonic() >= deadline: raise TimeoutError(method)
-            self.page.wait_for_timeout(10)
-        response = self.responses.pop(seq)
-        if "error" in response: raise RuntimeError(response["error"])
-        return response.get("result", {})
-
-    def stop(self):
-        try:
-            return self.send("Profiler.stop")["profile"]
-        finally:
-            if self.session_id:
-                self.cdp.send("Target.detachFromTarget", {"sessionId": self.session_id})
-            self.cdp.detach()
 
 
 windows = parse_windows(args.cpu_profile_windows)
@@ -298,8 +252,10 @@ WebAssembly.Module = new Proxy(WebAssembly.Module, {
         profile = cpu_profiler.stop()
         (args.out / f"owner-{beginning:04}-{ending:04}-partial.cpuprofile").write_text(json.dumps(profile))
     for proc in native_samples:
-        try: proc.wait(timeout=10)
-        except subprocess.TimeoutExpired: proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
     print(f"RESULT first_frame_seconds={first} final_status={status} "
           f"guest_boot_completed_seconds={observed['boot_completed']} "
           f"guest_init_boot_completed_action_seconds={observed['init_boot_completed_action']} "

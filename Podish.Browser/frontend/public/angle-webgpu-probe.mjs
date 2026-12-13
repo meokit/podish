@@ -8,6 +8,7 @@ export const GlesWords = BrowserGlesContract.ArgumentWords;
 export const GlesPayloadOffset = (2 + GlesWords) * Int32Array.BYTES_PER_ELEMENT;
 
 let worker;
+let scalarCommand;
 let nextCompletion = 1;
 const completions = new Map();
 
@@ -21,8 +22,15 @@ export async function prepareAngleWebGpuProbe(canvas = null, frameState = null) 
     const candidate = new Worker(new URL('./angle-webgpu-worker.mjs', import.meta.url), { type: 'module' });
     let timer;
     try {
+        // Only one synchronous call can be outstanding on this worker. Share
+        // the reply, arguments and three EGL handles once per worker pair.
+        const scalar = new Int32Array(new SharedArrayBuffer(GlesPayloadOffset + 3 * 4));
+        let scalarReady = false;
         const ready = await new Promise(resolve => {
-            candidate.onmessage = event => resolve(event.data.ready);
+            candidate.onmessage = event => {
+                scalarReady = event.data.scalarReady;
+                resolve(event.data.ready);
+            };
             candidate.onerror = event => {
                 console.warn('ANGLE WebGPU worker failed to load', event.message);
                 resolve(false);
@@ -31,11 +39,12 @@ export async function prepareAngleWebGpuProbe(canvas = null, frameState = null) 
                 console.warn('ANGLE WebGPU worker startup timed out');
                 resolve(false);
             }, 10000);
-            candidate.postMessage({ prepare: true, canvas, frameState }, canvas ? [canvas] : []);
+            candidate.postMessage({ prepare: true, canvas, frameState, scalar }, canvas ? [canvas] : []);
         });
         if (ready) {
             worker?.terminate();
             worker = candidate;
+            scalarCommand = scalarReady ? scalar : null;
         }
         return Boolean(ready);
     } finally {
@@ -82,17 +91,28 @@ export function commandAngleGles(op, context, draw, read, args, payload) {
         return -95; // EOPNOTSUPP
     if (!(payload instanceof Uint8Array) ||
         (payload.length && !(payload.buffer instanceof SharedArrayBuffer))) return -22;
+    const scalar = !payload.length && scalarCommand;
     let response;
     try {
-        response = new SharedArrayBuffer(GlesPayloadOffset);
+        response = scalar ? scalar.buffer : new SharedArrayBuffer(GlesPayloadOffset);
     } catch (error) {
         if (error instanceof RangeError) return -12;
         throw error;
     }
-    new Uint32Array(response, 8, GlesWords).set(args);
     try {
-        worker.postMessage({ glesOp: op, context, draw, read, response,
-            borrowedPayload: payload.length ? payload : null });
+        if (scalar) {
+            if (args.length !== GlesWords) return -22;
+            scalar.set(args, 2);
+            scalar[2 + GlesWords] = context;
+            scalar[3 + GlesWords] = draw;
+            scalar[4 + GlesWords] = read;
+            Atomics.store(scalar, 0, 0);
+            worker.postMessage(op);
+        } else {
+            new Uint32Array(response, 8, GlesWords).set(args);
+            worker.postMessage({ glesOp: op, context, draw, read, response,
+                borrowedPayload: payload.length ? payload : null });
+        }
     } catch {
         return -5;
     }

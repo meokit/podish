@@ -32,6 +32,7 @@ EM_JS(int, fiber_wasm_compile_and_install_js,
                         : (typeof __indirect_function_table !== 'undefined' ? __indirect_function_table : null);
           if (!tbl || typeof wasmMemory === 'undefined') return 0;
           try {
+              ptr >>>= 0;
               var bytes = (typeof SharedArrayBuffer !== 'undefined' && HEAPU8.buffer instanceof SharedArrayBuffer)
                               ? HEAPU8.slice(ptr, ptr + len)
                               : HEAPU8.subarray(ptr, ptr + len);
@@ -184,6 +185,7 @@ EM_JS(void, fiber_wasm_profile_install_js, (int slot, const uint8_t* ptr, int le
             },
         };
     }
+    ptr >>>= 0;
     var bytes=HEAPU8.slice(ptr,ptr+len);
     var h=2166136261;
     for(var i=0;i<len;i++) h=Math.imul(h^bytes[i],16777619);
