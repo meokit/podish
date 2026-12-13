@@ -1,5 +1,6 @@
 //! Address-keyed futex buckets. Tickets identify managed waiters. Guest memory
 //! reads, page faults, scheduler work and callbacks never run under a lock.
+use crate::task::LaneStatus;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,12 +36,15 @@ struct Queue {
     last: Ticket,
     count: i32,
     owner_only: i32,
+    // Only published nodes need the managed address-space/inode reference.
+    published: i32,
 }
 
 struct Node {
     key: Key,
     mask: u32,
     owner_only: bool,
+    lane: Option<LaneStatus>,
     prev: Ticket,
     next: Ticket,
 }
@@ -86,7 +90,20 @@ pub struct Request {
 
 impl State {
     fn enqueue(&mut self, key: Key, id: Ticket, mask: u32, owner_only: bool) -> bool {
+        self.insert(key, id, mask, owner_only, None)
+    }
+
+    fn insert(
+        &mut self,
+        key: Key,
+        id: Ticket,
+        mask: u32,
+        owner_only: bool,
+        lane: Option<LaneStatus>,
+    ) -> bool {
         let q = self.queues.entry(key).or_default();
+        let created = lane.is_none() && q.published == 0;
+        q.published += lane.is_none() as i32;
         let prev = q.last;
         if prev == 0 {
             q.first = id;
@@ -102,14 +119,22 @@ impl State {
                 key,
                 mask,
                 owner_only,
+                lane,
                 prev,
                 next: 0,
             },
         );
-        prev == 0
+        created
     }
 
     fn remove(&mut self, key: Key, id: Ticket) -> Option<bool> {
+        self.unlink(key, id).map(|(drained, lane)| {
+            debug_assert!(lane.is_none());
+            drained
+        })
+    }
+
+    fn unlink(&mut self, key: Key, id: Ticket) -> Option<(bool, Option<LaneStatus>)> {
         if self.nodes.get(&id)?.key != key {
             return None;
         }
@@ -127,11 +152,12 @@ impl State {
         }
         q.count -= 1;
         q.owner_only -= node.owner_only as i32;
-        let drained = q.count == 0;
-        if drained {
+        q.published -= node.lane.is_none() as i32;
+        let drained = node.lane.is_none() && q.published == 0;
+        if q.count == 0 {
             self.queues.remove(&key);
         }
-        Some(drained)
+        Some((drained, node.lane))
     }
 
     fn first(&self, key: Key) -> Ticket {
@@ -169,14 +195,18 @@ impl State {
             let node = &self.nodes[&id];
             let next = node.next;
             if node.mask & mask != 0 {
-                let drained = self.remove(key, id).unwrap() as u64;
-                deliver(
-                    self,
-                    Completion {
-                        ticket: id,
-                        drained,
-                    },
-                );
+                let (drained, lane) = self.unlink(key, id).unwrap();
+                if let Some(lane) = lane {
+                    lane.resume();
+                } else {
+                    deliver(
+                        self,
+                        Completion {
+                            ticket: id,
+                            drained: drained as u64,
+                        },
+                    );
+                }
                 count += 1;
             }
             id = next;
@@ -353,15 +383,75 @@ fn fk_futex_wait(
     state.enqueue(key, id, mask, owner_only != 0) as i32
 }
 
-// A successful lane wake claims tickets immediately. The owner drains the
-// bucket in claim order after joining every lane and publishing new waits.
+pub(crate) enum Park {
+    Resumed,
+    Handoff { ticket: Ticket, created: bool },
+}
+
+impl Table {
+    fn reserve_lane(&self, key: Key, mask: u32, epoch: u64, lane: &LaneStatus) -> Option<Ticket> {
+        let mut state = self.bucket(key).write().unwrap();
+        if state.epoch != epoch || mask == 0 {
+            return None;
+        }
+        let id = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        if id == 0 || state.nodes.contains_key(&id) || !lane.park() {
+            return None;
+        }
+        state.insert(key, id, mask, false, Some(lane.clone()));
+        Some(id)
+    }
+
+    // Serialize the transfer to the owner with wake selection. A wake that
+    // beats this lock has already resumed the lane. A later one must leave a
+    // completion for the join, even if C# has not adopted the ticket yet.
+    fn handoff(&self, key: Key, id: Ticket) -> Park {
+        let mut state = self.bucket(key).write().unwrap();
+        let Some(node) = state.nodes.get_mut(&id) else {
+            return Park::Resumed;
+        };
+        let lane = node.lane.take().unwrap();
+        let queue = state.queues.get_mut(&key).unwrap();
+        queue.published += 1;
+        // Restore the interrupted SVC for owner-side async registration.
+        lane.resume();
+        Park::Handoff {
+            ticket: id,
+            created: queue.published == 1,
+        }
+    }
+
+    pub(crate) fn park(&self, key: Key, mask: u32, epoch: u64, lane: &LaneStatus) -> Option<Park> {
+        let id = self.reserve_lane(key, mask, epoch, lane)?;
+        // No bucket lock, host blocking operation or unbounded wait. A peer
+        // may already have yielded or may need this very lane to run.
+        for _ in 0..64 {
+            if lane.is_running() {
+                return Some(Park::Resumed);
+            }
+            std::hint::spin_loop();
+        }
+        Some(self.handoff(key, id))
+    }
+
+    // Return total selected and number needing owner delivery separately.
+    pub(crate) fn wake_parallel(&self, key: Key, mask: u32, count: i32) -> Option<(i32, i32)> {
+        let mut s = self.bucket(key).write().unwrap();
+        if s.queues.get(&key).is_some_and(|q| q.owner_only != 0) {
+            return None;
+        }
+        let mut pending = 0;
+        let n = s.wake(key, mask, count, |state, c| {
+            state.ready.push_back(c);
+            pending += 1;
+        });
+        Some((n, pending))
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn fk_futex_wake_parallel(table: &Table, key: Key, mask: u32, count: i32) -> i32 {
-    let mut s = table.bucket(key).write().unwrap();
-    if s.queues.get(&key).is_some_and(|q| q.owner_only != 0) {
-        return -1;
-    }
-    s.wake(key, mask, count, |state, c| state.ready.push_back(c))
+    table.wake_parallel(key, mask, count).map_or(-1, |(n, _)| n)
 }
 
 /// # Safety
@@ -499,6 +589,87 @@ mod tests {
         kind: 0,
     };
     const B: Key = Key { owner: 2, ..A };
+
+    #[test]
+    fn early_wake_resumes_reserved_lane_without_owner_completion() {
+        let table = Table::default();
+        let lane = LaneStatus::running();
+        let id = table.reserve_lane(A, 2, 0, &lane).unwrap();
+        assert!(!lane.is_running());
+        assert!(table.reserve_lane(A, 2, 0, &lane).is_none());
+        assert_eq!(table.wake_parallel(A, 1, 1), Some((0, 0)));
+        assert!(!lane.is_running());
+        assert_eq!(table.wake_parallel(A, 2, 1), Some((1, 0)));
+        assert!(lane.is_running());
+        assert!(matches!(table.handoff(A, id), Park::Resumed));
+        assert_eq!(fk_futex_count(&table, A), 0);
+        assert!(table.bucket(A).read().unwrap().ready.is_empty());
+        // The previous epoch cannot arm another wait, even on a reused lane.
+        assert!(table.reserve_lane(A, 2, 0, &lane).is_none());
+        assert!(lane.is_running());
+    }
+
+    #[test]
+    fn mixed_wake_counts_every_ticket_but_only_drains_published_refs() {
+        let table = Table::default();
+        let first = LaneStatus::running();
+        let last = LaneStatus::running();
+        let mut owner = 0;
+        table.reserve_lane(A, 1, 0, &first).unwrap();
+        assert_eq!(fk_futex_register(&table, A, 1, 0, 0, &mut owner), 1);
+        let last_id = table.reserve_lane(A, 1, 0, &last).unwrap();
+        assert_eq!(table.wake_parallel(A, 1, 2), Some((2, 1)));
+        assert!(first.is_running());
+        assert!(!last.is_running());
+        let mut out = [Completion::default(); 2];
+        assert_eq!(unsafe { fk_futex_drain(&table, A, out.as_mut_ptr(), 2) }, 1);
+        assert_eq!((out[0].ticket, out[0].drained), (owner, 1));
+        assert!(matches!(
+            table.handoff(A, last_id),
+            Park::Handoff { created: true, .. }
+        ));
+        assert!(last.is_running());
+        assert_eq!(table.wake_parallel(A, 1, 1), Some((1, 1)));
+        assert_eq!(unsafe { fk_futex_drain(&table, A, out.as_mut_ptr(), 2) }, 1);
+        assert_eq!((out[0].ticket, out[0].drained), (last_id, 1));
+    }
+
+    #[test]
+    fn racing_handoff_and_wake_have_exactly_one_delivery_path() {
+        let table = Table::default();
+        let lane = LaneStatus::running();
+        std::thread::scope(|scope| {
+            // Dropping either endpoint also stops the peer on assertion failure.
+            let (start, ready) = std::sync::mpsc::sync_channel(0);
+            let (done, result) = std::sync::mpsc::sync_channel(0);
+            let peer = &table;
+            scope.spawn(move || {
+                while ready.recv().is_ok() {
+                    done.send(fk_futex_wake_parallel(peer, A, 1, 1)).unwrap();
+                }
+            });
+            for _ in 0..1000 {
+                let id = table
+                    .reserve_lane(A, 1, fk_futex_epoch(&table, A), &lane)
+                    .unwrap();
+                start.send(()).unwrap();
+                let outcome = table.handoff(A, id);
+                assert_eq!(result.recv().unwrap(), 1);
+                assert!(lane.is_running());
+                let mut out = Completion::default();
+                let n = unsafe { fk_futex_drain(&table, A, &mut out, 1) };
+                match outcome {
+                    Park::Resumed => assert_eq!(n, 0),
+                    Park::Handoff { ticket, created } => {
+                        assert!(created);
+                        assert_eq!(ticket, id);
+                        assert_eq!((n, out.ticket, out.drained), (1, id, 1));
+                    }
+                }
+                assert_eq!(fk_futex_count(&table, A), 0);
+            }
+        });
+    }
 
     fn request(source: Key, target: Key, mask: u32, wake: i32, second: i32) -> Request {
         Request {

@@ -25,6 +25,7 @@ public partial class Engine
     internal ulong DirectFutexCalls { get; private set; }
     internal ulong DirectFutexParks { get; private set; }
     internal ulong DirectFutexWakes { get; private set; }
+    internal ulong DirectFutexResumes { get; private set; }
 
     private static class NativeEntry
     {
@@ -32,6 +33,8 @@ public partial class Engine
         private static extern nint fk_vcpu_entry_v1(nuint size);
 
         // Process-start opt-out for paired runs of the same NativeAOT build.
+        internal static readonly uint AllowHandoff = Environment.GetEnvironmentVariable("FIBERISH_DISABLE_FUTEX_HANDOFF") == "1"
+            ? 0u : 1u;
         internal static readonly nint Address = Environment.GetEnvironmentVariable("FIBERISH_DISABLE_NATIVE_VCPU") == "1"
             ? 0 : fk_vcpu_entry_v1((nuint)System.Runtime.CompilerServices.Unsafe.SizeOf<AArch64Native.KernelRound>());
     }
@@ -43,7 +46,8 @@ public partial class Engine
         var round = new AArch64Native.KernelRound
         {
             Owner = NativeFutex.Key.Of(FutexKey.Private(memory, 0, 0)).OwnerId,
-            UserLimit = UserAddressLimit
+            UserLimit = UserAddressLimit,
+            AllowHandoff = NativeEntry.AllowHandoff
         };
         var result = AArch64Native.RunKernelSlice(State, budget, cacheLane, laneCount, stop, NativeEntry.Address,
             task.NativeState, syscalls.Futex.NativeTable, ref round);
@@ -55,6 +59,8 @@ public partial class Engine
         _completedParallelSyscall = true;
         DirectIdentityCalls += round.Identities;
         DirectFutexCalls += round.Futexes;
+        DirectFutexResumes += round.Resumed;
+        DirectFutexWakes += round.InlineWakes;
         if (round.Ticket != 0 || round.Woken != 0)
         {
             var key = FutexKey.Private(memory, round.Address & Fiberish.Native.LinuxConstants.PageMask64,

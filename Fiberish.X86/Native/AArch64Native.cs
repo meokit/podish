@@ -94,7 +94,8 @@ internal static unsafe partial class AArch64Native
         internal ulong Owner, UserLimit, LastPc, Identities, Futexes, Address, Ticket;
         internal uint Mask;
         internal int Created, Woken;
-        internal uint Reserved;
+        internal uint AllowHandoff;
+        internal ulong Resumed, InlineWakes;
     }
 
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunKernelSlice")]

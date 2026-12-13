@@ -48,11 +48,53 @@ struct Wait {
     reason: i32,
 }
 
+// Values shared with FiberTaskStatus. A short private futex wait keeps its
+// execution lane reserved. No scheduler can dispatch this task a second time.
+// A ticket owns only the state cell, never a borrowed task pointer.
+#[derive(Default, Clone)]
+pub(crate) struct LaneStatus(Arc<AtomicI32>);
+
+impl LaneStatus {
+    const RUNNING: i32 = 1;
+    const WAITING: i32 = 2;
+
+    pub(crate) fn park(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::RUNNING,
+                Self::WAITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::RUNNING
+    }
+
+    #[cfg(test)]
+    pub(crate) fn running() -> Self {
+        Self(Arc::new(AtomicI32::new(Self::RUNNING)))
+    }
+
+    pub(crate) fn resume(&self) {
+        // Never overwrite a terminal state. The scheduler owns any other
+        // transition and cannot run until the lane joins.
+        let _ = self.0.compare_exchange(
+            Self::WAITING,
+            Self::RUNNING,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+}
+
 pub struct Task {
     process: Process,
     tid: i32,
     pid: i32,
-    status: AtomicI32,
+    pub(crate) status: LaneStatus,
     wait: Mutex<Wait>,
 }
 
@@ -72,7 +114,7 @@ pub extern "C" fn fk_task_new(process: &Process, tid: i32) -> *mut Task {
         process: Process(process.0.clone()),
         tid,
         pid: process.0.read().unwrap().tgid,
-        status: AtomicI32::new(0),
+        status: LaneStatus::default(),
         wait: Mutex::default(),
     }))
 }
@@ -83,11 +125,11 @@ pub unsafe extern "C" fn fk_task_drop(ptr: *mut Task) {
 
 #[no_mangle]
 pub extern "C" fn fk_task_status(task: &Task) -> i32 {
-    task.status.load(Ordering::Acquire)
+    task.status.0.load(Ordering::Acquire)
 }
 #[no_mangle]
 pub extern "C" fn fk_task_set_status(task: &Task, status: i32) {
-    task.status.store(status, Ordering::Release)
+    task.status.0.store(status, Ordering::Release)
 }
 
 // See NativeProcess.Field. Process and thread identities have separate

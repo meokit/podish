@@ -14,11 +14,11 @@ symbols. Wasm32 excludes the Cargo dependency. Browser keeps the managed paths.
 | --- | --- | --- |
 | [registry](../Fiberish.Kernel/src/registry.rs) | PID/TID allocation, membership, recycled slots and checkpoint high water mark | Root array, scheduler admission, process tree and reaping |
 | [task](../Fiberish.Kernel/src/task.rs) | Process, thread identity and status, credential tuples, ID transitions, limits, generation-checked wake arbitration and AArch64 identity reads | Group lists, capability and Android policy, exec and clone orchestration, continuations |
-| [scheduler](../Fiberish.Kernel/src/scheduler.rs) | Priority donation closure, aging, ordering and affinity assignment | Ready queue, thread context, CPU execution and joins |
+| [scheduler](../Fiberish.Kernel/src/scheduler.rs) | Runnable FIFO, slot recycling, cohort removal, priority donation, aging, ordering and affinity assignment | Task roots, scheduler thread, CPU execution and joins |
 | [timer](../Fiberish.Kernel/src/timer.rs) | Hierarchical wheel, expiration, cancellation and deadline queries | Clock, callback lifetime and execution |
 | [signal](../Fiberish.Kernel/src/signal.rs) | Dispositions, pending queues, masks, delivery and signalfd selection | Guest frames, ptrace, signal delivery and task wake |
 | [vcpu](../Fiberish.Kernel/src/vcpu.rs) | Direct AArch64 SVC dispatch, identity results and private futex operations | Slice admission, handle lifetimes, scheduler handoff and fallback |
-| [futex](../Fiberish.Kernel/src/futex.rs) | Private/shared keyed buckets, ticket registration and cancellation, masked wake, two-key operations and completion FIFOs | Guest memory access, PI owner coordination, timers, delivery of wake callbacks |
+| [futex](../Fiberish.Kernel/src/futex.rs) | Private/shared keyed buckets, tickets, same-slice park and resume, masked wake, two-key operations and completion FIFOs | Guest memory access, PI owner coordination, timers, delivery of wake callbacks |
 | [vma](../Fiberish.Kernel/src/vma.rs) | Shared range endpoints, ordered index, overlap windows and free region selection | File bindings, splitting and merging, page faults, backing pages, COW and JIT invalidation |
 | [dac](../Fiberish.Kernel/src/dac.rs) | Creation mode, DAC lookup, chmod/chown and sticky directory checks | Inode attributes, supplementary group membership and path resolution |
 | [fd](../Fiberish.Kernel/src/fd.rs) | FD allocation, reservations, duplication, replacement, CLOEXEC, fork and range close | File description lifetime, Binder slot identity, final close and driver calls |
@@ -45,8 +45,9 @@ logical values and identities, never an FFI address or an allocator index.
   This replaces the old immutable lookup snapshots. A parallel I/O operation
   pins its file under the table gate and releases the gate before I/O.
 - Native AArch64 workers can enter Rust directly for identity reads,
-  private untimed futex registration and wake selection. Blocking the Guest
-  task, resuming it, PI ownership and mapping mutations require the scheduler.
+  private untimed futex registration and wake selection. A worker can resume
+  a peer that still owns its lane. Waiting across a join, PI ownership and
+  mapping mutations require the scheduler.
 - VM edits use the existing owner protocol. An atomic boundary alone cannot
   make a multi-step mapping change safe during arbitrary Guest execution.
   Keep the Rust range order and managed file roots aligned at every insertion,
@@ -60,6 +61,22 @@ logical values and identities, never an FFI address or an allocator index.
   Monitor process RSS alongside managed allocation and pause data. The extra
   FFI calls and serialized lookups may affect throughput. Functional tests do
   not establish a performance or GC improvement.
+
+## Native ready queue
+
+Each scheduler owns a Rust FIFO and a pool of reusable slot numbers.
+[NativeReadyQueue](../Fiberish.Core/Core/KernelScheduler.Native.cs) holds one
+managed root per live slot. An old dequeue token can outlive TID reuse, so
+lookup always uses the slot and task reference. A waiting task can retain
+its token. The next wake marks it ready without duplicating the entry.
+
+Before the first run, concurrent admissions and owner binding share a
+scheduler-local lock. Once bound, only the owner changes the queue.
+External producers post events, and a worker resuming its peer within the
+current slice never places a second token on the queue. The owner lends
+a reusable buffer to Rust for ordering and CPU assignment. Mixed and i386
+cohorts remove selected positions in one pass, preserving skipped entries.
+Checkpoint restore discards provisional slots and rebuilds the saved order.
 
 ## Direct vCPU entry
 
@@ -82,7 +99,7 @@ The [ABI](../libfibercpu/src/kernel_dispatch.h) has four outcomes.
 | --- | --- |
 | Return | Write x0 and continue under the usual budget and stop checks |
 | Park | Preserve all arguments for restart, yield, and adopt the ticket on return to the lane |
-| Wake | Write the claimed count to x0 and yield for callback delivery after join |
+| Wake | Write the total claimed count to x0 and yield for outstanding owner callbacks |
 | Fallback | Pass the original SVC to the managed handler, keeping the rest of this slice on that path |
 
 The last direct PC and per-engine counts are copied back once per slice.
@@ -111,16 +128,28 @@ snapshots the bucket epoch, reads the word with the no-fault helper, and
 validates the epoch under the write lock before enqueue. Every wake advances
 the epoch, including an empty wake. A failed probe or changed epoch leaves
 the original syscall available for a fresh comparison by the managed worker
-or owner. No guest memory access
-or managed callback runs under a Rust lock.
+or owner. No guest memory access or managed callback runs under a Rust lock.
 
 Only private WAIT, WAIT_BITSET, WAKE and WAKE_BITSET enter this path, with
-no timeout, tracing, pending unmasked signal or seccomp filter. A matched
-wait or successful wake ends the lane's slice. After all lanes join, the
-owner publishes new waiter roots, delivers claimed tickets in bucket order,
-then arms any remaining waits through the ordinary async syscall path.
-A wake can therefore win in the same round as registration. Cancellation
-cannot reclaim a removed ticket. Checkpoints see only settled queue ordinals.
+no timeout, tracing, pending unmasked signal or seccomp filter.
+
+During direct WAIT, Rust atomically changes the running task to waiting
+and links the ticket to a reference-counted task status cell under the
+bucket lock. The caller releases the lock and polls for at most 64 spin
+hints while retaining its vCPU. A matching wake unlinks the ticket and
+changes the task back to running. Both lanes can continue within their
+original budgets without allocating a managed waiter or waiting for a join.
+This bounded polling consumes host CPU and may miss a descheduled peer.
+
+If the wait persists, the lane reacquires the bucket lock. A missing
+ticket means the wake won. Otherwise the lane detaches the status cell,
+restores the running state for syscall dispatch and transfers the same
+ticket to the owner path. Only tickets on that path count toward the
+managed key reference. One wake can select both kinds of tickets in FIFO
+order. Its guest result includes both, while only the owner completions
+enter the callback FIFO. After the join the scheduler publishes waiter
+roots, delivers claimed tickets and arms any remaining waits through the
+ordinary async syscall path. Checkpoints see only settled queue ordinals.
 
 Timed and shared waits, mixed-ISA execution, PI, requeue, and WAKE_OP retain
 owner dispatch. Guest CPUs are quiescent across CMP_REQUEUE comparisons or
@@ -149,7 +178,7 @@ The runner also accepts a managed Podish.Cli.dll. The first guest exercises
 thread identity, signal delivery, pipe duplication, epoll, eventfd, timerfd,
 mprotect, fork, COW, wait and resource limit isolation in one process tree.
 The second guest checks masked waits, CMP_REQUEUE, WAKE_OP and cross-process
-shared mapping identity after fork. Seven stress cases then cover futex,
+shared mapping identity after fork. Eight stress cases then cover futex,
 first-touch faults, FD operations, clocks and identity reads.
 
 For a dispatch microbenchmark, build `tests/aarch64/smp-syscall-stress.c` with
@@ -160,3 +189,12 @@ with checksum 50,005,000. Run the same binary with four vCPUs and region JIT,
 with and without the opt-out above. Discard one warmup per variant and
 alternate the order of paired runs. The printed time covers the guest loop
 through thread joins, excluding CLI startup.
+
+To measure the effect of same-slice resumption alone, keep direct entry
+enabled and compare the default with `FIBERISH_DISABLE_FUTEX_HANDOFF=1`.
+The `queued` mode requires one registered wait per iteration. The
+`handoff` mode requires registered waits in both directions, retrying
+empty wakes and periodically yielding for single-vCPU progress. With
+10,000 iterations it must report `futex-check=50005000 woken=20000`.
+The guest checks the payload after each handoff. Which wakes can finish
+before a join depends on host scheduling.

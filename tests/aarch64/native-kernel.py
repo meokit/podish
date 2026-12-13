@@ -12,6 +12,7 @@ CASES = [
     ("native-futex", ()),
     ("smp-futex-stress", ("200",)),
     ("smp-futex-stress", ("200", "queued")),
+    ("smp-futex-stress", ("200", "handoff")),
     ("smp-fault-stress", ("128",)),
     ("smp-fault-stress", ("64", "--processes")),
     ("smp-syscall-stress", ("fd", "100")),
@@ -43,6 +44,9 @@ def main():
                 env=dict(os.environ, PODISH_SKIP_BLOCKS_EXPORT="1"), check=True, timeout=90,
                 stdout=subprocess.PIPE, text=True)
             print(result.stdout.strip(), flush=True)
+            if name == "smp-futex-stress" and argv[-1] == "handoff":
+                if "futex-check=20100 woken=400 " not in result.stdout:
+                    raise RuntimeError("Incomplete bidirectional futex handoff")
             if name.startswith("native-") and f"{name}-ok" not in result.stdout:
                 raise RuntimeError(f"{name} guest did not finish")
 
