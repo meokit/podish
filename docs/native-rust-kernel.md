@@ -53,6 +53,10 @@ logical values and identities, never an FFI address or an allocator index.
   Keep the Rust range order and managed file roots aligned at every insertion,
   replacement and removal. The host gates also serialize calls taking exclusive
   Rust borrows of an FD table, file lock domain, pipe or registry.
+- The address space holds its registered engines and each engine records its
+  current address space. Native CPU pointers may be reused across runtimes.
+  An exec staging engine therefore uses its own mapping for dirty-page
+  capture until registered. Teardown removes membership before MMU release.
 - Native allocations can outlive their last use until SafeHandle finalization.
   Monitor process RSS alongside managed allocation and pause data. The extra
   FFI calls and serialized lookups may affect throughput. Functional tests do

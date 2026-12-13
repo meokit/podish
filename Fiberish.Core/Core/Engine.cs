@@ -117,6 +117,7 @@ public partial class Engine : IGuestCpu, IDisposable
 
     public IntPtr State { get; private set; }
     internal GCHandle GcHandle => _gcHandle;
+    internal VMAManager? RegisteredAddressSpace { get; set; }
     internal long AddressSpaceCodeCacheSequenceSeen { get; set; }
     internal nuint CurrentMmuIdentityInternal => _currentMmu.Identity;
     internal MmuHandle CurrentMmuInternal => _currentMmu.AddRefHandle();
@@ -1409,6 +1410,10 @@ public partial class Engine : IGuestCpu, IDisposable
         {
             if (State != IntPtr.Zero && X86Native.IsExecuting(State) != 0)
                 throw new InvalidOperationException("Cannot destroy an engine while it is executing guest code.");
+            // A direct disposal may precede SyscallManager.Close. Capture
+            // dirty mappings while this engine still owns its live MMU.
+            if (disposing && RegisteredAddressSpace is { } registered)
+                ProcessAddressSpaceSync.UnregisterEngineAddressSpace(registered, this);
             if (_currentMmu != null && !_currentMmu.IsClosed)
             {
                 try

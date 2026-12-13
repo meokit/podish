@@ -7,8 +7,6 @@ namespace Fiberish.Memory;
 internal static class ProcessAddressSpaceSync
 {
     private static readonly Lock AddressSpaceRegistryLock = new();
-    private static readonly Dictionary<VMAManager, HashSet<Engine>> EnginesByAddressSpace = [];
-    private static readonly Dictionary<IntPtr, (VMAManager AddressSpace, Engine Engine)> AddressSpaceByEngineState = [];
     [ThreadStatic] private static Stack<EngineSnapshotBuffer>? SnapshotBufferPool;
 
     internal sealed class WindowsHostMappedResizeScope
@@ -56,94 +54,30 @@ internal static class ProcessAddressSpaceSync
 
     internal static void RegisterEngineAddressSpace(VMAManager addressSpace, Engine engine)
     {
-        var state = engine.State;
-        if (state == IntPtr.Zero) return;
+        if (engine.State == IntPtr.Zero) return;
         engine.AddressSpaceCodeCacheSequenceSeen = addressSpace.CurrentCodeCacheSequence;
 
+        // Native CPU addresses can be recycled by unrelated runtimes. Keep
+        // membership on the actual objects through registration and teardown.
         lock (AddressSpaceRegistryLock)
         {
-            if (AddressSpaceByEngineState.TryGetValue(state, out var existing))
-            {
-                if (!ReferenceEquals(existing.AddressSpace, addressSpace))
-                {
-                    if (EnginesByAddressSpace.TryGetValue(existing.AddressSpace, out var oldSet))
-                    {
-                        oldSet.Remove(existing.Engine);
-                        if (oldSet.Count == 0)
-                            EnginesByAddressSpace.Remove(existing.AddressSpace);
-                    }
-                }
-                else
-                {
-                    if (!ReferenceEquals(existing.Engine, engine) &&
-                        EnginesByAddressSpace.TryGetValue(addressSpace, out var existingSet))
-                    {
-                        existingSet.Remove(existing.Engine);
-                        if (existingSet.Count == 0)
-                            EnginesByAddressSpace.Remove(addressSpace);
-                    }
-                }
-            }
-
-            if (!EnginesByAddressSpace.TryGetValue(addressSpace, out var set))
-            {
-                set = [];
-                EnginesByAddressSpace[addressSpace] = set;
-            }
-
-            set.Add(engine);
-            AddressSpaceByEngineState[state] = (addressSpace, engine);
+            if (ReferenceEquals(engine.RegisteredAddressSpace, addressSpace)) return;
+            engine.RegisteredAddressSpace?.RegisteredEngines.Remove(engine);
+            addressSpace.RegisteredEngines.Add(engine);
+            engine.RegisteredAddressSpace = addressSpace;
         }
     }
 
     internal static void UnregisterEngineAddressSpace(VMAManager addressSpace, Engine engine)
     {
-        var state = engine.State;
-        if (state == IntPtr.Zero) return;
-
-        UnregisterEngineState(state, addressSpace, engine);
-    }
-
-    internal static void UnregisterEngineState(IntPtr state, VMAManager? fallbackAddressSpace = null,
-        Engine? fallbackEngine = null)
-    {
-        if (state == IntPtr.Zero) return;
-
+        if (engine.State == IntPtr.Zero) return;
         lock (AddressSpaceRegistryLock)
         {
-            if (!AddressSpaceByEngineState.TryGetValue(state, out var existing))
-            {
-                if (fallbackAddressSpace != null && fallbackEngine != null)
-                    fallbackAddressSpace.CaptureDirtySharedPages(fallbackEngine);
-
-                if (fallbackAddressSpace != null && fallbackEngine != null &&
-                    EnginesByAddressSpace.TryGetValue(fallbackAddressSpace, out var fallbackSet))
-                {
-                    fallbackSet.Remove(fallbackEngine);
-                    if (fallbackSet.Count == 0)
-                        EnginesByAddressSpace.Remove(fallbackAddressSpace);
-                }
-
-                return;
-            }
-
-            existing.AddressSpace.CaptureDirtySharedPages(existing.Engine);
-            AddressSpaceByEngineState.Remove(state);
-            if (EnginesByAddressSpace.TryGetValue(existing.AddressSpace, out var set))
-            {
-                set.Remove(existing.Engine);
-                if (set.Count == 0)
-                    EnginesByAddressSpace.Remove(existing.AddressSpace);
-            }
-
-            if (fallbackAddressSpace != null && fallbackEngine != null &&
-                !ReferenceEquals(existing.AddressSpace, fallbackAddressSpace) &&
-                EnginesByAddressSpace.TryGetValue(fallbackAddressSpace, out var additionalFallbackSet))
-            {
-                additionalFallbackSet.Remove(fallbackEngine);
-                if (additionalFallbackSet.Count == 0)
-                    EnginesByAddressSpace.Remove(fallbackAddressSpace);
-            }
+            // A private exec staging engine has mappings before registration.
+            var current = engine.RegisteredAddressSpace ?? addressSpace;
+            current.CaptureDirtySharedPages(engine);
+            current.RegisteredEngines.Remove(engine);
+            engine.RegisteredAddressSpace = null;
         }
     }
 
@@ -173,14 +107,13 @@ internal static class ProcessAddressSpaceSync
 
         lock (AddressSpaceRegistryLock)
         {
-            if (EnginesByAddressSpace.TryGetValue(addressSpace, out var set))
-                foreach (var engine in set)
-                {
-                    var state = engine.State;
-                    if (state == IntPtr.Zero) continue;
-                    if (!seenStates.Add(state)) continue;
-                    engines.Add(engine);
-                }
+            foreach (var engine in addressSpace.RegisteredEngines)
+            {
+                var state = engine.State;
+                if (state == IntPtr.Zero) continue;
+                if (!seenStates.Add(state)) continue;
+                engines.Add(engine);
+            }
         }
     }
 
@@ -189,9 +122,7 @@ internal static class ProcessAddressSpaceSync
         var min = long.MaxValue;
         lock (AddressSpaceRegistryLock)
         {
-            if (!EnginesByAddressSpace.TryGetValue(addressSpace, out var set))
-                return long.MaxValue;
-            foreach (var engine in set)
+            foreach (var engine in addressSpace.RegisteredEngines)
             {
                 if (engine.State == IntPtr.Zero) continue;
                 if (engine.AddressSpaceCodeCacheSequenceSeen < min)

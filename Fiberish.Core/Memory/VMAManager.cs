@@ -46,6 +46,7 @@ public partial class VMAManager
     public GuestAddressSpaceLayout? Layout { get; set; }
     internal ProcessAddressSpaceHandle? AddressSpaceHandle { get; private set; }
     internal MemoryRuntimeContext MemoryContext { get; }
+    internal HashSet<Engine> RegisteredEngines { get; } = new(ReferenceEqualityComparer.Instance);
 #if FIBER_I386_SMP
     // Restore prefaults executable pages before the engine has a task owner.
     internal bool CheckpointI386SmpPrefault { get; set; }
