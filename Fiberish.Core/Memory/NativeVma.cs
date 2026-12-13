@@ -9,6 +9,11 @@ internal sealed class NativeRangeHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
     internal NativeRangeHandle() : base(true) => SetHandle(fk_area_new());
     protected override bool ReleaseHandle() { fk_area_drop(handle); return true; }
+    [DllImport(NativeKernel.Library)] internal static extern ulong fk_area_get(NativeRangeHandle area, uint field);
+    [DllImport(NativeKernel.Library)] internal static extern void fk_area_set(NativeRangeHandle area, uint field, ulong value);
+    [DllImport(NativeKernel.Library)] internal static extern void fk_area_trim_zero(NativeRangeHandle area);
+    [DllImport(NativeKernel.Library)] internal static extern int fk_area_copy_subrange(NativeRangeHandle area, NativeRangeHandle sibling, ulong start, ulong end, int fileBacked, ulong pageSize);
+    [DllImport(NativeKernel.Library)] internal static extern int fk_area_unmap_part(NativeRangeHandle area, NativeRangeHandle sibling, ulong start, ulong end, int fileBacked, ulong pageSize, uint operation);
     [DllImport(NativeKernel.Library)] private static extern nint fk_area_new();
     [DllImport(NativeKernel.Library)] private static extern void fk_area_drop(nint area);
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_area_start(NativeRangeHandle area);

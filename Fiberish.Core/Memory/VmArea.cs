@@ -43,12 +43,59 @@ public class VmArea
     public ulong Start { get; set; }
     public ulong End { get; set; } // Exclusive
 #endif
+#if FIBER_NATIVE_KERNEL
+    // Values match the native Range metadata slots in vma.rs.
+    private enum Metadata : uint
+    {
+        Perms, Flags, Offset, VmPgoff, DontFork, IsDeviceStaging, WipeOnFork,
+        LockOnFault, GrowDownLimit, GrowDownGuardGap, SyntheticZeroStart, SyntheticZeroEnd
+    }
+    internal enum UnmapOperation : uint { Head, Tail, Middle }
+    private ulong GetMetadata(Metadata field) => NativeRangeHandle.fk_area_get(Range, (uint)field);
+    private void SetMetadata(Metadata field, ulong value) => NativeRangeHandle.fk_area_set(Range, (uint)field, value);
+    internal void UnmapPart(VmArea sibling, ulong start, ulong end, UnmapOperation operation)
+    {
+        var result = NativeRangeHandle.fk_area_unmap_part(Range, sibling.Range, start, end,
+            File != null ? 1 : 0, LinuxConstants.PageSize, (uint)operation);
+        if (result == -2) throw new OverflowException();
+        if (result != 0) throw new InvalidOperationException("Invalid VMA unmap transition.");
+    }
+    internal VmArea CreateSplitSibling(ulong start, ulong end, VmaFileMapping? fileMapping)
+    {
+        var sibling = new VmArea();
+        var result = NativeRangeHandle.fk_area_copy_subrange(Range, sibling.Range, start, end,
+            File != null ? 1 : 0, LinuxConstants.PageSize);
+        if (result == -2) throw new OverflowException();
+        if (result != 0) throw new InvalidOperationException("Invalid VMA split transition.");
+        sibling.FileMapping = fileMapping;
+        sibling.Name = Name;
+        sibling.AnonymousName = AnonymousName;
+        sibling.VmMapping = VmMapping;
+        sibling.VmAnonVma = VmAnonVma;
+        sibling.VmAnonVma?.AddRef();
+        VmMapping?.AddRef();
+        return sibling;
+    }
+    public Protection Perms { get => (Protection)GetMetadata(Metadata.Perms); set => SetMetadata(Metadata.Perms, (ulong)value); }
+    public MapFlags Flags { get => (MapFlags)GetMetadata(Metadata.Flags); set => SetMetadata(Metadata.Flags, (ulong)value); }
+#else
     public Protection Perms { get; set; }
     public MapFlags Flags { get; set; }
+#endif
     public VmaFileMapping? FileMapping { get; set; }
     public LinuxFile? File => FileMapping?.File;
     public Inode? LogicalInode => FileMapping?.LogicalInode;
     public MappingBackedInode? BackingInode => FileMapping?.BackingInode;
+#if FIBER_NATIVE_KERNEL
+    public long Offset { get => unchecked((long)GetMetadata(Metadata.Offset)); set => SetMetadata(Metadata.Offset, unchecked((ulong)value)); }
+    public ulong VmPgoff { get => GetMetadata(Metadata.VmPgoff); set => SetMetadata(Metadata.VmPgoff, value); }
+    public bool DontFork { get => GetMetadata(Metadata.DontFork) != 0; set => SetMetadata(Metadata.DontFork, value ? 1UL : 0UL); }
+    public bool IsDeviceStaging { get => GetMetadata(Metadata.IsDeviceStaging) != 0; set => SetMetadata(Metadata.IsDeviceStaging, value ? 1UL : 0UL); }
+    public bool WipeOnFork { get => GetMetadata(Metadata.WipeOnFork) != 0; set => SetMetadata(Metadata.WipeOnFork, value ? 1UL : 0UL); }
+    public bool LockOnFault { get => GetMetadata(Metadata.LockOnFault) != 0; set => SetMetadata(Metadata.LockOnFault, value ? 1UL : 0UL); }
+    public ulong GrowDownLimit { get => GetMetadata(Metadata.GrowDownLimit); set => SetMetadata(Metadata.GrowDownLimit, value); }
+    public ulong GrowDownGuardGap { get => GetMetadata(Metadata.GrowDownGuardGap); set => SetMetadata(Metadata.GrowDownGuardGap, value); }
+#else
     public long Offset { get; set; }
     public ulong VmPgoff { get; set; }
     public bool DontFork { get; set; }
@@ -57,6 +104,7 @@ public class VmArea
     public bool LockOnFault { get; set; }
     public ulong GrowDownLimit { get; set; }
     public ulong GrowDownGuardGap { get; set; }
+#endif
 
     public string Name { get; set; } = string.Empty;
     // User-assigned anonymous mapping label; separate from internal mapping names.
@@ -68,8 +116,13 @@ public class VmArea
     ///     Null for MAP_SHARED and other non-private mappings.
     /// </summary>
     public AnonVma? VmAnonVma { get; set; }
+#if FIBER_NATIVE_KERNEL
+    public ulong SyntheticZeroStart { get => GetMetadata(Metadata.SyntheticZeroStart); set => SetMetadata(Metadata.SyntheticZeroStart, value); }
+    public ulong SyntheticZeroEnd { get => GetMetadata(Metadata.SyntheticZeroEnd); set => SetMetadata(Metadata.SyntheticZeroEnd, value); }
+#else
     public ulong SyntheticZeroStart { get; set; }
     public ulong SyntheticZeroEnd { get; set; }
+#endif
 
     public ulong Length => End - Start;
     public bool HasSyntheticZeroRange => SyntheticZeroStart < SyntheticZeroEnd;
@@ -138,6 +191,9 @@ public class VmArea
 
     public void TrimSyntheticZeroRangeToBounds()
     {
+#if FIBER_NATIVE_KERNEL
+        NativeRangeHandle.fk_area_trim_zero(Range);
+#else
         if (!HasSyntheticZeroRange || End <= Start)
         {
             SyntheticZeroStart = 0;
@@ -156,6 +212,7 @@ public class VmArea
 
         SyntheticZeroStart = clampedStart;
         SyntheticZeroEnd = clampedEnd;
+#endif
     }
 
     public bool TryGetSyntheticZeroPageSlice(ulong guestPageStart, out int zeroOffset, out int zeroLength)

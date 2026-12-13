@@ -1857,7 +1857,9 @@ public partial class VMAManager
 
             var oldStart = vma.Start;
             var oldEnd = vma.End;
+#if !FIBER_NATIVE_KERNEL
             var oldOffset = vma.Offset;
+#endif
 
             if (overlapStart == oldStart && overlapEnd == oldEnd)
             {
@@ -1866,8 +1868,11 @@ public partial class VMAManager
                 continue;
             }
 
-            var midDiff = (long)(overlapStart - oldStart);
             var originalFileMapping = vma.FileMapping;
+#if FIBER_NATIVE_KERNEL
+            var mid = vma.CreateSplitSibling(overlapStart, overlapEnd, null);
+#else
+            var midDiff = (long)(overlapStart - oldStart);
             var mid = new VmArea
             {
                 Start = overlapStart,
@@ -1892,22 +1897,20 @@ public partial class VMAManager
             };
             vma.VmMapping?.AddRef();
             mid.TrimSyntheticZeroRangeToBounds();
+#endif
             mutateVma(mid);
 
             var hasLeft = overlapStart > oldStart;
             var hasRight = overlapEnd < oldEnd;
             mid.FileMapping = hasLeft ? originalFileMapping?.AddRef() : originalFileMapping;
 
-            if (hasLeft)
-            {
-                vma.Start = oldStart;
-                vma.End = overlapStart;
-                vma.TrimSyntheticZeroRangeToBounds();
-            }
-
+            // Copy both siblings before clamping the original synthetic-zero range.
             VmArea? right = null;
             if (hasRight)
             {
+#if FIBER_NATIVE_KERNEL
+                right = vma.CreateSplitSibling(overlapEnd, oldEnd, originalFileMapping?.AddRef());
+#else
                 var rightDiff = (long)(overlapEnd - oldStart);
                 right = new VmArea
                 {
@@ -1933,6 +1936,7 @@ public partial class VMAManager
                 };
                 vma.VmMapping?.AddRef();
                 right.TrimSyntheticZeroRangeToBounds();
+#endif
             }
 
             if (!hasLeft)
@@ -1971,6 +1975,9 @@ public partial class VMAManager
             }
             else
             {
+                vma.Start = oldStart;
+                vma.End = overlapStart;
+                vma.TrimSyntheticZeroRangeToBounds();
                 replacements.Add(vma);
                 replacements.Add(mid);
                 (addedVmas ??= []).Add(mid);
@@ -2173,6 +2180,18 @@ public partial class VMAManager
                         CollectHostPagesForVmaRange(vma, addr, end, unmappedHostPages ??= []);
                         QueueUnmappedObjectPages(vma, addr, end, pendingObjectPageReleases ??= []);
                         UnregisterVmAreaAttachments(vma);
+#if FIBER_NATIVE_KERNEL
+                        var tailVmArea = new VmArea
+                        {
+                            FileMapping = vma.FileMapping?.AddRef(),
+                            Name = vma.Name,
+                            AnonymousName = vma.AnonymousName,
+                            VmMapping = vma.VmMapping,
+                            VmAnonVma = ShareVmAnonVmaForSplit(vma)
+                        };
+                        vma.VmMapping?.AddRef();
+                        vma.UnmapPart(tailVmArea, addr, end, VmArea.UnmapOperation.Middle);
+#else
                         var tailStart = end;
                         var tailEnd = vma.End;
                         long tailOffset = 0;
@@ -2209,6 +2228,7 @@ public partial class VMAManager
 
                         vma.End = addr;
                         vma.TrimSyntheticZeroRangeToBounds();
+#endif
                         replacements.Add(vma);
                         replacements.Add(tailVmArea);
                         (addedVmas ??= []).Add(tailVmArea);
@@ -2224,6 +2244,9 @@ public partial class VMAManager
                         CollectHostPagesForVmaRange(vma, vma.Start, end, unmappedHostPages ??= []);
                         QueueUnmappedObjectPages(vma, vma.Start, end, pendingObjectPageReleases ??= []);
                         UnregisterVmAreaAttachments(vma);
+#if FIBER_NATIVE_KERNEL
+                        vma.UnmapPart(vma, addr, end, VmArea.UnmapOperation.Head);
+#else
                         var diff = end - vma.Start;
                         var newVmPgoff = vma.GetPageIndex(end);
                         vma.Start = end;
@@ -2231,6 +2254,7 @@ public partial class VMAManager
                         if (vma.File != null)
                             vma.Offset += (long)diff;
                         vma.TrimSyntheticZeroRangeToBounds();
+#endif
                         replacements.Add(vma);
                         (registerAfter ??= []).Add(vma);
                         continue;
@@ -2243,8 +2267,12 @@ public partial class VMAManager
                         CollectHostPagesForVmaRange(vma, addr, vma.End, unmappedHostPages ??= []);
                         QueueUnmappedObjectPages(vma, addr, vma.End, pendingObjectPageReleases ??= []);
                         UnregisterVmAreaAttachments(vma);
+#if FIBER_NATIVE_KERNEL
+                        vma.UnmapPart(vma, addr, end, VmArea.UnmapOperation.Tail);
+#else
                         vma.End = addr;
                         vma.TrimSyntheticZeroRangeToBounds();
+#endif
                         replacements.Add(vma);
                         (registerAfter ??= []).Add(vma);
                     }
@@ -2355,7 +2383,9 @@ public partial class VMAManager
                 var oldStart = vma.Start;
                 var oldEnd = vma.End;
                 var oldPerms = vma.Perms;
+#if !FIBER_NATIVE_KERNEL
                 var oldOffset = vma.Offset;
+#endif
                 resetCodeCacheRange |= ((oldPerms ^ prot) & Protection.Exec) != 0;
 
                 // Fully covered: just flip perms.
@@ -2368,8 +2398,12 @@ public partial class VMAManager
                 }
 
                 // Prepare middle (the protected slice).
-                var midDiff = (long)(overlapStart - oldStart);
                 var originalFileMapping = vma.FileMapping;
+#if FIBER_NATIVE_KERNEL
+                var mid = vma.CreateSplitSibling(overlapStart, overlapEnd, null);
+                mid.Perms = prot;
+#else
+                var midDiff = (long)(overlapStart - oldStart);
                 var mid = new VmArea
                 {
                     Start = overlapStart,
@@ -2394,24 +2428,21 @@ public partial class VMAManager
                 };
                 vma.VmMapping?.AddRef();
                 mid.TrimSyntheticZeroRangeToBounds();
+#endif
 
                 // Left tail stays in the existing VmArea.
                 var hasLeft = overlapStart > oldStart;
                 var hasRight = overlapEnd < oldEnd;
                 mid.FileMapping = hasLeft ? originalFileMapping?.AddRef() : originalFileMapping;
 
-                if (hasLeft)
-                {
-                    vma.Start = oldStart;
-                    vma.End = overlapStart;
-                    vma.Perms = oldPerms;
-                    vma.TrimSyntheticZeroRangeToBounds();
-                }
-
+                // Copy both siblings before clamping the original synthetic-zero range.
                 // Right tail (if any) keeps old perms.
                 VmArea? right = null;
                 if (hasRight)
                 {
+#if FIBER_NATIVE_KERNEL
+                    right = vma.CreateSplitSibling(overlapEnd, oldEnd, originalFileMapping?.AddRef());
+#else
                     var rightDiff = (long)(overlapEnd - oldStart);
                     right = new VmArea
                     {
@@ -2437,6 +2468,7 @@ public partial class VMAManager
                     };
                     vma.VmMapping?.AddRef();
                     right.TrimSyntheticZeroRangeToBounds();
+#endif
                 }
 
                 if (!hasLeft)
@@ -2477,6 +2509,10 @@ public partial class VMAManager
                 }
                 else
                 {
+                    vma.Start = oldStart;
+                    vma.End = overlapStart;
+                    vma.Perms = oldPerms;
+                    vma.TrimSyntheticZeroRangeToBounds();
                     // Keep left in current slot; insert middle and optional right.
                     replacements.Add(vma);
                     replacements.Add(mid);

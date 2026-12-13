@@ -33,6 +33,102 @@ public class DeviceMappingSplitTests
     private static bool OwnsStaging(VmArea vma) => vma.Name == StagingName && vma.DontFork;
 
     [Fact]
+    public void ProtectionAndAdviceSplits_PreserveRightSyntheticZeroBounds()
+    {
+        using var env = new Env();
+        var area = env.Mm.MapDeviceStaging(env.Engine, 6ul * 4096, StagingName);
+        var start = area.Start;
+        var zeroEnd = start + 6ul * 4096 - 100;
+        area.SetSyntheticZeroRange(start + 100, zeroEnd);
+
+        Assert.Equal(0, env.Mm.Mprotect(start + 2ul * 4096, 4096, Protection.Read, env.Engine, out _));
+        var right = env.Mm.FindVmArea(start + 3ul * 4096)!;
+        Assert.Equal(right.Start, right.SyntheticZeroStart);
+        Assert.Equal(zeroEnd, right.SyntheticZeroEnd);
+
+        Assert.Equal(0, env.Mm.MadviseForkInheritance(start + 4ul * 4096, 4096, false));
+        var last = env.Mm.FindVmArea(start + 5ul * 4096)!;
+        Assert.Equal(last.Start, last.SyntheticZeroStart);
+        Assert.Equal(zeroEnd, last.SyntheticZeroEnd);
+    }
+
+    [Fact]
+    public void ProtectionAndAdviceSplits_PreserveBackingAndPageIndices()
+    {
+        using var env = new Env();
+        var original = env.Mm.MapDeviceStaging(env.Engine, 5ul * 4096, StagingName);
+        var start = original.Start;
+        var index = original.VmPgoff;
+        var mapping = original.VmMapping;
+        Assert.Equal(0, env.Mm.Mprotect(start + 2ul * 4096, 4096, Protection.Read, env.Engine, out _));
+        Assert.Equal(0, env.Mm.MadviseForkInheritance(start + 4096, 4096, false));
+        var head = env.Mm.FindVmArea(start)!;
+        var advised = env.Mm.FindVmArea(start + 4096)!;
+        var protectedArea = env.Mm.FindVmArea(start + 2ul * 4096)!;
+        var tail = env.Mm.FindVmArea(start + 3ul * 4096)!;
+        Assert.Same(original, head);
+        Assert.True(head.DontFork);
+        Assert.False(advised.DontFork);
+        Assert.True(protectedArea.DontFork);
+        Assert.Equal(Protection.Read, protectedArea.Perms);
+        Assert.Equal(index + 1, advised.VmPgoff);
+        Assert.Equal(index + 2, protectedArea.VmPgoff);
+        Assert.Equal(index + 3, tail.VmPgoff);
+        Assert.Same(mapping, advised.VmMapping);
+        Assert.Same(mapping, protectedArea.VmMapping);
+        Assert.Same(mapping, tail.VmMapping);
+    }
+
+    [Fact]
+    public void ProtectionSplit_ThrowsOnPageIndexOverflow()
+    {
+        using var env = new Env();
+        var area = env.Mm.MapDeviceStaging(env.Engine, 3ul * 4096, StagingName);
+        area.VmPgoff = uint.MaxValue;
+        Assert.Throws<OverflowException>(() =>
+            env.Mm.Mprotect(area.Start + 4096, 4096, Protection.Read, env.Engine, out _));
+    }
+
+    [Fact]
+    public void PartialUnmap_PreservesMetadataAndClampsZeroRanges()
+    {
+        using var env = new Env();
+        var original = env.Mm.MapDeviceStaging(env.Engine, 7ul * 4096, StagingName);
+        var start = original.Start;
+        var initialPage = original.VmPgoff;
+        original.GrowDownLimit = 123;
+        original.GrowDownGuardGap = 456;
+        original.WipeOnFork = true;
+        original.SetSyntheticZeroRange(start + 100, start + 7ul * 4096 - 100);
+
+        Assert.Equal(0, env.Mm.Munmap(start + 2ul * 4096, 4096, env.Engine));
+        var left = env.Mm.FindVmArea(start)!;
+        var right = env.Mm.FindVmArea(start + 3ul * 4096)!;
+        Assert.Same(original, left);
+        Assert.Equal(start + 2ul * 4096, left.End);
+        Assert.Equal(start + 100, left.SyntheticZeroStart);
+        Assert.Equal(left.End, left.SyntheticZeroEnd);
+        Assert.Equal(initialPage + 3, right.VmPgoff);
+        Assert.Equal(right.Start, right.SyntheticZeroStart);
+        Assert.Equal(start + 7ul * 4096 - 100, right.SyntheticZeroEnd);
+        Assert.Equal(left.Perms, right.Perms);
+        Assert.Equal(left.Flags, right.Flags);
+        Assert.Equal(left.VmMapping, right.VmMapping);
+        Assert.True(right.DontFork);
+        Assert.True(right.WipeOnFork);
+        Assert.Equal(123ul, right.GrowDownLimit);
+        Assert.Equal(456ul, right.GrowDownGuardGap);
+
+        Assert.Equal(0, env.Mm.Munmap(start + 3ul * 4096, 4096, env.Engine));
+        Assert.Equal(start + 4ul * 4096, right.Start);
+        Assert.Equal(initialPage + 4, right.VmPgoff);
+        Assert.Equal(right.Start, right.SyntheticZeroStart);
+        Assert.Equal(0, env.Mm.Munmap(start + 6ul * 4096, 4096, env.Engine));
+        Assert.Equal(start + 6ul * 4096, right.End);
+        Assert.Equal(right.End, right.SyntheticZeroEnd);
+    }
+
+    [Fact]
     public void SplitStagingMapping_StillReportsLive_AndTearsDownEveryFragment()
     {
         using var env = new Env();
