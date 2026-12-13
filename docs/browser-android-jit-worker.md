@@ -36,7 +36,10 @@ Parallel guest lanes use separate tables for standalone modules.
 Each batch reserves a contiguous range of 32 function-table entries.
 The Android default of 4,096 modules therefore reserves 131,072 entries
 in the owner Worker, including unused space in short batches. Parallel
-lanes keep their separate 1,024-entry single-block tables.
+lanes use the same `WasmJitBatchSlots` value for their separate
+single-block tables, with 4,096 entries per lane on Android. The
+[capacity sweep](browser-dispatch-study.md#browser-smp-lane-capacity)
+compares this setting with the former fixed 1,024 entries.
 
 After validating a compilation ticket the owner supplies the first table
 index as the immutable `batchBase` import. An active element segment

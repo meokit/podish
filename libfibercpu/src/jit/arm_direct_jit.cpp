@@ -125,20 +125,23 @@ void DetachWasmBlock(BasicBlock& block, uint16_t rearm_threshold) {
 
 #if FIBERCPU_BROWSER_SMP
 // Emscripten reuses the worker instance across pthread lifetimes. Reserve
-// its table range once, separately from the owner-only async batch slots.
+// a separate range from owner-only async batch slots. A later pool may
+// request more slots, and other table allocations may follow our old range.
 // clang-format off
 EM_JS(int, BrowserTableBase, (int count), {
     var table = typeof wasmTable !== 'undefined' ? wasmTable : __indirect_function_table;
     if (!globalThis.__fiberLaneTables) globalThis.__fiberLaneTables = new WeakMap();
     var tables = globalThis.__fiberLaneTables;
-    if (!tables.has(table)) {
+    var range = tables.get(table);
+    if (!range || range.count < count) {
         try {
-            tables.set(table, table.grow(count));
+            range = {base: table.grow(count), count: count};
+            tables.set(table, range);
         } catch (_) {
             return -1;
         }
     }
-    return tables.get(table);
+    return range.base;
 });
 
 // Compare the complete emitted program, including helper indices and all
@@ -170,9 +173,12 @@ EM_JS(int, InstallBrowserModule, (unsigned* pending, int slot, const uint8_t* pt
 });
 // clang-format on
 
-void CompileBrowserLane(BrowserLane& lane, BasicBlock& block, bool region, uint16_t rearm) {
-    if (lane.table_base < 0) lane.table_base = BrowserTableBase(lane.slots.size());
-    if (lane.table_base < 0) return;
+void CompileBrowserLane(BrowserLane& lane, BasicBlock& block, bool region, uint16_t rearm, unsigned capacity) {
+    if (lane.table_base < 0) {
+        lane.table_base = BrowserTableBase(capacity);
+        if (lane.table_base < 0) return;
+        lane.slots.resize(capacity);
+    }
 #if FIBERCPU_BROWSER_BOOT_PROFILE
     const auto emit_start = emscripten_get_now();
 #endif
@@ -184,11 +190,12 @@ void CompileBrowserLane(BrowserLane& lane, BasicBlock& block, bool region, uint1
     // Invalidated blocks leave holes. Never detach a live block if a
     // slot is already free, even if the hole precedes the clock hand.
     auto index = lane.cursor;
-    for (unsigned i = 0; i < lane.slots.size(); ++i) {
-        if (!lane.slots[index]) break;
-        index = (index + 1) % lane.slots.size();
+    const auto next = [&](unsigned i) { return i + 1 == lane.slots.size() ? 0u : i + 1; };
+    while (lane.slots[index]) {
+        index = next(index);
+        if (index == lane.cursor) break;
     }
-    while (lane.slots[index] && SecondChance(*lane.slots[index])) index = (index + 1) % lane.slots.size();
+    while (lane.slots[index] && SecondChance(*lane.slots[index])) index = next(index);
     const int slot = lane.table_base + index;
 #if FIBERCPU_BROWSER_BOOT_PROFILE
     const auto install_start = emscripten_get_now();
@@ -212,7 +219,7 @@ void CompileBrowserLane(BrowserLane& lane, BasicBlock& block, bool region, uint1
 #endif
     if (installed == 2) ++lane.slice->jit_peer_reuses;
     if (installed == 3) ++lane.slice->jit_local_reuses;
-    lane.cursor = (index + 1) % lane.slots.size();
+    lane.cursor = next(index);
     auto& owner = lane.slots[index];
     if (owner) {
         ++lane.slice->jit_evictions;
@@ -1148,7 +1155,8 @@ void ObserveArmDirectHotBlock(EmuState& engine, ArmBlock& block) {
     if (browser_lane) {
         if (!(block.flags & ArmBlock::FastJitFlag))
             arm_jit::CompileBrowserLane(*browser_lane, block, ArmDirectRegionEnabled(engine),
-                                        std::max<uint16_t>(HotThreshold(engine), 64));
+                                        std::max<uint16_t>(HotThreshold(engine), 64),
+                                        engine.mmu.code_cache().run_options->wasm_jit_batch_slots);
         return;
     }
 #endif

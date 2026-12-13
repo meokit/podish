@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <vector>
 struct BrowserSmpSlice;
 struct AArch64_RoundStop;
 
@@ -51,7 +52,8 @@ struct BrowserLane {
     unsigned linked_lookups = 0, linked_installs = 0;
     int index = 0;
     int lanes = 0;
-    std::array<aarch64::detail::BasicBlock*, 1024> slots{};
+    // Sized once per pool lane. Live blocks hold pointers into this storage.
+    std::vector<aarch64::detail::BasicBlock*> slots;
     int table_base = -1;
     unsigned cursor = 0;
 #if FIBERCPU_BROWSER_BOOT_PROFILE

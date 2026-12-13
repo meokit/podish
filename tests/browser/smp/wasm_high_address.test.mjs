@@ -9,7 +9,7 @@ function binding(file, name) {
     const begin = source.indexOf(', ' + name + ',');
     assert.ok(begin >= 0);
     const body = source.slice(source.indexOf('{', begin) + 1).split(/\n\s*\}\);/)[0];
-    return new Function('HEAPU8', 'wasmMemory', 'wasmTable', 'ptr', 'len',
+    return new Function('HEAPU8', 'wasmMemory', 'wasmTable', 'ptr', 'len', 'count',
         'const pending = 0, slot = 0, table_slot = 0, read_slow_idx = -1, write_slow_idx = -1;\n' + body);
 }
 
@@ -35,4 +35,21 @@ test('synchronous JIT installation and reuse profiling above 2 GiB', () => {
     } finally {
         delete globalThis.__podishWasmReuseProfile;
     }
+});
+
+test('SMP lane reservations survive worker reuse and larger slot counts', () => {
+    const reserve = binding('arm_direct_jit.cpp', 'BrowserTableBase');
+    const table = new WebAssembly.Table({ initial: 7, maximum: 6000, element: 'anyfunc' });
+    const base = count => reserve(null, null, table, 0, 0, count);
+    assert.equal(base(1024), 7);
+    assert.equal(base(257), 7);
+    assert.equal(table.grow(10), 1031); // Unrelated owner allocation.
+    assert.equal(base(4096), 1041);
+    assert.equal(base(4096), 1041);
+    assert.equal(base(8192), -1);
+    assert.equal(base(1024), 1041);
+    assert.equal(table.length, 5137);
+    const peer = new WebAssembly.Table({ initial: 3, element: 'anyfunc' });
+    assert.equal(reserve(null, null, peer, 0, 0, 257), 3);
+    assert.equal(peer.length, 260);
 });
