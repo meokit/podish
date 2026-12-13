@@ -15,6 +15,28 @@ public partial class Engine
     private ParallelFaultMode _parallelFaultMode;
     private bool _publishedStagedFaultPages;
     private bool _completedParallelSyscall;
+#if FIBER_NATIVE_KERNEL
+    internal bool CanStageFutex { get; private set; }
+    internal Waiter? StagedFutexWait { get; set; }
+    internal FutexKey? StagedFutexWake { get; set; }
+
+    // Finish the original SVC through normal async/ptrace bookkeeping. The
+    // comparison has already linearized, so FutexWait consumes the ticket
+    // without accessing the guest word or registering a second time.
+    internal void FinishStagedFutexWait(FutexManager futex)
+    {
+        _completedParallelSyscall = false;
+        try { _ = InterruptHandler!.Invoke(this, 0x80); }
+        finally
+        {
+            if (StagedFutexWait is { } abandoned)
+            {
+                StagedFutexWait = null;
+                futex.CancelWait(abandoned.Key, abandoned);
+            }
+        }
+    }
+#endif
     private GuestService _deferredGuestService;
     private uint _deferredInterruptVector;
     private Func<Engine, ulong, NativeFaultAccess, bool>? _taskFaultHandler;
@@ -128,6 +150,9 @@ public partial class Engine
         _deferredGuestService = GuestService.None;
         _deferGuestServices = true;
         _stepParallelGuest = stepping;
+#if FIBER_NATIVE_KERNEL
+        CanStageFutex = !mixedOwner && !stepping;
+#endif
         _parallelFaultMode = stepping ? ParallelFaultMode.None : faultMode;
         try
         {
@@ -141,6 +166,9 @@ public partial class Engine
         {
             _parallelFaultMode = ParallelFaultMode.None;
             _deferGuestServices = false;
+#if FIBER_NATIVE_KERNEL
+            CanStageFutex = false;
+#endif
         }
     }
 
@@ -167,6 +195,9 @@ public partial class Engine
             Owner is not FiberTask task || !task.Process.Syscalls.TryHandleParallelSyscall(this, task))
             return false;
 
+#if FIBER_NATIVE_KERNEL
+        if (StagedFutexWait != null || StagedFutexWake != null) X86Native.EmuYield(State);
+#endif
         _completedParallelSyscall = true;
         return true;
     }

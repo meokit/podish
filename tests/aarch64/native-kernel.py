@@ -9,6 +9,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 CASES = [
     ("native-kernel", ()),
+    ("native-futex", ()),
     ("smp-futex-stress", ("200",)),
     ("smp-futex-stress", ("200", "queued")),
     ("smp-fault-stress", ("128",)),
@@ -41,8 +42,8 @@ def main():
                 env=dict(os.environ, PODISH_SKIP_BLOCKS_EXPORT="1"), check=True, timeout=90,
                 stdout=subprocess.PIPE, text=True)
             print(result.stdout.strip(), flush=True)
-            if name == "native-kernel" and "native-kernel-ok" not in result.stdout:
-                raise RuntimeError("Kernel integration guest did not finish")
+            if name.startswith("native-") and f"{name}-ok" not in result.stdout:
+                raise RuntimeError(f"{name} guest did not finish")
 
 
 if __name__ == "__main__":

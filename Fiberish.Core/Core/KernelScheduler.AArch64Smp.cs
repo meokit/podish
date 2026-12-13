@@ -217,6 +217,9 @@ public partial class KernelScheduler
             var allowContinuation = cpus.FitsHostCpuCount && activeCount == cpus.Slices.Length && !HasPendingWakeWork() &&
                                     !_timerSystem.HasLiveTimerDueWithinTwoTicks();
             cpus.Run(count, allowContinuation);
+#if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
+            FinishParallelFutexes(cpus, count);
+#endif
 
             for (var index = 0; index < activeCount; ++index)
             {
@@ -242,6 +245,42 @@ public partial class KernelScheduler
                 cpus.Slices[index].Clear();
         }
     }
+
+#if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
+    private void FinishParallelFutexes(GuestVirtualCpus cpus, int count)
+    {
+        // Every new ticket must be rooted before draining any bucket:
+        // another lane may already have woken it in this very round.
+        bool hasFutexWork = false;
+        for (var i = 0; i < count; i++)
+        {
+            if (cpus.Slices[i].Task is not { } task) continue;
+            if (task.CPU.StagedFutexWait is { } waiter)
+            {
+                task.Process.Syscalls.Futex.PublishWait(waiter);
+                hasFutexWork = true;
+            }
+            hasFutexWork |= task.CPU.StagedFutexWake.HasValue;
+        }
+        if (!hasFutexWork) return;
+
+        // Deliver all claimed wakes before a deferred signal, mapping edit,
+        // timeout, requeue or task exit can run on the scheduler.
+        for (var i = 0; i < count; i++)
+        {
+            if (cpus.Slices[i].Task is not { } task || task.CPU.StagedFutexWake is not { } key) continue;
+            task.CPU.StagedFutexWake = null;
+            using (EnterGuestTaskContext(task))
+                task.Process.Syscalls.Futex.DrainParallel(key);
+        }
+        for (var i = 0; i < count; i++)
+        {
+            if (cpus.Slices[i].Task is not { } task || task.CPU.StagedFutexWait == null) continue;
+            using (EnterGuestTaskContext(task))
+                task.CPU.FinishStagedFutexWait(task.Process.Syscalls.Futex);
+        }
+    }
+#endif
 
     private bool TryDequeueAArch64Task(out FiberTask task, out bool foregroundDispatch)
     {

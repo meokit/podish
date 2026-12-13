@@ -639,8 +639,75 @@ public class Elf64LoaderTests
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ParallelFutexWaitCanBeClaimedBeforeOrAfterTheJoin(bool sameRound)
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        using var entered = new Barrier(2);
+        var timeout = scheduler.ScheduleTimer(8_000, () => scheduler.Running = false);
+        WriteProgram(runtime,
+        [
+            0xd2800c48, // mov x8, #98
+            0xd4000001, // svc #0
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // exit with futex result
+        ]);
+        var waiter = Start(runtime, scheduler);
+        var waker = await waiter.Clone((int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD |
+                                            LinuxConstants.CLONE_SIGHAND), 0, 0, 0, 0);
+        var mem = waiter.Process.Mem;
+        const ulong address = 1UL << 36;
+        Assert.Equal(address, mem.Mmap(address, LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous | MapFlags.FixedNoReplace, null, 0, "[parallel-futex]", waiter.CPU));
+        Assert.True(waiter.CPU.CopyToUser(address, new byte[4]));
+        Assert.True(mem.PrefaultRange(waiter.CPU.InstructionPointer & LinuxConstants.PageMask64,
+            LinuxConstants.PageSize, waiter.CPU, false));
+        var key = FutexKey.Private(mem, address, 0);
+        var syscalls = waiter.Process.Syscalls;
+        Configure(waiter, LinuxConstants.FUTEX_WAIT, 0);
+        Configure(waker, LinuxConstants.FUTEX_WAKE, 1);
+        var observed = false;
+        syscalls.ParallelSyscallDispatching = (engine, operation) =>
+        {
+            if (operation != X86SyscallNumbers.futex_time64) return;
+            Assert.True(entered.SignalAndWait(TimeSpan.FromSeconds(3)));
+            if (engine != waker.CPU) return;
+            observed = SpinWait.SpinUntil(() => syscalls.Futex.GetWaiterCount(key) == 1, TimeSpan.FromSeconds(3));
+        };
+        if (!sameRound)
+        {
+            // Force the ordinary owner wake after the worker's WAIT was armed.
+            waker.CPU.WriteArmRegister(1, LinuxConstants.FUTEX_WAKE);
+            syscalls.ParallelSyscallDispatching = (engine, op) =>
+            {
+                if (op == X86SyscallNumbers.futex_time64 && engine == waiter.CPU) observed = true;
+            };
+        }
+        scheduler.Run(10_000);
+        timeout.Cancel();
+        Assert.True(observed);
+        Assert.True(waiter.Exited);
+        Assert.True(waker.Exited);
+        Assert.Equal(0, waiter.ExitStatus);
+        Assert.Equal(1, waker.ExitStatus);
+        Assert.Equal(0, syscalls.Futex.CheckpointTotalWaiterCount);
+
+        static void Configure(FiberTask task, int op, ulong value)
+        {
+            task.CPU.WriteArmRegister(0, address);
+            task.CPU.WriteArmRegister(1, (uint)(op | LinuxConstants.FUTEX_PRIVATE_FLAG));
+            task.CPU.WriteArmRegister(2, value);
+            task.CPU.WriteArmRegister(3, 0);
+        }
+    }
+#endif
+
     [Fact]
-    public async Task ParallelPrivateFutexSkipsUnmatchedWakesAndOwnerClaimsOneGuestWaiter()
+    public async Task ParallelPrivateFutexSkipsUnmatchedWakesAndClaimsOneGuestWaiter()
     {
         using var runtime = CreateRuntime();
         using var scheduler = new KernelScheduler(2);

@@ -1,4 +1,5 @@
 #if FIBER_NATIVE_KERNEL
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Fiberish.Native;
@@ -27,7 +28,14 @@ internal sealed partial class NativeFutex : SafeHandleZeroOrMinusOneIsInvalid
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal readonly record struct Batch(int Count, int Drained, int Created);
+    internal readonly record struct Request(Key Source, Key Target, uint Mask, int Wake, int Second, int Requeue);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly record struct Batch(int First, int Second, int Drained, int TargetCreated, int TargetDrained,
+        int Required);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly record struct Completion(ulong Ticket, ulong Drained);
 
     internal NativeFutex() : base(true) => SetHandle(Create());
 
@@ -47,7 +55,17 @@ internal sealed partial class NativeFutex : SafeHandleZeroOrMinusOneIsInvalid
     internal static partial int WakeOp(uint encoded, uint oldValue, out uint newValue);
 
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_wait")]
-    internal static partial int Enqueue(NativeFutex table, Key key, ulong ticket, uint mask);
+    internal static partial int Enqueue(NativeFutex table, Key key, ulong ticket, uint mask, int ownerOnly,
+        ulong epoch);
+
+    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_epoch")]
+    internal static partial ulong Epoch(NativeFutex table, Key key);
+
+    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_wake_parallel")]
+    internal static partial int WakeParallel(NativeFutex table, Key key, uint mask, int count);
+
+    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_drain")]
+    internal static unsafe partial int Drain(NativeFutex table, Key key, Completion* output, int capacity);
 
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_remove")]
     internal static partial int Remove(NativeFutex table, Key key, ulong ticket);
@@ -65,30 +83,72 @@ internal sealed partial class NativeFutex : SafeHandleZeroOrMinusOneIsInvalid
     internal static partial ulong Next(NativeFutex table, Key key, ulong previous);
 
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_select")]
-    internal static unsafe partial Batch Select(NativeFutex table, Key key, Key target, uint mask,
+    internal static unsafe partial Batch Select(NativeFutex table, Request request,
         ulong* tickets, int capacity);
 }
 
 public partial class FutexManager
 {
-    // Single writer: the scheduler performs all mutations, including guest-word
-    // comparison before enqueue. SMP lanes may only probe the Rust table. The
-    // dictionary resolves callbacks, it never determines queue order/membership.
+    // Only the scheduler touches callback roots. Lanes use unique tickets
+    // and keep new waits rooted on their own engine until the join.
     private readonly NativeFutex _table = new();
     private readonly Dictionary<ulong, Waiter> _pending = [];
-    private ulong _ticket;
+    private long _ticket;
 
 #if FIBER_AARCH64_SMP
     internal bool CanCompleteEmptyPrivateWake(FutexKey key, int count, uint bitsetMask) =>
         count <= 0 || NativeFutex.HasMatch(_table, NativeFutex.Key.Of(key), bitsetMask) == 0;
+
+    internal ulong ReadEpoch(FutexKey key) => NativeFutex.Epoch(_table, NativeFutex.Key.Of(key));
+
+    internal Waiter? TryParkParallel(FutexKey key, uint mask, ulong epoch) =>
+        TryEnqueue(key, mask, false, NativeFutex.Key.Of(key), epoch);
+
+    internal void PublishWait(Waiter waiter) => _pending.Add(waiter.Ticket, waiter);
+
+    internal int WakeParallel(FutexKey key, int count, uint mask) =>
+        NativeFutex.WakeParallel(_table, NativeFutex.Key.Of(key), mask, count);
+
+    internal unsafe void DrainParallel(FutexKey key)
+    {
+        const int capacity = 64;
+        NativeFutex.Completion* ready = stackalloc NativeFutex.Completion[capacity];
+        var bucket = NativeFutex.Key.Of(key);
+        int count;
+        do
+        {
+            count = NativeFutex.Drain(_table, bucket, ready, capacity);
+            for (var i = 0; i < count; i++)
+            {
+                var completion = ready[i];
+                var waiter = _pending[completion.Ticket];
+                if (completion.Drained != 0) waiter.Key.ReleaseRef();
+                Complete(waiter);
+            }
+        } while (count == capacity);
+    }
 #endif
 
-    internal Waiter PrepareWait(FutexKey key, uint bitsetMask = LinuxConstants.FUTEX_BITSET_MATCH_ANY)
+    private Waiter? TryEnqueue(FutexKey key, uint mask, bool ownerOnly, NativeFutex.Key native, ulong epoch)
     {
-        var waiter = new Waiter(key) { BitsetMask = bitsetMask, Ticket = checked(++_ticket) };
+        var waiter = new Waiter(key) { BitsetMask = mask, Ticket = (ulong)Interlocked.Increment(ref _ticket) };
+        switch (NativeFutex.Enqueue(_table, native, waiter.Ticket, mask, ownerOnly ? 1 : 0, epoch))
+        {
+            case -2: return null;
+            case 0: return waiter;
+            case 1: key.AcquireRef(); return waiter;
+            default: throw new InvalidOperationException("Invalid futex ticket or mask.");
+        }
+    }
+
+    internal Waiter PrepareWait(FutexKey key, uint bitsetMask = LinuxConstants.FUTEX_BITSET_MATCH_ANY,
+        bool ownerOnly = false)
+    {
+        // Guest lanes are quiescent during owner dispatch and checkpoint restore.
+        var native = NativeFutex.Key.Of(key);
+        var waiter = TryEnqueue(key, bitsetMask, ownerOnly, native, NativeFutex.Epoch(_table, native))
+            ?? throw new InvalidOperationException("Concurrent wake during owner dispatch.");
         _pending.Add(waiter.Ticket, waiter);
-        if (NativeFutex.Enqueue(_table, NativeFutex.Key.Of(key), waiter.Ticket, bitsetMask) == 1)
-            key.AcquireRef();
         return waiter;
     }
 
@@ -146,43 +206,63 @@ public partial class FutexManager
         if (Remove(waiter)) waiter.TryCancel();
     }
 
+    private void Complete(Waiter waiter)
+    {
+        _pending.Remove(waiter.Ticket);
+        Withdraw(waiter);
+        waiter.TryComplete();
+    }
+
     internal int Wake(FutexKey key, int count, uint bitsetMask = LinuxConstants.FUTEX_BITSET_MATCH_ANY) =>
-        Select(key, null, count, bitsetMask);
+        count <= 0 ? 0 : Select(key, key, bitsetMask, count, 0, false).First;
 
     internal int Requeue(FutexKey sourceKey, FutexKey targetKey, int count) =>
-        Select(sourceKey, targetKey, count, 0);
+        count <= 0 ? 0 : Select(sourceKey, targetKey, uint.MaxValue, 0, count, true).Second;
 
-    private unsafe int Select(FutexKey key, FutexKey? target, int count, uint mask)
+    internal NativeFutex.Batch Select(FutexKey key, FutexKey target, uint mask, int wake, int second, bool requeue)
     {
-        if (count <= 0) return 0;
         var source = NativeFutex.Key.Of(key);
-        var dest = target.HasValue ? NativeFutex.Key.Of(target.Value) : default;
-        const int capacity = 64;
-        ulong* tickets = stackalloc ulong[capacity];
-        var total = 0;
-        while (total < count)
+        var dest = second == 0 ? source : NativeFutex.Key.Of(target);
+        var request = new NativeFutex.Request(source, dest, mask, wake, second, requeue ? 1 : 0);
+        Span<ulong> local = stackalloc ulong[64];
+        var batch = Apply(key, target, request, local);
+        if (batch.Required == 0) return batch;
+        // Only the quiescent owner runs compound operations, so the upper
+        // bound returned by Rust cannot grow between calls.
+        var buffer = ArrayPool<ulong>.Shared.Rent(batch.Required);
+        try
         {
-            var limit = Math.Min(count - total, capacity);
-            var batch = NativeFutex.Select(_table, source, dest, mask, tickets, limit);
-            if (batch.Created != 0) target!.Value.AcquireRef();
-            if (batch.Drained != 0) key.ReleaseRef();
-            for (var i = 0; i < batch.Count; i++)
-            {
-                var ticket = tickets[i];
-                var waiter = _pending[ticket];
-                Withdraw(waiter);
-                if (target.HasValue)
-                    waiter.Key = target.Value;
-                else
-                {
-                    _pending.Remove(ticket);
-                    waiter.TryComplete();
-                }
-            }
-            total += batch.Count;
-            if (batch.Count < limit || batch.Drained != 0) break;
+            batch = Apply(key, target, request, buffer);
+            if (batch.Required != 0) throw new InvalidOperationException("Futex queue grew during owner dispatch.");
+            return batch;
         }
-        return total;
+        finally { ArrayPool<ulong>.Shared.Return(buffer); }
+    }
+
+    private unsafe NativeFutex.Batch Apply(FutexKey key, FutexKey target, NativeFutex.Request request,
+        Span<ulong> tickets)
+    {
+        NativeFutex.Batch batch;
+        fixed (ulong* output = tickets)
+            batch = NativeFutex.Select(_table, request, output, tickets.Length);
+        if (batch.TargetCreated != 0) target.AcquireRef();
+        if (batch.Drained != 0) key.ReleaseRef();
+        if (batch.TargetDrained != 0) target.ReleaseRef();
+
+        // A callback may cancel or wake a moved waiter through its new key.
+        var count = batch.First + batch.Second;
+        if (request.Requeue != 0)
+        {
+            for (var i = batch.First; i < count; i++)
+            {
+                var waiter = _pending[tickets[i]];
+                Withdraw(waiter);
+                waiter.Key = target;
+            }
+            count = batch.First;
+        }
+        for (var i = 0; i < count; i++) Complete(_pending[tickets[i]]);
+        return batch;
     }
 
     internal int CheckpointTotalWaiterCount => _pending.Count;

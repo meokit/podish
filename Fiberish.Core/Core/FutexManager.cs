@@ -162,7 +162,8 @@ public partial class FutexManager
     }
 #endif
 
-    internal Waiter PrepareWait(FutexKey key, uint bitsetMask = LinuxConstants.FUTEX_BITSET_MATCH_ANY)
+    internal Waiter PrepareWait(FutexKey key, uint bitsetMask = LinuxConstants.FUTEX_BITSET_MATCH_ANY,
+        bool ownerOnly = false)
     {
         var queue = GetOrCreateQueue(key);
         var waiter = new Waiter(key) { BitsetMask = bitsetMask };

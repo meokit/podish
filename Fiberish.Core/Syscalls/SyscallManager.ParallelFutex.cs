@@ -28,6 +28,34 @@ public partial class SyscallManager
             return true;
         }
 
+        var key = ResolvePrivateFutexKeyUnchecked(address);
+#if FIBER_NATIVE_KERNEL
+        if (engine.CanStageFutex)
+        {
+            if (wait)
+            {
+                var epoch = Futex.ReadEpoch(key);
+                if (!TryReadUserUInt32(engine, address, out var word)) return false;
+                ParallelSyscallDispatching?.Invoke(engine, X86SyscallNumbers.futex_time64);
+                if (word != (uint)args[2])
+                {
+                    result = -(int)Errno.EAGAIN;
+                    return true;
+                }
+
+                // A conflicting wake forces a fresh comparison on the owner.
+                engine.StagedFutexWait = Futex.TryParkParallel(key, bitset, epoch);
+                return engine.StagedFutexWait != null;
+            }
+
+            if (!engine.CanCopyFromParallelGuest(address, 1)) return false;
+            ParallelSyscallDispatching?.Invoke(engine, X86SyscallNumbers.futex_time64);
+            result = Futex.WakeParallel(key, (int)(uint)args[2], bitset);
+            if (result < 0) return false; // PI waiters require owner coordination.
+            if (result > 0) engine.StagedFutexWake = key;
+            return true;
+        }
+#endif
         if (wait)
         {
             // This is only a failed comparison. The owner still registers
@@ -39,8 +67,8 @@ public partial class SyscallManager
         }
 
         if (!engine.CanCopyFromParallelGuest(address, 1)) return false;
-        // A parked matching waiter still gets the owner's immediate handoff.
-        if (!Futex.CanCompleteEmptyPrivateWake(ResolvePrivateFutexKeyUnchecked(address), (int)(uint)args[2], bitset))
+        // Mixed execution has no staged-futex join. Only probe here.
+        if (!Futex.CanCompleteEmptyPrivateWake(key, (int)(uint)args[2], bitset))
             return false;
         ParallelSyscallDispatching?.Invoke(engine, X86SyscallNumbers.futex_time64);
         return true;

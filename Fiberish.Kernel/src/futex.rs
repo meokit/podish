@@ -1,7 +1,7 @@
-//! Native futex queues. The scheduler registers, wakes, transfers PI and cancels
-//! waits. SMP lanes only probe, never dereference a managed waiter. No callbacks
-//! or guest memory accesses are made under the table lock.
-use std::collections::HashMap;
+//! Address-keyed futex buckets. Tickets identify managed waiters. Guest memory
+//! reads, page faults, scheduler work and callbacks never run under a lock.
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::RwLock;
 
 type Ticket = u64;
@@ -22,17 +22,22 @@ struct Queue {
     first: Ticket,
     last: Ticket,
     count: i32,
+    owner_only: i32,
 }
 
 struct Node {
     key: Key,
     mask: u32,
+    owner_only: bool,
     prev: Ticket,
     next: Ticket,
 }
 
 #[derive(Default)]
 struct State {
+    // Even an empty wake invalidates an in-flight compare-and-park.
+    epoch: u64,
+    ready: VecDeque<Completion>,
     queues: HashMap<Key, Queue>,
     // Intrusive links keep arbitrary cancellation O(1), including after requeue.
     nodes: HashMap<Ticket, Node>,
@@ -41,13 +46,34 @@ struct State {
 #[repr(C)]
 #[derive(Default, Debug)]
 pub struct Batch {
-    count: i32,
+    first: i32,
+    second: i32,
     drained: i32,
-    created: i32,
+    target_created: i32,
+    target_drained: i32,
+    required: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Completion {
+    ticket: Ticket,
+    drained: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Request {
+    source: Key,
+    target: Key,
+    mask: u32,
+    wake: i32,
+    second: i32,
+    requeue: i32,
 }
 
 impl State {
-    fn enqueue(&mut self, key: Key, id: Ticket, mask: u32) -> bool {
+    fn enqueue(&mut self, key: Key, id: Ticket, mask: u32, owner_only: bool) -> bool {
         let q = self.queues.entry(key).or_default();
         let prev = q.last;
         if prev == 0 {
@@ -57,11 +83,13 @@ impl State {
         }
         q.last = id;
         q.count += 1;
+        q.owner_only += owner_only as i32;
         self.nodes.insert(
             id,
             Node {
                 key,
                 mask,
+                owner_only,
                 prev,
                 next: 0,
             },
@@ -86,6 +114,7 @@ impl State {
             self.nodes.get_mut(&node.next).unwrap().prev = node.prev;
         }
         q.count -= 1;
+        q.owner_only -= node.owner_only as i32;
         let drained = q.count == 0;
         if drained {
             self.queues.remove(&key);
@@ -106,35 +135,154 @@ impl State {
         })
     }
 
-    fn select(&mut self, key: Key, target: Option<Key>, mask: u32, out: &mut [Ticket]) -> Batch {
-        let mut batch = Batch::default();
-        if target == Some(key) {
-            return batch;
-        }
+    fn count(&self, key: Key) -> i32 {
+        self.queues.get(&key).map_or(0, |q| q.count)
+    }
+
+    fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn wake(
+        &mut self,
+        key: Key,
+        mask: u32,
+        limit: i32,
+        mut deliver: impl FnMut(&mut Self, Completion),
+    ) -> i32 {
+        self.invalidate();
+        let mut count = 0;
         let mut id = self.first(key);
-        while id != 0 && (batch.count as usize) < out.len() {
+        while id != 0 && count < limit {
             let node = &self.nodes[&id];
             let next = node.next;
-            let bits = node.mask;
-            if target.is_some() || bits & mask != 0 {
-                batch.drained = self.remove(key, id).unwrap() as i32;
-                if let Some(dest) = target {
-                    batch.created |= self.enqueue(dest, id, bits) as i32;
-                }
-                out[batch.count as usize] = id;
-                batch.count += 1;
+            if node.mask & mask != 0 {
+                let drained = self.remove(key, id).unwrap() as u64;
+                deliver(
+                    self,
+                    Completion {
+                        ticket: id,
+                        drained,
+                    },
+                );
+                count += 1;
             }
             id = next;
+        }
+        count
+    }
+
+    // None means both keys hash to this bucket, even for distinct addresses.
+    fn select(&mut self, mut other: Option<&mut Self>, r: Request, ids: &mut [Ticket]) -> Batch {
+        let mut batch = Batch::default();
+        let count = self.count(r.source);
+        let need = if r.requeue != 0 || r.source == r.target {
+            count.min(r.wake.saturating_add(r.second))
+        } else {
+            count.min(r.wake).saturating_add(
+                other
+                    .as_deref()
+                    .unwrap_or(self)
+                    .count(r.target)
+                    .min(r.second),
+            )
+        };
+        // Retry with a larger buffer before removing anything. Large operations
+        // have the same linearization point as the stack-buffer fast path.
+        if need as usize > ids.len() {
+            batch.required = need;
+            return batch;
+        }
+
+        let mut output = ids.iter_mut();
+        batch.first = self.wake(r.source, r.mask, r.wake, |_, c| {
+            *output.next().unwrap() = c.ticket;
+            batch.drained |= c.drained as i32;
+        });
+        if r.second == 0 {
+            return batch;
+        }
+        if r.requeue == 0 {
+            batch.second = other
+                .unwrap_or(self)
+                .wake(r.target, u32::MAX, r.second, |_, c| {
+                    *output.next().unwrap() = c.ticket;
+                    batch.target_drained |= c.drained as i32;
+                });
+        } else if r.source != r.target {
+            if let Some(dest) = other.as_deref_mut() {
+                dest.invalidate();
+            }
+            while batch.second < r.second {
+                let id = self.first(r.source);
+                if id == 0 {
+                    break;
+                }
+                let node = &self.nodes[&id];
+                let (mask, owner_only) = (node.mask, node.owner_only);
+                batch.drained |= self.remove(r.source, id).unwrap() as i32;
+                batch.target_created |= other
+                    .as_deref_mut()
+                    .unwrap_or(self)
+                    .enqueue(r.target, id, mask, owner_only)
+                    as i32;
+                *output.next().unwrap() = id;
+                batch.second += 1;
+            }
         }
         batch
     }
 }
 
+#[repr(align(64))]
 #[derive(Default)]
-pub struct Table(RwLock<State>);
+struct Bucket(RwLock<State>);
+
+pub struct Table {
+    hash: RandomState,
+    buckets: Box<[Bucket]>,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            hash: RandomState::new(),
+            buckets: (0..64).map(|_| Bucket::default()).collect(),
+        }
+    }
+}
+
+impl Table {
+    fn index(&self, key: Key) -> usize {
+        self.hash.hash_one(key) as usize % self.buckets.len()
+    }
+
+    fn bucket(&self, key: Key) -> &RwLock<State> {
+        &self.buckets[self.index(key)].0
+    }
+
+    fn select(&self, r: Request, ids: &mut [Ticket]) -> Batch {
+        let a = self.index(r.source);
+        let b = if r.second > 0 {
+            self.index(r.target)
+        } else {
+            a
+        };
+        let mut low = self.buckets[a.min(b)].0.write().unwrap();
+        if a == b {
+            return low.select(None, r, ids);
+        }
+        let mut high = self.buckets[a.max(b)].0.write().unwrap();
+        if a < b {
+            low.select(Some(&mut high), r, ids)
+        } else {
+            high.select(Some(&mut low), r, ids)
+        }
+    }
+}
 
 // C ABI: a SafeHandle owns each table and holds a reference across each call.
-// Ticket zero is the end sentinel. IDs are assigned once by the owning scheduler.
+// Ticket zero is the end sentinel. The caller assigns unique IDs across all lanes.
 #[no_mangle]
 pub extern "C" fn fk_futex_new() -> *mut Table {
     Box::into_raw(Box::default())
@@ -148,19 +296,70 @@ pub unsafe extern "C" fn fk_futex_free(table: *mut Table) {
     unsafe { drop(Box::from_raw(table)) }
 }
 
+// A lane snapshots the epoch, then performs an aligned no-fault atomic load.
+// If any wake intervened, even one finding no waiter, the caller must reread
+// the word. Concurrent enqueues commute and need not invalidate one another.
 #[no_mangle]
-pub extern "C" fn fk_futex_wait(table: &Table, key: Key, id: Ticket, mask: u32) -> i32 {
-    let mut state = table.0.write().unwrap();
-    if id == 0 || state.nodes.contains_key(&id) {
+pub extern "C" fn fk_futex_epoch(table: &Table, key: Key) -> u64 {
+    table.bucket(key).read().unwrap().epoch
+}
+
+#[no_mangle]
+pub extern "C" fn fk_futex_wait(
+    table: &Table,
+    key: Key,
+    id: Ticket,
+    mask: u32,
+    owner_only: i32,
+    epoch: u64,
+) -> i32 {
+    let mut state = table.bucket(key).write().unwrap();
+    if state.epoch != epoch {
+        return -2;
+    }
+    if id == 0 || mask == 0 || state.nodes.contains_key(&id) {
         return -1;
     }
-    state.enqueue(key, id, mask) as i32
+    state.enqueue(key, id, mask, owner_only != 0) as i32
+}
+
+// A successful lane wake claims tickets immediately. The owner drains the
+// bucket in claim order after joining every lane and publishing new waits.
+#[no_mangle]
+pub extern "C" fn fk_futex_wake_parallel(table: &Table, key: Key, mask: u32, count: i32) -> i32 {
+    let mut s = table.bucket(key).write().unwrap();
+    if s.queues.get(&key).is_some_and(|q| q.owner_only != 0) {
+        return -1;
+    }
+    s.wake(key, mask, count, |state, c| state.ready.push_back(c))
+}
+
+/// # Safety
+/// out must hold capacity exclusively writable completion records.
+#[no_mangle]
+pub unsafe extern "C" fn fk_futex_drain(
+    table: &Table,
+    key: Key,
+    out: *mut Completion,
+    capacity: i32,
+) -> i32 {
+    if out.is_null() || capacity <= 0 {
+        return 0;
+    }
+    let mut s = table.bucket(key).write().unwrap();
+    let n = s.ready.len().min(capacity as usize);
+    for (i, item) in s.ready.drain(..n).enumerate() {
+        unsafe {
+            out.add(i).write(item);
+        }
+    }
+    n as i32
 }
 
 #[no_mangle]
 pub extern "C" fn fk_futex_remove(table: &Table, key: Key, id: Ticket) -> i32 {
     table
-        .0
+        .bucket(key)
         .write()
         .unwrap()
         .remove(key, id)
@@ -169,26 +368,20 @@ pub extern "C" fn fk_futex_remove(table: &Table, key: Key, id: Ticket) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn fk_futex_has_match(table: &Table, key: Key, mask: u32) -> i32 {
-    let state = table.0.read().unwrap();
+    let state = table.bucket(key).read().unwrap();
     let found = state.iter(key).any(|id| state.nodes[&id].mask & mask != 0);
     found as i32
 }
 
 #[no_mangle]
 pub extern "C" fn fk_futex_count(table: &Table, key: Key) -> i32 {
-    table
-        .0
-        .read()
-        .unwrap()
-        .queues
-        .get(&key)
-        .map_or(0, |q| q.count)
+    table.bucket(key).read().unwrap().count(key)
 }
 
 #[no_mangle]
 pub extern "C" fn fk_futex_ordinal(table: &Table, key: Key, id: Ticket) -> i32 {
     table
-        .0
+        .bucket(key)
         .read()
         .unwrap()
         .iter(key)
@@ -200,7 +393,7 @@ pub extern "C" fn fk_futex_ordinal(table: &Table, key: Key, id: Ticket) -> i32 {
 // may have changed since registration. No writers race that traversal.
 #[no_mangle]
 pub extern "C" fn fk_futex_next(table: &Table, key: Key, id: Ticket) -> Ticket {
-    let state = table.0.read().unwrap();
+    let state = table.bucket(key).read().unwrap();
     if id == 0 {
         state.first(key)
     } else {
@@ -212,30 +405,20 @@ pub extern "C" fn fk_futex_next(table: &Table, key: Key, id: Ticket) -> Ticket {
     }
 }
 
-/// Target owner 0 selects a masked wake. Otherwise append to the target FIFO.
-/// The scheduler batches IDs on its stack and runs callbacks after unlocking.
-///
 /// # Safety
-/// The caller must supply an exclusive, writable buffer for `capacity` tickets.
+/// The caller supplies capacity exclusively writable tickets.
 #[no_mangle]
 pub unsafe extern "C" fn fk_futex_select(
     table: &Table,
-    key: Key,
-    target: Key,
-    mask: u32,
+    request: Request,
     out: *mut Ticket,
     capacity: i32,
 ) -> Batch {
-    if out.is_null() || capacity <= 0 || capacity > 64 {
+    if out.is_null() || capacity <= 0 || request.wake < 0 || request.second < 0 {
         return Batch::default();
     }
-    // SAFETY: the caller provides capacity writable, non-aliased tickets.
     let ids = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
-    table
-        .0
-        .write()
-        .unwrap()
-        .select(key, (target.owner != 0).then_some(target), mask, ids)
+    table.select(request, ids)
 }
 
 // FUTEX_WAKE_OP compares the pre-update value as a signed 32-bit integer.
@@ -287,24 +470,38 @@ mod tests {
     };
     const B: Key = Key { owner: 2, ..A };
 
+    fn request(source: Key, target: Key, mask: u32, wake: i32, second: i32) -> Request {
+        Request {
+            source,
+            target,
+            mask,
+            wake,
+            second,
+            requeue: 1,
+        }
+    }
+
     #[test]
     fn masked_wake_then_requeue_append_and_cancel() {
         let mut s = State::default();
-        s.enqueue(B, 5, 1);
+        s.enqueue(B, 5, 1, false);
         for i in 1..=4 {
-            s.enqueue(A, i, 1 << (i % 2));
+            s.enqueue(A, i, 1 << (i % 2), false);
         }
         let mut out = [0; 2];
-        let batch = s.select(A, None, 1, &mut out);
+        let batch = s.select(None, request(A, B, 1, 2, 0), &mut out);
         assert_eq!(out, [2, 4]);
-        assert_eq!((batch.count, batch.drained), (2, 0));
-        let batch = s.select(A, Some(B), 0, &mut out);
-        assert_eq!((batch.count, batch.drained, batch.created), (2, 1, 0));
+        assert_eq!((batch.first, batch.drained), (2, 0));
+        let batch = s.select(None, request(A, B, 0, 0, 2), &mut out);
+        assert_eq!(
+            (batch.second, batch.drained, batch.target_created),
+            (2, 1, 0)
+        );
         assert_eq!(s.remove(A, 1), None);
         assert_eq!(s.iter(B).collect::<Vec<_>>(), [5, 1, 3]);
         assert_eq!(s.remove(B, 1), Some(false));
         assert_eq!(s.remove(B, 1), None);
-        assert_eq!(s.select(B, None, 2, &mut out).count, 1);
+        assert_eq!(s.select(None, request(B, A, 2, 2, 0), &mut out).first, 1);
         assert_eq!(out[0], 3);
         assert_eq!(s.remove(B, 5), Some(true));
         assert!(s.queues.is_empty() && s.nodes.is_empty());
@@ -329,7 +526,7 @@ mod tests {
     fn wake_cancel_have_one_winner() {
         let table = Table::default();
         for i in 1..=1024 {
-            assert_eq!(fk_futex_wait(&table, A, i, 1), i32::from(i == 1));
+            assert_eq!(fk_futex_wait(&table, A, i, 1, 0, 0), i32::from(i == 1));
         }
         std::thread::scope(|scope| {
             let cancel = scope.spawn(|| {
@@ -339,15 +536,90 @@ mod tests {
             });
             let mut woken = 0;
             while fk_futex_has_match(&table, A, 1) != 0 {
-                woken += table
-                    .0
-                    .write()
-                    .unwrap()
-                    .select(A, None, 1, &mut [0; 16])
-                    .count;
+                woken += table.select(request(A, B, 1, 16, 0), &mut [0; 16]).first;
             }
             assert_eq!(cancel.join().unwrap() + woken as usize, 1024);
         });
         assert_eq!(fk_futex_count(&table, A), 0);
+    }
+    fn other_key(table: &Table, collide: bool) -> Key {
+        (2..)
+            .map(|owner| Key { owner, ..A })
+            .find(|&k| (table.index(A) == table.index(k)) == collide)
+            .unwrap()
+    }
+
+    #[test]
+    fn opposite_requeues_preserve_every_ticket_including_bucket_collisions() {
+        for collide in [true, false] {
+            let table = Table::default();
+            let b = other_key(&table, collide);
+            for id in 1..=128 {
+                assert!(fk_futex_wait(&table, A, id, 1, 0, 0) >= 0);
+            }
+            std::thread::scope(|s| {
+                for (source, dest) in [(A, b), (b, A)] {
+                    let t = &table;
+                    s.spawn(move || {
+                        for _ in 0..2000 {
+                            t.select(request(source, dest, 0, 0, 7), &mut [0; 7]);
+                        }
+                    });
+                }
+            });
+            let mut ids = [0; 128];
+            let mut both = request(A, b, 1, i32::MAX, i32::MAX);
+            both.requeue = 0;
+            let batch = table.select(both, &mut ids);
+            assert_eq!(batch.first + batch.second, 128);
+            ids.sort_unstable();
+            assert!(ids.into_iter().eq(1..=128));
+        }
+    }
+
+    #[test]
+    fn retry_has_no_side_effects_and_same_key_wakes_never_count_twice() {
+        let t = Table::default();
+        for i in 1..=130 {
+            assert!(fk_futex_wait(&t, A, i, 1, 0, 0) >= 0);
+        }
+        let r = request(A, B, 1, 65, i32::MAX);
+        let small = t.select(r, &mut [0; 64]);
+        assert_eq!(small.required, 130);
+        assert_eq!(fk_futex_count(&t, A), 130);
+        assert_eq!(fk_futex_epoch(&t, A), 0);
+        let mut ids = [0; 130];
+        let b = t.select(r, &mut ids);
+        assert_eq!(
+            (b.first, b.second, b.drained, b.target_created),
+            (65, 65, 1, 1)
+        );
+        assert!(ids.into_iter().eq(1..=130));
+        let mut same = request(B, B, 1, 50, 50);
+        same.requeue = 0;
+        let b = t.select(same, &mut ids);
+        assert_eq!(
+            (b.first, b.second, b.drained, b.target_drained),
+            (50, 15, 0, 1)
+        );
+        assert!(ids[..65].iter().copied().eq(66..=130));
+    }
+
+    #[test]
+    fn empty_wake_invalidates_compare_and_pi_queue_defers_to_owner() {
+        let t = Table::default();
+        let epoch = fk_futex_epoch(&t, A);
+        assert_eq!(fk_futex_wake_parallel(&t, A, 1, 1), 0);
+        assert_eq!(fk_futex_wait(&t, A, 1, 1, 0, epoch), -2);
+        let epoch = fk_futex_epoch(&t, A);
+        assert_eq!(fk_futex_wait(&t, A, 1, 1, 0, epoch), 1);
+        assert_eq!(fk_futex_wait(&t, A, 2, 1, 1, epoch), 0);
+        assert_eq!(fk_futex_wake_parallel(&t, A, 1, 1), -1);
+        assert_eq!(fk_futex_remove(&t, A, 2), 0);
+        assert_eq!(fk_futex_wake_parallel(&t, A, 1, 1), 1);
+        assert_eq!(fk_futex_remove(&t, A, 1), -1);
+        let mut c = Completion::default();
+        assert_eq!(unsafe { fk_futex_drain(&t, A, &mut c, 1) }, 1);
+        assert_eq!((c.ticket, c.drained), (1, 1));
     }
 }

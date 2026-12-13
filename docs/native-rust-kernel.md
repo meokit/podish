@@ -17,7 +17,7 @@ symbols. Wasm32 excludes the Cargo dependency. Browser keeps the managed paths.
 | [scheduler](../Fiberish.Kernel/src/scheduler.rs) | Priority donation closure, aging, ordering and affinity assignment | Ready queue, thread context, CPU execution and joins |
 | [timer](../Fiberish.Kernel/src/timer.rs) | Hierarchical wheel, expiration, cancellation and deadline queries | Clock, callback lifetime and execution |
 | [signal](../Fiberish.Kernel/src/signal.rs) | Dispositions, pending queues, masks, delivery and signalfd selection | Guest frames, ptrace, signal delivery and task wake |
-| [futex](../Fiberish.Kernel/src/futex.rs) | Private/shared keys, ticket queues, masked wake, requeue and wake-op calculation | Guest word access, PI owner coordination, cancellation and wake callbacks |
+| [futex](../Fiberish.Kernel/src/futex.rs) | Private/shared keyed buckets, ticket registration and cancellation, masked wake, two-key operations and completion FIFOs | Guest memory access, PI owner coordination, timers, delivery of wake callbacks |
 | [vma](../Fiberish.Kernel/src/vma.rs) | Shared range endpoints, ordered index, overlap windows and free region selection | File bindings, splitting and merging, page faults, backing pages, COW and JIT invalidation |
 | [dac](../Fiberish.Kernel/src/dac.rs) | Creation mode, DAC lookup, chmod/chown and sticky directory checks | Inode attributes, supplementary group membership and path resolution |
 | [fd](../Fiberish.Kernel/src/fd.rs) | FD allocation, reservations, duplication, replacement, CLOEXEC, fork and range close | File description lifetime, Binder slot identity, final close and driver calls |
@@ -45,9 +45,9 @@ logical values and identities, never an FFI address or an allocator index.
   pins its file under the table gate and releases the gate before I/O.
 - A worker enters through the existing guarded AArch64 syscall dispatcher.
   Identity reads 172–178 run in Rust after the existing ABI and seccomp checks.
-  Blocking calls, PI ownership, actual futex sleep/wake and mapping mutations
-  still require the owner. An SMP empty-queue probe does not dequeue a waiter.
-  Rust releases queue locks before any C# continuation runs.
+  The worker can register private untimed futex waits and claim matching
+  waiters. Blocking the Guest task, resuming it, PI ownership and mapping
+  mutations still require the scheduler.
 - VM edits use the existing owner protocol. An atomic boundary alone cannot
   make a multi-step mapping change safe during arbitrary Guest execution.
   Keep the Rust range order and managed file roots aligned at every insertion,
@@ -57,6 +57,41 @@ logical values and identities, never an FFI address or an allocator index.
   Monitor process RSS alongside managed allocation and pause data. The extra
   FFI calls and serialized lookups may affect throughput. Functional tests do
   not establish a performance or GC improvement.
+
+## Futex queues and the SMP join
+
+The queue discipline follows [Asterinas futex.rs](https://github.com/asterinas/asterinas/blob/main/kernel/core/src/process/posix_thread/futex.rs).
+Each kernel uses 64 buckets aligned to 64 bytes to bound idle memory across
+containers. A randomized hash selects a bucket by address space and Guest
+address or by backing inode and file offset. Bitsets filter the FIFO within
+that identity. Intrusive links allow cancellation by ticket after a requeue.
+Two-key operations lock buckets in ascending index order. When both keys
+hash to the same bucket, one lock suffices. An undersized output buffer
+causes a retry before any mutation.
+The scheduler publishes every moved key and adjusts queue references before
+running the first callback, even for batches larger than 64 tickets.
+
+Asterinas disables page faults during the locked comparison. Here the native
+AArch64 CPU already provides aligned atomic loads on stable mappings. A lane
+snapshots the bucket epoch, reads the word with the no-fault helper, and
+validates the epoch under the write lock before enqueue. Every wake advances
+the epoch, including an empty wake. A failed probe or changed epoch defers the
+original syscall for a fresh comparison on the owner. No guest memory access
+or managed callback runs under a Rust lock.
+
+Only private WAIT, WAIT_BITSET, WAKE and WAKE_BITSET enter this path, with
+no timeout, tracing, pending unmasked signal or seccomp filter. A matched
+wait or successful wake ends the lane's slice. After all lanes join, the
+owner publishes new waiter roots, delivers claimed tickets in bucket order,
+then arms any remaining waits through the ordinary async syscall path.
+A wake can therefore win in the same round as registration. Cancellation
+cannot reclaim a removed ticket. Checkpoints see only settled queue ordinals.
+
+Timed and shared waits, mixed-ISA execution, PI, requeue, and WAKE_OP retain
+owner dispatch. Guest CPUs are quiescent across CMP_REQUEUE comparisons or
+WAKE_OP word updates and the Rust queue transaction. PI priority donation
+and owner transfer retain their existing semantics. WAIT_REQUEUE_PI and
+CMP_REQUEUE_PI still use the existing simplified requeue behavior.
 
 ## Reproduction
 
@@ -78,4 +113,6 @@ python3 tests/aarch64/native-kernel.py "$cli" --vcpus 4
 The runner also accepts a managed Podish.Cli.dll. The first guest exercises
 thread identity, signal delivery, pipe duplication, epoll, eventfd, timerfd,
 mprotect, fork, COW, wait and resource limit isolation in one process tree.
-Six stress cases then cover futex, first-touch faults, FD operations and clocks.
+The second guest checks masked waits, CMP_REQUEUE, WAKE_OP and cross-process
+shared mapping identity after fork. Six stress cases then cover futex,
+first-touch faults, FD operations and clocks.

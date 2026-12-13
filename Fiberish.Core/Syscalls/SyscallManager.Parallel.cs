@@ -79,6 +79,10 @@ public partial class SyscallManager
             engine.CurrentSyscallManager = previous;
         }
 
+#if FIBER_NATIVE_KERNEL
+        // Preserve all original registers until the owner arms this wait.
+        if (engine.StagedFutexWait != null) return true;
+#endif
         task.SyscallEip = engine.InstructionPointer - 4;
         engine.SetSyscallResult(result);
         return true;

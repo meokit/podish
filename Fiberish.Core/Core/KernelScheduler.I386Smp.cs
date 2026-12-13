@@ -130,6 +130,9 @@ public partial class KernelScheduler
                 return true;
             }
 
+#if FIBER_AARCH64_SMP && FIBER_NATIVE_KERNEL
+            FinishParallelFutexes(cpus, count);
+#endif
             for (var lane = 0; lane < count; ++lane)
             {
                 var slice = cpus.Slices[lane];
