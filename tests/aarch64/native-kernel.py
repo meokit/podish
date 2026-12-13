@@ -13,6 +13,7 @@ CASES = [
     ("smp-futex-stress", ("200",)),
     ("smp-futex-stress", ("200", "queued")),
     ("smp-futex-stress", ("200", "handoff")),
+    ("smp-futex-stress", ("16", "parked")),
     ("smp-fault-stress", ("128",)),
     ("smp-fault-stress", ("64", "--processes")),
     ("smp-syscall-stress", ("fd", "100")),

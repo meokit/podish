@@ -26,6 +26,21 @@ public partial class Engine
     internal ulong DirectFutexParks { get; private set; }
     internal ulong DirectFutexWakes { get; private set; }
     internal ulong DirectFutexResumes { get; private set; }
+    internal ulong LocalFutexDispatches { get; private set; }
+
+    internal bool CanResumeLocalFutex => NativeEntry.Address != 0 && IsAArch64 &&
+        _taskInterruptHandler != null && ReferenceEquals(InterruptHandler, _taskInterruptHandler) &&
+        _taskFaultHandler != null && ReferenceEquals(ExtendedFaultHandler, _taskFaultHandler);
+
+    internal void ResumeLocalFutex(int lane, int laneCount, nint stop)
+    {
+        // The old managed wait remains pending until the owner joins. The
+        // owner has checked policy for this CPU. Rust may handle another SVC
+        // immediately, while PendingSyscall keeps managed fallback deferred.
+        SetSyscallResult(0);
+        LocalFutexDispatches++;
+        RunParallelGuestRound(4096, false, lane, laneCount, false, stop, ParallelFaultMode.None, localResume: true);
+    }
 
     private static class NativeEntry
     {
@@ -204,7 +219,7 @@ public partial class Engine
     }
 
     internal void RunParallelGuestRound(ulong instructions, bool stepping, int cacheLane, int laneCount,
-        bool mixedOwner, nint stop, ParallelFaultMode faultMode)
+        bool mixedOwner, nint stop, ParallelFaultMode faultMode, bool localResume = false)
     {
         _deferredGuestService = GuestService.None;
         _deferGuestServices = true;
@@ -220,7 +235,7 @@ public partial class Engine
 #if FIBER_NATIVE_KERNEL
             if (CanStageFutex && _taskInterruptHandler != null && ReferenceEquals(InterruptHandler, _taskInterruptHandler) &&
                 Owner is FiberTask task && ReferenceEquals(task.CPU, this) &&
-                NativeEntry.Address != 0 && task.Process.Syscalls.CanEnterNativeKernel(task))
+                NativeEntry.Address != 0 && task.Process.Syscalls.CanEnterNativeKernel(task, localResume))
                 result = RunKernelSlice(task, instructions, cacheLane, laneCount, stop);
             else
 #endif

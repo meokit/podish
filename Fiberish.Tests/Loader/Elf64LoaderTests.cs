@@ -738,6 +738,146 @@ public class Elf64LoaderTests
     }
 
     [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, false, true)]
+    public async Task ParkedFutexWaiterResumesOnAnEligibleActiveCpu(bool pinnedElsewhere, bool waitAgain, bool timed)
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(pinnedElsewhere ? 3 : 2);
+        uint[] wait =
+        [
+            0xd2800c48, // mov x8, #98
+            0xd4000001, // futex WAIT_PRIVATE
+            0xf100001f, // cmp x0, #0
+            0x1a9f07ef, // cset w15, ne
+            0xd2801648, // mov x8, #178
+            0xd4000001, // gettid
+            0xeb0e001f, // cmp x0, x14 (saved TID)
+            0x1a9f07e0, // cset w0, ne
+            0x0b0f0000, // add w0, w0, w15
+            0x1100a800, // add w0, w0, #42
+            0x52800029, // mov w9, #1
+            0xb9000689, // str w9, [x20, #4] (release the peer)
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // exit(42 + errors)
+        ];
+        if (waitAgain)
+        {
+            wait = [.. wait[..4],
+                0xaa1403e0, // mov x0, x20
+                0xd4000001, // second WAIT on the same key
+                0xf100001f, // cmp x0, #0
+                0x1a9f07e9, // cset w9, ne
+                0x0b0901ef, // add w15, w15, w9
+                .. wait[4..]];
+        }
+        uint[] wake =
+        [
+            0xd2800c48, // mov x8, #98
+            0xd4000001, // futex WAKE_PRIVATE
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // exit(number woken)
+        ];
+        WriteProgram(runtime, [.. wait, .. wake,
+            0xb9400689, // ldr w9, [x20, #4]
+            0x34ffffe9, // cbz w9, back to ldr
+            0xd2800000, // mov x0, #0
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // exit(0)
+        ]);
+
+        var waiter = Start(runtime, scheduler);
+        const int flags = (int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD | LinuxConstants.CLONE_SIGHAND);
+        var waker = await waiter.Clone(flags, 0, 0, 0, 0);
+        var peer = await waiter.Clone(flags, 0, 0, 0, 0);
+        var cpu = waiter.CPU;
+        var memory = waiter.Process.Mem;
+        const ulong address = 1UL << 36;
+        Assert.Equal(address, memory.Mmap(address, LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous | MapFlags.FixedNoReplace, null, 0, "[local-futex]", cpu));
+        Assert.True(cpu.CopyToUser(address, new byte[8]));
+        Assert.True(memory.PrefaultRange(cpu.InstructionPointer & LinuxConstants.PageMask64,
+            LinuxConstants.PageSize, cpu, false));
+        cpu.WriteArmRegister(0, address);
+        cpu.WriteArmRegister(1, LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT);
+        cpu.WriteArmRegister(2, 0);
+        if (timed) Assert.True(cpu.CopyToUser(address + 16, BitConverter.GetBytes(30L)));
+        cpu.WriteArmRegister(3, timed ? address + 16 : 0);
+        cpu.WriteArmRegister(14, (ulong)waiter.TID);
+        cpu.WriteArmRegister(20, address);
+        waker.CPU.InstructionPointer = cpu.InstructionPointer + (ulong)wait.Length * sizeof(uint);
+        waker.CPU.WriteArmRegister(0, address);
+        waker.CPU.WriteArmRegister(1, LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAKE);
+        waker.CPU.WriteArmRegister(2, 1);
+        peer.CPU.InstructionPointer = waker.CPU.InstructionPointer + (ulong)wake.Length * sizeof(uint);
+        peer.CPU.WriteArmRegister(20, address);
+        if (pinnedElsewhere)
+        {
+            waiter.Affinity = 1UL << 2;
+            waker.Affinity = 1UL << 0;
+            peer.Affinity = 1UL << 1;
+        }
+
+        // Start only the waiter. A wake cannot race the initial comparison
+        // or use the short same-slice handoff in this test.
+        scheduler.RestoreCheckpointRunQueues([], [waiter]);
+        waker.Status = peer.Status = FiberTaskStatus.Waiting;
+        var futex = waiter.Process.Syscalls.Futex;
+        var key = FutexKey.Private(memory, address, 0);
+        scheduler.ScheduleTimer(1, ReleaseWaker);
+        var watchdog = scheduler.ScheduleTimer(5000, () => scheduler.Running = false);
+        scheduler.Run(10_000);
+        watchdog.Cancel();
+
+        Assert.True(waiter.Exited && waker.Exited && peer.Exited);
+        Assert.Equal(42, waiter.ExitStatus);
+        Assert.Equal(1, waker.ExitStatus);
+        Assert.Equal(0, peer.ExitStatus);
+        Assert.Equal(1UL, waker.CPU.DirectFutexWakes);
+        Assert.Equal(pinnedElsewhere || timed ? 0UL : 1UL, cpu.LocalFutexDispatches);
+        if (pinnedElsewhere) Assert.Equal(2, waiter.LastVirtualCpu);
+        else if (waitAgain) Assert.Equal(1UL, cpu.DirectFutexParks);
+        else if (!timed) Assert.Equal(1UL, cpu.DirectIdentityCalls);
+        Assert.Null(waiter.PendingSyscall);
+        Assert.Null(waiter.CheckpointWaitTimer);
+        Assert.Equal(0, futex.GetWaiterCount(key));
+        Assert.Equal(0, futex.CheckpointTotalWaiterCount);
+
+        void ReleaseWaker()
+        {
+            if (waiter.Status != FiberTaskStatus.Waiting || waiter.PendingSyscall == null)
+            {
+                scheduler.ScheduleTimer(1, ReleaseWaker);
+                return;
+            }
+            // Cross the kernel's short-wait window on its own timer wheel.
+            scheduler.ScheduleTimer(2, AdmitPeers);
+        }
+
+        void AdmitPeers()
+        {
+            Assert.Equal(1, futex.GetWaiterCount(key));
+            scheduler.ScheduleLocal(waker);
+            scheduler.ScheduleLocal(peer);
+            if (waitAgain) scheduler.ScheduleTimer(1, WakeSecond);
+        }
+
+        void WakeSecond()
+        {
+            if (cpu.LocalFutexDispatches == 0)
+            {
+                scheduler.ScheduleTimer(1, WakeSecond);
+                return;
+            }
+            Assert.Equal(FiberTaskStatus.Waiting, waiter.Status);
+            Assert.Equal(1, futex.CheckpointTotalWaiterCount);
+            Assert.Equal(1, futex.Wake(key, 1));
+        }
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task ParallelFutexWaitCanBeClaimedBeforeOrAfterTheJoin(bool sameRound)

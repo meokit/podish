@@ -96,6 +96,7 @@ public partial class FutexManager
 
 #if FIBER_AARCH64_SMP
     internal NativeFutex NativeTable => _table;
+    internal bool HasPendingWaiters => _pending.Count != 0;
 
     internal bool CanCompleteEmptyPrivateWake(FutexKey key, int count, uint bitsetMask) =>
         count <= 0 || NativeFutex.HasMatch(_table, NativeFutex.Key.Of(key), bitsetMask) == 0;

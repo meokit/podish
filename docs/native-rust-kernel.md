@@ -15,6 +15,7 @@ symbols. Wasm32 excludes the Cargo dependency. Browser keeps the managed paths.
 | [registry](../Fiberish.Kernel/src/registry.rs) | PID/TID allocation, membership, recycled slots and checkpoint high water mark | Root array, scheduler admission, process tree and reaping |
 | [task](../Fiberish.Kernel/src/task.rs) | Process, thread identity and status, credential tuples, ID transitions, limits, generation-checked wake arbitration and AArch64 identity reads | Group lists, capability and Android policy, exec and clone orchestration, continuations |
 | [scheduler](../Fiberish.Kernel/src/scheduler.rs) | Runnable FIFO, slot recycling, cohort removal, priority donation, aging, ordering and affinity assignment | Task roots, scheduler thread, CPU execution and joins |
+| [lanes](../Fiberish.Kernel/src/lanes.rs) | Concurrent per-vCPU queues, local selection and affinity-aware stealing for approved futex wakes | Round admission, task roots, running a replacement slice and settling async waits |
 | [timer](../Fiberish.Kernel/src/timer.rs) | Hierarchical wheel, expiration, cancellation and deadline queries | Clock, callback lifetime and execution |
 | [signal](../Fiberish.Kernel/src/signal.rs) | Dispositions, pending queues, masks, delivery and signalfd selection | Guest frames, ptrace, signal delivery and task wake |
 | [vcpu](../Fiberish.Kernel/src/vcpu.rs) | Direct AArch64 SVC dispatch, identity results and private futex operations | Slice admission, handle lifetimes, scheduler handoff and fallback |
@@ -46,8 +47,8 @@ logical values and identities, never an FFI address or an allocator index.
   pins its file under the table gate and releases the gate before I/O.
 - Native AArch64 workers can enter Rust directly for identity reads,
   private untimed futex registration and wake selection. A worker can resume
-  a peer that still owns its lane. Waiting across a join, PI ownership and
-  mapping mutations require the scheduler.
+  a peer that still owns its lane or claim an eligible waiter from a previous
+  round. The owner handles async registrations, PI and mapping mutations.
 - VM edits use the existing owner protocol. An atomic boundary alone cannot
   make a multi-step mapping change safe during arbitrary Guest execution.
   Keep the Rust range order and managed file roots aligned at every insertion,
@@ -157,6 +158,43 @@ WAKE_OP word updates and the Rust queue transaction. PI priority donation
 and owner transfer retain their existing semantics. WAIT_REQUEUE_PI and
 CMP_REQUEUE_PI still use the existing simplified requeue behavior.
 
+## Local dispatch of parked tasks
+
+The global FIFO remains single-writer. During a Native AArch64 SMP round,
+workers also share [local dispatch queues](../Fiberish.Kernel/src/lanes.rs)
+scoped to the futex table. These queues live for one round and reuse their
+storage. The [owner](../Fiberish.Core/Core/KernelScheduler.LocalFutex.cs)
+builds a plan only when the global FIFO is empty and the active slices
+share a process and its MM. It checks the pending syscall and wait token,
+synchronizes each admitted engine and lends Rust the ticket, CPU mask,
+preferred CPU and rank. Managed roots stay in a reusable array. Scanning
+sleepers and preparing their engines costs time even on a round with no
+matching wake.
+
+An untimed private wait becomes eligible two scheduler ticks after it arms.
+This lets short exchanges keep using the existing path without repeatedly
+switching between peers on a single vCPU. Timed waits, pending unmasked
+signals, tracing, filters, real-time tasks, mixed execution and custom
+handlers keep the owner path. A task pinned outside the active CPU mask
+must also wait for the owner.
+
+A worker claiming a futex ticket under the bucket lock also publishes its
+approved slot to the preferred eligible CPU queue. At the end of its
+ordinary slice each worker may take one task, preferring the highest rank
+and then local work. A worker can steal only within the task's CPU mask.
+It locks candidate queues in ascending CPU order and releases them before
+running guest code. Each slot can run once. The replacement uses the
+worker's physical cache lane and a budget of 4,096 blocks. Rust can handle
+a following SVC, including a new wait. Managed services and faults defer
+to the owner. The optional continuation budget is off for these rounds.
+
+The original wake stays in the completion FIFO. After all workers join,
+the owner detaches each consumed wait without scheduling its continuation
+or overwriting guest registers. It publishes new tickets before draining
+callbacks, including when a resumed task waits again on the same key.
+Unclaimed wakes resume normally. No extra runnable token, task pointer
+or local scheduling plan crosses a checkpoint.
+
 ## Reproduction
 
 Use the SDK in global.json and the [native build prerequisites](build-presets.md).
@@ -178,7 +216,7 @@ The runner also accepts a managed Podish.Cli.dll. The first guest exercises
 thread identity, signal delivery, pipe duplication, epoll, eventfd, timerfd,
 mprotect, fork, COW, wait and resource limit isolation in one process tree.
 The second guest checks masked waits, CMP_REQUEUE, WAKE_OP and cross-process
-shared mapping identity after fork. Eight stress cases then cover futex,
+shared mapping identity after fork. Nine stress cases then cover futex,
 first-touch faults, FD operations, clocks and identity reads.
 
 For a dispatch microbenchmark, build `tests/aarch64/smp-syscall-stress.c` with
@@ -198,3 +236,13 @@ empty wakes and periodically yielding for single-vCPU progress. With
 10,000 iterations it must report `futex-check=50005000 woken=20000`.
 The guest checks the payload after each handoff. Which wakes can finish
 before a join depends on host scheduling.
+
+To compare local dispatch with owner delivery, run the same NativeAOT
+binary with and without `FIBERISH_DISABLE_LOCAL_FUTEX=1`. Leave the direct
+entry and same-slice paths enabled. Run `smp-futex-stress 100 parked` on
+four vCPUs. The producer sleeps for 4 ms before each wake while a third
+thread remains runnable. The guest reports the mean wake-to-acknowledgement
+interval in `wake-ack-ns`, including clock reads, retries and scheduling.
+The separate elapsed time includes the sleeps. The expected checksum is
+5,050. Use the median of repeated paired runs. Compare the default,
+`queued` and `handoff` modes separately to check short-wait regressions.

@@ -23,6 +23,8 @@ struct producer {
     uint64_t woken;
     int require_waiter;
     int bidirectional;
+    int parked;
+    uint64_t wake_time_ns;
 };
 
 static void fail(const char* operation) {
@@ -66,10 +68,25 @@ static void wake_registered(_Atomic uint32_t* word, int retry) {
             sched_yield();
 }
 
+static uint64_t monotonic_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0)
+        fail("monotonic clock");
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
 static void* produce(void* argument) {
     struct producer* producer = argument;
     pthread_barrier_wait(&start);
     for (uint32_t count = 1; count <= producer->handoffs; ++count) {
+        uint64_t before = 0;
+        if (producer->parked) {
+            // Let the receiver remain asleep across several scheduler ticks.
+            // A slow receiver still has to register before the wake succeeds.
+            if (usleep(4000) != 0)
+                fail("producer sleep");
+            before = monotonic_ns();
+        }
         if (producer->require_waiter) {
             // Leave the futex word at zero so its waiter cannot complete via
             // EAGAIN. The return of one verifies the transfer reached the queue.
@@ -83,6 +100,8 @@ static void* produce(void* argument) {
             await_registered_wake(&acknowledged);
         else
             await_value(&acknowledged, count);
+        if (producer->parked)
+            producer->wake_time_ns += monotonic_ns() - before;
     }
     return NULL;
 }
@@ -97,7 +116,8 @@ static void* keep_peer_runnable(void* unused) {
 
 int main(int argc, char** argv) {
     int bidirectional = argc == 3 && strcmp(argv[2], "handoff") == 0;
-    if (argc != 2 && (argc != 3 || (!bidirectional && strcmp(argv[2], "queued") != 0)))
+    int parked = argc == 3 && strcmp(argv[2], "parked") == 0;
+    if (argc != 2 && (argc != 3 || (!bidirectional && !parked && strcmp(argv[2], "queued") != 0)))
         return 2;
     char* end;
     unsigned long count = strtoul(argv[1], &end, 10);
@@ -105,7 +125,7 @@ int main(int argc, char** argv) {
         return 2;
 
     struct producer producer = {
-        .handoffs = (uint32_t)count, .require_waiter = argc == 3, .bidirectional = bidirectional};
+        .handoffs = (uint32_t)count, .require_waiter = argc == 3, .bidirectional = bidirectional, .parked = parked};
     pthread_t sending, peer;
     if (pthread_barrier_init(&start, NULL, 3) != 0 || pthread_create(&sending, NULL, produce, &producer) != 0 ||
         pthread_create(&peer, NULL, keep_peer_runnable, NULL) != 0)
@@ -145,5 +165,7 @@ int main(int argc, char** argv) {
     double elapsed = (finish.tv_sec - begin.tv_sec) + (finish.tv_nsec - begin.tv_nsec) / 1e9;
     printf("futex-check=%llu woken=%llu time=%.6f\n", (unsigned long long)checksum,
            (unsigned long long)(woken + producer.woken), elapsed);
+    if (parked)
+        printf("wake-ack-ns=%llu\n", (unsigned long long)(producer.wake_time_ns / count));
     return checksum == (uint64_t)count * (count + 1) / 2 ? 0 : 5;
 }

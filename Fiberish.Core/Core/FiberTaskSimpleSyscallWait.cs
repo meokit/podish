@@ -29,6 +29,39 @@ public partial class FiberTask
 {
     private SimpleSyscallWaitSource? _simpleSyscallWait;
 
+#if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP
+    // A short sleep is usually faster through same-slice wake or normal
+    // admission. Avoid turning a racing pair into serial handoffs on one
+    // lane. Two tick boundaries guarantee at least one full tick asleep.
+    private long _localFutexAfter;
+    internal ulong LocalFutexTicket(long tick)
+    {
+        const uint wait = LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT;
+        const uint waitBitset = LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT_BITSET;
+        if (tick < _localFutexAfter || _simpleSyscallWait is not { } source || !_handlingAsyncSyscall ||
+            PendingSyscall == null || PendingSyscall != _observedSyscall || PendingWideSyscall != null ||
+            Status != FiberTaskStatus.Waiting || ExecutionMode != TaskExecutionMode.WaitingAsyncSyscall ||
+            IsReadyQueued || Exited || IsRetiring || Continuation != null || _hasPendingAsyncSyscallCompletion ||
+            _pendingFilePage != null || _pendingFaultFromInterrupt || _hasDeferredSignalMaskRestore ||
+            InterruptingSignal != null || Ptrace != null || SeccompFilters != null || IsRealtime ||
+            SyscallNr != X86SyscallNumbers.futex_time64 || SyscallArg2 is not (wait or waitBitset) ||
+            ((PendingSignals | Process.PendingProcessSignals) & ~SignalMask) != 0)
+            return 0;
+        return source.LocalTicket();
+    }
+
+    // The CPU has already advanced beyond the successful WAIT. Do not let
+    // FinalizeAsyncSyscall overwrite x0 or enqueue the same task again.
+    internal void ConsumeLocalFutex(ulong ticket)
+    {
+        _simpleSyscallWait!.ConsumeLocal(ticket);
+        _observedSyscall = null;
+        PendingSyscall = null;
+        _handlingAsyncSyscall = false;
+        ExecutionMode = TaskExecutionMode.RunningGuest;
+    }
+#endif
+
     internal bool TryWaitFutex(Waiter waiter, ITaskAsyncRegistration registration, int? timeoutMs,
         out ValueTask<int> result)
     {
@@ -317,6 +350,9 @@ public partial class FiberTask
             _busy = true;
             _token = token;
             _waiter = waiter;
+#if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP
+            if (waiter != null) task._localFutexAfter = task.CommonKernel.CurrentTick + 2;
+#endif
             _sleep = sleep;
             _operation = operation;
             result = new ValueTask<int>(this, _source.Version);
@@ -393,6 +429,32 @@ public partial class FiberTask
                 if (_busy && ReferenceEquals(_fileWait, deferred)) _source.SetException(error);
             }
         }
+
+#if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP
+        internal ulong LocalTicket()
+        {
+            if (!_busy || Timer != null || _waiter is not { IsCompleted: false, PiTask: null,
+                    CheckpointSupported: true, Key.Kind: FutexKeyKind.Private } waiter ||
+                !ReferenceEquals(waiter.Key.Identity, task.Process.Mem) ||
+                task.PendingSyscall != new ValueTask<int>(this, _source.Version) ||
+                _operation is not { IsActive: true } operation || !task.AsyncScope.HasOnlyCheckpointOperation(operation) ||
+                task.GetWaitReason(_token) != WakeReason.None)
+                return 0;
+            return waiter.Ticket;
+        }
+
+        internal void ConsumeLocal(ulong ticket)
+        {
+            // The bucket already unlinked the ticket. CancelRegistrations
+            // cannot reclaim it, and the subsequent callback sees a terminal
+            // operation. No timer, external awaiter or signal competes here.
+            if (_waiter?.Ticket != ticket || _operation?.TryCompleteWithoutScheduling() != true)
+                throw new InvalidOperationException("Local futex dispatch lost its wait registration.");
+            task.CompleteWaitToken(_token);
+            Clear();
+            _source.Reset();
+        }
+#endif
 
         internal bool CancelForRetirement()
         {

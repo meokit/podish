@@ -9,16 +9,18 @@ public partial class SyscallManager
 {
     internal Action<Engine, uint>? ParallelSyscallDispatching { get; set; }
 
-    private bool CanEnterParallelSyscall(FiberTask task) =>
-        !Strace && task.Ptrace == null && !task.IsRetiring && task.PendingSyscall == null &&
+    private bool CanEnterParallelSyscall(FiberTask task, bool localResume = false) =>
+        !Strace && task.Ptrace == null && !task.IsRetiring && (localResume || task.PendingSyscall == null) &&
         task.Status == FiberTaskStatus.Running &&
         ((task.PendingSignals | task.Process.PendingProcessSignals) & ~task.SignalMask) == 0;
 
 #if FIBER_NATIVE_KERNEL
     // Signal ingress and policy changes run on the owner after the join.
     // Filtered calls and hooks still need the per-SVC managed dispatch.
-    internal bool CanEnterNativeKernel(FiberTask task) =>
-        ParallelSyscallDispatching == null && task.SeccompFilters == null && CanEnterParallelSyscall(task);
+    // A claimed local wake can still have its old wait awaiting cleanup.
+    // All other checks apply to the replacement slice as well.
+    internal bool CanEnterNativeKernel(FiberTask task, bool localResume) =>
+        ParallelSyscallDispatching == null && task.SeccompFilters == null && CanEnterParallelSyscall(task, localResume);
 #endif
 
     // False means the owner can execute the original SVC. All paths that return
