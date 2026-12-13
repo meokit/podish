@@ -9,6 +9,32 @@ namespace Fiberish.Tests.VFS;
 public class FileLockReviewRegressionTests
 {
     [Fact]
+    public async Task RecordRangesSplitMergeAndUnlockThroughEndOfFile()
+    {
+        var locks = new FileLockState();
+        var owner = new object();
+        var peer = new object();
+        const short read = FileLockState.F_RDLCK;
+        const short write = FileLockState.F_WRLCK;
+        const short unlock = FileLockState.F_UNLCK;
+        Assert.Equal(0, await locks.SetLockAsync(owner, 123, write, 0, long.MaxValue, false, null));
+        Assert.Equal(0, await locks.SetLockAsync(owner, 123, read, 4, 8, false, null));
+        Assert.False(locks.GetLock(peer, read, 4, 8).HasConflict);
+        Assert.Equal(new RecordLockQueryResult(true, write, 0, 4, 123), locks.GetLock(peer, read, 3, 4));
+        Assert.Equal(new RecordLockQueryResult(true, write, 9, 0, 123), locks.GetLock(peer, read, 8, 9));
+        Assert.Equal(0, await locks.SetLockAsync(peer, 321, read, 4, 8, false, null));
+        Assert.Equal(-(int)Errno.EAGAIN, await locks.SetLockAsync(owner, 123, write, 4, 8, false, null));
+        locks.ReleasePosixLocks(peer);
+        Assert.Equal(0, await locks.SetLockAsync(owner, 123, write, 4, 8, false, null));
+        Assert.Equal(new RecordLockQueryResult(true, write, 0, 0, 123), locks.GetLock(peer, read, 5, 5));
+        Assert.Equal(0, await locks.SetLockAsync(owner, 123, unlock, 1, long.MaxValue, false, null));
+        Assert.Equal(new RecordLockQueryResult(true, write, 0, 1, 123), locks.GetLock(peer, read, 0, 0));
+        Assert.False(locks.GetLock(peer, read, 1, long.MaxValue).HasConflict);
+        locks.ReleasePosixLocks(owner);
+        Assert.False(locks.HasSnapshotUnsupportedState());
+    }
+
+    [Fact]
     public async Task CheckpointRestoresRecordAndFlockOwnersAndCloseReleases()
     {
         var sourceRuntime = new TestRuntimeFactory();

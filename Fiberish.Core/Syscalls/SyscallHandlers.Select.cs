@@ -7,7 +7,7 @@ using Fiberish.Native;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
 using Timer = Fiberish.Core.Timer;
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
 using DescriptorView = System.Collections.Generic.IReadOnlyDictionary<int, Fiberish.VFS.LinuxFile>;
 #else
 using DescriptorView = System.Collections.Generic.Dictionary<int, Fiberish.VFS.LinuxFile>;

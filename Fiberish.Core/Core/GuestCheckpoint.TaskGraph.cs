@@ -134,7 +134,7 @@ public static class GuestTaskGraphCheckpoint
         task.SyscallArg1 = s.SyscallArg1; task.SyscallArg2 = s.SyscallArg2; task.SyscallArg3 = s.SyscallArg3;
         task.PtraceInSyscall = s.PtraceInSyscall; task.PtraceSyscallNumber = s.PtraceSyscallNumber; task.PtraceSyscallArg0 = s.PtraceSyscallArg0;
         task.RestoreCheckpointInterruptingSignal(s.InterruptingSignal); task.PendingSignals = s.PendingSignals;
-        task.PendingSignalQueue.Lock(q => q.AddRange(s.PendingQueue.Select(x => x.Restore())));
+        task.PendingSignalQueue.Restore(s.PendingQueue.Select(x => x.Restore()));
         task.LastVirtualCpu = scheduler.RestoreCheckpointVirtualCpu(s.LastVirtualCpu, cpu.IsAArch64);
         s.RestoreScheduling(task);
         task.AddCpuTime(s.UserCpuTimeNs, s.SystemCpuTimeNs);

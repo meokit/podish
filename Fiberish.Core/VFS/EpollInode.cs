@@ -10,22 +10,32 @@ namespace Fiberish.VFS;
 
 internal sealed class EpollItem
 {
+#if FIBER_NATIVE_KERNEL
+    internal NativeEpoll Native = null!;
+    internal ulong Token;
+    public ulong Data => Native.View(Token).Data;
+    public uint Events => Native.View(Token).Events;
+    public bool IsReady => Native.View(Token).Ready != 0;
+    public short LastObservedEvents => Native.View(Token).Observed;
+    public bool OneShotDisarmed => Native.View(Token).Disabled != 0;
+#else
     public ulong Data;
+    public uint Events;
+    public bool IsReady;
+    public short LastObservedEvents;
+    public bool OneShotDisarmed;
+#endif
     public IReadyDispatcher? Dispatcher;
     public bool IsDeferredEdgeRearmQueued;
     public bool IsEdgeArmed;
-    public uint Events;
     public int Fd;
     public FiberTask? SignalTask;
     public LinuxFile File = null!;
-    public bool IsReady;
-    public short LastObservedEvents;
     public short Mask;
     public bool NeedsEdgeRearm;
     public IDisposable? WaitRegistration;
     public Action? TargetClosing;
     public bool PersistentNotifications;
-    public bool OneShotDisarmed;
     public readonly Lock LifetimeGate = new();
     public int TargetClosed;
     public IDisposable? NotificationRegistration;
@@ -35,18 +45,30 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
 {
     private const int EpollEventSize = 12;
     private const int MaxEpollNestingEdges = 4;
-    private readonly Queue<EpollItem> _deferredEdgeRearms = new();
     private readonly HashSet<EpollInode> _parents = new();
-    private readonly List<EpollItem> _readyList = new();
     private readonly KernelScheduler _scheduler;
     private readonly AsyncWaitQueue _waitQueue;
     private readonly Dictionary<(int Fd, LinuxFile File), EpollItem> _watches = new();
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeEpoll _native = new();
+    private readonly NativeEpoll.WatchQueue _readyList;
+    private readonly NativeEpoll.WatchQueue _deferredEdgeRearms;
+    private readonly NativeEpoll.WaitQueue _blockedWaiters;
+#else
+    private readonly List<EpollItem> _readyList = new();
+    private readonly Queue<EpollItem> _deferredEdgeRearms = new();
     private readonly LinkedList<IBlockedWaiter> _blockedWaiters = new();
+#endif
     private readonly Lock _lifetimeGate = new();
     private int _released;
 
     public EpollInode(ulong ino, SuperBlock sb, KernelScheduler scheduler) : base(ino, sb)
     {
+#if FIBER_NATIVE_KERNEL
+        _readyList = new(_native, NativeEpoll.Queue.Ready);
+        _deferredEdgeRearms = new(_native, NativeEpoll.Queue.Deferred);
+        _blockedWaiters = new(_native);
+#endif
         _scheduler = scheduler;
         _waitQueue = new AsyncWaitQueue(scheduler);
         Type = InodeType.Fifo;
@@ -156,12 +178,18 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
 
             var item = new EpollItem
             {
-                Fd = fd, File = targetFile, Events = events, Data = data, Dispatcher = dispatcher,
+                Fd = fd, File = targetFile, Dispatcher = dispatcher,
+#if !FIBER_NATIVE_KERNEL
+                Events = events, Data = data,
+#endif
                 SignalTask = targetFile.IoInode is SignalFdInode ? task : null
             };
             lock (_lifetimeGate)
             {
                 if (_released != 0) return -(int)Errno.EBADF;
+#if FIBER_NATIVE_KERNEL
+                _native.Add(item, events, data);
+#endif
                 _watches[(fd, targetFile)] = item;
                 item.TargetClosing = () => OnTargetClosing(item);
                 targetFile.FinalClosing += item.TargetClosing;
@@ -179,10 +207,16 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
         else if (op == LinuxConstants.EPOLL_CTL_MOD)
         {
             if (!_watches.TryGetValue((fd, targetFile), out var item)) return -(int)Errno.ENOENT;
+#if FIBER_NATIVE_KERNEL
+            if (!_native.Modify(item, events, data)) return -(int)Errno.EINVAL;
+            item.IsDeferredEdgeRearmQueued = false;
+            if (_readyList.Count == 0) _waitQueue.Reset();
+#else
             if ((item.Events & LinuxConstants.EPOLLEXCLUSIVE) != 0) return -(int)Errno.EINVAL;
             item.Events = events;
             item.OneShotDisarmed = false;
             item.Data = data;
+#endif
             item.Dispatcher = dispatcher;
             item.NeedsEdgeRearm = false;
             item.IsEdgeArmed = false;
@@ -190,6 +224,7 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
             item.WaitRegistration = null;
             Interlocked.Exchange(ref item.NotificationRegistration, null)?.Dispose();
 
+#if !FIBER_NATIVE_KERNEL
             // For MOD, we re-evaluate readiness
             if (item.IsReady)
             {
@@ -198,7 +233,7 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
                 if (_readyList.Count == 0)
                     _waitQueue.Reset();
             }
-
+#endif
             CheckAndRegister(item);
         }
         else
@@ -264,6 +299,10 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
             item.NeedsEdgeRearm = false;
         }
 
+#if FIBER_NATIVE_KERNEL
+        if (!_native.Observe(item, currentEvents, risingOnly: false))
+            goto registerWait;
+#else
         var isEdge = (item.Events & LinuxConstants.EPOLLET) != 0;
         var effective = (short)(currentEvents & mask);
         item.LastObservedEvents = effective;
@@ -271,6 +310,7 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
             goto registerWait;
         _ = isEdge;
 
+#endif
         if (!item.IsReady)
         {
             NotifyReady(item);
@@ -486,8 +526,12 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
         item.WaitRegistration = null;
         Interlocked.Exchange(ref item.NotificationRegistration, null)?.Dispose();
         item.NeedsEdgeRearm = item.IsEdgeArmed = false;
+#if FIBER_NATIVE_KERNEL
+        _native.Remove(item);
+#else
         _readyList.Remove(item);
         item.IsReady = false;
+#endif
         if (item.File.OpenedInode is EpollInode child &&
             !_watches.Values.Any(watch => ReferenceEquals(watch.File.OpenedInode, child)))
             child._parents.Remove(this);
@@ -497,11 +541,15 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
     private bool NotifyReady(EpollItem item)
     {
         if (!IsWatchActive(item)) return false;
+#if FIBER_NATIVE_KERNEL
+        if (!_readyList.Add(item)) return false;
+#else
         if (!item.IsReady)
         {
             item.IsReady = true;
             _readyList.Add(item);
         }
+#endif
         _waitQueue.Signal(); // poll/select/nested-epoll listeners, not the epoll_wait threads.
         return WakeBlockedWaiter();
     }
@@ -541,9 +589,23 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
         {
             if (!IsWatchActive(item)) continue;
             if (item.PersistentNotifications) continue;
+#if FIBER_NATIVE_KERNEL
+            var watch = _native.View(item.Token);
+            var watchEvents = (short)watch.Events;
+            if (watchEvents == 0) continue;
+            if (watch.Ready != 0 || item.NeedsEdgeRearm || watch.Disabled != 0 || item.File.OpenedInode == null) continue;
+            var edge = (watch.Events & LinuxConstants.EPOLLET) != 0;
+            if (!edge && item.IsEdgeArmed) continue;
+            if (!_native.Observe(item, PollWatch(item, watchEvents), risingOnly: true)) continue;
+            if (edge)
+            {
+                item.WaitRegistration?.Dispose();
+                item.WaitRegistration = null;
+                item.IsEdgeArmed = false;
+            }
+#else
             var watchEvents = (short)(item.Events & 0xFFFF);
             if (watchEvents == 0) continue;
-
             if ((item.Events & LinuxConstants.EPOLLET) != 0)
             {
                 // Edge-triggered: the async re-poll may not have run yet when epoll_wait is
@@ -571,6 +633,7 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
                 if (current == 0) continue;
             }
 
+#endif
             NotifyReady(item);
         }
     }
@@ -581,7 +644,11 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
             return;
 
         item.IsDeferredEdgeRearmQueued = true;
+#if FIBER_NATIVE_KERNEL
+        _deferredEdgeRearms.Add(item);
+#else
         _deferredEdgeRearms.Enqueue(item);
+#endif
     }
 
     private bool IsReadable()
@@ -620,11 +687,35 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
         var edgeRearmCount = 0;
 
         var harvested = 0;
+#if !FIBER_NATIVE_KERNEL
         var consumed = 0;
+#endif
         try
         {
             for (var i = 0; i < capacity && harvested < maxEvents; i++)
             {
+#if FIBER_NATIVE_KERNEL
+                var item = _readyList[0];
+                var sample = PollWatch(item, (short)item.Events);
+                var delivery = _native.Harvest(item, sample);
+                if (delivery.Events != 0)
+                {
+                    var destination = buffer.Slice(harvested * EpollEventSize, EpollEventSize);
+                    BinaryPrimitives.WriteUInt32LittleEndian(destination, delivery.Events);
+                    BinaryPrimitives.WriteUInt64LittleEndian(destination[4..], delivery.Data);
+                    harvested++;
+                }
+                switch (delivery.Next)
+                {
+                    case NativeEpoll.FollowUp.Poll:
+                    case NativeEpoll.FollowUp.Requeue:
+                        AddScratchItem(ref reEvalItems, ref reEvalCount, capacity, item);
+                        break;
+                    case NativeEpoll.FollowUp.ArmEdge:
+                        AddScratchItem(ref edgeRearmItems, ref edgeRearmCount, capacity, item);
+                        break;
+                }
+#else
                 var item = _readyList[i];
                 consumed = i + 1;
 
@@ -673,10 +764,13 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
                     // Level-triggered: it should keep firing if data is still available.
                     // We'll re-evaluate it immediately after slicing the read queue.
                     AddScratchItem(ref reEvalItems, ref reEvalCount, capacity, item);
+#endif
             }
 
+#if !FIBER_NATIVE_KERNEL
             if (consumed > 0)
                 _readyList.RemoveRange(0, consumed);
+#endif
 
             // Re-arm LT events implicitly by re-checking them
             for (var i = 0; i < reEvalCount; i++)
@@ -688,7 +782,9 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
                     {
                         // Keep LT as a candidate for the NEXT harvest. Poll may consume a procfs
                         // event, so neither notifications nor this requeue may call Poll again.
+#if !FIBER_NATIVE_KERNEL
                         item.IsReady = true;
+#endif
                         _readyList.Add(item);
                     }
                     else CheckAndRegister(item);
@@ -751,7 +847,11 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
     {
         private readonly EpollInode _inode;
         private readonly Func<bool> _wake;
+#if FIBER_NATIVE_KERNEL
+        private NativeEpoll.WaitNode? _node;
+#else
         private LinkedListNode<IBlockedWaiter>? _node;
+#endif
 
         internal CheckpointWaitRegistration(EpollInode inode, Func<bool> wake)
         {
@@ -838,7 +938,11 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
         private bool _hasTimedOut;
         private TaskAsyncOperationHandle? _operation;
         private IDisposable? _queueWaitRegistration;
+#if FIBER_NATIVE_KERNEL
+        private NativeEpoll.WaitNode? _waiterNode;
+#else
         private LinkedListNode<IBlockedWaiter>? _waiterNode;
+#endif
         private int _reschedulePending;
         private int _result;
         private Timer? _timer;

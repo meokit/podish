@@ -12,6 +12,29 @@ namespace Fiberish.Tests.Syscalls;
 public class PipeTests
 {
     [Fact]
+    public void PacketCheckpoint_AfterSpliceAndResize_RetainsOnlyUnreadBytes()
+    {
+        using var env = new TestEnv();
+        var pipe = new PipeInode(env.Scheduler!, true) { SuperBlock = env.SyscallManager.MemfdSuperBlock };
+        using var file = new LinuxFile(new Dentry("packet", pipe, null, pipe.SuperBlock), FileFlags.O_RDWR, null);
+        Assert.Equal(4, pipe.WriteFromHost(env.Task, file, "abcd"u8, 0));
+        Assert.Equal(3, pipe.WriteFromHost(env.Task, file, "XYZ"u8, 0));
+        pipe.ConsumeSpliced(2);
+        Assert.Equal(4096, pipe.SetPipeSize(4096, true));
+        var snapshot = pipe.CaptureCheckpoint();
+        Assert.Equal(new[] { 2, 3 }, snapshot.PacketLengths);
+        Assert.Equal("cdXYZ"u8.ToArray(), snapshot.Bytes);
+        var restored = PipeInode.RestoreCheckpoint(pipe.SuperBlock, env.Scheduler!, snapshot);
+        using var restoredFile = new LinuxFile(new Dentry("restored", restored, null, pipe.SuperBlock),
+            FileFlags.O_RDWR, null);
+        Span<byte> output = stackalloc byte[8];
+        Assert.Equal(2, restored.ReadToHost(env.Task, restoredFile, output, 0));
+        Assert.True(output[..2].SequenceEqual("cd"u8));
+        Assert.Equal(3, restored.ReadToHost(env.Task, restoredFile, output, 0));
+        Assert.True(output[..3].SequenceEqual("XYZ"u8));
+    }
+
+    [Fact]
     public void PacketSplice_PartialConsumptionAndReadDiscard_KeepFollowingPacketIntact()
     {
         using var env = new TestEnv();
@@ -440,9 +463,13 @@ public class PipeTests
         Assert.False(rFile.Dentry.IsTrackedBySuperBlock);
         Assert.False(wFile.Dentry.IsTrackedBySuperBlock);
 
+#if FIBER_NATIVE_KERNEL
+        Assert.True(inode.IsPipeStorageReleased);
+#else
         var buffer = (byte[])typeof(PipeInode).GetField("_buffer", BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(inode)!;
         Assert.Empty(buffer);
+#endif
     }
 
     [Fact(Timeout = 1000)]

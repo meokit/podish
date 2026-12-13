@@ -618,6 +618,9 @@ public partial class VMAManager
     {
         ValidateVmaBindings(vma);
 
+#if FIBER_NATIVE_KERNEL
+        var insertIndex = NativeVmaIndex.fk_vm_lower_bound(_vmas.Index, vma.End);
+#else
         var count = _vmas.Count;
         if (count == 0 || vma.Start >= _vmas[count - 1].End)
         {
@@ -644,6 +647,7 @@ public partial class VMAManager
             }
         }
 
+#endif
         _vmas.Insert(insertIndex, vma);
         TrackMappedInodeOnVmaAdded(vma);
     }
@@ -673,6 +677,10 @@ public partial class VMAManager
 
     private VmArea? FindVmAreaWithoutCaching(ulong addr)
     {
+#if FIBER_NATIVE_KERNEL
+        int index = NativeVmaIndex.fk_vm_find(_vmas.Index, addr);
+        return index < 0 ? null : _vmas[index];
+#else
         var left = 0;
         var right = _vmas.Count - 1;
         while (left <= right)
@@ -688,6 +696,7 @@ public partial class VMAManager
         }
 
         return null;
+#endif
     }
 
     public List<VmArea> FindVmAreasInRange(ulong start, ulong end)
@@ -709,6 +718,9 @@ public partial class VMAManager
 
     internal static int FirstAreaEndingAfter(IReadOnlyList<VmArea> areas, ulong start)
     {
+#if FIBER_NATIVE_KERNEL
+        if (areas is VmaList list) return NativeVmaIndex.fk_vm_first_after(list.Index, start);
+#endif
         var left = 0;
         var right = areas.Count - 1;
         var firstMatch = areas.Count;
@@ -757,6 +769,9 @@ public partial class VMAManager
 
     private bool TryGetVmAreaWindow(ulong start, ulong end, out int startIndex, out int endIndexExclusive)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeVmaIndex.fk_vm_window(_vmas.Index, start, end, out startIndex, out endIndexExclusive) != 0;
+#else
         startIndex = 0;
         endIndexExclusive = 0;
         if (start >= end || _vmas.Count == 0)
@@ -790,6 +805,7 @@ public partial class VMAManager
         startIndex = firstMatch;
         endIndexExclusive = lastExclusive;
         return true;
+#endif
     }
 
     private void ReplaceVmaWindow(int startIndex, int removeCount, IReadOnlyList<VmArea> replacements)
@@ -2601,6 +2617,9 @@ public partial class VMAManager
 
     private ulong FindFreeRegionBelow(ulong gapEnd, ulong minimum, ulong size)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeVmaIndex.fk_vm_gap(_vmas.Index, gapEnd, minimum, size, LinuxConstants.PageMask64);
+#else
         for (var i = _vmas.Count - 1; i >= 0; i--)
         {
             var vma = _vmas[i];
@@ -2635,6 +2654,7 @@ public partial class VMAManager
 
         candidateStart = candidate;
         return true;
+#endif
     }
 
     internal int DropMappedCleanRecoverablePagesForPressure(Engine engine, int maxPages)
@@ -4513,6 +4533,11 @@ public partial class VMAManager
 
     private sealed class VmaList : IReadOnlyList<VmArea>
     {
+#if FIBER_NATIVE_KERNEL
+        // Managed roots carry the file/driver references. Their order follows
+        // Rust's range index; mutations run under the existing address-space owner.
+        internal NativeVmaIndex Index { get; } = new();
+#endif
         private VmArea[] _items = new VmArea[16];
         private int _head;
         private int _count;
@@ -4537,6 +4562,9 @@ public partial class VMAManager
             {
                 if ((uint)index >= (uint)_count)
                     throw new ArgumentOutOfRangeException(nameof(index));
+#if FIBER_NATIVE_KERNEL
+                NativeVmaIndex.fk_vm_put(Index, (nuint)index, value.Range, 1);
+#endif
                 _items[_head + index] = value;
             }
         }
@@ -4544,6 +4572,9 @@ public partial class VMAManager
         public void Add(VmArea vma)
         {
             EnsureCapacityForInsert(_count, 1);
+#if FIBER_NATIVE_KERNEL
+            NativeVmaIndex.fk_vm_put(Index, (nuint)_count, vma.Range, 0);
+#endif
             _items[_head + _count] = vma;
             _count++;
         }
@@ -4557,6 +4588,9 @@ public partial class VMAManager
             if (index < _count)
                 Array.Copy(_items, _head + index, _items, _head + index + 1, _count - index);
 
+#if FIBER_NATIVE_KERNEL
+            NativeVmaIndex.fk_vm_put(Index, (nuint)index, vma.Range, 0);
+#endif
             _items[_head + index] = vma;
             _count++;
         }
@@ -4576,12 +4610,21 @@ public partial class VMAManager
             for (var i = 0; i < addCount; i++)
                 _items[_head + index + i] = items[sourceIndex + i];
 
+#if FIBER_NATIVE_KERNEL
+            for (int i = 0; i < addCount; i++)
+                NativeVmaIndex.fk_vm_put(Index, (nuint)(index + i), _items[_head + index + i].Range, 0);
+#endif
             _count += addCount;
         }
 
         public void RemoveRange(int index, int removeCount)
         {
             if (removeCount == 0) return;
+#if FIBER_NATIVE_KERNEL
+            if ((uint)index > (uint)_count || (uint)removeCount > (uint)(_count - index))
+                throw new ArgumentOutOfRangeException(nameof(removeCount));
+            NativeVmaIndex.fk_vm_remove(Index, (nuint)index, (nuint)removeCount);
+#endif
             if (index == 0)
             {
                 Array.Clear(_items, _head, removeCount);
@@ -4602,6 +4645,9 @@ public partial class VMAManager
 
         public void Clear()
         {
+#if FIBER_NATIVE_KERNEL
+            NativeVmaIndex.fk_vm_remove(Index, 0, (nuint)_count);
+#endif
             Array.Clear(_items, _head, _count);
             _head = 0;
             _count = 0;

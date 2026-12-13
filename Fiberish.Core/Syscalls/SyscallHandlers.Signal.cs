@@ -670,6 +670,9 @@ public partial class SyscallManager
     /// </summary>
     private static bool TryConsumePendingSignal(FiberTask task, ulong waitSet, out SigInfo info)
     {
+#if FIBER_NATIVE_KERNEL
+        return task.PendingSignalQueue.TryTake(task.Process, SignalSelection.Visible, waitSet, out info);
+#else
         var pending = task.GetVisiblePendingSignals();
         var available = pending & waitSet;
 
@@ -709,6 +712,7 @@ public partial class SyscallManager
 
         info = default;
         return false;
+#endif
     }
 
     /// <summary>

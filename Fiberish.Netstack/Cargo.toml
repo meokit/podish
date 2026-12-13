@@ -46,3 +46,7 @@ base64 = "0.22"
 # Upstream 0.7.1, with only an Emscripten CLOCK_MONOTONIC compatibility patch.
 [patch.crates-io]
 boringtun = { path = "vendor/boringtun" }
+
+# One native Rust link unit keeps a single allocator and std runtime in NativeAOT.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fiberish_kernel = { path = "../Fiberish.Kernel" }

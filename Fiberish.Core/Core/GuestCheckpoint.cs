@@ -181,7 +181,7 @@ public static class GuestCheckpoint
     internal static CheckpointTask CaptureTask(FiberTask task)
     {
         return new CheckpointTask { Tid = task.TID, SignalMask = task.SignalMask, InterruptingSignal = task.InterruptingSignal, PendingSignals = task.PendingSignals,
-                PendingQueue = task.PendingSignalQueue.Lock(q => q.Select(CheckpointSignalInfo.Capture).ToList()), AltStackSp = task.AltStackSp,
+                PendingQueue = task.PendingSignalQueue.Snapshot().Select(CheckpointSignalInfo.Capture).ToList(), AltStackSp = task.AltStackSp,
                 AltStackSize = task.AltStackSize, AltStackFlags = task.AltStackFlags, ChildClearTid = task.ChildClearTidPtr,
                 RobustListHead = task.RobustListHead, RobustListSize = task.RobustListSize, SyscallEip = task.SyscallEip,
                 SyscallNr = task.SyscallNr, SyscallArg1 = task.SyscallArg1, SyscallArg2 = task.SyscallArg2,
@@ -290,7 +290,7 @@ public static class GuestCheckpoint
             sys.RegisterEngine(runtime.Engine);
             task.RestoreCheckpointInterruptingSignal(snapshot.Task.InterruptingSignal);
             task.PendingSignals = snapshot.Task.PendingSignals;
-            task.PendingSignalQueue.Lock(q => q.AddRange(snapshot.Task.PendingQueue.Select(x => x.Restore())));
+            task.PendingSignalQueue.Restore(snapshot.Task.PendingQueue.Select(x => x.Restore()));
             task.LastVirtualCpu = scheduler.RestoreCheckpointVirtualCpu(snapshot.Task.LastVirtualCpu, task.CPU.IsAArch64);
             snapshot.Task.RestoreScheduling(task);
             task.AddCpuTime(snapshot.Task.UserCpuTimeNs, snapshot.Task.SystemCpuTimeNs);

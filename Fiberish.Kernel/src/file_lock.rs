@@ -1,0 +1,276 @@
+//! FileLockState owns one domain per lock-target inode and holds its gate
+//! through the operation and waiter registration. Owners are reference-identity
+//! tokens local to that domain. POSIX/OFD intervals and flock are independent.
+use std::collections::BTreeSet;
+
+const READ: i32 = 0;
+const WRITE: i32 = 1;
+const UNLOCK: i32 = 2;
+const SHARED: i32 = 1;
+const EXCLUSIVE: i32 = 2;
+const RELEASE: i32 = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Record {
+    owner: u64,
+    start: i64,
+    end: i64,
+    pid: i32,
+    kind: i32,
+}
+
+#[derive(Default)]
+pub struct Domain {
+    records: Vec<Record>,
+    shared: BTreeSet<u64>,
+    exclusive: Option<u64>,
+}
+
+impl Domain {
+    fn conflict(&self, request: Record, from: usize) -> Option<(usize, Record)> {
+        self.records
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(from)
+            .find(|(_, other)| {
+                request.owner != other.owner
+                    && request.start <= other.end
+                    && other.start <= request.end
+                    && (request.kind == WRITE || other.kind == WRITE)
+            })
+    }
+
+    // Retain insertion order for GETLK, including when ranges are split.
+    fn apply(&mut self, mut request: Record) -> bool {
+        let mut wake = false;
+        for i in (0..self.records.len()).rev() {
+            let other = self.records[i];
+            if request.owner != other.owner
+                || request.start > other.end
+                || other.start > request.end
+            {
+                continue;
+            }
+            wake |= request.kind == UNLOCK || (other.kind == WRITE && request.kind == READ);
+            self.records.remove(i);
+            if other.start < request.start {
+                self.records.push(Record {
+                    end: request.start - 1,
+                    ..other
+                });
+            }
+            if other.end > request.end {
+                self.records.push(Record {
+                    start: request.end + 1,
+                    ..other
+                });
+            }
+        }
+        if request.kind == UNLOCK {
+            return wake;
+        }
+        for i in (0..self.records.len()).rev() {
+            let other = self.records[i];
+            if other.owner == request.owner
+                && other.kind == request.kind
+                && (other.end.checked_add(1) == Some(request.start)
+                    || request.end.checked_add(1) == Some(other.start))
+            {
+                request.start = request.start.min(other.start);
+                request.end = request.end.max(other.end);
+                self.records.remove(i);
+            }
+        }
+        self.records.push(request);
+        wake
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_lock_new() -> *mut Domain {
+    Box::into_raw(Box::default())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fk_lock_drop(p: *mut Domain) {
+    drop(unsafe { Box::from_raw(p) });
+}
+
+#[no_mangle]
+pub extern "C" fn fk_lock_count(p: &Domain) -> i32 {
+    p.records.len() as i32
+}
+
+#[no_mangle]
+pub extern "C" fn fk_lock_record(p: &Domain, index: i32, entry: &mut Record) -> i32 {
+    let Some(&r) = p.records.get(index as usize) else {
+        return -1;
+    };
+    *entry = r;
+    0
+}
+
+// Checkpoint records are already validated for owner, type and overlap.
+// Append exactly in image order without merging adjacent records.
+#[no_mangle]
+pub extern "C" fn fk_lock_restore(p: &mut Domain, entry: &Record) {
+    p.records.push(*entry);
+}
+
+#[no_mangle]
+pub extern "C" fn fk_lock_conflict(
+    p: &Domain,
+    request: &Record,
+    from: i32,
+    result: &mut Record,
+) -> i32 {
+    let Some((i, r)) = p.conflict(*request, from as usize) else {
+        return -1;
+    };
+    *result = r;
+    i as i32
+}
+
+// -1 means blocked, 1 means progress may be possible for a waiter.
+#[no_mangle]
+pub extern "C" fn fk_lock_set(p: &mut Domain, request: &Record) -> i32 {
+    if request.kind != UNLOCK && p.conflict(*request, 0).is_some() {
+        return -1;
+    }
+    i32::from(p.apply(*request))
+}
+
+#[no_mangle]
+pub extern "C" fn fk_lock_release(p: &mut Domain, owner: u64) -> i32 {
+    let old = p.records.len();
+    p.records.retain(|entry| entry.owner != owner);
+    i32::from(old != p.records.len())
+}
+
+#[no_mangle]
+pub extern "C" fn fk_lock_held(p: &Domain, owner: u64) -> i32 {
+    i32::from(fk_lock_flock_kind(p, owner) != 0 || p.records.iter().any(|r| r.owner == owner))
+}
+
+#[no_mangle]
+pub extern "C" fn fk_lock_flock_kind(p: &Domain, owner: u64) -> i32 {
+    if p.exclusive == Some(owner) {
+        EXCLUSIVE
+    } else if p.shared.contains(&owner) {
+        SHARED
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_lock_flock(p: &mut Domain, owner: u64, op: i32) -> i32 {
+    let same = p.exclusive == Some(owner);
+    if p.exclusive.is_some() && !same && op != RELEASE {
+        return -1;
+    }
+    match op {
+        RELEASE => {
+            if same {
+                p.exclusive = None;
+            }
+            i32::from(p.shared.remove(&owner) || same)
+        }
+        SHARED => {
+            p.exclusive = None;
+            p.shared.insert(owner);
+            i32::from(same)
+        }
+        EXCLUSIVE if p.shared.is_empty() || (p.shared.len() == 1 && p.shared.contains(&owner)) => {
+            p.shared.remove(&owner);
+            p.exclusive = Some(owner);
+            0
+        }
+        _ => -1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_downgrade_merge_unlock_to_eof() {
+        let mut d = Domain::default();
+        let all = Record {
+            owner: 1,
+            pid: 23,
+            start: 0,
+            end: i64::MAX,
+            kind: WRITE,
+        };
+        let span = Record {
+            start: 4,
+            end: 8,
+            kind: READ,
+            ..all
+        };
+        assert_eq!(fk_lock_set(&mut d, &all), 0);
+        assert_eq!(fk_lock_set(&mut d, &span), 1);
+        assert_eq!(d.records.len(), 3);
+        let peer = Record {
+            owner: 2,
+            pid: -1,
+            ..span
+        };
+        assert_eq!(fk_lock_set(&mut d, &peer), 0);
+        assert_eq!(fk_lock_set(&mut d, &all), -1);
+        assert_eq!(fk_lock_release(&mut d, 2), 1);
+        assert_eq!(
+            fk_lock_set(
+                &mut d,
+                &Record {
+                    kind: WRITE,
+                    ..span
+                }
+            ),
+            0
+        );
+        assert_eq!(d.records, [all]);
+        assert_eq!(
+            fk_lock_set(
+                &mut d,
+                &Record {
+                    start: 1,
+                    kind: UNLOCK,
+                    ..all
+                }
+            ),
+            1
+        );
+        assert_eq!(d.records, [Record { end: 0, ..all }]);
+    }
+
+    #[test]
+    fn flock_upgrade_downgrade_and_ofd_lifetime() {
+        let mut d = Domain::default();
+        assert_eq!(fk_lock_flock(&mut d, 1, SHARED), 0);
+        assert_eq!(fk_lock_flock(&mut d, 2, SHARED), 0);
+        assert_eq!(fk_lock_flock(&mut d, 1, EXCLUSIVE), -1);
+        assert_eq!(fk_lock_flock(&mut d, 2, RELEASE), 1);
+        assert_eq!(fk_lock_flock(&mut d, 1, EXCLUSIVE), 0);
+        assert_eq!(
+            fk_lock_set(
+                &mut d,
+                &Record {
+                    owner: 1,
+                    pid: -1,
+                    ..Default::default()
+                }
+            ),
+            0
+        );
+        assert_eq!(fk_lock_flock(&mut d, 1, SHARED), 1);
+        assert_eq!(fk_lock_flock(&mut d, 1, RELEASE), 1);
+        assert_eq!(fk_lock_held(&d, 1), 1);
+        assert_eq!(fk_lock_release(&mut d, 1), 1);
+        assert_eq!(fk_lock_held(&d, 1), 0);
+    }
+}

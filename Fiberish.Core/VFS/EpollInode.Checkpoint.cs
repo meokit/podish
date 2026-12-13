@@ -96,11 +96,15 @@ public partial class EpollInode
             var item = _watches[(watch.Fd, file)];
             item.WaitRegistration?.Dispose();
             item.WaitRegistration = null;
+#if FIBER_NATIVE_KERNEL
+            _native.Restore(item, watch.LastObservedEvents, watch.OneShotDisarmed);
+#else
             item.IsReady = false;
             item.LastObservedEvents = watch.LastObservedEvents;
+            item.OneShotDisarmed = watch.OneShotDisarmed;
+#endif
             item.NeedsEdgeRearm = watch.NeedsEdgeRearm;
             item.IsEdgeArmed = false;
-            item.OneShotDisarmed = watch.OneShotDisarmed;
             items.Add(item);
         }
         _readyList.Clear();
@@ -110,7 +114,9 @@ public partial class EpollInode
         {
             if (index < 0 || index >= items.Count || !ready.Add(index) || items[index].OneShotDisarmed)
                 throw new InvalidDataException("Invalid epoll ready queue.");
+#if !FIBER_NATIVE_KERNEL
             items[index].IsReady = true;
+#endif
             _readyList.Add(items[index]);
         }
         var deferred = new HashSet<int>();
@@ -134,9 +140,13 @@ public partial class EpollInode
                 if (item.File.IoInode is NetstackSocketInode { IsCheckpointLossReady: true })
                 {
                     var current = (short)(PollWatch(item, (short)(item.Events & 0xffff)) & item.Mask);
+#if FIBER_NATIVE_KERNEL
+                    if (_native.Observe(item, current, risingOnly: true))
+#else
                     var rising = (short)(current & ~item.LastObservedEvents);
                     item.LastObservedEvents = current;
                     if (rising != 0)
+#endif
                     {
                         item.WaitRegistration?.Dispose();
                         item.WaitRegistration = null;

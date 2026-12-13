@@ -76,6 +76,10 @@ public static class CredentialService
 
     public static void CopyCredentials(Process source, Process destination)
     {
+#if FIBER_NATIVE_KERNEL
+        NativeProcess.fk_credentials_read(source.NativeState, out var credentials);
+        NativeProcess.fk_credentials_commit(destination.NativeState, credentials, out _);
+#else
         destination.UID = source.UID;
         destination.EUID = source.EUID;
         destination.SUID = source.SUID;
@@ -86,9 +90,12 @@ public static class CredentialService
         destination.SGID = source.SGID;
         destination.FSGID = source.FSGID;
 
+#endif
         destination.SupplementaryGroups.Clear();
         destination.SupplementaryGroups.AddRange(source.SupplementaryGroups);
+#if !FIBER_NATIVE_KERNEL
         destination.Umask = source.Umask;
+#endif
         destination.KeepCapabilities = source.KeepCapabilities;
         destination.UseLinuxCapabilityTransitions = source.UseLinuxCapabilityTransitions;
         destination.StrictIdentityCapabilities = source.StrictIdentityCapabilities;
@@ -104,6 +111,15 @@ public static class CredentialService
 
     public static Cred Get(Process process)
     {
+#if FIBER_NATIVE_KERNEL
+        NativeProcess.fk_credentials_read(process.NativeState, out var c);
+        return new Cred
+        {
+            Ruid = c.Uid.Real, Euid = c.Uid.Effective, Suid = c.Uid.Saved, Fsuid = c.Uid.Fs,
+            Rgid = c.Gid.Real, Egid = c.Gid.Effective, Sgid = c.Gid.Saved, Fsgid = c.Gid.Fs,
+            Groups = new GroupInfo(process.SupplementaryGroups), Umask = c.Umask
+        };
+#else
         return new Cred
         {
             Ruid = process.UID,
@@ -117,10 +133,22 @@ public static class CredentialService
             Groups = new GroupInfo(process.SupplementaryGroups),
             Umask = process.Umask
         };
+#endif
     }
 
     public static void Commit(Process process, Cred cred)
     {
+#if FIBER_NATIVE_KERNEL
+        var next = new NativeCredentials
+        {
+            Uid = new(cred.Ruid, cred.Euid, cred.Suid, cred.Fsuid),
+            Gid = new(cred.Rgid, cred.Egid, cred.Sgid, cred.Fsgid),
+            Umask = cred.Umask
+        };
+        NativeProcess.fk_credentials_commit(process.NativeState, next, out var previous);
+        var oldEffectiveUid = previous.Uid.Effective;
+        var hadRootUid = previous.Uid.Real == 0 || oldEffectiveUid == 0 || previous.Uid.Saved == 0;
+#else
         var oldEffectiveUid = process.EUID;
         var hadRootUid = process.UID == 0 || process.EUID == 0 || process.SUID == 0;
         process.UID = cred.Ruid;
@@ -133,9 +161,12 @@ public static class CredentialService
         process.SGID = cred.Sgid;
         process.FSGID = cred.Fsgid;
 
+#endif
         process.SupplementaryGroups.Clear();
         process.SupplementaryGroups.AddRange(cred.Groups.Groups);
+#if !FIBER_NATIVE_KERNEL
         process.Umask = cred.Umask;
+#endif
         bool leavingRoot = hadRootUid && cred.Ruid != 0 && cred.Euid != 0 && cred.Suid != 0;
         if (leavingRoot && process.StrictIdentityCapabilities)
         {
@@ -248,6 +279,45 @@ public static class CredentialService
         return process.EUID == 0 || (rangeFiltered && HasIdentityCapabilityConstraint(process));
     }
 
+#if FIBER_NATIVE_KERNEL
+    private enum IdOperation { Set, SetRe, SetRes, SetFs }
+
+    // The scheduler owns credential changes. Rust validates the proposed values
+    // before Commit publishes them and updates the managed capability policy.
+    private static int ChangeIds(Process process, bool group, IdOperation op, int real, int effective = -1, int saved = -1)
+    {
+        var privileged = CanChangeIdentity(process, group ? Process.CapabilitySetGid : Process.CapabilitySetUid,
+            rangeFiltered: op == IdOperation.SetRes);
+        if (op == IdOperation.SetRes && privileged && process.StrictIdentityCapabilities && process.EUID != 0 &&
+            !DelegatedIdentityIdsAllowed(process, real, effective, saved))
+            return -(int)Errno.EPERM;
+
+        var cred = Get(process);
+        var ids = group ? new NativeIds(cred.Rgid, cred.Egid, cred.Sgid, cred.Fsgid)
+                        : new NativeIds(cred.Ruid, cred.Euid, cred.Suid, cred.Fsuid);
+        var oldFs = ids.Fs;
+        var result = NativeProcess.fk_ids_change(ref ids, (int)op, privileged ? 1 : 0, real, effective, saved);
+        if (result == 0)
+        {
+            if (group)
+                (cred.Rgid, cred.Egid, cred.Sgid, cred.Fsgid) = (ids.Real, ids.Effective, ids.Saved, ids.Fs);
+            else
+                (cred.Ruid, cred.Euid, cred.Suid, cred.Fsuid) = (ids.Real, ids.Effective, ids.Saved, ids.Fs);
+            Commit(process, cred);
+        }
+        return op == IdOperation.SetFs ? oldFs : result;
+    }
+
+    public static int SetUid(Process process, int uid) => ChangeIds(process, false, IdOperation.Set, uid);
+    public static int SetGid(Process process, int gid) => ChangeIds(process, true, IdOperation.Set, gid);
+    public static int SetReUid(Process process, int ruid, int euid) => ChangeIds(process, false, IdOperation.SetRe, ruid, euid);
+    public static int SetReGid(Process process, int rgid, int egid) => ChangeIds(process, true, IdOperation.SetRe, rgid, egid);
+    public static int SetResUid(Process process, int ruid, int euid, int suid) => ChangeIds(process, false, IdOperation.SetRes, ruid, euid, suid);
+    public static int SetResGid(Process process, int rgid, int egid, int sgid) => ChangeIds(process, true, IdOperation.SetRes, rgid, egid, sgid);
+    public static int SetFsUid(Process process, int uid) => ChangeIds(process, false, IdOperation.SetFs, uid);
+    public static int SetFsGid(Process process, int gid) => ChangeIds(process, true, IdOperation.SetFs, gid);
+
+#else
     public static int SetUid(Process process, int uid)
     {
         if (uid < 0) return -(int)Errno.EINVAL;
@@ -457,6 +527,7 @@ public static class CredentialService
         return old;
     }
 
+#endif
     public static int SetGroups(Process process, IReadOnlyList<int> groups)
     {
         var cred = Get(process);
@@ -482,9 +553,13 @@ public static class CredentialService
 
     public static int SetUmask(Process process, int newUmask)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeProcess.fk_process_write(process.NativeState, NativeProcess.Field.Umask, newUmask & 0x1FF);
+#else
         var old = process.Umask;
         process.Umask = newUmask & 0x1FF;
         return old;
+#endif
     }
 
     public static bool IsPrivileged(Cred cred)

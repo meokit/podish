@@ -680,6 +680,39 @@ public class CloneThreadLifecycleTests
     }
 
     [Fact]
+    public void FutexRequeue_BatchesPreserveOrderAndMasksAcrossCompactionAndCancellation()
+    {
+        using var env = new TestEnv(278, 278);
+        var futex = env.SyscallManager.Futex;
+        var source = FutexKey.Private(env.Vma, 1UL << 40, 32);
+        var target = FutexKey.Private(env.Vma, 1UL << 40, 36);
+        var prefix = futex.PrepareWait(target, 1);
+        var waits = Enumerable.Range(0, 260).Select(i => futex.PrepareWait(source, 1u << (i % 2))).ToArray();
+
+        Assert.Equal(0, futex.Wake(FutexKey.Private(env.Vma, 0, 32), int.MaxValue));
+        Assert.Equal(259, futex.Requeue(source, target, 259));
+        Assert.Equal(1, futex.GetWaiterCount(source));
+        Assert.Equal(0, futex.CheckpointOrdinal(prefix));
+        Assert.Equal(259, futex.CheckpointOrdinal(waits[258]));
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+
+        futex.CancelWait(source, waits[128]);
+        Assert.False(waits[128].Result);
+        Assert.True(waits[128].IsCompleted);
+        Assert.Equal(258, futex.CheckpointOrdinal(waits[258]));
+        Assert.Equal(129, futex.Wake(target, int.MaxValue, 2));
+        Assert.False(prefix.IsCompleted);
+        Assert.Equal(129, futex.CheckpointOrdinal(waits[258]));
+        Assert.Equal(130, futex.Wake(target, int.MaxValue, 1));
+        Assert.True(prefix.Result);
+        Assert.Equal(1, futex.CheckpointTotalWaiterCount);
+        Assert.Equal(1, futex.Wake(source, 1));
+        Assert.Equal(0, futex.CheckpointTotalWaiterCount);
+        for (var i = 0; i < waits.Length; i++)
+            Assert.Equal(i != 128, waits[i].Result);
+    }
+
+    [Fact]
     public void FutexManagerWake_HotPath_DoesNotAllocate()
     {
         using var env = new TestEnv(278, 278);

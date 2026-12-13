@@ -550,6 +550,12 @@ public partial class SyscallManager
     private static bool TryApplyWakeOp(uint encodedWakeOp, uint oldValue, out uint newValue, out bool wakeSecond,
         out int error)
     {
+#if FIBER_NATIVE_KERNEL
+        var result = NativeFutex.WakeOp(encodedWakeOp, oldValue, out newValue);
+        wakeSecond = result > 0;
+        error = result < 0 ? -(int)Errno.EINVAL : 0;
+        return result >= 0;
+#else
         newValue = oldValue;
         wakeSecond = false;
         error = 0;
@@ -615,12 +621,15 @@ public partial class SyscallManager
         }
 
         return true;
+#endif
     }
 
+#if !FIBER_NATIVE_KERNEL
     private static int SignExtend12Bit(int value)
     {
         return (value & 0x800) != 0 ? value | unchecked((int)0xFFFFF000) : value;
     }
+#endif
 
     private static bool TryReadUserUInt32(Engine engine, ulong uaddr, out uint value)
     {

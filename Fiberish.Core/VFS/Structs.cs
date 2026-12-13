@@ -5177,7 +5177,7 @@ public class LinuxFile : IDisposable
         Interlocked.Increment(ref _refCount);
     }
 
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
     internal bool TryGet()
     {
         var observed = Volatile.Read(ref _refCount);

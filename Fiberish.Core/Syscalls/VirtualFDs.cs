@@ -10,10 +10,24 @@ namespace Fiberish.Syscalls;
 
 public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, IDispatcherEdgeWaitSource
 {
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeEventCounter _native;
+    private bool _lifecycleClosed => _native.Poll() < 0;
+    private bool IsReadable => Ready(LinuxConstants.POLLIN);
+    private bool IsWritable => Ready(LinuxConstants.POLLOUT);
+    private bool Ready(short events)
+    {
+        var flags = _native.Poll();
+        return flags > 0 && (flags & events) != 0;
+    }
+#else
     private const ulong MaxCounter = ulong.MaxValue - 1;
     private readonly bool _isSemaphore;
     private ulong _counter;
     private bool _lifecycleClosed;
+    private bool IsReadable => _counter > 0;
+    private bool IsWritable => _counter < MaxCounter;
+#endif
     private WaitHandle? _readHandle;
     private PooledReadWriteWaitQueues? _waitQueues;
     private WaitHandle? _writeHandle;
@@ -21,10 +35,16 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
     public EventFdInode(ulong ino, SuperBlock superBlock, KernelScheduler? scheduler, ulong initval, FileFlags flags) :
         base(ino, superBlock)
     {
+#if FIBER_NATIVE_KERNEL
+        _native = new(initval, (flags & (FileFlags)LinuxConstants.EFD_SEMAPHORE) != 0);
+        if (scheduler != null)
+            EnsureWaitQueues(scheduler);
+#else
         _counter = initval;
         if (scheduler != null)
             EnsureWaitQueues(scheduler);
         _isSemaphore = (flags & (FileFlags)LinuxConstants.EFD_SEMAPHORE) != 0;
+#endif
         AnonymousInodeLifecycle.Initialize(this, "EventFdInode.ctor");
     }
 
@@ -32,7 +52,11 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
     {
         if (_lifecycleClosed || _readHandle?.HasCheckpointWaiters == true || _writeHandle?.HasCheckpointWaiters == true)
             throw new NotSupportedException("Eventfd has live wait registrations or has already closed.");
+#if FIBER_NATIVE_KERNEL
+        return _native.Capture();
+#else
         return new EventFdFileCheckpoint(_counter, _isSemaphore);
+#endif
     }
 
     internal static EventFdInode RestoreCheckpoint(SuperBlock superBlock, EventFdFileCheckpoint snapshot) =>
@@ -108,6 +132,12 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
 
         using (EnterStateScope())
         {
+#if FIBER_NATIVE_KERNEL
+            var rc = _native.Read(out var val);
+            if (rc != 8) return rc;
+            BinaryPrimitives.WriteUInt64LittleEndian(buffer[..8], val);
+            if (!IsReadable) _readHandle?.Reset();
+#else
             if (_lifecycleClosed)
                 return 0;
 
@@ -132,6 +162,7 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
 
             if (_counter == 0)
                 _readHandle?.Reset();
+#endif
             // Linux eventfd wakes POLLOUT pollers after every successful read.
             PulseHandle(_writeHandle, _waitQueues?.Scheduler);
 
@@ -150,6 +181,10 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
 
         using (EnterStateScope())
         {
+#if FIBER_NATIVE_KERNEL
+            var rc = _native.Write(add);
+            if (rc != 8) return rc;
+#else
             if (_lifecycleClosed)
                 return -(int)Errno.EPIPE;
 
@@ -159,9 +194,10 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
                 return -(int)Errno.EAGAIN;
 
             _counter += add;
+#endif
             // Linux eventfd wakes POLLIN pollers after every successful write.
             PulseHandle(_readHandle, _waitQueues?.Scheduler);
-            if (_counter == MaxCounter)
+            if (!IsWritable)
                 _writeHandle?.Reset();
             return 8;
         }
@@ -181,6 +217,10 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
 
     public override short Poll(LinuxFile file, short events)
     {
+#if FIBER_NATIVE_KERNEL
+        var flags = _native.Poll();
+        return flags < 0 ? (short)0 : (short)(flags & events);
+#else
         short revents = 0;
         using (EnterStateScope())
         {
@@ -195,6 +235,7 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
         }
 
         return revents;
+#endif
     }
 
     public override bool RegisterWait(LinuxFile file, Action callback, short events)
@@ -210,12 +251,16 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
             if (_lifecycleClosed)
                 return null;
 
+#if FIBER_NATIVE_KERNEL
+            var immediateReady = Poll(file, events);
+#else
             short immediateReady = 0;
             if ((events & LinuxConstants.POLLIN) != 0 && _counter > 0)
                 immediateReady |= LinuxConstants.POLLIN;
             if ((events & LinuxConstants.POLLOUT) != 0 && _counter < MaxCounter)
                 immediateReady |= LinuxConstants.POLLOUT;
 
+#endif
             if (immediateReady != 0)
             {
                 callback();
@@ -225,9 +270,9 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
             if (_waitQueues == null || _readHandle == null || _writeHandle == null)
                 return null;
 
-            var readWatch = new QueueReadinessWatch(LinuxConstants.POLLIN, () => _counter > 0, _readHandle,
+            var readWatch = new QueueReadinessWatch(LinuxConstants.POLLIN, () => IsReadable, _readHandle,
                 _readHandle.Reset);
-            var writeWatch = new QueueReadinessWatch(LinuxConstants.POLLOUT, () => _counter < MaxCounter, _writeHandle,
+            var writeWatch = new QueueReadinessWatch(LinuxConstants.POLLOUT, () => IsWritable, _writeHandle,
                 _writeHandle.Reset);
             return QueueReadinessRegistration.RegisterHandle(callback, _waitQueues.Scheduler, events, readWatch,
                 writeWatch);
@@ -241,9 +286,9 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
             if (_lifecycleClosed || _waitQueues == null || _readHandle == null || _writeHandle == null)
                 return null;
 
-            var readWatch = new QueueReadinessWatch(LinuxConstants.POLLIN, () => _counter > 0, _readHandle,
+            var readWatch = new QueueReadinessWatch(LinuxConstants.POLLIN, () => IsReadable, _readHandle,
                 _readHandle.Reset);
-            var writeWatch = new QueueReadinessWatch(LinuxConstants.POLLOUT, () => _counter < MaxCounter, _writeHandle,
+            var writeWatch = new QueueReadinessWatch(LinuxConstants.POLLOUT, () => IsWritable, _writeHandle,
                 _writeHandle.Reset);
             return QueueReadinessRegistration.RegisterHandleOnNextSignal(callback, _waitQueues.Scheduler, events,
                 readWatch, writeWatch);
@@ -259,7 +304,7 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
             if (_lifecycleClosed)
                 return AwaitResult.Completed;
 
-            if (_counter > 0)
+            if (IsReadable)
                 return AwaitResult.Completed;
 
             readHandle = _readHandle;
@@ -284,7 +329,7 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
             if (_lifecycleClosed)
                 return AwaitResult.Completed;
 
-            if (_counter < MaxCounter)
+            if (IsWritable)
                 return AwaitResult.Completed;
 
             writeHandle = _writeHandle;
@@ -321,9 +366,9 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
             if (_waitQueues == null || _readHandle == null || _writeHandle == null)
                 return false;
 
-            var readWatch = new QueueReadinessWatch(LinuxConstants.POLLIN, () => _counter > 0, _readHandle,
+            var readWatch = new QueueReadinessWatch(LinuxConstants.POLLIN, () => IsReadable, _readHandle,
                 _readHandle.Reset);
-            var writeWatch = new QueueReadinessWatch(LinuxConstants.POLLOUT, () => _counter < MaxCounter, _writeHandle,
+            var writeWatch = new QueueReadinessWatch(LinuxConstants.POLLOUT, () => IsWritable, _writeHandle,
                 _writeHandle.Reset);
 
             if (task != null)
@@ -344,9 +389,9 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
             if (_waitQueues == null || _readHandle == null || _writeHandle == null)
                 return null;
 
-            var readWatch = new QueueReadinessWatch(LinuxConstants.POLLIN, () => _counter > 0, _readHandle,
+            var readWatch = new QueueReadinessWatch(LinuxConstants.POLLIN, () => IsReadable, _readHandle,
                 _readHandle.Reset);
-            var writeWatch = new QueueReadinessWatch(LinuxConstants.POLLOUT, () => _counter < MaxCounter, _writeHandle,
+            var writeWatch = new QueueReadinessWatch(LinuxConstants.POLLOUT, () => IsWritable, _writeHandle,
                 _writeHandle.Reset);
 
             if (task != null)
@@ -364,9 +409,9 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
             if (_lifecycleClosed || _waitQueues == null || _readHandle == null || _writeHandle == null)
                 return null;
 
-            var readWatch = new QueueReadinessWatch(LinuxConstants.POLLIN, () => _counter > 0, _readHandle,
+            var readWatch = new QueueReadinessWatch(LinuxConstants.POLLIN, () => IsReadable, _readHandle,
                 _readHandle.Reset);
-            var writeWatch = new QueueReadinessWatch(LinuxConstants.POLLOUT, () => _counter < MaxCounter, _writeHandle,
+            var writeWatch = new QueueReadinessWatch(LinuxConstants.POLLOUT, () => IsWritable, _writeHandle,
                 _writeHandle.Reset);
 
             if (task != null)
@@ -380,11 +425,15 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
 
     private void CloseLifecycleOnce()
     {
+#if FIBER_NATIVE_KERNEL
+        if (!_native.Retire()) return;
+#else
         if (_lifecycleClosed)
             return;
 
         _lifecycleClosed = true;
         _counter = 0;
+#endif
         _readHandle?.Reset();
         _writeHandle?.Reset();
         _waitQueues?.ReturnToPool();
@@ -402,9 +451,9 @@ public class EventFdInode : TmpfsInode, ITaskWaitSource, IDispatcherWaitSource, 
         _readHandle = _waitQueues.ReadQueue;
         _writeHandle = _waitQueues.WriteQueue;
         _writeHandle.Set();
-        if (_counter > 0)
+        if (IsReadable)
             _readHandle.Set();
-        if (_counter == MaxCounter)
+        if (!IsWritable)
             _writeHandle.Reset();
     }
 
@@ -424,21 +473,33 @@ public class TimerFdInode : TmpfsInode
 {
     private readonly Lock _lock = new();
     private int _openDescriptions;
-    private long _timerGeneration;
+
     private readonly List<TimerFdWaiter> _waiters = [];
     private sealed record TimerFdWaiter(Action Callback, EpollInode? Owner, FiberTask? PollTask);
-    private ulong _expirations;
 
     private readonly int _clockId;
-    private long _intervalTicks;
     private KernelScheduler? _scheduler;
     private Timer? _timer;
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeTimerCounter _native = new();
+    private TimerFdState SnapshotLocked() => _native.Snapshot();
+#else
+    private long _timerGeneration;
+    private ulong _expirations;
+    private long _intervalTicks;
     private bool _absoluteTimer;
     private bool _cancelOnSetRequested;
     private long _absoluteDeadlineMs;
     private int _lastSetPid;
     private long _valueTicks; // Absolute expiration tick in the scheduler's real-time domain
 
+    private TimerFdState SnapshotLocked() => new()
+    {
+        Generation = _timerGeneration, Interval = _intervalTicks, Deadline = _valueTicks,
+        Absolute = _absoluteTimer ? _absoluteDeadlineMs : 0, Expirations = _expirations,
+        Owner = _lastSetPid, CancelOnSet = _cancelOnSetRequested ? 1 : 0
+    };
+#endif
     internal static bool IsAlarmClock(int clockId) =>
         clockId is LinuxConstants.CLOCK_REALTIME_ALARM or LinuxConstants.CLOCK_BOOTTIME_ALARM;
 
@@ -473,6 +534,12 @@ public class TimerFdInode : TmpfsInode
 
     private void RetireTimerLocked()
     {
+#if FIBER_NATIVE_KERNEL
+        _native.Retire();
+        _timer?.Cancel();
+        _timer = null;
+        _scheduler = null;
+#else
         _timerGeneration++;
         _timer?.Cancel();
         _timer = null;
@@ -482,6 +549,7 @@ public class TimerFdInode : TmpfsInode
         _absoluteTimer = false;
         _absoluteDeadlineMs = 0;
         _cancelOnSetRequested = false;
+#endif
         _waiters.Clear();
     }
 
@@ -490,8 +558,11 @@ public class TimerFdInode : TmpfsInode
         ArgumentNullException.ThrowIfNull(file);
         if (!ReferenceEquals(file.OpenedInode, this)) throw new ArgumentException("Timerfd file mismatch.", nameof(file));
         lock (_lock)
-            return new TimerFdCheckpointInventory(_clockId, file.Flags, _timer != null, _absoluteTimer,
-                _cancelOnSetRequested, _intervalTicks, _absoluteDeadlineMs, _valueTicks, _expirations, _lastSetPid, _waiters.Count);
+        {
+            var current = SnapshotLocked();
+            return new TimerFdCheckpointInventory(_clockId, file.Flags, _timer != null, current.IsAbsolute,
+                current.CancelsOnSet, current.Interval, current.Absolute, current.Deadline, current.Expirations, current.Owner, _waiters.Count);
+        }
     }
 
     internal bool CheckpointIsArmed { get { lock (_lock) return _timer != null; } }
@@ -500,13 +571,14 @@ public class TimerFdInode : TmpfsInode
     {
         lock (_lock)
         {
-            if (_timer is { Canceled: true } || (_timer == null) != (_valueTicks == 0) ||
-                (_timer != null && (_cancelOnSetRequested || (_absoluteTimer && _clockId is not
+            var current = SnapshotLocked();
+            if (_timer is { Canceled: true } || (_timer == null) != (current.Deadline == 0) ||
+                (_timer != null && (current.CancelsOnSet || (current.IsAbsolute && _clockId is not
                     (LinuxConstants.CLOCK_MONOTONIC or LinuxConstants.CLOCK_BOOTTIME or LinuxConstants.CLOCK_BOOTTIME_ALARM)))))
-                throw new NotSupportedException($"Unsupported timerfd state: clock={_clockId}, absolute={_absoluteTimer}, armed={_timer != null}, ownerPid={_lastSetPid}, waiters={_waiters.Count}.");
-            return new TimerFdFileCheckpoint(_clockId, _intervalTicks, _expirations)
-            { MonotonicDeadlineMs = _timer != null && _absoluteTimer ? _absoluteDeadlineMs : null,
-                CancelOnSetRequested = _cancelOnSetRequested };
+                throw new NotSupportedException($"Unsupported timerfd state: clock={_clockId}, absolute={current.IsAbsolute}, armed={_timer != null}, ownerPid={current.Owner}, waiters={_waiters.Count}.");
+            return new TimerFdFileCheckpoint(_clockId, current.Interval, current.Expirations)
+            { MonotonicDeadlineMs = _timer != null && current.IsAbsolute ? current.Absolute : null,
+                CancelOnSetRequested = current.CancelsOnSet };
         }
     }
 
@@ -521,10 +593,11 @@ public class TimerFdInode : TmpfsInode
     {
         lock (_lock)
         {
+            var current = SnapshotLocked();
             if ((_timer != null && (!ReferenceEquals(_scheduler, scheduler) || _timer.Canceled)) ||
-                state.ClockId != _clockId || state.IntervalMs != _intervalTicks || state.Expirations != _expirations ||
-                state.CancelOnSetRequested != _cancelOnSetRequested ||
-                state.MonotonicDeadlineMs != (_timer != null && _absoluteTimer ? _absoluteDeadlineMs : null))
+                state.ClockId != _clockId || state.IntervalMs != current.Interval || state.Expirations != current.Expirations ||
+                state.CancelOnSetRequested != current.CancelsOnSet ||
+                state.MonotonicDeadlineMs != (_timer != null && current.IsAbsolute ? current.Absolute : null))
                 throw new CheckpointNotQuiescentException("Timerfd changed during capture.");
             return _timer;
         }
@@ -534,11 +607,17 @@ public class TimerFdInode : TmpfsInode
     {
         lock (_lock)
         {
-            if (_timer != null || _valueTicks != 0 || delay <= 0)
+            var current = SnapshotLocked();
+            if (_timer != null || current.Deadline != 0 || delay <= 0)
                 throw new InvalidDataException("Invalid restored timerfd timer.");
             _scheduler = scheduler;
             _timer = timer;
+#if FIBER_NATIVE_KERNEL
+            current.Deadline = checked(scheduler.CurrentRealTick + delay);
+            _native.Restore(current);
+#else
             _valueTicks = checked(scheduler.CurrentRealTick + delay);
+#endif
         }
     }
 
@@ -546,22 +625,43 @@ public class TimerFdInode : TmpfsInode
     {
         lock (_lock)
         {
-            var generation = _timerGeneration;
+            var generation = SnapshotLocked().Generation;
             return () => TimerCallbackForGeneration(generation);
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    internal static TimerFdInode RestoreCheckpoint(SuperBlock superBlock, TimerFdFileCheckpoint snapshot)
+    {
+        var inode = new TimerFdInode(0, superBlock, snapshot.ClockId);
+        inode._native.Restore(new TimerFdState
+        {
+            Interval = snapshot.IntervalMs, Expirations = snapshot.Expirations,
+            Absolute = snapshot.MonotonicDeadlineMs ?? 0, CancelOnSet = snapshot.CancelOnSetRequested ? 1 : 0
+        });
+        return inode;
+    }
+#else
     internal static TimerFdInode RestoreCheckpoint(SuperBlock superBlock, TimerFdFileCheckpoint snapshot) =>
         new(0, superBlock, snapshot.ClockId) { _intervalTicks = snapshot.IntervalMs, _expirations = snapshot.Expirations,
             _absoluteTimer = snapshot.MonotonicDeadlineMs != null, _absoluteDeadlineMs = snapshot.MonotonicDeadlineMs ?? 0,
             _cancelOnSetRequested = snapshot.CancelOnSetRequested };
 
+#endif
     public void SetTime(FiberTask task, long intervalTicks, long valueTicks, bool isAbsolute, bool cancelOnSetRequested = false)
     {
         lock (_lock)
         {
             _timer?.Cancel();
             _timer = null;
+#if FIBER_NATIVE_KERNEL
+            var scheduler = task.CommonKernel;
+            _scheduler = scheduler;
+            var delay = _native.Arm(intervalTicks, valueTicks, isAbsolute ? AbsoluteNowMs() : -1,
+                scheduler.CurrentRealTick, task.PID, cancelOnSetRequested, out var generation);
+            if (delay >= 0)
+                _timer = scheduler.ScheduleTimer(delay, () => TimerCallbackForGeneration(generation));
+#else
             var generation = ++_timerGeneration;
             var scheduler = task.CommonKernel;
             _scheduler = scheduler;
@@ -583,6 +683,7 @@ public class TimerFdInode : TmpfsInode
             {
                 _valueTicks = 0;
             }
+#endif
         }
     }
 
@@ -595,15 +696,16 @@ public class TimerFdInode : TmpfsInode
     {
         lock (_lock)
         {
-            intervalTicks = _intervalTicks;
-            if (_valueTicks <= 0)
+            var current = SnapshotLocked();
+            intervalTicks = current.Interval;
+            if (current.Deadline <= 0)
             {
                 valueTicks = 0;
                 return;
             }
 
             var scheduler = _scheduler ?? task.CommonKernel;
-            var remain = _valueTicks - scheduler.CurrentRealTick;
+            var remain = current.Deadline - scheduler.CurrentRealTick;
             valueTicks = remain < 0 ? 0 : remain;
         }
     }
@@ -611,7 +713,7 @@ public class TimerFdInode : TmpfsInode
     private void TimerCallback()
     {
         long generation;
-        lock (_lock) generation = _timerGeneration;
+        lock (_lock) generation = SnapshotLocked().Generation;
         TimerCallbackForGeneration(generation);
     }
 
@@ -620,6 +722,11 @@ public class TimerFdInode : TmpfsInode
         List<TimerFdWaiter> toWake;
         lock (_lock)
         {
+#if FIBER_NATIVE_KERNEL
+            var delay = _native.Fire(generation, _scheduler?.CurrentRealTick ?? 0);
+            if (delay == -2) return; // Callback of a canceled timer.
+            _timer = delay < 0 ? null : _scheduler?.ScheduleTimer(delay, () => TimerCallbackForGeneration(generation));
+#else
             if (generation != _timerGeneration) return;
             _expirations++;
 
@@ -644,6 +751,7 @@ public class TimerFdInode : TmpfsInode
                 _absoluteDeadlineMs = 0;
             }
 
+#endif
             toWake = [.._waiters];
             _waiters.Clear();
         }
@@ -658,6 +766,11 @@ public class TimerFdInode : TmpfsInode
 
         lock (_lock)
         {
+#if FIBER_NATIVE_KERNEL
+            var count = _native.Read();
+            if (count == 0) return -(int)Errno.EAGAIN;
+            BinaryPrimitives.WriteUInt64LittleEndian(buffer[..8], count);
+#else
             if (_expirations == 0)
                 // Linux timerfd_create(2): blocking reads wait until one or more expirations occur.
                 // Return EAGAIN here so the generic VFS read path can invoke WaitForRead().
@@ -665,6 +778,7 @@ public class TimerFdInode : TmpfsInode
 
             BinaryPrimitives.WriteUInt64LittleEndian(buffer[..8], _expirations);
             _expirations = 0;
+#endif
             return 8;
         }
     }
@@ -690,6 +804,9 @@ public class TimerFdInode : TmpfsInode
 
     public override short Poll(LinuxFile file, short events)
     {
+#if FIBER_NATIVE_KERNEL
+        return (short)(_native.Poll() & events);
+#else
         short revents = 0;
         lock (_lock)
         {
@@ -698,6 +815,7 @@ public class TimerFdInode : TmpfsInode
         }
 
         return revents;
+#endif
     }
 
     public override bool RegisterWait(LinuxFile file, Action callback, short events)
@@ -710,7 +828,7 @@ public class TimerFdInode : TmpfsInode
     {
         lock (_lock)
         {
-            if ((events & LinuxConstants.POLLIN) != 0 && _expirations > 0)
+            if (Poll(file, events) != 0)
             {
                 callback();
                 return NoopWaitRegistration.Instance;
@@ -741,7 +859,7 @@ public class TimerFdInode : TmpfsInode
     {
         lock (_lock)
         {
-            if (_expirations > 0)
+            if (Poll(file, LinuxConstants.POLLIN) != 0)
                 return AwaitResult.Completed;
         }
 

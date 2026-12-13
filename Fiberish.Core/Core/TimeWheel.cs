@@ -5,9 +5,36 @@ namespace Fiberish.Core;
 
 public class Timer
 {
-    public long ExpirationTick { get; set; }
     public Action? Callback { get; set; }
+#if FIBER_NATIVE_KERNEL
+    internal NativeTimers? Wheel;
+    internal ulong Id;
+    private long _expiration;
+    private volatile bool _canceled;
+
+    public long ExpirationTick
+    {
+        get => _expiration;
+        set
+        {
+            _expiration = value;
+            if (Wheel is { } wheel) NativeTimers.Reschedule(wheel, Id, value);
+        }
+    }
+
+    public bool Canceled
+    {
+        get => _canceled;
+        set
+        {
+            _canceled = value;
+            if (Wheel is { } wheel) NativeTimers.Cancel(wheel, Id, value ? 1 : 0);
+        }
+    }
+#else
+    public long ExpirationTick { get; set; }
     public bool Canceled { get; set; }
+#endif
     public Timer? Next { get; set; }
     public Timer? Prev { get; set; }
 
@@ -17,6 +44,7 @@ public class Timer
     }
 }
 
+#if !FIBER_NATIVE_KERNEL
 /// <summary>
 ///     A hierarchical time wheel implementation optimized for fast insertion and tick processing.
 ///     Tick size is assumed to be 1 millisecond.
@@ -303,3 +331,4 @@ public class TimeWheel
         Cascade(_tv5, idx4);
     }
 }
+#endif

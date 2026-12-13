@@ -63,8 +63,17 @@ public partial class FiberTask
     private readonly Lock _asyncSyscallCompletionGate = new();
     private readonly Lock _waitStateGate = new();
     private Action? _activeWaitContinuation;
+#if FIBER_NATIVE_KERNEL
+    private long _activeWaitId => NativeTask.fk_wait_active(NativeState);
+    private WakeReason _activeWaitReason
+    {
+        get => NativeTask.fk_wait_reason(NativeState);
+        set => NativeTask.fk_wait_set(NativeState, _activeWaitId, value, 1);
+    }
+#else
     private long _activeWaitId;
     private WakeReason _activeWaitReason;
+#endif
     private ulong _deferredSignalMaskRestore;
     private int _engineDisposed;
     private int _faultDiagnosticsDepth;
@@ -72,7 +81,9 @@ public partial class FiberTask
     private bool _hasPendingAsyncSyscallCompletion;
     private bool _yieldAfterFutexWake;
     private int _interactiveBurstBudget;
+#if !FIBER_NATIVE_KERNEL
     private long _nextWaitTokenId;
+#endif
     private int _pageFaultDepth;
     private Exception? _pendingAsyncSyscallError;
     private int _pendingAsyncSyscallResult;
@@ -94,8 +105,12 @@ public partial class FiberTask
 
     public FiberTask(int tid, Process process, Engine cpu, KernelScheduler kernel)
     {
+#if FIBER_NATIVE_KERNEL
+        NativeState = new NativeTask(process.NativeState, tid);
+#else
         TID = tid;
         PID = process.TGID;
+#endif
         Process = process;
         CommonKernel = kernel;
         kernel.AssertSchedulerThread();
@@ -123,8 +138,14 @@ public partial class FiberTask
 #endif
     }
 
+#if FIBER_NATIVE_KERNEL
+    internal NativeTask NativeState { get; }
+    public int TID => NativeState[NativeProcess.Field.TID];
+    public int PID => NativeState[NativeProcess.Field.PID];
+#else
     public int TID { get; }
     public int PID { get; }
+#endif
     public Engine CPU { get; }
     public KernelScheduler CommonKernel { get; }
     public Action? Continuation { get; set; }
@@ -134,6 +155,16 @@ public partial class FiberTask
 
     public FiberTaskStatus Status
     {
+#if FIBER_NATIVE_KERNEL
+        get => NativeTask.fk_task_status(NativeState);
+        set
+        {
+            if (value == FiberTaskStatus.Running) RetainRealtimePosition = IsRealtime;
+            else if (value == FiberTaskStatus.Waiting) RetainRealtimePosition = false;
+            NativeTask.fk_task_set_status(NativeState, value);
+        }
+    }
+#else
         get;
         set
         {
@@ -142,6 +173,7 @@ public partial class FiberTask
             field = value;
         }
     } = FiberTaskStatus.Ready;
+#endif
 
     public Process Process { get; }
 
@@ -153,9 +185,15 @@ public partial class FiberTask
     }
 
     // Signal System
+#if FIBER_NATIVE_KERNEL
+    public NativeSignalQueue PendingSignalQueue { get; } = new();
+    public ulong SignalMask { get => PendingSignalQueue.Mask; set => PendingSignalQueue.Mask = value; }
+    public ulong PendingSignals { get => PendingSignalQueue.Pending; set => PendingSignalQueue.Pending = value; }
+#else
     public ulong SignalMask { get; set; }
     public ulong PendingSignals { get; set; } // Thread-directed bitmask - Access should be synchronized
     public Locked<List<SigInfo>> PendingSignalQueue { get; } = new(new List<SigInfo>());
+#endif
     public ulong AltStackSp { get; set; }
     public ulong AltStackSize { get; set; }
     public int AltStackFlags { get; set; } = LinuxConstants.SS_DISABLE;
@@ -315,9 +353,13 @@ public partial class FiberTask
     {
         lock (_waitStateGate)
         {
+#if FIBER_NATIVE_KERNEL
+            var waitId = NativeTask.fk_wait_begin(NativeState);
+#else
             var waitId = ++_nextWaitTokenId;
             _activeWaitId = waitId;
             _activeWaitReason = WakeReason.None;
+#endif
             _activeWaitContinuation = null;
             return new WaitToken(this, waitId);
         }
@@ -397,10 +439,14 @@ public partial class FiberTask
         Action? continuationToRun = null;
         lock (_waitStateGate)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!ReferenceEquals(token.Owner, this) || NativeTask.fk_wait_set(NativeState, token.Id, reason, 0) == 0) return false;
+#else
             if (!token.Matches(this, _activeWaitId)) return false;
             if (_activeWaitReason != WakeReason.None) return false;
 
             _activeWaitReason = reason;
+#endif
             if (_activeWaitContinuation != null)
             {
                 continuationToRun = _activeWaitContinuation;
@@ -424,10 +470,14 @@ public partial class FiberTask
         Action? continuationToRun = null;
         lock (_waitStateGate)
         {
+#if FIBER_NATIVE_KERNEL
+            if (NativeTask.fk_wait_set(NativeState, _activeWaitId, reason, 0) == 0) return false;
+#else
             if (_activeWaitId == 0) return false;
             if (_activeWaitReason != WakeReason.None) return false;
 
             _activeWaitReason = reason;
+#endif
             if (_activeWaitContinuation != null)
             {
                 continuationToRun = _activeWaitContinuation;
@@ -540,11 +590,16 @@ public partial class FiberTask
                 _signalWaitKind = SignalWaitKind.None;
             }
 
+#if FIBER_NATIVE_KERNEL
+            _activeWaitContinuation = null;
+            return NativeTask.fk_wait_complete(NativeState, token.Id);
+#else
             var reason = _activeWaitReason;
             _activeWaitContinuation = null;
             _activeWaitReason = WakeReason.None;
             _activeWaitId = 0;
             return reason;
+#endif
         }
     }
 
@@ -818,6 +873,10 @@ public partial class FiberTask
             }
 
             Logger.LogDebugDeferred("[PostSignalInfo] Setting PendingSignals to {1} from {2}", $"{PendingSignals | mask}{PendingSignals}");
+#if FIBER_NATIVE_KERNEL
+            info.QueueOwnerUid = Process.UID;
+            PendingSignalQueue.Enqueue(info);
+#else
             PendingSignals |= mask;
 
             info.QueueOwnerUid = Process.UID;
@@ -841,6 +900,7 @@ public partial class FiberTask
                     q.Add(info);
                 }
             });
+#endif
             // Check if we should interrupt syscall (inside lock for atomicity with PendingSignals)
             // SIGKILL(9) and SIGSTOP(19) cannot be blocked
 
@@ -916,6 +976,20 @@ public partial class FiberTask
             }
         }
 
+#if FIBER_NATIVE_KERNEL
+        if (PendingSignalQueue.TryTake(Process, SignalSelection.Deliver, ulong.MaxValue, out var next))
+        {
+            if (PtraceSignalStop(next)) return;
+            var sig = next.Signo;
+            var oldMask = SignalMask;
+            var found = Process.SignalActions.TryGetValue(sig, out var disposition);
+            PtraceResolveInterruptedSyscall(sig, disposition);
+            if (found)
+                ApplySignalHandlerEntryStateUnsafe(sig, disposition, 1UL << (sig - 1), "ProcessPendingSignals");
+            DeliverSignal(sig, disposition, found, oldMask, next);
+            return;
+        }
+#else
         if ((PendingSignals | Process.PendingProcessSignals) == 0)
         {
             PtraceResolveInterruptedSyscall();
@@ -982,11 +1056,15 @@ public partial class FiberTask
             DeliverSignal(i, action, hasAction, oldMask, dequeuedInfo);
             return; // Only one per slice
         }
+#endif
         PtraceResolveInterruptedSyscall();
     }
 
     private void ApplySignalHandlerEntryStateUnsafe(int sig, SigAction action, ulong signalBit, string source)
     {
+#if FIBER_NATIVE_KERNEL
+        PendingSignalQueue.Enter(Process, sig, action);
+#else
         if (action.Handler <= 1) return;
 
         if ((action.Flags & LinuxConstants.SA_RESETHAND) != 0)
@@ -1012,21 +1090,29 @@ public partial class FiberTask
         Logger.LogDebugDeferred("[{Source}] Setting SignalMask to {Mask} from {SignalMask}",
             $"{source}{SignalMask}{SignalMask | handlerMask}");
         SignalMask |= handlerMask;
+#endif
     }
 
     public bool HasUnblockedPendingSignal()
     {
         using var scope = EnterTaskStateScope();
+#if FIBER_NATIVE_KERNEL
+        return PendingSignalQueue.Visible(Process, SignalSelection.Deliver) != 0;
+#else
         // SIGKILL (9) and SIGSTOP (19) are never blocked
         var pending = PendingSignals | Process.PendingProcessSignals;
         var unblocked = pending & ~SignalMask;
         var hasUnmaskable = (pending & (1UL << 8)) != 0 || (pending & (1UL << 18)) != 0;
         return unblocked != 0 || hasUnmaskable;
+#endif
     }
 
     public bool HasInterruptingPendingSignal()
     {
         using var scope = EnterTaskStateScope();
+#if FIBER_NATIVE_KERNEL
+        return PendingSignalQueue.Visible(Process, SignalSelection.Interrupt) != 0;
+#else
         var pending = PendingSignals | Process.PendingProcessSignals;
         var unblocked = pending & ~SignalMask;
 
@@ -1052,12 +1138,17 @@ public partial class FiberTask
         }
 
         return false;
+#endif
     }
 
     public ulong GetVisiblePendingSignals()
     {
         using var scope = EnterTaskStateScope();
+#if FIBER_NATIVE_KERNEL
+        return PendingSignalQueue.Visible(Process, SignalSelection.Visible);
+#else
         return PendingSignals | Process.PendingProcessSignals;
+#endif
     }
 
     public void DeferSignalMaskRestore(ulong oldMask)
@@ -1119,6 +1210,9 @@ public partial class FiberTask
     /// </summary>
     public SigInfo? DequeueSignalUnsafe(int sig)
     {
+#if FIBER_NATIVE_KERNEL
+        return PendingSignalQueue.Dequeue(sig);
+#else
         return PendingSignalQueue.Lock(list =>
         {
             for (var i = 0; i < list.Count; i++)
@@ -1157,6 +1251,7 @@ public partial class FiberTask
 
             return null;
         });
+#endif
     }
 
     internal PendingSignalTarget? ResolvePendingTargetUnsafe(int sig)
@@ -1170,6 +1265,9 @@ public partial class FiberTask
     public bool HasVisiblePendingSignalForSignalfd(ulong signalfdMask)
     {
         using var scope = EnterTaskStateScope();
+#if FIBER_NATIVE_KERNEL
+        return PendingSignalQueue.Visible(Process, SignalSelection.SignalFd, signalfdMask) != 0;
+#else
         var visible = PendingSignals | Process.PendingProcessSignals;
         var eligible = visible & signalfdMask;
         eligible &= ~((1UL << ((int)Signal.SIGKILL - 1)) | (1UL << ((int)Signal.SIGSTOP - 1)));
@@ -1178,11 +1276,15 @@ public partial class FiberTask
                       (1UL << ((int)Signal.SIGILL - 1)) |
                       (1UL << ((int)Signal.SIGSEGV - 1)));
         return eligible != 0;
+#endif
     }
 
     public bool TryTakeVisibleSignalForSignalfd(ulong signalfdMask, out SigInfo info)
     {
         using var scope = EnterTaskStateScope();
+#if FIBER_NATIVE_KERNEL
+        return PendingSignalQueue.TryTake(Process, SignalSelection.SignalFd, signalfdMask, out info);
+#else
         for (var sig = 1; sig <= 64; sig++)
         {
             var mask = 1UL << (sig - 1);
@@ -1204,6 +1306,7 @@ public partial class FiberTask
 
         info = default;
         return false;
+#endif
     }
 
     // SS_ONSTACK is derived from the current user SP, not stored handler nesting state.
@@ -2688,7 +2791,11 @@ public partial class FiberTask
                 CredentialService.CopyCredentials(Process, newProc);
 
                 // Inherit signal dispositions
+#if FIBER_NATIVE_KERNEL
+                newProc.SignalActions.Inherit(Process.SignalActions);
+#else
                 foreach (var kv in Process.SignalActions) newProc.SignalActions[kv.Key] = kv.Value;
+#endif
 
                 CommonKernel.RegisterProcess(newProc);
             }

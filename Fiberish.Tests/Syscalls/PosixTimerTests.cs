@@ -220,7 +220,7 @@ public class PosixTimerTests
         timer.ActiveTimer!.Callback!();
 
         Assert.Equal(0UL, env.Task.PendingSignals);
-        env.Task.PendingSignalQueue.Lock(q => Assert.Empty(q));
+        Assert.Empty(env.Task.PendingSignalQueue.Snapshot());
     }
 
     [Fact]
@@ -264,19 +264,18 @@ public class PosixTimerTests
         Assert.Equal(0, setRc);
 
         env.Task.PendingSignals = 0;
+#if !FIBER_NATIVE_KERNEL
         env.Task.PendingSignalQueue.Lock(q => q.Clear());
+#endif
 
         var timer = env.Process.PosixTimers[(int)timerId];
         timer.ActiveTimer!.Callback!();
 
         Assert.NotEqual(0UL, env.Task.PendingSignals & (1UL << ((int)Signal.SIGUSR1 - 1)));
-        env.Task.PendingSignalQueue.Lock(q =>
-        {
-            var signal = Assert.Single(q);
-            Assert.Equal((int)Signal.SIGUSR1, signal.Signo);
-            Assert.Equal((ulong)77, signal.Value);
-            Assert.Equal((int)timerId, signal.TimerId);
-        });
+        var signal = Assert.Single(env.Task.PendingSignalQueue.Snapshot());
+        Assert.Equal((int)Signal.SIGUSR1, signal.Signo);
+        Assert.Equal((ulong)77, signal.Value);
+        Assert.Equal((int)timerId, signal.TimerId);
     }
 
     private sealed class TestEnv : IDisposable

@@ -106,6 +106,9 @@ public partial class Process
     {
         ArgumentNullException.ThrowIfNull(mem);
         TGID = tgid;
+#if FIBER_NATIVE_KERNEL
+        Umask = 18;
+#endif
         Mem = mem;
         Syscalls = syscalls;
         if (syscalls != null && !ReferenceEquals(mem.MemoryContext, syscalls.MemoryContext))
@@ -118,10 +121,19 @@ public partial class Process
         // Minimal capability model: root starts with CAP_SYS_ADMIN effective+permitted.
         SetCapability(CapabilitySysAdmin, true, true, false);
         SetCapability(CapabilitySysResource, true, true, false);
+#if FIBER_NATIVE_KERNEL
+        ResourceLimits = new ResourceLimitTable(NativeState, DefaultResourceLimits);
+#else
         ResourceLimits = (ResourceLimit[])DefaultResourceLimits.Clone();
+#endif
     }
 
+#if FIBER_NATIVE_KERNEL
+    internal NativeProcess NativeState { get; } = new();
+    public int TGID { get => NativeState[NativeProcess.Field.TGID]; set => NativeState[NativeProcess.Field.TGID] = value; }
+#else
     public int TGID { get; set; }
+#endif
     public VMAManager Mem { get; set; }
     public SyscallManager Syscalls { get; set; }
 
@@ -129,6 +141,18 @@ public partial class Process
     public List<FiberTask> Threads { get; } = [];
 
     // Credentials
+#if FIBER_NATIVE_KERNEL
+    public int SID { get => NativeState[NativeProcess.Field.SID]; set => NativeState[NativeProcess.Field.SID] = value; }
+    public int PGID { get => NativeState[NativeProcess.Field.PGID]; set => NativeState[NativeProcess.Field.PGID] = value; }
+    public int UID { get => NativeState[NativeProcess.Field.UID]; set => NativeState[NativeProcess.Field.UID] = value; }
+    public int GID { get => NativeState[NativeProcess.Field.GID]; set => NativeState[NativeProcess.Field.GID] = value; }
+    public int EUID { get => NativeState[NativeProcess.Field.EUID]; set => NativeState[NativeProcess.Field.EUID] = value; }
+    public int EGID { get => NativeState[NativeProcess.Field.EGID]; set => NativeState[NativeProcess.Field.EGID] = value; }
+    public int SUID { get => NativeState[NativeProcess.Field.SUID]; set => NativeState[NativeProcess.Field.SUID] = value; }
+    public int SGID { get => NativeState[NativeProcess.Field.SGID]; set => NativeState[NativeProcess.Field.SGID] = value; }
+    public int FSUID { get => NativeState[NativeProcess.Field.FSUID]; set => NativeState[NativeProcess.Field.FSUID] = value; }
+    public int FSGID { get => NativeState[NativeProcess.Field.FSGID]; set => NativeState[NativeProcess.Field.FSGID] = value; }
+#else
     public int SID { get; set; } // Session ID
     public int PGID { get; set; }
     public int UID { get; set; }
@@ -139,6 +163,7 @@ public partial class Process
     public int SGID { get; set; }
     public int FSUID { get; set; }
     public int FSGID { get; set; }
+#endif
     public List<int> SupplementaryGroups { get; } = [];
     public Dictionary<(int Semid, int SemNum), int> SemUndo { get; } = new();
     public uint[] CapEffective { get; } = [0U, 0U];
@@ -153,7 +178,11 @@ public partial class Process
     public TtyDiscipline? ControllingTty { get; set; }
 
     // Other process state
+#if FIBER_NATIVE_KERNEL
+    public int Umask { get => NativeState[NativeProcess.Field.Umask]; set => NativeState[NativeProcess.Field.Umask] = value; }
+#else
     public int Umask { get; set; } = 18; // Default 022 octal is 18 decimal
+#endif
     public Timer? AlarmTimer { get; set; }
     public long ItimerRealIntervalMs { get; set; }
 
@@ -162,9 +191,21 @@ public partial class Process
     public int NextPosixTimerId { get; set; } = 0;
 
     // Parent-child relationship
+#if FIBER_NATIVE_KERNEL
+    public int PPID { get => NativeState[NativeProcess.Field.PPID]; set => NativeState[NativeProcess.Field.PPID] = value; }
+#else
     public int PPID { get; set; } = 0; // Parent Process ID
+#endif
     public List<int> Children { get; } = []; // Child Process IDs
+#if FIBER_NATIVE_KERNEL
+    public ProcessState State
+    {
+        get => (ProcessState)NativeState[NativeProcess.Field.State];
+        set => NativeState[NativeProcess.Field.State] = (int)value;
+    }
+#else
     public ProcessState State { get; set; } = ProcessState.Running;
+#endif
     public ProcessKind Kind { get; set; } = ProcessKind.Normal;
     public string? VirtualDaemonName { get; set; }
     public int ExitStatus { get; set; } = 0;
@@ -223,7 +264,11 @@ public partial class Process
     public byte[] CommandLineRaw { get; private set; } = EmptyCmdline;
     internal byte[] AuxiliaryVector { get; private set; } = [];
     public string Comm { get; private set; } = "process";
+#if FIBER_NATIVE_KERNEL
+    public ResourceLimitTable ResourceLimits { get; }
+#else
     public ResourceLimit[] ResourceLimits { get; }
+#endif
 
     public string Name
     {
@@ -239,9 +284,19 @@ public partial class Process
                                               ?? throw new InvalidOperationException(
                                                   $"Process {TGID} state-change queue is not bound to a scheduler.");
 
+#if FIBER_NATIVE_KERNEL
+    public NativeSignalQueue.Actions SignalActions { get; } = new();
+    public NativeSignalQueue PendingProcessSignalQueue => SignalActions.Queue;
+    public ulong PendingProcessSignals
+    {
+        get => PendingProcessSignalQueue.Pending;
+        set => PendingProcessSignalQueue.Pending = value;
+    }
+#else
     public Dictionary<int, SigAction> SignalActions { get; } = [];
     public ulong PendingProcessSignals { get; set; }
     public Locked<List<SigInfo>> PendingProcessSignalQueue { get; } = new(new List<SigInfo>());
+#endif
     public long ExitedThreadsUserCpuTimeNs { get; private set; }
     public long ExitedThreadsSystemCpuTimeNs { get; private set; }
     private long _accumulatedLiveUserCpuNs;
@@ -268,6 +323,10 @@ public partial class Process
         var sig = info.Signo;
         if (sig < 1 || sig > 64) return false;
 
+#if FIBER_NATIVE_KERNEL
+        info.QueueOwnerUid = UID;
+        PendingProcessSignalQueue.Enqueue(info);
+#else
         var mask = 1UL << (sig - 1);
         PendingProcessSignals |= mask;
 
@@ -286,11 +345,15 @@ public partial class Process
             q.Add(info);
         });
 
+#endif
         return true;
     }
 
     public SigInfo? DequeueProcessSignalUnsafe(int sig)
     {
+#if FIBER_NATIVE_KERNEL
+        return PendingProcessSignalQueue.Dequeue(sig);
+#else
         return PendingProcessSignalQueue.Lock(list =>
         {
             for (var i = 0; i < list.Count; i++)
@@ -328,28 +391,45 @@ public partial class Process
 
             return null;
         });
+#endif
     }
 
     public void ClearPendingProcessSignals()
     {
         PendingProcessSignals = 0;
+#if !FIBER_NATIVE_KERNEL
         PendingProcessSignalQueue.Lock(q => q.Clear());
+#endif
     }
 
     public int GetPendingSignalCount()
     {
+#if FIBER_NATIVE_KERNEL
+        var count = PendingProcessSignalQueue.Count();
+        foreach (var task in Threads)
+            count += task.PendingSignalQueue.Count();
+        return count;
+#else
         var count = PendingProcessSignalQueue.Lock(q => q.Count);
         foreach (var task in Threads)
             count += task.PendingSignalQueue.Lock(q => q.Count);
         return count;
+#endif
     }
 
     internal long GetPendingSignalCount(int uid)
     {
+#if FIBER_NATIVE_KERNEL
+        long count = PendingProcessSignalQueue.Count(uid);
+        foreach (var task in Threads)
+            count += task.PendingSignalQueue.Count(uid);
+        return count;
+#else
         long count = PendingProcessSignalQueue.Lock(q => q.Count(info => info.QueueOwnerUid == uid));
         foreach (var task in Threads)
             count += task.PendingSignalQueue.Lock(q => q.Count(info => info.QueueOwnerUid == uid));
         return count;
+#endif
     }
 
     public CpuTimeSnapshot GetSelfCpuTimeSnapshot()
@@ -736,6 +816,9 @@ public partial class Process
     {
         // Linux clears the parent-death signal in execve; it must be re-armed explicitly.
         ParentDeathSignal = 0;
+#if FIBER_NATIVE_KERNEL
+        SignalActions.ResetForExec();
+#else
         if (SignalActions.Count == 0) return;
 
         foreach (var (sig, action) in SignalActions)
@@ -743,6 +826,7 @@ public partial class Process
             // Dictionary.Remove does not invalidate enumeration on modern .NET.
             if (action.Handler > 1)
                 SignalActions.Remove(sig);
+#endif
     }
 
     public void CopyImageFrom(Process src)
@@ -754,6 +838,19 @@ public partial class Process
         Comm = src.Comm;
     }
 
+#if FIBER_NATIVE_KERNEL
+    public bool TryGetResourceLimit(int resource, out ResourceLimit limit) =>
+        NativeProcess.fk_limits_read(NativeState, resource, out limit) != 0;
+
+    public bool TrySetResourceLimit(int resource, ResourceLimit limit) =>
+        NativeProcess.fk_limits_write(NativeState, resource, limit) != 0;
+
+    public void CopyResourceLimitsFrom(Process src)
+    {
+        ArgumentNullException.ThrowIfNull(src);
+        NativeProcess.fk_limits_copy(NativeState, src.NativeState);
+    }
+#else
     public bool TryGetResourceLimit(int resource, out ResourceLimit limit)
     {
         if ((uint)resource >= (uint)ResourceLimits.Length)
@@ -781,6 +878,7 @@ public partial class Process
         Array.Copy(src.ResourceLimits, ResourceLimits, ResourceLimits.Length);
     }
 
+#endif
     // When takeArgvOwnership is true, argsRaw is retained directly; callers must not mutate it.
     private void UpdateProcessImage(byte[] exeRaw, byte[] commPathRaw, byte[][] argsRaw, bool takeArgvOwnership)
     {

@@ -1,4 +1,4 @@
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
 using System.Collections;
 using System.Collections.Immutable;
 using Fiberish.Native;

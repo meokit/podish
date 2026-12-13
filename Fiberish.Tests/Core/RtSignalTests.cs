@@ -10,6 +10,50 @@ public class RtSignalTests
 {
     private static readonly int SIGRTMIN = 34; // Linux SIGRTMIN
 
+    [Fact]
+    public void SignalPayload_CheckpointRoundTripsHostMetadataAndHighBits()
+    {
+        using var env = new TestEnv();
+        var original = new SigInfo
+        {
+            Signo = 64, Errno = -7, Code = -33, TrapNumber = 9, TrapError = uint.MaxValue,
+            FaultCr2 = uint.MaxValue - 3, Pid = -3, Uid = uint.MaxValue, Status = -2, Utime = long.MinValue,
+            Stime = long.MaxValue, Value = ulong.MaxValue, Addr = 0, HasAddr = true,
+            ArmFaultAddress = 0x7fff_abcdef00, TimerId = 42, Overrun = 43, Band = -9, Fd = 8,
+            HasFdPayload = true, QueueOwnerUid = env.Process.UID
+        };
+        env.Task.PostSignalInfo(original);
+        env.Task.PostSignalInfo(new SigInfo { Signo = 64, Value = 22 });
+        var saved = env.Task.PendingSignalQueue.Snapshot().Select(CheckpointSignalInfo.Capture).ToList();
+        Assert.Equal(2, saved.Count);
+        Assert.Equal(original, saved[0].Restore());
+        Assert.Equal(2L, env.Process.GetPendingSignalCount(env.Process.UID));
+
+        using var restored = new TestEnv();
+        restored.Task.PendingSignals = env.Task.PendingSignals;
+        restored.Task.PendingSignalQueue.Restore(saved.Select(x => x.Restore()));
+        Assert.Equal(original, restored.Task.DequeueSignalUnsafe(64)!.Value);
+        Assert.Equal(1UL << 63, restored.Task.PendingSignals);
+        Assert.Equal(22UL, restored.Task.DequeueSignalUnsafe(64)!.Value.Value);
+        Assert.Equal(0UL, restored.Task.PendingSignals);
+    }
+
+    [Fact]
+    public void Signalfd_PrefersThreadOnEqualNumberAndExcludesSynchronousFaults()
+    {
+        using var env = new TestEnv();
+        env.Task.SignalMask = ulong.MaxValue;
+        env.Process.EnqueueProcessSignal(new SigInfo { Signo = (int)Signal.SIGSEGV });
+        env.Process.EnqueueProcessSignal(new SigInfo { Signo = 64, Value = 1 });
+        env.Task.PostSignalInfo(new SigInfo { Signo = 64, Value = 2 });
+        Assert.True(env.Task.TryTakeVisibleSignalForSignalfd(ulong.MaxValue, out var first));
+        Assert.Equal(2UL, first.Value);
+        Assert.True(env.Task.TryTakeVisibleSignalForSignalfd(ulong.MaxValue, out var second));
+        Assert.Equal(1UL, second.Value);
+        Assert.False(env.Task.HasVisiblePendingSignalForSignalfd(ulong.MaxValue));
+        Assert.Equal(1UL << ((int)Signal.SIGSEGV - 1), env.Process.PendingProcessSignals);
+    }
+
     // ─── Standard (non-RT) signals: saturation semantics ─────────────────────
 
     [Fact]
@@ -22,12 +66,9 @@ public class RtSignalTests
         env.Task.PostSignal((int)Signal.SIGUSR1);
 
         var count = 0;
-        env.Task.PendingSignalQueue.Lock(q =>
-        {
-            foreach (var s in q)
-                if (s.Signo == (int)Signal.SIGUSR1)
-                    count++;
-        });
+        foreach (var s in env.Task.PendingSignalQueue.Snapshot())
+            if (s.Signo == (int)Signal.SIGUSR1)
+                count++;
 
         Assert.Equal(1, count); // Should only be in the queue once
     }
@@ -67,12 +108,9 @@ public class RtSignalTests
         env.Task.PostSignalInfo(new SigInfo { Signo = rtSig, Code = 0, Value = 3 });
 
         var count = 0;
-        env.Task.PendingSignalQueue.Lock(q =>
-        {
-            foreach (var s in q)
-                if (s.Signo == rtSig)
-                    count++;
-        });
+        foreach (var s in env.Task.PendingSignalQueue.Snapshot())
+            if (s.Signo == rtSig)
+                count++;
 
         Assert.Equal(3, count); // All three copies must be queued
     }
@@ -141,14 +179,11 @@ public class RtSignalTests
         env.Task.PostSignalInfo(new SigInfo { Signo = rtSig, Code = 0, Value = 200 });
 
         int stdCount = 0, rtCount = 0;
-        env.Task.PendingSignalQueue.Lock(q =>
+        foreach (var s in env.Task.PendingSignalQueue.Snapshot())
         {
-            foreach (var s in q)
-            {
-                if (s.Signo == (int)Signal.SIGUSR1) stdCount++;
-                if (s.Signo == rtSig) rtCount++;
-            }
-        });
+            if (s.Signo == (int)Signal.SIGUSR1) stdCount++;
+            if (s.Signo == rtSig) rtCount++;
+        }
 
         Assert.Equal(1, stdCount); // Standard signal saturated
         Assert.Equal(2, rtCount); // RT signals both queued

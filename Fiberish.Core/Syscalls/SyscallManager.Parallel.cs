@@ -41,6 +41,13 @@ public partial class SyscallManager
 
             if (!ValidateAArch64SyscallArguments(args, sizes))
                 result = -(int)Errno.EINVAL;
+#if FIBER_NATIVE_KERNEL
+            else if (read && number is >= 172 and <= 178)
+            {
+                ParallelSyscallDispatching?.Invoke(engine, operation);
+                result = NativeTask.fk_identity_aarch64(task.NativeState, number);
+            }
+#endif
             else if (read)
                 result = DispatchParallelRead(engine, number, operation, args);
             else if (operation == X86SyscallNumbers.readlinkat)

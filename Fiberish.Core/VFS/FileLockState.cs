@@ -27,7 +27,7 @@ public sealed class FileRecordLockCheckpoint
     public short Type { get; set; }
 }
 
-public sealed class FileLockState
+public sealed partial class FileLockState
 {
     public const short F_RDLCK = 0;
     public const short F_WRLCK = 1;
@@ -37,18 +37,26 @@ public sealed class FileLockState
     private static readonly Dictionary<object, HashSet<object>> BlockedOnOwners = new(ReferenceEqualityComparer.Instance);
 
     private readonly Lock _gate = new();
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeFileLocks _locks = new();
+#else
     private readonly List<RecordLockEntry> _recordLocks = [];
     private readonly HashSet<LinuxFile> _flockShared = new(ReferenceEqualityComparer.Instance);
     private LinuxFile? _flockExclusive;
     private int _flockType; // 0 = none, 1 = SH, 2 = EX
+#endif
     private readonly List<LockWaiter> _flockWaiters = [];
     private readonly List<LockWaiter> _recordWaiters = [];
 
     internal bool HasSnapshotUnsupportedState()
     {
         lock (_gate)
+#if FIBER_NATIVE_KERNEL
+            return !_locks.IsEmpty || _recordWaiters.Count != 0 || _flockWaiters.Count != 0;
+#else
             return _recordLocks.Count != 0 || _flockShared.Count != 0 || _flockExclusive != null ||
                    _recordWaiters.Count != 0 || _flockWaiters.Count != 0;
+#endif
     }
 
     /// <summary>Callbacks identify owners in the complete checkpoint graph and must reject
@@ -61,13 +69,21 @@ public sealed class FileLockState
         {
             if (_recordWaiters.Count != 0 || _flockWaiters.Count != 0)
                 throw new NotSupportedException("Blocked or waking file lockers cannot be checkpointed.");
+#if FIBER_NATIVE_KERNEL
+            if (_locks.Count > 4096)
+#else
             if (_recordLocks.Count > 4096 || _flockShared.Count > 65536 ||
                 (_flockType == 0 && (_flockExclusive != null || _flockShared.Count != 0)) ||
                 (_flockType == 1 && (_flockExclusive != null || _flockShared.Count == 0)) ||
                 (_flockType == 2 && (_flockExclusive == null || _flockShared.Count != 0)) || _flockType is < 0 or > 2)
+#endif
                 throw new NotSupportedException("Unsupported file lock state.");
             var state = new FileLockCheckpoint();
+#if FIBER_NATIVE_KERNEL
+            foreach (var entry in _locks.Records())
+#else
             foreach (var entry in _recordLocks)
+#endif
             {
                 var (kind, id) = entry.OwnerKey switch
                 {
@@ -78,8 +94,14 @@ public sealed class FileLockState
                 state.Records.Add(new FileRecordLockCheckpoint { OwnerKind = kind, OwnerId = id, Pid = entry.Pid,
                     Start = entry.Start, End = entry.End, Type = entry.Type });
             }
+#if FIBER_NATIVE_KERNEL
+            _locks.CaptureFlocks(state, fileId);
+            if (state.SharedFlockDescriptions.Count > 65536)
+                throw new NotSupportedException("Unsupported file lock state.");
+#else
             foreach (var file in _flockShared) state.SharedFlockDescriptions.Add(fileId(file));
             if (_flockExclusive != null) state.ExclusiveFlockDescription = fileId(_flockExclusive);
+#endif
             ValidateCheckpoint(state);
             return state;
         }
@@ -164,6 +186,11 @@ public sealed class FileLockState
         }
         lock (_gate)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!_locks.IsEmpty || _recordWaiters.Count != 0 || _flockWaiters.Count != 0)
+                throw new InvalidDataException("Cannot restore file locks into a nonempty lock domain.");
+            _locks.Restore(records, shared, exclusive);
+#else
             if (_recordLocks.Count != 0 || _flockType != 0 || _flockShared.Count != 0 || _flockExclusive != null ||
                 _recordWaiters.Count != 0 || _flockWaiters.Count != 0)
                 throw new InvalidDataException("Cannot restore file locks into a nonempty lock domain.");
@@ -171,6 +198,7 @@ public sealed class FileLockState
             foreach (var owner in shared) _flockShared.Add(owner);
             _flockExclusive = exclusive;
             _flockType = exclusive != null ? 2 : shared.Count != 0 ? 1 : 0;
+#endif
         }
     }
 
@@ -190,6 +218,20 @@ public sealed class FileLockState
 
             lock (_gate)
             {
+#if FIBER_NATIVE_KERNEL
+                var result = _locks.Flock(linuxFile, op);
+                if (result < 0)
+                {
+                    if (nonBlock || task == null) return -(int)Errno.EAGAIN;
+                    waiter = new LockWaiter(task.CommonKernel);
+                    _flockWaiters.Add(waiter);
+                }
+                else
+                {
+                    if (result > 0) toWake = [.. _flockWaiters];
+                    returnImmediate = true;
+                }
+#else
                 if (op == LinuxConstants.LOCK_UN)
                 {
                     if (ReleaseFlockLocked(linuxFile))
@@ -238,6 +280,7 @@ public sealed class FileLockState
                         _flockWaiters.Add(waiter);
                     }
                 }
+#endif
             }
 
             if (returnImmediate)
@@ -262,6 +305,9 @@ public sealed class FileLockState
     {
         lock (_gate)
         {
+#if FIBER_NATIVE_KERNEL
+            return _locks.GetLock(ownerKey, type, start, end);
+#else
             foreach (var entry in _recordLocks)
             {
                 if (Conflicts(ownerKey, type, start, end, entry))
@@ -272,6 +318,7 @@ public sealed class FileLockState
             }
 
             return default;
+#endif
         }
     }
 
@@ -287,6 +334,22 @@ public sealed class FileLockState
 
             lock (_gate)
             {
+#if FIBER_NATIVE_KERNEL
+                var result = _locks.SetLock(ownerKey, pid, type, start, end, blocking && task != null,
+                    out blockingOwners);
+                if (result < 0)
+                {
+                    if (blockingOwners == null || task == null) return -(int)Errno.EAGAIN;
+                    if (!TryRegisterWaitEdge(ownerKey, blockingOwners)) return -(int)Errno.EDEADLK;
+                    waiter = new LockWaiter(task.CommonKernel);
+                    _recordWaiters.Add(waiter);
+                }
+                else
+                {
+                    if (result > 0) toWake = [.. _recordWaiters];
+                    returnImmediate = true;
+                }
+#else
                 if (type == F_UNLCK)
                 {
                     if (RemoveOwnerRangeLocked(ownerKey, start, end))
@@ -328,6 +391,7 @@ public sealed class FileLockState
                         _recordWaiters.Add(waiter);
                     }
                 }
+#endif
             }
 
             if (returnImmediate)
@@ -397,6 +461,10 @@ public sealed class FileLockState
         public AsyncWaitQueue Queue { get; } = new(scheduler);
     }
 
+#if FIBER_NATIVE_KERNEL
+    private bool ReleaseFlockLocked(LinuxFile file) => _locks.Flock(file, LinuxConstants.LOCK_UN) > 0;
+    private bool RemoveAllOwnerLocksLocked(object ownerKey) => _locks.Release(ownerKey);
+#else
     private bool ReleaseFlockLocked(LinuxFile file)
     {
         var changed = false;
@@ -505,6 +573,7 @@ public sealed class FileLockState
         return downgraded;
     }
 
+#endif
     private static bool TryRegisterWaitEdge(object waiterOwner, List<object> blockers)
     {
         lock (WaitGraphGate)

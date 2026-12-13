@@ -87,6 +87,41 @@ public class VirtualFDsTests
     }
 
     [Fact]
+    public void EventFd_CounterCeilingBlocksWritesUntilDrained()
+    {
+        using var env = new TestEnv();
+        var inode = new EventFdInode(0, env.MemfdSuperBlock, env.Task.CommonKernel, 0, FileFlags.O_RDWR);
+        using var file = new LinuxFile(new Dentry("eventfd", inode, null, env.MemfdSuperBlock), FileFlags.O_RDWR, null);
+        Span<byte> bytes = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes, ulong.MaxValue - 1);
+        Assert.Equal(8, inode.WriteFromHost(null, file, bytes, 0));
+        Assert.Equal(LinuxConstants.POLLIN, inode.Poll(file, LinuxConstants.POLLIN | LinuxConstants.POLLOUT));
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes, 1);
+        Assert.Equal(-(int)Errno.EAGAIN, inode.WriteFromHost(null, file, bytes, 0));
+        Assert.Equal(8, inode.ReadToHost(null, file, bytes, 0));
+        Assert.Equal(ulong.MaxValue - 1, BinaryPrimitives.ReadUInt64LittleEndian(bytes));
+        Assert.Equal(LinuxConstants.POLLOUT, inode.Poll(file, LinuxConstants.POLLIN | LinuxConstants.POLLOUT));
+    }
+
+    [Fact]
+    public void TimerFd_StaleCallbackCannotConsumeRearmedDeadline()
+    {
+        using var env = new TestEnv();
+        var inode = new TimerFdInode(0, env.MemfdSuperBlock);
+        using var file = new LinuxFile(new Dentry("timerfd", inode, null, env.MemfdSuperBlock), FileFlags.O_RDWR, null);
+        inode.SetTime(env.Task, 10, 10000, false);
+        var stale = inode.CreateCheckpointTimerCallback();
+        inode.SetTime(env.Task, 0, 20000, false);
+        var deadline = inode.InspectCheckpointInventory(file).SchedulerDeadlineTick;
+        stale();
+        Assert.Equal(0, inode.Poll(file, LinuxConstants.POLLIN));
+        Assert.Equal(deadline, inode.InspectCheckpointInventory(file).SchedulerDeadlineTick);
+        inode.CreateCheckpointTimerCallback()();
+        Assert.Equal(LinuxConstants.POLLIN, inode.Poll(file, LinuxConstants.POLLIN));
+        Assert.False(inode.InspectCheckpointInventory(file).Armed);
+    }
+
+    [Fact]
     public void TimerFd_SetAndGetTime()
     {
         using var env = new TestEnv();

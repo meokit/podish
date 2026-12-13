@@ -13,7 +13,7 @@ public partial class SyscallManager
     private ValueTask<int> OpenNamedFifo(Dentry dentry, FileFlags flags, Mount mount, FiberTask task)
     {
         var table = GetTaskFdTable(task);
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         var fd = table.Reserve(task.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var limit)
             ? limit.Soft : ulong.MaxValue);
         if (fd < 0) return ValueTask.FromResult(fd);
@@ -29,7 +29,7 @@ public partial class SyscallManager
         if ((flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY &&
             (flags & FileFlags.O_NONBLOCK) != 0 && inode.NamedPipe?.HasReaders != true)
         {
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
             table.Unreserve(fd);
 #endif
             return ValueTask.FromResult(-(int)Errno.ENXIO);
@@ -37,7 +37,7 @@ public partial class SyscallManager
 
         // Reserve without publishing a file: siblings must not fget/close an
         // incompletely opened FIFO, and concurrent opens cannot steal its fd.
-#if !FIBER_AARCH64_SMP
+#if !FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
         table.Reserve(fd);
 #endif
         table.AddRef();
@@ -76,7 +76,7 @@ public partial class SyscallManager
     private void PublishFifo(SharedFdTable table, LinuxFile file, int fd)
     {
         FifoOpenFaultForTesting?.Invoke(FifoOpenCheckpoint.BeforePublish);
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         table.PublishReserved(fd, file, (file.Flags & FileFlags.O_CLOEXEC) != 0);
         try { InotifyEvents.RaiseChild(file.Dentry, file.OpenedInode, LinuxConstants.IN_OPEN); }
         catch

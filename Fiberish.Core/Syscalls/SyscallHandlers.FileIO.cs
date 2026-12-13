@@ -763,7 +763,7 @@ public partial class SyscallManager
 
     private async ValueTask<int> SysDup2(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         return DuplicateTo(engine, (int)a1, (int)a2, closeOnExec: false);
 #else
         var oldfd = (int)a1;
@@ -802,7 +802,7 @@ public partial class SyscallManager
         if ((flags & ~O_CLOEXEC) != 0) return -(int)Errno.EINVAL;
         if (oldfd == newfd) return -(int)Errno.EINVAL;
 
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         return DuplicateTo(engine, oldfd, newfd, (flags & O_CLOEXEC) != 0);
 #else
         var rc = await SysDup2(engine, a1, a2, 0, 0, 0, 0);
@@ -812,7 +812,7 @@ public partial class SyscallManager
 #endif
     }
 
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
     private int DuplicateTo(Engine engine, int oldfd, int newfd, bool closeOnExec)
     {
         var table = CurrentFdTable;

@@ -6,6 +6,45 @@ namespace Fiberish.Tests.Core;
 public class TimeWheelTests
 {
     [Fact]
+    public void Advance_CanCancelASiblingAndScheduleInsideTheTargetWindow()
+    {
+        var wheel = new TimeWheel();
+        var ticks = new List<long>();
+        var sibling = wheel.ScheduleAbsolute(7, () => ticks.Add(-1));
+        wheel.ScheduleAbsolute(7, () =>
+        {
+            ticks.Add(wheel.CurrentTick);
+            sibling.Cancel();
+            wheel.Schedule(300, () => ticks.Add(wheel.CurrentTick));
+        });
+        wheel.Advance(500);
+        Assert.Equal(new long[] { 7, 307 }, ticks);
+        Assert.Equal(500, wheel.CurrentTick);
+        Assert.False(wheel.HasTimers);
+    }
+
+    [Fact]
+    public void AdvanceAndDeadlineQueries_AfterWarmup_DoNotAllocateManagedMemory()
+    {
+        var wheel = new TimeWheel();
+        var fired = 0;
+        for (var i = 0; i < 1024; i++) wheel.Schedule(i, () => fired++);
+
+        long allocated = 0;
+        for (var i = 0; i < 1024; i++)
+        {
+            if (i == 128) allocated = GC.GetAllocatedBytesForCurrentThread();
+            if (!wheel.HasLiveTimerDueWithinTwoTicks() || wheel.GetNextExpiration() != i ||
+                wheel.GetNextIdleExpiration() != i) throw new InvalidOperationException();
+            wheel.Advance(i + 1);
+        }
+        var bytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        Assert.Equal(0, bytes);
+        Assert.Equal(1024, fired);
+        Assert.False(wheel.HasTimers);
+    }
+
+    [Fact]
     public void Schedule_FiresAtCorrectTick()
     {
         var wheel = new TimeWheel();

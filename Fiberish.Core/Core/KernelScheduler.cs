@@ -49,14 +49,22 @@ public partial class KernelScheduler : IDisposable
         });
 
     // Process Management
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeRegistry<Process> _processes = new();
+#else
     private readonly Dictionary<int, Process> _processes = [];
+#endif
 
     private readonly Queue<FiberTask> _runQueue = new();
     // At most one guest slice can request this cooperative handoff.
     private FiberTask? _deferredFutexWaker;
     private readonly Stopwatch _sw = Stopwatch.StartNew();
     private readonly KernelSyncContext _synchronizationContext;
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeRegistry<FiberTask> _tasks = new();
+#else
     private readonly Dictionary<int, FiberTask> _tasks = [];
+#endif
     private readonly TimeWheel _timerSystem = new();
     private readonly AutoResetEvent _wakeSignal = new(false);
     private readonly HighResolutionWait _preciseWait = new();
@@ -68,7 +76,11 @@ public partial class KernelScheduler : IDisposable
     private bool _synchronousBrowserHostRun;
 #endif
     private int _cooperativeHostOperations;
+#if FIBER_NATIVE_KERNEL
+    private int _nextTaskId { get => _tasks.LastId; set => _tasks.LastId = value; }
+#else
     private int _nextTaskId;
+#endif
     private int _ownerThreadId;
     private long _runStartTick;
     private int _waitingForWake;
@@ -277,7 +289,7 @@ public partial class KernelScheduler : IDisposable
         AssertSchedulerThread();
         p.BindScheduler(this);
         _processes[p.TGID] = p;
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
         PublishProcess(p.TGID, p);
 #endif
     }
@@ -286,7 +298,7 @@ public partial class KernelScheduler : IDisposable
     {
         AssertSchedulerThread();
         _tasks[t.TID] = t;
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
         PublishTask(t.TID, t);
 #endif
 
@@ -296,7 +308,11 @@ public partial class KernelScheduler : IDisposable
     public Process? GetProcess(int pid)
     {
 #if FIBER_AARCH64_SMP
+#if FIBER_NATIVE_KERNEL
+        if (ParallelSyscallTask != null) return _processes.TryGetValue(pid, out var entry) ? entry : null;
+#else
         if (ParallelSyscallTask != null) return Volatile.Read(ref _parallelRegistry).Processes.GetValueOrDefault(pid);
+#endif
 #endif
         AssertSchedulerThread();
         return _processes.TryGetValue(pid, out var p) ? p : null;
@@ -378,7 +394,7 @@ public partial class KernelScheduler : IDisposable
     {
         AssertSchedulerThread();
         if (!_processes.Remove(pid)) return false;
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
         PublishProcess(pid, null);
 #endif
         return true;
@@ -499,7 +515,11 @@ public partial class KernelScheduler : IDisposable
     public FiberTask? GetTask(int tid)
     {
 #if FIBER_AARCH64_SMP
+#if FIBER_NATIVE_KERNEL
+        if (ParallelSyscallTask != null) return _tasks.TryGetValue(tid, out var entry) ? entry : null;
+#else
         if (ParallelSyscallTask != null) return Volatile.Read(ref _parallelRegistry).Tasks.GetValueOrDefault(tid);
+#endif
 #endif
         AssertSchedulerThread();
         return _tasks.TryGetValue(tid, out var t) ? t : null;
@@ -507,7 +527,7 @@ public partial class KernelScheduler : IDisposable
 
     private void RemoveRegisteredTask(int tid)
     {
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
         if (_tasks.Remove(tid)) PublishTask(tid, null);
 #else
         _tasks.Remove(tid);
@@ -517,7 +537,11 @@ public partial class KernelScheduler : IDisposable
     public int AllocateTaskId()
     {
         AssertSchedulerThread();
+#if FIBER_NATIVE_KERNEL
+        return _tasks.Allocate();
+#else
         return Interlocked.Increment(ref _nextTaskId);
+#endif
     }
 
     public void SetInitPid(int pid)

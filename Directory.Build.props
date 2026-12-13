@@ -7,6 +7,7 @@
          at the emscripten link step, not a missing-entry-point exception. -->
     <PodishQualificationTools Condition="'$(PodishQualificationTools)' == ''">false</PodishQualificationTools>
     <DefineConstants Condition="'$(PodishQualificationTools)' == 'true'">$(DefineConstants);PODISH_QUALIFICATION</DefineConstants>
+    <DefineConstants Condition="'$(RuntimeIdentifier)' != 'browser-wasm' And '$(FiberishForceBrowserWasm)' != 'true' And ('$(MSBuildProjectName)' == 'Fiberish.Core' Or '$(MSBuildProjectName)' == 'Fiberish.Tests')">$(DefineConstants);FIBER_NATIVE_KERNEL</DefineConstants>
     <FiberGuestI386 Condition="'$(FiberGuestI386)' == ''">true</FiberGuestI386>
     <FiberGuestAArch64 Condition="'$(FiberGuestAArch64)' == ''">true</FiberGuestAArch64>
     <!-- Native Android uses the AArch64 JIT. Keep explicit single-core builds available. -->

@@ -2312,3 +2312,6 @@ mod tunnel_ping_tests {
         assert_eq!(fiber_netns_destroy(nat),0);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use fiberish_kernel as kernel;

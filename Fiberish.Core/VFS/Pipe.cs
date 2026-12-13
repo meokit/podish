@@ -25,22 +25,29 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
     private const int DefaultCapacity = 65536; // 64KB default pipe buffer
     public const int PipeBuf = 4096;
     private int _capacity;
-    private byte[] _buffer;
     private readonly bool _packetMode;
+#if FIBER_NATIVE_KERNEL
+    private readonly NativePipe _ring;
+    private readonly Lock _state = new();
+    private int _count { get { lock (_state) return _ring.Count; } }
+    internal bool IsPipeStorageReleased => _ring.IsClosed;
+#else
+    private int _count;
+    private int _head; // Write position
+    private int _tail; // Read position
+    private byte[] _buffer;
     private readonly Queue<int> _packetLengths = new();
     private int _packetReadOffset;
+#endif
     private HashSet<LinuxFile>? _asyncReaders;
 
     // Notification handles
     private readonly WaitHandle _readHandle;
     private readonly PooledReadWriteWaitQueues _waitQueues;
     private readonly WaitHandle _writeHandle;
-    private int _count;
-    private int _head; // Write position
     private bool _lifecycleClosed;
     private int _readerCount;
     private bool _readersClosed;
-    private int _tail; // Read position
     private int _writerCount;
     private bool _writersClosed;
     private int _pipeAccountUid = -1;
@@ -109,7 +116,11 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         }
         try
         {
+#if FIBER_NATIVE_KERNEL
+            _ring = new NativePipe(_capacity, _packetMode);
+#else
             _buffer = ArrayPool<byte>.Shared.Rent(_capacity);
+#endif
         }
         catch
         {
@@ -143,16 +154,22 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
     internal PipeFileCheckpoint CaptureCheckpoint()
     {
         _waitQueues.Scheduler.AssertSchedulerThread();
+        using var scope = EnterStateScope();
         if (_namedOwner != null || _lifecycleClosed || _capacity > PipeFileCheckpoint.MaximumCapacity ||
             _asyncReaders?.Count > 0 || _readHandle.HasCheckpointWaiters || _writeHandle.HasCheckpointWaiters ||
             _readersClosed != (_readerCount == 0) || _writersClosed != (_writerCount == 0))
             throw new NotSupportedException("Pipe has unsupported capacity, endpoint or wait state.");
         var bytes = new byte[_count];
+#if FIBER_NATIVE_KERNEL
+        _ring.Peek(bytes);
+        var packetLengths = _ring.PacketLengths();
+#else
         int first = Math.Min(_count, _capacity - _tail);
         _buffer.AsSpan(_tail, first).CopyTo(bytes);
         _buffer.AsSpan(0, _count - first).CopyTo(bytes.AsSpan(first));
         var packetLengths = _packetLengths.ToArray();
         if (_packetReadOffset != 0) packetLengths[0] -= _packetReadOffset;
+#endif
         return new PipeFileCheckpoint
         {
             Capacity = _capacity, AccountingUid = _pipeAccountUid, Readers = _readerCount, Writers = _writerCount,
@@ -175,10 +192,14 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             pipe._pipeAccountPages = snapshot.Capacity / PipeBuf;
             pipe._readersClosed = snapshot.Readers == 0;
             pipe._writersClosed = snapshot.Writers == 0;
+#if FIBER_NATIVE_KERNEL
+            pipe._ring.Restore(snapshot.Bytes, snapshot.PacketLengths);
+#else
             pipe._count = snapshot.Bytes.Length;
             pipe._head = pipe._count % pipe._capacity;
             snapshot.Bytes.CopyTo(pipe._buffer, 0);
             foreach (var length in snapshot.PacketLengths) pipe._packetLengths.Enqueue(length);
+#endif
             if (pipe._count > 0 || pipe._writersClosed) pipe._readHandle.Set();
             if (!pipe._readersClosed && !pipe.HasWritableBuffer()) pipe._writeHandle.Reset();
             return pipe;
@@ -217,7 +238,7 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         var pipeMax = _waitQueues.Scheduler.PipeMaxSize;
         if (!isPrivileged && targetBytes > pipeMax)
             return -(int)Errno.EPERM;
-        // This backend needs a contiguous managed byte array, unlike Linux's page-slot ring.
+        // The ABI and checkpoint adapters use signed 32-bit lengths.
         if (targetBytes > Array.MaxLength)
             return -(int)Errno.ENOMEM;
         var target = (int)targetBytes;
@@ -237,6 +258,15 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
                 !_waitQueues.Scheduler.TryReservePipePages(_pipeAccountUid, pageDelta))
                 return -(int)Errno.EPERM;
 
+#if FIBER_NATIVE_KERNEL
+            var resized = _ring.Resize(target);
+            if (resized < 0)
+            {
+                if (pageDelta > 0 && _pipeAccountUid >= 0)
+                    _waitQueues.Scheduler.ReleasePipePages(_pipeAccountUid, pageDelta);
+                return resized;
+            }
+#else
             byte[] newBuffer;
             try { newBuffer = ArrayPool<byte>.Shared.Rent(target); }
             catch (OutOfMemoryException)
@@ -259,12 +289,15 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             if (_buffer.Length > 0)
                 ArrayPool<byte>.Shared.Return(_buffer, clearArray: false);
             _buffer = newBuffer;
+#endif
             _capacity = target;
             if (pageDelta < 0 && _pipeAccountUid >= 0)
                 _waitQueues.Scheduler.ReleasePipePages(_pipeAccountUid, -pageDelta);
             _pipeAccountPages = targetPages;
+#if !FIBER_NATIVE_KERNEL
             _tail = 0;
             _head = _count % target;
+#endif
             if (HasWritableBuffer())
                 _writeHandle.Set();
             else
@@ -417,10 +450,16 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    // Serialize the Rust borrow and wait-queue transition together. No scope
+    // may span a suspension, including waits for the opposite FIFO endpoint.
+    private Lock.Scope EnterStateScope() => _state.EnterScope();
+#else
     private StateScope EnterStateScope([CallerMemberName] string? caller = null)
     {
         return default;
     }
+#endif
 
     public void AddReader()
     {
@@ -629,21 +668,32 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
     private int GetReadableLength(int capacity)
     {
         if (_lifecycleClosed) return 0;
+#if FIBER_NATIVE_KERNEL
+        return _ring.Readable(capacity, _writersClosed);
+#else
         if (_count > 0)
             return Math.Min(capacity, _packetMode ? _packetLengths.Peek() - _packetReadOffset : _count);
         return _writersClosed ? 0 : -(int)Errno.EAGAIN;
+#endif
     }
 
     private void CopyReadableBytes(Span<byte> buffer)
     {
+#if FIBER_NATIVE_KERNEL
+        _ring.Peek(buffer);
+#else
         var firstChunk = Math.Min(buffer.Length, _capacity - _tail);
         new ReadOnlySpan<byte>(_buffer, _tail, firstChunk).CopyTo(buffer);
         if (buffer.Length > firstChunk)
             new ReadOnlySpan<byte>(_buffer, 0, buffer.Length - firstChunk).CopyTo(buffer[firstChunk..]);
+#endif
     }
 
     private void CompleteRead(int count)
     {
+#if FIBER_NATIVE_KERNEL
+        _ring.Consume(count, splice: false);
+#else
         if (_packetMode)
         {
             // A short packet read discards the unread tail of that packet.
@@ -653,6 +703,7 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
 
         _tail = (_tail + count) % _capacity;
         _count -= count;
+#endif
         if (_count == 0) _readHandle.Reset();
         _writeHandle.Set();
     }
@@ -662,6 +713,9 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
     {
         using var scope = EnterStateScope();
         if (length < 0 || length > _count) throw new ArgumentOutOfRangeException(nameof(length));
+#if FIBER_NATIVE_KERNEL
+        _ring.Consume(length, splice: true);
+#else
         if (_packetMode)
         {
             var remaining = length;
@@ -680,6 +734,7 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         }
         _tail = (_tail + length) % _capacity;
         _count -= length;
+#endif
         if (_count == 0) _readHandle.Reset();
         _writeHandle.Set();
     }
@@ -694,6 +749,14 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             if (_lifecycleClosed)
                 return -(int)Errno.EPIPE;
 
+#if FIBER_NATIVE_KERNEL
+            var written = _ring.Write(buffer, _readersClosed);
+            if (written <= 0) return written;
+            if (_ring.Space == 0) _writeHandle.Reset();
+            _readHandle.Set();
+            NotifyAsyncReadersLocked();
+            return written;
+#else
             if (_readersClosed)
                 // Broken pipe
                 // Send SIGPIPE to current task?
@@ -737,6 +800,7 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             }
 
             return -(int)Errno.EAGAIN;
+#endif
         }
     }
 
@@ -952,8 +1016,7 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
                 if (_lifecycleClosed)
                     return AwaitResult.Completed;
 
-                var space = _capacity - _count;
-                if (_readersClosed || space >= minWritableBytes)
+                if (_readersClosed || GetWritableBytes() >= minWritableBytes)
                     return AwaitResult.Completed;
 
                 // poll(2) documents POLLOUT as "writing is now possible", not "the full
@@ -981,7 +1044,11 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             // A closed lifecycle or reader must reach WriteFromHost so it can
             // report EPIPE/SIGPIPE instead of being mistaken for a full pipe.
             if (_lifecycleClosed || _readersClosed) return _capacity;
+#if FIBER_NATIVE_KERNEL
+            return _ring.Space;
+#else
             return Math.Max(0, _capacity - _count);
+#endif
         }
     }
 
@@ -990,15 +1057,24 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
     ///     buffer is still full for poll(2)/epoll purposes until that buffer is released.
     ///     Report writability only when a whole page-sized slot is free.
     /// </summary>
+#if FIBER_NATIVE_KERNEL
+    private bool HasWritableBuffer()
+    {
+        lock (_state) return _ring.Space >= PipeBuf;
+    }
+#else
     private bool HasWritableBuffer() => _capacity - _count >= PipeBuf;
+#endif
 
     public int TrySetCapacity(int requested) => SetPipeSize(requested,
         _waitQueues.Scheduler.CurrentTask?.Process.HasEffectiveCapability(Process.CapabilitySysResource) ?? false);
 
     public override short Poll(LinuxFile linuxFile, short events)
     {
+#if !FIBER_NATIVE_KERNEL
         const short POLLIN = 0x0001;
         const short POLLOUT = 0x0004;
+#endif
         const short POLLERR = 0x0008;
         const short POLLHUP = 0x0010;
 
@@ -1020,6 +1096,10 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
                 return revents;
             }
 
+#if FIBER_NATIVE_KERNEL
+            revents = _ring.Poll(mode, events, _readersClosed,
+                _writersClosed && (_namedOwner == null || linuxFile.FifoPeerGeneration != _writerGeneration));
+#else
             // Sampling readiness is a hot path, not a wait registration: do not
             // allocate predicate/reset delegates or a closure on every poll.
             if (canRead && _count > 0 && (events & POLLIN) != 0) revents |= POLLIN;
@@ -1033,6 +1113,7 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             if (canWrite)
                 if (_readersClosed)
                     revents |= POLLERR;
+#endif
         }
 
         return revents;
@@ -1110,12 +1191,14 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
 
         _lifecycleClosed = true;
 
-        _count = 0;
         _asyncReaders?.Clear();
+#if !FIBER_NATIVE_KERNEL
+        _count = 0;
         _packetLengths.Clear();
         _packetReadOffset = 0;
         _head = 0;
         _tail = 0;
+#endif
         _readerCount = 0;
         _writerCount = 0;
         _readersClosed = true;
@@ -1141,11 +1224,15 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
 
     private void ReturnBufferToPool()
     {
+#if FIBER_NATIVE_KERNEL
+        lock (_state) _ring.Dispose();
+#else
         if (_buffer.Length == 0)
             return;
 
         ArrayPool<byte>.Shared.Return(_buffer, clearArray: false);
         _buffer = Array.Empty<byte>();
+#endif
     }
 
     private void ReleasePipeAccount()
@@ -1162,10 +1249,12 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         _waitQueues.ReturnToPool();
     }
 
+#if !FIBER_NATIVE_KERNEL
     private readonly struct StateScope : IDisposable
     {
         public void Dispose()
         {
         }
     }
+#endif
 }

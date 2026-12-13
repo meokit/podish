@@ -95,7 +95,7 @@ public partial class Process
             ExecutablePath = [.. ExecutablePathRaw], Arguments = CommandLineArgumentBytes.Select(x => x.ToArray()).ToArray(),
             CommandLine = [.. CommandLineRaw], AuxiliaryVector = [.. AuxiliaryVector], Comm = Comm,
             PendingSignals = PendingProcessSignals,
-            PendingQueue = PendingProcessSignalQueue.Lock(q => q.Select(CheckpointSignalInfo.Capture).ToList()),
+            PendingQueue = PendingProcessSignalQueue.Snapshot().Select(CheckpointSignalInfo.Capture).ToList(),
             Signals = SignalActions.Select(p => new CheckpointSignalAction { Signal = p.Key, Handler = p.Value.Handler,
                 Flags = p.Value.Flags, Restorer = p.Value.Restorer, Mask = p.Value.Mask }).ToList()
         };
@@ -113,11 +113,17 @@ public partial class Process
             throw new InvalidDataException("Invalid process checkpoint.");
         CheckpointSignalInfo.Validate(s.PendingQueue, s.PendingSignals);
         PendingProcessSignals = s.PendingSignals;
-        PendingProcessSignalQueue.Lock(q => q.AddRange(s.PendingQueue.Select(x => x.Restore())));
+        PendingProcessSignalQueue.Restore(s.PendingQueue.Select(x => x.Restore()));
         PPID = s.Ppid; SID = s.Sid; PGID = s.Pgid; UID = s.Uid; GID = s.Gid; EUID = s.Euid; EGID = s.Egid;
         SUID = s.Suid; SGID = s.Sgid; FSUID = s.Fsuid; FSGID = s.Fsgid; SupplementaryGroups.AddRange(s.Groups);
         s.Effective.CopyTo(CapEffective, 0); s.Permitted.CopyTo(CapPermitted, 0); s.Inheritable.CopyTo(CapInheritable, 0);
-        s.Bounding.CopyTo(CapBounding, 0); s.Limits.CopyTo(ResourceLimits, 0); UTS = s.Uts.Clone(); Umask = s.Umask;
+        s.Bounding.CopyTo(CapBounding, 0);
+#if FIBER_NATIVE_KERNEL
+        ResourceLimits.Replace(s.Limits);
+#else
+        s.Limits.CopyTo(ResourceLimits, 0);
+#endif
+        UTS = s.Uts.Clone(); Umask = s.Umask;
         ParentDeathSignal = s.ParentDeathSignal; IsChildSubreaper = s.ChildSubreaper; Dumpable = s.Dumpable;
         NoNewPrivs = s.NoNewPrivs; KeepCapabilities = s.KeepCapabilities; UseLinuxCapabilityTransitions = s.LinuxCapabilityTransitions;
         StrictIdentityCapabilities = s.StrictIdentityCapabilities; TscMode = s.TscMode; ThpDisabled = s.ThpDisabled;

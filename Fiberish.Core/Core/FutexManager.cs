@@ -9,6 +9,7 @@ internal enum WaiterCompletionState : byte
     Canceled
 }
 
+#if !FIBER_NATIVE_KERNEL
 internal sealed class FutexQueue : IDisposable
 {
     public FutexQueue(FutexKey key)
@@ -73,6 +74,8 @@ internal sealed class FutexQueue : IDisposable
     }
 }
 
+#endif
+
 public class Waiter
 {
     private Action? _successCallback;
@@ -90,9 +93,13 @@ public class Waiter
     internal long? CheckpointRealtimeDeadlineNs { get; set; }
     internal long? CheckpointMonotonicDeadlineNs { get; set; }
     internal uint BitsetMask { get; init; } = LinuxConstants.FUTEX_BITSET_MATCH_ANY;
+#if FIBER_NATIVE_KERNEL
+    internal ulong Ticket { get; init; }
+#else
     internal FutexQueue? Queue { get; set; }
     internal Waiter? Prev { get; set; }
     internal Waiter? Next { get; set; }
+#endif
     internal bool IsCompleted => Volatile.Read(ref _completionState) != (int)WaiterCompletionState.Pending;
     internal bool Result => Volatile.Read(ref _completionState) == (int)WaiterCompletionState.Completed;
 
@@ -137,8 +144,9 @@ public class Waiter
     }
 }
 
-public class FutexManager
+public partial class FutexManager
 {
+#if !FIBER_NATIVE_KERNEL
     // Single-container scheduler-thread ownership: futex queue state is mutated only from scheduler thread.
 
     private readonly Dictionary<FutexKey, FutexQueue> _queues = [];
@@ -187,16 +195,6 @@ public class FutexManager
         RemoveQueueIfEmpty(queue);
         next.AcquiredPi = true;
         next.TryComplete();
-    }
-
-    internal ITaskAsyncRegistration CreateWaitRegistration(FutexKey key, Waiter waiter)
-    {
-        return new WaitRegistration(this, waiter);
-    }
-
-    internal void CancelWait(FutexKey key, Waiter waiter)
-    {
-        CancelWait(waiter);
     }
 
     internal int Wake(FutexKey key, int count, uint bitsetMask = LinuxConstants.FUTEX_BITSET_MATCH_ANY)
@@ -291,6 +289,18 @@ public class FutexManager
 
         _queues.Remove(queue.Key);
         queue.Dispose();
+    }
+
+#endif
+
+    internal ITaskAsyncRegistration CreateWaitRegistration(FutexKey key, Waiter waiter)
+    {
+        return new WaitRegistration(this, waiter);
+    }
+
+    internal void CancelWait(FutexKey key, Waiter waiter)
+    {
+        CancelWait(waiter);
     }
 
     private sealed class WaitRegistration : ITaskAsyncRegistration

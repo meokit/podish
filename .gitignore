@@ -59,3 +59,4 @@ PodishApp/Resources/vulkan/
 PodishApp/Resources/vulkan-host-zink/
 PodishApp/Resources/gles/
 PodishApp/artifacts/
+Fiberish.Kernel/target/

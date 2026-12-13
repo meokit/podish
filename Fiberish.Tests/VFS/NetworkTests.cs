@@ -37,6 +37,40 @@ public class NetworkTests
         AssertEpollEvent(result.buffer, LinuxConstants.EPOLLPRI | LinuxConstants.EPOLLERR, 17);
     }
 
+    [Fact]
+    public void EpollInode_RotatesLevelCandidatesAndDropsRetiredTokenOnFdReuse()
+    {
+        using var env = new TestEnv();
+        BindSchedulerForCloseTest(env.Scheduler);
+        var source = new ConsumingPollInode
+            { SuperBlock = env.MemfdSuperBlock, Type = InodeType.File, KeepReady = true };
+        using var file = new LinuxFile(new Dentry("level-source", source, null, env.MemfdSuperBlock),
+            FileFlags.O_RDONLY, null);
+        var epoll = new EpollInode(1, env.MemfdSuperBlock, env.Scheduler);
+        using var epFile = new LinuxFile(new Dentry("epoll", epoll, null, env.MemfdSuperBlock), FileFlags.O_RDWR, null);
+        source.Change();
+        Assert.Equal(0, epoll.Ctl(env.Task, LinuxConstants.EPOLL_CTL_ADD, 8, file, LinuxConstants.EPOLLPRI, 8));
+        Assert.Equal(0, epoll.Ctl(env.Task, LinuxConstants.EPOLL_CTL_ADD, 9, file, LinuxConstants.EPOLLPRI, 9));
+        var buffer = new byte[12];
+        void Take(ulong expected)
+        {
+            Assert.Equal(1, epoll.TryHarvestNow(buffer, 1));
+            AssertEpollEvent(buffer, LinuxConstants.EPOLLPRI | LinuxConstants.EPOLLERR, expected);
+        }
+        Take(8);
+        Take(9);
+        Assert.Equal(0, epoll.Ctl(env.Task, LinuxConstants.EPOLL_CTL_DEL, 8, file, 0, 0));
+        var oneshot = LinuxConstants.EPOLLPRI | LinuxConstants.EPOLLONESHOT;
+        Assert.Equal(0, epoll.Ctl(env.Task, LinuxConstants.EPOLL_CTL_ADD, 8, file, oneshot, ulong.MaxValue));
+        Take(9);
+        Take(ulong.MaxValue);
+        Take(9);
+        Take(9);
+        Assert.Equal(0, epoll.Ctl(env.Task, LinuxConstants.EPOLL_CTL_MOD, 8, file, oneshot, 88));
+        Take(9);
+        Take(88);
+    }
+
     private sealed class ConsumingPollInode : Inode, IPollNotificationSource
     {
         private readonly PollNotificationQueue _notifications = new();

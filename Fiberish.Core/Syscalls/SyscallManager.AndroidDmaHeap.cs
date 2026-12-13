@@ -17,7 +17,7 @@ public partial class SyscallManager
         var table = GetTaskFdTable(task);
         var limit = task.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var resourceLimit)
             ? resourceLimit.Soft : ulong.MaxValue;
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         var fd = table.Reserve(limit);
         if (fd < 0) return fd;
 #else
@@ -37,7 +37,7 @@ public partial class SyscallManager
             BinaryPrimitives.WriteInt32LittleEndian(value, fd);
             if (!task.CPU.CopyToUser(fdAddress, value)) return -(int)Errno.EFAULT;
             var closeOnExec = (flags & FileFlags.O_CLOEXEC) != 0;
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
             table.PublishReserved(fd, buffer, closeOnExec);
 #else
             table.Fds.Add(fd, buffer);

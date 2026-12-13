@@ -28,7 +28,11 @@ public partial class Process
         Mem = null!;
         Syscalls = null!;
         UTS = new UTSNamespace();
+#if FIBER_NATIVE_KERNEL
+        ResourceLimits = new ResourceLimitTable(NativeState, DefaultResourceLimits);
+#else
         ResourceLimits = (ResourceLimit[])DefaultResourceLimits.Clone();
+#endif
         MemoryReleased = true;
         IsCheckpointZombie = true;
     }

@@ -321,7 +321,7 @@ public partial class SyscallManager
         if (first > last) return -(int)Errno.EINVAL;
         if ((flags & ~(CloseRangeUnshare | CloseRangeCloexec)) != 0) return -(int)Errno.EINVAL;
 
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         var task = engine.Owner as FiberTask;
         if ((flags & CloseRangeUnshare) != 0) UnshareFdTable(task);
         var table = task != null ? GetTaskFdTable(task) : CurrentFdTable;

@@ -36,7 +36,7 @@ public partial class SyscallManager
 
     internal LinuxFile? PinBinderTransferFile(FiberTask task, int fd)
     {
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         var file = GetTaskFdTable(task).PinFile(fd);
         if (file == null) return null;
 #else
@@ -67,7 +67,7 @@ public partial class SyscallManager
         {
             for (; reservations < files.Count; reservations++)
             {
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
                 var fd = table.Reserve(limit);
                 if (fd < 0) return fd;
 #else
@@ -84,7 +84,7 @@ public partial class SyscallManager
             {
                 var file = files[i];
                 file.Get();
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
                 slotIdentities[i] = table.PublishReserved(fds[i], file, closeOnExec: true);
 #else
                 table.Fds.Add(fds[i], file);

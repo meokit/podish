@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Fiberish.Auth.Cred;
 using Fiberish.Core;
 using Fiberish.Native;
@@ -17,6 +18,14 @@ public static class DacPolicy
     public static CreationMetadata ComputeCreationMetadata(Process? process, Inode parentDirectory, int requestedMode,
         bool creatingDirectory)
     {
+#if FIBER_NATIVE_KERNEL
+        if (process != null)
+        {
+            fk_create_mode(process.NativeState, parentDirectory.Mode, parentDirectory.Gid,
+                requestedMode, creatingDirectory ? 1 : 0, out var metadata);
+            return metadata;
+        }
+#endif
         const int S_ISGID = 0x400;
 
         var uid = process?.FSUID ?? 0;
@@ -37,6 +46,11 @@ public static class DacPolicy
     {
         if (mode == AccessMode.None) return 0;
 
+#if FIBER_NATIVE_KERNEL
+        var file = new CreationMetadata(inode.Mode, inode.Uid, inode.Gid);
+        return fk_access(process.NativeState, file, inode.Type == InodeType.File ? 1 : 0, mode,
+            useEffectiveIds ? 1 : 0, process.SupplementaryGroups.Contains(file.Gid) ? 1 : 0);
+#else
         var uid = useEffectiveIds ? process.FSUID : process.UID;
         var gid = useEffectiveIds ? process.FSGID : process.GID;
 
@@ -55,6 +69,7 @@ public static class DacPolicy
         if ((mode & AccessMode.MayExec) != 0 && (permBits & 0x1) == 0) return -(int)Errno.EACCES;
 
         return 0;
+#endif
     }
 
     public static int CanChmod(Process process, Inode inode)
@@ -65,6 +80,9 @@ public static class DacPolicy
 
     public static int CanChown(Process process, Inode inode, int uid, int gid)
     {
+#if FIBER_NATIVE_KERNEL
+        return fk_chown(process.NativeState, inode.Uid, uid, gid, process.SupplementaryGroups.Contains(gid) ? 1 : 0);
+#else
         if (process.EUID == 0) return 0;
 
         // Linux allows an unprivileged no-op ownership change even when the caller
@@ -77,6 +95,7 @@ public static class DacPolicy
         if (gid != -1 && !CredentialService.IsInGroup(process, gid)) return -(int)Errno.EPERM;
 
         return 0;
+#endif
     }
 
     public static int CanChroot(Process process)
@@ -86,6 +105,10 @@ public static class DacPolicy
 
     public static int NormalizeChmodMode(Process process, Inode inode, int requestedMode)
     {
+#if FIBER_NATIVE_KERNEL
+        var gid = inode.Gid;
+        return fk_chmod_mode(process.NativeState, gid, requestedMode, process.SupplementaryGroups.Contains(gid) ? 1 : 0);
+#else
         var mode = requestedMode & 0xFFF;
         if (process.FSUID == 0) return mode;
 
@@ -94,6 +117,7 @@ public static class DacPolicy
             mode &= ~0x400;
 
         return mode;
+#endif
     }
 
     public static int ApplySetIdClearOnChown(Inode inode, int oldUid, int oldGid, int newUid, int newGid)
@@ -124,6 +148,9 @@ public static class DacPolicy
 
     public static int CanRemoveOrRenameEntry(Process process, Inode parentDirectory, Inode victim)
     {
+#if FIBER_NATIVE_KERNEL
+        return fk_sticky_check(process.NativeState, parentDirectory.Mode, parentDirectory.Uid, victim.Uid);
+#else
         const int S_ISVTX = 0x200;
 
         if (process.FSUID == 0) return 0;
@@ -132,8 +159,21 @@ public static class DacPolicy
         if (process.FSUID == victim.Uid) return 0;
 
         return -(int)Errno.EPERM;
+#endif
     }
 
+#if FIBER_NATIVE_KERNEL
+    [DllImport(NativeKernel.Library)] private static extern int fk_access(NativeProcess process, CreationMetadata file,
+        int regular, AccessMode requested, int effective, int supplementary);
+    [DllImport(NativeKernel.Library)] private static extern int fk_chown(NativeProcess process, int owner,
+        int uid, int gid, int supplementary);
+    [DllImport(NativeKernel.Library)] private static extern int fk_chmod_mode(NativeProcess process,
+        int group, int requested, int supplementary);
+    [DllImport(NativeKernel.Library)] private static extern int fk_sticky_check(NativeProcess process,
+        int parentMode, int parentUid, int victimUid);
+    [DllImport(NativeKernel.Library)] private static extern void fk_create_mode(NativeProcess process,
+        int parentMode, int parentGid, int requested, int directory, out CreationMetadata metadata);
+#else
     private static int ResolvePermissionClass(Process process, Inode inode, int uid, int gid, bool useEffectiveIds)
     {
         if (uid == inode.Uid) return (inode.Mode >> 6) & 0x7;
@@ -150,4 +190,5 @@ public static class DacPolicy
 
         return inGroup ? (inode.Mode >> 3) & 0x7 : inode.Mode & 0x7;
     }
+#endif
 }

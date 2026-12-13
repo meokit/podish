@@ -27,8 +27,22 @@ public enum MapFlags
 
 public class VmArea
 {
+#if FIBER_NATIVE_KERNEL
+    internal NativeRangeHandle Range { get; } = new();
+    public ulong Start
+    {
+        get => NativeRangeHandle.fk_area_start(Range);
+        set => NativeRangeHandle.fk_area_set_start(Range, value);
+    }
+    public ulong End
+    {
+        get => NativeRangeHandle.fk_area_end(Range);
+        set => NativeRangeHandle.fk_area_set_end(Range, value);
+    }
+#else
     public ulong Start { get; set; }
     public ulong End { get; set; } // Exclusive
+#endif
     public Protection Perms { get; set; }
     public MapFlags Flags { get; set; }
     public VmaFileMapping? FileMapping { get; set; }

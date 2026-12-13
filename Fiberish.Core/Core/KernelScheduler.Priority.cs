@@ -3,7 +3,9 @@ namespace Fiberish.Core;
 public partial class KernelScheduler
 {
     private long _nextReadyOrder;
+#if !FIBER_NATIVE_KERNEL
     private readonly List<FiberTask> _ranked = [];
+#endif
     private readonly Dictionary<object, (FiberTask Waiter, FiberTask Owner)> _dependencies =
         new(ReferenceEqualityComparer.Instance);
 
@@ -18,6 +20,7 @@ public partial class KernelScheduler
         if (_dependencies.Remove(key, out var edge)) edge.Owner.InheritedRank = 0;
     }
 
+#if !FIBER_NATIVE_KERNEL
     // Rebuild only while there are dependencies. Taking the maximum converges
     // even for nested Binder callbacks into an earlier caller.
     internal void RefreshPriorities()
@@ -37,6 +40,7 @@ public partial class KernelScheduler
         } while (changed);
     }
 
+#endif
     private void StampReady(FiberTask task, bool interactive)
     {
         task.InteractiveSelection = interactive;
@@ -44,6 +48,7 @@ public partial class KernelScheduler
         if (!task.RetainRealtimePosition) task.ReadyOrder = ++_nextReadyOrder;
     }
 
+#if !FIBER_NATIVE_KERNEL
     // All three SMP collectors consume this order. Leave the common equal-rank
     // FIFO untouched and reuse the scratch list when a reorder is needed.
     private void OrderReadyTasks()
@@ -125,6 +130,9 @@ public partial class KernelScheduler
         }
     }
 
+#endif
+#endif
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
     // Worker slots are dense, guest CPU numbers need not be. Prefer the
     // corresponding CPU, then any unused one allowed by the guest mask.
     private static bool AssignCpu(FiberTask task, int lane, ref ulong used)

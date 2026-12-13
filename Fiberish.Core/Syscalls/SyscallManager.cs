@@ -265,7 +265,7 @@ public partial class SyscallManager
     public SysVSemManager SysVSem { get; }
 
     // File Descriptors (Shared if CLONE_FILES)
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
     public IReadOnlyDictionary<int, LinuxFile> FDs => CurrentFdTable.Fds;
 #else
     public Dictionary<int, LinuxFile> FDs => CurrentFdTable.Fds;
@@ -345,7 +345,7 @@ public partial class SyscallManager
         RtSigReturnAddr = rtSigReturnAddr;
     }
 
-#if !FIBER_AARCH64_SMP
+#if !FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
     private HashSet<int> FdCloseOnExecSet => CurrentFdTable.CloseOnExec;
 #endif
 
@@ -1852,7 +1852,7 @@ public partial class SyscallManager
     private static void ReleaseFdTable(SharedFdTable table, Process? owner)
     {
         if (!table.ReleaseRef()) return;
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         CloseOwnedFiles(table.Drain(), owner);
 #else
         foreach (var file in table.Fds.Values) CloseOwnedFile(file, owner);
@@ -1954,7 +1954,7 @@ public partial class SyscallManager
         public Dentry? Root { get; init; }
     }
 
-#if !FIBER_AARCH64_SMP
+#if !FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
     internal sealed class SharedFdTable
     {
         private int _refCount = 1;
