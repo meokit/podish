@@ -289,6 +289,67 @@ public class KernelSchedulerTests
         Assert.Equal(0, background.ExitStatus);
     }
 
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void ConcurrentStartupAdmissionsShareExactlyOneTokenPerTask()
+    {
+        using var kernel = new KernelScheduler();
+        var process = CreateMockProcess(100);
+        var tasks = Enumerable.Range(101, 24)
+            .Select(id => new FiberTask(id, process, new MockEngine(), kernel)).ToArray();
+        foreach (var task in tasks)
+        {
+            Assert.Same(task, TryDequeueTask(kernel));
+            task.Status = FiberTaskStatus.Waiting;
+        }
+
+        Parallel.For(0, tasks.Length * 16, i => kernel.ScheduleFromAnyThread(tasks[i % tasks.Length]));
+        var remaining = tasks.ToHashSet();
+        while (TryDequeueTask(kernel) is { } task)
+        {
+            Assert.True(remaining.Remove(task));
+            Assert.Equal(FiberTaskStatus.Ready, task.Status);
+            Assert.False(task.IsReadyQueued);
+        }
+        Assert.Empty(remaining);
+    }
+#endif
+
+    [Fact]
+    public void ReadyTokensSurviveTidReuseAndCheckpointReordering()
+    {
+        using var kernel = new KernelScheduler();
+        var process = CreateMockProcess(100);
+        kernel.RegisterProcess(process);
+        var tasks = Enumerable.Range(101, 19)
+            .Select(id => new FiberTask(id, process, new MockEngine(), kernel)).ToArray();
+
+        // An old token can outlive the registry slot. Consuming it must
+        // neither return the replacement nor clear its admission.
+        kernel.DetachTask(tasks[1]);
+        var replacement = new FiberTask(102, process, new MockEngine(), kernel);
+        Assert.Same(tasks[0], TryDequeueTask(kernel));
+        Assert.Same(tasks[1], TryDequeueTask(kernel));
+        Assert.True(replacement.IsReadyQueued);
+        kernel.Schedule(tasks[0]);
+        kernel.Schedule(tasks[0]);
+        foreach (var task in tasks.Skip(2)) Assert.Same(task, TryDequeueTask(kernel));
+        Assert.Same(replacement, TryDequeueTask(kernel));
+        Assert.Same(tasks[0], TryDequeueTask(kernel));
+        Assert.Null(TryDequeueTask(kernel));
+
+        foreach (var task in tasks.Skip(2)) kernel.Schedule(task);
+        kernel.Schedule(replacement);
+        kernel.RestoreCheckpointRunQueues([], [replacement, tasks[18], tasks[2]]);
+        Assert.False(tasks[3].IsReadyQueued);
+        kernel.Schedule(tasks[3]);
+        Assert.Same(replacement, TryDequeueTask(kernel));
+        Assert.Same(tasks[18], TryDequeueTask(kernel));
+        Assert.Same(tasks[2], TryDequeueTask(kernel));
+        Assert.Same(tasks[3], TryDequeueTask(kernel));
+        Assert.Null(TryDequeueTask(kernel));
+    }
+
     [Fact]
     public void DonationPropagatesAndDropsToRemainingWaiters()
     {

@@ -133,6 +133,29 @@ public partial class KernelScheduler
 #endif
 #endif
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
+    // Mixed and i386 cohorts skip incompatible tasks. Preserve their tokens
+    // and relative order, removing only the selected positions.
+    private void TakeSelectedReadyTasks(Span<int> positions)
+    {
+#if FIBER_NATIVE_KERNEL
+        _runQueue.TakeSelected(positions);
+#else
+        if (positions.IsEmpty) return;
+        var count = _runQueue.Count;
+        int selected = 0;
+        for (int i = 0; i < count; i++)
+        {
+            var task = _runQueue.Dequeue();
+            if (selected < positions.Length && i == positions[selected])
+            {
+                task.IsReadyQueued = false;
+                selected++;
+            }
+            else _runQueue.Enqueue(task);
+        }
+#endif
+    }
+
     // Worker slots are dense, guest CPU numbers need not be. Prefer the
     // corresponding CPU, then any unused one allowed by the guest mask.
     private static bool AssignCpu(FiberTask task, int lane, ref ulong used)

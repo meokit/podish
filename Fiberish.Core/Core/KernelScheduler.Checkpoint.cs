@@ -43,8 +43,9 @@ public partial class KernelScheduler
         if (_events.Reader.TryPeek(out _) || _urgentEvents.Reader.TryPeek(out _))
             throw new CheckpointNotQuiescentException("Scheduler has queued work.");
         // Once detached, a terminated task's queued token can only be discarded.
-        var foreground = _runQueue.Where(task => task.InteractiveSelection && !IsDetachedCheckpointQueueEntry(task)).ToArray();
-        var normal = _runQueue.Where(task => !task.InteractiveSelection && !IsDetachedCheckpointQueueEntry(task)).ToArray();
+        var runnable = _runQueue.ToArray();
+        var foreground = runnable.Where(task => task.InteractiveSelection && !IsDetachedCheckpointQueueEntry(task)).ToArray();
+        var normal = runnable.Where(task => !task.InteractiveSelection && !IsDetachedCheckpointQueueEntry(task)).ToArray();
         var queued = foreground.Concat(normal).ToArray();
         if (queued.Distinct(ReferenceEqualityComparer.Instance).Count() != queued.Length)
             throw new CheckpointNotQuiescentException("A task is listed more than once in the runnable queues.");

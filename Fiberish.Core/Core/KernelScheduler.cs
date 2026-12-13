@@ -55,7 +55,14 @@ public partial class KernelScheduler : IDisposable
     private readonly Dictionary<int, Process> _processes = [];
 #endif
 
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeReadyQueue _runQueue = new();
+    // Before Run binds the owner, several producers may all observe
+    // IsSchedulerThread == true. Serialize their admissions with the bind.
+    private readonly Lock _readyStartupGate = new();
+#else
     private readonly Queue<FiberTask> _runQueue = new();
+#endif
     // At most one guest slice can request this cooperative handoff.
     private FiberTask? _deferredFutexWaker;
     private readonly Stopwatch _sw = Stopwatch.StartNew();
@@ -145,6 +152,9 @@ public partial class KernelScheduler : IDisposable
         _disposed = true;
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
         ReleaseGuestRoundStop();
+#endif
+#if FIBER_NATIVE_KERNEL
+        _runQueue.Dispose();
 #endif
         _preciseWait.Dispose();
         _wakeSignal.Dispose();
@@ -264,6 +274,10 @@ public partial class KernelScheduler : IDisposable
     private void BindOwnerThreadIfNeeded()
     {
         var currentThreadId = Environment.CurrentManagedThreadId;
+#if FIBER_NATIVE_KERNEL
+        if (OwnerThreadId == currentThreadId) return;
+        using var startup = _readyStartupGate.EnterScope();
+#endif
         var previous = Interlocked.CompareExchange(ref _ownerThreadId, currentThreadId, 0);
         if (previous != 0 && previous != currentThreadId)
             throw new InvalidOperationException(
@@ -754,7 +768,35 @@ public partial class KernelScheduler : IDisposable
 
     private void EnqueueTask(FiberTask task)
     {
+#if FIBER_NATIVE_KERNEL
+        var owner = OwnerThreadId;
+        if (owner == 0)
+        {
+            lock (_readyStartupGate)
+            {
+                owner = OwnerThreadId;
+                if (owner == 0)
+                {
+                    EnqueueOwnedTask(task);
+                    return;
+                }
+            }
+        }
+        if (owner != Environment.CurrentManagedThreadId)
+        {
+            // The scheduler bound another thread after the producer's
+            // IsSchedulerThread check. Join normal cross-thread ingress.
+            EnqueueWorkItem(SchedulerWorkItem.ResumeTask(task), ShouldScheduleUrgent(task));
+            return;
+        }
+#else
         AssertSchedulerThread();
+#endif
+        EnqueueOwnedTask(task);
+    }
+
+    private void EnqueueOwnedTask(FiberTask task)
+    {
         if (task.Status == FiberTaskStatus.Terminated)
             return;
 
@@ -822,11 +864,15 @@ public partial class KernelScheduler : IDisposable
 
     private bool RunQueueContainsTask(FiberTask task)
     {
+#if FIBER_NATIVE_KERNEL
+        return _runQueue.Contains(task);
+#else
         foreach (var queued in _runQueue)
             if (ReferenceEquals(queued, task))
                 return true;
 
         return false;
+#endif
     }
 
     private static bool IsForegroundTask(FiberTask? task)
@@ -920,13 +966,7 @@ public partial class KernelScheduler : IDisposable
         EnqueueWorkItem(SchedulerWorkItem.ResumeTask(task), ShouldScheduleUrgent(task));
     }
 
-    public void Schedule(FiberTask task)
-    {
-        if (IsSchedulerThread)
-            ScheduleLocal(task);
-        else
-            ScheduleFromAnyThread(task);
-    }
+    public void Schedule(FiberTask task) => ScheduleFromAnyThread(task);
 
     private void EnqueueWorkItem(SchedulerWorkItem item, bool urgent = false)
     {

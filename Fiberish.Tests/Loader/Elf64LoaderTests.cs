@@ -505,25 +505,19 @@ public class Elf64LoaderTests
         var slow = Start(runtime, scheduler);
         var start = slow.CPU.InstructionPointer;
         const int flags = (int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD | LinuxConstants.CLONE_SIGHAND);
+        var initial = new List<FiberTask> { slow };
         for (var i = 0; i < 3; ++i)
         {
             var fast = await slow.Clone(flags, 0, 0, 0, 0);
             fast.CPU.WriteArmRegister(32, start + 3 * sizeof(uint));
+            initial.Add(fast);
             fast.CPU.WriteArmRegister(10, 300_001);
         }
         var fifth = await slow.Clone(flags, 0, 0, 0, 0);
         fifth.CPU.WriteArmRegister(32, start + 8 * sizeof(uint));
-        var queue = (Queue<FiberTask>)typeof(KernelScheduler).GetField("_runQueue",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(scheduler)!;
-        var tokens = queue.Count;
-        for (var i = 0; i < tokens; ++i)
-        {
-            var task = queue.Dequeue();
-            if (!ReferenceEquals(task, fifth)) queue.Enqueue(task);
-        }
-        Assert.Equal(4, queue.Count);
+        scheduler.RestoreCheckpointRunQueues([], initial);
+        Assert.False(fifth.IsReadyQueued);
         fifth.Status = FiberTaskStatus.Waiting;
-        fifth.IsReadyQueued = false;
         var fastThreads = new ConcurrentDictionary<int, int>();
         slow.Process.Syscalls.ParallelSyscallDispatching = (engine, syscall) =>
         {

@@ -5,11 +5,9 @@ namespace Fiberish.Core;
 
 public partial class KernelScheduler
 {
-    private bool HasMixedArmCandidate() => HasReadyArm(_runQueue);
-
-    private static bool HasReadyArm(Queue<FiberTask> queue)
+    private bool HasMixedArmCandidate()
     {
-        foreach (var task in queue)
+        foreach (var task in _runQueue)
             if (task.Status == FiberTaskStatus.Ready && task.CPU.IsAArch64) return true;
         return false;
     }
@@ -19,7 +17,7 @@ public partial class KernelScheduler
         var limit = 1;
         try
         {
-            CollectMixedWorkers(cpus, owner, _runQueue, ref limit);
+            CollectMixedWorkers(cpus, owner, ref limit);
             if (limit == 1) return false;
 
             if (interactive) owner.ConsumeInteractiveBurstDispatch();
@@ -111,26 +109,27 @@ public partial class KernelScheduler
         }
     }
 
-    private void CollectMixedWorkers(GuestVirtualCpus cpus, FiberTask owner, Queue<FiberTask> queue,
-        ref int limit)
+    private void CollectMixedWorkers(GuestVirtualCpus cpus, FiberTask owner, ref int limit)
     {
         // Keep every skipped task in the same relative position and retain
         // its ready token. Only AArch64 can be removed for a worker lane.
         if (limit == cpus.Slices.Length) return;
-        var count = queue.Count;
-        for (var index = 0; index < count; ++index)
+        Span<int> selected = stackalloc int[cpus.Slices.Length];
+        int index = 0, matches = 0;
+        foreach (var task in _runQueue)
         {
-            var task = queue.Dequeue();
-            if (limit < cpus.Slices.Length && task.Status == FiberTaskStatus.Ready && task.CPU.IsAArch64 &&
+            if (task.Status == FiberTaskStatus.Ready && task.CPU.IsAArch64 &&
                 cpus.Slices[limit].CanRunAlongside(owner, task))
             {
-                task.IsReadyQueued = false;
+                selected[matches++] = index;
                 var slice = cpus.Slices[limit++];
                 slice.Prepare(task, false);
                 slice.ForegroundSelection = task.InteractiveSelection;
+                if (limit == cpus.Slices.Length) break;
             }
-            else queue.Enqueue(task);
+            index++;
         }
+        TakeSelectedReadyTasks(selected[..matches]);
     }
 
     private bool CanRunPreparedMixedTask(FiberTask task, bool arm) =>

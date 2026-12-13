@@ -61,7 +61,7 @@ public partial class KernelScheduler
         cpus.Slices[0].ForegroundI386Selection = foreground;
         try
         {
-            CollectI386Cohort(cpus, _runQueue, ref count);
+            CollectI386Cohort(cpus, ref count);
             if (count == 1) return false;
 
             for (var lane = 0; lane < count; ++lane)
@@ -161,23 +161,25 @@ public partial class KernelScheduler
         }
     }
 
-    private void CollectI386Cohort(GuestVirtualCpus cpus, Queue<FiberTask> queue, ref int count)
+    private void CollectI386Cohort(GuestVirtualCpus cpus, ref int count)
     {
         if (count == cpus.Slices.Length) return;
-        var available = queue.Count;
-        for (var index = 0; index < available; ++index)
+        Span<int> selected = stackalloc int[cpus.Slices.Length];
+        int index = 0, matches = 0;
+        foreach (var task in _runQueue)
         {
-            var task = queue.Dequeue();
-            if (count < cpus.Slices.Length && task.Status == FiberTaskStatus.Ready &&
+            if (task.Status == FiberTaskStatus.Ready &&
                 CanSelectI386CohortTask(task) && CanPairI386CohortTask(cpus, count, task))
             {
-                task.IsReadyQueued = false;
+                selected[matches++] = index;
                 var slice = cpus.Slices[count++];
                 slice.Prepare(task, false);
                 slice.ForegroundI386Selection = task.InteractiveSelection;
+                if (count == cpus.Slices.Length) break;
             }
-            else queue.Enqueue(task);
+            index++;
         }
+        TakeSelectedReadyTasks(selected[..matches]);
     }
 
     private static bool CanPairI386CohortTask(GuestVirtualCpus cpus, int lane, FiberTask candidate)
