@@ -1,0 +1,16 @@
+diff --git a/cmds/installd/InstalldNativeService.cpp b/cmds/installd/InstalldNativeService.cpp
+--- a/cmds/installd/InstalldNativeService.cpp
++++ b/cmds/installd/InstalldNativeService.cpp
+@@ -1282,6 +1282,12 @@
+         }
+         bool isCeData = (currentFlag == FLAG_STORAGE_CE);
+         auto appPath = create_data_misc_sdk_sandbox_package_path(uuid_, isCeData, userId, pkgname);
++        // The package/user lock also protects createAppDataLocked. Avoid constructing
++        // and renaming to a unique deletion path when this package has no SDK data.
++        struct stat existing;
++        if (lstat(appPath.c_str(), &existing) == -1 && errno == ENOENT) {
++            continue;
++        }
+         if (rename_delete_dir_contents_and_dir(appPath) != 0) {
+             res = error("Failed to delete " + appPath);
+         }

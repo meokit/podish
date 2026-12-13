@@ -301,6 +301,9 @@ properties. The old `lite` profile remains the default of
 Neither release store depends on a diagnostic overlay or a host bind mount
 of the HAL or WebView.
 
+The [Browser image boot audit](../docs/browser-android-image-boot.md)
+records guest boot timings and image reduction experiments on the release profile.
+
 On the Android build host after the pinned full Stage 2 build and
 `export-stage2-rootfs.sh ... --round2-nfc`, build the HAL with an API 33
 Android NDK and the *same* AOSP source headers:
