@@ -44,6 +44,7 @@ internal sealed class WaylandDisplayServerState : IDisposable
     internal KmsEglOutput? GuestTextures => _host.GuestTextures;
     internal VirtualDrmScanout? Scanout => _host.Scanout;
     internal uint Scale120 => _host.Scale120;
+    internal nint MetalView => _host.MetalView;
     internal bool UsesVulkan => _host.UsesVulkan;
 
     internal WaylandPresenterCheckpoint CaptureCheckpoint()

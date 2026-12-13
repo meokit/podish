@@ -60,7 +60,7 @@ static void addPreference(NSView *view, NSString *title, NSPopUpButton *control,
 }
 
 // This is the only native setup screen. Keep the bundled config authoritative
-// and persist just the user's two choices in a separate local JSON profile.
+// and persist just the user's choices in a separate local JSON profile.
 static BOOL configureDevice(NSString *bundledProfile, NSString *savedProfile, NSString *data, NSError **error)
 {
     NSData *source = [NSData dataWithContentsOfFile:bundledProfile options:0 error:error];
@@ -77,8 +77,10 @@ static BOOL configureDevice(NSString *bundledProfile, NSString *savedProfile, NS
     id settings = previous ? [NSJSONSerialization JSONObjectWithData:previous options:0 error:NULL] : nil;
     NSArray *orientations = @[@"landscape", @"portrait"];
     NSArray *memory = @[@1024, @1536, @2048];
+    NSArray *limits = @[@15, @30, @60];
     if ([settings isKindOfClass:[NSDictionary class]]) {
         if ([orientations containsObject:settings[@"orientation"]]) profile[@"orientation"] = settings[@"orientation"];
+        if ([limits containsObject:settings[@"fps"]]) profile[@"fps"] = settings[@"fps"];
         if ([memory containsObject:settings[@"memoryMiB"]]) profile[@"memoryMiB"] = settings[@"memoryMiB"];
     }
 
@@ -94,9 +96,16 @@ static BOOL configureDevice(NSString *bundledProfile, NSString *savedProfile, NS
     selected = [memory indexOfObject:profile[@"memoryMiB"]];
     [budget selectItemAtIndex:selected == NSNotFound ? 1 : (NSInteger)selected];
 
-    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 80)];
-    addPreference(accessory, @"Orientation", orientation, 45);
-    addPreference(accessory, @"Memory", budget, 9);
+    NSPopUpButton *limit = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    for (NSNumber *fps in limits)
+        [limit addItemWithTitle:[NSString stringWithFormat:@"%@ fps", fps]];
+    selected = [limits indexOfObject:profile[@"fps"]];
+    [limit selectItemAtIndex:selected == NSNotFound ? 2 : (NSInteger)selected];
+
+    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 116)];
+    addPreference(accessory, @"Orientation", orientation, 81);
+    addPreference(accessory, @"Memory", budget, 45);
+    addPreference(accessory, @"Frame rate limit", limit, 9);
 
     while (YES) {
         NSAlert *welcome = [NSAlert new];
@@ -109,6 +118,7 @@ static BOOL configureDevice(NSString *bundledProfile, NSString *savedProfile, NS
         NSInteger response = [welcome runModal];
         if (response == NSAlertFirstButtonReturn) {
             profile[@"orientation"] = orientations[(NSUInteger)orientation.indexOfSelectedItem];
+            profile[@"fps"] = limits[(NSUInteger)limit.indexOfSelectedItem];
             profile[@"memoryMiB"] = memory[(NSUInteger)budget.indexOfSelectedItem];
             NSData *encoded = [NSJSONSerialization dataWithJSONObject:profile options:NSJSONWritingPrettyPrinted error:error];
             return encoded && [encoded writeToFile:savedProfile options:NSDataWritingAtomic error:error];

@@ -15,7 +15,7 @@ test('default, alternative budgets and orientations', () => {
 test('rejects unknown fields/version, bad types, traversal and non-local URLs', () => {
     for (const patch of [
         {version: 2}, {unexpected: true}, {name: ' '}, {name: 'x\n'}, {name: 'x'.repeat(61)},
-        {memoryMiB: '1536'}, {memoryMiB: 256}, {fps: 60}, {orientation: '__proto__'},
+        {memoryMiB: '1536'}, {memoryMiB: 256}, {fps: 61}, {orientation: '__proto__'},
         {imagePath: 'https://example.com/image.json'}, {imagePath: '//example.com/image.json'},
         {imagePath: '/a/../image.json'}, {imagePath: '/%2e%2e/image.json'},
         {imagePath: '/image.json?key=sensitive'}, {imagePath: '/image.json\n'}

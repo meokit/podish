@@ -11,7 +11,31 @@ public sealed class AndroidDeviceConfigTests
         """;
 
     [Fact]
-    public void DefaultBrowserUses960x540WithUnchangedBootPolicy()
+    public void OptionalHwcBindsReadOnlyForBothNativeBackends()
+    {
+        var device = AndroidDeviceConfig.Default;
+        var hwc = Path.GetFullPath("hwcomposer.podish.so");
+        foreach (var args in new[] { device.NativeSoftwareRunArguments("image", hwcPath: hwc),
+                     device.NativeHostGlRunArguments("image", "egl", "compositor", hwcPath: hwc) })
+        {
+            int mount = Array.IndexOf(args, hwc + ":/vendor/lib64/hw/hwcomposer.podish.so:ro");
+            Assert.InRange(mount, 1, Array.IndexOf(args, "image") - 1);
+            Assert.Equal("--volume", args[mount - 1]);
+        }
+    }
+
+    [Fact]
+    public void FrameRateOverrideOnlyAffectsThisRun()
+    {
+        var device = AndroidDeviceConfig.Parse(DefaultJson, 60);
+        Assert.Contains("androidboot.redroid_fps=60", device.NativeSoftwareRunArguments("image"));
+        Assert.Equal(30, AndroidDeviceConfig.Parse(DefaultJson).Fps);
+        Assert.Throws<ArgumentException>(() => AndroidDeviceConfig.Parse(DefaultJson, 0));
+        Assert.Throws<ArgumentException>(() => AndroidDeviceConfig.Parse(DefaultJson.Replace("30", "61"), 15));
+    }
+
+    [Fact]
+    public void DefaultBrowserUses960x540At60Hz()
     {
         var device = AndroidDeviceConfig.Default;
         var spec = device.CreateBrowserSpec("http://localhost/android/image.json", 24, 80, (_, _, _, _) => {});
@@ -27,7 +51,7 @@ public sealed class AndroidDeviceConfigTests
             "androidboot.hardware=redroid", "androidboot.podish=1", "androidboot.podish_wasm=1",
             "androidboot.use_memfd=1", "androidboot.redroid_gpu_mode=guest", "androidboot.podish_wayland=1",
             "androidboot.podish_webgpu=0", "androidboot.redroid_width=960", "androidboot.redroid_height=540",
-            "androidboot.redroid_dpi=120", "androidboot.redroid_fps=30"
+            "androidboot.redroid_dpi=120", "androidboot.redroid_fps=60"
         }, spec.ExeArgs);
         Assert.Contains("androidboot.podish_webgpu=1", device.CreateBrowserSpec("http://localhost/android/image.json",
             24, 80, (_, _, _, _) => {}, true).ExeArgs);
@@ -65,6 +89,26 @@ public sealed class AndroidDeviceConfigTests
         Assert.Contains("--tailscale", args);
         Assert.Equal("private", args[Array.IndexOf(args, "--network") + 1]);
         Assert.True(Array.IndexOf(args, "--tailscale") < Array.IndexOf(args, "image"));
+    }
+
+    [Fact]
+    public void NativeHostGlBindsAdaptersBeforeImageAndSelectsGuestDriver()
+    {
+        var device = AndroidDeviceConfig.Default;
+        var adapterDirectory = Path.GetFullPath("host-gl-adapters");
+        var compositor = Path.GetFullPath("PodishCompositor");
+        var args = device.NativeHostGlRunArguments("image", adapterDirectory, compositor);
+        var imageIndex = Array.IndexOf(args, "image");
+
+        Assert.Equal(new[] { "--gles", "--compositor", compositor, "--volume", $"{adapterDirectory}:/vendor/lib64/egl:ro" },
+            args[(imageIndex - 5)..imageIndex]);
+        Assert.Contains("androidboot.podish_host_gl=1", args[(imageIndex + 2)..]);
+        Assert.Contains("JitMode=exact", args);
+        Assert.Contains("androidboot.redroid_fps=60", args);
+
+        var software = device.NativeSoftwareRunArguments("image");
+        Assert.DoesNotContain("--gles", software);
+        Assert.DoesNotContain("androidboot.podish_host_gl=1", software);
     }
 
     [Fact]
@@ -144,7 +188,7 @@ public sealed class AndroidDeviceConfigTests
     [InlineData("\"version\":1", "\"version\":1,\"unexpected\":true")]
     [InlineData("1536", "256")]
     [InlineData("landscape", "__proto__")]
-    [InlineData("\"fps\":30", "\"fps\":60")]
+    [InlineData("\"fps\":30", "\"fps\":61")]
     public void RejectsInvalidVersionOrPreferences(string original, string replacement) =>
         Assert.ThrowsAny<ArgumentException>(() => AndroidDeviceConfig.Parse(DefaultJson.Replace(original, replacement)));
 

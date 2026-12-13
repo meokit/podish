@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 ANGLE_URL = 'https://github.com/kivy/angle-builder/releases/download/chromium-7151_rev1/angle-macos-arm64.tar.gz'
 ANGLE_SHA256 = 'fea89ee72ebb3426ef8fd5ec90db463f9b06beb74ea858a1091bcef5a2e99b73'
-HOST_LIBS = {'libSDL2-2.0.dylib', 'libSkiaSharp.dylib', 'libHarfBuzzSharp.dylib'}
+HOST_LIBS = {'libpodish_display.dylib', 'libSDL2-2.0.dylib', 'libSkiaSharp.dylib', 'libHarfBuzzSharp.dylib'}
 ANGLE_LIBS = {'libEGL.dylib', 'libGLESv2.dylib'}
 NATIVE_LIBS = HOST_LIBS | ANGLE_LIBS
 

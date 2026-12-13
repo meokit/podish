@@ -69,6 +69,56 @@ for current limitations and actual Bionic probes.
 The [generated GLES bridge](generated-gles-bridge.md) preserves the
 Native ANGLE and browser WebGPU paths, including their platform adapters.
 
+On Apple silicon with macOS 26 or later, `podish android run` can select [Host GL](direct-host-gl.md)
+with `--host-gl-adapters` and `--compositor`. Build the guest adapters
+with `graphics/build-android-generated-glue.sh` and pass its `egl`
+output directory. Use the [Apple Vulkan compositor](host-vulkan-apple.md)
+and a Host GL backend that supports shared linear buffers. For Host Zink,
+set `PODISH_HOST_GL_BACKEND=zink`, `PODISH_HOST_ZINK_LIBRARY`, and
+`PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY` before launching.
+
+```sh
+podish android run --config device.json --image /absolute/prepared-image \
+  --data-volume /absolute/device-data:/data \
+  --host-gl-adapters /absolute/host-gl/egl --compositor /absolute/PodishCompositor
+```
+
+The selected Android EGL adapters are mounted read-only at boot. The
+prepared image supplies the independent Podish gralloc and Wayland HWC.
+
+### Android display timing
+
+New devices request 60 FPS. The `fps` field also accepts 30 and 15. Existing
+profiles retain their value. The Browser device editor and macOS launcher
+expose the same limit. A single CLI run can override the saved value
+with `podish android run --config device.json --image /path/to/image --fps 30`.
+
+On macOS 14 and later, the SDL Metal view supplies a CADisplayLink on a
+separate run loop. Browser uses the window's requestAnimationFrame and a
+single timestamp slot in the shared frame area. The owning worker converts
+the edge to guest monotonic time using its age across the two JS time origins.
+The HWC reads the latest edge from `/dev/podish-vsync` as an eight-byte
+little-endian guest CLOCK_MONOTONIC nanosecond value. A slow consumer skips
+older edges. The primary display's HWC eventControl enables callbacks.
+The composer selects host edges at the requested cadence and uses an absolute
+timer after two missing periods, including while a window is hidden. A new
+host edge restores display timing. Presentation fences still report the
+actual outcome of each submitted frame. The refresh limit alone cannot
+guarantee application throughput.
+
+The image build includes the new HWC. For an existing Native image, use
+`--hwcomposer /path/to/hwcomposer.podish.so` to mount the output of
+`android/build-wayland-hwc.sh` read-only. The Browser release bundle mounts
+its HWC over an existing Podish composer, including for software display.
+A legacy composer or a runtime without the clock device uses ReDroid timing.
+Check `logcat -s PodishWaylandHwc:I` during startup for `Host vsync active`.
+Run the deterministic cadence tests on a host with a C11 compiler.
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror tests/android/vsync-cadence.c -o /tmp/vsync-cadence
+/tmp/vsync-cadence
+```
+
 ### Android service startup
 
 Native ReDroid sessions without a Bluetooth HAL disable Bluetooth and BLE

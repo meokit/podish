@@ -1,3 +1,4 @@
+import {takeDisplayAge} from './display-clock.mjs';
 import {attachBrowserTransport, browserTransportBytes, splitStreamTransport, streamTransportBytes} from './browser-transport.mjs';
 import {sharedRegion} from './shared-region.mjs';
 import {createJitCompiler} from './jit-compiler-client.mjs';
@@ -493,6 +494,7 @@ async function getBrowserExports() {
             pollAngleResidentUpload,
             signalInterrupt,
             runSchedulerSlices,
+            takeDisplayAge: () => takeDisplayAge(frameState),
             pollInterrupt,
             waitForInterruptSync,
             controlStatus,

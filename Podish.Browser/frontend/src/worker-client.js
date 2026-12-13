@@ -1,3 +1,4 @@
+import {startDisplayClock} from '../public/display-clock.mjs'
 import {attachBrowserTransport} from '../public/browser-transport.mjs'
 import {attachControlStorage, createControlWebSocketTransport} from '../public/control-sab.mjs'
 import {attachDerpStorage, createDerpWebSocketTransport} from '../public/derp-sab.mjs'
@@ -95,6 +96,7 @@ export function createPodishWorkerClient() {
     const cacheAbort = new AbortController()
     let onNetworkActivityChange = null
     let desktop = null
+    let stopDisplayClock = null
     let desktopAttachment = 0
     let desktopGpuFrameTimer = null
     let desktopHasFrame = false
@@ -519,7 +521,13 @@ export function createPodishWorkerClient() {
         return Promise.resolve(written)
     }
 
+    function detachClock() {
+        stopDisplayClock?.()
+        stopDisplayClock = null
+    }
+
     function stopSession() {
+        detachClock()
         return writeControl(Uint8Array.of(CONTROL_STOP_SESSION))
     }
 
@@ -528,6 +536,7 @@ export function createPodishWorkerClient() {
     }
 
     function finishGuestRun() {
+        detachClock()
         guestTunnelActive = false
         if (tailnetRelay?.timer) clearInterval(tailnetRelay.timer)
         for (const [id, request] of pending) {
@@ -551,6 +560,9 @@ export function createPodishWorkerClient() {
         if (tailnetRelay && !tailnetRelay.ready) throw new Error("Tailnet relay not ready.")
         if (tailnetRelay) wakeTailnetPeriodically(tailnetRelay)
         guestTunnelActive = true
+        // A canvas can attach before a session exists. Reassert the first
+        // coalesced edge in case an earlier scheduler consumed its interrupt.
+        if (stopDisplayClock) sabState.irq.signal(IRQ_INPUT_READY)
         worker.postMessage({type: 'run-session'})
     }
 
@@ -1041,6 +1053,8 @@ export function createPodishWorkerClient() {
         importDataVolumeFile,
         attachDesktop(canvas, hardwareDisplay = false) {
             const attachment = ++desktopAttachment
+            stopDisplayClock?.()
+            stopDisplayClock = startDisplayClock(sabState.frame, () => sabState.irq.signal(IRQ_INPUT_READY))
             desktopHasFrame = false
             clearTimeout(desktopGpuFrameTimer)
             desktopGpuFrameTimer = null
@@ -1096,6 +1110,7 @@ export function createPodishWorkerClient() {
         terminate() {
             if (terminated) return
             terminated = true
+            detachClock()
             derpProbe?.stop?.()
             controlSession?.transport?.stop()
             if (tailnetRelay?.timer) clearInterval(tailnetRelay.timer)

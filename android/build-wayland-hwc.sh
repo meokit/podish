@@ -28,6 +28,6 @@ build_dir="$(cd -- "$3" && pwd -P)"
     -isystem "$aosp_dir/system/core/libcutils/include" \
     -isystem "$aosp_dir/system/core/libsystem/include" \
     -I "$android_dir/../graphics/guest" \
-    "$android_dir/hwc/hwcomposer.c" "$android_dir/hwc/wayland.c" \
+    "$android_dir/hwc/hwcomposer.c" "$android_dir/hwc/wayland.c" "$android_dir/hwc/vsync.c" \
     -llog -ldl -o "$build_dir/hwcomposer.podish.so"
 printf 'Android Wayland HWC: %s\n' "$build_dir/hwcomposer.podish.so"

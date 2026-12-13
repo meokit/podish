@@ -92,7 +92,9 @@ signature.
 ## User launch and storage
 
 Open the DMG and drag `Andish.app` to Applications, then launch the app.
-The native welcome screen offers orientation, memory and Start Android.
+The native welcome screen offers orientation, memory, a 15, 30 or 60 FPS
+limit and Start Android. New profiles default to 60 FPS. Package
+`libpodish_display.dylib` with the runtime for the window's display clock.
 The default 960 × 540 landscape device profile comes from
 `spec/android/device-v1.json`. The launcher saves the selected preferences,
 sets the bundled ANGLE path, then execs the NativeAOT runtime into SDL

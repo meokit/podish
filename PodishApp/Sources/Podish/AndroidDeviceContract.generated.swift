@@ -8,7 +8,7 @@ let androidDeviceContractJSON = #"""
     "imagePath": "/android/image.json",
     "memoryMiB": 1536,
     "orientation": "landscape",
-    "fps": 30
+    "fps": 60
   },
   "optional": {
     "dataVolumeId": null,
@@ -35,7 +35,8 @@ let androidDeviceContractJSON = #"""
     },
     "fps": [
       15,
-      30
+      30,
+      60
     ],
     "hwTimeoutMultipliers": [
       1,
@@ -53,7 +54,13 @@ let androidDeviceContractJSON = #"""
     "vcpus": 1,
     "cpuOptions": [
       "JitMode=exact",
-      "BlockCacheSize=8m"
+      "BlockCacheSize=64m",
+      "GlobalBlockCacheSize=384m"
+    ],
+    "wasmCpuOptions": [
+      "WasmJitBatch=1",
+      "WasmJitBatchSlots=4096",
+      "JitHotThreshold=2048"
     ],
     "renderer": "software",
     "androidVersion": 13,

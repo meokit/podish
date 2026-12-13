@@ -45,7 +45,9 @@ public sealed class AndroidDeviceConfig
     public int Dpi => Policy.GetProperty("dpi").GetInt32();
     public static AndroidDeviceConfig Default => Parse(Contract.GetProperty("defaults").GetRawText());
 
-    public static AndroidDeviceConfig Parse(string json)
+    public static AndroidDeviceConfig Parse(string json) => Parse(json, null);
+
+    public static AndroidDeviceConfig Parse(string json, int? fpsOverride)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(json);
         if (json.Length > 4096)
@@ -79,8 +81,10 @@ public sealed class AndroidDeviceConfig
         if (!Policy.GetProperty("orientations").TryGetProperty(orientation, out _))
             throw new ArgumentException("Unsupported display orientation.");
         var fps = root.GetProperty("fps").GetInt32();
-        if (!Policy.GetProperty("fps").EnumerateArray().Any(x => x.GetInt32() == fps))
-            throw new ArgumentException("Unsupported requested frame rate.");
+        static bool Supported(int value) => Policy.GetProperty("fps").EnumerateArray().Any(x => x.GetInt32() == value);
+        if (!Supported(fps) || (fpsOverride is int limit && !Supported(limit)))
+            throw new ArgumentException("Unsupported frame rate limit. Choose 15, 30 or 60 FPS.");
+        fps = fpsOverride ?? fps;
         var id = root.TryGetProperty("dataVolumeId", out var idValue) ? idValue.GetString() : null;
         if (id != null && (id.Length is < 1 or > 80 || !id.All(IsPathCharacter)))
             throw new ArgumentException("Invalid data volume ID.");
@@ -203,7 +207,18 @@ public sealed class AndroidDeviceConfig
 
     /// <summary>Structured arguments to the existing native CLI run handler. Never a host shell string.</summary>
     public string[] NativeSoftwareRunArguments(string image, string? dataVolume = null, long? quotaBytes = null,
-        IReadOnlyList<string>? dnsServers = null, bool tailscale = false)
+        IReadOnlyList<string>? dnsServers = null, bool tailscale = false, string? hwcPath = null) =>
+        NativeRunArguments(image, dataVolume, quotaBytes, dnsServers, tailscale, hwcPath, hostGl: null);
+
+    public string[] NativeHostGlRunArguments(string image, string eglDirectory, string compositorPath,
+        string? dataVolume = null, long? quotaBytes = null, IReadOnlyList<string>? dnsServers = null,
+        bool tailscale = false, string? hwcPath = null) =>
+        NativeRunArguments(image, dataVolume, quotaBytes, dnsServers, tailscale, hwcPath,
+            (Path.GetFullPath(eglDirectory), Path.GetFullPath(compositorPath)));
+
+    private string[] NativeRunArguments(string image, string? dataVolume, long? quotaBytes,
+        IReadOnlyList<string>? dnsServers, bool tailscale, string? hwcPath,
+        (string EglDirectory, string CompositorPath)? hostGl)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(image);
         if (image.StartsWith('-') || image.Any(char.IsControl))
@@ -231,7 +246,13 @@ public sealed class AndroidDeviceConfig
         }
         foreach (var option in Policy.GetProperty("cpuOptions").EnumerateArray())
             args.AddRange(["--cpu-opt", option.GetString()!]);
+        if (hwcPath != null)
+            args.AddRange(["--volume", $"{Path.GetFullPath(hwcPath)}:{AndroidSoftwareDisplay.HwcGuestPath}:ro"]);
+        if (hostGl is { } graphics)
+            args.AddRange(["--gles", "--compositor", graphics.CompositorPath, "--volume",
+                $"{graphics.EglDirectory}:/vendor/lib64/egl:ro"]);
         args.AddRange([image, "/init", .. BootArguments(browser: false, hardwareDisplay: false, dnsServers)]);
+        if (hostGl.HasValue) args.Add("androidboot.podish_host_gl=1");
         if (dnsServers is { Count: > 0 })
             foreach (var server in dnsServers)
                 args.AddRange(["--dns", server]);

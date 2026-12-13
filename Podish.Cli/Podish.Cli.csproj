@@ -112,4 +112,12 @@
         </ItemGroup>
     </Target>
 
+    <ItemGroup Condition="$([MSBuild]::IsOsPlatform('OSX')) and ($(RuntimeIdentifier.StartsWith('osx')) or '$(RuntimeIdentifier)' == '')">
+        <Content Include="$(IntermediateOutputPath)libpodish_display.dylib" Link="libpodish_display.dylib"
+                 CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+    </ItemGroup>
+    <Target Name="BuildMacDisplayLink" BeforeTargets="CoreCompile" Condition="$([MSBuild]::IsOsPlatform('OSX')) and ($(RuntimeIdentifier.StartsWith('osx')) or '$(RuntimeIdentifier)' == '')"
+            Inputs="Display/MacDisplayLink.m;$(MSBuildProjectFullPath)" Outputs="$(IntermediateOutputPath)libpodish_display.dylib">
+        <Exec Command="xcrun clang -fobjc-arc -dynamiclib -install_name @rpath/libpodish_display.dylib -framework AppKit -framework QuartzCore -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 -O2 -o &quot;$(IntermediateOutputPath)libpodish_display.dylib&quot; Display/MacDisplayLink.m"/>
+    </Target>
 </Project>

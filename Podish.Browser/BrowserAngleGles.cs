@@ -33,6 +33,15 @@ internal static partial class BrowserAngleGles
         runtime.Syscalls.RegisterVirtualCharacterDevice("podish-gles", sb => new GlesInode(sb, transport));
     }
 
+    internal static void MountAndroidComposer(SyscallManager syscalls)
+    {
+        const string name = "hwcomposer.podish.so";
+        const string dir = "/vendor/lib64/hw";
+        using var stream = typeof(BrowserAngleGles).Assembly.GetManifestResourceStream(ResourcePrefix + name);
+        if (stream != null && syscalls.PathWalk(dir + "/" + name, followLink: false).Dentry?.Inode?.Type == InodeType.File)
+            MountLibraries(syscalls, (name, dir, stream));
+    }
+
     private static bool MountAndroidWebGpuHal(SyscallManager syscalls)
     {
         const string eglDir = "/vendor/lib64/egl";
@@ -48,9 +57,16 @@ internal static partial class BrowserAngleGles
         using var grallocStream = assembly.GetManifestResourceStream(ResourcePrefix + Gralloc)
             ?? throw new InvalidOperationException("The Browser WebGPU HAL bundle is missing gralloc.");
 
+        MountLibraries(syscalls, (Egl, eglDir, eglStream), (Gralloc, grallocDir, grallocStream));
+        BrowserExports.EmitDiagnosticLog(LogLevel.Information, "Mounted Browser WebGPU EGL and gralloc read-only.");
+        return true;
+    }
+
+    private static void MountLibraries(SyscallManager syscalls, params (string, string, Stream)[] libraries)
+    {
         using var source = new MountFile(syscalls.CreateDetachedTmpfsMount("podish-webgpu-hal"));
         var mount = source.Mount!;
-        foreach (var (name, directory, stream) in new[] { (Egl, eglDir, eglStream), (Gralloc, grallocDir, grallocStream) })
+        foreach (var (name, directory, stream) in libraries)
         {
             var data = new byte[checked((int)stream.Length)];
             stream.ReadExactly(data);
@@ -61,8 +77,6 @@ internal static partial class BrowserAngleGles
             syscalls.WriteFileInDetachedMount(mount, name, data);
             syscalls.BindMountSubtree(mount, name, directory + "/" + name, readOnly: true);
         }
-        BrowserExports.EmitDiagnosticLog(LogLevel.Information, "Mounted Browser WebGPU EGL and gralloc read-only.");
-        return true;
     }
 
     private sealed class GlesInode : Inode, ICooperativeHostIoctl

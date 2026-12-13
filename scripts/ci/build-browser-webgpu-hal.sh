@@ -34,3 +34,15 @@ if [[ -z "$compiler" ]]; then
     exit 1
 fi
 bash "$repo/android/build-webgpu-guest.sh" "${compiler%%/toolchains/llvm/prebuilt/*}" "$work/mesa-26.2.7" "$1"
+
+# Build the companion HWC against the same Mesa stubs, adding Android 13's
+# HWC1 interface. Bind mount it over older immutable images at boot.
+headers="$work/headers/hardware/libhardware/include"
+mkdir -p "$headers"
+cp -R "$work/mesa-26.2.7/include/android_stub/." "$headers/"
+for name in hwcomposer.h hwcomposer_defs.h; do
+    curl -fLsS --retry 3 "https://raw.githubusercontent.com/aosp-mirror/platform_hardware_libhardware/android-13.0.0_r83/include/hardware/$name" -o "$headers/hardware/$name"
+done
+echo "e7632e93e090e3d0321315766abde924bbfd7f405471cbd188545b1a80e1298a  $headers/hardware/hwcomposer.h" | shasum -a 256 -c -
+echo "231a19dc77192167118007157e83ab40f825857e7a9cee497111fb45e4b3c46e  $headers/hardware/hwcomposer_defs.h" | shasum -a 256 -c -
+bash "$repo/android/build-wayland-hwc.sh" "${compiler%%/toolchains/llvm/prebuilt/*}" "$work/headers" "$1/hw"

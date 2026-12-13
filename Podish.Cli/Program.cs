@@ -1443,17 +1443,25 @@ internal class Program
         var androidRunCommand = new Command("android-run", "Run an Android device profile with a prepared native ARM64 image");
         var deviceConfigOption = new Option<string>("--config", "Device v1 JSON file") { IsRequired = true };
         var deviceImageOption = new Option<string>("--image", "Prepared Android ARM64 OCI image or store directory") { IsRequired = true };
+        var deviceFpsOption = new Option<int?>("--fps", "Override the device frame rate limit for this run (15, 30 or 60)");
         var deviceDryRunOption = new Option<bool>("--dry-run", "Print the resolved native CLI argument array without launching");
         var deviceCheckRuntimeOption = new Option<bool>("--check-runtime",
             "With --dry-run, verify the current runtime supports and can configure the Android CPU profile");
         androidRunCommand.AddOption(deviceConfigOption);
         androidRunCommand.AddOption(deviceImageOption);
+        androidRunCommand.AddOption(deviceFpsOption);
         androidRunCommand.AddOption(deviceDryRunOption);
         androidRunCommand.AddOption(deviceCheckRuntimeOption);
         var deviceDataOption = new Option<string?>("--data-volume", "Persistent SilkFS HOST_DIRECTORY:/data");
         var deviceQuotaOption = new Option<long?>("--data-quota-bytes", "Override logical data quota in bytes (4 GiB by default; 0 = legacy unlimited)");
         androidRunCommand.AddOption(deviceDataOption);
         androidRunCommand.AddOption(deviceQuotaOption);
+        var deviceHwcOption = new Option<FileInfo?>("--hwcomposer", "Bind an Android arm64 hwcomposer.podish.so read-only over the image HAL");
+        androidRunCommand.AddOption(deviceHwcOption);
+        var deviceHostGlOption = new Option<DirectoryInfo?>("--host-gl-adapters", "Directory containing the Android Host GL EGL adapter and its thunk library");
+        var deviceCompositorOption = new Option<FileInfo?>("--compositor", "Path to the macOS Vulkan compositor for the Android Host GL profile");
+        androidRunCommand.AddOption(deviceHostGlOption);
+        androidRunCommand.AddOption(deviceCompositorOption);
         var deviceTailscaleOption = new Option<bool>("--tailscale", "Join an independent Tailnet as a temporary node.");
         androidRunCommand.AddOption(deviceTailscaleOption);
         androidRunCommand.SetHandler(async context =>
@@ -1463,10 +1471,36 @@ internal class Program
                 var configPath = context.ParseResult.GetValueForOption(deviceConfigOption)!;
                 if (new FileInfo(configPath).Length > 16384)
                     throw new ArgumentException("Device configuration is too large.");
-                var device = AndroidDeviceConfig.Parse(await File.ReadAllTextAsync(configPath));
-                var runArgs = device.NativeSoftwareRunArguments(context.ParseResult.GetValueForOption(deviceImageOption)!,
-                    context.ParseResult.GetValueForOption(deviceDataOption), context.ParseResult.GetValueForOption(deviceQuotaOption),
-                    tailscale: context.ParseResult.GetValueForOption(deviceTailscaleOption));
+                var device = AndroidDeviceConfig.Parse(await File.ReadAllTextAsync(configPath),
+                    context.ParseResult.GetValueForOption(deviceFpsOption));
+                var image = context.ParseResult.GetValueForOption(deviceImageOption)!;
+                var data = context.ParseResult.GetValueForOption(deviceDataOption);
+                var quota = context.ParseResult.GetValueForOption(deviceQuotaOption);
+                var tailscale = context.ParseResult.GetValueForOption(deviceTailscaleOption);
+                var hwc = context.ParseResult.GetValueForOption(deviceHwcOption);
+                if (hwc is { Exists: false })
+                    throw new ArgumentException($"Missing Android hardware composer: {hwc.FullName}");
+                var adapters = context.ParseResult.GetValueForOption(deviceHostGlOption);
+                var compositor = context.ParseResult.GetValueForOption(deviceCompositorOption);
+                string[] runArgs;
+                if (adapters is null && compositor is null)
+                {
+                    runArgs = device.NativeSoftwareRunArguments(image, data, quota, tailscale: tailscale, hwcPath: hwc?.FullName);
+                }
+                else
+                {
+                    if (adapters is null || compositor is null)
+                        throw new ArgumentException("Use --host-gl-adapters and --compositor together.");
+                    if (!OperatingSystem.IsMacOS())
+                        throw new ArgumentException("The Android Host GL profile requires macOS.");
+                    if (!compositor.Exists)
+                        throw new ArgumentException($"Missing Android Host GL compositor: {compositor.FullName}");
+                    foreach (var name in new[] { "libGLES_podish_host.so", "libGLES_podish_thunks.so" })
+                        if (!File.Exists(Path.Combine(adapters.FullName, name)))
+                            throw new ArgumentException($"Missing Android Host GL adapter: {Path.Combine(adapters.FullName, name)}");
+                    runArgs = device.NativeHostGlRunArguments(image, adapters.FullName, compositor.FullName,
+                        data, quota, tailscale: tailscale, hwcPath: hwc?.FullName);
+                }
                 if (context.ParseResult.GetValueForOption(deviceCheckRuntimeOption))
                 {
                     if (!context.ParseResult.GetValueForOption(deviceDryRunOption))
@@ -2031,6 +2065,8 @@ internal class Program
             : null;
         var waylandIngressBridge = enableWaylandServer ? new WaylandDisplayIngressBridge() : null;
         bool checkpointWayland = enableWaylandServer && (checkpointFile != null || restoreCheckpoint != null);
+        VirtualDisplayClock? displayClock = null;
+        Podish.Cli.Display.MacDisplayLink? displayLink = null;
         var androidTouch = enableWaylandServer && enableAndroidBinder ? new VirtualConsoleInput() : null;
         var framebuffer = fbdevSize is DisplaySize size ? new FramebufferDevice(size.Width, size.Height) : null;
         var enableKmsOutput = enableKmsDrm && enableGles && framebuffer == null && !enableWaylandServer;
@@ -2061,6 +2097,12 @@ internal class Program
                 // A short guest can finish before SDL creates its window, especially on X11.
                 framebufferHost?.Start();
                 waylandDisplayState?.Start();
+                if (androidTouch != null && OperatingSystem.IsMacOSVersionAtLeast(14) &&
+                    waylandDisplayState is { MetalView: not 0 })
+                {
+                    displayClock = new VirtualDisplayClock();
+                    displayLink = new Podish.Cli.Display.MacDisplayLink(waylandDisplayState.MetalView, displayClock);
+                }
             }
             catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or EntryPointNotFoundException
                                        or BadImageFormatException)
@@ -2132,6 +2174,7 @@ internal class Program
                 ConfigureVirtualDaemons = enablePulseServer || (enableWaylandServer && !checkpointWayland)
                     ? (runtime, scheduler, uts, parentPid) =>
                     {
+                        displayClock?.Register(runtime.Syscalls, scheduler);
                         androidTouch?.RegisterTouchscreen(runtime.Syscalls, scheduler);
                         RegisterVirtualDaemons(rootfsPath, runtime, scheduler, uts, parentPid, pulseServerState,
                             enableWaylandServer, waylandDesktopOptions, waylandDisplayState, waylandIngressBridge);
@@ -2211,6 +2254,7 @@ internal class Program
         }
         finally
         {
+            displayLink?.Dispose();
             waylandDisplayState?.Dispose();
         }
     }

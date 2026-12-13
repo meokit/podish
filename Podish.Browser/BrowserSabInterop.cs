@@ -71,6 +71,9 @@ internal static partial class BrowserSabInterop
     [LibraryImport("fibercpu", EntryPoint = "X86_BrowserIrqSignal")]
     private static partial void NativeSignalInterrupt(int bits);
 
+    [JSImport("takeDisplayAge", "podish-worker.mjs")]
+    internal static partial int TakeDisplayAge();
+
     [JSImport("pollInterrupt", "podish-worker.mjs")]
     private static partial int JsPollInterrupt(int mask);
     [JSImport("waitForInterruptSync", "podish-worker.mjs")]

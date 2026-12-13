@@ -104,7 +104,13 @@ jobs:
       - name: Install build dependencies
         run: brew install cmake ninja
 
-      - name: Build Android WebGPU EGL and gralloc for boot-time bind mounts
+      - name: Test display clock and HWC frame rate limits
+        run: |
+          node --test Podish.Browser/frontend/test/display-clock.test.js
+          cc -std=c11 -Wall -Wextra -Werror tests/android/vsync-cadence.c -o "$RUNNER_TEMP/vsync-cadence"
+          "$RUNNER_TEMP/vsync-cadence"
+
+      - name: Build Android HWC, WebGPU EGL and gralloc for boot-time bind mounts
         run: bash scripts/ci/build-browser-webgpu-hal.sh "$RUNNER_TEMP/andish-webgpu-hal"
 
       - name: Bootstrap and verify shared Browser toolchain

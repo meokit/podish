@@ -50,6 +50,9 @@
     </ItemGroup>
 
     <ItemGroup Condition="'$(PodishBrowserWebGpuHalDir)' != ''">
+        <EmbeddedResource Include="$(PodishBrowserWebGpuHalDir)/hw/hwcomposer.podish.so"
+                          Condition="Exists('$(PodishBrowserWebGpuHalDir)/hw/hwcomposer.podish.so')"
+                          LogicalName="Podish.Browser.WebGpu.hwcomposer.podish.so" WithCulture="false"/>
         <EmbeddedResource Include="$(PodishBrowserWebGpuHalDir)/egl/libGLES_podish_webgpu.so"
                           LogicalName="Podish.Browser.WebGpu.libGLES_podish_webgpu.so" WithCulture="false"/>
         <EmbeddedResource Include="$(PodishBrowserWebGpuHalDir)/hw/gralloc.podish_webgpu.so"
@@ -113,10 +116,13 @@
             Condition="'$(Configuration)' == 'Release' Or '$(Configuration)' == 'RelWithDebInfo'">
         <Message Importance="high" Text="Building frontend with Vite..."/>
         <Exec WorkingDirectory="frontend" Command="npm ci"/>
-        <Exec WorkingDirectory="frontend" Command="npm run build"/>
-        <!-- Vite replaces generated chunks after MSBuild has evaluated Content globs. -->
+        <!-- Remove the old chunks while they still exist on disk. After Vite
+             replaces them a wildcard no longer matches the stale names. -->
         <ItemGroup>
             <Content Remove="wwwroot/assets/**/*;wwwroot/static-angle-dispatch.mjs*"/>
+        </ItemGroup>
+        <Exec WorkingDirectory="frontend" Command="npm run build"/>
+        <ItemGroup>
             <Content Include="wwwroot/**/*"
                      Exclude="@(Content);$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder)"
                      CopyToPublishDirectory="PreserveNewest"/>

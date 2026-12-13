@@ -460,6 +460,7 @@ public static partial class BrowserExports
 
         context.SetLogObserver(EmitManagedLog);
 
+        var displayClock = android ? new VirtualDisplayClock() : null;
         var touchscreen = android ? new VirtualConsoleInput() : null;
         var dataVolume = volumeToken != 0 ? new BrowserOpfsVolume(volumeToken) : null;
         try
@@ -470,6 +471,8 @@ public static partial class BrowserExports
             var spec = device is not null
                 ? device.CreateBrowserSpec(imageJsonUrl, (ushort)rows, (ushort)cols, (runtime, scheduler, uts, ownerPid) =>
                 {
+                    displayClock!.Register(runtime.Syscalls, scheduler);
+                    BrowserAngleGles.MountAndroidComposer(runtime.Syscalls);
                     touchscreen!.RegisterTouchscreen(runtime.Syscalls, scheduler);
                     touchscreen.RegisterAndroidNavigation(runtime.Syscalls, scheduler);
                     if (!hardwareDisplay)
@@ -504,7 +507,7 @@ public static partial class BrowserExports
                 "browserwasm",
                 imageJsonUrl);
 
-            var state = new BrowserSessionState(context, session, dataVolume);
+            var state = new BrowserSessionState(context, session, dataVolume) { DisplayClock = displayClock };
             state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventInputBytes, payload =>
             {
                 if (payload.IsEmpty)
@@ -575,6 +578,11 @@ public static partial class BrowserExports
         if (session == null)
             return 0;
 
+        if (session.DisplayClock is { } clock)
+        {
+            int ageUs = BrowserSabInterop.TakeDisplayAge();
+            if (ageUs >= 0) clock.Publish(MonotonicClock.Nanoseconds - ageUs * 1000L);
+        }
         return session.Dispatcher.DispatchQueue(BrowserSabQueueKind.Input, maxPackets);
     }
 
@@ -885,6 +893,7 @@ public static partial class BrowserExports
 
         public BrowserCheckpointController? Checkpoint { get; init; }
         public PodishContext Context { get; } = context;
+        public VirtualDisplayClock? DisplayClock { get; init; }
         public BrowserOpfsVolume? DataVolume { get; } = dataVolume;
         public PodishContainerSession Session { get; } = session;
         public TerminalOutbox Terminal { get; } = new();

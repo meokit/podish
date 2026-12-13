@@ -51,6 +51,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
     }
 
     public bool IsClosed => _output?.IsClosed ?? false;
+    internal nint MetalView => _output?.MetalView ?? 0;
     internal bool CanPresent => _output?.KmsWindow.CanPresent?.Invoke() != false;
     internal bool UsesVulkan => _compositorLibraryPath != null;
     internal KmsEglOutput? GuestTextures => (_renderer as AngleDisplayRenderer)?.GuestTextures;

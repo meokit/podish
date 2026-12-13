@@ -212,7 +212,7 @@ struct AndroidDevicePreview: View {
                     TextField("/android/image.json", text: $config.imagePath).textFieldStyle(.roundedBorder)
                     Text("Native image selection is separate and not connected to this preview.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Picker("Requested FPS", selection: $config.fps) {
+                    Picker("FPS limit", selection: $config.fps) {
                         ForEach(policy.fps, id: \.self) { fps in Text("\(fps) fps").tag(fps) }
                     }
                 }.padding(.top, 10)

@@ -7,7 +7,7 @@ const inputCapacity = 64 * 1024;
 const outputCapacity = 1024 * 1024;
 const logCapacity = 512 * 1024;
 const sizes = [getRequiredBytes(inputCapacity), getRequiredBytes(outputCapacity), getRequiredBytes(logCapacity),
-    TUNNEL_RING_BYTES, TUNNEL_RING_BYTES, TUNNEL_CONTROL_BYTES, 2 * Int32Array.BYTES_PER_ELEMENT,
+    TUNNEL_RING_BYTES, TUNNEL_RING_BYTES, TUNNEL_CONTROL_BYTES, 4 * Int32Array.BYTES_PER_ELEMENT,
     HTTP_RPC_STORAGE_BYTES];
 export const browserTransportBytes = sizes.reduce((total, size) => total + size, 0);
 const streamSizes = capacity => [getRequiredBytes(capacity), getRequiredBytes(capacity), 8];
@@ -30,7 +30,7 @@ export function attachBrowserTransport(arena) {
         tunnelIngress: attachTunnelRing(tunnelIngress),
         tunnelEgress: attachTunnelRing(tunnelEgress),
         tunnelControl: attachTunnelControl(tunnelControl),
-        frame: new Int32Array(frame.buffer, frame.byteOffset, 2),
+        frame: new Int32Array(frame.buffer, frame.byteOffset, 4),
         httpRpc: attachHttpRpcController(http.buffer, http.byteOffset),
     };
 }

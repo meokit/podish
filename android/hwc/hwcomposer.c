@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "pgr1_backing.h"
 #include "podish_webgpu_buffer.h"
+#include "vsync.h"
 #include "wayland.h"
 
 #include <android/log.h>
@@ -311,6 +312,7 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
 }
 
 static int device_close(hw_device_t* device) {
+    podish_vsync_stop(stock_device);
     podish_wayland_close();
     if (gralloc_library)
         dlclose(gralloc_library);
@@ -373,6 +375,7 @@ static int device_open(const hw_module_t* module, const char* id, hw_device_t** 
     stock_device->prepare = prepare;
     stock_device->set = present;
     stock_device->common.close = device_close;
+    podish_vsync_start(stock_device);
     return 0;
 }
 

@@ -82,6 +82,7 @@ internal sealed unsafe class SdlDisplayOutput : IDisplayOutput
     private readonly uint _windowId;
     private readonly SdlDisplayRenderer? _renderer;
     private void* _metalView;
+    internal nint MetalView => (nint)_metalView;
     private nint _waylandLibrary;
     private nint _waylandWindow;
     private int _visible = 1;

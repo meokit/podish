@@ -85,7 +85,8 @@ with sync_playwright() as p:
     page.get_by_label("External storage mode").select_option("fuse")
     page.get_by_label("Screen orientation").select_option("portrait")
     page.get_by_label("Memory").select_option("2048")
-    page.get_by_label("Requested frame rate").select_option("15")
+    expect(page.get_by_label("Frame rate limit")).to_have_value("60")
+    page.get_by_label("Frame rate limit").select_option("15")
     button("Start Android").click()
     status("Session failed", 120000)
     page.reload()
@@ -96,7 +97,7 @@ with sync_playwright() as p:
     expect(page.get_by_label("External storage mode")).to_have_value("fuse")
     expect(page.get_by_label("Screen orientation")).to_have_value("portrait")
     expect(page.get_by_label("Memory")).to_have_value("2048")
-    expect(page.get_by_label("Requested frame rate")).to_have_value("15")
+    expect(page.get_by_label("Frame rate limit")).to_have_value("15")
     print("PASS settings validation, missing-image failure and persistence", flush=True)
 
     # The synthetic display fixture needs a temporary root.
@@ -120,7 +121,7 @@ with sync_playwright() as p:
     page.get_by_label("Screen orientation").select_option("landscape")
     page.get_by_label("Memory").select_option("1536")
     advanced()
-    page.get_by_label("Requested frame rate").select_option("30")
+    page.get_by_label("Frame rate limit").select_option("30")
     button("Start Android").click()
     check_frame(960, 540)
     screenshot("landscape-frame.png")
