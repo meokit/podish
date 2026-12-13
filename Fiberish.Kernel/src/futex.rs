@@ -281,6 +281,7 @@ impl State {
 struct Bucket(RwLock<State>);
 
 pub struct Table {
+    pub(crate) lanes: std::sync::OnceLock<crate::lanes::Lanes>,
     next_ticket: AtomicU64,
     hash: RandomState,
     buckets: Box<[Bucket]>,
@@ -289,6 +290,7 @@ pub struct Table {
 impl Default for Table {
     fn default() -> Self {
         Self {
+            lanes: Default::default(),
             next_ticket: AtomicU64::new(1),
             hash: RandomState::new(),
             buckets: (0..64).map(|_| Bucket::default()).collect(),
@@ -443,6 +445,11 @@ impl Table {
         let mut pending = 0;
         let n = s.wake(key, mask, count, |state, c| {
             state.ready.push_back(c);
+            // Keep the completion even if an admitted lane starts executing
+            // the waiter. Only the owner can retire its async registrations.
+            if let Some(lanes) = self.lanes.get() {
+                lanes.publish(c.ticket);
+            }
             pending += 1;
         });
         Some((n, pending))

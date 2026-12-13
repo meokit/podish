@@ -4,6 +4,7 @@ mod event;
 mod fd;
 mod file_lock;
 mod futex;
+mod lanes;
 mod pipe;
 mod registry;
 mod scheduler;
