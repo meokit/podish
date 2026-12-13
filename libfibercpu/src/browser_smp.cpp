@@ -114,6 +114,10 @@ EM_JS(void, ReportTemplates, (int index, unsigned lookups, unsigned local, unsig
                 ' template_local=' + local + ' template_peer=' + peer);
 });
 
+EM_JS(int, DecodeCacheEnabled, (), {
+    return globalThis.location?.href && new URL(globalThis.location.href).searchParams.get('decodeCache') === '1';
+});
+
 EM_JS(int, LocalModuleCacheEnabled, (), {
     return !globalThis.location?.href || new URL(globalThis.location.href).searchParams.get('moduleCache') !== '0';
 });
@@ -312,11 +316,7 @@ BrowserSmpPool* AArch64_CreateBrowserPool(int lanes) {
     auto* pool = new (std::nothrow) BrowserSmpPool;
     if (!pool) return nullptr;
     const bool local_cache = LocalModuleCacheEnabled() != 0;
-    if (EM_ASM_INT({
-            return globalThis.location
-                ?.href && new URL(globalThis.location.href).searchParams.get('decodeCache') == = '1';
-        }))
-        pool->templates.reset(new (std::nothrow) fiberish::aarch64::detail::BrowserDecodeCache);
+    if (DecodeCacheEnabled()) pool->templates.reset(new (std::nothrow) fiberish::aarch64::detail::BrowserDecodeCache);
     for (int i = 0; i < lanes; ++i) {
         auto& worker = pool->workers[i];
         worker.lane.pages = &pool->pages;

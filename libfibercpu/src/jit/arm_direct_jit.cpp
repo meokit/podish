@@ -126,8 +126,9 @@ void DetachWasmBlock(BasicBlock& block, uint16_t rearm_threshold) {
 #if FIBERCPU_BROWSER_SMP
 // Emscripten reuses the worker instance across pthread lifetimes. Reserve
 // its table range once, separately from the owner-only async batch slots.
+// clang-format off
 EM_JS(int, BrowserTableBase, (int count), {
-    var table = typeof wasmTable != = 'undefined' ? wasmTable : __indirect_function_table;
+    var table = typeof wasmTable !== 'undefined' ? wasmTable : __indirect_function_table;
     if (!globalThis.__fiberLaneTables) globalThis.__fiberLaneTables = new WeakMap();
     var tables = globalThis.__fiberLaneTables;
     if (!tables.has(table)) {
@@ -142,7 +143,6 @@ EM_JS(int, BrowserTableBase, (int count), {
 
 // Compare the complete emitted program, including helper indices and all
 // immediates. A remap at the same guest PC cannot alias a different program.
-// clang-format off
 EM_JS(int, InstallBrowserModule, (unsigned* pending, int slot, const uint8_t* ptr, int len), {
     var table = typeof wasmTable !== 'undefined' ? wasmTable : __indirect_function_table;
     try {

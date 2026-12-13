@@ -236,8 +236,10 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
 #endif
     run->options = std::move(options);
 #if FIBERCPU_BROWSER_BOOT_PROFILE
+    // clang-format off
     browser_cache_trace =
-        EM_ASM_INT({ return new URLSearchParams(globalThis.location.search).get('cacheTrace') == = '1'; });
+        EM_ASM_INT({ return new URLSearchParams(globalThis.location.search).get('cacheTrace') === '1'; });
+    // clang-format on
 #endif
     return run.release();
 }
