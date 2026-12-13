@@ -1,5 +1,6 @@
 #include "jit/arm_linked_block_cache.h"
 
+#include "browser_smp.h"
 #include "jit/arm_block_cache_format.h"
 #include "jit/arm_linked_block_key.h"
 #include "state.h"
@@ -90,12 +91,26 @@ struct LookupProbe {
     }
 };
 
-#define FIBERCPU_CACHED_STEP(word)                                                                          \
-    [[maybe_unused]] const auto step =                                                                      \
-        ExecuteBakedOps<false, 0, 0, word>(state, current A64_UTLB_ARGS, flags_cache A64_HANDLER_PIN_ARGS); \
-    if constexpr (IsBakedTransfer(DecodeFields(word).kind)) {                                               \
-        if (step.reason == Stop::Replay) [[unlikely]]                                                       \
-            A64_MEMORY_OP_GENERIC(current);                                                                 \
+// Linked handlers are common to solo runs and all workers. Select the
+// transfer mode from the current run, including after a direct page link.
+template <uint32_t word>
+A64_FORCE_INLINE StepResult ExecuteLinkedStep(State& state, const DecodedOp*& current A64_UTLB_REF_PARAMS,
+                                              uint32_t& flags_cache A64_HOT_PIN_REF) {
+#if FIBERCPU_AARCH64_SMP
+    if constexpr (IsBakedTransfer(DecodeFields(word).kind)) {
+        if (state.active_run->memory.shared_memory)
+            return ExecuteBakedOps<true, 0, 0, word>(state, current A64_UTLB_ARGS, flags_cache A64_HANDLER_PIN_ARGS);
+    }
+#endif
+    return ExecuteBakedOps<false, 0, 0, word>(state, current A64_UTLB_ARGS, flags_cache A64_HANDLER_PIN_ARGS);
+}
+
+#define FIBERCPU_CACHED_STEP(word)                                                               \
+    [[maybe_unused]] const auto step =                                                           \
+        ExecuteLinkedStep<word>(state, current A64_UTLB_ARGS, flags_cache A64_HANDLER_PIN_ARGS); \
+    if constexpr (IsBakedTransfer(DecodeFields(word).kind)) {                                    \
+        if (step.reason == Stop::Replay) [[unlikely]]                                            \
+            A64_MEMORY_OP_GENERIC(current);                                                      \
     }
 
 // A page recipe supplies an expected handler. The existing live-link check
@@ -141,7 +156,14 @@ bool LinkedBlockCacheEnabled() {
 }
 
 bool TryLinkedBlockCache(EmuState& state, BasicBlock& block) {
+#if FIBERCPU_BROWSER_SMP
+    auto* lane = browser_lane;
+    if (lane && !lane->linked_cache) return false;
+#endif
     if (!LinkedBlockCacheEnabled()) return false;
+#if FIBERCPU_BROWSER_SMP
+    if (lane) ++lane->linked_lookups;
+#endif
     const LookupProbe probe;
     const auto tag = block_recipe::LinkedBlockTag(block.Word(0), block.inst_count());
     if (!probe.Test<Word>([&] { return std::ranges::binary_search(linked_cache_tags, tag); })) return false;
@@ -163,6 +185,9 @@ bool TryLinkedBlockCache(EmuState& state, BasicBlock& block) {
         }))
         return false;
     block.EntryHandler() = linked_cache_entries[index];
+#if FIBERCPU_BROWSER_SMP
+    if (lane) ++lane->linked_installs;
+#endif
 #if FIBERCPU_AARCH64_HOT_PROFILE
     linked_recipes_seen.set(index);
 #endif

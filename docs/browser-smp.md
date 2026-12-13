@@ -56,6 +56,16 @@ Android 冷启动的核数对照与调度采样见[Android 13 启动分析](andr
 
 [内存与冷启动对照](android-smp-boot-profile.md#wasm32-解码槽压缩) 另测 Android 13。AArch64 离线块生成源码版本升至 3，已有训练数据可复用，旧的 C++ include 需要用新版 `fibercpu_block_cache` 重新生成。发布清单包含 8,000 个处理函数的新版校验值。
 
+### 启用 Android 8K 离线块的发布包
+
+[Android 双核启动与逐通道计数](android-smp-boot-profile.md#双核-worker-使用-8k-启动离线块) 验证实际安装。另用最终发布包运行 `compare.py --scale 4 --stress`，在两个平台执行相同 Linux Guest ELF。三轮共 21 个样本（每项每种核数），校验值一致，六项压力测试通过。下表为相对各自单核中位数的加速比，[原始样本](browser-smp-linked-benchmark.json) 包含 Guest 摘要和动态 JIT 统计。
+
+| 工作量 | Browser 双核 | Native 双核 | Browser 四核 | Native 四核 |
+| --- | ---: | ---: | ---: | ---: |
+| 整数计算 | 1.924× | 1.901× | 3.661× | 3.609× |
+| 缓冲区更新 | 1.903× | 1.805× | 3.694× | 3.499× |
+
+
 ## 短循环与 Worker 交接
 
 [Wasm 代码生成器](../libfibercpu/src/jit/arm_wasm_builder.cpp) 对 region 模式下首个分支跳回块首、最多 16 个解码操作的循环，分开生成首次迭代与重复迭代。首次按原指令顺序检查访存，后续在 Wasm 局部变量中保留寄存器，预算耗尽、离开循环或回退解释器时写回。并行执行时只在同一次调用内复用已检查且基址不变的固定偏移地址。所有共享读写仍逐次发出原子指令，地址变化、跨页、非对齐和缺页仍需检查或回退。Worker 交接前的自旋上限从 4,096 次提高到 16,384 次，以减少短轮次睡眠和唤醒，代价是可能占用更多宿主 CPU。长等待仍使用 Wasm wait/notify。
@@ -122,7 +132,8 @@ python3 -B Podish.Browser/scripts/audit_shared_browser.py "$OUT/wwwroot" --smp -
 - [托管调度器](../Fiberish.Core/Core/KernelScheduler.BrowserSmp.cs) 复用 Native 的任务选择、地址空间同步和退出处理。一个模拟器 Worker 执行通道 0，另有最多三个常驻 pthread。[启动配置](../Podish.Browser/native/browser-smp.targets) 使用带指纹的原生模块 URL，在运行时初始化时按 URL 的 vCPU 数预热 N−1 个 pthread Worker。Android 默认创建一个额外的 CPU Worker，单核不创建。无效参数回退到产品默认值。
 - 单 vCPU 直接执行普通时间片，不轮询并行轮次的停止标志。独占执行的 Wasm JIT 用普通访存，DMB 和 DSB 保留指令计数但不生成屏障。并行路径仍使用原子访存并交给解释器处理屏障。ISB 继续触发重新取指。
 - [执行池](../libfibercpu/src/browser_smp.cpp) 在发布工作及回收结果时用原子序列号交接。短暂自旋后使用 Wasm wait/notify。每通道每轮最多约 600 万条指令，每 16,384 条轮询停止标志和 IRQ 序列，每 32,768 条检查 2 ms 时间目标。单次编译或宿主调度可造成超时。收到服务请求后所有通道先退出，只有调度线程能进入托管代码。SVC 已推进 PC，缺页和需要串行化的原子指令保持原 PC，在调度线程重试一次。
-- [Wasm JIT](../libfibercpu/src/jit/arm_direct_jit.cpp) 按地址空间和执行通道隔离块缓存。每个 Worker 在自己的函数表上保留 1,024 个槽，同步安装热点块。清除映射、回收缓存和销毁线程池时解除块与槽的关联。并行路径不共享表索引，不使用单线程异步批量安装或离线链接块。Linux 使用 region，Android 沿用设备策略的 exact 配置。
+- [Wasm JIT](../libfibercpu/src/jit/arm_direct_jit.cpp) 按地址空间和执行通道隔离块缓存。每个 Worker 在自己的函数表上保留 1,024 个槽，同步安装热点块。清除映射、回收缓存和销毁线程池时解除块与槽的关联。并行路径不共享动态表索引，不使用单线程异步批量安装。Linux 使用 region，Android 沿用设备策略的 exact 配置。
+- [Android 启动离线块](../libfibercpu/src/jit/arm_linked_block_cache.cpp) 在构建时用 `--android-boot-block-cache` 链接 8,000 个处理函数。各通道独立检查可执行页、指令和解码槽布局，命中后直接写入本通道的块入口，不占用动态 JIT 槽。未命中时沿用热点编译。共享模式下的访存使用 `SharedFast`，探测失败后从当前指令进入通用访存路径。单核沿用 `Direct`。
 - [访存代码生成](../libfibercpu/src/jit/arm_wasm_builder.cpp) 校验 39 位地址、TLB、权限、对齐和整段页边界。并行快路径使用 1/2/4/8 字节 Wasm 原子操作，普通 128 位向量分段传输。慢路径处理非对齐和跨页访问。不满足对齐要求的原子操作交回调度线程。模式切换会清理不兼容的 TLB 标签。
 - [短轮次退避](../Fiberish.Core/Core/BrowserSmpBackoff.cs) 按每 8 次真实并行执行统计。若至少 5 次有服务请求且最长通道用时低于 100 µs，则在同一就绪队列上暂时独占执行。下次有多个可运行任务时检查时间，满 2 ms 或已跳过 32 次并行机会即重新尝试并行。独占时间片本身可能超过 2 ms。这个策略只在 Browser 的多 vCPU 调度器中调用。
 - AArch64 和 dual 发布均校验 38 个共享内存模块。SMP 的共享文件描述符表需要 `System.Collections.Immutable`。未启用 SMP 的清单仍为 37 项。dual 中 i386 只支持单核，启动 i386 镜像时使用 `?vcpus=1`。未验证 Android 完整启动、Firefox、Safari、托管并行系统调用或高争用应用的加速比。SMP 与 AArch64 热点分析构建互斥。

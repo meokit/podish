@@ -236,6 +236,26 @@ done
 python3 -B tests/browser/smp/test_cache_trace.py
 ```
 
+## 双核 Worker 使用 8K 启动离线块
+
+Android 13、Chrome 158.0.8127.108、2 vCPU。两次冷启动使用同一份带有 8,000 个离线块的 Wasm 和相同镜像（image.json SHA-256 为 `bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e`）。先开启再关闭 Worker 离线查找，两组均保留单核运行时的离线缓存和动态 JIT。[原始计数](android-smp-linked-boot.csv) 来自加入通道统计的构建，之后将计数位置移入缓存查找函数。
+
+| Worker 离线查找 | 首帧 s | 首次可见内容 s | 渲染进程 CPU s | 动态编译 | 动态槽淘汰 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 开 | 82.14 | 169.47 | 233.51 | 41,615 | 74,953 |
+| 关 | 94.65 | 176.38 | 245.32 | 64,279 | 131,292 |
+
+通道 0 安装 352,794 次，通道 1 安装 364,813 次，合计占 4,495,898 次查找的 15.96%。重建同一块会重复计数。此比例不能推算执行指令覆盖率。关闭时两个通道的查找和安装均为零。此次动态编译减少 35.3%，淘汰减少 42.9%，首次可见内容提前 6.91 秒。每组仅一次，接收量分别为 1.49 GB 和 1.21 GB，期间还有后台构建。可见内容不代表系统完成启动，耗时差还需重复测量。
+
+```sh
+python3 -B tests/browser/smp/run.py --root "$TC" --android-boot-block-cache
+python3 -B Podish.Browser/scripts/shared_toolchain.py --root "$TC" --jobs 8 publish --guest-arch aarch64 --android-boot-block-cache --out "$OUT/linked"
+python3 -B tests/browser/smp/android_boot.py "$OUT/linked/wwwroot" "$BROWSER_IMAGE" "$OUT/on" --vcpus 2 --check-worker-cache
+python3 -B tests/browser/smp/android_boot.py "$OUT/linked/wwwroot" "$BROWSER_IMAGE" "$OUT/off" --vcpus 2 --check-worker-cache --no-worker-block-cache
+```
+
+`--check-worker-cache` 要求出现可见内容并收到所有通道的统计。可用 `?smpProfile=1` 查看线程池退出时的 `linked_lookups` 和 `linked_installs`，加 `&workerBlockCache=0` 关闭 Worker 的查找。
+
 ## Native
 
 使用同一份 Andish ARM64 准备镜像和 ANGLE，`image.json` 的 SHA-256 为 `83a3a11c289869398d909fbcf35b981c3332a93044745608ada1625d689c4f61`。各次重新创建宿主目录及 SilkFS 数据卷。使用 Release CLI、AArch64 JIT、3m 预设。从启动 CLI 到 Guest init 实际执行 `sys.boot_completed=1` 对应的 action，每 0.2 秒轮询一次日志。Native 与 Browser 的镜像和终点不同，仅做平台内比较。

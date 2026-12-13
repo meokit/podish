@@ -19,6 +19,69 @@ constexpr uint64_t Code = 0x100000000, Data = 0x200000000;
 using Clock = std::chrono::steady_clock;
 
 #ifdef __EMSCRIPTEN__
+#ifdef TEST_ANDROID_BOOT_CACHE
+void TestLinkedWorkerBlocks() {
+    // Two actual Android boot recipes. Each lane must install each one,
+    // even at the same guest PC after replacing the executable mapping.
+    alignas(4096) std::array<uint32_t, 1024> store{0xf9000149, 0xd65f03c0}; // str x9, [x10]; ret
+    alignas(4096) std::array<uint32_t, 1024> load{0xf9400000, 0xd65f03c0};  // ldr x0, [x0]; ret
+    alignas(4096) std::array<uint64_t, 512> data{};
+    char error[256]{};
+    constexpr char options[] = "JitMode=region\0JitHotThreshold=1\0";
+    auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
+    assert(run);
+    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* stop = AArch64_CreateRoundStop();
+    BrowserSmpSlice slices[2]{{X86_CreateForRun(run)}, {X86_CreateForRun(run)}};
+    assert(pool && stop);
+    for (auto& slice : slices) {
+        assert(slice.state);
+        AArch64_Reset(slice.state);
+        assert(AArch64_MemMapHostPage(slice.state, Data, data.data(), 3 | 64));
+    }
+    for (auto* page : {store.data(), load.data()}) {
+        // A cold store can resume at RET after replay. Cache that separate
+        // entry first so only the two memory recipes count below.
+        for (auto& slice : slices) {
+            assert(AArch64_MemMapHostPage(slice.state, Code, page, 5));
+            AArch64_RegWrite(slice.state, 30, Code + 4);
+            AArch64_RegWrite(slice.state, 32, Code + 4);
+        }
+        AArch64_BeginBudgetRound(stop, 0);
+        assert(AArch64_RunBrowserRound(pool, slices, 2, 1, 0, stop));
+        const auto before = X86_GetLinkedBlockHitCount();
+        // First touch and then hot TLB hits. Read the other lane's word.
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            for (unsigned i = 0; i < 2; ++i) {
+                auto* cpu = slices[i].state;
+                AArch64_RegWrite(cpu, 0, Data + 8 * (1 - i));
+                AArch64_RegWrite(cpu, 9, 100 + pass + i);
+                AArch64_RegWrite(cpu, 10, Data + 8 * i);
+                AArch64_RegWrite(cpu, 30, Code);
+                AArch64_RegWrite(cpu, 32, Code);
+            }
+            AArch64_BeginBudgetRound(stop, 0);
+            assert(AArch64_RunBrowserRound(pool, slices, 2, 2, 0, stop));
+            for (unsigned i = 0; i < 2; ++i) {
+                assert(!slices[i].service && !slices[i].jit_installs);
+                if (page == store.data())
+                    assert(data[i] == 100 + pass + i);
+                else
+                    assert(AArch64_RegRead(slices[i].state, 0) == 104 - i);
+            }
+            assert(X86_GetLinkedBlockHitCount() == before + 2);
+        }
+        for (auto& slice : slices)
+            AArch64_MemUnmap(slice.state, Code, 4096);
+    }
+    AArch64_DestroyBrowserPool(pool);
+    AArch64_DestroyRoundStop(stop);
+    for (auto& slice : slices)
+        X86_Destroy(slice.state);
+    X86_DestroyRun(run);
+}
+#endif
+
 void TestWorkerClock() {
     // Compile exactly at the threshold, so only a subsequent execution
     // sets the reference bit. Then overflow an actual Worker table.
@@ -475,6 +538,9 @@ int main() {
     // Do not pre-fill the reused pthread's table before timing the kernels.
     TestWorkerClock();
     TestWorkerLoop();
+#ifdef TEST_ANDROID_BOOT_CACHE
+    TestLinkedWorkerBlocks();
+#endif
 #endif
     return 0;
 }

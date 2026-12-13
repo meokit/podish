@@ -6,6 +6,7 @@ import functools
 import hashlib
 import json
 from pathlib import Path
+import re
 import runpy
 import time
 from threading import Thread
@@ -18,7 +19,8 @@ display = runpy.run_path(str(HERE.parent / 'android-software-display.py'))
 ROOT = display['ROOT']
 
 
-def run(pw, site, image, out, cpus, timeout, cache_trace=False, module_cache=True, decode_cache=False, arena_reclaim=False):
+def run(pw, site, image, out, cpus, timeout, cache_trace=False, module_cache=True, decode_cache=False,
+        arena_reclaim=False, worker_block_cache=True):
     out.mkdir(parents=True)
     routes = display['StaticRoutes']([('/fixture/', image), ('/spec/android/', ROOT / 'spec/android'),
                                      ('/src/', ROOT / 'Podish.Browser/frontend/src'), ('/public/', site)])
@@ -49,7 +51,7 @@ def run(pw, site, image, out, cpus, timeout, cache_trace=False, module_cache=Tru
     config = dict(json.loads((ROOT / 'spec/android/device-v1.json').read_text())['defaults'],
                   imagePath='/fixture/image.json')
     native = next((site / '_framework').glob('dotnet.native.*.wasm'))
-    result = dict(vcpus=cpus, moduleCache=module_cache, decodeCache=decode_cache,
+    result = dict(vcpus=cpus, workerBlockCache=worker_block_cache, moduleCache=module_cache, decodeCache=decode_cache,
                   arenaReclaim=arena_reclaim, native=native.name, config=config, workers=[], smp=[], errors=[],
                   image=hashlib.sha256((image / 'image.json').read_bytes()).hexdigest(), samples=[])
     with Server(('127.0.0.1', 0), functools.partial(Handler, directory=str(site))) as server:
@@ -80,7 +82,8 @@ def run(pw, site, image, out, cpus, timeout, cache_trace=False, module_cache=Tru
             return {p['id']: p['cpuTime'] for p in cdp.send('SystemInfo.getProcessInfo')['processInfo']
                     if p['type'] == 'renderer'}
         try:
-            page.goto(f'{host}/probe?vcpus={cpus}&smpProfile=1&cacheTrace={int(cache_trace)}&moduleCache={int(module_cache)}&decodeCache={int(decode_cache)}&arenaReclaim={int(arena_reclaim)}')
+            page.goto(f'{host}/probe?vcpus={cpus}&smpProfile=1&cacheTrace={int(cache_trace)}&moduleCache={int(module_cache)}&decodeCache={int(decode_cache)}&arenaReclaim={int(arena_reclaim)}'
+                      f'&workerBlockCache={int(worker_block_cache)}')
             page.wait_for_function("typeof window.start==='function'")
             initial = cpu()
             started = time.monotonic()
@@ -128,6 +131,24 @@ def run(pw, site, image, out, cpus, timeout, cache_trace=False, module_cache=Tru
             (out / 'profile.json').write_text(json.dumps(result, indent=2) + '\n')
             browser.close()
             server.shutdown()
+    return result
+
+
+def check_worker_cache(result):
+    if not result.get('content') or result['errors'] or result.get('stopError'):
+        raise RuntimeError('Android boot or shutdown failed, see profile.json')
+    hits = Counter()
+    for line in result['smp']:
+        match = re.search(r'lane=(\d+) linked_lookups=(\d+) linked_installs=(\d+)', line)
+        if match:
+            lane, lookups, installs = map(int, match.groups())
+            if installs > lookups or (not result['workerBlockCache'] and lookups):
+                raise RuntimeError(f'Unexpected worker cache counters in {line}')
+            hits[lane] += installs
+    for lane in range(result['vcpus']):
+        if lane not in hits or (result['workerBlockCache'] and not hits[lane]):
+            raise RuntimeError(f'Missing worker cache evidence for lane {lane}')
+    print('Worker block installs', dict(hits))
 
 
 if __name__ == '__main__':
@@ -140,8 +161,14 @@ if __name__ == '__main__':
     parser.add_argument('--no-module-cache', action='store_true', help='Disable local module reuse for comparison')
     parser.add_argument('--decode-cache', action='store_true', help='Enable shared decode templates')
     parser.add_argument('--arena-reclaim', action='store_true', help='Reclaim individual AArch64 cache arenas')
+    parser.add_argument('--no-worker-block-cache', action='store_true', help='Disable linked blocks in SMP workers')
+    parser.add_argument('--check-worker-cache', action='store_true', help='Check every lane in a linked SMP build')
     parser.add_argument('--timeout', type=int, default=660)
     args = parser.parse_args()
+    if args.check_worker_cache and args.vcpus < 2:
+        parser.error('--check-worker-cache requires at least two vCPUs')
     with sync_playwright() as pw:
-        run(pw, args.site.resolve(), args.image.resolve(), args.out, args.vcpus, args.timeout, args.cache_trace,
-            not args.no_module_cache, args.decode_cache, args.arena_reclaim)
+        result = run(pw, args.site.resolve(), args.image.resolve(), args.out, args.vcpus, args.timeout, args.cache_trace,
+                     not args.no_module_cache, args.decode_cache, args.arena_reclaim, not args.no_worker_block_cache)
+    if args.check_worker_cache:
+        check_worker_cache(result)

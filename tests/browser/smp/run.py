@@ -17,10 +17,10 @@ from playwright.sync_api import sync_playwright
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 sys.path.insert(0, str(REPO / "Podish.Browser/scripts"))
-from shared_toolchain import Toolchain, require, run
+from shared_toolchain import Toolchain, prepare_android_boot_block_cache, require, run
 
 
-def build(work, tc, jobs):
+def build(work, tc, jobs, android_boot_cache=False):
     tc.verify()
     cache = work / "cache"
     shutil.copytree(tc.cache, cache, symlinks=True)
@@ -28,11 +28,17 @@ def build(work, tc, jobs):
     cpu = REPO / "libfibercpu"
     out = work / "build"
     toolchain = tc.emsdk / "emscripten/cmake/Modules/Platform/Emscripten.cmake"
+    cxx_flags = "-pthread"
+    extra = []
+    if android_boot_cache:
+        linked = prepare_android_boot_block_cache(jobs)
+        extra.append(f"-DFIBERCPU_LINKED_BLOCK_CACHE_FILE={linked}")
+        cxx_flags += " -DTEST_ANDROID_BOOT_CACHE"
     run("cmake", "-S", cpu, "-B", out, "-G", "Ninja", f"-DCMAKE_TOOLCHAIN_FILE={toolchain}",
-        "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_FLAGS=-pthread", "-DCMAKE_CXX_FLAGS=-pthread",
+        "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_FLAGS=-pthread", f"-DCMAKE_CXX_FLAGS={cxx_flags}",
         "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY", "-DFIBERCPU_BUILD_STATIC=ON",
         "-DFIBERCPU_GUEST_I386=OFF", "-DFIBERCPU_AARCH64_SMP=ON", "-DFIBERCPU_BAKING_PRESET=1.5m",
-        "-DFIBERCPU_ENABLE_AARCH64_WASM_JIT=ON", "-DFIBERCPU_TEST_BROWSER_SMP=ON", cwd=work, env=env)
+        "-DFIBERCPU_ENABLE_AARCH64_WASM_JIT=ON", "-DFIBERCPU_TEST_BROWSER_SMP=ON", *extra, cwd=work, env=env)
     run("cmake", "--build", out, "--parallel", jobs, "--target", "smp_probe", cwd=work, env=env)
 
     app = work / "app"
@@ -114,6 +120,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="Verified shared browser toolchain")
     parser.add_argument("--decode-cache", action="store_true", help="Exercise shared decode templates")
+    parser.add_argument("--android-boot-block-cache", action="store_true", help="Test linked Android boot recipes")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--repeat", type=int, default=1, help="Independent Chrome launches using the same build")
     parser.add_argument("--out", type=Path, help="CSV with raw probe times in milliseconds")
@@ -122,7 +129,7 @@ if __name__ == "__main__":
         parser.error("--repeat must be positive")
     with tempfile.TemporaryDirectory(prefix="podish-smp-") as tmp:
         work = Path(tmp).resolve()
-        build(work, Toolchain(args.root), args.jobs)
+        build(work, Toolchain(args.root), args.jobs, args.android_boot_block_cache)
         launches = [check(work / "publish/wwwroot", args.decode_cache) for _ in range(args.repeat)]
     if args.out:
         with args.out.open("w", newline="") as output:

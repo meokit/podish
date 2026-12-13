@@ -47,6 +47,8 @@ struct BrowserLane {
     bool Expired() const;
     unsigned* pending = nullptr;
     bool local_module_cache = true;
+    bool linked_cache = true;
+    unsigned linked_lookups = 0, linked_installs = 0;
     int index = 0;
     int lanes = 0;
     std::array<aarch64::detail::BasicBlock*, 1024> slots{};

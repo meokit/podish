@@ -395,6 +395,9 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #if !FIBERCPU_AARCH64_WASM_JIT
     memory.retain_region_context = flat && ArmDirectRegionEnabled(engine);
 #endif
+#if FIBERCPU_AARCH64_SMP && FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
+    memory.shared_memory = shared_memory;
+#endif
     memory.track_jit_entries = jit_enabled;
 #if FIBERCPU_AARCH64_BLOCK_CACHE_PROFILE
     memory.track_jit_entries |= can_jit_memory && options && options->profile;

@@ -114,6 +114,17 @@ EM_JS(void, ReportTemplates, (int index, unsigned lookups, unsigned local, unsig
                 ' template_local=' + local + ' template_peer=' + peer);
 });
 
+#if FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
+EM_JS(int, WorkerBlockCacheEnabled, (), {
+    return !globalThis.location?.href || new URL(globalThis.location.href).searchParams.get('workerBlockCache') !== '0';
+});
+
+EM_JS(void, ReportLinkedCache, (int index, unsigned lookups, unsigned installs), {
+    if (globalThis.location?.href && new URL(globalThis.location.href).searchParams.get('smpProfile') === '1')
+        console.log('[browser-smp] lane=' + index + ' linked_lookups=' + lookups + ' linked_installs=' + installs);
+});
+#endif
+
 EM_JS(int, DecodeCacheEnabled, (), {
     return globalThis.location?.href && new URL(globalThis.location.href).searchParams.get('decodeCache') === '1';
 });
@@ -325,6 +336,9 @@ BrowserSmpPool* AArch64_CreateBrowserPool(int lanes) {
         worker.lane.lanes = lanes;
         worker.lane.pending = pool->pending;
         worker.lane.local_module_cache = local_cache;
+#if FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
+        worker.lane.linked_cache = WorkerBlockCacheEnabled();
+#endif
         if (!i) {
             OpenModuleChannel(pool->pending, 0, lanes, local_cache);
             continue;
@@ -355,6 +369,12 @@ void AArch64_DestroyBrowserPool(BrowserSmpPool* pool) {
     for (int i = 0; i < pool->started; ++i) pool->workers[i].lane.Retire();
 #if FIBERCPU_BROWSER_BOOT_PROFILE
     fiberish::FlushCacheTrace();
+#endif
+#if FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
+    for (int i = 0; i < pool->started; ++i) {
+        const auto& lane = pool->workers[i].lane;
+        ReportLinkedCache(i, lane.linked_lookups, lane.linked_installs);
+    }
 #endif
     if (pool->templates) {
         for (int i = 0; i < pool->started; ++i) {

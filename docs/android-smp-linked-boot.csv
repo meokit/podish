@@ -1,0 +1,3 @@
+mode,wasm,first_frame_s,content_s,renderer_cpu_s,received_bytes,requests,lane0_lookups,lane0_installs,lane1_lookups,lane1_installs,repeated,migrations,compiles,peer_reuses,local_reuses,evictions,solo_dispatches
+on,dotnet.native.p349lyrbpu.wasm,82.14,169.47,233.51,1491813050,9850,2185503,352794,2310395,364813,752678,70629,41615,13445,26800,74953,138003
+off,dotnet.native.p349lyrbpu.wasm,94.65,176.38,245.32,1205747098,7607,0,0,0,0,812097,75767,64279,20072,53031,131292,127342

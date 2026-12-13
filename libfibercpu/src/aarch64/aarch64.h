@@ -93,6 +93,9 @@ struct Memory {
     void (*observe_hot_block)(void*, detail::BasicBlock&) = nullptr;
     bool retain_region_context = false;
     bool track_jit_entries = false;
+#if FIBERCPU_AARCH64_SMP && FIBERCPU_AARCH64_WASM_JIT
+    bool shared_memory = false;
+#endif
 #if !FIBERCPU_AARCH64_WASM_JIT
     std::atomic<uint8_t>* jit_references = nullptr;
 #endif

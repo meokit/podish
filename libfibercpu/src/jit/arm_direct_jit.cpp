@@ -1278,10 +1278,7 @@ void InitializeArmDirectBlock(EmuState& engine, ArmBlock& block) {
 #endif
     if (!ArmDirectJitEnabled(engine)) return;
 #if FIBERCPU_AARCH64_LINKED_BLOCK_CACHE
-#if FIBERCPU_BROWSER_SMP
-    if (!browser_lane)
-#endif
-        if (aarch64::detail::TryLinkedBlockCache(engine, block)) return;
+    if (aarch64::detail::TryLinkedBlockCache(engine, block)) return;
 #endif
 #if !FIBERCPU_AARCH64_WASM_JIT
     const auto& pool = engine.mmu.code_cache().run_options->native_jit;
