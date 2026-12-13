@@ -1584,6 +1584,306 @@ void CheckAsyncForwardJoin(bool region) {
     X86_Destroy(state);
     X86_DestroyRun(run);
 }
+
+void CheckNativeJitAtomicsAndBarriers(EmuState* state) {
+    constexpr uint64_t LowData = 0x2000'0000;
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{}, data{};
+    assert(AArch64_MemMapHostPage(state, Data, data.data(), 3));
+    AArch64_MemUnmap(state, Data, PageBytes);
+    assert(AArch64_MemMapHostPage(state, LowData, data.data(), 3));
+
+    const auto run_block = [&](const auto& words, uint64_t budget) {
+        std::memset(code.data(), 0, PageBytes);
+        Put(code.data(), words);
+        assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+        // Execute multiple passes: decode, trigger JIT compilation, and run compiled native code.
+        for (int pass = 0; pass < 4; ++pass) {
+            Run(state, Pc, budget);
+            assert(X86_GetFaultVector(state) == -1);
+        }
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI) &&                   \
+    !FIBERCPU_AARCH64_MICRO_TLB && FIBERCPU_AARCH64_PIN_COUNT >= 2 && FIBERCPU_AARCH64_PIN_COUNT <= 3
+        const auto* block = Lookup(state, Pc, code.data());
+        assert(block && block->header.entry != block->FirstOp()->handler);
+#endif
+        AArch64_MemUnmap(state, Pc, PageBytes);
+    };
+
+    // 1. Barriers, hints, CLREX, LDAR*, LDAPR*, STLR* (8/16/32/64-bit) with NZCV preservation.
+    {
+        const std::array words{
+            0xd5033bbfu, // dmb ish
+            0xd50339bfu, // dmb ishld
+            0xd5033abfu, // dmb ishst
+            0xd5033b9fu, // dsb ish
+            0xd503203fu, // yield
+            0xd5033f5fu, // clrex
+            0xc89ffc61u, // stlr x1, [x3]
+            0xc8dffc62u, // ldar x2, [x3]
+            0xf8bfc064u, // ldapr x4, [x3]
+            0x889ffc65u, // stlr w5, [x3]
+            0x88dffc66u, // ldar w6, [x3]
+            0x489ffc67u, // stlrh w7, [x3]
+            0x48dffc68u, // ldarh w8, [x3]
+            0x089ffc69u, // stlrb w9, [x3]
+            0x08dffc6au, // ldarb w10, [x3]
+            0x38bfc06bu, // ldaprb w11, [x3]
+            0x14000000u, // b .
+        };
+        AArch64_RegWrite(state, 1, 0x1122334455667788ULL);
+        AArch64_RegWrite(state, 3, LowData);
+        AArch64_RegWrite(state, 5, 0xdeadbeefcafebabeULL);
+        AArch64_RegWrite(state, 7, 0xffff1234ULL);
+        AArch64_RegWrite(state, 9, 0xffffff5aULL);
+        state->arm->nzcv = Negative | Carry;
+        run_block(words, words.size());
+        assert(AArch64_RegRead(state, 2) == 0x1122334455667788ULL);
+        assert(AArch64_RegRead(state, 4) == 0x1122334455667788ULL);
+        assert(AArch64_RegRead(state, 6) == 0xcafebabeULL);
+        assert(AArch64_RegRead(state, 8) == 0x1234ULL);
+        assert(AArch64_RegRead(state, 10) == 0x5aULL);
+        assert(AArch64_RegRead(state, 11) == 0x5aULL);
+        assert(state->arm->nzcv == (Negative | Carry));
+    }
+
+    // 2. CAS* (8/16/32/64-bit, match/mismatch, rm==rn, rm==rd, rm==31) + NZCV preservation.
+    {
+        const std::array words{
+            0xc8e0fc61u, // casal x0, x1, [x3]
+            0x88e47c65u, // casa w4, w5, [x3]
+            0x48a6fc67u, // caslh w6, w7, [x3]
+            0x08a87c69u, // casb w8, w9, [x3]
+            0xc8fffc6au, // casal xzr, x10, [x3]
+            0x14000000u, // b .
+        };
+        std::memset(code.data(), 0, PageBytes);
+        Put(code.data(), words);
+        assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+        for (int pass = 0; pass < 4; ++pass) {
+            uint64_t val = 0x1122334455667788ULL;
+            std::memcpy(data.data(), &val, sizeof(val));
+            AArch64_RegWrite(state, 3, LowData);
+            AArch64_RegWrite(state, 0, val); // match -> store x1
+            AArch64_RegWrite(state, 1, 0xaabbccdd12345678ULL);
+            AArch64_RegWrite(state, 4, 0x99999999ULL); // mismatch -> reads 0x12345678
+            AArch64_RegWrite(state, 5, 0x00000001ULL);
+            AArch64_RegWrite(state, 6, 0x5678ULL); // match low16 -> store 0x9abc
+            AArch64_RegWrite(state, 7, 0xffff9abcULL);
+            AArch64_RegWrite(state, 8, 0xbcULL); // match low8 -> store 0xef
+            AArch64_RegWrite(state, 9, 0xffffffefULL);
+            AArch64_RegWrite(state, 10, 0x7777777777777777ULL); // expected=0 mismatch
+            state->arm->nzcv = Zero | Overflow;
+            Run(state, Pc, words.size());
+            assert(X86_GetFaultVector(state) == -1);
+            assert(AArch64_RegRead(state, 0) == 0x1122334455667788ULL);
+            assert(AArch64_RegRead(state, 4) == 0x12345678ULL);
+            assert(AArch64_RegRead(state, 6) == 0x5678ULL);
+            assert(AArch64_RegRead(state, 8) == 0xbcULL);
+            std::memcpy(&val, data.data(), sizeof(val));
+            assert(val == 0xaabbccdd12349aefULL);
+            assert(state->arm->nzcv == (Zero | Overflow));
+        }
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI) &&                   \
+    !FIBERCPU_AARCH64_MICRO_TLB && FIBERCPU_AARCH64_PIN_COUNT >= 2 && FIBERCPU_AARCH64_PIN_COUNT <= 3
+        const auto* block = Lookup(state, Pc, code.data());
+        assert(block && block->header.entry != block->FirstOp()->handler);
+#endif
+        AArch64_MemUnmap(state, Pc, PageBytes);
+    }
+
+    // 3. CAS aliasing (rm == rn, rm == rd) and all 9 LoadStoreAtomic ops + rd==31 (STADDL) + rd==rm + rd==rn.
+    {
+        std::memset(code.data(), 0, PageBytes);
+        Put(code.data(), std::array{
+                             0xc8e3fc61u, // casal x3, x1, [x3]
+                             0xaa0403e3u, // mov x3, x4
+                             0xf8e10061u, // ldaddal x1, x1, [x3] (rd == rm)
+                             0xf861007fu, // staddl x1, [x3] (rd == 31)
+                             0xf8e50063u, // ldaddal x5, x3, [x3] (rd == rn)
+                             0x14000000u,
+                         });
+        assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+        for (int pass = 0; pass < 4; ++pass) {
+            uint64_t val = LowData;
+            std::memcpy(data.data(), &val, sizeof(val));
+            AArch64_RegWrite(state, 3, LowData);
+            AArch64_RegWrite(state, 4, LowData);
+            AArch64_RegWrite(state, 1, 10);
+            AArch64_RegWrite(state, 5, 7);
+            Run(state, Pc, 6);
+            assert(X86_GetFaultVector(state) == -1);
+            assert(AArch64_RegRead(state, 1) == 10); // old value before ldaddal x1,x1 was 10; mem became 20
+            // staddl added 10 -> mem became 30; ldaddal x5, x3 returned 30 -> mem became 37
+            assert(AArch64_RegRead(state, 3) == 30);
+            std::memcpy(&val, data.data(), sizeof(val));
+            assert(val == 37);
+        }
+        AArch64_MemUnmap(state, Pc, PageBytes);
+    }
+
+    {
+        const std::array words{
+            0xb8e10062u, // ldaddal w1, w2, [x3]  (10 + 5 = 15, old=10)
+            0xb8e41065u, // ldclral w4, w5, [x3]  (15 & ~3 = 12, old=15)
+            0xb8e62067u, // ldeoral w6, w7, [x3]  (12 ^ 6 = 10, old=12)
+            0xb8e83069u, // ldsetal w8, w9, [x3]  (10 | 0x80000000 = -2147483638, old=10)
+            0xb8ea406bu, // ldsmaxal w10, w11, [x3] (max(signed -2147483638, -5) = -5)
+            0xb8ec506du, // ldsminal w12, w13, [x3] (min(signed -5, -20) = -20)
+            0xb8ee606fu, // ldumaxal w14, w15, [x3] (max(u32 -20, 100) = u32(-20))
+            0xb8e07061u, // lduminal w0, w1, [x3]   (min(u32(-20), 42) = 42)
+            0xb8e28064u, // swpal w2, w4, [x3]      (swap 10 -> mem=10, old=42)
+            0x14000000u,
+        };
+        std::memset(code.data(), 0, PageBytes);
+        Put(code.data(), words);
+        assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+        for (int pass = 0; pass < 4; ++pass) {
+            uint32_t val = 10;
+            std::memcpy(data.data(), &val, sizeof(val));
+            AArch64_RegWrite(state, 3, LowData);
+            AArch64_RegWrite(state, 1, 5);
+            AArch64_RegWrite(state, 4, 3);
+            AArch64_RegWrite(state, 6, 6);
+            AArch64_RegWrite(state, 8, 0x80000000u);
+            AArch64_RegWrite(state, 10, static_cast<uint32_t>(-5));
+            AArch64_RegWrite(state, 12, static_cast<uint32_t>(-20));
+            AArch64_RegWrite(state, 14, 100);
+            AArch64_RegWrite(state, 0, 42);
+            Run(state, Pc, words.size());
+            assert(X86_GetFaultVector(state) == -1);
+            assert(AArch64_RegRead(state, 2) == 10);
+            assert(AArch64_RegRead(state, 5) == 15);
+            assert(AArch64_RegRead(state, 7) == 12);
+            assert(AArch64_RegRead(state, 9) == 10);
+            assert(AArch64_RegRead(state, 11) == 0x8000000au);
+            assert(AArch64_RegRead(state, 13) == static_cast<uint32_t>(-5));
+            assert(AArch64_RegRead(state, 15) == static_cast<uint32_t>(-20));
+            assert(AArch64_RegRead(state, 1) == static_cast<uint32_t>(-20));
+            assert(AArch64_RegRead(state, 4) == 42);
+            std::memcpy(&val, data.data(), sizeof(val));
+            assert(val == 10);
+        }
+        AArch64_MemUnmap(state, Pc, PageBytes);
+    }
+
+    // 4. Native JIT LL/SC: matched success, contended value mismatch, unmatched bailout, and NZCV preservation.
+    {
+        const std::array words{
+            0xc85ffc64u, // ldaxr x4, [x3]
+            0xc8057c61u, // stxr w5, x1, [x3]
+            0x085ffc66u, // ldaxrb w6, [x3]
+            0x0807fc62u, // stlxrb w7, w2, [x3]
+            0x14000000u,
+        };
+        std::memset(code.data(), 0, PageBytes);
+        Put(code.data(), words);
+        assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+        for (int pass = 0; pass < 4; ++pass) {
+            uint64_t val = 0x1020304050607080ULL;
+            std::memcpy(data.data(), &val, sizeof(val));
+            AArch64_RegWrite(state, 3, LowData);
+            AArch64_RegWrite(state, 1, 0x0102030405060708ULL);
+            AArch64_RegWrite(state, 2, 0xab);
+            state->arm->nzcv = Negative | Zero | Carry | Overflow;
+            Run(state, Pc, words.size());
+            assert(X86_GetFaultVector(state) == -1);
+            assert(AArch64_RegRead(state, 4) == 0x1020304050607080ULL);
+            assert(AArch64_RegRead(state, 5) == 0);
+            assert(AArch64_RegRead(state, 6) == 0x08);
+            assert(AArch64_RegRead(state, 7) == 0);
+            assert(state->arm->nzcv == (Negative | Zero | Carry | Overflow));
+            std::memcpy(&val, data.data(), sizeof(val));
+            assert(val == 0x01020304050607abULL);
+        }
+        // Contended failure: change memory between ldaxr and stxr (running in 2 steps).
+        uint64_t val = 100;
+        std::memcpy(data.data(), &val, sizeof(val));
+        AArch64_RegWrite(state, 3, LowData);
+        AArch64_RegWrite(state, 1, 200);
+        AArch64_RegWrite(state, 5, 99);
+        state->arm->nzcv = Carry;
+        Run(state, Pc, 1); // ldaxr
+        assert(AArch64_RegRead(state, 4) == 100);
+        val = 101;
+        std::memcpy(data.data(), &val, sizeof(val));
+        Run(state, Pc + 4, 1); // stxr sees 101 != 100 -> status=1, mem stays 101, NZCV preserved
+        assert(AArch64_RegRead(state, 5) == 1);
+        assert(state->arm->nzcv == Carry);
+        std::memcpy(&val, data.data(), sizeof(val));
+        assert(val == 101);
+        // Unmatched stxr (no active monitor) returns 1 without faulting even on read-only page.
+        AArch64_MemProtect(state, LowData, PageBytes, 1);
+        AArch64_RegWrite(state, 5, 99);
+        Run(state, Pc + 4, 1);
+        assert(X86_GetFaultVector(state) == -1 && AArch64_RegRead(state, 5) == 1);
+        AArch64_MemProtect(state, LowData, PageBytes, 3);
+        AArch64_MemUnmap(state, Pc, PageBytes);
+    }
+
+    // 5. Permission & alignment faults from compiled JIT code, plus exclusive monitor clearing on STLR/CAS/LDADD.
+    {
+        const std::array words{
+            0xc8e0fc61u, // casal x0, x1, [x3]
+            0x14000000u,
+        };
+        std::memset(code.data(), 0, PageBytes);
+        Put(code.data(), words);
+        assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+        AArch64_RegWrite(state, 3, LowData);
+        for (int pass = 0; pass < 4; ++pass) {
+            Run(state, Pc, words.size());
+            assert(X86_GetFaultVector(state) == -1);
+        }
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI) &&                   \
+    !FIBERCPU_AARCH64_MICRO_TLB && FIBERCPU_AARCH64_PIN_COUNT >= 2 && FIBERCPU_AARCH64_PIN_COUNT <= 3
+        const auto* block = Lookup(state, Pc, code.data());
+        assert(block && block->header.entry != block->FirstOp()->handler);
+#endif
+        // Switch LowData to write-only (2): CAS requires Read+Write, so must fault!
+        AArch64_MemProtect(state, LowData, PageBytes, 2);
+        Run(state, Pc, words.size());
+        assert(X86_GetFaultVector(state) == 14 && AArch64_GetFaultAddress(state) == LowData);
+        // Switch LowData to read-only (1): CAS must fault!
+        AArch64_MemProtect(state, LowData, PageBytes, 1);
+        Run(state, Pc, words.size());
+        assert(X86_GetFaultVector(state) == 14 && AArch64_GetFaultAddress(state) == LowData);
+        AArch64_MemProtect(state, LowData, PageBytes, 3);
+        // Unaligned 64-bit CAS must fault (Stop::Alignment -> vector 11)!
+        AArch64_RegWrite(state, 3, LowData + 4);
+        Run(state, Pc, words.size());
+        assert(X86_GetFaultVector(state) == 11 && AArch64_GetFaultAddress(state) == LowData + 4);
+        AArch64_MemUnmap(state, Pc, PageBytes);
+    }
+
+    // 6. Overlapping STLR clears an active exclusive monitor even when storing the identical value.
+    {
+        const std::array words{
+            0xc85ffc64u, // ldaxr x4, [x3]
+            0xc89ffc64u, // stlr x4, [x3] (same value, must still clear overlapping monitor!)
+            0xc8057c61u, // stxr w5, x1, [x3] (must fail with status=1!)
+            0x14000000u,
+        };
+        std::memset(code.data(), 0, PageBytes);
+        Put(code.data(), words);
+        assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+        for (int pass = 0; pass < 4; ++pass) {
+            uint64_t val = 55;
+            std::memcpy(data.data(), &val, sizeof(val));
+            AArch64_RegWrite(state, 3, LowData);
+            AArch64_RegWrite(state, 1, 99);
+            AArch64_RegWrite(state, 5, 42);
+            Run(state, Pc, words.size());
+            assert(X86_GetFaultVector(state) == -1);
+            assert(AArch64_RegRead(state, 4) == 55);
+            assert(AArch64_RegRead(state, 5) == 1);
+            std::memcpy(&val, data.data(), sizeof(val));
+            assert(val == 55);
+        }
+        AArch64_MemUnmap(state, Pc, PageBytes);
+    }
+
+    AArch64_MemUnmap(state, LowData, PageBytes);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1623,6 +1923,7 @@ int main(int argc, char** argv) {
     CheckCompactSlots(state);
     CheckRegisterAndRefetch(state);
     CheckAtomicAndSystemFallback(state);
+    CheckNativeJitAtomicsAndBarriers(state);
     CheckVectorStructureFallback(state);
     CheckIndexedSaturatingMultiplyFallback(state);
     CheckThreeSameSaturatingMultiplyFallback(state);

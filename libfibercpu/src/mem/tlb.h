@@ -281,7 +281,9 @@ public:
         if (writable) write_tlb[index] = entry;
 #if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
         if (arm_flat) {
-            const bool usable = data_tag == tag || (arm_flat->shared_native && data_tag == (tag | ArmSharedAccessBit));
+            const bool aligned_host = (reinterpret_cast<uintptr_t>(host_page) & 15) == 0;
+            const bool usable = aligned_host && (data_tag == tag ||
+                                                 (arm_flat->shared_native && data_tag == (tag | ArmSharedAccessBit)));
             arm_flat->Fill(tag, addend, readable && usable, writable && usable);
         }
 #endif

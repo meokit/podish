@@ -1034,6 +1034,143 @@ void TestSharedResidentFileFaultInstall(std::string_view jit_mode = {}) {
     }
 }
 
+void TestExclusiveLockOrderingOnAba(const char* jit_mode = nullptr, bool pair = false) {
+    constexpr uint64_t LowCode = 0x0010'0000;
+    constexpr uint64_t LowData = 0x0020'0000;
+    constexpr uint64_t Iterations = 250'000;
+    constexpr std::array scalar_program{
+        0x885ffc60u, // lock_loop: ldaxr w0, [x3]
+        0x35ffffe0u, //            cbnz w0, lock_loop
+        0x9240098eu, //            and x14, x12, #7
+        0xaa0d01ceu, //            orr x14, x14, x13
+        0xb500008eu, //            cbnz x14, do_stxr
+        0xd280018fu, //            mov x15, #12
+        0xf10005efu, // delay:     subs x15, x15, #1
+        0x54ffffe1u, //            b.ne delay
+        0x88117c61u, // do_stxr:   stxr w17, w1, [x3]
+        0x35fffef1u, //            cbnz w17, lock_loop
+        0xf9402068u, //            ldr x8, [x3, #0x40]
+        0xf9404069u, //            ldr x9, [x3, #0x80]
+        0xeb09011fu, //            cmp x8, x9
+        0x54000080u, //            b.eq same
+        0xf940606au, //            ldr x10, [x3, #0xc0]
+        0x9100054au, //            add x10, x10, #1
+        0xf900606au, //            str x10, [x3, #0xc0]
+        0x91000508u, // same:      add x8, x8, #1
+        0xf9002068u, //            str x8, [x3, #0x40]
+        0xf9004068u, //            str x8, [x3, #0x80]
+        0x885f7c60u, // unlock:    ldxr w0, [x3]
+        0x51000410u, //            sub w16, w0, #1
+        0x8811fc70u, //            stlxr w17, w16, [x3]
+        0x35ffffb1u, //            cbnz w17, unlock
+        0xf100058cu, //            subs x12, x12, #1
+        0x54fffce1u, //            b.ne lock_loop
+        0xd4200000u, //            brk #0
+    };
+    constexpr std::array pair_program{
+        0xc87f8860u, // lock_loop: ldaxp x0, x2, [x3]
+        0xaa020000u, //            orr x0, x0, x2
+        0xb5ffffc0u, //            cbnz x0, lock_loop
+        0x9240098eu, //            and x14, x12, #7
+        0xaa0d01ceu, //            orr x14, x14, x13
+        0xb500008eu, //            cbnz x14, do_stxp
+        0xd280018fu, //            mov x15, #12
+        0xf10005efu, // delay:     subs x15, x15, #1
+        0x54ffffe1u, //            b.ne delay
+        0xc8310461u, // do_stxp:   stxp w17, x1, x1, [x3]
+        0x35fffed1u, //            cbnz w17, lock_loop
+        0xf9402068u, //            ldr x8, [x3, #0x40]
+        0xf9404069u, //            ldr x9, [x3, #0x80]
+        0xeb09011fu, //            cmp x8, x9
+        0x54000080u, //            b.eq same
+        0xf940606au, //            ldr x10, [x3, #0xc0]
+        0x9100054au, //            add x10, x10, #1
+        0xf900606au, //            str x10, [x3, #0xc0]
+        0x91000508u, // same:      add x8, x8, #1
+        0xf9002068u, //            str x8, [x3, #0x40]
+        0xf9004068u, //            str x8, [x3, #0x80]
+        0xc87f0860u, // unlock:    ldxp x0, x2, [x3]
+        0xd1000410u, //            sub x16, x0, #1
+        0xc831c070u, //            stlxp w17, x16, x16, [x3]
+        0x35ffffb1u, //            cbnz w17, unlock
+        0xf100058cu, //            subs x12, x12, #1
+        0x54fffcc1u, //            b.ne lock_loop
+        0xd4200000u, //            brk #0
+    };
+    const auto program_count = pair ? pair_program.size() : scalar_program.size();
+    alignas(PageSize) std::array<uint32_t, PageSize / 4> code{};
+    if (pair)
+        std::memcpy(code.data(), pair_program.data(), sizeof pair_program);
+    else
+        std::memcpy(code.data(), scalar_program.data(), sizeof scalar_program);
+    alignas(PageSize) std::array<uint64_t, PageSize / 8> backing{};
+
+    using namespace std::string_view_literals;
+    auto* jit_run = static_cast<X86_RunContext*>(nullptr);
+    if (jit_mode) {
+        const auto config = "JitMode=exact\0JitHotThreshold=16\0JitWorkers=0\0"sv;
+        char error[256]{};
+        jit_run = X86_CreateRun(config.data(), config.size(), error, sizeof(error));
+        assert(jit_run);
+    }
+
+    auto* first = jit_run ? X86_CreateForRun(jit_run) : X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    auto* second = jit_run ? X86_CreateForRun(jit_run) : X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    assert(first && second);
+    AArch64_Reset(first);
+    AArch64_Reset(second);
+    assert(AArch64_MemMapHostPage(first, LowCode, code.data(), 5 | 64));
+    assert(AArch64_MemMapHostPage(first, LowData, backing.data(), 3 | 64));
+    auto* mmu = X86_EngineGetMmu(first);
+    assert(mmu && X86_EngineAttachMmu(second, mmu));
+    X86_MmuRelease(mmu);
+
+    for (unsigned id = 0; id < 2; ++id) {
+        auto* engine = id == 0 ? first : second;
+        AArch64_RegWrite(engine, 1, 1);
+        AArch64_RegWrite(engine, 3, LowData);
+        AArch64_RegWrite(engine, 12, Iterations);
+        AArch64_RegWrite(engine, 13, id);
+        AArch64_RegWrite(engine, 32, LowCode);
+    }
+
+    const uint64_t end_pc = LowCode + (program_count - 1) * sizeof(uint32_t);
+    assert(AArch64_PrepareParallelCodeCache(first, 2, 0) == 0);
+    std::barrier start(2);
+    auto run = [&](EmuState* engine, int lane) {
+        start.arrive_and_wait();
+        while (true) {
+            assert(AArch64_RunSliceOnVirtualCpu(engine, 500'000, 0, lane, 2, 0));
+            const int fault = X86_GetFaultVector(engine);
+            if (fault == 3 && AArch64_RegRead(engine, 32) == end_pc)
+                break;
+            assert(fault == -1);
+        }
+        assert(AArch64_RegRead(engine, 12) == 0);
+    };
+    std::thread worker(run, second, 1);
+    run(first, 0);
+    worker.join();
+
+    const uint64_t a = backing[64 / 8];
+    const uint64_t b = backing[128 / 8];
+    const uint64_t violations = backing[192 / 8];
+    if (a != 2 * Iterations || b != 2 * Iterations || violations != 0) {
+        std::fprintf(stderr, "LL/SC ABA ordering violation (%s): a=%llu b=%llu expected=%llu violations=%llu\n",
+                     jit_mode ? jit_mode : "off", static_cast<unsigned long long>(a),
+                     static_cast<unsigned long long>(b), static_cast<unsigned long long>(2 * Iterations),
+                     static_cast<unsigned long long>(violations));
+    }
+    assert(a == 2 * Iterations);
+    assert(b == 2 * Iterations);
+    assert(violations == 0);
+
+    X86_Destroy(second);
+    X86_Destroy(first);
+    if (jit_run)
+        X86_DestroyRun(jit_run);
+}
+
 #if FIBERCPU_GUEST_I386
 void TestMixedBackingConflict() {
     alignas(PageSize) std::array<uint8_t, 2 * PageSize> shared{};
@@ -1064,6 +1201,94 @@ void TestMixedBackingConflict() {
 }
 #endif
 
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+void TestJitLseContendedAtomics() {
+    constexpr uint64_t LowCode = 0x1000'0000;
+    constexpr uint64_t LowData = 0x2000'0000;
+    constexpr uint64_t Iterations = 100'000;
+    // Two vCPUs contend on a CASA spinlock + STLR unlock while also issuing
+    // concurrent LDADDAL and DMB ISH on low addresses so ArmFlatTlb + native JIT run.
+    constexpr std::array<uint32_t, 21> program{
+        0xd2800000u, // lock:  mov x0, #0
+        0x88e07c61u, //        casa w0, w1, [x3]      (expected=0, desired=1)
+        0x35ffffc0u, //        cbnz w0, lock
+        0xf9402068u, //        ldr x8, [x3, #0x40]
+        0xf9404069u, //        ldr x9, [x3, #0x80]
+        0xeb09011fu, //        cmp x8, x9
+        0x54000080u, //        b.eq same
+        0xf940606au, //        ldr x10, [x3, #0xc0]
+        0x9100054au, //        add x10, x10, #1
+        0xf900606au, //        str x10, [x3, #0xc0]
+        0x91000508u, // same:  add x8, x8, #1
+        0xf9002068u, //        str x8, [x3, #0x40]
+        0xf9004068u, //        str x8, [x3, #0x80]
+        0x889ffc7fu, //        stlr wzr, [x3]
+        0x9104006bu, //        add x11, x3, #0x100
+        0xf8e1016fu, //        ldaddal x1, x15, [x11]
+        0xd5033bbfu, //        dmb ish
+        0xf100058cu, //        subs x12, x12, #1
+        0x54fffdc1u, //        b.ne lock
+        0xc8dffc6eu, //        ldar x14, [x11]
+        0xd4200000u, //        brk #0
+    };
+    alignas(PageSize) std::array<uint32_t, PageSize / 4> code{};
+    std::memcpy(code.data(), program.data(), sizeof program);
+    alignas(PageSize) std::array<uint64_t, PageSize / 8> backing{};
+
+    using namespace std::string_view_literals;
+    const auto config = "JitMode=exact\0JitHotThreshold=16\0JitWorkers=0\0"sv;
+    char error[256]{};
+    auto* jit_run = X86_CreateRun(config.data(), config.size(), error, sizeof(error));
+    assert(jit_run);
+    auto* first = X86_CreateForRun(jit_run);
+    auto* second = X86_CreateForRun(jit_run);
+    assert(first && second);
+    AArch64_Reset(first);
+    AArch64_Reset(second);
+    assert(AArch64_MemMapHostPage(first, LowCode, code.data(), 5 | 64));
+    assert(AArch64_MemMapHostPage(first, LowData, backing.data(), 3 | 64));
+    auto* mmu = X86_EngineGetMmu(first);
+    assert(mmu && X86_EngineAttachMmu(second, mmu));
+    X86_MmuRelease(mmu);
+
+    for (auto* engine : {first, second}) {
+        AArch64_RegWrite(engine, 1, 1);
+        AArch64_RegWrite(engine, 3, LowData);
+        AArch64_RegWrite(engine, 12, Iterations);
+        AArch64_RegWrite(engine, 32, LowCode);
+    }
+
+    const uint64_t end_pc = LowCode + (program.size() - 1) * sizeof(uint32_t);
+    assert(AArch64_PrepareParallelCodeCache(first, 2, 0) == 0);
+    std::barrier start(2);
+    auto run = [&](EmuState* engine, int lane) {
+        start.arrive_and_wait();
+        while (true) {
+            assert(AArch64_RunSliceOnVirtualCpu(engine, 500'000, 0, lane, 2, 0));
+            const int fault = X86_GetFaultVector(engine);
+            if (fault == 3 && AArch64_RegRead(engine, 32) == end_pc)
+                break;
+            assert(fault == -1);
+        }
+        assert(AArch64_RegRead(engine, 12) == 0);
+    };
+    std::thread worker(run, second, 1);
+    run(first, 0);
+    worker.join();
+
+    assert(backing[0] == 0);
+    assert(backing[0x40 / 8] == 2 * Iterations);
+    assert(backing[0x80 / 8] == 2 * Iterations);
+    assert(backing[0xc0 / 8] == 0);
+    assert(backing[0x100 / 8] == 2 * Iterations);
+    assert(HasInstalledEntry(first, LowCode, code.data()));
+
+    X86_Destroy(second);
+    X86_Destroy(first);
+    X86_DestroyRun(jit_run);
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1073,6 +1298,13 @@ int main(int argc, char** argv) {
     }
     TestContendedUpdates(true);
     TestContendedUpdates(false);
+    TestExclusiveLockOrderingOnAba(nullptr, false);
+    TestExclusiveLockOrderingOnAba(nullptr, true);
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+    TestExclusiveLockOrderingOnAba("exact", false);
+    TestExclusiveLockOrderingOnAba("exact", true);
+    TestJitLseContendedAtomics();
+#endif
     TestPairAtomicsFromColdPaths();
     TestNativeScalarAtomics();
     TestNoFaultGuestCopies();

@@ -93,7 +93,7 @@ A64_FORCE_INLINE StepResult AtomicLogic(State& state, const DecodedOp*& current 
 template <Kind kind, NativeAtomic action = NativeAtomic::Generic, class T = void, unsigned order = 0>
 constexpr HandlerBinding BindAtomicHandler() {
     constexpr DispatchPolicy policy{.wide = false, .may_replay = true, .may_exit = true};
-    return {&DispatchWrapper<AtomicLogic<kind, action, T, order>, policy>};
+    return {&DispatchWrapper<AtomicLogic<kind, action, T, order>, policy>, true};
 }
 
 #if FIBERCPU_AARCH64_SMP

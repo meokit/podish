@@ -21,10 +21,15 @@
 #include "aarch64/decoder.h"
 #include "aarch64/dispatch.h"
 #include "aarch64/integer.h"
+#include "aarch64/system_handlers.h"
 #include "jit/arm_direct_jit.h"
 #include "jit/executable_arena.h"
 #include "mem/page_region.h"
 #include "mem/tlb.h"
+
+#if defined(__linux__) && (defined(__aarch64__) || defined(_M_ARM64))
+#include <sys/auxv.h>
+#endif
 
 #if (defined(__aarch64__) || defined(_M_ARM64))
 #include <asmjit/a64.h>
@@ -167,6 +172,24 @@ inline bool FastArmRegionLocalRegistersEnabled() {
 inline bool FastArmSamePageLinksEnabled() {
     static const bool enabled = std::getenv("FIBERCPU_ARM_FAST_SAME_PAGE_LINKS") != nullptr;
     return enabled;
+}
+
+inline bool FastArmAtomicsEnabled() {
+    static const bool enabled = FastArmEnabledByDefault("FIBERCPU_ARM_FAST_ATOMICS");
+    return enabled;
+}
+
+inline bool HostArmLseSupported() {
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+    return true;
+#elif defined(__ARM_FEATURE_ATOMICS)
+    return true;
+#elif defined(__linux__) && defined(__aarch64__) && defined(HWCAP_ATOMICS)
+    static const bool supported = (getauxval(AT_HWCAP) & HWCAP_ATOMICS) != 0;
+    return supported;
+#else
+    return false;
+#endif
 }
 
 #if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI) && \
@@ -479,6 +502,37 @@ class FastArmPrefix {
                 if (pair) gprs |= GprBit(op.ra);
                 return RegisterDemand{gprs};
             }
+            case Kind::System: {
+                if (!FastArmAtomicsEnabled()) return std::nullopt;
+                switch (DecodeSystemOp(op.word)) {
+                    case SystemOp::Hint:
+                    case SystemOp::ClearExclusive:
+                    case SystemOp::DataBarrier:
+                        return RegisterDemand{};
+                    default:
+                        return std::nullopt;
+                }
+            }
+            case Kind::LoadStoreExclusive: {
+                if (!FastArmAtomicsEnabled()) return std::nullopt;
+                if (op.mode == Ordered || op.mode == Acquire)
+                    return RegisterDemand{GprBit(op.rn, true) | GprBit(op.rd)};
+                if (op.mode == CompareSwap) {
+                    if (!HostArmLseSupported()) return std::nullopt;
+                    return RegisterDemand{GprBit(op.rn, true) | GprBit(op.rm) | GprBit(op.rd)};
+                }
+                if (op.mode == Exclusive) {
+                    if (op.operation == Load) return RegisterDemand{GprBit(op.rn, true) | GprBit(op.rd)};
+                    if (!HostArmLseSupported()) return std::nullopt;
+                    if ((op.rm != 31 && op.rm == op.rd) || (op.rn != 31 && op.rm == op.rn)) return std::nullopt;
+                    return RegisterDemand{GprBit(op.rn, true) | GprBit(op.rm) | GprBit(op.rd)};
+                }
+                return std::nullopt;
+            }
+            case Kind::LoadStoreAtomic: {
+                if (!FastArmAtomicsEnabled() || !HostArmLseSupported() || op.operation > 8) return std::nullopt;
+                return RegisterDemand{GprBit(op.rn, true) | GprBit(op.rm) | GprBit(op.rd)};
+            }
             case Kind::Vector:
             case Kind::ScalarFloat: {
                 if (!FastArmVectorEnabled()) return std::nullopt;
@@ -709,6 +763,7 @@ class FastArmPrefix {
         return false;
     }
 
+#include "jit/arm_fast_atomic_builder.inc"
 #include "jit/arm_fast_memory_builder.inc"
 #include "jit/arm_fast_vector_builder.inc"
 
@@ -1023,6 +1078,12 @@ class FastArmPrefix {
 #undef ARM_MEMORY
 #undef ARM_BRANCH
 #undef ARM_INTEGER
+            case Kind::System:
+                return result(BuildNativeSystem(op));
+            case Kind::LoadStoreExclusive:
+                return result(BuildNativeExclusive(op, offset));
+            case Kind::LoadStoreAtomic:
+                return result(BuildNativeAtomic(op, offset));
             case Kind::Vector:
             case Kind::ScalarFloat: {
                 if (!FastArmVectorEnabled()) return ControlResult::Unsupported;
