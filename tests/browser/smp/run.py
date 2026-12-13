@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Standalone Chrome/Shared CoreCLR qualification. No production build flags change."""
+import argparse
+import csv
+import functools
+import http.server
+import json
+import shutil
+import statistics
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+sys.path.insert(0, str(REPO / "Podish.Browser/scripts"))
+from shared_toolchain import Toolchain, require, run
+
+
+def build(work, tc, jobs):
+    tc.verify()
+    cache = work / "cache"
+    shutil.copytree(tc.cache, cache, symlinks=True)
+    env = dict(tc.env, EM_CACHE=str(cache))
+    cpu = REPO / "libfibercpu"
+    out = work / "build"
+    toolchain = tc.emsdk / "emscripten/cmake/Modules/Platform/Emscripten.cmake"
+    run("cmake", "-S", cpu, "-B", out, "-G", "Ninja", f"-DCMAKE_TOOLCHAIN_FILE={toolchain}",
+        "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_FLAGS=-pthread", "-DCMAKE_CXX_FLAGS=-pthread",
+        "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY", "-DFIBERCPU_BUILD_STATIC=ON",
+        "-DFIBERCPU_GUEST_I386=OFF", "-DFIBERCPU_AARCH64_SMP=ON", "-DFIBERCPU_BAKING_PRESET=1.5m",
+        "-DFIBERCPU_ENABLE_AARCH64_WASM_JIT=ON", "-DFIBERCPU_TEST_BROWSER_SMP=ON", cwd=work, env=env)
+    run("cmake", "--build", out, "--parallel", jobs, "--target", "smp_probe", cwd=work, env=env)
+
+    app = work / "app"
+    app.mkdir()
+    for src in (HERE / "Probe.csproj", HERE / "Program.cs", REPO / "Podish.Browser/native/browser-smp.targets",
+                REPO / "Podish.Browser/native/smp-worker.js", REPO / "global.json", REPO / "NuGet.Config"):
+        shutil.copy(src, app)
+    run(tc.dotnet, "publish", "-c", "Release", "-o", work / "publish",
+        f"-p:SharedCrossgen2Pack={tc.crossgen.parent}", f"-p:Crossgen2Path={tc.crossgen / 'crossgen2'}",
+        f"-p:MicrosoftNetCoreAppRuntimePackDir={tc.pack}", f"-p:WasmCachePath={cache}",
+        f"-p:_WebAssemblySdkTasksAssembly={tc.pack_tasks / 'Microsoft.NET.Sdk.WebAssembly.Pack.Tasks.dll'}",
+        cwd=app, env=env)
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+        super().end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def check(site, decode_cache=False):
+    (site / "index.html").write_text("""<link rel="icon" href="data:,"><script>
+const worker = new Worker('./driver.js?vcpus=4' + location.search.replace('?', '&'), {type:'module'});
+worker.onmessage = event => window.result = event.data;
+worker.onerror = event => window.result = {error: event.message || 'worker failed'};
+</script>""")
+    (site / "driver.js").write_text("""
+import {dotnet} from './_framework/dotnet.js';
+try {
+    const runtime = await dotnet.create();
+    if (!crossOriginIsolated || !(runtime.Module.HEAPU8.buffer instanceof SharedArrayBuffer))
+        throw new Error('Missing shared Wasm heap');
+    postMessage({exit: await runtime.runMain()});
+} catch (error) {
+    postMessage({error: String(error)});
+}
+""")
+    samples = {"register": [], "memory": []}
+
+    template_peers = []
+
+    def log(msg):
+        if " template_peer=" in msg.text:
+            template_peers.append(int(msg.text.split(" template_peer=")[1]))
+        print(msg.text, flush=True)
+        if msg.text.startswith("sample "):
+            _, name, solo, two, four = msg.text.split()
+            samples[name].append([float(solo), float(two), float(four)])
+
+    handler = functools.partial(Handler, directory=str(site))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server, sync_playwright() as p:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            browser = p.chromium.launch(channel="chrome", headless=True)
+            page = browser.new_page()
+            page.on("console", log)
+            page.on("pageerror", lambda err: print(err, file=sys.stderr))
+            page.goto(f"http://127.0.0.1:{server.server_port}/?decodeCache={int(decode_cache)}")
+            page.wait_for_function("window.result !== undefined", timeout=60000)
+            result = page.evaluate("window.result")
+            require(result == {"exit": 0}, f"Probe failed: {result}")
+            version = browser.version
+            browser.close()
+        finally:
+            server.shutdown()
+    if decode_cache:
+        require(any(template_peers), "No cross-worker decode template hits")
+    require(all(len(rows) == 7 for rows in samples.values()), "Missing benchmark results")
+    medians = {key: [statistics.median(col) for col in zip(*rows)] for key, rows in samples.items()}
+    print(json.dumps(dict(chrome=version, modes=[1, 2, 4], medianMs=medians)))
+    return samples
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True, help="Verified shared browser toolchain")
+    parser.add_argument("--decode-cache", action="store_true", help="Exercise shared decode templates")
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--repeat", type=int, default=1, help="Independent Chrome launches using the same build")
+    parser.add_argument("--out", type=Path, help="CSV with raw probe times in milliseconds")
+    args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
+    with tempfile.TemporaryDirectory(prefix="podish-smp-") as tmp:
+        work = Path(tmp).resolve()
+        build(work, Toolchain(args.root), args.jobs)
+        launches = [check(work / "publish/wwwroot", args.decode_cache) for _ in range(args.repeat)]
+    if args.out:
+        with args.out.open("w", newline="") as output:
+            writer = csv.writer(output, lineterminator="\n")
+            writer.writerow(("launch", "kernel", "trial", "one_ms", "two_ms", "four_ms"))
+            for launch, samples in enumerate(launches, 1):
+                for name, rows in samples.items():
+                    for trial, row in enumerate(rows):
+                        writer.writerow((launch, name, trial, *row))

@@ -1,4 +1,4 @@
-#if FIBER_AARCH64_SMP && FIBER_GUEST_I386
+#if FIBER_AARCH64_SMP && FIBER_GUEST_I386 && !PODISH_BROWSER_SYNC
 using Fiberish.Memory;
 
 namespace Fiberish.Core;

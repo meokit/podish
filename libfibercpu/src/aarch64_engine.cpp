@@ -10,6 +10,9 @@
 #include "aarch64/dispatch.h"
 #include "bindings.h"
 #include "guest_round_stop.h"
+#if FIBERCPU_BROWSER_SMP
+#include "browser_host_control.h"
+#endif
 #include "mem/mmu_impl.h"
 #include "runtime_options.h"
 #include "state.h"
@@ -258,6 +261,9 @@ struct ArmRoundPoll {
     EmuState& engine;
     const std::atomic<unsigned>* stop;
     unsigned stop_mask;
+#if FIBERCPU_BROWSER_SMP
+    uint32_t irq_sequence = stop ? BrowserInterruptSequence() : 0;
+#endif
     const std::atomic<unsigned>* continuing = nullptr;
 #if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     const NativeJitPool* jit = nullptr;
@@ -268,6 +274,10 @@ struct ArmRoundPoll {
     }
 
     [[nodiscard]] bool StopRequested() const {
+#if FIBERCPU_BROWSER_SMP
+        // Only the owner drains IRQ bits, after the barrier.
+        if (irq_sequence != BrowserInterruptSequence()) return true;
+#endif
 #if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
         if (jit && jit->FlushRequested()) return true;
 #endif
@@ -309,7 +319,10 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                             [[maybe_unused]] uint64_t extra_limit = 0) {
     if (!engine.arm) AArch64_Reset(&engine);
 #if FIBERCPU_AARCH64_WASM_JIT
-    ArmWasmJitPoll();
+#if FIBERCPU_BROWSER_SMP
+    if (!shared_memory)
+#endif
+        ArmWasmJitPoll();
 #endif
     auto& cpu = *engine.arm;
     engine.status = EmuStatus::Running;
@@ -371,6 +384,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
     const auto& options = engine.mmu.code_cache().run_options;
 #if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     const auto* jit = options ? options->native_jit.get() : nullptr;
+    if (jit) memory.jit_references = jit->ReferenceBits();
 #endif
     std::optional<ArmCapture> capture;
     if (options && options->arm_profile) {
@@ -434,11 +448,19 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
     uint64_t remaining = budget ? budget : UINT64_MAX;
 #if FIBERCPU_AARCH64_SMP
     uint64_t remaining_round = remaining;
+    auto checkpoint = kArmRoundCheckpoint;
+    auto poll_interval = shared_memory ? kArmRoundPollInterval : kArmSoloUrgentPollInterval;
+#if FIBERCPU_BROWSER_SMP
+    if (browser_lane) {
+        checkpoint = 32768;
+        poll_interval = kArmSoloUrgentPollInterval;
+    }
+#endif
     unsigned stop_mask = kGuestRoundUrgentIngress;
     if constexpr (Cooperative) {
         // Keep the solo memory mode and dispatcher budget. Only a shared round
         // has periodic outer checkpoints for code publication and peers.
-        if (shared_memory) remaining = std::min(remaining_round, kArmRoundCheckpoint);
+        if (shared_memory) remaining = std::min(remaining_round, checkpoint);
         if (!mixed_owner && (stop->load(std::memory_order_relaxed) & kGuestRoundServiceStop) == 0)
             stop_mask |= kGuestRoundServiceStop;
     }
@@ -446,7 +468,6 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     round_poll.jit = jit;
 #endif
-    const auto poll_interval = shared_memory ? kArmRoundPollInterval : kArmSoloUrgentPollInterval;
     const aarch64::CooperativePoll stop_poll{poll_interval, &round_poll, ArmRoundPoll::Check};
 #endif
     while (engine.status == EmuStatus::Running && remaining && (!end_pc || cpu.pc != end_pc)) {
@@ -513,6 +534,13 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
         switch (result.reason) {
             case aarch64::Stop::Syscall:
                 cpu.ClearExclusive();
+#if FIBERCPU_BROWSER_SMP
+                if (browser_lane) {
+                    BrowserDefer(1);
+                    engine.status = EmuStatus::Yield;
+                    break;
+                }
+#endif
                 if (engine.syscall_frame_handler) {
                     X86_SyscallFrame frame{};
                     frame.pc_after = cpu.pc;
@@ -550,8 +578,11 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                 (round_poll.StopRequested() || round_poll.InitialPeersFinished()))
                 break;
             if (shared_memory && !remaining && engine.status == EmuStatus::Running) {
+#if FIBERCPU_BROWSER_SMP
+                if (browser_lane && browser_lane->Expired()) break;
+#endif
                 // Preserve the earlier per-chunk budget and block overshoot.
-                remaining_round -= std::min(remaining_round, kArmRoundCheckpoint);
+                remaining_round -= std::min(remaining_round, checkpoint);
                 if (stop->load(std::memory_order_relaxed) || round_poll.InitialPeersFinished()) break;
                 if (!remaining_round) {
                     if (!initial_lanes || round_poll.continuing) break;
@@ -565,7 +596,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                 }
                 round_poll.stop_mask |= kGuestRoundServiceStop;
                 if (capture) capture->FlushBlock();
-                remaining = std::min(remaining_round, kArmRoundCheckpoint);
+                remaining = std::min(remaining_round, checkpoint);
             }
         }
 #endif

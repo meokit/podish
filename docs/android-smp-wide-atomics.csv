@@ -1,0 +1,51 @@
+module,file_offset,instruction,deferred
+libart.so,0x71dc68,"ldaxp x23, x8, [x9]",99995
+libart.so,0x69ef80,"ldaxp x22, x8, [x9]",99925
+libart.so,0x71dc6c,"stxp w10, x23, x8, [x9]",99916
+libart.so,0x69ef84,"stxp w10, x22, x8, [x9]",99804
+libart.so,0x71f164,"ldaxp x24, x8, [x9]",69785
+libart.so,0x71f168,"stxp w10, x24, x8, [x9]",69740
+libart.so,0x2888ec,"ldaxp x0, x8, [x9]",47707
+libart.so,0x2888f0,"stxp w10, x0, x8, [x9]",47651
+libart.so,0x2be990,"ldxp xzr, x10, [x8]",27669
+libart.so,0x2be994,"stlxp w10, x19, x9, [x8]",27637
+libart.so,0x2bf200,"ldxp xzr, x10, [x8]",8152
+libart.so,0x2bf204,"stlxp w10, x19, x9, [x8]",8142
+libart.so,0x2ae424,"ldaxp x0, x8, [x9]",7958
+libart.so,0x2ae428,"stxp w10, x0, x8, [x9]",7947
+libart.so,0x718da8,"ldaxp x24, x8, [x9]",6642
+libart.so,0x718dac,"stxp w10, x24, x8, [x9]",6639
+libart.so,0x2c8330,"ldaxp x0, x8, [x9]",6341
+libart.so,0x2c8334,"stxp w10, x0, x8, [x9]",6337
+libart.so,0x2acb78,"ldaxp x8, x9, [x10]",5503
+libart.so,0x2acb7c,"stxp w11, x8, x9, [x10]",5488
+libart.so,0x2acba8,"ldxp xzr, x10, [x8]",5462
+libart.so,0x2acbac,"stlxp w10, x9, x27, [x8]",5458
+libart.so,0x633028,"ldaxp x1, x8, [x9]",4994
+libart.so,0x63302c,"stxp w10, x1, x8, [x9]",4975
+libart.so,0x2bf0bc,"ldxp xzr, x10, [x8]",3423
+libart.so,0x2bf0c0,"stlxp w10, x20, x9, [x8]",3415
+libart.so,0x716ce8,"ldaxp x23, x8, [x9]",850
+libart.so,0x716cec,"stxp w10, x23, x8, [x9]",848
+libart.so,0x6ff018,"ldaxp x24, x8, [x9]",846
+libart.so,0x6ff01c,"stxp w10, x24, x8, [x9]",845
+libart-compiler.so,0x2c2754,"ldaxp x28, x8, [x9]",735
+libart-compiler.so,0x2c2758,"stxp w10, x28, x8, [x9]",735
+libart.so,0x2c8580,"ldaxp x26, x8, [x9]",728
+libart.so,0x2c8584,"stxp w10, x26, x8, [x9]",726
+libart.so,0x71ddc4,"ldaxp x23, x8, [x9]",687
+libart.so,0x71ddc8,"stxp w10, x23, x8, [x9]",685
+libart.so,0x28c498,"ldaxp x0, x8, [x9]",644
+libart.so,0x28c49c,"stxp w10, x0, x8, [x9]",642
+libart.so,0x28c6cc,"ldaxp x22, x8, [x9]",436
+libart.so,0x28c6d0,"stxp w10, x22, x8, [x9]",429
+libart.so,0x288230,"ldaxp x0, x8, [x9]",148
+libart.so,0x288234,"stxp w10, x0, x8, [x9]",148
+libart.so,0x716090,"ldaxp x24, x8, [x9]",6
+libart.so,0x716094,"stxp w10, x24, x8, [x9]",6
+libart.so,0x2c7bbc,"ldxp xzr, x9, [x22]",4
+libart.so,0x2c7bc0,"stlxp w9, xzr, x8, [x22]",4
+libart.so,0x2c71a4,"ldxp xzr, x9, [x22]",4
+libart.so,0x2c71a8,"stlxp w9, xzr, x8, [x22]",4
+libart-compiler.so,0x2f5b04,"ldaxp x25, x8, [x9]",3
+libart-compiler.so,0x2f5b08,"stxp w10, x25, x8, [x9]",3

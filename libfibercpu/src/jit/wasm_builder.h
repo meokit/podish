@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -208,6 +209,24 @@ public:
     void LocalTee(uint32_t idx) {
         code_.Op(Opcode::LocalTee);
         code_.U32(idx);
+    }
+
+    void AtomicCompareExchange32() { MemOp(Opcode::I32AtomicRmwCmpxchg, 2, 0); }
+
+    // Integer atomic loads/stores. Subword loads zero-extend to i32.
+    void AtomicMemory(unsigned bytes, bool store, uint32_t offset) {
+        switch (bytes) {
+            case 1:
+                return MemOp(store ? Opcode::I32AtomicStore8 : Opcode::I32AtomicLoad8U, 0, offset);
+            case 2:
+                return MemOp(store ? Opcode::I32AtomicStore16 : Opcode::I32AtomicLoad16U, 1, offset);
+            case 4:
+                return MemOp(store ? Opcode::I32AtomicStore : Opcode::I32AtomicLoad, 2, offset);
+            case 8:
+                return MemOp(store ? Opcode::I64AtomicStore : Opcode::I64AtomicLoad, 3, offset);
+            default:
+                assert(false && "Unsupported Wasm atomic width");
+        }
     }
 
     // Memory (align is log2(alignment): 0=1B, 1=2B, 2=4B, 3=8B, 4=16B)

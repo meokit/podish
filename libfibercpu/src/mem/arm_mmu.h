@@ -25,6 +25,9 @@ struct ArmMmuRuntime {
 #if FIBERCPU_AARCH64_SMP
     Property callback_fault_permission = Property::None;
     bool shared_memory = true;
+#if FIBERCPU_BROWSER_SMP
+    bool wasm_atomic_tags = false;
+#endif
 #else
     static constexpr bool shared_memory = true;
 #endif

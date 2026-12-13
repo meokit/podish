@@ -95,13 +95,17 @@ public partial class KernelScheduler : IDisposable
     }
 
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
+#if PODISH_BROWSER_SYNC
+    public const int MaxVirtualCpuCount = 4;
+#else
     public const int MaxVirtualCpuCount = 64;
+#endif
     private readonly int _configuredVirtualCpuCount = 1;
 #else
     public const int MaxVirtualCpuCount = 1;
 #endif
 #if FIBER_AARCH64_SMP
-    public const int MaxAArch64VirtualCpuCount = 64;
+    public const int MaxAArch64VirtualCpuCount = MaxVirtualCpuCount;
     public int AArch64VirtualCpuCount => _configuredVirtualCpuCount;
 #else
     public const int MaxAArch64VirtualCpuCount = 1;
@@ -315,27 +319,47 @@ public partial class KernelScheduler : IDisposable
             denied == 0 || used <= limit - Math.Min(denied, limit))
             return;
 
-        // Recover a little headroom in one pass. Protect the next selected
-        // address space when possible, and prefer least-recently-executed
-        // MMUs; threads sharing an MMU are a single victim.
+        // Merge per-engine coldest-first streams. Enumerate the shared
+        // serial and lane caches only once for threads using the same MMU.
         var target = limit - Math.Min(limit, Math.Max(denied, limit / 8));
         var nextMmu = next.CPU.CurrentMmuIdentity;
-        var victims = _tasks.Values
-            .Where(task => !task.Exited && task.CPU.State != IntPtr.Zero && ReferenceEquals(task.CPU.MemoryContext, memory))
-            .GroupBy(task => task.CPU.CurrentMmuIdentity)
-            .Select(group => (Mmu: group.Key, Stamp: group.First().CPU.BlockCacheUseStamp, Tasks: group.ToArray()))
-            .OrderBy(victim => victim.Mmu == nextMmu)
-            .ThenBy(victim => victim.Stamp)
-            .ToArray();
-
-        ulong reclaimed = 0;
-        foreach (var victim in victims)
+        var selective = Environment.GetEnvironmentVariable("PODISH_ARENA_RECLAIM") == "1";
+        var seen = new HashSet<nuint>();
+        var victims = new PriorityQueue<(FiberTask Task, bool Shared), (bool Protected, ulong Stamp)>();
+        void EnqueueOldest(FiberTask task, bool shared)
         {
-            foreach (var task in victim.Tasks)
-                reclaimed += task.CPU.ReclaimBlockCacheAtSafePoint();
-            if (reclaimed >= used - target) break;
+            var stamp = selective ? task.CPU.OldestBlockCacheAtSafePoint(shared) : task.CPU.BlockCacheUseStamp;
+            if (!selective || stamp != 0)
+                victims.Enqueue((task, shared), (task.CPU.CurrentMmuIdentity == nextMmu, stamp));
+        }
+        foreach (var task in _tasks.Values)
+        {
+            if (!task.Exited && task.CPU.State != IntPtr.Zero && ReferenceEquals(task.CPU.MemoryContext, memory))
+                EnqueueOldest(task, seen.Add(task.CPU.CurrentMmuIdentity));
         }
 
+#if PODISH_BROWSER_SYNC && PODISH_BOOT_PROFILE
+        var reclaimStart = Stopwatch.GetTimestamp();
+        var details = new System.Text.StringBuilder();
+#endif
+        ulong reclaimed = 0;
+        while (reclaimed < used - target && victims.TryDequeue(out var victim, out var priority))
+        {
+            var task = victim.Task;
+            var bytes = selective
+                ? task.CPU.OldestBlockCacheAtSafePoint(victim.Shared, priority.Stamp)
+                : task.CPU.ReclaimBlockCacheAtSafePoint();
+            if (bytes == 0) continue;
+            reclaimed += bytes;
+#if PODISH_BROWSER_SYNC && PODISH_BOOT_PROFILE
+            details.Append($" {task.CPU.CurrentMmuIdentity:x}/{task.PID}/{bytes}/{task.Process.Comm}");
+#endif
+            if (selective && reclaimed < used - target) EnqueueOldest(task, victim.Shared);
+        }
+#if PODISH_BROWSER_SYNC && PODISH_BOOT_PROFILE
+        Logger.LogWarning("[boot profile reclaim] release_ms={Elapsed:F2} victims={Victims}",
+            Stopwatch.GetElapsedTime(reclaimStart).TotalMilliseconds, details.ToString());
+#endif
         if (reclaimed > 0)
             Logger.LogWarning("[GlobalCodeCacheReclaimed] budget={Budget} bytes_before={Used} reclaimed={Reclaimed} denied={Denied}",
                 limit, used, reclaimed, denied);
@@ -1328,10 +1352,20 @@ public partial class KernelScheduler : IDisposable
                     ReclaimGlobalCodeCacheIfNeeded(task);
 
 #if FIBER_AARCH64_SMP
-                    if (AArch64VirtualCpuCount > 1 && task.CPU.IsAArch64 && HasQueuedAArch64Task())
+                    if (AArch64VirtualCpuCount > 1 && task.CPU.IsAArch64 && HasQueuedAArch64Task()
+#if PODISH_BROWSER_SYNC
+                        && virtualCpus?.TrySolo() != true
+#endif
+                       )
                     {
                         virtualCpus ??= new GuestVirtualCpus(this, AArch64VirtualCpuCount);
+#if PODISH_BROWSER_SYNC && PODISH_BOOT_PROFILE
+                        var roundStart = Stopwatch.GetTimestamp();
+#endif
                         RunAArch64GuestRound(virtualCpus, task, foregroundDispatch);
+#if PODISH_BROWSER_SYNC && PODISH_BOOT_PROFILE
+                        bootProfile.RecordRound(roundStart);
+#endif
                         continue;
                     }
 #endif
@@ -1344,7 +1378,7 @@ public partial class KernelScheduler : IDisposable
                         if (TryRunI386Cohort(virtualCpus, task, foregroundDispatch)) continue;
                     }
 #endif
-#if FIBER_AARCH64_SMP && FIBER_GUEST_I386 && !FIBER_I386_SMP
+#if FIBER_AARCH64_SMP && FIBER_GUEST_I386 && !FIBER_I386_SMP && !PODISH_BROWSER_SYNC
                     if (AArch64VirtualCpuCount > 1 && !task.CPU.IsAArch64 && HasMixedArmCandidate())
                     {
                         virtualCpus ??= new GuestVirtualCpus(this, AArch64VirtualCpuCount);

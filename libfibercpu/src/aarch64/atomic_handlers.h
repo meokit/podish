@@ -57,6 +57,13 @@ A64_FORCE_INLINE StepResult ProbeAtomicOperation(State& state, const DecodedInst
             return {Stop::Replay};
     }
 
+#if FIBERCPU_BROWSER_SMP
+    if (browser_lane && !unmatched_store) {
+        auto* host = load ? readable : writable;
+        if (((reinterpret_cast<uintptr_t>(host) - address) & 15) || (size > 8 && !browser_lane->pages->Has(host)))
+            return {Stop::Replay};  // ResolveAtomic requests promotion before any side effects.
+    }
+#endif
 #if FIBERCPU_AARCH64_SMP
     if constexpr (mem::ArmNativeScalars && std::endian::native == std::endian::little) {
         auto* host = load ? readable : writable;

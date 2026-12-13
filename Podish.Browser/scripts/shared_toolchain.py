@@ -345,7 +345,7 @@ class Toolchain:
                     f"MSBuild shared toolchain path mismatch: expected {expected.name}")
 
     def publish(self, output, jobs, boot_profile=False, qualification=False, guest_arch="dual", hot_profile=False,
-                webgpu_hal_dir=None, linked_block_cache_file=None, android_boot_block_cache=False):
+                webgpu_hal_dir=None, linked_block_cache_file=None, android_boot_block_cache=False, smp=None):
         require(not hot_profile or (boot_profile and guest_arch != "i386"),
                 "Hot profiling requires --boot-profile and an AArch64 guest")
         require(guest_arch != "i386" or not (android_boot_block_cache or linked_block_cache_file is not None),
@@ -355,7 +355,15 @@ class Toolchain:
             require(guest_arch != "i386", "The WebGPU HAL bundle requires an AArch64 guest")
             for name in ("egl/libGLES_podish_webgpu.so", "hw/gralloc.podish_webgpu.so"):
                 require((webgpu_hal_dir / name).is_file(), f"Missing WebGPU HAL file: {name}")
-        guest_options = guest_build_options(guest_arch, self.lock_hash[:16], hot_profile)
+        supports_smp = guest_arch != "i386" and not hot_profile
+        if smp is None:
+            smp = supports_smp
+        require(not smp or supports_smp,
+                "Browser SMP requires an AArch64 guest without hot profiling")
+        key = self.lock_hash[:16] + ("-smp" if smp else "")
+        guest_options = guest_build_options(guest_arch, key, hot_profile)
+        if smp:
+            guest_options.append("-p:FiberBrowserSmp=true")
         output = output.resolve()
         require(output != self.root and output not in self.root.parents and self.root not in output.parents
                 and output != REPO and output not in REPO.parents,
@@ -395,7 +403,7 @@ class Toolchain:
                 *(["-p:PodishQualificationTools=true"] if qualification else []),
                 *([f"-p:PodishBrowserWebGpuHalDir={webgpu_hal_dir}"] if webgpu_hal_dir is not None else []), cwd=REPO, env=env)
         run(sys.executable, HERE / "audit_shared_browser.py", stage / "wwwroot",
-            "--out", stage / "browser-abi-manifest.json")
+            "--out", stage / "browser-abi-manifest.json", *(["--smp"] if smp else []))
         if not qualification:
             # A Release publish must not carry the probes or the relay data plane.
             run(sys.executable, HERE / "check_release_exports.py", stage / "wwwroot")
@@ -421,6 +429,8 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--guest-arch", choices=("dual", "aarch64", "i386"), default="dual",
                    help="Guest CPU architecture (default: both Linux i386 and Android AArch64)")
+    p.add_argument("--smp", action=argparse.BooleanOptionalAction, default=None,
+                   help="Build AArch64 pthread support (default except i386 and hot profiling)")
     p.add_argument("--boot-profile", action="store_true", help="Enable existing diagnostic guest boot profiling")
     p.add_argument("--hot-profile", action="store_true", help="Enable bounded AArch64 hot-thread/JIT diagnostics (requires --boot-profile)")
     p.add_argument("--webgpu-hal-dir", type=Path,
@@ -445,7 +455,7 @@ def main():
     else:
         toolchain.publish(a.out, a.jobs, a.boot_profile, a.qualification, a.guest_arch, a.hot_profile,
                           webgpu_hal_dir=a.webgpu_hal_dir, linked_block_cache_file=a.linked_block_cache_file,
-                          android_boot_block_cache=a.android_boot_block_cache)
+                          android_boot_block_cache=a.android_boot_block_cache, smp=a.smp)
 
 
 if __name__ == "__main__":

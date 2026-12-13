@@ -17,6 +17,9 @@ let androidDeviceContractJSON = #"""
     "browserHwTimeoutMultiplier": 5,
     "browserHostNavigation": false
   },
+  "native": {
+    "vcpus": 4
+  },
   "browser": {
     "memoryMiB": [
       1024,
@@ -51,7 +54,7 @@ let androidDeviceContractJSON = #"""
       10
     ],
     "dpi": 120,
-    "vcpus": 1,
+    "vcpus": 2,
     "cpuOptions": [
       "JitMode=exact",
       "BlockCacheSize=64m",

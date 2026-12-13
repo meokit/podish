@@ -379,7 +379,10 @@ internal class Program
             var exeArgs = guestArgs.Skip(1).ToArray();
 
             long? memoryQuotaBytes = null;
-            var virtualCpuCount = context.ParseResult.GetValueForOption(virtualCpusOption);
+            var virtualCpuCount = context.ParseResult.GetValueForOption(androidBinderOption) &&
+                                  context.ParseResult.FindResultFor(virtualCpusOption) is not { IsImplicit: false }
+                ? AndroidDeviceConfig.NativeVirtualCpuCount
+                : context.ParseResult.GetValueForOption(virtualCpusOption);
             if (!ValidateVirtualCpuCount(virtualCpuCount))
             {
                 context.ExitCode = 125;
@@ -1447,6 +1450,9 @@ internal class Program
         var deviceDryRunOption = new Option<bool>("--dry-run", "Print the resolved native CLI argument array without launching");
         var deviceCheckRuntimeOption = new Option<bool>("--check-runtime",
             "With --dry-run, verify the current runtime supports and can configure the Android CPU profile");
+        var deviceCpusOption = new Option<int>("--vcpus", () => AndroidDeviceConfig.NativeVirtualCpuCount,
+            "Number of Android guest virtual CPUs");
+        androidRunCommand.AddOption(deviceCpusOption);
         androidRunCommand.AddOption(deviceConfigOption);
         androidRunCommand.AddOption(deviceImageOption);
         androidRunCommand.AddOption(deviceFpsOption);
@@ -1473,6 +1479,9 @@ internal class Program
                     throw new ArgumentException("Device configuration is too large.");
                 var device = AndroidDeviceConfig.Parse(await File.ReadAllTextAsync(configPath),
                     context.ParseResult.GetValueForOption(deviceFpsOption));
+                var deviceCpus = context.ParseResult.GetValueForOption(deviceCpusOption);
+                if (deviceCpus < 1 || deviceCpus > KernelScheduler.MaxAArch64VirtualCpuCount)
+                    throw new ArgumentException($"--vcpus must be between 1 and {KernelScheduler.MaxAArch64VirtualCpuCount}.");
                 var image = context.ParseResult.GetValueForOption(deviceImageOption)!;
                 var data = context.ParseResult.GetValueForOption(deviceDataOption);
                 var quota = context.ParseResult.GetValueForOption(deviceQuotaOption);
@@ -1485,7 +1494,7 @@ internal class Program
                 string[] runArgs;
                 if (adapters is null && compositor is null)
                 {
-                    runArgs = device.NativeSoftwareRunArguments(image, data, quota, tailscale: tailscale, hwcPath: hwc?.FullName);
+                    runArgs = device.NativeSoftwareRunArguments(image, data, quota, tailscale: tailscale, hwcPath: hwc?.FullName, virtualCpus: deviceCpus);
                 }
                 else
                 {
@@ -1499,7 +1508,7 @@ internal class Program
                         if (!File.Exists(Path.Combine(adapters.FullName, name)))
                             throw new ArgumentException($"Missing Android Host GL adapter: {Path.Combine(adapters.FullName, name)}");
                     runArgs = device.NativeHostGlRunArguments(image, adapters.FullName, compositor.FullName,
-                        data, quota, tailscale: tailscale, hwcPath: hwc?.FullName);
+                        data, quota, tailscale: tailscale, hwcPath: hwc?.FullName, virtualCpus: deviceCpus);
                 }
                 if (context.ParseResult.GetValueForOption(deviceCheckRuntimeOption))
                 {

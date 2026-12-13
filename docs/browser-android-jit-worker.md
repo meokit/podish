@@ -28,6 +28,11 @@ instantiates asynchronously. The initial Podish experiment uses:
 | outstanding compilation receipts | 4 |
 | replacement policy | global full-table clear, including pending modules |
 
+The measurements below predate the [SMP and CLOCK changes](browser-smp.md).
+The current batch table evicts one cold module under pressure. An entry
+hit gives the entire module a second chance. Pending jobs are skipped.
+Parallel guest lanes use separate tables for standalone modules.
+
 Each export dispatches by a small entry ordinal stored in the otherwise
 unused 32-bit Wasm block-header padding. A br_table selects the block's
 private Wasm function. Existing exact-block register, budget, fault and

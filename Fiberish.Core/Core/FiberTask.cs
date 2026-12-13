@@ -2093,6 +2093,10 @@ public partial class FiberTask
         CompleteGuestSlice(stepping);
     }
 
+    // Worker preference is independent of the guest CPU and its affinity mask.
+#if FIBER_AARCH64_SMP
+    internal int PreferredVirtualCpu { get; set; } = -1;
+#endif
     internal int LastGuestHostThreadId { get; set; }
 
 #if FIBER_I386_SMP

@@ -350,6 +350,23 @@ public:
         live_.erase(region);
     }
 
+    // All entry points of a compiled region share one executable allocation.
+    template <typename Retired>
+    void InvalidateRetired(Retired retired) {
+        ++invalidation_epoch;
+        for (auto it = live_.begin(); it != live_.end();) {
+            std::erase_if(it->second, [&](const auto& region) {
+                if (!retired(*region->members[0])) return false;
+                Restore(*region);
+                return true;
+            });
+            if (it->second.empty())
+                it = live_.erase(it);
+            else
+                ++it;
+        }
+    }
+
     void InvalidateAll() {
         ++invalidation_epoch;
         for (const auto& [page, regions] : live_)
@@ -359,6 +376,10 @@ public:
 };
 
 struct CodeCacheState {
+#if FIBERCPU_AARCH64_SMP
+    // Written by this arena's sole executor, read only after the round joins.
+    uint64_t last_arm_use = 0;
+#endif
     static constexpr size_t kDefaultBlockBudgetBytes = 64ull * 1024ull * 1024ull;
 
     struct BlockHostPageRef {
@@ -532,13 +553,23 @@ struct CodeCacheState {
     std::unique_ptr<ArmBlocks> arm_blocks;
     std::unique_ptr<aarch64::detail::IndirectBranchCache> arm_indirect_targets;
     size_t arm_block_allocations = 0;
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    unsigned last_block_size = 0;
+#endif
 #if FIBERCPU_AARCH64_JIT
     std::shared_ptr<ArmDirectJit> arm_direct_jit;
 #endif
 #endif
 
+#if FIBERCPU_BROWSER_SMP
+    const BrowserLane* browser_owner = nullptr;
+#endif
     CodeCacheState() { InitializeInvalidBasicBlock(dummy_invalid_block); }
     ~CodeCacheState() {
+#if FIBERCPU_BROWSER_SMP && FIBERCPU_AARCH64_WASM_JIT
+        // Worker table ownership must end before the decoded block pool goes away.
+        if (arm_blocks) arm_blocks->InvalidateAll();
+#endif
 #if FIBERCPU_BLOCK_CACHE_PROFILE
         if (has_weighted_profile) RetireBlockCacheProfile(*this);
 #endif
@@ -581,6 +612,9 @@ struct CodeCacheState {
         const uint64_t next_generation = generation + generation_increment;
         const uint64_t next_reset_request_epoch = reset_request_epoch;
         auto preserved_run_options = run_options;
+#if FIBERCPU_BROWSER_SMP
+        const auto* preserved_owner = browser_owner;
+#endif
 
         this->~CodeCacheState();
         new (this) CodeCacheState();
@@ -589,6 +623,9 @@ struct CodeCacheState {
         generation = next_generation;
         reset_request_epoch = next_reset_request_epoch;
         run_options = std::move(preserved_run_options);
+#if FIBERCPU_BROWSER_SMP
+        browser_owner = preserved_owner;
+#endif
     }
 
     void SetBlockBudgetBytes(size_t bytes) { block_budget_bytes = bytes == 0 ? kDefaultBlockBudgetBytes : bytes; }
@@ -984,7 +1021,71 @@ struct MmuCore {
     std::size_t arm_parallel_cache_budget = 0;
     std::size_t arm_exclusive_lane_budget = 0;
     struct ArmCodeShootdowns {
-        std::array<uintptr_t, 1024> backings{};
+        // Each summary covers one complete revolution of the precise ring.
+        // Rotate them so a long-lived address space cannot saturate forever.
+        std::array<uintptr_t, 4096> backings{};
+        static constexpr size_t SummarySegments = 8;
+        using Summary = std::array<std::array<uint64_t, 512>, SummarySegments>;
+        std::unique_ptr<Summary> summary;
+        uint64_t last_full_reset = 0;
+        bool has_full_reset = false;
+
+        static uint64_t Hash(uintptr_t backing) {
+            uint64_t value = static_cast<uint64_t>(backing) >> PAGE_SHIFT;
+            value ^= value >> 30;
+            value *= 0xbf58476d1ce4e5b9ULL;
+            value ^= value >> 27;
+            value *= 0x94d049bb133111ebULL;
+            return value ^ (value >> 31);
+        }
+
+        static void AddToSummary(std::array<uint64_t, 512>& segment, uintptr_t backing) {
+            if (!backing) return;
+            const uint64_t hash = Hash(backing);
+            for (unsigned shift : {0u, 16u, 32u, 48u}) {
+                const auto bit = (hash >> shift) & 32767;
+                segment[bit >> 6] |= uint64_t{1} << (bit & 63);
+            }
+        }
+
+        void Record(uintptr_t backing) {
+            if (!backing) {
+                last_full_reset = sequence;
+                has_full_reset = true;
+            }
+            // No reader can overflow until the first wrap. Seed the first
+            // summary from the exact ring at that point.
+            if (!summary && sequence < backings.size()) return;
+            if (!summary) {
+                summary = std::make_unique<Summary>();
+                for (auto page : backings) AddToSummary((*summary)[0], page);
+            }
+            auto& segment = (*summary)[(sequence / backings.size()) % SummarySegments];
+            if (sequence % backings.size() == 0) segment.fill(0);
+            AddToSummary(segment, backing);
+        }
+
+        bool MayContain(uintptr_t backing, uint64_t first, uint64_t last) const {
+            const uint64_t hash = Hash(backing);
+            for (uint64_t n = first; n <= last; ++n) {
+                const auto& segment = (*summary)[n % SummarySegments];
+                bool match = true;
+                for (unsigned shift : {0u, 16u, 32u, 48u}) {
+                    const auto bit = (hash >> shift) & 32767;
+                    if (!(segment[bit >> 6] & (uint64_t{1} << (bit & 63)))) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) return true;
+            }
+            return false;
+        }
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+        // Shadow history is diagnostic only. It never changes the real invalidation decision.
+        static constexpr size_t HistoryLimit = 32768;
+        std::vector<uintptr_t> history;
+#endif
         uint64_t sequence = 0;
         uint64_t serial_seen = 0;
     } arm_code_shootdowns;
@@ -1921,6 +2022,9 @@ public:
     void begin_execution() {
         if (const auto& options = core_->code_cache.run_options; options && options->global_block_cache) {
             const auto stamp = options->global_block_cache->Touch();
+#if FIBERCPU_AARCH64_SMP
+            if (has_arm_address_space()) arm_code_cache().last_arm_use = stamp;
+#endif
             auto previous = core_->last_block_cache_use.load(std::memory_order_relaxed);
             while (previous < stamp &&
                    !core_->last_block_cache_use.compare_exchange_weak(previous, stamp, std::memory_order_relaxed)) {
@@ -2110,6 +2214,61 @@ public:
         on_code_cache_hard_reset();
     }
 
+    // The scheduler enumerates shared arenas once per MMU and private ones
+    // once per engine. A zero expected stamp queries the oldest candidate.
+    // Passing a returned stamp releases that candidate and returns bytes.
+    uint64_t oldest_block_cache_at_safe_point(bool shared, uint64_t expected) {
+        if (!core_ || core_->IsExecutionActive() || owning_engine_is_executing()) return 0;
+        const auto& options = core_->code_cache.run_options;
+        if (!options || !options->global_block_cache) return 0;
+#if FIBERCPU_AARCH64_SMP
+        if (has_arm_address_space()) {
+            if (active_arm_core_) return 0;
+            CodeCacheState* oldest = nullptr;
+            uint64_t* cursor = nullptr;
+            [[maybe_unused]] int lane = -1;
+            const auto consider = [&](CodeCacheState* cache, uint64_t& seen, int index) {
+                if (!cache || !cache->requested_block_bytes) return;
+                if (oldest && oldest->last_arm_use <= cache->last_arm_use) return;
+                oldest = cache;
+                cursor = &seen;
+                lane = index;
+            };
+            if (shared) {
+                consider(&core_->code_cache, core_->arm_code_shootdowns.serial_seen, -1);
+                // Direct slice callers can select a lane without preparing
+                // a topology through the scheduler.
+                for (int i = 0; i < MmuCore::kMaxArmVirtualCpus; ++i) {
+                    auto& slot = core_->arm_lane_code_caches[i];
+                    consider(slot.state.get(), slot.seen, i);
+                }
+            }
+            consider(arm_cache_.get(), arm_code_seen_, -1);
+            if (!oldest) return 0;
+            const auto stamp = std::max<uint64_t>(1, oldest->last_arm_use);
+            if (!expected) return stamp;
+            if (expected != stamp) return 0;
+            const auto bytes = oldest->requested_block_bytes;
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+            if (browser_cache_trace)
+                TraceCache(CacheEvent::Reclaim, core_->identity, oldest->generation, oldest->arm_block_allocations,
+                           oldest->CountValidBlocks(), bytes, lane);
+#endif
+            // No guest mapping changed. A reset marker would unnecessarily
+            // invalidate every other lane on its next dispatch.
+            select_arm_code_cache(false);
+            oldest->HardResetReleaseAll(1, 0);
+            *cursor = core_->arm_code_shootdowns.sequence;
+            on_code_cache_hard_reset();
+            return bytes;
+        }
+#endif
+        if (!shared) return 0;
+        const auto stamp = core_->last_block_cache_use.load(std::memory_order_relaxed);
+        if (!expected) return stamp;
+        return stamp == expected ? reclaim_block_cache_at_safe_point() : 0;
+    }
+
     // Scheduler-owner safe point only: no guest lane may still borrow any
     // of the selected core's decoded blocks. Reclaim serial as well as all
     // resident parallel arenas, preserving generation and run options.
@@ -2134,6 +2293,18 @@ public:
         }
 #endif
         if (!has_blocks) return 0;
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+        if (browser_cache_trace && has_arm_address_space()) {
+            const auto trace = [&](const CodeCacheState& cache, int lane) {
+                if (cache.requested_block_bytes)
+                    TraceCache(CacheEvent::Reclaim, core_->identity, cache.generation, cache.arm_block_allocations,
+                               cache.CountValidBlocks(), cache.requested_block_bytes, lane);
+            };
+            trace(core_->code_cache, -1);
+            for (int i = 0; i < core_->arm_parallel_cache_lanes; ++i)
+                if (const auto& slot = core_->arm_lane_code_caches[i]; slot.state) trace(*slot.state, i);
+        }
+#endif
 #if FIBERCPU_AARCH64_SMP
         if (has_arm_address_space()) select_arm_code_cache(false);
 #endif
@@ -2495,6 +2666,12 @@ public:
         arm_cache_lane_count_ = lane_count;
         if (lane >= 0) {
             auto& cache = arm_code_cache();
+#if FIBERCPU_BROWSER_SMP
+            if (cache.browser_owner != browser_lane) {
+                if (cache.requested_block_bytes) cache.HardResetReleaseAll();
+                cache.browser_owner = browser_lane;
+            }
+#endif
             cache.block_budget_bytes = arm_lane_block_budget(lane, lane_count);
             return;
         }
@@ -2627,6 +2804,16 @@ public:
         const auto base = reinterpret_cast<uintptr_t>(block->executable_page);
         cache.arm_blocks->Insert(block, {base, block->start_pc()});
         ++cache.arm_block_allocations;
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+        // Sample a stable subset of guest PCs across all caches, not every Nth allocation.
+        if (browser_cache_trace && (uint32_t(block->start_pc() >> 2) * 2654435761u >> 26) == 0) {
+            // Compare both layouts on identical decoded instructions, including
+            // sentinel slots and the allocator's 16-byte header alignment.
+            const unsigned units = block->sentinel_slot_index + unsigned(block->HasSentinel());
+            TraceCache(CacheEvent::CompactDecode, core_->identity, cache.generation, block->start_pc(),
+                       TraceBlockDigest(*block), (units << 16) | cache.last_block_size);
+        }
+#endif
 #if !FIBERCPU_AARCH64_SMP
         refresh_smc_armed_for_host_page(reinterpret_cast<HostAddr>(base));
 #endif

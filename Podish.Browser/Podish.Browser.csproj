@@ -151,8 +151,12 @@
                Text="Browser publish requires composite shared R2R and WebCIL."/>
         <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/scripts/shared_toolchain.py&quot; --root &quot;$(PodishSharedToolchainRoot)&quot; verify-msbuild --sdks &quot;$(MSBuildSDKsPath)&quot; --crossgen-pack &quot;$(SharedCrossgen2Pack)&quot; --crossgen &quot;$(Crossgen2Path)&quot; --tasks &quot;$(_WebAssemblySdkTasksAssembly)&quot; --emscripten-sdk &quot;$(EmscriptenSdkToolsPath)&quot; --emscripten-node &quot;$(EmscriptenNodeToolsPath)&quot; --emscripten-python &quot;$(EmscriptenPythonToolsPath)&quot; --runtime-pack &quot;$(MicrosoftNetCoreAppRuntimePackDir)&quot; --targeting-packs &quot;$(NetCoreTargetingPackRoot)&quot;"/>
     </Target>
+    <Import Project="native/browser-smp.targets" Condition="'$(FiberBrowserSmp)' == 'true'"/>
     <Target Name="AuditSharedBrowserPublish" AfterTargets="Publish">
-        <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/scripts/audit_shared_browser.py&quot; &quot;$([MSBuild]::NormalizePath('$(PublishDir)', 'wwwroot'))&quot; --out &quot;$([MSBuild]::NormalizePath('$(PublishDir)', 'browser-abi-manifest.json'))&quot;"/>
+        <PropertyGroup>
+            <_SmpAudit Condition="'$(FiberBrowserSmp)' == 'true'">--smp</_SmpAudit>
+        </PropertyGroup>
+        <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/scripts/audit_shared_browser.py&quot; &quot;$([MSBuild]::NormalizePath('$(PublishDir)', 'wwwroot'))&quot; --out &quot;$([MSBuild]::NormalizePath('$(PublishDir)', 'browser-abi-manifest.json'))&quot; $(_SmpAudit)"/>
     </Target>
 
     <!-- The R2R writer must emit shared WebCIL memory imports matching the

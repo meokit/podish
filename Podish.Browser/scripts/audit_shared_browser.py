@@ -48,7 +48,9 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def audit(site, angle=None):
+def audit(site, angle=None, smp=False):
+    # SharedFdTable retains ImmutableDictionary in the SMP build only.
+    expected = EXPECTED | {"System.Collections.Immutable"} if smp else EXPECTED
     framework = site / "_framework"
     files = {}
     for p in sorted(framework.glob("*.wasm")):
@@ -58,8 +60,8 @@ def audit(site, angle=None):
         logical = m[1]
         require(logical not in files, f"Duplicate Wasm module: {logical}")
         files[logical] = p
-    require(set(files) == EXPECTED,
-            f"Framework inventory differs: missing={sorted(EXPECTED - set(files))}, unexpected={sorted(set(files) - EXPECTED)}")
+    require(set(files) == expected,
+            f"Framework inventory differs: missing={sorted(expected - set(files))}, unexpected={sorted(set(files) - expected)}")
     # No nested/alternate copy of the managed/runtime modules.
     require(set(framework.rglob("*.wasm")) == set(files.values()), "Unexpected nested Wasm in framework")
     report = {}
@@ -104,7 +106,7 @@ for (const p of process.argv.slice(1)) {
     }
 }
 """, *br_files], check=True)
-    result = dict(schema=1, expected_count=len(EXPECTED), shared_count=len(report), modules=report,
+    result = dict(schema=1, expected_count=len(expected), shared_count=len(report), modules=report,
                   startup_sha256=sha(framework/"dotnet.js"), compressed_wasm_sha256=compressed)
     # ANGLE has its own private memory owner; do not include this independent
     # module in the framework accounting or demand that it be shared.
@@ -121,6 +123,7 @@ for (const p of process.argv.slice(1)) {
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("site", type=Path)
+    p.add_argument("--smp", action="store_true")
     p.add_argument("--angle-dir", type=Path)
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
@@ -130,7 +133,7 @@ def main():
         require(a.out.suffix == ".json" and a.site.resolve() not in a.out.parents,
                 "ABI manifest must be a JSON file outside the site")
         a.out.unlink(missing_ok=True)
-        report = audit(a.site.resolve(), a.angle_dir.resolve() if a.angle_dir else None)
+        report = audit(a.site.resolve(), a.angle_dir.resolve() if a.angle_dir else None, a.smp)
         tmp = a.out.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
         tmp.replace(a.out)

@@ -14,6 +14,7 @@
 
 #include "aarch64/block.h"
 #include "aarch64/integer.h"
+#include "aarch64_engine.h"
 #include "bindings.h"
 #include "jit/arm_direct_jit.h"
 #include "jit/arm_wasm_builder.h"
@@ -32,7 +33,7 @@ constexpr auto Exact = "JitMode=exact\0JitHotThreshold=1\0"sv;
 constexpr auto Off = "JitMode=off\0"sv;
 constexpr uint32_t Brk = 0xd4200000;
 
-EM_JS(int, TestTableEntryIsNull, (uint32_t slot), { return wasmTable.get(slot) == = null; });
+EM_JS(int, TestTableEntryIsNull, (uint32_t slot), { return Object.is(wasmTable.get(slot), null); });
 EM_JS(int, TestTableLength, (), { return wasmTable.length; });
 
 struct Machine {
@@ -56,7 +57,15 @@ struct Machine {
 
     void Run(uint64_t pc, uint64_t budget) const {
         AArch64_RegWrite(cpu, 32, pc);
+#if FIBERCPU_BROWSER_SMP
+        // This suite checks exact budgets and the owner-only batch table.
+        // AArch64_Run defaults to shared mode, reserved for the pool JIT.
+        cpu->mmu.select_arm_code_cache(false);
+        cpu->mmu.flush_pending_code_cache_before_run();
+        assert(fiberish::RunArmEngine(*cpu, 0, budget, false, false, false));
+#else
         assert(AArch64_Run(cpu, 0, budget, 0));
+#endif
     }
 
     void Map(uint64_t address, void* backing, uint8_t permissions) const {
@@ -97,6 +106,27 @@ void CheckEmitted(const ArmBlock& block, unsigned instructions, uint32_t dead = 
 #else
     assert(stats.dead_nzcv_mask == 0);
 #endif
+}
+
+void CheckBarrierCodegen() {
+    Machine jit{Exact};
+    // LDR X0,[X1]; STR X0,[X1]; DMB ISH; DSB SY; ADD X0,X0,#1; BRK
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{0xf9400020, 0xf9000020, 0xd5033bbf,
+                                                                0xd5033f9f, 0x91000400, Brk};
+    alignas(PageBytes) std::array<uint64_t, PageBytes / 8> data{41};
+    jit.Map(Pc, code.data(), 5);
+    jit.Map(Data, data.data(), 3);
+    AArch64_RegWrite(jit.cpu, 1, Data);
+    for (int pass = 0; pass < 3; ++pass) {
+        jit.Run(Pc, 48);
+        assert(jit.cpu->arm->x[0] == 42 && X86_GetFaultVector(jit.cpu) == 3);
+    }
+    const auto& block = jit.Compiled(Pc, code.data());
+    CheckEmitted(block, 5);
+    // Shared code must replay the first barrier through the interpreter.
+    fiberish::arm_jit::ArmWasmCompileStats stats;
+    const auto bytes = fiberish::arm_jit::CompileArmWasmBlock(block, nullptr, {}, false, &stats, true);
+    assert(!bytes.empty() && stats.emitted_mask == 3);
 }
 
 void CheckIntegerSequence(std::span<const uint32_t> words, uint32_t dead) {
@@ -383,6 +413,24 @@ void CheckFlagLiveness() {
     CheckIntegerSequence(full_block, 1);
 }
 
+void CheckCompactSlots() {
+    // The first wide slot puts its 64-bit target at byte 12. Updating
+    // either 32-bit link must not overwrite the target or next handler.
+    alignas(16) std::byte storage[4 * sizeof(DecodedOp)];
+    const auto payload = DecodedOp::Pack(0x1'12345678, 31, HasDataSlot | HasBranchLink, 32, 17);
+    const auto* op = new (storage) DecodedOpWithDataSlot{{.payload = payload}, Pc, BlockLink(&ArmBlock::Invalid)};
+    auto* exit = new (storage + 2 * sizeof(DecodedOp)) DecodedOp{};
+    auto* guard = new (storage + 3 * sizeof(DecodedOp)) DecodedOp{.payload = ~uint64_t{0}};
+    ArmBlock target{};
+    op->secondary = BlockLink(&target);
+    exit->FallthroughLink() = BlockLink(&ArmBlock::Invalid);
+    assert(op->head.NextOp() == exit && exit->NextOp<false>() == guard);
+    assert(op->head.GuestIndex() == 31 && op->head.Span() == 32 && op->head.BranchSuffix() == 17);
+    assert(op->head.payload == payload && op->primary == Pc);
+    assert(LoadBlockLink(op->secondary) == &target && LoadBlockLink(exit->FallthroughLink()) == &ArmBlock::Invalid);
+    assert(guard->payload == ~uint64_t{0});
+}
+
 void CheckIndirectBranches() {
     Machine jit{Exact};
     Machine ref{Off};
@@ -505,6 +553,50 @@ void CheckBudgetAndInvalidation() {
     jit.Run(Pc, 24);
     assert(jit.Compiled(Pc, code.data()).header.entry == slot);
     assert(AArch64_RegRead(jit.cpu, 1) == 6 && X86_GetFaultVector(jit.cpu) == 3);
+}
+
+void CheckLoopFallthroughAndReplay() {
+    Machine jit{"JitMode=region\0JitHotThreshold=1\0"sv};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0xf9400064, // LDR X4, [X3]
+        0x8b040021, // ADD X1, X1, X4
+        0x91002063, // ADD X3, X3, #8
+        0xf1000400, // SUBS X0, X0, #1
+        0x54ffff81, // B.NE -16
+        0x91002c25, // ADD X5, X1, #11
+        Brk,
+    };
+    alignas(PageBytes) std::array<uint64_t, PageBytes / 8> data{};
+    data[0] = data[data.size() - 2] = 13;
+    data[1] = data.back() = 17;
+    for (auto* m : {&ref, &jit}) {
+        m->Map(Pc, code.data(), 5);
+        m->Map(HighData, data.data(), 1);
+    }
+    auto run = [&](unsigned count, uint64_t start, unsigned budget) {
+        for (auto* m : {&ref, &jit}) {
+            AArch64_RegWrite(m->cpu, 0, count);
+            AArch64_RegWrite(m->cpu, 1, 1);
+            AArch64_RegWrite(m->cpu, 3, start);
+            AArch64_RegWrite(m->cpu, 5, 0);
+            m->Run(Pc, budget);
+        }
+        Compare(jit, ref);
+    };
+    run(8, HighData, 64);
+    jit.Compiled(Pc, code.data());
+    for (unsigned i = 1; i <= 30; ++i)
+        run(4, HighData, i);
+    run(1, HighData, 64);
+    assert(AArch64_RegRead(jit.cpu, 5) == 25);
+    run(2, HighData, 64);
+    assert(AArch64_RegRead(jit.cpu, 5) == 42);
+    // Fault at the first instruction after two backedges. The previous
+    // iteration's live NZCV, data and address must reach the interpreter.
+    run(3, HighData + PageBytes - 16, 64);
+    assert(X86_GetFaultVector(jit.cpu) == 14 && AArch64_GetFaultAddress(jit.cpu) == HighData + PageBytes);
+    assert(AArch64_RegRead(jit.cpu, 1) == 31 && AArch64_RegRead(jit.cpu, 32) == Pc);
 }
 
 void CheckCachedSelfLoop() {
@@ -1006,6 +1098,8 @@ void CheckEvictionThreshold() {
         jit.Map(Pc + page * PageBytes, code[page].data(), 5);
     }
     for (unsigned i = 0; i <= slots; ++i) {
+        if (i == slots)
+            jit.Run(Pc, 16); // Protect the first slot, force eviction of the second.
         const auto offset = i * words_per_block * sizeof(uint32_t);
         const auto pc = Pc + offset;
         const auto* backing = code[offset / PageBytes].data();
@@ -1015,7 +1109,8 @@ void CheckEvictionThreshold() {
         fiberish::ObserveArmDirectHotBlock(*jit.cpu, *block);
         jit.Compiled(pc, backing);
     }
-    const auto* evicted = jit.cpu->mmu.lookup_arm_block(Pc, reinterpret_cast<const uint8_t*>(code[0].data()));
+    jit.Compiled(Pc, code[0].data());
+    const auto* evicted = jit.cpu->mmu.lookup_arm_block(Pc + 8, reinterpret_cast<const uint8_t*>(code[0].data()));
     assert(evicted && !(evicted->flags & ArmBlock::FastJitFlag));
     assert(evicted->header.entry == evicted->FirstOp()->handler);
     assert(evicted->header.chain.jit_hot_count == 96);
@@ -1269,7 +1364,7 @@ struct AsyncBatchTest {
                 break;
 
             // Fill the last two slots with pending (not published)
-            // promises. The full-cache reset must cancel them as well.
+            // promises. Capacity pressure must not cancel them.
             std::array<ArmBlock*, 2> pending{};
             for (unsigned i = capacity - 2; i < capacity; ++i) {
                 auto& page = full[i];
@@ -1293,15 +1388,24 @@ struct AsyncBatchTest {
             newcomer->Map(pc, page.words.data(), 5);
             latest = &Decode(*newcomer, pc, page);
             Submit(*newcomer, *latest);
-            // Full-table reset must detach every arena, not just the
-            // oldest or submitting address space.
-            assert(!Live(*a) && !PendingOrLive(*a) && !Live(*b) && !PendingOrLive(*b));
-            assert(!Live(sibling) && !PendingOrLive(sibling));
+            // Capacity pressure keeps hot modules and in-flight tickets.
+            assert(Live(*a) && Live(*b) && Live(sibling));
             for (auto entry : {a_entry, b_entry, sibling_entry})
-                assert(TestTableEntryIsNull(entry));
+                assert(!TestTableEntryIsNull(entry));
             for (auto* block : pending)
-                assert(!PendingOrLive(*block) && !Live(*block));
-            assert(a->header.chain.jit_hot_count == 4096 && b->header.chain.jit_hot_count == 4096);
+                assert(PendingOrLive(*block) && !Live(*block));
+            unsigned cold = 0;
+            for (unsigned i = 0; i < capacity - 2; ++i) {
+                auto& m = i < capacity / 2 ? *donor : *other;
+                const auto* block = m.cpu->mmu.lookup_arm_block(Pc + uint64_t(i) * PageBytes,
+                                                                reinterpret_cast<const uint8_t*>(full[i].words.data()));
+                assert(block);
+                if (!Live(*block)) {
+                    assert(!PendingOrLive(*block) && block->header.chain.jit_hot_count == 4096);
+                    ++cold;
+                }
+            }
+            assert(cold == 1);
             assert(PendingOrLive(*latest) && !Live(*latest));
             donor.reset();
             other.reset();
@@ -1316,7 +1420,7 @@ struct AsyncBatchTest {
             legacy->Compiled(Pc, legacy_code.words.data());
             newcomer.reset();
             legacy.reset();
-            std::puts("Async batch: shared dispatch, cancellation, invalidation and full-table reset passed");
+            std::puts("Async batch: shared dispatch, cancellation, invalidation and CLOCK eviction passed");
             delete this;
             emscripten_force_exit(0);
             return;
@@ -1333,9 +1437,13 @@ int main(int argc, char** argv) {
         test->Schedule();
         emscripten_exit_with_live_runtime();
     }
+    // Start with a fresh table so the initial clock order is deterministic.
+    CheckCompactSlots();
+    CheckEvictionThreshold();
     CheckConditions();
     CheckIndirectBranches();
     CheckIntegerInstructions();
+    CheckBarrierCodegen();
     CheckFlagLiveness();
     CheckVectorInstructions();
     CheckScalarFloatBits();
@@ -1343,6 +1451,7 @@ int main(int argc, char** argv) {
     CheckVectorSelfLoop();
     CheckBudgetAndInvalidation();
     CheckCachedSelfLoop();
+    CheckLoopFallthroughAndReplay();
     CheckUnsupportedReplay();
     CheckMemoryReplay();
     CheckIndexedAndPairMemory();
@@ -1353,6 +1462,5 @@ int main(int argc, char** argv) {
     CheckMemoryGuards();
     CheckMemory();
     CheckSignedLoads();
-    CheckEvictionThreshold();
     CheckFullTableNoOwner();
 }

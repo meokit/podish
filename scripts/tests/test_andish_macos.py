@@ -96,7 +96,7 @@ class AndishMacosTest(unittest.TestCase):
     def test_preflight_must_point_to_bundled_image_and_persistent_volume(self):
         app = self.root / 'Andish.app'
         version = '1.0.0+' + '1' * 40
-        args = ['run', '--android-binder', '--wayland-server', '--network', 'private',
+        args = ['run', '--vcpus', '4', '--android-binder', '--wayland-server', '--network', 'private',
                 '--fs-backend', 'layerfs', '--data-volume-format', 'silkfs',
                 '--data-volume', '/Users/user/Library/Application Support/Andish/data:/data',
                 str(app / 'Contents/Resources/native')]

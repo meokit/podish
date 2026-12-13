@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <mutex>
+#if FIBERCPU_BROWSER_SMP
+#include <emscripten/atomic.h>
+#endif
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -114,15 +117,57 @@ void ArmLockedCopy(void* dest, const void* source, size_t size) {
     }
 }
 
+#if FIBERCPU_BROWSER_SMP
+// Shared with the JIT. Hold only one stripe, never across translation,
+// callbacks or scheduling. Park briefly if the owner was descheduled.
+class PairGuard {
+    std::atomic<uint32_t>& word;
+
+public:
+    explicit PairGuard(const void* host) : word(PairLockFor(host).held) {
+        for (;;) {
+            for (unsigned spin = 0; spin < 32; ++spin) {
+                uint32_t expected = 0;
+                if (!word.load(std::memory_order_relaxed) &&
+                    word.compare_exchange_weak(expected, 1, std::memory_order_acquire))
+                    return;
+            }
+            emscripten_atomic_wait_u32(reinterpret_cast<uint32_t*>(&word), 1, 10000);
+        }
+    }
+    ~PairGuard() { word.store(0, std::memory_order_release); }
+};
+#endif
+
 template <bool write>
 void ArmSharedCopySlow(void* dest, const void* source, size_t size, uint64_t address) {
-    if (!ArmNativeAtomicMemory(write ? dest : source, address, size)) {
+#if FIBERCPU_BROWSER_SMP
+    // Split ordinary transfers by actual host alignment, including external
+    // backing. Every chunk must synchronize with the scalar Wasm fast path.
+    if (browser_lane) {
+        address = reinterpret_cast<uintptr_t>(write ? dest : source);
+    } else
+#endif
+        if (!ArmNativeAtomicMemory(write ? dest : source, address, size)) {
         ArmLockedCopy<write>(dest, source, size);
         return;
     }
     auto* d = static_cast<uint8_t*>(dest);
     const auto* s = static_cast<const uint8_t*>(source);
     while (size) {
+#if FIBERCPU_BROWSER_SMP
+        auto* host = write ? d : s;
+        if (browser_lane && browser_lane->pages->Has(host)) {
+            const auto chunk = std::min(size, 16 - (reinterpret_cast<uintptr_t>(host) & 15));
+            PairGuard guard(host);
+            std::memcpy(d, s, chunk);
+            d += chunk;
+            s += chunk;
+            address += chunk;
+            size -= chunk;
+            continue;
+        }
+#endif
         size_t count;
         if (size >= 8 && !(address & 7)) {
             ArmCopyWord<uint64_t, write>(d, s);
@@ -174,6 +219,18 @@ extern "C" bool FiberArmAtomicCompareExchange(void* host, void* expected, const 
                 return NativeCompareExchangePair(host, expected, desired);
         }
     }
+#if FIBERCPU_BROWSER_SMP
+    if (browser_lane) {
+        // ResolveAtomic has checked natural alignment and page promotion.
+        PairGuard guard(host);
+        if (std::memcmp(host, expected, size) != 0) {
+            std::memcpy(expected, host, size);
+            return false;
+        }
+        std::memcpy(host, desired, size);
+        return true;
+    }
+#endif
     return WithArmMemoryLocked(host, size, [&] {
         if (std::memcmp(host, expected, size) == 0) {
             std::memcpy(host, desired, size);

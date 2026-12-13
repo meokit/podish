@@ -22,12 +22,36 @@ enum SlotFlag : uint8_t {
     HasBranchLink = 4,
 };
 
-struct alignas(16) DecodedOp {
+// wasm32 uses a 4-byte table index and a 4-byte block address. Keep
+// payload halves individually aligned even at odd 12-byte slot offsets.
+// The sentinel's low half is its mutable fallthrough link.
+#if defined(__wasm32__)
+struct SlotPayload {
+    uint32_t low, high;
+    constexpr SlotPayload(uint64_t value) : low(uint32_t(value)), high(uint32_t(value >> 32)) {}
+    constexpr operator uint64_t() const { return low | (uint64_t{high} << 32); }
+};
+using BlockLinkWord = uint32_t;
+inline constexpr size_t SlotAlignment = 4;
+#else
+using SlotPayload = uint64_t;
+using BlockLinkWord = uint64_t;
+inline constexpr size_t SlotAlignment = 16;
+#endif
+
+struct alignas(SlotAlignment) DecodedOp {
     HandlerFunc handler = nullptr;
     // Conditional branches store their fallthrough instruction count in
     // unused bits of the operand field.
-    // The sentinel uses the entire payload for its fallthrough link.
-    mutable uint64_t payload = 0;
+    mutable SlotPayload payload = 0;
+
+    BlockLinkWord& FallthroughLink() const {
+#if defined(__wasm32__)
+        return payload.low;
+#else
+        return payload;
+#endif
+    }
 
     static constexpr unsigned BranchSuffixShift = 46;
     // Compact B.cond carries a signed slot delta, budget adjustment, and
@@ -107,8 +131,13 @@ struct alignas(16) DecodedOp {
 
 struct DecodedOpWithDataSlot {
     DecodedOp head;
-    uint64_t primary = 0;            // Bound target, branch-register PC or immediate.
-    mutable uint64_t secondary = 0;  // Taken link for branches.
+#if defined(__wasm32__)
+    // Accessed by value only. Clang emits an unaligned i64.load.
+    [[gnu::packed]] uint64_t primary = 0;
+#else
+    uint64_t primary = 0;  // Bound target, branch-register PC or immediate.
+#endif
+    mutable BlockLinkWord secondary = 0;  // Taken link for branches.
 };
 
 inline const DecodedOpWithDataSlot& GetExtraOperands(const DecodedOp& slot) {
@@ -119,11 +148,18 @@ inline const BasicBlock* LoadBlockLink(uint64_t link) {
     return reinterpret_cast<const BasicBlock*>(static_cast<uintptr_t>(link));
 }
 
-inline uint64_t BlockLink(const BasicBlock* block) { return reinterpret_cast<uintptr_t>(block); }
+inline BlockLinkWord BlockLink(const BasicBlock* block) { return reinterpret_cast<uintptr_t>(block); }
 
-static_assert(sizeof(DecodedOp) == 16 && offsetof(DecodedOp, handler) == 0);
+static_assert(offsetof(DecodedOp, handler) == 0);
+static_assert(sizeof(DecodedOpWithDataSlot) == 2 * sizeof(DecodedOp));
+#if defined(__wasm32__)
+static_assert(sizeof(DecodedOp) == 12 && offsetof(DecodedOp, payload) == 4);
+static_assert(offsetof(DecodedOpWithDataSlot, primary) == 12);
+static_assert(offsetof(DecodedOpWithDataSlot, secondary) == 20);
+#else
+static_assert(sizeof(DecodedOp) == 16);
 static_assert(offsetof(DecodedOp, payload) == 8);
-static_assert(sizeof(DecodedOpWithDataSlot) == 32);
+#endif
 
 struct BasicBlockChainPrefix {
     uint32_t pc_low;
@@ -172,14 +208,20 @@ struct alignas(16) BasicBlock {
         HasInlineWordsFlag = 2,
         FastJitFlag = 4,
         NativeJitEligibleFlag = 8,
-        WasmBatchMemberFlag = 16
+        WasmBatchMemberFlag = 16,
+        WasmReferencedFlag = 32
     };
 
     BasicBlockHeader header;
     const uint8_t* executable_page = nullptr;
     uint8_t sentinel_slot_index = 0;
-    uint8_t flags = 0;
+    mutable uint8_t flags = 0;
     uint16_t invalidation_revision = 0;
+#if FIBERCPU_BROWSER_SMP
+    BasicBlock** browser_slot = nullptr;
+#elif FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+    uint32_t native_slab = 0;
+#endif
 
     uint64_t start_pc() const { return header.start_pc(); }
     unsigned inst_count() const { return header.inst_count(); }

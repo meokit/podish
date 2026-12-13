@@ -28,7 +28,9 @@ from static_files import StaticRoutes  # noqa: E402
 PAGE = r"""<!doctype html><meta charset=utf-8><link rel=icon href=data:,>
 <canvas width=960 height=540 style="border:1px solid #333"></canvas><pre style="font:10px monospace"></pre>
 <script type=module>
-import {createPodishWorkerClient} from '/src/worker-client.js';
+import {createPodishWorkerClient, setDefaultVcpus} from '/src/worker-client.js';
+import {policy} from '/src/android-device-config.js';
+setDefaultVcpus(policy.vcpus);
 const client=createPodishWorkerClient(), dec=new TextDecoder();
 const ev=window.evidence={started:false,result:null,startMs:null,frames:0,output:'',logs:[],errors:[],terminals:[]};
 const pre=document.querySelector('pre');
@@ -110,6 +112,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=False, mode=0o700)
     image_store = args.image_store.resolve()
     routes = StaticRoutes([("/fixture/", image_store),
+                           ("/spec/android/", ROOT / "spec/android"),
                            ("/src/", ROOT / "Podish.Browser/frontend/src"),
                            ("/public/", args.wwwroot)])
 
@@ -138,13 +141,19 @@ def main():
                          "imagePath": "/fixture/image.json", "memoryMiB": 1536,
                          "orientation": "landscape", "fps": 30})
     result = {"expect": args.expect, "imageStore": str(image_store), "config": json.loads(config)}
-    with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(args.wwwroot))) as server, \
+
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 128
+
+    with Server(("127.0.0.1", 0), functools.partial(Handler, directory=str(args.wwwroot))) as server, \
             sync_playwright() as pw:
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         browser = pw.chromium.launch(executable_path=args.chrome)
         page = browser.new_page(viewport={"width": 1000, "height": 640})
         console_errors = []
+        workers = []
+        page.on("worker", lambda worker: workers.append(worker.url))
         page.on("pageerror", lambda error: console_errors.append(str(error)))
         page.on("console", lambda message: console_errors.append(message.text)
                 if message.type == "error" else None)
@@ -200,6 +209,7 @@ def main():
             result["canvasStats"] = page.evaluate("window.canvasStats()")
             page.locator("canvas").screenshot(path=args.out / "final.png", timeout=15000)
         finally:
+            result["cpuWorkers"] = sum("/dotnet.native." in url or "/podish-worker.mjs" in url for url in workers)
             result["pageErrors"] = console_errors
             (args.out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
             try:

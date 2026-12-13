@@ -15,6 +15,8 @@ public sealed class AndroidDeviceConfig
     private const long MaxSafeQuotaBytes = 9007199254740991L;
     private static readonly JsonElement Contract = LoadContract();
     private static JsonElement Policy => Contract.GetProperty("browser");
+    public static int NativeVirtualCpuCount =>
+        Math.Min(Contract.GetProperty("native").GetProperty("vcpus").GetInt32(), KernelScheduler.MaxAArch64VirtualCpuCount);
 
     private AndroidDeviceConfig(string name, string imagePath, int memoryMiB, string orientation, int fps, string? dataVolumeId, long dataQuotaBytes, string externalStorage, int browserHwTimeoutMultiplier, bool browserHostNavigation)
     {
@@ -190,7 +192,13 @@ public sealed class AndroidDeviceConfig
             AndroidBinder = true,
             FileSystemMounts = dataMount == null ? [] : [dataMount],
             MemoryQuotaBytes = MemoryMiB * 1024L * 1024L,
+#if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
+            AArch64VirtualCpuCount = KernelScheduler.BrowserCpuCount,
+#elif PODISH_BROWSER_SYNC
+            AArch64VirtualCpuCount = 1,
+#else
             AArch64VirtualCpuCount = Policy.GetProperty("vcpus").GetInt32(),
+#endif
             CpuOptions = [.. Policy.GetProperty("cpuOptions").EnumerateArray().Select(x => x.GetString()!),
                 .. Policy.GetProperty("wasmCpuOptions").EnumerateArray().Select(x => x.GetString()!)],
             WaylandServer = true,
@@ -207,17 +215,17 @@ public sealed class AndroidDeviceConfig
 
     /// <summary>Structured arguments to the existing native CLI run handler. Never a host shell string.</summary>
     public string[] NativeSoftwareRunArguments(string image, string? dataVolume = null, long? quotaBytes = null,
-        IReadOnlyList<string>? dnsServers = null, bool tailscale = false, string? hwcPath = null) =>
-        NativeRunArguments(image, dataVolume, quotaBytes, dnsServers, tailscale, hwcPath, hostGl: null);
+        IReadOnlyList<string>? dnsServers = null, bool tailscale = false, string? hwcPath = null, int? virtualCpus = null) =>
+        NativeRunArguments(image, dataVolume, quotaBytes, dnsServers, tailscale, hwcPath, virtualCpus, hostGl: null);
 
     public string[] NativeHostGlRunArguments(string image, string eglDirectory, string compositorPath,
         string? dataVolume = null, long? quotaBytes = null, IReadOnlyList<string>? dnsServers = null,
-        bool tailscale = false, string? hwcPath = null) =>
-        NativeRunArguments(image, dataVolume, quotaBytes, dnsServers, tailscale, hwcPath,
+        bool tailscale = false, string? hwcPath = null, int? virtualCpus = null) =>
+        NativeRunArguments(image, dataVolume, quotaBytes, dnsServers, tailscale, hwcPath, virtualCpus,
             (Path.GetFullPath(eglDirectory), Path.GetFullPath(compositorPath)));
 
     private string[] NativeRunArguments(string image, string? dataVolume, long? quotaBytes,
-        IReadOnlyList<string>? dnsServers, bool tailscale, string? hwcPath,
+        IReadOnlyList<string>? dnsServers, bool tailscale, string? hwcPath, int? virtualCpus,
         (string EglDirectory, string CompositorPath)? hostGl)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(image);
@@ -236,7 +244,7 @@ public sealed class AndroidDeviceConfig
             "--fs-backend", dataVolume == null ? "overlay-tmpfs" : "layerfs", "--wayland-server",
             "--wayland-desktop-size", FormattableString.Invariant($"{Width}x{Height}"),
             "--memory", MemoryMiB.ToString(CultureInfo.InvariantCulture) + "M",
-            "--vcpus", Policy.GetProperty("vcpus").GetInt32().ToString(CultureInfo.InvariantCulture)
+            "--vcpus", (virtualCpus ?? NativeVirtualCpuCount).ToString(CultureInfo.InvariantCulture)
         ];
         if (tailscale) args.Add("--tailscale");
         if (dataVolume != null)

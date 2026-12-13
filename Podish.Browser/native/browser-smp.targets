@@ -1,0 +1,16 @@
+<Project>
+    <PropertyGroup>
+        <EmccExtraLDFlags>$(EmccExtraLDFlags) -sPTHREAD_POOL_SIZE=fiberSmpWorkerCount -sPTHREAD_POOL_SIZE_STRICT=2 -sDEFAULT_PTHREAD_STACK_SIZE=4194304 --pre-js &quot;$(MSBuildThisFileDirectory)smp-worker.js&quot;</EmccExtraLDFlags>
+    </PropertyGroup>
+    <!-- The locked CoreCLR SDK passes the incoming API list only for Debug.
+         Emscripten also needs this key in Release to use the fingerprinted script. -->
+    <ItemGroup>
+        <_EmccIncomingModuleJSAPI Include="mainScriptUrlOrBlob"/>
+    </ItemGroup>
+    <Target Name="ConfigureBrowserSmpWorkers" AfterTargets="GenerateEmccExports"
+            Condition="'$(Configuration)' != 'Debug'">
+        <PropertyGroup>
+            <EmccExtraLDFlags>$(EmccExtraLDFlags) -sINCOMING_MODULE_JS_API=$(_EmccIncomingModuleJSAPIs)</EmccExtraLDFlags>
+        </PropertyGroup>
+    </Target>
+</Project>

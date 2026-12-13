@@ -15,12 +15,10 @@ enum class SystemOp {
 
 inline SystemOp DecodeSystemOp(uint32_t word) {
     if ((word & 0xfffff01f) == 0xd503201f) return SystemOp::Hint;
+    if (IsDataBarrier(word)) return SystemOp::DataBarrier;
     switch (word & 0xfffff0ff) {
         case 0xd503305f:
             return SystemOp::ClearExclusive;
-        case 0xd503309f:  // DSB
-        case 0xd50330bf:
-            return SystemOp::DataBarrier;  // DMB
         case 0xd50330df:
             return SystemOp::Refetch;  // ISB
     }

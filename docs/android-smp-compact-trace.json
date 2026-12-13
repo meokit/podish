@@ -1,0 +1,750 @@
+{
+  "counts": {
+    "incremental": {
+      "max_gap": 28950,
+      "events": 292,
+      "pages_scanned": 1230735,
+      "pages_invalidated": 5988,
+      "retained_bytes": 5486864704,
+      "no_match": 186
+    },
+    "overflow": {
+      "unknown": 13,
+      "unknown_bytes": 154968992,
+      "bytes_2": 66335696,
+      "bytes_1": 43431616,
+      "bytes_0": 77324480,
+      "no_match": 1,
+      "no_match_bytes": 32122800
+    },
+    "layout": {
+      "samples": 148765,
+      "slots": 1717792,
+      "previous_bytes": 32245152,
+      "compact_bytes": 26300704,
+      "padding_bytes": 926720
+    },
+    "decode": {
+      "total": 148765,
+      "bytes_0": 10504944,
+      "first_in_lane": 113480,
+      "bytes_1": 7858864,
+      "bytes_2": 7936896,
+      "same_generation": 1242,
+      "after_global": 16195,
+      "other_reset": 9130,
+      "after_overflow": 8718,
+      "overflow_no_match_only": 340,
+      "sites_in_1_caches": 29797,
+      "sites_in_3_caches": 21163,
+      "multi_cache_bytes": 21176528,
+      "sites_in_2_caches": 10097
+    },
+    "batch": {
+      "modules": 12980,
+      "bytes": 278834028,
+      "members": 310950
+    },
+    "member": {
+      "total": 310950,
+      "first_in_lane": 280146,
+      "other_block": 1598,
+      "same_block": 500,
+      "after_global": 16939,
+      "after_overflow": 11767
+    },
+    "compile": {
+      "total": 94610,
+      "first_in_lane": 49689,
+      "repeat_site": 35615,
+      "lru_4096": 8298,
+      "same_block": 37017,
+      "new_mmu": 9344,
+      "other_block": 125,
+      "new_pc": 261,
+      "other_reset": 3811,
+      "after_global": 2431,
+      "after_overflow": 1537,
+      "overflow_no_match_only": 4,
+      "distinct_lane_modules": 49390,
+      "distinct_modules": 31909,
+      "cross_lane_extra": 17481,
+      "repeat_local": 45220
+    },
+    "peer": {
+      "total": 33239,
+      "first_in_lane": 18187,
+      "lru_4096": 1293,
+      "same_block": 10956,
+      "other_block": 84,
+      "other_reset": 1867,
+      "after_global": 1192,
+      "after_overflow": 953,
+      "overflow_no_match_only": 8
+    },
+    "local": {
+      "total": 89315,
+      "lru_256": 13252,
+      "lru_1024": 38640,
+      "lru_4096": 89315,
+      "first_in_lane": 18267,
+      "same_block": 61945,
+      "other_block": 324,
+      "other_reset": 4171,
+      "after_global": 2393,
+      "after_overflow": 2215,
+      "overflow_no_match_only": 20
+    },
+    "gaps": {
+      "above_1024": 14,
+      "above_2048": 14,
+      "above_4096": 14,
+      "above_8192": 14,
+      "above_16384": 14,
+      "above_32768": 13,
+      "max": 88872
+    }
+  },
+  "victims": {
+    "3": {
+      "bytes_0": 2651184,
+      "blocks": 22973,
+      "valid": 22973,
+      "bytes_1": 420928,
+      "bytes_2": 737776,
+      "redecoded_sample_bytes": 5104,
+      "resubmitted": 257,
+      "reinstalled": 18
+    },
+    "7": {
+      "bytes_0": 1199760,
+      "blocks": 8578,
+      "valid": 8578,
+      "bytes_1": 288608
+    },
+    "19": {
+      "bytes_0": 1338768,
+      "blocks": 14060,
+      "valid": 14060,
+      "bytes_1": 694416,
+      "bytes_2": 268432,
+      "redecoded_sample_bytes": 6944
+    },
+    "31": {
+      "bytes_0": 1963520,
+      "blocks": 33519,
+      "valid": 33519,
+      "bytes_1": 1863376,
+      "bytes_2": 1706064,
+      "redecoded_sample_bytes": 35888
+    },
+    "33": {
+      "bytes_0": 1492912,
+      "blocks": 18365,
+      "valid": 18365,
+      "bytes_1": 898720,
+      "bytes_2": 940080,
+      "redecoded_sample_bytes": 19744,
+      "resubmitted": 532,
+      "reinstalled": 140
+    },
+    "34": {
+      "bytes_0": 1741424,
+      "blocks": 24779,
+      "valid": 24779,
+      "bytes_1": 1133216,
+      "bytes_2": 1171856,
+      "redecoded_sample_bytes": 17648,
+      "reinstalled": 691,
+      "resubmitted": 676
+    },
+    "52": {
+      "bytes_0": 1993472,
+      "blocks": 26796,
+      "valid": 26796,
+      "bytes_1": 807344,
+      "bytes_2": 1392448,
+      "redecoded_sample_bytes": 18976
+    },
+    "60": {
+      "bytes_0": 1763568,
+      "blocks": 25677,
+      "valid": 25677,
+      "bytes_1": 1195472,
+      "bytes_2": 1002464,
+      "redecoded_sample_bytes": 23376
+    },
+    "65": {
+      "bytes_0": 5917232,
+      "blocks": 71448,
+      "valid": 71448,
+      "bytes_1": 3384048,
+      "bytes_2": 3170576,
+      "redecoded_sample_bytes": 56112,
+      "resubmitted": 22,
+      "reinstalled": 1
+    },
+    "67": {
+      "bytes_0": 1840224,
+      "blocks": 18631,
+      "valid": 18631,
+      "bytes_1": 747296,
+      "bytes_2": 572544,
+      "redecoded_sample_bytes": 3248
+    },
+    "76": {
+      "bytes_0": 909472,
+      "blocks": 8098,
+      "valid": 8098,
+      "bytes_1": 230704,
+      "bytes_2": 225328
+    },
+    "176": {
+      "bytes_0": 1068288,
+      "blocks": 10425,
+      "valid": 10425,
+      "bytes_1": 294352,
+      "bytes_2": 365104
+    },
+    "183": {
+      "bytes_0": 1326912,
+      "blocks": 12941,
+      "valid": 12941,
+      "bytes_1": 439344,
+      "bytes_2": 437120,
+      "redecoded_sample_bytes": 736
+    },
+    "186": {
+      "bytes_0": 1979472,
+      "blocks": 26331,
+      "valid": 26331,
+      "bytes_1": 1196960,
+      "bytes_2": 1124336,
+      "redecoded_sample_bytes": 39312
+    },
+    "193": {
+      "bytes_0": 1316144,
+      "blocks": 12516,
+      "valid": 12516,
+      "bytes_1": 337040,
+      "bytes_2": 333824
+    },
+    "194": {
+      "bytes_0": 1232736,
+      "blocks": 12777,
+      "valid": 12777,
+      "bytes_1": 447184,
+      "bytes_2": 419552
+    },
+    "197": {
+      "bytes_0": 1398912,
+      "blocks": 14673,
+      "valid": 14673,
+      "bytes_1": 462496,
+      "bytes_2": 516224
+    },
+    "200": {
+      "bytes_0": 1188144,
+      "blocks": 13581,
+      "valid": 13581,
+      "bytes_1": 480000,
+      "bytes_2": 504064,
+      "redecoded_sample_bytes": 8736
+    },
+    "207": {
+      "bytes_0": 1396080,
+      "blocks": 16082,
+      "valid": 16082,
+      "bytes_1": 583856,
+      "bytes_2": 594432,
+      "redecoded_sample_bytes": 5888
+    },
+    "218": {
+      "bytes_0": 1250288,
+      "blocks": 13391,
+      "valid": 13391,
+      "bytes_1": 443248,
+      "bytes_2": 492624
+    },
+    "219": {
+      "bytes_0": 2087776,
+      "blocks": 24998,
+      "valid": 23630,
+      "bytes_1": 895824,
+      "bytes_2": 1022064,
+      "redecoded_sample_bytes": 1888
+    },
+    "222": {
+      "bytes_0": 1164624,
+      "blocks": 11616,
+      "valid": 11616,
+      "bytes_1": 452448,
+      "bytes_2": 381056
+    },
+    "223": {
+      "bytes_0": 26881152,
+      "blocks": 422750,
+      "valid": 403909,
+      "bytes_1": 22597392,
+      "bytes_2": 23136144,
+      "redecoded_sample_bytes": 707296,
+      "reinstalled": 2270,
+      "resubmitted": 6522
+    },
+    "224": {
+      "bytes_0": 5990016,
+      "blocks": 80985,
+      "valid": 76782,
+      "bytes_1": 3546160,
+      "bytes_2": 3737072,
+      "redecoded_sample_bytes": 16704
+    },
+    "232": {
+      "bytes_0": 1489808,
+      "blocks": 17385,
+      "valid": 17385,
+      "bytes_1": 772160,
+      "bytes_2": 695392,
+      "redecoded_sample_bytes": 12944,
+      "resubmitted": 45,
+      "reinstalled": 8
+    },
+    "240": {
+      "bytes_0": 1128432,
+      "blocks": 12632,
+      "valid": 12632,
+      "bytes_1": 496848,
+      "bytes_2": 497344,
+      "redecoded_sample_bytes": 4912
+    },
+    "250": {
+      "bytes_0": 1126064,
+      "blocks": 11979,
+      "valid": 11979,
+      "bytes_1": 441376,
+      "bytes_2": 372704
+    },
+    "253": {
+      "bytes_0": 1903696,
+      "blocks": 25561,
+      "valid": 25561,
+      "bytes_1": 1090992,
+      "bytes_2": 1132000,
+      "redecoded_sample_bytes": 18896,
+      "reinstalled": 39,
+      "resubmitted": 372
+    },
+    "258": {
+      "bytes_0": 2980912,
+      "blocks": 36706,
+      "valid": 36706,
+      "bytes_1": 1373824,
+      "bytes_2": 1490432
+    },
+    "263": {
+      "bytes_0": 4435536,
+      "blocks": 62722,
+      "valid": 62550,
+      "bytes_1": 2942320,
+      "bytes_2": 2945328,
+      "redecoded_sample_bytes": 73072,
+      "resubmitted": 184,
+      "reinstalled": 11
+    },
+    "272": {
+      "bytes_0": 9978528,
+      "blocks": 193479,
+      "valid": 88183,
+      "bytes_1": 9121840,
+      "bytes_2": 9502496,
+      "redecoded_sample_bytes": 32176,
+      "reinstalled": 57
+    },
+    "277": {
+      "bytes_0": 18793504,
+      "blocks": 247756,
+      "valid": 237906,
+      "bytes_1": 13307408,
+      "bytes_2": 13803440,
+      "redecoded_sample_bytes": 36096,
+      "resubmitted": 54
+    },
+    "278": {
+      "bytes_0": 3203248,
+      "blocks": 41067,
+      "valid": 41067,
+      "bytes_1": 1825168,
+      "bytes_2": 1689424,
+      "redecoded_sample_bytes": 16928
+    },
+    "279": {
+      "bytes_0": 1478048,
+      "blocks": 13724,
+      "valid": 13724,
+      "bytes_1": 331136,
+      "bytes_2": 476704,
+      "redecoded_sample_bytes": 3376
+    },
+    "281": {
+      "bytes_0": 1242128,
+      "blocks": 12291,
+      "valid": 12291,
+      "bytes_1": 310704,
+      "bytes_2": 434512,
+      "redecoded_sample_bytes": 1104
+    },
+    "282": {
+      "bytes_0": 1759664,
+      "blocks": 26089,
+      "valid": 26089,
+      "bytes_1": 1238304,
+      "bytes_2": 1184240,
+      "redecoded_sample_bytes": 7952
+    },
+    "283": {
+      "bytes_0": 1507440,
+      "blocks": 15224,
+      "valid": 15224,
+      "bytes_1": 589184,
+      "bytes_2": 431424
+    },
+    "284": {
+      "bytes_0": 1478672,
+      "blocks": 18740,
+      "valid": 18740,
+      "bytes_1": 719488,
+      "bytes_2": 767968,
+      "redecoded_sample_bytes": 11120,
+      "reinstalled": 148,
+      "resubmitted": 243
+    },
+    "542": {
+      "bytes_0": 10673936,
+      "blocks": 135579,
+      "valid": 135555,
+      "bytes_1": 7118032,
+      "bytes_2": 7008400,
+      "redecoded_sample_bytes": 260640,
+      "resubmitted": 3152,
+      "reinstalled": 1465
+    },
+    "621": {
+      "bytes_0": 3294032,
+      "blocks": 32718,
+      "valid": 32718,
+      "bytes_1": 1179488,
+      "bytes_2": 1329152,
+      "redecoded_sample_bytes": 5568
+    },
+    "652": {
+      "bytes_0": 11182832,
+      "blocks": 153693,
+      "valid": 153669,
+      "bytes_1": 8109216,
+      "bytes_2": 8496720,
+      "redecoded_sample_bytes": 180944,
+      "reinstalled": 116,
+      "resubmitted": 643
+    },
+    "699": {
+      "bytes_0": 6163312,
+      "blocks": 70640,
+      "valid": 70616,
+      "bytes_1": 3473424,
+      "bytes_2": 3023056,
+      "redecoded_sample_bytes": 42336,
+      "reinstalled": 15,
+      "resubmitted": 68
+    },
+    "713": {
+      "bytes_0": 13382112,
+      "blocks": 180016,
+      "valid": 179992,
+      "bytes_1": 9472464,
+      "bytes_2": 10315584,
+      "redecoded_sample_bytes": 142384,
+      "reinstalled": 109,
+      "resubmitted": 507
+    },
+    "727": {
+      "bytes_0": 16326736,
+      "blocks": 225345,
+      "valid": 218942,
+      "bytes_1": 11205056,
+      "bytes_2": 11992688,
+      "redecoded_sample_bytes": 96384,
+      "resubmitted": 258,
+      "reinstalled": 60
+    },
+    "757": {
+      "bytes_0": 7082128,
+      "blocks": 86127,
+      "valid": 86103,
+      "bytes_1": 4131392,
+      "bytes_2": 4270560,
+      "redecoded_sample_bytes": 197616,
+      "resubmitted": 1422,
+      "reinstalled": 206
+    },
+    "852": {
+      "bytes_0": 7375344,
+      "blocks": 84592,
+      "valid": 84568,
+      "bytes_1": 3764432,
+      "bytes_2": 4035232,
+      "redecoded_sample_bytes": 71936,
+      "resubmitted": 149,
+      "reinstalled": 15
+    },
+    "945": {
+      "bytes_0": 1377136,
+      "blocks": 22202,
+      "valid": 22202,
+      "bytes_1": 1232384,
+      "bytes_2": 1139424
+    },
+    "968": {
+      "bytes_0": 9939136,
+      "blocks": 135125,
+      "valid": 134958,
+      "bytes_1": 7218304,
+      "bytes_2": 7189248,
+      "redecoded_sample_bytes": 113456,
+      "reinstalled": 21,
+      "resubmitted": 260
+    },
+    "997": {
+      "bytes_0": 7674480,
+      "blocks": 101732,
+      "valid": 101708,
+      "bytes_1": 5086272,
+      "bytes_2": 5349936,
+      "redecoded_sample_bytes": 73040,
+      "resubmitted": 249,
+      "reinstalled": 35
+    },
+    "1052": {
+      "bytes_0": 5595536,
+      "blocks": 67003,
+      "valid": 66979,
+      "bytes_1": 2704624,
+      "bytes_2": 3500160,
+      "redecoded_sample_bytes": 15920
+    },
+    "1078": {
+      "bytes_0": 5540992,
+      "blocks": 77166,
+      "valid": 77156,
+      "bytes_1": 3848864,
+      "bytes_2": 4263920,
+      "redecoded_sample_bytes": 27920,
+      "resubmitted": 59,
+      "reinstalled": 49
+    },
+    "1091": {
+      "bytes_0": 5601552,
+      "blocks": 61363,
+      "valid": 61339,
+      "bytes_1": 2524272,
+      "bytes_2": 2641760,
+      "redecoded_sample_bytes": 14128,
+      "resubmitted": 22
+    },
+    "1105": {
+      "bytes_0": 6880432,
+      "blocks": 95635,
+      "valid": 95611,
+      "bytes_1": 5290448,
+      "bytes_2": 4710496,
+      "redecoded_sample_bytes": 36192,
+      "resubmitted": 19
+    },
+    "1123": {
+      "bytes_0": 11483136,
+      "blocks": 160497,
+      "valid": 160473,
+      "bytes_1": 8632032,
+      "bytes_2": 8894144,
+      "redecoded_sample_bytes": 129584,
+      "reinstalled": 353,
+      "resubmitted": 631
+    },
+    "1150": {
+      "bytes_0": 8789440,
+      "blocks": 149256,
+      "valid": 149232,
+      "bytes_1": 9427424,
+      "bytes_2": 8978912,
+      "redecoded_sample_bytes": 63120,
+      "resubmitted": 304,
+      "reinstalled": 182
+    },
+    "1184": {
+      "bytes_0": 8681040,
+      "blocks": 166889,
+      "valid": 166739,
+      "bytes_1": 10642096,
+      "bytes_2": 10284448,
+      "redecoded_sample_bytes": 32752,
+      "resubmitted": 28
+    },
+    "1228": {
+      "bytes_0": 8618272,
+      "blocks": 128845,
+      "valid": 128821,
+      "bytes_1": 7390176,
+      "bytes_2": 7262592,
+      "redecoded_sample_bytes": 60672,
+      "resubmitted": 16,
+      "reinstalled": 2
+    },
+    "1263": {
+      "bytes_0": 3780704,
+      "blocks": 74732,
+      "valid": 74708,
+      "bytes_1": 5008032,
+      "bytes_2": 4616272,
+      "redecoded_sample_bytes": 30560
+    },
+    "1284": {
+      "bytes_0": 9049456,
+      "blocks": 131168,
+      "valid": 131144,
+      "bytes_1": 7666816,
+      "bytes_2": 7106336,
+      "redecoded_sample_bytes": 87088,
+      "resubmitted": 210,
+      "reinstalled": 5
+    },
+    "1319": {
+      "bytes_0": 5299984,
+      "blocks": 64200,
+      "valid": 64176,
+      "bytes_1": 3102656,
+      "bytes_2": 3044432,
+      "redecoded_sample_bytes": 1856
+    },
+    "1336": {
+      "bytes_0": 4896528,
+      "blocks": 56525,
+      "valid": 56501,
+      "bytes_1": 2679728,
+      "bytes_2": 2366384,
+      "redecoded_sample_bytes": 9760
+    },
+    "1350": {
+      "bytes_0": 5211376,
+      "blocks": 57096,
+      "valid": 57072,
+      "bytes_1": 2082912,
+      "bytes_2": 2737264,
+      "redecoded_sample_bytes": 7360,
+      "resubmitted": 20
+    },
+    "1366": {
+      "bytes_0": 5306032,
+      "blocks": 53917,
+      "valid": 53893,
+      "bytes_1": 2282288,
+      "bytes_2": 1913424
+    },
+    "1382": {
+      "bytes_0": 6003088,
+      "blocks": 56915,
+      "valid": 56891,
+      "bytes_1": 2158480,
+      "bytes_2": 1977776,
+      "redecoded_sample_bytes": 5776,
+      "resubmitted": 15
+    },
+    "1416": {
+      "bytes_0": 5412672,
+      "blocks": 58465,
+      "valid": 58441,
+      "bytes_1": 2301584,
+      "bytes_2": 2662672,
+      "redecoded_sample_bytes": 304
+    }
+  },
+  "smp": {
+    "repeated": 1042795,
+    "migrations": 142863,
+    "compiles": 94610,
+    "peer_reuses": 33239,
+    "local_reuses": 89315,
+    "evictions": 208217,
+    "solo_dispatches": 123959
+  },
+  "global": [
+    {
+      "sec": 103.57,
+      "bytes": 53362848
+    },
+    {
+      "sec": 122.21,
+      "bytes": 59236016
+    },
+    {
+      "sec": 130.26,
+      "bytes": 54238432
+    },
+    {
+      "sec": 140.85,
+      "bytes": 60471888
+    },
+    {
+      "sec": 154.97,
+      "bytes": 63845008
+    },
+    {
+      "sec": 160.53,
+      "bytes": 63277168
+    },
+    {
+      "sec": 164.06,
+      "bytes": 68137648
+    },
+    {
+      "sec": 169.1,
+      "bytes": 52510032
+    },
+    {
+      "sec": 177.17,
+      "bytes": 73784480
+    },
+    {
+      "sec": 203.4,
+      "bytes": 51668272
+    },
+    {
+      "sec": 207.94,
+      "bytes": 53228336
+    },
+    {
+      "sec": 212.98,
+      "bytes": 53438272
+    },
+    {
+      "sec": 226.1,
+      "bytes": 55940448
+    }
+  ],
+  "release_ms": [
+    7.29,
+    6.5,
+    5.93,
+    5.76,
+    7.58,
+    7.83,
+    7.39,
+    7.16,
+    7.32,
+    6.17,
+    5.32,
+    6.61,
+    7.39
+  ],
+  "local_flushes": 0,
+  "content": 231.15,
+  "vcpus": 2
+}

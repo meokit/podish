@@ -41,7 +41,7 @@ public sealed class AndroidDeviceConfigTests
         var spec = device.CreateBrowserSpec("http://localhost/android/image.json", 24, 80, (_, _, _, _) => {});
         Assert.Equal("/init", spec.Exe);
         Assert.Equal(1536L * 1024 * 1024, spec.MemoryQuotaBytes);
-        Assert.Equal(1, spec.AArch64VirtualCpuCount);
+        Assert.Equal(2, spec.AArch64VirtualCpuCount);
         Assert.Equal(new[] { "JitMode=exact", "BlockCacheSize=64m", "GlobalBlockCacheSize=384m", "WasmJitBatch=1", "WasmJitBatchSlots=4096", "JitHotThreshold=2048" }, spec.CpuOptions);
         Assert.True(spec.AndroidBinder);
         Assert.True(spec.WaylandServer);
@@ -109,6 +109,22 @@ public sealed class AndroidDeviceConfigTests
         var software = device.NativeSoftwareRunArguments("image");
         Assert.DoesNotContain("--gles", software);
         Assert.DoesNotContain("androidboot.podish_host_gl=1", software);
+    }
+
+    [Fact]
+    public void NativeCpuPolicyRespectsBuildAndOverride()
+    {
+        var device = AndroidDeviceConfig.Default;
+        var args = device.NativeSoftwareRunArguments("image");
+#if FIBER_AARCH64_SMP
+        Assert.Equal("4", args[Array.IndexOf(args, "--vcpus") + 1]);
+#else
+        Assert.Equal("1", args[Array.IndexOf(args, "--vcpus") + 1]);
+#endif
+        var solo = device.NativeSoftwareRunArguments("image", virtualCpus: 1);
+        Assert.Equal("1", solo[Array.IndexOf(solo, "--vcpus") + 1]);
+        var hostGl = device.NativeHostGlRunArguments("image", "egl", "compositor", virtualCpus: 1);
+        Assert.Equal("1", hostGl[Array.IndexOf(hostGl, "--vcpus") + 1]);
     }
 
     [Fact]

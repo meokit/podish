@@ -30,6 +30,11 @@ public input hashes and builds the patched runtime, Crossgen2 and WebCIL tools;
 publish verifies the toolchain and every shared-memory framework Wasm module before
 exposing the output. See [toolchain lock and CI](../docs/browser-shared-toolchain.md).
 
+AArch64 and dual builds include [guest SMP](../docs/browser-smp.md) by default.
+Android starts with two vCPUs and Linux with one. Set `?vcpus=2`, `?vcpus=3` or `?vcpus=4`
+to start one additional pthread Worker per extra vCPU. Use `publish --no-smp`
+for a single-core build and omit `--smp` when auditing that build.
+
 For GLES/WebGPU, build the **independent** ANGLE module with the existing pinned
 source pipeline, not the CoreCLR Emscripten SDK:
 
@@ -38,7 +43,7 @@ python3 Podish.Browser/scripts/angle_module.py \
   --build-root "$HOME/.cache/podish/angle-source" --out artifacts/angle-webgpu
 mkdir artifacts/browser/wwwroot/angle-webgpu
 cp artifacts/angle-webgpu/{angle-webgpu.mjs,angle-webgpu.wasm,gles-commands.mjs,probe.html} artifacts/browser/wwwroot/angle-webgpu/
-python3 Podish.Browser/scripts/audit_shared_browser.py artifacts/browser/wwwroot \
+python3 Podish.Browser/scripts/audit_shared_browser.py --smp artifacts/browser/wwwroot \
   --angle-dir artifacts/browser/wwwroot/angle-webgpu --out artifacts/browser/browser-abi-manifest.json
 ```
 

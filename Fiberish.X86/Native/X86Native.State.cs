@@ -84,6 +84,9 @@ public unsafe partial class X86Native
     [LibraryImport(LibName, EntryPoint = "X86_GetBlockCacheUseStamp")]
     public static partial ulong GetBlockCacheUseStamp(IntPtr state);
 
+    [LibraryImport(LibName, EntryPoint = "X86_OldestBlockCacheAtSafePoint")]
+    public static partial ulong OldestBlockCacheAtSafePoint(IntPtr state, int shared, ulong expected);
+
     [LibraryImport(LibName, EntryPoint = "X86_ReclaimBlockCacheAtSafePoint")]
     public static partial ulong ReclaimBlockCacheAtSafePoint(IntPtr state);
 

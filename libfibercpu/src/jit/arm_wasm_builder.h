@@ -23,7 +23,7 @@ struct ArmWasmCompileStats {
 
 std::vector<uint8_t> CompileArmWasmBlock(const aarch64::detail::BasicBlock& block, aarch64::detail::HandlerFunc leave,
                                          std::string_view debug_name = {}, bool allow_self_loop = false,
-                                         ArmWasmCompileStats* stats = nullptr);
+                                         ArmWasmCompileStats* stats = nullptr, bool shared = false);
 
 // A single module with a body for each eligible block and one exported dispatcher.
 struct ArmWasmBatch {

@@ -1,7 +1,7 @@
 {
   "architecture": "aarch64",
   "profile_format": "FIBCPP-AARCH64-01",
-  "generated_source_version": 2,
+  "generated_source_version": 3,
   "top": 8000,
   "training": {
     "image_manifest_digest": "sha256:ae05c795afb65b6f4b8ef476e6454b830af509fe7a03f16cfe7df9786cfb29bd",
@@ -33,7 +33,7 @@
     }
   },
   "expected_generated_cpp": {
-    "bytes": 13036866,
-    "sha256": "256638e4de53cea0e379e21ee0df96f423ceb33d0ed5381407d3ba3f08a6f2b4"
+    "bytes": 13071206,
+    "sha256": "7f5f11fbaa4023eddba96075829177605148f2083b3d8490fabb16ca16fa0959"
   }
 }

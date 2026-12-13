@@ -109,6 +109,62 @@ void Mmu::sync_arm_code_shootdowns() {
         }
         if (seen == ring.sequence) return;
     }
+    // The exact ring wrapped. The bounded summaries have no false negatives,
+    // though a hash collision may invalidate an unrelated page. A full reset
+    // marker still requires clearing the entire cache. Likewise, retain the
+    // existing conservative fallback if a reader outlives the summary window.
+    const auto first_segment = seen / ring.backings.size();
+    const auto last_segment = (ring.sequence - 1) / ring.backings.size();
+    const bool contains_reset = ring.has_full_reset && ring.last_full_reset >= seen;
+    if (!contains_reset && ring.summary && last_segment - first_segment < ring.SummarySegments) {
+        HostPageSet affected;
+        [[maybe_unused]] size_t scanned = 0;
+        if (cache.arm_blocks) {
+            for (const auto& [backing, blocks] : cache.arm_blocks->pages) {
+                (void)blocks;
+                ++scanned;
+                if (ring.MayContain(backing, first_segment, last_segment)) affected.push_unique(backing);
+            }
+        }
+        // Include generic indexed blocks if the cache ever contains both
+        // architectures. Collect first since invalidation erases map entries.
+        for (const auto& [backing, blocks] : cache.page_to_blocks) {
+            (void)blocks;
+            ++scanned;
+            if (ring.MayContain(backing, first_segment, last_segment)) affected.push_unique(backing);
+        }
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+        if (browser_cache_trace && !cache.pending_flush && cache.requested_block_bytes)
+            TraceCache(CacheEvent::Incremental, core_->identity, cache.generation, ring.sequence - seen,
+                       (uint64_t{static_cast<uint32_t>(scanned)} << 32) | affected.size(), cache.requested_block_bytes,
+                       arm_private_code_cache_ ? arm_cache_lane_ : -1);
+#endif
+        cache.InvalidateHostPages(affected);
+        seen = ring.sequence;
+        return;
+    }
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    if (browser_cache_trace && !cache.pending_flush && cache.requested_block_bytes) {
+        const auto gap = ring.sequence - seen;
+        const bool overflow = gap > ring.backings.size();
+        // 0 = no cached backing touched, 1 = at least one match,
+        // 2 = incomplete shadow history, 3 = explicit full reset.
+        unsigned overlap = 2;
+        if (gap <= ring.history.size()) {
+            overlap = 0;
+            for (auto n = seen; n != ring.sequence; ++n) {
+                const auto backing = ring.history[n % ring.HistoryLimit];
+                if (!backing) {
+                    overlap = 3;
+                    break;
+                }
+                if (cache.arm_blocks && cache.arm_blocks->pages.contains(backing)) overlap = 1;
+            }
+        }
+        TraceCache(overflow ? CacheEvent::Overflow : CacheEvent::ResetMarker, core_->identity, cache.generation, gap,
+                   overlap, cache.requested_block_bytes, arm_private_code_cache_ ? arm_cache_lane_ : -1);
+    }
+#endif
     cache.InvalidateAll();
     cache.pending_flush = true;
     seen = ring.sequence;
@@ -116,6 +172,16 @@ void Mmu::sync_arm_code_shootdowns() {
 
 void Mmu::publish_arm_code_shootdown(uintptr_t backing) {
     auto& ring = core_->arm_code_shootdowns;
+    ring.Record(backing);
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    if (browser_cache_trace) {
+        const auto index = ring.sequence % ring.HistoryLimit;
+        if (index == ring.history.size())
+            ring.history.push_back(backing);
+        else if (index < ring.history.size())
+            ring.history[index] = backing;
+    }
+#endif
     ring.backings[ring.sequence++ % ring.backings.size()] = backing;
 }
 
@@ -379,6 +445,20 @@ const SoftTlb* Mmu::arm_data_tlb([[maybe_unused]] bool shared_memory, [[maybe_un
 #if FIBERCPU_AARCH64_SMP
     // Direct-access tags are valid only in the mode that filled them.
     // The register micro-TLB starts empty on every native invocation.
+#if FIBERCPU_BROWSER_SMP
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    runtime.tlb.fused_pairs = browser_lane ? browser_lane->fused_pairs : nullptr;
+#endif
+    const auto* pages = browser_lane ? browser_lane->pages : nullptr;
+    if (runtime.wasm_atomic_tags != (browser_lane != nullptr) ||
+        (pages &&
+         (runtime.tlb.pair_generation != pages->generation || runtime.tlb.pair_pages != pages->marked.data()))) {
+        runtime.tlb.pair_pages = pages ? pages->marked.data() : nullptr;
+        runtime.tlb.pair_generation = pages ? pages->generation : 0;
+        runtime.wasm_atomic_tags = browser_lane != nullptr;
+        runtime.tlb.flush();
+    }
+#endif
     if (runtime.shared_memory != shared_memory) {
         runtime.shared_memory = shared_memory;
         runtime.tlb.flush();
@@ -401,6 +481,22 @@ const SoftTlb* Mmu::arm_data_tlb([[maybe_unused]] bool shared_memory, [[maybe_un
 EmuStatus Mmu::signal_arm_fault(uint64_t address, Property permission) {
     auto* state = get_state();
     auto& runtime = arm_runtime();
+#if FIBERCPU_BROWSER_SMP
+    if (browser_lane) {
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+        if (has_property(permission, Property::Exec))
+            ++browser_lane->exec_faults;
+        else if (has_property(permission, Property::Write))
+            ++browser_lane->write_faults;
+        else
+            ++browser_lane->read_faults;
+#endif
+        BrowserDefer(2);
+        state->arm_fault_address = address;
+        state->fault_vector = 14;
+        return state->status = EmuStatus::Fault;
+    }
+#endif
     if (runtime.fault_handler) {
         const auto previous_vector = state->fault_vector;
         const auto previous_fault = state->arm_fault_address;
@@ -850,6 +946,12 @@ void Mmu::invalidate_arm_code_cache_page(uint64_t address) {
 }
 
 void* Mmu::try_allocate_arm_block_bytes(size_t size, uint64_t pc) {
+#if defined(__wasm32__)
+    // Each next block requires a 16-byte-aligned header. Charge the tail
+    // padding too, so compact slots do not hide bytes from either budget.
+    constexpr size_t mask = alignof(aarch64::detail::BasicBlock) - 1;
+    size = (size + mask) & ~mask;
+#endif
     sync_code_cache_generation();
     auto& cache = code_cache();
     if (code_cache_flush_pending()) return nullptr;
@@ -867,6 +969,9 @@ void* Mmu::try_allocate_arm_block_bytes(size_t size, uint64_t pc) {
         return nullptr;
     }
 
+#if FIBERCPU_BROWSER_BOOT_PROFILE
+    cache.last_block_size = size;
+#endif
     void* block = cache.AllocateBlockStorage(size, alignof(aarch64::detail::BasicBlock));
     if (!block) return nullptr;
 #ifdef ENABLE_TLB_STATS

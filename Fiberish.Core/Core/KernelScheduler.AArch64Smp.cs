@@ -1,5 +1,6 @@
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.ExceptionServices;
 using Fiberish.Cpu.Native;
 using Fiberish.Memory;
@@ -75,6 +76,14 @@ public partial class KernelScheduler
     {
         task.LastVirtualCpu = System.Numerics.BitOperations.TrailingZeroCount(task.AllowedCpus);
         task.LastGuestHostThreadId = Environment.CurrentManagedThreadId;
+#if PODISH_BROWSER_SYNC
+        // No peer can request a round stop in a single-vCPU browser session.
+        if (AArch64VirtualCpuCount == 1)
+        {
+            task.CPU.RunAArch64GuestSlice(instructionLimit, stepping, sharedMemory: false);
+            return;
+        }
+#endif
         var previousSoloEngine = _soloAArch64Engine;
         _soloAArch64Engine = AArch64VirtualCpuCount > 1 ? task.CPU : null;
         try
@@ -93,6 +102,28 @@ public partial class KernelScheduler
         {
             _soloAArch64Engine = previousSoloEngine;
         }
+    }
+
+    // The input is a list of already selected tasks, in run-queue order.
+    // Reserve uncontested warm lanes before assigning newcomers. Collisions
+    // favour the first task in queue. No task can displace another from the round.
+    internal static void AssignArmLanes(Span<int> lanes, int capacity)
+    {
+        ulong free = ulong.MaxValue >> (64 - capacity);
+        for (int i = 0; i < lanes.Length; ++i)
+        {
+            int preferred = lanes[i];
+            if ((uint)preferred < (uint)capacity && (free & (1UL << preferred)) != 0)
+                free &= ~(1UL << preferred);
+            else
+                lanes[i] = -1;
+        }
+        for (int i = 0; i < lanes.Length; ++i)
+            if (lanes[i] < 0)
+            {
+                lanes[i] = BitOperations.TrailingZeroCount(free);
+                free &= free - 1;
+            }
     }
 
     private void RunAArch64GuestRound(GuestVirtualCpus cpus, FiberTask firstTask, bool foregroundDispatch)
@@ -155,25 +186,49 @@ public partial class KernelScheduler
                 return;
             }
 
-            // Approved synchronous syscalls can complete in a slice. Owner-only
-            // services and lifecycle work wait for every worker.
+            // Preserve completion order even when a wakeup changes lane order.
+            // The physical slices stay attached to their original workers.
+            Span<int> lanes = stackalloc int[activeCount];
+            int selected = 0;
+            for (int i = 0; i < count; ++i)
+                if (cpus.Slices[i].Task is { } candidate)
+                    lanes[selected++] = candidate.PreferredVirtualCpu;
+            AssignArmLanes(lanes, cpus.Slices.Length);
+            var staged = cpus.Staged;
+            selected = 0;
+            for (int i = 0; i < count; ++i)
+                if (cpus.Slices[i].Task != null)
+                    staged[selected++] = cpus.Slices[i].TakePrepared();
+            for (int i = 0; i < activeCount; ++i)
+            {
+                int lane = lanes[i];
+                var (running, step) = staged[i];
+                staged[i] = default;
+#if PODISH_BROWSER_SYNC
+                cpus.RecordLane(running.PreferredVirtualCpu, lane);
+#endif
+                running.PreferredVirtualCpu = lane;
+                cpus.Slices[lane].Prepare(running, step);
+                count = Math.Max(count, lane + 1);
+            }
+
             // Extra work can only fill a wait for another lane's original budget.
             // Skip it if other tasks or scheduler events are already ready.
             var allowContinuation = cpus.FitsHostCpuCount && activeCount == cpus.Slices.Length && !HasPendingWakeWork() &&
                                     !_timerSystem.HasLiveTimerDueWithinTwoTicks();
             cpus.Run(count, allowContinuation);
 
-            for (var index = 0; index < count; ++index)
+            for (var index = 0; index < activeCount; ++index)
             {
-                var slice = cpus.Slices[index];
+                var slice = cpus.Slices[lanes[index]];
                 if (slice.Task is not { } executed) continue;
                 executed.LastGuestHostThreadId = slice.HostThreadId;
                 executed.AddCpuTime(FiberTask.ConvertStopwatchTicksToNanoseconds(slice.ElapsedTicks));
             }
 
-            for (var index = 0; index < count; ++index)
+            for (var index = 0; index < activeCount; ++index)
             {
-                var slice = cpus.Slices[index];
+                var slice = cpus.Slices[lanes[index]];
                 slice.Failure?.Throw();
                 if (slice.Task is not { Exited: false, IsRetiring: false } completed) continue;
                 using (EnterGuestTaskContext(completed))
@@ -258,6 +313,7 @@ public partial class KernelScheduler
         }
     }
 
+#if !PODISH_BROWSER_SYNC
     private sealed class GuestVirtualCpus : IDisposable
     {
         private readonly KernelScheduler _scheduler;
@@ -267,6 +323,7 @@ public partial class KernelScheduler
 #endif
         public nint RoundStop { get; private set; }
         public GuestSlice[] Slices { get; }
+        public (FiberTask Task, bool Stepping)[] Staged { get; }
         public bool FitsHostCpuCount { get; }
 
         public GuestVirtualCpus(KernelScheduler scheduler, int count)
@@ -274,6 +331,7 @@ public partial class KernelScheduler
             _scheduler = scheduler;
             FitsHostCpuCount = count <= Environment.ProcessorCount;
             Slices = new GuestSlice[count];
+            Staged = new (FiberTask, bool)[count];
             _workers = new VirtualCpu[count - 1];
             for (var index = 0; index < count; ++index)
                 Slices[index] = new GuestSlice(this, index);
@@ -475,7 +533,12 @@ public partial class KernelScheduler
         }
     }
 
+#endif
+#if PODISH_BROWSER_SYNC
+    private sealed class GuestSlice(int lane)
+#else
     private sealed class GuestSlice(GuestVirtualCpus cpus, int lane)
+#endif
     {
         private VMAManager? _addressSpace;
         private long _codeCacheSequence;
@@ -534,12 +597,28 @@ public partial class KernelScheduler
                 ProcessAddressSpaceSync.SyncEngineBeforeRun(memory, task.CPU, task.Process);
         }
 
+        public (FiberTask Task, bool Stepping) TakePrepared()
+        {
+            var task = Task!;
+            Task = null;
+            return (task, Stepping);
+        }
+
         public void Prepare(FiberTask task, bool stepping)
         {
             Task = task;
             Stepping = stepping;
         }
 
+#if PODISH_BROWSER_SYNC
+        public void FinishBrowserSlice(int service, uint elapsedUs)
+        {
+            if (Task == null) return;
+            HostThreadId = lane + 1;
+            ElapsedTicks = (long)elapsedUs * Stopwatch.Frequency / 1_000_000;
+            Task.CPU.SetBrowserService(service);
+        }
+#else
         public void Execute()
         {
             if (Task is not { } task) return;
@@ -576,6 +655,7 @@ public partial class KernelScheduler
             }
         }
 
+#endif
         public void Clear()
         {
 #if FIBER_AARCH64_SMP
@@ -597,6 +677,7 @@ public partial class KernelScheduler
         }
     }
 
+#if !PODISH_BROWSER_SYNC
     // Each handoff has a single producer and consumer and one outstanding notification.
     private sealed class VirtualCpuHandoff(bool spinBeforeWaiting) : IDisposable
     {
@@ -683,5 +764,6 @@ public partial class KernelScheduler
             _done.Dispose();
         }
     }
+#endif
 }
 #endif

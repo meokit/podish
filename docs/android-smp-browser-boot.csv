@@ -1,0 +1,13 @@
+build,vcpus,native_module,event,wall_s,renderer_cpu_s,cdp_bytes,cdp_requests,local_cache_flushes,global_cache_reclaims
+base,1,dotnet.native.ugulvejhvh.wasm,firstFrame,116.06,134.64,1123136283,7531,1,0
+base,1,dotnet.native.ugulvejhvh.wasm,content,241.59,279.96,1143905415,7667,3,5
+previous,1,dotnet.native.uidhei337n.wasm,firstFrame,115.08,134.23,1126822901,7569,1,0
+previous,1,dotnet.native.uidhei337n.wasm,content,225.03,263.35,1150217408,7714,3,5
+solo,1,dotnet.native.tgga7e72xx.wasm,firstFrame,120.64,140.46,1131530959,7545,1,0
+solo,1,dotnet.native.tgga7e72xx.wasm,content,235.57,275.34,1160318301,7733,3,5
+dual,2,dotnet.native.tgga7e72xx.wasm,firstFrame,167.42,236.12,1599509406,10647,0,0
+dual,2,dotnet.native.tgga7e72xx.wasm,content,287.91,401.04,1841416950,12321,0,5
+backoff,2,dotnet.native.xrg44yglmc.wasm,firstFrame,141.31,180.14,1204930380,7244,0,0
+backoff,2,dotnet.native.xrg44yglmc.wasm,content,275.56,355.84,1277068992,7654,0,11
+pair,2,dotnet.native.krku4suqw1.wasm,firstFrame,128.22,172.12,1119456224,6612,0,0
+pair,2,dotnet.native.krku4suqw1.wasm,content,236.13,326.57,1192904249,7019,0,11

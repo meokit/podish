@@ -1,0 +1,388 @@
+{
+  "A": {
+    "counts": {
+      "batch": {
+        "modules": 15039,
+        "bytes": 309390555,
+        "members": 342671
+      },
+      "member": {
+        "total": 342671,
+        "first_in_lane": 241200,
+        "other_reset": 89743,
+        "other_block": 287,
+        "after_global": 11441
+      },
+      "decode": {
+        "total": 213181,
+        "bytes_0": 16940112,
+        "first_in_lane": 112467,
+        "bytes_1": 14803520,
+        "bytes_2": 14881888,
+        "other_reset": 87874,
+        "same_generation": 491,
+        "after_global": 12349,
+        "sites_in_1_caches": 29591,
+        "sites_in_3_caches": 20966,
+        "multi_cache_bytes": 40328544,
+        "sites_in_2_caches": 9989
+      },
+      "compile": {
+        "total": 149061,
+        "first_in_lane": 56915,
+        "new_pc": 2996,
+        "lru_256": 8552,
+        "lru_1024": 27081,
+        "lru_4096": 76349,
+        "new_mmu": 18163,
+        "repeat_site": 85327,
+        "same_block": 52858,
+        "other_reset": 36069,
+        "other_block": 109,
+        "after_global": 3110,
+        "distinct_lane_modules": 42575,
+        "distinct_modules": 26493,
+        "cross_lane_extra": 16082,
+        "repeat_local": 106486
+      },
+      "peer": {
+        "total": 45056,
+        "first_in_lane": 15987,
+        "lru_256": 6183,
+        "lru_1024": 14161,
+        "lru_4096": 29053,
+        "other_reset": 12664,
+        "same_block": 15170,
+        "other_block": 108,
+        "after_global": 1127
+      }
+    },
+    "smp": {
+      "repeated": 1063277,
+      "migrations": 144805,
+      "compiles": 149061,
+      "peer_reuses": 45056,
+      "evictions": 160960,
+      "solo_dispatches": 110343
+    },
+    "global": [
+      {
+        "sec": 128.73,
+        "bytes": 51197008
+      },
+      {
+        "sec": 135.79,
+        "bytes": 66105856
+      },
+      {
+        "sec": 156.96,
+        "bytes": 63072672
+      },
+      {
+        "sec": 165.02,
+        "bytes": 55149456
+      },
+      {
+        "sec": 168.55,
+        "bytes": 56716848
+      },
+      {
+        "sec": 177.12,
+        "bytes": 55827520
+      },
+      {
+        "sec": 186.7,
+        "bytes": 74430464
+      },
+      {
+        "sec": 203.36,
+        "bytes": 92266752
+      },
+      {
+        "sec": 226.06,
+        "bytes": 54273808
+      },
+      {
+        "sec": 229.09,
+        "bytes": 74648848
+      },
+      {
+        "sec": 231.6,
+        "bytes": 54711504
+      }
+    ],
+    "release_ms": [
+      6.1,
+      6.82,
+      4.28,
+      5.6,
+      4.86,
+      5.76,
+      7.61,
+      7.61,
+      5.59,
+      6.5,
+      5.62
+    ],
+    "local_flushes": 0,
+    "content": 238.67,
+    "vcpus": 2,
+    "firstFrame": 128.22,
+    "native": "dotnet.native.yra96ejagn.wasm",
+    "timings": [
+      "[browser-smp] lane=0 read_faults=45070 write_faults=44978 exec_faults=20084 wide_atomics=939 unaligned_backings=0 emit_ms=631.6 install_ms=2681.3 fused_reads=190842 fused_writes=17281",
+      "[browser-smp] lane=1 read_faults=45842 write_faults=45786 exec_faults=19612 wide_atomics=918 unaligned_backings=0 emit_ms=649.9 install_ms=2549.7 fused_reads=196032 fused_writes=13082"
+    ],
+    "reclaimed_totals": {
+      "bytes_0": 295486032,
+      "blocks": 3295674,
+      "valid": 3167695,
+      "bytes_1": 201016624,
+      "bytes_2": 201898080,
+      "redecoded_sample_bytes": 2634944,
+      "resubmitted": 11441,
+      "reinstalled": 4237
+    },
+    "distinct_victims": 57
+  },
+  "B": {
+    "counts": {
+      "decode": {
+        "total": 70158,
+        "bytes_0": 14749152,
+        "first_in_lane": 60135,
+        "same_generation": 797,
+        "other_reset": 7194,
+        "after_global": 2032,
+        "sites_in_1_caches": 60135
+      },
+      "batch": {
+        "modules": 23832,
+        "bytes": 529959979,
+        "members": 592739
+      },
+      "member": {
+        "total": 592739,
+        "first_in_lane": 440856,
+        "other_block": 1052,
+        "same_block": 88899,
+        "other_reset": 58666,
+        "after_global": 3266
+      },
+      "compile": {
+        "distinct_lane_modules": 0,
+        "distinct_modules": 0,
+        "cross_lane_extra": 0,
+        "repeat_local": 0
+      }
+    },
+    "global": [
+      {
+        "sec": 172.23,
+        "bytes": 60376432
+      },
+      {
+        "sec": 191.9,
+        "bytes": 69351936
+      },
+      {
+        "sec": 222.18,
+        "bytes": 55814656
+      },
+      {
+        "sec": 238.33,
+        "bytes": 53680928
+      }
+    ],
+    "release_ms": [
+      4.49,
+      5.45,
+      4.37,
+      4.92
+    ],
+    "local_flushes": 3,
+    "content": 269.11,
+    "vcpus": 1,
+    "firstFrame": 136.37,
+    "native": "dotnet.native.yra96ejagn.wasm",
+    "timings": [],
+    "reclaimed_totals": {
+      "bytes_0": 239223952,
+      "blocks": 1147634,
+      "valid": 1050076,
+      "redecoded_sample_bytes": 435632,
+      "resubmitted": 3266
+    },
+    "distinct_victims": 40
+  },
+  "C": {
+    "counts": {
+      "overflow": {
+        "no_match": 384,
+        "no_match_bytes": 1763208288,
+        "bytes_1": 687724832,
+        "bytes_2": 712358624,
+        "match": 25,
+        "match_bytes": 210254928,
+        "bytes_0": 591266816,
+        "unknown": 2,
+        "unknown_bytes": 17887056
+      },
+      "decode": {
+        "total": 214949,
+        "bytes_0": 16235232,
+        "first_in_lane": 112174,
+        "bytes_1": 15136496,
+        "bytes_2": 15468288,
+        "overflow_no_match_only": 81452,
+        "after_overflow": 95481,
+        "same_generation": 436,
+        "after_global": 6858,
+        "sites_in_1_caches": 29530,
+        "sites_in_3_caches": 20760,
+        "multi_cache_bytes": 40663008,
+        "sites_in_2_caches": 10182
+      },
+      "batch": {
+        "modules": 13868,
+        "bytes": 285328541,
+        "members": 315800
+      },
+      "member": {
+        "total": 315800,
+        "first_in_lane": 225254,
+        "other_block": 263,
+        "after_overflow": 86617,
+        "overflow_no_match_only": 72893,
+        "after_global": 3666
+      },
+      "compile": {
+        "total": 153692,
+        "first_in_lane": 55126,
+        "new_pc": 2850,
+        "lru_256": 9265,
+        "lru_1024": 30002,
+        "lru_4096": 84063,
+        "new_mmu": 19157,
+        "repeat_site": 91544,
+        "same_block": 51704,
+        "overflow_no_match_only": 37491,
+        "after_overflow": 45494,
+        "other_block": 90,
+        "after_global": 1278,
+        "distinct_lane_modules": 40141,
+        "distinct_modules": 24907,
+        "cross_lane_extra": 15234,
+        "repeat_local": 113551
+      },
+      "peer": {
+        "total": 46749,
+        "first_in_lane": 15986,
+        "lru_256": 7093,
+        "lru_1024": 15646,
+        "lru_4096": 32038,
+        "same_block": 14965,
+        "overflow_no_match_only": 12689,
+        "after_overflow": 15300,
+        "other_block": 96,
+        "after_global": 402
+      },
+      "gaps": {
+        "above_1024": 411,
+        "above_2048": 112,
+        "above_4096": 45,
+        "above_8192": 21,
+        "above_16384": 9,
+        "above_32768": 2,
+        "max": 46875
+      }
+    },
+    "smp": {
+      "repeated": 1169125,
+      "migrations": 154741,
+      "compiles": 153692,
+      "peer_reuses": 46749,
+      "evictions": 162967,
+      "solo_dispatches": 97473
+    },
+    "global": [
+      {
+        "sec": 142.42,
+        "bytes": 60556832
+      },
+      {
+        "sec": 148.48,
+        "bytes": 50569968
+      },
+      {
+        "sec": 178.8,
+        "bytes": 67996816
+      },
+      {
+        "sec": 182.85,
+        "bytes": 50593664
+      },
+      {
+        "sec": 194.97,
+        "bytes": 52974704
+      },
+      {
+        "sec": 200.52,
+        "bytes": 55299184
+      },
+      {
+        "sec": 211.13,
+        "bytes": 65001184
+      },
+      {
+        "sec": 232.84,
+        "bytes": 51634112
+      },
+      {
+        "sec": 237.37,
+        "bytes": 54802448
+      },
+      {
+        "sec": 246.46,
+        "bytes": 53655392
+      },
+      {
+        "sec": 251.0,
+        "bytes": 66374080
+      }
+    ],
+    "release_ms": [
+      8.45,
+      7.92,
+      6.51,
+      5.08,
+      5.17,
+      5.5,
+      6.16,
+      5.35,
+      5.48,
+      5.23,
+      6.7
+    ],
+    "local_flushes": 0,
+    "content": 258.56,
+    "vcpus": 2,
+    "firstFrame": 139.83,
+    "native": "dotnet.native.bj3fsoyo3c.wasm",
+    "timings": [
+      "[browser-smp] lane=0 read_faults=48165 write_faults=49591 exec_faults=21246 wide_atomics=919 unaligned_backings=0 emit_ms=788.3 install_ms=3328.0 fused_reads=231616 fused_writes=19748",
+      "[browser-smp] lane=1 read_faults=49177 write_faults=50543 exec_faults=21593 wide_atomics=975 unaligned_backings=0 emit_ms=806.0 install_ms=3091.6 fused_reads=242922 fused_writes=24483"
+    ],
+    "reclaimed_totals": {
+      "bytes_0": 251334320,
+      "blocks": 2958596,
+      "valid": 2901861,
+      "bytes_1": 190773744,
+      "bytes_2": 187350320,
+      "redecoded_sample_bytes": 1425328,
+      "resubmitted": 3666,
+      "reinstalled": 1680
+    },
+    "distinct_victims": 56
+  }
+}

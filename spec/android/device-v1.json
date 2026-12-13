@@ -15,6 +15,7 @@
     "browserHwTimeoutMultiplier": 5,
     "browserHostNavigation": false
   },
+  "native": { "vcpus": 4 },
   "browser": {
     "memoryMiB": [1024, 1536, 2048],
     "orientations": {
@@ -24,7 +25,7 @@
     "fps": [15, 30, 60],
     "hwTimeoutMultipliers": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     "dpi": 120,
-    "vcpus": 1,
+    "vcpus": 2,
     "cpuOptions": ["JitMode=exact", "BlockCacheSize=64m", "GlobalBlockCacheSize=384m"],
     "wasmCpuOptions": ["WasmJitBatch=1", "WasmJitBatchSlots=4096", "JitHotThreshold=2048"],
     "renderer": "software",

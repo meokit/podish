@@ -15,6 +15,7 @@ enum BrowserControlWord : unsigned {
 };
 constexpr uint32_t BrowserIrqJitReady = 1u << 14;
 
+uint32_t BrowserInterruptSequence();
 bool BrowserJitDriverReady();
 bool BrowserJitNeedsReceipt();
 uint32_t BrowserJitReceived();

@@ -6,6 +6,13 @@ The first target is an ARM64 API 33 image that can install and launch a small AP
 
 ReDroid supplies a container-oriented Android product and userspace changes for environments without a kernel SELinux implementation. Podish provides the guest mount layout and Binder devices. Keep init, property service, flattened APEX contents, ART, PackageManager, SurfaceFlinger, and input services. The first product omits telephony, Bluetooth, and Google services. Measure the compressed image, writable data at first boot, and RSS before trimming additional packages.
 
+## Guest CPU defaults
+
+Android starts with two vCPUs in Browser and four in Native AArch64 JIT builds.
+Use `?devices=android&vcpus=1` or `podish android run --vcpus 1` for a single CPU.
+The Native default also applies to `run --android-binder`. Builds that explicitly
+disable SMP use one vCPU. Ordinary Linux sessions still default to one vCPU.
+
 ## Binder and system startup
 
 `podish run --android-binder` enables three independent guest Binder contexts at `/dev/binder`, `/dev/hwbinder`, and `/dev/vndbinder`. Podish runs Binder entirely in the guest runtime and uses its scheduler for blocked ioctls and poll notifications. The initial ABI is ARM64 Binder protocol 8. Keep the device opt-in because regular Linux guests do not need it.

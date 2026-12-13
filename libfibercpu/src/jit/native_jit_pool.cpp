@@ -1,5 +1,6 @@
 #include "jit/native_jit_pool.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -144,11 +145,71 @@ struct NativeJitPool::State {
     std::atomic<bool> stopping{false};
     std::once_flag stop_once;
     const size_t slab_limit;
-    std::atomic<size_t> slabs{0};
+    // Allocation is serialized once per 64 KiB, never per emitted block.
+    std::mutex allocation;
+    std::vector<std::unique_ptr<ExecutableArena::Region>> slabs;
+    std::vector<uint32_t> free_slabs;
+    std::unique_ptr<std::atomic<uint8_t>[]> referenced;
+    std::vector<uint64_t> last_retired;
+    uint32_t clock = 0;
     const size_t recipe_limit;
     std::atomic<size_t> recipes{0};
 
-    explicit State(size_t code_budget) : slab_limit(code_budget / kSlabBytes), recipe_limit(code_budget / 256) {}
+    explicit State(size_t code_budget)
+        : slab_limit(code_budget / kSlabBytes),
+          slabs(slab_limit + 1),
+          referenced(std::make_unique<std::atomic<uint8_t>[]>(slab_limit + 1)),
+          last_retired(slab_limit + 1),
+          recipe_limit(code_budget / 256) {
+        for (size_t i = slab_limit; i; --i) free_slabs.push_back(static_cast<uint32_t>(i));
+    }
+
+    void Touch(uint32_t id) const {
+        if (id && !referenced[id].load(std::memory_order_relaxed)) referenced[id].store(1, std::memory_order_relaxed);
+    }
+
+    uint32_t Allocate() {
+        std::lock_guard lock(allocation);
+        if (!free_slabs.empty()) {
+            auto arena = ExecutableArena::Shared();
+            if (auto slab = arena ? arena->Reserve(kSlabBytes) : nullptr) {
+                const auto id = free_slabs.back();
+                free_slabs.pop_back();
+                slabs[id] = std::move(slab);
+                return id;
+            }
+        }
+        if (free_slabs.size() != slab_limit) RequestFlush();
+        return 0;
+    }
+
+    // Only called with the generation gate closed and no active leases.
+    // Each published plan owns one contiguous allocation, so all entry
+    // points of a region survive or are retired together.
+    void Reclaim() {
+        const auto live = slab_limit - free_slabs.size();
+        size_t remaining = (live + 3) / 4;
+        while (remaining) {
+            clock = clock % slab_limit + 1;
+            if (!slabs[clock] || referenced[clock].exchange(0, std::memory_order_relaxed)) continue;
+            last_retired[clock] = generation.load(std::memory_order_relaxed);
+            slabs[clock].reset();
+            free_slabs.push_back(clock);
+            --remaining;
+        }
+        ClearReadyCode();
+        size_t retained = 0;
+        for (auto& shard : cache) {
+            std::erase_if(shard.entries, [&](const auto& pair) {
+                const auto& code = pair.second.code;
+                return !code || !code->slab || !slabs[code->slab];
+            });
+            retained += shard.entries.size();
+            for (const auto& [key, entry] : shard.entries)
+                if (entry.reusable.hint) PublishReadyCode(entry.reusable);
+        }
+        recipes.store(retained, std::memory_order_relaxed);
+    }
 
     void WakeAll() {
         wake.fetch_add(1, std::memory_order_release);
@@ -179,7 +240,11 @@ struct NativeJitPool::State {
         if (!index) return nullptr;
         for (size_t i = 0; i < ready_probes; ++i) {
             const auto* entry = (*index)[(hint + i) % index->size()].load(std::memory_order_acquire);
-            if (!entry || entry->hint == hint) return entry;
+            if (!entry) return nullptr;
+            if (entry->hint == hint) {
+                Touch(entry->code->slab);
+                return entry;
+            }
         }
         return nullptr;
     }
@@ -212,7 +277,7 @@ struct NativeJitPool::State {
 
 struct NativeJitCodeWriter::Storage {
     NativeJitPool::State& pool;
-    std::vector<std::unique_ptr<ExecutableArena::Region>> slabs;
+    uint32_t current = 0;
     size_t used = 0;
 };
 
@@ -223,22 +288,14 @@ uint8_t* NativeJitCodeWriter::Install(std::span<const uint8_t> code) {
     if (code.empty() || code.size() > kSlabBytes) return nullptr;
     auto& writer = *storage_;
     if (writer.pool.activities.load(std::memory_order_relaxed) & kFlushing) return nullptr;
-    if (writer.slabs.empty() || writer.used + code.size() > writer.slabs.back()->Size()) {
-        if (writer.pool.slabs.fetch_add(1, std::memory_order_relaxed) >= writer.pool.slab_limit) {
-            if (writer.pool.slabs.fetch_sub(1, std::memory_order_relaxed) > 1) writer.pool.RequestFlush();
-            return nullptr;
-        }
-        auto arena = ExecutableArena::Shared();
-        auto slab = arena ? arena->Reserve(kSlabBytes) : nullptr;
-        if (!slab) {
-            if (writer.pool.slabs.fetch_sub(1, std::memory_order_relaxed) > 1) writer.pool.RequestFlush();
-            return nullptr;
-        }
-        writer.slabs.push_back(std::move(slab));
+    if (!writer.current || writer.used + code.size() > kSlabBytes) {
+        writer.current = writer.pool.Allocate();
+        if (!writer.current) return nullptr;
         writer.used = 0;
     }
-    auto* executable = writer.slabs.back()->Data() + writer.used;
-    auto* writable = writer.slabs.back()->WritableData() + writer.used;
+    auto& slab = writer.pool.slabs[writer.current];
+    auto* executable = slab->Data() + writer.used;
+    auto* writable = slab->WritableData() + writer.used;
     {
         const ScopedJitWrite write;
         std::memcpy(writable, code.data(), code.size());
@@ -346,6 +403,7 @@ void NativeJitPool::RunWorker(unsigned index) {
             std::lock_guard lock(shard.mutex);
             if (const auto found = shard.entries.find(plan.key); found != shard.entries.end()) {
                 auto& existing = found->second;
+                if (existing.code) state.Touch(existing.code->slab);
                 if (existing.complete)
                     request->ticket->Complete(existing.code ? Status::Ready : Status::Unavailable, existing.code);
                 else
@@ -354,6 +412,7 @@ void NativeJitPool::RunWorker(unsigned index) {
             }
             if (state.recipes.fetch_add(1, std::memory_order_relaxed) >= state.recipe_limit) {
                 state.recipes.fetch_sub(1, std::memory_order_relaxed);
+                if (state.recipe_limit) state.RequestFlush();
                 request->ticket->Complete(Status::Unavailable);
                 return;
             }
@@ -366,7 +425,16 @@ void NativeJitPool::RunWorker(unsigned index) {
         std::shared_ptr<const NativeJitCode> code;
         try {
             auto result = plan.compile(*state.writers[index]);
-            if (!result.entries.empty()) code = std::make_shared<const NativeJitCode>(std::move(result));
+            if (!result.entries.empty()) {
+                const auto id = state.writers[index]->storage_->current;
+                result.slab = 0;
+                if (id) {
+                    const auto base = reinterpret_cast<uintptr_t>(state.slabs[id]->Data());
+                    if (std::ranges::all_of(result.entries, [base](auto pc) { return pc - base < kSlabBytes; }))
+                        result.slab = id;
+                }
+                code = std::make_shared<const NativeJitCode>(std::move(result));
+            }
         } catch (...) {
             // A failed emitter or allocation leaves the interpreter in place.
         }
@@ -402,14 +470,11 @@ void NativeJitPool::RunWorker(unsigned index) {
             // All generated code users and publishers have left the old
             // generation. No worker may install code until the gate reopens.
             while (auto request = state.queue.Pop()) request->ticket->Complete(Status::Canceled);
-            state.ClearReadyCode();
-            for (auto& shard : state.cache) shard.entries.clear();
+            state.Reclaim();
             for (auto& writer : state.writers) {
-                writer->storage_->slabs.clear();
-                writer->storage_->used = 0;
+                auto& slot = writer->storage_->current;
+                if (slot && !state.slabs[slot]) slot = 0;
             }
-            state.slabs.store(0, std::memory_order_relaxed);
-            state.recipes.store(0, std::memory_order_relaxed);
             state.generation.fetch_add(1, std::memory_order_relaxed);
             state.activities.store(0, std::memory_order_release);
             state.activities.notify_all();
@@ -418,6 +483,14 @@ void NativeJitPool::RunWorker(unsigned index) {
         }
         state.wake.wait(wake, std::memory_order_acquire);
     }
+}
+
+std::atomic<uint8_t>* NativeJitPool::ReferenceBits() const { return state_->referenced.get(); }
+
+bool NativeJitPool::SlabSurvived(uint32_t slab, uint64_t previous_generation) const {
+    // IDs and even executable addresses can be reused. The generation at
+    // which the previous occupant was retired is the authoritative test.
+    return slab && slab <= state_->slab_limit && state_->last_retired[slab] < previous_generation;
 }
 
 bool NativeJitPool::FlushRequested() const {

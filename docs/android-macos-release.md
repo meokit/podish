@@ -19,7 +19,10 @@ checks pass, is never accepted by this workflow.
 
 The workflow uses the pinned .NET and Rust toolchains, Apple Clang, and a
 NativeAOT ARM64 guest-only build. `AArch64Jit=ON` is required by the
-shared Android device profile's `JitMode=exact` setting. A generic CLI
+shared Android device profile's `JitMode=exact` setting. This enables AArch64
+SMP by default. The packaged Andish preflight checks that `android run` selects
+four vCPUs. For local CLI comparisons, pass `--vcpus 1` to `android run`.
+A generic CLI
 publish without this flag can open the host SDL/ANGLE window but fails
 when configuring the guest CPU; it is not an emulator release.
 The CI build sets `MACOSX_DEPLOYMENT_TARGET=14.0` for the native archives

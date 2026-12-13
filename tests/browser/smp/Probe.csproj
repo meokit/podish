@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <PropertyGroup>
+    <TargetFramework>net12.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
+    <UseMonoRuntime>false</UseMonoRuntime>
+    <WasmBuildNative>true</WasmBuildNative>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <PublishReadyToRunComposite>true</PublishReadyToRunComposite>
+    <WasmEnableWebcil>true</WasmEnableWebcil>
+    <EmccFlags>$(EmccFlags) -pthread</EmccFlags>
+    <EmccExtraLDFlags>$(EmccExtraLDFlags) -mtail-call</EmccExtraLDFlags>
+    <WasmInitialHeapSize>536870912</WasmInitialHeapSize>
+    <EmccMaximumHeapSize>4294967296</EmccMaximumHeapSize>
+    <EmccStackSize>8MB</EmccStackSize>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <InvariantTimezone>true</InvariantTimezone>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>full</TrimMode>
+  </PropertyGroup>
+  <Import Project="browser-smp.targets"/>
+  <ItemGroup>
+    <NativeFileReference Include="../build/libsmp_probe.a"/>
+    <NativeFileReference Include="../build/libfibercpu.a"/>
+    <DirectPInvoke Include="smp_probe"/>
+    <WasmOptConfigurationFlags Include="--enable-tail-call"/>
+  </ItemGroup>
+  <Target Name="SelectSharedCrossgen2" BeforeTargets="ResolveReadyToRunCompilers">
+    <ItemGroup>
+      <ResolvedCrossgen2Pack Update="@(ResolvedCrossgen2Pack)" PackageDirectory="$(SharedCrossgen2Pack)"/>
+    </ItemGroup>
+  </Target>
+</Project>

@@ -486,6 +486,10 @@ public static partial class BrowserExports
                 : new PodishRunSpec
                 {
                     Name = "browser-layer-shell",
+#if FIBER_AARCH64_SMP
+                    AArch64VirtualCpuCount = KernelScheduler.BrowserCpuCount,
+                    CpuOptions = ["JitMode=region"],
+#endif
                     Hostname = "browser-layer-shell",
                     Rootfs = imageJsonUrl,
                     Exe = "/bin/sh",

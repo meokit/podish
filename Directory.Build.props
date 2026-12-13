@@ -9,8 +9,12 @@
     <DefineConstants Condition="'$(PodishQualificationTools)' == 'true'">$(DefineConstants);PODISH_QUALIFICATION</DefineConstants>
     <FiberGuestI386 Condition="'$(FiberGuestI386)' == ''">true</FiberGuestI386>
     <FiberGuestAArch64 Condition="'$(FiberGuestAArch64)' == ''">true</FiberGuestAArch64>
+    <!-- Native Android uses the AArch64 JIT. Keep explicit single-core builds available. -->
+    <FiberAArch64Smp Condition="'$(FiberAArch64Smp)' == '' And '$(AArch64Jit)' == 'ON'">true</FiberAArch64Smp>
     <FiberAArch64Smp Condition="'$(FiberAArch64Smp)' == ''">false</FiberAArch64Smp>
     <FiberAArch64SmpEnabled Condition="'$(FiberAArch64Smp)' == 'true' And '$(FiberGuestAArch64)' == 'true' And '$(RuntimeIdentifier)' != 'browser-wasm' And '$(FiberishForceBrowserWasm)' != 'true'">true</FiberAArch64SmpEnabled>
+    <!-- Global property also applies during restore without the forced browser RID. -->
+    <FiberAArch64SmpEnabled Condition="'$(FiberBrowserSmp)' == 'true' And '$(FiberGuestAArch64)' == 'true'">true</FiberAArch64SmpEnabled>
     <FiberAArch64SmpEnabled Condition="'$(FiberAArch64SmpEnabled)' == ''">false</FiberAArch64SmpEnabled>
     <DefineConstants Condition="'$(FiberAArch64SmpEnabled)' == 'true'">$(DefineConstants);FIBER_AARCH64_SMP</DefineConstants>
     <FiberI386Smp Condition="'$(FiberI386Smp)' == ''">false</FiberI386Smp>
@@ -33,6 +37,14 @@
     <FibercpuResolvedBakingPreset Condition="'$(FibercpuBakingPreset)' == '1.75m'">1.5m</FibercpuResolvedBakingPreset>
     <FibercpuResolvedBakingPreset Condition="'$(FibercpuBakingPreset)' == '3.5m'">3m</FibercpuResolvedBakingPreset>
     <FibercpuIsolatedPreset Condition="'$(FibercpuResolvedBakingPreset)' == '1.5m' Or '$(FibercpuResolvedBakingPreset)' == '10m'">true</FibercpuIsolatedPreset>
+    <!-- Keep the CMake producer and the NativeAOT linker on the same variant. -->
+    <FibercpuNativeSuffix Condition="'$(FiberAArch64SmpEnabled)' == 'true'">-aarch64-smp</FibercpuNativeSuffix>
+    <FibercpuNativeSuffix Condition="'$(FiberAArch64SmpEnabled)' == 'true' And '$(FiberGuestI386)' == 'true'">$(FibercpuNativeSuffix)-dual</FibercpuNativeSuffix>
+    <FibercpuNativeSuffix Condition="'$(FiberI386SmpEnabled)' == 'true'">$(FibercpuNativeSuffix)-i386-smp</FibercpuNativeSuffix>
+    <FibercpuPresetSeparator Condition="'$(FibercpuNativeSuffix)' == ''">/</FibercpuPresetSeparator>
+    <FibercpuPresetSeparator Condition="'$(FibercpuNativeSuffix)' != ''">-</FibercpuPresetSeparator>
+    <FibercpuNativeSuffix Condition="'$(FibercpuIsolatedPreset)' == 'true'">$(FibercpuNativeSuffix)$(FibercpuPresetSeparator)$(FibercpuResolvedBakingPreset)</FibercpuNativeSuffix>
+    <FibercpuNativeSuffix>$(FibercpuNativeSuffix)$(FibercpuGuestSuffix)</FibercpuNativeSuffix>
   </PropertyGroup>
 
   <!-- Opt-in isolation for the training orchestrator, not a global output-policy change. -->

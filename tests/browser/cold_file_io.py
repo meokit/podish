@@ -69,7 +69,8 @@ def handler_for(fixture, requested, release):
     class Handler(CoopCoepHandler):
         def translate_path(self, path):
             path = urlsplit(path).path
-            if path in ("/src/worker-client.js", "/src/desktop-touch.js", "/src/image-cache.js"):
+            if path in ("/src/worker-client.js", "/src/desktop-touch.js", "/src/image-cache.js",
+                        "/src/exit-notice.js", "/src/image-cache-compression.js"):
                 return str(ROOT / "Podish.Browser/frontend/src" / Path(path).name)
             if path.startswith("/fixture/"):
                 return str(fixture / Path(path).name)
@@ -129,8 +130,10 @@ def run_case(browser, options, case):
             page.on("console", lambda msg: print(f"browser {msg.type}: {msg.text}", file=sys.stderr)
                     if msg.type == "error" else None)
             try:
-                page.goto(f"http://127.0.0.1:{server.server_port}/probe")
-                page.wait_for_function("window.advanceGuest || document.querySelector('pre').dataset.error")
+                page.goto(f"http://127.0.0.1:{server.server_port}/probe?vcpus={options.vcpus}")
+                # Playwright invokes function-valued predicates. Do not send
+                # stdin before the slow request has reached the server.
+                page.wait_for_function("!!window.advanceGuest || !!document.querySelector('pre').dataset.error")
                 result = page.locator("pre")
                 assert not result.get_attribute("data-error"), result.get_attribute("data-error")
                 assert requested.wait(10), "the cold file request did not arrive"
@@ -154,6 +157,7 @@ def main():
     parser.add_argument("wwwroot", type=Path)
     parser.add_argument("--chromium", type=Path, help="use an installed Chromium instead of Playwright's download")
     parser.add_argument("--arch", choices=("i386", "aarch64"), default="i386")
+    parser.add_argument("--vcpus", type=int, choices=(1, 2, 3, 4), default=1)
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--linker", default="ld.lld")
     options = parser.parse_args()
