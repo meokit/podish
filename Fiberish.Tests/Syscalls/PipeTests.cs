@@ -536,11 +536,7 @@ public class PipeTests
         using var reg = inode.RegisterWaitHandle(rFile, env.Task!, () => fired++, LinuxConstants.POLLIN);
         Assert.NotNull(reg);
 
-        for (var i = 0; i < 3; i++)
-        {
-            env.DrainEvents();
-            await Task.Delay(1);
-        }
+        env.DrainEvents();
 
         Assert.False(readHandle.IsSignaled);
         Assert.Equal(0, fired);
@@ -564,21 +560,13 @@ public class PipeTests
         using var reg = inode.RegisterWaitHandle(rFile, env.Task!, () => fired++, LinuxConstants.POLLIN);
         Assert.NotNull(reg);
 
-        for (var i = 0; i < 3; i++)
-        {
-            env.DrainEvents();
-            await Task.Delay(1);
-        }
+        env.DrainEvents();
 
         Assert.Equal(0, fired);
 
         Assert.Equal(1, inode.WriteFromHost(env.Task, wFile, [0x2A], 0));
 
-        for (var i = 0; i < 5 && fired == 0; i++)
-        {
-            env.DrainEvents();
-            await Task.Delay(1);
-        }
+        env.DrainEvents();
 
         Assert.Equal(1, fired);
     }
@@ -679,8 +667,9 @@ public class PipeTests
 
         public void Dispose()
         {
-            if (Scheduler != null)
-                GC.KeepAlive(Task);
+            SyscallManager.Close();
+            Scheduler?.Dispose();
+            Engine.Dispose();
         }
 
         public void DrainEvents()

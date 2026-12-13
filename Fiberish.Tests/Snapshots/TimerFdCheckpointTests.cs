@@ -51,7 +51,9 @@ public sealed class TimerFdCheckpointTests
                 file => file.TryGetGuestPath(out var path) ? path : throw new InvalidOperationException());
             Assert.NotNull(Assert.Single(absolute.Files.AnonymousFiles.Where(x => x.ArmedTimerFd != null)).ArmedTimerFd!.MonotonicDeadlineMs);
             timer1.SetTime(task, 0, 10, false);
-            RunUntil(scheduler, () => timer1.Poll(first, LinuxConstants.POLLIN) != 0);
+            // Advance only this fixture's wheel. Repeated scheduler.Run calls
+            // would also execute the guest and charge setup time to the wheel.
+            AdvanceUntil(scheduler, () => timer1.Poll(first, LinuxConstants.POLLIN) != 0);
             timer1.SetTime(task, 100, 300, false);
             timer2.SetTime(task, 100, scheduler.GuestMonotonicMilliseconds + 500, true, true);
             Assert.Throws<NotSupportedException>(() => GuestProcessGraphCheckpoint.Capture(source, scheduler,
@@ -70,7 +72,17 @@ public sealed class TimerFdCheckpointTests
             task.CPU.WriteArmRegister(8, 101); // nanosleep
             task.CPU.WriteArmRegister(0, 0x20000);
             task.CPU.WriteArmRegister(1, 0);
-            RunUntil(scheduler, () => task.Status == FiberTaskStatus.Waiting && task.PendingSyscall.HasValue);
+            var interrupt = task.CPU.InterruptHandler!;
+            task.CPU.InterruptHandler = (cpu, vector) =>
+            {
+                var result = interrupt(cpu, vector);
+                scheduler.Running = false;
+                return result;
+            };
+            try { scheduler.Run(scheduler.CurrentRealTick + 1000); }
+            finally { task.CPU.InterruptHandler = interrupt; }
+            Assert.Equal(FiberTaskStatus.Waiting, task.Status);
+            Assert.True(task.PendingSyscall.HasValue);
             var snapshot = GuestProcessGraphCheckpoint.Capture(source, scheduler,
                 file => file.TryGetGuestPath(out var path) ? path : throw new InvalidOperationException());
             var timers = snapshot.Files.AnonymousFiles.Where(x => x.ArmedTimerFd?.TimerDelay != null).Select(x => x.ArmedTimerFd!).ToArray();
@@ -107,23 +119,30 @@ public sealed class TimerFdCheckpointTests
         Assert.Equal(-(int)Errno.EAGAIN, firstTimer.ReadToHost(null, firstFile, bytes, 0));
         firstTimer.GetTime(taskRestored, out var interval, out var remaining);
         Assert.Equal(100, interval); Assert.InRange(remaining, 1, 300);
-        RunUntil(resumed, () => firstTimer.Poll(firstFile, LinuxConstants.POLLIN) != 0);
+        AdvanceUntil(resumed, () => firstTimer.Poll(firstFile, LinuxConstants.POLLIN) != 0);
         Assert.Equal(8, firstTimer.ReadToHost(null, firstFile, bytes, 0));
         Assert.True(BinaryPrimitives.ReadUInt64LittleEndian(bytes) >= 1);
-        RunUntil(resumed, () => secondTimer.Poll(secondFile, LinuxConstants.POLLIN) != 0);
+        AdvanceUntil(resumed, () => secondTimer.Poll(secondFile, LinuxConstants.POLLIN) != 0);
         Assert.Equal(8, secondTimer.ReadToHost(null, secondFile, bytes, 0));
         Assert.Equal(1UL, BinaryPrimitives.ReadUInt64LittleEndian(bytes));
-        RunUntil(resumed, () => secondTimer.Poll(secondFile, LinuxConstants.POLLIN) != 0);
+        AdvanceUntil(resumed, () => secondTimer.Poll(secondFile, LinuxConstants.POLLIN) != 0);
         Assert.Equal(8, secondTimer.ReadToHost(null, secondFile, bytes, 0));
         Assert.True(BinaryPrimitives.ReadUInt64LittleEndian(bytes) >= 1);
-        // Drain the unrelated nanosleep continuation before disposing the graph:
-        // its timer may have fired while the periodic timer checks were running.
-        RunUntil(resumed, () => taskRestored.PendingSyscall == null);
+        // Finish the parked nanosleep without waiting a second on the host.
+        if (taskRestored.CheckpointWaitTimer is { } sleepTimer)
+            resumed.TimerSystem.Advance(sleepTimer.ExpirationTick + 1);
+        resumed.Run(resumed.CurrentTick + resumed.CurrentRealTick + 10);
+        Assert.Null(taskRestored.PendingSyscall);
     }
 
-    private static void RunUntil(KernelScheduler scheduler, Func<bool> condition)
+    private static void AdvanceUntil(KernelScheduler scheduler, Func<bool> condition)
     {
-        for (int i = 0; i < 100 && !condition(); i++) scheduler.Run(scheduler.CurrentTick + scheduler.CurrentRealTick + 25);
+        for (var i = 0; i < 10 && !condition(); i++)
+        {
+            var next = scheduler.TimerSystem.GetNextIdleExpiration();
+            Assert.NotNull(next);
+            scheduler.TimerSystem.Advance(next.Value + 1);
+        }
         Assert.True(condition());
     }
     private static KernelRuntime Runtime()

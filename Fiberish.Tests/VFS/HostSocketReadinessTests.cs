@@ -174,7 +174,7 @@ public class HostSocketReadinessTests
     }
 
     [Fact(Timeout = TestTimeoutMs)]
-    public async Task RegisterWaitHandle_DisposedBeforeEvent_DoesNotInvokeCallback()
+    public void RegisterWaitHandle_DisposedBeforeEvent_DoesNotInvokeCallback()
     {
         using var env = new ReadinessEnv();
         var inode = new HostSocketInode(3005, env.SyscallManager.MemfdSuperBlock, AddressFamily.InterNetwork,
@@ -188,16 +188,25 @@ public class HostSocketReadinessTests
         using var readiness = new HostSocketReadiness(inode, inode.NativeSocket,
             Logging.CreateLogger<HostSocketReadinessTests>());
 
+        using var probe = new ObservedDispatcher(env.Scheduler);
         var fired = 0;
-        var reg = readiness.RegisterWaitHandle(file, new SchedulerReadyDispatcher(env.Scheduler),
+        var reg = readiness.RegisterWaitHandle(file, probe,
             () => fired++, PollEvents.POLLIN);
         Assert.NotNull(reg);
         reg.Dispose();
 
+        // A live registration on this listener marks completion of the same
+        // notification pass that must skip the disposed registration.
+        var delivered = false;
+        using var witness = readiness.RegisterWaitHandle(file, probe,
+            () => delivered = true, PollEvents.POLLIN);
+        Assert.NotNull(witness);
         using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         client.Connect(ep);
-        await DrainUntil(() => readiness.HasBufferedAcceptedSocket(), env);
-
+        Assert.True(probe.Posted.Wait(TestTimeoutMs));
+        env.DrainEvents();
+        Assert.True(delivered);
+        Assert.True(readiness.HasBufferedAcceptedSocket());
         Assert.Equal(0, fired);
     }
 
@@ -231,7 +240,7 @@ public class HostSocketReadinessTests
     }
 
     [Fact(Timeout = TestTimeoutMs)]
-    public async Task RegisterWaitHandle_ConnectedRead_NoData_DoesNotSpuriouslyFire()
+    public void RegisterWaitHandle_ConnectedRead_NoData_DoesNotSpuriouslyFire()
     {
         using var env = new ReadinessEnv();
         using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
@@ -250,18 +259,21 @@ public class HostSocketReadinessTests
         using var readiness = new HostSocketReadiness(inode, inode.NativeSocket,
             Logging.CreateLogger<HostSocketReadinessTests>());
 
+        using var probe = new ObservedDispatcher(env.Scheduler);
         var fired = 0;
-        using var reg = readiness.RegisterWaitHandle(file, new SchedulerReadyDispatcher(env.Scheduler),
+        using var reg = readiness.RegisterWaitHandle(file, probe,
             () => Interlocked.Increment(ref fired), PollEvents.POLLIN);
         Assert.NotNull(reg);
 
-        for (var i = 0; i < 20; i++)
-        {
-            env.DrainEvents();
-            await Task.Delay(5);
-        }
-
+        // Observe the local probe directly, independent of when the test
+        // runner schedules async continuations from unrelated collections.
+        Assert.False(probe.Posted.Wait(100));
+        env.DrainEvents();
         Assert.Equal(0, Volatile.Read(ref fired));
+        Assert.Equal(1, client.Send([0x41]));
+        Assert.True(probe.Posted.Wait(TestTimeoutMs));
+        env.DrainEvents();
+        Assert.Equal(1, Volatile.Read(ref fired));
     }
 
     [Fact(Timeout = TestTimeoutMs)]
@@ -541,13 +553,32 @@ public class HostSocketReadinessTests
 
         public void Dispose()
         {
-            GC.KeepAlive(Task);
+            SyscallManager.Close();
+            Scheduler.Dispose();
+            Engine.Dispose();
         }
 
         public void DrainEvents()
         {
             DrainEventsMethod.Invoke(Scheduler, null);
         }
+    }
+
+    private sealed class ObservedDispatcher(KernelScheduler scheduler) : IReadyDispatcher, IDisposable
+    {
+        private readonly SchedulerReadyDispatcher _inner = new(scheduler);
+        public ManualResetEventSlim Posted { get; } = new();
+        public bool CanDispatch => _inner.CanDispatch;
+        public FiberTask? CurrentTask => _inner.CurrentTask;
+        public KernelScheduler? Scheduler => _inner.Scheduler;
+
+        public void Post(Action callback)
+        {
+            _inner.Post(callback);
+            Posted.Set();
+        }
+
+        public void Dispose() => Posted.Dispose();
     }
 
     private sealed class StalledReadyDispatcher : IReadyDispatcher

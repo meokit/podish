@@ -569,7 +569,7 @@ public class Elf64LoaderTests
     {
         using var runtime = CreateRuntime();
         using var scheduler = new KernelScheduler(2);
-        using var bothClocksEntered = new Barrier(2);
+        using var bothEntered = new Barrier(2);
         WriteProgram(runtime,
         [
             0xd2800e28, // mov x8, #113 (clock_gettime)
@@ -581,11 +581,15 @@ public class Elf64LoaderTests
             0xd4000001, // svc #0
             0xeb0f001f, // cmp x0, x15
             0x540000a1, // b.ne failure
-            0xb5000089, // cbnz x9, failure
-            0xb400006a, // cbz x10, failure
+            0xb50000c9, // cbnz x9, clock_error
+            0xb40000ea, // cbz x10, empty_time
             0xd2800540, // mov x0, #42
+            0x14000006, // b exit
+            0xd2800020, // sched_getscheduler mismatch
+            0x14000004, // b exit
+            0xd2800040, // clock_gettime failed
             0x14000002, // b exit
-            0xd2800020, // failure: mov x0, #1
+            0xd2800060, // empty timestamp
             0xd2800ba8, // exit: mov x8, #93
             0xd4000001  // svc #0
         ]);
@@ -598,6 +602,8 @@ public class Elf64LoaderTests
         Assert.Equal(highAddress, page);
         Assert.True(parent.CPU.CopyToUser(page, new byte[32]));
 
+        Assert.True(parent.Process.Mem.PrefaultRange(parent.CPU.InstructionPointer & LinuxConstants.PageMask64,
+            LinuxConstants.PageSize, parent.CPU, false));
         Configure(parent, page, child.TID, LinuxConstants.SCHED_OTHER);
         Configure(child, page + 16, -1, -(int)Errno.EINVAL); // Negative TID, distinct from a missing task.
 
@@ -613,10 +619,15 @@ public class Elf64LoaderTests
             if (operation == X86SyscallNumbers.clock_gettime64)
             {
                 clockThreads[task.TID] = Environment.CurrentManagedThreadId;
-                Assert.True(bothClocksEntered.SignalAndWait(TimeSpan.FromSeconds(5)));
+                Assert.True(bothEntered.SignalAndWait(TimeSpan.FromSeconds(5)));
             }
             else if (operation == X86SyscallNumbers.sched_getscheduler)
+            {
+                // The faster peer's exit SVC can stop the other lane before
+                // its lookup. Keep both tasks live until both lookups enter.
                 taskLookups[task.TID] = Environment.CurrentManagedThreadId;
+                Assert.True(bothEntered.SignalAndWait(TimeSpan.FromSeconds(5)));
+            }
         };
 
         scheduler.Run(10_000);
