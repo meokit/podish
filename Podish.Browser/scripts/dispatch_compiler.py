@@ -191,17 +191,23 @@ class Compiler:
         predictions = predictions or {}
         if predictions and not window:
             raise ValueError("Predictions require a slot window")
-        local_types = [127] if predictions else []
+        local_types = [127] if window else []
         args = bytes.fromhex("20 00 20 01 20 02 20 03")
         n = len(members)
-        code = bytearray(b"\x03\x40" + b"\x02\x40" * (n + 1))
+        load_id = bytes.fromhex("20 01 28 02 00")
+        # Window dispatch uses the original table IDs. Seed local 4 once,
+        # then carry the indirect-call operand across each loop backedge.
+        save_id = bytes.fromhex("21 04") if window else b"\x1a"  # local.set 4 or drop
+        current_id = bytes.fromhex("20 04") if window else load_id
+        code = bytearray(load_id + save_id if window else b"")
+        code += b"\x03\x40" + b"\x02\x40" * (n + 1)
         # tags[slot->handler] & 127. Tag zero exits at the sentinel.
         if window:
             base, width = window
             # The decoded function pointer is already an integer ID. Map
             # unsupported slots and out-of-range IDs to the original tail call.
             targets = {slot: i + 1 for i, slot in enumerate(members)}
-            code += bytes.fromhex("20 01 28 02 00 41") + signed_positive(base)
+            code += current_id + b"\x41" + signed_positive(base)
             code += bytes.fromhex("6b 0e") + leb(width)
             code += b"".join(leb(targets.get(base + i, 0)) for i in range(width))
         elif dense:
@@ -213,7 +219,7 @@ class Compiler:
         if not window:
             code += leb(n + 1) + b"".join(map(leb, range(n + 1)))
         code += b"\0\x0b"
-        code += args + bytes.fromhex("20 01 28 02 00 13") + leb(handler_type) + b"\0"
+        code += args + current_id + b"\x13" + leb(handler_type) + b"\0"
         for i, slot in enumerate(members):
             code.append(0x0B)
             if slot in self.terminals:
@@ -229,16 +235,14 @@ class Compiler:
                 code += bytes([0x41 if t == 127 else 0x42, 0, 0x21]) + leb(4 + shift + j)
             for item in body:
                 if isinstance(item, int):
-                    # Preserve the already loaded successor only for predicted
-                    # edges. A miss takes the normal dispatch loop.
                     target = predictions.get(slot)
-                    code += bytes.fromhex("21 04" if target is not None else "1a")
+                    code += save_id
                     code += bytes.fromhex("21 03 21 02 21 01 21 00")
                     if target is not None:
                         depth = targets[target] - i - 2
                         if depth < 0:
                             raise ValueError("Predicted edge must go forward")
-                        code += bytes.fromhex("20 04 41") + signed_positive(target)
+                        code += current_id + b"\x41" + signed_positive(target)
                         code += bytes.fromhex("46 0d") + leb(item + depth)
                     code += b"\x0c" + leb(item + n - i - 1)
                 elif item[0] == 0x13:

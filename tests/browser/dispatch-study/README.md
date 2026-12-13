@@ -170,3 +170,24 @@ branches and table offsets are useful for inspecting dispatch. Use Chrome's
 `--js-flags="--trace-wasm-compilation-times --print-wasm-code-function-index=15671"`
 on a separate guest run to compare tiers. Read the current index from
 `StaticHandlerDispatch` in the guarded symbols file.
+
+### Compare linked scalar loops
+
+Use the same unguarded AArch64 Android boot-cache link for both inputs.
+Run the emitter from commit `4977e9dd` and the candidate emitter separately
+on the original module and symbol map. Pass the resulting guarded Wasm
+files in the desired column order.
+
+```sh
+"$D8" --wasm-sync-tier-up linked_scalar.js -- "$baseline" "$candidate"
+```
+
+The fixture contains 55 single-slot integer IDs and counts from this
+Settings link. Check their identities and 12-byte fallthroughs before
+using a different link. The script checks that all 55 table entries alias
+the dispatch loop. It runs 64 passes over 16,384 slots per sample with
+six warmup rounds and 21 measured rounds, rotating module order. It checks
+the sentinel pointer, flags and registers after each batch. Each JSON line
+contains median nanoseconds per slot and individual timings. The weighted
+stream samples the histogram independently. The pair stream alternates
+8310 and 9036 to exercise a trained guard. Neither models a full guest.

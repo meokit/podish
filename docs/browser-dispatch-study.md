@@ -540,6 +540,86 @@ All 116 unguarded fallthroughs in the sampled binaries load the successor
 ID immediately before returning to the loop, which loads the ID again.
 For example, offset 0xa0 loads from the old slot plus 24, 0xa4 branches
 to 0x1c and 0x2c reloads from the advanced slot. The emitter discards
-the original load result on these edges. A follow-up could carry the
-already loaded ID around the loop and check the effect on both V8 tiers.
+the original load result on these edges. The follow-up below carries the
+already loaded ID around the loop and checks the effect on both V8 tiers.
 No timing was attributed to individual instructions.
+
+### Carrying the next handler ID
+
+The baseline was `4977e9dd`. Two variants kept its 768 slots, 123 targets
+and five guards. Both used the same linked module and Settings image.
+For the local Android tests only the guarded loop and the corresponding
+asset digest and compressed files changed.
+
+* **Carry** seeds local 4 from the decoded slot once. Each ordinary or
+  guarded continuation stores the original indirect-call index there.
+  Guard misses, the next switch and cold tail calls consume that index.
+  Taken branches retain the original block entry.
+* **Defer** removes the early ID load and drop at the 116 unguarded
+  continuations (97 with a 12-byte step and 19 with a 24-byte step).
+  This local experiment keeps the load at the top of the loop.
+
+On d8, carrying the ID also hoisted the memory base out of the loop.
+One extra move copies the advanced slot address. The table input now
+depends on the load in the preceding handler. The single-slot warmup
+produced the following ARM64 sequence.
+
+```asm
+000a8  add     w9, w2, #0x18
+000ac  ldr     w1, [x1, #0x18]
+000b0  b       #0x2c
+
+0002c  mov     x2, x9
+00030  ldurb   w9, [x26, #-0xcf]
+00034  cbnz    w9, #0x5d78
+00038  mov     x9, #-0x205e
+0003c  add     w9, w1, w9
+00040  cmp     x9, #0x300
+```
+
+The differential suite covers both AArch64 and dual links. A synthetic
+guard miss and an unguarded continuation supply sentinel ID zero while
+the next slot contains a trap ID. This catches a reload at either the
+switch or the cold tail call.
+
+| Variant | AArch64 Wasm B | Chrome Liftoff B | Chrome TurboFan B | d8 warm B |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 29,079 | 81,008 | 31,696 | 27,160 |
+| Defer | 28,383 | 79,616 | 30,728 | 26,640 |
+| Carry | 29,196 | 82,048 | 32,264 | 27,736 |
+
+Chrome sizes came from separate Android boot traces. The carry loop
+cost 568 extra TurboFan instruction bytes and took 10.81 ms to optimize.
+The dual Wasm loop grew from 29,137 to 29,254 bytes.
+
+The [linked scalar test](../tests/browser/dispatch-study/README.md#compare-linked-scalar-loops)
+ran after Android exited. Numbers are medians of three process medians,
+each with 21 samples in rotating order. Lower is better.
+
+| Stream | Baseline ns/slot | Defer ns/slot | Carry ns/slot |
+| --- | ---: | ---: | ---: |
+| Hot eight | 5.891 | 5.916 | 5.298 |
+| Settings weights | 6.133 | 6.087 | 5.471 |
+| Cycle | 1.441 | 1.365 | 1.231 |
+| Predicted pair | 0.477 | 0.466 | 0.463 |
+| Uniform random | 6.798 | 6.773 | 6.079 |
+
+The weighted stream took 8.1%, 11.0% and 10.8% less time with carry
+in the three processes. The fixture uses long integer streams and omits
+memory operations, branches and guest JIT transitions.
+
+Android ran once per variant in the order shown on the same M5 Max,
+Chrome 158, two vCPUs and WebGPU. FPS and p95 use eight Settings drags.
+CPU columns sum owner and peer self time per frame during six additional
+profiled drags. Loop time is included in interpreter time.
+
+| Variant | First frame s | Home s | FPS | p95 ms | Profile FPS | Interpreter ms | Loop ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 61.66 | 112.13 | 28.82 | 54.48 | 28.71 | 6.69 | 3.67 |
+| Defer | 63.98 | 104.50 | 30.11 | 46.83 | 29.48 | 6.45 | 3.51 |
+| Carry | 61.55 | 106.76 | 31.16 | 47.06 | 29.57 | 6.28 | 3.47 |
+
+All three completed without reported guest errors or JIT install failures.
+Keep carry for the consistent scalar throughput improvement. The Android
+runs are directional only. Frame rate and time per frame vary together,
+and these samples cannot establish a repeatable Android speedup.

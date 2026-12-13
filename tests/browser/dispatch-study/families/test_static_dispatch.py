@@ -123,8 +123,14 @@ def check(wasm, symbols):
         window=(64, len(bodies)),
         predictions={members[0]: members[-1], members[2]: members[3]},
     )
+    # A synthetic continuation advances the pointer but explicitly selects
+    # sentinel 0. Reloading the next slot would instead call the trap below.
+    advance = bytes.fromhex("20 00 20 01 41 0c 6a 20 02 20 03 41 00")
+    c.cases = {1: ([], [advance, 0]), 2: ([], [b"\x00"]), 3: ([], [advance, 0])}
+    carried = c.compile([1, 2, 3], dense=True, window=(1, 3), predictions={1: 2})
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
+        (root / "carried.wasm").write_bytes(carried)
         (root / "reference.wasm").write_bytes(original)
         (root / "loop.wasm").write_bytes(module)
         (root / "memory.wasm").write_bytes(module_memory)
@@ -149,6 +155,12 @@ load("reference.wasm");
 const original = hot.map(i => table.get(i)), loops=[load("loop.wasm").f, load("predicted.wasm").f];
 const words = new Uint32Array(memory.buffer,65536);
 const registers = new Uint32Array(memory.buffer,4096,256);
+const carried = load("carried.wasm").f;
+words[3]=2;
+for(const id of [1,3]) {
+  words[0]=id;
+  assert.equal(carried(4096,65536,99999n,123),(65548n<<32n)|123n);
+}
 let seed=98765;
 function rand() { seed ^= seed<<13; seed ^= seed>>>17; seed ^= seed<<5; return seed>>>0; }
 function execute(count) {
