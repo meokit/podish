@@ -512,7 +512,10 @@ inline StepResult ExclusiveMemoryOp(State& state, const DecodedInstruction& op, 
             if (pair) WriteElement(data.data() + bytes, op.width, registers.Read(op.ra, op.width));
             // A value-based monitor, as in QEMU's AArch64 TCG, detects changed
             // values but allows a remote change followed by restoration (ABA).
+            // Re-establish acquire ordering on success so a matching ABA cannot
+            // bypass a preceding LDAXR/LDAXP or barrier before a critical section.
             const bool exchanged = memory.CompareExchange(address, expected.data(), data.data(), total);
+            if (exchanged) AcquireFence();
             memory.Trace(address, expected.data(), total, false);
             if (exchanged) memory.Trace(address, data.data(), total, true);
             registers.Write(op.rm, 32, exchanged ? 0 : 1);

@@ -385,7 +385,10 @@ const SoftTlb* Mmu::arm_data_tlb([[maybe_unused]] bool shared_memory, [[maybe_un
     }
 #endif
 #if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
-    if (!flat) runtime.tlb.arm_flat = nullptr;
+    if (!flat) {
+        if (runtime.tlb.arm_flat) runtime.tlb.arm_flat->Clear();
+        runtime.tlb.arm_flat = nullptr;
+    }
     if (flat && !runtime.tlb.arm_flat) {
         runtime.flat_tlb.Enable();
         runtime.flat_tlb.shared_native = shared_flat;

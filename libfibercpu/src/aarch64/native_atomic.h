@@ -100,7 +100,11 @@ inline StepResult ExecuteNativeAtomic(State& state, const DecodedInstruction& op
         std::memcpy(&expected, state.exclusive_value.data(), sizeof(T));
         const T desired = T(registers.Read(op.rd, width));
         // The value-based reservation has the same ABA behavior as the pair path.
-        const bool success = atomic.compare_exchange_strong(expected, desired, release, std::memory_order_relaxed);
+        // Preserve acquire ordering on success so an ABA against a newer writer's
+        // release store cannot bypass the preceding LDAXR/barrier before a critical section.
+        constexpr auto store_order =
+            release == std::memory_order_release ? std::memory_order_acq_rel : std::memory_order_acquire;
+        const bool success = atomic.compare_exchange_strong(expected, desired, store_order, std::memory_order_relaxed);
         registers.Write(op.rm, 32, !success);
     } else {
         const T operand = T(registers.Read(op.rm, width));
