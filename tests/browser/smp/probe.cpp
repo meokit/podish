@@ -82,7 +82,8 @@ void TestLinkedWorkerBlocks() {
 }
 #endif
 
-void TestWorkerClock() {
+template <size_t N>
+void TestWorkerClock(const char (&options)[N], unsigned capacity) {
     // Compile exactly at the threshold, so only a subsequent execution
     // sets the reference bit. Then overflow an actual Worker table.
     alignas(4096) std::array<uint32_t, 3 * 1024> code{};
@@ -91,7 +92,6 @@ void TestWorkerClock() {
         code[i + 1] = 0x17ffffff; // b .-4
     }
     char error[256]{};
-    constexpr char options[] = "JitMode=region\0JitHotThreshold=2\0";
     auto* run = X86_CreateRun(options, sizeof(options) - 1, error, sizeof(error));
     assert(run);
     auto* engine = X86_CreateForRun(run);
@@ -112,17 +112,17 @@ void TestWorkerClock() {
             std::printf("block %u installs %u evictions %u\n", block, slices[1].jit_installs, slices[1].jit_evictions);
         assert(slices[1].jit_installs == installs && slices[1].jit_evictions == evictions);
     };
-    for (unsigned i = 0; i < 1024; ++i)
+    for (unsigned i = 0; i < capacity; ++i)
         execute(i, 4, 1, 0);
     execute(0, 256, 0, 0);
-    execute(1024, 4, 1, 1);
+    execute(capacity, 4, 1, 1);
     execute(0, 256, 0, 0);
     execute(1, 256, 1, 1);
     // The decoded block was evicted from the executable table, but its
     // complete Wasm bytes remain in this Worker's separate module cache.
     assert(slices[1].jit_local_reuses == 1 && !slices[1].jit_peer_reuses);
     AArch64_MemUnmap(engine, Code + 4096, 4096);
-    execute(1025, 4, 1, 0);
+    execute(capacity + 1, 4, 1, 0);
     // Reusing a guest PC with new bytes must build the new program, even
     // while the old program's module is still present in the local LRU.
     AArch64_MemUnmap(engine, Code, 4096);
@@ -536,7 +536,9 @@ int main() {
     Measure(true);
 #ifdef __EMSCRIPTEN__
     // Do not pre-fill the reused pthread's table before timing the kernels.
-    TestWorkerClock();
+    TestWorkerClock("JitMode=region\0JitHotThreshold=2\0", 1024);
+    // Grow a reused worker's table and exercise non-power-of-two wraparound.
+    TestWorkerClock("JitMode=region\0JitHotThreshold=2\0WasmJitBatch=1\0WasmJitBatchSlots=1031\0", 1031);
     TestWorkerLoop();
 #ifdef TEST_ANDROID_BOOT_CACHE
     TestLinkedWorkerBlocks();

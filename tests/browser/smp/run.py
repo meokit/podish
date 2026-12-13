@@ -46,6 +46,10 @@ def build(work, tc, jobs, android_boot_cache=False):
     for src in (HERE / "Probe.csproj", HERE / "Program.cs", REPO / "Podish.Browser/native/browser-smp.targets",
                 REPO / "Podish.Browser/native/smp-worker.js", REPO / "global.json", REPO / "NuGet.Config"):
         shutil.copy(src, app)
+    scripts = app / "scripts"
+    scripts.mkdir()
+    for name in ("guarded_dispatch.py", "dispatch_compiler.py", "dispatch_profile.json"):
+        shutil.copy(REPO / "Podish.Browser/scripts" / name, scripts)
     run(tc.dotnet, "publish", "-c", "Release", "-o", work / "publish",
         f"-p:SharedCrossgen2Pack={tc.crossgen.parent}", f"-p:Crossgen2Path={tc.crossgen / 'crossgen2'}",
         f"-p:MicrosoftNetCoreAppRuntimePackDir={tc.pack}", f"-p:WasmCachePath={cache}",

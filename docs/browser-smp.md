@@ -125,7 +125,7 @@ python3 -B Podish.Browser/scripts/audit_shared_browser.py "$OUT/wwwroot" --smp -
 3. [Native 编译池](../libfibercpu/src/jit/native_jit_pool.cpp) 在执行代码或命中已有编译结果时标记对应的 64 KiB 代码页。容量不足时关闭新执行入口，等现有执行者和编译者都退出后，按 CLOCK 回收已分配页数的四分之一，向上取整。只剩一页时该页也可被回收。保留其余机器码与编译结果，重建快速查找表。AArch64 缓存重新使用前核对每页最后一次回收的代号，保留有效的块和 region 入口。即使缓存跳过多次回收、页号和机器码地址都已复用，也会摘掉旧入口。此策略适用于默认编译池，显式指定 `JitWorkers=0` 会绕过该池。
 4. [跨 Worker 复用](../libfibercpu/src/browser_smp.cpp) 为每对通道建立私有 `MessageChannel`。只发送并行单块生成的 `WebAssembly.Module` 和完整字节键。接收端在本地生成字节并逐字节匹配，使用本实例的内存和函数表创建实例。动态槽号、实例、块指针、异步批量模块均不跨通道传递。每通道用同一个 LRU 保留本地构造和同伴发来的模块，最多 4,096 项，键的原始 Wasm 字节总计最多 16 MiB。上限不含 JS 对象和引擎内部内存。只共享和缓存不超过 16 KiB 的程序。命中后仍需实例化和安装槽位。首次使用同伴模块计入 `peer_reuses`，此后在本地命中计入 `local_reuses`。用 `moduleCache=0` 恢复只保留 256 个同伴模块的旧策略。目标积压达到 64 条时暂停向它发送，已有发送者可能同时在途。pthread 仅在有待收消息时于执行边界返回 JS 事件循环，设置 4 ms 定时器作为退路。模块尚未送达或不支持传递时本地编译，并发冷启动仍可能重复编译。
 
-[Chrome 探针](../tests/browser/smp/probe.cpp) 填满一个真实 Worker 的 1,024 个槽，重访首槽后检查第二槽被替换、重新安装时本地模块复用一次，撤销映射后再检查优先使用空槽。探针还验证调度者向三个 Worker 共享、两个 pthread 直接共享，以及同一地址和同一后备页改写指令后执行新结果。[Native 压力测试](../tests/native/native_jit_pool_test.cpp) 覆盖 12 次回收、保留热点入口、跨代失效及等待所有线程退出的屏障。
+[Chrome 探针](../tests/browser/smp/probe.cpp) 先使用默认的 1,024 个槽，再将容量配置为 1,031，覆盖非二次幂回绕。每次填满真实 Worker 的表，重访首槽后检查第二槽被替换、重新安装时本地模块复用一次，撤销映射后再检查优先使用空槽。探针还验证调度者向三个 Worker 共享、两个 pthread 直接共享，以及同一地址和同一后备页改写指令后执行新结果。[Native 压力测试](../tests/native/native_jit_pool_test.cpp) 覆盖 12 次回收、保留热点入口、跨代失效及等待所有线程退出的屏障。
 
 ## 实现和边界
 
