@@ -45,7 +45,16 @@ recorded in the generated manifest.
 ## Local build
 
 macOS arm64 is currently the only qualified builder platform.
-Prerequisites: Git/curl, Python 3.12+, Node 22.21.1, CMake and Ninja.
+Build prerequisites include Git/curl, Python 3.12+, Node 22.21.1, CMake and Ninja.
+Default AArch64 and dual SMP publishes also use WABT's `wasm-objdump`
+(`brew install wabt`, tested with 1.0.39). The Release publish generates
+the [guarded interpreter loop](browser-dispatch-study.md#default-guarded-dispatch)
+before fingerprinting and compression. Use `publish --no-guarded-dispatch`
+to keep the original handler table. Single-vCPU builds and i386-only builds
+skip the transform. For profiling a guarded publish use the symbol map in
+`wasm/for-publish/guarded/dotnet.native.js.symbols` under the matching
+Browser intermediate build directory.
+
 Browser Netstack also requires rustup with the qualified stable Rust 1.99.1,
 `rust-src`, and `wasm32-unknown-emscripten`. Install the pinned version and
 select it for the Browser cross-build (this does not change the Native build):

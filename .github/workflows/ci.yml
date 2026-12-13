@@ -231,7 +231,7 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           sw_vers
-          brew install cmake ninja
+          brew install cmake ninja wabt
           df -h "$RUNNER_TEMP"
           cmake --version
           ninja --version

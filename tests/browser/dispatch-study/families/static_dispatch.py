@@ -9,103 +9,10 @@ import shutil
 import subprocess
 from pathlib import Path
 import brotli
-from compiler import Compiler, leb, section, vec
+import sys
 
-
-def read(data, pos):
-    result = 0
-    for shift in range(0, 35, 7):
-        x = data[pos]
-        pos += 1
-        result |= (x & 127) << shift
-        if x < 128:
-            return result, pos
-    raise ValueError("Malformed Wasm u32")
-
-
-def order_cases(members, selected, pairs):
-    # A Wasm br_if can jump forward to a later case. Put strong sources
-    # first and drop backward edges, which also excludes self cycles.
-    candidates = {}
-    for slot in selected:
-        row = pairs.get(str(slot), {})
-        if row:
-            best = max(row, key=row.get)
-            if int(best) in members and row[best] >= max(200, 0.6 * sum(row.values())):
-                candidates[slot] = int(best)
-    members = sorted(members, key=lambda s: s not in candidates)
-    index = {s: i for i, s in enumerate(members)}
-    return members, {s: t for s, t in candidates.items() if index[s] < index[t]}
-
-
-def rewrite(path, symbols, width, *, branches=False, counts=None, pairs=None):
-    c = Compiler(path, symbols, native=True, branches=branches)
-    if branches:
-        # End at the general test-bit branch so widening the window also
-        # includes the secondary load/store bank.
-        last = max(i for i, name in c.names.items() if name.startswith("IntegerLogic<(Kind)20,"))
-        base = max(1, last + 1 - width)
-    else:
-        base = max(
-            i for i, name in c.names.items() if name.startswith("IntegerLogic<(Kind)2, 32u, 0, -1, false")
-        )
-
-    def eligible(i):
-        return base <= i < base + width and (counts is None or counts.get(str(i), 0) >= 30)
-
-    selected = {i for i in c.cases if eligible(i)}
-    members = sorted(selected | {i for i in c.terminals if eligible(i)})
-    print(f"{len(selected)} entries, {len(members)-len(selected)} direct exits")
-    members, predictions = order_cases(members, selected, pairs or {})
-    print("Predicted successors", predictions)
-    if not selected:
-        raise ValueError("Empty dispatch window")
-    raw = path.read_bytes()
-    imports = subprocess.check_output(["wasm-objdump", "-x", "-j", "Import", path], text=True)
-    imported = imports.count(" - func[")
-    output = bytearray(raw[:8])
-    pos = 8
-    changed = []
-    while pos < len(raw):
-        kind = raw[pos]
-        size, pos = read(raw, pos + 1)
-        payload = raw[pos : pos + size]
-        pos += size
-        if kind in (3, 9, 10):
-            changed.append(kind)
-            count, start = read(payload, 0)
-            if kind == 3:
-                # Append to preserve function indices, direct calls and symbols.
-                new_id = imported + count
-                types = {}
-                offset = start
-                for j in range(imported, new_id):
-                    types[j], offset = read(payload, offset)
-                if offset != len(payload) or any(types[c.mapping[i]] != 0 for i in members):
-                    raise ValueError("Expected type 0 handler ABI")
-                payload = leb(count + 1) + payload[start:] + b"\0"
-            elif kind == 9:
-                # Require one active funcref segment starting at table slot 1.
-                if count != 1 or payload[start : start + 4] != bytes.fromhex("00 41 01 0b"):
-                    raise ValueError("Unexpected element segment")
-                total, offset = read(payload, start + 4)
-                updated = bytearray(payload[:offset])
-                for slot in range(1, total + 1):
-                    index, offset = read(payload, offset)
-                    if c.mapping[slot] != index:
-                        raise ValueError("Unexpected slot")
-                    updated += leb(new_id if slot in selected else index)
-                if offset != len(payload):
-                    raise ValueError("Unexpected trailing elements")
-                payload = updated
-            else:
-                loop = c.loop(members, dense=True, window=(base, width), predictions=predictions)
-                payload = leb(count + 1) + payload[start:] + vec(loop)
-        output += section(kind, payload)
-    if changed != [3, 9, 10]:
-        raise ValueError("Missing Wasm sections")
-    print(f"Function {new_id}, base {base}, {len(members)}/{width} handlers, {len(loop)} bytes")
-    return bytes(output), new_id
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "Podish.Browser/scripts"))
+from guarded_dispatch import rewrite
 
 
 def digest(content):

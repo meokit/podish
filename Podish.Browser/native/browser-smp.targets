@@ -13,4 +13,16 @@
             <EmccExtraLDFlags>$(EmccExtraLDFlags) -sINCOMING_MODULE_JS_API=$(_EmccIncomingModuleJSAPIs)</EmccExtraLDFlags>
         </PropertyGroup>
     </Target>
+    <!-- Leave the linker outputs pristine for incremental publishes and opt-out.
+         Feed the transformed module to the SDK before asset fingerprinting. -->
+    <Target Name="PodishGuardedDispatch" BeforeTargets="_CoreCLRCompleteNativeBuild"
+            Condition="'$(Configuration)' == 'Release' And '$(WasmBuildingForNestedPublish)' == 'true' And '$(BrowserGuardedDispatch)' != 'false'">
+        <PropertyGroup>
+            <_GuardedDir>$(_WasmIntermediateOutputPath)guarded/</_GuardedDir>
+        </PropertyGroup>
+        <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/scripts/guarded_dispatch.py&quot; &quot;$(_WasmRelinkedWasmPath)&quot; &quot;$(_WasmIntermediateOutputPath)dotnet.native.js.symbols&quot; &quot;$(_GuardedDir)&quot;"/>
+        <PropertyGroup>
+            <_WasmRelinkedWasmPath>$(_GuardedDir)dotnet.native.wasm</_WasmRelinkedWasmPath>
+        </PropertyGroup>
+    </Target>
 </Project>

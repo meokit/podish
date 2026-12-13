@@ -22,7 +22,10 @@ def reference(cases):
     bodies = vec(bytes.fromhex("00 20 01 ad 42 20 86 20 03 ad 84 0b"))
     for scratch, body in cases:
         decl = leb(len(scratch)) + b"".join(bytes([1, t]) for t in scratch)
-        instructions = b"".join(bytes.fromhex("13 00 00") if isinstance(op, int) else op for op in body)
+        # The fixture declares only type zero, even for a dual-guest source.
+        instructions = b"".join(
+            bytes.fromhex("13 00 00") if isinstance(op, int) or op[0] == 0x13 else op for op in body
+        )
         bodies += vec(decl + instructions + b"\x0b")
     return module + section(10, leb(n) + bodies)
 

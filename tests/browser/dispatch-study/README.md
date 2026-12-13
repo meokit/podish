@@ -75,7 +75,10 @@ separate measurements. See the [results](../../../docs/browser-dispatch-study.md
 
 ### Static dispatch in Android
 
-This opt-in experiment modifies a copy of a Browser SMP publish.
+Release Browser SMP publishes now include the guarded loop by default.
+For the local comparisons below, create the original publish with
+`--no-guarded-dispatch`. Use its original symbol map, and do not apply
+the transform twice. The standalone tool modifies a copy of that publish.
 It requires Node with Wasm tail calls, WABT and the Python Brotli module.
 Use the same published site and function symbols for both commands.
 The site directory contains `wwwroot`. Use fresh local server origins
@@ -146,3 +149,24 @@ slow resolver to a test sentinel. A valid target has a deliberately
 different header entry and first slot to detect accidental redispatch.
 The integer traces exercise guard hits and misses, including a jump
 across more than 127 cases.
+
+### Inspect ARM64 host dispatch
+
+Use the mac-arm64 release d8 15.8.62 shell with its snapshot files and
+Python Capstone 5.0.7. The script reads the shell's serialized code for
+the linked module. Use only your local build, since warmup instantiates it.
+The two commands below reproduce the forced and single-slot feedback
+experiments for the AArch64 Android boot cache build. Slot 8310 is a
+trained scalar handler in this link. Check the slot before changing builds.
+
+```sh
+python3 host_arm64.py "$D8" "$guarded_wasm" "$guarded_symbols" forced.s
+python3 host_arm64.py "$D8" "$guarded_wasm" "$guarded_symbols" warm.s --warm-slot 8310
+```
+
+The tool checks the internal cache layout, prologue and relative jump table.
+External calls can contain relocation placeholders. The function-relative
+branches and table offsets are useful for inspecting dispatch. Use Chrome's
+`--js-flags="--trace-wasm-compilation-times --print-wasm-code-function-index=15671"`
+on a separate guest run to compare tiers. Read the current index from
+`StaticHandlerDispatch` in the guarded symbols file.

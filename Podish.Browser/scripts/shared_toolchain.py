@@ -345,7 +345,8 @@ class Toolchain:
                     f"MSBuild shared toolchain path mismatch: expected {expected.name}")
 
     def publish(self, output, jobs, boot_profile=False, qualification=False, guest_arch="dual", hot_profile=False,
-                webgpu_hal_dir=None, linked_block_cache_file=None, android_boot_block_cache=False, smp=None):
+                webgpu_hal_dir=None, linked_block_cache_file=None, android_boot_block_cache=False, smp=None,
+                guarded_dispatch=True):
         require(not hot_profile or (boot_profile and guest_arch != "i386"),
                 "Hot profiling requires --boot-profile and an AArch64 guest")
         require(guest_arch != "i386" or not (android_boot_block_cache or linked_block_cache_file is not None),
@@ -364,6 +365,8 @@ class Toolchain:
         guest_options = guest_build_options(guest_arch, key, hot_profile)
         if smp:
             guest_options.append("-p:FiberBrowserSmp=true")
+            if not guarded_dispatch:
+                guest_options.append("-p:BrowserGuardedDispatch=false")
         output = output.resolve()
         require(output != self.root and output not in self.root.parents and self.root not in output.parents
                 and output != REPO and output not in REPO.parents,
@@ -429,6 +432,8 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--guest-arch", choices=("dual", "aarch64", "i386"), default="dual",
                    help="Guest CPU architecture (default: both Linux i386 and Android AArch64)")
+    p.add_argument("--guarded-dispatch", action=argparse.BooleanOptionalAction, default=True,
+                   help="Use the profile-guided AArch64 dispatch loop on SMP publishes (default on)")
     p.add_argument("--smp", action=argparse.BooleanOptionalAction, default=None,
                    help="Build AArch64 pthread support (default except i386 and hot profiling)")
     p.add_argument("--boot-profile", action="store_true", help="Enable existing diagnostic guest boot profiling")
@@ -455,7 +460,8 @@ def main():
     else:
         toolchain.publish(a.out, a.jobs, a.boot_profile, a.qualification, a.guest_arch, a.hot_profile,
                           webgpu_hal_dir=a.webgpu_hal_dir, linked_block_cache_file=a.linked_block_cache_file,
-                          android_boot_block_cache=a.android_boot_block_cache, smp=a.smp)
+                          android_boot_block_cache=a.android_boot_block_cache, smp=a.smp,
+                          guarded_dispatch=a.guarded_dispatch)
 
 
 if __name__ == "__main__":

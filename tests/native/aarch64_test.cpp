@@ -2939,6 +2939,11 @@ bool IntraBlockConditionsPreserveFusions() {
 }
 #endif
 
+// Count the sentinel and any extra operand slots. Wasm32 packs each slot into 12 bytes.
+constexpr size_t CompactBlockBytes(unsigned slots) {
+    return sizeof(detail::BasicBlock) + slots * sizeof(detail::DecodedOp);
+}
+
 bool CompactSlotsAndFoldedNopBudgets() {
     constexpr uint32_t Add = 0x91000421; // add x1, x1, #1
     constexpr uint32_t Nop = 0xd503201f;
@@ -2971,8 +2976,8 @@ bool CompactSlotsAndFoldedNopBudgets() {
 
     const auto& block = *backing.blocks.front();
     if (backing.allocations != 1 || block.inst_count() != 8 || block.sentinel_slot_index != 4 || !block.HasSentinel() ||
-        block.HasInlineWords() || backing.sizes[0] != 112 || block.Word(1) != Nop || block.Word(2) != Nop ||
-        block.Word(4) != Nop || block.Word(6) != Nop)
+        block.HasInlineWords() || backing.sizes[0] != CompactBlockBytes(5) || block.Word(1) != Nop ||
+        block.Word(2) != Nop || block.Word(4) != Nop || block.Word(6) != Nop)
         return false;
     State inspect;
     inspect.last_block = &block;
@@ -2991,7 +2996,8 @@ bool CompactSlotsAndFoldedNopBudgets() {
     const auto result = Run(state, memory, 2);
     return result.reason == Stop::Budget && result.executed == 2 && state.pc == Base + 8 && state.x[1] == 0 &&
            backing.allocations == 3 && !backing.blocks[1]->HasSentinel() && !backing.blocks[1]->HasInlineWords() &&
-           backing.sizes[1] == 64 && backing.blocks[2]->start_pc() == Base + 4 && backing.blocks[2]->Word(0) == Nop;
+           backing.sizes[1] == CompactBlockBytes(2) && backing.blocks[2]->start_pc() == Base + 4 &&
+           backing.blocks[2]->Word(0) == Nop;
 }
 
 bool CompactOperandDispatch() {
@@ -3051,7 +3057,7 @@ bool CompactOperandDispatch() {
             return false;
 
         const auto& block = *backing.blocks.front();
-        if (block.HasSentinel() || block.HasInlineWords() || backing.sizes.front() != 112 ||
+        if (block.HasSentinel() || block.HasInlineWords() || backing.sizes.front() != CompactBlockBytes(5) ||
             block.FirstOp()->Span() != (profile.resolve_sequence ? 3 : 1))
             return false;
         const auto* slot = block.FirstOp();
@@ -3140,7 +3146,7 @@ bool CompactLiteralOperands() {
         state.x[3] = 7;
         state.v[3] = {11, 13};
         if (Run(state, memory, 2).reason != Stop::Syscall || backing.allocations != 1 ||
-            backing.blocks[0]->FirstOp()->Has(HasDataSlot) || backing.sizes[0] != 80)
+            backing.blocks[0]->FirstOp()->Has(HasDataSlot) || backing.sizes[0] != CompactBlockBytes(3))
             return false;
         const auto lo = shape.width == 32 ? uint32_t(Lo) : Lo;
         if (shape.vector) {
@@ -3238,7 +3244,7 @@ bool CompactLogicalImmediates() {
             const bool wide = word == XOutside;
             if (first->Has(HasDataSlot) || second->Has(HasDataSlot) != wide || second->GuestIndex() != 1 ||
                 GetOpOperands<Kind::LogicalImmediate>(*second).immediate != mask ||
-                second->NextOp()->GuestIndex() != 2 || backing.sizes[0] != 112 + 16 * wide ||
+                second->NextOp()->GuestIndex() != 2 || backing.sizes[0] != CompactBlockBytes(5 + wide) ||
                 first->Span() != (profile.resolve_sequence                                 ? 3
                                   : (profile.resolve_pair || profile.resolve_partial_pair) ? 2
                                                                                            : 1))

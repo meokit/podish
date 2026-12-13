@@ -86,7 +86,7 @@ jobs:
         run: python3 scripts/ci/install-dotnet.py
 
       - name: Install build dependencies
-        run: brew install cmake ninja
+        run: brew install cmake ninja wabt
 
       # The Netstack archive is compiled during publish and refuses any rustc
       # other than the qualified one, so pin it here instead of inheriting the

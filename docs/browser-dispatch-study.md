@@ -5,7 +5,7 @@
 A tail call removes the Wasm call stack growth, not necessarily the
 cost of an indirect call. The owner Worker uses a shared CoreCLR Wasm
 memory and table, and the scalar AArch64 interpreter dispatches a
-16-byte decoded slot using a four-argument handler ABI. The decoded
+12-byte Wasm32 decoded slot using a four-argument handler ABI. The decoded
 handler is a Wasm table index in linear memory, not a first-class GC
 function reference.
 
@@ -391,4 +391,155 @@ The baseline and branch-only variants each had one run. Reordering
 cases also changes code layout, so the measurements cannot isolate
 the contribution of prediction. All four completed with no reported
 JIT installation failures. Each logged a waiting main task during the
-harness's forced stop. The transform remains a local opt-in experiment.
+harness's forced stop. This trial used a local copy of the publish. The guarded variant was subsequently promoted to the default SMP build.
+
+## Retired Android baking and handler sharing experiments
+
+The [per-run data](../tests/browser/dispatch-study/android-baking-results.csv)
+includes the historical controls (`baseline`) and the interleaved control
+(`control`). Both used the default Browser interpreter. The baking and
+handler sharing experiments have been removed. The earlier local
+`br_table` transform was evaluated separately.
+
+The Android-specific table contained 6,144 exact and 1,024 partial
+bindings, 4,096 pairs and 2,560 longer sequences. It was trained on
+216,192 boot and 11,520 Settings drag block samples. The first trace completed
+the eight training drags but failed a later profile screenshot check. A
+separate full trace provided six held-out drags with 48,588 sampled positions.
+Offline replay matched 78.25% of positions with the Android plan and 47.55%
+with the 1.5m plan. Fusion matches covered 46.98% and 15.46% respectively.
+
+Chrome 158.0.8127.108, two vCPUs, WebGPU, Android boot block cache and direct
+JIT entries were common to both timing builds. Neither used the experimental
+Wasm dispatch rewrite or instruction logging. The control is the median of
+three earlier runs with the same image and flags. Its Browser build leaves
+static baking off. The Android build has one timed run.
+
+| Metric | Browser control | android |
+| --- | ---: | ---: |
+| First frame (s) | 70.08 | 80.29 |
+| Home screen (s) | 115.68 | 126.90 |
+| Settings drag FPS | 29.51 | 22.53 |
+| Frame interval p95 (ms) | 49.50 | 69.41 |
+| Main native Wasm (bytes) | 15,711,529 | 21,671,565 |
+| Brotli (bytes) | 2,511,536 | 3,024,027 |
+
+During the six additional profiled drags, owner interpreter self time rose
+from 5.96 to 10.36 ms per frame. Single baked handlers accounted for 4.64
+and fused handlers for 3.14 ms per frame in the Android build. Decode and
+cache lookup rose from 0.99 to 1.12 ms per frame. The samples locate most
+of the extra time in execution. They cannot separate code locality, V8
+tiering and indirect dispatch costs.
+
+### Separate scalar and fusion measurements
+
+The split builds used the stock AArch64 `1.5m/scalar.json` with the same
+shared-safe transfer generation and shared decode cache as the Android
+experiment. The full table had 4,715 exact and 805 partial bindings,
+3,222 pairs and 1,850 longer sequences. Each split disabled both budgets
+for the other category. The resulting Wasm symbols contained 7,303
+scalar handlers or 7,846 fusion handlers respectively.
+
+The independent sharing experiment disabled baking and read width and
+operation at execution time for selected integer families. It preserved
+slot layout, shift policy, NZCV liveness, branches and memory handlers.
+The linked integer handler count fell from 208 to 93. Both builds
+retained 208 load/store handlers.
+
+All rows use Chrome 158.0.8127.108 with two vCPUs and the same Android
+image, ANGLE binary and boot cache manifest. Each row is a single run.
+FPS and p95 cover eight Settings drags. Interpreter time is owner CPU
+profile self time per frame over six additional drags. The final three
+runs were interleaved to check run-to-run variation.
+
+| Build | First frame (s) | Home (s) | FPS | p95 (ms) | Interpreter (ms/frame) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full 1.5m table | 77.23 | 125.98 | 27.84 | 52.70 | 7.02 |
+| Fusion only | 78.31 | 126.18 | 27.35 | 57.08 | 6.31 |
+| Scalar only | 76.03 | 124.76 | 27.75 | 52.34 | 7.12 |
+| Shared integer handlers, run 1 | 70.34 | 118.22 | 30.32 | 48.30 | 5.79 |
+| Default, no baking | 72.94 | 122.22 | 31.27 | 39.33 | 5.32 |
+| Shared integer handlers, run 2 | 71.24 | 117.23 | 29.93 | 51.14 | 5.59 |
+
+The two compact runs averaged 30.13 FPS. Non-branch integer self time
+was 1.36 and 1.34 ms/frame versus 1.31 in the intervening control.
+Load/store handlers took 1.86 and 1.64 versus 1.56 ms/frame. The earlier
+three controls had median 29.51 FPS and reached home in 115.68 seconds.
+The apparent direction of the small changes depends on which control is
+used. Neither split baked build improved scrolling against either
+control. Handler sharing showed no consistent benefit.
+
+## Default guarded dispatch
+
+Release AArch64 and dual Browser SMP publishes use the guarded variant.
+The [profile](../Podish.Browser/scripts/dispatch_profile.json) identifies
+the 121 trained entries and two direct exits by normalized handler symbol
+and occurrence among equivalent slots. Non-null values select the five
+forward edges from the Settings training run. The publisher resolves
+slots and the Wasm handler type at link time and uses a 768-slot window
+ending at the last test-bit handler. It leaves misses, taken branches,
+memory replay and the existing JIT entry paths intact. The profile is
+static. There is no runtime sampling or whole-block eligibility check.
+
+| Verified publish | Handler type | First slot | Loop function | Wasm body |
+| --- | ---: | ---: | ---: | ---: |
+| AArch64 with Android boot cache | 0 | 8286 | 15671 | 29,079 B |
+| Dual without boot cache | 5 | 286 | 9764 | 29,137 B |
+
+Both builds matched all 123 cases and five predictions. The linked input
+stays separate from the guarded module. The SDK fingerprints and compresses
+the guarded module. See [build options](browser-shared-toolchain.md#local-build).
+
+One Android 13 validation run on the M5 Max in Chrome 158.0.8127.108 with
+two vCPUs, WebGPU and the boot cache reached first frame at 66.39 s and
+home at 110.63 s. Settings produced 29.82 FPS with a 50.82 ms p95 interval
+over eight drags, then 28.25 FPS over six additional CPU-profiled drags.
+The run used the function-specific code print flag and reported no guest
+errors or JIT install failures. The two workers spent a combined 6.63 ms
+per profiled frame in the interpreter, including 2.98 ms in the owner loop
+and 0.64 ms in the peer loop. This is summed CPU self time. The run did
+not include a paired speedup test.
+
+### ARM64 code generation
+
+Two short Android launches with compilation tracing both reported 81,008 B
+of Liftoff instructions and 31,696 B after TurboFan tier-up. The Chrome
+release build printed sizes only. Its inlining trace marked the cold
+indirect call megamorphic. Feedback changes code generation substantially.
+
+The [d8 inspection tool](../tests/browser/dispatch-study/README.md#inspect-arm64-host-dispatch)
+used the same linked module in V8 15.8.62 on macOS arm64. Forced eager
+TurboFan produced 85,712 B in both d8 and Chrome. Warming a single
+scalar slot in d8 instead produced 27,160 B. The following offsets are
+from that synthetic warmup. Chrome's guest-specific layout may differ.
+
+```asm
+0002c  ldr    w9, [x8, x6]            // decoded handler table ID
+00030  mov    x10, #-0x205e           // -8286
+00034  add    w10, w9, w10
+00038  cmp    x10, #0x300             // 768
+0003c  b.hs   #0x5ab8                 // cold tail call
+00040  adr    x16, #0x5e18
+00044  mov    x2, x2
+00048  mov    x2, x2
+0004c  mov    x17, #0
+00050  ldrsw  x17, [x16, x10, lsl #2]
+00054  add    x16, x16, x17
+00058  br     x16
+```
+
+Both d8 variants used 768 signed 32-bit offsets (3,072 bytes). Of those,
+645 lead to the cold path. The remaining 123 each name a distinct target.
+The hot path still executes an indirect jump, but avoids the original
+Wasm function table lookup and tail call. The guard at 0xca4 loads the
+next ID, compares it with 8917, and branches directly to 0x3988 on a hit.
+On a miss it branches back to 0x1c. Three guards use a conditional jump
+on hit and two fall through on hit.
+
+All 116 unguarded fallthroughs in the sampled binaries load the successor
+ID immediately before returning to the loop, which loads the ID again.
+For example, offset 0xa0 loads from the old slot plus 24, 0xa4 branches
+to 0x1c and 0x2c reloads from the advanced slot. The emitter discards
+the original load result on these edges. A follow-up could carry the
+already loaded ID around the loop and check the effect on both V8 tiers.
+No timing was attributed to individual instructions.
