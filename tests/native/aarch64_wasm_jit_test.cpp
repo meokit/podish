@@ -629,6 +629,61 @@ void CheckCachedSelfLoop() {
     CheckEmitted(jit.Compiled(Pc, code.data()), 5, 0, true);
 }
 
+void CheckBtiPrefix() {
+    for (const auto bti : {0xd503241fu, 0xd503245fu, 0xd503249fu, 0xd50324dfu}) {
+        Machine jit{Exact};
+        Machine ref{Off};
+        alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+            bti,        // BTI, BTI c, BTI j or BTI jc
+            0xb0000010, // ADRP X16, next page
+            0x39400210, // LDRB W16, [X16]
+            0x34000070, // CBZ W16, +12
+            0xd53b4205, // MRS X5, NZCV (interpreter)
+            0x910004c6, // ADD X6, X6, #1
+            Brk,
+        };
+        alignas(PageBytes) std::array<uint8_t, PageBytes> data{};
+        for (auto* m : {&ref, &jit}) {
+            m->Map(Pc, code.data(), 5);
+            m->Map(Pc + PageBytes, data.data(), 1);
+        }
+        for (const uint8_t value : {1, 0, 1}) {
+            data[0] = value;
+            for (auto* m : {&ref, &jit}) {
+                m->cpu->arm->nzcv = Negative;
+                AArch64_RegWrite(m->cpu, 6, 0);
+                m->Run(Pc, 16);
+                assert(AArch64_RegRead(m->cpu, 6) == value);
+            }
+            Compare(jit, ref);
+        }
+        CheckEmitted(jit.Compiled(Pc, code.data()), 4);
+    }
+}
+
+void CheckThreadPointer() {
+    Machine jit{Exact};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0xd53bd045, // MRS X5, TPIDR_EL0
+        0xd53bd05f, // MRS XZR, TPIDR_EL0
+        0x910004a6, // ADD X6, X5, #1
+        Brk,
+    };
+    for (auto* m : {&ref, &jit})
+        m->Map(Pc, code.data(), 5);
+    for (const uint64_t tls : {0ULL, 0xabcdef0012345678ULL, 0xffffffffffffffffULL}) {
+        for (auto* m : {&ref, &jit}) {
+            m->cpu->arm->tpidr_el0 = tls;
+            m->cpu->arm->sp = Data;
+            m->Run(Pc, 16);
+            assert(AArch64_RegRead(m->cpu, 6) == tls + 1 && m->cpu->arm->sp == Data);
+        }
+        Compare(jit, ref);
+    }
+    CheckEmitted(jit.Compiled(Pc, code.data()), 3);
+}
+
 void CheckUnsupportedReplay() {
     Machine jit{Exact};
     Machine ref{Off};
@@ -1466,6 +1521,8 @@ int main(int argc, char** argv) {
     CheckBudgetAndInvalidation();
     CheckCachedSelfLoop();
     CheckLoopFallthroughAndReplay();
+    CheckBtiPrefix();
+    CheckThreadPointer();
     CheckUnsupportedReplay();
     CheckMemoryReplay();
     CheckIndexedAndPairMemory();

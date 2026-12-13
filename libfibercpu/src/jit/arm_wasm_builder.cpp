@@ -16,6 +16,7 @@
 #include "aarch64/flag_liveness.h"
 #include "aarch64/floating.h"
 #include "aarch64/register_decoder.h"
+#include "aarch64/system_handlers.h"
 #include "jit/arm_direct_jit.h"
 #include "jit/wasm_builder.h"
 #include "mem/tlb.h"
@@ -1609,8 +1610,18 @@ class BlockEmitter {
         }
     }
 
+    static void EmitThreadPointer(Builder& b, bool) {
+        if (b.op.rd == 31) return;  // XZR, never SP
+        // A shared module can run on different guest threads.
+        b.e.w_.LocalGet(Cpu);
+        b.e.w_.I64Load(offsetof(State, tpidr_el0), 3);
+        b.e.WriteRegister(b.op.rd);
+    }
+
     static EmitFn FindEmitter(const DecodedInstruction& op) {
         switch (op.kind) {
+            case Kind::System:
+                return DecodeSystemOp(op.word) == SystemOp::ReadThreadId ? EmitThreadPointer : nullptr;
             case Kind::Address:
                 return &Emit<Kind::Address>;
             case Kind::AddSubImmediate:
@@ -1680,6 +1691,12 @@ class BlockEmitter {
         for (; slot != block_.Sentinel(); slot = slot->NextOp()) {
             const auto word = block_.Word(slot->GuestIndex());
             if (word == NopWord) continue;
+            // The interpreter treats BTI, BTI c, BTI j and BTI jc as hints.
+            // Preserve their guest ordinal without ending the compiled prefix.
+            if ((word & 0xffffff3f) == 0xd503241f) {
+                stats.emitted_mask |= uint32_t{1} << slot->GuestIndex();
+                continue;
+            }
             if (!slot->Has(RetainsPage)) {
 #if FIBERCPU_AARCH64_HOT_PROFILE
                 stats.stop = 1;
