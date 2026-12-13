@@ -94,8 +94,10 @@ def main():
     output.mkdir(exist_ok=True)
     manifest=[]
     for k in map(int,args.handlers.split(',')):
-        if k<1 or SLOTS%k: raise ValueError('handlers must divide 4096')
+        if not 1 <= k <= SLOTS: raise ValueError('expected 1..4096 handlers')
         for v in args.variants.split(','):
+            if v == 'direct-tail' and SLOTS % k:
+                raise ValueError('direct-tail needs a full cycle at the trace boundary')
             if v not in VARIANTS: raise ValueError(v)
             stem=f'{v}-{k}'
             for other in ([False,True] if v=='cross' else [False]):

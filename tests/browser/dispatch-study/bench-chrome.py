@@ -21,6 +21,7 @@ def main():
     p.add_argument('--handlers',default='1,4,16,64')
     p.add_argument('--patterns',default='cycle,random')
     p.add_argument('--dir',default='shared')
+    p.add_argument('--families',action='store_true',help='Use extracted integer handlers in --dir')
     p.add_argument('--asm',action='store_true')
     p.add_argument('--tag',default='')
     p.add_argument('--chrome',default='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
@@ -28,7 +29,11 @@ def main():
     flags={'default':[], 'liftoff':['--liftoff-only'], 'optimized':['--no-liftoff']}[a.mode]
     if a.asm:flags+=['--print-wasm-code','--print-wasm-code-function-index=0']
     opts=dict(n=a.n,repeats=a.repeats,warmups=a.warmups,variants=a.variants.split(',') if a.variants else [],
-              handlers=list(map(int,a.handlers.split(','))),patterns=a.patterns.split(','),dir=a.dir)
+              handlers=list(map(int,a.handlers.split(','))),patterns=a.patterns.split(','),dir=a.dir,families=a.families)
+    if a.families:
+        if a.n <= 0 or a.n % 16384:
+            p.error("families requires --n to be a positive multiple of 16384")
+        opts["runs"] = a.n // 16384
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(Handler,directory=ROOT))
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
     base=f'http://127.0.0.1:{server.server_address[1]}/'
@@ -52,9 +57,13 @@ def main():
             page=b.contexts[0].pages[0]
             page.goto(base,timeout=12000)
             result=page.evaluate('''opts=>new Promise((resolve,reject)=>{
-              const w=new Worker("bench-worker.mjs",{type:"module"});
-              w.onmessage=e=>{w.terminate();resolve(e.data)};
-              w.onerror=e=>{w.terminate();reject(e.message)};
+              const w=new Worker(opts.families ? "families/worker.mjs" : "bench-worker.mjs",{type:"module"});
+              const timeout = setTimeout(() => {
+                w.terminate();
+                reject(new Error("Dispatch Worker timed out"));
+              }, 120000);
+              w.onmessage=e=>{clearTimeout(timeout);w.terminate();resolve(e.data)};
+              w.onerror=e=>{clearTimeout(timeout);w.terminate();reject(e.message)};
               w.postMessage(opts);
             })''',opts)
             result.update(chromeVersion=b.version,mode=a.mode,flags=flags,opts=opts)

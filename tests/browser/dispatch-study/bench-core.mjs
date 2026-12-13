@@ -4,7 +4,9 @@ export function streamFor(k, pattern) {
   let x = 0x12345678;
   function r() { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return x >>> 0; }
   for (let i=0;i<a.length;i++) {
-    a[i] = pattern === "cycle" ? i % k : pattern === "skew" && r()%10!==0 ? 0 : r()%k;
+    // Hold the active set constant while increasing the compiled table.
+    const active = pattern === "hot8" ? Math.min(k, 8) : k;
+    a[i] = pattern === "cycle" ? i % k : pattern === "skew" && r()%10!==0 ? 0 : r()%active;
   }
   return a;
 }

@@ -33,8 +33,8 @@ def attribution(frame, symbols):
             category = "diagnostic hot counters"
         elif "ArmWasmJitBranch" in name or "TryChainBlock" in name or "ResolveBranchTargetSlow" in name:
             category = "guest branch/link dispatch"
-        elif ("DispatchWrapper" in name or "IntegerLogic" in name or "LoadStoreLogic" in name or
-              "MemoryOpGeneric" in name or
+        elif (name == "StaticHandlerDispatch" or "DispatchWrapper" in name or "IntegerLogic" in name or
+              "LoadStoreLogic" in name or "MemoryOpGeneric" in name or
               ("BuildInteger" in name and "NativeIntegerBuilder" in name and "operator()" in name)):
             category = "threaded interpreter handlers"
         elif ("BlockEmitter" in name or "WasmCodeEmitter" in name or "CompileArmWasmBatch" in name or
@@ -77,8 +77,8 @@ def summarize(path, symbols, grouped_jit=False):
         category_times[category] += duration
         leaf_times[(category, name)] += duration
         if grouped_jit and category == "generated guest Wasm JIT":
-            # CompileArmWasmBatch exports function 0 as its ordinal dispatcher;
-            # functions 1..N are body functions. The module imports no functions.
+            # Historical ordinal-dispatch builds only. Direct-entry batches
+            # and single-block SMP modules both use function 0 for guest code.
             index = re.search(r"wasm-function\[(\d+)\]", name)
             if index:
                 jit_times["ordinal dispatcher" if int(index[1]) == 0 else "block bodies"] += duration
@@ -105,7 +105,8 @@ def main():
     parser.add_argument("--symbols", type=Path, required=True)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--grouped-jit", action="store_true",
-                        help="Split dynamic Wasm time into ordinal dispatcher (function 0) and bodies; only for grouped JIT builds")
+                        help="Legacy profiles only: split function 0 from bodies in ordinal-dispatch builds. "
+                             "Omit for direct-entry batches and SMP workers.")
     parser.add_argument("profiles", type=Path, nargs="+")
     args = parser.parse_args()
     symbols = load_symbols(args.symbols)

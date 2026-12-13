@@ -248,3 +248,147 @@ hash validation, durable predownload and quota isolation after
 removing write batching. Raw coverage measurements are in
 `artifacts/android-browser-profile/local-regions-coverage.log` and
 `local-regions-coverage-counts.json`.
+
+## Dispatch width sweep
+
+On an Apple M5 Max, the crossover depended on the case bodies, target
+order and V8 tier. The [fixture](../tests/browser/dispatch-study/README.md#finding-the-crossover)
+ran on Node 22.21.1 (V8 12.4.254.21-node.33) and Chrome 158.0.8127.108
+in a dedicated, cross-origin-isolated Worker. All numbers below are
+nanoseconds per slot, including the handler. Lower is faster.
+
+The simple accumulator fixture gave almost equal times on Node for a
+64-target cycle (3.75 loop vs 3.74 indirect). At that width Chrome
+took 6.96 vs 3.92 for the cycle and 5.73 vs 9.49 for uniform random
+targets. These default-tier results use seven timed runs of 1,048,576
+operations after five warmups, with three Node processes and two Chrome
+processes. The cycle results were non-monotonic across widths.
+
+### Integer bodies from the Browser build
+
+The matched modules use 230 eligible single-slot AArch64 integer
+handlers. The indirect variant retains the original tail dispatch.
+The dense version reads a compact ID from the slot and branches
+within one function. The tagged version models a dependent byte load
+from an ID map before branching. There are 16,384 synthetic slots per
+pass, 32 passes per timing, four warmups and seven timed samples.
+Each cell is the median of process medians. The runner checks state,
+end pointer and NZCV after every timing.
+
+The weighted stream draws independently from the sampled frequencies
+of the first K eligible handlers, renormalized at each width. The
+source was 17,536 sampled interpreter block entries during Settings
+drags, with 44,000 matching decoded slots across 83 integer handlers.
+A sampled block can exit early. Neither the original transition order
+nor actual retired counts are available from this histogram.
+
+| Default tier, three processes | Indirect | Dense | Tagged |
+| --- | ---: | ---: | ---: |
+| Node, weighted 24 | 7.18 | 5.55 | 6.95 |
+| Node, weighted 64 | 7.24 | 5.44 | 7.00 |
+| Chrome, weighted 24 | 9.00 | 5.92 | 7.40 |
+| Chrome, weighted 64 | 9.15 | 6.03 | 7.52 |
+
+With short warmup the 512-case cycle on Node took 9.01 ns in the
+loop and 6.57 ns with indirect tails. In one process the loop fell
+from about 9 to 3.8 ns during the seven samples. Forcing optimized
+compilation with `--no-liftoff` gave 3.63 vs 5.57 ns. The following
+sweep uses that flag in both runtimes to avoid measuring a tier
+transition. It is a diagnostic flag only.
+
+| Optimized cycle, two processes | Indirect | Dense |
+| --- | ---: | ---: |
+| Chrome, 230 | 6.11 | 3.81 |
+| Chrome, 1664 | 6.35 | 6.15 |
+| Chrome, 1792 | 6.19 | 6.29 |
+| Chrome, 1920 | 6.20 | 6.49 |
+| Node, 230 | 5.56 | 3.34 |
+| Node, 2048 | 5.80 | 5.68 |
+| Node, 2176 | 6.15 | 6.59 |
+| Node, 2304 | 5.99 | 6.39 |
+
+**Widths above 230 repeat the same bodies** in additional functions
+and cases. These results bound a crossover in this layout only. Both
+processes agreed on the direction either side of the measured ranges.
+Switching to uniform random, fixed eight hot targets or weighted draws
+kept dense dispatch ahead at the largest completed widths. At 2560 in
+Chrome, uniform random took 10.92 vs 19.39 ns and weighted took 5.77 vs
+9.31 ns. At 4096 in Node the same comparisons were 12.32 vs 18.14 ns
+and 5.42 vs 7.46 ns. The Chrome batch extending to 4096 did not return
+and was excluded. The weighted trace keeps duplicate cases cold.
+
+A small family can lose much of the benefit to a per-slot ID map.
+Measure compact IDs written at decode time before committing to a
+family width. Short blocks, cross-module transitions, compilation,
+mixed memory and branch handlers, and full-block hit rate all affect
+the end-to-end decision.
+
+### Android static dispatch trial
+
+The [local publish transform](../tests/browser/dispatch-study/README.md#static-dispatch-in-android)
+appended a 61,646-byte loop to the original native module. It used the
+decoded handler index minus 8731 for a 256-entry switch covering 152
+integer and 62 memory handlers. A cold handler leaves the loop. The
+JIT and linked cache retained their existing entry points.
+
+Four Chrome runs on the M5 Max used two vCPUs, WebGPU and the same
+Android image in baseline, static, static, baseline order. Each run
+included two warmups, eight measured drags and six CPU-profiled drags.
+Values are means of two runs per build. Worker time sums the owner and
+peer leaf samples during the six profiled drags, divided by frame count.
+
+| Metric | Original | Static |
+| --- | ---: | ---: |
+| First frame, seconds | 69.68 | 66.51 |
+| Desktop, seconds | 115.37 | 108.33 |
+| Settings FPS | 29.58 | 29.81 |
+| Mean of run p95 frame intervals, ms | 50.46 | 48.34 |
+| Settings FPS with CPU profiling | 29.10 | 28.92 |
+| Interpreter, Worker ms/frame | 7.139 | 6.775 |
+| JIT bodies, Worker ms/frame | 8.136 | 8.424 |
+| Linked blocks, Worker ms/frame | 4.091 | 4.181 |
+
+The interpreter includes 2.49 ms/frame in the static loop. The three
+execution categories combined stayed near 19.37 ms/frame. Ordinary FPS
+rose in one pair and fell in the other. Two launches per build leave
+boot effects uncertain. All four benchmarks completed without reported
+JIT installation failures. All logged a waiting main task at forced
+shutdown. The final baseline had an extended trace collection delay
+after the timed gestures.
+
+Across the earlier sampled blocks the same 214 slots accounted for
+56,134 of 142,044 decoded positions. Of 25,957 matching runs, 14,141
+were singletons. A singleton still pays both entry and exit costs.
+Keep the experiment opt-in. A follow-up can target consecutive
+transitions and test bypassing isolated hits.
+
+### Conditional branches and guarded successors
+
+The [branch experiment](../tests/browser/dispatch-study/README.md#profile-guided-branch-experiment)
+used a sparse 768-ID window, 121 hot entries including 17 conditional
+branches, and two direct exit cases. The loop shrank from 61,646 to
+29,017 bytes. In the training sample the mean decoded run rose from
+2.16 to 4.14 slots. Taken edges shorten actual runs. Five guarded
+successors increased the loop to 29,079 bytes. Both generated modules
+reproduced byte for byte. Node differential tests covered 20 conditional
+handlers, 218 memory exits and mixed traces with 198 integer cases.
+
+Chrome ran the branch variant, the original build and two guarded runs
+in that order. Each used two vCPUs, WebGPU, eight ordinary Settings drags
+and six additional profiled drags. Worker columns sum the two Workers'
+leaf samples per profiled frame. The combined column adds interpreter,
+JIT and linked block time.
+
+| Build | Desktop s | FPS | p95 ms | Profile FPS | Interpreter ms | Combined ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 115.68 | 28.92 | 47.91 | 28.62 | 7.46 | 19.53 |
+| Branch | 112.70 | 28.82 | 52.88 | 29.55 | 6.37 | 19.14 |
+| Guarded 1 | 108.00 | 31.42 | 48.27 | 29.95 | 6.28 | 18.34 |
+| Guarded 2 | 106.12 | 31.18 | 45.53 | 29.98 | 6.75 | 18.85 |
+
+The guarded variant averaged 31.30 FPS and 6.51 interpreter ms/frame.
+The baseline and branch-only variants each had one run. Reordering
+cases also changes code layout, so the measurements cannot isolate
+the contribution of prediction. All four completed with no reported
+JIT installation failures. Each logged a waiting main task during the
+harness's forced stop. The transform remains a local opt-in experiment.
