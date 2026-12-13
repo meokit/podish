@@ -19,6 +19,9 @@ public partial class KernelScheduler
         private static extern int fk_lanes_take(NativeFutex table, uint cpu);
         [DllImport(NativeKernel.Library)]
         private static extern void fk_lanes_end(NativeFutex table);
+        [DllImport(NativeKernel.Library)]
+        private static extern unsafe uint fk_worker_dispatch(NativeFutex table, uint cpu, uint limit,
+            delegate* unmanaged<nuint, int, int> callback, nuint context);
 
         private static readonly bool Disabled =
             Environment.GetEnvironmentVariable("FIBERISH_DISABLE_LOCAL_FUTEX") == "1";
@@ -27,6 +30,8 @@ public partial class KernelScheduler
         private Route[] _routes = [];
         private FiberTask?[] _roots = [];
         private int _count;
+        private FiberTask[] _completed = [];
+        private int _completedCount;
 
         public unsafe bool Begin(KernelScheduler owner, GuestSlice[] slices, int limit)
         {
@@ -84,14 +89,26 @@ public partial class KernelScheduler
             return true;
         }
 
-        public FiberTask? Take(int cpu, out ulong ticket)
+        public FiberTask Resolve(int slot, out ulong ticket)
         {
-            ticket = 0;
-            if (_table == null) return null;
-            var slot = fk_lanes_take(_table, (uint)cpu);
-            if (slot < 0) return null;
             ticket = _routes[slot].Ticket;
-            return _roots[slot];
+            return _roots[slot]!;
+        }
+
+        [UnmanagedCallersOnly]
+        private static int ExecuteNext(nuint context, int slot) =>
+            GuestSlice.FromContext(context).RunLocalSlot(slot) ? 1 : 0;
+
+        public unsafe void Dispatch(GuestSlice slice, int cpu)
+        {
+            if (_table == null) return;
+            if (ResidentVirtualCpu.Enabled)
+            {
+                fk_worker_dispatch(_table, (uint)cpu, GuestSlice.ResumeLimit, &ExecuteNext, slice.Context);
+                return;
+            }
+            int slot = fk_lanes_take(_table, (uint)cpu);
+            if (slot >= 0) slice.RunLocalSlot(slot);
         }
 
         public void End()
@@ -105,21 +122,31 @@ public partial class KernelScheduler
 
         // Before callback delivery, consume only those waits whose CPUs
         // actually ran. Unclaimed wakes use the ordinary continuation path.
-        public static bool Consume(GuestSlice[] slices, int limit)
+        public ArraySegment<FiberTask> Consume(GuestSlice[] slices, int limit)
         {
-            bool any = false;
             for (int i = 0; i < limit; i++)
             {
                 var slice = slices[i];
-                if (slice.ResumedTask is not { } task) continue;
-                any = true;
-                task.ConsumeLocalFutex(slice.ResumedTicket);
-                task.LastVirtualCpu = slice.Task!.LastVirtualCpu;
-                task.PreferredVirtualCpu = i;
-                task.LastGuestHostThreadId = slice.HostThreadId;
-                task.AddCpuTime(FiberTask.ConvertStopwatchTicksToNanoseconds(slice.ResumedTicks));
+                foreach (var run in slice.Runs)
+                {
+                    var task = run.Task;
+                    task.ConsumeLocalFutex(run.Ticket);
+                    task.LastVirtualCpu = slice.Task!.LastVirtualCpu;
+                    task.PreferredVirtualCpu = i;
+                    task.LastGuestHostThreadId = slice.HostThreadId;
+                    task.AddCpuTime(FiberTask.ConvertStopwatchTicksToNanoseconds(run.Ticks));
+                    if (_completedCount == _completed.Length)
+                        Array.Resize(ref _completed, Math.Max(4, 2 * _completedCount));
+                    _completed[_completedCount++] = task;
+                }
             }
-            return any;
+            return new ArraySegment<FiberTask>(_completed, 0, _completedCount);
+        }
+
+        public void ClearCompleted()
+        {
+            Array.Clear(_completed, 0, _completedCount);
+            _completedCount = 0;
         }
     }
 }

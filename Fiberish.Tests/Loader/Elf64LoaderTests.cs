@@ -878,6 +878,120 @@ public class Elf64LoaderTests
     }
 
     [Theory]
+    [InlineData(4)]
+    [InlineData(11)]
+    public async Task ResidentCpuDrainsPinnedWakeBatchAndReparksEachWaiter(int count)
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        uint[] wait =
+        [
+            0xd2800c48, // mov x8, #98
+            0xd4000001, // WAIT_PRIVATE
+            0xaa0003ef, // mov x15, x0
+            0xaa1403e0, // mov x0, x20
+            0xd4000001, // WAIT_PRIVATE on the second word
+            0xaa0f0000, // orr x0, x0, x15
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // exit(combined wait results)
+        ];
+        uint[] wake =
+        [
+            0xd2800c48, // mov x8, #98
+            0xd4000001, // WAKE_PRIVATE
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // exit(number woken)
+        ];
+        WriteProgram(runtime, [.. wait, .. wake,
+            0xb9400289, // ldr w9, [x20]
+            0x34ffffe9, // cbz w9, back to ldr
+            0xd2800000, // mov x0, #0
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // exit(0)
+        ]);
+        const int flags = (int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD | LinuxConstants.CLONE_SIGHAND);
+        var first = Start(runtime, scheduler);
+        var waiters = new FiberTask[count];
+        waiters[0] = first;
+        for (var i = 1; i < count; i++) waiters[i] = await first.Clone(flags, 0, 0, 0, 0);
+        var peer = await first.Clone(flags, 0, 0, 0, 0);
+        var waker = await first.Clone(flags, 0, 0, 0, 0);
+        var memory = first.Process.Mem;
+        const ulong address = 1UL << 36;
+        Assert.Equal(address, memory.Mmap(address, LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous | MapFlags.FixedNoReplace, null, 0, "[resident]", first.CPU));
+        Assert.True(first.CPU.CopyToUser(address, new byte[12]));
+        Assert.True(memory.PrefaultRange(first.CPU.InstructionPointer & LinuxConstants.PageMask64,
+            LinuxConstants.PageSize, first.CPU, false));
+        foreach (var waiter in waiters)
+        {
+            waiter.Affinity = 2;
+            waiter.CPU.WriteArmRegister(0, address);
+            waiter.CPU.WriteArmRegister(1, LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT);
+            waiter.CPU.WriteArmRegister(2, 0);
+            waiter.CPU.WriteArmRegister(3, 0);
+            waiter.CPU.WriteArmRegister(20, address + 4);
+        }
+        waker.Affinity = 2;
+        waker.CPU.InstructionPointer = first.CPU.InstructionPointer + (ulong)wait.Length * sizeof(uint);
+        waker.CPU.WriteArmRegister(0, address);
+        waker.CPU.WriteArmRegister(1, LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAKE);
+        waker.CPU.WriteArmRegister(2, (ulong)count);
+        peer.Affinity = 1;
+        peer.CPU.InstructionPointer = waker.CPU.InstructionPointer + (ulong)wake.Length * sizeof(uint);
+        peer.CPU.WriteArmRegister(20, address + 8);
+        scheduler.RestoreCheckpointRunQueues([], waiters);
+        waker.Status = peer.Status = FiberTaskStatus.Waiting;
+        var futex = first.Process.Syscalls.Futex;
+        var secondKey = FutexKey.Private(memory, address, 4);
+        scheduler.ScheduleTimer(1, AwaitPark);
+        var watchdog = scheduler.ScheduleTimer(5000, () => scheduler.Running = false);
+        scheduler.Run(10_000);
+        watchdog.Cancel();
+
+        Assert.True(peer.Exited && waker.Exited);
+        Assert.Equal(count, waker.ExitStatus);
+        Assert.Equal((ulong)count, waker.CPU.DirectFutexWakes);
+        int limit = Environment.GetEnvironmentVariable("FIBERISH_DISABLE_RESIDENT_VCPU") == "1" ? 1 : 8;
+        Assert.Equal(Math.Min(count, limit), waiters.Count(t => t.CPU.LocalFutexDispatches == 1));
+        Assert.All(waiters, waiter =>
+        {
+            Assert.True(waiter.Exited);
+            Assert.Equal(0, waiter.ExitStatus);
+            Assert.Equal(1, waiter.LastVirtualCpu);
+            Assert.Null(waiter.PendingSyscall);
+        });
+        Assert.Equal(0, futex.CheckpointTotalWaiterCount);
+
+        void AwaitPark()
+        {
+            if (waiters.Any(t => t.Status != FiberTaskStatus.Waiting || t.PendingSyscall == null))
+            {
+                scheduler.ScheduleTimer(1, AwaitPark);
+                return;
+            }
+            scheduler.ScheduleTimer(2, () =>
+            {
+                Assert.Equal(count, futex.CheckpointTotalWaiterCount);
+                scheduler.ScheduleLocal(peer);
+                scheduler.ScheduleLocal(waker);
+                scheduler.ScheduleTimer(1, ReleaseBatch);
+            });
+        }
+
+        void ReleaseBatch()
+        {
+            if (futex.GetWaiterCount(secondKey) != count)
+            {
+                scheduler.ScheduleTimer(1, ReleaseBatch);
+                return;
+            }
+            Assert.True(peer.CPU.CopyToUser(address + 8, BitConverter.GetBytes(1)));
+            Assert.Equal(count, futex.Wake(secondKey, count));
+        }
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task ParallelFutexWaitCanBeClaimedBeforeOrAfterTheJoin(bool sameRound)

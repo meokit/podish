@@ -7,6 +7,7 @@ mod futex;
 mod lanes;
 mod pipe;
 mod registry;
+mod resident;
 mod scheduler;
 mod signal;
 mod task;

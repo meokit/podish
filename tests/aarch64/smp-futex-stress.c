@@ -114,15 +114,88 @@ static void* keep_peer_runnable(void* unused) {
     return NULL;
 }
 
+// More waiters than one worker can dispatch per round. Alternating the
+// futex key prevents a late retry from waking a receiver twice in one batch.
+enum { receivers = 11 };
+static _Atomic uint32_t batch_words[2];
+
+struct receiver {
+    uint32_t iterations;
+    uint64_t checksum;
+};
+
+static void* receive_batch(void* argument) {
+    struct receiver* receiver = argument;
+    pthread_barrier_wait(&start);
+    for (uint32_t i = 1; i <= receiver->iterations; ++i) {
+        await_registered_wake(&batch_words[i % 2]);
+        uint32_t payload = atomic_load_explicit(&queued_payload, memory_order_acquire);
+        if (payload != i)
+            _Exit(5);
+        receiver->checksum += payload;
+        if (atomic_fetch_add_explicit(&acknowledged, 1, memory_order_acq_rel) == receivers - 1)
+            wake(&acknowledged);
+    }
+    return NULL;
+}
+
+static int run_batch(uint32_t iterations) {
+    pthread_t threads[receivers], peer;
+    struct receiver results[receivers] = {0};
+    if (pthread_barrier_init(&start, NULL, receivers + 2) != 0 ||
+        pthread_create(&peer, NULL, keep_peer_runnable, NULL) != 0)
+        return 3;
+    for (int n = 0; n < receivers; ++n) {
+        results[n].iterations = iterations;
+        if (pthread_create(&threads[n], NULL, receive_batch, &results[n]) != 0)
+            return 3;
+    }
+    pthread_barrier_wait(&start);
+    uint64_t total_ns = 0;
+    for (uint32_t i = 1; i <= iterations; ++i) {
+        atomic_store_explicit(&acknowledged, 0, memory_order_release);
+        atomic_store_explicit(&queued_payload, i, memory_order_release);
+        if (usleep(4000) != 0)
+            fail("batch sleep");
+        uint64_t before = monotonic_ns();
+        for (int remaining = receivers; remaining;) {
+            long n = syscall(SYS_futex, &batch_words[i % 2], FUTEX_WAKE_PRIVATE, remaining, NULL, NULL, 0);
+            if (n < 0 || n > remaining)
+                fail("batch wake");
+            remaining -= (int)n;
+            if (remaining)
+                sched_yield();
+        }
+        await_value(&acknowledged, receivers);
+        total_ns += monotonic_ns() - before;
+    }
+    atomic_store_explicit(&finished, 1, memory_order_release);
+    if (pthread_join(peer, NULL) != 0)
+        return 4;
+    for (int n = 0; n < receivers; ++n) {
+        if (pthread_join(threads[n], NULL) != 0)
+            return 4;
+        if (results[n].checksum != (uint64_t)iterations * (iterations + 1) / 2)
+            return 5;
+    }
+    printf("batch-receivers=%d rounds=%u batch-ack-ns=%llu\n", receivers, iterations,
+           (unsigned long long)(total_ns / iterations));
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    int batch = argc == 3 && strcmp(argv[2], "batch") == 0;
     int bidirectional = argc == 3 && strcmp(argv[2], "handoff") == 0;
     int parked = argc == 3 && strcmp(argv[2], "parked") == 0;
-    if (argc != 2 && (argc != 3 || (!bidirectional && !parked && strcmp(argv[2], "queued") != 0)))
+    if (argc != 2 && (argc != 3 || (!bidirectional && !parked && !batch && strcmp(argv[2], "queued") != 0)))
         return 2;
     char* end;
     unsigned long count = strtoul(argv[1], &end, 10);
     if (end == argv[1] || *end || count == 0 || count >= UINT32_MAX)
         return 2;
+
+    if (batch)
+        return run_batch((uint32_t)count);
 
     struct producer producer = {
         .handoffs = (uint32_t)count, .require_waiter = argc == 3, .bidirectional = bidirectional, .parked = parked};

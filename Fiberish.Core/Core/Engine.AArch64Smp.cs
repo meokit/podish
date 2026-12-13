@@ -28,6 +28,7 @@ public partial class Engine
     internal ulong DirectFutexResumes { get; private set; }
     internal ulong LocalFutexDispatches { get; private set; }
 
+    internal bool NeedsOwnerService => _deferredGuestService != GuestService.None;
     internal bool CanResumeLocalFutex => NativeEntry.Address != 0 && IsAArch64 &&
         _taskInterruptHandler != null && ReferenceEquals(InterruptHandler, _taskInterruptHandler) &&
         _taskFaultHandler != null && ReferenceEquals(ExtendedFaultHandler, _taskFaultHandler);
