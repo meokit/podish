@@ -40,6 +40,25 @@ public static class ProcFsManager
         };
     }
 
+    private static int ProcPriority(FiberTask? task) =>
+        task is { IsRealtime: true } ? -1 - task.RtPriority : 20 + (task?.Nice ?? 0);
+
+    private static string FormatAffinity(FiberTask? task)
+    {
+        if (task == null) return "";
+        var mask = task.AllowedCpus;
+        var bits = mask > uint.MaxValue ? $"{mask >> 32:x8},{(uint)mask:x8}" : $"{mask:x8}";
+        var ranges = new List<string>();
+        for (var cpu = 0; cpu < 64; cpu++)
+        {
+            if ((mask & (1UL << cpu)) == 0) continue;
+            var first = cpu;
+            while (cpu < 63 && (mask & (1UL << (cpu + 1))) != 0) cpu++;
+            ranges.Add(cpu == first ? $"{cpu}" : $"{first}-{cpu}");
+        }
+        return $"Cpus_allowed:\t{bits}\nCpus_allowed_list:\t{string.Join(',', ranges)}\n";
+    }
+
     public static string GenerateThreadStat(FiberTask task, Process process)
     {
         var stateChar = GetTaskState(task);
@@ -59,7 +78,7 @@ public static class ProcFsManager
         var cstime = SyscallManager.NanosecondsToUserClockTicks(childrenCpu.SystemNs);
 
         return
-            $"{task.TID} ({process.Comm}) {stateChar} {process.PPID} {process.PGID} {process.SID} {ttyNr} {tpgid} 0 0 0 0 0 {utime} {stime} {cutime} {cstime} 0 0 {process.Threads.Count} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0";
+            $"{task.TID} ({process.Comm}) {stateChar} {process.PPID} {process.PGID} {process.SID} {ttyNr} {tpgid} 0 0 0 0 0 {utime} {stime} {cutime} {cstime} {ProcPriority(task)} {task?.Nice ?? 0} {process.Threads.Count} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {task?.LastVirtualCpu ?? 0} {task?.RtPriority ?? 0} {task?.Policy ?? 0}";
     }
 
     public static string GenerateThreadStatus(FiberTask task, Process process)
@@ -76,7 +95,7 @@ public static class ProcFsManager
             _ => "R (running)"
         };
         return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{task.TID}\nPPid:\t{process.PPID}\nTracerPid:\t{task.Ptrace?.Tracer.TID ?? 0}\n" +
-               FormatStatusCredentials(process) + FormatStatusSecurity(process, task);
+               FormatStatusCredentials(process) + FormatStatusSecurity(process, task) + FormatAffinity(task);
     }
 
     public static void OnProcessStart(SyscallManager sm, Process process)
@@ -137,7 +156,7 @@ public static class ProcFsManager
         var leader = process.Threads.FirstOrDefault(t => t.TID == process.TGID);
         var tracerPid = leader?.Ptrace?.Tracer.TID ?? 0;
         return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{process.TGID}\nPPid:\t{process.PPID}\nTracerPid:\t{tracerPid}\n" +
-               FormatStatusCredentials(process) + FormatStatusSecurity(process, leader) +
+               FormatStatusCredentials(process) + FormatStatusSecurity(process, leader) + FormatAffinity(leader) +
                $"VmSize:\t{vmSizeKb,8} kB\nVmLck:\t{lockedKb,8} kB\nVmRSS:\t{vmRssKb,8} kB\n";
     }
 
@@ -195,10 +214,11 @@ public static class ProcFsManager
         var stime = SyscallManager.NanosecondsToUserClockTicks(selfCpu.SystemNs);
         var cutime = SyscallManager.NanosecondsToUserClockTicks(childrenCpu.UserNs);
         var cstime = SyscallManager.NanosecondsToUserClockTicks(childrenCpu.SystemNs);
+        var task = process.Threads.FirstOrDefault(t => t.TID == process.TGID);
         var startStack = process.IsCheckpointZombie ? 0 : process.Mem.Layout?.InitialStackPointer ?? 0;
 
         return
-            $"{process.TGID} ({process.Comm}) {stateChar} {process.PPID} {process.PGID} {process.SID} {ttyNr} {tpgid} 0 0 0 0 0 {utime} {stime} {cutime} {cstime} 0 0 {process.Threads.Count} 0 0 0 0 0 0 0 {startStack} 0 0 0 0 0 0 0 0 0 0 0 0";
+            $"{process.TGID} ({process.Comm}) {stateChar} {process.PPID} {process.PGID} {process.SID} {ttyNr} {tpgid} 0 0 0 0 0 {utime} {stime} {cutime} {cstime} {ProcPriority(task)} {task?.Nice ?? 0} {process.Threads.Count} 0 0 0 0 0 0 0 {startStack} 0 0 0 0 0 0 0 0 0 0 {task?.LastVirtualCpu ?? 0} {task?.RtPriority ?? 0} {task?.Policy ?? 0}";
     }
 
     public static string GenerateMounts(SyscallManager? sm)

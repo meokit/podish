@@ -73,7 +73,7 @@ public partial class KernelScheduler
 #if FIBER_AARCH64_SMP
     internal void RunSoloAArch64Slice(FiberTask task, ulong instructionLimit, bool stepping)
     {
-        task.LastVirtualCpu = 0;
+        task.LastVirtualCpu = System.Numerics.BitOperations.TrailingZeroCount(task.AllowedCpus);
         task.LastGuestHostThreadId = Environment.CurrentManagedThreadId;
         var previousSoloEngine = _soloAArch64Engine;
         _soloAArch64Engine = AArch64VirtualCpuCount > 1 ? task.CPU : null;
@@ -106,7 +106,7 @@ public partial class KernelScheduler
             {
                 if (task.Status == FiberTaskStatus.Ready)
                 {
-                    var interactive = foregroundDispatch || ShouldUseForegroundQueue(task);
+                    var interactive = foregroundDispatch || IsInteractiveDispatch(task);
                     if (interactive) task.ConsumeInteractiveBurstDispatch();
                     task.Status = FiberTaskStatus.Running;
                     using var context = EnterGuestTaskContext(task);
@@ -126,6 +126,7 @@ public partial class KernelScheduler
 
             // Preparing another task can run a continuation that stops or terminates a task
             // already selected in this round. Recheck before any native execution starts.
+            ulong used = 0;
             var activeCount = 0;
             GuestSlice? solo = null;
             for (var index = 0; index < count; ++index)
@@ -133,10 +134,9 @@ public partial class KernelScheduler
                 var slice = cpus.Slices[index];
                 task = slice.Task!;
                 if (Running && task.Status == FiberTaskStatus.Running && !task.IsRetiring &&
-                    task.CPU.IsAArch64 && task.TryEnterGuestRun())
+                    task.CPU.IsAArch64 && AssignCpu(task, index, ref used) && task.TryEnterGuestRun())
                 {
                     slice.SyncAddressSpaceIfChanged(task);
-                    task.LastVirtualCpu = index;
                     ++activeCount;
                     solo = slice;
                     continue;
@@ -193,14 +193,14 @@ public partial class KernelScheduler
         task = null!;
         foregroundDispatch = false;
         if (!HasQueuedAArch64Task()) return false;
-        TryDequeueInternal(out var dequeued, out foregroundDispatch);
+        TakeReadyTask(out var dequeued, out foregroundDispatch);
         task = dequeued!;
         return true;
     }
 
     private bool HasQueuedAArch64Task()
     {
-        return (_foregroundRunQueue.TryPeek(out var next) || _runQueue.TryPeek(out next)) && next.CPU.IsAArch64;
+        return _runQueue.TryPeek(out var next) && next.CPU.IsAArch64;
     }
 #endif
 
@@ -550,7 +550,7 @@ public partial class KernelScheduler
 #if FIBER_I386_SMP
                 if (!task.CPU.IsAArch64)
                 {
-                    task.CPU.RunParallelI386Round(ParallelInstructionLimit, lane, cpus.Slices.Length, cpus.RoundStop, ExclusiveI386Data);
+                    task.CPU.RunParallelI386Round(ParallelInstructionLimit, task.LastVirtualCpu, cpus.Slices.Length, cpus.RoundStop, ExclusiveI386Data);
                     return;
                 }
 #endif

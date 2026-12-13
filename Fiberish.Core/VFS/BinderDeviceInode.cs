@@ -549,7 +549,10 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         thread.Closed = true;
         thread.Readable.Signal();
         foreach (var frame in thread.Frames)
+        {
+            thread.Task.CommonKernel.WithdrawPriority(frame.Transaction);
             if (!frame.Outgoing) ReplyWithError(frame.Transaction, BrDeadReply);
+        }
         foreach (var message in thread.Messages)
         {
             if (message.Buffer != 0) connection.Free(message.Buffer);
@@ -912,10 +915,17 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         internal PendingTransaction? Active => Frames.Count != 0 && !Frames[^1].Outgoing
             ? Frames[^1].Transaction : null;
 
-        internal void PushFrame(PendingTransaction transaction, bool outgoing) =>
+        internal void PushFrame(PendingTransaction transaction, bool outgoing)
+        {
             Frames.Add(new TransactionFrame(transaction, outgoing));
+            if (!outgoing) Task.CommonKernel.DonatePriority(transaction, transaction.SenderThread.Task, Task);
+        }
 
-        internal void PopActive() => Frames.RemoveAt(Frames.Count - 1);
+        internal void PopActive()
+        {
+            Task.CommonKernel.WithdrawPriority(Frames[^1].Transaction);
+            Frames.RemoveAt(Frames.Count - 1);
+        }
 
         internal void CompleteOutgoing(PendingTransaction transaction)
         {

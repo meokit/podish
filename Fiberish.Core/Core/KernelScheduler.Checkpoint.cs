@@ -43,8 +43,8 @@ public partial class KernelScheduler
         if (_events.Reader.TryPeek(out _) || _urgentEvents.Reader.TryPeek(out _))
             throw new CheckpointNotQuiescentException("Scheduler has queued work.");
         // Once detached, a terminated task's queued token can only be discarded.
-        var foreground = _foregroundRunQueue.Where(task => !IsDetachedCheckpointQueueEntry(task)).ToArray();
-        var normal = _runQueue.Where(task => !IsDetachedCheckpointQueueEntry(task)).ToArray();
+        var foreground = _runQueue.Where(task => task.InteractiveSelection && !IsDetachedCheckpointQueueEntry(task)).ToArray();
+        var normal = _runQueue.Where(task => !task.InteractiveSelection && !IsDetachedCheckpointQueueEntry(task)).ToArray();
         var queued = foreground.Concat(normal).ToArray();
         if (queued.Distinct(ReferenceEqualityComparer.Instance).Count() != queued.Length)
             throw new CheckpointNotQuiescentException("A task is listed more than once in the runnable queues.");
@@ -76,10 +76,10 @@ public partial class KernelScheduler
         // Registration schedules each restored task before parked waits and the
         // saved queues are installed. Discard those provisional tokens together
         // with their queue entries, including tokens for restored waiting tasks.
-        foreach (var task in _foregroundRunQueue.Concat(_runQueue)) task.IsReadyQueued = false;
-        _foregroundRunQueue.Clear(); _runQueue.Clear();
-        foreach (var task in foreground) { task.IsReadyQueued = true; _foregroundRunQueue.Enqueue(task); }
-        foreach (var task in normal) { task.IsReadyQueued = true; _runQueue.Enqueue(task); }
+        foreach (var task in _runQueue) task.IsReadyQueued = false;
+        _runQueue.Clear();
+        foreach (var task in foreground) { task.IsReadyQueued = true; StampReady(task, true); _runQueue.Enqueue(task); }
+        foreach (var task in normal) { task.IsReadyQueued = true; StampReady(task, false); _runQueue.Enqueue(task); }
     }
 
     internal FiberTask[] CaptureCheckpointTasks()

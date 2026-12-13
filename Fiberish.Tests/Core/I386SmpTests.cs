@@ -288,6 +288,39 @@ public sealed class I386SmpTests
     }
 
     [Fact]
+    public void SoloPinnedThreadReportsSameNonzeroCpuInGetcpuAndCpuid()
+    {
+        using var memory = new MemoryRuntimeContext();
+        using var scheduler = new KernelScheduler(2);
+        var task = CreateTask(memory, scheduler, 400,
+            [0x31, 0xdb, 0xb9, 4, 0, 0, 0, 0xba, 0, 0, 0x20, 0,
+             0xb8, 241, 0, 0, 0, 0xcd, 0x80,                    // sched_setaffinity
+             0xb8, 1, 0, 0, 0, 0x0f, 0xa2, 0x89, 0x1d, 4, 0, 0x20, 0,
+             0xb8, 0x3e, 1, 0, 0, 0xbb, 0, 0, 0x20, 0, 0x31, 0xc9, 0x31, 0xd2, 0xcd, 0x80,
+             0xb8, 1, 0, 0, 0, 0xbb, 42, 0, 0, 0, 0xcd, 0x80]);
+        Assert.True(task.CPU.CopyToUser(Data, BitConverter.GetBytes(2)));
+        var handler = task.CPU.InterruptHandler!;
+        var observed = false;
+        task.CPU.InterruptHandler = (engine, vector) =>
+        {
+            var number = engine.RegRead(Reg.EAX);
+            var result = handler(engine, vector);
+            if (number == X86SyscallNumbers.getcpu)
+            {
+                Span<byte> data = stackalloc byte[8];
+                Assert.True(engine.CopyFromUser(Data, data));
+                Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(data));
+                Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(data[4..]) >> 24);
+                observed = true;
+            }
+            return result;
+        };
+        scheduler.Run(5_000);
+        Assert.True(observed);
+        Assert.Equal(42, task.ExitStatus);
+    }
+
+    [Fact]
     public void I386AffinityReportsAllSixtyFourCpusUsingTwoGuestWords()
     {
         using var memory = new MemoryRuntimeContext();

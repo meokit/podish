@@ -483,6 +483,24 @@ public class AArch64SyscallTests
         Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(Read(env, lowFutex, 4)));
     }
 
+    [Fact]
+    public void SchedulingPreservesFullPointersAndResetsChildOnly()
+    {
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        var page = MapHighThreadPage(env);
+        Assert.True(env.Engine.CopyToUser(page, BitConverter.GetBytes(3)));
+        Assert.Equal(0, Invoke(env, 140, 0, 0, unchecked((uint)-5)));
+        Assert.Equal(0, Invoke(env, 119, 0, 0x40000001, page));
+        Assert.Equal(0, Invoke(env, 275, 0, page, 56));
+        Assert.Equal(1, Read(env, page, 56)[8]);
+        var flags = LinuxConstants.CLONE_VM | LinuxConstants.CLONE_SIGHAND | LinuxConstants.CLONE_THREAD;
+        var tid = (ulong)Invoke(env, 220, flags, page + 4080);
+        Assert.Equal(0, Invoke(env, 120, tid));
+        Assert.Equal(20, Invoke(env, 141, 0, tid));
+        Assert.Equal(0x40000001, Invoke(env, 120, 0));
+        Assert.Equal(25, Invoke(env, 141, 0, 0));
+    }
+
     private static ulong MapHighThreadPage(SyscallTestEnv env)
     {
         const ulong page = 0x40_0001_0000;

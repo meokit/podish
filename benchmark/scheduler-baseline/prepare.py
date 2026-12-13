@@ -26,9 +26,10 @@ core = out / "core"
 app = out / "app"
 core.mkdir()
 app.mkdir()
-tracked = subprocess.check_output(["git", "ls-files", "Fiberish.Core"], cwd=repo, text=True).splitlines()
-for name in tracked:
-    if name.endswith(".cs"):
+sources = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "Fiberish.Core"], cwd=repo, text=True).splitlines()
+for name in sources:
+    # Match the native Compile items in Fiberish.Core.csproj.
+    if name.endswith(".cs") and name != "Fiberish.Core/Core/KernelScheduler.BrowserSync.cs":
         target = core / pathlib.Path(name).relative_to("Fiberish.Core")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(repo / name, target)
@@ -41,8 +42,8 @@ def patch(path, old, new):
     p.write_text(s.replace(old, new))
 
 # Same call/control flow, quota and status semantics. Null sink allows overhead controls.
-patch("Core/KernelScheduler.cs", "        if (ShouldUseForegroundQueue(task))\n",
-      "        SchedulerBaselineTrace.Ready(task);\n        if (ShouldUseForegroundQueue(task))\n")
+patch("Core/KernelScheduler.cs", "        StampReady(task, IsInteractiveDispatch(task));\n",
+      "        SchedulerBaselineTrace.Ready(task);\n        StampReady(task, IsInteractiveDispatch(task));\n")
 patch("Core/KernelScheduler.cs", "                        task.RunSlice(instructionLimit);",
       """                        SchedulerBaselineTrace.Begin(task, instructionLimit);
                         try { task.RunSlice(instructionLimit); }

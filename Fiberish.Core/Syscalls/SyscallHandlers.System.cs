@@ -258,87 +258,6 @@ public partial class SyscallManager
     private ValueTask<int> SysGettid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
         => ValueTask.FromResult(GetTidResult(engine.Owner as FiberTask));
 
-    private async ValueTask<int> SysSchedGetParam(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5,
-        uint a6)
-    {
-        var task = engine.Owner as FiberTask;
-        if (task == null) return -(int)Errno.EPERM;
-
-        var pid = (int)a1;
-        var paramPtr = a2;
-        if (paramPtr == 0) return -(int)Errno.EFAULT;
-
-        if (pid != 0)
-        {
-            var targetTask = task.CommonKernel.GetTask(pid);
-            if (targetTask == null) return -(int)Errno.ESRCH;
-        }
-
-        // Linux i386 struct sched_param currently only contains one int sched_priority.
-        Span<byte> param = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(param, 0);
-        if (!engine.CopyToUser(paramPtr, param)) return -(int)Errno.EFAULT;
-
-        return 0;
-    }
-
-    private async ValueTask<int> SysSchedGetScheduler(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,
-        uint a6)
-    {
-        var task = engine.Owner as FiberTask;
-        if (task == null) return -(int)Errno.EPERM;
-
-        var pid = (int)a1;
-        if (pid != 0)
-        {
-            var targetTask = task.CommonKernel.GetTask(pid);
-            if (targetTask == null) return -(int)Errno.ESRCH;
-        }
-
-        return LinuxConstants.SCHED_OTHER;
-    }
-
-    private async ValueTask<int> SysSchedGetAffinity(Engine engine, uint a1, uint a2, ulong a3, uint a4, uint a5,
-        uint a6)
-    {
-        var affinityMaskBytes = GuestWordSize(engine);
-        var cpusetsize = a2;
-        var maskPtr = a3;
-
-#if FIBER_AARCH64_SMP || FIBER_I386_SMP
-        var supportsTopology = engine.IsAArch64
-            ? KernelScheduler.MaxAArch64VirtualCpuCount > 1
-            : KernelScheduler.MaxI386VirtualCpuCount > 1;
-        if (supportsTopology && engine.Owner is FiberTask task)
-        {
-            var pid = (int)a1;
-            var target = pid == 0 ? task : task.CommonKernel.GetTask(pid);
-            if (target == null) return -(int)Errno.ESRCH;
-            var cpuCount = target.ExecutionMode == TaskExecutionMode.HostService
-                ? 1
-                : task.CommonKernel.GetVirtualCpuCount(target.CPU.IsAArch64);
-            var maskBytes = engine.IsAArch64 || cpuCount > 32 ? sizeof(ulong) : sizeof(uint);
-            if (cpusetsize < maskBytes || cpusetsize % affinityMaskBytes != 0)
-                return -(int)Errno.EINVAL;
-            var word = ulong.MaxValue >> (64 - cpuCount);
-            var cpuMask = new byte[maskBytes];
-            if (maskBytes == sizeof(ulong)) BinaryPrimitives.WriteUInt64LittleEndian(cpuMask, word);
-            else BinaryPrimitives.WriteUInt32LittleEndian(cpuMask, (uint)word);
-            return engine.CopyToUser(maskPtr, cpuMask) ? maskBytes : -(int)Errno.EFAULT;
-        }
-#endif
-
-        if (cpusetsize < affinityMaskBytes || (engine.IsAArch64 && cpusetsize % affinityMaskBytes != 0))
-            return -(int)Errno.EINVAL;
-
-        var mask = new byte[engine.IsAArch64 ? affinityMaskBytes : cpusetsize];
-        mask[0] = 0x01; // Report CPU0 as available.
-        if (!engine.CopyToUser(maskPtr, mask))
-            return -(int)Errno.EFAULT;
-
-        return affinityMaskBytes;
-    }
-
     private async ValueTask<int> SysGetPgid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
         if (engine.Owner is not FiberTask task) return -(int)Errno.EPERM;
@@ -384,6 +303,7 @@ public partial class SyscallManager
     private async ValueTask<int> SysSchedYield(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,
         uint a6)
     {
+        if (engine.Owner is FiberTask task) task.RetainRealtimePosition = false;
         engine.Yield();
         return 0;
     }
@@ -847,26 +767,6 @@ public partial class SyscallManager
             return 1;
 
         return Math.Max(1L, (NanosecondsPerSecond + ticksPerSecond - 1) / ticksPerSecond);
-    }
-
-    private async ValueTask<int> SysNice(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        // Simple stub: for now, don't actually change host priority
-        return 0; // Success
-    }
-
-    private async ValueTask<int> SysGetPriority(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,
-        uint a6)
-    {
-        // Simple stub: return default priority (20)
-        return 20;
-    }
-
-    private async ValueTask<int> SysSetPriority(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,
-        uint a6)
-    {
-        // Simple stub: success
-        return 0;
     }
 
     private async ValueTask<int> SysPersonality(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,

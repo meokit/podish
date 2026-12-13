@@ -599,7 +599,7 @@ public class Elf64LoaderTests
         Assert.True(parent.CPU.CopyToUser(page, new byte[32]));
 
         Configure(parent, page, child.TID, LinuxConstants.SCHED_OTHER);
-        Configure(child, page + 16, -1, -(int)Errno.ESRCH);
+        Configure(child, page + 16, -1, -(int)Errno.EINVAL); // Negative TID, distinct from a missing task.
 
         var clockThreads = new ConcurrentDictionary<int, int>();
         var taskLookups = new ConcurrentDictionary<int, int>();

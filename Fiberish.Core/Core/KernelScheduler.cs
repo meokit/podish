@@ -51,7 +51,6 @@ public partial class KernelScheduler : IDisposable
     // Process Management
     private readonly Dictionary<int, Process> _processes = [];
 
-    private readonly Queue<FiberTask> _foregroundRunQueue = new();
     private readonly Queue<FiberTask> _runQueue = new();
     // At most one guest slice can request this cooperative handoff.
     private FiberTask? _deferredFutexWaker;
@@ -298,6 +297,8 @@ public partial class KernelScheduler : IDisposable
         AssertSchedulerThread();
         return _processes.TryGetValue(pid, out var p) ? p : null;
     }
+
+    internal IEnumerable<FiberTask> RegisteredThreads => _tasks.Values;
 
     public List<Process> GetProcessesSnapshot()
     {
@@ -767,18 +768,12 @@ public partial class KernelScheduler : IDisposable
 #if PODISH_BOOT_PROFILE
         task.BootProfileReadySince = Stopwatch.GetTimestamp();
 #endif
-        if (ShouldUseForegroundQueue(task))
-            _foregroundRunQueue.Enqueue(task);
-        else
-            _runQueue.Enqueue(task);
+        StampReady(task, IsInteractiveDispatch(task));
+        _runQueue.Enqueue(task);
     }
 
     private bool RunQueueContainsTask(FiberTask task)
     {
-        foreach (var queued in _foregroundRunQueue)
-            if (ReferenceEquals(queued, task))
-                return true;
-
         foreach (var queued in _runQueue)
             if (ReferenceEquals(queued, task))
                 return true;
@@ -807,9 +802,9 @@ public partial class KernelScheduler : IDisposable
         return task != null && IsForegroundTask(task) && (task.HasInteractiveBurstBudget || HasForegroundLatencyGrace);
     }
 
-    private bool ShouldUseForegroundQueue(FiberTask task)
+    private bool IsInteractiveDispatch(FiberTask task)
     {
-        return IsForegroundTask(task) && (task.HasInteractiveBurstBudget || HasForegroundLatencyGrace);
+        return task.HasInteractiveBurstBudget || (IsForegroundTask(task) && HasForegroundLatencyGrace);
     }
 
     private void ExtendForegroundLatencyGrace()
@@ -834,6 +829,13 @@ public partial class KernelScheduler : IDisposable
             task.SeedInteractiveBurst(InteractiveBurstBudget);
             ExtendForegroundLatencyGrace();
         }
+        else if (task.Policy == LinuxConstants.SCHED_OTHER && task.Status == FiberTaskStatus.Waiting)
+        {
+            // Input, poll and device completions may have no controlling TTY.
+            // Limit non-terminal boosts to one short dispatch per wait.
+            task.SeedInteractiveBurst(1);
+        }
+        if (task.IsReadyQueued && task.HasInteractiveBurstBudget) task.InteractiveSelection = true;
     }
 
     public void ScheduleLocal(FiberTask task)
@@ -1230,7 +1232,7 @@ public partial class KernelScheduler : IDisposable
                 }
 
                 // 0. Process Continuations (High Priority)
-                var hadRunnableTasks = _foregroundRunQueue.Count > 0 || _runQueue.Count > 0 ||
+                var hadRunnableTasks = _runQueue.Count > 0 ||
                                        _deferredFutexWaker != null;
                 var drainedEvents = DrainEventsWithBudget(hadRunnableTasks ? RunQueueDrainEventBudget : int.MaxValue);
                 // An ingress callback may request a stop at this exact boundary.
@@ -1249,7 +1251,7 @@ public partial class KernelScheduler : IDisposable
                 if (!Running) continue;
 
                 // 1. Process Timers & Wait
-                if (_foregroundRunQueue.Count == 0 && _runQueue.Count == 0 && !drainedEvents)
+                if (_runQueue.Count == 0 && !drainedEvents)
                 {
                     // Check scheduler state - this will detect actual bugs
                     ValidateSchedulerState();
@@ -1333,9 +1335,9 @@ public partial class KernelScheduler : IDisposable
                         continue;
                     }
 #endif
-                    var interactiveDispatch = foregroundDispatch || ShouldUseForegroundQueue(task);
+                    var interactiveDispatch = foregroundDispatch || IsInteractiveDispatch(task);
 #if FIBER_I386_SMP
-                    if (I386VirtualCpuCount > 1 && (_foregroundRunQueue.Count != 0 || _runQueue.Count != 0) &&
+                    if (I386VirtualCpuCount > 1 && _runQueue.Count != 0 &&
                         CanSelectI386CohortTask(task))
                     {
                         virtualCpus ??= new GuestVirtualCpus(this, I386VirtualCpuCount);
@@ -1364,7 +1366,7 @@ public partial class KernelScheduler : IDisposable
                     SynchronizationContext.SetSynchronizationContext(GetSynchronizationContextFor(task));
                     try
                     {
-                        var instructionLimit = interactiveDispatch
+                        var instructionLimit = interactiveDispatch || task.IsRealtime
                             ? InteractiveInstructionLimit
                             : HasForegroundLatencyGrace
                                 ? LatencySensitiveInstructionLimit
@@ -1492,7 +1494,7 @@ public partial class KernelScheduler : IDisposable
         var drained = DrainEventChannelWithBudget(_urgentEvents, RunQueueDrainEventBudget);
         // A burst of urgent ingress can itself make tasks runnable before we
         // drain ordinary work. Give those tasks a slice even if producers refill.
-        if (maxItems > RunQueueDrainEventBudget && (_foregroundRunQueue.Count > 0 || _runQueue.Count > 0))
+        if (maxItems > RunQueueDrainEventBudget && _runQueue.Count > 0)
             maxItems = RunQueueDrainEventBudget;
 #else
         var drained = DrainEventChannelWithBudget(_urgentEvents, int.MaxValue);
@@ -1562,7 +1564,7 @@ public partial class KernelScheduler : IDisposable
 
     private bool HasPendingWakeWork()
     {
-        return _foregroundRunQueue.Count > 0 || _runQueue.Count > 0 || _deferredFutexWaker != null ||
+        return _runQueue.Count > 0 || _deferredFutexWaker != null ||
                _events.Reader.TryPeek(out _) || _urgentEvents.Reader.TryPeek(out _);
     }
 
@@ -1680,7 +1682,7 @@ public partial class KernelScheduler : IDisposable
         var sb = new StringBuilder();
         sb.AppendLine($"KERNEL PANIC: {reason}");
         sb.AppendLine($"CurrentTick: {CurrentTick}");
-        sb.AppendLine($"RunQueue: {_foregroundRunQueue.Count + _runQueue.Count}");
+        sb.AppendLine($"RunQueue: {_runQueue.Count}");
 
         sb.AppendLine("Tasks:");
         foreach (var t in _tasks.Values)
@@ -1734,22 +1736,18 @@ public partial class KernelScheduler : IDisposable
 
     private bool TryDequeueInternal(out FiberTask? task, out bool foregroundDispatch)
     {
-        if (_foregroundRunQueue.TryDequeue(out task!))
-        {
-            foregroundDispatch = true;
-        }
-        else
-        {
-            foregroundDispatch = false;
-            if (!_runQueue.TryDequeue(out task!))
-                return false;
-        }
+        OrderReadyTasks();
+        return TakeReadyTask(out task, out foregroundDispatch);
+    }
 
-        if (task != null)
-            // Dequeue consumes the single queued wake token for this task. The task may still be
-            // Waiting here because the queue item can be stale; callers decide whether to run it
-            // based on the current Status.
-            task.IsReadyQueued = false;
+    private bool TakeReadyTask(out FiberTask? task, out bool foregroundDispatch)
+    {
+        foregroundDispatch = false;
+        if (!_runQueue.TryDequeue(out task)) return false;
+        foregroundDispatch = task.InteractiveSelection;
+
+        // The token can be stale. Callers check Status before execution.
+        task.IsReadyQueued = false;
 
         return true;
     }

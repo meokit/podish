@@ -136,6 +136,7 @@ public static class GuestTaskGraphCheckpoint
         task.RestoreCheckpointInterruptingSignal(s.InterruptingSignal); task.PendingSignals = s.PendingSignals;
         task.PendingSignalQueue.Lock(q => q.AddRange(s.PendingQueue.Select(x => x.Restore())));
         task.LastVirtualCpu = scheduler.RestoreCheckpointVirtualCpu(s.LastVirtualCpu, cpu.IsAArch64);
+        s.RestoreScheduling(task);
         task.AddCpuTime(s.UserCpuTimeNs, s.SystemCpuTimeNs);
         EngineSnapshotCodec.RestoreCpu(cpu, thread.Cpu);
         return task;

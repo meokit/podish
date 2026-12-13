@@ -61,8 +61,7 @@ public partial class KernelScheduler
         cpus.Slices[0].ForegroundI386Selection = foreground;
         try
         {
-            CollectI386Cohort(cpus, _foregroundRunQueue, true, ref count);
-            CollectI386Cohort(cpus, _runQueue, false, ref count);
+            CollectI386Cohort(cpus, _runQueue, ref count);
             if (count == 1) return false;
 
             for (var lane = 0; lane < count; ++lane)
@@ -74,7 +73,7 @@ public partial class KernelScheduler
                     slice.Clear();
                     continue;
                 }
-                if (slice.ForegroundI386Selection || ShouldUseForegroundQueue(task))
+                if (slice.ForegroundI386Selection || IsInteractiveDispatch(task))
                     task.ConsumeInteractiveBurstDispatch();
                 task.Status = FiberTaskStatus.Running;
                 using var context = EnterGuestTaskContext(task);
@@ -100,19 +99,20 @@ public partial class KernelScheduler
             }
 
             // Recheck aliases after every owner-side mapping synchronization.
+            ulong used = 0;
             var active = 0;
             FiberTask? solo = null;
             for (var lane = 0; lane < count; ++lane)
             {
                 var slice = cpus.Slices[lane];
                 if (slice.Task is not { } task) continue;
-                if (!CanSelectI386CohortTask(task) || !CanPairI386CohortTask(cpus, lane, task))
+                if (!CanSelectI386CohortTask(task) || !CanPairI386CohortTask(cpus, lane, task) ||
+                    !AssignCpu(task, lane, ref used))
                 {
                     EnqueueTask(task);
                     slice.Clear();
                     continue;
                 }
-                task.LastVirtualCpu = lane;
                 solo = task;
                 ++active;
             }
@@ -158,7 +158,7 @@ public partial class KernelScheduler
         }
     }
 
-    private void CollectI386Cohort(GuestVirtualCpus cpus, Queue<FiberTask> queue, bool foreground, ref int count)
+    private void CollectI386Cohort(GuestVirtualCpus cpus, Queue<FiberTask> queue, ref int count)
     {
         if (count == cpus.Slices.Length) return;
         var available = queue.Count;
@@ -171,7 +171,7 @@ public partial class KernelScheduler
                 task.IsReadyQueued = false;
                 var slice = cpus.Slices[count++];
                 slice.Prepare(task, false);
-                slice.ForegroundI386Selection = foreground;
+                slice.ForegroundI386Selection = task.InteractiveSelection;
             }
             else queue.Enqueue(task);
         }

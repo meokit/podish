@@ -31,6 +31,31 @@ public sealed class CheckpointTask
     public uint PtraceSyscallNumber { get; set; }
     public ulong PtraceSyscallArg0 { get; set; }
     public int LastVirtualCpu { get; set; }
+    public int Nice { get; set; }
+    public int Policy { get; set; }
+    public int RtPriority { get; set; }
+    public bool ResetOnFork { get; set; }
+    public ulong Affinity { get; set; } = ulong.MaxValue;
+    public long RrUsedNs { get; set; }
+
+    internal void RestoreScheduling(FiberTask task)
+    {
+        var rt = Policy is LinuxConstants.SCHED_FIFO or LinuxConstants.SCHED_RR;
+        if (Nice is < -20 or > 19 ||
+            (!rt && Policy is not (LinuxConstants.SCHED_OTHER or LinuxConstants.SCHED_BATCH or LinuxConstants.SCHED_IDLE)) ||
+            (rt ? RtPriority is < 1 or > 99 : RtPriority != 0) ||
+            RrUsedNs is < 0 or >= FiberTask.RoundRobinNs || (Affinity & task.AvailableCpus) == 0)
+            throw new InvalidDataException("Invalid scheduling state or incompatible virtual CPU topology.");
+        task.Nice = Nice;
+        task.Policy = Policy;
+        task.RtPriority = RtPriority;
+        task.ResetOnFork = ResetOnFork;
+        task.Affinity = Affinity;
+        task.RrUsedNs = RrUsedNs;
+        if ((task.AllowedCpus & (1UL << task.LastVirtualCpu)) == 0)
+            task.LastVirtualCpu = System.Numerics.BitOperations.TrailingZeroCount(task.AllowedCpus);
+    }
+
     public long UserCpuTimeNs { get; set; }
     public long SystemCpuTimeNs { get; set; }
 }
@@ -161,6 +186,8 @@ public static class GuestCheckpoint
                 RobustListHead = task.RobustListHead, RobustListSize = task.RobustListSize, SyscallEip = task.SyscallEip,
                 SyscallNr = task.SyscallNr, SyscallArg1 = task.SyscallArg1, SyscallArg2 = task.SyscallArg2,
                 SyscallArg3 = task.SyscallArg3, PtraceInSyscall = task.PtraceInSyscall, PtraceSyscallNumber = task.PtraceSyscallNumber,
+                Nice = task.Nice, Policy = task.Policy, RtPriority = task.RtPriority, ResetOnFork = task.ResetOnFork,
+                Affinity = task.Affinity, RrUsedNs = task.RrUsedNs,
                 PtraceSyscallArg0 = task.PtraceSyscallArg0, LastVirtualCpu = task.LastVirtualCpu, UserCpuTimeNs = task.UserCpuTimeNs, SystemCpuTimeNs = task.SystemCpuTimeNs };
     }
 
@@ -265,6 +292,7 @@ public static class GuestCheckpoint
             task.PendingSignals = snapshot.Task.PendingSignals;
             task.PendingSignalQueue.Lock(q => q.AddRange(snapshot.Task.PendingQueue.Select(x => x.Restore())));
             task.LastVirtualCpu = scheduler.RestoreCheckpointVirtualCpu(snapshot.Task.LastVirtualCpu, task.CPU.IsAArch64);
+            snapshot.Task.RestoreScheduling(task);
             task.AddCpuTime(snapshot.Task.UserCpuTimeNs, snapshot.Task.SystemCpuTimeNs);
             scheduler.RestoreCheckpointIds(snapshot.Process.Pid, snapshot.NextTaskId, snapshot.InitPid);
             ProcFsManager.OnProcessStart(sys, process); procStarted = true;

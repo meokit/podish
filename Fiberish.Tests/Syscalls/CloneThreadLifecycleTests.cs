@@ -504,6 +504,38 @@ public class CloneThreadLifecycleTests
     }
 
     [Fact]
+    public async Task PiUnlockTransfersToHighestWaiterAndWithdrawsDonation()
+    {
+        using var env = new TestEnv(2700, 2700);
+        const uint address = 0x0064c000;
+        const uint acquire = LinuxConstants.FUTEX_LOCK_PI | LinuxConstants.FUTEX_PRIVATE_FLAG;
+        const uint release = LinuxConstants.FUTEX_UNLOCK_PI | LinuxConstants.FUTEX_PRIVATE_FLAG;
+        const int flags = (int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD | LinuxConstants.CLONE_SIGHAND);
+        env.MapUserPage(address);
+        var medium = await env.Task.Clone(flags, 0, 0, 0, 0);
+        var high = await env.Task.Clone(flags, 0, 0, 0, 0);
+        env.Task.Nice = 10;
+        high.Nice = -10;
+        Assert.Equal(0, InvokeSysFutex(env, address, acquire));
+        var first = SysFutexMethod(env.SyscallManager, medium.CPU, address, acquire, 0, 0, 0, 0);
+        var second = SysFutexMethod(env.SyscallManager, high.CPU, address, acquire, 0, 0, 0, 0);
+        Assert.False(first.IsCompleted);
+        Assert.False(second.IsCompleted);
+        env.Scheduler.RefreshPriorities();
+        Assert.Equal(high.BaseRank, env.Task.EffectiveRank);
+        Assert.True(env.Engine.CopyToUser(address + 4, BitConverter.GetBytes(high.TID)));
+        Assert.Equal(-(int)Errno.EDEADLK, InvokeSysFutex(env, address + 4, acquire));
+        Assert.Equal(0, InvokeSysFutex(env, address, release));
+        Assert.Equal((uint)high.TID, ReadUserUInt32(env.Engine, address) & LinuxConstants.FUTEX_TID_MASK);
+        Assert.Equal(env.Task.BaseRank, env.Task.EffectiveRank);
+        Assert.Null(high.PiBlockedOn);
+        Assert.Same(high, medium.PiBlockedOn);
+        Assert.Equal(0, await SysFutexMethod(env.SyscallManager, high.CPU, address, release, 0, 0, 0, 0));
+        Assert.Equal((uint)medium.TID, ReadUserUInt32(env.Engine, address) & LinuxConstants.FUTEX_TID_MASK);
+        Assert.Equal(0, env.SyscallManager.Futex.GetWaiterCount(ResolvePrivateKey(env.Vma, address)));
+    }
+
+    [Fact]
     public void FutexLockPi_WithQueuedWaiters_KeepsWaitersBitSet()
     {
         using var env = new TestEnv(2696, 2696);

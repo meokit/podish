@@ -289,6 +289,82 @@ public class KernelSchedulerTests
         Assert.Equal(0, background.ExitStatus);
     }
 
+    [Fact]
+    public void DonationPropagatesAndDropsToRemainingWaiters()
+    {
+        using var kernel = new KernelScheduler();
+        FiberTask Create(int id, int nice) => new(id, CreateMockProcess(id), new MockEngine(), kernel) { Nice = nice };
+        var medium = Create(101, 0);
+        var low = Create(102, 15);
+        var via = Create(103, 10);
+        var high = Create(104, -10);
+        Assert.Same(high, TryDequeueTask(kernel));
+        kernel.DonatePriority(new object(), via, low);
+        var lockKey = new object();
+        kernel.DonatePriority(lockKey, high, via);
+        kernel.RefreshPriorities();
+        Assert.Equal(high.EffectiveRank, low.EffectiveRank);
+        Assert.Same(low, TryDequeueTask(kernel));
+        kernel.WithdrawPriority(lockKey);
+        kernel.RefreshPriorities();
+        Assert.Equal(via.EffectiveRank, low.EffectiveRank);
+        Assert.Same(medium, TryDequeueTask(kernel));
+    }
+
+    [Fact]
+    public void NonTerminalWakeGetsOneShortTurnAndBackgroundAges()
+    {
+        using var kernel = new KernelScheduler();
+        var background = new FiberTask(101, CreateMockProcess(101), new MockEngine(), kernel);
+        var input = new FiberTask(102, CreateMockProcess(102), new MockEngine(), kernel);
+        input.Status = FiberTaskStatus.Waiting;
+        kernel.NoteInteractiveWake(input);
+        kernel.Schedule(input);
+        Assert.Same(input, TryDequeueTask(kernel));
+        input.ConsumeInteractiveBurstDispatch();
+        Assert.False(input.HasInteractiveBurstBudget);
+        kernel.TimerSystem.Advance(kernel.CurrentTick + 101);
+        input.Nice = -10;
+        kernel.Schedule(input);
+        Assert.Same(background, TryDequeueTask(kernel));
+    }
+
+    [Fact]
+    public void FifoRetainsPositionUntilYieldAndRrRotatesWhenCharged()
+    {
+        using var kernel = new KernelScheduler();
+        var a = new FiberTask(101, CreateMockProcess(101), new MockEngine(), kernel)
+            { Policy = LinuxConstants.SCHED_FIFO, RtPriority = 10 };
+        var b = new FiberTask(102, CreateMockProcess(102), new MockEngine(), kernel)
+            { Policy = LinuxConstants.SCHED_RR, RtPriority = 10 };
+        Assert.Same(a, TryDequeueTask(kernel));
+        a.Status = FiberTaskStatus.Running;
+        kernel.Schedule(a);
+        Assert.Same(a, TryDequeueTask(kernel));
+        a.RetainRealtimePosition = false;
+        kernel.Schedule(a);
+        Assert.Same(b, TryDequeueTask(kernel));
+        b.Status = FiberTaskStatus.Running;
+        b.AddCpuTime(FiberTask.RoundRobinNs);
+        kernel.Schedule(b);
+        Assert.Same(a, TryDequeueTask(kernel));
+    }
+
+#if FIBER_I386_SMP
+    [Fact]
+    public void PinnedTasksLeaveOtherCpusAvailable()
+    {
+        using var kernel = new KernelScheduler(2);
+        FiberTask Create(int id, ulong mask) => new(id, CreateMockProcess(id), new MockEngine(), kernel) { Affinity = mask };
+        var first = Create(101, 1);
+        var blocked = Create(102, 1);
+        var other = Create(103, 2);
+        Assert.Same(first, TryDequeueTask(kernel));
+        Assert.Equal(1, other.PlannedCpu);
+        Assert.Equal(-1, blocked.PlannedCpu);
+    }
+#endif
+
     private static FiberTask CreateForegroundTask(KernelScheduler kernel, int pid, int tid)
     {
         var process = TestRuntimeFactory.CreateProcess(pid);

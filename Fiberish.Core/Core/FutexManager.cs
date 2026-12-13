@@ -55,6 +55,11 @@ internal sealed class FutexQueue : IDisposable
         else
             Tail = prev;
 
+        if (waiter.PiTask is { } task)
+        {
+            task.PiBlockedOn = null;
+            task.CommonKernel.WithdrawPriority(waiter);
+        }
         waiter.Prev = null;
         waiter.Next = null;
         waiter.Queue = null;
@@ -78,6 +83,8 @@ public class Waiter
         Key = key;
     }
 
+    internal FiberTask? PiTask { get; set; }
+    internal bool AcquiredPi { get; set; }
     internal FutexKey Key { get; set; }
     internal bool CheckpointSupported { get; set; } = true;
     internal long? CheckpointRealtimeDeadlineNs { get; set; }
@@ -153,6 +160,33 @@ public class FutexManager
         var waiter = new Waiter(key) { BitsetMask = bitsetMask };
         queue.Enqueue(waiter);
         return waiter;
+    }
+
+    internal Waiter? NextPiOwner(FutexKey key)
+    {
+        if (!_queues.TryGetValue(key, out var queue)) return null;
+        Waiter? best = null;
+        for (var w = queue.Head; w != null; w = w.Next)
+            if (w.PiTask is { Exited: false } t && (best == null || t.EffectiveRank > best.PiTask!.EffectiveRank))
+                best = w;
+        return best;
+    }
+
+    // Called after the owner word has been committed, before another guest runs.
+    internal void TransferPi(Waiter next)
+    {
+        var queue = next.Queue!;
+        var owner = next.PiTask!;
+        queue.Remove(next);
+        for (var w = queue.Head; w != null; w = w.Next)
+            if (w.PiTask is { } t)
+            {
+                t.PiBlockedOn = owner;
+                owner.CommonKernel.DonatePriority(w, t, owner);
+            }
+        RemoveQueueIfEmpty(queue);
+        next.AcquiredPi = true;
+        next.TryComplete();
     }
 
     internal ITaskAsyncRegistration CreateWaitRegistration(FutexKey key, Waiter waiter)

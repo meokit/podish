@@ -88,7 +88,8 @@ public partial class SyscallManager
             X86SyscallNumbers.getpid or X86SyscallNumbers.getppid or X86SyscallNumbers.gettid or
                 X86SyscallNumbers.getuid32 or X86SyscallNumbers.geteuid32 or X86SyscallNumbers.getgid32 or
                 X86SyscallNumbers.getegid32 or X86SyscallNumbers.getpgid or X86SyscallNumbers.getsid or
-                X86SyscallNumbers.getpriority or X86SyscallNumbers.sched_getscheduler => true,
+                X86SyscallNumbers.sched_getscheduler => true,
+            X86SyscallNumbers.getpriority => args[0] == 0,
             X86SyscallNumbers.clock_gettime64 =>
                 unchecked((int)args[0]) is not (LinuxConstants.CLOCK_THREAD_CPUTIME_ID or LinuxConstants.CLOCK_PROCESS_CPUTIME_ID) &&
                 engine.CanCopyToParallelGuest(args[1], pair64),

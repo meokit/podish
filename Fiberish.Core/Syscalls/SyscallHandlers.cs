@@ -316,13 +316,13 @@ public partial class SyscallManager
                 return SysGetRusage(engine, ebx, ecx, edx, esi, edi, ebp);
             case X86SyscallNumbers.nice:
                 handled = true;
-                return SysNice(engine, ebx, ecx, edx, esi, edi, ebp);
+                return new(Nice((FiberTask)engine.Owner!, (int)ebx));
             case X86SyscallNumbers.getpriority:
                 handled = true;
-                return SysGetPriority(engine, ebx, ecx, edx, esi, edi, ebp);
+                return new(Priority((FiberTask)engine.Owner!, ebx, ecx, null));
             case X86SyscallNumbers.setpriority:
                 handled = true;
-                return SysSetPriority(engine, ebx, ecx, edx, esi, edi, ebp);
+                return new(Priority((FiberTask)engine.Owner!, ebx, ecx, (int)edx));
             case X86SyscallNumbers.ptrace:
                 handled = true;
                 return ValueTask.FromResult(Ptrace(engine, (PtraceRequest)ebx, (int)ecx, edx, esi));
@@ -536,6 +536,33 @@ public partial class SyscallManager
             case X86SyscallNumbers.gettid:
                 handled = true;
                 return SysGettid(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.sched_setparam:
+                handled = true;
+                return new(SetSchedParam(engine, ebx, null, ecx));
+            case X86SyscallNumbers.sched_setscheduler:
+                handled = true;
+                return new(SetSchedParam(engine, ebx, (int)ecx, edx));
+            case X86SyscallNumbers.sched_setaffinity:
+                handled = true;
+                return new(SetAffinity(engine, ebx, ecx, edx));
+            case X86SyscallNumbers.sched_get_priority_max:
+                handled = true;
+                return new(PriorityBound(ebx, true));
+            case X86SyscallNumbers.sched_get_priority_min:
+                handled = true;
+                return new(PriorityBound(ebx, false));
+            case X86SyscallNumbers.sched_rr_get_interval:
+                handled = true;
+                return new(GetRrInterval(engine, ebx, ecx, false));
+            case X86SyscallNumbers.sched_rr_get_interval_time64:
+                handled = true;
+                return new(GetRrInterval(engine, ebx, ecx, true));
+            case X86SyscallNumbers.sched_setattr:
+                handled = true;
+                return new(SetSchedAttr(engine, ebx, ecx, edx));
+            case X86SyscallNumbers.sched_getattr:
+                handled = true;
+                return new(GetSchedAttr(engine, ebx, ecx, edx, esi));
             case X86SyscallNumbers.sched_getparam:
                 handled = true;
                 return SysSchedGetParam(engine, ebx, ecx, edx, esi, edi, ebp);

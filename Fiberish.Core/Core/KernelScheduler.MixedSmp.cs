@@ -5,7 +5,7 @@ namespace Fiberish.Core;
 
 public partial class KernelScheduler
 {
-    private bool HasMixedArmCandidate() => HasReadyArm(_foregroundRunQueue) || HasReadyArm(_runQueue);
+    private bool HasMixedArmCandidate() => HasReadyArm(_runQueue);
 
     private static bool HasReadyArm(Queue<FiberTask> queue)
     {
@@ -19,8 +19,7 @@ public partial class KernelScheduler
         var limit = 1;
         try
         {
-            CollectMixedWorkers(cpus, owner, _foregroundRunQueue, true, ref limit);
-            CollectMixedWorkers(cpus, owner, _runQueue, false, ref limit);
+            CollectMixedWorkers(cpus, owner, _runQueue, ref limit);
             if (limit == 1) return false;
 
             if (interactive) owner.ConsumeInteractiveBurstDispatch();
@@ -51,7 +50,7 @@ public partial class KernelScheduler
                     continue;
                 }
 
-                if (slice.ForegroundSelection || ShouldUseForegroundQueue(task)) task.ConsumeInteractiveBurstDispatch();
+                if (slice.ForegroundSelection || IsInteractiveDispatch(task)) task.ConsumeInteractiveBurstDispatch();
                 task.Status = FiberTaskStatus.Running;
                 using var context = EnterGuestTaskContext(task);
                 slice.CaptureAddressSpace(task);
@@ -62,6 +61,7 @@ public partial class KernelScheduler
 
             var validOwner = CanRunPreparedMixedTask(owner, arm: false);
             if (validOwner) cpus.Slices[0].SyncAddressSpaceIfChanged(owner);
+            ulong used = 1;
             var workerCount = 0;
             for (var index = 1; index < limit; ++index)
             {
@@ -70,9 +70,8 @@ public partial class KernelScheduler
                 if (validOwner && CanRunPreparedMixedTask(worker, arm: true))
                 {
                     slice.SyncAddressSpaceIfChanged(worker);
-                    if (slice.CanRunAlongside(owner, worker))
+                    if (slice.CanRunAlongside(owner, worker) && AssignCpu(worker, index, ref used))
                     {
-                        worker.LastVirtualCpu = index;
                         ++workerCount;
                         continue;
                     }
@@ -113,7 +112,7 @@ public partial class KernelScheduler
     }
 
     private void CollectMixedWorkers(GuestVirtualCpus cpus, FiberTask owner, Queue<FiberTask> queue,
-        bool foreground, ref int limit)
+        ref int limit)
     {
         // Keep every skipped task in the same relative position and retain
         // its ready token. Only AArch64 can be removed for a worker lane.
@@ -128,7 +127,7 @@ public partial class KernelScheduler
                 task.IsReadyQueued = false;
                 var slice = cpus.Slices[limit++];
                 slice.Prepare(task, false);
-                slice.ForegroundSelection = foreground;
+                slice.ForegroundSelection = task.InteractiveSelection;
             }
             else queue.Enqueue(task);
         }

@@ -112,10 +112,16 @@ public partial class SyscallManager
         114 => (X86SyscallNumbers.clock_getres_time64, 0),
         115 => (X86SyscallNumbers.clock_nanosleep_time64, 0),
         117 => (X86SyscallNumbers.ptrace, 0),
+        118 => (X86SyscallNumbers.sched_setparam, 0),
+        119 => (X86SyscallNumbers.sched_setscheduler, 0),
         120 => (X86SyscallNumbers.sched_getscheduler, 0),
         121 => (X86SyscallNumbers.sched_getparam, 0),
+        122 => (X86SyscallNumbers.sched_setaffinity, 0),
         123 => (X86SyscallNumbers.sched_getaffinity, 0),
         124 => (X86SyscallNumbers.sched_yield, 0),
+        125 => (X86SyscallNumbers.sched_get_priority_max, 0),
+        126 => (X86SyscallNumbers.sched_get_priority_min, 0),
+        127 => (X86SyscallNumbers.sched_rr_get_interval, 0),
         129 => (X86SyscallNumbers.kill, 0),
         130 => (X86SyscallNumbers.tkill, 0),
         131 => (X86SyscallNumbers.tgkill, 0),
@@ -212,6 +218,8 @@ public partial class SyscallManager
         266 => (X86SyscallNumbers.clock_adjtime64, 0),
         269 => (X86SyscallNumbers.sendmmsg, 0),
         270 => (X86SyscallNumbers.process_vm_readv, 0),
+        274 => (X86SyscallNumbers.sched_setattr, 0),
+        275 => (X86SyscallNumbers.sched_getattr, 0),
         276 => (X86SyscallNumbers.renameat2, 0),
         277 => (X86SyscallNumbers.seccomp, 0),
         278 => (X86SyscallNumbers.getrandom, 0b000010),
@@ -499,6 +507,18 @@ public partial class SyscallManager
                 return SysClockGetResTime64(engine, a1, args[1], a3, a4, a5, a6);
             case X86SyscallNumbers.clock_nanosleep_time64:
                 return SysClockNanosleepTime64(engine, a1, a2, args[2], args[3], a5, a6);
+            case X86SyscallNumbers.sched_setparam:
+                return new(SetSchedParam(engine, a1, null, args[1]));
+            case X86SyscallNumbers.sched_setscheduler:
+                return new(SetSchedParam(engine, a1, (int)a2, args[2]));
+            case X86SyscallNumbers.sched_setaffinity:
+                return new(SetAffinity(engine, a1, a2, args[2]));
+            case X86SyscallNumbers.sched_rr_get_interval:
+                return new(GetRrInterval(engine, a1, args[1], true));
+            case X86SyscallNumbers.sched_setattr:
+                return new(SetSchedAttr(engine, a1, args[1], a3));
+            case X86SyscallNumbers.sched_getattr:
+                return new(GetSchedAttr(engine, a1, args[1], a3, a4));
             case X86SyscallNumbers.sched_getparam:
                 return SysSchedGetParam(engine, a1, args[1], a3, a4, a5, a6);
             case X86SyscallNumbers.sched_getaffinity:

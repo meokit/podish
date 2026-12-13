@@ -646,6 +646,10 @@ public static class LinuxConstants
     public const int SCHED_OTHER = 0;
     public const int SCHED_FIFO = 1;
     public const int SCHED_RR = 2;
+    public const int SCHED_BATCH = 3;
+    public const int SCHED_IDLE = 5;
+    public const int SCHED_DEADLINE = 6;
+    public const int SCHED_RESET_ON_FORK = 0x40000000;
 
     public const int TCP_NODELAY = 1;
     public const int TCP_KEEPIDLE = 4;

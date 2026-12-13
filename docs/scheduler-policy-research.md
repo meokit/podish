@@ -1,5 +1,7 @@
 # Fiberish cooperative scheduler：响应延迟与公平性研究
 
+后续调研见[交互式调度、优先级继承与 SMP 选型](scheduler-priority-smp.md)。
+
 研究日期：2026-12-08。源码基线：`43beb6ff8c28a98cf13d88bbaed20e147447d566`
 （包含 Round 8 的 cooperative futex wake 修复 `796be119`）。
 本报告是设计建议，不是实现、性能实测或 Android 兼容性验收。

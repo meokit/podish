@@ -216,7 +216,16 @@ public partial class SyscallManager
         {
             var task = engine.Owner as FiberTask;
             if (task == null) return new ValueTask<int>(-(int)Errno.EINVAL);
-            return FutexLockPi(engine, uaddr, isPrivate, opCode, task);
+            int? timeoutMs = null;
+            if (opCode == LinuxConstants.FUTEX_LOCK_PI && a4 != 0)
+            {
+                var ok = isTime64
+                    ? TryReadAbsoluteTimespec64TimeoutMs(engine, a4, LinuxConstants.CLOCK_REALTIME, out var ms, out var err, out _)
+                    : TryReadAbsoluteTimespec32TimeoutMs(engine, a4, LinuxConstants.CLOCK_REALTIME, out ms, out err, out _);
+                if (!ok) return new(err);
+                timeoutMs = ms;
+            }
+            return FutexLockPi(engine, uaddr, isPrivate, opCode, task, timeoutMs);
         }
 
         if (opCode == LinuxConstants.FUTEX_UNLOCK_PI)
@@ -232,6 +241,15 @@ public partial class SyscallManager
                 return new ValueTask<int>(error);
 
             var queuedWaiters = Futex.GetWaiterCount(unlockKey);
+            task.CommonKernel.RefreshPriorities();
+            if (Futex.NextPiOwner(unlockKey) is { } next)
+            {
+                var word = (uint)next.PiTask!.TID | LinuxConstants.FUTEX_WAITERS;
+                if (!TryWriteUserUInt32(engine, uaddr, word)) return new(-(int)Errno.EFAULT);
+                Futex.TransferPi(next);
+                task.YieldAfterFutexWake();
+                return new(0);
+            }
             var nextVal = queuedWaiters > 0 ? LinuxConstants.FUTEX_WAITERS : 0u;
             if (!TryWriteUserUInt32(engine, uaddr, nextVal)) return new ValueTask<int>(-(int)Errno.EFAULT);
 
@@ -343,7 +361,7 @@ public partial class SyscallManager
         return 0;
     }
 
-    private async ValueTask<int> FutexLockPi(Engine engine, ulong uaddr, bool isPrivate, int opCode, FiberTask task)
+    private async ValueTask<int> FutexLockPi(Engine engine, ulong uaddr, bool isPrivate, int opCode, FiberTask task, int? timeoutMs)
     {
         while (true)
         {
@@ -356,7 +374,7 @@ public partial class SyscallManager
             if (owner == 0)
             {
                 var queuedWaiters = Futex.GetWaiterCount(lockKey);
-                var nextVal = (uint)task.TID;
+                var nextVal = (uint)task.TID | (currentVal & LinuxConstants.FUTEX_OWNER_DIED);
                 if (hasWaiters || queuedWaiters > 0) nextVal |= LinuxConstants.FUTEX_WAITERS;
                 if (!TryWriteUserUInt32(engine, uaddr, nextVal)) return -(int)Errno.EFAULT;
 
@@ -368,6 +386,11 @@ public partial class SyscallManager
             if (owner == (uint)task.TID) return -(int)Errno.EDEADLK;
             if (opCode == LinuxConstants.FUTEX_TRYLOCK_PI) return -(int)Errno.EBUSY;
 
+            var holder = task.CommonKernel.GetTask((int)owner);
+            if (holder == null || holder.Exited) return -(int)Errno.ESRCH;
+            for (var dependency = holder.PiBlockedOn; dependency != null; dependency = dependency.PiBlockedOn)
+                if (dependency == task) return -(int)Errno.EDEADLK;
+            if (timeoutMs == 0) return -(int)Errno.ETIMEDOUT;
             if (!hasWaiters)
             {
                 if (!TryWriteUserUInt32(engine, uaddr, currentVal | LinuxConstants.FUTEX_WAITERS))
@@ -375,12 +398,17 @@ public partial class SyscallManager
             }
 
             var waiter = Futex.PrepareWait(lockKey);
+            waiter.PiTask = task;
+            task.PiBlockedOn = holder;
+            waiter.CheckpointSupported = false;
+            task.CommonKernel.DonatePriority(waiter, task, holder);
             var registration = Futex.CreateWaitRegistration(lockKey, waiter);
 
             Logger.LogTraceDeferred(
                 "[SysFutex LOCK_PI] TID={TID} waiting uaddr=0x{Uaddr:x} owner={Owner} isPrivate={IsPrivate} key={KeyKind}:{PageValue:x}:{Offset}",
                 $"{task.TID}{uaddr}{owner}{isPrivate}{lockKey.Kind}{lockKey.PageValue}{lockKey.OffsetWithinPage}");
-            var result = await new FutexAwaitable(waiter, task, registration, null);
+            var result = await new FutexAwaitable(waiter, task, registration, timeoutMs);
+            if (waiter.AcquiredPi) return 0;
             if (result == FutexWaitOutcome.Interrupted)
             {
                 Futex.CancelWait(lockKey, waiter);
@@ -414,6 +442,19 @@ public partial class SyscallManager
         {
             return new FutexAwaiter(_waiter, _task, _registration, _timeoutMs);
         }
+    }
+
+    internal bool TransferDeadPiOwner(FiberTask task, ulong address)
+    {
+        task.CommonKernel.RefreshPriorities();
+        Waiter? next = null;
+        if (TryResolvePrivateFutexKey(task.CPU, address, out var key)) next = Futex.NextPiOwner(key);
+        if (next == null && TryResolveSharedFutexKey(task.CPU, address, out key)) next = Futex.NextPiOwner(key);
+        if (next == null) return false;
+        var word = (uint)next.PiTask!.TID | LinuxConstants.FUTEX_WAITERS | LinuxConstants.FUTEX_OWNER_DIED;
+        if (!TryWriteUserUInt32(task.CPU, address, word)) return false;
+        Futex.TransferPi(next);
+        return true;
     }
 
     internal int WakeFutexAddress(Engine engine, ulong uaddr, int count, bool includePrivate = true,

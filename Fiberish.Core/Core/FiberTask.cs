@@ -132,7 +132,16 @@ public partial class FiberTask
     internal FiberTaskAsyncScope AsyncScope { get; }
     public bool IsRetiring => AsyncScope.IsClosing;
 
-    public FiberTaskStatus Status { get; set; } = FiberTaskStatus.Ready;
+    public FiberTaskStatus Status
+    {
+        get;
+        set
+        {
+            if (value == FiberTaskStatus.Running) RetainRealtimePosition = IsRealtime;
+            else if (value == FiberTaskStatus.Waiting) RetainRealtimePosition = false;
+            field = value;
+        }
+    } = FiberTaskStatus.Ready;
 
     public Process Process { get; }
 
@@ -235,6 +244,11 @@ public partial class FiberTask
 
     internal void AddCpuTime(long userCpuTimeNs, long systemCpuTimeNs = 0)
     {
+        if (Policy == LinuxConstants.SCHED_RR && (RrUsedNs += userCpuTimeNs + systemCpuTimeNs) >= RoundRobinNs)
+        {
+            RrUsedNs = 0;
+            RetainRealtimePosition = false;
+        }
         UserCpuTimeNs += userCpuTimeNs;
         SystemCpuTimeNs += systemCpuTimeNs;
         Process.AccumulateLiveCpuTime(userCpuTimeNs, systemCpuTimeNs);
@@ -275,8 +289,7 @@ public partial class FiberTask
         if (elapsedTicks > 0)
         {
             var delta = ConvertStopwatchTicksToNanoseconds(elapsedTicks);
-            UserCpuTimeNs += delta;
-            Process.AccumulateLiveCpuTime(delta, 0);
+            AddCpuTime(delta);
         }
 
         _runningGuestCpuSinceTimestamp = 0;
@@ -2048,10 +2061,10 @@ public partial class FiberTask
                 else
 #endif
                 {
-                    LastVirtualCpu = 0;
+                    LastVirtualCpu = System.Numerics.BitOperations.TrailingZeroCount(AllowedCpus);
                     LastGuestHostThreadId = Environment.CurrentManagedThreadId;
 #if FIBER_I386_SMP
-                    CPU.SetI386VirtualCpuTopology(0, (uint)CommonKernel.I386VirtualCpuCount);
+                    CPU.SetI386VirtualCpuTopology((uint)LastVirtualCpu, (uint)CommonKernel.I386VirtualCpuCount);
                     if (Ptrace != null) CPU.ClearI386OwnerWindow();
 #endif
                     if (stepping) CPU.Step();
@@ -2678,6 +2691,7 @@ public partial class FiberTask
 
             var newTid = cloneThread ? CommonKernel.AllocateTaskId() : newProc.TGID;
             child = new FiberTask(newTid, newProc, newCpu, CommonKernel) { SeccompFilters = SeccompFilters };
+            child.InheritScheduling(this);
             if (cloneThread)
                 Process.Syscalls.InheritTaskFileDescriptors(this, child, cloneFiles);
             child.SignalMask = SignalMask;
@@ -3383,12 +3397,12 @@ public partial class FiberTask
         // read list_op_pending
         var pendingBuf = new byte[4];
         if (!CPU.CopyFromUser(head + 8, pendingBuf)) return;
-        var pendingObj = BinaryPrimitives.ReadUInt32LittleEndian(pendingBuf);
+        var pendingObj = BinaryPrimitives.ReadUInt32LittleEndian(pendingBuf) & ~1u;
 
         // read list next
         var entryBuf = new byte[4];
         if (!CPU.CopyFromUser(head, entryBuf)) return;
-        var entry = BinaryPrimitives.ReadUInt32LittleEndian(entryBuf);
+        var entry = BinaryPrimitives.ReadUInt32LittleEndian(entryBuf) & ~1u;
 
         Logger.LogTraceDeferred("[ExitRobustList] FutexOffset={Offset} PendingObj={Pending:X8} FirstEntry={Entry:X8}",
             $"{futexOffset}{pendingObj}{entry}");
@@ -3400,7 +3414,7 @@ public partial class FiberTask
             var nextBuf = new byte[4];
             var rc = CPU.CopyFromUser(entry, nextBuf);
             if (!rc) break; // Error reading next pointer
-            var nextEntry = BinaryPrimitives.ReadUInt32LittleEndian(nextBuf);
+            var nextEntry = BinaryPrimitives.ReadUInt32LittleEndian(nextBuf) & ~1u;
 
             if (entry != pendingObj) HandleFutexDeath(sm, (uint)(entry + futexOffset), false);
 
@@ -3431,6 +3445,8 @@ public partial class FiberTask
         }
 
         if (owner != TID) return;
+
+        if ((uval & LinuxConstants.FUTEX_WAITERS) != 0 && sm.TransferDeadPiOwner(this, uaddr)) return;
 
         var mval = (uval & LinuxConstants.FUTEX_WAITERS) | LinuxConstants.FUTEX_OWNER_DIED;
 

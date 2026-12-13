@@ -97,6 +97,99 @@ public sealed class ImmediateSyscallTests
         }
     }
 
+    [Theory]
+    [MemberData(nameof(Modes))]
+    public void SchedulingUsesLinuxRawAbi(GuestArchitecture architecture, bool immediate)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        env.Sm.ImmediateSyscallsEnabled = immediate;
+        var arm = env.Engine.IsAArch64;
+        const uint ptr = 0x10000;
+        void Put(int n) => Assert.True(env.Engine.CopyToUser(ptr, BitConverter.GetBytes(n)));
+        int Read(uint offset)
+        {
+            Span<byte> word = stackalloc byte[4];
+            Assert.True(env.Engine.CopyFromUser(ptr + offset, word));
+            return BinaryPrimitives.ReadInt32LittleEndian(word);
+        }
+
+        Assert.Equal(0, Invoke(env, arm ? 140u : 97u, 0, 0, 8));
+        Assert.Equal(12, Invoke(env, arm ? 141u : 96u, 0, 100));
+        if (!arm)
+        {
+            Assert.Equal(0, Invoke(env, 34, 100));
+            Assert.Equal(1, Invoke(env, 96));
+        }
+        Assert.Equal(99, Invoke(env, arm ? 125u : 159u, 2));
+        Assert.Equal(1, Invoke(env, arm ? 126u : 160u, 1));
+        Assert.Equal(0, Invoke(env, arm ? 125u : 159u, 5));
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, arm ? 126u : 160u, 4));
+        Put(0);
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, arm ? 119u : 156u, 0, 2, ptr));
+        Put(12);
+        Assert.Equal(0, Invoke(env, arm ? 119u : 156u, 0, 2, ptr));
+        Assert.Equal(2, Invoke(env, arm ? 120u : 157u, 0));
+        Put(27);
+        Assert.Equal(0, Invoke(env, arm ? 118u : 154u, 0, ptr));
+        Put(0);
+        Assert.Equal(0, Invoke(env, arm ? 121u : 155u, 100, ptr));
+        Assert.Equal(27, Read(0));
+        Assert.Equal(0, Invoke(env, arm ? 127u : 161u, 0, ptr));
+        Assert.Equal(FiberTask.RoundRobinNs, Read(arm ? 8u : 4u));
+        if (!arm)
+        {
+            Assert.Equal(0, Invoke(env, 423, 0, ptr));
+            Assert.Equal(0, Read(4));
+            Assert.Equal(FiberTask.RoundRobinNs, Read(8));
+        }
+        Put(0);
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, arm ? 122u : 241u, 0, 4, ptr));
+        Put(3);
+        Assert.Equal(0, Invoke(env, arm ? 122u : 241u, 0, 4, ptr));
+        Assert.Equal(arm ? 8 : 4, Invoke(env, arm ? 123u : 242u, 0, 8, ptr));
+        Assert.Equal(1, Read(0));
+        Assert.Equal(-(long)Errno.ESRCH, Invoke(env, arm ? 123u : 242u, 999, 8, ptr));
+    }
+
+    [Theory]
+    [MemberData(nameof(Modes))]
+    public void SchedulingChecksLimitsAndAttrVersions(GuestArchitecture architecture, bool immediate)
+    {
+        using var env = new SyscallTestEnv(architecture: architecture);
+        env.Sm.ImmediateSyscallsEnabled = immediate;
+        var arm = env.Engine.IsAArch64;
+        uint set = arm ? 274u : 351u, get = arm ? 275u : 352u;
+        const uint ptr = 0x10000;
+        var data = new byte[64];
+        void Put(int offset, int value)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(offset), value);
+            Assert.True(env.Engine.CopyToUser(ptr, data));
+        }
+        env.Process.UID = env.Process.EUID = 1000;
+        Assert.Equal(-(long)Errno.EACCES, Invoke(env, arm ? 140u : 97u, 0, 0, uint.MaxValue));
+        Put(0, 47);
+        Assert.Equal(-(long)Errno.E2BIG, Invoke(env, set, 0, ptr));
+        Assert.True(env.Engine.CopyFromUser(ptr, data));
+        Assert.Equal(56, data[0]);
+        Put(0, 64);
+        Put(56, 1);
+        Assert.Equal(-(long)Errno.E2BIG, Invoke(env, set, 0, ptr));
+        Put(56, 0);
+        Put(4, 1);
+        Put(20, 5);
+        Assert.Equal(-(long)Errno.EPERM, Invoke(env, set, 0, ptr));
+        env.Process.ResourceLimits[LinuxConstants.RLIMIT_RTPRIO] = new ResourceLimit(5, 5);
+        Assert.Equal(0, Invoke(env, set, 0, ptr));
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, get, 0, ptr, 47));
+        Assert.Equal(0, Invoke(env, get, 0, ptr, 48));
+        Assert.True(env.Engine.CopyFromUser(ptr, data));
+        Assert.Equal(48, data[0]);
+        Assert.Equal(1, data[4]);
+        Assert.Equal(5, data[20]);
+        Assert.Equal(-(long)Errno.EFAULT, Invoke(env, get, 0, 0x30000, 56));
+    }
+
     private static long Invoke(SyscallTestEnv env, uint number, params ulong[] args)
     {
         var engine = env.Engine;
