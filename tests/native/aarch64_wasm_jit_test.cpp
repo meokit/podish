@@ -1168,6 +1168,8 @@ struct AsyncBatchTest {
     static constexpr auto Options = "JitMode=exact\0JitHotThreshold=4096\0WasmJitBatch=1\0"sv;
     static constexpr auto options = Options;
     static constexpr unsigned capacity = 1024;
+    static constexpr unsigned members = 32;
+    static constexpr unsigned table_entries = capacity * members;
     const int initial_table_length = TestTableLength();
     struct alignas(PageBytes) Page {
         std::array<uint32_t, PageBytes / sizeof(uint32_t)> words{};
@@ -1244,14 +1246,16 @@ struct AsyncBatchTest {
             if (!Live(*a))
                 break;
             assert(AArch64_PollWasmJit() == 0);
-            assert(TestTableLength() == initial_table_length + int(capacity));
+            assert(TestTableLength() == initial_table_length + int(table_entries));
             assert(Live(*b) && Live(*branch) && Live(*destination) && Live(*conditional));
             std::array<uint32_t, 5> old_entries{};
             const auto base = Entry(*a);
             unsigned i = 0;
             for (const auto* member : {a, b, branch, destination, conditional}) {
                 assert(member->header.wasm_entry_index < old_entries.size());
-                assert(Entry(*member) == base);
+                assert(Entry(*member) == base + member->header.wasm_entry_index);
+                for (unsigned j = 0; j < i; ++j)
+                    assert(old_entries[j] != Entry(*member));
                 assert(!TestTableEntryIsNull(Entry(*member)));
                 old_entries[i++] = Entry(*member);
             }
@@ -1288,7 +1292,7 @@ struct AsyncBatchTest {
             legacy->Map(Pc, legacy_code.words.data(), 5);
             CheckRun(*legacy, Pc, 23);
             const auto legacy_entry = Entry(legacy->Compiled(Pc, legacy_code.words.data()));
-            assert(legacy_entry < base || legacy_entry >= initial_table_length + capacity);
+            assert(legacy_entry < base || legacy_entry >= initial_table_length + table_entries);
             // Invalidating just one member invalidates the whole module,
             // including live siblings, without invalidating their decode.
             destination->Invalidate();
@@ -1349,12 +1353,14 @@ struct AsyncBatchTest {
                 auto& m = submitted < capacity / 2 ? *donor : *other;
                 const auto pc = Pc + uint64_t(submitted) * PageBytes;
                 page.Set(0, 1 + submitted % 13);
+                if (submitted == 0)
+                    for (unsigned i = 1; i < members; ++i)
+                        page.Set(2 * i, 1 + i);
                 m.Map(pc, page.words.data(), 5);
                 auto& block = Decode(m, pc, page);
-                if (submitted == 0) {
-                    page.Set(2, 29);
-                    Decode(m, pc + 8, page);
-                }
+                if (submitted == 0)
+                    for (unsigned i = 1; i < members; ++i)
+                        Decode(m, pc + 8 * i, page);
                 Submit(m, block);
                 if (!PendingOrLive(block))
                     break;
@@ -1382,6 +1388,11 @@ struct AsyncBatchTest {
             auto& sibling = Decode(*donor, Pc + 8, full[0]);
             assert(Live(sibling));
             const auto a_entry = Entry(*a), b_entry = Entry(*b), sibling_entry = Entry(sibling);
+            // Exercise both ends of a full range with the adjacent module live.
+            for (unsigned i = 0; i < members; ++i) {
+                assert(!TestTableEntryIsNull(a_entry + i));
+                CheckRun(*donor, Pc + 8 * i, 1 + i);
+            }
             auto& page = full.back();
             page.Set(0, 19);
             const auto pc = Pc + uint64_t(capacity) * PageBytes;
@@ -1408,6 +1419,9 @@ struct AsyncBatchTest {
             assert(cold == 1);
             assert(PendingOrLive(*latest) && !Live(*latest));
             donor.reset();
+            for (unsigned i = 0; i < members; ++i)
+                assert(TestTableEntryIsNull(a_entry + i));
+            assert(!TestTableEntryIsNull(b_entry));
             other.reset();
             stage = 4;
             break;
@@ -1420,7 +1434,7 @@ struct AsyncBatchTest {
             legacy->Compiled(Pc, legacy_code.words.data());
             newcomer.reset();
             legacy.reset();
-            std::puts("Async batch: shared dispatch, cancellation, invalidation and CLOCK eviction passed");
+            std::puts("Async batch: direct entries, cancellation, invalidation and CLOCK eviction passed");
             delete this;
             emscripten_force_exit(0);
             return;

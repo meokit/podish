@@ -304,7 +304,7 @@ class BlockEmitter {
         w_.I64Const(block->inst_count());
         w_.I64Sub();
         w_.LocalGet(Nzcv);
-        w_.ReturnCall(uint32_t(member - batch_members_.begin()) + 1);
+        w_.ReturnCall(uint32_t(member - batch_members_.begin()));
         w_.End();
     }
 
@@ -1860,32 +1860,7 @@ ArmWasmBatch CompileArmWasmBatch(std::span<BasicBlock* const> candidates, Handle
             break;
         }
     }
-    // Each block has the existing four-argument handler ABI. The dispatcher
-    // reads the entry ordinal from the header immediately before FirstOp.
-    // One table slot per batch. Direct edges embed only member addresses
-    // whose lifetime is tied to this module.
-    WasmCodeEmitter dispatcher;
-    dispatcher.ResetAll(kArmHandlerParamCount);
-    std::vector<uint32_t> depths;
-    for (uint32_t i = 0; i < bodies.size(); ++i) {
-        dispatcher.Block();
-        depths.push_back(i);
-    }
-    dispatcher.Block();  // one extra label for the unreachable fallback below
-    // Innermost label is entry 0; default exits one more level.
-    dispatcher.LocalGet(Slot);
-    dispatcher.I32ConstU(sizeof(BasicBlock));
-    dispatcher.I32Sub();
-    dispatcher.I32Load(offsetof(BasicBlock, header) + offsetof(BasicBlockHeader, wasm_entry_index), 2);
-    dispatcher.BrTable(depths, static_cast<uint32_t>(bodies.size()));
-    for (uint32_t i = 0; i < bodies.size(); ++i) {
-        dispatcher.End();
-        for (uint32_t arg = 0; arg < kArmHandlerParamCount; ++arg) dispatcher.LocalGet(arg);
-        dispatcher.ReturnCall(i + 1);
-    }
-    dispatcher.End();
-    dispatcher.Unreachable();
-    result.bytes = dispatcher.BuildArmModule({}, bodies);
+    result.bytes = WasmCodeEmitter::BuildArmBatch(bodies);
     return result;
 }
 

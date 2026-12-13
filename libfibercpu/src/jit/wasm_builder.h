@@ -32,8 +32,8 @@ enum class ValType : uint8_t {
     FuncRef = 0x70,
 };
 
-enum class SectionId : uint8_t { Custom = 0, Type = 1, Import = 2, Function = 3, Export = 7, Code = 10 };
-enum class ExternalKind : uint8_t { Function = 0, Table = 1, Memory = 2 };
+enum class SectionId : uint8_t { Custom = 0, Type = 1, Import = 2, Function = 3, Export = 7, Element = 9, Code = 10 };
+enum class ExternalKind : uint8_t { Function = 0, Table = 1, Memory = 2, Global = 3 };
 enum class TypeForm : uint8_t { Function = 0x60 };
 enum class LimitsFlags : uint8_t { MinOnly = 0, SharedMinMax = 3 };
 enum class NameSubsection : uint8_t { Function = 1 };
@@ -522,11 +522,17 @@ public:
         return SerializeModule(handler, imports, debug_func_name);
     }
 
-    std::vector<uint8_t> BuildArmModule(std::string_view debug_func_name = {},
-                                        std::span<const WasmCodeEmitter> additional = {}) const {
+    std::vector<uint8_t> BuildArmModule(std::string_view debug_func_name = {}) const {
         using enum ValType;
         static constexpr std::array<ValType, kArmHandlerParamCount> handler{I32, I32, I64, I32};
-        return SerializeModule(handler, {}, debug_func_name, additional);
+        return SerializeModule(handler, {}, debug_func_name);
+    }
+
+    static std::vector<uint8_t> BuildArmBatch(std::span<const WasmCodeEmitter> bodies) {
+        using enum ValType;
+        static constexpr std::array<ValType, kArmHandlerParamCount> handler{I32, I32, I64, I32};
+        assert(!bodies.empty());
+        return bodies.front().SerializeModule(handler, {}, {}, bodies.subspan(1), true);
     }
 
 private:
@@ -557,7 +563,7 @@ private:
     std::vector<uint8_t> SerializeModule(std::span<const ValType> params,
                                          std::span<const FunctionImport> function_imports,
                                          std::string_view debug_func_name,
-                                         std::span<const WasmCodeEmitter> additional = {}) const {
+                                         std::span<const WasmCodeEmitter> additional = {}, bool batch = false) const {
         ByteBuf out;
         out.Reserve(code_.Size() + 160);
 
@@ -576,7 +582,7 @@ private:
 
         {
             ByteBuf sec;
-            sec.U32(2 + defined_func);
+            sec.U32(2 + defined_func + batch);
             WriteImport(sec, "memory", ExternalKind::Memory);
 #if defined(__EMSCRIPTEN_PTHREADS__)
             // Shared wasm32 imports require a matching shared memory type
@@ -598,6 +604,11 @@ private:
                 WriteImport(sec, function_imports[i].field, ExternalKind::Function);
                 sec.U32(kHandlerTypeIndex + 1 + i);
             }
+            if (batch) {
+                WriteImport(sec, "batchBase", ExternalKind::Global);
+                sec.Byte(static_cast<uint8_t>(ValType::I32));
+                sec.Byte(0);  // Immutable, supplied at publication.
+            }
             out.Section(SectionId::Import, sec);
         }
 
@@ -608,7 +619,19 @@ private:
             out.Section(SectionId::Function, sec);
         }
 
-        {
+        if (batch) {
+            // The owner instantiates only after checking the ticket. Install
+            // the whole batch into its reserved range without JS wrappers.
+            ByteBuf sec;
+            sec.U32(1);
+            sec.U32(0);  // Active element segment, table 0.
+            sec.Op(Opcode::GlobalGet);
+            sec.U32(0);
+            sec.Op(Opcode::End);
+            sec.U32(1 + static_cast<uint32_t>(additional.size()));
+            for (size_t i = 0; i <= additional.size(); ++i) sec.U32(defined_func + i);
+            out.Section(SectionId::Element, sec);
+        } else {
             ByteBuf sec;
             sec.U32(1);
             sec.Str("f");

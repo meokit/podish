@@ -199,7 +199,8 @@ A64_FORCE_INLINE HandlerFunc TryChainBlock(State& state, const BasicBlock*& targ
         wasm_profile.jit_linked += (target->flags & BasicBlock::FastJitFlag) != 0;
         const auto* source = state.last_block;
         if (source != target && (source->flags & target->flags & BasicBlock::WasmBatchMemberFlag)) {
-            if (source->header.entry == header.entry)
+            if (reinterpret_cast<uintptr_t>(source->header.entry) - source->header.wasm_entry_index ==
+                reinterpret_cast<uintptr_t>(header.entry) - header.wasm_entry_index)
                 ++wasm_profile.same_module;
             else if (source->executable_page == target->executable_page &&
                      ((source->start_pc() ^ target->start_pc()) & ~PageMask) == 0)

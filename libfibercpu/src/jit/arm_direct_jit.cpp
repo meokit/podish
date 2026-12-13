@@ -227,9 +227,8 @@ void CompileBrowserLane(BrowserLane& lane, BasicBlock& block, bool region, uint1
 }
 #endif
 
-// Android/browser uses page-local groups. Each logical module slot reserves
-// one dispatcher. Both reservation and
-// publication are owned by the same Wasm worker as MMU invalidation.
+// Each page-local module owns one contiguous range of handler slots.
+// Reservation, publication and invalidation happen on the same worker.
 // JS promises only hold a result; they never mutate guest state.
 constexpr uint32_t kArmWasmBatchMembers = 32;
 constexpr uint32_t kArmWasmBatchPending = 4;
@@ -382,7 +381,7 @@ public:
                 assert(block.IsValid() && (block.flags & BasicBlock::WasmBatchMemberFlag));
                 block.header.wasm_entry_index = entry;
                 block.header.chain.jit_hot_count = 0;
-                block.header.entry = reinterpret_cast<HandlerFunc>(uintptr_t(slot));
+                block.header.entry = reinterpret_cast<HandlerFunc>(uintptr_t(slot) + entry);
                 block.flags |= BasicBlock::FastJitFlag;
             }
             ++published_;
@@ -445,12 +444,12 @@ private:
             block->header.wasm_entry_index = 0;
             DetachWasmBlock(*block, block->IsValid() ? module.rearm : 0);
         }
-        // Detach every member before clearing the installed dispatcher.
+        // Detach every member before clearing the installed range.
         table_.Release(slot, &module, !module.pending);
         modules_.erase(it);
     }
 
-    WasmTablePool table_;
+    WasmTablePool table_{kArmWasmBatchMembers};
     std::unordered_map<int, std::unique_ptr<Module>> modules_;
     std::unordered_map<BasicBlock*, int> membership_;
     std::vector<int> pending_;

@@ -33,17 +33,45 @@ The current batch table evicts one cold module under pressure. An entry
 hit gives the entire module a second chance. Pending jobs are skipped.
 Parallel guest lanes use separate tables for standalone modules.
 
-Each export dispatches by a small entry ordinal stored in the otherwise
-unused 32-bit Wasm block-header padding. A br_table selects the block's
-private Wasm function. Existing exact-block register, budget, fault and
-replay semantics remain intact; this is module grouping, not a cross-block
-register-allocation/CFG optimization.
+Each batch reserves a contiguous range of 32 function-table entries.
+The Android default of 4,096 modules therefore reserves 131,072 entries
+in the owner Worker, including unused space in short batches. Parallel
+lanes keep their separate 1,024-entry single-block tables.
+
+After validating a compilation ticket the owner supplies the first table
+index as the immutable `batchBase` import. An active element segment
+installs the block functions in member order during instantiation.
+Function 0 is the first block. A guest branch can enter any member
+directly, and intra-module tail calls use the same zero-based ordinals.
+The profiler subtracts the member ordinal from its entry to recover the
+module base. Only historical ordinal-dispatch builds should use
+`summarize-browser-cpu-profile.py --grouped-jit`.
 
 Native ownership remains authoritative. Invalidation of any member
 retires the group and restores valid siblings to interpreted entries.
 Arena destruction cancels its tickets before the block backing is released.
 Cancelled compiling sources remain allocated until their terminal
 receipt; a late Module cannot publish into a reused slot.
+
+### Direct-entry Settings scroll check
+
+Two Chrome 158 runs per layout used the same managed and ANGLE binaries
+on top of `35c0d78d`, with two vCPUs, WebGPU and the Android 8k linked
+cache. Run `tests/browser/smp/android_boot.py SITE IMAGE OUT --settings
+--cpu-profile scroll --trace-stalls`. Each session measured eight drags
+after two warmups, then six more with V8 sampling.
+
+| Layout | Scroll FPS by session | Intervals over 50 ms | Sampled main vCPU ms/frame | First frame (s) | Desktop (s) |
+| --- | --- | --- | --- | --- | --- |
+| Ordinal dispatch | 25.04, 29.72 | 28, 18 | 23.99, 22.22 | 74.85, 69.42 | 141.03, 119.30 |
+| Direct entries | 28.80, 31.08 | 19, 17 | 22.04, 21.71 | 71.35, 81.52 | 135.63, 128.30 |
+
+Counting the dispatcher as JIT work, sampled main vCPU JIT time fell
+from 8.25 to 7.82 ms per submission across the two sessions. The
+second pair improved scroll FPS by 4.6%. Boot times varied and some
+boots overlapped other builds. These runs establish no startup win.
+Separately, increasing the parallel lanes to 4,096 slots yielded
+24.33 FPS in one run, so the lane capacity remains unchanged.
 
 ## Shared linear-memory control ABI
 
@@ -79,7 +107,7 @@ The compiler compiles the shared view (one local copy only if an engine
 rejects a shared BufferSource), returns a structured-cloned
 `WebAssembly.Module`, and atomically signals the shared control region
 **after** posting the receipt. Only the guest owner can instantiate and
-install the function-table entry. Native polling avoids JS calls until
+install the function-table entries. Native polling avoids JS calls until
 the received sequence changes. This is the same pin/receipt lifetime
 pattern as existing resident GPU input/output leases. The terminal, log,
 frame state, HTTP request descriptors and tunnel rings occupy bounded

@@ -25,7 +25,7 @@ std::vector<uint8_t> CompileArmWasmBlock(const aarch64::detail::BasicBlock& bloc
                                          std::string_view debug_name = {}, bool allow_self_loop = false,
                                          ArmWasmCompileStats* stats = nullptr, bool shared = false);
 
-// A single module with a body for each eligible block and one exported dispatcher.
+// Instantiation writes one table entry per member in the same order as members.
 struct ArmWasmBatch {
     std::vector<uint8_t> bytes;
     std::vector<aarch64::detail::BasicBlock*> members;

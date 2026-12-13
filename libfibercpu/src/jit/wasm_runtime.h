@@ -30,6 +30,9 @@ void ReapWasmAsync();
 
 class WasmTablePool {
 public:
+    // Capacity and eviction operate on modules. A batch reserves a fixed
+    // range of function entries, addressed by the first physical table index.
+    explicit WasmTablePool(uint32_t width = 1) : width_(width) {}
     uint32_t Size() const { return static_cast<uint32_t>(slots_.size()); }
     uint32_t LiveSlots() const { return Size() - static_cast<uint32_t>(free_slots_.size()); }
     bool Contains(uintptr_t slot) const;
@@ -67,9 +70,13 @@ private:
     std::array<uint64_t, 5> replaced_uses_{}, released_uses_{};
 #endif
 
+    void Clear(int slot);
     bool Grow(uint32_t capacity);
     void RebuildFreeSlots();
 
+    int First(uint32_t offset) const { return base_ + static_cast<int>(offset * width_); }
+    uint32_t Index(int slot) const { return static_cast<uint32_t>(slot - base_) / width_; }
+    const uint32_t width_;
     int base_ = -1;
     uint32_t eviction_cursor_ = 0;
     uint64_t next_allocation_order_ = 0;

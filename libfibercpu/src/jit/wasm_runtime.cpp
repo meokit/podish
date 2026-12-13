@@ -118,8 +118,11 @@ EM_JS(int, fiber_wasm_poll_async_js, (uint32_t ticket, int slot), {
     tickets.delete(ticket >>> 0);
     if (entry.state < 0 || entry.cancelled) return -1;
     try {
-        var inst = new WebAssembly.Instance(entry.module, {env:{memory:wasmMemory, __indirect_function_table:tbl}});
-        tbl.set(slot, inst.exports.f);
+        // Instantiation initializes the active element segment. A cancelled
+        // ticket must never reach this point, even after the range is reused.
+        new WebAssembly.Instance(entry.module, {env:{
+            memory:wasmMemory, __indirect_function_table:tbl, batchBase:slot
+        }});
         return 1;
     } catch (error) {
         console.error('[WasmJIT] async publication failed:', error);
@@ -157,11 +160,11 @@ EM_JS(uint32_t, fiber_wasm_reap_async_js, (), {
     return 0;
 });
 
-EM_JS(void, fiber_wasm_table_clear_slot_js, (int table_slot), {
+EM_JS(void, fiber_wasm_table_clear_slot_js, (int table_slot, int count), {
     var tbl = (typeof wasmTable !== 'undefined')
                   ? wasmTable
                   : (typeof __indirect_function_table !== 'undefined' ? __indirect_function_table : null);
-    if (tbl) tbl.set(table_slot, null);
+    if (tbl) for (var i = 0; i < count; ++i) tbl.set(table_slot + i, null);
 });
 
 #if FIBERCPU_AARCH64_HOT_PROFILE
@@ -283,20 +286,20 @@ void fiber_wasm_table_clear_slot(int table_slot) {
 #if FIBERCPU_AARCH64_HOT_PROFILE
     fiber_wasm_profile_clear_js(table_slot);
 #endif
-    fiber_wasm_table_clear_slot_js(table_slot);
+    fiber_wasm_table_clear_slot_js(table_slot, 1);
 }
 
 double fiber_wasm_now_ms() { return fiber_wasm_now_ms_js(); }
 
 bool WasmTablePool::Contains(uintptr_t slot) const {
-    return base_ >= 0 && slot - static_cast<uintptr_t>(base_) < Size();
+    return base_ >= 0 && slot - static_cast<uintptr_t>(base_) < Size() * width_;
 }
 
 bool WasmTablePool::Grow(uint32_t capacity) {
     if (base_ >= 0) return true;
     slots_.reserve(capacity);
     free_slots_.reserve(capacity);
-    const int base = fiber_wasm_table_pool_grow(static_cast<int>(capacity));
+    const int base = fiber_wasm_table_pool_grow(static_cast<int>(capacity * width_));
     if (base < 0) return false;
 
     slots_.resize(capacity);
@@ -307,7 +310,7 @@ bool WasmTablePool::Grow(uint32_t capacity) {
 
 void WasmTablePool::RebuildFreeSlots() {
     free_slots_.clear();
-    for (uint32_t offset = Size(); offset > 0; --offset) free_slots_.push_back(base_ + static_cast<int>(offset - 1));
+    for (uint32_t offset = Size(); offset > 0; --offset) free_slots_.push_back(First(offset - 1));
     eviction_cursor_ = 0;
     next_allocation_order_ = 0;
 }
@@ -316,7 +319,7 @@ int WasmTablePool::Acquire(uint32_t capacity, void* owner, const void* arena) {
     if (!Grow(capacity) || free_slots_.empty()) return -1;
     const int slot = free_slots_.back();
     free_slots_.pop_back();
-    slots_[slot - base_] = {owner, arena, next_allocation_order_++};
+    slots_[Index(slot)] = {owner, arena, next_allocation_order_++};
     if (arena) ++arena_counts_[arena];
     return slot;
 }
@@ -327,7 +330,7 @@ int WasmTablePool::NextVictim(const void* arena) {
         for (uint32_t scanned = 0; scanned < Size(); ++scanned) {
             const auto offset = eviction_cursor_;
             eviction_cursor_ = (offset + 1) % Size();
-            if (!slots_[offset].arena) return base_ + static_cast<int>(offset);
+            if (!slots_[offset].arena) return First(offset);
         }
         return -1;
     }
@@ -339,7 +342,7 @@ int WasmTablePool::NextVictim(const void* arena) {
         if (slot.arena == arena && (victim == Size() || slot.allocation_order < slots_[victim].allocation_order))
             victim = offset;
     }
-    return victim == Size() ? -1 : base_ + static_cast<int>(victim);
+    return victim == Size() ? -1 : First(victim);
 }
 
 int WasmTablePool::ClockVictim(const void* arena, bool (*skip)(void*)) {
@@ -348,15 +351,15 @@ int WasmTablePool::ClockVictim(const void* arena, bool (*skip)(void*)) {
         const auto offset = eviction_cursor_;
         eviction_cursor_ = (offset + 1) % Size();
         auto& slot = slots_[offset];
-        if ((!arena || slot.arena == arena) && !skip(slot.owner)) return base_ + static_cast<int>(offset);
+        if ((!arena || slot.arena == arena) && !skip(slot.owner)) return First(offset);
     }
     return -1;
 }
 
 void* WasmTablePool::ReplaceOwner(int slot, void* owner) {
     // Replacement is used by the legacy single-entry pools only.
-    assert(Contains(slot) && slots_[slot - base_].owner);
-    auto& entry = slots_[slot - base_];
+    assert(Contains(slot) && slots_[Index(slot)].owner);
+    auto& entry = slots_[Index(slot)];
 #if FIBERCPU_AARCH64_HOT_PROFILE
     ProfileRetire(entry, true);
     entry.sample_uses = 0;
@@ -365,9 +368,16 @@ void* WasmTablePool::ReplaceOwner(int slot, void* owner) {
     return std::exchange(entry.owner, owner);
 }
 
+void WasmTablePool::Clear(int slot) {
+    if (width_ == 1)
+        fiber_wasm_table_clear_slot(slot);
+    else
+        fiber_wasm_table_clear_slot_js(slot, width_);
+}
+
 bool WasmTablePool::Release(int slot, const void* expected_owner, bool clear_entries) {
-    if (!Contains(slot)) return false;
-    auto& entry = slots_[slot - base_];
+    if (!Contains(slot) || First(Index(slot)) != slot) return false;
+    auto& entry = slots_[Index(slot)];
     if (!entry.owner || entry.owner != expected_owner) return false;
 #if FIBERCPU_AARCH64_HOT_PROFILE
     ProfileRetire(entry, false);
@@ -378,7 +388,7 @@ bool WasmTablePool::Release(int slot, const void* expected_owner, bool clear_ent
         if (--found->second == 0) arena_counts_.erase(found);
     }
     entry = {};
-    if (clear_entries) fiber_wasm_table_clear_slot(slot);
+    if (clear_entries) Clear(slot);
     free_slots_.push_back(slot);
     return true;
 }
@@ -386,7 +396,7 @@ bool WasmTablePool::Release(int slot, const void* expected_owner, bool clear_ent
 void WasmTablePool::ReleaseArena(const void* arena) {
     for (uint32_t offset = 0; offset < Size(); ++offset) {
         const auto& entry = slots_[offset];
-        if (entry.owner && entry.arena == arena) Release(base_ + static_cast<int>(offset), entry.owner);
+        if (entry.owner && entry.arena == arena) Release(First(offset), entry.owner);
     }
     assert(!arena || !arena_counts_.contains(arena));
 }
@@ -395,12 +405,12 @@ void WasmTablePool::Reset(void (*detach)(void*, int, void*), void* context) {
     for (uint32_t offset = 0; offset < Size(); ++offset) {
         auto& entry = slots_[offset];
         if (!entry.owner) continue;
-        const int slot = base_ + static_cast<int>(offset);
+        const int slot = First(offset);
         detach(entry.owner, slot, context);
 #if FIBERCPU_AARCH64_HOT_PROFILE
         ProfileRetire(entry, false);
 #endif
-        fiber_wasm_table_clear_slot(slot);
+        Clear(slot);
         entry = {};
     }
     arena_counts_.clear();
@@ -413,7 +423,7 @@ unsigned UseBucket(uint64_t uses) { return uses == 0 ? 0 : uses == 1 ? 1 : uses 
 }
 void WasmTablePool::ProfileEntry(uintptr_t slot) {
     if (!Contains(slot)) return;
-    const auto offset = slot - base_;
+    const auto offset = Index(static_cast<int>(slot));
     auto& entry = slots_[offset];
     if (!entry.owner) return;
     ++entry.sample_uses;
