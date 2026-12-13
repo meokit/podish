@@ -1306,15 +1306,25 @@ public class WaitSyscallTests
             var method = typeof(SyscallManager).GetMethod(methodName, BindingFlags.NonPublic | BindingFlags.Instance);
             Assert.NotNull(method);
 
-            var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            ValueTask<int> Call() =>
+                (ValueTask<int>)method!.Invoke(SyscallManager, [Engine, a1, a2, a3, a4, a5, a6])!;
+
+            // StartOnScheduler already scheduled this task. Avoid a nested run
+            // that would release its thread binding while still inside Entry.
+            return Scheduler.IsSchedulerThread && Scheduler.CurrentTask == Task
+                ? Call()
+                : new ValueTask<int>(RunOnScheduler(Call));
+        }
+
+        private Task<T> RunOnScheduler<T>(Func<ValueTask<T>> action)
+        {
+            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             async void Entry()
             {
                 try
                 {
-                    var pending = (ValueTask<int>)method!.Invoke(SyscallManager, [Engine, a1, a2, a3, a4, a5, a6])!;
-                    var rc = await pending;
-                    tcs.TrySetResult(rc);
+                    tcs.TrySetResult(await action());
                 }
                 catch (TargetInvocationException ex) when (ex.InnerException != null)
                 {
@@ -1334,9 +1344,15 @@ public class WaitSyscallTests
             Task.Continuation = Entry;
             Scheduler.Running = true;
             Scheduler.Schedule(Task);
-            Scheduler.Run();
-            ResetSchedulerThreadBinding();
-            return new ValueTask<int>(tcs.Task);
+            try
+            {
+                Scheduler.Run();
+            }
+            finally
+            {
+                ResetSchedulerThreadBinding();
+            }
+            return tcs.Task;
         }
 
         public void MapUserPage(uint addr)
@@ -1392,38 +1408,9 @@ public class WaitSyscallTests
 
         public Task<T> StartOnScheduler<T>(Func<ValueTask<T>> action)
         {
-            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-            _ = System.Threading.Tasks.Task.Run(() =>
-            {
-                ResetSchedulerThreadBinding();
-
-                async void Entry()
-                {
-                    try
-                    {
-                        var result = await action();
-                        tcs.TrySetResult(result);
-                    }
-                    catch (Exception ex)
-                    {
-                        tcs.TrySetException(ex);
-                    }
-                    finally
-                    {
-                        Scheduler.Running = false;
-                        Scheduler.WakeUp();
-                    }
-                }
-
-                Task.Continuation = Entry;
-                Scheduler.Running = true;
-                Scheduler.Schedule(Task);
-                Scheduler.Run();
-                ResetSchedulerThreadBinding();
-            });
-
-            return tcs.Task;
+            // Publish completion only after Run has unwound. The next syscall
+            // may immediately reuse the same task and scheduler on another thread.
+            return System.Threading.Tasks.Task.Run(() => RunOnScheduler(action));
         }
 
         public Task InvokeOnSchedulerAsync(Action action)
