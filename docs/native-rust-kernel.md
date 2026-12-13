@@ -8,6 +8,8 @@ allocator. All kernel exports use the `fk_` prefix. Rebuild libfibercpu, the Rus
 and the managed assembly together. A pre-migration netstack binary lacks those
 symbols. Wasm32 excludes the Cargo dependency. Browser keeps the managed paths.
 
+See the [migration plan](native-rust-roadmap.md) for the remaining ownership changes.
+
 ## Ownership
 
 | Rust module | Native state and operations | C# responsibilities |
@@ -15,12 +17,15 @@ symbols. Wasm32 excludes the Cargo dependency. Browser keeps the managed paths.
 | [registry](../Fiberish.Kernel/src/registry.rs) | PID/TID allocation, membership, recycled slots and checkpoint high water mark | Root array, scheduler admission, process tree and reaping |
 | [task](../Fiberish.Kernel/src/task.rs) | Process, thread identity and status, credential tuples, ID transitions, limits, generation-checked wake arbitration and AArch64 identity reads | Group lists, capability and Android policy, exec and clone orchestration, continuations |
 | [scheduler](../Fiberish.Kernel/src/scheduler.rs) | Runnable FIFO, slot recycling, cohort removal, priority donation, aging, ordering and affinity assignment | Task roots, scheduler thread, CPU execution and joins |
+| [resident](../Fiberish.Kernel/src/resident.rs) | Persistent worker loop, submit, wait, shutdown and bounded local dispatch | OS thread creation, guest execution callback, owner rendezvous and fallback |
 | [lanes](../Fiberish.Kernel/src/lanes.rs) | Concurrent per-vCPU queues, local selection and affinity-aware stealing for approved futex wakes | Round admission, task roots, running a replacement slice and settling async waits |
 | [timer](../Fiberish.Kernel/src/timer.rs) | Hierarchical wheel, expiration, cancellation and deadline queries | Clock, callback lifetime and execution |
 | [signal](../Fiberish.Kernel/src/signal.rs) | Dispositions, pending queues, masks, delivery and signalfd selection | Guest frames, ptrace, signal delivery and task wake |
 | [vcpu](../Fiberish.Kernel/src/vcpu.rs) | Direct AArch64 SVC dispatch, identity results and private futex operations | Slice admission, handle lifetimes, scheduler handoff and fallback |
 | [futex](../Fiberish.Kernel/src/futex.rs) | Private/shared keyed buckets, tickets, same-slice park and resume, masked wake, two-key operations and completion FIFOs | Guest memory access, PI owner coordination, timers, delivery of wake callbacks |
-| [vma](../Fiberish.Kernel/src/vma.rs) | Shared range endpoints, ordered index, overlap windows and free region selection | File bindings, splitting and merging, page faults, backing pages, COW and JIT invalidation |
+| [vma](../Fiberish.Kernel/src/vma.rs) | Range metadata, ordered index, overlap windows, gap selection, partial unmap and subrange copies | File bindings, edit planning and attachments, merging, page faults, backing pages, COW and JIT invalidation |
+| [mount](../Fiberish.Kernel/src/mount.rs) | Namespace membership, insertion order and lookup by parent mount and dentry identity | Namespace lock, managed roots, mount attachment, references and notifications |
+| [dcache](../Fiberish.Kernel/src/dcache.rs) | Exact-byte child lookup, replacement, removal and ordered enumeration | Per-cache gate, root objects, hash-state changes and mount pins |
 | [dac](../Fiberish.Kernel/src/dac.rs) | Creation mode, DAC lookup, chmod/chown and sticky directory checks | Inode attributes, supplementary group membership and path resolution |
 | [fd](../Fiberish.Kernel/src/fd.rs) | FD allocation, reservations, duplication, replacement, CLOEXEC, fork and range close | File description lifetime, Binder slot identity, final close and driver calls |
 | [file_lock](../Fiberish.Kernel/src/file_lock.rs) | POSIX and OFD range conflicts, split/merge and flock | Owner references, cross-inode wait graph and wake callbacks |
@@ -29,9 +34,11 @@ symbols. Wasm32 excludes the Cargo dependency. Browser keeps the managed paths.
 | [event](../Fiberish.Kernel/src/event.rs) | eventfd counters, timerfd expiration and readiness | Clock conversion, timer registration and notifications |
 
 The C++ CPU/JIT and C# devices, drivers, Binder implementation, concrete
-filesystems, Linux syscall decoding and scheduler loop retain their roles.
-The Native public collection types for pending signals, signal actions and
-resource limits changed. Host code should use the snapshot/restore methods,
+filesystems, Linux syscall decoding and global scheduler admission retain their roles.
+The Native public collection types for pending signals, signal actions,
+resource limits and Dentry.Children changed. NativeDentryChildren keeps the
+FsNameMap operations and returns a snapshot for enumeration. Host code
+should use the snapshot/restore methods,
 action lookup, and TryGetResourceLimit/TrySetResourceLimit. Checkpoints carry
 logical values and identities, never an FFI address or an allocator index.
 
@@ -158,6 +165,42 @@ WAKE_OP word updates and the Rust queue transaction. PI priority donation
 and owner transfer retain their existing semantics. WAIT_REQUEUE_PI and
 CMP_REQUEUE_PI still use the existing simplified requeue behavior.
 
+## Native VFS and memory boundaries
+
+The mount namespace gate protects both the Rust index and the managed
+mount roots. A weak identity table distinguishes different dentry objects
+with identical names. The child cache uses a separate gate per directory,
+borrows the name bytes for lookup and copies them on insertion. Hash
+collisions compare the original bytes, including non-UTF-8 names. The
+index is allocated on first insertion. Enumeration copies roots under the
+gate, then releases it before consumers can call the filesystem driver.
+Compound operations such as a rename still require VFS synchronization.
+
+The VMA handle and ordered index share the same Rust allocation. A partial
+unmap computes the retained ranges, file offsets, backing page indices and
+zero bounds together. Protection and advice changes copy both sibling
+subranges before shortening the original. C# still maintains file, mapping
+and anonymous backing references, updates reverse mappings and synchronizes
+the JIT. Individual fields are atomic. A complete edit still requires
+exclusive access to the address space.
+
+## Resident worker lifetime
+
+On Native AArch64 SMP builds, each background vCPU thread enters
+`fk_worker_loop` once per scheduler run. CPU lane zero stays on the owner.
+A worker accepts one job at a time. It spins briefly when the virtual CPUs
+fit the host, then parks on a condition variable. The worker claims a job
+before invoking the managed execution callback outside the lock. It publishes
+completion with release ordering. The owner acquires completion before
+reading the results or reusing the slice. Stop cancels unclaimed work and
+lets an active callback finish. Shutdown joins every thread before freeing
+its callback token. No Rust worker retains a guest pointer between jobs.
+
+The owner still chooses primary tasks and joins each cohort. Managed
+callbacks capture exceptions for rethrow after the join. The process-start
+switch `FIBERISH_DISABLE_RESIDENT_VCPU=1` selects the managed worker loop
+and the previous single replacement limit for paired measurements.
+
 ## Local dispatch of parked tasks
 
 The global FIFO remains single-writer. During a Native AArch64 SMP round,
@@ -180,7 +223,9 @@ must also wait for the owner.
 
 A worker claiming a futex ticket under the bucket lock also publishes its
 approved slot to the preferred eligible CPU queue. At the end of its
-ordinary slice each worker may take one task, preferring the highest rank
+ordinary slice Rust may take up to eight tasks per lane. It stops on an
+empty queue, urgent ingress, callback failure or a replacement requiring
+owner service. Each selection prefers the highest rank
 and then local work. A worker can steal only within the task's CPU mask.
 It locks candidate queues in ascending CPU order and releases them before
 running guest code. Each slot can run once. The replacement uses the
@@ -216,7 +261,7 @@ The runner also accepts a managed Podish.Cli.dll. The first guest exercises
 thread identity, signal delivery, pipe duplication, epoll, eventfd, timerfd,
 mprotect, fork, COW, wait and resource limit isolation in one process tree.
 The second guest checks masked waits, CMP_REQUEUE, WAKE_OP and cross-process
-shared mapping identity after fork. Nine stress cases then cover futex,
+shared mapping identity after fork. Ten stress cases then cover futex,
 first-touch faults, FD operations, clocks and identity reads.
 
 For a dispatch microbenchmark, build `tests/aarch64/smp-syscall-stress.c` with
@@ -246,3 +291,29 @@ interval in `wake-ack-ns`, including clock reads, retries and scheduling.
 The separate elapsed time includes the sleeps. The expected checksum is
 5,050. Use the median of repeated paired runs. Compare the default,
 `queued` and `handoff` modes separately to check short-wait regressions.
+
+For a fan-out measurement, run `smp-futex-stress 100 batch` with four
+vCPUs. Eleven receivers alternate two futex keys so a retry cannot wake the
+same receiver twice in one iteration. The guest checks each receiver's
+payload and checksum. The reported `batch-ack-ns` covers wake retries and
+the last acknowledgement, excluding the 4 ms pre-wake sleep. The pinned
+scheduler tests separately assert the eight-task limit and owner fallback.
+
+### Resident worker comparison
+
+An osx-arm64 NativeAOT run at d303e245 used four vCPUs with region JIT.
+The numbers below are medians of nine paired runs after one warmup per
+variant, alternating launch order. Both variants include the same VFS and
+VMA changes. The switch varies both the worker loop and the replacement
+limit, so this measurement cannot attribute a change to either alone.
+
+| Guest workload | Managed loop, one replacement | Resident loop, up to eight |
+| --- | ---: | ---: |
+| 100 batches of 11 receivers, mean wake to last acknowledgement | 59.662 µs | 33.731 µs |
+| 100 parked waits, mean wake to acknowledgement | 10.350 µs | 10.177 µs |
+| 10,000 default iterations, elapsed | 17.197 ms | 17.215 ms |
+| 10,000 bidirectional handoffs, elapsed | 59.538 ms | 53.967 ms |
+| 10,000 queued iterations, elapsed | 50.704 ms | 50.219 ms |
+
+These are single-host observations. They do not measure GC pauses, memory
+use, filesystem performance or the cost of VMA property access.

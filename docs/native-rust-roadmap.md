@@ -1,0 +1,51 @@
+# Native Rust kernel migration plan
+
+[Current ownership and reproduction steps](native-rust-kernel.md)
+
+The target is a Native Rust scheduler, generic VFS and memory manager. Keep
+concrete filesystem implementations, devices and drivers in C#. The C++
+execution engine, JIT and low-level MMU primitives remain consumers of kernel
+decisions. Browser keeps its managed implementation during this migration.
+
+## Delivery sequence
+
+Each row can proceed in parallel across columns. Require the previous row's
+interfaces and lifetime tests before allowing a worker to mutate the newly
+migrated state directly. The first row describes the current milestone.
+
+| Batch | Scheduling | Generic VFS | Memory management |
+| --- | --- | --- | --- |
+| 1 | Resident Rust worker loop, bounded per-CPU dispatch of approved futex sleepers, owner reconciliation | Mount namespace membership and lookup, byte-keyed dentry child index | VMA scalar metadata, partial unmap, subrange copy for protection and advice |
+| 2 | Give worker queues generation-checked leases on ordinary runnable tasks. Keep expiry, urgent stop and an owner rendezvous for unsafe work | Move dentry and inode identities, positive and negative cache lifetime, rename, invalidation and mount pins into Rust | Plan split, merge, grow, remap, protection and advice as address-space edits. Validate before updating attachments, account limits and publish a mapping generation |
+| 3 | Replace per-slice managed callbacks for eligible tasks with a Rust to CPU execution interface. Return structured service requests for fallback | Implement component walking, symlinks, dot-dot and mount crossing, creation and permission policy, dirfd and namespace boundaries | Own anonymous objects, physical page allocation and refcounts, reverse mappings, pinning, reclamation and fault publication |
+| 4 | Route asynchronous driver and pager completions to Rust by request ID, with cancellation and exactly-once delivery | Own open file descriptions, offsets, generic I/O, descriptor lifetime, locks, poll and final close. Route concrete operations to C# | Own shared backing, page cache, dirty tracking and writeback. Handle fork, COW, file faults and truncation with VFS backing IDs |
+| 5 | Quiesce queues and replay pending work across signal, exit, exec and checkpoint boundaries | Finish VFS syscall translation and checkpoint reconstruction, remove duplicate Native host policy | Finish memory syscall translation, JIT invalidation coordination, accounting and checkpoint reconstruction. Remove duplicate Native host state |
+
+## Interface and completion criteria
+
+- Use per-runtime handle tables with generations for long-lived cross-language
+  references. Reserve IDs before publishing an operation. Retire them only
+  after all readers and outstanding completions release their references.
+  Persist logical objects, byte names and relationships in checkpoints.
+- Rust owns generic policy and authoritative state. The driver interface
+  carries a filesystem or device ID, operation, arguments, buffer lease and
+  request ID. A C# implementation can return a result, an errno or a pending
+  request. Release metadata locks before calling drivers. Revalidate parent,
+  mount and address-space generations after a blocking operation.
+- A mapping edit must validate all ranges and backing references before
+  publication. Stop affected engines for destructive edits until page pins,
+  TLB invalidation and translated-block invalidation have a tested protocol.
+  A driver mapping stays pinned until every fragment and pending I/O releases it.
+- Test each batch with default test parallelism and runtime-local fixtures.
+  Include affinity, urgent work, shutdown, FD reuse, byte-name collisions,
+  rename across mount boundaries, simultaneous faults, fork/COW, unmap during
+  I/O and checkpoint round trips as the corresponding owners move.
+- Run Rust tests and Clippy, the three Native .NET configurations and the
+  NativeAOT guest suite on 1, 2 and 4 vCPUs. Compare identical binaries with
+  opt-outs where available. Record wake latency, throughput, allocation and
+  RSS separately. Investigate regressions before expanding admission.
+- Completion requires a Native guest to schedule, resolve paths, open and
+  map files, fault, fork, unmap, close and restore with all generic decisions
+  in Rust. C# may retain driver objects, host integration and ABI marshalling.
+  Moving a collection or individual scalar fields alone leaves the owning
+  subsystem in progress.
