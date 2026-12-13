@@ -14,13 +14,14 @@ public partial class SyscallManager
         out long result)
     {
         result = 0;
-        const uint getFdFlags = 1, setFdFlags = 2, getStatus = 3, setStatus = 4;
+        const uint dupFd = 0, getFdFlags = 1, setFdFlags = 2, getStatus = 3, setStatus = 4, dupFdCloexec = 1030;
         var command = (uint)args[1];
         if (operation == X86SyscallNumbers.fcntl)
         {
-            if (command is < getFdFlags or > setStatus) return false;
+            if (command is > setStatus and not dupFdCloexec) return false;
         }
-        else if (operation is not (X86SyscallNumbers.lseek or X86SyscallNumbers.read or X86SyscallNumbers.write or
+        else if (operation is not (X86SyscallNumbers.dup or X86SyscallNumbers.close or
+                     X86SyscallNumbers.lseek or X86SyscallNumbers.read or X86SyscallNumbers.write or
                      X86SyscallNumbers.pread or X86SyscallNumbers.pwrite))
             return false;
 
@@ -28,6 +29,21 @@ public partial class SyscallManager
         // quiescent. Descriptor lookup and CLOEXEC use the table's published snapshot.
         if (engine.Owner is not FiberTask task || !_taskFdTables.TryGetValue(task, out var table)) return false;
         var fd = unchecked((int)args[0]);
+        if (operation == X86SyscallNumbers.close)
+        {
+            if (!table.TryCloseDuplicate(fd)) return false;
+            ParallelSyscallDispatching?.Invoke(engine, operation);
+            return true;
+        }
+        if (operation == X86SyscallNumbers.dup ||
+            (operation == X86SyscallNumbers.fcntl && command is dupFd or dupFdCloexec))
+        {
+            var fcntl = operation == X86SyscallNumbers.fcntl;
+            ParallelSyscallDispatching?.Invoke(engine, operation);
+            result = table.Duplicate(fd, fcntl ? unchecked((int)args[2]) : 0, GetNoFileLimit(task.Process),
+                fcntl && command == dupFdCloexec);
+            return true;
+        }
         if (operation == X86SyscallNumbers.fcntl)
         {
             if (command == getFdFlags)
@@ -129,7 +145,7 @@ public partial class SyscallManager
         }
         finally
         {
-            // The owner cannot remove its descriptor reference until this worker returns.
+            // Worker closes always leave a sibling descriptor in the table.
             file.Close();
         }
     }

@@ -14,6 +14,105 @@ public class ParallelFileSyscallTests
         LinuxConstants.CLONE_SIGHAND | LinuxConstants.CLONE_THREAD | LinuxConstants.CLONE_FILES);
 
     [Fact]
+    public async Task ConcurrentDupAndCloseKeepOneOwnedReferenceAndSeparateDescriptorFlags()
+    {
+        using var env = CreateEnvironment();
+        var fd = (ulong)OpenMemfd(env);
+        var file = env.Sm.GetFD((int)fd, env.Task)!;
+        var peer = await env.Task.Clone(SharedThread, 0, 0, 0, 0);
+        using var peerEngine = peer.CPU;
+        peer.Status = FiberTaskStatus.Running;
+        var closed = 0;
+        file.FinalClosing += () => Interlocked.Increment(ref closed);
+
+        void Exercise(FiberTask task, bool cloexec)
+        {
+            for (var iteration = 0; iteration < 1000; iteration++)
+            {
+                var copy = cloexec ? RunWorker(task, 25, fd, 1030, 0) : RunWorker(task, 23, fd);
+                Assert.True(copy >= 0 && copy != (long)fd);
+                Assert.Same(file, env.Sm.GetFD((int)copy, task));
+                Assert.Equal(cloexec ? 1 : 0, RunWorker(task, 25, (ulong)copy, 1));
+                Assert.Equal(0, RunWorker(task, 57, (ulong)copy));
+            }
+        }
+
+        await Task.WhenAll(Task.Run(() => Exercise(env.Task, false)), Task.Run(() => Exercise(peer, true)));
+        Assert.Equal(0, closed);
+        SetRegisters(env.Engine, 57, fd);
+        Assert.False(env.Sm.TryHandleParallelSyscall(env.Engine, env.Task));
+        Assert.Equal(0, RunOwner(env.Task, 57, fd));
+        Assert.Equal(1, closed);
+    }
+
+    [Fact]
+    public async Task RacingClosesOfMutualDuplicatesLeaveFinalCloseToOwner()
+    {
+        using var env = CreateEnvironment();
+        var fd = (ulong)OpenMemfd(env);
+        var file = env.Sm.GetFD((int)fd, env.Task)!;
+        var copy = (ulong)RunWorker(env.Task, 23, fd);
+        // dup3 back onto the original makes each slot the other's source.
+        Assert.Equal((long)fd, RunOwner(env.Task, 24, copy, fd, 0));
+        var peer = await env.Task.Clone(SharedThread, 0, 0, 0, 0);
+        using var peerEngine = peer.CPU;
+        peer.Status = FiberTaskStatus.Running;
+        SetRegisters(env.Engine, 57, fd);
+        SetRegisters(peerEngine, 57, copy);
+        var handled = await Task.WhenAll(
+            Task.Run(() => env.Sm.TryHandleParallelSyscall(env.Engine, env.Task)),
+            Task.Run(() => env.Sm.TryHandleParallelSyscall(peerEngine, peer)));
+
+        Assert.NotEqual(handled[0], handled[1]);
+        Assert.False(file.IsClosed);
+        var remaining = handled[0] ? copy : fd;
+        Assert.Same(file, env.Sm.GetFD((int)remaining, env.Task));
+        Assert.Equal(0, RunOwner(env.Task, 57, remaining));
+        Assert.True(file.IsClosed);
+    }
+
+    [Fact]
+    public void ReusedSourceAndLockedInodeLeaveCloseToOwner()
+    {
+        using var env = CreateEnvironment();
+        var fd = (ulong)OpenMemfd(env);
+        var file = env.Sm.GetFD((int)fd, env.Task)!;
+        var copy = (ulong)RunWorker(env.Task, 25, fd, 0, 40);
+        Assert.Equal(40UL, copy);
+        Assert.Equal(0, RunOwner(env.Task, 57, fd));
+        Assert.Equal(fd, (ulong)OpenMemfd(env));
+        SetRegisters(env.Engine, 57, copy);
+        Assert.False(env.Sm.TryHandleParallelSyscall(env.Engine, env.Task));
+        Assert.Equal(copy, env.Engine.ReadArmRegister(0));
+        Assert.Same(file, env.Sm.GetFD((int)copy, env.Task));
+        Assert.Equal(0, RunOwner(env.Task, 57, copy));
+        Assert.True(file.IsClosed);
+
+        var locked = env.Sm.GetFD((int)fd, env.Task)!;
+        locked.OpenedInode!.GetOrCreateFileLockState();
+        copy = (ulong)RunWorker(env.Task, 23, fd);
+        SetRegisters(env.Engine, 57, copy);
+        Assert.False(env.Sm.TryHandleParallelSyscall(env.Engine, env.Task));
+        Assert.Same(locked, env.Sm.GetFD((int)copy, env.Task));
+        Assert.Equal(0, RunOwner(env.Task, 57, copy));
+    }
+
+    [Fact]
+    public void ParallelDupHonorsDescriptorLimitAndRejectsBadArguments()
+    {
+        using var env = CreateEnvironment();
+        var fd = (ulong)OpenMemfd(env);
+        Assert.True(env.Process.TrySetResourceLimit(LinuxConstants.RLIMIT_NOFILE, new ResourceLimit(fd + 1, fd + 1)));
+        Assert.Equal(-(long)Errno.EBADF, RunWorker(env.Task, 23, 12345));
+        Assert.Equal(-(long)Errno.EINVAL, RunWorker(env.Task, 25, fd, 0, ulong.MaxValue));
+        Assert.Equal(-(long)Errno.EINVAL, RunWorker(env.Task, 25, fd, 1030, fd + 1));
+        Assert.Equal(-(long)Errno.EMFILE, RunWorker(env.Task, 23, fd));
+        var file = env.Sm.GetFD((int)fd, env.Task)!;
+        Assert.Equal(0, RunOwner(env.Task, 57, fd));
+        Assert.True(file.IsClosed);
+    }
+
+    [Fact]
     public async Task SharedHighDescriptorsSurviveCloseReuseAndCloseRangeUnshare()
     {
         using var env = CreateEnvironment();

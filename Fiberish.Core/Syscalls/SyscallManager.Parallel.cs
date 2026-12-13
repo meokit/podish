@@ -1,4 +1,5 @@
 #if FIBER_AARCH64_SMP
+using Fiberish.Auth.Permission;
 using Fiberish.Core;
 using Fiberish.Native;
 
@@ -12,7 +13,7 @@ public partial class SyscallManager
     // false must leave registers, guest buffers and kernel objects untouched.
     internal bool TryHandleParallelSyscall(Engine engine, FiberTask task)
     {
-        if (task.SeccompFilters != null || Strace || task.Ptrace != null || task.IsRetiring || task.PendingSyscall != null ||
+        if (Strace || task.Ptrace != null || task.IsRetiring || task.PendingSyscall != null ||
             task.Status != FiberTaskStatus.Running ||
             ((task.PendingSignals | task.Process.PendingProcessSignals) & ~task.SignalMask) != 0)
             return false;
@@ -28,9 +29,19 @@ public partial class SyscallManager
         long result;
         try
         {
+            // Only pure reads and descriptor operations are eligible under a
+            // filter. Evaluate the immutable chain against the original ABI
+            // before dispatch. Logging, traps and errors stay on the owner.
+            var read = CanDispatchParallelRead(engine, operation, args);
+            if (task.SeccompFilters is { } filters &&
+                ((!read && operation is not (X86SyscallNumbers.dup or X86SyscallNumbers.close or X86SyscallNumbers.fcntl)) ||
+                 filters.Evaluate(number, SeccompFilter.AuditArchAarch64, engine.InstructionPointer, args)
+                     != SeccompFilter.Allow))
+                return false;
+
             if (!ValidateAArch64SyscallArguments(args, sizes))
                 result = -(int)Errno.EINVAL;
-            else if (CanDispatchParallelRead(engine, operation, args))
+            else if (read)
                 result = DispatchParallelRead(engine, number, operation, args);
             else if (operation == X86SyscallNumbers.readlinkat)
             {

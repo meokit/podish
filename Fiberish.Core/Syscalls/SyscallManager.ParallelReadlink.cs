@@ -31,8 +31,8 @@ public partial class SyscallManager
             var dirfd = unchecked((int)args[0]);
             if (path[0] != '/' && dirfd != unchecked((int)LinuxConstants.AT_FDCWD))
             {
-                // Descriptor lifetime changes run after this round. Borrow the
-                // published slot; GetTaskFdTable could create a missing table.
+                // Only the owner can drop the last descriptor for a file.
+                // Borrow the published file for the remainder of this round.
                 if (!_taskFdTables.TryGetValue(task, out var table)) return false;
                 var directory = table.GetFile(dirfd);
                 if (directory == null)

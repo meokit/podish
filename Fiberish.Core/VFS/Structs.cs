@@ -1908,6 +1908,11 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
     internal FileLockState? GetCheckpointFileLocks() => GetLockTargetInode().GetFileLockState(false);
 
+#if FIBER_AARCH64_SMP
+    // Lock installation is owner-only while guest lanes are quiescent.
+    internal bool HasFileLockState => GetLockTargetInode().GetFileLockState(false) != null;
+#endif
+
     public void ReleasePosixLocks(Process ownerProcess)
     {
         GetLockTargetInode().GetFileLockState(false)?.ReleasePosixLocks(ownerProcess);

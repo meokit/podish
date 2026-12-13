@@ -10,7 +10,9 @@ public partial class SyscallManager
 {
     internal sealed class SharedFdTable
     {
-        private readonly record struct Slot(LinuxFile File, bool CloseOnExec, object Identity);
+        // DuplicateOf is a hint, never a reference. The source fd may have
+        // been closed and reused since this slot was installed.
+        private readonly record struct Slot(LinuxFile File, bool CloseOnExec, object Identity, int DuplicateOf = -1);
 
         private readonly Lock _writers = new();
         private ImmutableDictionary<int, Slot> _slots = ImmutableDictionary<int, Slot>.Empty;
@@ -105,6 +107,49 @@ public partial class SyscallManager
             }
         }
 
+        public int Duplicate(int source, int minFd, ulong limit, bool closeOnExec)
+        {
+            // Serialize lookup, allocation and publication only with writers
+            // of this CLONE_FILES table. Other tables and readers stay independent.
+            lock (_writers)
+            {
+                if (!_slots.TryGetValue(source, out var slot)) return -(int)Errno.EBADF;
+                if (minFd < 0 || (ulong)minFd >= limit) return -(int)Errno.EINVAL;
+                var fd = FindFree(minFd, limit);
+                if (fd < 0) return fd;
+                var next = _slots.Add(fd, new Slot(slot.File, closeOnExec, new object(), source));
+                if (!slot.File.TryGet()) return -(int)Errno.EBADF;
+                Publish(next);
+                return fd;
+            }
+        }
+
+        public bool TryCloseDuplicate(int fd)
+        {
+            // Do not run a backend lock lookup under the fd table lock.
+            // FUSE flushes and POSIX locks have per-close side effects even
+            // when the open file description still has another reference.
+            if (!Snapshot.TryGetValue(fd, out var slot) || slot.DuplicateOf < 0 ||
+                slot.File.GetType() != typeof(LinuxFile) ||
+                slot.File.OpenedInode is not { } inode || inode is FuseInode || inode.HasFileLockState)
+                return false;
+
+            lock (_writers)
+            {
+                if (!_slots.TryGetValue(fd, out var current) || current.DuplicateOf < 0 ||
+                    !ReferenceEquals(current.File, slot.File) || current.DuplicateOf == fd ||
+                    !_slots.TryGetValue(current.DuplicateOf, out var source) ||
+                    !ReferenceEquals(source.File, current.File))
+                    return false;
+
+                // Keep the proven sibling alive until the decrement. Pins
+                // alone would not prove that a worker cannot run CloseFinal.
+                Publish(_slots.Remove(fd));
+                current.File.Close();
+                return true;
+            }
+        }
+
         public int Reserve(ulong limit)
         {
             lock (_writers)
@@ -159,7 +204,7 @@ public partial class SyscallManager
                 if (_reserved?.Contains(target) == true) return -(int)Errno.EBUSY;
 
                 _slots.TryGetValue(target, out var previous);
-                var next = _slots.SetItem(target, sourceSlot with { CloseOnExec = closeOnExec, Identity = new object() });
+                var next = _slots.SetItem(target, new Slot(sourceSlot.File, closeOnExec, new object(), source));
                 sourceSlot.File.Get();
                 Publish(next);
                 retired = previous.File;

@@ -387,6 +387,10 @@ public partial class SyscallManager
         return PathWalker.PathWalkForCreate(path, startAt);
     }
 
+    private static ulong GetNoFileLimit(Process? process) =>
+        process != null && process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var limit)
+            ? limit.Soft : ulong.MaxValue;
+
     // Transfers one owned file reference to the fd table, or releases it on failure.
     // Borrowed references (dup) must acquire their own reference before calling this method.
     public int AllocFD(LinuxFile linuxFile, int minFd = 0, bool? closeOnExec = null, FiberTask? task = null)
@@ -397,10 +401,7 @@ public partial class SyscallManager
             return -(int)Errno.EINVAL;
         }
 
-        ulong nofileLimit = ulong.MaxValue;
-        var proc = (task ?? CurrentTask)?.Process;
-        if (proc != null && proc.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var limit))
-            nofileLimit = limit.Soft;
+        var nofileLimit = GetNoFileLimit((task ?? CurrentTask)?.Process);
 
         var table = task == null ? CurrentFdTable : GetTaskFdTable(task);
 #if FIBER_AARCH64_SMP
@@ -444,11 +445,7 @@ public partial class SyscallManager
 
     public int DupFD(LinuxFile linuxFile, int minFd = 0, bool closeOnExec = false)
     {
-        if (minFd < 0)
-            return -(int)Errno.EINVAL;
-        var proc = CurrentTask?.Process ?? CurrentProcess;
-        if (proc != null && proc.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var limit) &&
-            (ulong)minFd >= limit.Soft)
+        if (minFd < 0 || (ulong)minFd >= GetNoFileLimit(CurrentProcess))
             return -(int)Errno.EINVAL;
 
 #if FIBER_AARCH64_SMP
@@ -462,10 +459,7 @@ public partial class SyscallManager
     public int DupFD(int oldFd, int minFd = 0, bool closeOnExec = false)
     {
 #if FIBER_AARCH64_SMP
-        var file = CurrentFdTable.PinFile(oldFd);
-        if (file == null) return -(int)Errno.EBADF;
-        try { return DupFD(file, minFd, closeOnExec); }
-        finally { file.Close(); }
+        return CurrentFdTable.Duplicate(oldFd, minFd, GetNoFileLimit(CurrentProcess), closeOnExec);
 #else
         var file = GetFD(oldFd);
         if (file == null) return -(int)Errno.EBADF;

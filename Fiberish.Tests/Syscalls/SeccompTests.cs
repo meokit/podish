@@ -13,6 +13,57 @@ public sealed class SeccompTests
     private const uint Allow = 0x7fff0000;
     private const uint ErrnoAction = 0x00050000;
 
+#if FIBER_AARCH64_SMP
+    [Fact]
+    public void ParallelWorkerRequiresAllowFromEntireChainBeforeReadOrDescriptorMutation()
+    {
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.Scheduler.RegisterProcess(env.Process);
+        env.Scheduler.RegisterTask(env.Task);
+        env.Sm.RegisterTaskFileDescriptors(env.Task);
+        env.Task.Status = FiberTaskStatus.Running;
+        env.PutString(0x10000, "filtered");
+        var fd = Invoke(env.Engine, 279, 0x10000, 0);
+        Assert.True(fd >= 0);
+        Assert.Equal(0, Invoke(env.Engine, 167, LinuxConstants.PR_SET_NO_NEW_PRIVS, 1));
+        // Reject close and clock_gettime(CLOCK_MONOTONIC) only.
+        // A later ALLOW must not override either restriction.
+        WriteProgram(env, (0x20, 0, 0, 0), (0x15, 3, 0, 57), (0x15, 0, 3, 113),
+            (0x20, 0, 0, 16), (0x15, 0, 1, 1),
+            (0x06, 0, 0, ErrnoAction | (uint)Errno.EPERM), (0x06, 0, 0, Allow));
+        Assert.Equal(0, Invoke(env.Engine, 277, 1, 0, 0x10000));
+        WriteProgram(env, (0x06, 0, 0, Allow));
+        Assert.Equal(0, Invoke(env.Engine, 277, 1, 0, 0x10000));
+
+        SetRegisters(env.Engine, 172, []);
+        Assert.True(env.Sm.TryHandleParallelSyscall(env.Engine, env.Task));
+        Assert.Equal((ulong)env.Process.TGID, env.Engine.ReturnValue);
+        SetRegisters(env.Engine, 23, [(ulong)fd]);
+        Assert.True(env.Sm.TryHandleParallelSyscall(env.Engine, env.Task));
+        var copy = env.Engine.ReturnValue;
+        Assert.InRange(copy, 0UL, (ulong)int.MaxValue);
+        Assert.NotEqual((ulong)fd, copy);
+        SetRegisters(env.Engine, 57, [copy]);
+        Assert.False(env.Sm.TryHandleParallelSyscall(env.Engine, env.Task));
+        Assert.Equal(copy, env.Engine.ReadArmRegister(0));
+        Assert.Equal(-(int)Errno.EPERM, Invoke(env.Engine, 57, copy));
+        Assert.Same(env.Sm.GetFD((int)fd, env.Task), env.Sm.GetFD((int)copy, env.Task));
+
+        var sentinel = Enumerable.Repeat((byte)0x5a, 16).ToArray();
+        Assert.True(env.Engine.CopyToUser(0x12000, sentinel));
+        SetRegisters(env.Engine, 113, [1, 0x12000]);
+        Assert.False(env.Sm.TryHandleParallelSyscall(env.Engine, env.Task));
+        var actual = new byte[16];
+        Assert.True(env.Engine.CopyFromUser(0x12000, actual));
+        Assert.Equal(sentinel, actual);
+        SetRegisters(env.Engine, 113, [0, 0x12000]);
+        Assert.True(env.Sm.TryHandleParallelSyscall(env.Engine, env.Task));
+        Assert.Equal(0UL, env.Engine.ReturnValue);
+        Assert.True(env.Engine.CopyFromUser(0x12000, actual));
+        Assert.NotEqual(sentinel, actual);
+    }
+#endif
+
     public static IEnumerable<object[]> Architectures()
     {
 #if FIBER_GUEST_AARCH64
