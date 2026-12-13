@@ -47,6 +47,24 @@ public sealed class SilkFsLifetimeTests
     }
 
     [Fact]
+    public void LastProcessExitWritesBackSharedMappingBeforeClosingSilkMetadata()
+    {
+        using var env = new Fiberish.Tests.VFS.MappedFileBackendTestEnvironment("silkfs", 4096, buffered: true);
+        using var scheduler = new KernelScheduler();
+        var process = new Fiberish.Core.Process(100, env.Memory, env.Syscalls);
+        var task = new FiberTask(100, process, env.Engine, scheduler);
+        env.Engine.Owner = task;
+        scheduler.RegisterProcess(process);
+        var sb = Assert.IsType<SilkSuperBlock>(env.Inode.SuperBlock);
+        env.Map();
+        env.CloseFile();
+        Assert.True(env.Engine.CopyToUser(Fiberish.Tests.VFS.MappedFileBackendTestEnvironment.Address, new byte[] { 42 }));
+        SyscallManager.FinalizeProcessExit(task, 0, false, 0, false);
+        Assert.True(GetMetadataSessionDisposed(sb));
+        Assert.Equal(42, File.ReadAllBytes(env.BackingPath)[0]);
+    }
+
+    [Fact]
     public void SyscallsClose_ReleasesSilkSuperBlockAndMetadataSession()
     {
         var root = TestWorkspace.CreateUniqueDirectory("silkfs-close-");

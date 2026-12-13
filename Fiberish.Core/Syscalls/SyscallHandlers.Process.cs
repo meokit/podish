@@ -615,12 +615,22 @@ public partial class SyscallManager
 
         CancelExitedProcessTimers(task.Process);
         sm.ReleasePosixLocksForProcess(task.Process);
-        sm.Close();
-        ProcFsManager.OnProcessExit(sm, task.Process.TGID);
-        sm.SysVSem.OnProcessExit(task.Process);
-        if (task.Process.Mem.GetSharedRefCount() == 1)
-            sm.SysVShm.OnProcessExit(task.Process.TGID, sm.Mem, task.CPU, task.Process);
-        MarkProcessExitAndReparent(task, exitStatus, exitedBySignal, termSignal, coreDumped);
+        // Closing the last descriptor table may also drop the last namespace
+        // reference. Shared mappings still need the filesystem for exit writeback.
+        var mounts = sm.MountNamespace.Share();
+        try
+        {
+            sm.Close();
+            ProcFsManager.OnProcessExit(sm, task.Process.TGID);
+            sm.SysVSem.OnProcessExit(task.Process);
+            if (task.Process.Mem.GetSharedRefCount() == 1)
+                sm.SysVShm.OnProcessExit(task.Process.TGID, sm.Mem, task.CPU, task.Process);
+            MarkProcessExitAndReparent(task, exitStatus, exitedBySignal, termSignal, coreDumped);
+        }
+        finally
+        {
+            mounts.Put();
+        }
 
         if (task.Process.PtraceExit == null)
             NotifyParentOfProcessExit(task);

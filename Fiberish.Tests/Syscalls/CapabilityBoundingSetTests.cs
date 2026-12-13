@@ -114,6 +114,15 @@ public class CapabilityBoundingSetTests
     }
 
     [Fact]
+    public void AndroidInit_CannotGrantSchedulingOutsideBoundingSet()
+    {
+        using var env = new SyscallTestEnv();
+        env.Process.DropBoundingCapability(Process.CapabilitySysNice);
+        CredentialService.InitializeCredentials(env.Process, 0, 0, null, androidServices: true);
+        Assert.False(env.Process.HasEffectiveCapability(Process.CapabilitySysNice));
+    }
+
+    [Fact]
     public void AndroidInit_CanDropBoundingCapabilitiesAfterGroupChange()
     {
         using var env = new SyscallTestEnv();
@@ -122,6 +131,7 @@ public class CapabilityBoundingSetTests
         Assert.Equal(0, env.Invoke("SysPrctl", LinuxConstants.PR_CAPBSET_DROP, Process.CapabilitySetPcap));
         Assert.True(env.Process.HasEffectiveCapability(Process.CapabilitySetPcap));
         Assert.True(env.Process.HasEffectiveCapability(Process.CapabilityBlockSuspend));
+        Assert.True(env.Process.HasEffectiveCapability(Process.CapabilitySysNice));
         Assert.Equal(0, env.Invoke("SysSetUid", 1000));
         Assert.All(env.Process.CapPermitted, word => Assert.Equal(0U, word));
         Assert.All(env.Process.CapEffective, word => Assert.Equal(0U, word));

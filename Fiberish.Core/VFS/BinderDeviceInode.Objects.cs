@@ -30,6 +30,7 @@ internal sealed partial class BinderDeviceInode
         internal readonly HashSet<HandleReference> References = new();
         internal readonly Queue<Message> Deferred = new();
         internal long StrongCount;
+        internal int TargetBuffers;
         internal long WeakCount;
         internal bool StrongNotified;
         internal bool WeakNotified;
@@ -116,7 +117,7 @@ internal sealed partial class BinderDeviceInode
     private static void RefreshNodeNotifications(BinderNode node, BinderThread? originatingThread = null)
     {
         if (node.Owner.Closed || node.Pointer == 0) return;
-        var hasStrong = node.StrongCount != 0;
+        var hasStrong = node.StrongCount != 0 || node.TargetBuffers != 0;
         var hasWeak = hasStrong || node.WeakCount != 0;
         if (hasWeak && !node.WeakNotified)
         {

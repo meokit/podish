@@ -69,7 +69,40 @@ for current limitations and actual Bionic probes.
 The [generated GLES bridge](generated-gles-bridge.md) preserves the
 Native ANGLE and browser WebGPU paths, including their platform adapters.
 
+### Android service startup
+
+Native ReDroid sessions without a Bluetooth HAL disable Bluetooth and BLE
+feature declarations in the merged permissions index. The Bluetooth APEX
+remains available for the Android boot class path.
+
+During emulated boot, SystemUI service initialization can exceed Android
+13's 20-second foreground service timeout. Podish Native Android boots
+apply a minimum `ro.hw_timeout_multiplier` of 4 to the session's merged
+`/system/build.prop`, giving that watchdog at least 80 seconds. The Android
+property also scales the default input dispatch timeout from 5 to at least
+20 seconds. The image files and persistent
+data volume remain unchanged by this override. Browser continues to use
+`browserHwTimeoutMultiplier` with a default of 5. A blocked service can
+still trigger an ANR.
+
 ### Wayland presentation
+
+The Android HWC1 adapter returns the preceding frame's retire fence to
+SurfaceFlinger. When all eight Wayland buffer slots or all presentation
+feedback slots are busy, the HWC waits for the reader to release a slot
+before submitting the replacement. Skipping this submission can leave
+SurfaceFlinger waiting for a frame that only it can produce. The wait
+releases the connection mutex and uses a two-second monotonic deadline.
+If the reader stalls, disconnecting lets the host retire the last buffer
+after GPU use ends. The direct Vulkan probes retain their nonblocking
+slot allocation.
+
+Test frame and feedback slot exhaustion, disconnect and timeout on the host.
+
+```sh
+cc -std=gnu11 -Wall -Wextra -Werror -pthread -Itests/android/stubs tests/android/hwc-backpressure.c -o /tmp/hwc-test
+/tmp/hwc-test
+```
 
 The experimental direct Vulkan profile uses actual HIDL allocator/mapper,
 independent PGR1 backing, optimal render images and GPU release-copy.

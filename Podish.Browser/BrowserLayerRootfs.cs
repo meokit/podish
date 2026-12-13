@@ -47,7 +47,7 @@ internal static class BrowserLayerRootfs
             AndroidBootStorage.PrepareIndex(mergedIndex);
         var contentProvider = new BrowserHttpLayerContentProvider(digestToBlobUrl, timeoutMs);
         if (androidHwTimeoutMultiplier is int multiplier)
-            AndroidBrowserBootProperties.ApplyTimeoutMultiplier(mergedIndex, contentProvider, multiplier, hostNavigation);
+            AndroidBootProperties.ApplyTimeoutMultiplier(mergedIndex, contentProvider, multiplier, hostNavigation);
         return runtime =>
         {
             var devices = runtime.DeviceNumbers;

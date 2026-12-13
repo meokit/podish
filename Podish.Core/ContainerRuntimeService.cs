@@ -510,6 +510,8 @@ public sealed class ContainerRuntimeService
                 : request.FileSystemBackend == ContainerFileSystemBackend.Hostfs && request.UseOverlay
                     ? ContainerFileSystemBackend.OverlaySilkfs
                     : request.FileSystemBackend;
+            var nativeAndroidBoot = !OperatingSystem.IsBrowser() && request.EnableAndroidBinder &&
+                                    request.Exe == "/init" && request.ExeArgs.Contains("androidboot.podish=1");
             var separatedAndroid = request.EnableAndroidBinder &&
                 (request.DataVolume?.EndsWith(":/data", StringComparison.Ordinal) == true ||
                  request.FileSystemMounts.Any(m => m.GuestPath == "/data"));
@@ -525,7 +527,7 @@ public sealed class ContainerRuntimeService
             {
                 if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
                         out var layerProvider,
-                        out var layerError, memoryContext: runtime.MemoryContext))
+                        out var layerError, memoryContext: runtime.MemoryContext, nativeAndroidBoot: nativeAndroidBoot))
                 {
                     Console.Error.WriteLine($"[Podish Error] {layerError}");
                     request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit",
@@ -594,7 +596,7 @@ public sealed class ContainerRuntimeService
                     if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
                             out immutableLayerProvider, out var layerError, repairIndexes: false,
                             memoryContext: runtime.MemoryContext, androidBootStorage: separatedAndroid,
-                            nativeGraphicsSysfs: nativeGraphicsSysfs))
+                            nativeGraphicsSysfs: nativeGraphicsSysfs, nativeAndroidBoot: nativeAndroidBoot))
                         throw new ContainerConfigurationException(layerError);
 
                     rootSb = layerLowerSb!;
@@ -1509,7 +1511,7 @@ public sealed class ContainerRuntimeService
     private bool TryCreateLayerLower(DeviceNumberManager devNumbers, string ociStoreDir, out SuperBlock? lowerSb,
         out IDisposable? provider,
         out string error, bool repairIndexes = true, MemoryRuntimeContext? memoryContext = null,
-        bool androidBootStorage = false, bool nativeGraphicsSysfs = false)
+        bool androidBootStorage = false, bool nativeGraphicsSysfs = false, bool nativeAndroidBoot = false)
     {
         lowerSb = null;
         provider = null;
@@ -1650,7 +1652,23 @@ public sealed class ContainerRuntimeService
             return false;
         }
 
-        provider = new TarBlobLayerContentProvider(digestToBlobPath);
+        var content = new TarBlobLayerContentProvider(digestToBlobPath);
+        provider = content;
+        if (nativeAndroidBoot)
+        {
+            try
+            {
+                // ActiveServices scales its 20 s foreground service watchdog by
+                // this property. SystemUI can exceed that budget during emulated boot.
+                AndroidBootProperties.ConfigureNativeFeatures(merged);
+                AndroidBootProperties.ApplyTimeoutMultiplier(merged, content, 4, preserveHigher: true);
+            }
+            catch
+            {
+                content.Dispose();
+                throw;
+            }
+        }
         var layerFileSystem = memoryContext != null
             ? layerType.CreateFileSystem(devNumbers, memoryContext)
             : layerType.CreateFileSystem(devNumbers);

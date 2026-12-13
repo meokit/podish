@@ -39,7 +39,7 @@ public sealed class FileGraphSnapshot
         device?.State?.Nodes?.Any(node => node?.OneWayInFlight == true || node?.DeferredOneWay != null) == true ||
         device?.State?.Connections?.Any(connection =>
             connection?.IncomingNodeMessages != null ||
-            connection?.Allocations?.Any(allocation => allocation?.References != null || allocation?.OneWayNodePointer != null) == true ||
+            connection?.Allocations?.Any(allocation => allocation?.References != null || allocation?.OneWayNodePointer != null || allocation?.SyncTargetPointer != null) == true ||
             connection?.Threads?.Any(thread => thread?.NodeMessages != null) == true) == true) == true;
     internal bool HasQueuedBinderRequests => BinderDevices?.Any(device => device?.State?.Connections?.Any(connection =>
         connection?.IncomingRequests != null) == true) == true;

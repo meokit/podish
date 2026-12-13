@@ -46,6 +46,7 @@ struct global {
 
 static struct {
     pthread_mutex_t lock;
+    pthread_cond_t slot_available;
     int fd;
     int fence_device;
     uint64_t retry_after_ms;
@@ -78,7 +79,8 @@ static struct {
     uint32_t surface_sync;
     struct frame frames[MAX_FRAMES];
     struct feedback feedbacks[MAX_FEEDBACKS];
-} connection = {.lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1, .fence_device = -1};
+} connection = {
+    .lock = PTHREAD_MUTEX_INITIALIZER, .slot_available = PTHREAD_COND_INITIALIZER, .fd = -1, .fence_device = -1};
 
 static size_t append_string(uint32_t* words, const char* str) {
     uint32_t length = (uint32_t)strlen(str) + 1;
@@ -178,6 +180,7 @@ static void reset_connection(void) {
     connection.configured = false;
     connection.surface_sync = 0;
     connection.presentation = connection.retirement = 0;
+    pthread_cond_broadcast(&connection.slot_available);
 }
 
 static bool event(const struct message* message) {
@@ -254,6 +257,7 @@ static bool event(const struct message* message) {
                                     (unsigned long long)feedback->sequence);
             }
             feedback->id = 0;
+            pthread_cond_signal(&connection.slot_available);
             return true;
         }
     }
@@ -266,6 +270,7 @@ static bool event(const struct message* message) {
             if (frame->buffer) {
                 send_request(frame->buffer, 0, NULL, 0, -1);
                 frame->buffer = 0;
+                pthread_cond_signal(&connection.slot_available);
             }
             return true;
         }
@@ -275,6 +280,7 @@ static bool event(const struct message* message) {
             if (!frame->release) {
                 send_request(id, 0, NULL, 0, -1);
                 frame->buffer = 0;
+                pthread_cond_signal(&connection.slot_available);
             }
             return true;
         }
@@ -446,6 +452,34 @@ static struct feedback* unused_feedback(void) {
     return NULL;
 }
 
+// The HWC2-on-1 adapter hands the previous retire fence to SurfaceFlinger
+// even when this present fails. Dropping a replacement at capacity leaves
+// that fence waiting forever. Let the reader drain releases under the lock.
+static struct frame* wait_for_hwc_frame(struct feedback** feedback) {
+    struct timespec deadline = {0};
+    int rc = 0;
+    while (connection.configured && !connection.closing && connection.retirement && connection.presentation &&
+           connection.monotonic_presentation_clock) {
+        struct frame* frame = unused_frame();
+        if (frame && (*feedback = unused_feedback()))
+            return frame;
+        if (rc) {
+            // Disconnect so the host can retire the last imported buffer
+            // after GPU use ends. Never synthesize a successful fence here.
+            __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "Waiting for HWC release: %s", strerror(rc));
+            shutdown(connection.fd, SHUT_RDWR);
+            connection.configured = false;
+            return NULL;
+        }
+        if (!deadline.tv_sec) {
+            clock_gettime(CLOCK_MONOTONIC, &deadline);
+            deadline.tv_sec += 2;
+        }
+        rc = pthread_cond_clockwait(&connection.slot_available, &connection.lock, CLOCK_MONOTONIC, &deadline);
+    }
+    return NULL;
+}
+
 static bool attach(uint32_t buffer, uint32_t width, uint32_t height) {
     uint32_t attachment[] = {buffer, 0, 0};
     uint32_t damage[] = {0, 0, width, height};
@@ -475,13 +509,11 @@ static int present_dmabuf(int fd, uint32_t width, uint32_t height, uint32_t stri
                           int acquire_fence, bool hwc_retire) {
     pthread_mutex_lock(&connection.lock);
     int result = -1;
-    struct frame* frame = connection.configured && connection.surface_sync &&
-                                  (!hwc_retire || (connection.retirement && connection.presentation &&
-                                                   connection.monotonic_presentation_clock))
-                              ? unused_frame()
-                              : NULL;
-    struct feedback* feedback_slot = hwc_retire ? unused_feedback() : NULL;
-    if (frame && (!hwc_retire || feedback_slot)) {
+    struct feedback* feedback_slot = NULL;
+    struct frame* frame = NULL;
+    if (connection.configured && connection.surface_sync)
+        frame = hwc_retire ? wait_for_hwc_frame(&feedback_slot) : unused_frame();
+    if (frame) {
         int signal_fd = -1;
         int retire_fd = -1;
         int ready_fd = -1;
@@ -581,6 +613,7 @@ void podish_wayland_close(void) {
     }
     connection.closing = true;
     connection.configured = false;
+    pthread_cond_broadcast(&connection.slot_available);
     bool join = connection.thread_started;
     pthread_t thread = connection.thread;
     if (connection.fd >= 0)

@@ -126,6 +126,7 @@ internal sealed class BinderIdleAllocationCheckpoint
     public bool Delivered { get; set; }
     public List<BinderAllocationReferenceCheckpoint>? References { get; set; }
     public ulong? OneWayNodePointer { get; set; }
+    public ulong? SyncTargetPointer { get; set; }
     public List<BinderParcelFdCheckpoint>? ParcelFdObligations { get; set; }
 }
 
@@ -476,14 +477,17 @@ internal sealed partial class BinderDeviceInode
                     throw fail("Invalid queued Binder request.");
                 var allocation = entry.Allocations.SingleOrDefault(a => entry.ArenaStart + (ulong)a.Offset == request.Buffer);
                 if (allocation == null || allocation.Delivered || allocation.OneWayNodePointer != null ||
+                    (allocation.SyncTargetPointer.HasValue && allocation.SyncTargetPointer != request.Pointer) ||
                     (long)Align8(request.DataSize) + request.OffsetsSize > allocation.Size)
                     throw fail("Invalid queued Binder request allocation.");
             }
             foreach (var allocation in entry.Allocations)
                 if ((!allocation.Delivered && allocation.OneWayNodePointer == null &&
                         !(entry.IncomingRequests ?? []).Any(message => message != null && message.Transaction >= 0 && message.Buffer == entry.ArenaStart + (ulong)allocation.Offset)) ||
-                    (allocation.OneWayNodePointer is ulong pointer && !nodes.ContainsKey((entry.Description, pointer))))
-                    throw fail("Invalid Binder one-way allocation owner.");
+                    (allocation.OneWayNodePointer is ulong pointer && !nodes.ContainsKey((entry.Description, pointer))) ||
+                    (allocation.SyncTargetPointer is ulong target && (target == 0 || allocation.OneWayNodePointer != null ||
+                        !nodes.ContainsKey((entry.Description, target)))))
+                    throw fail("Invalid Binder transaction target.");
             foreach (var node in snapshot.Nodes.Where(node => node.Owner == entry.Description))
             {
                 var allocations = entry.Allocations.Where(a => a.OneWayNodePointer == node.Pointer).ToArray();
@@ -723,6 +727,7 @@ internal sealed partial class BinderDeviceInode
                     throw new InvalidDataException("Invalid queued Binder request.");
                 var allocation = entry.Allocations.SingleOrDefault(a => entry.ArenaStart + (ulong)a.Offset == request.Buffer);
                 if (allocation == null || allocation.Delivered || allocation.OneWayNodePointer != null ||
+                    (allocation.SyncTargetPointer.HasValue && allocation.SyncTargetPointer != request.Pointer) ||
                     (long)Align8(request.DataSize) + request.OffsetsSize > allocation.Size)
                     throw new InvalidDataException("Invalid queued Binder request allocation.");
             }
@@ -829,7 +834,7 @@ internal sealed partial class BinderDeviceInode
         foreach (var (entry, connection, _, _) in staged)
         {
             connection.RestoreAllocationReferences(entry.Allocations);
-            connection.RestoreOneWayAllocations(entry.Allocations, pointer => nodes[(entry.Description, pointer)]);
+            connection.RestoreTransactionTargets(entry.Allocations, pointer => nodes[(entry.Description, pointer)]);
             var ownerTask = tasks.Values.First(task => ReferenceEquals(task.Process, connection.Owner));
             connection.RestoreParcelFdObligations(entry.Allocations, ownerTask, resolveParcelFile);
         }

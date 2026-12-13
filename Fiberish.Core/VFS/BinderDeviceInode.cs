@@ -355,7 +355,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         }
 
         var heldReferences = RewriteObjectTransfers(target, parcel, objects);
-        if (!target.TryAllocate(parcel, (flags & TfClearBuffer) != 0, oneWay ? node : null, heldReferences,
+        if (!target.TryAllocate(parcel, (flags & TfClearBuffer) != 0, node, oneWay, heldReferences,
                 fileTransfer, pointerFixups, out var buffer))
         {
             fileTransfer?.Release();
@@ -680,7 +680,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             foreach (var allocation in _allocations.Values)
             {
                 Add(allocation.Delivered ? "alloc.delivered" : "alloc.undelivered");
-                if (allocation.OneWayNode != null) Add("alloc.oneway");
+                if (allocation.OneWay) Add("alloc.oneway");
                 if (allocation.References != null)
                 {
                     Add("alloc.references", allocation.References.Count);
@@ -748,14 +748,15 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                 if (allocation.FileTransfer != null)
                     throw new NotSupportedException($"Binder arena allocation pid={Owner.TGID} offset=0x{offset:x} size={allocation.Size} " +
                         $"delivered={allocation.Delivered} fdTransfer={allocation.FileTransfer != null} fdReleaseCallback={allocation.ReleaseParcelFds != null}.");
-                if (allocation.OneWayNode is { } oneWayNode && !ReferenceEquals(oneWayNode.Owner, this))
-                    throw new NotSupportedException("Binder one-way allocation has the wrong owner.");
+                if (allocation.Target is { } target && !ReferenceEquals(target.Owner, this))
+                    throw new NotSupportedException("Binder transaction allocation has the wrong owner.");
                 if (allocation.References?.Any(r => !ReferenceEquals(r.Reference.Holder, this) ||
                     !ReferenceEquals(Handles.GetValueOrDefault(r.Reference.Handle), r.Reference)) == true)
                     throw new NotSupportedException("Binder allocation contains an unowned reference.");
                 result.Add(new BinderIdleAllocationCheckpoint { Offset = offset, Size = allocation.Size,
                     Clear = allocation.Clear, Delivered = allocation.Delivered,
-                    OneWayNodePointer = allocation.OneWayNode?.Pointer,
+                    OneWayNodePointer = allocation.OneWay ? allocation.Target?.Pointer : null,
+                    SyncTargetPointer = allocation.OneWay ? null : allocation.Target?.Pointer,
                     ParcelFdObligations = allocation.ReleaseParcelFds == null ? null :
                         allocation.ReleaseParcelFds.Capture(Owner).Select(entry => new BinderParcelFdCheckpoint
                         { Fd = entry.Fd, File = captureFile?.Invoke(entry.File) ?? throw new NotSupportedException("Binder parcel FD needs a file graph.") }).ToList(),
@@ -768,7 +769,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         internal void RestoreIdleAllocations(List<BinderIdleAllocationCheckpoint> allocations)
         {
             foreach (var item in allocations)
-                _allocations.Add(item.Offset, new Allocation(item.Size, item.Clear, null, null) { Delivered = item.Delivered });
+                _allocations.Add(item.Offset, new Allocation(item.Size, item.Clear, null, item.OneWayNodePointer.HasValue, null) { Delivered = item.Delivered });
         }
 
         internal void RestoreAllocationReferences(List<BinderIdleAllocationCheckpoint> allocations)
@@ -788,11 +789,15 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             }
         }
 
-        internal void RestoreOneWayAllocations(List<BinderIdleAllocationCheckpoint> allocations, Func<ulong, BinderNode> resolveNode)
+        internal void RestoreTransactionTargets(List<BinderIdleAllocationCheckpoint> allocations, Func<ulong, BinderNode> resolveNode)
         {
             foreach (var item in allocations)
-                if (item.OneWayNodePointer is ulong pointer)
-                    _allocations[item.Offset] = _allocations[item.Offset] with { OneWayNode = resolveNode(pointer) };
+            {
+                if ((item.OneWayNodePointer ?? item.SyncTargetPointer) is not ulong pointer) continue;
+                var target = resolveNode(pointer);
+                if (pointer != 0) target.TargetBuffers++;
+                _allocations[item.Offset] = _allocations[item.Offset] with { Target = target };
+            }
         }
 
         internal void RestoreParcelFdObligations(List<BinderIdleAllocationCheckpoint> allocations, FiberTask task,
@@ -809,7 +814,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             && ReferenceEquals(area.LogicalInode, Arena.OpenedInode) && area.Start == ArenaStart
             && area.Length == (ulong)ArenaLength && (area.Perms & Protection.Read) != 0;
 
-        internal bool TryAllocate(Span<byte> data, bool clear, BinderNode? oneWayNode, List<BufferReference>? references,
+        internal bool TryAllocate(Span<byte> data, bool clear, BinderNode? target, bool oneWay, List<BufferReference>? references,
             FdTransfer? fileTransfer, List<PointerFixup>? pointerFixups, out ulong address)
         {
             address = 0;
@@ -829,7 +834,14 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                     Put64(data, destination, recipientAddress + (ulong)bufferOffset);
             if (data.Length != 0 && Arena!.OpenedInode!.WriteFromHost(null, Arena, data, offset) != data.Length)
                 return false;
-            _allocations.Add(offset, new Allocation(allocationSize, clear, oneWayNode, references) { FileTransfer = fileTransfer });
+            // The context manager is already pinned by registration.
+            if (!oneWay && target?.Pointer == 0) target = null;
+            _allocations.Add(offset, new Allocation(allocationSize, clear, target, oneWay, references)
+                { FileTransfer = fileTransfer });
+            // A caller can release its last handle as soon as it queues a request.
+            // Keep the already acquired target alive until BC_FREE_BUFFER, including
+            // while a one-way call is deferred behind another transaction.
+            if (target is { Pointer: not 0 }) target.TargetBuffers++;
             address = recipientAddress;
             return true;
         }
@@ -886,7 +898,12 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                 Arena!.OpenedInode!.WriteFromHost(null, Arena, new byte[allocation.Size], offset);
             if (allocation.References != null)
                 foreach (var held in allocation.References) ChangeBufferReference(held, -1);
-            if (allocation.OneWayNode is { } node && !Closed)
+            if (allocation.Target is { Pointer: not 0 } target)
+            {
+                target.TargetBuffers--;
+                if (target.TargetBuffers == 0) RefreshNodeNotifications(target);
+            }
+            if (allocation.OneWay && allocation.Target is { } node && !Closed)
             {
                 if (node.Deferred.TryDequeue(out var next)) EnqueueIncoming(next);
                 else node.OneWayInFlight = false;
@@ -976,7 +993,8 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         ulong Buffer = 0, int DataSize = 0, PendingTransaction? Pending = null, ulong Pointer = 0,
         ulong Cookie = 0, int OffsetsSize = 0, BinderNode? ReleasedNode = null, PendingTransaction? Completes = null);
 
-    private sealed record Allocation(int Size, bool Clear, BinderNode? OneWayNode, List<BufferReference>? References)
+    private sealed record Allocation(int Size, bool Clear, BinderNode? Target, bool OneWay,
+        List<BufferReference>? References)
     {
         internal bool Delivered;
         internal FdTransfer? FileTransfer;

@@ -64,6 +64,9 @@ public static class CredentialService
                 process.SetCapability(Process.CapabilityKill, true, true, false);
             if (process.HasBoundingCapability(Process.CapabilitySetPcap))
                 process.SetCapability(Process.CapabilitySetPcap, true, true, false);
+            // Android's zygote passes CAP_SYS_NICE to Bluetooth for its FIFO timer threads.
+            if (process.HasBoundingCapability(Process.CapabilitySysNice))
+                process.SetCapability(Process.CapabilitySysNice, true, true, false);
             if (process.HasBoundingCapability(Process.CapabilityWakeAlarm))
                 process.SetCapability(Process.CapabilityWakeAlarm, true, true, false);
             if (process.HasBoundingCapability(Process.CapabilityBlockSuspend))

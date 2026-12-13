@@ -391,6 +391,73 @@ public sealed class BinderSyscallTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TargetIsPinnedUntilLastRequestBufferIsFreed(bool oneWay)
+    {
+        const ulong pointer = 0x1122, cookie = 0x3344;
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.Scheduler.RegisterProcess(env.Process);
+        env.Sm.MountStandardDev();
+        env.Sm.RegisterAndroidBinderDevices();
+        var caller = env.Task;
+        var owner = await caller.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var client = (uint)Open(caller, "/dev/binder");
+        var server = (uint)Open(owner, "/dev/binder");
+        MapArena(caller, client, 0x30000);
+        MapArena(owner, server, 0x40000);
+        Assert.Equal(0, Invoke(caller, 29, client, SetContextManager, 0));
+        Assert.Empty(WriteRead(caller, client, Command(EnterLooper)));
+        Assert.Empty(WriteRead(owner, server, Command(EnterLooper)));
+        var export = MakeObjectTransaction(owner, Transaction, 1, 0x73622a85, pointer, cookie);
+        var notifications = WriteRead(owner, server, export, read: true);
+        Assert.Equal(0x80107208u, U32(notifications, 20));
+        Assert.Empty(WriteRead(owner, server,
+            [.. PairCommand(0x40106308, pointer, cookie), .. PairCommand(0x40106309, pointer, cookie)]));
+        var registration = U64(WriteRead(caller, client, [], read: true), 52);
+        var handle = U32(Read(caller, registration, 24), 8);
+        Assert.Equal(Complete, U32(WriteRead(caller, client, MakeTransaction(caller, Reply, 0, ""), read: true)));
+        Assert.Equal(BrReply, U32(WriteRead(owner, server, [], read: true)));
+
+        var call = MakeTransaction(caller, Transaction, 7, "");
+        Put32(call, 4, handle);
+        Put32(call, 24, oneWay ? 1u : 0u);
+        Assert.Equal(Complete, U32(WriteRead(caller, client, call, read: true)));
+        if (oneWay) Assert.Equal(Complete, U32(WriteRead(caller, client, call, read: true)));
+        // Drop the only external strong reference before the owner processes the request.
+        Assert.Empty(WriteRead(caller, client, Command(FreeBuffer, registration)));
+        var request = WriteRead(owner, server, [], read: true);
+        Assert.Equal(BrTransaction, U32(request));
+        var files = new Dictionary<int, LinuxFile>
+        {
+            [1] = caller.Process.Syscalls.GetFD((int)client, caller)!,
+            [2] = owner.Process.Syscalls.GetFD((int)server, owner)!
+        };
+        var arena = 0;
+        var graph = ((BinderDeviceInode)files[1].OpenedInode!).CaptureIdleCheckpoint(files, _ => arena++);
+        var allocations = graph.Connections.Single(c => c.Description == 2).Allocations;
+        Assert.Equal(oneWay ? 2 : 1, allocations.Count(a =>
+            (oneWay ? a.OneWayNodePointer : a.SyncTargetPointer) == pointer));
+        if (oneWay)
+        {
+            request = WriteRead(owner, server, Command(FreeBuffer, U64(request, 52)), read: true);
+            Assert.Equal(BrTransaction, U32(request));
+        }
+        else
+        {
+            var reply = WriteRead(owner, server, MakeTransaction(owner, Reply, 0, ""), read: true);
+            Assert.Equal(4, reply.Length);
+            Assert.Equal(Complete, U32(reply));
+        }
+        Assert.Equal(-(long)Errno.EAGAIN, ExchangeResult(owner, server, [], read: true));
+        var released = WriteRead(owner, server, Command(FreeBuffer, U64(request, 52)), read: true);
+        Assert.Equal(0x80107209u, U32(released));
+        Assert.Equal(pointer, U64(released, 4));
+        Assert.Equal(0x8010720au, U32(released, 20));
+        Assert.Equal(40, released.Length);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
