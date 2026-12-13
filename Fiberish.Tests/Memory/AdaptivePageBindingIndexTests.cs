@@ -12,6 +12,30 @@ public class AdaptivePageBindingIndexTests
     private const ulong Chunk = AdaptivePageBindingIndex.PagesPerBlock * Page;
 
     [Fact]
+    public void CountsSplitBlocksAndSparseBindingsAcrossHolesInAddressOrder()
+    {
+        var index = new AdaptivePageBindingIndex();
+        foreach (var start in new[] { 3 * Chunk, Chunk })
+            for (ulong i = 0; i < 64; i++)
+                Assert.True(index.TryAdd(start + i * Page, default));
+        Assert.Equal(2, index.StorageStats.DenseBlocks);
+        foreach (var page in new[] { 6 * Chunk, 2 * Chunk, 0UL, 2 * Page })
+            Assert.True(index.TryAdd(page, default));
+        VmArea[] areas =
+        [
+            new() { Start = Page, End = Chunk + 3 * Page },
+            new() { Start = Chunk + 3 * Page, End = Chunk + 63 * Page },
+            new() { Start = Chunk + 63 * Page, End = 2 * Chunk + Page },
+            new() { Start = 2 * Chunk + Page, End = 3 * Chunk },
+            new() { Start = 3 * Chunk + 7 * Page, End = 3 * Chunk + 21 * Page },
+            new() { Start = 3 * Chunk + 25 * Page, End = 4 * Chunk },
+        ];
+        Assert.Empty(index.CountByArea([]));
+        Assert.Equal(new[] { 4, 60, 2, 0, 14, 39 }, index.CountByArea(areas));
+        Assert.Equal(areas.Select(a => index.CountInRange(a.Start, a.End)), index.CountByArea(areas));
+    }
+
+    [Fact]
     public void DenseAndIsolatedPagesRetainAppropriateStorage()
     {
         var dense = new AdaptivePageBindingIndex();

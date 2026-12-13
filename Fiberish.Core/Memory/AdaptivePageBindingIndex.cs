@@ -374,6 +374,51 @@ internal sealed class AdaptivePageBindingIndex
         return count;
     }
 
+    // Count each binding once, without expanding dense blocks into a page array.
+    // VMAs are disjoint, page-aligned and sorted. Dictionary traversal need not be.
+    internal int[] CountByArea(IReadOnlyList<VmArea> areas)
+    {
+        var counts = new int[areas.Count];
+        if (areas.Count == 0 || Count == 0) return counts;
+        var index = 0;
+        var area = areas[index];
+
+        bool Locate(ulong page)
+        {
+            if (area.Start <= page && page < area.End) return true;
+            var next = VMAManager.FirstAreaEndingAfter(areas, page);
+            if (next == areas.Count) return false;
+            index = next;
+            area = areas[index];
+            return area.Start <= page;
+        }
+
+        foreach (var page in _sparse.Keys)
+            if (Locate(page)) counts[index]++;
+        if (_dense == null) return counts;
+        foreach (var (blockBase, block) in _dense)
+        {
+            var bits = block.Occupied;
+            while (bits != 0)
+            {
+                var slot = BitOperations.TrailingZeroCount(bits);
+                if (!Locate(blockBase + (ulong)slot * LinuxConstants.PageSize))
+                {
+                    bits &= bits - 1;
+                    continue;
+                }
+
+                // A split or a hole may cut through a block. Consume only the
+                // occupied bits below this VMA's exclusive end.
+                var limit = 1 + (area.End - blockBase - 1) / LinuxConstants.PageSize;
+                var inside = limit >= PagesPerBlock ? bits : bits & ((1UL << (int)limit) - 1);
+                counts[index] += BitOperations.PopCount(inside);
+                bits &= ~inside;
+            }
+        }
+        return counts;
+    }
+
     internal ulong[] Snapshot()
     {
         if (Count == 0) return Array.Empty<ulong>();

@@ -214,6 +214,8 @@ public sealed class ProcessPageManager
                 visitor(page, binding);
     }
 
+    internal int[] CountByArea(IReadOnlyList<VmArea> areas) => _pages.CountByArea(areas);
+
     public ulong[] SnapshotMappedPages() => _pages.Snapshot();
 
     public int CountInRange(ulong start, ulong end) => _pages.CountInRange(start, end);

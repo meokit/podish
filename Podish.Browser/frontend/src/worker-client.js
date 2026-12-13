@@ -73,6 +73,7 @@ export function createPodishWorkerClient() {
         if (search.get('workerBlockCache') === '0') workerUrl.searchParams.set('workerBlockCache', '0')
         if (search.get('decodeCache') === '1') workerUrl.searchParams.set('decodeCache', '1')
         if (search.get('arenaReclaim') === '1') workerUrl.searchParams.set('arenaReclaim', '1')
+        if (search.get('adaptiveBackoff') === '1') workerUrl.searchParams.set('adaptiveBackoff', '1')
         if (search.get('cacheTrace') === '1') workerUrl.searchParams.set('cacheTrace', '1')
         if (search.get('fuseProfile') === '1')
             workerUrl.searchParams.set('fuseProfile', '1')

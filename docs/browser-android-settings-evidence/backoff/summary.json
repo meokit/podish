@@ -1,0 +1,661 @@
+{
+  "sha256": {
+    "image-cache.json": "0e77281c2e9f8debf3c24072a7d9435984e8a02b2c9e1c7f5794ec773e5255df",
+    "angle-webgpu.wasm": "a9b1c9e14ebb371a704221014f7cdce0a936eec62d1fdd67ed680f0423dcfabb",
+    "dotnet.native.z9jsok4cpq.wasm": "9778782ad2aa4c2a1f8fc447f9728a1d8d15a8a389eac8e779f3d59f927a9f05",
+    "ad-native.symbols": "1fc54f3bb9e04e9b76f31a36cbed24f51bbfa154b8e75ba28b0a386a141f7a4b"
+  },
+  "adaptive1": {
+    "chrome": "158.0.8127.108",
+    "config": {
+      "version": 1,
+      "name": "Pocket 13",
+      "imagePath": "/fixture/image.json",
+      "memoryMiB": 1536,
+      "orientation": "landscape",
+      "fps": 60
+    },
+    "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+    "native": "dotnet.native.z9jsok4cpq.wasm",
+    "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot&adaptiveBackoff=1",
+    "traceStalls": true,
+    "cpuProfile": "scroll",
+    "milestones": {
+      "firstFrame": 66.48619500002265,
+      "desktop": 119.12740000000596,
+      "drawer": 144.32596000000834,
+      "settings": 150.4968449999988,
+      "dismissed": 156.24546000000834
+    },
+    "smp": [
+      "[browser-smp] lane=1 jit_installed",
+      "[browser-smp] lane=0 jit_installed",
+      "[browser-smp] lane=0 jit_peer_reused",
+      "[browser-smp] lane=1 jit_peer_reused",
+      "[browser-smp] lane=0 linked_lookups=1427705 linked_installs=317988",
+      "[browser-smp] lane=1 linked_lookups=1449027 linked_installs=326343",
+      "[browser-smp] lane=0 template_lookups=1427708 template_local=113342 template_peer=304978",
+      "[browser-smp] lane=1 template_lookups=1449031 template_local=124731 template_peer=307064",
+      "[browser-smp] adaptive_backoff=1 rounds=280208 short_services=177168",
+      "[browser-smp] repeated=558760 migrations=68723 compiles=6249 peer_reuses=2979 local_reuses=4351 evictions=9060 solo_dispatches=277251"
+    ],
+    "forcedStopCode": 1,
+    "jitInstallFailures": [],
+    "bootCache": {
+      "networkBytes": 813609322,
+      "storedBytes": 813609322,
+      "networkMs": 4723.485000312328,
+      "wireBlockBytes": 322575834,
+      "packFallbacks": 0,
+      "opfsWriteCalls": 777,
+      "opfsEntriesFiles": 168997,
+      "opfsEntriesMs": 5003.664999872446,
+      "pendingWrites": 0
+    },
+    "cpuAt100s": 124.1157697098078,
+    "cpuSample": {
+      "ms": 98232.1100000143,
+      "errors": [],
+      "exit": false,
+      "first": 66486.19500002265,
+      "ready": 234.59000000357628,
+      "gpu": 272.4050000011921,
+      "start": 362.43000000715256,
+      "renderer": 122.056,
+      "GPU": 0.591
+    },
+    "scroll": {
+      "seconds": 12.03861500003934,
+      "frames": 337,
+      "fps": 27.99325337664663,
+      "intervalsMs": {
+        "median": 34.139892578125,
+        "p95": 53.045166015625,
+        "maximum": 110.830078125
+      },
+      "queueDoneMs": {
+        "median": 0.739990234375,
+        "p95": 0.81005859375,
+        "maximum": 0.869873046875
+      },
+      "firstSubmitMs": {
+        "median": 29.09770019352436,
+        "p95": 143.31527343392372,
+        "maximum": 143.31527343392372
+      },
+      "gapsOver50Ms": 19,
+      "intervals": 329,
+      "stalls": [
+        {
+          "drag": 0,
+          "start": 162025.7802734375,
+          "ms": 84.059814453125,
+          "moves": 5,
+          "inputGapMs": 18.28999999165535,
+          "queueDoneMs": 0.6748046875,
+          "waits": {
+            "count": 258,
+            "ms": 7.505000323057175,
+            "maxMs": 1.0850000083446503,
+            "maxOp": 105,
+            "quietMs": 34.94507813453674
+          },
+          "calls": {
+            "count": 258,
+            "ms": 5.560000360012054,
+            "maxMs": 1.0699999928474426,
+            "maxOp": 105,
+            "quietMs": 34.969970703125
+          }
+        },
+        {
+          "drag": 0,
+          "start": 163229.31518554688,
+          "ms": 110.830078125,
+          "moves": 7,
+          "inputGapMs": 18.12000000476837,
+          "queueDoneMs": 0.675048828125,
+          "waits": {
+            "count": 194,
+            "ms": 5.060000330209732,
+            "maxMs": 0.9649999737739563,
+            "maxOp": 105,
+            "quietMs": 74.7651660144329
+          },
+          "calls": {
+            "count": 194,
+            "ms": 3.0600001215934753,
+            "maxMs": 0.9549999833106995,
+            "maxOp": 105,
+            "quietMs": 74.79017579555511
+          }
+        },
+        {
+          "drag": 2,
+          "start": 167142.7451171875,
+          "ms": 105.72509765625,
+          "moves": 6,
+          "inputGapMs": 16.689999997615814,
+          "queueDoneMs": 0.76513671875,
+          "waits": {
+            "count": 185,
+            "ms": 4.549999833106995,
+            "maxMs": 1.1599999964237213,
+            "maxOp": 105,
+            "quietMs": 82.84009766578674
+          },
+          "calls": {
+            "count": 185,
+            "ms": 3.2099997997283936,
+            "maxMs": 1.155000001192093,
+            "maxOp": 105,
+            "quietMs": 82.85999023914337
+          }
+        }
+      ],
+      "commands": {
+        "GlesWaits": {
+          "count": 61902,
+          "ms": 1444.5599980652332,
+          "GlDrawElements": {
+            "count": 1347,
+            "ms": 667.3549992740154
+          }
+        },
+        "GlesCalls": {
+          "count": 61902,
+          "ms": 973.4849966466427,
+          "GlDrawElements": {
+            "count": 1347,
+            "ms": 658.0149993598461
+          }
+        },
+        "IndexedDraws": {
+          "count": 1347,
+          "ms": 654.0099994838238,
+          "GlDrawElements": {
+            "count": 1347,
+            "ms": 654.0099994838238
+          }
+        }
+      }
+    },
+    "profile": {
+      "seconds": 9.025600000023841,
+      "frames": 237,
+      "fps": 26.258642084667386,
+      "intervalsMs": {
+        "median": 36.175048828125,
+        "p95": 58.169921875,
+        "maximum": 114.025146484375
+      },
+      "queueDoneMs": {
+        "median": 0.744873046875,
+        "p95": 0.824951171875,
+        "maximum": 0.9150390625
+      },
+      "firstSubmitMs": {
+        "median": 32.29020994901657,
+        "p95": 149.9552441239357,
+        "maximum": 149.9552441239357
+      },
+      "gapsOver50Ms": 24,
+      "intervals": 231,
+      "stalls": [
+        {
+          "drag": 0,
+          "start": 194566.38012695312,
+          "ms": 114.025146484375,
+          "moves": 6,
+          "inputGapMs": 17.765000015497208,
+          "queueDoneMs": 0.775146484375,
+          "waits": {
+            "count": 175,
+            "ms": 4.639999955892563,
+            "maxMs": 1.0199999809265137,
+            "maxOp": 105,
+            "quietMs": 68.00529298186302
+          },
+          "calls": {
+            "count": 175,
+            "ms": 3.060000002384186,
+            "maxMs": 1.0149999856948853,
+            "maxOp": 105,
+            "quietMs": 68.02003905177116
+          }
+        }
+      ],
+      "commands": {
+        "GlesWaits": {
+          "count": 44338,
+          "ms": 1050.054997086525,
+          "GlDrawElements": {
+            "count": 959,
+            "ms": 469.3650000691414
+          }
+        },
+        "GlesCalls": {
+          "count": 44338,
+          "ms": 694.204999089241,
+          "GlDrawElements": {
+            "count": 959,
+            "ms": 461.8549993932247
+          }
+        },
+        "IndexedDraws": {
+          "count": 959,
+          "ms": 458.75499960780144,
+          "GlDrawElements": {
+            "count": 959,
+            "ms": 458.75499960780144
+          }
+        }
+      }
+    },
+    "profileCpu": {
+      "generated guest Wasm JIT": 21.269,
+      "IRQ wait": 13.714,
+      "threaded interpreter handlers": 13.6,
+      "JS host/interop": 12.925,
+      "other guest native CPU/MMU": 11.334,
+      "CoreCLR R2R managed (stripped)": 9.3,
+      "linked guest Wasm blocks": 8.519,
+      "other native runtime": 2.799,
+      "guest decode/cache lookup": 2.505,
+      "other/unattributed": 1.752,
+      "guest branch/link dispatch": 1.205,
+      "idle/unattributed": 0.391,
+      "CoreCLR GC": 0.3,
+      "V8 GC": 0.22,
+      "guest outer dispatch/run": 0.092,
+      "JIT builder/cache": 0.075,
+      "AArch64_RunBrowserRound leaf": 2.978726901529642
+    }
+  },
+  "control1": {
+    "chrome": "158.0.8127.108",
+    "config": {
+      "version": 1,
+      "name": "Pocket 13",
+      "imagePath": "/fixture/image.json",
+      "memoryMiB": 1536,
+      "orientation": "landscape",
+      "fps": 60
+    },
+    "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+    "native": "dotnet.native.z9jsok4cpq.wasm",
+    "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot",
+    "traceStalls": true,
+    "cpuProfile": "scroll",
+    "milestones": {
+      "firstFrame": 66.87361500000954,
+      "desktop": 111.81577500000596,
+      "drawer": 137.51891500002145,
+      "settings": 142.56704000002145,
+      "dismissed": 148.3150300000012
+    },
+    "smp": [
+      "[browser-smp] lane=1 jit_installed",
+      "[browser-smp] lane=0 jit_installed",
+      "[browser-smp] lane=1 jit_peer_reused",
+      "[browser-smp] lane=0 jit_peer_reused",
+      "[browser-smp] lane=0 linked_lookups=1604314 linked_installs=348127",
+      "[browser-smp] lane=1 linked_lookups=1613673 linked_installs=345134",
+      "[browser-smp] lane=0 template_lookups=1604318 template_local=138761 template_peer=335903",
+      "[browser-smp] lane=1 template_lookups=1613677 template_local=126141 template_peer=324693",
+      "[browser-smp] adaptive_backoff=0 rounds=370216 short_services=258127",
+      "[browser-smp] repeated=738739 migrations=88570 compiles=6670 peer_reuses=3570 local_reuses=5203 evictions=11422 solo_dispatches=229952"
+    ],
+    "forcedStopCode": 1,
+    "jitInstallFailures": [],
+    "bootCache": {
+      "networkBytes": 809415018,
+      "storedBytes": 809415018,
+      "networkMs": 3523.4550001323223,
+      "wireBlockBytes": 320925955,
+      "packFallbacks": 0,
+      "opfsWriteCalls": 773,
+      "opfsEntriesFiles": 164865,
+      "opfsEntriesMs": 4973.089999914169,
+      "pendingWrites": 0
+    },
+    "cpuAt100s": 129.49646707693324,
+    "cpuSample": {
+      "ms": 98434.03499999642,
+      "errors": [],
+      "exit": false,
+      "first": 66873.61500000954,
+      "ready": 228.0150000154972,
+      "gpu": 260.7600000202656,
+      "start": 349.6050000190735,
+      "renderer": 127.614,
+      "GPU": 0.625
+    },
+    "scroll": {
+      "seconds": 12.027370000064373,
+      "frames": 338,
+      "fps": 28.10256938950003,
+      "intervalsMs": {
+        "median": 34.2349853515625,
+        "p95": 51.9599609375,
+        "maximum": 110.02490234375
+      },
+      "queueDoneMs": {
+        "median": 0.72509765625,
+        "p95": 0.81494140625,
+        "maximum": 2.650146484375
+      },
+      "firstSubmitMs": {
+        "median": 25.287666007876396,
+        "p95": 34.240234375,
+        "maximum": 34.240234375
+      },
+      "gapsOver50Ms": 19,
+      "intervals": 330,
+      "stalls": [
+        {
+          "drag": 0,
+          "start": 154307.705078125,
+          "ms": 108.469970703125,
+          "moves": 6,
+          "inputGapMs": 17.375,
+          "queueDoneMs": 0.76513671875,
+          "waits": {
+            "count": 175,
+            "ms": 4.449999898672104,
+            "maxMs": 1.104999989271164,
+            "maxOp": 105,
+            "quietMs": 85.82496094703674
+          },
+          "calls": {
+            "count": 175,
+            "ms": 3.1250000298023224,
+            "maxMs": 1.0999999940395355,
+            "maxOp": 105,
+            "quietMs": 85.83997070789337
+          }
+        },
+        {
+          "drag": 2,
+          "start": 159539.34521484375,
+          "ms": 110.02490234375,
+          "moves": 6,
+          "inputGapMs": 18.354999989271164,
+          "queueDoneMs": 0.73486328125,
+          "waits": {
+            "count": 189,
+            "ms": 4.6850002110004425,
+            "maxMs": 1.229999989271164,
+            "maxOp": 105,
+            "quietMs": 70.80018553137779
+          },
+          "calls": {
+            "count": 189,
+            "ms": 3.2650001645088196,
+            "maxMs": 1.219999998807907,
+            "maxOp": 105,
+            "quietMs": 70.829833984375
+          }
+        }
+      ],
+      "commands": {
+        "GlesWaits": {
+          "count": 61882,
+          "ms": 1438.2400003671646,
+          "GlDrawElements": {
+            "count": 1347,
+            "ms": 651.675000756979
+          }
+        },
+        "GlesCalls": {
+          "count": 61883,
+          "ms": 959.8850001990795,
+          "GlDrawElements": {
+            "count": 1347,
+            "ms": 642.2200004160404
+          }
+        },
+        "IndexedDraws": {
+          "count": 1347,
+          "ms": 638.3050003349781,
+          "GlDrawElements": {
+            "count": 1347,
+            "ms": 638.3050003349781
+          }
+        }
+      }
+    },
+    "profile": {
+      "seconds": 9.023519999980927,
+      "frames": 228,
+      "fps": 25.267301452258312,
+      "intervalsMs": {
+        "median": 36.947509765625,
+        "p95": 61.64501953125,
+        "maximum": 77.945068359375
+      },
+      "queueDoneMs": {
+        "median": 0.744873046875,
+        "p95": 0.830078125,
+        "maximum": 0.9599609375
+      },
+      "firstSubmitMs": {
+        "median": 28.140122056007385,
+        "p95": 140.4602636694908,
+        "maximum": 140.4602636694908
+      },
+      "gapsOver50Ms": 42,
+      "intervals": 222,
+      "stalls": [],
+      "commands": {
+        "GlesWaits": {
+          "count": 41823,
+          "ms": 1006.565002143383,
+          "GlDrawElements": {
+            "count": 917,
+            "ms": 456.8449999690056
+          }
+        },
+        "GlesCalls": {
+          "count": 41824,
+          "ms": 671.2550021409988,
+          "GlDrawElements": {
+            "count": 917,
+            "ms": 448.8949998021126
+          }
+        },
+        "IndexedDraws": {
+          "count": 917,
+          "ms": 445.89499992132187,
+          "GlDrawElements": {
+            "count": 917,
+            "ms": 445.89499992132187
+          }
+        }
+      }
+    },
+    "profileCpu": {
+      "generated guest Wasm JIT": 17.5,
+      "IRQ wait": 17.38,
+      "other guest native CPU/MMU": 15.43,
+      "threaded interpreter handlers": 12.084,
+      "JS host/interop": 11.463,
+      "CoreCLR R2R managed (stripped)": 8.714,
+      "linked guest Wasm blocks": 7.408,
+      "other native runtime": 3.062,
+      "guest decode/cache lookup": 2.364,
+      "other/unattributed": 1.778,
+      "guest branch/link dispatch": 1.063,
+      "CoreCLR GC": 0.893,
+      "idle/unattributed": 0.414,
+      "V8 GC": 0.287,
+      "JIT builder/cache": 0.125,
+      "guest outer dispatch/run": 0.033,
+      "AArch64_RunBrowserRound leaf": 7.495629505669946
+    }
+  },
+  "adaptive2": {
+    "chrome": "158.0.8127.108",
+    "config": {
+      "version": 1,
+      "name": "Pocket 13",
+      "imagePath": "/fixture/image.json",
+      "memoryMiB": 1536,
+      "orientation": "landscape",
+      "fps": 60
+    },
+    "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+    "native": "dotnet.native.z9jsok4cpq.wasm",
+    "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot&adaptiveBackoff=1",
+    "traceStalls": false,
+    "cpuProfile": null,
+    "milestones": {
+      "firstFrame": 68.8217199999988,
+      "desktop": 118.71847999998927,
+      "drawer": 143.36478999999164,
+      "settings": 148.95075999999045,
+      "dismissed": 154.70551999998094
+    },
+    "smp": [
+      "[browser-smp] lane=1 jit_installed",
+      "[browser-smp] lane=0 jit_installed",
+      "[browser-smp] lane=0 jit_peer_reused",
+      "[browser-smp] lane=1 jit_peer_reused",
+      "[browser-smp] lane=0 linked_lookups=1404644 linked_installs=310553",
+      "[browser-smp] lane=1 linked_lookups=1401356 linked_installs=312106",
+      "[browser-smp] lane=0 template_lookups=1404647 template_local=108005 template_peer=298247",
+      "[browser-smp] lane=1 template_lookups=1401360 template_local=119048 template_peer=293282",
+      "[browser-smp] adaptive_backoff=1 rounds=260356 short_services=168304",
+      "[browser-smp] repeated=519062 migrations=66122 compiles=5584 peer_reuses=2622 local_reuses=4540 evictions=8709 solo_dispatches=260507"
+    ],
+    "forcedStopCode": 1,
+    "jitInstallFailures": [],
+    "bootCache": {
+      "networkBytes": 813609322,
+      "storedBytes": 813609322,
+      "networkMs": 3494.9749994575977,
+      "wireBlockBytes": 323136801,
+      "packFallbacks": 0,
+      "opfsWriteCalls": 777,
+      "opfsEntriesFiles": 168961,
+      "opfsEntriesMs": 5125.059999674559,
+      "pendingWrites": 0
+    },
+    "cpuAt100s": 126.74733883352185,
+    "cpuSample": {
+      "ms": 98352.71499997377,
+      "errors": [],
+      "exit": false,
+      "first": 68821.71999999881,
+      "ready": 236.90499997138977,
+      "gpu": 272.294999986887,
+      "start": 361.13499999046326,
+      "renderer": 124.784,
+      "GPU": 0.625
+    },
+    "scroll": {
+      "seconds": 12.049000000059605,
+      "frames": 343,
+      "fps": 28.467092704647957,
+      "intervalsMs": {
+        "median": 34.19482421875,
+        "p95": 51.10009765625,
+        "maximum": 84.409912109375
+      },
+      "queueDoneMs": {
+        "median": 0.72998046875,
+        "p95": 0.80517578125,
+        "maximum": 1.4951171875
+      },
+      "firstSubmitMs": {
+        "median": 30.10501466691494,
+        "p95": 33.505107432603836,
+        "maximum": 33.505107432603836
+      },
+      "gapsOver50Ms": 20,
+      "intervals": 335
+    }
+  },
+  "control2": {
+    "chrome": "158.0.8127.108",
+    "config": {
+      "version": 1,
+      "name": "Pocket 13",
+      "imagePath": "/fixture/image.json",
+      "memoryMiB": 1536,
+      "orientation": "landscape",
+      "fps": 60
+    },
+    "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+    "native": "dotnet.native.z9jsok4cpq.wasm",
+    "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot",
+    "traceStalls": false,
+    "cpuProfile": null,
+    "milestones": {
+      "firstFrame": 77.08409999999404,
+      "desktop": 126.9012349999845,
+      "drawer": 153.73081000000238,
+      "settings": 159.86651999998094,
+      "dismissed": 165.6344849999845
+    },
+    "smp": [
+      "[browser-smp] lane=1 jit_installed",
+      "[browser-smp] lane=0 jit_installed",
+      "[browser-smp] lane=1 jit_peer_reused",
+      "[browser-smp] lane=0 jit_peer_reused",
+      "[browser-smp] lane=0 linked_lookups=1780886 linked_installs=386511",
+      "[browser-smp] lane=1 linked_lookups=1657428 linked_installs=359635",
+      "[browser-smp] lane=0 template_lookups=1780887 template_local=159203 template_peer=354603",
+      "[browser-smp] lane=1 template_lookups=1657435 template_local=128666 template_peer=378180",
+      "[browser-smp] adaptive_backoff=0 rounds=390864 short_services=258311",
+      "[browser-smp] repeated=780033 migrations=91604 compiles=7400 peer_reuses=3775 local_reuses=6391 evictions=12288 solo_dispatches=211054"
+    ],
+    "forcedStopCode": 1,
+    "jitInstallFailures": [],
+    "bootCache": {
+      "networkBytes": 817803626,
+      "storedBytes": 817803626,
+      "networkMs": 3422.2100002765656,
+      "wireBlockBytes": 324039551,
+      "packFallbacks": 0,
+      "opfsWriteCalls": 781,
+      "opfsEntriesFiles": 181189,
+      "opfsEntriesMs": 5206.714999973774,
+      "pendingWrites": 0
+    },
+    "cpuAt100s": 127.57607727802352,
+    "cpuSample": {
+      "ms": 97969.75,
+      "errors": [],
+      "exit": false,
+      "first": 77084.09999999404,
+      "ready": 249.4549999833107,
+      "gpu": 287.9549999833107,
+      "start": 384.6099999845028,
+      "renderer": 125.077,
+      "GPU": 0.556
+    },
+    "scroll": {
+      "seconds": 12.04709500002861,
+      "frames": 326,
+      "fps": 27.060465614260185,
+      "intervalsMs": {
+        "median": 34.5625,
+        "p95": 60.969970703125,
+        "maximum": 170.425048828125
+      },
+      "queueDoneMs": {
+        "median": 0.7249755859375,
+        "p95": 0.794921875,
+        "maximum": 0.8701171875
+      },
+      "firstSubmitMs": {
+        "median": 29.952490240335464,
+        "p95": 47.634824216365814,
+        "maximum": 47.634824216365814
+      },
+      "gapsOver50Ms": 26,
+      "intervals": 318
+    }
+  }
+}

@@ -1,0 +1,1443 @@
+{
+  "commitBase": "077185e3",
+  "host": "Apple M5 Max, 64 GiB, macOS arm64",
+  "viewport": [
+    960,
+    540
+  ],
+  "nativeSha256": "9778782ad2aa4c2a1f8fc447f9728a1d8d15a8a389eac8e779f3d59f927a9f05",
+  "symbolsSha256": "1fc54f3bb9e04e9b76f31a36cbed24f51bbfa154b8e75ba28b0a386a141f7a4b",
+  "chrome": "158.0.8127.108",
+  "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot",
+  "native": "dotnet.native.z9jsok4cpq.wasm",
+  "workers": [
+    "podish-worker.mjs?vcpus=2&smpProfile=1&decodeCache=1&arenaReclaim=1",
+    "dotnet.native.up1s9kl44s.js",
+    "angle-webgpu-worker.mjs",
+    "jit-compiler-worker.mjs"
+  ],
+  "config": {
+    "version": 1,
+    "name": "Pocket 13",
+    "imagePath": "/fixture/image.json",
+    "memoryMiB": 1536,
+    "orientation": "landscape",
+    "fps": 60
+  },
+  "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+  "vcpus": 2,
+  "managed": {
+    "r2r": "Podish.Browser.r2r.x3f2zzdli4.wasm",
+    "r2rSha256": "03c85736d56e7c1883b4dd68bbb38111b64398cdcaa06d256f6da4a03bb2347b",
+    "regeneratedSha256": "ff1d396759b99aef951ed9ecb0f9d27e5a4487f986380e8d00e4a018b332c5b8",
+    "codeSectionSha256": "e94a828a5b7cfb74d0b2c2058fe6b4a3574712ef08536bfe34585d2bf857e0a4",
+    "symbolsSha256": "6b418a083693850166c2858ade20d4a1a8f58a9b046154e5a9b6ac382088ca31"
+  },
+  "baseline": {
+    "seconds": 12.0614,
+    "frames": 330,
+    "fps": 27.36,
+    "intervalsMs": {
+      "median": 34.1949,
+      "p95": 59.365,
+      "maximum": 133.5801
+    },
+    "queueDoneMs": {
+      "median": 0.7249,
+      "p95": 0.8049,
+      "maximum": 1.9551
+    },
+    "firstSubmitMs": {
+      "median": 22.0901,
+      "p95": 44.7851,
+      "maximum": 44.7851
+    },
+    "gapsOver50Ms": 33,
+    "intervals": 322,
+    "forcedStopCode": 1,
+    "jitInstallFailures": 0,
+    "drags": [
+      {
+        "x": 295,
+        "y": 436,
+        "z": 170,
+        "start": 154701.035,
+        "end": 156217.075,
+        "moves": 89,
+        "listDelta": 12.065,
+        "count": 44,
+        "fps": 29.023
+      },
+      {
+        "x": 295,
+        "y": 170,
+        "z": 436,
+        "start": 156964.41,
+        "end": 158467.01,
+        "moves": 88,
+        "listDelta": 12.0091,
+        "count": 38,
+        "fps": 25.2895
+      },
+      {
+        "x": 295,
+        "y": 436,
+        "z": 170,
+        "start": 159213.36,
+        "end": 160716.915,
+        "moves": 90,
+        "listDelta": 12.065,
+        "count": 44,
+        "fps": 29.264
+      },
+      {
+        "x": 295,
+        "y": 170,
+        "z": 436,
+        "start": 161465.485,
+        "end": 162983.47,
+        "moves": 83,
+        "listDelta": 13.4713,
+        "count": 43,
+        "fps": 28.327
+      },
+      {
+        "x": 295,
+        "y": 436,
+        "z": 170,
+        "start": 163728.535,
+        "end": 165232.635,
+        "moves": 90,
+        "listDelta": 11.685,
+        "count": 43,
+        "fps": 28.5885
+      },
+      {
+        "x": 295,
+        "y": 170,
+        "z": 436,
+        "start": 165999.39,
+        "end": 167499.97,
+        "moves": 85,
+        "listDelta": 11.685,
+        "count": 41,
+        "fps": 27.3228
+      },
+      {
+        "x": 295,
+        "y": 436,
+        "z": 170,
+        "start": 168282.735,
+        "end": 169783.21,
+        "moves": 84,
+        "listDelta": 12.3866,
+        "count": 44,
+        "fps": 29.324
+      },
+      {
+        "x": 295,
+        "y": 170,
+        "z": 436,
+        "start": 170549.835,
+        "end": 172065.885,
+        "moves": 83,
+        "listDelta": 12.3584,
+        "count": 33,
+        "fps": 21.7671
+      }
+    ]
+  },
+  "trace": {
+    "seconds": 12.0304,
+    "frames": 288,
+    "fps": 23.9393,
+    "intervalsMs": {
+      "median": 37.9851,
+      "p95": 55.3501,
+      "maximum": 126.1399
+    },
+    "queueDoneMs": {
+      "median": 0.7451,
+      "p95": 0.8149,
+      "maximum": 0.9199
+    },
+    "firstSubmitMs": {
+      "median": 32.335,
+      "p95": 142.3749,
+      "maximum": 142.3749
+    },
+    "gapsOver50Ms": 46,
+    "intervals": 280,
+    "forcedStopCode": 1,
+    "jitInstallFailures": 0,
+    "drags": [
+      {
+        "x": 295,
+        "y": 436,
+        "z": 170,
+        "start": 154923.58,
+        "end": 156435.32,
+        "moves": 86,
+        "listDelta": 11.6856,
+        "count": 39,
+        "fps": 25.7981
+      },
+      {
+        "x": 295,
+        "y": 170,
+        "z": 436,
+        "start": 157198.085,
+        "end": 158701.875,
+        "moves": 87,
+        "listDelta": 11.6981,
+        "count": 39,
+        "fps": 25.9345
+      },
+      {
+        "x": 295,
+        "y": 436,
+        "z": 170,
+        "start": 159464.01,
+        "end": 160968.41,
+        "moves": 84,
+        "listDelta": 11.2143,
+        "count": 39,
+        "fps": 25.924
+      },
+      {
+        "x": 295,
+        "y": 170,
+        "z": 436,
+        "start": 161731.915,
+        "end": 163235.035,
+        "moves": 88,
+        "listDelta": 11.2143,
+        "count": 41,
+        "fps": 27.2766
+      },
+      {
+        "x": 295,
+        "y": 436,
+        "z": 170,
+        "start": 163997.145,
+        "end": 165500.63,
+        "moves": 85,
+        "listDelta": 13.7087,
+        "count": 32,
+        "fps": 21.2839
+      },
+      {
+        "x": 295,
+        "y": 170,
+        "z": 436,
+        "start": 166265.87,
+        "end": 167766.595,
+        "moves": 85,
+        "listDelta": 13.7087,
+        "count": 27,
+        "fps": 17.9913
+      },
+      {
+        "x": 295,
+        "y": 436,
+        "z": 170,
+        "start": 168531.65,
+        "end": 170034.775,
+        "moves": 81,
+        "listDelta": 13.0736,
+        "count": 32,
+        "fps": 21.289
+      },
+      {
+        "x": 295,
+        "y": 170,
+        "z": 436,
+        "start": 170783,
+        "end": 172283.04,
+        "moves": 87,
+        "listDelta": 11.6981,
+        "count": 39,
+        "fps": 25.9993
+      }
+    ],
+    "touch": {
+      "sent": 699,
+      "delivered": 699,
+      "matched": 699,
+      "dequeueMs": {
+        "n": 699,
+        "median": 0.0799,
+        "p95": 0.7099,
+        "maximum": 58.7199
+      }
+    },
+    "tickAgeMs": {
+      "n": 671,
+      "median": 2.09,
+      "p95": 2.395,
+      "maximum": 17.065
+    },
+    "fences": {
+      "5": {
+        "spacingMs": {
+          "n": 280,
+          "median": 37.995,
+          "p95": 55.36,
+          "maximum": 126.135
+        },
+        "replyMs": {
+          "n": 288,
+          "median": 0.08,
+          "p95": 0.105,
+          "maximum": 0.13
+        },
+        "pollMs": {
+          "n": 288,
+          "median": 1.26,
+          "p95": 1.58,
+          "maximum": 2.805
+        },
+        "dispatchMs": {
+          "n": 288,
+          "median": 0.055,
+          "p95": 0.07,
+          "maximum": 0.095
+        },
+        "completionMs": {
+          "n": 288,
+          "median": 0.79,
+          "p95": 0.865,
+          "maximum": 0.975
+        }
+      },
+      "21": {
+        "spacingMs": {
+          "n": 281,
+          "median": 39.335,
+          "p95": 57.63,
+          "maximum": 115.5
+        },
+        "replyMs": {
+          "n": 289,
+          "median": 0.06,
+          "p95": 0.08,
+          "maximum": 0.11
+        },
+        "pollMs": {
+          "n": 289,
+          "median": 0.99,
+          "p95": 1.355,
+          "maximum": 2.915
+        },
+        "dispatchMs": {
+          "n": 289,
+          "median": 0.045,
+          "p95": 0.06,
+          "maximum": 0.085
+        },
+        "completionMs": {
+          "n": 289,
+          "median": 0.725,
+          "p95": 0.825,
+          "maximum": 0.93
+        }
+      },
+      "24": {
+        "spacingMs": {
+          "n": 280,
+          "median": 38.4175,
+          "p95": 57.215,
+          "maximum": 120.15
+        },
+        "replyMs": {
+          "n": 288,
+          "median": 0.055,
+          "p95": 0.075,
+          "maximum": 0.11
+        },
+        "pollMs": {
+          "n": 288,
+          "median": 0.955,
+          "p95": 1.14,
+          "maximum": 2.535
+        },
+        "dispatchMs": {
+          "n": 288,
+          "median": 0.035,
+          "p95": 0.055,
+          "maximum": 0.085
+        },
+        "completionMs": {
+          "n": 288,
+          "median": 0.875,
+          "p95": 0.95,
+          "maximum": 2.22
+        }
+      }
+    },
+    "indexedCallCounts": {
+      "all": {
+        "0": 15,
+        "8": 13,
+        "4": 252
+      },
+      "upTo50": {
+        "0": 15,
+        "4": 219
+      },
+      "over50": {
+        "8": 13,
+        "4": 33
+      },
+      "fastFourIndexed": {
+        "4": 219
+      },
+      "slowFourIndexed": {
+        "4": 33
+      },
+      "atLeast80": {
+        "8": 3,
+        "4": 1
+      }
+    },
+    "totalMs": {
+      "ms": 11423.4702,
+      "glesMs": 1190.8,
+      "indexedMs": 520.06,
+      "fenceMs": 55.3702,
+      "sleepMs": 0,
+      "otherMs": 10177.3
+    },
+    "phaseMedianMs": {
+      "all": {
+        "ms": 37.9851,
+        "prevDoneMs": 0.7451,
+        "sendGapMs": 16.695,
+        "dequeueGapMs": 16.8824,
+        "tickGapMs": 16.8075,
+        "glesMs": 4.1875,
+        "indexedMs": 1.85,
+        "fenceMs": 0.195,
+        "sleepMs": 0.0,
+        "otherMs": 33.4975,
+        "longestNoGlesMs": 11.6176,
+        "firstIndexedMs": 15.6549,
+        "afterFirstIndexedMs": 21.3001,
+        "lastFenceToSubmitMs": 3.725,
+        "encodeMs": 0.04
+      },
+      "upTo50": {
+        "ms": 36.7925,
+        "prevDoneMs": 0.7451,
+        "sendGapMs": 16.6825,
+        "dequeueGapMs": 16.7275,
+        "tickGapMs": 16.715,
+        "glesMs": 4.1375,
+        "indexedMs": 1.8275,
+        "fenceMs": 0.1925,
+        "sleepMs": 0.0,
+        "otherMs": 32.3775,
+        "longestNoGlesMs": 11.0075,
+        "firstIndexedMs": 14.9101,
+        "afterFirstIndexedMs": 21.3001,
+        "lastFenceToSubmitMs": 3.3725,
+        "encodeMs": 0.04
+      },
+      "over50": {
+        "ms": 53.4,
+        "prevDoneMs": 0.7451,
+        "sendGapMs": 17.315,
+        "dequeueGapMs": 17.79,
+        "tickGapMs": 17.79,
+        "glesMs": 4.5425,
+        "indexedMs": 1.97,
+        "fenceMs": 0.2175,
+        "sleepMs": 0.0,
+        "otherMs": 48.6875,
+        "longestNoGlesMs": 28.2349,
+        "firstIndexedMs": 31.18,
+        "afterFirstIndexedMs": 21.3275,
+        "lastFenceToSubmitMs": 4.4175,
+        "encodeMs": 0.0449
+      },
+      "fastFourIndexed": {
+        "ms": 37.1899,
+        "prevDoneMs": 0.75,
+        "sendGapMs": 16.69,
+        "dequeueGapMs": 16.755,
+        "tickGapMs": 16.75,
+        "glesMs": 4.155,
+        "indexedMs": 1.84,
+        "fenceMs": 0.1949,
+        "sleepMs": 0,
+        "otherMs": 32.695,
+        "longestNoGlesMs": 11.095,
+        "firstIndexedMs": 14.9101,
+        "afterFirstIndexedMs": 21.3001,
+        "lastFenceToSubmitMs": 3.515,
+        "encodeMs": 0.04
+      },
+      "slowFourIndexed": {
+        "ms": 52.125,
+        "prevDoneMs": 0.75,
+        "sendGapMs": 17.56,
+        "dequeueGapMs": 17.87,
+        "tickGapMs": 17.875,
+        "glesMs": 4.37,
+        "indexedMs": 1.915,
+        "fenceMs": 0.195,
+        "sleepMs": 0,
+        "otherMs": 47.505,
+        "longestNoGlesMs": 29.085,
+        "firstIndexedMs": 32.475,
+        "afterFirstIndexedMs": 19.8901,
+        "lastFenceToSubmitMs": 4.535,
+        "encodeMs": 0.0449
+      },
+      "atLeast80": {
+        "ms": 119.5051,
+        "prevDoneMs": 0.715,
+        "sendGapMs": 17.6725,
+        "dequeueGapMs": 45.575,
+        "tickGapMs": 45.5625,
+        "glesMs": 7.095,
+        "indexedMs": 3.4625,
+        "fenceMs": 0.2626,
+        "sleepMs": 0.0,
+        "otherMs": 113.2625,
+        "longestNoGlesMs": 71.8975,
+        "firstIndexedMs": 49.7776,
+        "afterFirstIndexedMs": 53.8251,
+        "lastFenceToSubmitMs": 5.8775,
+        "encodeMs": 0.045
+      }
+    },
+    "waits": {
+      "all": {
+        "n": 53153,
+        "ms": 1240.845
+      },
+      "105": {
+        "n": 1167,
+        "ms": 556.81
+      },
+      "104": {
+        "n": 3433,
+        "ms": 102.355
+      },
+      "124": {
+        "n": 7789,
+        "ms": 94.55
+      }
+    },
+    "executions": {
+      "all": {
+        "n": 53153,
+        "ms": 830.18
+      },
+      "105": {
+        "n": 1167,
+        "ms": 547.755
+      },
+      "104": {
+        "n": 3433,
+        "ms": 77.805
+      },
+      "124": {
+        "n": 7789,
+        "ms": 28.455
+      }
+    },
+    "indexedDraws": {
+      "all": {
+        "n": 1167,
+        "ms": 544.23
+      },
+      "105": {
+        "n": 1167,
+        "ms": 544.23
+      }
+    }
+  },
+  "profile": {
+    "seconds": 9.047,
+    "frames": 219,
+    "fps": 24.207,
+    "intervalsMs": {
+      "median": 37.53,
+      "p95": 64.0149,
+      "maximum": 137.905
+    },
+    "queueDoneMs": {
+      "median": 0.75,
+      "p95": 0.8198,
+      "maximum": 0.95
+    },
+    "firstSubmitMs": {
+      "median": 36.9701,
+      "p95": 132.8799,
+      "maximum": 132.8799
+    },
+    "gapsOver50Ms": 26,
+    "intervals": 213,
+    "forcedStopCode": 1,
+    "jitInstallFailures": 0,
+    "drags": [
+      {
+        "x": 295,
+        "y": 436,
+        "z": 170,
+        "start": 186067.415,
+        "end": 187582.635,
+        "moves": 88,
+        "listDelta": 13.4696,
+        "count": 30,
+        "fps": 19.7991
+      },
+      {
+        "x": 295,
+        "y": 170,
+        "z": 436,
+        "start": 188331.36,
+        "end": 189850.645,
+        "moves": 85,
+        "listDelta": 12.3794,
+        "count": 32,
+        "fps": 21.0625
+      },
+      {
+        "x": 295,
+        "y": 436,
+        "z": 170,
+        "start": 190596.97,
+        "end": 192100.52,
+        "moves": 87,
+        "listDelta": 11.6976,
+        "count": 41,
+        "fps": 27.2688
+      },
+      {
+        "x": 295,
+        "y": 170,
+        "z": 436,
+        "start": 192846.21,
+        "end": 194350.33,
+        "moves": 90,
+        "listDelta": 12.0652,
+        "count": 37,
+        "fps": 24.5991
+      },
+      {
+        "x": 295,
+        "y": 436,
+        "z": 170,
+        "start": 195114.1,
+        "end": 196615.2,
+        "moves": 86,
+        "listDelta": 11.6856,
+        "count": 39,
+        "fps": 25.9809
+      },
+      {
+        "x": 295,
+        "y": 170,
+        "z": 436,
+        "start": 197363.23,
+        "end": 198866.92,
+        "moves": 86,
+        "listDelta": 13.0736,
+        "count": 40,
+        "fps": 26.6012
+      }
+    ],
+    "touch": {
+      "sent": 534,
+      "delivered": 534,
+      "matched": 534,
+      "dequeueMs": {
+        "n": 534,
+        "median": 0.0899,
+        "p95": 0.9049,
+        "maximum": 81.8349
+      }
+    },
+    "tickAgeMs": {
+      "n": 509,
+      "median": 1.5,
+      "p95": 2.355,
+      "maximum": 18.215
+    },
+    "fences": {
+      "5": {
+        "spacingMs": {
+          "n": 213,
+          "median": 37.54,
+          "p95": 64.01,
+          "maximum": 137.92
+        },
+        "replyMs": {
+          "n": 219,
+          "median": 0.075,
+          "p95": 0.095,
+          "maximum": 0.13
+        },
+        "pollMs": {
+          "n": 219,
+          "median": 1.34,
+          "p95": 1.63,
+          "maximum": 2
+        },
+        "dispatchMs": {
+          "n": 219,
+          "median": 0.05,
+          "p95": 0.065,
+          "maximum": 0.085
+        },
+        "completionMs": {
+          "n": 219,
+          "median": 0.79,
+          "p95": 0.865,
+          "maximum": 0.995
+        }
+      },
+      "21": {
+        "spacingMs": {
+          "n": 215,
+          "median": 38.21,
+          "p95": 60.475,
+          "maximum": 126.98
+        },
+        "replyMs": {
+          "n": 221,
+          "median": 0.065,
+          "p95": 0.095,
+          "maximum": 0.275
+        },
+        "pollMs": {
+          "n": 221,
+          "median": 1,
+          "p95": 1.28,
+          "maximum": 20.42
+        },
+        "dispatchMs": {
+          "n": 221,
+          "median": 0.045,
+          "p95": 0.07,
+          "maximum": 0.09
+        },
+        "completionMs": {
+          "n": 221,
+          "median": 0.73,
+          "p95": 0.82,
+          "maximum": 0.9
+        }
+      },
+      "24": {
+        "spacingMs": {
+          "n": 214,
+          "median": 37.8725,
+          "p95": 61.795,
+          "maximum": 134.675
+        },
+        "replyMs": {
+          "n": 220,
+          "median": 0.055,
+          "p95": 0.065,
+          "maximum": 0.08
+        },
+        "pollMs": {
+          "n": 220,
+          "median": 0.96,
+          "p95": 1.16,
+          "maximum": 1.535
+        },
+        "dispatchMs": {
+          "n": 220,
+          "median": 0.035,
+          "p95": 0.05,
+          "maximum": 0.065
+        },
+        "completionMs": {
+          "n": 220,
+          "median": 0.89,
+          "p95": 0.96,
+          "maximum": 1.07
+        }
+      }
+    },
+    "indexedCallCounts": {
+      "all": {
+        "4": 195,
+        "0": 9,
+        "8": 8,
+        "9": 1
+      },
+      "upTo50": {
+        "4": 178,
+        "0": 9
+      },
+      "over50": {
+        "4": 17,
+        "8": 8,
+        "9": 1
+      },
+      "fastFourIndexed": {
+        "4": 178
+      },
+      "slowFourIndexed": {
+        "4": 17
+      },
+      "atLeast80": {
+        "4": 3,
+        "9": 1
+      }
+    },
+    "totalMs": {
+      "ms": 8638.5496,
+      "glesMs": 920.985,
+      "indexedMs": 395.49,
+      "fenceMs": 41.9796,
+      "sleepMs": 0,
+      "otherMs": 7675.585
+    },
+    "phaseMedianMs": {
+      "all": {
+        "ms": 37.53,
+        "prevDoneMs": 0.75,
+        "sendGapMs": 16.91,
+        "dequeueGapMs": 16.965,
+        "tickGapMs": 16.975,
+        "glesMs": 4.32,
+        "indexedMs": 1.885,
+        "fenceMs": 0.1948,
+        "sleepMs": 0,
+        "otherMs": 33.07,
+        "longestNoGlesMs": 11.1449,
+        "firstIndexedMs": 14.55,
+        "afterFirstIndexedMs": 22.7725,
+        "lastFenceToSubmitMs": 3.865,
+        "encodeMs": 0.04
+      },
+      "upTo50": {
+        "ms": 37.21,
+        "prevDoneMs": 0.7549,
+        "sendGapMs": 16.87,
+        "dequeueGapMs": 16.91,
+        "tickGapMs": 16.91,
+        "glesMs": 4.3,
+        "indexedMs": 1.875,
+        "fenceMs": 0.1899,
+        "sleepMs": 0,
+        "otherMs": 32.685,
+        "longestNoGlesMs": 10.9152,
+        "firstIndexedMs": 14.2075,
+        "afterFirstIndexedMs": 22.7125,
+        "lastFenceToSubmitMs": 3.6949,
+        "encodeMs": 0.04
+      },
+      "over50": {
+        "ms": 59.9751,
+        "prevDoneMs": 0.7275,
+        "sendGapMs": 17.645,
+        "dequeueGapMs": 17.785,
+        "tickGapMs": 17.78,
+        "glesMs": 4.5525,
+        "indexedMs": 1.9575,
+        "fenceMs": 0.22,
+        "sleepMs": 0.0,
+        "otherMs": 53.9525,
+        "longestNoGlesMs": 26.7224,
+        "firstIndexedMs": 27.19,
+        "afterFirstIndexedMs": 34.1425,
+        "lastFenceToSubmitMs": 5.0676,
+        "encodeMs": 0.045
+      },
+      "fastFourIndexed": {
+        "ms": 37.2825,
+        "prevDoneMs": 0.7524,
+        "sendGapMs": 16.905,
+        "dequeueGapMs": 16.955,
+        "tickGapMs": 16.9674,
+        "glesMs": 4.305,
+        "indexedMs": 1.885,
+        "fenceMs": 0.19,
+        "sleepMs": 0.0,
+        "otherMs": 32.785,
+        "longestNoGlesMs": 10.9926,
+        "firstIndexedMs": 14.2075,
+        "afterFirstIndexedMs": 22.7125,
+        "lastFenceToSubmitMs": 3.7525,
+        "encodeMs": 0.04
+      },
+      "slowFourIndexed": {
+        "ms": 55.635,
+        "prevDoneMs": 0.76,
+        "sendGapMs": 17.9,
+        "dequeueGapMs": 18.165,
+        "tickGapMs": 18.115,
+        "glesMs": 4.485,
+        "indexedMs": 1.9,
+        "fenceMs": 0.2099,
+        "sleepMs": 0,
+        "otherMs": 51.08,
+        "longestNoGlesMs": 29.8351,
+        "firstIndexedMs": 32.4399,
+        "afterFirstIndexedMs": 22.74,
+        "lastFenceToSubmitMs": 6.41,
+        "encodeMs": 0.045
+      },
+      "atLeast80": {
+        "ms": 103.91,
+        "prevDoneMs": 0.74,
+        "sendGapMs": 17.95,
+        "dequeueGapMs": 65.1775,
+        "tickGapMs": 65.1775,
+        "glesMs": 4.54,
+        "indexedMs": 1.92,
+        "fenceMs": 0.2626,
+        "sleepMs": 0.0,
+        "otherMs": 99.5775,
+        "longestNoGlesMs": 71.7801,
+        "firstIndexedMs": 19.555,
+        "afterFirstIndexedMs": 77.5,
+        "lastFenceToSubmitMs": 9.5576,
+        "encodeMs": 0.045
+      }
+    },
+    "waits": {
+      "all": {
+        "n": 40790,
+        "ms": 970.15
+      },
+      "105": {
+        "n": 896,
+        "ms": 432.02
+      },
+      "104": {
+        "n": 2653,
+        "ms": 79.76
+      },
+      "124": {
+        "n": 5962,
+        "ms": 73.07
+      }
+    },
+    "executions": {
+      "all": {
+        "n": 40790,
+        "ms": 649.07
+      },
+      "105": {
+        "n": 896,
+        "ms": 424.975
+      },
+      "104": {
+        "n": 2653,
+        "ms": 60.825
+      },
+      "124": {
+        "n": 5962,
+        "ms": 22.68
+      }
+    },
+    "indexedDraws": {
+      "all": {
+        "n": 896,
+        "ms": 422.295
+      },
+      "105": {
+        "n": 896,
+        "ms": 422.295
+      }
+    },
+    "cpu": {
+      "owner": {
+        "dequeueGapsOver50": [
+          {
+            "start": 186934.3199,
+            "ms": 97.565,
+            "topLeafMs": {
+              "AArch64_RunBrowserRound": 89.1901,
+              "waitForSharedStatus interrupt-controller.mjs": 2.585,
+              "S_P_CoreLib_System_Threading_Lock__EnterAndGetCurrentThreadId": 1.504,
+              "wasm-function[0] wasm://wasm/35400132": 1.496,
+              "fiberish::aarch64::StepResult fiberish::aarch64::detail::ExclusiveMemoryOp<fiberish::aarch64::detail::HotRegisters, fiberish::aarch64::detail::HostAtomicTransfers>(fiberish::aarch64::State&, fiberish::aarch64::DecodedInstruction const&, unsigned long long, fiberish::aarch64::detail::HotRegisters const&, fiberish::aarch64::detail::HostAtomicTransfers const&)": 1.483,
+              "bigintToI53Checked dotnet.native.up1s9kl44s.js": 1.3069
+            },
+            "inclusiveMs": {
+              " dotnet.runtime.olbwjq2ug7.js": 97.565,
+              "ExecuteInterpretedMethod": 97.565,
+              "ExecuteInterpretedMethodFromUnmanaged": 97.565,
+              "ExecuteInterpretedMethodWithArgs_PortableEntryPoint(unsigned long, TransitionBlock*, unsigned long, signed char*)": 97.565,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler__RunBrowserSlice": 97.565,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler__RunLoop": 97.565,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler___c___RunBrowserSlice_b__27_0": 97.565,
+              "InterpExecMethod(InterpreterFrame*, InterpMethodContextFrame*, InterpThreadContext*, ExceptionClauseArgs*)": 97.565,
+              "Podish_Browser_Podish_Browser_BrowserExports____Wrapper_RunSchedulerSlice_1018901745": 97.565,
+              "Podish_Browser_Podish_Browser_BrowserExports_____Wrapper_RunSchedulerSlice_1018901745_g____Stub_120_0": 97.565,
+              "S_P_CoreLib_System_Reflection_MethodBaseInvoker__InvokeDirectByRefWithFewArgs": 97.565,
+              "S_P_CoreLib_System_Reflection_MethodBaseInvoker__InvokeWithOneArg": 97.565,
+              "S_P_CoreLib_System_Reflection_RuntimeMethodInfo__Invoke": 97.565,
+              "S_P_CoreLib_System_Threading_ExecutionContext__RunInternal": 97.565,
+              "SystemInteropJS_CallJSExport": 97.565,
+              "SystemInteropJS_CallJSExport dotnet.native.up1s9kl44s.js": 97.565,
+              "System_Runtime_InteropServices_JavaScript_System_Runtime_InteropServices_JavaScript_JSHostImplementation___c__DisplayClass16_0___BindManagedFunction_b__0": 97.565,
+              "WasmInterpreterToR2RThunk(vTip)": 97.565,
+              "WasmInterpreterToR2RThunk(vTp)": 97.565,
+              "ie dotnet.runtime.olbwjq2ug7.js": 97.565,
+              "runSchedulerSlices podish-worker.mjs?vcpus=2&smpProfile=1&decodeCache=1&arenaReclaim=1": 97.565,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler__RunAArch64GuestRound": 93.497,
+              "AArch64_RunBrowserRound": 90.6861,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler_GuestVirtualCpus__Run": 90.6861,
+              "Fiberish_Core_Fiberish_Syscalls_SyscallManager__Handle": 5.3959,
+              "Fiberish_Core_Fiberish_Syscalls_SyscallManager__HandleSyscall_0": 5.3959
+            }
+          },
+          {
+            "start": 193700.5949,
+            "ms": 64.46,
+            "topLeafMs": {
+              "S_P_CoreLib_System_Collections_Generic_Dictionary_2<UInt64__Fiberish_Core_Fiberish_Memory_MappedPageBinding>__FindValue": 18.9451,
+              "Fiberish_Core_Fiberish_Syscalls_ProcFsManager__CountVmaResidentKb": 11.796,
+              "Fiberish_Core_Fiberish_Memory_ProcessPageManager__TryGet": 10.52,
+              "S_P_CoreLib_System_Runtime_CompilerServices_StaticsHelpers__GetGCStaticBase": 9.024,
+              "S_P_CoreLib_System_Collections_Generic_Dictionary_2<UInt64__System___Canon>__FindValue": 7.518,
+              "Fiberish_Core_Fiberish_Syscalls_ProcFsManager__GenerateSmaps": 3.014
+            },
+            "inclusiveMs": {
+              " dotnet.runtime.olbwjq2ug7.js": 59.942,
+              "ExecuteInterpretedMethod": 59.942,
+              "ExecuteInterpretedMethodFromUnmanaged": 59.942,
+              "ExecuteInterpretedMethodWithArgs_PortableEntryPoint(unsigned long, TransitionBlock*, unsigned long, signed char*)": 59.942,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler__RunBrowserSlice": 59.942,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler__RunLoop": 59.942,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler___c___RunBrowserSlice_b__27_0": 59.942,
+              "InterpExecMethod(InterpreterFrame*, InterpMethodContextFrame*, InterpThreadContext*, ExceptionClauseArgs*)": 59.942,
+              "Podish_Browser_Podish_Browser_BrowserExports____Wrapper_RunSchedulerSlice_1018901745": 59.942,
+              "Podish_Browser_Podish_Browser_BrowserExports_____Wrapper_RunSchedulerSlice_1018901745_g____Stub_120_0": 59.942,
+              "S_P_CoreLib_System_Reflection_MethodBaseInvoker__InvokeDirectByRefWithFewArgs": 59.942,
+              "S_P_CoreLib_System_Reflection_MethodBaseInvoker__InvokeWithOneArg": 59.942,
+              "S_P_CoreLib_System_Reflection_RuntimeMethodInfo__Invoke": 59.942,
+              "S_P_CoreLib_System_Threading_ExecutionContext__RunInternal": 59.942,
+              "SystemInteropJS_CallJSExport": 59.942,
+              "SystemInteropJS_CallJSExport dotnet.native.up1s9kl44s.js": 59.942,
+              "System_Runtime_InteropServices_JavaScript_System_Runtime_InteropServices_JavaScript_JSHostImplementation___c__DisplayClass16_0___BindManagedFunction_b__0": 59.942,
+              "WasmInterpreterToR2RThunk(vTip)": 59.942,
+              "WasmInterpreterToR2RThunk(vTp)": 59.942,
+              "ie dotnet.runtime.olbwjq2ug7.js": 59.942,
+              "int RunArm<true>(fiberish::EmuState*, unsigned long long, unsigned long long, bool, bool, bool, int, int, bool, AArch64_RoundStop*)": 59.942,
+              "runSchedulerSlices podish-worker.mjs?vcpus=2&smpProfile=1&decodeCache=1&arenaReclaim=1": 59.942,
+              "AArch64_RunInterruptibleSoloSlice": 59.3041,
+              "Fiberish_Core_Fiberish_Core_Engine__OnNativeInterrupt": 59.3041,
+              "Fiberish_Core_Fiberish_Core_Engine__RunInterruptibleSoloAArch64Slice": 59.3041,
+              "Fiberish_Core_Fiberish_Core_FiberTask__HandleInterrupt": 59.3041,
+              "Fiberish_Core_Fiberish_Core_FiberTask__RunPreparedGuestSlice": 59.3041,
+              "Fiberish_Core_Fiberish_Core_FiberTask__RunSlice": 59.3041,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler__RunSoloAArch64Slice": 59.3041,
+              "Fiberish_Core_Fiberish_Syscalls_ProcFsManager__GenerateSmaps": 59.3041,
+              "Fiberish_Core_Fiberish_Syscalls_SyscallManager__DispatchAArch64Syscall": 59.3041,
+              "Fiberish_Core_Fiberish_Syscalls_SyscallManager__Handle": 59.3041,
+              "Fiberish_Core_Fiberish_Syscalls_SyscallManager__HandleSyscall_0": 59.3041,
+              "Fiberish_Core_Fiberish_Syscalls_SyscallManager__ImplOpenCore": 59.3041,
+              "Fiberish_Core_Fiberish_Syscalls_SyscallManager__SysOpenAt": 59.3041,
+              "Fiberish_Core_Fiberish_VFS__ProcFs_FBB9E35D1E7E10752A581B1CEFBB178C73E026E5DF84DC8928E430A877EA6DF52__ProcDynamicFileInode__BindContext": 59.3041,
+              "Fiberish_Core_Fiberish_VFS__ProcFs_FBB9E35D1E7E10752A581B1CEFBB178C73E026E5DF84DC8928E430A877EA6DF52__ProcDynamicFileInode__BindTaskContext": 59.3041,
+              "Fiberish_Core_Fiberish_VFS__ProcFs_FBB9E35D1E7E10752A581B1CEFBB178C73E026E5DF84DC8928E430A877EA6DF52__ProcPidDirectoryInode___c__DisplayClass5_0___Lookup_b__6": 59.3041,
+              "Fiberish_Core_Fiberish_Syscalls_ProcFsManager__CountVmaResidentKb": 56.2901,
+              "Fiberish_Core_Fiberish_Memory_ProcessPageManager__TryGet": 46.0011,
+              "Fiberish_Core_Fiberish_Memory_AdaptivePageBindingIndex__TryGetAdaptive": 36.9821,
+              "S_P_CoreLib_System_Collections_Generic_Dictionary_2<UInt64__Fiberish_Core_Fiberish_Memory_MappedPageBinding>__FindValue": 23.4591,
+              "S_P_CoreLib_System_Collections_Generic_Dictionary_2<UInt64__Fiberish_Core_Fiberish_Memory_MappedPageBinding>__TryGetValue": 23.4591,
+              "S_P_CoreLib_System_Collections_Generic_Dictionary_2<UInt64__System___Canon>__FindValue": 12.028,
+              "S_P_CoreLib_System_Runtime_CompilerServices_StaticsHelpers__GetGCStaticBase": 9.024
+            }
+          },
+          {
+            "start": 195650.6149,
+            "ms": 65.895,
+            "topLeafMs": {
+              "Fiberish_Core_Fiberish_Memory_VMAManager___c___CaptureDirtySharedFilePages_b__210_0": 7.063,
+              "AArch64_CollectMappedPages": 4.526,
+              "RhpCheckedAssignRef": 4.51,
+              "Fiberish_Core_Fiberish_Memory_VMAManager__VisitNativeMappedPages_0<S_P_CoreLib_System_ValueTuple_4<System___Canon__System___Canon__System___Canon__System___Canon>>": 3.015,
+              "S_P_CoreLib_System_Runtime_CompilerServices_VirtualDispatchHelpers__VirtualFunctionPointer": 3.013,
+              "JIT_PInvokeBegin": 3.003
+            },
+            "inclusiveMs": {
+              " dotnet.runtime.olbwjq2ug7.js": 58.863,
+              "ExecuteInterpretedMethod": 58.863,
+              "ExecuteInterpretedMethodFromUnmanaged": 58.863,
+              "ExecuteInterpretedMethodWithArgs_PortableEntryPoint(unsigned long, TransitionBlock*, unsigned long, signed char*)": 58.863,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler__RunBrowserSlice": 58.863,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler__RunLoop": 58.863,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler___c___RunBrowserSlice_b__27_0": 58.863,
+              "InterpExecMethod(InterpreterFrame*, InterpMethodContextFrame*, InterpThreadContext*, ExceptionClauseArgs*)": 58.863,
+              "Podish_Browser_Podish_Browser_BrowserExports____Wrapper_RunSchedulerSlice_1018901745": 58.863,
+              "Podish_Browser_Podish_Browser_BrowserExports_____Wrapper_RunSchedulerSlice_1018901745_g____Stub_120_0": 58.863,
+              "S_P_CoreLib_System_Reflection_MethodBaseInvoker__InvokeDirectByRefWithFewArgs": 58.863,
+              "S_P_CoreLib_System_Reflection_MethodBaseInvoker__InvokeWithOneArg": 58.863,
+              "S_P_CoreLib_System_Reflection_RuntimeMethodInfo__Invoke": 58.863,
+              "S_P_CoreLib_System_Threading_ExecutionContext__RunInternal": 58.863,
+              "SystemInteropJS_CallJSExport": 58.863,
+              "SystemInteropJS_CallJSExport dotnet.native.up1s9kl44s.js": 58.863,
+              "System_Runtime_InteropServices_JavaScript_System_Runtime_InteropServices_JavaScript_JSHostImplementation___c__DisplayClass16_0___BindManagedFunction_b__0": 58.863,
+              "WasmInterpreterToR2RThunk(vTip)": 58.863,
+              "WasmInterpreterToR2RThunk(vTp)": 58.863,
+              "ie dotnet.runtime.olbwjq2ug7.js": 58.863,
+              "runSchedulerSlices podish-worker.mjs?vcpus=2&smpProfile=1&decodeCache=1&arenaReclaim=1": 58.863,
+              "Fiberish_Core_Fiberish_Syscalls_SyscallManager__Handle": 57.7609,
+              "Fiberish_Core_Fiberish_Syscalls_SyscallManager__HandleSyscall_0": 57.7609,
+              "AArch64_RunInterruptibleSoloSlice": 57.3429,
+              "Fiberish_Core_Fiberish_Core_Engine__RunInterruptibleSoloAArch64Slice": 57.3429,
+              "Fiberish_Core_Fiberish_Core_FiberTask__RunPreparedGuestSlice": 57.3429,
+              "Fiberish_Core_Fiberish_Core_FiberTask__RunSlice": 57.3429,
+              "Fiberish_Core_Fiberish_Core_KernelScheduler__RunSoloAArch64Slice": 57.3429,
+              "int RunArm<true>(fiberish::EmuState*, unsigned long long, unsigned long long, bool, bool, bool, int, int, bool, AArch64_RoundStop*)": 57.3429,
+              "Fiberish_Core_Fiberish_Core_Engine__OnNativeInterrupt": 56.2539,
+              "Fiberish_Core_Fiberish_Core_FiberTask__HandleInterrupt": 56.2539,
+              "Fiberish_Core_Fiberish_Memory_AddressSpacePolicy__MaybeRunMaintenance": 54.269,
+              "Fiberish_Core_Fiberish_Memory_ProcessAddressSpaceSync__SyncAllMappedSharedFiles": 43.735,
+              "Fiberish_Core_Fiberish_Memory_VMAManager__SyncAllMappedSharedFiles_0": 43.735,
+              "Fiberish_Core_Fiberish_Memory_VMAManager__SyncVmArea_4": 43.735,
+              "Fiberish_Core_Fiberish_Memory_VMAManager__CaptureDirtySharedFilePages": 40.734,
+              "Fiberish_Core_Fiberish_Memory_VMAManager__VisitNativeMappedPages_0<S_P_CoreLib_System_ValueTuple_4<System___Canon__System___Canon__System___Canon__System___Canon>>": 31.99,
+              "Fiberish_Core_Fiberish_Memory_VMAManager___c___CaptureDirtySharedFilePages_b__210_0": 17.583,
+              "Fiberish_Core_Fiberish_Core_Engine__CollectMappedPages_0": 11.392,
+              "Fiberish_Core_Fiberish_Memory_AddressSpacePolicy__ReclaimFromCaches": 10.534,
+              "Fiberish_Core_Fiberish_Memory_AddressSpacePolicy__ReclaimIfNeeded": 10.534,
+              "Fiberish_Core_Fiberish_Memory_VMAManager__TryGetSharedFileVmAreaState": 7.243,
+              "Fiberish_Core_Fiberish_Core_Engine__EnsureAddressSpaceSynchronized": 6.866,
+              "Fiberish_Core_Fiberish_Memory_ProcessAddressSpaceSync__SyncEngineBeforeRun": 5.366,
+              "AArch64_CollectMappedPages": 4.526,
+              "Fiberish_Core_Fiberish_Memory_OwnerPageSlots__MarkDirty": 4.519,
+              "SystemNative_GetTimestamp": 4.519,
+              "__clock_gettime": 4.519,
+              "_clock_time_get dotnet.native.up1s9kl44s.js": 4.519,
+              "minipal_hires_ticks": 4.519,
+              "wasm-to-js": 4.519,
+              "RhpCheckedAssignRef": 4.51,
+              "Fiberish_Core_Fiberish_VFS_OverlayInode__ResolveSourceForFile": 4.504,
+              "S_P_CoreLib_System_Collections_Generic_Dictionary_2<System___Canon__System___Canon>__FindValue": 4.504
+            }
+          }
+        ],
+        "sampledMs": 9046.965,
+        "start": 185981.519,
+        "end": 199613.734,
+        "activePercent": {
+          "generated guest Wasm JIT": 20.74,
+          "threaded interpreter handlers": 14.93,
+          "JS host/interop": 13.72,
+          "CoreCLR R2R managed": 10.63,
+          "other guest native CPU/MMU": 9.3,
+          "linked guest Wasm blocks": 8.74,
+          "AArch64_RunBrowserRound": 8.07,
+          "other native runtime": 3.85,
+          "guest decode/cache lookup": 3.0,
+          "IRQ wait": 2.6,
+          "other/unattributed": 1.85,
+          "guest branch/link dispatch": 1.38,
+          "idle/unattributed": 0.43,
+          "CoreCLR GC": 0.43,
+          "JIT builder/cache": 0.14,
+          "guest outer dispatch/run": 0.1
+        },
+        "topLeaves": {
+          "waitForSharedStatus interrupt-controller.mjs": 11.57,
+          "AArch64_RunBrowserRound": 8.07,
+          "int RunArm<true>(fiberish::EmuState*, unsigned long long, unsigned long long, bool, bool, bool, int, int, bool, AArch64_RoundStop*)": 3.07,
+          "X86_BrowserIrqWait": 2.6,
+          "fiberish::aarch64::detail::FPArithmetic(fiberish::aarch64::State&, unsigned int, fiberish::aarch64::detail::FPOp, unsigned long long, unsigned long long, unsigned long long, fiberish::aarch64::detail::FPRound, bool)": 1.17,
+          "fiberish::aarch64::detail::MemoryOpGeneric(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 1.02,
+          "AArch64_RunInterruptibleSoloSlice": 1.0,
+          "X86_BrowserIrqSignal": 0.99,
+          "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::LoadStoreLogic<(fiberish::aarch64::Kind)21, 64u, 1, 0, -1, 0, true, (fiberish::aarch64::detail::TransferMode)0>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*&, unsigned int&), fiberish::aarch64::detail::DispatchPolicy{false, true}>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.98,
+          "fiberish::aarch64::detail::ArmWasmJitBranchIndirect(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.87,
+          "fiberish::aarch64::detail::DecodeFields(unsigned int)": 0.87,
+          "postMessage": 0.85,
+          "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::IntegerLogic<(fiberish::aarch64::Kind)17, 0u, -1, -1, true, (fiberish::aarch64::detail::IntegerForm)0, true>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*&, unsigned int&), fiberish::aarch64::detail::DispatchPolicy{true, false, false, (fiberish::aarch64::detail::DispatchBranch)3}>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.79,
+          "InterpExecMethod(InterpreterFrame*, InterpMethodContextFrame*, InterpThreadContext*, ExceptionClauseArgs*)": 0.76,
+          "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::IntegerLogic<(fiberish::aarch64::Kind)7, 64u, 1, 0, false, (fiberish::aarch64::detail::IntegerForm)0, true>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*&, unsigned int&), fiberish::aarch64::detail::DispatchPolicy{}>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.75,
+          "fiberish::(anonymous namespace)::ReadFast(void*, unsigned long long, void*, unsigned long)": 0.63
+        },
+        "over50Ms": 1725.9858,
+        "over50Percent": {
+          "generated guest Wasm JIT": 17.35,
+          "CoreCLR R2R managed": 15.11,
+          "AArch64_RunBrowserRound": 13.04,
+          "threaded interpreter handlers": 11.9,
+          "JS host/interop": 10.83,
+          "other guest native CPU/MMU": 8.26,
+          "linked guest Wasm blocks": 7.03,
+          "IRQ wait": 5.05,
+          "other native runtime": 3.36,
+          "guest decode/cache lookup": 3.24,
+          "idle/unattributed": 1.68,
+          "guest branch/link dispatch": 1.1,
+          "other/unattributed": 0.98,
+          "CoreCLR GC": 0.61,
+          "V8 GC": 0.3,
+          "guest outer dispatch/run": 0.09
+        }
+      },
+      "gpu": {
+        "dequeueGapsOver50": [
+          {
+            "start": 186934.3199,
+            "ms": 97.565,
+            "topLeafMs": {
+              "(idle)": 97.565
+            },
+            "inclusiveMs": {}
+          },
+          {
+            "start": 193700.5949,
+            "ms": 64.46,
+            "topLeafMs": {
+              "(idle)": 64.46
+            },
+            "inclusiveMs": {}
+          },
+          {
+            "start": 195650.6149,
+            "ms": 65.895,
+            "topLeafMs": {
+              "(idle)": 65.895
+            },
+            "inclusiveMs": {}
+          }
+        ],
+        "sampledMs": 9046.965,
+        "start": 185915.444,
+        "end": 199666.683,
+        "activePercent": {
+          "idle/unattributed": 96.08,
+          "JS host/interop": 2.15,
+          "ANGLE Wasm": 0.91,
+          "other/unattributed": 0.75,
+          "V8 GC": 0.11
+        },
+        "topLeaves": {
+          "(idle)": 95.9,
+          "handleCommand angle-webgpu-worker.mjs": 0.8,
+          "self.onmessage angle-webgpu-worker.mjs": 0.53,
+          "invokeGles angle-webgpu-gles.mjs": 0.3,
+          "js-to-wasm:iiiiiiii:i": 0.19,
+          "(program)": 0.18,
+          "gles angle-webgpu-display.mjs": 0.12,
+          "now": 0.11,
+          "(garbage collector)": 0.11,
+          "createView": 0.11,
+          "writeBuffer": 0.07,
+          "wasm-to-js": 0.07,
+          "createBuffer": 0.06,
+          "getCurrentTexture": 0.06,
+          "submit": 0.05,
+          "makeCurrent angle-webgpu-display.mjs": 0.05
+        },
+        "over50Ms": 1725.9858,
+        "over50Percent": {
+          "idle/unattributed": 96.54,
+          "JS host/interop": 1.81,
+          "ANGLE Wasm": 1.02,
+          "other/unattributed": 0.63
+        }
+      },
+      "peer": {
+        "dequeueGapsOver50": [
+          {
+            "start": 186934.3199,
+            "ms": 97.565,
+            "topLeafMs": {
+              "(idle)": 81.595,
+              "(anonymous namespace)::Worker::Resume(void*)": 5.88,
+              "wasm-function[0] wasm://wasm/8ee904d6": 1.521,
+              "wasm-function[0] wasm://wasm/b1f688e2": 1.511,
+              "Module": 1.508,
+              "wasm-function[0] wasm://wasm/b72e1262": 1.506
+            },
+            "inclusiveMs": {}
+          },
+          {
+            "start": 193700.5949,
+            "ms": 64.46,
+            "topLeafMs": {
+              "(anonymous namespace)::Worker::Resume(void*)": 64.46
+            },
+            "inclusiveMs": {}
+          },
+          {
+            "start": 195650.6149,
+            "ms": 65.895,
+            "topLeafMs": {
+              "(anonymous namespace)::Worker::Resume(void*)": 65.895
+            },
+            "inclusiveMs": {}
+          }
+        ],
+        "sampledMs": 9046.965,
+        "start": 185941.663,
+        "end": 199681.4,
+        "activePercent": {
+          "other native runtime": 90.6,
+          "threaded interpreter handlers": 3.46,
+          "linked guest Wasm blocks": 1.89,
+          "other guest native CPU/MMU": 1.34,
+          "idle/unattributed": 0.92,
+          "generated guest Wasm JIT": 0.78,
+          "guest decode/cache lookup": 0.48,
+          "JS host/interop": 0.18,
+          "other/unattributed": 0.13,
+          "guest branch/link dispatch": 0.1,
+          "JIT builder/cache": 0.08,
+          "V8 GC": 0.03
+        },
+        "topLeaves": {
+          "(anonymous namespace)::Worker::Resume(void*)": 90.45,
+          "(idle)": 0.92,
+          "int RunArm<true>(fiberish::EmuState*, unsigned long long, unsigned long long, bool, bool, bool, int, int, bool, AArch64_RoundStop*)": 0.65,
+          "fiberish::aarch64::detail::MemoryOpGeneric(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.26,
+          "fiberish::aarch64::detail::DecodeFields(unsigned int)": 0.24,
+          "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::IntegerLogic<(fiberish::aarch64::Kind)17, 0u, -1, -1, true, (fiberish::aarch64::detail::IntegerForm)0, true>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*&, unsigned int&), fiberish::aarch64::detail::DispatchPolicy{true, false, false, (fiberish::aarch64::detail::DispatchBranch)3}>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.23,
+          "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::LoadStoreLogic<(fiberish::aarch64::Kind)21, 64u, 1, 0, -1, 0, true, (fiberish::aarch64::detail::TransferMode)1>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*&, unsigned int&), fiberish::aarch64::detail::DispatchPolicy{false, true}>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.22,
+          "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::LoadStoreLogic<(fiberish::aarch64::Kind)21, 32u, 1, 0, -1, 0, true, (fiberish::aarch64::detail::TransferMode)1>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*&, unsigned int&), fiberish::aarch64::detail::DispatchPolicy{false, true}>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.21,
+          "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::LoadStoreLogic<(fiberish::aarch64::Kind)21, 64u, 0, 0, -1, 0, true, (fiberish::aarch64::detail::TransferMode)1>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*&, unsigned int&), fiberish::aarch64::detail::DispatchPolicy{false, true}>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.17,
+          "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::LoadStoreLogic<(fiberish::aarch64::Kind)23, 64u, 0, 0, -1, 0, true, (fiberish::aarch64::detail::TransferMode)1>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*&, unsigned int&), fiberish::aarch64::detail::DispatchPolicy{false, true}>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.17,
+          "fiberish::(anonymous namespace)::ReadFast(void*, unsigned long long, void*, unsigned long)": 0.15,
+          "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::IntegerLogic<(fiberish::aarch64::Kind)7, 64u, 1, 0, false, (fiberish::aarch64::detail::IntegerForm)0, true>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*&, unsigned int&), fiberish::aarch64::detail::DispatchPolicy{}>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.13,
+          "_emscripten_get_now dotnet.native.up1s9kl44s.js": 0.12,
+          "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::IntegerLogic<(fiberish::aarch64::Kind)20, 0u, -1, -1, true, (fiberish::aarch64::detail::IntegerForm)0, true>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*&, unsigned int&), fiberish::aarch64::detail::DispatchPolicy{true, false, false, (fiberish::aarch64::detail::DispatchBranch)2}>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.12,
+          "fiberish::mem::SoftTlb::fill_arm(unsigned long long, std::byte*, fiberish::mem::Property, bool)": 0.11,
+          "long long fiberish::aarch64::detail::DispatchWrapper<&fiberish::aarch64::StepResult fiberish::aarch64::detail::IntegerLogic<(fiberish::aarch64::Kind)2, 64u, 0, -1, false, (fiberish::aarch64::detail::IntegerForm)0, true>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*&, unsigned int&), fiberish::aarch64::detail::DispatchPolicy{}>(fiberish::aarch64::State&, fiberish::aarch64::detail::DecodedOp const*, long long, unsigned int)": 0.1
+        },
+        "over50Ms": 1725.9858,
+        "over50Percent": {
+          "other native runtime": 86.69,
+          "idle/unattributed": 4.81,
+          "threaded interpreter handlers": 2.92,
+          "linked guest Wasm blocks": 1.66,
+          "other guest native CPU/MMU": 1.29,
+          "generated guest Wasm JIT": 0.96,
+          "guest decode/cache lookup": 0.87,
+          "other/unattributed": 0.26,
+          "JS host/interop": 0.17,
+          "guest branch/link dispatch": 0.17,
+          "JIT builder/cache": 0.17
+        }
+      }
+    }
+  },
+  "partialRunExample": {
+    "submits": [
+      [
+        175745.595,
+        175746.3201
+      ],
+      [
+        175873.6101,
+        175874.5251
+      ]
+    ],
+    "touchDequeues": [
+      [
+        175753.7851,
+        295,
+        382,
+        1
+      ],
+      [
+        175770.4951,
+        295,
+        379,
+        1
+      ],
+      [
+        175785.6551,
+        295,
+        377,
+        1
+      ],
+      [
+        175869.1951,
+        295,
+        374,
+        1
+      ],
+      [
+        175869.2401,
+        295,
+        370,
+        1
+      ],
+      [
+        175869.2451,
+        295,
+        368,
+        1
+      ],
+      [
+        175869.2501,
+        295,
+        365,
+        1
+      ],
+      [
+        175870.4751,
+        295,
+        362,
+        1
+      ]
+    ],
+    "ticks": [
+      [
+        175753.7001,
+        2.09
+      ],
+      [
+        175770.4801,
+        2.205
+      ],
+      [
+        175785.6451,
+        0.7
+      ],
+      [
+        175869.1851,
+        17.575
+      ],
+      [
+        175870.4701,
+        2.195
+      ]
+    ],
+    "gpuFences": [
+      [
+        175748.29,
+        21,
+        6,
+        53,
+        0,
+        0.06,
+        0.875
+      ],
+      [
+        175784.93,
+        24,
+        1,
+        0,
+        0,
+        0.04,
+        0.87
+      ],
+      [
+        175873.555,
+        5,
+        0,
+        0,
+        2,
+        0.065,
+        0.97
+      ]
+    ]
+  }
+}

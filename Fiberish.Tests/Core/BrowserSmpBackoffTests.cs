@@ -27,6 +27,44 @@ public sealed class BrowserSmpBackoffTests
     }
 
     [Fact]
+    public void AdaptiveBurstRequiresTwoShortProbesAndStillExpires()
+    {
+        var policy = new BrowserSmpBackoff();
+        for (int i = 0; i < 8; ++i)
+        {
+            Assert.False(policy.TrySolo(0));
+            policy.Observe(99, true, adaptive: true);
+        }
+        for (int burst = 0; burst < 3; ++burst)
+        {
+            for (int i = 0; i < 32; ++i) Assert.True(policy.TrySolo(0));
+            Assert.False(policy.TrySolo(0));
+            policy.Observe(99, true, adaptive: true);
+            Assert.False(policy.TrySolo(0));
+            policy.Observe(99, true, adaptive: true);
+        }
+        Assert.False(policy.TrySolo(Stopwatch.Frequency / 500));
+    }
+
+    [Theory]
+    [InlineData(100, true)]
+    [InlineData(1, false)]
+    public void OneNonServiceOrLongProbeRestoresFullObservationWindow(int us, bool service)
+    {
+        var policy = new BrowserSmpBackoff();
+        for (int i = 0; i < 8; ++i) policy.Observe(1, true, adaptive: true);
+        Assert.False(policy.TrySolo(Stopwatch.Frequency / 500));
+        policy.Observe(1, true, adaptive: true);
+        policy.Observe((uint)us, service, adaptive: true);
+        for (int i = 0; i < 6; ++i)
+        {
+            Assert.False(policy.TrySolo(0));
+            policy.Observe(1, i < 4, adaptive: true);
+        }
+        Assert.True(policy.TrySolo(0));
+    }
+
+    [Fact]
     public void TimeBudgetExpiresEvenWithUnusedDispatches()
     {
         var policy = new BrowserSmpBackoff();

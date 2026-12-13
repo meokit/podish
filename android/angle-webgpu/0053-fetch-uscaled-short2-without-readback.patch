@@ -1,0 +1,151 @@
+diff --git a/src/compiler/translator/wgsl/RewritePipelineVariables.cpp b/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
+--- a/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
++++ b/src/compiler/translator/wgsl/RewritePipelineVariables.cpp
+@@ -503,6 +503,16 @@
+                     BuildConcatenatedImmutableString(toStruct, ".", userVarNameStr.c_str(), " = ",
+                                                      fromStruct, ".", userVarNameStr.c_str(), ";");
+                 ioblock->angleConversionFuncs.push_back(conversion);
++                if (compiler.getShaderType() == GL_VERTEX_SHADER && ioType == IOType::Input &&
++                    shaderVar.type == GL_FLOAT_VEC2)
++                {
++                    // The pipeline override folds away for ordinary float and normalized inputs.
++                    // Restore the full unsigned short range before calling user code.
++                    const char *name = userVarNameStr.c_str();
++                    ioblock->angleConversionFuncs.push_back(BuildConcatenatedImmutableString(
++                        "if ((ANGLE_uscaled16x2 & ANGLE_bit", name, ") != 0u) { ",
++                        toStruct, ".", name, " = round(", toStruct, ".", name, " * 65535.0); }"));
++                }
+             }
+         }
+     }
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp b/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_wgsl_util.cpp
+@@ -344,6 +344,21 @@
+                            "@group(3) @binding(" + std::to_string(index) + ")");
+         }
+     }
++
++    if (shaderType == gl::ShaderType::Vertex)
++    {
++        // Attribute locations are assigned at link time. Use the same mapped names as
++        // the annotated WGSL inputs, including explicit GLES location bindings.
++        source += "\noverride ANGLE_uscaled16x2 : u32 = 0u;\n";
++        for (const T &input : shaderVars)
++        {
++            if (!input.isBuiltIn() && !input.isArray() && input.getType() == GL_FLOAT_VEC2)
++            {
++                source += "const ANGLE_bit" + input.mappedName + " = 1u << " +
++                          std::to_string(input.getLocation()) + "u;\n";
++            }
++        }
++    }
+     return source;
+ }
+
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.h b/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.h
+--- a/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.h
++++ b/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.h
+@@ -118,7 +118,7 @@
+     uint8_t format;
+     uint8_t slot;
+     uint8_t instanced;
+-    uint8_t pad1;
++    uint8_t uscaled16x2;  // Part of the pipeline key, distinct from GLES normalized data.
+     uint16_t stride : kVertexAttributeStrideBits;
+ };
+
+diff --git a/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp b/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/VertexArrayWgpu.cpp
+@@ -391,6 +391,7 @@
+     gl::AttribArray<size_t> offsets = {};
+     gl::AttribArray<size_t> sizes   = {};
+
++    gl::AttributesMask uscaled16x2;
+     for (size_t location : active)
+     {
+         const gl::VertexAttribute &attrib = attribs[location];
+@@ -420,8 +421,23 @@
+
+         const webgpu::Format &format = contextWgpu->getFormat(attrib.format->glInternalFormat);
+         layout.format                = static_cast<uint8_t>(format.getActualWgpuVertexFormat());
+-        const size_t size            = format.getActualBufferFormat().pixelBytes;
+-        sizes[location]              = size;
++        sizes[location]              = format.getActualBufferFormat().pixelBytes;
++        // WebGPU has no USCALED format. Fetch the same four bytes as Unorm16x2
++        // and undo normalization in the vertex shader. Keep the original float
++        // layout for client arrays, misaligned data and slot overflow fallback.
++        if (attrib.format->id == angle::FormatID::R16G16_USCALED)
++        {
++            for (const gl::ProgramInput &input : executable->getProgramInputs())
++            {
++                if (!input.isBuiltIn() && !input.isArray() && input.getType() == GL_FLOAT_VEC2 &&
++                    input.getLocation() == static_cast<int>(location))
++                {
++                    uscaled16x2.set(location);
++                    break;
++                }
++            }
++        }
++        const size_t size = uscaled16x2[location] ? 4 : sizes[location];
+         const size_t stride          = ComputeVertexAttributeStride(attrib, binding);
+         const size_t offset          = ComputeVertexAttributeOffset(attrib, binding);
+         offsets[location]            = offset;
+@@ -434,7 +450,8 @@
+         // WebGPU's offsets are relative to a 4-aligned buffer binding and
+         // must fit in one stride (or max stride for a zero-stride stream).
+         const bool compatible = buffer && buffer->getSize() != 0 && binding.getDivisor() <= 1 &&
+-                                size > 0 && !format.vertexLoadRequiresConversion() &&
++                                size > 0 && (!format.vertexLoadRequiresConversion() ||
++                                             uscaled16x2[location]) &&
+                                 stride % 4 == 0 && stride <= limits.maxVertexBufferArrayStride &&
+                                 offset % std::min(size_t{4}, size) == 0 &&
+                                 offset - alignedBase + size <= window &&
+@@ -499,6 +516,11 @@
+             layout.offset    = static_cast<uint16_t>(offsets[location] - group.base);
+             layout.stride    = static_cast<uint16_t>(group.stride);
+             layout.instanced = group.instanced;
++            if (uscaled16x2[location])
++            {
++                layout.format      = static_cast<uint8_t>(WGPUVertexFormat_Unorm16x2);
++                layout.uscaled16x2 = true;
++            }
+         }
+         mCurrentArrayBuffers[slot++] = {group.buffer, group.base};
+     }
+diff --git a/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp b/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp
+--- a/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp
++++ b/src/libANGLE/renderer/wgpu/wgpu_pipeline_state.cpp
+@@ -383,6 +383,8 @@
+     // belonging to one slot must occupy a contiguous span in the descriptor.
+     size_t bufferCount = 0;
+     size_t attributeCount = 0;
++    static_assert(gl::MAX_VERTEX_ATTRIBS <= 32);
++    uint32_t uscaled16x2 = 0;
+     gl::AttribArray<WGPUVertexBufferLayout> vertexBuffers;
+     gl::AttribArray<WGPUVertexAttribute> vertexAttribs;
+     for (const PackedVertexAttribute &attrib : mVertexAttributes)
+@@ -415,9 +417,22 @@
+             vertexAttrib.format               = static_cast<WGPUVertexFormat>(attrib.format);
+             vertexAttrib.offset               = attrib.offset;
+             vertexAttrib.shaderLocation       = static_cast<uint32_t>(location);
++            if (attrib.uscaled16x2)
++            {
++                uscaled16x2 |= 1u << location;
++            }
+             ++layout.attributeCount;
+         }
+         ASSERT(layout.attributeCount > 0);
++    }
++    WGPUConstantEntry conversion = WGPU_CONSTANT_ENTRY_INIT;
++    if (uscaled16x2 != 0)
++    {
++        static constexpr char kMask[] = "ANGLE_uscaled16x2";
++        conversion.key                    = {kMask, sizeof(kMask) - 1};
++        conversion.value                  = uscaled16x2;
++        pipelineDesc.vertex.constantCount = 1;
++        pipelineDesc.vertex.constants     = &conversion;
+     }
+     pipelineDesc.vertex.bufferCount = bufferCount;
+     pipelineDesc.vertex.buffers     = vertexBuffers.data();

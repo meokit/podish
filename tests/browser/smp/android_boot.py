@@ -173,8 +173,13 @@ def main():
                         help='Include Settings scrolls after optimized boot (Pocket 13 landscape)')
     parser.add_argument('--boot-log', action='store_true',
                         help='Enable verbose guest logging for the init sys.boot_completed event (diagnostic)')
+    parser.add_argument('--adaptive-backoff', action='store_true',
+                        help='Recheck continuing short service bursts after two SMP rounds')
+    parser.add_argument('--trace-stalls', action='store_true',
+                        help='Trace input, display ticks, GLES and fences during the eight Settings drags')
     parser.add_argument('--cpu-profile', choices=('boot', 'scroll', 'both'),
-                        help='Sample the owner Worker at 10–30s or in extra Settings drags with GLES timing')
+                        help='Sample the owner at 10–30s or during extra drags. With --trace-stalls, '
+                             'also sample graphics and a secondary vCPU during extra drags')
     parser.add_argument('--cache-trace', action='store_true', help='Capture cache.bin from a --boot-profile publish')
     parser.add_argument('--no-module-cache', action='store_true', help='Disable local module reuse for comparison')
     parser.add_argument('--decode-cache', action='store_true', help='Enable shared decode templates')
@@ -185,6 +190,10 @@ def main():
     args = parser.parse_args()
     if args.check_worker_cache and args.vcpus < 2:
         parser.error('--check-worker-cache requires at least two vCPUs')
+    if args.adaptive_backoff and (args.vcpus < 2 or not (args.settings or args.optimized)):
+        parser.error('--adaptive-backoff requires --optimized or --settings and at least two vCPUs')
+    if args.trace_stalls and not args.settings:
+        parser.error('--trace-stalls requires --settings')
     if args.cpu_profile in ('scroll', 'both') and not args.settings:
         parser.error('Scroll profiling requires --settings')
     if args.settings or args.optimized:

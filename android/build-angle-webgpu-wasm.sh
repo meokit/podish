@@ -51,7 +51,8 @@ pbo_direct_patch="$android_dir/angle-webgpu/0049-copy-pbo-directly-to-allocated-
 readback_direct_patch="$android_dir/angle-webgpu/0050-read-mapped-pixels-into-transport-output.patch"
 readback_buffer_patch="$android_dir/angle-webgpu/0051-read-only-buffer-mapped-output.patch"
 readback_seed_patch="$android_dir/angle-webgpu/0052-seed-pixel-output-only-on-native-fallback.patch"
-for patch in "$readback_seed_patch" "$readback_buffer_patch" "$readback_direct_patch" "$pbo_direct_patch" "$external_buffer_patch" "$pbo_snapshot_patch" "$buffer_mapped_write_patch" "$external_upload_patch" "$mapped_rows_patch" "$mapped_write_patch" "$astc_patch" "$unpack_skip_patch" "$uniform_tail_patch" "$readonly_depth_patch" "$switch_default_patch" "$depth_sampling_patch" "$texture_binding_patch" "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
+vertex_fetch_patch="$android_dir/angle-webgpu/0053-fetch-uscaled-short2-without-readback.patch"
+for patch in "$vertex_fetch_patch" "$readback_seed_patch" "$readback_buffer_patch" "$readback_direct_patch" "$pbo_direct_patch" "$external_buffer_patch" "$pbo_snapshot_patch" "$buffer_mapped_write_patch" "$external_upload_patch" "$mapped_rows_patch" "$mapped_write_patch" "$astc_patch" "$unpack_skip_patch" "$uniform_tail_patch" "$readonly_depth_patch" "$switch_default_patch" "$depth_sampling_patch" "$texture_binding_patch" "$npot_texture_patch" "$texture_mip_contents_patch" "$framebuffer_winding_patch" "$triangle_fan_patch" "$legacy_luminance_patch" "$flat_varying_patch" "$packed_vertex_patch"; do
     if git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply --reverse "$patch"
     fi
@@ -107,7 +108,8 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$pbo_direct_patch" \
              "$readback_direct_patch" \
              "$readback_buffer_patch" \
-             "$readback_seed_patch"; do
+             "$readback_seed_patch" \
+             "$vertex_fetch_patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi

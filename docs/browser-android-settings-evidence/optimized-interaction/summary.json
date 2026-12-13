@@ -1,0 +1,869 @@
+{
+  "config": {
+    "version": 1,
+    "name": "Pocket 13",
+    "imagePath": "/fixture/image.json",
+    "memoryMiB": 1536,
+    "orientation": "landscape",
+    "fps": 60
+  },
+  "image": "bc5ff6b86f760a680cbad4d1225c1b3920e6ee236dffc181534615bf76def67e",
+  "query": "vcpus=2&angleWebGpu=1&smpProfile=1&fuseProfile=0&moduleCache=1&workerBlockCache=1&decodeCache=1&arenaReclaim=1&imageIo=parallel&imageCacheRamMiB=1024&imageCacheCompression=on&imageCacheProfile=boot",
+  "chrome": "158.0.8127.108",
+  "base": "077185e3",
+  "originalTrace": {
+    "run": {
+      "native": "dotnet.native.z9jsok4cpq.wasm",
+      "milestones": {
+        "firstFrame": 76.95206000000239,
+        "desktop": 121.01510000002384,
+        "drawer": 148.445155000031,
+        "settings": 154.54880500000715,
+        "dismissed": 160.31527000004053
+      },
+      "forcedStopCode": 1,
+      "jitInstallFailures": [],
+      "errors": [],
+      "seconds": 12.024335000097752,
+      "frames": 312,
+      "fps": 25.94738087365859,
+      "intervalsMs": {
+        "median": 36.842529296875,
+        "p95": 47.94482421875,
+        "maximum": 158.97998046875
+      },
+      "queueDoneMs": {
+        "median": 0.73486328125,
+        "p95": 0.81494140625,
+        "maximum": 2.114990234375
+      },
+      "firstSubmitMs": {
+        "median": 26.5724316239357,
+        "p95": 38.070009768009186,
+        "maximum": 38.070009768009186
+      },
+      "gapsOver50Ms": 12,
+      "intervals": 304,
+      "drags": [
+        {
+          "start": 166030.23000001907,
+          "end": 167535.21500003338,
+          "count": 41,
+          "moves": 90,
+          "listDelta": 12.386643037974684
+        },
+        {
+          "start": 168315.50999999046,
+          "end": 169819.02000004053,
+          "count": 42,
+          "moves": 88,
+          "listDelta": 12.065022784810127
+        },
+        {
+          "start": 170581.4200000167,
+          "end": 172085.21000003815,
+          "count": 39,
+          "moves": 91,
+          "listDelta": 11.684972151898734
+        },
+        {
+          "start": 172834.06499999762,
+          "end": 174335.68000000715,
+          "count": 40,
+          "moves": 88,
+          "listDelta": 12.759098734177215
+        },
+        {
+          "start": 175116.93500000238,
+          "end": 176618.5149999857,
+          "count": 36,
+          "moves": 88,
+          "listDelta": 13.75707341772152
+        },
+        {
+          "start": 177478.7649999857,
+          "end": 178985.19999998808,
+          "count": 40,
+          "moves": 84,
+          "listDelta": 11.684972151898734
+        },
+        {
+          "start": 179733.530000031,
+          "end": 181235.21000003815,
+          "count": 38,
+          "moves": 89,
+          "listDelta": 13.485103797468355
+        },
+        {
+          "start": 182001.11500000954,
+          "end": 183501.85500001907,
+          "count": 36,
+          "moves": 87,
+          "listDelta": 11.23020759493671
+        }
+      ]
+    },
+    "draws": 1256,
+    "ushort2": 628,
+    "allDrawReadMaps": 628,
+    "ushort2Copies": 628,
+    "ushort2ReadMaps": 628,
+    "ushort2MapMs": 518.0299994945526,
+    "ushort2DrawMedianMs": 0.8999999761581421,
+    "glDrawElementsWaitMs": 582.0599988698959,
+    "glDrawElementsWaitMsPerSubmit": 1.8655769194547946,
+    "allGlesWaitMsPerSubmit": 4.298894230180826,
+    "byIndexedDraws": {
+      "all": {
+        "ms": 36.843,
+        "glesMs": 4.16,
+        "indexedMs": 1.82,
+        "windowFinishes": 1.0,
+        "gpuFences": 1.0,
+        "tickGapMs": 16.593,
+        "dequeueGapMs": 16.592,
+        "ticks": 2.0,
+        "n": 304,
+        "over50": 12
+      },
+      "4": {
+        "ms": 36.843,
+        "glesMs": 4.16,
+        "indexedMs": 1.82,
+        "windowFinishes": 1.0,
+        "gpuFences": 1.0,
+        "tickGapMs": 16.588,
+        "dequeueGapMs": 16.592,
+        "ticks": 2.0,
+        "n": 292,
+        "over50": 7
+      },
+      "0": {
+        "ms": 15.333,
+        "glesMs": 1.165,
+        "indexedMs": 0.0,
+        "windowFinishes": 0.0,
+        "gpuFences": 1.0,
+        "tickGapMs": 12.072,
+        "dequeueGapMs": 12.065,
+        "ticks": 1.0,
+        "n": 6,
+        "over50": 0
+      },
+      "8": {
+        "ms": 55.407,
+        "glesMs": 6.92,
+        "indexedMs": 3.515,
+        "windowFinishes": 1.0,
+        "gpuFences": 1.0,
+        "tickGapMs": 17.048,
+        "dequeueGapMs": 17.052,
+        "ticks": 3.5,
+        "n": 6,
+        "over50": 5
+      },
+      "eightThenZero": 0,
+      "zeroThenEight": 5
+    }
+  },
+  "intermediateTrace": {
+    "run": {
+      "native": "dotnet.native.2g31bnq2or.wasm",
+      "milestones": {
+        "firstFrame": 84.02221499997377,
+        "desktop": 133.38510500001908,
+        "drawer": 166.07985000002384,
+        "settings": 172.28427499997616,
+        "dismissed": 178.01702999997138
+      },
+      "forcedStopCode": 1,
+      "jitInstallFailures": [],
+      "errors": [],
+      "seconds": 12.085204999923706,
+      "frames": 329,
+      "fps": 27.22336940102191,
+      "intervalsMs": {
+        "median": 35.22998046875,
+        "p95": 57.385009765625,
+        "maximum": 94.864990234375
+      },
+      "queueDoneMs": {
+        "median": 0.72998046875,
+        "p95": 0.81494140625,
+        "maximum": 1.71484375
+      },
+      "firstSubmitMs": {
+        "median": 27.394965827465057,
+        "p95": 33.015048801898956,
+        "maximum": 33.015048801898956
+      },
+      "gapsOver50Ms": 34,
+      "intervals": 321,
+      "drags": [
+        {
+          "start": 183698.7950000167,
+          "end": 185221.25499999523,
+          "count": 40,
+          "moves": 91,
+          "listDelta": 13.774308860759493
+        },
+        {
+          "start": 185984.03500002623,
+          "end": 187503.00499999523,
+          "count": 40,
+          "moves": 90,
+          "listDelta": 13.48292658227848
+        },
+        {
+          "start": 188251.93500000238,
+          "end": 189754.07499998808,
+          "count": 40,
+          "moves": 87,
+          "listDelta": 13.755372151898735
+        },
+        {
+          "start": 190517.625,
+          "end": 192019.62000000477,
+          "count": 43,
+          "moves": 88,
+          "listDelta": 12.063321518987342
+        },
+        {
+          "start": 192788.30500000715,
+          "end": 194319.43500000238,
+          "count": 45,
+          "moves": 88,
+          "listDelta": 13.770875949367088
+        },
+        {
+          "start": 195084.469999969,
+          "end": 196587.88499999046,
+          "count": 39,
+          "moves": 89,
+          "listDelta": 11.739422784810127
+        },
+        {
+          "start": 197335.16500002146,
+          "end": 198837.7950000167,
+          "count": 43,
+          "moves": 87,
+          "listDelta": 12.157498734177215
+        },
+        {
+          "start": 199600.49500000477,
+          "end": 201102.95999997854,
+          "count": 39,
+          "moves": 88,
+          "listDelta": 11.789518987341772
+        }
+      ]
+    },
+    "draws": 1326,
+    "ushort2": 662,
+    "allDrawReadMaps": 0,
+    "ushort2Copies": 0,
+    "ushort2ReadMaps": 0,
+    "ushort2MapMs": 0,
+    "ushort2DrawMedianMs": 0.014999985694885254,
+    "glDrawElementsWaitMs": 28.304999828338623,
+    "glDrawElementsWaitMsPerSubmit": 0.08603343412868883,
+    "allGlesWaitMsPerSubmit": 2.551048628102682,
+    "byIndexedDraws": {
+      "all": {
+        "ms": 35.23,
+        "glesMs": 2.41,
+        "indexedMs": 0.045,
+        "windowFinishes": 1.0,
+        "gpuFences": 1.0,
+        "tickGapMs": 16.825,
+        "dequeueGapMs": 16.82,
+        "ticks": 2.0,
+        "n": 321,
+        "over50": 34
+      },
+      "4": {
+        "ms": 35.227,
+        "glesMs": 2.41,
+        "indexedMs": 0.045,
+        "windowFinishes": 1.0,
+        "gpuFences": 1.0,
+        "tickGapMs": 16.97,
+        "dequeueGapMs": 16.96,
+        "ticks": 2.0,
+        "n": 266,
+        "over50": 9
+      },
+      "0": {
+        "ms": 14.165,
+        "glesMs": 1.16,
+        "indexedMs": 0.0,
+        "windowFinishes": 0.0,
+        "gpuFences": 1.0,
+        "tickGapMs": 10.505,
+        "dequeueGapMs": 10.495,
+        "ticks": 1.0,
+        "n": 27,
+        "over50": 0
+      },
+      "8": {
+        "ms": 54.945,
+        "glesMs": 3.785,
+        "indexedMs": 0.095,
+        "windowFinishes": 2.0,
+        "gpuFences": 1.0,
+        "tickGapMs": 16.97,
+        "dequeueGapMs": 17.0,
+        "ticks": 3.0,
+        "n": 28,
+        "over50": 25
+      },
+      "eightThenZero": 5,
+      "zeroThenEight": 26
+    }
+  },
+  "intermediateCpuProfile": {
+    "native": "dotnet.native.2g31bnq2or.wasm",
+    "milestones": {
+      "firstFrame": 84.02221499997377,
+      "desktop": 133.38510500001908,
+      "drawer": 166.07985000002384,
+      "settings": 172.28427499997616,
+      "dismissed": 178.01702999997138
+    },
+    "forcedStopCode": 1,
+    "jitInstallFailures": [],
+    "errors": [],
+    "seconds": 9.028910000026226,
+    "frames": 228,
+    "fps": 25.25221759872872,
+    "intervalsMs": {
+      "median": 37.630126953125,
+      "p95": 58.764892578125,
+      "maximum": 76.10986328125
+    },
+    "queueDoneMs": {
+      "median": 0.719970703125,
+      "p95": 0.840087890625,
+      "maximum": 1.630126953125
+    },
+    "firstSubmitMs": {
+      "median": 32.400078147649765,
+      "p95": 97.86501955986023,
+      "maximum": 97.86501955986023
+    },
+    "gapsOver50Ms": 29,
+    "intervals": 222,
+    "drags": [
+      {
+        "start": 246734.4049999714,
+        "end": 248235.71499997377,
+        "count": 35,
+        "moves": 84,
+        "listDelta": 13.738015189873417
+      },
+      {
+        "start": 249000.3899999857,
+        "end": 250502.37999999523,
+        "count": 36,
+        "moves": 87,
+        "listDelta": 13.356648101265822
+      },
+      {
+        "start": 251332.6700000167,
+        "end": 252834.24000000954,
+        "count": 40,
+        "moves": 89,
+        "listDelta": 12.228293670886076
+      },
+      {
+        "start": 253582.2049999833,
+        "end": 255085.54000002146,
+        "count": 37,
+        "moves": 86,
+        "listDelta": 12.228293670886076
+      },
+      {
+        "start": 255849.2799999714,
+        "end": 257368.0799999833,
+        "count": 40,
+        "moves": 87,
+        "listDelta": 13.077235443037974
+      },
+      {
+        "start": 258149.23000001907,
+        "end": 259651.13499999046,
+        "count": 40,
+        "moves": 86,
+        "listDelta": 13.05773164556962
+      }
+    ],
+    "ownerActivePercent": {
+      "CPU": 60.908,
+      "round": 10.498,
+      "angle": 9.368,
+      "kernel": 8.934,
+      "other": 5.303,
+      "IRQ": 3.529,
+      "otherManaged": 1.459
+    },
+    "touch": {
+      "sent": 531,
+      "delivered": 531,
+      "matched": 531,
+      "dequeueMs": {
+        "n": 531,
+        "median": 0.07007813453674316,
+        "p95": 0.25007814168930054,
+        "maximum": 12.210078120231628
+      }
+    },
+    "kernelStackMs": {
+      "__DispatchIoctl": {
+        "over50_all": 171.217,
+        "all": 1166.512,
+        "active_angle": 844.329,
+        "over50_angle": 123.337,
+        "active_other": 56.002,
+        "over50_other": 9.484,
+        "active_kernel": 155.869,
+        "over50_kernel": 23.385,
+        "active_IRQ": 10.522,
+        "over50_IRQ": 3.003,
+        "active_otherManaged": 98.257,
+        "over50_otherManaged": 12.008,
+        "active_CPU": 1.533,
+        "over50_CPU": 0
+      },
+      "__GenerateSmaps": {},
+      "__CountKb": {},
+      "__CountUnboundPages": {},
+      "__MaybeRunMaintenance": {
+        "over50_all": 17.679,
+        "all": 27.796,
+        "active_other": 14.609,
+        "over50_other": 5.996,
+        "active_kernel": 13.187,
+        "over50_kernel": 11.683
+      },
+      "__SyncAllMappedSharedFiles": {
+        "over50_all": 2.677,
+        "all": 2.677,
+        "active_other": 1.494,
+        "over50_other": 1.494,
+        "active_kernel": 1.183,
+        "over50_kernel": 1.183
+      },
+      "__CaptureDirtySharedFilePages": {
+        "over50_all": 2.677,
+        "all": 5.363,
+        "active_other": 1.494,
+        "over50_other": 1.494,
+        "active_kernel": 3.869,
+        "over50_kernel": 1.183
+      },
+      "__ReclaimFromCaches": {
+        "over50_all": 15.002,
+        "all": 15.002,
+        "active_other": 4.502,
+        "over50_other": 4.502,
+        "active_kernel": 10.5,
+        "over50_kernel": 10.5
+      },
+      "__RemoveInodeFromTracking": {
+        "over50_all": 4.425,
+        "all": 52.937,
+        "active_kernel": 52.937,
+        "over50_kernel": 4.425
+      },
+      "SharedFdTable__FindFree": {
+        "over50_all": 9.848,
+        "all": 59.548,
+        "active_kernel": 56.542,
+        "over50_kernel": 9.848,
+        "active_other": 3.006,
+        "over50_other": 0
+      },
+      "__OrderReadyTasks": {
+        "over50_all": 10.597,
+        "all": 72.775,
+        "active_other": 26.287,
+        "over50_other": 5.691,
+        "active_kernel": 46.488,
+        "over50_kernel": 4.906
+      }
+    }
+  },
+  "intermediateWithConcurrentBuild": {
+    "native": "dotnet.native.2g31bnq2or.wasm",
+    "milestones": {
+      "firstFrame": 70.75446000003815,
+      "desktop": 116.99685000002384,
+      "drawer": 144.66285000002384,
+      "settings": 151.4150800000429,
+      "dismissed": 157.20061500000955
+    },
+    "forcedStopCode": 1,
+    "jitInstallFailures": [],
+    "errors": [],
+    "seconds": 12.052714999973775,
+    "frames": 297,
+    "fps": 24.641750842083816,
+    "intervalsMs": {
+      "median": 38.045166015625,
+      "p95": 60.4951171875,
+      "maximum": 146.469970703125
+    },
+    "queueDoneMs": {
+      "median": 0.780029296875,
+      "p95": 0.885009765625,
+      "maximum": 1.02490234375
+    },
+    "firstSubmitMs": {
+      "median": 27.372451156377792,
+      "p95": 37.425078094005585,
+      "maximum": 37.425078094005585
+    },
+    "gapsOver50Ms": 30,
+    "intervals": 289,
+    "drags": [
+      {
+        "start": 162830.19499999285,
+        "end": 164336.530000031,
+        "count": 36,
+        "moves": 89,
+        "listDelta": 11.20306835443038
+      },
+      {
+        "start": 165099.46000003815,
+        "end": 166601.68500000238,
+        "count": 38,
+        "moves": 88,
+        "listDelta": 11.20306835443038
+      },
+      {
+        "start": 167384.60500001907,
+        "end": 168903.0149999857,
+        "count": 37,
+        "moves": 89,
+        "listDelta": 12.428212658227848
+      },
+      {
+        "start": 169666.3899999857,
+        "end": 171168.60000002384,
+        "count": 39,
+        "moves": 88,
+        "listDelta": 12.428212658227848
+      },
+      {
+        "start": 171935.280000031,
+        "end": 173436.12000000477,
+        "count": 42,
+        "moves": 87,
+        "listDelta": 12.805437974683544
+      },
+      {
+        "start": 174200.06999999285,
+        "end": 175702.74500000477,
+        "count": 34,
+        "moves": 88,
+        "listDelta": 14.08899240506329
+      },
+      {
+        "start": 176452.19499999285,
+        "end": 177969.30500000715,
+        "count": 37,
+        "moves": 85,
+        "listDelta": 13.48507341772152
+      },
+      {
+        "start": 178732.155000031,
+        "end": 180235.06499999762,
+        "count": 34,
+        "moves": 88,
+        "listDelta": 12.077974683544303
+      }
+    ]
+  },
+  "earlierOriginal": {
+    "native": "dotnet.native.z9jsok4cpq.wasm",
+    "milestones": {
+      "firstFrame": 73.83333500003815,
+      "desktop": 108.76056499999761,
+      "drawer": 137.7292950000167,
+      "settings": 143.3452000000477,
+      "dismissed": 149.08092500001192
+    },
+    "forcedStopCode": 1,
+    "jitInstallFailures": [],
+    "errors": [],
+    "seconds": 12.061385000109672,
+    "frames": 330,
+    "fps": 27.360041984979286,
+    "intervalsMs": {
+      "median": 34.1949462890625,
+      "p95": 59.364990234375,
+      "maximum": 133.580078125
+    },
+    "queueDoneMs": {
+      "median": 0.724853515625,
+      "p95": 0.804931640625,
+      "maximum": 1.955078125
+    },
+    "firstSubmitMs": {
+      "median": 22.090087860822678,
+      "p95": 44.78511714935303,
+      "maximum": 44.78511714935303
+    },
+    "gapsOver50Ms": 33,
+    "intervals": 322,
+    "drags": [
+      {
+        "start": 154701.03500002623,
+        "end": 156217.07500004768,
+        "count": 44,
+        "moves": 89,
+        "listDelta": 12.065022784810127
+      },
+      {
+        "start": 156964.41000002623,
+        "end": 158467.01000005007,
+        "count": 38,
+        "moves": 88,
+        "listDelta": 12.009124050632911
+      },
+      {
+        "start": 159213.3600000143,
+        "end": 160716.91500002146,
+        "count": 44,
+        "moves": 90,
+        "listDelta": 12.065022784810127
+      },
+      {
+        "start": 161465.4850000143,
+        "end": 162983.4700000286,
+        "count": 43,
+        "moves": 83,
+        "listDelta": 13.471301265822785
+      },
+      {
+        "start": 163728.53500002623,
+        "end": 165232.63500005007,
+        "count": 43,
+        "moves": 90,
+        "listDelta": 11.684972151898734
+      },
+      {
+        "start": 165999.3900000453,
+        "end": 167499.9700000286,
+        "count": 41,
+        "moves": 85,
+        "listDelta": 11.684972151898734
+      },
+      {
+        "start": 168282.7350000143,
+        "end": 169783.21000003815,
+        "count": 44,
+        "moves": 84,
+        "listDelta": 12.386643037974684
+      },
+      {
+        "start": 170549.83500003815,
+        "end": 172065.88500005007,
+        "count": 33,
+        "moves": 83,
+        "listDelta": 12.358369620253164
+      }
+    ]
+  },
+  "control": {
+    "native": "dotnet.native.z9jsok4cpq.wasm",
+    "milestones": {
+      "firstFrame": 81.11935000002384,
+      "desktop": 123.49813499999047,
+      "drawer": 150.79337999999524,
+      "settings": 156.46382499998808,
+      "dismissed": 162.21542500001192
+    },
+    "forcedStopCode": 1,
+    "jitInstallFailures": [],
+    "errors": [],
+    "seconds": 12.02941000008583,
+    "frames": 317,
+    "fps": 26.352082105251895,
+    "intervalsMs": {
+      "median": 36.284912109375,
+      "p95": 49.744873046875,
+      "maximum": 116.840087890625
+    },
+    "queueDoneMs": {
+      "median": 0.719970703125,
+      "p95": 0.800048828125,
+      "maximum": 0.955078125
+    },
+    "firstSubmitMs": {
+      "median": 27.73743164539337,
+      "p95": 34.27992182970047,
+      "maximum": 34.27992182970047
+    },
+    "gapsOver50Ms": 15,
+    "intervals": 309,
+    "drags": [
+      {
+        "start": 167940,
+        "end": 169452.71000003815,
+        "count": 41,
+        "moves": 88,
+        "listDelta": 12.009124050632911
+      },
+      {
+        "start": 170216.18500000238,
+        "end": 171719.375,
+        "count": 35,
+        "moves": 86,
+        "listDelta": 12.065022784810127
+      },
+      {
+        "start": 172482.08500003815,
+        "end": 173986.03500002623,
+        "count": 41,
+        "moves": 84,
+        "listDelta": 11.211291139240506
+      },
+      {
+        "start": 174833.87999999523,
+        "end": 176335.97500002384,
+        "count": 39,
+        "moves": 86,
+        "listDelta": 11.211291139240506
+      },
+      {
+        "start": 177082.63499999046,
+        "end": 178585.98000001907,
+        "count": 42,
+        "moves": 86,
+        "listDelta": 11.211291139240506
+      },
+      {
+        "start": 179350.37999999523,
+        "end": 180850.87999999523,
+        "count": 39,
+        "moves": 89,
+        "listDelta": 11.211291139240506
+      },
+      {
+        "start": 181599.1400000453,
+        "end": 183102.52000004053,
+        "count": 41,
+        "moves": 89,
+        "listDelta": 12.759098734177215
+      },
+      {
+        "start": 183867.50499999523,
+        "end": 185367.74500000477,
+        "count": 39,
+        "moves": 84,
+        "listDelta": 12.759098734177215
+      }
+    ],
+    "wasmSha256": {
+      "native": "9778782ad2aa4c2a1f8fc447f9728a1d8d15a8a389eac8e779f3d59f927a9f05",
+      "r2r": "03c85736d56e7c1883b4dd68bbb38111b64398cdcaa06d256f6da4a03bb2347b",
+      "angle": "a9b1c9e14ebb371a704221014f7cdce0a936eec62d1fdd67ed680f0423dcfabb"
+    }
+  },
+  "final": {
+    "native": "dotnet.native.oj4wmgmtzd.wasm",
+    "milestones": {
+      "firstFrame": 75.64342500001192,
+      "desktop": 112.15091000002623,
+      "drawer": 141.16442500001193,
+      "settings": 146.8671899999976
+    },
+    "forcedStopCode": 1,
+    "jitInstallFailures": [],
+    "errors": [],
+    "seconds": 12.032710000038147,
+    "frames": 363,
+    "fps": 30.167767693133897,
+    "intervalsMs": {
+      "median": 32.705078125,
+      "p95": 50.280029296875,
+      "maximum": 68.60498046875
+    },
+    "queueDoneMs": {
+      "median": 0.735107421875,
+      "p95": 0.81494140625,
+      "maximum": 1.719970703125
+    },
+    "firstSubmitMs": {
+      "median": 22.822700172662735,
+      "p95": 33.695087909698486,
+      "maximum": 33.695087909698486
+    },
+    "gapsOver50Ms": 18,
+    "intervals": 355,
+    "drags": [
+      {
+        "start": 156527.51999998093,
+        "end": 158037.72500002384,
+        "count": 45,
+        "moves": 91,
+        "listDelta": 11.701974683544304
+      },
+      {
+        "start": 158801.10000002384,
+        "end": 160304.43000000715,
+        "count": 43,
+        "moves": 90,
+        "listDelta": 11.685569620253165
+      },
+      {
+        "start": 161067.68500000238,
+        "end": 162571.05500000715,
+        "count": 46,
+        "moves": 90,
+        "listDelta": 12.384445569620253
+      },
+      {
+        "start": 163333.8600000143,
+        "end": 164837.69999998808,
+        "count": 46,
+        "moves": 90,
+        "listDelta": 11.685569620253165
+      },
+      {
+        "start": 165583.780000031,
+        "end": 167088.655000031,
+        "count": 46,
+        "moves": 88,
+        "listDelta": 12.007412658227848
+      },
+      {
+        "start": 167835.31000000238,
+        "end": 169337.19499999285,
+        "count": 46,
+        "moves": 85,
+        "listDelta": 12.06434430379747
+      },
+      {
+        "start": 170100.02499997616,
+        "end": 171604.3450000286,
+        "count": 46,
+        "moves": 91,
+        "listDelta": 12.06434430379747
+      },
+      {
+        "start": 172352.98000001907,
+        "end": 173853.86500000954,
+        "count": 45,
+        "moves": 89,
+        "listDelta": 11.685569620253165
+      }
+    ],
+    "wasmSha256": {
+      "native": "0495b449f41ef0665e78b802b0ab9490bd33196d823f8c5f3cda19c299b0bbfd",
+      "r2r": "c608a0bc987bcd74f8374df0e9ac385df0413f4703fe14ff9e7f1f5090f1b117",
+      "angle": "73d88a090807973b479f892a78628176b063da678f7b6a1b9a409040acd299d5"
+    }
+  }
+}

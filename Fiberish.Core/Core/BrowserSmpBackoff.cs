@@ -9,15 +9,22 @@ internal struct BrowserSmpBackoff
 {
     private int _rounds, _shortServices, _remaining;
     private long _start;
+    private bool _probingBurst;
 
-    internal void Observe(uint longestUs, bool deferred)
+    internal void Observe(uint longestUs, bool deferred, bool adaptive = false)
     {
-        if (deferred && longestUs < 100) ++_shortServices;
-        if (++_rounds < 8) return;
-        if (_shortServices >= 5)
+        bool shortService = deferred && longestUs < 100;
+        if (shortService) ++_shortServices;
+        // After a service burst, two consecutive short probes are enough to
+        // renew the pause. Any other result resumes the normal eight rounds,
+        // including the probes already executed in that window.
+        if (!shortService) _probingBurst = false;
+        if (++_rounds < (_probingBurst ? 2 : 8)) return;
+        if (_probingBurst || _shortServices >= 5)
         {
             _remaining = 32;
             _start = Stopwatch.GetTimestamp();
+            _probingBurst = adaptive;
         }
         _rounds = _shortServices = 0;
     }

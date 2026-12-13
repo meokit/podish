@@ -7,7 +7,7 @@ import time
 class WorkerCpuProfiler:
     """The CDP session is scoped to this browser's own emulator Worker."""
 
-    def __init__(self, browser, page, url):
+    def __init__(self, browser, page, url, script='podish-worker.mjs'):
         self.page = page
         self.cdp = browser.new_browser_cdp_session() if browser else page.context.new_cdp_session(page)
         self.responses, self.seq, self.session_id = {}, 0, None
@@ -19,14 +19,14 @@ class WorkerCpuProfiler:
                 (
                     t
                     for t in targets
-                    if t['type'] == 'worker' and t['url'].startswith(url.rstrip('/') + '/podish-worker.mjs')
+                    if t['type'] == 'worker' and t['url'].startswith(url.rstrip('/') + '/' + script)
                 ),
                 None,
             )
             if worker:
                 break
             if time.monotonic() >= deadline:
-                raise TimeoutError('No emulator Worker target')
+                raise TimeoutError(f'No Worker target for {script}')
             page.wait_for_timeout(20)
         self.session_id = self.cdp.send(
             'Target.attachToTarget', {'targetId': worker['targetId'], 'flatten': False}

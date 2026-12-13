@@ -702,14 +702,21 @@ public partial class VMAManager
         ArgumentNullException.ThrowIfNull(visitor);
         if (start >= end) return;
 
+        var firstMatch = FirstAreaEndingAfter(_vmas, start);
+        for (var i = firstMatch; i < _vmas.Count && _vmas[i].Start < end; i++)
+            visitor(_vmas[i]);
+    }
+
+    internal static int FirstAreaEndingAfter(IReadOnlyList<VmArea> areas, ulong start)
+    {
         var left = 0;
-        var right = _vmas.Count - 1;
-        var firstMatch = _vmas.Count;
+        var right = areas.Count - 1;
+        var firstMatch = areas.Count;
 
         while (left <= right)
         {
             var mid = left + (right - left) / 2;
-            if (_vmas[mid].End > start)
+            if (areas[mid].End > start)
             {
                 firstMatch = mid;
                 right = mid - 1;
@@ -720,8 +727,7 @@ public partial class VMAManager
             }
         }
 
-        for (var i = firstMatch; i < _vmas.Count && _vmas[i].Start < end; i++)
-            visitor(_vmas[i]);
+        return firstMatch;
     }
 
     internal bool TryGetVmaWindowForSyscall(ulong start, ulong end, out int startIndex, out int endIndexExclusive)
@@ -3986,10 +3992,12 @@ public partial class VMAManager
 
         var startPage = captureStart & LinuxConstants.PageMask64;
         var endPageExclusive = (captureEnd + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask64;
-        VisitNativeMappedPages(engine, startPage, endPageExclusive, (engine, vma, mapping, inode),
+        VisitNativeMappedPages(engine, startPage, endPageExclusive, (vma, mapping, inode),
             static (page, state) =>
             {
-                if (!state.engine.IsDirty(page.GuestPage)) return;
+                // CollectMappedPages captures the same dirty bit while walking
+                // the mappings. Avoid a second native lookup per page.
+                if ((page.Flags & X86Native.PageMappingFlags.Dirty) == 0) return;
                 var pageIndex = state.vma.GetPageIndex(page.GuestPage);
                 state.mapping.MarkDirty(pageIndex);
                 state.inode.SetPageDirty(pageIndex);

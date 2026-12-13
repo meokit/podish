@@ -18,6 +18,8 @@ public partial class KernelScheduler
         private long _installs, _reuses, _localReuses, _evictions, _repeated, _migrations;
 
         private BrowserSmpBackoff _backoff;
+        private readonly bool _adaptive = Environment.GetEnvironmentVariable("PODISH_BROWSER_ADAPTIVE_BACKOFF") == "1";
+        private long _rounds, _shortServices;
         private long _soloDispatches;
 
         public bool TrySolo()
@@ -95,7 +97,12 @@ public partial class KernelScheduler
                     Console.WriteLine($"[browser-smp] lane={i} jit_peer_reused");
                 }
             }
-            _backoff.Observe(longestUs, deferred);
+            if (_profile)
+            {
+                ++_rounds;
+                if (deferred && longestUs < 100) ++_shortServices;
+            }
+            _backoff.Observe(longestUs, deferred, _adaptive);
         }
 
         public void Dispose()
@@ -104,8 +111,11 @@ public partial class KernelScheduler
             AArch64Native.DestroyBrowserPool(_pool);
             _pool = 0;
             if (_profile)
+            {
+                Console.WriteLine($"[browser-smp] adaptive_backoff={(_adaptive ? 1 : 0)} rounds={_rounds} short_services={_shortServices}");
                 Console.WriteLine($"[browser-smp] repeated={_repeated} migrations={_migrations} " +
                                   $"compiles={_installs - _reuses - _localReuses} peer_reuses={_reuses} local_reuses={_localReuses} evictions={_evictions} solo_dispatches={_soloDispatches}");
+            }
         }
     }
 }

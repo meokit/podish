@@ -683,6 +683,46 @@ public sealed partial class LtpRegressionTests
     }
 
     [Fact]
+    public async Task ProcFs_SplitAnonymousRangeCountsUnboundPagesAndDoesNotDoubleCountBindings()
+    {
+        using var env = new TestEnv();
+        MapAnonymous(env, MemoryBase, 1024 * Page);
+        var middle = MemoryBase + 512 * Page;
+        var last = MemoryBase + 1023 * Page;
+        long Rss() => long.Parse(ProcFsManager.GenerateStatus(env.Process)
+            .Split("VmRSS:")[1].Split("kB")[0]);
+        var initial = Rss();
+        foreach (var address in new[] { last, MemoryBase, middle })
+            Assert.True(env.Engine.CopyToUser(address, new byte[] { 1 }));
+        Assert.Equal(0, await env.Call("SysMprotect", middle, Page, 1));
+        env.Vma.PageMapping.Release(last, preserveOwnerBinding: true);
+        Assert.False(env.Vma.PageMapping.TryGet(last, out _));
+
+        var smaps = ProcFsManager.GenerateSmaps(env.Process);
+        foreach (var start in new[] { MemoryBase, middle, middle + Page })
+            Assert.Contains("Rss:                       4 kB", smaps.Split($"{start:x8}-")[1].Split("VmFlags")[0]);
+        Assert.Equal(initial + 12, Rss());
+    }
+
+    [Fact]
+    public async Task CaptureDirtySharedPages_OnlyMarksWrittenPagesInRange()
+    {
+        using var env = new TestEnv();
+        var fd = (uint)await env.CreateFile();
+        Assert.Equal(0, await env.Call("SysFtruncate", fd, 3 * Page));
+        Assert.Equal(MemoryBase, (uint)await env.Call("SysMmap2", MemoryBase, 3 * Page, 3, 0x11, fd));
+        var mapping = env.Vma.FindVmArea(MemoryBase)!.VmMapping!;
+        Assert.Single(env.Read(MemoryBase, 1));
+        Assert.True(env.Engine.CopyToUser(MemoryBase + Page, new byte[] { 1 }));
+        Assert.True(env.Engine.CopyToUser(MemoryBase + 2 * Page, new byte[] { 2 }));
+        Assert.False(mapping.IsDirty(1));
+        env.Vma.CaptureDirtySharedPages(env.Engine, MemoryBase, MemoryBase + 2 * Page);
+        Assert.False(mapping.IsDirty(0));
+        Assert.True(mapping.IsDirty(1));
+        Assert.False(mapping.IsDirty(2));
+    }
+
+    [Fact]
     public async Task ProcFs_StatusReportsVmLckForOnFault_AndUntouchedFileAliasDoesNotInheritGlobalCache()
     {
         using var env = new TestEnv();

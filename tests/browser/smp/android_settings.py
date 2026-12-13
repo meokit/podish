@@ -7,6 +7,7 @@ import time
 from io import BytesIO
 from threading import Thread
 
+import drag_trace
 from android_boot import ROOT, check_worker_cache, probe_server
 
 sys.path.insert(0, str(ROOT / 'tests/android'))
@@ -48,18 +49,24 @@ window.drag=async ([x,y,z,ms])=>{
     const t=now();
     client.writeTouch(x,y,true);
     let n=0;
+    const inputs=window.traceInputs ? [t] : undefined;
+    const touches=window.traceInputs ? [[t,x,y,1]] : undefined;
     while(now()-t<ms){
         await new Promise(requestAnimationFrame);
-        client.writeTouch(x,Math.round(y+(z-y)*Math.min(1,(now()-t)/ms)),true);
+        inputs?.push(now());
+        const position=Math.round(y+(z-y)*Math.min(1,(now()-t)/ms));
+        touches?.push([now(),x,position,1]);
+        client.writeTouch(x,position,true);
         n++;
     }
+    touches?.push([now(),x,z,0]);
     client.writeTouch(x,z,false);
-    return {x,y,z,start:t,end:now(),moves:n};
+    return {x,y,z,start:t,end:now(),moves:n,inputs,touches};
 };
 </script>"""
 
 
-def serve(site, image, profile):
+def serve(site, image, profile, trace_stalls=False):
     # Measure final compositor submissions in the served copy. Keep the publish untouched.
     name = 'angle-webgpu-display.mjs'
     js = (site / name).read_text()
@@ -110,6 +117,23 @@ function measureReply(op, response, borrowed) {
                 self.executions?.push([performance.timeOrigin + begin, glesOp, performance.now() - begin]);
         """
         )
+        # Isolate the native indexed draw from EGL binding, argument decoding
+        # and the element array buffer check. Leave that check intact.
+        name = 'angle-webgpu-gles.mjs'
+        js = (site / name).read_text()
+        marker = '        return await gl(...values) ?? 0;\n    }\n\n    if (!resident &&'
+        if js.count(marker) != 1:
+            raise ValueError('Cannot identify the indexed draw dispatch')
+        scripts['/' + name] = js.replace(marker, """
+        if (indexedDraw && self.indexedDraws) {
+            const t = performance.now();
+            const result = await gl(...values);
+            self.indexedDraws?.push([performance.timeOrigin + t, op, performance.now() - t]);
+            return result ?? 0;
+        }
+""" + marker)
+    if trace_stalls:
+        drag_trace.install(site, scripts)
     server = probe_server(site, image, PAGE, scripts)
     Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -126,7 +150,9 @@ def benchmark(pw, args):
     if args.boot_log and not extra:
         extra = '&imageCacheTrace=1'
     out.mkdir(parents=True)
-    server = serve(site, image, args.cpu_profile in ('scroll', 'both'))
+    if args.adaptive_backoff:
+        extra += '&adaptiveBackoff=1'
+    server = serve(site, image, args.trace_stalls or args.cpu_profile in ('scroll', 'both'), args.trace_stalls)
     browser = pw.chromium.launch(channel='chrome')
     cdp = browser.new_browser_cdp_session()
     page = browser.new_page(viewport=dict(width=960, height=540))
@@ -142,6 +168,7 @@ def benchmark(pw, args):
         vcpus=cpus,
         workerBlockCache=True,
         cpuProfile=args.cpu_profile,
+        traceStalls=args.trace_stalls,
         smp=[],
         jitInstallFailures=[],
         milestones={},
@@ -223,6 +250,8 @@ def benchmark(pw, args):
         page.wait_for_timeout(500)
         if cpus >= 2:
             check_worker_cache(result)
+        if args.adaptive_backoff and not any('adaptive_backoff=1 ' in line for line in result['smp']):
+            raise RuntimeError('The published runtime did not confirm adaptive backoff')
         if not result['frames']:
             raise RuntimeError('No WebGPU frame evidence')
         if cpus >= 2 and not any('template_lookups=' in line for line in result['smp']):
@@ -289,6 +318,47 @@ def active_commands(rows, drags):
             row['count'] += 1
             row['ms'] += ms
     return by_op
+
+
+def read_commands(worker, origin, key):
+    # One JSON string avoids Playwright serializing tens of thousands of
+    # individual nested arrays while the guest is still running.
+    payload = worker.evaluate(
+        """([origin,key])=>{
+            const rows=self[key];
+            self[key]=null;
+            return JSON.stringify(rows.map(([t,op,dt])=>[t-origin,op,dt]));
+        }""",
+        [origin, key],
+    )
+    return json.loads(payload)
+
+
+def stall_stats(frames, drags, waits, calls, threshold=80):
+    """Intersect each long submit gap with input and synchronous GLES events."""
+    gaps = []
+    for i, drag in enumerate(drags):
+        rows = [r for r in frames if drag['start'] <= r[0] < drag['end']]
+        for first, second in zip(rows, rows[1:]):
+            lo, hi = first[0], second[0]
+            if hi - lo < threshold:
+                continue
+            points = [lo, *(t for t in drag['inputs'] if lo < t < hi), hi]
+            gap = dict(drag=i, start=lo, ms=hi - lo, moves=len(points) - 2,
+                       inputGapMs=max(b - a for a, b in zip(points, points[1:])),
+                       queueDoneMs=first[1] - lo if len(first) > 1 else None)
+            for name, events in [('waits', waits), ('calls', calls)]:
+                # Include commands that straddle either edge of the gap.
+                overlaps = [(max(lo, t), min(t + dt, hi), op) for t, op, dt in events
+                            if t < hi and t + dt > lo]
+                spans = [b - a for a, b, _ in overlaps]
+                starts = [a for a, _, _ in overlaps] + [hi]
+                ends = [lo] + [b for _, b, _ in overlaps]
+                gap[name] = dict(count=len(spans), ms=sum(spans), maxMs=max(spans, default=0),
+                                 maxOp=overlaps[spans.index(max(spans))][2] if spans else None,
+                                 quietMs=max(a - b for a, b in zip(starts, ends)))
+            gaps.append(gap)
+    return gaps
 
 
 def run_cases(args, browser, page, result, poll, save, shot):
@@ -365,12 +435,31 @@ def run_cases(args, browser, page, result, poll, save, shot):
         if not count:
             continue
         drags = []
-        if group == 'profile':
+        trace = group == 'profile' or (group == 'scroll' and args.trace_stalls)
+        if trace:
             owner = next(w for w in page.workers if '/podish-worker.mjs' in w.url)
             gpu = next(w for w in page.workers if 'angle-webgpu-worker' in w.url)
+            if args.trace_stalls:
+                drag_trace.start(owner, gpu)
             owner.evaluate('self.waits=[]')
-            gpu.evaluate('self.executions=[]')
+            gpu.evaluate('self.executions=[]; self.indexedDraws=[]')
+            page.evaluate('window.traceInputs=true')
+        if group == 'profile':
+            peers = {}
+            if args.trace_stalls:
+                # CDP timestamps and V8 profiles use the monotonic browser clock.
+                session = page.context.new_cdp_session(page)
+                session.send('Performance.enable')
+                metrics = session.send('Performance.getMetrics')['metrics']
+                session.detach()
+                result['profileNavigationStart'] = next(m['value'] for m in metrics if m['name'] == 'NavigationStart')
+                base = page.url.split('/probe')[0] + '/'
+                for name, script in [('gpu', 'angle-webgpu-worker.mjs'), ('peer', 'dotnet.native.')]:
+                    target = next((w.url for w in page.workers if w.url.startswith(base) and '/' + script in w.url), None)
+                    if target:
+                        peers[name] = WorkerCpuProfiler(browser, page, base, target[len(base):])
             profiler = profile()
+            result['profileStartedByMs'] = page.evaluate('now()')
         for i in range(count):
             a, b = (436, 170) if i % 2 == 0 else (170, 436)
             drags.append(page.evaluate('a=>drag(a)', [295, a, b, 1500]))
@@ -385,20 +474,32 @@ def run_cases(args, browser, page, result, poll, save, shot):
             previous = current
             poll()
         if group == 'profile':
+            result['profileEndedAfterMs'] = page.evaluate('now()')
             finish(profiler, 'scroll')
-            for worker, key, field in [(owner, 'waits', 'activeGlesWaits'), (gpu, 'executions', 'activeGlesCalls')]:
-                rows = worker.evaluate(
-                    """([origin,key])=>{
-                        const rows=self[key];
-                        self[key]=null;
-                        return rows.map(([t,op,dt])=>[t-origin,op,dt]);
-                    }""",
-                    [page.evaluate('performance.timeOrigin'), key],
-                )
-                result[field] = active_commands(rows, drags)
+            for name, other in peers.items():
+                finish(other, f'scroll-{name}')
+        if trace:
+            traces = {}
+            prefix = 'active' if group == 'profile' else 'scroll'
+            origin = page.evaluate('performance.timeOrigin')
+            for worker, key, field in [
+                (owner, 'waits', 'GlesWaits'),
+                (gpu, 'executions', 'GlesCalls'),
+                (gpu, 'indexedDraws', 'IndexedDraws'),
+            ]:
+                rows = read_commands(worker, origin, key)
+                if not rows and key != 'indexedDraws':
+                    raise RuntimeError(f'Missing GLES {key}')
+                traces[key] = rows
+                result[prefix + field] = active_commands(rows, drags)
+            if args.trace_stalls:
+                drag_trace.save(args.out / f'{group}-trace.json', owner, gpu, origin, traces)
         save()
         stats = frame_stats(result['frames'], drags)
+        if trace:
+            stats['stalls'] = stall_stats(result['frames'], drags, traces['waits'], traces['executions'])
         result[group] = stats
+        (args.out / 'result.json').write_text(json.dumps(result, indent=2))
         print(
             f"{group}: {stats['frames']} frames in {stats['seconds']:.3f}s, {stats['fps']:.2f} FPS", flush=True
         )

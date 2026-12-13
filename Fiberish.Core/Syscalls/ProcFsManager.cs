@@ -143,12 +143,13 @@ public static class ProcFsManager
         var vmSizeKb = 0L;
         var vmRssKb = 0L;
         var vmas = process.IsCheckpointZombie ? null : process.Mem.VMAs;
+        var resident = vmas == null ? Array.Empty<int>() : process.Mem.PageMapping.CountByArea(vmas);
         for (var i = 0; vmas != null && i < vmas.Count; i++)
         {
             var vma = vmas[i];
             var vmaKb = (long)(vma.Length / 1024);
             vmSizeKb += vmaKb;
-            vmRssKb += CountVmaResidentKb(process, vma);
+            vmRssKb += CountVmaResidentKb(process.Mem.PageMapping, vma, resident[i]);
             if ((vma.Flags & MapFlags.Locked) != 0)
                 lockedKb += vmaKb;
         }
@@ -457,44 +458,25 @@ public static class ProcFsManager
         sb.Append($" {vma.Offset:x8} {dev >> 20:x2}:{dev & 0xFFFFF:x2} {ino,-8} {name}\n");
     }
 
-    private static long CountVmaResidentKb(Process process, VmArea vma)
+    private static long CountVmaResidentKb(ProcessPageManager mapping, VmArea vma, int bound)
     {
-        var pageMapping = process.Mem.PageMapping;
-        var anon = vma.VmAnonVma;
-        var anonCount = anon?.PageCount ?? 0;
-        if (pageMapping.Count == 0 && anonCount == 0)
-            return 0;
+        if ((ulong)bound < vma.Length / LinuxConstants.PageSize && vma.VmAnonVma is { PageCount: > 0 } anon)
+            bound += CountUnboundPages(mapping, vma, anon);
+        return bound * (LinuxConstants.PageSize / 1024L);
+    }
 
-        var vmaPageCount = vma.Length / LinuxConstants.PageSize;
-        if (vmaPageCount > (ulong)pageMapping.Count * 2 + (ulong)anonCount)
-        {
-            var residentPages = pageMapping.CountInRange(vma.Start, vma.End);
-            if (anon != null)
+    private static int CountUnboundPages(ProcessPageManager mapping, VmArea vma, AnonVma anon)
+    {
+        // A private page can remain resident after its guest binding is
+        // removed. Do not count pages from a file's shared cache here.
+        var count = 0;
+        anon.Pages.VisitResidentPagesInRange(vma.GetPageIndex(vma.Start), vma.GetPageIndex(vma.End),
+            (index, page) =>
             {
-                var first = vma.GetPageIndex(vma.Start);
-                var last = vma.GetPageIndex(vma.End);
-                anon.Pages.VisitResidentPagesInRange(first, last, (index, page) =>
-                {
-                    if (!pageMapping.TryGet(vma.GetGuestPageStart(index), out _))
-                        residentPages++;
-                });
-            }
-            return residentPages * 4L;
-        }
-
-        var residentKb = 0L;
-        for (var p = vma.Start; p < vma.End; p += LinuxConstants.PageSize)
-        {
-            if (pageMapping.TryGet(p, out _))
-            {
-                residentKb += 4;
-                continue;
-            }
-
-            if (anonCount > 0 && anon!.PeekPage(vma.GetPageIndex(p)) != IntPtr.Zero)
-                residentKb += 4;
-        }
-        return residentKb;
+                if (!mapping.TryGet(vma.GetGuestPageStart(index), out _))
+                    count++;
+            });
+        return count;
     }
 
     public static string GenerateMaps(Process? process)
@@ -512,12 +494,13 @@ public static class ProcFsManager
         if (process == null || process.IsCheckpointZombie) return string.Empty;
         var sb = new StringBuilder();
         var vmas = process.Mem.VMAs;
+        var resident = process.Mem.PageMapping.CountByArea(vmas);
         for (var i = 0; i < vmas.Count; i++)
         {
             var vma = vmas[i];
             var sizeKb = vma.Length / 1024;
             var isLocked = (vma.Flags & MapFlags.Locked) != 0;
-            var residentKb = CountVmaResidentKb(process, vma);
+            var residentKb = CountVmaResidentKb(process.Mem.PageMapping, vma, resident[i]);
             var lockedKb = isLocked ? residentKb : 0;
 
             AppendVmaHeaderLine(sb, vma);
