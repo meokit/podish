@@ -20,61 +20,39 @@ def read(data, pos):
     raise ValueError("Malformed Wasm u32")
 
 
-def order_cases(members, selected, pairs):
-    # A Wasm br_if can jump forward to a later case. Put strong sources
-    # first and drop backward edges, which also excludes self cycles.
-    candidates = {}
-    for slot in selected:
-        row = pairs.get(str(slot), {})
-        if row:
-            best = max(row, key=row.get)
-            if int(best) in members and row[best] >= max(200, 0.6 * sum(row.values())):
-                candidates[slot] = int(best)
-    return order_predictions(members, candidates)
-
-
 def order_predictions(members, candidates):
     members = sorted(members, key=lambda s: s not in candidates)
     index = {s: i for i, s in enumerate(members)}
     return members, {s: t for s, t in candidates.items() if index[s] < index[t]}
 
 
-def rewrite(path, symbols, width, *, branches=False, counts=None, pairs=None, profile=None):
-    c = Compiler(path, symbols, native=True, branches=branches)
-    if branches:
-        # End at the general test-bit branch so widening the window also
-        # includes the secondary load/store bank.
-        last = max(i for i, name in c.names.items() if name.startswith("IntegerLogic<(Kind)20,"))
-        base = max(1, last + 1 - width)
-    else:
-        base = max(
-            i for i, name in c.names.items() if name.startswith("IntegerLogic<(Kind)2, 32u, 0, -1, false")
-        )
-
+def rewrite(path, symbols, profile):
+    c = Compiler(path, symbols, native=True, branches=True)
+    # The trained window ends at the last test-bit branch and includes
+    # the secondary load/store bank.
+    width = 768
+    last = max(i for i, name in c.names.items() if name.startswith("IntegerLogic<(Kind)20,"))
+    base = max(1, last + 1 - width)
     window = range(base, base + width)
-    if profile is None:
-        eligible = {i for i in window if counts is None or counts.get(str(i), 0) >= 30}
-    else:
-        # The profile records symbols, never table addresses. Equivalent
-        # folded functions may occupy several slots in a single link.
-        seen = Counter()
-        slots = {}
-        for slot, name in sorted((c.names | c.exit_names).items()):
-            key = f"{name}#{seen[name]}"
-            seen[name] += 1
-            if slot in window and key in profile:
-                slots[key] = slot
-        eligible = set(slots.values())
 
+    # Equivalent folded functions can occupy several slots in one link.
+    seen = Counter()
+    slots = {}
+    for slot, name in sorted((c.names | c.exit_names).items()):
+        key = f"{name}#{seen[name]}"
+        seen[name] += 1
+        if slot in window and key in profile:
+            slots[key] = slot
+    eligible = set(slots.values())
     selected = eligible.intersection(c.cases)
     members = sorted(selected | eligible.intersection(c.terminals))
     print(f"{len(selected)} entries, {len(members)-len(selected)} direct exits")
-    if profile is None:
-        members, predictions = order_cases(members, selected, pairs or {})
-    else:
-        edges = {slots[key]: slots[target] for key, target in profile.items()
-                 if key in slots and slots[key] in selected and target in slots}
-        members, predictions = order_predictions(members, edges)
+    edges = {
+        slots[key]: slots[target]
+        for key, target in profile.items()
+        if key in slots and slots[key] in selected and target in slots
+    }
+    members, predictions = order_predictions(members, edges)
     print("Predicted successors", predictions)
     if not selected:
         raise ValueError("Empty dispatch window")
@@ -133,7 +111,7 @@ def main():
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     profile = json.loads(Path(__file__).with_name("dispatch_profile.json").read_text())
-    data, index = rewrite(args.wasm, args.symbols, 768, branches=True, profile=profile)
+    data, index = rewrite(args.wasm, args.symbols, profile)
     args.out.mkdir(parents=True, exist_ok=True)
     destination = args.out / args.wasm.name
     destination.write_bytes(data)

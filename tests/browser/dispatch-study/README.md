@@ -73,74 +73,32 @@ synthetic data. Results measure a long uninterrupted stream. Whole-block
 coverage, entry/exit costs for short blocks and Android FPS require
 separate measurements. See the [results](../../../docs/browser-dispatch-study.md#dispatch-width-sweep).
 
-### Static dispatch in Android
+### Validate the release dispatch loop
 
-Release Browser SMP publishes now include the guarded loop by default.
-For the local comparisons below, create the original publish with
-`--no-guarded-dispatch`. Use its original symbol map, and do not apply
-the transform twice. The standalone tool modifies a copy of that publish.
-It requires Node with Wasm tail calls, WABT and the Python Brotli module.
-Use the same published site and function symbols for both commands.
-The site directory contains `wwwroot`. Use fresh local server origins
-and browser profiles for the two builds because the asset names stay
-the same. The output is for local benchmarks only.
+Release Browser SMP publishes use the checked-in
+[handler profile](../../../Podish.Browser/scripts/dispatch_profile.json).
+The 768-slot window ends at the last test-bit branch. Only the
+fallthrough of a conditional handler loops. Taken branches retain
+their original target entry, budget accounting and slow resolver.
+Guard misses resume the switch.
+
+Use the unmodified linked Wasm and its matching symbol map for the
+differential test. The production transform runs once during publish.
+For a control publish, pass `--no-guarded-dispatch` to the shared
+toolchain. Use separate local origins and fresh profiles for each run.
 
 ```sh
 python3 families/test_static_dispatch.py "$wasm" "$symbols"
-python3 families/static_dispatch.py "$site" "$symbols" "$out" --width 256
-python3 ../smp/android_boot.py "$site/wwwroot" "$image" "$baseline" --settings --cpu-profile scroll --trace-stalls
-python3 ../smp/android_boot.py "$out/site/wwwroot" "$image" "$trial" --settings --cpu-profile scroll --trace-stalls
-python3 ../smp/drag_report.py "$trial" --group profile --symbols "$out/native.symbols"
+python3 ../smp/android_boot.py "$site/wwwroot" "$image" "$trial" --settings --cpu-profile scroll --trace-stalls
+python3 ../smp/drag_report.py "$trial" --group profile --symbols "$published_symbols"
 ```
 
-The decoder already stores a function table index in each slot. The
-generator uses the last matching scalar ADD family as the window start
-for this build. It appends one function to the native module and changes
-only eligible element entries to point to that function. The loop reads
-the original slot index, subtracts the base and executes a br_table.
-Holes and out-of-range targets dispatch through the original table.
-The next eligible handler can re-enter even inside a mixed block.
-Memory misses keep their direct return call to MemoryOpGeneric. The
-JIT, decoded layout and block entry selection are unchanged.
-
-This prototype depends on the specific release ABI, symbol names,
-table layout and WABT disassembly. Check the printed base and member
-count when changing builds. Each matching table entry must run with
-the current pointer addressing its own decoded slot. The Node test
-checks mixed integer traces and the slot passed to a stub on TLB
-miss. The latter uses this build's State layout. Validate Android
-separately for actual memory operations and JIT promotion.
-
-### Profile-guided branch experiment
-
-Use a Settings sampling trace with batched `FAMS` lines in console.log
-and the drag windows in result.json. The ordinary benchmark does not
-produce these training records. Each record holds a lane, block size
-and the sequence of handler table slots. The collector uses the batch
-timestamp and counts all decoded slots, even beyond a taken branch.
-Check the slot-to-symbol mapping against the target publish before
-reusing a trace. A histogram is optional for the branch transform.
-
-```sh
-python3 families/trace_counts.py "$sample_trace" "$training"
-python3 families/static_dispatch.py "$site" "$symbols" "$branch_out" \
-    --branches --width 768 --hist "$training/counts.json"
-python3 families/static_dispatch.py "$site" "$symbols" "$prediction_out" \
-    --branches --width 768 --hist "$training/counts.json" --pairs "$training/pairs.json"
-```
-
-The branch window ends at the last test-bit branch. The histogram
-filter admits IDs seen at least 30 times. A conditional handler must
-have the exact 24-byte fallthrough suffix expected by this build.
-Only that continuation can loop. A taken branch retains its original
-target entry call, budget accounting and slow resolver. B and BR
-remain in the table and can be called directly from the switch.
-
-The optional pair experiment selects one successor per source, requiring
-200 occurrences and 60% of its observations including block exits. It
-reorders cases to support forward jumps and skips backward edges. The
-guard compares the ID loaded by the original handler with the predicted
-ID before branching to that case. A miss resumes the switch.
+The test checks mixed integer traces and the decoded slot passed to a
+stub on TLB miss. For historical Settings traces containing batched
+`FAMS` records, `python3 families/trace_counts.py "$sample_trace" "$training"`
+produces the optional slot histogram used by the width benchmarks.
+It counts decoded slots, including those after a taken branch. Check
+the slot-to-symbol mapping before using a trace from another link.
 
 The Node differential test exercises the build's conditional handlers
 with all NZCV patterns, both register values, valid and invalid links
