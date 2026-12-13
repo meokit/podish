@@ -44,7 +44,7 @@ When all tasks are blocked, the owner waits for external work or the earliest li
 
 ### Syscalls and shared kernel state
 
-A vCPU can complete a synchronous AArch64 syscall and resume guest instructions during its current slice. It uses the original 64-bit syscall arguments and writes the result to the current task. The dispatcher uses thread-local context for the active task and engine. If a syscall needs an owner operation, it preserves the arguments and defers before changing guest buffers or kernel objects. The owner joins the active workers before running the original handler. Ptrace, single stepping, syscall tracing and custom interrupt handlers use the owner path to preserve their callback and restart semantics.
+A vCPU can complete a synchronous AArch64 syscall and resume guest instructions during its current slice. It uses the original 64-bit syscall arguments and writes the result to the current task. On Native, eligible identity and private futex calls use the [direct Rust entry](native-rust-kernel.md#direct-vcpu-entry). The managed dispatcher uses thread-local context for the active task and engine. A fallback leaves registers and guest memory untouched. A parked futex wait already owns its ticket when the scheduler arms it after the join. Ptrace, single stepping, syscall tracing and custom interrupt handlers use the owner path to preserve their callback and restart semantics.
 
 | State | Concurrent access | Mutation and lifetime |
 | --- | --- | --- |

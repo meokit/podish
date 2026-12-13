@@ -10,4 +10,5 @@ mod scheduler;
 mod signal;
 mod task;
 mod timer;
+mod vcpu;
 mod vma;

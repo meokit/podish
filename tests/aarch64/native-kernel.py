@@ -16,6 +16,7 @@ CASES = [
     ("smp-fault-stress", ("64", "--processes")),
     ("smp-syscall-stress", ("fd", "100")),
     ("smp-syscall-stress", ("clock", "100")),
+    ("smp-syscall-stress", ("identity", "10000")),
 ]
 
 

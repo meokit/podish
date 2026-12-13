@@ -20,6 +20,59 @@ public partial class Engine
     internal Waiter? StagedFutexWait { get; set; }
     internal FutexKey? StagedFutexWake { get; set; }
 
+    // Per-engine counters are written by one lane and read after join.
+    internal ulong DirectIdentityCalls { get; private set; }
+    internal ulong DirectFutexCalls { get; private set; }
+    internal ulong DirectFutexParks { get; private set; }
+    internal ulong DirectFutexWakes { get; private set; }
+
+    private static class NativeEntry
+    {
+        [System.Runtime.InteropServices.DllImport(NativeKernel.Library)]
+        private static extern nint fk_vcpu_entry_v1(nuint size);
+
+        // Process-start opt-out for paired runs of the same NativeAOT build.
+        internal static readonly nint Address = Environment.GetEnvironmentVariable("FIBERISH_DISABLE_NATIVE_VCPU") == "1"
+            ? 0 : fk_vcpu_entry_v1((nuint)System.Runtime.CompilerServices.Unsafe.SizeOf<AArch64Native.KernelRound>());
+    }
+
+    private int RunKernelSlice(FiberTask task, ulong budget, int cacheLane, int laneCount, nint stop)
+    {
+        var syscalls = task.Process.Syscalls;
+        var memory = syscalls.Mem;
+        var round = new AArch64Native.KernelRound
+        {
+            Owner = NativeFutex.Key.Of(FutexKey.Private(memory, 0, 0)).OwnerId,
+            UserLimit = UserAddressLimit
+        };
+        var result = AArch64Native.RunKernelSlice(State, budget, cacheLane, laneCount, stop, NativeEntry.Address,
+            task.NativeState, syscalls.Futex.NativeTable, ref round);
+        if (round.Identities == 0 && round.Futexes == 0) return result;
+
+        // A host fallback ends direct dispatch for this slice. A later
+        // managed syscall already recorded its own restart PC.
+        if (!_completedParallelSyscall) task.SyscallEip = round.LastPc - 4;
+        _completedParallelSyscall = true;
+        DirectIdentityCalls += round.Identities;
+        DirectFutexCalls += round.Futexes;
+        if (round.Ticket != 0 || round.Woken != 0)
+        {
+            var key = FutexKey.Private(memory, round.Address & Fiberish.Native.LinuxConstants.PageMask64,
+                (ushort)(round.Address & Fiberish.Native.LinuxConstants.PageOffsetMask));
+            if (round.Ticket != 0)
+            {
+                StagedFutexWait = FutexManager.AdoptTicket(key, round.Mask, round.Ticket, round.Created);
+                DirectFutexParks++;
+            }
+            else
+            {
+                StagedFutexWake = key;
+                DirectFutexWakes += (uint)round.Woken;
+            }
+        }
+        return result;
+    }
+
     // Finish the original SVC through normal async/ptrace bookkeeping. The
     // comparison has already linearized, so FutexWait consumes the ticket
     // without accessing the guest word or registering a second time.
@@ -157,8 +210,16 @@ public partial class Engine
         try
         {
             AssertNotDisposed();
-            var result = AArch64Native.RunCooperativeSlice(State, instructions, stepping ? 1 : 0, cacheLane, laneCount,
-                mixedOwner ? 1 : 0, stop);
+            int result;
+#if FIBER_NATIVE_KERNEL
+            if (CanStageFutex && _taskInterruptHandler != null && ReferenceEquals(InterruptHandler, _taskInterruptHandler) &&
+                Owner is FiberTask task && ReferenceEquals(task.CPU, this) &&
+                NativeEntry.Address != 0 && task.Process.Syscalls.CanEnterNativeKernel(task))
+                result = RunKernelSlice(task, instructions, cacheLane, laneCount, stop);
+            else
+#endif
+                result = AArch64Native.RunCooperativeSlice(State, instructions, stepping ? 1 : 0, cacheLane, laneCount,
+                    mixedOwner ? 1 : 0, stop);
             if (stepping ? result < 0 : result == 0)
                 throw new InvalidOperationException("Native guest execution cannot be re-entered from a callback.");
         }

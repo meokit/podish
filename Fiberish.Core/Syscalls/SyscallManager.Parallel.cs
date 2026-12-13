@@ -9,14 +9,23 @@ public partial class SyscallManager
 {
     internal Action<Engine, uint>? ParallelSyscallDispatching { get; set; }
 
+    private bool CanEnterParallelSyscall(FiberTask task) =>
+        !Strace && task.Ptrace == null && !task.IsRetiring && task.PendingSyscall == null &&
+        task.Status == FiberTaskStatus.Running &&
+        ((task.PendingSignals | task.Process.PendingProcessSignals) & ~task.SignalMask) == 0;
+
+#if FIBER_NATIVE_KERNEL
+    // Signal ingress and policy changes run on the owner after the join.
+    // Filtered calls and hooks still need the per-SVC managed dispatch.
+    internal bool CanEnterNativeKernel(FiberTask task) =>
+        ParallelSyscallDispatching == null && task.SeccompFilters == null && CanEnterParallelSyscall(task);
+#endif
+
     // False means the owner can execute the original SVC. All paths that return
     // false must leave registers, guest buffers and kernel objects untouched.
     internal bool TryHandleParallelSyscall(Engine engine, FiberTask task)
     {
-        if (Strace || task.Ptrace != null || task.IsRetiring || task.PendingSyscall != null ||
-            task.Status != FiberTaskStatus.Running ||
-            ((task.PendingSignals | task.Process.PendingProcessSignals) & ~task.SignalMask) != 0)
-            return false;
+        if (!CanEnterParallelSyscall(task)) return false;
 
         Span<ulong> args = stackalloc ulong[6];
         var number = engine.ReadSyscall(args);

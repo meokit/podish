@@ -1388,7 +1388,8 @@ extern "C++" {
 template <bool Cooperative = false>
 static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, bool block_budget,
                   bool shared_memory = true, [[maybe_unused]] int lane = -1, [[maybe_unused]] int lane_count = 0,
-                  [[maybe_unused]] bool mixed_owner = false, [[maybe_unused]] AArch64_RoundStop* round_stop = nullptr) {
+                  [[maybe_unused]] bool mixed_owner = false, [[maybe_unused]] AArch64_RoundStop* round_stop = nullptr,
+                  [[maybe_unused]] const AArch64_Kernel* kernel = nullptr) {
     if (!state || g_native_execution_active || state->native_execution_active) return step ? -1 : 0;
     ScopedFloatEnvironment float_environment;
     if (!state->mmu.has_arm_address_space()) [[unlikely]]
@@ -1411,7 +1412,7 @@ static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, 
         const auto extra_limit = continuation ? round_stop->continuation_limit.load(std::memory_order_relaxed) : 0;
         const auto result = step ? RunArmEngine(*state, 0, 1, true, false, true)
                                  : RunCooperativeArmRound(*state, budget, shared_memory, round_stop->requested,
-                                                          mixed_owner, continuation, extra_limit);
+                                                          mixed_owner, continuation, extra_limit, kernel);
         if (state->status != EmuStatus::Running && state->status != EmuStatus::Stopped)
             round_stop->requested.fetch_or(kGuestRoundServiceStop, std::memory_order_relaxed);
         return result;
@@ -1480,6 +1481,17 @@ int AArch64_RunCooperativeSlice(EmuState* state, uint64_t budget, int step, int 
     return RunArm<true>(state, 0, budget, exact_step, !exact_step, true, cache_lane, lane_count, mixed_owner != 0,
                         stop);
 }
+
+#if !FIBERCPU_BROWSER_SMP
+int AArch64_RunKernelSlice(EmuState* state, uint64_t budget, int cache_lane, int lane_count, AArch64_RoundStop* stop,
+                           AArch64_KernelEntry enter, const void* task, const void* futex, void* round) {
+    if (!stop || !budget || lane_count < 2 || lane_count > mem::MmuCore::kMaxArmVirtualCpus || cache_lane < 0 ||
+        cache_lane >= lane_count || !enter || !task || !futex || !round)
+        return 0;
+    const AArch64_Kernel kernel{enter, task, futex, round};
+    return RunArm<true>(state, 0, budget, false, true, true, cache_lane, lane_count, false, stop, &kernel);
+}
+#endif
 
 int AArch64_CanInstallFaultPage(EmuState* state, uint64_t address, int shared) {
     return state && state->mmu.can_install_arm_fault_page(address, shared != 0);

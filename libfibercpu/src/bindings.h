@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernel_dispatch.h"
 #include "syscall_frame.h"
 
 #ifdef __cplusplus
@@ -148,6 +149,10 @@ void AArch64_BeginBudgetRoundWithLimit(AArch64_RoundStop* stop, unsigned partici
 int AArch64_PrepareParallelCodeCache(EmuState* state, int lane_count, int exclusive);
 int AArch64_RunCooperativeSlice(EmuState* state, uint64_t budget, int step, int cache_lane, int lane_count,
                                 int mixed_owner, AArch64_RoundStop* stop);
+#if !FIBERCPU_BROWSER_SMP
+int AArch64_RunKernelSlice(EmuState* state, uint64_t budget, int cache_lane, int lane_count, AArch64_RoundStop* stop,
+                           AArch64_KernelEntry enter, const void* task, const void* futex, void* round);
+#endif
 #if FIBERCPU_BROWSER_SMP
 // Only the scheduler owner submits a round. Null states are idle lanes.
 // Results are published after all workers have left native execution.

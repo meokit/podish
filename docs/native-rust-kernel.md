@@ -4,7 +4,7 @@ Native builds of Fiberish.Core and Fiberish.Tests select `FIBER_NATIVE_KERNEL`.
 [The kernel crate](../Fiberish.Kernel/src/lib.rs) uses Rust std with no third-party
 dependencies. [Fiberish.Netstack](../Fiberish.Netstack/Cargo.toml) links it into
 the existing Native cdylib and staticlib so NativeAOT links one Rust runtime and
-allocator. All kernel exports use the `fk_` prefix. Rebuild the Rust artifact
+allocator. All kernel exports use the `fk_` prefix. Rebuild libfibercpu, the Rust artifact
 and the managed assembly together. A pre-migration netstack binary lacks those
 symbols. Wasm32 excludes the Cargo dependency. Browser keeps the managed paths.
 
@@ -17,6 +17,7 @@ symbols. Wasm32 excludes the Cargo dependency. Browser keeps the managed paths.
 | [scheduler](../Fiberish.Kernel/src/scheduler.rs) | Priority donation closure, aging, ordering and affinity assignment | Ready queue, thread context, CPU execution and joins |
 | [timer](../Fiberish.Kernel/src/timer.rs) | Hierarchical wheel, expiration, cancellation and deadline queries | Clock, callback lifetime and execution |
 | [signal](../Fiberish.Kernel/src/signal.rs) | Dispositions, pending queues, masks, delivery and signalfd selection | Guest frames, ptrace, signal delivery and task wake |
+| [vcpu](../Fiberish.Kernel/src/vcpu.rs) | Direct AArch64 SVC dispatch, identity results and private futex operations | Slice admission, handle lifetimes, scheduler handoff and fallback |
 | [futex](../Fiberish.Kernel/src/futex.rs) | Private/shared keyed buckets, ticket registration and cancellation, masked wake, two-key operations and completion FIFOs | Guest memory access, PI owner coordination, timers, delivery of wake callbacks |
 | [vma](../Fiberish.Kernel/src/vma.rs) | Shared range endpoints, ordered index, overlap windows and free region selection | File bindings, splitting and merging, page faults, backing pages, COW and JIT invalidation |
 | [dac](../Fiberish.Kernel/src/dac.rs) | Creation mode, DAC lookup, chmod/chown and sticky directory checks | Inode attributes, supplementary group membership and path resolution |
@@ -43,11 +44,9 @@ logical values and identities, never an FFI address or an allocator index.
   each FD table serializes lookup with publication of its managed root array.
   This replaces the old immutable lookup snapshots. A parallel I/O operation
   pins its file under the table gate and releases the gate before I/O.
-- A worker enters through the existing guarded AArch64 syscall dispatcher.
-  Identity reads 172–178 run in Rust after the existing ABI and seccomp checks.
-  The worker can register private untimed futex waits and claim matching
-  waiters. Blocking the Guest task, resuming it, PI ownership and mapping
-  mutations still require the scheduler.
+- Native AArch64 workers can enter Rust directly for identity reads,
+  private untimed futex registration and wake selection. Blocking the Guest
+  task, resuming it, PI ownership and mapping mutations require the scheduler.
 - VM edits use the existing owner protocol. An atomic boundary alone cannot
   make a multi-step mapping change safe during arbitrary Guest execution.
   Keep the Rust range order and managed file roots aligned at every insertion,
@@ -61,6 +60,37 @@ logical values and identities, never an FFI address or an allocator index.
   Monitor process RSS alongside managed allocation and pause data. The extra
   FFI calls and serialized lookups may affect throughput. Functional tests do
   not establish a performance or GC improvement.
+
+## Direct vCPU entry
+
+The native AArch64 SMP scheduler admits an ordinary, untraced running task
+at the start of a cooperative slice. It checks the installed interrupt
+handler, pending syscall, retirement state and unmasked signals. Mixed-ISA
+rounds, single stepping, syscall observers and any seccomp filter use the
+existing dispatcher. External signals enter through the scheduler's urgent
+queue. The owner applies them after the join.
+
+The P/Invoke to `AArch64_RunKernelSlice` keeps the Rust task and futex table
+alive through SafeHandle marshalling. The [CPU](../libfibercpu/src/aarch64_engine.cpp)
+calls the native function pointer from `fk_vcpu_entry_v1` at SVC, passing
+x0–x8, the advanced PC and a no-fault MMU read function. The CPU stores
+none of these borrowed pointers in a persistent engine or clone. Rust
+handles Linux AArch64 numbers 172–178 and eligible operations on number 98.
+The [ABI](../libfibercpu/src/kernel_dispatch.h) has four outcomes.
+
+| Outcome | CPU action |
+| --- | --- |
+| Return | Write x0 and continue under the usual budget and stop checks |
+| Park | Preserve all arguments for restart, yield, and adopt the ticket on return to the lane |
+| Wake | Write the claimed count to x0 and yield for callback delivery after join |
+| Fallback | Pass the original SVC to the managed handler, keeping the rest of this slice on that path |
+
+The last direct PC and per-engine counts are copied back once per slice.
+A subsequent managed syscall takes precedence for restart bookkeeping.
+The owner adopts a parked wait through its original syscall handler without
+a second comparison or enqueue. Set `FIBERISH_DISABLE_NATIVE_VCPU=1` before
+starting the process to use the managed dispatcher for a comparison run.
+Either path uses the same Rust ticket allocator and buckets.
 
 ## Futex queues and the SMP join
 
@@ -79,8 +109,9 @@ Asterinas disables page faults during the locked comparison. Here the native
 AArch64 CPU already provides aligned atomic loads on stable mappings. A lane
 snapshots the bucket epoch, reads the word with the no-fault helper, and
 validates the epoch under the write lock before enqueue. Every wake advances
-the epoch, including an empty wake. A failed probe or changed epoch defers the
-original syscall for a fresh comparison on the owner. No guest memory access
+the epoch, including an empty wake. A failed probe or changed epoch leaves
+the original syscall available for a fresh comparison by the managed worker
+or owner. No guest memory access
 or managed callback runs under a Rust lock.
 
 Only private WAIT, WAIT_BITSET, WAKE and WAKE_BITSET enter this path, with
@@ -118,5 +149,14 @@ The runner also accepts a managed Podish.Cli.dll. The first guest exercises
 thread identity, signal delivery, pipe duplication, epoll, eventfd, timerfd,
 mprotect, fork, COW, wait and resource limit isolation in one process tree.
 The second guest checks masked waits, CMP_REQUEUE, WAKE_OP and cross-process
-shared mapping identity after fork. Six stress cases then cover futex,
-first-touch faults, FD operations and clocks.
+shared mapping identity after fork. Seven stress cases then cover futex,
+first-touch faults, FD operations, clocks and identity reads.
+
+For a dispatch microbenchmark, build `tests/aarch64/smp-syscall-stress.c` with
+the same Zig flags as the runner and pass `identity 200000`. Four guest
+threads each check gettid and getpid 200,000 times. The expected checksum is
+2,000,000. For a blocking comparison use `smp-futex-stress 10000 queued`
+with checksum 50,005,000. Run the same binary with four vCPUs and region JIT,
+with and without the opt-out above. Discard one warmup per variant and
+alternate the order of paired runs. The printed time covers the guest loop
+through thread joins, excluding CLI startup.

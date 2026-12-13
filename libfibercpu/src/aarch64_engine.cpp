@@ -311,12 +311,19 @@ aarch64::detail::HandlerFunc FindBakedArmSequence(const uint32_t* words, unsigne
 #endif
 #endif
 
+#if FIBERCPU_AARCH64_SMP && !FIBERCPU_BROWSER_SMP
+static int ReadKernelWord(void* cpu, uint64_t address, uint32_t* word) {
+    return static_cast<EmuState*>(cpu)->mmu.copy_arm_guest_no_fault<false>(address, word ? sizeof(*word) : 1, word);
+}
+#endif
+
 template <bool Cooperative>
 static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, bool block_budget,
                             bool shared_memory, [[maybe_unused]] const std::atomic<unsigned>* stop,
                             [[maybe_unused]] bool mixed_owner = false,
                             [[maybe_unused]] std::atomic<unsigned>* initial_lanes = nullptr,
-                            [[maybe_unused]] uint64_t extra_limit = 0) {
+                            [[maybe_unused]] uint64_t extra_limit = 0,
+                            [[maybe_unused]] const AArch64_Kernel* kernel = nullptr) {
     if (!engine.arm) AArch64_Reset(&engine);
 #if FIBERCPU_AARCH64_WASM_JIT
 #if FIBERCPU_BROWSER_SMP
@@ -544,6 +551,25 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                     break;
                 }
 #endif
+#if FIBERCPU_AARCH64_SMP && !FIBERCPU_BROWSER_SMP
+                if constexpr (Cooperative) {
+                    if (kernel) {
+                        uint64_t value = 0;
+                        const int action = kernel->enter(kernel->task, kernel->futex, kernel->round, &engine,
+                                                         ReadKernelWord, cpu.pc, cpu.x.data(), &value);
+                        if (action != ARM_KERNEL_FALLBACK) {
+                            // A parked WAIT needs the original registers for
+                            // owner-side suspension and signal restart.
+                            if (action != ARM_KERNEL_PARK) cpu.x[0] = value;
+                            if (action != ARM_KERNEL_RETURN) engine.status = EmuStatus::Yield;
+                            break;
+                        }
+                        // The host may change policy or task state. Re-enter
+                        // Rust only after the next slice's eligibility check.
+                        kernel = nullptr;
+                    }
+                }
+#endif
                 if (engine.syscall_frame_handler) {
                     X86_SyscallFrame frame{};
                     frame.pc_after = cpu.pc;
@@ -615,12 +641,13 @@ int RunArmEngine(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, 
 
 #if FIBERCPU_AARCH64_SMP
 int RunCooperativeArmRound(EmuState& state, uint64_t budget, bool shared_memory, const std::atomic<unsigned>& stop,
-                           bool mixed_owner, std::atomic<unsigned>* initial_lanes, uint64_t extra_limit) {
+                           bool mixed_owner, std::atomic<unsigned>* initial_lanes, uint64_t extra_limit,
+                           const AArch64_Kernel* kernel) {
     // An owner service stop can arrive while mixed ARM lanes are entering.
     // Keep their first outer checkpoint for that stop. Urgent host ingress
     // uses the first short poll regardless of when the request arrived.
     return RunArmEngineImpl<true>(state, 0, budget, false, true, shared_memory, &stop, mixed_owner, initial_lanes,
-                                  extra_limit);
+                                  extra_limit, kernel);
 }
 #endif
 }  // namespace fiberish

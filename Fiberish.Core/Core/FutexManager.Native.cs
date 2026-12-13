@@ -54,9 +54,9 @@ internal sealed partial class NativeFutex : SafeHandleZeroOrMinusOneIsInvalid
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_wake_op")]
     internal static partial int WakeOp(uint encoded, uint oldValue, out uint newValue);
 
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_wait")]
-    internal static partial int Enqueue(NativeFutex table, Key key, ulong ticket, uint mask, int ownerOnly,
-        ulong epoch);
+    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_register")]
+    internal static partial int Enqueue(NativeFutex table, Key key, uint mask, int ownerOnly,
+        ulong epoch, out ulong ticket);
 
     [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_epoch")]
     internal static partial ulong Epoch(NativeFutex table, Key key);
@@ -93,9 +93,10 @@ public partial class FutexManager
     // and keep new waits rooted on their own engine until the join.
     private readonly NativeFutex _table = new();
     private readonly Dictionary<ulong, Waiter> _pending = [];
-    private long _ticket;
 
 #if FIBER_AARCH64_SMP
+    internal NativeFutex NativeTable => _table;
+
     internal bool CanCompleteEmptyPrivateWake(FutexKey key, int count, uint bitsetMask) =>
         count <= 0 || NativeFutex.HasMatch(_table, NativeFutex.Key.Of(key), bitsetMask) == 0;
 
@@ -131,14 +132,16 @@ public partial class FutexManager
 
     private Waiter? TryEnqueue(FutexKey key, uint mask, bool ownerOnly, NativeFutex.Key native, ulong epoch)
     {
-        var waiter = new Waiter(key) { BitsetMask = mask, Ticket = (ulong)Interlocked.Increment(ref _ticket) };
-        switch (NativeFutex.Enqueue(_table, native, waiter.Ticket, mask, ownerOnly ? 1 : 0, epoch))
-        {
-            case -2: return null;
-            case 0: return waiter;
-            case 1: key.AcquireRef(); return waiter;
-            default: throw new InvalidOperationException("Invalid futex ticket or mask.");
-        }
+        var status = NativeFutex.Enqueue(_table, native, mask, ownerOnly ? 1 : 0, epoch, out var ticket);
+        return status == -2 ? null : AdoptTicket(key, mask, ticket, status);
+    }
+
+    internal static Waiter AdoptTicket(FutexKey key, uint mask, ulong ticket, int created)
+    {
+        if (created is not (0 or 1) || ticket == 0)
+            throw new InvalidOperationException("Invalid futex ticket or mask.");
+        if (created == 1) key.AcquireRef();
+        return new Waiter(key) { BitsetMask = mask, Ticket = ticket };
     }
 
     internal Waiter PrepareWait(FutexKey key, uint bitsetMask = LinuxConstants.FUTEX_BITSET_MATCH_ANY,

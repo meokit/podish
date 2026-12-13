@@ -652,6 +652,98 @@ public class Elf64LoaderTests
 
 #if FIBER_NATIVE_KERNEL
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task KernelSliceHandlesIdentityAndFutexWithOwnerHandoff(bool park, bool filtered)
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        var instructions = new List<uint>();
+        for (uint nr = 172; nr <= 178; nr++)
+        {
+            instructions.Add(0xd2800008u | (nr << 5)); // mov x8, #nr
+            instructions.Add(0xd4000001); // svc #0
+        }
+        instructions.AddRange([
+            0xeb0e001f, // cmp x0, x14 (gettid or filtered result)
+            0x1a9f07ef, // cset w15, ne
+            0xaa1403e0, // mov x0, x20
+            0xd2800c48, // mov x8, #98
+            0xd4000001, // futex
+            0x0b0f0000, // add w0, w0, w15
+            0x52800029, // mov w9, #1
+            0xb9000689, // str w9, [x20, #4] (release peer)
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // exit
+        ]);
+        var spinOffset = (ulong)instructions.Count * 4;
+        instructions.AddRange([
+            0xb9400689, // ldr w9, [x20, #4]
+            0x34ffffe9, // cbz w9, back to ldr
+            0xd2800000, // mov x0, #0
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // exit
+        ]);
+        WriteProgram(runtime, instructions.ToArray());
+        var task = Start(runtime, scheduler);
+        var peer = await task.Clone((int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD |
+                                            LinuxConstants.CLONE_SIGHAND), 0, 0, 0, 0);
+        var cpu = task.CPU;
+        peer.CPU.InstructionPointer = cpu.InstructionPointer + spinOffset;
+        var memory = task.Process.Mem;
+        const ulong address = 1UL << 36;
+        Assert.Equal(address, memory.Mmap(address, 4096, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous | MapFlags.FixedNoReplace, null, 0, "[kernel-svc]", cpu));
+        Assert.True(cpu.CopyToUser(address, new byte[8]));
+        Assert.True(memory.PrefaultRange(cpu.InstructionPointer & LinuxConstants.PageMask64, 4096, cpu, false));
+        if (filtered)
+        {
+            // Return EPERM only for gettid. All calls must use the filtered path.
+            task.SeccompFilters = Fiberish.Auth.Permission.SeccompFilter.Verify([
+                0x20, 0, 0, 0, 0, 0, 0, 0, 0x15, 0, 0, 1, 178, 0, 0, 0,
+                6, 0, 0, 0, 1, 0, 5, 0, 6, 0, 0, 0, 0, 0, 0xff, 0x7f
+            ], null);
+            Assert.NotNull(task.SeccompFilters);
+        }
+        cpu.WriteArmRegister(14, filtered ? ulong.MaxValue : (ulong)task.TID);
+        cpu.WriteArmRegister(20, address);
+        peer.CPU.WriteArmRegister(20, address);
+        cpu.WriteArmRegister(1, (uint)(LinuxConstants.FUTEX_PRIVATE_FLAG |
+            (park ? LinuxConstants.FUTEX_WAIT_BITSET : LinuxConstants.FUTEX_WAKE_BITSET)));
+        cpu.WriteArmRegister(2, park ? 0UL : 1UL);
+        cpu.WriteArmRegister(3, 0);
+        cpu.WriteArmRegister(5, 2);
+        var futex = task.Process.Syscalls.Futex;
+        var key = FutexKey.Private(memory, address, 0);
+        var queued = park ? null : futex.PrepareWait(key, 2);
+        if (park) scheduler.ScheduleTimer(1, WakeParkedTask);
+        var watchdog = scheduler.ScheduleTimer(5000, () => scheduler.Running = false);
+        scheduler.Run(10_000);
+        watchdog.Cancel();
+
+        Assert.True(task.Exited && peer.Exited);
+        Assert.Equal(park ? 0 : 1, task.ExitStatus);
+        Assert.Equal(filtered ? 0UL : 7UL, cpu.DirectIdentityCalls);
+        Assert.Equal(filtered ? 0UL : 1UL, cpu.DirectFutexCalls);
+        Assert.Equal(park ? 1UL : 0UL, cpu.DirectFutexParks);
+        Assert.Equal(park || filtered ? 0UL : 1UL, cpu.DirectFutexWakes);
+        if (queued != null) Assert.True(queued.Result);
+        Assert.Equal(0, futex.CheckpointTotalWaiterCount);
+
+        void WakeParkedTask()
+        {
+            if (task.Status != FiberTaskStatus.Waiting)
+            {
+                scheduler.ScheduleTimer(1, WakeParkedTask);
+                return;
+            }
+            Assert.Equal(0, futex.Wake(key, 1, 1));
+            Assert.Equal(1, futex.Wake(key, 1, 2));
+        }
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task ParallelFutexWaitCanBeClaimedBeforeOrAfterTheJoin(bool sameRound)

@@ -2,6 +2,7 @@
 //! reads, page faults, scheduler work and callbacks never run under a lock.
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 type Ticket = u64;
@@ -15,6 +16,17 @@ pub struct Key {
     page: u64,
     offset: u32,
     kind: u32,
+}
+
+impl Key {
+    pub(crate) fn private(owner: u64, address: u64) -> Self {
+        Self {
+            owner,
+            page: address & !4095,
+            offset: (address & 4095) as u32,
+            kind: 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -239,6 +251,7 @@ impl State {
 struct Bucket(RwLock<State>);
 
 pub struct Table {
+    next_ticket: AtomicU64,
     hash: RandomState,
     buckets: Box<[Bucket]>,
 }
@@ -246,6 +259,7 @@ pub struct Table {
 impl Default for Table {
     fn default() -> Self {
         Self {
+            next_ticket: AtomicU64::new(1),
             hash: RandomState::new(),
             buckets: (0..64).map(|_| Bucket::default()).collect(),
         }
@@ -282,7 +296,7 @@ impl Table {
 }
 
 // C ABI: a SafeHandle owns each table and holds a reference across each call.
-// Ticket zero is the end sentinel. The caller assigns unique IDs across all lanes.
+// Ticket zero is the end sentinel. All lanes share one ID source.
 #[no_mangle]
 pub extern "C" fn fk_futex_new() -> *mut Table {
     Box::into_raw(Box::default())
@@ -304,8 +318,24 @@ pub extern "C" fn fk_futex_epoch(table: &Table, key: Key) -> u64 {
     table.bucket(key).read().unwrap().epoch
 }
 
+// Managed and direct waits must never produce the same ticket, including
+// while a removed ticket is still queued for delivery at the next join.
 #[no_mangle]
-pub extern "C" fn fk_futex_wait(
+pub extern "C" fn fk_futex_register(
+    table: &Table,
+    key: Key,
+    mask: u32,
+    owner_only: i32,
+    epoch: u64,
+    ticket: &mut Ticket,
+) -> i32 {
+    let id = table.next_ticket.fetch_add(1, Ordering::Relaxed);
+    let status = fk_futex_wait(table, key, id, mask, owner_only, epoch);
+    *ticket = if status < 0 { 0 } else { id };
+    status
+}
+
+fn fk_futex_wait(
     table: &Table,
     key: Key,
     id: Ticket,

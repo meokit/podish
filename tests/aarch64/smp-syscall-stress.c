@@ -19,6 +19,7 @@ struct worker {
     int index;
     int fd;
     int duplicate;
+    int identity;
     int iterations;
     int failed;
     uint64_t checksum;
@@ -35,12 +36,19 @@ static void* run(void* data) {
         sent[index] = (unsigned char)(29 * worker->index + index);
     memset(received, 0, sizeof received);
     long tid = syscall(SYS_gettid);
+    long pid = syscall(SYS_getpid);
     uint64_t previous = 0;
 
     pthread_barrier_wait(&ready);
     pthread_barrier_wait(&start);
     for (int count = 0; count < worker->iterations; ++count) {
-        if (worker->duplicate) {
+        if (worker->identity) {
+            if (syscall(SYS_gettid) != tid || syscall(SYS_getpid) != pid) {
+                worker->failed = 1;
+                break;
+            }
+            worker->checksum += worker->index + 1;
+        } else if (worker->duplicate) {
             int cloexec = count & 1;
             int copy = cloexec ? fcntl(worker->fd, F_DUPFD_CLOEXEC, 0) : dup(worker->fd);
             unsigned char byte;
@@ -78,9 +86,10 @@ int main(int argc, char** argv) {
         return 2;
     int fd_mode = strcmp(argv[1], "fd") == 0;
     int duplicate = strcmp(argv[1], "dup") == 0;
+    int identity = strcmp(argv[1], "identity") == 0;
     char* end_argument;
     long iterations = strtol(argv[2], &end_argument, 10);
-    if ((!fd_mode && !duplicate && strcmp(argv[1], "clock") != 0) || *end_argument || iterations < 1 ||
+    if ((!fd_mode && !duplicate && !identity && strcmp(argv[1], "clock") != 0) || *end_argument || iterations < 1 ||
         iterations >= INT_MAX)
         return 2;
 
@@ -98,8 +107,8 @@ int main(int argc, char** argv) {
                 return 4;
             }
         }
-        workers[index] =
-            (struct worker){.index = index, .fd = fd, .duplicate = duplicate, .iterations = (int)iterations};
+        workers[index] = (struct worker){
+            .index = index, .fd = fd, .duplicate = duplicate, .identity = identity, .iterations = (int)iterations};
         if (pthread_create(&threads[index], NULL, run, &workers[index]) != 0)
             return 5;
     }

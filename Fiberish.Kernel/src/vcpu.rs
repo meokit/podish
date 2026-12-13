@@ -1,0 +1,300 @@
+//! AArch64 SVC entry for one admitted native SMP lane. The wrapper lends
+//! SafeHandle-backed objects for the duration of the synchronous CPU call.
+//! Only the current lane can write its Round. The table and task are shared.
+use crate::futex::{self, Key, Table};
+use crate::task::{fk_identity_aarch64, Task};
+use std::ffi::c_void;
+
+const FALLBACK: i32 = 0;
+const RETURN: i32 = 1;
+const PARK: i32 = 2;
+const WAKE: i32 = 3;
+
+const FUTEX: u32 = 98;
+const WAIT_PRIVATE: u32 = 128;
+const WAKE_PRIVATE: u32 = 129;
+const WAIT_BITSET_PRIVATE: u32 = 137;
+const WAKE_BITSET_PRIVATE: u32 = 138;
+
+// See AArch64Native.KernelRound. The first two fields are inputs. A nonzero
+// ticket or wake count ends execution until the owner joins all workers.
+#[repr(C)]
+#[derive(Default)]
+pub struct Round {
+    owner: u64,
+    user_limit: u64,
+    last_pc: u64,
+    identities: u64,
+    futexes: u64,
+    address: u64,
+    ticket: u64,
+    mask: u32,
+    created: i32,
+    woken: i32,
+    reserved: u32,
+}
+
+type ReadWord = unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32;
+type Entry = unsafe extern "C" fn(
+    &Task,
+    &Table,
+    &mut Round,
+    *mut c_void,
+    ReadWord,
+    u64,
+    &[u64; 9],
+    &mut u64,
+) -> i32;
+
+// Return a genuine native function pointer. No managed trampoline or second
+// copy of the Rust runtime is needed in the CPU library.
+#[no_mangle]
+pub extern "C" fn fk_vcpu_entry_v1(size: usize) -> Option<Entry> {
+    (size == std::mem::size_of::<Round>()).then_some(enter)
+}
+
+// SAFETY: the CPU lends x0..x8 and a separate return slot, and supplies its
+// own no-fault read function and live CPU pointer. Neither escapes the call.
+unsafe extern "C" fn enter(
+    task: &Task,
+    table: &Table,
+    round: &mut Round,
+    cpu: *mut c_void,
+    read: ReadWord,
+    pc_after: u64,
+    x: &[u64; 9],
+    result: &mut u64,
+) -> i32 {
+    let nr = x[8] as u32;
+    let action = match nr {
+        172..=178 => {
+            *result = fk_identity_aarch64(task, nr) as u64;
+            round.identities += 1;
+            RETURN
+        }
+        FUTEX => {
+            let Some((action, value)) = dispatch_futex(table, round, x, |word| {
+                // SAFETY: read synchronously borrows the CPU, never calls the
+                // host fault handler and only writes a single aligned word.
+                unsafe { read(cpu, x[0], word) != 0 }
+            }) else {
+                return FALLBACK;
+            };
+            *result = value as u64;
+            round.futexes += 1;
+            action
+        }
+        _ => return FALLBACK,
+    };
+    round.last_pc = pc_after;
+    action
+}
+
+fn dispatch_futex(
+    table: &Table,
+    round: &mut Round,
+    x: &[u64; 9],
+    read: impl FnOnce(*mut u32) -> bool,
+) -> Option<(i32, i32)> {
+    let op = x[1] as u32;
+    let wait = match op {
+        WAIT_PRIVATE | WAIT_BITSET_PRIVATE if x[3] == 0 => true,
+        WAKE_PRIVATE | WAKE_BITSET_PRIVATE => false,
+        _ => return None,
+    };
+    let address = x[0];
+    let mask = if matches!(op, WAIT_BITSET_PRIVATE | WAKE_BITSET_PRIVATE) {
+        x[5] as u32
+    } else {
+        u32::MAX
+    };
+    if address & 3 != 0 || mask == 0 {
+        return Some((RETURN, -22)); // EINVAL
+    }
+    if address >= round.user_limit {
+        return None;
+    }
+    let key = Key::private(round.owner, address);
+    if wait {
+        let epoch = futex::fk_futex_epoch(table, key);
+        let mut word = 0;
+        if !read(&mut word) {
+            return None;
+        }
+        if word != x[2] as u32 {
+            return Some((RETURN, -11)); // EAGAIN
+        }
+        let mut ticket = 0;
+        let created = futex::fk_futex_register(table, key, mask, 0, epoch, &mut ticket);
+        if created < 0 {
+            return None;
+        }
+        round.address = address;
+        round.ticket = ticket;
+        round.mask = mask;
+        round.created = created;
+        Some((PARK, 0))
+    } else {
+        if !read(std::ptr::null_mut()) {
+            return None;
+        }
+        let n = futex::fk_futex_wake_parallel(table, key, mask, x[2] as i32);
+        if n < 0 {
+            return None; // Queue contains an owner-only waiter.
+        }
+        if n == 0 {
+            return Some((RETURN, 0));
+        }
+        round.address = address;
+        round.woken = n;
+        Some((WAKE, n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::{fk_task_drop, fk_task_new, Process};
+
+    fn regs(op: u32) -> [u64; 9] {
+        [0x1_0000_003c, op as u64, 1, 0, 0, 2, 0, 0, FUTEX as u64]
+    }
+
+    fn round() -> Round {
+        Round {
+            owner: 42,
+            user_limit: 1 << 39,
+            ..Round::default()
+        }
+    }
+
+    #[test]
+    fn unsupported_calls_preserve_registers_and_round() {
+        unsafe extern "C" fn unavailable(_: *mut c_void, _: u64, _: *mut u32) -> i32 {
+            0
+        }
+        let table = Table::default();
+        let mut r = round();
+        assert!(fk_vcpu_entry_v1(0).is_none());
+        let entry = fk_vcpu_entry_v1(std::mem::size_of::<Round>()).unwrap();
+        let task = fk_task_new(&Process::default(), 234);
+        let mut result = 0xfeed;
+        let mut x = regs(WAIT_PRIVATE);
+        for nr in [FUTEX, 93, 0xffff_ffff] {
+            x[8] = nr as u64;
+            assert_eq!(
+                unsafe {
+                    entry(
+                        &*task,
+                        &table,
+                        &mut r,
+                        std::ptr::null_mut(),
+                        unavailable,
+                        80,
+                        &x,
+                        &mut result,
+                    )
+                },
+                FALLBACK
+            );
+            assert_eq!(result, 0xfeed);
+            assert_eq!((r.identities, r.futexes, r.last_pc, r.ticket), (0, 0, 0, 0));
+        }
+        x[8] = 178;
+        assert_eq!(
+            unsafe {
+                entry(
+                    &*task,
+                    &table,
+                    &mut r,
+                    std::ptr::null_mut(),
+                    unavailable,
+                    84,
+                    &x,
+                    &mut result,
+                )
+            },
+            RETURN
+        );
+        assert_eq!((result, r.identities, r.last_pc), (234, 1, 84));
+        unsafe {
+            fk_task_drop(task);
+        }
+    }
+
+    #[test]
+    fn timed_shared_and_pi_requests_are_deferred_before_probing() {
+        let table = Table::default();
+        let mut r = round();
+        for op in [0, 1, 128 + 6, 128 + 3, 128 + 5, 128 + 9 + 256, WAIT_PRIVATE] {
+            let mut x = regs(op);
+            if op == WAIT_PRIVATE {
+                x[3] = 4096;
+            }
+            assert_eq!(
+                dispatch_futex(&table, &mut r, &x, |_| panic!("unexpected read")),
+                None
+            );
+        }
+        let mut x = regs(WAIT_BITSET_PRIVATE);
+        x[5] = 0;
+        assert_eq!(
+            dispatch_futex(&table, &mut r, &x, |_| panic!("unexpected read")),
+            Some((RETURN, -22))
+        );
+        x[0] += 2;
+        x[5] = 1;
+        assert_eq!(
+            dispatch_futex(&table, &mut r, &x, |_| panic!("unexpected read")),
+            Some((RETURN, -22))
+        );
+    }
+
+    #[test]
+    fn wake_during_read_forces_retry_and_mixed_paths_share_one_fifo() {
+        let t = Table::default();
+        let x = regs(WAIT_BITSET_PRIVATE);
+        let mut r = round();
+        let key = Key::private(r.owner, x[0]);
+        assert_eq!(
+            dispatch_futex(&t, &mut r, &x, |ptr| {
+                unsafe { ptr.write(1) };
+                assert_eq!(futex::fk_futex_wake_parallel(&t, key, 2, 1), 0);
+                true
+            }),
+            None
+        );
+        assert_eq!(r.ticket, 0);
+        assert_eq!(futex::fk_futex_count(&t, key), 0);
+        assert_eq!(
+            dispatch_futex(&t, &mut r, &x, |ptr| {
+                unsafe { ptr.write(0) };
+                true
+            }),
+            Some((RETURN, -11))
+        );
+        let mut managed = 0;
+        assert_eq!(
+            futex::fk_futex_register(&t, key, 1, 0, futex::fk_futex_epoch(&t, key), &mut managed),
+            1
+        );
+        assert_eq!(
+            dispatch_futex(&t, &mut r, &x, |ptr| {
+                unsafe { ptr.write(1) };
+                true
+            }),
+            Some((PARK, 0))
+        );
+        assert_ne!(managed, r.ticket);
+        assert_eq!((r.created, r.mask, r.address), (0, 2, x[0]));
+        let mut waker = round();
+        assert_eq!(
+            dispatch_futex(&t, &mut waker, &regs(WAKE_BITSET_PRIVATE), |ptr| ptr
+                .is_null()),
+            Some((WAKE, 1))
+        );
+        assert_eq!((waker.address, waker.woken), (x[0], 1));
+        assert_eq!(futex::fk_futex_remove(&t, key, r.ticket), -1);
+        assert_eq!(futex::fk_futex_remove(&t, key, managed), 1);
+    }
+}

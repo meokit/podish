@@ -85,6 +85,23 @@ internal static unsafe partial class AArch64Native
     internal static partial int RunCooperativeSlice(nint state, ulong budget, int singleStep, int cacheLane, int laneCount,
         int mixedOwner, nint stop);
 
+#if !FIBERISH_BROWSER_WASM
+    // Matches Fiberish.Kernel/src/vcpu.rs. The managed caller owns the
+    // storage and both native objects for exactly one synchronous slice.
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct KernelRound
+    {
+        internal ulong Owner, UserLimit, LastPc, Identities, Futexes, Address, Ticket;
+        internal uint Mask;
+        internal int Created, Woken;
+        internal uint Reserved;
+    }
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunKernelSlice")]
+    internal static partial int RunKernelSlice(nint state, ulong budget, int cacheLane, int laneCount,
+        nint stop, nint entry, SafeHandle task, SafeHandle futex, ref KernelRound round);
+#endif
+
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_CanInstallFaultPage")]
     internal static partial int CanInstallFaultPage(nint state, ulong address, int shared);
 
