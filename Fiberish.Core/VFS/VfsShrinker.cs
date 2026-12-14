@@ -178,6 +178,8 @@ public static class VfsShrinker
             // dropping the inode cache entry and its address_space ownership.
             if (inode is HostInode hostInode && !hostInode.FlushDirtyDataIfNeeded(null))
                 continue;
+            if (inode is SilkInode silkInode && !silkInode.FlushDirtyDataIfNeeded(null))
+                continue;
 
             if (inode.TryEvictCache(InodeLifecycleTraceOperation.VfsShrinkerEvictUnusedInodes))
                 evicted++;

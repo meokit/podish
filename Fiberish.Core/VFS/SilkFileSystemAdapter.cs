@@ -49,8 +49,8 @@ public sealed class SilkFileSystem : FileSystem
 
 public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposable
 {
-    private ulong _nextIno = 1;
-    private readonly Dictionary<ulong, FsNameMap<Dentry>> _dentriesByParent = [];
+    private readonly NativeSilkMetadata _metadata = new();
+    private readonly Dictionary<long, Dentry> _dentryRoots = [];
     private readonly object _metadataSessionGate = new();
     private SilkMetadataSession? _metadataSession;
     private bool _metadataSessionDisposed;
@@ -61,30 +61,16 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
     {
         Type = type;
         Repository = repository;
+        Payload = new NativeSilkPayload(repository.Options.QuotaBytes, repository.Options.InlineThresholdBytes);
     }
 
     public SilkRepository Repository { get; }
     public long QuotaBytes => Repository.Options.QuotaBytes;
-    public long UsedBytes => Interlocked.Read(ref _usedBytes);
-    private long _usedBytes;
+    public long UsedBytes => Payload.UsedBytes;
 
-    // Size-changing operations hold the metadata session gate across quota check and mutation.
-    internal bool CanGrow(long oldSize, long newSize) =>
-        newSize <= oldSize || QuotaBytes == 0 || newSize - oldSize <= QuotaBytes - UsedBytes;
-
-    internal int LimitWrite(long oldSize, long offset, int length)
-    {
-        if (offset < 0) return -(int)Errno.EINVAL;
-        if (offset > long.MaxValue - length) return -(int)Errno.EFBIG;
-        if (length == 0) return 0;
-        const long maxSize = ((long)uint.MaxValue + 1) * LinuxConstants.PageSize;
-        var limit = QuotaBytes == 0 ? maxSize :
-            oldSize + Math.Min(maxSize - oldSize, Math.Max(0, QuotaBytes - UsedBytes));
-        if (offset >= limit) return -(int)Errno.ENOSPC;
-        return (int)Math.Min(length, limit - offset);
-    }
-
-    internal void AccountSizeChange(long delta) => Interlocked.Add(ref _usedBytes, delta);
+    // The metadata session gate serializes planning, driver I/O and accounting.
+    internal NativeSilkPayload Payload { get; }
+    internal void InitializeUsedBytes(long usedBytes) => Payload.Reset(usedBytes);
 
     public override FileSystemCapacity GetCapacity()
     {
@@ -92,7 +78,7 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
         // inline files), independent of physical payload allocation.
         if (QuotaBytes > 0)
         {
-            var free = Math.Max(0, QuotaBytes - UsedBytes);
+            var free = Payload.FreeBytes;
             return FileSystemCapacity.FromBytes((ulong)QuotaBytes, (ulong)free, (ulong)free);
         }
 
@@ -105,7 +91,7 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
     {
         lock (Lock)
         {
-            var inode = new SilkInode(_nextIno++, this, Repository);
+            var inode = new SilkInode(_metadata.Allocate(), this, Repository);
             TrackInode(inode);
             return inode;
         }
@@ -139,7 +125,6 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
         finally
         {
             base.Shutdown();
-            _dentriesByParent.Clear();
             DisposeMetadataSession();
         }
     }
@@ -166,52 +151,27 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
 
     public bool ContainsDentry(ulong parentIno, ReadOnlySpan<byte> name)
     {
-        lock (Lock)
-        {
-            return _dentriesByParent.TryGetValue(parentIno, out var names) && names.TryGetValue(name, out _);
-        }
+        lock (Lock) return _metadata.DentryId(parentIno, name) != 0;
     }
 
     public bool TryGetDentry(ulong parentIno, ReadOnlySpan<byte> name, out Dentry dentry)
     {
-        lock (Lock)
-        {
-            if (_dentriesByParent.TryGetValue(parentIno, out var names) && names.TryGetValue(name, out dentry))
-                return true;
-        }
-
-        dentry = null!;
-        return false;
+        lock (Lock) return _dentryRoots.TryGetValue(_metadata.DentryId(parentIno, name), out dentry!);
     }
 
     public void SetDentry(ulong parentIno, Dentry dentry)
     {
         lock (Lock)
         {
-            if (!_dentriesByParent.TryGetValue(parentIno, out var names))
-            {
-                names = new FsNameMap<Dentry>();
-                _dentriesByParent[parentIno] = names;
-            }
-
-            names.Set(dentry.Name, dentry);
+            var old = _metadata.DentryId(parentIno, dentry.Name.Bytes, dentry.Id);
+            if (old != 0) _dentryRoots.Remove(old);
+            _dentryRoots[dentry.Id] = dentry;
         }
     }
 
     public bool RemoveDentry(ulong parentIno, ReadOnlySpan<byte> name, out Dentry? removed)
     {
-        lock (Lock)
-        {
-            if (_dentriesByParent.TryGetValue(parentIno, out var names) && names.Remove(name, out removed))
-            {
-                if (names.Count == 0)
-                    _dentriesByParent.Remove(parentIno);
-                return true;
-            }
-        }
-
-        removed = null;
-        return false;
+        lock (Lock) return _dentryRoots.Remove(_metadata.DentryId(parentIno, name, -1), out removed);
     }
 
     internal static long ToUnixNanoseconds(DateTime value)
@@ -270,79 +230,35 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
     public void LoadFromMetadata()
     {
         using var lease = AcquireMetadataSession(out var session);
-        var orphanInodes = session.ListOrphanInodes();
-        foreach (var orphanIno in orphanInodes)
+        var records = session.ListInodes();
+        var entries = session.ListDentries();
+        var plan = _metadata.Plan(session.InodeHighWater, records, entries);
+        foreach (var orphanIno in plan.Orphans)
         {
+            // Leave a recovery record until payload removal succeeds.
             Repository.DeleteLiveInodeData(orphanIno);
             session.DeleteInode(orphanIno);
         }
 
-        var inodeRecords = session.ListInodes();
-        _usedBytes = inodeRecords.Where(rec => rec.Kind == SilkInodeKind.File).Sum(rec => rec.Size);
-        long maxIno = 0;
-
-        SilkInode? rootInode = null;
-        foreach (var rec in inodeRecords)
-        {
-            if (rec.Ino == SilkMetadataStore.RootInode)
-                rootInode = GetOrLoadInode(rec.Ino);
-            if (rec.Ino > maxIno) maxIno = rec.Ino;
-        }
-
-        if (rootInode == null)
-        {
-            rootInode = (SilkInode)AllocInode();
-            rootInode.Type = InodeType.Directory;
-            rootInode.Mode = 0x1FF;
-            rootInode.SetInitialLinkCount(2, "SilkSuperBlock.LoadFromMetadata.root-init");
-            session.UpsertInode((long)rootInode.Ino, SilkInodeKind.Directory, rootInode.Mode, 0, 0,
-                rootInode.LinkCount);
-            maxIno = Math.Max(maxIno, (long)rootInode.Ino);
-        }
-
+        InitializeUsedBytes(plan.Used);
+        var rootInode = GetOrLoadInode(SilkMetadataStore.RootInode)
+            ?? throw new InvalidDataException("Missing SilkFS root.");
         Root = new Dentry(FsName.Empty, rootInode, null, this);
         Root.Parent = Root;
 
-        var primaryDentryByInode = new Dictionary<long, Dentry> { [SilkMetadataStore.RootInode] = Root };
-        var pending = session.ListDentries();
-        while (pending.Count > 0)
+        var parents = new Dictionary<long, Dentry> { [SilkMetadataStore.RootInode] = Root };
+        foreach (var index in plan.Order)
         {
-            var progressed = false;
-            for (var i = pending.Count - 1; i >= 0; i--)
-            {
-                var rec = pending[i];
-                if (rec.Name.Length == 0)
-                {
-                    if (rec.Ino == SilkMetadataStore.RootInode)
-                    {
-                        primaryDentryByInode.TryAdd(rec.Ino, Root);
-                        pending.RemoveAt(i);
-                        progressed = true;
-                        continue;
-                    }
-
-                    throw new InvalidDataException(
-                        $"Silk metadata contains an empty dentry name for parent={rec.ParentIno} ino={rec.Ino}.");
-                }
-
-                if (!primaryDentryByInode.TryGetValue(rec.ParentIno, out var parent)) continue;
-
-                var childName = FsName.FromOwnedBytes(rec.Name);
-                var child = new Dentry(childName, null, parent, this);
-                if (parent.Inode is SilkInode dirInode)
-                    dirInode.RegisterChild(parent, childName, child);
-                else
-                    parent.CacheChild(child, "SilkSuperBlock.LoadFromMetadata");
-
-                primaryDentryByInode.TryAdd(rec.Ino, child);
-                pending.RemoveAt(i);
-                progressed = true;
-            }
-
-            if (!progressed) break;
+            var rec = entries[index];
+            var parent = parents[rec.ParentIno];
+            var childName = FsName.FromOwnedBytes(rec.Name);
+            var child = new Dentry(childName, null, parent, this);
+            if (parent.Inode is SilkInode dirInode)
+                dirInode.RegisterChild(parent, child);
+            else
+                parent.CacheChild(child, "SilkSuperBlock.LoadFromMetadata");
+            parents.TryAdd(rec.Ino, child);
         }
-
-        _nextIno = (ulong)Math.Max(maxIno + 1, 2);
     }
 
     internal MetadataSessionLease AcquireMetadataSession(out SilkMetadataSession session)
@@ -371,6 +287,9 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
             _metadataSession?.Dispose();
             _metadataSession = null;
             _metadataSessionDisposed = true;
+            _dentryRoots.Clear();
+            _metadata.Dispose();
+            Payload.Dispose();
         }
     }
 
@@ -401,12 +320,9 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 {
     private static readonly FsName DotName = FsName.FromString(".");
     private static readonly FsName DotDotName = FsName.FromString("..");
-    private static readonly AsyncLocal<int> NamespaceMutationDepth = new();
     private readonly object _flockGate = new();
     private readonly HashSet<LinuxFile> _sharedHolders = [];
-    private readonly FsNameSet _childNames = [];
-    private readonly HashSet<long> _dirtyPageIndexes = [];
-    private readonly Lock _dirtyPageLock = new();
+    private readonly NativeSilkSync _sync = new();
     private readonly Lock _mappedCacheLock = new();
     private readonly SilkRepository _repository;
     private readonly FsNameMap<byte[]> _xAttrs = [];
@@ -414,7 +330,6 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     private MappedFilePageCache? _mappedPageCache;
     private DateTime _atime = DateTime.Now;
     private DateTime _ctime = DateTime.Now;
-    private int _metadataDirty;
     private int _metadataMutationSuppressionDepth;
     private int _mode;
     private DateTime _mtime = DateTime.Now;
@@ -453,7 +368,6 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     protected override AddressSpacePolicy.AddressSpaceCacheClass? MappingCacheClass =>
         AddressSpacePolicy.AddressSpaceCacheClass.File;
 
-    private static bool IsNamespaceMutationSuppressed => NamespaceMutationDepth.Value > 0;
     private bool IsMetadataMutationTrackingSuppressed => _metadataMutationSuppressionDepth > 0;
 
     private void TouchDirectoryMutationTimestamps()
@@ -474,13 +388,12 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         return parentDentry.TryUncacheChild(name, reason, out removed);
     }
 
-    public void RegisterChild(Dentry parentDentry, FsName name, Dentry childDentry)
+    internal void RegisterChild(Dentry parentDentry, Dentry childDentry)
     {
         lock (Lock)
         {
             SilkSb.SetDentry(Ino, childDentry);
             AttachNamespaceChild(parentDentry, childDentry, "SilkInode.RegisterChild");
-            _childNames.Add(name);
         }
     }
 
@@ -528,7 +441,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             if (_size == value)
                 return;
             if (Type == InodeType.File && !IsMetadataMutationTrackingSuppressed)
-                SilkSb.AccountSizeChange(checked((long)value - (long)_size));
+                SilkSb.Payload.Account(_size, value);
             _size = value;
             InvalidatePendingPayloadReads();
             OnMetadataFieldChanged();
@@ -703,19 +616,29 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         _inlineData = data;
     }
 
-    private void PromoteInlinePayload(SilkMetadataSession session, long length)
+    private int PromoteInlinePayload(SilkMetadataSession session, long length,
+        ReadOnlySpan<byte> patch = default, long offset = 0)
     {
-        if (_inlineData == null) return;
-        using var handle = _repository.OpenLiveInodeHandle((long)Ino, FileMode.Create, FileAccess.ReadWrite);
-        handle.SetLength(length);
-        var copyLength = (int)Math.Min(length, _inlineData.Length);
-        if (copyLength != 0)
-            handle.Write(_inlineData.AsSpan(0, copyLength), 0);
-        handle.Flush();
+        // SQLite remains authoritative until the entire new payload is durable.
+        // On failure LoadInlinePayload discards the orphan, or a retry replaces it.
+        try
+        {
+            using var handle = _repository.OpenLiveInodeHandle((long)Ino, FileMode.Create, FileAccess.ReadWrite);
+            handle.SetLength(length);
+            var copyLength = (int)Math.Min(length, _inlineData!.Length);
+            if (copyLength != 0)
+                handle.Write(_inlineData.AsSpan(0, copyLength), 0);
+            if (!patch.IsEmpty)
+                handle.Write(patch, offset);
+            handle.Flush();
+        }
+        catch (IOException) { return -(int)Errno.EIO; }
+        catch (UnauthorizedAccessException) { return -(int)Errno.EACCES; }
+
         session.UpdateInlinePayload((long)Ino, null, length);
         // Existing allocated cache pages remain authoritative for their page indices.
-        // Future misses may use host-mapped windows without replacing live guest mappings.
         _inlineData = null;
+        return 0;
     }
 
     public static SilkInodeKind MapInodeKind(InodeType type)
@@ -746,11 +669,6 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             SilkInodeKind.Socket => InodeType.Socket,
             _ => InodeType.File
         };
-    }
-
-    private static IDisposable SuppressNamespaceMetadataMutations()
-    {
-        return new NamespaceMutationScope();
     }
 
     private IDisposable SuppressMetadataMutationTracking()
@@ -829,7 +747,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
     private void MarkMetadataDirty()
     {
-        Volatile.Write(ref _metadataDirty, 1);
+        _sync.MarkMetadataDirty();
     }
 
     private void OnMetadataFieldChanged()
@@ -838,41 +756,16 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             MarkMetadataDirty();
     }
 
-    private void FlushDirtyMetadataIfNeeded(SilkMetadataSession session)
-    {
-        if (Interlocked.Exchange(ref _metadataDirty, 0) == 0)
-            return;
-
-        try
-        {
-            SyncSelf(session);
-        }
-        catch
-        {
-            MarkMetadataDirty();
-            throw;
-        }
-    }
-
-    private void FlushDirtyMetadataIfNeeded()
-    {
-        using var metadataScope = EnterMetadataSessionScope(out var session);
-        FlushDirtyMetadataIfNeeded(session);
-    }
-
     internal void FlushForShutdown(SilkMetadataSession session)
     {
-        if (!FlushDirtyDataIfNeeded(null))
-            throw new IOException($"Failed to flush SilkFS inode {Ino}.");
-        if (Type == InodeType.File && (_inlineData != null || _repository.PayloadStore.Exists((long)Ino)) &&
-            FlushWritebackToDurable(null) < 0)
+        if (RunFlush(null, session, NativeSilkSync.Facts.Full | NativeSilkSync.Facts.Force, shutdown: true) < 0)
             throw new IOException($"Failed to make SilkFS inode {Ino} durable.");
-        FlushDirtyMetadataIfNeeded(session);
     }
 
     internal void PersistMetadataImmediately()
     {
-        FlushDirtyMetadataIfNeeded();
+        if (!FlushDirtyDataIfNeeded(null))
+            throw new IOException($"Failed to persist SilkFS inode {Ino}.");
     }
 
     public override int UpdateTimes(DateTime? atime, DateTime? mtime, DateTime? ctime)
@@ -979,12 +872,10 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
                 {
                     _ = SilkSb.RemoveDentry(Ino, name, out _);
                     _ = primaryDentry.TryUncacheChild(name, "SilkInode.Lookup.refresh-missing", out _);
-                    _childNames.Remove(name);
                     return null;
                 }
 
                 primaryDentry.CacheChild(cached, "SilkInode.Lookup.refresh-hit");
-                _childNames.Add(cached.Name);
                 return cached;
             }
 
@@ -999,7 +890,6 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             SilkSb.SetDentry(Ino, created);
 
             primaryDentry.CacheChild(created, "SilkInode.Lookup.refresh-create");
-            _childNames.Add(childName);
             return created;
         }
     }
@@ -1102,110 +992,59 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             SilkSuperBlock.ToUnixNanoseconds(inode.CTime));
     }
 
-    private static void UpsertInodeMetadataIfLive(SilkMetadataStore.SilkMetadataTransaction tx, Inode? inode)
+    // Commit the binding and link counts together before dropping any runtime
+    // references. Final release can delete the payload only after this commit.
+    private void JournalDetach(SilkMetadataSession session, ReadOnlySpan<byte> name, Inode? victim,
+        SilkInode? target = null, ReadOnlySpan<byte> newName = default, Inode? moved = null)
     {
-        if (inode == null || inode.IsFinalized)
-            return;
-
-        if (inode.LinkCount == 0)
+        var counts = NativeSilkMetadata.Detach(this, target ?? this, moved, victim);
+        var source = name.ToArray();
+        var destination = newName.ToArray();
+        session.ExecuteTransaction(tx =>
         {
-            tx.DeleteInode((long)inode.Ino);
-            return;
-        }
+            tx.RemoveDentry((long)Ino, source);
+            UpdateMarker(tx, (long)Ino, source, moved ?? victim, false);
+            if (target != null && moved != null)
+            {
+                tx.UpsertDentry((long)target.Ino, destination, (long)moved.Ino);
+                if (victim != null) UpdateMarker(tx, (long)target.Ino, destination, victim, false);
+                UpdateMarker(tx, (long)target.Ino, destination, moved, true);
+                if (target != this && counts.To != target.LinkCount)
+                    tx.SetLinkCount((long)target.Ino, counts.To);
+            }
 
-        UpsertInodeMetadata(tx, inode);
+            if (counts.From != LinkCount) tx.SetLinkCount((long)Ino, counts.From);
+            if (victim != null) tx.SetLinkCount((long)victim.Ino, counts.Victim);
+        });
     }
 
-    private static void DeleteInodeMetadataIfReleased(SilkMetadataSession session, Inode? inode)
+    private static void UpdateMarker(SilkMetadataStore.SilkMetadataTransaction tx, long parent,
+        ReadOnlySpan<byte> name, Inode? inode, bool add)
     {
-        if (inode == null || inode.IsFinalized)
-            return;
-
-        session.DeleteInode((long)inode.Ino);
-    }
-
-    private void BestEffortRollbackCreatedEntry(Dentry dentry)
-    {
-        try
+        tx.ClearWhiteout(parent, name);
+        if (inode is not { Type: InodeType.CharDev, Rdev: 0 }) return;
+        var marker = NativeOverlayWhiteouts.Marker(name);
+        if (marker == NativeOverlayWhiteouts.OpaqueMarker && add)
+            tx.MarkOpaque(parent);
+        else if (marker > 0)
         {
-            _ = UnlinkLocal(dentry.Name.Bytes);
-        }
-        catch
-        {
-            // Preserve the original create/open failure; rollback is best-effort.
+            if (add) tx.MarkWhiteout(parent, name[marker..]);
+            else tx.ClearWhiteout(parent, name[marker..]);
         }
     }
 
     private bool EntryExists(SilkMetadataSession session, FsName name) =>
         SilkSb.ContainsDentry(Ino, name.Bytes) || session.LookupDentry((long)Ino, name.Bytes).HasValue;
 
-    private int CreateLocal(SilkMetadataSession session, Dentry dentry, int mode, int uid, int gid)
+    private int CreateEntry(Dentry dentry, int mode, int uid, int gid, InodeType type,
+        uint rdev = 0, byte[]? target = null)
     {
+        using var scope = EnterMetadataSessionScope(out var session);
         lock (Lock)
         {
             if (Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
             if (Dentries.Count == 0) return -(int)Errno.ENOENT;
-
-            var primaryDentry = Dentries[0];
-            if (EntryExists(session, dentry.Name)) return -(int)Errno.EEXIST;
-
-            var inode = (SilkInode)SilkSb.AllocInode();
-            inode.Type = InodeType.File;
-            inode.Mode = mode;
-            inode.Uid = uid;
-            inode.Gid = gid;
-            inode.SetInitialLinkCount(1, "SilkInode.CreateLocal");
-
-            dentry.Instantiate(inode);
-
-            SilkSb.SetDentry(Ino, dentry);
-            AttachNamespaceChild(primaryDentry, dentry, "SilkInode.CreateLocal");
-            _childNames.Add(dentry.Name);
-            TouchDirectoryMutationTimestamps();
-
-            return 0;
-        }
-    }
-
-    private int MkdirLocal(SilkMetadataSession session, Dentry dentry, int mode, int uid, int gid)
-    {
-        lock (Lock)
-        {
-            if (Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-            if (Dentries.Count == 0) return -(int)Errno.ENOENT;
-
-            var primaryDentry = Dentries[0];
-            if (EntryExists(session, dentry.Name)) return -(int)Errno.EEXIST;
-
-            var inode = (SilkInode)SilkSb.AllocInode();
-            inode.Type = InodeType.Directory;
-            inode.Mode = mode;
-            inode.Uid = uid;
-            inode.Gid = gid;
-            NamespaceOps.OnDirectoryCreated(this, inode, "SilkInode.MkdirLocal");
-
-            dentry.Instantiate(inode);
-
-            SilkSb.SetDentry(Ino, dentry);
-            AttachNamespaceChild(primaryDentry, dentry, "SilkInode.MkdirLocal");
-            _childNames.Add(dentry.Name);
-            TouchDirectoryMutationTimestamps();
-
-            return 0;
-        }
-    }
-
-    private int MknodLocal(SilkMetadataSession session, Dentry dentry, int mode, int uid, int gid, InodeType type, uint rdev)
-    {
-        lock (Lock)
-        {
-            if (Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-            if (type != InodeType.CharDev && type != InodeType.BlockDev && type != InodeType.Fifo &&
-                type != InodeType.Socket)
-                return -(int)Errno.EINVAL;
-            if (Dentries.Count == 0) return -(int)Errno.ENOENT;
-
-            var primaryDentry = Dentries[0];
+            var parent = Dentries[0];
             if (EntryExists(session, dentry.Name)) return -(int)Errno.EEXIST;
 
             var inode = (SilkInode)SilkSb.AllocInode();
@@ -1214,44 +1053,42 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             inode.Uid = uid;
             inode.Gid = gid;
             inode.Rdev = rdev;
-            inode.SetInitialLinkCount(1, "SilkInode.MknodLocal");
-
+            if (target != null)
+            {
+                inode._symlinkData = target.ToArray();
+                inode.Size = (ulong)target.Length;
+            }
+            if (type == InodeType.Directory)
+                NamespaceOps.OnDirectoryCreated(this, inode, "SilkInode.CreateEntry");
+            else
+                inode.SetInitialLinkCount(1, "SilkInode.CreateEntry");
             dentry.Instantiate(inode);
+            try
+            {
+                if (type == InodeType.Symlink) inode.PersistSymlinkData();
+                if (type == InodeType.File) inode.EnsureRegularFileBackingExists();
+                session.ExecuteTransaction(tx =>
+                {
+                    if (type == InodeType.Directory) tx.SetLinkCount((long)Ino, LinkCount);
+                    UpsertCreatedInodeMetadata(tx, inode);
+                    tx.UpsertDentry((long)Ino, dentry.Name.Bytes, (long)inode.Ino);
+                    UpdateMarker(tx, (long)Ino, dentry.Name.Bytes, inode, true);
+                });
+            }
+            catch
+            {
+                if (type == InodeType.Directory)
+                    NamespaceOps.OnDirectoryRemoved(this, inode, "SilkInode.CreateEntry.rollback");
+                else
+                    NamespaceOps.OnEntryRemoved(inode, "SilkInode.CreateEntry.rollback");
+                dentry.UnbindInode("SilkInode.CreateEntry.rollback");
+                throw;
+            }
 
             SilkSb.SetDentry(Ino, dentry);
-            AttachNamespaceChild(primaryDentry, dentry, "SilkInode.MknodLocal");
-            _childNames.Add(dentry.Name);
+            AttachNamespaceChild(parent, dentry, "SilkInode.CreateEntry");
             TouchDirectoryMutationTimestamps();
-            return 0;
-        }
-    }
-
-    private int SymlinkLocal(SilkMetadataSession session, Dentry dentry, byte[] target, int uid, int gid)
-    {
-        lock (Lock)
-        {
-            if (Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-            if (Dentries.Count == 0) return -(int)Errno.ENOENT;
-
-            var primaryDentry = Dentries[0];
-            if (EntryExists(session, dentry.Name)) return -(int)Errno.EEXIST;
-
-            var inode = (SilkInode)SilkSb.AllocInode();
-            inode.Type = InodeType.Symlink;
-            inode.Mode = 0x1FF;
-            inode.Uid = uid;
-            inode.Gid = gid;
-            inode._symlinkData = target.ToArray();
-            inode.Size = (ulong)inode._symlinkData.Length;
-            inode.SetInitialLinkCount(1, "SilkInode.SymlinkLocal");
-
-            dentry.Instantiate(inode);
-
-            SilkSb.SetDentry(Ino, dentry);
-            AttachNamespaceChild(primaryDentry, dentry, "SilkInode.SymlinkLocal");
-            _childNames.Add(dentry.Name);
-            TouchDirectoryMutationTimestamps();
-
+            InvalidateEntriesCache();
             return 0;
         }
     }
@@ -1266,18 +1103,23 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             var primaryDentry = Dentries[0];
             if (EntryExists(session, dentry.Name)) return -(int)Errno.EEXIST;
 
+            session.ExecuteTransaction(tx =>
+            {
+                tx.SetLinkCount((long)oldInode.Ino, (long)oldInode.LinkCount + 1);
+                tx.UpsertDentry((long)Ino, dentry.Name.Bytes, (long)oldInode.Ino);
+                UpdateMarker(tx, (long)Ino, dentry.Name.Bytes, oldInode, true);
+            });
             dentry.Instantiate(oldInode);
             NamespaceOps.OnLinkAdded(oldInode, "SilkInode.LinkLocal");
 
             SilkSb.SetDentry(Ino, dentry);
             AttachNamespaceChild(primaryDentry, dentry, "SilkInode.LinkLocal");
-            _childNames.Add(dentry.Name);
             TouchDirectoryMutationTimestamps();
             return 0;
         }
     }
 
-    private int UnlinkLocal(ReadOnlySpan<byte> name)
+    private int UnlinkLocal(ReadOnlySpan<byte> name, SilkMetadataSession? journal = null)
     {
         lock (Lock)
         {
@@ -1289,6 +1131,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             if (dentry.Inode?.Type == InodeType.Directory)
                 return -(int)Errno.EISDIR;
 
+            if (journal != null) JournalDetach(journal, name, dentry.Inode);
             _ = SilkSb.RemoveDentry(Ino, name, out _);
             _ = DetachNamespaceChild(primaryDentry, name, "SilkInode.UnlinkLocal", out _);
             var unlinkedInode = dentry.Inode;
@@ -1299,13 +1142,12 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
                     dentry.UnbindInode("SilkInode.UnlinkLocal");
             }
 
-            _childNames.Remove(name);
             TouchDirectoryMutationTimestamps();
             return 0;
         }
     }
 
-    private int RmdirLocal(SilkMetadataSession session, ReadOnlySpan<byte> name)
+    private int RmdirLocal(SilkMetadataSession session, ReadOnlySpan<byte> name, bool journal = true)
     {
         lock (Lock)
         {
@@ -1320,6 +1162,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             if (dentry.Children.Count > 0 || session.HasDentries((long)dentry.Inode.Ino))
                 return -(int)Errno.ENOTEMPTY;
 
+            if (journal) JournalDetach(session, name, dentry.Inode);
             _ = SilkSb.RemoveDentry(Ino, name, out _);
             _ = DetachNamespaceChild(primaryDentry, name, "SilkInode.RmdirLocal", out _);
             var removedInode = dentry.Inode;
@@ -1329,7 +1172,6 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
                 dentry.UnbindInode("SilkInode.RmdirLocal");
             }
 
-            _childNames.Remove(name);
             TouchDirectoryMutationTimestamps();
             return 0;
         }
@@ -1405,18 +1247,18 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             if (!sourceEntryIsDirectory && targetIsDirectory)
                 return -(int)Errno.EISDIR;
 
-            if (targetIsDirectory)
-            {
-                var rmdirRc = targetParent.RmdirLocal(session, newName);
-                if (rmdirRc < 0)
-                    return rmdirRc;
-            }
-            else
-            {
-                var unlinkRc = targetParent.UnlinkLocal(newName);
-                if (unlinkRc < 0)
-                    return unlinkRc;
-            }
+            if (targetIsDirectory && (existingDentry.Children.Count > 0 ||
+                session.HasDentries((long)existingDentry.Inode.Ino)))
+                return -(int)Errno.ENOTEMPTY;
+        }
+
+        JournalDetach(session, oldName, existingDentry?.Inode, targetParent, newName, dentry.Inode);
+        if (existingDentry != null)
+        {
+            var rc = existingDentry.Inode!.Type == InodeType.Directory
+                ? targetParent.RmdirLocal(session, newName, journal: false)
+                : targetParent.UnlinkLocal(newName);
+            if (rc < 0) return rc;
         }
 
         var sourceIsDirectory = dentry.Inode.Type == InodeType.Directory;
@@ -1424,14 +1266,12 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
         _ = SilkSb.RemoveDentry(Ino, oldName, out _);
         _ = DetachNamespaceChild(oldPrimary, oldName, "SilkInode.RenameLocal.old-parent", out _);
-        _childNames.Remove(oldName);
 
         dentry.Parent = newPrimary;
         dentry.Name = FsName.FromBytes(newName);
         SilkSb.SetDentry(targetParent.Ino, dentry);
 
         AttachNamespaceChild(newPrimary, dentry, "SilkInode.RenameLocal.new-parent");
-        targetParent._childNames.Add(dentry.Name);
         TouchDirectoryMutationTimestamps();
         targetParent.TouchDirectoryMutationTimestamps();
 
@@ -1441,39 +1281,8 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         return 0;
     }
 
-    public override int Create(Dentry dentry, int mode, int uid, int gid)
-    {
-        using var metadataScope = EnterMetadataSessionScope(out var session);
-        var rc = CreateLocal(session, dentry, mode, uid, gid);
-        if (rc < 0)
-            return rc;
-
-        try
-        {
-            if (dentry.Inode is SilkInode child)
-            {
-                if (child.Type == InodeType.Symlink)
-                    child.PersistSymlinkData();
-                else if (child.Type == InodeType.File)
-                    child.EnsureRegularFileBackingExists();
-            }
-
-            session.ExecuteTransaction(tx =>
-            {
-                UpsertCreatedInodeMetadata(tx, dentry.Inode!);
-                tx.UpsertDentry((long)Ino, dentry.Name.Bytes, (long)dentry.Inode!.Ino);
-                tx.ClearWhiteout((long)Ino, dentry.Name.Bytes);
-            });
-        }
-        catch
-        {
-            BestEffortRollbackCreatedEntry(dentry);
-            throw;
-        }
-
-        InvalidateEntriesCache();
-        return 0;
-    }
+    public override int Create(Dentry dentry, int mode, int uid, int gid) =>
+        CreateEntry(dentry, mode, uid, gid, InodeType.File);
 
     private static void UpsertCreatedInodeMetadata(SilkMetadataStore.SilkMetadataTransaction tx, Inode inode)
     {
@@ -1515,91 +1324,29 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         return Symlink(dentry, FsEncoding.EncodeUtf8(target), uid, gid);
     }
 
-    public override int Mkdir(Dentry dentry, int mode, int uid, int gid)
-    {
-        using var metadataScope = EnterMetadataSessionScope(out var session);
-        var rc = MkdirLocal(session, dentry, mode, uid, gid);
-        if (rc < 0)
-            return rc;
-
-        session.ExecuteTransaction(tx =>
-        {
-            UpsertInodeMetadata(tx, this);
-            UpsertInodeMetadata(tx, dentry.Inode!);
-            tx.UpsertDentry((long)Ino, dentry.Name.Bytes, (long)dentry.Inode!.Ino);
-            tx.ClearWhiteout((long)Ino, dentry.Name.Bytes);
-        });
-        InvalidateEntriesCache();
-        return 0;
-    }
+    public override int Mkdir(Dentry dentry, int mode, int uid, int gid) =>
+        CreateEntry(dentry, mode, uid, gid, InodeType.Directory);
 
     public override int Mknod(Dentry dentry, int mode, int uid, int gid, InodeType type, uint rdev)
     {
-        using var metadataScope = EnterMetadataSessionScope(out var session);
-        var rc = MknodLocal(session, dentry, mode, uid, gid, type, rdev);
-        if (rc < 0)
-            return rc;
-
-        session.ExecuteTransaction(tx =>
-        {
-            UpsertInodeMetadata(tx, dentry.Inode!);
-            tx.UpsertDentry((long)Ino, dentry.Name.Bytes, (long)dentry.Inode!.Ino);
-            tx.ClearWhiteout((long)Ino, dentry.Name.Bytes);
-            if (type == InodeType.CharDev && rdev == 0)
-            {
-                var parentIno = (long)Ino;
-                if (dentry.Name.Bytes.SequenceEqual(SilkMetadataStore.OpaqueMarkerNameBytes))
-                    tx.MarkOpaque(parentIno);
-                else if (dentry.Name.Bytes.StartsWith(".wh."u8) && dentry.Name.Length > 4)
-                    tx.MarkWhiteout(parentIno, dentry.Name.Bytes[4..]);
-            }
-        });
-        InvalidateEntriesCache();
-        return 0;
+        if (Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
+        if (type is not (InodeType.CharDev or InodeType.BlockDev or InodeType.Fifo or InodeType.Socket))
+            return -(int)Errno.EINVAL;
+        return CreateEntry(dentry, mode, uid, gid, type, rdev);
     }
 
     public override int Symlink(Dentry dentry, byte[] target, int uid, int gid)
     {
-        using var metadataScope = EnterMetadataSessionScope(out var session);
-        var rc = SymlinkLocal(session, dentry, target, uid, gid);
-        if (rc < 0)
-            return rc;
-
-        try
-        {
-            if (dentry.Inode is SilkInode child)
-                child.PersistSymlinkData();
-
-            session.ExecuteTransaction(tx =>
-            {
-                UpsertInodeMetadata(tx, dentry.Inode!);
-                tx.UpsertDentry((long)Ino, dentry.Name.Bytes, (long)dentry.Inode!.Ino);
-                tx.ClearWhiteout((long)Ino, dentry.Name.Bytes);
-            });
-        }
-        catch
-        {
-            BestEffortRollbackCreatedEntry(dentry);
-            throw;
-        }
-
-        InvalidateEntriesCache();
-        return 0;
+        ArgumentNullException.ThrowIfNull(target);
+        return CreateEntry(dentry, 0x1ff, uid, gid, InodeType.Symlink, target: target);
     }
 
     public override int Link(Dentry dentry, Inode oldInode)
     {
         using var metadataScope = EnterMetadataSessionScope(out var session);
+        if (oldInode.SuperBlock != SuperBlock) return -(int)Errno.EXDEV;
         var rc = LinkLocal(session, dentry, oldInode);
-        if (rc < 0)
-            return rc;
-
-        session.ExecuteTransaction(tx =>
-        {
-            UpsertInodeMetadata(tx, oldInode);
-            tx.UpsertDentry((long)Ino, dentry.Name.Bytes, (long)oldInode.Ino);
-            tx.ClearWhiteout((long)Ino, dentry.Name.Bytes);
-        });
+        if (rc < 0) return rc;
         InvalidateEntriesCache();
         return 0;
     }
@@ -1644,7 +1391,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     {
         if (Type == InodeType.File)
         {
-            if (LinkCount > 0 && _inlineData != null) FlushDirtyDataIfNeeded(linuxFile);
+            if (LinkCount > 0) FlushDirtyDataIfNeeded(linuxFile);
             Flock(linuxFile, LinuxConstants.LOCK_UN);
         }
         if (linuxFile.PrivateData is ISilkOpenHandle handle)
@@ -1658,31 +1405,17 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
     public override void Sync(LinuxFile linuxFile)
     {
-        FlushDirtyDataIfNeeded(linuxFile);
-        _ = FlushWritebackToDurable(linuxFile);
+        using var scope = EnterMetadataSessionScope(out var session);
+        _ = RunFlush(linuxFile, session, NativeSilkSync.Facts.Full | NativeSilkSync.Facts.Force);
     }
 
     public override int Unlink(ReadOnlySpan<byte> name)
     {
         using var metadataScope = EnterMetadataSessionScope(out var session);
-        var victim = Lookup(name)?.Inode;
-        var rc = UnlinkLocal(name);
-        if (rc < 0)
-            return rc;
-        if (IsNamespaceMutationSuppressed)
-            return 0;
-
-        var nameBytes = name.ToArray();
-        session.ExecuteTransaction(tx =>
-        {
-            tx.RemoveDentry((long)Ino, nameBytes);
-            tx.ClearWhiteout((long)Ino, nameBytes);
-            UpsertInodeMetadataIfLive(tx, victim);
-        });
-        DeleteInodeMetadataIfReleased(session, victim);
-
-        InvalidateEntriesCache();
-        return 0;
+        if (Lookup(name)?.Inode == null) return -(int)Errno.ENOENT;
+        var rc = UnlinkLocal(name, session);
+        if (rc == 0) InvalidateEntriesCache();
+        return rc;
     }
 
     public override int Unlink(string name)
@@ -1694,25 +1427,10 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     public override int Rmdir(ReadOnlySpan<byte> name)
     {
         using var metadataScope = EnterMetadataSessionScope(out var session);
-        var victim = Lookup(name)?.Inode;
+        if (Lookup(name)?.Inode == null) return -(int)Errno.ENOENT;
         var rc = RmdirLocal(session, name);
-        if (rc < 0)
-            return rc;
-        if (IsNamespaceMutationSuppressed)
-            return 0;
-
-        var nameBytes = name.ToArray();
-        session.ExecuteTransaction(tx =>
-        {
-            UpsertInodeMetadataIfLive(tx, this);
-            tx.RemoveDentry((long)Ino, nameBytes);
-            tx.ClearWhiteout((long)Ino, nameBytes);
-            UpsertInodeMetadataIfLive(tx, victim);
-        });
-        DeleteInodeMetadataIfReleased(session, victim);
-
-        InvalidateEntriesCache();
-        return 0;
+        if (rc == 0) InvalidateEntriesCache();
+        return rc;
     }
 
     public override int Rmdir(string name)
@@ -1727,39 +1445,14 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         var sourceInode = Lookup(oldName)?.Inode;
         if (sourceInode == null)
             return -(int)Errno.ENOENT;
-        if (newParent is not SilkInode targetParent)
+        if (newParent is not SilkInode targetParent || targetParent.SuperBlock != SuperBlock)
             return -(int)Errno.EXDEV;
 
         var overwrittenInode = newParent.Lookup(newName)?.Inode;
         // POSIX rename of two names for the same inode is a no-op.
         if (ReferenceEquals(sourceInode, overwrittenInode)) return 0;
-        using (SuppressNamespaceMetadataMutations())
-        {
-            var rc = RenameLocal(session, oldName, targetParent, newName);
-            if (rc < 0)
-                return rc;
-        }
-
-        var movedInode = newParent.Lookup(newName)?.Inode;
-        var oldNameBytes = oldName.ToArray();
-        var newNameBytes = newName.ToArray();
-        session.ExecuteTransaction(tx =>
-        {
-            tx.RemoveDentry((long)Ino, oldNameBytes);
-            if (movedInode != null && !movedInode.IsFinalized)
-            {
-                UpsertInodeMetadata(tx, movedInode);
-                tx.UpsertDentry((long)newParent.Ino, newNameBytes, (long)movedInode.Ino);
-                tx.ClearWhiteout((long)newParent.Ino, newNameBytes);
-            }
-
-            UpsertInodeMetadataIfLive(tx, this);
-            UpsertInodeMetadataIfLive(tx, newParent);
-            if (!ReferenceEquals(overwrittenInode, movedInode))
-                UpsertInodeMetadataIfLive(tx, overwrittenInode);
-        });
-        if (!ReferenceEquals(overwrittenInode, movedInode))
-            DeleteInodeMetadataIfReleased(session, overwrittenInode);
+        var rc = RenameLocal(session, oldName, targetParent, newName);
+        if (rc < 0) return rc;
 
         InvalidateEntriesCache();
         if (newParent is SilkInode parentSilk)
@@ -1858,19 +1551,20 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         if (offset < 0) return -(int)Errno.EINVAL;
 
         if (buffer.IsEmpty) return 0;
-        if (offset > ((long)uint.MaxValue + 1) * LinuxConstants.PageSize - buffer.Length)
-            return -(int)Errno.EFBIG;
 
         using var scope = EnterMetadataSessionScope(out var session);
-        var end = Math.Max((long)Size, offset + buffer.Length);
-        if (!SilkSb.CanGrow((long)Size, end)) return -(int)Errno.ENOSPC;
-        if (_inlineData != null && end > _repository.Options.InlineThresholdBytes)
-            PromoteInlinePayload(session, end);
-
-        if (_inlineData != null)
+        var action = SilkSb.Payload.Write((long)Size, offset, buffer.Length, _inlineData != null, out var stop);
+        if (action < 0) return action;
+        var end = Math.Max((long)Size, stop);
+        if (action == NativeSilkPayload.Promote)
+        {
+            var rc = PromoteInlinePayload(session, end, buffer, offset);
+            if (rc < 0) return rc;
+        }
+        else if (action == NativeSilkPayload.Inline)
         {
             var data = new byte[checked((int)end)];
-            _inlineData.CopyTo(data, 0);
+            _inlineData!.CopyTo(data, 0);
             buffer.CopyTo(data.AsSpan((int)offset));
             PersistInlinePayload(session, data);
         }
@@ -1899,12 +1593,15 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         _ = task;
         using var scope = EnterMetadataSessionScope(out _);
         if (Type != InodeType.File) return -(int)Errno.EINVAL;
-        var length = SilkSb.LimitWrite((long)Size, offset, buffer.Length);
+        var length = SilkSb.Payload.LimitWrite((long)Size, offset, buffer.Length);
         if (length <= 0) return length;
         buffer = buffer[..length];
-        var prepareRc = PrepareHostMappedWrite(linuxFile, buffer.Length, offset);
-        if (prepareRc < 0)
-            return prepareRc;
+        // Direct writes (including copy-up) promote with the patch in BackendWrite.
+        if (linuxFile != null)
+        {
+            var prepareRc = PrepareHostMappedWrite(linuxFile, buffer.Length, offset);
+            if (prepareRc < 0) return prepareRc;
+        }
 
         var rc = WriteWithPageCache(linuxFile, buffer, offset);
         if (rc > 0)
@@ -1915,29 +1612,8 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
     internal bool FlushDirtyDataIfNeeded(LinuxFile? linuxFile)
     {
-        if (Type != InodeType.File || Mapping == null)
-            return true;
-
-        bool hasDirtyPages;
-        lock (_dirtyPageLock)
-        {
-            hasDirtyPages = _dirtyPageIndexes.Count > 0;
-        }
-
-        if (!hasDirtyPages)
-        {
-            Mapping.GetPageStats(out _, out var dirtyPages);
-            if (dirtyPages == 0) return true;
-        }
-
-        var rc = WritePages(linuxFile, new WritePagesRequest(0, long.MaxValue, PageWritebackMode.Durable));
-        if (rc < 0)
-            return false;
-
-        lock (_dirtyPageLock)
-        {
-            return _dirtyPageIndexes.Count == 0;
-        }
+        using var scope = EnterMetadataSessionScope(out var session);
+        return RunFlush(linuxFile, session, NativeSilkSync.Facts.Full) >= 0;
     }
 
     protected override bool FlushMappedWindowsToBacking()
@@ -1951,45 +1627,73 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
-    protected override int FlushDeferredMetadata(LinuxFile? linuxFile)
-    {
-        _ = linuxFile;
-        FlushDirtyMetadataIfNeeded();
-        return 0;
-    }
-
     protected internal override int FlushWritebackToDurable(LinuxFile? linuxFile)
     {
-        using var scope = EnterMetadataSessionScope(out _);
-        if (!FlushMappedWindowsToBacking()) return -(int)Errno.EIO;
-        try
-        {
-            if (Type == InodeType.File && _inlineData == null)
-            {
-                var open = GetOpenPayloadHandle(linuxFile);
-                using var temp = open is { CanWrite: true } ? null :
-                    _repository.OpenLiveInodeHandle((long)Ino, FileMode.Open, FileAccess.ReadWrite);
-                (temp ?? open!).Flush();
-            }
-            return FlushDeferredMetadata(linuxFile);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return -(int)Errno.EIO;
-        }
+        using var scope = EnterMetadataSessionScope(out var session);
+        return RunFlush(linuxFile, session, NativeSilkSync.Facts.Force);
     }
 
-    private bool HasDirtyPageAtOrAfter(long pageIndex)
+    // The caller holds the metadata session gate. A page transfer can promote
+    // inline data, so refresh the backing kind and mapping once after Pages.
+    private int RunFlush(LinuxFile? file, SilkMetadataSession session, NativeSilkSync.Facts request,
+        bool shutdown = false)
     {
-        lock (_dirtyPageLock)
+        var step = NativeSilkSync.Step.Done;
+        var facts = request;
+        var result = 0;
+        while (true)
         {
-            foreach (var dirtyPageIndex in _dirtyPageIndexes)
-                if (dirtyPageIndex >= pageIndex)
-                    return true;
+            if (result == 0 && Type == InodeType.File &&
+                step is NativeSilkSync.Step.Done or NativeSilkSync.Step.Pages)
+            {
+                facts = request | NativeSilkSync.Facts.File;
+                if (_inlineData == null && (!shutdown || _repository.PayloadStore.Exists((long)Ino)))
+                    facts |= NativeSilkSync.Facts.External;
+                if (Mapping is { } mapping)
+                {
+                    mapping.GetPageStats(out _, out var dirty);
+                    if (dirty != 0) facts |= NativeSilkSync.Facts.MappingDirty;
+                }
+            }
 
-            return false;
+            step = _sync.Next(facts, step, result);
+            if ((int)step <= 0) return (int)step;
+            try
+            {
+                result = 0;
+                switch (step)
+                {
+                    case NativeSilkSync.Step.Pages:
+                        result = WritePages(file, new WritePagesRequest(0, long.MaxValue, PageWritebackMode.WritebackOnly));
+                        break;
+                    case NativeSilkSync.Step.Windows:
+                        if (!FlushMappedWindowsToBacking()) result = -(int)Errno.EIO;
+                        break;
+                    case NativeSilkSync.Step.Payload:
+                        var open = GetOpenPayloadHandle(file);
+                        using (var temp = open is { CanWrite: true } ? null :
+                            _repository.OpenLiveInodeHandle((long)Ino, FileMode.Open, FileAccess.ReadWrite))
+                            (temp ?? open!).Flush();
+                        break;
+                    case NativeSilkSync.Step.Metadata:
+                        SyncSelf(session);
+                        break;
+                    default:
+                        throw new InvalidOperationException($"Unknown SilkFS sync step {step}.");
+                }
+            }
+            catch (Exception ex)
+            {
+                _sync.Next(facts, step, -(int)Errno.EIO);
+                if (ex is IOException or UnauthorizedAccessException ||
+                    ex is InvalidOperationException && step == NativeSilkSync.Step.Metadata)
+                    return -(int)Errno.EIO;
+                throw;
+            }
         }
     }
+
+    private bool HasDirtyPageAtOrAfter(long pageIndex) => _sync.HasFrom(pageIndex);
 
     private int FinishPayloadRead(long pageIndex, Span<byte> page, int count)
     {
@@ -2014,10 +1718,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
     internal override void OnMappingPageReleased(uint pageIndex, InodePageRecord record)
     {
-        lock (_dirtyPageLock)
-        {
-            _dirtyPageIndexes.Remove(pageIndex);
-        }
+        _sync.Remove(pageIndex);
     }
 
     internal override int SyncMappedPage(LinuxFile? linuxFile, AddressSpace mapping,
@@ -2035,10 +1736,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     internal override void CompleteCachedPageSync(LinuxFile? linuxFile, AddressSpace mapping, uint pageIndex,
         InodePageRecord? record)
     {
-        lock (_dirtyPageLock)
-        {
-            _dirtyPageIndexes.Remove(pageIndex);
-        }
+        _sync.Remove(pageIndex);
 
         base.CompleteCachedPageSync(linuxFile, mapping, pageIndex, record);
     }
@@ -2063,14 +1761,11 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         }
 
         if (rc < 0) return rc;
-        lock (_dirtyPageLock)
-        {
-            _dirtyPageIndexes.Remove(request.PageIndex);
-        }
+        if (rc != request.Length) return -(int)Errno.EIO;
+        _sync.Remove(request.PageIndex);
 
         if (request.PageIndex >= 0 && request.PageIndex <= uint.MaxValue)
             Mapping?.ClearDirty((uint)request.PageIndex);
-        SyncRegularFileIfNeeded();
         return 0;
     }
 
@@ -2135,8 +1830,11 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
                 i += count;
             }
 
-            SyncRegularFileIfNeeded();
             return request.Mode == PageWritebackMode.Durable ? FlushWritebackToDurable(linuxFile) : 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return -(int)Errno.EIO;
         }
         finally
         {
@@ -2150,10 +1848,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     protected override int AopsSetPageDirty(long pageIndex)
     {
         InvalidatePendingPayloadReads();
-        lock (_dirtyPageLock)
-        {
-            _dirtyPageIndexes.Add(pageIndex);
-        }
+        _sync.MarkPages(pageIndex, pageIndex);
 
         return 0;
     }
@@ -2251,18 +1946,6 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         return RemoveXAttr(FsEncoding.EncodeUtf8(name));
     }
 
-    private void ClearPageCacheDirtyState()
-    {
-        lock (_dirtyPageLock)
-        {
-            if (Mapping != null)
-                foreach (var state in Mapping.SnapshotPageStates())
-                    Mapping.ClearDirty(state.PageIndex);
-
-            _dirtyPageIndexes.Clear();
-        }
-    }
-
     public override int Truncate(long size)
     {
         if (Type != InodeType.Symlink)
@@ -2277,10 +1960,10 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             return TruncateCore(length);
 
         using var scope = EnterMetadataSessionScope(out _);
-        if (length < 0) return -(int)Errno.EINVAL;
-        if (length > ((long)uint.MaxValue + 1) * LinuxConstants.PageSize) return -(int)Errno.EFBIG;
+        if (Type == InodeType.Directory) return -(int)Errno.EISDIR;
         var previousSize = CachedSizeForShrinkCoordinator;
-        if (Type == InodeType.File && !SilkSb.CanGrow(previousSize, length)) return -(int)Errno.ENOSPC;
+        var action = SilkSb.Payload.Resize(previousSize, length, _inlineData != null);
+        if (action < 0) return action;
         var resizeScope = ProcessAddressSpaceSync.SuspendHostMappedFileViewsForResize(this, context);
         var finalSize = previousSize;
         try
@@ -2291,7 +1974,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
                 RetireAllHostMappedMappingPagesForResize();
             }
 
-            var rc = TruncateCore(length);
+            var rc = TruncateCore(length, action);
             if (rc != 0)
                 return rc;
 
@@ -2306,7 +1989,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
-    private int TruncateCore(long size)
+    private int TruncateCore(long size, int action = 0)
     {
         int rc;
         if (Type == InodeType.Symlink)
@@ -2327,18 +2010,16 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             return rc;
         }
 
-        if (Type == InodeType.Directory) return -(int)Errno.EISDIR;
-        if (size < 0) return -(int)Errno.EINVAL;
-        if (size > ((long)uint.MaxValue + 1) * LinuxConstants.PageSize) return -(int)Errno.EFBIG;
         using var scope = EnterMetadataSessionScope(out var session);
-        if (!SilkSb.CanGrow((long)Size, size)) return -(int)Errno.ENOSPC;
-        if (_inlineData != null && size > _repository.Options.InlineThresholdBytes)
-            PromoteInlinePayload(session, size);
-
-        if (_inlineData != null)
+        if (action == NativeSilkPayload.Promote)
+        {
+            rc = PromoteInlinePayload(session, size);
+            if (rc < 0) return rc;
+        }
+        else if (action == NativeSilkPayload.Inline)
         {
             var data = new byte[checked((int)size)];
-            _inlineData.AsSpan(0, Math.Min(data.Length, _inlineData.Length)).CopyTo(data);
+            _inlineData.AsSpan(0, Math.Min(data.Length, _inlineData!.Length)).CopyTo(data);
             PersistInlinePayload(session, data);
         }
         else
@@ -2372,10 +2053,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     {
         _ = previousSize;
         var firstDroppedPage = (newSize + LinuxConstants.PageOffsetMask) / LinuxConstants.PageSize;
-        lock (_dirtyPageLock)
-        {
-            _dirtyPageIndexes.RemoveWhere(i => i >= firstDroppedPage);
-        }
+        _sync.Truncate(firstDroppedPage);
     }
 
     public override bool TryAcquireMappedPageHandle(LinuxFile? linuxFile, long pageIndex, long absoluteFileOffset,
@@ -2418,23 +2096,17 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     public override bool TryFlushMappedPage(LinuxFile? linuxFile, long pageIndex,
         PageWritebackMode mode = PageWritebackMode.Durable)
     {
-        _ = mode;
         lock (_mappedCacheLock)
         {
             if (_mappedPageCache?.TryFlushPage(pageIndex) != true)
                 return false;
         }
 
-        lock (_dirtyPageLock)
-        {
-            _dirtyPageIndexes.Remove(pageIndex);
-        }
+        _sync.Remove(pageIndex);
 
         if (pageIndex >= 0 && pageIndex <= uint.MaxValue)
             Mapping?.ClearDirty((uint)pageIndex);
-        if (linuxFile != null) Sync(linuxFile);
-        SyncRegularFileIfNeeded();
-        return true;
+        return mode != PageWritebackMode.Durable || FlushWritebackToDurable(linuxFile) >= 0;
     }
 
     internal FilePageBackendDiagnostics GetMappedPageCacheDiagnostics()
@@ -2447,13 +2119,9 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
     protected override void OnEvictCache()
     {
-        if (LinkCount > 0)
-        {
-            _ = FlushDirtyDataIfNeeded(null);
-            FlushDirtyMetadataIfNeeded();
-        }
+        if (LinkCount > 0 && !FlushDirtyDataIfNeeded(null))
+            throw new IOException($"Failed to flush SilkFS inode {Ino} before eviction.");
         _symlinkData = null;
-        _childNames.Clear();
         _cachedEntries = null;
         base.OnEvictCache();
         lock (_mappedCacheLock)
@@ -2471,7 +2139,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             using var metadataScope = EnterMetadataSessionScope(out var session);
             _repository.DeleteLiveInodeData(ino);
             session.DeleteInode(ino);
-            if (Type == InodeType.File) SilkSb.AccountSizeChange(-(long)Size);
+            if (Type == InodeType.File) SilkSb.Payload.Account(Size, 0);
         }
 
         base.OnFinalizeDelete();
@@ -2486,16 +2154,14 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     private void EnsureRegularFileBackingExists()
     {
         if (Type != InodeType.File) return;
-        if (_repository.Options.InlineThresholdBytes > 0)
+        if (SilkSb.Payload.CreateInline)
+        {
             _inlineData = [];
-        else
-            _repository.EnsureLiveInodeDataFile((long)Ino);
-    }
+            return;
+        }
 
-    private void SyncRegularFileIfNeeded()
-    {
-        if (Type == InodeType.File && LinkCount > 0)
-            FlushDirtyMetadataIfNeeded();
+        // A previous crash may have left a payload for this reused inode number.
+        using var handle = _repository.OpenLiveInodeHandle((long)Ino, FileMode.Create, FileAccess.ReadWrite);
     }
 
     private bool TryGetLiveBackingFileLength(LinuxFile? linuxFile, out long backingLength)
@@ -2552,11 +2218,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     protected override void OnMappingPagesMarkedDirty(uint startPageIndex, uint endPageIndexInclusive)
     {
         InvalidatePendingPayloadReads();
-        lock (_dirtyPageLock)
-        {
-            for (var pageIndex = startPageIndex; pageIndex <= endPageIndexInclusive; pageIndex++)
-                _dirtyPageIndexes.Add(pageIndex);
-        }
+        _sync.MarkPages(startPageIndex, endPageIndexInclusive);
     }
 
     protected override void OnWriteCompleted(long bytesWritten)
@@ -2582,22 +2244,15 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     {
         if (bufferLength == 0) return 0;
         if (Type != InodeType.File) return 0;
-        if (offset < 0) return -(int)Errno.EINVAL;
         using var scope = EnterMetadataSessionScope(out var session);
-        long writeEnd;
-        try
+        var action = SilkSb.Payload.Write((long)Size, offset, bufferLength, _inlineData != null, out var writeEnd);
+        if (action < 0) return action;
+        if (action == NativeSilkPayload.Promote)
         {
-            writeEnd = checked(offset + bufferLength);
+            // Buffered writes publish their new extent as the page cache consumes bytes.
+            var rc = PromoteInlinePayload(session, (long)Size);
+            if (rc < 0) return rc;
         }
-        catch (OverflowException)
-        {
-            return -(int)Errno.EINVAL;
-        }
-
-        if (writeEnd > ((long)uint.MaxValue + 1) * LinuxConstants.PageSize) return -(int)Errno.EFBIG;
-        if (!SilkSb.CanGrow((long)Size, writeEnd)) return -(int)Errno.ENOSPC;
-        if (_inlineData != null && writeEnd > _repository.Options.InlineThresholdBytes)
-            PromoteInlinePayload(session, (long)Size);
         if (_inlineData != null || !PreferHostMappedMappingPage(PageCacheAccessMode.Write)) return 0;
 
         if (!TryGetLiveBackingFileLength(linuxFile, out var backingLength))
@@ -2631,19 +2286,6 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         finally
         {
             tempHandle?.Dispose();
-        }
-    }
-
-    private sealed class NamespaceMutationScope : IDisposable
-    {
-        public NamespaceMutationScope()
-        {
-            NamespaceMutationDepth.Value = NamespaceMutationDepth.Value + 1;
-        }
-
-        public void Dispose()
-        {
-            NamespaceMutationDepth.Value = Math.Max(0, NamespaceMutationDepth.Value - 1);
         }
     }
 
