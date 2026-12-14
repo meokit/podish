@@ -35,7 +35,10 @@ podishWorker.onControl((data) => {
 });
 try {
     const image = new URL("/fixture/image.json", location.href);
-    const session = JSON.parse(await podishWorker.invoke("StartStoredImageShell", [image.href]));
+    const volume = new URLSearchParams(location.search).get("volume");
+    const session = JSON.parse(volume
+        ? await podishWorker.invoke("StartPersistentStoredImageShell", [image.href, volume, 16777216, 24, 80])
+        : await podishWorker.invoke("StartStoredImageShell", [image.href]));
     if (!session.ok) throw Error(session.error);
     podishWorker.startRunLoop();
     window.advanceGuest = () => podishWorker.writeInput(new TextEncoder().encode("\\n"));
@@ -46,8 +49,8 @@ try {
 """
 
 
-def write_fixture(directory, guest):
-    directories = ["/", "/bin", "/dev", "/proc", "/sys", "/tmp"]
+def write_fixture(directory, guest, *, extra_dirs=()):
+    directories = ["/", "/bin", "/dev", "/proc", "/sys", "/tmp", *extra_dirs]
     files = [dict(Path=path, Type=0x4000, Mode=0o755) for path in directories]
     files.append(dict(Path="/bin/sh", Type=0x8000, Mode=0o755, Size=len(guest),
                       InlineData=base64.b64encode(guest).decode()))
@@ -66,7 +69,7 @@ class ProbeServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
-def handler_for(fixture, requested, release, *, fail_first=False):
+def handler_for(fixture, requested=None, release=None, *, fail_first=False):
     class Handler(CoopCoepHandler):
         slow_requests = 0
 
@@ -91,7 +94,7 @@ def handler_for(fixture, requested, release, *, fail_first=False):
                 self.end_headers()
                 self.wfile.write(payload)
                 return
-            if path == "/fixture/slow.bin":
+            if path == "/fixture/slow.bin" and requested is not None and release is not None:
                 Handler.slow_requests += 1
                 first = Handler.slow_requests == 1
                 requested.set()
