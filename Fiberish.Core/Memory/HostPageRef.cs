@@ -1698,7 +1698,7 @@ internal struct HostPageRef
 #if FIBER_AARCH64_SMP
         if (owner == null || (uint)slot >= (uint)Volatile.Read(ref owner.SlotCount))
 #else
-        if ((uint)slot >= (uint)owner.SlotCount)
+        if (owner == null || (uint)slot >= (uint)owner.SlotCount)
 #endif
             return false;
 
