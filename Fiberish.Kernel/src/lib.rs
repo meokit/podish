@@ -12,6 +12,7 @@ mod leases;
 mod mm_object;
 mod mm_syscall;
 mod mount;
+mod page_cache;
 mod page_index;
 mod pages;
 mod path;

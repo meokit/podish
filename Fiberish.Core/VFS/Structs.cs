@@ -2351,9 +2351,12 @@ public abstract class MappingBackedInode : Inode
 {
     private readonly Lock _mappingLock = new();
     private readonly Lock _mappingPageLock = new();
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeFilePageCache _mappingPages = new();
+#else
     private readonly Dictionary<uint, InodePageRecord> _mappingPages = [];
-
     private long _mappingReadVersion;
+#endif
 
     /// <summary>Opt in to scheduler-aware cold mapped page reads. The operation
     /// receives a managed buffer and must not retain guest pointers while waiting.</summary>
@@ -2373,12 +2376,20 @@ public abstract class MappingBackedInode : Inode
         Memory<byte> buffer, long offset, bool noWait = false) =>
         ReadToHostAsync(task, mappingFile.MmapIoFile ?? mappingFile, buffer, offset, noWait);
 
+#if FIBER_NATIVE_KERNEL
+    internal long MappingReadVersion => _mappingPages.ReadVersion;
+#else
     internal long MappingReadVersion => Interlocked.Read(ref _mappingReadVersion);
+#endif
 
     /// <summary>Mutable async backends call this on backing mutation/invalidation
     /// to discard pending page fills. Installed cached pages must also be coherently
     /// updated/invalidated by that backend's usual page-cache protocol.</summary>
+#if FIBER_NATIVE_KERNEL
+    protected void InvalidateAsyncMappingReads() => _mappingPages.InvalidateReads();
+#else
     protected void InvalidateAsyncMappingReads() => Interlocked.Increment(ref _mappingReadVersion);
+#endif
 
     public virtual FilePageIdentity GetFilePageIdentity(uint pageIndex) => new(SuperBlock?.Dev ?? 0, Ino, pageIndex);
 
@@ -2545,7 +2556,11 @@ public abstract class MappingBackedInode : Inode
 
     public override int ReleaseFolio(long pageIndex)
     {
+#if FIBER_NATIVE_KERNEL
+        Mapping?.RemovePagesInRange((uint)pageIndex, (uint)pageIndex + 1, static page => NativeFilePageCache.Reclaim(page.Dirty));
+#else
         Mapping?.RemovePagesInRange((uint)pageIndex, (uint)pageIndex + 1, static page => !page.Dirty);
+#endif
         return 0;
     }
 
@@ -2647,6 +2662,9 @@ public abstract class MappingBackedInode : Inode
 
     protected virtual void RetireResidentHostMappedTailPageBeforeFileShrink(long newSize)
     {
+#if FIBER_NATIVE_KERNEL
+        if (!NativeFilePageCache.ShrinkTail(newSize, out var keepPageIndex)) return;
+#else
         if (newSize <= 0)
             return;
 
@@ -2655,6 +2673,7 @@ public abstract class MappingBackedInode : Inode
             return;
 
         var keepPageIndex = (uint)(newSize / LinuxConstants.PageSize);
+#endif
         if (!TryGetMappingPageRecord(keepPageIndex, out var record) ||
             record.BackingKind != FilePageBackingKind.HostMappedWindow)
             return;
@@ -2793,6 +2812,11 @@ public abstract class MappingBackedInode : Inode
             if (_mappingPages.Count == 0)
                 return;
 
+#if FIBER_NATIVE_KERNEL
+            foreach (var record in _mappingPages.Range(startPageIndex, endPageIndexExclusive))
+                if (_mappingPages.Remove(record.PageIndex, out var removed))
+                    (toRelease ??= []).Add(removed);
+#else
             var rangeCount = (ulong)endPageIndexExclusive - startPageIndex;
             if (rangeCount <= (ulong)_mappingPages.Count)
             {
@@ -2816,6 +2840,7 @@ public abstract class MappingBackedInode : Inode
                         _mappingPages.Remove(record.PageIndex);
                 }
             }
+#endif
         }
 
         if (toRelease == null)
@@ -2835,6 +2860,19 @@ public abstract class MappingBackedInode : Inode
     internal virtual int SyncCachedPage(LinuxFile? linuxFile, AddressSpace mapping,
         PageSyncRequest request)
     {
+#if FIBER_NATIVE_KERNEL
+        var initialAction = NativeFilePageCache.SyncAction(request.Length, false, false);
+        if (initialAction < 0) return initialAction;
+        initialAction = NativeFilePageCache.SyncAction(request.Length, mapping.IsDirty(request.PageIndex), true);
+        if (initialAction == 0) return 0;
+        var pagePtr = mapping.PeekPage(request.PageIndex);
+        var syncAction = NativeFilePageCache.SyncAction(request.Length, true, pagePtr != IntPtr.Zero);
+        if (syncAction == 1)
+        {
+            CompleteCachedPageSync(linuxFile, mapping, request.PageIndex, null);
+            return 0;
+        }
+#else
         if (request.Length < 0)
             return -(int)Errno.EINVAL;
         if (!mapping.IsDirty(request.PageIndex))
@@ -2847,8 +2885,15 @@ public abstract class MappingBackedInode : Inode
             return 0;
         }
 
+#endif
+
+#if FIBER_NATIVE_KERNEL
+        var foundRecord = TryGetMappingPageRecord(request.PageIndex, out var record);
+        if (NativeFilePageCache.HostMapped(foundRecord, foundRecord ? record.BackingKind : default))
+#else
         if (TryGetMappingPageRecord(request.PageIndex, out var record) &&
             record.BackingKind == FilePageBackingKind.HostMappedWindow)
+#endif
         {
             SuperBlock.MemoryContext.AddressSpacePolicy.BeginAddressSpaceWriteback();
             try
@@ -2875,7 +2920,11 @@ public abstract class MappingBackedInode : Inode
                 return rc;
         }
 
+#if FIBER_NATIVE_KERNEL
+        if (NativeFilePageCache.Durable(request.Mode))
+#else
         if (request.Mode == PageWritebackMode.Durable)
+#endif
         {
             var flushRc = FlushWritebackToDurable(linuxFile);
             if (flushRc < 0)
@@ -2901,7 +2950,11 @@ public abstract class MappingBackedInode : Inode
                 return rc;
         }
 
+#if FIBER_NATIVE_KERNEL
+        if (NativeFilePageCache.Durable(request.Mode))
+#else
         if (request.Mode == PageWritebackMode.Durable)
+#endif
         {
             var flushRc = FlushWritebackToDurable(linuxFile);
             if (flushRc < 0)
@@ -2977,6 +3030,9 @@ public abstract class MappingBackedInode : Inode
 
     private int CountLeadingMissingMappingPages(uint startPageIndex, uint endPageIndexInclusive)
     {
+#if FIBER_NATIVE_KERNEL
+        lock (_mappingPageLock) return _mappingPages.Leading(startPageIndex, endPageIndexInclusive);
+#else
         if (endPageIndexInclusive < startPageIndex)
             return 0;
 
@@ -3015,6 +3071,7 @@ public abstract class MappingBackedInode : Inode
                 ? checked((int)rangePageCount)
                 : checked((int)(firstPresentPageIndex - startPageIndex));
         }
+#endif
     }
 
     private protected bool TryRegisterMappingPage(uint pageIndex, InodePageRecord record)
@@ -3326,6 +3383,12 @@ public abstract class MappingBackedInode : Inode
         var fileSize = (long)Size;
         while (total < buffer.Length)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!NativeFilePageCache.Chunk(cursor, buffer.Length - total, fileSize, true, out var plan)) break;
+            var pageIndex = plan.Index;
+            var pageOffset = plan.Offset;
+            var toCopy = plan.Length;
+#else
             var fileRemaining = fileSize - cursor;
             if (fileRemaining <= 0) break;
 
@@ -3334,6 +3397,8 @@ public abstract class MappingBackedInode : Inode
             var toCopy = (int)Math.Min(Math.Min(buffer.Length - total, LinuxConstants.PageSize - pageOffset),
                 fileRemaining);
             if (toCopy <= 0) break;
+
+#endif
 
             var (pagePtr, tempFallback) = LoadPageIntoCacheWithFallback(pageCache, linuxFile, pageIndex, fileSize);
             if (pagePtr == IntPtr.Zero && tempFallback == null)
@@ -3358,6 +3423,15 @@ public abstract class MappingBackedInode : Inode
         return total;
     }
 
+    private static int NativePartialIoResult(int completed, int error)
+    {
+#if FIBER_NATIVE_KERNEL
+        return NativeFilePageCache.Partial(completed, error);
+#else
+        return completed > 0 ? completed : error;
+#endif
+    }
+
     protected int WriteWithPageCache(
         LinuxFile? linuxFile,
         ReadOnlySpan<byte> buffer,
@@ -3373,9 +3447,17 @@ public abstract class MappingBackedInode : Inode
         var cursor = offset;
         while (consumed < buffer.Length)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!NativeFilePageCache.Chunk(cursor, buffer.Length - consumed, cachedSize, false, out var plan)) break;
+            var pageIndex = plan.Index;
+            var pageOffset = plan.Offset;
+            var chunk = plan.Length;
+#else
             var pageIndex = (uint)(cursor / LinuxConstants.PageSize);
             var pageOffset = (int)(cursor & LinuxConstants.PageOffsetMask);
             var chunk = Math.Min(buffer.Length - consumed, LinuxConstants.PageSize - pageOffset);
+
+#endif
 
             var (pagePtr, pageError) = EnsurePageInCacheForWrite(
                 pageCache,
@@ -3384,7 +3466,7 @@ public abstract class MappingBackedInode : Inode
                 pageOffset,
                 chunk,
                 cachedSize);
-            if (pagePtr == IntPtr.Zero) return consumed > 0 ? consumed : pageError;
+            if (pagePtr == IntPtr.Zero) return NativePartialIoResult(consumed, pageError);
 
             unsafe
             {
@@ -3395,12 +3477,12 @@ public abstract class MappingBackedInode : Inode
             }
 
             var dirtyRc = SetPageDirty(pageIndex);
-            if (dirtyRc < 0) return consumed > 0 ? consumed : dirtyRc;
+            if (dirtyRc < 0) return NativePartialIoResult(consumed, dirtyRc);
             pageCache.MarkDirty(pageIndex);
 
             var writeRc = WritePage(linuxFile, new PageIoRequest(pageIndex, cursor, chunk),
                 buffer.Slice(consumed, chunk), false);
-            if (writeRc < 0) return consumed > 0 ? consumed : writeRc;
+            if (writeRc < 0) return NativePartialIoResult(consumed, writeRc);
 
             consumed += chunk;
             cursor += chunk;
@@ -3427,7 +3509,11 @@ public abstract class MappingBackedInode : Inode
         if (linuxFile == null) return (IntPtr.Zero, null);
 
         var pageFileOffset = (long)pageIndex * LinuxConstants.PageSize;
+#if FIBER_NATIVE_KERNEL
+        var pageReadLen = NativeFilePageCache.Prefill(pageIndex, fileSize);
+#else
         var pageReadLen = (int)Math.Min(LinuxConstants.PageSize, Math.Max(0, fileSize - pageFileOffset));
+#endif
 
         if (pageCache?.Kind == AddressSpaceKind.File)
         {
@@ -3489,8 +3575,12 @@ public abstract class MappingBackedInode : Inode
         PageWritebackMode mode = PageWritebackMode.Durable)
     {
         var fileOffset = (long)pageIndex * LinuxConstants.PageSize;
+#if FIBER_NATIVE_KERNEL
+        var length = NativeFilePageCache.Prefill(pageIndex, CachedSizeForShrinkCoordinator);
+#else
         var remaining = Math.Max(0, CachedSizeForShrinkCoordinator - fileOffset);
         var length = (int)Math.Min(LinuxConstants.PageSize, remaining);
+#endif
         return new PageSyncRequest(pageIndex, fileOffset, length, mode);
     }
 
@@ -3510,12 +3600,21 @@ public abstract class MappingBackedInode : Inode
         var pageReadLen = 0;
         byte[]? tempPage = null;
 
+#if FIBER_NATIVE_KERNEL
+        var plannedReadLen = NativeFilePageCache.WritePrefill(pageOffset, chunk, pageIndex, fileSize);
+        if (plannedReadLen > 0)
+#else
         var fullPageWrite = pageOffset == 0 && chunk == LinuxConstants.PageSize;
         if (!fullPageWrite && pageFileOffset < fileSize)
+#endif
         {
             tempPage = new byte[LinuxConstants.PageSize];
             tempPage.AsSpan().Clear();
+#if FIBER_NATIVE_KERNEL
+            pageReadLen = plannedReadLen;
+#else
             pageReadLen = (int)Math.Min(LinuxConstants.PageSize, fileSize - pageFileOffset);
+#endif
             var rc = ReadPage(linuxFile, new PageIoRequest(pageIndex, pageFileOffset, pageReadLen), tempPage);
             if (rc < 0)
                 return (IntPtr.Zero, rc);
