@@ -49,7 +49,7 @@ try {
 """
 
 
-def write_fixture(directory, guest, *, extra_dirs=(), slow_offset=0):
+def write_fixture(directory, guest, *, extra_dirs=(), slow_offset=0, slow_data=b"SLOW"):
     directories = ["/", "/bin", "/dev", "/proc", "/sys", "/tmp", *extra_dirs]
     files = [dict(Path=path, Type=0x4000, Mode=0o755) for path in directories]
     files.append(dict(Path="/bin/sh", Type=0x8000, Mode=0o755, Size=len(guest),
@@ -57,10 +57,11 @@ def write_fixture(directory, guest, *, extra_dirs=(), slow_offset=0):
     layers = []
     for name in ("slow", "fast"):
         offset = slow_offset if name == "slow" else 0
-        entry = dict(Path=f"/{name}", Type=0x8000, Mode=0o644, Size=4, DataOffset=offset, BlobDigest=name)
+        data = slow_data if name == "slow" else b"FAST"
+        entry = dict(Path=f"/{name}", Type=0x8000, Mode=0o644, Size=len(data), DataOffset=offset, BlobDigest=name)
         (directory / f"{name}.json").write_text(json.dumps([entry, *files] if name == "slow" else [entry]))
-        (directory / f"{name}.bin").write_bytes(bytes(offset) + name.upper().encode())
-        layers.append(dict(Digest=name, MediaType="", Size=offset + 4, BlobPath=f"{name}.bin", IndexPath=f"{name}.json"))
+        (directory / f"{name}.bin").write_bytes(bytes(offset) + data)
+        layers.append(dict(Digest=name, MediaType="", Size=offset + len(data), BlobPath=f"{name}.bin", IndexPath=f"{name}.json"))
     image = dict(ImageReference="test", Registry="", Repository="", Tag="", ManifestDigest="",
                  StoreDirectory="", Layers=layers)
     (directory / "image.json").write_text(json.dumps(image))
@@ -70,7 +71,7 @@ class ProbeServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
-def handler_for(fixture, requested=None, release=None, *, fail_first=False):
+def handler_for(fixture, requested=None, release=None, *, fail_first=False, hold_range=None):
     class Handler(CoopCoepHandler):
         slow_ranges = []
         slow_lock = Lock()
@@ -98,7 +99,8 @@ def handler_for(fixture, requested=None, release=None, *, fail_first=False):
                 self.end_headers()
                 self.wfile.write(payload)
                 return
-            if path == "/fixture/slow.bin" and requested is not None and release is not None:
+            if (path == "/fixture/slow.bin" and requested is not None and release is not None
+                    and (hold_range is None or self.headers.get("Range") == hold_range)):
                 with Handler.slow_lock:
                     first = not Handler.slow_ranges
                     Handler.slow_ranges.append(self.headers.get("Range"))
@@ -131,10 +133,12 @@ def run_case(browser, options, case, *, fail_first=False):
         guest_elf = fixture / "guest.elf"
         define = [] if case == "read" else [f"-DTEST_{case.upper()}"]
         shared = case in ("coalesce", "cancel", "retry", "restart")
-        if shared:
+        overlay = case in ("copy", "copy_error", "copy_cancel")
+        if shared or overlay:
+            source = "cold_file_overlay_guest.c" if overlay else "cold_file_shared_guest.c"
             target = "x86-linux-musl" if options.arch == "i386" else "aarch64-linux-musl"
             subprocess.run([options.zig, "cc", "-target", target, "-O3", "-static", "-s", *define,
-                            HERE / "cold_file_shared_guest.c", "-o", guest_elf], check=True)
+                            HERE / source, "-o", guest_elf], check=True)
         else:
             target, machine, source = {
                 "i386": ("i386-linux-gnu", "elf_i386", "cold_file_guest.S"),
@@ -146,10 +150,17 @@ def run_case(browser, options, case, *, fail_first=False):
         # Both three-byte reads span the same 128 KiB chunk boundary. The
         # second chunk is short and must survive cancellation of the initiator.
         cross_chunk = case in ("coalesce", "cancel")
-        write_fixture(fixture, guest_elf.read_bytes(), slow_offset=128 * 1024 - 2 if cross_chunk else 0)
+        hold_range = None
+        if overlay:
+            # The first 64 KiB of copy-up end at a cache boundary. Hold only
+            # the tail window so the sibling can independently read across it.
+            write_fixture(fixture, guest_elf.read_bytes(), slow_offset=65536, slow_data=b"L" * 65536 + b"SLOW")
+            hold_range = "bytes=131072-262143"
+        else:
+            write_fixture(fixture, guest_elf.read_bytes(), slow_offset=128 * 1024 - 2 if cross_chunk else 0)
         requested = Event()
         release = Event()
-        probe = handler_for(fixture, requested, release, fail_first=fail_first)
+        probe = handler_for(fixture, requested, release, fail_first=fail_first, hold_range=hold_range)
         handler = functools.partial(probe, directory=options.wwwroot)
         with ProbeServer(("127.0.0.1", 0), handler) as server:
             thread = Thread(target=server.serve_forever, daemon=True)
@@ -178,7 +189,7 @@ def run_case(browser, options, case, *, fail_first=False):
                     return pre.textContent.includes('FAST completed') || pre.hasAttribute('data-exit');
                 }""")
                 assert "FAST completed" in result.inner_text(), result.inner_text()
-                if case == "restart":
+                if case in ("restart", "copy_cancel"):
                     # A fresh open must not join the abandoned stream. Keep
                     # the old response held until a new HTTP request arrives.
                     assert probe.retried.wait(10), "fresh read joined a cancelled request"
@@ -196,6 +207,10 @@ def run_case(browser, options, case, *, fail_first=False):
                     last = (256 if cross_chunk else 128) * 1024 - 1
                     if ranges != [f"bytes=0-{last}"] * expected:
                         raise RuntimeError(f"{case}: expected {expected} requests for the same range, saw {ranges}")
+                if overlay:
+                    expected = 1 if case == "copy" else 2
+                    if len(ranges) != expected:
+                        raise RuntimeError(f"{case}: expected {expected} copy-up tail requests, saw {ranges}")
                 if check_faults:
                     # Successful replies can feed the retry from the immutable
                     # cache. A stale HTTP failure must trigger a fresh request.
@@ -241,6 +256,9 @@ def main():
         for case in ("coalesce", "cancel", "retry", "restart"):
             run_case(browser, options, case, fail_first=case == "retry")
             print(f"shared window {case}: passed")
+        for case in ("copy", "copy_error", "copy_cancel"):
+            run_case(browser, options, case, fail_first=case == "copy_error")
+            print(f"overlay {case}: passed")
         browser.close()
 
 
