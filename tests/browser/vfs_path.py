@@ -1,7 +1,8 @@
-"""Exercise Browser path lookup, descriptor reuse, mount lifetime, tmpfs and memfd."""
+"""Exercise Browser path lookup, descriptor reuse, mount lifetime and shared file I/O."""
 import argparse
 import functools
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from threading import Thread
@@ -25,16 +26,33 @@ def run(browser, options):
             thread.start()
             page = browser.new_page()
             errors = []
+            summaries = []
+            profile = options.arch == "aarch64" and options.vcpus > 1
+
+            def on_console(msg):
+                if msg.type == "error":
+                    errors.append(msg.text)
+                if "[browser-smp] repeated=" in msg.text or "[browser-svc] nr=63 " in msg.text:
+                    summaries.append(msg.text)
+
             page.on("pageerror", lambda error: errors.append(str(error)))
-            page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+            page.on("console", on_console)
             try:
-                page.goto(f"http://127.0.0.1:{server.server_port}/probe?vcpus={options.vcpus}")
+                query = f"vcpus={options.vcpus}&smpProfile={int(profile)}&svcProfile={int(profile)}"
+                page.goto(f"http://127.0.0.1:{server.server_port}/probe?{query}")
                 page.wait_for_selector("pre[data-exit], pre[data-error]", state="attached")
                 result = page.locator("pre")
                 output = result.inner_text()
-                if result.get_attribute("data-exit") != "0" or not all(
-                        marker in output for marker in ("path-ok", "mount-ok", "reuse-ok", "tmpfs-ok", "memfd-ok")):
+                markers = ("path-ok", "mount-ok", "reuse-ok", "tmpfs-ok", "memfd-ok", "vectors-ok")
+                if result.get_attribute("data-exit") != "0" or not all(marker in output for marker in markers):
                     raise RuntimeError(result.get_attribute("data-error") or "guest failed")
+                if profile:
+                    log = "\n".join(summaries)
+                    reads = sum(map(int, re.findall(r"\brust_reads=(\d+)", log)))
+                    direct = sum(map(int, re.findall(r"nr=63 reason=direct calls=(\d+)", log)))
+                    if not reads or reads != direct or not re.search(r"\brust_page_reads=[1-9]", log):
+                        raise RuntimeError(f"Missing or inconsistent Worker read profile: {summaries}")
+                    print(f"Worker read calls: {reads}")
                 print(f"{options.arch} VFS ({options.vcpus} vCPU): passed")
             except Exception as exc:
                 raise RuntimeError(f"{exc}\n{page.locator('pre').inner_text()}\n{errors}") from exc

@@ -11,6 +11,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #define CHECK(expr)                                                                                                    \
@@ -261,6 +262,115 @@ static void shmem(void) {
     puts("memfd-ok");
 }
 
+// Use two one-byte iovecs per record so torn vector transfers are detectable.
+enum { record_start = page - 1, record_end = record_start + 2 * writers * records };
+struct lane {
+    int fd;
+    unsigned char id;
+    unsigned char seen[records];
+};
+
+static void* transfer(void* arg) {
+    struct lane* lane = arg;
+    _Alignas(16) unsigned char pair[2];
+    struct iovec vec[] = {{pair, 1}, {pair + 1, 1}};
+    pthread_barrier_wait(&ready);
+    for (int i = 0; i < records; i++) {
+        pair[0] = 1 + lane->id * records + i;
+        pair[1] = pair[0] ^ 0xff;
+        CHECK((i % 2 ? writev(lane->fd, vec, 2) : write(lane->fd, pair, 2)) == 2);
+    }
+    pthread_barrier_wait(&ready);
+    if (!lane->id)
+        CHECK(lseek(lane->fd, 0, SEEK_CUR) == record_end);
+    // Positioned reads on resident pages leave the shared cursor at EOF.
+    for (int i = 0; i < records * 4; i++) {
+        memset(pair, 0, sizeof(pair));
+        CHECK(pread(lane->fd, pair, 2, record_start + 2 * (i % (writers * records))) == 2);
+        CHECK((pair[0] ^ pair[1]) == 0xff);
+    }
+    pthread_barrier_wait(&ready);
+    if (!lane->id) {
+        CHECK(lseek(lane->fd, 0, SEEK_CUR) == record_end);
+        CHECK(lseek(lane->fd, record_start, SEEK_SET) == record_start);
+    }
+    pthread_barrier_wait(&ready);
+    for (int i = 0; i < records; i++) {
+        CHECK((i % 2 ? readv(lane->fd, vec, 2) : read(lane->fd, pair, 2)) == 2);
+        CHECK((pair[0] ^ pair[1]) == 0xff);
+        lane->seen[i] = pair[0];
+    }
+    return NULL;
+}
+
+static void shared_offset(int fd) {
+    CHECK(lseek(fd, record_start, SEEK_SET) == record_start);
+    pthread_t threads[writers];
+    struct lane lanes[writers];
+    CHECK(pthread_barrier_init(&ready, NULL, writers) == 0);
+    for (int i = 0; i < writers; i++) {
+        lanes[i] = (struct lane){.fd = dup(fd), .id = i};
+        CHECK(lanes[i].fd >= 0 && pthread_create(&threads[i], NULL, transfer, &lanes[i]) == 0);
+    }
+    int seen[writers * records] = {0};
+    for (int i = 0; i < writers; i++) {
+        CHECK(pthread_join(threads[i], NULL) == 0);
+        CHECK(close(lanes[i].fd) == 0);
+        for (int j = 0; j < records; j++) {
+            int id = lanes[i].seen[j] - 1;
+            CHECK(id >= 0 && id < writers * records && !seen[id]++);
+        }
+    }
+    CHECK(pthread_barrier_destroy(&ready) == 0);
+    CHECK(lseek(fd, 0, SEEK_CUR) == record_end);
+    CHECK(lseek(fd, 0, SEEK_END) == record_end);
+}
+
+static void vectors(void) {
+    int fd = memfd_create("vectors", 0);
+    CHECK(fd >= 0);
+    shared_offset(fd);
+    CHECK(ftruncate(fd, 0) == 0);
+    int copy = dup(fd);
+    CHECK(copy >= 0 && lseek(copy, 7, SEEK_SET) == 7);
+    struct iovec src[] = {{"abc", 3}, {NULL, 0}, {"de", 2}};
+    char bytes[] = "??????";
+    struct iovec dst[] = {{bytes, 2}, {bytes + 2, 4}};
+    off_t far = ((off_t)1 << 32) + 7;
+    CHECK(pwritev(fd, src, 3, far) == 5 && lseek(copy, 0, SEEK_CUR) == 7);
+    CHECK(preadv(copy, dst, 2, far) == 5 && !memcmp(bytes, "abcde?", 6));
+    CHECK(lseek(fd, 0, SEEK_CUR) == 7);
+    struct stat info;
+    CHECK(fstat(fd, &info) == 0 && info.st_size == far + 5);
+    CHECK(ftruncate(fd, 0) == 0);
+    CHECK(pwritev(fd, src, 3, page - 2) == 5 && lseek(copy, 0, SEEK_CUR) == 7);
+    char* map = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED, copy, 0);
+    CHECK(map != MAP_FAILED && !memcmp(map + page - 2, "abcde", 5));
+    map[page] = 'C';
+    memset(bytes, '?', 6);
+    CHECK(preadv(copy, dst, 2, page - 2) == 5 && !memcmp(bytes, "abCde?", 6));
+    CHECK(lseek(fd, 0, SEEK_CUR) == 7);
+    CHECK(lseek(fd, page, SEEK_SET) == page);
+    memset(bytes, '?', 6);
+    CHECK(readv(copy, dst, 2) == 3 && !memcmp(bytes, "Cde???", 6));
+    CHECK(readv(fd, dst, 2) == 0 && lseek(copy, 0, SEEK_CUR) == page + 3);
+
+    // An in-range inaccessible page passes iovec import, then faults on use.
+    void* guard = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(guard != MAP_FAILED);
+    struct iovec partial[] = {{bytes, 2}, {guard, 1}};
+    CHECK(lseek(copy, page - 1, SEEK_SET) == page - 1);
+    CHECK(readv(fd, partial, 2) == 2 && !memcmp(bytes, "bC", 2));
+    CHECK(lseek(copy, 0, SEEK_CUR) == page + 1);
+    CHECK(readv(copy, partial + 1, 1) == -1 && errno == EFAULT);
+    CHECK(writev(fd, partial + 1, 1) == -1 && errno == EFAULT);
+    CHECK(writev(copy, partial, 2) == 2 && !memcmp(map + page - 2, "abCbC", 5));
+    CHECK(lseek(fd, 0, SEEK_CUR) == page + 3 && lseek(copy, 0, SEEK_END) == page + 3);
+    CHECK(munmap(guard, page) == 0 && munmap(map, 2 * page) == 0);
+    CHECK(close(copy) == 0 && close(fd) == 0);
+    puts("vectors-ok");
+}
+
 static void mounts(void) {
     CHECK(mkdir("/tmp/mnt", 0755) == 0);
     CHECK(mount("tmpfs", "/tmp/mnt", "tmpfs", 0, NULL) == 0);
@@ -292,5 +402,6 @@ int main(void) {
     paths();
     mounts();
     reuse();
+    vectors();
     return 0;
 }
