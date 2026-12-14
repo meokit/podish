@@ -242,13 +242,25 @@ public partial class SyscallManager
         ArgumentNullException.ThrowIfNull(graph);
         ArgumentNullException.ThrowIfNull(slots);
         if (CurrentFdTable.IsShared || FDs.Count != 0) throw new InvalidOperationException("An unshared empty FD table is required.");
+#if FIBER_NATIVE_KERNEL
+        using var nativePlan = new NativeRestoreFiles();
+        if (slots.Count > MaxSnapshotDescriptors) throw new InvalidDataException("Invalid FD slots.");
+        for (var i = 0; i < slots.Count; i++)
+            if (slots[i] == null || !nativePlan.Slot(slots[i].Number, slots[i].DescriptionId, i, false))
+                throw new InvalidDataException("Invalid FD slots.");
+#else
         if (slots.Count > MaxSnapshotDescriptors || slots.Any(x => x == null || x.Number < 0) ||
             slots.Select(x => x.Number).Distinct().Count() != slots.Count)
             throw new InvalidDataException("Invalid FD slots.");
+#endif
         var installed = new List<int>();
         try
         {
+#if FIBER_NATIVE_KERNEL
+            foreach (var slot in nativePlan.Ordered(slots))
+#else
             foreach (var slot in slots.OrderBy(x => x.Number))
+#endif
             {
                 var file = graph.GetOwnedReference(slot.DescriptionId);
                 var fd = AllocFD(file, slot.Number, slot.CloseOnExec);
@@ -295,17 +307,37 @@ public partial class SyscallManager
         if (snapshot.Version != 1 || snapshot.Descriptions == null || snapshot.Descriptors == null ||
             snapshot.Descriptions.Count > MaxSnapshotDescriptors || snapshot.Descriptors.Count > MaxSnapshotDescriptors)
             throw new InvalidDataException("Invalid file table snapshot.");
+#if FIBER_NATIVE_KERNEL
+        using var nativePlan = new NativeRestoreFiles();
+#endif
         var descriptions = new Dictionary<int, FileDescriptionSnapshot>();
         foreach (var entry in snapshot.Descriptions)
         {
             if (entry == null || entry.Id < 0 || string.IsNullOrEmpty(entry.GuestPath) || entry.GuestPath[0] != '/' ||
                 string.IsNullOrEmpty(entry.Kind) || entry.Position < 0 || entry.GhostId != null ||
-                (entry.Flags & FileFlags.O_ACCMODE) == FileFlags.O_ACCMODE || !descriptions.TryAdd(entry.Id, entry) ||
+                (entry.Flags & FileFlags.O_ACCMODE) == FileFlags.O_ACCMODE ||
+#if FIBER_NATIVE_KERNEL
+                !nativePlan.Description(entry.Id) ||
+#else
+                !descriptions.TryAdd(entry.Id, entry) ||
+#endif
                 (entry.Kind == HostfsFileSnapshotKind
                     ? entry.Hostfs == null || entry.PrivateData != null || !IsValidHostfsSnapshot(entry.Hostfs) || entry.Hostfs.Flags != entry.Flags || entry.Hostfs.Position != entry.Position
                     : entry.Hostfs != null || entry.PrivateData == null || entry.PrivateData.Length > MaxPrivateSnapshotBytes))
                 throw new InvalidDataException("Invalid file description snapshot.");
+#if FIBER_NATIVE_KERNEL
+            descriptions.Add(entry.Id, entry);
+#endif
         }
+#if FIBER_NATIVE_KERNEL
+        for (var i = 0; i < snapshot.Descriptors.Count; i++)
+        {
+            var descriptor = snapshot.Descriptors[i];
+            if (descriptor == null || !nativePlan.Slot(descriptor.Number, descriptor.DescriptionId, i, true))
+                throw new InvalidDataException("Invalid file descriptor snapshot.");
+        }
+        if (!nativePlan.AllDescriptionsUsed) throw new InvalidDataException("Unreferenced file description.");
+#else
         var used = new HashSet<int>();
         var numbers = new HashSet<int>();
         foreach (var descriptor in snapshot.Descriptors)
@@ -316,6 +348,7 @@ public partial class SyscallManager
             used.Add(descriptor.DescriptionId);
         }
         if (used.Count != descriptions.Count) throw new InvalidDataException("Unreferenced file description.");
+#endif
 
         var opened = new Dictionary<int, LinuxFile>();
         var installed = new List<int>();
@@ -344,7 +377,11 @@ public partial class SyscallManager
                 }
                 opened.Add(entry.Id, file);
             }
+#if FIBER_NATIVE_KERNEL
+            foreach (var entry in nativePlan.Ordered(snapshot.Descriptors))
+#else
             foreach (var entry in snapshot.Descriptors.OrderBy(x => x.Number))
+#endif
             {
                 var file = opened[entry.DescriptionId];
                 file.Get(); // AllocFD consumes this reference on success and failure.

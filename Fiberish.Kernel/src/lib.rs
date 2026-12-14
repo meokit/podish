@@ -24,6 +24,7 @@ mod pressure;
 mod registry;
 mod resident;
 mod restore_mm;
+mod restore_vfs;
 mod scheduler;
 mod signal;
 mod task;

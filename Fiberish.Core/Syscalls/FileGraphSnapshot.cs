@@ -1001,6 +1001,42 @@ public sealed class FileGraphCaptureContext(Func<LinuxFile, string> guestPath, C
 /// returns an additional reference for the caller to transfer to its FD or VMA.</summary>
 public sealed class FileGraphRestoreContext : IDisposable
 {
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeRestoreFiles _nativeGraph = new();
+    private readonly List<AnonVma> _snapshotAnonRoots = [];
+    internal AnonVma RestoreAnonRoot(int id, MemoryRuntimeContext context)
+    {
+        var action = _nativeGraph.Root(id, _snapshotAnonRoots.Count, out var slot);
+        if (action == 0) throw new InvalidDataException("Invalid checkpoint anonymous root ID.");
+        if (action == 2)
+        {
+            try { _snapshotAnonRoots.Add(new AnonVma(context)); }
+            catch { _nativeGraph.CancelRoot(id); throw; }
+        }
+        return _snapshotAnonRoots[slot];
+    }
+    internal void ValidatePrivateBinding(int backingId, int rootId, uint index)
+    {
+        if (!_nativeGraph.Binding(backingId, rootId, index))
+            throw new InvalidDataException("Checkpoint private backing has conflicting owners.");
+    }
+    private IReadOnlyList<byte[]> _snapshotPrivatePageData = [];
+    internal byte[] PrivatePageData(int id)
+    {
+        var length = id > 0 && id <= _snapshotPrivatePageData.Count ? _snapshotPrivatePageData[id - 1]?.Length ?? -1 : -1;
+        return NativeRestoreFiles.ValidPageData(id, _snapshotPrivatePageData.Count, length)
+            ? _snapshotPrivatePageData[id - 1] : throw new InvalidDataException("Invalid checkpoint private backing ID.");
+    }
+    internal bool TryGetPrivatePage(int id, out IntPtr pointer)
+    {
+        pointer = IntPtr.Zero;
+        return _nativeGraph.Page(id, ref pointer, false);
+    }
+    internal void RememberPrivatePage(int id, IntPtr pointer)
+    {
+        if (!_nativeGraph.Page(id, ref pointer, true)) throw new InvalidDataException("Duplicate checkpoint private backing ID.");
+    }
+#else
     private readonly Dictionary<int, AnonVma> _snapshotAnonRoots = [];
     internal AnonVma RestoreAnonRoot(int id, MemoryRuntimeContext context)
     {
@@ -1030,9 +1066,15 @@ public sealed class FileGraphRestoreContext : IDisposable
             throw new InvalidDataException("Duplicate checkpoint private backing ID.");
     }
 
+#endif
+
     private readonly IReadOnlyList<List<int>> _sharedFutexFiles;
     private readonly Dictionary<int, FileDescriptionSnapshot> _entries = [];
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeRestoreFileObjects _files;
+#else
     private readonly Dictionary<int, LinuxFile> _files = [];
+#endif
     private readonly Dictionary<int, GhostFileSnapshot> _ghosts = [];
     private readonly Dictionary<int, Dentry> _ghostDentries = [];
     private readonly Dictionary<int, Inode> _anonymousInodes = [];
@@ -1075,6 +1117,9 @@ public sealed class FileGraphRestoreContext : IDisposable
         bool allowPrivateDatagrams = false, bool allowExternalUdpLoss = false, bool aggregatePrivateNetwork = false)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+#if FIBER_NATIVE_KERNEL
+        _files = new NativeRestoreFileObjects(_nativeGraph);
+#endif
         _snapshotPrivatePageData = snapshot.PrivatePages ?? throw new InvalidDataException("Invalid private page table.");
         _sharedFutexFiles = snapshot.SharedFutexFiles ?? throw new InvalidDataException("Missing shared futex identity table.");
         if ((snapshot.AggregatePrivateNetworkCursor != null) != aggregatePrivateNetwork ||
@@ -1129,8 +1174,16 @@ public sealed class FileGraphRestoreContext : IDisposable
         foreach (var entry in snapshot.Descriptions)
         {
             if (entry == null || entry.Id < 0 || string.IsNullOrEmpty(entry.Kind) || entry.Position < 0 ||
-                (entry.Flags & FileFlags.O_ACCMODE) == FileFlags.O_ACCMODE || !_entries.TryAdd(entry.Id, entry))
+                (entry.Flags & FileFlags.O_ACCMODE) == FileFlags.O_ACCMODE ||
+#if FIBER_NATIVE_KERNEL
+                !_nativeGraph.Description(entry.Id))
+#else
+                !_entries.TryAdd(entry.Id, entry))
+#endif
                 throw new InvalidDataException("Invalid file graph description.");
+#if FIBER_NATIVE_KERNEL
+            _entries.Add(entry.Id, entry);
+#endif
             if ((entry.Kind == FileGraphCaptureContext.MountedTmpfsKind) != (entry.MountedInode != null) ||
                 (entry.MountedInode is { } mounted && (mounted.MountId <= 0 || mounted.InodeId == 0 || _mounts == null)))
                 throw new InvalidDataException("Invalid mounted tmpfs description.");
@@ -1357,6 +1410,22 @@ public sealed class FileGraphRestoreContext : IDisposable
         if (_epolls.Count > _entries.Count || (_epolls.Count != 0 && (_syscalls == null || _scheduler == null)))
             throw new InvalidDataException("Epoll checkpoint requires a destination runtime and scheduler.");
 
+#if FIBER_NATIVE_KERNEL
+        foreach (var (id, epoll) in _epolls)
+        {
+            if (!_entries.TryGetValue(id, out var entry) || entry.Kind != FileGraphCaptureContext.EpollKind ||
+                epoll?.Watches == null || epoll.Watches.Count > 65536)
+                throw new InvalidDataException("Invalid epoll checkpoint references.");
+            _nativeGraph.EpollNode(id);
+            foreach (var watch in epoll.Watches)
+            {
+                if (watch == null || !_entries.ContainsKey(watch.Description))
+                    throw new InvalidDataException("Unknown epoll watch description.");
+                if (_epolls.ContainsKey(watch.Description)) _nativeGraph.EpollEdge(id, watch.Description);
+            }
+        }
+        return _nativeGraph.EpollOrder(_epolls.Count);
+#else
         var dependencies = new Dictionary<int, int>();
         var parents = new Dictionary<int, List<int>>();
         var leaves = new Queue<int>();
@@ -1389,6 +1458,7 @@ public sealed class FileGraphRestoreContext : IDisposable
         }
         if (order.Count != _epolls.Count) throw new InvalidDataException("Cyclic epoll checkpoint graph.");
         return order;
+#endif
     }
 
     private void ValidateBinderReferences(string? requiredKind)
