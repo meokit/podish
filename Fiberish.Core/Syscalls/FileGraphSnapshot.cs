@@ -1491,6 +1491,10 @@ public sealed class FileGraphRestoreContext : IDisposable
 
     internal static void ValidateAnonymousReferences(FileGraphSnapshot snapshot, bool capturing)
     {
+#if FIBER_NATIVE_KERNEL
+        using var plan = new NativeRestoreFiles();
+        plan.ValidateAnonymous(snapshot, capturing);
+#else
         if (snapshot.AnonymousFiles == null || snapshot.AnonymousFiles.Count > snapshot.Descriptions.Count)
             throw new InvalidDataException("Invalid anonymous checkpoint table.");
         var endpoints = new (int Read, int Write, int Descriptions)[snapshot.AnonymousFiles.Count];
@@ -1540,6 +1544,7 @@ public sealed class FileGraphRestoreContext : IDisposable
                 throw new InvalidDataException(message);
             }
         }
+#endif
     }
 
     public LinuxFile GetOwnedReference(int id)

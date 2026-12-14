@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub struct RestoreFiles {
+    anonymous: Anonymous,
     descriptions: BTreeSet<i32>,
     used: BTreeSet<i32>,
     slots: BTreeMap<i32, (i32, usize)>,
@@ -15,6 +16,7 @@ pub struct RestoreFiles {
 #[no_mangle]
 pub extern "C" fn fk_restore_files_new() -> *mut RestoreFiles {
     Box::into_raw(Box::new(RestoreFiles {
+        anonymous: Anonymous::default(),
         descriptions: BTreeSet::new(),
         used: BTreeSet::new(),
         slots: BTreeMap::new(),
@@ -322,5 +324,125 @@ mod tests {
             assert_eq!(order, [1, 2, 0]);
             fk_restore_files_drop(p);
         }
+    }
+}
+
+#[derive(Default, Clone)]
+struct Endpoints {
+    descriptions: i32,
+    readers: i32,
+    writers: i32,
+}
+#[derive(Default)]
+struct Anonymous {
+    endpoints: Vec<Endpoints>,
+    pipe_bytes: i64,
+    memfd_bytes: i64,
+    next: usize,
+}
+
+#[no_mangle]
+pub extern "C" fn fk_restore_anon_begin(
+    plan: &mut RestoreFiles,
+    count: i32,
+    descriptions: i32,
+) -> i32 {
+    if count < 0 || count > descriptions {
+        return 0;
+    }
+    plan.anonymous = Anonymous {
+        endpoints: vec![Endpoints::default(); count as usize],
+        ..Default::default()
+    };
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn fk_restore_anon_fd(
+    plan: &mut RestoreFiles,
+    anonymous: i32,
+    has_id: i32,
+    id: i32,
+    flags: i32,
+    foreign: i32,
+) -> i32 {
+    if anonymous == 0 {
+        return i32::from(has_id == 0);
+    }
+    if has_id == 0 || foreign != 0 || flags & 0x200000 != 0 {
+        return 0;
+    }
+    let Some(count) = plan.anonymous.endpoints.get_mut(id as usize) else {
+        return 0;
+    };
+    count.descriptions += 1;
+    let mode = flags & 3;
+    count.readers += i32::from(mode == 0 || mode == 2);
+    count.writers += i32::from(mode == 1 || mode == 2);
+    1
+}
+
+// Validate in snapshot order. A missing live pipe endpoint is unsupported
+// during capture but corrupt on restore. Budget arithmetic must never wrap.
+#[no_mangle]
+pub extern "C" fn fk_restore_anon_object(
+    plan: &mut RestoreFiles,
+    kind: i32,
+    bytes: i64,
+    readers: i32,
+    writers: i32,
+    limit: i64,
+) -> i32 {
+    let state = &mut plan.anonymous;
+    let Some(count) = state.endpoints.get(state.next) else {
+        return 0;
+    };
+    match kind {
+        1 | 2 => {
+            let total = if kind == 1 {
+                &mut state.memfd_bytes
+            } else {
+                &mut state.pipe_bytes
+            };
+            let Some(sum) = total
+                .checked_add(bytes)
+                .filter(|&v| bytes >= 0 && v <= limit)
+            else {
+                return 0;
+            };
+            if kind == 1 && count.descriptions == 0 {
+                return 0;
+            }
+            if kind == 2 && (readers != count.readers || writers != count.writers) {
+                return -1;
+            }
+            *total = sum;
+        }
+        0 if count.descriptions == 1 && count.readers == 1 && count.writers == 1 => (),
+        _ => return 0,
+    }
+    state.next += 1;
+    1
+}
+
+#[cfg(test)]
+mod anonymous_tests {
+    use super::*;
+    #[test]
+    fn coverage_mode_and_distinct_budgets() {
+        let mut plan = unsafe { Box::from_raw(fk_restore_files_new()) };
+        assert_eq!(fk_restore_anon_begin(&mut plan, 4, 3), 0);
+        assert_eq!(fk_restore_anon_begin(&mut plan, 3, 4), 1);
+        assert_eq!(fk_restore_anon_fd(&mut plan, 0, 1, 0, 0, 0), 0);
+        assert_eq!(fk_restore_anon_fd(&mut plan, 1, 1, 0, 0x200000, 0), 0);
+        for (id, flags) in [(0, 0), (0, 1), (1, 2), (2, 2)] {
+            assert_eq!(fk_restore_anon_fd(&mut plan, 1, 1, id, flags, 0), 1);
+        }
+        assert_eq!(fk_restore_anon_object(&mut plan, 2, 64, 2, 1, 64), -1);
+        assert_eq!(fk_restore_anon_object(&mut plan, 2, 64, 1, 1, 64), 1);
+        assert_eq!(fk_restore_anon_object(&mut plan, 1, 65, 0, 0, 64), 0);
+        assert_eq!(fk_restore_anon_object(&mut plan, 1, 64, 0, 0, 64), 1);
+        assert_eq!(fk_restore_anon_object(&mut plan, 0, 0, 0, 0, 0), 1);
+        assert_eq!(fk_restore_anon_object(&mut plan, 0, 0, 0, 0, 0), 0);
     }
 }

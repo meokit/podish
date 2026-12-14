@@ -38,6 +38,45 @@ internal sealed class NativeRestoreFiles : SafeHandleZeroOrMinusOneIsInvalid
         var count = checked((int)fk_restore_slot_order(this, order, (nuint)order.Length));
         for (var i = 0; i < count; i++) yield return slots[checked((int)order[i])];
     }
+    [DllImport(Lib)] private static extern int fk_restore_anon_begin(NativeRestoreFiles plan, int count, int descriptions);
+    [DllImport(Lib)] private static extern int fk_restore_anon_fd(NativeRestoreFiles plan, int anonymous, int hasId,
+        int id, int flags, int foreign);
+    [DllImport(Lib)] private static extern int fk_restore_anon_object(NativeRestoreFiles plan, int kind, long bytes,
+        int readers, int writers, long limit);
+
+    internal void ValidateAnonymous(FileGraphSnapshot snapshot, bool capturing)
+    {
+        if (fk_restore_anon_begin(this, snapshot.AnonymousFiles?.Count ?? -1, snapshot.Descriptions.Count) == 0)
+            throw new InvalidDataException("Invalid anonymous checkpoint table.");
+        foreach (var entry in snapshot.Descriptions)
+        {
+            if (entry == null) throw new InvalidDataException("Missing file graph description.");
+            var foreign = entry.GuestPath != "" || entry.PrivateData != null ||
+                          entry.Hostfs != null || entry.GhostId.HasValue;
+            if (fk_restore_anon_fd(this, entry.Kind == FileGraphCaptureContext.AnonymousKind ? 1 : 0,
+                    entry.AnonymousId.HasValue ? 1 : 0, entry.AnonymousId.GetValueOrDefault(),
+                    (int)entry.Flags, foreign ? 1 : 0) == 0)
+                throw new InvalidDataException("Invalid anonymous file description.");
+        }
+        foreach (var state in snapshot.AnonymousFiles!)
+        {
+            if (state == null) throw new InvalidDataException("Missing anonymous checkpoint object.");
+            state.Validate();
+            var result = state.Shmem != null
+                ? fk_restore_anon_object(this, 1, state.ShmemBytes(), 0, 0, FileGraphCaptureContext.MaximumMemfdPageBytes)
+                : state.Pipe is { } pipe
+                    ? fk_restore_anon_object(this, 2, pipe.Capacity, pipe.Readers, pipe.Writers, FileGraphCaptureContext.MaximumAnonymousPipeBytes)
+                    : fk_restore_anon_object(this, 0, 0, 0, 0, 0);
+            if (result < 0)
+            {
+                const string message = "The file graph does not include every open pipe endpoint.";
+                if (capturing) throw new NotSupportedException(message);
+                throw new InvalidDataException(message);
+            }
+            if (result == 0) throw new InvalidDataException("Invalid anonymous checkpoint references or capacity.");
+        }
+    }
+
     protected override bool ReleaseHandle() { fk_restore_files_drop(handle); return true; }
     private const string Lib = NativeKernel.Library;
     [DllImport(Lib)] private static extern nint fk_restore_files_new();
