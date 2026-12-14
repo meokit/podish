@@ -17,6 +17,7 @@
 - [Browser Tailscale live policy](docs/browser-tailscale-live-policy.md)
 - [Browser Android first HTTPS navigation](docs/browser-android-first-https.md)
 - [Browser immutable-image I/O optimization](docs/browser-image-io-optimization.md)
+- [Browser AArch64 Rust syscall dispatch](docs/browser-rust-syscalls.md)
 - [Browser AArch64 Guest SMP and JIT benchmarks](docs/browser-smp.md)
 - [i386 Linux guests](docs/i386-guests.md)
 - [Emulator checkpoint and restore design](docs/emulator-snapshots.md)

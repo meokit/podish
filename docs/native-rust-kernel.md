@@ -6,7 +6,9 @@ dependencies. [Fiberish.Netstack](../Fiberish.Netstack/Cargo.toml) links it into
 the existing Native cdylib and staticlib so NativeAOT links one Rust runtime and
 allocator. All kernel exports use the `fk_` prefix. Rebuild libfibercpu, the Rust artifact
 and the managed assembly together. A pre-migration netstack binary lacks those
-symbols. Wasm32 excludes the Cargo dependency. Browser keeps the managed paths.
+symbols. The Wasm32 archive links a limited subset of the same crate.
+See [Browser AArch64 syscall dispatch](browser-rust-syscalls.md) for the
+shared futex and FD tables, per-round borrows and direct SVC coverage.
 
 See the [migration plan](native-rust-roadmap.md) for the scope and verification criteria.
 

@@ -5,7 +5,24 @@
 The target is a Native Rust scheduler, generic VFS and memory manager. Keep
 concrete filesystem implementations, devices and drivers in C#. The C++
 execution engine, JIT and low-level MMU primitives remain consumers of kernel
-decisions. Browser keeps its managed implementation during this migration.
+decisions. [Browser AArch64 SMP](browser-rust-syscalls.md) now shares the Rust
+futex and descriptor tables and can dispatch selected SVCs on the Worker.
+The managed scheduler still owns Browser admission, task registration,
+completion, VFS drivers and address-space changes.
+
+## Browser progress
+
+| Batch | Working path | Remaining boundary |
+| --- | --- | --- |
+| ABI | Generate selected C# imports, C++ declarations and round layouts from Rust | Check handwritten struct and enum layouts separately |
+| 1 | Direct identity results under the existing scheduler admission checks | Tracing, observers and filtered tasks stay on the owner |
+| 2 | Scheduler queries and wall or monotonic clocks with a bounded guest store | Faults, alias invalidation and multi-page writes require the owner |
+| 3 | Shared futex table, private comparison, park and wake | The owner joins lanes to adopt waiting tasks and deliver callbacks |
+| 4 | Shared descriptor table and atomic per-slot CLOEXEC updates | Duplication, final close, file I/O and driver references require the owner |
+
+The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) show little
+change for a mixed dup, pread and close loop. Prioritize file lifetime and
+completion handoff when extending the Browser path.
 
 ## Delivery sequence
 

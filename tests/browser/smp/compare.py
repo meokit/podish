@@ -75,14 +75,11 @@ def compile_guest(guest, src, scale=1):
                     f"-DSCALE={scale}", "-s", "-o", guest, src], check=True)
 
 
-def stress(browser, site, guest):
-    for name, args in [("futex", ["200"]), ("futex", ["200", "queued"]),
-                       ("fault", ["128"]), ("fault", ["64", "--processes"]),
-                       ("syscall", ["fd", "100"]), ("syscall", ["clock", "100"])]:
-        src = HERE.parents[1] / "aarch64" / f"smp-{name}-stress.c"
-        wrapper = guest.parent / "stress.c"
-        argv = ", ".join(json.dumps(arg) for arg in [name, *args])
-        wrapper.write_text(f'''#define main stress_main
+def compile_stress(guest, name, args):
+    src = HERE.parents[1] / "aarch64" / f"smp-{name}-stress.c"
+    wrapper = guest.parent / "stress.c"
+    argv = ", ".join(json.dumps(arg) for arg in [name, *args])
+    wrapper.write_text(f'''#define main stress_main
 #include "{src}"
 #undef main
 int main(void) {{
@@ -90,9 +87,16 @@ int main(void) {{
     return stress_main({len(args) + 1}, args);
 }}
 ''')
-        compile_guest(guest, wrapper)
+    compile_guest(guest, wrapper)
+    wrapper.unlink()
+
+
+def stress(browser, site, guest):
+    for name, args in [("futex", ["200"]), ("futex", ["200", "queued"]),
+                       ("fault", ["128"]), ("fault", ["64", "--processes"]),
+                       ("syscall", ["fd", "100"]), ("syscall", ["clock", "100"])]:
+        compile_stress(guest, name, args)
         print(name, *args, run_browser(browser, site, guest, 4, False).strip(), flush=True)
-        wrapper.unlink()
 
 
 def run_native(args, root, count, trace=None):
