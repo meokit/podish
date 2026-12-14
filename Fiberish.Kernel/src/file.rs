@@ -338,6 +338,7 @@ pub extern "C" fn fk_file_vmsplice_step(
 /// # Safety
 /// On Unix, handle must name an open descriptor throughout the call. The
 /// caller assumes ownership of the nonnegative descriptor returned.
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub unsafe extern "C" fn fk_file_duplicate_handle(handle: isize) -> i32 {
     #[cfg(unix)]
@@ -481,6 +482,39 @@ mod tests {
         assert_eq!(fk_file_io_offset(&state, -1, 1, 1, 100), 100);
         assert_eq!(fk_file_io_offset(&state, -1, 1, 0, 100), 12);
     }
+
+    #[test]
+    fn duplicated_description_keeps_wide_position_and_independent_open_does_not() {
+        let file = unsafe { Box::from_raw(fk_file_new()) };
+        let other = unsafe { Box::from_raw(fk_file_new()) };
+        assert_eq!(fk_file_get(&file), 1);
+        let alias = &*file;
+        let far = (1_i64 << 32) + 17;
+        assert_eq!(fk_file_seek(&file, far, 0, 0, 0), far);
+        assert_eq!(fk_file_position_begin(alias), 1);
+        assert_eq!(fk_file_position_begin(&file), 0);
+        assert_eq!(fk_file_position_begin(&other), 1);
+        assert_eq!(fk_file_position(&other), 0);
+        fk_file_position_end(&other);
+
+        fk_file_set_flags(alias, 1024);
+        assert_eq!(fk_file_io_offset(&file, -1, 1, 1, far + 1), far + 1);
+        assert_eq!(fk_file_io_offset(&file, far - 1, 0, 1, far + 1), far - 1);
+        assert_eq!(fk_file_position(alias), far);
+        assert_eq!(fk_file_flags(&other), 0);
+        fk_file_position_end(alias);
+        assert_eq!(fk_file_close(&file), 0);
+
+        assert_eq!(fk_file_position_begin(alias), 1);
+        assert_eq!(fk_file_seek(alias, i64::MAX, 1, 0, 0), -22);
+        assert_eq!(fk_file_seek(alias, 0, 2, u64::MAX, 0), -22);
+        assert_eq!(fk_file_position(alias), far);
+        fk_file_position_end(alias);
+        assert_eq!(fk_file_close(alias), 1);
+        assert_eq!(fk_file_try_get(alias), 0);
+        assert_eq!(fk_file_close(&other), 1);
+    }
+
     #[test]
     fn overflow_and_closed_state_reject_new_refs() {
         let state = FileState {

@@ -14,12 +14,12 @@ mod epoll;
 #[cfg(not(target_arch = "wasm32"))]
 mod event;
 mod fd;
-#[cfg(not(target_arch = "wasm32"))]
 mod file;
 #[cfg(not(target_arch = "wasm32"))]
 mod file_lock;
 mod futex;
 mod inode;
+mod io_commit;
 mod io_queue;
 mod lane_status;
 #[cfg(not(target_arch = "wasm32"))]

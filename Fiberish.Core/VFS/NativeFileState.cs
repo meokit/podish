@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -21,6 +20,8 @@ internal sealed class NativeFileState : SafeHandleZeroOrMinusOneIsInvalid
         fk_file_seek(this, offset, whence, size, nonseekable ? 1 : 0);
     internal long IoOffset(long offset, bool shared, bool append, long size) =>
         fk_file_io_offset(this, offset, shared ? 1 : 0, append ? 1 : 0, size);
+    [DllImport(Lib)] internal static extern long fk_io_cursor(NativeFileState state, long expected, int completed, int writing, long size);
+    [DllImport(Lib)] internal static extern long fk_io_commit(NativeFileState state, long start, int transferred, int shared);
     internal int PositionedIo(long offset, bool allowCurrent, bool nonseekable) =>
         fk_file_positioned_io(this, offset, allowCurrent ? 1 : 0, nonseekable ? 1 : 0);
     internal static unsafe int Iovec(ulong length, int wordSize, uint total, ulong address, ulong limit, bool validate, out uint count)
@@ -73,4 +74,3 @@ internal sealed class NativeFileState : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern int fk_file_flags(NativeFileState state);
     [DllImport(Lib)] private static extern void fk_file_set_flags(NativeFileState state, int value);
 }
-#endif

@@ -91,19 +91,15 @@ public partial class SyscallManager
                 ParallelSyscallDispatching?.Invoke(engine, operation);
                 lock (file.PositionGate)
                 {
-#if FIBER_NATIVE_KERNEL
                     if (!file.TryBeginPosition()) return false;
                     try
                     {
-#endif
                         if (whence == 2)
                             lock (seekInode.Lock) result = SeekFile(file, seekInode, (long)args[1], whence);
                         else
                             result = SeekFile(file, seekInode, (long)args[1], whence);
-#if FIBER_NATIVE_KERNEL
                     }
                     finally { file.EndPosition(); }
-#endif
                 }
                 return true;
             }
@@ -177,27 +173,18 @@ public partial class SyscallManager
             if (offset >= 0)
                 return TryCopyResidentLayerRead(engine, layer, buffer, data, offset, out result);
 
-#if FIBER_NATIVE_KERNEL
             lock (file.PositionGate)
             {
                 if (!file.TryBeginPosition()) return false;
                 try
                 {
-                    if (!TryCopyResidentLayerRead(engine, layer, buffer, data, file.Position, out result)) return false;
-                    if (result > 0) file.Position += result;
+                    var start = file.Position;
+                    if (!TryCopyResidentLayerRead(engine, layer, buffer, data, start, out result)) return false;
+                    if (result > 0) file.CommitIo(start, (int)result, true);
                     return true;
                 }
                 finally { file.EndPosition(); }
             }
-#else
-            lock (file.PositionGate)
-            {
-                if (!TryCopyResidentLayerRead(engine, layer, buffer, data, file.Position, out result))
-                    return false;
-                if (result > 0) file.Position += result;
-                return true;
-            }
-#endif
         }
         finally
         {
@@ -249,17 +236,12 @@ public partial class SyscallManager
             if (offset >= 0)
                 return TryRunParallelTmpfsIo(engine, task, file, inode, buffer, data, offset, write, out result);
 
-#if FIBER_NATIVE_KERNEL
             lock (file.PositionGate)
             {
                 if (!file.TryBeginPosition()) return false;
                 try { return TryRunParallelTmpfsIo(engine, task, file, inode, buffer, data, offset, write, out result); }
                 finally { file.EndPosition(); }
             }
-#else
-            lock (file.PositionGate)
-                return TryRunParallelTmpfsIo(engine, task, file, inode, buffer, data, offset, write, out result);
-#endif
         }
         finally
         {
@@ -273,8 +255,7 @@ public partial class SyscallManager
         lock (inode.Lock)
         {
             result = 0;
-            var position = offset >= 0 ? offset :
-                write && (file.Flags & FileFlags.O_APPEND) != 0 ? (long)inode.Size : file.Position;
+            var position = file.IoOffset(offset, offset < 0, write, write ? (long)inode.Size : 0);
             // The page cache uses a uint page index.
             if (position < 0 || (write && position > ((long)uint.MaxValue + 1) * LinuxConstants.PageSize - data.Length))
                 return false;
@@ -293,7 +274,7 @@ public partial class SyscallManager
                 : inode.ReadToHost(task, file, data, position);
             if (!write && count > 0 && !engine.TryCopyToParallelGuest(buffer, data[..count]))
                 count = -(int)Errno.EFAULT;
-            if (offset < 0 && count > 0) file.Position = position + count;
+            if (offset < 0 && count > 0) file.CommitIo(position, count, true);
             result = count;
             return true;
         }
