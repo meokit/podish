@@ -11,7 +11,7 @@ decisions. Browser keeps its managed implementation during this migration.
 
 Each row can proceed in parallel across columns. Require the previous row's
 interfaces and lifetime tests before allowing a worker to mutate the newly
-migrated state directly. The first row describes the current milestone.
+migrated state directly. Batch 1 is complete. Batch 2 is in progress.
 
 | Batch | Scheduling | Generic VFS | Memory management |
 | --- | --- | --- | --- |
@@ -20,6 +20,21 @@ migrated state directly. The first row describes the current milestone.
 | 3 | Replace per-slice managed callbacks for eligible tasks with a Rust to CPU execution interface. Return structured service requests for fallback | Implement component walking, symlinks, dot-dot and mount crossing, creation and permission policy, dirfd and namespace boundaries | Own anonymous objects, physical page allocation and refcounts, reverse mappings, pinning, reclamation and fault publication |
 | 4 | Route asynchronous driver and pager completions to Rust by request ID, with cancellation and exactly-once delivery | Own open file descriptions, offsets, generic I/O, descriptor lifetime, locks, poll and final close. Route concrete operations to C# | Own shared backing, page cache, dirty tracking and writeback. Handle fork, COW, file faults and truncation with VFS backing IDs |
 | 5 | Quiesce queues and replay pending work across signal, exit, exec and checkpoint boundaries | Finish VFS syscall translation and checkpoint reconstruction, remove duplicate Native host policy | Finish memory syscall translation, JIT invalidation coordination, accounting and checkpoint reconstruction. Remove duplicate Native host state |
+
+## Batch 2 progress
+
+- **Scheduling** — Resident workers can claim one additional ordinary
+  AArch64 task per lane from a generation-checked, owner-approved prefix.
+  Global admission, per-slice host callbacks and the cohort join remain.
+- **VFS** — Dentry IDs, mount pins, hash state, references, inode link
+  counts and lifecycle decisions are in Rust. Resolved rename operands
+  exclude new pins during driver calls. Remaining work includes alias and
+  negative-entry lifetime, name invalidation, absent-target rename races
+  and generic path traversal. Driver inode numbers stay with the filesystem.
+- **Memory** — Rust validates multi-VMA unmap, protection and advice edits,
+  tracks mapping changes and invalidates stale prepared fault pages.
+  The next step is an edit plan for growth, merge and remap with a single
+  publication point and rollback of host attachment changes on failure.
 
 ## Interface and completion criteria
 

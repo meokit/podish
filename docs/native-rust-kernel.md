@@ -18,14 +18,16 @@ See the [migration plan](native-rust-roadmap.md) for the remaining ownership cha
 | [task](../Fiberish.Kernel/src/task.rs) | Process, thread identity and status, credential tuples, ID transitions, limits, generation-checked wake arbitration and AArch64 identity reads | Group lists, capability and Android policy, exec and clone orchestration, continuations |
 | [scheduler](../Fiberish.Kernel/src/scheduler.rs) | Runnable FIFO, slot recycling, cohort removal, priority donation, aging, ordering and affinity assignment | Task roots, scheduler thread, CPU execution and joins |
 | [resident](../Fiberish.Kernel/src/resident.rs) | Persistent worker loop, submit, wait, shutdown and bounded local dispatch | OS thread creation, guest execution callback, owner rendezvous and fallback |
+| [leases](../Fiberish.Kernel/src/leases.rs) | Generation checks, priority, CPU affinity and single claims for extra ordinary tasks | Eligibility checks, stable roots, token retirement and completion |
 | [lanes](../Fiberish.Kernel/src/lanes.rs) | Concurrent per-vCPU queues, local selection and affinity-aware stealing for approved futex wakes | Round admission, task roots, running a replacement slice and settling async waits |
 | [timer](../Fiberish.Kernel/src/timer.rs) | Hierarchical wheel, expiration, cancellation and deadline queries | Clock, callback lifetime and execution |
 | [signal](../Fiberish.Kernel/src/signal.rs) | Dispositions, pending queues, masks, delivery and signalfd selection | Guest frames, ptrace, signal delivery and task wake |
 | [vcpu](../Fiberish.Kernel/src/vcpu.rs) | Direct AArch64 SVC dispatch, identity results and private futex operations | Slice admission, handle lifetimes, scheduler handoff and fallback |
 | [futex](../Fiberish.Kernel/src/futex.rs) | Private/shared keyed buckets, tickets, same-slice park and resume, masked wake, two-key operations and completion FIFOs | Guest memory access, PI owner coordination, timers, delivery of wake callbacks |
-| [vma](../Fiberish.Kernel/src/vma.rs) | Range metadata, ordered index, overlap windows, gap selection, partial unmap and subrange copies | File bindings, edit planning and attachments, merging, page faults, backing pages, COW and JIT invalidation |
+| [vma](../Fiberish.Kernel/src/vma.rs) | Range metadata, index and generation, coverage, gap selection, edit preflight, partial unmap and subrange copies | File bindings and attachments, edit commits, merging, page faults, backing pages, COW and JIT invalidation |
 | [mount](../Fiberish.Kernel/src/mount.rs) | Namespace membership, insertion order and lookup by parent mount and dentry identity | Namespace lock, managed roots, mount attachment, references and notifications |
-| [dcache](../Fiberish.Kernel/src/dcache.rs) | Exact-byte child lookup, replacement, removal and ordered enumeration | Per-cache gate, root objects, hash-state changes and mount pins |
+| [dcache](../Fiberish.Kernel/src/dcache.rs) | Exact-byte child index, dentry identity, reference counts, hash state, mount pins and rename exclusion | Superblock and directory gates, object roots, LRU, inode binding and alias lists |
+| [inode](../Fiberish.Kernel/src/inode.rs) | Total and typed references, link counts, finalization and eviction eligibility | Concrete inode numbers, driver callbacks, cache objects and tracing |
 | [dac](../Fiberish.Kernel/src/dac.rs) | Creation mode, DAC lookup, chmod/chown and sticky directory checks | Inode attributes, supplementary group membership and path resolution |
 | [fd](../Fiberish.Kernel/src/fd.rs) | FD allocation, reservations, duplication, replacement, CLOEXEC, fork and range close | File description lifetime, Binder slot identity, final close and driver calls |
 | [file_lock](../Fiberish.Kernel/src/file_lock.rs) | POSIX and OFD range conflicts, split/merge and flock | Owner references, cross-inode wait graph and wake callbacks |
@@ -168,13 +170,24 @@ CMP_REQUEUE_PI still use the existing simplified requeue behavior.
 ## Native VFS and memory boundaries
 
 The mount namespace gate protects both the Rust index and the managed
-mount roots. A weak identity table distinguishes different dentry objects
+mount roots. Rust assigns unique IDs to distinguish dentry objects
 with identical names. The child cache uses a separate gate per directory,
 borrows the name bytes for lookup and copies them on insertion. Hash
 collisions compare the original bytes, including non-UTF-8 names. The
 index is allocated on first insertion. Enumeration copies roots under the
 gate, then releases it before consumers can call the filesystem driver.
-Compound operations such as a rename still require VFS synchronization.
+Mount pinning, child replacement, removal and pruning share the superblock
+gate. The lock order is superblock, directory index, Rust object state.
+A rename reserves its resolved source and existing target before invoking
+a driver. Pinning a reserved dentry fails, and a pinned dentry rejects a
+reservation. No mutex is held across the driver call or a FUSE await.
+This exclusion covers those objects only. The host still resolves paths,
+handles aliases and invalidates names, including previously absent targets.
+
+The inode state validates total and per-kind reference changes together.
+The last link and last reference permit one finalization. The driver runs
+outside the state mutex. Eviction of an unlinked inode waits until that
+callback returns. Scalar transitions do not serialize alias-list edits.
 
 The VMA handle and ordered index share the same Rust allocation. A partial
 unmap computes the retained ranges, file offsets, backing page indices and
@@ -183,6 +196,17 @@ subranges before shortening the original. C# still maintains file, mapping
 and anonymous backing references, updates reverse mappings and synchronizes
 the JIT. Individual fields are atomic. A complete edit still requires
 exclusive access to the address space.
+
+Before unmap, protection or advice edits, Rust checks the ordered window,
+page-index bounds, file-offset arithmetic and additional VMA capacity.
+An unrepresentable split returns ENOMEM on Native before host references
+or reverse mappings change. Even fully removed ranges need a valid end
+index to walk old backing pages. Index and attached range changes advance
+the address-space mapping generation. A worker's unpublished zero page
+is discarded if the generation changes before installation, including
+a protection change that restores the original permissions. Unrelated
+edits can conservatively invalidate reservations too. Code-cache and
+write-protection sequences continue to track their own invalidations.
 
 ## Resident worker lifetime
 
@@ -200,6 +224,30 @@ The owner still chooses primary tasks and joins each cohort. Managed
 callbacks capture exceptions for rethrow after the join. The process-start
 switch `FIBERISH_DISABLE_RESIDENT_VCPU=1` selects the managed worker loop
 and the previous single replacement limit for paired measurements.
+
+## Dispatch of ordinary ready tasks
+
+The [owner](../Fiberish.Core/Core/KernelScheduler.ReadyLeases.cs) lends
+the next contiguous prefix of the already ordered queue, up to one cohort.
+Each worker may take one extra full quantum after its primary. Candidates
+must be runnable AArch64 threads at the same effective rank, in the same
+process and shared MM, with no pending asynchronous work, custom handlers,
+tracing, filtering or signal delivery. A near timer, queued ingress,
+priority donation or foreground latency grace prevents admission. The
+ordinary and parked-task plans are mutually exclusive.
+
+The Rust lease table checks the round generation and allowed CPU mask
+under a mutex, marks a slot claimed and releases the lock before executing.
+Urgent ingress and deferred primary service stop further dispatch when
+observed. The owner expires the generation after joining, sorts the
+claimed positions and removes only those tokens before completing any
+guest services. Unclaimed tasks keep their original positions. The task
+roots and generations stay local to the scheduler and never enter a
+checkpoint.
+
+Use `FIBERISH_DISABLE_READY_LEASES=1` to isolate ordinary dispatch while
+retaining resident workers and futex handoff. `FIBERISH_TRACE_READY_LEASES=1`
+prints rounds, offers and claims on scheduler shutdown.
 
 ## Local dispatch of parked tasks
 
@@ -261,7 +309,7 @@ The runner also accepts a managed Podish.Cli.dll. The first guest exercises
 thread identity, signal delivery, pipe duplication, epoll, eventfd, timerfd,
 mprotect, fork, COW, wait and resource limit isolation in one process tree.
 The second guest checks masked waits, CMP_REQUEUE, WAKE_OP and cross-process
-shared mapping identity after fork. Ten stress cases then cover futex,
+shared mapping identity after fork. Eleven stress cases then cover oversubscribed compute, futex,
 first-touch faults, FD operations, clocks and identity reads.
 
 For a dispatch microbenchmark, build `tests/aarch64/smp-syscall-stress.c` with
@@ -317,3 +365,24 @@ limit, so this measurement cannot attribute a change to either alone.
 
 These are single-host observations. They do not measure GC pauses, memory
 use, filesystem performance or the cost of VMA property access.
+
+### Ordinary ready task comparison
+
+Build [smp-ready-stress.c](../tests/aarch64/smp-ready-stress.c) with the
+same runner flags. Run `smp-ready-stress 15000000` with region JIT and
+toggle `FIBERISH_DISABLE_READY_LEASES=1`. Eight workers compute independent
+recurrences. The guest verifies each result by repeating it serially after
+the timed section. The expected checksum is `e1bed9de60c48ec9`.
+
+At 100f8f3d on osx-arm64 NativeAOT, nine alternating pairs after one
+warmup per mode gave the following median elapsed times.
+
+| vCPUs | Owner admission only | Ordinary leases |
+| --- | ---: | ---: |
+| 2 | 141.666 ms | 141.785 ms |
+| 4 | 67.646 ms | 67.633 ms |
+
+In separate traced runs, workers claimed 1,416 of 1,444 offers on two
+vCPUs and 1,435 of 1,453 offers on four. Both controls logged zero offers.
+The elapsed differences are below 0.1%. This workload confirms dispatch
+and checksum parity without establishing a throughput gain.
