@@ -1,11 +1,35 @@
 #if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
+using Fiberish.Memory;
 
 namespace Fiberish.Syscalls;
 
 internal static class NativeMmSyscall
 {
+    internal enum WindowKind { Unmap, Protect, Mincore }
+    internal enum Populate { None, OnFault, Lock, Read }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Window
+    {
+        internal ulong Start, End;
+        internal int First, After;
+        internal uint Value;
+    }
+
+    [DllImport(NativeKernel.Library)]
+    internal static extern int fk_vm_syscall_window(NativeVmaIndex index, WindowKind kind, ulong address,
+        ulong length, ulong argument, ulong limit, out Window window);
+    [DllImport(NativeKernel.Library)]
+    internal static extern int fk_area_protect_check(NativeRangeHandle area, uint protection, int writableShared,
+        int fileFlags, int writeSealed);
+    [DllImport(NativeKernel.Library)]
+    internal static extern int fk_area_mincore(NativeRangeHandle area, int file, int pte, int hasPrivate, int backing);
+    [DllImport(NativeKernel.Library)]
+    internal static extern int fk_vm_map_exclusive(NativeVmaIndex index, ulong start, ulong size);
+    [DllImport(NativeKernel.Library)]
+    internal static extern Populate fk_vm_map_populate(int flags, int future, int onFault);
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct MmapPlan
     {

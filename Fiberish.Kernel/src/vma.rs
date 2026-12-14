@@ -9,6 +9,7 @@ mod mapping;
 mod pager;
 mod pin;
 mod resident;
+mod syscall;
 use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicU64, Ordering},

@@ -119,10 +119,32 @@ public partial class SyscallManager
         => unchecked((int)await Mmap(engine, a1, a2, (int)a3, (int)a4, (int)a5,
             (long)a6 * LinuxConstants.PageSize));
 
+#if FIBER_NATIVE_KERNEL
+    private ValueTask<long> Mmap(Engine engine, ulong addr, ulong len, int prot, int flags, int fd, long offset)
+#else
     private async ValueTask<long> Mmap(Engine engine, ulong addr, ulong len, int prot, int flags, int fd, long offset)
+#endif
     {
         var isAnon = (flags & (int)MapFlags.Anonymous) != 0;
+#if FIBER_NATIVE_KERNEL
+        FileIoLease description = default;
         LinuxFile? f = null;
+        if (!isAnon) FileIoLease.TryAcquire(this, fd, out f, out description);
+        try
+        {
+            // The synchronous prefix installs the VMA's own backing hold before
+            // population can yield. The original fd pin is only needed until then.
+            return InstallMapping(engine, addr, len, prot, flags, fd, offset, isAnon, f);
+        }
+        finally { description.Dispose(); }
+    }
+
+    private async ValueTask<long> InstallMapping(Engine engine, ulong addr, ulong len, int prot, int flags,
+        int fd, long offset, bool isAnon, LinuxFile? f)
+    {
+#else
+        LinuxFile? f = null;
+#endif
         LinuxFile? mmapFile = null;
         LinuxFile? binderBacking = null;
         BinderDeviceInode? binder = null;
@@ -130,7 +152,9 @@ public partial class SyscallManager
         // Linux resolves a file descriptor before do_mmap validates length.
         if (!isAnon)
         {
+#if !FIBER_NATIVE_KERNEL
             f = GetFD(fd);
+#endif
 #if FIBER_NATIVE_KERNEL
             var fdError = NativeMmSyscall.fk_mm_mmap_fd(f == null ? 0 : 1, (int)(f?.Flags ?? 0), offset);
             if (fdError != 0) return fdError;
@@ -185,10 +209,15 @@ public partial class SyscallManager
 #endif
         if (isNoReplace)
         {
+#if FIBER_NATIVE_KERNEL
+            var check = NativeMmSyscall.fk_vm_map_exclusive(Mem.MappingIndex, addr, mapLen);
+            if (check != 0) return check;
+#else
             var hasOverlap = false;
             Mem.VisitVmAreasInRange(addr, addr + mapLen, _ => hasOverlap = true);
             if (hasOverlap)
                 return -(int)Errno.EEXIST;
+#endif
         }
 
         if (isAnon)
@@ -294,11 +323,19 @@ public partial class SyscallManager
                 binderBacking = null; // ownership transferred to the Binder connection
             }
 
+#if FIBER_NATIVE_KERNEL
+            var endAddr = res + mapLen;
+            var population = NativeMmSyscall.fk_vm_map_populate(flags, futureLock ? 1 : 0, Mem.LockFutureOnFault ? 1 : 0);
+            if (population is NativeMmSyscall.Populate.Lock or NativeMmSyscall.Populate.OnFault)
+            {
+                if (population == NativeMmSyscall.Populate.OnFault)
+#else
             const int MAP_POPULATE = 0x8000;
             var endAddr = res + mapLen;
             if ((flags & (int)MapFlags.Locked) != 0)
             {
                 if (futureLock && Mem.LockFutureOnFault)
+#endif
                 {
                     if (Mem.FindVmArea(res) is { } lockedVma)
                         lockedVma.LockOnFault = true;
@@ -318,7 +355,11 @@ public partial class SyscallManager
                     }
                 }
             }
+#if FIBER_NATIVE_KERNEL
+            else if (population == NativeMmSyscall.Populate.Read)
+#else
             else if ((flags & MAP_POPULATE) != 0)
+#endif
             {
                 var memory = Mem;
                 if (engine.Owner is FiberTask task)
@@ -348,18 +389,42 @@ public partial class SyscallManager
 
     private async ValueTask<int> SysMunmap(Engine engine, ulong a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
     {
+#if FIBER_NATIVE_KERNEL
+        var error = NativeMmSyscall.fk_vm_syscall_window(Mem.MappingIndex, NativeMmSyscall.WindowKind.Unmap,
+            a1, a2, 0, Mem.GetTaskSize(engine), out var window);
+        if (error != 0) return error;
+        var roundedLength = window.End - window.Start;
+#else
         if (a2 == 0) return -(int)Errno.EINVAL;
         if ((a1 & LinuxConstants.PageOffsetMask) != 0) return -(int)Errno.EINVAL;
         var taskSize = Mem.GetTaskSize(engine);
         if (a2 > taskSize) return -(int)Errno.EINVAL;
         var roundedLength = (a2 + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask64;
         if (a1 >= taskSize || roundedLength > taskSize - a1) return -(int)Errno.EINVAL;
+#endif
         var rc = ProcessAddressSpaceSync.Munmap(Mem, engine, a1, roundedLength);
         return rc < 0 ? rc : 0;
     }
 
     private async ValueTask<int> SysMprotect(Engine engine, ulong a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
     {
+#if FIBER_NATIVE_KERNEL
+        var error = NativeMmSyscall.fk_vm_syscall_window(Mem.MappingIndex, NativeMmSyscall.WindowKind.Protect,
+            a1, a2, a3, Mem.GetTaskSize(engine), out var window);
+        if (error != 0) return error < 0 ? error : 0;
+        var addr = window.Start;
+        var roundedLength = window.End - addr;
+        var prot = (Protection)window.Value;
+        for (var i = window.First; i < window.After; ++i)
+        {
+            var vma = Mem.VMAs[i];
+            error = NativeMmSyscall.fk_area_protect_check(vma.Range, window.Value,
+                vma.LogicalInode is { SupportsWritableSharedMmap: false } ? 0 : 1,
+                vma.File == null ? -1 : (int)vma.File.Flags,
+                vma.LogicalInode is TmpfsInode { HasWriteSeal: true } || vma.FileMapping is { SharedWriteSealed: true } ? 1 : 0);
+            if (error != 0) return error;
+        }
+#else
         var addr = a1;
         var len = a2;
         const uint protGrowsDown = 0x01000000;
@@ -400,6 +465,7 @@ public partial class SyscallManager
             }
         }
 
+#endif
         return ProcessAddressSpaceSync.Mprotect(Mem, engine, addr, roundedLength, prot);
     }
 
@@ -616,6 +682,14 @@ public partial class SyscallManager
         var len = a2;
         var vecPtr = a3;
 
+#if FIBER_NATIVE_KERNEL
+        var error = NativeMmSyscall.fk_vm_syscall_window(Mem.MappingIndex, NativeMmSyscall.WindowKind.Mincore,
+            addr, len, vecPtr, Mem.GetTaskSize(engine), out var window);
+        if (error != 0) return error < 0 ? error : 0;
+        var vmas = Mem.VMAs;
+        var (startIndex, endIndexExclusive) = (window.First, window.After);
+        var pageCount = window.Value;
+#else
         if ((addr & LinuxConstants.PageOffsetMask) != 0) return -(int)Errno.EINVAL;
         if (len == 0) return 0;
         if (vecPtr == 0) return -(int)Errno.EFAULT;
@@ -631,23 +705,38 @@ public partial class SyscallManager
 
         var vmas = Mem.VMAs;
         var pageCount = (int)(roundedLen / LinuxConstants.PageSize);
+#endif
         if (!engine.IsUserRange(vecPtr, (ulong)pageCount)) return -(int)Errno.EFAULT;
         const int ChunkSize = 256;
         Span<byte> chunk = stackalloc byte[ChunkSize];
 
         var vmaIdx = startIndex;
         var currentVma = vmas[vmaIdx];
+#if FIBER_NATIVE_KERNEL
+        uint written = 0;
+#else
         var written = 0;
-
+#endif
         while (written < pageCount)
         {
-            var batch = Math.Min(ChunkSize, pageCount - written);
+            var batch = (int)Math.Min(ChunkSize, pageCount - written);
             for (var i = 0; i < batch; i++)
             {
                 var p = addr + (ulong)(written + i) * LinuxConstants.PageSize;
                 while (p >= currentVma.End && vmaIdx + 1 < endIndexExclusive)
                     currentVma = vmas[++vmaIdx];
 
+#if FIBER_NATIVE_KERNEL
+                var pageIndex = currentVma.GetPageIndex(p);
+                var status = NativeMmSyscall.fk_area_mincore(currentVma.Range, currentVma.IsFileBacked ? 1 : 0,
+                    Mem.PageMapping.TryGet(p, out _) ? 1 : 0,
+                    currentVma.VmAnonVma is { } anon && anon.PeekPage(pageIndex) != IntPtr.Zero ? 1 : 0,
+                    currentVma.VmMapping is { } mapping && mapping.PeekPage(pageIndex) != IntPtr.Zero ? 1 : 0);
+                chunk[i] = status == 2
+                    ? (byte)(currentVma.LogicalInode is IHostMappedCacheDropper dropper &&
+                             dropper.CheckPageResidency(pageIndex) == HostPageResidencyStatus.Resident ? 1 : 0)
+                    : (byte)status;
+#else
                 var isResident = false;
                 if (p >= currentVma.Start && p < currentVma.End)
                 {
@@ -674,12 +763,17 @@ public partial class SyscallManager
                 }
 
                 chunk[i] = (byte)(isResident ? 1 : 0);
+#endif
             }
 
             if (!engine.CopyToUser(vecPtr + (uint)written, chunk[..batch]))
                 return -(int)Errno.EFAULT;
 
+#if FIBER_NATIVE_KERNEL
+            written += (uint)batch;
+#else
             written += batch;
+#endif
         }
 
         return 0;
