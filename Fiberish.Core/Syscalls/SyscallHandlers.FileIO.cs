@@ -836,33 +836,10 @@ public partial class SyscallManager
         if (retired != null) CloseOwnedFile(retired, process ?? CurrentProcess);
         return result;
     }
-    private static ValueTask<int> DoReadV(SyscallManager sm, Engine engine, int fd, Iovec[] iovs, int iovCnt,
-        long offset, int flags, bool validatePositioned = false)
-    {
-        if (!FileIoLease.TryAcquire(sm, fd, out var file, out var lease))
-            return ValueTask.FromResult(-(int)Errno.EBADF);
-        try
-        {
-            if (validatePositioned)
-            {
-                var error = ValidatePositionedIo(file, offset);
-                if (error != 0) return ValueTask.FromResult(error);
-            }
-            return lease.Complete(DoReadVCore(engine, file!, iovs, iovCnt, offset, flags), engine.Owner as FiberTask);
-        }
-        finally { lease.Dispose(); }
-    }
 
-    private static ValueTask<int> DoReadVCore(Engine engine, LinuxFile f, Iovec[] iovs, int iovCnt, long offset, int flags)
-    {
-#if FIBER_NATIVE_KERNEL
-        return RunReadWithPosition(engine, f, iovs, iovCnt, offset, flags);
-#else
-        return DoReadVUncoordinated(engine, f, iovs, iovCnt, offset, flags);
-#endif
-    }
-
-    private static async ValueTask<int> DoReadVUncoordinated(Engine engine, LinuxFile f, Iovec[] iovs, int iovCnt,
+    // The driver reserves the position for each synchronous commit. User faults
+    // and write preparation can suspend while other users of this file seek.
+    private static async ValueTask<int> DoReadVCore(Engine engine, LinuxFile f, Iovec[] iovs, int iovCnt,
         long offset, int flags)
     {
         if (f.IsPathOnly) return -(int)Errno.EBADF;
@@ -886,35 +863,8 @@ public partial class SyscallManager
         return readRc;
     }
 
-    private static ValueTask<int> DoWriteV(SyscallManager sm, Engine engine, int fd, Iovec[] iovs, int iovCnt,
-        long offset, int flags, bool validatePositioned = false)
-    {
-        if (!FileIoLease.TryAcquire(sm, fd, out var file, out var lease))
-            return ValueTask.FromResult(-(int)Errno.EBADF);
-        try
-        {
-            if (validatePositioned)
-            {
-                var error = ValidatePositionedIo(file, offset);
-                if (error != 0) return ValueTask.FromResult(error);
-            }
-            return lease.Complete(DoWriteVCore(sm, engine, file!, iovs, iovCnt, offset, flags), engine.Owner as FiberTask);
-        }
-        finally { lease.Dispose(); }
-    }
-
-    private static ValueTask<int> DoWriteVCore(SyscallManager sm, Engine engine, LinuxFile f, Iovec[] iovs,
+    private static async ValueTask<int> DoWriteVCore(SyscallManager sm, Engine engine, LinuxFile f, Iovec[] iovs,
         int iovCnt, long offset, int flags)
-    {
-#if FIBER_NATIVE_KERNEL
-        return RunWriteWithPosition(sm, engine, f, iovs, iovCnt, offset, flags);
-#else
-        return DoWriteVUncoordinated(sm, engine, f, iovs, iovCnt, offset, flags);
-#endif
-    }
-
-    private static async ValueTask<int> DoWriteVUncoordinated(SyscallManager sm, Engine engine, LinuxFile f, Iovec[] iovs, int iovCnt,
-        long offset, int flags)
     {
         var task = engine.Owner as FiberTask;
 
@@ -934,20 +884,15 @@ public partial class SyscallManager
             if (prepare < 0) return prepare;
         }
 
-#if FIBER_NATIVE_KERNEL
-        var writeStartOffset = f.IoOffset(offset, offset == -1, true, (long)f.OpenedInode.Size);
-#else
-        var writeStartOffset = offset == -1
-            ? (f.Flags & FileFlags.O_APPEND) != 0 ? (long)f.OpenedInode.Size : f.Position
-            : offset;
-#endif
         var sizeBeforeWrite = (long)f.OpenedInode.Size;
+        var writeStartOffset = f.IoOffset(offset, offset == -1, true, sizeBeforeWrite);
         var rc = await f.IoInode!.WriteV(engine, f, task, new ArraySegment<Iovec>(iovs, 0, iovCnt), offset, flags);
 
         if (rc > 0 && f.OpenedInode is Inode inode)
         {
             InotifyEvents.RaiseChild(f.Dentry, inode, LinuxConstants.IN_MODIFY);
-            var actualWriteOffset = offset == -1 && f.Position >= rc ? f.Position - rc : writeStartOffset;
+            var end = offset == -1 ? f.Position : -1;
+            var actualWriteOffset = end >= rc ? end - rc : writeStartOffset;
             ProcessAddressSpaceSync.NotifyFileContentChanged(sm.Mem, engine, inode, actualWriteOffset, rc);
 
             var sizeAfterWrite = (long)inode.Size;
@@ -961,27 +906,15 @@ public partial class SyscallManager
 
     private static int ValidatePositionedIo(LinuxFile? file, long offset, bool allowCurrentPosition = false)
     {
-#if FIBER_NATIVE_KERNEL
         if (file?.OpenedInode == null) return -(int)Errno.EBADF;
         return file.ValidatePositionedIo(offset, allowCurrentPosition, file.OpenedInode.Type is InodeType.Fifo or InodeType.Socket);
-#else
-        if (file?.OpenedInode == null || file.IsPathOnly) return -(int)Errno.EBADF;
-        if (offset < 0 && !(allowCurrentPosition && offset == -1)) return -(int)Errno.EINVAL;
-        if (offset != -1 && file.OpenedInode.Type is InodeType.Fifo or InodeType.Socket)
-            return -(int)Errno.ESPIPE;
-        return 0;
-#endif
     }
 
     private static async ValueTask<(Iovec[]? Iovs, int Error)> ReadFileIovecsAsync(Engine engine, ulong iovAddr,
         int iovCnt, bool validateVectorAddresses = true)
     {
-#if FIBER_NATIVE_KERNEL
         var countError = NativeFileState.IovCount(iovCnt);
         if (countError != 0) return (null, countError);
-#else
-        if (iovCnt < 0 || iovCnt > 1024) return (null, -(int)Errno.EINVAL);
-#endif
 
         var wordSize = GuestWordSize(engine);
         var byteCount = iovCnt * 2 * wordSize;
@@ -1005,37 +938,18 @@ public partial class SyscallManager
         ulong addressLimit, bool validateVectorAddresses = true)
     {
         var iovs = ArrayPool<Iovec>.Shared.Rent(iovCnt);
-#if !FIBER_NATIVE_KERNEL
-        const uint MaxRwCount = 0x7FFFF000; // Linux's INT_MAX rounded down to a guest page.
-#endif
         uint total = 0;
         for (var i = 0; i < iovCnt; i++)
         {
             var entry = iovecBytes.AsSpan(i * 2 * wordSize, 2 * wordSize);
             var address = ReadGuestWord(entry, wordSize);
             var length = ReadGuestWord(entry[wordSize..], wordSize);
-#if FIBER_NATIVE_KERNEL
             var error = NativeFileState.Iovec(length, wordSize, total, address, addressLimit, validateVectorAddresses, out var count);
             if (error != 0)
             {
                 ArrayPool<Iovec>.Shared.Return(iovs);
                 return (null, error);
             }
-#else
-            if (length > (wordSize == 8 ? (ulong)long.MaxValue : int.MaxValue))
-            {
-                ArrayPool<Iovec>.Shared.Return(iovs);
-                return (null, -(int)Errno.EINVAL);
-            }
-
-            var count = (uint)Math.Min(length, MaxRwCount - total);
-            if (validateVectorAddresses && (address >= addressLimit || count > addressLimit - address))
-            {
-                ArrayPool<Iovec>.Shared.Return(iovs);
-                return (null, -(int)Errno.EFAULT);
-            }
-
-#endif
             iovs[i] = new Iovec { BaseAddr = address, Len = count };
             total += iovs[i].Len;
         }
@@ -1043,126 +957,61 @@ public partial class SyscallManager
     }
 
     internal ValueTask<int> SysRead(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+        => DoFileIo(engine, (int)a1, a2, a3, null, 0, write: false, vector: false);
+
+    internal ValueTask<int> SysWrite(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+        => DoFileIo(engine, (int)a1, a2, a3, null, 0, write: true, vector: false);
+
+    private ValueTask<int> SysPRead(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+        => DoFileIo(engine, (int)a1, a2, a3, a4 | ((long)a5 << 32), 0, write: false, vector: false);
+
+    private ValueTask<int> SysPWrite(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+        => DoFileIo(engine, (int)a1, a2, a3, a4 | ((long)a5 << 32), 0, write: true, vector: false);
+
+    private bool TryBeginCheckpointRead(Engine engine, FiberTask task, LinuxFile file, int fd, ulong address,
+        uint count, out ValueTask<int> result)
     {
-        if (TryBeginCheckpointUnixRead(engine, (int)a1, a2, a3, out var unixRead)) return unixRead;
-#if FIBER_NATIVE_KERNEL
-        if (engine.Owner is FiberTask task && a3 > 0 &&
-            FileIoLease.TryAcquire(this, (int)a1, out var pinned, out var lease, task))
+        result = default;
+        if (count == 0 || file.IsPathOnly || (file.Flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY ||
+            (file.Flags & FileFlags.O_NONBLOCK) != 0)
+            return false;
+
+        var inode = file.IoInode;
+        ICheckpointDeferredFileWait? wait = inode switch
         {
-            try
+            UnixSocketInode socket when count <= MaximumCheckpointUnixReceive &&
+                ReferenceEquals(file.OpenedInode, socket) &&
+                socket.UnixSocketType == System.Net.Sockets.SocketType.Stream && socket.CanStartCheckpointReceive =>
+                new CheckpointUnixRecvFrom(this, task, file, socket, fd, address, count, 0, 0, 0, isRead: true),
+            InotifyInode inotify when inotify.CanStartCheckpointRead =>
+                new CheckpointInotifyRead(task, file, inotify, fd, address, count),
+            PipeInode pipe when pipe.CanStartCheckpointRead && engine.GetPhysicalAddressSafe(address, true) != IntPtr.Zero =>
+                new CheckpointPipeRead(task, file, pipe, fd, address, count),
+            _ => null
+        };
+        if (wait == null) return false;
+
+        // Only the wait owns this extra pin. If the task cannot park, continue
+        // on the original lease even if another thread has replaced the fd.
+        file.Get();
+        try
+        {
+            if (task.TryWaitFile(wait, out result))
             {
-                if (!pinned!.IsPathOnly && (pinned.Flags & FileFlags.O_ACCMODE) != FileFlags.O_WRONLY &&
-                    (pinned.Flags & FileFlags.O_NONBLOCK) == 0)
-                {
-                    ICheckpointDeferredFileWait? wait = pinned.IoInode switch
-                    {
-                        InotifyInode inotify when inotify.CanStartCheckpointRead =>
-                            new CheckpointInotifyRead(task, pinned, inotify, (int)a1, a2, a3),
-                        PipeInode pipe when pipe.CanStartCheckpointRead && engine.GetPhysicalAddressSafe(a2, true) != IntPtr.Zero =>
-                            new CheckpointPipeRead(task, pinned, pipe, (int)a1, a2, a3),
-                        _ => null
-                    };
-                    if (wait != null)
-                    {
-                        _ = lease.DetachFirst();
-                        try { if (task.TryWaitFile(wait, out var pending)) return pending; }
-                        catch { ((IDisposable)wait).Dispose(); throw; }
-                        ((IDisposable)wait).Dispose();
-                    }
-                }
+                if (inode is UnixSocketInode socket) socket.NotifyCheckpointReceiveBlocked();
+                return true;
             }
-            finally { lease.Dispose(); }
         }
-#else
-        if (engine.Owner is FiberTask inotifyTask && a3 > 0 &&
-            GetFD((int)a1, inotifyTask) is { } inotifyFile && !inotifyFile.IsPathOnly &&
-            (inotifyFile.Flags & FileFlags.O_ACCMODE) != FileFlags.O_WRONLY &&
-            (inotifyFile.Flags & FileFlags.O_NONBLOCK) == 0 &&
-            inotifyFile.IoInode is InotifyInode inotify && inotify.CanStartCheckpointRead)
-        {
-            var wait = new CheckpointInotifyRead(inotifyTask, inotifyFile, inotify, (int)a1, a2, a3);
-            try { if (inotifyTask.TryWaitFile(wait, out var pending)) return pending; }
-            catch { wait.Dispose(); throw; }
-            wait.Dispose();
-        }
-        if (engine.Owner is FiberTask task && a3 > 0 &&
-            GetFD((int)a1, task) is { } file && !file.IsPathOnly &&
-            (file.Flags & FileFlags.O_ACCMODE) != FileFlags.O_WRONLY && (file.Flags & FileFlags.O_NONBLOCK) == 0 &&
-            file.IoInode is PipeInode pipe && pipe.CanStartCheckpointRead &&
-            engine.GetPhysicalAddressSafe(a2, true) != IntPtr.Zero)
-        {
-            var wait = new CheckpointPipeRead(task, file, pipe, (int)a1, a2, a3);
-            try
-            {
-                if (task.TryWaitFile(wait, out var pending)) return pending;
-            }
-            catch { wait.Dispose(); throw; }
-            wait.Dispose();
-        }
-#endif
-        return SysReadLegacy(engine, a1, a2, a3);
+        catch { ((IDisposable)wait).Dispose(); throw; }
+        ((IDisposable)wait).Dispose();
+        return false;
     }
 
-    private async ValueTask<int> SysReadLegacy(Engine engine, uint a1, ulong a2, uint a3)
+    private ValueTask<int> DoFileIo(Engine engine, int fd, ulong address, uint count, long? offset,
+        int flags, bool write, bool vector, bool allowCurrentPosition = false)
     {
-        var iovs = ArrayPool<Iovec>.Shared.Rent(1);
-        var rented = new TaskIoBuffer<Iovec>(iovs);
-        iovs[0] = new Iovec { BaseAddr = a2, Len = a3 };
-        try { return await rented.Track(DoReadV(this, engine, (int)a1, iovs, 1, -1, 0), engine.Owner as FiberTask); }
-        finally { rented.Dispose(); }
-    }
-
-    internal async ValueTask<int> SysWrite(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var iovs = ArrayPool<Iovec>.Shared.Rent(1);
-        var rented = new TaskIoBuffer<Iovec>(iovs);
-        iovs[0] = new Iovec { BaseAddr = a2, Len = a3 };
-        try
-        {
-            return await rented.Track(DoWriteV(this, engine, (int)a1, iovs, 1, -1, 0), engine.Owner as FiberTask);
-        }
-        finally
-        {
-            rented.Dispose();
-        }
-    }
-
-    private async ValueTask<int> SysPRead(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var offset = a4 | ((long)a5 << 32);
-        var iovs = ArrayPool<Iovec>.Shared.Rent(1);
-        var rented = new TaskIoBuffer<Iovec>(iovs);
-        iovs[0] = new Iovec { BaseAddr = a2, Len = a3 };
-        try
-        {
-            return await rented.Track(DoReadV(this, engine, (int)a1, iovs, 1, offset, 0, validatePositioned: true), engine.Owner as FiberTask);
-        }
-        finally
-        {
-            rented.Dispose();
-        }
-    }
-
-    private async ValueTask<int> SysPWrite(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var offset = a4 | ((long)a5 << 32);
-        var iovs = ArrayPool<Iovec>.Shared.Rent(1);
-        var rented = new TaskIoBuffer<Iovec>(iovs);
-        iovs[0] = new Iovec { BaseAddr = a2, Len = a3 };
-        try
-        {
-            return await rented.Track(DoWriteV(this, engine, (int)a1, iovs, 1, offset, 0, validatePositioned: true), engine.Owner as FiberTask);
-        }
-        finally
-        {
-            rented.Dispose();
-        }
-    }
-
-    private ValueTask<int> DoFileVectorIo(Engine engine, int fd, ulong iovAddr, int iovCount, long? offset,
-        int flags, bool write, bool allowCurrentPosition = false)
-    {
-        if (!FileIoLease.TryAcquire(this, fd, out var file, out var lease))
+        var task = engine.Owner as FiberTask;
+        if (!FileIoLease.TryAcquire(this, fd, out var file, out var lease, task))
             return ValueTask.FromResult(-(int)Errno.EBADF);
         try
         {
@@ -1171,21 +1020,33 @@ public partial class SyscallManager
                 var error = ValidatePositionedIo(file, position, allowCurrentPosition);
                 if (error != 0) return ValueTask.FromResult(error);
             }
-            // Keep the description pinned while user iovecs may fault in.
-            return lease.Complete(DoFileVectorIoAsync(engine, file!, iovAddr, iovCount, offset ?? -1, flags, write),
-                engine.Owner as FiberTask);
+            else if (!write && !vector && task != null &&
+                TryBeginCheckpointRead(engine, task, file!, fd, address, count, out var pending))
+                return pending;
+
+            // Keep the description pinned while user iovecs or payload pages fault in.
+            return lease.Complete(DoFileIoAsync(engine, file!, address, count, offset ?? -1, flags, write, vector), task);
         }
-        finally
-        {
-            lease.Dispose();
-        }
+        finally { lease.Dispose(); }
     }
 
-    private async ValueTask<int> DoFileVectorIoAsync(Engine engine, LinuxFile file, ulong iovAddr, int iovCount,
-        long offset, int flags, bool write)
+    private async ValueTask<int> DoFileIoAsync(Engine engine, LinuxFile file, ulong address, uint count,
+        long offset, int flags, bool write, bool vector)
     {
-        var (iovs, error) = await ReadFileIovecsAsync(engine, iovAddr, iovCount);
-        if (iovs == null) return error;
+        Iovec[] iovs;
+        var iovCount = vector ? (int)count : 1;
+        if (vector)
+        {
+            var (entries, error) = await ReadFileIovecsAsync(engine, address, iovCount);
+            if (entries == null) return error;
+            iovs = entries;
+        }
+        else
+        {
+            iovs = ArrayPool<Iovec>.Shared.Rent(1);
+            iovs[0] = new Iovec { BaseAddr = address, Len = count };
+        }
+
         var rented = new TaskIoBuffer<Iovec>(iovs);
         try
         {
@@ -1194,50 +1055,35 @@ public partial class SyscallManager
                 : DoReadVCore(engine, file, iovs, iovCount, offset, flags);
             return await rented.Track(operation, engine.Owner as FiberTask);
         }
-        finally
-        {
-            rented.Dispose();
-        }
+        finally { rented.Dispose(); }
     }
 
     private ValueTask<int> SysReadV(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
-        => DoFileVectorIo(engine, (int)a1, a2, (int)a3, null, 0, write: false);
+        => DoFileIo(engine, (int)a1, a2, a3, null, 0, write: false, vector: true);
 
     private ValueTask<int> SysWriteV(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
-        => DoFileVectorIo(engine, (int)a1, a2, (int)a3, null, 0, write: true);
+        => DoFileIo(engine, (int)a1, a2, a3, null, 0, write: true, vector: true);
 
     private ValueTask<int> SysPReadV(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
-        => DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), 0, write: false);
+        => DoFileIo(engine, (int)a1, a2, a3, a4 | ((long)a5 << 32), 0, write: false, vector: true);
 
     private ValueTask<int> SysPWriteV(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
-        => DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), 0, write: true);
+        => DoFileIo(engine, (int)a1, a2, a3, a4 | ((long)a5 << 32), 0, write: true, vector: true);
 
-#if !FIBER_NATIVE_KERNEL
-    private const uint KnownRwfFlags = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20;
-#endif
     private const int RwfNowait = 0x8;
 
     private ValueTask<int> SysPReadV2(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
-#if FIBER_NATIVE_KERNEL
         => NativeFileState.RwfFlags(a6) != 0
-#else
-        => (a6 & ~KnownRwfFlags) != 0
-#endif
             ? ValueTask.FromResult(-(int)Errno.EOPNOTSUPP)
-            : DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), (int)a6, write: false,
-                allowCurrentPosition: true);
+            : DoFileIo(engine, (int)a1, a2, a3, a4 | ((long)a5 << 32), (int)a6, write: false,
+                vector: true, allowCurrentPosition: true);
 
     private ValueTask<int> SysPWriteV2(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
-#if FIBER_NATIVE_KERNEL
         => NativeFileState.RwfFlags(a6) != 0
-#else
-        => (a6 & ~KnownRwfFlags) != 0
-#endif
             ? ValueTask.FromResult(-(int)Errno.EOPNOTSUPP)
-            : DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), (int)a6, write: true,
-                allowCurrentPosition: true);
+            : DoFileIo(engine, (int)a1, a2, a3, a4 | ((long)a5 << 32), (int)a6, write: true,
+                vector: true, allowCurrentPosition: true);
 
-#if FIBER_NATIVE_KERNEL
     private async ValueTask<int> SysLseek(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
         => (int)await SeekFileAsync(engine, (int)a1, (int)a2, (int)a3);
 
@@ -1273,63 +1119,10 @@ public partial class SyscallManager
         try { return SeekFile(file, inode, offset, whence); }
         finally { file.EndPosition(); }
     }
-#else
-    private ValueTask<int> SysLseek(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-        => ValueTask.FromResult((int)SeekFile((int)a1, (int)a2, (int)a3));
-
-    private ValueTask<int> SysLlseek(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var position = SeekFile((int)a1, ((long)a2 << 32) | a3, (int)a5);
-        if (position < 0) return ValueTask.FromResult((int)position);
-        return ValueTask.FromResult(engine.CopyToUser(a4, BitConverter.GetBytes(position)) ? 0 : -(int)Errno.EFAULT);
-    }
-
-#endif
-
-    private long SeekFile(int fd, long offset, int whence)
-    {
-#if FIBER_NATIVE_KERNEL
-        if (!FileIoLease.TryAcquire(this, fd, out var file, out var lease)) return -(int)Errno.EBADF;
-        try
-        {
-            if (file!.IsPathOnly || file.OpenedInode is not { } inode) return -(int)Errno.EBADF;
-            return SeekFile(file, inode, offset, whence);
-        }
-        finally { lease.Dispose(); }
-#else
-        var file = GetIoFD(fd);
-        if (file?.OpenedInode is not { } inode) return -(int)Errno.EBADF;
-        return SeekFile(file, inode, offset, whence);
-#endif
-    }
 
     private static long SeekFile(LinuxFile file, Inode inode, long offset, int whence)
     {
-#if FIBER_NATIVE_KERNEL
         return file.Seek(offset, whence, inode.Size, inode.Type is InodeType.Fifo or InodeType.Socket);
-#else
-        if (inode.Type is InodeType.Fifo or InodeType.Socket) return -(int)Errno.ESPIPE;
-
-        long position;
-        try
-        {
-            position = whence switch
-            {
-                0 => offset,
-                1 => checked(file.Position + offset),
-                2 => checked((long)inode.Size + offset),
-                _ => -1
-            };
-        }
-        catch (OverflowException)
-        {
-            return -(int)Errno.EINVAL;
-        }
-
-        if (position < 0) return -(int)Errno.EINVAL;
-        file.Position = position;
-        return position;
-#endif
     }
 
     private async ValueTask<int> SysClose(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)

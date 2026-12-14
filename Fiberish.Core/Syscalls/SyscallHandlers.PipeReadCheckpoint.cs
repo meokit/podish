@@ -8,7 +8,6 @@ public partial class SyscallManager
 {
     internal static ICheckpointFileWait RestorePipeRead(FiberTask task, CheckpointWait wait)
     {
-#if FIBER_NATIVE_KERNEL
         if (wait.Kind != "pipe-read" || wait.FileTimed || wait.FileDescriptor < 0 || wait.Bitset == 0 ||
             wait.Ordinal < 0 || wait.FileData != null ||
             !FileIoLease.TryAcquire(task.Process.Syscalls, wait.FileDescriptor, out var file, out var lease, task))
@@ -25,17 +24,6 @@ public partial class SyscallManager
             return result;
         }
         finally { lease.Dispose(); }
-#else
-        if (wait.Kind != "pipe-read" || wait.FileTimed || wait.FileDescriptor < 0 || wait.Bitset == 0 ||
-            wait.Ordinal < 0 ||
-            wait.FileData != null || task.Process.Syscalls.GetFD(wait.FileDescriptor, task) is not { } file ||
-            file.IsPathOnly || (file.Flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY ||
-            (file.Flags & FileFlags.O_NONBLOCK) != 0 || file.IoInode is not PipeInode pipe ||
-            !pipe.CanStartCheckpointRead || pipe.CheckpointReadWaiterCount != wait.Ordinal)
-            throw new InvalidDataException("Invalid pipe read wait.");
-        pipe.ValidateCheckpointReadQueue();
-        return new CheckpointPipeRead(task, file, pipe, wait.FileDescriptor, wait.FileArgument, wait.Bitset);
-#endif
     }
 
     private sealed class CheckpointPipeRead : ICheckpointDeferredFileWait, IDisposable
@@ -50,9 +38,6 @@ public partial class SyscallManager
         internal CheckpointPipeRead(FiberTask task, LinuxFile file, PipeInode pipe, int fd, ulong address, uint count)
         {
             _task = task; _file = file; _pipe = pipe; _fd = fd; _address = address; _count = count;
-#if !FIBER_NATIVE_KERNEL
-            file.Get();
-#endif
         }
         public CheckpointWait Capture()
         {

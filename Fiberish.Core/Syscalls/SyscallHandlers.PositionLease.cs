@@ -1,6 +1,4 @@
-#if FIBER_NATIVE_KERNEL
 using Fiberish.Core;
-using Fiberish.Native;
 using Fiberish.VFS;
 
 namespace Fiberish.Syscalls;
@@ -38,14 +36,4 @@ public partial class SyscallManager
         }
         return true;
     }
-
-    // Vector I/O claims the position only around each synchronous commit, after
-    // any user-page or driver await has completed.
-    private static ValueTask<int> RunReadWithPosition(Engine engine, LinuxFile file, Iovec[] iovs, int count,
-        long offset, int flags) => DoReadVUncoordinated(engine, file, iovs, count, offset, flags);
-
-    private static ValueTask<int> RunWriteWithPosition(SyscallManager sm, Engine engine, LinuxFile file,
-        Iovec[] iovs, int count, long offset, int flags) =>
-        DoWriteVUncoordinated(sm, engine, file, iovs, count, offset, flags);
 }
-#endif
