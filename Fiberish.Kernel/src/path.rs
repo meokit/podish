@@ -267,6 +267,13 @@ impl PathWalk {
             Mount => CrossDown,
             Inspect => {
                 let magic = reply == 2;
+                if reply != 0 && flags & NO_SYMLINKS != 0 && (!self.last || flags & NO_FOLLOW == 0)
+                {
+                    return Err(ELOOP);
+                }
+                if magic && flags & NO_MAGIC != 0 && (!self.last || flags & NO_FOLLOW == 0) {
+                    return Err(ELOOP);
+                }
                 let follow = !self.last || (flags & (FOLLOW | NO_FOLLOW | NO_SYMLINKS) == FOLLOW);
                 if magic && flags & NO_MAGIC != 0 && !self.last {
                     return Err(ELOOP);
@@ -418,6 +425,22 @@ mod tests {
         assert_eq!(walk.advance(1), Err(EXDEV));
         assert_eq!(walk.step(0), Ok(Inspect));
         assert_eq!(walk.step(0), Ok(AcceptLast));
+    }
+
+    #[test]
+    fn resolve_rejects_intermediate_and_followed_final_symlinks() {
+        let mut walk = PathWalk::new(b"a/b", 0, NO_SYMLINKS | FOLLOW, 0, 0, 0);
+        walk.state = Inspect;
+        walk.last = false;
+        assert_eq!(walk.advance(1), Err(ELOOP));
+        walk.last = true;
+        assert_eq!(walk.advance(1), Err(ELOOP));
+        walk.frames[0].flags |= NO_FOLLOW;
+        assert_eq!(walk.advance(1), Ok(AcceptLast));
+        walk.frames[0].flags = FOLLOW | NO_MAGIC;
+        assert_eq!(walk.advance(2), Err(ELOOP));
+        walk.frames[0].flags = NO_MAGIC | NO_FOLLOW;
+        assert_eq!(walk.advance(2), Ok(AcceptLast));
     }
 
     #[test]

@@ -17,12 +17,20 @@ public partial class SyscallManager
 
     private static bool IsDotPath(ReadOnlySpan<byte> path)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeNameiPolicy.SpecialPath(path, false) && path.Length == 1;
+#else
         return path.Length == 1 && path[0] == (byte)'.';
+#endif
     }
 
     private static bool EndsWithSlashDot(ReadOnlySpan<byte> path)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeNameiPolicy.SpecialPath(path, false) && path.Length >= 2;
+#else
         return path.Length >= 2 && path[^2] == (byte)'/' && path[^1] == (byte)'.';
+#endif
     }
 
 #pragma warning disable CS1998 // Async method lacks await operators - syscall handlers require async signature
@@ -47,13 +55,23 @@ public partial class SyscallManager
         if (oldLoc.Dentry!.Inode!.Type == InodeType.Directory)
         {
             var newLookup = PathWalker.PathWalkState(newPath.UnsafeBuffer, newPath.Length, null, LookupFlags.None);
+#if FIBER_NATIVE_KERNEL
+            return NativeNameiPolicy.Link(true, !newLookup.HasError && newLookup.Path.IsValid, true, false);
+#else
             if (!newLookup.HasError && newLookup.Path.IsValid)
                 return -(int)Errno.EEXIST;
             return -(int)Errno.EPERM;
+#endif
         }
 
+#if FIBER_NATIVE_KERNEL
+        var linkPolicy = NativeNameiPolicy.Link(false, false, ReferenceEquals(oldLoc.Mount, dirLoc.Mount),
+            dirLoc.Mount?.IsReadOnly == true);
+        if (linkPolicy != 0) return linkPolicy;
+#else
         if (!ReferenceEquals(oldLoc.Mount, dirLoc.Mount)) return -(int)Errno.EXDEV;
         if (dirLoc.Mount != null && dirLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
+#endif
 
         var newDentry = new Dentry(name, null, dirLoc.Dentry, dirLoc.Dentry.SuperBlock);
         if (dirLoc.Dentry.Inode is FuseInode fuseDir && oldLoc.Dentry.Inode is FuseInode fuseTarget &&
@@ -73,24 +91,41 @@ public partial class SyscallManager
         if (newPathErr != 0) return newPathErr;
         using var newPathLease = newpath;
         var flags = (int)a5;
+#if FIBER_NATIVE_KERNEL
+        var flagPolicy = NativeNameiPolicy.Flags((uint)flags, LinuxConstants.AT_SYMLINK_FOLLOW);
+        if (flagPolicy != 0) return flagPolicy;
+#else
         if ((flags & ~LinuxConstants.AT_SYMLINK_FOLLOW) != 0) return -(int)Errno.EINVAL;
+#endif
 
         PathLocation oldStartLoc = default;
         if (olddirfd != unchecked((int)LinuxConstants.AT_FDCWD) && !oldpath.IsAbsolute)
         {
             var fdir = GetFD(olddirfd);
+#if FIBER_NATIVE_KERNEL
+            var fdPolicy = NativeNameiPolicy.DirFd(olddirfd, oldpath.IsAbsolute, fdir != null,
+                fdir?.OpenedInode?.Type == InodeType.Directory, true);
+            if (fdPolicy < 0) return fdPolicy;
+#else
             if (fdir == null) return -(int)Errno.EBADF;
             if (fdir.OpenedInode?.Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-            oldStartLoc = fdir.LivePath;
+#endif
+            oldStartLoc = fdir!.LivePath;
         }
 
         PathLocation newStartLoc = default;
         if (newdirfd != unchecked((int)LinuxConstants.AT_FDCWD) && !newpath.IsAbsolute)
         {
             var fdir = GetFD(newdirfd);
+#if FIBER_NATIVE_KERNEL
+            var fdPolicy = NativeNameiPolicy.DirFd(newdirfd, newpath.IsAbsolute, fdir != null,
+                fdir?.OpenedInode?.Type == InodeType.Directory, true);
+            if (fdPolicy < 0) return fdPolicy;
+#else
             if (fdir == null) return -(int)Errno.EBADF;
             if (fdir.OpenedInode?.Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-            newStartLoc = fdir.LivePath;
+#endif
+            newStartLoc = fdir!.LivePath;
         }
 
         var followLink = (flags & LinuxConstants.AT_SYMLINK_FOLLOW) != 0;
@@ -110,13 +145,23 @@ public partial class SyscallManager
         {
             var newLookup = PathWalker.PathWalkState(newpath.UnsafeBuffer, newpath.Length,
                 newStartLoc.IsValid ? newStartLoc : CurrentWorkingDirectory, LookupFlags.None);
+#if FIBER_NATIVE_KERNEL
+            return NativeNameiPolicy.Link(true, !newLookup.HasError && newLookup.Path.IsValid, true, false);
+#else
             if (!newLookup.HasError && newLookup.Path.IsValid)
                 return -(int)Errno.EEXIST;
             return -(int)Errno.EPERM;
+#endif
         }
 
+#if FIBER_NATIVE_KERNEL
+        var linkPolicy = NativeNameiPolicy.Link(false, false, ReferenceEquals(oldLoc.Mount, dirLoc.Mount),
+            dirLoc.Mount?.IsReadOnly == true);
+        if (linkPolicy != 0) return linkPolicy;
+#else
         if (!ReferenceEquals(oldLoc.Mount, dirLoc.Mount)) return -(int)Errno.EXDEV;
         if (dirLoc.Mount != null && dirLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
+#endif
 
         var newDentry = new Dentry(name, null, dirLoc.Dentry, dirLoc.Dentry.SuperBlock);
         if (dirLoc.Dentry.Inode is FuseInode fuseDir && oldLoc.Dentry.Inode is FuseInode fuseTarget &&
@@ -179,7 +224,11 @@ public partial class SyscallManager
         if (parentLoc.Mount?.IsReadOnly == true)
         {
             var existing = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.NoFollow);
+#if FIBER_NATIVE_KERNEL
+            return NativeNameiPolicy.ReadOnly(true, existing.Path.IsValid && !existing.HasError, true);
+#else
             return existing.Path.IsValid && !existing.HasError ? -(int)Errno.EEXIST : -(int)Errno.EROFS;
+#endif
         }
 
         var dentry = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
@@ -359,9 +408,15 @@ public partial class SyscallManager
         if (targetLookup.HasError) return targetLookup.ErrorCode;
         var targetLoc = targetLookup.Path;
         if (!targetLoc.IsValid || targetLoc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
+#if FIBER_NATIVE_KERNEL
+        var removalPolicy = NativeNameiPolicy.Remove(true, targetLoc.Dentry.Inode.Type == InodeType.Directory,
+            ReferenceEquals(parentLoc.Mount, targetLoc.Mount), parentLoc.Mount?.IsReadOnly == true, false);
+        if (removalPolicy != 0) return removalPolicy;
+#else
         if (targetLoc.Dentry.Inode.Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
         if (!ReferenceEquals(parentLoc.Mount, targetLoc.Mount)) return -(int)Errno.EBUSY;
         if (parentLoc.Mount != null && parentLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
+#endif
 
         // Capture the inode identity before the backend unbinds the dentry.
         var removedInode = targetLoc.Dentry!.Inode;
@@ -409,9 +464,15 @@ public partial class SyscallManager
         if (dirfd != -100 && !path.IsAbsolute)
         {
             var fdir = GetFD(dirfd);
+#if FIBER_NATIVE_KERNEL
+            var fdPolicy = NativeNameiPolicy.DirFd(dirfd, path.IsAbsolute, fdir != null,
+                fdir?.OpenedInode?.Type == InodeType.Directory, true);
+            if (fdPolicy < 0) return fdPolicy;
+#else
             if (fdir == null) return -(int)Errno.EBADF;
             if (fdir.OpenedInode?.Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-            startLoc = fdir.LivePath;
+#endif
+            startLoc = fdir!.LivePath;
         }
 
         var (parentLoc, name, err) =
@@ -420,7 +481,11 @@ public partial class SyscallManager
         if (parentLoc.Mount?.IsReadOnly == true)
         {
             var existing = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, startLoc.IsValid ? startLoc : null, LookupFlags.NoFollow);
+#if FIBER_NATIVE_KERNEL
+            return NativeNameiPolicy.ReadOnly(true, existing.Path.IsValid && !existing.HasError, true);
+#else
             return existing.Path.IsValid && !existing.HasError ? -(int)Errno.EEXIST : -(int)Errno.EROFS;
+#endif
         }
 
         var dentry = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
@@ -433,6 +498,9 @@ public partial class SyscallManager
 
     private static bool IsRootOnlyPath(byte[] pathBytes, int pathLength)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeNameiPolicy.SpecialPath(pathBytes.AsSpan(0, pathLength), true);
+#else
         if (pathLength <= 0)
             return false;
 
@@ -441,6 +509,7 @@ public partial class SyscallManager
                 return false;
 
         return true;
+#endif
     }
 
     private async ValueTask<int> SysMknod(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
@@ -761,15 +830,26 @@ public partial class SyscallManager
         if (pathErr != 0) return pathErr;
         using var pathLease = path;
         var flags = a3;
+#if FIBER_NATIVE_KERNEL
+        var flagPolicy = NativeNameiPolicy.UnlinkAt(flags);
+        if (flagPolicy < 0) return flagPolicy;
+#else
         if ((flags & ~LinuxConstants.AT_REMOVEDIR) != 0) return -(int)Errno.EINVAL;
+#endif
 
         PathLocation startLoc = default;
         if (dirfd != -100 && !path.IsAbsolute)
         {
             var fdir = GetFD(dirfd);
+#if FIBER_NATIVE_KERNEL
+            var fdPolicy = NativeNameiPolicy.DirFd(dirfd, path.IsAbsolute, fdir != null,
+                fdir?.OpenedInode?.Type == InodeType.Directory, true);
+            if (fdPolicy < 0) return fdPolicy;
+#else
             if (fdir == null) return -(int)Errno.EBADF;
             if (fdir.OpenedInode?.Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-            startLoc = fdir.LivePath;
+#endif
+            startLoc = fdir!.LivePath;
         }
 
         var (parentLoc, name, err) =
@@ -782,12 +862,23 @@ public partial class SyscallManager
         var targetLoc = targetLookup.Path;
         if (!targetLoc.IsValid || targetLoc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
 
+#if FIBER_NATIVE_KERNEL
+        if (flagPolicy == 1)
+#else
         if ((flags & LinuxConstants.AT_REMOVEDIR) != 0)
+#endif
         {
+#if FIBER_NATIVE_KERNEL
+            var directoryRemovalPolicy = NativeNameiPolicy.Remove(true, targetLoc.Dentry.Inode.Type == InodeType.Directory,
+                ReferenceEquals(parentLoc.Mount, targetLoc.Mount), parentLoc.Mount?.IsReadOnly == true,
+                IsDotPath(path.Span) || EndsWithSlashDot(path.Span));
+            if (directoryRemovalPolicy != 0) return directoryRemovalPolicy;
+#else
             if (IsDotPath(path.Span) || EndsWithSlashDot(path.Span)) return -(int)Errno.EINVAL;
             if (targetLoc.Dentry.Inode.Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
             if (!ReferenceEquals(parentLoc.Mount, targetLoc.Mount)) return -(int)Errno.EBUSY;
             if (parentLoc.Mount != null && parentLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
+#endif
 
             // Rmdir unbinds the dentry, so keep the inode before the mutation.
             var removedDirInode = targetLoc.Dentry.Inode;
@@ -818,9 +909,15 @@ public partial class SyscallManager
             return 0;
         }
 
+#if FIBER_NATIVE_KERNEL
+        var removalPolicy = NativeNameiPolicy.Remove(false, targetLoc.Dentry.Inode.Type == InodeType.Directory,
+            ReferenceEquals(parentLoc.Mount, targetLoc.Mount), parentLoc.Mount?.IsReadOnly == true, false);
+        if (removalPolicy != 0) return removalPolicy;
+#else
         if (targetLoc.Dentry.Inode.Type == InodeType.Directory) return -(int)Errno.EISDIR;
         if (!ReferenceEquals(parentLoc.Mount, targetLoc.Mount)) return -(int)Errno.EBUSY;
         if (parentLoc.Mount != null && parentLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
+#endif
         var removedFileInodeAt = targetLoc.Dentry.Inode;
         var taskForUnlinkAt = engine.Owner as FiberTask;
         if (taskForUnlinkAt?.Process != null)
@@ -1367,26 +1464,41 @@ LocResolvedUtimens64:
         uint flags)
     {
         // TODO: add full renameat2 semantics for RENAME_EXCHANGE and RENAME_WHITEOUT.
+#if FIBER_NATIVE_KERNEL
+        var flagsError = NativeNameiPolicy.RenameFlags(flags);
+        if (flagsError != 0) return flagsError;
+#else
         var supportedFlags = LinuxConstants.RENAME_NOREPLACE | LinuxConstants.RENAME_EXCHANGE;
         if ((flags & ~supportedFlags) != 0)
             return -(int)Errno.EINVAL;
         if ((flags & LinuxConstants.RENAME_NOREPLACE) != 0 && (flags & LinuxConstants.RENAME_EXCHANGE) != 0)
             return -(int)Errno.EINVAL;
+#endif
 
         PathLocation? oldStart = null;
         if (oldDirFd != -100 && !oldPath.IsAbsolute)
         {
             var f = sm.GetFD(oldDirFd);
+#if FIBER_NATIVE_KERNEL
+            var fdPolicy = NativeNameiPolicy.DirFd(oldDirFd, oldPath.IsAbsolute, f != null, true, false);
+            if (fdPolicy < 0) return fdPolicy;
+#else
             if (f == null) return -(int)Errno.EBADF;
-            oldStart = f.LivePath;
+#endif
+            oldStart = f!.LivePath;
         }
 
         PathLocation? newStart = null;
         if (newDirFd != -100 && !newPath.IsAbsolute)
         {
             var f = sm.GetFD(newDirFd);
+#if FIBER_NATIVE_KERNEL
+            var fdPolicy = NativeNameiPolicy.DirFd(newDirFd, newPath.IsAbsolute, f != null, true, false);
+            if (fdPolicy < 0) return fdPolicy;
+#else
             if (f == null) return -(int)Errno.EBADF;
-            newStart = f.LivePath;
+#endif
+            newStart = f!.LivePath;
         }
 
         var (oldParentLoc, oldName, oldErr) = sm.PathWalker.PathWalkForCreate(oldPath.UnsafeBuffer, oldPath.Length, oldStart);
@@ -1412,6 +1524,12 @@ LocResolvedUtimens64:
         if (!oldLoc.IsValid || oldLoc.Dentry?.Inode == null)
             return -(int)Errno.ENOENT;
 
+#if FIBER_NATIVE_KERNEL
+        var topologyError = NativeNameiPolicy.RenameTopology(ReferenceEquals(oldParentLoc.Mount, newParentLoc.Mount),
+            oldParentLoc.Mount?.IsReadOnly == true || newParentLoc.Mount?.IsReadOnly == true,
+            ReferenceEquals(oldParentLoc.Mount, oldLoc.Mount));
+        if (topologyError != 0) return topologyError;
+#else
         if (!ReferenceEquals(oldParentLoc.Mount, newParentLoc.Mount))
             return -(int)Errno.EXDEV;
         if ((oldParentLoc.Mount != null && oldParentLoc.Mount.IsReadOnly) ||
@@ -1419,6 +1537,7 @@ LocResolvedUtimens64:
             return -(int)Errno.EROFS;
         if (!ReferenceEquals(oldParentLoc.Mount, oldLoc.Mount))
             return -(int)Errno.EBUSY;
+#endif
 
         var targetLoc = newStart.HasValue
             ? sm.PathWalker.PathWalk(newPath.UnsafeBuffer, newPath.Length, newStart.Value, LookupFlags.None)
@@ -1428,6 +1547,13 @@ LocResolvedUtimens64:
         var replacedTargetDentry = targetExists ? targetLoc.Dentry : null;
         var movedInode = oldLoc.Dentry!.Inode;
         var moveCookie = InotifyEvents.NextCookie();
+#if FIBER_NATIVE_KERNEL
+        var targetPolicy = NativeNameiPolicy.RenameTarget(targetExists, ReferenceEquals(newParentLoc.Mount, targetLoc.Mount),
+            ReferenceEquals(oldLoc.Mount, targetLoc.Mount) &&
+            (ReferenceEquals(oldLoc.Dentry, targetLoc.Dentry) || ReferenceEquals(oldLoc.Dentry!.Inode, targetLoc.Dentry?.Inode)));
+        if (targetPolicy < 0) return targetPolicy;
+        if (targetPolicy > 0) return 0;
+#else
         if (targetExists && !ReferenceEquals(newParentLoc.Mount, targetLoc.Mount))
             return -(int)Errno.EBUSY;
         if (targetExists &&
@@ -1435,12 +1561,19 @@ LocResolvedUtimens64:
             (ReferenceEquals(oldLoc.Dentry, targetLoc.Dentry) ||
              ReferenceEquals(oldLoc.Dentry!.Inode, targetLoc.Dentry!.Inode)))
             return 0;
+#endif
 
         var sourceInode = oldLoc.Dentry!.Inode!;
         var sourceIsDirectory = sourceInode.Type == InodeType.Directory;
         var movedAcrossParents = !ReferenceEquals(oldParentLoc.Dentry!.Inode, newParentLoc.Dentry!.Inode);
+#if FIBER_NATIVE_KERNEL
+        var descendantError = NativeNameiPolicy.RenameDescendant(sourceIsDirectory,
+            sourceIsDirectory && IsRenameTargetWithinSource(sourceInode, newParentLoc.Dentry));
+        if (descendantError != 0) return descendantError;
+#else
         if (sourceIsDirectory && IsRenameTargetWithinSource(sourceInode, newParentLoc.Dentry))
             return -(int)Errno.EINVAL;
+#endif
 
         if (sm.CurrentTask?.Process != null)
         {
@@ -1464,9 +1597,14 @@ LocResolvedUtimens64:
                 return -(int)Errno.EPERM;
         }
 
+#if FIBER_NATIVE_KERNEL
+        var replaceError = NativeNameiPolicy.RenameNoReplace(flags, targetExists);
+        if (replaceError != 0) return replaceError;
+#else
         if ((flags & LinuxConstants.RENAME_NOREPLACE) != 0)
             if (targetExists)
                 return -(int)Errno.EEXIST;
+#endif
 
 #if FIBER_NATIVE_KERNEL
         using var rename = oldLoc.Dentry.TryReserveRename(replacedTargetDentry);
@@ -1977,9 +2115,15 @@ LocResolvedUtimens64:
         if (targetLookup.HasError) return targetLookup.ErrorCode;
         var targetLoc = targetLookup.Path;
         if (!targetLoc.IsValid || targetLoc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
+#if FIBER_NATIVE_KERNEL
+        var removalPolicy = NativeNameiPolicy.Remove(false, targetLoc.Dentry.Inode.Type == InodeType.Directory,
+            ReferenceEquals(parentLoc.Mount, targetLoc.Mount), parentLoc.Mount?.IsReadOnly == true, false);
+        if (removalPolicy != 0) return removalPolicy;
+#else
         if (targetLoc.Dentry.Inode.Type == InodeType.Directory) return -(int)Errno.EISDIR;
         if (!ReferenceEquals(parentLoc.Mount, targetLoc.Mount)) return -(int)Errno.EBUSY;
         if (parentLoc.Mount != null && parentLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
+#endif
         var removedFileInode = targetLoc.Dentry.Inode;
         var task = engine.Owner as FiberTask;
         if (task?.Process != null)
@@ -2519,7 +2663,12 @@ LocResolvedUtimens64:
 
         var (parentLoc, name, err) = PathWalker.PathWalkForCreate(linkpath.UnsafeBuffer, linkpath.Length);
         if (err != 0) return err;
+#if FIBER_NATIVE_KERNEL
+        var createPolicy = NativeNameiPolicy.ReadOnly(parentLoc.Mount?.IsReadOnly == true);
+        if (createPolicy != 0) return createPolicy;
+#else
         if (parentLoc.Mount != null && parentLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
+#endif
 
         var dentry = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
@@ -2640,14 +2789,25 @@ LocResolvedUtimens64:
         if (dirfd != -100 && !linkpath.IsAbsolute)
         {
             var fdir = GetFD(dirfd);
+#if FIBER_NATIVE_KERNEL
+            var fdPolicy = NativeNameiPolicy.DirFd(dirfd, linkpath.IsAbsolute, fdir != null,
+                fdir?.OpenedInode?.Type == InodeType.Directory, true);
+            if (fdPolicy < 0) return fdPolicy;
+#else
             if (fdir == null) return -(int)Errno.EBADF;
             if (fdir.OpenedInode?.Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
-            startAt = fdir.LivePath;
+#endif
+            startAt = fdir!.LivePath;
         }
 
         var (parentLoc, name, err) = PathWalker.PathWalkForCreate(linkpath.UnsafeBuffer, linkpath.Length, startAt);
         if (err != 0) return err;
+#if FIBER_NATIVE_KERNEL
+        var createPolicy = NativeNameiPolicy.ReadOnly(parentLoc.Mount?.IsReadOnly == true);
+        if (createPolicy != 0) return createPolicy;
+#else
         if (parentLoc.Mount != null && parentLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
+#endif
 
         var dentry2 = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
@@ -2844,7 +3004,9 @@ LocResolvedUtimens64:
         if (mount == Root.Mount) return -22; // EINVAL
 #endif
 
+#if !FIBER_NATIVE_KERNEL
         const uint MNT_FORCE = 1;
+#endif
         const uint MNT_DETACH = 2;
 
         var targetPath = GetAbsolutePath(targetLoc);

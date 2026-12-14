@@ -165,9 +165,9 @@ public partial class PathWalker
     ///     Lookup for create operations using a raw byte path and explicit starting point.
     /// </summary>
     public (PathLocation parent, FsName name, int error) PathWalkForCreate(byte[] pathBytes, int pathLength,
-        PathLocation? startAt)
+        PathLocation? startAt, LookupFlags extraFlags = LookupFlags.None)
     {
-        return PrepareCreate(pathBytes, pathLength, startAt);
+        return PrepareCreate(pathBytes, pathLength, startAt, extraFlags);
     }
 
     /// <summary>
@@ -604,7 +604,7 @@ public partial class PathWalker
     ///     Returns the parent directory and the raw name to create.
     /// </summary>
     public (PathLocation parent, FsName name, int error) PrepareCreate(byte[] pathBytes, int pathLength,
-        PathLocation? startAt = null)
+        PathLocation? startAt = null, LookupFlags extraFlags = LookupFlags.None)
     {
         if (pathBytes == null || pathLength <= 0)
             return (PathLocation.None, FsName.Empty, -(int)Errno.ENOENT);
@@ -647,7 +647,7 @@ public partial class PathWalker
         };
 
         var parentLookup = PathWalkState(parentBytes.Item1, parentBytes.Item2, startAt,
-            LookupFlags.FollowSymlink | LookupFlags.Directory);
+            LookupFlags.FollowSymlink | LookupFlags.Directory | extraFlags);
 
         if (parentLookup.HasError)
             return (PathLocation.None, FsName.FromBytes(nameSpan), parentLookup.ErrorCode);

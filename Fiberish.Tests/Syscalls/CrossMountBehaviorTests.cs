@@ -387,6 +387,40 @@ public class CrossMountBehaviorTests
         Assert.Equal(-(int)Errno.EXDEV, nd.ErrorCode);
     }
 
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public async Task OpenAt2ResolveConstraintsApplyToExistingAndCreatePaths()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x10000);
+        env.MapUserPage(0x11000);
+        env.CreateDirectory("/dir");
+        env.CreateSymlink("/link", "/dir");
+        env.CreateSymlink("/dangling", "/dir/new");
+        var how = new byte[24];
+        void WriteHow(ulong flags, ulong mode, ulong resolve)
+        {
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(how.AsSpan(0, 8), flags);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(how.AsSpan(8, 8), mode);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(how.AsSpan(16, 8), resolve);
+            Assert.True(env.Engine.CopyToUser(0x11000, how));
+        }
+        env.WriteCString(0x10000, "/mnt/new");
+        WriteHow((ulong)FileFlags.O_CREAT, 0x180, 1);
+        Assert.Equal(-(int)Errno.EXDEV, await env.Call("SysOpenAt2", LinuxConstants.AT_FDCWD, 0x10000, 0x11000, 24));
+        env.WriteCString(0x10000, "/link/new");
+        WriteHow((ulong)FileFlags.O_CREAT, 0x180, 4);
+        Assert.Equal(-(int)Errno.ELOOP, await env.Call("SysOpenAt2", LinuxConstants.AT_FDCWD, 0x10000, 0x11000, 24));
+        env.WriteCString(0x10000, "/dangling");
+        Assert.Equal(-(int)Errno.ELOOP, await env.Call("SysOpenAt2", LinuxConstants.AT_FDCWD, 0x10000, 0x11000, 24));
+        WriteHow(0, 0, 0x40);
+        Assert.Equal(-(int)Errno.EINVAL, await env.Call("SysOpenAt2", LinuxConstants.AT_FDCWD, 0x10000, 0x11000, 24));
+        WriteHow(0, 0, 8);
+        Assert.Equal(-(int)Errno.EOPNOTSUPP, await env.Call("SysOpenAt2", LinuxConstants.AT_FDCWD, 0x10000, 0x11000, 24));
+        Assert.False(env.SyscallManager.PathWalkWithFlags("/dir/new", LookupFlags.None).IsValid);
+    }
+#endif
+
     private sealed class TestEnv : IDisposable
     {
         private uint _nextUserPageAddr = 0x40000;
