@@ -24,12 +24,16 @@ See the [migration plan](native-rust-roadmap.md) for the remaining ownership cha
 | [signal](../Fiberish.Kernel/src/signal.rs) | Dispositions, pending queues, masks, delivery and signalfd selection | Guest frames, ptrace, signal delivery and task wake |
 | [vcpu](../Fiberish.Kernel/src/vcpu.rs) | Direct AArch64 SVC dispatch, identity results and private futex operations | Slice admission, handle lifetimes, scheduler handoff and fallback |
 | [futex](../Fiberish.Kernel/src/futex.rs) | Private/shared keyed buckets, tickets, same-slice park and resume, masked wake, two-key operations and completion FIFOs | Guest memory access, PI owner coordination, timers, delivery of wake callbacks |
-| [vma](../Fiberish.Kernel/src/vma.rs) | Range metadata, index and generation, coverage, gap selection, edit preflight, partial unmap and subrange copies | File bindings and attachments, edit commits, merging, page faults, backing pages, COW and JIT invalidation |
-| [mount](../Fiberish.Kernel/src/mount.rs) | Namespace membership, insertion order and lookup by parent mount and dentry identity | Namespace lock, managed roots, mount attachment, references and notifications |
-| [dcache](../Fiberish.Kernel/src/dcache.rs) | Exact-byte child index, dentry identity, reference counts, hash state, mount pins and rename exclusion | Superblock and directory gates, object roots, LRU, inode binding and alias lists |
-| [inode](../Fiberish.Kernel/src/inode.rs) | Total and typed references, link counts, finalization and eviction eligibility | Concrete inode numbers, driver callbacks, cache objects and tracing |
-| [dac](../Fiberish.Kernel/src/dac.rs) | Creation mode, DAC lookup, chmod/chown and sticky directory checks | Inode attributes, supplementary group membership and path resolution |
-| [fd](../Fiberish.Kernel/src/fd.rs) | FD allocation, reservations, duplication, replacement, CLOEXEC, fork and range close | File description lifetime, Binder slot identity, final close and driver calls |
+| [vma](../Fiberish.Kernel/src/vma.rs) and [edit plans](../Fiberish.Kernel/src/vma/) | Ordered regions, gap search, mapping generation, split/merge, permission and advice transactions, fork, growth, fault and COW decisions, pin plans, sparse page transfers, writeback windows | Host attachments, engine rendezvous, page acquisition, copying bytes, PTE and JIT effects |
+| [mm_syscall](../Fiberish.Kernel/src/mm_syscall.rs) | Mapping arguments, protection, alignment, limit and remap checks | ABI decoding, resource queries and syscall sequencing |
+| [mm_object](../Fiberish.Kernel/src/mm_object.rs), [owner_pages](../Fiberish.Kernel/src/owner_pages.rs), [page_index](../Fiberish.Kernel/src/page_index.rs) | Anonymous object lineage, object references, resident slots, dirty state, sparse and dense PTE directories | Payload roots, backing driver calls and binding lifetime |
+| [pages](../Fiberish.Kernel/src/pages.rs), [page_cache](../Fiberish.Kernel/src/page_cache.rs), [pressure](../Fiberish.Kernel/src/pressure.rs) | Backing page segments, physical reference counters, inode page directory, reclaim and host lock policy | Host memory, file mappings, physical page handoff, driver I/O and OS locking |
+| [coherence](../Fiberish.Kernel/src/coherence.rs) | Deferred remaps, invalidation batches, write protection and address space registration | Engine references, cache reset and TLB actions |
+| [mount](../Fiberish.Kernel/src/mount.rs), [superblock](../Fiberish.Kernel/src/superblock.rs) | Namespace lookup and ordering, mount holds, superblock lifetime and inode membership | Namespace gate, driver roots and release callbacks |
+| [dcache](../Fiberish.Kernel/src/dcache.rs), [inode](../Fiberish.Kernel/src/inode.rs) | Byte keys, IDs, hash state, LRU, aliases, binding reservations, rename and mount exclusion, typed references, mapped address spaces and eviction decisions | Driver inode numbers, directory gates, object roots, notifications and tracing |
+| [path](../Fiberish.Kernel/src/path.rs), [namei](../Fiberish.Kernel/src/namei.rs), [dac](../Fiberish.Kernel/src/dac.rs) | Component walk, link expansion, mount traversal, dirfd, creation, link, rename, unlink and permission checks | Driver lookup, mutation, credentials and delivery of walk results |
+| [fd](../Fiberish.Kernel/src/fd.rs), [file](../Fiberish.Kernel/src/file.rs), [notifier](../Fiberish.Kernel/src/notifier.rs) | Descriptor allocation and replacement, CLOEXEC, fork, range close, file references, flags, seek, offset arithmetic, leases and last-close notification barriers | Binder identity, async I/O, final driver close and signal delivery |
+| [restore_mm](../Fiberish.Kernel/src/restore_mm.rs), [restore_vfs](../Fiberish.Kernel/src/restore_vfs.rs) | Snapshot validation, reconstruction order, page and open description identities | Serialization, rebuilding driver objects and replaying page data |
 | [file_lock](../Fiberish.Kernel/src/file_lock.rs) | POSIX and OFD range conflicts, split/merge and flock | Owner references, cross-inode wait graph and wake callbacks |
 | [pipe](../Fiberish.Kernel/src/pipe.rs) | Ring storage, atomic writes, packets, splice and readiness | Endpoint lifecycle, Guest buffer transfers, wait registration |
 | [epoll](../Fiberish.Kernel/src/epoll.rs) | Interest masks, edges, one-shot state and ready queue rotation | Driver polling, listener subscriptions and wait dispatch |
@@ -181,32 +185,40 @@ gate. The lock order is superblock, directory index, Rust object state.
 A rename reserves its resolved source and existing target before invoking
 a driver. Pinning a reserved dentry fails, and a pinned dentry rejects a
 reservation. No mutex is held across the driver call or a FUSE await.
-This exclusion covers those objects only. The host still resolves paths,
-handles aliases and invalidates names, including previously absent targets.
+The reservation covers resolved operands. An absent name has no dentry
+to reserve. Recheck directory state after a blocking driver call.
 
-The inode state validates total and per-kind reference changes together.
-The last link and last reference permit one finalization. The driver runs
-outside the state mutex. Eviction of an unlinked inode waits until that
-callback returns. Scalar transitions do not serialize alias-list edits.
+The path controller copies byte paths, requests driver effects one at a
+time and consumes the results before advancing. Native `openat2` enforces
+`NO_XDEV`, `NO_MAGICLINKS` and `NO_SYMLINKS` during both normal lookup
+and parent lookup for creation. `BENEATH`, `IN_ROOT` and `CACHED` return
+`EOPNOTSUPP` until their semantics are implemented. Unknown bits return
+`EINVAL`. A concrete filesystem retains its own inode numbers and content.
 
-The VMA handle and ordered index share the same Rust allocation. A partial
-unmap computes the retained ranges, file offsets, backing page indices and
-zero bounds together. Protection and advice changes copy both sibling
-subranges before shortening the original. C# still maintains file, mapping
-and anonymous backing references, updates reverse mappings and synchronizes
-the JIT. Individual fields are atomic. A complete edit still requires
-exclusive access to the address space.
+A superblock can start a new reference epoch after the previous mount
+has released it. Binding a positive dentry stages its transition before
+the adapter updates alias roots. Failed operations cancel the reservation.
+The final unlinked inode release selects one finalizer. The close barrier
+joins the open description and all dependent mappings before emitting the
+close notification.
 
-Before unmap, protection or advice edits, Rust checks the ordered window,
-page-index bounds, file-offset arithmetic and additional VMA capacity.
-An unrepresentable split returns ENOMEM on Native before host references
-or reverse mappings change. Even fully removed ranges need a valid end
-index to walk old backing pages. Index and attached range changes advance
-the address-space mapping generation. A worker's unpublished zero page
-is discarded if the generation changes before installation, including
-a protection change that restores the original permissions. Unrelated
-edits can conservatively invalidate reservations too. Code-cache and
-write-protection sequences continue to track their own invalidations.
+The ordered VMA index and managed handles share Rust ranges. Rust prepares
+detached fragments and validates the whole affected window, backing page
+indices, offsets and capacity. The adapter retains driver objects and
+reserves root storage before publication. A stale edit cannot publish over
+a newer generation. A single successful edit advances the mapping
+generation once. Engine exclusion is still required across the host effects.
+An edit does not roll back an external write already issued to a driver.
+
+Fault planning separates access checks from the choice of zero, shared,
+private or copied backing. An unpublished zero page has a reservation
+ticket and generation. Changing permissions and restoring them still
+invalidates the ticket. Remap preflights the union of resident private
+pages and installed translations, including private pages without a PTE.
+A fallback translation holds its old host page generation until the new
+binding takes over. Dirty file windows use an exclusive virtual end and
+an inclusive last backing page. Code-cache and write-protection sequences
+are independent of the mapping generation.
 
 ## Resident worker lifetime
 

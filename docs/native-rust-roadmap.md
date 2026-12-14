@@ -11,7 +11,7 @@ decisions. Browser keeps its managed implementation during this migration.
 
 Each row can proceed in parallel across columns. Require the previous row's
 interfaces and lifetime tests before allowing a worker to mutate the newly
-migrated state directly. Batch 1 is complete. Batch 2 is in progress.
+migrated state directly. The three columns advance independently. See the ownership audit below.
 
 | Batch | Scheduling | Generic VFS | Memory management |
 | --- | --- | --- | --- |
@@ -21,20 +21,26 @@ migrated state directly. Batch 1 is complete. Batch 2 is in progress.
 | 4 | Route asynchronous driver and pager completions to Rust by request ID, with cancellation and exactly-once delivery | Own open file descriptions, offsets, generic I/O, descriptor lifetime, locks, poll and final close. Route concrete operations to C# | Own shared backing, page cache, dirty tracking and writeback. Handle fork, COW, file faults and truncation with VFS backing IDs |
 | 5 | Quiesce queues and replay pending work across signal, exit, exec and checkpoint boundaries | Finish VFS syscall translation and checkpoint reconstruction, remove duplicate Native host policy | Finish memory syscall translation, JIT invalidation coordination, accounting and checkpoint reconstruction. Remove duplicate Native host state |
 
-## Batch 2 progress
+## Ownership audit
 
 - **Scheduling** — Resident workers can claim one additional ordinary
   AArch64 task per lane from a generation-checked, owner-approved prefix.
   Global admission, per-slice host callbacks and the cohort join remain.
-- **VFS** — Dentry IDs, mount pins, hash state, references, inode link
-  counts and lifecycle decisions are in Rust. Resolved rename operands
-  exclude new pins during driver calls. Remaining work includes alias and
-  negative-entry lifetime, name invalidation, absent-target rename races
-  and generic path traversal. Driver inode numbers stay with the filesystem.
-- **Memory** — Rust validates multi-VMA unmap, protection and advice edits,
-  tracks mapping changes and invalidates stale prepared fault pages.
-  The next step is an edit plan for growth, merge and remap with a single
-  publication point and rollback of host attachment changes on failure.
+- **VFS** — The Native path controller, namespace, dentry and inode
+  lifetime, superblock index, open descriptions, file notifications and
+  checkpoint plans now use Rust. Audit concurrent descriptor reuse, shared
+  offsets, nested epoll and deadlock graphs, multi-step mutations, directory
+  iteration and generic transfer loops before closing this column.
+- **Memory** — Mapping transactions, sparse transfers, fault and COW
+  decisions, pin plans, page directories, backing holds, pressure policy
+  and checkpoint plans now use Rust. Audit residual physical page ownership,
+  alias lifetime, async pager completion, object attachment and memory
+  syscall sequencing. The C++ MMU still installs translations and handles
+  hardware-facing invalidations.
+
+The [module table](native-rust-kernel.md#ownership) describes the Native
+boundary. Managed fallback code under the Browser configuration does not
+participate in Native execution.
 
 ## Interface and completion criteria
 
