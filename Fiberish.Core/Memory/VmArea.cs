@@ -28,7 +28,28 @@ public enum MapFlags
 public class VmArea
 {
 #if FIBER_NATIVE_KERNEL
-    internal NativeRangeHandle Range { get; } = new();
+    internal NativeRangeHandle Range { get; }
+    public VmArea() => Range = new();
+    internal VmArea(nint range, VmArea source)
+    {
+        if (range == 0) throw new InvalidOperationException("Missing native VMA fragment.");
+        Range = new NativeRangeHandle(range);
+        Name = source.Name;
+        AnonymousName = source.AnonymousName;
+        VmMapping = source.VmMapping;
+        VmAnonVma = source.VmAnonVma;
+        VmMapping?.AddRef();
+        try
+        {
+            VmAnonVma?.AddRef();
+            FileMapping = source.FileMapping?.AddRef();
+        }
+        catch
+        {
+            VmMapping?.Release();
+            throw;
+        }
+    }
     public ulong Start
     {
         get => NativeRangeHandle.fk_area_start(Range);
@@ -50,32 +71,8 @@ public class VmArea
         Perms, Flags, Offset, VmPgoff, DontFork, IsDeviceStaging, WipeOnFork,
         LockOnFault, GrowDownLimit, GrowDownGuardGap, SyntheticZeroStart, SyntheticZeroEnd
     }
-    internal enum UnmapOperation : uint { Head, Tail, Middle }
     private ulong GetMetadata(Metadata field) => NativeRangeHandle.fk_area_get(Range, (uint)field);
     private void SetMetadata(Metadata field, ulong value) => NativeRangeHandle.fk_area_set(Range, (uint)field, value);
-    internal void UnmapPart(VmArea sibling, ulong start, ulong end, UnmapOperation operation)
-    {
-        var result = NativeRangeHandle.fk_area_unmap_part(Range, sibling.Range, start, end,
-            File != null ? 1 : 0, LinuxConstants.PageSize, (uint)operation);
-        if (result == -2) throw new OverflowException();
-        if (result != 0) throw new InvalidOperationException("Invalid VMA unmap transition.");
-    }
-    internal VmArea CreateSplitSibling(ulong start, ulong end, VmaFileMapping? fileMapping)
-    {
-        var sibling = new VmArea();
-        var result = NativeRangeHandle.fk_area_copy_subrange(Range, sibling.Range, start, end,
-            File != null ? 1 : 0, LinuxConstants.PageSize);
-        if (result == -2) throw new OverflowException();
-        if (result != 0) throw new InvalidOperationException("Invalid VMA split transition.");
-        sibling.FileMapping = fileMapping;
-        sibling.Name = Name;
-        sibling.AnonymousName = AnonymousName;
-        sibling.VmMapping = VmMapping;
-        sibling.VmAnonVma = VmAnonVma;
-        sibling.VmAnonVma?.AddRef();
-        VmMapping?.AddRef();
-        return sibling;
-    }
     public Protection Perms { get => (Protection)GetMetadata(Metadata.Perms); set => SetMetadata(Metadata.Perms, (ulong)value); }
     public MapFlags Flags { get => (MapFlags)GetMetadata(Metadata.Flags); set => SetMetadata(Metadata.Flags, (ulong)value); }
 #else

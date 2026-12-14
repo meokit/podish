@@ -1,6 +1,7 @@
 //! Address-ordered VMA index. The VM owner serializes edits (including
 //! multi-step splits) with guest execution. Handles and index slots share
 //! ranges, including during partial trims, without retaining any CLR pointer.
+mod edit;
 mod fault;
 mod growth;
 mod mapping;
@@ -29,9 +30,6 @@ const PGOFF: usize = 3;
 const ZERO_START: usize = 10;
 const ZERO_END: usize = 11;
 const METADATA_COUNT: usize = 12;
-const UNMAP_HEAD: u32 = 0;
-const UNMAP_TAIL: u32 = 1;
-const UNMAP_MIDDLE: u32 = 2;
 
 #[derive(Default)]
 pub struct Range {
@@ -104,6 +102,9 @@ impl Range {
         self.metadata[field].load(Ordering::Acquire)
     }
     fn changed(&self) {
+        self.changed_except(None);
+    }
+    fn changed_except(&self, skip: Option<&Arc<AtomicU64>>) {
         let registrations = self.registrations.lock().unwrap();
         for entry in registrations
             .first
@@ -111,7 +112,9 @@ impl Range {
             .chain(registrations.others.iter())
         {
             if let Some(generation) = entry.generation.upgrade() {
-                generation.fetch_add(1, Ordering::Release);
+                if skip.is_none_or(|other| !Arc::ptr_eq(other, &generation)) {
+                    generation.fetch_add(1, Ordering::Release);
+                }
             }
         }
     }
@@ -193,116 +196,6 @@ pub extern "C" fn fk_area_trim_zero(area: &Range) {
     fk_area_set(area, ZERO_END as u32, zero_end);
 }
 
-// Copy from the original range before either end is trimmed.
-#[no_mangle]
-pub extern "C" fn fk_area_copy_subrange(
-    area: &Range,
-    sibling: &Range,
-    start: u64,
-    end: u64,
-    file_backed: i32,
-    page_size: u64,
-) -> i32 {
-    if std::ptr::eq(area, sibling)
-        || start < area.start()
-        || end > area.end()
-        || start >= end
-        || page_size == 0
-    {
-        return -1;
-    }
-    let diff = start - area.start();
-    let Some(page) = fk_area_get(area, PGOFF as u32).checked_add(diff / page_size) else {
-        return -2;
-    };
-    if page > u32::MAX as u64 {
-        return -2;
-    }
-    for i in 0..METADATA_COUNT {
-        fk_area_set(sibling, i as u32, fk_area_get(area, i as u32));
-    }
-    fk_area_set_start(sibling, start);
-    fk_area_set_end(sibling, end);
-    let offset = if file_backed != 0 {
-        fk_area_get(area, OFFSET as u32).wrapping_add(diff)
-    } else {
-        0
-    };
-    fk_area_set(sibling, OFFSET as u32, offset);
-    fk_area_set(sibling, PGOFF as u32, page);
-    fk_area_trim_zero(sibling);
-    0
-}
-
-// The owner serializes this transition with index edits and guest execution.
-// 0 removes the head, 1 removes the tail, 2 removes the middle and fills
-// `sibling`. A failed page-index calculation leaves both ranges untouched.
-#[no_mangle]
-pub extern "C" fn fk_area_unmap_part(
-    area: &Range,
-    sibling: &Range,
-    remove_start: u64,
-    remove_end: u64,
-    file_backed: i32,
-    page_size: u64,
-    operation: u32,
-) -> i32 {
-    let (start, end) = (area.start(), area.end());
-    let valid = match operation {
-        UNMAP_HEAD => remove_start <= start && start < remove_end && remove_end < end,
-        UNMAP_TAIL => start < remove_start && remove_start < end && remove_end >= end,
-        UNMAP_MIDDLE => {
-            start < remove_start
-                && remove_start < remove_end
-                && remove_end < end
-                && !std::ptr::eq(area, sibling)
-        }
-        _ => false,
-    };
-    if !valid || page_size == 0 {
-        return -1;
-    }
-    let mut metadata = [0; METADATA_COUNT];
-    for (i, value) in metadata.iter_mut().enumerate() {
-        *value = fk_area_get(area, i as u32);
-    }
-    if operation != UNMAP_TAIL {
-        let diff = remove_end - start;
-        let Some(page) = metadata[PGOFF].checked_add(diff / page_size) else {
-            return -2;
-        };
-        if page > u32::MAX as u64 {
-            return -2;
-        }
-        let offset = if file_backed != 0 {
-            metadata[OFFSET].wrapping_add(diff)
-        } else if operation == UNMAP_MIDDLE {
-            0
-        } else {
-            metadata[OFFSET]
-        };
-        if operation == UNMAP_MIDDLE {
-            for (i, value) in metadata.iter().enumerate() {
-                fk_area_set(sibling, i as u32, *value);
-            }
-            fk_area_set_start(sibling, remove_end);
-            fk_area_set_end(sibling, end);
-            fk_area_set(sibling, OFFSET as u32, offset);
-            fk_area_set(sibling, PGOFF as u32, page);
-            fk_area_trim_zero(sibling);
-        } else {
-            fk_area_set_start(area, remove_end);
-            fk_area_set(area, OFFSET as u32, offset);
-            fk_area_set(area, PGOFF as u32, page);
-        }
-    }
-    if operation != UNMAP_HEAD {
-        fk_area_set_end(area, remove_start);
-    }
-    fk_area_trim_zero(area);
-    0
-}
-
 // Preflight one edit before the adapter changes references or attachments.
 // kind 0 removes the overlap; kind 1 retains it as a separate metadata slice.
 // The return value is the number of additional VMAs, or a negative error.
@@ -372,43 +265,6 @@ impl Drop for Index {
         }
     }
 }
-// Only the first and last overlaps can advance a file offset. The host
-// passes their backing kinds alongside its root window. All range checks
-// and map-count accounting use one read of the ordered index.
-#[no_mangle]
-pub extern "C" fn fk_vm_can_edit(
-    index: &Index,
-    start: u64,
-    end: u64,
-    page_size: u64,
-    first: i32,
-    after: i32,
-    max_maps: i32,
-    kind: u32,
-    file_edges: u32,
-) -> i32 {
-    let entries = index.entries.read().unwrap();
-    if first < 0 || after <= first || after as usize > entries.len() {
-        return 0;
-    }
-    let (first, after) = (first as usize, after as usize);
-    if (first > 0 && entries[first - 1].end() > start)
-        || (after < entries.len() && entries[after].start() < end)
-    {
-        return 0;
-    }
-    let mut extra = 0;
-    for i in first..after {
-        let file = (i == first && file_edges & 1 != 0) || (i + 1 == after && file_edges & 2 != 0);
-        let planned = plan_edit(&entries[i], start, end, i32::from(file), page_size, kind);
-        if planned < 0 {
-            return 0;
-        }
-        extra += planned as usize;
-    }
-    i32::from(extra == 0 || entries.len() + extra <= max_maps.max(0) as usize)
-}
-
 #[no_mangle]
 pub extern "C" fn fk_vm_generation(index: &Index) -> u64 {
     index.generation.load(Ordering::Acquire)
@@ -613,194 +469,6 @@ mod tests {
         assert_eq!(fk_vm_generation(&first), a);
     }
 
-    #[test]
-    fn edit_window_validates_both_edges_and_map_limit() {
-        let index = Index::default();
-        let mut areas = Vec::new();
-        for i in 0..3 {
-            let area = Arc::new(Range::default());
-            fk_area_set_start(&area, i * 8192);
-            fk_area_set_end(&area, (i + 1) * 8192);
-            unsafe { fk_vm_put(&index, i as usize, Arc::as_ptr(&area), 0) };
-            areas.push(area);
-        }
-        let plan = |after, limit, files| {
-            fk_vm_can_edit(&index, 4096, 20480, 4096, 0, after, limit, 1, files)
-        };
-        let (mut first, mut last) = (0, 0);
-        assert_eq!(
-            fk_vm_contiguous_window(&index, 4096, 20480, &mut first, &mut last),
-            1
-        );
-        assert_eq!((first, last), (0, 3));
-        assert_eq!(plan(3, 5, 3), 1);
-        assert_eq!(plan(2, 5, 3), 0);
-        assert_eq!(plan(3, 4, 3), 0);
-        fk_area_set(&areas[2], OFFSET as u32, i64::MAX as u64);
-        assert_eq!(plan(3, 5, 2), 0);
-        assert_eq!(plan(3, 5, 1), 1);
-        fk_area_set(&areas[1], PGOFF as u32, u32::MAX as u64);
-        assert_eq!(plan(3, 5, 1), 0);
-    }
-
-    #[test]
-    fn edit_planning_counts_splits_and_rejects_overflow_without_mutation() {
-        let area = Range::default();
-        fk_area_set_start(&area, 4096);
-        fk_area_set_end(&area, 5 * 4096);
-        fk_area_set(&area, PGOFF as u32, 7);
-        assert_eq!(plan_edit(&area, 2 * 4096, 3 * 4096, 1, 4096, 0), 1);
-        assert_eq!(plan_edit(&area, 2 * 4096, 3 * 4096, 1, 4096, 1), 2);
-        assert_eq!(plan_edit(&area, 0, 2 * 4096, 1, 4096, 1), 1);
-        fk_area_set(&area, PGOFF as u32, u32::MAX as u64 - 2);
-        assert_eq!(plan_edit(&area, 2 * 4096, 3 * 4096, 1, 4096, 0), -2);
-        assert_eq!(plan_edit(&area, 0, 5 * 4096, 1, 4096, 0), -2);
-        assert_eq!(plan_edit(&area, 2 * 4096, 5 * 4096, 1, 4096, 0), -2);
-        fk_area_set(&area, PGOFF as u32, 0);
-        fk_area_set(&area, OFFSET as u32, i64::MAX as u64 - 100);
-        assert_eq!(plan_edit(&area, 0, 2 * 4096, 1, 4096, 0), -2);
-        assert_eq!(plan_edit(&area, 0, 2 * 4096, 0, 4096, 0), 0);
-        assert_eq!((area.start(), area.end()), (4096, 5 * 4096));
-    }
-
-    #[test]
-    fn subrange_copy_offsets_and_page_limit() {
-        let source = Range::default();
-        let sibling = Range::default();
-        fk_area_set_start(&source, 4096);
-        fk_area_set_end(&source, 4 * 4096);
-        assert_eq!(
-            fk_area_copy_subrange(&source, &sibling, 4096, 5 * 4096, 1, 4096),
-            -1
-        );
-        assert_eq!(sibling.end(), 0);
-        fk_area_set(&source, OFFSET as u32, 8192);
-        fk_area_set(&source, PGOFF as u32, u32::MAX as u64 - 1);
-        fk_area_set(&source, ZERO_START as u32, 4096);
-        fk_area_set(&source, ZERO_END as u32, 4 * 4096);
-        assert_eq!(
-            fk_area_copy_subrange(&source, &sibling, 2 * 4096, 3 * 4096, 1, 4096),
-            0
-        );
-        assert_eq!(fk_area_get(&sibling, OFFSET as u32), 3 * 4096);
-        assert_eq!(fk_area_get(&sibling, PGOFF as u32), u32::MAX as u64);
-        assert_eq!(
-            (
-                fk_area_get(&sibling, ZERO_START as u32),
-                fk_area_get(&sibling, ZERO_END as u32)
-            ),
-            (2 * 4096, 3 * 4096)
-        );
-        assert_eq!(
-            fk_area_copy_subrange(&source, &sibling, 3 * 4096, 4 * 4096, 0, 4096),
-            -2
-        );
-        assert_eq!((sibling.start(), sibling.end()), (2 * 4096, 3 * 4096));
-        fk_area_set(&source, PGOFF as u32, 0);
-        assert_eq!(
-            fk_area_copy_subrange(&source, &sibling, 3 * 4096, 4 * 4096, 0, 4096),
-            0
-        );
-        assert_eq!(
-            (
-                fk_area_get(&sibling, OFFSET as u32),
-                fk_area_get(&sibling, PGOFF as u32)
-            ),
-            (0, 2)
-        );
-    }
-    #[test]
-    fn unmap_split_and_trims_preserve_metadata() {
-        let area = Range::default();
-        let sibling = Range::default();
-        fk_area_set_start(&area, 4096);
-        fk_area_set_end(&area, 8 * 4096);
-        for (field, value) in [
-            (0, 7),
-            (1, 2),
-            (2, 8192),
-            (3, 9),
-            (4, 1),
-            (8, 99),
-            (10, 5000),
-            (11, 7 * 4096),
-        ] {
-            fk_area_set(&area, field, value);
-        }
-        assert_eq!(
-            fk_area_unmap_part(&area, &sibling, 3 * 4096, 4 * 4096, 1, 4096, 2),
-            0
-        );
-        assert_eq!((area.start(), area.end()), (4096, 3 * 4096));
-        assert_eq!((sibling.start(), sibling.end()), (4 * 4096, 8 * 4096));
-        assert_eq!(
-            (fk_area_get(&sibling, 2), fk_area_get(&sibling, 3)),
-            (5 * 4096, 12)
-        );
-        assert_eq!(
-            (
-                fk_area_get(&sibling, 0),
-                fk_area_get(&sibling, 4),
-                fk_area_get(&sibling, 8)
-            ),
-            (7, 1, 99)
-        );
-        assert_eq!(
-            (fk_area_get(&area, 10), fk_area_get(&area, 11)),
-            (5000, 3 * 4096)
-        );
-        assert_eq!(
-            (fk_area_get(&sibling, 10), fk_area_get(&sibling, 11)),
-            (4 * 4096, 7 * 4096)
-        );
-        assert_eq!(
-            fk_area_unmap_part(&sibling, &sibling, 4 * 4096, 5 * 4096, 1, 4096, 0),
-            0
-        );
-        assert_eq!(
-            (
-                sibling.start(),
-                fk_area_get(&sibling, 2),
-                fk_area_get(&sibling, 3)
-            ),
-            (5 * 4096, 6 * 4096, 13)
-        );
-        assert_eq!(
-            fk_area_unmap_part(&sibling, &sibling, 6 * 4096, 9 * 4096, 1, 4096, 1),
-            0
-        );
-        assert_eq!(
-            (sibling.end(), fk_area_get(&sibling, 11)),
-            (6 * 4096, 6 * 4096)
-        );
-    }
-
-    #[test]
-    fn unmap_anonymous_and_page_index_overflow() {
-        let area = Range::default();
-        let sibling = Range::default();
-        fk_area_set_start(&area, 0);
-        fk_area_set_end(&area, 4 * 4096);
-        fk_area_set(&area, 2, 777);
-        fk_area_set(&area, 3, u32::MAX as u64);
-        assert_eq!(
-            fk_area_unmap_part(&area, &sibling, 4096, 2 * 4096, 0, 4096, 2),
-            -2
-        );
-        assert_eq!((area.start(), area.end(), sibling.end()), (0, 4 * 4096, 0));
-        fk_area_set(&area, 3, 0);
-        assert_eq!(
-            fk_area_unmap_part(&area, &sibling, 4096, 2 * 4096, 0, 4096, 2),
-            0
-        );
-        assert_eq!(fk_area_get(&sibling, 2), 0);
-        assert_eq!(fk_area_get(&area, 2), 777);
-        assert_eq!(
-            fk_area_unmap_part(&sibling, &sibling, 2 * 4096, 3 * 4096, 0, 4096, 0),
-            0
-        );
-        assert_eq!(fk_area_get(&sibling, 2), 0);
-    }
     #[test]
     fn metadata_and_synthetic_zero_trimming() {
         let area = Range::default();

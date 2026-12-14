@@ -9,6 +9,43 @@ namespace Fiberish.Tests.Memory;
 public class RmapTests
 {
 #if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void MultiMappingEditsPublishOneGenerationAndPreserveSurvivingOwners()
+    {
+        var runtime = new TestRuntimeFactory();
+        using var engine = runtime.CreateEngine();
+        var mm = runtime.CreateAddressSpace();
+        const ulong start = 0x5210_0000;
+        const ulong page = LinuxConstants.PageSize;
+        const MapFlags flags = MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous;
+        for (ulong i = 0; i < 2; i++)
+        {
+            var addr = start + i * 3 * page;
+            Assert.Equal(addr, mm.Mmap(addr, 3 * page, Protection.Read | Protection.Write,
+                flags, null, 0, "edits", engine));
+            for (ulong j = 0; j < 3; j++) Assert.True(mm.HandleFault(addr + j * page, true, engine));
+        }
+        var left = mm.FindVmArea(start)!;
+        var right = mm.FindVmArea(start + 3 * page)!;
+        var leftPage = left.VmAnonVma!.PeekPage(0);
+        var rightPage = right.VmAnonVma!.PeekPage(2);
+        var version = mm.MappingGeneration;
+        Assert.Equal(0, mm.Mprotect(start + page, 4 * page, Protection.Read, engine, out _));
+        Assert.Equal(++version, mm.MappingGeneration);
+        Assert.Same(left, mm.FindVmArea(start));
+        Assert.Same(right, mm.FindVmArea(start + 3 * page));
+        Assert.Equal(0, mm.Munmap(start + page, 4 * page, engine));
+        Assert.Equal(++version, mm.MappingGeneration);
+        Assert.Null(mm.FindVmArea(start + 2 * page));
+        var tail = mm.FindVmArea(start + 5 * page)!;
+        Assert.Equal(rightPage, tail.VmAnonVma!.PeekPage(2));
+        Assert.Contains(ResolveHits(runtime.MemoryContext.HostPages, leftPage),
+            hit => ReferenceEquals(hit.Vma, left));
+        Assert.Contains(ResolveHits(runtime.MemoryContext.HostPages, rightPage),
+            hit => ReferenceEquals(hit.Vma, tail));
+        mm.Clear(engine);
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]

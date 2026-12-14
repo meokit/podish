@@ -8,13 +8,12 @@ namespace Fiberish.Memory;
 internal sealed class NativeRangeHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
     [DllImport(NativeKernel.Library)] internal static extern int fk_area_copy(NativeRangeHandle area, NativeRangeHandle child, int fork);
+    internal NativeRangeHandle(nint range) : base(true) => SetHandle(range);
     internal NativeRangeHandle() : base(true) => SetHandle(fk_area_new());
     protected override bool ReleaseHandle() { fk_area_drop(handle); return true; }
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_area_get(NativeRangeHandle area, uint field);
     [DllImport(NativeKernel.Library)] internal static extern void fk_area_set(NativeRangeHandle area, uint field, ulong value);
     [DllImport(NativeKernel.Library)] internal static extern void fk_area_trim_zero(NativeRangeHandle area);
-    [DllImport(NativeKernel.Library)] internal static extern int fk_area_copy_subrange(NativeRangeHandle area, NativeRangeHandle sibling, ulong start, ulong end, int fileBacked, ulong pageSize);
-    [DllImport(NativeKernel.Library)] internal static extern int fk_area_unmap_part(NativeRangeHandle area, NativeRangeHandle sibling, ulong start, ulong end, int fileBacked, ulong pageSize, uint operation);
     [DllImport(NativeKernel.Library)] private static extern nint fk_area_new();
     [DllImport(NativeKernel.Library)] private static extern void fk_area_drop(nint area);
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_area_start(NativeRangeHandle area);
@@ -29,9 +28,6 @@ internal sealed class NativeVmaIndex : SafeHandleZeroOrMinusOneIsInvalid
     protected override bool ReleaseHandle() { fk_vm_drop(handle); return true; }
     [DllImport(NativeKernel.Library)] private static extern nint fk_vm_new();
     [DllImport(NativeKernel.Library)] private static extern void fk_vm_drop(nint index);
-    [DllImport(NativeKernel.Library)]
-    internal static extern int fk_vm_can_edit(NativeVmaIndex index, ulong start, ulong end, ulong pageSize,
-        int first, int after, int maxMaps, uint kind, uint fileEdges);
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_generation(NativeVmaIndex index);
     [DllImport(NativeKernel.Library)] internal static extern void fk_vm_put(NativeVmaIndex index, nuint slot, NativeRangeHandle area, int replace);
     [DllImport(NativeKernel.Library)] internal static extern void fk_vm_remove(NativeVmaIndex index, nuint slot, nuint count);

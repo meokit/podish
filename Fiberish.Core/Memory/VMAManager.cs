@@ -63,12 +63,6 @@ public partial class VMAManager
     // distinct from the code-cache sequence, which tracks invalidation work.
     internal ulong MappingGeneration => NativeVmaIndex.fk_vm_generation(_vmas.Index);
 
-    private bool CanEditWindow(ulong start, ulong end, int first, int after, bool remove)
-    {
-        uint fileEdges = (_vmas[first].File != null ? 1u : 0u) | (_vmas[after - 1].File != null ? 2u : 0u);
-        return NativeVmaIndex.fk_vm_can_edit(_vmas.Index, start, end, LinuxConstants.PageSize,
-            first, after, MemoryContext.MaxMapCount, remove ? 0u : 1u, fileEdges) != 0;
-    }
 #endif
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
     internal ulong TbWriteProtectSequence { get; private set; }
@@ -1834,7 +1828,11 @@ public partial class VMAManager
 
     public int MadviseForkInheritance(ulong addr, ulong len, bool dontFork)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeFlags(addr, len, EditKind.DontFork, dontFork);
+#else
         return ApplyVmaFlagRange(addr, len, vma => vma.DontFork = dontFork);
+#endif
     }
 
     public int SetAnonymousVmaName(ulong addr, ulong len, string? name)
@@ -1855,7 +1853,11 @@ public partial class VMAManager
 
         // Naming is metadata only: reuse the VMA range splitter so partially
         // covered mappings retain their permissions, backing and page identity.
+#if FIBER_NATIVE_KERNEL
+        return EditWindow(addr, addr + len, EditKind.Split, out _, name: name, setName: true);
+#else
         return ApplyVmaFlagRange(addr, len, vma => vma.AnonymousName = name);
+#endif
     }
 
     public int MadviseWipeOnFork(ulong addr, ulong len, bool wipeOnFork)
@@ -1881,9 +1883,14 @@ public partial class VMAManager
                 return -(int)Errno.EINVAL;
         }
 
+#if FIBER_NATIVE_KERNEL
+        return NativeFlags(addr, len, EditKind.Wipe, wipeOnFork);
+#else
         return ApplyVmaFlagRange(addr, len, vma => vma.WipeOnFork = wipeOnFork);
+#endif
     }
 
+#if !FIBER_NATIVE_KERNEL
     private int ApplyVmaFlagRange(ulong addr, ulong len, Action<VmArea> mutateVma)
     {
         if (len == 0) return 0;
@@ -1901,10 +1908,6 @@ public partial class VMAManager
         if (!TryGetContiguousVmaWindow(addr, end, out var startIndex, out var endIndexExclusive))
             return -(int)Errno.ENOMEM;
 
-#if FIBER_NATIVE_KERNEL
-        if (!CanEditWindow(addr, end, startIndex, endIndexExclusive, remove: false))
-            return -(int)Errno.ENOMEM;
-#else
         var additionalVmas = 0;
         for (var i = startIndex; i < endIndexExclusive; i++)
         {
@@ -1919,7 +1922,6 @@ public partial class VMAManager
         }
         if (additionalVmas > 0 && !CanAllocateVmas(additionalVmas))
             return -(int)Errno.ENOMEM;
-#endif
 
         var replacements = new List<VmArea>(endIndexExclusive - startIndex + 2);
         List<VmArea>? addedVmas = null;
@@ -1934,9 +1936,7 @@ public partial class VMAManager
 
             var oldStart = vma.Start;
             var oldEnd = vma.End;
-#if !FIBER_NATIVE_KERNEL
             var oldOffset = vma.Offset;
-#endif
 
             if (overlapStart == oldStart && overlapEnd == oldEnd)
             {
@@ -1946,9 +1946,6 @@ public partial class VMAManager
             }
 
             var originalFileMapping = vma.FileMapping;
-#if FIBER_NATIVE_KERNEL
-            var mid = vma.CreateSplitSibling(overlapStart, overlapEnd, null);
-#else
             var midDiff = (long)(overlapStart - oldStart);
             var mid = new VmArea
             {
@@ -1974,7 +1971,6 @@ public partial class VMAManager
             };
             vma.VmMapping?.AddRef();
             mid.TrimSyntheticZeroRangeToBounds();
-#endif
             mutateVma(mid);
 
             var hasLeft = overlapStart > oldStart;
@@ -1985,9 +1981,6 @@ public partial class VMAManager
             VmArea? right = null;
             if (hasRight)
             {
-#if FIBER_NATIVE_KERNEL
-                right = vma.CreateSplitSibling(overlapEnd, oldEnd, originalFileMapping?.AddRef());
-#else
                 var rightDiff = (long)(overlapEnd - oldStart);
                 right = new VmArea
                 {
@@ -2013,7 +2006,6 @@ public partial class VMAManager
                 };
                 vma.VmMapping?.AddRef();
                 right.TrimSyntheticZeroRangeToBounds();
-#endif
             }
 
             if (!hasLeft)
@@ -2083,6 +2075,7 @@ public partial class VMAManager
         return 0;
     }
 
+#endif
     public int MadviseDontNeed(ulong addr, ulong len, Engine engine, out bool resetCodeCacheRange)
     {
         resetCodeCacheRange = false;
@@ -2194,12 +2187,13 @@ public partial class VMAManager
             return -(int)Errno.EINVAL;
         }
 
+#if FIBER_NATIVE_KERNEL
+        var rc = EditWindow(addr, end, EditKind.Remove, out _, engine: engine,
+            unmapped: unmappedHostPages = [], pending: pendingObjectPageReleases = []);
+        if (rc != 0) return rc;
+#else
         if (TryGetVmAreaWindow(addr, end, out var startIndex, out var endIndexExclusive))
         {
-#if FIBER_NATIVE_KERNEL
-            if (!CanEditWindow(addr, end, startIndex, endIndexExclusive, remove: true))
-                return -(int)Errno.ENOMEM;
-#endif
             var singleFullRemoval = endIndexExclusive - startIndex == 1 &&
                                     addr <= _vmas[startIndex].Start &&
                                     end >= _vmas[startIndex].End;
@@ -2219,7 +2213,6 @@ public partial class VMAManager
             }
             else
             {
-#if !FIBER_NATIVE_KERNEL
                 var additionalVmas = 0;
                 for (var i = startIndex; i < endIndexExclusive; i++)
                 {
@@ -2229,7 +2222,6 @@ public partial class VMAManager
                 }
                 if (additionalVmas > 0 && !CanAllocateVmas(additionalVmas))
                     return -(int)Errno.ENOMEM;
-#endif
 
                 var replacements = new List<VmArea>(endIndexExclusive - startIndex + 1);
                 List<VmArea>? removedVmas = null;
@@ -2263,18 +2255,6 @@ public partial class VMAManager
                         CollectHostPagesForVmaRange(vma, addr, end, unmappedHostPages ??= []);
                         QueueUnmappedObjectPages(vma, addr, end, pendingObjectPageReleases ??= []);
                         UnregisterVmAreaAttachments(vma);
-#if FIBER_NATIVE_KERNEL
-                        var tailVmArea = new VmArea
-                        {
-                            FileMapping = vma.FileMapping?.AddRef(),
-                            Name = vma.Name,
-                            AnonymousName = vma.AnonymousName,
-                            VmMapping = vma.VmMapping,
-                            VmAnonVma = ShareVmAnonVmaForSplit(vma)
-                        };
-                        vma.VmMapping?.AddRef();
-                        vma.UnmapPart(tailVmArea, addr, end, VmArea.UnmapOperation.Middle);
-#else
                         var tailStart = end;
                         var tailEnd = vma.End;
                         long tailOffset = 0;
@@ -2311,7 +2291,6 @@ public partial class VMAManager
 
                         vma.End = addr;
                         vma.TrimSyntheticZeroRangeToBounds();
-#endif
                         replacements.Add(vma);
                         replacements.Add(tailVmArea);
                         (addedVmas ??= []).Add(tailVmArea);
@@ -2327,9 +2306,6 @@ public partial class VMAManager
                         CollectHostPagesForVmaRange(vma, vma.Start, end, unmappedHostPages ??= []);
                         QueueUnmappedObjectPages(vma, vma.Start, end, pendingObjectPageReleases ??= []);
                         UnregisterVmAreaAttachments(vma);
-#if FIBER_NATIVE_KERNEL
-                        vma.UnmapPart(vma, addr, end, VmArea.UnmapOperation.Head);
-#else
                         var diff = end - vma.Start;
                         var newVmPgoff = vma.GetPageIndex(end);
                         vma.Start = end;
@@ -2337,7 +2313,6 @@ public partial class VMAManager
                         if (vma.File != null)
                             vma.Offset += (long)diff;
                         vma.TrimSyntheticZeroRangeToBounds();
-#endif
                         replacements.Add(vma);
                         (registerAfter ??= []).Add(vma);
                         continue;
@@ -2350,12 +2325,8 @@ public partial class VMAManager
                         CollectHostPagesForVmaRange(vma, addr, vma.End, unmappedHostPages ??= []);
                         QueueUnmappedObjectPages(vma, addr, vma.End, pendingObjectPageReleases ??= []);
                         UnregisterVmAreaAttachments(vma);
-#if FIBER_NATIVE_KERNEL
-                        vma.UnmapPart(vma, addr, end, VmArea.UnmapOperation.Tail);
-#else
                         vma.End = addr;
                         vma.TrimSyntheticZeroRangeToBounds();
-#endif
                         replacements.Add(vma);
                         (registerAfter ??= []).Add(vma);
                     }
@@ -2385,6 +2356,7 @@ public partial class VMAManager
             }
         }
 
+#endif
         ReleaseGuestPageLocksInRange(addr, end);
 
         var nativeMappingsTornDown = false;
@@ -2433,14 +2405,14 @@ public partial class VMAManager
             return -(int)Errno.ENOMEM;
         }
 
+#if FIBER_NATIVE_KERNEL
+        var rc = EditWindow(addr, end, EditKind.Protect, out resetCodeCacheRange, (uint)prot, work: tbCohWorkSet);
+        if (rc != 0) return rc;
+#else
         if (!TryGetContiguousVmaWindow(addr, end, out var startIndex, out var endIndexExclusive))
             return -(int)Errno.ENOMEM;
 
         {
-#if FIBER_NATIVE_KERNEL
-            if (!CanEditWindow(addr, end, startIndex, endIndexExclusive, remove: false))
-                return -(int)Errno.ENOMEM;
-#else
             var additionalVmas = 0;
             for (var i = startIndex; i < endIndexExclusive; i++)
             {
@@ -2455,7 +2427,6 @@ public partial class VMAManager
             }
             if (additionalVmas > 0 && !CanAllocateVmas(additionalVmas))
                 return -(int)Errno.ENOMEM;
-#endif
 
             var replacements = new List<VmArea>(endIndexExclusive - startIndex + 2);
             List<VmArea>? addedVmas = null;
@@ -2471,9 +2442,7 @@ public partial class VMAManager
                 var oldStart = vma.Start;
                 var oldEnd = vma.End;
                 var oldPerms = vma.Perms;
-#if !FIBER_NATIVE_KERNEL
                 var oldOffset = vma.Offset;
-#endif
                 resetCodeCacheRange |= ((oldPerms ^ prot) & Protection.Exec) != 0;
 
                 // Fully covered: just flip perms.
@@ -2487,10 +2456,6 @@ public partial class VMAManager
 
                 // Prepare middle (the protected slice).
                 var originalFileMapping = vma.FileMapping;
-#if FIBER_NATIVE_KERNEL
-                var mid = vma.CreateSplitSibling(overlapStart, overlapEnd, null);
-                mid.Perms = prot;
-#else
                 var midDiff = (long)(overlapStart - oldStart);
                 var mid = new VmArea
                 {
@@ -2516,7 +2481,6 @@ public partial class VMAManager
                 };
                 vma.VmMapping?.AddRef();
                 mid.TrimSyntheticZeroRangeToBounds();
-#endif
 
                 // Left tail stays in the existing VmArea.
                 var hasLeft = overlapStart > oldStart;
@@ -2528,9 +2492,6 @@ public partial class VMAManager
                 VmArea? right = null;
                 if (hasRight)
                 {
-#if FIBER_NATIVE_KERNEL
-                    right = vma.CreateSplitSibling(overlapEnd, oldEnd, originalFileMapping?.AddRef());
-#else
                     var rightDiff = (long)(overlapEnd - oldStart);
                     right = new VmArea
                     {
@@ -2556,7 +2517,6 @@ public partial class VMAManager
                     };
                     vma.VmMapping?.AddRef();
                     right.TrimSyntheticZeroRangeToBounds();
-#endif
                 }
 
                 if (!hasLeft)
@@ -2630,6 +2590,7 @@ public partial class VMAManager
                     TrackMappedInodeOnVmaAdded(vma);
         }
 
+#endif
         if (prot == Protection.None)
             TearDownNativeMappings(
                 engine,
@@ -3114,6 +3075,22 @@ public partial class VMAManager
 
     internal int RemapFileRange(ulong addr, ulong size, long newOffset, ulong newPgoff, Engine engine)
     {
+#if FIBER_NATIVE_KERNEL
+        if (size > ulong.MaxValue - addr) return -(int)Errno.ENOMEM;
+        var end = addr + size;
+        var rc = EditWindow(addr, end, EditKind.Remap, out _, engine: engine, offset: newOffset, pgoff: newPgoff);
+        if (rc != 0) return rc;
+        for (var page = addr; page < end; page += LinuxConstants.PageSize)
+        {
+            var vma = FindVmArea(page);
+            if (vma != null && (vma.Flags & MapFlags.Locked) != 0 && !vma.LockOnFault &&
+                HandleFaultDetailed(page, false, engine) == FaultResult.Handled)
+                _ = EnsureGuestPageLocked(vma, page);
+        }
+        return 0;
+    }
+
+#else
         var end = addr + size;
         if (TryGetVmAreaWindow(addr, end, out var startIndex, out var endIndexExclusive))
         {
@@ -3284,6 +3261,7 @@ public partial class VMAManager
         return -(int)Errno.ENOMEM;
     }
 
+#endif
     private static bool TryPopulateAnonymousAddressSpacePage(IntPtr ptr)
     {
         unsafe
@@ -4328,7 +4306,11 @@ public partial class VMAManager
         if (!TryGetContiguousVmaWindow(start, end, out _, out _))
             return -(int)Errno.ENOMEM;
 
+#if FIBER_NATIVE_KERNEL
+        var splitRc = NativeFlags(start, len, EditKind.Split);
+#else
         var splitRc = ApplyVmaFlagRange(start, len, static _ => { });
+#endif
         if (splitRc < 0)
             return splitRc;
 
@@ -4389,11 +4371,15 @@ public partial class VMAManager
         if (!TryGetContiguousVmaWindow(start, end, out _, out _))
             return -(int)Errno.ENOMEM;
 
+#if FIBER_NATIVE_KERNEL
+        var rc = NativeFlags(start, len, EditKind.Unlock);
+#else
         var rc = ApplyVmaFlagRange(start, len, static vma =>
         {
             vma.Flags &= ~MapFlags.Locked;
             vma.LockOnFault = false;
         });
+#endif
         if (rc < 0)
             return rc;
 
@@ -4746,6 +4732,17 @@ public partial class VMAManager
         }
 
 #if FIBER_NATIVE_KERNEL
+        public void ReplaceRoots(int first, int removeCount, VmArea[] roots)
+        {
+            var delta = roots.Length - removeCount;
+            var tail = _count - first - removeCount;
+            if (tail != 0 && delta != 0)
+                Array.Copy(_items, _head + first + removeCount, _items, _head + first + roots.Length, tail);
+            Array.Copy(roots, 0, _items, _head + first, roots.Length);
+            _count += delta;
+            if (delta < 0) Array.Clear(_items, _head + _count, -delta);
+        }
+
         public void Publish(in NativeVmaIndex.Plan plan, VmArea vma)
         {
             EnsureCapacityForInsert(plan.Slot, 1);
