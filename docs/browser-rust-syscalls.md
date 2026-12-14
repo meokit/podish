@@ -183,6 +183,24 @@ python3 -B tests/browser/cold_file_io.py "$I386_OUT/wwwroot" --arch i386 --vcpus
 
 Chrome 158 验收中，AArch64 在 1、2、4 个 vCPU 下各通过 11 项，i386 单核通过 8 项。合计 41 项，包含 AArch64 的映射代次检查。该测试统计请求次数并核对内容，未测量吞吐量。
 
+## OverlayFS 复制与重命名
+
+第 14 批让 Native 和 Browser 共用三组 Rust 实现。
+
+- [向上层复制](../Fiberish.Kernel/src/overlay_copy.rs)按最多 64 KiB 分块暂存异步读取的内容。短读只推进实际读到的字节数，提前遇到 EOF 返回 `EIO`。提交前核对下层对象、文件长度、读取版本、打开的目录项和父目录。若已有写者完成复制，则沿用它发布的上层文件。任务退出时，即使不再执行异步回调，也会释放暂存区。
+- [白化和不透明目录](../Fiberish.Kernel/src/overlay_whiteouts.rs)按设备号和完整 inode 编号隔离。按原始字节处理名称、`.wh.` 前缀、`.wh..wh..opq` 和设备号为零的字符设备。目录删除或被覆盖后清理对应的逻辑状态。检查点仍沿用现有格式。
+- [重命名](../Fiberish.Kernel/src/overlay_rename.rs)检查挂载边界、名称、目录类型、目标是否为空和祖先关系。复制完成后再核对两侧父目录和源、目标条目。替换含白化标记的空目录时先将其临时改名，驱动提交失败则恢复。成功后再按计划发布白化和不透明状态。
+
+[C# 适配层](../Fiberish.Core/VFS/OverlayFileSystem.cs)仍执行上下层驱动调用、目录合并、打开文件重绑和映射迁移。每个 Overlay 挂载的同步命名空间操作共用一把锁，异步下层读取不持锁。复制期间暂存的内存峰值随文件大小增长。同步读取路径仍可占用调度线程。vCPU Worker 尚不能独立提交这些操作。
+
+回滚覆盖运行中的驱动错误和取消。重命名失败时，已成功复制的源文件可能留在上层。如果恢复目标或清理临时条目时驱动再次失败，可能留下隐藏条目。此流程没有跨崩溃恢复日志。
+
+上文的 `cold_file_io.py` 同时运行 [OverlayFS guest](../tests/browser/cold_file_overlay_guest.c)。服务端在复制完首个 64 KiB 后暂扣末尾 4 字节，另一进程核对下层设备号、inode、长度和全部 65540 字节。测试预热一个独立的跨块窗口，避免 Chrome 对同一 URL 的请求排队干扰可见性检查。分别验证成功、HTTP 503 后重试和终止写者后重试，再检查覆盖重命名、删除和同名重建。
+
+Native 的[复制竞态测试](../Fiberish.Tests/Syscalls/OverlayCopyUpRaceTests.cs)覆盖同名替换、父目录移动、长度变化、短读和并发截断。[驱动故障注入](../Fiberish.Tests/VFS/OverlayRenameTransactionTests.cs)还检查上层写入失败时不能删除另一个操作替换的文件，以及重命名返回错误或抛异常时能恢复白化目标。
+
+第 14 批在 Chrome 158 上用 AArch64 的 1、2、4 个 vCPU 和 i386 单核各运行一轮，冷文件测试共通过 53 项，其中 12 项是新增的 OverlayFS 场景。测试验证可见性与重试行为，未测量并行吞吐量。
+
 ## Chrome 对照
 
 只和 `main` 对比。按[构建步骤](browser-smp.md#复现)设置 `TC`、`NetstackRustToolchain` 和当前分支的 `OUT`。从本地 `main` 建立独立工作树，使用相同工具链和配置发布。脚本要求两个不同的发布目录。每种负载只编译一次 guest ELF，交替运行两份发布包，校验结果并输出 Chrome 版本、ELF SHA-256、每次耗时和中位数比值。
@@ -212,7 +230,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 14 批，迁移 OverlayFS 向上层复制、白化条目和重命名，验证读取并发和失败回滚。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 15 批，迁移 SilkFS 元数据与文件内容管理策略，保持现有 `/data` 格式并验证异常中断后的恢复。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。

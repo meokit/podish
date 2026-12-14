@@ -32,6 +32,7 @@ completion, VFS drivers and address-space changes.
 | 11 | [Shared tmpfs and memfd](browser-rust-syscalls.md#tmpfs-与-memfd) use a Rust inode length, growth reservation, seal set, mount budget and sparse page transfers. Both targets share the Rust page index, shrink and writeback plans | The owner coordinates append, acquires pages and publishes dirty and mapping effects. Direct Worker access retains the existing bounded memfd read grants |
 | 12 | [Shared file offsets](browser-rust-syscalls.md#共享文件偏移和向量读写) and Rust I/O completion for scalar and vector transfers. AArch64 Workers also handle bounded resident memfd read through dup aliases | The owner handles vectors, writes, lseek, missing grants, busy offsets, faults and driver effects |
 | 13 | [LayerFS](browser-rust-syscalls.md#layerfs-镜像读取) shares Rust path and child indexes across both targets. Browser uses a Rust window cache and coalesces identical async range misses | The scheduler owner polls HTTP streams, manages task subscriptions and publishes results. Image parsing, OCI merging and synchronous boot reads stay in the host adapter |
+| 14 | [OverlayFS](browser-rust-syscalls.md#overlayfs-复制与重命名) shares Rust copy-up staging, whiteout state, marker decoding, rename validation and publication decisions | The owner still calls the upper driver, merges directory entries, rebinds open files and migrates mappings. Async lower reads release the namespace gate |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
 the current branch with a separate build of `main`. Keep service profiling off
@@ -68,10 +69,10 @@ completion separate from task scheduling so backends can share the contract.
 Measure direct hits, deferred calls and owner time with service profiling.
 Use only a separate build of `main` for performance comparisons.
 
-Batch 14 targets OverlayFS. Keep the lower LayerFS object readable during
-copy-up. Validate both parents and the source identity before publishing the
-upper entry, whiteout or rename. Exercise cancellation and failed copy-up
-with a concurrent reader, and verify that retry sees no partial upper file.
+Batch 15 targets SilkFS metadata and payload policy. Preserve the existing
+`/data` format. Separate SQLite and OPFS operations from decisions about
+quota, journaling and flush order. Reopen existing volumes and verify
+recovery after interrupted writes before widening worker access.
 
 ## Native delivery sequence
 

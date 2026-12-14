@@ -24,6 +24,15 @@ Browser uses the [Rust window cache](../Fiberish.Kernel/src/layer_cache.rs)
 for immutable OCI ranges. See [LayerFS reads](browser-rust-syscalls.md#layerfs-镜像读取)
 for stream ownership, cancellation and the Chrome regressions.
 
+[OverlayFS](browser-rust-syscalls.md#overlayfs-复制与重命名) uses the same Rust
+[copy-up](../Fiberish.Kernel/src/overlay_copy.rs), [whiteout](../Fiberish.Kernel/src/overlay_whiteouts.rs)
+and [rename](../Fiberish.Kernel/src/overlay_rename.rs) modules on both targets.
+The managed adapter keeps dentries and inodes alive. It serializes synchronous
+namespace edits per overlay and calls the backing drivers. A suspended copy
+holds private chunks in Rust and leaves the original lower file visible.
+The last check before publication uses the current parent, including when
+an ancestor moved while the copy was pending.
+
 Both targets now use the [same path walker and mount state](browser-rust-syscalls.md#共享路径解析与挂载).
 For `fk_inode_mapping` both pass a 64-bit address-space ID, including on
 wasm32. Rebuild the managed and Rust libraries together when switching from
