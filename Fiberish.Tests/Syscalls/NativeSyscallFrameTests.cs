@@ -88,17 +88,13 @@ public sealed class NativeSyscallFrameTests
         Assert.Equal(3, InvokeGuest(env, write, wfd, 0x12000, 3));
 
         Span<byte> available = stackalloc byte[4];
-        foreach (bool enabled in new[] { false, true })
-        {
-            env.Engine.SyscallFrameEnabled = enabled;
-            Assert.Equal(env.Process.TGID, InvokeGuest(env, getpid));
-            Assert.Equal(Code, env.Task.SyscallEip);
-            Assert.Equal(0, InvokeGuest(env, ioctl, rfd, LinuxConstants.FIONREAD, 0x11000));
-            Assert.True(env.Engine.CopyFromUser(0x11000, available));
-            Assert.Equal(3, BinaryPrimitives.ReadInt32LittleEndian(available));
-            Assert.Equal(-(int)Errno.EFAULT, InvokeGuest(env, ioctl, rfd, LinuxConstants.FIONREAD, 0));
-            Assert.Equal(-(int)Errno.ENOSYS, InvokeGuest(env, 0xffff)); // non-whitelisted legacy path
-        }
+        Assert.Equal(env.Process.TGID, InvokeGuest(env, getpid));
+        Assert.Equal(Code, env.Task.SyscallEip);
+        Assert.Equal(0, InvokeGuest(env, ioctl, rfd, LinuxConstants.FIONREAD, 0x11000));
+        Assert.True(env.Engine.CopyFromUser(0x11000, available));
+        Assert.Equal(3, BinaryPrimitives.ReadInt32LittleEndian(available));
+        Assert.Equal(-(int)Errno.EFAULT, InvokeGuest(env, ioctl, rfd, LinuxConstants.FIONREAD, 0));
+        Assert.Equal(-(int)Errno.ENOSYS, InvokeGuest(env, 0xffff)); // non-whitelisted legacy path
 
         var original = env.Engine.InterruptHandler;
         int calls = 0;

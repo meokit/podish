@@ -38,36 +38,18 @@ public partial class Engine : IGuestCpu, IDisposable
     private bool _disposed;
     private GCHandle _gcHandle;
     private Func<Engine, uint, bool>? _taskInterruptHandler;
-    private static readonly bool DefaultSyscallFrameEnabled =
-        Environment.GetEnvironmentVariable("FIBERISH_DISABLE_SYSCALL_FRAME") != "1";
-    private bool _syscallFrameEnabled = DefaultSyscallFrameEnabled;
 
-    internal bool SyscallFrameEnabled
-    {
-        get => _syscallFrameEnabled;
-        set
-        {
-            _syscallFrameEnabled = value;
-            RegisterTaskSyscallFrameHook();
-        }
-    }
-
-    internal void InstallTaskInterruptHandler(Func<Engine, uint, bool> handler)
+    internal unsafe void InstallTaskInterruptHandler(Func<Engine, uint, bool> handler)
     {
         _taskInterruptHandler = handler;
         InterruptHandler = handler;
-        RegisterTaskSyscallFrameHook();
-    }
-
-    private unsafe void RegisterTaskSyscallFrameHook()
-    {
         // Both SMP modes have their own deferred-service and owner-window
         // protocols. Keep their ordinary interrupt ABI until they can consume
         // frames without retaining a worker's stack pointer across handoff.
 #if !FIBER_AARCH64_SMP && !FIBER_I386_SMP
         if (_taskInterruptHandler != null && State != IntPtr.Zero && !_disposed)
             X86Native.SetSyscallFrameHook(State,
-                _syscallFrameEnabled ? &OnNativeSyscallFrame : null, GCHandle.ToIntPtr(_gcHandle));
+                &OnNativeSyscallFrame, GCHandle.ToIntPtr(_gcHandle));
 #endif
     }
 
@@ -415,7 +397,7 @@ public partial class Engine : IGuestCpu, IDisposable
             // Call custom/public interrupt handlers through the original path.
             // Only the exact task-owned handler may consume this frame.
 #if !FIBER_AARCH64_SMP && !FIBER_I386_SMP
-            if (frame != null && engine._syscallFrameEnabled &&
+            if (frame != null &&
                 engine._taskInterruptHandler != null &&
                 ReferenceEquals(engine.InterruptHandler, engine._taskInterruptHandler) &&
                 engine.Owner is FiberTask task && ReferenceEquals(task.CPU, engine))

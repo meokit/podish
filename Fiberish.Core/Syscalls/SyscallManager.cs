@@ -309,11 +309,6 @@ public partial class SyscallManager
 #endif
     public bool Strace { get; set; }
 
-    // Keep the generic dispatcher available for compatibility testing and A/B
-    // measurement. Only the selection changes; handlers share the same logic.
-    private static readonly bool DefaultImmediateSyscalls =
-        Environment.GetEnvironmentVariable("FIBERISH_DISABLE_IMMEDIATE_SYSCALLS") != "1";
-    internal bool ImmediateSyscallsEnabled { get; set; } = DefaultImmediateSyscalls;
     public NetworkMode NetworkMode { get; set; } = NetworkMode.Host;
 
     /// <summary>
@@ -1742,12 +1737,12 @@ public partial class SyscallManager
             int immediateResult = 0;
             try
             {
-                if (ImmediateSyscallsEnabled && sizes == 0 && operation == X86SyscallNumbers.ioctl)
+                if (sizes == 0 && operation == X86SyscallNumbers.ioctl)
                 {
                     handled = true;
                     immediate = DispatchIoctl(fiberTask, a1, a2, args[2], out immediateResult, out retTask);
                 }
-                else if (ImmediateSyscallsEnabled && sizes == 0 && TryDispatchIdentity(operation, fiberTask, out immediateResult))
+                else if (sizes == 0 && TryDispatchIdentity(operation, fiberTask, out immediateResult))
                 {
                     handled = true;
                     immediate = true;

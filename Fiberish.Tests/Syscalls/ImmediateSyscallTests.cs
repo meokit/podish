@@ -9,24 +9,21 @@ namespace Fiberish.Tests.Syscalls;
 
 public sealed class ImmediateSyscallTests
 {
-    public static IEnumerable<object[]> Modes()
+    public static IEnumerable<object[]> Architectures()
     {
 #if FIBER_GUEST_AARCH64
-        yield return [GuestArchitecture.AArch64, false];
-        yield return [GuestArchitecture.AArch64, true];
+        yield return [GuestArchitecture.AArch64];
 #endif
 #if FIBER_GUEST_I386
-        yield return [GuestArchitecture.I386, false];
-        yield return [GuestArchitecture.I386, true];
+        yield return [GuestArchitecture.I386];
 #endif
     }
 
     [Theory]
-    [MemberData(nameof(Modes))]
-    public void IdentitiesAndIoctlPreserveGenericDispatchSemantics(GuestArchitecture architecture, bool immediate)
+    [MemberData(nameof(Architectures))]
+    public void IdentitiesAndIoctlPreserveGenericDispatchSemantics(GuestArchitecture architecture)
     {
         using var env = new SyscallTestEnv(architecture: architecture);
-        env.Sm.ImmediateSyscallsEnabled = immediate;
         bool arm = architecture == GuestArchitecture.AArch64;
         uint pid = arm ? 172u : X86SyscallNumbers.getpid;
         uint ppid = arm ? 173u : X86SyscallNumbers.getppid;
@@ -61,11 +58,10 @@ public sealed class ImmediateSyscallTests
     }
 
     [Theory]
-    [MemberData(nameof(Modes))]
-    public void DeviceDispatchInvokesOnceAndPreservesArgumentWidthAndErrors(GuestArchitecture architecture, bool immediate)
+    [MemberData(nameof(Architectures))]
+    public void DeviceDispatchInvokesOnceAndPreservesArgumentWidthAndErrors(GuestArchitecture architecture)
     {
         using var env = new SyscallTestEnv(architecture: architecture);
-        env.Sm.ImmediateSyscallsEnabled = immediate;
         var inode = new CountingIoctlInode { SuperBlock = env.Sm.MemfdSuperBlock, Type = InodeType.File };
         var dentry = new Dentry(FsName.FromString("ioctl-test"), inode, null, inode.SuperBlock);
         var file = new LinuxFile(dentry, FileFlags.O_RDWR, env.Sm.AnonMount);
@@ -98,11 +94,10 @@ public sealed class ImmediateSyscallTests
     }
 
     [Theory]
-    [MemberData(nameof(Modes))]
-    public void SchedulingUsesLinuxRawAbi(GuestArchitecture architecture, bool immediate)
+    [MemberData(nameof(Architectures))]
+    public void SchedulingUsesLinuxRawAbi(GuestArchitecture architecture)
     {
         using var env = new SyscallTestEnv(architecture: architecture);
-        env.Sm.ImmediateSyscallsEnabled = immediate;
         var arm = env.Engine.IsAArch64;
         const uint ptr = 0x10000;
         void Put(int n) => Assert.True(env.Engine.CopyToUser(ptr, BitConverter.GetBytes(n)));
@@ -152,11 +147,10 @@ public sealed class ImmediateSyscallTests
     }
 
     [Theory]
-    [MemberData(nameof(Modes))]
-    public void SchedulingChecksLimitsAndAttrVersions(GuestArchitecture architecture, bool immediate)
+    [MemberData(nameof(Architectures))]
+    public void SchedulingChecksLimitsAndAttrVersions(GuestArchitecture architecture)
     {
         using var env = new SyscallTestEnv(architecture: architecture);
-        env.Sm.ImmediateSyscallsEnabled = immediate;
         var arm = env.Engine.IsAArch64;
         uint set = arm ? 274u : 351u, get = arm ? 275u : 352u;
         const uint ptr = 0x10000;
