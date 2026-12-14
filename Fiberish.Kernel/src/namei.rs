@@ -314,9 +314,68 @@ pub extern "C" fn fk_namei_openat2_size(size: u32) -> i32 {
         0
     }
 }
+// Timestamp actions: 0 = explicit, 1 = current time, 2 = omit, negative = errno.
+#[no_mangle]
+pub extern "C" fn fk_namei_time_action(current: i32, nanoseconds: i32) -> i32 {
+    if current != 0 || nanoseconds == 0x3fff_ffff {
+        1
+    } else if nanoseconds == 0x3fff_fffe {
+        2
+    } else if (0..1_000_000_000).contains(&nanoseconds) {
+        0
+    } else {
+        -22
+    }
+}
+
+// Return 1 when the caller must perform a write-access DAC check.
+#[no_mangle]
+pub extern "C" fn fk_namei_time_permission(
+    process: i32,
+    owner: i32,
+    current: i32,
+    a: i32,
+    m: i32,
+) -> i32 {
+    if process == 0 || owner != 0 {
+        0
+    } else if current != 0 || (a == 0x3fff_ffff && m == 0x3fff_ffff) {
+        1
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_namei_timeval_valid(a: i32, m: i32) -> i32 {
+    i32::from((0..1_000_000).contains(&a) && (0..1_000_000).contains(&m))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timestamps_classify_and_apply_owner_policy() {
+        assert_eq!(fk_namei_time_action(0, -1), -22);
+        assert_eq!(fk_namei_time_action(0, 999_999_999), 0);
+        assert_eq!(fk_namei_time_action(0, 1_000_000_000), -22);
+        assert_eq!(fk_namei_time_action(0, 0x3fff_ffff), 1);
+        assert_eq!(fk_namei_time_action(0, 0x3fff_fffe), 2);
+        assert_eq!(fk_namei_time_action(1, -1), 1);
+        assert_eq!(fk_namei_time_permission(0, 0, 0, 0, 0), 0);
+        assert_eq!(fk_namei_time_permission(1, 1, 0, 0, 0), 0);
+        assert_eq!(fk_namei_time_permission(1, 0, 1, 0, 0), 1);
+        assert_eq!(
+            fk_namei_time_permission(1, 0, 0, 0x3fff_ffff, 0x3fff_ffff),
+            1
+        );
+        assert_eq!(
+            fk_namei_time_permission(1, 0, 0, 0x3fff_ffff, 0x3fff_fffe),
+            -1
+        );
+        assert_eq!(fk_namei_timeval_valid(999_999, 0), 1);
+        assert_eq!(fk_namei_timeval_valid(1_000_000, 0), 0);
+    }
     #[test]
     fn open_flags_and_target_order() {
         let p = fk_namei_open_plan(O_PATH | O_CREAT | O_TRUNC | O_NOFOLLOW);

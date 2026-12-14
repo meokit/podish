@@ -1402,6 +1402,15 @@ LocResolvedUtimens64:
     {
         var task = engine.Owner as FiberTask;
         var process = task?.Process;
+#if FIBER_NATIVE_KERNEL
+        var inode = loc.Dentry!.Inode!;
+        var decision = NativeNameiPolicy.TimePermission(process != null,
+            process != null && (process.FSUID == 0 || process.FSUID == inode.Uid),
+            useCurrentTimeShortcut, atimeNsec ?? 0, mtimeNsec ?? 0);
+        if (decision == 1)
+            return DacPolicy.CheckPathAccess(process!, inode, AccessMode.MayWrite, true);
+        return decision;
+#else
         if (process == null)
             return 0;
 
@@ -1416,6 +1425,7 @@ LocResolvedUtimens64:
             return DacPolicy.CheckPathAccess(process, inode, AccessMode.MayWrite, true);
 
         return -(int)Errno.EPERM;
+#endif
     }
 
     private async ValueTask<int> SysFchownAt(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
