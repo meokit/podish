@@ -206,6 +206,9 @@ public partial class VMAManager
             if (vma == null || !CanPrepareDemandZeroPage(vma, page, out var index)) return null;
             var pending = LazyInitializer.EnsureInitialized(ref _preparedDemandZeroPages);
             reservation = new PreparedDemandZeroPage(pending, pool, vma, vma.VmAnonVma, page, index);
+#if FIBER_NATIVE_KERNEL
+            reservation.Generation = MappingGeneration;
+#endif
             if (!pending.TryAdd(page, reservation)) return null;
         }
         BackingPageHandle handle = default;
@@ -256,7 +259,13 @@ public partial class VMAManager
         var pending = _preparedDemandZeroPages;
         if (pending == null || !pending.TryGetValue(page, out var reservation)) return false;
 
-        if (ReferenceEquals(reservation.Area, vma) &&
+        // A protection edit can restore the original flags on the very
+        // same VmArea. Never publish a reservation from before that edit.
+        if (
+#if FIBER_NATIVE_KERNEL
+            reservation.Generation == MappingGeneration &&
+#endif
+            ReferenceEquals(reservation.Area, vma) &&
             (reservation.Anon == null || ReferenceEquals(reservation.Anon, vma.VmAnonVma)) &&
             reservation.Index == index && CanPrepareDemandZeroPage(vma, page, out _) &&
             reservation.TryTake(out handle))
@@ -290,6 +299,9 @@ public partial class VMAManager
     {
         private readonly Lock _gate = new();
         private BackingPageHandle _handle;
+#if FIBER_NATIVE_KERNEL
+        internal ulong Generation { get; set; }
+#endif
         internal VmArea Area { get; } = area;
         internal AnonVma? Anon { get; } = anon;
         internal uint Index { get; } = index;

@@ -80,13 +80,22 @@ public class DeviceMappingSplitTests
     }
 
     [Fact]
-    public void ProtectionSplit_ThrowsOnPageIndexOverflow()
+    public void ProtectionSplit_RejectsPageIndexOverflowBeforeMutatingMapping()
     {
         using var env = new Env();
         var area = env.Mm.MapDeviceStaging(env.Engine, 3ul * 4096, StagingName);
         area.VmPgoff = uint.MaxValue;
+#if FIBER_NATIVE_KERNEL
+        var generation = env.Mm.MappingGeneration;
+        Assert.Equal(-(int)Fiberish.Native.Errno.ENOMEM,
+            env.Mm.Mprotect(area.Start + 4096, 4096, Protection.Read, env.Engine, out _));
+        Assert.Equal(generation, env.Mm.MappingGeneration);
+#else
         Assert.Throws<OverflowException>(() =>
             env.Mm.Mprotect(area.Start + 4096, 4096, Protection.Read, env.Engine, out _));
+#endif
+        Assert.Same(area, Assert.Single(env.Mm.VMAs));
+        Assert.Equal(3ul * 4096, area.Length);
     }
 
     [Fact]

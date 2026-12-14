@@ -58,6 +58,18 @@ public partial class VMAManager
 
     internal long CurrentCodeCacheSequence => Interlocked.Read(ref _codeCacheSequence);
     public long CurrentMapSequence => CurrentCodeCacheSequence;
+#if FIBER_NATIVE_KERNEL
+    // Changes to VMA membership, bounds or native scalar metadata. This is
+    // distinct from the code-cache sequence, which tracks invalidation work.
+    internal ulong MappingGeneration => NativeVmaIndex.fk_vm_generation(_vmas.Index);
+
+    private bool CanEditWindow(ulong start, ulong end, int first, int after, bool remove)
+    {
+        uint fileEdges = (_vmas[first].File != null ? 1u : 0u) | (_vmas[after - 1].File != null ? 2u : 0u);
+        return NativeVmaIndex.fk_vm_can_edit(_vmas.Index, start, end, LinuxConstants.PageSize,
+            first, after, MemoryContext.MaxMapCount, remove ? 0u : 1u, fileEdges) != 0;
+    }
+#endif
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
     internal ulong TbWriteProtectSequence { get; private set; }
 #endif
@@ -750,6 +762,9 @@ public partial class VMAManager
 
     internal bool TryGetContiguousVmaWindow(ulong start, ulong end, out int startIndex, out int endIndexExclusive)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeVmaIndex.fk_vm_contiguous_window(_vmas.Index, start, end, out startIndex, out endIndexExclusive) != 0;
+#else
         if (!TryGetVmAreaWindow(start, end, out startIndex, out endIndexExclusive))
             return false;
 
@@ -766,6 +781,7 @@ public partial class VMAManager
         }
 
         return cursor >= end;
+#endif
     }
 
     private bool TryGetVmAreaWindow(ulong start, ulong end, out int startIndex, out int endIndexExclusive)
@@ -1829,6 +1845,10 @@ public partial class VMAManager
         if (!TryGetContiguousVmaWindow(addr, end, out var startIndex, out var endIndexExclusive))
             return -(int)Errno.ENOMEM;
 
+#if FIBER_NATIVE_KERNEL
+        if (!CanEditWindow(addr, end, startIndex, endIndexExclusive, remove: false))
+            return -(int)Errno.ENOMEM;
+#else
         var additionalVmas = 0;
         for (var i = startIndex; i < endIndexExclusive; i++)
         {
@@ -1843,6 +1863,7 @@ public partial class VMAManager
         }
         if (additionalVmas > 0 && !CanAllocateVmas(additionalVmas))
             return -(int)Errno.ENOMEM;
+#endif
 
         var replacements = new List<VmArea>(endIndexExclusive - startIndex + 2);
         List<VmArea>? addedVmas = null;
@@ -2119,6 +2140,10 @@ public partial class VMAManager
 
         if (TryGetVmAreaWindow(addr, end, out var startIndex, out var endIndexExclusive))
         {
+#if FIBER_NATIVE_KERNEL
+            if (!CanEditWindow(addr, end, startIndex, endIndexExclusive, remove: true))
+                return -(int)Errno.ENOMEM;
+#endif
             var singleFullRemoval = endIndexExclusive - startIndex == 1 &&
                                     addr <= _vmas[startIndex].Start &&
                                     end >= _vmas[startIndex].End;
@@ -2138,6 +2163,7 @@ public partial class VMAManager
             }
             else
             {
+#if !FIBER_NATIVE_KERNEL
                 var additionalVmas = 0;
                 for (var i = startIndex; i < endIndexExclusive; i++)
                 {
@@ -2147,6 +2173,7 @@ public partial class VMAManager
                 }
                 if (additionalVmas > 0 && !CanAllocateVmas(additionalVmas))
                     return -(int)Errno.ENOMEM;
+#endif
 
                 var replacements = new List<VmArea>(endIndexExclusive - startIndex + 1);
                 List<VmArea>? removedVmas = null;
@@ -2354,6 +2381,10 @@ public partial class VMAManager
             return -(int)Errno.ENOMEM;
 
         {
+#if FIBER_NATIVE_KERNEL
+            if (!CanEditWindow(addr, end, startIndex, endIndexExclusive, remove: false))
+                return -(int)Errno.ENOMEM;
+#else
             var additionalVmas = 0;
             for (var i = startIndex; i < endIndexExclusive; i++)
             {
@@ -2368,6 +2399,7 @@ public partial class VMAManager
             }
             if (additionalVmas > 0 && !CanAllocateVmas(additionalVmas))
                 return -(int)Errno.ENOMEM;
+#endif
 
             var replacements = new List<VmArea>(endIndexExclusive - startIndex + 2);
             List<VmArea>? addedVmas = null;

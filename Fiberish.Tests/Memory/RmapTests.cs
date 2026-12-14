@@ -8,6 +8,84 @@ namespace Fiberish.Tests.Memory;
 
 public class RmapTests
 {
+#if FIBER_NATIVE_KERNEL
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void EditPreflight_RejectsLaterOverflowWithoutChangingEarlierAttachment(int operation)
+    {
+        var runtime = new TestRuntimeFactory();
+        using var engine = runtime.CreateEngine();
+        var mm = runtime.CreateAddressSpace();
+        const uint start = 0x50000000;
+        const uint page = LinuxConstants.PageSize;
+        Assert.Equal((ulong)start, mm.Mmap(start, 2 * page, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "first", engine));
+        Assert.Equal((ulong)(start + 2 * page), mm.Mmap(start + 2 * page, 2 * page, Protection.Read,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "second", engine));
+        Assert.True(mm.HandleFault(start, true, engine));
+        var first = Assert.IsType<VmArea>(mm.FindVmArea(start));
+        var second = Assert.IsType<VmArea>(mm.FindVmArea(start + 2 * page));
+        var ptr = first.VmAnonVma!.PeekPage(first.GetPageIndex(start));
+        var beforeHits = ResolveHits(runtime.MemoryContext.HostPages, ptr);
+        Assert.Contains(beforeHits, hit => ReferenceEquals(hit.Mm, mm) && ReferenceEquals(hit.Vma, first));
+        var oldPgoff = second.VmPgoff;
+        second.VmPgoff = uint.MaxValue;
+        var generation = mm.MappingGeneration;
+        try
+        {
+            var rc = operation switch
+            {
+                0 => mm.Munmap(start + page, 2 * page, engine),
+                3 => mm.Munmap(start + page, 3 * page, engine),
+                1 => mm.Mprotect(start + page, 2 * page, Protection.None, engine, out _),
+                _ => mm.MadviseForkInheritance(start + page, 2 * page, true)
+            };
+            Assert.Equal(-(int)Errno.ENOMEM, rc);
+            Assert.Equal(generation, mm.MappingGeneration);
+            Assert.Same(first, mm.FindVmArea(start));
+            Assert.Equal((ulong)start, first.Start);
+            Assert.Equal((ulong)(start + 2 * page), first.End);
+            Assert.Equal(Protection.Read | Protection.Write, first.Perms);
+            Assert.False(first.DontFork);
+            Assert.Same(second, mm.FindVmArea(start + 2 * page));
+            var afterHits = ResolveHits(runtime.MemoryContext.HostPages, ptr);
+            Assert.Contains(afterHits, hit => ReferenceEquals(hit.Mm, mm) && ReferenceEquals(hit.Vma, first));
+            Assert.Equal(beforeHits.Count, afterHits.Count);
+        }
+        finally { second.VmPgoff = oldPgoff; }
+    }
+
+    [Fact]
+    public void MappingGeneration_TracksIndexAndMetadataEdits()
+    {
+        var runtime = new TestRuntimeFactory();
+        using var engine = runtime.CreateEngine();
+        var mm = runtime.CreateAddressSpace();
+        const uint start = 0x51000000;
+        const uint page = LinuxConstants.PageSize;
+        var initial = mm.MappingGeneration;
+        Assert.Equal((ulong)start, mm.Mmap(start, 3 * page, Protection.Read,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "generation", engine));
+        var added = mm.MappingGeneration;
+        Assert.True(added > initial);
+        Assert.Equal(0, mm.Mprotect(start + page, page, Protection.Write, engine, out _));
+        var split = mm.MappingGeneration;
+        Assert.True(split > added);
+        Assert.Equal(0, mm.MadviseForkInheritance(start + page, page, true));
+        var metadata = mm.MappingGeneration;
+        Assert.True(metadata > split);
+        var detached = Assert.IsType<VmArea>(mm.FindVmArea(start + page));
+        Assert.Equal(0, mm.Munmap(start + page, page, engine));
+        var removed = mm.MappingGeneration;
+        Assert.True(removed > metadata);
+        detached.Perms = Protection.Exec;
+        Assert.Equal(removed, mm.MappingGeneration);
+    }
+#endif
+
     private const int IndexPromotionThreshold = 4;
     private const int IndexDemotionThreshold = 4;
 

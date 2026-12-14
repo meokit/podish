@@ -645,6 +645,31 @@ public class Elf64LoaderTests
     }
 
 #if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void ReversibleProtectionEditInvalidatesPreparedDemandZeroPage()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        WriteProgram(runtime, [0xd2800540, 0xd2800ba8, 0xd4000001]);
+        var task = Start(runtime, scheduler);
+        var mm = task.Process.Mem;
+        const Protection rw = Protection.Read | Protection.Write;
+        var page = mm.Mmap(0, LinuxConstants.PageSize, rw, MapFlags.Private | MapFlags.Anonymous,
+            null, 0, "[fault-generation]", task.CPU);
+        var old = mm.FindVmArea(page);
+        var pool = runtime.MemoryContext.BackingPagePool;
+        var reservation = Assert.IsType<VMAManager.PreparedDemandZeroPage>(mm.TryPrepareDemandZeroPage(page));
+        try
+        {
+            Assert.Equal(0, mm.Mprotect(page, LinuxConstants.PageSize, Protection.Read, task.CPU, out _));
+            Assert.Equal(0, mm.Mprotect(page, LinuxConstants.PageSize, rw, task.CPU, out _));
+            Assert.Same(old, mm.FindVmArea(page));
+            Assert.True(mm.HandleFault(page, true, task.CPU));
+            Assert.Equal(new DemandZeroPreparationStats(1, 0, 1), pool.GetDemandZeroPreparationStats());
+        }
+        finally { reservation.Discard(); }
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]

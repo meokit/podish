@@ -28,12 +28,17 @@ internal sealed class NativeVmaIndex : SafeHandleZeroOrMinusOneIsInvalid
     protected override bool ReleaseHandle() { fk_vm_drop(handle); return true; }
     [DllImport(NativeKernel.Library)] private static extern nint fk_vm_new();
     [DllImport(NativeKernel.Library)] private static extern void fk_vm_drop(nint index);
+    [DllImport(NativeKernel.Library)]
+    internal static extern int fk_vm_can_edit(NativeVmaIndex index, ulong start, ulong end, ulong pageSize,
+        int first, int after, int maxMaps, uint kind, uint fileEdges);
+    [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_generation(NativeVmaIndex index);
     [DllImport(NativeKernel.Library)] internal static extern void fk_vm_put(NativeVmaIndex index, nuint slot, NativeRangeHandle area, int replace);
     [DllImport(NativeKernel.Library)] internal static extern void fk_vm_remove(NativeVmaIndex index, nuint slot, nuint count);
     [DllImport(NativeKernel.Library)] internal static extern int fk_vm_lower_bound(NativeVmaIndex index, ulong address);
     [DllImport(NativeKernel.Library)] internal static extern int fk_vm_first_after(NativeVmaIndex index, ulong address);
     [DllImport(NativeKernel.Library)] internal static extern int fk_vm_find(NativeVmaIndex index, ulong address);
     [DllImport(NativeKernel.Library)] internal static extern int fk_vm_window(NativeVmaIndex index, ulong start, ulong end, out int first, out int last);
+    [DllImport(NativeKernel.Library)] internal static extern int fk_vm_contiguous_window(NativeVmaIndex index, ulong start, ulong end, out int first, out int last);
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_gap(NativeVmaIndex index, ulong top, ulong min, ulong size, ulong mask);
 }
 #endif
