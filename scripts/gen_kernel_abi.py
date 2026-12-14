@@ -43,7 +43,11 @@ def exports():
     functions = {}
     for file in sorted(SRC.rglob('*.rs')):
         text = re.sub(r'//[^\n]*', '', file.read_text(encoding='utf8'))
-        for name, args, result in EXPORT.findall(text):
+        parsed = EXPORT.findall(text)
+        declared = re.findall(r'extern "C" fn (fk_\w+)', text)
+        if sorted(declared) != sorted(name for name, _, _ in parsed):
+            raise ValueError(f'{file}: unparsed kernel export')
+        for name, args, result in parsed:
             if name in functions:
                 raise ValueError(f'duplicate export {name}')
             params = [tuple(map(str.strip, arg.split(':', 1))) for arg in split_args(args)]
@@ -56,6 +60,11 @@ def imports():
         if {'obj', 'bin'} & set(file.parts):
             continue
         text = file.read_text(encoding='utf8')
+        text = re.sub(r'//[^\n]*', '', text)
+        # Refuse unfamiliar P/Invoke syntax instead of silently losing coverage.
+        for marker in re.finditer(r'\[(?:[\w.]+\.)?(?:Dll|Library)Import\([^;]*?\bfk_\w+[^;]*;', text):
+            if not IMPORT.fullmatch(marker[0]):
+                raise ValueError(f'{file}: unparsed kernel import {marker[0]}')
         for attr, result, name, args in IMPORT.findall(text):
             entry = re.search(r'EntryPoint\s*=\s*"(\w+)"', attr)
             symbol = entry[1] if entry else name
@@ -139,6 +148,64 @@ def bindings(functions):
     return text + '#endif\n'
 
 
+def pascal(key):
+    return ''.join(s.capitalize() for s in key.split('_'))
+
+
+def fields(text, name):
+    pattern = r'#\[repr\(C\)\]\s*(?:#\[derive\([^)]*\)\]\s*)?pub struct ' + name + r' \{([^}]*)\}'
+    body = re.search(pattern, text)[1]
+    for field in split_args(re.sub(r'//[^\n]*', '', body)):
+        yield re.fullmatch(r'(?:pub )?(\w+): (\w+)', field).groups()
+
+
+def futex_bindings(functions):
+    source = (SRC / 'futex.rs').read_text(encoding='utf8')
+    if not re.search(r'^type Ticket = u64;', source, re.M):
+        raise ValueError('Expected 64-bit futex tickets')
+    types = {'i32': 'int', 'u32': 'uint', 'u64': 'ulong', 'void': 'void',
+             'Ticket': 'ulong', '&mut Ticket': 'out ulong', '*mut Ticket': 'ulong*',
+             '&Table': 'NativeFutex', '*mut Table': 'nint', '&mut u32': 'out uint',
+             '*mut Completion': 'Completion*'}
+    text = BANNER + ('#if FIBER_RUST_FUTEX\nusing System.Runtime.InteropServices;\n\nnamespace Fiberish.Core;\n\n'
+                     'internal sealed unsafe partial class NativeFutex\n{\n')
+    for record in ('Key', 'Request', 'Batch', 'Completion'):
+        params = ', '.join(f'{types[ty]} {pascal(key) if key != "owner" else "OwnerId"}'
+                           for key, ty in fields(source, record))
+        text += ('    [StructLayout(LayoutKind.Sequential)]\n'
+                 f'    internal readonly partial record struct {record}({params});\n\n')
+        types[record] = record
+    for name, (module, args, result) in functions.items():
+        if module != 'futex':
+            continue
+        suffix = name.removeprefix('fk_futex_')
+        method = {'new': 'Create', 'register': 'Enqueue'}.get(suffix, pascal(suffix))
+        access = 'private' if suffix in ('new', 'free') else 'internal'
+        params = ', '.join(f'{types[ty]} {"output" if arg == "out" else arg}' for arg, ty in args)
+        text += (f'    [LibraryImport(NativeKernel.Library, EntryPoint = "{name}")]\n'
+                 f'    {access} static partial {types[result]} {method}({params});\n')
+    return text + '}\n#endif\n'
+
+
+def browser_declarations():
+    types = {'&mut BrowserKernel': 'BrowserKernel*', 'u64': 'uint64_t', '&[u64; 9]': 'const uint64_t*',
+             '*mut u64': 'uint64_t*', '*mut u32': 'uint32_t*', '*const u8': 'const uint8_t*',
+             'usize': 'size_t', 'i32': 'int32_t'}
+    declarations = {}
+    for path in ('browser.rs', 'browser/user.rs'):
+        source = (SRC / path).read_text(encoding='utf8')
+        for name, args, ret in re.findall(r'fn (fk_browser_\w+)\(([^)]*)\)\s*->\s*(\w+)', source):
+            params = []
+            for arg in split_args(args):
+                key, ty = arg.split(':', 1)
+                params.append(f'{types[ty.strip()]} {key}')
+            declarations[name] = f'{types[ret]} {name}({", ".join(params)});'
+    if declarations.keys() != {'fk_browser_svc', 'fk_browser_word', 'fk_browser_write'}:
+        raise ValueError('Unexpected set of Browser kernel hooks')
+    return ('\n#if FIBERCPU_BROWSER_SMP\n#ifdef __cplusplus\nextern "C" {\n#endif\n'
+            + '\n'.join(sorted(declarations.values())) + '\n#ifdef __cplusplus\n}\n#endif\n#endif\n')
+
+
 def layouts():
     cs = BANNER + '''#if FIBER_GUEST_AARCH64 && FIBER_AARCH64_SMP
 using System.Runtime.InteropServices;
@@ -151,17 +218,17 @@ internal static unsafe partial class AArch64Native
     header = BANNER + '#pragma once\n#include <stddef.h>\n#include <stdint.h>\n'
     for source, name, target in [('vcpu', 'Round', 'KernelRound'), ('browser', 'BrowserKernel', 'BrowserKernel')]:
         text = (SRC / (source + '.rs')).read_text(encoding='utf8')
-        body = re.search(r'#\[repr\(C\)\]\s*(?:#\[derive\(.*?\)\]\s*)?pub struct ' + name + r' \{([^}]*)\}', text)[1]
         cs += '    [StructLayout(LayoutKind.Sequential)]\n    internal struct ' + target + '\n    {\n'
         header += f'\ntypedef struct {target} {{\n'
         offset = alignment = 0
         checks = []
-        for field in split_args(re.sub(r'//[^\n]*', '', body)):
-            key, ty = re.fullmatch(r'(?:pub )?(\w+): (i32|u32|i64|u64)', field).groups()
+        for key, ty in fields(text, name):
+            if ty not in ('i32', 'u32', 'i64', 'u64'):
+                raise ValueError(f'Unsupported {name}.{key} type {ty}')
             width = int(ty[1:]) // 8
             alignment = max(alignment, width)
             offset += -offset % width
-            cs += f'        internal {SCALAR[ty]} {"".join(s.capitalize() for s in key.split("_"))};\n'
+            cs += f'        internal {SCALAR[ty]} {pascal(key)};\n'
             header += f'    {"u" if ty.startswith("u") else ""}int{ty[1:]}_t {key};\n'
             checks.append(f'static_assert(offsetof({target}, {key}) == {offset});')
             offset += width
@@ -174,7 +241,7 @@ internal static unsafe partial class AArch64Native
     if len(actions) != 4:
         raise ValueError('missing vCPU action')
     header += '\nenum {\n' + ''.join(f'    ARM_KERNEL_{key} = {value},\n' for key, value in actions) + '};\n'
-    return cs + '}\n#endif\n', header
+    return cs + '}\n#endif\n', header + browser_declarations()
 
 
 def main():
@@ -185,6 +252,7 @@ def main():
     cs, header = layouts()
     errors = []
     for path, content in [('Fiberish.Core/Native/KernelImports.g.cs', bindings(functions)),
+                          ('Fiberish.Core/Native/FutexImports.g.cs', futex_bindings(functions)),
                           ('Fiberish.X86/Native/KernelAbi.g.cs', cs),
                           ('libfibercpu/src/kernel_abi.g.h', header)]:
         file = ROOT / path

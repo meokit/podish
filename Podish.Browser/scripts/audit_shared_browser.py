@@ -49,7 +49,7 @@ def require(ok, reason):
 
 
 def audit(site, angle=None, smp=False):
-    # SharedFdTable retains ImmutableDictionary in the SMP build only.
+    # KernelScheduler.ParallelRegistry retains ImmutableDictionary in the SMP build only.
     expected = EXPECTED | {"System.Collections.Immutable"} if smp else EXPECTED
     framework = site / "_framework"
     files = {}

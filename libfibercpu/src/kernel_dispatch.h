@@ -2,15 +2,6 @@
 
 #include "kernel_abi.g.h"
 
-#if FIBERCPU_BROWSER_SMP
-// The Rust dispatcher borrows this lane's snapshot and x0..x8 for this SVC
-// only. Commit the separate result slot only on ARM_KERNEL_RETURN or WAKE.
-#ifdef __cplusplus
-extern "C"
-#endif
-    int32_t fk_browser_svc(BrowserKernel* context, uint64_t pc_after, const uint64_t* x, uint64_t* result);
-#endif
-
 // The CPU borrows this interface for a single cooperative slice. No pointer
 // is stored on EmuState, copied by clone, or carried across a round boundary.
 // A null word probes readability only. The callback cannot fault in pages.

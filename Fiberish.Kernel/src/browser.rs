@@ -1,5 +1,6 @@
 //! Per-lane values borrowed from the scheduler for one synchronous Wasm round.
 //! No managed references or persistent guest pointers cross the worker boundary.
+use crate::fd;
 use crate::futex::Table;
 use crate::vcpu::{dispatch_futex, Round, FALLBACK, FUTEX, PARK, RETURN};
 
@@ -38,6 +39,8 @@ pub struct BrowserKernel {
     pub created: i32,
     pub woken: i32,
     pub futexes: u32,
+    pub fd_table: u64,
+    pub fd_calls: u32,
 }
 
 impl BrowserKernel {
@@ -54,6 +57,27 @@ impl BrowserKernel {
             178 => Some(self.tid),
             _ => None,
         }
+    }
+
+    // Only fcntl's per-descriptor flags are independent of the host file
+    // and its driver. Like SysFcntl64, narrow fd and cmd to the low 32 bits.
+    unsafe fn descriptor_flags(&self, x: &[u64; 9]) -> Option<i32> {
+        const FCNTL: u32 = 25;
+        const F_GETFD: u32 = 1;
+        const F_SETFD: u32 = 2;
+        let cmd = x[1] as u32;
+        if x[8] as u32 != FCNTL || !matches!(cmd, F_GETFD | F_SETFD) {
+            return None;
+        }
+        let ptr = usize::try_from(self.fd_table).ok()? as *const fd::Table;
+        // SAFETY: the owner excludes structural changes until the join.
+        let table = unsafe { ptr.as_ref()? };
+        let descriptor = x[0] as i32;
+        Some(if cmd == F_GETFD {
+            fd::fk_fd_flags(table, descriptor)
+        } else {
+            fd::fk_fd_set_flags(table, descriptor, (x[2] & 1) as i32)
+        })
     }
 }
 
@@ -82,6 +106,8 @@ fn read_word(address: u64, word: *mut u32) -> bool {
 /// and a separate writable result slot for the duration of the call.
 /// A nonzero futex_table must be a borrowed live Table from fk_futex_new
 /// retained by the submitting scheduler until all lanes join.
+/// A nonzero fd_table must likewise be a live descriptor table borrowed
+/// under the owning SharedFdTable gate until every lane has returned.
 #[no_mangle]
 pub unsafe extern "C" fn fk_browser_svc(
     context: &mut BrowserKernel,
@@ -134,6 +160,9 @@ unsafe fn enter(
     let value = if let Some(id) = context.identity(x[8] as u32) {
         context.identities = context.identities.saturating_add(1);
         i64::from(id)
+    } else if let Some(flags) = unsafe { context.descriptor_flags(x) } {
+        context.fd_calls = context.fd_calls.saturating_add(1);
+        i64::from(flags)
     } else if let Some(time) = clock::dispatch(context, x, &mut guest) {
         context.clocks = context.clocks.saturating_add(1);
         time
@@ -161,7 +190,62 @@ mod tests {
         assert_eq!(std::mem::offset_of!(BrowserKernel, last_pc), 32);
         assert_eq!(std::mem::offset_of!(BrowserKernel, writable_page), 88);
         assert_eq!(std::mem::offset_of!(BrowserKernel, futex_table), 96);
-        assert_eq!(std::mem::size_of::<BrowserKernel>(), 152);
+        assert_eq!(std::mem::offset_of!(BrowserKernel, fd_table), 152);
+        assert_eq!(std::mem::size_of::<BrowserKernel>(), 168);
+    }
+
+    #[test]
+    fn descriptor_queries_touch_only_the_borrowed_table_and_cloexec_bit() {
+        let mut table = fd::Table::default();
+        assert_eq!(fd::fk_fd_install(&mut table, 7, 0, 0), 0);
+        let mut lane = BrowserKernel {
+            enabled: 1,
+            ..Default::default()
+        };
+        let mut result = 42;
+        let mut x = [0x1_0000_0007, 0x1_0000_0002, u64::MAX, 0, 0, 0, 0, 0, 25];
+        assert_eq!(
+            unsafe { fk_browser_svc(&mut lane, 4, &x, &mut result) },
+            FALLBACK
+        );
+        assert_eq!(result, 42);
+        assert_eq!(fd::fk_fd_flags(&table, 7), 0);
+        lane.fd_table = std::ptr::from_ref(&table) as usize as u64;
+        for (i, (cmd, arg, expected)) in [
+            (0x1_0000_0002, u64::MAX, 0),
+            (1, 0, 1),
+            (2, 0xffff_fffe, 0),
+            (1, 1, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            x[1] = cmd;
+            x[2] = arg;
+            let pc = 8 + 4 * i as u64;
+            assert_eq!(
+                unsafe { fk_browser_svc(&mut lane, pc, &x, &mut result) },
+                RETURN
+            );
+            assert_eq!((lane.last_pc, result), (pc, expected));
+        }
+        for (descriptor, cmd) in [(u64::MAX, 1), (8, 2)] {
+            x[0] = descriptor;
+            x[1] = cmd;
+            assert_eq!(
+                unsafe { fk_browser_svc(&mut lane, 24, &x, &mut result) },
+                RETURN
+            );
+            assert_eq!(result as i64, -9);
+        }
+        // An unsupported command must return to C# even on an invalid fd.
+        x[1] = 12;
+        assert_eq!(
+            unsafe { fk_browser_svc(&mut lane, 28, &x, &mut result) },
+            FALLBACK
+        );
+        assert_eq!((lane.last_pc, result as i64), (24, -9));
+        assert_eq!((lane.fd_calls, lane.fallbacks), (6, 2));
     }
 
     fn futex_lane(table: &Table) -> BrowserKernel {

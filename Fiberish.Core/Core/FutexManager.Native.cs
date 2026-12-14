@@ -1,7 +1,6 @@
 #if FIBER_RUST_FUTEX
 using System.Buffers;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using Fiberish.Native;
 using Microsoft.Win32.SafeHandles;
 
@@ -19,23 +18,12 @@ internal sealed partial class NativeFutex : SafeHandleZeroOrMinusOneIsInvalid
 
     private static readonly ConditionalWeakTable<object, Owner> Owners = new();
 
-    [StructLayout(LayoutKind.Sequential)]
-    internal readonly record struct Key(ulong OwnerId, ulong Page, uint Offset, uint Kind)
+    internal readonly partial record struct Key
     {
         public static Key Of(FutexKey key) =>
             new(Owners.GetValue(key.Identity, static _ => new Owner()).Id,
                 key.PageValue, key.OffsetWithinPage, (uint)key.Kind);
     }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal readonly record struct Request(Key Source, Key Target, uint Mask, int Wake, int Second, int Requeue);
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal readonly record struct Batch(int First, int Second, int Drained, int TargetCreated, int TargetDrained,
-        int Required);
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal readonly record struct Completion(ulong Ticket, ulong Drained);
 
     internal NativeFutex() : base(true) => SetHandle(Create());
 
@@ -44,47 +32,6 @@ internal sealed partial class NativeFutex : SafeHandleZeroOrMinusOneIsInvalid
         Free(handle);
         return true;
     }
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_new")]
-    private static partial nint Create();
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_free")]
-    private static partial void Free(nint table);
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_wake_op")]
-    internal static partial int WakeOp(uint encoded, uint oldValue, out uint newValue);
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_register")]
-    internal static partial int Enqueue(NativeFutex table, Key key, uint mask, int ownerOnly,
-        ulong epoch, out ulong ticket);
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_epoch")]
-    internal static partial ulong Epoch(NativeFutex table, Key key);
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_wake_parallel")]
-    internal static partial int WakeParallel(NativeFutex table, Key key, uint mask, int count);
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_drain")]
-    internal static unsafe partial int Drain(NativeFutex table, Key key, Completion* output, int capacity);
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_remove")]
-    internal static partial int Remove(NativeFutex table, Key key, ulong ticket);
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_has_match")]
-    internal static partial int HasMatch(NativeFutex table, Key key, uint mask);
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_count")]
-    internal static partial int Count(NativeFutex table, Key key);
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_ordinal")]
-    internal static partial int Ordinal(NativeFutex table, Key key, ulong ticket);
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_next")]
-    internal static partial ulong Next(NativeFutex table, Key key, ulong previous);
-
-    [LibraryImport(NativeKernel.Library, EntryPoint = "fk_futex_select")]
-    internal static unsafe partial Batch Select(NativeFutex table, Request request,
-        ulong* tickets, int capacity);
 }
 
 public partial class FutexManager

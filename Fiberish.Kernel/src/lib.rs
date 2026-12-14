@@ -1,7 +1,7 @@
 #[cfg(any(test, target_arch = "wasm32"))]
 mod browser;
 
-// Browser workers borrow one round snapshot and the scheduler's futex table.
+// Browser workers borrow a round snapshot and stable futex and descriptor tables.
 // Keep native task ownership and scheduling out of the shared Wasm archive.
 #[cfg(not(target_arch = "wasm32"))]
 mod coherence;
@@ -15,7 +15,6 @@ mod directory;
 mod epoll;
 #[cfg(not(target_arch = "wasm32"))]
 mod event;
-#[cfg(not(target_arch = "wasm32"))]
 mod fd;
 #[cfg(not(target_arch = "wasm32"))]
 mod file;

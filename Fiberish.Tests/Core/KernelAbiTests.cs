@@ -2,12 +2,22 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Fiberish.Cpu.Native;
+using Fiberish.Core;
 using Xunit;
 
 namespace Fiberish.Tests.Core;
 
 public sealed class KernelAbiTests
 {
+    [Fact]
+    public void FutexRecordsHaveTheExpectedLayout()
+    {
+        Assert.Equal(24, Unsafe.SizeOf<NativeFutex.Key>());
+        Assert.Equal(64, Unsafe.SizeOf<NativeFutex.Request>());
+        Assert.Equal(24, Unsafe.SizeOf<NativeFutex.Batch>());
+        Assert.Equal(16, Unsafe.SizeOf<NativeFutex.Completion>());
+    }
+
     [Fact]
     public void BorrowedRoundsHaveTheExpectedLayout()
     {

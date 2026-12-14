@@ -1,4 +1,4 @@
-#if FIBER_NATIVE_KERNEL
+#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
 using System.Collections;
 using System.Runtime.InteropServices;
 using Fiberish.Core;
@@ -11,7 +11,7 @@ namespace Fiberish.Syscalls;
 
 public partial class SyscallManager
 {
-    internal sealed class SharedFdTable
+    internal sealed partial class SharedFdTable
     {
         // The Rust table maps fd -> compact root index, including for sparse dup2.
         // Only host references live here. Binder uses object identity to reject

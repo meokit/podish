@@ -1,6 +1,8 @@
 import subprocess
 import sys
 import unittest
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -28,3 +30,20 @@ class KernelAbiTests(unittest.TestCase):
         self.assertEqual(abi.projection('fk_task_drop', 'ptr', '*mut Task'), 'nint')
         with self.assertRaises(KeyError):
             abi.projection('fk_task_status', 'task', '&Unrecognized')
+
+    def test_unparsed_import_does_not_disappear_from_audit(self):
+        with TemporaryDirectory() as tmp, patch.object(abi, "ROOT", Path(tmp)):
+            folder = Path(tmp) / "Fiberish.Core"
+            folder.mkdir()
+            (folder / "Bindings.cs").write_text(
+                '[LibraryImport(Lib, EntryPoint = "fk_example")] [Unknown] static partial int Read();',
+                encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "unparsed kernel import"):
+                list(abi.imports())
+
+    def test_futex_and_browser_ownership(self):
+        cs = abi.futex_bindings(abi.exports())
+        self.assertIn('private static partial void Free(nint table)', cs)
+        self.assertIn('Enqueue(NativeFutex table, Key key', cs)
+        self.assertIn('out ulong ticket', cs)
+        self.assertIn('const uint64_t* x, uint64_t* result', abi.browser_declarations())

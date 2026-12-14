@@ -65,9 +65,11 @@ typedef struct BrowserKernel {
     int32_t created;
     int32_t woken;
     uint32_t futexes;
+    uint64_t fd_table;
+    uint32_t fd_calls;
 } BrowserKernel;
 #ifdef __cplusplus
-static_assert(sizeof(BrowserKernel) == 152);
+static_assert(sizeof(BrowserKernel) == 168);
 static_assert(offsetof(BrowserKernel, enabled) == 0);
 static_assert(offsetof(BrowserKernel, tgid) == 4);
 static_assert(offsetof(BrowserKernel, ppid) == 8);
@@ -97,6 +99,8 @@ static_assert(offsetof(BrowserKernel, mask) == 136);
 static_assert(offsetof(BrowserKernel, created) == 140);
 static_assert(offsetof(BrowserKernel, woken) == 144);
 static_assert(offsetof(BrowserKernel, futexes) == 148);
+static_assert(offsetof(BrowserKernel, fd_table) == 152);
+static_assert(offsetof(BrowserKernel, fd_calls) == 160);
 #endif
 
 enum {
@@ -105,3 +109,15 @@ enum {
     ARM_KERNEL_PARK = 2,
     ARM_KERNEL_WAKE = 3,
 };
+
+#if FIBERCPU_BROWSER_SMP
+#ifdef __cplusplus
+extern "C" {
+#endif
+int32_t fk_browser_svc(BrowserKernel* context, uint64_t pc_after, const uint64_t* x, uint64_t* result);
+int32_t fk_browser_word(uint64_t address, uint32_t* word);
+int32_t fk_browser_write(uint64_t address, const uint8_t* data, size_t size);
+#ifdef __cplusplus
+}
+#endif
+#endif

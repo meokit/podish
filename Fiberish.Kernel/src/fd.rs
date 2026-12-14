@@ -2,7 +2,10 @@
 //! table-local array of live driver references. No host address crosses this ABI.
 //! SharedFdTable holds its gate across each mutation and matching root update.
 //! Readers take the same gate until they have acquired a pin (never during I/O).
+//! During a Browser round the owner holds that gate for all participating
+//! lanes. Only each slot's atomic CLOEXEC bit may change until they join.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Membership and order are native; slots only identify host-owned roots.
 pub struct TaskTables {
@@ -148,13 +151,23 @@ const EBUSY: i32 = -16;
 const EINVAL: i32 = -22;
 const EMFILE: i32 = -24;
 
-#[derive(Clone, Copy)]
 struct Slot {
     root: i32,
-    cloexec: bool,
+    cloexec: AtomicBool,
     // A hint only. The host must check for the same file description before
     // using a sibling as proof that a close cannot run the driver destructor.
     duplicate_of: Option<i32>,
+}
+
+impl Clone for Slot {
+    fn clone(&self) -> Self {
+        // fork copies the current flag, not a shared reference to the bit.
+        Self {
+            root: self.root,
+            cloexec: AtomicBool::new(self.cloexec.load(Ordering::SeqCst)),
+            duplicate_of: self.duplicate_of,
+        }
+    }
 }
 
 pub struct Table {
@@ -215,7 +228,7 @@ impl Table {
             fd,
             Slot {
                 root,
-                cloexec,
+                cloexec: AtomicBool::new(cloexec),
                 duplicate_of,
             },
         );
@@ -266,7 +279,11 @@ pub extern "C" fn fk_fd_count(t: &Table) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn fk_fd_has_cloexec(t: &Table) -> i32 {
-    i32::from(t.slots.values().any(|slot| slot.cloexec))
+    i32::from(
+        t.slots
+            .values()
+            .any(|slot| slot.cloexec.load(Ordering::SeqCst)),
+    )
 }
 
 #[no_mangle]
@@ -284,15 +301,17 @@ pub extern "C" fn fk_fd_sibling(t: &Table, fd: i32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn fk_fd_flags(t: &Table, fd: i32) -> i32 {
-    t.slots.get(&fd).map_or(EBADF, |s| i32::from(s.cloexec))
+    t.slots
+        .get(&fd)
+        .map_or(EBADF, |s| i32::from(s.cloexec.load(Ordering::SeqCst)))
 }
 
 #[no_mangle]
-pub extern "C" fn fk_fd_set_flags(t: &mut Table, fd: i32, cloexec: i32) -> i32 {
-    let Some(slot) = t.slots.get_mut(&fd) else {
+pub extern "C" fn fk_fd_set_flags(t: &Table, fd: i32, cloexec: i32) -> i32 {
+    let Some(slot) = t.slots.get(&fd) else {
         return EBADF;
     };
-    slot.cloexec = cloexec != 0;
+    slot.cloexec.store(cloexec != 0, Ordering::SeqCst);
     0
 }
 
@@ -420,7 +439,7 @@ pub unsafe extern "C" fn fk_fd_snapshot(
     }
     let mut n = 0;
     for (&fd, slot) in &t.slots {
-        if cloexec_only == 0 || slot.cloexec {
+        if cloexec_only == 0 || slot.cloexec.load(Ordering::SeqCst) {
             unsafe {
                 out.add(n).write(Binding {
                     fd,
@@ -449,7 +468,7 @@ pub unsafe extern "C" fn fk_fd_range(
     let range = first as i32..=last.min(i32::MAX as u32) as i32;
     if mark != 0 {
         for (_, slot) in t.slots.range_mut(range) {
-            slot.cloexec = true;
+            *slot.cloexec.get_mut() = true;
         }
         return 0;
     }
@@ -458,7 +477,7 @@ pub unsafe extern "C" fn fk_fd_range(
     }
     let mut n = 0;
     t.slots.retain(|&fd, slot| {
-        if !range.contains(&fd) || cloexec_only != 0 && !slot.cloexec {
+        if !range.contains(&fd) || cloexec_only != 0 && !*slot.cloexec.get_mut() {
             return true;
         }
         t.free_roots.push(slot.root);
@@ -633,6 +652,32 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_flag_updates_share_one_slot_but_not_its_fork() {
+        let mut parent = Table::default();
+        assert_eq!(fk_fd_install(&mut parent, 7, 1, 0), 0);
+        let child = parent.fork();
+        // Only shared borrows cross the lane boundary. The host gate prevents
+        // install, fork and removal during this scope.
+        std::thread::scope(|scope| {
+            let table = &parent;
+            for lane in 0..4 {
+                scope.spawn(move || {
+                    for i in 0..1000 {
+                        assert_eq!(fk_fd_set_flags(table, 7, (i + lane) & 1), 0);
+                        assert!(matches!(fk_fd_flags(table, 7), 0 | 1));
+                    }
+                    assert_eq!(fk_fd_set_flags(table, 7, 0), 0);
+                });
+            }
+        });
+        assert_eq!(fk_fd_has_cloexec(&parent), 0);
+        assert_eq!(fk_fd_flags(&child, 7), 1);
+        assert_eq!(fk_fd_remove(&mut parent, 7), 0);
+        assert_eq!(fk_fd_install(&mut parent, 7, 1, 0), 0);
+        assert_eq!(fk_fd_flags(&parent, 7), 1);
+    }
+
+    #[test]
     fn sparse_dup_and_fork_reservations() {
         let mut t = Table::default();
         let mut src = 0;
@@ -649,7 +694,7 @@ mod tests {
         assert_eq!(fk_fd_sibling(&t, i32::MAX), 0);
         let mut child = t.fork();
         assert_eq!(fk_fd_reserve(&mut child, 2), 1);
-        assert_eq!(fk_fd_set_flags(&mut child, 0, 0), 0);
+        assert_eq!(fk_fd_set_flags(&child, 0, 0), 0);
         assert_eq!(fk_fd_flags(&t, 0), 1);
         assert_eq!(fk_fd_install(&mut t, 1, 1, 1), 2);
         assert_eq!(fk_fd_install(&mut t, 1, 0, 1), EBUSY);
