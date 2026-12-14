@@ -27,6 +27,7 @@ mod registry;
 mod resident;
 mod restore_mm;
 mod restore_vfs;
+mod rmap;
 mod scheduler;
 mod signal;
 mod superblock;

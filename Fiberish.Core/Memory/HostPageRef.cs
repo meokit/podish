@@ -189,6 +189,7 @@ internal struct HostPageRmapRef
     }
 }
 
+#if !FIBER_NATIVE_KERNEL
 internal sealed class OwnerRmapTracker
 {
     private readonly record struct OwnerRmapPageBucketKey(uint PageIndex, IntPtr HostPagePtr);
@@ -205,29 +206,6 @@ internal sealed class OwnerRmapTracker
             RuntimeHelpers.GetHashCode(Vma));
     }
 
-#if FIBER_NATIVE_KERNEL
-    // IDs are never reused while their managed identities are alive; bucket
-    // entries retain the VM/VMA objects for the lifetime of each native key.
-    private sealed class NativeAliasBindings
-    {
-        private sealed class Identity(ulong value) { internal readonly ulong Value = value; }
-        private static readonly ConditionalWeakTable<object, Identity> Identities = new();
-        private static long _nextIdentity;
-        private readonly NativeAliasIndex _index = new();
-        internal NativeAliasBindings(int capacity) { }
-        internal static ulong Id(object value) => Identities.GetValue(value,
-            static _ => new Identity(unchecked((ulong)Interlocked.Increment(ref _nextIdentity)))).Value;
-        internal void Add(AliasIndexKey key, int value)
-        {
-            if (!_index.Put(Id(key.Mm), Id(key.Vma), value, false))
-                throw new ArgumentException("Duplicate reverse-map alias.");
-        }
-        internal bool TryGetValue(AliasIndexKey key, out int value) => _index.Get(Id(key.Mm), Id(key.Vma), out value);
-        internal bool Remove(AliasIndexKey key, out int value) => _index.Remove(Id(key.Mm), Id(key.Vma), out value);
-        internal bool Remove(AliasIndexKey key) => Remove(key, out _);
-        internal int this[AliasIndexKey key] { set => _index.Put(Id(key.Mm), Id(key.Vma), value, true); }
-    }
-#endif
 
     private struct OwnerRmapPageBucket
     {
@@ -235,12 +213,7 @@ internal sealed class OwnerRmapTracker
         private int _count;
         private HostPageRmapRef _singleEntry;
         private HostPageRmapRef[]? _entries;
-#if FIBER_NATIVE_KERNEL
-        private NativeAliasBindings? _entryIndices;
-        private NativeSmallAliasIndex _smallIndex;
-#else
         private Dictionary<AliasIndexKey, int>? _entryIndices;
-#endif
 
         public bool IsEmpty => _count == 0;
 
@@ -254,9 +227,6 @@ internal sealed class OwnerRmapTracker
             {
                 _singleEntry = entry;
                 _count = 1;
-#if FIBER_NATIVE_KERNEL
-                RebuildSmallIndex();
-#endif
                 previous = default;
                 existed = false;
                 return;
@@ -277,9 +247,6 @@ internal sealed class OwnerRmapTracker
                 _entries[1] = entry;
                 _singleEntry = default;
                 _count = 2;
-#if FIBER_NATIVE_KERNEL
-                RebuildSmallIndex();
-#endif
                 previous = default;
                 existed = false;
                 return;
@@ -297,9 +264,6 @@ internal sealed class OwnerRmapTracker
             EnsureEntryCapacity(insertIndex + 1);
             _entries![insertIndex] = entry;
             _count = insertIndex + 1;
-#if FIBER_NATIVE_KERNEL
-            if (_count <= SmallEntryThreshold) RebuildSmallIndex();
-#endif
             previous = default;
             existed = false;
 
@@ -379,9 +343,6 @@ internal sealed class OwnerRmapTracker
 
                 previous = _singleEntry;
                 _singleEntry = newEntry;
-#if FIBER_NATIVE_KERNEL
-                RebuildSmallIndex();
-#endif
                 return true;
             }
 
@@ -408,9 +369,6 @@ internal sealed class OwnerRmapTracker
 
             previous = _entries![index];
             _entries[index] = newEntry;
-#if FIBER_NATIVE_KERNEL
-            if (_entryIndices == null) RebuildSmallIndex();
-#endif
             return true;
         }
 
@@ -493,11 +451,6 @@ internal sealed class OwnerRmapTracker
 
         private bool TryGetIndexLinear(HostPageRmapKey key, out int index)
         {
-#if FIBER_NATIVE_KERNEL
-            if (!MatchesBucket(key)) { index = -1; return false; }
-            index = _smallIndex.Find(NativeAliasBindings.Id(key.Mm), NativeAliasBindings.Id(key.Vma));
-            return index >= 0;
-#else
             var entries = _entries!;
             for (var i = 0; i < _count; i++)
             {
@@ -510,30 +463,13 @@ internal sealed class OwnerRmapTracker
 
             index = -1;
             return false;
-#endif
         }
 
         private bool MatchesSingle(HostPageRmapKey key)
         {
-#if FIBER_NATIVE_KERNEL
-            return _singleEntry.OwnerKind == key.OwnerKind && _singleEntry.PageIndex == key.PageIndex &&
-                   _smallIndex.Find(NativeAliasBindings.Id(key.Mm), NativeAliasBindings.Id(key.Vma)) == 0;
-#else
             return _singleEntry.GetKey().Equals(key);
-#endif
         }
 
-#if FIBER_NATIVE_KERNEL
-        private void RebuildSmallIndex()
-        {
-            _smallIndex.Clear();
-            for (var i = 0; i < _count; i++)
-            {
-                var entry = _count == 1 ? _singleEntry : _entries![i];
-                _smallIndex.Add(NativeAliasBindings.Id(entry.Mm), NativeAliasBindings.Id(entry.Vma));
-            }
-        }
-#endif
 
         private void EnsureEntryCapacity(int requiredCount)
         {
@@ -551,11 +487,7 @@ internal sealed class OwnerRmapTracker
 
         private void PromoteToIndexed()
         {
-#if FIBER_NATIVE_KERNEL
-            var entryIndices = new NativeAliasBindings(_count);
-#else
             var entryIndices = new Dictionary<AliasIndexKey, int>(_count);
-#endif
             var entries = _entries!;
             for (var i = 0; i < _count; i++)
                 entryIndices.Add(new AliasIndexKey(entries[i].Mm, entries[i].Vma), i);
@@ -584,18 +516,12 @@ internal sealed class OwnerRmapTracker
                 entries[0] = default;
                 _entries = null;
                 _entryIndices = null;
-#if FIBER_NATIVE_KERNEL
-                RebuildSmallIndex();
-#endif
                 return;
             }
 
             if (_count <= SmallEntryThreshold)
             {
                 _entryIndices = null;
-#if FIBER_NATIVE_KERNEL
-                RebuildSmallIndex();
-#endif
             }
         }
 
@@ -605,9 +531,6 @@ internal sealed class OwnerRmapTracker
             _singleEntry = default;
             _entries = null;
             _entryIndices = null;
-#if FIBER_NATIVE_KERNEL
-            _smallIndex.Clear();
-#endif
         }
     }
 
@@ -690,6 +613,8 @@ internal sealed class OwnerRmapTracker
         return pageBucket.Visit(hostPageRef, ref state, visitor);
     }
 }
+
+#endif
 
 internal readonly record struct RmapHit(
     HostPageRef HostPageRef,

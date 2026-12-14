@@ -9,6 +9,33 @@ public sealed class OwnerRmapTrackerTests
 {
     private const uint Page = 17;
     private static readonly IntPtr Pointer = new(0x123000);
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void ReentrantVisitRetainsOriginalBindingsAcrossSlotReuse()
+    {
+        var runtime = new TestRuntimeFactory();
+        var mm = runtime.CreateAddressSpace();
+        var tracker = new OwnerRmapTracker();
+        var refs = Enumerable.Range(1, 12).Select(i => MakeEntry(mm, new VmArea(), (ulong)i * 4096)).ToArray();
+        foreach (var entry in refs) tracker.AddOrUpdate(Page, Pointer, entry, out _, out _);
+        Assert.False(tracker.TryRebind(Page, Pointer, refs[0].GetKey(), refs[1], out _));
+        var seen = new HashSet<HostPageRmapKey>();
+        Assert.True(tracker.Visit(Page, Pointer, default, ref seen,
+            (HostPageRef _, in HostPageRmapRef hit, ref HashSet<HostPageRmapKey> snapshot) =>
+            {
+                Assert.True(snapshot.Add(hit.GetKey()));
+                if (snapshot.Count != 1) return;
+                foreach (var entry in refs)
+                {
+                    Assert.True(tracker.TryRemove(Page, Pointer, entry.GetKey(), out var removed));
+                    Assert.Equal(entry.GuestPageStart, removed.GuestPageStart);
+                    tracker.AddOrUpdate(Page, Pointer, MakeEntry(mm, new VmArea(), 0), out var previous, out var existed);
+                    Assert.False(existed);
+                }
+            }));
+        Assert.True(seen.SetEquals(refs.Select(r => r.GetKey())));
+    }
+#endif
 
     [Theory]
     [InlineData(1)]

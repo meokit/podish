@@ -1,10 +1,10 @@
-#if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP
+#if FIBER_NATIVE_KERNEL
 using System.Runtime.CompilerServices;
 
 namespace Fiberish.Memory;
 
-// Managed roots remain on the reservation; only stable opaque IDs cross ABI.
-internal static class NativeParallelFaultIdentity
+// Managed roots stay with the owning adapter; only stable opaque IDs cross ABI.
+internal static class NativeMemoryIdentity
 {
     private sealed class Identity(ulong value) { internal readonly ulong Value = value; }
     private static readonly ConditionalWeakTable<object, Identity> Identities = new();
