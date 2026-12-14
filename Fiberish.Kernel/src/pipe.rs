@@ -9,6 +9,7 @@ const ENOMEM: i32 = -12;
 const EBUSY: i32 = -16;
 const EINVAL: i32 = -22;
 const EPIPE: i32 = -32;
+const ENXIO: i32 = -6;
 
 pub struct Pipe {
     limit: usize,
@@ -19,6 +20,10 @@ pub struct Pipe {
     reservation: u64,
     next_reservation: u64,
     reserved_len: usize,
+    readers: i32,
+    writers: i32,
+    reader_generation: u64,
+    writer_generation: u64,
 }
 
 impl Pipe {
@@ -112,11 +117,101 @@ pub extern "C" fn fk_pipe_new(limit: i32, packet_mode: i32) -> *mut Pipe {
         reservation: 0,
         next_reservation: 0,
         reserved_len: 0,
+        readers: 0,
+        writers: 0,
+        reader_generation: 0,
+        writer_generation: 0,
     };
     if fk_pipe_resize(&mut pipe, limit) < 0 {
         return std::ptr::null_mut();
     }
     Box::into_raw(Box::new(pipe))
+}
+
+#[no_mangle]
+pub extern "C" fn fk_pipe_endpoint_count(p: &Pipe, writer: i32) -> i32 {
+    if writer != 0 {
+        p.writers
+    } else {
+        p.readers
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_fifo_open_plan(exists: i32, readers: i32, mode: i32, nonblock: i32) -> i32 {
+    if mode == 1 && nonblock != 0 && readers == 0 {
+        return ENXIO;
+    }
+    (exists == 0) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn fk_pipe_endpoints_empty(p: &Pipe) -> i32 {
+    (p.readers == 0 && p.writers == 0) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn fk_pipe_endpoint_generation(p: &Pipe, writer: i32) -> u64 {
+    if writer != 0 {
+        p.writer_generation
+    } else {
+        p.reader_generation
+    }
+}
+
+// mode: 0 read, 1 write, 2 read/write. The host serializes this with
+// publication and readiness signaling, but Rust owns endpoint transitions.
+#[no_mangle]
+pub extern "C" fn fk_pipe_endpoint_change(p: &mut Pipe, mode: i32, add: i32) -> i32 {
+    if !(0..=2).contains(&mode) || !(0..=1).contains(&add) {
+        return EINVAL;
+    }
+    let read = mode != 1;
+    let write = mode != 0;
+    if add == 0 && (read && p.readers == 0 || write && p.writers == 0) {
+        return EINVAL;
+    }
+    if add != 0 && (read && p.readers == i32::MAX || write && p.writers == i32::MAX) {
+        return EINVAL;
+    }
+    if read {
+        if add != 0 {
+            p.readers += 1;
+            p.reader_generation = p.reader_generation.wrapping_add(1);
+        } else {
+            p.readers -= 1;
+        }
+    }
+    if write {
+        if add != 0 {
+            p.writers += 1;
+            p.writer_generation = p.writer_generation.wrapping_add(1);
+        } else {
+            p.writers -= 1;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn fk_pipe_peer_snapshot(p: &Pipe, mode: i32) -> u64 {
+    match mode {
+        0 if p.writers == 0 => p.writer_generation,
+        1 => p.reader_generation,
+        _ => u64::MAX,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_pipe_needs_peer(p: &Pipe, mode: i32, generation: u64, nonblock: i32) -> i32 {
+    if nonblock != 0 {
+        return 0;
+    }
+    match mode {
+        0 => (p.writers == 0 && p.writer_generation == generation) as i32,
+        1 => (p.readers == 0 && p.reader_generation == generation) as i32,
+        _ => 0,
+    }
 }
 
 #[no_mangle]
@@ -403,5 +498,18 @@ mod tests {
         assert_eq!(fk_pipe_finish_read(&mut p, token, 2), 4);
         p.copy(&mut data[..4]);
         assert_eq!(&data[..4], b"cdef");
+    }
+
+    #[test]
+    fn fifo_endpoint_generations_keep_short_lived_peer_connections() {
+        let mut p = pipe(false);
+        let generation = fk_pipe_peer_snapshot(&p, 0);
+        assert_eq!(fk_pipe_endpoint_change(&mut p, 0, 1), 0);
+        assert_eq!(fk_pipe_needs_peer(&p, 0, generation, 0), 1);
+        assert_eq!(fk_pipe_endpoint_change(&mut p, 1, 1), 0);
+        assert_eq!(fk_pipe_endpoint_change(&mut p, 1, 0), 0);
+        assert_eq!(fk_pipe_needs_peer(&p, 0, generation, 0), 0);
+        assert_eq!(fk_pipe_endpoint_change(&mut p, 1, 0), EINVAL);
+        assert_eq!(fk_pipe_endpoint_change(&mut p, 0, 0), 0);
     }
 }

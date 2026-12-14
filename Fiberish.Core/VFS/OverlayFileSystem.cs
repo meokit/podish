@@ -600,6 +600,7 @@ public class OverlayInode : MappingBackedInode
         get => ((OverlaySuperBlock)SuperBlock).GetFifoState(_state, false)?.Pipe;
         set => ((OverlaySuperBlock)SuperBlock).SetFifoPipe(_state, value);
     }
+    internal override Lock NamedPipeGate => SuperBlock.Lock;
 
     public OverlayInode(SuperBlock sb, Dentry? lower, Dentry? upper)
         : this(sb, lower != null ? [lower] : null, upper, null)

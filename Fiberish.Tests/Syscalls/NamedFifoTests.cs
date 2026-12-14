@@ -12,6 +12,117 @@ namespace Fiberish.Tests.Syscalls;
 [Collection("ExternalPageManagerSerial")]
 public class NamedFifoTests
 {
+#if FIBER_NATIVE_KERNEL
+    [Theory]
+    [InlineData("tmpfs")]
+    [InlineData("overlay-tmpfs")]
+    public async Task ConcurrentAliasOpenAndFinalCloseShareOneTransport(string backend)
+    {
+        using var workspace = new TestWorkspace("fifo-race-");
+        using var first = new FifoEnv(backend: backend, source: workspace.RootPath);
+        Assert.True(first.Engine.CopyToUser(0x61000100, "/alias\0"u8));
+        Assert.Equal(0, await first.Call("SysLink", 0x61000000, 0x61000100));
+        using var second = new FifoEnv(first);
+        var firstDentry = first.Syscalls.ResolvePath("/fifo").loc.Dentry!;
+        var secondDentry = second.Syscalls.ResolvePath("/alias").loc.Dentry!;
+        var open = typeof(SyscallManager).GetMethod("OpenNamedFifo", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        using var start = new Barrier(2);
+        first.Syscalls.FifoOpenFaultForTesting = stage =>
+        {
+            if (stage == FifoOpenCheckpoint.Reserved && !start.SignalAndWait(TimeSpan.FromSeconds(5)))
+                throw new TimeoutException("Concurrent FIFO opens did not rendezvous");
+        };
+        second.Syscalls.FifoOpenFaultForTesting = first.Syscalls.FifoOpenFaultForTesting;
+        Task<int> Open(FifoEnv env, Dentry dentry) => System.Threading.Tasks.Task.Run(async () =>
+            await (ValueTask<int>)open.Invoke(env.Syscalls,
+                [dentry, FileFlags.O_RDWR | FileFlags.O_NONBLOCK, env.Mount, env.Task])!);
+        var results = await System.Threading.Tasks.Task.WhenAll(Open(first, firstDentry), Open(second, secondDentry))
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.All(results, fd => Assert.True(fd >= 0));
+        var one = first.Syscalls.GetFD(results[0])!;
+        var two = second.Syscalls.GetFD(results[1])!;
+        Assert.Same(one.IoInode, two.IoInode);
+        var pipe = Assert.IsType<PipeInode>(one.IoInode);
+        Assert.Equal(1, pipe.WriteFromHost(first.Task, one, "x"u8, 0));
+        var bytes = new byte[1];
+        Assert.Equal(1, pipe.ReadToHost(second.Task, two, bytes, 0));
+        Assert.Equal((byte)'x', bytes[0]);
+        using var closeStart = new Barrier(2);
+        Task Close(FifoEnv env, int fd) => System.Threading.Tasks.Task.Run(() =>
+        {
+            if (!closeStart.SignalAndWait(TimeSpan.FromSeconds(5))) throw new TimeoutException("FIFO close rendezvous");
+            env.Syscalls.FreeFD(fd);
+        });
+        await System.Threading.Tasks.Task.WhenAll(Close(first, results[0]), Close(second, results[1]))
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Null(firstDentry.Inode!.NamedPipe);
+        Assert.Null(secondDentry.Inode!.NamedPipe);
+        Assert.True(pipe.IsPipeStorageReleased);
+    }
+
+    [Fact]
+    public async Task AliasOpenRacesBlockedPeerRetirementWithoutLeakingTransport()
+    {
+        using var workspace = new TestWorkspace("fifo-retirement-race-");
+        using var first = new FifoEnv(backend: "overlay-tmpfs", source: workspace.RootPath);
+        Assert.True(first.Engine.CopyToUser(0x61000100, "/alias\0"u8));
+        Assert.Equal(0, await first.Call("SysLink", 0x61000000, 0x61000100));
+        using var second = new FifoEnv(first);
+        var alias = second.Syscalls.ResolvePath("/alias").loc.Dentry!;
+        var pending = first.Open(FileFlags.O_RDONLY);
+        Assert.False(pending.IsCompleted);
+        var method = typeof(SyscallManager).GetMethod("OpenNamedFifo", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        using var start = new Barrier(2);
+        second.Syscalls.FifoOpenFaultForTesting = stage =>
+        {
+            if (stage == FifoOpenCheckpoint.Reserved && !start.SignalAndWait(TimeSpan.FromSeconds(5)))
+                throw new TimeoutException("FIFO peer did not rendezvous with retirement");
+        };
+        var open = System.Threading.Tasks.Task.Run(async () =>
+            await (ValueTask<int>)method.Invoke(second.Syscalls,
+                [alias, FileFlags.O_RDWR | FileFlags.O_NONBLOCK, second.Mount, second.Task])!);
+        var retire = System.Threading.Tasks.Task.Run(() =>
+        {
+            if (!start.SignalAndWait(TimeSpan.FromSeconds(5))) throw new TimeoutException("FIFO retirement rendezvous");
+            first.Task.Exited = true;
+            first.Scheduler.DetachTask(first.Task);
+        });
+        await System.Threading.Tasks.Task.WhenAll(open, retire).WaitAsync(TimeSpan.FromSeconds(10));
+        var fd = await open;
+        Assert.True(fd >= 0);
+        var file = second.Syscalls.GetFD(fd)!;
+        var pipe = Assert.IsType<PipeInode>(file.IoInode);
+        Assert.Same(pipe, alias.Inode!.NamedPipe);
+        Assert.Equal(1, pipe.WriteFromHost(second.Task, file, "y"u8, 0));
+        var data = new byte[1];
+        Assert.Equal(1, pipe.ReadToHost(second.Task, file, data, 0));
+        second.Syscalls.FreeFD(fd);
+        Assert.Null(alias.Inode.NamedPipe);
+        Assert.True(pipe.IsPipeStorageReleased);
+    }
+
+    [Fact]
+    public async Task ReadinessRegistrationWaitsForReservedHeadToBeReleased()
+    {
+        using var env = new FifoEnv();
+        var fd = await env.Open(FileFlags.O_RDWR | FileFlags.O_NONBLOCK);
+        var file = env.Syscalls.GetFD(fd)!;
+        var pipe = Assert.IsType<PipeInode>(file.IoInode);
+        Assert.Equal(1, pipe.WriteFromHost(env.Task, file, "x"u8, 0));
+        var bytes = new byte[1];
+        Assert.Equal(1, pipe.ReserveSpliced(bytes, out var token));
+        Assert.Equal(0, pipe.Poll(file, LinuxConstants.POLLIN));
+        var fired = 0;
+        using var registration = pipe.RegisterWaitHandle(file, env.Task, () => fired++, LinuxConstants.POLLIN);
+        Assert.NotNull(registration);
+        env.Drain();
+        Assert.Equal(0, fired);
+        pipe.FinishSpliced(token, 0);
+        env.Drain();
+        Assert.Equal(1, fired);
+        Assert.Equal(1, pipe.ReadToHost(env.Task, file, bytes, 0));
+    }
+#endif
     [Theory]
     [InlineData(FileFlags.O_RDONLY)]
     [InlineData(FileFlags.O_WRONLY)]

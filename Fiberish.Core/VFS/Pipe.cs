@@ -46,17 +46,24 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
     private readonly PooledReadWriteWaitQueues _waitQueues;
     private readonly WaitHandle _writeHandle;
     private bool _lifecycleClosed;
+#if FIBER_NATIVE_KERNEL
+    private int _readerCount => _ring.EndpointCount(false);
+    private int _writerCount => _ring.EndpointCount(true);
+    private ulong _readerGeneration => _ring.EndpointGeneration(false);
+    private ulong _writerGeneration => _ring.EndpointGeneration(true);
+#else
     private int _readerCount;
-    private bool _readersClosed;
     private int _writerCount;
+    private ulong _readerGeneration;
+    private ulong _writerGeneration;
+#endif
+    private bool _readersClosed;
     private bool _writersClosed;
     private int _pipeAccountUid = -1;
     private int _pipeAccountPages;
     private bool _pipeAccountReleased;
     private readonly Inode? _namedOwner;
     private AsyncWaitQueue? _openQueue;
-    private ulong _readerGeneration;
-    private ulong _writerGeneration;
 
     public PipeInode(KernelScheduler scheduler, bool packetMode = false)
         : this(scheduler, packetMode, null)
@@ -465,8 +472,12 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
     {
         using (EnterStateScope())
         {
+#if FIBER_NATIVE_KERNEL
+            _ring.ChangeEndpoint(0, true);
+#else
             _readerCount++;
             _readerGeneration++;
+#endif
             _readersClosed = false;
             if (_namedOwner != null)
             {
@@ -480,8 +491,12 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
     {
         using (EnterStateScope())
         {
+#if FIBER_NATIVE_KERNEL
+            _ring.ChangeEndpoint(1, true);
+#else
             _writerCount++;
             _writerGeneration++;
+#endif
             _writersClosed = false;
             if (_namedOwner != null)
             {
@@ -495,14 +510,18 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
     {
         using (EnterStateScope())
         {
+#if FIBER_NATIVE_KERNEL
+            _ring.ChangeEndpoint(0, false);
+#else
             _readerCount--;
+#endif
             if (_readerCount <= 0)
             {
                 _readersClosed = true;
                 _writeHandle.Set(); // Wake up writers (EPIPE)
             }
 
-            if (_readerCount <= 0 && _writerCount <= 0)
+            if (EndpointsEmpty())
                 CloseLifecycleOnce();
         }
     }
@@ -511,14 +530,18 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
     {
         using (EnterStateScope())
         {
+#if FIBER_NATIVE_KERNEL
+            _ring.ChangeEndpoint(1, false);
+#else
             _writerCount--;
+#endif
             if (_writerCount <= 0)
             {
                 _writersClosed = true;
                 _readHandle.Set(); // Wake up readers (EOF)
             }
 
-            if (_readerCount <= 0 && _writerCount <= 0)
+            if (EndpointsEmpty())
                 CloseLifecycleOnce();
         }
     }
@@ -547,42 +570,52 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         using (EnterStateScope())
         {
             RefreshAsyncReader(linuxFile);
-        }
-
-        const int O_ACCMODE = 3;
-        var mode = (int)linuxFile.Flags & O_ACCMODE;
-        if (_namedOwner != null)
-        {
-            // One snapshot serves open rendezvous and the reader's initial-HUP
-            // suppression. A reader opened with a live writer already has history.
-            linuxFile.FifoPeerGeneration = mode == (int)FileFlags.O_RDONLY
-                ? _writerCount == 0 ? _writerGeneration : ulong.MaxValue
-                : mode == (int)FileFlags.O_WRONLY ? _readerGeneration : ulong.MaxValue;
-        }
-        if (mode == (int)FileFlags.O_RDONLY)
-        {
-            AddReader();
-        }
-        else if (mode == (int)FileFlags.O_RDWR)
-        {
-            AddReader();
-            AddWriter();
-        }
-        else
-        {
-            AddWriter();
+            const int O_ACCMODE = 3;
+            var mode = (int)linuxFile.Flags & O_ACCMODE;
+            if (_namedOwner != null)
+            {
+#if FIBER_NATIVE_KERNEL
+                linuxFile.FifoPeerGeneration = _ring.PeerSnapshot(mode);
+#else
+                // One snapshot serves open rendezvous and initial-HUP suppression.
+                linuxFile.FifoPeerGeneration = mode == (int)FileFlags.O_RDONLY
+                    ? _writerCount == 0 ? _writerGeneration : ulong.MaxValue
+                    : mode == (int)FileFlags.O_WRONLY ? _readerGeneration : ulong.MaxValue;
+#endif
+            }
+            if (mode == (int)FileFlags.O_RDONLY) AddReader();
+            else if (mode == (int)FileFlags.O_RDWR)
+            {
+                AddReader();
+                AddWriter();
+            }
+            else AddWriter();
         }
     }
 
-    internal bool HasReaders => _readerCount != 0;
+    internal bool HasReaders { get { using var scope = EnterStateScope(); return _readerCount != 0; } }
+
+    private bool EndpointsEmpty() =>
+#if FIBER_NATIVE_KERNEL
+        _ring.EndpointsEmpty;
+#else
+        _readerCount <= 0 && _writerCount <= 0;
+#endif
 
     internal void ReleaseIfUnopened()
     {
-        if (_namedOwner != null && _readerCount == 0 && _writerCount == 0) CloseLifecycleOnce();
+        using var scope = EnterStateScope();
+        if (_namedOwner != null && EndpointsEmpty()) CloseLifecycleOnce();
     }
 
     internal bool NeedsOpenPeer(LinuxFile file)
     {
+        using var scope = EnterStateScope();
+        if (_lifecycleClosed) return false;
+#if FIBER_NATIVE_KERNEL
+        return _ring.NeedsPeer((int)(file.Flags & FileFlags.O_ACCMODE), file.FifoPeerGeneration,
+            (file.Flags & FileFlags.O_NONBLOCK) != 0);
+#else
         if ((file.Flags & FileFlags.O_NONBLOCK) != 0) return false;
         return (file.Flags & FileFlags.O_ACCMODE) switch
         {
@@ -590,32 +623,59 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             FileFlags.O_WRONLY => _readerCount == 0 && _readerGeneration == file.FifoPeerGeneration,
             _ => false
         };
+#endif
     }
 
     internal async ValueTask<int> WaitForOpenPeer(LinuxFile file, FiberTask task)
     {
-        while (NeedsOpenPeer(file))
+        while (true)
         {
-            if (task.Exited || task.IsRetiring || task.HasInterruptingPendingSignal())
-                return -(int)Errno.ERESTARTSYS;
-            var queue = _openQueue ??= _waitQueues.Scheduler.RentAsyncWaitQueue();
-            queue.Reset();
+            AsyncWaitQueue queue;
+            using (EnterStateScope())
+            {
+                if (!NeedsOpenPeer(file)) return 0;
+                if (task.Exited || task.IsRetiring || task.HasInterruptingPendingSignal())
+                    return -(int)Errno.ERESTARTSYS;
+                queue = _openQueue ??= _waitQueues.Scheduler.RentAsyncWaitQueue();
+                queue.Reset();
+            }
             if (await queue.WaitInterruptiblyAsync(task) == AwaitResult.Interrupted)
                 return -(int)Errno.ERESTARTSYS;
         }
-        return 0;
     }
 
-    private bool HasReadEvent(LinuxFile file) => _count != 0 ||
+    private bool HasReadEvent(LinuxFile file)
+    {
+        using var scope = EnterStateScope();
+        if (_lifecycleClosed) return true;
+        return
+#if FIBER_NATIVE_KERNEL
+        _ring.Readable(1, false) > 0 ||
+#else
+        _count != 0 ||
+#endif
         (_writersClosed && (_namedOwner == null || file.FifoPeerGeneration != _writerGeneration));
+    }
+
+    private bool HasNamedReadEvent(LinuxFile file, short events)
+    {
+        using var scope = EnterStateScope();
+        if (_lifecycleClosed) return true;
+#if FIBER_NATIVE_KERNEL
+        var hasData = _ring.Readable(1, false) > 0;
+#else
+        var hasData = _count > 0;
+#endif
+        return ((events & 1) != 0 && hasData) ||
+               (_writersClosed && file.FifoPeerGeneration != _writerGeneration);
+    }
 
     private IDisposable? RegisterNamedWait(LinuxFile file, FiberTask? task, Action callback, short events, bool edge)
     {
         const short input = 1, output = 4, error = 8, hup = 16;
         var mode = file.Flags & FileFlags.O_ACCMODE;
         var read = mode != FileFlags.O_WRONLY ? new QueueReadinessWatch((short)(input | hup),
-            () => ((events & input) != 0 && _count > 0) ||
-                  (_writersClosed && file.FifoPeerGeneration != _writerGeneration),
+            () => HasNamedReadEvent(file, events),
             _readHandle, _readHandle.Reset) : default;
         var write = mode != FileFlags.O_RDONLY ? new QueueReadinessWatch((short)(output | error),
             () => _readersClosed || ((events & output) != 0 && HasWritableBuffer()),
@@ -1179,6 +1239,15 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
 
     public override void Release(LinuxFile linuxFile)
     {
+        if (_namedOwner != null)
+        {
+            lock (_namedOwner.NamedPipeGate) ReleaseCore(linuxFile);
+        }
+        else ReleaseCore(linuxFile);
+    }
+
+    private void ReleaseCore(LinuxFile linuxFile)
+    {
         if (_namedOwner == null) base.Release(linuxFile);
         using (EnterStateScope())
         {
@@ -1224,8 +1293,10 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         _head = 0;
         _tail = 0;
 #endif
+#if !FIBER_NATIVE_KERNEL
         _readerCount = 0;
         _writerCount = 0;
+#endif
         _readersClosed = true;
         _writersClosed = true;
         _readHandle.Reset();

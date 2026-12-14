@@ -757,6 +757,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     // Metadata survives final FIFO close; the lazily allocated stream does not.
     // Inode identity (not pathname) makes hard links and renames share a stream.
     internal virtual PipeInode? NamedPipe { get; set; }
+    internal virtual Lock NamedPipeGate => Lock;
 
     /// <summary>
     ///     Optional per-inode page cache / address_space.

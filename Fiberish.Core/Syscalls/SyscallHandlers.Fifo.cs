@@ -26,15 +26,6 @@ public partial class SyscallManager
 #endif
 
         var inode = dentry.Inode!;
-        if ((flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY &&
-            (flags & FileFlags.O_NONBLOCK) != 0 && inode.NamedPipe?.HasReaders != true)
-        {
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
-            table.Unreserve(fd);
-#endif
-            return ValueTask.FromResult(-(int)Errno.ENXIO);
-        }
-
         // Reserve without publishing a file: siblings must not fget/close an
         // incompletely opened FIFO, and concurrent opens cannot steal its fd.
 #if !FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
@@ -47,9 +38,24 @@ public partial class SyscallManager
         {
             FifoOpenFaultForTesting?.Invoke(FifoOpenCheckpoint.Reserved);
             file = new LinuxFile(dentry, flags, mount) { SuppressCloseNotification = true };
-            var pipe = inode.NamedPipe ??= new PipeInode(task.CommonKernel, false, inode);
-            pipe.Open(file);
-            file.NamedPipe = pipe;
+            PipeInode pipe;
+            lock (inode.NamedPipeGate)
+            {
+#if FIBER_NATIVE_KERNEL
+                var current = inode.NamedPipe;
+                var plan = NativePipe.FifoOpenPlan(current != null, current?.HasReaders == true,
+                    (int)(flags & FileFlags.O_ACCMODE), (flags & FileFlags.O_NONBLOCK) != 0);
+                if (plan < 0) return ValueTask.FromResult(plan);
+                pipe = plan != 0 ? inode.NamedPipe = new PipeInode(task.CommonKernel, false, inode) : current!;
+#else
+                if ((flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY &&
+                    (flags & FileFlags.O_NONBLOCK) != 0 && inode.NamedPipe?.HasReaders != true)
+                    return ValueTask.FromResult(-(int)Errno.ENXIO);
+                pipe = inode.NamedPipe ??= new PipeInode(task.CommonKernel, false, inode);
+#endif
+                pipe.Open(file);
+                file.NamedPipe = pipe;
+            }
             FifoOpenFaultForTesting?.Invoke(FifoOpenCheckpoint.Attached);
             if (pipe.NeedsOpenPeer(file))
             {
@@ -66,7 +72,7 @@ public partial class SyscallManager
             if (!transferred)
             {
                 file?.Close();
-                inode.NamedPipe?.ReleaseIfUnopened();
+                lock (inode.NamedPipeGate) inode.NamedPipe?.ReleaseIfUnopened();
                 table.Unreserve(fd);
                 ReleaseFdTable(table, task.Process);
             }
@@ -111,13 +117,10 @@ public partial class SyscallManager
             // resource ownership separately so retirement still rolls back open.
             if (!task.TryEnterAsyncOperation(null, out operation) || operation == null)
                 return -(int)Errno.ERESTARTSYS;
-            operation.TryAddRegistration(pending);
-            var rc = await pipe.WaitForOpenPeer(pending.File!, task);
+            if (!operation.TryAddRegistration(pending)) return -(int)Errno.ERESTARTSYS;
+            var rc = await pending.StartWait(pipe);
             if (rc != 0) return rc;
-            if (task.Exited || task.IsRetiring) return -(int)Errno.ERESTARTSYS;
-            PublishFifo(pending.Table!, pending.File!, pending.Fd);
-            pending.File = null; // descriptor table now owns the reference
-            return pending.Fd;
+            return pending.TryPublish(this) ? pending.Fd : -(int)Errno.ERESTARTSYS;
         }
         catch (Exception ex)
         {
@@ -133,20 +136,43 @@ public partial class SyscallManager
     private sealed class PendingFifoOpen(SharedFdTable table,
         FiberTask task, LinuxFile file, int fd) : ITaskAsyncRegistration
     {
-        public SharedFdTable? Table { get; private set; } = table;
+        private readonly Lock _gate = new();
+        private SharedFdTable? _table = table;
+        private LinuxFile? _file = file;
         public FiberTask Task { get; } = task;
-        public LinuxFile? File { get; set; } = file;
         public int Fd { get; } = fd;
-        public bool IsActive => Table != null;
+        public bool IsActive { get { lock (_gate) return _table != null; } }
         public void Cancel() => Dispose();
+
+        public ValueTask<int> StartWait(PipeInode pipe)
+        {
+            lock (_gate)
+                return _file == null ? ValueTask.FromResult(-(int)Errno.ERESTARTSYS) : pipe.WaitForOpenPeer(_file, Task);
+        }
+
+        public bool TryPublish(SyscallManager manager)
+        {
+            lock (_gate)
+            {
+                if (_table == null || _file == null || Task.Exited || Task.IsRetiring) return false;
+                manager.PublishFifo(_table, _file, Fd);
+                _file = null; // descriptor table owns the reference
+                return true;
+            }
+        }
 
         public void Dispose()
         {
-            var ownedTable = Table;
-            if (ownedTable == null) return;
-            Table = null;
-            var ownedFile = File;
-            File = null;
+            SharedFdTable? ownedTable;
+            LinuxFile? ownedFile;
+            lock (_gate)
+            {
+                ownedTable = _table;
+                if (ownedTable == null) return;
+                _table = null;
+                ownedFile = _file;
+                _file = null;
+            }
             ownedFile?.Close();
             ownedTable.Unreserve(Fd);
             ReleaseFdTable(ownedTable, Task.Process);

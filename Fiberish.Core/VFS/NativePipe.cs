@@ -24,6 +24,19 @@ internal sealed unsafe class NativePipe : SafeHandleZeroOrMinusOneIsInvalid
     internal int Count => IsClosed ? 0 : fk_pipe_count(this);
     internal int Space => IsClosed ? 0 : fk_pipe_space(this);
     internal int Resize(int capacity) => fk_pipe_resize(this, capacity);
+    internal int EndpointCount(bool writer) => fk_pipe_endpoint_count(this, writer ? 1 : 0);
+    internal bool EndpointsEmpty => fk_pipe_endpoints_empty(this) != 0;
+    internal static int FifoOpenPlan(bool exists, bool readers, int mode, bool nonblock) =>
+        fk_fifo_open_plan(exists ? 1 : 0, readers ? 1 : 0, mode, nonblock ? 1 : 0);
+    internal ulong EndpointGeneration(bool writer) => fk_pipe_endpoint_generation(this, writer ? 1 : 0);
+    internal void ChangeEndpoint(int mode, bool add)
+    {
+        if (fk_pipe_endpoint_change(this, mode, add ? 1 : 0) != 0)
+            throw new InvalidOperationException("Invalid pipe endpoint transition");
+    }
+    internal ulong PeerSnapshot(int mode) => fk_pipe_peer_snapshot(this, mode);
+    internal bool NeedsPeer(int mode, ulong generation, bool nonblock) =>
+        fk_pipe_needs_peer(this, mode, generation, nonblock ? 1 : 0) != 0;
     internal int Readable(int capacity, bool eof) => fk_pipe_readable(this, capacity, eof ? 1 : 0);
     internal short Poll(int mode, short events, bool readersClosed, bool hangup) =>
         (short)fk_pipe_poll(this, mode, events, readersClosed ? 1 : 0, hangup ? 1 : 0);
@@ -79,6 +92,13 @@ internal sealed unsafe class NativePipe : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern nint fk_pipe_new(int limit, int packetMode);
     [DllImport(Lib)] private static extern void fk_pipe_drop(nint pipe);
     [DllImport(Lib)] private static extern int fk_pipe_resize(NativePipe pipe, int target);
+    [DllImport(Lib)] private static extern int fk_pipe_endpoint_count(NativePipe pipe, int writer);
+    [DllImport(Lib)] private static extern int fk_pipe_endpoints_empty(NativePipe pipe);
+    [DllImport(Lib)] private static extern int fk_fifo_open_plan(int exists, int readers, int mode, int nonblock);
+    [DllImport(Lib)] private static extern ulong fk_pipe_endpoint_generation(NativePipe pipe, int writer);
+    [DllImport(Lib)] private static extern int fk_pipe_endpoint_change(NativePipe pipe, int mode, int add);
+    [DllImport(Lib)] private static extern ulong fk_pipe_peer_snapshot(NativePipe pipe, int mode);
+    [DllImport(Lib)] private static extern int fk_pipe_needs_peer(NativePipe pipe, int mode, ulong generation, int nonblock);
     [DllImport(Lib)] private static extern int fk_pipe_count(NativePipe pipe);
     [DllImport(Lib)] private static extern int fk_pipe_packet_count(NativePipe pipe);
     [DllImport(Lib)] private static extern int fk_pipe_space(NativePipe pipe);
