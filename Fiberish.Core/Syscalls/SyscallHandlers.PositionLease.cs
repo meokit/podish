@@ -118,56 +118,13 @@ public partial class SyscallManager
         return await SendfileReserved(engine, input, output, offset, count, first, second, task);
     }
 
+    // Vector I/O claims the position only around each synchronous commit, after
+    // any user-page or driver await has completed.
     private static ValueTask<int> RunReadWithPosition(Engine engine, LinuxFile file, Iovec[] iovs, int count,
-        long offset, int flags)
-    {
-        if (offset != -1 || file.IoInode is PipeInode || file.IsPathOnly ||
-            (file.Flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY || file.OpenedInode == null ||
-            file.OpenedInode.Type == InodeType.Directory)
-            return DoReadVUncoordinated(engine, file, iovs, count, offset, flags);
-        var task = engine.Owner as FiberTask;
-        if (file.TryBeginPosition()) return ReadReserved(engine, file, iovs, count, offset, flags, task);
-        return WaitThenRead(engine, file, iovs, count, offset, flags, task);
-    }
-
-    private static ValueTask<int> ReadReserved(Engine engine, LinuxFile file, Iovec[] iovs, int count,
-        long offset, int flags, FiberTask? task)
-    {
-        var lease = new PositionLease(file);
-        try { return lease.Complete(DoReadVUncoordinated(engine, file, iovs, count, offset, flags), task); }
-        finally { lease.Dispose(); }
-    }
-
-    private static async ValueTask<int> WaitThenRead(Engine engine, LinuxFile file, Iovec[] iovs, int count,
-        long offset, int flags, FiberTask? task)
-    {
-        if (!await WaitForPosition(file, task)) return -(int)Errno.ERESTARTSYS;
-        return await ReadReserved(engine, file, iovs, count, offset, flags, task);
-    }
+        long offset, int flags) => DoReadVUncoordinated(engine, file, iovs, count, offset, flags);
 
     private static ValueTask<int> RunWriteWithPosition(SyscallManager sm, Engine engine, LinuxFile file,
-        Iovec[] iovs, int count, long offset, int flags)
-    {
-        if (offset != -1 || file.IoInode is PipeInode || file.WantWrite() < 0 || file.OpenedInode == null)
-            return DoWriteVUncoordinated(sm, engine, file, iovs, count, offset, flags);
-        var task = engine.Owner as FiberTask;
-        if (file.TryBeginPosition()) return WriteReserved(sm, engine, file, iovs, count, offset, flags, task);
-        return WaitThenWrite(sm, engine, file, iovs, count, offset, flags, task);
-    }
-
-    private static ValueTask<int> WriteReserved(SyscallManager sm, Engine engine, LinuxFile file, Iovec[] iovs,
-        int count, long offset, int flags, FiberTask? task)
-    {
-        var lease = new PositionLease(file);
-        try { return lease.Complete(DoWriteVUncoordinated(sm, engine, file, iovs, count, offset, flags), task); }
-        finally { lease.Dispose(); }
-    }
-
-    private static async ValueTask<int> WaitThenWrite(SyscallManager sm, Engine engine, LinuxFile file, Iovec[] iovs,
-        int count, long offset, int flags, FiberTask? task)
-    {
-        if (!await WaitForPosition(file, task)) return -(int)Errno.ERESTARTSYS;
-        return await WriteReserved(sm, engine, file, iovs, count, offset, flags, task);
-    }
+        Iovec[] iovs, int count, long offset, int flags) =>
+        DoWriteVUncoordinated(sm, engine, file, iovs, count, offset, flags);
 }
 #endif

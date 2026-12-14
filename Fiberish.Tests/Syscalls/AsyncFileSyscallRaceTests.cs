@@ -120,6 +120,11 @@ public partial class FsFdReviewRegressionTests
 
         var pending = env.Call("SysWrite", (uint)fd, DataPtr, 4);
         Assert.False(pending.IsCompleted);
+#if FIBER_NATIVE_KERNEL
+        var file = env.Sm.GetFD(fd)!;
+        Assert.True(file.TryBeginPosition());
+        file.EndPosition();
+#endif
         Assert.Equal(newOffset, await env.Call("SysLseek", (uint)fd, (uint)newOffset));
         provider.Complete("1234"u8.ToArray());
 
@@ -142,6 +147,11 @@ public partial class FsFdReviewRegressionTests
 
         var pending = env.Call("SysWrite", (uint)fd, ColdAddress, 4);
         Assert.False(pending.IsCompleted);
+#if FIBER_NATIVE_KERNEL
+        var file = env.Sm.GetFD(fd)!;
+        Assert.True(file.TryBeginPosition());
+        file.EndPosition();
+#endif
         Assert.Equal(newOffset, await env.Call("SysLseek", (uint)fd, (uint)newOffset));
         provider.Complete("DATA"u8.ToArray());
 

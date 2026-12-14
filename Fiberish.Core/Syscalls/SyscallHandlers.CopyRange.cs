@@ -30,10 +30,15 @@ public partial class SyscallManager
         var nrSegs = (long)(uint)a3;
         var flags = (int)a4;
 
+#if FIBER_NATIVE_KERNEL
+        var policyError = NativeFileState.VmspliceValidate((uint)nrSegs, (uint)flags);
+        if (policyError != 0) return ValueTask.FromResult(policyError);
+#else
         if (nrSegs < 0 || nrSegs > MaxVmspliceSegs)
             return ValueTask.FromResult(-(int)Errno.EINVAL);
         if ((flags & ~(SpliceFMove | SpliceFNonBlock | SpliceFMore | SpliceFGift)) != 0)
             return ValueTask.FromResult(-(int)Errno.EINVAL);
+#endif
 
         if (!FileIoLease.TryAcquire(this, fd, out var file, out var lease))
             return ValueTask.FromResult(-(int)Errno.EBADF);
@@ -84,6 +89,21 @@ public partial class SyscallManager
                         if (copyError != 0) return total > 0 ? total : copyError;
 
                         var written = pipe.WriteFromHost(task, file, buffer.AsSpan(0, chunk), 0);
+#if FIBER_NATIVE_KERNEL
+                        var writeStep = NativeFileState.VmspliceStep(true, written, total, nonBlock);
+                        if (writeStep == 1) return total;
+                        if (writeStep == 2) return written;
+                        if (writeStep == 4) { task.PostSignal((int)Signal.SIGPIPE); return written; }
+                        if (writeStep == 3)
+                        {
+                            var minWritableBytes = chunk <= PipeInode.PipeBuf ? chunk : 1;
+                            var operation = pipe.WaitForWrite(file, task, minWritableBytes);
+                            if (!operation.IsCompleted) rentedIovs.TrackPending(task);
+                            if (await rented.Track(operation, task) == AwaitResult.Interrupted)
+                                return total > 0 ? total : -(int)Errno.ERESTARTSYS;
+                            continue;
+                        }
+#else
                         if (written == -(int)Errno.EAGAIN)
                         {
                             if (total > 0) return total;
@@ -105,6 +125,7 @@ public partial class SyscallManager
                         }
 
                         if (written < 0) return total > 0 ? total : written;
+#endif
                         total += written;
                         baseAddr += (uint)written;
                         remaining -= written;
@@ -141,6 +162,17 @@ public partial class SyscallManager
                 {
                     var capacity = Math.Min(remaining, buffer.Length);
                     var count = pipe.PeekReadableLength(capacity);
+#if FIBER_NATIVE_KERNEL
+                    var readStep = NativeFileState.VmspliceStep(false, count, total, nonBlock);
+                    if (readStep == 1) return total;
+                    if (readStep == 2) return count;
+                    if (readStep == 3)
+                    {
+                        if (await rented.Track(pipe.WaitForRead(file, task), task) == AwaitResult.Interrupted)
+                            return -(int)Errno.ERESTARTSYS;
+                        continue;
+                    }
+#else
                     if (count == -(int)Errno.EAGAIN)
                     {
                         if (total > 0 || nonBlock) return total > 0 ? total : count;
@@ -149,6 +181,8 @@ public partial class SyscallManager
                         continue;
                     }
                     if (count <= 0) return total > 0 ? total : count;
+
+#endif
 
                     if (!engine.IsUserRange(address, (uint)count))
                         return total > 0 ? total : -(int)Errno.EFAULT;
@@ -214,11 +248,16 @@ public partial class SyscallManager
     private static async ValueTask<int> CopyFileRangeAsync(Engine engine, FiberTask task, LinuxFile fileIn,
         LinuxFile fileOut, ulong offInPtr, ulong offOutPtr, uint len)
     {
+#if FIBER_NATIVE_KERNEL
+        var accessError = NativeFileState.CopyAccess(fileIn.IsPathOnly, fileOut.IsPathOnly, (uint)fileIn.Flags, (uint)fileOut.Flags);
+        if (accessError != 0) return accessError;
+#else
         if (fileIn.IsPathOnly || fileOut.IsPathOnly) return -(int)Errno.EBADF;
 
         if ((fileIn.Flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY) return -(int)Errno.EBADF;
         if ((fileOut.Flags & FileFlags.O_ACCMODE) == FileFlags.O_RDONLY) return -(int)Errno.EBADF;
         if ((fileOut.Flags & FileFlags.O_APPEND) != 0) return -(int)Errno.EBADF;
+#endif
 
         long readOffset;
         long writeOffset;
@@ -244,9 +283,14 @@ public partial class SyscallManager
             writeOffset = fileOut.Position;
         }
 
+#if FIBER_NATIVE_KERNEL
+        bool OffsetsAreValid() => NativeFileState.CopyOffsets(readOffset, writeOffset, len,
+            ReferenceEquals(fileIn.OpenedInode, fileOut.OpenedInode)) == 0;
+#else
         bool OffsetsAreValid() => readOffset >= 0 && writeOffset >= 0 &&
             (!ReferenceEquals(fileIn.OpenedInode, fileOut.OpenedInode) ||
              Math.Abs(readOffset - writeOffset) >= len);
+#endif
 
         if (!OffsetsAreValid()) return -(int)Errno.EINVAL;
 
@@ -268,6 +312,20 @@ public partial class SyscallManager
             {
                 var chunk = (int)Math.Min(remaining, buffer.Length);
                 var read = await fileIn.IoInode!.ReadToHostAsync(task, fileIn, buffer.AsMemory(0, chunk), readOffset);
+#if FIBER_NATIVE_KERNEL
+                var readStep = NativeFileState.CopyRead(read, total,
+                    (offInPtr == 0 && readOffset != fileIn.Position) ||
+                    (offOutPtr == 0 && writeOffset != fileOut.Position));
+                if (readStep == 1) break;
+                if (readStep == 2) return read;
+                if (readStep == 3)
+                {
+                    if (offInPtr == 0) readOffset = fileIn.Position;
+                    if (offOutPtr == 0) writeOffset = fileOut.Position;
+                    if (!OffsetsAreValid()) return -(int)Errno.EINVAL;
+                    continue;
+                }
+#else
                 if (read < 0)
                 {
                     if (total == 0) return read;
@@ -283,15 +341,22 @@ public partial class SyscallManager
                     continue;
                 }
                 if (read == 0) break;
+#endif
 
                 var written = fileOut.IoInode!.WriteFromHost(task, fileOut, buffer.AsSpan(0, read),
                     writeOffset);
+#if FIBER_NATIVE_KERNEL
+                var writeStep = NativeFileState.CopyWrite(written, total);
+                if (writeStep == 1) break;
+                if (writeStep == 2) return written;
+#else
                 if (written < 0)
                 {
                     if (total == 0) return written;
                     break;
                 }
                 if (written == 0) break;
+#endif
 
                 total += written;
                 readOffset += written;

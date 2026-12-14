@@ -1665,17 +1665,45 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                 buffer ??= new byte[LinuxConstants.PageSize];
                 var count = await ReadToHostAsync(task, file, buffer.AsMemory(0, length), current, (flags & RwfNowait) != 0);
                 if (usePosition && file.Position != current && count >= 0) continue;
+#if FIBER_NATIVE_KERNEL
+                if (count == 0 && usePosition)
+                {
+                    if (!file.TryBeginPosition())
+                    {
+                        if (!await PausePositionContention(task)) return PartialIoResult(total, -(int)Errno.ERESTARTSYS);
+                        continue;
+                    }
+                    try { if (file.Position != current) continue; }
+                    finally { file.EndPosition(); }
+                }
+#endif
                 if (count <= 0) return PartialIoResult(total, count);
                 if ((uint)count > (uint)length) return PartialIoResult(total, -(int)Errno.EIO);
                 // The buffer page can be unmapped while the file read waits.
                 var (destination, copyError) = await engine.ResolveUserIoPageAsync(address, true, noWait);
                 if (copyError != 0) return PartialIoResult(total, copyError);
+#if FIBER_NATIVE_KERNEL
+                if (usePosition && !file.TryBeginPosition())
+                {
+                    if (!await PausePositionContention(task)) return PartialIoResult(total, -(int)Errno.ERESTARTSYS);
+                    continue; // resolve the destination again after waiting
+                }
+                try
+                {
+                    if (usePosition && file.Position != current) continue;
+                    unsafe { buffer.AsSpan(0, count).CopyTo(new Span<byte>((void*)destination, count)); }
+                    total += count;
+                    current += count;
+                    if (usePosition) file.Position = current;
+                }
+                finally { if (usePosition) file.EndPosition(); }
+#else
                 if (usePosition && file.Position != current) continue;
                 unsafe { buffer.AsSpan(0, count).CopyTo(new Span<byte>((void*)destination, count)); }
-
                 total += count;
                 current += count;
                 if (usePosition) file.Position = current;
+#endif
                 if (count < length) return total;
                 remaining -= (uint)count;
                 address += (uint)count;
@@ -1684,6 +1712,14 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
         return total;
     }
+
+#if FIBER_NATIVE_KERNEL
+    protected static async ValueTask<bool> PausePositionContention(FiberTask? task)
+    {
+        if (task == null) { Thread.Yield(); return true; }
+        return await new SleepAwaitable(1, task) != AwaitResult.Interrupted;
+    }
+#endif
 
     protected static int PartialIoResult(int total, int result)
     {
@@ -1724,6 +1760,29 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                     // across WaitForRead; resolve it for each synchronous attempt.
                     var (ptr, pageError) = await engine.ResolveUserIoPageAsync(currAddr, true, (flags & 8) != 0);
                     if (pageError != 0) return PartialIoResult(totalRead, pageError);
+#if FIBER_NATIVE_KERNEL
+                    if (updatePosition && !file.TryBeginPosition())
+                    {
+                        if (!await PausePositionContention(task)) return PartialIoResult(totalRead, -(int)Errno.ERESTARTSYS);
+                        continue;
+                    }
+                    int n;
+                    try
+                    {
+                        if (updatePosition)
+                        {
+                            if (totalRead != 0 && file.Position != currentOffset) return totalRead;
+                            currentOffset = file.Position;
+                        }
+                        unsafe
+                        {
+                            var span = new Span<byte>((void*)ptr, (int)chunkLen);
+                            n = ReadToHost(task, file, span, currentOffset);
+                        }
+                        if (n > 0 && updatePosition) file.Position = currentOffset + n;
+                    }
+                    finally { if (updatePosition) file.EndPosition(); }
+#else
                     if (updatePosition)
                     {
                         if (totalRead != 0 && file.Position != currentOffset) return totalRead;
@@ -1735,6 +1794,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                         var span = new Span<byte>((void*)ptr, (int)chunkLen);
                         n = ReadToHost(task, file, span, currentOffset);
                     }
+#endif
 
                     if (n == -(int)Errno.EAGAIN)
                     {
@@ -1761,7 +1821,9 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                     {
                         totalRead += n;
                         currentOffset += n;
+#if !FIBER_NATIVE_KERNEL
                         if (updatePosition) file.Position = currentOffset;
+#endif
                         iovProcessed += (uint)n;
                         if (n < chunkLen) return totalRead;
 
@@ -1859,6 +1921,40 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                         if ((uint)writable < chunkLen) chunkLen = (uint)writable;
                     }
 
+#if FIBER_NATIVE_KERNEL
+                    if (updatePosition && !file.TryBeginPosition())
+                    {
+                        if (!await PausePositionContention(task))
+                            return FinalizeWriteResult(PartialIoResult(totalWritten, -(int)Errno.ERESTARTSYS));
+                        continue; // resolve the user page again after waiting
+                    }
+                    bool hasLimit;
+                    long fileLimit;
+                    int n;
+                    try
+                    {
+                        if (updatePosition)
+                        {
+                            var writeOffset = append ? (long)Size : file.Position;
+                            if (totalWritten != 0 && (file.Position != currentOffset || writeOffset != currentOffset))
+                                return FinalizeWriteResult(totalWritten);
+                            currentOffset = writeOffset;
+                        }
+                        hasLimit = TryGetFileWriteLimit(task, out fileLimit);
+                        if (hasLimit && currentOffset >= fileLimit)
+                            return FinalizeWriteResult(totalWritten > 0 ? totalWritten : FileSizeLimitError(task));
+                        var writeLength = hasLimit && currentOffset >= 0
+                            ? (int)Math.Min((long)chunkLen, fileLimit - currentOffset)
+                            : (int)chunkLen;
+                        unsafe
+                        {
+                            var span = new ReadOnlySpan<byte>((void*)ptr, writeLength);
+                            n = WriteFromHost(task, file, span, currentOffset);
+                        }
+                        if (n > 0 && updatePosition) file.Position = currentOffset + n;
+                    }
+                    finally { if (updatePosition) file.EndPosition(); }
+#else
                     if (updatePosition)
                     {
                         var writeOffset = append ? (long)Size : file.Position;
@@ -1880,6 +1976,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                         var span = new ReadOnlySpan<byte>((void*)ptr, writeLength);
                         n = WriteFromHost(task, file, span, currentOffset);
                     }
+#endif
 
                     if (n == -(int)Errno.EPIPE)
                     {
@@ -1908,7 +2005,9 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                     {
                         totalWritten += n;
                         currentOffset += n;
+#if !FIBER_NATIVE_KERNEL
                         if (updatePosition) file.Position = currentOffset;
+#endif
                         iovProcessed += (uint)n;
                         if (n < chunkLen || (hasLimit && currentOffset >= fileLimit))
                             return FinalizeWriteResult(totalWritten);
@@ -3871,6 +3970,19 @@ public abstract class MappingBackedInode : Inode
             return ValueTask.FromResult(-(int)Errno.EINVAL);
 
 #if FIBER_NATIVE_KERNEL
+        if (offset == -1)
+        {
+            if (!file.TryBeginPosition()) return WaitMappedRead(engine, file, task, iovs, offset);
+            try { return ReadMappedVector(engine, file, iovs, offset); }
+            finally { file.EndPosition(); }
+        }
+#endif
+        return ReadMappedVector(engine, file, iovs, offset);
+    }
+
+    private ValueTask<int> ReadMappedVector(Engine engine, LinuxFile file, ArraySegment<Iovec> iovs, long offset)
+    {
+#if FIBER_NATIVE_KERNEL
         var currentOffset = file.IoOffset(offset, offset == -1, false, 0);
 #else
         var currentOffset = offset == -1 ? file.Position : offset;
@@ -3896,6 +4008,20 @@ public abstract class MappingBackedInode : Inode
         if (offset < -1)
             return ValueTask.FromResult(-(int)Errno.EINVAL);
 
+#if FIBER_NATIVE_KERNEL
+        if (offset == -1)
+        {
+            if (!file.TryBeginPosition()) return WaitMappedWrite(engine, file, task, iovs, offset);
+            try { return WriteMappedVector(engine, file, task, iovs, offset); }
+            finally { file.EndPosition(); }
+        }
+#endif
+        return WriteMappedVector(engine, file, task, iovs, offset);
+    }
+
+    private ValueTask<int> WriteMappedVector(Engine engine, LinuxFile file, FiberTask? task,
+        ArraySegment<Iovec> iovs, long offset)
+    {
         var append = (file.Flags & FileFlags.O_APPEND) != 0;
 #if FIBER_NATIVE_KERNEL
         var currentOffset = file.IoOffset(offset, offset == -1, true, CachedSizeForShrinkCoordinator);
@@ -3918,6 +4044,26 @@ public abstract class MappingBackedInode : Inode
             file.Position = currentOffset;
         return ValueTask.FromResult(rc);
     }
+
+#if FIBER_NATIVE_KERNEL
+    private async ValueTask<int> WaitMappedRead(Engine engine, LinuxFile file, FiberTask? task,
+        ArraySegment<Iovec> iovs, long offset)
+    {
+        while (!file.TryBeginPosition())
+            if (!await PausePositionContention(task)) return -(int)Errno.ERESTARTSYS;
+        try { return ReadMappedVector(engine, file, iovs, offset).GetAwaiter().GetResult(); }
+        finally { file.EndPosition(); }
+    }
+
+    private async ValueTask<int> WaitMappedWrite(Engine engine, LinuxFile file, FiberTask? task,
+        ArraySegment<Iovec> iovs, long offset)
+    {
+        while (!file.TryBeginPosition())
+            if (!await PausePositionContention(task)) return -(int)Errno.ERESTARTSYS;
+        try { return WriteMappedVector(engine, file, task, iovs, offset).GetAwaiter().GetResult(); }
+        finally { file.EndPosition(); }
+    }
+#endif
 
     private int ReadVBuffered(Engine engine, LinuxFile file, ArraySegment<Iovec> iovs, ref long currentOffset)
     {

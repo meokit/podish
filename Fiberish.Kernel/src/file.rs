@@ -234,9 +234,126 @@ pub extern "C" fn fk_file_sendfile_step(
     }
     2
 }
+#[no_mangle]
+pub extern "C" fn fk_file_copy_access(
+    in_path: i32,
+    out_path: i32,
+    in_flags: u32,
+    out_flags: u32,
+) -> i32 {
+    if in_path != 0
+        || out_path != 0
+        || in_flags & 3 == 1
+        || out_flags & 3 == 0
+        || out_flags & 0x400 != 0
+    {
+        -9
+    } else {
+        0
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_file_copy_offsets(
+    input: i64,
+    output: i64,
+    length: u32,
+    same_inode: i32,
+) -> i32 {
+    if input < 0 || output < 0 {
+        return -22;
+    }
+    if same_inode != 0 && input.abs_diff(output) < length as u64 {
+        return -22;
+    }
+    0
+}
+// Copy read: 0 continue, 1 finish, 2 return error, 3 refresh offsets.
+#[no_mangle]
+pub extern "C" fn fk_file_copy_read(result: i32, total: i32, changed: i32) -> i32 {
+    if result < 0 {
+        if total == 0 {
+            2
+        } else {
+            1
+        }
+    } else if changed != 0 {
+        if total > 0 {
+            1
+        } else {
+            3
+        }
+    } else if result == 0 {
+        1
+    } else {
+        0
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_file_copy_write(result: i32, total: i32) -> i32 {
+    if result < 0 {
+        if total == 0 {
+            2
+        } else {
+            1
+        }
+    } else if result == 0 {
+        1
+    } else {
+        0
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_file_vmsplice_validate(count: u32, flags: u32) -> i32 {
+    if count > 1024 || flags & !15 != 0 {
+        -22
+    } else {
+        0
+    }
+}
+// vmsplice: 0 proceed, 1 return completed count, 2 return error/EOF,
+// 3 await readiness, 4 deliver SIGPIPE then return error.
+#[no_mangle]
+pub extern "C" fn fk_file_vmsplice_step(
+    writing: i32,
+    result: i32,
+    total: i32,
+    nonblock: i32,
+) -> i32 {
+    if result > 0 || (writing != 0 && result == 0) {
+        return 0;
+    }
+    if total > 0 {
+        return 1;
+    }
+    if result == -11 && nonblock == 0 {
+        return 3;
+    }
+    if writing != 0 && result == -32 {
+        return 4;
+    }
+    2
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_and_vmsplice_policy_preserves_short_transfers() {
+        assert_eq!(fk_file_copy_access(0, 0, 0, 1), 0);
+        assert_eq!(fk_file_copy_access(0, 0, 0, 0x401), -9);
+        assert_eq!(fk_file_copy_offsets(0, 5, 6, 1), -22);
+        assert_eq!(fk_file_copy_offsets(0, 6, 6, 1), 0);
+        assert_eq!(fk_file_copy_read(-5, 0, 1), 2);
+        assert_eq!(fk_file_copy_read(1, 1, 1), 1);
+        assert_eq!(fk_file_copy_read(1, 0, 1), 3);
+        assert_eq!(fk_file_copy_write(-5, 1), 1);
+        assert_eq!(fk_file_vmsplice_validate(1025, 0), -22);
+        assert_eq!(fk_file_vmsplice_validate(1, 16), -22);
+        assert_eq!(fk_file_vmsplice_step(1, -32, 0, 0), 4);
+        assert_eq!(fk_file_vmsplice_step(1, -32, 3, 0), 1);
+        assert_eq!(fk_file_vmsplice_step(0, -11, 0, 0), 3);
+        assert_eq!(fk_file_vmsplice_step(0, -11, 0, 1), 2);
+    }
+
     #[test]
     fn sendfile_short_error_and_wait_policy() {
         assert_eq!(fk_file_sendfile_step(0, 0, 0, 0, 1), 1);
