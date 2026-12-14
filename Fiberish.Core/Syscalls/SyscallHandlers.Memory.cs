@@ -525,18 +525,27 @@ public partial class SyscallManager
 
         var vmas = Mem.VMAs;
 #if FIBER_NATIVE_KERNEL
+        var holes = a3 == MADV_REMOVE ? new (Inode Inode, long Offset, long Length)[endIndexExclusive - startIndex] : null;
         for (var i = startIndex; i < endIndexExclusive; i++)
         {
             var vma = vmas[i];
-            var vmaError = NativeMmSyscall.fk_mm_advise_vma(a3,
-                (vma.Perms & Protection.Write) != 0 ? 1 : 0,
-                (vma.Flags & MapFlags.Shared) != 0 ? 1 : 0,
-                (vma.Flags & MapFlags.Private) != 0 ? 1 : 0,
-                vma.IsFileBacked ? 1 : 0, vma.LogicalInode is TmpfsInode ? 1 : 0,
-                vma.LogicalInode is TmpfsInode { BlocksNewWrites: true } ? 1 : 0);
-            if (vmaError != 0) return vmaError;
+            var inode = vma.BackingInode ?? vma.LogicalInode;
+            var facts = (vma.IsFileBacked ? 1u : 0u) | (vma.LogicalInode is TmpfsInode ? 2u : 0u) |
+                (vma.LogicalInode is TmpfsInode { BlocksNewWrites: true } ? 4u : 0u) | (inode != null ? 8u : 0u);
+            var rc = NativeMmSyscall.fk_area_advice(vma.Range, a3, a1, end, facts, out var offset, out var length);
+            if (rc != 0) return rc;
+            if (holes != null) holes[i - startIndex] = (inode!, offset, length);
         }
-        if (a3 == MADV_REMOVE) return MadviseRemoveRange(engine, a1, end, startIndex, endIndexExclusive);
+        if (holes != null)
+        {
+            var context = CreateFileMutationContext(engine);
+            foreach (var hole in holes)
+            {
+                var rc = hole.Inode.PunchHole(hole.Offset, hole.Length, context);
+                if (rc < 0) return rc;
+            }
+            return 0;
+        }
 #else
         if (a3 == MADV_REMOVE)
         {
@@ -584,6 +593,7 @@ public partial class SyscallManager
         };
     }
 
+#if !FIBER_NATIVE_KERNEL
     private int MadviseRemoveRange(Engine engine, ulong start, ulong end, int startIndex, int endIndexExclusive)
     {
         var vmas = Mem.VMAs;
@@ -609,16 +619,20 @@ public partial class SyscallManager
         return 0;
     }
 
+#endif
     private async ValueTask<int> SysMsync(Engine engine, ulong addr, ulong len, uint flags, uint a4, uint a5,
         uint a6)
     {
-        const uint MS_INVALIDATE = 2;
 #if !FIBER_NATIVE_KERNEL
+        const uint MS_INVALIDATE = 2;
         const uint MS_ASYNC = 1, MS_SYNC = 4;
 #endif
 #if FIBER_NATIVE_KERNEL
         var rangeResult = NativeMmSyscall.fk_mm_range(1, addr, len, flags, Mem.GetTaskSize(engine), out _, out var end);
         if (rangeResult != 0) return rangeResult > 0 ? 0 : rangeResult;
+        var rc = NativeMmSyscall.fk_vm_sync_plan(Mem.MappingIndex, addr, end, flags, out var flush);
+        if (flush != 0) ProcessAddressSpaceSync.SyncSharedRange(Mem, engine, addr, len);
+        return rc;
 #else
         if ((addr & LinuxConstants.PageOffsetMask) != 0 || (flags & ~7u) != 0 ||
             (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC))
@@ -630,7 +644,6 @@ public partial class SyscallManager
         if (roundedLength > taskSize - addr) return -(int)Errno.ENOMEM;
         var end = addr + roundedLength;
 
-#endif
 
         var hasHole = !Mem.TryGetContiguousVmaWindow(addr, end, out var startIndex, out var endIndexExclusive);
         if ((flags & MS_INVALIDATE) != 0 &&
@@ -639,19 +652,15 @@ public partial class SyscallManager
             var vmas = Mem.VMAs;
             for (var i = winStart; i < winEnd; i++)
             {
-#if FIBER_NATIVE_KERNEL
-                var lockedError = NativeMmSyscall.fk_mm_msync_locked(flags, (vmas[i].Flags & MapFlags.Locked) != 0 ? 1 : 0);
-                if (lockedError != 0) return lockedError;
-#else
                 if ((vmas[i].Flags & MapFlags.Locked) != 0)
                     return -(int)Errno.EBUSY;
-#endif
             }
         }
         _ = startIndex;
         _ = endIndexExclusive;
         ProcessAddressSpaceSync.SyncSharedRange(Mem, engine, addr, len);
         return hasHole ? -(int)Errno.ENOMEM : 0;
+#endif
     }
 
     private async ValueTask<int> SysMincore(Engine engine, ulong a1, ulong a2, ulong a3, uint a4, uint a5, uint a6)
@@ -789,25 +798,24 @@ public partial class SyscallManager
         var onFault = (flags & MLOCK_ONFAULT) != 0;
         while (true)
         {
+#if FIBER_NATIVE_KERNEL
+            var plan = NativeMmSyscall.fk_vm_lock_check(memory.MappingIndex, start, end, 0, flags, MemoryLockLimit(engine));
+            if (plan < 0) return plan;
+            if (plan != 0 && task != null && memory.HasColdLockPages(start, end))
+#else
             if (!memory.TryGetContiguousVmaWindow(start, end, out _, out _))
                 return -(int)Errno.ENOMEM;
 
             if (task?.Process is { EUID: not 0 } process &&
                 process.TryGetResourceLimit(LinuxConstants.RLIMIT_MEMLOCK, out var limit))
             {
-#if FIBER_NATIVE_KERNEL
-                var lockError = NativeMmSyscall.fk_mm_lock_limit(limit.Soft,
-                    limit.Soft == 0 ? 0 : (ulong)memory.GetTotalLockedVmBytes(),
-                    limit.Soft == 0 ? 0 : (ulong)memory.GetAdditionalLockBytes(start, end), -(int)Errno.EPERM, -(int)Errno.ENOMEM);
-                if (lockError != 0) return lockError;
-#else
                 if (limit.Soft == 0) return -(int)Errno.EPERM;
                 var totalLockedAfter = memory.GetTotalLockedVmBytes() + memory.GetAdditionalLockBytes(start, end);
                 if ((ulong)totalLockedAfter > limit.Soft) return -(int)Errno.ENOMEM;
-#endif
             }
 
             if (!onFault && task != null && memory.HasColdLockPages(start, end))
+#endif
             {
                 var prepared = await memory.PrepareLockRangeAsync(task, start, end);
                 if (prepared < 0) return prepared == -(int)Errno.EFAULT ? -(int)Errno.ENOMEM : prepared;
@@ -848,10 +856,7 @@ public partial class SyscallManager
     {
         var flags = a1;
         const uint MCL_CURRENT = 1, MCL_FUTURE = 2, MCL_ONFAULT = 4;
-#if FIBER_NATIVE_KERNEL
-        var flagsError = NativeMmSyscall.fk_mm_mlockall_flags(flags);
-        if (flagsError != 0) return flagsError;
-#else
+#if !FIBER_NATIVE_KERNEL
         if (flags == 0 || (flags & ~(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)) != 0)
             return -(int)Errno.EINVAL;
         if ((flags & MCL_ONFAULT) != 0 && (flags & (MCL_CURRENT | MCL_FUTURE)) == 0)
@@ -864,25 +869,33 @@ public partial class SyscallManager
         var onFault = (flags & MCL_ONFAULT) != 0;
         while (true)
         {
+#if FIBER_NATIVE_KERNEL
+            var plan = NativeMmSyscall.fk_vm_lock_check(memory.MappingIndex, 0, 0, 1, flags, MemoryLockLimit(engine));
+            if (plan < 0) return plan;
+            if (plan != 0 && task != null && memory.HasColdLockPages(0, memory.GetTaskSize(engine)))
+#else
             if (task?.Process is { EUID: not 0 } process &&
                 process.TryGetResourceLimit(LinuxConstants.RLIMIT_MEMLOCK, out var limit))
             {
-#if FIBER_NATIVE_KERNEL
-                var lockError = NativeMmSyscall.fk_mm_lock_limit(limit.Soft,
-                    current && limit.Soft != 0 ? (ulong)memory.GetTotalVmBytes() : 0, 0, -(int)Errno.EPERM, -(int)Errno.ENOMEM);
-                if (lockError != 0) return lockError;
-#else
                 if (limit.Soft == 0) return -(int)Errno.EPERM;
                 if (current && (ulong)memory.GetTotalVmBytes() > limit.Soft)
                     return -(int)Errno.ENOMEM;
-#endif
             }
 
             if (current && !onFault && task != null && memory.HasColdLockPages(0, memory.GetTaskSize(engine)))
+#endif
             {
                 // The current VMA set can change while preparing these ranges.
                 // Check it and the resource limit again before locking any pages.
+#if FIBER_NATIVE_KERNEL
+                var ranges = new List<(ulong, ulong)>();
+                foreach (var vma in memory.VMAs)
+                    if (NativeMmSyscall.fk_area_lock_read(vma.Range, 0, memory.GetTaskSize(engine),
+                            vma.IsFileBacked ? 1 : 0, out var read) != 0)
+                        ranges.Add((read.Start, read.End));
+#else
                 var ranges = memory.VMAs.Where(vma => vma.IsFileBacked).Select(vma => (vma.Start, vma.End)).ToArray();
+#endif
                 foreach (var (start, end) in ranges)
                 {
                     var prepared = await memory.PrepareLockRangeAsync(task, start, end, skipUnmapped: true);

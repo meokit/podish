@@ -107,7 +107,7 @@ pub extern "C" fn fk_mm_lock_limit(
     if limit == 0 {
         return zero_error;
     }
-    if used.wrapping_add(extra) > limit {
+    if used.checked_add(extra).is_none_or(|sum| sum > limit) {
         return over_error;
     }
     0
@@ -212,15 +212,6 @@ pub extern "C" fn fk_mm_remap_move(
 }
 
 #[no_mangle]
-pub extern "C" fn fk_mm_msync_locked(flags: u32, locked: i32) -> i32 {
-    if flags & 2 != 0 && locked != 0 {
-        -16
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
 pub extern "C" fn fk_mm_remap_source(old_len: u64, shared: i32) -> i32 {
     if old_len == 0 && shared == 0 {
         EINVAL
@@ -314,7 +305,9 @@ pub unsafe extern "C" fn fk_mm_range(
         if addr >= task_size || len > task_size {
             return ENOMEM;
         }
-        let aligned = len.wrapping_add(4095) & PAGE_MASK;
+        let Some(aligned) = len.checked_add(4095).map(|n| n & PAGE_MASK) else {
+            return ENOMEM;
+        };
         if aligned > task_size - addr {
             return ENOMEM;
         }

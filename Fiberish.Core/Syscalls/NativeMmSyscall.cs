@@ -44,18 +44,22 @@ internal static class NativeMmSyscall
     internal static extern int fk_mm_mmap_fd(int exists, int flags, long offset);
 
     [DllImport(NativeKernel.Library)]
-    internal static extern int fk_mm_msync_locked(uint flags, int locked);
+    internal static extern int fk_vm_sync_plan(NativeVmaIndex index, ulong start, ulong end, uint flags, out int flush);
+
+    [DllImport(NativeKernel.Library)]
+    internal static extern int fk_vm_lock_check(NativeVmaIndex index, ulong start, ulong end, int all, uint flags, ulong limit);
+    [DllImport(NativeKernel.Library)]
+    internal static extern int fk_area_lock_read(NativeRangeHandle area, ulong start, ulong end, int file, out Window window);
 
 
     [DllImport(NativeKernel.Library)]
     internal static extern int fk_mm_lock_limit(ulong limit, ulong used, ulong extra, int zeroError, int overError);
     [DllImport(NativeKernel.Library)]
-    internal static extern int fk_mm_advise_vma(uint advice, int writable, int shared, int privateMap, int fileBacked, int tmpfs, int blocksWrites);
+    internal static extern int fk_area_advice(NativeRangeHandle area, uint advice, ulong start, ulong end, uint backing,
+        out long offset, out long length);
     [DllImport(NativeKernel.Library)]
     internal static extern int fk_mm_brk_plan(ulong value, ulong current, ulong baseAddr, ulong taskSize, out ulong start, out ulong end);
 
-    [DllImport(NativeKernel.Library)]
-    internal static extern int fk_mm_mlockall_flags(uint flags);
 
     [DllImport(NativeKernel.Library)]
     internal static extern int fk_mm_mmap_file_check(int stage, int fileFlags, int hasInode, int supportsMmap,
