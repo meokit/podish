@@ -9,7 +9,7 @@ namespace Fiberish.Syscalls;
 ///     Path resolution implementation using the NameData pattern.
 ///     Equivalent to Linux kernel's path_lookup() family of functions.
 /// </summary>
-public class PathWalker
+public partial class PathWalker
 {
     private static readonly byte[] DotPathBytes = "."u8.ToArray();
     private static readonly byte SlashByte = (byte)'/';
@@ -250,6 +250,7 @@ public class PathWalker
         return true;
     }
 
+#if !FIBER_NATIVE_KERNEL
     private bool LinkPathWalk(ref NameDataState nd)
     {
         var effectiveLength = nd.PathLength;
@@ -307,6 +308,7 @@ public class PathWalker
 
         return true;
     }
+#endif
 
     /// <summary>
     ///     Walk a single path component. Equivalent to Linux walk_component().
@@ -314,6 +316,7 @@ public class PathWalker
     public bool WalkComponent(NameData nd, ReadOnlySpan<byte> name, bool isLast) =>
         WalkComponent(ref nd.State, name, isLast);
 
+#if !FIBER_NATIVE_KERNEL
     private bool WalkComponent(ref NameDataState nd, ReadOnlySpan<byte> name, bool isLast)
     {
         var current = nd.Path.Dentry;
@@ -476,6 +479,7 @@ public class PathWalker
         nd.Path = new PathLocation(next, mount);
         return true;
     }
+#endif
 
     /// <summary>
     ///     Handle <c>..</c> traversal. Equivalent to Linux handle_dots().
@@ -483,6 +487,7 @@ public class PathWalker
     public bool HandleDotDot(NameData nd) =>
         HandleDotDot(ref nd.State);
 
+#if !FIBER_NATIVE_KERNEL
     private bool HandleDotDot(ref NameDataState nd)
     {
         var current = nd.Path.Dentry;
@@ -518,6 +523,7 @@ public class PathWalker
         nd.LastType = LastType.DotDot;
         return true;
     }
+#endif
 
     /// <summary>
     ///     Follow a symbolic link. Equivalent to Linux follow_symlink().
@@ -526,6 +532,7 @@ public class PathWalker
         bool forceFollowFinal = false) =>
         FollowSymlink(ref nd.State, symlink, currentMount, task, forceFollowFinal);
 
+#if !FIBER_NATIVE_KERNEL
     private bool FollowSymlink(ref NameDataState nd, Dentry symlink, Mount? currentMount, FiberTask? task = null,
         bool forceFollowFinal = false)
     {
@@ -590,6 +597,7 @@ public class PathWalker
 
         return true;
     }
+#endif
 
     /// <summary>
     ///     Handle the final component for create operations.
@@ -601,6 +609,12 @@ public class PathWalker
         if (pathBytes == null || pathLength <= 0)
             return (PathLocation.None, FsName.Empty, -(int)Errno.ENOENT);
 
+#if FIBER_NATIVE_KERNEL
+        if (pathLength >= LinuxConstants.PathMax) return (PathLocation.None, FsName.Empty, -(int)Errno.ENAMETOOLONG);
+        var error = NativePathParts.Split(pathBytes, pathLength, out var lastSlash, out var end);
+        if (error != 0) return (PathLocation.None, FsName.Empty, error);
+        var nameSpan = pathBytes.AsSpan(lastSlash + 1, end - lastSlash - 1);
+#else
         var validationError = ValidatePath(pathBytes, pathLength);
         if (validationError != 0)
             return (PathLocation.None, FsName.Empty, validationError);
@@ -624,6 +638,7 @@ public class PathWalker
         if (nameSpan.Length > LinuxConstants.NameMax)
             return (PathLocation.None, FsName.Empty, -(int)Errno.ENAMETOOLONG);
 
+#endif
         var parentBytes = lastSlash switch
         {
             -1 => (DotPathBytes, DotPathBytes.Length),
@@ -669,6 +684,9 @@ public class PathWalker
         if (pathLength >= LinuxConstants.PathMax)
             return -(int)Errno.ENAMETOOLONG;
 
+#if FIBER_NATIVE_KERNEL
+        return NativePathParts.Validate(pathBytes, pathLength);
+#else
         var componentLength = 0;
         for (var i = 0; i < pathLength; i++)
         {
@@ -689,5 +707,6 @@ public class PathWalker
         }
 
         return 0;
+#endif
     }
 }

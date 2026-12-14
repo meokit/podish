@@ -12,6 +12,44 @@ namespace Fiberish.Tests.Syscalls;
 public class PathWalkSyscallTests
 {
     [Fact]
+    public void NestedLinkFailureRestoresLocationAndConsumesTheLastLinkBudget()
+    {
+        var (root, mount) = CreateOverlayRootWithFileAndSymlinks();
+        using var env = new TestEnv((root, mount));
+        var walker = env.SyscallManager.PathWalker;
+        var state = new NameData(new PathLocation(root, mount)) { TotalLinkCount = NameData.MaxSymlinkDepth - 1 };
+        var bytes = "/indirect"u8.ToArray();
+        Assert.True(walker.PathInit(state, bytes, bytes.Length));
+        Assert.False(walker.LinkPathWalk(state));
+        Assert.Equal(-(int)Errno.ELOOP, state.ErrorCode);
+        Assert.Equal(NameData.MaxSymlinkDepth, state.TotalLinkCount);
+        Assert.Equal(0, state.Depth);
+        Assert.Equal(bytes.Length, state.PathPosition);
+        Assert.Same(root, state.Dentry);
+        Assert.Same(mount, state.Mount);
+    }
+
+    [Fact]
+    public void StagedComponentWalkFollowsIntermediateLinksAndKeepsNoFollow()
+    {
+        var (root, mount) = CreateOverlayRootWithDirectoryAndSymlinks();
+        using var env = new TestEnv((root, mount));
+        var walker = env.SyscallManager.PathWalker;
+        var state = new NameData(new PathLocation(root, mount), LookupFlags.NoFollow);
+        Assert.True(walker.WalkComponent(state, "dir-chain"u8, false));
+        Assert.Equal("dir", state.Dentry!.Name);
+        Assert.Equal(2, state.TotalLinkCount);
+        Assert.Equal(LookupFlags.NoFollow, state.Flags);
+        Assert.True(walker.HandleDotDot(state));
+        Assert.Same(root, state.Dentry);
+        Assert.True(walker.WalkComponent(state, "dir-link"u8, true));
+        Assert.Equal(InodeType.Symlink, state.Dentry!.Inode!.Type);
+        Assert.True(walker.FollowSymlink(state, state.Dentry, state.Mount));
+        Assert.Equal("dir", state.Dentry!.Name);
+        Assert.Equal(3, state.TotalLinkCount);
+    }
+
+    [Fact]
     public void PublicNameDataMutators_UpdateTheSameObjectAcrossSymlinks()
     {
         var (root, mount) = CreateOverlayRootWithFileAndSymlinks();

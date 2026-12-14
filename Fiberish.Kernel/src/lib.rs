@@ -10,6 +10,7 @@ mod inode;
 mod lanes;
 mod leases;
 mod mount;
+mod path;
 mod pipe;
 mod registry;
 mod resident;
