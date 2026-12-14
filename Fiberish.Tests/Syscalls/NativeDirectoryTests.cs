@@ -1,5 +1,7 @@
 #if FIBER_NATIVE_KERNEL
 using Fiberish.Syscalls;
+using Fiberish.Core;
+using Fiberish.VFS;
 using Xunit;
 
 namespace Fiberish.Tests.Syscalls;
@@ -30,6 +32,29 @@ public class NativeDirectoryTests
         Assert.Equal(5, exchange.Next(-5));
         Assert.Equal(6, exchange.Next(-1));
         Assert.Equal(-5, exchange.Next(-1));
+    }
+
+    [Fact]
+    public void RetiringTaskReleasesPendingNameReservation()
+    {
+        var runtime = new TestRuntimeFactory();
+        using var engine = runtime.CreateEngine();
+        var scheduler = new KernelScheduler();
+        var process = TestRuntimeFactory.CreateProcess(90001);
+        var task = new FiberTask(90001, process, engine, scheduler);
+        var type = FileSystemRegistry.Get("tmpfs")!;
+        var sb = type.CreateAnonymousFileSystem().ReadSuper(type, 0, "reservation-test", null);
+        var name = FsName.FromBytes([0x61, 0xff]);
+        using var held = NativeNameReservations.Reserve(sb.Root, name, task);
+        Assert.NotNull(held);
+        Assert.Null(NativeNameReservations.Reserve(sb.Root, name));
+
+        task.BeginTaskRetirement();
+
+        using var reacquired = NativeNameReservations.Reserve(sb.Root, name);
+        Assert.NotNull(reacquired);
+        held!.Dispose(); // Normal completion after retirement is harmless.
+        Assert.Null(NativeNameReservations.Reserve(sb.Root, name));
     }
 }
 #endif

@@ -598,6 +598,10 @@ public partial class SyscallManager
             var tmpInode = tmpDirectory.Inode!;
             var tmpName = $".tmpfile.{Guid.NewGuid():N}";
             var anonDentry = new Dentry(FsName.FromString(tmpName), null, tmpDirectory, tmpDirectory.SuperBlock);
+#if FIBER_NATIVE_KERNEL
+            using var tmpReservation = NativeNameReservations.Reserve(tmpDirectory, anonDentry.Name);
+            if (tmpReservation == null) return -(int)Errno.EBUSY;
+#endif
             var create = DacPolicy.ComputeCreationMetadata(sm.CurrentTask?.Process, tmpInode, (int)mode, false);
             var createRc = tmpInode.Create(anonDentry, create.Mode, create.Uid, create.Gid);
             if (createRc < 0)
@@ -716,6 +720,10 @@ public partial class SyscallManager
                         (FileFlags)flags, true, create.Mode);
                     return 0;
                 }
+#if FIBER_NATIVE_KERNEL
+                using var nameReservation = NativeNameReservations.Reserve(parentDentry, name);
+                if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
                 var createRc2 = parentDentry.Inode.Create(dentry, create.Mode, create.Uid, create.Gid);
                 if (createRc2 < 0)
                     return createRc2;

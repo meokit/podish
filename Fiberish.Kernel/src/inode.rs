@@ -233,6 +233,10 @@ pub extern "C" fn fk_inode_aliases_count(aliases: &InodeAliases) -> usize {
     aliases.0.len()
 }
 #[no_mangle]
+pub extern "C" fn fk_inode_aliases_contains(aliases: &InodeAliases, id: i64) -> i32 {
+    aliases.0.contains(&id) as i32
+}
+#[no_mangle]
 pub extern "C" fn fk_inode_aliases_at(aliases: &InodeAliases, index: usize) -> i64 {
     aliases.0.get(index).copied().unwrap_or(0)
 }

@@ -402,10 +402,126 @@ pub extern "C" fn fk_path_step(walk: &mut PathWalk, reply: i32, out: &mut Step) 
     action as i32
 }
 
+/// Generic dentry-to-root path assembly. Input names remain raw bytes.
+#[derive(Default)]
+pub struct PathBuilder {
+    parts: Vec<Vec<u8>>,
+}
+#[no_mangle]
+pub extern "C" fn fk_vfs_path_builder_new() -> *mut PathBuilder {
+    Box::into_raw(Box::default())
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_vfs_path_builder_drop(path: *mut PathBuilder) {
+    if !path.is_null() {
+        drop(Box::from_raw(path));
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_vfs_path_builder_push(
+    path: *mut PathBuilder,
+    name: *const u8,
+    len: usize,
+) {
+    if let Some(path) = path.as_mut() {
+        if len == 0 {
+            path.parts.push(Vec::new());
+        } else if !name.is_null() {
+            path.parts.push(slice::from_raw_parts(name, len).to_vec());
+        }
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_vfs_path_builder_result(
+    path: *const PathBuilder,
+    output: *mut u8,
+    capacity: usize,
+) -> usize {
+    let Some(path) = path.as_ref() else {
+        return 0;
+    };
+    let len =
+        1 + path.parts.iter().map(Vec::len).sum::<usize>() + path.parts.len().saturating_sub(1);
+    if !output.is_null() && capacity >= len {
+        let mut offset = 0;
+        *output = b'/';
+        offset += 1;
+        for (i, part) in path.parts.iter().rev().enumerate() {
+            if i != 0 {
+                *output.add(offset) = b'/';
+                offset += 1;
+            }
+            std::ptr::copy_nonoverlapping(part.as_ptr(), output.add(offset), part.len());
+            offset += part.len();
+        }
+    }
+    len
+}
+/// 0 done, 1 cross mount, 2 append and ascend, 3 append and finish, 4 ascend without appending.
+#[no_mangle]
+pub extern "C" fn fk_vfs_path_builder_step(
+    mode: i32,
+    exists: i32,
+    at_root: i32,
+    at_mount_root: i32,
+    mount_parent: i32,
+    mountpoint: i32,
+    parent: i32,
+    self_parent: i32,
+    skip_name: i32,
+) -> i32 {
+    if exists == 0 {
+        return 0;
+    }
+    if mode == 0 && at_root != 0 {
+        return 0;
+    }
+    if at_mount_root != 0 {
+        if mode == 1 && (mount_parent == 0 || mountpoint == 0) {
+            return 0;
+        }
+        if mount_parent != 0 {
+            return 1;
+        }
+    }
+    let stop = parent == 0 || self_parent != 0;
+    if mode == 1 && stop {
+        return 0;
+    }
+    if skip_name == 0 {
+        if stop {
+            3
+        } else {
+            2
+        }
+    } else if stop {
+        0
+    } else {
+        4
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn absolute_builder_preserves_bytes_and_mount_actions() {
+        unsafe {
+            let p = fk_vfs_path_builder_new();
+            fk_vfs_path_builder_push(p, b"\xff".as_ptr(), 1);
+            fk_vfs_path_builder_push(p, b"parent".as_ptr(), 6);
+            let mut out = [0; 9];
+            assert_eq!(
+                fk_vfs_path_builder_result(p, out.as_mut_ptr(), out.len()),
+                9
+            );
+            assert_eq!(&out, b"/parent/\xff");
+            assert_eq!(fk_vfs_path_builder_step(0, 1, 0, 1, 1, 1, 0, 0, 0), 1);
+            assert_eq!(fk_vfs_path_builder_step(1, 1, 0, 0, 0, 0, 0, 0, 0), 0);
+            fk_vfs_path_builder_drop(p);
+        }
+    }
     #[test]
     fn component_validation_and_create_split_preserve_bytes() {
         assert_eq!(validate(b"a/\xff"), 0);

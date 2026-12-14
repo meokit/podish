@@ -6174,6 +6174,23 @@ public class LinuxFile : IDisposable
         if (dentry == null)
             return false;
 
+#if FIBER_NATIVE_KERNEL
+        using var builder = new NativeVfsPathBuilder();
+        var currentDentry = dentry;
+        var currentMount = mount;
+        while (true)
+        {
+            var effect = NativeVfsPathBuilder.Step(true, true, false,
+                currentMount != null && ReferenceEquals(currentDentry, currentMount.Root),
+                currentMount?.Parent != null, currentMount?.MountPoint != null,
+                currentDentry.Parent != null, ReferenceEquals(currentDentry.Parent, currentDentry), currentDentry.Name.IsEmpty);
+            if (effect == 0) { path = System.Text.Encoding.UTF8.GetString(builder.Finish()); return true; }
+            if (effect == 1) { currentDentry = currentMount!.MountPoint!; currentMount = currentMount.Parent; continue; }
+            if (effect is 2 or 3) builder.Push(System.Text.Encoding.UTF8.GetBytes(currentDentry.Name.ToDebugString()));
+            if (effect == 3) { path = System.Text.Encoding.UTF8.GetString(builder.Finish()); return true; }
+            currentDentry = currentDentry.Parent!;
+        }
+#else
         var components = new List<string>();
         var currentDentry = dentry;
         var currentMount = mount;
@@ -6202,6 +6219,7 @@ public class LinuxFile : IDisposable
         components.Reverse();
         path = components.Count == 0 ? "/" : "/" + string.Join("/", components);
         return true;
+#endif
     }
 }
 

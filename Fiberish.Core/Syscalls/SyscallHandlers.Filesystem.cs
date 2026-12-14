@@ -73,14 +73,15 @@ public partial class SyscallManager
         if (dirLoc.Mount != null && dirLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
 #endif
 
+#if FIBER_NATIVE_KERNEL
+        using var nameReservation = NativeNameReservations.Reserve(dirLoc.Dentry, name,
+            dirLoc.Dentry.Inode is FuseInode ? engine.Owner as FiberTask : null);
+        if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
         var newDentry = new Dentry(name, null, dirLoc.Dentry, dirLoc.Dentry.SuperBlock);
         if (dirLoc.Dentry.Inode is FuseInode fuseDir && oldLoc.Dentry.Inode is FuseInode fuseTarget &&
             engine.Owner is FiberTask fuseTask)
         {
-#if FIBER_NATIVE_KERNEL
-            using var nameReservation = NativeNameReservations.Reserve(dirLoc.Dentry, name);
-            if (nameReservation == null) return -(int)Errno.EBUSY;
-#endif
             return await fuseDir.LinkAsync(fuseTask, newDentry, fuseTarget);
         }
         return dirLoc.Dentry.Inode.Link(newDentry, oldLoc.Dentry.Inode);
@@ -169,14 +170,15 @@ public partial class SyscallManager
         if (dirLoc.Mount != null && dirLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
 #endif
 
+#if FIBER_NATIVE_KERNEL
+        using var nameReservation = NativeNameReservations.Reserve(dirLoc.Dentry, name,
+            dirLoc.Dentry.Inode is FuseInode ? engine.Owner as FiberTask : null);
+        if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
         var newDentry = new Dentry(name, null, dirLoc.Dentry, dirLoc.Dentry.SuperBlock);
         if (dirLoc.Dentry.Inode is FuseInode fuseDir && oldLoc.Dentry.Inode is FuseInode fuseTarget &&
             engine.Owner is FiberTask fuseTask)
         {
-#if FIBER_NATIVE_KERNEL
-            using var nameReservation = NativeNameReservations.Reserve(dirLoc.Dentry, name);
-            if (nameReservation == null) return -(int)Errno.EBUSY;
-#endif
             return await fuseDir.LinkAsync(fuseTask, newDentry, fuseTarget);
         }
         return dirLoc.Dentry.Inode.Link(newDentry, oldLoc.Dentry.Inode);
@@ -243,15 +245,16 @@ public partial class SyscallManager
 #endif
         }
 
+#if FIBER_NATIVE_KERNEL
+        using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry!, name,
+            parentLoc.Dentry!.Inode is FuseInode ? engine.Owner as FiberTask : null);
+        if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
         var dentry = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             (int)mode, true);
         if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
         {
-#if FIBER_NATIVE_KERNEL
-            using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry, name);
-            if (nameReservation == null) return -(int)Errno.EBUSY;
-#endif
             return await fuseDir.MkdirAsync(fuseTask, dentry, create.Mode);
         }
         var mkdirRc = parentLoc.Dentry.Inode!.Mkdir(dentry, create.Mode, create.Uid, create.Gid);
@@ -512,15 +515,16 @@ public partial class SyscallManager
 #endif
         }
 
+#if FIBER_NATIVE_KERNEL
+        using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry!, name,
+            parentLoc.Dentry!.Inode is FuseInode ? engine.Owner as FiberTask : null);
+        if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
         var dentry = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             (int)mode, true);
         if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
         {
-#if FIBER_NATIVE_KERNEL
-            using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry, name);
-            if (nameReservation == null) return -(int)Errno.EBUSY;
-#endif
             return await fuseDir.MkdirAsync(fuseTask, dentry, create.Mode);
         }
         return parentLoc.Dentry.Inode!.Mkdir(dentry, create.Mode, create.Uid, create.Gid);
@@ -579,7 +583,7 @@ public partial class SyscallManager
         {
 #if FIBER_NATIVE_KERNEL
             if (fileType is not (0 or S_IFREG)) return -(int)Errno.EOPNOTSUPP;
-            using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry, name);
+            using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry, name, fuseTask);
             if (nameReservation == null) return -(int)Errno.EBUSY;
             return await fuseDir.MknodAsync(fuseTask, dentry, create.Mode);
 #else
@@ -589,6 +593,11 @@ public partial class SyscallManager
 #endif
         }
 
+#if FIBER_NATIVE_KERNEL
+        if (fileType is not (S_IFREG or S_IFIFO or S_IFCHR or S_IFBLK or S_IFSOCK)) return -(int)Errno.EINVAL;
+        using var localNameReservation = NativeNameReservations.Reserve(parentLoc.Dentry!, name);
+        if (localNameReservation == null) return -(int)Errno.EBUSY;
+#endif
         switch (fileType)
         {
             case S_IFREG:
@@ -1658,9 +1667,10 @@ LocResolvedUtimens64:
 #endif
 
 #if FIBER_NATIVE_KERNEL
-        using var rename = oldLoc.Dentry.TryReserveRename(replacedTargetDentry);
+        var reservationTask = oldParentLoc.Dentry?.Inode is FuseInode ? sm.CurrentTask : null;
+        using var rename = NativeNameReservations.Track(reservationTask, oldLoc.Dentry.TryReserveRename(replacedTargetDentry));
         if (rename == null) return -(int)Errno.EBUSY;
-        using var destinationReservation = NativeNameReservations.Reserve(newParentLoc.Dentry!, newName);
+        using var destinationReservation = NativeNameReservations.Reserve(newParentLoc.Dentry!, newName, reservationTask);
         if (destinationReservation == null) return -(int)Errno.EBUSY;
 #endif
         if (oldParentLoc.Dentry?.Inode is FuseInode fuseDir && sm.CurrentTask is FiberTask fuseTask)
@@ -2762,15 +2772,16 @@ LocResolvedUtimens64:
         if (parentLoc.Mount != null && parentLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
 #endif
 
+#if FIBER_NATIVE_KERNEL
+        using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry!, name,
+            parentLoc.Dentry!.Inode is FuseInode ? engine.Owner as FiberTask : null);
+        if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
         var dentry = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             0, false);
         if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
         {
-#if FIBER_NATIVE_KERNEL
-            using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry, name);
-            if (nameReservation == null) return -(int)Errno.EBUSY;
-#endif
             return await fuseDir.SymlinkAsync(fuseTask, dentry, target.ToArray());
         }
         return parentLoc.Dentry.Inode!.Symlink(dentry, target.ToArray(), create.Uid, create.Gid);
@@ -2907,15 +2918,16 @@ LocResolvedUtimens64:
         if (parentLoc.Mount != null && parentLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
 #endif
 
+#if FIBER_NATIVE_KERNEL
+        using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry!, name,
+            parentLoc.Dentry!.Inode is FuseInode ? engine.Owner as FiberTask : null);
+        if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
         var dentry2 = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             0, false);
         if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
         {
-#if FIBER_NATIVE_KERNEL
-            using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry, name);
-            if (nameReservation == null) return -(int)Errno.EBUSY;
-#endif
             return await fuseDir.SymlinkAsync(fuseTask, dentry2, target.ToArray());
         }
         return parentLoc.Dentry.Inode!.Symlink(dentry2, target.ToArray(), create.Uid, create.Gid);

@@ -25,7 +25,7 @@ internal sealed class NativeInodeAliases : IReadOnlyList<Dentry>
             }
         }
     }
-    internal bool Contains(Dentry dentry) { lock (_roots) return _roots.ContainsKey(dentry.Id); }
+    internal bool Contains(Dentry dentry) { lock (_roots) return fk_inode_aliases_contains(_aliases, dentry.Id) != 0; }
     internal void Add(Dentry dentry)
     {
         lock (_roots)
@@ -39,7 +39,7 @@ internal sealed class NativeInodeAliases : IReadOnlyList<Dentry>
         lock (_roots)
         {
             if (fk_inode_aliases_remove(_aliases, dentry.Id) == 0) return false;
-            if (!SnapshotIds().Contains(dentry.Id)) _roots.Remove(dentry.Id);
+            if (fk_inode_aliases_contains(_aliases, dentry.Id) == 0) _roots.Remove(dentry.Id);
             return true;
         }
     }
@@ -64,6 +64,7 @@ internal sealed class NativeInodeAliases : IReadOnlyList<Dentry>
     [DllImport(Lib)] private static extern nint fk_inode_aliases_new();
     [DllImport(Lib)] private static extern void fk_inode_aliases_drop(nint aliases);
     [DllImport(Lib)] private static extern nuint fk_inode_aliases_count(Handle aliases);
+    [DllImport(Lib)] private static extern int fk_inode_aliases_contains(Handle aliases, long id);
     [DllImport(Lib)] private static extern long fk_inode_aliases_at(Handle aliases, nuint index);
     [DllImport(Lib)] private static extern void fk_inode_aliases_add(Handle aliases, long id);
     [DllImport(Lib)] private static extern int fk_inode_aliases_remove(Handle aliases, long id);

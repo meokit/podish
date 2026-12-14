@@ -41,14 +41,52 @@ internal sealed class NativeNameReservations : SafeHandleZeroOrMinusOneIsInvalid
     private static readonly ConditionalWeakTable<MemoryRuntimeContext, NativeNameReservations> Domains = new();
     private readonly ConditionalWeakTable<object, Identity> _ids = new();
     private NativeNameReservations() : base(true) => SetHandle(fk_name_reservations_new());
-    internal static unsafe IDisposable? Reserve(Dentry parent, FsName name)
+    internal static unsafe IDisposable? Reserve(Dentry parent, FsName name, FiberTask? task = null)
     {
         var owner = Domains.GetValue(parent.SuperBlock.MemoryContext, static _ => new NativeNameReservations());
         var id = owner._ids.GetValue((object?)parent.Inode ?? parent, static _ => new Identity()).Value;
         var bytes = name.Bytes;
         ulong token;
         fixed (byte* ptr = bytes) token = fk_name_reserve(owner, id, ptr, (nuint)bytes.Length);
-        return token == 0 ? null : new Reservation(owner, token);
+        if (token == 0) return null;
+        try { return Track(task, new Reservation(owner, token)); }
+        catch { fk_name_release(owner, token); throw; }
+    }
+    // A retired task may never resume its async method to execute a finally block.
+    // Register the lease with the task scope as well as the normal using scope.
+    internal static IDisposable? Track(FiberTask? task, IDisposable? reservation)
+    {
+        if (reservation == null || task == null) return reservation;
+        if (!task.TryEnterAsyncOperation(null, out var operation) || operation == null)
+        {
+            reservation.Dispose();
+            return null;
+        }
+        try
+        {
+            if (operation.TryAddRegistration(TaskAsyncRegistration.From(reservation)))
+                return new ScopedReservation(operation, reservation);
+            operation.TryCompleteWithoutScheduling();
+            reservation.Dispose();
+            return null;
+        }
+        catch
+        {
+            operation.TryCompleteWithoutScheduling();
+            reservation.Dispose();
+            throw;
+        }
+    }
+    private sealed class ScopedReservation(TaskAsyncOperationHandle operation, IDisposable reservation) : IDisposable
+    {
+        private TaskAsyncOperationHandle? _operation = operation;
+        public void Dispose()
+        {
+            var current = Interlocked.Exchange(ref _operation, null);
+            if (current == null) return;
+            current.TryCompleteWithoutScheduling();
+            reservation.Dispose();
+        }
     }
     private sealed class Reservation(NativeNameReservations owner, ulong token) : IDisposable
     {

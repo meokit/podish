@@ -152,7 +152,7 @@ public partial class SyscallManager
     {
 #if FIBER_NATIVE_KERNEL
         using var nameReservation = create && dentry.Parent != null
-            ? NativeNameReservations.Reserve(dentry.Parent, dentry.Name) : null;
+            ? NativeNameReservations.Reserve(dentry.Parent, dentry.Name, task) : null;
         if (create && nameReservation == null) return -(int)Errno.EBUSY;
 #endif
         var (error, file) = create

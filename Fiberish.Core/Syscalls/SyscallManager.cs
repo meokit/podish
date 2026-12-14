@@ -1346,6 +1346,25 @@ public partial class SyscallManager
 
     public byte[] GetAbsolutePathBytes(PathLocation loc)
     {
+#if FIBER_NATIVE_KERNEL
+        using var builder = new NativeVfsPathBuilder();
+        var current = loc.Dentry;
+        var currentMount = loc.Mount;
+        while (true)
+        {
+            var effect = NativeVfsPathBuilder.Step(false, current != null,
+                current != null && current == ProcessRoot.Dentry && (currentMount == null || currentMount == ProcessRoot.Mount),
+                current != null && currentMount != null && current == currentMount.Root,
+                currentMount?.Parent != null, currentMount?.MountPoint != null,
+                current?.Parent != null, current != null && current.Parent == current,
+                current != null && current.Name == "/");
+            if (effect == 0) return builder.Finish();
+            if (effect == 1) { current = currentMount!.MountPoint; currentMount = currentMount.Parent; continue; }
+            if (effect is 2 or 3) builder.Push(current!.Name.Bytes);
+            if (effect == 3) return builder.Finish();
+            current = current!.Parent;
+        }
+#else
         var parts = new List<byte[]>();
         var totalLength = 1;
         var current = loc.Dentry;
@@ -1391,6 +1410,7 @@ public partial class SyscallManager
         }
 
         return result;
+#endif
     }
 
     private void InitStdio(SuperBlock devSb, TtyDiscipline? tty)
