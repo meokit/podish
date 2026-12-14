@@ -647,6 +647,27 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         return count;
     }
 
+#if FIBER_NATIVE_KERNEL
+    internal int ReserveSpliced(Span<byte> buffer, out ulong token)
+    {
+        using var scope = EnterStateScope();
+        token = 0;
+        if (_lifecycleClosed) return 0;
+        var count = _ring.ReserveRead(buffer, _writersClosed, out token);
+        if (count > 0) _readHandle.Reset();
+        return count;
+    }
+
+    internal void FinishSpliced(ulong token, int count)
+    {
+        using var scope = EnterStateScope();
+        _ring.FinishRead(token, count);
+        if (_count > 0 || _writersClosed) _readHandle.Set();
+        else _readHandle.Reset();
+        if (count > 0) _writeHandle.Set();
+    }
+#endif
+
     internal int PeekReadableLength(int capacity)
     {
         using var scope = EnterStateScope();
@@ -753,7 +774,7 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             var written = _ring.Write(buffer, _readersClosed);
             if (written <= 0) return written;
             if (_ring.Space == 0) _writeHandle.Reset();
-            _readHandle.Set();
+            if (_ring.Readable(1, _writersClosed) > 0) _readHandle.Set();
             NotifyAsyncReadersLocked();
             return written;
 #else
@@ -993,7 +1014,11 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             if (_lifecycleClosed)
                 return AwaitResult.Completed;
 
+#if FIBER_NATIVE_KERNEL
+            if (GetReadableLength(1) != -(int)Errno.EAGAIN)
+#else
             if (_count > 0 || _writersClosed)
+#endif
                 return AwaitResult.Completed;
 
             if (_readHandle.IsSignaled)

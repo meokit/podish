@@ -111,9 +111,16 @@ public partial class SyscallManager
             while (remaining > 0)
             {
                 var toRead = Math.Min(remaining, bufLen);
+#if FIBER_NATIVE_KERNEL
+                ulong pipeToken = 0;
+                var bytesRead = inFile.IoInode is PipeInode inputPipe
+                    ? inputPipe.ReserveSpliced(buffer.AsSpan(0, toRead), out pipeToken)
+                    : await inFile.IoInode!.ReadToHostAsync(task, inFile, buffer.AsMemory(0, toRead), readOffset);
+#else
                 var bytesRead = inFile.IoInode is PipeInode inputPipe
                     ? inputPipe.Peek(buffer.AsSpan(0, toRead))
                     : await inFile.IoInode!.ReadToHostAsync(task, inFile, buffer.AsMemory(0, toRead), readOffset);
+#endif
 
                 if (asyncRead && !offset.HasValue && inFile.Position != readOffset && bytesRead >= 0)
                 {
@@ -163,6 +170,7 @@ public partial class SyscallManager
                 var heldOutput = outFile.IoInode is not PipeInode && !ReferenceEquals(heldInput, outFile) ? outFile : null;
                 if (!TryBeginPositions(heldInput, heldOutput))
                 {
+                    if (pipeToken != 0) ((PipeInode)inFile.IoInode!).FinishSpliced(pipeToken, 0);
                     if (!await WaitForPositions(heldInput, heldOutput, task))
                         return totalWritten > 0 ? (totalWritten, offset.HasValue ? readOffset : null) : (-(int)Errno.ERESTARTSYS, null);
                     heldInput?.EndPosition();
@@ -183,12 +191,20 @@ public partial class SyscallManager
                     bytesWritten = outFile.IoInode!.WriteFromHost(task, outFile, buffer.AsSpan(0, toWrite), outFile.Position);
                     if (bytesWritten > 0)
                     {
-                        if (inFile.IoInode is PipeInode source) source.ConsumeSpliced(bytesWritten);
+                        if (pipeToken != 0)
+                        {
+                            ((PipeInode)inFile.IoInode!).FinishSpliced(pipeToken, bytesWritten);
+                            pipeToken = 0;
+                        }
                         else if (!offset.HasValue) inFile.Position += bytesWritten;
                         if (outFile.IoInode is not PipeInode) outFile.Position += bytesWritten;
                     }
                 }
-                finally { heldInput?.EndPosition(); heldOutput?.EndPosition(); }
+                finally
+                {
+                    if (pipeToken != 0) ((PipeInode)inFile.IoInode!).FinishSpliced(pipeToken, 0);
+                    heldInput?.EndPosition(); heldOutput?.EndPosition();
+                }
 #else
                 // Write to out_fd
                 var toWrite = outFile.IoInode is PipeInode outputPipe

@@ -296,6 +296,11 @@ public partial class SyscallManager
             writeOffset = BitConverter.ToInt64(offBytes);
         }
 
+#if FIBER_NATIVE_KERNEL
+        if (fileIn.IoInode is PipeInode pipeSource)
+            return await SplicePipeToFile(task, fileIn, pipeSource, fileOut, offOut, writeOffset, len, flags);
+#endif
+
         var bufSize = Math.Min(len, 65536);
         var asyncRead = fileIn.IoInode!.SupportsAsyncRead;
         var buf = asyncRead ? new byte[bufSize] : ArrayPool<byte>.Shared.Rent(bufSize);
@@ -463,6 +468,76 @@ public partial class SyscallManager
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    private static async ValueTask<int> SplicePipeToFile(FiberTask task, LinuxFile input, PipeInode source,
+        LinuxFile output, ulong offsetPointer, long writeOffset, int length, int flags)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(Math.Min(length, 65536));
+        var rented = new TaskIoBuffer<byte>(buffer);
+        var total = 0;
+        try
+        {
+            while (total < length)
+            {
+                var count = source.ReserveSpliced(buffer.AsSpan(0, Math.Min(length - total, 65536)), out var token);
+                if (count == -(int)Errno.EAGAIN)
+                {
+                    if (total > 0) break;
+                    if ((flags & SpliceFNonBlock) != 0 || (input.Flags & FileFlags.O_NONBLOCK) != 0) return count;
+                    if (await rented.Track(source.WaitForRead(input, task), task) == AwaitResult.Interrupted)
+                        return -(int)Errno.ERESTARTSYS;
+                    continue;
+                }
+                if (count <= 0) { if (total > 0) break; return count; }
+                var held = offsetPointer == 0 ? output : null;
+                if (!TryBeginPositions(null, held))
+                {
+                    source.FinishSpliced(token, 0);
+                    if (!await WaitForPositions(null, held, task))
+                    {
+                        if (total > 0) break;
+                        return -(int)Errno.ERESTARTSYS;
+                    }
+                    held?.EndPosition();
+                    continue;
+                }
+                int written;
+                try
+                {
+                    if (held != null) writeOffset = output.Position;
+                    written = output.IoInode!.WriteFromHost(task, output, buffer.AsSpan(0, count), writeOffset);
+                    if (written > 0)
+                    {
+                        source.FinishSpliced(token, written);
+                        token = 0;
+                        writeOffset += written;
+                        if (held != null) output.Position = writeOffset;
+                    }
+                }
+                finally
+                {
+                    if (token != 0) source.FinishSpliced(token, 0);
+                    held?.EndPosition();
+                }
+                if (written == -(int)Errno.EPIPE) task.PostSignal((int)Signal.SIGPIPE);
+                if (written == -(int)Errno.EAGAIN && total == 0 &&
+                    (flags & SpliceFNonBlock) == 0 && (output.Flags & FileFlags.O_NONBLOCK) == 0)
+                {
+                    if (await rented.Track(output.IoInode!.WaitForWrite(output, task), task) == AwaitResult.Interrupted)
+                        return -(int)Errno.ERESTARTSYS;
+                    continue;
+                }
+                if (written <= 0) { if (total > 0) break; return written; }
+                total += written;
+                if (written < count) break;
+            }
+            if (offsetPointer != 0) task.CPU.CopyToUser(offsetPointer, BitConverter.GetBytes(writeOffset));
+            return total;
+        }
+        finally { rented.Dispose(); }
+    }
+#endif
+
     private static async ValueTask<int> SplicePipes(FiberTask task, LinuxFile input, PipeInode source,
         LinuxFile output, PipeInode target, int length, int flags)
     {
@@ -472,7 +547,11 @@ public partial class SyscallManager
         {
             while (true)
             {
+#if FIBER_NATIVE_KERNEL
+                var available = source.ReserveSpliced(buffer.AsSpan(0, Math.Min(length, 65536)), out var token);
+#else
                 var available = source.Peek(buffer.AsSpan(0, Math.Min(length, 65536)));
+#endif
                 if (available == -(int)Errno.EAGAIN)
                 {
                     if ((flags & SpliceFNonBlock) != 0 || (input.Flags & FileFlags.O_NONBLOCK) != 0)
@@ -486,7 +565,17 @@ public partial class SyscallManager
                 // Splice may make partial progress below PIPE_BUF; it is not an
                 // atomic user write. Peek, write and consume never suspend.
                 var amount = Math.Min(available, Math.Max(1, target.GetWritableBytes()));
-                var written = target.WriteFromHost(task, output, buffer.AsSpan(0, amount), 0);
+                int written;
+#if FIBER_NATIVE_KERNEL
+                try
+                {
+                    written = target.WriteFromHost(task, output, buffer.AsSpan(0, amount), 0);
+                    if (written > 0) { source.FinishSpliced(token, written); token = 0; }
+                }
+                finally { if (token != 0) source.FinishSpliced(token, 0); }
+#else
+                written = target.WriteFromHost(task, output, buffer.AsSpan(0, amount), 0);
+#endif
                 if (written == -(int)Errno.EAGAIN)
                 {
                     if ((flags & SpliceFNonBlock) != 0 || (output.Flags & FileFlags.O_NONBLOCK) != 0)
@@ -498,7 +587,9 @@ public partial class SyscallManager
                 }
                 if (written == -(int)Errno.EPIPE) task.PostSignal((int)Signal.SIGPIPE);
                 if (written <= 0) return written;
+#if !FIBER_NATIVE_KERNEL
                 source.ConsumeSpliced(written);
+#endif
                 return written;
             }
         }

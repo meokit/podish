@@ -16,6 +16,9 @@ pub struct Pipe {
     // Entries describe the unread portion of each packet, including a head
     // partially spliced to another file. A stream never stores lengths.
     packets: Option<VecDeque<i32>>,
+    reservation: u64,
+    next_reservation: u64,
+    reserved_len: usize,
 }
 
 impl Pipe {
@@ -106,6 +109,9 @@ pub extern "C" fn fk_pipe_new(limit: i32, packet_mode: i32) -> *mut Pipe {
         limit: 0,
         bytes: VecDeque::new(),
         packets: (packet_mode != 0).then(VecDeque::new),
+        reservation: 0,
+        next_reservation: 0,
+        reserved_len: 0,
     };
     if fk_pipe_resize(&mut pipe, limit) < 0 {
         return std::ptr::null_mut();
@@ -155,7 +161,7 @@ pub extern "C" fn fk_pipe_poll(
     const HUP: i32 = 16;
     let mut ready = 0;
     if mode == 0 || mode == 2 {
-        if !p.bytes.is_empty() {
+        if !p.bytes.is_empty() && p.reservation == 0 {
             ready |= events & IN;
         }
         if hangup != 0 {
@@ -176,6 +182,9 @@ pub extern "C" fn fk_pipe_poll(
 pub extern "C" fn fk_pipe_readable(p: &Pipe, max: i32, eof: i32) -> i32 {
     if max < 0 {
         return EINVAL;
+    }
+    if p.reservation != 0 {
+        return EAGAIN;
     }
     if p.bytes.is_empty() {
         return if eof != 0 { 0 } else { EAGAIN };
@@ -209,7 +218,46 @@ pub unsafe extern "C" fn fk_pipe_peek(p: &Pipe, dst: *mut u8, n: usize) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn fk_pipe_consume(p: &mut Pipe, n: i32, splice: i32) -> i32 {
+    if p.reservation != 0 {
+        return EAGAIN;
+    }
     p.consume(n as usize, splice != 0)
+}
+
+// A reservation owns the head only until the synchronous destination callback
+// returns. The host cancels it before waiting, so no lock or reservation spans a wait.
+#[no_mangle]
+pub unsafe extern "C" fn fk_pipe_reserve_read(
+    p: &mut Pipe,
+    dst: *mut u8,
+    n: usize,
+    eof: i32,
+    token: &mut u64,
+) -> i32 {
+    *token = 0;
+    let count = fk_pipe_readable(p, n.min(i32::MAX as usize) as i32, eof);
+    if count <= 0 {
+        return count;
+    }
+    p.next_reservation = p.next_reservation.wrapping_add(1).max(1);
+    p.reservation = p.next_reservation;
+    p.reserved_len = count as usize;
+    p.copy(unsafe { std::slice::from_raw_parts_mut(dst, count as usize) });
+    *token = p.reservation;
+    count
+}
+
+#[no_mangle]
+pub extern "C" fn fk_pipe_finish_read(p: &mut Pipe, token: u64, count: i32) -> i32 {
+    if token == 0 || token != p.reservation || count < 0 || count as usize > p.reserved_len {
+        return EINVAL;
+    }
+    let result = p.consume(count as usize, true);
+    if result >= 0 {
+        p.reservation = 0;
+        p.reserved_len = 0;
+    }
+    result
 }
 
 #[no_mangle]
@@ -328,5 +376,32 @@ mod tests {
         assert_eq!(restored.consume(3, true), 0);
         assert_eq!(fk_pipe_readable(&restored, 1, 0), EAGAIN);
         assert_eq!(fk_pipe_readable(&restored, 1, 1), 0);
+    }
+
+    #[test]
+    fn reservation_cancel_and_partial_commit_preserve_the_head() {
+        let mut p = pipe(false);
+        assert_eq!(p.write(b"abcdef", false), 6);
+        let mut data = [0; 6];
+        let mut token = 0;
+        assert_eq!(
+            unsafe { fk_pipe_reserve_read(&mut p, data.as_mut_ptr(), 6, 0, &mut token) },
+            6
+        );
+        assert_eq!(&data, b"abcdef");
+        assert_eq!(fk_pipe_readable(&p, 6, 0), EAGAIN);
+        assert_eq!(fk_pipe_consume(&mut p, 1, 0), EAGAIN);
+        let first = token;
+        assert_eq!(fk_pipe_finish_read(&mut p, token, 0), 6);
+        assert_eq!(fk_pipe_readable(&p, 6, 0), 6);
+        assert_eq!(
+            unsafe { fk_pipe_reserve_read(&mut p, data.as_mut_ptr(), 6, 0, &mut token) },
+            6
+        );
+        assert_ne!(first, token);
+        assert_eq!(fk_pipe_finish_read(&mut p, first, 1), EINVAL);
+        assert_eq!(fk_pipe_finish_read(&mut p, token, 2), 4);
+        p.copy(&mut data[..4]);
+        assert_eq!(&data[..4], b"cdef");
     }
 }

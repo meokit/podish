@@ -11,6 +11,22 @@ namespace Fiberish.Tests.Syscalls;
 
 public class PipeTests
 {
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void ReservedHeadBlocksOtherReadersAndCancellationRestoresIt()
+    {
+        using var env = new TestEnv();
+        var pipe = new PipeInode(env.Scheduler!) { SuperBlock = env.SyscallManager.MemfdSuperBlock };
+        using var file = new LinuxFile(new Dentry("pipe", pipe, null, pipe.SuperBlock), FileFlags.O_RDWR, null);
+        Assert.Equal(4, pipe.WriteFromHost(env.Task, file, "data"u8, 0));
+        var bytes = new byte[4];
+        Assert.Equal(4, pipe.ReserveSpliced(bytes, out var token));
+        Assert.Equal(-(int)Errno.EAGAIN, pipe.ReadToHost(env.Task, file, bytes, 0));
+        pipe.FinishSpliced(token, 0);
+        Assert.Equal(4, pipe.ReadToHost(env.Task, file, bytes, 0));
+        Assert.Equal("data"u8.ToArray(), bytes);
+    }
+#endif
     [Fact]
     public void PacketCheckpoint_AfterSpliceAndResize_RetainsOnlyUnreadBytes()
     {

@@ -497,6 +497,43 @@ public class WaitSyscallTests
         Assert.Equal(-(int)Errno.ERESTARTSYS, rc);
     }
 
+#if FIBER_NATIVE_KERNEL
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Splice_InterruptedWhileDestinationFullPreservesSourceForAnotherReader(bool readBeforeInterrupt)
+    {
+        using var env = new TestEnv();
+        const uint inAddr = 0x41000, outAddr = 0x42000;
+        env.MapUserPage(inAddr);
+        env.MapUserPage(outAddr);
+        Assert.Equal(0, await Invoke(env, "SysPipe", inAddr, 0, 0, 0, 0, 0));
+        Assert.Equal(0, await Invoke(env, "SysPipe", outAddr, 0, 0, 0, 0, 0));
+        var (rfd, inWriter) = ReadPipeFds(env, inAddr);
+        var (_, outWriter) = ReadPipeFds(env, outAddr);
+        var inputFile = env.SyscallManager.GetFD(rfd)!;
+        var inputWrite = env.SyscallManager.GetFD(inWriter)!;
+        var outputFile = env.SyscallManager.GetFD(outWriter)!;
+        var input = Assert.IsType<PipeInode>(inputFile.IoInode);
+        var output = Assert.IsType<PipeInode>(outputFile.IoInode);
+        Assert.Equal(4, input.WriteFromHost(env.Task, inputWrite, "data"u8, 0));
+        Assert.Equal(output.Capacity, output.WriteFromHost(env.Task, outputFile, new byte[output.Capacity], 0));
+        var pending = env.StartOnScheduler(() => InvokeSplice(env, (uint)rfd, 0, (uint)outWriter, 0, 4, 0));
+        Assert.False(pending.IsCompleted);
+        await env.WaitForBackgroundSchedulerAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        var bytes = new byte[4];
+        if (readBeforeInterrupt)
+            await env.InvokeOnSchedulerAsync(() => Assert.Equal(4, input.ReadToHost(env.Task, inputFile, bytes, 0)))
+                .WaitAsync(TimeSpan.FromSeconds(5));
+        await env.PostSignalAsync((int)Signal.SIGUSR1).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(-(int)Errno.ERESTARTSYS, await pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        if (!readBeforeInterrupt)
+            Assert.Equal(4, await env.StartOnScheduler(() =>
+                ValueTask.FromResult(input.ReadToHost(env.Task, inputFile, bytes, 0))).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("data"u8.ToArray(), bytes);
+    }
+#endif
+
     [Fact]
     public async Task Tee_BlockingWaitInterrupted_ReturnsErestartsys()
     {

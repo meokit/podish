@@ -33,6 +33,18 @@ internal sealed unsafe class NativePipe : SafeHandleZeroOrMinusOneIsInvalid
         fixed (byte* p = bytes) return fk_pipe_write(this, p, (nuint)bytes.Length, broken ? 1 : 0);
     }
 
+    internal int ReserveRead(Span<byte> bytes, bool eof, out ulong token)
+    {
+        fixed (byte* p = bytes)
+            return fk_pipe_reserve_read(this, p, (nuint)bytes.Length, eof ? 1 : 0, out token);
+    }
+
+    internal void FinishRead(ulong token, int count)
+    {
+        if (fk_pipe_finish_read(this, token, count) < 0)
+            throw new InvalidOperationException("Invalid pipe read reservation");
+    }
+
     internal void Peek(Span<byte> bytes)
     {
         fixed (byte* p = bytes)
@@ -75,6 +87,8 @@ internal sealed unsafe class NativePipe : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern int fk_pipe_write(NativePipe pipe, byte* src, nuint n, int broken);
     [DllImport(Lib)] private static extern int fk_pipe_peek(NativePipe pipe, byte* dst, nuint n);
     [DllImport(Lib)] private static extern int fk_pipe_consume(NativePipe pipe, int n, int splice);
+    [DllImport(Lib)] private static extern int fk_pipe_reserve_read(NativePipe pipe, byte* dst, nuint n, int eof, out ulong token);
+    [DllImport(Lib)] private static extern int fk_pipe_finish_read(NativePipe pipe, ulong token, int count);
     [DllImport(Lib)] private static extern int fk_pipe_packets(NativePipe pipe, int* dst, nuint n);
     [DllImport(Lib)] private static extern int fk_pipe_restore(NativePipe pipe, byte* src, nuint n, int* lengths, nuint count);
 }
