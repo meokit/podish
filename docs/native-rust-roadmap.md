@@ -1,9 +1,10 @@
-# Native Rust kernel migration plan
+# Native and Browser Rust kernel migration plan
 
 [Current ownership and reproduction steps](native-rust-kernel.md)
 
-The target is a Native Rust scheduler, generic VFS and memory manager. Keep
-concrete filesystem implementations, devices and drivers in C#. The C++
+The target is a shared Rust scheduler, VFS, filesystem implementations and
+memory manager. During migration C# hosts sessions, drivers and managed
+object lifetimes. JavaScript supplies browser platform APIs. The C++
 execution engine, JIT and low-level MMU primitives remain consumers of kernel
 decisions. Every Browser build shares the Rust futex, descriptor and
 task-to-table registries with Native. [Browser AArch64 SMP](browser-rust-syscalls.md)
@@ -32,7 +33,35 @@ translations and all writable aliases remain valid until a single commit.
 Continue testing cancellation, final close and signal restart. Use the
 per-syscall profile to select further parallel operations for real workloads.
 
-## Delivery sequence
+## Browser filesystem migration
+
+Move filesystem state and decisions into Rust shared memory. A vCPU should
+be able to complete a cache hit locally once the guest buffer and descriptor
+are protected. On a miss, park only the requesting task and submit work to
+the relevant backend. Keep browser handle ownership in the I/O worker.
+Do not serialize path resolution or cache hits through that worker.
+
+| Batch | Deliverable | Evidence required |
+| --- | --- | --- |
+| 9 | Bounded Rust I/O submissions, completion by ID, cancellation and scheduler wakeups. Start with cold external SilkFS payload reads on OPFS | A delayed worker read lets another guest task progress. Reject stale replies and cover saturation, signal restart, timeout and teardown |
+| 10 | Expose the existing Rust VFS, namei, dentry and mount state on wasm32 | Check path traversal, symlinks, mount lifetime and descriptor reuse across lanes |
+| 11 | Move tmpfs and memfd inode contents and operations to Rust | Exercise sparse files, seals, truncation and concurrent append |
+| 12 | Share the Rust page cache and open-file offsets for read, write, readv and writev | Exercise shared offsets, partial transfers, alias invalidation and parallel resident hits |
+| 13 | Move LayerFS immutable OCI lookup, caching and miss coalescing to Rust | Delay HTTP range replies, cancel one reader and reject stale data |
+| 14 | Move OverlayFS copy-up, whiteouts and rename to Rust | Check atomic visibility, concurrent readers and failure during copy-up |
+| 15 | Move SilkFS metadata and payload policy to Rust, preserve the existing /data format | Isolate SQLite and OPFS host calls, verify quota, journal and fsync ordering, crash recovery and reopening existing volumes |
+| 16 | Unify file-backed mmap faults, dirty tracking and writeback | Race faults with truncate, unmap, fork, msync and final close |
+| 17 | Migrate remaining filesystem providers including procfs, devpts and FUSE | Validate guest boot, cancellation, checkpoint and restore across providers |
+
+Never retain guest pointers across suspension. Revalidate the destination and
+file identity before publishing data. Bound queued and active resources, keep
+a unique ticket per request and retire it exactly once. On exit or checkpoint,
+drain or cancel live requests before releasing their owners. Keep transport
+completion separate from task scheduling so backends can share the contract.
+Measure direct hits, deferred calls and owner time with service profiling.
+Use only a separate build of `main` for performance comparisons.
+
+## Native delivery sequence
 
 Each row can proceed in parallel across columns. Require the previous row's
 interfaces and lifetime tests before allowing a worker to mutate the newly
