@@ -77,7 +77,8 @@ public partial class VMAManager
             {
                 var source = src.VmAnonVma!;
                 if ((action & TransferAction.Dirty) != 0) source.MarkDirty(page.From);
-                source.TryMovePage(page.From, EnsurePrivateObject(dst, source), page.To);
+                if (!source.TryMovePage(page.From, EnsurePrivateObject(dst, source), page.To))
+                    throw new InvalidOperationException("mremap owner changed under the address-space gate.");
             }
             if ((action & TransferAction.Unmap) != 0)
             {

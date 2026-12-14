@@ -344,12 +344,21 @@ internal sealed class OwnerPageSlots
             throw new ArgumentException("Cannot clone page slots into the same instance.", nameof(target));
 
         var clonedCount = 0;
+#if FIBER_NATIVE_KERNEL
+        var first = _pages.Order < target._pages.Order;
+        lock (first ? _lock : target._lock)
+#else
         lock (_lock)
+#endif
         {
             if (_pages.Count == 0)
                 return;
 
+#if FIBER_NATIVE_KERNEL
+            lock (first ? target._lock : _lock)
+#else
             lock (target._lock)
+#endif
             {
                 target._pages.EnsureCapacity(target._pages.Count + _pages.Count);
                 foreach (var (pageIndex, page) in _pages)
@@ -1018,6 +1027,91 @@ internal sealed class OwnerPageSlots
 
     public bool TryMovePage(uint sourcePageIndex, OwnerPageSlots targetSlots, uint targetPageIndex, HostPageKind hostPageKind)
     {
+#if FIBER_NATIVE_KERNEL
+        if (!ReferenceEquals(_memoryContext, targetSlots._memoryContext))
+            throw new ArgumentException("Cannot transfer a host page between runtimes.", nameof(targetSlots));
+        var first = _pages.Order < targetSlots._pages.Order;
+        var oldBinding = _ownerBindingFactory(sourcePageIndex);
+        var newBinding = targetSlots._ownerBindingFactory(targetPageIndex);
+        BackingPageHandle cow = default;
+        ResidentPageRecord original, moved;
+        var copied = false;
+        try
+        {
+            while (true)
+            {
+                // Allocation can reclaim pages. Drop both gates and probe again
+                // before copying bytes or changing the owner of any backing.
+                if (copied && !_memoryContext.BackingPagePool.TryAllocAnonPageMayFail(out cow,
+                        AllocationClass.Cow, AllocationSource.CowReplacePrivate))
+                    throw new OutOfMemoryException("Failed to allocate COW copy during page move.");
+
+                using var lower = (first ? _lock : targetSlots._lock).EnterScope();
+                using var upper = (first ? targetSlots._lock : _lock).EnterScope();
+                var slot = _pages.PrepareMove(sourcePageIndex, targetSlots._pages, targetPageIndex);
+                if (slot < 0) return false;
+                if (ReferenceEquals(this, targetSlots) && sourcePageIndex == targetPageIndex) return true;
+                original = _pages[sourcePageIndex];
+#if FIBER_AARCH64_SMP
+                DrainImmutablePageLocked(sourcePageIndex);
+                var committed = false;
+                try
+                {
+#endif
+                    var transfer = original.HostPage.TryTransferOwnerRoot(oldBinding, newBinding);
+                    if (transfer == OwnerRootTransferResult.Invalid) return false;
+                    copied = transfer == OwnerRootTransferResult.NeedsCowCopy;
+                    moved = original;
+                    if (copied)
+                    {
+                        if (!cow.IsValid) continue;
+                        unsafe
+                        {
+                            Buffer.MemoryCopy((void*)original.Ptr, (void*)cow.Pointer,
+                                LinuxConstants.PageSize, LinuxConstants.PageSize);
+                        }
+                        var host = EnsureHostPageRegistered(cow.Pointer, hostPageKind, ref cow);
+                        host.BindOwnerRoot(newBinding);
+                        moved = CreateVmPage(host);
+                        moved.Dirty = original.Dirty;
+                        moved.Uptodate = original.Uptodate;
+                    }
+                    _pages.CommitMove(sourcePageIndex, slot, targetSlots._pages, targetPageIndex, moved);
+#if FIBER_AARCH64_SMP
+                    committed = true;
+                    RetireImmutablePageLocked(sourcePageIndex);
+                    targetSlots.PublishImmutablePageLocked(targetPageIndex, moved);
+                }
+                finally
+                {
+                    if (!committed) PublishImmutablePageLocked(sourcePageIndex, original);
+                }
+#endif
+                Touch(moved);
+                break;
+            }
+        }
+        finally
+        {
+            BackingPageHandle.Release(ref cow);
+        }
+
+        try
+        {
+            if (!ReferenceEquals(this, targetSlots))
+            {
+                ApplyPageCountDelta(-1);
+                targetSlots.ApplyPageCountDelta(1);
+            }
+            _pageBindingChanged?.Invoke(sourcePageIndex, original.Ptr, IntPtr.Zero);
+            targetSlots._pageBindingChanged?.Invoke(targetPageIndex, IntPtr.Zero, moved.Ptr);
+            return true;
+        }
+        finally
+        {
+            if (copied) original.HostPage.UnbindOwnerRoot(oldBinding);
+        }
+#else
         ResidentPageRecord pageRecord;
         lock (_lock)
         {
@@ -1079,6 +1173,7 @@ internal sealed class OwnerPageSlots
             targetSlots._pageBindingChanged?.Invoke(targetPageIndex, IntPtr.Zero, pageRecord.Ptr);
         }
         return true;
+#endif
     }
 
     public int RemovePagesInRange(uint startPageIndex, uint endPageIndex,

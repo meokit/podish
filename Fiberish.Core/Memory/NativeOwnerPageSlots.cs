@@ -12,7 +12,7 @@ internal sealed class NativeOwnerPageSlots : IEnumerable<KeyValuePair<uint, Resi
 {
     private readonly NativeOwnerPageIndex _index = new();
     private readonly List<ResidentPageRecord> _slots = [];
-    private readonly Stack<int> _free = [];
+    internal nuint Order => (nuint)_index.DangerousGetHandle();
     internal NativeOwnerPageSlots(int capacity) { EnsureCapacity(capacity); }
     internal int Count => _index.Count;
     internal int PublishedCount => _index.PublishedCount;
@@ -21,7 +21,6 @@ internal sealed class NativeOwnerPageSlots : IEnumerable<KeyValuePair<uint, Resi
     {
         _index.Reserve(capacity);
         _slots.EnsureCapacity(capacity);
-        _free.EnsureCapacity(capacity);
     }
     internal bool ContainsKey(uint key) => _index.Get(key, out _);
     internal bool TryGetValue(uint key, out ResidentPageRecord value)
@@ -40,22 +39,39 @@ internal sealed class NativeOwnerPageSlots : IEnumerable<KeyValuePair<uint, Resi
     }
     internal void Add(uint key, ResidentPageRecord value)
     {
-        if (ContainsKey(key)) throw new ArgumentException("Duplicate owner page.");
-        if (_free.Count == 0) EnsureCapacity(checked(_slots.Count + 1));
-        var slot = _free.Count != 0 ? _free.Peek() : _slots.Count;
-        if (!_index.Put(key, slot)) throw new ArgumentException("Duplicate owner page.");
-        if (_free.Count != 0) { _free.Pop(); _slots[slot] = value; } else _slots.Add(value);
+        if (Count == _slots.Count) EnsureCapacity(checked(_slots.Count + 1));
+        var slot = _index.Put(key);
+        if (slot < 0) throw new ArgumentException("Duplicate owner page.");
+        Store(slot, value);
+    }
+    private void Store(int slot, ResidentPageRecord value)
+    {
+        if (slot == _slots.Count) _slots.Add(value);
+        else _slots[slot] = value;
+    }
+    internal int PrepareMove(uint key, NativeOwnerPageSlots target, uint to)
+    {
+        var slot = _index.Move(key, target._index, to, false);
+        if (slot >= 0 && !ReferenceEquals(this, target))
+            target.EnsureCapacity(checked(target.Count + 1));
+        return slot;
+    }
+    internal void CommitMove(uint key, int slot, NativeOwnerPageSlots target, uint to, ResidentPageRecord value)
+    {
+        var next = _index.Move(key, target._index, to, true);
+        if (next < 0) throw new InvalidOperationException("Owner directory changed under both page gates.");
+        _slots[slot] = default;
+        target.Store(next, value);
     }
     internal bool Remove(uint key, out ResidentPageRecord value)
     {
         if (!_index.Remove(key, out var slot)) { value = default; return false; }
-        value = _slots[slot]; _slots[slot] = default; _free.Push(slot); return true;
+        value = _slots[slot]; _slots[slot] = default; return true;
     }
     internal void Clear()
     {
         _index.Clear();
         _slots.Clear();
-        _free.Clear();
     }
     internal bool CanEvict(uint page, ResidentPageRecord record) => _index.CanEvict(page, record.Dirty, record.MapCount, record.PinCount, record.HostPage.OwnerResidentCount);
     internal int CountRange(uint start, uint end) => _index.CountRange(start, end);
@@ -81,7 +97,9 @@ internal sealed class NativeOwnerPageIndex : SafeHandleZeroOrMinusOneIsInvalid
     internal int PublishedCount => fk_owner_pages_published(this);
     internal void PublishDelta(int delta) => fk_owner_pages_publish_delta(this, delta);
     internal void Reserve(int count) => fk_owner_pages_reserve(this, (nuint)count);
-    internal bool Put(uint page, int slot) => fk_owner_pages_put(this, page, (nuint)slot, 0) != 0;
+    internal int Put(uint page) => checked((int)fk_owner_pages_put(this, page));
+    internal int Move(uint from, NativeOwnerPageIndex target, uint to, bool commit) =>
+        checked((int)fk_owner_pages_move(this, from, target, to, commit ? 1 : 0));
     internal bool Get(uint page, out int slot) { var result = fk_owner_pages_get(this, page, out var raw) != 0; slot = checked((int)raw); return result; }
     internal bool Remove(uint page, out int slot) { var result = fk_owner_pages_remove(this, page, out var raw) != 0; slot = checked((int)raw); return result; }
     internal void Clear() => fk_owner_pages_clear(this);
@@ -104,7 +122,9 @@ internal sealed class NativeOwnerPageIndex : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(NativeKernel.Library)] private static extern nint fk_owner_pages_new();
     [DllImport(NativeKernel.Library)] private static extern void fk_owner_pages_drop(nint pages);
     [DllImport(NativeKernel.Library)] private static extern void fk_owner_pages_reserve(NativeOwnerPageIndex pages, nuint total);
-    [DllImport(NativeKernel.Library)] private static extern int fk_owner_pages_put(NativeOwnerPageIndex pages, uint page, nuint slot, int replace);
+    [DllImport(NativeKernel.Library)] private static extern nint fk_owner_pages_put(NativeOwnerPageIndex pages, uint page);
+    [DllImport(NativeKernel.Library)] private static extern nint fk_owner_pages_move(NativeOwnerPageIndex source,
+        uint from, NativeOwnerPageIndex destination, uint to, int commit);
     [DllImport(NativeKernel.Library)] private static extern int fk_owner_pages_get(NativeOwnerPageIndex pages, uint page, out nuint slot);
     [DllImport(NativeKernel.Library)] private static extern int fk_owner_pages_remove(NativeOwnerPageIndex pages, uint page, out nuint slot);
     [DllImport(NativeKernel.Library)] private static extern void fk_owner_pages_clear(NativeOwnerPageIndex pages);

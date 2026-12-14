@@ -4,14 +4,34 @@ use std::sync::{
     atomic::{AtomicI32, Ordering},
     Mutex,
 };
+#[derive(Default)]
+struct Slots {
+    by_page: HashMap<u32, usize>,
+    free: Vec<usize>,
+}
+
+impl Slots {
+    fn insert(&mut self, page: u32) -> usize {
+        let slot = self.free.pop().unwrap_or(self.by_page.len());
+        self.by_page.insert(page, slot);
+        slot
+    }
+
+    fn remove(&mut self, page: u32) -> Option<usize> {
+        let slot = self.by_page.remove(&page)?;
+        self.free.push(slot);
+        Some(slot)
+    }
+}
+
 pub struct OwnerPages {
-    map: Mutex<HashMap<u32, usize>>,
+    map: Mutex<Slots>,
     published: AtomicI32,
 }
 #[no_mangle]
 pub extern "C" fn fk_owner_pages_new() -> *mut OwnerPages {
     Box::into_raw(Box::new(OwnerPages {
-        map: Mutex::new(HashMap::new()),
+        map: Mutex::default(),
         published: AtomicI32::new(0),
     }))
 }
@@ -28,34 +48,64 @@ pub unsafe extern "C" fn fk_owner_pages_drop(pages: *mut OwnerPages) {
 #[no_mangle]
 pub unsafe extern "C" fn fk_owner_pages_reserve(pages: *mut OwnerPages, total: usize) {
     let mut map = unsafe { &*pages }.map.lock().unwrap();
-    let current = map.len();
+    let current = map.by_page.len();
     if total > current {
-        map.reserve(total - current);
+        map.by_page.reserve(total - current);
+        let free = map.free.len();
+        map.free.reserve(total.saturating_sub(free));
     }
 }
 /// # Safety
-/// The directory must be live and exclusively accessed.
+/// The directory must be live and the caller must hold its payload gate.
 #[no_mangle]
-pub unsafe extern "C" fn fk_owner_pages_put(
-    pages: *mut OwnerPages,
-    page: u32,
-    slot: usize,
-    replace: i32,
-) -> i32 {
-    use std::collections::hash_map::Entry;
+pub unsafe extern "C" fn fk_owner_pages_put(pages: *const OwnerPages, page: u32) -> isize {
     let mut map = unsafe { &*pages }.map.lock().unwrap();
-    match map.entry(page) {
-        Entry::Occupied(mut e) => {
-            if replace == 0 {
-                return 0;
-            }
-            e.insert(slot);
-        }
-        Entry::Vacant(e) => {
-            e.insert(slot);
-        }
+    if map.by_page.contains_key(&page) {
+        return -1;
     }
-    1
+    map.insert(page) as isize
+}
+
+/// Plan under both payload gates, commit only after the host owner transfer
+/// succeeded. A conflict never displaces a resident or consumes a payload slot.
+/// # Safety
+/// Both directories must remain live. Their payload gates must remain held
+/// from the successful probe to commit, including for moves within one owner.
+#[no_mangle]
+pub unsafe extern "C" fn fk_owner_pages_move(
+    source: *const OwnerPages,
+    from: u32,
+    dest: *const OwnerPages,
+    to: u32,
+    commit: i32,
+) -> isize {
+    let mut src = unsafe { &*source }.map.lock().unwrap();
+    let Some(&slot) = src.by_page.get(&from) else {
+        return -1;
+    };
+    if source == dest {
+        if from == to {
+            return slot as isize;
+        }
+        if src.by_page.contains_key(&to) {
+            return -1;
+        }
+        if commit != 0 {
+            src.by_page.remove(&from);
+            src.by_page.insert(to, slot);
+        }
+        return slot as isize;
+    }
+    let mut dst = unsafe { &*dest }.map.lock().unwrap();
+    if dst.by_page.contains_key(&to) {
+        return -1;
+    }
+    if commit == 0 {
+        return slot as isize;
+    }
+    let target = dst.insert(to);
+    src.remove(from);
+    target as isize
 }
 /// # Safety
 /// The directory and output must be live; writers must be excluded.
@@ -65,7 +115,7 @@ pub unsafe extern "C" fn fk_owner_pages_get(
     page: u32,
     output: *mut usize,
 ) -> i32 {
-    if let Some(&slot) = unsafe { &*pages }.map.lock().unwrap().get(&page) {
+    if let Some(&slot) = unsafe { &*pages }.map.lock().unwrap().by_page.get(&page) {
         unsafe { *output = slot };
         1
     } else {
@@ -81,7 +131,7 @@ pub unsafe extern "C" fn fk_owner_pages_remove(
     page: u32,
     output: *mut usize,
 ) -> i32 {
-    if let Some(slot) = unsafe { &*pages }.map.lock().unwrap().remove(&page) {
+    if let Some(slot) = unsafe { &*pages }.map.lock().unwrap().remove(page) {
         unsafe { *output = slot };
         1
     } else {
@@ -93,13 +143,15 @@ pub unsafe extern "C" fn fk_owner_pages_remove(
 /// The directory must be live and exclusively accessed.
 #[no_mangle]
 pub unsafe extern "C" fn fk_owner_pages_clear(pages: *mut OwnerPages) {
-    unsafe { &*pages }.map.lock().unwrap().clear();
+    let mut slots = unsafe { &*pages }.map.lock().unwrap();
+    slots.by_page.clear();
+    slots.free.clear();
 }
 /// # Safety
 /// The directory must be live; writers must be excluded.
 #[no_mangle]
 pub unsafe extern "C" fn fk_owner_pages_count(pages: *const OwnerPages) -> usize {
-    unsafe { &*pages }.map.lock().unwrap().len()
+    unsafe { &*pages }.map.lock().unwrap().by_page.len()
 }
 /// # Safety
 /// The directory and output must be live; output must hold capacity u32s.
@@ -111,7 +163,8 @@ pub unsafe extern "C" fn fk_owner_pages_snapshot(
     output: *mut u32,
     capacity: usize,
 ) -> usize {
-    let map = unsafe { &*pages }.map.lock().unwrap();
+    let slots = unsafe { &*pages }.map.lock().unwrap();
+    let map = &slots.by_page;
     let mut count = 0;
     let end = end.min(u32::MAX as u64 + 1);
     if end.saturating_sub(start as u64) <= map.len() as u64 {
@@ -146,7 +199,8 @@ pub unsafe extern "C" fn fk_owner_pages_leading_absent(
     if end < start {
         return 0;
     }
-    let map = unsafe { &*pages }.map.lock().unwrap();
+    let slots = unsafe { &*pages }.map.lock().unwrap();
+    let map = &slots.by_page;
     let length = end as u64 - start as u64 + 1;
     if length <= map.len() as u64 {
         for page in start as u64..=end as u64 {
@@ -178,6 +232,7 @@ pub unsafe extern "C" fn fk_owner_pages_count_range(
         .map
         .lock()
         .unwrap()
+        .by_page
         .keys()
         .filter(|&&p| p >= start && p < end)
         .count()
@@ -195,7 +250,12 @@ pub unsafe extern "C" fn fk_owner_pages_can_evict(
     residents: i32,
 ) -> i32 {
     i32::from(
-        unsafe { &*pages }.map.lock().unwrap().contains_key(&page)
+        unsafe { &*pages }
+            .map
+            .lock()
+            .unwrap()
+            .by_page
+            .contains_key(&page)
             && dirty == 0
             && mappings <= 0
             && pins <= 0
@@ -330,7 +390,7 @@ mod tests {
     #[test]
     fn published_resident_count_is_atomic() {
         let pages = OwnerPages {
-            map: Mutex::new(HashMap::new()),
+            map: Mutex::default(),
             published: AtomicI32::new(0),
         };
         std::thread::scope(|scope| {
@@ -352,9 +412,9 @@ mod tests {
     fn page_slots_range_and_absent_boundaries() {
         unsafe {
             let p = fk_owner_pages_new();
-            assert_eq!(fk_owner_pages_put(p, 1, 7, 0), 1);
-            assert_eq!(fk_owner_pages_put(p, 1, 8, 0), 0);
-            assert_eq!(fk_owner_pages_put(p, u32::MAX, 9, 0), 1);
+            assert_eq!(fk_owner_pages_put(p, 1), 0);
+            assert_eq!(fk_owner_pages_put(p, 1), -1);
+            assert_eq!(fk_owner_pages_put(p, u32::MAX), 1);
             assert_eq!(
                 fk_owner_pages_leading_absent(p, 2, u32::MAX),
                 u32::MAX as u64 - 2
@@ -375,7 +435,19 @@ mod tests {
             assert_eq!(fk_owner_pages_can_evict(p, 1, 0, 0, 0, 2), 0);
             let mut slot = 0;
             assert_eq!(fk_owner_pages_remove(p, 1, &mut slot), 1);
-            assert_eq!(slot, 7);
+            assert_eq!(slot, 0);
+            assert_eq!(fk_owner_pages_put(p, 3), 0);
+            let dest = fk_owner_pages_new();
+            assert_eq!(fk_owner_pages_put(dest, 8), 0);
+            assert_eq!(fk_owner_pages_move(p, 3, dest, 8, 1), -1);
+            assert_eq!(fk_owner_pages_move(p, 3, dest, 9, 0), 0);
+            assert_eq!(fk_owner_pages_count(p), 2);
+            assert_eq!(fk_owner_pages_move(p, 3, dest, 9, 1), 1);
+            assert_eq!(fk_owner_pages_count(p), 1);
+            assert_eq!(fk_owner_pages_move(dest, 9, dest, 10, 1), 1);
+            assert_eq!(fk_owner_pages_move(dest, 10, dest, 8, 1), -1);
+            assert_eq!(fk_owner_pages_put(p, 4), 0);
+            fk_owner_pages_drop(dest);
             fk_owner_pages_drop(p);
         }
     }
