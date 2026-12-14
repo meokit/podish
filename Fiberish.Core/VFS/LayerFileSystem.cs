@@ -76,89 +76,121 @@ public sealed class InMemoryLayerContentProvider : ILayerContentProvider
 
 public sealed class LayerIndex
 {
-    private readonly Dictionary<string, List<LayerDirectoryChild>> _children = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Dictionary<string, string>> _childPathsByName = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, FsNameMap<string>> _childrenByBytes = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, LayerIndexEntry> _entries = new(StringComparer.Ordinal);
+    private readonly NativeLayerIndex _index = new();
+    private readonly List<LayerIndexEntry> _payloads = [];
 
     public LayerIndex()
     {
+        Entries = new EntryView(this);
         AddEntry(new LayerIndexEntry("/", InodeType.Directory, 0x1ED)); // 0755
     }
 
-    public IReadOnlyDictionary<string, LayerIndexEntry> Entries => _entries;
+    public IReadOnlyDictionary<string, LayerIndexEntry> Entries { get; }
+
+    // Preserve exact-key lookups and insertion order for archive and checkpoint writers.
+    private sealed class EntryView(LayerIndex owner) : IReadOnlyDictionary<string, LayerIndexEntry>
+    {
+        public int Count => owner._payloads.Count;
+        public IEnumerable<string> Keys => Values.Select(static entry => entry.Path);
+        public IEnumerable<LayerIndexEntry> Values { get; } = owner._payloads.AsReadOnly();
+        public LayerIndexEntry this[string key] => TryGetValue(key, out var entry)
+            ? entry : throw new KeyNotFoundException(key);
+        public bool ContainsKey(string key) => TryGetValue(key, out _);
+        public bool TryGetValue(string key, out LayerIndexEntry value) => owner.FindSlot(key, out value) >= 0;
+        public IEnumerator<KeyValuePair<string, LayerIndexEntry>> GetEnumerator()
+        {
+            foreach (var entry in Values)
+                yield return new(entry.Path, entry);
+        }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
 
     public void AddEntry(LayerIndexEntry entry)
     {
-        var normalizedPath = NormalizePath(entry.Path);
-        ValidateUtf8Representable(normalizedPath, nameof(entry.Path));
-        var encodedSymlinkTarget = entry.Type == InodeType.Symlink
-            ? EncodeUtf8Strict(entry.SymlinkTarget, nameof(entry.SymlinkTarget))
-            : null;
-        var childName = normalizedPath == "/"
-            ? FsName.Empty
-            : FsName.FromOwnedBytes(EncodeUtf8Strict(GetBaseName(normalizedPath), nameof(entry.Path)));
-        var normalizedEntry = entry with
+        var path = NormalizePath(entry.Path);
+        var normalized = entry with
         {
-            Path = normalizedPath,
-            Name = childName,
-            EncodedSymlinkTarget = encodedSymlinkTarget
+            Path = path,
+            Name = Component(path),
+            EncodedSymlinkTarget = entry.Type == InodeType.Symlink
+                ? EncodeUtf8Strict(entry.SymlinkTarget, nameof(entry.SymlinkTarget)) : null
         };
-        _entries[normalizedPath] = normalizedEntry;
 
-        if (normalizedEntry.Type == InodeType.Directory)
+        lock (_index)
         {
-            _childPathsByName.TryAdd(normalizedPath, new Dictionary<string, string>(StringComparer.Ordinal));
-            _children.TryAdd(normalizedPath, []);
-            _childrenByBytes.TryAdd(normalizedPath, new FsNameMap<string>());
-        }
-
-        if (normalizedPath == "/") return;
-
-        var parentPath = GetParentPath(normalizedPath);
-        EnsureDirectory(parentPath);
-        var childNameString = GetBaseName(normalizedPath);
-        _childPathsByName[parentPath][childNameString] = normalizedPath;
-        _childrenByBytes[parentPath].Set(childName, normalizedPath);
-
-        var parentChildren = _children[parentPath];
-        var child = new LayerDirectoryChild(childName, normalizedPath);
-        for (var i = 0; i < parentChildren.Count; i++)
-            if (parentChildren[i].Name == childName)
+            var slot = _index.Set(path, entry.Type == InodeType.Directory, out var count);
+            if (slot == -2)
+                throw new InvalidOperationException($"A parent of '{path}' is not a directory.");
+            if (slot < 0)
+                throw new ArgumentException("Invalid LayerFS path or unrepresentable UTF-8.", nameof(entry.Path));
+            if (slot < _payloads.Count)
             {
-                parentChildren[i] = child;
+                _payloads[slot] = normalized;
                 return;
             }
 
-        parentChildren.Add(child);
+            // Rust appends the new entry followed by any implicit parents, leaf first.
+            _payloads.EnsureCapacity(count);
+            _payloads.Add(normalized);
+            while (_payloads.Count < count)
+            {
+                path = path[..path.LastIndexOf('/')];
+                _payloads.Add(new LayerIndexEntry(path, InodeType.Directory, 0x1ED, Name: Component(path)));
+            }
+        }
     }
 
-    public bool TryGetEntry(string path, out LayerIndexEntry entry)
+    internal int FindSlot(string path, out LayerIndexEntry entry)
     {
-        return _entries.TryGetValue(NormalizePath(path), out entry!);
+        ArgumentNullException.ThrowIfNull(path);
+        lock (_index)
+        {
+            var slot = _index.Find(path);
+            entry = slot >= 0 ? _payloads[slot] : null!;
+            return slot;
+        }
     }
+
+    internal int[] InodeNumbers()
+    {
+        lock (_index) return _index.InodeNumbers(_payloads.Count);
+    }
+
+    public bool TryGetEntry(string path, out LayerIndexEntry entry) =>
+        FindSlot(NormalizePath(path), out entry) >= 0;
 
     public bool TryGetChildPath(string parentPath, string name, out string childPath)
     {
         childPath = string.Empty;
-        var p = NormalizePath(parentPath);
-        if (!_childPathsByName.TryGetValue(p, out var map)) return false;
-        return map.TryGetValue(name, out childPath!);
+        return FsEncoding.TryEncodeUtf8(name, out var bytes) && TryGetChildPath(parentPath, bytes, out childPath);
     }
 
     public bool TryGetChildPath(string parentPath, ReadOnlySpan<byte> name, out string childPath)
     {
-        childPath = string.Empty;
-        var p = NormalizePath(parentPath);
-        if (!_childrenByBytes.TryGetValue(p, out var map)) return false;
-        return map.TryGetValue(name, out childPath!);
+        var path = NormalizePath(parentPath);
+        lock (_index)
+        {
+            var slot = _index.Child(_index.Find(path), name);
+            childPath = slot >= 0 ? _payloads[slot].Path : string.Empty;
+            return slot >= 0;
+        }
     }
 
     public IReadOnlyList<LayerDirectoryChild> GetChildren(string parentPath)
     {
-        var p = NormalizePath(parentPath);
-        if (!_children.TryGetValue(p, out var children)) return Array.Empty<LayerDirectoryChild>();
-        return children;
+        var path = NormalizePath(parentPath);
+        lock (_index)
+        {
+            var slots = _index.Children(_index.Find(path));
+            if (slots.Length == 0) return [];
+            var children = new LayerDirectoryChild[slots.Length];
+            for (var i = 0; i < slots.Length; ++i)
+            {
+                var entry = _payloads[slots[i]];
+                children[i] = new LayerDirectoryChild(entry.Name, entry.Path);
+            }
+            return children;
+        }
     }
 
     public static LayerIndex FromNodeTree(LayerNode root)
@@ -189,22 +221,6 @@ public sealed class LayerIndex
             AddFromNode(child, path == "/" ? "/" + child.Name : path + "/" + child.Name);
     }
 
-    private void EnsureDirectory(string path)
-    {
-        var p = NormalizePath(path);
-        if (_entries.TryGetValue(p, out var existing))
-        {
-            if (existing.Type != InodeType.Directory)
-                throw new InvalidOperationException($"Path '{p}' already exists and is not a directory");
-            _childPathsByName.TryAdd(p, new Dictionary<string, string>(StringComparer.Ordinal));
-            _children.TryAdd(p, []);
-            _childrenByBytes.TryAdd(p, new FsNameMap<string>());
-            return;
-        }
-
-        AddEntry(new LayerIndexEntry(p, InodeType.Directory, 0x1ED));
-    }
-
     private static string NormalizePath(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return "/";
@@ -215,26 +231,8 @@ public sealed class LayerIndex
         return p;
     }
 
-    private static string GetParentPath(string path)
-    {
-        if (path == "/") return "/";
-        var lastSlash = path.LastIndexOf('/');
-        if (lastSlash <= 0) return "/";
-        return path[..lastSlash];
-    }
-
-    private static string GetBaseName(string path)
-    {
-        if (path == "/") return "/";
-        var lastSlash = path.LastIndexOf('/');
-        return lastSlash < 0 ? path : path[(lastSlash + 1)..];
-    }
-
-    private static void ValidateUtf8Representable(string value, string paramName)
-    {
-        if (!FsEncoding.TryEncodeUtf8(value, out _))
-            throw new ArgumentException("Layerfs adapter only accepts UTF-8 representable strings.", paramName);
-    }
+    private static FsName Component(string path) => path == "/" ? FsName.Empty :
+        FsName.FromOwnedBytes(EncodeUtf8Strict(path[(path.LastIndexOf('/') + 1)..], nameof(LayerIndexEntry.Path)));
 
     private static byte[] EncodeUtf8Strict(string value, string paramName)
     {
@@ -270,8 +268,8 @@ public sealed record LayerIndexEntry(
 
 public class LayerSuperBlock : SuperBlock
 {
-    private readonly Dictionary<string, ulong> _inoByPath = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, LayerInode> _inodeByPath = new(StringComparer.Ordinal);
+    private readonly int[] _inoBySlot;
+    private readonly Dictionary<int, LayerInode> _inodes = [];
     private readonly ulong _logicalBlocks;
 
     public LayerSuperBlock(FileSystemType fsType, LayerIndex index, ILayerContentProvider contentProvider,
@@ -282,10 +280,9 @@ public class LayerSuperBlock : SuperBlock
         Index = index;
         ContentProvider = contentProvider;
         MinimumReadAheadBytes = Math.Max(0, minimumReadAheadBytes);
-        foreach (var path in Index.Entries.Keys.OrderBy(static p => p, StringComparer.Ordinal))
+        _inoBySlot = Index.InodeNumbers();
+        foreach (var entry in Index.Entries.Values)
         {
-            _inoByPath[path] = (ulong)(_inoByPath.Count + 1);
-            var entry = Index.Entries[path];
             if (entry.Type != InodeType.File) continue;
             var blocks = entry.Size / LinuxConstants.PageSize +
                          (entry.Size % LinuxConstants.PageSize == 0 ? 0UL : 1UL);
@@ -302,39 +299,50 @@ public class LayerSuperBlock : SuperBlock
     // file blocks, not capacity of the host cache or another mounted volume.
     public override FileSystemCapacity GetCapacity() => new(_logicalBlocks, 0, 0);
 
+    internal int CachedInodeCount
+    {
+        get { lock (_inodes) return _inodes.Count; }
+    }
+
     public LayerInode GetOrCreateInode(string path)
     {
         var normalized = path.StartsWith('/') ? path : "/" + path;
-        if (_inodeByPath.TryGetValue(normalized, out var inode))
-        {
-            if (!inode.IsCacheEvicted && !inode.IsFinalized)
-                return inode;
-            _inodeByPath.Remove(normalized);
-        }
-
-        if (!Index.TryGetEntry(normalized, out var entry))
+        var slot = Index.FindSlot(normalized, out var entry);
+        if (slot < 0)
             throw new InvalidOperationException($"Layer index entry not found: {normalized}");
-        if (!_inoByPath.TryGetValue(normalized, out var ino))
-            throw new InvalidOperationException($"Layer inode number missing: {normalized}");
+        lock (_inodes)
+        {
+            if (_inodes.TryGetValue(slot, out var inode) && !inode.IsCacheEvicted && !inode.IsFinalized)
+                return inode;
 
-        inode = new LayerInode(this, normalized, entry, ino);
-        _inodeByPath[normalized] = inode;
-        return inode;
+            inode = new LayerInode(this, normalized, entry, InodeNumber(slot, normalized));
+            _inodes[slot] = inode;
+            return inode;
+        }
     }
 
     public ulong GetStableIno(string path)
     {
         var normalized = path.StartsWith('/') ? path : "/" + path;
-        if (!_inoByPath.TryGetValue(normalized, out var ino))
-            throw new InvalidOperationException($"Layer inode number missing: {normalized}");
-        return ino;
+        return InodeNumber(Index.FindSlot(normalized, out _), normalized);
+    }
+
+    private ulong InodeNumber(int slot, string path)
+    {
+        if ((uint)slot >= (uint)_inoBySlot.Length)
+            throw new InvalidOperationException($"Layer inode number missing: {path}");
+        return (ulong)_inoBySlot[slot];
     }
 
     internal void UnregisterInode(string path, LayerInode inode)
     {
         var normalized = path.StartsWith('/') ? path : "/" + path;
-        if (_inodeByPath.TryGetValue(normalized, out var existing) && ReferenceEquals(existing, inode))
-            _inodeByPath.Remove(normalized);
+        var slot = Index.FindSlot(normalized, out _);
+        lock (_inodes)
+        {
+            if (_inodes.TryGetValue(slot, out var existing) && ReferenceEquals(existing, inode))
+                _inodes.Remove(slot);
+        }
     }
 }
 

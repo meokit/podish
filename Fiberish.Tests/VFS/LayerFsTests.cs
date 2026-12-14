@@ -1,5 +1,3 @@
-using System.Collections;
-using System.Reflection;
 using System.Text;
 using Fiberish.Core;
 using Fiberish.Memory;
@@ -121,6 +119,73 @@ public class LayerFsTests
 
         Assert.Null(miss);
         Assert.Equal(-(int)Errno.ENOENT, sb.Root.Inode.ConsumeLookupFailureError("invalid"));
+    }
+
+    [Fact]
+    public void LayerIndex_ImplicitParentsAndReplacementsKeepOrderAndExactEntryKeys()
+    {
+        var index = new LayerIndex();
+        var entries = index.Entries;
+        index.AddEntry(new LayerIndexEntry(@"usr\lib//猫/", InodeType.File, 0x1a4));
+        index.AddEntry(new LayerIndexEntry("/usr/lib/A", InodeType.File, 0x1a4));
+        index.AddEntry(new LayerIndexEntry("/usr/lib", InodeType.Directory, 0x1c0));
+        index.AddEntry(new LayerIndexEntry("/usr/lib/猫", InodeType.Symlink, 0x1ff, SymlinkTarget: "A"));
+
+        Assert.Equal(new[] { "/", "/usr/lib/猫", "/usr/lib", "/usr", "/usr/lib/A" }, entries.Keys);
+        Assert.Equal(entries.Keys, entries.Select(e => e.Value.Path));
+        Assert.False(entries.ContainsKey("usr/lib"));
+        Assert.Throws<KeyNotFoundException>(() => entries["usr/lib"]);
+        Assert.Equal(0x1ed, entries["/usr"].Mode);
+        Assert.Equal(0x1c0, entries["/usr/lib"].Mode);
+        Assert.True(index.TryGetEntry("usr//lib/猫", out var entry));
+        Assert.Same(entries["/usr/lib/猫"], entry);
+        Assert.Equal("A"u8.ToArray(), entry.EncodedSymlinkTarget);
+        Assert.Equal(new[] { "/usr/lib/猫", "/usr/lib/A" },
+            index.GetChildren(@"\usr\lib\").Select(c => c.Path));
+        Assert.True(index.TryGetChildPath("usr/lib", "猫", out var path));
+        Assert.True(index.TryGetChildPath("/usr/lib/", "猫"u8, out var bytesPath));
+        Assert.Equal(entry.Path, path);
+        Assert.Equal(path, bytesPath);
+        Assert.False(index.TryGetChildPath("/usr/lib", "a"u8, out _));
+        Assert.False(index.TryGetChildPath("/usr/lib", "\ud800", out _));
+        Assert.False(index.TryGetChildPath("/usr/lib", new byte[] { 0xff }, out _));
+    }
+
+    [Fact]
+    public void LayerIndex_InvalidAncestorOrTargetDoesNotPublishPartialEdits()
+    {
+        var index = new LayerIndex();
+        index.AddEntry(new LayerIndexEntry("/file", InodeType.File, 0x1a4));
+        Assert.Throws<InvalidOperationException>(() =>
+            index.AddEntry(new LayerIndexEntry("/file/sub/leaf", InodeType.File, 0x1a4)));
+        Assert.Throws<ArgumentException>(() =>
+            index.AddEntry(new LayerIndexEntry("/\ud800/leaf", InodeType.File, 0x1a4)));
+        Assert.Throws<ArgumentException>(() =>
+            index.AddEntry(new LayerIndexEntry("/a/leaf", InodeType.Symlink, 0x1ff, SymlinkTarget: "\ud800")));
+        Assert.Equal(new[] { "/", "/file" }, index.Entries.Keys);
+        Assert.Empty(index.GetChildren("/file"));
+        Assert.Single(index.GetChildren("/"));
+    }
+
+    [Fact]
+    public void LayerIndex_WideDirectoryKeepsInsertionOrderAndOrdinalInodes()
+    {
+        const int count = 4096;
+        var index = new LayerIndex();
+        var paths = Enumerable.Range(0, count).Select(i => $"/f{count - i}").Append("/\ue000").Append("/😀").ToArray();
+        foreach (var path in paths)
+            index.AddEntry(new LayerIndexEntry(path, InodeType.File, 0x1a4));
+        foreach (var path in paths.Reverse())
+            index.AddEntry(new LayerIndexEntry(path, InodeType.File, 0x1c0));
+
+        var fs = new LayerFileSystem(memoryContext: _runtime.MemoryContext);
+        var sb = Assert.IsType<LayerSuperBlock>(fs.ReadSuper(new FileSystemType { Name = "layerfs" },
+            0, "wide", new LayerMountOptions { Index = index }));
+        Assert.Equal(paths, index.GetChildren("/").Select(child => child.Path));
+        var ino = 1UL;
+        foreach (var path in index.Entries.Keys.Order(StringComparer.Ordinal))
+            Assert.Equal(ino++, sb.GetStableIno(path));
+        Assert.Equal(1, sb.CachedInodeCount);
     }
 
     [Fact]
@@ -414,24 +479,16 @@ public class LayerFsTests
             new LayerMountOptions { Root = rootNode });
 
         var layerSb = Assert.IsType<LayerSuperBlock>(sb);
-        Assert.Equal(1, GetCachedInodeObjectCount(layerSb));
+        Assert.Equal(1, layerSb.CachedInodeCount);
 
         var entries = sb.Root.Inode!.GetEntries();
         Assert.Equal(2, entries.Count);
         Assert.All(entries, static e => Assert.True(e.Ino > 0));
-        Assert.Equal(1, GetCachedInodeObjectCount(layerSb));
+        Assert.Equal(1, layerSb.CachedInodeCount);
 
         var dentry = sb.Root.Inode.Lookup("a.txt");
         Assert.NotNull(dentry);
-        Assert.Equal(2, GetCachedInodeObjectCount(layerSb));
-    }
-
-    private static int GetCachedInodeObjectCount(LayerSuperBlock sb)
-    {
-        var field = typeof(LayerSuperBlock).GetField("_inodeByPath", BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(field);
-        var map = Assert.IsAssignableFrom<IDictionary>(field!.GetValue(sb));
-        return map.Count;
+        Assert.Equal(2, layerSb.CachedInodeCount);
     }
 
     [Fact]
