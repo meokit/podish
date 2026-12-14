@@ -288,10 +288,83 @@ pub unsafe extern "C" fn fk_page_directory_clear(directory: *mut PageDirectory) 
 
 /// Reference state is shared with lock-free mapping updates. Ownership and pin
 /// mutations are serialized by the managed slot gate; mapping updates are not.
+#[derive(Default)]
+struct PageCoherence {
+    writers: i32,
+    single: usize,
+    single_refs: i32,
+    many: Option<std::collections::HashMap<usize, i32>>,
+    applied: Option<(i32, usize)>,
+}
+impl PageCoherence {
+    fn exec_count(&self) -> usize {
+        self.many
+            .as_ref()
+            .map_or(usize::from(self.single_refs > 0), |m| m.len())
+    }
+    fn desired(&self) -> (i32, usize) {
+        if self.writers == 0 {
+            (1, 0)
+        } else {
+            match self.exec_count() {
+                0 => (2, 0),
+                1 => (4, self.single),
+                _ => (3, 0),
+            }
+        }
+    }
+    fn add_exec(&mut self, id: usize) {
+        if let Some(many) = self.many.as_mut() {
+            *many.entry(id).or_default() += 1;
+            return;
+        }
+        if self.single_refs == 0 {
+            self.single = id;
+            self.single_refs = 1;
+        } else if self.single == id {
+            self.single_refs += 1;
+        } else {
+            let mut many = std::collections::HashMap::new();
+            many.insert(self.single, self.single_refs);
+            many.insert(id, 1);
+            self.single = 0;
+            self.single_refs = 0;
+            self.many = Some(many);
+        }
+    }
+    fn remove_exec(&mut self, id: usize) {
+        if let Some(many) = self.many.as_mut() {
+            if let Some(count) = many.get_mut(&id) {
+                *count -= 1;
+                if *count <= 0 {
+                    many.remove(&id);
+                }
+            }
+            if many.len() == 1 {
+                let (&remaining, &count) = many.iter().next().unwrap();
+                self.single = remaining;
+                self.single_refs = count;
+                self.many = None;
+            } else if many.is_empty() {
+                self.single = 0;
+                self.single_refs = 0;
+                self.many = None;
+            }
+        } else if self.single_refs > 0 && self.single == id {
+            self.single_refs -= 1;
+            if self.single_refs == 0 {
+                self.single = 0;
+            }
+        }
+    }
+}
 pub struct PageReferences {
     counts: [std::sync::atomic::AtomicI32; 3],
     flags: std::sync::atomic::AtomicU8,
     owner: std::sync::Mutex<Option<(u64, u32, u32)>>,
+    coherence: std::sync::Mutex<PageCoherence>,
+    coherence_writers: std::sync::atomic::AtomicI32,
+    coherence_execs: std::sync::atomic::AtomicI32,
 }
 
 #[no_mangle]
@@ -300,7 +373,116 @@ pub extern "C" fn fk_page_refs_new() -> *mut PageReferences {
         counts: std::array::from_fn(|_| std::sync::atomic::AtomicI32::new(0)),
         flags: std::sync::atomic::AtomicU8::new(0),
         owner: std::sync::Mutex::new(None),
+        coherence: std::sync::Mutex::new(PageCoherence::default()),
+        coherence_writers: std::sync::atomic::AtomicI32::new(0),
+        coherence_execs: std::sync::atomic::AtomicI32::new(0),
     }))
+}
+/// # Safety
+/// State must be live. The host page gate serializes role changes.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_coherence_update(
+    state: *const PageReferences,
+    identity: usize,
+    old: i32,
+    new: i32,
+) -> i32 {
+    let state = unsafe { &*state };
+    let (old_write, new_write) = (old & 2 != 0, new & 2 != 0);
+    let (old_exec, new_exec) = (old & 4 != 0, new & 4 != 0);
+    if old_write == new_write && old_exec == new_exec {
+        return 0;
+    }
+    let mut summary = state.coherence.lock().unwrap();
+    if old_write != new_write {
+        if new_write {
+            summary.writers += 1;
+        } else if summary.writers > 0 {
+            summary.writers -= 1;
+        }
+    }
+    if old_exec != new_exec {
+        if new_exec {
+            summary.add_exec(identity);
+        } else {
+            summary.remove_exec(identity);
+        }
+    }
+    summary.applied = None;
+    state
+        .coherence_writers
+        .store(summary.writers, std::sync::atomic::Ordering::Release);
+    state.coherence_execs.store(
+        summary.exec_count() as i32,
+        std::sync::atomic::Ordering::Release,
+    );
+    1
+}
+/// # Safety
+/// State must remain live for the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_coherence_count(state: *const PageReferences, kind: i32) -> i32 {
+    let s = unsafe { &*state };
+    if kind == 0 {
+        s.coherence_writers
+            .load(std::sync::atomic::Ordering::Acquire)
+    } else {
+        s.coherence_execs.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+/// # Safety
+/// State and outputs must remain live for the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_coherence_exec(
+    state: *const PageReferences,
+    count: *mut i32,
+    identity: *mut usize,
+) {
+    let summary = unsafe { &*state }.coherence.lock().unwrap();
+    unsafe {
+        *count = summary.exec_count() as i32;
+        *identity = summary.single;
+    }
+}
+/// Returns 0 for no writers, 1 for unchanged policy, 2 when host writer pages
+/// must be scanned. Policy is committed only after the matching scan finishes.
+/// # Safety
+/// State and outputs must remain live for the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_coherence_plan(
+    state: *const PageReferences,
+    kind: *mut i32,
+    identity: *mut usize,
+) -> i32 {
+    let mut summary = unsafe { &*state }.coherence.lock().unwrap();
+    let desired = summary.desired();
+    unsafe {
+        *kind = desired.0;
+        *identity = desired.1;
+    }
+    if desired.0 == 1 {
+        summary.applied = Some(desired);
+        0
+    } else if summary.applied == Some(desired) {
+        1
+    } else {
+        2
+    }
+}
+/// # Safety
+/// State must remain live for the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_coherence_commit(
+    state: *const PageReferences,
+    kind: i32,
+    identity: usize,
+) -> i32 {
+    let mut summary = unsafe { &*state }.coherence.lock().unwrap();
+    if summary.desired() != (kind, identity) {
+        return 0;
+    }
+    summary.applied = Some((kind, identity));
+    1
 }
 /// Bind a resident owner. Returns 1 for first binding, 2 for another
 /// matching resident, and -1 for a different owner.
@@ -507,6 +689,9 @@ mod reference_tests {
             counts: std::array::from_fn(|_| std::sync::atomic::AtomicI32::new(0)),
             flags: std::sync::atomic::AtomicU8::new(0),
             owner: std::sync::Mutex::new(None),
+            coherence: std::sync::Mutex::new(PageCoherence::default()),
+            coherence_writers: std::sync::atomic::AtomicI32::new(0),
+            coherence_execs: std::sync::atomic::AtomicI32::new(0),
         };
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -520,6 +705,36 @@ mod reference_tests {
             }
         });
         assert_eq!(unsafe { fk_page_refs_get(&state, 0) }, 8000);
+    }
+
+    #[test]
+    fn coherence_tracks_exec_aliases_and_rejects_stale_scan() {
+        unsafe {
+            let p = fk_page_refs_new();
+            let (mut kind, mut id) = (0, 0);
+            assert_eq!(fk_page_coherence_plan(p, &mut kind, &mut id), 0);
+            assert_eq!(kind, 1);
+            assert_eq!(fk_page_coherence_update(p, 10, 0, 2), 1);
+            assert_eq!(fk_page_coherence_plan(p, &mut kind, &mut id), 2);
+            assert_eq!((kind, id), (2, 0));
+            assert_eq!(fk_page_coherence_commit(p, kind, id), 1);
+            assert_eq!(fk_page_coherence_plan(p, &mut kind, &mut id), 1);
+            assert_eq!(fk_page_coherence_update(p, 10, 0, 4), 1);
+            assert_eq!(fk_page_coherence_update(p, 10, 0, 4), 1);
+            assert_eq!(fk_page_coherence_plan(p, &mut kind, &mut id), 2);
+            assert_eq!((kind, id), (4, 10));
+            assert_eq!(fk_page_coherence_update(p, 20, 0, 4), 1);
+            assert_eq!(fk_page_coherence_commit(p, kind, id), 0);
+            assert_eq!(fk_page_coherence_plan(p, &mut kind, &mut id), 2);
+            assert_eq!(kind, 3);
+            assert_eq!(fk_page_coherence_update(p, 20, 4, 0), 1);
+            assert_eq!(fk_page_coherence_update(p, 10, 4, 0), 1);
+            assert_eq!(fk_page_coherence_plan(p, &mut kind, &mut id), 2);
+            assert_eq!((kind, id), (4, 10));
+            assert_eq!(fk_page_coherence_update(p, 10, 4, 0), 1);
+            assert_eq!(fk_page_coherence_count(p, 1), 0);
+            fk_page_refs_drop(p);
+        }
     }
 
     #[test]

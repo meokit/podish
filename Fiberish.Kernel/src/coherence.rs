@@ -329,9 +329,122 @@ pub unsafe extern "C" fn fk_engine_registry_unregister(registry: *mut EngineRegi
     unsafe { &mut *registry }.0.remove(&engine);
 }
 
+/// Return whether an executable or shared-writable mapping needs W^X work.
+#[no_mangle]
+pub extern "C" fn fk_coherence_needs_wx(flags: u32, perms: u32) -> i32 {
+    i32::from(perms & 4 != 0 || flags & 1 != 0 && perms & 2 != 0)
+}
+/// Return whether an mprotect edit changes the executable or shared-writer role.
+#[no_mangle]
+pub extern "C" fn fk_coherence_roles_changed(flags: u32, old: u32, new: u32) -> i32 {
+    let exec_changed = (old & 4 != 0) != (new & 4 != 0);
+    let shared_write_changed = flags & 1 != 0 && (old & 2 != 0) != (new & 2 != 0);
+    i32::from(exec_changed || shared_write_changed)
+}
+
+/// Decide the host action for a writer alias under an already selected policy.
+/// 0 removes write protection, 1 applies it, and -1 rejects an invalid policy.
+#[no_mangle]
+pub extern "C" fn fk_coherence_writer_action(
+    policy: i32,
+    exec_identity: usize,
+    writer_identity: usize,
+) -> i32 {
+    match policy {
+        1 | 2 => 0,
+        3 => 1,
+        4 => i32::from(exec_identity != writer_identity),
+        _ => -1,
+    }
+}
+/// Return 1 to remove a stale protection, 2 to apply protection, 0 to defer
+/// until the page is mapped.
+#[no_mangle]
+pub extern "C" fn fk_coherence_sync_wp(has_vma: i32, writable: i32, mapped: i32) -> i32 {
+    if has_vma == 0 || writable == 0 {
+        1
+    } else if mapped != 0 {
+        2
+    } else {
+        0
+    }
+}
+
+/// Per-engine invalidation admission state; the host applies reset effects.
+pub struct EngineAdmission(std::sync::atomic::AtomicI64);
+#[no_mangle]
+pub extern "C" fn fk_engine_admission_new() -> *mut EngineAdmission {
+    Box::into_raw(Box::new(EngineAdmission(
+        std::sync::atomic::AtomicI64::new(0),
+    )))
+}
+/// # Safety
+/// State must be live and not used after this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_engine_admission_drop(state: *mut EngineAdmission) {
+    if !state.is_null() {
+        drop(unsafe { Box::from_raw(state) });
+    }
+}
+/// # Safety
+/// State must remain live for the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_engine_admission_seen(state: *const EngineAdmission) -> i64 {
+    unsafe { &*state }.0.load(Ordering::SeqCst)
+}
+/// # Safety
+/// State must remain live for the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_engine_admission_set(state: *const EngineAdmission, seen: i64) {
+    unsafe { &*state }.0.store(seen, Ordering::SeqCst);
+}
+/// # Safety
+/// State must remain live for the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_engine_admission_needs(
+    state: *const EngineAdmission,
+    current: i64,
+) -> i32 {
+    i32::from(unsafe { &*state }.0.load(Ordering::SeqCst) < current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn engine_admission_uses_seen_sequence() {
+        unsafe {
+            let state = fk_engine_admission_new();
+            assert_eq!(fk_engine_admission_needs(state, 1), 1);
+            fk_engine_admission_set(state, 1);
+            assert_eq!(fk_engine_admission_needs(state, 1), 0);
+            assert_eq!(fk_engine_admission_needs(state, 2), 1);
+            assert_eq!(fk_engine_admission_seen(state), 1);
+            fk_engine_admission_drop(state);
+        }
+    }
+
+    #[test]
+    fn writer_actions_and_wp_admission() {
+        assert_eq!(fk_coherence_writer_action(4, 9, 9), 0);
+        assert_eq!(fk_coherence_writer_action(4, 9, 10), 1);
+        assert_eq!(fk_coherence_writer_action(3, 0, 0), 1);
+        assert_eq!(fk_coherence_writer_action(0, 0, 0), -1);
+        assert_eq!(fk_coherence_sync_wp(0, 0, 0), 1);
+        assert_eq!(fk_coherence_sync_wp(1, 1, 0), 0);
+        assert_eq!(fk_coherence_sync_wp(1, 1, 1), 2);
+    }
+
+    #[test]
+    fn mapping_roles_detect_only_coherence_changes() {
+        assert_eq!(fk_coherence_needs_wx(1, 2), 1);
+        assert_eq!(fk_coherence_needs_wx(2, 2), 0);
+        assert_eq!(fk_coherence_needs_wx(2, 4), 1);
+        assert_eq!(fk_coherence_roles_changed(2, 1, 3), 0);
+        assert_eq!(fk_coherence_roles_changed(1, 1, 3), 1);
+        assert_eq!(fk_coherence_roles_changed(2, 1, 5), 1);
+    }
+
     #[test]
     fn registry_tracks_rebind_and_removal() {
         unsafe {

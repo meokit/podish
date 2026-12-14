@@ -118,7 +118,14 @@ public partial class Engine : IGuestCpu, IDisposable
     public IntPtr State { get; private set; }
     internal GCHandle GcHandle => _gcHandle;
     internal VMAManager? RegisteredAddressSpace { get; set; }
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeEngineAdmission _codeCacheAdmission = new();
+    internal long AddressSpaceCodeCacheSequenceSeen { get => _codeCacheAdmission.Seen; set => _codeCacheAdmission.Seen = value; }
+    internal bool NeedsCodeCacheSync(long current) => _codeCacheAdmission.Needs(current);
+#else
     internal long AddressSpaceCodeCacheSequenceSeen { get; set; }
+    internal bool NeedsCodeCacheSync(long current) => AddressSpaceCodeCacheSequenceSeen < current;
+#endif
     internal nuint CurrentMmuIdentityInternal => _currentMmu.Identity;
     internal MmuHandle CurrentMmuInternal => _currentMmu.AddRefHandle();
     internal nuint CurrentMmuIdentity => CurrentMmuIdentityInternal;

@@ -23,6 +23,22 @@ internal sealed class NativePageReferences : SafeHandleZeroOrMinusOneIsInvalid
     internal int Get(int kind) => fk_page_refs_get(this, (nuint)kind);
     internal void Set(int kind, int value) => fk_page_refs_set(this, (nuint)kind, value);
     internal int Add(int kind, int delta) => fk_page_refs_add(this, (nuint)kind, delta);
+    internal int CoherenceCount(bool exec) => fk_page_coherence_count(this, exec ? 1 : 0);
+    internal bool UpdateCoherence(nuint identity, Protection oldPerms, Protection newPerms) =>
+        fk_page_coherence_update(this, identity, (int)oldPerms, (int)newPerms) != 0;
+    internal TbCohExecSummary ExecSummary()
+    {
+        fk_page_coherence_exec(this, out var count, out var identity);
+        return new(count != 0, count > 1, identity);
+    }
+    internal int CoherencePlan(out TbCohWriterPolicy policy)
+    {
+        var result = fk_page_coherence_plan(this, out var kind, out var identity);
+        policy = new((TbCohWriterPolicyKind)kind, identity);
+        return result;
+    }
+    internal bool CommitCoherence(TbCohWriterPolicy policy) =>
+        fk_page_coherence_commit(this, (int)policy.Kind, policy.ExecIdentity) != 0;
     internal int Bind(in HostPageOwnerBinding binding) => fk_page_owner_bind(this, OwnerId(binding), binding.PageIndex, (uint)binding.OwnerKind);
     internal int Matches(in HostPageOwnerBinding binding) => fk_page_owner_matches(this, OwnerId(binding), binding.PageIndex, (uint)binding.OwnerKind);
     internal int Unbind(in HostPageOwnerBinding binding) => fk_page_owner_unbind(this, OwnerId(binding), binding.PageIndex, (uint)binding.OwnerKind);
@@ -36,6 +52,11 @@ internal sealed class NativePageReferences : SafeHandleZeroOrMinusOneIsInvalid
     protected override bool ReleaseHandle() { fk_page_refs_drop(handle); return true; }
 
     [DllImport(NativeKernel.Library)] private static extern int fk_page_refs_flag(NativePageReferences state, byte bit);
+    [DllImport(NativeKernel.Library)] private static extern int fk_page_coherence_count(NativePageReferences state, int kind);
+    [DllImport(NativeKernel.Library)] private static extern int fk_page_coherence_update(NativePageReferences state, nuint identity, int oldPerms, int newPerms);
+    [DllImport(NativeKernel.Library)] private static extern void fk_page_coherence_exec(NativePageReferences state, out int count, out nuint identity);
+    [DllImport(NativeKernel.Library)] private static extern int fk_page_coherence_plan(NativePageReferences state, out int kind, out nuint identity);
+    [DllImport(NativeKernel.Library)] private static extern int fk_page_coherence_commit(NativePageReferences state, int kind, nuint identity);
     [DllImport(NativeKernel.Library)] private static extern int fk_page_owner_bind(NativePageReferences state, ulong id, uint index, uint kind);
     [DllImport(NativeKernel.Library)] private static extern int fk_page_owner_matches(NativePageReferences state, ulong id, uint index, uint kind);
     [DllImport(NativeKernel.Library)] private static extern int fk_page_owner_unbind(NativePageReferences state, ulong id, uint index, uint kind);

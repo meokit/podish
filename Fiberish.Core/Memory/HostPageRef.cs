@@ -734,7 +734,9 @@ internal struct HostPageData
     public AnonVma? OwnerAnonRoot;
     public uint OwnerPageIndex;
     public BackingPageHandle BackingHandle;
+#if !FIBER_NATIVE_KERNEL
     public HostPageTbCohSummary TbCohSummary;
+#endif
 }
 
 internal struct HostPageSlot
@@ -944,7 +946,11 @@ internal struct HostPageRef
         ref var slot = ref owner.GetSlotRef(Slot);
         if (Volatile.Read(ref slot.Generation) != Generation || !Volatile.Read(ref slot.InUse)) return false;
 
+#if FIBER_NATIVE_KERNEL
+        return slot.Page.BackingHandle.IsPooled && (slot.Page.References?.CoherenceCount(exec: true) ?? 0) == 0 &&
+#else
         return slot.Page.BackingHandle.IsPooled && Volatile.Read(ref slot.Page.TbCohSummary.ExecIdentityCount) == 0 &&
+#endif
                Volatile.Read(ref slot.Generation) == Generation;
     }
 
@@ -956,7 +962,11 @@ internal struct HostPageRef
         ref var slot = ref owner.GetSlotRef(Slot);
         if (Volatile.Read(ref slot.Generation) != Generation || !Volatile.Read(ref slot.InUse)) return false;
 
+#if FIBER_NATIVE_KERNEL
+        return slot.Page.BackingHandle.IsPooled && (slot.Page.References?.CoherenceCount(exec: false) ?? 0) == 0 &&
+#else
         return slot.Page.BackingHandle.IsPooled && Volatile.Read(ref slot.Page.TbCohSummary.WriterRefCount) == 0 &&
+#endif
                Volatile.Read(ref slot.Generation) == Generation;
     }
 
@@ -1440,6 +1450,14 @@ internal struct HostPageRef
     private static void ApplyWriterPolicy(VMAManager mm, ulong pageStart, ref WriterPolicyApplyState state)
     {
         state.VisitedWriterPages++;
+#if FIBER_NATIVE_KERNEL
+        switch (NativeCoherence.WriterAction(state.Policy, mm.AddressSpaceIdentity))
+        {
+            case 0: mm.UnmarkTbWp(pageStart); return;
+            case 1: mm.MarkTbWp(pageStart); return;
+            default: throw new InvalidOperationException($"Unsupported TbCoh writer policy: {state.Policy.Kind}.");
+        }
+#else
         switch (state.Policy.Kind)
         {
             case TbCohWriterPolicyKind.AllowAllWriters:
@@ -1458,6 +1476,7 @@ internal struct HostPageRef
             default:
                 throw new InvalidOperationException($"Unsupported TbCoh writer policy: {state.Policy.Kind}.");
         }
+#endif
     }
 
     public TbCohApplyResult ApplyTbCohPolicyIfChanged()
@@ -1475,6 +1494,11 @@ internal struct HostPageRef
                     continue;
 
                 ref var page = ref slotRef.Page;
+#if FIBER_NATIVE_KERNEL
+                var plan = page.References!.CoherencePlan(out desired);
+                if (plan == 0) return new TbCohApplyResult(TbCohApplyKind.FastNoWriters, 0);
+                if (plan == 1) return new TbCohApplyResult(TbCohApplyKind.FastSamePolicy, 0);
+#else
                 desired = page.TbCohSummary.GetDesiredPolicy();
                 if (desired.Kind == TbCohWriterPolicyKind.NoWriters)
                 {
@@ -1485,6 +1509,7 @@ internal struct HostPageRef
 
                 if (page.TbCohSummary.AppliedPolicyValid && page.TbCohSummary.AppliedPolicy == desired)
                     return new TbCohApplyResult(TbCohApplyKind.FastSamePolicy, 0);
+#endif
             }
 
             var applyState = new WriterPolicyApplyState { Policy = desired };
@@ -1497,11 +1522,15 @@ internal struct HostPageRef
                     continue;
 
                 ref var page = ref slotRef.Page;
+#if FIBER_NATIVE_KERNEL
+                if (!page.References!.CommitCoherence(desired)) continue;
+#else
                 if (page.TbCohSummary.GetDesiredPolicy() != desired)
                     continue;
 
                 page.TbCohSummary.AppliedPolicy = desired;
                 page.TbCohSummary.AppliedPolicyValid = true;
+#endif
                 return new TbCohApplyResult(TbCohApplyKind.SlowScan, applyState.VisitedWriterPages);
             }
         }
@@ -1606,7 +1635,11 @@ internal struct HostPageRef
             if (!slotRef.InUse || slotRef.Generation != Generation)
                 return default;
 
+#if FIBER_NATIVE_KERNEL
+            return slotRef.Page.References!.ExecSummary();
+#else
             return slotRef.Page.TbCohSummary.GetExecSummary();
+#endif
         }
     }
 
@@ -1836,11 +1869,16 @@ internal struct HostPageRef
             if (!slotRef.InUse || slotRef.Generation != Generation)
                 return false;
 
+#if FIBER_NATIVE_KERNEL
+            changed = slotRef.Page.References!.UpdateCoherence(GetCoherenceIdentity(mm), oldPerms, newPerms);
+#else
             changed = UpdateTbCohSummary(ref slotRef.Page.TbCohSummary, mm, oldPerms, newPerms);
+#endif
             return true;
         }
     }
 
+#if !FIBER_NATIVE_KERNEL
     private static bool UpdateTbCohSummary(ref HostPageTbCohSummary summary, VMAManager mm, Protection oldPerms,
         Protection newPerms)
     {
@@ -1923,6 +1961,7 @@ internal struct HostPageRef
 
         summary.SingleExecIdentity = 0;
     }
+#endif
 }
 
 internal sealed class HostPageManager : IDisposable

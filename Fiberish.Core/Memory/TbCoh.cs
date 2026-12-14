@@ -94,6 +94,14 @@ internal static class TbCoh
         foreach (var pageStart in pages)
         {
             var vma = mm.FindVmArea(pageStart);
+#if FIBER_NATIVE_KERNEL
+            var writable = vma != null && (vma.Perms & Protection.Write) != 0;
+            var mapped = writable && mm.PageMapping.TryGet(pageStart, out _);
+            var action = NativeCoherence.SyncWpAction(vma != null, writable, mapped);
+            if (action == 1) { mm.UnmarkTbWp(pageStart); continue; }
+            if (action == 0) continue;
+            engine.MemProtect(pageStart, LinuxConstants.PageSize, (byte)(vma!.Perms & ~Protection.Write));
+#else
             if (vma == null || (vma.Perms & Protection.Write) == 0)
             {
                 mm.UnmarkTbWp(pageStart);
@@ -104,6 +112,7 @@ internal static class TbCoh
                 continue;
 
             engine.MemProtect(pageStart, LinuxConstants.PageSize, (byte)(vma.Perms & ~Protection.Write));
+#endif
         }
     }
 

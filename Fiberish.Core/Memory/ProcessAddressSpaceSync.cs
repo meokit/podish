@@ -168,7 +168,11 @@ internal static class ProcessAddressSpaceSync
 
     private static bool ShouldApplyWxForMapping(MapFlags flags, Protection perms)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeCoherence.NeedsWx(flags, perms);
+#else
         return HasExecRole(perms) || HasSharedWriterRole(flags, perms);
+#endif
     }
 
     private static bool WouldMprotectAffectTbCoh(VMAManager vmaManager, ulong addr, ulong len, Protection newProt)
@@ -187,8 +191,12 @@ internal static class ProcessAddressSpaceSync
             if (overlapStart >= overlapEnd)
                 return;
 
+#if FIBER_NATIVE_KERNEL
+            if (NativeCoherence.RolesChanged(vma.Flags, vma.Perms, newProt))
+#else
             if (HasExecRole(vma.Perms) != HasExecRole(newProt) ||
                 HasSharedWriterRole(vma.Flags, vma.Perms) != HasSharedWriterRole(vma.Flags, newProt))
+#endif
                 changed = true;
         });
         return changed;
@@ -298,12 +306,12 @@ internal static class ProcessAddressSpaceSync
         using var scope = EnterAddressSpaceScope(engine, process);
         vmaManager.ApplyPendingMetadataOnlyNativeRemaps(engine, invalidateCodeRanges: false);
         TbCoh.SyncWp(vmaManager, engine);
-        if (engine.AddressSpaceCodeCacheSequenceSeen >= vmaManager.CurrentCodeCacheSequence) return;
+        if (!engine.NeedsCodeCacheSync(vmaManager.CurrentCodeCacheSequence)) return;
 
         var ranges = engine.AddressSpaceInvalidationScratch;
         ranges.Clear();
         var currentSeq = vmaManager.CollectCodeCacheResetRangesSince(engine.AddressSpaceCodeCacheSequenceSeen, ranges);
-        if (engine.AddressSpaceCodeCacheSequenceSeen >= currentSeq) return;
+        if (!engine.NeedsCodeCacheSync(currentSeq)) return;
 
         foreach (var range in ranges)
             engine.ResetCodeCacheByRange(range.Start, range.Length);

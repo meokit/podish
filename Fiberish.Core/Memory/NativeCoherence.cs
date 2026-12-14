@@ -9,6 +9,10 @@ internal sealed class NativeCoherence : SafeHandleZeroOrMinusOneIsInvalid
 {
     [StructLayout(LayoutKind.Sequential)]
     private struct Range { internal ulong Start, Length; }
+    internal static int WriterAction(TbCohWriterPolicy policy, nuint identity) => fk_coherence_writer_action((int)policy.Kind, policy.ExecIdentity, identity);
+    internal static int SyncWpAction(bool hasVma, bool writable, bool mapped) => fk_coherence_sync_wp(hasVma ? 1 : 0, writable ? 1 : 0, mapped ? 1 : 0);
+    internal static bool NeedsWx(MapFlags flags, Protection perms) => fk_coherence_needs_wx((uint)flags, (uint)perms) != 0;
+    internal static bool RolesChanged(MapFlags flags, Protection oldPerms, Protection newPerms) => fk_coherence_roles_changed((uint)flags, (uint)oldPerms, (uint)newPerms) != 0;
     internal NativeCoherence() : base(true) => SetHandle(fk_coherence_new());
     internal long Sequence => fk_coherence_sequence(this);
     internal long Bump() => fk_coherence_bump(this);
@@ -72,6 +76,10 @@ internal sealed class NativeCoherence : SafeHandleZeroOrMinusOneIsInvalid
         }
     }
     protected override bool ReleaseHandle() { fk_coherence_drop(handle); return true; }
+    [DllImport(NativeKernel.Library)] private static extern int fk_coherence_writer_action(int policy, nuint execIdentity, nuint writerIdentity);
+    [DllImport(NativeKernel.Library)] private static extern int fk_coherence_sync_wp(int hasVma, int writable, int mapped);
+    [DllImport(NativeKernel.Library)] private static extern int fk_coherence_needs_wx(uint flags, uint perms);
+    [DllImport(NativeKernel.Library)] private static extern int fk_coherence_roles_changed(uint flags, uint oldPerms, uint newPerms);
     [DllImport(NativeKernel.Library)] private static extern nint fk_coherence_new();
     [DllImport(NativeKernel.Library)] private static extern void fk_coherence_drop(nint c);
     [DllImport(NativeKernel.Library)] private static extern long fk_coherence_sequence(NativeCoherence c);
