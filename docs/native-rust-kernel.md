@@ -16,6 +16,14 @@ The shared [host read queue](../Fiberish.Kernel/src/io_queue.rs) owns
 submission order, active requests and completion tickets for
 [Browser OPFS reads](browser-rust-syscalls.md#silkfs-外置文件异步读取).
 Native tests exercise the same queue with a simulated transport.
+
+The [LayerFS index](../Fiberish.Kernel/src/layer_index.rs) assigns stable
+slots to normalized paths and indexes raw child names in insertion order.
+The managed adapter retains entry objects and lazily creates inodes by slot.
+Browser uses the [Rust window cache](../Fiberish.Kernel/src/layer_cache.rs)
+for immutable OCI ranges. See [LayerFS reads](browser-rust-syscalls.md#layerfs-镜像读取)
+for stream ownership, cancellation and the Chrome regressions.
+
 Both targets now use the [same path walker and mount state](browser-rust-syscalls.md#共享路径解析与挂载).
 For `fk_inode_mapping` both pass a 64-bit address-space ID, including on
 wasm32. Rebuild the managed and Rust libraries together when switching from

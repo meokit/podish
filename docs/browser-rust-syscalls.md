@@ -158,6 +158,31 @@ AArch64 Worker 的 `read` 与 `pread64` 共用上文的驻留页授权。读请�
 
 运行上文的 `vfs_path.py` 即可复现。三个线程通过 `dup` 共享同一个 memfd，混用标量和向量操作，逐条校验 96 条跨页分布的记录。其他用例检查 4 GiB 以上的定位读写、共享映射别名、EOF 和中途缺页的短传输。多核测试同时检查 `rust_reads` 非零且等于 `nr=63 reason=direct` 的调用次数。双核和四核各三次复测中，每轮有 47 或 48 次直接读取。该计数仅描述这个测试的执行路径。
 
+## LayerFS 镜像读取
+
+第 13 批将 Native 和 Browser 的 LayerFS 路径查找、子项索引、目录顺序和稳定 inode 编号放入 [Rust 索引](../Fiberish.Kernel/src/layer_index.rs)。路径按 UTF-16 序数排序以保留原有编号，子项按原始 UTF-8 字节查找。C# 仍解析 JSON、合并 OCI 图层、保留条目对象，按需创建 inode。
+
+Browser 每个内容提供器都有独立的 [Rust 缓存](../Fiberish.Kernel/src/layer_cache.rs)。按 128 KiB 对齐后，摘要、起点和请求长度都相同的异步读取共享一次传输。缓存按最近使用顺序保留 64 个窗口，另有最多 64 个未释放的请求编号。达到上限后仍可加入正在读取的窗口。其他阻塞读取等待名额，非阻塞读取在缓存未命中时直接返回 `EAGAIN`。
+
+[调度线程](../Podish.Browser/BrowserLayerRootfs.cs)为各读者分别登记取消操作。任一读者都可在 HTTP 中断后推进[同一个流](../Podish.Browser/BrowserHttpRpc.cs)。JS 只写入这次传输专用的缓冲区。最后一名读者离开时关闭未完成的流，再解除固定。失败不会写入缓存，已取消或已完成的请求编号不能再次发布。成功结果可用于其他读者，映射缺页仍要逐次校验 VMA 代次。同步启动读取共享缓存，未命中时独立取数。LayerFS 系统调用和缓存命中仍由调度线程处理。
+
+[冷文件测试](../tests/browser/cold_file_io.py)使用 Clang、LLD 和 Zig。可用 `--zig` 指定 Zig 路径。按上文命令运行 AArch64，再验证 i386 单核。
+
+```sh
+python3 -B tests/browser/cold_file_io.py "$I386_OUT/wwwroot" --arch i386 --vcpus 1 --chromium "$CHROME"
+```
+
+[共享读取 guest](../tests/browser/cold_file_shared_guest.c) 从两个独立打开的文件描述符读取不同区间。服务端暂扣响应，guest 确认两个任务都已挂起，并在放行前读完另一个文件。测试逐次检查 Range 头、请求总数及返回字节。
+
+| 场景 | 预期行为 |
+| --- | --- |
+| 同时读取跨越 128 KiB 边界的文件 | 两次读取共用一次 HTTP 请求，第二块只有两个字节，再次打开命中缓存 |
+| 终止发起者 | 另一名读者取得完整结果，仍只有一次 HTTP 请求 |
+| 首次请求返回 503 | 两名读者都得到 `EIO`，再次打开只发起一次重试 |
+| 终止所有读者 | 在旧回复放行前，新打开的文件已发起第二次请求 |
+
+Chrome 158 验收中，AArch64 在 1、2、4 个 vCPU 下各通过 11 项，i386 单核通过 8 项。合计 41 项，包含 AArch64 的映射代次检查。该测试统计请求次数并核对内容，未测量吞吐量。
+
 ## Chrome 对照
 
 只和 `main` 对比。按[构建步骤](browser-smp.md#复现)设置 `TC`、`NetstackRustToolchain` 和当前分支的 `OUT`。从本地 `main` 建立独立工作树，使用相同工具链和配置发布。脚本要求两个不同的发布目录。每种负载只编译一次 guest ELF，交替运行两份发布包，校验结果并输出 Chrome 版本、ELF SHA-256、每次耗时和中位数比值。
@@ -187,7 +212,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 13 批，迁移 LayerFS 只读镜像的查找、缓存和并发缺页合并。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 14 批，迁移 OverlayFS 向上层复制、白化条目和重命名，验证读取并发和失败回滚。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。
