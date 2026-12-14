@@ -22,6 +22,26 @@ internal sealed class NativeOwnerPageSlots : IEnumerable<KeyValuePair<uint, Resi
         _index.Reserve(capacity);
         _slots.EnsureCapacity(capacity);
     }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Visible { internal uint Page; internal HostPageOwnerKind Kind; internal nint Pointer; }
+    [DllImport(NativeKernel.Library)]
+    private static extern unsafe nuint fk_owner_pages_visible(NativeOwnerPageIndex first, NativeOwnerPageIndex second,
+        uint overlay, uint start, uint end, Visible* entries, nuint capacity);
+
+    internal unsafe int VisiblePages(NativeOwnerPageSlots second, bool overlay, uint start, uint end, Span<Visible> entries)
+    {
+        int count;
+        fixed (Visible* data = entries)
+            count = checked((int)fk_owner_pages_visible(_index, second._index, overlay ? 1u : 0u, start, end,
+                data, (nuint)entries.Length));
+        if (count > entries.Length) return count;
+        foreach (ref var entry in entries[..count])
+        {
+            var roots = entry.Kind == HostPageOwnerKind.AnonVma ? _slots : second._slots;
+            entry.Pointer = roots[checked((int)entry.Pointer)].Ptr;
+        }
+        return count;
+    }
     internal bool ContainsKey(uint key) => _index.Get(key, out _);
     internal bool TryGetValue(uint key, out ResidentPageRecord value)
     {

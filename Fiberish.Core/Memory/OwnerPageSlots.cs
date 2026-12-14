@@ -115,6 +115,40 @@ internal sealed class OwnerPageSlots
         _pageCountChanged?.Invoke(delta);
     }
 
+#if FIBER_NATIVE_KERNEL
+    internal static void VisitVisible(OwnerPageSlots? overlay, OwnerPageSlots? backing, uint start, uint end,
+        Action<uint, IntPtr, HostPageOwnerKind> visitor)
+    {
+        if (start >= end || (overlay ?? backing) is not { } first) return;
+        var second = backing ?? first;
+        var ordered = first._pages.Order < second._pages.Order;
+        NativeOwnerPageSlots.Visible[]? rented = null;
+        Span<NativeOwnerPageSlots.Visible> buffer = stackalloc NativeOwnerPageSlots.Visible[32];
+        try
+        {
+            int count;
+            lock (ordered ? first._lock : second._lock)
+            lock (ordered ? second._lock : first._lock)
+            {
+                count = first._pages.VisiblePages(second._pages, overlay != null, start, end, buffer);
+                if (count > buffer.Length)
+                {
+                    rented = System.Buffers.ArrayPool<NativeOwnerPageSlots.Visible>.Shared.Rent(count);
+                    buffer = rented;
+                    if (first._pages.VisiblePages(second._pages, overlay != null, start, end, buffer) != count)
+                        throw new InvalidOperationException("Backing selection changed under the owner gates.");
+                }
+            }
+            foreach (ref readonly var entry in buffer[..count])
+                visitor(entry.Page, entry.Pointer, entry.Kind);
+        }
+        finally
+        {
+            if (rented != null) System.Buffers.ArrayPool<NativeOwnerPageSlots.Visible>.Shared.Return(rented);
+        }
+    }
+#endif
+
     public IntPtr GetPage(uint pageIndex)
     {
         lock (_lock)

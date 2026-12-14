@@ -541,6 +541,9 @@ public partial class VMAManager
         var (start, end) = GetObjectPageRange(vma, guestStart, guestEndExclusive);
         var privatePages = vma.VmAnonVma?.Pages;
         var sharedPages = vma.VmMapping?.Pages;
+#if FIBER_NATIVE_KERNEL
+        OwnerPageSlots.VisitVisible(privatePages, sharedPages, start, end, visitor);
+#else
         var backingCount = (privatePages?.PageCount ?? 0) + (long)(sharedPages?.PageCount ?? 0);
         if (end - start <= backingCount)
         {
@@ -594,6 +597,7 @@ public partial class VMAManager
             if (pages != null)
                 pool.Return(pages);
         }
+#endif
     }
 
     private void UpdateTbCohRolesForVmaRange(VmArea vma, ulong guestStart, ulong guestEndExclusive, Protection oldPerms,

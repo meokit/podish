@@ -107,6 +107,75 @@ pub unsafe extern "C" fn fk_owner_pages_move(
     src.remove(from);
     target as isize
 }
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Visible {
+    page: u32,
+    private: u32,
+    slot: usize,
+}
+
+/// Select the backing for each visible page. The first directory is the
+/// private overlay when present. A single directory is passed twice.
+/// # Safety
+/// Both owners' payload gates must be held, and out must be exclusive for
+/// capacity entries. The caller resolves returned slots before unlocking.
+#[no_mangle]
+pub unsafe extern "C" fn fk_owner_pages_visible(
+    first: &OwnerPages,
+    second: &OwnerPages,
+    private: u32,
+    start: u32,
+    end: u32,
+    out: *mut Visible,
+    capacity: usize,
+) -> usize {
+    if end <= start {
+        return 0;
+    }
+    let head = first.map.lock().unwrap();
+    let tail = (!std::ptr::eq(first, second)).then(|| second.map.lock().unwrap());
+    let a = &head.by_page;
+    let b = tail.as_ref().map(|s| &s.by_page);
+    let count = a.len() + b.map_or(0, HashMap::len);
+    let mut written = 0usize;
+    let mut emit = |page, private, slot| {
+        if written < capacity {
+            unsafe {
+                *out.add(written) = Visible {
+                    page,
+                    private,
+                    slot,
+                };
+            }
+        }
+        written += 1;
+    };
+    if (end - start) as usize <= count {
+        for page in start..end {
+            if let Some(&slot) = a.get(&page) {
+                emit(page, private, slot);
+            } else if let Some(&slot) = b.and_then(|m| m.get(&page)) {
+                emit(page, 0, slot);
+            }
+        }
+    } else {
+        for (&page, &slot) in a {
+            if (start..end).contains(&page) {
+                emit(page, private, slot);
+            }
+        }
+        if let Some(b) = b {
+            for (&page, &slot) in b {
+                if (start..end).contains(&page) && !a.contains_key(&page) {
+                    emit(page, 0, slot);
+                }
+            }
+        }
+    }
+    written
+}
+
 /// # Safety
 /// The directory and output must be live; writers must be excluded.
 #[no_mangle]
@@ -406,6 +475,29 @@ mod tests {
         });
         assert_eq!(unsafe { fk_owner_pages_published(&pages) }, 4000);
         assert_eq!(unsafe { fk_owner_pages_publish_delta(&pages, -4000) }, 0);
+    }
+
+    #[test]
+    fn private_pages_shadow_shared_aliases_in_dense_and_sparse_ranges() {
+        unsafe {
+            let a = fk_owner_pages_new();
+            let b = fk_owner_pages_new();
+            fk_owner_pages_put(a, 1);
+            fk_owner_pages_put(b, 1);
+            fk_owner_pages_put(b, 2);
+            for end in [3, u32::MAX] {
+                let mut out = [Visible::default(); 2];
+                assert_eq!(
+                    fk_owner_pages_visible(&*a, &*b, 1, 0, end, out.as_mut_ptr(), 2),
+                    2
+                );
+                out.sort_unstable_by_key(|r| r.page);
+                assert_eq!((out[0].page, out[0].private, out[0].slot), (1, 1, 0));
+                assert_eq!((out[1].page, out[1].private, out[1].slot), (2, 0, 1));
+            }
+            fk_owner_pages_drop(a);
+            fk_owner_pages_drop(b);
+        }
     }
 
     #[test]
