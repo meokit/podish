@@ -1541,6 +1541,7 @@ public partial class VMAManager
     public void UnmapMappingRange(Inode inode, long start, long len, bool evenCows, IReadOnlyList<Engine> engines)
     {
         if (len <= 0) return;
+#if !FIBER_NATIVE_KERNEL
         long end;
         try
         {
@@ -1550,12 +1551,36 @@ public partial class VMAManager
         {
             end = long.MaxValue;
         }
+#endif
 
         var ranges = new List<NativeRange>();
         foreach (var vma in _vmas)
         {
             if (!VmaReferencesInode(vma, inode)) continue;
 
+#if FIBER_NATIVE_KERNEL
+            var anonVma = vma.VmAnonVma;
+            var status = NativeBackingPolicy.fk_area_unmap_backing(vma.Range, start, len,
+                evenCows ? 1 : 0, anonVma != null ? 1 : 0, out var plan);
+            if (status < 0) throw new OverflowException("Invalid backing unmap range.");
+            if (status == 0) continue;
+            if (plan.ExcludeCow == 0)
+            {
+                ranges.Add(new NativeRange(plan.Start, plan.End - plan.Start));
+                continue;
+            }
+            var shadows = new List<uint>();
+            var first = checked((uint)plan.First);
+            var normalAfter = (uint)Math.Min(plan.After, uint.MaxValue);
+            if (first < normalAfter)
+                anonVma!.Pages.VisitResidentPagesInRange(first, normalAfter, (index, page) =>
+                {
+                    if (page.Ptr != IntPtr.Zero) shadows.Add(index);
+                });
+            if (plan.After > uint.MaxValue && anonVma!.PeekVmPage(uint.MaxValue) is { } last && last.Ptr != IntPtr.Zero)
+                shadows.Add(uint.MaxValue);
+            NativeBackingPolicy.AddUnshadowedRanges(plan, shadows, ranges);
+#else
             var mappingStart = vma.Offset;
             var mappingEnd = vma.Offset + (long)vma.Length;
             var overlapStart = Math.Max(start, mappingStart);
@@ -1580,6 +1605,7 @@ public partial class VMAManager
             }
 
             ranges.Add(new NativeRange(guestStart, guestEnd - guestStart));
+#endif
         }
 
         if (ranges.Count == 0) return;

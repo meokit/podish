@@ -187,6 +187,142 @@ pub extern "C" fn fk_area_truncate_tail(
     i32::from(host_window != 0 && (action == 1 || action == 2 && private_present == 0))
 }
 
+#[repr(C)]
+#[derive(Default, Debug)]
+pub struct UnmapBackingPlan {
+    start: u64,
+    end: u64,
+    first: u64,
+    after: u64,
+    exclude_cow: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnmapBackingRange {
+    start: u64,
+    length: u64,
+}
+/// Plan the aligned guest intersection of a file range. When private COW
+/// pages must be preserved, the host supplies their sparse resident indices to
+/// fk_unmap_backing_exclude rather than walking every guest page.
+#[no_mangle]
+pub extern "C" fn fk_area_unmap_backing(
+    area: &Range,
+    start: i64,
+    length: i64,
+    even_cows: i32,
+    has_anon: i32,
+    out: &mut UnmapBackingPlan,
+) -> i32 {
+    if length <= 0 {
+        return 0;
+    }
+    let file_start = i128::from(area.field(OFFSET) as i64);
+    let file_end = file_start + i128::from(area.end().saturating_sub(area.start()));
+    let request_start = i128::from(start);
+    let request_end = i128::from(start.saturating_add(length));
+    let left = request_start.max(file_start);
+    let right = request_end.min(file_end);
+    if left >= right {
+        return 0;
+    }
+    let Some(guest_start) = area
+        .start()
+        .checked_add((left - file_start) as u64)
+        .map(|v| v & !(PAGE - 1))
+    else {
+        return -1;
+    };
+    let Some(guest_end) = area
+        .start()
+        .checked_add((right - file_start) as u64)
+        .and_then(|v| v.checked_add(PAGE - 1))
+        .map(|v| v & !(PAGE - 1))
+    else {
+        return -1;
+    };
+    if guest_end <= guest_start {
+        return 0;
+    }
+    let exclude = even_cows == 0 && area.field(FLAGS) & PRIVATE != 0 && has_anon != 0;
+    let (first, after) = if exclude {
+        let Some(first) = area
+            .field(PGOFF)
+            .checked_add((guest_start - area.start()) / PAGE)
+        else {
+            return -1;
+        };
+        let Some(after) = first.checked_add((guest_end - guest_start) / PAGE) else {
+            return -1;
+        };
+        if first > u32::MAX as u64 || after > u32::MAX as u64 + 1 {
+            return -1;
+        }
+        (first, after)
+    } else {
+        (0, 0)
+    };
+    *out = UnmapBackingPlan {
+        start: guest_start,
+        end: guest_end,
+        first,
+        after,
+        exclude_cow: i32::from(exclude),
+    };
+    1
+}
+/// # Safety
+/// Inputs and output must be live; output capacity must be at least count + 1.
+#[no_mangle]
+pub unsafe extern "C" fn fk_unmap_backing_exclude(
+    plan: &UnmapBackingPlan,
+    indices: *const u32,
+    count: usize,
+    output: *mut UnmapBackingRange,
+    capacity: usize,
+) -> usize {
+    if capacity < count.saturating_add(1) {
+        return 0;
+    }
+    let input = if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(indices, count) }
+    };
+    let mut pages: Vec<u32> = input
+        .iter()
+        .copied()
+        .filter(|p| u64::from(*p) >= plan.first && u64::from(*p) < plan.after)
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    let mut cursor = plan.start;
+    let mut written = 0;
+    for page in pages {
+        let at = plan.start + (u64::from(page) - plan.first) * PAGE;
+        if at > cursor {
+            unsafe {
+                *output.add(written) = UnmapBackingRange {
+                    start: cursor,
+                    length: at - cursor,
+                }
+            };
+            written += 1;
+        }
+        cursor = at + PAGE;
+    }
+    if cursor < plan.end {
+        unsafe {
+            *output.add(written) = UnmapBackingRange {
+                start: cursor,
+                length: plan.end - cursor,
+            }
+        };
+        written += 1;
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +336,48 @@ mod tests {
         assert_eq!(fk_mapping_ref(&m, 1), -1);
         assert_eq!(fk_mapping_ref(&m, -1), -1);
     }
+    #[test]
+    fn sparse_unmap_excludes_cow_without_scanning_guest_span() {
+        let area = Range::default();
+        fk_area_set_start(&area, 0x10000);
+        fk_area_set_end(&area, 0x10000 + (1u64 << 40));
+        fk_area_set(&area, FLAGS as u32, PRIVATE);
+        fk_area_set(&area, PGOFF as u32, 0);
+        let mut plan = UnmapBackingPlan::default();
+        assert_eq!(
+            fk_area_unmap_backing(&area, 0, 1i64 << 40, 0, 1, &mut plan),
+            1
+        );
+        assert_eq!(plan.exclude_cow, 1);
+        let resident = [7u32, 7, 100_000_000];
+        let mut ranges = [UnmapBackingRange::default(); 4];
+        let count = unsafe {
+            fk_unmap_backing_exclude(
+                &plan,
+                resident.as_ptr(),
+                resident.len(),
+                ranges.as_mut_ptr(),
+                ranges.len(),
+            )
+        };
+        assert_eq!(count, 3);
+        assert_eq!(
+            ranges[0],
+            UnmapBackingRange {
+                start: 0x10000,
+                length: 7 * PAGE
+            }
+        );
+        assert_eq!(ranges[1].start, 0x10000 + 8 * PAGE);
+        assert_eq!(ranges[2].start, 0x10000 + 100_000_001 * PAGE);
+        assert_eq!(ranges[2].start + ranges[2].length, plan.end);
+        assert_eq!(
+            fk_area_unmap_backing(&area, 0, 1i64 << 40, 1, 1, &mut plan),
+            1
+        );
+        assert_eq!(plan.exclude_cow, 0);
+    }
+
     #[test]
     fn dontneed_plans_private_ranges_and_rejects_locked_areas() {
         let area = Range::default();
