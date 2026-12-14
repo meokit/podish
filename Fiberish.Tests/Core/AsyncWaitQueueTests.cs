@@ -9,6 +9,10 @@ namespace Fiberish.Tests.Core;
 
 public class AsyncWaitQueueTests
 {
+    // Run takes an absolute tick limit. Process construction and JIT startup
+    // happen after the scheduler starts its clock, before any task can run.
+    private static void RunQueue(KernelScheduler scheduler) => scheduler.Run(scheduler.CurrentRealTick + 100);
+
     [Fact]
     public void GpuRetirementDoesNotInheritGuestSignalOrTaskCancellation()
     {
@@ -28,7 +32,7 @@ public class AsyncWaitQueueTests
         // submitted GPU operation can still complete and retire normally.
         scheduler.DetachTask(task);
         completion.Complete(success: true, retired: true);
-        scheduler.Run(100);
+        RunQueue(scheduler);
         Assert.True(completion.Fence.Signaled);
         Assert.False(completion.Fence.Failed);
         Assert.False(wait.IsCompleted);
@@ -59,7 +63,7 @@ public class AsyncWaitQueueTests
 
         task.Continuation = Entry;
         scheduler.RegisterTask(task);
-        scheduler.Run(100);
+        RunQueue(scheduler);
 
         Assert.Equal(0, fired);
     }
@@ -93,7 +97,7 @@ public class AsyncWaitQueueTests
 
         task.Continuation = Entry;
         scheduler.RegisterTask(task);
-        scheduler.Run(100);
+        RunQueue(scheduler);
 
         Assert.Equal(0, firedA);
         Assert.Equal(1, firedB);
@@ -126,7 +130,7 @@ public class AsyncWaitQueueTests
 
         task.Continuation = Entry;
         scheduler.RegisterTask(task);
-        scheduler.Run(100);
+        RunQueue(scheduler);
 
         Assert.True(resumed);
     }
@@ -164,7 +168,7 @@ public class AsyncWaitQueueTests
 
         task.Continuation = Entry;
         scheduler.RegisterTask(task);
-        scheduler.Run(100);
+        RunQueue(scheduler);
 
         Assert.True(resumed);
         Assert.Equal(AwaitResult.Completed, result);
@@ -211,7 +215,7 @@ public class AsyncWaitQueueTests
 
         task.Continuation = Entry;
         scheduler.RegisterTask(task);
-        scheduler.Run(100);
+        RunQueue(scheduler);
 
         Assert.NotNull(captured);
         Assert.IsType<InvalidOperationException>(captured);
@@ -241,7 +245,7 @@ public class AsyncWaitQueueTests
 
         task.Continuation = Entry;
         scheduler.RegisterTask(task);
-        scheduler.Run(100);
+        RunQueue(scheduler);
 
         Assert.Equal(1, fired);
     }
@@ -297,7 +301,7 @@ public class AsyncWaitQueueTests
 
         task.Continuation = Entry;
         scheduler.RegisterTask(task);
-        scheduler.Run(100);
+        RunQueue(scheduler);
 
         Assert.Equal(1, fired);
     }
@@ -332,7 +336,7 @@ public class AsyncWaitQueueTests
 
         task.Continuation = Entry;
         scheduler.RegisterTask(task);
-        scheduler.Run(100);
+        RunQueue(scheduler);
 
         Assert.Equal(1, fired);
     }
@@ -377,7 +381,7 @@ public class AsyncWaitQueueTests
 
         task.Continuation = Entry;
         scheduler.RegisterTask(task);
-        scheduler.Run(100);
+        RunQueue(scheduler);
 
         Assert.Equal(2, fired);
         Assert.Equal(2, phase);
