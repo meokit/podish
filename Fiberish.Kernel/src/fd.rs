@@ -1,5 +1,6 @@
 //! Per-CLONE_FILES descriptor namespace. A root is a compact index into the host's
-//! table-local array of live driver references. No host address crosses this ABI.
+//! table-local array of live driver references. Browser read grants may also
+//! lend a pinned payload pointer until join. No driver pointer crosses the ABI.
 //! SharedFdTable holds its gate across each mutation and matching root update.
 //! Readers take the same gate until they have acquired a pin (never during I/O).
 //! During a Browser round the owner holds that gate for all participating

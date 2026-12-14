@@ -22,9 +22,6 @@ public partial class SyscallManager
 
     internal sealed partial class SharedFdTable
     {
-        // Must match the per-table limits in fd.rs.
-        private const int BrowserGrantLimit = 8;
-        private const int BrowserDuplicateLimit = 64;
         private int _browserBorrows;
         private int[]? _browserFds;
         private int _browserFdCount;

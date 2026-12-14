@@ -1,6 +1,5 @@
 #if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
 using System.Collections;
-using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.VFS;
@@ -381,11 +380,8 @@ public partial class SyscallManager
     }
 }
 
-internal static unsafe class NativeDescriptors
+internal static unsafe partial class NativeDescriptors
 {
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct Binding { internal int Fd, Root; }
-
     internal sealed class TableHandle : SafeHandleZeroOrMinusOneIsInvalid
     {
         internal TableHandle(nint value) : base(true) => SetHandle(value);
@@ -396,40 +392,5 @@ internal static unsafe class NativeDescriptors
             return true;
         }
     }
-
-    private const string Lib = NativeKernel.Library;
-
-#if !FIBER_NATIVE_KERNEL
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct BrowserBinding { internal int SourceRoot, TargetRoot; }
-
-    [DllImport(Lib)] internal static extern void fk_fd_browser_grant(TableHandle table, int root, ulong page, uint bytes);
-    [DllImport(Lib)] internal static extern int fk_fd_browser_finish(TableHandle table, BrowserBinding* output, int capacity);
-#endif
-
-    [DllImport(Lib)] internal static extern nint fk_fd_new();
-    [DllImport(Lib)] internal static extern int fk_fd_tasks_inherit_shared(TableHandle table, int share);
-    [DllImport(Lib)] internal static extern int fk_fd_tasks_unshare(TableHandle table);
-    [DllImport(Lib)] private static extern void fk_fd_drop(nint table);
-    [DllImport(Lib)] internal static extern nint fk_fd_fork(TableHandle table);
-    [DllImport(Lib)] internal static extern int fk_fd_refs(TableHandle table);
-    [DllImport(Lib)] internal static extern int fk_fd_ref(TableHandle table, int delta);
-    [DllImport(Lib)] internal static extern int fk_fd_count(TableHandle table);
-    [DllImport(Lib)] internal static extern int fk_fd_has_cloexec(TableHandle table);
-    [DllImport(Lib)] internal static extern int fk_fd_lookup(TableHandle table, int fd);
-    [DllImport(Lib)] internal static extern int fk_fd_sibling(TableHandle table, int fd);
-    [DllImport(Lib)] internal static extern int fk_fd_flags(TableHandle table, int fd);
-    [DllImport(Lib)] internal static extern int fk_fd_set_flags(TableHandle table, int fd, int cloexec);
-    [DllImport(Lib)] internal static extern int fk_fd_reserve(TableHandle table, ulong limit);
-    [DllImport(Lib)] internal static extern void fk_fd_unreserve(TableHandle table, int fd);
-    [DllImport(Lib)] internal static extern int fk_fd_install(TableHandle table, int fd, int cloexec, int reserved);
-    [DllImport(Lib)] internal static extern int fk_fd_alloc(TableHandle table, int min, ulong limit, int cloexec, out int root);
-    [DllImport(Lib)] internal static extern int fk_fd_alloc_dup(TableHandle table, int min, ulong limit, int cloexec, out int root);
-    [DllImport(Lib)] internal static extern int fk_fd_dup(TableHandle table, int source, int min, ulong limit,
-        int cloexec, int exact, out int src, out int dst);
-    [DllImport(Lib)] internal static extern int fk_fd_remove(TableHandle table, int fd);
-    [DllImport(Lib)] internal static extern int fk_fd_snapshot(TableHandle table, int cloexecOnly, Binding* output, nuint capacity);
-    [DllImport(Lib)] internal static extern int fk_fd_range(TableHandle table, uint first, uint last,
-        int mark, int cloexecOnly, int* output, nuint capacity);
 }
 #endif

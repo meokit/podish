@@ -129,6 +129,8 @@ fn read_word(address: u64, word: *mut u32) -> bool {
 /// retained by the submitting scheduler until all lanes join.
 /// A nonzero fd_table must likewise be a live descriptor table borrowed
 /// under the owning SharedFdTable gate until every lane has returned.
+/// Nonzero read grants must point at pinned, initialized bytes that stay
+/// immutable and unmapped in the guest for the entire round.
 #[no_mangle]
 pub unsafe extern "C" fn fk_browser_svc(
     context: &mut BrowserKernel,

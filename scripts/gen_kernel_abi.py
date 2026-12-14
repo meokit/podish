@@ -187,6 +187,42 @@ def futex_bindings(functions):
     return text + '}\n#endif\n'
 
 
+def descriptor_bindings(functions):
+    """Generate table operations, keeping the owning SafeHandle in managed code."""
+    types = {'i32': 'int', 'u32': 'uint', 'u64': 'ulong', 'usize': 'nuint', 'void': 'void',
+             '&Table': 'TableHandle', '&mut Table': 'TableHandle', '*mut Table': 'nint',
+             '&mut i32': 'out int', '*mut i32': 'int*', '*mut Binding': 'Binding*',
+             '*mut BrowserBinding': 'BrowserBinding*'}
+    text = BANNER + ('#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL\nusing System.Runtime.InteropServices;\n'
+                     'using Fiberish.Core;\n\nnamespace Fiberish.Syscalls;\n\n'
+                     'internal static unsafe partial class NativeDescriptors\n{\n')
+    for browser, record, path in [(False, 'Binding', 'fd.rs'), (True, 'BrowserBinding', 'fd/browser.rs')]:
+        source = (SRC / path).read_text(encoding='utf8')
+        if browser:
+            text += '#if !FIBER_NATIVE_KERNEL\n'
+            for constant, managed in [('MAX_GRANTS', 'BrowserGrantLimit'), ('MAX_COPIES', 'BrowserDuplicateLimit')]:
+                limit = re.search(r'^const ' + constant + r': usize = (\d+);', source, re.M)
+                if not limit or int(limit[1]) == 0:
+                    raise ValueError(f'Invalid Browser FD limit {constant}')
+                text += f'    internal const int {managed} = {limit[1]};\n'
+        text += '    [StructLayout(LayoutKind.Sequential)]\n    internal struct ' + record + '\n    {\n'
+        for key, ty in fields(source, record):
+            text += f'        internal {types[ty]} {pascal(key)};\n'
+        text += '    }\n\n'
+        for name, (_, args, result) in functions.items():
+            if not name.startswith('fk_fd_') or name.startswith('fk_fd_browser_') != browser:
+                continue
+            if name != 'fk_fd_new' and not (args and args[0][1] in ('&Table', '&mut Table', '*mut Table')):
+                continue
+            params = ', '.join(f'{types[ty]} @{arg}' for arg, ty in args)
+            access = 'private' if name == 'fk_fd_drop' else 'internal'
+            text += (f'    [DllImport(NativeKernel.Library)]\n'
+                     f'    {access} static extern {types[result]} {name}({params});\n')
+        if browser:
+            text += '#endif\n'
+    return text + '}\n#endif\n'
+
+
 def browser_declarations():
     types = {'&mut BrowserKernel': 'BrowserKernel*', 'u64': 'uint64_t', '&[u64; 9]': 'const uint64_t*',
              '*mut u64': 'uint64_t*', '*mut u32': 'uint32_t*', '*const u8': 'const uint8_t*',
@@ -253,6 +289,7 @@ def main():
     errors = []
     for path, content in [('Fiberish.Core/Native/KernelImports.g.cs', bindings(functions)),
                           ('Fiberish.Core/Native/FutexImports.g.cs', futex_bindings(functions)),
+                          ('Fiberish.Core/Native/DescriptorImports.g.cs', descriptor_bindings(functions)),
                           ('Fiberish.X86/Native/KernelAbi.g.cs', cs),
                           ('libfibercpu/src/kernel_abi.g.h', header)]:
         file = ROOT / path

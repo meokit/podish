@@ -30,6 +30,8 @@ fn index(copies: &[CopySlot], fd: i32) -> Result<usize, usize> {
     copies.binary_search_by_key(&fd, |slot| slot.fd)
 }
 
+/// Pass zero for page and bytes to grant duplication alone. A nonzero
+/// page is consumed only by fk_browser_svc under its read-grant contract.
 #[no_mangle]
 pub extern "C" fn fk_fd_browser_grant(t: &mut Table, root: i32, page: u64, bytes: u32) {
     if root < 0 {
