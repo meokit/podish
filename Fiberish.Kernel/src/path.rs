@@ -3,10 +3,10 @@
 //! holding locks or retaining a pointer to a managed location or buffer.
 use std::slice;
 
-const ENOENT: i32 = -2;
+use crate::path_bytes::{next_component, ENOENT};
+
 const EXDEV: i32 = -18;
 const ENOTDIR: i32 = -20;
-const ENAMETOOLONG: i32 = -36;
 const ELOOP: i32 = -40;
 const FOLLOW: u32 = 1;
 const DIRECTORY: u32 = 2;
@@ -19,65 +19,6 @@ const NO_SYMLINKS: u32 = 1 << 12;
 // Open-create needs the final missing name after following all symlink frames.
 const OPEN_CREATE: u32 = 1 << 13;
 const MAX_LINKS: u32 = 40;
-const PATH_MAX: usize = 4096;
-const NAME_MAX: usize = 255;
-
-fn validate(bytes: &[u8]) -> i32 {
-    if bytes.is_empty() {
-        return ENOENT;
-    }
-    if bytes.len() >= PATH_MAX {
-        return ENAMETOOLONG;
-    }
-    let mut len = 0;
-    for &b in bytes {
-        if b == 0 {
-            return ENOENT;
-        }
-        if b == b'/' {
-            len = 0;
-        } else {
-            len += 1;
-            if len > NAME_MAX {
-                return ENAMETOOLONG;
-            }
-        }
-    }
-    0
-}
-#[no_mangle]
-pub unsafe extern "C" fn fk_path_validate(bytes: *const u8, len: usize) -> i32 {
-    if bytes.is_null() {
-        return ENOENT;
-    }
-    validate(slice::from_raw_parts(bytes, len))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn fk_path_split(
-    bytes: *const u8,
-    len: usize,
-    slash: &mut i32,
-    end: &mut i32,
-) -> i32 {
-    if bytes.is_null() {
-        return ENOENT;
-    }
-    let path = slice::from_raw_parts(bytes, len);
-    let error = validate(path);
-    if error != 0 {
-        return error;
-    }
-    let Some(last) = path.iter().rposition(|&b| b != b'/') else {
-        return ENOENT;
-    };
-    *end = (last + 1) as i32;
-    *slash = path[..last]
-        .iter()
-        .rposition(|&b| b == b'/')
-        .map_or(-1, |i| i as i32);
-    0
-}
 
 struct Frame {
     bytes: Vec<u8>,
@@ -195,14 +136,12 @@ impl PathWalk {
         if f.pos >= f.end {
             return Finish;
         }
-        while f.pos < f.end && f.bytes[f.pos] == b'/' {
-            f.pos += 1;
-        }
-        self.name_start = f.pos;
-        while f.pos < f.end && f.bytes[f.pos] != b'/' {
-            f.pos += 1;
-        }
-        self.last = f.pos == f.end;
+        // f.pos < f.end means the frame's last non-slash byte is at or ahead
+        // of pos, so the scan always finds a component.
+        let (start, end, last) = next_component(&f.bytes, f.pos).unwrap();
+        f.pos = end;
+        self.name_start = start;
+        self.last = last;
         let walked = f.walked;
         f.walked = false;
         match &f.bytes[self.name_start..f.pos] {
@@ -523,20 +462,37 @@ mod tests {
         }
     }
     #[test]
-    fn component_validation_and_create_split_preserve_bytes() {
-        assert_eq!(validate(b"a/\xff"), 0);
-        assert_eq!(validate(b"a\0b"), ENOENT);
-        let mut long = vec![b'a'; 257];
-        long[256] = 0;
-        assert_eq!(validate(&long), ENAMETOOLONG);
-        let mut slash = 0;
-        let mut end = 0;
-        let bytes = b"a/\xff///";
+    fn next_scans_components_across_repeated_and_trailing_slashes() {
+        let mut walk = PathWalk::new(b"a//b///", 0, 0, 0, 0, 0);
+        assert_eq!(walk.next(), Refresh);
+        assert!(!walk.last);
         assert_eq!(
-            unsafe { fk_path_split(bytes.as_ptr(), bytes.len(), &mut slash, &mut end) },
-            0
+            &walk.frames[0].bytes[walk.name_start..walk.frames[0].pos],
+            b"a"
         );
-        assert_eq!((slash, end), (1, 3));
+        assert_eq!(walk.next(), Directory);
+        assert!(walk.last);
+        assert_eq!(
+            &walk.frames[0].bytes[walk.name_start..walk.frames[0].pos],
+            b"b"
+        );
+        assert_eq!(walk.next(), Finish);
+    }
+
+    #[test]
+    fn next_resumes_mid_component_at_frame_position() {
+        let mut walk = PathWalk::new(b"a/ab", 3, 0, 0, 0, 0);
+        assert_eq!(walk.next(), Refresh);
+        assert!(walk.last);
+        assert_eq!(&walk.frames[0].bytes[walk.name_start..], b"b");
+        assert_eq!(walk.next(), Finish);
+    }
+
+    #[test]
+    fn next_keeps_dot_names_untouched() {
+        let mut walk = PathWalk::new(b"..", 0, 0, 0, 0, 0);
+        assert_eq!(walk.next(), BeginUp);
+        assert_eq!(walk.next(), Finish);
     }
 
     #[test]

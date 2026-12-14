@@ -50,6 +50,7 @@ mod page_read;
 mod pages;
 #[cfg(not(target_arch = "wasm32"))]
 mod path;
+mod path_bytes;
 #[cfg(not(target_arch = "wasm32"))]
 mod pipe;
 #[cfg(not(target_arch = "wasm32"))]
