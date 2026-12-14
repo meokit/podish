@@ -3,14 +3,21 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
+#[derive(Default)]
+struct CachePages {
+    entries: BTreeMap<u32, usize>,
+    free: Vec<usize>,
+    next: usize,
+}
+
 pub struct PageCache {
-    pages: Mutex<BTreeMap<u32, usize>>,
+    pages: Mutex<CachePages>,
     read_version: AtomicI64,
 }
 #[no_mangle]
 pub extern "C" fn fk_cache_new() -> *mut PageCache {
     Box::into_raw(Box::new(PageCache {
-        pages: Mutex::new(BTreeMap::new()),
+        pages: Mutex::new(CachePages::default()),
         read_version: AtomicI64::new(0),
     }))
 }
@@ -35,25 +42,42 @@ pub unsafe extern "C" fn fk_cache_version(cache: *mut PageCache, invalidate: i32
     }
 }
 #[no_mangle]
+pub unsafe extern "C" fn fk_cache_count(cache: *mut PageCache) -> usize {
+    cache
+        .as_ref()
+        .map_or(0, |c| c.pages.lock().unwrap().entries.len())
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_cache_candidate(cache: *mut PageCache) -> usize {
+    cache.as_ref().map_or(0, |c| {
+        let pages = c.pages.lock().unwrap();
+        pages.free.last().copied().unwrap_or(pages.next)
+    })
+}
+#[no_mangle]
 pub unsafe extern "C" fn fk_cache_insert(cache: *mut PageCache, page: u32, slot: usize) -> i32 {
     let Some(cache) = cache.as_ref() else {
         return 0;
     };
-    use std::collections::btree_map::Entry;
-    match cache.pages.lock().unwrap().entry(page) {
-        Entry::Vacant(e) => {
-            e.insert(slot);
-            1
-        }
-        Entry::Occupied(_) => 0,
+    let mut pages = cache.pages.lock().unwrap();
+    if pages.entries.contains_key(&page) || pages.free.last().copied().unwrap_or(pages.next) != slot
+    {
+        return 0;
     }
+    if pages.free.last().copied() == Some(slot) {
+        pages.free.pop();
+    } else {
+        pages.next += 1;
+    }
+    pages.entries.insert(page, slot);
+    1
 }
 #[no_mangle]
 pub unsafe extern "C" fn fk_cache_find(cache: *mut PageCache, page: u32, slot: *mut usize) -> i32 {
     let (Some(cache), Some(slot)) = (cache.as_ref(), slot.as_mut()) else {
         return 0;
     };
-    match cache.pages.lock().unwrap().get(&page) {
+    match cache.pages.lock().unwrap().entries.get(&page) {
         Some(value) => {
             *slot = *value;
             1
@@ -70,8 +94,10 @@ pub unsafe extern "C" fn fk_cache_remove(
     let (Some(cache), Some(slot)) = (cache.as_ref(), slot.as_mut()) else {
         return 0;
     };
-    match cache.pages.lock().unwrap().remove(&page) {
+    let mut pages = cache.pages.lock().unwrap();
+    match pages.entries.remove(&page) {
         Some(value) => {
+            pages.free.push(value);
             *slot = value;
             1
         }
@@ -88,13 +114,14 @@ pub unsafe extern "C" fn fk_cache_leading(cache: *mut PageCache, start: u32, end
     }
     let pages = cache.pages.lock().unwrap();
     pages
+        .entries
         .range(start..=end)
         .next()
         .map_or(u64::from(end) - u64::from(start) + 1, |(&page, _)| {
             u64::from(page - start)
         })
 }
-/// Write matching slot IDs in ascending page order if capacity is sufficient.
+/// Wide scans use slot order; narrow scans use ascending page order.
 #[no_mangle]
 pub unsafe extern "C" fn fk_cache_range(
     cache: *mut PageCache,
@@ -107,11 +134,15 @@ pub unsafe extern "C" fn fk_cache_range(
         return 0;
     };
     let pages = cache.pages.lock().unwrap();
-    let values: Vec<_> = pages
+    let mut values: Vec<_> = pages
+        .entries
         .range(start..)
         .take_while(|(key, _)| u64::from(**key) < end)
         .map(|(_, &slot)| slot)
         .collect();
+    if end.wrapping_sub(u64::from(start)) > pages.entries.len() as u64 {
+        values.sort_unstable();
+    }
     if !output.is_null() && capacity >= values.len() {
         std::ptr::copy_nonoverlapping(values.as_ptr(), output, values.len());
     }
@@ -607,20 +638,43 @@ mod tests {
         unsafe {
             let c = fk_cache_new();
             let mut slot = 0;
-            assert_eq!(fk_cache_insert(c, 4, 8), 1);
-            assert_eq!(fk_cache_insert(c, 4, 9), 0);
+            assert_eq!(fk_cache_insert(c, 4, 0), 1);
+            assert_eq!(fk_cache_insert(c, 4, 1), 0);
             assert_eq!(fk_cache_insert(c, 7, 1), 1);
             assert_eq!(fk_cache_find(c, 4, &mut slot), 1);
-            assert_eq!(slot, 8);
+            assert_eq!(slot, 0);
             assert_eq!(fk_cache_leading(c, 1, 9), 3);
             let mut slots = [0; 2];
             assert_eq!(fk_cache_range(c, 0, 8, slots.as_mut_ptr(), 2), 2);
-            assert_eq!(slots, [8, 1]);
+            assert_eq!(slots, [0, 1]);
             assert_eq!(fk_cache_remove(c, 4, &mut slot), 1);
             assert_eq!(fk_cache_remove(c, 4, &mut slot), 0);
             assert_eq!(fk_cache_version(c, 0), 0);
             assert_eq!(fk_cache_version(c, 1), 1);
             assert_eq!(fk_cache_version(c, 0), 1);
+            fk_cache_drop(c);
+        }
+    }
+
+    #[test]
+    fn recycled_slots_and_range_order() {
+        unsafe {
+            let c = fk_cache_new();
+            assert_eq!(fk_cache_candidate(c), 0);
+            assert_eq!(fk_cache_insert(c, 4, 0), 1);
+            assert_eq!(fk_cache_insert(c, 7, 1), 1);
+            let mut slot = 0;
+            assert_eq!(fk_cache_remove(c, 4, &mut slot), 1);
+            assert_eq!(fk_cache_candidate(c), 0);
+            assert_eq!(fk_cache_insert(c, 7, 0), 0);
+            assert_eq!(fk_cache_candidate(c), 0);
+            assert_eq!(fk_cache_insert(c, 8, 0), 1);
+            assert_eq!(fk_cache_count(c), 2);
+            let mut slots = [0; 2];
+            assert_eq!(fk_cache_range(c, 0, 20, slots.as_mut_ptr(), 2), 2);
+            assert_eq!(slots, [0, 1]);
+            assert_eq!(fk_cache_range(c, 7, 9, slots.as_mut_ptr(), 2), 2);
+            assert_eq!(slots, [1, 0]);
             fk_cache_drop(c);
         }
     }

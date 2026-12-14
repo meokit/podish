@@ -34,6 +34,24 @@ public class NativeFilePageCacheTests
     }
 
     [Fact]
+    public void ReusedSlotsPreserveWideAndNarrowRangeOrdering()
+    {
+        using var cache = new NativeFilePageCache();
+        var first = Record(4);
+        var second = Record(7);
+        Assert.True(cache.TryAdd(4, first));
+        Assert.True(cache.TryAdd(7, second));
+        Assert.True(cache.Remove(4));
+        var replacement = Record(8);
+        Assert.True(cache.TryAdd(8, replacement));
+        Assert.False(cache.TryAdd(8, Record(8)));
+        Assert.Equal(2, cache.Count);
+        Assert.Equal(new[] { replacement, second }, cache.Range(0, 20));
+        Assert.Equal(new[] { second, replacement }, cache.Range(7, 9));
+        Assert.Equal(new[] { replacement, second }, cache.Values);
+    }
+
+    [Fact]
     public void InvalidationAndWritebackPoliciesUseNativeState()
     {
         using var cache = new NativeFilePageCache();

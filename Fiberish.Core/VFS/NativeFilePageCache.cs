@@ -9,19 +9,26 @@ namespace Fiberish.VFS;
 internal sealed class NativeFilePageCache : SafeHandleZeroOrMinusOneIsInvalid
 {
     private readonly List<InodePageRecord?> _payloads = [];
-    private readonly Stack<int> _free = [];
-    private int _count;
     internal NativeFilePageCache() : base(true) { SetHandle(fk_cache_new()); }
-    internal int Count => _count;
+    internal int Count => checked((int)fk_cache_count(this));
     internal long ReadVersion => fk_cache_version(this, 0);
     internal void InvalidateReads() => fk_cache_version(this, 1);
     internal bool TryAdd(uint page, InodePageRecord record)
     {
-        var slot = _free.Count > 0 ? _free.Pop() : _payloads.Count;
-        if (fk_cache_insert(this, page, (nuint)slot) == 0) { if (slot < _payloads.Count) _free.Push(slot); return false; }
-        if (slot == _payloads.Count) _payloads.Add(record); else _payloads[slot] = record;
-        _count++;
-        return true;
+        var slot = checked((int)fk_cache_candidate(this));
+        var appended = slot == _payloads.Count;
+        if (appended) _payloads.Add(record); else _payloads[slot] = record;
+        try
+        {
+            if (fk_cache_insert(this, page, (nuint)slot) != 0) return true;
+        }
+        catch
+        {
+            if (appended) _payloads.RemoveAt(slot); else _payloads[slot] = null;
+            throw;
+        }
+        if (appended) _payloads.RemoveAt(slot); else _payloads[slot] = null;
+        return false;
     }
     internal bool TryGetValue(uint page, out InodePageRecord record)
     {
@@ -32,20 +39,18 @@ internal sealed class NativeFilePageCache : SafeHandleZeroOrMinusOneIsInvalid
     internal bool Remove(uint page, out InodePageRecord record)
     {
         if (fk_cache_remove(this, page, out var nativeSlot) == 0) { record = null!; return false; }
-        var slot = checked((int)nativeSlot); record = _payloads[slot]!; _payloads[slot] = null; _free.Push(slot); _count--; return true;
+        var slot = checked((int)nativeSlot); record = _payloads[slot]!; _payloads[slot] = null; return true;
     }
     internal int Leading(uint start, uint end) => checked((int)fk_cache_leading(this, start, end));
     internal InodePageRecord[] Range(uint start, ulong end)
     {
-        var slots = new nuint[_count];
+        var slots = new nuint[Count];
         var count = checked((int)fk_cache_range(this, start, end, slots, (nuint)slots.Length));
-        // Dictionary iteration used payload slot order when scanning a wide range.
-        if (end - start > (ulong)_count) Array.Sort(slots, 0, count);
         var records = new InodePageRecord[count];
         for (var i = 0; i < count; ++i) records[i] = _payloads[checked((int)slots[i])]!;
         return records;
     }
-    internal IEnumerable<InodePageRecord> Values => _payloads.OfType<InodePageRecord>();
+    internal IEnumerable<InodePageRecord> Values => Range(0, (ulong)uint.MaxValue + 1);
     internal IEnumerable<uint> Keys => Values.Select(record => record.PageIndex);
     internal bool ContainsKey(uint page) => fk_cache_find(this, page, out _) != 0;
     internal void EnsureCapacity(int capacity) => _payloads.EnsureCapacity(capacity);
@@ -93,6 +98,8 @@ internal sealed class NativeFilePageCache : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern nint fk_cache_new();
     [DllImport(Lib)] private static extern void fk_cache_drop(nint cache);
     [DllImport(Lib)] private static extern long fk_cache_version(NativeFilePageCache cache, int invalidate);
+    [DllImport(Lib)] private static extern nuint fk_cache_count(NativeFilePageCache cache);
+    [DllImport(Lib)] private static extern nuint fk_cache_candidate(NativeFilePageCache cache);
     [DllImport(Lib)] private static extern int fk_cache_insert(NativeFilePageCache cache, uint page, nuint slot);
     [DllImport(Lib)] private static extern int fk_cache_find(NativeFilePageCache cache, uint page, out nuint slot);
     [DllImport(Lib)] private static extern int fk_cache_remove(NativeFilePageCache cache, uint page, out nuint slot);
