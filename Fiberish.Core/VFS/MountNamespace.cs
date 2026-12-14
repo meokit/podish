@@ -428,7 +428,8 @@ public class MountNamespace
     public void Get()
     {
 #if FIBER_NATIVE_KERNEL
-        lock (_gate) _index.Ref(1);
+        lock (_gate)
+            if (_index.Ref(1) < 0) throw new InvalidOperationException("Mount namespace cannot be retained");
 #else
         Interlocked.Increment(ref _refCount);
 #endif
@@ -437,7 +438,12 @@ public class MountNamespace
     public void Put()
     {
 #if FIBER_NATIVE_KERNEL
-        lock (_gate) { if (_index.Ref(-1) > 0) return; }
+        lock (_gate)
+        {
+            var remaining = _index.Ref(-1);
+            if (remaining < 0) throw new InvalidOperationException("Mount namespace reference underflow");
+            if (remaining > 0) return;
+        }
 #else
         if (Interlocked.Decrement(ref _refCount) > 0) return;
 #endif

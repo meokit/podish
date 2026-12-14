@@ -201,7 +201,7 @@ public class Mount
     public void Get()
     {
 #if FIBER_NATIVE_KERNEL
-        _nativeState.Ref(1);
+        if (_nativeState.Ref(1) < 0) throw new InvalidOperationException("Mount cannot be retained");
 #else
         Interlocked.Increment(ref _refCount);
 #endif
@@ -213,7 +213,9 @@ public class Mount
     public void Put()
     {
 #if FIBER_NATIVE_KERNEL
-        if (_nativeState.Ref(-1) > 0) return;
+        var remaining = _nativeState.Ref(-1);
+        if (remaining < 0) throw new InvalidOperationException("Mount reference underflow");
+        if (remaining > 0) return;
 #else
         if (Interlocked.Decrement(ref _refCount) > 0) return;
 #endif

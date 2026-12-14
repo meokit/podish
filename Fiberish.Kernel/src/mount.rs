@@ -60,7 +60,13 @@ pub extern "C" fn fk_mount_refs(index: &MountIndex) -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn fk_mount_ref(index: &mut MountIndex, delta: i32) -> i32 {
-    index.refs = index.refs.wrapping_add(delta);
+    if index.refs <= 0 || !matches!(delta, -1 | 1) {
+        return -1;
+    }
+    let Some(next) = index.refs.checked_add(delta) else {
+        return -1;
+    };
+    index.refs = next;
     index.refs
 }
 #[no_mangle]
@@ -248,6 +254,54 @@ pub unsafe extern "C" fn fk_mount_bind_plan(
 mod tests {
     use super::*;
     #[test]
+    fn namespace_refs_reject_overflow_underflow_and_resurrection() {
+        let mut index = MountIndex::default();
+        assert_eq!(fk_mount_ref(&mut index, 1), 2);
+        assert_eq!(fk_mount_ref(&mut index, -1), 1);
+        index.refs = i32::MAX;
+        assert_eq!(fk_mount_ref(&mut index, 1), -1);
+        assert_eq!(index.refs, i32::MAX);
+        index.refs = 1;
+        assert_eq!(fk_mount_ref(&mut index, -1), 0);
+        assert_eq!(fk_mount_ref(&mut index, -1), -1);
+        assert_eq!(fk_mount_ref(&mut index, 1), -1);
+        assert_eq!(index.refs, 0);
+    }
+
+    #[test]
+    fn mount_final_reference_is_single_winner() {
+        use std::sync::{atomic::Ordering, Arc, Barrier};
+        let state = Arc::new(MountState::default());
+        let unused = MountState::default();
+        assert_eq!(fk_mount_state_ref(&unused, -1), 0);
+        assert_eq!(fk_mount_state_ref(&unused, -1), -1);
+        assert_eq!(fk_mount_state_ref(&unused, 1), -1);
+        assert_eq!(fk_mount_state_ref(&state, 1), 1);
+        let barrier = Arc::new(Barrier::new(2));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    fk_mount_state_ref(&state, -1)
+                })
+            })
+            .collect();
+        let mut results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        results.sort();
+        assert_eq!(results, [-1, 0]);
+        assert_eq!(fk_mount_state_ref(&state, 1), -1);
+        assert_eq!(fk_mount_state_refs(&state), 0);
+        let fresh = MountState::default();
+        fresh.refs.store(i32::MAX, Ordering::SeqCst);
+        assert_eq!(fk_mount_state_ref(&fresh, 1), -1);
+        assert_eq!(fk_mount_state_refs(&fresh), i32::MAX);
+    }
+    #[test]
     fn registration_transaction_keeps_event_and_identity() {
         let mut index = MountIndex::default();
         assert_eq!(fk_mount_register_prepare(&index, 1, 0, 10, 0, 0, 0), 2);
@@ -357,14 +411,27 @@ pub extern "C" fn fk_mount_state_id(state: &MountState) -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn fk_mount_state_refs(state: &MountState) -> i32 {
-    state.refs.load(std::sync::atomic::Ordering::SeqCst)
+    state.refs.load(std::sync::atomic::Ordering::SeqCst).max(0)
 }
 #[no_mangle]
 pub extern "C" fn fk_mount_state_ref(state: &MountState, delta: i32) -> i32 {
-    state
-        .refs
-        .fetch_add(delta, std::sync::atomic::Ordering::SeqCst)
-        .wrapping_add(delta)
+    use std::sync::atomic::Ordering;
+    let mut old = state.refs.load(Ordering::SeqCst);
+    loop {
+        let next = match delta {
+            1 if (0..i32::MAX).contains(&old) => old + 1,
+            -1 if old > 1 => old - 1,
+            -1 if old == 0 || old == 1 => -1, // also dispose a never-published mount
+            _ => return -1,
+        };
+        match state
+            .refs
+            .compare_exchange_weak(old, next, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => return next.max(0),
+            Err(observed) => old = observed,
+        }
+    }
 }
 #[no_mangle]
 pub extern "C" fn fk_mount_state_flags(state: &MountState) -> u32 {

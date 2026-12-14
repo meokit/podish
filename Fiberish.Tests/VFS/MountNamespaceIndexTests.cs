@@ -8,6 +8,18 @@ public class MountNamespaceIndexTests
 {
 #if FIBER_NATIVE_KERNEL
     [Fact]
+    public void ConcurrentFinalNamespaceReleaseRejectsFurtherReferences()
+    {
+        var ns = new MountNamespace();
+        for (var i = 0; i < 15; i++) ns.Get();
+        Parallel.For(0, 16, _ => ns.Put());
+        Assert.Equal(0, ns.RefCount);
+        Assert.Throws<InvalidOperationException>(ns.Get);
+        Assert.Throws<InvalidOperationException>(ns.Put);
+        Assert.Empty(ns.Mounts);
+    }
+
+    [Fact]
     public void ConcurrentAttachReservesOneMountAndBalancesPins()
     {
         var runtime = new TestRuntimeFactory();
@@ -30,6 +42,9 @@ public class MountNamespaceIndexTests
         Assert.False(first.IsMounted);
         Assert.False(second.IsMounted);
         mount.Put();
+        Assert.Equal(0, mount.RefCount);
+        Assert.Throws<InvalidOperationException>(mount.Get);
+        Assert.Throws<InvalidOperationException>(mount.Put);
         sm.Close();
     }
 #endif
