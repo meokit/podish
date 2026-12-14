@@ -201,6 +201,33 @@ Native 的[复制竞态测试](../Fiberish.Tests/Syscalls/OverlayCopyUpRaceTests
 
 第 14 批在 Chrome 158 上用 AArch64 的 1、2、4 个 vCPU 和 i386 单核各运行一轮，冷文件测试共通过 53 项，其中 12 项是新增的 OverlayFS 场景。测试验证可见性与重试行为，未测量并行吞吐量。
 
+## SilkFS 元数据和持久化
+
+第 15 批保持现有 `/data` 格式、SQLite schema v4、按 inode 命名的外置文件和内联数据表。Native 和 Browser 共用三组 Rust 策略。
+
+- [挂载和目录索引](../Fiberish.Kernel/src/silk_metadata.rs)按父目录和原始名称字节保存 dentry ID。挂载先校验 inode 和目录关系，按父目录优先的顺序恢复目录项，再按需加载文件。无效目录图会在清理孤儿前中止挂载。分配 inode 号时保留 SQLite 的历史最大值。
+- [卷配额](../Fiberish.Kernel/src/silk_payload.rs)按逻辑长度记账，稀疏空洞计费，硬链接只计一次。Rust 决定短写长度、拒绝超限截断，并选择内联或外置存储。转为外置时，先刷新新文件再切换 SQLite 记录。中断后若内联记录仍在，加载 inode 时清除未完成的外置副本。
+- [刷盘状态](../Fiberish.Kernel/src/silk_sync.rs)跟踪脏页和待提交的元数据。完整同步依次写出脏页、刷新映射窗口和外置文件，再提交 inode 元数据。范围同步仍有其他脏页时推迟发布文件大小。OverlayFS 转发底层同步和异步刷盘请求。失败后保留待重试状态。
+
+[SilkFS 适配层](../Fiberish.Core/VFS/SilkFileSystemAdapter.cs)串行使用每卷的 SQLite 会话，按 Rust 给出的链接数在同一事务内变更目录项和计数。删除最后一个名字会保留零链接记录。最后一个运行时引用释放后先删除外置文件，再删除记录。如果页面提前关闭，下一次挂载按零链接记录继续回收。旧版本已经丢失记录的孤立文件不在此清理范围。此机制不扫描整个 OPFS 目录。
+
+[SQLite 驱动](../Fiberish.SilkFS/SilkMetadataStore.cs)仍执行 SQL 和 WAL 事务。C# 继续负责对象保活、目录枚举、扩展属性、文件句柄和实际 I/O。Browser 的异步冷读见[外置文件异步读取](#silkfs-外置文件异步读取)。写入、元数据操作和刷盘仍可能阻塞调度线程，vCPU Worker 暂不能独立提交这些操作。
+
+[恢复测试](../tests/browser/opfs_durability.py)在同一浏览器源上启动四次 [Linux guest](../tests/browser/opfs_durability_guest.c)。`--seed-wwwroot` 仅用于第一次启动，验证旧卷兼容性。省略时四次均使用当前版本。第二次在 `fsync` 返回后保持一个已删除文件打开，直接关闭页面。第三次检查 OPFS 实际文件列表和 16 MiB 配额边界，第四次验证缩小再扩展后的零填充。此测试覆盖页面和 Worker 中断，未模拟设备断电。
+
+```sh
+for n in 1 2 4; do
+  python3 -B tests/browser/opfs_durability.py "$OUT/wwwroot" --arch aarch64 --vcpus "$n" \
+    --seed-wwwroot "$PREVIOUS_OUT/wwwroot" --chromium "$CHROME"
+done
+python3 -B tests/browser/opfs_durability.py "$I386_OUT/wwwroot" --arch i386 --vcpus 1 \
+  --seed-wwwroot "$PREVIOUS_I386_OUT/wwwroot" --chromium "$CHROME"
+```
+
+第 15 批在 Chrome 158 上用第 14 批的发布包首次写卷，AArch64 的 1、2、4 个 vCPU 和 i386 单核均通过四次启动的恢复流程。同一组配置还通过了 4 项 VFS、12 项异步 OPFS 读取和 53 项冷文件场景。
+
+Native 另有 [SQLite 事务中止与硬链接恢复](../Fiberish.Tests/VFS/SilkMetadataRecoveryTests.cs)、[外置文件写入中断](../Fiberish.Tests/VFS/SilkPayloadPolicyTests.cs)、[刷盘错误与重试](../Fiberish.Tests/VFS/SilkSyncTests.cs)和 [OverlayFS 错误传递](../Fiberish.Tests/VFS/OverlayDurabilityTests.cs)测试。
+
 ## Chrome 对照
 
 只和 `main` 对比。按[构建步骤](browser-smp.md#复现)设置 `TC`、`NetstackRustToolchain` 和当前分支的 `OUT`。从本地 `main` 建立独立工作树，使用相同工具链和配置发布。脚本要求两个不同的发布目录。每种负载只编译一次 guest ELF，交替运行两份发布包，校验结果并输出 Chrome 版本、ELF SHA-256、每次耗时和中位数比值。
@@ -230,7 +257,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 15 批，迁移 SilkFS 元数据与文件内容管理策略，保持现有 `/data` 格式并验证异常中断后的恢复。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 16 批，统一文件映射缺页、脏页跟踪和写回，验证截断、解除映射、fork、msync 和最后一次关闭之间的竞态。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。

@@ -33,6 +33,15 @@ holds private chunks in Rust and leaves the original lower file visible.
 The last check before publication uses the current parent, including when
 an ancestor moved while the copy was pending.
 
+[SilkFS](browser-rust-syscalls.md#silkfs-元数据和持久化) shares the
+[mount plan and name index](../Fiberish.Kernel/src/silk_metadata.rs),
+[logical quota and storage choice](../Fiberish.Kernel/src/silk_payload.rs)
+and [flush state](../Fiberish.Kernel/src/silk_sync.rs). The adapter commits
+directory edits and link counts in SQLite before dropping namespace references.
+Zero-link rows survive until payload deletion so a mount can finish cleanup
+after a forced stop. The per-volume session gate still covers SQLite and
+payload mutations. The persistent schema and file layout are unchanged.
+
 Both targets now use the [same path walker and mount state](browser-rust-syscalls.md#共享路径解析与挂载).
 For `fk_inode_mapping` both pass a 64-bit address-space ID, including on
 wasm32. Rebuild the managed and Rust libraries together when switching from

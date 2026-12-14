@@ -33,6 +33,7 @@ completion, VFS drivers and address-space changes.
 | 12 | [Shared file offsets](browser-rust-syscalls.md#共享文件偏移和向量读写) and Rust I/O completion for scalar and vector transfers. AArch64 Workers also handle bounded resident memfd read through dup aliases | The owner handles vectors, writes, lseek, missing grants, busy offsets, faults and driver effects |
 | 13 | [LayerFS](browser-rust-syscalls.md#layerfs-镜像读取) shares Rust path and child indexes across both targets. Browser uses a Rust window cache and coalesces identical async range misses | The scheduler owner polls HTTP streams, manages task subscriptions and publishes results. Image parsing, OCI merging and synchronous boot reads stay in the host adapter |
 | 14 | [OverlayFS](browser-rust-syscalls.md#overlayfs-复制与重命名) shares Rust copy-up staging, whiteout state, marker decoding, rename validation and publication decisions | The owner still calls the upper driver, merges directory entries, rebinds open files and migrates mappings. Async lower reads release the namespace gate |
+| 15 | [SilkFS](browser-rust-syscalls.md#silkfs-元数据和持久化) shares Rust mount validation, orphan recovery plans, raw name indexes, link accounting, quota, payload selection and flush ordering | C# still holds the per-volume session gate, executes SQLite transactions and calls the payload driver. OPFS writes and flushes can block the scheduler owner |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
 the current branch with a separate build of `main`. Keep service profiling off
@@ -69,10 +70,11 @@ completion separate from task scheduling so backends can share the contract.
 Measure direct hits, deferred calls and owner time with service profiling.
 Use only a separate build of `main` for performance comparisons.
 
-Batch 15 targets SilkFS metadata and payload policy. Preserve the existing
-`/data` format. Separate SQLite and OPFS operations from decisions about
-quota, journaling and flush order. Reopen existing volumes and verify
-recovery after interrupted writes before widening worker access.
+Batch 16 targets file-backed mappings. Share the fault, dirty-page and
+writeback decisions across mapped and ordinary file I/O. Exercise truncate,
+unmap, fork, msync and final close with pending reads and failed flushes.
+Keep testing [SilkFS recovery](browser-rust-syscalls.md#silkfs-元数据和持久化)
+against a volume populated by the previous release.
 
 ## Native delivery sequence
 
