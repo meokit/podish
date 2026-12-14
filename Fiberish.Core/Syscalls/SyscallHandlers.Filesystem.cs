@@ -199,10 +199,23 @@ public partial class SyscallManager
         return 0;
     }
 
-    private async ValueTask<int> SysFchdir(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+#if FIBER_NATIVE_KERNEL
+    private ValueTask<int> SysFchdir(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
-        var fd = (int)a1;
-        var f = GetFD(fd);
+        if (!FileIoLease.TryAcquire(this, (int)a1, out var file, out var lease, engine.Owner as FiberTask))
+            return ValueTask.FromResult(-(int)Errno.EBADF);
+        try { return lease.Complete(FchdirPinned(engine, file!), engine.Owner as FiberTask); }
+        finally { lease.Dispose(); }
+    }
+
+    private async ValueTask<int> FchdirPinned(Engine engine, LinuxFile f)
+#else
+    private async ValueTask<int> SysFchdir(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+#endif
+    {
+#if !FIBER_NATIVE_KERNEL
+        var f = GetFD((int)a1);
+#endif
         if (f == null || f.OpenedInode == null) return -(int)Errno.EBADF;
         if (f.OpenedInode.Type != InodeType.Directory) return -(int)Errno.ENOTDIR;
 
@@ -1107,7 +1120,19 @@ public partial class SyscallManager
         return 0;
     }
 
+#if FIBER_NATIVE_KERNEL
+    private ValueTask<int> SysUtimensAt(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+    {
+        var task = engine.Owner as FiberTask;
+        if (!FileIoLease.TryAcquire(this, (int)a1, out var file, out var lease, task))
+            return UtimensAtPinned(engine, a1, a2, a3, a4, a5, a6, null);
+        try { return lease.Complete(UtimensAtPinned(engine, a1, a2, a3, a4, a5, a6, file), task); }
+        finally { lease.Dispose(); }
+    }
+    private async ValueTask<int> UtimensAtPinned(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6, LinuxFile? pinnedFile)
+#else
     private async ValueTask<int> SysUtimensAt(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+#endif
     {
         var dirfd = (int)a1;
         var timesAddr = a3;
@@ -1122,7 +1147,11 @@ public partial class SyscallManager
                 return -(int)Errno.EFAULT;
             if ((flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) != 0)
                 return -(int)Errno.EINVAL;
+#if FIBER_NATIVE_KERNEL
+            var file = pinnedFile;
+#else
             var file = GetFD(dirfd);
+#endif
             if (file == null) return -(int)Errno.EBADF;
             loc = file.LivePath;
         }
@@ -1137,7 +1166,11 @@ public partial class SyscallManager
                     loc = CurrentWorkingDirectory;
                 else
                 {
+#if FIBER_NATIVE_KERNEL
+                    var file = pinnedFile;
+#else
                     var file = GetFD(dirfd);
+#endif
                     if (file == null) return -(int)Errno.EBADF;
                     loc = file.LivePath;
                 }
@@ -1147,7 +1180,11 @@ public partial class SyscallManager
             PathLocation startLoc = default;
             if (dirfd != -100 && !path.IsAbsolute)
             {
+#if FIBER_NATIVE_KERNEL
+                var fdir = pinnedFile;
+#else
                 var fdir = GetFD(dirfd);
+#endif
                 if (fdir == null) return -(int)Errno.EBADF;
                 startLoc = fdir.LivePath;
             }
@@ -1173,7 +1210,11 @@ LocResolvedUtimens32:
             var resolved = ResolveRequestedTimes(loc.Dentry.Inode.ATime, loc.Dentry.Inode.MTime, true);
             if (loc.Dentry.Inode is FuseInode fuse && engine.Owner is FiberTask task)
                 return await fuse.SetTimesAsync(task, resolved.Atime, resolved.Mtime,
+#if FIBER_NATIVE_KERNEL
+                    a2 == 0 ? pinnedFile : null);
+#else
                     a2 == 0 ? GetFD(dirfd) : null);
+#endif
             var rc = loc.Dentry.Inode.UpdateTimes(resolved.Atime, resolved.Mtime, resolved.Ctime);
             if (rc == 0) RaiseAttrib(loc);
             return rc;
@@ -1188,14 +1229,30 @@ LocResolvedUtimens32:
         var mtimeNsec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(4, 4));
 
         return await DoUtimensAtResolveTimes(engine, loc, atimeSec, atimeNsec, mtimeSec, mtimeNsec,
+#if FIBER_NATIVE_KERNEL
+            a2 == 0 ? pinnedFile : null);
+#else
             a2 == 0 ? GetFD(dirfd) : null);
+#endif
     }
 
     /// <summary>
     ///     utimensat_time64 - same as utimensat but with 64-bit timespec
     ///     syscall 412
     /// </summary>
+#if FIBER_NATIVE_KERNEL
+    private ValueTask<int> SysUtimensAtTime64(Engine engine, uint a1, ulong a2, ulong a3, uint a4, uint a5, uint a6)
+    {
+        var task = engine.Owner as FiberTask;
+        if (!FileIoLease.TryAcquire(this, (int)a1, out var file, out var lease, task))
+            return UtimensAtTime64Pinned(engine, a1, a2, a3, a4, a5, a6, null);
+        try { return lease.Complete(UtimensAtTime64Pinned(engine, a1, a2, a3, a4, a5, a6, file), task); }
+        finally { lease.Dispose(); }
+    }
+    private async ValueTask<int> UtimensAtTime64Pinned(Engine engine, uint a1, ulong a2, ulong a3, uint a4, uint a5, uint a6, LinuxFile? pinnedFile)
+#else
     private async ValueTask<int> SysUtimensAtTime64(Engine engine, uint a1, ulong a2, ulong a3, uint a4, uint a5, uint a6)
+#endif
     {
         var dirfd = (int)a1;
         var timesAddr = a3;
@@ -1210,7 +1267,11 @@ LocResolvedUtimens32:
                 return -(int)Errno.EFAULT;
             if ((flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) != 0)
                 return -(int)Errno.EINVAL;
+#if FIBER_NATIVE_KERNEL
+            var file = pinnedFile;
+#else
             var file = GetFD(dirfd);
+#endif
             if (file == null) return -(int)Errno.EBADF;
             loc = file.LivePath;
         }
@@ -1225,7 +1286,11 @@ LocResolvedUtimens32:
                     loc = CurrentWorkingDirectory;
                 else
                 {
+#if FIBER_NATIVE_KERNEL
+                    var file = pinnedFile;
+#else
                     var file = GetFD(dirfd);
+#endif
                     if (file == null) return -(int)Errno.EBADF;
                     loc = file.LivePath;
                 }
@@ -1235,7 +1300,11 @@ LocResolvedUtimens32:
             PathLocation startLoc = default;
             if (dirfd != -100 && !path.IsAbsolute)
             {
+#if FIBER_NATIVE_KERNEL
+                var fdir = pinnedFile;
+#else
                 var fdir = GetFD(dirfd);
+#endif
                 if (fdir == null) return -(int)Errno.EBADF;
                 startLoc = fdir.LivePath;
             }
@@ -1261,7 +1330,11 @@ LocResolvedUtimens64:
             var resolved = ResolveRequestedTimes(loc.Dentry.Inode.ATime, loc.Dentry.Inode.MTime, true);
             if (loc.Dentry.Inode is FuseInode fuse && engine.Owner is FiberTask task)
                 return await fuse.SetTimesAsync(task, resolved.Atime, resolved.Mtime,
+#if FIBER_NATIVE_KERNEL
+                    a2 == 0 ? pinnedFile : null);
+#else
                     a2 == 0 ? GetFD(dirfd) : null);
+#endif
             var rc = loc.Dentry.Inode.UpdateTimes(resolved.Atime, resolved.Mtime, resolved.Ctime);
             if (rc == 0) RaiseAttrib(loc);
             return rc;
@@ -1277,7 +1350,11 @@ LocResolvedUtimens64:
         var mtimeNsec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(8, 8));
 
         return await DoUtimensAtResolveTimes(engine, loc, atimeSec, (int)atimeNsec, mtimeSec, (int)mtimeNsec,
+#if FIBER_NATIVE_KERNEL
+            a2 == 0 ? pinnedFile : null);
+#else
             a2 == 0 ? GetFD(dirfd) : null);
+#endif
     }
 
     private async ValueTask<int> DoUtimensAtResolveTimes(Engine engine, PathLocation loc, long atimeSec, int atimeNsec, long mtimeSec,

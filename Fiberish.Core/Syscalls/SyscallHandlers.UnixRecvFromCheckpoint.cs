@@ -11,6 +11,30 @@ public partial class SyscallManager
         ulong address, ulong addressLength, out ValueTask<int> result)
     {
         result = default;
+#if FIBER_NATIVE_KERNEL
+        if (engine.Owner is not FiberTask task || count == 0 || count > MaximumCheckpointUnixReceive ||
+            ValidateOptionalSockaddrPair(address, addressLength) != 0 ||
+            !FileIoLease.TryAcquire(this, fd, out var file, out var lease, task)) return false;
+        try
+        {
+            if (file!.IsPathOnly || file.OpenedInode is not UnixSocketInode socket ||
+                !socket.CanStartCheckpointReceive || (file.Flags & FileFlags.O_NONBLOCK) != 0 ||
+                !IsSupportedCheckpointRecvFromFlags(socket, flags, address, addressLength)) return false;
+            if (addressLength != 0)
+            {
+                Span<byte> length = stackalloc byte[4];
+                if (!engine.CopyFromUser(addressLength, length) || BinaryPrimitives.ReadInt32LittleEndian(length) < 0)
+                    return false;
+            }
+            var wait = new CheckpointUnixRecvFrom(this, task, file, socket, fd, buffer, count, flags, address, addressLength);
+            _ = lease.DetachFirst();
+            try { if (task.TryWaitFile(wait, out result)) { socket.NotifyCheckpointReceiveBlocked(); return true; } }
+            catch { wait.Dispose(); throw; }
+            wait.Dispose();
+            return false;
+        }
+        finally { lease.Dispose(); }
+#else
         if (engine.Owner is not FiberTask task || count == 0 || count > MaximumCheckpointUnixReceive ||
             ValidateOptionalSockaddrPair(address, addressLength) != 0 ||
             GetFD(fd, task) is not { } file || file.IsPathOnly || file.OpenedInode is not UnixSocketInode socket ||
@@ -28,11 +52,30 @@ public partial class SyscallManager
         catch { wait.Dispose(); throw; }
         wait.Dispose();
         return false;
+#endif
     }
 
     private bool TryBeginCheckpointUnixRead(Engine engine, int fd, ulong buffer, uint count, out ValueTask<int> result)
     {
         result = default;
+#if FIBER_NATIVE_KERNEL
+        if (engine.Owner is not FiberTask task || count == 0 || count > MaximumCheckpointUnixReceive ||
+            !FileIoLease.TryAcquire(this, fd, out var file, out var lease, task)) return false;
+        try
+        {
+            if (file!.IsPathOnly || (file.Flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY ||
+                (file.Flags & FileFlags.O_NONBLOCK) != 0 || file.IoInode is not UnixSocketInode socket ||
+                !ReferenceEquals(file.OpenedInode, socket) || socket.UnixSocketType != System.Net.Sockets.SocketType.Stream ||
+                !socket.CanStartCheckpointReceive) return false;
+            var wait = new CheckpointUnixRecvFrom(this, task, file, socket, fd, buffer, count, 0, 0, 0, isRead: true);
+            _ = lease.DetachFirst();
+            try { if (task.TryWaitFile(wait, out result)) { socket.NotifyCheckpointReceiveBlocked(); return true; } }
+            catch { wait.Dispose(); throw; }
+            wait.Dispose();
+            return false;
+        }
+        finally { lease.Dispose(); }
+#else
         if (engine.Owner is not FiberTask task || count == 0 || count > MaximumCheckpointUnixReceive ||
             GetFD(fd, task) is not { } file || file.IsPathOnly ||
             (file.Flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY || (file.Flags & FileFlags.O_NONBLOCK) != 0 ||
@@ -44,11 +87,40 @@ public partial class SyscallManager
         catch { wait.Dispose(); throw; }
         wait.Dispose();
         return false;
+#endif
     }
 
     internal static ICheckpointFileWait RestoreUnixRecvFrom(FiberTask task, CheckpointWait wait)
     {
         var isRead = wait.Kind == "unix-read";
+#if FIBER_NATIVE_KERNEL
+        if ((!isRead && wait.Kind != "unix-recvfrom") || wait.FileTimed || wait.FileDescriptor < 0 || wait.Ordinal < 0 ||
+            wait.Bitset == 0 || wait.Bitset > MaximumCheckpointUnixReceive || wait.FileData is not { Length: 24 } data ||
+            !FileIoLease.TryAcquire(task.Process.Syscalls, wait.FileDescriptor, out var file, out var lease, task))
+            throw new InvalidDataException("Invalid Unix recvfrom wait.");
+        try
+        {
+            if (file!.IsPathOnly || file.OpenedInode is not UnixSocketInode socket || !socket.CanStartCheckpointReceive ||
+                socket.CheckpointReceiveWaiterCount != wait.Ordinal)
+                throw new InvalidDataException("Invalid Unix recvfrom wait.");
+            socket.ValidateCheckpointReceiveQueue();
+            var flags = BinaryPrimitives.ReadInt32LittleEndian(data);
+            var address = BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(4));
+            var addressLength = BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(12));
+            if (BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(20)) != 1 ||
+                ValidateOptionalSockaddrPair(address, addressLength) != 0 || (file.Flags & FileFlags.O_NONBLOCK) != 0 ||
+                !IsSupportedCheckpointRecvFromFlags(socket, flags, address, addressLength) ||
+                (isRead && (flags != 0 || address != 0 || addressLength != 0 ||
+                            socket.UnixSocketType != System.Net.Sockets.SocketType.Stream ||
+                            !ReferenceEquals(file.IoInode, socket) || (file.Flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY)))
+                throw new InvalidDataException("Invalid Unix receive arguments.");
+            var result = new CheckpointUnixRecvFrom(task.Process.Syscalls, task, file, socket, wait.FileDescriptor,
+                wait.FileArgument, wait.Bitset, flags, address, addressLength, isRead);
+            _ = lease.DetachFirst();
+            return result;
+        }
+        finally { lease.Dispose(); }
+#else
         if ((!isRead && wait.Kind != "unix-recvfrom") || wait.FileTimed || wait.FileDescriptor < 0 || wait.Ordinal < 0 ||
             wait.Bitset == 0 || wait.Bitset > MaximumCheckpointUnixReceive || wait.FileData is not { Length: 24 } data ||
             task.Process.Syscalls.GetFD(wait.FileDescriptor, task) is not { } file || file.IsPathOnly ||
@@ -68,6 +140,7 @@ public partial class SyscallManager
             throw new InvalidDataException("Invalid Unix receive arguments.");
         return new CheckpointUnixRecvFrom(task.Process.Syscalls, task, file, socket, wait.FileDescriptor,
             wait.FileArgument, wait.Bitset, flags, address, addressLength, isRead);
+#endif
     }
 
     private static bool IsSupportedCheckpointRecvFromFlags(UnixSocketInode socket, int flags, ulong address, ulong addressLength) =>
@@ -92,7 +165,9 @@ public partial class SyscallManager
         {
             _manager = manager; _task = task; _file = file; _socket = socket; _fd = fd; _bufferAddress = buffer;
             _flags = flags; _address = address; _addressLength = addressLength; _isRead = isRead; _count = count; _buffer = isRead ? [] : new byte[checked((int)count)];
+#if !FIBER_NATIVE_KERNEL
             file.Get();
+#endif
         }
         public CheckpointWait Capture()
         {

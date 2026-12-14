@@ -12,6 +12,101 @@ namespace Fiberish.Tests.VFS;
 
 public class FuseRegressionTests
 {
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void FchdirKeepsOriginalDescriptionWhenFdIsReusedDuringFuseRefresh()
+    {
+        using var env = new SyscallTestEnv();
+        var (conn, devFile, _) = MountMockFuse(env);
+        var fd = -1;
+        LinuxFile? original = null;
+        var closeDuringRefresh = false;
+        (int, byte[]) Respond(FuseOp op, ulong node, byte[] body)
+        {
+            if (op == FuseOp.Lookup && node == 1 && body.AsSpan().StartsWith("sub\0"u8))
+                return (0, MakeEntryOut(3, MakeAttr(300, 0, 0x41ED, 2)));
+            if (op is FuseOp.Opendir or FuseOp.Open) return (0, MakeOpenOut(22));
+            if (op == FuseOp.Getattr)
+            {
+                if (node == 3 && closeDuringRefresh)
+                {
+                    closeDuringRefresh = false;
+                    env.Sm.FreeFD(fd);
+                    Assert.False(original!.IsClosed);
+                    devFile.Get();
+                    Assert.Equal(fd, env.Sm.AllocFD(devFile));
+                }
+                return (0, MakeAttrOut(MakeAttr(node == 3 ? 300ul : 1ul, 0, 0x41ED, 2)));
+            }
+            return (-(int)Errno.ENOENT, []);
+        }
+
+        env.PutString(PathAddr, "/mnt/sub");
+        fd = RunWithFuseDaemon(env, conn, devFile,
+            () => DispatchQueryAsync(env, X86SyscallNumbers.open, PathAddr,
+                (uint)(FileFlags.O_RDONLY | FileFlags.O_DIRECTORY), 0), Respond);
+        Assert.True(fd >= 0);
+        original = env.Sm.GetFD(fd)!;
+        closeDuringRefresh = true;
+        var result = RunWithFuseDaemon(env, conn, devFile,
+            () => (ValueTask<int>)typeof(SyscallManager)
+                .GetMethod("SysFchdir", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .Invoke(env.Sm, [env.Engine, (uint)fd, 0u, 0u, 0u, 0u, 0u])!, Respond);
+        Assert.Equal(0, result);
+        Assert.True(original.IsClosed);
+        Assert.Equal("/mnt/sub", env.Sm.GetAbsolutePath(env.Sm.CurrentWorkingDirectory));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UtimensKeepsOriginalDescriptionAcrossFuseSetattr(bool time64)
+    {
+        using var env = new SyscallTestEnv();
+        var (conn, devFile, _) = MountMockFuse(env);
+        var fd = -1;
+        LinuxFile? original = null;
+        var closeDuringSetattr = false;
+        (int, byte[]) Respond(FuseOp op, ulong node, byte[] body)
+        {
+            if (op == FuseOp.Lookup && node == 1 && body.AsSpan().StartsWith("file\0"u8))
+                return (0, MakeEntryOut(2, MakeAttr(200, 0, 0x81A4)));
+            if (op == FuseOp.Open) return (0, MakeOpenOut(11));
+            if (op == FuseOp.Getattr)
+                return (0, MakeAttrOut(MakeAttr(node == 2 ? 200ul : 1ul, 0, node == 2 ? 0x81A4u : 0x41EDu)));
+            if (op == FuseOp.Setattr)
+            {
+                Assert.True((BinaryPrimitives.ReadUInt32LittleEndian(body) & 64) != 0);
+                Assert.Equal(11ul, BinaryPrimitives.ReadUInt64LittleEndian(body.AsSpan(8)));
+                if (closeDuringSetattr)
+                {
+                    closeDuringSetattr = false;
+                    env.Sm.FreeFD(fd);
+                    Assert.False(original!.IsClosed);
+                    devFile.Get();
+                    Assert.Equal(fd, env.Sm.AllocFD(devFile));
+                }
+                return (0, MakeAttrOut(MakeAttr(200, 0, 0x81A4)));
+            }
+            return (-(int)Errno.ENOENT, []);
+        }
+        env.PutString(PathAddr, "/mnt/file");
+        fd = RunWithFuseDaemon(env, conn, devFile,
+            () => DispatchQueryAsync(env, X86SyscallNumbers.open, PathAddr, (uint)FileFlags.O_RDONLY, 0), Respond);
+        Assert.True(fd >= 0);
+        original = env.Sm.GetFD(fd)!;
+        closeDuringSetattr = true;
+        var method = typeof(SyscallManager).GetMethod(time64 ? "SysUtimensAtTime64" : "SysUtimensAt",
+            BindingFlags.NonPublic | BindingFlags.Instance)!;
+        object[] args = time64
+            ? [env.Engine, (uint)fd, 0ul, 0ul, 0u, 0u, 0u]
+            : [env.Engine, (uint)fd, 0u, 0u, 0u, 0u, 0u];
+        var result = RunWithFuseDaemon(env, conn, devFile,
+            () => (ValueTask<int>)method.Invoke(env.Sm, args)!, Respond);
+        Assert.Equal(0, result);
+        Assert.True(original.IsClosed);
+    }
+#endif
     private const uint ReadBufAddr = 0x10000;
     private const uint WriteBufAddr = 0x11000;
     private const uint PathAddr = 0x12000;

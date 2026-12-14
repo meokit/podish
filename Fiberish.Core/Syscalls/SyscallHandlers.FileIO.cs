@@ -1246,6 +1246,35 @@ public partial class SyscallManager
     internal ValueTask<int> SysRead(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
     {
         if (TryBeginCheckpointUnixRead(engine, (int)a1, a2, a3, out var unixRead)) return unixRead;
+#if FIBER_NATIVE_KERNEL
+        if (engine.Owner is FiberTask task && a3 > 0 &&
+            FileIoLease.TryAcquire(this, (int)a1, out var pinned, out var lease, task))
+        {
+            try
+            {
+                if (!pinned!.IsPathOnly && (pinned.Flags & FileFlags.O_ACCMODE) != FileFlags.O_WRONLY &&
+                    (pinned.Flags & FileFlags.O_NONBLOCK) == 0)
+                {
+                    ICheckpointDeferredFileWait? wait = pinned.IoInode switch
+                    {
+                        InotifyInode inotify when inotify.CanStartCheckpointRead =>
+                            new CheckpointInotifyRead(task, pinned, inotify, (int)a1, a2, a3),
+                        PipeInode pipe when pipe.CanStartCheckpointRead && engine.GetPhysicalAddressSafe(a2, true) != IntPtr.Zero =>
+                            new CheckpointPipeRead(task, pinned, pipe, (int)a1, a2, a3),
+                        _ => null
+                    };
+                    if (wait != null)
+                    {
+                        _ = lease.DetachFirst();
+                        try { if (task.TryWaitFile(wait, out var pending)) return pending; }
+                        catch { ((IDisposable)wait).Dispose(); throw; }
+                        ((IDisposable)wait).Dispose();
+                    }
+                }
+            }
+            finally { lease.Dispose(); }
+        }
+#else
         if (engine.Owner is FiberTask inotifyTask && a3 > 0 &&
             GetFD((int)a1, inotifyTask) is { } inotifyFile && !inotifyFile.IsPathOnly &&
             (inotifyFile.Flags & FileFlags.O_ACCMODE) != FileFlags.O_WRONLY &&
@@ -1271,6 +1300,7 @@ public partial class SyscallManager
             catch { wait.Dispose(); throw; }
             wait.Dispose();
         }
+#endif
         return SysReadLegacy(engine, a1, a2, a3);
     }
 

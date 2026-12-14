@@ -8,6 +8,24 @@ public partial class SyscallManager
 {
     internal static ICheckpointFileWait RestoreInotifyRead(FiberTask task, CheckpointWait wait)
     {
+#if FIBER_NATIVE_KERNEL
+        if (wait.Kind != "inotify-read" || wait.FileTimed || wait.FileDescriptor < 0 || wait.Bitset == 0 ||
+            wait.Ordinal < 0 || wait.FileData != null ||
+            !FileIoLease.TryAcquire(task.Process.Syscalls, wait.FileDescriptor, out var file, out var lease, task))
+            throw new InvalidDataException("Invalid inotify read wait.");
+        try
+        {
+            if (file!.IsPathOnly || (file.Flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY ||
+                (file.Flags & FileFlags.O_NONBLOCK) != 0 || file.IoInode is not InotifyInode inotify ||
+                !inotify.CanStartCheckpointRead || inotify.CheckpointReadWaiterCount != wait.Ordinal)
+                throw new InvalidDataException("Invalid inotify read wait.");
+            inotify.ValidateCheckpointReadQueue();
+            var result = new CheckpointInotifyRead(task, file, inotify, wait.FileDescriptor, wait.FileArgument, wait.Bitset);
+            _ = lease.DetachFirst();
+            return result;
+        }
+        finally { lease.Dispose(); }
+#else
         if (wait.Kind != "inotify-read" || wait.FileTimed || wait.FileDescriptor < 0 || wait.Bitset == 0 ||
             wait.Ordinal < 0 ||
             wait.FileData != null || task.Process.Syscalls.GetFD(wait.FileDescriptor, task) is not { } file ||
@@ -17,6 +35,7 @@ public partial class SyscallManager
             throw new InvalidDataException("Invalid inotify read wait.");
         inotify.ValidateCheckpointReadQueue();
         return new CheckpointInotifyRead(task, file, inotify, wait.FileDescriptor, wait.FileArgument, wait.Bitset);
+#endif
     }
 
     private sealed class CheckpointInotifyRead : ICheckpointDeferredFileWait, IDisposable
@@ -31,7 +50,9 @@ public partial class SyscallManager
         internal CheckpointInotifyRead(FiberTask task, LinuxFile file, InotifyInode pipe, int fd, ulong address, uint count)
         {
             _task = task; _file = file; _inotify = pipe; _fd = fd; _address = address; _count = count;
+#if !FIBER_NATIVE_KERNEL
             file.Get();
+#endif
         }
         public CheckpointWait Capture()
         {

@@ -645,6 +645,42 @@ public sealed class WaitCheckpointIntegrationTests
         Assert.Equal(originalMask, System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(savedMask));
     }
 
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void PipeReadKeepsOriginalFileAcrossDescriptorReuse()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler();
+        var task = StartGuest(runtime, scheduler);
+        MapAnonymous(runtime, Data, Protection.Read | Protection.Write);
+        var pipe = new PipeInode(scheduler) { SuperBlock = runtime.Syscalls.MemfdSuperBlock };
+        var reader = new LinuxFile(new Dentry(FsName.FromString("r"), pipe, null, pipe.SuperBlock),
+            FileFlags.O_RDONLY, runtime.Syscalls.AnonMount);
+        var writer = new LinuxFile(new Dentry(FsName.FromString("w"), pipe, null, pipe.SuperBlock),
+            FileFlags.O_WRONLY, runtime.Syscalls.AnonMount);
+        var readFd = runtime.Syscalls.AllocFD(reader);
+        runtime.Syscalls.AllocFD(writer);
+        task.CPU.InstructionPointer = Code;
+        task.CPU.WriteArmRegister(8, 63);
+        task.CPU.WriteArmRegister(0, (ulong)readFd);
+        task.CPU.WriteArmRegister(1, Data);
+        task.CPU.WriteArmRegister(2, 1);
+        RunUntil(scheduler, () => Parked(task));
+
+        runtime.Syscalls.FreeFD(readFd);
+        Assert.False(reader.IsClosed);
+        writer.Get();
+        Assert.Equal(readFd, runtime.Syscalls.AllocFD(writer));
+        Assert.Equal(1, writer.IoInode!.WriteFromHost(task, writer, [42], 0));
+        RunUntil(scheduler, () => task.PendingSyscall == null);
+        Assert.Equal(1UL, task.CPU.ReturnValue);
+        Span<byte> value = stackalloc byte[1];
+        Assert.True(task.CPU.CopyFromUser(Data, value));
+        Assert.Equal(42, value[0]);
+        Assert.True(reader.IsClosed);
+    }
+
+#endif
     [Fact]
     public void PipeReadsRestoreWakeOrderDataAndWriterCloseEof()
     {
