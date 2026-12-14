@@ -2,7 +2,6 @@
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.Syscalls;
-using Fiberish.Syscalls;
 
 namespace Fiberish.VFS;
 
