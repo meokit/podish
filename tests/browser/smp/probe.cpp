@@ -303,6 +303,56 @@ void TestPairAliases() {
     X86_DestroyRun(run);
 }
 
+void TestWorkerSyscalls() {
+    alignas(4096) std::array<uint32_t, 1024> code{
+        0xd4000001, // svc #0
+        0xd4000001, // svc #0
+        0xd4000001, // svc #0
+    };
+    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* stop = AArch64_CreateRoundStop();
+    assert(pool && stop);
+    BrowserSmpSlice slices[2]{};
+    int tid = 100;
+    for (auto& lane : slices) {
+        lane.state = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+        assert(lane.state);
+        AArch64_Reset(lane.state);
+        assert(AArch64_MemMapHostPage(lane.state, Code, code.data(), 5));
+        AArch64_RegWrite(lane.state, 32, Code);
+        AArch64_RegWrite(lane.state, 8, 178); // gettid
+        lane.kernel.enabled = 1;
+        lane.kernel.tid = ++tid;
+    }
+    // Both lanes must run all SVCs up to the budget without requesting a join.
+    AArch64_BeginBudgetRound(stop, 0);
+    assert(AArch64_RunBrowserRound(pool, slices, 2, 3, 0, stop));
+    for (auto& lane : slices) {
+        assert(!lane.service && lane.kernel.identities == 3 && !lane.kernel.fallbacks);
+        assert(AArch64_RegRead(lane.state, 0) == uint64_t(lane.kernel.tid));
+        assert(AArch64_RegRead(lane.state, 32) == Code + 12 && lane.kernel.last_pc == Code + 12);
+    }
+    // Reuse the pthread with a new snapshot. Unsupported and disabled SVCs
+    // must preserve the original arguments, clear old results and advance PC once.
+    X86_Destroy(slices[0].state);
+    slices[0] = {};
+    auto& lane = slices[1];
+    for (unsigned enabled : {1u, 0u}) {
+        lane.kernel.enabled = enabled;
+        AArch64_RegWrite(lane.state, 32, Code);
+        AArch64_RegWrite(lane.state, 0, Data + 1);
+        AArch64_RegWrite(lane.state, 8, enabled ? 93 : 178);
+        AArch64_BeginBudgetRound(stop, 0);
+        assert(AArch64_RunBrowserRound(pool, slices, 2, 3, 0, stop));
+        assert(lane.service == 1 && lane.kernel.fallbacks == enabled);
+        assert(!lane.kernel.identities && !lane.kernel.last_pc);
+        assert(AArch64_RegRead(lane.state, 0) == Data + 1 && AArch64_RegRead(lane.state, 32) == Code + 4);
+    }
+    X86_Destroy(lane.state);
+    AArch64_DestroyBrowserPool(pool);
+    AArch64_DestroyRoundStop(stop);
+}
+
 void TestWorkerExits() {
     alignas(4096) std::array<uint32_t, 1024> code{
         0xd4000001, // svc #0
@@ -527,6 +577,7 @@ void Measure(bool memory) {
 int RunArmMemoryTests(int argc, char** argv);
 extern "C" int SmpProbe() {
     assert(RunArmMemoryTests(0, nullptr) == 0);
+    TestWorkerSyscalls();
     TestWorkerExits();
     TestPairAliases();
 #else

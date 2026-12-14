@@ -22,6 +22,7 @@
   <ItemGroup>
     <NativeFileReference Include="../build/libsmp_probe.a"/>
     <NativeFileReference Include="../build/libfibercpu.a"/>
+    <NativeFileReference Include="../rust/wasm32-unknown-emscripten/release/libfiberish_netstack.a"/>
     <DirectPInvoke Include="smp_probe"/>
     <WasmOptConfigurationFlags Include="--enable-tail-call"/>
   </ItemGroup>

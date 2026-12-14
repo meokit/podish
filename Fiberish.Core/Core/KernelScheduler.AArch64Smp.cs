@@ -761,12 +761,12 @@ public partial class KernelScheduler
         }
 
 #if PODISH_BROWSER_SYNC
-        public void FinishBrowserSlice(int service, uint elapsedUs)
+        public void FinishBrowserSlice(in AArch64Native.BrowserSlice result)
         {
             if (Task == null) return;
             HostThreadId = lane + 1;
-            ElapsedTicks = (long)elapsedUs * Stopwatch.Frequency / 1_000_000;
-            Task.CPU.SetBrowserService(service);
+            ElapsedTicks = (long)result.ElapsedUs * Stopwatch.Frequency / 1_000_000;
+            Task.CPU.SetBrowserService(result.Service, result.Kernel);
         }
 #else
         public void Execute()

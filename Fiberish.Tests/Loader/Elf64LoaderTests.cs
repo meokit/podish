@@ -646,6 +646,50 @@ public class Elf64LoaderTests
 
 #if FIBER_NATIVE_KERNEL
     [Fact]
+    public void BrowserRoundBorrowsOnlyEligibleTaskIdentity()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        WriteProgram(runtime, [0xd2800540, 0xd2800ba8, 0xd4000001]);
+        var task = Start(runtime, scheduler);
+        var cpu = task.CPU;
+        var manager = task.Process.Syscalls;
+        task.Status = FiberTaskStatus.Running;
+        var snapshot = cpu.PrepareBrowserKernel(task);
+        Assert.Equal(1u, snapshot.Enabled);
+        Assert.Equal(task.TID, snapshot.Tid);
+        Assert.Equal(task.Process.TGID, snapshot.Tgid);
+        Assert.Equal(task.Process.PPID, snapshot.Ppid);
+        Assert.Equal(task.Process.UID, snapshot.Uid);
+        Assert.Equal(task.Process.EUID, snapshot.Euid);
+        Assert.Equal(task.Process.GID, snapshot.Gid);
+        Assert.Equal(task.Process.EGID, snapshot.Egid);
+        snapshot.Identities = 2;
+        snapshot.LastPc = 0x1_0000_0104;
+        cpu.SetBrowserService(0, snapshot);
+        Assert.Equal(0x1_0000_0100UL, task.SyscallEip);
+        Assert.False(cpu.CompleteDeferredGuestService());
+
+        manager.Strace = true;
+        Assert.Equal(0u, cpu.PrepareBrowserKernel(task).Enabled);
+        manager.Strace = false;
+        manager.ParallelSyscallDispatching = (_, _) => { };
+        Assert.Equal(0u, cpu.PrepareBrowserKernel(task).Enabled);
+        manager.ParallelSyscallDispatching = null;
+        var handler = cpu.InterruptHandler;
+        cpu.InterruptHandler = (_, _) => true;
+        Assert.Equal(0u, cpu.PrepareBrowserKernel(task).Enabled);
+        cpu.InterruptHandler = handler;
+        task.Status = FiberTaskStatus.Waiting;
+        Assert.Equal(0u, cpu.PrepareBrowserKernel(task).Enabled);
+        task.Status = FiberTaskStatus.Running;
+        task.SeccompFilters = Fiberish.Auth.Permission.SeccompFilter.Verify(
+            [6, 0, 0, 0, 0, 0, 0xff, 0x7f], null);
+        Assert.NotNull(task.SeccompFilters);
+        Assert.Equal(0u, cpu.PrepareBrowserKernel(task).Enabled);
+    }
+
+    [Fact]
     public void ReversibleProtectionEditInvalidatesPreparedDemandZeroPage()
     {
         using var runtime = CreateRuntime();

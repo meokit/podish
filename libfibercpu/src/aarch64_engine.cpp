@@ -546,6 +546,13 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                 cpu.ClearExclusive();
 #if FIBERCPU_BROWSER_SMP
                 if (browser_lane) {
+                    auto& context = browser_lane->slice->kernel;
+                    uint64_t value = 0;
+                    if (context.enabled &&
+                        fk_browser_svc(&context, cpu.pc, cpu.x.data(), &value) == ARM_KERNEL_RETURN) {
+                        cpu.x[0] = value;
+                        break;  // Continue through the normal budget, IRQ and stop checks.
+                    }
                     BrowserDefer(1);
                     engine.status = EmuStatus::Yield;
                     break;

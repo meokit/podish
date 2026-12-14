@@ -14,6 +14,8 @@ public partial class KernelScheduler
         private readonly KernelScheduler _scheduler;
         private nint _pool;
         private readonly bool _profile = Environment.GetEnvironmentVariable("PODISH_BROWSER_SMP_PROFILE") == "1";
+        private readonly bool _direct = Environment.GetEnvironmentVariable("PODISH_BROWSER_RUST_SVC") != "0";
+        private long _identities, _fallbacks;
         private int _reportedJit, _reportedPeer;
         private long _installs, _reuses, _localReuses, _evictions, _repeated, _migrations;
 
@@ -42,6 +44,9 @@ public partial class KernelScheduler
 
         public GuestVirtualCpus(KernelScheduler scheduler, int count)
         {
+            if (System.Runtime.CompilerServices.Unsafe.SizeOf<AArch64Native.BrowserSlice>() !=
+                32 + AArch64Native.BrowserKernel.AbiSize)
+                throw new InvalidOperationException("Unexpected Browser vCPU slice layout.");
             _scheduler = scheduler;
             Slices = new GuestSlice[count];
             Staged = new (FiberTask, bool)[count];
@@ -60,7 +65,7 @@ public partial class KernelScheduler
                 // Ptrace must observe each instruction through the normal owner step.
                 work[i] = task == null || slice.Stepping || task.Ptrace != null
                     ? new() { Service = 2 }
-                    : new() { State = task.CPU.State };
+                    : new() { State = task.CPU.State, Kernel = _direct ? task.CPU.PrepareBrowserKernel(task) : default };
             }
             // Amortize the Worker barrier on hot JIT loops. Stop earlier for
             // host IRQs, deferred services or two milliseconds of guest work.
@@ -80,7 +85,12 @@ public partial class KernelScheduler
             {
                 longestUs = Math.Max(longestUs, work[i].ElapsedUs);
                 deferred |= Slices[i].Task != null && work[i].Service != 0;
-                Slices[i].FinishBrowserSlice(work[i].Service, work[i].ElapsedUs);
+                Slices[i].FinishBrowserSlice(work[i]);
+                if (_profile)
+                {
+                    _identities += work[i].Kernel.Identities;
+                    if (work[i].Service == 1) ++_fallbacks;
+                }
                 if (!_profile || work[i].JitInstalls == 0) continue;
                 _installs += work[i].JitInstalls;
                 _reuses += work[i].JitPeerReuses;
@@ -114,7 +124,8 @@ public partial class KernelScheduler
             {
                 Console.WriteLine($"[browser-smp] adaptive_backoff={(_adaptive ? 1 : 0)} rounds={_rounds} short_services={_shortServices}");
                 Console.WriteLine($"[browser-smp] repeated={_repeated} migrations={_migrations} " +
-                                  $"compiles={_installs - _reuses - _localReuses} peer_reuses={_reuses} local_reuses={_localReuses} evictions={_evictions} solo_dispatches={_soloDispatches}");
+                                  $"compiles={_installs - _reuses - _localReuses} peer_reuses={_reuses} local_reuses={_localReuses} evictions={_evictions} solo_dispatches={_soloDispatches} " +
+                                  $"rust_identity={_identities} svc_deferred={_fallbacks}");
             }
         }
     }

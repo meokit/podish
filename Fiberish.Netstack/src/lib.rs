@@ -2313,5 +2313,4 @@ mod tunnel_ping_tests {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use fiberish_kernel as kernel;

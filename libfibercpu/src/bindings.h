@@ -164,7 +164,11 @@ typedef struct BrowserSmpSlice {
     uint32_t jit_peer_reuses;
     uint32_t jit_evictions;
     uint32_t jit_local_reuses;
+    BrowserKernel kernel;
 } BrowserSmpSlice;
+#ifdef __cplusplus
+static_assert(offsetof(BrowserSmpSlice, kernel) == 32);
+#endif
 typedef struct BrowserSmpPool BrowserSmpPool;
 BrowserSmpPool* AArch64_CreateBrowserPool(int lanes);
 void AArch64_DestroyBrowserPool(BrowserSmpPool* pool);

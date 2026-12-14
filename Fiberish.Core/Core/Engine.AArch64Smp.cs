@@ -262,11 +262,27 @@ public partial class Engine
         }
     }
 
-#if PODISH_BROWSER_SYNC
-    // Only the owner enters managed code, after the native pool has joined.
-    internal void SetBrowserService(int service)
+    // The scheduler owns all mutations of these fields until the pool joins.
+    // The worker borrows only values, never an engine callback or managed reference.
+    internal AArch64Native.BrowserKernel PrepareBrowserKernel(FiberTask task)
     {
-        _completedParallelSyscall = false;
+        if (!IsAArch64 || !ReferenceEquals(Owner, task) || !ReferenceEquals(task.CPU, this) ||
+            _taskInterruptHandler == null || !ReferenceEquals(InterruptHandler, _taskInterruptHandler) ||
+            task.Exited || !task.Process.Syscalls.CanEnterNativeKernel(task, localResume: false))
+            return default;
+        var process = task.Process;
+        return new()
+        {
+            Enabled = 1, Tgid = process.TGID, Ppid = process.PPID, Tid = task.TID,
+            Uid = process.UID, Euid = process.EUID, Gid = process.GID, Egid = process.EGID
+        };
+    }
+
+    // A later deferred SVC overwrites SyscallEip in HandleSyscall as usual.
+    internal void SetBrowserService(int service, in AArch64Native.BrowserKernel kernel)
+    {
+        _completedParallelSyscall = kernel.Identities != 0;
+        if (_completedParallelSyscall && Owner is FiberTask task) task.SyscallEip = kernel.LastPc - 4;
         _deferredGuestService = service switch
         {
             0 => GuestService.None,
@@ -276,7 +292,6 @@ public partial class Engine
         };
         _deferredInterruptVector = 0x80;
     }
-#endif
 
     private bool TryCompleteParallelInterrupt(uint vector)
     {

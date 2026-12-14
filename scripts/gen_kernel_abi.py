@@ -148,7 +148,7 @@ namespace Fiberish.Cpu.Native;
 internal static unsafe partial class AArch64Native
 {
 '''
-    header = BANNER + '#pragma once\n#include <stdint.h>\n#include <stddef.h>\n'
+    header = BANNER + '#pragma once\n#include <stddef.h>\n#include <stdint.h>\n'
     for source, name, target in [('vcpu', 'Round', 'KernelRound'), ('browser', 'BrowserKernel', 'BrowserKernel')]:
         text = (SRC / (source + '.rs')).read_text(encoding='utf8')
         body = re.search(r'#\[repr\(C\)\]\s*(?:#\[derive\(.*?\)\]\s*)?pub struct ' + name + r' \{([^}]*)\}', text)[1]

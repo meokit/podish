@@ -97,6 +97,7 @@
     </PropertyGroup>
     <ItemGroup>
         <NetstackWasmSource Include="../Fiberish.Netstack/Cargo.toml;../Fiberish.Netstack/Cargo.lock;../Fiberish.Netstack/src/**/*.rs;../Fiberish.Netstack/vendor/boringtun/Cargo.toml;../Fiberish.Netstack/vendor/boringtun/src/**/*.rs"/>
+        <NetstackWasmSource Include="../Fiberish.Kernel/Cargo.toml;../Fiberish.Kernel/src/**/*.rs"/>
         <NativeFileReference Include="$(NetstackWasmArchive)"/>
         <DirectPInvoke Include="fiberish_netstack"/>
     </ItemGroup>

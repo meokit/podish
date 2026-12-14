@@ -40,6 +40,10 @@ def build(work, tc, jobs, android_boot_cache=False):
         "-DFIBERCPU_GUEST_I386=OFF", "-DFIBERCPU_AARCH64_SMP=ON", "-DFIBERCPU_BAKING_PRESET=1.5m",
         "-DFIBERCPU_ENABLE_AARCH64_WASM_JIT=ON", "-DFIBERCPU_TEST_BROWSER_SMP=ON", *extra, cwd=work, env=env)
     run("cmake", "--build", out, "--parallel", jobs, "--target", "smp_probe", cwd=work, env=env)
+    run(sys.executable, REPO / "Podish.Browser/scripts/build_netstack_wasm.py",
+        "--manifest", REPO / "Fiberish.Netstack/Cargo.toml", "--target-dir", work / "rust",
+        "--emscripten-sdk", tc.emsdk, "--node", tc.node, "--cache", cache, "--browser-tailnet",
+        cwd=work, env=env)
 
     app = work / "app"
     app.mkdir()

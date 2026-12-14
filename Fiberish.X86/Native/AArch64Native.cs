@@ -43,6 +43,7 @@ internal static unsafe partial class AArch64Native
         public uint JitPeerReuses;
         public uint JitEvictions;
         public uint JitLocalReuses;
+        internal BrowserKernel Kernel;
     }
 
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_CreateBrowserPool")]

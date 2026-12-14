@@ -51,6 +51,15 @@ void BrowserDefer(int service) {
     GuestSmp_RequestServiceStop(browser_lane->stop);
 }
 
+// Rust checks the owner's writable-page grant before calling. Only borrow
+// the disjoint state field here, as Rust still holds &mut BrowserKernel.
+// The MMU validates all permissions before storing and ArmSharedStore takes
+// the same pair locks as guest accesses to promoted Wasm backing pages.
+extern "C" int32_t fk_browser_write(uint64_t address, const uint8_t* data, size_t size) {
+    if (!browser_lane || !browser_lane->slice) return 0;
+    return AArch64_TryWriteGuestMemoryNoFault(browser_lane->slice->state, address, data, size);
+}
+
 bool BrowserLane::Expired() const { return max_us && emscripten_get_now() >= deadline; }
 
 void BrowserLane::Execute() {
@@ -397,7 +406,11 @@ int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int c
             return 0;
         for (int j = 0; j < i; ++j)
             if (state == slices[j].state) return 0;
-        slices[i] = {state, 0, 0, 0, 0, 0, 0};
+        // The scheduler lent this lane an identity snapshot for the round.
+        // Preserve its inputs even when reusing the result buffer.
+        auto kernel = slices[i].kernel;
+        kernel.last_pc = kernel.identities = kernel.fallbacks = 0;
+        slices[i] = {state, 0, 0, 0, 0, 0, 0, kernel};
         AArch64_PrepareParallelCodeCache(state, pool->started, 0);
     }
     for (int i = 0; i < count; ++i) {
@@ -418,6 +431,7 @@ int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int c
     // Publish promotions only after the final unguarded access has retired.
     // A new generation invalidates warm translations, even on dormant tasks.
     for (int i = 0; i < count; ++i) {
+        pool->workers[i].lane.slice = nullptr;
         auto& host = pool->workers[i].lane.promote;
         if (!host) continue;
         static std::atomic<uint64_t> generation{0};

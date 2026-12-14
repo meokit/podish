@@ -14,6 +14,8 @@ browser-tailnet = []
 native-tailnet = ["dep:tailscale", "dep:tokio"]
 
 [dependencies]
+# A single Rust runtime and allocator for NativeAOT and shared Browser Wasm.
+fiberish_kernel = { path = "../Fiberish.Kernel" }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "socket-icmp", "multicast"] }
 # DERP session only: NaCl crypto_box, no WireGuard/Noise/control dependencies.
 crypto_box = { version = "0.9.1", default-features = false, features = ["alloc", "salsa20"] }
@@ -46,7 +48,3 @@ base64 = "0.22"
 # Upstream 0.7.1, with only an Emscripten CLOCK_MONOTONIC compatibility patch.
 [patch.crates-io]
 boringtun = { path = "vendor/boringtun" }
-
-# One native Rust link unit keeps a single allocator and std runtime in NativeAOT.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-fiberish_kernel = { path = "../Fiberish.Kernel" }

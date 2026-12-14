@@ -422,6 +422,8 @@ async function getBrowserExports() {
             builder.withEnvironmentVariable('PODISH_ARENA_RECLAIM', '1');
         if (pageQuery.get('adaptiveBackoff') === '1')
             builder.withEnvironmentVariable('PODISH_BROWSER_ADAPTIVE_BACKOFF', '1');
+        if (pageQuery.get('rustSvc') === '0')
+            builder.withEnvironmentVariable('PODISH_BROWSER_RUST_SVC', '0');
         if (pageQuery.get('smpProfile') === '1')
             builder.withEnvironmentVariable('PODISH_BROWSER_SMP_PROFILE', '1');
         if (pageQuery.get('fuseProfile') === '1')
