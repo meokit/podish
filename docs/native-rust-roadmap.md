@@ -18,11 +18,14 @@ completion, VFS drivers and address-space changes.
 | 1 | Direct identity results under the existing scheduler admission checks | Tracing, observers and filtered tasks stay on the owner |
 | 2 | Scheduler queries and wall or monotonic clocks with a bounded guest store | Faults, alias invalidation and multi-page writes require the owner |
 | 3 | Shared futex table, private comparison, park and wake | The owner joins lanes to adopt waiting tasks and deliver callbacks |
-| 4 | Shared descriptor table and atomic per-slot CLOEXEC updates | Duplication, final close, file I/O and driver references require the owner |
+| 4 | Shared descriptor table and atomic per-slot CLOEXEC updates | The owner protects the base table and driver references |
+| 5 | Round-local dup, F_DUPFD, F_DUPFD_CLOEXEC, close of temporary copies and bounded pread64 on resident memfds | The owner publishes surviving copies, unpins buffers and handles base descriptors, mapped files, writes and driver callbacks |
 
-The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) show little
-change for a mixed dup, pread and close loop. Prioritize file lifetime and
-completion handoff when extending the Browser path.
+The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) cover the
+mixed dup, pread and close loop before and after batch 5. Measure time spent
+in solo dispatch and deferred services before extending the page grant.
+Further work includes multi-page reads, invalidation, async completion,
+cancellation and final close.
 
 ## Delivery sequence
 

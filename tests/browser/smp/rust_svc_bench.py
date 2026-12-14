@@ -32,6 +32,7 @@ def compare(browser, site, guest, mode, iterations, count, repeat):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("site", type=Path)
+    parser.add_argument("--mode", choices=("identity", "clock", "dup"), help="Run only the selected workload")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--iterations", type=int, default=5000)
     args = parser.parse_args()
@@ -41,7 +42,8 @@ if __name__ == "__main__":
         guest = Path(tmp) / "guest"
         browser = p.chromium.launch(channel="chrome")
         try:
-            for mode in ("identity", "clock", "dup"):
+            modes = (args.mode,) if args.mode else ("identity", "clock", "dup")
+            for mode in modes:
                 compile_stress(guest, "syscall", [mode, str(args.iterations)])
                 for count in (2, 4):
                     compare(browser, args.site, guest, mode, args.iterations, count, args.repeat)
