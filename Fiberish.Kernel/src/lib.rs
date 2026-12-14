@@ -11,6 +11,7 @@ mod lanes;
 mod leases;
 mod mm_syscall;
 mod mount;
+mod pages;
 mod path;
 mod pipe;
 mod registry;

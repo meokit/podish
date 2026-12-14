@@ -65,12 +65,18 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
     private const ulong PooledReleaseTokenSegmentIdMask = (1UL << (64 - PooledReleaseTokenSegmentIdShift)) - 1;
 
     private readonly MemoryRuntimeContext _memoryContext;
+#if !FIBER_NATIVE_KERNEL
     private readonly long[] _allocPagesByClass = new long[Enum.GetValues<AllocationClass>().Length];
     private readonly long[] _allocPagesBySource = new long[Enum.GetValues<AllocationSource>().Length];
     private readonly long[] _freedPagesByClass = new long[Enum.GetValues<AllocationClass>().Length];
     private readonly long[] _freedPagesBySource = new long[Enum.GetValues<AllocationSource>().Length];
+#endif
     private readonly Lock _globalLock = new();
+#if FIBER_NATIVE_KERNEL
+    private readonly NativePageDirectory _nonFullPooledSegments = new();
+#else
     private readonly List<SegmentEntry> _nonFullPooledSegments = [];
+#endif
     private readonly List<SegmentEntry> _pooledSegments = [];
     private readonly int _pooledHostPageGuestSpan = 1;
     private readonly nuint _pooledHostPageSizeBytes = LinuxConstants.PageSize;
@@ -83,7 +89,9 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
     private long _strictAllocFail;
     private long _strictAllocReclaimSuccess;
     private long _strictAllocSuccess;
+#if !FIBER_NATIVE_KERNEL
     private long _totalAllocatedPages;
+#endif
 #if FIBER_AARCH64_SMP
     private ConcurrentDictionary<VMAManager.PreparedDemandZeroPage, byte>? _readyDemandZeroReservations;
     private long _demandZeroPrepared;
@@ -114,7 +122,11 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
 
     public long GetAllocatedPageCount()
     {
+#if FIBER_NATIVE_KERNEL
+        lock (_globalLock) return _nonFullPooledSegments.Anonymous;
+#else
         return Interlocked.Read(ref _totalAllocatedPages);
+#endif
     }
 
     public long GetAllocatedBytes()
@@ -129,8 +141,13 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
         foreach (var cls in classes)
         {
             var idx = (int)cls;
+#if FIBER_NATIVE_KERNEL
+            long allocated, freed;
+            lock (_globalLock) { allocated = _nonFullPooledSegments.Stat(0, idx, false); freed = _nonFullPooledSegments.Stat(0, idx, true); }
+#else
             var allocated = Interlocked.Read(ref _allocPagesByClass[idx]);
             var freed = Interlocked.Read(ref _freedPagesByClass[idx]);
+#endif
             stats.Add(new AllocationClassStat(cls, allocated, freed, Math.Max(0, allocated - freed)));
         }
 
@@ -152,8 +169,13 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
         foreach (var source in sources)
         {
             var idx = (int)source;
+#if FIBER_NATIVE_KERNEL
+            long allocated, freed;
+            lock (_globalLock) { allocated = _nonFullPooledSegments.Stat(1, idx, false); freed = _nonFullPooledSegments.Stat(1, idx, true); }
+#else
             var allocated = Interlocked.Read(ref _allocPagesBySource[idx]);
             var freed = Interlocked.Read(ref _freedPagesBySource[idx]);
+#endif
             stats.Add(new AllocationSourceStat(source, allocated, freed, Math.Max(0, allocated - freed)));
         }
 
@@ -354,8 +376,10 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
             if (!_segments.TryGetValue(segmentId, out var segment))
                 throw new InvalidOperationException($"Unknown anonymous pooled segment {segmentId} for 0x{ptr.ToInt64():X}.");
 
+#if !FIBER_NATIVE_KERNEL
             if (segment.PoolBitmap == null)
                 throw new InvalidOperationException($"Anonymous pooled segment {segmentId} is missing its bitmap.");
+#endif
 
             var expectedPtr = segment.BasePtr + pageIndex * LinuxConstants.PageSize;
             if (expectedPtr != ptr)
@@ -363,13 +387,23 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
                     $"Anonymous pooled page handle mismatch: segment={segmentId}, index={pageIndex}, expected=0x{expectedPtr.ToInt64():X}, actual=0x{ptr.ToInt64():X}.");
 
             var wasFull = segment.LivePages >= segment.PageCount;
+#if FIBER_NATIVE_KERNEL
+            var releaseResult = segment.NativeState!.Release(pageIndex, allocationClass, allocationSource, countsTowardAnonymousAllocationTotals);
+            if (releaseResult < 0)
+                throw new InvalidOperationException($"Anonymous pooled page {pageIndex} is not allocated in segment {segmentId}.");
+            var hostPageBecameEmpty = releaseResult != 0;
+            _nonFullPooledSegments.Account(allocationClass, allocationSource, countsTowardAnonymousAllocationTotals, true);
+#else
             var hostPageBecameEmpty = DecrementHostPageLiveCountLocked(segment, pageIndex);
+#endif
             unsafe
             {
                 new Span<byte>((void*)ptr, LinuxConstants.PageSize).Clear();
             }
 
+#if !FIBER_NATIVE_KERNEL
             ClearPoolBit(segment, pageIndex);
+#endif
             if (segment.LivePages > 0)
                 segment.LivePages--;
             if (segment.LivePages == 0)
@@ -385,10 +419,12 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
             }
         }
 
+#if !FIBER_NATIVE_KERNEL
         if (countsTowardAnonymousAllocationTotals)
             Interlocked.Decrement(ref _totalAllocatedPages);
         Interlocked.Increment(ref _freedPagesByClass[(int)allocationClass]);
         Interlocked.Increment(ref _freedPagesBySource[(int)allocationSource]);
+#endif
     }
 
     void IBackingPageHandleReleaseOwner.ReleaseBackingPageHandle(IntPtr pointer, long releaseToken)
@@ -403,7 +439,12 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
         lock (_globalLock)
         {
             foreach (var segment in _pooledSegments)
+            {
+#if FIBER_NATIVE_KERNEL
+                segment.NativeState?.Dispose();
+#endif
                 ReleasePooledSegmentMemory(segment);
+            }
 
             _pooledSegments.Clear();
             _nonFullPooledSegments.Clear();
@@ -481,7 +522,11 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
     {
         while (_nonFullPooledSegments.Count > 0)
         {
+#if FIBER_NATIVE_KERNEL
+            var segment = _segments[_nonFullPooledSegments.Last];
+#else
             var segment = _nonFullPooledSegments[^1];
+#endif
             if (TryAllocateFromPoolSegmentLocked(segment, allocationClass, allocationSource,
                     countsTowardAnonymousAllocationTotals, out handle))
                 return true;
@@ -516,9 +561,13 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
             SegmentId = Interlocked.Increment(ref _nextSegmentId),
             Reservation = reservation,
             PageCount = PooledSegmentPageCount,
-            HostPageLiveCounts = new ushort[GetHostPageCount(PooledSegmentPageCount)],
             LivePages = 0,
+#if FIBER_NATIVE_KERNEL
+            NativeState = new NativePageSegment(PooledSegmentPageCount, _pooledHostPageGuestSpan)
+#else
+            HostPageLiveCounts = new ushort[GetHostPageCount(PooledSegmentPageCount)],
             PoolBitmap = new ulong[(PooledSegmentPageCount + 63) / 64]
+#endif
         };
         _segments[segment.SegmentId] = segment;
         _pooledSegments.Add(segment);
@@ -536,30 +585,44 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
     private bool TryAllocateFromPoolSegmentLocked(SegmentEntry segment, AllocationClass allocationClass,
         AllocationSource allocationSource, bool countsTowardAnonymousAllocationTotals, out BackingPageHandle handle)
     {
+#if FIBER_NATIVE_KERNEL
+        if (segment.LivePages >= segment.PageCount)
+#else
         if (segment.PoolBitmap == null || segment.LivePages >= segment.PageCount)
+#endif
         {
             handle = default;
             return false;
         }
 
+#if FIBER_NATIVE_KERNEL
+        var pageIndex = segment.NativeState!.Allocate(allocationClass, allocationSource, countsTowardAnonymousAllocationTotals);
+#else
         var pageIndex = FindFirstAvailablePageIndexLocked(segment);
+#endif
         if (pageIndex < 0 || pageIndex >= segment.PageCount)
         {
             handle = default;
             return false;
         }
 
+#if !FIBER_NATIVE_KERNEL
         SetPoolBit(segment, pageIndex);
         IncrementHostPageLiveCountLocked(segment, pageIndex);
+#endif
         segment.LivePages++;
         if (segment.LivePages >= segment.PageCount)
             RemoveNonFullSegmentLocked(segment);
 
         var pagePtr = segment.BasePtr + pageIndex * LinuxConstants.PageSize;
+#if FIBER_NATIVE_KERNEL
+        _nonFullPooledSegments.Account(allocationClass, allocationSource, countsTowardAnonymousAllocationTotals, false);
+#else
         if (countsTowardAnonymousAllocationTotals)
             Interlocked.Increment(ref _totalAllocatedPages);
         Interlocked.Increment(ref _allocPagesByClass[(int)allocationClass]);
         Interlocked.Increment(ref _allocPagesBySource[(int)allocationSource]);
+#endif
         handle = BackingPageHandle.CreatePooled(this, pagePtr, segment.SegmentId, pageIndex, allocationClass,
             allocationSource, countsTowardAnonymousAllocationTotals);
         return true;
@@ -710,6 +773,9 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
         _pooledSegments.Remove(segment);
         segment.HostPageLiveCounts = null;
         segment.PoolBitmap = null;
+#if FIBER_NATIVE_KERNEL
+        segment.NativeState?.Dispose();
+#endif
         Interlocked.Increment(ref _freedSegmentCount);
         ReleasePooledSegmentMemory(segment);
     }
@@ -728,15 +794,22 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
 
     private void AddNonFullSegmentLocked(SegmentEntry segment)
     {
+#if FIBER_NATIVE_KERNEL
+        _nonFullPooledSegments.Add(segment.SegmentId);
+#else
         if (segment.NonFullListIndex >= 0)
             return;
 
         segment.NonFullListIndex = _nonFullPooledSegments.Count;
         _nonFullPooledSegments.Add(segment);
+#endif
     }
 
     private void RemoveNonFullSegmentLocked(SegmentEntry segment)
     {
+#if FIBER_NATIVE_KERNEL
+        _nonFullPooledSegments.Remove(segment.SegmentId);
+#else
         var index = segment.NonFullListIndex;
         if (index < 0)
             return;
@@ -747,6 +820,7 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
         last.NonFullListIndex = index;
         _nonFullPooledSegments.RemoveAt(lastIndex);
         segment.NonFullListIndex = -1;
+#endif
     }
 
     private bool HasQuotaCapacity()
@@ -784,6 +858,9 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
 
     private sealed class SegmentEntry
     {
+#if FIBER_NATIVE_KERNEL
+        public NativePageSegment? NativeState;
+#endif
         public ushort[]? HostPageLiveCounts;
         public int LivePages;
         public int NextFreeWordHint;

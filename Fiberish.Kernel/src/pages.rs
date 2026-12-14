@@ -1,0 +1,514 @@
+//! Allocation and occupancy state for one backing-memory segment.
+
+pub struct PageSegment {
+    bitmap: Vec<u64>,
+    owners: Vec<u8>,
+    host_live: Vec<u32>,
+    pages: usize,
+    host_span: usize,
+    hint: usize,
+}
+
+impl PageSegment {
+    fn new(pages: usize, host_span: usize) -> Self {
+        Self {
+            bitmap: vec![0; pages.div_ceil(64)],
+            owners: vec![0; pages],
+            host_live: vec![0; pages.div_ceil(host_span)],
+            pages,
+            host_span,
+            hint: 0,
+        }
+    }
+
+    fn allocate(&mut self, owner: u8) -> Option<usize> {
+        if owner == 0 {
+            return None;
+        }
+        for offset in 0..self.bitmap.len() {
+            let word = (self.hint + offset) % self.bitmap.len();
+            let available = !self.bitmap[word];
+            if available == 0 {
+                continue;
+            }
+            let page = word * 64 + available.trailing_zeros() as usize;
+            if page >= self.pages {
+                continue;
+            }
+            self.bitmap[word] |= 1u64 << (page % 64);
+            self.owners[page] = owner;
+            self.host_live[page / self.host_span] += 1;
+            self.hint = if self.bitmap[word] == u64::MAX {
+                (word + 1) % self.bitmap.len()
+            } else {
+                word
+            };
+            return Some(page);
+        }
+        None
+    }
+
+    fn release(&mut self, page: usize, owner: u8) -> Option<bool> {
+        if page >= self.pages || self.bitmap[page / 64] & (1u64 << (page % 64)) == 0 {
+            return None;
+        }
+        if self.owners[page] != owner {
+            return None;
+        }
+        self.owners[page] = 0;
+        self.bitmap[page / 64] &= !(1u64 << (page % 64));
+        self.hint = page / 64;
+        let count = &mut self.host_live[page / self.host_span];
+        *count -= 1;
+        Some(*count == 0)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_page_segment_new(pages: usize, host_span: usize) -> *mut PageSegment {
+    if pages == 0 || host_span == 0 {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(PageSegment::new(pages, host_span)))
+}
+
+/// # Safety
+/// The pointer must be a live segment returned by `fk_page_segment_new` and
+/// must not be used again after this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_segment_drop(segment: *mut PageSegment) {
+    if !segment.is_null() {
+        drop(unsafe { Box::from_raw(segment) });
+    }
+}
+
+/// # Safety
+/// The pointer must be a live segment, accessed exclusively for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_segment_allocate(segment: *mut PageSegment, owner: u8) -> i32 {
+    unsafe { segment.as_mut() }
+        .and_then(|s| s.allocate(owner))
+        .map_or(-1, |p| p as i32)
+}
+
+/// Returns -1 for an invalid or unallocated page, otherwise 1 if its host
+/// page became empty or 0 if other guest pages still occupy it.
+/// # Safety
+/// The pointer must be a live segment, accessed exclusively for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_segment_release(
+    segment: *mut PageSegment,
+    page: usize,
+    owner: u8,
+) -> i32 {
+    unsafe { segment.as_mut() }
+        .and_then(|s| s.release(page, owner))
+        .map_or(-1, i32::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PageSegment;
+    #[test]
+    fn allocation_reuse_and_host_page_reclaim() {
+        let mut s = PageSegment::new(130, 4);
+        let pages: Vec<_> = (0..130).map(|_| s.allocate(1).unwrap()).collect();
+        assert_eq!(s.allocate(1), None);
+        assert_eq!(s.release(pages[1], 2), None);
+        assert_eq!(s.release(pages[1], 1), Some(false));
+        assert_eq!(s.release(pages[1], 1), None);
+        assert_eq!(s.allocate(1), Some(pages[1]));
+        for page in &pages[0..3] {
+            assert_eq!(s.release(*page, 1), Some(false));
+        }
+        assert_eq!(s.release(pages[3], 1), Some(true));
+        assert_eq!(s.release(130, 1), None);
+    }
+}
+
+/// Segment selection order mirrors the pool's swap-remove policy. Calls are
+/// serialized by the pool gate, including registration and segment teardown.
+pub struct PageDirectory {
+    non_full: Vec<u64>,
+    positions: std::collections::HashMap<u64, usize>,
+    allocated: [[i64; 5]; 2],
+    freed: [[i64; 5]; 2],
+    anonymous: i64,
+}
+
+#[no_mangle]
+pub extern "C" fn fk_page_directory_new() -> *mut PageDirectory {
+    Box::into_raw(Box::new(PageDirectory {
+        non_full: Vec::new(),
+        positions: std::collections::HashMap::new(),
+        allocated: [[0; 5]; 2],
+        freed: [[0; 5]; 2],
+        anonymous: 0,
+    }))
+}
+
+/// # Safety
+/// The pointer must be a live directory and not used after this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_directory_drop(directory: *mut PageDirectory) {
+    if !directory.is_null() {
+        drop(unsafe { Box::from_raw(directory) });
+    }
+}
+
+/// # Safety
+/// The directory must be valid and exclusively accessed for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_directory_add(directory: *mut PageDirectory, id: u64) {
+    let d = unsafe { &mut *directory };
+    if d.positions.contains_key(&id) {
+        return;
+    }
+    d.positions.insert(id, d.non_full.len());
+    d.non_full.push(id);
+}
+
+/// # Safety
+/// The directory must be valid and exclusively accessed for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_directory_remove(directory: *mut PageDirectory, id: u64) {
+    let d = unsafe { &mut *directory };
+    if let Some(index) = d.positions.remove(&id) {
+        d.non_full.swap_remove(index);
+        if let Some(swapped) = d.non_full.get(index) {
+            d.positions.insert(*swapped, index);
+        }
+    }
+}
+
+/// # Safety
+/// The directory must be valid and exclusively accessed for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_directory_last(directory: *const PageDirectory) -> u64 {
+    unsafe { &*directory }.non_full.last().copied().unwrap_or(0)
+}
+
+/// # Safety
+/// The directory must be valid and exclusively accessed for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_directory_count(directory: *const PageDirectory) -> usize {
+    unsafe { &*directory }.non_full.len()
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+    #[test]
+    fn selection_and_swap_remove() {
+        unsafe {
+            let d = fk_page_directory_new();
+            assert_eq!(fk_page_directory_account(d, 1, 2, 1, 0), 0);
+            assert_eq!(fk_page_directory_anonymous(d), 1);
+            assert_eq!(fk_page_directory_stat(d, 0, 1, 0), 1);
+            assert_eq!(fk_page_directory_stat(d, 1, 2, 0), 1);
+            assert_eq!(fk_page_directory_account(d, 1, 2, 1, 1), 0);
+            assert_eq!(fk_page_directory_anonymous(d), 0);
+            assert_eq!(fk_page_directory_stat(d, 0, 1, 1), 1);
+            assert_eq!(fk_page_directory_account(d, 5, 0, 0, 0), -1);
+            fk_page_directory_add(d, 1);
+            fk_page_directory_add(d, 2);
+            fk_page_directory_add(d, 3);
+            fk_page_directory_add(d, 3);
+            assert_eq!(fk_page_directory_count(d), 3);
+            fk_page_directory_remove(d, 1);
+            assert_eq!(fk_page_directory_last(d), 2);
+            fk_page_directory_remove(d, 3);
+            assert_eq!(fk_page_directory_last(d), 2);
+            fk_page_directory_remove(d, 2);
+            assert_eq!(fk_page_directory_last(d), 0);
+            fk_page_directory_drop(d);
+        }
+    }
+}
+
+/// # Safety
+/// The directory must be valid and exclusively accessed for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_directory_account(
+    directory: *mut PageDirectory,
+    class: usize,
+    source: usize,
+    anonymous: i32,
+    release: i32,
+) -> i32 {
+    let d = unsafe { &mut *directory };
+    if class >= 5 || source >= 4 {
+        return -1;
+    }
+    let counts = if release == 0 {
+        &mut d.allocated
+    } else {
+        &mut d.freed
+    };
+    counts[0][class] += 1;
+    counts[1][source] += 1;
+    if anonymous != 0 {
+        d.anonymous += if release == 0 { 1 } else { -1 };
+    }
+    0
+}
+
+/// # Safety
+/// The directory must be valid and exclusively accessed for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_directory_stat(
+    directory: *const PageDirectory,
+    kind: usize,
+    index: usize,
+    released: i32,
+) -> i64 {
+    let d = unsafe { &*directory };
+    if released == 0 {
+        d.allocated[kind][index]
+    } else {
+        d.freed[kind][index]
+    }
+}
+
+/// # Safety
+/// The directory must be valid and exclusively accessed for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_directory_anonymous(directory: *const PageDirectory) -> i64 {
+    unsafe { &*directory }.anonymous
+}
+
+/// # Safety
+/// The directory must be valid and exclusively accessed for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_directory_clear(directory: *mut PageDirectory) {
+    let d = unsafe { &mut *directory };
+    d.non_full.clear();
+    d.positions.clear();
+}
+
+/// Reference state is shared with lock-free mapping updates. Ownership and pin
+/// mutations are serialized by the managed slot gate; mapping updates are not.
+pub struct PageReferences {
+    counts: [std::sync::atomic::AtomicI32; 3],
+}
+
+#[no_mangle]
+pub extern "C" fn fk_page_refs_new() -> *mut PageReferences {
+    Box::into_raw(Box::new(PageReferences {
+        counts: std::array::from_fn(|_| std::sync::atomic::AtomicI32::new(0)),
+    }))
+}
+/// # Safety
+/// The state must be live and no calls may use it after this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_refs_drop(state: *mut PageReferences) {
+    if !state.is_null() {
+        drop(unsafe { Box::from_raw(state) });
+    }
+}
+/// # Safety
+/// The state must remain live during the call and kind must be less than 3.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_refs_get(state: *const PageReferences, kind: usize) -> i32 {
+    unsafe { &*state }.counts[kind].load(std::sync::atomic::Ordering::SeqCst)
+}
+/// # Safety
+/// The state must remain live during the call and kind must be less than 3.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_refs_set(state: *const PageReferences, kind: usize, value: i32) {
+    unsafe { &*state }.counts[kind].store(value, std::sync::atomic::Ordering::SeqCst);
+}
+/// # Safety
+/// The state must remain live during the call and kind must be less than 3.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_refs_add(
+    state: *const PageReferences,
+    kind: usize,
+    delta: i32,
+) -> i32 {
+    unsafe { &*state }.counts[kind].fetch_add(delta, std::sync::atomic::Ordering::SeqCst) + delta
+}
+/// # Safety
+/// The state must remain live during the call. Caller holds the slot gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_refs_unpin(state: *const PageReferences, has_owner: i32) -> i32 {
+    let s = unsafe { &*state };
+    if s.counts[1].load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        s.counts[1].fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    i32::from(
+        has_owner == 0
+            && s.counts
+                .iter()
+                .all(|v| v.load(std::sync::atomic::Ordering::SeqCst) == 0),
+    )
+}
+/// # Safety
+/// The state must remain live during the call. Caller holds the slot gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_refs_removable(
+    state: *const PageReferences,
+    has_owner: i32,
+) -> i32 {
+    let s = unsafe { &*state };
+    i32::from(
+        has_owner == 0
+            && s.counts
+                .iter()
+                .all(|v| v.load(std::sync::atomic::Ordering::SeqCst) <= 0),
+    )
+}
+/// # Safety
+/// The state must remain live during the call. Caller holds the slot gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_refs_unbind(state: *const PageReferences) -> i32 {
+    let s = unsafe { &*state };
+    if s.counts[2].load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        s.counts[2].fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    s.counts[2].load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+    #[test]
+    fn mapping_reference_updates_are_atomic() {
+        let state = PageReferences {
+            counts: std::array::from_fn(|_| std::sync::atomic::AtomicI32::new(0)),
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..1000 {
+                        unsafe {
+                            fk_page_refs_add(&state, 0, 1);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(unsafe { fk_page_refs_get(&state, 0) }, 8000);
+    }
+
+    #[test]
+    fn references_control_unpin_unbind_and_removal() {
+        unsafe {
+            let r = fk_page_refs_new();
+            assert_eq!(fk_page_refs_removable(r, 0), 1);
+            assert_eq!(fk_page_refs_add(r, 2, 2), 2);
+            assert_eq!(fk_page_refs_add(r, 0, 1), 1);
+            assert_eq!(fk_page_refs_add(r, 1, 1), 1);
+            assert_eq!(fk_page_refs_unpin(r, 1), 0);
+            assert_eq!(fk_page_refs_unbind(r), 1);
+            assert_eq!(fk_page_refs_unbind(r), 0);
+            assert_eq!(fk_page_refs_removable(r, 0), 0);
+            assert_eq!(fk_page_refs_add(r, 0, -1), 0);
+            assert_eq!(fk_page_refs_removable(r, 1), 0);
+            assert_eq!(fk_page_refs_unpin(r, 0), 1);
+            fk_page_refs_drop(r);
+        }
+    }
+}
+
+/// # Safety
+/// The state must remain live during the call. Caller holds the slot gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_refs_transferable(state: *const PageReferences) -> i32 {
+    i32::from(unsafe { &*state }.counts[2].load(std::sync::atomic::Ordering::SeqCst) <= 1)
+}
+
+pub struct AliasIndex(std::collections::HashMap<(u64, u64), i32>);
+#[no_mangle]
+pub extern "C" fn fk_alias_index_new() -> *mut AliasIndex {
+    Box::into_raw(Box::new(AliasIndex(std::collections::HashMap::new())))
+}
+/// # Safety
+/// The index must be live and not used after this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_alias_index_drop(index: *mut AliasIndex) {
+    if !index.is_null() {
+        drop(unsafe { Box::from_raw(index) });
+    }
+}
+/// # Safety
+/// The index must be live and exclusively accessed for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_alias_index_put(
+    index: *mut AliasIndex,
+    mm: u64,
+    vma: u64,
+    value: i32,
+    replace: i32,
+) -> i32 {
+    use std::collections::hash_map::Entry;
+    match unsafe { &mut *index }.0.entry((mm, vma)) {
+        Entry::Occupied(mut e) => {
+            if replace == 0 {
+                return 0;
+            }
+            e.insert(value);
+        }
+        Entry::Vacant(e) => {
+            e.insert(value);
+        }
+    }
+    1
+}
+/// # Safety
+/// The index and output must be live; access to the index must be serialized.
+#[no_mangle]
+pub unsafe extern "C" fn fk_alias_index_get(
+    index: *const AliasIndex,
+    mm: u64,
+    vma: u64,
+    output: *mut i32,
+) -> i32 {
+    if let Some(value) = unsafe { &*index }.0.get(&(mm, vma)) {
+        unsafe {
+            *output = *value;
+        }
+        1
+    } else {
+        0
+    }
+}
+/// # Safety
+/// The index and output must be live and the index exclusively accessed.
+#[no_mangle]
+pub unsafe extern "C" fn fk_alias_index_remove(
+    index: *mut AliasIndex,
+    mm: u64,
+    vma: u64,
+    output: *mut i32,
+) -> i32 {
+    if let Some(value) = unsafe { &mut *index }.0.remove(&(mm, vma)) {
+        unsafe {
+            *output = value;
+        }
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+    #[test]
+    fn alias_insert_rebind_and_remove() {
+        unsafe {
+            let index = fk_alias_index_new();
+            let mut value = -1;
+            assert_eq!(fk_alias_index_put(index, 1, 2, 4, 0), 1);
+            assert_eq!(fk_alias_index_put(index, 1, 2, 5, 0), 0);
+            assert_eq!(fk_alias_index_get(index, 1, 2, &mut value), 1);
+            assert_eq!(value, 4);
+            assert_eq!(fk_alias_index_put(index, 1, 2, 5, 1), 1);
+            assert_eq!(fk_alias_index_remove(index, 1, 2, &mut value), 1);
+            assert_eq!(value, 5);
+            assert_eq!(fk_alias_index_get(index, 1, 2, &mut value), 0);
+            fk_alias_index_drop(index);
+        }
+    }
+}

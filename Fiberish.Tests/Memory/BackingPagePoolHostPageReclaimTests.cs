@@ -54,6 +54,34 @@ public class BackingPagePoolHostPageReclaimTests
         }
     }
 
+    [Fact]
+    public unsafe void ReleasedPageIsReusedZeroedWithoutDiscardingLiveNeighbors()
+    {
+        using var context = new MemoryRuntimeContext(Geometry16K);
+        var first = context.BackingPagePool.AllocAnonPage(AllocationClass.Anonymous);
+        var second = context.BackingPagePool.AllocAnonPage(AllocationClass.Anonymous);
+        BackingPageHandle reused = default;
+        try
+        {
+            Assert.True(first.IsValid);
+            Assert.True(second.IsValid);
+            var original = first.Pointer;
+            *(byte*)first.Pointer = 0xAB;
+            *(byte*)second.Pointer = 0xCD;
+            BackingPageHandle.Release(ref first);
+            reused = context.BackingPagePool.AllocAnonPage(AllocationClass.Anonymous);
+            Assert.Equal(original, reused.Pointer);
+            Assert.Equal(0, *(byte*)reused.Pointer);
+            Assert.Equal(0xCD, *(byte*)second.Pointer);
+        }
+        finally
+        {
+            BackingPageHandle.Release(ref first);
+            BackingPageHandle.Release(ref second);
+            BackingPageHandle.Release(ref reused);
+        }
+    }
+
     private static long AlignDown(long value, int alignment)
     {
         return value / alignment * alignment;

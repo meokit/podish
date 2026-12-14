@@ -205,13 +205,41 @@ internal sealed class OwnerRmapTracker
             RuntimeHelpers.GetHashCode(Vma));
     }
 
+#if FIBER_NATIVE_KERNEL
+    // IDs are never reused while their managed identities are alive; bucket
+    // entries retain the VM/VMA objects for the lifetime of each native key.
+    private sealed class NativeAliasBindings
+    {
+        private sealed class Identity(ulong value) { internal readonly ulong Value = value; }
+        private static readonly ConditionalWeakTable<object, Identity> Identities = new();
+        private static long _nextIdentity;
+        private readonly NativeAliasIndex _index = new();
+        internal NativeAliasBindings(int capacity) { }
+        private static ulong Id(object value) => Identities.GetValue(value,
+            static _ => new Identity(unchecked((ulong)Interlocked.Increment(ref _nextIdentity)))).Value;
+        internal void Add(AliasIndexKey key, int value)
+        {
+            if (!_index.Put(Id(key.Mm), Id(key.Vma), value, false))
+                throw new ArgumentException("Duplicate reverse-map alias.");
+        }
+        internal bool TryGetValue(AliasIndexKey key, out int value) => _index.Get(Id(key.Mm), Id(key.Vma), out value);
+        internal bool Remove(AliasIndexKey key, out int value) => _index.Remove(Id(key.Mm), Id(key.Vma), out value);
+        internal bool Remove(AliasIndexKey key) => Remove(key, out _);
+        internal int this[AliasIndexKey key] { set => _index.Put(Id(key.Mm), Id(key.Vma), value, true); }
+    }
+#endif
+
     private struct OwnerRmapPageBucket
     {
         private const int SmallEntryThreshold = 4;
         private int _count;
         private HostPageRmapRef _singleEntry;
         private HostPageRmapRef[]? _entries;
+#if FIBER_NATIVE_KERNEL
+        private NativeAliasBindings? _entryIndices;
+#else
         private Dictionary<AliasIndexKey, int>? _entryIndices;
+#endif
 
         public bool IsEmpty => _count == 0;
 
@@ -479,7 +507,11 @@ internal sealed class OwnerRmapTracker
 
         private void PromoteToIndexed()
         {
+#if FIBER_NATIVE_KERNEL
+            var entryIndices = new NativeAliasBindings(_count);
+#else
             var entryIndices = new Dictionary<AliasIndexKey, int>(_count);
+#endif
             var entries = _entries!;
             for (var i = 0; i < _count; i++)
                 entryIndices.Add(new AliasIndexKey(entries[i].Mm, entries[i].Vma), i);
@@ -624,9 +656,16 @@ internal struct HostPageData
     public bool Dirty;
     public bool Uptodate;
     public bool Writeback;
+#if FIBER_NATIVE_KERNEL
+    public NativePageReferences? References;
+    public int MapCount { readonly get => References?.Get(0) ?? 0; set => References?.Set(0, value); }
+    public int PinCount { readonly get => References?.Get(1) ?? 0; set => References?.Set(1, value); }
+    public int OwnerResidentCount { readonly get => References?.Get(2) ?? 0; set => References?.Set(2, value); }
+#else
     public int MapCount;
     public int PinCount;
     public int OwnerResidentCount;
+#endif
     public long LastAccessTimestamp;
     public bool HasOwnerRoot;
     public HostPageOwnerKind OwnerRootKind;
@@ -819,14 +858,22 @@ internal struct HostPageRef
         if (backingRetained)
         {
             // The caller still owns the resident slot or an existing mapping.
+#if FIBER_NATIVE_KERNEL
+            owner.GetSlotRef(slot).Page.References!.Add(0, 1);
+#else
             Interlocked.Increment(ref owner.GetSlotRef(slot).Page.MapCount);
+#endif
             return true;
         }
         lock (owner.Gate)
         {
             ref var entry = ref owner.GetSlotRef(slot);
             if (!entry.InUse || entry.Generation != Generation) return false;
+#if FIBER_NATIVE_KERNEL
+            entry.Page.References!.Add(0, 1);
+#else
             Interlocked.Increment(ref entry.Page.MapCount);
+#endif
             return true;
         }
     }
@@ -836,7 +883,11 @@ internal struct HostPageRef
         if (!TryGetLiveSlot(out var owner, out var slot)) return;
         // The mapping reference being released keeps the slot alive up to the
         // decrement. A following TryRemoveIfUnused must recheck the generation.
+#if FIBER_NATIVE_KERNEL
+        owner.GetSlotRef(slot).Page.References!.Add(0, -1);
+#else
         Interlocked.Decrement(ref owner.GetSlotRef(slot).Page.MapCount);
+#endif
     }
 #endif
 
@@ -901,7 +952,7 @@ internal struct HostPageRef
             if (!TryGetLiveSlot(out var owner, out var slot))
                 return 0;
 
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
             return Volatile.Read(ref owner.GetSlotRef(slot).Page.MapCount);
 #else
             return owner.GetSlotRef(slot).Page.MapCount;
@@ -1063,10 +1114,14 @@ internal struct HostPageRef
                 if (!page.HasOwnerRoot || !GetOwnerBinding(ref page).Matches(ownerBinding))
                     return false;
 
+#if FIBER_NATIVE_KERNEL
+                if (page.References!.Unbind() == 0)
+#else
                 if (page.OwnerResidentCount > 0)
                     page.OwnerResidentCount--;
 
                 if (page.OwnerResidentCount == 0)
+#endif
                     ClearOwnerBinding(ref page);
             }
         }
@@ -1107,7 +1162,11 @@ internal struct HostPageRef
             if (existing.Matches(newBinding))
                 return OwnerRootTransferResult.Transferred;
 
+#if FIBER_NATIVE_KERNEL
+            if (page.References!.Transferable)
+#else
             if (page.OwnerResidentCount <= 1)
+#endif
             {
                 SetOwnerBinding(ref page, newBinding);
                 return OwnerRootTransferResult.Transferred;
@@ -1169,6 +1228,9 @@ internal struct HostPageRef
             if (slotRef.Page.Kind == HostPageKind.Zero)
                 return;
 
+#if FIBER_NATIVE_KERNEL
+            shouldTryRemove = slotRef.Page.References!.Unpin(slotRef.Page.HasOwnerRoot);
+#else
             if (slotRef.Page.PinCount > 0)
                 slotRef.Page.PinCount--;
 
@@ -1176,6 +1238,7 @@ internal struct HostPageRef
                               slotRef.Page.MapCount == 0 &&
                               slotRef.Page.PinCount == 0 &&
                               !slotRef.Page.HasOwnerRoot;
+#endif
         }
 
         if (shouldTryRemove)
@@ -1203,10 +1266,15 @@ internal struct HostPageRef
                 return;
             if (slotRef.Page.Kind == HostPageKind.Zero)
                 return;
+#if FIBER_NATIVE_KERNEL
+            if (!slotRef.Page.References!.Removable(slotRef.Page.HasOwnerRoot))
+                return;
+#else
             if (slotRef.Page.OwnerResidentCount > 0 || slotRef.Page.MapCount > 0 || slotRef.Page.PinCount > 0)
                 return;
             if (slotRef.Page.HasOwnerRoot)
                 return;
+#endif
             if (state.ActiveBackingRun is { } run && run.Contains(slotRef.Page.Ptr))
             {
                 run.MarkNeedsSweep();
@@ -1787,6 +1855,9 @@ internal sealed class HostPageManager : IDisposable
         slotRef.InUse = true;
         slotRef.Page = new HostPageData
         {
+#if FIBER_NATIVE_KERNEL
+            References = new NativePageReferences(),
+#endif
             Ptr = ptr,
             Kind = preferredKind,
             Uptodate = true,
@@ -1832,6 +1903,9 @@ internal sealed class HostPageManager : IDisposable
         slotRef.InUse = true;
         slotRef.Page = new HostPageData
         {
+#if FIBER_NATIVE_KERNEL
+            References = new NativePageReferences(),
+#endif
             Ptr = ptr,
             Kind = preferredKind,
             Uptodate = true,
