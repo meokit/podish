@@ -85,6 +85,26 @@ public partial class SyscallManager
             }
         }
 
+        // Pin both descriptions against one table generation. Any rollback is
+        // returned to the caller so Close never runs under the table gate.
+        public bool PinPair(int firstFd, int secondFd, out LinuxFile? first, out LinuxFile? second,
+            out LinuxFile? rollback)
+        {
+            lock (_gate)
+            {
+                first = Lookup(firstFd);
+                second = Lookup(secondFd);
+                rollback = null;
+                if (first == null || second == null) return false;
+                if (!first.TryGet()) return false;
+                if (ReferenceEquals(first, second)) return true;
+                if (second.TryGet()) return true;
+                rollback = first;
+                first = second = null;
+                return false;
+            }
+        }
+
 #if FIBER_AARCH64_SMP
         public bool TryPinFileForParallelSyscall(int fd, out LinuxFile? file)
         {
@@ -306,8 +326,12 @@ public partial class SyscallManager
             }
         }
 
+        internal static LinuxFile? PinView(IReadOnlyDictionary<int, LinuxFile> view, int fd) =>
+            view is FileView native ? native.Pin(fd) : null;
+
         private sealed class FileView(SharedFdTable table) : IReadOnlyDictionary<int, LinuxFile>
         {
+            internal LinuxFile? Pin(int fd) => table.PinFile(fd);
             public int Count { get { lock (table._gate) return fk_fd_count(table._table); } }
             public IEnumerable<int> Keys => table.Files().Select(pair => pair.Key);
             public IEnumerable<LinuxFile> Values => table.Files().Select(pair => pair.Value);

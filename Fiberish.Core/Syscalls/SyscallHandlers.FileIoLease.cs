@@ -21,6 +21,54 @@ public partial class SyscallManager
             _second?.Get();
         }
 
+        private FileIoLease(LinuxFile first, LinuxFile? second, bool alreadyPinned)
+        {
+            _first = first;
+            _second = ReferenceEquals(first, second) ? null : second;
+        }
+
+        public static bool TryAcquire(SyscallManager sm, int fd, out LinuxFile? file, out FileIoLease lease,
+            FiberTask? task = null)
+        {
+#if FIBER_NATIVE_KERNEL
+            var table = task == null ? sm.CurrentFdTable : sm.GetTaskFdTable(task);
+            file = table.PinFile(fd);
+            lease = file == null ? default : new FileIoLease(file, null, true);
+#else
+            file = sm.GetFD(fd, task);
+            lease = file == null ? default : new FileIoLease(file);
+#endif
+            return file != null;
+        }
+
+        public static bool TryAcquirePair(SyscallManager sm, int firstFd, int secondFd,
+            out LinuxFile? first, out LinuxFile? second, out FileIoLease lease)
+        {
+#if FIBER_NATIVE_KERNEL
+            var pinned = sm.CurrentFdTable.PinPair(firstFd, secondFd, out first, out second, out var rollback);
+            rollback?.Close();
+            lease = pinned ? new FileIoLease(first!, second, true) : default;
+            return pinned;
+#else
+            first = sm.GetFD(firstFd);
+            second = sm.GetFD(secondFd);
+            var found = first != null && second != null;
+            lease = found ? new FileIoLease(first!, second) : default;
+            return found;
+#endif
+        }
+
+#if FIBER_NATIVE_KERNEL
+        public LinuxFile DetachFirst()
+        {
+            var file = _first ?? throw new InvalidOperationException("No pinned file to transfer.");
+            if (_second != null) throw new InvalidOperationException("Cannot transfer a pair as one pin.");
+            _first = null;
+            return file;
+        }
+        public static FileIoLease FromPinned(LinuxFile file) => new(file, null, true);
+#endif
+
         public ValueTask<T> Complete<T>(ValueTask<T> operation, FiberTask? task)
         {
             if (operation.IsCompleted) return operation;

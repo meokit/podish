@@ -32,6 +32,9 @@ public partial class SyscallManager
         public IDisposable Register(Action ready)
         {
             var registrations = new List<IDisposable>();
+#if FIBER_NATIVE_KERNEL
+            var pins = new List<LinuxFile>();
+#endif
             var entries = new (int Fd, short Events, LinuxFile? File)[checked((int)count)];
             try
             {
@@ -39,7 +42,12 @@ public partial class SyscallManager
                 for (var i = 0; i < entries.Length; i++)
                 {
                     var pfd = ReadStruct<Pollfd>(task.CPU, address + (ulong)i * 8);
+#if FIBER_NATIVE_KERNEL
+                    var file = pfd.Fd >= 0 ? syscalls.PinFD(pfd.Fd, task) : null;
+                    if (file != null) pins.Add(file);
+#else
                     var file = pfd.Fd >= 0 ? syscalls.GetFD(pfd.Fd, task) : null;
+#endif
                     entries[i] = (pfd.Fd, pfd.Events, file);
                     if (file == null) continue;
                     var dispatcher = new SchedulerReadyDispatcher(task.CommonKernel);
@@ -54,11 +62,18 @@ public partial class SyscallManager
                     if (registration != null) registrations.Add(registration);
                 }
                 _entries = entries;
+#if FIBER_NATIVE_KERNEL
+                return new PollRegistrations(registrations, pins);
+#else
                 return new PollRegistrations(registrations);
+#endif
             }
             catch
             {
                 foreach (var registration in registrations) registration.Dispose();
+#if FIBER_NATIVE_KERNEL
+                foreach (var pin in pins) pin.Close();
+#endif
                 throw;
             }
         }
@@ -132,12 +147,20 @@ public partial class SyscallManager
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    private sealed class PollRegistrations(List<IDisposable> registrations, List<LinuxFile> pins) : IDisposable
+#else
     private sealed class PollRegistrations(List<IDisposable> registrations) : IDisposable
+#endif
     {
         public void Dispose()
         {
             foreach (var registration in registrations) registration.Dispose();
             registrations.Clear();
+#if FIBER_NATIVE_KERNEL
+            foreach (var pin in pins) pin.Close();
+            pins.Clear();
+#endif
         }
     }
 }

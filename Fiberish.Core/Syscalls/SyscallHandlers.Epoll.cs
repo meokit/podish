@@ -107,13 +107,14 @@ public partial class SyscallManager
         var eventPtr = a4;
 
 #if FIBER_NATIVE_KERNEL
-        var epFile = GetFD(epfd);
-        var targetFile = GetFD(fd);
-        var policy = NativeFdPolicy.EpollCtl(epFile != null, epFile?.OpenedInode is EpollInode, targetFile != null,
-            ReferenceEquals(epFile, targetFile), targetFile is MountFile || targetFile?.IsPathOnly == true,
-            IsEpollSupportedInode(targetFile?.IoInode));
+        if (!FileIoLease.TryAcquire(this, epfd, out var epFile, out var epLease, task)) return -(int)Errno.EBADF;
+        using var heldEpoll = epLease;
+        if (epFile!.OpenedInode is not EpollInode epollInode) return -(int)Errno.EINVAL;
+        if (!FileIoLease.TryAcquire(this, fd, out var targetFile, out var targetLease, task)) return -(int)Errno.EBADF;
+        using var heldTarget = targetLease;
+        var policy = NativeFdPolicy.EpollCtl(true, true, true, ReferenceEquals(epFile, targetFile),
+            targetFile is MountFile || targetFile!.IsPathOnly, IsEpollSupportedInode(targetFile.IoInode));
         if (policy != 0) return policy;
-        var epollInode = (EpollInode)epFile!.OpenedInode!;
 #else
         var epFile = GetFD(epfd);
         if (epFile == null) return -(int)Errno.EBADF;
@@ -240,9 +241,17 @@ public partial class SyscallManager
         if (maxevents > int.MaxValue / eventSize) return new ValueTask<int>(-(int)Errno.EINVAL);
 #endif
 
+#if FIBER_NATIVE_KERNEL
+        if (!FileIoLease.TryAcquire(sm, epfd, out var epFile, out var lease, task))
+            return new ValueTask<int>(-(int)Errno.EBADF);
+        try
+        {
+            if (epFile!.OpenedInode is not EpollInode epollInode) return new ValueTask<int>(-(int)Errno.EINVAL);
+#else
         var epFile = sm.GetFD(epfd);
         if (epFile == null) return new ValueTask<int>(-(int)Errno.EBADF);
         if (epFile.OpenedInode is not EpollInode epollInode) return new ValueTask<int>(-(int)Errno.EINVAL);
+#endif
 
         var bytesNeeded = maxevents * eventSize;
 
@@ -256,13 +265,25 @@ public partial class SyscallManager
 #endif
 
         if (maskContext != null) maskContext.HandledByWait = true;
-        if (task.TryWaitFile(
-                new CheckpointEpollWait(task, epFile, epollInode, epfd, eventsPtr, maxevents, maskContext?.OldMask, timeoutMs > 0),
-                out var pending, timeoutMs > 0 ? timeoutMs : null))
+        var checkpointWait = new CheckpointEpollWait(task, epFile, epollInode, epfd, eventsPtr, maxevents, maskContext?.OldMask, timeoutMs > 0);
+#if FIBER_NATIVE_KERNEL
+        checkpointWait.AdoptPin(lease.DetachFirst());
+#endif
+        if (task.TryWaitFile(checkpointWait, out var pending, timeoutMs > 0 ? timeoutMs : null))
             return pending;
-        return maskContext?.OldMask is ulong mask
+#if FIBER_NATIVE_KERNEL
+        lease = FileIoLease.FromPinned(checkpointWait.TakePin());
+#endif
+        var slow = maskContext?.OldMask is ulong mask
             ? DoMaskedEpollWaitSlow(task, epollInode, eventsPtr, maxevents, bytesNeeded, timeoutMs, syscallNr, mask)
             : DoEpollWaitSlow(task, epollInode, eventsPtr, maxevents, bytesNeeded, timeoutMs, syscallNr);
+#if FIBER_NATIVE_KERNEL
+        return lease.Complete(slow, task);
+        }
+        finally { lease.Dispose(); }
+#else
+        return slow;
+#endif
     }
 
     internal static ICheckpointFileWait RestoreEpollWait(FiberTask task, LinuxFile file, CheckpointWait wait)
@@ -277,9 +298,20 @@ public partial class SyscallManager
     }
 
     private sealed class CheckpointEpollWait(FiberTask task, LinuxFile file, EpollInode inode,
-        int fd, ulong pointer, int maxEvents, ulong? oldMask, bool timed) : ICheckpointFileWait
+        int fd, ulong pointer, int maxEvents, ulong? oldMask, bool timed) : ICheckpointFileWait, IDisposable
     {
         private EpollInode.CheckpointWaitRegistration? _registration;
+#if FIBER_NATIVE_KERNEL
+        private LinuxFile? _ownedPin;
+        internal void AdoptPin(LinuxFile value) => _ownedPin = value;
+        internal LinuxFile TakePin() => Interlocked.Exchange(ref _ownedPin, null) ?? throw new InvalidOperationException("Missing epoll wait pin.");
+#endif
+        public void Dispose()
+        {
+#if FIBER_NATIVE_KERNEL
+            Interlocked.Exchange(ref _ownedPin, null)?.Close();
+#endif
+        }
 
         public CheckpointWait Capture()
         {
@@ -297,6 +329,15 @@ public partial class SyscallManager
 
         public IDisposable Register(Action ready)
         {
+#if FIBER_NATIVE_KERNEL
+            // Restored waits are constructed from an existing descriptor rather than
+            // the syscall's lease transfer. Retain it once across every re-arm.
+            if (_ownedPin == null)
+            {
+                if (!file.TryGet()) throw new InvalidOperationException("Epoll description is closed.");
+                _ownedPin = file;
+            }
+#endif
             _registration = inode.RegisterCheckpointWait(() => { ready(); return true; });
             return _registration;
         }

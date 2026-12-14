@@ -13,10 +13,9 @@ public class MountFile : LinuxFile
         mount.Get(); // Extra reference for the DetachedMount property
     }
 
-    public override void Close()
+    protected override void OnFinalClose()
     {
         Mount?.Put();
         Mount = null!;
-        base.Close();
     }
 }

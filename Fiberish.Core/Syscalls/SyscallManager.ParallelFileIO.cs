@@ -168,6 +168,19 @@ public partial class SyscallManager
             if (offset >= 0)
                 return TryCopyResidentLayerRead(engine, layer, buffer, data, offset, out result);
 
+#if FIBER_NATIVE_KERNEL
+            lock (file.PositionGate)
+            {
+                if (!file.TryBeginPosition()) return false;
+                try
+                {
+                    if (!TryCopyResidentLayerRead(engine, layer, buffer, data, file.Position, out result)) return false;
+                    if (result > 0) file.Position += result;
+                    return true;
+                }
+                finally { file.EndPosition(); }
+            }
+#else
             lock (file.PositionGate)
             {
                 if (!TryCopyResidentLayerRead(engine, layer, buffer, data, file.Position, out result))
@@ -175,6 +188,7 @@ public partial class SyscallManager
                 if (result > 0) file.Position += result;
                 return true;
             }
+#endif
         }
         finally
         {
@@ -226,8 +240,17 @@ public partial class SyscallManager
             if (offset >= 0)
                 return TryRunParallelTmpfsIo(engine, task, file, inode, buffer, data, offset, write, out result);
 
+#if FIBER_NATIVE_KERNEL
+            lock (file.PositionGate)
+            {
+                if (!file.TryBeginPosition()) return false;
+                try { return TryRunParallelTmpfsIo(engine, task, file, inode, buffer, data, offset, write, out result); }
+                finally { file.EndPosition(); }
+            }
+#else
             lock (file.PositionGate)
                 return TryRunParallelTmpfsIo(engine, task, file, inode, buffer, data, offset, write, out result);
+#endif
         }
         finally
         {

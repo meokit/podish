@@ -14,6 +14,8 @@ internal sealed class NativeFileState : SafeHandleZeroOrMinusOneIsInvalid
     internal bool Get() => fk_file_get(this) != 0;
     internal bool TryGet() => fk_file_try_get(this) != 0;
     internal bool ReleaseReference() => fk_file_close(this) != 0;
+    internal bool TryBeginPosition() => fk_file_position_begin(this) != 0;
+    internal void EndPosition() => fk_file_position_end(this);
     internal long Position { get => fk_file_position(this); set => fk_file_set_position(this, value); }
     internal long Seek(long offset, int whence, ulong size, bool nonseekable) =>
         fk_file_seek(this, offset, whence, size, nonseekable ? 1 : 0);
@@ -39,6 +41,8 @@ internal sealed class NativeFileState : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern int fk_file_get(NativeFileState state);
     [DllImport(Lib)] private static extern int fk_file_try_get(NativeFileState state);
     [DllImport(Lib)] private static extern int fk_file_close(NativeFileState state);
+    [DllImport(Lib)] private static extern int fk_file_position_begin(NativeFileState state);
+    [DllImport(Lib)] private static extern void fk_file_position_end(NativeFileState state);
     [DllImport(Lib)] private static extern long fk_file_position(NativeFileState state);
     [DllImport(Lib)] private static extern void fk_file_set_position(NativeFileState state, long value);
     [DllImport(Lib)] private static extern long fk_file_seek(NativeFileState state, long offset, int whence, ulong size, int nonseekable);

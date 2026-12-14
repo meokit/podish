@@ -229,11 +229,9 @@ public partial class SyscallManager
 
         if (len <= 0) return ValueTask.FromResult(0);
 
-        var fileIn = GetFD(fdIn);
-        var fileOut = GetFD(fdOut);
-        if (fileIn == null || fileOut == null) return ValueTask.FromResult(-(int)Errno.EBADF);
-        var lease = new FileIoLease(fileIn, fileOut);
-        try { return lease.Complete(DoSplice(engine, task, fileIn, fileOut, offIn, offOut, len, flags), task); }
+        if (!FileIoLease.TryAcquirePair(this, fdIn, fdOut, out var fileIn, out var fileOut, out var lease))
+            return ValueTask.FromResult(-(int)Errno.EBADF);
+        try { return lease.Complete(DoSplice(engine, task, fileIn!, fileOut!, offIn, offOut, len, flags), task); }
         finally { lease.Dispose(); }
     }
 
@@ -472,11 +470,9 @@ public partial class SyscallManager
 
         if (len <= 0) return ValueTask.FromResult(0);
 
-        var fileIn = GetFD(fdIn);
-        var fileOut = GetFD(fdOut);
-        if (fileIn == null || fileOut == null) return ValueTask.FromResult(-(int)Errno.EBADF);
-        var lease = new FileIoLease(fileIn, fileOut);
-        try { return lease.Complete(DoTee(task, fileIn, fileOut, len, flags), task); }
+        if (!FileIoLease.TryAcquirePair(this, fdIn, fdOut, out var fileIn, out var fileOut, out var lease))
+            return ValueTask.FromResult(-(int)Errno.EBADF);
+        try { return lease.Complete(DoTee(task, fileIn!, fileOut!, len, flags), task); }
         finally { lease.Dispose(); }
     }
 

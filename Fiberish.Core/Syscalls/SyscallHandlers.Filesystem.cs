@@ -307,14 +307,20 @@ public partial class SyscallManager
     {
         if (length < 0) return ValueTask.FromResult(-(int)Errno.EINVAL);
 
-        var file = GetIoFD(fd);
-        if (file?.OpenedInode is not { } inode) return ValueTask.FromResult(-(int)Errno.EBADF);
-        if (inode.Type != InodeType.File || (file.Flags & FileFlags.O_ACCMODE) == FileFlags.O_RDONLY)
-            return ValueTask.FromResult(-(int)Errno.EINVAL);
-
-        if (inode is FuseInode fuse && engine.Owner is FiberTask task)
-            return fuse.ResizeAsync(task, length, file);
-        return TruncateOpenFile(engine, file, inode, length, false);
+        if (!FileIoLease.TryAcquire(this, fd, out var file, out var lease))
+            return ValueTask.FromResult(-(int)Errno.EBADF);
+        try
+        {
+            if (file!.IsPathOnly || file.OpenedInode is not { } inode) return ValueTask.FromResult(-(int)Errno.EBADF);
+            if (inode.Type != InodeType.File || (file.Flags & FileFlags.O_ACCMODE) == FileFlags.O_RDONLY)
+                return ValueTask.FromResult(-(int)Errno.EINVAL);
+            var task = engine.Owner as FiberTask;
+            var operation = inode is FuseInode fuse && task != null
+                ? fuse.ResizeAsync(task, length, file)
+                : TruncateOpenFile(engine, file, inode, length, false);
+            return lease.Complete(operation, task);
+        }
+        finally { lease.Dispose(); }
     }
 
     private ValueTask<int> TruncateOpenFile(Engine engine, LinuxFile file, Inode inode, long length, bool onlyExtend)
@@ -2068,13 +2074,15 @@ LocResolvedUtimens64:
 
     private ValueTask<int> SysFsync(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
-        var file = GetIoFD((int)a1);
-        if (file?.OpenedInode is not { } inode) return ValueTask.FromResult(-(int)Errno.EBADF);
-        if (inode.Type is InodeType.Fifo or InodeType.Socket)
-            return ValueTask.FromResult(-(int)Errno.EINVAL);
-        var task = engine.Owner as FiberTask;
-        var lease = new FileIoLease(file);
-        try { return lease.Complete(FsyncAsync(engine, file, inode, (int)a1, task), task); }
+        if (!FileIoLease.TryAcquire(this, (int)a1, out var file, out var lease))
+            return ValueTask.FromResult(-(int)Errno.EBADF);
+        try
+        {
+            if (file!.IsPathOnly || file.OpenedInode is not { } inode) return ValueTask.FromResult(-(int)Errno.EBADF);
+            if (inode.Type is InodeType.Fifo or InodeType.Socket) return ValueTask.FromResult(-(int)Errno.EINVAL);
+            var task = engine.Owner as FiberTask;
+            return lease.Complete(FsyncAsync(engine, file, inode, (int)a1, task), task);
+        }
         finally { lease.Dispose(); }
     }
 

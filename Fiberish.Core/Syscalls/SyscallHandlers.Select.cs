@@ -383,7 +383,14 @@ public partial class SyscallManager
 
             if (!checkRead && !checkWrite && !checkEx) continue;
 
+#if FIBER_NATIVE_KERNEL
+            var file = SharedFdTable.PinView(fds, i);
+            if (file == null) return -(int)Errno.EBADF;
+            try
+            {
+#else
             if (!fds.TryGetValue(i, out var file)) return -(int)Errno.EBADF;
+#endif
 
 #if FIBER_NATIVE_KERNEL
             var requested = (checkRead ? 1u : 0u) | (checkWrite ? 2u : 0u) | (checkEx ? 4u : 0u);
@@ -426,6 +433,10 @@ public partial class SyscallManager
                 ready++;
             }
 #endif
+#if FIBER_NATIVE_KERNEL
+            }
+            finally { file.Close(); }
+#endif
         }
 
         return ready;
@@ -459,8 +470,16 @@ public partial class SyscallManager
 
             if (pfd.Fd >= 0)
             {
+#if FIBER_NATIVE_KERNEL
+                var file = SharedFdTable.PinView(fds, pfd.Fd);
+                if (file != null)
+                {
+                    try
+                    {
+#else
                 if (fds.TryGetValue(pfd.Fd, out var file))
                 {
+#endif
                     var revents = file.IoInode switch
                     {
                         SignalFdInode signalfd when task != null => signalfd.Poll(task, pfd.Events),
@@ -479,6 +498,10 @@ public partial class SyscallManager
                         pfd.Revents = revents;
                         readyCount++;
                     }
+#if FIBER_NATIVE_KERNEL
+                    }
+                    finally { file.Close(); }
+#endif
                 }
                 else
                 {
@@ -552,6 +575,19 @@ public partial class SyscallManager
         if (!engine.CopyToUser(addr, buf))
             throw new InvalidOperationException($"EFAULT: Failed to write span to 0x{addr:x}");
     }
+
+#if FIBER_NATIVE_KERNEL
+    private sealed class PinnedWaitRegistration(IDisposable inner, LinuxFile file) : IDisposable
+    {
+        private IDisposable? _inner = inner;
+        private LinuxFile? _file = file;
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _inner, null)?.Dispose();
+            Interlocked.Exchange(ref _file, null)?.Close();
+        }
+    }
+#endif
 
     // --- Awaiters ---
 
@@ -739,8 +775,17 @@ public partial class SyscallManager
 
                 if (!checkRead && !checkWrite && !checkEx) continue;
 
+#if FIBER_NATIVE_KERNEL
+                var file = SharedFdTable.PinView(_fds, i);
+                if (file != null)
+                {
+                    var pinTransferred = false;
+                    try
+                    {
+#else
                 if (_fds.TryGetValue(i, out var file))
                 {
+#endif
                     short events = 0;
                     if (checkRead) events |= PollEvents.POLLIN;
                     if (checkWrite) events |= PollEvents.POLLOUT;
@@ -761,10 +806,18 @@ public partial class SyscallManager
                             registration = file.IoInode!.RegisterWaitHandle(file, ScheduleRePoll, events);
                         if (registration != null)
                         {
+#if FIBER_NATIVE_KERNEL
+                            registration = new PinnedWaitRegistration(registration, file);
+                            pinTransferred = true;
+#endif
                             _waitRegistrations.Add(registration);
                             _operation?.TryAddRegistration(TaskAsyncRegistration.From(registration));
                         }
                     }
+#if FIBER_NATIVE_KERNEL
+                    }
+                    finally { if (!pinTransferred) file.Close(); }
+#endif
                 }
             }
         }
@@ -935,8 +988,17 @@ public partial class SyscallManager
             {
                 var itemAddr = _fdsAddr + (ulong)i * (uint)sizeOfPollfd;
                 var pfd = ReadStruct<Pollfd>(_task.CPU, itemAddr);
+#if FIBER_NATIVE_KERNEL
+                var file = pfd.Fd >= 0 ? SharedFdTable.PinView(_fds, pfd.Fd) : null;
+                if (file != null)
+                {
+                    var pinTransferred = false;
+                    try
+                    {
+#else
                 if (pfd.Fd >= 0 && _fds.TryGetValue(pfd.Fd, out var file))
                 {
+#endif
                     var dispatcher = new SchedulerReadyDispatcher(_task.CommonKernel);
                     IDisposable? registration;
                     if (file.OpenedInode is SignalFdInode signalfd)
@@ -950,9 +1012,17 @@ public partial class SyscallManager
                         registration = file.IoInode!.RegisterWaitHandle(file, ScheduleRePoll, pfd.Events);
                     if (registration != null)
                     {
+#if FIBER_NATIVE_KERNEL
+                        registration = new PinnedWaitRegistration(registration, file);
+                        pinTransferred = true;
+#endif
                         _waitRegistrations.Add(registration);
                         _operation?.TryAddRegistration(TaskAsyncRegistration.From(registration));
                     }
+#if FIBER_NATIVE_KERNEL
+                    }
+                    finally { if (!pinTransferred) file.Close(); }
+#endif
                 }
             }
         }

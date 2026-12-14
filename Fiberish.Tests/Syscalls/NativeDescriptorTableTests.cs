@@ -1,6 +1,7 @@
 #if FIBER_NATIVE_KERNEL
 using Fiberish.Native;
 using Fiberish.Syscalls;
+using Fiberish.VFS;
 using Xunit;
 
 namespace Fiberish.Tests.Syscalls;
@@ -42,6 +43,47 @@ public sealed class NativeDescriptorTableTests
         Assert.Equal(2, child.Fds.Count);
         foreach (var entry in child.Drain()) entry.Close();
         Assert.Equal(1, finalCloses);
+    }
+
+    [Fact]
+    public void PairPinSurvivesRemovalAndSameDescriptionIsReleasedOnce()
+    {
+        using var env = new SyscallTestEnv();
+        var original = env.Invoke("SysEventFd2");
+        var file = env.Sm.GetFD(original, env.Task)!;
+        var closes = 0;
+        file.FinalClosing += () => Interlocked.Increment(ref closes);
+        var table = new SyscallManager.SharedFdTable();
+        file.Get();
+        Assert.Equal(0, table.Allocate(file, 0, 8, false));
+        Assert.Equal(1, table.Duplicate(0, 0, 8, false));
+        Assert.True(table.PinPair(0, 1, out var first, out var second, out var rollback));
+        Assert.Null(rollback);
+        Assert.Same(first, second);
+        Assert.Equal(0, env.Invoke("SysClose", (uint)original));
+        foreach (var retired in table.Drain()) retired.Close();
+        Assert.Equal(0, closes);
+        first!.Close();
+        Assert.Equal(1, closes);
+    }
+
+    [Fact]
+    public void MountFileKeepsMountUntilLastReferenceCloses()
+    {
+        var fs = FileSystemRegistry.Get("tmpfs")!;
+        var sb = fs.CreateAnonymousFileSystem().ReadSuper(fs, 0, "pin-mount", null);
+        var mount = new Mount(sb, sb.Root);
+        var file = new MountFile(mount);
+        var table = new SyscallManager.SharedFdTable();
+        Assert.Equal(0, table.Allocate(file, 0, 4, false));
+        var pin = table.PinFile(0);
+        Assert.Same(file, pin);
+        table.Remove(0)!.Close();
+        Assert.Same(mount, file.Mount);
+        Assert.Equal(1, mount.RefCount);
+        pin!.Close();
+        Assert.Null(file.Mount);
+        Assert.Equal(0, mount.RefCount);
     }
 
     [Fact]

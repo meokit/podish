@@ -5,6 +5,7 @@ pub struct FileState {
     refs: AtomicI32,
     position: AtomicI64,
     flags: AtomicI32,
+    position_busy: std::sync::atomic::AtomicBool,
 }
 
 #[no_mangle]
@@ -13,6 +14,7 @@ pub extern "C" fn fk_file_new() -> *mut FileState {
         refs: AtomicI32::new(1),
         position: AtomicI64::new(0),
         flags: AtomicI32::new(0),
+        position_busy: std::sync::atomic::AtomicBool::new(false),
     }))
 }
 #[no_mangle]
@@ -58,6 +60,19 @@ pub extern "C" fn fk_file_close(state: &FileState) -> i32 {
         }
     }
     0
+}
+// The reservation is an atomic ownership token; no Rust mutex is held while
+// host I/O runs or awaits. Contending workers defer to the owner.
+#[no_mangle]
+pub extern "C" fn fk_file_position_begin(state: &FileState) -> i32 {
+    state
+        .position_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok() as i32
+}
+#[no_mangle]
+pub extern "C" fn fk_file_position_end(state: &FileState) {
+    state.position_busy.store(false, Ordering::SeqCst);
 }
 #[no_mangle]
 pub extern "C" fn fk_file_position(state: &FileState) -> i64 {
@@ -202,11 +217,39 @@ pub extern "C" fn fk_file_partial_result(total: i32, result: i32) -> i32 {
 mod tests {
     use super::*;
     #[test]
+    fn position_reservation_has_one_owner_and_can_be_released() {
+        let state = std::sync::Arc::new(FileState {
+            refs: AtomicI32::new(1),
+            position: AtomicI64::new(0),
+            flags: AtomicI32::new(0),
+            position_busy: std::sync::atomic::AtomicBool::new(false),
+        });
+        let wins = AtomicI32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let state = state.clone();
+                let wins = &wins;
+                scope.spawn(move || {
+                    if fk_file_position_begin(&state) != 0 {
+                        wins.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(wins.load(Ordering::SeqCst), 1);
+        assert_eq!(fk_file_position_begin(&state), 0);
+        fk_file_position_end(&state);
+        assert_eq!(fk_file_position_begin(&state), 1);
+        fk_file_position_end(&state);
+    }
+
+    #[test]
     fn shared_state_and_final_close() {
         let state = FileState {
             refs: AtomicI32::new(1),
             position: AtomicI64::new(0),
             flags: AtomicI32::new(0),
+            position_busy: std::sync::atomic::AtomicBool::new(false),
         };
         fk_file_set_position(&state, 42);
         fk_file_set_flags(&state, 7);
@@ -223,6 +266,7 @@ mod tests {
             refs: AtomicI32::new(1),
             position: AtomicI64::new(0),
             flags: AtomicI32::new(0),
+            position_busy: std::sync::atomic::AtomicBool::new(false),
         };
         assert_eq!(fk_file_positioned_io(&state, -1, 0, 0), -22);
         assert_eq!(fk_file_positioned_io(&state, -1, 1, 1), 0);
@@ -250,6 +294,7 @@ mod tests {
             refs: AtomicI32::new(1),
             position: AtomicI64::new(10),
             flags: AtomicI32::new(1024),
+            position_busy: std::sync::atomic::AtomicBool::new(false),
         };
         assert_eq!(fk_file_seek(&state, 2, 1, 0, 0), 12);
         assert_eq!(fk_file_seek(&state, -1, 0, 0, 0), -22);
@@ -264,6 +309,7 @@ mod tests {
             refs: AtomicI32::new(i32::MAX),
             position: AtomicI64::new(0),
             flags: AtomicI32::new(0),
+            position_busy: std::sync::atomic::AtomicBool::new(false),
         };
         assert_eq!(fk_file_get(&state), 0);
         assert_eq!(fk_file_refs(&state), i32::MAX);
@@ -278,6 +324,7 @@ mod tests {
             refs: AtomicI32::new(1),
             position: AtomicI64::new(0),
             flags: AtomicI32::new(0),
+            position_busy: std::sync::atomic::AtomicBool::new(false),
         });
         let wins = AtomicI32::new(0);
         std::thread::scope(|scope| {
@@ -299,6 +346,7 @@ mod tests {
             refs: AtomicI32::new(1),
             position: AtomicI64::new(0),
             flags: AtomicI32::new(0),
+            position_busy: std::sync::atomic::AtomicBool::new(false),
         });
         std::thread::scope(|scope| {
             for _ in 0..8 {

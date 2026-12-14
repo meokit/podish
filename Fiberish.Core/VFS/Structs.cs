@@ -5572,6 +5572,8 @@ public class LinuxFile : IDisposable
     private Lock? _positionGate;
     internal Lock PositionGate => LazyInitializer.EnsureInitialized(ref _positionGate);
     public long Position { get => _fileState.Position; set => _fileState.Position = value; }
+    internal bool TryBeginPosition() => _fileState.TryBeginPosition();
+    internal void EndPosition() => _fileState.EndPosition();
     internal long Seek(long offset, int whence, ulong size, bool nonseekable) => _fileState.Seek(offset, whence, size, nonseekable);
     internal long IoOffset(long offset, bool shared, bool append, long size) => _fileState.IoOffset(offset, shared, append, size);
     internal int ValidatePositionedIo(long offset, bool allowCurrent, bool nonseekable) => _fileState.PositionedIo(offset, allowCurrent, nonseekable);
@@ -5796,8 +5798,11 @@ public class LinuxFile : IDisposable
         finally { mmapIoFile?.Close(); }
     }
 
+    protected virtual void OnFinalClose() { }
+
     private void CloseFinal(bool hasRetainedIoFile)
     {
+        OnFinalClose();
         // IN_CLOSE is tied to the open file description, not to an individual fd:
         // report it once, on the final close, including CLOEXEC/dup2/exit paths.
         // An mmap hold is not a close(2); a shared barrier defers the event until the

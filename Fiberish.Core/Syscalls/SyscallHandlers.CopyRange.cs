@@ -35,12 +35,15 @@ public partial class SyscallManager
         if ((flags & ~(SpliceFMove | SpliceFNonBlock | SpliceFMore | SpliceFGift)) != 0)
             return ValueTask.FromResult(-(int)Errno.EINVAL);
 
-        var file = GetFD(fd);
-        if (file == null || file.OpenedInode == null) return ValueTask.FromResult(-(int)Errno.EBADF);
-        if (file.IoInode is not PipeInode pipe) return ValueTask.FromResult(-(int)Errno.EBADF);
-        if (nrSegs == 0) return ValueTask.FromResult(0);
-        var lease = new FileIoLease(file);
-        try { return lease.Complete(DoVmsplice(engine, task, file, pipe, iovPtr, nrSegs, flags), task); }
+        if (!FileIoLease.TryAcquire(this, fd, out var file, out var lease))
+            return ValueTask.FromResult(-(int)Errno.EBADF);
+        try
+        {
+            if (file!.OpenedInode == null || file.IoInode is not PipeInode pipe)
+                return ValueTask.FromResult(-(int)Errno.EBADF);
+            if (nrSegs == 0) return ValueTask.FromResult(0);
+            return lease.Complete(DoVmsplice(engine, task, file, pipe, iovPtr, nrSegs, flags), task);
+        }
         finally { lease.Dispose(); }
     }
 
@@ -192,12 +195,14 @@ public partial class SyscallManager
     {
         if (engine.Owner is not FiberTask task) return ValueTask.FromResult(-(int)Errno.EPERM);
         if (a6 != 0) return ValueTask.FromResult(-(int)Errno.EINVAL);
-        var fileIn = GetFD((int)a1);
-        var fileOut = GetFD((int)a3);
-        if (fileIn?.OpenedInode == null || fileOut?.OpenedInode == null)
+        if (!FileIoLease.TryAcquirePair(this, (int)a1, (int)a3, out var fileIn, out var fileOut, out var lease))
             return ValueTask.FromResult(-(int)Errno.EBADF);
-        var lease = new FileIoLease(fileIn, fileOut);
-        try { return lease.Complete(CopyFileRangeAsync(engine, task, fileIn, fileOut, a2, a4, a5), task); }
+        try
+        {
+            if (fileIn!.OpenedInode == null || fileOut!.OpenedInode == null)
+                return ValueTask.FromResult(-(int)Errno.EBADF);
+            return lease.Complete(CopyFileRangeAsync(engine, task, fileIn, fileOut, a2, a4, a5), task);
+        }
         finally { lease.Dispose(); }
     }
 
