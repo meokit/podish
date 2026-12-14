@@ -44,13 +44,16 @@ internal sealed class EpollItem
 public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcherEdgeWaitSource
 {
     private const int EpollEventSize = 12;
+#if !FIBER_NATIVE_KERNEL
     private const int MaxEpollNestingEdges = 4;
+#endif
     private readonly HashSet<EpollInode> _parents = new();
     private readonly KernelScheduler _scheduler;
     private readonly AsyncWaitQueue _waitQueue;
     private readonly Dictionary<(int Fd, LinuxFile File), EpollItem> _watches = new();
 #if FIBER_NATIVE_KERNEL
     private readonly NativeEpoll _native = new();
+    private NativeEpollGraph Graph => NativeEpollGraph.For(SuperBlock.MemoryContext);
     private readonly NativeEpoll.WatchQueue _readyList;
     private readonly NativeEpoll.WatchQueue _deferredEdgeRearms;
     private readonly NativeEpoll.WaitQueue _blockedWaiters;
@@ -166,6 +169,9 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
         var dispatcher = new SchedulerReadyDispatcher(_scheduler);
         if (op == LinuxConstants.EPOLL_CTL_ADD)
         {
+#if FIBER_NATIVE_KERNEL
+            if (Graph.Contains(this, fd, targetFile)) return -(int)Errno.EEXIST;
+#else
             if (_watches.ContainsKey((fd, targetFile))) return -(int)Errno.EEXIST;
 
             if (targetFile.OpenedInode is EpollInode childEpoll)
@@ -175,6 +181,7 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
                 if (GetMaxAncestorEdges() + 1 + childEpoll.GetMaxDescendantEdges() > MaxEpollNestingEdges)
                     return -(int)Errno.EINVAL;
             }
+#endif
 
             var item = new EpollItem
             {
@@ -188,11 +195,25 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
             {
                 if (_released != 0) return -(int)Errno.EBADF;
 #if FIBER_NATIVE_KERNEL
-                _native.Add(item, events, data);
-#endif
+                var graphError = Graph.Add(this, fd, targetFile, targetFile.OpenedInode as EpollInode);
+                if (graphError != 0) return graphError;
+                try
+                {
+                    _native.Add(item, events, data);
+                    _watches[(fd, targetFile)] = item;
+                    item.TargetClosing = () => OnTargetClosing(item);
+                    targetFile.FinalClosing += item.TargetClosing;
+                }
+                catch
+                {
+                    Graph.Remove(this, fd, targetFile);
+                    throw;
+                }
+#else
                 _watches[(fd, targetFile)] = item;
                 item.TargetClosing = () => OnTargetClosing(item);
                 targetFile.FinalClosing += item.TargetClosing;
+#endif
             }
             if (targetFile.OpenedInode is EpollInode child) child._parents.Add(this);
 
@@ -201,11 +222,17 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
         }
         else if (op == LinuxConstants.EPOLL_CTL_DEL)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!Graph.Contains(this, fd, targetFile)) return -(int)Errno.ENOENT;
+#endif
             if (!_watches.TryGetValue((fd, targetFile), out var oldItem)) return -(int)Errno.ENOENT;
             RemoveWatch(oldItem);
         }
         else if (op == LinuxConstants.EPOLL_CTL_MOD)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!Graph.Contains(this, fd, targetFile)) return -(int)Errno.ENOENT;
+#endif
             if (!_watches.TryGetValue((fd, targetFile), out var item)) return -(int)Errno.ENOENT;
 #if FIBER_NATIVE_KERNEL
             if (!_native.Modify(item, events, data)) return -(int)Errno.EINVAL;
@@ -442,6 +469,7 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
         }
     }
 
+#if !FIBER_NATIVE_KERNEL
     private bool CanReach(EpollInode target)
     {
         foreach (var item in _watches.Values)
@@ -475,6 +503,8 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
             maxParent = Math.Max(maxParent, 1 + parent.GetMaxAncestorEdges());
         return maxParent;
     }
+
+#endif
 
     public override void Release(LinuxFile linuxFile)
     {
@@ -519,7 +549,16 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
     private void RemoveWatch(EpollItem item)
     {
         if (!IsWatchRegistered(item)) return;
+#if FIBER_NATIVE_KERNEL
+        var graphRemoval = 0;
+        lock (_lifetimeGate)
+        {
+            graphRemoval = Graph.Remove(this, item.Fd, item.File);
+            _watches.Remove((item.Fd, item.File));
+        }
+#else
         lock (_lifetimeGate) _watches.Remove((item.Fd, item.File));
+#endif
         item.File.FinalClosing -= item.TargetClosing;
         item.TargetClosing = null;
         item.WaitRegistration?.Dispose();
@@ -532,9 +571,13 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
         _readyList.Remove(item);
         item.IsReady = false;
 #endif
+#if FIBER_NATIVE_KERNEL
+        if (graphRemoval == 2 && item.File.OpenedInode is EpollInode child) child._parents.Remove(this);
+#else
         if (item.File.OpenedInode is EpollInode child &&
             !_watches.Values.Any(watch => ReferenceEquals(watch.File.OpenedInode, child)))
             child._parents.Remove(this);
+#endif
         if (_readyList.Count == 0) _waitQueue.Reset();
     }
 
@@ -566,7 +609,11 @@ public partial class EpollInode : TmpfsInode, IDispatcherWaitSource, IDispatcher
 
     private bool IsWatchRegistered(EpollItem item)
     {
+#if FIBER_NATIVE_KERNEL
+        return Graph.Contains(this, item.Fd, item.File) && _watches.TryGetValue((item.Fd, item.File), out var current) && ReferenceEquals(current, item);
+#else
         return _watches.TryGetValue((item.Fd, item.File), out var current) && ReferenceEquals(current, item);
+#endif
     }
 
     private bool IsWatchActive(EpollItem item) => Volatile.Read(ref _released) == 0 &&

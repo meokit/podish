@@ -398,10 +398,169 @@ extern "C" fn fk_epoll_wait_validate(count: i32, event_size: i32) -> i32 {
         0
     }
 }
+/// Runtime-local epoll graph. Keys include both fd and open-description identity.
+type GraphMap = std::collections::BTreeMap<u64, std::collections::BTreeMap<(i32, u64), u64>>;
+#[derive(Default)]
+pub struct EpollGraph(std::sync::Mutex<GraphMap>);
+#[no_mangle]
+pub extern "C" fn fk_epoll_graph_new() -> *mut EpollGraph {
+    Box::into_raw(Box::new(EpollGraph::default()))
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_epoll_graph_drop(graph: *mut EpollGraph) {
+    if !graph.is_null() {
+        drop(Box::from_raw(graph));
+    }
+}
+fn graph_children(graph: &GraphMap, id: u64) -> Vec<u64> {
+    graph.get(&id).map_or_else(Vec::new, |w| {
+        w.values().copied().filter(|&v| v != 0).collect()
+    })
+}
+fn graph_depth(graph: &GraphMap, id: u64, ancestors: bool) -> usize {
+    if ancestors {
+        graph
+            .iter()
+            .filter(|(_, w)| w.values().any(|&v| v == id))
+            .map(|(&parent, _)| 1 + graph_depth(graph, parent, true))
+            .max()
+            .unwrap_or(0)
+    } else {
+        graph_children(graph, id)
+            .into_iter()
+            .map(|child| 1 + graph_depth(graph, child, false))
+            .max()
+            .unwrap_or(0)
+    }
+}
+fn graph_reaches(graph: &GraphMap, from: u64, target: u64) -> bool {
+    let mut todo = vec![from];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(node) = todo.pop() {
+        if node == target {
+            return true;
+        }
+        if seen.insert(node) {
+            todo.extend(graph_children(graph, node));
+        }
+    }
+    false
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_epoll_graph_add(
+    graph: *mut EpollGraph,
+    parent: u64,
+    fd: i32,
+    file: u64,
+    child: u64,
+) -> i32 {
+    let Some(graph) = graph.as_ref() else {
+        return -22;
+    };
+    let mut g = graph.0.lock().unwrap();
+    if g.get(&parent).is_some_and(|w| w.contains_key(&(fd, file))) {
+        return -17;
+    }
+    if child != 0 {
+        if graph_reaches(&g, child, parent) {
+            return -40;
+        }
+        if graph_depth(&g, parent, true) + 1 + graph_depth(&g, child, false) > 4 {
+            return -22;
+        }
+    }
+    g.entry(parent).or_default().insert((fd, file), child);
+    0
+}
+/// Returns 2 if this removed the final edge to the child, 1 for another watch, 0 if absent.
+#[no_mangle]
+pub unsafe extern "C" fn fk_epoll_graph_remove(
+    graph: *mut EpollGraph,
+    parent: u64,
+    fd: i32,
+    file: u64,
+) -> i32 {
+    let Some(graph) = graph.as_ref() else {
+        return 0;
+    };
+    let mut g = graph.0.lock().unwrap();
+    let Some(w) = g.get_mut(&parent) else {
+        return 0;
+    };
+    let Some(child) = w.remove(&(fd, file)) else {
+        return 0;
+    };
+    let last = child != 0 && !w.values().any(|&v| v == child);
+    if w.is_empty() {
+        g.remove(&parent);
+    }
+    if last {
+        2
+    } else {
+        1
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_epoll_graph_contains(
+    graph: *mut EpollGraph,
+    parent: u64,
+    fd: i32,
+    file: u64,
+) -> i32 {
+    graph.as_ref().map_or(0, |g| {
+        g.0.lock()
+            .unwrap()
+            .get(&parent)
+            .is_some_and(|w| w.contains_key(&(fd, file))) as i32
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn concurrent_graph_additions_cannot_form_cycle() {
+        unsafe {
+            let graph = fk_epoll_graph_new();
+            let ptr = graph as usize;
+            let a =
+                std::thread::spawn(move || fk_epoll_graph_add(ptr as *mut EpollGraph, 1, 1, 11, 2));
+            let b =
+                std::thread::spawn(move || fk_epoll_graph_add(ptr as *mut EpollGraph, 2, 2, 22, 1));
+            let (a, b) = (a.join().unwrap(), b.join().unwrap());
+            assert!((a == 0 && b == -40) || (b == 0 && a == -40));
+            fk_epoll_graph_drop(graph);
+        }
+    }
+    #[test]
+    fn graph_depth_limit_and_file_identity() {
+        unsafe {
+            let g = fk_epoll_graph_new();
+            for id in 1..5 {
+                assert_eq!(fk_epoll_graph_add(g, id, 4, id + 100, id + 1), 0);
+            }
+            assert_eq!(fk_epoll_graph_add(g, 5, 4, 105, 6), -22);
+            assert_eq!(fk_epoll_graph_add(g, 1, 4, 999, 0), 0);
+            assert_eq!(fk_epoll_graph_add(g, 1, 4, 999, 0), -17);
+            fk_epoll_graph_drop(g);
+        }
+    }
+    #[test]
+    fn nested_graph_identity_and_removal() {
+        unsafe {
+            let g = fk_epoll_graph_new();
+            assert_eq!(fk_epoll_graph_add(g, 1, 4, 44, 2), 0);
+            assert_eq!(fk_epoll_graph_add(g, 1, 4, 44, 2), -17);
+            assert_eq!(fk_epoll_graph_add(g, 1, 5, 44, 2), 0);
+            assert_eq!(fk_epoll_graph_add(g, 2, 4, 45, 3), 0);
+            assert_eq!(fk_epoll_graph_add(g, 3, 4, 46, 1), -40);
+            assert_eq!(fk_epoll_graph_remove(g, 1, 4, 44), 1);
+            assert_eq!(fk_epoll_graph_remove(g, 1, 5, 44), 2);
+            assert_eq!(fk_epoll_graph_contains(g, 1, 5, 44), 0);
+            fk_epoll_graph_drop(g);
+        }
+    }
     #[test]
     fn syscall_poll_masks_timeout_and_epoll_validation() {
         let mut timeout = -1;

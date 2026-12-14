@@ -1,5 +1,6 @@
 using Fiberish.Core;
 using Fiberish.Native;
+using Fiberish.Memory;
 
 namespace Fiberish.VFS;
 
@@ -34,7 +35,9 @@ public sealed partial class FileLockState
     public const short F_UNLCK = 2;
 
     private static readonly Lock WaitGraphGate = new();
+#if !FIBER_NATIVE_KERNEL
     private static readonly Dictionary<object, HashSet<object>> BlockedOnOwners = new(ReferenceEqualityComparer.Instance);
+#endif
 
     private readonly Lock _gate = new();
 #if FIBER_NATIVE_KERNEL
@@ -344,7 +347,7 @@ public sealed partial class FileLockState
                 if (result < 0)
                 {
                     if (blockingOwners == null || task == null) return -(int)Errno.EAGAIN;
-                    if (!TryRegisterWaitEdge(ownerKey, blockingOwners)) return -(int)Errno.EDEADLK;
+                    if (!TryRegisterWaitEdge(task!.Process.Mem.MemoryContext, ownerKey, blockingOwners)) return -(int)Errno.EDEADLK;
                     waiter = new LockWaiter(task.CommonKernel);
                     _recordWaiters.Add(waiter);
                 }
@@ -388,7 +391,7 @@ public sealed partial class FileLockState
                     }
                     else
                     {
-                        if (!TryRegisterWaitEdge(ownerKey, blockingOwners))
+                        if (!TryRegisterWaitEdge(task!.Process.Mem.MemoryContext, ownerKey, blockingOwners))
                             return -(int)Errno.EDEADLK;
 
                         waiter = new LockWaiter(task!.CommonKernel);
@@ -412,7 +415,7 @@ public sealed partial class FileLockState
             finally
             {
                 lock (_gate) _recordWaiters.Remove(waiter!);
-                ClearWaitEdges(ownerKey);
+                ClearWaitEdges(task!.Process.Mem.MemoryContext, ownerKey);
             }
         }
     }
@@ -578,10 +581,13 @@ public sealed partial class FileLockState
     }
 
 #endif
-    private static bool TryRegisterWaitEdge(object waiterOwner, List<object> blockers)
+    private static bool TryRegisterWaitEdge(MemoryRuntimeContext runtime, object waiterOwner, List<object> blockers)
     {
         lock (WaitGraphGate)
         {
+#if FIBER_NATIVE_KERNEL
+            return NativeFileWaitGraph.For(runtime).Register(waiterOwner, blockers);
+#else
             var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
             var stack = new Stack<object>();
             for (var i = 0; i < blockers.Count; i++)
@@ -623,14 +629,19 @@ public sealed partial class FileLockState
                 set.Add(blockers[i]);
 
             return true;
+#endif
         }
     }
 
-    private static void ClearWaitEdges(object waiterOwner)
+    private static void ClearWaitEdges(MemoryRuntimeContext runtime, object waiterOwner)
     {
         lock (WaitGraphGate)
         {
+#if FIBER_NATIVE_KERNEL
+            NativeFileWaitGraph.For(runtime).Clear(waiterOwner);
+#else
             BlockedOnOwners.Remove(waiterOwner);
+#endif
         }
     }
 

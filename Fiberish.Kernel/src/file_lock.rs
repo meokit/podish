@@ -263,10 +263,95 @@ pub extern "C" fn fk_lock_flock_op(operation: i32) -> i32 {
         -22
     }
 }
+/// Runtime-scoped wait-for graph shared across inode lock domains.
+#[derive(Default)]
+pub struct WaitGraph(std::sync::Mutex<std::collections::HashMap<u64, BTreeSet<u64>>>);
+#[no_mangle]
+pub extern "C" fn fk_lock_wait_graph_new() -> *mut WaitGraph {
+    Box::into_raw(Box::new(WaitGraph::default()))
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_lock_wait_graph_drop(graph: *mut WaitGraph) {
+    if !graph.is_null() {
+        drop(Box::from_raw(graph));
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_lock_wait_graph_register(
+    graph: *mut WaitGraph,
+    owner: u64,
+    blockers: *const u64,
+    count: usize,
+) -> i32 {
+    let Some(graph) = graph.as_ref() else {
+        return 0;
+    };
+    if count != 0 && blockers.is_null() {
+        return 0;
+    }
+    let blockers = if count == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(blockers, count)
+    };
+    let mut edges = graph.0.lock().unwrap();
+    let mut stack = blockers.to_vec();
+    let mut seen = BTreeSet::new();
+    while let Some(node) = stack.pop() {
+        if node == owner {
+            return 0;
+        }
+        if !seen.insert(node) {
+            continue;
+        }
+        if let Some(next) = edges.get(&node) {
+            stack.extend(next.iter().copied());
+        }
+    }
+    edges.insert(owner, blockers.iter().copied().collect());
+    1
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_lock_wait_graph_clear(graph: *mut WaitGraph, owner: u64) {
+    if let Some(graph) = graph.as_ref() {
+        graph.0.lock().unwrap().remove(&owner);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn concurrent_wait_edges_cannot_form_cycle() {
+        unsafe {
+            let graph = fk_lock_wait_graph_new();
+            let ptr = graph as usize;
+            let a = std::thread::spawn(move || {
+                fk_lock_wait_graph_register(ptr as *mut WaitGraph, 1, [2].as_ptr(), 1)
+            });
+            let b = std::thread::spawn(move || {
+                fk_lock_wait_graph_register(ptr as *mut WaitGraph, 2, [1].as_ptr(), 1)
+            });
+            let (a, b) = (a.join().unwrap(), b.join().unwrap());
+            assert_eq!(a + b, 1);
+            fk_lock_wait_graph_drop(graph);
+        }
+    }
+    #[test]
+    fn wait_graph_detects_cross_domain_cycles_and_preserves_old_edges() {
+        unsafe {
+            let graph = fk_lock_wait_graph_new();
+            assert_eq!(fk_lock_wait_graph_register(graph, 1, [2].as_ptr(), 1), 1);
+            assert_eq!(fk_lock_wait_graph_register(graph, 2, [3].as_ptr(), 1), 1);
+            assert_eq!(fk_lock_wait_graph_register(graph, 3, [1].as_ptr(), 1), 0);
+            assert_eq!(fk_lock_wait_graph_register(graph, 2, [1].as_ptr(), 1), 0);
+            assert_eq!(fk_lock_wait_graph_register(graph, 3, [2].as_ptr(), 1), 0);
+            fk_lock_wait_graph_clear(graph, 2);
+            assert_eq!(fk_lock_wait_graph_register(graph, 3, [1].as_ptr(), 1), 1);
+            fk_lock_wait_graph_drop(graph);
+        }
+    }
     #[test]
     fn range_validation_handles_reverse_and_overflow() {
         let (mut first, mut last) = (0, 0);
