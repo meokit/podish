@@ -24,6 +24,9 @@ pub struct Pipe {
     writers: i32,
     reader_generation: u64,
     writer_generation: u64,
+    readers_closed: bool,
+    writers_closed: bool,
+    lifecycle_closed: bool,
 }
 
 impl Pipe {
@@ -121,6 +124,9 @@ pub extern "C" fn fk_pipe_new(limit: i32, packet_mode: i32) -> *mut Pipe {
         writers: 0,
         reader_generation: 0,
         writer_generation: 0,
+        readers_closed: false,
+        writers_closed: false,
+        lifecycle_closed: false,
     };
     if fk_pipe_resize(&mut pipe, limit) < 0 {
         return std::ptr::null_mut();
@@ -135,6 +141,58 @@ pub extern "C" fn fk_pipe_endpoint_count(p: &Pipe, writer: i32) -> i32 {
     } else {
         p.readers
     }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_pipe_capacity(p: &Pipe) -> i32 {
+    p.limit as i32
+}
+#[no_mangle]
+pub extern "C" fn fk_pipe_peer_closed(p: &Pipe, writer: i32) -> i32 {
+    if writer != 0 {
+        p.writers_closed as i32
+    } else {
+        p.readers_closed as i32
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_pipe_restore_closed(p: &mut Pipe, readers: i32, writers: i32) {
+    p.readers_closed = readers != 0;
+    p.writers_closed = writers != 0;
+}
+#[no_mangle]
+pub extern "C" fn fk_pipe_close_begin(p: &mut Pipe) -> i32 {
+    if p.lifecycle_closed {
+        return 0;
+    }
+    p.lifecycle_closed = true;
+    p.readers_closed = true;
+    p.writers_closed = true;
+    1
+}
+#[no_mangle]
+pub extern "C" fn fk_pipe_is_closed(p: &Pipe) -> i32 {
+    p.lifecycle_closed as i32
+}
+
+#[no_mangle]
+pub extern "C" fn fk_pipe_resize_plan(
+    requested: i32,
+    max: i32,
+    privileged: i32,
+    array_max: i32,
+) -> i64 {
+    if requested < 0 {
+        return EINVAL as i64;
+    }
+    let target = (requested.max(PIPE_BUF as i32) as u64).next_power_of_two();
+    if privileged == 0 && target > max as u64 {
+        return -1;
+    }
+    if target > array_max as u64 {
+        return ENOMEM as i64;
+    }
+    target as i64
 }
 
 #[no_mangle]
@@ -178,16 +236,24 @@ pub extern "C" fn fk_pipe_endpoint_change(p: &mut Pipe, mode: i32, add: i32) -> 
         if add != 0 {
             p.readers += 1;
             p.reader_generation = p.reader_generation.wrapping_add(1);
+            p.readers_closed = false;
         } else {
             p.readers -= 1;
+            if p.readers == 0 {
+                p.readers_closed = true;
+            }
         }
     }
     if write {
         if add != 0 {
             p.writers += 1;
             p.writer_generation = p.writer_generation.wrapping_add(1);
+            p.writers_closed = false;
         } else {
             p.writers -= 1;
+            if p.writers == 0 {
+                p.writers_closed = true;
+            }
         }
     }
     0
@@ -511,5 +577,27 @@ mod tests {
         assert_eq!(fk_pipe_needs_peer(&p, 0, generation, 0), 0);
         assert_eq!(fk_pipe_endpoint_change(&mut p, 1, 0), EINVAL);
         assert_eq!(fk_pipe_endpoint_change(&mut p, 0, 0), 0);
+    }
+
+    #[test]
+    fn resize_and_closed_endpoint_state_follow_native_policy() {
+        let mut p = pipe(false);
+        assert_eq!(fk_pipe_resize_plan(-1, 65536, 0, i32::MAX), EINVAL as i64);
+        assert_eq!(fk_pipe_resize_plan(4097, 4096, 0, i32::MAX), -1);
+        assert_eq!(fk_pipe_resize_plan(4097, 4096, 1, i32::MAX), 8192);
+        assert_eq!(
+            fk_pipe_resize_plan(i32::MAX, i32::MAX, 1, i32::MAX),
+            ENOMEM as i64
+        );
+        fk_pipe_restore_closed(&mut p, 1, 1);
+        assert_eq!(fk_pipe_peer_closed(&p, 0), 1);
+        assert_eq!(fk_pipe_endpoint_change(&mut p, 2, 1), 0);
+        assert_eq!(fk_pipe_peer_closed(&p, 0), 0);
+        assert_eq!(fk_pipe_endpoint_change(&mut p, 0, 0), 0);
+        assert_eq!(fk_pipe_peer_closed(&p, 0), 1);
+        assert_eq!(fk_pipe_peer_closed(&p, 1), 0);
+        assert_eq!(fk_pipe_close_begin(&mut p), 1);
+        assert_eq!(fk_pipe_close_begin(&mut p), 0);
+        assert_eq!(fk_pipe_peer_closed(&p, 1), 1);
     }
 }

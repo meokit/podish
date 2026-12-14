@@ -22,6 +22,14 @@ internal sealed unsafe class NativePipe : SafeHandleZeroOrMinusOneIsInvalid
     }
 
     internal int Count => IsClosed ? 0 : fk_pipe_count(this);
+    internal int Capacity => fk_pipe_capacity(this);
+    internal bool ReadersClosed => IsClosed || fk_pipe_peer_closed(this, 0) != 0;
+    internal bool WritersClosed => IsClosed || fk_pipe_peer_closed(this, 1) != 0;
+    internal bool LifecycleClosed => IsClosed || fk_pipe_is_closed(this) != 0;
+    internal bool BeginClose() => !IsClosed && fk_pipe_close_begin(this) != 0;
+    internal void RestoreClosed(bool readers, bool writers) => fk_pipe_restore_closed(this, readers ? 1 : 0, writers ? 1 : 0);
+    internal static long ResizePlan(int requested, int maximum, bool privileged, int arrayMaximum) =>
+        fk_pipe_resize_plan(requested, maximum, privileged ? 1 : 0, arrayMaximum);
     internal int Space => IsClosed ? 0 : fk_pipe_space(this);
     internal int Resize(int capacity) => fk_pipe_resize(this, capacity);
     internal int EndpointCount(bool writer) => fk_pipe_endpoint_count(this, writer ? 1 : 0);
@@ -100,6 +108,12 @@ internal sealed unsafe class NativePipe : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern ulong fk_pipe_peer_snapshot(NativePipe pipe, int mode);
     [DllImport(Lib)] private static extern int fk_pipe_needs_peer(NativePipe pipe, int mode, ulong generation, int nonblock);
     [DllImport(Lib)] private static extern int fk_pipe_count(NativePipe pipe);
+    [DllImport(Lib)] private static extern int fk_pipe_capacity(NativePipe pipe);
+    [DllImport(Lib)] private static extern int fk_pipe_peer_closed(NativePipe pipe, int writer);
+    [DllImport(Lib)] private static extern int fk_pipe_is_closed(NativePipe pipe);
+    [DllImport(Lib)] private static extern int fk_pipe_close_begin(NativePipe pipe);
+    [DllImport(Lib)] private static extern void fk_pipe_restore_closed(NativePipe pipe, int readers, int writers);
+    [DllImport(Lib)] private static extern long fk_pipe_resize_plan(int requested, int max, int privileged, int arrayMax);
     [DllImport(Lib)] private static extern int fk_pipe_packet_count(NativePipe pipe);
     [DllImport(Lib)] private static extern int fk_pipe_space(NativePipe pipe);
     [DllImport(Lib)] private static extern int fk_pipe_poll(NativePipe pipe, int mode, int events, int closed, int hup);

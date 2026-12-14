@@ -24,7 +24,11 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
 {
     private const int DefaultCapacity = 65536; // 64KB default pipe buffer
     public const int PipeBuf = 4096;
+#if FIBER_NATIVE_KERNEL
+    private int _capacity => _ring.Capacity;
+#else
     private int _capacity;
+#endif
     private readonly bool _packetMode;
 #if FIBER_NATIVE_KERNEL
     private readonly NativePipe _ring;
@@ -45,20 +49,23 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
     private readonly WaitHandle _readHandle;
     private readonly PooledReadWriteWaitQueues _waitQueues;
     private readonly WaitHandle _writeHandle;
-    private bool _lifecycleClosed;
 #if FIBER_NATIVE_KERNEL
+    private bool _lifecycleClosed => _ring.LifecycleClosed;
+    private bool _readersClosed => _ring.ReadersClosed;
+    private bool _writersClosed => _ring.WritersClosed;
     private int _readerCount => _ring.EndpointCount(false);
     private int _writerCount => _ring.EndpointCount(true);
     private ulong _readerGeneration => _ring.EndpointGeneration(false);
     private ulong _writerGeneration => _ring.EndpointGeneration(true);
 #else
+    private bool _lifecycleClosed;
+    private bool _readersClosed;
+    private bool _writersClosed;
     private int _readerCount;
     private int _writerCount;
     private ulong _readerGeneration;
     private ulong _writerGeneration;
 #endif
-    private bool _readersClosed;
-    private bool _writersClosed;
     private int _pipeAccountUid = -1;
     private int _pipeAccountPages;
     private bool _pipeAccountReleased;
@@ -111,7 +118,9 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         _writeHandle = waitQueues.WriteQueue;
         _pipeAccountUid = accountUid;
         _pipeAccountPages = accountPages;
+#if !FIBER_NATIVE_KERNEL
         _capacity = initialCap;
+#endif
         Type = InodeType.Fifo;
         Mode = 0x1000 | 0x1FF; // FIFO + 777
         if (namedOwner == null)
@@ -119,12 +128,15 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         else
         {
             SuperBlock = namedOwner.SuperBlock;
+#if !FIBER_NATIVE_KERNEL
             _readersClosed = _writersClosed = true;
+#endif
         }
         try
         {
 #if FIBER_NATIVE_KERNEL
-            _ring = new NativePipe(_capacity, _packetMode);
+            _ring = new NativePipe(initialCap, _packetMode);
+            if (_namedOwner != null) _ring.RestoreClosed(true, true);
 #else
             _buffer = ArrayPool<byte>.Shared.Rent(_capacity);
 #endif
@@ -197,11 +209,12 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
                 throw new IOException("Restored pipe exceeds the scheduler's per-user page limit.");
             pipe._pipeAccountUid = snapshot.AccountingUid;
             pipe._pipeAccountPages = snapshot.Capacity / PipeBuf;
-            pipe._readersClosed = snapshot.Readers == 0;
-            pipe._writersClosed = snapshot.Writers == 0;
 #if FIBER_NATIVE_KERNEL
+            pipe._ring.RestoreClosed(snapshot.Readers == 0, snapshot.Writers == 0);
             pipe._ring.Restore(snapshot.Bytes, snapshot.PacketLengths);
 #else
+            pipe._readersClosed = snapshot.Readers == 0;
+            pipe._writersClosed = snapshot.Writers == 0;
             pipe._count = snapshot.Bytes.Length;
             pipe._head = pipe._count % pipe._capacity;
             snapshot.Bytes.CopyTo(pipe._buffer, 0);
@@ -236,6 +249,11 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
 
     public int SetPipeSize(int requestedSize, bool isPrivileged)
     {
+#if FIBER_NATIVE_KERNEL
+        var planned = NativePipe.ResizePlan(requestedSize, _waitQueues.Scheduler.PipeMaxSize, isPrivileged, Array.MaxLength);
+        if (planned < 0) return (int)planned;
+        var target = (int)planned;
+#else
         if (requestedSize < 0)
             return -(int)Errno.EINVAL;
 
@@ -249,6 +267,7 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         if (targetBytes > Array.MaxLength)
             return -(int)Errno.ENOMEM;
         var target = (int)targetBytes;
+#endif
 
         using (EnterStateScope())
         {
@@ -297,7 +316,9 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
                 ArrayPool<byte>.Shared.Return(_buffer, clearArray: false);
             _buffer = newBuffer;
 #endif
+#if !FIBER_NATIVE_KERNEL
             _capacity = target;
+#endif
             if (pageDelta < 0 && _pipeAccountUid >= 0)
                 _waitQueues.Scheduler.ReleasePipePages(_pipeAccountUid, -pageDelta);
             _pipeAccountPages = targetPages;
@@ -478,7 +499,9 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             _readerCount++;
             _readerGeneration++;
 #endif
+#if !FIBER_NATIVE_KERNEL
             _readersClosed = false;
+#endif
             if (_namedOwner != null)
             {
                 _openQueue?.Signal();
@@ -497,7 +520,9 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             _writerCount++;
             _writerGeneration++;
 #endif
+#if !FIBER_NATIVE_KERNEL
             _writersClosed = false;
+#endif
             if (_namedOwner != null)
             {
                 if (_count == 0) _readHandle.Reset();
@@ -517,7 +542,9 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
 #endif
             if (_readerCount <= 0)
             {
+#if !FIBER_NATIVE_KERNEL
                 _readersClosed = true;
+#endif
                 _writeHandle.Set(); // Wake up writers (EPIPE)
             }
 
@@ -537,7 +564,9 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
 #endif
             if (_writerCount <= 0)
             {
+#if !FIBER_NATIVE_KERNEL
                 _writersClosed = true;
+#endif
                 _readHandle.Set(); // Wake up readers (EOF)
             }
 
@@ -1280,10 +1309,16 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
 
     private void CloseLifecycleOnce()
     {
+#if FIBER_NATIVE_KERNEL
+        if (!_ring.BeginClose())
+#else
         if (_lifecycleClosed)
+#endif
             return;
 
+#if !FIBER_NATIVE_KERNEL
         _lifecycleClosed = true;
+#endif
 
         _asyncReaders?.Clear();
 #if !FIBER_NATIVE_KERNEL
@@ -1297,8 +1332,10 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         _readerCount = 0;
         _writerCount = 0;
 #endif
+#if !FIBER_NATIVE_KERNEL
         _readersClosed = true;
         _writersClosed = true;
+#endif
         _readHandle.Reset();
         _writeHandle.Reset();
         ReleasePipeAccount();
