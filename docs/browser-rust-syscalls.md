@@ -42,7 +42,7 @@ Native 和 Browser 的所有构建共用 Rust 的 futex 队列、文件描述符
 
 ## 胶水层和验证
 
-[生成器](../scripts/gen_kernel_abi.py)读取 Rust 的受限 C ABI 声明，生成 task、registry、pipe、event、futex、fd 和 io_queue 的 P/Invoke 声明、futex、fd 和 I/O 请求记录、文件表的授权与副本上限、C# 和 C++ 共用的轮次布局、动作码和 Browser 入口声明。C# 保留句柄所有权与驱动对象。其余手写导入检查符号、参数数量和可识别的标量宽度、指针不匹配。手写结构体和枚举仍需独立验证。
+[生成器](../scripts/gen_kernel_abi.py)读取 Rust 的受限 C ABI 声明，生成 task、registry、pipe、event、futex、fd、io_queue 和 shmem 的 P/Invoke 声明、futex、fd 和 I/O 请求记录、文件表的授权与副本上限、C# 和 C++ 共用的轮次布局、动作码和 Browser 入口声明。C# 保留句柄所有权与驱动对象。其余手写导入检查符号、参数数量和可识别的标量宽度、指针不匹配。手写结构体和枚举仍需独立验证。
 
 按[构建步骤](browser-smp.md#复现)发布 AArch64 SMP 包，使用该步骤的 `OUT`。Rust 签名或布局变化后先运行 `python3 scripts/gen_kernel_abi.py`，再一起重建 Rust、CPU 和 C#。
 
@@ -127,7 +127,7 @@ python3 -B tests/browser/opfs_read.py "$I386_OUT/wwwroot" --arch i386 --chromium
 - [path_bytes](../Fiberish.Kernel/src/path_bytes.rs) 按字节检查长度、拆分创建路径并扫描分量，保留非 UTF-8 名字。[path](../Fiberish.Kernel/src/path.rs) 保存符号链接展开栈、剩余链接预算和遍历位置。[C# 调用方](../Fiberish.Core/Syscalls/PathResolution/PathWalker.Native.cs)执行 Rust 要求的查找、权限检查、挂载跨越和驱动回调。
 - [namei](../Fiberish.Kernel/src/namei.rs) 决定打开标志、创建、删除、改名和部分 openat2 解析规则。[directory](../Fiberish.Kernel/src/directory.rs) 负责目录记录布局、名字预留和交换顺序。
 - [dcache](../Fiberish.Kernel/src/dcache.rs)、[mount](../Fiberish.Kernel/src/mount.rs) 和 [superblock](../Fiberish.Kernel/src/superblock.rs) 管理目录项、挂载拓扑、引用和回收。[inode](../Fiberish.Kernel/src/inode.rs) 管理别名和分类引用。映射按 64 位地址空间 ID 计数，同一地址空间的多个 VMA 片段共享一个托管引用，解除最后一个片段后释放。
-- 具体驱动、Browser 的 DAC 权限检查和托管对象保活仍在 C#。tmpfs 和 memfd 的内容迁移安排在下一批。
+- 具体驱动、Browser 的 DAC 权限检查和托管对象保活仍在 C#。
 
 [Chrome 测试](../tests/browser/vfs_path.py)运行[静态 Linux 客户机](../tests/browser/vfs_path_guest.c)，验证多级符号链接创建、循环、路径长度、非 UTF-8 改名、硬链接、目录枚举、O_PATH 和截断。它还验证跨挂载限制、延迟卸载后 fd 和映射的有效性。三个读取线程在每次文件名交换后复制并读取同一复用的 fd，共检查 16 轮。屏障将每次替换和后续读取分开。
 
@@ -138,6 +138,16 @@ for n in 1 2 4; do
 done
 python3 -B tests/browser/vfs_path.py "$I386_OUT/wwwroot" --arch i386 --chromium "$CHROME"
 ```
+
+## tmpfs 与 memfd
+
+第 11 批在两种 Browser 架构和 Native 上共用 [shmem](../Fiberish.Kernel/src/shmem.rs) 与 [page_cache](../Fiberish.Kernel/src/page_cache.rs)。Rust 管理文件长度、挂载配额、封印、稀疏页索引、分块复制、截断和写回顺序。硬链接、重新打开的 memfd 和共享映射都访问同一份页数据。C# 负责获取驻留页、标脏、通知地址空间和协调独立打开文件的追加写入。
+
+挂载的 `size=` 仍按逻辑文件长度计费。写入前预留可能增长的字节，短写只保留完成部分的费用。运行时内存配额单独限制驻留页。页区间的右端点使用 32 位无符号整数，因此文件最大长度为 `(2^32 - 1) × 4096` 字节。超过该范围的写入和截断返回 `EFBIG`。
+
+上节的 `vfs_path.py` 还会运行 tmpfs 和 memfd 测试。客机在 4 GiB 以上写入一个字节，核对低地址空洞、页索引越界拒绝、跨页映射写入、截断再增长的清零范围，并验证三个线程分别打开文件后追加的 96 条记录。memfd 测试检查封印失败时的原子性，以及已有映射在 `F_SEAL_FUTURE_WRITE` 后仍可写入和同步。
+
+这批没有扩展 Worker 的直接系统调用范围。调度线程继续处理普通文件读写和映射变更。已有的 memfd 直接读取仍受每轮页授权限制。
 
 ## Chrome 对照
 
@@ -168,7 +178,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进 tmpfs 和 memfd 存储迁移，先验证稀疏页、截断、封印和并发追加，再扩展页缓存和读写路径。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 12 批，共享打开文件的偏移和读写完成逻辑，验证 dup 后的共享偏移、短读写及别名失效。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。

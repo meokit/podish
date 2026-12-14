@@ -41,6 +41,7 @@ See the [migration plan](native-rust-roadmap.md) for the scope and verification 
 | [mm_syscall](../Fiberish.Kernel/src/mm_syscall.rs) | Mapping arguments, heap and remap actions, lock limits, advice and sync windows | ABI decoding, resource queries and executing requested effects |
 | [mm_object](../Fiberish.Kernel/src/mm_object.rs), [owner_pages](../Fiberish.Kernel/src/owner_pages.rs), [page_index](../Fiberish.Kernel/src/page_index.rs) | Anonymous object lineage, attachment slots, resident transfer, backing visibility, sparse and dense PTE directories | Payload roots, per-owner gates and mapping effects |
 | [rmap](../Fiberish.Kernel/src/rmap.rs), [window_cache](../Fiberish.Kernel/src/window_cache.rs) | Reverse-map aliases, host window identity, page leases, lock runs and retirement | Root arrays, mapped handles and OS lock calls |
+| [shmem](../Fiberish.Kernel/src/shmem.rs) | Shared tmpfs and memfd file length, growth reservations, sparse transfers, mount accounting and seals | Inode gate, mapping page acquisition, timestamps, memfd display name and writable mapping census |
 | [sysv_shm](../Fiberish.Kernel/src/sysv_shm.rs) | Shared memory identifiers, attach and removal decisions | Referenced files and address-space effects |
 | [pages](../Fiberish.Kernel/src/pages.rs), [page_cache](../Fiberish.Kernel/src/page_cache.rs), [pressure](../Fiberish.Kernel/src/pressure.rs) | Backing segments and runs, slot generations, page references, inode page directory, writeback plans, quota and reclaim | Host memory, file mappings, physical page handoff, driver I/O and OS locking |
 | [coherence](../Fiberish.Kernel/src/coherence.rs) | Deferred remaps, invalidation batches, write protection, engine membership and observation sequences | Engine references, cache reset and TLB actions |
@@ -55,8 +56,9 @@ See the [migration plan](native-rust-roadmap.md) for the scope and verification 
 | [epoll](../Fiberish.Kernel/src/epoll.rs) | Interest masks, nested epoll graph, edges, one-shot state and ready queue rotation | Driver polling, listener subscriptions and wait dispatch |
 | [event](../Fiberish.Kernel/src/event.rs) | eventfd counters, timerfd expiration and readiness | Clock conversion, timer registration and notifications |
 
-The C++ CPU/JIT and C# devices, drivers, Binder implementation, concrete
-filesystems, Linux syscall decoding and global scheduler admission retain their roles.
+The C++ CPU/JIT and C# devices, host drivers, Binder implementation,
+remaining filesystem providers, Linux syscall decoding and global scheduler
+admission retain their roles.
 The Native public collection types for pending signals, signal actions,
 resource limits and Dentry.Children changed. NativeDentryChildren keeps the
 FsNameMap operations and returns a snapshot for enumeration. Host code
@@ -278,6 +280,32 @@ are independent of the mapping generation.
   groups, detached-file budgets, pipe endpoints and epoll dependencies.
   The adapter recreates concrete driver objects and supplies the native
   tables with newly resolved identities.
+
+### Shared tmpfs and memfd
+
+Native and Browser use [generated imports](../Fiberish.Core/Native/ShmemImports.g.cs)
+for the same Rust state. Each inode retains the mount budget. The existing
+`size=` contract charges logical file growth, including sparse gaps. The runtime
+memory quota separately limits resident pages. A buffered write reserves its
+growth before the first page acquisition. Completion publishes the copied
+prefix and refunds any unused growth, including a gap if no bytes were
+written. Final deletion returns the remaining charge even on a sealed inode.
+
+The [adapter](../Fiberish.Core/VFS/IndexedMemoryFs.cs) acquires pages from the
+same mapping used by faults and checkpoint capture. The Rust page index
+identifies installed records and the address space tracks their dirty state.
+A hole reads as zero. Sync of a resident shmem page requires no second write
+through the file descriptor. This matters for an existing writable mapping
+after `F_SEAL_FUTURE_WRITE`. Host-mapped vector writes on unlimited mounts
+use the Rust write checks and publish the resulting size after copying.
+The inode gate serializes EOF selection and publication across independent
+append descriptions. Browser resolves a guest page before taking the gate
+and can return a short count after a later fault.
+
+File lengths are limited to `(2^32 - 1) * 4096` bytes because mapping
+operations take an exclusive 32-bit page end. Larger writes and truncates
+return `EFBIG` before a page index can wrap. See the
+[Browser guest checks](browser-rust-syscalls.md#tmpfs-与-memfd).
 
 ### Page publication and host effects
 
