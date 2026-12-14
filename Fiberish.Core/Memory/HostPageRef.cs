@@ -653,9 +653,15 @@ internal struct HostPageData
 {
     public IntPtr Ptr;
     public HostPageKind Kind;
+#if FIBER_NATIVE_KERNEL
+    public bool Dirty { readonly get => References?.Flag(1) ?? false; set => References?.SetFlag(1, value); }
+    public bool Uptodate { readonly get => References?.Flag(2) ?? false; set => References?.SetFlag(2, value); }
+    public bool Writeback { readonly get => References?.Flag(4) ?? false; set => References?.SetFlag(4, value); }
+#else
     public bool Dirty;
     public bool Uptodate;
     public bool Writeback;
+#endif
 #if FIBER_NATIVE_KERNEL
     public NativePageReferences? References;
     public int MapCount { readonly get => References?.Get(0) ?? 0; set => References?.Set(0, value); }

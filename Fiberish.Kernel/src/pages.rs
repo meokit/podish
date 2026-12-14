@@ -290,13 +290,38 @@ pub unsafe extern "C" fn fk_page_directory_clear(directory: *mut PageDirectory) 
 /// mutations are serialized by the managed slot gate; mapping updates are not.
 pub struct PageReferences {
     counts: [std::sync::atomic::AtomicI32; 3],
+    flags: std::sync::atomic::AtomicU8,
 }
 
 #[no_mangle]
 pub extern "C" fn fk_page_refs_new() -> *mut PageReferences {
     Box::into_raw(Box::new(PageReferences {
         counts: std::array::from_fn(|_| std::sync::atomic::AtomicI32::new(0)),
+        flags: std::sync::atomic::AtomicU8::new(0),
     }))
+}
+/// # Safety
+/// The state must remain live and bit must be one of 1, 2 or 4.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_refs_flag(state: *const PageReferences, bit: u8) -> i32 {
+    i32::from(
+        unsafe { &*state }
+            .flags
+            .load(std::sync::atomic::Ordering::SeqCst)
+            & bit
+            != 0,
+    )
+}
+/// # Safety
+/// The state must remain live and bit must be one of 1, 2 or 4.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_refs_set_flag(state: *const PageReferences, bit: u8, value: i32) {
+    let flags = &unsafe { &*state }.flags;
+    if value != 0 {
+        flags.fetch_or(bit, std::sync::atomic::Ordering::SeqCst);
+    } else {
+        flags.fetch_and(!bit, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 /// # Safety
 /// The state must be live and no calls may use it after this call.
@@ -376,6 +401,7 @@ mod reference_tests {
     fn mapping_reference_updates_are_atomic() {
         let state = PageReferences {
             counts: std::array::from_fn(|_| std::sync::atomic::AtomicI32::new(0)),
+            flags: std::sync::atomic::AtomicU8::new(0),
         };
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -395,6 +421,11 @@ mod reference_tests {
     fn references_control_unpin_unbind_and_removal() {
         unsafe {
             let r = fk_page_refs_new();
+            fk_page_refs_set_flag(r, 1, 1);
+            fk_page_refs_set_flag(r, 2, 1);
+            fk_page_refs_set_flag(r, 1, 0);
+            assert_eq!(fk_page_refs_flag(r, 1), 0);
+            assert_eq!(fk_page_refs_flag(r, 2), 1);
             assert_eq!(fk_page_refs_removable(r, 0), 1);
             assert_eq!(fk_page_refs_add(r, 2, 2), 2);
             assert_eq!(fk_page_refs_add(r, 0, 1), 1);

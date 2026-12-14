@@ -43,7 +43,11 @@ internal sealed class OwnerPageSlots
     private readonly Func<uint, HostPageOwnerBinding> _ownerBindingFactory;
     private readonly Action<uint, IntPtr, IntPtr>? _pageBindingChanged;
     private readonly Action<int>? _pageCountChanged;
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeOwnerPageSlots _pages;
+#else
     private readonly Dictionary<uint, ResidentPageRecord> _pages;
+#endif
     private int _pageCount;
 #if FIBER_AARCH64_SMP
     private ConcurrentDictionary<uint, ImmutableResidentPage>? _immutableReadPages;
@@ -59,7 +63,11 @@ internal sealed class OwnerPageSlots
         _ownerBindingFactory = ownerBindingFactory;
         _pageBindingChanged = pageBindingChanged;
         _pageCountChanged = pageCountChanged;
+#if FIBER_NATIVE_KERNEL
+        _pages = new NativeOwnerPageSlots(initialCapacity);
+#else
         _pages = initialCapacity > 0 ? new Dictionary<uint, ResidentPageRecord>(initialCapacity) : [];
+#endif
     }
 
     public int PageCount => Volatile.Read(ref _pageCount);
@@ -201,9 +209,13 @@ internal sealed class OwnerPageSlots
     private sealed class ImmutableResidentPage(ResidentPageRecord record)
     {
         private readonly object _gate = new();
+#if FIBER_NATIVE_KERNEL
+        private readonly NativeOwnerReadLease _lease = new();
+#else
         private int _readers;
         private bool _retired;
         private bool _hasRetirementPin;
+#endif
 
         internal IntPtr Ptr => record.Ptr;
 
@@ -211,9 +223,13 @@ internal sealed class OwnerPageSlots
         {
             lock (_gate)
             {
+#if FIBER_NATIVE_KERNEL
+                return _lease.Borrow(record.HostPage.IsPooledWithoutWriterAliasesWhileResident());
+#else
                 if (_retired || !record.HostPage.IsPooledWithoutWriterAliasesWhileResident()) return false;
                 ++_readers;
                 return true;
+#endif
             }
         }
 
@@ -222,12 +238,19 @@ internal sealed class OwnerPageSlots
             var unpin = false;
             lock (_gate)
             {
+#if FIBER_NATIVE_KERNEL
+                var result = _lease.Return();
+                if (result < 0) throw new InvalidOperationException("Unbalanced resident page borrower.");
+                unpin = (result & 2) != 0;
+                if ((result & 1) != 0) Monitor.PulseAll(_gate);
+#else
                 if (--_readers == 0 && _retired)
                 {
                     unpin = _hasRetirementPin;
                     _hasRetirementPin = false;
                     Monitor.PulseAll(_gate);
                 }
+#endif
             }
             if (unpin) record.HostPage.Unpin();
         }
@@ -236,9 +259,13 @@ internal sealed class OwnerPageSlots
         {
             lock (_gate)
             {
+#if FIBER_NATIVE_KERNEL
+                return _lease.TryEvict();
+#else
                 if (_readers != 0) return false;
                 _retired = true;
                 return true;
+#endif
             }
         }
 
@@ -246,6 +273,13 @@ internal sealed class OwnerPageSlots
         {
             lock (_gate)
             {
+#if FIBER_NATIVE_KERNEL
+                var pin = _lease.RetirePlan();
+                if (pin < 0) return;
+                if (pin != 0 && !record.HostPage.TryPin())
+                    throw new InvalidOperationException("Borrowed resident page lost its backing.");
+                _lease.Retire(pin != 0);
+#else
                 if (_retired) return;
                 // The directory writer still owns the resident page here.
                 // Transfer one backing pin to the final borrower, if needed.
@@ -256,6 +290,7 @@ internal sealed class OwnerPageSlots
                     _hasRetirementPin = true;
                 }
                 _retired = true;
+#endif
             }
         }
 
@@ -263,8 +298,13 @@ internal sealed class OwnerPageSlots
         {
             lock (_gate)
             {
+#if FIBER_NATIVE_KERNEL
+                _lease.Retire(false);
+                while (_lease.Readers != 0) Monitor.Wait(_gate);
+#else
                 _retired = true;
                 while (_readers != 0) Monitor.Wait(_gate);
+#endif
             }
         }
     }
@@ -641,6 +681,14 @@ internal sealed class OwnerPageSlots
             if (_pages.Count == 0)
                 return;
 
+#if FIBER_NATIVE_KERNEL
+            foreach (var pageIndex in _pages.Range(startPageIndex, (ulong)endPageIndexInclusive + 1))
+            {
+                var entry = _pages[pageIndex];
+                entry.Dirty = true;
+                Touch(entry, accessTimestamp);
+            }
+#else
             var rangePageCount = (ulong)endPageIndexInclusive - startPageIndex + 1;
             if (rangePageCount <= (ulong)_pages.Count)
             {
@@ -667,6 +715,7 @@ internal sealed class OwnerPageSlots
                 entry.Dirty = true;
                 Touch(entry, accessTimestamp);
             }
+#endif
         }
     }
 
@@ -675,6 +724,9 @@ internal sealed class OwnerPageSlots
         if (endPageIndexInclusive < startPageIndex)
             return 0;
 
+#if FIBER_NATIVE_KERNEL
+        lock (_lock) return _pages.LeadingAbsent(startPageIndex, endPageIndexInclusive);
+#else
         var rangePageCount = (ulong)endPageIndexInclusive - startPageIndex + 1;
         lock (_lock)
         {
@@ -710,6 +762,7 @@ internal sealed class OwnerPageSlots
                 ? checked((int)rangePageCount)
                 : checked((int)(firstPresentPageIndex - startPageIndex));
         }
+#endif
     }
 
     public bool IsDirty(uint pageIndex)
@@ -757,6 +810,13 @@ internal sealed class OwnerPageSlots
             var removeFrom = tailBytes == 0 ? keepPageIndex : keepPageIndex + 1;
             if (_pages.Count == 0) return;
 
+#if FIBER_NATIVE_KERNEL
+            foreach (var pageIndex in _pages.Range(removeFrom, (ulong)uint.MaxValue + 1))
+            {
+                toRelease ??= [];
+                toRelease.Add((pageIndex, _pages[pageIndex]));
+            }
+#else
             foreach (var (pageIndex, page) in _pages)
             {
                 if (pageIndex < removeFrom)
@@ -765,6 +825,7 @@ internal sealed class OwnerPageSlots
                 toRelease ??= [];
                 toRelease.Add((pageIndex, page));
             }
+#endif
 
             if (toRelease == null) return;
             foreach (var (pageIndex, _) in toRelease)
@@ -807,6 +868,13 @@ internal sealed class OwnerPageSlots
             if (_pages.Count == 0)
                 return [];
 
+#if FIBER_NATIVE_KERNEL
+            var dirtyPageIndices = new List<uint>();
+            foreach (var pageIndex in _pages.Range(startPageIndex, (ulong)endPageIndex + 1))
+                if (_pages[pageIndex].Dirty) dirtyPageIndices.Add(pageIndex);
+            dirtyPageIndices.Sort();
+            return dirtyPageIndices;
+#else
             var dirtyPageIndices = new List<uint>();
             var rangePageCount = (ulong)endPageIndex - startPageIndex + 1;
             if (rangePageCount <= (ulong)_pages.Count)
@@ -833,6 +901,7 @@ internal sealed class OwnerPageSlots
                 dirtyPageIndices.Sort();
 
             return dirtyPageIndices;
+#endif
         }
     }
 
@@ -888,6 +957,9 @@ internal sealed class OwnerPageSlots
 
     public long CountPagesInRange(uint startPageIndex, uint endPageIndex)
     {
+#if FIBER_NATIVE_KERNEL
+        lock (_lock) return _pages.CountRange(startPageIndex, endPageIndex);
+#else
         if (startPageIndex >= endPageIndex) return 0;
         long count = 0;
         lock (_lock)
@@ -901,6 +973,7 @@ internal sealed class OwnerPageSlots
         }
 
         return count;
+#endif
     }
 
     public bool TryEvictCleanPage(uint pageIndex)
@@ -910,9 +983,13 @@ internal sealed class OwnerPageSlots
         lock (_lock)
         {
             if (!_pages.TryGetValue(pageIndex, out var entry)) return false;
+#if FIBER_NATIVE_KERNEL
+            if (!_pages.CanEvict(pageIndex, entry)) return false;
+#else
             if (entry.Dirty) return false;
             if (entry.MapCount > 0 || entry.PinCount > 0) return false;
             if (entry.HostPage.OwnerResidentCount > 1) return false;
+#endif
 #if FIBER_AARCH64_SMP
             if (_immutableReadPages?.TryGetValue(pageIndex, out var published) == true &&
                 !published.TryRetireForEviction())
@@ -1020,10 +1097,16 @@ internal sealed class OwnerPageSlots
         lock (_lock)
         {
             if (_pages.Count == 0) return 0;
+#if FIBER_NATIVE_KERNEL
+            foreach (var pageIndex in _pages.Range(startPageIndex, endPageIndex))
+            {
+                var page = _pages[pageIndex];
+#else
             foreach (var (pageIndex, page) in _pages)
             {
                 if (pageIndex < startPageIndex || pageIndex >= endPageIndex)
                     continue;
+#endif
                 if (predicate != null && !predicate(page))
                     continue;
 
