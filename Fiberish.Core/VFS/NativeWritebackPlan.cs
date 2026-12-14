@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -32,4 +31,3 @@ internal sealed class NativeWritebackBatch : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern unsafe void fk_writeback_batch_pages(NativeWritebackBatch batch, uint* pages, nuint count);
     [DllImport(Lib)] private static extern int fk_writeback_batch_next(NativeWritebackBatch batch, int reply, out uint page);
 }
-#endif

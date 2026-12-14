@@ -36,7 +36,6 @@ mod namei;
 mod notifier;
 #[cfg(not(target_arch = "wasm32"))]
 mod owner_pages;
-#[cfg(not(target_arch = "wasm32"))]
 mod page_cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod page_index;

@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -42,17 +41,20 @@ internal sealed class NativeFilePageCache : SafeHandleZeroOrMinusOneIsInvalid
         var slot = checked((int)nativeSlot); record = _payloads[slot]!; _payloads[slot] = null; return true;
     }
     internal int Leading(uint start, uint end) => checked((int)fk_cache_leading(this, start, end));
-    internal InodePageRecord[] Range(uint start, ulong end)
+    internal unsafe InodePageRecord[] Range(uint start, ulong end)
     {
-        var slots = new nuint[Count];
-        var count = checked((int)fk_cache_range(this, start, end, slots, (nuint)slots.Length));
+        if (end <= start) return [];
+        var capacity = (int)Math.Min((ulong)Count, end - start);
+        if (capacity == 0) return [];
+        Span<nuint> slots = capacity <= 128 ? stackalloc nuint[capacity] : new nuint[capacity];
+        int count;
+        fixed (nuint* ptr = slots)
+            count = checked((int)fk_cache_range(this, start, end, ptr, (nuint)capacity));
         var records = new InodePageRecord[count];
         for (var i = 0; i < count; ++i) records[i] = _payloads[checked((int)slots[i])]!;
         return records;
     }
     internal IEnumerable<InodePageRecord> Values => Range(0, (ulong)uint.MaxValue + 1);
-    internal IEnumerable<uint> Keys => Values.Select(record => record.PageIndex);
-    internal bool ContainsKey(uint page) => fk_cache_find(this, page, out _) != 0;
     internal void EnsureCapacity(int capacity) => _payloads.EnsureCapacity(capacity);
     [StructLayout(LayoutKind.Sequential)]
     internal struct IoChunk { internal uint Index; internal int Offset; internal int Length; }
@@ -104,6 +106,5 @@ internal sealed class NativeFilePageCache : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern int fk_cache_find(NativeFilePageCache cache, uint page, out nuint slot);
     [DllImport(Lib)] private static extern int fk_cache_remove(NativeFilePageCache cache, uint page, out nuint slot);
     [DllImport(Lib)] private static extern ulong fk_cache_leading(NativeFilePageCache cache, uint start, uint end);
-    [DllImport(Lib)] private static extern nuint fk_cache_range(NativeFilePageCache cache, uint start, ulong end, [Out] nuint[] slots, nuint capacity);
+    [DllImport(Lib)] private static extern unsafe nuint fk_cache_range(NativeFilePageCache cache, uint start, ulong end, nuint* slots, nuint capacity);
 }
-#endif

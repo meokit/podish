@@ -519,6 +519,32 @@ pub extern "C" fn fk_cache_shrink_step(step: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Match the sequential managed layout on both native and wasm32 targets.
+    const _: () = {
+        assert!(std::mem::size_of::<IoChunk>() == 12);
+        assert!(std::mem::size_of::<HolePlan>() == 40);
+        assert!(std::mem::offset_of!(HolePlan, head_page) == 8);
+        assert!(std::mem::offset_of!(HolePlan, end_page) == 32);
+    };
+
+    #[test]
+    fn sparse_range_does_not_narrow_the_exclusive_end_to_pointer_width() {
+        unsafe {
+            let c = fk_cache_new();
+            assert_eq!(fk_cache_insert(c, 0, 0), 1);
+            assert_eq!(fk_cache_insert(c, u32::MAX, 1), 1);
+            let end = 1_u64 << 32;
+            let mut slots = [usize::MAX; 2];
+            assert_eq!(fk_cache_range(c, 0, end, slots.as_mut_ptr(), 2), 2);
+            assert_eq!(slots, [0, 1]);
+            assert_eq!(fk_cache_range(c, u32::MAX, end, slots.as_mut_ptr(), 1), 1);
+            assert_eq!(slots[0], 1);
+            assert_eq!(fk_cache_leading(c, 1, u32::MAX), end - 2);
+            fk_cache_drop(c);
+        }
+    }
+
     #[test]
     fn shrink_order_and_size_normalization() {
         unsafe {
@@ -600,6 +626,11 @@ mod tests {
             );
             assert_eq!(fk_cache_hole(0, 1, 0, &mut hole), 0);
             assert_eq!(fk_cache_hole(-1, 1, 100, &mut hole), -22);
+            let base = 1_i64 << 32;
+            assert_eq!(fk_cache_hole(base + 5, 20, base + 12, &mut hole), 1);
+            assert_eq!((hole.head_page, hole.head_offset), (1 << 20, 5));
+            assert_eq!((hole.head_length, hole.tail_length), (7, 0));
+            assert_eq!(hole.start_page, hole.end_page);
         }
     }
     #[test]
