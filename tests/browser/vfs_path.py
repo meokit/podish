@@ -1,4 +1,4 @@
-"""Exercise Browser path lookup, descriptor reuse and detached mount lifetime."""
+"""Exercise Browser path lookup, descriptor reuse, mount lifetime, tmpfs and memfd."""
 import argparse
 import functools
 from pathlib import Path
@@ -33,7 +33,7 @@ def run(browser, options):
                 result = page.locator("pre")
                 output = result.inner_text()
                 if result.get_attribute("data-exit") != "0" or not all(
-                        marker in output for marker in ("path-ok", "mount-ok", "reuse-ok")):
+                        marker in output for marker in ("path-ok", "mount-ok", "reuse-ok", "tmpfs-ok", "memfd-ok")):
                     raise RuntimeError(result.get_attribute("data-error") or "guest failed")
                 print(f"{options.arch} VFS ({options.vcpus} vCPU): passed")
             except Exception as exc:

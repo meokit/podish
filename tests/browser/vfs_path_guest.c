@@ -131,6 +131,131 @@ static void reuse(void) {
     puts("reuse-ok");
 }
 
+enum { page = 4096, writers = 3, records = 32, width = 97 };
+
+// A hard link or a reopened memfd must see the same sparse pages and live mapping.
+static void sparse(int fd, int alias) {
+    enum { length = 4 * page, cut = page + 3 };
+    char expected[length] = {0}, actual[length];
+    // The byte offset must survive both 32-bit guests and the wasm32 host ABI.
+    off_t far = ((off_t)1 << 32) + 7;
+    CHECK(pwrite(fd, "X", 1, far) == 1);
+    CHECK(pread(alias, actual, 2, far - 1) == 2 && actual[0] == 0 && actual[1] == 'X');
+    CHECK(pread(alias, actual, 1, 7) == 1 && actual[0] == 0);
+    CHECK(ftruncate(alias, 0) == 0);
+    CHECK(pwrite(fd, "tail", 4, length - 4) == 4);
+    memcpy(expected + length - 4, "tail", 4);
+    CHECK(pread(alias, actual, length, 0) == length && !memcmp(actual, expected, length));
+    char* map = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, alias, 0);
+    CHECK(map != MAP_FAILED && !memcmp(map, expected, length));
+    memcpy(map + page - 2, "abcdefgh", 8);
+    memcpy(expected + page - 2, "abcdefgh", 8);
+    CHECK(pread(fd, actual, length, 0) == length && !memcmp(actual, expected, length));
+    CHECK(pwrite(fd, "AB", 2, page - 1) == 2);
+    memcpy(expected + page - 1, "AB", 2);
+    CHECK(!memcmp(map, expected, length));
+    CHECK(ftruncate(fd, cut) == 0);
+    CHECK(pread(alias, actual, length, 0) == cut && !memcmp(actual, expected, cut));
+    CHECK(ftruncate(alias, length) == 0);
+    memset(expected + cut, 0, length - cut);
+    CHECK(!memcmp(map, expected, length));
+    CHECK(pread(fd, actual, length, 0) == length && !memcmp(actual, expected, length));
+    CHECK(munmap(map, length) == 0);
+}
+
+static void seals(int fd, int alias) {
+    char* map = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, alias, 0);
+    CHECK(map != MAP_FAILED);
+    CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW) == -1 && errno == EBUSY);
+    CHECK(fcntl(fd, F_GET_SEALS) == 0);
+    int limits = F_SEAL_GROW | F_SEAL_SHRINK;
+    CHECK(fcntl(fd, F_ADD_SEALS, limits) == 0);
+    CHECK(ftruncate(alias, 1) == -1 && errno == EPERM);
+    CHECK(ftruncate(fd, 5 * page) == -1 && errno == EPERM);
+    CHECK(pwrite(fd, "x", 1, 4 * page) == -1 && errno == EPERM);
+    CHECK(pwrite(fd, "y", 1, 0) == 1 && map[0] == 'y');
+    CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE) == 0);
+    CHECK(pwrite(alias, "z", 1, 0) == -1 && errno == EPERM);
+    CHECK(mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EPERM);
+    map[0] = 'm';
+    char value;
+    CHECK(pread(fd, &value, 1, 0) == 1 && value == 'm');
+    CHECK(munmap(map, page) == 0);
+    CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) == 0);
+    CHECK(fcntl(alias, F_GET_SEALS) == (limits | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL));
+    CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == -1 && errno == EPERM);
+}
+
+struct writer {
+    int fd;
+    int id;
+};
+
+static void* append_records(void* arg) {
+    struct writer* w = arg;
+    unsigned char record[width];
+    pthread_barrier_wait(&ready);
+    for (int i = 0; i < records; i++) {
+        memset(record, 1 + records * w->id + i, width);
+        CHECK(write(w->fd, record, width) == width);
+    }
+    return NULL;
+}
+
+// Separate opens make the inode the only shared authority for append positions.
+static void append(int fd, const char* path) {
+    CHECK(ftruncate(fd, 0) == 0);
+    pthread_t threads[writers];
+    struct writer args[writers];
+    CHECK(pthread_barrier_init(&ready, NULL, writers) == 0);
+    for (int i = 0; i < writers; i++) {
+        args[i] = (struct writer){open(path, O_WRONLY | O_APPEND), i};
+        CHECK(args[i].fd >= 0 && pthread_create(&threads[i], NULL, append_records, &args[i]) == 0);
+    }
+    for (int i = 0; i < writers; i++) {
+        CHECK(pthread_join(threads[i], NULL) == 0);
+        CHECK(close(args[i].fd) == 0);
+    }
+    CHECK(pthread_barrier_destroy(&ready) == 0);
+    unsigned char data[writers * records][width];
+    CHECK(lseek(fd, 0, SEEK_CUR) == 0);
+    CHECK(lseek(fd, 0, SEEK_END) == sizeof(data));
+    CHECK(pread(fd, data, sizeof(data), 0) == sizeof(data));
+    int next[writers] = {0};
+    for (int i = 0; i < writers * records; i++) {
+        int id = data[i][0] - 1;
+        CHECK(id >= 0 && id < writers * records && id % records == next[id / records]++);
+        for (int j = 1; j < width; j++)
+            CHECK(data[i][j] == data[i][0]);
+    }
+}
+
+static void shmem(void) {
+    const char* path = "/tmp/mnt/sparse";
+    const char* link_path = "/tmp/mnt/hard";
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && link(path, link_path) == 0);
+    int alias = open(link_path, O_RDWR);
+    CHECK(alias >= 0 && unlink(path) == 0);
+    sparse(fd, alias);
+    append(fd, link_path);
+    CHECK(close(alias) == 0 && close(fd) == 0 && unlink(link_path) == 0);
+    puts("tmpfs-ok");
+
+    fd = memfd_create("sparse", MFD_ALLOW_SEALING);
+    CHECK(fd >= 0);
+    char proc[64];
+    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+    alias = open(proc, O_RDWR);
+    CHECK(alias >= 0);
+    append(fd, proc);
+    CHECK(ftruncate(fd, 0) == 0);
+    sparse(fd, alias);
+    seals(fd, alias);
+    CHECK(close(alias) == 0 && close(fd) == 0);
+    puts("memfd-ok");
+}
+
 static void mounts(void) {
     CHECK(mkdir("/tmp/mnt", 0755) == 0);
     CHECK(mount("tmpfs", "/tmp/mnt", "tmpfs", 0, NULL) == 0);
@@ -152,6 +277,7 @@ static void mounts(void) {
     CHECK(close(fd) == 0);
     CHECK(map[0] == 'X' && munmap(map, 4096) == 0);
     CHECK(mount("tmpfs", "/tmp/mnt", "tmpfs", 0, NULL) == 0);
+    shmem();
     CHECK(umount2("/tmp/mnt", 0) == 0);
     CHECK(close(dir) == 0);
     puts("mount-ok");
