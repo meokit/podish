@@ -1,9 +1,19 @@
 //! Resident owner page directory. Values are managed payload-slot IDs.
 use std::collections::HashMap;
-pub struct OwnerPages(HashMap<u32, usize>);
+use std::sync::{
+    atomic::{AtomicI32, Ordering},
+    Mutex,
+};
+pub struct OwnerPages {
+    map: Mutex<HashMap<u32, usize>>,
+    published: AtomicI32,
+}
 #[no_mangle]
 pub extern "C" fn fk_owner_pages_new() -> *mut OwnerPages {
-    Box::into_raw(Box::new(OwnerPages(HashMap::new())))
+    Box::into_raw(Box::new(OwnerPages {
+        map: Mutex::new(HashMap::new()),
+        published: AtomicI32::new(0),
+    }))
 }
 /// # Safety
 /// The directory must be live and not used after this call.
@@ -17,9 +27,10 @@ pub unsafe extern "C" fn fk_owner_pages_drop(pages: *mut OwnerPages) {
 /// The directory must be live and exclusively accessed.
 #[no_mangle]
 pub unsafe extern "C" fn fk_owner_pages_reserve(pages: *mut OwnerPages, total: usize) {
-    let map = &mut unsafe { &mut *pages }.0;
-    if total > map.len() {
-        map.reserve(total - map.len());
+    let mut map = unsafe { &*pages }.map.lock().unwrap();
+    let current = map.len();
+    if total > current {
+        map.reserve(total - current);
     }
 }
 /// # Safety
@@ -32,7 +43,8 @@ pub unsafe extern "C" fn fk_owner_pages_put(
     replace: i32,
 ) -> i32 {
     use std::collections::hash_map::Entry;
-    match unsafe { &mut *pages }.0.entry(page) {
+    let mut map = unsafe { &*pages }.map.lock().unwrap();
+    match map.entry(page) {
         Entry::Occupied(mut e) => {
             if replace == 0 {
                 return 0;
@@ -53,7 +65,7 @@ pub unsafe extern "C" fn fk_owner_pages_get(
     page: u32,
     output: *mut usize,
 ) -> i32 {
-    if let Some(&slot) = unsafe { &*pages }.0.get(&page) {
+    if let Some(&slot) = unsafe { &*pages }.map.lock().unwrap().get(&page) {
         unsafe { *output = slot };
         1
     } else {
@@ -69,7 +81,7 @@ pub unsafe extern "C" fn fk_owner_pages_remove(
     page: u32,
     output: *mut usize,
 ) -> i32 {
-    if let Some(slot) = unsafe { &mut *pages }.0.remove(&page) {
+    if let Some(slot) = unsafe { &*pages }.map.lock().unwrap().remove(&page) {
         unsafe { *output = slot };
         1
     } else {
@@ -81,13 +93,13 @@ pub unsafe extern "C" fn fk_owner_pages_remove(
 /// The directory must be live and exclusively accessed.
 #[no_mangle]
 pub unsafe extern "C" fn fk_owner_pages_clear(pages: *mut OwnerPages) {
-    unsafe { &mut *pages }.0.clear();
+    unsafe { &*pages }.map.lock().unwrap().clear();
 }
 /// # Safety
 /// The directory must be live; writers must be excluded.
 #[no_mangle]
 pub unsafe extern "C" fn fk_owner_pages_count(pages: *const OwnerPages) -> usize {
-    unsafe { &*pages }.0.len()
+    unsafe { &*pages }.map.lock().unwrap().len()
 }
 /// # Safety
 /// The directory and output must be live; output must hold capacity u32s.
@@ -99,7 +111,7 @@ pub unsafe extern "C" fn fk_owner_pages_snapshot(
     output: *mut u32,
     capacity: usize,
 ) -> usize {
-    let map = &unsafe { &*pages }.0;
+    let map = unsafe { &*pages }.map.lock().unwrap();
     let mut count = 0;
     let end = end.min(u32::MAX as u64 + 1);
     if end.saturating_sub(start as u64) <= map.len() as u64 {
@@ -134,7 +146,7 @@ pub unsafe extern "C" fn fk_owner_pages_leading_absent(
     if end < start {
         return 0;
     }
-    let map = &unsafe { &*pages }.0;
+    let map = unsafe { &*pages }.map.lock().unwrap();
     let length = end as u64 - start as u64 + 1;
     if length <= map.len() as u64 {
         for page in start as u64..=end as u64 {
@@ -163,7 +175,9 @@ pub unsafe extern "C" fn fk_owner_pages_count_range(
         return 0;
     }
     unsafe { &*pages }
-        .0
+        .map
+        .lock()
+        .unwrap()
         .keys()
         .filter(|&&p| p >= start && p < end)
         .count()
@@ -181,12 +195,27 @@ pub unsafe extern "C" fn fk_owner_pages_can_evict(
     residents: i32,
 ) -> i32 {
     i32::from(
-        unsafe { &*pages }.0.contains_key(&page)
+        unsafe { &*pages }.map.lock().unwrap().contains_key(&page)
             && dirty == 0
             && mappings <= 0
             && pins <= 0
             && residents <= 1,
     )
+}
+/// # Safety
+/// The directory must remain live during the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_owner_pages_published(pages: *const OwnerPages) -> i32 {
+    unsafe { &*pages }.published.load(Ordering::SeqCst)
+}
+/// # Safety
+/// The directory must remain live during the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_owner_pages_publish_delta(pages: *const OwnerPages, delta: i32) -> i32 {
+    unsafe { &*pages }
+        .published
+        .fetch_add(delta, Ordering::SeqCst)
+        + delta
 }
 /// Immutable resident read lease. All methods run under the managed gate;
 /// host pin/unpin and condition-variable waits remain managed effects.
@@ -296,6 +325,27 @@ mod tests {
             assert_eq!(fk_owner_read_lease_return(lease), -1);
             fk_owner_read_lease_drop(lease);
         }
+    }
+
+    #[test]
+    fn published_resident_count_is_atomic() {
+        let pages = OwnerPages {
+            map: Mutex::new(HashMap::new()),
+            published: AtomicI32::new(0),
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..1000 {
+                        unsafe {
+                            fk_owner_pages_publish_delta(&pages, 1);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(unsafe { fk_owner_pages_published(&pages) }, 4000);
+        assert_eq!(unsafe { fk_owner_pages_publish_delta(&pages, -4000) }, 0);
     }
 
     #[test]

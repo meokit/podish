@@ -15,6 +15,8 @@ internal sealed class NativeOwnerPageSlots : IEnumerable<KeyValuePair<uint, Resi
     private readonly Stack<int> _free = [];
     internal NativeOwnerPageSlots(int capacity) { EnsureCapacity(capacity); }
     internal int Count => _index.Count;
+    internal int PublishedCount => _index.PublishedCount;
+    internal void PublishDelta(int delta) => _index.PublishDelta(delta);
     internal void EnsureCapacity(int capacity)
     {
         _index.Reserve(capacity);
@@ -76,6 +78,8 @@ internal sealed class NativeOwnerPageIndex : SafeHandleZeroOrMinusOneIsInvalid
 {
     internal NativeOwnerPageIndex() : base(true) => SetHandle(fk_owner_pages_new());
     internal int Count => checked((int)fk_owner_pages_count(this));
+    internal int PublishedCount => fk_owner_pages_published(this);
+    internal void PublishDelta(int delta) => fk_owner_pages_publish_delta(this, delta);
     internal void Reserve(int count) => fk_owner_pages_reserve(this, (nuint)count);
     internal bool Put(uint page, int slot) => fk_owner_pages_put(this, page, (nuint)slot, 0) != 0;
     internal bool Get(uint page, out int slot) { var result = fk_owner_pages_get(this, page, out var raw) != 0; slot = checked((int)raw); return result; }
@@ -95,6 +99,8 @@ internal sealed class NativeOwnerPageIndex : SafeHandleZeroOrMinusOneIsInvalid
     }
     protected override bool ReleaseHandle() { fk_owner_pages_drop(handle); return true; }
     [DllImport(NativeKernel.Library)] private static extern int fk_owner_pages_can_evict(NativeOwnerPageIndex pages, uint page, int dirty, int mappings, int pins, int residents);
+    [DllImport(NativeKernel.Library)] private static extern int fk_owner_pages_published(NativeOwnerPageIndex pages);
+    [DllImport(NativeKernel.Library)] private static extern int fk_owner_pages_publish_delta(NativeOwnerPageIndex pages, int delta);
     [DllImport(NativeKernel.Library)] private static extern nint fk_owner_pages_new();
     [DllImport(NativeKernel.Library)] private static extern void fk_owner_pages_drop(nint pages);
     [DllImport(NativeKernel.Library)] private static extern void fk_owner_pages_reserve(NativeOwnerPageIndex pages, nuint total);

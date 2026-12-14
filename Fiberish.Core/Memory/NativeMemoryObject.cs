@@ -59,12 +59,14 @@ internal sealed class NativeMemoryObject : SafeHandleZeroOrMinusOneIsInvalid
         if (fk_mm_object_range(start, length, out var end) == 0) throw new OverflowException();
         return end;
     }
-    internal nuint[] Select(uint page, int capacity)
+    internal unsafe int Select(uint page, Span<nuint> slots)
     {
-        var slots = new nuint[capacity];
-        var count = checked((int)fk_mm_object_select(this, page, slots, (nuint)slots.Length));
-        if (count != slots.Length) Array.Resize(ref slots, count);
-        return slots;
+        fixed (nuint* output = slots)
+        {
+            var count = fk_mm_object_select(this, page, output, (nuint)slots.Length);
+            if (count > (nuint)slots.Length) throw new InvalidOperationException("Attachment selection buffer is too small.");
+            return checked((int)count);
+        }
     }
     internal static bool RmapPolicy(int action, uint start = 0, uint end = 0, uint page = 0,
         bool sameOwner = false, bool privateMap = false, bool shadowed = false, bool zero = false) =>
@@ -81,7 +83,7 @@ internal sealed class NativeMemoryObject : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern int fk_mm_object_addref(NativeMemoryObject obj);
     [DllImport(Lib)] private static extern int fk_mm_object_release(NativeMemoryObject obj);
     [DllImport(Lib)] private static extern int fk_mm_object_range(uint start, ulong length, out uint end);
-    [DllImport(Lib)] private static extern nuint fk_mm_object_select(NativeMemoryObject obj, uint page, [Out] nuint[] slots, nuint capacity);
+    [DllImport(Lib)] private static extern unsafe nuint fk_mm_object_select(NativeMemoryObject obj, uint page, nuint* slots, nuint capacity);
     [DllImport(Lib)] private static extern void fk_mm_object_update_range(NativeMemoryObject obj, ulong id, uint start, uint end);
     [DllImport(Lib)] private static extern void fk_mm_object_move(NativeMemoryObject obj, ulong id, nuint index);
     [DllImport(Lib)] private static extern int fk_mm_object_attach(NativeMemoryObject obj, ulong id, nuint count, uint start, uint end, out nuint index);

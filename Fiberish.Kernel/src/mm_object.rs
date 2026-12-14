@@ -162,12 +162,13 @@ pub unsafe extern "C" fn fk_mm_object_attach(
         0
     }
 }
-/// Remove the old slot before host callbacks; the host moves the last slot afterward.
+/// Remove the old slot and atomically move the last indexed attachment into
+/// its place. If the host's last ID is stale, restore the removed entry.
 #[no_mangle]
 pub unsafe extern "C" fn fk_mm_object_detach(
     object: *mut MemoryObject,
     id: u64,
-    _last_id: u64,
+    last_id: u64,
     index: *mut usize,
 ) -> i32 {
     let (Some(object), Some(index)) = (object.as_ref(), index.as_mut()) else {
@@ -177,6 +178,21 @@ pub unsafe extern "C" fn fk_mm_object_detach(
     let Some(removed) = entries.remove(&id) else {
         return 0;
     };
+    let expected_last = entries.len();
+    if last_id == id {
+        if removed.0 != expected_last {
+            entries.insert(id, removed);
+            return 0;
+        }
+    } else if entries
+        .get(&last_id)
+        .is_some_and(|last| last.0 == expected_last)
+    {
+        entries.get_mut(&last_id).unwrap().0 = removed.0;
+    } else {
+        entries.insert(id, removed);
+        return 0;
+    }
     *index = removed.0;
     1
 }
@@ -217,16 +233,26 @@ pub unsafe extern "C" fn fk_mm_object_select(
         return 0;
     };
     let entries = object.attachments.lock().unwrap();
-    let mut indices: Vec<_> = entries
+    let count = entries
         .values()
         .filter(|entry| page >= entry.1 && page < entry.2)
-        .map(|entry| entry.0)
-        .collect();
-    indices.sort_unstable();
-    if !output.is_null() && capacity >= indices.len() {
-        std::ptr::copy_nonoverlapping(indices.as_ptr(), output, indices.len());
+        .count();
+    if !output.is_null() && capacity >= count {
+        let slots = std::slice::from_raw_parts_mut(output, count);
+        for (written, entry) in entries
+            .values()
+            .filter(|entry| page >= entry.1 && page < entry.2)
+            .enumerate()
+        {
+            let mut at = written;
+            while at > 0 && slots[at - 1] > entry.0 {
+                slots[at] = slots[at - 1];
+                at -= 1;
+            }
+            slots[at] = entry.0;
+        }
     }
-    indices.len()
+    count
 }
 
 #[no_mangle]
@@ -343,7 +369,9 @@ mod tests {
             let mut slot = 0;
             fk_mm_object_attach(object, 1, 0, 10, 20, &mut slot);
             fk_mm_object_attach(object, 2, 1, 15, 25, &mut slot);
-            let mut selected = [0; 2];
+            let mut selected = [99; 2];
+            assert_eq!(fk_mm_object_select(object, 15, selected.as_mut_ptr(), 1), 2);
+            assert_eq!(selected, [99, 99]);
             assert_eq!(fk_mm_object_select(object, 15, selected.as_mut_ptr(), 2), 2);
             assert_eq!(selected, [0, 1]);
             assert_eq!(fk_mm_object_select(object, 21, selected.as_mut_ptr(), 2), 1);
@@ -360,7 +388,11 @@ mod tests {
             assert_eq!(fk_mm_object_attach(object, 20, 1, 1, 5, &mut index), 0);
             assert_eq!(fk_mm_object_attach(object, 10, 2, 1, 5, &mut index), 1);
             assert_eq!(index, 0);
+            assert_eq!(fk_mm_object_detach(object, 10, 99, &mut index), 0);
+            assert_eq!(fk_mm_object_get(object, 10, &mut index), 1);
             assert_eq!(fk_mm_object_detach(object, 10, 20, &mut index), 1);
+            assert_eq!(index, 0);
+            assert_eq!(fk_mm_object_get(object, 20, &mut index), 1);
             assert_eq!(index, 0);
             fk_mm_object_move(object, 20, 0);
             assert_eq!(fk_mm_object_get(object, 20, &mut index), 1);

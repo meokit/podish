@@ -48,7 +48,9 @@ internal sealed class OwnerPageSlots
 #else
     private readonly Dictionary<uint, ResidentPageRecord> _pages;
 #endif
+#if !FIBER_NATIVE_KERNEL
     private int _pageCount;
+#endif
 #if FIBER_AARCH64_SMP
     private ConcurrentDictionary<uint, ImmutableResidentPage>? _immutableReadPages;
     internal Action<uint>? ImmutableResidentPagePinned { get; set; }
@@ -70,7 +72,11 @@ internal sealed class OwnerPageSlots
 #endif
     }
 
+#if FIBER_NATIVE_KERNEL
+    public int PageCount => _pages.PublishedCount;
+#else
     public int PageCount => Volatile.Read(ref _pageCount);
+#endif
 
 #if FIBER_AARCH64_SMP
     internal void EnsureCapacityForFreshPage()
@@ -101,7 +107,11 @@ internal sealed class OwnerPageSlots
         if (delta == 0)
             return;
 
+#if FIBER_NATIVE_KERNEL
+        _pages.PublishDelta(delta);
+#else
         Interlocked.Add(ref _pageCount, delta);
+#endif
         _pageCountChanged?.Invoke(delta);
     }
 

@@ -1,3 +1,4 @@
+using System.Buffers;
 using Fiberish.Native;
 using Fiberish.VFS;
 
@@ -222,7 +223,7 @@ public sealed class AddressSpace
         lock (_rmapLock)
         {
 #if FIBER_NATIVE_KERNEL
-            if (_rmapAttachments.Count == 0 || !_rmapAttachmentIndexByVma.Detach(vma, _rmapAttachments[^1].Vma, out var index))
+            if (_rmapAttachments.Count == 0 || !_rmapAttachmentIndexByVma.TryGetValue(vma, out var index))
                 return;
 #else
             if (!_rmapAttachmentIndexByVma.Remove(vma, out var index))
@@ -232,6 +233,10 @@ public sealed class AddressSpace
             var attachment = _rmapAttachments[index];
             SyncResidentPagesForAttachmentLocked(attachment, false, tbCohWorkSet);
             var lastIndex = _rmapAttachments.Count - 1;
+#if FIBER_NATIVE_KERNEL
+            if (!_rmapAttachmentIndexByVma.Detach(vma, _rmapAttachments[lastIndex].Vma, out var detachedIndex) || detachedIndex != index)
+                throw new InvalidOperationException("Attachment index changed during detach.");
+#endif
             if (index != lastIndex)
             {
                 var swapped = _rmapAttachments[lastIndex];
@@ -389,9 +394,15 @@ public sealed class AddressSpace
         lock (_rmapLock)
         {
 #if FIBER_NATIVE_KERNEL
-            foreach (var slot in _rmapAttachmentIndexByVma.Select(pageIndex, _rmapAttachments.Count))
+            var capacity = _rmapAttachments.Count;
+            var rented = capacity > 64 ? ArrayPool<nuint>.Shared.Rent(capacity) : null;
+            try
             {
-                var attachment = _rmapAttachments[checked((int)slot)];
+                Span<nuint> slots = rented != null ? rented.AsSpan(0, capacity) : stackalloc nuint[capacity];
+                var count = _rmapAttachmentIndexByVma.Select(pageIndex, slots);
+                for (var i = 0; i < count; i++)
+                {
+                    var attachment = _rmapAttachments[checked((int)slots[i])];
 #else
             foreach (var attachment in _rmapAttachments)
             {
@@ -404,6 +415,13 @@ public sealed class AddressSpace
                 if (newHostPagePtr != IntPtr.Zero)
                     AddDirectRefLocked(attachment, pageIndex, newHostPagePtr);
             }
+#if FIBER_NATIVE_KERNEL
+            }
+            finally
+            {
+                if (rented != null) ArrayPool<nuint>.Shared.Return(rented);
+            }
+#endif
         }
     }
 
@@ -660,7 +678,7 @@ public sealed class AnonVma
         lock (_rmapLock)
         {
 #if FIBER_NATIVE_KERNEL
-            if (_rmapAttachments.Count == 0 || !_rmapAttachmentIndexByVma.Detach(vma, _rmapAttachments[^1].Vma, out var index))
+            if (_rmapAttachments.Count == 0 || !_rmapAttachmentIndexByVma.TryGetValue(vma, out var index))
                 return;
 #else
             if (!_rmapAttachmentIndexByVma.Remove(vma, out var index))
@@ -670,6 +688,10 @@ public sealed class AnonVma
             var attachment = _rmapAttachments[index];
             SyncResidentPagesForAttachmentLocked(attachment, false, tbCohWorkSet);
             var lastIndex = _rmapAttachments.Count - 1;
+#if FIBER_NATIVE_KERNEL
+            if (!_rmapAttachmentIndexByVma.Detach(vma, _rmapAttachments[lastIndex].Vma, out var detachedIndex) || detachedIndex != index)
+                throw new InvalidOperationException("Attachment index changed during detach.");
+#endif
             if (index != lastIndex)
             {
                 var swapped = _rmapAttachments[lastIndex];
@@ -827,9 +849,15 @@ public sealed class AnonVma
         lock (_rmapLock)
         {
 #if FIBER_NATIVE_KERNEL
-            foreach (var slot in _rmapAttachmentIndexByVma.Select(pageIndex, _rmapAttachments.Count))
+            var capacity = _rmapAttachments.Count;
+            var rented = capacity > 64 ? ArrayPool<nuint>.Shared.Rent(capacity) : null;
+            try
             {
-                var attachment = _rmapAttachments[checked((int)slot)];
+                Span<nuint> slots = rented != null ? rented.AsSpan(0, capacity) : stackalloc nuint[capacity];
+                var count = _rmapAttachmentIndexByVma.Select(pageIndex, slots);
+                for (var i = 0; i < count; i++)
+                {
+                    var attachment = _rmapAttachments[checked((int)slots[i])];
 #else
             foreach (var attachment in _rmapAttachments)
             {
@@ -850,6 +878,13 @@ public sealed class AnonVma
                     RestoreSharedMappingRefLocked(attachment, pageIndex);
                 }
             }
+#if FIBER_NATIVE_KERNEL
+            }
+            finally
+            {
+                if (rented != null) ArrayPool<nuint>.Shared.Return(rented);
+            }
+#endif
         }
     }
 

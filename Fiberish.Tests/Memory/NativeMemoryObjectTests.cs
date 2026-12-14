@@ -18,8 +18,11 @@ public class NativeMemoryObjectTests
         Assert.Equal(1, lastIndex);
         Assert.True(state.Attach(first, 2, 10, 20, out firstIndex));
         Assert.Equal(0, firstIndex);
-        Assert.Equal(new nuint[] { 0, 1 }, state.Select(15, 2));
-        Assert.Equal(new nuint[] { 1 }, state.Select(21, 2));
+        Span<nuint> slots = stackalloc nuint[2];
+        var count = state.Select(15, slots);
+        Assert.Equal(new nuint[] { 0, 1 }, slots[..count].ToArray());
+        count = state.Select(21, slots);
+        Assert.Equal(new nuint[] { 1 }, slots[..count].ToArray());
         Assert.True(state.Detach(first, last, out firstIndex));
         state.Move(last, firstIndex);
         Assert.True(state.TryGetValue(last, out lastIndex));
