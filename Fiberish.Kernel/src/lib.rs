@@ -1,6 +1,7 @@
 mod coherence;
 mod dac;
 mod dcache;
+mod directory;
 mod epoll;
 mod event;
 mod fd;

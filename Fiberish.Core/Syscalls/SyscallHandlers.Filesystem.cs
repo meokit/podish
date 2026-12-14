@@ -76,7 +76,13 @@ public partial class SyscallManager
         var newDentry = new Dentry(name, null, dirLoc.Dentry, dirLoc.Dentry.SuperBlock);
         if (dirLoc.Dentry.Inode is FuseInode fuseDir && oldLoc.Dentry.Inode is FuseInode fuseTarget &&
             engine.Owner is FiberTask fuseTask)
+        {
+#if FIBER_NATIVE_KERNEL
+            using var nameReservation = NativeNameReservations.Reserve(dirLoc.Dentry, name);
+            if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
             return await fuseDir.LinkAsync(fuseTask, newDentry, fuseTarget);
+        }
         return dirLoc.Dentry.Inode.Link(newDentry, oldLoc.Dentry.Inode);
     }
 
@@ -166,7 +172,13 @@ public partial class SyscallManager
         var newDentry = new Dentry(name, null, dirLoc.Dentry, dirLoc.Dentry.SuperBlock);
         if (dirLoc.Dentry.Inode is FuseInode fuseDir && oldLoc.Dentry.Inode is FuseInode fuseTarget &&
             engine.Owner is FiberTask fuseTask)
+        {
+#if FIBER_NATIVE_KERNEL
+            using var nameReservation = NativeNameReservations.Reserve(dirLoc.Dentry, name);
+            if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
             return await fuseDir.LinkAsync(fuseTask, newDentry, fuseTarget);
+        }
         return dirLoc.Dentry.Inode.Link(newDentry, oldLoc.Dentry.Inode);
     }
 
@@ -235,7 +247,13 @@ public partial class SyscallManager
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             (int)mode, true);
         if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
+        {
+#if FIBER_NATIVE_KERNEL
+            using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry, name);
+            if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
             return await fuseDir.MkdirAsync(fuseTask, dentry, create.Mode);
+        }
         var mkdirRc = parentLoc.Dentry.Inode!.Mkdir(dentry, create.Mode, create.Uid, create.Gid);
         if (mkdirRc == 0)
             InotifyEvents.Raise(parentLoc.Dentry.Inode, LinuxConstants.IN_CREATE | LinuxConstants.IN_ISDIR,
@@ -498,7 +516,13 @@ public partial class SyscallManager
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             (int)mode, true);
         if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
+        {
+#if FIBER_NATIVE_KERNEL
+            using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry, name);
+            if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
             return await fuseDir.MkdirAsync(fuseTask, dentry, create.Mode);
+        }
         return parentLoc.Dentry.Inode!.Mkdir(dentry, create.Mode, create.Uid, create.Gid);
     }
 
@@ -552,9 +576,18 @@ public partial class SyscallManager
             mode & 0x0FFF, false);
 
         if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
+        {
+#if FIBER_NATIVE_KERNEL
+            if (fileType is not (0 or S_IFREG)) return -(int)Errno.EOPNOTSUPP;
+            using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry, name);
+            if (nameReservation == null) return -(int)Errno.EBUSY;
+            return await fuseDir.MknodAsync(fuseTask, dentry, create.Mode);
+#else
             return fileType is 0 or S_IFREG
                 ? await fuseDir.MknodAsync(fuseTask, dentry, create.Mode)
                 : -(int)Errno.EOPNOTSUPP;
+#endif
+        }
 
         switch (fileType)
         {
@@ -980,16 +1013,26 @@ public partial class SyscallManager
             {
                 var entry = entries[i];
                 var nameBytes = entry.Name.Bytes;
+#if !FIBER_NATIVE_KERNEL
                 var nameLen = nameBytes.Length + 1;
+#endif
                 // reclen: ino(4) + off(4) + reclen(2) + name + pad + type(1)
                 // We align to 4 bytes for 32-bit
+#if FIBER_NATIVE_KERNEL
+                var reclen = NativeDirectory.Size(nameBytes.Length, false);
+#else
                 var reclen = (4 + 4 + 2 + nameLen + 1 + 3) & ~3;
+#endif
 
                 if (writeOffset + reclen > count) break;
 
                 var baseAddr = bufAddr + (uint)writeOffset;
                 var buf = new byte[reclen];
 
+#if FIBER_NATIVE_KERNEL
+                if (!NativeDirectory.Pack(false, entry.Ino, i + 1L, DirectoryEntryType(entry.Type), nameBytes, buf))
+                    return -(int)Errno.EIO;
+#else
                 BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0), (uint)entry.Ino);
                 BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(4), (uint)(i + 1)); // d_off
                 BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(8), (ushort)reclen);
@@ -998,6 +1041,8 @@ public partial class SyscallManager
                 buf[10 + nameBytes.Length] = 0; // null terminator
 
                 buf[reclen - 1] = DirectoryEntryType(entry.Type);
+
+#endif
 
                 if (!engine.CopyToUser(baseAddr, buf))
                     return -(int)Errno.EFAULT;
@@ -1615,6 +1660,8 @@ LocResolvedUtimens64:
 #if FIBER_NATIVE_KERNEL
         using var rename = oldLoc.Dentry.TryReserveRename(replacedTargetDentry);
         if (rename == null) return -(int)Errno.EBUSY;
+        using var destinationReservation = NativeNameReservations.Reserve(newParentLoc.Dentry!, newName);
+        if (destinationReservation == null) return -(int)Errno.EBUSY;
 #endif
         if (oldParentLoc.Dentry?.Inode is FuseInode fuseDir && sm.CurrentTask is FiberTask fuseTask)
         {
@@ -1629,6 +1676,10 @@ LocResolvedUtimens64:
 
             var tempName = FsName.FromString($".rename-exchange-{Guid.NewGuid():N}");
 
+#if FIBER_NATIVE_KERNEL
+            var rc = ExecuteNativeRenameExchange(oldParentLoc.Dentry!.Inode!, newParentLoc.Dentry!.Inode!, oldName, newName, tempName);
+            if (rc < 0) return rc;
+#else
             var rc = oldParentLoc.Dentry!.Inode!.Rename(oldName.Bytes, oldParentLoc.Dentry.Inode, tempName.Bytes);
             if (rc < 0)
                 return rc;
@@ -1647,6 +1698,8 @@ LocResolvedUtimens64:
                 _ = oldParentLoc.Dentry.Inode!.Rename(tempName.Bytes, oldParentLoc.Dentry.Inode, oldName.Bytes);
                 return rc;
             }
+
+#endif
 
             foreach (var pDentry in oldParentLoc.Dentry.Inode!.Dentries.ToList())
             {
@@ -1748,6 +1801,28 @@ LocResolvedUtimens64:
 
         return 0;
     }
+
+#if FIBER_NATIVE_KERNEL
+    private static int ExecuteNativeRenameExchange(Inode oldParent, Inode newParent, FsName oldName, FsName newName, FsName temporary)
+    {
+        using var exchange = new NativeRenameExchange();
+        var result = 0;
+        while (true)
+        {
+            var action = exchange.Next(result);
+            if (action <= 0) return action;
+            result = action switch
+            {
+                1 => oldParent.Rename(oldName.Bytes, oldParent, temporary.Bytes),
+                2 => newParent.Rename(newName.Bytes, oldParent, oldName.Bytes),
+                3 => oldParent.Rename(temporary.Bytes, newParent, newName.Bytes),
+                4 or 6 => oldParent.Rename(temporary.Bytes, oldParent, oldName.Bytes),
+                5 => oldParent.Rename(oldName.Bytes, newParent, newName.Bytes),
+                _ => -(int)Errno.EINVAL
+            };
+        }
+    }
+#endif
 
     private static bool IsRenameTargetWithinSource(Inode sourceInode, Dentry targetParent)
     {
@@ -2215,8 +2290,12 @@ LocResolvedUtimens64:
             {
                 var entry = entries[i];
                 var nameBytes = entry.Name.Bytes;
+#if FIBER_NATIVE_KERNEL
+                var recLen = NativeDirectory.Size(nameBytes.Length, true);
+#else
                 var nameLen = nameBytes.Length + 1;
                 var recLen = (8 + 8 + 2 + 1 + nameLen + 7) & ~7;
+#endif
 
                 if (writeOffset + recLen > count) break;
 
@@ -2255,6 +2334,9 @@ LocResolvedUtimens64:
             Span<byte> buf = recLen <= StackDirentBufferLimit
                 ? stackalloc byte[recLen]
                 : (rented = ArrayPool<byte>.Shared.Rent(recLen)).AsSpan(0, recLen);
+#if FIBER_NATIVE_KERNEL
+            if (!NativeDirectory.Pack(true, entry.Ino, nextOffset, DirectoryEntryType(entry.Type), entry.Name.Bytes, buf)) return false;
+#else
             buf.Clear();
             BinaryPrimitives.WriteUInt64LittleEndian(buf.Slice(0, 8), entry.Ino);
             BinaryPrimitives.WriteInt64LittleEndian(buf.Slice(8, 8), nextOffset);
@@ -2265,6 +2347,8 @@ LocResolvedUtimens64:
             var nameBytes = entry.Name.Bytes;
             nameBytes.CopyTo(buf.Slice(19, nameBytes.Length));
             buf[19 + nameBytes.Length] = 0;
+
+#endif
 
             return engine.CopyToUser(baseAddr, buf.Slice(0, recLen));
         }
@@ -2682,7 +2766,13 @@ LocResolvedUtimens64:
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             0, false);
         if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
+        {
+#if FIBER_NATIVE_KERNEL
+            using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry, name);
+            if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
             return await fuseDir.SymlinkAsync(fuseTask, dentry, target.ToArray());
+        }
         return parentLoc.Dentry.Inode!.Symlink(dentry, target.ToArray(), create.Uid, create.Gid);
     }
 
@@ -2821,7 +2911,13 @@ LocResolvedUtimens64:
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             0, false);
         if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
+        {
+#if FIBER_NATIVE_KERNEL
+            using var nameReservation = NativeNameReservations.Reserve(parentLoc.Dentry, name);
+            if (nameReservation == null) return -(int)Errno.EBUSY;
+#endif
             return await fuseDir.SymlinkAsync(fuseTask, dentry2, target.ToArray());
+        }
         return parentLoc.Dentry.Inode!.Symlink(dentry2, target.ToArray(), create.Uid, create.Gid);
     }
 
