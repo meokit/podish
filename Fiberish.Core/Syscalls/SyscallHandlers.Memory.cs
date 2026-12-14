@@ -289,7 +289,7 @@ public partial class SyscallManager
 #endif
                 mmapFile = new LinuxFile(backing.LivePath, backing.Flags, LinuxFile.ReferenceKind.MmapHold,
                     backing.OpenedInode, mmapIoFile: backing.OpenedInode is MappingBackedInode { RequiresMmapIoFile: true }
-                        ? backing : null)
+                        ? backing : null, mmapSource: backing)
                 {
                     CloseBarrier = barrier
                 };

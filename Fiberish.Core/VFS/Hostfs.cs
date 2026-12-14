@@ -1989,11 +1989,15 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
 
     private static HostOpenFileState? GetOpenState(LinuxFile? linuxFile)
     {
+        if (linuxFile?.MmapIoFile is { } mappedFile)
+            return GetOpenState(mappedFile);
         return linuxFile?.PrivateData as HostOpenFileState;
     }
 
     private static SafeFileHandle? GetOpenHandleFromFile(LinuxFile? linuxFile)
     {
+        if (linuxFile?.MmapIoFile is { } mappedFile)
+            return GetOpenHandleFromFile(mappedFile);
         return linuxFile?.PrivateData switch
         {
             HostOpenFileState { DirectHandle: { } directHandle } => directHandle,
@@ -2873,6 +2877,30 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    [DllImport(NativeKernel.Library)]
+    private static extern int fk_file_duplicate_handle(SafeFileHandle handle);
+
+    public override void OpenMmap(LinuxFile linuxFile, LinuxFile source)
+    {
+        var state = GetOpenState(source) ?? throw new IOException("Missing host mapping source handle.");
+        if (state.DirectHandle is { } handle)
+        {
+            var duplicate = fk_file_duplicate_handle(handle);
+            if (duplicate < 0) throw new IOException("Unable to duplicate host mapping handle.",
+                new System.ComponentModel.Win32Exception(-duplicate));
+            linuxFile.PrivateData = new HostOpenFileState(new SafeFileHandle((nint)duplicate, ownsHandle: true));
+            return;
+        }
+        if (state.SharedState is { } shared)
+        {
+            linuxFile.PrivateData = new HostOpenFileState(shared, state.Writable);
+            return;
+        }
+        throw new IOException("Missing host mapping source handle.");
+    }
+#endif
+
     public override void Open(LinuxFile linuxFile)
     {
         if (Type == InodeType.File)
@@ -3488,7 +3516,7 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
             _mappedPageCache ??= new MappedFilePageCache(path, SuperBlock.MemoryContext.HostMemoryMapGeometry);
             _mappedPageCache.UpdatePath(path);
             return _mappedPageCache.TryAcquirePageLeases((long)startPageIndex, pageCount, mappedLength, writable,
-                pointers, releaseTokens);
+                pointers, releaseTokens, OperatingSystem.IsWindows() ? null : GetOpenHandleFromFile(linuxFile));
         }
     }
 
@@ -3791,7 +3819,8 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
                     mappedLength,
                     writable,
                     out var pointer,
-                    out var releaseToken))
+                    out var releaseToken,
+                    OperatingSystem.IsWindows() ? null : GetOpenHandleFromFile(linuxFile)))
                 return false;
 
             backingPageHandle = BackingPageHandle.CreateOwned(pointer, this, releaseToken);

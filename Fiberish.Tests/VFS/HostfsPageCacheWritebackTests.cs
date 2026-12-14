@@ -12,6 +12,60 @@ namespace Fiberish.Tests.VFS;
 
 public class HostfsPageCacheWritebackTests
 {
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void UnlinkedFileMappingUsesRetainedOpenDescription()
+    {
+        if (OperatingSystem.IsWindows() || !HostMemoryMapGeometry.CreateCurrent().SupportsMappedFileBackend)
+            return;
+        var root = Path.Combine(Path.GetTempPath(), "hostfs-unlinked-map-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var original = Path.Combine(root, "original");
+        File.WriteAllBytes(original, Enumerable.Repeat((byte)'a', LinuxConstants.PageSize).ToArray());
+        try
+        {
+            using var observer = File.OpenHandle(original, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var type = new FileSystemType { Name = "hostfs" };
+            var sb = new HostSuperBlock(type, root, HostfsMountOptions.Parse("rw"), memoryContext: _runtime.MemoryContext);
+            sb.Root = sb.GetDentry(root, FsName.Empty, null)!;
+            var parent = sb.Root.Inode!;
+            var dentry = parent.Lookup("original")!;
+            var inode = Assert.IsType<HostInode>(dentry.Inode);
+            var file = new LinuxFile(dentry, FileFlags.O_RDWR, null);
+            // Open status may still carry creation flags; mapping must duplicate,
+            // never retry a create-exclusive open on the pathname.
+            file.Flags |= FileFlags.O_CREAT | FileFlags.O_EXCL;
+            Assert.Equal(0, parent.Rename("original", parent, "renamed"));
+            Assert.Equal(0, parent.Unlink("renamed"));
+            var hold = new LinuxFile(file.LivePath, file.Flags, LinuxFile.ReferenceKind.MmapHold,
+                inode, mmapSource: file);
+            file.Close();
+            Assert.True(file.IsClosed);
+            try
+            {
+                Span<byte> buffered = stackalloc byte[1];
+                Assert.Equal(1, inode.BackendRead(hold, buffered, 1));
+                Assert.Equal((byte)'a', buffered[0]);
+                Assert.Equal(1, inode.BackendWrite(hold, "b"u8, 1));
+                Assert.True(inode.TryAcquireMappedPageHandle(hold, 0, 0, true, out var page));
+                try
+                {
+                    Assert.Equal((byte)'a', Marshal.ReadByte(page.Pointer));
+                    Marshal.WriteByte(page.Pointer, (byte)'z');
+                    Assert.True(inode.TryFlushMappedPage(hold, 0));
+                    Span<byte> content = stackalloc byte[1];
+                    Assert.Equal(1, RandomAccess.Read(observer, content, 0));
+                    Assert.Equal((byte)'z', content[0]);
+                }
+                finally { BackingPageHandle.Release(ref page); }
+            }
+            finally { hold.Close(); }
+            Assert.True(file.IsClosed);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+#endif
+
     private readonly TestRuntimeFactory _runtime = new();
     private static readonly HostMemoryMapGeometry BufferedOnlyGeometry =
         new(LinuxConstants.PageSize, LinuxConstants.PageSize, LinuxConstants.PageSize, false, false);

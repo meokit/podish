@@ -93,21 +93,21 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
                 {
                     source?.DangerousAddRef(ref retained);
                     _acquisitionHandle = source;
-                while (acquiredCount < maxPageCount)
-                {
-                    var runCount = TryAcquirePageLeaseRunLocked(
-                        startFilePageIndex + acquiredCount,
-                        maxPageCount - acquiredCount,
-                        fileSize,
-                        writable,
-                        pointers.Slice(acquiredCount, maxPageCount - acquiredCount),
-                        releaseTokens.Slice(acquiredCount, maxPageCount - acquiredCount),
-                        ref retiredMappings);
-                    if (runCount <= 0)
-                        break;
+                    while (acquiredCount < maxPageCount)
+                    {
+                        var runCount = TryAcquirePageLeaseRunLocked(
+                            startFilePageIndex + acquiredCount,
+                            maxPageCount - acquiredCount,
+                            fileSize,
+                            writable,
+                            pointers.Slice(acquiredCount, maxPageCount - acquiredCount),
+                            releaseTokens.Slice(acquiredCount, maxPageCount - acquiredCount),
+                            ref retiredMappings);
+                        if (runCount <= 0)
+                            break;
 
-                    acquiredCount += runCount;
-                }
+                        acquiredCount += runCount;
+                    }
                 }
                 finally
                 {

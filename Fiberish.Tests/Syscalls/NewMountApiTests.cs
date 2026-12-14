@@ -335,6 +335,47 @@ public class NewMountApiTests
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public async Task LazyUnmountKeepsOpenFileUsableUntilFinalClose()
+    {
+        var hostDir = Path.Combine(Path.GetTempPath(), $"hostfs-lazy-fd-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(hostDir);
+        File.WriteAllText(Path.Combine(hostDir, "x.txt"), "data");
+        using var env = new TestEnv();
+        try
+        {
+            for (uint address = 0x60000; address <= 0x64000; address += 0x1000) env.MapUserPage(address);
+            var root = env.SyscallManager.Root.Dentry!;
+            var point = new Dentry(FsName.FromString("mnt"), null, root, root.SuperBlock);
+            Assert.Equal(0, root.Inode!.Mkdir(point, 0x1ff, 0, 0));
+            root.CacheChild(point, "test");
+            env.WriteCString(0x60000, hostDir);
+            env.WriteCString(0x61000, "/mnt");
+            env.WriteCString(0x62000, "hostfs");
+            env.WriteCString(0x63000, "rw");
+            Assert.Equal(0, await env.Call("SysMount", 0x60000, 0x61000, 0x62000, 0, 0x63000));
+            env.WriteCString(0x64000, "/mnt/x.txt");
+            var fd = await env.Call("SysOpen", 0x64000);
+            Assert.True(fd >= 0);
+            var file = env.SyscallManager.GetFD(fd)!;
+            var mount = file.Mount!;
+            Assert.Equal(0, await env.Call("SysUmount2", 0x61000, 2));
+            Assert.True(mount.RefCount > 0);
+            var bytes = new byte[4];
+            Assert.Equal(4, file.IoInode!.ReadToHost(null, file, bytes, 0));
+            Assert.Equal("data"u8.ToArray(), bytes);
+            Assert.Equal(0, await env.Call("SysClose", (uint)fd));
+            Assert.Equal(0, mount.RefCount);
+        }
+        finally
+        {
+            env.SyscallManager.Close();
+            Directory.Delete(hostDir, true);
+        }
+    }
+#endif
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

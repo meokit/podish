@@ -297,9 +297,17 @@ mod tests {
         assert_eq!(fk_mount_state_ref(&state, 1), -1);
         assert_eq!(fk_mount_state_refs(&state), 0);
         let fresh = MountState::default();
-        fresh.refs.store(i32::MAX, Ordering::SeqCst);
+        fresh.refs.store(i32::MAX as i64, Ordering::SeqCst);
         assert_eq!(fk_mount_state_ref(&fresh, 1), -1);
         assert_eq!(fk_mount_state_refs(&fresh), i32::MAX);
+        let implicit = MountState::default();
+        assert_eq!(fk_mount_state_file_ref(&implicit, 1), 1);
+        assert_eq!(fk_mount_state_file_ref(&implicit, -1), 1);
+        assert_eq!(fk_mount_state_refs(&implicit), 0);
+        assert_eq!(fk_mount_state_file_ref(&implicit, 1), 1);
+        assert_eq!(fk_mount_state_ref(&implicit, -1), 1);
+        assert_eq!(fk_mount_state_file_ref(&implicit, -1), 0);
+        assert_eq!(fk_mount_state_ref(&implicit, 1), -1);
     }
     #[test]
     fn registration_transaction_keeps_event_and_identity() {
@@ -380,7 +388,7 @@ mod tests {
 // attached, 3 detaching.
 pub struct MountState {
     attachment: std::sync::atomic::AtomicU8,
-    refs: std::sync::atomic::AtomicI32,
+    refs: std::sync::atomic::AtomicI64,
     flags: std::sync::atomic::AtomicU32,
     id: i64,
 }
@@ -391,7 +399,7 @@ impl Default for MountState {
         assert!(id > 0, "mount identity exhausted");
         Self {
             attachment: std::sync::atomic::AtomicU8::new(0),
-            refs: std::sync::atomic::AtomicI32::new(0),
+            refs: std::sync::atomic::AtomicI64::new(1_i64 << 32),
             flags: std::sync::atomic::AtomicU32::new(0),
             id,
         }
@@ -411,24 +419,58 @@ pub extern "C" fn fk_mount_state_id(state: &MountState) -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn fk_mount_state_refs(state: &MountState) -> i32 {
-    state.refs.load(std::sync::atomic::Ordering::SeqCst).max(0)
+    let raw = state.refs.load(std::sync::atomic::Ordering::SeqCst);
+    if raw < 0 {
+        0
+    } else {
+        (raw & i32::MAX as i64) as i32
+    }
 }
 #[no_mangle]
 pub extern "C" fn fk_mount_state_ref(state: &MountState, delta: i32) -> i32 {
+    mount_ref(state, delta, false)
+}
+#[no_mangle]
+pub extern "C" fn fk_mount_state_file_ref(state: &MountState, delta: i32) -> i32 {
+    mount_ref(state, delta, true)
+}
+fn mount_ref(state: &MountState, delta: i32, file: bool) -> i32 {
     use std::sync::atomic::Ordering;
+    const INITIAL: i64 = 1_i64 << 32;
     let mut old = state.refs.load(Ordering::SeqCst);
     loop {
-        let next = match delta {
-            1 if (0..i32::MAX).contains(&old) => old + 1,
-            -1 if old > 1 => old - 1,
-            -1 if old == 0 || old == 1 => -1, // also dispose a never-published mount
+        if old < 0 {
+            return -1;
+        }
+        let count = old & i32::MAX as i64;
+        let initial = old & INITIAL != 0;
+        let next = match (delta, file, initial, count) {
+            (1, true, _, n) if n < i32::MAX as i64 => old + 1,
+            (1, false, _, n) if n < i32::MAX as i64 => n + 1,
+            (-1, true, _, n) if n > 0 => {
+                if n == 1 && !initial {
+                    -1
+                } else {
+                    old - 1
+                }
+            }
+            (-1, false, true, 0) => -1,
+            (-1, false, true, n) => n,
+            (-1, false, false, n) if n > 1 => n - 1,
+            (-1, false, false, 1) => -1,
             _ => return -1,
         };
         match state
             .refs
             .compare_exchange_weak(old, next, Ordering::SeqCst, Ordering::SeqCst)
         {
-            Ok(_) => return next.max(0),
+            Ok(_) => {
+                return if next < 0 {
+                    0
+                } else {
+                    ((next & i32::MAX as i64) as i32).max(1)
+                }
+            }
             Err(observed) => old = observed,
         }
     }

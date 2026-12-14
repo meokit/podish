@@ -11,6 +11,7 @@ struct Fields {
     evicted: bool,
     finalized: bool,
     finalize_done: bool,
+    writable_opens: i32,
 }
 #[derive(Default)]
 pub struct InodeState(Mutex<Fields>);
@@ -33,8 +34,30 @@ pub extern "C" fn fk_inode_get(state: &InodeState, field: u32) -> i32 {
         6 => f.explicit as i32,
         7 => f.evicted as i32,
         8 => f.finalized as i32,
+        9 => f.writable_opens,
         _ => -1,
     }
+}
+#[no_mangle]
+pub extern "C" fn fk_inode_writable(state: &InodeState, delta: i32) -> i32 {
+    let mut f = state.0.lock().unwrap();
+    if delta != 1 && delta != -1 {
+        return -1;
+    }
+    let Some(next) = f.writable_opens.checked_add(delta) else {
+        return -1;
+    };
+    if next < 0 {
+        return -1;
+    }
+    f.writable_opens = next;
+    next
+}
+
+#[no_mangle]
+pub extern "C" fn fk_inode_alias_cleanup_eligible(state: &InodeState) -> i32 {
+    let f = state.0.lock().unwrap();
+    i32::from(f.links == 0 && f.kinds[1..].iter().all(|count| *count == 0))
 }
 // Preserve the legacy public RefCount setter, used by existing cache tests.
 #[no_mangle]
@@ -167,6 +190,21 @@ pub extern "C" fn fk_inode_mapping(state: &InodeState, index: &crate::vma::Index
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn writer_count_and_alias_eligibility_are_atomic() {
+        let s = InodeState::default();
+        assert_eq!(fk_inode_writable(&s, -1), -1);
+        assert_eq!(fk_inode_writable(&s, 1), 1);
+        assert_eq!(fk_inode_get(&s, 9), 1);
+        assert_eq!(fk_inode_writable(&s, -1), 0);
+        assert_eq!(fk_inode_ref(&s, 0, 1), 0);
+        assert_eq!(fk_inode_alias_cleanup_eligible(&s), 1);
+        assert_eq!(fk_inode_ref(&s, 1, 1), 1);
+        assert_eq!(fk_inode_alias_cleanup_eligible(&s), 0);
+        assert_eq!(fk_inode_ref(&s, 1, -1), 2);
+        assert_eq!(fk_inode_set_links(&s, 1), 0);
+        assert_eq!(fk_inode_alias_cleanup_eligible(&s), 0);
+    }
     #[test]
     fn multiple_fragments_share_one_mapping_root() {
         let inode = InodeState::default();

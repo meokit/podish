@@ -12,6 +12,8 @@ internal sealed class NativeInodeState : SafeHandleZeroOrMinusOneIsInvalid
     protected override bool ReleaseHandle() { fk_inode_drop(handle); return true; }
     [DllImport(NativeKernel.Library)] internal static extern int fk_inode_mapping(NativeInodeState state, NativeVmaIndex index, int add);
     internal int Get(uint field) => fk_inode_get(this, field);
+    internal int Writable(int delta) => fk_inode_writable(this, delta);
+    internal bool AliasCleanupEligible => fk_inode_alias_cleanup_eligible(this) != 0;
     internal void SetRefs(int value) => fk_inode_set_refs(this, value);
     internal int Ref(InodeRefKind kind, int delta) => fk_inode_ref(this, (uint)kind, delta);
     internal int SetLinks(int value) => fk_inode_set_links(this, value);
@@ -25,6 +27,8 @@ internal sealed class NativeInodeState : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern nint fk_inode_new();
     [DllImport(Lib)] private static extern void fk_inode_drop(nint state);
     [DllImport(Lib)] private static extern int fk_inode_get(NativeInodeState state, uint field);
+    [DllImport(Lib)] private static extern int fk_inode_writable(NativeInodeState state, int delta);
+    [DllImport(Lib)] private static extern int fk_inode_alias_cleanup_eligible(NativeInodeState state);
     [DllImport(Lib)] private static extern void fk_inode_set_refs(NativeInodeState state, int refs);
     [DllImport(Lib)] private static extern int fk_inode_ref(NativeInodeState state, uint kind, int delta);
     [DllImport(Lib)] private static extern int fk_inode_set_links(NativeInodeState state, int count);

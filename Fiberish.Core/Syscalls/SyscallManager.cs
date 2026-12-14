@@ -154,6 +154,9 @@ public partial class SyscallManager
             FsType = "anon_inodefs",
             Options = "rw"
         };
+#if FIBER_NATIVE_KERNEL
+        AnonMount.Get(); // This manager owns a reusable anonymous mount.
+#endif
 
         if (initializeVdso)
             SetupVDSO();
@@ -199,6 +202,9 @@ public partial class SyscallManager
         DevShmRoot = devShmRoot;
         MemfdSuperBlock = memfdSuperBlock;
         AnonMount = anonMount;
+#if FIBER_NATIVE_KERNEL
+        AnonMount.Get(); // Cloned managers hold the shared mount independently.
+#endif
         Tty = tty;
         PtyManager = ptyManager;
 
@@ -1962,6 +1968,9 @@ public partial class SyscallManager
         // Release this process' reference to the mount namespace.
         // Mount detach/unmount is controlled by umount(2), not by process exit.
         _mountNamespace.Put();
+#if FIBER_NATIVE_KERNEL
+        AnonMount.Put();
+#endif
 
         if (_sharedUnixSocketNamespace.ReleaseRef())
             _sharedUnixSocketNamespace.Clear();

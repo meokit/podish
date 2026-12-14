@@ -8,6 +8,56 @@ public class InodeInvariantTests
 {
 #if FIBER_NATIVE_KERNEL
     [Fact]
+    public void WriterIsVisibleDuringOpenAndRolledBackOnFailure()
+    {
+        var sb = new TestSuperBlock();
+        var root = new Dentry(FsName.Empty, null, null, sb);
+        root.Parent = root;
+        sb.Root = root;
+        var inode = new OpenObservingInode(sb);
+        inode.SetInitialLinkCount(1, "test");
+        var dentry = new Dentry(FsName.FromString("writer"), inode, root, sb);
+        Assert.Throws<InvalidOperationException>(() => new LinuxFile(dentry, FileFlags.O_WRONLY, null));
+        Assert.True(inode.SawWriter);
+        Assert.False(inode.HasWritableOpenFile);
+    }
+
+    private sealed class OpenObservingInode : Inode
+    {
+        internal bool SawWriter;
+        internal OpenObservingInode(SuperBlock sb) { SuperBlock = sb; Type = InodeType.File; }
+        public override void Open(LinuxFile file)
+        {
+            SawWriter = HasWritableOpenFile;
+            throw new InvalidOperationException("test open failure");
+        }
+    }
+
+    [Fact]
+    public void UnlinkedAliasCleanupRechecksRuntimeReferencesUnderGate()
+    {
+        var sb = new TestSuperBlock();
+        var root = new Dentry(FsName.Empty, null, null, sb);
+        root.Parent = root;
+        sb.Root = root;
+        var inode = new TestInode(109, sb);
+        inode.SetInitialLinkCount(1, "test");
+        var alias = new Dentry(FsName.FromString("gone"), inode, root, sb);
+        using var started = new ManualResetEventSlim();
+        Task unlink;
+        using (sb.Lock.EnterScope())
+        {
+            unlink = Task.Run(() => { started.Set(); inode.DecLink("test"); });
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            inode.AcquireRef(InodeRefKind.FileOpen, "test");
+        }
+        Assert.True(unlink.Wait(TimeSpan.FromSeconds(5)));
+        Assert.Same(inode, alias.Inode);
+        inode.ReleaseRef(InodeRefKind.FileOpen, "test");
+        Assert.Null(alias.Inode);
+    }
+
+    [Fact]
     public void NativeAliasesLruAndOpenDescriptionStayConsistent()
     {
         var sb = new TestSuperBlock();

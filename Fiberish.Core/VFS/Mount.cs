@@ -226,6 +226,22 @@ public class Mount
         Root.Put("Mount.Put");
     }
 
+#if FIBER_NATIVE_KERNEL
+    internal void PinFile()
+    {
+        if (_nativeState.FileRef(1) < 0) throw new InvalidOperationException("Mount cannot be retained");
+    }
+    internal void UnpinFile()
+    {
+        var remaining = _nativeState.FileRef(-1);
+        if (remaining < 0) throw new InvalidOperationException("Mount file reference underflow");
+        if (remaining > 0) return;
+        Detach();
+        SB.Put();
+        Root.Put("Mount.UnpinFile");
+    }
+#endif
+
     /// <summary>
     ///     Create a clone of this mount for OPEN_TREE_CLONE.
     ///     If subtree is provided, creates a bind mount with that subtree as root.

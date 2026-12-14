@@ -1394,7 +1394,12 @@ public sealed class ContainerRuntimeService
 
     private static void CloseProcessSyscalls(KernelScheduler scheduler)
     {
-        foreach (var process in scheduler.GetProcessesSnapshot())
+        var processes = scheduler.GetProcessesSnapshot();
+        // Force-stop can end the scheduler without guest exit_group. Retire
+        // pending operations before releasing each shared address-space hold;
+        // file-backed VMAs otherwise outlive the namespace they keep mounted.
+        scheduler.ReleaseStoppedProcessMemory(processes);
+        foreach (var process in processes)
             process.Syscalls?.Close();
     }
 

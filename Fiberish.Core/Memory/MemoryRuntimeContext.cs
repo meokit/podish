@@ -199,12 +199,21 @@ public sealed class MemoryRuntimeContext : IDisposable
             X86Native.DestroyRun(_cpuRun);
             _cpuRun = IntPtr.Zero;
         }
+#if FIBER_NATIVE_KERNEL
+        SuperBlock? shmToRelease;
+#endif
         lock (_shmGate)
         {
             _zeroInode?.Dispose();
             _zeroInode = null;
+#if FIBER_NATIVE_KERNEL
+            shmToRelease = _shmSuperBlock;
+#endif
             _shmSuperBlock = null;
         }
+#if FIBER_NATIVE_KERNEL
+        shmToRelease?.Put();
+#endif
 
         Inotify.Clear();
         AddressSpacePolicy.Dispose();
@@ -404,6 +413,9 @@ public sealed class MemoryRuntimeContext : IDisposable
                 ? fsType.CreateFileSystem(deviceNumbers, this)
                 : fsType.CreateAnonymousFileSystem(this);
             var superBlock = fileSystem.ReadSuper(fsType, 0, "shm_mnt", null);
+#if FIBER_NATIVE_KERNEL
+            superBlock.Get(); // Cached until this runtime context is disposed.
+#endif
             _shmSuperBlock = superBlock;
             return superBlock;
         }

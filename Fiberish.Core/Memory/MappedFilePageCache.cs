@@ -1,3 +1,5 @@
+using Microsoft.Win32.SafeHandles;
+
 namespace Fiberish.Memory;
 
 /// <summary>
@@ -28,15 +30,26 @@ internal sealed class MappedFilePageCache : IDisposable
     }
 
     public int TryAcquirePageLeases(long startFilePageIndex, int maxPageCount, long fileSize, bool writable,
-        Span<IntPtr> pointers, Span<long> releaseTokens)
+        Span<IntPtr> pointers, Span<long> releaseTokens, SafeFileHandle? source = null)
     {
+        if (source != null && _backend is WindowedMappedFilePageBackend windowed)
+            return windowed.TryAcquirePageLeases(startFilePageIndex, maxPageCount, fileSize, writable, pointers, releaseTokens, source);
         return _backend.TryAcquirePageLeases(startFilePageIndex, maxPageCount, fileSize, writable, pointers,
             releaseTokens);
     }
 
     public bool TryAcquirePageLease(long filePageIndex, long fileSize, bool writable, out IntPtr pointer,
-        out long releaseToken)
+        out long releaseToken, SafeFileHandle? source = null)
     {
+        if (source != null && _backend is WindowedMappedFilePageBackend windowed)
+        {
+            Span<IntPtr> pointers = stackalloc IntPtr[1];
+            Span<long> tokens = stackalloc long[1];
+            var acquired = windowed.TryAcquirePageLeases(filePageIndex, 1, fileSize, writable, pointers, tokens, source);
+            pointer = acquired == 1 ? pointers[0] : IntPtr.Zero;
+            releaseToken = acquired == 1 ? tokens[0] : 0;
+            return acquired == 1;
+        }
         return _backend.TryAcquirePageLease(filePageIndex, fileSize, writable, out pointer, out releaseToken);
     }
 

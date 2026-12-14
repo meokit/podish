@@ -806,8 +806,12 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     public int PathPinRefCount { get; private set; }
     public int KernelInternalRefCount { get; private set; }
 #endif
+#if FIBER_NATIVE_KERNEL
+    public bool HasWritableOpenFile => _nativeState.Get(9) > 0;
+#else
     private int _writableOpenFileCount;
     public bool HasWritableOpenFile => Volatile.Read(ref _writableOpenFileCount) > 0;
+#endif
     public bool HasActiveRuntimeRefs => FileOpenRefCount > 0 || FileMmapRefCount > 0 || PathPinRefCount > 0;
 #if FIBER_NATIVE_KERNEL
     public int LinkCount => _nativeState.Get(5);
@@ -975,7 +979,9 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     public void AcquireRef(InodeRefKind kind, string? reason = null)
     {
 #if FIBER_NATIVE_KERNEL
-        var before = _nativeState.Ref(kind, 1);
+        int before;
+        if (SuperBlock is { } sb) { using (sb.Lock.EnterScope()) before = _nativeState.Ref(kind, 1); }
+        else before = _nativeState.Ref(kind, 1);
         if (before < 0) { VfsDebugTrace.FailInvariant($"Inode.AcquireRef invalid or dead ino={Ino} type={Type} kind={kind} reason={reason}"); return; }
         VfsDebugTrace.RecordRefChange(this, InodeRefTraceAction.AcquireRef, kind, before, before + 1, reason);
 #else
@@ -1010,7 +1016,9 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     public void ReleaseRef(InodeRefKind kind, string? reason = null)
     {
 #if FIBER_NATIVE_KERNEL
-        var before = _nativeState.Ref(kind, -1);
+        int before;
+        if (SuperBlock is { } sb) { using (sb.Lock.EnterScope()) before = _nativeState.Ref(kind, -1); }
+        else before = _nativeState.Ref(kind, -1);
         if (before < 0) { VfsDebugTrace.FailInvariant($"Inode.ReleaseRef underflow ino={Ino} type={Type} kind={kind} reason={reason}"); return; }
         var operation = GetReleaseRefLifecycleOperation(kind);
         VfsDebugTrace.RecordRefChange(this, InodeRefTraceAction.ReleaseRef, kind, before, before - 1, reason);
@@ -1083,7 +1091,9 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     public void SetInitialLinkCount(int linkCount, string? reason = null)
     {
 #if FIBER_NATIVE_KERNEL
-        var before = _nativeState.SetLinks(linkCount);
+        int before;
+        if (SuperBlock is { } sb) { using (sb.Lock.EnterScope()) before = _nativeState.SetLinks(linkCount); }
+        else before = _nativeState.SetLinks(linkCount);
         if (before < 0) { VfsDebugTrace.FailInvariant($"Inode.SetInitialLinkCount negative ino={Ino} type={Type} link={linkCount} reason={reason}"); return; }
         CTime = DateTime.Now;
         VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.SetInitialLinkCount, before, linkCount, reason);
@@ -1108,7 +1118,9 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     public void IncLink(string? reason = null)
     {
 #if FIBER_NATIVE_KERNEL
-        var before = _nativeState.Link(GetDefaultLinkCountForType(), 1, out var initialized);
+        int before, initialized;
+        if (SuperBlock is { } sb) { using (sb.Lock.EnterScope()) before = _nativeState.Link(GetDefaultLinkCountForType(), 1, out initialized); }
+        else before = _nativeState.Link(GetDefaultLinkCountForType(), 1, out initialized);
         if (before < 0) { VfsDebugTrace.FailInvariant($"Inode.IncLink overflow ino={Ino} type={Type}"); return; }
         if (initialized != 0) VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.InitDefaultFromIncLink, 0, before, null);
         CTime = DateTime.Now;
@@ -1125,7 +1137,9 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     public void DecLink(string? reason = null)
     {
 #if FIBER_NATIVE_KERNEL
-        var before = _nativeState.Link(GetDefaultLinkCountForType(), -1, out var initialized);
+        int before, initialized;
+        if (SuperBlock is { } sb) { using (sb.Lock.EnterScope()) before = _nativeState.Link(GetDefaultLinkCountForType(), -1, out initialized); }
+        else before = _nativeState.Link(GetDefaultLinkCountForType(), -1, out initialized);
         if (before < 0) { VfsDebugTrace.FailInvariant($"Inode.DecLink underflow ino={Ino} type={Type} reason={reason}"); return; }
         if (initialized != 0) VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.InitDefaultFromDecLink, 0, before, null);
         CTime = DateTime.Now;
@@ -1222,6 +1236,24 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
     private void ReleaseUnlinkedAliasDentriesIfUnused(InodeLifecycleTraceOperation operation, string? reason)
     {
+#if FIBER_NATIVE_KERNEL
+        if (SuperBlock == null) return;
+        var detached = 0;
+        using (SuperBlock.Lock.EnterScope())
+        {
+            if (!_nativeState.AliasCleanupEligible) return;
+            var dentryReason = GetUnlinkedAliasReason(operation);
+            foreach (var dentry in _dentries.Where(d => !d.IsHashed).ToArray())
+            {
+                if (!_nativeState.AliasCleanupEligible || !ReferenceEquals(dentry.Inode, this) || dentry.IsHashed)
+                    continue;
+                if (!dentry.UnbindInodeDeferred(dentryReason)) continue;
+                detached++;
+                if (dentry.DentryRefCount == 0) dentry.UntrackFromSuperBlock(dentryReason);
+            }
+        }
+        for (var i = 0; i < detached; i++) ReleaseRef(InodeRefKind.KernelInternal, GetUnlinkedAliasReason(operation));
+#else
         if (LinkCount != 0 || HasActiveRuntimeRefs || _dentries.Count == 0)
             return;
 
@@ -1235,6 +1267,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
             if (dentry.DentryRefCount == 0)
                 dentry.UntrackFromSuperBlock(dentryReason);
         }
+#endif
     }
 
 #if !FIBER_NATIVE_KERNEL
@@ -2511,14 +2544,25 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         RegisterOpenFile(linuxFile);
     }
 
+    // A mapping may need a driver-owned duplicate of the original open handle.
+    public virtual void OpenMmap(LinuxFile linuxFile, LinuxFile source) => Open(linuxFile);
+
     internal void AddWritableOpenFile()
     {
+#if FIBER_NATIVE_KERNEL
+        if (_nativeState.Writable(1) < 0) throw new InvalidOperationException("Writable inode count overflow.");
+#else
         Interlocked.Increment(ref _writableOpenFileCount);
+#endif
     }
 
     internal void RemoveWritableOpenFile()
     {
+#if FIBER_NATIVE_KERNEL
+        if (_nativeState.Writable(-1) < 0) throw new InvalidOperationException("Writable inode count underflow.");
+#else
         Interlocked.Decrement(ref _writableOpenFileCount);
+#endif
     }
 
     public virtual void Release(LinuxFile linuxFile)
@@ -5374,6 +5418,13 @@ public class Dentry
     public bool UnbindInode(string reason)
     {
 #if FIBER_NATIVE_KERNEL
+        return UnbindInodeCore(reason, false);
+    }
+
+    internal bool UnbindInodeDeferred(string reason) => UnbindInodeCore(reason, true);
+
+    private bool UnbindInodeCore(string reason, bool deferRelease)
+    {
         Inode? inode;
         var detached = false;
         using (SuperBlock.Lock.EnterScope())
@@ -5397,7 +5448,7 @@ public class Dentry
                 throw;
             }
         }
-        if (detached) inode.ReleaseRef(InodeRefKind.KernelInternal, reason);
+        if (detached && !deferRelease) inode.ReleaseRef(InodeRefKind.KernelInternal, reason);
         return detached;
 #else
         var inode = Inode;
@@ -5747,6 +5798,9 @@ public class LinuxFile : IDisposable
     private int _refCount = 1;
 #endif
     private LinuxFile? _mmapIoFile;
+#if FIBER_NATIVE_KERNEL
+    private readonly Mount? _lifetimeMount;
+#endif
 
     /// <summary>Optional originating open description for a mapping-backed file.
     /// Its own reference remains alive until the final mapping hold is closed.</summary>
@@ -5766,6 +5820,7 @@ public class LinuxFile : IDisposable
     public LinuxFile(PathLocation livePath, FileFlags flags, ReferenceKind referenceKind = ReferenceKind.Normal,
         Inode? openedInode = null,
         LinuxFile? mmapIoFile = null,
+        LinuxFile? mmapSource = null,
         [CallerMemberName] string callerMember = "",
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0)
@@ -5777,6 +5832,8 @@ public class LinuxFile : IDisposable
         Kind = referenceKind;
         if (mmapIoFile != null && (Kind != ReferenceKind.MmapHold || !ReferenceEquals(OpenedInode, mmapIoFile.OpenedInode)))
             throw new ArgumentException("A retained open description must match the mapped inode.", nameof(mmapIoFile));
+        if (mmapSource != null && (Kind != ReferenceKind.MmapHold || !ReferenceEquals(OpenedInode, mmapSource.OpenedInode)))
+            throw new ArgumentException("A mapping source must match the mapped inode.", nameof(mmapSource));
 #if VFS_FILE_HOLDER_TRACKING
         DebugId = Interlocked.Increment(ref _nextDebugId);
         DebugOrigin = FormatDebugOrigin(callerMember, callerFile, callerLine);
@@ -5788,12 +5845,26 @@ public class LinuxFile : IDisposable
         var refKind = referenceKind == ReferenceKind.MmapHold ? InodeRefKind.FileMmap : InodeRefKind.FileOpen;
         var holderRegistered = false;
         var inodeRefAcquired = false;
+#if FIBER_NATIVE_KERNEL
+        var writerRegistered = false;
+        var mountForFile = this is MountFile ? null : Mount;
+        try { mountForFile?.PinFile(); }
+        catch { Dentry.Put("LinuxFile.ctor.mount-failed"); throw; }
+        _lifetimeMount = mountForFile;
+#endif
         try
         {
             VfsFileHolderTracking.Register(OpenedInode, this, $"LinuxFile.ctor/{referenceKind}");
             holderRegistered = true;
             OpenedInode?.AcquireRef(refKind, "LinuxFile.ctor");
             inodeRefAcquired = OpenedInode != null;
+#if FIBER_NATIVE_KERNEL
+            if (!IsPathOnly && (((int)Flags & 3) != 0) && OpenedInode != null)
+            {
+                OpenedInode.AddWritableOpenFile();
+                writerRegistered = true;
+            }
+#endif
             if (mmapIoFile != null)
             {
                 // This mapping owns a reference to the actual open description;
@@ -5802,10 +5873,16 @@ public class LinuxFile : IDisposable
                 _mmapIoFile = mmapIoFile;
             }
             else if (!IsPathOnly)
-                OpenedInode?.Open(this);
+            {
+                if (mmapSource != null) OpenedInode?.OpenMmap(this, mmapSource);
+                else OpenedInode?.Open(this);
+            }
         }
         catch
         {
+#if FIBER_NATIVE_KERNEL
+            if (writerRegistered) OpenedInode!.RemoveWritableOpenFile();
+#endif
             try
             {
                 if (mmapIoFile == null && !IsPathOnly)
@@ -5824,14 +5901,18 @@ public class LinuxFile : IDisposable
                 VfsFileHolderTracking.Unregister(OpenedInode, this);
 
             Dentry.Put("LinuxFile.ctor.failed");
+#if FIBER_NATIVE_KERNEL
+            _lifetimeMount?.UnpinFile();
+#endif
             throw;
         }
-        // Note: Mount reference is managed by caller if provided
         // An mmap hold retains the original open description's write access even
         // after close(fd), regardless of VMA protection or MAP_SHARED/PRIVATE.
         // Reuse this hold's lifetime rather than allocating/scanning a writer table.
+#if !FIBER_NATIVE_KERNEL
         if (!IsPathOnly && (((int)Flags & 3) != 0))
             OpenedInode?.AddWritableOpenFile();
+#endif
     }
 
     public LinuxFile(Dentry dentry, FileFlags flags, Mount? mount, ReferenceKind referenceKind = ReferenceKind.Normal,
@@ -5839,7 +5920,7 @@ public class LinuxFile : IDisposable
         [CallerMemberName] string callerMember = "",
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0)
-        : this(new PathLocation(dentry, mount), flags, referenceKind, openedInode, null, callerMember, callerFile, callerLine)
+        : this(new PathLocation(dentry, mount), flags, referenceKind, openedInode, null, null, callerMember, callerFile, callerLine)
     {
     }
 
@@ -6089,7 +6170,16 @@ public class LinuxFile : IDisposable
 
         var mmapIoFile = Interlocked.Exchange(ref _mmapIoFile, null);
         try { CloseFinal(mmapIoFile != null); }
-        finally { mmapIoFile?.Close(); }
+        finally
+        {
+            try { mmapIoFile?.Close(); }
+            finally
+            {
+#if FIBER_NATIVE_KERNEL
+                _lifetimeMount?.UnpinFile();
+#endif
+            }
+        }
     }
 
     protected virtual void OnFinalClose() { }
@@ -6144,8 +6234,6 @@ public class LinuxFile : IDisposable
         dentry?.Put("LinuxFile.Close");
         if (dentry != null && dentry.DentryRefCount == 0 && dentry.Inode == null && dentry.IsTrackedBySuperBlock)
             dentry.UntrackFromSuperBlock("LinuxFile.Close.unlinked-dentry");
-        // Note: Mount reference is not released here as it's typically
-        // managed by the filesystem/superblock lifecycle
     }
 
     public string GetDebugSummary()

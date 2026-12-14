@@ -333,6 +333,36 @@ pub extern "C" fn fk_file_vmsplice_step(
     }
     2
 }
+/// Duplicate a pinned host descriptor for a file mapping. Let the platform
+/// library choose its close-on-exec ABI (including variadic fcntl on Darwin).
+/// # Safety
+/// On Unix, handle must name an open descriptor throughout the call. The
+/// caller assumes ownership of the nonnegative descriptor returned.
+#[no_mangle]
+pub unsafe extern "C" fn fk_file_duplicate_handle(handle: isize) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{BorrowedFd, IntoRawFd};
+        let Ok(fd) = i32::try_from(handle) else {
+            return -9;
+        };
+        if fd < 0 {
+            return -9;
+        }
+        unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .map_or_else(
+                |error| -error.raw_os_error().unwrap_or(5),
+                |owned| owned.into_raw_fd(),
+            )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = handle;
+        -95
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

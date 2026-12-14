@@ -426,6 +426,21 @@ public partial class KernelScheduler : IDisposable
         DetachProcessTasks(process.TGID);
     }
 
+    // Called after the run loop stops, before container syscall namespaces close.
+    public void ReleaseStoppedProcessMemory(IReadOnlyList<Process> processes)
+    {
+#if FIBER_NATIVE_KERNEL
+        AssertSchedulerThread();
+        foreach (var process in processes)
+        {
+            var engine = process.Threads.FirstOrDefault()?.CPU ?? process.Syscalls?.CurrentSyscallEngine;
+            DetachProcessTasks(process.TGID);
+            if (!process.MemoryReleased && engine != null)
+                TryReleaseProcessMemory(process, engine);
+        }
+#endif
+    }
+
     public bool TryReleaseProcessMemory(Process process, Engine engine)
     {
         AssertSchedulerThread();

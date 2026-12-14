@@ -12,6 +12,7 @@ internal sealed class NativeMountState : SafeHandleZeroOrMinusOneIsInvalid
     internal long Id => fk_mount_state_id(this);
     internal int Refs => fk_mount_state_refs(this);
     internal int Ref(int delta) => fk_mount_state_ref(this, delta);
+    internal int FileRef(int delta) => fk_mount_state_file_ref(this, delta);
     internal uint Flags { get => fk_mount_state_flags(this); set => fk_mount_state_set_flags(this, value); }
     internal bool IsAttached => fk_mount_is_attached(this) != 0;
     internal bool BeginAttach() => fk_mount_begin_attach(this) != 0;
@@ -24,6 +25,7 @@ internal sealed class NativeMountState : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern long fk_mount_state_id(NativeMountState state);
     [DllImport(Lib)] private static extern int fk_mount_state_refs(NativeMountState state);
     [DllImport(Lib)] private static extern int fk_mount_state_ref(NativeMountState state, int delta);
+    [DllImport(Lib)] private static extern int fk_mount_state_file_ref(NativeMountState state, int delta);
     [DllImport(Lib)] private static extern uint fk_mount_state_flags(NativeMountState state);
     [DllImport(Lib)] private static extern void fk_mount_state_set_flags(NativeMountState state, uint flags);
     [DllImport(Lib)] private static extern int fk_mount_is_attached(NativeMountState state);
