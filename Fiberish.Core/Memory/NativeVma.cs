@@ -7,6 +7,7 @@ namespace Fiberish.Memory;
 
 internal sealed class NativeRangeHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
+    [DllImport(NativeKernel.Library)] internal static extern int fk_area_copy(NativeRangeHandle area, NativeRangeHandle child, int fork);
     internal NativeRangeHandle() : base(true) => SetHandle(fk_area_new());
     protected override bool ReleaseHandle() { fk_area_drop(handle); return true; }
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_area_get(NativeRangeHandle area, uint field);
@@ -39,6 +40,25 @@ internal sealed class NativeVmaIndex : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(NativeKernel.Library)] internal static extern int fk_vm_find(NativeVmaIndex index, ulong address);
     [DllImport(NativeKernel.Library)] internal static extern int fk_vm_window(NativeVmaIndex index, ulong start, ulong end, out int first, out int last);
     [DllImport(NativeKernel.Library)] internal static extern int fk_vm_contiguous_window(NativeVmaIndex index, ulong start, ulong end, out int first, out int last);
-    [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_gap(NativeVmaIndex index, ulong top, ulong min, ulong size, ulong mask);
+    [DllImport(NativeKernel.Library)] internal static extern int fk_vm_inherited_count(NativeVmaIndex index);
+    [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_choose(NativeVmaIndex index, in Layout layout, ulong size);
+    [DllImport(NativeKernel.Library)] internal static extern int fk_vm_prepare_map(NativeVmaIndex index, in Layout layout,
+        NativeRangeHandle area, ulong hint, ulong length, Protection perms, MapFlags flags, long offset, int file, out Plan plan);
+    [DllImport(NativeKernel.Library)] internal static extern int fk_vm_publish_map(NativeVmaIndex index, in Plan plan, NativeRangeHandle area);
+
+    internal enum Backing { None, Zero, Shmem, File }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Layout
+    {
+        public ulong TaskSize, LowBase;
+        public int Android, MaxMaps;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Plan
+    {
+        public ulong Start, End, Generation;
+        public int Slot;
+        public Backing Backing;
+    }
 }
 #endif

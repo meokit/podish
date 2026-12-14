@@ -1539,6 +1539,25 @@ public partial class VMAManager
     internal ulong Mmap(ulong addr, ulong len, Protection perms, MapFlags flags, LinuxFile? file, long offset,
         string name, Engine engine, TbCohWorkSet? tbCohWorkSet)
     {
+#if FIBER_NATIVE_KERNEL
+        var vma = new VmArea { Name = name };
+        var layout = GetNativeLayout(GetTaskSize(engine));
+        var rc = NativeVmaIndex.fk_vm_prepare_map(_vmas.Index, in layout, vma.Range, addr, len, perms, flags,
+            offset, file == null ? 0 : 1, out var plan);
+        switch (rc)
+        {
+            case -(int)Errno.EINVAL:
+                throw new ArgumentException("Mapping requires a page-aligned address and nonzero length.");
+            case -(int)Errno.EEXIST:
+                throw new InvalidOperationException("Overlap detected");
+            case 0:
+                break;
+            default:
+                throw new OutOfMemoryException("Mapping exceeds address space, page index or VMA limit.");
+        }
+        addr = plan.Start;
+        len = plan.End - addr;
+#else
         // Align to 4k
         if ((addr & LinuxConstants.PageOffsetMask) != 0)
             throw new ArgumentException("Address not aligned");
@@ -1593,15 +1612,37 @@ public partial class VMAManager
 
         var isShared = (flags & MapFlags.Shared) != 0;
         var isPrivate = (flags & MapFlags.Private) != 0;
+#endif
         AddressSpace? sharedObj = null;
         AnonVma? privateObj = null;
+#if !FIBER_NATIVE_KERNEL
         ulong vmPgoff = 0;
+#endif
         VmaFileMapping? fileMapping = null;
 
         LinuxFile? anonymousSharedFile = null;
         VmArea? createdVma = null;
         try
         {
+#if FIBER_NATIVE_KERNEL
+            if (plan.Backing == NativeVmaIndex.Backing.Shmem)
+                file = anonymousSharedFile = MemoryContext.CreateSharedAnonymousMappingFile(len);
+            if (plan.Backing is NativeVmaIndex.Backing.File or NativeVmaIndex.Backing.Shmem)
+            {
+                var backing = ResolveInitialFileMappingBacking(file)!;
+                sharedObj = backing.AcquireMappingRef();
+                fileMapping = new VmaFileMapping(file!, file!.OpenedInode, backing);
+            }
+            else if (plan.Backing == NativeVmaIndex.Backing.Zero)
+                sharedObj = MemoryContext.AcquireZeroMappingRef();
+
+            vma.FileMapping = fileMapping;
+            vma.VmMapping = sharedObj;
+            ValidateVmaBindings(vma);
+            _vmas.Publish(in plan, vma);
+            createdVma = vma;
+            TrackMappedInodeOnVmaAdded(vma);
+#else
             if (file == null)
             {
                 if (isShared)
@@ -1654,6 +1695,7 @@ public partial class VMAManager
             createdVma = vma;
 
             InsertVmaSorted(vma);
+#endif
             RegisterVmAreaAttachments(vma, tbCohWorkSet);
             anonymousSharedFile = null;
             return addr;
@@ -1697,6 +1739,19 @@ public partial class VMAManager
         skippedDontForkRanges = [];
         var newMM = new VMAManager(MemoryContext);
         newMM.Layout = Layout?.Clone();
+#if FIBER_NATIVE_KERNEL
+        newMM._vmas.EnsureCapacity(NativeVmaIndex.fk_vm_inherited_count(_vmas.Index));
+        foreach (var vma in _vmas)
+        {
+            var child = vma.CopyRange(MemoryContext, out var skipPages);
+            if (skipPages && vma.Length != 0)
+                skippedDontForkRanges.Add(new NativeRange(vma.Start, vma.Length));
+            if (child == null) continue;
+            newMM._vmas.Add(child);
+            newMM.TrackMappedInodeOnVmaAdded(child);
+            newMM.RegisterVmAreaAttachments(child);
+        }
+#else
         var inheritedVmaCount = 0;
         foreach (var vma in _vmas)
             if (!vma.DontFork) inheritedVmaCount++;
@@ -1735,6 +1790,7 @@ public partial class VMAManager
             newMM.RegisterVmAreaAttachments(cloned);
         }
 
+#endif
         if (skippedDontForkRanges.Count > 1)
             MergeRangesInPlace(skippedDontForkRanges);
         else if (skippedDontForkRanges.Count == 0)
@@ -2650,6 +2706,20 @@ public partial class VMAManager
         for (var p = startPage; p < endAddr; p += LinuxConstants.PageSize) HandleFault(p, true, engine);
     }
 
+#if FIBER_NATIVE_KERNEL
+    private NativeVmaIndex.Layout GetNativeLayout(ulong defaultTaskSize)
+    {
+        var size = Layout?.TaskSize ?? defaultTaskSize;
+        return new NativeVmaIndex.Layout
+        {
+            TaskSize = size, LowBase = Layout?.MmapBase ?? Math.Min(size, LinuxConstants.TaskSize32),
+            Android = MemoryContext.UseAndroidAddressLayout ? 1 : 0, MaxMaps = MemoryContext.MaxMapCount
+        };
+    }
+
+    internal ulong FindFreeRegion(ulong size, ulong defaultTaskSize = LinuxConstants.TaskSize32) =>
+        NativeVmaIndex.fk_vm_choose(_vmas.Index, GetNativeLayout(defaultTaskSize), size);
+#else
     internal ulong FindFreeRegion(ulong size, ulong defaultTaskSize = LinuxConstants.TaskSize32)
     {
         if (size == 0)
@@ -2686,9 +2756,6 @@ public partial class VMAManager
 
     private ulong FindFreeRegionBelow(ulong gapEnd, ulong minimum, ulong size)
     {
-#if FIBER_NATIVE_KERNEL
-        return NativeVmaIndex.fk_vm_gap(_vmas.Index, gapEnd, minimum, size, LinuxConstants.PageMask64);
-#else
         for (var i = _vmas.Count - 1; i >= 0; i--)
         {
             var vma = _vmas[i];
@@ -2723,8 +2790,9 @@ public partial class VMAManager
 
         candidateStart = candidate;
         return true;
-#endif
     }
+
+#endif
 
     internal int DropMappedCleanRecoverablePagesForPressure(Engine engine, int maxPages)
     {
@@ -4676,6 +4744,19 @@ public partial class VMAManager
             _items[_head + _count] = vma;
             _count++;
         }
+
+#if FIBER_NATIVE_KERNEL
+        public void Publish(in NativeVmaIndex.Plan plan, VmArea vma)
+        {
+            EnsureCapacityForInsert(plan.Slot, 1);
+            if (NativeVmaIndex.fk_vm_publish_map(Index, in plan, vma.Range) == 0)
+                throw new InvalidOperationException("Address space changed during mapping preparation.");
+            if (plan.Slot < _count)
+                Array.Copy(_items, _head + plan.Slot, _items, _head + plan.Slot + 1, _count - plan.Slot);
+            _items[_head + plan.Slot] = vma;
+            _count++;
+        }
+#endif
 
         public void Insert(int index, VmArea vma)
         {

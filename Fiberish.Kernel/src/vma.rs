@@ -3,6 +3,7 @@
 //! ranges, including during partial trims, without retaining any CLR pointer.
 mod fault;
 mod growth;
+mod mapping;
 use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -529,8 +530,7 @@ fn window(
     }
     1
 }
-#[no_mangle]
-pub extern "C" fn fk_vm_gap(index: &Index, mut top: u64, min: u64, size: u64, mask: u64) -> u64 {
+fn gap(entries: &VecDeque<Arc<Range>>, mut top: u64, min: u64, size: u64, mask: u64) -> u64 {
     fn fit(top: u64, base: u64, size: u64, mask: u64) -> Option<u64> {
         if top <= base {
             return None;
@@ -538,7 +538,6 @@ pub extern "C" fn fk_vm_gap(index: &Index, mut top: u64, min: u64, size: u64, ma
         let candidate = top.checked_sub(size)? & mask;
         (candidate >= base).then_some(candidate)
     }
-    let entries = index.entries.read().unwrap();
     let limit = entries.partition_point(|area| area.start() < top);
     for area in entries.range(..limit).rev() {
         if area.start() >= top {
@@ -861,11 +860,26 @@ mod tests {
         );
         assert_eq!((first, last), (1, 2));
         assert_eq!(
-            fk_vm_gap(&index, base + 20480, base, 4096, mask),
+            gap(
+                &index.entries.read().unwrap(),
+                base + 20480,
+                base,
+                4096,
+                mask
+            ),
             base + 12288
         );
         fk_vm_remove(&index, 0, 2);
         assert_eq!(fk_vm_find(&index, base + 16384), 0);
-        assert_eq!(fk_vm_gap(&index, base + 20480, base, u64::MAX, mask), 0);
+        assert_eq!(
+            gap(
+                &index.entries.read().unwrap(),
+                base + 20480,
+                base,
+                u64::MAX,
+                mask
+            ),
+            0
+        );
     }
 }

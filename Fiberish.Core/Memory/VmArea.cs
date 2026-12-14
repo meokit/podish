@@ -233,6 +233,31 @@ public class VmArea
         return true;
     }
 
+#if FIBER_NATIVE_KERNEL
+    public VmArea Clone() => CopyRange(null, out _)!;
+
+    // A null context requests an exact copy. Fork normalizes the child flags
+    // and can omit a mapping or acquire zero backing without cloning its pages.
+    internal VmArea? CopyRange(MemoryRuntimeContext? fork, out bool skipPages)
+    {
+        var child = new VmArea();
+        var action = NativeRangeHandle.fk_area_copy(Range, child.Range, fork == null ? 0 : 1);
+        skipPages = action != 1;
+        if (action == 0) return null;
+        child.Name = Name;
+        child.AnonymousName = AnonymousName;
+        if (action == 2)
+            child.VmMapping = fork!.AcquireZeroMappingRef();
+        else
+        {
+            VmMapping?.AddRef();
+            child.VmMapping = VmMapping;
+            child.VmAnonVma = VmAnonVma?.CloneForFork();
+        }
+        child.FileMapping = FileMapping?.AddRef();
+        return child;
+    }
+#else
     public VmArea Clone()
     {
         VmMapping?.AddRef();
@@ -263,6 +288,7 @@ public class VmArea
             SyntheticZeroEnd = SyntheticZeroEnd
         };
     }
+#endif
 }
 
 public sealed class VmaFileMapping
