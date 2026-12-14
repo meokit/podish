@@ -85,39 +85,6 @@ public partial class SyscallManager
         return await RunReserved(first, second, task, operation);
     }
 
-    private static ValueTask<(int, long?)> RunSendfileWithPosition(Engine engine, LinuxFile input,
-        LinuxFile output, long? offset, int count)
-    {
-        if (count == 0 || input.IsPathOnly || output.IsPathOnly ||
-            (input.Flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY ||
-            (output.Flags & FileFlags.O_ACCMODE) == FileFlags.O_RDONLY ||
-            (input.IoInode is PipeInode && (offset.HasValue || output.IoInode is not PipeInode ||
-                ReferenceEquals(input.IoInode, output.IoInode))))
-            return DoSendfileCore(engine, input, output, offset, count);
-        var first = offset == null && input.IoInode is not PipeInode ? input : null;
-        var second = output.IoInode is not PipeInode && !ReferenceEquals(input, output) ? output :
-            first == null && output.IoInode is not PipeInode ? output : null;
-        if (first == null && second == null) return DoSendfileCore(engine, input, output, offset, count);
-        var task = engine.Owner as FiberTask;
-        if (TryBeginPositions(first, second)) return SendfileReserved(engine, input, output, offset, count, first, second, task);
-        return WaitThenSendfile(engine, input, output, offset, count, first, second, task);
-    }
-
-    private static ValueTask<(int, long?)> SendfileReserved(Engine engine, LinuxFile input, LinuxFile output,
-        long? offset, int count, LinuxFile? first, LinuxFile? second, FiberTask? task)
-    {
-        var lease = new PositionLease(first, second);
-        try { return lease.Complete(DoSendfileCore(engine, input, output, offset, count), task); }
-        finally { lease.Dispose(); }
-    }
-
-    private static async ValueTask<(int, long?)> WaitThenSendfile(Engine engine, LinuxFile input, LinuxFile output,
-        long? offset, int count, LinuxFile? first, LinuxFile? second, FiberTask? task)
-    {
-        if (!await WaitForPositions(first, second, task)) return (-(int)Errno.ERESTARTSYS, null);
-        return await SendfileReserved(engine, input, output, offset, count, first, second, task);
-    }
-
     // Vector I/O claims the position only around each synchronous commit, after
     // any user-page or driver await has completed.
     private static ValueTask<int> RunReadWithPosition(Engine engine, LinuxFile file, Iovec[] iovs, int count,

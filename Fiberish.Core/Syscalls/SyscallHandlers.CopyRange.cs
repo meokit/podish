@@ -235,12 +235,7 @@ public partial class SyscallManager
         {
             if (fileIn!.OpenedInode == null || fileOut!.OpenedInode == null)
                 return ValueTask.FromResult(-(int)Errno.EBADF);
-#if FIBER_NATIVE_KERNEL
-            return lease.Complete(RunPairWithPosition(a2 == 0 ? fileIn : null, a4 == 0 ? fileOut : null, task,
-                () => CopyFileRangeAsync(engine, task, fileIn, fileOut, a2, a4, a5)), task);
-#else
             return lease.Complete(CopyFileRangeAsync(engine, task, fileIn, fileOut, a2, a4, a5), task);
-#endif
         }
         finally { lease.Dispose(); }
     }
@@ -313,6 +308,18 @@ public partial class SyscallManager
                 var chunk = (int)Math.Min(remaining, buffer.Length);
                 var read = await fileIn.IoInode!.ReadToHostAsync(task, fileIn, buffer.AsMemory(0, chunk), readOffset);
 #if FIBER_NATIVE_KERNEL
+                var heldInput = offInPtr == 0 ? fileIn : null;
+                var heldOutput = offOutPtr == 0 && !ReferenceEquals(heldInput, fileOut) ? fileOut : null;
+                if (!TryBeginPositions(heldInput, heldOutput))
+                {
+                    if (!await WaitForPositions(heldInput, heldOutput, task))
+                        return NativeFileState.PartialResult(total, -(int)Errno.ERESTARTSYS);
+                    heldInput?.EndPosition();
+                    heldOutput?.EndPosition();
+                    continue; // the input and shared offsets may have changed
+                }
+                try
+                {
                 var readStep = NativeFileState.CopyRead(read, total,
                     (offInPtr == 0 && readOffset != fileIn.Position) ||
                     (offOutPtr == 0 && writeOffset != fileOut.Position));
@@ -365,6 +372,10 @@ public partial class SyscallManager
                 if (offInPtr == 0) fileIn.Position = readOffset;
                 if (offOutPtr == 0) fileOut.Position = writeOffset;
                 if (written < read) break;
+#if FIBER_NATIVE_KERNEL
+                }
+                finally { heldInput?.EndPosition(); heldOutput?.EndPosition(); }
+#endif
             }
 
             if (offInPtr != 0)

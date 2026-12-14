@@ -72,14 +72,7 @@ public partial class SyscallManager
     {
         if (!FileIoLease.TryAcquirePair(sm, inFd, outFd, out var inFile, out var outFile, out var lease))
             return ValueTask.FromResult<(int, long?)>((-(int)Errno.EBADF, null));
-        try
-        {
-#if FIBER_NATIVE_KERNEL
-            return lease.Complete(RunSendfileWithPosition(engine, inFile!, outFile!, offset, count), engine.Owner as FiberTask);
-#else
-            return lease.Complete(DoSendfileCore(engine, inFile!, outFile!, offset, count), engine.Owner as FiberTask);
-#endif
-        }
+        try { return lease.Complete(DoSendfileCore(engine, inFile!, outFile!, offset, count), engine.Owner as FiberTask); }
         finally { lease.Dispose(); }
     }
 
@@ -164,11 +157,45 @@ public partial class SyscallManager
 
 #endif
 
+                // Claim shared offsets only for the synchronous write and commit.
+#if FIBER_NATIVE_KERNEL
+                var heldInput = !offset.HasValue && inFile.IoInode is not PipeInode ? inFile : null;
+                var heldOutput = outFile.IoInode is not PipeInode && !ReferenceEquals(heldInput, outFile) ? outFile : null;
+                if (!TryBeginPositions(heldInput, heldOutput))
+                {
+                    if (!await WaitForPositions(heldInput, heldOutput, task))
+                        return totalWritten > 0 ? (totalWritten, offset.HasValue ? readOffset : null) : (-(int)Errno.ERESTARTSYS, null);
+                    heldInput?.EndPosition();
+                    heldOutput?.EndPosition();
+                    continue;
+                }
+                int bytesWritten;
+                try
+                {
+                    if (heldInput != null && inFile.Position != readOffset)
+                    {
+                        if (totalWritten > 0) break;
+                        readOffset = inFile.Position;
+                        continue;
+                    }
+                    var toWrite = outFile.IoInode is PipeInode outputPipe
+                        ? Math.Min(bytesRead, Math.Max(1, outputPipe.GetWritableBytes())) : bytesRead;
+                    bytesWritten = outFile.IoInode!.WriteFromHost(task, outFile, buffer.AsSpan(0, toWrite), outFile.Position);
+                    if (bytesWritten > 0)
+                    {
+                        if (inFile.IoInode is PipeInode source) source.ConsumeSpliced(bytesWritten);
+                        else if (!offset.HasValue) inFile.Position += bytesWritten;
+                        if (outFile.IoInode is not PipeInode) outFile.Position += bytesWritten;
+                    }
+                }
+                finally { heldInput?.EndPosition(); heldOutput?.EndPosition(); }
+#else
                 // Write to out_fd
                 var toWrite = outFile.IoInode is PipeInode outputPipe
                     ? Math.Min(bytesRead, Math.Max(1, outputPipe.GetWritableBytes())) : bytesRead;
                 var bytesWritten =
                     outFile.IoInode!.WriteFromHost(task, outFile, buffer.AsSpan(0, toWrite), outFile.Position);
+#endif
 
 #if FIBER_NATIVE_KERNEL
                 var writeStep = NativeFileState.SendfileStep(true, bytesWritten, totalWritten,
@@ -210,6 +237,7 @@ public partial class SyscallManager
 
 #endif
 
+#if !FIBER_NATIVE_KERNEL
                 if (bytesWritten > 0)
                 {
                     if (inFile.IoInode is PipeInode source)
@@ -218,6 +246,7 @@ public partial class SyscallManager
                         inFile.Position += bytesWritten;
                     if (outFile.IoInode is not PipeInode) outFile.Position += bytesWritten;
                 }
+#endif
 
                 totalWritten += bytesWritten;
                 readOffset += bytesWritten;
