@@ -36,6 +36,9 @@ mod mount;
 mod namei;
 #[cfg(not(target_arch = "wasm32"))]
 mod notifier;
+mod overlay_copy;
+mod overlay_rename;
+mod overlay_whiteouts;
 #[cfg(not(target_arch = "wasm32"))]
 mod owner_pages;
 mod page_cache;
