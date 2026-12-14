@@ -1974,6 +1974,16 @@ public class OverlayInode : MappingBackedInode
         return 0;
     }
 
+    // fsync requests WritebackOnly first, then a separate durability barrier.
+    // Resolve the same backing as WritePages, including a still-open unlinked file.
+    protected internal override int FlushWritebackToDurable(LinuxFile? linuxFile) =>
+        ResolveSourceForFile(linuxFile)?.FlushWritebackToDurable(linuxFile) ?? 0;
+
+    protected internal override ValueTask<int> FlushWritebackToDurableAsync(LinuxFile? linuxFile, FiberTask? task) =>
+        ResolveSourceForFile(linuxFile)?.FlushWritebackToDurableAsync(linuxFile, task) ?? ValueTask.FromResult(0);
+
+    public override void Sync(LinuxFile linuxFile) => ResolveSourceForFile(linuxFile)?.Sync(linuxFile);
+
     public override int SetPageDirty(long pageIndex)
     {
         var source = UpperInode ?? LowerInode ?? GetAnyOpenBackingInode();
