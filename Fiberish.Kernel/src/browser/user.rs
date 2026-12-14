@@ -1,6 +1,6 @@
 //! Read-only AArch64 queries on one admitted task. An unhandled request is
 //! replayed by the owner, so a direct query may commit at most one guest copy.
-use super::BrowserKernel;
+use super::{BrowserKernel, DeferredReason};
 
 const EINVAL: i64 = -22;
 const SCHED_FIFO: i32 = 1;
@@ -11,6 +11,12 @@ pub(super) trait GuestAccess {
     /// Commit the complete range, or return false without touching guest bytes.
     /// Page faults, COW and JIT invalidations must go through the owner.
     fn write(&mut self, address: u64, data: &[u8]) -> bool;
+
+    fn store(&mut self, address: u64, data: &[u8], value: i64) -> Result<i64, DeferredReason> {
+        self.write(address, data)
+            .then_some(value)
+            .ok_or(DeferredReason::Output)
+    }
 }
 
 pub(super) struct WritablePage(pub(super) u64);
@@ -48,10 +54,10 @@ impl GuestAccess for WritablePage {
     }
 }
 
-fn timespec(guest: &mut impl GuestAccess, address: u64, nanos: u64) -> Option<i64> {
+fn timespec(guest: &mut impl GuestAccess, address: u64, nanos: u64) -> Result<i64, DeferredReason> {
     let mut buf = [0; 16];
     buf[8..].copy_from_slice(&nanos.to_le_bytes());
-    guest.write(address, &buf).then_some(0)
+    guest.store(address, &buf, 0)
 }
 
 // Match SyscallHandlers.AArch64 and SyscallHandlers.Scheduling. These calls
@@ -61,7 +67,7 @@ pub(super) fn dispatch(
     context: &BrowserKernel,
     x: &[u64; 9],
     guest: &mut impl GuestAccess,
-) -> Option<i64> {
+) -> Result<i64, DeferredReason> {
     let nr = x[8] as u32;
     let arg = x[0] as i32;
     let current = |tid: i32| tid == 0 || tid == context.tid;
@@ -69,37 +75,33 @@ pub(super) fn dispatch(
     match nr {
         114 => match arg {
             // clock_getres. CPU clock precision depends on the managed clock.
-            2 | 3 => None,
-            0 | 1 | 4..=9 | 11 if x[1] == 0 => Some(0),
+            2 | 3 => Err(DeferredReason::Arguments),
+            0 | 1 | 4..=9 | 11 if x[1] == 0 => Ok(0),
             0 | 1 | 4..=9 | 11 => timespec(guest, x[1], 1_000_000),
-            _ => Some(EINVAL),
+            _ => Ok(EINVAL),
         },
-        120 | 121 | 127 | 275 if arg < 0 => Some(EINVAL),
-        120 if current(arg) => Some(context.policy.into()), // sched_getscheduler
+        120 | 121 | 127 | 275 if arg < 0 => Ok(EINVAL),
+        120 if current(arg) => Ok(context.policy.into()), // sched_getscheduler
         121 if current(arg) => {
             // sched_getparam
             if x[1] == 0 {
-                return Some(EINVAL);
+                return Ok(EINVAL);
             }
-            guest
-                .write(x[1], &context.rt_priority.to_le_bytes())
-                .then_some(0)
+            guest.store(x[1], &context.rt_priority.to_le_bytes(), 0)
         }
         123 if current(arg) => {
             // sched_getaffinity
             let size = x[1] as u32;
             if size < 8 || !size.is_multiple_of(8) {
-                return Some(EINVAL);
+                return Ok(EINVAL);
             }
-            guest
-                .write(x[2], &context.allowed_cpus.to_le_bytes())
-                .then_some(8)
+            guest.store(x[2], &context.allowed_cpus.to_le_bytes(), 8)
         }
         125 | 126 => match arg {
             // sched_get_priority_max, sched_get_priority_min
-            SCHED_FIFO | SCHED_RR => Some(if nr == 125 { 99 } else { 1 }),
-            0 | 3 | 5 | 6 => Some(0),
-            _ => Some(EINVAL),
+            SCHED_FIFO | SCHED_RR => Ok(if nr == 125 { 99 } else { 1 }),
+            0 | 3 | 5 | 6 => Ok(0),
+            _ => Ok(EINVAL),
         },
         127 if current(arg) => {
             // sched_rr_get_interval
@@ -109,19 +111,19 @@ pub(super) fn dispatch(
                 if policy == SCHED_RR { 100_000_000 } else { 0 },
             )
         }
-        141 if arg == 0 && current(x[1] as i32) => Some(20 - i64::from(context.nice)), // getpriority
+        141 if arg == 0 && current(x[1] as i32) => Ok(20 - i64::from(context.nice)), // getpriority
         168 => match (x[0], x[1]) {
             // getcpu. Two output pointers can alias or fault independently.
-            (0, 0) => Some(0),
-            (cpu, 0) => guest.write(cpu, &context.cpu.to_le_bytes()).then_some(0),
-            (0, node) => guest.write(node, &[0; 4]).then_some(0),
-            _ => None,
+            (0, 0) => Ok(0),
+            (cpu, 0) => guest.store(cpu, &context.cpu.to_le_bytes(), 0),
+            (0, node) => guest.store(node, &[0; 4], 0),
+            _ => Err(DeferredReason::Arguments),
         },
         275 if current(arg) => {
             // sched_getattr
             let size = x[2] as u32;
             if x[1] == 0 || x[3] as u32 != 0 || !(48..=4096).contains(&size) {
-                return Some(EINVAL);
+                return Ok(EINVAL);
             }
             let len = size.min(56);
             let mut buf = [0; 56];
@@ -132,9 +134,10 @@ pub(super) fn dispatch(
                 buf[16..20].copy_from_slice(&context.nice.to_le_bytes());
             }
             buf[20..24].copy_from_slice(&context.rt_priority.to_le_bytes());
-            guest.write(x[1], &buf[..len as usize]).then_some(0)
+            guest.store(x[1], &buf[..len as usize], 0)
         }
-        _ => None,
+        120 | 121 | 123 | 127 | 141 | 275 => Err(DeferredReason::Arguments),
+        _ => Err(DeferredReason::Unhandled),
     }
 }
 
@@ -185,7 +188,7 @@ mod tests {
         x[8] = nr;
         x[..4].copy_from_slice(&args);
         let mut output = Output::default();
-        (dispatch(&context, &x, &mut output), output.0)
+        (dispatch(&context, &x, &mut output).ok(), output.0)
     }
 
     #[test]

@@ -242,6 +242,23 @@ def browser_declarations():
             + '\n'.join(sorted(declarations.values())) + '\n#ifdef __cplusplus\n}\n#endif\n#endif\n')
 
 
+def service_profile_layout(source):
+    slots = re.search(r'^const PROFILE_SLOTS: usize = (\d+);', source, re.M)
+    reasons = re.search(r'#\[repr\(u32\)\]\s*enum DeferredReason \{([^}]+)\}', source)
+    if not slots or int(slots[1]) == 0 or not reasons:
+        raise ValueError('Missing Browser service profile layout')
+    cs = f'    internal const int BrowserProfileSlots = {slots[1]};\n'
+    cs += '    internal enum DeferredReason : uint\n    {\n'
+    seen = set()
+    for entry in reasons[1].strip().rstrip(',').split(','):
+        pair = re.fullmatch(r'\s*(\w+)\s*=\s*(\d+)\s*', entry)
+        if not pair or not int(pair[2]) or int(pair[2]) in seen:
+            raise ValueError(f'Invalid deferred service reason {entry}')
+        seen.add(int(pair[2]))
+        cs += f'        {pair[1]} = {pair[2]},\n'
+    return cs + '    }\n'
+
+
 def layouts():
     cs = BANNER + '''#if FIBER_GUEST_AARCH64 && FIBER_AARCH64_SMP
 using System.Runtime.InteropServices;
@@ -272,6 +289,7 @@ internal static unsafe partial class AArch64Native
         cs += f'        internal const int AbiSize = {size};\n    }}\n'
         header += f'}} {target};\n#ifdef __cplusplus\nstatic_assert(sizeof({target}) == {size});\n'
         header += '\n'.join(checks) + '\n#endif\n'
+    cs += service_profile_layout((SRC / 'browser.rs').read_text(encoding='utf8'))
     actions = re.findall(r'^pub\(crate\) const (FALLBACK|RETURN|PARK|WAKE): i32 = (\d+);',
                          (SRC / 'vcpu.rs').read_text(encoding='utf8'), re.M)
     if len(actions) != 4:

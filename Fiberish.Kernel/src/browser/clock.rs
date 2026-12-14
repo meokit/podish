@@ -1,6 +1,6 @@
 //! The same native time sources as the Browser runtime's Stopwatch and UtcNow.
 //! No managed code or scheduler callback on a worker.
-use super::{user::GuestAccess, BrowserKernel};
+use super::{user::GuestAccess, BrowserKernel, DeferredReason};
 
 #[cfg(target_arch = "wasm32")]
 fn host_ns(realtime: bool) -> Option<i64> {
@@ -27,7 +27,7 @@ pub(super) fn dispatch(
     context: &BrowserKernel,
     x: &[u64; 9],
     guest: &mut impl GuestAccess,
-) -> Option<i64> {
+) -> Result<i64, DeferredReason> {
     query(context, x, guest, host_ns)
 }
 
@@ -36,30 +36,32 @@ fn query(
     x: &[u64; 9],
     guest: &mut impl GuestAccess,
     now: impl FnOnce(bool) -> Option<i64>,
-) -> Option<i64> {
+) -> Result<i64, DeferredReason> {
     let (address, realtime, divisor) = match x[8] as u32 {
         113 => match x[0] as i32 {
             0 | 5 | 11 => (x[1], true, 1),
             1 | 4 | 6 | 7 => (x[1], false, 1),
             // CPU accounting and unsupported clock IDs stay with the owner.
-            _ => return None,
+            _ => return Err(DeferredReason::Arguments),
         },
         // A non-null timezone would require a second independently faultable write.
-        169 if x[1] == 0 && x[0] == 0 => return Some(0),
+        169 if x[1] == 0 && x[0] == 0 => return Ok(0),
         169 if x[1] == 0 => (x[0], true, 1000),
-        _ => return None,
+        _ => return Err(DeferredReason::Arguments),
     };
-    let mut ns = now(realtime)?;
+    let mut ns = now(realtime).ok_or(DeferredReason::Arguments)?;
     if !realtime {
-        ns = ns.checked_sub(context.monotonic_origin_ns)?;
+        ns = ns
+            .checked_sub(context.monotonic_origin_ns)
+            .ok_or(DeferredReason::Arguments)?;
     }
     if ns < 0 {
-        return None;
+        return Err(DeferredReason::Arguments);
     }
     let mut pair = [0; 16];
     pair[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
     pair[8..].copy_from_slice(&(ns % 1_000_000_000 / divisor).to_le_bytes());
-    guest.write(address, &pair).then_some(0)
+    guest.store(address, &pair, 0)
 }
 
 #[cfg(test)]
@@ -96,7 +98,7 @@ mod tests {
             x[0] = clock;
             x[usize::from(nr == 113)] = 0x1_0000_0100;
             let mut out = Output::default();
-            assert_eq!(query(&ctx, &x, &mut out, |_| Some(4_123_456_700)), Some(0));
+            assert_eq!(query(&ctx, &x, &mut out, |_| Some(4_123_456_700)), Ok(0));
             assert_eq!(
                 out.0,
                 [seconds.to_le_bytes(), fraction.to_le_bytes()].concat()
@@ -121,7 +123,7 @@ mod tests {
             x[8] = nr;
             x[0] = arg;
             x[1] = ptr;
-            assert_eq!(query(&ctx, &x, &mut out, |_| Some(41)), None);
+            assert!(query(&ctx, &x, &mut out, |_| Some(41)).is_err());
             assert!(out.0.is_empty());
         }
     }

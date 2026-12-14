@@ -8,6 +8,25 @@ mod clock;
 mod pread;
 mod user;
 
+// Zero means no deferred SVC in this lane. The first fallback ends the
+// slice, so the owner needs just one number/reason pair per lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+enum DeferredReason {
+    Disabled = 1,
+    Output = 2,
+    Futex = 3,
+    Descriptor = 4,
+    ReadSource = 5,
+    Arguments = 6,
+    Unhandled = 7,
+}
+
+const PROFILE_SLOTS: usize = 512;
+const DUP: u32 = 23;
+const FCNTL: u32 = 25;
+const CLOSE: u32 = 57;
+
 #[repr(C)]
 #[derive(Default)]
 pub struct BrowserKernel {
@@ -49,9 +68,22 @@ pub struct BrowserKernel {
     pub preads: u32,
     pub cross_closes: u32,
     pub page_reads: u32,
+    pub deferred_nr: u32,
+    pub deferred_reason: u32,
+    pub profile_counts: u64,
 }
 
 impl BrowserKernel {
+    fn defer(&mut self, nr: u32, reason: DeferredReason) -> i32 {
+        self.deferred_nr = nr;
+        self.deferred_reason = reason as u32;
+        // Preserve the existing count of fallbacks on admitted lanes.
+        if self.enabled != 0 {
+            self.fallbacks = self.fallbacks.saturating_add(1);
+        }
+        FALLBACK
+    }
+
     // As in AArch64_ReadSyscall, Linux syscall numbers use the low 32 bits
     // of X8. Identity syscalls do not inspect any argument registers.
     fn identity(&self, nr: u32) -> Option<i32> {
@@ -69,17 +101,11 @@ impl BrowserKernel {
 
     // Like SysFcntl64, narrow fd, cmd and the minimum fd to their low 32 bits.
     unsafe fn descriptor(&mut self, x: &[u64; 9]) -> Option<i32> {
-        const DUP: u32 = 23;
-        const FCNTL: u32 = 25;
-        const CLOSE: u32 = 57;
         const F_DUPFD: u32 = 0;
         const F_GETFD: u32 = 1;
         const F_SETFD: u32 = 2;
         const F_DUPFD_CLOEXEC: u32 = 1030;
         let nr = x[8] as u32;
-        if !matches!(nr, DUP | FCNTL | CLOSE) {
-            return None;
-        }
         let ptr = usize::try_from(self.fd_table).ok()? as *const fd::Table;
         // SAFETY: the owner excludes structural changes until the join.
         let table = unsafe { ptr.as_ref()? };
@@ -138,6 +164,9 @@ fn read_word(address: u64, word: *mut u32) -> bool {
 /// under the owning SharedFdTable gate until every lane has returned.
 /// Nonzero read grants must point at pinned, initialized bytes that stay
 /// immutable and unmapped in the guest for the entire round.
+/// A nonzero profile_counts points to 512 initialized u64 counters that
+/// the owner lends exclusively to this lane for the synchronous call.
+/// This array must not alias the context, registers, result or guest memory.
 #[no_mangle]
 pub unsafe extern "C" fn fk_browser_svc(
     context: &mut BrowserKernel,
@@ -156,10 +185,31 @@ unsafe fn enter(
     result: *mut u64,
     read: impl FnOnce(u64, *mut u32) -> bool,
 ) -> i32 {
-    if context.enabled == 0 {
-        return FALLBACK;
+    let action = unsafe { dispatch(context, pc_after, x, result, read) };
+    if context.profile_counts != 0 && action != FALLBACK {
+        let nr = x[8] as u32 as usize;
+        if nr < PROFILE_SLOTS {
+            // SAFETY: this lane exclusively owns the borrowed counters.
+            let counts = context.profile_counts as *mut u64;
+            let count = unsafe { &mut *counts.add(nr) };
+            *count = count.saturating_add(1);
+        }
     }
-    if x[8] as u32 == FUTEX {
+    action
+}
+
+unsafe fn dispatch(
+    context: &mut BrowserKernel,
+    pc_after: u64,
+    x: &[u64; 9],
+    result: *mut u64,
+    read: impl FnOnce(u64, *mut u32) -> bool,
+) -> i32 {
+    let nr = x[8] as u32;
+    if context.enabled == 0 {
+        return context.defer(nr, DeferredReason::Disabled);
+    }
+    if nr == FUTEX {
         let mut round = Round {
             owner: context.owner,
             user_limit: context.user_limit,
@@ -171,8 +221,7 @@ unsafe fn enter(
             .and_then(|ptr| unsafe { (ptr as *const Table).as_ref() })
             .and_then(|table| dispatch_futex(table, None, &mut round, x, |word| read(x[0], word)));
         let Some((action, value)) = call else {
-            context.fallbacks = context.fallbacks.saturating_add(1);
-            return FALLBACK;
+            return context.defer(nr, DeferredReason::Futex);
         };
         context.futexes = context.futexes.saturating_add(1);
         context.last_pc = pc_after;
@@ -187,23 +236,30 @@ unsafe fn enter(
         return action;
     }
     let mut guest = user::WritablePage(context.writable_page);
-    let value = if let Some(id) = context.identity(x[8] as u32) {
+    let value = if let Some(id) = context.identity(nr) {
         context.identities = context.identities.saturating_add(1);
         i64::from(id)
-    } else if let Some(value) = unsafe { context.descriptor(x) } {
+    } else if matches!(nr, DUP | FCNTL | CLOSE) {
+        let Some(value) = (unsafe { context.descriptor(x) }) else {
+            return context.defer(nr, DeferredReason::Descriptor);
+        };
         i64::from(value)
-    } else if let Some(n) = unsafe { pread::dispatch(context, x, &mut guest) } {
-        context.preads = context.preads.saturating_add(1);
-        n
-    } else if let Some(time) = clock::dispatch(context, x, &mut guest) {
-        context.clocks = context.clocks.saturating_add(1);
-        time
-    } else if let Some(query) = user::dispatch(context, x, &mut guest) {
-        context.queries = context.queries.saturating_add(1);
-        query
     } else {
-        context.fallbacks = context.fallbacks.saturating_add(1);
-        return FALLBACK;
+        let (call, count) = match nr {
+            pread::PREAD64 => (
+                unsafe { pread::dispatch(context, x, &mut guest) },
+                &mut context.preads,
+            ),
+            113 | 169 => (clock::dispatch(context, x, &mut guest), &mut context.clocks),
+            _ => (user::dispatch(context, x, &mut guest), &mut context.queries),
+        };
+        match call {
+            Ok(value) => {
+                *count = count.saturating_add(1);
+                value
+            }
+            Err(reason) => return context.defer(nr, reason),
+        }
     };
     context.last_pc = pc_after;
     // C# StoreSyscallResult widens signed int to long before writing X0.
@@ -225,7 +281,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(BrowserKernel, fd_table), 152);
         assert_eq!(std::mem::offset_of!(BrowserKernel, nofile), 168);
         assert_eq!(std::mem::offset_of!(BrowserKernel, fd_hint), 176);
-        assert_eq!(std::mem::size_of::<BrowserKernel>(), 200);
+        assert_eq!(std::mem::offset_of!(BrowserKernel, deferred_nr), 200);
+        assert_eq!(std::mem::offset_of!(BrowserKernel, deferred_reason), 204);
+        assert_eq!(std::mem::offset_of!(BrowserKernel, profile_counts), 208);
+        assert_eq!(std::mem::size_of::<BrowserKernel>(), 216);
     }
 
     #[test]
@@ -333,6 +392,10 @@ mod tests {
         let table = Table::default();
         let mut waiter = futex_lane(&table);
         let mut waker = futex_lane(&table);
+        let mut waits = [0u64; PROFILE_SLOTS];
+        let mut wakes = [0u64; PROFILE_SLOTS];
+        waiter.profile_counts = waits.as_mut_ptr() as usize as u64;
+        waker.profile_counts = wakes.as_mut_ptr() as usize as u64;
         let mut x = [0x1_0000_003c, 137, 7, 0, 0, 2, 0, 0, FUTEX as u64];
         let key = Key::private(waiter.owner, x[0]);
         let mut result = 0xfeed;
@@ -358,6 +421,9 @@ mod tests {
             assert_eq!(result, u64::from(expected == WAKE));
         }
         assert_eq!((waker.address, waker.woken, waker.futexes), (x[0], 1, 2));
+        // PARK counts once, and both RETURN and WAKE count on the waking lane.
+        assert_eq!(waits[FUTEX as usize], 1);
+        assert_eq!(wakes[FUTEX as usize], 2);
         assert_eq!(futex::fk_futex_remove(&table, key, waiter.ticket), -1);
         let mut completion = futex::Completion::default();
         for count in [1, 0] {
@@ -458,6 +524,69 @@ mod tests {
             (lane.identities, lane.queries, lane.clocks, lane.fallbacks),
             (1, 1, 0, 1)
         );
+    }
+
+    #[test]
+    fn profile_counts_only_direct_calls_and_uses_linux_syscall_width() {
+        let mut counts = [0u64; PROFILE_SLOTS];
+        counts[172] = u64::MAX;
+        let mut lane = BrowserKernel {
+            enabled: 1,
+            profile_counts: counts.as_mut_ptr() as usize as u64,
+            ..Default::default()
+        };
+        let mut value = 0;
+        let mut x = [0; 9];
+        for nr in [172, 178, 178] {
+            x[8] = (1 << 32) | nr;
+            assert_eq!(
+                unsafe { fk_browser_svc(&mut lane, 8, &x, &mut value) },
+                RETURN
+            );
+        }
+        assert_eq!(counts[172], u64::MAX);
+        assert_eq!(counts[178], 2);
+        assert_eq!(lane.deferred_reason, 0);
+        assert_eq!(lane.fallbacks, 0);
+    }
+
+    #[test]
+    fn fallback_reports_the_first_failed_operation_without_counting_a_direct_call() {
+        use DeferredReason::*;
+        let mut counts = [0u64; PROFILE_SLOTS];
+        for (enabled, nr, args, reason) in [
+            (0, 172, [0; 3], Disabled),
+            (1, 121, [0, 0x1000, 0], Output),
+            (1, FUTEX, [0x1000, 128, 0], Futex),
+            (1, CLOSE, [3, 0, 0], Descriptor),
+            (1, pread::PREAD64, [3, 0x1000, 1], ReadSource),
+            (1, pread::PREAD64, [3, 0x1000, 4097], Arguments),
+            (1, 168, [0x1000, 0x1004, 0], Arguments),
+            (1, 113, [2, 0, 0], Arguments),
+            (1, 0, [0; 3], Unhandled),
+            (1, u32::MAX, [0; 3], Unhandled),
+        ] {
+            let mut lane = BrowserKernel {
+                enabled,
+                profile_counts: counts.as_mut_ptr() as usize as u64,
+                ..Default::default()
+            };
+            let mut x = [0; 9];
+            x[8] = (1 << 32) | u64::from(nr);
+            x[..3].copy_from_slice(&args);
+            let mut value = 0xcafe;
+            assert_eq!(
+                unsafe { fk_browser_svc(&mut lane, 8, &x, &mut value) },
+                FALLBACK
+            );
+            assert_eq!(
+                (lane.deferred_nr, lane.deferred_reason),
+                (nr, reason as u32)
+            );
+            assert_eq!(lane.fallbacks, enabled);
+            assert_eq!(value, 0xcafe);
+        }
+        assert_eq!(counts, [0; PROFILE_SLOTS]);
     }
 
     #[test]

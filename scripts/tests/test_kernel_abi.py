@@ -48,6 +48,15 @@ class KernelAbiTests(unittest.TestCase):
         self.assertIn('out ulong ticket', cs)
         self.assertIn('const uint64_t* x, uint64_t* result', abi.browser_declarations())
 
+    def test_service_profile_layout(self):
+        sample = 'const PROFILE_SLOTS: usize = 64;\n#[repr(u32)] enum DeferredReason { A = 1, B = 9, }'
+        cs = abi.service_profile_layout(sample)
+        self.assertIn('BrowserProfileSlots = 64;', cs)
+        self.assertIn('B = 9,', cs)
+        for bad in ('0', '1', 'other'):
+            with self.assertRaises(ValueError):
+                abi.service_profile_layout(sample.replace('B = 9', 'B = ' + bad))
+
     def test_descriptor_bindings_keep_round_limits_and_handles_in_sync(self):
         cs = abi.descriptor_bindings(abi.exports())
         shared, browser = cs.split('#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL')

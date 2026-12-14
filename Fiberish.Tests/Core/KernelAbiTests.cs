@@ -25,6 +25,8 @@ public sealed class KernelAbiTests
         Assert.Equal(AArch64Native.BrowserKernel.AbiSize, Unsafe.SizeOf<AArch64Native.BrowserKernel>());
         Assert.Equal(72, Marshal.OffsetOf<AArch64Native.KernelRound>("Resumed").ToInt32());
         Assert.Equal(32, Marshal.OffsetOf<AArch64Native.BrowserKernel>("LastPc").ToInt32());
+        Assert.Equal(200, Marshal.OffsetOf<AArch64Native.BrowserKernel>("DeferredNr").ToInt32());
+        Assert.Equal(208, Marshal.OffsetOf<AArch64Native.BrowserKernel>("ProfileCounts").ToInt32());
     }
 }
 #endif

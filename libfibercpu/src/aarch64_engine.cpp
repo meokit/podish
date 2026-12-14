@@ -548,8 +548,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                 if (browser_lane) {
                     auto& context = browser_lane->slice->kernel;
                     uint64_t value = 0;
-                    const auto action =
-                        context.enabled ? fk_browser_svc(&context, cpu.pc, cpu.x.data(), &value) : ARM_KERNEL_FALLBACK;
+                    const auto action = fk_browser_svc(&context, cpu.pc, cpu.x.data(), &value);
                     // A parked wait keeps the original arguments for signal restart.
                     if (action == ARM_KERNEL_RETURN || action == ARM_KERNEL_WAKE) cpu.x[0] = value;
                     if (action == ARM_KERNEL_RETURN) break;

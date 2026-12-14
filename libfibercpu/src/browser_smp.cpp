@@ -422,6 +422,7 @@ int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int c
         // Preserve its inputs even when reusing the result buffer.
         auto kernel = slices[i].kernel;
         kernel.last_pc = 0;
+        kernel.deferred_nr = kernel.deferred_reason = 0;
         kernel.identities = kernel.fallbacks = kernel.queries = kernel.clocks = 0;
         kernel.address = kernel.ticket = 0;
         kernel.mask = kernel.futexes = kernel.fd_calls = 0;

@@ -64,7 +64,21 @@ internal static unsafe partial class AArch64Native
         internal uint Preads;
         internal uint CrossCloses;
         internal uint PageReads;
-        internal const int AbiSize = 200;
+        internal uint DeferredNr;
+        internal uint DeferredReason;
+        internal ulong ProfileCounts;
+        internal const int AbiSize = 216;
+    }
+    internal const int BrowserProfileSlots = 512;
+    internal enum DeferredReason : uint
+    {
+        Disabled = 1,
+        Output = 2,
+        Futex = 3,
+        Descriptor = 4,
+        ReadSource = 5,
+        Arguments = 6,
+        Unhandled = 7,
     }
 }
 #endif

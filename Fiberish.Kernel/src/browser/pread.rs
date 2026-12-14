@@ -1,8 +1,9 @@
 //! A bounded window of unmapped memfd pages pinned through the round.
-use super::{user::GuestAccess, BrowserKernel};
+use super::DeferredReason::{Arguments, Output, ReadSource};
+use super::{user::GuestAccess, BrowserKernel, DeferredReason};
 use crate::fd::Table;
 
-const PREAD64: u32 = 67;
+pub(super) const PREAD64: u32 = 67;
 const PAGE: u64 = 4096;
 
 /// # Safety
@@ -12,41 +13,42 @@ pub(super) unsafe fn dispatch(
     context: &mut BrowserKernel,
     x: &[u64; 9],
     guest: &mut impl GuestAccess,
-) -> Option<i64> {
-    if x[8] as u32 != PREAD64 || x[2] == 0 || x[2] > PAGE || x[3] > i64::MAX as u64 {
-        return None;
+) -> Result<i64, DeferredReason> {
+    if x[2] == 0 || x[2] > PAGE || x[3] > i64::MAX as u64 {
+        return Err(Arguments);
     }
-    let table = usize::try_from(context.fd_table).ok()? as *const Table;
+    let table = usize::try_from(context.fd_table).map_err(|_| ReadSource)? as *const Table;
     // SAFETY: the synchronous round holds the owning table handle.
-    let table = unsafe { table.as_ref()? };
+    let table = unsafe { table.as_ref() }.ok_or(ReadSource)?;
     let fd = x[0] as i32;
     let Some((pages, bytes)) = table.browser_read(fd) else {
         context.fd_hint = table.browser_source(fd).unwrap_or(-1);
-        return None;
+        return Err(ReadSource);
     };
     let len = x[2].min(bytes.saturating_sub(x[3]));
     if len == 0 {
-        return Some(0);
+        return Ok(0);
     }
-    let index = usize::try_from(x[3] / PAGE).ok()?;
+    let index = usize::try_from(x[3] / PAGE).map_err(|_| ReadSource)?;
     let offset = x[3] % PAGE;
     let prefix = len.min(PAGE - offset);
     // SAFETY: both ranges are clipped to EOF and their own pinned page.
     // No guest bytes are changed until the whole source is available.
-    let first = unsafe { segment(*pages.get(index)?, offset, prefix)? };
+    let page = |i: usize| pages.get(i).copied().ok_or(ReadSource);
+    let first = unsafe { segment(page(index)?, offset, prefix) }.ok_or(ReadSource)?;
     let copied = if prefix == len {
         guest.write(x[1], first)
     } else {
-        let second = unsafe { segment(*pages.get(index + 1)?, 0, len - prefix)? };
+        let second = unsafe { segment(page(index + 1)?, 0, len - prefix) }.ok_or(ReadSource)?;
         write_pair(guest, x[1], first, second)
     };
     if !copied {
-        return None;
+        return Err(Output);
     }
     if index != 0 || prefix != len {
         context.page_reads = context.page_reads.saturating_add(1);
     }
-    Some(len as i64)
+    Ok(len as i64)
 }
 
 // SAFETY: a nonzero page must be pinned and readable over the requested
@@ -97,7 +99,10 @@ mod tests {
         let mut x = [3, 42, 16, 3, 0, 0, 0, 0, 67];
         let root = fk_fd_install(&mut table, 3, 0, 0);
         lane.fd_table = std::ptr::from_ref(&table) as usize as u64;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, None);
+        assert_eq!(
+            unsafe { dispatch(&mut lane, &x, &mut sink) },
+            Err(ReadSource)
+        );
         assert_eq!(lane.fd_hint, 3);
         let source = b"abcde";
         fk_fd_browser_grant(
@@ -116,20 +121,29 @@ mod tests {
             Some(4)
         );
         x[0] = 4;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Some(2));
+        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Ok(2));
         assert_eq!(table.browser_close(4), Some(false));
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, None);
+        assert_eq!(
+            unsafe { dispatch(&mut lane, &x, &mut sink) },
+            Err(ReadSource)
+        );
         x[0] = 3;
         x[1] = 41;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, None);
+        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Err(Output));
         x[3] = 5;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Some(0));
+        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Ok(0));
         x[3] = u64::MAX;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, None);
+        assert_eq!(
+            unsafe { dispatch(&mut lane, &x, &mut sink) },
+            Err(Arguments)
+        );
         x[1] = 42;
         x[3] = 0;
         x[2] = 0x1_0000_0001;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, None);
+        assert_eq!(
+            unsafe { dispatch(&mut lane, &x, &mut sink) },
+            Err(Arguments)
+        );
         assert_eq!(sink.0, b"de");
     }
 
@@ -146,9 +160,15 @@ mod tests {
         let second = b.as_ptr() as usize as u64;
         fk_fd_browser_grant(&mut table, root, first, 0, 0, first, 5 * PAGE, 0);
         lane.fd_table = std::ptr::from_ref(&table) as usize as u64;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, None);
+        assert_eq!(
+            unsafe { dispatch(&mut lane, &x, &mut sink) },
+            Err(ReadSource)
+        );
         x[3] = 4 * PAGE - 1;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, None);
+        assert_eq!(
+            unsafe { dispatch(&mut lane, &x, &mut sink) },
+            Err(ReadSource)
+        );
         assert!(sink.0.is_empty());
         assert_eq!(lane.page_reads, 0);
 
@@ -156,14 +176,14 @@ mod tests {
         lane.fd_table = std::ptr::from_ref(&table) as usize as u64;
         x[3] = PAGE - 2;
         x[1] = 41;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, None);
+        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Err(Output));
         assert!(sink.0.is_empty());
         x[1] = 42;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Some(5));
+        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Ok(5));
         x[3] = PAGE + 1;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Some(2));
+        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Ok(2));
         x[3] = PAGE + 3;
-        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Some(0));
+        assert_eq!(unsafe { dispatch(&mut lane, &x, &mut sink) }, Ok(0));
         assert_eq!(sink.0, [1, 1, 2, 2, 2, 2, 2]);
         assert_eq!(lane.page_reads, 2);
     }
