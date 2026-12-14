@@ -50,7 +50,10 @@ pub struct Piece {
 
 fn compatible(a: &Range, b: &Range) -> bool {
     let required = PRIVATE | 0x20;
-    a.field(FLAGS) & required == required
+    let left = a.labels.lock().unwrap()[0].clone();
+    let right = b.labels.lock().unwrap()[0].clone();
+    left.as_deref().unwrap_or_default() == right.as_deref().unwrap_or_default()
+        && a.field(FLAGS) & required == required
         && a.field(ZERO_START) >= a.field(ZERO_END)
         && b.field(ZERO_START) >= b.field(ZERO_END)
         && a.end() == b.start()
@@ -174,13 +177,8 @@ pub extern "C" fn fk_vm_remap_begin(index: &Index, r: &Request, out: &mut Plan) 
 }
 
 #[no_mangle]
-pub extern "C" fn fk_vm_remap_identity(
-    file: i32,
-    same_mapping: i32,
-    same_anon: i32,
-    same_name: i32,
-) -> i32 {
-    if file != 0 || same_mapping == 0 || same_anon == 0 || same_name == 0 {
+pub extern "C" fn fk_vm_remap_identity(file: i32, same_mapping: i32, same_anon: i32) -> i32 {
+    if file != 0 || same_mapping == 0 || same_anon == 0 {
         EFAULT
     } else {
         0
@@ -225,6 +223,7 @@ pub extern "C" fn fk_vm_remap_piece(plan: &Plan, src: &Range, base: u64, out: &m
 }
 #[no_mangle]
 pub extern "C" fn fk_area_remap_inherit(src: &Range, dst: &Range, start: u64, file: i32) {
+    mapping::copy_labels(src, dst);
     if file == 0 {
         fk_area_set(
             dst,

@@ -34,8 +34,6 @@ public class VmArea
     {
         if (range == 0) throw new InvalidOperationException("Missing native VMA fragment.");
         Range = new NativeRangeHandle(range);
-        Name = source.Name;
-        AnonymousName = source.AnonymousName;
         VmMapping = source.VmMapping;
         VmAnonVma = source.VmAnonVma;
         VmMapping?.AddRef();
@@ -104,9 +102,14 @@ public class VmArea
     public ulong GrowDownGuardGap { get; set; }
 #endif
 
+#if FIBER_NATIVE_KERNEL
+    public string Name { get => Range.Label(0) ?? string.Empty; set => Range.SetLabel(0, value); }
+    public string? AnonymousName { get => Range.Label(1); set => Range.SetLabel(1, value); }
+#else
     public string Name { get; set; } = string.Empty;
     // User-assigned anonymous mapping label; separate from internal mapping names.
     public string? AnonymousName { get; set; }
+#endif
     public AddressSpace? VmMapping { get; set; }
 
     /// <summary>
@@ -246,8 +249,6 @@ public class VmArea
         var action = NativeRangeHandle.fk_area_copy(Range, child.Range, fork == null ? 0 : 1);
         skipPages = action != 1;
         if (action == 0) return null;
-        child.Name = Name;
-        child.AnonymousName = AnonymousName;
         if (action == 2)
             child.VmMapping = fork!.AcquireZeroMappingRef();
         else

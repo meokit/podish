@@ -45,7 +45,47 @@ pub struct Range {
     end: AtomicU64,
     // CLR backing references remain owned by the adapter.
     metadata: [AtomicU64; METADATA_COUNT],
+    labels: Mutex<Labels>,
     registrations: Mutex<Registrations>,
+}
+// Keep strings lossless across the CLR boundary, including empty and unset
+// labels. Splits and forks share immutable storage until one fragment changes.
+type Labels = [Option<Arc<[u16]>>; 2];
+unsafe fn label_slice<'a>(data: *const u16, len: i32) -> Option<&'a [u16]> {
+    match len {
+        n if n < 0 => None,
+        0 => Some(&[]),
+        _ => Some(std::slice::from_raw_parts(data, len as usize)),
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_area_label(
+    area: &Range,
+    which: usize,
+    output: *mut u16,
+    capacity: i32,
+) -> i32 {
+    let labels = area.labels.lock().unwrap();
+    let Some(Some(label)) = labels.get(which) else {
+        return -1;
+    };
+    if !output.is_null() && capacity >= label.len() as i32 {
+        std::ptr::copy_nonoverlapping(label.as_ptr(), output, label.len());
+    }
+    label.len() as i32
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_area_set_label(area: &Range, which: usize, data: *const u16, len: i32) {
+    let mut labels = area.labels.lock().unwrap();
+    let Some(slot) = labels.get_mut(which) else {
+        return;
+    };
+    let value = label_slice(data, len);
+    if slot.as_deref() != value {
+        *slot = value.map(Arc::from);
+        drop(labels);
+        area.changed();
+    }
 }
 // Most ranges belong to one index. Allocate the overflow vector only if a
 // range is simultaneously registered with multiple address spaces.

@@ -1200,7 +1200,6 @@ public partial class SyscallManager
                 fk_area_remap_inherit(sourceVma.Range, targetVma.Range, sourceAddr, sourceVma.IsFileBacked ? 1 : 0);
                 if (targetVma.FileMapping != null && sourceVma.FileMapping != null)
                     targetVma.FileMapping.SharedWriteSealed = sourceVma.FileMapping.SharedWriteSealed;
-                targetVma.AnonymousName = sourceVma.AnonymousName;
 #else
                 if (!sourceVma.IsFileBacked)
                     targetVma.VmPgoff = sourceVma.GetPageIndex(sourceAddr);

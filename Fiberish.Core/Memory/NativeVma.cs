@@ -7,6 +7,27 @@ namespace Fiberish.Memory;
 
 internal sealed class NativeRangeHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
+    [DllImport(NativeKernel.Library)] private static extern unsafe int fk_area_label(NativeRangeHandle area, nuint which, char* output, int capacity);
+    [DllImport(NativeKernel.Library)] private static extern unsafe void fk_area_set_label(NativeRangeHandle area, nuint which, char* data, int length);
+    internal unsafe string? Label(nuint which)
+    {
+        Span<char> buffer = stackalloc char[96];
+        while (true)
+        {
+            int len;
+            fixed (char* output = buffer)
+                len = fk_area_label(this, which, output, buffer.Length);
+            if (len < 0) return null;
+            if (len <= buffer.Length) return new string(buffer[..len]);
+            buffer = new char[len];
+        }
+    }
+    internal unsafe void SetLabel(nuint which, string? value)
+    {
+        fixed (char* data = value)
+            fk_area_set_label(this, which, data, value?.Length ?? -1);
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct FileRead
     {

@@ -53,6 +53,7 @@ struct Snapshot {
     start: u64,
     end: u64,
     fields: [u64; METADATA_COUNT],
+    labels: Labels,
 }
 impl Snapshot {
     fn slice(source: &Range, start: u64, end: u64, file: bool) -> Option<Self> {
@@ -78,7 +79,12 @@ impl Snapshot {
             fields[ZERO_START] = 0;
             fields[ZERO_END] = 0;
         }
-        Some(Self { start, end, fields })
+        Some(Self {
+            start,
+            end,
+            fields,
+            labels: source.labels.lock().unwrap().clone(),
+        })
     }
     fn apply(&mut self, r: &Request) -> Option<()> {
         match r.kind {
@@ -104,6 +110,7 @@ impl Snapshot {
         Some(())
     }
     fn write(&self, area: &Range) {
+        *area.labels.lock().unwrap() = self.labels.clone();
         area.start.store(self.start, Ordering::Release);
         area.end.store(self.end, Ordering::Release);
         for (slot, &v) in area.metadata.iter().zip(&self.fields) {
@@ -264,6 +271,69 @@ pub extern "C" fn fk_vm_edit_new(index: &Index, r: &Request, out: &mut Summary) 
     *out = summary;
     Box::into_raw(Box::new(edit))
 }
+// Validate the entire window before splitting it, including no-op name
+// changes that must succeed at max_map_count. The host only supplies whether
+// any of the attached driver roots represents a file.
+#[no_mangle]
+pub unsafe extern "C" fn fk_vm_edit_metadata(
+    index: &Index,
+    r: &Request,
+    any_file: i32,
+    data: *const u16,
+    len: i32,
+    out: &mut Summary,
+    result: &mut i32,
+) -> *mut Edit {
+    let failed = std::ptr::null_mut();
+    *result = -12;
+    let (mut first, mut after) = (0, 0);
+    if fk_vm_contiguous_window(index, r.start, r.end, &mut first, &mut after) == 0
+        || first != r.first
+        || after != r.after
+    {
+        return failed;
+    }
+    let name = label_slice(data, len);
+    *result = -22;
+    if any_file != 0 {
+        return failed;
+    }
+    {
+        let entries = index.entries.read().unwrap();
+        if after as usize > entries.len() {
+            return failed;
+        }
+        let window = || entries.range(first as usize..after as usize);
+        match r.kind {
+            WIPE if window().all(|a| a.field(FLAGS) & (PRIVATE | SHARED) == PRIVATE) => {}
+            SPLIT if window().all(|a| a.field(FLAGS) & 0x20 != 0) => {
+                if window().all(|a| a.labels.lock().unwrap()[1].as_deref() == name) {
+                    *result = 0;
+                    return failed;
+                }
+            }
+            _ => return failed,
+        }
+    }
+    *result = -12;
+    let Some((mut edit, summary)) = Edit::prepare(index, r) else {
+        return failed;
+    };
+    if r.kind == SPLIT {
+        let label = name.map(Arc::<[u16]>::from);
+        for step in &edit.steps {
+            let mid = &mut edit.output[step.middle as usize];
+            if let Some(update) = &mut mid.update {
+                update.labels[1] = label.clone();
+            } else {
+                mid.range.labels.lock().unwrap()[1] = label.clone();
+            }
+        }
+    }
+    *result = 0;
+    *out = summary;
+    Box::into_raw(Box::new(edit))
+}
 #[no_mangle]
 pub unsafe extern "C" fn fk_vm_edit_drop(edit: *mut Edit) {
     drop(Box::from_raw(edit));
@@ -316,6 +386,61 @@ mod tests {
             unsafe { fk_vm_put(&index, i as usize, Arc::as_ptr(&area), 0) };
         }
         index
+    }
+    #[test]
+    fn metadata_edits_validate_before_publication_and_copy_labels_on_fork() {
+        let index = setup();
+        let name = [0x4e2d, 0, 0xd800];
+        let mut r = request(SPLIT);
+        r.file_edges = 0;
+        let prepare = |r: &Request, file| {
+            let mut status = -1;
+            let plan = unsafe {
+                fk_vm_edit_metadata(
+                    &index,
+                    r,
+                    file,
+                    name.as_ptr(),
+                    3,
+                    &mut Summary::default(),
+                    &mut status,
+                )
+            };
+            (status, plan)
+        };
+        assert_eq!(prepare(&r, 0).0, -22);
+        for area in index.entries.read().unwrap().iter() {
+            fk_area_set(area, FLAGS as u32, PRIVATE | 0x20);
+        }
+        assert_eq!(prepare(&r, 1).0, -22);
+        let (status, plan) = prepare(&r, 0);
+        assert_eq!(status, 0);
+        assert!(!plan.is_null());
+        let mut plan = unsafe { Box::from_raw(plan) };
+        assert!(index.entries.read().unwrap()[1].labels.lock().unwrap()[1].is_none());
+        assert!(plan.commit(&index));
+        let child = Range::default();
+        {
+            let entries = index.entries.read().unwrap();
+            for (i, area) in entries.iter().enumerate() {
+                assert_eq!(area.labels.lock().unwrap()[1].is_some(), i == 1 || i == 2);
+            }
+            assert_eq!(mapping::fk_area_copy(&entries[1], &child, 1), 1);
+        }
+        let mut buf = [0u16; 3];
+        assert_eq!(unsafe { fk_area_label(&child, 1, buf.as_mut_ptr(), 3) }, 3);
+        assert_eq!(buf, name);
+        r.first = 1;
+        r.after = 3;
+        r.limit = 0;
+        assert_eq!(prepare(&r, 0), (0, std::ptr::null_mut()));
+        r.kind = WIPE;
+        fk_area_set(
+            &index.entries.read().unwrap()[2],
+            FLAGS as u32,
+            SHARED | 0x20,
+        );
+        assert_eq!(prepare(&r, 0).0, -22);
     }
     #[test]
     fn multiple_splits_publish_once_and_invalidate_another_prepared_edit() {

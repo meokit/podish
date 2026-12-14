@@ -2025,6 +2025,11 @@ public partial class VMAManager
 
     public int SetAnonymousVmaName(ulong addr, ulong len, string? name)
     {
+#if FIBER_NATIVE_KERNEL
+        if (len == 0) return 0;
+        if (len > ulong.MaxValue - addr) return -(int)Errno.ENOMEM;
+        return EditWindow(addr, addr + len, EditKind.Split, out _, name: name, setName: true);
+#else
         if (len == 0) return 0;
         if (len > ulong.MaxValue - addr ||
             !TryGetContiguousVmaWindow(addr, addr + len, out var start, out var end))
@@ -2041,15 +2046,15 @@ public partial class VMAManager
 
         // Naming is metadata only: reuse the VMA range splitter so partially
         // covered mappings retain their permissions, backing and page identity.
-#if FIBER_NATIVE_KERNEL
-        return EditWindow(addr, addr + len, EditKind.Split, out _, name: name, setName: true);
-#else
         return ApplyVmaFlagRange(addr, len, vma => vma.AnonymousName = name);
 #endif
     }
 
     public int MadviseWipeOnFork(ulong addr, ulong len, bool wipeOnFork)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeFlags(addr, len, EditKind.Wipe, wipeOnFork);
+#else
         if (len == 0) return 0;
         ulong end;
         try
@@ -2071,9 +2076,6 @@ public partial class VMAManager
                 return -(int)Errno.EINVAL;
         }
 
-#if FIBER_NATIVE_KERNEL
-        return NativeFlags(addr, len, EditKind.Wipe, wipeOnFork);
-#else
         return ApplyVmaFlagRange(addr, len, vma => vma.WipeOnFork = wipeOnFork);
 #endif
     }
@@ -3167,7 +3169,7 @@ public partial class VMAManager
     {
 #if FIBER_NATIVE_KERNEL
         var leftVma = start == 0 ? null : FindVmArea(start - 1);
-        if (leftVma == null || leftVma.IsFileBacked || leftVma.Name != "HEAP" ||
+        if (leftVma == null || leftVma.IsFileBacked ||
             fk_vm_extend_heap(_vmas.Index, leftVma.Range, start, end, LinuxConstants.MinMmapAddr,
                 (ulong)expectedFlags, lockOnFault ? 1 : 0) == 0)
             return false;

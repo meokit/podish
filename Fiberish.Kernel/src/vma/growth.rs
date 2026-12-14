@@ -38,8 +38,9 @@ pub extern "C" fn fk_vm_expand_stack(index: &Index, addr: u64, min: u64) -> i32 
     slot as i32
 }
 
-// The adapter supplies the identity of the anonymous heap (a label in
-// checkpoint metadata). Never extend an unregistered or replaced candidate.
+// Check the restored internal heap label under the index lock. A user
+// anonymous label cannot turn an unrelated mapping into a heap candidate.
+const HEAP: &[u16] = &[b'H' as u16, b'E' as u16, b'A' as u16, b'P' as u16];
 #[expect(
     clippy::readonly_write_lock,
     reason = "exclude index readers during in-place range edits"
@@ -62,6 +63,7 @@ pub extern "C" fn fk_vm_extend_heap(
     if after == 0
         || !std::ptr::eq(entries[after - 1].as_ref(), heap)
         || heap.end() != start
+        || heap.labels.lock().unwrap()[0].as_deref() != Some(HEAP)
         || entries.get(after).is_some_and(|a| a.start() < end)
         || heap.field(PERMS) != (READ | WRITE)
         || (heap.field(FLAGS) ^ flags) & !FIXED_BITS != 0
@@ -99,6 +101,11 @@ mod tests {
             fk_vm_put(&index, 0, Arc::as_ptr(&heap), 0);
             fk_vm_put(&index, 1, Arc::as_ptr(&stack), 0);
         }
+        assert_eq!(
+            fk_vm_extend_heap(&index, &heap, 2 * PAGE, 4 * PAGE, PAGE, FIXED_BITS, 0),
+            0
+        );
+        unsafe { fk_area_set_label(&heap, 0, HEAP.as_ptr(), 4) };
         let old = fk_vm_generation(&index);
         assert_eq!(fk_vm_expand_stack(&index, 2 * PAGE, PAGE), -1);
         assert_eq!(

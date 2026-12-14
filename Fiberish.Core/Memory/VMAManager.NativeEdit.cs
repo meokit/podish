@@ -40,12 +40,24 @@ public partial class VMAManager
     {
         private const string Lib = NativeKernel.Library;
         [DllImport(Lib)] private static extern nint fk_vm_edit_new(NativeVmaIndex index, in EditRequest request, out EditSummary summary);
+        [DllImport(Lib)] private static extern unsafe nint fk_vm_edit_metadata(NativeVmaIndex index, in EditRequest request,
+            int file, char* data, int len, out EditSummary summary, out int error);
         [DllImport(Lib)] private static extern void fk_vm_edit_drop(nint edit);
         [DllImport(Lib)] private static extern int fk_vm_edit_step(NativeEdit edit, int n, out EditStep step);
         [DllImport(Lib)] private static extern nint fk_vm_edit_sibling(NativeEdit edit, int n);
         [DllImport(Lib)] private static extern int fk_vm_edit_commit(NativeEdit edit, NativeVmaIndex index);
-        internal NativeEdit(NativeVmaIndex index, in EditRequest request, out EditSummary summary) : base(true)
-            => SetHandle(fk_vm_edit_new(index, in request, out summary));
+        internal unsafe NativeEdit(NativeVmaIndex index, in EditRequest request, int file, string? name,
+            out EditSummary summary, out int error) : base(true)
+        {
+            if (file < 0)
+            {
+                error = -(int)Errno.ENOMEM;
+                SetHandle(fk_vm_edit_new(index, in request, out summary));
+                return;
+            }
+            fixed (char* data = name)
+                SetHandle(fk_vm_edit_metadata(index, in request, file, data, name?.Length ?? -1, out summary, out error));
+        }
         protected override bool ReleaseHandle() { fk_vm_edit_drop(handle); return true; }
         internal EditStep Step(int n) => fk_vm_edit_step(this, n, out var step) != 0 ? step :
             throw new InvalidOperationException("Invalid native VMA edit step.");
@@ -75,8 +87,15 @@ public partial class VMAManager
             First = first, After = after, Limit = MemoryContext.MaxMapCount,
             FileEdges = (_vmas[first].IsFileBacked ? 1u : 0u) | (_vmas[after - 1].IsFileBacked ? 2u : 0u)
         };
-        using var plan = new NativeEdit(_vmas.Index, in request, out var summary);
-        if (plan.IsInvalid) return -(int)Errno.ENOMEM;
+        int file = -1;
+        if (setName || kind == EditKind.Wipe)
+        {
+            file = 0;
+            for (int i = first; i < after; i++)
+                if (_vmas[i].IsFileBacked) { file = 1; break; }
+        }
+        using var plan = new NativeEdit(_vmas.Index, in request, file, name, out var summary, out var error);
+        if (plan.IsInvalid) return error;
         var generation = MappingGeneration;
         var steps = new EditStep[summary.Count];
         var originals = new VmArea[summary.Count];
@@ -140,7 +159,6 @@ public partial class VMAManager
                 }
 
                 var mid = roots[step.Middle];
-                if (setName) mid.AnonymousName = name;
                 var right = step.Right < 0 ? null : roots[step.Right];
                 if (ReferenceEquals(source, mid))
                     UpdateTbCohRolesForVmaRange(source, step.Start, step.End, step.OldPerms, step.Perms, work);

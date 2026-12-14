@@ -186,11 +186,24 @@ pub extern "C" fn fk_vm_inherited_count(index: &Index) -> i32 {
         .count() as i32
 }
 
+pub(super) fn copy_labels(area: &Range, child: &Range) {
+    let labels = area.labels.lock().unwrap().clone();
+    {
+        let mut target = child.labels.lock().unwrap();
+        if *target != labels {
+            *target = labels;
+            drop(target);
+            child.changed();
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn fk_area_copy(area: &Range, child: &Range, fork: i32) -> i32 {
     if fork != 0 && area.field(DONT_FORK) != 0 {
         return 0;
     }
+    copy_labels(area, child);
     fk_area_set_start(child, area.start());
     fk_area_set_end(child, area.end());
     for i in 0..METADATA_COUNT {

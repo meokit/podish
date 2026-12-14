@@ -33,7 +33,7 @@ public partial class SyscallManager
     [DllImport(NativeKernel.Library)]
     private static extern int fk_vm_remap_begin(NativeVmaIndex index, in RemapRequest request, out RemapPlan plan);
     [DllImport(NativeKernel.Library)]
-    private static extern int fk_vm_remap_identity(int file, int sameMapping, int sameAnon, int sameName);
+    private static extern int fk_vm_remap_identity(int file, int sameMapping, int sameAnon);
     [DllImport(NativeKernel.Library)]
     private static extern int fk_vm_remap_extend(NativeVmaIndex index, in RemapPlan plan, NativeRangeHandle tail);
     [DllImport(NativeKernel.Library)]
@@ -71,8 +71,7 @@ public partial class SyscallManager
                 var area = Mem.VMAs[plan.First + i];
                 error = fk_vm_remap_identity(tail.FileMapping != null || area.FileMapping != null ? 1 : 0,
                     ReferenceEquals(tail.VmMapping, area.VmMapping) ? 1 : 0,
-                    ReferenceEquals(tail.VmAnonVma?.ForkOrigin, area.VmAnonVma?.ForkOrigin) ? 1 : 0,
-                    tail.Name == area.Name ? 1 : 0);
+                    ReferenceEquals(tail.VmAnonVma?.ForkOrigin, area.VmAnonVma?.ForkOrigin) ? 1 : 0);
                 if (error != 0) return error;
                 sources[i] = tail = area;
             }
