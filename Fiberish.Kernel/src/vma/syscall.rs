@@ -10,10 +10,10 @@ const MAP_GROWSDOWN: u64 = 0x100;
 #[repr(C)]
 #[derive(Default)]
 pub struct Window {
-    start: u64,
+    pub(super) start: u64,
     end: u64,
-    first: i32,
-    after: i32,
+    pub(super) first: i32,
+    pub(super) after: i32,
     value: u32,
 }
 

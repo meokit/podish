@@ -928,25 +928,13 @@ public partial class SyscallManager
     private ValueTask<int> SysMremap(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
         => ValueTask.FromResult(unchecked((int)Mremap(engine, a1, a2, a3, (int)a4, a5)));
 
+#if !FIBER_NATIVE_KERNEL
     private long Mremap(Engine engine, ulong oldAddr, ulong oldLen, ulong newLen, int flags, ulong newAddr)
     {
 
-#if !FIBER_NATIVE_KERNEL
         const int MREMAP_MAYMOVE = 1;
         const int MREMAP_FIXED = 2;
-#endif
 
-#if FIBER_NATIVE_KERNEL
-        var taskSize = Mem.GetTaskSize(engine);
-        var planError = NativeMmSyscall.fk_mm_remap_plan(oldAddr, oldLen, newLen, flags, newAddr,
-            taskSize, LinuxConstants.MinMmapAddr, out var plan);
-        if (planError != 0) return planError;
-        var mayMove = plan.MayMove != 0;
-        var isFixed = plan.Fixed != 0;
-        using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
-        var oldLenAligned = plan.OldLength;
-        var newLenAligned = plan.NewLength;
-#else
         if (newLen == 0) return -(int)Errno.EINVAL;
         if ((oldAddr & LinuxConstants.PageOffsetMask) != 0) return -(int)Errno.EINVAL;
         if ((flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED)) != 0) return -(int)Errno.EINVAL;
@@ -972,17 +960,11 @@ public partial class SyscallManager
             if (newAddr < LinuxConstants.MinMmapAddr) return -(int)Errno.EPERM;
         }
 
-#endif
 
         // Find the existing VmArea containing oldAddr
         var oldVma = Mem.FindVmArea(oldAddr);
         if (oldVma == null) return -(int)Errno.EFAULT;
-#if FIBER_NATIVE_KERNEL
-        var sourceError = NativeMmSyscall.fk_mm_remap_source(oldLen, (oldVma.Flags & MapFlags.Shared) != 0 ? 1 : 0);
-        if (sourceError != 0) return sourceError;
-#else
         if (oldLen == 0 && (oldVma.Flags & MapFlags.Shared) == 0) return -(int)Errno.EINVAL;
-#endif
 
         var oldEnd = oldAddr + oldLenAligned;
         List<VmArea>? sourceSlices = null;
@@ -993,12 +975,7 @@ public partial class SyscallManager
         }
         var lastSourceVma = sourceSlices?[^1] ?? oldVma;
 
-#if FIBER_NATIVE_KERNEL
-        var remapAction = NativeMmSyscall.fk_mm_remap_action(isFixed ? 1 : 0, oldLenAligned, newLenAligned);
-        if (remapAction == 1)
-#else
         if (!isFixed && newLenAligned < oldLenAligned)
-#endif
         {
             var unmapStart = oldAddr + newLenAligned;
             var unmapLen = oldLenAligned - newLenAligned;
@@ -1007,25 +984,15 @@ public partial class SyscallManager
         }
 
         // Case 2: Same size
-#if FIBER_NATIVE_KERNEL
-        if (remapAction == 2) return (long)oldAddr;
-#else
         if (!isFixed && newLenAligned == oldLenAligned) return (long)oldAddr;
-#endif
 
         // Case 3: Growing — try in place first
         var growLen = newLenAligned > oldLenAligned ? newLenAligned - oldLenAligned : 0;
         var growStart = oldAddr + oldLenAligned;
 
         // Check if there's free space right after the old region
-#if FIBER_NATIVE_KERNEL
-        var growthEligible = NativeMmSyscall.fk_mm_remap_grow(isFixed ? 1 : 0, oldAddr, newLenAligned, taskSize, 0) != 0;
-        var hasOverlap = growthEligible && Mem.TryGetVmaWindowForSyscall(growStart, growStart + growLen, out _, out _);
-        var canGrowInPlace = NativeMmSyscall.fk_mm_remap_grow(isFixed ? 1 : 0, oldAddr, newLenAligned, taskSize, hasOverlap ? 1 : 0) != 0;
-#else
         var canGrowInPlace = !isFixed && oldAddr + newLenAligned <= taskSize &&
                              !Mem.TryGetVmaWindowForSyscall(growStart, growStart + growLen, out _, out _);
-#endif
 
         if (canGrowInPlace)
         {
@@ -1034,13 +1001,8 @@ public partial class SyscallManager
                 lockTask.Process.EUID != 0 &&
                 lockTask.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_MEMLOCK, out var memlockLimit))
             {
-#if FIBER_NATIVE_KERNEL
-                var lockError = NativeMmSyscall.fk_mm_lock_limit(memlockLimit.Soft, memlockLimit.Soft == 0 ? 0 : (ulong)Mem.GetTotalLockedVmBytes(), growLen, -(int)Errno.ENOMEM, -(int)Errno.ENOMEM);
-                if (lockError != 0) return lockError;
-#else
                 if (memlockLimit.Soft == 0 || (ulong)Mem.GetTotalLockedVmBytes() + growLen > memlockLimit.Soft)
                     return -(int)Errno.ENOMEM;
-#endif
             }
 
             // Extend the trailing VMA when the old range contains all of it.
@@ -1065,25 +1027,15 @@ public partial class SyscallManager
         }
 
         // Case 4: Need to move
-#if FIBER_NATIVE_KERNEL
-        var moveError = NativeMmSyscall.fk_mm_remap_move(mayMove ? 1 : 0, 1, 1, 0);
-        if (moveError != 0) return moveError;
-#else
         if (!mayMove) return -(int)Errno.ENOMEM;
-#endif
 
         var copyLen = Math.Min(oldLenAligned, newLenAligned);
         var sourceOffset = ComputeSliceOffset(oldVma, oldAddr);
 
         var splitMiddle = oldAddr > oldVma.Start && oldAddr + oldLenAligned < oldVma.End;
         var neededVmas = 1 + (splitMiddle ? 1 : 0);
-#if FIBER_NATIVE_KERNEL
-        moveError = NativeMmSyscall.fk_mm_remap_move(1, Mem.CanAllocateVmas(neededVmas) ? 1 : 0, 1, 0);
-        if (moveError != 0) return moveError;
-#else
         if (!Mem.CanAllocateVmas(neededVmas))
             return -(int)Errno.ENOMEM;
-#endif
 
         if (newLenAligned > oldLenAligned && (oldVma.Flags & MapFlags.Locked) != 0 &&
             engine.Owner is FiberTask moveLockTask && moveLockTask.Process != null &&
@@ -1091,13 +1043,8 @@ public partial class SyscallManager
             moveLockTask.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_MEMLOCK, out var moveLimit))
         {
             var delta = newLenAligned - oldLenAligned;
-#if FIBER_NATIVE_KERNEL
-            var lockError = NativeMmSyscall.fk_mm_lock_limit(moveLimit.Soft, moveLimit.Soft == 0 ? 0 : (ulong)Mem.GetTotalLockedVmBytes(), delta, -(int)Errno.ENOMEM, -(int)Errno.ENOMEM);
-            if (lockError != 0) return lockError;
-#else
             if (moveLimit.Soft == 0 || (ulong)Mem.GetTotalLockedVmBytes() + delta > moveLimit.Soft)
                 return -(int)Errno.ENOMEM;
-#endif
         }
 
         // Find or use target address
@@ -1111,12 +1058,7 @@ public partial class SyscallManager
         else
         {
             targetAddr = Mem.FindFreeRegion(newLenAligned);
-#if FIBER_NATIVE_KERNEL
-            moveError = NativeMmSyscall.fk_mm_remap_move(1, 1, 0, targetAddr);
-            if (moveError != 0) return moveError;
-#else
             if (targetAddr == 0) return -(int)Errno.ENOMEM;
-#endif
         }
 
         // Allocate new region
@@ -1189,6 +1131,8 @@ public partial class SyscallManager
         return slices;
     }
 
+#endif
+
     private async ValueTask<int> SysRemapFilePages(Engine engine, ulong a1, ulong a2, uint a3, ulong a4, uint a5, uint a6)
     {
         var addr = a1;
@@ -1197,6 +1141,14 @@ public partial class SyscallManager
         var pgoff = a4;
         var flags = (int)a5;
 
+#if FIBER_NATIVE_KERNEL
+        using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
+        var error = fk_vm_remap_file(Mem.MappingIndex, addr, size, prot, a5, Mem.GetTaskSize(engine), pgoff, out var window);
+        if (error != 0) return error;
+        for (var i = window.First; i < window.After; i++)
+            if (!Mem.VMAs[i].IsFileBacked) return -(int)Errno.EINVAL;
+        var newOffset = (long)window.Start;
+#else
         if (size == 0) return -(int)Errno.EINVAL;
         if ((addr & LinuxConstants.PageOffsetMask) != 0) return -(int)Errno.EINVAL;
         if ((size & LinuxConstants.PageOffsetMask) != 0) return -(int)Errno.EINVAL;
@@ -1223,6 +1175,7 @@ public partial class SyscallManager
         if (pgoff > (ulong)(long.MaxValue / LinuxConstants.PageSize)) return -(int)Errno.EINVAL;
         var newOffset = (long)pgoff * LinuxConstants.PageSize;
         if (size > (ulong)(long.MaxValue - newOffset)) return -(int)Errno.EINVAL;
+#endif
         return ProcessAddressSpaceSync.RemapFileRange(Mem, engine, addr, size, newOffset, pgoff);
     }
 
@@ -1241,6 +1194,12 @@ public partial class SyscallManager
             clonedFile = null; // ownership transferred to the new VmArea
             if (sm.Mem.FindVmArea(targetAddr) is { } targetVma)
             {
+#if FIBER_NATIVE_KERNEL
+                fk_area_remap_inherit(sourceVma.Range, targetVma.Range, sourceAddr, sourceVma.IsFileBacked ? 1 : 0);
+                if (targetVma.FileMapping != null && sourceVma.FileMapping != null)
+                    targetVma.FileMapping.SharedWriteSealed = sourceVma.FileMapping.SharedWriteSealed;
+                targetVma.AnonymousName = sourceVma.AnonymousName;
+#else
                 if (!sourceVma.IsFileBacked)
                     targetVma.VmPgoff = sourceVma.GetPageIndex(sourceAddr);
                 if (targetVma.FileMapping != null && sourceVma.FileMapping != null)
@@ -1251,6 +1210,7 @@ public partial class SyscallManager
                 targetVma.LockOnFault = sourceVma.LockOnFault;
                 targetVma.GrowDownLimit = sourceVma.GrowDownLimit;
                 targetVma.GrowDownGuardGap = sourceVma.GrowDownGuardGap;
+#endif
             }
             return 0;
         }

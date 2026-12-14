@@ -8,6 +8,7 @@ mod growth;
 mod mapping;
 mod pager;
 mod pin;
+mod remap;
 mod resident;
 mod syscall;
 use std::collections::VecDeque;
