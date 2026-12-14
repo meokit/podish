@@ -3785,6 +3785,15 @@ public partial class VMAManager
     {
         read = default;
         var vma = FindVmArea(addr);
+#if FIBER_NATIVE_KERNEL
+        if (vma is not { IsFileBacked: true, FileMapping: { } mapping } ||
+            ResolveCurrentFileMappingBacking(mapping) is not { SupportsAsyncMappingRead: true } inode ||
+            NativeRangeHandle.fk_area_file_read(vma.Range, addr, vma.LogicalInode?.Size ?? 0,
+                access, 0, out var plan) == 0 ||
+            IsPageResident(vma, addr & LinuxConstants.PageMask64) || inode.HasResidentMappingPage(plan.Index))
+            return false;
+        read = new FilePageRead(inode, mapping, plan.Index, plan.Offset, plan.Length, inode.MappingReadVersion);
+#else
         if (vma is not { IsFileBacked: true, FileMapping: { } mapping } ||
             ResolveCurrentFileMappingBacking(mapping) is not { SupportsAsyncMappingRead: true } inode ||
             WantsWritableMappedFilePage(vma))
@@ -3807,6 +3816,7 @@ public partial class VMAManager
 
         read = new FilePageRead(inode, mapping, pageIndex, vma.GetAbsoluteFileOffsetForPageIndex(pageIndex),
             (int)Math.Min(LinuxConstants.PageSize, bytesLeft), inode.MappingReadVersion);
+#endif
         return true;
     }
 

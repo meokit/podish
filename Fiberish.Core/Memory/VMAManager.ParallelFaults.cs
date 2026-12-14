@@ -30,6 +30,21 @@ public partial class VMAManager
 
     private bool InstallParallelResidentFilePage(ulong address, Engine engine, bool execute, bool shared)
     {
+#if FIBER_NATIVE_KERNEL
+        var page = address & LinuxConstants.PageMask64;
+        var vma = FindVmAreaWithoutCaching(page);
+        if (vma is not { IsFileBacked: true, BackingInode: LayerInode layer, VmMapping: { } mapping } ||
+            layer.GetType() != typeof(LayerInode) || layer.Type != InodeType.File ||
+            !ReferenceEquals(layer.Mapping, mapping) || !HasStableLayerFileBacking(vma, layer) ||
+            NativeRangeHandle.fk_area_file_read(vma.Range, address, vma.LogicalInode?.Size ?? 0,
+                execute ? NativeFaultAccess.Execute : NativeFaultAccess.Read, 1, out var read) == 0 ||
+            HasPendingRemaps || IsTbWriteProtected(page) || PageMapping.TryGetBinding(page, out _))
+            return false;
+        var index = read.Index;
+        if (vma.VmAnonVma?.PeekVmPage(index) != null ||
+            !mapping.Pages.TryRetainImmutableFilePageForMapping(index, out var resident))
+            return false;
+#else
         const MapFlags unsupported = MapFlags.Shared | MapFlags.Anonymous | MapFlags.GrowDown | MapFlags.Locked;
         const Protection rx = Protection.Read | Protection.Exec;
         var page = address & LinuxConstants.PageMask64;
@@ -39,7 +54,7 @@ public partial class VMAManager
             !ReferenceEquals(layer.Mapping, mapping) || !HasStableLayerFileBacking(vma, layer) ||
             (vma.Flags & (unsupported | MapFlags.Private)) != MapFlags.Private || vma.LockOnFault ||
             vma.Perms is not (Protection.Read or rx) || (execute && vma.Perms != rx) ||
-            _pendingMetadataOnlyNativeRemaps.Count != 0 || _tbWpPages.Contains(page) ||
+            HasPendingRemaps || IsTbWriteProtected(page) ||
             PageMapping.TryGetBinding(page, out _) || vma.TryGetSyntheticZeroPageSlice(page, out _, out _))
             return false;
 
@@ -51,6 +66,7 @@ public partial class VMAManager
             !mapping.Pages.TryRetainImmutableFilePageForMapping(index, out var resident))
             return false;
 
+#endif
         var added = false;
         var installed = false;
         try
@@ -142,8 +158,10 @@ public partial class VMAManager
 
     private bool CanInstallLivePage(VmArea vma, ulong page, Engine engine, bool shared, out uint index) =>
         CanPrepareDemandZeroPage(vma, page, out index, allowZeroBinding: false) &&
+#if !FIBER_NATIVE_KERNEL
         vma.Perms == (Protection.Read | Protection.Write) &&
-        _pendingMetadataOnlyNativeRemaps.Count == 0 && !_tbWpPages.Contains(page) &&
+#endif
+        !HasPendingRemaps && !IsTbWriteProtected(page) &&
         (vma.VmAnonVma is not { } anon || anon.HasExclusiveFaultAttachment(this, vma)) &&
         engine.CanInstallParallelFaultPage(page, shared);
 
@@ -207,9 +225,10 @@ public partial class VMAManager
             var pending = LazyInitializer.EnsureInitialized(ref _preparedDemandZeroPages);
             reservation = new PreparedDemandZeroPage(pending, pool, vma, vma.VmAnonVma, page, index);
 #if FIBER_NATIVE_KERNEL
-            reservation.Generation = MappingGeneration;
-#endif
+            if (!reservation.Reserve(_vmas.Index)) return null;
+#else
             if (!pending.TryAdd(page, reservation)) return null;
+#endif
         }
         BackingPageHandle handle = default;
         try
@@ -239,6 +258,12 @@ public partial class VMAManager
     private bool CanPrepareDemandZeroPage(VmArea vma, ulong page, out uint index, bool allowZeroBinding = true)
     {
         index = 0;
+#if FIBER_NATIVE_KERNEL
+        if (vma.IsFileBacked || !MemoryContext.IsPublishedZeroAddressSpace(vma.VmMapping) ||
+            vma.VmAnonVma?.Parent != null ||
+            NativeRangeHandle.fk_area_zero_candidate(vma.Range, page, allowZeroBinding ? 0 : 1, out index) == 0)
+            return false;
+#else
         const MapFlags backingFlags = MapFlags.Private | MapFlags.Shared | MapFlags.Anonymous;
         if ((vma.Flags & backingFlags) != (MapFlags.Private | MapFlags.Anonymous) ||
             (vma.Flags & (MapFlags.GrowDown | MapFlags.Locked)) != 0 || vma.LockOnFault ||
@@ -248,6 +273,7 @@ public partial class VMAManager
             return false;
 
         index = GetVmaPageIndex(vma, page);
+#endif
         if (vma.VmAnonVma?.PeekVmPage(index) != null) return false;
         return !PageMapping.TryGetBinding(page, out var binding) ||
                allowZeroBinding && binding?.HostPage.Kind == HostPageKind.Zero;
@@ -257,15 +283,17 @@ public partial class VMAManager
     {
         handle = default;
         var pending = _preparedDemandZeroPages;
+#if FIBER_NATIVE_KERNEL
+        if (pending == null ||
+            !pending.TryGetValue(NativeVmaIndex.fk_vm_zero_ticket(_vmas.Index, page), out var reservation))
+            return false;
+#else
         if (pending == null || !pending.TryGetValue(page, out var reservation)) return false;
 
+#endif
         // A protection edit can restore the original flags on the very
         // same VmArea. Never publish a reservation from before that edit.
-        if (
-#if FIBER_NATIVE_KERNEL
-            reservation.Generation == MappingGeneration &&
-#endif
-            ReferenceEquals(reservation.Area, vma) &&
+        if (ReferenceEquals(reservation.Area, vma) &&
             (reservation.Anon == null || ReferenceEquals(reservation.Anon, vma.VmAnonVma)) &&
             reservation.Index == index && CanPrepareDemandZeroPage(vma, page, out _) &&
             reservation.TryTake(out handle))
@@ -300,7 +328,25 @@ public partial class VMAManager
         private readonly Lock _gate = new();
         private BackingPageHandle _handle;
 #if FIBER_NATIVE_KERNEL
-        internal ulong Generation { get; set; }
+        private NativeVmaIndex _owner = null!;
+        private ulong _ticket;
+
+        internal bool Reserve(NativeVmaIndex owner)
+        {
+            _owner = owner;
+            _ticket = NativeVmaIndex.fk_vm_zero_reserve(owner, page);
+            if (_ticket == 0) return false;
+            try
+            {
+                pending.TryAdd(_ticket, this);
+                return true;
+            }
+            catch
+            {
+                NativeVmaIndex.fk_vm_zero_transition(owner, page, _ticket, NativeVmaIndex.ZeroTransition.Discard);
+                throw;
+            }
+        }
 #endif
         internal VmArea Area { get; } = area;
         internal AnonVma? Anon { get; } = anon;
@@ -310,6 +356,10 @@ public partial class VMAManager
         {
             lock (_gate)
             {
+#if FIBER_NATIVE_KERNEL
+                if (NativeVmaIndex.fk_vm_zero_transition(_owner, page, _ticket, NativeVmaIndex.ZeroTransition.Publish) == 0)
+                    return;
+#endif
                 pool.TrackReadyDemandZeroPage(this);
                 _handle = handle;
                 handle = default;
@@ -321,7 +371,7 @@ public partial class VMAManager
             lock (_gate)
             {
                 handle = default;
-                if (!_handle.IsValid || !Remove()) return false;
+                if (!_handle.IsValid || !Remove(take: true)) return false;
                 handle = _handle;
                 _handle = default;
                 return true;
@@ -341,9 +391,15 @@ public partial class VMAManager
             BackingPageHandle.Release(ref handle);
         }
 
-        private bool Remove()
+        private bool Remove(bool take = false)
         {
+#if FIBER_NATIVE_KERNEL
+            var action = take ? NativeVmaIndex.ZeroTransition.Take : NativeVmaIndex.ZeroTransition.Discard;
+            if (NativeVmaIndex.fk_vm_zero_transition(_owner, page, _ticket, action) == 0) return false;
+            pending.TryRemove(_ticket, out _);
+#else
             if (!pending.TryRemove(new KeyValuePair<ulong, PreparedDemandZeroPage>(page, this))) return false;
+#endif
             pool.UntrackReadyDemandZeroPage(this);
             return true;
         }

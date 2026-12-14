@@ -7,6 +7,18 @@ namespace Fiberish.Memory;
 
 internal sealed class NativeRangeHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FileRead
+    {
+        internal long Offset;
+        internal uint Index;
+        internal int Length;
+    }
+    [DllImport(NativeKernel.Library)] internal static extern ulong fk_area_file_bytes(NativeRangeHandle area, ulong size);
+    [DllImport(NativeKernel.Library)] internal static extern int fk_area_file_read(NativeRangeHandle area, ulong address,
+        ulong size, NativeFaultAccess access, int parallel, out FileRead read);
+    [DllImport(NativeKernel.Library)] internal static extern int fk_area_zero_candidate(NativeRangeHandle area, ulong page,
+        int live, out uint index);
     [DllImport(NativeKernel.Library)] internal static extern int fk_area_copy(NativeRangeHandle area, NativeRangeHandle child, int fork);
     internal NativeRangeHandle(nint range) : base(true) => SetHandle(range);
     internal NativeRangeHandle() : base(true) => SetHandle(fk_area_new());
@@ -24,6 +36,11 @@ internal sealed class NativeRangeHandle : SafeHandleZeroOrMinusOneIsInvalid
 
 internal sealed class NativeVmaIndex : SafeHandleZeroOrMinusOneIsInvalid
 {
+    internal enum ZeroTransition { Publish, Take, Discard }
+    [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_zero_reserve(NativeVmaIndex index, ulong page);
+    [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_zero_ticket(NativeVmaIndex index, ulong page);
+    [DllImport(NativeKernel.Library)] internal static extern int fk_vm_zero_transition(NativeVmaIndex index,
+        ulong page, ulong ticket, ZeroTransition action);
     internal NativeVmaIndex() : base(true) => SetHandle(fk_vm_new());
     protected override bool ReleaseHandle() { fk_vm_drop(handle); return true; }
     [DllImport(NativeKernel.Library)] private static extern nint fk_vm_new();

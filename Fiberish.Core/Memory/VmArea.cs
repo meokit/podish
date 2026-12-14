@@ -155,10 +155,14 @@ public class VmArea
     {
         if (!IsFileBacked) return 0;
 
+#if FIBER_NATIVE_KERNEL
+        return checked((long)NativeRangeHandle.fk_area_file_bytes(Range, LogicalInode?.Size ?? 0));
+#else
         var inodeSize = (long)(LogicalInode?.Size ?? 0);
         var remaining = inodeSize - Offset;
         if (remaining <= 0) return 0;
         return Math.Min(remaining, (long)Length);
+#endif
     }
 
     public long GetRemainingBackingBytes(long relativeOffset)
