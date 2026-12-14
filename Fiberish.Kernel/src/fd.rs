@@ -4,8 +4,8 @@
 //! SharedFdTable holds its gate across each mutation and matching root update.
 //! Readers take the same gate until they have acquired a pin (never during I/O).
 //! During a Browser round the owner holds that gate for all participating
-//! lanes. The base slots stay fixed except for atomic CLOEXEC bits. Duplicates
-//! made by workers become ordinary slots when their owner joins the round.
+//! lanes. The base slots stay fixed except for atomic CLOEXEC bits. Worker
+//! duplicates and pending closes are published when their owner joins.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -175,6 +175,17 @@ impl Clone for Slot {
     }
 }
 
+impl Slot {
+    fn flags(&self, set: Option<bool>) -> i32 {
+        if let Some(flag) = set {
+            self.cloexec.store(flag, Ordering::SeqCst);
+            0
+        } else {
+            i32::from(self.cloexec.load(Ordering::SeqCst))
+        }
+    }
+}
+
 pub struct Table {
     slots: BTreeMap<i32, Slot>,
     reserved: BTreeSet<i32>,
@@ -315,9 +326,7 @@ pub extern "C" fn fk_fd_sibling(t: &Table, fd: i32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn fk_fd_flags(t: &Table, fd: i32) -> i32 {
-    t.slots
-        .get(&fd)
-        .map_or(EBADF, |s| i32::from(s.cloexec.load(Ordering::SeqCst)))
+    t.slots.get(&fd).map_or(EBADF, |s| s.flags(None))
 }
 
 #[no_mangle]
@@ -325,8 +334,7 @@ pub extern "C" fn fk_fd_set_flags(t: &Table, fd: i32, cloexec: i32) -> i32 {
     let Some(slot) = t.slots.get(&fd) else {
         return EBADF;
     };
-    slot.cloexec.store(cloexec != 0, Ordering::SeqCst);
-    0
+    slot.flags(Some(cloexec != 0))
 }
 
 #[no_mangle]

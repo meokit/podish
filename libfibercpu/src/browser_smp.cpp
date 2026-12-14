@@ -427,6 +427,7 @@ int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int c
         kernel.mask = kernel.futexes = kernel.fd_calls = 0;
         kernel.fd_hint = -1;
         kernel.dups = kernel.closes = kernel.preads = 0;
+        kernel.cross_closes = kernel.page_reads = 0;
         kernel.created = kernel.woken = 0;
         slices[i] = {state, 0, 0, 0, 0, 0, 0, kernel};
         AArch64_PrepareParallelCodeCache(state, pool->started, 0);

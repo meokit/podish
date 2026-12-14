@@ -1,6 +1,7 @@
 #if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
 using Fiberish.Core;
 using Fiberish.Memory;
+using Fiberish.VFS;
 using static Fiberish.Syscalls.NativeDescriptors;
 
 namespace Fiberish.Syscalls;
@@ -25,25 +26,31 @@ public partial class SyscallManager
         private int _browserBorrows;
         private int[]? _browserFds;
         private int _browserFdCount;
+        private int _browserCopyCount;
         private HostPageRef[]? _browserPins;
         private int _browserPinCount;
         private bool _browserGranted;
 
-        // Remember numbers only. Neither an fd nor its root identifies the
-        // same description after a close, so rebuild every grant on each join.
+        // The first half holds worker misses, the second holds surviving
+        // copies. A burst of duplicates must not evict the hot source fd.
         internal void RememberBrowserFd(int fd)
         {
             if (fd < 0) return;
-            var fds = _browserFds ??= new int[BrowserGrantLimit];
-            var index = Array.IndexOf(fds, fd, 0, _browserFdCount);
+            _browserFds ??= new int[2 * BrowserGrantLimit];
+            RememberFd(_browserFds.AsSpan(0, BrowserGrantLimit), ref _browserFdCount, fd);
+        }
+
+        private static void RememberFd(Span<int> recent, ref int count, int fd)
+        {
+            var index = recent[..count].IndexOf(fd);
             if (index == 0) return;
             if (index < 0)
             {
-                if (_browserFdCount < BrowserGrantLimit) ++_browserFdCount;
-                index = _browserFdCount - 1;
+                if (count < recent.Length) ++count;
+                index = count - 1;
             }
-            Array.Copy(fds, 0, fds, 1, index);
-            fds[0] = fd;
+            recent[..index].CopyTo(recent[1..]);
+            recent[0] = fd;
         }
 
         // The owner holds the gate through the synchronous worker join. Lanes
@@ -75,12 +82,30 @@ public partial class SyscallManager
 
         private void GrantBrowserDescriptors()
         {
-            for (var i = 0; i < _browserFdCount; i++)
+            Span<int> granted = stackalloc int[BrowserGrantLimit];
+            Span<ulong> pages = stackalloc ulong[BrowserReadPageLimit];
+            var count = 0;
+            LinuxFile? pinnedFile = null;
+            ulong bytes = 0;
+
+            // Alternate recent sources and survivors. All hints may be stale,
+            // including a dup's original descriptor after close or dup2.
+            for (var i = 0; i < 2 * BrowserGrantLimit && count < BrowserGrantLimit; i++)
             {
-                var root = fk_fd_lookup(_table, _browserFds![i]);
+                var copy = (i & 1) != 0;
+                var index = i / 2;
+                if (index >= (copy ? _browserCopyCount : _browserFdCount)) continue;
+                var fd = _browserFds![(copy ? BrowserGrantLimit : 0) + index];
+                if (granted[..count].Contains(fd)) continue;
+                var root = fk_fd_lookup(_table, fd);
                 if (root < 0 || _roots[root].File is not { } file || !CanCloseDuplicate(file) ||
                     file.ReferenceCount is <= 0 or > int.MaxValue - BrowserDuplicateLimit)
                     continue;
+
+                // Rust also requires the sibling to be an original slot that
+                // cannot itself close, excluding chains and mutual duplicates.
+                var close = HasLiveSibling(fd, root, file);
+                if (copy && !close) continue;
 
                 if (!_browserGranted)
                 {
@@ -89,31 +114,57 @@ public partial class SyscallManager
                     var required = checked(fk_fd_count(_table) + BrowserDuplicateLimit);
                     if (_roots.Length < required)
                         Array.Resize(ref _roots, Math.Max(required, checked(_roots.Length * 2)));
-                    _browserPins ??= new HostPageRef[BrowserGrantLimit];
+                    _browserPins ??= new HostPageRef[BrowserGrantLimit * BrowserReadPageLimit];
                 }
 
-                if (TryBorrowBrowserReadPage(file, out var pin, out var page, out var bytes))
-                    _browserPins![_browserPinCount++] = pin;
-                else
-                    (page, bytes) = (0, 0);
-                fk_fd_browser_grant(_table, root, page, bytes);
+                // Consecutive aliases share one page lease. Reserve cleanup
+                // slots first, so even a partial or failed lookup is unwound.
+                if (!ReferenceEquals(pinnedFile, file))
+                {
+                    var pins = _browserPins.AsSpan(_browserPinCount, BrowserReadPageLimit);
+                    _browserPinCount += BrowserReadPageLimit;
+                    pins.Clear();
+                    pages.Clear();
+                    if (!TryBorrowBrowserReadPages(file, pins, pages, out bytes))
+                    {
+                        pages.Clear();
+                        bytes = 0;
+                    }
+                    pinnedFile = file;
+                }
+                fk_fd_browser_grant(_table, root, pages[0], pages[1], pages[2], pages[3], bytes, close ? 1 : 0);
                 _browserGranted = true;
+                granted[count++] = fd;
             }
         }
 
         private unsafe void FinishBrowserDescriptors()
         {
-            // Every source is a base descriptor that remains live through the
-            // join. Transient copies closed within the round need no host ref.
-            var bindings = stackalloc BrowserBinding[BrowserDuplicateLimit];
-            var count = fk_fd_browser_finish(_table, bindings, BrowserDuplicateLimit);
-            if ((uint)count > BrowserDuplicateLimit)
-                throw new InvalidOperationException("Invalid browser duplicate count.");
+            const int capacity = BrowserDuplicateLimit + BrowserGrantLimit;
+            var bindings = stackalloc BrowserBinding[capacity];
+            var count = fk_fd_browser_finish(_table, bindings, capacity);
+            if ((uint)count > capacity)
+                throw new InvalidOperationException("Invalid browser descriptor change count.");
+
+            // Rust redirects surviving copies to live original descriptions
+            // before retiring any roots. A later binding can reuse that root.
             for (var i = 0; i < count; ++i)
             {
-                var file = _roots[bindings[i].SourceRoot].File!;
+                ref var binding = ref bindings[i];
+                ref var target = ref _roots[binding.TargetRoot];
+                if (binding.SourceRoot == -1)
+                {
+                    var retired = target.File!;
+                    if (retired.ReferenceCount <= 1)
+                        throw new InvalidOperationException("Browser duplicate lost its live sibling.");
+                    target = default;
+                    retired.Close();
+                    continue;
+                }
+                var file = _roots[binding.SourceRoot].File!;
                 file.Get();
-                _roots[bindings[i].TargetRoot] = new Root { File = file };
+                target = new Root { File = file };
+                RememberFd(_browserFds.AsSpan(BrowserGrantLimit), ref _browserCopyCount, binding.Fd);
             }
         }
 

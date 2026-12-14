@@ -57,5 +57,7 @@ class KernelAbiTests(unittest.TestCase):
         self.assertIn('fk_fd_browser_finish(TableHandle @t, BrowserBinding* @out, int @capacity)', browser)
         self.assertIn('internal int SourceRoot;', browser)
         self.assertIn('internal int TargetRoot;', browser)
+        self.assertIn('internal int Fd;', browser)
+        self.assertIn('ulong @page0, ulong @page1, ulong @page2, ulong @page3, ulong @bytes, int @close_ok', browser)
         self.assertIn('const int BrowserGrantLimit = ', browser)
         self.assertIn('const int BrowserDuplicateLimit = ', browser)

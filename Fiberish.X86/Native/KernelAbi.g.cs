@@ -63,7 +63,9 @@ internal static unsafe partial class AArch64Native
         internal uint Dups;
         internal uint Closes;
         internal uint Preads;
-        internal const int AbiSize = 192;
+        internal uint CrossCloses;
+        internal uint PageReads;
+        internal const int AbiSize = 200;
     }
 }
 #endif

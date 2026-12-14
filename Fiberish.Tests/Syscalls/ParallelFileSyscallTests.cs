@@ -328,28 +328,69 @@ public class ParallelFileSyscallTests
         using var env = CreateEnvironment();
         var fd = OpenMemfd(env);
         var file = env.Sm.GetFD(fd, env.Task)!;
-        Assert.False(SyscallManager.TryBorrowBrowserReadPage(file, out _, out _, out _));
+        var pins = new HostPageRef[SyscallManager.BrowserReadPageLimit];
+        var pages = new ulong[SyscallManager.BrowserReadPageLimit];
+        Assert.False(SyscallManager.TryBorrowBrowserReadPages(file, pins, pages, out _));
         const ulong input = 0x11000;
         Assert.True(env.Engine.CopyToUser(input, "page"u8));
         Assert.Equal(4, RunOwner(env.Task, 64, (ulong)fd, input, 4));
         var resident = file.IoInode!.Mapping!.PeekVmPage(0)!.Value.HostPage;
-        var pins = resident.PinCount;
-        Assert.True(SyscallManager.TryBorrowBrowserReadPage(file, out var pin, out var page, out var bytes));
+        var before = resident.PinCount;
         try
         {
-            Assert.True(pin.SameSlot(resident));
-            Assert.Equal(pins + 1, resident.PinCount);
-            Assert.Equal((ulong)(nuint)resident.Ptr, page);
-            Assert.Equal(4u, bytes);
+            Assert.True(SyscallManager.TryBorrowBrowserReadPages(file, pins, pages, out var bytes));
+            Assert.True(pins[0].SameSlot(resident));
+            Assert.Equal(before + 1, resident.PinCount);
+            Assert.Equal((ulong)(nuint)resident.Ptr, pages[0]);
+            Assert.Equal(4UL, bytes);
         }
-        finally { pin.Unpin(); }
-        Assert.Equal(pins, resident.PinCount);
+        finally
+        {
+            foreach (var pin in pins) pin.Unpin();
+            Array.Clear(pins);
+        }
+        Assert.Equal(before, resident.PinCount);
 
         const ulong alias = 0x18000;
         Assert.Equal((long)alias, RunOwner(env.Task, 222, alias, LinuxConstants.PageSize,
             (ulong)Protection.Read, (ulong)(MapFlags.Shared | MapFlags.Fixed), (ulong)fd, 0));
-        Assert.False(SyscallManager.TryBorrowBrowserReadPage(file, out _, out _, out _));
-        Assert.Equal(pins, resident.PinCount);
+        Assert.False(SyscallManager.TryBorrowBrowserReadPages(file, pins, pages, out _));
+        Assert.All(pages, page => Assert.Equal(0UL, page));
+        Assert.Equal(before, resident.PinCount);
+    }
+
+    [Fact]
+    public void BrowserReadGrantPreservesHolesAndReleasesEveryResidentPage()
+    {
+        using var env = CreateEnvironment();
+        var fd = OpenMemfd(env);
+        var file = env.Sm.GetFD(fd, env.Task)!;
+        const ulong input = 0x11000;
+        const ulong offset = 3 * LinuxConstants.PageSize;
+        Assert.True(env.Engine.CopyToUser(input, "edge"u8));
+        Assert.Equal(4, RunOwner(env.Task, 68, (ulong)fd, input, 4, 0));
+        Assert.Equal(4, RunOwner(env.Task, 68, (ulong)fd, input, 4, offset));
+        var mapping = file.IoInode!.Mapping!;
+        var first = mapping.PeekVmPage(0)!.Value.HostPage;
+        var last = mapping.PeekVmPage(3)!.Value.HostPage;
+        var firstPins = first.PinCount;
+        var lastPins = last.PinCount;
+        var pins = new HostPageRef[SyscallManager.BrowserReadPageLimit];
+        var pages = new ulong[SyscallManager.BrowserReadPageLimit];
+        try
+        {
+            Assert.True(SyscallManager.TryBorrowBrowserReadPages(file, pins, pages, out var bytes));
+            Assert.Equal(offset + 4, bytes);
+            Assert.Equal((ulong)(nuint)first.Ptr, pages[0]);
+            Assert.Equal(0UL, pages[1]);
+            Assert.Equal(0UL, pages[2]);
+            Assert.Equal((ulong)(nuint)last.Ptr, pages[3]);
+            Assert.Equal(firstPins + 1, first.PinCount);
+            Assert.Equal(lastPins + 1, last.PinCount);
+        }
+        finally { foreach (var pin in pins) pin.Unpin(); }
+        Assert.Equal(firstPins, first.PinCount);
+        Assert.Equal(lastPins, last.PinCount);
     }
 
     [Fact]

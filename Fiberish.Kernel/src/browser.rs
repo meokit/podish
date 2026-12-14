@@ -47,6 +47,8 @@ pub struct BrowserKernel {
     pub dups: u32,
     pub closes: u32,
     pub preads: u32,
+    pub cross_closes: u32,
+    pub page_reads: u32,
 }
 
 impl BrowserKernel {
@@ -94,7 +96,12 @@ impl BrowserKernel {
                 let value = table.browser_dup(fd, min, self.nofile, cloexec, &mut self.fd_hint)?;
                 (value, &mut self.dups)
             }
-            (CLOSE, _) => (table.browser_close(fd)?, &mut self.closes),
+            (CLOSE, _) => {
+                if table.browser_close(fd)? {
+                    self.cross_closes = self.cross_closes.saturating_add(1);
+                }
+                (0, &mut self.closes)
+            }
             _ => return None,
         };
         *count = count.saturating_add(1);
@@ -218,7 +225,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(BrowserKernel, fd_table), 152);
         assert_eq!(std::mem::offset_of!(BrowserKernel, nofile), 168);
         assert_eq!(std::mem::offset_of!(BrowserKernel, fd_hint), 176);
-        assert_eq!(std::mem::size_of::<BrowserKernel>(), 192);
+        assert_eq!(std::mem::size_of::<BrowserKernel>(), 200);
     }
 
     #[test]
@@ -295,7 +302,7 @@ mod tests {
         let mut cold = lane(&table);
         assert_eq!(call(&mut cold, 23, 7, 0, 0), (FALLBACK, 99));
         assert_eq!((cold.fd_hint, cold.dups, cold.last_pc), (7, 0, 0));
-        fd::browser::fk_fd_browser_grant(&mut table, root, 0, 0);
+        fd::browser::fk_fd_browser_grant(&mut table, root, 0, 0, 0, 0, 0, 0);
         let mut a = lane(&table);
         let mut b = lane(&table);
         assert_eq!(call(&mut a, 23, 7, 1030, 8), (RETURN, 0));

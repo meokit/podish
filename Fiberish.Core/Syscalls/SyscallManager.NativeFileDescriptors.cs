@@ -130,6 +130,12 @@ public partial class SyscallManager
             file.GetType() == typeof(LinuxFile) && file.OpenedInode is { } inode &&
             inode is not FuseInode && !inode.HasFileLockState;
 
+        private bool HasLiveSibling(int fd, int root, LinuxFile file)
+        {
+            var sibling = fk_fd_sibling(_table, fd);
+            return sibling >= 0 && sibling != root && ReferenceEquals(_roots[sibling].File, file);
+        }
+
         public bool TryCloseDuplicate(int fd)
         {
             var file = GetFile(fd);
@@ -137,9 +143,9 @@ public partial class SyscallManager
 
             lock (_gate)
             {
-                var sibling = fk_fd_sibling(_table, fd);
-                if (sibling < 0 || !ReferenceEquals(_roots[sibling].File, file) ||
-                    !ReferenceEquals(Lookup(fd), file)) return false;
+                var root = fk_fd_lookup(_table, fd);
+                if (root < 0 || !ReferenceEquals(_roots[root].File, file) ||
+                    !HasLiveSibling(fd, root, file)) return false;
                 _roots[fk_fd_remove(_table, fd)] = default;
                 // The sibling is still live under this gate, so Close cannot
                 // reach the final release or run backend callbacks here.
