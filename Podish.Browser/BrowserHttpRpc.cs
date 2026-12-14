@@ -1,10 +1,7 @@
 using System.Buffers;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Runtime.Versioning;
 using Fiberish.Core;
-using Fiberish.Native;
-using Microsoft.Extensions.Logging;
 
 namespace Podish.Browser;
 
@@ -126,80 +123,78 @@ internal static class BrowserHttpRpc
         }
     }
 
-    public static async ValueTask<int> ReadRangeAsync(string url, long rangeStart, Memory<byte> destination,
-        FiberTask task, int timeoutMs = -1)
+    // Each outstanding range has one stream. Any subscribed task can advance
+    // it on the scheduler owner, even after the original reader has exited.
+    internal sealed class RangeRequest(string url, long start, int length, int timeoutMs) : IDisposable
     {
-        if (destination.IsEmpty) return 0;
-        var started = Environment.TickCount64;
-        int requestId;
-        while ((requestId = BeginStreamGet(url, rangeStart, destination.Length, timeoutMs, asynchronous: true)) ==
-               BrowserSabInterop.HttpRpcResultNoFreeSlot)
-        {
-            var remaining = ComputeRemainingTimeout(started, timeoutMs);
-            if (remaining == 0) return BrowserSabInterop.HttpRpcResultTimeout;
-            var reason = await new BrowserSchedulerHostBridge.HostIoWait(task, remaining);
-            if (reason == WakeReason.Signal) return -(int)Errno.ERESTARTSYS;
-            if (reason == WakeReason.Timer) return BrowserSabInterop.HttpRpcResultTimeout;
-        }
-        if (requestId <= 0) return requestId == 0 ? BrowserSabInterop.HttpRpcResultNetworkError : requestId;
-
-        var lease = new RequestLease(requestId, destination);
-        using var request = BrowserSchedulerHostBridge.TrackHostIoRequest(task, lease);
-        var bytesRead = 0;
-        while (bytesRead < destination.Length)
-        {
-            var startedAt = Environment.TickCount64;
-            int result;
-            while ((result = BrowserSabInterop.HttpRpcTryReadStreamChunk(requestId, lease.Pointer + bytesRead,
-                       destination.Length - bytesRead)) ==
-                   BrowserSabInterop.HttpRpcResultPending)
-            {
-                var remaining = ComputeRemainingTimeout(startedAt, timeoutMs);
-                if (remaining == 0) return BrowserSabInterop.HttpRpcResultTimeout;
-                var reason = await new BrowserSchedulerHostBridge.HostIoWait(task, remaining);
-                if (reason == WakeReason.Signal) return -(int)Errno.ERESTARTSYS;
-                if (reason == WakeReason.Timer) return BrowserSabInterop.HttpRpcResultTimeout;
-            }
-
-            if (result == 0) return bytesRead;
-            if (result < 0) return result;
-            bytesRead += result;
-        }
-
-        return bytesRead;
-    }
-
-    private sealed class RequestLease : IDisposable
-    {
+        private long _started = Environment.TickCount64;
         private int _requestId;
+        private int _received;
         private MemoryHandle _pin;
-        public nint Pointer { get; }
+        private byte[] _buffer = [];
+        public ReadOnlySpan<byte> Data => _buffer.AsSpan(0, _received);
+        public int? Result { get; private set; }
 
-        public unsafe RequestLease(int requestId, Memory<byte> destination)
+        public unsafe bool Poll(out int remaining)
         {
-            try
+            remaining = 0;
+            if (Result.HasValue) return true;
+            if (_requestId == 0)
             {
-                _pin = destination.Pin();
-                Pointer = (nint)_pin.Pointer;
-                _requestId = requestId;
+                var id = BeginStreamGet(url, start, length, timeoutMs, asynchronous: true);
+                if (id == BrowserSabInterop.HttpRpcResultNoFreeSlot) return Pending(out remaining);
+                if (id <= 0) return Finish(id == 0 ? BrowserSabInterop.HttpRpcResultNetworkError : id);
+
+                // Only lend a private transport buffer to the page. No guest
+                // pointer or individual reader's Memory survives suspension.
+                try
+                {
+                    _buffer = new byte[length];
+                    _pin = _buffer.AsMemory().Pin();
+                    _requestId = id;
+                }
+                catch
+                {
+                    CloseRequest(id);
+                    throw;
+                }
+                _started = Environment.TickCount64;
             }
-            catch
+
+            while (_received < length)
             {
-                CloseRequest(requestId);
-                throw;
+                var chunk = BrowserSabInterop.HttpRpcTryReadStreamChunk(_requestId, (nint)_pin.Pointer + _received,
+                    length - _received);
+                if (chunk == BrowserSabInterop.HttpRpcResultPending) return Pending(out remaining);
+                if (chunk < 0) return Finish(chunk);
+                if (chunk == 0) break;
+                if (chunk > length - _received) return Finish(BrowserSabInterop.HttpRpcResultInvalidRequest);
+                _received += chunk;
+                _started = Environment.TickCount64;
             }
+            return Finish(_received);
+        }
+
+        private bool Pending(out int remaining)
+        {
+            remaining = ComputeRemainingTimeout(_started, timeoutMs);
+            return remaining == 0 && Finish(BrowserSabInterop.HttpRpcResultTimeout);
+        }
+
+        private bool Finish(int result)
+        {
+            Result = result;
+            Dispose();
+            return true;
         }
 
         public void Dispose()
         {
             var id = Interlocked.Exchange(ref _requestId, 0);
             if (id <= 0) return;
-            // Close fences a write already claimed by the page before the
-            // guest can retire its file I/O buffer or return a pooled array.
-            var closed = CloseRequest(id);
+            // Fence any write already claimed by the page before unpinning.
+            CloseRequest(id);
             _pin.Dispose();
-            if (closed > 0)
-                BrowserExports.SignalInterrupt(BrowserSabInterop.IrqHttpRpc);
         }
     }
 
@@ -252,7 +247,7 @@ internal static class BrowserHttpRpc
         }
     }
 
-    private static int ComputeRemainingTimeout(long startedAt, int timeoutMs)
+    internal static int ComputeRemainingTimeout(long startedAt, int timeoutMs)
     {
         if (timeoutMs < 0)
             return -1;

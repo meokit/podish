@@ -141,11 +141,10 @@ internal static class BrowserLayerRootfs
         int timeoutMs) : IAsyncLayerContentProvider
     {
         private readonly Lock _sync = new();
-        private readonly Dictionary<BlobWindowKey, byte[]> _windows = new();
-        private readonly LinkedList<BlobWindowKey> _lru = [];
-        private readonly Dictionary<BlobWindowKey, LinkedListNode<BlobWindowKey>> _lruNodes = new();
-
-        private const int MaxCachedWindows = 64;
+        private readonly NativeLayerCache _cache = new();
+        // Rust maps immutable ranges to tickets and counts readers. Managed
+        // roots only keep the live browser transports and their buffers alive.
+        private readonly Dictionary<long, BrowserHttpRpc.RangeRequest> _requests = [];
 
         public bool TryRead(LayerIndexEntry entry, long offset, Span<byte> buffer, out int bytesRead)
         {
@@ -153,15 +152,21 @@ internal static class BrowserLayerRootfs
             var count = GetReadLength(entry, offset, buffer.Length);
             if (count <= 0) return count == 0;
             if (TryReadInline(entry, offset, buffer[..count], out bytesRead)) return true;
-            if (!TryGetReadWindow(entry, offset, count, out var key, out var url, out var skip)) return false;
+            if (!TryGetReadWindow(entry, offset, count, out var start, out var length, out var skip, out var url))
+                return false;
 
-            if (!TryGetWindow(key, out var window))
+            var cached = _cache.Read(entry.BlobDigest, start, length, skip, buffer[..count]);
+            if (cached >= 0)
             {
-                if (!TryFetchWindow(url, key.WindowStart, key.WindowLength, out window)) return false;
-                StoreWindow(key, window);
+                bytesRead = cached;
+                return true;
             }
+            if (cached != -(int)Errno.EAGAIN) return false;
 
-            bytesRead = CopyWindow(window, skip, buffer[..count]);
+            var window = new byte[length];
+            if (!BrowserHttpRpc.TryReadRange(url, start, window, out var received, timeoutMs)) return false;
+            _cache.Store(entry.BlobDigest, start, length, window.AsSpan(0, received));
+            bytesRead = CopyWindow(window.AsSpan(0, received), skip, buffer[..count]);
             return true;
         }
 
@@ -171,20 +176,73 @@ internal static class BrowserLayerRootfs
             var count = GetReadLength(entry, offset, buffer.Length);
             if (count <= 0) return count;
             if (TryReadInline(entry, offset, buffer.Span[..count], out var bytesRead)) return bytesRead;
-            if (!TryGetReadWindow(entry, offset, count, out var key, out var url, out var skip)) return -(int)Errno.EIO;
+            if (!TryGetReadWindow(entry, offset, count, out var start, out var length, out var skip, out var url))
+                return -(int)Errno.EIO;
 
-            if (!TryGetWindow(key, out var window))
+            var started = Environment.TickCount64;
+            long ticket;
+            while (true)
             {
-                if (noWait) return -(int)Errno.EAGAIN;
-                var received = new byte[key.WindowLength];
-                var result = await BrowserHttpRpc.ReadRangeAsync(url, key.WindowStart, received, task, timeoutMs);
-                if (result == -(int)Errno.ERESTARTSYS) return result;
-                if (result < 0) return -(int)Errno.EIO;
-                window = result == received.Length ? received : received[..result];
-                StoreWindow(key, window);
+                lock (_sync)
+                {
+                    var cached = _cache.Read(entry.BlobDigest, start, length, skip, buffer.Span[..count]);
+                    if (cached != -(int)Errno.EAGAIN || noWait) return cached;
+                    ticket = _cache.Join(entry.BlobDigest, start, length);
+                    if (ticket > 0) break;
+                    if (ticket != -(int)Errno.EAGAIN) return -(int)Errno.EIO;
+                }
+                // All ticket slots are live. Wait without allocating a buffer.
+                var wait = BrowserHttpRpc.ComputeRemainingTimeout(started, timeoutMs);
+                if (wait == 0) return -(int)Errno.EIO;
+                var reason = await new BrowserSchedulerHostBridge.HostIoWait(task, wait);
+                if (reason == WakeReason.Signal) return -(int)Errno.ERESTARTSYS;
+                if (reason == WakeReason.Timer) return -(int)Errno.EIO;
             }
 
-            return CopyWindow(window, skip, buffer.Span[..count]);
+            var reader = new Reader(this, ticket);
+            using var registration = BrowserSchedulerHostBridge.TrackHostIoRequest(task, reader);
+            while (true)
+            {
+                var remaining = -1;
+                lock (_sync)
+                {
+                    if (reader.Released) return -(int)Errno.ERESTARTSYS;
+                    if (!_requests.TryGetValue(ticket, out var request))
+                        _requests.Add(ticket, request = new BrowserHttpRpc.RangeRequest(url, start, length, timeoutMs));
+                    if (request.Result == null && request.Poll(out remaining))
+                    {
+                        var accepted = request.Result < 0
+                            ? _cache.Fail(ticket)
+                            : _cache.Complete(ticket, request.Data);
+                        if (!accepted) return -(int)Errno.EIO;
+                        // A submission failure can have no stream and hence no close IRQ.
+                        BrowserExports.SignalInterrupt(BrowserSabInterop.IrqHttpRpc);
+                    }
+                    // Keep the terminal reply until the last subscriber leaves.
+                    // Another request may already have evicted or retried this key.
+                    if (request.Result is int result)
+                        return result < 0 ? -(int)Errno.EIO : CopyWindow(request.Data, skip, buffer.Span[..count]);
+                }
+                var reason = await new BrowserSchedulerHostBridge.HostIoWait(task, remaining);
+                if (reason == WakeReason.Signal) return -(int)Errno.ERESTARTSYS;
+            }
+        }
+
+        private sealed class Reader(BrowserHttpLayerContentProvider owner, long ticket) : IDisposable
+        {
+            public bool Released { get; private set; }
+
+            public void Dispose()
+            {
+                lock (owner._sync)
+                {
+                    if (Released) return;
+                    Released = true;
+                    if (!owner._cache.Leave(ticket)) return;
+                    if (owner._requests.Remove(ticket, out var request)) request.Dispose();
+                    BrowserExports.SignalInterrupt(BrowserSabInterop.IrqHttpRpc);
+                }
+            }
         }
 
         private static int GetReadLength(LayerIndexEntry entry, long offset, int bufferLength)
@@ -208,103 +266,22 @@ internal static class BrowserLayerRootfs
         }
 
         private bool TryGetReadWindow(LayerIndexEntry entry, long offset, int count,
-            out BlobWindowKey key, out string url, out int skip)
+            out long start, out int length, out int skip, out string url)
         {
-            key = default;
             url = string.Empty;
-            skip = 0;
-            if (entry.DataOffset < 0 || string.IsNullOrWhiteSpace(entry.BlobDigest) ||
+            if (_cache.Plan(entry.DataOffset, offset, count, out start, out length, out skip) != 0 ||
+                string.IsNullOrWhiteSpace(entry.BlobDigest) ||
                 !digestToBlobUrl.TryGetValue(entry.BlobDigest, out var blobUrl))
                 return false;
-
             url = blobUrl;
-            var absoluteOffset = checked(entry.DataOffset + offset);
-            var start = AlignDown(absoluteOffset, MinimumReadAheadBytes);
-            skip = (int)(absoluteOffset - start);
-            var length = AlignUp(checked(skip + count), MinimumReadAheadBytes);
-            key = new BlobWindowKey(entry.BlobDigest, start, length);
             return true;
         }
 
-        private static int CopyWindow(byte[] window, int skip, Span<byte> buffer)
+        private static int CopyWindow(ReadOnlySpan<byte> window, int skip, Span<byte> buffer)
         {
             var available = Math.Clamp(window.Length - skip, 0, buffer.Length);
-            if (available > 0) window.AsSpan(skip, available).CopyTo(buffer);
+            if (available > 0) window.Slice(skip, available).CopyTo(buffer);
             return available;
         }
-
-        private bool TryFetchWindow(string blobUrl, long windowStart, int fetchLength, out byte[] window)
-        {
-            window = [];
-            var temp = new byte[fetchLength];
-            if (!BrowserHttpRpc.TryReadRange(blobUrl, windowStart, temp, out var bytesRead, timeoutMs))
-                return false;
-
-            window = bytesRead == temp.Length ? temp : temp[..bytesRead];
-            return true;
-        }
-
-        private bool TryGetWindow(BlobWindowKey key, out byte[] window)
-        {
-            lock (_sync)
-            {
-                if (!_windows.TryGetValue(key, out window!))
-                    return false;
-                TouchWindow(key);
-                return true;
-            }
-        }
-
-        private void StoreWindow(BlobWindowKey key, byte[] window)
-        {
-            lock (_sync)
-            {
-                _windows[key] = window;
-                TouchWindow(key);
-                while (_windows.Count > MaxCachedWindows)
-                    EvictLeastRecentlyUsedWindow();
-            }
-        }
-
-        private void TouchWindow(BlobWindowKey key)
-        {
-            if (_lruNodes.TryGetValue(key, out var existingNode))
-            {
-                _lru.Remove(existingNode);
-            }
-            else
-            {
-                existingNode = new LinkedListNode<BlobWindowKey>(key);
-                _lruNodes[key] = existingNode;
-            }
-
-            _lru.AddFirst(existingNode);
-        }
-
-        private void EvictLeastRecentlyUsedWindow()
-        {
-            var node = _lru.Last;
-            if (node == null)
-                return;
-
-            _lru.RemoveLast();
-            _lruNodes.Remove(node.Value);
-            _windows.Remove(node.Value);
-        }
-
-        private static long AlignDown(long value, int alignment)
-        {
-            return value - value % alignment;
-        }
-
-        private static int AlignUp(int value, int alignment)
-        {
-            if (value <= 0)
-                return alignment;
-            var remainder = value % alignment;
-            return remainder == 0 ? value : value + (alignment - remainder);
-        }
-
-        private readonly record struct BlobWindowKey(string BlobDigest, long WindowStart, int WindowLength);
     }
 }

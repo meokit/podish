@@ -24,6 +24,7 @@ mod io_queue;
 mod lane_status;
 #[cfg(not(target_arch = "wasm32"))]
 mod lanes;
+mod layer_cache;
 mod layer_index;
 #[cfg(not(target_arch = "wasm32"))]
 mod leases;
