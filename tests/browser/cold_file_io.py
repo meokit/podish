@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
@@ -49,17 +49,18 @@ try {
 """
 
 
-def write_fixture(directory, guest, *, extra_dirs=()):
+def write_fixture(directory, guest, *, extra_dirs=(), slow_offset=0):
     directories = ["/", "/bin", "/dev", "/proc", "/sys", "/tmp", *extra_dirs]
     files = [dict(Path=path, Type=0x4000, Mode=0o755) for path in directories]
     files.append(dict(Path="/bin/sh", Type=0x8000, Mode=0o755, Size=len(guest),
                       InlineData=base64.b64encode(guest).decode()))
     layers = []
     for name in ("slow", "fast"):
-        entry = dict(Path=f"/{name}", Type=0x8000, Mode=0o644, Size=4, DataOffset=0, BlobDigest=name)
+        offset = slow_offset if name == "slow" else 0
+        entry = dict(Path=f"/{name}", Type=0x8000, Mode=0o644, Size=4, DataOffset=offset, BlobDigest=name)
         (directory / f"{name}.json").write_text(json.dumps([entry, *files] if name == "slow" else [entry]))
-        (directory / f"{name}.bin").write_bytes(name.upper().encode())
-        layers.append(dict(Digest=name, MediaType="", Size=4, BlobPath=f"{name}.bin", IndexPath=f"{name}.json"))
+        (directory / f"{name}.bin").write_bytes(bytes(offset) + name.upper().encode())
+        layers.append(dict(Digest=name, MediaType="", Size=offset + 4, BlobPath=f"{name}.bin", IndexPath=f"{name}.json"))
     image = dict(ImageReference="test", Registry="", Repository="", Tag="", ManifestDigest="",
                  StoreDirectory="", Layers=layers)
     (directory / "image.json").write_text(json.dumps(image))
@@ -71,7 +72,10 @@ class ProbeServer(ThreadingHTTPServer):
 
 def handler_for(fixture, requested=None, release=None, *, fail_first=False):
     class Handler(CoopCoepHandler):
-        slow_requests = 0
+        slow_ranges = []
+        slow_lock = Lock()
+        hold_expired = Event()
+        retried = Event()
 
         def translate_path(self, path):
             path = urlsplit(path).path
@@ -95,10 +99,14 @@ def handler_for(fixture, requested=None, release=None, *, fail_first=False):
                 self.wfile.write(payload)
                 return
             if path == "/fixture/slow.bin" and requested is not None and release is not None:
-                Handler.slow_requests += 1
-                first = Handler.slow_requests == 1
+                with Handler.slow_lock:
+                    first = not Handler.slow_ranges
+                    Handler.slow_ranges.append(self.headers.get("Range"))
                 requested.set()
+                if not first:
+                    Handler.retried.set()
                 if not release.wait(20):
+                    Handler.hold_expired.set()
                     self.send_error(504)
                     return
                 if fail_first and first:
@@ -122,14 +130,23 @@ def run_case(browser, options, case, *, fail_first=False):
         guest_object = fixture / "guest.o"
         guest_elf = fixture / "guest.elf"
         define = [] if case == "read" else [f"-DTEST_{case.upper()}"]
-        target, machine, source = {
-            "i386": ("i386-linux-gnu", "elf_i386", "cold_file_guest.S"),
-            "aarch64": ("aarch64-linux-gnu", "aarch64linux", "cold_file_guest_aarch64.S"),
-        }[options.arch]
-        subprocess.run([options.clang, f"--target={target}", *define, "-c", HERE / source,
-                        "-o", guest_object], check=True)
-        subprocess.run([options.linker, "-m", machine, guest_object, "-o", guest_elf], check=True)
-        write_fixture(fixture, guest_elf.read_bytes())
+        shared = case in ("coalesce", "cancel", "retry", "restart")
+        if shared:
+            target = "x86-linux-musl" if options.arch == "i386" else "aarch64-linux-musl"
+            subprocess.run([options.zig, "cc", "-target", target, "-O3", "-static", "-s", *define,
+                            HERE / "cold_file_shared_guest.c", "-o", guest_elf], check=True)
+        else:
+            target, machine, source = {
+                "i386": ("i386-linux-gnu", "elf_i386", "cold_file_guest.S"),
+                "aarch64": ("aarch64-linux-gnu", "aarch64linux", "cold_file_guest_aarch64.S"),
+            }[options.arch]
+            subprocess.run([options.clang, f"--target={target}", *define, "-c", HERE / source,
+                            "-o", guest_object], check=True)
+            subprocess.run([options.linker, "-m", machine, guest_object, "-o", guest_elf], check=True)
+        # Both three-byte reads span the same 128 KiB chunk boundary. The
+        # second chunk is short and must survive cancellation of the initiator.
+        cross_chunk = case in ("coalesce", "cancel")
+        write_fixture(fixture, guest_elf.read_bytes(), slow_offset=128 * 1024 - 2 if cross_chunk else 0)
         requested = Event()
         release = Event()
         probe = handler_for(fixture, requested, release, fail_first=fail_first)
@@ -156,17 +173,34 @@ def run_case(browser, options, case, *, fail_first=False):
                 assert requested.wait(10), "the cold file request did not arrive"
                 page.evaluate("window.advanceGuest()")
                 # Require sibling progress while the cold response is still held by the server.
-                page.wait_for_function("document.querySelector('pre').textContent.includes('FAST completed')")
+                page.wait_for_function("""() => {
+                    const pre = document.querySelector('pre');
+                    return pre.textContent.includes('FAST completed') || pre.hasAttribute('data-exit');
+                }""")
+                assert "FAST completed" in result.inner_text(), result.inner_text()
+                if case == "restart":
+                    # A fresh open must not join the abandoned stream. Keep
+                    # the old response held until a new HTTP request arrives.
+                    assert probe.retried.wait(10), "fresh read joined a cancelled request"
                 if case != "kill":
                     release.set()
                 page.wait_for_selector("pre[data-exit]", state="attached")
                 assert result.get_attribute("data-exit") == "0", result.inner_text()
                 assert ("SLOW completed" in result.inner_text()) == (case != "kill"), result.inner_text()
+                if probe.hold_expired.is_set():
+                    raise RuntimeError(f"{case}: HTTP hold timed out before guest progress")
+                with probe.slow_lock:
+                    ranges = list(probe.slow_ranges)
+                if shared:
+                    expected = 2 if fail_first or case == "restart" else 1
+                    last = (256 if cross_chunk else 128) * 1024 - 1
+                    if ranges != [f"bytes=0-{last}"] * expected:
+                        raise RuntimeError(f"{case}: expected {expected} requests for the same range, saw {ranges}")
                 if check_faults:
                     # Successful replies can feed the retry from the immutable
                     # cache. A stale HTTP failure must trigger a fresh request.
-                    if fail_first and probe.slow_requests != 2:
-                        raise RuntimeError(f"Expected one retry, saw {probe.slow_requests} requests")
+                    if fail_first and len(ranges) != 2:
+                        raise RuntimeError(f"Expected one retry, saw {len(ranges)} requests")
                     stale = re.findall(r"\bstale_faults=(\d+)", "\n".join(profile))
                     expected = 1 if case == "reprotect" else 0
                     if stale != [str(expected)]:
@@ -186,6 +220,7 @@ def main():
     parser.add_argument("--vcpus", type=int, choices=(1, 2, 3, 4), default=1)
     parser.add_argument("--check-pager", action="store_true",
                         help="Check stale file fault rejection on an AArch64 SMP publish")
+    parser.add_argument("--zig", default="zig")
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--linker", default="ld.lld")
     options = parser.parse_args()
@@ -203,6 +238,9 @@ def main():
             print("reprotect: passed")
             run_case(browser, options, "reprotect", fail_first=True)
             print("reprotect with stale HTTP 503: passed")
+        for case in ("coalesce", "cancel", "retry", "restart"):
+            run_case(browser, options, case, fail_first=case == "retry")
+            print(f"shared window {case}: passed")
         browser.close()
 
 
