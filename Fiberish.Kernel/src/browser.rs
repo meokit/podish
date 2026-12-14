@@ -61,6 +61,7 @@ pub struct BrowserKernel {
     pub futexes: u32,
     pub fd_table: u64,
     pub fd_calls: u32,
+    pub reads: u32,
     pub nofile: u64,
     pub fd_hint: i32,
     pub dups: u32,
@@ -164,6 +165,7 @@ fn read_word(address: u64, word: *mut u32) -> bool {
 /// under the owning SharedFdTable gate until every lane has returned.
 /// Nonzero read grants must point at pinned, initialized bytes that stay
 /// immutable and unmapped in the guest for the entire round.
+/// Each attached description must stay alive through the same join.
 /// A nonzero profile_counts points to 512 initialized u64 counters that
 /// the owner lends exclusively to this lane for the synchronous call.
 /// This array must not alias the context, registers, result or guest memory.
@@ -246,6 +248,10 @@ unsafe fn dispatch(
         i64::from(value)
     } else {
         let (call, count) = match nr {
+            pread::READ => (
+                unsafe { pread::dispatch(context, x, &mut guest) },
+                &mut context.reads,
+            ),
             pread::PREAD64 => (
                 unsafe { pread::dispatch(context, x, &mut guest) },
                 &mut context.preads,
@@ -279,6 +285,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(BrowserKernel, writable_page), 88);
         assert_eq!(std::mem::offset_of!(BrowserKernel, futex_table), 96);
         assert_eq!(std::mem::offset_of!(BrowserKernel, fd_table), 152);
+        assert_eq!(std::mem::offset_of!(BrowserKernel, reads), 164);
         assert_eq!(std::mem::offset_of!(BrowserKernel, nofile), 168);
         assert_eq!(std::mem::offset_of!(BrowserKernel, fd_hint), 176);
         assert_eq!(std::mem::offset_of!(BrowserKernel, deferred_nr), 200);
@@ -559,6 +566,8 @@ mod tests {
             (1, 121, [0, 0x1000, 0], Output),
             (1, FUTEX, [0x1000, 128, 0], Futex),
             (1, CLOSE, [3, 0, 0], Descriptor),
+            (1, pread::READ, [3, 0x1000, 1], ReadSource),
+            (1, pread::READ, [3, 0x1000, 4097], Arguments),
             (1, pread::PREAD64, [3, 0x1000, 1], ReadSource),
             (1, pread::PREAD64, [3, 0x1000, 4097], Arguments),
             (1, 168, [0x1000, 0x1004, 0], Arguments),

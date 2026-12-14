@@ -212,7 +212,7 @@ def descriptor_bindings(functions):
     types = {'i32': 'int', 'u32': 'uint', 'u64': 'ulong', 'usize': 'nuint', 'void': 'void',
              '&Table': 'TableHandle', '&mut Table': 'TableHandle', '*mut Table': 'nint',
              '&mut i32': 'out int', '*mut i32': 'int*', '*mut Binding': 'Binding*',
-             '*mut BrowserBinding': 'BrowserBinding*'}
+             '*mut BrowserBinding': 'BrowserBinding*', '&FileState': 'Fiberish.VFS.NativeFileState'}
     text = BANNER + ('using System.Runtime.InteropServices;\n'
                      'using Fiberish.Core;\n\nnamespace Fiberish.Syscalls;\n\n'
                      'internal static unsafe partial class NativeDescriptors\n{\n')

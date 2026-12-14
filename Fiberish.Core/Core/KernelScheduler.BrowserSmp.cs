@@ -17,7 +17,7 @@ public partial class KernelScheduler
         private nint _pool;
         private readonly bool _profile = Environment.GetEnvironmentVariable("PODISH_BROWSER_SMP_PROFILE") == "1";
         private long _identities, _queries, _clocks, _fallbacks, _futexes, _parks, _wakes, _fdCalls;
-        private long _dups, _closes, _preads, _crossCloses, _pageReads;
+        private long _dups, _closes, _reads, _preads, _crossCloses, _pageReads;
         private readonly NativeFutex?[] _borrowedTables;
         private readonly SyscallManager.SharedFdTable?[] _borrowedFds;
         private int _reportedJit, _reportedPeer;
@@ -137,6 +137,7 @@ public partial class KernelScheduler
                     _fdCalls += work[i].Kernel.FdCalls;
                     _dups += work[i].Kernel.Dups;
                     _closes += work[i].Kernel.Closes;
+                    _reads += work[i].Kernel.Reads;
                     _preads += work[i].Kernel.Preads;
                     _crossCloses += work[i].Kernel.CrossCloses;
                     _pageReads += work[i].Kernel.PageReads;
@@ -173,7 +174,7 @@ public partial class KernelScheduler
                                   $"compiles={_installs - _reuses - _localReuses} peer_reuses={_reuses} local_reuses={_localReuses} evictions={_evictions} " +
                                   $"rust_identity={_identities} rust_queries={_queries} rust_clocks={_clocks} svc_deferred={_fallbacks} " +
                                   $"rust_futex={_futexes} rust_parks={_parks} rust_wakes={_wakes} rust_fd={_fdCalls} " +
-                                  $"rust_dups={_dups} rust_closes={_closes} rust_preads={_preads} " +
+                                  $"rust_dups={_dups} rust_closes={_closes} rust_preads={_preads} rust_reads={_reads} " +
                                   $"rust_cross_closes={_crossCloses} rust_page_reads={_pageReads}");
             }
         }

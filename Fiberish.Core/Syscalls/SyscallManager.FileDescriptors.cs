@@ -134,6 +134,9 @@ public partial class SyscallManager
                 }
                 fk_fd_browser_grant(_table, root, pages[0], pages[1], pages[2], pages[3], bytes, close ? 1 : 0);
                 _browserGranted = true;
+                // _roots[root].File retains the SafeHandle until all lanes have joined.
+                // Temporary duplicates inherit the same grant and shared position.
+                if (bytes != 0) fk_fd_browser_description(_table, root, file.DescriptionState);
                 granted[count++] = fd;
             }
         }

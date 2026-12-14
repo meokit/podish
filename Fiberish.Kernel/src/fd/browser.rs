@@ -2,6 +2,7 @@
 //! references and read grants stay pinned until join, even if a lane closes
 //! a published duplicate. Only the owner can release a driver reference.
 use super::{Table, EBADF, EINVAL};
+use crate::file::FileState;
 use std::sync::Mutex;
 
 const MAX_GRANTS: usize = 8;
@@ -11,6 +12,7 @@ struct Grant {
     root: i32,
     pages: [u64; 4],
     bytes: u64,
+    description: usize,
     close_ok: bool,
 }
 
@@ -73,6 +75,7 @@ pub extern "C" fn fk_fd_browser_grant(
         root,
         pages: [page0, page1, page2, page3],
         bytes,
+        description: 0,
         close_ok: close_ok != 0,
     };
     let grants = &mut t.browser.grants;
@@ -85,6 +88,20 @@ pub extern "C" fn fk_fd_browser_grant(
             pending.removed.reserve_exact(MAX_GRANTS);
         }
         grants.push(grant);
+    }
+}
+
+/// Attach the open description only to an existing readable grant. The
+/// owner retains its SafeHandle in the root array through the entire round.
+#[no_mangle]
+pub extern "C" fn fk_fd_browser_description(t: &mut Table, root: i32, description: &FileState) {
+    if let Some(grant) = t
+        .browser
+        .grants
+        .iter_mut()
+        .find(|g| g.root == root && g.pages != [0; 4])
+    {
+        grant.description = std::ptr::from_ref(description) as usize;
     }
 }
 
@@ -113,12 +130,13 @@ impl Table {
         }
     }
 
-    pub(crate) fn browser_read(&self, fd: i32) -> Option<([u64; 4], u64)> {
+    pub(crate) fn browser_read(&self, fd: i32) -> Option<([u64; 4], u64, usize)> {
         let source = self.browser.pending.lock().unwrap().source(self, fd)?;
         let grant = self.browser.grant(self.slots[&source].root)?;
         // The grant remains pinned after releasing the mutex, including
         // when another lane closes fd before the caller copies the bytes.
-        (grant.pages != [0; 4]).then_some((grant.pages, grant.bytes))
+        // A second fd lookup could select another open description on reuse.
+        (grant.pages != [0; 4]).then_some((grant.pages, grant.bytes, grant.description))
     }
 
     pub(crate) fn browser_flags(&self, fd: i32, set: Option<bool>) -> i32 {
@@ -293,7 +311,7 @@ mod tests {
         assert_eq!(t.browser_close(90), None);
         assert_eq!(t.browser_dup(70, 0, 100, false, &mut -1), Some(0));
         assert_eq!(t.browser_source(1), Some(90));
-        assert_eq!(t.browser_read(1), Some(([0x1000, 0, 0, 0], 123)));
+        assert_eq!(t.browser_read(1), Some(([0x1000, 0, 0, 0], 123, 0)));
         assert_eq!(t.browser_source(0), Some(70));
         assert_eq!(t.browser_read(0), None);
         assert_eq!(t.browser_read(70), None);
@@ -317,7 +335,7 @@ mod tests {
         );
         assert_eq!(bindings[0].target_root, -1);
         assert_eq!(fk_fd_lookup(&t, 0), EBADF);
-        assert_eq!(t.browser_read(1), Some(([0x1000, 0, 0, 0], 123)));
+        assert_eq!(t.browser_read(1), Some(([0x1000, 0, 0, 0], 123, 0)));
         assert_eq!(unsafe { fk_fd_browser_finish(&mut t, out, 2) }, 2);
         for (fd, src) in [(0, b), (1, a)] {
             assert_eq!(bindings[fd as usize].source_root, src);
@@ -357,7 +375,7 @@ mod tests {
             fk_fd_browser_grant(&mut t, root, 0x1000, 0, 0, 0, 7, 0);
         }
         fk_fd_browser_grant(&mut t, 7, 0x4000, 0, 0, 0, 8, 0);
-        assert_eq!(t.browser_read(7), Some(([0x4000, 0, 0, 0], 8)));
+        assert_eq!(t.browser_read(7), Some(([0x4000, 0, 0, 0], 8, 0)));
         assert_eq!(t.browser_read(8), None);
         let mut hint = -1;
         assert_eq!(t.browser_dup(8, 0, 10, false, &mut hint), None);
@@ -402,7 +420,7 @@ mod tests {
         let anchor = fk_fd_install(&mut t, 7, 0, 0);
         let root = t.put(4, false, Some(7));
         fk_fd_browser_grant(&mut t, root, 1, 2, 3, 4, 1 << 33, 1);
-        let read = Some(([1, 2, 3, 4], 1 << 33));
+        let read = Some(([1, 2, 3, 4], 1 << 33, 0));
         assert_eq!(t.browser_read(4), read);
         assert_eq!(t.browser_dup(4, 10, 100, true, &mut -1), Some(10));
         assert_eq!(t.browser_close(4), Some(true));
@@ -461,15 +479,25 @@ mod tests {
         let old = fk_fd_install(&mut t, 0, 0, 0);
         let new = fk_fd_install(&mut t, 1, 0, 0);
         let retired = t.put(2, true, Some(0));
+        let old_file = unsafe { Box::from_raw(crate::file::fk_file_new()) };
+        let new_file = unsafe { Box::from_raw(crate::file::fk_file_new()) };
         fk_fd_browser_grant(&mut t, retired, 100, 0, 0, 0, 1, 1);
         fk_fd_browser_grant(&mut t, new, 200, 0, 0, 0, 2, 0);
+        fk_fd_browser_description(&mut t, retired, &old_file);
+        fk_fd_browser_description(&mut t, new, &new_file);
         assert_eq!(t.browser_dup(2, 3, 4, false, &mut -1), Some(3));
         assert_eq!(t.browser_close(2), Some(true));
         assert_eq!(t.browser_dup(1, 0, 3, false, &mut -1), Some(2));
         assert_eq!(t.browser_flags(2, None), 0);
         assert_eq!(t.browser_flags(2, Some(true)), 0);
-        assert_eq!(t.browser_read(2), Some(([200, 0, 0, 0], 2)));
-        assert_eq!(t.browser_read(3), Some(([100, 0, 0, 0], 1)));
+        assert_eq!(
+            t.browser_read(2),
+            Some(([200, 0, 0, 0], 2, std::ptr::from_ref(&*new_file) as usize))
+        );
+        assert_eq!(
+            t.browser_read(3),
+            Some(([100, 0, 0, 0], 1, std::ptr::from_ref(&*old_file) as usize))
+        );
         let mut out = [const { EMPTY }; 3];
         assert_eq!(
             unsafe { fk_fd_browser_finish(&mut t, out.as_mut_ptr(), 3) },

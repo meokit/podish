@@ -41,7 +41,7 @@ def check_profile(count, rows, metrics, steps):
     deferred = sum(n for (_, reason), n in counts.items() if reason not in ("solo", "direct"))
     direct = sum(n for (_, reason), n in counts.items() if reason == "direct")
     handled = sum(metrics[0][k] for k in ("rust_identity", "rust_queries", "rust_clocks", "rust_futex",
-                                          "rust_fd", "rust_dups", "rust_closes", "rust_preads"))
+                                          "rust_fd", "rust_dups", "rust_closes", "rust_preads", "rust_reads"))
     if deferred != metrics[0]["svc_deferred"] or direct != handled:
         raise RuntimeError(f"Service counts disagree with lane counters: {counts} vs {metrics}")
 

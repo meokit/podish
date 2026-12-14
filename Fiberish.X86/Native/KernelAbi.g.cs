@@ -57,6 +57,7 @@ internal static unsafe partial class AArch64Native
         internal uint Futexes;
         internal ulong FdTable;
         internal uint FdCalls;
+        internal uint Reads;
         internal ulong Nofile;
         internal int FdHint;
         internal uint Dups;

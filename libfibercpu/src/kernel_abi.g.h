@@ -65,6 +65,7 @@ typedef struct BrowserKernel {
     uint32_t futexes;
     uint64_t fd_table;
     uint32_t fd_calls;
+    uint32_t reads;
     uint64_t nofile;
     int32_t fd_hint;
     uint32_t dups;
@@ -109,6 +110,7 @@ static_assert(offsetof(BrowserKernel, woken) == 144);
 static_assert(offsetof(BrowserKernel, futexes) == 148);
 static_assert(offsetof(BrowserKernel, fd_table) == 152);
 static_assert(offsetof(BrowserKernel, fd_calls) == 160);
+static_assert(offsetof(BrowserKernel, reads) == 164);
 static_assert(offsetof(BrowserKernel, nofile) == 168);
 static_assert(offsetof(BrowserKernel, fd_hint) == 176);
 static_assert(offsetof(BrowserKernel, dups) == 180);

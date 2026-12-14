@@ -71,6 +71,8 @@ internal static unsafe partial class NativeDescriptors
     [DllImport(NativeKernel.Library)]
     internal static extern void fk_fd_browser_grant(TableHandle @t, int @root, ulong @page0, ulong @page1, ulong @page2, ulong @page3, ulong @bytes, int @close_ok);
     [DllImport(NativeKernel.Library)]
+    internal static extern void fk_fd_browser_description(TableHandle @t, int @root, Fiberish.VFS.NativeFileState @description);
+    [DllImport(NativeKernel.Library)]
     internal static extern int fk_fd_browser_finish(TableHandle @t, BrowserBinding* @out, int @capacity);
 #endif
 }
