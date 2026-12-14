@@ -21,15 +21,23 @@ public sealed class CowProtectionAuditTests
         // unfixed path therefore cannot dereference freed memory in this test:
         // it returns OOM, but wrongly destroys the source cache entry first.
         context.MemoryQuotaBytes = LinuxConstants.PageSize - 1;
+#if !FIBER_NATIVE_KERNEL
         var method = typeof(VMAManager).GetMethod("TryAllocatePrivateCopyFromSource",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         object?[] args = [engine, 0x47000000u, cache.PeekVmPage(0)!.Value.HostPage,
             "AuditCowSource", null, AllocationSource.CowFirstPrivate];
+#endif
         BackingPageHandle copy = default;
         try
         {
+#if FIBER_NATIVE_KERNEL
+            var area = new VmArea { Start = 0x47000000, End = 0x47001000, Flags = MapFlags.Private };
+            var copied = mm.CopyPinnedPage(area, area.Start, cache.PeekVmPage(0)!.Value.HostPage, engine,
+                "AuditCowSource", AllocationSource.CowFirstPrivate, false, out copy);
+#else
             bool copied = (bool)method.Invoke(mm, args)!;
             copy = (BackingPageHandle)args[4]!;
+#endif
             Assert.False(copied);
             Assert.Equal(1, cache.PageCount);
             Assert.Equal(0, context.HostPages.GetRequired(source).PinCount); // failure releases the pin

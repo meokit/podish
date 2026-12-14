@@ -10,6 +10,7 @@ mod pager;
 mod pin;
 mod remap;
 mod resident;
+mod source;
 mod syscall;
 use std::collections::VecDeque;
 use std::sync::{

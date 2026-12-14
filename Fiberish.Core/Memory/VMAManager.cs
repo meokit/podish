@@ -3043,6 +3043,7 @@ public partial class VMAManager
         });
     }
 
+#if !FIBER_NATIVE_KERNEL
     private bool TryAllocatePrivateCopyFromSource(
         Engine engine,
         ulong pageStart,
@@ -3077,6 +3078,7 @@ public partial class VMAManager
         }
     }
 
+#endif
     private static int GetPageReadLength(VmArea vma, long vmaRelativeOffset)
     {
         return vma.GetReadLengthForRelativeOffset(vmaRelativeOffset);
@@ -3451,6 +3453,7 @@ public partial class VMAManager
         return true;
     }
 
+#if !FIBER_NATIVE_KERNEL
     private FaultResult ResolveAnonymousSharedAddressSpacePage(
         VmArea vma,
         uint pageIndex,
@@ -3529,6 +3532,7 @@ public partial class VMAManager
         return pagePtr != IntPtr.Zero ? FaultResult.Handled : FaultResult.Segv;
     }
 
+#endif
 #if FIBER_I386_SMP
     private bool HasExecutableVmaForBacking(HostInode inode)
     {
@@ -3539,6 +3543,7 @@ public partial class VMAManager
     }
 #endif
 
+#if !FIBER_NATIVE_KERNEL
     private FaultResult ResolveSharedBackingPage(
         VmArea vma,
         uint pageIndex,
@@ -3572,6 +3577,7 @@ public partial class VMAManager
         return ResolveAnonymousSharedAddressSpacePage(vma, pageIndex, vmaRelativeOffset, engine, out pagePtr);
     }
 
+#endif
     private FaultResult MapResolvedBackingPage(
         VmArea vma,
         ulong pageStart,

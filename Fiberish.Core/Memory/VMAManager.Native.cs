@@ -98,8 +98,8 @@ public partial class VMAManager
             }
             case FaultAction.CopyPrivate:
             {
-                if (!TryAllocatePrivateCopyFromSource(engine, page, resident!.Value.HostPage, "CowReplacePrivate",
-                        out var replacement, AllocationSource.CowReplacePrivate))
+                if (!CopyPinnedPage(vma, plan.Page, resident!.Value.HostPage, engine, "CowReplacePrivate",
+                        AllocationSource.CowReplacePrivate, false, out var replacement))
                     return FaultResult.Oom;
                 Interlocked.Increment(ref _cowAllocReplaceCount);
                 return InstallPrivatePageAndMap(vma.VmAnonVma!, page, index, ref replacement, perms, engine, true);
@@ -119,8 +119,7 @@ public partial class VMAManager
                 throw new InvalidOperationException("Unknown native fault transition.");
         }
 
-        var source = ResolveSharedBackingPage(vma, index, plan.Relative, plan.Absolute, plan.WritableFile != 0,
-            engine, out var pointer);
+        var source = RunSource(vma, in plan, engine, out var pointer);
         if (source != FaultResult.Handled) return source;
         if (action is FaultAction.MapBacking or FaultAction.WriteBacking)
         {
@@ -133,11 +132,10 @@ public partial class VMAManager
         }
         var dirty = action == FaultAction.CopyBacking;
         var host = CreateResolvedPageBinding(vma, index, pointer).HostPage;
-        if (!TryAllocatePrivateCopyFromSource(engine, page, host,
-                dirty ? "CowFirstPrivate" : "ElfSyntheticZeroPrivateRead", out var copy))
+        if (!CopyPinnedPage(vma, plan.Page, host, engine, dirty ? "CowFirstPrivate" : "ElfSyntheticZeroPrivateRead",
+                AllocationSource.CowFirstPrivate, plan.Synthetic != 0, out var copy))
             return FaultResult.Oom;
         if (dirty) Interlocked.Increment(ref _cowAllocFirstCount);
-        if (plan.Synthetic != 0) ApplySyntheticZeroFill(vma, page, copy.Pointer);
         var owner = EnsurePrivateObject(vma);
         var installed = InstallPrivatePageAndMap(owner, page, index, ref copy, perms, engine, dirty);
         if (!dirty && installed == FaultResult.Handled && plan.Executable != 0 && owner.PeekVmPage(index) is { } recordAfter)
