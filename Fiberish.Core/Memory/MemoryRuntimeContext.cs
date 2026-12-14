@@ -19,11 +19,15 @@ public sealed class MemoryRuntimeContext : IDisposable
 #else
     private bool _externalReadReserved;
 #endif
+#if !FIBER_NATIVE_KERNEL
     private long _aslrSequence;
+#endif
     private bool _disposed;
     private IntPtr _cpuRun;
     private bool _globalBlockCacheEnabled;
+#if !FIBER_NATIVE_KERNEL
     private long _nextSharedAnonymousBackingId;
+#endif
     private SuperBlock? _shmSuperBlock;
     private ZeroInode? _zeroInode;
 
@@ -40,6 +44,14 @@ public sealed class MemoryRuntimeContext : IDisposable
         AddressSpacePolicy = new AddressSpacePolicy();
         MemoryPressure = new MemoryPressureCoordinator(AddressSpacePolicy);
     }
+
+#if FIBER_NATIVE_KERNEL
+    private long NextAslrSequence() => _externalReadReservation.NextSequence(0);
+    private long NextSharedBackingId() => _externalReadReservation.NextSequence(1);
+#else
+    private long NextAslrSequence() => Interlocked.Increment(ref _aslrSequence);
+    private long NextSharedBackingId() => Interlocked.Increment(ref _nextSharedAnonymousBackingId);
+#endif
 
     public HostMemoryMapGeometry HostMemoryMapGeometry { get; }
     public BackingPagePool BackingPagePool { get; }
@@ -307,7 +319,7 @@ public sealed class MemoryRuntimeContext : IDisposable
             return;
         }
 
-        var sequence = (ulong)Interlocked.Increment(ref _aslrSequence);
+        var sequence = (ulong)NextAslrSequence();
         var tagBytes = string.IsNullOrEmpty(tag) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(tag);
         Span<byte> header = stackalloc byte[24];
         BinaryPrimitives.WriteUInt64LittleEndian(header[..8], seed);
@@ -341,7 +353,7 @@ public sealed class MemoryRuntimeContext : IDisposable
             return;
         }
 
-        var sequence = (ulong)Interlocked.Increment(ref _aslrSequence);
+        var sequence = (ulong)NextAslrSequence();
         var tagBytes = tagRaw.IsEmpty ? Array.Empty<byte>() : tagRaw.ToArray();
         Span<byte> header = stackalloc byte[24];
         BinaryPrimitives.WriteUInt64LittleEndian(header[..8], seed);
@@ -399,7 +411,7 @@ public sealed class MemoryRuntimeContext : IDisposable
 
     internal LinuxFile CreateSharedAnonymousMappingFile(ulong length)
     {
-        var name = $".map_shared_anon.{Interlocked.Increment(ref _nextSharedAnonymousBackingId)}";
+        var name = $".map_shared_anon.{NextSharedBackingId()}";
         return CreateUnlinkedShmFile(name, length, 0x180, 0, 0, FileFlags.O_RDWR, null!,
             LinuxFile.ReferenceKind.MmapHold);
     }
@@ -412,21 +424,21 @@ public sealed class MemoryRuntimeContext : IDisposable
 
     internal LinuxFile CreateDrmBufferFile(uint length, int uid, int gid, Mount mount)
     {
-        var name = $".drm.{Interlocked.Increment(ref _nextSharedAnonymousBackingId)}";
+        var name = $".drm.{NextSharedBackingId()}";
         return CreateUnlinkedShmFile(name, length, 0x180, uid, gid, FileFlags.O_RDWR, mount,
             LinuxFile.ReferenceKind.Normal);
     }
 
     internal LinuxFile CreateBinderArenaFile(ulong length, int uid, int gid, Mount mount)
     {
-        var name = $".binder.{Interlocked.Increment(ref _nextSharedAnonymousBackingId)}";
+        var name = $".binder.{NextSharedBackingId()}";
         return CreateUnlinkedShmFile(name, length, 0x100, uid, gid, FileFlags.O_RDONLY, mount,
             LinuxFile.ReferenceKind.Normal);
     }
 
     internal LinuxFile CreateDmaHeapBackingFile(ulong length, FileFlags flags, int uid, int gid, Mount mount)
     {
-        var name = $".dmaheap.{Interlocked.Increment(ref _nextSharedAnonymousBackingId)}";
+        var name = $".dmaheap.{NextSharedBackingId()}";
         return CreateUnlinkedShmFile(name, length, 0x180, uid, gid, flags & FileFlags.O_ACCMODE, mount,
             LinuxFile.ReferenceKind.Normal, inode => inode.IsDmaHeapBacking = true);
     }
@@ -434,7 +446,7 @@ public sealed class MemoryRuntimeContext : IDisposable
     internal LinuxFile CreateMemfdFile(string displayName, FileFlags fileFlags, int mode, int uid, int gid,
         bool allowSealing, bool executable, bool noExecSeal, Mount mount)
     {
-        var internalName = $".memfd.{Interlocked.Increment(ref _nextSharedAnonymousBackingId)}";
+        var internalName = $".memfd.{NextSharedBackingId()}";
         return CreateUnlinkedShmFile(internalName, 0, mode, uid, gid, fileFlags, mount,
             LinuxFile.ReferenceKind.Normal,
             inode => inode.InitializeMemfd(displayName, allowSealing, executable, noExecSeal));

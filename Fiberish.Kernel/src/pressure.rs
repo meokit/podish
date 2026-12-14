@@ -211,12 +211,16 @@ struct Reservation {
     reserved: bool,
     disposed: bool,
 }
-pub struct RuntimeReservation(Mutex<Reservation>);
+pub struct RuntimeReservation {
+    reservation: Mutex<Reservation>,
+    sequences: [std::sync::atomic::AtomicI64; 2],
+}
 #[no_mangle]
 pub extern "C" fn fk_reservation_new() -> *mut RuntimeReservation {
-    Box::into_raw(Box::new(RuntimeReservation(Mutex::new(
-        Reservation::default(),
-    ))))
+    Box::into_raw(Box::new(RuntimeReservation {
+        reservation: Mutex::new(Reservation::default()),
+        sequences: std::array::from_fn(|_| std::sync::atomic::AtomicI64::new(0)),
+    }))
 }
 #[no_mangle]
 pub unsafe extern "C" fn fk_reservation_drop(state: *mut RuntimeReservation) {
@@ -230,7 +234,7 @@ pub unsafe extern "C" fn fk_reservation_action(state: *mut RuntimeReservation, a
     let Some(state) = state.as_ref() else {
         return 0;
     };
-    let mut s = state.0.lock().unwrap();
+    let mut s = state.reservation.lock().unwrap();
     match action {
         0 => {
             if s.disposed || s.reserved {
@@ -363,6 +367,19 @@ pub unsafe extern "C" fn fk_locks_dispose(
     len
 }
 
+/// # Safety
+/// State must remain live and kind must be 0 (ASLR) or 1 (shared backing).
+#[no_mangle]
+pub unsafe extern "C" fn fk_runtime_next_sequence(
+    state: *const RuntimeReservation,
+    kind: u32,
+) -> i64 {
+    let state = unsafe { &*state };
+    state.sequences[kind as usize]
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
 /// A reclaim plan owns generic filtering, LRU ordering and target progress;
 /// managed callers retain cache roots and perform the actual eviction.
 pub struct ReclaimPlan {
@@ -449,9 +466,68 @@ pub unsafe extern "C" fn fk_reclaim_plan_freed(plan: *const ReclaimPlan) -> i64 
     unsafe { &*plan }.freed
 }
 
+/// Runtime anonymous-memory quota. The host supplies current cache/accounting
+/// totals; reclaim and backing allocation remain separate driver effects.
+pub struct MemoryQuota(std::sync::atomic::AtomicI64);
+#[no_mangle]
+pub extern "C" fn fk_quota_new() -> *mut MemoryQuota {
+    Box::into_raw(Box::new(MemoryQuota(std::sync::atomic::AtomicI64::new(
+        2 * 1024 * 1024 * 1024,
+    ))))
+}
+/// # Safety
+/// Quota must be live and unused after this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_quota_drop(quota: *mut MemoryQuota) {
+    if !quota.is_null() {
+        drop(unsafe { Box::from_raw(quota) });
+    }
+}
+/// # Safety
+/// Quota must remain live for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_quota_get(quota: *const MemoryQuota) -> i64 {
+    unsafe { &*quota }
+        .0
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+/// # Safety
+/// Quota must remain live for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_quota_set(quota: *const MemoryQuota, value: i64) {
+    unsafe { &*quota }
+        .0
+        .store(value, std::sync::atomic::Ordering::SeqCst);
+}
+/// # Safety
+/// Quota must remain live for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_quota_capacity(
+    quota: *const MemoryQuota,
+    tracked: i64,
+    page_size: i64,
+) -> i32 {
+    let limit = unsafe { &*quota }
+        .0
+        .load(std::sync::atomic::Ordering::SeqCst);
+    i32::from(limit <= 0 || tracked.wrapping_add(page_size) <= limit)
+}
 #[cfg(test)]
 mod reclaim_plan_tests {
     use super::*;
+    #[test]
+    fn quota_capacity_tracks_live_limit() {
+        unsafe {
+            let quota = fk_quota_new();
+            fk_quota_set(quota, 8192);
+            assert_eq!(fk_quota_capacity(quota, 4096, 4096), 1);
+            assert_eq!(fk_quota_capacity(quota, 8192, 4096), 0);
+            fk_quota_set(quota, 0);
+            assert_eq!(fk_quota_capacity(quota, 8192, 4096), 1);
+            fk_quota_drop(quota);
+        }
+    }
+
     #[test]
     fn filters_sorts_and_stops_only_after_success() {
         unsafe {

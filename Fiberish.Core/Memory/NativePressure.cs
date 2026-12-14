@@ -64,8 +64,10 @@ internal sealed class NativeRuntimeReservation : SafeHandleZeroOrMinusOneIsInval
 {
     internal NativeRuntimeReservation() : base(true) => SetHandle(fk_reservation_new());
     internal int Action(int action) => fk_reservation_action(this, action);
+    internal long NextSequence(uint kind) => fk_runtime_next_sequence(this, kind);
     protected override bool ReleaseHandle() { fk_reservation_drop(handle); return true; }
     private const string Lib = NativeKernel.Library;
+    [DllImport(Lib)] private static extern long fk_runtime_next_sequence(NativeRuntimeReservation state, uint kind);
     [DllImport(Lib)] private static extern nint fk_reservation_new();
     [DllImport(Lib)] private static extern void fk_reservation_drop(nint state);
     [DllImport(Lib)] private static extern int fk_reservation_action(NativeRuntimeReservation state, int action);

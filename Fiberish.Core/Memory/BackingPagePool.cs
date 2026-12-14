@@ -65,6 +65,9 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
     private const ulong PooledReleaseTokenSegmentIdMask = (1UL << (64 - PooledReleaseTokenSegmentIdShift)) - 1;
 
     private readonly MemoryRuntimeContext _memoryContext;
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeMemoryQuota _quota = new();
+#endif
 #if !FIBER_NATIVE_KERNEL
     private readonly long[] _allocPagesByClass = new long[Enum.GetValues<AllocationClass>().Length];
     private readonly long[] _allocPagesBySource = new long[Enum.GetValues<AllocationSource>().Length];
@@ -114,11 +117,19 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    public long MemoryQuotaBytes
+    {
+        get => _quota.Bytes;
+        set => _quota.Bytes = value;
+    }
+#else
     public long MemoryQuotaBytes
     {
         get => Interlocked.Read(ref field);
         set => Interlocked.Exchange(ref field, value);
     } = 2L * 1024 * 1024 * 1024;
+#endif
 
     public long GetAllocatedPageCount()
     {
@@ -225,8 +236,13 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
         AllocationSource allocationSource = AllocationSource.Unknown)
     {
         ValidateAnonAllocationClass(allocationClass);
+#if FIBER_NATIVE_KERNEL
+        var overQuota = MemoryQuotaBytes > 0 &&
+                        !_quota.Capacity(_memoryContext.GetTotalTrackedBytes(), LinuxConstants.PageSize);
+#else
         var overQuota = MemoryQuotaBytes > 0 &&
                         _memoryContext.GetTotalTrackedBytes() + LinuxConstants.PageSize > MemoryQuotaBytes;
+#endif
         if (!TryAllocatePooledPageCore(allocationClass, allocationSource, true, out var handle))
             return default;
 
@@ -825,9 +841,14 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
 
     private bool HasQuotaCapacity()
     {
+#if FIBER_NATIVE_KERNEL
+        if (MemoryQuotaBytes <= 0) return true;
+        return _quota.Capacity(_memoryContext.GetTotalTrackedBytes(), LinuxConstants.PageSize);
+#else
         if (MemoryQuotaBytes <= 0) return true;
         var next = _memoryContext.GetTotalTrackedBytes() + LinuxConstants.PageSize;
         return next <= MemoryQuotaBytes;
+#endif
     }
 
     private int GetHostPageIndex(int logicalPageIndex)
