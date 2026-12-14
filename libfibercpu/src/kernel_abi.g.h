@@ -47,9 +47,18 @@ typedef struct BrowserKernel {
     uint64_t last_pc;
     uint32_t identities;
     uint32_t fallbacks;
+    int32_t policy;
+    int32_t rt_priority;
+    uint64_t allowed_cpus;
+    int32_t nice;
+    uint32_t cpu;
+    uint32_t queries;
+    uint32_t clocks;
+    int64_t monotonic_origin_ns;
+    uint64_t writable_page;
 } BrowserKernel;
 #ifdef __cplusplus
-static_assert(sizeof(BrowserKernel) == 48);
+static_assert(sizeof(BrowserKernel) == 96);
 static_assert(offsetof(BrowserKernel, enabled) == 0);
 static_assert(offsetof(BrowserKernel, tgid) == 4);
 static_assert(offsetof(BrowserKernel, ppid) == 8);
@@ -61,6 +70,15 @@ static_assert(offsetof(BrowserKernel, tid) == 28);
 static_assert(offsetof(BrowserKernel, last_pc) == 32);
 static_assert(offsetof(BrowserKernel, identities) == 40);
 static_assert(offsetof(BrowserKernel, fallbacks) == 44);
+static_assert(offsetof(BrowserKernel, policy) == 48);
+static_assert(offsetof(BrowserKernel, rt_priority) == 52);
+static_assert(offsetof(BrowserKernel, allowed_cpus) == 56);
+static_assert(offsetof(BrowserKernel, nice) == 64);
+static_assert(offsetof(BrowserKernel, cpu) == 68);
+static_assert(offsetof(BrowserKernel, queries) == 72);
+static_assert(offsetof(BrowserKernel, clocks) == 76);
+static_assert(offsetof(BrowserKernel, monotonic_origin_ns) == 80);
+static_assert(offsetof(BrowserKernel, writable_page) == 88);
 #endif
 
 enum {

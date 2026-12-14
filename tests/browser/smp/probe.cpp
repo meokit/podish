@@ -353,6 +353,79 @@ void TestWorkerSyscalls() {
     AArch64_DestroyRoundStop(stop);
 }
 
+void TestWorkerWrites() {
+    alignas(4096) std::array<uint32_t, 1024> code{
+        0xd4000001, // svc #0
+        0xc87fb46a, // ldaxp x10, x13, [x3]
+    };
+    alignas(4096) std::array<uint64_t, 1024> data{};
+    auto* engine = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* stop = AArch64_CreateRoundStop();
+    assert(engine && pool && stop);
+    AArch64_Reset(engine);
+    assert(AArch64_MemMapHostPage(engine, Code, code.data(), 5));
+    assert(AArch64_MemMapHostPage(engine, Data, data.data(), 3 | 64));
+    assert(AArch64_MemMapHostPage(engine, Data + 4096, data.data() + 512, 3 | 64));
+    BrowserSmpSlice slices[2]{{}, {engine}};
+    auto& lane = slices[1];
+    lane.kernel.enabled = 1;
+    lane.kernel.writable_page = Data;
+    auto run = [&](uint64_t pc) {
+        AArch64_RegWrite(engine, 32, pc);
+        AArch64_BeginBudgetRound(stop, 0);
+        assert(AArch64_RunBrowserRound(pool, slices, 2, 1, 0, stop));
+    };
+    auto query = [&](uint64_t address, bool direct) {
+        data.fill(99);
+        auto expected = data;
+        if (direct) {
+            expected[(address - Data) / 8] = 0;
+            expected[(address - Data) / 8 + 1] = 1000000;
+        }
+        AArch64_RegWrite(engine, 8, 114); // clock_getres(CLOCK_MONOTONIC, address)
+        AArch64_RegWrite(engine, 0, 1);
+        AArch64_RegWrite(engine, 1, address);
+        run(Code);
+        assert(lane.service == !direct && lane.kernel.fallbacks == !direct);
+        assert(lane.kernel.queries == unsigned(direct) && !lane.kernel.clocks);
+        assert(AArch64_RegRead(engine, 32) == Code + 4 && AArch64_RegRead(engine, 0) == !direct);
+        assert(AArch64_RegRead(engine, 1) == address && data == expected);
+    };
+
+    query(Data, false); // First write must be resolved on the owner.
+    uint8_t byte = 1;
+    AArch64_MemWrite(engine, Data, &byte, 1);
+    AArch64_MemWrite(engine, Data + 4096, &byte, 1);
+    query(Data + 4080, true);
+    // Both pages pass the C++ MMU check. Only the first was granted by C#.
+    assert(AArch64_CanCopyGuestMemoryNoFault(engine, Data + 4088, 16, 1));
+    query(Data + 4088, false);
+    query(Data + 4096, false);
+    // A paired atomic promotes the backing. The syscall copy now takes
+    // the same granule lock as LDAXP and must still finish on the lane.
+    AArch64_RegWrite(engine, 3, Data);
+    run(Code + 4);
+    assert(lane.service == 2 && AArch64_RegRead(engine, 32) == Code + 4);
+    query(Data, true);
+    for (unsigned clock : {0u, 1u}) {
+        data[0] = data[1] = UINT64_MAX;
+        AArch64_RegWrite(engine, 8, 113); // clock_gettime
+        AArch64_RegWrite(engine, 0, clock);
+        AArch64_RegWrite(engine, 1, Data);
+        run(Code);
+        assert(!lane.service && !lane.kernel.queries && lane.kernel.clocks == 1);
+        assert(!AArch64_RegRead(engine, 0) && data[0] != UINT64_MAX && data[1] < 1000000000);
+        if (!clock)
+            assert(data[0] > 1000000000); // Unix realtime in seconds
+    }
+    AArch64_MemProtect(engine, Data, 4096, 1);
+    query(Data, false);
+    X86_Destroy(engine);
+    AArch64_DestroyBrowserPool(pool);
+    AArch64_DestroyRoundStop(stop);
+}
+
 void TestWorkerExits() {
     alignas(4096) std::array<uint32_t, 1024> code{
         0xd4000001, // svc #0
@@ -578,6 +651,7 @@ int RunArmMemoryTests(int argc, char** argv);
 extern "C" int SmpProbe() {
     assert(RunArmMemoryTests(0, nullptr) == 0);
     TestWorkerSyscalls();
+    TestWorkerWrites();
     TestWorkerExits();
     TestPairAliases();
 #else

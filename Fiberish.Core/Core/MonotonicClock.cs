@@ -17,6 +17,8 @@ public static class MonotonicClock
     static MonotonicClock() { }
     internal static void Initialize() { }
 
+    internal static long OriginNanoseconds => ToNanoseconds(OriginTicks);
+
     public static long Nanoseconds => ToNanoseconds(Stopwatch.GetTimestamp() - OriginTicks);
 
     public static long Milliseconds => Nanoseconds / 1_000_000;
@@ -37,7 +39,7 @@ public static class MonotonicClock
     /// <summary>Translate a host Stopwatch-domain nanosecond timestamp; zero means no presentation.</summary>
     public static ulong FromHostNanoseconds(ulong timestamp)
     {
-        var origin = (ulong)ToNanoseconds(OriginTicks);
+        var origin = (ulong)OriginNanoseconds;
         return timestamp > origin ? timestamp - origin : 0;
     }
 }

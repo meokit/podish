@@ -5,6 +5,9 @@ public partial class KernelScheduler
     // A zero offset retains the legacy boot clock. A restored runtime can rebase
     // independently once all guest timestamp producers use this domain.
     private long _guestMonotonicOffsetNs;
+    // Worker clock reads share Stopwatch's System.Native epoch. Include the
+    // checkpoint rebase so switching execution paths cannot reset guest time.
+    internal long GuestMonotonicOriginNs => checked(MonotonicClock.OriginNanoseconds - Volatile.Read(ref _guestMonotonicOffsetNs));
     public long GuestMonotonicNanoseconds => checked(MonotonicClock.Nanoseconds + Volatile.Read(ref _guestMonotonicOffsetNs));
     public long GuestMonotonicMilliseconds => GuestMonotonicNanoseconds / 1_000_000;
 

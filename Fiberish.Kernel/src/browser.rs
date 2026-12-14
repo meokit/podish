@@ -4,6 +4,9 @@
 const FALLBACK: i32 = 0;
 const RETURN: i32 = 1;
 
+mod clock;
+mod user;
+
 #[repr(C)]
 #[derive(Default)]
 pub struct BrowserKernel {
@@ -18,6 +21,15 @@ pub struct BrowserKernel {
     pub last_pc: u64,
     pub identities: u32,
     pub fallbacks: u32,
+    pub policy: i32,
+    pub rt_priority: i32,
+    pub allowed_cpus: u64,
+    pub nice: i32,
+    pub cpu: u32,
+    pub queries: u32,
+    pub clocks: u32,
+    pub monotonic_origin_ns: i64,
+    pub writable_page: u64,
 }
 
 impl BrowserKernel {
@@ -53,12 +65,21 @@ pub unsafe extern "C" fn fk_browser_svc(
     if context.enabled == 0 {
         return FALLBACK;
     }
-    let Some(value) = context.identity(x[8] as u32) else {
+    let mut guest = user::WritablePage(context.writable_page);
+    let value = if let Some(id) = context.identity(x[8] as u32) {
+        context.identities = context.identities.saturating_add(1);
+        i64::from(id)
+    } else if let Some(time) = clock::dispatch(context, x, &mut guest) {
+        context.clocks = context.clocks.saturating_add(1);
+        time
+    } else if let Some(query) = user::dispatch(context, x, &mut guest) {
+        context.queries = context.queries.saturating_add(1);
+        query
+    } else {
         context.fallbacks = context.fallbacks.saturating_add(1);
         return FALLBACK;
     };
     context.last_pc = pc_after;
-    context.identities = context.identities.saturating_add(1);
     // C# StoreSyscallResult widens signed int to long before writing X0.
     unsafe { result.write(value as u64) };
     RETURN
@@ -71,7 +92,8 @@ mod tests {
     #[test]
     fn borrowed_round() {
         assert_eq!(std::mem::offset_of!(BrowserKernel, last_pc), 32);
-        assert_eq!(std::mem::size_of::<BrowserKernel>(), 48);
+        assert_eq!(std::mem::offset_of!(BrowserKernel, writable_page), 88);
+        assert_eq!(std::mem::size_of::<BrowserKernel>(), 96);
     }
 
     #[test]
@@ -104,6 +126,36 @@ mod tests {
             assert_eq!(lane.identities, i as u32 + 1);
             assert_eq!(lane.fallbacks, 0);
         }
+    }
+
+    #[test]
+    fn queries_and_identity_commit_once_and_failed_copies_defer() {
+        let mut lane = BrowserKernel {
+            enabled: 1,
+            tid: 42,
+            policy: 2,
+            ..Default::default()
+        };
+        let mut value = 0;
+        for (nr, pc, action, expected) in [
+            (178, 4, RETURN, 42),
+            (120, 8, RETURN, 2),
+            (121, 12, FALLBACK, 2),
+        ] {
+            let mut x = [0; 9];
+            x[1] = 0x1000;
+            x[8] = nr;
+            assert_eq!(
+                unsafe { fk_browser_svc(&mut lane, pc, &x, &mut value) },
+                action
+            );
+            assert_eq!(value, expected);
+        }
+        assert_eq!(lane.last_pc, 8);
+        assert_eq!(
+            (lane.identities, lane.queries, lane.clocks, lane.fallbacks),
+            (1, 1, 0, 1)
+        );
     }
 
     #[test]

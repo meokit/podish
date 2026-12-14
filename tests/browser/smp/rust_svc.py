@@ -22,10 +22,11 @@ def verify(browser, site, guest):
             summary = metrics[0]
             print(json.dumps(dict(disabled=disabled, **summary)), flush=True)
             # Solo slices can still run through managed dispatch on both runs.
-            if disabled and summary["rust_identity"] != 0:
-                raise RuntimeError("Direct SVC remained enabled with rustSvc=0")
-            if not disabled and summary["rust_identity"] == 0:
-                raise RuntimeError("No direct SVC in the default configuration")
+            for counter in ("rust_identity", "rust_queries", "rust_clocks"):
+                if disabled and summary[counter] != 0:
+                    raise RuntimeError(f"{counter} remained active with rustSvc=0")
+                if not disabled and summary[counter] == 0:
+                    raise RuntimeError(f"No {counter} in the default configuration")
             if not summary["svc_deferred"]:
                 raise RuntimeError("No deferred SVC in parallel rounds")
 

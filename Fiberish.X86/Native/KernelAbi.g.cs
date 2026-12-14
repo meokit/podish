@@ -38,7 +38,16 @@ internal static unsafe partial class AArch64Native
         internal ulong LastPc;
         internal uint Identities;
         internal uint Fallbacks;
-        internal const int AbiSize = 48;
+        internal int Policy;
+        internal int RtPriority;
+        internal ulong AllowedCpus;
+        internal int Nice;
+        internal uint Cpu;
+        internal uint Queries;
+        internal uint Clocks;
+        internal long MonotonicOriginNs;
+        internal ulong WritablePage;
+        internal const int AbiSize = 96;
     }
 }
 #endif

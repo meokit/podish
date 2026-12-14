@@ -15,7 +15,7 @@ public partial class KernelScheduler
         private nint _pool;
         private readonly bool _profile = Environment.GetEnvironmentVariable("PODISH_BROWSER_SMP_PROFILE") == "1";
         private readonly bool _direct = Environment.GetEnvironmentVariable("PODISH_BROWSER_RUST_SVC") != "0";
-        private long _identities, _fallbacks;
+        private long _identities, _queries, _clocks, _fallbacks;
         private int _reportedJit, _reportedPeer;
         private long _installs, _reuses, _localReuses, _evictions, _repeated, _migrations;
 
@@ -89,6 +89,8 @@ public partial class KernelScheduler
                 if (_profile)
                 {
                     _identities += work[i].Kernel.Identities;
+                    _queries += work[i].Kernel.Queries;
+                    _clocks += work[i].Kernel.Clocks;
                     if (work[i].Service == 1) ++_fallbacks;
                 }
                 if (!_profile || work[i].JitInstalls == 0) continue;
@@ -125,7 +127,7 @@ public partial class KernelScheduler
                 Console.WriteLine($"[browser-smp] adaptive_backoff={(_adaptive ? 1 : 0)} rounds={_rounds} short_services={_shortServices}");
                 Console.WriteLine($"[browser-smp] repeated={_repeated} migrations={_migrations} " +
                                   $"compiles={_installs - _reuses - _localReuses} peer_reuses={_reuses} local_reuses={_localReuses} evictions={_evictions} solo_dispatches={_soloDispatches} " +
-                                  $"rust_identity={_identities} svc_deferred={_fallbacks}");
+                                  $"rust_identity={_identities} rust_queries={_queries} rust_clocks={_clocks} svc_deferred={_fallbacks}");
             }
         }
     }

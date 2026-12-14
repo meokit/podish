@@ -1,6 +1,7 @@
 #if FIBER_AARCH64_SMP
 using Fiberish.Cpu.Native;
 using Fiberish.Memory;
+using Fiberish.Native;
 using Fiberish.X86.Native;
 
 namespace Fiberish.Core;
@@ -270,18 +271,26 @@ public partial class Engine
             _taskInterruptHandler == null || !ReferenceEquals(InterruptHandler, _taskInterruptHandler) ||
             task.Exited || !task.Process.Syscalls.CanEnterNativeKernel(task, localResume: false))
             return default;
+        // Grant only one already-backed stack page for this round. The owner
+        // checks aliases across MMs. The worker rechecks PTEs on each store.
         var process = task.Process;
+        var page = StackPointer & LinuxConstants.PageMask64;
+        if (page >= UserAddressLimit || !CanWriteParallelGuestBindings(process.Mem, page, 1)) page = 0;
         return new()
         {
             Enabled = 1, Tgid = process.TGID, Ppid = process.PPID, Tid = task.TID,
-            Uid = process.UID, Euid = process.EUID, Gid = process.GID, Egid = process.EGID
+            Uid = process.UID, Euid = process.EUID, Gid = process.GID, Egid = process.EGID,
+            Policy = task.Policy | (task.ResetOnFork ? LinuxConstants.SCHED_RESET_ON_FORK : 0),
+            RtPriority = task.RtPriority, Nice = task.Nice, AllowedCpus = task.AllowedCpus,
+            Cpu = (uint)task.LastVirtualCpu, WritablePage = page,
+            MonotonicOriginNs = task.CommonKernel.GuestMonotonicOriginNs
         };
     }
 
     // A later deferred SVC overwrites SyscallEip in HandleSyscall as usual.
     internal void SetBrowserService(int service, in AArch64Native.BrowserKernel kernel)
     {
-        _completedParallelSyscall = kernel.Identities != 0;
+        _completedParallelSyscall = (kernel.Identities | kernel.Queries | kernel.Clocks) != 0;
         if (_completedParallelSyscall && Owner is FiberTask task) task.SyscallEip = kernel.LastPc - 4;
         _deferredGuestService = service switch
         {

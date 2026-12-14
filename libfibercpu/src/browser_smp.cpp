@@ -406,10 +406,11 @@ int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int c
             return 0;
         for (int j = 0; j < i; ++j)
             if (state == slices[j].state) return 0;
-        // The scheduler lent this lane an identity snapshot for the round.
+        // The scheduler lent this lane a kernel snapshot for the round.
         // Preserve its inputs even when reusing the result buffer.
         auto kernel = slices[i].kernel;
-        kernel.last_pc = kernel.identities = kernel.fallbacks = 0;
+        kernel.last_pc = 0;
+        kernel.identities = kernel.fallbacks = kernel.queries = kernel.clocks = 0;
         slices[i] = {state, 0, 0, 0, 0, 0, 0, kernel};
         AArch64_PrepareParallelCodeCache(state, pool->started, 0);
     }
