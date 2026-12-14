@@ -6,6 +6,7 @@ import functools
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -65,8 +66,10 @@ class ProbeServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
-def handler_for(fixture, requested, release):
+def handler_for(fixture, requested, release, *, fail_first=False):
     class Handler(CoopCoepHandler):
+        slow_requests = 0
+
         def translate_path(self, path):
             path = urlsplit(path).path
             if path in ("/src/worker-client.js", "/src/desktop-touch.js", "/src/image-cache.js",
@@ -89,9 +92,14 @@ def handler_for(fixture, requested, release):
                 self.wfile.write(payload)
                 return
             if path == "/fixture/slow.bin":
+                Handler.slow_requests += 1
+                first = Handler.slow_requests == 1
                 requested.set()
                 if not release.wait(20):
                     self.send_error(504)
+                    return
+                if fail_first and first:
+                    self.send_error(503)
                     return
             try:
                 super().do_GET()
@@ -105,7 +113,7 @@ def handler_for(fixture, requested, release):
     return Handler
 
 
-def run_case(browser, options, case):
+def run_case(browser, options, case, *, fail_first=False):
     with tempfile.TemporaryDirectory() as temp:
         fixture = Path(temp)
         guest_object = fixture / "guest.o"
@@ -121,16 +129,22 @@ def run_case(browser, options, case):
         write_fixture(fixture, guest_elf.read_bytes())
         requested = Event()
         release = Event()
-        handler = functools.partial(handler_for(fixture, requested, release), directory=options.wwwroot)
+        probe = handler_for(fixture, requested, release, fail_first=fail_first)
+        handler = functools.partial(probe, directory=options.wwwroot)
         with ProbeServer(("127.0.0.1", 0), handler) as server:
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             page = browser.new_page()
+            check_faults = options.check_pager and case in ("mmap", "reprotect", "unrelated")
+            profile = []
+            if check_faults:
+                page.on("console", lambda msg: profile.append(msg.text) if "[browser-svc-rounds]" in msg.text else None)
             page.on("pageerror", lambda error: print(f"page error: {error}", file=sys.stderr))
             page.on("console", lambda msg: print(f"browser {msg.type}: {msg.text}", file=sys.stderr)
                     if msg.type == "error" else None)
             try:
-                page.goto(f"http://127.0.0.1:{server.server_port}/probe?vcpus={options.vcpus}")
+                query = f"vcpus={options.vcpus}" + ("&svcProfile=1" if check_faults else "")
+                page.goto(f"http://127.0.0.1:{server.server_port}/probe?{query}")
                 # Playwright invokes function-valued predicates. Do not send
                 # stdin before the slow request has reached the server.
                 page.wait_for_function("!!window.advanceGuest || !!document.querySelector('pre').dataset.error")
@@ -145,6 +159,15 @@ def run_case(browser, options, case):
                 page.wait_for_selector("pre[data-exit]", state="attached")
                 assert result.get_attribute("data-exit") == "0", result.inner_text()
                 assert ("SLOW completed" in result.inner_text()) == (case != "kill"), result.inner_text()
+                if check_faults:
+                    # Successful replies can feed the retry from the immutable
+                    # cache. A stale HTTP failure must trigger a fresh request.
+                    if fail_first and probe.slow_requests != 2:
+                        raise RuntimeError(f"Expected one retry, saw {probe.slow_requests} requests")
+                    stale = re.findall(r"\bstale_faults=(\d+)", "\n".join(profile))
+                    expected = 1 if case == "reprotect" else 0
+                    if stale != [str(expected)]:
+                        raise RuntimeError(f"{case}: expected stale_faults={expected}, got {profile}")
             finally:
                 release.set()
                 page.close()
@@ -158,14 +181,25 @@ def main():
     parser.add_argument("--chromium", type=Path, help="use an installed Chromium instead of Playwright's download")
     parser.add_argument("--arch", choices=("i386", "aarch64"), default="i386")
     parser.add_argument("--vcpus", type=int, choices=(1, 2, 3, 4), default=1)
+    parser.add_argument("--check-pager", action="store_true",
+                        help="Check stale file fault rejection on an AArch64 SMP publish")
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--linker", default="ld.lld")
     options = parser.parse_args()
+    if options.check_pager and options.arch != "aarch64":
+        parser.error("--check-pager requires --arch aarch64")
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=options.chromium)
         for case in ("read", "mmap", "pusha", "kill"):
             run_case(browser, options, case)
             print(f"{case}: passed")
+        if options.check_pager:
+            run_case(browser, options, "unrelated")
+            print("reprotect separate mapping: passed")
+            run_case(browser, options, "reprotect")
+            print("reprotect: passed")
+            run_case(browser, options, "reprotect", fail_first=True)
+            print("reprotect with stale HTTP 503: passed")
         browser.close()
 
 

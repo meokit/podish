@@ -62,6 +62,8 @@ public class VmArea
 #else
     public ulong Start { get; set; }
     public ulong End { get; set; } // Exclusive
+    // Owner-only. A clone or split fragment must not inherit a suspended read.
+    internal ulong FileReadGeneration { get; set; }
 #endif
 #if FIBER_NATIVE_KERNEL
     // Values match the native Range metadata slots in vma.rs.

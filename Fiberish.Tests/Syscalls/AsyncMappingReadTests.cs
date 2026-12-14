@@ -130,18 +130,31 @@ public partial class FsFdReviewRegressionTests
         Assert.Equal(1, inode.OpenReleases);
     }
 
-#if FIBER_NATIVE_KERNEL
     [Fact]
-    public async Task GenericReadRejectsReplyAcrossProtectionRoundTrip()
+    public Task GenericReadRejectsReplyAcrossProtectionRoundTrip() => RejectStaleMappingReply(remap: false);
+
+    [Fact]
+    public Task GenericReadRejectsReplyAcrossFileOffsetRoundTrip() => RejectStaleMappingReply(remap: true);
+
+    private static async Task RejectStaleMappingReply(bool remap)
     {
         using var env = new TestEnv();
         var (inode, _, fd) = OpenAsyncMappingHandle(env);
+        var flags = remap ? MapFlags.Shared : MapFlags.Private;
         Assert.Equal(ColdAddress, (uint)await env.Call("SysMmap2", ColdAddress, GuestPageSize,
-            (uint)Protection.Read, (uint)(MapFlags.Private | MapFlags.Fixed), (uint)fd));
+            (uint)Protection.Read, (uint)(flags | MapFlags.Fixed), (uint)fd));
         var pending = env.Mem.PrepareFilePageAsync(env.Task, ColdAddress, NativeFaultAccess.Read);
         Assert.False(pending.IsCompleted);
-        Assert.Equal(0, await env.Call("SysMprotect", ColdAddress, GuestPageSize, (uint)Protection.None));
-        Assert.Equal(0, await env.Call("SysMprotect", ColdAddress, GuestPageSize, (uint)Protection.Read));
+        if (remap)
+        {
+            Assert.Equal(0, await env.Call("SysRemapFilePages", ColdAddress, GuestPageSize, 0, 1));
+            Assert.Equal(0, await env.Call("SysRemapFilePages", ColdAddress, GuestPageSize, 0, 0));
+        }
+        else
+        {
+            Assert.Equal(0, await env.Call("SysMprotect", ColdAddress, GuestPageSize, (uint)Protection.None));
+            Assert.Equal(0, await env.Call("SysMprotect", ColdAddress, GuestPageSize, (uint)Protection.Read));
+        }
         inode.Reply(0, "OLD!"u8.ToArray());
         Assert.Equal(2, inode.Requests);
         Assert.False(inode.HasResidentMappingPage(0));
@@ -152,7 +165,6 @@ public partial class FsFdReviewRegressionTests
         Assert.Equal("NEW!"u8.ToArray(), data);
     }
 
-#endif
     [Fact]
     public async Task GenericReadReplansAfterBackingMutation()
     {

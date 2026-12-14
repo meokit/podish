@@ -1,8 +1,16 @@
+#ifdef TEST_UNRELATED
+#define TEST_REPROTECT
+#endif
 .global _start
 .section .text
 _start:
+#ifdef TEST_REPROTECT
+    mov x0, #0x111                  // CLONE_VM | SIGCHLD
+    adr x1, child_stack_end
+#else
     mov x0, #17                     // clone(SIGCHLD, 0, 0, 0, 0)
     mov x1, #0
+#endif
     mov x2, #0
     mov x3, #0
     mov x4, #0
@@ -19,6 +27,25 @@ _start:
     svc #0
     cmp x0, #1
     b.ne fail
+#ifdef TEST_REPROTECT
+    // The harness holds the child's first fault reply until FAST completed.
+    // Restore the exact original permissions before the reply can arrive.
+    adr x20, mapping
+    ldar x20, [x20]
+    cbz x20, fail
+    mov x0, x20
+    mov x1, #4096
+    mov x2, #0                      // PROT_NONE
+    mov x8, #226                    // mprotect
+    svc #0
+    cbnz x0, fail
+    mov x0, x20
+    mov x1, #4096
+    mov x2, #1                      // PROT_READ
+    mov x8, #226
+    svc #0
+    cbnz x0, fail
+#endif
 #ifdef TEST_KILL
     mov x0, x19
     mov x1, #9
@@ -64,7 +91,7 @@ _start:
 child:
     adr x1, slow_path
     bl open_file
-#if defined(TEST_MMAP) || defined(TEST_KILL) || defined(TEST_PUSHA)
+#if defined(TEST_MMAP) || defined(TEST_KILL) || defined(TEST_PUSHA) || defined(TEST_REPROTECT)
     mov x4, x0                     // mmap(fd)
     mov x20, x0
     mov x0, #0
@@ -81,11 +108,31 @@ child:
     cmn x0, #4095
     b.cs fail
     mov x21, x0
+#ifdef TEST_UNRELATED
+    // Edit a second mapping of the same open file while x21 faults.
+    mov x0, #0
+    mov x1, #4096
+    mov x2, #1
+    mov x3, #2
+    mov x4, x20
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmn x0, #4095
+    b.cs fail
+    mov x22, x0
+#elif defined(TEST_REPROTECT)
+    mov x22, x21
+#endif
     mov x0, x20                    // close before first fault
     mov x8, #57
     svc #0
     cbnz x0, fail
     mov x1, x21
+#ifdef TEST_REPROTECT
+    adr x2, mapping
+    stlr x22, [x2]
+#endif
 #ifdef TEST_PUSHA
     mov x2, #0x1234
     mov x3, #0x5678
@@ -145,3 +192,9 @@ slow_message: .ascii "SLOW completed\n"
 .section .bss
 .balign 8
 buffer: .skip 8
+#ifdef TEST_REPROTECT
+mapping: .skip 8
+.balign 16
+.skip 4096
+child_stack_end:
+#endif

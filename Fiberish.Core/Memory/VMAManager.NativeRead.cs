@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.Native;
@@ -11,11 +10,13 @@ public partial class VMAManager
     internal enum ReadDecision { Done, Install, Retry, Skip, Stop, Segv, Oom }
 
     [DllImport(NativeKernel.Library)]
-    private static extern ReadDecision fk_vm_read_finish(NativeVmaIndex index, ulong generation,
+    private static extern ReadDecision fk_page_read_finish(ulong observed, ulong generation,
         ReadPurpose kind, int live, int current, int expected, int result, int installed);
 
+#if FIBER_NATIVE_KERNEL
     [DllImport(NativeKernel.Library)]
     private static extern NativeFaultAccess fk_area_populate_access(NativeRangeHandle area);
+#endif
 
     // This runs on owner ingress, without an await between revalidation and publication.
     // The adapter supplies managed identity and driver results. Rust arbitrates stale
@@ -26,11 +27,26 @@ public partial class VMAManager
         var live = !task.IsRetiring && !task.Exited && ReferenceEquals(task.Process.Mem, this) &&
                    (required == null || ReferenceEquals(FindVmArea(address), required));
         FilePageRead current = default;
-        var state = live && TryGetFilePageRead(address, access, out current) ? current == request ? 1 : 2 : 0;
-        var action = fk_vm_read_finish(MappingIndex, request.Generation, kind, live ? 1 : 0, state, data.Length, count, -1);
+        var planned = live && TryGetFilePageRead(address, access, out current);
+        var state = !planned ? 0 : current == request ? 1 : 2;
+#if FIBER_NATIVE_KERNEL
+        var observed = MappingGeneration;
+#else
+        var observed = current.Generation;
+#endif
+        var action = fk_page_read_finish(observed, request.Generation, kind,
+            live ? 1 : 0, state, data.Length, count, -1);
+#if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
+        if (kind == ReadPurpose.Fault && action == ReadDecision.Skip && state == 2)
+            task.CommonKernel.BrowserServices?.RecordStaleFault();
+#endif
         if (action != ReadDecision.Install) return action;
         var installed = current.Inode.InstallReadMappingPage(current.PageIndex, data);
-        return fk_vm_read_finish(MappingIndex, request.Generation, kind, 1, state, data.Length, count, installed ? 1 : 0);
+#if FIBER_NATIVE_KERNEL
+        observed = MappingGeneration;
+#else
+        observed = FindVmArea(address)?.FileReadGeneration ?? 0;
+#endif
+        return fk_page_read_finish(observed, request.Generation, kind, 1, state, data.Length, count, installed ? 1 : 0);
     }
 }
-#endif

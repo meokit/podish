@@ -44,6 +44,7 @@ public partial class VMAManager
     private int _futexKeyRefCount = 1;
     private VmArea? _lastFaultVma;
     private long _codeCacheSequence;
+    private ulong _fileReadSequence;
 #endif
 #if !FIBER_NATIVE_KERNEL
     private int _sharedRefCount = 1;
@@ -445,6 +446,10 @@ public partial class VMAManager
 
     private void RegisterVmAreaMappingAttachment(VmArea vma, TbCohWorkSet? tbCohWorkSet = null)
     {
+#if !FIBER_NATIVE_KERNEL
+        // A remap or backing replacement can reuse both the VMA and its file.
+        vma.FileReadGeneration = 0;
+#endif
         if (vma.VmMapping == null || vma.Length == 0)
             return;
 
@@ -634,6 +639,9 @@ public partial class VMAManager
 
     private void ResetVmAreaAttachmentsForSplit(VmArea retainedVma, VmArea? extraVma0 = null, VmArea? extraVma1 = null)
     {
+#if !FIBER_NATIVE_KERNEL
+        retainedVma.FileReadGeneration = 0;
+#endif
         retainedVma.VmMapping?.ResetRmapAttachmentsForSplit(this, retainedVma, extraVma0, extraVma1);
         retainedVma.VmAnonVma?.ResetRmapAttachmentsForSplit(this, retainedVma, extraVma0, extraVma1);
     }
@@ -2654,6 +2662,7 @@ public partial class VMAManager
                 if (overlapStart == oldStart && overlapEnd == oldEnd)
                 {
                     UpdateTbCohRolesForVmaRange(vma, overlapStart, overlapEnd, oldPerms, prot, tbCohWorkSet);
+                    if (oldPerms != prot) vma.FileReadGeneration = 0;
                     vma.Perms = prot;
                     replacements.Add(vma);
                     continue;
@@ -3945,7 +3954,7 @@ public partial class VMAManager
     }
 
     internal readonly record struct FilePageRead(MappingBackedInode Inode, VmaFileMapping Mapping,
-        uint PageIndex, long Offset, int Length, long Version, ulong Generation = 0);
+        uint PageIndex, long Offset, int Length, long Version, ulong Generation);
 
     internal bool TryGetFilePageRead(ulong addr, NativeFaultAccess access, out FilePageRead read)
     {
@@ -3980,8 +3989,12 @@ public partial class VMAManager
         if (bytesLeft <= 0)
             return false;
 
+        // Only the owner plans file reads. Allocate an identity lazily and
+        // compare the VMA's saved value, never the MM-wide sequence itself.
+        if (vma.FileReadGeneration == 0)
+            vma.FileReadGeneration = checked(++_fileReadSequence);
         read = new FilePageRead(inode, mapping, pageIndex, vma.GetAbsoluteFileOffsetForPageIndex(pageIndex),
-            (int)Math.Min(LinuxConstants.PageSize, bytesLeft), inode.MappingReadVersion);
+            (int)Math.Min(LinuxConstants.PageSize, bytesLeft), inode.MappingReadVersion, vma.FileReadGeneration);
 #endif
         return true;
     }
@@ -4045,21 +4058,9 @@ public partial class VMAManager
         {
             var data = new byte[request.Length];
             var result = await ReadFilePageDataAsync(task, address, access, request, data, noWait);
-#if FIBER_NATIVE_KERNEL
             var decision = FinishFileRead(task, address, access, request, ReadPurpose.Prepare, result, data);
             if (decision == ReadDecision.Retry) continue;
             return (int)decision;
-#else
-            if (task.IsRetiring || task.Exited || !ReferenceEquals(task.Process.Mem, this))
-                return -(int)Errno.EFAULT;
-            if (result == -(int)Errno.ERESTARTSYS) return result;
-            if (!TryGetFilePageRead(address, access, out var current)) return 0;
-            if (current != request) continue;
-            if (result == -(int)Errno.EAGAIN) return result;
-            if (result != data.Length || !current.Inode.InstallReadMappingPage(current.PageIndex, data))
-                return -(int)Errno.EFAULT;
-            return 0;
-#endif
         }
 
         return 0;
@@ -4121,20 +4122,9 @@ public partial class VMAManager
             {
                 var bytes = new byte[read.Length];
                 var count = await ReadFilePageDataAsync(task, address, access, read, bytes);
-#if FIBER_NATIVE_KERNEL
                 var decision = FinishFileRead(task, address, access, read, ReadPurpose.Populate, count, bytes, mappedArea);
                 if (decision == ReadDecision.Stop) return;
                 if (decision == ReadDecision.Skip) continue;
-#else
-                if (task.IsRetiring || task.Exited || !ReferenceEquals(FindVmArea(address), mappedArea))
-                    return;
-                if (count == -(int)Errno.ERESTARTSYS)
-                    return;
-
-                if (TryGetFilePageRead(address, access, out var current) &&
-                    (current != read || count != bytes.Length || !current.Inode.InstallReadMappingPage(current.PageIndex, bytes)))
-                    continue;
-#endif
             }
 
             HandleFault(address, false, task.CPU);

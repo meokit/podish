@@ -19,7 +19,7 @@ public partial class KernelScheduler
         private readonly (Engine? Cpu, uint Nr, string? Reason)[] _waiting = new (Engine?, uint, string?)[lanes];
         private readonly Dictionary<(int Nr, string Reason), Stats> _owner = new();
         private (FiberTask? Task, Stats? Stats) _dispatch;
-        private long _joined, _serviceRounds, _serviceTicks, _unserved;
+        private long _joined, _serviceRounds, _serviceTicks, _unserved, _staleFaults;
 
         internal sealed class Stats
         {
@@ -100,6 +100,8 @@ public partial class KernelScheduler
 
         private static long Us(long ticks) => (long)(ticks * (1_000_000d / Stopwatch.Frequency));
 
+        internal void RecordStaleFault() => ++_staleFaults;
+
         internal void Report()
         {
             for (var nr = 0; nr < Slots; ++nr)
@@ -111,10 +113,10 @@ public partial class KernelScheduler
             }
             foreach (var ((nr, reason), stats) in _owner)
                 Console.WriteLine($"[browser-svc] nr={nr} reason={reason} calls={stats.Calls} owner_us={Us(stats.OwnerTicks)} join_us={Us(stats.JoinTicks)} pending={stats.Pending} driver={stats.Driver}");
-            Console.WriteLine($"[browser-svc-rounds] rounds={_serviceRounds} joined_us={Us(_serviceTicks)} unserved={_unserved}");
+            Console.WriteLine($"[browser-svc-rounds] rounds={_serviceRounds} joined_us={Us(_serviceTicks)} unserved={_unserved} stale_faults={_staleFaults}");
             Array.Clear(Counts);
             _owner.Clear();
-            _serviceRounds = _serviceTicks = _unserved = 0;
+            _serviceRounds = _serviceTicks = _unserved = _staleFaults = 0;
         }
     }
 }

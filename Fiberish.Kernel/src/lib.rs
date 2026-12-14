@@ -44,6 +44,7 @@ mod owner_pages;
 mod page_cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod page_index;
+mod page_read;
 #[cfg(not(target_arch = "wasm32"))]
 mod pages;
 #[cfg(not(target_arch = "wasm32"))]
