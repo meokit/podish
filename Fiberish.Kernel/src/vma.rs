@@ -6,6 +6,7 @@ mod fault;
 mod growth;
 mod mapping;
 mod pager;
+mod pin;
 use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -256,6 +257,8 @@ fn plan_edit(
 
 #[derive(Default)]
 pub struct Index {
+    pins: Mutex<pin::Pins>,
+    future: AtomicU64,
     pending: Mutex<pager::Pending>,
     entries: RwLock<VecDeque<Arc<Range>>>,
     generation: Arc<AtomicU64>,

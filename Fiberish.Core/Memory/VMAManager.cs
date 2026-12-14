@@ -32,7 +32,9 @@ public partial class VMAManager
     private readonly List<NativeRange> _pendingMetadataOnlyNativeRemaps = [];
     private readonly HashSet<ulong> _tbWpPages = [];
 #endif
+#if !FIBER_NATIVE_KERNEL
     private readonly Dictionary<ulong, LockedGuestPageEntry> _lockedGuestPages = [];
+#endif
     private readonly VmaList _vmas = new();
     private int _futexKeyRefCount = 1;
     private VmArea? _lastFaultVma;
@@ -57,9 +59,11 @@ public partial class VMAManager
     // Restore prefaults executable pages before the engine has a task owner.
     internal bool CheckpointI386SmpPrefault { get; set; }
 #endif
+#if !FIBER_NATIVE_KERNEL
     public bool LockFutureMappings { get; set; }
     public bool LockFutureOnFault { get; set; }
 
+#endif
     internal nuint AddressSpaceIdentity => AddressSpaceHandle?.Identity ?? 0;
 
 #if FIBER_NATIVE_KERNEL
@@ -4340,6 +4344,7 @@ public partial class VMAManager
         _ = inode.SyncCachedPages(vma.File, mapping, new WritePagesRequest(startPageIndex, endPageIndex, mode));
     }
 
+#if !FIBER_NATIVE_KERNEL
     public long GetTotalVmBytes()
     {
         long total = 0;
@@ -4393,11 +4398,7 @@ public partial class VMAManager
         if (!TryGetContiguousVmaWindow(start, end, out _, out _))
             return -(int)Errno.ENOMEM;
 
-#if FIBER_NATIVE_KERNEL
-        var splitRc = NativeFlags(start, len, EditKind.Split);
-#else
         var splitRc = ApplyVmaFlagRange(start, len, static _ => { });
-#endif
         if (splitRc < 0)
             return splitRc;
 
@@ -4442,6 +4443,7 @@ public partial class VMAManager
         return 0;
     }
 
+#endif
     public int UnlockRange(ulong start, ulong len)
     {
         if (len == 0) return 0;
@@ -4474,6 +4476,7 @@ public partial class VMAManager
         return 0;
     }
 
+#if !FIBER_NATIVE_KERNEL
     public int MlockAll(bool current, bool future, bool onFault, Engine engine)
     {
         if (current)
@@ -4534,6 +4537,7 @@ public partial class VMAManager
         ReleaseAllGuestPageLocks();
     }
 
+#endif
     internal void LockExistingMappedPagesInRange(ulong start, ulong end)
     {
         if (!TryGetVmAreaWindow(start, end, out var startIndex, out var endIndexExclusive))
@@ -4562,6 +4566,7 @@ public partial class VMAManager
         return vma.IsFileBacked && vma.VmMapping is { } mapping && mapping.PeekPage(pageIndex) != IntPtr.Zero;
     }
 
+#if !FIBER_NATIVE_KERNEL
     private bool EnsureGuestPageLocked(VmArea vma, ulong guestPageAddr, List<ulong>? newlyLockedKeys = null)
     {
         if (!TryResolveLockedPageEntry(vma, guestPageAddr, out var nextEntry))
@@ -4593,6 +4598,7 @@ public partial class VMAManager
         return true;
     }
 
+#endif
     private bool TryResolveLockedPageEntry(VmArea vma, ulong guestPageAddr, out LockedGuestPageEntry entry)
     {
         entry = default;
@@ -4641,6 +4647,7 @@ public partial class VMAManager
         return false;
     }
 
+#if !FIBER_NATIVE_KERNEL
     private void ReleaseHostMappedGuestLocksForInode(MappingBackedInode inode)
     {
         if (_lockedGuestPages.Count == 0)
@@ -4710,6 +4717,7 @@ public partial class VMAManager
         _lockedGuestPages.Clear();
     }
 
+#endif
     private void ReleaseLockEntry(in LockedGuestPageEntry entry)
     {
         if (entry.IsHostMappedWindow)
