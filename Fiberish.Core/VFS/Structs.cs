@@ -2831,10 +2831,15 @@ public abstract class MappingBackedInode : Inode
 
     protected void FinalizeExplicitSizeChange(long previousSize, long newSize, in FileMutationContext context)
     {
+#if FIBER_NATIVE_KERNEL
+        var shrink = NativeFilePageCache.SizeChange(previousSize, newSize, out newSize);
+        if (shrink)
+#else
         if (newSize < 0)
             newSize = 0;
 
         if (newSize < previousSize)
+#endif
         {
             ReconcileShrink(previousSize, newSize, context);
             return;
@@ -2845,11 +2850,17 @@ public abstract class MappingBackedInode : Inode
 
     internal void ObserveBackingSizeChange(long newSize, in FileMutationContext context)
     {
+#if FIBER_NATIVE_KERNEL
+        var previousCachedSize = CachedSizeForShrinkCoordinator;
+        var shrink = NativeFilePageCache.SizeChange(previousCachedSize, newSize, out newSize);
+        if (shrink)
+#else
         if (newSize < 0)
             newSize = 0;
 
         var previousCachedSize = CachedSizeForShrinkCoordinator;
         if (newSize < previousCachedSize)
+#endif
         {
             ReconcileShrink(previousCachedSize, newSize, context);
             return;
@@ -2909,17 +2920,42 @@ public abstract class MappingBackedInode : Inode
 
     private void ReconcileShrink(long previousSize, long newSize, in FileMutationContext context)
     {
+#if FIBER_NATIVE_KERNEL
+        var effect = 0;
+        while ((effect = NativeFilePageCache.ShrinkStep(effect)) != 0)
+        {
+            switch (effect)
+            {
+                case 1: CachedSizeForShrinkCoordinator = newSize; break;
+                case 2: RetireHostMappedWindowsBeforeFileShrink(newSize); break;
+                case 3: ProcessAddressSpaceSync.NotifyInodeTruncated(this, newSize, context); break;
+                case 4: RetireResidentHostMappedTailPageBeforeFileShrink(newSize); break;
+                case 5: Mapping?.TruncateToSize(newSize); break;
+                case 6: OnFileShrinkReconciled(previousSize, newSize); break;
+            }
+        }
+#else
         CachedSizeForShrinkCoordinator = newSize;
         RetireHostMappedWindowsBeforeFileShrink(newSize);
         ProcessAddressSpaceSync.NotifyInodeTruncated(this, newSize, context);
         RetireResidentHostMappedTailPageBeforeFileShrink(newSize);
         Mapping?.TruncateToSize(newSize);
         OnFileShrinkReconciled(previousSize, newSize);
+#endif
     }
 
     public override int PunchHole(long offset, long length, in FileMutationContext context)
     {
         _ = context;
+#if FIBER_NATIVE_KERNEL
+        var inputError = NativeFilePageCache.Hole(offset, length, 0, out _);
+        if (inputError < 0) return inputError;
+        var fileSize = (long)Size;
+        var holeAction = NativeFilePageCache.Hole(offset, length, fileSize, out var hole);
+        if (holeAction <= 0) return holeAction;
+        var effectiveLength = hole.Length;
+        var start = offset;
+#else
         if (offset < 0 || length <= 0)
             return -(int)Errno.EINVAL;
 
@@ -2930,6 +2966,7 @@ public abstract class MappingBackedInode : Inode
         var effectiveLength = Math.Min(length, fileSize - offset);
         var start = offset;
         var end = offset + effectiveLength;
+#endif
 
         // 1. Invalidate native translations across all address spaces (including clean MAP_PRIVATE pages)
         //    BEFORE releasing host leases or mutating backing/cache pages.
@@ -2940,13 +2977,22 @@ public abstract class MappingBackedInode : Inode
         if (backingRc < 0)
             return backingRc;
 
+#if FIBER_NATIVE_KERNEL
+        var startPage = hole.HeadPage;
+        var endPage = hole.EndPage + (hole.TailLength != 0 ? 1u : 0u);
+#else
         var startPage = (uint)(start / LinuxConstants.PageSize);
         var endPage = (uint)((end + LinuxConstants.PageOffsetMask) / LinuxConstants.PageSize);
+#endif
 
         lock (_mappingLock)
         {
             // 3. Partial head page
+#if FIBER_NATIVE_KERNEL
+            var headOffset = hole.HeadOffset;
+#else
             var headOffset = (int)(start % LinuxConstants.PageSize);
+#endif
             if (headOffset != 0)
             {
                 if (TryGetMappingPageRecord(startPage, out var headRecord) &&
@@ -2961,7 +3007,11 @@ public abstract class MappingBackedInode : Inode
                 }
                 else if (Mapping?.PeekPage(startPage) is { } p && p != IntPtr.Zero)
                 {
+#if FIBER_NATIVE_KERNEL
+                    var zeroLen = hole.HeadLength;
+#else
                     var zeroLen = (int)Math.Min(LinuxConstants.PageSize - headOffset, end - start);
+#endif
                     unsafe
                     {
                         new Span<byte>((byte*)p + headOffset, zeroLen).Clear();
@@ -2973,7 +3023,11 @@ public abstract class MappingBackedInode : Inode
             }
 
             // 4. Partial tail page
+#if FIBER_NATIVE_KERNEL
+            var tailBytes = hole.TailLength;
+#else
             var tailBytes = (int)(end % LinuxConstants.PageSize);
+#endif
             if (tailBytes != 0 && endPage > startPage)
             {
                 var tailPage = endPage - 1;
@@ -3076,17 +3130,7 @@ public abstract class MappingBackedInode : Inode
         PageSyncRequest request)
     {
 #if FIBER_NATIVE_KERNEL
-        var initialAction = NativeFilePageCache.SyncAction(request.Length, false, false);
-        if (initialAction < 0) return initialAction;
-        initialAction = NativeFilePageCache.SyncAction(request.Length, mapping.IsDirty(request.PageIndex), true);
-        if (initialAction == 0) return 0;
-        var pagePtr = mapping.PeekPage(request.PageIndex);
-        var syncAction = NativeFilePageCache.SyncAction(request.Length, true, pagePtr != IntPtr.Zero);
-        if (syncAction == 1)
-        {
-            CompleteCachedPageSync(linuxFile, mapping, request.PageIndex, null);
-            return 0;
-        }
+        return SyncCachedPageNative(linuxFile, mapping, request);
 #else
         if (request.Length < 0)
             return -(int)Errno.EINVAL;
@@ -3100,15 +3144,8 @@ public abstract class MappingBackedInode : Inode
             return 0;
         }
 
-#endif
-
-#if FIBER_NATIVE_KERNEL
-        var foundRecord = TryGetMappingPageRecord(request.PageIndex, out var record);
-        if (NativeFilePageCache.HostMapped(foundRecord, foundRecord ? record.BackingKind : default))
-#else
         if (TryGetMappingPageRecord(request.PageIndex, out var record) &&
             record.BackingKind == FilePageBackingKind.HostMappedWindow)
-#endif
         {
             SuperBlock.MemoryContext.AddressSpacePolicy.BeginAddressSpaceWriteback();
             try
@@ -3135,11 +3172,7 @@ public abstract class MappingBackedInode : Inode
                 return rc;
         }
 
-#if FIBER_NATIVE_KERNEL
-        if (NativeFilePageCache.Durable(request.Mode))
-#else
         if (request.Mode == PageWritebackMode.Durable)
-#endif
         {
             var flushRc = FlushWritebackToDurable(linuxFile);
             if (flushRc < 0)
@@ -3148,11 +3181,89 @@ public abstract class MappingBackedInode : Inode
 
         CompleteCachedPageSync(linuxFile, mapping, request.PageIndex, null);
         return 0;
+#endif
     }
+
+#if FIBER_NATIVE_KERNEL
+    private int SyncCachedPageNative(LinuxFile? linuxFile, AddressSpace mapping, PageSyncRequest request)
+    {
+        using var plan = new NativeWritebackPlan(request.Length, request.Mode == PageWritebackMode.Durable);
+        var reply = 0;
+        var pointer = IntPtr.Zero;
+        InodePageRecord? record = null;
+        var mapped = false;
+        while (true)
+        {
+            var effect = plan.Next(reply);
+            if (effect <= 0) return effect;
+            reply = 0;
+            switch (effect)
+            {
+                case 1:
+                    reply = mapping.IsDirty(request.PageIndex) ? 1 : 0;
+                    break;
+                case 2:
+                    pointer = mapping.PeekPage(request.PageIndex);
+                    reply = pointer != IntPtr.Zero ? 1 : 0;
+                    break;
+                case 3:
+                    mapped = TryGetMappingPageRecord(request.PageIndex, out record!) &&
+                             record.BackingKind == FilePageBackingKind.HostMappedWindow;
+                    reply = mapped ? 1 : 0;
+                    break;
+                case 4:
+                    SuperBlock.MemoryContext.AddressSpacePolicy.BeginAddressSpaceWriteback();
+                    try { reply = SyncMappedPage(linuxFile, mapping, request, record!); }
+                    finally { SuperBlock.MemoryContext.AddressSpacePolicy.EndAddressSpaceWriteback(); }
+                    break;
+                case 5:
+                    unsafe
+                    {
+                        ReadOnlySpan<byte> page = new((void*)pointer, LinuxConstants.PageSize);
+                        reply = AopsWritePage(linuxFile,
+                            new PageIoRequest(request.PageIndex, request.FileOffset, request.Length), page, true);
+                    }
+                    break;
+                case 6:
+                    reply = FlushWritebackToDurable(linuxFile);
+                    break;
+                case 7:
+                    CompleteCachedPageSync(linuxFile, mapping, request.PageIndex, mapped ? record : null);
+                    break;
+                default:
+                    throw new InvalidOperationException("Invalid writeback effect.");
+            }
+        }
+    }
+#endif
 
     internal virtual int SyncCachedPages(LinuxFile? linuxFile, AddressSpace mapping,
         WritePagesRequest request)
     {
+#if FIBER_NATIVE_KERNEL
+        using var batch = new NativeWritebackBatch(request.Sync, request.Mode == PageWritebackMode.Durable);
+        var reply = 0;
+        while (true)
+        {
+            var effect = batch.Next(reply, out var pageIndex);
+            if (effect <= 0) return effect;
+            reply = 0;
+            switch (effect)
+            {
+                case 1:
+                    batch.SetPages(mapping.GetDirtyPageIndicesInRangeOrdered(request.StartPageIndex, request.EndPageIndex).ToArray());
+                    break;
+                case 2:
+                    reply = SyncCachedPage(linuxFile, mapping, CreatePageSyncRequest(pageIndex, PageWritebackMode.WritebackOnly));
+                    break;
+                case 3:
+                    reply = FlushWritebackToDurable(linuxFile);
+                    break;
+                default:
+                    throw new InvalidOperationException("Invalid writeback batch effect.");
+            }
+        }
+#else
         if (!request.Sync)
             return 0;
 
@@ -3177,6 +3288,7 @@ public abstract class MappingBackedInode : Inode
         }
 
         return 0;
+#endif
     }
 
     internal void ReleaseInstalledMappingPage(InodePageRecord record)

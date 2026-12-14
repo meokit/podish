@@ -59,6 +59,21 @@ internal sealed class NativeFilePageCache : SafeHandleZeroOrMinusOneIsInvalid
     internal static int Partial(int completed, int error) => fk_cache_partial(completed, error);
     internal static int SyncAction(int length, bool dirty, bool resident) => fk_cache_sync_action(length, dirty ? 1 : 0, resident ? 1 : 0);
     internal static bool Reclaim(bool dirty) => fk_cache_reclaim(dirty ? 1 : 0) != 0;
+    internal static bool SizeChange(long previous, long requested, out long normalized) =>
+        fk_cache_size_change(previous, requested, out normalized) != 0;
+    internal static int ShrinkStep(int step) => fk_cache_shrink_step(step);
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct HolePlan
+    {
+        internal long Length;
+        internal uint HeadPage;
+        internal int HeadOffset, HeadLength;
+        internal uint TailPage;
+        internal int TailLength;
+        internal uint StartPage, EndPage;
+    }
+    internal static int Hole(long offset, long length, long size, out HolePlan plan) =>
+        fk_cache_hole(offset, length, size, out plan);
     internal static bool ShrinkTail(long size, out uint page) => fk_cache_shrink_tail(size, out page) != 0;
     internal static bool Durable(PageWritebackMode mode) => fk_cache_durable((int)mode) != 0;
     protected override bool ReleaseHandle() { fk_cache_drop(handle); return true; }
@@ -70,6 +85,9 @@ internal sealed class NativeFilePageCache : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern int fk_cache_partial(int completed, int error);
     [DllImport(Lib)] private static extern int fk_cache_sync_action(int length, int dirty, int resident);
     [DllImport(Lib)] private static extern int fk_cache_reclaim(int dirty);
+    [DllImport(Lib)] private static extern int fk_cache_size_change(long previous, long requested, out long normalized);
+    [DllImport(Lib)] private static extern int fk_cache_shrink_step(int step);
+    [DllImport(Lib)] private static extern int fk_cache_hole(long offset, long length, long size, out HolePlan plan);
     [DllImport(Lib)] private static extern int fk_cache_shrink_tail(long size, out uint page);
     [DllImport(Lib)] private static extern int fk_cache_durable(int mode);
     [DllImport(Lib)] private static extern nint fk_cache_new();

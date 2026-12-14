@@ -46,5 +46,32 @@ public class NativeFilePageCacheTests
         Assert.True(NativeFilePageCache.ShrinkTail(4097, out var page));
         Assert.Equal(1u, page);
     }
+
+    [Fact]
+    public void WritebackSequencingStopsOnFailureAndHandlesTailPages()
+    {
+        using var plan = new NativeWritebackPlan(16, true);
+        Assert.Equal(1, plan.Next(0)); // dirty query
+        Assert.Equal(2, plan.Next(1)); // page lookup
+        Assert.Equal(3, plan.Next(1)); // backing lookup
+        Assert.Equal(5, plan.Next(0)); // buffered write
+        Assert.Equal(-5, plan.Next(-5));
+
+        using var batch = new NativeWritebackBatch(true, true);
+        Assert.Equal(1, batch.Next(0, out _));
+        batch.SetPages([7, 9]);
+        Assert.Equal(2, batch.Next(0, out var page));
+        Assert.Equal(7u, page);
+        Assert.Equal(2, batch.Next(0, out page));
+        Assert.Equal(9u, page);
+        Assert.Equal(3, batch.Next(0, out _));
+        Assert.Equal(0, batch.Next(0, out _));
+
+        Assert.Equal(1, NativeFilePageCache.Hole(100, 9000, 10000, out var hole));
+        Assert.Equal(3996, hole.HeadLength);
+        Assert.Equal(908, hole.TailLength);
+        Assert.Equal(1u, hole.StartPage);
+        Assert.Equal(2u, hole.EndPage);
+    }
 }
 #endif
