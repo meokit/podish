@@ -48,7 +48,6 @@ let package = Package(
                 .linkedFramework("Network", .when(platforms: [.macOS, .iOS])),
                 .linkedFramework("GSS", .when(platforms: [.macOS, .iOS])),
                 .linkedLibrary("c++", .when(platforms: [.macOS, .iOS])),
-                .linkedLibrary("sqlite3", .when(platforms: [.macOS, .iOS])),
                 .linkedLibrary("z", .when(platforms: [.macOS, .iOS]))
             ]
         )

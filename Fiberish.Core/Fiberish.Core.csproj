@@ -61,12 +61,12 @@
         <NetstackLibName Condition="$([MSBuild]::IsOsPlatform('OSX'))">libfiberish_netstack.dylib</NetstackLibName>
         <NetstackLibName Condition="$([MSBuild]::IsOsPlatform('Linux'))">libfiberish_netstack.so</NetstackLibName>
         <NetstackLibName Condition="$([MSBuild]::IsOsPlatform('Windows'))">fiberish_netstack.dll</NetstackLibName>
-        <NetstackLibPath>$(NetstackTargetDir)\$(NetstackProfile)\$(NetstackLibName)</NetstackLibPath>
+        <NetstackProfileDir>$(NetstackTargetDir)\$(NetstackProfile)</NetstackProfileDir>
+        <NetstackProfileDir Condition="'$(NetstackCargoTarget)' != ''">$(NetstackTargetDir)\$(NetstackCargoTarget)\$(NetstackProfile)</NetstackProfileDir>
         <NetstackStaticLibName Condition="$([MSBuild]::IsOsPlatform('OSX'))">libfiberish_netstack.a</NetstackStaticLibName>
         <NetstackStaticLibName Condition="$([MSBuild]::IsOsPlatform('Linux'))">libfiberish_netstack.a</NetstackStaticLibName>
         <NetstackStaticLibName Condition="$([MSBuild]::IsOsPlatform('Windows'))">fiberish_netstack.lib</NetstackStaticLibName>
-        <NetstackStaticLibPath Condition="'$(NetstackCargoTarget)' != ''">$(NetstackTargetDir)\$(NetstackCargoTarget)\$(NetstackProfile)\$(NetstackStaticLibName)</NetstackStaticLibPath>
-        <NetstackStaticLibPath Condition="'$(NetstackCargoTarget)' == ''">$(NetstackTargetDir)\$(NetstackProfile)\$(NetstackStaticLibName)</NetstackStaticLibPath>
+        <NetstackStaticLibPath>$(NetstackProfileDir)\$(NetstackStaticLibName)</NetstackStaticLibPath>
     </PropertyGroup>
 
     <!-- Pin Native Tailscale's C/assembly dependencies to the same default
@@ -79,7 +79,8 @@
         <NetstackBuildEnvironment Include="MACOSX_DEPLOYMENT_TARGET=$(NetstackMacOSDeploymentTarget)"/>
     </ItemGroup>
 
-    <Target Name="BuildNetstackNative" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true' And '$(IsBrowserWasm)' != 'true'">
+    <Target Name="BuildNetstackNative" BeforeTargets="BeforeBuild" Returns="@(NetstackRuntimeLibrary)"
+            Condition="'$(DesignTimeBuild)' != 'true' And '$(IsBrowserWasm)' != 'true'">
         <Message Text="Building Fiberish.Netstack with Cargo..." Importance="High"/>
         <Exec Command="cargo build --manifest-path $(NetstackCargoManifest) $(NetstackCargoArgs) $(NetstackCargoTargetArg)" WorkingDirectory="$(MSBuildThisFileDirectory)"
               EnvironmentVariables="@(NetstackBuildEnvironment)"/>
@@ -100,10 +101,11 @@
     </ItemGroup>
 
     <ItemGroup Condition="'$(BuildNetstackStatic)' != 'true' And '$(NetstackLibName)' != '' And '$(IsBrowserWasm)' != 'true'">
-        <Content Include="$(NetstackLibPath)">
+        <NetstackRuntimeLibrary Include="$(NetstackProfileDir)\$(NetstackLibName)">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
             <Link>$(NetstackLibName)</Link>
-        </Content>
+        </NetstackRuntimeLibrary>
+        <Content Include="@(NetstackRuntimeLibrary)"/>
     </ItemGroup>
 
     <ItemGroup>

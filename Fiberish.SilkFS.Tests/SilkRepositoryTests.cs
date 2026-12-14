@@ -266,21 +266,7 @@ public class SilkRepositoryTests
         try
         {
             var options = SilkFsOptions.FromSource(root);
-            Directory.CreateDirectory(options.RootPath);
-            Directory.CreateDirectory(options.LiveDataPath);
-            File.WriteAllBytes(options.MetadataPath, Array.Empty<byte>());
-
-            using (var conn = new SilkSqliteConnection(options.MetadataPath))
-            {
-                conn.ExecuteNonQuery("""
-                                     CREATE TABLE meta (
-                                       k TEXT PRIMARY KEY,
-                                       v TEXT NOT NULL
-                                     )
-                                     """u8);
-                using var stmt = conn.Prepare("INSERT INTO meta(k, v) VALUES ('schema_version', '2')"u8, false);
-                stmt.ExecuteNonQuery();
-            }
+            SilkMetadataFixture.Install(options, 2);
 
             var repo = new SilkRepository(options);
             var ex = Assert.Throws<InvalidOperationException>(() => repo.Initialize());
@@ -292,6 +278,7 @@ public class SilkRepositoryTests
             if (Directory.Exists(root)) Directory.Delete(root, true);
         }
     }
+
     [Fact]
     public void Initialize_MigratesV3WithoutChangingExternalPayloads()
     {
@@ -299,19 +286,9 @@ public class SilkRepositoryTests
         try
         {
             var repo = new SilkRepository(SilkFsOptions.FromSource(root));
-            repo.Initialize();
-            long ino;
-            using (var session = repo.OpenMetadataSession())
-            {
-                ino = session.CreateInode(SilkInodeKind.File, 0x1A4);
-                session.UpsertDentry(1, "external"u8, ino);
-                repo.WriteLiveInodeData(ino, "old"u8);
-            }
-            using (var conn = new SilkSqliteConnection(repo.Options.MetadataPath))
-            {
-                conn.ExecuteNonQuery("DROP TABLE inode_inline"u8);
-                conn.ExecuteNonQuery("UPDATE meta SET v = '3' WHERE k = 'schema_version'"u8);
-            }
+            const long ino = 2;
+            SilkMetadataFixture.Install(repo.Options, 3);
+            repo.WriteLiveInodeData(ino, "old"u8);
             repo.Initialize();
             using var migrated = repo.OpenMetadataSession();
             Assert.Equal(ino, migrated.LookupDentry(1, "external"u8));

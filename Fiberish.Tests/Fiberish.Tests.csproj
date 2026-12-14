@@ -23,6 +23,11 @@
         </PackageReference>
     </ItemGroup>
 
+    <ItemGroup>
+        <Compile Include="../tests/storage/silkfs/SilkMetadataFixture.cs"/>
+        <EmbeddedResource Include="../tests/storage/silkfs/v4.db.gz" LogicalName="SilkMetadataV4"/>
+    </ItemGroup>
+
     <ItemGroup Condition="'$(FiberGuestAArch64)' == 'true'">
         <EmbeddedResource Include="../tests/vulkan/shaders/descriptor-array-spirv.h" LogicalName="DescriptorArrayShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/mrt-spirv.h" LogicalName="MrtShaderFixtures" />

@@ -3,7 +3,6 @@ using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.SilkFS;
 using Fiberish.VFS;
-using SQLitePCL;
 using Xunit;
 
 namespace Fiberish.Tests.VFS;
@@ -91,25 +90,22 @@ public sealed class SilkMetadataRecoveryTests : IDisposable
     [Fact]
     public void SQLiteAbortKeepsBothBindingsAndPayloads()
     {
+        SilkMetadataFixture.Install(SilkFsOptions.FromSource(_root), 4);
         using var sb = Open();
         var source = Create(sb, "from").Inode!;
         var victim = Create(sb, "to").Inode!;
         var root = sb.Root.Inode!;
-        Assert.Equal(raw.SQLITE_OK, raw.sqlite3_open(sb.Repository.Options.MetadataPath, out var db));
-        using (db)
-        {
-            Assert.Equal(raw.SQLITE_OK, raw.sqlite3_exec(db,
-                "CREATE TRIGGER fail_count BEFORE UPDATE OF nlink ON inodes BEGIN SELECT RAISE(ABORT,'reject'); END"));
-            Assert.Throws<InvalidOperationException>(() => root.Rename("from", root, "to"));
-            Assert.Throws<InvalidOperationException>(() => root.Unlink("to"));
-            Assert.Same(source, root.Lookup("from")!.Inode);
-            Assert.Same(victim, root.Lookup("to")!.Inode);
-            using var metadata = sb.Repository.OpenMetadataSession();
-            Assert.Equal((long)source.Ino, metadata.LookupDentry(1, "from"u8));
-            Assert.Equal((long)victim.Ino, metadata.LookupDentry(1, "to"u8));
-            Assert.True(File.Exists(sb.Repository.GetLiveInodePath((long)victim.Ino)));
-            Assert.Equal(raw.SQLITE_OK, raw.sqlite3_exec(db, "DROP TRIGGER fail_count"));
-        }
+        using var metadata = sb.Repository.OpenMetadataSession();
+        // This fixture rejects nlink updates only while the root has this attribute.
+        metadata.SetXAttr(1, "user.fail_count"u8, "1"u8);
+        Assert.Throws<InvalidOperationException>(() => root.Rename("from", root, "to"));
+        Assert.Throws<InvalidOperationException>(() => root.Unlink("to"));
+        Assert.Same(source, root.Lookup("from")!.Inode);
+        Assert.Same(victim, root.Lookup("to")!.Inode);
+        Assert.Equal((long)source.Ino, metadata.LookupDentry(1, "from"u8));
+        Assert.Equal((long)victim.Ino, metadata.LookupDentry(1, "to"u8));
+        Assert.True(File.Exists(sb.Repository.GetLiveInodePath((long)victim.Ino)));
+        metadata.RemoveXAttr(1, "user.fail_count"u8);
         Assert.Equal(0, root.Rename("from", root, "to"));
         Assert.Same(source, root.Lookup("to")!.Inode);
     }
@@ -117,27 +113,23 @@ public sealed class SilkMetadataRecoveryTests : IDisposable
     [Fact]
     public void AbortedCreationRollsBackParentAndCanRetry()
     {
+        SilkMetadataFixture.Install(SilkFsOptions.FromSource(_root), 4);
         using var sb = Open();
         var root = sb.Root.Inode!;
         Dentry New(string name) => new(FsName.FromString(name), null, sb.Root, sb);
         var before = root.LinkCount;
-        Assert.Equal(raw.SQLITE_OK, raw.sqlite3_open(sb.Repository.Options.MetadataPath, out var db));
-        using (db)
-        {
-            Assert.Equal(raw.SQLITE_OK, raw.sqlite3_exec(db,
-                "CREATE TRIGGER fail_create BEFORE INSERT ON dentries BEGIN SELECT RAISE(ABORT,'reject'); END"));
-            Assert.Throws<InvalidOperationException>(() => root.Mkdir(New("dir"), 0x1ed, 0, 0));
-            Assert.Throws<InvalidOperationException>(() =>
-                root.Mknod(New("pipe"), 0x1a4, 0, 0, InodeType.Fifo, 0));
-            Assert.Throws<InvalidOperationException>(() => root.Create(New("file"), 0x1a4, 0, 0));
-            Assert.Throws<InvalidOperationException>(() => root.Symlink(New("link"), "dir", 0, 0));
-            Assert.Equal(before, root.LinkCount);
-            foreach (var name in new[] { "dir", "pipe", "file", "link" })
-                Assert.Null(root.Lookup(name));
-            Assert.Equal(raw.SQLITE_OK, raw.sqlite3_exec(db, "DROP TRIGGER fail_create"));
-        }
         using var session = sb.Repository.OpenMetadataSession();
+        session.SetXAttr(1, "user.fail_create"u8, "1"u8);
+        Assert.Throws<InvalidOperationException>(() => root.Mkdir(New("dir"), 0x1ed, 0, 0));
+        Assert.Throws<InvalidOperationException>(() =>
+            root.Mknod(New("pipe"), 0x1a4, 0, 0, InodeType.Fifo, 0));
+        Assert.Throws<InvalidOperationException>(() => root.Create(New("file"), 0x1a4, 0, 0));
+        Assert.Throws<InvalidOperationException>(() => root.Symlink(New("link"), "dir", 0, 0));
+        Assert.Equal(before, root.LinkCount);
+        foreach (var name in new[] { "dir", "pipe", "file", "link" })
+            Assert.Null(root.Lookup(name));
         Assert.Single(session.ListInodes());
+        session.RemoveXAttr(1, "user.fail_create"u8);
         Assert.Equal(0, root.Mkdir(New("dir"), 0x1ed, 0, 0));
         Assert.Equal(before + 1, root.LinkCount);
     }

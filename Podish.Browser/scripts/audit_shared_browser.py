@@ -26,7 +26,6 @@ EXPECTED = {
     "Microsoft.Extensions.Logging.Abstractions", "Microsoft.Extensions.Logging",
     "Microsoft.Extensions.Options", "Microsoft.Extensions.Primitives",
     "Podish.Browser", "Podish.Browser.r2r", "Podish.Core", "Podish.Wayland",
-    "SQLitePCLRaw.core", "SQLitePCLRaw.provider.sqlite3", "SQLitePCLRaw.provider.winsqlite3",
     "System.Collections.Concurrent", "System.Collections", "System.ComponentModel",
     "System.Console", "System.Formats.Tar", "System.IO.Compression", "System.IO.Compression.Brotli",
     "System.IO.Pipelines",

@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.JavaScript;
 using System.Runtime.Versioning;
 using Fiberish.Core;
@@ -19,8 +18,6 @@ internal sealed partial class BrowserOpfsVolume(int token) : IDisposable
     public SilkSuperBlock Open(DeviceNumberManager devices, MemoryRuntimeContext memory, long quota = 0)
     {
         ObjectDisposedException.ThrowIf(_closed, this);
-        var rc = RegisterVfs();
-        if (rc != 0) throw new IOException($"Could not register OPFS SQLite VFS: {rc}.");
         var options = new SilkFsOptions
         {
             RootPath = $"/podish-opfs/{token.ToString(CultureInfo.InvariantCulture)}",
@@ -41,9 +38,6 @@ internal sealed partial class BrowserOpfsVolume(int token) : IDisposable
         _store.Dispose();
         BrowserOpfsInterop.Close(token);
     }
-
-    [DllImport("sqlite3", EntryPoint = "podish_sqlite_register_opfs")]
-    private static extern int RegisterVfs();
 }
 
 /// <summary>Inode-addressed external payloads. Physical handles are pooled by the OPFS I/O worker.</summary>

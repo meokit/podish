@@ -3,13 +3,7 @@
     <PropertyGroup>
         <TargetFramework>net12.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <Nullable>enable</Nullable>
     </PropertyGroup>
-
-    <ItemGroup>
-        <PackageReference Include="SQLitePCLRaw.core" Version="2.1.6"/>
-        <PackageReference Include="SQLitePCLRaw.provider.sqlite3" Version="2.1.6"/>
-        <PackageReference Include="SQLitePCLRaw.provider.winsqlite3" Version="2.1.6"/>
-    </ItemGroup>
-
 </Project>

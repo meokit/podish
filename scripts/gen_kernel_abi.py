@@ -56,7 +56,8 @@ def exports():
 
 
 def imports():
-    for file in sorted((ROOT / 'Fiberish.Core').rglob('*.cs')):
+    for file in sorted(f for project in ('Fiberish.Core', 'Fiberish.SilkFS')
+                       for f in (ROOT / project).rglob('*.cs')):
         if {'obj', 'bin'} & set(file.parts):
             continue
         text = file.read_text(encoding='utf8')

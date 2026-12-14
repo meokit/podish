@@ -65,7 +65,6 @@
     </PropertyGroup>
     <ItemGroup>
         <NativeFileReference Include="$(SqliteNativeDir)/libsqlite3.a"/>
-        <DirectPInvoke Include="sqlite3"/>
     </ItemGroup>
     <Target Name="BuildOpfsSqlite" BeforeTargets="BeforeBuild"
             Inputs="native/sqlite/CMakeLists.txt;native/sqlite/opfs_vfs.c;$(MSBuildProjectFullPath)" Outputs="$(SqliteNativeDir)/libsqlite3.a">

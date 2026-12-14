@@ -18,10 +18,22 @@
 
     <ItemGroup>
         <Using Include="Xunit"/>
+        <Compile Include="../tests/storage/silkfs/SilkMetadataFixture.cs"/>
+        <EmbeddedResource Include="../tests/storage/silkfs/v2.db.gz" LogicalName="SilkMetadataV2"/>
+        <EmbeddedResource Include="../tests/storage/silkfs/v3.db.gz" LogicalName="SilkMetadataV3"/>
     </ItemGroup>
 
     <ItemGroup>
         <ProjectReference Include="..\Fiberish.SilkFS\Fiberish.SilkFS.csproj"/>
     </ItemGroup>
+
+    <!-- The Rust SQLite store is linked into the same library as the kernel.
+         Request only its Cargo target so standalone tests don't build the CPU. -->
+    <Target Name="PrepareSilkMetadataLibrary" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+        <MSBuild Projects="..\Fiberish.Core\Fiberish.Core.csproj" Targets="BuildNetstackNative"
+                 Properties="Configuration=$(Configuration)" RebaseOutputs="true">
+            <Output TaskParameter="TargetOutputs" ItemName="Content"/>
+        </MSBuild>
+    </Target>
 
 </Project>
