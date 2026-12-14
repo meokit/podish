@@ -20,6 +20,7 @@ internal sealed class NativeWindowDirectory : SafeHandleZeroOrMinusOneIsInvalid
     internal void Set(long id, int field, int value) => fk_windows_field(this, id, field, 1, value);
     internal bool Eligible(long id, bool writable, long coverage) => fk_windows_eligible(this, id, writable ? 1 : 0, coverage) != 0;
     internal long Active(long start, long id, int op) => fk_windows_active(this, start, id, op);
+    internal bool ReserveLeases(int count) => fk_windows_reserve_leases(this, (nuint)count) != 0;
     internal long AddLease(long page, long window) => fk_windows_lease_add(this, page, window);
     internal bool RemoveLease(long token, out long page, out long window) => fk_windows_lease_remove(this, token, out page, out window) != 0;
     internal int PageCount => checked((int)fk_windows_page_count(this));
@@ -73,6 +74,7 @@ internal sealed class NativeWindowDirectory : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(NativeKernel.Library)] private static extern nuint fk_windows_active_count(NativeWindowDirectory state);
     [DllImport(NativeKernel.Library)] private static extern long fk_windows_active(NativeWindowDirectory state, long start, long id, int op);
     [DllImport(NativeKernel.Library)] private static extern unsafe nuint fk_windows_active_snapshot(NativeWindowDirectory state, int trim, Pair* output, nuint capacity);
+    [DllImport(NativeKernel.Library)] private static extern int fk_windows_reserve_leases(NativeWindowDirectory state, nuint count);
     [DllImport(NativeKernel.Library)] private static extern long fk_windows_lease_add(NativeWindowDirectory state, long page, long window);
     [DllImport(NativeKernel.Library)] private static extern int fk_windows_lease_remove(NativeWindowDirectory state, long token, out long page, out long window);
     [DllImport(NativeKernel.Library)] private static extern unsafe nuint fk_windows_lease_snapshot(NativeWindowDirectory state, Pair* output, nuint capacity);

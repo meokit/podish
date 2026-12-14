@@ -239,7 +239,9 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         if (runCount <= 0)
             return 0;
 
-#if !FIBER_NATIVE_KERNEL
+#if FIBER_NATIVE_KERNEL
+        if (!_nativeWindows.ReserveLeases(runCount)) return 0;
+#else
         _leases.EnsureCapacity(_leases.Count + runCount);
         _guestPageRefs.EnsureCapacity(_guestPageRefs.Count + runCount);
 #endif

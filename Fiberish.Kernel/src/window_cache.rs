@@ -14,7 +14,7 @@ pub struct Windows {
     next_lease: i64,
     active: BTreeMap<i64, i64>,
     windows: HashMap<i64, Window>,
-    leases: BTreeMap<i64, (i64, i64)>,
+    leases: HashMap<i64, (i64, i64)>,
     pages: HashMap<i64, i32>,
     locks: HashMap<i64, LockedPage>,
 }
@@ -31,7 +31,7 @@ pub extern "C" fn fk_windows_new() -> *mut Windows {
         next_lease: 1,
         active: BTreeMap::new(),
         windows: HashMap::new(),
-        leases: BTreeMap::new(),
+        leases: HashMap::new(),
         pages: HashMap::new(),
         locks: HashMap::new(),
     }))
@@ -176,6 +176,14 @@ pub unsafe extern "C" fn fk_windows_active_snapshot(
         }
     }
     count
+}
+/// Reserve a batch before publishing host-backed leases.
+/// # Safety
+/// State must be live and exclusively accessed under the host window gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_windows_reserve_leases(w: *mut Windows, count: usize) -> i32 {
+    let w = unsafe { &mut *w };
+    i32::from(w.leases.try_reserve(count).is_ok() && w.pages.try_reserve(count).is_ok())
 }
 /// # Safety
 /// State must be live and exclusively accessed under the host window gate.
