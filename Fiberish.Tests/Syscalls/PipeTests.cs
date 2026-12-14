@@ -591,20 +591,14 @@ public class PipeTests
         Assert.False(pending.IsCompleted);
 
         Assert.Equal(1, inode.ReadToHost(env.Task, rFile, new byte[1], 0));
-        for (var i = 0; i < 3; i++)
-        {
-            env.DrainEvents();
-            await Task.Delay(1);
-        }
+        // A wake can enqueue another continuation. Run this fixture's scheduler
+        // to quiescence before testing whether the writer re-armed its wait.
+        env.DrainEventsUntilIdle();
 
         Assert.False(pending.IsCompleted);
 
         Assert.Equal(PipeInode.PipeBuf - 1, inode.ReadToHost(env.Task, rFile, new byte[PipeInode.PipeBuf - 1], 0));
-        for (var i = 0; i < 5 && !pending.IsCompleted; i++)
-        {
-            env.DrainEvents();
-            await Task.Delay(1);
-        }
+        env.DrainEventsUntilIdle();
 
         Assert.True(pending.IsCompleted);
         Assert.Equal(AwaitResult.Completed, await pending);
@@ -678,6 +672,12 @@ public class PipeTests
             _ = (bool)DrainEventsMethod.Invoke(Scheduler, null)!;
         }
 
+
+        public void DrainEventsUntilIdle()
+        {
+            Assert.NotNull(Scheduler);
+            while ((bool)DrainEventsMethod.Invoke(Scheduler, null)!) { }
+        }
 
         public void MapUserPage(uint addr)
         {
