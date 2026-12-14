@@ -108,14 +108,16 @@ struct Reservation {
     ticket: u64,
     generation: u64,
     ready: bool,
+    area: u64,
+    anon: u64,
+    index: u32,
 }
 #[derive(Default)]
 pub(super) struct Pending {
     sequence: u64,
     pages: HashMap<u64, Reservation>,
 }
-#[no_mangle]
-pub extern "C" fn fk_vm_zero_reserve(index: &Index, page: u64) -> u64 {
+fn reserve_zero(index: &Index, page: u64, area: u64, anon: u64, page_index: u32) -> u64 {
     let mut pending = index.pending.lock().unwrap();
     if pending.pages.contains_key(&page) {
         return 0;
@@ -130,9 +132,47 @@ pub extern "C" fn fk_vm_zero_reserve(index: &Index, page: u64) -> u64 {
             ticket,
             generation: fk_vm_generation(index),
             ready: false,
+            area,
+            anon,
+            index: page_index,
         },
     );
     ticket
+}
+#[no_mangle]
+pub extern "C" fn fk_vm_zero_reserve(index: &Index, page: u64) -> u64 {
+    reserve_zero(index, page, 0, 0, 0)
+}
+#[no_mangle]
+pub extern "C" fn fk_vm_zero_reserve_identity(
+    index: &Index,
+    page: u64,
+    area: u64,
+    anon: u64,
+    page_index: u32,
+) -> u64 {
+    reserve_zero(index, page, area, anon, page_index)
+}
+#[no_mangle]
+pub extern "C" fn fk_vm_zero_matches(
+    index: &Index,
+    page: u64,
+    ticket: u64,
+    area: u64,
+    anon: u64,
+    page_index: u32,
+) -> i32 {
+    let pending = index.pending.lock().unwrap();
+    let Some(r) = pending.pages.get(&page) else {
+        return 0;
+    };
+    i32::from(
+        r.ticket == ticket
+            && r.area == area
+            && (r.anon == 0 || r.anon == anon)
+            && r.index == page_index
+            && r.generation == fk_vm_generation(index),
+    )
 }
 #[no_mangle]
 pub extern "C" fn fk_vm_zero_ticket(index: &Index, page: u64) -> u64 {
@@ -263,6 +303,21 @@ mod tests {
         assert_eq!(finish(FAULT, 1, 4, -1), SKIP);
         assert_eq!(finish(PREPARE, 1, RESTART, -1), RESTART);
     }
+    #[test]
+    fn demand_zero_ticket_validates_area_anon_index_and_generation() {
+        let index = Index::default();
+        let ticket = fk_vm_zero_reserve_identity(&index, 4096, 11, 22, 3);
+        assert_eq!(fk_vm_zero_matches(&index, 4096, ticket, 11, 22, 3), 1);
+        assert_eq!(fk_vm_zero_matches(&index, 4096, ticket, 12, 22, 3), 0);
+        assert_eq!(fk_vm_zero_matches(&index, 4096, ticket, 11, 23, 3), 0);
+        assert_eq!(fk_vm_zero_matches(&index, 4096, ticket, 11, 22, 4), 0);
+        index.generation.fetch_add(1, Ordering::Release);
+        assert_eq!(fk_vm_zero_matches(&index, 4096, ticket, 11, 22, 3), 0);
+        assert_eq!(fk_vm_zero_transition(&index, 4096, ticket, 2), 1);
+        let wildcard = fk_vm_zero_reserve_identity(&index, 4096, 11, 0, 3);
+        assert_eq!(fk_vm_zero_matches(&index, 4096, wildcard, 11, 99, 3), 1);
+    }
+
     #[test]
     fn delayed_cancel_cannot_consume_a_new_reservation() {
         let index = Index::default();

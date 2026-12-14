@@ -293,10 +293,15 @@ public partial class VMAManager
 #endif
         // A protection edit can restore the original flags on the very
         // same VmArea. Never publish a reservation from before that edit.
+#if FIBER_NATIVE_KERNEL
+        if (reservation.Matches(vma, index) && CanPrepareDemandZeroPage(vma, page, out _) &&
+            reservation.TryTake(out handle))
+#else
         if (ReferenceEquals(reservation.Area, vma) &&
             (reservation.Anon == null || ReferenceEquals(reservation.Anon, vma.VmAnonVma)) &&
             reservation.Index == index && CanPrepareDemandZeroPage(vma, page, out _) &&
             reservation.TryTake(out handle))
+#endif
             return true;
 
         reservation.Discard();
@@ -334,7 +339,8 @@ public partial class VMAManager
         internal bool Reserve(NativeVmaIndex owner)
         {
             _owner = owner;
-            _ticket = NativeVmaIndex.fk_vm_zero_reserve(owner, page);
+            _ticket = NativeVmaIndex.fk_vm_zero_reserve_identity(owner, page,
+                NativeParallelFaultIdentity.Get(Area), NativeParallelFaultIdentity.Get(Anon), Index);
             if (_ticket == 0) return false;
             try
             {
@@ -347,6 +353,10 @@ public partial class VMAManager
                 throw;
             }
         }
+        internal bool Matches(VmArea current, uint pageIndex) =>
+            NativeVmaIndex.fk_vm_zero_matches(_owner, page, _ticket,
+                NativeParallelFaultIdentity.Get(current),
+                Anon == null ? 0 : NativeParallelFaultIdentity.Get(current.VmAnonVma), pageIndex) != 0;
 #endif
         internal VmArea Area { get; } = area;
         internal AnonVma? Anon { get; } = anon;

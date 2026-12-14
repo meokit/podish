@@ -51,6 +51,8 @@ internal sealed class NativeVmaIndex : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(NativeKernel.Library)] internal static extern unsafe nuint fk_vm_merge_ranges(VMAManager.NativeRange* data, nuint length);
     internal enum ZeroTransition { Publish, Take, Discard }
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_zero_reserve(NativeVmaIndex index, ulong page);
+    [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_zero_reserve_identity(NativeVmaIndex index, ulong page, ulong area, ulong anon, uint pageIndex);
+    [DllImport(NativeKernel.Library)] internal static extern int fk_vm_zero_matches(NativeVmaIndex index, ulong page, ulong ticket, ulong area, ulong anon, uint pageIndex);
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_zero_ticket(NativeVmaIndex index, ulong page);
     [DllImport(NativeKernel.Library)] internal static extern int fk_vm_zero_transition(NativeVmaIndex index,
         ulong page, ulong ticket, ZeroTransition action);
