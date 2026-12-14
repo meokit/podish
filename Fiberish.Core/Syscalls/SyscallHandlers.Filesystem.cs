@@ -2957,6 +2957,13 @@ LocResolvedUtimens64:
 #endif
         {
             if (targetMount == null) return -(int)Errno.EINVAL;
+#if FIBER_NATIVE_KERNEL
+            var privileged = engine.Owner is FiberTask task && task.Process.HasEffectiveCapabilityOrRoot(Process.CapabilitySysAdmin);
+            var remountError = NativeMountPath.Remount(flags, targetMount.Flags, targetMount.SB is FuseSuperBlock,
+                targetMount.SB is LayerSuperBlock, privileged, out var remountFlags);
+            if (remountError != 0) return remountError;
+            targetMount.Flags = remountFlags;
+#else
             if (targetMount.SB is FuseSuperBlock)
             {
                 if (engine.Owner is not FiberTask task || !task.Process.HasEffectiveCapabilityOrRoot(Process.CapabilitySysAdmin))
@@ -2969,6 +2976,7 @@ LocResolvedUtimens64:
             var remountSet = flags & MountFlagMask;
             var remountClear = ~flags & MountFlagMask;
             targetMount.Flags = ApplyMountFlagUpdate(targetMount.Flags, remountSet, remountClear);
+#endif
             RefreshMountOptions(targetMount);
             _mountNamespace.NotifyChanged();
 
@@ -2998,6 +3006,12 @@ LocResolvedUtimens64:
 
             var srcDentry = srcLoc.Dentry;
             var srcMount = srcLoc.Mount!;
+#if FIBER_NATIVE_KERNEL
+            var privileged = engine.Owner is FiberTask task && task.Process.HasEffectiveCapabilityOrRoot(Process.CapabilitySysAdmin);
+            var bindError = NativeMountPath.Bind(flags, srcMount.Flags, srcMount.SB is FuseSuperBlock,
+                targetMount.SB is FuseSuperBlock, privileged, out var bindFlags);
+            if (bindError != 0) return bindError;
+#else
             if (srcMount.SB is FuseSuperBlock || targetMount.SB is FuseSuperBlock)
             {
                 if (engine.Owner is not FiberTask task || !task.Process.HasEffectiveCapabilityOrRoot(Process.CapabilitySysAdmin))
@@ -3005,12 +3019,17 @@ LocResolvedUtimens64:
                 if (srcMount.SB is FuseSuperBlock)
                     flags |= srcMount.Flags & (LinuxConstants.MS_RDONLY | LinuxConstants.MS_NODEV | LinuxConstants.MS_NOSUID | LinuxConstants.MS_NOEXEC);
             }
+#endif
 
             // Create a bind mount - clone the source mount with the specific dentry as root
             var bindMount = srcMount.Clone(srcDentry);
             bindMount.Source = sourceText;
             bindMount.FsType = "none"; // bind mounts show as "none" in /proc/mounts
+#if FIBER_NATIVE_KERNEL
+            bindMount.Flags = bindFlags;
+#else
             bindMount.Flags = (flags & MountFlagMask) | (srcMount.Flags & MountFlagMask);
+#endif
             bindMount.Options = BuildMountOptions(bindMount.Flags);
 
             var attachRc = AttachDetachedMount(bindMount, targetLoc);

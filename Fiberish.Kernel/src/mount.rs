@@ -281,6 +281,20 @@ mod tests {
             fk_mount_path_drop(path);
         }
     }
+
+    #[test]
+    fn remount_and_bind_preserve_restrictions() {
+        unsafe {
+            let mut result = 0;
+            assert_eq!(fk_mount_remount_plan(0, 0, 1, 0, 0, &mut result), -1);
+            assert_eq!(fk_mount_remount_plan(0, 1, 0, 1, 1, &mut result), -30);
+            assert_eq!(fk_mount_remount_plan(1, 0x100, 1, 0, 1, &mut result), 0);
+            assert_eq!(result, 0x107);
+            assert_eq!(fk_mount_bind_plan(1, 4, 1, 0, 0, &mut result), -1);
+            assert_eq!(fk_mount_bind_plan(1, 4, 1, 0, 1, &mut result), 0);
+            assert_eq!(result, 5);
+        }
+    }
     #[test]
     fn identity_duplicates_and_reinsertion() {
         let mut i = MountIndex::default();
