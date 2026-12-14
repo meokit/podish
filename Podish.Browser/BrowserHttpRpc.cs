@@ -137,14 +137,14 @@ internal static class BrowserHttpRpc
         {
             var remaining = ComputeRemainingTimeout(started, timeoutMs);
             if (remaining == 0) return BrowserSabInterop.HttpRpcResultTimeout;
-            var reason = await new BrowserSchedulerHostBridge.HttpRpcWait(task, remaining);
+            var reason = await new BrowserSchedulerHostBridge.HostIoWait(task, remaining);
             if (reason == WakeReason.Signal) return -(int)Errno.ERESTARTSYS;
             if (reason == WakeReason.Timer) return BrowserSabInterop.HttpRpcResultTimeout;
         }
         if (requestId <= 0) return requestId == 0 ? BrowserSabInterop.HttpRpcResultNetworkError : requestId;
 
         var lease = new RequestLease(requestId, destination);
-        using var request = BrowserSchedulerHostBridge.TrackHttpRequest(task, lease);
+        using var request = BrowserSchedulerHostBridge.TrackHostIoRequest(task, lease);
         var bytesRead = 0;
         while (bytesRead < destination.Length)
         {
@@ -156,7 +156,7 @@ internal static class BrowserHttpRpc
             {
                 var remaining = ComputeRemainingTimeout(startedAt, timeoutMs);
                 if (remaining == 0) return BrowserSabInterop.HttpRpcResultTimeout;
-                var reason = await new BrowserSchedulerHostBridge.HttpRpcWait(task, remaining);
+                var reason = await new BrowserSchedulerHostBridge.HostIoWait(task, remaining);
                 if (reason == WakeReason.Signal) return -(int)Errno.ERESTARTSYS;
                 if (reason == WakeReason.Timer) return BrowserSabInterop.HttpRpcResultTimeout;
             }

@@ -27,7 +27,7 @@ public static class BrowserSchedulerHostBridge
     private static bool _nativeWaitTimeout;
     private static Func<LoopbackNetNamespace, Func<bool>>? _tunnelFactory;
     private static Func<bool>? _tunnelService;
-    private static readonly HashSet<HttpWaitRegistration> HttpWaiters = [];
+    private static readonly HashSet<HostIoWaitRegistration> HostIoWaiters = [];
 
     public static bool IsConfigured
     {
@@ -295,7 +295,7 @@ public static class BrowserSchedulerHostBridge
             irqOutputDrained = _irqOutputDrained;
             // Preserve a completion IRQ until a waiter exists, as in the old
             // runnable-path HTTP poll. Timer/wake bits belong to the idle path.
-            irqHttpRpc = HttpWaiters.Count != 0 ? _irqHttpRpc : 0;
+            irqHttpRpc = HostIoWaiters.Count != 0 ? _irqHttpRpc : 0;
             irqSchedulerWake = observeSchedulerWake ? _irqSchedulerWake : 0;
             irqTunnel = _tunnelService != null ? _irqTunnel : 0;
         }
@@ -311,25 +311,25 @@ public static class BrowserSchedulerHostBridge
         return (flags & irqSchedulerWake) != 0;
     }
 
-    private static void WakeHttpWaiters()
+    internal static void WakeHostIoWaiters()
     {
-        HttpWaitRegistration[] waiters;
+        HostIoWaitRegistration[] waiters;
         lock (Sync)
-            waiters = [.. HttpWaiters];
+            waiters = [.. HostIoWaiters];
         foreach (var waiter in waiters)
             waiter.Operation.TryComplete(WakeReason.IO);
     }
 
-    public static IDisposable TrackHttpRequest(FiberTask task, IDisposable request)
+    public static IDisposable TrackHostIoRequest(FiberTask task, IDisposable request)
     {
         if (task.TryEnterAsyncOperation(null, out var operation) && operation != null &&
             operation.TryAddRegistration(TaskAsyncRegistration.From(request)))
-            return new HttpRequestRegistration(operation);
+            return new HostIoRequestRegistration(operation);
         request.Dispose();
         throw new OperationCanceledException();
     }
 
-    public readonly struct HttpRpcWait(FiberTask task, int timeoutMs)
+    public readonly struct HostIoWait(FiberTask task, int timeoutMs)
     {
         public Awaiter GetAwaiter() => new(task, timeoutMs);
 
@@ -345,9 +345,9 @@ public static class BrowserSchedulerHostBridge
                     return;
 
                 operation.TryInitialize(continuation);
-                var waiter = new HttpWaitRegistration(operation);
+                var waiter = new HostIoWaitRegistration(operation);
                 lock (Sync)
-                    HttpWaiters.Add(waiter);
+                    HostIoWaiters.Add(waiter);
 
                 if (!operation.TryAddRegistration(waiter)) return;
                 if (timeoutMs >= 0)
@@ -358,12 +358,12 @@ public static class BrowserSchedulerHostBridge
         }
     }
 
-    private sealed class HttpRequestRegistration(TaskAsyncOperationHandle operation) : IDisposable
+    private sealed class HostIoRequestRegistration(TaskAsyncOperationHandle operation) : IDisposable
     {
         public void Dispose() => operation.TryCompleteWithoutScheduling();
     }
 
-    private sealed class HttpWaitRegistration(TaskAsyncOperationHandle operation) : ITaskAsyncRegistration
+    private sealed class HostIoWaitRegistration(TaskAsyncOperationHandle operation) : ITaskAsyncRegistration
     {
         public TaskAsyncOperationHandle Operation => operation;
         public bool IsActive => operation.IsActive;
@@ -372,7 +372,7 @@ public static class BrowserSchedulerHostBridge
         public void Dispose()
         {
             lock (Sync)
-                HttpWaiters.Remove(this);
+                HostIoWaiters.Remove(this);
         }
     }
 
@@ -389,7 +389,7 @@ public static class BrowserSchedulerHostBridge
             return false;
 
         if ((flags & irqHttpRpc) != 0)
-            WakeHttpWaiters();
+            WakeHostIoWaiters();
 
         // Taking a SAB IRQ clears a coalesced bit, not a packet count.
         // If a bounded batch was exhausted, arrange another scheduler turn
