@@ -12,10 +12,32 @@ internal sealed class AdaptivePageBindingIndex
     internal const int PagesPerBlock = 64;
     private readonly NativePageIndex _index = new();
     private readonly List<MappedPageBinding> _bindings = [];
-    internal NativePageIndex Directory => _index;
-    internal int Count => _index.Stat(0);
-    internal (int SparseCount, int SparseCapacity, int DenseCount, int DenseBlocks, int DenseCapacity) StorageStats =>
-        (_index.Stat(1), _index.Stat(2), _index.Stat(3), _index.Stat(4), _index.Stat(5));
+    // A single per-directory gate protects every Rust borrow and its matching
+    // CLR root access. Never retain a borrow across a visitor or driver call.
+    private readonly Lock _gate = new();
+    internal NativePageIndex.Install Check(ulong page, MappedPageBinding binding, bool replace)
+    {
+        var live = binding.HostPage.Ptr;
+        using var guard = _gate.EnterScope();
+        var sameRuntime = !_index.Get(page, out var slot) ||
+            ReferenceEquals(_bindings[slot].HostPage.Owner, binding.HostPage.Owner);
+        return _index.Check(page, binding, live, sameRuntime, replace);
+    }
+    internal NativePageIndex.Visit Plan(ulong start, ulong value, bool release, out NativePageIndex.Scan scan)
+    {
+        using var guard = _gate.EnterScope();
+        return _index.Plan(start, value, release, out scan);
+    }
+    internal ulong[] Collect(NativePageIndex.Scan scan)
+    {
+        using var guard = _gate.EnterScope();
+        return _index.Collect(scan);
+    }
+    internal int Count { get { lock (_gate) return _index.Stat(0); } }
+    internal (int SparseCount, int SparseCapacity, int DenseCount, int DenseBlocks, int DenseCapacity) StorageStats
+    {
+        get { lock (_gate) return (_index.Stat(1), _index.Stat(2), _index.Stat(3), _index.Stat(4), _index.Stat(5)); }
+    }
 
     private void PrepareSlot()
     {
@@ -23,14 +45,16 @@ internal sealed class AdaptivePageBindingIndex
         var capacity = checked(_bindings.Count + 1);
         _bindings.EnsureCapacity(capacity);
     }
-    internal void PrepareAdd(ulong page) { PrepareSlot(); _index.Prepare(page); }
+    internal void PrepareAdd(ulong page) { lock (_gate) { PrepareSlot(); _index.Prepare(page); } }
     internal bool TryGetValue(ulong page, out MappedPageBinding value)
     {
+        using var guard = _gate.EnterScope();
         if (_index.Get(page, out var slot)) { value = _bindings[slot]; return true; }
         value = default; return false;
     }
     internal bool TryAdd(ulong page, MappedPageBinding value, bool allowPromotion = true)
     {
+        using var guard = _gate.EnterScope();
         var slot = _index.Slot;
         if (slot == _bindings.Count) _bindings.EnsureCapacity(checked(slot + 1));
         if (!_index.Add(page, value, allowPromotion)) return false;
@@ -40,24 +64,29 @@ internal sealed class AdaptivePageBindingIndex
     }
     internal bool Remove(ulong page, out MappedPageBinding value, bool allowDemotion = true)
     {
+        using var guard = _gate.EnterScope();
         if (!_index.Remove(page, allowDemotion, out var slot)) { value = default; return false; }
         value = _bindings[slot]; _bindings[slot] = default; return true;
     }
-    internal void DemoteRangeBoundary(ulong page) => _index.Boundary(page);
+    internal void DemoteRangeBoundary(ulong page) { lock (_gate) _index.Boundary(page); }
     internal void EnsureCapacityFrom(AdaptivePageBindingIndex source)
     {
+        if (ReferenceEquals(source, this)) throw new ArgumentException("Cannot clone a page index into itself.");
+        var first = (nuint)_index.DangerousGetHandle() < (nuint)source._index.DangerousGetHandle();
+        using var lower = (first ? _gate : source._gate).EnterScope();
+        using var upper = (first ? source._gate : _gate).EnterScope();
         _index.CloneReserve(source._index);
-        _bindings.EnsureCapacity(source.Count);
+        _bindings.EnsureCapacity(source._index.Stat(0));
     }
-    internal void CompleteCloneReservation() => _index.CloneDone();
+    internal void CompleteCloneReservation() { lock (_gate) _index.CloneDone(); }
     internal IEnumerable<(ulong Page, MappedPageBinding Binding)> Entries()
     {
         foreach (var page in Snapshot())
             if (TryGetValue(page, out var binding)) yield return (page, binding);
     }
-    internal ulong[] Snapshot() => _index.Snapshot();
-    internal int CountInRange(ulong start, ulong end) => _index.CountRange(start, end);
-    internal int[] CountByArea(IReadOnlyList<VmArea> areas) => _index.CountAreas(areas);
+    internal ulong[] Snapshot() { lock (_gate) return _index.Snapshot(); }
+    internal int CountInRange(ulong start, ulong end) { lock (_gate) return _index.CountRange(start, end); }
+    internal int[] CountByArea(IReadOnlyList<VmArea> areas) { lock (_gate) return _index.CountAreas(areas); }
 
 }
 
@@ -95,8 +124,8 @@ internal sealed class NativePageIndex : SafeHandleZeroOrMinusOneIsInvalid
     internal int Slot => checked((int)fk_page_index_slot(this));
     internal bool Add(ulong page, MappedPageBinding binding, bool promote) =>
         fk_page_index_bind(this, page, new Identity(binding), promote ? 1 : 0) != 0;
-    internal Install Check(ulong page, MappedPageBinding binding, bool sameRuntime, bool replace) =>
-        fk_page_index_install(this, page, new Identity(binding), binding.HostPage.Ptr, sameRuntime ? 1 : 0, replace ? 1 : 0);
+    internal Install Check(ulong page, MappedPageBinding binding, nint live, bool sameRuntime, bool replace) =>
+        fk_page_index_install(this, page, new Identity(binding), live, sameRuntime ? 1 : 0, replace ? 1 : 0);
     internal Visit Plan(ulong start, ulong value, bool release, out Scan scan) =>
         fk_page_index_scan(this, start, value, release ? 1 : 0, out scan);
     internal unsafe ulong[] Collect(Scan scan)
@@ -117,7 +146,9 @@ internal sealed class NativePageIndex : SafeHandleZeroOrMinusOneIsInvalid
     internal unsafe ulong[] Snapshot()
     {
         var result = new ulong[Stat(0)];
-        fixed (ulong* data = result) fk_page_index_snapshot(this, data, (nuint)result.Length);
+        fixed (ulong* data = result)
+            if (fk_page_index_snapshot(this, data, (nuint)result.Length) != (nuint)result.Length)
+                throw new InvalidOperationException("Page index changed during snapshot.");
         return result;
     }
     protected override bool ReleaseHandle() { fk_page_index_drop(handle); return true; }

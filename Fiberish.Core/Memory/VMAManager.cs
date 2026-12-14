@@ -42,9 +42,7 @@ public partial class VMAManager
     private readonly VmaList _vmas = new();
 #if !FIBER_NATIVE_KERNEL
     private int _futexKeyRefCount = 1;
-#endif
     private VmArea? _lastFaultVma;
-#if !FIBER_NATIVE_KERNEL
     private long _codeCacheSequence;
 #endif
 #if !FIBER_NATIVE_KERNEL
@@ -62,7 +60,11 @@ public partial class VMAManager
     public GuestAddressSpaceLayout? Layout { get; set; }
     internal ProcessAddressSpaceHandle? AddressSpaceHandle { get; private set; }
     internal MemoryRuntimeContext MemoryContext { get; }
+#if FIBER_NATIVE_KERNEL
+    internal IReadOnlyCollection<Engine> RegisteredEngines => ProcessAddressSpaceSync.SnapshotRegisteredEngines(this);
+#else
     internal HashSet<Engine> RegisteredEngines { get; } = new(ReferenceEqualityComparer.Instance);
+#endif
 #if FIBER_I386_SMP
     // Restore prefaults executable pages before the engine has a task owner.
     internal bool CheckpointI386SmpPrefault { get; set; }
@@ -91,7 +93,11 @@ public partial class VMAManager
 
 #endif
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
+#if FIBER_NATIVE_KERNEL
+    internal ulong TbWriteProtectSequence => _coherence.WriteProtectSequence;
+#else
     internal ulong TbWriteProtectSequence { get; private set; }
+#endif
 #endif
 
     public IReadOnlyList<VmArea> VMAs => _vmas;
@@ -202,11 +208,7 @@ public partial class VMAManager
     internal void MarkTbWp(ulong pageStart)
     {
 #if FIBER_NATIVE_KERNEL
-#if FIBER_AARCH64_SMP || FIBER_I386_SMP
-        if (_coherence.Mark(pageStart)) ++TbWriteProtectSequence;
-#else
         _coherence.Mark(pageStart);
-#endif
 #elif FIBER_AARCH64_SMP || FIBER_I386_SMP
         if (_tbWpPages.Add(pageStart & LinuxConstants.PageMask64)) ++TbWriteProtectSequence;
 #else
@@ -217,11 +219,7 @@ public partial class VMAManager
     internal void UnmarkTbWp(ulong pageStart)
     {
 #if FIBER_NATIVE_KERNEL
-#if FIBER_AARCH64_SMP || FIBER_I386_SMP
-        if (_coherence.Unmark(pageStart)) ++TbWriteProtectSequence;
-#else
         _coherence.Unmark(pageStart);
-#endif
 #elif FIBER_AARCH64_SMP || FIBER_I386_SMP
         if (_tbWpPages.Remove(pageStart & LinuxConstants.PageMask64)) ++TbWriteProtectSequence;
 #else
@@ -246,11 +244,7 @@ public partial class VMAManager
         if (endExclusive <= start) return;
 
 #if FIBER_NATIVE_KERNEL
-#if FIBER_AARCH64_SMP || FIBER_I386_SMP
-        if (_coherence.ClearProtected(start, endExclusive)) ++TbWriteProtectSequence;
-#else
         _coherence.ClearProtected(start, endExclusive);
-#endif
 #elif FIBER_AARCH64_SMP || FIBER_I386_SMP
         if (_tbWpPages.RemoveWhere(page => page >= start && page < endExclusive) != 0)
             ++TbWriteProtectSequence;
@@ -778,6 +772,9 @@ public partial class VMAManager
 
     public VmArea? FindVmArea(ulong addr)
     {
+#if FIBER_NATIVE_KERNEL
+        return FindVmAreaWithoutCaching(addr);
+#else
         var cached = _lastFaultVma;
         if (cached != null && addr >= cached.Start && addr < cached.End)
             return cached;
@@ -785,6 +782,7 @@ public partial class VMAManager
         var found = FindVmAreaWithoutCaching(addr);
         if (found != null) _lastFaultVma = found;
         return found;
+#endif
     }
 
     private VmArea? FindVmAreaWithoutCaching(ulong addr)
@@ -2780,7 +2778,9 @@ public partial class VMAManager
             vma.FileMapping?.Release();
         }
 
+#if !FIBER_NATIVE_KERNEL
         _lastFaultVma = null;
+#endif
         foreach (var vma in _vmas)
             TrackMappedInodeOnVmaRemoved(vma);
 
@@ -4210,7 +4210,7 @@ public partial class VMAManager
         if (slot < 0) return null;
         var area = _vmas[slot];
         ResetVmAreaAttachmentsForSplit(area);
-        return _lastFaultVma = area;
+        return area;
 #else
         var pageStart = addr & LinuxConstants.PageMask64;
         for (var i = 0; i < _vmas.Count; i++)

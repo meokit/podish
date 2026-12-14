@@ -264,6 +264,7 @@ fn plan_edit(
 #[derive(Default)]
 pub struct Index {
     heap: Mutex<layout::Heap>,
+    last_lookup: std::sync::atomic::AtomicUsize,
     refs: [backing::Count; 2],
     pins: Mutex<pin::Pins>,
     future: AtomicU64,
@@ -338,8 +339,18 @@ pub extern "C" fn fk_vm_first_after(index: &Index, address: u64) -> i32 {
 #[no_mangle]
 pub extern "C" fn fk_vm_find(index: &Index, address: u64) -> i32 {
     let entries = index.entries.read().unwrap();
+    // This is a hint, never an attachment. Verify against the current index
+    // while the read guard is live, even when an edit reused the same slot.
+    let cached = index.last_lookup.load(Ordering::Relaxed);
+    if entries
+        .get(cached)
+        .is_some_and(|a| a.start() <= address && address < a.end())
+    {
+        return cached as i32;
+    }
     let i = entries.partition_point(|area| area.end() <= address);
     if i < entries.len() && entries[i].start() <= address {
+        index.last_lookup.store(i, Ordering::Relaxed);
         i as i32
     } else {
         -1

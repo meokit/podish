@@ -109,8 +109,7 @@ public sealed class ProcessPageManager
 #if FIBER_NATIVE_KERNEL
     internal NativePageIndex.Install CheckBinding(ulong page, MappedPageBinding binding, bool replace)
     {
-        var sameRuntime = !_pages.TryGetValue(page, out var old) || ReferenceEquals(old.HostPage.Owner, binding.HostPage.Owner);
-        return _pages.Directory.Check(page, binding, sameRuntime, replace);
+        return _pages.Check(page, binding, replace);
     }
 #endif
 
@@ -194,7 +193,7 @@ public sealed class ProcessPageManager
     public void ReleaseRange(ulong addr, ulong length, bool preserveOwnerBinding = false)
     {
 #if FIBER_NATIVE_KERNEL
-        var mode = _pages.Directory.Plan(addr, length, true, out var scan);
+        var mode = _pages.Plan(addr, length, true, out var scan);
         if (mode == NativePageIndex.Visit.Empty) return;
         var (start, end) = (scan.Start, scan.End);
         if (mode == NativePageIndex.Visit.Linear)
@@ -203,7 +202,7 @@ public sealed class ProcessPageManager
                 ReleaseCore(page, preserveOwnerBinding, allowDemotion: false);
         }
         else
-            foreach (var page in _pages.Directory.Collect(scan))
+            foreach (var page in _pages.Collect(scan))
                 ReleaseCore(page, preserveOwnerBinding, allowDemotion: false);
 #else
         if (length == 0 || _pages.Count == 0) return;
@@ -236,7 +235,7 @@ public sealed class ProcessPageManager
     internal void VisitMappedPages(ulong start, ulong end, Action<ulong, MappedPageBinding> visitor)
     {
 #if FIBER_NATIVE_KERNEL
-        var mode = _pages.Directory.Plan(start, end, false, out var scan);
+        var mode = _pages.Plan(start, end, false, out var scan);
         if (mode == NativePageIndex.Visit.Empty) return;
         if (mode == NativePageIndex.Visit.Linear)
         {
@@ -244,7 +243,7 @@ public sealed class ProcessPageManager
                 if (_pages.TryGetValue(page, out var binding)) visitor(page, binding);
         }
         else
-            foreach (var page in _pages.Directory.Collect(scan))
+            foreach (var page in _pages.Collect(scan))
                 if (_pages.TryGetValue(page, out var binding)) visitor(page, binding);
 #else
         if (start >= end || _pages.Count == 0) return;

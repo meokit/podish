@@ -10,6 +10,34 @@ public class AdaptivePageBindingIndexTests
 {
     private const ulong Page = LinuxConstants.PageSize;
     private const ulong Chunk = AdaptivePageBindingIndex.PagesPerBlock * Page;
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void ParallelPromotionAndRemovalPublishCompleteSnapshots()
+    {
+        var index = new AdaptivePageBindingIndex();
+        Parallel.For(1, 17, block =>
+        {
+            var start = (ulong)block * Chunk;
+            for (ulong i = 0; i < 64; i++)
+                Assert.True(index.TryAdd(start + i * Page, default));
+            for (ulong i = 0; i < 64; i += 2)
+            {
+                Assert.True(index.Remove(start + i * Page, out _));
+                Assert.True(index.TryGetValue(start + (i + 1) * Page, out _));
+                if (i % 16 != 0) continue;
+                var snapshot = index.Snapshot();
+                Assert.DoesNotContain(0UL, snapshot);
+                Assert.Equal(snapshot.Length, snapshot.Distinct().Count());
+            }
+        });
+        var expected = from block in Enumerable.Range(1, 16)
+                       from slot in Enumerable.Range(0, 32)
+                       select (ulong)block * Chunk + (ulong)(slot * 2 + 1) * Page;
+        Assert.Equal(512, index.Count);
+        Assert.Equal(expected, index.Snapshot().Order());
+    }
+#endif
+
 
     [Fact]
     public void CountsSplitBlocksAndSparseBindingsAcrossHolesInAddressOrder()

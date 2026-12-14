@@ -1,6 +1,9 @@
 using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.VFS;
+#if FIBER_NATIVE_KERNEL
+using System.Runtime.CompilerServices;
+#endif
 
 namespace Fiberish.Memory;
 
@@ -8,7 +11,7 @@ internal static class ProcessAddressSpaceSync
 {
     private static readonly Lock AddressSpaceRegistryLock = new();
 #if FIBER_NATIVE_KERNEL
-    private static readonly NativeAddressSpaceRegistry AddressSpaceRegistry = new();
+    private static readonly ConditionalWeakTable<VMAManager, NativeAddressSpaceRegistry> AddressSpaceRegistries = new();
 #endif
     [ThreadStatic] private static Stack<EngineSnapshotBuffer>? SnapshotBufferPool;
 
@@ -65,12 +68,24 @@ internal static class ProcessAddressSpaceSync
         lock (AddressSpaceRegistryLock)
         {
 #if FIBER_NATIVE_KERNEL
-            if (!AddressSpaceRegistry.Register(engine, addressSpace)) return;
+            if (ReferenceEquals(engine.RegisteredAddressSpace, addressSpace)) return;
+            var newRegistry = AddressSpaceRegistries.GetValue(addressSpace, static _ => new NativeAddressSpaceRegistry());
+            var added = newRegistry.Register(engine);
+            try
+            {
+                if (engine.RegisteredAddressSpace is { } previous && AddressSpaceRegistries.TryGetValue(previous, out var oldRegistry))
+                    oldRegistry.Unregister(engine);
+            }
+            catch
+            {
+                if (added) newRegistry.Unregister(engine);
+                throw;
+            }
 #else
             if (ReferenceEquals(engine.RegisteredAddressSpace, addressSpace)) return;
-#endif
             engine.RegisteredAddressSpace?.RegisteredEngines.Remove(engine);
             addressSpace.RegisteredEngines.Add(engine);
+#endif
             engine.RegisteredAddressSpace = addressSpace;
         }
     }
@@ -84,9 +99,10 @@ internal static class ProcessAddressSpaceSync
             var current = engine.RegisteredAddressSpace ?? addressSpace;
             current.CaptureDirtySharedPages(engine);
 #if FIBER_NATIVE_KERNEL
-            AddressSpaceRegistry.Unregister(engine);
-#endif
+            if (AddressSpaceRegistries.TryGetValue(current, out var registry)) registry.Unregister(engine);
+#else
             current.RegisteredEngines.Remove(engine);
+#endif
             engine.RegisteredAddressSpace = null;
         }
     }
@@ -117,6 +133,9 @@ internal static class ProcessAddressSpaceSync
 
         lock (AddressSpaceRegistryLock)
         {
+#if FIBER_NATIVE_KERNEL
+            if (AddressSpaceRegistries.TryGetValue(addressSpace, out var registry)) registry.Fill(engines, seenStates);
+#else
             foreach (var engine in addressSpace.RegisteredEngines)
             {
                 var state = engine.State;
@@ -124,23 +143,40 @@ internal static class ProcessAddressSpaceSync
                 if (!seenStates.Add(state)) continue;
                 engines.Add(engine);
             }
+#endif
         }
     }
 
-    private static long GetMinSeenSequence(VMAManager addressSpace)
+#if FIBER_NATIVE_KERNEL
+    internal static IReadOnlyCollection<Engine> SnapshotRegisteredEngines(VMAManager addressSpace)
     {
-        var min = long.MaxValue;
         lock (AddressSpaceRegistryLock)
         {
+            if (!AddressSpaceRegistries.TryGetValue(addressSpace, out var registry)) return Array.Empty<Engine>();
+            var engines = new List<Engine>();
+            registry.Fill(engines);
+            return engines;
+        }
+    }
+#endif
+
+    private static long GetMinSeenSequence(VMAManager addressSpace)
+    {
+        lock (AddressSpaceRegistryLock)
+        {
+#if FIBER_NATIVE_KERNEL
+            return AddressSpaceRegistries.TryGetValue(addressSpace, out var registry) ? registry.MinSeen() : long.MaxValue;
+#else
+            var min = long.MaxValue;
             foreach (var engine in addressSpace.RegisteredEngines)
             {
                 if (engine.State == IntPtr.Zero) continue;
                 if (engine.AddressSpaceCodeCacheSequenceSeen < min)
                     min = engine.AddressSpaceCodeCacheSequenceSeen;
             }
+            return min;
+#endif
         }
-
-        return min;
     }
 
     private static ulong AlignLengthToPage(ulong len)

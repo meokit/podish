@@ -18,6 +18,7 @@ struct State {
 }
 pub struct Coherence {
     sequence: AtomicI64,
+    wp_sequence: std::sync::atomic::AtomicU64,
     state: Mutex<State>,
 }
 fn merge(mut ranges: Vec<Range>) -> Vec<Range> {
@@ -54,6 +55,7 @@ pub unsafe extern "C" fn fk_vm_merge_ranges(data: *mut Range, len: usize) -> usi
 pub extern "C" fn fk_coherence_new() -> *mut Coherence {
     Box::into_raw(Box::new(Coherence {
         sequence: AtomicI64::new(0),
+        wp_sequence: std::sync::atomic::AtomicU64::new(0),
         state: Mutex::new(State::default()),
     }))
 }
@@ -143,23 +145,39 @@ pub unsafe extern "C" fn fk_coherence_prune(c: *const Coherence, min: i64) {
 /// The state must remain live throughout the call.
 #[no_mangle]
 pub unsafe extern "C" fn fk_coherence_wp(c: *const Coherence, page: u64, op: i32) -> i32 {
-    let mut state = unsafe { &*c }.state.lock().unwrap();
+    let c = unsafe { &*c };
+    let mut state = c.state.lock().unwrap();
     let page = page & !4095;
-    i32::from(match op {
-        0 => state.write_protected.contains(&page),
+    let changed = match op {
+        0 => return i32::from(state.write_protected.contains(&page)),
         1 => state.write_protected.insert(page),
         2 => state.write_protected.remove(&page),
         _ => false,
-    })
+    };
+    if changed {
+        c.wp_sequence.fetch_add(1, Ordering::SeqCst);
+    }
+    i32::from(changed)
 }
 /// # Safety
 /// The state must remain live throughout the call.
 #[no_mangle]
 pub unsafe extern "C" fn fk_coherence_wp_clear(c: *const Coherence, start: u64, end: u64) -> i32 {
-    let mut state = unsafe { &*c }.state.lock().unwrap();
+    let c = unsafe { &*c };
+    let mut state = c.state.lock().unwrap();
     let old = state.write_protected.len();
     state.write_protected.retain(|p| *p < start || *p >= end);
-    i32::from(old != state.write_protected.len())
+    let changed = old != state.write_protected.len();
+    if changed {
+        c.wp_sequence.fetch_add(1, Ordering::SeqCst);
+    }
+    i32::from(changed)
+}
+/// # Safety
+/// The state must remain live throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_coherence_wp_sequence(c: *const Coherence) -> u64 {
+    unsafe { &*c }.wp_sequence.load(Ordering::SeqCst)
 }
 /// # Safety
 /// The state and output must be live; output has capacity u64 entries.
@@ -408,9 +426,105 @@ pub unsafe extern "C" fn fk_engine_admission_needs(
     i32::from(unsafe { &*state }.0.load(Ordering::SeqCst) < current)
 }
 
+/// Per-MM engine membership and observed invalidation sequences. Managed
+/// engine roots are kept by an ephemeron keyed by their VM object.
+#[derive(Default)]
+pub struct EngineSet(std::collections::BTreeMap<u64, (i64, bool)>);
+#[no_mangle]
+pub extern "C" fn fk_engine_set_new() -> *mut EngineSet {
+    Box::into_raw(Box::new(EngineSet::default()))
+}
+/// # Safety
+/// Set must be live and not used after this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_engine_set_drop(set: *mut EngineSet) {
+    if !set.is_null() {
+        drop(unsafe { Box::from_raw(set) });
+    }
+}
+/// # Safety
+/// Set must be live and exclusively accessed under registry gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_engine_set_add(set: *mut EngineSet, id: u64, seen: i64) -> i32 {
+    use std::collections::btree_map::Entry;
+    match unsafe { &mut *set }.0.entry(id) {
+        Entry::Occupied(_) => 0,
+        Entry::Vacant(e) => {
+            e.insert((seen, true));
+            1
+        }
+    }
+}
+/// # Safety
+/// Set must be live and exclusively accessed under registry gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_engine_set_remove(set: *mut EngineSet, id: u64) -> i32 {
+    i32::from(unsafe { &mut *set }.0.remove(&id).is_some())
+}
+/// # Safety
+/// Set must be live and exclusively accessed under registry gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_engine_set_refresh(
+    set: *mut EngineSet,
+    id: u64,
+    seen: i64,
+    alive: i32,
+) {
+    if let Some(entry) = unsafe { &mut *set }.0.get_mut(&id) {
+        *entry = (seen, alive != 0);
+    }
+}
+/// # Safety
+/// Set must be live and exclusively accessed under registry gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_engine_set_min(set: *const EngineSet) -> i64 {
+    unsafe { &*set }
+        .0
+        .values()
+        .filter(|(_, active)| *active)
+        .map(|(seen, _)| *seen)
+        .min()
+        .unwrap_or(i64::MAX)
+}
+/// # Safety
+/// Set and output must be live; output has at least capacity IDs.
+#[no_mangle]
+pub unsafe extern "C" fn fk_engine_set_snapshot(
+    set: *const EngineSet,
+    output: *mut u64,
+    capacity: usize,
+) -> usize {
+    let set = unsafe { &*set };
+    if capacity >= set.0.len() {
+        for (i, id) in set.0.keys().enumerate() {
+            unsafe { *output.add(i) = *id };
+        }
+    }
+    set.0.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn engine_set_min_ignores_disposed_and_preserves_membership() {
+        unsafe {
+            let set = fk_engine_set_new();
+            assert_eq!(fk_engine_set_add(set, 2, 8), 1);
+            assert_eq!(fk_engine_set_add(set, 1, 3), 1);
+            assert_eq!(fk_engine_set_add(set, 1, 9), 0);
+            assert_eq!(fk_engine_set_min(set), 3);
+            fk_engine_set_refresh(set, 1, 3, 0);
+            assert_eq!(fk_engine_set_min(set), 8);
+            let mut ids = [0u64; 2];
+            assert_eq!(fk_engine_set_snapshot(set, ids.as_mut_ptr(), 2), 2);
+            assert_eq!(ids, [1, 2]);
+            assert_eq!(fk_engine_set_remove(set, 2), 1);
+            assert_eq!(fk_engine_set_min(set), i64::MAX);
+            fk_engine_set_drop(set);
+        }
+    }
+
     #[test]
     fn engine_admission_uses_seen_sequence() {
         unsafe {
@@ -526,10 +640,13 @@ mod tests {
                 }
             );
             assert_eq!(fk_coherence_remap_snapshot(c, std::ptr::null_mut(), 0), 0);
+            assert_eq!(fk_coherence_wp_sequence(c), 0);
             assert_eq!(fk_coherence_wp(c, 4097, 1), 1);
             assert_eq!(fk_coherence_wp(c, 4096, 1), 0);
             assert_eq!(fk_coherence_wp_clear(c, 0, 4096), 0);
+            assert_eq!(fk_coherence_wp_sequence(c), 1);
             assert_eq!(fk_coherence_wp_clear(c, 4096, 8192), 1);
+            assert_eq!(fk_coherence_wp_sequence(c), 2);
             fk_coherence_drop(c);
         }
     }

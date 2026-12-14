@@ -15,6 +15,7 @@ internal sealed class NativeCoherence : SafeHandleZeroOrMinusOneIsInvalid
     internal static bool RolesChanged(MapFlags flags, Protection oldPerms, Protection newPerms) => fk_coherence_roles_changed((uint)flags, (uint)oldPerms, (uint)newPerms) != 0;
     internal NativeCoherence() : base(true) => SetHandle(fk_coherence_new());
     internal long Sequence => fk_coherence_sequence(this);
+    internal ulong WriteProtectSequence => fk_coherence_wp_sequence(this);
     internal long Bump() => fk_coherence_bump(this);
     internal void Record(long sequence, ulong start, ulong length) => fk_coherence_record(this, sequence, start, length);
     internal void Prune(long sequence) => fk_coherence_prune(this, sequence);
@@ -82,6 +83,7 @@ internal sealed class NativeCoherence : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(NativeKernel.Library)] private static extern int fk_coherence_roles_changed(uint flags, uint oldPerms, uint newPerms);
     [DllImport(NativeKernel.Library)] private static extern nint fk_coherence_new();
     [DllImport(NativeKernel.Library)] private static extern void fk_coherence_drop(nint c);
+    [DllImport(NativeKernel.Library)] private static extern ulong fk_coherence_wp_sequence(NativeCoherence c);
     [DllImport(NativeKernel.Library)] private static extern long fk_coherence_sequence(NativeCoherence c);
     [DllImport(NativeKernel.Library)] private static extern long fk_coherence_bump(NativeCoherence c);
     [DllImport(NativeKernel.Library)] private static extern void fk_coherence_record(NativeCoherence c, long seq, ulong start, ulong length);

@@ -114,7 +114,6 @@ public partial class VMAManager
             if (!plan.Commit(_vmas.Index)) return -(int)Errno.EAGAIN;
             committed = true;
             _vmas.ReplaceRoots(first, originals.Length, roots);
-            _lastFaultVma = null;
             reset = summary.Reset != 0;
             if (kind == EditKind.Remap)
             {
