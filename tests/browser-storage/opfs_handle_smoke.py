@@ -37,7 +37,10 @@ def main():
         (root / "test-worker.mjs").write_text("""
 import {openDataVolume, closeDataVolume, dataVolumeImports, sqliteIo} from './podish-data-volume.mjs';
 import {PAYLOAD_COMPLETION_BYTES, PayloadState} from './podish-opfs-payload-protocol.mjs';
+import {attachInterruptController, IRQ_HTTP_RPC} from './interrupt-controller.mjs';
 const memory = new WebAssembly.Memory({initial: 2, maximum: 24, shared: true});
+const sharedHostControl = {buffer: memory.buffer, byteOffset: 64, byteLength: 20};
+const irq = attachInterruptController(sharedHostControl);
 const largeOffset = memory.buffer.byteLength + 16;
 const largeLength = 1024 * 1024 + 19;
 const io = dataVolumeImports(() => new Uint8Array(memory.buffer));
@@ -45,6 +48,8 @@ const WorkerType = Worker;
 let rejectNextRead = false;
 let timeoutState = null;
 let completionState;
+let holdQueued = false;
+let held;
 globalThis.Worker = class extends WorkerType {
     postMessage(message) {
         if (message.op === 'init') {
@@ -64,6 +69,15 @@ globalThis.Worker = class extends WorkerType {
                 return;
             }
         }
+        if (message.op === 'readQueued') {
+            if (message.mailbox.byteLength !== PAYLOAD_COMPLETION_BYTES + message.length ||
+                message.mailbox === memory.buffer || 'backing' in message || 'byteOffset' in message)
+                throw Error('Queued read retained a Wasm span');
+            if (holdQueued) {
+                held = new Int32Array(message.mailbox, 0, 1);
+                return;
+            }
+        }
         super.postMessage(message);
     }
 };
@@ -72,7 +86,7 @@ let token;
 onmessage = async ({data}) => {
     try {
         const heap = new Uint8Array(memory.buffer);
-        if (data === 'open') token = await openDataVolume('smoke');
+        if (data === 'open') token = await openDataVolume('smoke', true, sharedHostControl);
         if (data === 'write') {
             heap.set([1, 2, 3, 4, 5], 4);
             if (io.payloadOpen(token, '42', 4) !== 0) throw Error('open failed');
@@ -118,7 +132,53 @@ onmessage = async ({data}) => {
                 eof[0] !== payloadByte(largeLength - 2) || eof[1] !== payloadByte(largeLength - 1) ||
                 !eof.subarray(2).every(byte => byte === 9)) throw Error('short read modified untaken bytes');
         }
-        if (data === 'close') closeDataVolume(token);
+        if (data === 'queued') {
+            irq.consume();
+            if (io.payloadReadBegin(token, 1, '42', 8192, 5) !== 0) throw Error('submission failed');
+            memory.grow(1);
+            if (!irq.waitSync(IRQ_HTTP_RPC, 5000)) throw Error('no read completion IRQ');
+            const dest = new Uint8Array(memory.buffer, heap.byteLength, 5);
+            dest.fill(9);
+            if (io.payloadReadPoll(token, 1, heap.byteLength, 5) !== 3 || dest.join(',') !== '3,4,5,9,9' ||
+                io.payloadReadPoll(token, 1, heap.byteLength, 5) !== -5) throw Error('short read across growth');
+            if (io.payloadReadBegin(token, 1, '42', 8195, 1) !== 0 ||
+                io.payloadReadBegin(token, 2, '99', 0, 1) !== 0 ||
+                io.payloadReadBegin(token, 3, '159', 0, 5) !== 0 ||
+                io.payloadDelete(token, '159') !== 0) throw Error('ordered submission failed');
+            // Delete must run after the cold open and read, even across awaits.
+            if (io.payloadReadPoll(token, 3, 20, 5) !== 5 || heap.slice(20,25).join(',') !== '1,2,3,4,5' ||
+                io.payloadReadPoll(token, 2, 20, 1) !== -2 ||
+                io.payloadReadPoll(token, 1, 20, 1) !== 0) throw Error('queued completion ordering');
+            if (io.payloadReadBegin(token, 1, '42', 0, 4097) !== -5 ||
+                io.payloadReadBegin(token, 1, '../42', 0, 4) !== -5) throw Error('invalid submission');
+            holdQueued = true;
+            for (let id = 1; id <= 16; id++)
+                if (io.payloadReadBegin(token, id, '42', 0, 4096) !== 0) throw Error('queue filled early');
+            if (io.payloadReadBegin(token, 17, '42', 0, 1) !== -11 ||
+                io.payloadReadBegin(token, 16, '42', 0, 1) !== -5 ||
+                io.payloadReadPoll(token, 16, 0, 4096) !== -11) throw Error('queued bounds or pending state');
+            Atomics.store(held, 0, PayloadState.Active);
+            io.payloadReadCancel(token, 16);
+            if (Atomics.load(held, 0) !== PayloadState.Cancelled ||
+                io.payloadReadPoll(token, 16, 0, 4096) !== -5) throw Error('active cancel failed');
+            holdQueued = false;
+            if (io.payloadReadBegin(token, 16, '42', 8190, 5) !== 0) throw Error('id reuse failed');
+            Atomics.store(held, 0, PayloadState.Complete); // stale completion on retired storage
+            if (io.payloadFlush(token, '42') !== 0 || io.payloadReadPoll(token, 16, 20, 5) !== 5)
+                throw Error('stale completion observed');
+            const now = performance.now.bind(performance);
+            Object.defineProperty(performance, 'now', {configurable: true, value: () => now() + 31000});
+            try {
+                if (io.payloadReadPoll(token, 1, 0, 4096) !== -5) throw Error('queued read did not time out');
+            } finally { delete performance.now; }
+            holdQueued = true;
+            if (io.payloadReadBegin(token, 1, '42', 0, 5) !== 0) throw Error('timeout retained slot');
+        }
+        if (data === 'close') {
+            closeDataVolume(token);
+            if (held && (Atomics.load(held, 0) !== PayloadState.Cancelled ||
+                io.payloadReadPoll(token, 1, 0, 5) !== -5)) throw Error('volume close retained queued reads');
+        }
         if (data === 'timeout-before-claim' || data === 'timeout-after-claim') {
             timeoutState = data === 'timeout-before-claim' ? PayloadState.Pending : PayloadState.Active;
             const now = performance.now.bind(performance);
@@ -169,6 +229,7 @@ onmessage = async ({data}) => {
                     }
                     require(result);
                     require(await cmd(b,'read'));
+                    require(await cmd(b,'queued'));
                     require(await cmd(b,'close'));
                     b.terminate();
                     const c = worker();
@@ -187,7 +248,7 @@ onmessage = async ({data}) => {
                         if (fatal.type !== 'worker-fatal' || !fatal.error.includes('active Wasm buffer'))
                             throw Error('A claimed buffer escaped a timed-out import');
                     } finally { d.terminate(); }
-                    return 'PASS: OPFS lease, direct Wasm I/O across growth, and safe timeout handling';
+                    return 'PASS: OPFS lease, direct and queued I/O across growth, IRQ, ordering, cancellation and timeouts';
                 }""")
                 print(result)
                 browser.close()

@@ -1,5 +1,5 @@
 import {waitForSharedStatus} from './interrupt-controller.mjs';
-import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_RESULT_OFFSET, PayloadState} from './podish-opfs-payload-protocol.mjs';
+import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_READ_BYTES, PAYLOAD_READ_LIMIT, PAYLOAD_RESULT_OFFSET, PayloadState} from './podish-opfs-payload-protocol.mjs';
 
 // Only the dedicated emulator worker opens an exclusive volume lease. SQLite
 // metadata handles live here; a child worker manages the asynchronous acquisition
@@ -8,6 +8,7 @@ const volumes = new Map();
 const staging = new Map();
 let nextToken = 1;
 const EIO = -5;
+const EAGAIN = -11;
 const ENOSPC = -28;
 const metadataNames = ['metadata.sqlite3', 'metadata.sqlite3-wal', 'metadata.sqlite3-shm', 'metadata.sqlite3-journal'];
 const payloadTimeoutMs = 30000;
@@ -16,7 +17,7 @@ function errno(error) {
     return error?.name === 'QuotaExceededError' ? ENOSPC : EIO;
 }
 
-async function openPayloadPool(volumeId) {
+async function openPayloadPool(volumeId, sharedHostControl) {
     const mailbox = new SharedArrayBuffer(PAYLOAD_COMPLETION_BYTES);
     const worker = new Worker(new URL('./podish-opfs-payload-worker.mjs', import.meta.url), {type: 'module'});
     try {
@@ -27,11 +28,23 @@ async function openPayloadPool(volumeId) {
             };
             worker.onerror = reject;
             // WebKit rejects cloning the directory handle to a nested worker.
-            worker.postMessage({op: 'init', volumeId, mailbox});
+            worker.postMessage({op: 'init', volumeId, mailbox, sharedHostControl});
         });
     } catch (error) { worker.terminate(); throw error; }
-    return {worker, state: new Int32Array(mailbox, 0, 1),
+    return {worker, reads: new Map(), state: new Int32Array(mailbox, 0, 1),
         result: new Float64Array(mailbox, PAYLOAD_RESULT_OFFSET, 1), poisoned: false};
+}
+
+function cancelRead(pool, id) {
+    const read = pool?.reads.get(id);
+    if (!read) return;
+    // Even an active read can only write into this detached request's SAB.
+    Atomics.store(read.state, 0, PayloadState.Cancelled);
+    pool.reads.delete(id);
+}
+
+function cancelReads(pool) {
+    for (const id of pool.reads.keys()) cancelRead(pool, id);
 }
 
 function payloadCall(pool, message) {
@@ -47,6 +60,7 @@ function payloadCall(pool, message) {
     }
     if (status === PayloadState.Pending) {
         pool.poisoned = true;
+        cancelReads(pool);
         pool.worker.terminate();
         return EIO;
     }
@@ -66,7 +80,7 @@ function payloadCall(pool, message) {
     return status === PayloadState.Complete ? pool.result[0] : EIO;
 }
 
-export async function openDataVolume(id, create = true) {
+export async function openDataVolume(id, create = true, sharedHostControl = null) {
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id))
         throw new Error('Invalid data volume ID');
     if (!navigator.storage?.getDirectory)
@@ -92,7 +106,7 @@ export async function openDataVolume(id, create = true) {
                 throw new Error('Expected an initialized data volume.');
         }
         await directory.getDirectoryHandle('live', {create: true});
-        pool = await openPayloadPool(id);
+        pool = await openPayloadPool(id, sharedHostControl);
         const token = nextToken++;
         volumes.set(token, {lease, metadata, pool});
         return token;
@@ -188,6 +202,7 @@ export function closeDataVolume(token) {
     const volume = volumes.get(token);
     if (!volume) return;
     volumes.delete(token);
+    cancelReads(volume.pool);
     let failure;
     try {
         if (payloadCall(volume.pool, {op: 'closeAll'}) < 0)
@@ -278,6 +293,49 @@ export function dataVolumeImports(getHeap) {
             return payload(token, ino, op, {offset, length, backing: bytes.buffer, byteOffset: bytes.byteOffset});
         } catch (error) { return errno(error); }
     }
+    function payloadReadBegin(token, id, ino, offset, length) {
+        const pool = volumes.get(token)?.pool;
+        if (!pool || pool.poisoned || !Number.isInteger(id) || id <= 0 || pool.reads.has(id) ||
+            typeof ino !== 'string' || !/^[0-9]+$/.test(ino) ||
+            !Number.isInteger(length) || length < 1 || length > PAYLOAD_READ_BYTES ||
+            !Number.isSafeInteger(offset) || offset < 0 || offset > Number.MAX_SAFE_INTEGER - length) return EIO;
+        if (pool.reads.size >= PAYLOAD_READ_LIMIT) return EAGAIN;
+        try {
+            // Fresh Pending mailbox per submission. An old completion can
+            // never alias a reused id. No heap view is retained or sent.
+            const mailbox = new SharedArrayBuffer(PAYLOAD_COMPLETION_BYTES + length);
+            const state = new Int32Array(mailbox, 0, 1);
+            pool.reads.set(id, {state, length, deadline: performance.now() + payloadTimeoutMs});
+            pool.worker.postMessage({op: 'readQueued', name: ino + '.bin', offset, length, mailbox});
+            return 0;
+        } catch (error) {
+            cancelRead(pool, id);
+            return errno(error);
+        }
+    }
+    function payloadReadPoll(token, id, ptr, length) {
+        const pool = volumes.get(token)?.pool;
+        const read = pool?.reads.get(id);
+        if (!read) return EIO;
+        if (length !== read.length) {
+            cancelRead(pool, id);
+            return EIO;
+        }
+        if (Atomics.load(read.state, 0) !== PayloadState.Complete) {
+            if (performance.now() < read.deadline) return EAGAIN;
+            cancelRead(pool, id);
+            return EIO;
+        }
+        pool.reads.delete(id);
+        const mailbox = read.state.buffer;
+        const result = new Float64Array(mailbox, PAYLOAD_RESULT_OFFSET, 1)[0];
+        if (!Number.isInteger(result) || result > length || result === EAGAIN) return EIO;
+        if (result <= 0) return result;
+        try {
+            transferBuffer(ptr, result).set(new Uint8Array(mailbox, PAYLOAD_COMPLETION_BYTES, result));
+            return result;
+        } catch (error) { return errno(error); }
+    }
     return {
         dataVolumeLength: token => operation(token, access => access.getSize()),
         dataVolumeRead: (token, offset, pointer, length) => transfer(token, offset, pointer, length, 'read'),
@@ -291,6 +349,9 @@ export function dataVolumeImports(getHeap) {
         payloadTruncate: (token, ino, offset) => payload(token, ino, 'truncate', {offset}),
         payloadFlush: (token, ino) => payload(token, ino, 'flush'),
         payloadRead: (token, ino, offset, pointer, length) => payloadTransfer(token, ino, offset, pointer, length, 'read'),
+        payloadReadBegin,
+        payloadReadPoll,
+        payloadReadCancel: (token, id) => cancelRead(volumes.get(token)?.pool, id),
         payloadWrite: (token, ino, offset, pointer, length) => payloadTransfer(token, ino, offset, pointer, length, 'write'),
     };
 }

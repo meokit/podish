@@ -614,7 +614,7 @@ async function invoke(method, args) {
         const [volumeId, quota, name, stagingName] = args;
         if (!Number.isSafeInteger(quota) || quota < 0)
             throw new Error('Invalid data volume quota');
-        const destination = await openDataVolume(volumeId, false);
+        const destination = await openDataVolume(volumeId, false, sharedHostControl);
         let source;
         try {
             source = await openVolumeUpload(stagingName);
@@ -627,7 +627,7 @@ async function invoke(method, args) {
     if (method === 'ExportPersistentDataVolume') {
         const [volumeId, gzip = false] = args;
         if (typeof gzip !== 'boolean') throw new Error('Invalid archive compression flag');
-        const source = await openDataVolume(volumeId, false);
+        const source = await openDataVolume(volumeId, false, sharedHostControl);
         let archive;
         try {
             archive = await createVolumeExport(gzip);
@@ -651,7 +651,7 @@ async function invoke(method, args) {
             throw new Error('Persistent shell image must be served from the same origin');
         if (!Number.isSafeInteger(quotaBytes) || quotaBytes < 0)
             throw new Error('Invalid data volume quota');
-        const token = await openDataVolume(volumeId);
+        const token = await openDataVolume(volumeId, true, sharedHostControl);
         try {
             const result = await browserExports.StartPersistentStoredImageShell(imageUrl, token, quotaBytes, rows, cols);
             if (!JSON.parse(result).ok) closeDataVolume(token);
@@ -672,7 +672,7 @@ async function invoke(method, args) {
         if (hardware && !await prepareAndroidGpuDisplay())
             throw new Error('Android WebGPU display initialization failed');
         if (config.dataVolumeId != null) {
-            const token = await openDataVolume(config.dataVolumeId);
+            const token = await openDataVolume(config.dataVolumeId, true, sharedHostControl);
             try {
                 const start = hardware ? browserExports.StartPersistentAndroidDeviceWithWebGpu
                     : browserExports.StartPersistentAndroidDevice;

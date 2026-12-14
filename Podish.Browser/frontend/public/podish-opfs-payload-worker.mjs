@@ -1,11 +1,10 @@
-// The emulator worker runs synchronous VFS calls. OPFS handle acquisition and
-// directory deletion are asynchronous, so a dedicated child worker owns the
-// bounded pool and communicates through a control-only synchronous mailbox.
-import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_RESULT_OFFSET, PayloadState} from './podish-opfs-payload-protocol.mjs';
+// Synchronous operations and queued reads share one ordered OPFS handle pool.
+import {attachInterruptController, IRQ_HTTP_RPC} from './interrupt-controller.mjs';
+import {PAYLOAD_COMPLETION_BYTES, PAYLOAD_READ_BYTES, PAYLOAD_RESULT_OFFSET, PayloadState} from './podish-opfs-payload-protocol.mjs';
 
 const maxHandles = 48;
 const handles = new Map();
-let directory, state, result;
+let directory, control, irq;
 
 function errno(error) {
     if (error?.name === 'NotFoundError') return -2;
@@ -44,7 +43,7 @@ async function exists(name) {
     catch (error) { if (error.name === 'NotFoundError') return false; throw error; }
 }
 
-async function operation({op, name, offset, length, mode, backing, byteOffset}) {
+async function operation({op, name, offset, length, mode, backing, byteOffset}, state) {
     if (op === 'closeAll') {
         let rc = 0;
         for (const key of [...handles.keys()]) {
@@ -65,14 +64,19 @@ async function operation({op, name, offset, length, mode, backing, byteOffset}) 
         if (mode === 2 || mode === 5) access.truncate(0);
         return 0;
     }
+    if (op === 'readQueued') {
+        op = 'read';
+        backing = state.buffer;
+        byteOffset = PAYLOAD_COMPLETION_BYTES;
+    }
     if (op === 'read' || op === 'write') {
         if (!(backing instanceof SharedArrayBuffer) || !Number.isSafeInteger(byteOffset) ||
             !Number.isSafeInteger(length) || byteOffset < 0 || length <= 0 ||
             byteOffset > backing.byteLength - length || !Number.isSafeInteger(offset) ||
             offset < 0 || offset > Number.MAX_SAFE_INTEGER - length) return -5;
         const access = await getHandle(name);
-        // Claim after handle acquisition and immediately before touching the
-        // pinned Wasm bytes. A cancelled request can never enter this call.
+        // Claim after handle acquisition. Only synchronous transfers touch
+        // pinned Wasm bytes. A queued read always targets its own mailbox.
         if (Atomics.compareExchange(state, 0, PayloadState.Pending, PayloadState.Active) !== PayloadState.Pending)
             return -5;
         const bytes = new Uint8Array(backing, byteOffset, length);
@@ -87,32 +91,46 @@ async function operation({op, name, offset, length, mode, backing, byteOffset}) 
     }
 }
 
-self.onmessage = async ({data}) => {
+async function dispatch(data) {
     if (data.op === 'init') {
         try {
             if (typeof data.volumeId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(data.volumeId))
                 throw new Error('Invalid data volume ID');
-            if (state || !(data.mailbox instanceof SharedArrayBuffer) || data.mailbox.byteLength !== PAYLOAD_COMPLETION_BYTES)
+            if (control || !(data.mailbox instanceof SharedArrayBuffer) || data.mailbox.byteLength !== PAYLOAD_COMPLETION_BYTES)
                 throw new Error('Invalid OPFS completion mailbox');
+            if (data.sharedHostControl) irq = attachInterruptController(data.sharedHostControl);
             const storage = await navigator.storage.getDirectory();
             const parent = await storage.getDirectoryHandle('podish-data-volumes-v1');
             const volume = await parent.getDirectoryHandle(data.volumeId);
             directory = await volume.getDirectoryHandle('live');
-            state = new Int32Array(data.mailbox, 0, 1);
-            result = new Float64Array(data.mailbox, PAYLOAD_RESULT_OFFSET, 1);
+            control = new Int32Array(data.mailbox, 0, 1);
             self.postMessage({ready: true});
         } catch (error) {
             self.postMessage({ready: false, error: String(error)});
         }
         return;
     }
-    if (!state || Atomics.load(state, 0) !== PayloadState.Pending) return;
-    try { result[0] = await operation(data); }
+    if (!control) return;
+    const queued = data.op === 'readQueued';
+    if (queued && (!(data.mailbox instanceof SharedArrayBuffer) ||
+        !Number.isInteger(data.length) || data.length < 1 || data.length > PAYLOAD_READ_BYTES ||
+        data.mailbox.byteLength !== PAYLOAD_COMPLETION_BYTES + data.length)) return;
+    const state = queued ? new Int32Array(data.mailbox, 0, 1) : control;
+    if (Atomics.load(state, 0) !== PayloadState.Pending) return;
+    const result = new Float64Array(state.buffer, PAYLOAD_RESULT_OFFSET, 1);
+    try { result[0] = await operation(data, state); }
     catch (error) { result[0] = errno(error); }
-    finally {
-        const current = Atomics.load(state, 0);
-        if (current === PayloadState.Pending || current === PayloadState.Active)
-            Atomics.compareExchange(state, 0, current, PayloadState.Complete);
-        Atomics.notify(state, 0);
+    const current = Atomics.load(state, 0);
+    if ((current === PayloadState.Pending || current === PayloadState.Active) &&
+        Atomics.compareExchange(state, 0, current, PayloadState.Complete) === current) {
+        if (queued) irq?.signal(IRQ_HTTP_RPC);
+        else Atomics.notify(state, 0);
     }
+}
+
+// An await in getHandle/delete yields to the next message. Keep later calls
+// (including closeAll) behind it even when the owner no longer waits.
+let tail = Promise.resolve();
+self.onmessage = ({data}) => {
+    tail = tail.then(() => dispatch(data));
 };
