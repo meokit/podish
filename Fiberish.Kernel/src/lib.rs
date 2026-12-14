@@ -36,3 +36,4 @@ mod task;
 mod timer;
 mod vcpu;
 mod vma;
+mod window_cache;

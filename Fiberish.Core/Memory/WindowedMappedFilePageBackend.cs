@@ -9,18 +9,32 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
 {
     internal static Func<nint, long, bool>? FlushOverrideForTests { get; set; }
 
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeWindowDirectory _nativeWindows = new();
+    private NativeActiveWindows? _nativeActiveWindows;
+    private NativeActiveWindows _activeWindowIdsByStart => _nativeActiveWindows ??= new(_nativeWindows);
+#else
     private readonly Dictionary<long, long> _activeWindowIdsByStart = [];
+#endif
     private SafeFileHandle? _cachedReadHandle;
     private SafeFileHandle? _cachedReadWriteHandle;
+#if !FIBER_NATIVE_KERNEL
     private readonly Dictionary<long, int> _guestPageRefs = [];
     private readonly Dictionary<long, PageLease> _leases = [];
+#endif
+#if !FIBER_NATIVE_KERNEL
     private readonly Dictionary<long, (long WindowId, nint Ptr, int Refs)> _lockedFilePages = [];
+#endif
     private readonly HostMemoryLockTracker _osLocks = new();
     private readonly Lock _lock = new();
     private readonly Dictionary<long, Window> _windowsById = [];
+#if !FIBER_NATIVE_KERNEL
     private long _nextLeaseToken = 1;
     private long _nextWindowId = 1;
+#endif
     private string _path = path;
+    // Borrowed only while _lock is held during page acquisition.
+    private SafeFileHandle? _acquisitionHandle;
 
     public void UpdatePath(string path)
     {
@@ -58,6 +72,10 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
 
     public int TryAcquirePageLeases(long startFilePageIndex, int maxPageCount, long fileSize, bool writable,
         Span<IntPtr> pointers, Span<long> releaseTokens)
+        => TryAcquirePageLeases(startFilePageIndex, maxPageCount, fileSize, writable, pointers, releaseTokens, null);
+
+    internal int TryAcquirePageLeases(long startFilePageIndex, int maxPageCount, long fileSize, bool writable,
+        Span<IntPtr> pointers, Span<long> releaseTokens, SafeFileHandle? source)
     {
         if (maxPageCount <= 0 || pointers.Length < maxPageCount || releaseTokens.Length < maxPageCount)
             return 0;
@@ -70,6 +88,11 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         {
             lock (_lock)
             {
+                var retained = false;
+                try
+                {
+                    source?.DangerousAddRef(ref retained);
+                    _acquisitionHandle = source;
                 while (acquiredCount < maxPageCount)
                 {
                     var runCount = TryAcquirePageLeaseRunLocked(
@@ -84,6 +107,12 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
                         break;
 
                     acquiredCount += runCount;
+                }
+                }
+                finally
+                {
+                    _acquisitionHandle = null;
+                    if (retained) source!.DangerousRelease();
                 }
             }
         }
@@ -149,6 +178,10 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
 
     private int GetMaxLeaseRunPageCountLocked(long pageStart, long offsetInWindow, int maxPageCount, long fileSize)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeWindowDirectory.RunCount(pageStart, offsetInWindow, maxPageCount, fileSize,
+            geometry.AllocationGranularity, geometry.SupportsDirectMappedTailPage);
+#else
         if (maxPageCount <= 0)
             return 0;
 
@@ -173,6 +206,7 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
             return 0;
 
         return (int)Math.Min((long)maxPageCount, Math.Min(pagesByFile, pagesByWindow));
+#endif
     }
 
     private bool TryAcquireRunFromActiveWindowLocked(long windowId, bool writable, long requiredCoverage,
@@ -180,13 +214,20 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
     {
         windowPtr = 0;
 
+#if FIBER_NATIVE_KERNEL
+        if (!_nativeWindows.Eligible(windowId, writable, requiredCoverage)) return false;
+#endif
         ref var window = ref GetWindowRef(windowId);
+#if FIBER_NATIVE_KERNEL
+        if (Unsafe.IsNullRef(ref window)) return false;
+#else
         if (Unsafe.IsNullRef(ref window) || window.Retired)
             return false;
         if (window.Length < requiredCoverage)
             return false;
         if (writable && window.AccessMode != WindowAccessMode.ReadWrite)
             return false;
+#endif
 
         windowPtr = window.Ptr;
         return true;
@@ -198,14 +239,18 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         if (runCount <= 0)
             return 0;
 
+#if !FIBER_NATIVE_KERNEL
         _leases.EnsureCapacity(_leases.Count + runCount);
         _guestPageRefs.EnsureCapacity(_guestPageRefs.Count + runCount);
+#endif
 
         ref var window = ref GetWindowRef(windowId);
         if (Unsafe.IsNullRef(ref window) || window.Retired)
             return 0;
 
+#if !FIBER_NATIVE_KERNEL
         window.RefCount += runCount;
+#endif
         var basePtr = windowPtr + (nint)offsetInWindow;
         for (var i = 0; i < runCount; i++)
         {
@@ -256,7 +301,9 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
             return false;
 
         var window = created.Value;
+#if !FIBER_NATIVE_KERNEL
         window.RefCount = 1;
+#endif
         _activeWindowIdsByStart[windowStart] = window.Id;
         _windowsById.Add(window.Id, window);
         IncrementGuestPageRefLocked(filePageIndex);
@@ -274,11 +321,19 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         List<SafeFileHandle>? disposeHandles = null;
         lock (_lock)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!_nativeWindows.RemoveLease(releaseToken, out _, out var windowId))
+#else
             if (!_leases.Remove(releaseToken, out var lease))
+#endif
                 return;
 
+#if FIBER_NATIVE_KERNEL
+            ReleaseWindowLeaseLocked(windowId, ref disposeNow);
+#else
             DecrementGuestPageRefLocked(lease.PageIndex);
             ReleaseWindowLeaseLocked(lease.WindowId, ref disposeNow);
+#endif
             if (!HasActiveWindowsLocked())
                 disposeHandles = ResetCachedHandlesLocked();
         }
@@ -390,7 +445,11 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
                 windowBytes += window.Length;
             }
 
+#if FIBER_NATIVE_KERNEL
+            return new FilePageBackendDiagnostics(windowCount, windowBytes, _nativeWindows.PageCount);
+#else
             return new FilePageBackendDiagnostics(windowCount, windowBytes, _guestPageRefs.Count);
+#endif
         }
     }
 
@@ -402,9 +461,15 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         var pageStart = filePageIndex * LinuxConstants.PageSize;
         lock (_lock)
         {
+#if FIBER_NATIVE_KERNEL
+            foreach (var lease in _nativeWindows.LeaseSnapshot())
+            {
+                if (lease.First != filePageIndex || !_windowsById.TryGetValue(lease.Second, out var window))
+#else
             foreach (var lease in _leases.Values)
             {
                 if (lease.PageIndex != filePageIndex || !_windowsById.TryGetValue(lease.WindowId, out var window))
+#endif
                     continue;
                 var offset = pageStart - window.Start;
                 if (offset < 0 || offset > window.Length - LinuxConstants.PageSize ||
@@ -519,6 +584,11 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
                     return false;
                 }
 
+#if FIBER_NATIVE_KERNEL
+                var probe = _nativeWindows.ProbeLock(curPage, activeWindowId, out var stale);
+                if (probe == 1) { acquiredRunPages++; continue; }
+                if (probe == 2) _osLocks.ReleaseRange((nint)stale.Pointer, LinuxConstants.PageSize);
+#else
                 if (_lockedFilePages.TryGetValue(curPage, out var existing))
                 {
                     if (existing.WindowId == activeWindowId &&
@@ -533,6 +603,7 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
 
                     RemoveLockedFilePageLocked(curPage, existing);
                 }
+#endif
 
                 ref var window = ref GetWindowRef(activeWindowId);
                 if (Unsafe.IsNullRef(ref window) || window.Retired ||
@@ -543,10 +614,14 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
                 }
 
                 var availableInWindow = (int)((window.Length - offsetInWindow) / LinuxConstants.PageSize);
-                var runPages = 0;
                 var maxRun = Math.Min(pageCount - acquiredRunPages, availableInWindow);
+#if FIBER_NATIVE_KERNEL
+                var runPages = _nativeWindows.LockRun(curPage, maxRun);
+#else
+                var runPages = 0;
                 while (runPages < maxRun && !_lockedFilePages.ContainsKey(curPage + runPages))
                     runPages++;
+#endif
 
                 var ptr = window.Ptr + (nint)offsetInWindow;
                 var runBytes = (long)runPages * LinuxConstants.PageSize;
@@ -556,10 +631,19 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
                     return false;
                 }
 
+#if FIBER_NATIVE_KERNEL
+                if (!_nativeWindows.CommitLocks(curPage, runPages, activeWindowId, ptr))
+                {
+                    _osLocks.ReleaseRange(ptr, runBytes);
+                    RollbackLockedPagesLocked(startFilePageIndex, acquiredRunPages);
+                    return false;
+                }
+#else
                 for (var j = 0; j < runPages; j++)
                     _lockedFilePages[curPage + j] = (activeWindowId, ptr + j * LinuxConstants.PageSize, 1);
 
                 window.LockedPageCount += runPages;
+#endif
                 acquiredRunPages += runPages;
             }
 
@@ -568,6 +652,7 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         }
     }
 
+#if !FIBER_NATIVE_KERNEL
     private void RemoveLockedFilePageLocked(long page, in (long WindowId, nint Ptr, int Refs) entry)
     {
         _lockedFilePages.Remove(page);
@@ -576,9 +661,15 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         if (!Unsafe.IsNullRef(ref win) && win.LockedPageCount > 0)
             win.LockedPageCount--;
     }
+#endif
 
     private void ReleaseWindowLocksLocked(long windowId)
     {
+#if FIBER_NATIVE_KERNEL
+        foreach (var page in _nativeWindows.LockedPages(windowId))
+            if (_nativeWindows.ForceLockRemoval(page, out var entry))
+                _osLocks.ReleaseRange((nint)entry.Pointer, LinuxConstants.PageSize);
+#else
         if (_lockedFilePages.Count == 0)
             return;
 
@@ -597,6 +688,7 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
             if (_lockedFilePages.Remove(page, out var entry))
                 _osLocks.ReleaseRange(entry.Ptr, LinuxConstants.PageSize);
         }
+#endif
     }
 
     private void RollbackLockedPagesLocked(long startFilePageIndex, int count)
@@ -604,6 +696,10 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         for (var i = 0; i < count; i++)
         {
             var page = startFilePageIndex + i;
+#if FIBER_NATIVE_KERNEL
+            if (_nativeWindows.ReleaseLock(page, out var entry) == 2)
+                _osLocks.ReleaseRange((nint)entry.Pointer, LinuxConstants.PageSize);
+#else
             if (!_lockedFilePages.TryGetValue(page, out var entry))
                 continue;
 
@@ -611,6 +707,7 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
                 RemoveLockedFilePageLocked(page, entry);
             else
                 _lockedFilePages[page] = (entry.WindowId, entry.Ptr, entry.Refs - 1);
+#endif
         }
     }
 
@@ -625,6 +722,10 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
             for (var i = 0; i < pageCount; i++)
             {
                 var page = startFilePageIndex + i;
+#if FIBER_NATIVE_KERNEL
+                if (_nativeWindows.ReleaseLock(page, out var entry) == 2)
+                    _osLocks.ReleaseRange((nint)entry.Pointer, LinuxConstants.PageSize);
+#else
                 if (!_lockedFilePages.TryGetValue(page, out var entry))
                     continue;
 
@@ -632,6 +733,7 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
                     RemoveLockedFilePageLocked(page, entry);
                 else
                     _lockedFilePages[page] = (entry.WindowId, entry.Ptr, entry.Refs - 1);
+#endif
             }
 
             return true;
@@ -645,7 +747,11 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         lock (_lock)
         {
             _osLocks.Dispose();
+#if FIBER_NATIVE_KERNEL
+            _nativeWindows.ClearLocks();
+#else
             _lockedFilePages.Clear();
+#endif
             disposeNow = ResetWindowsLocked();
             disposeHandles = ResetCachedHandlesLocked();
         }
@@ -661,15 +767,24 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         pointer = IntPtr.Zero;
         releaseToken = 0;
 
+#if FIBER_NATIVE_KERNEL
+        if (!_nativeWindows.Eligible(windowId, writable, requiredCoverage)) return false;
+#endif
         ref var window = ref GetWindowRef(windowId);
+#if FIBER_NATIVE_KERNEL
+        if (Unsafe.IsNullRef(ref window)) return false;
+#else
         if (Unsafe.IsNullRef(ref window) || window.Retired)
             return false;
         if (window.Length < requiredCoverage)
             return false;
         if (writable && window.AccessMode != WindowAccessMode.ReadWrite)
             return false;
+#endif
 
+#if !FIBER_NATIVE_KERNEL
         window.RefCount++;
+#endif
         IncrementGuestPageRefLocked(filePageIndex);
         pointer = window.Ptr + (nint)offsetInWindow;
         releaseToken = CreateLeaseLocked(filePageIndex, window.Id);
@@ -692,7 +807,12 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
 
         return new Window
         {
+#if FIBER_NATIVE_KERNEL
+            Id = _nativeWindows.Create(mapping.Value.Length, writable, mapping.Value.Ptr),
+            Native = _nativeWindows,
+#else
             Id = _nextWindowId++,
+#endif
             Start = windowStart,
             Mapping = mapping.Value,
             AccessMode = writable ? WindowAccessMode.ReadWrite : WindowAccessMode.ReadOnly,
@@ -720,7 +840,7 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         if (mappedLength <= 0)
             return null;
 
-        var handle = GetOrOpenCachedHandleLocked(writable);
+        var handle = _acquisitionHandle ?? GetOrOpenCachedHandleLocked(writable);
         if (handle == null)
             return null;
         var prot = writable ? ProtRead | ProtWrite : ProtRead;
@@ -749,6 +869,9 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
     {
         if (mappedLength <= 0)
             return null;
+
+        if (_acquisitionHandle != null)
+            return CreateWindowsWindowCore(_acquisitionHandle, windowStart, mappedLength, logicalLength, writable);
 
         var access = writable ? FileAccess.ReadWrite : FileAccess.Read;
         using var transientHandle = File.OpenHandle(
@@ -842,8 +965,12 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
             if (Unsafe.IsNullRef(ref window))
                 return;
 
+#if FIBER_NATIVE_KERNEL
+            if (!_nativeWindows.Retire(windowId))
+#else
             window.Retired = true;
             if (window.RefCount != 0)
+#endif
                 return;
 
             disposeNow = DetachWindowMapping(ref window);
@@ -851,7 +978,12 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         }
 
         if (shouldRemove)
+        {
             _windowsById.Remove(windowId);
+#if FIBER_NATIVE_KERNEL
+            _nativeWindows.Remove(windowId);
+#endif
+        }
     }
 
     private void ReleaseWindowLeaseLocked(long windowId, ref WindowMapping disposeNow)
@@ -862,17 +994,27 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
             if (Unsafe.IsNullRef(ref window))
                 return;
 
+#if FIBER_NATIVE_KERNEL
+            if (!_nativeWindows.Release(windowId))
+                return;
+#else
             if (window.RefCount > 0)
                 window.RefCount--;
             if (window.RefCount != 0 || !window.Retired)
                 return;
+#endif
 
             disposeNow = DetachWindowMapping(ref window);
             shouldRemove = true;
         }
 
         if (shouldRemove)
+        {
             _windowsById.Remove(windowId);
+#if FIBER_NATIVE_KERNEL
+            _nativeWindows.Remove(windowId);
+#endif
+        }
     }
 
     private List<WindowMapping> ResetWindowsLocked()
@@ -895,6 +1037,10 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
     {
         var disposeNow = new List<WindowMapping>();
         var startsToRetire = new List<KeyValuePair<long, long>>();
+#if FIBER_NATIVE_KERNEL
+        foreach (var pair in _nativeWindows.ActiveSnapshot(aggressive ? 2 : 1))
+            startsToRetire.Add(new KeyValuePair<long, long>(pair.First, pair.Second));
+#else
         foreach (var pair in _activeWindowIdsByStart)
         {
             ref var window = ref GetWindowRef(pair.Value);
@@ -909,6 +1055,7 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
 
             startsToRetire.Add(pair);
         }
+#endif
 
         foreach (var (start, windowId) in startsToRetire)
         {
@@ -950,18 +1097,22 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
 
     private void IncrementGuestPageRefLocked(long filePageIndex)
     {
+#if !FIBER_NATIVE_KERNEL
         _guestPageRefs.TryGetValue(filePageIndex, out var count);
         _guestPageRefs[filePageIndex] = count + 1;
+#endif
     }
 
     private void DecrementGuestPageRefLocked(long filePageIndex)
     {
+#if !FIBER_NATIVE_KERNEL
         if (!_guestPageRefs.TryGetValue(filePageIndex, out var count))
             return;
         if (count <= 1)
             _guestPageRefs.Remove(filePageIndex);
         else
             _guestPageRefs[filePageIndex] = count - 1;
+#endif
     }
 
     private ref Window GetWindowRef(long windowId)
@@ -1059,9 +1210,13 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
 
     private long CreateLeaseLocked(long pageIndex, long windowId)
     {
+#if FIBER_NATIVE_KERNEL
+        return _nativeWindows.AddLease(pageIndex, windowId);
+#else
         var releaseToken = _nextLeaseToken++;
         _leases.Add(releaseToken, new PageLease(pageIndex, windowId));
         return releaseToken;
+#endif
     }
 
     private static long AlignDown(long value, int alignment)
@@ -1182,9 +1337,16 @@ internal sealed partial class WindowedMappedFilePageBackend(string path, HostMem
         public long Start;
         public WindowMapping Mapping;
         public WindowAccessMode AccessMode;
+#if FIBER_NATIVE_KERNEL
+        public NativeWindowDirectory Native;
+        public int RefCount { readonly get => Native.Get(Id, 0); set => Native.Set(Id, 0, value); }
+        public int LockedPageCount { readonly get => Native.Get(Id, 2); set => Native.Set(Id, 2, value); }
+        public bool Retired { readonly get => Native.Get(Id, 1) != 0; set => Native.Set(Id, 1, value ? 1 : 0); }
+#else
         public int RefCount;
         public int LockedPageCount;
         public bool Retired;
+#endif
 
         public readonly long Length => Mapping.Length;
         public readonly nint Ptr => Mapping.Ptr;
