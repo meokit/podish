@@ -227,6 +227,8 @@ public partial class KernelScheduler
 #if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
             var resumedTasks = cpus.Completions.Consume(cpus.Slices, count);
             FinishParallelFutexes(cpus, count, resumedTasks);
+#elif PODISH_BROWSER_SYNC
+            FinishParallelFutexes(cpus, count);
 #endif
 
             for (var index = 0; index < activeCount; ++index)
@@ -266,7 +268,6 @@ public partial class KernelScheduler
         }
     }
 
-#if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
     private void FinishParallelFutexes(GuestVirtualCpus cpus, int count, ArraySegment<FiberTask> resumed = default)
     {
         // Every new ticket must be rooted before draining any bucket:
@@ -305,7 +306,6 @@ public partial class KernelScheduler
                 task.CPU.FinishStagedFutexWait(task.Process.Syscalls.Futex);
         }
     }
-#endif
 
     private bool TryDequeueAArch64Task(out FiberTask task, out bool foregroundDispatch)
     {

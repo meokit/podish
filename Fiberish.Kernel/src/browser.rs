@@ -1,8 +1,7 @@
 //! Per-lane values borrowed from the scheduler for one synchronous Wasm round.
 //! No managed references or persistent guest pointers cross the worker boundary.
-// The Browser build omits the native scheduler. Match ARM_KERNEL_* in kernel_abi.g.h.
-const FALLBACK: i32 = 0;
-const RETURN: i32 = 1;
+use crate::futex::Table;
+use crate::vcpu::{dispatch_futex, Round, FALLBACK, FUTEX, PARK, RETURN};
 
 mod clock;
 mod user;
@@ -30,6 +29,15 @@ pub struct BrowserKernel {
     pub clocks: u32,
     pub monotonic_origin_ns: i64,
     pub writable_page: u64,
+    pub futex_table: u64,
+    pub owner: u64,
+    pub user_limit: u64,
+    pub address: u64,
+    pub ticket: u64,
+    pub mask: u32,
+    pub created: i32,
+    pub woken: i32,
+    pub futexes: u32,
 }
 
 impl BrowserKernel {
@@ -49,12 +57,31 @@ impl BrowserKernel {
     }
 }
 
-/// Dispatch one AArch64 SVC. Only successful calls commit the advanced PC
-/// and output value. Fallback leaves the original SVC for the scheduler.
+fn read_word(address: u64, word: *mut u32) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        unsafe extern "C" {
+            fn fk_browser_word(address: u64, word: *mut u32) -> i32;
+        }
+        // SAFETY: dispatch_futex supplies a local word for a synchronous
+        // read, or null for a no-fault readability probe.
+        unsafe { fk_browser_word(address, word) != 0 }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (address, word);
+        false
+    }
+}
+
+/// Dispatch one AArch64 SVC. Fallback leaves the original SVC for the
+/// scheduler. A parked WAIT also preserves X0 for owner-side restart.
 ///
 /// # Safety
 /// The CPU lends a live lane context, nine readable registers X0..X8
 /// and a separate writable result slot for the duration of the call.
+/// A nonzero futex_table must be a borrowed live Table from fk_futex_new
+/// retained by the submitting scheduler until all lanes join.
 #[no_mangle]
 pub unsafe extern "C" fn fk_browser_svc(
     context: &mut BrowserKernel,
@@ -62,8 +89,46 @@ pub unsafe extern "C" fn fk_browser_svc(
     x: &[u64; 9],
     result: *mut u64,
 ) -> i32 {
+    // SAFETY: forward the CPU's synchronous table and result borrows.
+    unsafe { enter(context, pc_after, x, result, read_word) }
+}
+
+unsafe fn enter(
+    context: &mut BrowserKernel,
+    pc_after: u64,
+    x: &[u64; 9],
+    result: *mut u64,
+    read: impl FnOnce(u64, *mut u32) -> bool,
+) -> i32 {
     if context.enabled == 0 {
         return FALLBACK;
+    }
+    if x[8] as u32 == FUTEX {
+        let mut round = Round {
+            owner: context.owner,
+            user_limit: context.user_limit,
+            ..Round::default()
+        };
+        let call = usize::try_from(context.futex_table)
+            .ok()
+            // SAFETY: the scheduler pins the table across the entire round.
+            .and_then(|ptr| unsafe { (ptr as *const Table).as_ref() })
+            .and_then(|table| dispatch_futex(table, None, &mut round, x, |word| read(x[0], word)));
+        let Some((action, value)) = call else {
+            context.fallbacks = context.fallbacks.saturating_add(1);
+            return FALLBACK;
+        };
+        context.futexes = context.futexes.saturating_add(1);
+        context.last_pc = pc_after;
+        context.address = round.address;
+        context.ticket = round.ticket;
+        context.mask = round.mask;
+        context.created = round.created;
+        context.woken = round.woken;
+        if action != PARK {
+            unsafe { result.write(value as u64) };
+        }
+        return action;
     }
     let mut guest = user::WritablePage(context.writable_page);
     let value = if let Some(id) = context.identity(x[8] as u32) {
@@ -88,12 +153,95 @@ pub unsafe extern "C" fn fk_browser_svc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::futex::{self, Key};
+    use crate::vcpu::WAKE;
 
     #[test]
     fn borrowed_round() {
         assert_eq!(std::mem::offset_of!(BrowserKernel, last_pc), 32);
         assert_eq!(std::mem::offset_of!(BrowserKernel, writable_page), 88);
-        assert_eq!(std::mem::size_of::<BrowserKernel>(), 96);
+        assert_eq!(std::mem::offset_of!(BrowserKernel, futex_table), 96);
+        assert_eq!(std::mem::size_of::<BrowserKernel>(), 152);
+    }
+
+    fn futex_lane(table: &Table) -> BrowserKernel {
+        BrowserKernel {
+            enabled: 1,
+            futex_table: std::ptr::from_ref(table) as usize as u64,
+            owner: 42,
+            user_limit: 1 << 39,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parked_browser_wait_preserves_x0_and_wake_claims_the_ticket_once() {
+        let table = Table::default();
+        let mut waiter = futex_lane(&table);
+        let mut waker = futex_lane(&table);
+        let mut x = [0x1_0000_003c, 137, 7, 0, 0, 2, 0, 0, FUTEX as u64];
+        let key = Key::private(waiter.owner, x[0]);
+        let mut result = 0xfeed;
+        let action = unsafe {
+            enter(&mut waiter, 0x100, &x, &mut result, |address, word| {
+                assert_eq!(address, x[0]);
+                word.write(7);
+                true
+            })
+        };
+        assert_eq!((action, result), (PARK, 0xfeed));
+        assert_eq!((waiter.address, waiter.mask, waiter.created), (x[0], 2, 1));
+        assert_ne!(waiter.ticket, 0);
+        assert_eq!(futex::fk_futex_count(&table, key), 1);
+
+        x[1] = 138;
+        x[2] = 1;
+        for (mask, expected) in [(1, RETURN), (2, WAKE)] {
+            x[5] = mask;
+            let action =
+                unsafe { enter(&mut waker, 0x200, &x, &mut result, |_, word| word.is_null()) };
+            assert_eq!(action, expected);
+            assert_eq!(result, u64::from(expected == WAKE));
+        }
+        assert_eq!((waker.address, waker.woken, waker.futexes), (x[0], 1, 2));
+        assert_eq!(futex::fk_futex_remove(&table, key, waiter.ticket), -1);
+        let mut completion = futex::Completion::default();
+        for count in [1, 0] {
+            assert_eq!(
+                unsafe { futex::fk_futex_drain(&table, key, &mut completion, 1) },
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn browser_wait_defers_without_a_table_or_after_an_intervening_wake() {
+        let table = Table::default();
+        let mut waiter = futex_lane(&table);
+        let x = [0x1000, 128, 7, 0, 0, 0, 0, 0, FUTEX as u64];
+        let key = Key::private(waiter.owner, x[0]);
+        let mut result = 0xfeed;
+        let action = unsafe {
+            enter(&mut waiter, 0x100, &x, &mut result, |_, word| {
+                word.write(7);
+                assert_eq!(futex::fk_futex_wake_parallel(&table, key, u32::MAX, 1), 0);
+                true
+            })
+        };
+        assert_eq!(action, FALLBACK);
+        waiter.futex_table = 0;
+        let action = unsafe {
+            enter(&mut waiter, 0x104, &x, &mut result, |_, _| {
+                panic!("unexpected probe")
+            })
+        };
+        assert_eq!((action, result), (FALLBACK, 0xfeed));
+        assert_eq!(
+            (waiter.futexes, waiter.fallbacks, waiter.last_pc),
+            (0, 2, 0)
+        );
+        assert_eq!(waiter.ticket, 0);
+        assert_eq!(futex::fk_futex_count(&table, key), 0);
     }
 
     #[test]

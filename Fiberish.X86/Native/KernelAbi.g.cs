@@ -47,7 +47,16 @@ internal static unsafe partial class AArch64Native
         internal uint Clocks;
         internal long MonotonicOriginNs;
         internal ulong WritablePage;
-        internal const int AbiSize = 96;
+        internal ulong FutexTable;
+        internal ulong Owner;
+        internal ulong UserLimit;
+        internal ulong Address;
+        internal ulong Ticket;
+        internal uint Mask;
+        internal int Created;
+        internal int Woken;
+        internal uint Futexes;
+        internal const int AbiSize = 152;
     }
 }
 #endif

@@ -15,7 +15,8 @@ public partial class KernelScheduler
         private nint _pool;
         private readonly bool _profile = Environment.GetEnvironmentVariable("PODISH_BROWSER_SMP_PROFILE") == "1";
         private readonly bool _direct = Environment.GetEnvironmentVariable("PODISH_BROWSER_RUST_SVC") != "0";
-        private long _identities, _queries, _clocks, _fallbacks;
+        private long _identities, _queries, _clocks, _fallbacks, _futexes, _parks, _wakes;
+        private readonly NativeFutex?[] _borrowedTables;
         private int _reportedJit, _reportedPeer;
         private long _installs, _reuses, _localReuses, _evictions, _repeated, _migrations;
 
@@ -48,6 +49,7 @@ public partial class KernelScheduler
                 32 + AArch64Native.BrowserKernel.AbiSize)
                 throw new InvalidOperationException("Unexpected Browser vCPU slice layout.");
             _scheduler = scheduler;
+            _borrowedTables = new NativeFutex?[count];
             Slices = new GuestSlice[count];
             Staged = new (FiberTask, bool)[count];
             for (int i = 0; i < count; ++i) Slices[i] = new GuestSlice(i);
@@ -74,8 +76,30 @@ public partial class KernelScheduler
 #if PODISH_BOOT_PROFILE
             var poolStart = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
-            if (AArch64Native.RunBrowserRound(_pool, work, count, instructions, 2000, execution.Stop) == 0)
-                throw new InvalidOperationException("Invalid Browser vCPU round.");
+            // Only the owner accesses managed objects. Lease the actual per-kernel
+            // tables until every lane has left Rust, including on a failed round.
+            try
+            {
+                for (var i = 0; i < count; ++i)
+                {
+                    if (work[i].Kernel.Enabled == 0) continue;
+                    var table = Slices[i].Task!.Process.Syscalls.Futex.NativeTable;
+                    var acquired = false;
+                    table.DangerousAddRef(ref acquired);
+                    _borrowedTables[i] = table;
+                    work[i].Kernel.FutexTable = (ulong)(nuint)table.DangerousGetHandle();
+                }
+                if (AArch64Native.RunBrowserRound(_pool, work, count, instructions, 2000, execution.Stop) == 0)
+                    throw new InvalidOperationException("Invalid Browser vCPU round.");
+            }
+            finally
+            {
+                for (var i = 0; i < count; ++i)
+                {
+                    _borrowedTables[i]?.DangerousRelease();
+                    _borrowedTables[i] = null;
+                }
+            }
 #if PODISH_BOOT_PROFILE
             _scheduler._browserBootProfile?.RecordPool(poolStart, new ReadOnlySpan<AArch64Native.BrowserSlice>(work, count));
 #endif
@@ -91,6 +115,9 @@ public partial class KernelScheduler
                     _identities += work[i].Kernel.Identities;
                     _queries += work[i].Kernel.Queries;
                     _clocks += work[i].Kernel.Clocks;
+                    _futexes += work[i].Kernel.Futexes;
+                    if (work[i].Kernel.Ticket != 0) ++_parks;
+                    _wakes += work[i].Kernel.Woken;
                     if (work[i].Service == 1) ++_fallbacks;
                 }
                 if (!_profile || work[i].JitInstalls == 0) continue;
@@ -127,7 +154,8 @@ public partial class KernelScheduler
                 Console.WriteLine($"[browser-smp] adaptive_backoff={(_adaptive ? 1 : 0)} rounds={_rounds} short_services={_shortServices}");
                 Console.WriteLine($"[browser-smp] repeated={_repeated} migrations={_migrations} " +
                                   $"compiles={_installs - _reuses - _localReuses} peer_reuses={_reuses} local_reuses={_localReuses} evictions={_evictions} solo_dispatches={_soloDispatches} " +
-                                  $"rust_identity={_identities} rust_queries={_queries} rust_clocks={_clocks} svc_deferred={_fallbacks}");
+                                  $"rust_identity={_identities} rust_queries={_queries} rust_clocks={_clocks} svc_deferred={_fallbacks} " +
+                                  $"rust_futex={_futexes} rust_parks={_parks} rust_wakes={_wakes}");
             }
         }
     }

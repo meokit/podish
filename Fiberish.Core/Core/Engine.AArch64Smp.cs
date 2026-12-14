@@ -16,10 +16,10 @@ public partial class Engine
     private ParallelFaultMode _parallelFaultMode;
     private bool _publishedStagedFaultPages;
     private bool _completedParallelSyscall;
-#if FIBER_NATIVE_KERNEL
-    internal bool CanStageFutex { get; private set; }
     internal Waiter? StagedFutexWait { get; set; }
     internal FutexKey? StagedFutexWake { get; set; }
+#if FIBER_NATIVE_KERNEL
+    internal bool CanStageFutex { get; private set; }
 
     // Per-engine counters are written by one lane and read after join.
     internal ulong DirectIdentityCalls { get; private set; }
@@ -87,20 +87,20 @@ public partial class Engine
         DirectFutexWakes += round.InlineWakes;
         if (round.Ticket != 0 || round.Woken != 0)
         {
-            var key = FutexKey.Private(memory, round.Address & Fiberish.Native.LinuxConstants.PageMask64,
-                (ushort)(round.Address & Fiberish.Native.LinuxConstants.PageOffsetMask));
-            if (round.Ticket != 0)
-            {
-                StagedFutexWait = FutexManager.AdoptTicket(key, round.Mask, round.Ticket, round.Created);
-                DirectFutexParks++;
-            }
-            else
-            {
-                StagedFutexWake = key;
-                DirectFutexWakes += (uint)round.Woken;
-            }
+            StageFutex(memory, round.Address, round.Ticket, round.Mask, round.Created);
+            if (round.Ticket != 0) DirectFutexParks++;
+            else DirectFutexWakes += (uint)round.Woken;
         }
         return result;
+    }
+
+#endif
+    private void StageFutex(VMAManager memory, ulong address, ulong ticket, uint mask, int created)
+    {
+        var key = FutexKey.Private(memory, address & LinuxConstants.PageMask64,
+            (ushort)(address & LinuxConstants.PageOffsetMask));
+        if (ticket != 0) StagedFutexWait = FutexManager.AdoptTicket(key, mask, ticket, created);
+        else StagedFutexWake = key;
     }
 
     // Finish the original SVC through normal async/ptrace bookkeeping. The
@@ -119,7 +119,7 @@ public partial class Engine
             }
         }
     }
-#endif
+
     private GuestService _deferredGuestService;
     private uint _deferredInterruptVector;
     private Func<Engine, ulong, NativeFaultAccess, bool>? _taskFaultHandler;
@@ -283,18 +283,26 @@ public partial class Engine
             Policy = task.Policy | (task.ResetOnFork ? LinuxConstants.SCHED_RESET_ON_FORK : 0),
             RtPriority = task.RtPriority, Nice = task.Nice, AllowedCpus = task.AllowedCpus,
             Cpu = (uint)task.LastVirtualCpu, WritablePage = page,
-            MonotonicOriginNs = task.CommonKernel.GuestMonotonicOriginNs
+            MonotonicOriginNs = task.CommonKernel.GuestMonotonicOriginNs,
+            Owner = NativeFutex.Key.Of(FutexKey.Private(process.Mem, 0, 0)).OwnerId,
+            UserLimit = UserAddressLimit
         };
     }
 
     // A later deferred SVC overwrites SyscallEip in HandleSyscall as usual.
     internal void SetBrowserService(int service, in AArch64Native.BrowserKernel kernel)
     {
-        _completedParallelSyscall = (kernel.Identities | kernel.Queries | kernel.Clocks) != 0;
-        if (_completedParallelSyscall && Owner is FiberTask task) task.SyscallEip = kernel.LastPc - 4;
+        _completedParallelSyscall = (kernel.Identities | kernel.Queries | kernel.Clocks | kernel.Futexes) != 0;
+        if (_completedParallelSyscall && Owner is FiberTask task)
+        {
+            task.SyscallEip = kernel.LastPc - 4;
+            if (service == 3)
+                StageFutex(task.Process.Mem, kernel.Address, kernel.Ticket, kernel.Mask, kernel.Created);
+        }
         _deferredGuestService = service switch
         {
             0 => GuestService.None,
+            3 when StagedFutexWait != null || StagedFutexWake.HasValue => GuestService.None,
             1 => GuestService.Interrupt,
             2 => GuestService.Fault,
             _ => throw new InvalidOperationException("Browser guest execution failed.")

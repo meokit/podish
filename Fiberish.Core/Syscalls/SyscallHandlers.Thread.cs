@@ -263,7 +263,7 @@ public partial class SyscallManager
 
     private int FutexPair(Engine engine, FutexKey source, FutexKey target, int wake, int second, bool requeue)
     {
-#if FIBER_NATIVE_KERNEL
+#if FIBER_RUST_FUTEX
         // Guest CPUs are quiescent across CMP_REQUEUE's comparison or WAKE_OP's
         // read/modify/write and the ensuing two-bucket transaction.
         var batch = Futex.Select(source, target, uint.MaxValue, wake, second, requeue);
@@ -298,7 +298,7 @@ public partial class SyscallManager
         bool isPrivate,
         uint bitsetMask, string opName, bool checkpointSupported, long? realtimeDeadline = null, long? monotonicDeadline = null)
     {
-#if FIBER_AARCH64_SMP && FIBER_NATIVE_KERNEL
+#if FIBER_AARCH64_SMP && FIBER_RUST_FUTEX
         if (engine.StagedFutexWait is { } staged)
         {
             if (staged.Result)
@@ -586,7 +586,7 @@ public partial class SyscallManager
     private static bool TryApplyWakeOp(uint encodedWakeOp, uint oldValue, out uint newValue, out bool wakeSecond,
         out int error)
     {
-#if FIBER_NATIVE_KERNEL
+#if FIBER_RUST_FUTEX
         var result = NativeFutex.WakeOp(encodedWakeOp, oldValue, out newValue);
         wakeSecond = result > 0;
         error = result < 0 ? -(int)Errno.EINVAL : 0;
@@ -660,7 +660,7 @@ public partial class SyscallManager
 #endif
     }
 
-#if !FIBER_NATIVE_KERNEL
+#if !FIBER_RUST_FUTEX
     private static int SignExtend12Bit(int value)
     {
         return (value & 0x800) != 0 ? value | unchecked((int)0xFFFFF000) : value;

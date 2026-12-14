@@ -158,7 +158,7 @@ int AArch64_RunKernelSlice(EmuState* state, uint64_t budget, int cache_lane, int
 // Results are published after all workers have left native execution.
 typedef struct BrowserSmpSlice {
     EmuState* state;
-    int service;  // 0 = ordinary exit, 1 = SVC (PC advanced), 2 = retry on owner
+    int service;  // 0 = ordinary exit, 1 = SVC (PC advanced), 2 = retry on owner, 3 = futex handoff
     uint32_t elapsed_us;
     uint32_t jit_installs;
     uint32_t jit_peer_reuses;

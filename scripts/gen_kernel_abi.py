@@ -169,7 +169,7 @@ internal static unsafe partial class AArch64Native
         cs += f'        internal const int AbiSize = {size};\n    }}\n'
         header += f'}} {target};\n#ifdef __cplusplus\nstatic_assert(sizeof({target}) == {size});\n'
         header += '\n'.join(checks) + '\n#endif\n'
-    actions = re.findall(r'^const (FALLBACK|RETURN|PARK|WAKE): i32 = (\d+);',
+    actions = re.findall(r'^pub\(crate\) const (FALLBACK|RETURN|PARK|WAKE): i32 = (\d+);',
                          (SRC / 'vcpu.rs').read_text(encoding='utf8'), re.M)
     if len(actions) != 4:
         raise ValueError('missing vCPU action')

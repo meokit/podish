@@ -56,9 +56,18 @@ typedef struct BrowserKernel {
     uint32_t clocks;
     int64_t monotonic_origin_ns;
     uint64_t writable_page;
+    uint64_t futex_table;
+    uint64_t owner;
+    uint64_t user_limit;
+    uint64_t address;
+    uint64_t ticket;
+    uint32_t mask;
+    int32_t created;
+    int32_t woken;
+    uint32_t futexes;
 } BrowserKernel;
 #ifdef __cplusplus
-static_assert(sizeof(BrowserKernel) == 96);
+static_assert(sizeof(BrowserKernel) == 152);
 static_assert(offsetof(BrowserKernel, enabled) == 0);
 static_assert(offsetof(BrowserKernel, tgid) == 4);
 static_assert(offsetof(BrowserKernel, ppid) == 8);
@@ -79,6 +88,15 @@ static_assert(offsetof(BrowserKernel, queries) == 72);
 static_assert(offsetof(BrowserKernel, clocks) == 76);
 static_assert(offsetof(BrowserKernel, monotonic_origin_ns) == 80);
 static_assert(offsetof(BrowserKernel, writable_page) == 88);
+static_assert(offsetof(BrowserKernel, futex_table) == 96);
+static_assert(offsetof(BrowserKernel, owner) == 104);
+static_assert(offsetof(BrowserKernel, user_limit) == 112);
+static_assert(offsetof(BrowserKernel, address) == 120);
+static_assert(offsetof(BrowserKernel, ticket) == 128);
+static_assert(offsetof(BrowserKernel, mask) == 136);
+static_assert(offsetof(BrowserKernel, created) == 140);
+static_assert(offsetof(BrowserKernel, woken) == 144);
+static_assert(offsetof(BrowserKernel, futexes) == 148);
 #endif
 
 enum {

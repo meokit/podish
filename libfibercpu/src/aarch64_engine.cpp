@@ -548,12 +548,13 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                 if (browser_lane) {
                     auto& context = browser_lane->slice->kernel;
                     uint64_t value = 0;
-                    if (context.enabled &&
-                        fk_browser_svc(&context, cpu.pc, cpu.x.data(), &value) == ARM_KERNEL_RETURN) {
-                        cpu.x[0] = value;
-                        break;  // Continue through the normal budget, IRQ and stop checks.
-                    }
-                    BrowserDefer(1);
+                    const auto action =
+                        context.enabled ? fk_browser_svc(&context, cpu.pc, cpu.x.data(), &value) : ARM_KERNEL_FALLBACK;
+                    // A parked wait keeps the original arguments for signal restart.
+                    if (action == ARM_KERNEL_RETURN || action == ARM_KERNEL_WAKE) cpu.x[0] = value;
+                    if (action == ARM_KERNEL_RETURN) break;
+                    // A handoff has already mutated the futex table. Never replay its SVC.
+                    BrowserDefer(action == ARM_KERNEL_PARK || action == ARM_KERNEL_WAKE ? 3 : 1);
                     engine.status = EmuStatus::Yield;
                     break;
                 }

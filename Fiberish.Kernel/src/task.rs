@@ -1,9 +1,7 @@
 //! The runtime owns one SafeHandle per process/task. A task holds an Arc to
 //! its process so late completions cannot observe a recycled process ID.
-use std::sync::{
-    atomic::{AtomicI32, Ordering},
-    Arc, Mutex, RwLock,
-};
+use crate::lane_status::LaneStatus;
+use std::sync::{atomic::Ordering, Arc, Mutex, RwLock};
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -46,48 +44,6 @@ struct Wait {
     sequence: i64,
     active: i64,
     reason: i32,
-}
-
-// Values shared with FiberTaskStatus. A short private futex wait keeps its
-// execution lane reserved. No scheduler can dispatch this task a second time.
-// A ticket owns only the state cell, never a borrowed task pointer.
-#[derive(Default, Clone)]
-pub(crate) struct LaneStatus(Arc<AtomicI32>);
-
-impl LaneStatus {
-    const RUNNING: i32 = 1;
-    const WAITING: i32 = 2;
-
-    pub(crate) fn park(&self) -> bool {
-        self.0
-            .compare_exchange(
-                Self::RUNNING,
-                Self::WAITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    pub(crate) fn is_running(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::RUNNING
-    }
-
-    #[cfg(test)]
-    pub(crate) fn running() -> Self {
-        Self(Arc::new(AtomicI32::new(Self::RUNNING)))
-    }
-
-    pub(crate) fn resume(&self) {
-        // Never overwrite a terminal state. The scheduler owns any other
-        // transition and cannot run until the lane joins.
-        let _ = self.0.compare_exchange(
-            Self::WAITING,
-            Self::RUNNING,
-            Ordering::Release,
-            Ordering::Relaxed,
-        );
-    }
 }
 
 pub struct Task {

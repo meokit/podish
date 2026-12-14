@@ -1,4 +1,4 @@
-#if FIBER_NATIVE_KERNEL
+#if FIBER_RUST_FUTEX
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;

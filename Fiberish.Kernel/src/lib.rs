@@ -1,8 +1,8 @@
 #[cfg(any(test, target_arch = "wasm32"))]
 mod browser;
 
-// Browser workers borrow a round snapshot. Keep the long-lived native
-// kernel and its host ABI out of the shared Wasm archive.
+// Browser workers borrow one round snapshot and the scheduler's futex table.
+// Keep native task ownership and scheduling out of the shared Wasm archive.
 #[cfg(not(target_arch = "wasm32"))]
 mod coherence;
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,10 +21,10 @@ mod fd;
 mod file;
 #[cfg(not(target_arch = "wasm32"))]
 mod file_lock;
-#[cfg(not(target_arch = "wasm32"))]
 mod futex;
 #[cfg(not(target_arch = "wasm32"))]
 mod inode;
+mod lane_status;
 #[cfg(not(target_arch = "wasm32"))]
 mod lanes;
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,7 +75,6 @@ mod sysv_shm;
 mod task;
 #[cfg(not(target_arch = "wasm32"))]
 mod timer;
-#[cfg(not(target_arch = "wasm32"))]
 mod vcpu;
 #[cfg(not(target_arch = "wasm32"))]
 mod vma;

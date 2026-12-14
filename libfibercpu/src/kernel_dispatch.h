@@ -4,7 +4,7 @@
 
 #if FIBERCPU_BROWSER_SMP
 // The Rust dispatcher borrows this lane's snapshot and x0..x8 for this SVC
-// only. Commit the separate result slot only on ARM_KERNEL_RETURN.
+// only. Commit the separate result slot only on ARM_KERNEL_RETURN or WAKE.
 #ifdef __cplusplus
 extern "C"
 #endif

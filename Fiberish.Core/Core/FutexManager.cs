@@ -9,7 +9,7 @@ internal enum WaiterCompletionState : byte
     Canceled
 }
 
-#if !FIBER_NATIVE_KERNEL
+#if !FIBER_RUST_FUTEX
 internal sealed class FutexQueue : IDisposable
 {
     public FutexQueue(FutexKey key)
@@ -93,7 +93,7 @@ public class Waiter
     internal long? CheckpointRealtimeDeadlineNs { get; set; }
     internal long? CheckpointMonotonicDeadlineNs { get; set; }
     internal uint BitsetMask { get; init; } = LinuxConstants.FUTEX_BITSET_MATCH_ANY;
-#if FIBER_NATIVE_KERNEL
+#if FIBER_RUST_FUTEX
     internal ulong Ticket { get; init; }
 #else
     internal FutexQueue? Queue { get; set; }
@@ -146,7 +146,7 @@ public class Waiter
 
 public partial class FutexManager
 {
-#if !FIBER_NATIVE_KERNEL
+#if !FIBER_RUST_FUTEX
     // Single-container scheduler-thread ownership: futex queue state is mutated only from scheduler thread.
 
     private readonly Dictionary<FutexKey, FutexQueue> _queues = [];

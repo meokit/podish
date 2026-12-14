@@ -60,6 +60,18 @@ extern "C" int32_t fk_browser_write(uint64_t address, const uint8_t* data, size_
     return AArch64_TryWriteGuestMemoryNoFault(browser_lane->slice->state, address, data, size);
 }
 
+extern "C" int32_t fk_browser_word(uint64_t address, uint32_t* word) {
+    if (!browser_lane || !browser_lane->slice || (address & 3)) return 0;
+    auto& mmu = browser_lane->slice->state->mmu;
+    if (!word) return mmu.copy_arm_guest_no_fault<false>(address, 1, nullptr);
+    // An aligned guest address alone does not guarantee an atomic host
+    // load. Do not let a misaligned host backing split the comparison.
+    if (!mem::ArmAddressRangeValid(address, sizeof(*word))) return 0;
+    const auto* mapping = mmu.find_arm_page(address);
+    if (!mapping || (reinterpret_cast<uintptr_t>(mapping->page) & 3)) return 0;
+    return mmu.copy_arm_guest_no_fault<false>(address, sizeof(*word), word);
+}
+
 bool BrowserLane::Expired() const { return max_us && emscripten_get_now() >= deadline; }
 
 void BrowserLane::Execute() {
@@ -411,6 +423,9 @@ int AArch64_RunBrowserRound(BrowserSmpPool* pool, BrowserSmpSlice* slices, int c
         auto kernel = slices[i].kernel;
         kernel.last_pc = 0;
         kernel.identities = kernel.fallbacks = kernel.queries = kernel.clocks = 0;
+        kernel.address = kernel.ticket = 0;
+        kernel.mask = kernel.futexes = 0;
+        kernel.created = kernel.woken = 0;
         slices[i] = {state, 0, 0, 0, 0, 0, 0, kernel};
         AArch64_PrepareParallelCodeCache(state, pool->started, 0);
     }

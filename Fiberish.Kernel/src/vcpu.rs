@@ -1,16 +1,19 @@
-//! AArch64 SVC entry for one admitted native SMP lane. The wrapper lends
+//! Shared AArch64 private futex dispatch and native SMP entry. The wrapper lends
 //! SafeHandle-backed objects for the duration of the synchronous CPU call.
 //! Only the current lane can write its Round. The table and task are shared.
 use crate::futex::{self, Key, Table};
-use crate::task::{fk_identity_aarch64, LaneStatus, Task};
+use crate::lane_status::LaneStatus;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::task::{fk_identity_aarch64, Task};
+#[cfg(not(target_arch = "wasm32"))]
 use std::ffi::c_void;
 
-const FALLBACK: i32 = 0;
-const RETURN: i32 = 1;
-const PARK: i32 = 2;
-const WAKE: i32 = 3;
+pub(crate) const FALLBACK: i32 = 0;
+pub(crate) const RETURN: i32 = 1;
+pub(crate) const PARK: i32 = 2;
+pub(crate) const WAKE: i32 = 3;
 
-const FUTEX: u32 = 98;
+pub(crate) const FUTEX: u32 = 98;
 const WAIT_PRIVATE: u32 = 128;
 const WAKE_PRIVATE: u32 = 129;
 const WAIT_BITSET_PRIVATE: u32 = 137;
@@ -21,22 +24,24 @@ const WAKE_BITSET_PRIVATE: u32 = 138;
 #[repr(C)]
 #[derive(Default)]
 pub struct Round {
-    owner: u64,
-    user_limit: u64,
-    last_pc: u64,
-    identities: u64,
-    futexes: u64,
-    address: u64,
-    ticket: u64,
-    mask: u32,
-    created: i32,
-    woken: i32,
-    allow_handoff: u32,
-    resumed: u64,
-    inline_wakes: u64,
+    pub owner: u64,
+    pub user_limit: u64,
+    pub last_pc: u64,
+    pub identities: u64,
+    pub futexes: u64,
+    pub address: u64,
+    pub ticket: u64,
+    pub mask: u32,
+    pub created: i32,
+    pub woken: i32,
+    pub allow_handoff: u32,
+    pub resumed: u64,
+    pub inline_wakes: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type ReadWord = unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32;
+#[cfg(not(target_arch = "wasm32"))]
 type Entry = unsafe extern "C" fn(
     &Task,
     &Table,
@@ -50,6 +55,7 @@ type Entry = unsafe extern "C" fn(
 
 // Return a genuine native function pointer. No managed trampoline or second
 // copy of the Rust runtime is needed in the CPU library.
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub extern "C" fn fk_vcpu_entry_v1(size: usize) -> Option<Entry> {
     (size == std::mem::size_of::<Round>()).then_some(enter)
@@ -57,6 +63,7 @@ pub extern "C" fn fk_vcpu_entry_v1(size: usize) -> Option<Entry> {
 
 // SAFETY: the CPU lends x0..x8 and a separate return slot, and supplies its
 // own no-fault read function and live CPU pointer. Neither escapes the call.
+#[cfg(not(target_arch = "wasm32"))]
 unsafe extern "C" fn enter(
     task: &Task,
     table: &Table,
@@ -75,11 +82,13 @@ unsafe extern "C" fn enter(
             RETURN
         }
         FUTEX => {
-            let Some((action, value)) = dispatch_futex(table, &task.status, round, x, |word| {
-                // SAFETY: read synchronously borrows the CPU, never calls the
-                // host fault handler and only writes a single aligned word.
-                unsafe { read(cpu, x[0], word) != 0 }
-            }) else {
+            let Some((action, value)) =
+                dispatch_futex(table, Some(&task.status), round, x, |word| {
+                    // SAFETY: read synchronously borrows the CPU, never calls the
+                    // host fault handler and only writes a single aligned word.
+                    unsafe { read(cpu, x[0], word) != 0 }
+                })
+            else {
                 return FALLBACK;
             };
             *result = value as u64;
@@ -92,9 +101,9 @@ unsafe extern "C" fn enter(
     action
 }
 
-fn dispatch_futex(
+pub(crate) fn dispatch_futex(
     table: &Table,
-    lane: &LaneStatus,
+    lane: Option<&LaneStatus>,
     round: &mut Round,
     x: &[u64; 9],
     read: impl FnOnce(*mut u32) -> bool,
@@ -127,7 +136,7 @@ fn dispatch_futex(
         if word != x[2] as u32 {
             return Some((RETURN, -11)); // EAGAIN
         }
-        let (ticket, created) = if round.allow_handoff != 0 {
+        let (ticket, created) = if let Some(lane) = lane.filter(|_| round.allow_handoff != 0) {
             match table.park(key, mask, epoch, lane)? {
                 futex::Park::Resumed => {
                     round.resumed += 1;
@@ -163,7 +172,7 @@ fn dispatch_futex(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::task::{fk_task_drop, fk_task_new, Process};
@@ -245,20 +254,26 @@ mod tests {
                 x[3] = 4096;
             }
             assert_eq!(
-                dispatch_futex(&table, &lane, &mut r, &x, |_| panic!("unexpected read")),
+                dispatch_futex(&table, Some(&lane), &mut r, &x, |_| panic!(
+                    "unexpected read"
+                )),
                 None
             );
         }
         let mut x = regs(WAIT_BITSET_PRIVATE);
         x[5] = 0;
         assert_eq!(
-            dispatch_futex(&table, &lane, &mut r, &x, |_| panic!("unexpected read")),
+            dispatch_futex(&table, Some(&lane), &mut r, &x, |_| panic!(
+                "unexpected read"
+            )),
             Some((RETURN, -22))
         );
         x[0] += 2;
         x[5] = 1;
         assert_eq!(
-            dispatch_futex(&table, &lane, &mut r, &x, |_| panic!("unexpected read")),
+            dispatch_futex(&table, Some(&lane), &mut r, &x, |_| panic!(
+                "unexpected read"
+            )),
             Some((RETURN, -22))
         );
     }
@@ -272,7 +287,7 @@ mod tests {
         r.allow_handoff = 1;
         let key = Key::private(r.owner, x[0]);
         assert_eq!(
-            dispatch_futex(&t, &lane, &mut r, &x, |ptr| {
+            dispatch_futex(&t, Some(&lane), &mut r, &x, |ptr| {
                 unsafe { ptr.write(1) };
                 assert_eq!(futex::fk_futex_wake_parallel(&t, key, 2, 1), 0);
                 true
@@ -282,7 +297,7 @@ mod tests {
         assert_eq!(r.ticket, 0);
         assert_eq!(futex::fk_futex_count(&t, key), 0);
         assert_eq!(
-            dispatch_futex(&t, &lane, &mut r, &x, |ptr| {
+            dispatch_futex(&t, Some(&lane), &mut r, &x, |ptr| {
                 unsafe { ptr.write(0) };
                 true
             }),
@@ -294,7 +309,7 @@ mod tests {
             1
         );
         assert_eq!(
-            dispatch_futex(&t, &lane, &mut r, &x, |ptr| {
+            dispatch_futex(&t, Some(&lane), &mut r, &x, |ptr| {
                 unsafe { ptr.write(1) };
                 true
             }),
@@ -305,8 +320,13 @@ mod tests {
         assert_eq!((r.created, r.mask, r.address), (0, 2, x[0]));
         let mut waker = round();
         assert_eq!(
-            dispatch_futex(&t, &lane, &mut waker, &regs(WAKE_BITSET_PRIVATE), |ptr| ptr
-                .is_null()),
+            dispatch_futex(
+                &t,
+                Some(&lane),
+                &mut waker,
+                &regs(WAKE_BITSET_PRIVATE),
+                |ptr| ptr.is_null()
+            ),
             Some((WAKE, 1))
         );
         assert_eq!((waker.address, waker.woken), (x[0], 1));

@@ -426,6 +426,99 @@ void TestWorkerWrites() {
     AArch64_DestroyRoundStop(stop);
 }
 
+struct FutexKey {
+    uint64_t owner, page;
+    uint32_t offset, kind;
+};
+struct FutexCompletion {
+    uint64_t ticket, drained;
+};
+extern "C" void* fk_futex_new();
+extern "C" void fk_futex_free(void*);
+extern "C" int32_t fk_futex_count(void*, FutexKey);
+extern "C" int32_t fk_futex_drain(void*, FutexKey, FutexCompletion*, int32_t);
+
+void TestWorkerFutex() {
+    constexpr FutexKey key{17, Data, 4, 0};
+    constexpr uint64_t address = key.page + key.offset;
+    alignas(4096) std::array<uint32_t, 1024> code{0xd4000001}; // svc #0
+    alignas(4096) std::array<uint32_t, 1024> data{0, 7};
+    auto* table = fk_futex_new();
+    auto* pool = AArch64_CreateBrowserPool(2);
+    auto* stop = AArch64_CreateRoundStop();
+    assert(table && pool && stop);
+    BrowserSmpSlice slices[2]{};
+    auto prepare = [&](BrowserSmpSlice& lane, uint32_t op, uint64_t value, uint64_t timeout) {
+        AArch64_RegWrite(lane.state, 32, Code);
+        AArch64_RegWrite(lane.state, 8, 98);
+        AArch64_RegWrite(lane.state, 0, address);
+        AArch64_RegWrite(lane.state, 1, op);
+        AArch64_RegWrite(lane.state, 2, value);
+        AArch64_RegWrite(lane.state, 3, timeout);
+    };
+    auto run = [&] {
+        AArch64_BeginBudgetRound(stop, 0);
+        assert(AArch64_RunBrowserRound(pool, slices, 2, 1, 0, stop));
+    };
+    for (auto& lane : slices) {
+        lane.state = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+        assert(lane.state);
+        AArch64_Reset(lane.state);
+        assert(AArch64_MemMapHostPage(lane.state, Code, code.data(), 5));
+        assert(AArch64_MemMapHostPage(lane.state, Data, data.data(), 3 | 64));
+        lane.kernel.enabled = 1;
+        lane.kernel.futex_table = reinterpret_cast<uintptr_t>(table);
+        lane.kernel.owner = key.owner;
+        lane.kernel.user_limit = uint64_t{1} << 39;
+    }
+
+    // A timed wait must return to the owner without registering a ticket.
+    auto* first = slices[0].state;
+    slices[0].state = nullptr;
+    auto& worker = slices[1];
+    prepare(worker, 128, 7, Data + 64);
+    run();
+    assert(worker.service == 1 && !worker.kernel.ticket && !worker.kernel.futexes);
+    assert(AArch64_RegRead(worker.state, 0) == address && AArch64_RegRead(worker.state, 3) == Data + 64);
+    prepare(worker, 128, 7, 0);
+    AArch64_RegWrite(worker.state, 0, address + 4096); // Missing page must not fault on the worker.
+    run();
+    assert(worker.service == 1 && !worker.kernel.ticket && !worker.kernel.futexes);
+    assert(AArch64_RegRead(worker.state, 0) == address + 4096 && X86_GetFaultVector(worker.state) == -1);
+    assert(fk_futex_count(table, key) == 0);
+    prepare(worker, 128, 8, 0);
+    run();
+    assert(!worker.service && worker.kernel.futexes == 1 && AArch64_RegRead(worker.state, 0) == uint64_t(-11));
+    prepare(worker, 128, 7, 0);
+    run();
+    const auto ticket = worker.kernel.ticket;
+    assert(worker.service == 3 && ticket && worker.kernel.created == 1 && worker.kernel.address == address);
+    assert(AArch64_RegRead(worker.state, 0) == address && AArch64_RegRead(worker.state, 32) == Code + 4);
+    assert(fk_futex_count(table, key) == 1);
+
+    // Race two wakers for one ticket. Either lane may win the handoff,
+    // but the owner may only receive the completion once.
+    slices[0].state = first;
+    for (auto& lane : slices)
+        prepare(lane, 129, 1, 0);
+    run();
+    assert(slices[0].kernel.woken + slices[1].kernel.woken == 1);
+    for (auto& lane : slices) {
+        assert(lane.kernel.futexes == 1 && !lane.kernel.ticket && !lane.kernel.created);
+        assert(lane.service == (lane.kernel.woken ? 3 : 0));
+        assert(AArch64_RegRead(lane.state, 0) == uint64_t(lane.kernel.woken));
+    }
+    FutexCompletion completion{};
+    assert(fk_futex_count(table, key) == 0);
+    assert(fk_futex_drain(table, key, &completion, 1) == 1 && completion.ticket == ticket && completion.drained);
+    assert(fk_futex_drain(table, key, &completion, 1) == 0);
+    AArch64_DestroyBrowserPool(pool);
+    AArch64_DestroyRoundStop(stop);
+    for (auto& lane : slices)
+        X86_Destroy(lane.state);
+    fk_futex_free(table);
+}
+
 void TestWorkerExits() {
     alignas(4096) std::array<uint32_t, 1024> code{
         0xd4000001, // svc #0
@@ -652,6 +745,7 @@ extern "C" int SmpProbe() {
     assert(RunArmMemoryTests(0, nullptr) == 0);
     TestWorkerSyscalls();
     TestWorkerWrites();
+    TestWorkerFutex();
     TestWorkerExits();
     TestPairAliases();
 #else

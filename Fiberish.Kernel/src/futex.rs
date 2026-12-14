@@ -1,6 +1,6 @@
 //! Address-keyed futex buckets. Tickets identify managed waiters. Guest memory
 //! reads, page faults, scheduler work and callbacks never run under a lock.
-use crate::task::LaneStatus;
+use crate::lane_status::LaneStatus;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -281,6 +281,7 @@ impl State {
 struct Bucket(RwLock<State>);
 
 pub struct Table {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) lanes: std::sync::OnceLock<crate::lanes::Lanes>,
     next_ticket: AtomicU64,
     hash: RandomState,
@@ -290,6 +291,7 @@ pub struct Table {
 impl Default for Table {
     fn default() -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             lanes: Default::default(),
             next_ticket: AtomicU64::new(1),
             hash: RandomState::new(),
@@ -447,6 +449,7 @@ impl Table {
             state.ready.push_back(c);
             // Keep the completion even if an admitted lane starts executing
             // the waiter. Only the owner can retire its async registrations.
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(lanes) = self.lanes.get() {
                 lanes.publish(c.ticket);
             }

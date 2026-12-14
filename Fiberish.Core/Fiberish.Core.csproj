@@ -30,6 +30,8 @@
         <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
         <IsBrowserWasm Condition="'$(RuntimeIdentifier)' == 'browser-wasm' Or '$(FiberishForceBrowserWasm)' == 'true'">true</IsBrowserWasm>
 
+        <!-- Workers and the owner must always see the same futex queues. -->
+        <DefineConstants Condition="'$(IsBrowserWasm)' != 'true' Or '$(FiberAArch64SmpEnabled)' == 'true'">$(DefineConstants);FIBER_RUST_FUTEX</DefineConstants>
         <DefineConstants Condition="'$(IsBrowserWasm)' == 'true'">$(DefineConstants);PODISH_BROWSER_TAILNET</DefineConstants>
         <DefineConstants Condition="'$(PodishBootProfile)' == 'true'">$(DefineConstants);PODISH_BOOT_PROFILE</DefineConstants>
         <DefineConstants Condition="'$(PodishAArch64HotProfile)' == 'true' And '$(PodishBootProfile)' == 'true'">$(DefineConstants);PODISH_AARCH64_HOT_PROFILE</DefineConstants>

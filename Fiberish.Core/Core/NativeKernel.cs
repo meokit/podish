@@ -1,4 +1,4 @@
-#if FIBER_NATIVE_KERNEL
+#if FIBER_NATIVE_KERNEL || FIBER_RUST_FUTEX
 namespace Fiberish.Core;
 
 internal static class NativeKernel
