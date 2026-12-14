@@ -171,6 +171,20 @@ public partial class KernelScheduler : IDisposable
     /// <summary>Number of native wait-handle Set calls issued by the scheduler.</summary>
     internal long WakeSetCount => Interlocked.Read(ref _wakeSetCount);
     internal TimeWheel TimerSystem => _timerSystem;
+#if FIBER_NATIVE_KERNEL
+    internal NativePipeBudget PipeBudget { get; } = new();
+    public int PipeMaxSize { get => PipeBudget.Get(0); set => PipeBudget.Set(0, value); }
+    public int PipeUserPagesSoft { get => PipeBudget.Get(1); set => PipeBudget.Set(1, value); }
+    public int PipeUserPagesHard { get => PipeBudget.Get(2); set => PipeBudget.Set(2, value); }
+    public int ReservePipePages(int uid, int requestedPages)
+    {
+        var granted = PipeBudget.Charge(uid, requestedPages, 1);
+        if (granted < 0 && requestedPages > 0) throw new PipeQuotaExceededException();
+        return granted;
+    }
+    public bool TryReservePipePages(int uid, int pages) => pages <= 0 || PipeBudget.Charge(uid, pages, 0) >= 0;
+    public void ReleasePipePages(int uid, int pages) => PipeBudget.Charge(uid, pages, -1);
+#else
     public int PipeMaxSize { get; set; } = 1048576;
     public int PipeUserPagesSoft { get; set; } = 16384;
     public int PipeUserPagesHard { get; set; }
@@ -233,6 +247,7 @@ public partial class KernelScheduler : IDisposable
                 _pipeUserPages[uid] = remaining;
         }
     }
+#endif
     public bool Running
     {
         get => Volatile.Read(ref _running) != 0;

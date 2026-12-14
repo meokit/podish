@@ -5794,6 +5794,8 @@ public class LinuxFile : IDisposable
 
 #if FIBER_NATIVE_KERNEL
     private readonly NativeFileState _fileState = new();
+    // Only an opaque key while the subscriber array holds a strong file reference.
+    internal nint NativeDescriptionIdentity => _fileState.DangerousGetHandle();
 #else
     private int _refCount = 1;
 #endif

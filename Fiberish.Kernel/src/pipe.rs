@@ -1,4 +1,4 @@
-//! Native pipe storage. The host owns endpoint generations, page quota and
+//! Native pipe storage. Rust owns endpoint generations and page quota. The host delivers
 //! wakeups. Its per-pipe gate also spans the guest copy between peek and commit.
 //! No borrowed guest/host slices outlive an ABI call.
 use std::collections::VecDeque;
@@ -11,7 +11,198 @@ const EINVAL: i32 = -22;
 const EPIPE: i32 = -32;
 const ENXIO: i32 = -6;
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+struct Budget {
+    limits: [i32; 3],
+    users: HashMap<i32, i64>,
+}
+#[derive(Clone)]
+pub struct PipeBudget(Arc<Mutex<Budget>>);
+
+#[no_mangle]
+pub extern "C" fn fk_pipe_budget_new() -> *mut PipeBudget {
+    Box::into_raw(Box::new(PipeBudget(Arc::new(Mutex::new(Budget {
+        limits: [1 << 20, 16384, 0],
+        users: HashMap::new(),
+    })))))
+}
+/// # Safety
+/// No caller may use the handle after release. Live pipes have separate holds.
+#[no_mangle]
+pub unsafe extern "C" fn fk_pipe_budget_drop(b: *mut PipeBudget) {
+    drop(unsafe { Box::from_raw(b) });
+}
+#[no_mangle]
+pub extern "C" fn fk_pipe_limit(b: &PipeBudget, key: usize, write: i32, value: i32) -> i32 {
+    let mut budget = b.0.lock().unwrap();
+    let Some(limit) = budget.limits.get_mut(key) else {
+        return EINVAL;
+    };
+    if write != 0 {
+        *limit = value;
+    }
+    *limit
+}
+impl Budget {
+    fn charge(&mut self, uid: i32, pages: i32, soft: bool) -> i32 {
+        if uid < 0 || pages <= 0 {
+            return pages;
+        }
+        let current = self.users.get(&uid).copied().unwrap_or_default();
+        let [_, low, high] = self.limits;
+        let granted = if soft && low > 0 && current.saturating_add(pages as i64) > low as i64 {
+            1
+        } else {
+            pages
+        };
+        let Some(next) = current.checked_add(granted as i64) else {
+            return -1;
+        };
+        if high > 0 && next > high as i64 {
+            return -1;
+        }
+        self.users.insert(uid, next);
+        granted
+    }
+    fn release(&mut self, uid: i32, pages: i32) {
+        if pages <= 0 {
+            return;
+        }
+        if let Some(count) = self.users.get_mut(&uid) {
+            *count -= pages as i64;
+            if *count <= 0 {
+                self.users.remove(&uid);
+            }
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_pipe_charge(b: &PipeBudget, uid: i32, pages: i32, action: i32) -> i32 {
+    let mut budget = b.0.lock().unwrap();
+    if action < 0 {
+        budget.release(uid, pages);
+        return 0;
+    }
+    budget.charge(uid, pages, action == 1)
+}
+struct Charge {
+    budget: PipeBudget,
+    uid: i32,
+    pages: i32,
+}
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.budget.0.lock().unwrap().release(self.uid, self.pages);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_pipe_open(
+    b: &PipeBudget,
+    uid: i32,
+    capacity: i32,
+    packet: i32,
+    error: &mut i32,
+) -> *mut Pipe {
+    let mut size = capacity;
+    let mut charge = None;
+    if uid >= 0 {
+        let mut budget = b.0.lock().unwrap();
+        let max = budget.limits[0].max(PIPE_BUF as i32).min(capacity) as u32;
+        let pages = budget.charge(
+            uid,
+            (max.next_power_of_two() as usize / PIPE_BUF) as i32,
+            true,
+        );
+        if pages < 0 {
+            *error = -1;
+            return std::ptr::null_mut();
+        }
+        size = pages * PIPE_BUF as i32;
+        charge = Some(Charge {
+            budget: b.clone(),
+            uid,
+            pages,
+        });
+    }
+    let p = fk_pipe_new(size, packet);
+    if let Some(pipe) = unsafe { p.as_mut() } {
+        pipe.charge = charge;
+        *error = 0;
+    } else {
+        *error = ENOMEM;
+    }
+    p
+}
+#[no_mangle]
+pub extern "C" fn fk_pipe_restore_charge(p: &mut Pipe, b: &PipeBudget, uid: i32) -> i32 {
+    if p.lifecycle_closed || p.charge.is_some() {
+        return EINVAL;
+    }
+    if uid < 0 {
+        return 0;
+    }
+    let pages = (p.limit / PIPE_BUF) as i32;
+    if fk_pipe_charge(b, uid, pages, 0) < 0 {
+        return -1;
+    }
+    p.charge = Some(Charge {
+        budget: b.clone(),
+        uid,
+        pages,
+    });
+    0
+}
+#[no_mangle]
+pub extern "C" fn fk_pipe_uid(p: &Pipe) -> i32 {
+    p.charge.as_ref().map_or(-1, |c| c.uid)
+}
+
+/// Return the position in the compact root array. Removal swaps in its last
+/// element. Zero means no change, positive adds, negative removes.
+#[no_mangle]
+pub extern "C" fn fk_pipe_async(p: &mut Pipe, identity: usize, flags: i32) -> i32 {
+    let register = !p.lifecycle_closed && flags >= 0 && flags & 0x2000 != 0 && flags & 3 != 1;
+    match (register, p.subscribers.iter().position(|&v| v == identity)) {
+        (true, None) => {
+            p.subscribers.push(identity);
+            p.subscribers.len() as i32
+        }
+        (false, Some(slot)) => {
+            p.subscribers.swap_remove(slot);
+            -(slot as i32 + 1)
+        }
+        _ => 0,
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_pipe_checkpoint(
+    p: &Pipe,
+    named: i32,
+    waiting: i32,
+    max: i32,
+    read: i32,
+) -> i32 {
+    if named != 0 || p.lifecycle_closed || p.reservation != 0 {
+        return 0;
+    }
+    if read != 0 {
+        return i32::from(p.packets.is_none() && p.bytes.is_empty() && !p.writers_closed);
+    }
+    i32::from(
+        p.limit <= max as usize
+            && p.subscribers.is_empty()
+            && waiting == 0
+            && p.readers_closed == (p.readers == 0)
+            && p.writers_closed == (p.writers == 0),
+    )
+}
+
 pub struct Pipe {
+    charge: Option<Charge>,
+    subscribers: Vec<usize>,
     limit: usize,
     bytes: VecDeque<u8>,
     // Entries describe the unread portion of each packet, including a head
@@ -114,6 +305,8 @@ impl Pipe {
 #[no_mangle]
 pub extern "C" fn fk_pipe_new(limit: i32, packet_mode: i32) -> *mut Pipe {
     let mut pipe = Pipe {
+        charge: None,
+        subscribers: Vec::new(),
         limit: 0,
         bytes: VecDeque::new(),
         packets: (packet_mode != 0).then(VecDeque::new),
@@ -166,6 +359,8 @@ pub extern "C" fn fk_pipe_close_begin(p: &mut Pipe) -> i32 {
         return 0;
     }
     p.lifecycle_closed = true;
+    p.charge = None;
+    p.subscribers.clear();
     p.readers_closed = true;
     p.writers_closed = true;
     1
@@ -290,7 +485,38 @@ pub extern "C" fn fk_pipe_resize(p: &mut Pipe, target: i32) -> i32 {
     if target < PIPE_BUF as i32 {
         return EINVAL;
     }
-    p.resize(target as usize)
+    if p.lifecycle_closed {
+        return -9;
+    }
+    if (target as usize) < p.bytes.len() {
+        return EBUSY;
+    }
+    if target as usize == p.limit {
+        return target;
+    }
+    let delta = p
+        .charge
+        .as_ref()
+        .map_or(0, |c| target / (PIPE_BUF as i32) - c.pages);
+    if let Some(c) = &p.charge {
+        if delta > 0 && fk_pipe_charge(&c.budget, c.uid, delta, 0) < 0 {
+            return -1;
+        }
+    }
+    let rc = p.resize(target as usize);
+    if let Some(c) = &mut p.charge {
+        if rc < 0 {
+            if delta > 0 {
+                fk_pipe_charge(&c.budget, c.uid, delta, -1);
+            }
+        } else {
+            if delta < 0 {
+                fk_pipe_charge(&c.budget, c.uid, -delta, -1);
+            }
+            c.pages += delta;
+        }
+    }
+    rc
 }
 
 #[no_mangle]
@@ -481,6 +707,30 @@ pub unsafe extern "C" fn fk_pipe_restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn budget_survives_failed_resize_and_async_reader_controls_checkpoint() {
+        unsafe {
+            let b = fk_pipe_budget_new();
+            fk_pipe_limit(&*b, 1, 1, 2);
+            fk_pipe_limit(&*b, 2, 1, 3);
+            let p = fk_pipe_open(&*b, 7, 65536, 0, &mut 0);
+            assert_eq!(fk_pipe_capacity(&*p), 4096);
+            assert_eq!(fk_pipe_resize(&mut *p, 16384), -1);
+            assert_eq!(fk_pipe_resize(&mut *p, 8192), 8192);
+            assert_eq!(fk_pipe_charge(&*b, 7, 2, 0), -1);
+            fk_pipe_restore_closed(&mut *p, 1, 1);
+            assert_eq!(fk_pipe_checkpoint(&*p, 0, 0, 65536, 0), 1);
+            assert_eq!(fk_pipe_async(&mut *p, 2, 0x2000), 1);
+            assert_eq!(fk_pipe_async(&mut *p, 2, 0x2000), 0);
+            assert_eq!(fk_pipe_checkpoint(&*p, 0, 0, 65536, 0), 0);
+            assert_eq!(fk_pipe_async(&mut *p, 2, 0), -1);
+            assert_eq!(fk_pipe_close_begin(&mut *p), 1);
+            assert_eq!(fk_pipe_charge(&*b, 7, 3, 0), 3);
+            fk_pipe_drop(p);
+            assert_eq!(fk_pipe_charge(&*b, 7, 1, 0), -1);
+            fk_pipe_budget_drop(b);
+        }
+    }
 
     fn pipe(packet: bool) -> Box<Pipe> {
         unsafe { Box::from_raw(fk_pipe_new(4096, packet as i32)) }
