@@ -26,20 +26,24 @@ migrated state directly. The three columns advance independently. See the owners
 - **Scheduling** — Resident workers can claim one additional ordinary
   AArch64 task per lane from a generation-checked, owner-approved prefix.
   Global admission, per-slice host callbacks and the cohort join remain.
-- **VFS** — The Native path controller, namespace, dentry and inode
-  lifetime, superblock index, open descriptions, file notifications and
-  checkpoint plans now use Rust. Audit concurrent descriptor reuse, shared
-  offsets, nested epoll and deadlock graphs, multi-step mutations, directory
-  iteration and generic transfer loops before closing this column.
-- **Memory** — Mapping transactions, sparse transfers, fault and COW
-  decisions, pin plans, page directories, backing holds, pressure policy
-  and checkpoint plans now use Rust. Audit residual physical page ownership,
-  alias lifetime, async pager completion, object attachment and memory
-  syscall sequencing. The C++ MMU still installs translations and handles
-  hardware-facing invalidations.
+- **VFS** — The Native Rust path covers name resolution and mutation
+  policy, directory iteration, mount and inode lifetimes, open descriptions,
+  task file tables, descriptor reuse, offset serialization, generic transfer
+  decisions, file locks, pipe accounting, FIFO rendezvous, event readiness
+  and checkpoint identities. C# supplies driver calls, references to
+  managed objects, guest-buffer access,
+  scheduler wakeups and serialization.
+- **Memory** — Rust owns region labels, heap state, mapping edits, sparse
+  transfers, object attachments, fault and COW decisions, physical page
+  and cache directories, reverse mapping, host window leases, lock runs,
+  quota, pressure, writeback, invalidation plans and snapshot page IDs.
+  C# retains the backing objects, synchronizes their publication with native slot changes, executes
+  I/O and copies bytes. The C++ MMU installs translations and the JIT
+  applies invalidations.
 
-The [module table](native-rust-kernel.md#ownership) describes the Native
-boundary. Managed fallback code under the Browser configuration does not
+The [verification matrix](native-rust-kernel.md#native-verification) records
+the Native regression and guest runs. The
+[module table](native-rust-kernel.md#ownership) describes the Native boundary. Managed fallback code under the Browser configuration does not
 participate in Native execution.
 
 ## Interface and completion criteria
@@ -48,10 +52,10 @@ participate in Native execution.
   references. Reserve IDs before publishing an operation. Retire them only
   after all readers and outstanding completions release their references.
   Persist logical objects, byte names and relationships in checkpoints.
-- Rust owns generic policy and authoritative state. The driver interface
-  carries a filesystem or device ID, operation, arguments, buffer lease and
-  request ID. A C# implementation can return a result, an errno or a pending
-  request. Release metadata locks before calling drivers. Revalidate parent,
+- Rust owns generic policy and authoritative state. A driver effect identifies the
+  operation and its arguments. The host resolves object identities or slots
+  to driver instances, holds the buffer and returns a result or an errno.
+  Pending operations keep their own references through completion. Release metadata locks before calling drivers. Revalidate parent,
   mount and address-space generations after a blocking operation.
 - A mapping edit must validate all ranges and backing references before
   publication. Stop affected engines for destructive edits until page pins,

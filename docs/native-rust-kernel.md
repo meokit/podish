@@ -8,7 +8,7 @@ allocator. All kernel exports use the `fk_` prefix. Rebuild libfibercpu, the Rus
 and the managed assembly together. A pre-migration netstack binary lacks those
 symbols. Wasm32 excludes the Cargo dependency. Browser keeps the managed paths.
 
-See the [migration plan](native-rust-roadmap.md) for the remaining ownership changes.
+See the [migration plan](native-rust-roadmap.md) for the scope and verification criteria.
 
 ## Ownership
 
@@ -24,19 +24,22 @@ See the [migration plan](native-rust-roadmap.md) for the remaining ownership cha
 | [signal](../Fiberish.Kernel/src/signal.rs) | Dispositions, pending queues, masks, delivery and signalfd selection | Guest frames, ptrace, signal delivery and task wake |
 | [vcpu](../Fiberish.Kernel/src/vcpu.rs) | Direct AArch64 SVC dispatch, identity results and private futex operations | Slice admission, handle lifetimes, scheduler handoff and fallback |
 | [futex](../Fiberish.Kernel/src/futex.rs) | Private/shared keyed buckets, tickets, same-slice park and resume, masked wake, two-key operations and completion FIFOs | Guest memory access, PI owner coordination, timers, delivery of wake callbacks |
-| [vma](../Fiberish.Kernel/src/vma.rs) and [edit plans](../Fiberish.Kernel/src/vma/) | Ordered regions, gap search, mapping generation, split/merge, permission and advice transactions, fork, growth, fault and COW decisions, pin plans, sparse page transfers, writeback windows | Host attachments, engine rendezvous, page acquisition, copying bytes, PTE and JIT effects |
-| [mm_syscall](../Fiberish.Kernel/src/mm_syscall.rs) | Mapping arguments, protection, alignment, limit and remap checks | ABI decoding, resource queries and syscall sequencing |
-| [mm_object](../Fiberish.Kernel/src/mm_object.rs), [owner_pages](../Fiberish.Kernel/src/owner_pages.rs), [page_index](../Fiberish.Kernel/src/page_index.rs) | Anonymous object lineage, object references, resident slots, dirty state, sparse and dense PTE directories | Payload roots, backing driver calls and binding lifetime |
-| [pages](../Fiberish.Kernel/src/pages.rs), [page_cache](../Fiberish.Kernel/src/page_cache.rs), [pressure](../Fiberish.Kernel/src/pressure.rs) | Backing page segments, physical reference counters, inode page directory, reclaim and host lock policy | Host memory, file mappings, physical page handoff, driver I/O and OS locking |
-| [coherence](../Fiberish.Kernel/src/coherence.rs) | Deferred remaps, invalidation batches, write protection and address space registration | Engine references, cache reset and TLB actions |
-| [mount](../Fiberish.Kernel/src/mount.rs), [superblock](../Fiberish.Kernel/src/superblock.rs) | Namespace lookup and ordering, mount holds, superblock lifetime and inode membership | Namespace gate, driver roots and release callbacks |
-| [dcache](../Fiberish.Kernel/src/dcache.rs), [inode](../Fiberish.Kernel/src/inode.rs) | Byte keys, IDs, hash state, LRU, aliases, binding reservations, rename and mount exclusion, typed references, mapped address spaces and eviction decisions | Driver inode numbers, directory gates, object roots, notifications and tracing |
-| [path](../Fiberish.Kernel/src/path.rs), [namei](../Fiberish.Kernel/src/namei.rs), [dac](../Fiberish.Kernel/src/dac.rs) | Component walk, link expansion, mount traversal, dirfd, creation, link, rename, unlink and permission checks | Driver lookup, mutation, credentials and delivery of walk results |
-| [fd](../Fiberish.Kernel/src/fd.rs), [file](../Fiberish.Kernel/src/file.rs), [notifier](../Fiberish.Kernel/src/notifier.rs) | Descriptor allocation and replacement, CLOEXEC, fork, range close, file references, flags, seek, offset arithmetic, leases and last-close notification barriers | Binder identity, async I/O, final driver close and signal delivery |
-| [restore_mm](../Fiberish.Kernel/src/restore_mm.rs), [restore_vfs](../Fiberish.Kernel/src/restore_vfs.rs) | Snapshot validation, reconstruction order, page and open description identities | Serialization, rebuilding driver objects and replaying page data |
-| [file_lock](../Fiberish.Kernel/src/file_lock.rs) | POSIX and OFD range conflicts, split/merge and flock | Owner references, cross-inode wait graph and wake callbacks |
-| [pipe](../Fiberish.Kernel/src/pipe.rs) | Ring storage, atomic writes, packets, splice and readiness | Endpoint lifecycle, Guest buffer transfers, wait registration |
-| [epoll](../Fiberish.Kernel/src/epoll.rs) | Interest masks, edges, one-shot state and ready queue rotation | Driver polling, listener subscriptions and wait dispatch |
+| [vma](../Fiberish.Kernel/src/vma.rs) and [edit plans](../Fiberish.Kernel/src/vma/) | Ordered regions, labels, gap search, mapping generation, split/merge, permission and advice transactions, fork, growth, fault and COW decisions, pin plans, sparse page transfers, writeback windows | Host attachments, engine rendezvous, page acquisition, copying bytes, PTE and JIT effects |
+| [mm_syscall](../Fiberish.Kernel/src/mm_syscall.rs) | Mapping arguments, heap and remap actions, lock limits, advice and sync windows | ABI decoding, resource queries and executing requested effects |
+| [mm_object](../Fiberish.Kernel/src/mm_object.rs), [owner_pages](../Fiberish.Kernel/src/owner_pages.rs), [page_index](../Fiberish.Kernel/src/page_index.rs) | Anonymous object lineage, attachment slots, resident transfer, backing visibility, sparse and dense PTE directories | Payload roots, per-owner gates and mapping effects |
+| [rmap](../Fiberish.Kernel/src/rmap.rs), [window_cache](../Fiberish.Kernel/src/window_cache.rs) | Reverse-map aliases, host window identity, page leases, lock runs and retirement | Root arrays, mapped handles and OS lock calls |
+| [sysv_shm](../Fiberish.Kernel/src/sysv_shm.rs) | Shared memory identifiers, attach and removal decisions | Referenced files and address-space effects |
+| [pages](../Fiberish.Kernel/src/pages.rs), [page_cache](../Fiberish.Kernel/src/page_cache.rs), [pressure](../Fiberish.Kernel/src/pressure.rs) | Backing segments and runs, slot generations, page references, inode page directory, writeback plans, quota and reclaim | Host memory, file mappings, physical page handoff, driver I/O and OS locking |
+| [coherence](../Fiberish.Kernel/src/coherence.rs) | Deferred remaps, invalidation batches, write protection, engine membership and observation sequences | Engine references, cache reset and TLB actions |
+| [mount](../Fiberish.Kernel/src/mount.rs), [superblock](../Fiberish.Kernel/src/superblock.rs) | Namespace lookup, mount lifetime and flags, transaction order, superblock lifetime and inode membership | Namespace gate, driver roots and release callbacks |
+| [dcache](../Fiberish.Kernel/src/dcache.rs), [inode](../Fiberish.Kernel/src/inode.rs) | Byte keys, IDs, hash state, LRU, aliases, binding reservations, rename and mount exclusion, typed references, writable opens, mapped address spaces and eviction decisions | Driver inode numbers, directory gates, object roots, notifications and tracing |
+| [directory](../Fiberish.Kernel/src/directory.rs) | Directory record layout, creation reservations and exchange steps | Guest buffers, cancellation hooks and filesystem operations |
+| [path](../Fiberish.Kernel/src/path.rs), [namei](../Fiberish.Kernel/src/namei.rs), [dac](../Fiberish.Kernel/src/dac.rs) | Component walk, link expansion, mount traversal, dirfd, creation, link, rename, unlink, timestamps, file allocation and permission checks | Driver lookup, mutation, credentials and delivery of walk results |
+| [fd](../Fiberish.Kernel/src/fd.rs), [file](../Fiberish.Kernel/src/file.rs), [notifier](../Fiberish.Kernel/src/notifier.rs) | Task to table membership, descriptor allocation and replacement, CLOEXEC, fork, range close, file references, flags, seek, position arbitration, transfer lengths, leases and last-close notification barriers | Binder identity, async I/O, final driver close and signal delivery |
+| [restore_mm](../Fiberish.Kernel/src/restore_mm.rs), [restore_vfs](../Fiberish.Kernel/src/restore_vfs.rs) | Capture IDs, anonymous roots, private page deduplication, snapshot budgets, reconstruction order, page and open description identities | Serialization, rebuilding driver objects and replaying page data |
+| [file_lock](../Fiberish.Kernel/src/file_lock.rs) | POSIX and OFD range conflicts, split/merge, flock and cross-inode wait graph | Owner references and wake callbacks |
+| [pipe](../Fiberish.Kernel/src/pipe.rs) | Ring storage, FIFO endpoint generations, capacity, per-user page charges, async subscribers, packets, splice reservations and readiness | Buffer transfers, reader roots and wait delivery |
+| [epoll](../Fiberish.Kernel/src/epoll.rs) | Interest masks, nested epoll graph, edges, one-shot state and ready queue rotation | Driver polling, listener subscriptions and wait dispatch |
 | [event](../Fiberish.Kernel/src/event.rs) | eventfd counters, timerfd expiration and readiness | Clock conversion, timer registration and notifications |
 
 The C++ CPU/JIT and C# devices, drivers, Binder implementation, concrete
@@ -185,8 +188,8 @@ gate. The lock order is superblock, directory index, Rust object state.
 A rename reserves its resolved source and existing target before invoking
 a driver. Pinning a reserved dentry fails, and a pinned dentry rejects a
 reservation. No mutex is held across the driver call or a FUSE await.
-The reservation covers resolved operands. An absent name has no dentry
-to reserve. Recheck directory state after a blocking driver call.
+For a missing destination the parent and leaf name identify the reservation.
+Recheck directory state after a blocking driver call.
 
 The path controller copies byte paths, requests driver effects one at a
 time and consumes the results before advancing. Native `openat2` enforces
@@ -198,7 +201,9 @@ and parent lookup for creation. `BENEATH`, `IN_ROOT` and `CACHED` return
 A superblock can start a new reference epoch after the previous mount
 has released it. Binding a positive dentry stages its transition before
 the adapter updates alias roots. Failed operations cancel the reservation.
-The final unlinked inode release selects one finalizer. The close barrier
+The final unlinked inode release selects one finalizer. Exec admission
+checks writable opens for `ETXTBSY`. It does not hold the executable
+against new writable opens throughout the life of a running image. The close barrier
 joins the open description and all dependent mappings before emitting the
 close notification.
 
@@ -209,6 +214,10 @@ reserves root storage before publication. A stale edit cannot publish over
 a newer generation. A single successful edit advances the mapping
 generation once. Engine exclusion is still required across the host effects.
 An edit does not roll back an external write already issued to a driver.
+The internal mapping label and the user anonymous name are independent.
+Rust validates the entire window for naming and wipe-on-fork, preserves
+labels through split, remap and fork, and uses the internal label for heap
+growth. Naming an unchanged window needs no additional map slots.
 
 Fault planning separates access checks from the choice of zero, shared,
 private or copied backing. An unpublished zero page has a reservation
@@ -219,6 +228,71 @@ A fallback translation holds its old host page generation until the new
 binding takes over. Dirty file windows use an exclusive virtual end and
 an inclusive last backing page. Code-cache and write-protection sequences
 are independent of the mapping generation.
+
+### File and mapping lifetime
+
+* Path traversal preserves the byte spelling of each component. The directory
+  ABI returns one driver action at a time and owns dirent packing, name
+  reservation tokens and the rollback order for an exchange. Creation also
+  reserves a missing leaf by parent identity and byte name. Cancellation on
+  task retirement and normal completion can both attempt release.
+* Task registration, clone, unshare and retirement update a Rust membership
+  index and the managed root slots under the same gate. A snapshot checks
+  the active table identity and the number of task references. The table
+  gate serializes reference operations with descriptor mutation.
+* File I/O acquires the open description while the descriptor table is
+  protected. Checkpointable reads transfer that reference to the pending
+  operation. Reusing the numerical FD cannot redirect a completion. Rust
+  arbitrates shared offsets and commits only the transferred length. A pipe
+  reservation keeps a pending splice from exposing its source to another
+  reader. Cancellation makes the bytes available again. Each ring holds its
+  charge against a per-scheduler user budget. Resize rolls back a failed
+  reservation and final close releases the charge once.
+* Namespace ownership, the implicit lifetime of an unpublished mount, and
+  temporary file pins have separate transitions. A detached mount remains
+  usable through its last open description and mapping. Named FIFO aliases
+  share a publication gate. A short-lived peer advances a generation even
+  when it closes before the other endpoint resumes.
+* A mapping retains its own inode reference and the required driver
+  resources. Hostfs can duplicate the original handle on Unix after the
+  file has lost its name. A remap can temporarily give two VMAs the same
+  mapping description. Only its final close retires that notification hold.
+  On forced container shutdown, pending operations and process address
+  spaces are retired before closing the namespace.
+* Capture assigns IDs to anonymous roots, detects zero pages and shares
+  one ID among aliases of each private page. Failed copies can cancel their
+  new reservation. Only logical IDs and bytes go into the image.
+* Restore validates description IDs, file-table slots, shared-futex inode
+  groups, detached-file budgets, pipe endpoints and epoll dependencies.
+  The adapter recreates concrete driver objects and supplies the native
+  tables with newly resolved identities.
+
+### Page publication and host effects
+
+* Each address space owns its heap bounds, region index, hot lookup hint,
+  layout and mapping generation. Shared address spaces see the same heap
+  changes. A private clone has independent heap state. File reads retain
+  a reservation that must still match the object, index and range when
+  I/O completes. A stale completion cannot replace a later page.
+* The owner-page directory and its managed roots share a per-owner gate.
+  Transfers lock the two owners in stable order and validate both slots.
+  Allocation for COW runs outside these gates, followed by a fresh probe.
+  A failed allocation or occupied destination keeps the source resident.
+  Reverse-map callbacks receive a snapshot of the original roots even
+  when a callback reuses a slot.
+* Strict anonymous allocation checks quota and charges the pool in the
+  same critical section. Rust selects already published speculative zero
+  pages for discard before requesting reclaim. A bounded pass cannot
+  chase pages concurrently published by other workers. The host releases
+  the pool gate before any reservation callback or reclaim operation.
+* Sparse backing lookups give private pages precedence over shared cache
+  pages. File invalidation computes the complement of resident COW pages
+  within the affected file window. Truncation distinguishes an exposed
+  partial file tail from one shadowed by a private copy. Native host
+  windows track page leases and locked runs until the last release.
+* The engine registry selects live consumers and the minimum observed
+  invalidation sequence. Rust orders the invalidation work. C# retains
+  engine objects and invokes the C++ MMU and JIT at the rendezvous.
 
 ## Resident worker lifetime
 
@@ -300,6 +374,30 @@ callbacks, including when a resumed task waits again on the same key.
 Unclaimed wakes resume normally. No extra runnable token, task pointer
 or local scheduling plan crosses a checkpoint.
 
+## Native verification
+
+The macOS arm64 check used Rust 1.99.1 and .NET SDK 12.0.100-alpha.1.26604.107.
+The incremental .NET commands used `-p:FiberishSkipNativeBuild=true` with
+the existing C++ artifacts. The Rust library and managed code were rebuilt.
+The commands below include the C++ build for a fresh checkout.
+
+| Configuration | Passed | Skipped |
+| --- | ---: | ---: |
+| Rust debug and release, each | 211 | 0 |
+| Native Release | 3251 | 1 |
+| AArch64 SMP Debug | 3318 | 1 |
+| AArch64 and i386 SMP Release | 3327 | 1 |
+| NativeAOT AArch64 guest suite per vCPU count (1, 2, 4) | 15 | 0 |
+| Same binary, 4 vCPUs with `FIBERISH_DISABLE_NATIVE_VCPU=1` | 15 | 0 |
+
+The opt-out changes direct syscall dispatch. Both paths use the Rust VFS
+and memory manager. The .NET suites use normal test parallelism. The single existing skip is
+`NativeContainer_ImageBacked_StartStopStart_DoesNotLoseExecutable` because
+its guest asset is outside the fixture. Snapshot integration tests cover
+restoring process graphs, shared tmpfs and overlay mappings, open files and
+blocked operations. The CLI guest suite checks live execution separately.
+These are correctness checks. They do not measure GC or throughput changes.
+
 ## Reproduction
 
 Use the SDK in global.json and the [native build prerequisites](build-presets.md).
@@ -314,13 +412,18 @@ dotnet test Fiberish.Tests -c Release -p:AArch64Jit=ON -p:FiberI386Smp=true
 dotnet publish Podish.Cli -c Release -r osx-arm64 -p:AArch64Jit=ON -p:PublishAot=true -m:1
 cli=Podish.Cli/bin/aarch64-smp/Release/net12.0/osx-arm64/publish/Podish.Cli
 python3 tests/aarch64/native-kernel.py "$cli" --vcpus 1
+python3 tests/aarch64/native-kernel.py "$cli" --vcpus 2
 python3 tests/aarch64/native-kernel.py "$cli" --vcpus 4
 ```
 
 The runner also accepts a managed Podish.Cli.dll. The first guest exercises
 thread identity, signal delivery, pipe duplication, epoll, eventfd, timerfd,
 mprotect, fork, COW, wait and resource limit isolation in one process tree.
-The second guest checks masked waits, CMP_REQUEUE, WAKE_OP and cross-process
+The [VFS and MM guest](../tests/aarch64/native-vfs-mm.c) runs on both
+tmpfs and the Hostfs root. It checks shared offsets after dup, rename,
+unlink before mmap, private and shared faults after close, fork, COW,
+writeback and a partial unmap. The futex guest checks masked waits,
+CMP_REQUEUE, WAKE_OP and cross-process
 shared mapping identity after fork. Eleven stress cases then cover oversubscribed compute, futex,
 first-touch faults, FD operations, clocks and identity reads.
 
