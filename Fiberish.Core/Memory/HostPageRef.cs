@@ -215,7 +215,7 @@ internal sealed class OwnerRmapTracker
         private static long _nextIdentity;
         private readonly NativeAliasIndex _index = new();
         internal NativeAliasBindings(int capacity) { }
-        private static ulong Id(object value) => Identities.GetValue(value,
+        internal static ulong Id(object value) => Identities.GetValue(value,
             static _ => new Identity(unchecked((ulong)Interlocked.Increment(ref _nextIdentity)))).Value;
         internal void Add(AliasIndexKey key, int value)
         {
@@ -237,6 +237,7 @@ internal sealed class OwnerRmapTracker
         private HostPageRmapRef[]? _entries;
 #if FIBER_NATIVE_KERNEL
         private NativeAliasBindings? _entryIndices;
+        private NativeSmallAliasIndex _smallIndex;
 #else
         private Dictionary<AliasIndexKey, int>? _entryIndices;
 #endif
@@ -253,6 +254,9 @@ internal sealed class OwnerRmapTracker
             {
                 _singleEntry = entry;
                 _count = 1;
+#if FIBER_NATIVE_KERNEL
+                RebuildSmallIndex();
+#endif
                 previous = default;
                 existed = false;
                 return;
@@ -260,7 +264,7 @@ internal sealed class OwnerRmapTracker
 
             if (_count == 1)
             {
-                if (_singleEntry.GetKey().Equals(key))
+                if (MatchesSingle(key))
                 {
                     previous = _singleEntry;
                     _singleEntry = entry;
@@ -273,6 +277,9 @@ internal sealed class OwnerRmapTracker
                 _entries[1] = entry;
                 _singleEntry = default;
                 _count = 2;
+#if FIBER_NATIVE_KERNEL
+                RebuildSmallIndex();
+#endif
                 previous = default;
                 existed = false;
                 return;
@@ -290,6 +297,9 @@ internal sealed class OwnerRmapTracker
             EnsureEntryCapacity(insertIndex + 1);
             _entries![insertIndex] = entry;
             _count = insertIndex + 1;
+#if FIBER_NATIVE_KERNEL
+            if (_count <= SmallEntryThreshold) RebuildSmallIndex();
+#endif
             previous = default;
             existed = false;
 
@@ -313,7 +323,7 @@ internal sealed class OwnerRmapTracker
 
             if (_count == 1)
             {
-                if (!_singleEntry.GetKey().Equals(key))
+                if (!MatchesSingle(key))
                 {
                     removed = default;
                     return false;
@@ -361,7 +371,7 @@ internal sealed class OwnerRmapTracker
             System.Diagnostics.Debug.Assert(oldKey.OwnerKind == newKey.OwnerKind && oldKey.PageIndex == newKey.PageIndex);
             if (_count == 1)
             {
-                if (!_singleEntry.GetKey().Equals(oldKey))
+                if (!MatchesSingle(oldKey))
                 {
                     previous = default;
                     return false;
@@ -369,6 +379,9 @@ internal sealed class OwnerRmapTracker
 
                 previous = _singleEntry;
                 _singleEntry = newEntry;
+#if FIBER_NATIVE_KERNEL
+                RebuildSmallIndex();
+#endif
                 return true;
             }
 
@@ -395,6 +408,9 @@ internal sealed class OwnerRmapTracker
 
             previous = _entries![index];
             _entries[index] = newEntry;
+#if FIBER_NATIVE_KERNEL
+            if (_entryIndices == null) RebuildSmallIndex();
+#endif
             return true;
         }
 
@@ -446,7 +462,7 @@ internal sealed class OwnerRmapTracker
 
             if (_count == 1)
             {
-                if (_singleEntry.GetKey().Equals(key))
+                if (MatchesSingle(key))
                 {
                     index = 0;
                     return true;
@@ -477,6 +493,11 @@ internal sealed class OwnerRmapTracker
 
         private bool TryGetIndexLinear(HostPageRmapKey key, out int index)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!MatchesBucket(key)) { index = -1; return false; }
+            index = _smallIndex.Find(NativeAliasBindings.Id(key.Mm), NativeAliasBindings.Id(key.Vma));
+            return index >= 0;
+#else
             var entries = _entries!;
             for (var i = 0; i < _count; i++)
             {
@@ -489,7 +510,30 @@ internal sealed class OwnerRmapTracker
 
             index = -1;
             return false;
+#endif
         }
+
+        private bool MatchesSingle(HostPageRmapKey key)
+        {
+#if FIBER_NATIVE_KERNEL
+            return _singleEntry.OwnerKind == key.OwnerKind && _singleEntry.PageIndex == key.PageIndex &&
+                   _smallIndex.Find(NativeAliasBindings.Id(key.Mm), NativeAliasBindings.Id(key.Vma)) == 0;
+#else
+            return _singleEntry.GetKey().Equals(key);
+#endif
+        }
+
+#if FIBER_NATIVE_KERNEL
+        private void RebuildSmallIndex()
+        {
+            _smallIndex.Clear();
+            for (var i = 0; i < _count; i++)
+            {
+                var entry = _count == 1 ? _singleEntry : _entries![i];
+                _smallIndex.Add(NativeAliasBindings.Id(entry.Mm), NativeAliasBindings.Id(entry.Vma));
+            }
+        }
+#endif
 
         private void EnsureEntryCapacity(int requiredCount)
         {
@@ -540,11 +584,19 @@ internal sealed class OwnerRmapTracker
                 entries[0] = default;
                 _entries = null;
                 _entryIndices = null;
+#if FIBER_NATIVE_KERNEL
+                RebuildSmallIndex();
+#endif
                 return;
             }
 
             if (_count <= SmallEntryThreshold)
+            {
                 _entryIndices = null;
+#if FIBER_NATIVE_KERNEL
+                RebuildSmallIndex();
+#endif
+            }
         }
 
         private void Clear()
@@ -553,6 +605,9 @@ internal sealed class OwnerRmapTracker
             _singleEntry = default;
             _entries = null;
             _entryIndices = null;
+#if FIBER_NATIVE_KERNEL
+            _smallIndex.Clear();
+#endif
         }
     }
 
@@ -1067,6 +1122,12 @@ internal struct HostPageRef
                 return true;
 
             ownerBinding.Validate(page.Kind);
+#if FIBER_NATIVE_KERNEL
+            var result = page.References!.Bind(ownerBinding);
+            if (result < 0)
+                throw new InvalidOperationException($"Host page {page.Ptr} is already bound to a different owner root.");
+            if (result == 1) SetOwnerBinding(ref page, ownerBinding);
+#else
             if (page.HasOwnerRoot)
             {
                 var existing = GetOwnerBinding(ref page);
@@ -1080,6 +1141,7 @@ internal struct HostPageRef
             }
 
             page.OwnerResidentCount++;
+#endif
         }
 
         return true;
@@ -1100,12 +1162,18 @@ internal struct HostPageRef
             if (page.Kind == HostPageKind.Zero || !page.HasOwnerRoot)
                 return true;
 
+#if FIBER_NATIVE_KERNEL
+            if (page.References!.Matches(ownerBinding) < 0)
+#else
             var existing = GetOwnerBinding(ref page);
             if (!existing.Matches(ownerBinding))
+#endif
                 throw new InvalidOperationException(
                     $"Host page {page.Ptr} attempted to unbind a non-owning owner root.");
 
+#if !FIBER_NATIVE_KERNEL
             ownerBinding = existing;
+#endif
         }
 
         if (TryGetLiveSlot(out owner, out slot))
@@ -1117,12 +1185,13 @@ internal struct HostPageRef
                     return false;
 
                 ref var page = ref slotRef.Page;
+#if FIBER_NATIVE_KERNEL
+                var result = page.References!.Unbind(ownerBinding);
+                if (result <= 0) return false;
+                if (result == 1)
+#else
                 if (!page.HasOwnerRoot || !GetOwnerBinding(ref page).Matches(ownerBinding))
                     return false;
-
-#if FIBER_NATIVE_KERNEL
-                if (page.References!.Unbind() == 0)
-#else
                 if (page.OwnerResidentCount > 0)
                     page.OwnerResidentCount--;
 
@@ -1153,6 +1222,14 @@ internal struct HostPageRef
                 return OwnerRootTransferResult.Transferred;
 
             newBinding.Validate(page.Kind);
+#if FIBER_NATIVE_KERNEL
+            var transfer = page.References!.Transfer(oldBinding, newBinding);
+            if (transfer < 0)
+                throw new InvalidOperationException($"Host page {page.Ptr} attempted to transfer from a non-owning owner root.");
+            if (transfer == 0) return OwnerRootTransferResult.NeedsCowCopy;
+            if (transfer == 2) SetOwnerBinding(ref page, newBinding);
+            return OwnerRootTransferResult.Transferred;
+#else
             if (!page.HasOwnerRoot)
             {
                 SetOwnerBinding(ref page, newBinding);
@@ -1168,17 +1245,14 @@ internal struct HostPageRef
             if (existing.Matches(newBinding))
                 return OwnerRootTransferResult.Transferred;
 
-#if FIBER_NATIVE_KERNEL
-            if (page.References!.Transferable)
-#else
             if (page.OwnerResidentCount <= 1)
-#endif
             {
                 SetOwnerBinding(ref page, newBinding);
                 return OwnerRootTransferResult.Transferred;
             }
 
             return OwnerRootTransferResult.NeedsCowCopy;
+#endif
         }
     }
 
@@ -1935,6 +2009,12 @@ internal sealed class HostPageManager : IDisposable
             return;
 
         ownerBinding.Validate(page.Kind);
+#if FIBER_NATIVE_KERNEL
+        var result = page.References!.Bind(ownerBinding);
+        if (result < 0)
+            throw new InvalidOperationException($"Host page {page.Ptr} is already bound to a different owner root.");
+        if (result == 1) SetOwnerBinding(ref page, ownerBinding);
+#else
         if (page.HasOwnerRoot)
         {
             var existing = GetOwnerBinding(ref page);
@@ -1948,6 +2028,7 @@ internal sealed class HostPageManager : IDisposable
         }
 
         page.OwnerResidentCount++;
+#endif
     }
 
     internal HostPageRefStatsSnapshot CaptureStats()

@@ -291,6 +291,7 @@ pub unsafe extern "C" fn fk_page_directory_clear(directory: *mut PageDirectory) 
 pub struct PageReferences {
     counts: [std::sync::atomic::AtomicI32; 3],
     flags: std::sync::atomic::AtomicU8,
+    owner: std::sync::Mutex<Option<(u64, u32, u32)>>,
 }
 
 #[no_mangle]
@@ -298,7 +299,110 @@ pub extern "C" fn fk_page_refs_new() -> *mut PageReferences {
     Box::into_raw(Box::new(PageReferences {
         counts: std::array::from_fn(|_| std::sync::atomic::AtomicI32::new(0)),
         flags: std::sync::atomic::AtomicU8::new(0),
+        owner: std::sync::Mutex::new(None),
     }))
+}
+/// Bind a resident owner. Returns 1 for first binding, 2 for another
+/// matching resident, and -1 for a different owner.
+/// # Safety
+/// State must be live; caller holds the host page gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_owner_bind(
+    state: *const PageReferences,
+    id: u64,
+    index: u32,
+    kind: u32,
+) -> i32 {
+    let state = unsafe { &*state };
+    let mut owner = state.owner.lock().unwrap();
+    let key = (id, index, kind);
+    let result = match *owner {
+        None => {
+            *owner = Some(key);
+            1
+        }
+        Some(current) if current == key => 2,
+        _ => return -1,
+    };
+    state.counts[2].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    result
+}
+/// Returns 1 for a matching owner, 0 for no owner, and -1 for mismatch.
+/// # Safety
+/// State must be live; caller holds the host page gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_owner_matches(
+    state: *const PageReferences,
+    id: u64,
+    index: u32,
+    kind: u32,
+) -> i32 {
+    match *unsafe { &*state }.owner.lock().unwrap() {
+        None => 0,
+        Some(key) if key == (id, index, kind) => 1,
+        _ => -1,
+    }
+}
+/// Unbind matching owner; 1 means the last owner was removed, 2 means another
+/// resident remains, 0 means no owner, -1 means the owner changed.
+/// # Safety
+/// State must be live; caller holds the host page gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_owner_unbind(
+    state: *const PageReferences,
+    id: u64,
+    index: u32,
+    kind: u32,
+) -> i32 {
+    let state = unsafe { &*state };
+    let mut owner = state.owner.lock().unwrap();
+    match *owner {
+        None => return 0,
+        Some(key) if key != (id, index, kind) => return -1,
+        _ => {}
+    }
+    let count = &state.counts[2];
+    if count.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    if count.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        *owner = None;
+        1
+    } else {
+        2
+    }
+}
+/// Returns -1 for a mismatched old owner, 0 when a COW copy is needed,
+/// 1 when unchanged, and 2 when the new root should be published.
+/// # Safety
+/// State must be live; caller holds the host page gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_owner_transfer(
+    state: *const PageReferences,
+    old_id: u64,
+    old_index: u32,
+    old_kind: u32,
+    new_id: u64,
+    new_index: u32,
+    new_kind: u32,
+) -> i32 {
+    let state = unsafe { &*state };
+    let mut owner = state.owner.lock().unwrap();
+    let new = (new_id, new_index, new_kind);
+    match *owner {
+        None => {
+            *owner = Some(new);
+            state.counts[2].store(1, std::sync::atomic::Ordering::SeqCst);
+            2
+        }
+        Some(current) if current != (old_id, old_index, old_kind) => -1,
+        Some(current) if current == new => 1,
+        Some(_) if state.counts[2].load(std::sync::atomic::Ordering::SeqCst) <= 1 => {
+            *owner = Some(new);
+            2
+        }
+        Some(_) => 0,
+    }
 }
 /// # Safety
 /// The state must remain live and bit must be one of 1, 2 or 4.
@@ -402,6 +506,7 @@ mod reference_tests {
         let state = PageReferences {
             counts: std::array::from_fn(|_| std::sync::atomic::AtomicI32::new(0)),
             flags: std::sync::atomic::AtomicU8::new(0),
+            owner: std::sync::Mutex::new(None),
         };
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -415,6 +520,25 @@ mod reference_tests {
             }
         });
         assert_eq!(unsafe { fk_page_refs_get(&state, 0) }, 8000);
+    }
+
+    #[test]
+    fn owner_roots_reject_conflicts_and_require_cow_for_shared_residents() {
+        unsafe {
+            let page = fk_page_refs_new();
+            assert_eq!(fk_page_owner_bind(page, 10, 4, 1), 1);
+            assert_eq!(fk_page_owner_bind(page, 10, 4, 1), 2);
+            assert_eq!(fk_page_owner_bind(page, 11, 4, 1), -1);
+            assert_eq!(fk_page_owner_matches(page, 10, 4, 1), 1);
+            assert_eq!(fk_page_owner_transfer(page, 10, 4, 1, 11, 4, 1), 0);
+            assert_eq!(fk_page_owner_unbind(page, 11, 4, 1), -1);
+            assert_eq!(fk_page_owner_unbind(page, 10, 4, 1), 2);
+            assert_eq!(fk_page_owner_transfer(page, 10, 4, 1, 11, 4, 1), 2);
+            assert_eq!(fk_page_owner_matches(page, 10, 4, 1), -1);
+            assert_eq!(fk_page_owner_unbind(page, 11, 4, 1), 1);
+            assert_eq!(fk_page_owner_matches(page, 11, 4, 1), 0);
+            fk_page_refs_drop(page);
+        }
     }
 
     #[test]
@@ -523,9 +647,66 @@ pub unsafe extern "C" fn fk_alias_index_remove(
     }
 }
 
+/// Inline index for the common one-to-four reverse-map aliases. The managed
+/// bucket embeds this value, so the native index needs no heap allocation.
+#[repr(C)]
+#[derive(Default)]
+pub struct SmallAliasIndex {
+    mm: [u64; 4],
+    vma: [u64; 4],
+    count: u32,
+}
+/// # Safety
+/// Index must be live and exclusively accessed under the owner gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_alias_small_clear(index: *mut SmallAliasIndex) {
+    *unsafe { &mut *index } = SmallAliasIndex::default();
+}
+/// # Safety
+/// Index must be live and exclusively accessed under the owner gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_alias_small_add(index: *mut SmallAliasIndex, mm: u64, vma: u64) -> i32 {
+    let index = unsafe { &mut *index };
+    let slot = index.count as usize;
+    if slot >= 4 {
+        return 0;
+    }
+    index.mm[slot] = mm;
+    index.vma[slot] = vma;
+    index.count += 1;
+    1
+}
+/// # Safety
+/// Index must be live and protected against mutation.
+#[no_mangle]
+pub unsafe extern "C" fn fk_alias_small_find(
+    index: *const SmallAliasIndex,
+    mm: u64,
+    vma: u64,
+) -> i32 {
+    let index = unsafe { &*index };
+    (0..index.count as usize)
+        .find(|&i| index.mm[i] == mm && index.vma[i] == vma)
+        .map_or(-1, |i| i as i32)
+}
 #[cfg(test)]
 mod alias_tests {
     use super::*;
+    #[test]
+    fn inline_small_alias_index_finds_rebuilt_slots() {
+        let mut index = SmallAliasIndex::default();
+        unsafe {
+            assert_eq!(fk_alias_small_find(&index, 1, 2), -1);
+            assert_eq!(fk_alias_small_add(&mut index, 1, 2), 1);
+            assert_eq!(fk_alias_small_add(&mut index, 1, 3), 1);
+            assert_eq!(fk_alias_small_find(&index, 1, 3), 1);
+            fk_alias_small_clear(&mut index);
+            assert_eq!(fk_alias_small_add(&mut index, 1, 3), 1);
+            assert_eq!(fk_alias_small_find(&index, 1, 3), 0);
+            assert_eq!(fk_alias_small_find(&index, 1, 2), -1);
+        }
+    }
+
     #[test]
     fn alias_insert_rebind_and_remove() {
         unsafe {
