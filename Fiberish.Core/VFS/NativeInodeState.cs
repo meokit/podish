@@ -16,6 +16,8 @@ internal sealed class NativeInodeState : SafeHandleZeroOrMinusOneIsInvalid
     internal int Ref(InodeRefKind kind, int delta) => fk_inode_ref(this, (uint)kind, delta);
     internal int SetLinks(int value) => fk_inode_set_links(this, value);
     internal int Link(int defaultCount, int delta, out int initialized) => fk_inode_link(this, defaultCount, delta, out initialized);
+    [DllImport(NativeKernel.Library)] private static extern int fk_inode_candidate(NativeInodeState state, int root);
+    internal bool Candidate(bool root) => fk_inode_candidate(this, root ? 1 : 0) != 0;
     internal bool Evict() => fk_inode_evict(this) != 0;
     internal bool FinalizeDelete() => fk_inode_finalize(this) != 0;
     internal void FinalizeDone() => fk_inode_finalize_done(this);

@@ -87,6 +87,9 @@ struct SubtreeNode {
 }
 #[derive(Default)]
 pub struct SubtreePlan {
+    blocked: HashSet<i64>,
+    pending: Vec<i64>,
+    discovered: HashSet<i64>,
     nodes: std::collections::HashMap<i64, SubtreeNode>,
 }
 #[repr(C)]
@@ -132,6 +135,38 @@ pub unsafe extern "C" fn fk_subtree_plan_edge(plan: *mut SubtreePlan, parent: i6
         .children
         .push(child);
 }
+// The adapter retains the roots. Graph discovery and dynamic protection of
+// mounted descendants stay with the plan, including children added after
+// the snapshot and mounts established during the reclaim pass.
+#[no_mangle]
+pub extern "C" fn fk_subtree_discover(plan: &mut SubtreePlan, id: i64) -> i32 {
+    if !plan.discovered.insert(id) {
+        return 0;
+    }
+    plan.pending.push(id);
+    1
+}
+#[no_mangle]
+pub extern "C" fn fk_subtree_next(plan: &mut SubtreePlan) -> i64 {
+    plan.pending.pop().unwrap_or(0)
+}
+#[no_mangle]
+pub extern "C" fn fk_subtree_recheck(
+    plan: &mut SubtreePlan,
+    id: i64,
+    blocked: i32,
+    child: i64,
+    mounted: i32,
+) -> i32 {
+    if blocked != 0
+        || mounted != 0
+        || (child != 0 && (!plan.nodes.contains_key(&child) || plan.blocked.contains(&child)))
+    {
+        plan.blocked.insert(id);
+    }
+    i32::from(!plan.blocked.contains(&id))
+}
+
 /// Computes postorder and mount-protected paths. The caller revalidates every
 /// planned transition under the host gate before changing driver objects.
 /// # Safety
@@ -205,6 +240,9 @@ mod tests {
             assert_eq!(blocked(2), 1);
             assert_eq!(blocked(3), 0);
             assert_eq!(steps[2].id, 1);
+            assert_eq!(fk_subtree_recheck(&mut *plan, 3, 0, 0, 0), 1);
+            assert_eq!(fk_subtree_recheck(&mut *plan, 3, 0, 5, 0), 0);
+            assert_eq!(fk_subtree_recheck(&mut *plan, 1, 0, 3, 0), 0);
             fk_subtree_plan_drop(plan);
         }
     }

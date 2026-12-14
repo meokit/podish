@@ -525,3 +525,72 @@ mod lru_tests {
         assert_eq!(fk_dentry_lru_unregister(&mut lru, 2), 0);
     }
 }
+// The directory adapter stages the new CLR root before committing, then retires
+// the previous root. No managed calls occur between pin validation, hash state
+// changes and publication. Concurrent exchanges acquire state locks by identity.
+#[no_mangle]
+pub unsafe extern "C" fn fk_dcache_publish(
+    cache: &mut Dcache,
+    hash: i32,
+    bytes: *const u8,
+    len: usize,
+    old: u64,
+    next: u64,
+    before: &DentryState,
+    after: &DentryState,
+) -> i32 {
+    let key = unsafe { name(bytes, len) };
+    if cache.lookup(hash, key) != old || (old == 0 && next == 0) {
+        return 0;
+    }
+    if old != 0 && (next == 0 || before.id != after.id) {
+        let mut new = if next != 0 && after.id < before.id {
+            Some(after.fields.lock().unwrap())
+        } else {
+            None
+        };
+        let mut previous = before.fields.lock().unwrap();
+        if previous.pins != 0 {
+            return 0;
+        }
+        if next == 0 {
+            cache.remove(hash, key);
+        } else {
+            let replacement = new.get_or_insert_with(|| after.fields.lock().unwrap());
+            cache.set(hash, key, next);
+            replacement.hashed = true;
+        }
+        previous.hashed = false;
+    } else {
+        let mut current = after.fields.lock().unwrap();
+        cache.set(hash, key, next);
+        current.hashed = true;
+    }
+    1
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    #[test]
+    fn pin_and_stale_slot_cannot_be_overwritten() {
+        let a = unsafe { Box::from_raw(fk_dentry_new()) };
+        let b = unsafe { Box::from_raw(fk_dentry_new()) };
+        let mut cache = Dcache::default();
+        let change = |c: &mut Dcache, old, new, x: &DentryState, y: &DentryState| unsafe {
+            fk_dcache_publish(c, 1, b"name".as_ptr(), 4, old, new, x, y)
+        };
+        assert_eq!(change(&mut cache, 0, 1, &a, &a), 1);
+        assert_eq!(fk_dentry_pin(&a, 1), 1);
+        assert_eq!(change(&mut cache, 1, 2, &a, &b), 0);
+        assert_eq!(change(&mut cache, 1, 0, &a, &a), 0);
+        assert_eq!(cache.lookup(1, b"name"), 1);
+        assert_eq!(fk_dentry_pin(&a, -1), 1);
+        assert_eq!(change(&mut cache, 1, 2, &a, &b), 1);
+        assert_eq!(fk_dentry_hashed(&a), 0);
+        assert_eq!(fk_dentry_hashed(&b), 1);
+        assert_eq!(change(&mut cache, 1, 0, &a, &a), 0);
+        assert_eq!(change(&mut cache, 2, 0, &b, &b), 1);
+        assert_eq!(fk_dentry_hashed(&b), 0);
+    }
+}

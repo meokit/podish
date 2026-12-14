@@ -124,22 +124,7 @@ public static class VfsShrinker
 
 #if FIBER_NATIVE_KERNEL
         using var plan = new NativeSubtreePlan();
-        var roots = new Dictionary<long, Dentry>();
-        var stack = new Stack<Dentry>();
-        stack.Push(root);
-        while (stack.Count > 0)
-        {
-            var current = stack.Pop();
-            if (!roots.TryAdd(current.Id, current)) continue;
-            plan.Node(current);
-            if (current.IsMounted || ReferenceEquals(current, current.SuperBlock.Root)) continue;
-            foreach (var child in current.Children.Values.ToList())
-            {
-                plan.Edge(current, child);
-                stack.Push(child);
-            }
-        }
-        var steps = plan.Snapshot(root);
+        var steps = plan.Build(root);
 #else
         // Walk first, then reclaim in reverse (children before parents).
         // Reclaim only dentry objects that are fully reclaimable.
@@ -159,16 +144,19 @@ public static class VfsShrinker
                 stack.Push(child);
         }
 
-#endif
-
         var mountProtected = new HashSet<Dentry>();
+#endif
         long dropped = 0;
 #if FIBER_NATIVE_KERNEL
         foreach (var step in steps)
         {
-            var current = roots[step.Id];
+            var current = plan.Root(step.Id);
             using var reclaimScope = current.SuperBlock.Lock.EnterScope();
-            if (current.IsMounted || ReferenceEquals(current, current.SuperBlock.Root)) continue;
+            if (current.IsMounted || ReferenceEquals(current, current.SuperBlock.Root))
+            {
+                _ = plan.CanDetach(step, current);
+                continue;
+            }
 #else
         for (var i = traversal.Count - 1; i >= 0; i--)
         {
@@ -180,10 +168,9 @@ public static class VfsShrinker
                 "VfsShrinker.DetachCachedSubtree.prune-children");
 
 #if FIBER_NATIVE_KERNEL
-            var protectsMountPath = step.Protected != 0;
+            if (!plan.CanDetach(step, current)) continue;
 #else
             var protectsMountPath = false;
-#endif
             foreach (var child in current.Children.Values)
                 if (child.IsMounted || mountProtected.Contains(child))
                 {
@@ -197,9 +184,6 @@ public static class VfsShrinker
                 continue;
             }
 
-#if FIBER_NATIVE_KERNEL
-            if (!current.IsReclaimable(ReferenceEquals(current, current.SuperBlock.Root))) continue;
-#else
             if (current.DentryRefCount > 0) continue;
 #endif
 
@@ -233,7 +217,11 @@ public static class VfsShrinker
 
             var rootInode = sb.Root?.Inode;
             candidates = sb.Inodes
+#if FIBER_NATIVE_KERNEL
+                .Where(inode => inode.IsEvictionCandidate(rootInode))
+#else
                 .Where(inode => !ReferenceEquals(inode, rootInode) && inode.RefCount == 0 && !inode.IsCacheEvicted)
+#endif
                 .ToList();
         }
 

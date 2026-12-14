@@ -16,6 +16,38 @@ public sealed class NativeDentryChildren : IEnumerable<KeyValuePair<FsName, Dent
     public int Count { get { lock (_roots) return _cache == null ? 0 : checked((int)fk_dcache_count(_cache)); } }
     public IEnumerable<Dentry> Values => this.Select(static pair => pair.Value);
 
+    // Only Dentry mutators publish hash state. The raw collection API is also
+    // used for isolated indexes which do not represent a live parent.
+    internal unsafe bool Publish(ReadOnlySpan<byte> key, Dentry? next, out Dentry? previous)
+    {
+        lock (_roots)
+        {
+            previous = null;
+            if (_cache == null && next == null) return false;
+            _cache ??= new Handle(fk_dcache_new());
+            var hash = FsName.ComputeHash(key);
+            fixed (byte* bytes = key)
+            {
+                var old = fk_dcache_lookup(_cache, hash, bytes, (nuint)key.Length);
+                if (old != 0) previous = _roots[old].Value;
+                if (previous == null && next == null) return false;
+                var id = next == null ? 0UL : checked(++_nextRoot);
+                if (next != null) _roots.Add(id, new(next.Name, next));
+                if (fk_dcache_publish(_cache, hash, bytes, (nuint)key.Length, old, id,
+                        (previous ?? next!).CacheState, (next ?? previous!).CacheState) == 0)
+                {
+                    if (id != 0) _roots.Remove(id);
+                    return false;
+                }
+                if (old != 0) _roots.Remove(old);
+                return true;
+            }
+        }
+    }
+
+    [DllImport(Lib)] private static extern unsafe int fk_dcache_publish(Handle cache, int hash, byte* key, nuint length,
+        ulong old, ulong next, NativeDentryState previous, NativeDentryState replacement);
+
     public unsafe void Set(FsName key, Dentry value)
     {
         lock (_roots)

@@ -812,6 +812,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     public int LinkCount => _nativeState.Get(5);
     public bool HasExplicitLinkCount => _nativeState.Get(6) != 0;
     public bool IsCacheEvicted => _nativeState.Get(7) != 0;
+    internal bool IsEvictionCandidate(Inode? root) => _nativeState.Candidate(ReferenceEquals(this, root));
     public bool IsFinalized => _nativeState.Get(8) != 0;
 #else
     public int LinkCount { get; private set; }
@@ -4714,6 +4715,7 @@ public class Dentry
 {
 #if FIBER_NATIVE_KERNEL
     private readonly NativeDentryState _nativeState = new();
+    internal NativeDentryState CacheState => _nativeState;
 #else
     private static long _nextId;
     private int _mountCount;
@@ -4943,6 +4945,15 @@ public class Dentry
         using var cacheScope = SuperBlock.Lock.EnterScope();
 #endif
         child.EnsureTrackedBySuperBlock(reason, "child-track");
+#if FIBER_NATIVE_KERNEL
+        if (!Children.Publish(child.Name.Bytes, child, out _))
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Dentry.CacheChild replacing mounted child parent={Name.ToDebugString()} child={child.Name.ToDebugString()} reason={reason}");
+            return;
+        }
+        child.Parent = this;
+#else
         child.Parent = this;
         if (Children.TryGetValue(child.Name, out var replaced) && !ReferenceEquals(replaced, child))
         {
@@ -4958,6 +4969,7 @@ public class Dentry
 
         Children.Set(child.Name, child);
         child.SetHashedState(true);
+#endif
         child.AssertMountedCacheInvariant(reason, "cache-child");
         VfsDebugTrace.RecordDentryCacheUpdate(this, child, "cache-add", reason);
     }
@@ -4966,7 +4978,15 @@ public class Dentry
     {
 #if FIBER_NATIVE_KERNEL
         using var cacheScope = SuperBlock.Lock.EnterScope();
-#endif
+        if (!Children.Publish(name, null, out removed) || removed == null)
+        {
+            if (removed != null)
+                VfsDebugTrace.FailInvariant(
+                    $"Dentry.TryUncacheChild mounted child parent={Name.ToDebugString()} child={FsEncoding.DecodeUtf8Lossy(name)} reason={reason}");
+            removed = null;
+            return false;
+        }
+#else
         if (!Children.TryGetValue(name, out var target))
         {
             removed = null;
@@ -4992,6 +5012,7 @@ public class Dentry
         }
 
         removed.SetHashedState(false);
+#endif
         VfsDebugTrace.RecordDentryCacheUpdate(this, removed, "cache-remove", reason);
         return true;
     }
@@ -5019,6 +5040,9 @@ public class Dentry
         var removedCount = 0;
         foreach (var key in keys)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!Children.Publish(key.Bytes, null, out var child) || child == null) continue;
+#else
             if (!Children.TryGetValue(key, out var child))
                 continue;
 
@@ -5033,6 +5057,7 @@ public class Dentry
                 continue;
 
             child.SetHashedState(false);
+#endif
             VfsDebugTrace.RecordDentryCacheUpdate(this, child, "cache-clear", reason);
             removedCount++;
         }

@@ -106,6 +106,11 @@ pub unsafe extern "C" fn fk_inode_link(
     before
 }
 #[no_mangle]
+pub extern "C" fn fk_inode_candidate(state: &InodeState, root: i32) -> i32 {
+    let f = state.0.lock().unwrap();
+    i32::from(root == 0 && !f.evicted && f.refs == 0)
+}
+#[no_mangle]
 pub extern "C" fn fk_inode_evict(state: &InodeState) -> i32 {
     let mut f = state.0.lock().unwrap();
     if f.evicted
