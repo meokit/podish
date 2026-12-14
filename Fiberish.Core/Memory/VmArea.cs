@@ -344,9 +344,11 @@ public sealed class VmaFileMapping
         if (remaining > 0) return;
         if (remaining == 0)
         {
+#if !FIBER_NATIVE_KERNEL
             // Emit IN_CLOSE before releasing the last FileMmap inode reference; otherwise
             // the inode could be finalized (DELETE_SELF) ahead of the close event.
             File.CloseBarrier?.OnMappingReleased();
+#endif
             File.Close();
             return;
         }

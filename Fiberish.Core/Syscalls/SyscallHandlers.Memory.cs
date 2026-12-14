@@ -280,15 +280,24 @@ public partial class SyscallManager
                 // The mapping keeps its own inode FileMmap reference (as before), but its
                 // IN_CLOSE notification is deferred through a barrier shared with the fd's
                 // open file description.
+#if FIBER_NATIVE_KERNEL
+                var barrier = backing.MappingBarrier();
+#else
                 var barrier = backing.CloseBarrier ??= new LinuxFile.CloseNotificationBarrier(
                     backing.Dentry, backing.OpenedInode, ((int)backing.Flags & 3) != 0);
                 barrier.AddMapping();
+#endif
                 mmapFile = new LinuxFile(backing.LivePath, backing.Flags, LinuxFile.ReferenceKind.MmapHold,
                     backing.OpenedInode, mmapIoFile: backing.OpenedInode is MappingBackedInode { RequiresMmapIoFile: true }
                         ? backing : null)
                 {
                     CloseBarrier = barrier
                 };
+#if FIBER_NATIVE_KERNEL
+                // A driver can fail during construction. Publish the hold only
+                // once there is an owning description that can release it.
+                barrier.AddMapping();
+#endif
             }
 
             var res = ProcessAddressSpaceSync.Mmap(Mem, engine, addr, len, (Protection)prot, (MapFlags)flags,
@@ -360,7 +369,9 @@ public partial class SyscallManager
             if (mmapFile != null)
             {
                 mmapFile.Close();
+#if !FIBER_NATIVE_KERNEL
                 mmapFile.CloseBarrier?.OnMappingReleased();
+#endif
             }
         }
     }

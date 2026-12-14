@@ -5935,7 +5935,17 @@ public class LinuxFile : IDisposable
     public int DnotifyPid { get; set; }
 #endif
     public KernelScheduler? DnotifyScheduler { get; set; }
+#if FIBER_NATIVE_KERNEL
+    internal CloseNotificationBarrier? CloseBarrier;
+    internal CloseNotificationBarrier MappingBarrier()
+    {
+        if (Volatile.Read(ref CloseBarrier) is { } barrier) return barrier;
+        var created = new CloseNotificationBarrier(Dentry, OpenedInode, ((int)Flags & 3) != 0);
+        return Interlocked.CompareExchange(ref CloseBarrier, created, null) ?? created;
+    }
+#else
     internal CloseNotificationBarrier? CloseBarrier { get; set; }
+#endif
 
     /// <summary>
     ///     Coordinates IN_CLOSE between an open file description (fd) and its mappings.
@@ -6091,6 +6101,11 @@ public class LinuxFile : IDisposable
         // report it once, on the final close, including CLOEXEC/dup2/exit paths.
         // An mmap hold is not a close(2); a shared barrier defers the event until the
         // last mapping is gone as well.
+#if FIBER_NATIVE_KERNEL
+        // mremap may take another reference to the same mapping description.
+        // Release its notification hold only at the final file reference.
+        if (Kind == ReferenceKind.MmapHold) CloseBarrier?.OnMappingReleased();
+#endif
         if (Kind != ReferenceKind.MmapHold && !SuppressCloseNotification)
         {
             if (CloseBarrier != null)

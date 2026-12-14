@@ -86,6 +86,27 @@ public class InotifyLifecycleTests
         Assert.Equal(destroyed, env.ReadMasks(watch.Inode));
     }
 
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void MremapRetainsCloseNotificationUntilDestinationIsUnmapped()
+    {
+        using var env = new SyscallTestEnv();
+        env.Sm.WriteGuestFile("/remapped", new byte[LinuxConstants.PageSize]);
+        using var watch = new WatchHandle(env.Watch(InodeOf(env, "/remapped"), LinuxConstants.IN_CLOSE_WRITE));
+        var fd = Open(env, "/remapped", FileFlags.O_RDWR);
+        Assert.True(fd >= 0);
+        const uint source = 0x200000, target = 0x400000, page = LinuxConstants.PageSize;
+        Assert.Equal((int)source, env.Invoke("SysMmap2", source, page, 3,
+            (uint)(MapFlags.Shared | MapFlags.Fixed), (uint)fd));
+        env.Sm.FreeFD(fd);
+        Assert.Empty(env.ReadMasks(watch.Inode));
+        Assert.Equal((int)target, env.Invoke("SysMremap", source, page, page, 3, target));
+        Assert.Empty(env.ReadMasks(watch.Inode));
+        Assert.Equal(0, ProcessAddressSpaceSync.Munmap(env.Mem, env.Engine, target, page));
+        Assert.Equal(new uint[] { LinuxConstants.IN_CLOSE_WRITE }, env.ReadMasks(watch.Inode));
+    }
+#endif
+
     [Fact]
     public void MmapSharesOpenFileDescription_CloseHappensAtMunmap()
     {
