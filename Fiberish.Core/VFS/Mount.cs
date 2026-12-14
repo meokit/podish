@@ -112,8 +112,17 @@ public class Mount
     /// </summary>
     public void Attach(Dentry mountPoint, Mount? parent)
     {
-        if (IsAttached)
-            throw new InvalidOperationException("Mount is already attached");
+        if (!TryAttach(mountPoint, parent))
+            throw new InvalidOperationException("Mount is already attached or the mount point is busy");
+    }
+
+    internal bool TryAttach(Dentry mountPoint, Mount? parent)
+    {
+#if FIBER_NATIVE_KERNEL
+        using var cacheScope = mountPoint.SuperBlock.Lock.EnterScope();
+        if (mountPoint.IsRenaming) return false;
+#endif
+        if (IsAttached) return false;
 
         if (mountPoint.Parent != null && !ReferenceEquals(mountPoint.Parent, mountPoint))
             mountPoint.Parent.CacheChild(mountPoint, "Mount.Attach.ensure-hashed");
@@ -130,6 +139,7 @@ public class Mount
         }
         MountPoint = mountPoint;
         Parent = parent;
+        return true;
     }
 
     /// <summary>
@@ -141,6 +151,10 @@ public class Mount
         if (mountPoint == null)
             return;
 
+#if FIBER_NATIVE_KERNEL
+        using var cacheScope = mountPoint.SuperBlock.Lock.EnterScope();
+        if (!ReferenceEquals(MountPoint, mountPoint)) return;
+#endif
         MountPoint = null;
         Parent = null;
         mountPoint.RemoveMountPin();

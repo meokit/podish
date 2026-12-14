@@ -1,0 +1,32 @@
+#if FIBER_NATIVE_KERNEL
+using System.Runtime.InteropServices;
+using Fiberish.Core;
+using Microsoft.Win32.SafeHandles;
+
+namespace Fiberish.VFS;
+
+internal sealed class NativeInodeState : SafeHandleZeroOrMinusOneIsInvalid
+{
+    internal NativeInodeState() : base(true) => SetHandle(fk_inode_new());
+    protected override bool ReleaseHandle() { fk_inode_drop(handle); return true; }
+    internal int Get(uint field) => fk_inode_get(this, field);
+    internal void SetRefs(int value) => fk_inode_set_refs(this, value);
+    internal int Ref(InodeRefKind kind, int delta) => fk_inode_ref(this, (uint)kind, delta);
+    internal int SetLinks(int value) => fk_inode_set_links(this, value);
+    internal int Link(int defaultCount, int delta, out int initialized) => fk_inode_link(this, defaultCount, delta, out initialized);
+    internal bool Evict() => fk_inode_evict(this) != 0;
+    internal bool FinalizeDelete() => fk_inode_finalize(this) != 0;
+    internal void FinalizeDone() => fk_inode_finalize_done(this);
+    private const string Lib = NativeKernel.Library;
+    [DllImport(Lib)] private static extern nint fk_inode_new();
+    [DllImport(Lib)] private static extern void fk_inode_drop(nint state);
+    [DllImport(Lib)] private static extern int fk_inode_get(NativeInodeState state, uint field);
+    [DllImport(Lib)] private static extern void fk_inode_set_refs(NativeInodeState state, int refs);
+    [DllImport(Lib)] private static extern int fk_inode_ref(NativeInodeState state, uint kind, int delta);
+    [DllImport(Lib)] private static extern int fk_inode_set_links(NativeInodeState state, int count);
+    [DllImport(Lib)] private static extern int fk_inode_link(NativeInodeState state, int defaultCount, int delta, out int initialized);
+    [DllImport(Lib)] private static extern int fk_inode_evict(NativeInodeState state);
+    [DllImport(Lib)] private static extern int fk_inode_finalize(NativeInodeState state);
+    [DllImport(Lib)] private static extern void fk_inode_finalize_done(NativeInodeState state);
+}
+#endif

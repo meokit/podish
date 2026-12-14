@@ -5,6 +5,7 @@ mod event;
 mod fd;
 mod file_lock;
 mod futex;
+mod inode;
 mod lanes;
 mod leases;
 mod mount;

@@ -42,6 +42,81 @@ public class DentryCacheIndexTests
 
 #if FIBER_NATIVE_KERNEL
     [Fact]
+    public void RenameExcludesMountOnBothNamesAndRollsBackAfterConflict()
+    {
+        var runtime = new TestRuntimeFactory();
+        using var engine = runtime.CreateEngine();
+        var sm = new SyscallManager(engine, runtime.CreateAddressSpace(), 0);
+        var fs = FileSystemRegistry.Get("tmpfs")!;
+        var sb = fs.CreateAnonymousFileSystem().ReadSuper(fs, 0, "rename-reservation", null);
+        var source = new Dentry("source", null, sb.Root, sb);
+        var target = new Dentry("target", null, sb.Root, sb);
+        sb.Root.CacheChild(source, "test");
+        sb.Root.CacheChild(target, "test");
+        var mount = new Mount(sb, sb.Root);
+        mount.Get();
+        var ns = new MountNamespace();
+        using (var reservation = source.TryReserveRename(target))
+        {
+            Assert.NotNull(reservation);
+            Assert.Null(target.TryReserveRename(source));
+            Assert.False(ns.TryRegisterMount(mount, null, source));
+            Assert.False(ns.TryRegisterMount(mount, null, target));
+            Assert.False(mount.IsAttached);
+        }
+        Assert.True(ns.TryRegisterMount(mount, null, target));
+        Assert.Null(source.TryReserveRename(target));
+        Assert.False(source.IsRenaming);
+        ns.UnregisterMount(mount);
+        Assert.True(ns.TryRegisterMount(mount, null, source));
+        ns.Put();
+        mount.Put();
+        sm.Close();
+    }
+
+    [Fact]
+    public void MountAttachRacingCacheRemovalOrReplacementKeepsPinHashedAndIndexed()
+    {
+        var runtime = new TestRuntimeFactory();
+        using var engine = runtime.CreateEngine();
+        var sm = new SyscallManager(engine, runtime.CreateAddressSpace(), 0);
+        var fs = FileSystemRegistry.Get("tmpfs")!;
+        var sb = fs.CreateAnonymousFileSystem().ReadSuper(fs, 0, "dcache-mount-race", null);
+        var parent = sb.Root;
+        for (var i = 0; i < 100; i++)
+        {
+            var name = FsName.FromString("point-" + i);
+            var point = new Dentry(name, null, parent, sb);
+            var replacement = new Dentry(name, null, parent, sb);
+            parent.CacheChild(point, "test");
+            var mount = new Mount(sb, sb.Root);
+            Parallel.Invoke(
+                () => mount.Attach(point, null),
+                () =>
+                {
+                    try
+                    {
+                        if ((i & 1) == 0) parent.TryUncacheChild(name, "test", out _);
+                        else parent.CacheChild(replacement, "test");
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Strict invariant mode rejects a mounted cache mutation.
+                    }
+                });
+            Assert.True(point.IsMounted);
+            Assert.True(point.IsHashed);
+            Assert.True(parent.TryGetCachedChild(name, out var indexed));
+            Assert.Same(point, indexed);
+            mount.Detach();
+            mount.Put();
+            Assert.False(point.IsMounted);
+            Assert.True(parent.TryUncacheChild(name, "test", out _));
+        }
+        sm.Close();
+    }
+
+    [Fact]
     public void NativeCacheMatchesManagedEnumerationAndSerializesConcurrentChanges()
     {
         var runtime = new TestRuntimeFactory();

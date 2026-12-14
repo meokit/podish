@@ -1,0 +1,176 @@
+//! Scalar inode lifetime authority. Driver objects and callbacks stay in the host.
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct Fields {
+    refs: i32,
+    kinds: [i32; 4],
+    links: i32,
+    explicit: bool,
+    evicted: bool,
+    finalized: bool,
+    finalize_done: bool,
+}
+#[derive(Default)]
+pub struct InodeState(Mutex<Fields>);
+#[no_mangle]
+pub extern "C" fn fk_inode_new() -> *mut InodeState {
+    Box::into_raw(Box::default())
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_inode_drop(state: *mut InodeState) {
+    drop(unsafe { Box::from_raw(state) });
+}
+// Fields: refs, four kinds, links, explicit, evicted, finalized.
+#[no_mangle]
+pub extern "C" fn fk_inode_get(state: &InodeState, field: u32) -> i32 {
+    let f = state.0.lock().unwrap();
+    match field {
+        0 => f.refs,
+        1..=4 => f.kinds[(field - 1) as usize],
+        5 => f.links,
+        6 => f.explicit as i32,
+        7 => f.evicted as i32,
+        8 => f.finalized as i32,
+        _ => -1,
+    }
+}
+// Preserve the legacy public RefCount setter, used by existing cache tests.
+#[no_mangle]
+pub extern "C" fn fk_inode_set_refs(state: &InodeState, refs: i32) {
+    state.0.lock().unwrap().refs = refs;
+}
+// Returns previous total, or -1 if invalid, underflow, overflow or dead.
+#[no_mangle]
+pub extern "C" fn fk_inode_ref(state: &InodeState, kind: u32, delta: i32) -> i32 {
+    let mut f = state.0.lock().unwrap();
+    if kind >= 4
+        || (delta != 1 && delta != -1)
+        || f.refs < 0
+        || (delta == 1 && (f.evicted || f.finalized))
+    {
+        return -1;
+    }
+    let before = f.refs;
+    let Some(total) = f.refs.checked_add(delta) else {
+        return -1;
+    };
+    let Some(typed) = f.kinds[kind as usize].checked_add(delta) else {
+        return -1;
+    };
+    if total < 0 || typed < 0 {
+        return -1;
+    }
+    f.refs = total;
+    f.kinds[kind as usize] = typed;
+    before
+}
+#[no_mangle]
+pub extern "C" fn fk_inode_set_links(state: &InodeState, count: i32) -> i32 {
+    if count < 0 {
+        return -1;
+    }
+    let mut f = state.0.lock().unwrap();
+    let before = f.links;
+    f.links = count;
+    f.explicit = true;
+    before
+}
+// Atomic default initialization plus delta. Return previous link count, and set
+// initialized when this operation supplied the default.
+#[no_mangle]
+pub unsafe extern "C" fn fk_inode_link(
+    state: &InodeState,
+    default_count: i32,
+    delta: i32,
+    initialized: *mut i32,
+) -> i32 {
+    let mut f = state.0.lock().unwrap();
+    if delta != 1 && delta != -1 {
+        return -1;
+    }
+    let init = !f.explicit;
+    let before = if init { default_count } else { f.links };
+    let Some(after) = before.checked_add(delta) else {
+        return -1;
+    };
+    if after < 0 {
+        return -1;
+    }
+    f.links = after;
+    f.explicit = true;
+    unsafe {
+        *initialized = init as i32;
+    }
+    before
+}
+#[no_mangle]
+pub extern "C" fn fk_inode_evict(state: &InodeState) -> i32 {
+    let mut f = state.0.lock().unwrap();
+    if f.evicted
+        || f.refs != 0
+        || (f.explicit && f.links == 0 && !f.finalized)
+        || (f.finalized && !f.finalize_done)
+    {
+        return 0;
+    }
+    f.evicted = true;
+    1
+}
+#[no_mangle]
+pub extern "C" fn fk_inode_finalize(state: &InodeState) -> i32 {
+    let mut f = state.0.lock().unwrap();
+    if f.finalized || !f.explicit || f.refs != 0 || f.links != 0 {
+        return 0;
+    }
+    f.finalized = true;
+    1
+}
+// Eviction cannot run until the host finalization callback has returned.
+#[no_mangle]
+pub extern "C" fn fk_inode_finalize_done(state: &InodeState) {
+    let mut f = state.0.lock().unwrap();
+    if f.finalized {
+        f.finalize_done = true;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn references_links_and_terminal_states() {
+        let s = InodeState::default();
+        assert_eq!(fk_inode_ref(&s, 1, 1), 0);
+        assert_eq!(fk_inode_ref(&s, 2, -1), -1);
+        assert_eq!(fk_inode_set_links(&s, 0), 0);
+        assert_eq!(fk_inode_finalize(&s), 0);
+        assert_eq!(fk_inode_ref(&s, 1, -1), 1);
+        assert_eq!(fk_inode_evict(&s), 0);
+        assert_eq!(fk_inode_finalize(&s), 1);
+        assert_eq!(fk_inode_finalize(&s), 0);
+        assert_eq!(fk_inode_ref(&s, 1, 1), -1);
+        assert_eq!(fk_inode_evict(&s), 0);
+        fk_inode_finalize_done(&s);
+        assert_eq!(fk_inode_evict(&s), 1);
+        assert_eq!(fk_inode_evict(&s), 0);
+    }
+    #[test]
+    fn concurrent_typed_refs_are_not_lost() {
+        let s = std::sync::Arc::new(InodeState::default());
+        std::thread::scope(|scope| {
+            for kind in 0..4 {
+                let s = s.clone();
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        assert!(fk_inode_ref(&s, kind, 1) >= 0);
+                        assert!(fk_inode_ref(&s, kind, -1) > 0);
+                    }
+                });
+            }
+        });
+        assert_eq!(fk_inode_get(&s, 0), 0);
+        for field in 1..=4 {
+            assert_eq!(fk_inode_get(&s, field), 0);
+        }
+    }
+}

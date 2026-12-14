@@ -144,8 +144,8 @@ public class MountNamespace
                 if (!ReferenceEquals(mount.Parent, parent) || !ReferenceEquals(mount.MountPoint, mountPoint))
                     return false;
             }
-            else
-                mount.Attach(mountPoint, parent);
+            else if (!mount.TryAttach(mountPoint, parent))
+                return false;
 
             // Mount namespace owns one reference while attached.
             mount.Get();

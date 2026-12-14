@@ -167,3 +167,162 @@ mod tests {
         }
     }
 }
+
+// The managed dentry keeps the driver objects alive; this state is the authority
+// for its identity and cache/lifetime counters. Each operation is serialized so
+// a mount pin and an unhash cannot both succeed.
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Mutex;
+static NEXT_DENTRY_ID: AtomicI64 = AtomicI64::new(1);
+
+#[derive(Default)]
+struct DentryFields {
+    refs: i32,
+    pins: i32,
+    hashed: bool,
+    renaming: bool,
+}
+pub struct DentryState {
+    id: i64,
+    fields: Mutex<DentryFields>,
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_new() -> *mut DentryState {
+    let id = NEXT_DENTRY_ID.fetch_add(1, Ordering::Relaxed);
+    assert!(id > 0, "dentry identity exhausted");
+    Box::into_raw(Box::new(DentryState {
+        id,
+        fields: Mutex::new(DentryFields::default()),
+    }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_dentry_drop(state: *mut DentryState) {
+    drop(unsafe { Box::from_raw(state) });
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_id(state: &DentryState) -> i64 {
+    state.id
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_refs(state: &DentryState) -> i32 {
+    state.fields.lock().unwrap().refs
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_hashed(state: &DentryState) -> i32 {
+    state.fields.lock().unwrap().hashed as i32
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_mounted(state: &DentryState) -> i32 {
+    (state.fields.lock().unwrap().pins != 0) as i32
+}
+// Returns the previous count, or -1 on underflow/overflow.
+#[no_mangle]
+pub extern "C" fn fk_dentry_ref(state: &DentryState, delta: i32) -> i32 {
+    let mut fields = state.fields.lock().unwrap();
+    let before = fields.refs;
+    let Some(after) = before.checked_add(delta) else {
+        return -1;
+    };
+    if after < 0 || (delta != 1 && delta != -1) {
+        return -1;
+    }
+    fields.refs = after;
+    before
+}
+// Returns zero when a transition would violate the mounted cache invariant.
+#[no_mangle]
+pub extern "C" fn fk_dentry_hash(state: &DentryState, hashed: i32) -> i32 {
+    let mut fields = state.fields.lock().unwrap();
+    if hashed == 0 && fields.pins != 0 {
+        return 0;
+    }
+    fields.hashed = hashed != 0;
+    1
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_pin(state: &DentryState, delta: i32) -> i32 {
+    let mut fields = state.fields.lock().unwrap();
+    let Some(after) = fields.pins.checked_add(delta) else {
+        return 0;
+    };
+    if after < 0
+        || (delta != 1 && delta != -1)
+        || (delta == 1 && (!fields.hashed || fields.renaming))
+    {
+        return 0;
+    }
+    fields.pins = after;
+    1
+}
+
+// A rename may await a filesystem driver. Keep the exclusion bit set while
+// it runs, without keeping a mutex guard or a pointer into the managed heap.
+#[no_mangle]
+pub extern "C" fn fk_dentry_begin_rename(state: &DentryState) -> i32 {
+    let mut fields = state.fields.lock().unwrap();
+    if fields.pins != 0 || fields.renaming {
+        return 0;
+    }
+    fields.renaming = true;
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn fk_dentry_end_rename(state: &DentryState) {
+    state.fields.lock().unwrap().renaming = false;
+}
+
+#[no_mangle]
+pub extern "C" fn fk_dentry_renaming(state: &DentryState) -> i32 {
+    state.fields.lock().unwrap().renaming as i32
+}
+
+#[cfg(test)]
+mod dentry_state_tests {
+    use super::*;
+    #[test]
+    fn pins_guard_hash_and_refs_reject_underflow() {
+        let state = DentryState {
+            id: 1,
+            fields: Mutex::new(DentryFields::default()),
+        };
+        assert_eq!(fk_dentry_pin(&state, 1), 0);
+        assert_eq!(fk_dentry_hash(&state, 1), 1);
+        assert_eq!(fk_dentry_begin_rename(&state), 1);
+        assert_eq!(fk_dentry_begin_rename(&state), 0);
+        assert_eq!(fk_dentry_pin(&state, 1), 0);
+        fk_dentry_end_rename(&state);
+        assert_eq!(fk_dentry_pin(&state, 1), 1);
+        assert_eq!(fk_dentry_begin_rename(&state), 0);
+        assert_eq!(fk_dentry_hash(&state, 0), 0);
+        assert_eq!(fk_dentry_ref(&state, -1), -1);
+        assert_eq!(fk_dentry_ref(&state, 1), 0);
+        assert_eq!(fk_dentry_ref(&state, -1), 1);
+        assert_eq!(fk_dentry_pin(&state, -1), 1);
+        assert_eq!(fk_dentry_pin(&state, -1), 0);
+        assert_eq!(fk_dentry_hash(&state, 0), 1);
+    }
+    #[test]
+    fn concurrent_pins_and_hash_transitions_preserve_invariant() {
+        let state = std::sync::Arc::new(DentryState {
+            id: 1,
+            fields: Mutex::new(DentryFields::default()),
+        });
+        fk_dentry_hash(&state, 1);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let state = state.clone();
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        if fk_dentry_pin(&state, 1) != 0 {
+                            assert_eq!(fk_dentry_hash(&state, 0), 0);
+                            assert_eq!(fk_dentry_pin(&state, -1), 1);
+                        }
+                        fk_dentry_hash(&state, 1);
+                    }
+                });
+            }
+        });
+        assert_eq!(fk_dentry_mounted(&state), 0);
+    }
+}

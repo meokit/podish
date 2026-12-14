@@ -1468,6 +1468,10 @@ LocResolvedUtimens64:
             if (targetExists)
                 return -(int)Errno.EEXIST;
 
+#if FIBER_NATIVE_KERNEL
+        using var rename = oldLoc.Dentry.TryReserveRename(replacedTargetDentry);
+        if (rename == null) return -(int)Errno.EBUSY;
+#endif
         if (oldParentLoc.Dentry?.Inode is FuseInode fuseDir && sm.CurrentTask is FiberTask fuseTask)
         {
             if (newParentLoc.Dentry?.Inode is not FuseInode newFuse) return -(int)Errno.EXDEV;

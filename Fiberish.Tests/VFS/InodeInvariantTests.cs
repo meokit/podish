@@ -6,6 +6,30 @@ namespace Fiberish.Tests.VFS;
 
 public class InodeInvariantTests
 {
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void ConcurrentTypedReferencesPreserveCountsAndLinkedInode()
+    {
+        var inode = new TestInode(99, new TestSuperBlock());
+        inode.SetInitialLinkCount(1, "test");
+        Parallel.For(0, 4, kind =>
+        {
+            for (var i = 0; i < 500; i++)
+            {
+                inode.AcquireRef((InodeRefKind)kind, "test");
+                inode.ReleaseRef((InodeRefKind)kind, "test");
+            }
+        });
+        Assert.Equal(0, inode.RefCount);
+        Assert.Equal(0, inode.KernelInternalRefCount);
+        Assert.Equal(0, inode.FileOpenRefCount);
+        Assert.Equal(0, inode.FileMmapRefCount);
+        Assert.Equal(0, inode.PathPinRefCount);
+        Assert.False(inode.IsFinalized);
+        Assert.False(inode.IsCacheEvicted);
+    }
+#endif
+
     [Fact]
     public void RemovingRecentAndOlderInodesPreservesTrackingOrder()
     {

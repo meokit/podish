@@ -713,18 +713,34 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     public Lock Lock { get; } = new();
 
     // Reference counting for lifecycle management
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeInodeState _nativeState = new();
+    public int RefCount { get => _nativeState.Get(0); set => _nativeState.SetRefs(value); }
+    public int KernelInternalRefCount => _nativeState.Get(1);
+    public int FileOpenRefCount => _nativeState.Get(2);
+    public int FileMmapRefCount => _nativeState.Get(3);
+    public int PathPinRefCount => _nativeState.Get(4);
+#else
     public int RefCount { get; set; }
     public int FileOpenRefCount { get; private set; }
     public int FileMmapRefCount { get; private set; }
     public int PathPinRefCount { get; private set; }
     public int KernelInternalRefCount { get; private set; }
+#endif
     private int _writableOpenFileCount;
     public bool HasWritableOpenFile => Volatile.Read(ref _writableOpenFileCount) > 0;
     public bool HasActiveRuntimeRefs => FileOpenRefCount > 0 || FileMmapRefCount > 0 || PathPinRefCount > 0;
+#if FIBER_NATIVE_KERNEL
+    public int LinkCount => _nativeState.Get(5);
+    public bool HasExplicitLinkCount => _nativeState.Get(6) != 0;
+    public bool IsCacheEvicted => _nativeState.Get(7) != 0;
+    public bool IsFinalized => _nativeState.Get(8) != 0;
+#else
     public int LinkCount { get; private set; }
     public bool HasExplicitLinkCount { get; private set; }
     public bool IsCacheEvicted { get; private set; }
     public bool IsFinalized { get; private set; }
+#endif
 
     private int _namespaceUnlinked;
 
@@ -878,6 +894,11 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
     public void AcquireRef(InodeRefKind kind, string? reason = null)
     {
+#if FIBER_NATIVE_KERNEL
+        var before = _nativeState.Ref(kind, 1);
+        if (before < 0) { VfsDebugTrace.FailInvariant($"Inode.AcquireRef invalid or dead ino={Ino} type={Type} kind={kind} reason={reason}"); return; }
+        VfsDebugTrace.RecordRefChange(this, InodeRefTraceAction.AcquireRef, kind, before, before + 1, reason);
+#else
         var before = RefCount;
         if (before < 0)
         {
@@ -903,10 +924,19 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         IncrementRefKind(kind);
         RefCount++;
         VfsDebugTrace.RecordRefChange(this, InodeRefTraceAction.AcquireRef, kind, before, RefCount, reason);
+#endif
     }
 
     public void ReleaseRef(InodeRefKind kind, string? reason = null)
     {
+#if FIBER_NATIVE_KERNEL
+        var before = _nativeState.Ref(kind, -1);
+        if (before < 0) { VfsDebugTrace.FailInvariant($"Inode.ReleaseRef underflow ino={Ino} type={Type} kind={kind} reason={reason}"); return; }
+        var operation = GetReleaseRefLifecycleOperation(kind);
+        VfsDebugTrace.RecordRefChange(this, InodeRefTraceAction.ReleaseRef, kind, before, before - 1, reason);
+        ReleaseUnlinkedAliasDentriesIfUnused(operation, reason);
+        TryFinalizeDelete(operation, reason);
+#else
         var before = RefCount;
         if (before <= 0)
         {
@@ -927,6 +957,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         VfsDebugTrace.RecordRefChange(this, InodeRefTraceAction.ReleaseRef, kind, before, RefCount, reason);
         ReleaseUnlinkedAliasDentriesIfUnused(operation, reason);
         TryFinalizeDelete(operation, reason);
+#endif
     }
 
     private static InodeLifecycleTraceOperation GetReleaseRefLifecycleOperation(InodeRefKind kind)
@@ -971,6 +1002,13 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
     public void SetInitialLinkCount(int linkCount, string? reason = null)
     {
+#if FIBER_NATIVE_KERNEL
+        var before = _nativeState.SetLinks(linkCount);
+        if (before < 0) { VfsDebugTrace.FailInvariant($"Inode.SetInitialLinkCount negative ino={Ino} type={Type} link={linkCount} reason={reason}"); return; }
+        CTime = DateTime.Now;
+        VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.SetInitialLinkCount, before, linkCount, reason);
+        TryFinalizeDelete(InodeLifecycleTraceOperation.SetInitialLinkCount, reason);
+#else
         if (linkCount < 0)
         {
             VfsDebugTrace.FailInvariant(
@@ -984,19 +1022,37 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         CTime = DateTime.Now;
         VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.SetInitialLinkCount, before, LinkCount, reason);
         TryFinalizeDelete(InodeLifecycleTraceOperation.SetInitialLinkCount, reason);
+#endif
     }
 
     public void IncLink(string? reason = null)
     {
+#if FIBER_NATIVE_KERNEL
+        var before = _nativeState.Link(GetDefaultLinkCountForType(), 1, out var initialized);
+        if (before < 0) { VfsDebugTrace.FailInvariant($"Inode.IncLink overflow ino={Ino} type={Type}"); return; }
+        if (initialized != 0) VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.InitDefaultFromIncLink, 0, before, null);
+        CTime = DateTime.Now;
+        VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.IncLink, before, before + 1, reason);
+#else
         EnsureLinkCountInitialized(InodeLinkTraceOperation.IncLink);
         var before = LinkCount;
         LinkCount++;
         CTime = DateTime.Now;
         VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.IncLink, before, LinkCount, reason);
+#endif
     }
 
     public void DecLink(string? reason = null)
     {
+#if FIBER_NATIVE_KERNEL
+        var before = _nativeState.Link(GetDefaultLinkCountForType(), -1, out var initialized);
+        if (before < 0) { VfsDebugTrace.FailInvariant($"Inode.DecLink underflow ino={Ino} type={Type} reason={reason}"); return; }
+        if (initialized != 0) VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.InitDefaultFromDecLink, 0, before, null);
+        CTime = DateTime.Now;
+        VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.DecLink, before, before - 1, reason);
+        ReleaseUnlinkedAliasDentriesIfUnused(InodeLifecycleTraceOperation.DecLink, reason);
+        TryFinalizeDelete(InodeLifecycleTraceOperation.DecLink, reason);
+#else
         EnsureLinkCountInitialized(InodeLinkTraceOperation.DecLink);
         var before = LinkCount;
         if (before <= 0)
@@ -1011,6 +1067,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.DecLink, before, LinkCount, reason);
         ReleaseUnlinkedAliasDentriesIfUnused(InodeLifecycleTraceOperation.DecLink, reason);
         TryFinalizeDelete(InodeLifecycleTraceOperation.DecLink, reason);
+#endif
     }
 
     public virtual uint GetLinkCountForStat()
@@ -1022,16 +1079,34 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
     public bool TryEvictCache(InodeLifecycleTraceOperation operation, string? reason = null)
     {
+#if FIBER_NATIVE_KERNEL
+        if (!_nativeState.Evict()) return false;
+        VfsDebugTrace.RecordCacheEvict(this, operation, reason);
+        OnEvictCache();
+        return true;
+#else
         if (IsCacheEvicted) return false;
         if (RefCount != 0) return false;
         IsCacheEvicted = true;
         VfsDebugTrace.RecordCacheEvict(this, operation, reason);
         OnEvictCache();
         return true;
+#endif
     }
 
     public bool TryFinalizeDelete(InodeLifecycleTraceOperation operation, string? reason = null)
     {
+#if FIBER_NATIVE_KERNEL
+        if (!_nativeState.FinalizeDelete()) return false;
+        try
+        {
+            VfsDebugTrace.RecordFinalize(this, operation, reason);
+            OnFinalizeDelete();
+        }
+        finally { _nativeState.FinalizeDone(); }
+        TryEvictCache(GetFinalizeCacheEvictOperation(operation), reason);
+        return true;
+#else
         if (IsFinalized) return false;
         if (!HasExplicitLinkCount) return false;
         if (RefCount != 0 || LinkCount != 0) return false;
@@ -1041,8 +1116,10 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         // Finalized (nlink=0 && ref=0) inodes are dead objects and should not linger in cache.
         TryEvictCache(GetFinalizeCacheEvictOperation(operation), reason);
         return true;
+#endif
     }
 
+#if !FIBER_NATIVE_KERNEL
     private void EnsureLinkCountInitialized(InodeLinkTraceOperation source)
     {
         if (HasExplicitLinkCount) return;
@@ -1056,6 +1133,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         };
         VfsDebugTrace.RecordLinkChange(this, initOperation, 0, LinkCount, null);
     }
+#endif
 
     private int GetDefaultLinkCountForType()
     {
@@ -1079,6 +1157,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         }
     }
 
+#if !FIBER_NATIVE_KERNEL
     private void IncrementRefKind(InodeRefKind kind)
     {
         switch (kind)
@@ -1100,7 +1179,9 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                 break;
         }
     }
+#endif
 
+#if !FIBER_NATIVE_KERNEL
     private bool DecrementRefKind(InodeRefKind kind)
     {
         switch (kind)
@@ -1125,6 +1206,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                 return false;
         }
     }
+#endif
 
     internal void AttachAliasDentry(Dentry dentry, string reason)
     {
@@ -4347,8 +4429,12 @@ public ref struct ReadableSegmentEnumerator
 
 public class Dentry
 {
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeDentryState _nativeState = new();
+#else
     private static long _nextId;
     private int _mountCount;
+#endif
 
     // Only the superblock accesses this node under its LRU lock.
     internal LinkedListNode<Dentry>? LruNode { get; set; }
@@ -4367,7 +4453,11 @@ public class Dentry
         if (inode != null) BindInode(inode, "Dentry.ctor");
     }
 
+#if FIBER_NATIVE_KERNEL
+    public long Id => _nativeState.Id;
+#else
     public long Id { get; } = Interlocked.Increment(ref _nextId);
+#endif
 
     public FsName Name { get; set; }
     public Inode? Inode { get; private set; }
@@ -4378,10 +4468,18 @@ public class Dentry
 #else
     public FsNameMap<Dentry> Children { get; } = new();
 #endif
+#if FIBER_NATIVE_KERNEL
+    public int DentryRefCount => _nativeState.Refs;
+#else
     public int DentryRefCount { get; private set; }
+#endif
     public bool IsOnLru { get; private set; }
     public bool IsTrackedBySuperBlock { get; private set; }
+#if FIBER_NATIVE_KERNEL
+    public bool IsHashed => _nativeState.Hashed;
+#else
     public bool IsHashed { get; private set; }
+#endif
     public bool IsNegative { get; private set; }
 
     private int _unlinkedFromNamespace;
@@ -4400,33 +4498,80 @@ public class Dentry
 
     // Global cache protection, not namespace/location occupancy. Multiple mount
     // instances can pin the same dentry through different parent mounts.
+#if FIBER_NATIVE_KERNEL
+    public bool IsMounted => _nativeState.Mounted;
+    internal bool IsRenaming => _nativeState.Renaming;
+
+    // Reserve the resolved source and any existing target. Mount.Attach
+    // takes the same superblock gate before modifying the child index.
+    internal IDisposable? TryReserveRename(Dentry? target)
+    {
+        using var scope = SuperBlock.Lock.EnterScope();
+        if (ReferenceEquals(target, this)) target = null;
+        var reservation = new RenameReservation(_nativeState, target?._nativeState);
+        if (!_nativeState.TryBeginRename()) return null;
+        if (target == null || target._nativeState.TryBeginRename()) return reservation;
+        _nativeState.EndRename();
+        return null;
+    }
+
+    private sealed class RenameReservation(NativeDentryState source, NativeDentryState? target) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) != 0) return;
+            target?.EndRename();
+            source.EndRename();
+        }
+    }
+#else
     public bool IsMounted => Volatile.Read(ref _mountCount) != 0;
+#endif
 
     internal void AddMountPin()
     {
+#if FIBER_NATIVE_KERNEL
+        if (!_nativeState.Pin(1))
+            throw new InvalidOperationException("Cannot pin unhashed dentry or overflow mount pins");
+#else
         Interlocked.Increment(ref _mountCount);
+#endif
         try
         {
             AssertMountedCacheInvariant("Dentry.AddMountPin");
         }
         catch
         {
+#if FIBER_NATIVE_KERNEL
+            _nativeState.Pin(-1);
+#else
             Interlocked.Decrement(ref _mountCount);
+#endif
             throw;
         }
     }
 
     internal void RemoveMountPin()
     {
+#if FIBER_NATIVE_KERNEL
+        if (!_nativeState.Pin(-1))
+            throw new InvalidOperationException("Unbalanced dentry mount pin");
+#else
         if (Interlocked.Decrement(ref _mountCount) < 0)
         {
             Interlocked.Increment(ref _mountCount);
             throw new InvalidOperationException("Unbalanced dentry mount pin");
         }
+#endif
     }
 
     public void Get(string? reason = null)
     {
+#if FIBER_NATIVE_KERNEL
+        using var cacheScope = SuperBlock.Lock.EnterScope();
+#endif
         EnsureTrackedBySuperBlock("Dentry.Get");
         var before = DentryRefCount;
         if (before < 0)
@@ -4436,7 +4581,11 @@ public class Dentry
             return;
         }
 
+#if FIBER_NATIVE_KERNEL
+        if (_nativeState.Ref(1) < 0) throw new OverflowException("Dentry reference count overflow");
+#else
         DentryRefCount = before + 1;
+#endif
         if (before == 0)
             SuperBlock.NotifyDentryRefAcquired(this);
         VfsDebugTrace.RecordDentryRefChange(this, "Dentry.Get", before, DentryRefCount, reason);
@@ -4444,6 +4593,9 @@ public class Dentry
 
     public void Put(string? reason = null)
     {
+#if FIBER_NATIVE_KERNEL
+        using var cacheScope = SuperBlock.Lock.EnterScope();
+#endif
         EnsureTrackedBySuperBlock("Dentry.Put");
         var before = DentryRefCount;
         if (before <= 0)
@@ -4453,7 +4605,11 @@ public class Dentry
             return;
         }
 
+#if FIBER_NATIVE_KERNEL
+        if (_nativeState.Ref(-1) < 0) throw new InvalidOperationException("Dentry reference count underflow");
+#else
         DentryRefCount = before - 1;
+#endif
         if (DentryRefCount == 0)
             SuperBlock.NotifyDentryRefReleasedToZero(this);
         VfsDebugTrace.RecordDentryRefChange(this, "Dentry.Put", before, DentryRefCount, reason);
@@ -4487,8 +4643,14 @@ public class Dentry
         return TryGetCachedChild(FsEncoding.EncodeUtf8(name), out cached);
     }
 
+    // Native cache transitions take the superblock lock before the child-index
+    // gate and Rust state mutex. Mount.Attach takes the same outer lock, so a
+    // mount pin cannot appear between the membership check and cache update.
     public void CacheChild(Dentry child, string reason)
     {
+#if FIBER_NATIVE_KERNEL
+        using var cacheScope = SuperBlock.Lock.EnterScope();
+#endif
         child.EnsureTrackedBySuperBlock(reason, "child-track");
         child.Parent = this;
         if (Children.TryGetValue(child.Name, out var replaced) && !ReferenceEquals(replaced, child))
@@ -4511,6 +4673,9 @@ public class Dentry
 
     public bool TryUncacheChild(ReadOnlySpan<byte> name, string reason, out Dentry? removed)
     {
+#if FIBER_NATIVE_KERNEL
+        using var cacheScope = SuperBlock.Lock.EnterScope();
+#endif
         if (!Children.TryGetValue(name, out var target))
         {
             removed = null;
@@ -4552,6 +4717,9 @@ public class Dentry
 
     public int PruneCachedChildren(Predicate<Dentry> shouldRemove, string reason)
     {
+#if FIBER_NATIVE_KERNEL
+        using var cacheScope = SuperBlock.Lock.EnterScope();
+#endif
         var keys = Children
             .Where(kv => shouldRemove(kv.Value))
             .Select(kv => kv.Key)
@@ -4624,6 +4792,9 @@ public class Dentry
 
     internal void UntrackFromSuperBlock(string reason)
     {
+#if FIBER_NATIVE_KERNEL
+        using var cacheScope = SuperBlock.Lock.EnterScope();
+#endif
         if (!IsTrackedBySuperBlock) return;
         if (IsMounted)
         {
@@ -4654,6 +4825,9 @@ public class Dentry
 
     internal void MarkUntrackedBySuperBlock()
     {
+#if FIBER_NATIVE_KERNEL
+        using var cacheScope = SuperBlock.Lock.EnterScope();
+#endif
         if (IsMounted)
         {
             VfsDebugTrace.FailInvariant(
@@ -4674,7 +4848,16 @@ public class Dentry
             return;
         }
 
+#if FIBER_NATIVE_KERNEL
+        if (!_nativeState.Hash(hashed))
+        {
+            VfsDebugTrace.FailInvariant(
+                $"Dentry.SetHashedState unhash mounted dentry={Name.ToDebugString()} dentryId={Id}");
+            return;
+        }
+#else
         IsHashed = hashed;
+#endif
         if (hashed)
             AssertMountedCacheInvariant("Dentry.SetHashedState");
     }
