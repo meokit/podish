@@ -523,31 +523,17 @@ public partial class SyscallManager
         Logger.LogTraceDeferred("[Open] Path='{Path}' Flags={Flags} Mode={Mode}",
             $"{FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength))}{flags}{mode}");
         const uint O_TMPFILE_MASK = 0x400000;
-#if FIBER_NATIVE_KERNEL
         var openPlan = NativeNameiPolicy.Open(flags);
         flags = openPlan.Flags;
         var isPathOnly = openPlan.PathOnly;
-        var wantDirectory = openPlan.Directory;
         var wantCreate = openPlan.Create;
         var wantExcl = openPlan.Exclusive;
         var wantTrunc = openPlan.Truncate;
         var noFollow = openPlan.NoFollow;
-#else
-        var isPathOnly = ((FileFlags)flags & FileFlags.O_PATH) != 0;
-        if (isPathOnly)
-            flags &= (uint)(FileFlags.O_PATH | FileFlags.O_DIRECTORY | FileFlags.O_NOFOLLOW | FileFlags.O_CLOEXEC);
-        var wantDirectory = ((FileFlags)flags & FileFlags.O_DIRECTORY) != 0;
-        var wantCreate = !isPathOnly && ((FileFlags)flags & FileFlags.O_CREAT) != 0;
-        var wantExcl = !isPathOnly && ((FileFlags)flags & FileFlags.O_EXCL) != 0;
-        var wantTrunc = !isPathOnly && ((FileFlags)flags & FileFlags.O_TRUNC) != 0;
-        var noFollow = ((FileFlags)flags & FileFlags.O_NOFOLLOW) != 0;
-#endif
         var createdHere = false;
-        var accessMode = flags & 3u;
         var task = sm.CurrentTask;
 
         var lookupFlags = (noFollow ? LookupFlags.NoFollow : LookupFlags.FollowSymlink) | extraLookup;
-#if FIBER_NATIVE_KERNEL
         if (wantCreate)
         {
             // The native walk preserves its link budget across dangling final links
@@ -556,7 +542,6 @@ public partial class SyscallManager
             if (wantExcl && (pathLength == 0 || pathBytes[pathLength - 1] != (byte)'/'))
                 lookupFlags = (lookupFlags & ~LookupFlags.FollowSymlink) | LookupFlags.NoFollow;
         }
-#endif
         var lookupData =
             sm.PathWalker.PathWalkState(pathBytes, pathLength, startLoc.IsValid ? startLoc : null, lookupFlags);
         if (lookupData.HasError && lookupData.ErrorCode != -(int)Errno.ENOENT)
@@ -564,11 +549,7 @@ public partial class SyscallManager
 
         Dentry? dentry;
         Mount? mount;
-        if (lookupData.HasError
-#if FIBER_NATIVE_KERNEL
-            || lookupData.MissingFinal
-#endif
-           )
+        if (lookupData.HasError || lookupData.MissingFinal)
         {
             dentry = null;
             mount = null;
@@ -579,17 +560,11 @@ public partial class SyscallManager
             mount = lookupData.Path.Mount;
         }
 
-#if FIBER_NATIVE_KERNEL
         var targetError = NativeNameiPolicy.OpenTarget(flags, dentry != null, dentry?.Inode?.Type ?? InodeType.Unknown);
         if (targetError != 0) return targetError;
         if (wantCreate && lookupData.HasError) return lookupData.ErrorCode;
-#endif
         if ((flags & O_TMPFILE_MASK) != 0)
         {
-#if !FIBER_NATIVE_KERNEL
-            if (dentry == null || dentry.Inode == null || dentry.Inode.Type != InodeType.Directory)
-                return -(int)Errno.ENOTDIR;
-#endif
 
             if (mount != null && mount.IsReadOnly) return -(int)Errno.EROFS;
 
@@ -597,10 +572,8 @@ public partial class SyscallManager
             var tmpInode = tmpDirectory.Inode!;
             var tmpName = $".tmpfile.{Guid.NewGuid():N}";
             var anonDentry = new Dentry(FsName.FromString(tmpName), null, tmpDirectory, tmpDirectory.SuperBlock);
-#if FIBER_NATIVE_KERNEL
             using var tmpReservation = NativeNameReservations.Reserve(tmpDirectory, anonDentry.Name);
             if (tmpReservation == null) return -(int)Errno.EBUSY;
-#endif
             var create = DacPolicy.ComputeCreationMetadata(sm.CurrentTask?.Process, tmpInode, (int)mode, false);
             var createRc = tmpInode.Create(anonDentry, create.Mode, create.Uid, create.Gid);
             if (createRc < 0)
@@ -614,16 +587,10 @@ public partial class SyscallManager
             return sm.AllocFD(f);
         }
 
-#if !FIBER_NATIVE_KERNEL
-        if (wantDirectory && wantCreate)
-            return -(int)Errno.EINVAL;
-#endif
-
         if (dentry == null)
         {
             if (wantCreate)
             {
-#if FIBER_NATIVE_KERNEL
                 var parentLoc = lookupData.Path;
                 var name = lookupData.LastName ?? FsName.Empty;
                 if (!lookupData.MissingFinal || !parentLoc.IsValid || name.IsEmpty)
@@ -638,69 +605,6 @@ public partial class SyscallManager
                         AccessMode.MayWrite | AccessMode.MayExec, true);
                     if (accessRc != 0) return accessRc;
                 }
-#else
-                var noFollowData =
-                    sm.PathWalker.PathWalkState(pathBytes, pathLength, startLoc.IsValid ? startLoc : null,
-                        LookupFlags.NoFollow | extraLookup);
-                if (noFollowData.HasError && noFollowData.ErrorCode != -(int)Errno.ENOENT)
-                    return noFollowData.ErrorCode;
-
-                if (noFollowData.Path.Dentry?.Inode?.Type == InodeType.Symlink)
-                {
-                    if (wantExcl)
-                        return -(int)Errno.EEXIST;
-#if FIBER_NATIVE_KERNEL
-                    if ((extraLookup & LookupFlags.NoSymlinks) != 0 ||
-                        ((extraLookup & LookupFlags.NoMagiclinks) != 0 && noFollowData.Path.Dentry.Inode is IMagicSymlinkInode))
-                        return -(int)Errno.ELOOP;
-#endif
-                    byte[]? targetBytes;
-                    if (noFollowData.Path.Dentry.Inode.Readlink(out targetBytes) == 0 && targetBytes is { Length: > 0 })
-                    {
-                        byte[] createPath;
-                        if (targetBytes[0] == (byte)'/')
-                        {
-                            createPath = targetBytes;
-                        }
-                        else
-                        {
-                            var symlinkLastSlash = Array.LastIndexOf(pathBytes, (byte)'/', pathLength - 1, pathLength);
-                            var symlinkParentLength = symlinkLastSlash switch
-                            {
-                                < 0 => 0,
-                                0 => 1,
-                                _ => symlinkLastSlash
-                            };
-                            if (symlinkParentLength == 0)
-                            {
-                                createPath = targetBytes;
-                            }
-                            else
-                            {
-                                var trimmedParentLength = symlinkParentLength;
-                                while (trimmedParentLength > 1 &&
-                                       pathBytes[trimmedParentLength - 1] == (byte)'/')
-                                    trimmedParentLength--;
-                                createPath = new byte[trimmedParentLength + 1 + targetBytes.Length];
-                                Array.Copy(pathBytes, 0, createPath, 0, trimmedParentLength);
-                                createPath[trimmedParentLength] = (byte)'/';
-                                Array.Copy(targetBytes, 0, createPath, trimmedParentLength + 1, targetBytes.Length);
-                            }
-                        }
-
-                        if (!pathBytes.AsSpan(0, pathLength).SequenceEqual(createPath))
-                        {
-                            pending = ImplOpen(sm, createPath, createPath.Length, flags, mode, startLoc, extraLookup);
-                            return 0;
-                        }
-                    }
-                }
-
-                var (parentLoc, name, createErr) =
-                    sm.PathWalker.PathWalkForCreate(pathBytes, pathLength, startLoc.IsValid ? startLoc : null, extraLookup);
-                if (createErr != 0)
-                    return createErr;
-#endif
 
                 var parentDentry = parentLoc.Dentry;
                 var parentMount = parentLoc.Mount;
@@ -719,10 +623,8 @@ public partial class SyscallManager
                         (FileFlags)flags, true, create.Mode);
                     return 0;
                 }
-#if FIBER_NATIVE_KERNEL
                 using var nameReservation = NativeNameReservations.Reserve(parentDentry, name);
                 if (nameReservation == null) return -(int)Errno.EBUSY;
-#endif
                 var createRc2 = parentDentry.Inode.Create(dentry, create.Mode, create.Uid, create.Gid);
                 if (createRc2 < 0)
                     return createRc2;
@@ -738,58 +640,17 @@ public partial class SyscallManager
         }
         else
         {
-#if !FIBER_NATIVE_KERNEL
-            if (noFollow && !isPathOnly && dentry.Inode?.Type == InodeType.Symlink)
-                return -(int)Errno.ELOOP;
-
-            if (wantDirectory && dentry.Inode?.Type != InodeType.Directory)
-                return -(int)Errno.ENOTDIR;
-
-            // File exists - check for O_EXCL
-            if (wantCreate && wantExcl)
-                return -(int)Errno.EEXIST;
-
-#endif
             if (!isPathOnly)
             {
-#if !FIBER_NATIVE_KERNEL
-                if (dentry.Inode?.Type == InodeType.Directory && (accessMode != 0 || wantTrunc || wantCreate))
-                    return -(int)Errno.EISDIR;
-                if (dentry.Inode?.Type == InodeType.Socket)
-                    return -(int)Errno.ENXIO;
-#endif
-
                 // open(2): O_NOATIME requires ownership or CAP_FOWNER.
-#if FIBER_NATIVE_KERNEL
                 var process = task?.Process;
                 var noAtimeError = NativeNameiPolicy.NoAtime(flags, dentry.Inode != null, process != null,
                     process?.EUID ?? 0, process?.FSUID ?? 0, dentry.Inode?.Uid ?? 0);
                 if (noAtimeError != 0) return noAtimeError;
-#else
-                var noAtime = ((FileFlags)flags & FileFlags.O_NOATIME) != 0;
-                if (noAtime && dentry.Inode != null)
-                {
-                    var process = task?.Process;
-                    if (process == null || (process.EUID != 0 && process.FSUID != dentry.Inode.Uid))
-                        return -(int)Errno.EPERM;
-                }
-#endif
 
                 if (task?.Process != null && dentry.Inode != null)
                 {
-#if FIBER_NATIVE_KERNEL
                     var requested = (AccessMode)openPlan.Access;
-#else
-                    var requested = AccessMode.None;
-                    if (accessMode == 0)
-                        requested |= AccessMode.MayRead;
-                    else if (accessMode == 1)
-                        requested |= AccessMode.MayWrite;
-                    else if (accessMode == 2)
-                        requested |= AccessMode.MayRead | AccessMode.MayWrite;
-                    if (wantTrunc)
-                        requested |= AccessMode.MayWrite;
-#endif
 
                     var accessRc = DacPolicy.CheckPathAccess(task.Process, dentry.Inode, requested, true);
                     if (accessRc < 0)
@@ -797,14 +658,8 @@ public partial class SyscallManager
                 }
 
                 // Check mount read-only for write operations on existing file
-#if FIBER_NATIVE_KERNEL
                 var readOnlyError = NativeNameiPolicy.OpenReadOnly(flags, dentry.Inode?.Type ?? InodeType.Unknown, mount?.IsReadOnly == true);
                 if (readOnlyError != 0) return readOnlyError;
-#else
-                if (accessMode != 0 || wantTrunc) // O_WRONLY or O_RDWR or O_TRUNC
-                    if (mount != null && mount.IsReadOnly && dentry.Inode?.Type != InodeType.Fifo)
-                        return -(int)Errno.EROFS;
-#endif
             }
         }
 
@@ -876,15 +731,9 @@ public partial class SyscallManager
         else
         {
             var f = GetFD(dfd);
-#if FIBER_NATIVE_KERNEL
             var fdPolicy = NativeNameiPolicy.DirFd(dfd, path.IsAbsolute, f != null,
                 f?.OpenedInode?.Type == InodeType.Directory, true, absoluteBypassesFd: false);
             if (fdPolicy < 0) return ValueTask.FromResult(fdPolicy);
-#else
-            if (f == null) return ValueTask.FromResult(-(int)Errno.EBADF);
-            if (!path.IsAbsolute && f.OpenedInode?.Type != InodeType.Directory)
-                return ValueTask.FromResult(-(int)Errno.ENOTDIR);
-#endif
             startLoc = f!.LivePath;
         }
 
@@ -902,45 +751,31 @@ public partial class SyscallManager
         var howPtr = a3;
         var howSize = a4;
 
-#if FIBER_NATIVE_KERNEL
         var sizeError = NativeNameiPolicy.OpenAt2Size(howSize);
         if (sizeError != 0) return ValueTask.FromResult(sizeError);
-#else
-        if (howSize < 24) return ValueTask.FromResult(-(int)Errno.EINVAL);
-#endif
 
         Span<byte> howBuf = stackalloc byte[24];
         if (!engine.CopyFromUser(howPtr, howBuf)) return ValueTask.FromResult(-(int)Errno.EFAULT);
-#if FIBER_NATIVE_KERNEL
         if (howSize > 24)
         {
             var extra = new byte[howSize - 24];
             if (!engine.CopyFromUser(howPtr + 24, extra)) return ValueTask.FromResult(-(int)Errno.EFAULT);
             if (extra.Any(static value => value != 0)) return ValueTask.FromResult(-(int)Errno.E2BIG);
         }
-#endif
 
         var flags = BinaryPrimitives.ReadUInt64LittleEndian(howBuf[..8]);
         var mode = BinaryPrimitives.ReadUInt64LittleEndian(howBuf.Slice(8, 8));
-#if FIBER_NATIVE_KERNEL
         var resolve = BinaryPrimitives.ReadUInt64LittleEndian(howBuf.Slice(16, 8));
         var howError = NativeNameiPolicy.OpenAt2(flags, mode, resolve, out var extraLookup);
         if (howError != 0) return ValueTask.FromResult(howError);
-#endif
 
         PathLocation startAt = default;
         if (dirfd != -100 && !path.IsAbsolute)
         {
             var fdir = GetFD(dirfd);
-#if FIBER_NATIVE_KERNEL
             var fdPolicy = NativeNameiPolicy.DirFd(dirfd, path.IsAbsolute, fdir != null,
                 fdir?.OpenedInode?.Type == InodeType.Directory, true);
             if (fdPolicy < 0) return ValueTask.FromResult(fdPolicy);
-#else
-            if (fdir == null) return ValueTask.FromResult(-(int)Errno.EBADF);
-            if (fdir.OpenedInode?.Type != InodeType.Directory)
-                return ValueTask.FromResult(-(int)Errno.ENOTDIR);
-#endif
             startAt = fdir!.LivePath;
         }
 
@@ -949,11 +784,7 @@ public partial class SyscallManager
             if (flags > uint.MaxValue || mode > uint.MaxValue) return ValueTask.FromResult(-(int)Errno.EINVAL);
             flags = TranslateAArch64OpenFlags((uint)flags);
         }
-#if FIBER_NATIVE_KERNEL
         return ImplOpen(this, path, (uint)flags, (uint)mode, startAt, extraLookup);
-#else
-        return ImplOpen(this, path, (uint)flags, (uint)mode, startAt);
-#endif
     }
 
     private async ValueTask<int> SysDup(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)

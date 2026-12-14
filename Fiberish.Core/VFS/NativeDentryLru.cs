@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -43,4 +42,3 @@ internal sealed class NativeDentryLru : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern void fk_dentry_lru_clear(NativeDentryLru lru);
     [DllImport(Lib)] private static extern unsafe nuint fk_dentry_lru_snapshot(NativeDentryLru lru, long* output, nuint capacity);
 }
-#endif

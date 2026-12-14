@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -36,4 +35,3 @@ internal sealed class NativeMountPath : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern int fk_mount_remount_plan(uint requested, uint current, int fuse, int layer, int privileged, out uint result);
     [DllImport(Lib)] private static extern int fk_mount_bind_plan(uint requested, uint source, int sourceFuse, int targetFuse, int privileged, out uint result);
 }
-#endif

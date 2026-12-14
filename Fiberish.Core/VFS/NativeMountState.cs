@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -34,4 +33,3 @@ internal sealed class NativeMountState : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern int fk_mount_begin_detach(NativeMountState state);
     [DllImport(Lib)] private static extern void fk_mount_finish_detach(NativeMountState state);
 }
-#endif

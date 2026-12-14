@@ -1,6 +1,6 @@
-//! Raw-byte path checks shared by Native walks and wasm32 guests:
+//! Raw-byte path checks shared by Native and Browser:
 //! creation-time validation, the last-component split, and the component
-//! scanner Native `PathWalk` iterates with. Nothing here validates UTF-8,
+//! scanner `PathWalk` iterates with. Nothing here validates UTF-8,
 //! folds `.` or `..`, or touches a filesystem; input stays raw bytes.
 use std::slice;
 
@@ -67,14 +67,13 @@ pub unsafe extern "C" fn fk_path_split(
     0
 }
 
-/// Component scanner for Native walks. Starting at `pos`, which may land
+/// Component scanner for namei walks. Starting at `pos`, which may land
 /// mid-component, it skips runs of `/` and returns the next non-empty
 /// component as `(start, end, last)`: `end` is the open index after the
 /// component's final byte and `last` says no non-slash byte follows, so
 /// trailing slashes count as done. `None` means no component remains.
 /// Each call rescans only the slash run before the next component, so
 /// iterating with the previous `end` costs O(n) across the whole path.
-#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn next_component(path: &[u8], pos: usize) -> Option<(usize, usize, bool)> {
     let mut start = pos;
     while path.get(start) == Some(&b'/') {

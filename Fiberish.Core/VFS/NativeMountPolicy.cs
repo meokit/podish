@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.Syscalls;
@@ -41,4 +40,3 @@ internal static class NativeMountPolicy
     [DllImport(Lib)] private static extern int fk_namespace_link_plan(int kind, int inode, int parent, int secondary, int sameParents, int sameInodes);
     [DllImport(Lib)] private static extern int fk_mount_fsconfig(int created, uint command);
 }
-#endif

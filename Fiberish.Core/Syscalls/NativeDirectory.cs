@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Fiberish.Core;
@@ -110,4 +109,3 @@ internal sealed class NativeRenameExchange : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern void fk_exchange_drop(nint state);
     [DllImport(Lib)] private static extern int fk_exchange_next(NativeRenameExchange state, int result);
 }
-#endif

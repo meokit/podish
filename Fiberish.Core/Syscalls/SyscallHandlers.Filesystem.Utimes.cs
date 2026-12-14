@@ -15,12 +15,6 @@ public partial class SyscallManager
         return DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime.AddTicks(nanoseconds / 100);
     }
 
-#if !FIBER_NATIVE_KERNEL
-    private static bool TryValidateTimespecNsec(int nanoseconds)
-    {
-        return nanoseconds is >= 0 and < 1_000_000_000 || nanoseconds == UtimeNow || nanoseconds == UtimeOmit;
-    }
-#endif
 
     private static (DateTime? Atime, DateTime? Mtime, DateTime Ctime, int? Error) ResolveRequestedTimes(
         DateTime currentAtime,
@@ -32,7 +26,6 @@ public partial class SyscallManager
         int mtimeNanoseconds = 0)
     {
         var now = DateTime.UtcNow;
-#if FIBER_NATIVE_KERNEL
         var atimeAction = NativeNameiPolicy.TimeAction(useCurrentTime, atimeNanoseconds);
         var mtimeAction = NativeNameiPolicy.TimeAction(useCurrentTime, mtimeNanoseconds);
         if (atimeAction < 0 || mtimeAction < 0)
@@ -50,37 +43,6 @@ public partial class SyscallManager
             _ => UnixSecondsToUtcDateTime(mtimeSeconds, mtimeNanoseconds)
         };
         return (atime, mtime, now, null);
-#else
-        if (useCurrentTime)
-            return (now, now, now, null);
-
-        if (!TryValidateTimespecNsec(atimeNanoseconds) || !TryValidateTimespecNsec(mtimeNanoseconds))
-            return (null, null, default, -(int)Errno.EINVAL);
-
-        DateTime? resolvedAtime = atimeNanoseconds switch
-        {
-            UtimeNow => now,
-            UtimeOmit => null,
-            _ => UnixSecondsToUtcDateTime(atimeSeconds, atimeNanoseconds)
-        };
-        DateTime? resolvedMtime = mtimeNanoseconds switch
-        {
-            UtimeNow => now,
-            UtimeOmit => null,
-            _ => UnixSecondsToUtcDateTime(mtimeSeconds, mtimeNanoseconds)
-        };
-
-        if (resolvedAtime == null && atimeNanoseconds == UtimeOmit)
-            resolvedAtime = currentAtime;
-        if (resolvedMtime == null && mtimeNanoseconds == UtimeOmit)
-            resolvedMtime = currentMtime;
-
-        return (
-            atimeNanoseconds == UtimeOmit ? null : resolvedAtime,
-            mtimeNanoseconds == UtimeOmit ? null : resolvedMtime,
-            now,
-            null);
-#endif
     }
 
 #pragma warning disable CS1998 // Async method lacks await operators
@@ -105,11 +67,7 @@ public partial class SyscallManager
             if (!engine.CopyFromUser(timesPtr + 8, buf)) return -(int)Errno.EFAULT;
             var msec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(0, 4));
             var musec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(4, 4));
-#if FIBER_NATIVE_KERNEL
             if (!NativeNameiPolicy.TimevalValid(ausec, musec))
-#else
-            if (ausec is < 0 or >= 1_000_000 || musec is < 0 or >= 1_000_000)
-#endif
                 return -(int)Errno.EINVAL;
 
             var resolved = ResolveRequestedTimes(

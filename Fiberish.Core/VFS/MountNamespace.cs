@@ -14,24 +14,10 @@ public class MountNamespace
     ///     Hash-based lookup for child mounts: (parent_mount, mount_point_dentry) -> child_mount.
     ///     Equivalent to Linux's mount hash table.
     /// </summary>
-#if !FIBER_NATIVE_KERNEL
-    private readonly Dictionary<(Mount?, Dentry), Mount> _mountHash = [];
-
-    /// <summary>
-    ///     List of all Mount objects in this namespace.
-    /// </summary>
-    private readonly List<Mount> _mounts = [];
-#else
     private readonly NativeMountIndex _index = new();
-#endif
     private readonly Lock _gate = new();
     private readonly PollNotificationQueue _pollNotifications = new();
-#if FIBER_NATIVE_KERNEL
     internal long Event { get { lock (_gate) return _index.Event; } }
-#else
-    private long _event;
-    internal long Event => Interlocked.Read(ref _event);
-#endif
 
     internal IDisposable SubscribePoll(IReadyDispatcher dispatcher, Func<short, bool> notify, short interests,
         bool exclusive) => _pollNotifications.Subscribe(dispatcher, notify, interests, exclusive);
@@ -42,16 +28,9 @@ public class MountNamespace
         _pollNotifications.Signal(PollEvents.POLLPRI | PollEvents.POLLERR);
     }
 
-#if !FIBER_NATIVE_KERNEL
-    private int _refCount = 1;
-#endif
     private void IncrementEvent()
     {
-#if FIBER_NATIVE_KERNEL
         _index.Notify();
-#else
-        Interlocked.Increment(ref _event);
-#endif
     }
     private Mount? _rootMount;
 
@@ -64,11 +43,7 @@ public class MountNamespace
         {
             using (EnterNamespaceScope())
             {
-#if FIBER_NATIVE_KERNEL
                 return _rootMount?.Id == _index.Root ? _rootMount : null;
-#else
-                return _rootMount;
-#endif
             }
         }
         set
@@ -76,9 +51,7 @@ public class MountNamespace
             using (EnterNamespaceScope())
             {
                 _rootMount = value;
-#if FIBER_NATIVE_KERNEL
                 _index.Root = value?.Id ?? 0;
-#endif
             }
         }
     }
@@ -97,11 +70,7 @@ public class MountNamespace
         }
     }
 
-#if FIBER_NATIVE_KERNEL
     public int RefCount { get { lock (_gate) return _index.Refs; } }
-#else
-    public int RefCount => _refCount;
-#endif
 
     /// <summary>
     ///     Gets the number of mounts in this namespace.
@@ -117,7 +86,6 @@ public class MountNamespace
         }
     }
 
-#if FIBER_NATIVE_KERNEL
     private int MountCount => _index.Count;
     private Mount[] MountSnapshot() => _index.Snapshot();
     private bool ContainsMount(Mount mount) => _index.Contains(mount);
@@ -125,23 +93,6 @@ public class MountNamespace
     private bool HasMountAtCore(Mount? parent, Dentry dentry) => FindMountCore(parent, dentry) != null;
     private void AddMount(Mount mount, Mount? parent, Dentry point) => _index.Add(mount, parent, point);
     private void RemoveMount(Mount mount, Mount? parent, Dentry? point) => _index.Remove(mount);
-#else
-    private int MountCount => _mounts.Count;
-    private Mount[] MountSnapshot() => _mounts.ToArray();
-    private bool ContainsMount(Mount mount) => _mounts.Contains(mount);
-    private Mount? FindMountCore(Mount? parent, Dentry dentry) => _mountHash.GetValueOrDefault((parent, dentry));
-    private bool HasMountAtCore(Mount? parent, Dentry dentry) => _mountHash.ContainsKey((parent, dentry));
-    private void AddMount(Mount mount, Mount? parent, Dentry point)
-    {
-        _mounts.Add(mount);
-        _mountHash.Add((parent, point), mount);
-    }
-    private void RemoveMount(Mount mount, Mount? parent, Dentry? point)
-    {
-        _mounts.Remove(mount);
-        if (point != null) _mountHash.Remove((parent, point));
-    }
-#endif
 
     private Lock.Scope EnterNamespaceScope([CallerMemberName] string? caller = null)
     {
@@ -161,28 +112,14 @@ public class MountNamespace
     {
         using (EnterNamespaceScope())
         {
-#if FIBER_NATIVE_KERNEL
             var action = _index.PrepareRegister(mount, parent, mountPoint);
             if (action == 0) return false;
             if (action == 2 && !mount.TryAttach(mountPoint, parent)) return false;
-#else
-            if (HasMountAtCore(parent, mountPoint) || ContainsMount(mount)) return false;
-            if (mount.IsAttached)
-            {
-                if (!ReferenceEquals(mount.Parent, parent) || !ReferenceEquals(mount.MountPoint, mountPoint))
-                    return false;
-            }
-            else if (!mount.TryAttach(mountPoint, parent))
-                return false;
-#endif
 
             // Mount namespace owns one reference while attached.
             mount.Get();
 
             AddMount(mount, parent, mountPoint);
-#if !FIBER_NATIVE_KERNEL
-            IncrementEvent();
-#endif
         }
         _pollNotifications.Signal(PollEvents.POLLPRI | PollEvents.POLLERR);
         return true;
@@ -257,7 +194,6 @@ public class MountNamespace
     /// </summary>
     private static string BuildMountPath(Mount mount)
     {
-#if FIBER_NATIVE_KERNEL
         using var path = new NativeMountPath();
         var current = mount;
         while (current != null)
@@ -268,30 +204,6 @@ public class MountNamespace
             current = current.Parent;
         }
         return path.Finish();
-#else
-        var parts = new List<string>();
-        var current = mount;
-
-        while (current != null)
-        {
-            var mountPoint = current.MountPoint;
-            if (mountPoint != null)
-            {
-                if (mountPoint.Name != "/")
-                    parts.Add(mountPoint.Name);
-                current = current.Parent;
-            }
-            else
-            {
-                // Root mount
-                parts.Add("");
-                break;
-            }
-        }
-
-        parts.Reverse();
-        return "/" + string.Join("/", parts);
-#endif
     }
 
     /// <summary>
@@ -358,7 +270,6 @@ public class MountNamespace
 
     private static string BuildFileSystemRoot(Dentry dentry, Dentry fsRoot)
     {
-#if FIBER_NATIVE_KERNEL
         using var path = new NativeMountPath();
         while (NativeMountPath.Step(false, true, ReferenceEquals(dentry, fsRoot), false, false,
                    dentry.Parent != null, ReferenceEquals(dentry.Parent, dentry)) == 1)
@@ -367,22 +278,10 @@ public class MountNamespace
             dentry = dentry.Parent!;
         }
         return path.Finish();
-#else
-        var parts = new List<string>();
-        while (!ReferenceEquals(dentry, fsRoot))
-        {
-            if (dentry.Parent == null || ReferenceEquals(dentry.Parent, dentry)) break;
-            parts.Add(dentry.Name.ToString());
-            dentry = dentry.Parent;
-        }
-        parts.Reverse();
-        return "/" + string.Join('/', parts);
-#endif
     }
 
     private static bool TryBuildPath(PathLocation location, PathLocation root, out string path)
     {
-#if FIBER_NATIVE_KERNEL
         using var builder = new NativeMountPath();
         var dentry = location.Dentry;
         var mount = location.Mount;
@@ -398,55 +297,22 @@ public class MountNamespace
             builder.Push(dentry!.Name.ToString());
             dentry = dentry.Parent;
         }
-#else
-        var parts = new List<string>();
-        var dentry = location.Dentry;
-        var mount = location.Mount;
-        while (dentry != null)
-        {
-            if (ReferenceEquals(dentry, root.Dentry) && ReferenceEquals(mount, root.Mount))
-            {
-                parts.Reverse();
-                path = "/" + string.Join('/', parts);
-                return true;
-            }
-            if (mount != null && ReferenceEquals(dentry, mount.Root) && mount.Parent != null)
-            {
-                dentry = mount.MountPoint;
-                mount = mount.Parent;
-                continue;
-            }
-            if (dentry.Parent == null || ReferenceEquals(dentry.Parent, dentry)) break;
-            parts.Add(dentry.Name.ToString());
-            dentry = dentry.Parent;
-        }
-        path = string.Empty;
-        return false; // Outside the root captured at open, not a path relative to the new caller.
-#endif
     }
 
     public void Get()
     {
-#if FIBER_NATIVE_KERNEL
         lock (_gate)
             if (_index.Ref(1) < 0) throw new InvalidOperationException("Mount namespace cannot be retained");
-#else
-        Interlocked.Increment(ref _refCount);
-#endif
     }
 
     public void Put()
     {
-#if FIBER_NATIVE_KERNEL
         lock (_gate)
         {
             var remaining = _index.Ref(-1);
             if (remaining < 0) throw new InvalidOperationException("Mount namespace reference underflow");
             if (remaining > 0) return;
         }
-#else
-        if (Interlocked.Decrement(ref _refCount) > 0) return;
-#endif
 
         List<Mount> mountsToRelease;
         using (EnterNamespaceScope())
@@ -460,9 +326,7 @@ public class MountNamespace
         using (EnterNamespaceScope())
         {
             _rootMount = null;
-#if FIBER_NATIVE_KERNEL
             _index.Root = 0;
-#endif
         }
     }
 

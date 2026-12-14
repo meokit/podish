@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -38,4 +37,3 @@ internal sealed class NativeSuperBlock : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(NativeKernel.Library)] private static extern int fk_superblock_inode(NativeSuperBlock state, ulong id, int add);
     [DllImport(NativeKernel.Library)] private static extern void fk_superblock_clear(NativeSuperBlock state);
 }
-#endif

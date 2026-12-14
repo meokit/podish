@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -75,4 +74,3 @@ internal sealed class NativeMountIndex
     [DllImport(Lib)] private static extern nuint fk_mount_count(Handle index);
     [DllImport(Lib)] private static extern unsafe nuint fk_mount_snapshot(Handle index, ulong* output, nuint capacity);
 }
-#endif

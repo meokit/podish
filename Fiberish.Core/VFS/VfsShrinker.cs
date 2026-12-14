@@ -105,13 +105,7 @@ public static class VfsShrinker
         long dropped = 0;
         foreach (var candidate in candidates)
         {
-#if FIBER_NATIVE_KERNEL
             if (!candidate.IsReclaimable(ReferenceEquals(candidate, sb.Root))) continue;
-#else
-            if (!candidate.IsTrackedBySuperBlock) continue;
-            if (ReferenceEquals(candidate, sb.Root)) continue;
-            if (candidate.DentryRefCount > 0) continue;
-#endif
             dropped += DetachCachedSubtree(candidate);
         }
 
@@ -122,32 +116,9 @@ public static class VfsShrinker
     {
         if (root.IsMounted) return 0;
 
-#if FIBER_NATIVE_KERNEL
         using var plan = new NativeSubtreePlan();
         var steps = plan.Build(root);
-#else
-        // Walk first, then reclaim in reverse (children before parents).
-        // Reclaim only dentry objects that are fully reclaimable.
-        var visited = new HashSet<Dentry>();
-        var stack = new Stack<Dentry>();
-        var traversal = new List<Dentry>();
-        stack.Push(root);
-        while (stack.Count > 0)
-        {
-            var current = stack.Pop();
-            if (!visited.Add(current)) continue;
-            if (current.IsMounted) continue;
-            if (ReferenceEquals(current, current.SuperBlock.Root)) continue;
-            traversal.Add(current);
-
-            foreach (var child in current.Children.Values.ToList())
-                stack.Push(child);
-        }
-
-        var mountProtected = new HashSet<Dentry>();
-#endif
         long dropped = 0;
-#if FIBER_NATIVE_KERNEL
         foreach (var step in steps)
         {
             var current = plan.Root(step.Id);
@@ -157,35 +128,12 @@ public static class VfsShrinker
                 _ = plan.CanDetach(step, current);
                 continue;
             }
-#else
-        for (var i = traversal.Count - 1; i >= 0; i--)
-        {
-            var current = traversal[i];
-#endif
             if (!current.IsTrackedBySuperBlock) continue;
             _ = current.PruneCachedChildren(
                 child => !child.IsMounted && child.DentryRefCount == 0 && child.Children.Count == 0,
                 "VfsShrinker.DetachCachedSubtree.prune-children");
 
-#if FIBER_NATIVE_KERNEL
             if (!plan.CanDetach(step, current)) continue;
-#else
-            var protectsMountPath = false;
-            foreach (var child in current.Children.Values)
-                if (child.IsMounted || mountProtected.Contains(child))
-                {
-                    protectsMountPath = true;
-                    break;
-                }
-
-            if (protectsMountPath)
-            {
-                mountProtected.Add(current);
-                continue;
-            }
-
-            if (current.DentryRefCount > 0) continue;
-#endif
 
             var detachedFromParent = true;
             if (current.Parent != null && !ReferenceEquals(current.Parent, current))

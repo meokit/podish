@@ -24,7 +24,6 @@ public static class NamespaceOps
         Inode? parentDirectory = null,
         Inode? secondaryInode = null)
     {
-#if FIBER_NATIVE_KERNEL
         var plan = NativeMountPolicy.LinkPlan(kind, inode, parentDirectory, secondaryInode);
         switch (plan)
         {
@@ -53,62 +52,6 @@ public static class NamespaceOps
             case 6: secondaryInode!.DecLink(reason); return;
             default: throw new InvalidOperationException("Unknown native namespace link plan");
         }
-#else
-        switch (kind)
-        {
-            case NamespaceLinkDeltaKind.LinkAdded:
-                inode?.IncLink(reason);
-                return;
-            case NamespaceLinkDeltaKind.DirectoryCreated:
-                if (parentDirectory == null || inode == null)
-                {
-                    VfsDebugTrace.FailInvariant($"NamespaceOps.DirectoryCreated missing inode(s) reason={reason}");
-                    return;
-                }
-
-                inode.SetInitialLinkCount(2, $"{reason}.child-init");
-                parentDirectory.IncLink($"{reason}.parent-inc");
-                return;
-            case NamespaceLinkDeltaKind.EntryRemoved:
-                inode?.DecLink(reason);
-                return;
-            case NamespaceLinkDeltaKind.DirectoryRemoved:
-                if (parentDirectory == null || inode == null)
-                {
-                    VfsDebugTrace.FailInvariant($"NamespaceOps.DirectoryRemoved missing inode(s) reason={reason}");
-                    return;
-                }
-
-                parentDirectory.DecLink($"{reason}.parent-dec");
-                inode.DecLink($"{reason}.child-dec-parent");
-                inode.DecLink($"{reason}.child-dec-dot");
-                return;
-            case NamespaceLinkDeltaKind.DirectoryMovedAcrossParents:
-                if (parentDirectory == null || secondaryInode == null)
-                {
-                    VfsDebugTrace.FailInvariant(
-                        $"NamespaceOps.DirectoryMovedAcrossParents missing inode(s) reason={reason}");
-                    return;
-                }
-
-                if (ReferenceEquals(parentDirectory, secondaryInode))
-                    return;
-
-                parentDirectory.DecLink($"{reason}.old-parent-dec");
-                secondaryInode.IncLink($"{reason}.new-parent-inc");
-                return;
-            case NamespaceLinkDeltaKind.RenameOverwrite:
-                if (secondaryInode == null)
-                    return;
-                if (inode != null && ReferenceEquals(inode, secondaryInode))
-                    return;
-                secondaryInode.DecLink(reason);
-                return;
-            default:
-                VfsDebugTrace.FailInvariant($"NamespaceOps.ApplyLinkDelta unknown kind={kind} reason={reason}");
-                return;
-        }
-#endif
     }
 
     public static void OnLinkAdded(Inode inode, string reason)

@@ -150,11 +150,9 @@ public partial class SyscallManager
     private async ValueTask<int> OpenFuseFileAsync(FuseInode inode, FiberTask task, Dentry dentry,
         Mount mount, FileFlags flags, bool create, int mode = 0)
     {
-#if FIBER_NATIVE_KERNEL
         using var nameReservation = create && dentry.Parent != null
             ? NativeNameReservations.Reserve(dentry.Parent, dentry.Name, task) : null;
         if (create && nameReservation == null) return -(int)Errno.EBUSY;
-#endif
         var (error, file) = create
             ? await inode.CreateAsync(task, dentry, mount, flags, mode)
             : await inode.OpenAsync(task, dentry, mount, flags);
@@ -171,7 +169,6 @@ public partial class SyscallManager
         int position = 0, written = 0;
         while (position < data.Length)
         {
-#if FIBER_NATIVE_KERNEL
             var parse = NativeDirectory.FuseParse(data, position, count - written, out var parsed);
             if (parse < 0) return written != 0 ? written : -(int)Errno.EIO;
             if (parse == 0) return written == 0 ? -(int)Errno.EINVAL : written;
@@ -180,19 +177,6 @@ public partial class SyscallManager
             var kind = parsed.Kind;
             var name = data.AsSpan(checked((int)parsed.NameOffset), checked((int)parsed.NameLength));
             var reclen = parsed.RecordLength;
-#else
-            if (data.Length - position < 24) return written != 0 ? written : -(int)Errno.EIO;
-            var ino = FuseConnection.R64(data, position);
-            var next = FuseConnection.R64(data, position + 8);
-            var nameLength = FuseConnection.R32(data, position + 16);
-            var kind = FuseConnection.R32(data, position + 20);
-            if (nameLength is 0 or > 255 || nameLength > data.Length - position - 24 || next > long.MaxValue)
-                return written != 0 ? written : -(int)Errno.EIO;
-            var name = data.AsSpan(position + 24, (int)nameLength);
-            if (name.Contains((byte)0) || name.Contains((byte)'/')) return written != 0 ? written : -(int)Errno.EIO;
-            var reclen = (19 + (int)nameLength + 1 + 7) & ~7;
-            if (reclen > count - written) return written == 0 ? -(int)Errno.EINVAL : written;
-#endif
             var entry = new DirectoryEntry
             {
                 Name = FsName.FromBytes(name), Ino = ino,
@@ -206,11 +190,7 @@ public partial class SyscallManager
                 return written != 0 ? written : -(int)Errno.EFAULT;
             written += reclen;
             file.Position = (long)next;
-#if FIBER_NATIVE_KERNEL
             position += checked((int)parsed.Advance);
-#else
-            position += (24 + (int)nameLength + 7) & ~7;
-#endif
         }
         return written;
     }

@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -62,4 +61,3 @@ internal sealed class NativeSubtreePlan : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(NativeKernel.Library)] private static extern void fk_subtree_plan_edge(NativeSubtreePlan plan, long parent, long child);
     [DllImport(NativeKernel.Library)] private static extern unsafe nuint fk_subtree_plan_snapshot(NativeSubtreePlan plan, long root, Step* output, nuint capacity);
 }
-#endif

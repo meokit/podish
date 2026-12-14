@@ -8,19 +8,10 @@ namespace Fiberish.VFS;
 /// </summary>
 public class Mount
 {
-#if FIBER_NATIVE_KERNEL
     private readonly NativeMountState _nativeState = new();
-#else
-    private static long _nextId;
-    private int _refCount;
-    private uint _flags;
-#endif
 
     public Mount(SuperBlock sb, Dentry root, Dentry? mountPoint = null, Mount? parent = null)
     {
-#if !FIBER_NATIVE_KERNEL
-        Id = Interlocked.Increment(ref _nextId);
-#endif
         SB = sb;
         Root = root;
         sb.Get();
@@ -41,11 +32,7 @@ public class Mount
     /// <summary>
     ///     Unique identifier for this mount instance.
     /// </summary>
-#if FIBER_NATIVE_KERNEL
     public long Id => _nativeState.Id;
-#else
-    public long Id { get; }
-#endif
 
     /// <summary>
     ///     The mounted filesystem's superblock.
@@ -74,13 +61,8 @@ public class Mount
     /// </summary>
     public uint Flags
     {
-#if FIBER_NATIVE_KERNEL
         get => _nativeState.Flags | (SB is LayerSuperBlock ? LinuxConstants.MS_RDONLY : 0u);
         set => _nativeState.Flags = value;
-#else
-        get => _flags | (SB is LayerSuperBlock ? LinuxConstants.MS_RDONLY : 0u);
-        set => _flags = value;
-#endif
     }
 
     /// <summary>
@@ -101,17 +83,9 @@ public class Mount
     /// <summary>
     ///     Whether this mount is currently attached to the directory tree.
     /// </summary>
-#if FIBER_NATIVE_KERNEL
     public bool IsAttached => _nativeState.IsAttached;
-#else
-    public bool IsAttached => MountPoint != null;
-#endif
 
-#if FIBER_NATIVE_KERNEL
     public int RefCount => _nativeState.Refs;
-#else
-    public int RefCount => Volatile.Read(ref _refCount);
-#endif
 
     /// <summary>
     ///     Whether this mount is read-only.
@@ -141,16 +115,12 @@ public class Mount
 
     internal bool TryAttach(Dentry mountPoint, Mount? parent)
     {
-#if FIBER_NATIVE_KERNEL
         if (!_nativeState.BeginAttach()) return false;
         var attached = false;
         try
         {
             using var cacheScope = mountPoint.SuperBlock.Lock.EnterScope();
             if (mountPoint.IsRenaming) return false;
-#else
-        if (IsAttached) return false;
-#endif
             if (mountPoint.Parent != null && !ReferenceEquals(mountPoint.Parent, mountPoint))
                 mountPoint.Parent.CacheChild(mountPoint, "Mount.Attach.ensure-hashed");
             mountPoint.Get("Mount.Attach.mount-pin");
@@ -162,14 +132,10 @@ public class Mount
             }
             MountPoint = mountPoint;
             Parent = parent;
-#if FIBER_NATIVE_KERNEL
             attached = true;
-#endif
             return true;
-#if FIBER_NATIVE_KERNEL
         }
         finally { _nativeState.FinishAttach(attached); }
-#endif
     }
 
     /// <summary>
@@ -179,20 +145,16 @@ public class Mount
     {
         var mountPoint = MountPoint;
         if (mountPoint == null) return;
-#if FIBER_NATIVE_KERNEL
         if (!_nativeState.BeginDetach()) return;
         try
         {
             using var cacheScope = mountPoint.SuperBlock.Lock.EnterScope();
-#endif
             MountPoint = null;
             Parent = null;
             mountPoint.RemoveMountPin();
             mountPoint.Put("Mount.Detach.mount-unpin");
-#if FIBER_NATIVE_KERNEL
         }
         finally { _nativeState.FinishDetach(); }
-#endif
     }
 
     /// <summary>
@@ -200,11 +162,7 @@ public class Mount
     /// </summary>
     public void Get()
     {
-#if FIBER_NATIVE_KERNEL
         if (_nativeState.Ref(1) < 0) throw new InvalidOperationException("Mount cannot be retained");
-#else
-        Interlocked.Increment(ref _refCount);
-#endif
     }
 
     /// <summary>
@@ -212,13 +170,9 @@ public class Mount
     /// </summary>
     public void Put()
     {
-#if FIBER_NATIVE_KERNEL
         var remaining = _nativeState.Ref(-1);
         if (remaining < 0) throw new InvalidOperationException("Mount reference underflow");
         if (remaining > 0) return;
-#else
-        if (Interlocked.Decrement(ref _refCount) > 0) return;
-#endif
 
         // Release resources
         Detach();
@@ -226,7 +180,6 @@ public class Mount
         Root.Put("Mount.Put");
     }
 
-#if FIBER_NATIVE_KERNEL
     internal void PinFile()
     {
         if (_nativeState.FileRef(1) < 0) throw new InvalidOperationException("Mount cannot be retained");
@@ -240,7 +193,6 @@ public class Mount
         SB.Put();
         Root.Put("Mount.UnpinFile");
     }
-#endif
 
     /// <summary>
     ///     Create a clone of this mount for OPEN_TREE_CLONE.

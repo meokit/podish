@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using Fiberish.Auth.Permission;
 using Fiberish.Core;
 using Fiberish.Native;
@@ -221,4 +220,3 @@ public partial class PathWalker
         }
     }
 }
-#endif

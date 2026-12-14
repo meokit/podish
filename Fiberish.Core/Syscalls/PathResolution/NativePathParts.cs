@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -58,4 +57,3 @@ internal sealed class NativePathParts : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern Action fk_path_step(NativePathParts walk, int reply, out Step step);
     [DllImport(Lib)] private static extern void fk_path_drop(nint walk);
 }
-#endif

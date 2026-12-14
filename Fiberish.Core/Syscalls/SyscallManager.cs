@@ -161,9 +161,7 @@ public partial class SyscallManager
             FsType = "anon_inodefs",
             Options = "rw"
         };
-#if FIBER_NATIVE_KERNEL
         AnonMount.Get(); // This manager owns a reusable anonymous mount.
-#endif
 
         if (initializeVdso)
             SetupVDSO();
@@ -209,9 +207,7 @@ public partial class SyscallManager
         DevShmRoot = devShmRoot;
         MemfdSuperBlock = memfdSuperBlock;
         AnonMount = anonMount;
-#if FIBER_NATIVE_KERNEL
         AnonMount.Get(); // Cloned managers hold the shared mount independently.
-#endif
         Tty = tty;
         PtyManager = ptyManager;
 
@@ -1080,31 +1076,12 @@ public partial class SyscallManager
 
     public static uint ApplyMountFlagUpdate(uint currentFlags, uint setMask, uint clearMask)
     {
-#if FIBER_NATIVE_KERNEL
         return NativeMountPolicy.UpdateFlags(currentFlags, setMask, clearMask);
-#else
-        currentFlags &= ~clearMask;
-        currentFlags |= setMask;
-        return currentFlags;
-#endif
     }
 
     public static uint MapMountAttrToMountFlags(ulong attrMask)
     {
-#if FIBER_NATIVE_KERNEL
         return NativeMountPolicy.MapAttrs(attrMask);
-#else
-        uint flags = 0;
-        const ulong MOUNT_ATTR_RDONLY = 0x00000001;
-        const ulong MOUNT_ATTR_NOSUID = 0x00000002;
-        const ulong MOUNT_ATTR_NODEV = 0x00000004;
-        const ulong MOUNT_ATTR_NOEXEC = 0x00000008;
-        if ((attrMask & MOUNT_ATTR_RDONLY) != 0) flags |= LinuxConstants.MS_RDONLY;
-        if ((attrMask & MOUNT_ATTR_NOSUID) != 0) flags |= LinuxConstants.MS_NOSUID;
-        if ((attrMask & MOUNT_ATTR_NODEV) != 0) flags |= LinuxConstants.MS_NODEV;
-        if ((attrMask & MOUNT_ATTR_NOEXEC) != 0) flags |= LinuxConstants.MS_NOEXEC;
-        return flags;
-#endif
     }
 
     public static void RefreshMountOptions(Mount mount)
@@ -1284,7 +1261,6 @@ public partial class SyscallManager
 
     public int AttachDetachedMount(Mount mount, PathLocation toLoc)
     {
-#if FIBER_NATIVE_KERNEL
         var valid = toLoc.IsValid && toLoc.Dentry?.Inode != null && toLoc.Mount != null;
         var target = toLoc.Dentry;
         var parent = toLoc.Mount;
@@ -1294,24 +1270,6 @@ public partial class SyscallManager
             target?.Inode?.Type == InodeType.Directory, mount.Root.Inode?.Type == InodeType.Directory);
         if (rc != 0) return rc;
         return _mountNamespace.TryRegisterMount(mount, parent, target!) ? 0 : -(int)Errno.EBUSY;
-#else
-        if (!toLoc.IsValid || toLoc.Dentry?.Inode == null || toLoc.Mount == null) return -(int)Errno.ENOENT;
-        // The namespace root is not an ordinary overmount target: path
-        // initialization starts there directly rather than crossing a mountpoint.
-        if (ReferenceEquals(toLoc.Mount, RootMount) && ReferenceEquals(toLoc.Dentry, toLoc.Mount.Root))
-            return -(int)Errno.EBUSY;
-        if (mount.IsAttached || _mountNamespace.HasMountAt(toLoc.Mount, toLoc.Dentry)) return -(int)Errno.EBUSY;
-
-        var toDentry = toLoc.Dentry;
-        var toMount = toLoc.Mount;
-
-        var isTargetDir = toDentry.Inode.Type == InodeType.Directory;
-        var isSourceDir = mount.Root.Inode?.Type == InodeType.Directory;
-        if (isTargetDir && !isSourceDir) return -(int)Errno.ENOTDIR;
-        if (!isTargetDir && isSourceDir) return -(int)Errno.ENOTDIR;
-
-        return _mountNamespace.TryRegisterMount(mount, toMount, toDentry) ? 0 : -(int)Errno.EBUSY;
-#endif
     }
 
     /// <summary>
@@ -1345,7 +1303,6 @@ public partial class SyscallManager
 
     public byte[] GetAbsolutePathBytes(PathLocation loc)
     {
-#if FIBER_NATIVE_KERNEL
         using var builder = new NativeVfsPathBuilder();
         var current = loc.Dentry;
         var currentMount = loc.Mount;
@@ -1363,53 +1320,6 @@ public partial class SyscallManager
             if (effect == 3) return builder.Finish();
             current = current!.Parent;
         }
-#else
-        var parts = new List<byte[]>();
-        var totalLength = 1;
-        var current = loc.Dentry;
-        var currentMount = loc.Mount;
-
-        while (current != null)
-        {
-            if (current == ProcessRoot.Dentry && (currentMount == null || currentMount == ProcessRoot.Mount))
-                break;
-
-            if (currentMount != null && current == currentMount.Root && currentMount.Parent != null)
-            {
-                current = currentMount.MountPoint!;
-                currentMount = currentMount.Parent;
-                continue;
-            }
-
-            if (current.Name != "/")
-            {
-                var bytes = current.Name.Bytes.ToArray();
-                parts.Add(bytes);
-                totalLength += bytes.Length + 1;
-            }
-
-            if (current.Parent == null || current.Parent == current) break;
-            current = current.Parent;
-        }
-
-        parts.Reverse();
-        if (parts.Count == 0)
-            return [(byte)'/'];
-
-        var result = new byte[totalLength - 1];
-        var offset = 0;
-        result[offset++] = (byte)'/';
-        for (var i = 0; i < parts.Count; i++)
-        {
-            var part = parts[i];
-            part.CopyTo(result, offset);
-            offset += part.Length;
-            if (i != parts.Count - 1)
-                result[offset++] = (byte)'/';
-        }
-
-        return result;
-#endif
     }
 
     private void InitStdio(SuperBlock devSb, TtyDiscipline? tty)
@@ -1978,9 +1888,7 @@ public partial class SyscallManager
         // Release this process' reference to the mount namespace.
         // Mount detach/unmount is controlled by umount(2), not by process exit.
         _mountNamespace.Put();
-#if FIBER_NATIVE_KERNEL
         AnonMount.Put();
-#endif
 
         if (_sharedUnixSocketNamespace.ReleaseRef())
             _sharedUnixSocketNamespace.Clear();

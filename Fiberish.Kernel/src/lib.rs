@@ -7,9 +7,7 @@ mod browser;
 mod coherence;
 #[cfg(not(target_arch = "wasm32"))]
 mod dac;
-#[cfg(not(target_arch = "wasm32"))]
 mod dcache;
-#[cfg(not(target_arch = "wasm32"))]
 mod directory;
 #[cfg(not(target_arch = "wasm32"))]
 mod epoll;
@@ -33,9 +31,7 @@ mod leases;
 mod mm_object;
 #[cfg(not(target_arch = "wasm32"))]
 mod mm_syscall;
-#[cfg(not(target_arch = "wasm32"))]
 mod mount;
-#[cfg(not(target_arch = "wasm32"))]
 mod namei;
 #[cfg(not(target_arch = "wasm32"))]
 mod notifier;
@@ -48,7 +44,6 @@ mod page_index;
 mod page_read;
 #[cfg(not(target_arch = "wasm32"))]
 mod pages;
-#[cfg(not(target_arch = "wasm32"))]
 mod path;
 mod path_bytes;
 #[cfg(not(target_arch = "wasm32"))]
@@ -69,7 +64,6 @@ mod rmap;
 mod scheduler;
 #[cfg(not(target_arch = "wasm32"))]
 mod signal;
-#[cfg(not(target_arch = "wasm32"))]
 mod superblock;
 #[cfg(not(target_arch = "wasm32"))]
 mod sysv_shm;

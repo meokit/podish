@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Collections;
 using System.Runtime.InteropServices;
 using Fiberish.Core;
@@ -129,4 +128,3 @@ public sealed class NativeDentryChildren : IEnumerable<KeyValuePair<FsName, Dent
     [DllImport(Lib)] private static extern unsafe ulong fk_dcache_remove(Handle cache, int hash, byte* bytes, nuint len);
     [DllImport(Lib)] private static extern unsafe nuint fk_dcache_snapshot(Handle cache, ulong* output, nuint capacity);
 }
-#endif

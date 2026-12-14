@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.VFS;
@@ -14,7 +13,6 @@ internal static class NativeNameiPolicy
         internal readonly uint Bits;
         internal readonly uint Access;
         internal bool PathOnly => (Bits & 1) != 0;
-        internal bool Directory => (Bits & 2) != 0;
         internal bool Create => (Bits & 4) != 0;
         internal bool Exclusive => (Bits & 8) != 0;
         internal bool Truncate => (Bits & 16) != 0;
@@ -92,4 +90,3 @@ internal static class NativeNameiPolicy
     [DllImport(Lib)] private static extern int fk_namei_rename_target(int exists, int sameMount, int sameInode);
     [DllImport(Lib)] private static extern int fk_namei_readonly(int readOnly, int exists, int distinguishExists);
 }
-#endif

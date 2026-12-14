@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -41,4 +40,3 @@ internal sealed class NativeDentryState : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern int fk_dentry_hash(NativeDentryState state, int hashed);
     [DllImport(Lib)] private static extern int fk_dentry_pin(NativeDentryState state, int delta);
 }
-#endif

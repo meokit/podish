@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Microsoft.Win32.SafeHandles;
@@ -30,4 +29,3 @@ internal sealed class NativeVfsPathBuilder : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern unsafe nuint fk_vfs_path_builder_result(NativeVfsPathBuilder path, byte* output, nuint capacity);
     [DllImport(Lib)] private static extern int fk_vfs_path_builder_step(int mode, int exists, int root, int mountRoot, int mountParent, int mountPoint, int parent, int selfParent, int skipName);
 }
-#endif

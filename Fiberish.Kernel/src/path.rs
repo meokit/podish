@@ -1,4 +1,4 @@
-//! Native namei controller. A walk owns all continuation frames, including
+//! Shared namei controller. A walk owns all continuation frames, including
 //! lookup flags saved across symlinks. Each effect returns to the host without
 //! holding locks or retaining a pointer to a managed location or buffer.
 use std::slice;
