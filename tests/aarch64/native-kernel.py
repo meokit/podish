@@ -9,6 +9,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 CASES = [
     ("native-kernel", ()),
+    ("native-vfs-mm", ("/dev/shm",)),
+    ("native-vfs-mm", ("/tmp",)),
     ("native-futex", ()),
     ("smp-ready-stress", ("10000",)),
     ("smp-futex-stress", ("200",)),

@@ -20,7 +20,7 @@ public sealed class TimerFdCheckpointTests
         const ulong code = 0x10000;
         using var image = new MemoryStream();
         int firstFd, aliasFd, secondFd;
-        long absoluteDeadline;
+        long absoluteDeadline = 0;
         using (var source = Runtime())
         using (var scheduler = new KernelScheduler())
         {
@@ -54,12 +54,10 @@ public sealed class TimerFdCheckpointTests
             // Advance only this fixture's wheel. Repeated scheduler.Run calls
             // would also execute the guest and charge setup time to the wheel.
             AdvanceUntil(scheduler, () => timer1.Poll(first, LinuxConstants.POLLIN) != 0);
-            timer1.SetTime(task, 100, 300, false);
             timer2.SetTime(task, 100, scheduler.GuestMonotonicMilliseconds + 500, true, true);
             Assert.Throws<NotSupportedException>(() => GuestProcessGraphCheckpoint.Capture(source, scheduler,
                 file => file.TryGetGuestPath(out var path) ? path : throw new InvalidOperationException()));
-            absoluteDeadline = scheduler.GuestMonotonicMilliseconds + 500;
-            timer2.SetTime(task, 100, absoluteDeadline, true);
+            timer2.SetTime(task, 0, 0, false);
             var epoll = new EpollInode(0, source.Syscalls.MemfdSuperBlock, scheduler);
             var epollFile = new LinuxFile(new Dentry(FsName.FromString("epoll"), epoll, null,
                 source.Syscalls.MemfdSuperBlock), FileFlags.O_RDWR, source.Syscalls.AnonMount);
@@ -75,6 +73,12 @@ public sealed class TimerFdCheckpointTests
             var interrupt = task.CPU.InterruptHandler!;
             task.CPU.InterruptHandler = (cpu, vector) =>
             {
+                // Run rebases the wheel on the manually advanced tick. Arm the
+                // periodic timers on this new axis immediately before nanosleep,
+                // so setup time cannot add another expiration to the saved one.
+                timer1.SetTime(task, 100, 300, false);
+                absoluteDeadline = scheduler.GuestMonotonicMilliseconds + 500;
+                timer2.SetTime(task, 100, absoluteDeadline, true);
                 var result = interrupt(cpu, vector);
                 scheduler.Running = false;
                 return result;
