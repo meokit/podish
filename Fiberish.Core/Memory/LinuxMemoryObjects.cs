@@ -15,9 +15,15 @@ public sealed class AddressSpace
     private readonly OwnerRmapTracker _ownerRmap = new();
     private readonly HostPageKind _pageKind;
     private readonly List<RmapAttachment> _rmapAttachments = [];
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeMemoryObject _rmapAttachmentIndexByVma = new();
+#else
     private readonly Dictionary<VmArea, int> _rmapAttachmentIndexByVma = new(ReferenceEqualityComparer.Instance);
+#endif
     private readonly Lock _rmapLock = new();
+#if !FIBER_NATIVE_KERNEL
     private int _refCount = 1;
+#endif
     private Action<int>? _trackedPageCountDelta;
 
     public AddressSpace(MemoryRuntimeContext memoryContext, AddressSpaceKind kind)
@@ -52,12 +58,20 @@ public sealed class AddressSpace
 
     public void AddRef()
     {
+#if FIBER_NATIVE_KERNEL
+        _rmapAttachmentIndexByVma.AddRef();
+#else
         Interlocked.Increment(ref _refCount);
+#endif
     }
 
     public void Release()
     {
+#if FIBER_NATIVE_KERNEL
+        if (!_rmapAttachmentIndexByVma.ReleaseRef()) return;
+#else
         if (Interlocked.Decrement(ref _refCount) > 0) return;
+#endif
         Pages.ReleaseAll();
         ClearRmapAttachments();
     }
@@ -163,8 +177,12 @@ public sealed class AddressSpace
     internal void AddRmapAttachment(VMAManager mm, VmArea vma, uint startPageIndex, uint endPageIndexExclusive,
         TbCohWorkSet? tbCohWorkSet = null)
     {
+#if FIBER_NATIVE_KERNEL
+        if (!NativeMemoryObject.RmapPolicy(0, startPageIndex, endPageIndexExclusive)) return;
+#else
         if (startPageIndex >= endPageIndexExclusive)
             return;
+#endif
 
         var attachment = new RmapAttachment
         {
@@ -176,14 +194,23 @@ public sealed class AddressSpace
 
         lock (_rmapLock)
         {
+#if FIBER_NATIVE_KERNEL
+            if (_rmapAttachmentIndexByVma.Attach(vma, _rmapAttachments.Count, attachment.StartPageIndex, attachment.EndPageIndexExclusive, out var existingIndex))
+#else
             if (_rmapAttachmentIndexByVma.TryGetValue(vma, out var existingIndex))
+#endif
             {
                 SyncResidentPagesForAttachmentLocked(_rmapAttachments[existingIndex], false, tbCohWorkSet);
                 _rmapAttachments[existingIndex] = attachment;
+#if FIBER_NATIVE_KERNEL
+                _rmapAttachmentIndexByVma.UpdateRange(vma, attachment.StartPageIndex, attachment.EndPageIndexExclusive);
+#endif
             }
             else
             {
+#if !FIBER_NATIVE_KERNEL
                 _rmapAttachmentIndexByVma[vma] = _rmapAttachments.Count;
+#endif
                 _rmapAttachments.Add(attachment);
             }
             SyncResidentPagesForAttachmentLocked(attachment, true, tbCohWorkSet);
@@ -194,8 +221,13 @@ public sealed class AddressSpace
     {
         lock (_rmapLock)
         {
+#if FIBER_NATIVE_KERNEL
+            if (_rmapAttachments.Count == 0 || !_rmapAttachmentIndexByVma.Detach(vma, _rmapAttachments[^1].Vma, out var index))
+                return;
+#else
             if (!_rmapAttachmentIndexByVma.Remove(vma, out var index))
                 return;
+#endif
 
             var attachment = _rmapAttachments[index];
             SyncResidentPagesForAttachmentLocked(attachment, false, tbCohWorkSet);
@@ -204,7 +236,11 @@ public sealed class AddressSpace
             {
                 var swapped = _rmapAttachments[lastIndex];
                 _rmapAttachments[index] = swapped;
+#if FIBER_NATIVE_KERNEL
+                _rmapAttachmentIndexByVma.Move(swapped.Vma, index);
+#else
                 _rmapAttachmentIndexByVma[swapped.Vma] = index;
+#endif
             }
             _rmapAttachments.RemoveAt(lastIndex);
         }
@@ -226,15 +262,25 @@ public sealed class AddressSpace
 
     private void RemoveAttachmentLocked(VmArea? vma)
     {
+#if FIBER_NATIVE_KERNEL
+        if (vma == null || _rmapAttachments.Count == 0 ||
+            !_rmapAttachmentIndexByVma.Detach(vma, _rmapAttachments[^1].Vma, out var index))
+            return;
+#else
         if (vma == null || !_rmapAttachmentIndexByVma.Remove(vma, out var index))
             return;
+#endif
 
         var lastIndex = _rmapAttachments.Count - 1;
         if (index != lastIndex)
         {
             var swapped = _rmapAttachments[lastIndex];
             _rmapAttachments[index] = swapped;
+#if FIBER_NATIVE_KERNEL
+            _rmapAttachmentIndexByVma.Move(swapped.Vma, index);
+#else
             _rmapAttachmentIndexByVma[swapped.Vma] = index;
+#endif
         }
         _rmapAttachments.RemoveAt(lastIndex);
     }
@@ -250,15 +296,28 @@ public sealed class AddressSpace
             Mm = mm,
             Vma = vma,
             StartPageIndex = startPageIndex,
+#if FIBER_NATIVE_KERNEL
+            EndPageIndexExclusive = NativeMemoryObject.RangeEnd(startPageIndex, vma.Length)
+#else
             EndPageIndexExclusive = checked(startPageIndex + (uint)(vma.Length / LinuxConstants.PageSize))
+#endif
         };
+#if FIBER_NATIVE_KERNEL
+        if (_rmapAttachmentIndexByVma.Attach(vma, _rmapAttachments.Count, attachment.StartPageIndex, attachment.EndPageIndexExclusive, out var existingIndex))
+#else
         if (_rmapAttachmentIndexByVma.TryGetValue(vma, out var existingIndex))
+#endif
         {
             _rmapAttachments[existingIndex] = attachment;
+#if FIBER_NATIVE_KERNEL
+            _rmapAttachmentIndexByVma.UpdateRange(vma, attachment.StartPageIndex, attachment.EndPageIndexExclusive);
+#endif
             return;
         }
 
+#if !FIBER_NATIVE_KERNEL
         _rmapAttachmentIndexByVma[vma] = _rmapAttachments.Count;
+#endif
         _rmapAttachments.Add(attachment);
     }
 
@@ -329,10 +388,16 @@ public sealed class AddressSpace
     {
         lock (_rmapLock)
         {
+#if FIBER_NATIVE_KERNEL
+            foreach (var slot in _rmapAttachmentIndexByVma.Select(pageIndex, _rmapAttachments.Count))
+            {
+                var attachment = _rmapAttachments[checked((int)slot)];
+#else
             foreach (var attachment in _rmapAttachments)
             {
                 if (pageIndex < attachment.StartPageIndex || pageIndex >= attachment.EndPageIndexExclusive)
                     continue;
+#endif
 
                 if (oldHostPagePtr != IntPtr.Zero)
                     RemoveDirectRefLocked(attachment, pageIndex, oldHostPagePtr);
@@ -357,11 +422,18 @@ public sealed class AddressSpace
     private void AddDirectRefLocked(RmapAttachment attachment, uint pageIndex, IntPtr hostPagePtr,
         TbCohWorkSet? tbCohWorkSet = null)
     {
+#if FIBER_NATIVE_KERNEL
+        var sameOwner = ReferenceEquals(attachment.Vma.VmMapping, this);
+        var privateMap = (attachment.Vma.Flags & MapFlags.Private) != 0;
+        var shadowed = sameOwner && privateMap && (attachment.Vma.VmAnonVma?.PeekPage(pageIndex) ?? IntPtr.Zero) != IntPtr.Zero;
+        if (!NativeMemoryObject.RmapPolicy(2, sameOwner: sameOwner, privateMap: privateMap, shadowed: shadowed)) return;
+#else
         if (!ReferenceEquals(attachment.Vma.VmMapping, this))
             return;
         if ((attachment.Vma.Flags & MapFlags.Private) != 0 &&
             (attachment.Vma.VmAnonVma?.PeekPage(pageIndex) ?? IntPtr.Zero) != IntPtr.Zero)
             return;
+#endif
 
         var changed = MemoryContext.HostPages.AddOrUpdateRmapRef(hostPagePtr, _pageKind, attachment.Mm, attachment.Vma,
             HostPageOwnerKind.AddressSpace, pageIndex, attachment.Vma.GetGuestPageStart(pageIndex));
@@ -391,13 +463,22 @@ public sealed class AnonVma
     private readonly MemoryRuntimeContext _memoryContext;
     private readonly OwnerRmapTracker _ownerRmap = new();
     private readonly List<RmapAttachment> _rmapAttachments = [];
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeMemoryObject _rmapAttachmentIndexByVma;
+#else
     private readonly Dictionary<VmArea, int> _rmapAttachmentIndexByVma = new(ReferenceEqualityComparer.Instance);
+#endif
     private readonly Lock _rmapLock = new();
+#if !FIBER_NATIVE_KERNEL
     private int _refCount = 1;
+#endif
 
     public AnonVma(MemoryRuntimeContext memoryContext, AnonVma? parent = null, int initialPageCapacity = 0)
     {
         _memoryContext = memoryContext;
+#if FIBER_NATIVE_KERNEL
+        _rmapAttachmentIndexByVma = new NativeMemoryObject(parent?._rmapAttachmentIndexByVma);
+#endif
         Parent = parent;
         Root = parent?.Root ?? this;
         ForkOrigin = this;
@@ -413,12 +494,20 @@ public sealed class AnonVma
 
     public void AddRef()
     {
+#if FIBER_NATIVE_KERNEL
+        _rmapAttachmentIndexByVma.AddRef();
+#else
         Interlocked.Increment(ref _refCount);
+#endif
     }
 
     public void Release()
     {
+#if FIBER_NATIVE_KERNEL
+        if (!_rmapAttachmentIndexByVma.ReleaseRef()) return;
+#else
         if (Interlocked.Decrement(ref _refCount) > 0) return;
+#endif
         Pages.ReleaseAll();
         ClearRmapAttachments();
     }
@@ -427,6 +516,9 @@ public sealed class AnonVma
     {
         // Split ranges keep the same remap origin while cloning their page ownership independently.
         var clone = new AnonVma(_memoryContext, this, Pages.PageCount) { ForkOrigin = this.ForkOrigin };
+#if FIBER_NATIVE_KERNEL
+        clone._rmapAttachmentIndexByVma.InheritForkOrigin(_rmapAttachmentIndexByVma);
+#endif
         Pages.CloneInto(clone.Pages, HostPageKind.Anon);
         return clone;
     }
@@ -455,8 +547,12 @@ public sealed class AnonVma
     internal bool HasExclusiveFaultAttachment(VMAManager mm, VmArea vma)
     {
         lock (_rmapLock)
+#if FIBER_NATIVE_KERNEL
+            return _rmapAttachmentIndexByVma.Exclusive(vma) && ReferenceEquals(_rmapAttachments[0].Mm, mm);
+#else
             return _rmapAttachments.Count == 1 && ReferenceEquals(_rmapAttachments[0].Mm, mm) &&
                    ReferenceEquals(_rmapAttachments[0].Vma, vma);
+#endif
     }
 #endif
 
@@ -519,8 +615,12 @@ public sealed class AnonVma
     internal void AddRmapAttachment(VMAManager mm, VmArea vma, uint startPageIndex, uint endPageIndexExclusive,
         TbCohWorkSet? tbCohWorkSet = null)
     {
+#if FIBER_NATIVE_KERNEL
+        if (!NativeMemoryObject.RmapPolicy(0, startPageIndex, endPageIndexExclusive)) return;
+#else
         if (startPageIndex >= endPageIndexExclusive)
             return;
+#endif
 
         var attachment = new RmapAttachment
         {
@@ -532,14 +632,23 @@ public sealed class AnonVma
 
         lock (_rmapLock)
         {
+#if FIBER_NATIVE_KERNEL
+            if (_rmapAttachmentIndexByVma.Attach(vma, _rmapAttachments.Count, attachment.StartPageIndex, attachment.EndPageIndexExclusive, out var existingIndex))
+#else
             if (_rmapAttachmentIndexByVma.TryGetValue(vma, out var existingIndex))
+#endif
             {
                 SyncResidentPagesForAttachmentLocked(_rmapAttachments[existingIndex], false, tbCohWorkSet);
                 _rmapAttachments[existingIndex] = attachment;
+#if FIBER_NATIVE_KERNEL
+                _rmapAttachmentIndexByVma.UpdateRange(vma, attachment.StartPageIndex, attachment.EndPageIndexExclusive);
+#endif
             }
             else
             {
+#if !FIBER_NATIVE_KERNEL
                 _rmapAttachmentIndexByVma[vma] = _rmapAttachments.Count;
+#endif
                 _rmapAttachments.Add(attachment);
             }
             SyncResidentPagesForAttachmentLocked(attachment, true, tbCohWorkSet);
@@ -550,8 +659,13 @@ public sealed class AnonVma
     {
         lock (_rmapLock)
         {
+#if FIBER_NATIVE_KERNEL
+            if (_rmapAttachments.Count == 0 || !_rmapAttachmentIndexByVma.Detach(vma, _rmapAttachments[^1].Vma, out var index))
+                return;
+#else
             if (!_rmapAttachmentIndexByVma.Remove(vma, out var index))
                 return;
+#endif
 
             var attachment = _rmapAttachments[index];
             SyncResidentPagesForAttachmentLocked(attachment, false, tbCohWorkSet);
@@ -560,7 +674,11 @@ public sealed class AnonVma
             {
                 var swapped = _rmapAttachments[lastIndex];
                 _rmapAttachments[index] = swapped;
+#if FIBER_NATIVE_KERNEL
+                _rmapAttachmentIndexByVma.Move(swapped.Vma, index);
+#else
                 _rmapAttachmentIndexByVma[swapped.Vma] = index;
+#endif
             }
             _rmapAttachments.RemoveAt(lastIndex);
         }
@@ -582,15 +700,25 @@ public sealed class AnonVma
 
     private void RemoveAttachmentLocked(VmArea? vma)
     {
+#if FIBER_NATIVE_KERNEL
+        if (vma == null || _rmapAttachments.Count == 0 ||
+            !_rmapAttachmentIndexByVma.Detach(vma, _rmapAttachments[^1].Vma, out var index))
+            return;
+#else
         if (vma == null || !_rmapAttachmentIndexByVma.Remove(vma, out var index))
             return;
+#endif
 
         var lastIndex = _rmapAttachments.Count - 1;
         if (index != lastIndex)
         {
             var swapped = _rmapAttachments[lastIndex];
             _rmapAttachments[index] = swapped;
+#if FIBER_NATIVE_KERNEL
+            _rmapAttachmentIndexByVma.Move(swapped.Vma, index);
+#else
             _rmapAttachmentIndexByVma[swapped.Vma] = index;
+#endif
         }
         _rmapAttachments.RemoveAt(lastIndex);
     }
@@ -606,15 +734,28 @@ public sealed class AnonVma
             Mm = mm,
             Vma = vma,
             StartPageIndex = startPageIndex,
+#if FIBER_NATIVE_KERNEL
+            EndPageIndexExclusive = NativeMemoryObject.RangeEnd(startPageIndex, vma.Length)
+#else
             EndPageIndexExclusive = checked(startPageIndex + (uint)(vma.Length / LinuxConstants.PageSize))
+#endif
         };
+#if FIBER_NATIVE_KERNEL
+        if (_rmapAttachmentIndexByVma.Attach(vma, _rmapAttachments.Count, attachment.StartPageIndex, attachment.EndPageIndexExclusive, out var existingIndex))
+#else
         if (_rmapAttachmentIndexByVma.TryGetValue(vma, out var existingIndex))
+#endif
         {
             _rmapAttachments[existingIndex] = attachment;
+#if FIBER_NATIVE_KERNEL
+            _rmapAttachmentIndexByVma.UpdateRange(vma, attachment.StartPageIndex, attachment.EndPageIndexExclusive);
+#endif
             return;
         }
 
+#if !FIBER_NATIVE_KERNEL
         _rmapAttachmentIndexByVma[vma] = _rmapAttachments.Count;
+#endif
         _rmapAttachments.Add(attachment);
     }
 
@@ -685,10 +826,16 @@ public sealed class AnonVma
     {
         lock (_rmapLock)
         {
+#if FIBER_NATIVE_KERNEL
+            foreach (var slot in _rmapAttachmentIndexByVma.Select(pageIndex, _rmapAttachments.Count))
+            {
+                var attachment = _rmapAttachments[checked((int)slot)];
+#else
             foreach (var attachment in _rmapAttachments)
             {
                 if (pageIndex < attachment.StartPageIndex || pageIndex >= attachment.EndPageIndexExclusive)
                     continue;
+#endif
 
                 if (oldHostPagePtr != IntPtr.Zero)
                     RemoveDirectRefLocked(attachment, pageIndex, oldHostPagePtr);
@@ -721,11 +868,17 @@ public sealed class AnonVma
     private void AddDirectRefLocked(RmapAttachment attachment, uint pageIndex, IntPtr hostPagePtr,
         TbCohWorkSet? tbCohWorkSet = null)
     {
+#if FIBER_NATIVE_KERNEL
+        var sameOwner = ReferenceEquals(attachment.Vma.VmAnonVma, this);
+        var zero = sameOwner && _memoryContext.HostPages.TryLookup(hostPagePtr, out var hostPage) && hostPage.Kind == HostPageKind.Zero;
+        if (!NativeMemoryObject.RmapPolicy(3, sameOwner: sameOwner, zero: zero)) return;
+#else
         if (!ReferenceEquals(attachment.Vma.VmAnonVma, this))
             return;
         // The shared zero page has no owner root or owner reverse map.
         if (_memoryContext.HostPages.TryLookup(hostPagePtr, out var hostPage) && hostPage.Kind == HostPageKind.Zero)
             return;
+#endif
 
         var changed = _memoryContext.HostPages.AddOrUpdateRmapRef(hostPagePtr, HostPageKind.Anon, attachment.Mm,
             attachment.Vma, HostPageOwnerKind.AnonVma, pageIndex, attachment.Vma.GetGuestPageStart(pageIndex));

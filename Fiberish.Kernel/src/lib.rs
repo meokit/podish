@@ -9,6 +9,7 @@ mod futex;
 mod inode;
 mod lanes;
 mod leases;
+mod mm_object;
 mod mm_syscall;
 mod mount;
 mod pages;
