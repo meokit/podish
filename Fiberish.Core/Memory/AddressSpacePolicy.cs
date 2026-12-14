@@ -20,20 +20,35 @@ public sealed class AddressSpacePolicy : IDisposable
 
     public TimeSpan WritebackInterval
     {
+#if FIBER_NATIVE_KERNEL
+        get => TimeSpan.FromTicks(_state.Native.GetConfig(2));
+        set => _state.Native.SetConfig(2, value.Ticks);
+#else
         get => _state.WritebackInterval;
         set => _state.WritebackInterval = value;
+#endif
     }
 
     public long HighWatermarkBytes
     {
+#if FIBER_NATIVE_KERNEL
+        get => _state.Native.GetConfig(0);
+        set => _state.Native.SetConfig(0, value);
+#else
         get => _state.HighWatermarkBytes;
         set => _state.HighWatermarkBytes = value;
+#endif
     }
 
     public long LowWatermarkBytes
     {
+#if FIBER_NATIVE_KERNEL
+        get => _state.Native.GetConfig(1);
+        set => _state.Native.SetConfig(1, value);
+#else
         get => _state.LowWatermarkBytes;
         set => _state.LowWatermarkBytes = value;
+#endif
     }
 
     public void TrackAddressSpace(AddressSpace mapping,
@@ -55,6 +70,10 @@ public sealed class AddressSpacePolicy : IDisposable
             _state.TrackedCaches[key] = entry;
         }
 
+#if FIBER_NATIVE_KERNEL
+        if (replaced != null) _state.Native.Untrack(replaced.Id);
+        _state.Native.Track(entry.Id, (int)cacheClass, initialPageCount);
+#else
         if (replaced != null)
         {
             var replacedPageCount = Interlocked.Read(ref replaced.PageCount);
@@ -66,6 +85,7 @@ public sealed class AddressSpacePolicy : IDisposable
         Interlocked.Add(ref _state.TotalTrackedPages, initialPageCount);
         if (cacheClass == AddressSpaceCacheClass.Shmem)
             Interlocked.Add(ref _state.ShmemTrackedPages, initialPageCount);
+#endif
 
         mapping.SetTrackedPageCountDeltaCallback(delta => OnTrackedPageCountDelta(_state, entry, delta));
     }
@@ -74,14 +94,18 @@ public sealed class AddressSpacePolicy : IDisposable
     {
         if (engine == null || engine.State == IntPtr.Zero) return;
         var now = DateTime.UtcNow.Ticks;
-        // Nearly every syscall falls before the next maintenance deadline. Keep
-        // that path lock-free, but serialize claiming a due maintenance run.
+        // Serialize claiming a due maintenance run.
+#if FIBER_NATIVE_KERNEL
+        if (!_state.Native.Claim(now, _state.Native.GetConfig(2))) return;
+#else
         if (now < Volatile.Read(ref _state.NextMaintenanceTicks)) return;
         lock (_state.Gate)
         {
             if (now < _state.NextMaintenanceTicks) return;
             Volatile.Write(ref _state.NextMaintenanceTicks, now + _state.WritebackInterval.Ticks);
         }
+
+#endif
 
         try
         {
@@ -122,6 +146,10 @@ public sealed class AddressSpacePolicy : IDisposable
             RemoveDeadCachesLocked(_state, deadKeys);
         }
 
+#if FIBER_NATIVE_KERNEL
+        var (total, shmem, writeback) = _state.Native.Counts();
+        return new AddressSpaceStats(total, total - dirty, dirty, shmem, writeback);
+#else
         var total = Interlocked.Read(ref _state.TotalTrackedPages);
         var shmem = Interlocked.Read(ref _state.ShmemTrackedPages);
         return new AddressSpaceStats(
@@ -130,6 +158,7 @@ public sealed class AddressSpacePolicy : IDisposable
             dirty,
             shmem,
             Interlocked.Read(ref _state.WritebackPagesInFlight));
+#endif
     }
 
     public long GetTotalCachedPages()
@@ -139,9 +168,14 @@ public sealed class AddressSpacePolicy : IDisposable
 
     public AddressSpaceTrackedPageCounts GetTrackedPageCounts()
     {
+#if FIBER_NATIVE_KERNEL
+        var (total, shmem, _) = _state.Native.Counts();
+        return new AddressSpaceTrackedPageCounts(total, shmem);
+#else
         return new AddressSpaceTrackedPageCounts(
             Interlocked.Read(ref _state.TotalTrackedPages),
             Interlocked.Read(ref _state.ShmemTrackedPages));
+#endif
     }
 
     public IReadOnlyList<AddressSpacePageState> GetAddressSpacePageStatesSnapshot()
@@ -162,16 +196,24 @@ public sealed class AddressSpacePolicy : IDisposable
 
     public void BeginAddressSpaceWriteback(int pages = 1)
     {
+#if FIBER_NATIVE_KERNEL
+        _state.Native.Writeback(pages, true);
+#else
         if (pages <= 0) return;
         Interlocked.Add(ref _state.WritebackPagesInFlight, pages);
+#endif
     }
 
     public void EndAddressSpaceWriteback(int pages = 1)
     {
+#if FIBER_NATIVE_KERNEL
+        _state.Native.Writeback(pages, false);
+#else
         if (pages <= 0) return;
         var current = Interlocked.Add(ref _state.WritebackPagesInFlight, -pages);
         if (current >= 0) return;
         Interlocked.Exchange(ref _state.WritebackPagesInFlight, 0);
+#endif
     }
 
     public long TryReclaimBytes(long targetBytes)
@@ -187,10 +229,14 @@ public sealed class AddressSpacePolicy : IDisposable
         {
             _state.TrackedCaches.Clear();
             _state.DeadCacheKeysScratch.Clear();
+#if FIBER_NATIVE_KERNEL
+            _state.Native.Reset();
+#else
             Volatile.Write(ref _state.NextMaintenanceTicks, 0);
             _state.ShmemTrackedPages = 0;
             _state.TotalTrackedPages = 0;
             _state.WritebackPagesInFlight = 0;
+#endif
         }
     }
 
@@ -200,10 +246,15 @@ public sealed class AddressSpacePolicy : IDisposable
 
         if (caches.Count == 0) return;
 
+#if FIBER_NATIVE_KERNEL
+        var targetFree = NativePressure.fk_pressure_target(_state.Native.Counts().Total,
+            _state.Native.GetConfig(0), _state.Native.GetConfig(1));
+#else
         var totalBytes = Interlocked.Read(ref _state.TotalTrackedPages) * LinuxConstants.PageSize;
         if (totalBytes <= _state.HighWatermarkBytes) return;
 
         var targetFree = totalBytes - _state.LowWatermarkBytes;
+#endif
         if (targetFree <= 0) return;
         ReclaimFromCaches(caches, targetFree);
     }
@@ -234,16 +285,23 @@ public sealed class AddressSpacePolicy : IDisposable
         foreach (var dead in deadKeys)
             if (state.TrackedCaches.Remove(dead, out var entry))
             {
+#if FIBER_NATIVE_KERNEL
+                state.Native.Untrack(entry.Id, true);
+#else
                 var pageCount = Interlocked.Read(ref entry.PageCount);
                 Interlocked.Add(ref state.TotalTrackedPages, -pageCount);
                 if (entry.Class == AddressSpaceCacheClass.Shmem)
                     Interlocked.Add(ref state.ShmemTrackedPages, -pageCount);
+#endif
             }
         deadKeys.Clear();
     }
 
     private static void OnTrackedPageCountDelta(State state, TrackedEntry entry, int delta)
     {
+#if FIBER_NATIVE_KERNEL
+        state.Native.Delta(entry.Id, delta);
+#else
         if (delta == 0)
             return;
 
@@ -251,6 +309,7 @@ public sealed class AddressSpacePolicy : IDisposable
         Interlocked.Add(ref state.TotalTrackedPages, delta);
         if (entry.Class == AddressSpaceCacheClass.Shmem)
             Interlocked.Add(ref state.ShmemTrackedPages, delta);
+#endif
     }
 
     private static long ReclaimFromCaches(List<(AddressSpace Cache, AddressSpaceCacheClass Class)> caches,
@@ -260,20 +319,35 @@ public sealed class AddressSpacePolicy : IDisposable
         var candidates = new List<(AddressSpace Cache, uint PageIndex, long LastAccessTimestamp)>();
         foreach (var (cache, cacheClass) in caches)
         {
+#if FIBER_NATIVE_KERNEL
+            if (NativePressure.fk_pressure_candidate((int)cacheClass, 0) == 0) continue;
+#else
             if (cacheClass == AddressSpaceCacheClass.Shmem) continue;
+#endif
             var states = cache.SnapshotPageStates();
             foreach (var state in states)
             {
+#if FIBER_NATIVE_KERNEL
+                if (NativePressure.fk_pressure_candidate((int)cacheClass, state.Dirty ? 1 : 0) == 0) continue;
+#else
                 if (state.Dirty) continue;
+#endif
                 candidates.Add((cache, state.PageIndex, state.LastAccessTimestamp));
             }
         }
 
         if (candidates.Count == 0) return 0;
+#if FIBER_NATIVE_KERNEL
+        var times = candidates.Select(static c => c.LastAccessTimestamp).ToArray();
+        var order = new nuint[candidates.Count];
+        NativePressure.fk_pressure_order(times, (nuint)times.Length, order);
+        var orderedCandidates = order.Select(index => candidates[checked((int)index)]);
+#else
         candidates.Sort(static (a, b) => a.LastAccessTimestamp.CompareTo(b.LastAccessTimestamp));
-
+        var orderedCandidates = candidates;
+#endif
         long freed = 0;
-        foreach (var candidate in candidates)
+        foreach (var candidate in orderedCandidates)
             if (candidate.Cache.TryEvictCleanPage(candidate.PageIndex))
             {
                 freed += LinuxConstants.PageSize;
@@ -285,30 +359,43 @@ public sealed class AddressSpacePolicy : IDisposable
 
     private sealed class State
     {
+#if FIBER_NATIVE_KERNEL
+        public readonly NativePressureAccounting Native = new();
+#endif
         public readonly List<int> DeadCacheKeysScratch = [];
         public readonly Lock Gate = new();
         public readonly Dictionary<int, TrackedEntry> TrackedCaches = [];
+#if !FIBER_NATIVE_KERNEL
         public long HighWatermarkBytes = 256L * 1024 * 1024;
         public long LowWatermarkBytes = 192L * 1024 * 1024;
         public long NextMaintenanceTicks;
         public long ShmemTrackedPages;
         public long TotalTrackedPages;
-        public TimeSpan WritebackInterval = TimeSpan.FromSeconds(5);
         public long WritebackPagesInFlight;
+        public TimeSpan WritebackInterval = TimeSpan.FromSeconds(5);
+#endif
     }
 
     private sealed class TrackedEntry
     {
+#if FIBER_NATIVE_KERNEL
+        private static long _nextId;
+        public readonly ulong Id = unchecked((ulong)Interlocked.Increment(ref _nextId));
+#endif
         public TrackedEntry(WeakReference<AddressSpace> cache, AddressSpaceCacheClass @class, long pageCount)
         {
             Cache = cache;
             Class = @class;
+#if !FIBER_NATIVE_KERNEL
             PageCount = pageCount;
+#endif
         }
 
         public WeakReference<AddressSpace> Cache { get; }
         public AddressSpaceCacheClass Class { get; }
+#if !FIBER_NATIVE_KERNEL
         public long PageCount;
+#endif
     }
 
     public readonly record struct AddressSpaceStats(

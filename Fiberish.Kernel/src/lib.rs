@@ -20,6 +20,7 @@ mod page_index;
 mod pages;
 mod path;
 mod pipe;
+mod pressure;
 mod registry;
 mod resident;
 mod scheduler;

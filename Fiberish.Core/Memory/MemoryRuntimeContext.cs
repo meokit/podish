@@ -14,7 +14,11 @@ public sealed class MemoryRuntimeContext : IDisposable
 {
     private readonly Lock _shmGate = new();
     private readonly Lock _externalReadGate = new();
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeRuntimeReservation _externalReadReservation = new();
+#else
     private bool _externalReadReserved;
+#endif
     private long _aslrSequence;
     private bool _disposed;
     private IntPtr _cpuRun;
@@ -162,6 +166,12 @@ public sealed class MemoryRuntimeContext : IDisposable
     {
         lock (_externalReadGate)
         {
+#if FIBER_NATIVE_KERNEL
+            var disposeAction = _externalReadReservation.Action(2);
+            if (disposeAction == 0) return;
+            if (disposeAction < 0) throw new InvalidOperationException("External page read has not completed.");
+            _disposed = true;
+#else
             if (_disposed)
                 return;
             // A page pin survives process teardown, but cannot survive
@@ -170,6 +180,7 @@ public sealed class MemoryRuntimeContext : IDisposable
             if (_externalReadReserved)
                 throw new InvalidOperationException("External page read has not completed.");
             _disposed = true;
+#endif
         }
         if (_cpuRun != IntPtr.Zero)
         {
@@ -196,9 +207,14 @@ public sealed class MemoryRuntimeContext : IDisposable
     {
         lock (_externalReadGate)
         {
+#if FIBER_NATIVE_KERNEL
+            if (_externalReadReservation.Action(0) == 0) return null;
+            var reservation = new ExternalReadReservation(this);
+#else
             if (_disposed || _externalReadReserved) return null;
             var reservation = new ExternalReadReservation(this);
             _externalReadReserved = true;
+#endif
             return reservation;
         }
     }
@@ -213,7 +229,11 @@ public sealed class MemoryRuntimeContext : IDisposable
             var owner = Interlocked.Exchange(ref _owner, null);
             if (owner == null) return;
             lock (owner._externalReadGate)
+#if FIBER_NATIVE_KERNEL
+                _ = owner._externalReadReservation.Action(1);
+#else
                 owner._externalReadReserved = false;
+#endif
         }
     }
 
@@ -224,12 +244,21 @@ public sealed class MemoryRuntimeContext : IDisposable
 
     public long GetCachedBytes()
     {
+#if FIBER_NATIVE_KERNEL
+        return NativePressure.fk_pressure_cached_bytes(AddressSpacePolicy.GetTotalCachedPages(), 0);
+#else
         return AddressSpacePolicy.GetTotalCachedPages() * LinuxConstants.PageSize;
+#endif
     }
 
     public long GetTotalTrackedBytes()
     {
+#if FIBER_NATIVE_KERNEL
+        var allocated = GetAllocatedBytes();
+        return NativePressure.fk_pressure_cached_bytes(AddressSpacePolicy.GetTotalCachedPages(), allocated);
+#else
         return GetAllocatedBytes() + GetCachedBytes();
+#endif
     }
 
     public IReadOnlyList<AllocationClassStat> GetAllocationClassStats()

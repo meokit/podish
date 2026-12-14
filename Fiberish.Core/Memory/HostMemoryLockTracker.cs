@@ -8,18 +8,26 @@ internal sealed partial class HostMemoryLockTracker : IDisposable
     private const nuint MaxAutoWorkingSetMinimumBytes = (nuint)(512UL * 1024 * 1024);
 
     private readonly Lock _gate = new();
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeHostLocks _nativeLocks = new();
+#else
     private readonly Dictionary<nint, int> _osPageRefs = [];
+#endif
     private readonly nint _osPageSize = Math.Max(4096, Environment.SystemPageSize);
     private bool _disposed;
 
     public bool TryAcquireRange(nint ptr, long byteLength)
     {
+#if FIBER_NATIVE_KERNEL
+        if (!NativeHostLocks.Range(ptr, byteLength, _osPageSize, out var start, out var end)) return false;
+#else
         if (ptr == 0 || byteLength <= 0)
             return false;
 
         var mask = _osPageSize - 1;
         var start = (nint)((long)ptr & ~(long)mask);
         var end = (nint)(((long)ptr + byteLength + mask) & ~(long)mask);
+#endif
 
         lock (_gate)
         {
@@ -30,6 +38,19 @@ internal sealed partial class HostMemoryLockTracker : IDisposable
             nint current = start;
             while (current < end)
             {
+#if FIBER_NATIVE_KERNEL
+                var action = _nativeLocks.Acquire(current);
+                if (action == 0 || (action == 2 && !TryOsLock(current, (nuint)_osPageSize)))
+                {
+                    RollbackAcquiredLocked(start, current);
+                    return false;
+                }
+                if (action == 2)
+                {
+                    _nativeLocks.Commit(current);
+                    acquiredNewCount++;
+                }
+#else
                 if (_osPageRefs.TryGetValue(current, out var count) && count > 0)
                 {
                     _osPageRefs[current] = count + 1;
@@ -46,6 +67,8 @@ internal sealed partial class HostMemoryLockTracker : IDisposable
                     acquiredNewCount++;
                 }
 
+#endif
+
                 current += _osPageSize;
             }
 
@@ -56,17 +79,24 @@ internal sealed partial class HostMemoryLockTracker : IDisposable
 
     public void ReleaseRange(nint ptr, long byteLength)
     {
+#if FIBER_NATIVE_KERNEL
+        if (!NativeHostLocks.Range(ptr, byteLength, _osPageSize, out var start, out var end)) return;
+#else
         if (ptr == 0 || byteLength <= 0)
             return;
 
         var mask = _osPageSize - 1;
         var start = (nint)((long)ptr & ~(long)mask);
         var end = (nint)(((long)ptr + byteLength + mask) & ~(long)mask);
+#endif
 
         lock (_gate)
         {
             for (var current = start; current < end; current += _osPageSize)
             {
+#if FIBER_NATIVE_KERNEL
+                if (_nativeLocks.Release(current)) TryOsUnlock(current, (nuint)_osPageSize);
+#else
                 if (!_osPageRefs.TryGetValue(current, out var count))
                     continue;
 
@@ -79,6 +109,7 @@ internal sealed partial class HostMemoryLockTracker : IDisposable
                 {
                     _osPageRefs[current] = count - 1;
                 }
+#endif
             }
         }
     }
@@ -90,9 +121,13 @@ internal sealed partial class HostMemoryLockTracker : IDisposable
             if (_disposed)
                 return;
             _disposed = true;
+#if FIBER_NATIVE_KERNEL
+            foreach (var osPage in _nativeLocks.Drain()) TryOsUnlock(osPage, (nuint)_osPageSize);
+#else
             foreach (var osPage in _osPageRefs.Keys)
                 TryOsUnlock(osPage, (nuint)_osPageSize);
             _osPageRefs.Clear();
+#endif
         }
     }
 
@@ -100,6 +135,9 @@ internal sealed partial class HostMemoryLockTracker : IDisposable
     {
         for (var p = start; p < failedAt; p += _osPageSize)
         {
+#if FIBER_NATIVE_KERNEL
+            if (_nativeLocks.Release(p)) TryOsUnlock(p, (nuint)_osPageSize);
+#else
             if (!_osPageRefs.TryGetValue(p, out var count))
                 continue;
 
@@ -112,6 +150,7 @@ internal sealed partial class HostMemoryLockTracker : IDisposable
             {
                 _osPageRefs[p] = count - 1;
             }
+#endif
         }
     }
 
