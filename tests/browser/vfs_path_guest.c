@@ -141,7 +141,11 @@ static void sparse(int fd, int alias) {
     off_t far = ((off_t)1 << 32) + 7;
     CHECK(pwrite(fd, "X", 1, far) == 1);
     CHECK(pread(alias, actual, 2, far - 1) == 2 && actual[0] == 0 && actual[1] == 'X');
-    CHECK(pread(alias, actual, 1, 7) == 1 && actual[0] == 0);
+    CHECK(pread(alias, actual, 16, 0) == 16 && !memcmp(actual, expected, 16));
+    off_t wrap = (off_t)1 << 44;
+    CHECK(pwrite(fd, "Y", 1, wrap) == -1 && errno == EFBIG);
+    CHECK(ftruncate(alias, wrap) == -1 && errno == EFBIG);
+    CHECK(pread(fd, actual, 1, far) == 1 && actual[0] == 'X');
     CHECK(ftruncate(alias, 0) == 0);
     CHECK(pwrite(fd, "tail", 4, length - 4) == 4);
     memcpy(expected + length - 4, "tail", 4);
@@ -178,6 +182,7 @@ static void seals(int fd, int alias) {
     CHECK(pwrite(alias, "z", 1, 0) == -1 && errno == EPERM);
     CHECK(mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EPERM);
     map[0] = 'm';
+    CHECK(msync(map, page, MS_SYNC) == 0);
     char value;
     CHECK(pread(fd, &value, 1, 0) == 1 && value == 'm');
     CHECK(munmap(map, page) == 0);

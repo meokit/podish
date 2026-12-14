@@ -46,4 +46,58 @@ public sealed class TmpfsSizeLimitTests
         Assert.Equal(-(int)Errno.ENOSPC,
             fileDentry.Inode!.WriteFromHost(null, file, new byte[] { 0x2 }, LinuxConstants.PageSize));
     }
+
+    private static (TmpfsSuperBlock Sb, TmpfsInode Inode, LinuxFile Handle) Open()
+    {
+        var type = new FileSystemType { Name = "tmpfs", Factory = static d => new Tmpfs(d) };
+        var sb = (TmpfsSuperBlock)type.CreateAnonymousFileSystem().ReadSuper(type, 0, "shmem", null);
+        var entry = new Dentry(FsName.FromString("data"), null, sb.Root, sb);
+        Assert.Equal(0, sb.Root.Inode!.Create(entry, 0x180, 0, 0));
+        return (sb, (TmpfsInode)entry.Inode!, new LinuxFile(entry, FileFlags.O_RDWR, new Mount(sb, sb.Root)));
+    }
+
+    [Fact]
+    public void SparseReadKeepsWideEofAndRejectsPageIndexWraparound()
+    {
+        var (sb, inode, file) = Open();
+        const long far = (1L << 32) + 7;
+        Assert.Equal(1, inode.WriteFromHost(null, file, [42], far));
+        var bytes = new byte[16];
+        Array.Fill(bytes, (byte)9);
+        Assert.Equal(bytes.Length, inode.ReadToHost(null, file, bytes, 0));
+        Assert.All(bytes, b => Assert.Equal(0, b));
+        Assert.Equal(2, inode.ReadToHost(null, file, bytes, far - 1));
+        Assert.Equal(42, bytes[1]);
+        Assert.Equal(1, inode.Mapping!.PageCount);
+        Assert.Equal(0, inode.WriteFromHost(null, file, [], long.MaxValue));
+        const long wrap = (1L << 32) * LinuxConstants.PageSize;
+        Assert.Equal(-(int)Errno.EFBIG, inode.WriteFromHost(null, file, [1], wrap));
+        Assert.Equal(-(int)Errno.EFBIG, inode.Truncate(wrap));
+        Assert.Equal((ulong)(far + 1), inode.Size);
+        Assert.Equal(far + 1, sb.UsedDataBytes);
+        Assert.Equal(0, inode.Truncate(0));
+        Assert.Equal(0, sb.UsedDataBytes);
+        Assert.Equal(0, inode.Mapping.PageCount);
+    }
+
+    [Fact]
+    public void PageAllocationFailurePublishesOnlyWrittenPrefixAndRefundsSparseGap()
+    {
+        var (sb, inode, file) = Open();
+        const int page = LinuxConstants.PageSize;
+        Assert.Equal(1, inode.WriteFromHost(null, file, [1], 0));
+        sb.MemoryContext.MemoryQuotaBytes = sb.MemoryContext.GetTotalTrackedBytes();
+        Assert.Equal(1, inode.WriteFromHost(null, file, [2, 3], page - 1));
+        Assert.Equal((ulong)page, inode.Size);
+        Assert.Equal(page, sb.UsedDataBytes);
+        Assert.Equal(-(int)Errno.ENOMEM, inode.WriteFromHost(null, file, [4], 4 * page));
+        Assert.Equal(page, sb.UsedDataBytes);
+        Assert.Equal(1, inode.Mapping!.PageCount);
+        Assert.True(inode.Mapping.IsDirty(0));
+        var bytes = new byte[2];
+        Assert.Equal(1, inode.ReadToHost(null, file, bytes, page - 1));
+        Assert.Equal(2, bytes[0]);
+        Assert.Equal(0, inode.Truncate(0));
+        Assert.Equal(0, sb.UsedDataBytes);
+    }
 }

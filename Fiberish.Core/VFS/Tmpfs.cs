@@ -95,26 +95,15 @@ public class Tmpfs : FileSystem
 
 public class TmpfsSuperBlock : IndexedMemorySuperBlock
 {
-    private long _usedDataBytes;
-
     public TmpfsSuperBlock(FileSystemType type, DeviceNumberManager devManager, long sizeLimitBytes = 0,
-        MemoryRuntimeContext? memoryContext = null) : base(type, devManager, memoryContext ?? new MemoryRuntimeContext())
+        MemoryRuntimeContext? memoryContext = null) : base(type, devManager, memoryContext ?? new MemoryRuntimeContext(), sizeLimitBytes)
     {
         SizeLimitBytes = sizeLimitBytes;
     }
 
     public long SizeLimitBytes { get; }
 
-    public long UsedDataBytes
-    {
-        get
-        {
-            lock (Lock)
-            {
-                return _usedDataBytes;
-            }
-        }
-    }
+    public long UsedDataBytes => NativeShmem.Used(DataBudget);
 
     public override FileSystemCapacity GetCapacity()
     {
@@ -131,27 +120,11 @@ public class TmpfsSuperBlock : IndexedMemorySuperBlock
         return FileSystemCapacity.FromBytes((ulong)total, (ulong)free, (ulong)free);
     }
 
-    public bool TryReserveDataBytes(long bytes)
-    {
-        if (bytes <= 0) return true;
-        lock (Lock)
-        {
-            if (SizeLimitBytes > 0 && _usedDataBytes > SizeLimitBytes - bytes)
-                return false;
-            _usedDataBytes += bytes;
-            return true;
-        }
-    }
+    public bool TryReserveDataBytes(long bytes) => bytes <= 0 || NativeShmem.Adjust(DataBudget, bytes) == 0;
 
     public void ReleaseDataBytes(long bytes)
     {
-        if (bytes <= 0) return;
-        lock (Lock)
-        {
-            _usedDataBytes -= bytes;
-            if (_usedDataBytes < 0)
-                _usedDataBytes = 0;
-        }
+        if (bytes > 0) NativeShmem.Adjust(DataBudget, -bytes);
     }
 
     protected override IndexedMemoryInode CreateIndexedInode(ulong ino)
@@ -163,11 +136,9 @@ public class TmpfsSuperBlock : IndexedMemorySuperBlock
 public class TmpfsInode : IndexedMemoryInode
 {
     private const uint F_SEAL_SEAL = 0x0001;
-    private const uint F_SEAL_SHRINK = 0x0002;
     private const uint F_SEAL_GROW = 0x0004;
     private const uint F_SEAL_WRITE = 0x0008;
     private const uint F_SEAL_FUTURE_WRITE = 0x0010;
-    private const uint KnownSealMask = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
 
     public TmpfsInode(ulong ino, SuperBlock sb) : base(ino, (IndexedMemorySuperBlock)sb)
     {
@@ -175,37 +146,33 @@ public class TmpfsInode : IndexedMemoryInode
 
     protected override bool PinNamespaceDentries => true;
 
-    public bool IsMemfd { get; set; }
+    public bool IsMemfd => (NativeShmem.Attributes(Storage) & 1) != 0;
     internal bool IsDmaHeapBacking { get; set; }
-    public bool AllowSealing { get; set; }
-    public uint SealFlags { get; private set; } = F_SEAL_SEAL;
-    public bool IsMemfdExecutable { get; private set; }
-    public bool IsMemfdNoExecSealed { get; private set; }
+    public bool AllowSealing => (NativeShmem.Attributes(Storage) & 2) != 0;
+    public uint SealFlags => GetSeals() switch { < 0 => F_SEAL_SEAL, var seals => (uint)seals };
+    public bool IsMemfdExecutable => (NativeShmem.Attributes(Storage) & 4) != 0;
+    public bool IsMemfdNoExecSealed => (NativeShmem.Attributes(Storage) & 8) != 0;
     public string MemfdDisplayName { get; private set; } = "anon";
 
     private TmpfsSuperBlock TmpfsSb => (TmpfsSuperBlock)SuperBlock;
 
     public void InitializeMemfd(string displayName, bool allowSealing, bool executable = false, bool noExecSeal = false)
     {
-        IsMemfd = true;
-        AllowSealing = allowSealing;
-        SealFlags = allowSealing ? 0u : F_SEAL_SEAL;
-        IsMemfdExecutable = executable;
-        IsMemfdNoExecSealed = noExecSeal;
+        ConfigureMemfd(displayName, allowSealing, allowSealing ? 0u : F_SEAL_SEAL, executable, noExecSeal);
+    }
+
+    private void ConfigureMemfd(string displayName, bool allowSealing, uint seals, bool executable, bool noExecSeal)
+    {
+        if (NativeShmem.InitMemfd(Storage, allowSealing ? 1 : 0, seals, executable ? 1 : 0, noExecSeal ? 1 : 0) != 0)
+            throw new InvalidDataException("Invalid or duplicate memfd initialization.");
         MemfdDisplayName = string.IsNullOrEmpty(displayName) ? "anon" : displayName;
     }
 
     internal static void ValidateMemfdCheckpoint(TmpfsCheckpointInode record)
     {
-        if (!record.IsMemfd)
-        {
-            if (record.AllowSealing || record.SealFlags != F_SEAL_SEAL || record.IsMemfdExecutable || record.IsMemfdNoExecSealed)
-                throw new InvalidDataException("Invalid non-memfd seal state.");
-            return;
-        }
-        if (record.Type != InodeType.File || (record.SealFlags & ~KnownSealMask) != 0 ||
-            (!record.AllowSealing && record.SealFlags != F_SEAL_SEAL) ||
-            (record.IsMemfdExecutable && record.IsMemfdNoExecSealed))
+        if ((record.IsMemfd && record.Type != InodeType.File) ||
+            NativeShmem.Validate(record.IsMemfd ? 1 : 0, record.AllowSealing ? 1 : 0, record.SealFlags,
+                record.IsMemfdExecutable ? 1 : 0, record.IsMemfdNoExecSealed ? 1 : 0) != 0)
             throw new InvalidDataException("Invalid memfd state.");
     }
 
@@ -213,39 +180,35 @@ public class TmpfsInode : IndexedMemoryInode
     {
         ValidateMemfdCheckpoint(record);
         if (!record.IsMemfd) return;
-        InitializeMemfd(record.MemfdDisplayName, record.AllowSealing, record.IsMemfdExecutable, record.IsMemfdNoExecSealed);
-        SealFlags = record.SealFlags;
+        ConfigureMemfd(record.MemfdDisplayName, record.AllowSealing, record.SealFlags,
+            record.IsMemfdExecutable, record.IsMemfdNoExecSealed);
     }
 
     public int AddSeals(uint seals)
     {
-        if (!IsMemfd)
-            return -(int)Errno.EINVAL;
-        if ((seals & ~KnownSealMask) != 0)
-            return -(int)Errno.EINVAL;
-        if (!AllowSealing || (SealFlags & F_SEAL_SEAL) != 0)
-            return -(int)Errno.EPERM;
-
-        if ((seals & F_SEAL_WRITE & ~SealFlags) != 0)
-            foreach (var mm in SnapshotMappedAddressSpaces())
-                foreach (var vma in mm.VMAs)
-                    if (ReferenceEquals(vma.LogicalInode, this) && (vma.Flags & Memory.MapFlags.Shared) != 0 &&
-                        vma.File != null && (vma.File.Flags & FileFlags.O_RDWR) != 0 &&
-                        vma.FileMapping is { SharedWriteSealed: false })
-                        return -(int)Errno.EBUSY;
-
-        SealFlags |= seals;
-        return 0;
+        lock (Lock)
+        {
+            var busy = (seals & F_SEAL_WRITE) != 0 && HasWritableSharedMapping();
+            return NativeShmem.AddSeals(Storage, seals, busy ? 1 : 0);
+        }
     }
 
-    public int GetSeals()
+    private bool HasWritableSharedMapping()
     {
-        return IsMemfd ? (int)SealFlags : -(int)Errno.EINVAL;
+        foreach (var mm in SnapshotMappedAddressSpaces())
+            foreach (var vma in mm.VMAs)
+                if (ReferenceEquals(vma.LogicalInode, this) && (vma.Flags & MapFlags.Shared) != 0 &&
+                    vma.File != null && (vma.File.Flags & FileFlags.O_RDWR) != 0 &&
+                    vma.FileMapping is { SharedWriteSealed: false })
+                    return true;
+        return false;
     }
+
+    public int GetSeals() => NativeShmem.Seals(Storage);
 
     internal bool HasWriteSeal => (SealFlags & F_SEAL_WRITE) != 0;
     internal bool HasFutureWriteSeal => (SealFlags & F_SEAL_FUTURE_WRITE) != 0;
-    internal bool BlocksNewWrites => HasWriteSeal || HasFutureWriteSeal;
+    internal bool BlocksNewWrites => (SealFlags & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0;
     internal bool HasGrowSeal => (SealFlags & F_SEAL_GROW) != 0;
     internal bool HasSizeLimit => TmpfsSb.SizeLimitBytes > 0;
 
@@ -253,105 +216,12 @@ public class TmpfsInode : IndexedMemoryInode
     // file growth. Keep the direct mapped path for unbounded tmpfs.
     protected override bool UseHostMappedWriteV => !HasSizeLimit;
 
-    protected override int PrepareHostMappedWrite(LinuxFile? linuxFile, long bufferLength, long offset)
-    {
-        // The vector/scalar mapped-I/O fast path bypasses WriteToPageCache.
-        if (BlocksNewWrites) return -(int)Errno.EPERM;
-        if (bufferLength > 0 && offset > long.MaxValue - bufferLength) return -(int)Errno.EFBIG;
-        if (HasGrowSeal && offset + bufferLength > (long)Size)
-            return -(int)Errno.EPERM;
-        return base.PrepareHostMappedWrite(linuxFile, bufferLength, offset);
-    }
-
-    protected override int WriteToPageCache(LinuxFile? linuxFile, ReadOnlySpan<byte> buffer, long offset)
-    {
-        if (Type != InodeType.File)
-            return base.WriteToPageCache(linuxFile, buffer, offset);
-        if (offset < 0)
-            return -(int)Errno.EINVAL;
-
-        long endOffset;
-        try
-        {
-            endOffset = checked(offset + buffer.Length);
-        }
-        catch (OverflowException)
-        {
-            return -(int)Errno.EFBIG;
-        }
-
-        if (BlocksNewWrites)
-            return -(int)Errno.EPERM;
-
-        var oldSize = (long)Size;
-        var growth = Math.Max(0L, endOffset - oldSize);
-        if (growth > 0 && (SealFlags & F_SEAL_GROW) != 0)
-            return -(int)Errno.EPERM;
-        if (growth > 0 && !TmpfsSb.TryReserveDataBytes(growth))
-            return -(int)Errno.ENOSPC;
-
-        try
-        {
-            var rc = base.WriteToPageCache(linuxFile, buffer, offset);
-            if (rc < 0 && growth > 0)
-                TmpfsSb.ReleaseDataBytes(growth);
-            return rc;
-        }
-        catch
-        {
-            if (growth > 0)
-                TmpfsSb.ReleaseDataBytes(growth);
-            throw;
-        }
-    }
-
-    protected override int TruncateCore(long size)
-    {
-        if (Type != InodeType.File)
-            return base.TruncateCore(size);
-        if (size < 0)
-            return -(int)Errno.EINVAL;
-
-        var oldSize = (long)Size;
-        if (size > oldSize && (SealFlags & F_SEAL_GROW) != 0)
-            return -(int)Errno.EPERM;
-        if (size < oldSize && (SealFlags & F_SEAL_SHRINK) != 0)
-            return -(int)Errno.EPERM;
-        if (size > oldSize)
-        {
-            var growth = size - oldSize;
-            if (!TmpfsSb.TryReserveDataBytes(growth))
-                return -(int)Errno.ENOSPC;
-
-            try
-            {
-                var rc = base.TruncateCore(size);
-                if (rc < 0)
-                    TmpfsSb.ReleaseDataBytes(growth);
-                return rc;
-            }
-            catch
-            {
-                TmpfsSb.ReleaseDataBytes(growth);
-                throw;
-            }
-        }
-
-        var shrink = oldSize - size;
-        var result = base.TruncateCore(size);
-        if (result == 0 && shrink > 0)
-            TmpfsSb.ReleaseDataBytes(shrink);
-        return result;
-    }
+    protected override int PrepareHostMappedWrite(LinuxFile? linuxFile, long bufferLength, long offset) =>
+        NativeShmem.CheckWrite(Storage, offset, bufferLength);
 
     protected override void OnFinalizeDelete()
     {
-        if (Type == InodeType.File && Size > 0)
-        {
-            TmpfsSb.ReleaseDataBytes((long)Size);
-            Size = 0;
-        }
-
+        lock (Lock) NativeShmem.UnlinkFinal(Storage);
         base.OnFinalizeDelete();
     }
 }

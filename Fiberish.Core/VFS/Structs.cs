@@ -1617,6 +1617,11 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                             return FinalizeWriteResult(PartialIoResult(totalWritten, -(int)Errno.ERESTARTSYS));
                         continue; // resolve the user page again after waiting
                     }
+#endif
+                    // Independent opens have different position locks. Protect
+                    // EOF selection through publication, after the user fault.
+                    var serializeAppend = updatePosition && append && this is TmpfsInode;
+                    if (serializeAppend) Lock.Enter();
                     bool hasLimit;
                     long fileLimit;
                     int n;
@@ -1642,30 +1647,13 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                         }
                         if (n > 0 && updatePosition) file.Position = currentOffset + n;
                     }
-                    finally { if (updatePosition) file.EndPosition(); }
-#else
-                    if (updatePosition)
+                    finally
                     {
-                        var writeOffset = append ? (long)Size : file.Position;
-                        if (totalWritten != 0 && (file.Position != currentOffset || writeOffset != currentOffset))
-                            return FinalizeWriteResult(totalWritten);
-                        currentOffset = writeOffset;
-                    }
-                    // Read the limit and shared offset after the page wait, then
-                    // commit the bounded write without yielding again.
-                    var hasLimit = TryGetFileWriteLimit(task, out var fileLimit);
-                    if (hasLimit && currentOffset >= fileLimit)
-                        return FinalizeWriteResult(totalWritten > 0 ? totalWritten : FileSizeLimitError(task));
-                    var writeLength = hasLimit && currentOffset >= 0
-                        ? (int)Math.Min((long)chunkLen, fileLimit - currentOffset)
-                        : (int)chunkLen;
-                    int n;
-                    unsafe
-                    {
-                        var span = new ReadOnlySpan<byte>((void*)ptr, writeLength);
-                        n = WriteFromHost(task, file, span, currentOffset);
-                    }
+                        if (serializeAppend) Lock.Exit();
+#if FIBER_NATIVE_KERNEL
+                        if (updatePosition) file.EndPosition();
 #endif
+                    }
 
                     if (n == -(int)Errno.EPIPE)
                     {
@@ -1694,9 +1682,6 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                     {
                         totalWritten += n;
                         currentOffset += n;
-#if !FIBER_NATIVE_KERNEL
-                        if (updatePosition) file.Position = currentOffset;
-#endif
                         iovProcessed += (uint)n;
                         if (n < chunkLen || (hasLimit && currentOffset >= fileLimit))
                             return FinalizeWriteResult(totalWritten);
@@ -3525,6 +3510,16 @@ public abstract class MappingBackedInode : Inode
     }
 
     private ValueTask<int> WriteMappedVector(Engine engine, LinuxFile file, FiberTask? task,
+        ArraySegment<Iovec> iovs, long offset)
+    {
+        if (this is TmpfsInode)
+        {
+            lock (Lock) return WriteMappedVectorCore(engine, file, task, iovs, offset);
+        }
+        return WriteMappedVectorCore(engine, file, task, iovs, offset);
+    }
+
+    private ValueTask<int> WriteMappedVectorCore(Engine engine, LinuxFile file, FiberTask? task,
         ArraySegment<Iovec> iovs, long offset)
     {
         var append = (file.Flags & FileFlags.O_APPEND) != 0;

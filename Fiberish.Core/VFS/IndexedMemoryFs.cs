@@ -10,13 +10,16 @@ namespace Fiberish.VFS;
 /// </summary>
 public abstract class IndexedMemorySuperBlock : SuperBlock
 {
+    internal NativeShmem.Budget DataBudget { get; }
     protected ulong _nextIno = 1;
     private readonly Dictionary<ulong, FsNameMap<Dentry>> _dentriesByParent = [];
 
-    protected IndexedMemorySuperBlock(FileSystemType type, DeviceNumberManager devManager, MemoryRuntimeContext memoryContext)
+    protected IndexedMemorySuperBlock(FileSystemType type, DeviceNumberManager devManager,
+        MemoryRuntimeContext memoryContext, long sizeLimitBytes = 0)
         : base(devManager, memoryContext)
     {
         Type = type;
+        DataBudget = new NativeShmem.Budget(sizeLimitBytes);
     }
 
     protected abstract IndexedMemoryInode CreateIndexedInode(ulong ino);
@@ -108,15 +111,27 @@ public abstract class IndexedMemoryInode : MappingBackedInode
     private readonly object _flockGate = new();
     private readonly HashSet<LinuxFile> _sharedHolders = [];
     protected readonly FsNameSet ChildNames = new();
-    protected readonly HashSet<long> DirtyPageIndexes = [];
+    private protected NativeShmem Storage { get; }
     protected readonly FsNameMap<byte[]> XAttrs = new();
     protected byte[]? SymlinkData;
 
     protected IndexedMemoryInode(ulong ino, IndexedMemorySuperBlock sb)
     {
+        Storage = new NativeShmem(sb.DataBudget);
         Ino = ino;
         SuperBlock = sb;
         MTime = ATime = CTime = DateTime.Now;
+    }
+
+    public override ulong Size
+    {
+        get => Type == InodeType.File ? (ulong)NativeShmem.Size(Storage) : base.Size;
+        set
+        {
+            if (Type != InodeType.File) base.Size = value;
+            else if (value != (ulong)NativeShmem.Size(Storage) && NativeShmem.Resize(Storage, checked((long)value)) != 0)
+                throw new InvalidOperationException("Invalid shmem size publication.");
+        }
     }
 
     protected virtual AddressSpacePolicy.AddressSpaceCacheClass CacheClass =>
@@ -554,19 +569,20 @@ public abstract class IndexedMemoryInode : MappingBackedInode
             }
 
             if (offset < 0) return -(int)Errno.EINVAL;
-            var fileSize = (long)Size;
-            if (offset >= fileSize) return 0;
-
-            var count = Math.Min(buffer.Length, (int)(fileSize - offset));
-            var pageCache = Mapping;
-            if (pageCache == null)
+            var size = NativeShmem.Size(Storage);
+            var copied = 0;
+            while (NativeFilePageCache.Chunk(offset + copied, buffer.Length - copied, size, true, out var chunk))
             {
-                buffer[..count].Clear();
-                return count;
+                var page = Mapping?.GetPage(chunk.Index) ?? IntPtr.Zero;
+                unsafe
+                {
+                    fixed (byte* dst = &buffer[copied])
+                        if (NativeShmem.Copy(page, chunk.Offset, (nint)dst, chunk.Length, 0) != chunk.Length)
+                            throw new InvalidOperationException("Invalid shmem read extent.");
+                    copied += chunk.Length;
+                }
             }
-
-            ReadFromPageCacheLocked(pageCache, offset, buffer[..count]);
-            return count;
+            return copied;
         }
     }
 
@@ -615,44 +631,37 @@ public abstract class IndexedMemoryInode : MappingBackedInode
             if (Type == InodeType.Symlink) return -(int)Errno.EINVAL;
             if (offset < 0) return -(int)Errno.EINVAL;
 
-            var pageCache = EnsurePageCacheLocked();
+            var rc = NativeShmem.Begin(Storage, offset, buffer.Length);
+            if (rc < 0 || buffer.IsEmpty) return rc;
             var consumed = 0;
-            while (consumed < buffer.Length)
+            try
             {
-                var absolute = offset + consumed;
-                var pageIndex = (uint)(absolute / LinuxConstants.PageSize);
-                var pageOffset = (int)(absolute & LinuxConstants.PageOffsetMask);
-                var chunk = Math.Min(buffer.Length - consumed, LinuxConstants.PageSize - pageOffset);
-                var pageFileOffset = (long)pageIndex * LinuxConstants.PageSize;
-                var pageReadLen = 0;
-                var fullPageWrite = pageOffset == 0 && chunk == LinuxConstants.PageSize;
-                if (!fullPageWrite && pageFileOffset < (long)Size)
-                    pageReadLen = (int)Math.Min(LinuxConstants.PageSize, (long)Size - pageFileOffset);
-
-                var pagePtr = AcquireMappingPage(linuxFile, pageIndex, pageFileOffset, PageCacheAccessMode.Write,
-                    pageReadLen, false);
-                if (pagePtr == IntPtr.Zero)
-                    throw new OutOfMemoryException("Failed to allocate indexed page cache page");
-
-                unsafe
+                var mapping = EnsurePageCacheLocked();
+                var size = NativeShmem.Size(Storage);
+                while (NativeFilePageCache.Chunk(offset + consumed, buffer.Length - consumed, size, false, out var chunk))
                 {
-                    fixed (byte* src = &buffer[consumed])
+                    var prefill = NativeFilePageCache.WritePrefill(chunk.Offset, chunk.Length, chunk.Index, size);
+                    var page = AcquireMappingPage(linuxFile, chunk.Index, (long)chunk.Index * LinuxConstants.PageSize,
+                        PageCacheAccessMode.Write, prefill, out var error, false);
+                    if (page == IntPtr.Zero)
+                        return NativeFilePageCache.Partial(consumed, error < 0 ? error : -(int)Errno.ENOMEM);
+                    unsafe
                     {
-                        var dst = (byte*)pagePtr + pageOffset;
-                        Buffer.MemoryCopy(src, dst, chunk, chunk);
+                        fixed (byte* src = &buffer[consumed])
+                            if (NativeShmem.Copy(page, chunk.Offset, (nint)src, chunk.Length, 1) != chunk.Length)
+                                throw new InvalidOperationException("Invalid shmem write extent.");
+                        consumed += chunk.Length;
                     }
+                    mapping.MarkDirty(chunk.Index);
                 }
-
-                consumed += chunk;
+                return consumed;
             }
-
-            MarkDirtyRangeLocked(pageCache, offset, buffer.Length);
-            var end = offset + buffer.Length;
-            if (end > (long)Size) Size = (ulong)end;
-            var now = DateTime.Now;
-            MTime = now;
-            CTime = now;
-            return buffer.Length;
+            finally
+            {
+                if (NativeShmem.Finish(Storage, consumed) != 0)
+                    throw new InvalidOperationException("Invalid shmem write completion.");
+                if (consumed > 0) MTime = CTime = DateTime.Now;
+            }
         }
     }
 
@@ -689,98 +698,38 @@ public abstract class IndexedMemoryInode : MappingBackedInode
     {
         if (request.Length < 0 || request.Length > pageBuffer.Length)
             return -(int)Errno.EINVAL;
-        if (request.Length == 0)
+        // The resident page is the backing store. Syncing that page after
+        // F_SEAL_FUTURE_WRITE must not count as a new write through the fd.
+        if (request.Length == 0) return 0;
+        unsafe
         {
-            lock (Lock)
-            {
-                DirtyPageIndexes.Remove(request.PageIndex);
-            }
-
-            return 0;
+            fixed (byte* src = pageBuffer)
+                if (Mapping?.PeekPage((uint)request.PageIndex) == (nint)src) return 0;
         }
-
         var rc = WriteToPageCache(linuxFile, pageBuffer[..request.Length], request.FileOffset);
-        if (rc < 0) return rc;
-        lock (Lock)
-        {
-            DirtyPageIndexes.Remove(request.PageIndex);
-        }
-
-        return 0;
+        return rc < 0 ? rc : 0;
     }
 
-    protected override int AopsWritePages(LinuxFile? linuxFile, WritePagesRequest request)
-    {
-        if (!request.Sync) return 0;
-        lock (Lock)
-        {
-            DirtyPageIndexes.RemoveWhere(i => i >= request.StartPageIndex && i <= request.EndPageIndex);
-        }
-
-        return 0;
-    }
-
-    protected override int AopsSetPageDirty(long pageIndex)
-    {
-        lock (Lock)
-        {
-            DirtyPageIndexes.Add(pageIndex);
-        }
-
-        return 0;
-    }
-
-    protected override void OnFileShrinkReconciled(long previousSize, long newSize)
-    {
-        _ = previousSize;
-        var firstDroppedPage = (newSize + LinuxConstants.PageOffsetMask) / LinuxConstants.PageSize;
-        lock (Lock)
-        {
-            DirtyPageIndexes.RemoveWhere(i => i >= firstDroppedPage);
-        }
-    }
-
-    public override int Truncate(long size)
-    {
-        var previousSize = CachedSizeForShrinkCoordinator;
-        var rc = TruncateCore(size);
-        if (rc == 0)
-            FinalizeExplicitSizeChange(previousSize, size, default);
-        return rc;
-    }
+    public override int Truncate(long size) => TruncateWithContextCore(size, default);
 
     protected internal override int TruncateWithContextCore(long length, in FileMutationContext context)
     {
-        var previousSize = CachedSizeForShrinkCoordinator;
-        var rc = TruncateCore(length);
-        if (rc == 0)
-            FinalizeExplicitSizeChange(previousSize, length, context);
-        return rc;
-    }
-
-    protected virtual int TruncateCore(long size)
-    {
-        if (Type == InodeType.Directory) return -(int)Errno.EISDIR;
-        if (size < 0) return -(int)Errno.EINVAL;
-        var now = DateTime.Now;
-
         lock (Lock)
         {
+            if (Type == InodeType.Directory) return -(int)Errno.EISDIR;
+            if (length < 0) return -(int)Errno.EINVAL;
+            var previous = CachedSizeForShrinkCoordinator;
             if (Type == InodeType.Symlink)
+                Array.Resize(ref SymlinkData, checked((int)length));
+            else
             {
-                Array.Resize(ref SymlinkData, (int)size);
-                Size = (ulong)size;
-                MTime = now;
-                CTime = now;
-                return 0;
+                var rc = NativeShmem.Resize(Storage, length);
+                if (rc != 0) return rc;
             }
-
-            Size = (ulong)size;
-            MTime = now;
-            CTime = now;
+            MTime = CTime = DateTime.Now;
+            FinalizeExplicitSizeChange(previous, length, context);
+            return 0;
         }
-
-        return 0;
     }
 
     public override int SetXAttr(ReadOnlySpan<byte> name, ReadOnlySpan<byte> value, int flags)
@@ -893,43 +842,5 @@ public abstract class IndexedMemoryInode : MappingBackedInode
     {
          return EnsureMapping() ??
              throw new InvalidOperationException("Indexed file inode requires a mapping.");
-    }
-
-    protected static void ReadFromPageCacheLocked(AddressSpace pageCache, long offset, Span<byte> destination)
-    {
-        var copied = 0;
-        while (copied < destination.Length)
-        {
-            var absolute = offset + copied;
-            var pageIndex = (uint)(absolute / LinuxConstants.PageSize);
-            var pageOffset = (int)(absolute & LinuxConstants.PageOffsetMask);
-            var chunk = Math.Min(destination.Length - copied, LinuxConstants.PageSize - pageOffset);
-            var pagePtr = pageCache.GetPage(pageIndex);
-            if (pagePtr == IntPtr.Zero)
-                destination.Slice(copied, chunk).Clear();
-            else
-                unsafe
-                {
-                    var src = (byte*)pagePtr + pageOffset;
-                    fixed (byte* dst = &destination[copied])
-                    {
-                        Buffer.MemoryCopy(src, dst, chunk, chunk);
-                    }
-                }
-
-            copied += chunk;
-        }
-    }
-
-    protected void MarkDirtyRangeLocked(AddressSpace pageCache, long offset, int length)
-    {
-        if (length <= 0) return;
-        var startPage = (uint)(offset / LinuxConstants.PageSize);
-        var endPage = (uint)((offset + length - 1) / LinuxConstants.PageSize);
-        for (var page = startPage; page <= endPage; page++)
-        {
-            pageCache.MarkDirty(page);
-            DirtyPageIndexes.Add(page);
-        }
     }
 }
