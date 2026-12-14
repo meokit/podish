@@ -48,6 +48,46 @@ static uint32_t probe(int fd, const unsigned char* data, size_t size, size_t pos
     return hash;
 }
 
+// source and replacement now name the same description. Only one thread
+// mutates it between barriers, so every reader must see exactly this epoch.
+static void check_regrant(int id) {
+    const size_t cut = Page + 7;
+    unsigned char* alias = NULL;
+    pthread_barrier_wait(&gate);
+    if (!id) {
+        alias = mmap(NULL, Size, PROT_READ | PROT_WRITE, MAP_SHARED, replacement, 0);
+        CHECK(alias != MAP_FAILED);
+        memset(alias + Page - 16, 0xa6, Width);
+        memset(larger + Page - 16, 0xa6, Width);
+    }
+    pthread_barrier_wait(&gate);
+    probe(source, larger, Size, Page - 16, 0);
+    pthread_barrier_wait(&gate);
+    if (!id) {
+        CHECK(munmap(alias, Size) == 0);
+        CHECK(ftruncate(replacement, cut) == 0);
+    }
+    pthread_barrier_wait(&gate);
+    probe(source, larger, cut, Page - 16, 0);
+    probe(source, larger, cut, cut, 0);
+    pthread_barrier_wait(&gate);
+    if (!id) {
+        CHECK(ftruncate(replacement, Size) == 0);
+        memset(larger + cut, 0, Size - cut);
+    }
+    pthread_barrier_wait(&gate);
+    // Reads hit the cleared tail, then cross from a resident page into a hole.
+    probe(source, larger, Size, Page - 16, 0);
+    probe(source, larger, Size, 2 * Page - 16, 0);
+    pthread_barrier_wait(&gate);
+    if (!id) {
+        memset(larger + 2 * Page, 0x51, Width);
+        CHECK(pwrite(replacement, larger + 2 * Page, Width, 2 * Page) == Width);
+    }
+    pthread_barrier_wait(&gate);
+    probe(source, larger, Size, 2 * Page - 16, 0);
+}
+
 static void* worker(void* arg) {
     int id = (int)(uintptr_t)arg;
     int slot = 700 + id;
@@ -91,6 +131,7 @@ static void* worker(void* arg) {
     CHECK(syscall(SYS_fcntl, source, F_DUPFD, slot) == slot);
     hash = probe(slot, larger, sizeof(larger), Size + 31, hash);
     CHECK(syscall(SYS_close, slot) == 0);
+    check_regrant(id);
     hashes[id] = hash;
     return NULL;
 }
