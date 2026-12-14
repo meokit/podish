@@ -437,6 +437,19 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
     public override bool SupportsMmap => Type == InodeType.File;
 
+    private ISilkAsyncPayloadReader? AsyncPayloadReader =>
+        Type == InodeType.File && _inlineData == null && _repository.Options.PageCacheMode == SilkFsPageCacheMode.Software
+            ? _repository.PayloadStore as ISilkAsyncPayloadReader
+            : null;
+
+    public override bool SupportsAsyncRead => AsyncPayloadReader != null;
+    public override bool SupportsAsyncMappingRead => SupportsAsyncRead;
+
+    private void InvalidatePendingPayloadReads()
+    {
+        if (SupportsAsyncRead) InvalidateAsyncMappingReads();
+    }
+
     protected override AddressSpacePolicy.AddressSpaceCacheClass? MappingCacheClass =>
         AddressSpacePolicy.AddressSpaceCacheClass.File;
 
@@ -517,6 +530,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             if (Type == InodeType.File && !IsMetadataMutationTrackingSuppressed)
                 SilkSb.AccountSizeChange(checked((long)value - (long)_size));
             _size = value;
+            InvalidatePendingPayloadReads();
             OnMetadataFieldChanged();
         }
     }
@@ -645,6 +659,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             }
 
             using var handle = _repository.OpenLiveInodeHandle((long)Ino, FileMode.Open, FileAccess.ReadWrite);
+            InvalidatePendingPayloadReads();
             var remaining = length;
             var current = offset;
             while (remaining > 0)
@@ -1766,6 +1781,76 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         return ReadWithPageCache(linuxFile, buffer, offset);
     }
 
+    public override async ValueTask<int> ReadToHostAsync(FiberTask? task, LinuxFile? file, Memory<byte> buffer,
+        long offset, bool noWait = false)
+    {
+        if (task == null || AsyncPayloadReader is not { } reader)
+            return ReadWithPageCache(file, buffer.Span, offset);
+        if (offset < 0) return -(int)Errno.EINVAL;
+
+        const int pageSize = LinuxConstants.PageSize;
+        var total = 0;
+        byte[]? scratch = null;
+        while (total < buffer.Length && offset < (long)Size)
+        {
+            var pageOffset = (int)(offset & LinuxConstants.PageOffsetMask);
+            var start = offset - pageOffset;
+            var index = (uint)(start / pageSize);
+            var length = (int)Math.Min(pageSize, (long)Size - start);
+            var count = Math.Min(buffer.Length - total, length - pageOffset);
+            if (HasResidentMappingPage(index))
+            {
+                // Consume just this resident page. Reading the rest of the vector
+                // through ReadWithPageCache could issue synchronous payload I/O.
+                var copied = ReadWithPageCache(file, buffer.Span.Slice(total, count), offset);
+                if (copied != count) return PartialIoResult(total, copied < 0 ? copied : -(int)Errno.EIO);
+            }
+            else
+            {
+                if (noWait) return PartialIoResult(total, -(int)Errno.EAGAIN);
+                scratch ??= new byte[pageSize];
+                var version = MappingReadVersion;
+                var page = scratch.AsMemory(0, length);
+                var rc = await ReadPayloadPageAsync(reader, task, start, page);
+                if (rc == -(int)Errno.ERESTARTSYS || task.IsRetiring || task.Exited)
+                    return PartialIoResult(total, -(int)Errno.ERESTARTSYS);
+                if (file is { IsClosed: true } || IsFinalized || IsCacheEvicted)
+                    return PartialIoResult(total, -(int)Errno.EBADF);
+
+                // The owner may have truncated, punched, written back or dirtied
+                // this page while the worker ran. Replan before publishing.
+                if (version != MappingReadVersion || HasResidentMappingPage(index)) continue;
+                if (rc < 0) return PartialIoResult(total, rc);
+                // As in the synchronous path, a transient read still succeeds
+                // when the page pool has no room for a persistent cache entry.
+                InstallReadMappingPage(index, page.Span);
+                page.Span.Slice(pageOffset, count).CopyTo(buffer.Span[total..]);
+            }
+
+            total += count;
+            offset += count;
+        }
+        return total;
+    }
+
+    public override ValueTask<int> ReadMappingPageAsync(FiberTask task, LinuxFile mappingFile,
+        Memory<byte> buffer, long offset, bool noWait = false)
+    {
+        if (AsyncPayloadReader is not { } reader)
+            return base.ReadMappingPageAsync(task, mappingFile, buffer, offset, noWait);
+        // VMAManager owns the mapping hold and revalidates the VMA and inode
+        // generation before installing this reply, even after close(fd).
+        return noWait ? ValueTask.FromResult(-(int)Errno.EAGAIN) : ReadPayloadPageAsync(reader, task, offset, buffer);
+    }
+
+    private async ValueTask<int> ReadPayloadPageAsync(ISilkAsyncPayloadReader reader, FiberTask task,
+        long offset, Memory<byte> page)
+    {
+        if (task.IsRetiring || task.Exited) return -(int)Errno.ERESTARTSYS;
+        var count = await reader.ReadAsync(task, (long)Ino, offset, page);
+        return FinishPayloadRead(offset / LinuxConstants.PageSize, page.Span, count);
+    }
+
     protected internal override int BackendWrite(LinuxFile? linuxFile, ReadOnlySpan<byte> buffer, long offset)
     {
         if (Type == InodeType.Directory) return -(int)Errno.EISDIR;
@@ -1795,6 +1880,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             using var temp = open is { CanWrite: true } ? null :
                 _repository.OpenLiveInodeHandle((long)Ino, FileMode.OpenOrCreate, FileAccess.ReadWrite);
             var handle = temp ?? open!;
+            InvalidatePendingPayloadReads();
             handle.Write(buffer, offset);
         }
 
@@ -1905,23 +1991,25 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
+    private int FinishPayloadRead(long pageIndex, Span<byte> page, int count)
+    {
+        if (count < 0 || count == page.Length) return count;
+        if (count > page.Length || !HasDirtyPageAtOrAfter(pageIndex))
+            return -(int)Errno.EIO;
+        // Buffered sparse writes can extend logical size before the live inode file is written back.
+        page[count..].Clear();
+        return page.Length;
+    }
+
     protected override int AopsReadPage(LinuxFile? linuxFile, PageIoRequest request, Span<byte> pageBuffer)
     {
         if (request.Length < 0 || request.Length > pageBuffer.Length)
             return -(int)Errno.EINVAL;
         pageBuffer.Clear();
         if (request.Length == 0) return 0;
-        var rc = BackendRead(linuxFile, pageBuffer[..request.Length], request.FileOffset);
-        if (rc < 0)
-            return rc;
-        if (rc == request.Length)
-            return 0;
-
-        // Buffered sparse writes can extend logical size before the live inode file is written back.
-        if (HasDirtyPageAtOrAfter(request.PageIndex))
-            return 0;
-
-        return -(int)Errno.EIO;
+        var page = pageBuffer[..request.Length];
+        var rc = FinishPayloadRead(request.PageIndex, page, BackendRead(linuxFile, page, request.FileOffset));
+        return rc < 0 ? rc : 0;
     }
 
     internal override void OnMappingPageReleased(uint pageIndex, InodePageRecord record)
@@ -2061,6 +2149,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
     protected override int AopsSetPageDirty(long pageIndex)
     {
+        InvalidatePendingPayloadReads();
         lock (_dirtyPageLock)
         {
             _dirtyPageIndexes.Add(pageIndex);
@@ -2462,6 +2551,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
     protected override void OnMappingPagesMarkedDirty(uint startPageIndex, uint endPageIndexInclusive)
     {
+        InvalidatePendingPayloadReads();
         lock (_dirtyPageLock)
         {
             for (var pageIndex = startPageIndex; pageIndex <= endPageIndexInclusive; pageIndex++)

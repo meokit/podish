@@ -3,6 +3,7 @@ using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.SilkFS;
 using Fiberish.Syscalls;
+using Fiberish.Tests.Syscalls;
 using Fiberish.VFS;
 using Podish.Core;
 using Xunit;
@@ -17,7 +18,7 @@ public sealed class SilkFsVolumeTests : IDisposable
     {
         var options = new SilkFsOptions
         {
-            RootPath = _root, QuotaBytes = quota,
+            RootPath = _root, QuotaBytes = quota, InlineThresholdBytes = 4096,
             PageCacheMode = SilkFsPageCacheMode.Software, PayloadStore = store
         };
         return (SilkSuperBlock)new SilkFileSystem(new DeviceNumberManager(), memory)
@@ -236,23 +237,177 @@ public sealed class SilkFsVolumeTests : IDisposable
         Assert.Equal("end"u8.ToArray(), native.AsSpan((int)tail).ToArray());
     }
 
-    private sealed class RecordingStore(string path) : ISilkPayloadStore
+    private static LinuxFile CreateColdFile(SilkSuperBlock sb, out SilkInode inode)
+    {
+        var entry = new Dentry(FsName.FromString("external"), null, sb.Root, sb);
+        Assert.Equal(0, sb.Root.Inode!.Create(entry, 0x1A4, 0, 0));
+        inode = Assert.IsType<SilkInode>(entry.Inode);
+        Assert.False(inode.SupportsAsyncRead);
+        Assert.Equal(0, inode.Truncate(4099));
+        Assert.True(inode.SupportsAsyncRead);
+        using var handle = sb.Repository.PayloadStore.Open((long)inode.Ino, FileMode.Open, FileAccess.Write);
+        handle.Write("ABCDE"u8, 4094);
+        return new LinuxFile(entry, FileFlags.O_RDWR, null);
+    }
+
+    [Fact]
+    public async Task AsyncPayloadReadVAndPreadUseResidentPagesAndRecheckSharedPosition()
+    {
+        using var env = new SyscallTestEnv();
+        var store = new RecordingStore(Path.Combine(_root, "live"));
+        using var sb = Open(env.Sb.MemoryContext, store: store);
+        using var file = CreateColdFile(sb, out var inode);
+        var iov = new ArraySegment<Iovec>([new Iovec { BaseAddr = 0x10000, Len = 5 }]);
+        file.Position = 4094;
+        Assert.Equal(-(int)Errno.EAGAIN, await inode.ReadV(env.Engine, file, env.Task, iov, -1, 8));
+        Assert.Empty(store.Reads);
+        var pending = inode.ReadV(env.Engine, file, env.Task, iov, -1, 0);
+        Assert.False(pending.IsCompleted);
+        file.Position = 4095;
+        store.Reply.SetResult();
+        Assert.Equal(4, await pending);
+        Assert.Equal(4099, file.Position);
+        var bytes = new byte[5];
+        Assert.True(env.Engine.CopyFromUser(0x10000, bytes));
+        Assert.Equal("BCDE"u8.ToArray(), bytes[..4]);
+        Assert.Equal(5, await inode.ReadV(env.Engine, file, env.Task, iov, 4094, 8));
+        Assert.Equal(4099, file.Position);
+        Assert.True(env.Engine.CopyFromUser(0x10000, bytes));
+        Assert.Equal("ABCDE"u8.ToArray(), bytes);
+        Assert.Equal(new[] { (0L, 4096), (4096L, 3) }, store.Reads);
+        Assert.Equal(0, store.SyncReads);
+    }
+
+    [Fact]
+    public async Task AsyncPayloadReadKeepsUnlinkedDescriptionAliveAcrossClose()
+    {
+        using var env = new SyscallTestEnv();
+        var store = new RecordingStore(Path.Combine(_root, "live"));
+        using var sb = Open(env.Sb.MemoryContext, store: store);
+        var file = CreateColdFile(sb, out var inode);
+        var fd = (uint)env.Sm.AllocFD(file);
+        file.Position = 4096;
+        var pending = env.Sm.SysRead(env.Engine, fd, 0x10000, 3, 0, 0, 0);
+        Assert.False(pending.IsCompleted);
+        Assert.Equal(0, sb.Root.Inode!.Unlink("external"));
+        Assert.Equal(0, env.Invoke("SysClose", fd));
+        Assert.False(file.IsClosed);
+        Assert.False(inode.IsFinalized);
+        store.Reply.SetResult();
+        Assert.Equal(3, await pending);
+        var bytes = new byte[3];
+        Assert.True(env.Engine.CopyFromUser(0x10000, bytes));
+        Assert.Equal("CDE"u8.ToArray(), bytes);
+        Assert.True(file.IsClosed);
+        Assert.Equal(0, store.SyncReads);
+    }
+
+    [Fact]
+    public async Task AsyncPayloadReadPrefersConcurrentDirtyPageAndZeroesSparseGap()
+    {
+        using var env = new SyscallTestEnv();
+        var store = new RecordingStore(Path.Combine(_root, "live"));
+        using var sb = Open(env.Sb.MemoryContext, store: store);
+        using var file = CreateColdFile(sb, out var inode);
+        var bytes = new byte[5];
+        var pending = inode.ReadToHostAsync(env.Task, file, bytes, 4094);
+        Assert.False(pending.IsCompleted);
+        var replacement = Enumerable.Repeat((byte)'x', 4096).ToArray();
+        Assert.Equal(4096, inode.WriteFromHost(env.Task, file, replacement, 0));
+        store.Reply.SetResult();
+        Assert.Equal(5, await pending);
+        Assert.Equal("xxCDE"u8.ToArray(), bytes);
+        Assert.Equal(1, inode.WriteFromHost(env.Task, file, "z"u8, 3 * 4096));
+        Assert.Equal(5, await inode.ReadToHostAsync(env.Task, file, bytes, 3 * 4096 - 4));
+        Assert.Equal(new byte[] { 0, 0, 0, 0, (byte)'z' }, bytes);
+        Assert.Equal(new[] { (0L, 4096), (4096L, 3), (8192L, 4096) }, store.Reads);
+        Assert.Equal(0, store.SyncReads);
+    }
+
+    [Theory]
+    [InlineData(-(int)Errno.ERESTARTSYS, -(int)Errno.ERESTARTSYS)]
+    [InlineData(1, -(int)Errno.EIO)]
+    public async Task AsyncPayloadFailedReplyLeavesCacheAndDestinationUntouched(int reply, int error)
+    {
+        using var env = new SyscallTestEnv();
+        var store = new RecordingStore(Path.Combine(_root, "live")) { OverrideCount = reply };
+        using var sb = Open(env.Sb.MemoryContext, store: store);
+        using var file = CreateColdFile(sb, out var inode);
+        var bytes = "xy"u8.ToArray();
+        var pending = inode.ReadToHostAsync(env.Task, file, bytes, 4094);
+        Assert.False(pending.IsCompleted);
+        store.Reply.SetResult();
+        Assert.Equal(error, await pending);
+        Assert.Equal("xy"u8.ToArray(), bytes);
+        Assert.False(inode.HasResidentMappingPage(0));
+        Assert.Equal(0, store.SyncReads);
+    }
+
+    [Fact]
+    public async Task AsyncPayloadMappingRejectsStaleReplyAfterTruncateAndRegrow()
+    {
+        using var env = new SyscallTestEnv();
+        var store = new RecordingStore(Path.Combine(_root, "live"));
+        using var sb = Open(env.Sb.MemoryContext, store: store);
+        var fd = (uint)env.Sm.AllocFD(CreateColdFile(sb, out var inode));
+        const uint address = 0x51000;
+        Assert.Equal(address, (uint)env.Invoke("SysMmap2", address, 4096, (uint)Protection.Read,
+            (uint)(MapFlags.Private | MapFlags.Fixed), fd));
+        try
+        {
+            Assert.Equal(0, env.Invoke("SysClose", fd));
+            Assert.Equal(-(int)Errno.EAGAIN,
+                await env.Mem.PrepareFilePageAsync(env.Task, address, NativeFaultAccess.Read, noWait: true));
+            Assert.Empty(store.Reads);
+            var pending = env.Mem.PrepareFilePageAsync(env.Task, address, NativeFaultAccess.Read);
+            Assert.False(pending.IsCompleted);
+            Assert.Equal(0, inode.Truncate(0));
+            Assert.Equal(0, inode.Truncate(4099));
+            store.Reply.SetResult();
+            Assert.Equal(0, await pending);
+            Assert.Equal(2, store.Reads.Count);
+            Assert.True(inode.HasResidentMappingPage(0));
+            var bytes = new byte[2];
+            Assert.True(env.Engine.CopyFromUser(address + 4094, bytes));
+            Assert.Equal(new byte[2], bytes);
+            Assert.Equal(0, store.SyncReads);
+        }
+        finally { env.Mem.Munmap(address, 4096, env.Engine); }
+    }
+
+    private sealed class RecordingStore(string path) : ISilkPayloadStore, ISilkAsyncPayloadReader
     {
         private readonly NativeSilkPayloadStore _native = new(path);
         public List<(long Offset, int Length)> Writes { get; } = [];
+        public List<(long Offset, int Length)> Reads { get; } = [];
+        public int SyncReads { get; private set; }
+        public int? OverrideCount { get; init; }
+        public TaskCompletionSource Reply { get; } = new();
+
+        public async ValueTask<int> ReadAsync(FiberTask task, long ino, long offset, Memory<byte> destination)
+        {
+            Reads.Add((offset, destination.Length));
+            int count;
+            using (var handle = _native.Open(ino, FileMode.Open, FileAccess.Read))
+                count = handle.Read(destination.Span, offset);
+            await Reply.Task;
+            return OverrideCount ?? count;
+        }
+
         public ISilkOpenHandle Open(long ino, FileMode mode, FileAccess access) =>
-            new RecordingHandle(_native.Open(ino, mode, access), Writes);
+            new RecordingHandle(_native.Open(ino, mode, access), this);
         public bool Exists(long ino) => _native.Exists(ino);
         public void Delete(long ino) => _native.Delete(ino);
 
-        private sealed class RecordingHandle(ISilkOpenHandle handle, List<(long, int)> writes) : ISilkOpenHandle
+        private sealed class RecordingHandle(ISilkOpenHandle handle, RecordingStore store) : ISilkOpenHandle
         {
             public bool CanRead => handle.CanRead;
             public bool CanWrite => handle.CanWrite;
             public long Length => handle.Length;
-            public int Read(Span<byte> buffer, long offset) => handle.Read(buffer, offset);
+            public int Read(Span<byte> buffer, long offset)
+            { store.SyncReads++; return handle.Read(buffer, offset); }
             public void Write(ReadOnlySpan<byte> buffer, long offset)
-            { writes.Add((offset, buffer.Length)); handle.Write(buffer, offset); }
+            { store.Writes.Add((offset, buffer.Length)); handle.Write(buffer, offset); }
             public void SetLength(long length) => handle.SetLength(length);
             public void Flush() => handle.Flush();
             public void Dispose() => handle.Dispose();

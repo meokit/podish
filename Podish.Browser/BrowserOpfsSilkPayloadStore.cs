@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.JavaScript;
 using System.Runtime.Versioning;
+using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.SilkFS;
 using Fiberish.VFS;
@@ -12,6 +13,7 @@ namespace Podish.Browser;
 [SupportedOSPlatform("browser")]
 internal sealed partial class BrowserOpfsVolume(int token) : IDisposable
 {
+    private readonly BrowserOpfsSilkPayloadStore _store = new(token);
     private bool _closed;
 
     public SilkSuperBlock Open(DeviceNumberManager devices, MemoryRuntimeContext memory, long quota = 0)
@@ -23,7 +25,7 @@ internal sealed partial class BrowserOpfsVolume(int token) : IDisposable
         {
             RootPath = $"/podish-opfs/{token.ToString(CultureInfo.InvariantCulture)}",
             MetadataVfs = "podish-opfs",
-            PayloadStore = new BrowserOpfsSilkPayloadStore(token),
+            PayloadStore = _store,
             InlineThresholdBytes = 4096,
             PageCacheMode = SilkFsPageCacheMode.Software,
             QuotaBytes = quota
@@ -36,6 +38,7 @@ internal sealed partial class BrowserOpfsVolume(int token) : IDisposable
     {
         if (_closed) return;
         _closed = true;
+        _store.Dispose();
         BrowserOpfsInterop.Close(token);
     }
 
@@ -45,8 +48,36 @@ internal sealed partial class BrowserOpfsVolume(int token) : IDisposable
 
 /// <summary>Inode-addressed external payloads. Physical handles are pooled by the OPFS I/O worker.</summary>
 [SupportedOSPlatform("browser")]
-internal sealed partial class BrowserOpfsSilkPayloadStore(int token) : ISilkPayloadStore
+internal sealed partial class BrowserOpfsSilkPayloadStore(int token) : ISilkPayloadStore, ISilkAsyncPayloadReader, IDisposable
 {
+    private readonly BrowserHostReads _reads = new(new Transport(token));
+
+    public ValueTask<int> ReadAsync(FiberTask task, long ino, long offset, Memory<byte> destination) =>
+        _reads.ReadAsync(task, ino, offset, destination);
+
+    public void Dispose() => _reads.Dispose();
+
+    private sealed class Transport(int token) : IHostReadTransport
+    {
+        public int Begin(NativeIoQueue.Submission request) =>
+            BeginRead(token, request.Id, Name(request.Ino), request.Offset, request.Length);
+
+        public unsafe int Poll(int id, Span<byte> destination)
+        {
+            fixed (byte* pointer = destination)
+                return PollRead(token, id, (nint)pointer, destination.Length);
+        }
+
+        public void Cancel(int id) => CancelRead(token, id);
+    }
+
+    [JSImport("payloadReadBegin", "podish-data-volume")]
+    private static partial int BeginRead(int token, int id, string name, double offset, int length);
+    [JSImport("payloadReadPoll", "podish-data-volume")]
+    private static partial int PollRead(int token, int id, nint pointer, int length);
+    [JSImport("payloadReadCancel", "podish-data-volume")]
+    private static partial void CancelRead(int token, int id);
+
     private static string Name(long ino) => ino.ToString(CultureInfo.InvariantCulture);
 
     public ISilkOpenHandle Open(long ino, FileMode mode, FileAccess access)
