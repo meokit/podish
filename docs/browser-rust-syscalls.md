@@ -42,7 +42,7 @@ Native 和 Browser 的所有构建共用 Rust 的 futex 队列、文件描述符
 
 ## 胶水层和验证
 
-[生成器](../scripts/gen_kernel_abi.py)读取 Rust 的受限 C ABI 声明，生成 task、registry、pipe、event、futex 和 fd 的 119 个 P/Invoke 声明、futex 和 fd 记录、文件表的授权与副本上限、C# 和 C++ 共用的轮次布局、动作码和 Browser 入口声明。C# 保留句柄所有权与驱动对象。其余手写导入检查符号、参数数量和可识别的标量宽度、指针不匹配。手写结构体和枚举仍需独立验证。
+[生成器](../scripts/gen_kernel_abi.py)读取 Rust 的受限 C ABI 声明，生成 task、registry、pipe、event、futex、fd 和 io_queue 的 P/Invoke 声明、futex、fd 和 I/O 请求记录、文件表的授权与副本上限、C# 和 C++ 共用的轮次布局、动作码和 Browser 入口声明。C# 保留句柄所有权与驱动对象。其余手写导入检查符号、参数数量和可识别的标量宽度、指针不匹配。手写结构体和枚举仍需独立验证。
 
 按[构建步骤](browser-smp.md#复现)发布 AArch64 SMP 包，使用该步骤的 `OUT`。Rust 签名或布局变化后先运行 `python3 scripts/gen_kernel_abi.py`，再一起重建 Rust、CPU 和 C#。
 
@@ -120,6 +120,25 @@ python3 -B tests/browser/opfs_read.py "$I386_OUT/wwwroot" --arch i386 --chromium
 
 上面的 `OUT` 指向 AArch64 SMP 发布目录，`I386_OUT` 指向单核 i386 发布目录。两个版本共通过 12 个 OPFS 场景。该测试验证等待期间的任务进度和恢复后的数据正确性，不衡量吞吐量。
 
+## 共享路径解析与挂载
+
+第 10 批把 Native 的 Rust 路径遍历、目录缓存和挂载实现接入 AArch64 和 i386 Browser。路径类系统调用仍由调度线程执行。多 vCPU 会在进入这条路径前汇合，Rust 在这里负责决策和状态管理。
+
+- [path_bytes](../Fiberish.Kernel/src/path_bytes.rs) 按字节检查长度、拆分创建路径并扫描分量，保留非 UTF-8 名字。[path](../Fiberish.Kernel/src/path.rs) 保存符号链接展开栈、剩余链接预算和遍历位置。[C# 调用方](../Fiberish.Core/Syscalls/PathResolution/PathWalker.Native.cs)执行 Rust 要求的查找、权限检查、挂载跨越和驱动回调。
+- [namei](../Fiberish.Kernel/src/namei.rs) 决定打开标志、创建、删除、改名和部分 openat2 解析规则。[directory](../Fiberish.Kernel/src/directory.rs) 负责目录记录布局、名字预留和交换顺序。
+- [dcache](../Fiberish.Kernel/src/dcache.rs)、[mount](../Fiberish.Kernel/src/mount.rs) 和 [superblock](../Fiberish.Kernel/src/superblock.rs) 管理目录项、挂载拓扑、引用和回收。[inode](../Fiberish.Kernel/src/inode.rs) 管理别名和分类引用。映射按 64 位地址空间 ID 计数，同一地址空间的多个 VMA 片段共享一个托管引用，解除最后一个片段后释放。
+- 具体驱动、Browser 的 DAC 权限检查和托管对象保活仍在 C#。tmpfs 和 memfd 的内容迁移安排在下一批。
+
+[Chrome 测试](../tests/browser/vfs_path.py)运行[静态 Linux 客户机](../tests/browser/vfs_path_guest.c)，验证多级符号链接创建、循环、路径长度、非 UTF-8 改名、硬链接、目录枚举、O_PATH 和截断。它还验证跨挂载限制、延迟卸载后 fd 和映射的有效性。三个读取线程在每次文件名交换后复制并读取同一复用的 fd，共检查 16 轮。屏障将每次替换和后续读取分开。
+
+```sh
+(cd Fiberish.Kernel && cargo check --locked --tests --target wasm32-unknown-emscripten)
+for n in 1 2 4; do
+  python3 -B tests/browser/vfs_path.py "$OUT/wwwroot" --vcpus "$n" --chromium "$CHROME"
+done
+python3 -B tests/browser/vfs_path.py "$I386_OUT/wwwroot" --arch i386 --chromium "$CHROME"
+```
+
 ## Chrome 对照
 
 只和 `main` 对比。按[构建步骤](browser-smp.md#复现)设置 `TC`、`NetstackRustToolchain` 和当前分支的 `OUT`。从本地 `main` 建立独立工作树，使用相同工具链和配置发布。脚本要求两个不同的发布目录。每种负载只编译一次 guest ELF，交替运行两份发布包，校验结果并输出 Chrome 版本、ELF SHA-256、每次耗时和中位数比值。
@@ -149,7 +168,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)把现有 Rust VFS、路径解析、目录项和挂载状态接入 wasm32。随后迁移 tmpfs、memfd 和页缓存。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进 tmpfs 和 memfd 存储迁移，先验证稀疏页、截断、封印和并发追加，再扩展页缓存和读写路径。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。

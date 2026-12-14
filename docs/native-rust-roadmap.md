@@ -7,7 +7,8 @@ memory manager. During migration C# hosts sessions, drivers and managed
 object lifetimes. JavaScript supplies browser platform APIs. The C++
 execution engine, JIT and low-level MMU primitives remain consumers of kernel
 decisions. Every Browser build shares the Rust futex, descriptor and
-task-to-table registries with Native. [Browser AArch64 SMP](browser-rust-syscalls.md)
+task-to-table registries, name lookup, directory caches, inode lifecycle
+and mount topology with Native. [Browser AArch64 SMP](browser-rust-syscalls.md)
 dispatches eligible SVCs on the Worker whenever a parallel round runs.
 The managed scheduler still owns Browser admission, task registration,
 completion, VFS drivers and address-space changes.
@@ -26,6 +27,7 @@ completion, VFS drivers and address-space changes.
 | 7 | [Per-syscall service profile](browser-rust-syscalls.md#按系统调用定位停轮) counts direct calls, classifies deferred calls and measures owner work | Joined round time includes reconciliation. Driver counts cover file read/write and ioctl dispatch |
 | 8 | Shared Rust file-read completion policy, Browser VMA generations, stale fault and memfd invalidation regressions | Worker grants still end at the join. Async I/O, mappings, invalidation and final close stay on the owner |
 | 9 | [Queued OPFS cold reads](browser-rust-syscalls.md#silkfs-外置文件异步读取) for external SilkFS payloads, including file-backed faults, with Rust tickets and scheduler wakeups | The scheduler owner submits reads and publishes pages. SQLite metadata, opens, writes and flushes still run synchronously from its perspective |
+| 10 | [Shared VFS](browser-rust-syscalls.md#共享路径解析与挂载) on wasm32 covers raw path bytes, symlink traversal, namei policy, directory records, dentry cache, inode references, aliases, superblocks and mounts | The Browser scheduler owner runs the walk, invokes drivers, checks permissions and publishes managed objects. Worker lanes still join for pathname operations |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
 the current branch with a separate build of `main`. Keep service profiling off
@@ -61,6 +63,11 @@ drain or cancel live requests before releasing their owners. Keep transport
 completion separate from task scheduling so backends can share the contract.
 Measure direct hits, deferred calls and owner time with service profiling.
 Use only a separate build of `main` for performance comparisons.
+
+The next Browser batch moves tmpfs and memfd storage into Rust. Start with
+sparse data and truncate semantics. Keep one authoritative inode for hard
+links and mappings, and prove that seals, dirty pages and concurrent append
+remain coherent before admitting more direct Worker reads.
 
 ## Native delivery sequence
 

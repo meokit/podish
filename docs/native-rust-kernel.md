@@ -16,6 +16,10 @@ The shared [host read queue](../Fiberish.Kernel/src/io_queue.rs) owns
 submission order, active requests and completion tickets for
 [Browser OPFS reads](browser-rust-syscalls.md#silkfs-外置文件异步读取).
 Native tests exercise the same queue with a simulated transport.
+Both targets now use the [same path walker and mount state](browser-rust-syscalls.md#共享路径解析与挂载).
+For `fk_inode_mapping` both pass a 64-bit address-space ID, including on
+wasm32. Rebuild the managed and Rust libraries together when switching from
+the previous VMA index pointer signature.
 
 See the [migration plan](native-rust-roadmap.md) for the scope and verification criteria.
 
@@ -43,7 +47,7 @@ See the [migration plan](native-rust-roadmap.md) for the scope and verification 
 | [mount](../Fiberish.Kernel/src/mount.rs), [superblock](../Fiberish.Kernel/src/superblock.rs) | Namespace lookup, mount lifetime and flags, transaction order, superblock lifetime and inode membership | Namespace gate, driver roots and release callbacks |
 | [dcache](../Fiberish.Kernel/src/dcache.rs), [inode](../Fiberish.Kernel/src/inode.rs) | Byte keys, IDs, hash state, LRU, aliases, binding reservations, rename and mount exclusion, typed references, writable opens, mapped address spaces and eviction decisions | Driver inode numbers, directory gates, object roots, notifications and tracing |
 | [directory](../Fiberish.Kernel/src/directory.rs) | Directory record layout, creation reservations and exchange steps | Guest buffers, cancellation hooks and filesystem operations |
-| [path](../Fiberish.Kernel/src/path.rs), [namei](../Fiberish.Kernel/src/namei.rs), [dac](../Fiberish.Kernel/src/dac.rs) | Component walk, link expansion, mount traversal, dirfd, creation, link, rename, unlink, timestamps, file allocation and permission checks | Driver lookup, mutation, credentials and delivery of walk results |
+| [path_bytes](../Fiberish.Kernel/src/path_bytes.rs), [path](../Fiberish.Kernel/src/path.rs), [namei](../Fiberish.Kernel/src/namei.rs), [dac](../Fiberish.Kernel/src/dac.rs) | Component walk, link expansion, mount traversal, dirfd, creation, link, rename, unlink, timestamps, file allocation and permission checks | Driver lookup, mutation, credentials and delivery of walk results |
 | [fd](../Fiberish.Kernel/src/fd.rs), [file](../Fiberish.Kernel/src/file.rs), [notifier](../Fiberish.Kernel/src/notifier.rs) | Task to table membership, descriptor allocation and replacement, CLOEXEC, fork, range close, file references, flags, seek, position arbitration, transfer lengths, leases and last-close notification barriers | Binder identity, async I/O, final driver close and signal delivery |
 | [restore_mm](../Fiberish.Kernel/src/restore_mm.rs), [restore_vfs](../Fiberish.Kernel/src/restore_vfs.rs) | Capture IDs, anonymous roots, private page deduplication, snapshot budgets, reconstruction order, page and open description identities | Serialization, rebuilding driver objects and replaying page data |
 | [file_lock](../Fiberish.Kernel/src/file_lock.rs) | POSIX and OFD range conflicts, split/merge, flock and cross-inode wait graph | Owner references and wake callbacks |
