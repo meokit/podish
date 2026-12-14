@@ -171,6 +171,13 @@ def futex_bindings(functions):
                           ('Key', 'Request', 'Batch', 'Completion'))
 
 
+def shmem_bindings(functions):
+    types = {'i32': 'int', 'u32': 'uint', 'i64': 'long', 'void': 'void',
+             '*mut u8': 'nint', '*mut Arc<Budget>': 'nint', '&Arc<Budget>': 'Budget',
+             '*mut Shmem': 'nint', '&Shmem': 'NativeShmem'}
+    return queue_bindings(functions, '', 'shmem', 'fk_shmem_', 'NativeShmem', types, ())
+
+
 def io_bindings(functions):
     source = (SRC / 'io_queue.rs').read_text(encoding='utf8')
     types = {'i32': 'int', 'i64': 'long', 'void': 'void', '&mut i32': 'out int',
@@ -321,6 +328,7 @@ def main():
     for path, content in [('Fiberish.Core/Native/KernelImports.g.cs', bindings(functions)),
                           ('Fiberish.Core/Native/FutexImports.g.cs', futex_bindings(functions)),
                           ('Fiberish.Core/Native/IoQueueImports.g.cs', io_bindings(functions)),
+                          ('Fiberish.Core/Native/ShmemImports.g.cs', shmem_bindings(functions)),
                           ('Fiberish.Core/Native/DescriptorImports.g.cs', descriptor_bindings(functions)),
                           ('Fiberish.X86/Native/KernelAbi.g.cs', cs),
                           ('libfibercpu/src/kernel_abi.g.h', header)]:

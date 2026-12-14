@@ -60,6 +60,7 @@ mod restore_vfs;
 mod rmap;
 #[cfg(not(target_arch = "wasm32"))]
 mod scheduler;
+mod shmem;
 #[cfg(not(target_arch = "wasm32"))]
 mod signal;
 mod superblock;
