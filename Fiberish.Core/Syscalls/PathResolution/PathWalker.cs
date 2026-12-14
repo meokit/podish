@@ -250,13 +250,11 @@ public partial class PathWalker
         return true;
     }
 
-
     /// <summary>
     ///     Walk a single path component. Equivalent to Linux walk_component().
     /// </summary>
     public bool WalkComponent(NameData nd, ReadOnlySpan<byte> name, bool isLast) =>
         WalkComponent(ref nd.State, name, isLast);
-
 
     /// <summary>
     ///     Handle <c>..</c> traversal. Equivalent to Linux handle_dots().
@@ -264,14 +262,12 @@ public partial class PathWalker
     public bool HandleDotDot(NameData nd) =>
         HandleDotDot(ref nd.State);
 
-
     /// <summary>
     ///     Follow a symbolic link. Equivalent to Linux follow_symlink().
     /// </summary>
     public bool FollowSymlink(NameData nd, Dentry symlink, Mount? currentMount, FiberTask? task = null,
         bool forceFollowFinal = false) =>
         FollowSymlink(ref nd.State, symlink, currentMount, task, forceFollowFinal);
-
 
     /// <summary>
     ///     Handle the final component for create operations.

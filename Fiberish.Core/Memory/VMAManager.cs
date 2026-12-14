@@ -28,9 +28,6 @@ public partial class VMAManager
     internal ulong MappingOwnerId { get; } = (ulong)Interlocked.Increment(ref _nextMappingOwner);
 #if FIBER_NATIVE_KERNEL
     internal NativeVmaIndex MappingIndex => _vmas.Index;
-#endif
-
-#if FIBER_NATIVE_KERNEL
     private readonly NativeCoherence _coherence = new();
 #else
     private readonly List<CodeCacheResetEntry> _pendingCodeCacheResets = [];

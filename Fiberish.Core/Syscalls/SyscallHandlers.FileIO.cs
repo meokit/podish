@@ -671,9 +671,7 @@ public partial class SyscallManager
 
         try
         {
-            if (!isPathOnly && !createdHere &&
-                (flags & (uint)FileFlags.O_TRUNC) != 0 &&
-                dentry?.Inode?.Type == InodeType.File)
+            if (!createdHere && wantTrunc && dentry?.Inode?.Type == InodeType.File)
             {
                 var truncateRc = dentry.Inode.Truncate(0, sm.CreateFileMutationContext(sm.CurrentSyscallEngine));
                 if (truncateRc < 0) return truncateRc;
