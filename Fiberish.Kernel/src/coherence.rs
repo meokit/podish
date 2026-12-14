@@ -287,6 +287,14 @@ pub unsafe extern "C" fn fk_coherence_batch_add(
         unsafe { &mut *batch }.0.insert((target, page));
     }
 }
+/// A host-page work set uses the same deduplication and ordered drain as
+/// translation invalidations, without an engine filter.
+#[no_mangle]
+pub extern "C" fn fk_coherence_host_page(batch: &mut InvalidationBatch, page: usize) {
+    if page != 0 {
+        batch.0.insert((0, page as u64));
+    }
+}
 /// # Safety
 /// The batch and output must be live; output has capacity entries.
 #[no_mangle]

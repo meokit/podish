@@ -120,8 +120,15 @@ internal struct HostPageTbCohSummary
     }
 }
 
-internal sealed class TbCohWorkSet
+internal sealed class TbCohWorkSet : IDisposable
 {
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeInvalidationBatch _hostPages = new();
+    public int Count => _hostPages.Count;
+    public void Add(IntPtr hostPagePtr) => _hostPages.AddHostPage(hostPagePtr);
+    public void Dispose() => _hostPages.Dispose();
+#else
+    public void Dispose() { }
     private readonly HashSet<IntPtr> _hostPages = [];
 
     public int Count => _hostPages.Count;
@@ -134,6 +141,7 @@ internal sealed class TbCohWorkSet
         _hostPages.Add(hostPagePtr);
     }
 
+#endif
     public void AddIfChanged(IntPtr hostPagePtr, bool changed)
     {
         if (!changed)
@@ -145,8 +153,12 @@ internal sealed class TbCohWorkSet
     public void Visit(Action<IntPtr> visitor)
     {
         ArgumentNullException.ThrowIfNull(visitor);
+#if FIBER_NATIVE_KERNEL
+        foreach (var entry in _hostPages.Snapshot()) visitor(unchecked((nint)entry.Page));
+#else
         foreach (var hostPagePtr in _hostPages)
             visitor(hostPagePtr);
+#endif
     }
 }
 

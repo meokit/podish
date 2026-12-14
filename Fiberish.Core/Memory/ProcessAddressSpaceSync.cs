@@ -289,7 +289,7 @@ internal static class ProcessAddressSpaceSync
         if (len == 0) return 0;
         using var scope = EnterAddressSpaceScope(engine, process);
         var shouldApplyWx = WouldMprotectAffectTbCoh(vmaManager, addr, len, prot);
-        var tbCohWorkSet = shouldApplyWx ? new TbCohWorkSet() : null;
+        using var tbCohWorkSet = shouldApplyWx ? new TbCohWorkSet() : null;
         using var snapshot = RentEngineSnapshot();
         FillAddressSpaceEngineSnapshot(vmaManager, snapshot.Engines, snapshot.SeenStates, engine);
         SyncSharedMappingsForEngines(vmaManager, snapshot.Engines, addr, len);
@@ -365,7 +365,7 @@ internal static class ProcessAddressSpaceSync
         using var scope = EnterAddressSpaceScope(engine, process);
         var alignedLen = AlignLengthToPage(len);
         var shouldApplyWx = alignedLen != 0 && ShouldApplyWxForMapping(flags, perms);
-        var tbCohWorkSet = shouldApplyWx ? new TbCohWorkSet() : null;
+        using var tbCohWorkSet = shouldApplyWx ? new TbCohWorkSet() : null;
         var fixedReplace = (flags & MapFlags.Fixed) != 0 && (flags & MapFlags.FixedNoReplace) == 0;
         if (fixedReplace && addr != 0 && alignedLen != 0)
         {
