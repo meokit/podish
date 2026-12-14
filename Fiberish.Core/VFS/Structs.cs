@@ -2205,7 +2205,6 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         return RegisterWaitHandle(linuxFile, callback, events);
     }
 
-
     /// <summary>
     ///     Handle ioctl requests for this inode. Default implementation returns ENOTTY.
     /// </summary>
@@ -5808,7 +5807,6 @@ public class LinuxFile : IDisposable
     /// Its own reference remains alive until the final mapping hold is closed.</summary>
     public LinuxFile? MmapIoFile => _mmapIoFile;
 
-
     // Weak watch ownership: epoll must unregister before the last open-file reference is released,
     // not keep the target alive forever and not remove the watch when only one dup is closed.
     internal event Action? FinalClosing;
@@ -6144,7 +6142,6 @@ public class LinuxFile : IDisposable
 #endif
     }
 
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
     internal bool TryGet()
     {
 #if FIBER_NATIVE_KERNEL
@@ -6160,7 +6157,6 @@ public class LinuxFile : IDisposable
         return false;
 #endif
     }
-#endif
 
     public virtual void Close()
     {

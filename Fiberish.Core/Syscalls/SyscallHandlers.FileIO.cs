@@ -444,7 +444,6 @@ public partial class SyscallManager
         const uint MFD_NOEXEC_SEAL = 0x0008;
         const uint MFD_EXEC = 0x0010;
 
-
         var flags = a2;
         var knownFlags = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC;
         if ((flags & ~knownFlags) != 0) return -(int)Errno.EINVAL;
@@ -964,33 +963,7 @@ public partial class SyscallManager
 
     private async ValueTask<int> SysDup2(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         return DuplicateTo(engine, (int)a1, (int)a2, closeOnExec: false);
-#else
-        var oldfd = (int)a1;
-        var newfd = (int)a2;
-
-        if (oldfd == newfd)
-        {
-            if (GetFD(oldfd) == null) return -(int)Errno.EBADF;
-            return newfd;
-        }
-
-        if (newfd < 0 || (engine.Owner is FiberTask owner &&
-                         owner.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var limit) &&
-                         (ulong)newfd >= limit.Soft))
-            return -(int)Errno.EBADF;
-
-        var f = GetFD(oldfd);
-        if (f == null) return -(int)Errno.EBADF;
-
-        if (CurrentFdTable.IsReserved(newfd)) return -(int)Errno.EBUSY;
-        FreeFD(newfd);
-        FDs[newfd] = f;
-        f.Get();
-        SetFdCloseOnExec(newfd, false);
-        return newfd;
-#endif
     }
 
     private async ValueTask<int> SysDup3(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
@@ -1008,17 +981,9 @@ public partial class SyscallManager
         if (oldfd == newfd) return -(int)Errno.EINVAL;
 #endif
 
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         return DuplicateTo(engine, oldfd, newfd, (flags & O_CLOEXEC) != 0);
-#else
-        var rc = await SysDup2(engine, a1, a2, 0, 0, 0, 0);
-        if (rc < 0) return rc;
-        SetFdCloseOnExec(newfd, (flags & O_CLOEXEC) != 0);
-        return rc;
-#endif
     }
 
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
     private int DuplicateTo(Engine engine, int oldfd, int newfd, bool closeOnExec)
     {
         var table = CurrentFdTable;
@@ -1042,7 +1007,6 @@ public partial class SyscallManager
         if (retired != null) CloseOwnedFile(retired, process ?? CurrentProcess);
         return result;
     }
-#endif
     private static ValueTask<int> DoReadV(SyscallManager sm, Engine engine, int fd, Iovec[] iovs, int iovCnt,
         long offset, int flags, bool validatePositioned = false)
     {
@@ -1563,7 +1527,6 @@ public partial class SyscallManager
         if (!TryFreeFD((int)a1)) return -(int)Errno.EBADF;
         return 0;
     }
-
 
     // --- IO Awaiter ---
     public readonly struct IOAwaitable

@@ -263,17 +263,12 @@ public partial class SyscallManager
 
     private int FutexPair(Engine engine, FutexKey source, FutexKey target, int wake, int second, bool requeue)
     {
-#if FIBER_RUST_FUTEX
         // Guest CPUs are quiescent across CMP_REQUEUE's comparison or WAKE_OP's
         // read/modify/write and the ensuing two-bucket transaction.
         var batch = Futex.Select(source, target, uint.MaxValue, wake, second, requeue);
         RecordFutexWake(engine, source, uint.MaxValue, wake, batch.First);
         if (!requeue && second > 0) RecordFutexWake(engine, target, uint.MaxValue, second, batch.Second);
         return batch.First + batch.Second;
-#else
-        var woke = WakeFutexForSyscall(engine, source, wake);
-        return woke + (requeue ? Futex.Requeue(source, target, second) : WakeFutexForSyscall(engine, target, second));
-#endif
     }
 
     private int WakeFutexForSyscall(Engine engine, FutexKey key, int count,
@@ -298,7 +293,7 @@ public partial class SyscallManager
         bool isPrivate,
         uint bitsetMask, string opName, bool checkpointSupported, long? realtimeDeadline = null, long? monotonicDeadline = null)
     {
-#if FIBER_AARCH64_SMP && FIBER_RUST_FUTEX
+#if FIBER_AARCH64_SMP
         if (engine.StagedFutexWait is { } staged)
         {
             if (staged.Result)
@@ -586,86 +581,11 @@ public partial class SyscallManager
     private static bool TryApplyWakeOp(uint encodedWakeOp, uint oldValue, out uint newValue, out bool wakeSecond,
         out int error)
     {
-#if FIBER_RUST_FUTEX
         var result = NativeFutex.WakeOp(encodedWakeOp, oldValue, out newValue);
         wakeSecond = result > 0;
         error = result < 0 ? -(int)Errno.EINVAL : 0;
         return result >= 0;
-#else
-        newValue = oldValue;
-        wakeSecond = false;
-        error = 0;
-
-        var op = (int)((encodedWakeOp >> 28) & 0xF);
-        var cmp = (int)((encodedWakeOp >> 24) & 0xF);
-        var opArg = SignExtend12Bit((int)((encodedWakeOp >> 12) & 0xFFF));
-        var cmpArg = SignExtend12Bit((int)(encodedWakeOp & 0xFFF));
-
-        var shiftArg = (op & LinuxConstants.FUTEX_OP_OPARG_SHIFT) != 0;
-        var baseOp = op & ~LinuxConstants.FUTEX_OP_OPARG_SHIFT;
-        if (shiftArg)
-        {
-            if (opArg < 0 || opArg > 31)
-            {
-                error = -(int)Errno.EINVAL;
-                return false;
-            }
-
-            opArg = unchecked((int)(1u << opArg));
-        }
-
-        var oldSigned = unchecked((int)oldValue);
-        int newSigned;
-        switch (baseOp)
-        {
-            case LinuxConstants.FUTEX_OP_SET:
-                newSigned = opArg;
-                break;
-            case LinuxConstants.FUTEX_OP_ADD:
-                newSigned = oldSigned + opArg;
-                break;
-            case LinuxConstants.FUTEX_OP_OR:
-                newSigned = oldSigned | opArg;
-                break;
-            case LinuxConstants.FUTEX_OP_ANDN:
-                newSigned = oldSigned & ~opArg;
-                break;
-            case LinuxConstants.FUTEX_OP_XOR:
-                newSigned = oldSigned ^ opArg;
-                break;
-            default:
-                error = -(int)Errno.EINVAL;
-                return false;
-        }
-
-        newValue = unchecked((uint)newSigned);
-        wakeSecond = cmp switch
-        {
-            LinuxConstants.FUTEX_OP_CMP_EQ => oldSigned == cmpArg,
-            LinuxConstants.FUTEX_OP_CMP_NE => oldSigned != cmpArg,
-            LinuxConstants.FUTEX_OP_CMP_LT => oldSigned < cmpArg,
-            LinuxConstants.FUTEX_OP_CMP_LE => oldSigned <= cmpArg,
-            LinuxConstants.FUTEX_OP_CMP_GT => oldSigned > cmpArg,
-            LinuxConstants.FUTEX_OP_CMP_GE => oldSigned >= cmpArg,
-            _ => false
-        };
-
-        if (cmp is < LinuxConstants.FUTEX_OP_CMP_EQ or > LinuxConstants.FUTEX_OP_CMP_GE)
-        {
-            error = -(int)Errno.EINVAL;
-            return false;
-        }
-
-        return true;
-#endif
     }
-
-#if !FIBER_RUST_FUTEX
-    private static int SignExtend12Bit(int value)
-    {
-        return (value & 0x800) != 0 ? value | unchecked((int)0xFFFFF000) : value;
-    }
-#endif
 
     private static bool TryReadUserUInt32(Engine engine, ulong uaddr, out uint value)
     {

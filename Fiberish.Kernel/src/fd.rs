@@ -14,8 +14,8 @@ pub(crate) mod browser;
 
 // Membership and order are native; slots only identify host-owned roots.
 pub struct TaskTables {
-    entries: Vec<Option<(usize, usize)>>,
-    lookup: BTreeMap<usize, usize>,
+    entries: Vec<Option<(u64, usize)>>,
+    lookup: BTreeMap<u64, usize>,
     free: Vec<usize>,
     initial: bool,
 }
@@ -33,7 +33,7 @@ pub unsafe extern "C" fn fk_fd_tasks_drop(p: *mut TaskTables) {
     drop(Box::from_raw(p));
 }
 #[no_mangle]
-pub extern "C" fn fk_fd_tasks_lookup(p: &TaskTables, task: usize) -> i32 {
+pub extern "C" fn fk_fd_tasks_lookup(p: &TaskTables, task: u64) -> i32 {
     p.lookup.get(&task).map_or(-1, |&i| i as i32)
 }
 // -2 transfers the bootstrap reference, -1 retains the fallback; otherwise retain this slot.
@@ -51,7 +51,7 @@ pub extern "C" fn fk_fd_tasks_choose(p: &TaskTables) -> i32 {
 #[no_mangle]
 pub extern "C" fn fk_fd_tasks_insert(
     p: &mut TaskTables,
-    task: usize,
+    task: u64,
     table: usize,
     bootstrap: i32,
 ) -> i32 {
@@ -72,7 +72,7 @@ pub extern "C" fn fk_fd_tasks_insert(
     slot as i32
 }
 #[no_mangle]
-pub extern "C" fn fk_fd_tasks_replace(p: &mut TaskTables, task: usize, table: usize) -> i32 {
+pub extern "C" fn fk_fd_tasks_replace(p: &mut TaskTables, task: u64, table: usize) -> i32 {
     let slot = fk_fd_tasks_lookup(p, task);
     if slot >= 0 && table != 0 {
         p.entries[slot as usize] = Some((task, table));
@@ -82,7 +82,7 @@ pub extern "C" fn fk_fd_tasks_replace(p: &mut TaskTables, task: usize, table: us
     }
 }
 #[no_mangle]
-pub extern "C" fn fk_fd_tasks_remove(p: &mut TaskTables, task: usize) -> i32 {
+pub extern "C" fn fk_fd_tasks_remove(p: &mut TaskTables, task: u64) -> i32 {
     let slot = fk_fd_tasks_lookup(p, task);
     if slot >= 0 {
         p.entries[slot as usize] = None;
@@ -136,7 +136,7 @@ pub extern "C" fn fk_fd_tasks_unshare(table: &Table) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn fk_fd_tasks_checkpoint(
     p: &TaskTables,
-    tasks: *const usize,
+    tasks: *const u64,
     count: usize,
     current: usize,
     refs: i32,
@@ -617,13 +617,20 @@ mod tests {
         assert_eq!(fk_fd_tasks_choose(&p), -2);
         assert_eq!(fk_fd_tasks_insert(&mut p, 10, 100, 1), 0);
         assert_eq!(fk_fd_tasks_choose(&p), 0);
-        assert_eq!(fk_fd_tasks_insert(&mut p, 20, 100, 0), 1);
-        let tasks = [10usize, 20];
+        // Task keys retain their high bits even when table pointers are 32-bit.
+        let peer = (1u64 << 32) | 10;
+        assert_eq!(fk_fd_tasks_insert(&mut p, peer, 100, 0), 1);
+        let stale = [10, peer + (1 << 32)];
+        assert_eq!(
+            unsafe { fk_fd_tasks_checkpoint(&p, stale.as_ptr(), 2, 100, 2) },
+            0
+        );
+        let tasks = [10, peer];
         assert_eq!(
             unsafe { fk_fd_tasks_checkpoint(&p, tasks.as_ptr(), 2, 100, 2) },
             1
         );
-        assert_eq!(fk_fd_tasks_replace(&mut p, 20, 200), 1);
+        assert_eq!(fk_fd_tasks_replace(&mut p, peer, 200), 1);
         assert_eq!(
             unsafe { fk_fd_tasks_checkpoint(&p, tasks.as_ptr(), 2, 100, 2) },
             0

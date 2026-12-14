@@ -50,7 +50,7 @@ class KernelAbiTests(unittest.TestCase):
 
     def test_descriptor_bindings_keep_round_limits_and_handles_in_sync(self):
         cs = abi.descriptor_bindings(abi.exports())
-        shared, browser = cs.split('#if !FIBER_NATIVE_KERNEL')
+        shared, browser = cs.split('#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL')
         self.assertIn('fk_fd_dup(TableHandle @t', shared)
         self.assertIn('private static extern void fk_fd_drop(nint @t)', shared)
         self.assertNotIn('fk_fd_browser_', shared)

@@ -36,14 +36,8 @@ public partial class SyscallManager
 
     internal LinuxFile? PinBinderTransferFile(FiberTask task, int fd)
     {
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         var file = GetTaskFdTable(task).PinFile(fd);
         if (file == null) return null;
-#else
-        var file = GetFD(fd, task);
-        if (file == null) return null;
-        file.Get();
-#endif
         // Ordinary file descriptions are owned by their reference count. Binder fds are
         // process-bound and cannot be delivered to a peer through the Binder context.
         if (file.GetType() == typeof(LinuxFile) && !file.IsPathOnly && file.OpenedInode is not BinderDeviceInode)
@@ -67,15 +61,8 @@ public partial class SyscallManager
         {
             for (; reservations < files.Count; reservations++)
             {
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
                 var fd = table.Reserve(limit);
                 if (fd < 0) return fd;
-#else
-                var fd = 0;
-                while ((ulong)fd < limit && (table.Fds.ContainsKey(fd) || table.IsReserved(fd))) fd++;
-                if ((ulong)fd >= limit) return -(int)Errno.EMFILE;
-                table.Reserve(fd);
-#endif
                 fds[reservations] = fd;
             }
 
@@ -84,13 +71,7 @@ public partial class SyscallManager
             {
                 var file = files[i];
                 file.Get();
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
                 slotIdentities[i] = table.PublishReserved(fds[i], file, closeOnExec: true);
-#else
-                table.Fds.Add(fds[i], file);
-                table.CloseOnExec.Add(fds[i]);
-                slotIdentities[i] = table.BinderSlotIdentity(fds[i], file);
-#endif
             }
             if (Array.IndexOf(parcelOwned, true) >= 0)
                 releaseParcelFds = BinderParcelFdObligation.Create(table, owner, files, fds, parcelOwned, slotIdentities);

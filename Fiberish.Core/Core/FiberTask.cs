@@ -140,9 +140,13 @@ public partial class FiberTask
 
 #if FIBER_NATIVE_KERNEL
     internal NativeTask NativeState { get; }
+    internal ulong FileTableKey => (ulong)(nuint)NativeState.DangerousGetHandle();
     public int TID => NativeState[NativeProcess.Field.TID];
     public int PID => NativeState[NativeProcess.Field.PID];
 #else
+    // Guest TIDs can be recycled. Keep a stable, full-width key on Wasm32.
+    private static long _nextTableKey;
+    internal ulong FileTableKey { get; } = (ulong)Interlocked.Increment(ref _nextTableKey);
     public int TID { get; }
     public int PID { get; }
 #endif

@@ -404,7 +404,6 @@ public partial class SyscallManager
         var nofileLimit = GetNoFileLimit((task ?? CurrentTask)?.Process);
 
         var table = task == null ? CurrentFdTable : GetTaskFdTable(task);
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         var cloexec = closeOnExec ?? (linuxFile.Flags & FileFlags.O_CLOEXEC) != 0;
         int fd;
         try { fd = table.Allocate(linuxFile, minFd, nofileLimit, cloexec); }
@@ -414,33 +413,13 @@ public partial class SyscallManager
             throw;
         }
         if (fd < 0) linuxFile.Close();
-#else
-        var fd = minFd;
-        while (table.Fds.ContainsKey(fd) || table.IsReserved(fd)) fd++;
-        if ((ulong)fd >= nofileLimit)
-        {
-            linuxFile.Close();
-            return -(int)Errno.EMFILE;
-        }
-
-        table.Fds[fd] = linuxFile;
-        var cloexec = closeOnExec ?? (linuxFile.Flags & FileFlags.O_CLOEXEC) != 0;
-        if (cloexec)
-            table.CloseOnExec.Add(fd);
-        else
-            table.CloseOnExec.Remove(fd);
-#endif
         return fd;
     }
 
     private void InstallInitialFD(int fd, LinuxFile file)
     {
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         var retired = CurrentFdTable.Install(fd, file);
         if (retired != null) CloseOwnedFile(retired, CurrentProcess);
-#else
-        FDs[fd] = file;
-#endif
     }
 
     public int DupFD(LinuxFile linuxFile, int minFd = 0, bool closeOnExec = false)
@@ -448,33 +427,19 @@ public partial class SyscallManager
         if (minFd < 0 || (ulong)minFd >= GetNoFileLimit(CurrentProcess))
             return -(int)Errno.EINVAL;
 
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         if (!linuxFile.TryGet()) return -(int)Errno.EBADF;
-#else
-        linuxFile.Get();
-#endif
         return AllocFD(linuxFile, minFd, closeOnExec);
     }
 
     public int DupFD(int oldFd, int minFd = 0, bool closeOnExec = false)
     {
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         return CurrentFdTable.Duplicate(oldFd, minFd, GetNoFileLimit(CurrentProcess), closeOnExec);
-#else
-        var file = GetFD(oldFd);
-        if (file == null) return -(int)Errno.EBADF;
-        return DupFD(file, minFd, closeOnExec);
-#endif
     }
 
     public LinuxFile? GetFD(int fd, FiberTask? task = null)
     {
         var table = task == null ? CurrentFdTable : GetTaskFdTable(task);
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         return table.GetFile(fd);
-#else
-        return table.Fds.TryGetValue(fd, out var f) ? f : null;
-#endif
     }
 
     // Device ioctls that retain an SCM_RIGHTS/PRIME/sync-file reference
@@ -482,27 +447,14 @@ public partial class SyscallManager
     // recyclable descriptor number.
     internal LinuxFile? PinFD(int fd, FiberTask task)
     {
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         return GetTaskFdTable(task).PinFile(fd);
-#else
-        var file = GetFD(fd, task);
-        file?.Get();
-        return file;
-#endif
     }
 
     internal bool TryFreeMatchingFD(int fd, LinuxFile expected, FiberTask task)
     {
         var table = GetTaskFdTable(task);
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         var removed = table.Remove(fd, expected);
         if (removed == null) return false;
-#else
-        if (!table.Fds.TryGetValue(fd, out var removed) || !ReferenceEquals(removed, expected)) return false;
-        table.InvalidateBinderSlot(fd);
-        table.CloseOnExec.Remove(fd);
-        table.Fds.Remove(fd);
-#endif
         CloseOwnedFile(removed, task.Process);
         return true;
     }
@@ -515,57 +467,23 @@ public partial class SyscallManager
 
     public bool IsFdCloseOnExec(int fd)
     {
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         return CurrentFdTable.GetFlags(fd) == 1;
-#else
-        return FdCloseOnExecSet.Contains(fd);
-#endif
     }
 
     public void SetFdCloseOnExec(int fd, bool closeOnExec)
     {
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         CurrentFdTable.SetCloseOnExec(fd, closeOnExec);
-#else
-        if (!FDs.ContainsKey(fd)) return;
-        if (closeOnExec)
-            FdCloseOnExecSet.Add(fd);
-        else
-            FdCloseOnExecSet.Remove(fd);
-#endif
     }
 
     public IReadOnlyList<int> GetCloseOnExecFds()
     {
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         return CurrentFdTable.CloseOnExecDescriptors();
-#else
-        return FdCloseOnExecSet.ToList();
-#endif
     }
 
     internal void CloseExecDescriptors()
     {
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         var retired = CurrentFdTable.ChangeRange(0, uint.MaxValue, markCloseOnExec: false, onlyCloseOnExec: true);
         CloseOwnedFiles(retired, CurrentProcess);
-#else
-        var set = FdCloseOnExecSet;
-        if (set.Count == 0) return;
-        int[]? rented = null;
-        Span<int> fds = set.Count <= 64 ? stackalloc int[set.Count] :
-            (rented = ArrayPool<int>.Shared.Rent(set.Count)).AsSpan(0, set.Count);
-        try
-        {
-            var i = 0;
-            foreach (var fd in set) fds[i++] = fd;
-            foreach (var fd in fds) FreeFD(fd);
-        }
-        finally
-        {
-            if (rented != null) ArrayPool<int>.Shared.Return(rented);
-        }
-#endif
     }
 
     public void FreeFD(int fd)
@@ -592,14 +510,8 @@ public partial class SyscallManager
     public bool TryFreeFD(int fd, FiberTask? task = null)
     {
         var table = task == null ? CurrentFdTable : GetTaskFdTable(task);
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         var f = table.Remove(fd);
         if (f == null) return false;
-#else
-        table.CloseOnExec.Remove(fd);
-        if (!table.Fds.Remove(fd, out var f)) return false;
-        table.InvalidateBinderSlot(fd);
-#endif
         var ownerProcess = (task ?? CurrentTask)?.Process ?? CurrentProcess;
         CloseOwnedFile(f, ownerProcess);
         return true;
@@ -611,7 +523,6 @@ public partial class SyscallManager
         file.Close();
     }
 
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
     private static void CloseOwnedFiles(IEnumerable<LinuxFile> retired, Process? owner)
     {
         System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
@@ -622,19 +533,11 @@ public partial class SyscallManager
         }
         failure?.Throw();
     }
-#endif
 
     public void CloseAllFileDescriptors()
     {
         if (IsClosed) return;
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         CloseOwnedFiles(CurrentFdTable.Drain(), CurrentProcess);
-#else
-        var fds = FDs.Keys.ToList();
-        foreach (var fd in fds)
-            FreeFD(fd);
-        FdCloseOnExecSet.Clear();
-#endif
     }
 
     /// <summary>

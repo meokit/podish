@@ -36,17 +36,11 @@ public partial class SyscallManager
     private readonly MountNamespace _mountNamespace;
 
     private SharedFdTable _sharedFdTable;
-#if FIBER_NATIVE_KERNEL
     private readonly NativeTaskFdTables _taskFdTables = new();
-#else
-    private bool _ownsInitialFdTable = true;
-    private readonly Dictionary<FiberTask, SharedFdTable> _taskFdTables = [];
-#endif
 
     private SharedFdTable CurrentFdTable => CurrentTask is { Exited: false } task && !IsClosed &&
                                             task.Status != FiberTaskStatus.Terminated
         ? GetTaskFdTable(task)
-#if FIBER_NATIVE_KERNEL
         : FirstTaskFdTable();
     private SharedFdTable FirstTaskFdTable()
     {
@@ -56,9 +50,6 @@ public partial class SyscallManager
             return slot >= 0 ? _taskFdTables.At(slot).Table : _sharedFdTable;
         }
     }
-#else
-        : _taskFdTables.Values.FirstOrDefault() ?? _sharedFdTable;
-#endif
 
     private readonly SharedFsState _sharedFsState;
     private readonly SharedUnixSocketNamespace _sharedUnixSocketNamespace;
@@ -238,7 +229,6 @@ public partial class SyscallManager
     // PTY Manager for /dev/ptmx and /dev/pts/N
     public PtyManager PtyManager { get; } = null!;
 
-
     // Ambient engine for the currently executing synchronous syscall only.
     // Do not capture or depend on this across await/callback boundaries.
 #if FIBER_AARCH64_SMP
@@ -295,11 +285,7 @@ public partial class SyscallManager
     public SysVSemManager SysVSem { get; }
 
     // File Descriptors (Shared if CLONE_FILES)
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
     public IReadOnlyDictionary<int, LinuxFile> FDs => CurrentFdTable.Fds;
-#else
-    public Dictionary<int, LinuxFile> FDs => CurrentFdTable.Fds;
-#endif
 
     public FutexManager Futex { get; }
 
@@ -371,10 +357,6 @@ public partial class SyscallManager
         SigReturnAddr = sigReturnAddr;
         RtSigReturnAddr = rtSigReturnAddr;
     }
-
-#if !FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
-    private HashSet<int> FdCloseOnExecSet => CurrentFdTable.CloseOnExec;
-#endif
 
     public LoopbackNetNamespace GetOrCreatePrivateNetNamespace()
     {
@@ -1559,7 +1541,6 @@ public partial class SyscallManager
         return newSys;
     }
 
-
     internal static int MapSyscallExceptionToErrno(Exception ex)
     {
         return ex switch
@@ -1883,7 +1864,6 @@ public partial class SyscallManager
 
     private SharedFdTable GetTaskFdTable(FiberTask task)
     {
-#if FIBER_NATIVE_KERNEL
         lock (_taskFdTables.Gate)
         {
             var slot = _taskFdTables.Lookup(task);
@@ -1895,19 +1875,6 @@ public partial class SyscallManager
             catch { if (choice != -2) ReleaseFdTable(table, null); throw; }
             return table;
         }
-#else
-        if (_taskFdTables.TryGetValue(task, out var table)) return table;
-        if (_ownsInitialFdTable)
-        {
-            // Transfer the bootstrap/process-clone reference to the first task.
-            _ownsInitialFdTable = false;
-            table = _sharedFdTable;
-        }
-        else
-            table = (_taskFdTables.Values.FirstOrDefault() ?? _sharedFdTable).AddRef();
-        _taskFdTables.Add(task, table);
-        return table;
-#endif
     }
 
     internal void RegisterTaskFileDescriptors(FiberTask task)
@@ -1917,7 +1884,6 @@ public partial class SyscallManager
 
     internal void InheritTaskFileDescriptors(FiberTask parent, FiberTask child, bool shareFiles)
     {
-#if FIBER_NATIVE_KERNEL
         SharedFdTable? old = null;
         SharedFdTable? inherited = null;
         try
@@ -1938,43 +1904,24 @@ public partial class SyscallManager
         }
         finally { if (inherited != null) ReleaseFdTable(inherited, null); }
         if (old != null) ReleaseFdTable(old, child.Process);
-#else
-        var source = GetTaskFdTable(parent);
-        var inherited = shareFiles ? source.AddRef() : source.Copy();
-        if (_taskFdTables.Remove(child, out var old))
-            ReleaseFdTable(old, child.Process);
-        _taskFdTables[child] = inherited;
-#endif
     }
 
     internal void ReleaseTaskFileDescriptors(FiberTask task)
     {
-#if FIBER_NATIVE_KERNEL
         SharedFdTable? table;
         lock (_taskFdTables.Gate) table = _taskFdTables.Remove(task);
         if (table != null) ReleaseFdTable(table, task.Process);
-#else
-        if (_taskFdTables.Remove(task, out var table))
-            ReleaseFdTable(table, task.Process);
-#endif
     }
 
     private static void ReleaseFdTable(SharedFdTable table, Process? owner)
     {
         if (!table.ReleaseRef()) return;
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         CloseOwnedFiles(table.Drain(), owner);
-#else
-        foreach (var file in table.Fds.Values) CloseOwnedFile(file, owner);
-        table.Fds.Clear();
-        table.CloseOnExec.Clear();
-#endif
     }
 
     /// <summary>Detach only the calling task's descriptor table (not its siblings').</summary>
     public void UnshareFdTable(FiberTask? task = null)
     {
-#if FIBER_NATIVE_KERNEL
         SharedFdTable old;
         lock (_taskFdTables.Gate)
         {
@@ -1987,24 +1934,6 @@ public partial class SyscallManager
             old = table;
         }
         ReleaseFdTable(old, null);
-#else
-        task ??= CurrentTask;
-        if (task == null)
-        {
-            var old = _sharedFdTable;
-            if (!old.IsShared) return;
-            _sharedFdTable = old.Copy();
-            ReleaseFdTable(old, null);
-            return;
-        }
-
-        var oldTable = GetTaskFdTable(task);
-        if (!oldTable.IsShared) return;
-        _taskFdTables[task] = oldTable.Copy();
-        // Copying the table does not close any descriptor from the task's view.
-        // In particular it must not release that process's POSIX locks.
-        ReleaseFdTable(oldTable, null);
-#endif
     }
 
     public void Close()
@@ -2015,7 +1944,6 @@ public partial class SyscallManager
         if (CurrentSyscallEngine is not null)
             UnregisterEngine(CurrentSyscallEngine);
 
-#if FIBER_NATIVE_KERNEL
         List<(FiberTask Task, SharedFdTable Table)> retired = [];
         bool releaseInitial;
         lock (_taskFdTables.Gate)
@@ -2031,16 +1959,6 @@ public partial class SyscallManager
         }
         foreach (var (task, table) in retired) ReleaseFdTable(table, task.Process);
         if (releaseInitial) ReleaseFdTable(_sharedFdTable, null);
-#else
-        foreach (var (task, table) in _taskFdTables)
-            ReleaseFdTable(table, task.Process);
-        _taskFdTables.Clear();
-        if (_ownsInitialFdTable)
-        {
-            ReleaseFdTable(_sharedFdTable, null);
-            _ownsInitialFdTable = false;
-        }
-#endif
 
         // Release explicit container-owned mount pins (e.g. resolv.conf detached mount).
         ReleaseContainerPins();
@@ -2099,66 +2017,6 @@ public partial class SyscallManager
         public uint? Flags { get; init; }
         public Dentry? Root { get; init; }
     }
-
-#if !FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
-    internal sealed class SharedFdTable
-    {
-        private int _refCount = 1;
-        private HashSet<int>? _reserved;
-        private readonly Dictionary<int, object> _binderSlotIdentities = [];
-
-        public object? BinderSlotIdentity(int fd, LinuxFile file)
-        {
-            if (!Fds.TryGetValue(fd, out var current) || !ReferenceEquals(current, file)) return null;
-            if (!_binderSlotIdentities.TryGetValue(fd, out var identity))
-                _binderSlotIdentities.Add(fd, identity = new object());
-            return identity;
-        }
-        public void InvalidateBinderSlot(int fd) => _binderSlotIdentities.Remove(fd);
-        public LinuxFile? RemoveBinderSlot(int fd, LinuxFile file, object identity)
-        {
-            if (!_binderSlotIdentities.TryGetValue(fd, out var currentIdentity) || !ReferenceEquals(identity, currentIdentity) ||
-                !Fds.TryGetValue(fd, out var current) || !ReferenceEquals(current, file)) return null;
-            _binderSlotIdentities.Remove(fd); Fds.Remove(fd); CloseOnExec.Remove(fd); return current;
-        }
-
-        public bool IsReserved(int fd) => _reserved?.Contains(fd) == true;
-        public void Reserve(int fd) => (_reserved ??= []).Add(fd);
-        public void Unreserve(int fd) => _reserved?.Remove(fd);
-
-        public bool IsShared => Volatile.Read(ref _refCount) > 1;
-        public int CheckpointReferenceCount => Volatile.Read(ref _refCount);
-
-        public Dictionary<int, LinuxFile> Fds { get; } = [];
-        public HashSet<int> CloseOnExec { get; } = [];
-
-        public SharedFdTable AddRef()
-        {
-            Interlocked.Increment(ref _refCount);
-            return this;
-        }
-
-        public bool ReleaseRef()
-        {
-            return Interlocked.Decrement(ref _refCount) == 0;
-        }
-
-        public SharedFdTable Copy()
-        {
-            var copy = new SharedFdTable();
-            // Reserve before acquiring references: allocation failure must leave
-            // the old table and every file refcount unchanged.
-            copy.Fds.EnsureCapacity(Fds.Count);
-            copy.CloseOnExec.UnionWith(CloseOnExec);
-            foreach (var (fd, file) in Fds)
-            {
-                copy.Fds.Add(fd, file);
-                file.Get();
-            }
-            return copy;
-        }
-    }
-#endif
 
     private sealed class SharedUnixSocketNamespace
     {

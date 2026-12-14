@@ -167,7 +167,7 @@ def futex_bindings(functions):
              'Ticket': 'ulong', '&mut Ticket': 'out ulong', '*mut Ticket': 'ulong*',
              '&Table': 'NativeFutex', '*mut Table': 'nint', '&mut u32': 'out uint',
              '*mut Completion': 'Completion*'}
-    text = BANNER + ('#if FIBER_RUST_FUTEX\nusing System.Runtime.InteropServices;\n\nnamespace Fiberish.Core;\n\n'
+    text = BANNER + ('using System.Runtime.InteropServices;\n\nnamespace Fiberish.Core;\n\n'
                      'internal sealed unsafe partial class NativeFutex\n{\n')
     for record in ('Key', 'Request', 'Batch', 'Completion'):
         params = ', '.join(f'{types[ty]} {pascal(key) if key != "owner" else "OwnerId"}'
@@ -184,7 +184,7 @@ def futex_bindings(functions):
         params = ', '.join(f'{types[ty]} {"output" if arg == "out" else arg}' for arg, ty in args)
         text += (f'    [LibraryImport(NativeKernel.Library, EntryPoint = "{name}")]\n'
                  f'    {access} static partial {types[result]} {method}({params});\n')
-    return text + '}\n#endif\n'
+    return text + '}\n'
 
 
 def descriptor_bindings(functions):
@@ -193,13 +193,13 @@ def descriptor_bindings(functions):
              '&Table': 'TableHandle', '&mut Table': 'TableHandle', '*mut Table': 'nint',
              '&mut i32': 'out int', '*mut i32': 'int*', '*mut Binding': 'Binding*',
              '*mut BrowserBinding': 'BrowserBinding*'}
-    text = BANNER + ('#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL\nusing System.Runtime.InteropServices;\n'
+    text = BANNER + ('using System.Runtime.InteropServices;\n'
                      'using Fiberish.Core;\n\nnamespace Fiberish.Syscalls;\n\n'
                      'internal static unsafe partial class NativeDescriptors\n{\n')
     for browser, record, path in [(False, 'Binding', 'fd.rs'), (True, 'BrowserBinding', 'fd/browser.rs')]:
         source = (SRC / path).read_text(encoding='utf8')
         if browser:
-            text += '#if !FIBER_NATIVE_KERNEL\n'
+            text += '#if FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL\n'
             for constant, managed in [('MAX_GRANTS', 'BrowserGrantLimit'), ('MAX_COPIES', 'BrowserDuplicateLimit')]:
                 limit = re.search(r'^const ' + constant + r': usize = (\d+);', source, re.M)
                 if not limit or int(limit[1]) == 0:
@@ -220,7 +220,7 @@ def descriptor_bindings(functions):
                      f'    {access} static extern {types[result]} {name}({params});\n')
         if browser:
             text += '#endif\n'
-    return text + '}\n#endif\n'
+    return text + '}\n'
 
 
 def browser_declarations():

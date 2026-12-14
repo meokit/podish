@@ -1,4 +1,3 @@
-#if FIBER_RUST_FUTEX
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using Fiberish.Native;
@@ -230,4 +229,3 @@ public partial class FutexManager
 
     internal int GetWaiterCount(FutexKey key) => NativeFutex.Count(_table, NativeFutex.Key.Of(key));
 }
-#endif

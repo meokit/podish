@@ -13,24 +13,13 @@ public partial class SyscallManager
     private ValueTask<int> OpenNamedFifo(Dentry dentry, FileFlags flags, Mount mount, FiberTask task)
     {
         var table = GetTaskFdTable(task);
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         var fd = table.Reserve(task.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var limit)
             ? limit.Soft : ulong.MaxValue);
         if (fd < 0) return ValueTask.FromResult(fd);
-#else
-        var fd = 0;
-        while (table.Fds.ContainsKey(fd) || table.IsReserved(fd)) fd++;
-        if (task.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var limit) &&
-            (ulong)fd >= limit.Soft)
-            return ValueTask.FromResult(-(int)Errno.EMFILE);
-#endif
 
         var inode = dentry.Inode!;
         // Reserve without publishing a file: siblings must not fget/close an
         // incompletely opened FIFO, and concurrent opens cannot steal its fd.
-#if !FIBER_AARCH64_SMP && !FIBER_NATIVE_KERNEL
-        table.Reserve(fd);
-#endif
         table.AddRef();
         LinuxFile? file = null;
         var transferred = false;
@@ -82,7 +71,6 @@ public partial class SyscallManager
     private void PublishFifo(SharedFdTable table, LinuxFile file, int fd)
     {
         FifoOpenFaultForTesting?.Invoke(FifoOpenCheckpoint.BeforePublish);
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         table.PublishReserved(fd, file, (file.Flags & FileFlags.O_CLOEXEC) != 0);
         try { InotifyEvents.RaiseChild(file.Dentry, file.OpenedInode, LinuxConstants.IN_OPEN); }
         catch
@@ -90,20 +78,6 @@ public partial class SyscallManager
             table.Remove(fd);
             throw;
         }
-#else
-        try
-        {
-            if ((file.Flags & FileFlags.O_CLOEXEC) != 0) table.CloseOnExec.Add(fd);
-            table.Fds.Add(fd, file);
-            InotifyEvents.RaiseChild(file.Dentry, file.OpenedInode, LinuxConstants.IN_OPEN);
-        }
-        catch
-        {
-            table.CloseOnExec.Remove(fd);
-            table.Fds.Remove(fd);
-            throw;
-        }
-#endif
         file.SuppressCloseNotification = false;
     }
 

@@ -1,4 +1,3 @@
-#if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
 using System.Collections;
 using Fiberish.Core;
 using Fiberish.Native;
@@ -399,4 +398,3 @@ internal static unsafe partial class NativeDescriptors
         }
     }
 }
-#endif
