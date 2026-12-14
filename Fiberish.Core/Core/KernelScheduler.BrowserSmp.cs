@@ -1,4 +1,5 @@
 #if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
+using System.Runtime.ExceptionServices;
 using Fiberish.Cpu.Native;
 using Fiberish.Syscalls;
 
@@ -17,6 +18,7 @@ public partial class KernelScheduler
         private readonly bool _profile = Environment.GetEnvironmentVariable("PODISH_BROWSER_SMP_PROFILE") == "1";
         private readonly bool _direct = Environment.GetEnvironmentVariable("PODISH_BROWSER_RUST_SVC") != "0";
         private long _identities, _queries, _clocks, _fallbacks, _futexes, _parks, _wakes, _fdCalls;
+        private long _dups, _closes, _preads;
         private readonly NativeFutex?[] _borrowedTables;
         private readonly SyscallManager.SharedFdTable?[] _borrowedFds;
         private int _reportedJit, _reportedPeer;
@@ -93,23 +95,31 @@ public partial class KernelScheduler
                     table.DangerousAddRef(ref acquired);
                     _borrowedTables[i] = table;
                     work[i].Kernel.FutexTable = (ulong)(nuint)table.DangerousGetHandle();
-                    // No descriptor can be closed or replaced while any lane
-                    // observes this table. Only the per-slot flag is mutable.
+                    // Keep the base roots stable. Workers share temporary
+                    // duplicates until the last borrow publishes survivors.
                     var fds = _borrowedFds[i] = manager.BorrowBrowserFdTable(task);
-                    if (fds != null) work[i].Kernel.FdTable = (ulong)(nuint)fds.Identity;
+                    if (fds == null) continue;
+                    work[i].Kernel.FdTable = (ulong)(nuint)fds.Identity;
+                    work[i].Kernel.Nofile = SyscallManager.BrowserNoFileLimit(task);
                 }
                 if (AArch64Native.RunBrowserRound(_pool, work, count, instructions, 2000, execution.Stop) == 0)
                     throw new InvalidOperationException("Invalid Browser vCPU round.");
+                for (var i = 0; i < count; ++i)
+                    if (work[i].Kernel.FdHint >= 0)
+                        _borrowedFds[i]?.RememberBrowserFd(work[i].Kernel.FdHint);
             }
             finally
             {
+                ExceptionDispatchInfo? failure = null;
                 for (var i = count - 1; i >= 0; --i)
                 {
-                    _borrowedFds[i]?.ReleaseBrowserBorrow();
+                    try { _borrowedFds[i]?.ReleaseBrowserBorrow(); }
+                    catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
                     _borrowedFds[i] = null;
                     _borrowedTables[i]?.DangerousRelease();
                     _borrowedTables[i] = null;
                 }
+                failure?.Throw();
             }
 #if PODISH_BOOT_PROFILE
             _scheduler._browserBootProfile?.RecordPool(poolStart, new ReadOnlySpan<AArch64Native.BrowserSlice>(work, count));
@@ -128,6 +138,9 @@ public partial class KernelScheduler
                     _clocks += work[i].Kernel.Clocks;
                     _futexes += work[i].Kernel.Futexes;
                     _fdCalls += work[i].Kernel.FdCalls;
+                    _dups += work[i].Kernel.Dups;
+                    _closes += work[i].Kernel.Closes;
+                    _preads += work[i].Kernel.Preads;
                     if (work[i].Kernel.Ticket != 0) ++_parks;
                     _wakes += work[i].Kernel.Woken;
                     if (work[i].Service == 1) ++_fallbacks;
@@ -167,7 +180,8 @@ public partial class KernelScheduler
                 Console.WriteLine($"[browser-smp] repeated={_repeated} migrations={_migrations} " +
                                   $"compiles={_installs - _reuses - _localReuses} peer_reuses={_reuses} local_reuses={_localReuses} evictions={_evictions} solo_dispatches={_soloDispatches} " +
                                   $"rust_identity={_identities} rust_queries={_queries} rust_clocks={_clocks} svc_deferred={_fallbacks} " +
-                                  $"rust_futex={_futexes} rust_parks={_parks} rust_wakes={_wakes} rust_fd={_fdCalls}");
+                                  $"rust_futex={_futexes} rust_parks={_parks} rust_wakes={_wakes} rust_fd={_fdCalls} " +
+                                  $"rust_dups={_dups} rust_closes={_closes} rust_preads={_preads}");
             }
         }
     }

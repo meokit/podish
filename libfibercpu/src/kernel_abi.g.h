@@ -67,9 +67,14 @@ typedef struct BrowserKernel {
     uint32_t futexes;
     uint64_t fd_table;
     uint32_t fd_calls;
+    uint64_t nofile;
+    int32_t fd_hint;
+    uint32_t dups;
+    uint32_t closes;
+    uint32_t preads;
 } BrowserKernel;
 #ifdef __cplusplus
-static_assert(sizeof(BrowserKernel) == 168);
+static_assert(sizeof(BrowserKernel) == 192);
 static_assert(offsetof(BrowserKernel, enabled) == 0);
 static_assert(offsetof(BrowserKernel, tgid) == 4);
 static_assert(offsetof(BrowserKernel, ppid) == 8);
@@ -101,6 +106,11 @@ static_assert(offsetof(BrowserKernel, woken) == 144);
 static_assert(offsetof(BrowserKernel, futexes) == 148);
 static_assert(offsetof(BrowserKernel, fd_table) == 152);
 static_assert(offsetof(BrowserKernel, fd_calls) == 160);
+static_assert(offsetof(BrowserKernel, nofile) == 168);
+static_assert(offsetof(BrowserKernel, fd_hint) == 176);
+static_assert(offsetof(BrowserKernel, dups) == 180);
+static_assert(offsetof(BrowserKernel, closes) == 184);
+static_assert(offsetof(BrowserKernel, preads) == 188);
 #endif
 
 enum {

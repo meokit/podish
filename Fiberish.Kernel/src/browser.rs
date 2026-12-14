@@ -5,6 +5,7 @@ use crate::futex::Table;
 use crate::vcpu::{dispatch_futex, Round, FALLBACK, FUTEX, PARK, RETURN};
 
 mod clock;
+mod pread;
 mod user;
 
 #[repr(C)]
@@ -41,6 +42,11 @@ pub struct BrowserKernel {
     pub futexes: u32,
     pub fd_table: u64,
     pub fd_calls: u32,
+    pub nofile: u64,
+    pub fd_hint: i32,
+    pub dups: u32,
+    pub closes: u32,
+    pub preads: u32,
 }
 
 impl BrowserKernel {
@@ -59,25 +65,40 @@ impl BrowserKernel {
         }
     }
 
-    // Only fcntl's per-descriptor flags are independent of the host file
-    // and its driver. Like SysFcntl64, narrow fd and cmd to the low 32 bits.
-    unsafe fn descriptor_flags(&self, x: &[u64; 9]) -> Option<i32> {
+    // Like SysFcntl64, narrow fd, cmd and the minimum fd to their low 32 bits.
+    unsafe fn descriptor(&mut self, x: &[u64; 9]) -> Option<i32> {
+        const DUP: u32 = 23;
         const FCNTL: u32 = 25;
+        const CLOSE: u32 = 57;
+        const F_DUPFD: u32 = 0;
         const F_GETFD: u32 = 1;
         const F_SETFD: u32 = 2;
-        let cmd = x[1] as u32;
-        if x[8] as u32 != FCNTL || !matches!(cmd, F_GETFD | F_SETFD) {
+        const F_DUPFD_CLOEXEC: u32 = 1030;
+        let nr = x[8] as u32;
+        if !matches!(nr, DUP | FCNTL | CLOSE) {
             return None;
         }
         let ptr = usize::try_from(self.fd_table).ok()? as *const fd::Table;
         // SAFETY: the owner excludes structural changes until the join.
         let table = unsafe { ptr.as_ref()? };
-        let descriptor = x[0] as i32;
-        Some(if cmd == F_GETFD {
-            fd::fk_fd_flags(table, descriptor)
-        } else {
-            fd::fk_fd_set_flags(table, descriptor, (x[2] & 1) as i32)
-        })
+        let fd = x[0] as i32;
+        let cmd = x[1] as u32;
+        let (result, count) = match (nr, cmd) {
+            (FCNTL, F_GETFD | F_SETFD) => {
+                let set = (cmd == F_SETFD).then_some(x[2] & 1 != 0);
+                (table.browser_flags(fd, set), &mut self.fd_calls)
+            }
+            (DUP, _) | (FCNTL, F_DUPFD | F_DUPFD_CLOEXEC) => {
+                let min = if nr == DUP { 0 } else { x[2] as i32 };
+                let cloexec = nr == FCNTL && cmd == F_DUPFD_CLOEXEC;
+                let value = table.browser_dup(fd, min, self.nofile, cloexec, &mut self.fd_hint)?;
+                (value, &mut self.dups)
+            }
+            (CLOSE, _) => (table.browser_close(fd)?, &mut self.closes),
+            _ => return None,
+        };
+        *count = count.saturating_add(1);
+        Some(result)
     }
 }
 
@@ -160,9 +181,11 @@ unsafe fn enter(
     let value = if let Some(id) = context.identity(x[8] as u32) {
         context.identities = context.identities.saturating_add(1);
         i64::from(id)
-    } else if let Some(flags) = unsafe { context.descriptor_flags(x) } {
-        context.fd_calls = context.fd_calls.saturating_add(1);
-        i64::from(flags)
+    } else if let Some(value) = unsafe { context.descriptor(x) } {
+        i64::from(value)
+    } else if let Some(n) = unsafe { pread::dispatch(context, x, &mut guest) } {
+        context.preads = context.preads.saturating_add(1);
+        n
     } else if let Some(time) = clock::dispatch(context, x, &mut guest) {
         context.clocks = context.clocks.saturating_add(1);
         time
@@ -191,7 +214,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(BrowserKernel, writable_page), 88);
         assert_eq!(std::mem::offset_of!(BrowserKernel, futex_table), 96);
         assert_eq!(std::mem::offset_of!(BrowserKernel, fd_table), 152);
-        assert_eq!(std::mem::size_of::<BrowserKernel>(), 168);
+        assert_eq!(std::mem::offset_of!(BrowserKernel, nofile), 168);
+        assert_eq!(std::mem::offset_of!(BrowserKernel, fd_hint), 176);
+        assert_eq!(std::mem::size_of::<BrowserKernel>(), 192);
     }
 
     #[test]
@@ -246,6 +271,42 @@ mod tests {
         );
         assert_eq!((lane.last_pc, result as i64), (24, -9));
         assert_eq!((lane.fd_calls, lane.fallbacks), (6, 2));
+    }
+
+    #[test]
+    fn cold_dup_defers_then_lanes_can_duplicate_and_close_each_others_copies() {
+        let mut table = fd::Table::default();
+        let root = fd::fk_fd_install(&mut table, 7, 1, 0);
+        let lane = |table: &fd::Table| BrowserKernel {
+            enabled: 1,
+            nofile: 16,
+            fd_hint: -1,
+            fd_table: std::ptr::from_ref(table) as usize as u64,
+            ..Default::default()
+        };
+        let call = |lane: &mut BrowserKernel, nr, fd, cmd, arg| {
+            let x = [fd, cmd, arg, 0, 0, 0, 0, 0, nr];
+            let mut value = 99;
+            let action = unsafe { fk_browser_svc(lane, 44, &x, &mut value) };
+            (action, value as i64)
+        };
+        let mut cold = lane(&table);
+        assert_eq!(call(&mut cold, 23, 7, 0, 0), (FALLBACK, 99));
+        assert_eq!((cold.fd_hint, cold.dups, cold.last_pc), (7, 0, 0));
+        fd::browser::fk_fd_browser_grant(&mut table, root, 0, 0);
+        let mut a = lane(&table);
+        let mut b = lane(&table);
+        assert_eq!(call(&mut a, 23, 7, 1030, 8), (RETURN, 0));
+        assert_eq!(call(&mut b, 25, 0, 1, 0), (RETURN, 0));
+        assert_eq!(call(&mut b, 25, 0, 1030, 8), (RETURN, 8));
+        assert_eq!(call(&mut a, 25, 8, 1, 0), (RETURN, 1));
+        assert_eq!(call(&mut a, 25, 8, 0, 0x1_0000_0008), (RETURN, 9));
+        assert_eq!(call(&mut b, 25, 9, 1, 0), (RETURN, 0));
+        assert_eq!(call(&mut b, 57, 0, 0, 0), (RETURN, 0));
+        assert_eq!(call(&mut a, 57, 8, 0, 0), (RETURN, 0));
+        assert_eq!(call(&mut b, 57, 7, 0, 0), (FALLBACK, 99));
+        assert_eq!((a.dups, a.fd_calls, a.closes, a.fallbacks), (2, 1, 1, 0));
+        assert_eq!((b.dups, b.fd_calls, b.closes, b.fallbacks), (1, 2, 1, 1));
     }
 
     fn futex_lane(table: &Table) -> BrowserKernel {

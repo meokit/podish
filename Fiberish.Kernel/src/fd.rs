@@ -3,9 +3,13 @@
 //! SharedFdTable holds its gate across each mutation and matching root update.
 //! Readers take the same gate until they have acquired a pin (never during I/O).
 //! During a Browser round the owner holds that gate for all participating
-//! lanes. Only each slot's atomic CLOEXEC bit may change until they join.
+//! lanes. The base slots stay fixed except for atomic CLOEXEC bits. Duplicates
+//! made by workers become ordinary slots when their owner joins the round.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) mod browser;
 
 // Membership and order are native; slots only identify host-owned roots.
 pub struct TaskTables {
@@ -176,6 +180,8 @@ pub struct Table {
     free_roots: Vec<i32>,
     prefix: i32,
     refs: std::sync::atomic::AtomicI32,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    browser: browser::Overlay,
 }
 impl Default for Table {
     fn default() -> Self {
@@ -185,6 +191,8 @@ impl Default for Table {
             free_roots: Vec::new(),
             prefix: 0,
             refs: std::sync::atomic::AtomicI32::new(1),
+            #[cfg(any(test, target_arch = "wasm32"))]
+            browser: browser::Overlay::default(),
         }
     }
 }
@@ -200,15 +208,20 @@ impl Table {
     }
 
     fn find(&mut self, min: i32, limit: u64) -> i32 {
+        let fd = self.candidate(min, limit, |_| false);
+        if fd >= 0 && min <= self.prefix {
+            self.prefix = fd;
+        }
+        fd
+    }
+
+    fn candidate(&self, min: i32, limit: u64, occupied: impl Fn(i32) -> bool) -> i32 {
         if min < 0 {
             return EINVAL;
         }
         let mut fd = self.prefix.max(min);
         while (fd as u64) < limit {
-            if !self.slots.contains_key(&fd) && !self.reserved.contains(&fd) {
-                if min <= self.prefix {
-                    self.prefix = fd;
-                }
+            if !self.slots.contains_key(&fd) && !self.reserved.contains(&fd) && !occupied(fd) {
                 return fd;
             }
             let Some(next) = fd.checked_add(1) else { break };

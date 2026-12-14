@@ -125,12 +125,16 @@ public partial class SyscallManager
             }
         }
 
+        // SysClose flushes FUSE and CloseOwnedFile drops POSIX locks even for
+        // a non-final close. Subclasses can also work before the ref decrement.
+        private static bool CanCloseDuplicate(LinuxFile file) =>
+            file.GetType() == typeof(LinuxFile) && file.OpenedInode is { } inode &&
+            inode is not FuseInode && !inode.HasFileLockState;
+
         public bool TryCloseDuplicate(int fd)
         {
             var file = GetFile(fd);
-            // FUSE flush and POSIX lock cleanup require the owner close path.
-            if (file?.GetType() != typeof(LinuxFile) || file.OpenedInode is not { } inode ||
-                inode is FuseInode || inode.HasFileLockState) return false;
+            if (file == null || !CanCloseDuplicate(file)) return false;
 
             lock (_gate)
             {
@@ -394,6 +398,14 @@ internal static unsafe class NativeDescriptors
     }
 
     private const string Lib = NativeKernel.Library;
+
+#if !FIBER_NATIVE_KERNEL
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct BrowserBinding { internal int SourceRoot, TargetRoot; }
+
+    [DllImport(Lib)] internal static extern void fk_fd_browser_grant(TableHandle table, int root, ulong page, uint bytes);
+    [DllImport(Lib)] internal static extern int fk_fd_browser_finish(TableHandle table, BrowserBinding* output, int capacity);
+#endif
 
     [DllImport(Lib)] internal static extern nint fk_fd_new();
     [DllImport(Lib)] internal static extern int fk_fd_tasks_inherit_shared(TableHandle table, int share);

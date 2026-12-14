@@ -58,7 +58,12 @@ internal static unsafe partial class AArch64Native
         internal uint Futexes;
         internal ulong FdTable;
         internal uint FdCalls;
-        internal const int AbiSize = 168;
+        internal ulong Nofile;
+        internal int FdHint;
+        internal uint Dups;
+        internal uint Closes;
+        internal uint Preads;
+        internal const int AbiSize = 192;
     }
 }
 #endif

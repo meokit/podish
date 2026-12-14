@@ -323,6 +323,36 @@ public class ParallelFileSyscallTests
     }
 
     [Fact]
+    public void BrowserReadGrantPinsResidentMemfdAndRejectsMappedAliases()
+    {
+        using var env = CreateEnvironment();
+        var fd = OpenMemfd(env);
+        var file = env.Sm.GetFD(fd, env.Task)!;
+        Assert.False(SyscallManager.TryBorrowBrowserReadPage(file, out _, out _, out _));
+        const ulong input = 0x11000;
+        Assert.True(env.Engine.CopyToUser(input, "page"u8));
+        Assert.Equal(4, RunOwner(env.Task, 64, (ulong)fd, input, 4));
+        var resident = file.IoInode!.Mapping!.PeekVmPage(0)!.Value.HostPage;
+        var pins = resident.PinCount;
+        Assert.True(SyscallManager.TryBorrowBrowserReadPage(file, out var pin, out var page, out var bytes));
+        try
+        {
+            Assert.True(pin.SameSlot(resident));
+            Assert.Equal(pins + 1, resident.PinCount);
+            Assert.Equal((ulong)(nuint)resident.Ptr, page);
+            Assert.Equal(4u, bytes);
+        }
+        finally { pin.Unpin(); }
+        Assert.Equal(pins, resident.PinCount);
+
+        const ulong alias = 0x18000;
+        Assert.Equal((long)alias, RunOwner(env.Task, 222, alias, LinuxConstants.PageSize,
+            (ulong)Protection.Read, (ulong)(MapFlags.Shared | MapFlags.Fixed), (ulong)fd, 0));
+        Assert.False(SyscallManager.TryBorrowBrowserReadPage(file, out _, out _, out _));
+        Assert.Equal(pins, resident.PinCount);
+    }
+
+    [Fact]
     public void GrowSealedWriteAcrossGuestPagesDefersBeforeChangingFile()
     {
         using var env = CreateEnvironment();
@@ -482,6 +512,36 @@ public class ParallelFileSyscallTests
             SetRegisters(env.Engine, 79, descriptor, path, destination, flags);
             Assert.False(env.Sm.TryHandleParallelSyscall(env.Engine, env.Task));
             Assert.Equal(descriptor, env.Engine.ReadArmRegister(0));
+        }
+    }
+
+    [Fact]
+    public void DuplicateWithPerCloseCallbackMustReturnToOwner()
+    {
+        using var env = CreateEnvironment();
+        var file = new ObservedFile(env.Sm.RootMount!);
+        var table = new SyscallManager.SharedFdTable();
+        Assert.Equal(0, table.Allocate(file, 0, 2, false));
+        Assert.Equal(1, table.Duplicate(0, 0, 2, false));
+        Assert.False(table.TryCloseDuplicate(1));
+        Assert.Equal(0, file.CloseCalls);
+        Assert.Same(file, table.GetFile(1));
+        table.Remove(1)!.Close();
+        Assert.Equal(1, file.CloseCalls);
+        Assert.False(file.IsClosed);
+        table.Remove(0)!.Close();
+        Assert.Equal(2, file.CloseCalls);
+        Assert.True(file.IsClosed);
+    }
+
+    private sealed class ObservedFile(Mount mount) : LinuxFile(mount.Root, FileFlags.O_RDONLY, mount)
+    {
+        public int CloseCalls { get; private set; }
+
+        public override void Close()
+        {
+            ++CloseCalls;
+            base.Close();
         }
     }
 
