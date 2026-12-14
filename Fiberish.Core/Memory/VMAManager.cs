@@ -1212,12 +1212,16 @@ public partial class VMAManager
             if (status < 0) throw new OverflowException();
             if (status == 0) continue;
             if (vma.VmAnonVma != null) touchedVmAnonVmas.Add(vma.VmAnonVma);
-            if (plan.TailAction != 0 &&
-                (plan.TailAction == 1 || (vma.VmAnonVma?.PeekPage(plan.TailIndex) ?? IntPtr.Zero) == IntPtr.Zero) &&
-                ResolveCurrentFileMappingBacking(vma.FileMapping) is { } mappingInode &&
-                mappingInode.TryGetMappingPageRecord(plan.TailIndex, out var tailRecord) &&
-                tailRecord.BackingKind == FilePageBackingKind.HostMappedWindow)
-                ranges.Add(new NativeRange(plan.Tail, LinuxConstants.PageSize));
+            if (plan.TailAction != 0)
+            {
+                var privatePresent = plan.TailAction == 2 &&
+                    (vma.VmAnonVma?.PeekPage(plan.TailIndex) ?? IntPtr.Zero) != IntPtr.Zero;
+                var hostWindow = !privatePresent && ResolveCurrentFileMappingBacking(vma.FileMapping) is { } mappingInode &&
+                    mappingInode.TryGetMappingPageRecord(plan.TailIndex, out var tailRecord) &&
+                    tailRecord.BackingKind == FilePageBackingKind.HostMappedWindow;
+                if (NativeBackingPolicy.fk_area_truncate_tail(plan.TailAction, privatePresent ? 1 : 0, hostWindow ? 1 : 0) != 0)
+                    ranges.Add(new NativeRange(plan.Tail, LinuxConstants.PageSize));
+            }
             if (plan.Length != 0) ranges.Add(new NativeRange(plan.From, plan.Length));
 #else
             var validBytes = newSize > vma.Offset ? newSize - vma.Offset : 0;
@@ -2250,7 +2254,11 @@ public partial class VMAManager
 
         for (var i = startIndex; i < endIndexExclusive; i++)
         {
+#if FIBER_NATIVE_KERNEL
+            if (NativeBackingPolicy.fk_area_dontneed(_vmas[i].Range, addr, end, 0, out _) == -2)
+#else
             if ((_vmas[i].Flags & MapFlags.Locked) != 0)
+#endif
                 return -(int)Errno.EINVAL;
         }
 
@@ -2260,6 +2268,16 @@ public partial class VMAManager
         for (var i = startIndex; i < endIndexExclusive; i++)
         {
             var vma = _vmas[i];
+#if FIBER_NATIVE_KERNEL
+            var anonVma = vma.VmAnonVma;
+            var status = NativeBackingPolicy.fk_area_dontneed(vma.Range, addr, end, anonVma != null ? 1 : 0, out var plan);
+            if (status < 0) throw new OverflowException("Invalid MADV_DONTNEED page range.");
+            if (status == 0) continue;
+            if (plan.ResetCode != 0) resetCodeCacheRange = true;
+            if (plan.ReleasePrivate == 0) continue;
+            var startPageIndex = plan.First;
+            var endPageIndexExclusive = plan.After;
+#else
             var overlapStart = Math.Max(vma.Start, addr);
             var overlapEnd = Math.Min(vma.End, end);
             if (overlapStart >= overlapEnd)
@@ -2275,10 +2293,11 @@ public partial class VMAManager
             var (startPageIndex, endPageIndexExclusive) = GetObjectPageRange(vma, overlapStart, overlapEnd);
             if (startPageIndex >= endPageIndexExclusive)
                 continue;
+#endif
 
             for (var pageIndex = startPageIndex; pageIndex < endPageIndexExclusive; pageIndex++)
             {
-                var privatePagePtr = anonVma.PeekPage(pageIndex);
+                var privatePagePtr = anonVma!.PeekPage(pageIndex);
                 if (privatePagePtr == IntPtr.Zero)
                     continue;
 
@@ -2288,8 +2307,8 @@ public partial class VMAManager
                     tbCohHostPages.Add(sharedPagePtr);
             }
 
-            anonVma.AddRef();
-            (pendingObjectPageReleases ??= []).Add((anonVma, startPageIndex, endPageIndexExclusive));
+            anonVma!.AddRef();
+            (pendingObjectPageReleases ??= []).Add((anonVma!, startPageIndex, endPageIndexExclusive));
         }
 
         var nativeMappingsTornDown = false;

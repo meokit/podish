@@ -121,6 +121,72 @@ pub extern "C" fn fk_area_code_range(
     *length = right.abs_diff(left);
     1
 }
+#[repr(C)]
+#[derive(Default)]
+pub struct DontNeed {
+    first: u32,
+    after: u32,
+    reset_code: i32,
+    release_private: i32,
+}
+/// Plan the overlapping portion of one VMA. The caller validates the entire
+/// window before applying any host or backing effects.
+#[no_mangle]
+pub extern "C" fn fk_area_dontneed(
+    area: &Range,
+    start: u64,
+    end: u64,
+    has_anon: i32,
+    out: &mut DontNeed,
+) -> i32 {
+    if area.field(FLAGS) & LOCKED != 0 {
+        return -2;
+    }
+    let left = area.start().max(start);
+    let right = area.end().min(end);
+    if left >= right {
+        return 0;
+    }
+    let mut plan = DontNeed {
+        reset_code: i32::from(area.field(PERMS) & EXEC != 0),
+        ..Default::default()
+    };
+    if area.field(FLAGS) & PRIVATE != 0 && has_anon != 0 {
+        let first_page = left & !(PAGE - 1);
+        let Some(last_page) = right.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1)) else {
+            return -1;
+        };
+        let Some(first) = area
+            .field(PGOFF)
+            .checked_add((first_page - area.start()) / PAGE)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return -1;
+        };
+        let Some(after) = u32::try_from((last_page - first_page) / PAGE)
+            .ok()
+            .and_then(|n| first.checked_add(n))
+        else {
+            return -1;
+        };
+        plan.first = first;
+        plan.after = after;
+        plan.release_private = i32::from(first < after);
+    }
+    *out = plan;
+    1
+}
+/// A partial mapped-window tail must be invalidated unless a private COW page
+/// shadows it. Host code supplies whether that backing is actually present.
+#[no_mangle]
+pub extern "C" fn fk_area_truncate_tail(
+    action: i32,
+    private_present: i32,
+    host_window: i32,
+) -> i32 {
+    i32::from(host_window != 0 && (action == 1 || action == 2 && private_present == 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +200,41 @@ mod tests {
         assert_eq!(fk_mapping_ref(&m, 1), -1);
         assert_eq!(fk_mapping_ref(&m, -1), -1);
     }
+    #[test]
+    fn dontneed_plans_private_ranges_and_rejects_locked_areas() {
+        let area = Range::default();
+        fk_area_set_start(&area, 2 * PAGE);
+        fk_area_set_end(&area, 6 * PAGE);
+        fk_area_set(&area, PGOFF as u32, 3);
+        fk_area_set(&area, FLAGS as u32, PRIVATE);
+        fk_area_set(&area, PERMS as u32, READ | EXEC);
+        let mut plan = DontNeed::default();
+        assert_eq!(
+            fk_area_dontneed(&area, 2 * PAGE + 1, 4 * PAGE, 1, &mut plan),
+            1
+        );
+        assert_eq!(
+            (
+                plan.first,
+                plan.after,
+                plan.reset_code,
+                plan.release_private
+            ),
+            (3, 5, 1, 1)
+        );
+        assert_eq!(fk_area_dontneed(&area, 2 * PAGE, 4 * PAGE, 0, &mut plan), 1);
+        assert_eq!(plan.release_private, 0);
+        fk_area_set(&area, FLAGS as u32, PRIVATE | LOCKED);
+        assert_eq!(
+            fk_area_dontneed(&area, 2 * PAGE, 4 * PAGE, 1, &mut plan),
+            -2
+        );
+        assert_eq!(fk_area_truncate_tail(1, 0, 1), 1);
+        assert_eq!(fk_area_truncate_tail(2, 1, 1), 0);
+        assert_eq!(fk_area_truncate_tail(2, 0, 1), 1);
+        assert_eq!(fk_area_truncate_tail(2, 0, 0), 0);
+    }
+
     #[test]
     fn partial_tail_and_code_overlap_respect_backing_offset() {
         let area = Range::default();
