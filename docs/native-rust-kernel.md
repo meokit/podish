@@ -9,6 +9,9 @@ and the managed assembly together. A pre-migration netstack binary lacks those
 symbols. The Wasm32 archive links a limited subset of the same crate.
 See [Browser AArch64 syscall dispatch](browser-rust-syscalls.md) for the
 shared futex and FD tables, per-round borrows and direct SVC coverage.
+The [file-read completion policy](../Fiberish.Kernel/src/page_read.rs)
+also runs in both builds. Native validates the address-space generation.
+Browser uses a per-VMA generation to avoid retrying unrelated reads.
 
 See the [migration plan](native-rust-roadmap.md) for the scope and verification criteria.
 
@@ -380,11 +383,11 @@ The commands below include the C++ build for a fresh checkout.
 
 | Configuration | Passed | Skipped |
 | --- | ---: | ---: |
-| Rust debug and release, each | 237 | 0 |
-| Native Release | 3243 | 1 |
-| AArch64 SMP Debug | 3308 | 1 |
-| i386 SMP Release | 3228 | 1 |
-| AArch64 and i386 SMP Release | 3317 | 1 |
+| Rust debug and release, each | 240 | 0 |
+| Native Release | 3244 | 1 |
+| AArch64 SMP Debug | 3309 | 1 |
+| i386 SMP Release | 3229 | 1 |
+| AArch64 and i386 SMP Release | 3318 | 1 |
 | NativeAOT AArch64 guest suite per vCPU count (1, 2, 4) | 15 | 0 |
 
 The .NET suites use normal test parallelism. The single existing skip is

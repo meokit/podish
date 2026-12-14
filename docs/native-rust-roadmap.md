@@ -22,12 +22,15 @@ completion, VFS drivers and address-space changes.
 | 4 | Shared descriptor table and atomic per-slot CLOEXEC updates | The owner protects the base table and driver references |
 | 5 | Round-local dup, F_DUPFD, F_DUPFD_CLOEXEC, close of temporary copies and bounded pread64 on resident memfds | The owner publishes surviving copies, unpins buffers and handles base descriptors, mapped files, writes and driver callbacks |
 | 6 | Cross-round non-final close, same-round FD reuse and reads within the first four resident memfd pages | Only a live original description can authorize closing a published copy. Guest output must fit one pre-granted stack page |
+| 7 | [Per-syscall service profile](browser-rust-syscalls.md#按系统调用定位停轮) counts direct calls, classifies deferred calls and measures owner work | Joined round time includes reconciliation. Driver counts cover file read/write and ioctl dispatch |
+| 8 | Shared Rust file-read completion policy, Browser VMA generations, stale fault and memfd invalidation regressions | Worker grants still end at the join. Async I/O, mappings, invalidation and final close stay on the owner |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
-the current branch with a separate build of `main`. Short service requests
-no longer trigger a period of single-task scheduling. Next, measure why services
-are deferred and how long they occupy the owner. Extend buffer access after
-validating invalidation, async completion, cancellation and final close.
+the current branch with a separate build of `main`. Keep service profiling off
+for timings. Before granting a second output page, prove that both destination
+translations and all writable aliases remain valid until a single commit.
+Continue testing cancellation, final close and signal restart. Use the
+per-syscall profile to select further parallel operations for real workloads.
 
 ## Delivery sequence
 

@@ -60,6 +60,45 @@ AArch64 SMP 发布包通过 39 个共享内存模块检查，AArch64 和 i386 �
 
 [rust_dup.py](../tests/browser/smp/rust_dup.py) 用 8 个线程同时保留 520 个副本，检查容量回退、跨线程访问、部分读取、EOF、fork、源号码复用和文件偏移。[rust_fd_lifetime.py](../tests/browser/smp/rust_fd_lifetime.py) 用 7 个线程在复制与关闭之间执行 `lseek`，强制经过调度线程，随后复用相同号码，检查 CLOEXEC、替换原始描述符后的旧文件内容、跨页读取、短读、EOF 和第五页回退。1、2、4 vCPU 的校验和应为 `4154f483`。2、4 vCPU 还检查 `rust_cross_closes` 和 `rust_page_reads`。
 
+## 按系统调用定位停轮
+
+AArch64 SMP 包用 `?vcpus=4&svcProfile=1` 开启统计，也能指定 1 核记录独占执行。默认关闭。每个 Worker 只更新本通道按号分配的计数器，调度线程在所有通道汇合后处理回退。会话结束时，控制台按 AArch64 Linux 系统调用号和原因输出 `[browser-svc]`。超过 511 的调用号合并到 -1。统计不保留参数、文件内容或 guest 指针。
+
+| 原因 | 计数范围 |
+| --- | --- |
+| `direct` | Rust 已处理，含 futex 停放和唤醒交接 |
+| `solo` | 调度线程直接进入系统调用，含单核、无并行同伴及跟踪场景 |
+| `filtered` / `ineligible` | 并行轮次有 seccomp 过滤器，或其他条件阻止直接分发。前者包含过滤器放行的调用 |
+| `output` / `source` | 输出不在授权页或无法一次写入，或者 memfd 源文件或源页未获授权 |
+| `descriptor` / `futex` | 文件描述符操作或 futex 操作需要调度线程处理 |
+| `unsupported` / `other` | 已接入的操作不支持这组参数，或者该调用号尚未接入 |
+
+- `calls` 为调用次数。`owner_us` 累计从读取系统调用号后到同步处理返回的时间，包含派发开销，排除挂起后等待 I/O 的时间。`pending` 统计返回时仍有挂起操作的次数。`driver` 仅统计进入文件 ReadV、写入准备或 WriteV、ioctl 调度的调用，每次最多计一次。`direct` 行只记录调用次数，其他字段为零。
+- `join_us` 累计从并行轮次汇合到各个回退调用开始处理的等待时间。同一轮多个任务的等待可能重叠。`[browser-svc-rounds]` 的 `joined_us` 每轮只计一次，从含回退的轮次汇合到处理完该轮，包括文件表结算和任务收尾。`unserved` 记录已交回但未进入处理器的调用，例如同伴先退出了整个进程。`stale_faults` 记录因重新规划的读取与原请求不符而丢弃的缺页回复。
+- [校验 guest](../tests/browser/smp/rust_service_profile.c) 用 8 个线程核对 258 次 lseek、512 次 pread64 和 513 次 getuid。安装 seccomp 之后的 256 次 getuid 均须返回 EPERM。脚本交叉核对独立的通道计数。也可指定自带入口的静态 AArch64 ELF，脚本按 `owner_us` 降序输出 JSON。
+
+```sh
+python3 -B tests/browser/smp/rust_service_profile.py "$OUT/wwwroot"
+zig cc -target aarch64-linux-musl -O3 -static -pthread -s -o "$OUT/guest" tests/browser/smp/rust_fd_lifetime.c
+python3 -B tests/browser/smp/rust_service_profile.py "$OUT/wwwroot" --guest "$OUT/guest" --vcpus 4
+```
+
+一次 Chrome 158 四核校验中，512 次 pread64 均进入文件驱动。257 次未获得源页，255 次未获得输出页。过滤前 256 次并行 getuid 全部由 Rust 处理，过滤后 256 次全部交回调度线程。该用例刻意制造回退，只用于核对归因和数据完整性。
+
+## 异步文件缺页与授权失效
+
+[读取完成策略](../Fiberish.Kernel/src/page_read.rs)同时处理预读、填充映射和可重启缺页。Browser 为实际读取的 VMA 分配 64 位代次。更改权限、拆分或重新绑定映射会使旧代次失效。调度线程在安装前重新检查任务、地址空间、文件映射、偏移、inode 版本和代次。即使权限已改回原值，旧结果也不能安装为新页或触发新映射的错误。
+
+[冷文件测试](../tests/browser/cold_file_io.py)在首次读取挂起时让同一地址空间的另一任务撤销并恢复权限。分别返回成功和 HTTP 503，均应丢弃一个旧回复。503 用例还必须重新读取一次并得到正确内容。更改同一文件另一处映射的权限应保留原请求。memfd 生命周期测试另覆盖别名写入、解除映射、截断、扩展空洞和重填后的读取。
+
+```sh
+for n in 1 2 4; do
+  python3 -B tests/browser/cold_file_io.py "$OUT/wwwroot" --arch aarch64 --vcpus "$n" --check-pager --chromium "$CHROME"
+done
+```
+
+将 `CHROME` 设为 Chrome 可执行文件路径。使用 Playwright 安装的 Chromium 时可去掉 `--chromium "$CHROME"`。
+
 ## Chrome 对照
 
 只和 `main` 对比。按[构建步骤](browser-smp.md#复现)设置 `TC`、`NetstackRustToolchain` 和当前分支的 `OUT`。从本地 `main` 建立独立工作树，使用相同工具链和配置发布。脚本要求两个不同的发布目录。每种负载只编译一次 guest ELF，交替运行两份发布包，校验结果并输出 Chrome 版本、ELF SHA-256、每次耗时和中位数比值。
@@ -74,22 +113,22 @@ python3 -B tests/browser/smp/rust_svc_bench.py "$OUT/wwwroot" --main "$BASE/main
 git worktree remove "$BASE/src"
 ```
 
-2026-12-14，Apple M5 Max，Chrome 158.0.8127.108，AArch64 SMP Release。基线为 `main` 的 `65a5aaa2`，重构分支为 `0f0ee47e`。四个 pthread 各执行 5,000 次循环。下表为三次 guest 计时的中位数，关闭调度计数，不含浏览器启动。
+2026-12-14，Apple M5 Max，Chrome 158.0.8127.108，AArch64 SMP Release。基线为 `main` 的 `65a5aaa2`，重构分支为 `aa0c3aab`。四个 pthread 各执行 5,000 次循环。下表为三次 guest 计时的中位数，关闭调度和系统调用统计，不含浏览器启动。
 
 | 负载 | vCPU | main (ms) | 重构分支 (ms) | main 耗时 / 分支耗时 |
 | --- | ---: | ---: | ---: | ---: |
-| 身份查询 | 2 | 25.415 | 11.795 | 2.155× |
-| 身份查询 | 4 | 26.295 | 11.500 | 2.287× |
-| 时钟 | 2 | 46.730 | 17.790 | 2.627× |
-| 时钟 | 4 | 48.910 | 14.465 | 3.381× |
-| 复制、定位读取和关闭 | 2 | 130.855 | 24.395 | 5.364× |
-| 复制、定位读取和关闭 | 4 | 130.700 | 27.675 | 4.723× |
+| 身份查询 | 2 | 26.175 | 12.060 | 2.170× |
+| 身份查询 | 4 | 25.290 | 11.015 | 2.296× |
+| 时钟 | 2 | 47.665 | 19.280 | 2.472× |
+| 时钟 | 4 | 50.060 | 14.245 | 3.514× |
+| 复制、定位读取和关闭 | 2 | 131.185 | 24.540 | 5.346× |
+| 复制、定位读取和关闭 | 4 | 130.425 | 23.820 | 5.475× |
 
 样本只反映两个版本在这些循环上的整体差异。无法单独估算调度策略、某个 syscall 或 GC 的贡献，也不能据此推断 Android 整机性能。
 
 ## 接下来
 
-1. 先按 guest 的实际调用频率和停轮时间记录回退原因，区分独占执行、seccomp、输出页和驱动请求。
-2. 扩大用户缓冲区和文件读取范围前，补齐并行失效和异步完成时的代次检查。最后一次关闭和驱动调用保留在调度线程。
+1. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
+2. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 3. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。
-4. 推进 Rust 地址空间、页固定和失效协议，再扩大用户缓冲区和文件映射的直接访问范围。具体文件系统和设备继续通过驱动请求处理。
+4. 推进 Rust 地址空间、页固定和失效协议，再扩大文件映射的直接访问范围。具体文件系统和设备继续通过驱动请求处理。
