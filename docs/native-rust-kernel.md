@@ -49,7 +49,7 @@ See the [migration plan](native-rust-roadmap.md) for the scope and verification 
 | [dcache](../Fiberish.Kernel/src/dcache.rs), [inode](../Fiberish.Kernel/src/inode.rs) | Byte keys, IDs, hash state, LRU, aliases, binding reservations, rename and mount exclusion, typed references, writable opens, mapped address spaces and eviction decisions | Driver inode numbers, directory gates, object roots, notifications and tracing |
 | [directory](../Fiberish.Kernel/src/directory.rs) | Directory record layout, creation reservations and exchange steps | Guest buffers, cancellation hooks and filesystem operations |
 | [path_bytes](../Fiberish.Kernel/src/path_bytes.rs), [path](../Fiberish.Kernel/src/path.rs), [namei](../Fiberish.Kernel/src/namei.rs), [dac](../Fiberish.Kernel/src/dac.rs) | Component walk, link expansion, mount traversal, dirfd, creation, link, rename, unlink, timestamps, file allocation and permission checks | Driver lookup, mutation, credentials and delivery of walk results |
-| [fd](../Fiberish.Kernel/src/fd.rs), [file](../Fiberish.Kernel/src/file.rs), [notifier](../Fiberish.Kernel/src/notifier.rs) | Task to table membership, descriptor allocation and replacement, CLOEXEC, fork, range close, file references, flags, seek, position arbitration, transfer lengths, leases and last-close notification barriers | Binder identity, async I/O, final driver close and signal delivery |
+| [fd](../Fiberish.Kernel/src/fd.rs), [file](../Fiberish.Kernel/src/file.rs), [io_commit](../Fiberish.Kernel/src/io_commit.rs), [notifier](../Fiberish.Kernel/src/notifier.rs) | Task to table membership, descriptor allocation and replacement, CLOEXEC, fork, range close, file references, flags, seek, position arbitration, transfer lengths, leases and last-close notification barriers | Binder identity, async I/O, final driver close and signal delivery |
 | [restore_mm](../Fiberish.Kernel/src/restore_mm.rs), [restore_vfs](../Fiberish.Kernel/src/restore_vfs.rs) | Capture IDs, anonymous roots, private page deduplication, snapshot budgets, reconstruction order, page and open description identities | Serialization, rebuilding driver objects and replaying page data |
 | [file_lock](../Fiberish.Kernel/src/file_lock.rs) | POSIX and OFD range conflicts, split/merge, flock and cross-inode wait graph | Owner references and wake callbacks |
 | [pipe](../Fiberish.Kernel/src/pipe.rs) | Ring storage, FIFO endpoint generations, capacity, per-user page charges, async subscribers, packets, splice reservations and readiness | Buffer transfers, reader roots and wait delivery |
@@ -254,12 +254,18 @@ are independent of the mapping generation.
   index and the managed root slots under the same gate. A snapshot checks
   the active table identity and the number of task references. The table
   gate serializes reference operations with descriptor mutation.
-* File I/O acquires the open description while the descriptor table is
-  protected. Checkpointable reads transfer that reference to the pending
-  operation. Reusing the numerical FD cannot redirect a completion. Rust
-  arbitrates shared offsets and commits only the transferred length. A pipe
-  reservation keeps a pending splice from exposing its source to another
-  reader. Cancellation makes the bytes available again. Each ring holds its
+* Both targets pin the open description under the table gate before reading
+  the guest vector or resolving data pages. A checkpointable scalar read
+  gives its wait a separate pin so a failed park continues on the original
+  description. Restore transfers a validated pin to the new wait. Reusing
+  the numerical FD cannot redirect a completion.
+* The shared Rust position token covers a synchronous commit. A suspended
+  reader resolves guest memory again before publication. A new offset or
+  append EOF after a partial transfer ends the contiguous prefix. Positioned
+  calls leave the shared offset unchanged. Browser AArch64 workers borrow
+  the same open description for [direct memfd reads](browser-rust-syscalls.md#共享文件偏移和向量读写).
+* A pipe reservation keeps a pending splice from exposing its source to
+  another reader. Cancellation makes the bytes available again. Each ring holds its
   charge against a per-scheduler user budget. Resize rolls back a failed
   reservation and final close releases the charge once.
 * Namespace ownership, the implicit lifetime of an unpublished mount, and

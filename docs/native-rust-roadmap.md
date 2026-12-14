@@ -8,7 +8,8 @@ object lifetimes. JavaScript supplies browser platform APIs. The C++
 execution engine, JIT and low-level MMU primitives remain consumers of kernel
 decisions. Every Browser build shares the Rust futex, descriptor and
 task-to-table registries, name lookup, directory caches, inode lifecycle,
-mount topology, inode page indices and shmem storage with Native. [Browser AArch64 SMP](browser-rust-syscalls.md)
+mount topology, inode page indices, shmem storage and open file descriptions
+with Native. [Browser AArch64 SMP](browser-rust-syscalls.md)
 dispatches eligible SVCs on the Worker whenever a parallel round runs.
 The managed scheduler still owns Browser admission, task registration,
 completion, VFS drivers and address-space changes.
@@ -29,6 +30,7 @@ completion, VFS drivers and address-space changes.
 | 9 | [Queued OPFS cold reads](browser-rust-syscalls.md#silkfs-外置文件异步读取) for external SilkFS payloads, including file-backed faults, with Rust tickets and scheduler wakeups | The scheduler owner submits reads and publishes pages. SQLite metadata, opens, writes and flushes still run synchronously from its perspective |
 | 10 | [Shared VFS](browser-rust-syscalls.md#共享路径解析与挂载) on wasm32 covers raw path bytes, symlink traversal, namei policy, directory records, dentry cache, inode references, aliases, superblocks and mounts | The Browser scheduler owner runs the walk, invokes drivers, checks permissions and publishes managed objects. Worker lanes still join for pathname operations |
 | 11 | [Shared tmpfs and memfd](browser-rust-syscalls.md#tmpfs-与-memfd) use a Rust inode length, growth reservation, seal set, mount budget and sparse page transfers. Both targets share the Rust page index, shrink and writeback plans | The owner coordinates append, acquires pages and publishes dirty and mapping effects. Direct Worker access retains the existing bounded memfd read grants |
+| 12 | [Shared file offsets](browser-rust-syscalls.md#共享文件偏移和向量读写) and Rust I/O completion for scalar and vector transfers. AArch64 Workers also handle bounded resident memfd read through dup aliases | The owner handles vectors, writes, lseek, missing grants, busy offsets, faults and driver effects |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
 the current branch with a separate build of `main`. Keep service profiling off
@@ -65,11 +67,10 @@ completion separate from task scheduling so backends can share the contract.
 Measure direct hits, deferred calls and owner time with service profiling.
 Use only a separate build of `main` for performance comparisons.
 
-Batch 12 can reuse the shared page index. Move Browser open-file offsets
-and read/write completion into the same Rust operations as Native. Start
-with shared offsets after dup, short vector transfers and independent
-appenders. Keep the current Worker grants until the source page, destination
-translation and writable aliases are protected through publication.
+Batch 13 targets LayerFS immutable OCI reads. Reuse the shared page index
+and open description. Coalesce requests for the same immutable range while
+keeping cancellation and completion per reader. Test a delayed HTTP reply,
+one cancelled waiter and stale data after the file or mapping changes.
 
 ## Native delivery sequence
 

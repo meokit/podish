@@ -2,7 +2,7 @@
 
 Linux 页面用 `?vcpus=4&smpProfile=1` 启动。AArch64 并行轮次中的 Worker 对满足条件的系统调用直接进入 Rust。只要具备并行条件，调度器每轮都安排可运行的同伴，不再按短服务次数暂停并行。单核、独占时间片和 i386 仍由调度线程执行系统调用。
 
-Native 和 Browser 的所有构建共用 Rust 的 futex 队列、文件描述符表和任务到文件表的关联。C# 保活任务和打开文件。任务键为 64 位，Native 用任务句柄，Wasm32 用独立递增的编号，避免复用 guest TID 时误认旧任务。
+Native 和 Browser 的所有构建共用 Rust 的 futex 队列、文件描述符表、打开文件的引用与偏移，以及任务到文件表的关联。C# 保活任务和打开文件。任务键为 64 位，Native 用任务句柄，Wasm32 用独立递增的编号，避免复用 guest TID 时误认旧任务。
 
 ## 每轮执行
 
@@ -24,21 +24,22 @@ Native 和 Browser 的所有构建共用 Rust 的 futex 队列、文件描述符
 | `rust_fd` | fcntl 的 F_GETFD 和 F_SETFD | [同一张 FD 表](../Fiberish.Kernel/src/fd.rs)上的原子 CLOEXEC 位，也能访问本轮副本 |
 | `rust_dups` | dup、fcntl 的 F_DUPFD 和 F_DUPFD_CLOEXEC | 统计直接处理的调用，包含直接返回错误的调用 |
 | `rust_closes` | close | 本轮副本，以及仍有原始描述符的已发布副本。后者另计入 `rust_cross_closes` |
-| `rust_preads` | pread64 | 从 memfd 前四页读取至多 4096 字节，保留文件偏移。读取涉及第二页或之后的非空结果另计入 `rust_page_reads` |
+| `rust_reads` | read | 在已授权的 memfd 前四页内读取至多 4096 字节。成功复制后推进共享偏移 |
+| `rust_preads` | pread64 | 同样的来源和长度限制。使用指定偏移，保留共享偏移 |
 
 输出限于本轮开始时授权的一个栈页。C# 检查宿主页及可执行别名，[CPU](../libfibercpu/src/browser_smp.cpp)在实际访问时检查映射和权限，沿用访存锁及脏页处理。跨页、写时复制、缺页和需要失效翻译块的访问交回调度线程。futex 比较只读取自然对齐且已映射的字。等待前后用唤醒代次检查竞争。
 
-线程池销毁时输出计数。`rust_parks` 是交给调度线程的等待数，`rust_wakes` 是需要调度线程交付的唤醒人数，`svc_deferred` 是交回调度线程执行的 SVC 数。独占执行没有计入这些计数，不能据此推算应用的系统调用覆盖率。
+线程池销毁时输出计数。两种读取涉及第二页或之后的非空结果另计入 `rust_page_reads`。`rust_parks` 是交给调度线程的等待数，`rust_wakes` 是需要调度线程交付的唤醒人数，`svc_deferred` 是交回调度线程执行的 SVC 数。独占执行没有计入这些计数，不能据此推算应用的系统调用覆盖率。
 
 ## 文件描述符和页的借用
 
-某个源 fd 首次需要复制或定位读取时，Worker 记录该号码并交回调度线程。每张表分别记住最近 8 个未命中的源号码和 8 个跨轮存活的副本号码，交替选取，每轮最多授权 8 个。每轮开始时[重新查表](../Fiberish.Core/Syscalls/SyscallManager.FileDescriptors.cs)，核实文件身份、关闭语义和页面状态。仅保留号码，关闭复用后会按新文件重新判断。FUSE、带文件锁的文件和自定义关闭回调的类型不能直接复制。
+某个源 fd 首次需要复制或读取时，Worker 记录该号码并交回调度线程。每张表分别记住最近 8 个未命中的源号码和 8 个跨轮存活的副本号码，交替选取，每轮最多授权 8 个。每轮开始时[重新查表](../Fiberish.Core/Syscalls/SyscallManager.FileDescriptors.cs)，核实文件身份、关闭语义和页面状态。仅保留号码，关闭复用后会按新文件重新判断。FUSE、带文件锁的文件和自定义关闭回调的类型不能直接复制。
 
 [本轮副本](../Fiberish.Kernel/src/fd/browser.rs)在同一张表的各个 Worker 之间可见，按最低可用号码分配，避开预留槽位并遵守当前进程的 RLIMIT_NOFILE。传递复制始终指向基础表中仍打开的源文件。本轮内最多同时持有 64 个临时副本。超出时回到调度线程，不限制 guest 能打开的总数。在同轮关闭的副本无需调用 C#。所有通道退出后，存活副本各取得一个独立文件引用，并保留各自的 CLOEXEC 标志。
 
 关闭已发布的副本前，C# 验证原始描述符和副本仍引用同一个 `LinuxFile`，Rust 确认原始描述符本身不是副本，本轮无法直接关闭。关闭后各通道立即看见空号，`dup` 可以当轮复用。旧文件的引用和页仍保留到所有通道返回。结算前 Rust 将尚存的副本关联到可保留的原始描述符，C# 先释放已关闭的副本引用，再为新绑定取得引用。原始号码被换成其他文件、存在文件锁或需要最后一次关闭时交回调度线程。
 
-[定位读取](../Fiberish.Kernel/src/browser/pread.rs)要求普通、可读、无映射、无 inotify 监听的 memfd，大小为 1 到 2,147,483,647 字节。[调度线程](../Fiberish.Core/Syscalls/SyscallManager.BrowserRead.cs)每轮重新检查并固定文件前四页中无写别名的驻留页。Rust 按 EOF 截短，跨源页时先确认两段都可读，拼接后只向 guest 提交一次。缺页、空洞、需要第五页、输出跨页、普通文件和写操作交回调度线程。所有映射和文件内容变化仍由调度线程执行，页地址不会沿用到下一轮。
+[Worker 读取](../Fiberish.Kernel/src/browser/pread.rs)要求普通、可读、无映射、无 inotify 监听的 memfd，大小为 1 到 2,147,483,647 字节。[调度线程](../Fiberish.Core/Syscalls/SyscallManager.BrowserRead.cs)每轮重新检查并固定文件前四页中无写别名的驻留页。Rust 按 EOF 截短，跨源页时先确认两段都可读，拼接后只向 guest 提交一次。缺页、空洞、需要第五页、输出跨页、普通文件和写操作交回调度线程。所有映射和文件内容变化仍由调度线程执行，页地址不会沿用到下一轮。
 
 ## 胶水层和验证
 
@@ -149,6 +150,14 @@ python3 -B tests/browser/vfs_path.py "$I386_OUT/wwwroot" --arch i386 --chromium 
 
 这批没有扩展 Worker 的直接系统调用范围。调度线程继续处理普通文件读写和映射变更。已有的 memfd 直接读取仍受每轮页授权限制。
 
+## 共享文件偏移和向量读写
+
+第 12 批让 Browser 和 Native 共用 Rust 的[打开文件状态](../Fiberish.Kernel/src/file.rs)和[偏移提交](../Fiberish.Kernel/src/io_commit.rs)。普通读写和向量读写在取用户参数前固定同一份打开文件。异步缺页和驱动等待期间释放偏移预留。恢复后重新检查偏移，已有传输进度时只返回连续完成的前缀。`preadv` 和 `pwritev` 使用指定位置。
+
+AArch64 Worker 的 `read` 与 `pread64` 共用上文的驻留页授权。读请求在一次查表中取得源页和对应的打开文件，临时副本与跨轮副本共享偏移。Worker 尝试取得偏移预留，复制成功才推进位置。未命中授权、目标不可写或偏移忙时，Worker 保持用户缓冲区和文件位置不变，交给调度线程处理。EOF 不移动偏移。调度线程在所有通道退出后才释放借用。普通文件、向量读写、写入和 `lseek` 仍由调度线程执行。
+
+运行上文的 `vfs_path.py` 即可复现。三个线程通过 `dup` 共享同一个 memfd，混用标量和向量操作，逐条校验 96 条跨页分布的记录。其他用例检查 4 GiB 以上的定位读写、共享映射别名、EOF 和中途缺页的短传输。多核测试同时检查 `rust_reads` 非零且等于 `nr=63 reason=direct` 的调用次数。双核和四核各三次复测中，每轮有 47 或 48 次直接读取。该计数仅描述这个测试的执行路径。
+
 ## Chrome 对照
 
 只和 `main` 对比。按[构建步骤](browser-smp.md#复现)设置 `TC`、`NetstackRustToolchain` 和当前分支的 `OUT`。从本地 `main` 建立独立工作树，使用相同工具链和配置发布。脚本要求两个不同的发布目录。每种负载只编译一次 guest ELF，交替运行两份发布包，校验结果并输出 Chrome 版本、ELF SHA-256、每次耗时和中位数比值。
@@ -178,7 +187,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 12 批，共享打开文件的偏移和读写完成逻辑，验证 dup 后的共享偏移、短读写及别名失效。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 13 批，迁移 LayerFS 只读镜像的查找、缓存和并发缺页合并。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。
