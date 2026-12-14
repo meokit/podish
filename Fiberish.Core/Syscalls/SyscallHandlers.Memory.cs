@@ -13,13 +13,10 @@ public partial class SyscallManager
     private ValueTask<int> SysBrk(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
         => ValueTask.FromResult(unchecked((int)Brk(engine, a1)));
 
+#if !FIBER_NATIVE_KERNEL
     private long Brk(Engine engine, ulong newBrk)
     {
         var taskSize = Mem.GetTaskSize(engine);
-#if FIBER_NATIVE_KERNEL
-        var action = NativeMmSyscall.fk_mm_brk_plan(newBrk, BrkAddr, BrkBase, taskSize, out var plannedStart, out var plannedEnd);
-        if (action == 0) return (long)BrkAddr;
-#else
         if (newBrk == 0) return (long)BrkAddr;
 
         if (newBrk < BrkBase)
@@ -27,20 +24,12 @@ public partial class SyscallManager
         if (newBrk > taskSize)
             return (long)BrkAddr;
 
-#endif
 
         using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
-#if FIBER_NATIVE_KERNEL
-        if (action == 1)
-        {
-            var start = plannedStart;
-            var end = plannedEnd;
-#else
         if (newBrk > BrkAddr)
         {
             var start = (BrkAddr + 0xFFF) & LinuxConstants.PageMask64;
             var end = (newBrk + 0xFFF) & LinuxConstants.PageMask64;
-#endif
             if (end > start)
                 try
                 {
@@ -52,13 +41,8 @@ public partial class SyscallManager
                             brkTask.Process.EUID != 0 &&
                             brkTask.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_MEMLOCK, out var brkLimit))
                         {
-#if FIBER_NATIVE_KERNEL
-                            if (NativeMmSyscall.fk_mm_lock_limit(brkLimit.Soft, brkLimit.Soft == 0 ? 0 : (ulong)Mem.GetTotalLockedVmBytes(), end - start, -1, -1) != 0)
-                                return (long)BrkAddr;
-#else
                             if (brkLimit.Soft == 0 || (ulong)Mem.GetTotalLockedVmBytes() + (end - start) > brkLimit.Soft)
                                 return (long)BrkAddr;
-#endif
                         }
                         brkFlags |= MapFlags.Locked;
                     }
@@ -96,17 +80,10 @@ public partial class SyscallManager
             return (long)BrkAddr;
         }
 
-#if FIBER_NATIVE_KERNEL
-        if (action == 2)
-        {
-            var start = plannedStart;
-            var end = plannedEnd;
-#else
         if (newBrk < BrkAddr)
         {
             var start = (newBrk + 0xFFF) & LinuxConstants.PageMask64;
             var end = (BrkAddr + 0xFFF) & LinuxConstants.PageMask64;
-#endif
             if (end > start) ProcessAddressSpaceSync.Munmap(Mem, engine, start, end - start);
 
             BrkAddr = newBrk;
@@ -115,6 +92,7 @@ public partial class SyscallManager
         return (long)BrkAddr;
     }
 
+#endif
     private async ValueTask<int> SysMmap2(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
         => unchecked((int)await Mmap(engine, a1, a2, (int)a3, (int)a4, (int)a5,
             (long)a6 * LinuxConstants.PageSize));

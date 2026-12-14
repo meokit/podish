@@ -5,6 +5,7 @@ mod backing;
 mod edit;
 mod fault;
 mod growth;
+mod layout;
 mod mapping;
 mod pager;
 mod pin;
@@ -262,6 +263,7 @@ fn plan_edit(
 
 #[derive(Default)]
 pub struct Index {
+    heap: Mutex<layout::Heap>,
     refs: [backing::Count; 2],
     pins: Mutex<pin::Pins>,
     future: AtomicU64,

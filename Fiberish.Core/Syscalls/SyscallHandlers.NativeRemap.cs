@@ -53,11 +53,8 @@ public partial class SyscallManager
         {
             Address = oldAddr, Old = oldLen, New = newLen, Target = newAddr, Flags = flags,
             Limit = Mem.GetTaskSize(engine), Minimum = LinuxConstants.MinMmapAddr,
-            MaxMaps = Mem.MemoryContext.MaxMapCount, LockLimit = ulong.MaxValue
+            MaxMaps = Mem.MemoryContext.MaxMapCount, LockLimit = MemoryLockLimit(engine)
         };
-        if (engine.Owner is FiberTask { Process: { EUID: not 0 } process } &&
-            process.TryGetResourceLimit(LinuxConstants.RLIMIT_MEMLOCK, out var limit))
-            request.LockLimit = limit.Soft;
         var error = fk_vm_remap_begin(Mem.MappingIndex, in request, out var plan);
         if (error != 0) return error;
 

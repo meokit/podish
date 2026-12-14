@@ -81,8 +81,12 @@ public partial class SyscallManager
         CurrentSyscallEngine = engine;
         MemoryContext = mem.MemoryContext;
         Mem = mem;
+#if FIBER_NATIVE_KERNEL
+        InitializeHeap(mem, brk, brk);
+#else
         BrkAddr = brk;
         BrkBase = brk;
+#endif
         Tty = tty;
         Futex = new FutexManager();
         SysVShm = new SysVShmManager(MemoryContext, DeviceNumbers);
@@ -184,8 +188,12 @@ public partial class SyscallManager
         Futex = futex;
         SysVShm = sysvShm;
         SysVSem = sysvSem;
+#if FIBER_NATIVE_KERNEL
+        InitializeHeap(mem, brk, brkBase);
+#else
         BrkAddr = brk;
         BrkBase = brkBase;
+#endif
         Strace = strace;
         _sharedFsState = sharedFsState;
         DevShmRoot = devShmRoot;
@@ -273,8 +281,10 @@ public partial class SyscallManager
 
     public FutexManager Futex { get; }
 
+#if !FIBER_NATIVE_KERNEL
     public ulong BrkAddr { get; set; }
     public ulong BrkBase { get; }
+#endif
     public bool Strace { get; set; }
 
     // Keep the generic dispatcher available for compatibility testing and A/B

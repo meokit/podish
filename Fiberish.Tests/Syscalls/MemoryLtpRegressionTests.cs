@@ -748,6 +748,34 @@ public sealed partial class LtpRegressionTests
         Assert.Equal(0UL, BitConverter.ToUInt64(pmAlias, 0) >> 63);
     }
 
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void Brk_FollowsTheAddressSpaceAcrossSharedAndPrivateClones()
+    {
+        using var env = new TestEnv();
+        env.Syscalls.BrkAddr = MemoryBase;
+        var shared = env.Syscalls.Clone(env.Vma, shareFiles: false, shareFs: true);
+        using var otherEngine = new Engine(env.Vma.MemoryContext);
+        var forkMm = env.Vma.Clone();
+        var fork = env.Syscalls.Clone(forkMm, shareFiles: false, shareFs: true);
+        try
+        {
+            Assert.Equal(MemoryBase, fork.BrkAddr);
+            shared.BrkAddr = MemoryBase + Page;
+            Assert.Equal(MemoryBase + Page, env.Syscalls.BrkAddr);
+            Assert.Equal(MemoryBase, fork.BrkAddr);
+            fork.BrkAddr += 2 * Page;
+            Assert.Equal(MemoryBase + Page, shared.BrkAddr);
+        }
+        finally
+        {
+            shared.Close();
+            fork.Close();
+            forkMm.Clear(otherEngine);
+        }
+    }
+#endif
+
     [Fact]
     public async Task Brk_CollisionWithExistingMapping_ReturnsOldBrkWithoutRelocatingOrReplacing()
     {

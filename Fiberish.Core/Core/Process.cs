@@ -709,6 +709,9 @@ public partial class Process
         // image metadata as well as syscall state. Past thread teardown, failure is
         // fatal: it must never return errno into the partially changed old image.
         var stagedMem = new VMAManager(oldMem.MemoryContext);
+#if FIBER_NATIVE_KERNEL
+        SyscallManager.InitializeHeap(stagedMem, oldBrkAddr, Syscalls.BrkBase);
+#endif
         var stagedEngine = new Engine(oldMem.MemoryContext)
         {
             Owner = oldEngine.Owner,

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text.Json.Serialization;
 using Fiberish.Core;
 using Fiberish.Native;
@@ -58,6 +59,18 @@ public sealed class GuestAddressSpaceLayout
         };
     }
 
+#if FIBER_NATIVE_KERNEL
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Layout32
+    {
+        public ulong Max, Top, Floor, Mmap, Legacy, Pie, Interpreter, Vdso, StackRandom, MmapRandom, Guard;
+    }
+
+    [DllImport(NativeKernel.Library)]
+    private static extern int fk_compat_layout(ulong taskSize, ulong minimum, ulong limit, uint stackSeed,
+        uint mmapSeed, out Layout32 layout);
+#endif
+
     public static GuestAddressSpaceLayout CreateCompat32(ResourceLimit stackLimit, ReadOnlySpan<byte> randomBytes)
     {
         if (randomBytes.Length < 24)
@@ -65,6 +78,20 @@ public sealed class GuestAddressSpaceLayout
                 nameof(randomBytes));
 
         var taskSize = LinuxConstants.TaskSize32;
+#if FIBER_NATIVE_KERNEL
+        if (fk_compat_layout(taskSize, LinuxConstants.MinMmapAddr, stackLimit.Soft,
+                BinaryPrimitives.ReadUInt32LittleEndian(randomBytes[16..]),
+                BinaryPrimitives.ReadUInt32LittleEndian(randomBytes[20..]), out var layout) == 0)
+            throw new InvalidOperationException("Unsupported compatibility address space.");
+        return new GuestAddressSpaceLayout
+        {
+            TaskSize = taskSize, StackTopMax = layout.Max, InitialStackTop = layout.Top,
+            StackLowerBound = layout.Floor, MmapBase = layout.Mmap, LegacyMmapBase = layout.Legacy,
+            PieBase = layout.Pie, InterpreterBaseHint = layout.Interpreter, VdsoBaseHint = layout.Vdso,
+            StackRandomOffset = layout.StackRandom, MmapRandomOffset = layout.MmapRandom,
+            StackGuardGap = layout.Guard, AuxRandomBytes = randomBytes[..16].ToArray()
+        };
+#else
         var stackTopMax = AlignDown(taskSize - ReservedTopPages * LinuxConstants.PageSize);
         var vdsoBaseHint = AlignDown(taskSize - LinuxConstants.PageSize);
         var stackGuardGap = DefaultStackGuardGap;
@@ -114,8 +141,10 @@ public sealed class GuestAddressSpaceLayout
             StackGuardGap = stackGuardGap,
             AuxRandomBytes = randomBytes[..16].ToArray()
         };
+#endif
     }
 
+#if !FIBER_NATIVE_KERNEL
     private static uint ClampStackLimit(ulong requestedLimit, uint stackTopMax)
     {
         if (requestedLimit == 0)
@@ -150,4 +179,5 @@ public sealed class GuestAddressSpaceLayout
     {
         return value & LinuxConstants.PageMask;
     }
+#endif
 }
