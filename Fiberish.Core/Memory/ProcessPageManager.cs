@@ -106,15 +106,29 @@ public sealed class ProcessPageManager
         return false;
     }
 
+#if FIBER_NATIVE_KERNEL
+    internal NativePageIndex.Install CheckBinding(ulong page, MappedPageBinding binding, bool replace)
+    {
+        var sameRuntime = !_pages.TryGetValue(page, out var old) || ReferenceEquals(old.HostPage.Owner, binding.HostPage.Owner);
+        return _pages.Directory.Check(page, binding, sameRuntime, replace);
+    }
+#endif
+
     internal bool AddBinding(ulong pageAddr, MappedPageBinding binding, out bool addedRef, bool allowPromotion = true)
     {
         addedRef = false;
+#if FIBER_NATIVE_KERNEL
+        var action = CheckBinding(pageAddr, binding, false);
+        if (action != NativePageIndex.Install.Insert) return action == NativePageIndex.Install.Protect;
+        var boundHostPage = binding.HostPage;
+#else
         if (binding.Ptr == IntPtr.Zero) return false;
         if (_pages.TryGetValue(pageAddr, out var existing))
             return existing.Ptr == binding.Ptr && existing.HostPage.SameSlot(binding.HostPage);
 
         var boundHostPage = binding.HostPage;
         if (boundHostPage.Ptr != binding.Ptr) return false;
+#endif
 #if FIBER_AARCH64_SMP
         // Normal constructors originate in a retained resident slot. A
         // detached mremap fallback is pinned but does not have a target
@@ -161,17 +175,37 @@ public sealed class ProcessPageManager
         if (hostPage.MapCount > 0) hostPage.MapCount--;
 #endif
 
+#if FIBER_NATIVE_KERNEL
+        if (NativePageIndex.fk_page_index_retire(preserveOwnerBinding ? 1 : 0, binding.OwnerKind,
+                hostPage.MapCount, hostPage.PinCount, hostPage.OwnerResidentCount) != 0)
+            binding.AnonVma!.RemovePageIfMatches(binding.PageIndex, hostPage);
+
+#else
         if (!preserveOwnerBinding &&
             binding.OwnerKind == MappedPageOwnerKind.AnonVma &&
             binding.AnonVma is { } anonVma &&
             hostPage is { MapCount: <= 0, PinCount: <= 0, OwnerResidentCount: <= 1 })
             anonVma.RemovePageIfMatches(binding.PageIndex, hostPage);
 
+#endif
         _memoryContext.HostPages.TryRemoveIfUnused(hostPage);
     }
 
     public void ReleaseRange(ulong addr, ulong length, bool preserveOwnerBinding = false)
     {
+#if FIBER_NATIVE_KERNEL
+        var mode = _pages.Directory.Plan(addr, length, true, out var scan);
+        if (mode == NativePageIndex.Visit.Empty) return;
+        var (start, end) = (scan.Start, scan.End);
+        if (mode == NativePageIndex.Visit.Linear)
+        {
+            for (var page = start; page < end; page += LinuxConstants.PageSize)
+                ReleaseCore(page, preserveOwnerBinding, allowDemotion: false);
+        }
+        else
+            foreach (var page in _pages.Directory.Collect(scan))
+                ReleaseCore(page, preserveOwnerBinding, allowDemotion: false);
+#else
         if (length == 0 || _pages.Count == 0) return;
         var start = addr & LinuxConstants.PageMask64;
         var end = (addr + length + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask64;
@@ -189,6 +223,7 @@ public sealed class ProcessPageManager
             foreach (var page in pages)
                 ReleaseCore(page, preserveOwnerBinding, allowDemotion: false);
         }
+#endif
         // Fully released chunks disappear without copying entries back into the
         // sparse dictionary. At most two boundary chunks remain partly occupied.
         if (start < end)
@@ -200,6 +235,18 @@ public sealed class ProcessPageManager
 
     internal void VisitMappedPages(ulong start, ulong end, Action<ulong, MappedPageBinding> visitor)
     {
+#if FIBER_NATIVE_KERNEL
+        var mode = _pages.Directory.Plan(start, end, false, out var scan);
+        if (mode == NativePageIndex.Visit.Empty) return;
+        if (mode == NativePageIndex.Visit.Linear)
+        {
+            for (var page = start; page < end; page += LinuxConstants.PageSize)
+                if (_pages.TryGetValue(page, out var binding)) visitor(page, binding);
+        }
+        else
+            foreach (var page in _pages.Directory.Collect(scan))
+                if (_pages.TryGetValue(page, out var binding)) visitor(page, binding);
+#else
         if (start >= end || _pages.Count == 0) return;
         if ((end - start) / LinuxConstants.PageSize < (ulong)_pages.Count)
         {
@@ -212,6 +259,7 @@ public sealed class ProcessPageManager
         foreach (var (page, binding) in _pages.Entries())
             if (page >= start && page < end)
                 visitor(page, binding);
+#endif
     }
 
     internal int[] CountByArea(IReadOnlyList<VmArea> areas) => _pages.CountByArea(areas);

@@ -642,12 +642,22 @@ public partial class VMAManager
 
     private MappedPageBinding CreateResolvedPageBinding(VmArea vma, uint pageIndex, IntPtr pagePtr)
     {
+#if FIBER_NATIVE_KERNEL
+        var privateSlot = vma.VmAnonVma?.PeekVmPage(pageIndex);
+        var sharedSlot = vma.VmMapping?.PeekVmPage(pageIndex);
+        switch (NativePageIndex.fk_page_rebuild(pagePtr, privateSlot?.Ptr ?? 0, sharedSlot?.Ptr ?? 0))
+        {
+            case 1: return MappedPageBinding.FromAnonVmaPage(vma.VmAnonVma!, pageIndex, privateSlot!.Value);
+            case 2: return MappedPageBinding.FromAddressSpacePage(vma.VmMapping!, pageIndex, sharedSlot!.Value);
+        }
+#else
         if (vma.VmAnonVma?.PeekVmPage(pageIndex) is { } privatePage && privatePage.Ptr == pagePtr)
             return MappedPageBinding.FromAnonVmaPage(vma.VmAnonVma, pageIndex, privatePage);
 
         if (vma.VmMapping?.PeekVmPage(pageIndex) is { } sharedPage && sharedPage.Ptr == pagePtr)
             return MappedPageBinding.FromAddressSpacePage(vma.VmMapping, pageIndex, sharedPage);
 
+#endif
         throw new InvalidOperationException(
             $"Failed to resolve managed page binding for VMA '{vma.Name}' pageIndex={pageIndex} ptr={pagePtr}.");
     }
@@ -3633,9 +3643,16 @@ public partial class VMAManager
     private FaultResult EnsureNativeMapping(ulong pageStart, MappedPageBinding binding, byte perms, Engine engine)
     {
         var pagePtr = binding.Ptr;
+#if FIBER_NATIVE_KERNEL
+        var action = PageMapping.CheckBinding(pageStart, binding, true);
+        if (action == NativePageIndex.Install.Invalid) return FaultResult.Segv;
+        var hasCurrent = action == NativePageIndex.Install.Replace;
+        if (action == NativePageIndex.Install.Protect)
+#else
         if (pagePtr == IntPtr.Zero || binding.HostPage.Ptr != pagePtr) return FaultResult.Segv;
         var hasCurrent = PageMapping.TryGet(pageStart, out var mappedPtr);
         if (hasCurrent && mappedPtr == pagePtr)
+#endif
         {
             engine.MemProtect(pageStart, LinuxConstants.PageSize, perms);
             return FaultResult.Handled;

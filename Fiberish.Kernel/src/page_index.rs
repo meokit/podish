@@ -16,6 +16,8 @@ impl Default for Dense {
     }
 }
 pub struct PageIndex {
+    bindings: Vec<Binding>,
+    free: Vec<usize>,
     sparse: HashMap<u64, usize>,
     sparse_capacity: usize,
     dense: HashMap<u64, Dense>,
@@ -27,6 +29,8 @@ pub struct PageIndex {
 impl PageIndex {
     fn new() -> Self {
         Self {
+            bindings: Vec::new(),
+            free: Vec::new(),
             sparse: HashMap::new(),
             sparse_capacity: 0,
             dense: HashMap::new(),
@@ -191,18 +195,11 @@ pub unsafe extern "C" fn fk_page_index_drop(index: *mut PageIndex) {
 /// Index must be live and exclusively accessed.
 #[no_mangle]
 pub unsafe extern "C" fn fk_page_index_prepare(index: *mut PageIndex, page: u64) {
-    unsafe { &mut *index }.prepare(page);
-}
-/// # Safety
-/// Index must be live and exclusively accessed.
-#[no_mangle]
-pub unsafe extern "C" fn fk_page_index_add(
-    index: *mut PageIndex,
-    page: u64,
-    slot: usize,
-    promote: i32,
-) -> i32 {
-    i32::from(unsafe { &mut *index }.add(page, slot, promote != 0))
+    let dir = unsafe { &mut *index };
+    if dir.free.is_empty() {
+        dir.bindings.reserve(1);
+    }
+    dir.prepare(page);
 }
 /// # Safety
 /// Index and output must be live; writers must be excluded.
@@ -229,7 +226,7 @@ pub unsafe extern "C" fn fk_page_index_remove(
     demote: i32,
     output: *mut usize,
 ) -> i32 {
-    if let Some(value) = unsafe { &mut *index }.remove(page, demote != 0) {
+    if let Some(value) = unsafe { &mut *index }.detach(page, demote != 0) {
         unsafe { *output = value };
         1
     } else {
@@ -260,6 +257,9 @@ pub unsafe extern "C" fn fk_page_index_clone_reserve(
 ) {
     let target = unsafe { &mut *target };
     let source = unsafe { &*source };
+    target
+        .bindings
+        .reserve(source.sparse.len() + source.dense_count);
     target.sparse.reserve(source.sparse.len());
     target.sparse_capacity = target.sparse.capacity();
     target.clone_reservation = true;
@@ -428,5 +428,205 @@ mod tests {
         assert!(index.dense.is_empty());
         assert_eq!(index.sparse.len(), 16);
         assert_eq!(child.dense_count, 64);
+    }
+}
+#[repr(C)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct Binding {
+    ptr: usize,
+    slot: i32,
+    generation: u32,
+    index: u32,
+    owner: i32,
+}
+
+impl PageIndex {
+    fn next_slot(&self) -> usize {
+        self.free.last().copied().unwrap_or(self.bindings.len())
+    }
+    fn bind(&mut self, page: u64, binding: Binding, promote: bool) -> bool {
+        let slot = self.next_slot();
+        if !self.add(page, slot, promote) {
+            return false;
+        }
+        if self.free.pop().is_some() {
+            self.bindings[slot] = binding;
+        } else {
+            self.bindings.push(binding);
+        }
+        true
+    }
+    fn detach(&mut self, page: u64, demote: bool) -> Option<usize> {
+        let slot = self.remove(page, demote)?;
+        self.bindings[slot] = Binding::default();
+        self.free.push(slot);
+        Some(slot)
+    }
+}
+
+// The root array contains only managed payloads. The address space owner
+// serializes inspection and publication with the corresponding MMU effects.
+#[no_mangle]
+pub extern "C" fn fk_page_index_slot(index: &PageIndex) -> usize {
+    index.next_slot()
+}
+
+#[no_mangle]
+pub extern "C" fn fk_page_index_bind(
+    index: &mut PageIndex,
+    page: u64,
+    binding: &Binding,
+    promote: i32,
+) -> i32 {
+    i32::from(index.bind(page, *binding, promote != 0))
+}
+
+#[no_mangle]
+pub extern "C" fn fk_page_index_install(
+    index: &PageIndex,
+    page: u64,
+    binding: &Binding,
+    live: usize,
+    same_runtime: i32,
+    allow_replace: i32,
+) -> i32 {
+    if binding.ptr == 0 || binding.ptr != live {
+        return 0;
+    }
+    let Some(slot) = index.get(page) else {
+        return 1;
+    };
+    let existing = &index.bindings[slot];
+    if same_runtime != 0
+        && existing.ptr == binding.ptr
+        && existing.slot == binding.slot
+        && existing.generation == binding.generation
+    {
+        return 2;
+    }
+    if allow_replace != 0 {
+        3
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_page_index_retire(
+    preserve: i32,
+    owner: i32,
+    maps: i32,
+    pins: i32,
+    residents: i32,
+) -> i32 {
+    i32::from(preserve == 0 && owner == 1 && maps <= 0 && pins <= 0 && residents <= 1)
+}
+
+#[no_mangle]
+pub extern "C" fn fk_page_rebuild(ptr: usize, private: usize, shared: usize) -> i32 {
+    if ptr == 0 {
+        0
+    } else if ptr == private {
+        1
+    } else if ptr == shared {
+        2
+    } else {
+        0
+    }
+}
+
+// A narrow range probes the directory in place. Sparse unmaps collect only
+// matching pages before mutating the index, preserving boundary demotion.
+#[repr(C)]
+#[derive(Default)]
+pub struct Scan {
+    start: u64,
+    end: u64,
+}
+#[no_mangle]
+pub extern "C" fn fk_page_index_scan(
+    index: &PageIndex,
+    start: u64,
+    value: u64,
+    release: i32,
+    scan: &mut Scan,
+) -> i32 {
+    let count = index.sparse.len() + index.dense_count;
+    if value == 0 || count == 0 {
+        return 0;
+    }
+    let (start, end) = if release != 0 {
+        (
+            start & !(PAGE - 1),
+            start.saturating_add(value).saturating_add(PAGE - 1) & !(PAGE - 1),
+        )
+    } else {
+        (start, value)
+    };
+    if end <= start {
+        return 0;
+    }
+    *scan = Scan { start, end };
+    if (end - start) / PAGE < count as u64 + u64::from(release != 0) {
+        1
+    } else {
+        2
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_page_index_collect(
+    index: &PageIndex,
+    scan: &Scan,
+    output: *mut u64,
+    capacity: usize,
+) -> usize {
+    let mut n = 0;
+    let mut visit = |page: u64| {
+        if page >= scan.start && page < scan.end {
+            if n < capacity {
+                unsafe {
+                    output.add(n).write(page);
+                }
+            }
+            n += 1;
+        }
+    };
+    for &page in index.sparse.keys() {
+        visit(page);
+    }
+    for (&base, block) in &index.dense {
+        let mut bits = block.occupied;
+        while bits != 0 {
+            visit(base + u64::from(bits.trailing_zeros()) * PAGE);
+            bits &= bits - 1;
+        }
+    }
+    n
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    #[test]
+    fn reused_physical_addresses_require_generation_and_runtime() {
+        let mut index = PageIndex::new();
+        let mut b = Binding {
+            ptr: 123,
+            slot: 8,
+            generation: 2,
+            ..Default::default()
+        };
+        assert!(index.bind(PAGE, b, true));
+        assert_eq!(fk_page_index_install(&index, PAGE, &b, 123, 1, 0), 2);
+        assert_eq!(fk_page_index_install(&index, PAGE, &b, 123, 0, 0), 0);
+        b.generation += 1;
+        assert_eq!(fk_page_index_install(&index, PAGE, &b, 123, 1, 0), 0);
+        assert_eq!(fk_page_index_install(&index, PAGE, &b, 123, 1, 1), 3);
+        assert_eq!(fk_page_index_install(&index, PAGE, &b, 0, 1, 1), 0);
+        assert_eq!(index.detach(PAGE, true), Some(0));
+        assert!(index.bind(PAGE * 2, b, true));
+        assert_eq!(index.get(PAGE * 2), Some(0));
+        assert_eq!(fk_page_index_retire(0, 1, 0, 1, 1), 0);
+        assert_eq!(fk_page_index_retire(0, 1, 0, 0, 1), 1);
     }
 }
