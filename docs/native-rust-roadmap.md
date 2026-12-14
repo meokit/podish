@@ -20,12 +20,12 @@ completion, VFS drivers and address-space changes.
 | 3 | Shared futex table, private comparison, park and wake | The owner joins lanes to adopt waiting tasks and deliver callbacks |
 | 4 | Shared descriptor table and atomic per-slot CLOEXEC updates | The owner protects the base table and driver references |
 | 5 | Round-local dup, F_DUPFD, F_DUPFD_CLOEXEC, close of temporary copies and bounded pread64 on resident memfds | The owner publishes surviving copies, unpins buffers and handles base descriptors, mapped files, writes and driver callbacks |
+| 6 | Cross-round non-final close, same-round FD reuse, reads within the first four resident memfd pages and bounded initial solo slices | Only a live original description can authorize closing a published copy. Guest output must fit one pre-granted stack page |
 
 The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) cover the
-mixed dup, pread and close loop before and after batch 5. Measure time spent
-in solo dispatch and deferred services before extending the page grant.
-Further work includes multi-page reads, invalidation, async completion,
-cancellation and final close.
+mixed dup, pread and close loop through batch 6. Next, measure why services
+are deferred and how long they occupy the owner. Extend buffer access after
+validating invalidation, async completion, cancellation and final close.
 
 ## Delivery sequence
 
