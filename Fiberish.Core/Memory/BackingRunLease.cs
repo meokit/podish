@@ -18,15 +18,26 @@ internal sealed class BackingRunLease : IDisposable
     private readonly HostPageTableState _owner;
     private readonly Extent[] _sorted;
     private readonly HostPageRef[] _sweepScratch = new HostPageRef[64];
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeBackingRun _native;
+#else
     private bool _needsSweep;
     private bool _released;
+#endif
     internal IReadOnlyList<Extent> Extents { get; }
 
-    private BackingRunLease(HostPageTableState owner, Extent[] extents, Extent[] sorted)
+    private BackingRunLease(HostPageTableState owner, Extent[] extents, Extent[] sorted
+#if FIBER_NATIVE_KERNEL
+        , NativeBackingRun native
+#endif
+        )
     {
         _owner = owner;
         Extents = extents;
         _sorted = sorted;
+#if FIBER_NATIVE_KERNEL
+        _native = native;
+#endif
     }
 
     // All backing identity tests and publication are in the same table gate.
@@ -41,6 +52,37 @@ internal sealed class BackingRunLease : IDisposable
         lock (owner.Gate)
         {
             if (owner.ActiveBackingRun != null) return null;
+#if FIBER_NATIVE_KERNEL
+            var native = new NativeBackingRun();
+            var published = false;
+            try
+            {
+                BackingPageHandle previous = default;
+                foreach (ref readonly var entry in pages)
+                {
+                    var reference = entry.Reference;
+                    if (!ReferenceEquals(reference.Owner, owner) || (uint)reference.Slot >= (uint)owner.SlotCount)
+                        return null;
+                    ref var slot = ref owner.GetSlotRef(reference.Slot);
+                    ref var page = ref slot.Page;
+                    if (!native.Add(entry.Pointer, slot.InUse && slot.Generation == reference.Generation,
+                            page.Kind == HostPageKind.Anon, page.BackingHandle.IsValid && page.BackingHandle.IsPooled,
+                            page.MapCount, page.OwnerResidentCount,
+                            page.Ptr == entry.Pointer && page.BackingHandle.Pointer == entry.Pointer,
+                            previous.SharesPooledSegment(page.BackingHandle)))
+                        return null;
+                    previous = page.BackingHandle;
+                }
+                if (!native.Finish()) return null;
+                var logical = native.Snapshot(sorted: false);
+                var sorted = native.Snapshot(sorted: true);
+                var lease = new BackingRunLease(owner, logical, sorted, native);
+                owner.ActiveBackingRun = lease;
+                published = true;
+                return lease;
+            }
+            finally { if (!published) native.Dispose(); }
+#else
             List<Extent> extents = [];
             BackingPageHandle previous = default;
             foreach (ref readonly var entry in pages)
@@ -72,6 +114,7 @@ internal sealed class BackingRunLease : IDisposable
             var lease = new BackingRunLease(owner, logical, sorted);
             owner.ActiveBackingRun = lease;
             return lease;
+#endif
         }
 #endif
     }
@@ -81,6 +124,9 @@ internal sealed class BackingRunLease : IDisposable
     // cannot be returned to the pool while this reference is published.
     internal bool Contains(nint ptr)
     {
+#if FIBER_NATIVE_KERNEL
+        return _native.Contains(ptr);
+#else
         ulong address = (nuint)ptr;
         int lo = 0, hi = _sorted.Length - 1;
         while (lo <= hi)
@@ -92,22 +138,35 @@ internal sealed class BackingRunLease : IDisposable
             else return true;
         }
         return false;
+#endif
     }
 
     // Called only under the owner gate when the other references are gone.
+#if FIBER_NATIVE_KERNEL
+    internal void MarkNeedsSweep() => _native.MarkSweep();
+#else
     internal void MarkNeedsSweep() => _needsSweep = true;
+#endif
 
     public void Dispose()
     {
         bool sweep;
         lock (_owner.Gate)
         {
+#if FIBER_NATIVE_KERNEL
+            if (_native.Released) return;
+#else
             if (_released) return;
+#endif
             if (!ReferenceEquals(_owner.ActiveBackingRun, this))
                 throw new InvalidOperationException("Backing run is not owned by its page table.");
             _owner.ActiveBackingRun = null;
+#if FIBER_NATIVE_KERNEL
+            sweep = _native.Release() == 2;
+#else
             _released = true;
             sweep = _needsSweep;
+#endif
         }
         if (!sweep) return;
 

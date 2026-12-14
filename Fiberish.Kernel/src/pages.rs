@@ -106,6 +106,162 @@ pub unsafe extern "C" fn fk_page_segment_release(
         .map_or(-1, i32::from)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackingExtent {
+    start: usize,
+    length: i32,
+}
+#[derive(Default)]
+struct BackingRunState {
+    logical: Vec<BackingExtent>,
+    sorted: Vec<BackingExtent>,
+    finished: bool,
+    sweep: bool,
+    released: bool,
+}
+pub struct BackingRun(std::sync::Mutex<BackingRunState>);
+#[no_mangle]
+pub extern "C" fn fk_backing_run_new() -> *mut BackingRun {
+    Box::into_raw(Box::new(BackingRun(std::sync::Mutex::new(
+        BackingRunState::default(),
+    ))))
+}
+/// # Safety
+/// Run must be live and not used after this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_backing_run_drop(run: *mut BackingRun) {
+    if !run.is_null() {
+        drop(unsafe { Box::from_raw(run) });
+    }
+}
+/// Adds a page if its generation, backing, ownership and address agree.
+/// # Safety
+/// Run must remain live throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_backing_run_add(
+    run: *const BackingRun,
+    pointer: usize,
+    live: i32,
+    anonymous: i32,
+    pooled: i32,
+    maps: i32,
+    owners: i32,
+    matching: i32,
+    same_segment: i32,
+) -> i32 {
+    if pointer == 0
+        || live == 0
+        || anonymous == 0
+        || pooled == 0
+        || maps != 1
+        || owners != 1
+        || matching == 0
+        || pointer.checked_add(4096).is_none()
+    {
+        return 0;
+    }
+    let mut state = unsafe { &*run }.0.lock().unwrap();
+    if state.finished {
+        return 0;
+    }
+    if let Some(last) = state.logical.last_mut() {
+        if same_segment != 0 && last.start.checked_add(last.length as usize) == Some(pointer) {
+            let Some(length) = last.length.checked_add(4096) else {
+                return 0;
+            };
+            last.length = length;
+            return 1;
+        }
+    }
+    state.logical.push(BackingExtent {
+        start: pointer,
+        length: 4096,
+    });
+    1
+}
+/// # Safety
+/// Run must remain live throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_backing_run_finish(run: *const BackingRun) -> i32 {
+    let mut state = unsafe { &*run }.0.lock().unwrap();
+    if state.finished || state.logical.is_empty() {
+        return 0;
+    }
+    let mut sorted = state.logical.clone();
+    sorted.sort_unstable_by_key(|e| e.start);
+    if sorted
+        .windows(2)
+        .any(|pair| pair[0].start + pair[0].length as usize > pair[1].start)
+    {
+        return 0;
+    }
+    state.sorted = sorted;
+    state.finished = true;
+    1
+}
+/// # Safety
+/// Run and output must be live; output has capacity extents.
+#[no_mangle]
+pub unsafe extern "C" fn fk_backing_run_snapshot(
+    run: *const BackingRun,
+    sorted: i32,
+    output: *mut BackingExtent,
+    capacity: usize,
+) -> usize {
+    let state = unsafe { &*run }.0.lock().unwrap();
+    let extents = if sorted != 0 {
+        &state.sorted
+    } else {
+        &state.logical
+    };
+    if capacity >= extents.len() && !extents.is_empty() {
+        unsafe { std::ptr::copy_nonoverlapping(extents.as_ptr(), output, extents.len()) };
+    }
+    extents.len()
+}
+/// # Safety
+/// Run must remain live throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_backing_run_contains(run: *const BackingRun, pointer: usize) -> i32 {
+    let state = unsafe { &*run }.0.lock().unwrap();
+    let index = state
+        .sorted
+        .partition_point(|extent| extent.start <= pointer);
+    i32::from(
+        index != 0
+            && pointer < state.sorted[index - 1].start + state.sorted[index - 1].length as usize,
+    )
+}
+/// # Safety
+/// Run must remain live throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_backing_run_sweep(run: *const BackingRun) {
+    unsafe { &*run }.0.lock().unwrap().sweep = true;
+}
+/// # Safety
+/// Run must remain live throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_backing_run_released(run: *const BackingRun) -> i32 {
+    i32::from(unsafe { &*run }.0.lock().unwrap().released)
+}
+/// Returns 1 if released without sweep, 2 if sweep is needed, or 0 if already released.
+/// # Safety
+/// Run must remain live throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_backing_run_release(run: *const BackingRun) -> i32 {
+    let mut state = unsafe { &*run }.0.lock().unwrap();
+    if state.released {
+        return 0;
+    }
+    state.released = true;
+    if state.sweep {
+        2
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::PageSegment;
@@ -989,6 +1145,45 @@ pub unsafe extern "C" fn fk_host_slots_reset(dir: *mut HostSlotDirectory) {
     dir.free.clear();
     dir.next = 0;
 }
+#[cfg(test)]
+mod backing_run_tests {
+    use super::*;
+    #[test]
+    fn merges_same_segment_checks_overlap_and_tracks_release() {
+        unsafe {
+            let run = fk_backing_run_new();
+            assert_eq!(fk_backing_run_add(run, 4096, 1, 1, 1, 1, 1, 1, 0), 1);
+            assert_eq!(fk_backing_run_add(run, 8192, 1, 1, 1, 1, 1, 1, 1), 1);
+            assert_eq!(fk_backing_run_add(run, 16384, 1, 1, 1, 1, 1, 1, 0), 1);
+            assert_eq!(fk_backing_run_finish(run), 1);
+            let mut out = [BackingExtent {
+                start: 0,
+                length: 0,
+            }; 2];
+            assert_eq!(fk_backing_run_snapshot(run, 0, out.as_mut_ptr(), 2), 2);
+            assert_eq!(
+                out[0],
+                BackingExtent {
+                    start: 4096,
+                    length: 8192
+                }
+            );
+            assert_eq!(fk_backing_run_contains(run, 12287), 1);
+            assert_eq!(fk_backing_run_contains(run, 12288), 0);
+            fk_backing_run_sweep(run);
+            assert_eq!(fk_backing_run_release(run), 2);
+            assert_eq!(fk_backing_run_release(run), 0);
+            fk_backing_run_drop(run);
+            let bad = fk_backing_run_new();
+            assert_eq!(fk_backing_run_add(bad, 4096, 1, 1, 1, 2, 1, 1, 0), 0);
+            assert_eq!(fk_backing_run_add(bad, 4096, 1, 1, 1, 1, 1, 1, 0), 1);
+            assert_eq!(fk_backing_run_add(bad, 4096, 1, 1, 1, 1, 1, 1, 0), 1);
+            assert_eq!(fk_backing_run_finish(bad), 0);
+            fk_backing_run_drop(bad);
+        }
+    }
+}
+
 #[cfg(test)]
 mod host_slot_tests {
     use super::*;
