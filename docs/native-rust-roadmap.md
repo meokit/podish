@@ -5,8 +5,9 @@
 The target is a Native Rust scheduler, generic VFS and memory manager. Keep
 concrete filesystem implementations, devices and drivers in C#. The C++
 execution engine, JIT and low-level MMU primitives remain consumers of kernel
-decisions. [Browser AArch64 SMP](browser-rust-syscalls.md) now shares the Rust
-futex and descriptor tables and can dispatch selected SVCs on the Worker.
+decisions. Every Browser build shares the Rust futex, descriptor and
+task-to-table registries with Native. [Browser AArch64 SMP](browser-rust-syscalls.md)
+dispatches eligible SVCs on the Worker whenever a parallel round runs.
 The managed scheduler still owns Browser admission, task registration,
 completion, VFS drivers and address-space changes.
 
@@ -20,10 +21,11 @@ completion, VFS drivers and address-space changes.
 | 3 | Shared futex table, private comparison, park and wake | The owner joins lanes to adopt waiting tasks and deliver callbacks |
 | 4 | Shared descriptor table and atomic per-slot CLOEXEC updates | The owner protects the base table and driver references |
 | 5 | Round-local dup, F_DUPFD, F_DUPFD_CLOEXEC, close of temporary copies and bounded pread64 on resident memfds | The owner publishes surviving copies, unpins buffers and handles base descriptors, mapped files, writes and driver callbacks |
-| 6 | Cross-round non-final close, same-round FD reuse, reads within the first four resident memfd pages and bounded initial solo slices | Only a live original description can authorize closing a published copy. Guest output must fit one pre-granted stack page |
+| 6 | Cross-round non-final close, same-round FD reuse and reads within the first four resident memfd pages | Only a live original description can authorize closing a published copy. Guest output must fit one pre-granted stack page |
 
-The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) cover the
-mixed dup, pread and close loop through batch 6. Next, measure why services
+The [paired guest measurements](browser-rust-syscalls.md#chrome-对照) compare
+the current branch with a separate build of `main`. Short service requests
+no longer trigger a period of single-task scheduling. Next, measure why services
 are deferred and how long they occupy the owner. Extend buffer access after
 validating invalidation, async completion, cancellation and final close.
 
@@ -85,9 +87,10 @@ participate in Native execution.
   Include affinity, urgent work, shutdown, FD reuse, byte-name collisions,
   rename across mount boundaries, simultaneous faults, fork/COW, unmap during
   I/O and checkpoint round trips as the corresponding owners move.
-- Run Rust tests and Clippy, the three Native .NET configurations and the
-  NativeAOT guest suite on 1, 2 and 4 vCPUs. Compare identical binaries with
-  opt-outs where available. Record wake latency, throughput, allocation and
+- Run Rust tests and Clippy, the four Native .NET configurations and the
+  NativeAOT guest suite on 1, 2 and 4 vCPUs. Compare only against `main`,
+  using identical guest binaries and build settings in separate worktrees.
+  Record wake latency, throughput, allocation and
   RSS separately. Investigate regressions before expanding admission.
 - Completion requires a Native guest to schedule, resolve paths, open and
   map files, fault, fork, unmap, close and restore with all generic decisions

@@ -1,6 +1,8 @@
 # Browser AArch64 SMP 的 Rust 系统调用
 
-多核包默认启用。Linux 页面用 `?vcpus=4&smpProfile=1` 启动，在同一个包的 URL 后加 `&rustSvc=0` 可关闭 Worker 直接分发。单核、独占时间片和 i386 仍由调度线程执行系统调用。开关保留 SMP 构建中共用的 Rust futex 表和文件描述符表。
+Linux 页面用 `?vcpus=4&smpProfile=1` 启动。AArch64 并行轮次中的 Worker 对满足条件的系统调用直接进入 Rust。只要具备并行条件，调度器每轮都安排可运行的同伴，不再按短服务次数暂停并行。单核、独占时间片和 i386 仍由调度线程执行系统调用。
+
+Native 和 Browser 的所有构建共用 Rust 的 futex 队列、文件描述符表和任务到文件表的关联。C# 保活任务和打开文件。任务键为 64 位，Native 用任务句柄，Wasm32 用独立递增的编号，避免复用 guest TID 时误认旧任务。
 
 ## 每轮执行
 
@@ -52,56 +54,38 @@ python3 -B tests/browser/smp/rust_futex.py "$OUT/wwwroot"
 python3 -B tests/browser/smp/rust_fd.py "$OUT/wwwroot"
 python3 -B tests/browser/smp/rust_dup.py "$OUT/wwwroot"
 python3 -B tests/browser/smp/rust_fd_lifetime.py "$OUT/wwwroot"
-python3 -B tests/browser/smp/rust_svc_bench.py "$OUT/wwwroot" --mode dup --repeat 7 --iterations 5000
-python3 -B tests/browser/smp/rust_svc_bench.py "$OUT/wwwroot" --repeat 3 --iterations 5000
 ```
 
-2026-12-14 在 Chrome 158 验证了 AArch64 和 dual 两种 SMP 发布包的 AArch64 guest。两包均通过 39 个共享内存模块和导出符号检查。身份、调度和时钟测试使用 2、4 vCPU。futex 和 FD 测试另覆盖 1 vCPU。2、4 vCPU 均测试了开关两种状态。AArch64 的 `--no-smp` 包通过 38 个模块检查，两项单核 guest 也通过。
+AArch64 SMP 发布包通过 39 个共享内存模块检查，AArch64 和 i386 单核发布包各通过 38 个，三者均通过导出符号检查。Chrome 158 上，身份、调度和时钟测试覆盖 2、4 vCPU，futex 和 FD 测试覆盖 1、2、4 vCPU。AArch64 单核发布包也单独验证了 futex、FD 标志、复制和关闭复用。AArch64 四核和 i386 单核都通过了[冷文件 I/O 测试](../tests/browser/cold_file_io.py)。
 
-第五批新增的 `rust_dup.py` 在 AArch64 SMP 包上覆盖 1、2、4 vCPU，在 2、4 vCPU 对照直接入口开关。8 个线程同时保留 520 个副本，检查容量回退、跨线程访问、部分读取、EOF、fork、源号码复用和文件偏移。计数按整个 guest 汇总，不能据此分别推算两种 fcntl 复制命令的命中量。
-
-第六批新增 [rust_fd_lifetime.py](../tests/browser/smp/rust_fd_lifetime.py)。七个线程在复制与关闭之间执行 `lseek`，强制经过调度线程，随后复用相同号码，检查 CLOEXEC、替换原始描述符后的旧文件内容、跨页读取、短读、EOF 和第五页回退。1、2、4 vCPU 的校验和应为 `4154f483`。2、4 vCPU 同时检查两个新增计数，关闭直接入口时均须为零。
+[rust_dup.py](../tests/browser/smp/rust_dup.py) 用 8 个线程同时保留 520 个副本，检查容量回退、跨线程访问、部分读取、EOF、fork、源号码复用和文件偏移。[rust_fd_lifetime.py](../tests/browser/smp/rust_fd_lifetime.py) 用 7 个线程在复制与关闭之间执行 `lseek`，强制经过调度线程，随后复用相同号码，检查 CLOEXEC、替换原始描述符后的旧文件内容、跨页读取、短读、EOF 和第五页回退。1、2、4 vCPU 的校验和应为 `4154f483`。2、4 vCPU 还检查 `rust_cross_closes` 和 `rust_page_reads`。
 
 ## Chrome 对照
 
-### 第四批基线
+只和 `main` 对比。按[构建步骤](browser-smp.md#复现)设置 `TC`、`NetstackRustToolchain` 和当前分支的 `OUT`。从本地 `main` 建立独立工作树，使用相同工具链和配置发布。脚本要求两个不同的发布目录。每种负载只编译一次 guest ELF，交替运行两份发布包，校验结果并输出 Chrome 版本、ELF SHA-256、每次耗时和中位数比值。
 
-2026-12-14，Apple M5 Max，Chrome 158.0.8127.108，AArch64 SMP Release。每种负载使用同一份静态 ELF，四个 pthread 各执行 5,000 次循环。每组开关交替运行，关闭调度计数，校验 guest 输出。下表报告三次 guest 计时的中位数，不含浏览器启动。
+```sh
+BASE=$(mktemp -d)
+git worktree add --detach "$BASE/src" main
+git rev-parse HEAD
+git -C "$BASE/src" rev-parse HEAD
+(cd "$BASE/src" && python3 -B Podish.Browser/scripts/shared_toolchain.py --root "$TC" --jobs 8 publish --guest-arch aarch64 --out "$BASE/main")
+python3 -B tests/browser/smp/rust_svc_bench.py "$OUT/wwwroot" --main "$BASE/main/wwwroot" --repeat 3 --iterations 5000
+git worktree remove "$BASE/src"
+```
 
-| 循环内容 | vCPU | 关闭直接入口（ms） | 开启直接入口（ms） | 关闭耗时 / 开启耗时 |
+2026-12-14，Apple M5 Max，Chrome 158.0.8127.108，AArch64 SMP Release。基线为 `main` 的 `65a5aaa2`，重构分支为 `0f0ee47e`。四个 pthread 各执行 5,000 次循环。下表为三次 guest 计时的中位数，关闭调度计数，不含浏览器启动。
+
+| 负载 | vCPU | main (ms) | 重构分支 (ms) | main 耗时 / 分支耗时 |
 | --- | ---: | ---: | ---: | ---: |
-| gettid、getpid | 2 | 24.855 | 11.025 | 2.25× |
-| gettid、getpid | 4 | 25.870 | 10.745 | 2.41× |
-| gettid、sched_getscheduler、clock_gettime | 2 | 46.625 | 20.410 | 2.28× |
-| 同上 | 4 | 48.040 | 13.900 | 3.46× |
-| dup 或 F_DUPFD_CLOEXEC、F_GETFD、pread、close | 2 | 134.990 | 135.720 | 0.995× |
-| 同上 | 4 | 137.315 | 136.985 | 1.002× |
+| 身份查询 | 2 | 25.415 | 11.795 | 2.155× |
+| 身份查询 | 4 | 26.295 | 11.500 | 2.287× |
+| 时钟 | 2 | 46.730 | 17.790 | 2.627× |
+| 时钟 | 4 | 48.910 | 14.465 | 3.381× |
+| 复制、定位读取和关闭 | 2 | 130.855 | 24.395 | 5.364× |
+| 复制、定位读取和关闭 | 4 | 130.700 | 27.675 | 4.723× |
 
-第四批复制描述符的负载中只有 F_GETFD 可直接执行，整体耗时基本持平。基准未覆盖 Android 整机、GC 压力或其他浏览器。
-
-### 第五批文件操作
-
-沿用上面的机器、Chrome 版本和文件复制负载，四个线程各循环 5,000 次，开关各取七次，表内为中位数和最小至最大值。用同一份第五批发布包和相同 ELF 比较，`rustSvc=0` 关闭所有直接入口，仍使用 Rust 表。计时涵盖整个混合循环，不能分解出单独的 `pread64` 或 `dup` 加速比。
-
-| vCPU | 关闭直接入口（ms） | 开启直接入口（ms） | 中位数之比 |
-| ---: | ---: | ---: | ---: |
-| 2 | 139.100（137.650–145.535） | 103.400（75.315–127.295） | 1.345× |
-| 4 | 138.415（137.430–145.105） | 61.420（58.850–102.085） | 2.254× |
-
-开启后的样本波动较大。另一次带计数的运行中，四核时独占调度次数为 0、1、3，对应直接处理的定位读取分别为 19,867、16,268、3,668 次，总计 20,000 次读取。独占时间片会减少 Worker 的执行机会。带计数的样本未纳入上表。
-
-### 第六批文件操作与调度退避
-
-沿用第五批混合负载，同一台机器、同一 Chrome 版本、同一份 AArch64 SMP 发布包内交替开关直接入口，每组各七次。四个线程各执行 5,000 次循环。表内为 guest 耗时中位数和最小至最大值，计时期间关闭调度计数。
-
-| vCPU | 关闭直接入口（ms） | 开启直接入口（ms） | 中位数之比 |
-| ---: | ---: | ---: | ---: |
-| 2 | 137.590（136.555–138.330） | 27.000（26.190–29.030） | 5.096× |
-| 4 | 138.675（137.340–142.225） | 24.340（23.190–26.810） | 5.697× |
-
-已发布副本关闭后若要复用最低空号，Rust 直接在本轮分配，避免为该次复制停轮。另一次实验中，退避时将所有独占时间片限制在 8,192 条指令，关闭直接入口的 2、4 核中位数分别升至 156.000 和 164.840 ms。最终策略仅在首次退避使用这个上限，连续退避会[逐步恢复预算](browser-smp.md)，开关两组使用同一策略。
-
-每组另做三次带计数的运行。每次共 20,000 次定位读取，2 核由 Rust 直接完成 19,917 至 19,996 次，4 核完成 19,837 至 19,996 次。每次独占调度 0 或 1 次。此负载每次只读一个字节，多页读取另由生命周期测试验证。表中的比值反映整个混合循环的开关差异，不能推算 Android 整机加速或其他系统调用的覆盖率。
+样本只反映两个版本在这些循环上的整体差异。无法单独估算调度策略、某个 syscall 或 GC 的贡献，也不能据此推断 Android 整机性能。
 
 ## 接下来
 

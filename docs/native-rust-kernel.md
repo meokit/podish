@@ -124,9 +124,8 @@ The [ABI](../libfibercpu/src/kernel_dispatch.h) has four outcomes.
 The last direct PC and per-engine counts are copied back once per slice.
 A subsequent managed syscall takes precedence for restart bookkeeping.
 The owner adopts a parked wait through its original syscall handler without
-a second comparison or enqueue. Set `FIBERISH_DISABLE_NATIVE_VCPU=1` before
-starting the process to use the managed dispatcher for a comparison run.
-Either path uses the same Rust ticket allocator and buckets.
+a second comparison or enqueue. All paths use the same Rust ticket
+allocator and buckets.
 
 ## Futex queues and the SMP join
 
@@ -298,7 +297,7 @@ are independent of the mapping generation.
 
 ## Resident worker lifetime
 
-On Native AArch64 SMP builds, each background vCPU thread enters
+On Native AArch64 and i386 SMP builds, each background vCPU thread enters
 `fk_worker_loop` once per scheduler run. CPU lane zero stays on the owner.
 A worker accepts one job at a time. It spins briefly when the virtual CPUs
 fit the host, then parks on a condition variable. The worker claims a job
@@ -309,9 +308,8 @@ lets an active callback finish. Shutdown joins every thread before freeing
 its callback token. No Rust worker retains a guest pointer between jobs.
 
 The owner still chooses primary tasks and joins each cohort. Managed
-callbacks capture exceptions for rethrow after the join. The process-start
-switch `FIBERISH_DISABLE_RESIDENT_VCPU=1` selects the managed worker loop
-and the previous single replacement limit for paired measurements.
+callbacks capture exceptions for rethrow after the join. Rust runs the
+worker loop for the lifetime of each background vCPU.
 
 ## Dispatch of ordinary ready tasks
 
@@ -333,8 +331,7 @@ guest services. Unclaimed tasks keep their original positions. The task
 roots and generations stay local to the scheduler and never enter a
 checkpoint.
 
-Use `FIBERISH_DISABLE_READY_LEASES=1` to isolate ordinary dispatch while
-retaining resident workers and futex handoff. `FIBERISH_TRACE_READY_LEASES=1`
+`FIBERISH_TRACE_READY_LEASES=1`
 prints rounds, offers and claims on scheduler shutdown.
 
 ## Local dispatch of parked tasks
@@ -379,21 +376,18 @@ or local scheduling plan crosses a checkpoint.
 ## Native verification
 
 The macOS arm64 check used Rust 1.99.1 and .NET SDK 12.0.100-alpha.1.26604.107.
-The incremental .NET commands used `-p:FiberishSkipNativeBuild=true` with
-the existing C++ artifacts. The Rust library and managed code were rebuilt.
 The commands below include the C++ build for a fresh checkout.
 
 | Configuration | Passed | Skipped |
 | --- | ---: | ---: |
-| Rust debug and release, each | 211 | 0 |
-| Native Release | 3251 | 1 |
-| AArch64 SMP Debug | 3318 | 1 |
-| AArch64 and i386 SMP Release | 3327 | 1 |
+| Rust debug and release, each | 237 | 0 |
+| Native Release | 3243 | 1 |
+| AArch64 SMP Debug | 3308 | 1 |
+| i386 SMP Release | 3228 | 1 |
+| AArch64 and i386 SMP Release | 3317 | 1 |
 | NativeAOT AArch64 guest suite per vCPU count (1, 2, 4) | 15 | 0 |
-| Same binary, 4 vCPUs with `FIBERISH_DISABLE_NATIVE_VCPU=1` | 15 | 0 |
 
-The opt-out changes direct syscall dispatch. Both paths use the Rust VFS
-and memory manager. The .NET suites use normal test parallelism. The single existing skip is
+The .NET suites use normal test parallelism. The single existing skip is
 `NativeContainer_ImageBacked_StartStopStart_DoesNotLoseExecutable` because
 its guest asset is outside the fixture. Snapshot integration tests cover
 restoring process graphs, shared tmpfs and overlay mappings, open files and
@@ -410,6 +404,7 @@ cargo test --locked --release --manifest-path Fiberish.Kernel/Cargo.toml
 cargo clippy --manifest-path Fiberish.Kernel/Cargo.toml --all-targets -- -D warnings
 dotnet test Fiberish.Tests -c Release
 dotnet test Fiberish.Tests -p:AArch64Jit=ON
+dotnet test Fiberish.Tests -c Release -p:FiberI386Smp=true
 dotnet test Fiberish.Tests -c Release -p:AArch64Jit=ON -p:FiberI386Smp=true
 dotnet publish Podish.Cli -c Release -r osx-arm64 -p:AArch64Jit=ON -p:PublishAot=true -m:1
 cli=Podish.Cli/bin/aarch64-smp/Release/net12.0/osx-arm64/publish/Podish.Cli
@@ -433,13 +428,13 @@ For a dispatch microbenchmark, build `tests/aarch64/smp-syscall-stress.c` with
 the same Zig flags as the runner and pass `identity 200000`. Four guest
 threads each check gettid and getpid 200,000 times. The expected checksum is
 2,000,000. For a blocking comparison use `smp-futex-stress 10000 queued`
-with checksum 50,005,000. Run the same binary with four vCPUs and region JIT,
-with and without the opt-out above. Discard one warmup per variant and
+with checksum 50,005,000. Build the CLI from `main` in a separate
+worktree using the same SDK, architecture and publish options as this
+branch. Record both commit IDs. Run the same guest ELF on each CLI with
+four vCPUs and region JIT. Discard one warmup per variant and
 alternate the order of paired runs. The printed time covers the guest loop
 through thread joins, excluding CLI startup.
 
-To measure the effect of same-slice resumption alone, keep direct entry
-enabled and compare the default with `FIBERISH_DISABLE_FUTEX_HANDOFF=1`.
 The `queued` mode requires one registered wait per iteration. The
 `handoff` mode requires registered waits in both directions, retrying
 empty wakes and periodically yielding for single-vCPU progress. With
@@ -447,9 +442,7 @@ empty wakes and periodically yielding for single-vCPU progress. With
 The guest checks the payload after each handoff. Which wakes can finish
 before a join depends on host scheduling.
 
-To compare local dispatch with owner delivery, run the same NativeAOT
-binary with and without `FIBERISH_DISABLE_LOCAL_FUTEX=1`. Leave the direct
-entry and same-slice paths enabled. Run `smp-futex-stress 100 parked` on
+Run `smp-futex-stress 100 parked` on
 four vCPUs. The producer sleeps for 4 ms before each wake while a third
 thread remains runnable. The guest reports the mean wake-to-acknowledgement
 interval in `wake-ack-ns`, including clock reads, retries and scheduling.
@@ -464,7 +457,7 @@ payload and checksum. The reported `batch-ack-ns` covers wake retries and
 the last acknowledgement, excluding the 4 ms pre-wake sleep. The pinned
 scheduler tests separately assert the eight-task limit and owner fallback.
 
-### Resident worker comparison
+### Historical resident worker comparison
 
 An osx-arm64 NativeAOT run at d303e245 used four vCPUs with region JIT.
 The numbers below are medians of nine paired runs after one warmup per
@@ -483,11 +476,11 @@ limit, so this measurement cannot attribute a change to either alone.
 These are single-host observations. They do not measure GC pauses, memory
 use, filesystem performance or the cost of VMA property access.
 
-### Ordinary ready task comparison
+### Historical ordinary ready task comparison
 
 Build [smp-ready-stress.c](../tests/aarch64/smp-ready-stress.c) with the
-same runner flags. Run `smp-ready-stress 15000000` with region JIT and
-toggle `FIBERISH_DISABLE_READY_LEASES=1`. Eight workers compute independent
+same runner flags. Run `smp-ready-stress 15000000` with region JIT on the
+two builds. Eight workers compute independent
 recurrences. The guest verifies each result by repeating it serially after
 the timed section. The expected checksum is `e1bed9de60c48ec9`.
 

@@ -97,12 +97,11 @@ Native writes the result register only when that flag is set, truncating to
 32 bits on i386. The legacy 0x80 native hook registration replaces the frame
 hook, and custom managed interrupt handlers retain the original behavior.
 
-For comparisons, set `FIBERISH_DISABLE_SYSCALL_FRAME=1` to avoid registering the
-frame hook (default is enabled in serial builds), or
-`FIBERISH_DISABLE_IMMEDIATE_SYSCALLS=1` to disable the managed immediate
-selection separately. Neither switch changes syscall semantics.
+For new comparisons build `main` and the current branch separately with the
+same settings and run identical guest binaries. Serial builds register
+the frame hook and use immediate dispatch for eligible calls.
 
-Same-binary A/B with only the frame hook toggled, five alternating runs per
+The historical frame-hook experiment below used five alternating runs per
 configuration, .NET 12 Native managed JIT (tiered compilation disabled) and
 same 1.5m native guest-specific artifact. JIT columns use
 `JitMode=exact,JitHotThreshold=32`; off columns use the interpreter.
