@@ -160,9 +160,17 @@ public sealed class FileGraphCaptureContext(Func<LinuxFile, string> guestPath, C
     internal const string HostlessDatagramKind = "fiberish.private-socket.hostless-udp.v1";
     internal const int MaximumAnonymousPipeBytes = 64 * 1024 * 1024;
     internal const int MaximumMemfdPageBytes = 64 * 1024 * 1024;
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeCaptureIds<LinuxFile> _ids = new();
+#else
     private readonly Dictionary<LinuxFile, int> _ids = new(ReferenceEqualityComparer.Instance);
+#endif
     private readonly Dictionary<Inode, LinuxFile> _singleDeviceDescriptions = new(ReferenceEqualityComparer.Instance);
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeCaptureIds<Inode> _lostMappingIds = new();
+#else
     private readonly Dictionary<Inode, int> _lostMappingIds = new(ReferenceEqualityComparer.Instance);
+#endif
     private readonly Dictionary<UnixSocketInode, HashSet<FiberTask>> _approvedDaemonSockets = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>Admit a daemon-owned socket and only the specified host-service waiter's registrations.</summary>
@@ -175,10 +183,17 @@ public sealed class FileGraphCaptureContext(Func<LinuxFile, string> guestPath, C
             _approvedDaemonSockets.Add(socket, tasks = new HashSet<FiberTask>(ReferenceEqualityComparer.Instance));
         tasks.Add(task);
     }
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeCaptureIds<Dentry> _pinnedDentryIds = new();
+    private readonly NativeCaptureIds<Dentry> _historicalDirectoryIds = new();
+    private readonly NativeCaptureIds<Inode> _anonymousIds = new();
+    private readonly NativeCaptureIds<Inode> _sharedFutexFileIds = new();
+#else
     private readonly Dictionary<Dentry, int> _pinnedDentryIds = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Dentry, int> _historicalDirectoryIds = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Inode, int> _anonymousIds = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Inode, int> _sharedFutexFileIds = new(ReferenceEqualityComparer.Instance);
+#endif
     private readonly List<(int Id, Inode Inode)> _deferredIo = [];
     private readonly List<(FileDescriptionSnapshot Entry, LinuxFile File, IFilePrivateSnapshot Codec)> _deferredEvdev = [];
     private readonly HashSet<EpollInode> _capturedEpolls = new(ReferenceEqualityComparer.Instance);
@@ -197,7 +212,11 @@ public sealed class FileGraphCaptureContext(Func<LinuxFile, string> guestPath, C
     private readonly Dictionary<LayerSuperBlock, byte[]> _layerDigests =
         rootOverlay?.CreateLayerDigestCache() ?? new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<int, LinuxFile> _binderFiles = [];
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeCaptureIds<Inode> _ghostIds = new();
+#else
     private readonly Dictionary<Inode, int> _ghostIds = new(ReferenceEqualityComparer.Instance);
+#endif
     private readonly Dictionary<Inode, List<FileDescriptionSnapshot>> _hostDescriptions = new(ReferenceEqualityComparer.Instance);
     private long _ghostBytes;
     private long _anonymousPipeCapacity;
@@ -1165,16 +1184,27 @@ public sealed class FileGraphRestoreContext : IDisposable
         long totalGhostBytes = 0;
         foreach (var ghost in snapshot.Ghosts)
         {
+#if FIBER_NATIVE_KERNEL
+            if (ghost == null || ghost.Content == null || !NativeRestoreFiles.GhostBudget(ghost.Id, ghost.Content.Length, totalGhostBytes) ||
+                !_ghosts.TryAdd(ghost.Id, ghost)) throw new InvalidDataException("Invalid ghost file or data budget.");
+            totalGhostBytes += ghost.Content.Length;
+#else
             if (ghost == null || ghost.Id < 0 || ghost.Content == null || ghost.Content.Length > 16 * 1024 * 1024 ||
                 !_ghosts.TryAdd(ghost.Id, ghost)) throw new InvalidDataException("Invalid ghost file.");
             totalGhostBytes += ghost.Content.Length;
             if (totalGhostBytes > 64 * 1024 * 1024) throw new InvalidDataException("Ghost file data exceeds limit.");
+#endif
         }
         var ghostIdentities = new Dictionary<int, HostfsFileSnapshot>();
         foreach (var entry in snapshot.Descriptions)
         {
-            if (entry == null || entry.Id < 0 || string.IsNullOrEmpty(entry.Kind) || entry.Position < 0 ||
+            if (entry == null ||
+#if FIBER_NATIVE_KERNEL
+                !NativeRestoreFiles.DescriptionFields(entry.Id, true, !string.IsNullOrEmpty(entry.Kind), entry.Position, (uint)entry.Flags) ||
+#else
+                entry.Id < 0 || string.IsNullOrEmpty(entry.Kind) || entry.Position < 0 ||
                 (entry.Flags & FileFlags.O_ACCMODE) == FileFlags.O_ACCMODE ||
+#endif
 #if FIBER_NATIVE_KERNEL
                 !_nativeGraph.Description(entry.Id))
 #else
@@ -1621,29 +1651,53 @@ public sealed class FileGraphRestoreContext : IDisposable
         if (_sharedFutexResolved == null)
         {
             var groups = _sharedFutexFiles;
+#if FIBER_NATIVE_KERNEL
+            if (!_nativeGraph.FutexBegin(groups.Count)) throw new InvalidDataException("Too many shared futex identities.");
+#else
             if (groups.Count > 65536) throw new InvalidDataException("Too many shared futex identities.");
+#endif
             var resolved = new Inode[groups.Count];
+#if !FIBER_NATIVE_KERNEL
             var descriptions = new HashSet<int>();
             var inodes = new HashSet<Inode>(ReferenceEqualityComparer.Instance);
+#endif
             for (var index = 0; index < groups.Count; index++)
             {
                 var group = groups[index];
-                if (group == null || group.Count == 0 || group.Count > 65536)
+                if (group == null ||
+#if FIBER_NATIVE_KERNEL
+                    !_nativeGraph.FutexGroup(index, group.Count))
+#else
+                    group.Count == 0 || group.Count > 65536)
+#endif
                     throw new InvalidDataException("Invalid shared futex identity group.");
                 Inode? expected = null;
                 foreach (var description in group)
                 {
-                    if (!descriptions.Add(description) || !_entries.TryGetValue(description, out var entry) ||
+                    if (
+#if !FIBER_NATIVE_KERNEL
+                        !descriptions.Add(description) ||
+#endif
+                        !_entries.TryGetValue(description, out var entry) ||
                         entry.Kind is not (FileGraphCaptureContext.MountedTmpfsKind or FileGraphCaptureContext.OverlayUpperKind or
                             FileGraphCaptureContext.OverlayPinnedKind or FileGraphCaptureContext.OverlayHistoricalPinnedKind))
                         throw new InvalidDataException("Invalid shared futex file description.");
                     using var file = GetOwnedReference(description);
                     var inode = file.OpenedInode;
-                    if (inode?.Type != InodeType.File || (expected != null && !ReferenceEquals(expected, inode)))
+                    if (inode?.Type != InodeType.File ||
+#if FIBER_NATIVE_KERNEL
+                        !_nativeGraph.FutexItem(index, description, inode))
+#else
+                        (expected != null && !ReferenceEquals(expected, inode)))
+#endif
                         throw new InvalidDataException("Shared futex aliases restored as different inodes.");
                     expected = inode;
                 }
-                if (expected == null || !inodes.Add(expected))
+                if (expected == null
+#if !FIBER_NATIVE_KERNEL
+                    || !inodes.Add(expected)
+#endif
+                    )
                     throw new InvalidDataException("Distinct shared futex identities restored as one inode.");
                 resolved[index] = expected;
             }
@@ -1653,7 +1707,12 @@ public sealed class FileGraphRestoreContext : IDisposable
                     FileGraphCaptureContext.OverlayPinnedKind or FileGraphCaptureContext.OverlayHistoricalPinnedKind))
                 {
                     using var file = GetOwnedReference(entry.Id);
-                    if (file.OpenedInode?.Type == InodeType.File && !descriptions.Contains(entry.Id))
+                    if (file.OpenedInode?.Type == InodeType.File &&
+#if FIBER_NATIVE_KERNEL
+                        !_nativeGraph.FutexCovered(entry.Id))
+#else
+                        !descriptions.Contains(entry.Id))
+#endif
                         throw new InvalidDataException("Shared futex file identity partition is incomplete.");
                 }
             _sharedFutexResolved = resolved;

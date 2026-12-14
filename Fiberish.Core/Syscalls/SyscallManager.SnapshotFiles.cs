@@ -304,8 +304,13 @@ public partial class SyscallManager
         ArgumentNullException.ThrowIfNull(resolvePath);
         if (CurrentFdTable.IsShared) throw new InvalidOperationException("The destination file table must not be shared.");
         if (FDs.Count != 0) throw new InvalidOperationException("The destination file table must be empty.");
+#if FIBER_NATIVE_KERNEL
+        if (snapshot.Descriptions == null || snapshot.Descriptors == null ||
+            !NativeRestoreFiles.TableHeader(snapshot.Version, snapshot.Descriptions.Count, snapshot.Descriptors.Count))
+#else
         if (snapshot.Version != 1 || snapshot.Descriptions == null || snapshot.Descriptors == null ||
             snapshot.Descriptions.Count > MaxSnapshotDescriptors || snapshot.Descriptors.Count > MaxSnapshotDescriptors)
+#endif
             throw new InvalidDataException("Invalid file table snapshot.");
 #if FIBER_NATIVE_KERNEL
         using var nativePlan = new NativeRestoreFiles();
@@ -313,9 +318,15 @@ public partial class SyscallManager
         var descriptions = new Dictionary<int, FileDescriptionSnapshot>();
         foreach (var entry in snapshot.Descriptions)
         {
-            if (entry == null || entry.Id < 0 || string.IsNullOrEmpty(entry.GuestPath) || entry.GuestPath[0] != '/' ||
+            if (entry == null ||
+#if FIBER_NATIVE_KERNEL
+                !NativeRestoreFiles.DescriptionFields(entry.Id, !string.IsNullOrEmpty(entry.GuestPath) && entry.GuestPath[0] == '/',
+                    !string.IsNullOrEmpty(entry.Kind), entry.Position, (uint)entry.Flags) || entry.GhostId != null ||
+#else
+                entry.Id < 0 || string.IsNullOrEmpty(entry.GuestPath) || entry.GuestPath[0] != '/' ||
                 string.IsNullOrEmpty(entry.Kind) || entry.Position < 0 || entry.GhostId != null ||
                 (entry.Flags & FileFlags.O_ACCMODE) == FileFlags.O_ACCMODE ||
+#endif
 #if FIBER_NATIVE_KERNEL
                 !nativePlan.Description(entry.Id) ||
 #else
@@ -323,7 +334,12 @@ public partial class SyscallManager
 #endif
                 (entry.Kind == HostfsFileSnapshotKind
                     ? entry.Hostfs == null || entry.PrivateData != null || !IsValidHostfsSnapshot(entry.Hostfs) || entry.Hostfs.Flags != entry.Flags || entry.Hostfs.Position != entry.Position
-                    : entry.Hostfs != null || entry.PrivateData == null || entry.PrivateData.Length > MaxPrivateSnapshotBytes))
+                    : entry.Hostfs != null || entry.PrivateData == null ||
+#if FIBER_NATIVE_KERNEL
+                      !NativeRestoreFiles.PrivateSize(entry.PrivateData.Length)))
+#else
+                      entry.PrivateData.Length > MaxPrivateSnapshotBytes))
+#endif
                 throw new InvalidDataException("Invalid file description snapshot.");
 #if FIBER_NATIVE_KERNEL
             descriptions.Add(entry.Id, entry);

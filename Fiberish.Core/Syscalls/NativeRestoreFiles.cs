@@ -8,6 +8,15 @@ namespace Fiberish.Syscalls;
 
 internal sealed class NativeRestoreFiles : SafeHandleZeroOrMinusOneIsInvalid
 {
+    internal static bool TableHeader(int version, long descriptions, long slots) => fk_restore_table_header(version, descriptions, slots) != 0;
+    internal static bool DescriptionFields(int id, bool path, bool kind, long position, uint flags) =>
+        fk_restore_description_fields(id, path ? 1 : 0, kind ? 1 : 0, position, flags) != 0;
+    internal static bool GhostBudget(int id, long length, long total) => fk_restore_ghost_budget(id, length, total) != 0;
+    internal static bool PrivateSize(long length) => fk_restore_private_size(length) != 0;
+    [DllImport(Lib)] private static extern int fk_restore_table_header(int version, long descriptions, long slots);
+    [DllImport(Lib)] private static extern int fk_restore_description_fields(int id, int path, int kind, long position, uint flags);
+    [DllImport(Lib)] private static extern int fk_restore_ghost_budget(int id, long length, long total);
+    [DllImport(Lib)] private static extern int fk_restore_private_size(long length);
     internal NativeRestoreFiles() : base(true) => SetHandle(fk_restore_files_new());
     internal int Root(int id, int next, out int index)
     {
@@ -29,6 +38,11 @@ internal sealed class NativeRestoreFiles : SafeHandleZeroOrMinusOneIsInvalid
         return [.. order];
     }
     internal bool Description(int id) => fk_restore_description(this, id) != 0;
+    internal bool FutexBegin(int groups) => fk_restore_futex_begin(this, groups) != 0;
+    internal bool FutexGroup(int index, int count) => fk_restore_futex_group(this, (nuint)index, count) != 0;
+    internal bool FutexItem(int group, int description, Inode inode) =>
+        fk_restore_futex_item(this, (nuint)group, description, NativeCaptureIds<Inode>.IdentityOf(inode)) != 0;
+    internal bool FutexCovered(int description) => fk_restore_futex_covered(this, description) != 0;
     internal bool Slot(int number, int description, int index, bool requireDescription) =>
         fk_restore_slot(this, number, description, (nuint)index, requireDescription ? 1 : 0) != 0;
     internal bool AllDescriptionsUsed => fk_restore_descriptions_used(this) != 0;
@@ -91,6 +105,10 @@ internal sealed class NativeRestoreFiles : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern void fk_restore_epoll_edge(NativeRestoreFiles plan, int parent, int child);
     [DllImport(Lib)] private static extern int fk_restore_epoll_order(NativeRestoreFiles plan, [Out] int[] order, nuint count);
     [DllImport(Lib)] private static extern int fk_restore_description(NativeRestoreFiles plan, int id);
+    [DllImport(Lib)] private static extern int fk_restore_futex_begin(NativeRestoreFiles plan, int groups);
+    [DllImport(Lib)] private static extern int fk_restore_futex_group(NativeRestoreFiles plan, nuint index, int count);
+    [DllImport(Lib)] private static extern int fk_restore_futex_item(NativeRestoreFiles plan, nuint group, int description, ulong inode);
+    [DllImport(Lib)] private static extern int fk_restore_futex_covered(NativeRestoreFiles plan, int description);
     [DllImport(Lib)] private static extern int fk_restore_slot(NativeRestoreFiles plan, int number, int description, nuint index, int requireDescription);
     [DllImport(Lib)] private static extern int fk_restore_descriptions_used(NativeRestoreFiles plan);
     [DllImport(Lib)] private static extern nuint fk_restore_slot_order(NativeRestoreFiles plan, [Out] nuint[] slots, nuint count);

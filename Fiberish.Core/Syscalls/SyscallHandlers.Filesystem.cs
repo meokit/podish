@@ -379,15 +379,30 @@ public partial class SyscallManager
 
     private async ValueTask<int> SysFallocate(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
+#if !FIBER_NATIVE_KERNEL
         const int FallocFlKeepSize = 0x01;
         const int FallocFlPunchHole = 0x02;
         const int supportedFlags = FallocFlKeepSize | FallocFlPunchHole;
+#endif
 
         var fd = (int)a1;
         var mode = unchecked((int)a2);
         var offset = (long)(((ulong)a4 << 32) | a3);
         var length = (long)(((ulong)a6 << 32) | a5);
 
+#if FIBER_NATIVE_KERNEL
+        var argumentError = NativeNameiPolicy.FallocateArgs(mode, offset, length);
+        if (argumentError != 0) return argumentError;
+        var file = GetIoFD(fd);
+        var inode = file?.OpenedInode;
+        var action = NativeNameiPolicy.Fallocate(mode, offset, length, inode != null,
+            inode?.Type == InodeType.Directory,
+            file != null && (file.Flags & (FileFlags.O_WRONLY | FileFlags.O_RDWR)) != 0,
+            inode is TmpfsInode { BlocksNewWrites: true }, inode?.Size ?? 0);
+        if (action <= 0) return action;
+        if (action == 1) return inode!.PunchHole(offset, length, CreateFileMutationContext(engine));
+        return await TruncateOpenFile(engine, file!, inode!, offset + length, true);
+#else
         if (mode < 0 || (mode & ~supportedFlags) != 0)
             return -(int)Errno.EOPNOTSUPP;
         if (offset < 0 || length <= 0)
@@ -431,6 +446,7 @@ public partial class SyscallManager
             return 0;
 
         return await TruncateOpenFile(engine, file, file.OpenedInode, endOffset, true);
+#endif
     }
 
     private async ValueTask<int> SysRmdir(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
@@ -1137,12 +1153,22 @@ public partial class SyscallManager
         var dirfd = (int)a1;
         var timesAddr = a3;
         var flags = a4;
+#if FIBER_NATIVE_KERNEL
+        var preflight = NativeNameiPolicy.UtimensPreflight(flags, dirfd, a2 == 0);
+        if (preflight != 0) return preflight;
+#else
         var knownFlags = LinuxConstants.AT_EMPTY_PATH | LinuxConstants.AT_SYMLINK_NOFOLLOW;
         if ((flags & ~knownFlags) != 0) return -(int)Errno.EINVAL;
+#endif
 
         PathLocation loc;
         if (a2 == 0)
         {
+#if FIBER_NATIVE_KERNEL
+            var route = NativeNameiPolicy.UtimensPath(flags, dirfd, true, true, false, pinnedFile != null);
+            if (route < 0) return route;
+            loc = pinnedFile!.LivePath;
+#else
             if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
                 return -(int)Errno.EFAULT;
             if ((flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) != 0)
@@ -1154,12 +1180,23 @@ public partial class SyscallManager
 #endif
             if (file == null) return -(int)Errno.EBADF;
             loc = file.LivePath;
+#endif
         }
         else
         {
             var pathErr = ReadPathArgumentBytes(a2, out var path, allowEmpty: true);
             if (pathErr != 0) return pathErr;
             using var pathLease = path;
+#if FIBER_NATIVE_KERNEL
+            var route = NativeNameiPolicy.UtimensPath(flags, dirfd, false, path.IsEmpty, path.IsAbsolute, pinnedFile != null);
+            if (route < 0) return route;
+            if (route is 1 or 2)
+            {
+                loc = route == 1 ? CurrentWorkingDirectory : pinnedFile!.LivePath;
+                goto LocResolvedUtimens32;
+            }
+            PathLocation startLoc = route == 3 ? pinnedFile!.LivePath : default;
+#else
             if ((flags & LinuxConstants.AT_EMPTY_PATH) != 0 && path.IsEmpty)
             {
                 if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
@@ -1188,6 +1225,7 @@ public partial class SyscallManager
                 if (fdir == null) return -(int)Errno.EBADF;
                 startLoc = fdir.LivePath;
             }
+#endif
 
             var followLink = (flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) == 0;
             var lookup = PathWalker.PathWalkState(
@@ -1257,12 +1295,22 @@ LocResolvedUtimens32:
         var dirfd = (int)a1;
         var timesAddr = a3;
         var flags = a4;
+#if FIBER_NATIVE_KERNEL
+        var preflight = NativeNameiPolicy.UtimensPreflight(flags, dirfd, a2 == 0);
+        if (preflight != 0) return preflight;
+#else
         var knownFlags = LinuxConstants.AT_EMPTY_PATH | LinuxConstants.AT_SYMLINK_NOFOLLOW;
         if ((flags & ~knownFlags) != 0) return -(int)Errno.EINVAL;
+#endif
 
         PathLocation loc;
         if (a2 == 0)
         {
+#if FIBER_NATIVE_KERNEL
+            var route = NativeNameiPolicy.UtimensPath(flags, dirfd, true, true, false, pinnedFile != null);
+            if (route < 0) return route;
+            loc = pinnedFile!.LivePath;
+#else
             if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
                 return -(int)Errno.EFAULT;
             if ((flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) != 0)
@@ -1274,12 +1322,23 @@ LocResolvedUtimens32:
 #endif
             if (file == null) return -(int)Errno.EBADF;
             loc = file.LivePath;
+#endif
         }
         else
         {
             var pathErr = ReadPathArgumentBytes(a2, out var path, allowEmpty: true);
             if (pathErr != 0) return pathErr;
             using var pathLease = path;
+#if FIBER_NATIVE_KERNEL
+            var route = NativeNameiPolicy.UtimensPath(flags, dirfd, false, path.IsEmpty, path.IsAbsolute, pinnedFile != null);
+            if (route < 0) return route;
+            if (route is 1 or 2)
+            {
+                loc = route == 1 ? CurrentWorkingDirectory : pinnedFile!.LivePath;
+                goto LocResolvedUtimens64;
+            }
+            PathLocation startLoc = route == 3 ? pinnedFile!.LivePath : default;
+#else
             if ((flags & LinuxConstants.AT_EMPTY_PATH) != 0 && path.IsEmpty)
             {
                 if (dirfd == unchecked((int)LinuxConstants.AT_FDCWD))
@@ -1308,6 +1367,7 @@ LocResolvedUtimens32:
                 if (fdir == null) return -(int)Errno.EBADF;
                 startLoc = fdir.LivePath;
             }
+#endif
 
             var followLink = (flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) == 0;
             var lookup = PathWalker.PathWalkState(

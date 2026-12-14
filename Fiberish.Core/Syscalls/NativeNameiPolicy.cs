@@ -25,6 +25,12 @@ internal static class NativeNameiPolicy
     internal static int TimePermission(bool process, bool owner, bool current, int atime, int mtime) =>
         fk_namei_time_permission(B(process), B(owner), B(current), atime, mtime);
     internal static bool TimevalValid(int atime, int mtime) => fk_namei_timeval_valid(atime, mtime) != 0;
+    internal static int UtimensPreflight(uint flags, int fd, bool nullPath) => fk_namei_utimens_preflight(flags, fd, B(nullPath));
+    internal static int UtimensPath(uint flags, int fd, bool nullPath, bool empty, bool absolute, bool exists) =>
+        fk_namei_utimens_path(flags, fd, B(nullPath), B(empty), B(absolute), B(exists));
+    internal static int FallocateArgs(int mode, long offset, long length) => fk_namei_fallocate_args(mode, offset, length);
+    internal static int Fallocate(int mode, long offset, long length, bool exists, bool directory, bool writable, bool blocked, ulong size) =>
+        fk_namei_fallocate(mode, offset, length, B(exists), B(directory), B(writable), B(blocked), size);
     internal static OpenPlan Open(uint flags) => fk_namei_open_plan(flags);
     internal static int OpenTarget(uint flags, bool exists, InodeType type) => fk_namei_open_target(flags, B(exists), (uint)type);
     internal static int OpenReadOnly(uint flags, InodeType type, bool readOnly) => fk_namei_open_readonly(flags, (uint)type, B(readOnly));
@@ -63,6 +69,10 @@ internal static class NativeNameiPolicy
     [DllImport(Lib)] private static extern int fk_namei_time_action(int current, int nanoseconds);
     [DllImport(Lib)] private static extern int fk_namei_time_permission(int process, int owner, int current, int atime, int mtime);
     [DllImport(Lib)] private static extern int fk_namei_timeval_valid(int atime, int mtime);
+    [DllImport(Lib)] private static extern int fk_namei_utimens_preflight(uint flags, int fd, int nullPath);
+    [DllImport(Lib)] private static extern int fk_namei_utimens_path(uint flags, int fd, int nullPath, int empty, int absolute, int exists);
+    [DllImport(Lib)] private static extern int fk_namei_fallocate_args(int mode, long offset, long length);
+    [DllImport(Lib)] private static extern int fk_namei_fallocate(int mode, long offset, long length, int exists, int directory, int writable, int blocked, ulong size);
     [DllImport(Lib)] private static extern OpenPlan fk_namei_open_plan(uint flags);
     [DllImport(Lib)] private static extern int fk_namei_open_target(uint flags, int exists, uint type);
     [DllImport(Lib)] private static extern int fk_namei_open_readonly(uint flags, uint type, int readOnly);

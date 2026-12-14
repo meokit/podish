@@ -351,9 +351,114 @@ pub extern "C" fn fk_namei_timeval_valid(a: i32, m: i32) -> i32 {
     i32::from((0..1_000_000).contains(&a) && (0..1_000_000).contains(&m))
 }
 
+#[no_mangle]
+pub extern "C" fn fk_namei_utimens_preflight(flags: u32, fd: i32, null_path: i32) -> i32 {
+    if flags & !(0x100 | 0x1000) != 0 {
+        return -22;
+    }
+    if null_path != 0 {
+        if fd == -100 {
+            return -14;
+        }
+        if flags & 0x100 != 0 {
+            return -22;
+        }
+    }
+    0
+}
+
+// 0 = walk from cwd, 1 = cwd itself, 2 = fd itself, 3 = walk from fd.
+#[no_mangle]
+pub extern "C" fn fk_namei_utimens_path(
+    flags: u32,
+    fd: i32,
+    null_path: i32,
+    empty: i32,
+    absolute: i32,
+    exists: i32,
+) -> i32 {
+    if null_path != 0 || (flags & 0x1000 != 0 && empty != 0) {
+        if null_path == 0 && fd == -100 {
+            return 1;
+        }
+        return if exists != 0 { 2 } else { -9 };
+    }
+    if fd != -100 && absolute == 0 {
+        return if exists != 0 { 3 } else { -9 };
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn fk_namei_fallocate_args(mode: i32, offset: i64, length: i64) -> i32 {
+    if mode < 0 || mode & !3 != 0 {
+        -95
+    } else if offset < 0 || length <= 0 {
+        -22
+    } else {
+        0
+    }
+}
+
+// 0 = no effect, 1 = punch hole, 2 = truncate/extend; negative = errno.
+#[no_mangle]
+pub extern "C" fn fk_namei_fallocate(
+    mode: i32,
+    offset: i64,
+    length: i64,
+    exists: i32,
+    directory: i32,
+    writable: i32,
+    blocked: i32,
+    size: u64,
+) -> i32 {
+    if exists == 0 {
+        return -9;
+    }
+    if directory != 0 {
+        return -21;
+    }
+    let Some(end) = offset.checked_add(length) else {
+        return -27;
+    };
+    if mode & 2 != 0 {
+        if mode & 1 == 0 {
+            return -22;
+        }
+        if writable == 0 {
+            return -9;
+        }
+        if blocked != 0 {
+            return -1;
+        }
+        1
+    } else if mode & 1 != 0 || end <= size as i64 {
+        0
+    } else {
+        2
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn utimens_routing_and_fallocate_precedence() {
+        assert_eq!(fk_namei_utimens_preflight(0x2000, -100, 1), -22);
+        assert_eq!(fk_namei_utimens_preflight(0x100, -100, 1), -14);
+        assert_eq!(fk_namei_utimens_preflight(0x100, 4, 1), -22);
+        assert_eq!(fk_namei_utimens_path(0x1000, -100, 0, 1, 0, 0), 1);
+        assert_eq!(fk_namei_utimens_path(0, 4, 0, 0, 1, 0), 0);
+        assert_eq!(fk_namei_utimens_path(0, 4, 0, 0, 0, 0), -9);
+        assert_eq!(fk_namei_utimens_path(0, 4, 0, 0, 0, 1), 3);
+        assert_eq!(fk_namei_fallocate_args(4, -1, 0), -95);
+        assert_eq!(fk_namei_fallocate_args(0, -1, 0), -22);
+        assert_eq!(fk_namei_fallocate(2, i64::MAX, 1, 0, 0, 0, 0, 0), -9);
+        assert_eq!(fk_namei_fallocate(2, i64::MAX, 1, 1, 0, 0, 0, 0), -27);
+        assert_eq!(fk_namei_fallocate(2, 0, 1, 1, 0, 1, 0, 0), -22);
+        assert_eq!(fk_namei_fallocate(3, 0, 1, 1, 0, 1, 0, 0), 1);
+        assert_eq!(fk_namei_fallocate(0, 0, 1, 1, 0, 1, 0, 0), 2);
+    }
     #[test]
     fn timestamps_classify_and_apply_owner_policy() {
         assert_eq!(fk_namei_time_action(0, -1), -22);

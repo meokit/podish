@@ -1,6 +1,39 @@
 //! Validation and deterministic descriptor reconstruction for VFS snapshots.
 use std::collections::{BTreeMap, BTreeSet};
 
+#[no_mangle]
+pub extern "C" fn fk_restore_table_header(version: i32, descriptions: i64, slots: i64) -> i32 {
+    i32::from(version == 1 && (0..=65536).contains(&descriptions) && (0..=65536).contains(&slots))
+}
+
+#[no_mangle]
+pub extern "C" fn fk_restore_description_fields(
+    id: i32,
+    path: i32,
+    kind: i32,
+    position: i64,
+    flags: u32,
+) -> i32 {
+    i32::from(id >= 0 && path != 0 && kind != 0 && position >= 0 && flags & 3 != 3)
+}
+
+#[no_mangle]
+pub extern "C" fn fk_restore_ghost_budget(id: i32, length: i64, total: i64) -> i32 {
+    i32::from(
+        id >= 0
+            && (0..=16 * 1024 * 1024).contains(&length)
+            && total >= 0
+            && total
+                .checked_add(length)
+                .is_some_and(|n| n <= 64 * 1024 * 1024),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn fk_restore_private_size(length: i64) -> i32 {
+    i32::from((0..=16 * 1024 * 1024).contains(&length))
+}
+
 pub struct RestoreFiles {
     anonymous: Anonymous,
     descriptions: BTreeSet<i32>,
@@ -12,6 +45,10 @@ pub struct RestoreFiles {
     epoll_nodes: Vec<i32>,
     epoll_edges: Vec<(i32, i32)>,
     opened: BTreeMap<i32, usize>,
+    futex_descriptions: BTreeSet<i32>,
+    futex_inodes: BTreeMap<u64, usize>,
+    futex_group_inode: BTreeMap<usize, u64>,
+    futex_groups: usize,
 }
 #[no_mangle]
 pub extern "C" fn fk_restore_files_new() -> *mut RestoreFiles {
@@ -26,7 +63,84 @@ pub extern "C" fn fk_restore_files_new() -> *mut RestoreFiles {
         epoll_nodes: Vec::new(),
         epoll_edges: Vec::new(),
         opened: BTreeMap::new(),
+        futex_descriptions: BTreeSet::new(),
+        futex_inodes: BTreeMap::new(),
+        futex_group_inode: BTreeMap::new(),
+        futex_groups: 0,
     }))
+}
+
+#[no_mangle]
+pub extern "C" fn fk_capture_ids_new() -> *mut BTreeMap<u64, i32> {
+    Box::into_raw(Box::default())
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_capture_ids_drop(ids: *mut BTreeMap<u64, i32>) {
+    drop(Box::from_raw(ids));
+}
+// Lookup returns -1 if absent; values are nonnegative snapshot IDs.
+#[no_mangle]
+pub extern "C" fn fk_capture_ids_lookup(ids: &BTreeMap<u64, i32>, key: u64) -> i32 {
+    ids.get(&key).copied().unwrap_or(-1)
+}
+#[no_mangle]
+pub extern "C" fn fk_capture_ids_count(ids: &BTreeMap<u64, i32>) -> usize {
+    ids.len()
+}
+#[no_mangle]
+pub extern "C" fn fk_capture_ids_add(ids: &mut BTreeMap<u64, i32>, key: u64, value: i32) -> i32 {
+    if key == 0 || value < 0 || ids.contains_key(&key) {
+        return 0;
+    }
+    ids.insert(key, value);
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn fk_restore_futex_begin(plan: &mut RestoreFiles, groups: i32) -> i32 {
+    if !(0..=65536).contains(&groups) {
+        return 0;
+    }
+    plan.futex_descriptions.clear();
+    plan.futex_inodes.clear();
+    plan.futex_group_inode.clear();
+    plan.futex_groups = groups as usize;
+    1
+}
+#[no_mangle]
+pub extern "C" fn fk_restore_futex_group(plan: &RestoreFiles, index: usize, count: i32) -> i32 {
+    (index < plan.futex_groups && (1..=65536).contains(&count)) as i32
+}
+#[no_mangle]
+pub extern "C" fn fk_restore_futex_item(
+    plan: &mut RestoreFiles,
+    group: usize,
+    description: i32,
+    inode: u64,
+) -> i32 {
+    if group >= plan.futex_groups
+        || description < 0
+        || inode == 0
+        || plan.futex_descriptions.contains(&description)
+        || plan
+            .futex_group_inode
+            .get(&group)
+            .is_some_and(|&existing| existing != inode)
+        || plan
+            .futex_inodes
+            .get(&inode)
+            .is_some_and(|&existing| existing != group)
+    {
+        return 0;
+    }
+    plan.futex_descriptions.insert(description);
+    plan.futex_group_inode.insert(group, inode);
+    plan.futex_inodes.insert(inode, group);
+    1
+}
+#[no_mangle]
+pub extern "C" fn fk_restore_futex_covered(plan: &RestoreFiles, description: i32) -> i32 {
+    plan.futex_descriptions.contains(&description) as i32
 }
 #[no_mangle]
 pub unsafe extern "C" fn fk_restore_files_drop(plan: *mut RestoreFiles) {
@@ -257,6 +371,40 @@ pub unsafe extern "C" fn fk_restore_epoll_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_and_data_limits_validate_boundaries() {
+        assert_eq!(fk_restore_table_header(1, 65536, 0), 1);
+        assert_eq!(fk_restore_table_header(1, 65537, 0), 0);
+        assert_eq!(fk_restore_table_header(2, 0, 0), 0);
+        assert_eq!(fk_restore_description_fields(0, 1, 1, 0, 3), 0);
+        assert_eq!(fk_restore_description_fields(0, 1, 1, 0, 2), 1);
+        assert_eq!(fk_restore_ghost_budget(0, 1, 64 * 1024 * 1024 - 1), 1);
+        assert_eq!(fk_restore_ghost_budget(0, 1, 64 * 1024 * 1024), 0);
+        assert_eq!(fk_restore_private_size(-1), 0);
+        assert_eq!(fk_restore_private_size(16 * 1024 * 1024), 1);
+    }
+
+    #[test]
+    fn capture_ids_and_futex_partition_reject_alias_collisions() {
+        let mut ids = BTreeMap::new();
+        assert_eq!(fk_capture_ids_lookup(&ids, 5), -1);
+        assert_eq!(fk_capture_ids_add(&mut ids, 5, 0), 1);
+        assert_eq!(fk_capture_ids_add(&mut ids, 5, 1), 0);
+        assert_eq!(fk_capture_ids_lookup(&ids, 5), 0);
+        assert_eq!(fk_capture_ids_count(&ids), 1);
+        let mut plan = unsafe { Box::from_raw(fk_restore_files_new()) };
+        assert_eq!(fk_restore_futex_begin(&mut plan, 2), 1);
+        assert_eq!(fk_restore_futex_group(&plan, 0, 0), 0);
+        assert_eq!(fk_restore_futex_group(&plan, 0, 2), 1);
+        assert_eq!(fk_restore_futex_item(&mut plan, 0, 10, 100), 1);
+        assert_eq!(fk_restore_futex_item(&mut plan, 0, 11, 101), 0);
+        assert_eq!(fk_restore_futex_item(&mut plan, 1, 12, 100), 0);
+        assert_eq!(fk_restore_futex_item(&mut plan, 1, 10, 101), 0);
+        assert_eq!(fk_restore_futex_item(&mut plan, 1, 12, 101), 1);
+        assert_eq!(fk_restore_futex_covered(&plan, 10), 1);
+        assert_eq!(fk_restore_futex_covered(&plan, 11), 0);
+    }
     #[test]
     fn opened_and_epoll_graph() {
         unsafe {
