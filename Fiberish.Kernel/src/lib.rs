@@ -1,3 +1,4 @@
+mod coherence;
 mod dac;
 mod dcache;
 mod epoll;

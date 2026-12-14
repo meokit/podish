@@ -25,14 +25,20 @@ public partial class VMAManager
     private static long _cowAllocReplaceCount;
     private readonly Dictionary<Inode, int> _mappedInodeRefCounts = [];
 
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeCoherence _coherence = new();
+#else
     private readonly List<CodeCacheResetEntry> _pendingCodeCacheResets = [];
     private readonly List<NativeRange> _pendingMetadataOnlyNativeRemaps = [];
     private readonly HashSet<ulong> _tbWpPages = [];
+#endif
     private readonly Dictionary<ulong, LockedGuestPageEntry> _lockedGuestPages = [];
     private readonly VmaList _vmas = new();
     private int _futexKeyRefCount = 1;
     private VmArea? _lastFaultVma;
+#if !FIBER_NATIVE_KERNEL
     private long _codeCacheSequence;
+#endif
     private int _sharedRefCount = 1;
 
     public VMAManager(MemoryRuntimeContext memoryContext)
@@ -56,7 +62,15 @@ public partial class VMAManager
 
     internal nuint AddressSpaceIdentity => AddressSpaceHandle?.Identity ?? 0;
 
+#if FIBER_NATIVE_KERNEL
+    private bool HasPendingRemaps => _coherence.HasRemaps;
+    private bool IsTbWriteProtected(ulong page) => _coherence.Protected(page);
+    internal long CurrentCodeCacheSequence => _coherence.Sequence;
+#else
+    private bool HasPendingRemaps => _pendingMetadataOnlyNativeRemaps.Count != 0;
+    private bool IsTbWriteProtected(ulong page) => _tbWpPages.Contains(page);
     internal long CurrentCodeCacheSequence => Interlocked.Read(ref _codeCacheSequence);
+#endif
     public long CurrentMapSequence => CurrentCodeCacheSequence;
 #if FIBER_NATIVE_KERNEL
     // Changes to VMA membership, bounds or native scalar metadata. This is
@@ -102,7 +116,11 @@ public partial class VMAManager
 
     internal long BumpCodeCacheSequence()
     {
+#if FIBER_NATIVE_KERNEL
+        return _coherence.Bump();
+#else
         return Interlocked.Increment(ref _codeCacheSequence);
+#endif
     }
 
     internal void RecordCodeCacheResetRange(long sequence, ulong addr, ulong len)
@@ -110,14 +128,21 @@ public partial class VMAManager
         if (len == 0) return;
         var (start, endExclusive) = ComputePageAlignedRange(addr, len);
         if (endExclusive <= start) return;
+#if FIBER_NATIVE_KERNEL
+        _coherence.Record(sequence, start, endExclusive - start);
+#else
         var range = new NativeRange(start, endExclusive - start);
         _pendingCodeCacheResets.Add(new CodeCacheResetEntry(sequence, range));
         if (_pendingCodeCacheResets.Count > MaxInvalidationEntries)
             CompactCodeCacheResetRanges(sequence);
+#endif
     }
 
     internal long CollectCodeCacheResetRangesSince(long seenSequence, List<NativeRange> output)
     {
+#if FIBER_NATIVE_KERNEL
+        return _coherence.Collect(seenSequence, output);
+#else
         output.Clear();
         var current = CurrentCodeCacheSequence;
         if (seenSequence >= current) return current;
@@ -132,10 +157,14 @@ public partial class VMAManager
             MergeRangesInPlace(output);
 
         return current;
+#endif
     }
 
     internal void PruneCodeCacheResetRanges(long minSeenSequence)
     {
+#if FIBER_NATIVE_KERNEL
+        _coherence.Prune(minSeenSequence);
+#else
         if (_pendingCodeCacheResets.Count == 0) return;
         var removeCount = 0;
         while (removeCount < _pendingCodeCacheResets.Count &&
@@ -143,11 +172,18 @@ public partial class VMAManager
             removeCount++;
         if (removeCount > 0)
             _pendingCodeCacheResets.RemoveRange(0, removeCount);
+#endif
     }
 
     internal void MarkTbWp(ulong pageStart)
     {
+#if FIBER_NATIVE_KERNEL
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        if (_coherence.Mark(pageStart)) ++TbWriteProtectSequence;
+#else
+        _coherence.Mark(pageStart);
+#endif
+#elif FIBER_AARCH64_SMP || FIBER_I386_SMP
         if (_tbWpPages.Add(pageStart & LinuxConstants.PageMask64)) ++TbWriteProtectSequence;
 #else
         _tbWpPages.Add(pageStart & LinuxConstants.PageMask64);
@@ -156,7 +192,13 @@ public partial class VMAManager
 
     internal void UnmarkTbWp(ulong pageStart)
     {
+#if FIBER_NATIVE_KERNEL
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        if (_coherence.Unmark(pageStart)) ++TbWriteProtectSequence;
+#else
+        _coherence.Unmark(pageStart);
+#endif
+#elif FIBER_AARCH64_SMP || FIBER_I386_SMP
         if (_tbWpPages.Remove(pageStart & LinuxConstants.PageMask64)) ++TbWriteProtectSequence;
 #else
         _tbWpPages.Remove(pageStart & LinuxConstants.PageMask64);
@@ -165,17 +207,27 @@ public partial class VMAManager
 
     internal IReadOnlyList<ulong> SnapshotTbWpPages()
     {
+#if FIBER_NATIVE_KERNEL
+        return _coherence.ProtectedPages();
+#else
         if (_tbWpPages.Count == 0) return Array.Empty<ulong>();
         return _tbWpPages.ToArray();
+#endif
     }
 
     internal void ClearTbWpRange(ulong addr, ulong len)
     {
-        if (len == 0 || _tbWpPages.Count == 0) return;
+        if (len == 0) return;
         var (start, endExclusive) = ComputePageAlignedRange(addr, len);
         if (endExclusive <= start) return;
 
+#if FIBER_NATIVE_KERNEL
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        if (_coherence.ClearProtected(start, endExclusive)) ++TbWriteProtectSequence;
+#else
+        _coherence.ClearProtected(start, endExclusive);
+#endif
+#elif FIBER_AARCH64_SMP || FIBER_I386_SMP
         if (_tbWpPages.RemoveWhere(page => page >= start && page < endExclusive) != 0)
             ++TbWriteProtectSequence;
 #else
@@ -183,6 +235,7 @@ public partial class VMAManager
 #endif
     }
 
+#if !FIBER_NATIVE_KERNEL
     private void CompactCodeCacheResetRanges(long sequence)
     {
         if (_pendingCodeCacheResets.Count == 0) return;
@@ -194,6 +247,8 @@ public partial class VMAManager
         foreach (var range in ranges)
             _pendingCodeCacheResets.Add(new CodeCacheResetEntry(sequence, range));
     }
+
+#endif
 
     public int AddSharedRef()
     {
@@ -914,6 +969,14 @@ public partial class VMAManager
         return primary;
     }
 
+#if FIBER_NATIVE_KERNEL
+    private void RecordPendingMetadataOnlyNativeRemaps(IEnumerable<NativeRange> ranges)
+    {
+        foreach (var range in ranges) _coherence.AddRemap(range.Start, range.Length);
+    }
+    private bool TryTakePendingMetadataOnlyNativeRemap(ulong guestPageStart, out NativeRange range) =>
+        _coherence.TakeRemap(guestPageStart, out range);
+#else
     private void RecordPendingMetadataOnlyNativeRemaps(IEnumerable<NativeRange> ranges)
     {
         foreach (var range in ranges)
@@ -944,6 +1007,8 @@ public partial class VMAManager
         return false;
     }
 
+#endif
+
     private void ApplyPendingMetadataOnlyNativeRemap(ulong guestPageStart, Engine engine)
     {
         if (!TryTakePendingMetadataOnlyNativeRemap(guestPageStart, out var range))
@@ -955,11 +1020,15 @@ public partial class VMAManager
 
     internal void ApplyPendingMetadataOnlyNativeRemaps(Engine engine, bool invalidateCodeRanges)
     {
-        if (_pendingMetadataOnlyNativeRemaps.Count == 0)
+        if (!HasPendingRemaps)
             return;
 
         BindOrAssertAddressSpaceHandle(engine);
+#if FIBER_NATIVE_KERNEL
+        foreach (var range in _coherence.Remaps())
+#else
         foreach (var range in _pendingMetadataOnlyNativeRemaps)
+#endif
             TearDownNativeMappings(
                 engine,
                 range.Start,
@@ -968,7 +1037,11 @@ public partial class VMAManager
                 invalidateCodeRanges,
                 preserveOwnerBinding: true);
 
+#if FIBER_NATIVE_KERNEL
+        _coherence.ClearRemaps();
+#else
         _pendingMetadataOnlyNativeRemaps.Clear();
+#endif
     }
 
     public void TearDownNativeMappings(Engine engine, ulong addr, ulong len, bool captureDirtySharedPages,
@@ -2629,7 +2702,11 @@ public partial class VMAManager
             TrackMappedInodeOnVmaRemoved(vma);
 
         _mappedInodeRefCounts.Clear();
+#if FIBER_NATIVE_KERNEL
+        _coherence.ClearRemaps();
+#else
         _pendingMetadataOnlyNativeRemaps.Clear();
+#endif
         _vmas.Clear();
     }
 

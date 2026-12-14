@@ -7,6 +7,9 @@ namespace Fiberish.Memory;
 internal static class ProcessAddressSpaceSync
 {
     private static readonly Lock AddressSpaceRegistryLock = new();
+#if FIBER_NATIVE_KERNEL
+    private static readonly NativeAddressSpaceRegistry AddressSpaceRegistry = new();
+#endif
     [ThreadStatic] private static Stack<EngineSnapshotBuffer>? SnapshotBufferPool;
 
     internal sealed class WindowsHostMappedResizeScope
@@ -61,7 +64,11 @@ internal static class ProcessAddressSpaceSync
         // membership on the actual objects through registration and teardown.
         lock (AddressSpaceRegistryLock)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!AddressSpaceRegistry.Register(engine, addressSpace)) return;
+#else
             if (ReferenceEquals(engine.RegisteredAddressSpace, addressSpace)) return;
+#endif
             engine.RegisteredAddressSpace?.RegisteredEngines.Remove(engine);
             addressSpace.RegisteredEngines.Add(engine);
             engine.RegisteredAddressSpace = addressSpace;
@@ -76,6 +83,9 @@ internal static class ProcessAddressSpaceSync
             // A private exec staging engine has mappings before registration.
             var current = engine.RegisteredAddressSpace ?? addressSpace;
             current.CaptureDirtySharedPages(engine);
+#if FIBER_NATIVE_KERNEL
+            AddressSpaceRegistry.Unregister(engine);
+#endif
             current.RegisteredEngines.Remove(engine);
             engine.RegisteredAddressSpace = null;
         }

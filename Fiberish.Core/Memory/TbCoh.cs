@@ -8,16 +8,26 @@ internal static class TbCoh
     private sealed class ScratchState
     {
         public readonly HashSet<IntPtr> HostPages = [];
+#if FIBER_NATIVE_KERNEL
+        public readonly Dictionary<VMAManager, int> TargetSlots = new(ReferenceEqualityComparer.Instance);
+        public readonly List<VMAManager> Targets = [];
+        public readonly NativeInvalidationBatch Batch = new();
+#else
         public readonly Dictionary<VMAManager, HashSet<ulong>> InvalidationPagesByMm = [];
         public readonly List<HashSet<ulong>> InvalidationPageSetPool = [];
+#endif
     }
 
     private struct InvalidationScanState
     {
+#if !FIBER_NATIVE_KERNEL
         public required Dictionary<VMAManager, HashSet<ulong>> InvalidationPagesByMm;
+#endif
         public required ScratchState Scratch;
         public nuint WriterIdentity;
+#if !FIBER_NATIVE_KERNEL
         public int UsedSetCount;
+#endif
     }
 
     [ThreadStatic] private static ScratchState? _scratch;
@@ -32,6 +42,7 @@ internal static class TbCoh
         return _scratch ??= new ScratchState();
     }
 
+#if !FIBER_NATIVE_KERNEL
     private static HashSet<ulong> RentInvalidationPageSet(ScratchState scratch, ref int usedSetCount)
     {
         if (usedSetCount < scratch.InvalidationPageSetPool.Count)
@@ -47,8 +58,19 @@ internal static class TbCoh
         return created;
     }
 
+#endif
+
     private static void CollectInvalidations(VMAManager mm, ulong guestPageStart, ref InvalidationScanState state)
     {
+#if FIBER_NATIVE_KERNEL
+        if (!state.Scratch.TargetSlots.TryGetValue(mm, out var target))
+        {
+            target = state.Scratch.Targets.Count;
+            state.Scratch.Targets.Add(mm);
+            state.Scratch.TargetSlots.Add(mm, target);
+        }
+        state.Scratch.Batch.Add(state.WriterIdentity, GetCoherenceIdentity(mm), target, guestPageStart);
+#else
         if (GetCoherenceIdentity(mm) == state.WriterIdentity)
             return;
 
@@ -60,6 +82,7 @@ internal static class TbCoh
         }
 
         pages.Add(guestPageStart);
+#endif
     }
 
     internal static void SyncWp(VMAManager mm, Engine engine)
@@ -114,6 +137,43 @@ internal static class TbCoh
             return;
 
         var scratch = GetScratch();
+#if FIBER_NATIVE_KERNEL
+        scratch.TargetSlots.Clear();
+        scratch.Targets.Clear();
+        scratch.Batch.Clear();
+        var invalidationState = new InvalidationScanState
+        {
+            Scratch = scratch,
+            WriterIdentity = GetCoherenceIdentity(writerMm)
+        };
+        if (!writerMm.MemoryContext.HostPages.VisitTbCohExecPages(hostPagePtr, ref invalidationState, CollectInvalidations))
+        {
+            scratch.TargetSlots.Clear();
+            scratch.Targets.Clear();
+            return;
+        }
+        var entries = scratch.Batch.Snapshot();
+        if (entries.Length == 0)
+        {
+            scratch.TargetSlots.Clear();
+            scratch.Targets.Clear();
+            return;
+        }
+        ApplyWx(writerMm.MemoryContext, hostPagePtr);
+        writerMm.MarkTbWp(pageStart);
+        var previous = -1;
+        long sequence = 0;
+        foreach (var entry in entries)
+        {
+            var target = checked((int)entry.Target);
+            var mm = scratch.Targets[target];
+            if (target != previous) { sequence = mm.BumpCodeCacheSequence(); previous = target; }
+            mm.RecordCodeCacheResetRange(sequence, entry.Page, LinuxConstants.PageSize);
+        }
+        scratch.Batch.Clear();
+        scratch.TargetSlots.Clear();
+        scratch.Targets.Clear();
+#else
         var invByMm = scratch.InvalidationPagesByMm;
         foreach (var pages in invByMm.Values)
             pages.Clear();
@@ -144,5 +204,6 @@ internal static class TbCoh
         foreach (var pages in invByMm.Values)
             pages.Clear();
         invByMm.Clear();
+#endif
     }
 }
