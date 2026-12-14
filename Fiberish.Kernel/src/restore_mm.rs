@@ -1,5 +1,79 @@
 //! Validation and reconstruction planning for checkpoint address spaces.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+#[derive(Default)]
+pub struct CaptureMemory {
+    roots: HashMap<u64, i32>,
+    pages: HashMap<usize, i32>,
+    nonzero_pages: i32,
+}
+#[no_mangle]
+pub extern "C" fn fk_capture_mm_new() -> *mut CaptureMemory {
+    Box::into_raw(Box::default())
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_capture_mm_drop(plan: *mut CaptureMemory) {
+    drop(unsafe { Box::from_raw(plan) });
+}
+#[no_mangle]
+pub extern "C" fn fk_capture_mm_root(plan: &mut CaptureMemory, key: u64) -> i32 {
+    if key == 0 {
+        return -1;
+    }
+    if let Some(&id) = plan.roots.get(&key) {
+        return id;
+    }
+    let Ok(id) = i32::try_from(plan.roots.len() + 1) else {
+        return -1;
+    };
+    plan.roots.insert(key, id);
+    id
+}
+// Returns 1 for an existing identity, 2 for a newly captured page, or 0
+// for invalid input. Only nonzero pages occupy serialized page slots.
+#[no_mangle]
+pub unsafe extern "C" fn fk_capture_mm_page(
+    plan: &mut CaptureMemory,
+    data: *const u8,
+    length: usize,
+    id: &mut i32,
+) -> i32 {
+    if data.is_null() || length != 4096 {
+        return 0;
+    }
+    let key = data as usize;
+    if let Some(&existing) = plan.pages.get(&key) {
+        *id = existing;
+        return 1;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, length) };
+    let next = if bytes.iter().any(|&byte| byte != 0) {
+        let Some(value) = plan.nonzero_pages.checked_add(1) else {
+            return 0;
+        };
+        plan.nonzero_pages = value;
+        value
+    } else {
+        0
+    };
+    plan.pages.insert(key, next);
+    *id = next;
+    2
+}
+#[no_mangle]
+pub extern "C" fn fk_capture_mm_cancel_page(
+    plan: &mut CaptureMemory,
+    pointer: usize,
+    id: i32,
+) -> i32 {
+    if plan.pages.get(&pointer) != Some(&id) || (id != 0 && id != plan.nonzero_pages) {
+        return 0;
+    }
+    plan.pages.remove(&pointer);
+    if id != 0 {
+        plan.nonzero_pages -= 1;
+    }
+    1
+}
 pub struct RestorePlan {
     mappings: Vec<(u64, u64, usize)>,
 }
@@ -120,6 +194,48 @@ pub extern "C" fn fk_restore_page_action(zero: i32, backing_id: i32, existing: i
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_roots_zero_pages_and_retry_after_rollback() {
+        let mut plan = CaptureMemory::default();
+        assert_eq!(fk_capture_mm_root(&mut plan, 17), 1);
+        assert_eq!(fk_capture_mm_root(&mut plan, 17), 1);
+        assert_eq!(fk_capture_mm_root(&mut plan, 18), 2);
+        assert_eq!(fk_capture_mm_root(&mut plan, 0), -1);
+        let zero = [0u8; 4096];
+        let mut data = [0u8; 4096];
+        data[12] = 1;
+        let mut id = -1;
+        unsafe {
+            assert_eq!(
+                fk_capture_mm_page(&mut plan, zero.as_ptr(), 4096, &mut id),
+                2
+            );
+            assert_eq!(id, 0);
+            assert_eq!(
+                fk_capture_mm_page(&mut plan, zero.as_ptr(), 4096, &mut id),
+                1
+            );
+            assert_eq!(
+                fk_capture_mm_page(&mut plan, data.as_ptr(), 4096, &mut id),
+                2
+            );
+            assert_eq!(id, 1);
+            assert_eq!(
+                fk_capture_mm_cancel_page(&mut plan, data.as_ptr() as usize, 1),
+                1
+            );
+            assert_eq!(
+                fk_capture_mm_page(&mut plan, data.as_ptr(), 4096, &mut id),
+                2
+            );
+            assert_eq!(id, 1);
+            assert_eq!(
+                fk_capture_mm_page(&mut plan, data.as_ptr(), 4096, &mut id),
+                1
+            );
+            assert_eq!(fk_capture_mm_page(&mut plan, data.as_ptr(), 1, &mut id), 0);
+        }
+    }
     #[test]
     fn rejects_overflow_and_out_of_bounds_ranges() {
         unsafe {

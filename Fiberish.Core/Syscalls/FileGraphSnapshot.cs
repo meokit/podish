@@ -99,6 +99,29 @@ public sealed class FileGraphCaptureContext(Func<LinuxFile, string> guestPath, C
     bool allowExternalTcpLoss = false, bool allowPrivateDatagrams = false, bool allowExternalUdpLoss = false,
     bool aggregatePrivateNetwork = false)
 {
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeCaptureMemory _captureMemory = new();
+    private readonly List<AnonVma> _captureAnonRoots = [];
+    internal int CaptureAnonRoot(AnonVma root)
+    {
+        _captureAnonRoots.EnsureCapacity(checked(_captureAnonRoots.Count + 1));
+        var id = _captureMemory.Root(NativeCaptureIds<AnonVma>.IdentityOf(root));
+        if (id <= 0) throw new InvalidOperationException("Invalid anonymous snapshot root");
+        if (id > _captureAnonRoots.Count) _captureAnonRoots.Add(root);
+        return id;
+    }
+    internal unsafe int CapturePrivatePage(IntPtr pointer)
+    {
+        var action = _captureMemory.Page(pointer, out var id);
+        if (action == 0) throw new InvalidOperationException("Invalid private snapshot page");
+        if (action == 2 && id != 0)
+        {
+            try { _snapshot.PrivatePages.Add(new ReadOnlySpan<byte>((void*)pointer, LinuxConstants.PageSize).ToArray()); }
+            catch { _captureMemory.CancelPage(pointer, id); throw; }
+        }
+        return id;
+    }
+#else
     private readonly Dictionary<AnonVma, int> _snapshotAnonRoots = new(ReferenceEqualityComparer.Instance);
     internal int CaptureAnonRoot(AnonVma root)
     {
@@ -117,6 +140,7 @@ public sealed class FileGraphCaptureContext(Func<LinuxFile, string> guestPath, C
         if (id != 0) _snapshot.PrivatePages.Add(data.ToArray());
         return id;
     }
+#endif
 
     public const string HostKind = "fiberish.hostfs.v1";
     public const string ConsoleKind = "fiberish.console.v1";
