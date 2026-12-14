@@ -114,7 +114,7 @@ public class HostSocketReadinessTests
     }
 
     [Fact(Timeout = TestTimeoutMs)]
-    public async Task RegisterWaitHandle_ListenSocket_QueuesAcceptedConnection()
+    public void RegisterWaitHandle_ListenSocket_QueuesAcceptedConnection()
     {
         using var env = new ReadinessEnv();
         var inode = new HostSocketInode(3003, env.SyscallManager.MemfdSuperBlock, AddressFamily.InterNetwork,
@@ -129,14 +129,17 @@ public class HostSocketReadinessTests
             Logging.CreateLogger<HostSocketReadinessTests>());
 
         var fired = 0;
-        using var reg = readiness.RegisterWaitHandle(file, new SchedulerReadyDispatcher(env.Scheduler),
+        using var probe = new ObservedDispatcher(env.Scheduler);
+        using var reg = readiness.RegisterWaitHandle(file, probe,
             () => fired++, PollEvents.POLLIN);
         Assert.NotNull(reg);
 
         using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         client.Connect(ep);
 
-        await DrainUntil(() => fired > 0 || readiness.HasBufferedAcceptedSocket(), env);
+        Assert.True(probe.Posted.Wait(TestTimeoutMs));
+        env.DrainEvents();
+        Assert.True(fired > 0);
 
         Assert.True(readiness.HasBufferedAcceptedSocket());
         Assert.True(readiness.TryDequeueAcceptedSocket(out var accepted));
@@ -211,7 +214,7 @@ public class HostSocketReadinessTests
     }
 
     [Fact(Timeout = TestTimeoutMs)]
-    public async Task RegisterWaitHandle_TwoRegistrations_ArmedAndReceiveEvent()
+    public void RegisterWaitHandle_TwoRegistrations_ArmedAndReceiveEvent()
     {
         using var env = new ReadinessEnv();
         var inode = new HostSocketInode(3006, env.SyscallManager.MemfdSuperBlock, AddressFamily.InterNetwork,
@@ -225,16 +228,23 @@ public class HostSocketReadinessTests
         using var readiness = new HostSocketReadiness(inode, inode.NativeSocket,
             Logging.CreateLogger<HostSocketReadinessTests>());
 
-        using var reg1 = readiness.RegisterWaitHandle(file, new SchedulerReadyDispatcher(env.Scheduler),
-            () => { }, PollEvents.POLLIN);
-        using var reg2 = readiness.RegisterWaitHandle(file, new SchedulerReadyDispatcher(env.Scheduler),
-            () => { }, PollEvents.POLLIN);
+        using var first = new ObservedDispatcher(env.Scheduler);
+        using var second = new ObservedDispatcher(env.Scheduler);
+        var fired = 0;
+        using var reg1 = readiness.RegisterWaitHandle(file, first,
+            () => fired++, PollEvents.POLLIN);
+        using var reg2 = readiness.RegisterWaitHandle(file, second,
+            () => fired++, PollEvents.POLLIN);
         Assert.NotNull(reg1);
         Assert.NotNull(reg2);
 
         using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         client.Connect(ep);
-        await DrainUntil(() => readiness.HasBufferedAcceptedSocket(), env);
+        Assert.True(first.Posted.Wait(TestTimeoutMs));
+        Assert.True(second.Posted.Wait(TestTimeoutMs));
+        env.DrainEvents();
+        Assert.Equal(2, fired);
+        Assert.True(readiness.HasBufferedAcceptedSocket());
         Assert.True(readiness.TryDequeueAcceptedSocket(out var accepted));
         accepted.Dispose();
     }
@@ -277,7 +287,7 @@ public class HostSocketReadinessTests
     }
 
     [Fact(Timeout = TestTimeoutMs)]
-    public async Task RegisterWaitHandle_ConnectedRead_DataArrival_FiresPromptly()
+    public void RegisterWaitHandle_ConnectedRead_DataArrival_FiresPromptly()
     {
         using var env = new ReadinessEnv();
         using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
@@ -297,12 +307,15 @@ public class HostSocketReadinessTests
             Logging.CreateLogger<HostSocketReadinessTests>());
 
         var fired = 0;
-        using var reg = readiness.RegisterWaitHandle(file, new SchedulerReadyDispatcher(env.Scheduler),
+        using var probe = new ObservedDispatcher(env.Scheduler);
+        using var reg = readiness.RegisterWaitHandle(file, probe,
             () => Interlocked.Increment(ref fired), PollEvents.POLLIN);
         Assert.NotNull(reg);
 
         _ = client.Send([0x33]);
-        await DrainUntil(() => Volatile.Read(ref fired) > 0, env, 300);
+        Assert.True(probe.Posted.Wait(300));
+        env.DrainEvents();
+        Assert.True(Volatile.Read(ref fired) > 0);
     }
 
     [Fact(Timeout = TestTimeoutMs)]
@@ -498,11 +511,14 @@ public class HostSocketReadinessTests
 
         var fired = 0;
         using var accepted = listener.Accept();
-        using var reg = readiness.RegisterWaitHandle(file, new SchedulerReadyDispatcher(env.Scheduler),
+        using var probe = new ObservedDispatcher(env.Scheduler);
+        using var reg = readiness.RegisterWaitHandle(file, probe,
             () => Interlocked.Increment(ref fired), PollEvents.POLLOUT);
         if (reg != null)
         {
-            await DrainUntil(() => Volatile.Read(ref fired) > 0, env, 300);
+            Assert.True(probe.Posted.Wait(300));
+            env.DrainEvents();
+            Assert.True(Volatile.Read(ref fired) > 0);
             return;
         }
 
