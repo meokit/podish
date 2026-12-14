@@ -199,6 +199,22 @@ pub extern "C" fn fk_fd_alloc(
     fd
 }
 
+// Installs an already-pinned source description. Its descriptor may have
+// closed or been reused since lookup, but the pinned description stays valid.
+#[no_mangle]
+pub extern "C" fn fk_fd_alloc_dup(
+    t: &mut Table,
+    min: i32,
+    limit: u64,
+    cloexec: i32,
+    root: &mut i32,
+) -> i32 {
+    if min < 0 || min as u64 >= limit {
+        return EINVAL;
+    }
+    fk_fd_alloc(t, min, limit, cloexec, root)
+}
+
 #[no_mangle]
 pub extern "C" fn fk_fd_dup(
     t: &mut Table,

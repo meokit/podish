@@ -149,11 +149,22 @@ public partial class SyscallManager
         IoctlLogger.LogTraceDeferred("[IoctlDispatch] fd={Fd} req=0x{Request:X} inode={InodeType} ret={Ret}",
             $"{fd}{request}{inode.GetType().Name}{result}");
 
-    private async ValueTask<int> SysFcntl64(Engine engine, uint fd, uint cmd, ulong arg, uint a4, uint a5, uint a6)
+    private ValueTask<int> SysFcntl64(Engine engine, uint fd, uint cmd, ulong arg, uint a4, uint a5, uint a6)
     {
         var targetFd = (int)fd;
-        if (!FDs.TryGetValue(targetFd, out var file)) return -(int)Errno.EBADF;
+#if FIBER_NATIVE_KERNEL
+        if (cmd == 1) return ValueTask.FromResult(CurrentFdTable.GetFlags(targetFd));
+        if (cmd == 2) return ValueTask.FromResult(CurrentFdTable.SetCloseOnExec(targetFd, (arg & 1) != 0)
+            ? 0 : -(int)Errno.EBADF);
+#endif
+        if (!FileIoLease.TryAcquire(this, targetFd, out var file, out var lease))
+            return ValueTask.FromResult(-(int)Errno.EBADF);
+        try { return lease.Complete(FcntlCore(engine, targetFd, file!, cmd, arg), engine.Owner as FiberTask); }
+        finally { lease.Dispose(); }
+    }
 
+    private async ValueTask<int> FcntlCore(Engine engine, int targetFd, LinuxFile file, uint cmd, ulong arg)
+    {
         const uint F_DUPFD = 0;
         const uint F_GETFD = 1;
         const uint F_SETFD = 2;
@@ -195,7 +206,11 @@ public partial class SyscallManager
         switch (cmd)
         {
             case F_DUPFD:
+#if FIBER_NATIVE_KERNEL
+                return CurrentFdTable.DuplicatePinned(file, (int)arg, GetNoFileLimit(CurrentProcess), false);
+#else
                 return DupFD(targetFd, (int)arg);
+#endif
             case F_GETFD:
                 return IsFdCloseOnExec(targetFd) ? (int)FD_CLOEXEC : 0;
             case F_SETFD:
@@ -238,7 +253,11 @@ public partial class SyscallManager
                     .TrySetLease(file, task?.Process ?? CurrentProcess, unchecked((int)arg));
             }
             case F_DUPFD_CLOEXEC:
+#if FIBER_NATIVE_KERNEL
+                return CurrentFdTable.DuplicatePinned(file, (int)arg, GetNoFileLimit(CurrentProcess), true);
+#else
                 return DupFD(targetFd, (int)arg, true);
+#endif
             case F_NOTIFY:
             {
                 var inode = file.OpenedInode;

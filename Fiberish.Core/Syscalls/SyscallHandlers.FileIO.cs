@@ -129,6 +129,19 @@ public partial class SyscallManager
                     continue;
                 }
 
+#if FIBER_NATIVE_KERNEL
+                var readStep = NativeFileState.SendfileStep(false, bytesRead, totalWritten,
+                    (inFile.Flags & FileFlags.O_NONBLOCK) != 0, task != null);
+                if (readStep == 1) break;
+                if (readStep == 2) return (bytesRead, null);
+                if (readStep == 3)
+                {
+                    rented.TrackPending(task);
+                    if (await new IOAwaitable(inFile, true, task!) == AwaitResult.Interrupted)
+                        return (-(int)Errno.ERESTARTSYS, null);
+                    continue;
+                }
+#else
                 if (bytesRead <= 0)
                 {
                     if (bytesRead == 0) // EOF
@@ -149,12 +162,28 @@ public partial class SyscallManager
                     return (bytesRead, null); // Return error code
                 }
 
+#endif
+
                 // Write to out_fd
                 var toWrite = outFile.IoInode is PipeInode outputPipe
                     ? Math.Min(bytesRead, Math.Max(1, outputPipe.GetWritableBytes())) : bytesRead;
                 var bytesWritten =
                     outFile.IoInode!.WriteFromHost(task, outFile, buffer.AsSpan(0, toWrite), outFile.Position);
 
+#if FIBER_NATIVE_KERNEL
+                var writeStep = NativeFileState.SendfileStep(true, bytesWritten, totalWritten,
+                    (outFile.Flags & FileFlags.O_NONBLOCK) != 0, task != null);
+                if (bytesWritten == -(int)Errno.EPIPE) task?.PostSignal((int)Signal.SIGPIPE);
+                if (writeStep == 1) break;
+                if (writeStep == 2) return (bytesWritten, null);
+                if (writeStep == 3)
+                {
+                    rented.TrackPending(task);
+                    if (await new IOAwaitable(outFile, false, task!) == AwaitResult.Interrupted)
+                        return (-(int)Errno.ERESTARTSYS, null);
+                    continue;
+                }
+#else
                 if (bytesWritten < 0)
                 {
                     if (bytesWritten == -(int)Errno.EAGAIN)
@@ -178,6 +207,8 @@ public partial class SyscallManager
 
                     return (bytesWritten, null);
                 }
+
+#endif
 
                 if (bytesWritten > 0)
                 {
@@ -1292,6 +1323,43 @@ public partial class SyscallManager
             : DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), (int)a6, write: true,
                 allowCurrentPosition: true);
 
+#if FIBER_NATIVE_KERNEL
+    private async ValueTask<int> SysLseek(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => (int)await SeekFileAsync(engine, (int)a1, (int)a2, (int)a3);
+
+    private async ValueTask<int> SysLlseek(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+    {
+        var position = await SeekFileAsync(engine, (int)a1, ((long)a2 << 32) | a3, (int)a5);
+        if (position < 0) return (int)position;
+        return engine.CopyToUser(a4, BitConverter.GetBytes(position)) ? 0 : -(int)Errno.EFAULT;
+    }
+
+    private ValueTask<long> SeekFileAsync(Engine engine, int fd, long offset, int whence)
+    {
+        var task = engine.Owner as FiberTask;
+        if (!FileIoLease.TryAcquire(this, fd, out var file, out var lease, task))
+            return ValueTask.FromResult((long)-(int)Errno.EBADF);
+        try
+        {
+            if (file!.IsPathOnly || file.OpenedInode is not { } inode)
+                return ValueTask.FromResult((long)-(int)Errno.EBADF);
+            if (file.TryBeginPosition())
+            {
+                try { return ValueTask.FromResult(SeekFile(file, inode, offset, whence)); }
+                finally { file.EndPosition(); }
+            }
+            return lease.Complete(WaitThenSeek(file, inode, offset, whence, task), task);
+        }
+        finally { lease.Dispose(); }
+    }
+
+    private static async ValueTask<long> WaitThenSeek(LinuxFile file, Inode inode, long offset, int whence, FiberTask? task)
+    {
+        if (!await WaitForPosition(file, task)) return -(int)Errno.ERESTARTSYS;
+        try { return SeekFile(file, inode, offset, whence); }
+        finally { file.EndPosition(); }
+    }
+#else
     private ValueTask<int> SysLseek(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
         => ValueTask.FromResult((int)SeekFile((int)a1, (int)a2, (int)a3));
 
@@ -1301,6 +1369,8 @@ public partial class SyscallManager
         if (position < 0) return ValueTask.FromResult((int)position);
         return ValueTask.FromResult(engine.CopyToUser(a4, BitConverter.GetBytes(position)) ? 0 : -(int)Errno.EFAULT);
     }
+
+#endif
 
     private long SeekFile(int fd, long offset, int whence)
     {

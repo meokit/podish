@@ -231,7 +231,16 @@ public partial class SyscallManager
 
         if (!FileIoLease.TryAcquirePair(this, fdIn, fdOut, out var fileIn, out var fileOut, out var lease))
             return ValueTask.FromResult(-(int)Errno.EBADF);
-        try { return lease.Complete(DoSplice(engine, task, fileIn!, fileOut!, offIn, offOut, len, flags), task); }
+        try
+        {
+#if FIBER_NATIVE_KERNEL
+            return lease.Complete(RunPairWithPosition(offIn == 0 && fileIn!.IoInode is not PipeInode ? fileIn : null,
+                offOut == 0 && fileOut!.IoInode is not PipeInode ? fileOut : null, task,
+                () => DoSplice(engine, task, fileIn!, fileOut!, offIn, offOut, len, flags)), task);
+#else
+            return lease.Complete(DoSplice(engine, task, fileIn!, fileOut!, offIn, offOut, len, flags), task);
+#endif
+        }
         finally { lease.Dispose(); }
     }
 

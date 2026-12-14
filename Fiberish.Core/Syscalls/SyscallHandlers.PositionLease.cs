@@ -16,44 +16,13 @@ public partial class SyscallManager
 
         internal ValueTask<T> Complete<T>(ValueTask<T> operation, FiberTask? task)
         {
-            if (operation.IsCompleted) return operation;
-            var pending = new PendingPosition(_file, _second);
-            _file = _second = null;
-            try { return CompletePosition(operation, task, pending); }
-            catch { pending.Dispose(); throw; }
+            // A suspended callback may itself depend on another operation that
+            // changes the offset. Release before awaiting; the existing I/O
+            // continuations re-read/revalidate the shared position after waits.
+            if (!operation.IsCompleted) Dispose();
+            return operation;
         }
 
-        public void Dispose()
-        {
-            Interlocked.Exchange(ref _file, null)?.EndPosition();
-            Interlocked.Exchange(ref _second, null)?.EndPosition();
-        }
-    }
-
-    private static async ValueTask<T> CompletePosition<T>(ValueTask<T> operation, FiberTask? task,
-        PendingPosition pending)
-    {
-        TaskAsyncOperationHandle? cleanup = null;
-        try
-        {
-            if (task != null)
-            {
-                if (task.TryEnterAsyncOperation(null, out cleanup) && cleanup != null)
-                    cleanup.TryAddRegistration(pending);
-                else
-                    pending.Dispose();
-            }
-            return await operation;
-        }
-        finally { cleanup?.TryCompleteWithoutScheduling(); pending.Dispose(); }
-    }
-
-    private sealed class PendingPosition(LinuxFile? file, LinuxFile? second) : ITaskAsyncRegistration
-    {
-        private LinuxFile? _file = file;
-        private LinuxFile? _second = second;
-        public bool IsActive => _file != null || _second != null;
-        public void Cancel() => Dispose();
         public void Dispose()
         {
             Interlocked.Exchange(ref _file, null)?.EndPosition();
@@ -92,9 +61,39 @@ public partial class SyscallManager
         return true;
     }
 
+    private static ValueTask<int> RunPairWithPosition(LinuxFile? first, LinuxFile? second, FiberTask? task,
+        Func<ValueTask<int>> operation)
+    {
+        if (ReferenceEquals(first, second)) second = null;
+        if (first == null && second == null) return operation();
+        if (TryBeginPositions(first, second)) return RunReserved(first, second, task, operation);
+        return WaitThenRunPair(first, second, task, operation);
+    }
+
+    private static ValueTask<int> RunReserved(LinuxFile? first, LinuxFile? second, FiberTask? task,
+        Func<ValueTask<int>> operation)
+    {
+        var lease = new PositionLease(first, second);
+        try { return lease.Complete(operation(), task); }
+        finally { lease.Dispose(); }
+    }
+
+    private static async ValueTask<int> WaitThenRunPair(LinuxFile? first, LinuxFile? second, FiberTask? task,
+        Func<ValueTask<int>> operation)
+    {
+        if (!await WaitForPositions(first, second, task)) return -(int)Errno.ERESTARTSYS;
+        return await RunReserved(first, second, task, operation);
+    }
+
     private static ValueTask<(int, long?)> RunSendfileWithPosition(Engine engine, LinuxFile input,
         LinuxFile output, long? offset, int count)
     {
+        if (count == 0 || input.IsPathOnly || output.IsPathOnly ||
+            (input.Flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY ||
+            (output.Flags & FileFlags.O_ACCMODE) == FileFlags.O_RDONLY ||
+            (input.IoInode is PipeInode && (offset.HasValue || output.IoInode is not PipeInode ||
+                ReferenceEquals(input.IoInode, output.IoInode))))
+            return DoSendfileCore(engine, input, output, offset, count);
         var first = offset == null && input.IoInode is not PipeInode ? input : null;
         var second = output.IoInode is not PipeInode && !ReferenceEquals(input, output) ? output :
             first == null && output.IoInode is not PipeInode ? output : null;

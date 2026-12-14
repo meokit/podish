@@ -201,7 +201,12 @@ public partial class SyscallManager
         {
             if (fileIn!.OpenedInode == null || fileOut!.OpenedInode == null)
                 return ValueTask.FromResult(-(int)Errno.EBADF);
+#if FIBER_NATIVE_KERNEL
+            return lease.Complete(RunPairWithPosition(a2 == 0 ? fileIn : null, a4 == 0 ? fileOut : null, task,
+                () => CopyFileRangeAsync(engine, task, fileIn, fileOut, a2, a4, a5)), task);
+#else
             return lease.Complete(CopyFileRangeAsync(engine, task, fileIn, fileOut, a2, a4, a5), task);
+#endif
         }
         finally { lease.Dispose(); }
     }

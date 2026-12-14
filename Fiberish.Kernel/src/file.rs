@@ -213,9 +213,40 @@ pub extern "C" fn fk_file_partial_result(total: i32, result: i32) -> i32 {
         result
     }
 }
+// sendfile result: 0 = continue, 1 = finish accumulated bytes, 2 = return
+// error, 3 = wait for readiness then retry. Host delivers EPIPE signal.
+#[no_mangle]
+pub extern "C" fn fk_file_sendfile_step(
+    writing: i32,
+    result: i32,
+    total: i32,
+    nonblock: i32,
+    has_task: i32,
+) -> i32 {
+    if result > 0 || (writing != 0 && result == 0) {
+        return 0;
+    }
+    if result == 0 || total > 0 {
+        return 1;
+    }
+    if result == -11 && nonblock == 0 && has_task != 0 {
+        return 3;
+    }
+    2
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sendfile_short_error_and_wait_policy() {
+        assert_eq!(fk_file_sendfile_step(0, 0, 0, 0, 1), 1);
+        assert_eq!(fk_file_sendfile_step(0, -11, 0, 0, 1), 3);
+        assert_eq!(fk_file_sendfile_step(0, -11, 0, 1, 1), 2);
+        assert_eq!(fk_file_sendfile_step(1, -32, 7, 0, 1), 1);
+        assert_eq!(fk_file_sendfile_step(1, -32, 0, 0, 1), 2);
+        assert_eq!(fk_file_sendfile_step(1, 0, 0, 0, 1), 0);
+    }
+
     #[test]
     fn position_reservation_has_one_owner_and_can_be_released() {
         let state = std::sync::Arc::new(FileState {

@@ -32,6 +32,8 @@ internal sealed class NativeFileState : SafeHandleZeroOrMinusOneIsInvalid
     }
     internal static int IovCount(int count) => fk_file_iov_count(count);
     internal static int RwfFlags(uint flags) => fk_file_rwf_flags(flags);
+    internal static int SendfileStep(bool writing, int result, int total, bool nonblocking, bool hasTask) =>
+        fk_file_sendfile_step(writing ? 1 : 0, result, total, nonblocking ? 1 : 0, hasTask ? 1 : 0);
     internal static int PartialResult(int total, int result) => fk_file_partial_result(total, result);
     internal int Flags { get => fk_file_flags(this); set => fk_file_set_flags(this, value); }
     private const string Lib = NativeKernel.Library;
@@ -51,6 +53,7 @@ internal sealed class NativeFileState : SafeHandleZeroOrMinusOneIsInvalid
     [DllImport(Lib)] private static extern int fk_file_rwf_flags(uint flags);
     [DllImport(Lib)] private static extern int fk_file_positioned_io(NativeFileState state, long offset, int allowCurrent, int nonseekable);
     [DllImport(Lib)] private static extern unsafe int fk_file_iovec(ulong length, int wordSize, uint total, ulong address, ulong limit, int validate, uint* count);
+    [DllImport(Lib)] private static extern int fk_file_sendfile_step(int writing, int result, int total, int nonblocking, int hasTask);
     [DllImport(Lib)] private static extern int fk_file_partial_result(int total, int result);
     [DllImport(Lib)] private static extern int fk_file_flags(NativeFileState state);
     [DllImport(Lib)] private static extern void fk_file_set_flags(NativeFileState state, int value);

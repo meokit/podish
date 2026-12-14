@@ -91,10 +91,19 @@ public partial class SyscallManager
                 ParallelSyscallDispatching?.Invoke(engine, operation);
                 lock (file.PositionGate)
                 {
-                    if (whence == 2)
-                        lock (seekInode.Lock) result = SeekFile(file, seekInode, (long)args[1], whence);
-                    else
-                        result = SeekFile(file, seekInode, (long)args[1], whence);
+#if FIBER_NATIVE_KERNEL
+                    if (!file.TryBeginPosition()) return false;
+                    try
+                    {
+#endif
+                        if (whence == 2)
+                            lock (seekInode.Lock) result = SeekFile(file, seekInode, (long)args[1], whence);
+                        else
+                            result = SeekFile(file, seekInode, (long)args[1], whence);
+#if FIBER_NATIVE_KERNEL
+                    }
+                    finally { file.EndPosition(); }
+#endif
                 }
                 return true;
             }

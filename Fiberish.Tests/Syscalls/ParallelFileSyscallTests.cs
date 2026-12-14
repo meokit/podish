@@ -14,6 +14,40 @@ public class ParallelFileSyscallTests
     private const int SharedThread = (int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_FS |
         LinuxConstants.CLONE_SIGHAND | LinuxConstants.CLONE_THREAD | LinuxConstants.CLONE_FILES);
 
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void SeekWaitsForSharedOffsetOperationAndUsesCommittedPosition()
+    {
+        using var env = CreateEnvironment();
+        var fd = OpenMemfd(env);
+        var file = env.Sm.GetFD(fd, env.Task)!;
+        Assert.True(file.TryBeginPosition());
+        long result = long.MinValue;
+        Exception? error = null;
+        var method = typeof(SyscallManager).GetMethod("SeekFileAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        async void RunSeek()
+        {
+            try
+            {
+                var pending = (ValueTask<long>)method.Invoke(env.Sm, [env.Engine, fd, 2L, 1])!;
+                Assert.False(pending.IsCompleted);
+                env.Scheduler.ScheduleTimer(2, () => { file.Position = 11; file.EndPosition(); });
+                result = await pending;
+            }
+            catch (Exception ex) { error = ex; }
+            finally { env.Scheduler.Running = false; env.Scheduler.WakeUp(); }
+        }
+        env.Task.Continuation = RunSeek;
+        env.Scheduler.Running = true;
+        env.Scheduler.Schedule(env.Task);
+        env.Scheduler.Run();
+        Assert.Null(error);
+        Assert.Equal(13, result);
+        Assert.Equal(13, file.Position);
+    }
+#endif
+
     [Fact]
     public void AllocationReusesLowestHoleAfterDuplicateCloseRangeCloseAndDrain()
     {

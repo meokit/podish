@@ -431,7 +431,11 @@ public partial class SyscallManager
                     _ => throw new InvalidOperationException()
                 };
             case X86SyscallNumbers.lseek:
+#if FIBER_NATIVE_KERNEL
+                wideTask = SeekFileAsync(engine, (int)a1, (long)args[1], (int)a3);
+#else
                 wideResult = SeekFile((int)a1, (long)args[1], (int)a3);
+#endif
                 return default;
             case X86SyscallNumbers.setxattr:
                 return SysSetXAttr(engine, args[0], args[1], args[2], a4, a5, a6);

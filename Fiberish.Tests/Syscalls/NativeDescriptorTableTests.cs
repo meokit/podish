@@ -68,6 +68,31 @@ public sealed class NativeDescriptorTableTests
     }
 
     [Fact]
+    public void DuplicatePinnedNeverRetargetsReusedDescriptor()
+    {
+        using var env = new SyscallTestEnv();
+        var firstFd = env.Invoke("SysEventFd2");
+        var secondFd = env.Invoke("SysEventFd2");
+        var first = env.Sm.GetFD(firstFd, env.Task)!;
+        var second = env.Sm.GetFD(secondFd, env.Task)!;
+        var table = new SyscallManager.SharedFdTable();
+        first.Get();
+        Assert.Equal(0, table.Allocate(first, 0, 8, false));
+        var pin = table.PinFile(0)!;
+        second.Get();
+        Assert.Same(first, table.Install(0, second));
+        first.Close();
+        Assert.Equal(1, table.DuplicatePinned(pin, 1, 8, true));
+        Assert.Same(second, table.GetFile(0));
+        Assert.Same(first, table.GetFile(1));
+        Assert.Equal(1, table.GetFlags(1));
+        pin.Close();
+        foreach (var file in table.Drain()) file.Close();
+        Assert.Equal(0, env.Invoke("SysClose", (uint)firstFd));
+        Assert.Equal(0, env.Invoke("SysClose", (uint)secondFd));
+    }
+
+    [Fact]
     public void MountFileKeepsMountUntilLastReferenceCloses()
     {
         var fs = FileSystemRegistry.Get("tmpfs")!;

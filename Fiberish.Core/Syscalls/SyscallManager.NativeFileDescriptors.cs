@@ -168,6 +168,24 @@ public partial class SyscallManager
             }
         }
 
+        public int DuplicatePinned(LinuxFile file, int minFd, ulong limit, bool closeOnExec)
+        {
+            if (!file.TryGet()) return -(int)Errno.EBADF;
+            int fd;
+            try
+            {
+                lock (_gate)
+                {
+                    EnsureRoom();
+                    fd = fk_fd_alloc_dup(_table, minFd, limit, closeOnExec ? 1 : 0, out var root);
+                    if (fd >= 0) _roots[root] = new Root { File = file };
+                }
+            }
+            catch { file.Close(); throw; }
+            if (fd < 0) file.Close();
+            return fd;
+        }
+
         public int Duplicate(int source, int minFd, ulong limit, bool closeOnExec) =>
             DuplicateCore(source, minFd, limit, closeOnExec, false, out _);
 
@@ -385,6 +403,7 @@ internal static unsafe class NativeDescriptors
     [DllImport(Lib)] internal static extern void fk_fd_unreserve(TableHandle table, int fd);
     [DllImport(Lib)] internal static extern int fk_fd_install(TableHandle table, int fd, int cloexec, int reserved);
     [DllImport(Lib)] internal static extern int fk_fd_alloc(TableHandle table, int min, ulong limit, int cloexec, out int root);
+    [DllImport(Lib)] internal static extern int fk_fd_alloc_dup(TableHandle table, int min, ulong limit, int cloexec, out int root);
     [DllImport(Lib)] internal static extern int fk_fd_dup(TableHandle table, int source, int min, ulong limit,
         int cloexec, int exact, out int src, out int dst);
     [DllImport(Lib)] internal static extern int fk_fd_remove(TableHandle table, int fd);
