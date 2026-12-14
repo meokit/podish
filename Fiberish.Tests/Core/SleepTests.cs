@@ -68,7 +68,10 @@ public class SleepTests
 
         awaiter.OnCompleted(() => Interlocked.Increment(ref resumed));
         kernel.DetachTask(task);
-        kernel.Run(20);
+        // Cross the cancelled timer's deadline, then drain retirement. A wall
+        // clock cutoff can stop the run before it handles even its first event.
+        kernel.TimerSystem.Advance(kernel.CurrentTick + 20);
+        kernel.Run();
 
         Assert.Equal(0, Volatile.Read(ref resumed));
         Assert.Equal(1, engine.DisposeCount);
