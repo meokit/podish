@@ -1446,11 +1446,13 @@ public partial class KernelScheduler : IDisposable
                     ReclaimGlobalCodeCacheIfNeeded(task);
 
 #if FIBER_AARCH64_SMP
-                    if (AArch64VirtualCpuCount > 1 && task.CPU.IsAArch64 && HasQueuedAArch64Task()
+                    var hasArmPeer = AArch64VirtualCpuCount > 1 && task.CPU.IsAArch64 && HasQueuedAArch64Task();
 #if PODISH_BROWSER_SYNC
-                        && virtualCpus?.TrySolo() != true
+                    var backingOff = hasArmPeer && virtualCpus?.TrySolo() == true;
+                    if (hasArmPeer && !backingOff)
+#else
+                    if (hasArmPeer)
 #endif
-                       )
                     {
                         virtualCpus ??= new GuestVirtualCpus(this, AArch64VirtualCpuCount);
 #if PODISH_BROWSER_SYNC && PODISH_BOOT_PROFILE
@@ -1501,6 +1503,10 @@ public partial class KernelScheduler : IDisposable
                                 : OperatingSystem.IsBrowser() && task.CPU.IsAArch64
                                     ? BrowserAArch64InstructionLimit
                                     : DefaultInstructionLimit;
+#if FIBER_AARCH64_SMP && PODISH_BROWSER_SYNC
+                        if (backingOff)
+                            instructionLimit = virtualCpus!.LimitSoloSlice(instructionLimit);
+#endif
 #if PODISH_BOOT_PROFILE
                         var sliceStart = Stopwatch.GetTimestamp();
                         var readySince = task.BootProfileReadySince;

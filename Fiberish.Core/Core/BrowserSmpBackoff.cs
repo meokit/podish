@@ -10,6 +10,7 @@ internal struct BrowserSmpBackoff
     private int _rounds, _shortServices, _remaining;
     private long _start;
     private bool _probingBurst;
+    private int _soloLimit;
 
     internal void Observe(uint longestUs, bool deferred, bool adaptive = false)
     {
@@ -22,12 +23,20 @@ internal struct BrowserSmpBackoff
         if (++_rounds < (_probingBurst ? 2 : 8)) return;
         if (_probingBurst || _shortServices >= 5)
         {
+            // The time budget is checked only between slices. Reprobe soon
+            // after the first burst, then amortize repeated rendezvous if
+            // the workers continue to need synchronous owner services.
+            _soloLimit = _soloLimit == 0 ? 8192 : Math.Min(1 << 20, _soloLimit * 4);
             _remaining = 32;
             _start = Stopwatch.GetTimestamp();
             _probingBurst = adaptive;
         }
+        else _soloLimit = 0;
         _rounds = _shortServices = 0;
     }
+
+    internal readonly int LimitSoloSlice(int instructions) =>
+        _soloLimit == 0 ? instructions : Math.Min(instructions, _soloLimit);
 
     internal bool TrySolo() => _remaining != 0 && TrySolo(Stopwatch.GetTimestamp() - _start);
 

@@ -64,6 +64,41 @@ public sealed class BrowserSmpBackoffTests
         Assert.True(policy.TrySolo(0));
     }
 
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(4096, 4096)]
+    [InlineData(250_000, 8192)]
+    [InlineData(1_000_000, 8192)]
+    public void BackoffBoundsSoloWorkWithoutExtendingShortSlices(int requested, int expected)
+    {
+        var policy = new BrowserSmpBackoff();
+        for (var i = 0; i < 8; ++i) policy.Observe(1, true);
+        Assert.True(policy.TrySolo(0));
+        Assert.Equal(expected, policy.LimitSoloSlice(requested));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RepeatedBurstsGrowTheSliceUntilParallelWorkResumes(bool adaptive)
+    {
+        var policy = new BrowserSmpBackoff();
+        const int normal = 1_000_000;
+        foreach (var expected in new[] { 8192, 32768, 131072, 524288, normal, normal })
+        {
+            var probes = adaptive && expected != 8192 ? 2 : 8;
+            for (int i = 0; i < probes; ++i) policy.Observe(1, true, adaptive);
+            Assert.True(policy.TrySolo(0));
+            Assert.Equal(expected, policy.LimitSoloSlice(normal));
+            Assert.False(policy.TrySolo(Stopwatch.Frequency / 500));
+        }
+        for (var i = 0; i < 8; ++i) policy.Observe(2000, false, adaptive);
+        Assert.False(policy.TrySolo(0));
+        for (var i = 0; i < 8; ++i) policy.Observe(1, true, adaptive);
+        Assert.True(policy.TrySolo(0));
+        Assert.Equal(8192, policy.LimitSoloSlice(normal));
+    }
+
     [Fact]
     public void TimeBudgetExpiresEvenWithUnusedDispatches()
     {

@@ -29,6 +29,8 @@ public partial class KernelScheduler
         private long _rounds, _shortServices;
         private long _soloDispatches;
 
+        public int LimitSoloSlice(int instructions) => _backoff.LimitSoloSlice(instructions);
+
         public bool TrySolo()
         {
             if (!_backoff.TrySolo()) return false;
