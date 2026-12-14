@@ -4,6 +4,145 @@
 //! Readers take the same gate until they have acquired a pin (never during I/O).
 use std::collections::{BTreeMap, BTreeSet};
 
+// Membership and order are native; slots only identify host-owned roots.
+pub struct TaskTables {
+    entries: Vec<Option<(usize, usize)>>,
+    lookup: BTreeMap<usize, usize>,
+    free: Vec<usize>,
+    initial: bool,
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_tasks_new() -> *mut TaskTables {
+    Box::into_raw(Box::new(TaskTables {
+        entries: Vec::new(),
+        lookup: BTreeMap::new(),
+        free: Vec::new(),
+        initial: true,
+    }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_fd_tasks_drop(p: *mut TaskTables) {
+    drop(Box::from_raw(p));
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_tasks_lookup(p: &TaskTables, task: usize) -> i32 {
+    p.lookup.get(&task).map_or(-1, |&i| i as i32)
+}
+// -2 transfers the bootstrap reference, -1 retains the fallback; otherwise retain this slot.
+#[no_mangle]
+pub extern "C" fn fk_fd_tasks_choose(p: &TaskTables) -> i32 {
+    if p.initial {
+        -2
+    } else {
+        p.entries
+            .iter()
+            .position(Option::is_some)
+            .map_or(-1, |i| i as i32)
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_tasks_insert(
+    p: &mut TaskTables,
+    task: usize,
+    table: usize,
+    bootstrap: i32,
+) -> i32 {
+    if task == 0 || table == 0 || fk_fd_tasks_lookup(p, task) >= 0 || (bootstrap != 0 && !p.initial)
+    {
+        return -1;
+    }
+    let slot = p.free.pop().unwrap_or(p.entries.len());
+    if slot == p.entries.len() {
+        p.entries.push(Some((task, table)));
+    } else {
+        p.entries[slot] = Some((task, table));
+    }
+    p.lookup.insert(task, slot);
+    if bootstrap != 0 {
+        p.initial = false;
+    }
+    slot as i32
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_tasks_replace(p: &mut TaskTables, task: usize, table: usize) -> i32 {
+    let slot = fk_fd_tasks_lookup(p, task);
+    if slot >= 0 && table != 0 {
+        p.entries[slot as usize] = Some((task, table));
+        slot
+    } else {
+        -1
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_tasks_remove(p: &mut TaskTables, task: usize) -> i32 {
+    let slot = fk_fd_tasks_lookup(p, task);
+    if slot >= 0 {
+        p.entries[slot as usize] = None;
+        p.lookup.remove(&task);
+        p.free.push(slot as usize);
+    }
+    slot
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_tasks_first(p: &TaskTables) -> i32 {
+    p.entries
+        .iter()
+        .position(Option::is_some)
+        .map_or(-1, |i| i as i32)
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_fd_tasks_snapshot(
+    p: &TaskTables,
+    output: *mut usize,
+    capacity: usize,
+) -> usize {
+    let count = p.lookup.len();
+    if !output.is_null() && capacity >= count {
+        let mut at = 0;
+        for (slot, entry) in p.entries.iter().enumerate() {
+            if entry.is_some() {
+                *output.add(at) = slot;
+                at += 1;
+            }
+        }
+    }
+    count
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_tasks_take_initial(p: &mut TaskTables) -> i32 {
+    i32::from(std::mem::replace(&mut p.initial, false))
+}
+// 1 selects retaining the table; 0 selects a private copy.
+#[no_mangle]
+pub extern "C" fn fk_fd_tasks_inherit_shared(table: &Table, share: i32) -> i32 {
+    if share == 0 {
+        return 0;
+    }
+    fk_fd_ref(table, 1);
+    1
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_tasks_unshare(table: &Table) -> i32 {
+    i32::from(fk_fd_refs(table) > 1)
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_fd_tasks_checkpoint(
+    p: &TaskTables,
+    tasks: *const usize,
+    count: usize,
+    current: usize,
+    refs: i32,
+) -> i32 {
+    if count == 0 || tasks.is_null() || refs != count as i32 {
+        return 0;
+    }
+    let tasks = std::slice::from_raw_parts(tasks, count);
+    i32::from(tasks.iter().all(|&task| {
+        let slot = fk_fd_tasks_lookup(p, task);
+        slot >= 0 && p.entries[slot as usize].is_some_and(|(_, table)| table == current)
+    }))
+}
+
 const EBADF: i32 = -9;
 const EBUSY: i32 = -16;
 const EINVAL: i32 = -22;
@@ -425,6 +564,41 @@ pub extern "C" fn fk_fd_owner_valid(kind: i32, id: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_table_membership_bootstrap_replacement_and_checkpoint() {
+        let mut p = TaskTables {
+            entries: Vec::new(),
+            lookup: BTreeMap::new(),
+            free: Vec::new(),
+            initial: true,
+        };
+        assert_eq!(fk_fd_tasks_choose(&p), -2);
+        assert_eq!(fk_fd_tasks_insert(&mut p, 10, 100, 1), 0);
+        assert_eq!(fk_fd_tasks_choose(&p), 0);
+        assert_eq!(fk_fd_tasks_insert(&mut p, 20, 100, 0), 1);
+        let tasks = [10usize, 20];
+        assert_eq!(
+            unsafe { fk_fd_tasks_checkpoint(&p, tasks.as_ptr(), 2, 100, 2) },
+            1
+        );
+        assert_eq!(fk_fd_tasks_replace(&mut p, 20, 200), 1);
+        assert_eq!(
+            unsafe { fk_fd_tasks_checkpoint(&p, tasks.as_ptr(), 2, 100, 2) },
+            0
+        );
+        assert_eq!(fk_fd_tasks_remove(&mut p, 10), 0);
+        assert_eq!(fk_fd_tasks_first(&p), 1);
+        assert_eq!(fk_fd_tasks_insert(&mut p, 30, 200, 0), 0);
+        assert_eq!(fk_fd_tasks_first(&p), 0);
+        assert_eq!(fk_fd_tasks_take_initial(&mut p), 0);
+        let t = Table::default();
+        assert_eq!(fk_fd_tasks_unshare(&t), 0);
+        assert_eq!(fk_fd_tasks_inherit_shared(&t, 0), 0);
+        assert_eq!(fk_fd_refs(&t), 1);
+        assert_eq!(fk_fd_tasks_inherit_shared(&t, 1), 1);
+        assert_eq!(fk_fd_tasks_unshare(&t), 1);
+    }
 
     #[test]
     fn fcntl_policy_and_shared_table_lifetime() {

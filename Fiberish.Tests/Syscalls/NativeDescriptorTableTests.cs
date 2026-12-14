@@ -1,5 +1,6 @@
 #if FIBER_NATIVE_KERNEL
 using Fiberish.Native;
+using Fiberish.Core;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
 using Xunit;
@@ -8,6 +9,25 @@ namespace Fiberish.Tests.Syscalls;
 
 public sealed class NativeDescriptorTableTests
 {
+    [Fact]
+    public void TaskTablesShareUnshareAndRetireIndependently()
+    {
+        using var env = new SyscallTestEnv();
+        using var siblingEngine = new Engine(env.Mem.MemoryContext);
+        var sibling = new FiberTask(101, env.Process, siblingEngine, env.Scheduler);
+        var fd = env.Invoke("SysEventFd2");
+        var file = env.Sm.GetFD(fd, env.Task);
+        Assert.NotNull(file);
+        env.Sm.InheritTaskFileDescriptors(env.Task, sibling, true);
+        Assert.True(env.Sm.CheckpointTasksShareFileTable([env.Task, sibling]));
+        Assert.Same(file, env.Sm.GetFD(fd, sibling));
+        env.Sm.UnshareFdTable(sibling);
+        Assert.False(env.Sm.CheckpointTasksShareFileTable([env.Task, sibling]));
+        env.Sm.ReleaseTaskFileDescriptors(sibling);
+        Assert.Same(file, env.Sm.GetFD(fd, env.Task));
+        Assert.True(env.Sm.CheckpointTasksShareFileTable([env.Task]));
+        Assert.Equal(0, env.Invoke("SysClose", (uint)fd));
+    }
     [Fact]
     public void SparseReplacementDoesNotReviveBinderIdentityOrModifyFork()
     {

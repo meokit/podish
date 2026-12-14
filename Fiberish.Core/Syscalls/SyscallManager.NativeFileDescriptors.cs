@@ -39,16 +39,23 @@ public partial class SyscallManager
         }
 
         public IReadOnlyDictionary<int, LinuxFile> Fds { get; }
-        public bool IsShared => fk_fd_refs(_table) > 1;
-        public int CheckpointReferenceCount => fk_fd_refs(_table);
+        internal nint Identity => _table.DangerousGetHandle();
+        internal bool ShouldUnshare { get { lock (_gate) return fk_fd_tasks_unshare(_table) != 0; } }
+        internal SharedFdTable Inherit(bool share)
+        {
+            lock (_gate)
+                return fk_fd_tasks_inherit_shared(_table, share ? 1 : 0) != 0 ? this : Copy();
+        }
+        public bool IsShared => ShouldUnshare;
+        public int CheckpointReferenceCount { get { lock (_gate) return fk_fd_refs(_table); } }
 
         public SharedFdTable AddRef()
         {
-            fk_fd_ref(_table, 1);
+            lock (_gate) fk_fd_ref(_table, 1);
             return this;
         }
 
-        public bool ReleaseRef() => fk_fd_ref(_table, -1) == 0;
+        public bool ReleaseRef() { lock (_gate) return fk_fd_ref(_table, -1) == 0; }
 
         public SharedFdTable Copy()
         {
@@ -389,6 +396,8 @@ internal static unsafe class NativeDescriptors
     private const string Lib = NativeKernel.Library;
 
     [DllImport(Lib)] internal static extern nint fk_fd_new();
+    [DllImport(Lib)] internal static extern int fk_fd_tasks_inherit_shared(TableHandle table, int share);
+    [DllImport(Lib)] internal static extern int fk_fd_tasks_unshare(TableHandle table);
     [DllImport(Lib)] private static extern void fk_fd_drop(nint table);
     [DllImport(Lib)] internal static extern nint fk_fd_fork(TableHandle table);
     [DllImport(Lib)] internal static extern int fk_fd_refs(TableHandle table);

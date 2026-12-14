@@ -36,13 +36,29 @@ public partial class SyscallManager
     private readonly MountNamespace _mountNamespace;
 
     private SharedFdTable _sharedFdTable;
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeTaskFdTables _taskFdTables = new();
+#else
     private bool _ownsInitialFdTable = true;
     private readonly Dictionary<FiberTask, SharedFdTable> _taskFdTables = [];
+#endif
 
     private SharedFdTable CurrentFdTable => CurrentTask is { Exited: false } task && !IsClosed &&
                                             task.Status != FiberTaskStatus.Terminated
         ? GetTaskFdTable(task)
+#if FIBER_NATIVE_KERNEL
+        : FirstTaskFdTable();
+    private SharedFdTable FirstTaskFdTable()
+    {
+        lock (_taskFdTables.Gate)
+        {
+            var slot = _taskFdTables.First();
+            return slot >= 0 ? _taskFdTables.At(slot).Table : _sharedFdTable;
+        }
+    }
+#else
         : _taskFdTables.Values.FirstOrDefault() ?? _sharedFdTable;
+#endif
 
     private readonly SharedFsState _sharedFsState;
     private readonly SharedUnixSocketNamespace _sharedUnixSocketNamespace;
@@ -1872,6 +1888,19 @@ public partial class SyscallManager
 
     private SharedFdTable GetTaskFdTable(FiberTask task)
     {
+#if FIBER_NATIVE_KERNEL
+        lock (_taskFdTables.Gate)
+        {
+            var slot = _taskFdTables.Lookup(task);
+            if (slot >= 0) return _taskFdTables.At(slot).Table;
+            var choice = _taskFdTables.Choose();
+            var table = choice == -2 ? _sharedFdTable :
+                (choice < 0 ? _sharedFdTable : _taskFdTables.At(choice).Table).AddRef();
+            try { _taskFdTables.Insert(task, table, choice == -2); }
+            catch { if (choice != -2) ReleaseFdTable(table, null); throw; }
+            return table;
+        }
+#else
         if (_taskFdTables.TryGetValue(task, out var table)) return table;
         if (_ownsInitialFdTable)
         {
@@ -1883,6 +1912,7 @@ public partial class SyscallManager
             table = (_taskFdTables.Values.FirstOrDefault() ?? _sharedFdTable).AddRef();
         _taskFdTables.Add(task, table);
         return table;
+#endif
     }
 
     internal void RegisterTaskFileDescriptors(FiberTask task)
@@ -1892,17 +1922,46 @@ public partial class SyscallManager
 
     internal void InheritTaskFileDescriptors(FiberTask parent, FiberTask child, bool shareFiles)
     {
+#if FIBER_NATIVE_KERNEL
+        SharedFdTable? old = null;
+        SharedFdTable? inherited = null;
+        try
+        {
+            lock (_taskFdTables.Gate)
+            {
+                var source = GetTaskFdTable(parent);
+                inherited = source.Inherit(shareFiles);
+                var slot = _taskFdTables.Lookup(child);
+                if (slot >= 0)
+                {
+                    old = _taskFdTables.At(slot).Table;
+                    _taskFdTables.Replace(child, inherited);
+                }
+                else _taskFdTables.Insert(child, inherited, false);
+                inherited = null; // ownership transferred to the task slot
+            }
+        }
+        finally { if (inherited != null) ReleaseFdTable(inherited, null); }
+        if (old != null) ReleaseFdTable(old, child.Process);
+#else
         var source = GetTaskFdTable(parent);
         var inherited = shareFiles ? source.AddRef() : source.Copy();
         if (_taskFdTables.Remove(child, out var old))
             ReleaseFdTable(old, child.Process);
         _taskFdTables[child] = inherited;
+#endif
     }
 
     internal void ReleaseTaskFileDescriptors(FiberTask task)
     {
+#if FIBER_NATIVE_KERNEL
+        SharedFdTable? table;
+        lock (_taskFdTables.Gate) table = _taskFdTables.Remove(task);
+        if (table != null) ReleaseFdTable(table, task.Process);
+#else
         if (_taskFdTables.Remove(task, out var table))
             ReleaseFdTable(table, task.Process);
+#endif
     }
 
     private static void ReleaseFdTable(SharedFdTable table, Process? owner)
@@ -1920,6 +1979,20 @@ public partial class SyscallManager
     /// <summary>Detach only the calling task's descriptor table (not its siblings').</summary>
     public void UnshareFdTable(FiberTask? task = null)
     {
+#if FIBER_NATIVE_KERNEL
+        SharedFdTable old;
+        lock (_taskFdTables.Gate)
+        {
+            task ??= CurrentTask;
+            var table = task == null ? _sharedFdTable : GetTaskFdTable(task);
+            if (!table.ShouldUnshare) return;
+            var copy = table.Copy();
+            if (task == null) _sharedFdTable = copy;
+            else _taskFdTables.Replace(task, copy);
+            old = table;
+        }
+        ReleaseFdTable(old, null);
+#else
         task ??= CurrentTask;
         if (task == null)
         {
@@ -1936,6 +2009,7 @@ public partial class SyscallManager
         // Copying the table does not close any descriptor from the task's view.
         // In particular it must not release that process's POSIX locks.
         ReleaseFdTable(oldTable, null);
+#endif
     }
 
     public void Close()
@@ -1946,6 +2020,23 @@ public partial class SyscallManager
         if (CurrentSyscallEngine is not null)
             UnregisterEngine(CurrentSyscallEngine);
 
+#if FIBER_NATIVE_KERNEL
+        List<(FiberTask Task, SharedFdTable Table)> retired = [];
+        bool releaseInitial;
+        lock (_taskFdTables.Gate)
+        {
+            int slot;
+            while ((slot = _taskFdTables.First()) >= 0)
+            {
+                var entry = _taskFdTables.At(slot);
+                _taskFdTables.Remove(entry.Task);
+                retired.Add(entry);
+            }
+            releaseInitial = _taskFdTables.TakeInitial();
+        }
+        foreach (var (task, table) in retired) ReleaseFdTable(table, task.Process);
+        if (releaseInitial) ReleaseFdTable(_sharedFdTable, null);
+#else
         foreach (var (task, table) in _taskFdTables)
             ReleaseFdTable(table, task.Process);
         _taskFdTables.Clear();
@@ -1954,6 +2045,7 @@ public partial class SyscallManager
             ReleaseFdTable(_sharedFdTable, null);
             _ownsInitialFdTable = false;
         }
+#endif
 
         // Release explicit container-owned mount pins (e.g. resolv.conf detached mount).
         ReleaseContainerPins();
