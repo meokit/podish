@@ -6,6 +6,7 @@ mod fd;
 mod file_lock;
 mod futex;
 mod lanes;
+mod leases;
 mod mount;
 mod pipe;
 mod registry;

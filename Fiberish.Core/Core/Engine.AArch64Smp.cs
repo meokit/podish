@@ -26,12 +26,19 @@ public partial class Engine
     internal ulong DirectFutexParks { get; private set; }
     internal ulong DirectFutexWakes { get; private set; }
     internal ulong DirectFutexResumes { get; private set; }
+    internal ulong ReadyLeaseDispatches { get; private set; }
     internal ulong LocalFutexDispatches { get; private set; }
 
     internal bool NeedsOwnerService => _deferredGuestService != GuestService.None;
-    internal bool CanResumeLocalFutex => NativeEntry.Address != 0 && IsAArch64 &&
+    internal bool CanRunBorrowedSlice => NativeEntry.Address != 0 && IsAArch64 &&
         _taskInterruptHandler != null && ReferenceEquals(InterruptHandler, _taskInterruptHandler) &&
         _taskFaultHandler != null && ReferenceEquals(ExtendedFaultHandler, _taskFaultHandler);
+
+    internal void RunReadyLease(int budget, int lane, int laneCount, nint stop)
+    {
+        ReadyLeaseDispatches++;
+        RunParallelGuestRound((ulong)budget, false, lane, laneCount, false, stop, ParallelFaultMode.None);
+    }
 
     internal void ResumeLocalFutex(int lane, int laneCount, nint stop)
     {

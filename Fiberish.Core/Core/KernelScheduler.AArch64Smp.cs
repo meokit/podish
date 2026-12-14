@@ -225,7 +225,7 @@ public partial class KernelScheduler
                                     !_timerSystem.HasLiveTimerDueWithinTwoTicks();
             cpus.Run(count, allowContinuation);
 #if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
-            var resumedTasks = cpus.LocalWaits.Consume(cpus.Slices, count);
+            var resumedTasks = cpus.Completions.Consume(cpus.Slices, count);
             FinishParallelFutexes(cpus, count, resumedTasks);
 #endif
 
@@ -259,7 +259,7 @@ public partial class KernelScheduler
         finally
         {
 #if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
-            cpus.LocalWaits.ClearCompleted();
+            cpus.Completions.ClearCompleted();
 #endif
             for (var index = 0; index < count; ++index)
                 cpus.Slices[index].Clear();
@@ -424,6 +424,8 @@ public partial class KernelScheduler
 #if FIBER_AARCH64_SMP
 #if FIBER_NATIVE_KERNEL
         public LocalFutexDispatch LocalWaits { get; } = new();
+        public ReadyLeases Leases { get; } = new();
+        public RoundCompletions Completions { get; } = new();
         public bool UrgentStop => _scheduler._urgentGuestStop;
 #endif
         public void Run(int count, bool allowContinuation)
@@ -445,6 +447,8 @@ public partial class KernelScheduler
             // A replacement slice must never subtract a second time from the
             // initial lane count used by the optional extra-budget protocol.
             if (LocalWaits.Begin(_scheduler, Slices, count)) allowContinuation = false;
+            else if (oneSharedAddressSpace) Leases.Begin(_scheduler, Slices, count);
+            if (Leases.Active) allowContinuation = false;
             try
             {
 #endif
@@ -454,7 +458,11 @@ public partial class KernelScheduler
                 RunWorkers(count);
 #if FIBER_NATIVE_KERNEL
             }
-            finally { LocalWaits.End(); }
+            finally
+            {
+                LocalWaits.End();
+                Leases.End(_scheduler, Slices, count);
+            }
 #endif
         }
 #endif
@@ -619,6 +627,7 @@ public partial class KernelScheduler
         {
             foreach (var cpu in _workers) cpu?.Dispose();
 #if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP
+            Leases.Dispose();
             foreach (var slice in Slices) slice.ReleaseContext();
 #endif
         }
@@ -671,7 +680,7 @@ public partial class KernelScheduler
 #if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP && !PODISH_BROWSER_SYNC
         // Each worker owns this buffer until join. Roots never escape the round.
         public const int ResumeLimit = 8;
-        public readonly record struct Run(FiberTask Task, ulong Ticket, long Ticks);
+        public readonly record struct Run(FiberTask Task, ulong Ticket, long Ticks, int ReadyPosition);
         private readonly Run[] _runs = new Run[ResumeLimit];
         private int _runCount;
         private long _resumedTicks;
@@ -685,21 +694,27 @@ public partial class KernelScheduler
             if (_context.IsAllocated) _context.Free();
         }
 
-        public bool RunLocalSlot(int slot)
+        public bool RunLocalSlot(int slot, bool ready = false)
         {
             try
             {
-                var resumed = cpus.LocalWaits.Resolve(slot, out var ticket);
+                ulong ticket = 0;
+                var resumed = ready ? cpus.Leases.Claim(slot) : cpus.LocalWaits.Resolve(slot, out ticket);
                 var start = Stopwatch.GetTimestamp();
                 try
                 {
                     resumed.Status = FiberTaskStatus.Running;
-                    resumed.CPU.ResumeLocalFutex(lane, cpus.Slices.Length, cpus.RoundStop);
+                    if (ready)
+                    {
+                        resumed.LastVirtualCpu = Task!.LastVirtualCpu;
+                        resumed.CPU.RunReadyLease(ParallelInstructionLimit, lane, cpus.Slices.Length, cpus.RoundStop);
+                    }
+                    else resumed.CPU.ResumeLocalFutex(lane, cpus.Slices.Length, cpus.RoundStop);
                 }
                 finally
                 {
                     var elapsed = Stopwatch.GetTimestamp() - start;
-                    _runs[_runCount++] = new Run(resumed, ticket, elapsed);
+                    _runs[_runCount++] = new Run(resumed, ticket, elapsed, ready ? slot : -1);
                     _resumedTicks += elapsed;
                 }
                 return !cpus.UrgentStop && !resumed.CPU.NeedsOwnerService;
@@ -778,7 +793,11 @@ public partial class KernelScheduler
                 task.CPU.RunParallelGuestRound(ParallelInstructionLimit, Stepping, cacheLane, cpus.Slices.Length,
                     mixed, cpus.RoundStop, FaultMode);
 #if FIBER_NATIVE_KERNEL
-                if (!cpus.UrgentStop) cpus.LocalWaits.Dispatch(this, task.LastVirtualCpu);
+                if (!cpus.UrgentStop)
+                {
+                    if (cpus.Leases.Active) cpus.Leases.Dispatch(this, task);
+                    else cpus.LocalWaits.Dispatch(this, task.LastVirtualCpu);
+                }
 #endif
 #endif
             }

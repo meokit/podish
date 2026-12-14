@@ -1,0 +1,295 @@
+use std::sync::Mutex;
+
+const MAX_ROUTES: usize = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Route {
+    pub allowed: u64,
+    pub slot: i32,
+    pub rank: i32,
+}
+
+struct Entry {
+    route: Route,
+    claimed: bool,
+}
+
+struct State {
+    generation: u64,
+    active: u64,
+    open: bool,
+    claimed: i32,
+    entries: Vec<Entry>,
+}
+
+pub struct Leases {
+    state: Mutex<State>,
+}
+
+#[no_mangle]
+pub extern "C" fn fk_leases_new() -> *mut Leases {
+    Box::into_raw(Box::new(Leases {
+        state: Mutex::new(State {
+            generation: 0,
+            active: 0,
+            open: false,
+            claimed: 0,
+            entries: Vec::with_capacity(MAX_ROUTES),
+        }),
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fk_leases_drop(leases: *mut Leases) {
+    if !leases.is_null() {
+        drop(Box::from_raw(leases));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fk_leases_begin(
+    leases: &Leases,
+    routes: *const Route,
+    count: usize,
+    active: u64,
+) -> u64 {
+    if count > MAX_ROUTES || (count != 0 && routes.is_null()) {
+        return 0;
+    }
+    let routes = if count == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(routes, count)
+    };
+    for (i, route) in routes.iter().enumerate() {
+        if route.slot < 0 || routes[..i].iter().any(|other| other.slot == route.slot) {
+            return 0;
+        }
+    }
+    let mut state = leases.state.lock().unwrap();
+    if state.open || state.generation == u64::MAX {
+        return 0;
+    }
+    state.generation += 1;
+    state.active = active;
+    state.open = true;
+    state.claimed = 0;
+    state.entries.clear();
+    state
+        .entries
+        .extend(routes.iter().copied().map(|route| Entry {
+            route,
+            claimed: false,
+        }));
+    state.generation
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fk_leases_dispatch(
+    leases: &Leases,
+    generation: u64,
+    cpu: u32,
+    limit: u32,
+    callback: unsafe extern "C" fn(usize, i32) -> i32,
+    context: usize,
+) -> u32 {
+    if cpu >= 64 || generation == 0 {
+        return 0;
+    }
+    let mask = 1u64 << cpu;
+    let mut claimed = 0;
+    while claimed < limit {
+        let slot = {
+            let mut state = leases.state.lock().unwrap();
+            if !state.open || state.generation != generation || state.active & mask == 0 {
+                break;
+            }
+            let mut best: Option<usize> = None;
+            for (index, entry) in state.entries.iter().enumerate() {
+                if !entry.claimed
+                    && entry.route.allowed & mask != 0
+                    && best.is_none_or(|best| entry.route.rank > state.entries[best].route.rank)
+                {
+                    best = Some(index);
+                }
+            }
+            match best {
+                Some(index) => {
+                    state.entries[index].claimed = true;
+                    let slot = state.entries[index].route.slot;
+                    state.claimed += 1;
+                    slot
+                }
+                None => break,
+            }
+        };
+        claimed += 1;
+        if callback(context, slot) == 0 {
+            break;
+        }
+    }
+    claimed
+}
+
+#[no_mangle]
+pub extern "C" fn fk_leases_end(leases: &Leases, generation: u64) -> i32 {
+    let mut state = leases.state.lock().unwrap();
+    if generation == 0 || !state.open || state.generation != generation {
+        return -1;
+    }
+    state.open = false;
+    state.claimed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn new() -> Box<Leases> {
+        unsafe { Box::from_raw(fk_leases_new()) }
+    }
+
+    unsafe extern "C" fn collect(context: usize, slot: i32) -> i32 {
+        let slots = &*(context as *const Mutex<Vec<i32>>);
+        slots.lock().unwrap().push(slot);
+        1
+    }
+
+    unsafe extern "C" fn stop(context: usize, slot: i32) -> i32 {
+        collect(context, slot);
+        0
+    }
+
+    #[test]
+    fn rank_fifo_affinity_limit_and_stop() {
+        let leases = new();
+        let routes = [
+            Route {
+                allowed: 1,
+                slot: 0,
+                rank: 1,
+            },
+            Route {
+                allowed: 3,
+                slot: 1,
+                rank: 4,
+            },
+            Route {
+                allowed: 1,
+                slot: 2,
+                rank: 4,
+            },
+            Route {
+                allowed: 2,
+                slot: 3,
+                rank: 10,
+            },
+        ];
+        let generation = unsafe { fk_leases_begin(&leases, routes.as_ptr(), routes.len(), 3) };
+        let slots = Mutex::new(Vec::<i32>::new());
+        let context = &slots as *const _ as usize;
+        assert_eq!(
+            unsafe { fk_leases_dispatch(&leases, generation, 0, 1, collect, context) },
+            1
+        );
+        assert_eq!(
+            unsafe { fk_leases_dispatch(&leases, generation, 0, 5, stop, context) },
+            1
+        );
+        assert_eq!(
+            unsafe { fk_leases_dispatch(&leases, generation, 1, 5, collect, context) },
+            1
+        );
+        assert_eq!(*slots.lock().unwrap(), [1, 2, 3]);
+        assert_eq!(fk_leases_end(&leases, generation), 3);
+    }
+
+    #[test]
+    fn rejects_invalid_and_stale_rounds() {
+        let leases = new();
+        let routes = [Route {
+            allowed: 1,
+            slot: 1,
+            rank: 0,
+        }; 2];
+        assert_eq!(
+            unsafe { fk_leases_begin(&leases, routes.as_ptr(), 2, 1) },
+            0
+        );
+        assert_eq!(
+            unsafe { fk_leases_begin(&leases, std::ptr::null(), 1, 1) },
+            0
+        );
+        assert_eq!(
+            unsafe { fk_leases_begin(&leases, routes.as_ptr(), 257, 1) },
+            0
+        );
+        let first = unsafe { fk_leases_begin(&leases, routes.as_ptr(), 1, 0) };
+        assert_ne!(first, 0);
+        assert_eq!(
+            unsafe { fk_leases_begin(&leases, routes.as_ptr(), 1, 1) },
+            0
+        );
+        let slots = Mutex::new(Vec::<i32>::new());
+        let context = &slots as *const _ as usize;
+        assert_eq!(
+            unsafe { fk_leases_dispatch(&leases, first, 0, 1, collect, context) },
+            0
+        );
+        assert_eq!(fk_leases_end(&leases, first), 0);
+        let second = unsafe { fk_leases_begin(&leases, routes.as_ptr(), 1, 1) };
+        assert_ne!(first, second);
+        assert_eq!(fk_leases_end(&leases, first), -1);
+        assert_eq!(
+            unsafe { fk_leases_dispatch(&leases, first, 0, 1, collect, context) },
+            0
+        );
+        assert_eq!(
+            unsafe { fk_leases_dispatch(&leases, second, 64, 1, collect, context) },
+            0
+        );
+        assert_eq!(
+            unsafe { fk_leases_dispatch(&leases, second, 0, 1, collect, context) },
+            1
+        );
+        assert_eq!(fk_leases_end(&leases, second), 1);
+        assert_eq!(fk_leases_end(&leases, second), -1);
+    }
+
+    #[test]
+    fn concurrent_workers_claim_each_slot_once() {
+        let leases = Arc::from(new());
+        let routes: Vec<_> = (0..256)
+            .map(|slot| Route {
+                allowed: u64::MAX,
+                slot,
+                rank: slot % 7,
+            })
+            .collect();
+        let generation =
+            unsafe { fk_leases_begin(&leases, routes.as_ptr(), routes.len(), u64::MAX) };
+        let slots = Arc::new(Mutex::new(Vec::<i32>::new()));
+        std::thread::scope(|scope| {
+            for cpu in 0..16 {
+                let leases = Arc::clone(&leases);
+                let slots = Arc::clone(&slots);
+                scope.spawn(move || unsafe {
+                    fk_leases_dispatch(
+                        &leases,
+                        generation,
+                        cpu,
+                        256,
+                        collect,
+                        Arc::as_ptr(&slots) as usize,
+                    )
+                });
+            }
+        });
+        assert_eq!(fk_leases_end(&leases, generation), 256);
+        let mut result = slots.lock().unwrap().clone();
+        result.sort_unstable();
+        assert_eq!(result, (0..256).collect::<Vec<_>>());
+    }
+}

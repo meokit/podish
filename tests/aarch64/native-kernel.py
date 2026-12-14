@@ -10,6 +10,7 @@ HERE = Path(__file__).resolve().parent
 CASES = [
     ("native-kernel", ()),
     ("native-futex", ()),
+    ("smp-ready-stress", ("10000",)),
     ("smp-futex-stress", ("200",)),
     ("smp-futex-stress", ("200", "queued")),
     ("smp-futex-stress", ("200", "handoff")),
@@ -49,6 +50,8 @@ def main():
             if name == "smp-futex-stress" and argv[-1] == "handoff":
                 if "futex-check=20100 woken=400 " not in result.stdout:
                     raise RuntimeError("Incomplete bidirectional futex handoff")
+            if name == "smp-ready-stress" and "checksum=e38071104ecbc3cd " not in result.stdout:
+                raise RuntimeError("Incomplete runnable workload")
             if name.startswith("native-") and f"{name}-ok" not in result.stdout:
                 raise RuntimeError(f"{name} guest did not finish")
 

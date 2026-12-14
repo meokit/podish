@@ -1,0 +1,160 @@
+#if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP && !PODISH_BROWSER_SYNC
+using System.Runtime.InteropServices;
+using Fiberish.Memory;
+using Microsoft.Win32.SafeHandles;
+
+namespace Fiberish.Core;
+
+public partial class FiberTask
+{
+    // Only borrow a token if PrepareGuestSlice would perform no work beyond
+    // the address-space synchronization already done by the owner.
+    internal bool CanLeaseReadySlice =>
+        IsReadyQueued && Status == FiberTaskStatus.Ready && TryEnterGuestRun() && !IsRetiring &&
+        Ptrace == null && !PtraceInSyscall && PtraceResumeSignal == null && SeccompFilters == null &&
+        PendingWideSyscall == null && !_handlingAsyncSyscall && _pendingFilePage == null &&
+        !_pendingFaultFromInterrupt && _pendingMemoryFaultSignal == null && _failedFilePage == null &&
+        !_hasDeferredSignalMaskRestore && InterruptingSignal == null && PendingSignals == 0 &&
+        !IsRealtime && !InteractiveSelection && !HasInteractiveBurstBudget && InheritedRank == 0 &&
+        CPU.CanRunBorrowedSlice && ReferenceEquals(CPU.Owner, this);
+}
+
+public partial class KernelScheduler
+{
+    // The queue, its root slots and the relative order of skipped tasks are
+    // immutable during worker execution. Only the owner can retire tokens.
+    private sealed unsafe class ReadyLeases : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private readonly record struct Route(ulong Allowed, int Slot, int Rank);
+
+        private sealed class Handle : SafeHandleZeroOrMinusOneIsInvalid
+        {
+            internal Handle() : base(true) => SetHandle(fk_leases_new());
+            protected override bool ReleaseHandle() { fk_leases_drop(handle); return true; }
+        }
+
+        [DllImport(NativeKernel.Library)] private static extern nint fk_leases_new();
+        [DllImport(NativeKernel.Library)] private static extern void fk_leases_drop(nint handle);
+        [DllImport(NativeKernel.Library)]
+        private static extern ulong fk_leases_begin(Handle handle, Route* routes, nuint count, ulong active);
+        [DllImport(NativeKernel.Library)]
+        private static extern uint fk_leases_dispatch(Handle handle, ulong generation, uint cpu, uint limit,
+            delegate* unmanaged<nuint, int, int> execute, nuint context);
+        [DllImport(NativeKernel.Library)]
+        private static extern int fk_leases_end(Handle handle, ulong generation);
+
+        private static readonly bool Disabled =
+            Environment.GetEnvironmentVariable("FIBERISH_DISABLE_READY_LEASES") == "1";
+        private static readonly bool Trace =
+            Environment.GetEnvironmentVariable("FIBERISH_TRACE_READY_LEASES") == "1";
+        private long _rounds, _offered, _claimed;
+        private Handle? _handle;
+        private ulong _generation;
+        private FiberTask?[] _roots = [];
+        private int _count;
+        private volatile bool _service;
+        public bool Active => _generation != 0;
+
+        public void Begin(KernelScheduler owner, GuestSlice[] slices, int limit)
+        {
+            if (Disabled || !ResidentVirtualCpu.Enabled || owner._runQueue.Count == 0 ||
+                owner._deferredFutexWaker != null || owner._dependencies.Count != 0 ||
+                owner._events.Reader.TryPeek(out _) || owner._urgentEvents.Reader.TryPeek(out _) ||
+                owner.HasForegroundLatencyGrace || owner._timerSystem.HasLiveTimerDueWithinTwoTicks())
+                return;
+
+            if (slices[0].Task is not { } first) return;
+            var process = first.Process;
+            if (process.NeedsCpuTimeAccounting || process.PendingProcessSignals != 0 ||
+                process.Syscalls.Strace || process.Syscalls.ParallelSyscallDispatching != null)
+                return;
+            ulong active = 0;
+            for (int i = 0; i < limit; i++)
+            {
+                var slice = slices[i];
+                if (slice.Task is not { } task || !ReferenceEquals(task.Process, process) ||
+                    slice.Stepping || slice.FaultMode != Engine.ParallelFaultMode.Shared ||
+                    task.Ptrace != null || task.IsRealtime || task.InteractiveSelection ||
+                    task.SeccompFilters != null || task.EffectiveRank != first.EffectiveRank ||
+                    task.DispatchRank != first.EffectiveRank || !task.CPU.CanRunBorrowedSlice)
+                    return;
+                active |= 1UL << task.LastVirtualCpu;
+            }
+
+            // Lend at most the next cohort. A stale, interactive, higher
+            // priority or unrelated head must go through normal admission.
+            Span<Route> routes = stackalloc Route[limit];
+            var memory = process.Mem;
+            if (_roots.Length < limit) _roots = new FiberTask?[slices.Length];
+            foreach (var task in owner._runQueue)
+            {
+                var eligible = task.AllowedCpus & active;
+                if (eligible == 0 || !ReferenceEquals(task.Process, process) ||
+                    !ReferenceEquals(task.CommonKernel, owner) || !task.CanLeaseReadySlice ||
+                    task.DispatchRank != first.EffectiveRank || task.EffectiveRank != first.EffectiveRank ||
+                    task.CPU.CurrentMmuIdentityInternal != memory.AddressSpaceIdentity)
+                    break;
+                ProcessAddressSpaceSync.SyncEngineBeforeRun(memory, task.CPU, process);
+                _roots[_count] = task;
+                routes[_count] = new Route(eligible, _count, task.DispatchRank);
+                if (++_count == limit) break;
+            }
+            if (_count == 0) return;
+            _service = false;
+            _handle ??= new Handle();
+            fixed (Route* ptr = routes)
+                _generation = fk_leases_begin(_handle, ptr, (nuint)_count, active);
+            if (!Active) throw new InvalidOperationException("Invalid ready lease plan.");
+        }
+
+        public FiberTask Claim(int slot) => _roots[slot]!;
+
+        [UnmanagedCallersOnly]
+        private static int Execute(nuint context, int slot) =>
+            GuestSlice.FromContext(context).RunLocalSlot(slot, ready: true) ? 1 : 0;
+
+        public void Dispatch(GuestSlice slice, FiberTask primary)
+        {
+            // Bound service latency and give an ordinary task the same
+            // quantum as the primary. Peers already running poll RoundStop.
+            if (primary.CPU.NeedsOwnerService || primary.CPU.StagedFutexWait != null ||
+                primary.CPU.StagedFutexWake.HasValue)
+                _service = true;
+            if (!_service)
+                fk_leases_dispatch(_handle!, _generation, (uint)primary.LastVirtualCpu, 1, &Execute, slice.Context);
+        }
+
+        public void End(KernelScheduler owner, GuestSlice[] slices, int limit)
+        {
+            if (!Active) return;
+            int claimed = fk_leases_end(_handle!, _generation);
+            _generation = 0;
+            Span<int> positions = stackalloc int[limit];
+            int used = 0;
+            for (int i = 0; i < limit; i++)
+                foreach (var run in slices[i].Runs)
+                    positions[used++] = run.ReadyPosition;
+            if (Trace)
+            {
+                ++_rounds;
+                _offered += _count;
+                _claimed += claimed;
+            }
+            Array.Clear(_roots, 0, _count);
+            _count = 0;
+            if (used != claimed) throw new InvalidOperationException("Ready claims differ from completed slices.");
+            positions = positions[..used];
+            positions.Sort();
+            owner.TakeSelectedReadyTasks(positions);
+        }
+
+        public void Dispose()
+        {
+            _handle?.Dispose();
+            if (Trace)
+                Console.Error.WriteLine($"[ready-leases] rounds={_rounds} offered={_offered} claimed={_claimed}");
+        }
+    }
+}
+#endif

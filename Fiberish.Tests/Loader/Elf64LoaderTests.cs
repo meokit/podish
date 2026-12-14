@@ -671,6 +671,92 @@ public class Elf64LoaderTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task ReadyLeaseRunsPinnedThreadOnceAndHonorsOwnerFallback(bool customHandler, bool park)
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        uint[] spin =
+        [
+            0xb9400289, // ldr w9, [x20]
+            0x34ffffe9, // cbz w9, back to ldr
+            0xd2800000, // mov x0, #0
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // exit(0)
+        ];
+        WriteProgram(runtime, [.. spin,
+            0xd2801648, // mov x8, #178
+            0xd4000001, // gettid
+            0xeb0e001f, // cmp x0, x14
+            0x1a9f07ef, // cset w15, ne
+            .. (park ? new uint[] {
+                0xaa1503e0, // mov x0, x21
+                0xd2800c48, // mov x8, #98
+                0xd4000001, // WAIT_PRIVATE
+                0xaa0001ef  // orr x15, x15, x0
+            } : []),
+            0x52800029, // mov w9, #1
+            0xb9000289, // str w9, [x20]
+            0x1100a9e0, // add w0, w15, #42
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // exit(42 + errors)
+        ]);
+
+        var first = Start(runtime, scheduler);
+        const int flags = (int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD | LinuxConstants.CLONE_SIGHAND);
+        var second = await first.Clone(flags, 0, 0, 0, 0);
+        var extra = await first.Clone(flags, 0, 0, 0, 0);
+        first.Affinity = 1;
+        second.Affinity = extra.Affinity = 2;
+        const ulong address = 1UL << 36;
+        var memory = first.Process.Mem;
+        Assert.Equal(address, memory.Mmap(address, 4096, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous | MapFlags.FixedNoReplace, null, 0, "[ready-lease]", first.CPU));
+        Assert.True(first.CPU.CopyToUser(address, new byte[8]));
+        Assert.True(memory.PrefaultRange(first.CPU.InstructionPointer & LinuxConstants.PageMask64, 4096, first.CPU, false));
+        foreach (var task in new[] { first, second, extra }) task.CPU.WriteArmRegister(20, address);
+        extra.CPU.InstructionPointer += (ulong)spin.Length * sizeof(uint);
+        extra.CPU.WriteArmRegister(14, (ulong)extra.TID);
+        extra.CPU.WriteArmRegister(21, address + 4);
+        extra.CPU.WriteArmRegister(1, LinuxConstants.FUTEX_PRIVATE_FLAG | LinuxConstants.FUTEX_WAIT);
+        extra.CPU.WriteArmRegister(2, 0);
+        extra.CPU.WriteArmRegister(3, 0);
+        if (customHandler)
+        {
+            var handler = extra.CPU.InterruptHandler!;
+            extra.CPU.InterruptHandler = (cpu, vector) => handler(cpu, vector);
+        }
+        scheduler.RestoreCheckpointRunQueues([], [first, second, extra]);
+        var futex = first.Process.Syscalls.Futex;
+        if (park) scheduler.ScheduleTimer(50, ReleaseWait);
+        var watchdog = scheduler.ScheduleTimer(5000, () => scheduler.Running = false);
+        scheduler.Run(10_000);
+        watchdog.Cancel();
+        Assert.True(first.Exited && second.Exited && extra.Exited);
+        Assert.Equal(42, extra.ExitStatus);
+        Assert.Equal(1, extra.LastVirtualCpu);
+        bool disabled = Environment.GetEnvironmentVariable("FIBERISH_DISABLE_READY_LEASES") == "1" ||
+                        Environment.GetEnvironmentVariable("FIBERISH_DISABLE_RESIDENT_VCPU") == "1";
+        Assert.Equal(customHandler || disabled ? 0UL : 1UL, extra.CPU.ReadyLeaseDispatches);
+        Assert.False(extra.IsReadyQueued);
+        Assert.Equal(-1, extra.ReadySlot);
+        Assert.Null(extra.PendingSyscall);
+        Assert.Equal(0, futex.CheckpointTotalWaiterCount);
+
+        void ReleaseWait()
+        {
+            if (extra.Status != FiberTaskStatus.Waiting || extra.PendingSyscall == null)
+            {
+                scheduler.ScheduleTimer(1, ReleaseWait);
+                return;
+            }
+            Assert.Equal(1, futex.Wake(FutexKey.Private(memory, address, 4), 1));
+        }
+    }
+
+    [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(false, true)]

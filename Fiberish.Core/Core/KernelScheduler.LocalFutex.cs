@@ -30,8 +30,6 @@ public partial class KernelScheduler
         private Route[] _routes = [];
         private FiberTask?[] _roots = [];
         private int _count;
-        private FiberTask[] _completed = [];
-        private int _completedCount;
 
         public unsafe bool Begin(KernelScheduler owner, GuestSlice[] slices, int limit)
         {
@@ -67,7 +65,7 @@ public partial class KernelScheduler
                 if (ticket == 0) continue;
                 ulong allowed = active & task.AllowedCpus;
                 if (allowed == 0 ||
-                    !task.CPU.CanResumeLocalFutex || task.CPU.CurrentMmuIdentityInternal != identity ||
+                    !task.CPU.CanRunBorrowedSlice || task.CPU.CurrentMmuIdentityInternal != identity ||
                     !ReferenceEquals(task.CPU.Owner, task) || !ReferenceEquals(task.CommonKernel, owner)) continue;
                 ProcessAddressSpaceSync.SyncEngineBeforeRun(memory, task.CPU, process);
                 if (_count == _roots.Length)
@@ -119,9 +117,15 @@ public partial class KernelScheduler
             Array.Clear(_roots, 0, _count);
             _count = 0;
         }
+    }
 
-        // Before callback delivery, consume only those waits whose CPUs
-        // actually ran. Unclaimed wakes use the ordinary continuation path.
+    // Both ready leases and futex handoffs may themselves issue a WAIT or
+    // WAKE. Account each task before publishing any new wait or callback.
+    private sealed class RoundCompletions
+    {
+        private FiberTask[] _completed = [];
+        private int _completedCount;
+
         public ArraySegment<FiberTask> Consume(GuestSlice[] slices, int limit)
         {
             for (int i = 0; i < limit; i++)
@@ -130,7 +134,7 @@ public partial class KernelScheduler
                 foreach (var run in slice.Runs)
                 {
                     var task = run.Task;
-                    task.ConsumeLocalFutex(run.Ticket);
+                    if (run.ReadyPosition < 0) task.ConsumeLocalFutex(run.Ticket);
                     task.LastVirtualCpu = slice.Task!.LastVirtualCpu;
                     task.PreferredVirtualCpu = i;
                     task.LastGuestHostThreadId = slice.HostThreadId;
