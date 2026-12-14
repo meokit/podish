@@ -43,6 +43,9 @@ public partial class SyscallManager
             return true;
         }
 
+#if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
+        task.CommonKernel.BrowserServices?.MarkDriver(task);
+#endif
         if (inode is ICooperativeHostIoctl hostIoctl)
             return DispatchCooperativeHostIoctl(task, file, hostIoctl, fd, request, arg, inode,
                 out result, out pending);

@@ -1047,6 +1047,9 @@ public partial class SyscallManager
         if (f.OpenedInode.Type == InodeType.Directory)
             return -(int)Errno.EISDIR;
 
+#if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
+        task?.CommonKernel.BrowserServices?.MarkDriver(task);
+#endif
         var readRc = await f.IoInode!.ReadV(engine, f, task, new ArraySegment<Iovec>(iovs, 0, iovCnt), offset,
             flags);
         if (readRc > 0)
@@ -1093,6 +1096,9 @@ public partial class SyscallManager
         if (f.OpenedInode == null)
             return -(int)Errno.EINVAL;
 
+#if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
+        task?.CommonKernel.BrowserServices?.MarkDriver(task);
+#endif
         if (new ArraySegment<Iovec>(iovs, 0, iovCnt).Any(iov => iov.Len != 0))
         {
             var prepare = await f.IoInode!.PrepareWriteAsync(task, f, noWait: (flags & RwfNowait) != 0);

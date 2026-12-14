@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Check Browser service attribution against known AArch64 syscall counts."""
+import argparse
+import json
+from pathlib import Path
+import tempfile
+
+from playwright.sync_api import sync_playwright
+
+from compare import CPUS, HERE, compile_guest, run_browser
+
+
+def check_profile(count, rows, metrics, steps):
+    # Linux AArch64 numbers. Check complete workloads even if a thread
+    # finishes a phase on its own and switches from parallel to solo.
+    seek, pread, uid = 62, 67, 174
+    counts = {}
+    for row in rows:
+        key = row["nr"], row["reason"]
+        if key in counts or row["calls"] <= 0 or not 0 <= row["pending"] <= row["calls"]:
+            raise RuntimeError(f"Invalid or duplicate service record: {row}")
+        if not 0 <= row["driver"] <= row["calls"] or (row["nr"] == pread and row["driver"] != row["calls"]):
+            raise RuntimeError(f"Incorrect file driver dispatch count: {row}")
+        if row["owner_us"] < 0 or row["join_us"] < 0:
+            raise RuntimeError(f"Negative service time: {row}")
+        counts[key] = row["calls"]
+    for nr, expected in ((seek, steps + 2), (pread, 2 * steps), (uid, 2 * steps + 1)):
+        actual = sum(n for (number, _), n in counts.items() if nr == number)
+        if actual != expected:
+            raise RuntimeError(f"Expected {expected} calls to {nr}, got {actual}: {counts}")
+    if counts.get((seek, "solo"), 0) < 2 or not sum(row["owner_us"] for row in rows):
+        raise RuntimeError(f"Missing solo seeks or owner timing: {rows}")
+    if count == 1:
+        if any(reason != "solo" for _, reason in counts):
+            raise RuntimeError(f"Unexpected parallel service on one vCPU: {counts}")
+        return
+    for key in ((seek, "other"), (pread, "output"), (pread, "source"), (uid, "direct"), (uid, "filtered")):
+        if not counts.get(key):
+            raise RuntimeError(f"Missing service {key}: {counts}")
+    deferred = sum(n for (_, reason), n in counts.items() if reason not in ("solo", "direct"))
+    direct = sum(n for (_, reason), n in counts.items() if reason == "direct")
+    handled = sum(metrics[0][k] for k in ("rust_identity", "rust_queries", "rust_clocks", "rust_futex",
+                                          "rust_fd", "rust_dups", "rust_closes", "rust_preads"))
+    if deferred != metrics[0]["svc_deferred"] or direct != handled:
+        raise RuntimeError(f"Service counts disagree with lane counters: {counts} vs {metrics}")
+
+
+def verify(browser, site, guest):
+    steps = 8 * 32
+    for count in CPUS:
+        metrics, rows, rounds = [], [], {}
+        output = run_browser(browser, site, guest, count, True, metrics, service_profile=rows, service_rounds=rounds)
+        if f"rust-service-profile-ok cpus={count} steps={steps}" not in output:
+            raise RuntimeError(f"Unexpected guest output: {output}")
+        check_profile(count, rows, metrics, steps)
+        if rounds["unserved"] or bool(rounds["rounds"]) != (count > 1) or (count > 1 and not rounds["joined_us"]):
+            raise RuntimeError(f"Unexpected service round totals: {rounds}")
+        print(json.dumps(dict(vcpus=count, services=rows, **rounds)), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("site", type=Path, help="Published SMP wwwroot")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp, sync_playwright() as p:
+        guest = Path(tmp) / "guest"
+        compile_guest(guest, HERE / "rust_service_profile.c")
+        browser = p.chromium.launch(channel="chrome")
+        try:
+            verify(browser, args.site, guest)
+        finally:
+            browser.close()

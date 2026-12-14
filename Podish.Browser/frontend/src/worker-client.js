@@ -69,6 +69,7 @@ export function createPodishWorkerClient() {
         const rawWasm = search.get('rawwasm')
         if (/^[1-4]$/.test(search.get('vcpus'))) workerUrl.searchParams.set('vcpus', search.get('vcpus'))
         if (search.get('smpProfile') === '1') workerUrl.searchParams.set('smpProfile', '1')
+        if (search.get('svcProfile') === '1') workerUrl.searchParams.set('svcProfile', '1')
         if (search.get('moduleCache') === '0') workerUrl.searchParams.set('moduleCache', '0')
         if (search.get('workerBlockCache') === '0') workerUrl.searchParams.set('workerBlockCache', '0')
         if (search.get('decodeCache') === '1') workerUrl.searchParams.set('decodeCache', '1')

@@ -1646,6 +1646,11 @@ public partial class SyscallManager
                 number = cpu.ReadSyscall(registerArguments);
                 args = registerArguments;
             }
+#if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
+            // Count the entry once, even when ptrace later resumes the same syscall.
+            using var service = !deferred && isAArch64 && fiberTask != null
+                ? fiberTask.CommonKernel.BrowserServices?.Begin(fiberTask, number) : null;
+#endif
             if (deferred)
             {
                 number = fiberTask!.PtraceSyscallNumber;

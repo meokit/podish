@@ -89,8 +89,22 @@ public partial class KernelScheduler
                     work[i].Kernel.FdTable = (ulong)(nuint)fds.Identity;
                     work[i].Kernel.Nofile = SyscallManager.BrowserNoFileLimit(task);
                 }
-                if (AArch64Native.RunBrowserRound(_pool, work, count, instructions, 2000, execution.Stop) == 0)
-                    throw new InvalidOperationException("Invalid Browser vCPU round.");
+                var profile = _scheduler.BrowserServices;
+                fixed (ulong* counters = profile?.Counts)
+                {
+                    if (counters != null)
+                        for (var i = 0; i < count; ++i)
+                            work[i].Kernel.ProfileCounts = (ulong)(nuint)(counters + i * AArch64Native.BrowserProfileSlots);
+                    if (AArch64Native.RunBrowserRound(_pool, work, count, instructions, 2000, execution.Stop) == 0)
+                        throw new InvalidOperationException("Invalid Browser vCPU round.");
+                }
+                if (profile != null)
+                {
+                    var joined = System.Diagnostics.Stopwatch.GetTimestamp();
+                    for (var i = 0; i < count; ++i)
+                        if (work[i].Service == 1)
+                            profile.Joined(joined, i, Slices[i].Task!, work[i].Kernel);
+                }
                 for (var i = 0; i < count; ++i)
                     if (work[i].Kernel.FdHint >= 0)
                         _borrowedFds[i]?.RememberBrowserFd(work[i].Kernel.FdHint);

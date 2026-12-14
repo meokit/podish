@@ -75,6 +75,9 @@ public partial class KernelScheduler
 #if FIBER_AARCH64_SMP || FIBER_I386_SMP
             _browserVirtualCpus?.Dispose();
             _browserVirtualCpus = null;
+#if FIBER_AARCH64_SMP
+            BrowserServices?.Report();
+#endif
             ReleaseGuestRoundStop();
 #endif
             Interlocked.Decrement(ref _synchronousRunDepth);

@@ -23,7 +23,24 @@ CPUS = (1, 2, 4)
 CASES = ("compute", "buffer")
 
 
-def run_browser(browser, site, guest, count, profile, metrics=None):
+def read_services(log):
+    rows = []
+    rounds = None
+    for line in log:
+        if "[browser-svc]" in line:
+            match = re.search(r"\[browser-svc\] nr=(-?\d+) reason=(\w+) calls=(\d+) owner_us=(\d+) join_us=(\d+) pending=(\d+) driver=(\d+)", line)
+            if not match:
+                raise RuntimeError(f"Invalid service record: {line}")
+            rows.append(dict(nr=int(match[1]), reason=match[2], calls=int(match[3]), owner_us=int(match[4]),
+                             join_us=int(match[5]), pending=int(match[6]), driver=int(match[7])))
+        elif "[browser-svc-rounds]" in line:
+            rounds = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line.split("[browser-svc-rounds]")[1])}
+    if not rows or rounds is None or not {"rounds", "joined_us", "unserved"} <= rounds.keys():
+        raise RuntimeError("Missing Browser service profile")
+    return rows, rounds
+
+
+def run_browser(browser, site, guest, count, profile, metrics=None, *, service_profile=None, service_rounds=None):
     with tempfile.TemporaryDirectory() as tmp:
         fixture = Path(tmp)
         write_fixture(fixture, guest.read_bytes())
@@ -40,6 +57,8 @@ def run_browser(browser, site, guest, count, profile, metrics=None):
             page.on("pageerror", lambda exc: log.append(f"pageerror: {exc}"))
             try:
                 query = f"vcpus={count}&smpProfile={int(profile)}"
+                if service_profile is not None:
+                    query += "&svcProfile=1"
                 page.goto(f"http://127.0.0.1:{server.server_port}/probe?{query}")
                 page.wait_for_selector("pre[data-exit],pre[data-error]", state="attached", timeout=60000)
                 result = page.locator("pre")
@@ -59,6 +78,11 @@ def run_browser(browser, site, guest, count, profile, metrics=None):
                         if not summary:
                             raise RuntimeError("Missing Browser scheduling and JIT counters")
                         metrics.append(dict(vcpus=count, **{k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", summary)}))
+                if service_profile is not None:
+                    rows, rounds = read_services(log)
+                    service_profile.extend(rows)
+                    if service_rounds is not None:
+                        service_rounds.update(rounds)
                 return result.text_content()
             except Exception:
                 print(*log[-25:], sep="\n", file=sys.stderr)

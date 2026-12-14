@@ -262,6 +262,8 @@ public partial class KernelScheduler
         {
 #if FIBER_NATIVE_KERNEL && !PODISH_BROWSER_SYNC
             cpus.Completions.ClearCompleted();
+#elif PODISH_BROWSER_SYNC
+            BrowserServices?.EndRound();
 #endif
             for (var index = 0; index < count; ++index)
                 cpus.Slices[index].Clear();

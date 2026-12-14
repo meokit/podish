@@ -422,6 +422,8 @@ async function getBrowserExports() {
             builder.withEnvironmentVariable('PODISH_ARENA_RECLAIM', '1');
         if (pageQuery.get('smpProfile') === '1')
             builder.withEnvironmentVariable('PODISH_BROWSER_SMP_PROFILE', '1');
+        if (pageQuery.get('svcProfile') === '1')
+            builder.withEnvironmentVariable('PODISH_BROWSER_SVC_PROFILE', '1');
         if (pageQuery.get('fuseProfile') === '1')
             builder.withEnvironmentVariable('PODISH_FUSE_PROFILE', '1');
         if (pageQuery.get('networkProfile') === '1')

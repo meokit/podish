@@ -1541,6 +1541,9 @@ public partial class KernelScheduler : IDisposable
 #endif
             {
                 virtualCpus?.Dispose();
+#if PODISH_BROWSER_SYNC && FIBER_AARCH64_SMP
+                BrowserServices?.Report();
+#endif
                 ReleaseGuestRoundStop();
             }
 #endif
