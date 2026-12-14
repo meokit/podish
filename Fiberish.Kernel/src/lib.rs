@@ -68,6 +68,9 @@ mod scheduler;
 mod shmem;
 #[cfg(not(target_arch = "wasm32"))]
 mod signal;
+mod silk_metadata;
+mod silk_payload;
+mod silk_sync;
 mod superblock;
 #[cfg(not(target_arch = "wasm32"))]
 mod sysv_shm;

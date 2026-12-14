@@ -193,6 +193,14 @@ public sealed class SilkMetadataStore
             ExecuteNonQuery(cmd);
         }
 
+        public void SetLinkCount(long ino, long links)
+        {
+            var cmd = _session.GetLinkCountUpdate();
+            cmd.BindInt64(1, ino);
+            cmd.BindInt64(2, links);
+            ExecuteNonQuery(cmd);
+        }
+
         public void RemoveDentry(long parentIno, ReadOnlySpan<byte> name)
         {
             var cmd = _session.GetRemoveDentryCommand();
@@ -271,6 +279,10 @@ public sealed class SilkMetadataSession : IDisposable
     private SilkSqliteStatement? _markOpaqueCmd;
     private SilkSqliteStatement? _markWhiteoutCmd;
     private SilkSqliteStatement? _removeXAttrCmd;
+    private SilkSqliteStatement? _updateLinksCmd;
+    internal SilkSqliteStatement GetLinkCountUpdate() => _updateLinksCmd ??=
+        PrepareCommand("UPDATE inodes SET nlink = ?2 WHERE ino = ?1"u8);
+
     private SilkSqliteStatement? _removeDentryCmd;
     private SilkSqliteStatement? _setXAttrCmd;
     private SilkSqliteStatement? _upsertDentryCmd;
@@ -330,6 +342,9 @@ public sealed class SilkMetadataSession : IDisposable
             _getInodeCmd.Reset();
         }
     }
+
+    public long InodeHighWater => _conn.ExecuteScalarInt64(
+        "SELECT COALESCE(MAX(seq),0) FROM sqlite_sequence WHERE name='inodes'"u8);
 
     public List<SilkInodeRecord> ListInodes()
     {
@@ -590,6 +605,7 @@ public sealed class SilkMetadataSession : IDisposable
         DisposeCommand(ref _markOpaqueCmd);
         DisposeCommand(ref _markWhiteoutCmd);
         DisposeCommand(ref _removeXAttrCmd);
+        DisposeCommand(ref _updateLinksCmd);
         DisposeCommand(ref _removeDentryCmd);
         DisposeCommand(ref _setXAttrCmd);
         DisposeCommand(ref _upsertDentryCmd);
