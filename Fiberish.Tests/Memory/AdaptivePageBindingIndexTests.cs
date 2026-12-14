@@ -195,6 +195,50 @@ public class AdaptivePageBindingIndexTests
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void RemovedDenseBindingsClearSlotsAndCloneReservationsStartEmpty()
+    {
+        using var context = new MemoryRuntimeContext();
+        var oldOwner = new AnonVma(context);
+        var newOwner = new AnonVma(context);
+        try
+        {
+            static List<MappedPageBinding> Slots(AdaptivePageBindingIndex index) =>
+                (List<MappedPageBinding>)typeof(AdaptivePageBindingIndex)
+                    .GetField("_bindings", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(index)!;
+            var source = new AdaptivePageBindingIndex();
+            for (uint page = 0; page < 64; page++)
+                Assert.True(source.TryAdd(page * Page, MappedPageBinding.FromAnonVmaPage(oldOwner, page, default)));
+            for (uint page = 0; page < 48; page++) Assert.True(source.Remove(page * Page, out _));
+            Assert.Equal(48, Slots(source).Count(binding => binding.AnonVma == null));
+            for (uint page = 48; page < 64; page++)
+            {
+                Assert.True(source.TryGetValue(page * Page, out var binding));
+                Assert.Same(oldOwner, binding.AnonVma);
+                Assert.True(source.Remove(page * Page, out _));
+            }
+            Assert.All(Slots(source), binding => Assert.Null(binding.AnonVma));
+            var dense = new AdaptivePageBindingIndex();
+            for (uint page = 0; page < 64; page++)
+                Assert.True(dense.TryAdd(Chunk + page * Page, MappedPageBinding.FromAnonVmaPage(newOwner, page, default)));
+            var clone = new AdaptivePageBindingIndex();
+            clone.EnsureCapacityFrom(dense);
+            Assert.Empty(Slots(clone));
+            clone.CompleteCloneReservation();
+            Assert.Equal(0, clone.Count);
+            Assert.Empty(clone.Snapshot());
+            for (uint page = 0; page < 64; page++)
+                Assert.True(dense.Remove(Chunk + page * Page, out _, allowDemotion: false));
+            Assert.All(Slots(dense), binding => Assert.Null(binding.AnonVma));
+        }
+        finally
+        {
+            oldOwner.Release();
+            newOwner.Release();
+        }
+    }
+#else
     [Fact]
     public void RecycledDenseStorageDetachesOldBlockAndClearsNewReservation()
     {
@@ -262,6 +306,8 @@ public class AdaptivePageBindingIndexTests
             newOwner.Release();
         }
     }
+
+#endif
 
     [Fact]
     public void RandomOperationsMatchDictionaryOracle()

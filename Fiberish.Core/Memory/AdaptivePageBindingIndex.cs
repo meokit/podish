@@ -1,3 +1,4 @@
+#if !FIBER_NATIVE_KERNEL
 using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -439,3 +440,5 @@ internal sealed class AdaptivePageBindingIndex
         return pages;
     }
 }
+
+#endif
