@@ -381,7 +381,7 @@ public partial class KernelScheduler
     private sealed class GuestVirtualCpus : IDisposable
     {
         private readonly KernelScheduler _scheduler;
-        private readonly IVirtualCpu[] _workers;
+        private readonly ResidentVirtualCpu[] _workers;
 #if FIBER_AARCH64_SMP && FIBER_GUEST_I386
         private int _mixedWorkerLimit;
 #endif
@@ -396,23 +396,15 @@ public partial class KernelScheduler
             FitsHostCpuCount = count <= Environment.ProcessorCount;
             Slices = new GuestSlice[count];
             Staged = new (FiberTask, bool)[count];
-            _workers = new IVirtualCpu[count - 1];
+            _workers = new ResidentVirtualCpu[count - 1];
             for (var index = 0; index < count; ++index)
                 Slices[index] = new GuestSlice(this, index);
 
             try
             {
-#if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP
-                if (ResidentVirtualCpu.Enabled)
-                {
-                    foreach (var slice in Slices) slice.BindContext();
-                    for (var index = 1; index < count; ++index)
-                        _workers[index - 1] = new ResidentVirtualCpu(index, Slices[index], FitsHostCpuCount);
-                    return;
-                }
-#endif
+                foreach (var slice in Slices) slice.BindContext();
                 for (var index = 1; index < count; ++index)
-                    _workers[index - 1] = new VirtualCpu(index, Slices[index], FitsHostCpuCount);
+                    _workers[index - 1] = new ResidentVirtualCpu(index, Slices[index], FitsHostCpuCount);
             }
             catch
             {
@@ -628,8 +620,8 @@ public partial class KernelScheduler
             foreach (var cpu in _workers) cpu?.Dispose();
 #if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP
             Leases.Dispose();
-            foreach (var slice in Slices) slice.ReleaseContext();
 #endif
+            foreach (var slice in Slices) slice.ReleaseContext();
         }
     }
 
@@ -677,14 +669,7 @@ public partial class KernelScheduler
                 ref _i386MemoryStamps[peerLane]) != 0;
         }
 #endif
-#if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP && !PODISH_BROWSER_SYNC
-        // Each worker owns this buffer until join. Roots never escape the round.
-        public const int ResumeLimit = 8;
-        public readonly record struct Run(FiberTask Task, ulong Ticket, long Ticks, int ReadyPosition);
-        private readonly Run[] _runs = new Run[ResumeLimit];
-        private int _runCount;
-        private long _resumedTicks;
-        public ReadOnlySpan<Run> Runs => _runs.AsSpan(0, _runCount);
+#if !PODISH_BROWSER_SYNC
         private GCHandle _context;
         public nuint Context => (nuint)GCHandle.ToIntPtr(_context);
         public static GuestSlice FromContext(nuint context) => (GuestSlice)GCHandle.FromIntPtr((nint)context).Target!;
@@ -693,7 +678,15 @@ public partial class KernelScheduler
         {
             if (_context.IsAllocated) _context.Free();
         }
-
+#endif
+#if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP && !PODISH_BROWSER_SYNC
+        // Each worker owns this buffer until join. Roots never escape the round.
+        public const int ResumeLimit = 8;
+        public readonly record struct Run(FiberTask Task, ulong Ticket, long Ticks, int ReadyPosition);
+        private readonly Run[] _runs = new Run[ResumeLimit];
+        private int _runCount;
+        private long _resumedTicks;
+        public ReadOnlySpan<Run> Runs => _runs.AsSpan(0, _runCount);
         public bool RunLocalSlot(int slot, bool ready = false)
         {
             try
@@ -842,100 +835,5 @@ public partial class KernelScheduler
 #endif
         }
     }
-
-#if !PODISH_BROWSER_SYNC
-    // Each handoff has a single producer and consumer and one outstanding notification.
-    private sealed class VirtualCpuHandoff(bool spinBeforeWaiting) : IDisposable
-    {
-        private const int Empty = 0;
-        private const int Parked = 1;
-        private const int Ready = 2;
-        private static readonly long SpinTicks = Stopwatch.Frequency * (OperatingSystem.IsMacOS() ? 8 : 4) / 1_000_000;
-        private readonly AutoResetEvent _wake = new(false);
-        private int _state;
-
-        public void Wait()
-        {
-            if (spinBeforeWaiting && SpinTicks != 0 && Volatile.Read(ref _state) == Empty)
-            {
-                var deadline = Stopwatch.GetTimestamp() + SpinTicks;
-                while (Volatile.Read(ref _state) == Empty && Stopwatch.GetTimestamp() < deadline)
-                    Thread.SpinWait(16);
-            }
-
-            if (Interlocked.CompareExchange(ref _state, Parked, Empty) == Empty)
-                _wake.WaitOne();
-            Volatile.Write(ref _state, Empty);
-        }
-
-        public void Signal()
-        {
-            if (Interlocked.Exchange(ref _state, Ready) == Parked)
-                _wake.Set();
-        }
-
-        public void Dispose() => _wake.Dispose();
-    }
-
-    private interface IVirtualCpu : IDisposable
-    {
-        void StartSlice();
-        void WaitForSlice();
-    }
-
-    private sealed class VirtualCpu : IVirtualCpu
-    {
-        private readonly Thread _thread;
-        private readonly VirtualCpuHandoff _start;
-        private readonly VirtualCpuHandoff _done;
-        private readonly GuestSlice _slice;
-        private bool _stop;
-
-        public VirtualCpu(int index, GuestSlice slice, bool allowSpinning)
-        {
-            _slice = slice;
-            _start = new VirtualCpuHandoff(allowSpinning);
-            _done = new VirtualCpuHandoff(allowSpinning);
-            _thread = new Thread(Run)
-            {
-                IsBackground = true,
-                Name = $"Podish vCPU {index}"
-            };
-            try
-            {
-                _thread.Start();
-            }
-            catch
-            {
-                _start.Dispose();
-                _done.Dispose();
-                throw;
-            }
-        }
-
-        public void StartSlice() => _start.Signal();
-        public void WaitForSlice() => _done.Wait();
-
-        private void Run()
-        {
-            while (true)
-            {
-                _start.Wait();
-                if (_stop) return;
-                _slice.Execute();
-                _done.Signal();
-            }
-        }
-
-        public void Dispose()
-        {
-            _stop = true;
-            _start.Signal();
-            _thread.Join();
-            _start.Dispose();
-            _done.Dispose();
-        }
-    }
-#endif
 }
 #endif

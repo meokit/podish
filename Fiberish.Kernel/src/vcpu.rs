@@ -19,7 +19,7 @@ const WAKE_PRIVATE: u32 = 129;
 const WAIT_BITSET_PRIVATE: u32 = 137;
 const WAKE_BITSET_PRIVATE: u32 = 138;
 
-// See AArch64Native.KernelRound. Owner, user_limit and allow_handoff are inputs.
+// See AArch64Native.KernelRound. Owner and user_limit are inputs.
 // A pending ticket or owner wake ends execution until all workers join.
 #[repr(C)]
 #[derive(Default)]
@@ -34,7 +34,6 @@ pub struct Round {
     pub mask: u32,
     pub created: i32,
     pub woken: i32,
-    pub allow_handoff: u32,
     pub resumed: u64,
     pub inline_wakes: u64,
 }
@@ -136,7 +135,7 @@ pub(crate) fn dispatch_futex(
         if word != x[2] as u32 {
             return Some((RETURN, -11)); // EAGAIN
         }
-        let (ticket, created) = if let Some(lane) = lane.filter(|_| round.allow_handoff != 0) {
+        let (ticket, created) = if let Some(lane) = lane {
             match table.park(key, mask, epoch, lane)? {
                 futex::Park::Resumed => {
                     round.resumed += 1;
@@ -284,7 +283,6 @@ mod tests {
         let x = regs(WAIT_BITSET_PRIVATE);
         let lane = LaneStatus::running();
         let mut r = round();
-        r.allow_handoff = 1;
         let key = Key::private(r.owner, x[0]);
         assert_eq!(
             dispatch_futex(&t, Some(&lane), &mut r, &x, |ptr| {

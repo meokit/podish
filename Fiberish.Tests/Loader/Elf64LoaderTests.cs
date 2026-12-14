@@ -781,9 +781,7 @@ public class Elf64LoaderTests
         Assert.True(first.Exited && second.Exited && extra.Exited);
         Assert.Equal(42, extra.ExitStatus);
         Assert.Equal(1, extra.LastVirtualCpu);
-        bool disabled = Environment.GetEnvironmentVariable("FIBERISH_DISABLE_READY_LEASES") == "1" ||
-                        Environment.GetEnvironmentVariable("FIBERISH_DISABLE_RESIDENT_VCPU") == "1";
-        Assert.Equal(customHandler || disabled ? 0UL : 1UL, extra.CPU.ReadyLeaseDispatches);
+        Assert.Equal(customHandler ? 0UL : 1UL, extra.CPU.ReadyLeaseDispatches);
         Assert.False(extra.IsReadyQueued);
         Assert.Equal(-1, extra.ReadySlot);
         Assert.Null(extra.PendingSyscall);
@@ -1107,8 +1105,7 @@ public class Elf64LoaderTests
         Assert.True(peer.Exited && waker.Exited);
         Assert.Equal(count, waker.ExitStatus);
         Assert.Equal((ulong)count, waker.CPU.DirectFutexWakes);
-        int limit = Environment.GetEnvironmentVariable("FIBERISH_DISABLE_RESIDENT_VCPU") == "1" ? 1 : 8;
-        Assert.Equal(Math.Min(count, limit), waiters.Count(t => t.CPU.LocalFutexDispatches == 1));
+        Assert.Equal(Math.Min(count, 8), waiters.Count(t => t.CPU.LocalFutexDispatches == 1));
         Assert.All(waiters, waiter =>
         {
             Assert.True(waiter.Exited);

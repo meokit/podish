@@ -19,7 +19,6 @@ internal static unsafe partial class AArch64Native
         internal uint Mask;
         internal int Created;
         internal int Woken;
-        internal uint AllowHandoff;
         internal ulong Resumed;
         internal ulong InlineWakes;
         internal const int AbiSize = 88;

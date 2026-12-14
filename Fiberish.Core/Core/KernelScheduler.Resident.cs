@@ -1,4 +1,4 @@
-#if FIBER_NATIVE_KERNEL && FIBER_AARCH64_SMP && !PODISH_BROWSER_SYNC
+#if (FIBER_AARCH64_SMP || FIBER_I386_SMP) && !PODISH_BROWSER_SYNC
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -8,11 +8,8 @@ public partial class KernelScheduler
 {
     // Keep the OS thread managed so it has the normal runtime attachment,
     // name and shutdown semantics. It enters Rust once, until Stop + Join.
-    private sealed unsafe class ResidentVirtualCpu : IVirtualCpu
+    private sealed unsafe class ResidentVirtualCpu : IDisposable
     {
-        public static readonly bool Enabled =
-            Environment.GetEnvironmentVariable("FIBERISH_DISABLE_RESIDENT_VCPU") != "1";
-
         private sealed class Worker : SafeHandleZeroOrMinusOneIsInvalid
         {
             internal Worker(uint spinUs) : base(true) => SetHandle(fk_worker_new(spinUs));

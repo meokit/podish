@@ -16,15 +16,11 @@ public partial class KernelScheduler
         [DllImport(NativeKernel.Library)]
         private static extern unsafe int fk_lanes_begin(NativeFutex table, Route* routes, nuint count, uint cpus);
         [DllImport(NativeKernel.Library)]
-        private static extern int fk_lanes_take(NativeFutex table, uint cpu);
-        [DllImport(NativeKernel.Library)]
         private static extern void fk_lanes_end(NativeFutex table);
         [DllImport(NativeKernel.Library)]
         private static extern unsafe uint fk_worker_dispatch(NativeFutex table, uint cpu, uint limit,
             delegate* unmanaged<nuint, int, int> callback, nuint context);
 
-        private static readonly bool Disabled =
-            Environment.GetEnvironmentVariable("FIBERISH_DISABLE_LOCAL_FUTEX") == "1";
 
         private NativeFutex? _table;
         private Route[] _routes = [];
@@ -33,7 +29,7 @@ public partial class KernelScheduler
 
         public unsafe bool Begin(KernelScheduler owner, GuestSlice[] slices, int limit)
         {
-            if (Disabled || owner._runQueue.Count != 0) return false;
+            if (owner._runQueue.Count != 0) return false;
             Process? process = null;
             ulong active = 0;
             for (int i = 0; i < limit; i++)
@@ -100,13 +96,7 @@ public partial class KernelScheduler
         public unsafe void Dispatch(GuestSlice slice, int cpu)
         {
             if (_table == null) return;
-            if (ResidentVirtualCpu.Enabled)
-            {
-                fk_worker_dispatch(_table, (uint)cpu, GuestSlice.ResumeLimit, &ExecuteNext, slice.Context);
-                return;
-            }
-            int slot = fk_lanes_take(_table, (uint)cpu);
-            if (slot >= 0) slice.RunLocalSlot(slot);
+            fk_worker_dispatch(_table, (uint)cpu, GuestSlice.ResumeLimit, &ExecuteNext, slice.Context);
         }
 
         public void End()

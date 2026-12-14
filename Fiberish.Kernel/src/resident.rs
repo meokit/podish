@@ -141,7 +141,7 @@ pub unsafe extern "C" fn fk_worker_dispatch(
 ) -> u32 {
     let mut count = 0;
     while count < limit {
-        let slot = crate::lanes::fk_lanes_take(table, cpu);
+        let slot = crate::lanes::take(table, cpu);
         if slot < 0 {
             break;
         }

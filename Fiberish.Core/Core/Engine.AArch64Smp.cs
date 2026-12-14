@@ -56,11 +56,8 @@ public partial class Engine
         [System.Runtime.InteropServices.DllImport(NativeKernel.Library)]
         private static extern nint fk_vcpu_entry_v1(nuint size);
 
-        // Process-start opt-out for paired runs of the same NativeAOT build.
-        internal static readonly uint AllowHandoff = Environment.GetEnvironmentVariable("FIBERISH_DISABLE_FUTEX_HANDOFF") == "1"
-            ? 0u : 1u;
-        internal static readonly nint Address = Environment.GetEnvironmentVariable("FIBERISH_DISABLE_NATIVE_VCPU") == "1"
-            ? 0 : fk_vcpu_entry_v1((nuint)System.Runtime.CompilerServices.Unsafe.SizeOf<AArch64Native.KernelRound>());
+        internal static readonly nint Address =
+            fk_vcpu_entry_v1((nuint)System.Runtime.CompilerServices.Unsafe.SizeOf<AArch64Native.KernelRound>());
     }
 
     private int RunKernelSlice(FiberTask task, ulong budget, int cacheLane, int laneCount, nint stop)
@@ -70,8 +67,7 @@ public partial class Engine
         var round = new AArch64Native.KernelRound
         {
             Owner = NativeFutex.Key.Of(FutexKey.Private(memory, 0, 0)).OwnerId,
-            UserLimit = UserAddressLimit,
-            AllowHandoff = NativeEntry.AllowHandoff
+            UserLimit = UserAddressLimit
         };
         var result = AArch64Native.RunKernelSlice(State, budget, cacheLane, laneCount, stop, NativeEntry.Address,
             task.NativeState, syscalls.Futex.NativeTable, ref round);

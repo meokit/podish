@@ -44,8 +44,6 @@ public partial class KernelScheduler
         [DllImport(NativeKernel.Library)]
         private static extern int fk_leases_end(Handle handle, ulong generation);
 
-        private static readonly bool Disabled =
-            Environment.GetEnvironmentVariable("FIBERISH_DISABLE_READY_LEASES") == "1";
         private static readonly bool Trace =
             Environment.GetEnvironmentVariable("FIBERISH_TRACE_READY_LEASES") == "1";
         private long _rounds, _offered, _claimed;
@@ -58,7 +56,7 @@ public partial class KernelScheduler
 
         public void Begin(KernelScheduler owner, GuestSlice[] slices, int limit)
         {
-            if (Disabled || !ResidentVirtualCpu.Enabled || owner._runQueue.Count == 0 ||
+            if (owner._runQueue.Count == 0 ||
                 owner._deferredFutexWaker != null || owner._dependencies.Count != 0 ||
                 owner._events.Reader.TryPeek(out _) || owner._urgentEvents.Reader.TryPeek(out _) ||
                 owner.HasForegroundLatencyGrace || owner._timerSystem.HasLiveTimerDueWithinTwoTicks())

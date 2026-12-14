@@ -14,7 +14,6 @@ typedef struct KernelRound {
     uint32_t mask;
     int32_t created;
     int32_t woken;
-    uint32_t allow_handoff;
     uint64_t resumed;
     uint64_t inline_wakes;
 } KernelRound;
@@ -30,7 +29,6 @@ static_assert(offsetof(KernelRound, ticket) == 48);
 static_assert(offsetof(KernelRound, mask) == 56);
 static_assert(offsetof(KernelRound, created) == 60);
 static_assert(offsetof(KernelRound, woken) == 64);
-static_assert(offsetof(KernelRound, allow_handoff) == 68);
 static_assert(offsetof(KernelRound, resumed) == 72);
 static_assert(offsetof(KernelRound, inline_wakes) == 80);
 #endif

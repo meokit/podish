@@ -207,8 +207,7 @@ pub unsafe extern "C" fn fk_lanes_begin(
     1
 }
 
-#[no_mangle]
-pub extern "C" fn fk_lanes_take(table: &Table, cpu: u32) -> i32 {
+pub(crate) fn take(table: &Table, cpu: u32) -> i32 {
     table
         .lanes
         .get()
@@ -262,16 +261,16 @@ mod tests {
         for ticket in [10, 13, 12, 11, 14] {
             lanes.publish(ticket);
         }
-        assert_eq!(fk_lanes_take(&table, 1), -1);
-        assert_eq!(fk_lanes_take(&table, 64), -1);
-        assert_eq!(fk_lanes_take(&table, 0), 1); // steal higher rank
-        assert_eq!(fk_lanes_take(&table, 0), 3); // local, in publish order
-        assert_eq!(fk_lanes_take(&table, 0), 2);
-        assert_eq!(fk_lanes_take(&table, 0), 0);
-        assert_eq!(fk_lanes_take(&table, 0), -1); // pinned to CPU 63
-        assert_eq!(fk_lanes_take(&table, 63), 4);
+        assert_eq!(take(&table, 1), -1);
+        assert_eq!(take(&table, 64), -1);
+        assert_eq!(take(&table, 0), 1); // steal higher rank
+        assert_eq!(take(&table, 0), 3); // local, in publish order
+        assert_eq!(take(&table, 0), 2);
+        assert_eq!(take(&table, 0), 0);
+        assert_eq!(take(&table, 0), -1); // pinned to CPU 63
+        assert_eq!(take(&table, 63), 4);
         lanes.publish(14);
-        assert_eq!(fk_lanes_take(&table, 63), -1);
+        assert_eq!(take(&table, 63), -1);
     }
 
     #[test]
@@ -286,17 +285,17 @@ mod tests {
         assert!(begin(&b, &[route(3, 2, 1, 0)], 2));
         let lanes = a.lanes.get().unwrap();
         lanes.publish(3);
-        assert_eq!(fk_lanes_take(&b, 1), -1);
+        assert_eq!(take(&b, 1), -1);
         fk_lanes_end(&a);
         lanes.publish(3);
-        assert_eq!(fk_lanes_take(&a, 1), -1);
+        assert_eq!(take(&a, 1), -1);
         assert!(begin(&a, &[route(4, 1, -1, 0)], 1));
         lanes.publish(3);
-        assert_eq!(fk_lanes_take(&a, 0), -1);
+        assert_eq!(take(&a, 0), -1);
         lanes.publish(4);
-        assert_eq!(fk_lanes_take(&a, 0), 0);
+        assert_eq!(take(&a, 0), 0);
         b.lanes.get().unwrap().publish(3);
-        assert_eq!(fk_lanes_take(&b, 1), 0);
+        assert_eq!(take(&b, 1), 0);
     }
 
     #[test]
@@ -308,10 +307,10 @@ mod tests {
         assert_eq!(fk_futex_register(&table, key, 2, 0, 0, &mut peer), 0);
         assert!(begin(&table, &[route(peer, 3, 0, 1)], 2));
         assert_eq!(fk_futex_wake_parallel(&table, key, 1, 1), 1);
-        assert_eq!(fk_lanes_take(&table, 1), -1);
+        assert_eq!(take(&table, 1), -1);
         assert_eq!(fk_futex_wake_parallel(&table, key, 2, 1), 1);
-        assert_eq!(fk_lanes_take(&table, 1), 0);
-        assert_eq!(fk_lanes_take(&table, 0), -1);
+        assert_eq!(take(&table, 1), 0);
+        assert_eq!(take(&table, 0), -1);
         fk_lanes_end(&table);
         let mut output = [Completion::default(); 2];
         assert_eq!(
