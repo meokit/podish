@@ -6,6 +6,34 @@ namespace Fiberish.Tests.VFS;
 
 public class MountNamespaceIndexTests
 {
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void ConcurrentAttachReservesOneMountAndBalancesPins()
+    {
+        var runtime = new TestRuntimeFactory();
+        using var engine = runtime.CreateEngine();
+        var sm = new SyscallManager(engine, runtime.CreateAddressSpace(), 0);
+        var fs = FileSystemRegistry.Get("tmpfs")!;
+        var sb = fs.CreateAnonymousFileSystem().ReadSuper(fs, 0, "mount-reservation", null);
+        var first = new Dentry(FsName.FromString("first"), null, sb.Root, sb);
+        var second = new Dentry(FsName.FromString("second"), null, sb.Root, sb);
+        var mount = new Mount(sb, sb.Root);
+        mount.Get();
+        var attached = new bool[2];
+        Parallel.Invoke(() => attached[0] = mount.TryAttach(first, null),
+            () => attached[1] = mount.TryAttach(second, null));
+        Assert.Single(attached.Where(value => value));
+        Assert.True(mount.IsAttached);
+        Assert.True(attached[0] ? first.IsMounted : second.IsMounted);
+        Assert.False(attached[0] ? second.IsMounted : first.IsMounted);
+        mount.Detach();
+        Assert.False(first.IsMounted);
+        Assert.False(second.IsMounted);
+        mount.Put();
+        sm.Close();
+    }
+#endif
+
     [Fact]
     public void RegistrationUsesObjectIdentityAndPreservesOrderAcrossRemoval()
     {

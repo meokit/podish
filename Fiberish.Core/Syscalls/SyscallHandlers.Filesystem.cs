@@ -2682,8 +2682,15 @@ LocResolvedUtimens64:
         var targetDentry = targetLoc.Dentry!;
         var targetMount = targetLoc.Mount!;
 
+#if FIBER_NATIVE_KERNEL
+        var mountAction = NativeMountPolicy.LegacyAction(flags);
+#endif
         // Handle MS_REMOUNT - change flags on existing mount
+#if FIBER_NATIVE_KERNEL
+        if (mountAction == 1)
+#else
         if ((flags & LinuxConstants.MS_REMOUNT) != 0)
+#endif
         {
             if (targetMount == null) return -(int)Errno.EINVAL;
             if (targetMount.SB is FuseSuperBlock)
@@ -2712,7 +2719,11 @@ LocResolvedUtimens64:
             return -(int)Errno.EBUSY;
 
         // Handle MS_BIND (Bind Mount)
+#if FIBER_NATIVE_KERNEL
+        if (mountAction == 2)
+#else
         if ((flags & LinuxConstants.MS_BIND) != 0)
+#endif
         {
             if (source.IsEmpty)
                 return -(int)Errno.ENOENT;
@@ -2787,13 +2798,22 @@ LocResolvedUtimens64:
         if (mount.SB is FuseSuperBlock &&
             (engine.Owner is not FiberTask task || !task.Process.HasEffectiveCapabilityOrRoot(Process.CapabilitySysAdmin)))
             return -(int)Errno.EPERM;
+#if FIBER_NATIVE_KERNEL
+        var locationError = NativeMountPolicy.UnmountLocation(true, targetLoc.Dentry == mount.Root, mount == Root.Mount);
+        if (locationError != 0) return locationError;
+#else
         // If the path is not the root of the mount, it's not a mount point
         if (targetLoc.Dentry != mount.Root) return -22; // EINVAL
-
-        if (mount == Root.Mount) return -22; // EINVAL // Cannot unmount root
+        if (mount == Root.Mount) return -22; // EINVAL
+#endif
 
         // Check if filesystem is busy (has active inodes)
+#if FIBER_NATIVE_KERNEL
+        var busyError = NativeMountPolicy.UnmountBusy(0, mount.SB.HasActiveInodes());
+        if (busyError != 0) return busyError;
+#else
         if (mount.SB.HasActiveInodes()) return -16; // EBUSY
+#endif
 
         var targetPath = GetAbsolutePath(targetLoc);
 
@@ -2816,8 +2836,13 @@ LocResolvedUtimens64:
         if (mount.SB is FuseSuperBlock &&
             (engine.Owner is not FiberTask task || !task.Process.HasEffectiveCapabilityOrRoot(Process.CapabilitySysAdmin)))
             return -(int)Errno.EPERM;
+#if FIBER_NATIVE_KERNEL
+        var locationError = NativeMountPolicy.UnmountLocation(true, targetLoc.Dentry == mount.Root, mount == Root.Mount);
+        if (locationError != 0) return locationError;
+#else
         if (targetLoc.Dentry != mount.Root) return -22; // EINVAL
-        if (mount == Root.Mount) return -22; // EINVAL // Cannot unmount root
+        if (mount == Root.Mount) return -22; // EINVAL
+#endif
 
         const uint MNT_FORCE = 1;
         const uint MNT_DETACH = 2;
@@ -2833,7 +2858,12 @@ LocResolvedUtimens64:
         }
 
         // Normal umount with optional force
+#if FIBER_NATIVE_KERNEL
+        var busyError = NativeMountPolicy.UnmountBusy(flags, mount.SB.HasActiveInodes());
+        if (busyError != 0) return busyError;
+#else
         if (mount.SB.HasActiveInodes() && (flags & MNT_FORCE) == 0) return -16; // EBUSY
+#endif
 
         // Force unmount or no active inodes
         UnregisterMount(mount);
@@ -2923,7 +2953,12 @@ LocResolvedUtimens64:
         var flags = a2;
 
         if (string.IsNullOrEmpty(fsName)) return -(int)Errno.EINVAL;
+#if FIBER_NATIVE_KERNEL
+        var flagError = NativeMountPolicy.OpenFlags(flags);
+        if (flagError != 0) return flagError;
+#else
         if ((flags & ~FSOPEN_CLOEXEC) != 0) return -(int)Errno.EINVAL;
+#endif
 
         var fsType = FileSystemRegistry.Get(fsName);
         if (fsType == null) return -(int)Errno.ENODEV;
@@ -2948,7 +2983,12 @@ LocResolvedUtimens64:
 
         var file = GetFD(fsFd);
         if (file is not FsContextFile fsCtx) return -(int)Errno.EBADF;
+#if FIBER_NATIVE_KERNEL
+        var policyError = NativeMountPolicy.Fsconfig(fsCtx.State == FsContextState.Created, cmd);
+        if (policyError != 0) return policyError;
+#else
         if (fsCtx.State == FsContextState.Created && cmd != FSCONFIG_CMD_CREATE) return -(int)Errno.EBUSY;
+#endif
 
         switch (cmd)
         {
@@ -2992,7 +3032,12 @@ LocResolvedUtimens64:
         var flags = a2;
         var mountAttrs = a3;
 
+#if FIBER_NATIVE_KERNEL
+        var flagError = NativeMountPolicy.OpenFlags(flags);
+        if (flagError != 0) return flagError;
+#else
         if ((flags & ~FSMOUNT_CLOEXEC) != 0) return -(int)Errno.EINVAL;
+#endif
 
         var file = GetFD(fsFd);
         if (file is not FsContextFile fsCtx) return -(int)Errno.EBADF;
@@ -3017,9 +3062,16 @@ LocResolvedUtimens64:
         var pathname = a2; // path string address
         var flags = a3; // flags (OPEN_TREE_CLONE, etc.)
 
+#if FIBER_NATIVE_KERNEL
+        var plan = NativeMountPolicy.OpenTreePlan(flags, pathname == 0);
+#endif
         // Resolve path
         PathLocation loc;
+#if FIBER_NATIVE_KERNEL
+        if ((plan & 1) != 0)
+#else
         if ((flags & AT_EMPTY_PATH) != 0 && pathname == 0)
+#endif
         {
             // Use dfd directly
             var f = GetFD(dfd);
@@ -3031,7 +3083,11 @@ LocResolvedUtimens64:
             var pathErr = ReadPathArgumentBytes(pathname, out var path);
             if (pathErr != 0) return pathErr;
             using var pathLease = path;
+#if FIBER_NATIVE_KERNEL
+            var followSymlinks = (plan & 2) != 0;
+#else
             var followSymlinks = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+#endif
             loc = PathWalker.PathWalk(path.UnsafeBuffer, path.Length,
                 followSymlinks ? LookupFlags.FollowSymlink : LookupFlags.None);
         }
@@ -3042,19 +3098,31 @@ LocResolvedUtimens64:
         var mount = loc.Mount!;
 
         MountFile mountFile;
+#if FIBER_NATIVE_KERNEL
+        if ((plan & 4) != 0)
+#else
         if ((flags & OPEN_TREE_CLONE) != 0)
+#endif
         {
             // Clone the mount with the specific dentry as root (for bind mounts)
             var clonedMount = mount.Clone(loc.Dentry);
             var mountFileFlags =
+                #if FIBER_NATIVE_KERNEL
+                (plan & 8) != 0 ? FileFlags.O_CLOEXEC | FileFlags.O_RDONLY : FileFlags.O_RDONLY;
+#else
                 (flags & OPEN_TREE_CLOEXEC) != 0 ? FileFlags.O_CLOEXEC | FileFlags.O_RDONLY : FileFlags.O_RDONLY;
+#endif
             mountFile = new MountFile(clonedMount, mountFileFlags);
         }
         else
         {
             // Return a file descriptor for the mount point (not cloning)
             var mountFileFlags =
+                #if FIBER_NATIVE_KERNEL
+                (plan & 8) != 0 ? FileFlags.O_CLOEXEC | FileFlags.O_RDONLY : FileFlags.O_RDONLY;
+#else
                 (flags & OPEN_TREE_CLOEXEC) != 0 ? FileFlags.O_CLOEXEC | FileFlags.O_RDONLY : FileFlags.O_RDONLY;
+#endif
             mountFile = new MountFile(mount, mountFileFlags);
         }
 
@@ -3085,7 +3153,11 @@ LocResolvedUtimens64:
 
         // Resolve target path
         PathLocation toLoc;
+#if FIBER_NATIVE_KERNEL
+        if (NativeMountPolicy.UseFd(flags, MOVE_MOUNT_T_EMPTY_PATH, toPath == 0))
+#else
         if ((flags & MOVE_MOUNT_T_EMPTY_PATH) != 0 && toPath == 0)
+#endif
         {
             var f = GetFD(toDfd);
             if (f == null) return -(int)Errno.EBADF;
@@ -3125,7 +3197,11 @@ LocResolvedUtimens64:
 
         // Resolve path
         PathLocation loc;
+#if FIBER_NATIVE_KERNEL
+        if (NativeMountPolicy.UseFd(flags, AT_EMPTY_PATH, pathAddr == 0))
+#else
         if ((flags & AT_EMPTY_PATH) != 0 && pathAddr == 0)
+#endif
         {
             var f = GetFD(dfd);
             if (f == null) return -(int)Errno.EBADF;

@@ -1071,13 +1071,20 @@ public partial class SyscallManager
 
     public static uint ApplyMountFlagUpdate(uint currentFlags, uint setMask, uint clearMask)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeMountPolicy.UpdateFlags(currentFlags, setMask, clearMask);
+#else
         currentFlags &= ~clearMask;
         currentFlags |= setMask;
         return currentFlags;
+#endif
     }
 
     public static uint MapMountAttrToMountFlags(ulong attrMask)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeMountPolicy.MapAttrs(attrMask);
+#else
         uint flags = 0;
         const ulong MOUNT_ATTR_RDONLY = 0x00000001;
         const ulong MOUNT_ATTR_NOSUID = 0x00000002;
@@ -1088,6 +1095,7 @@ public partial class SyscallManager
         if ((attrMask & MOUNT_ATTR_NODEV) != 0) flags |= LinuxConstants.MS_NODEV;
         if ((attrMask & MOUNT_ATTR_NOEXEC) != 0) flags |= LinuxConstants.MS_NOEXEC;
         return flags;
+#endif
     }
 
     public static void RefreshMountOptions(Mount mount)
@@ -1267,6 +1275,17 @@ public partial class SyscallManager
 
     public int AttachDetachedMount(Mount mount, PathLocation toLoc)
     {
+#if FIBER_NATIVE_KERNEL
+        var valid = toLoc.IsValid && toLoc.Dentry?.Inode != null && toLoc.Mount != null;
+        var target = toLoc.Dentry;
+        var parent = toLoc.Mount;
+        var rc = NativeMountPolicy.Attach(valid,
+            valid && ReferenceEquals(parent, RootMount) && ReferenceEquals(target, parent!.Root),
+            mount.IsAttached, valid && _mountNamespace.HasMountAt(parent, target!),
+            target?.Inode?.Type == InodeType.Directory, mount.Root.Inode?.Type == InodeType.Directory);
+        if (rc != 0) return rc;
+        return _mountNamespace.TryRegisterMount(mount, parent, target!) ? 0 : -(int)Errno.EBUSY;
+#else
         if (!toLoc.IsValid || toLoc.Dentry?.Inode == null || toLoc.Mount == null) return -(int)Errno.ENOENT;
         // The namespace root is not an ordinary overmount target: path
         // initialization starts there directly rather than crossing a mountpoint.
@@ -1283,6 +1302,7 @@ public partial class SyscallManager
         if (!isTargetDir && isSourceDir) return -(int)Errno.ENOTDIR;
 
         return _mountNamespace.TryRegisterMount(mount, toMount, toDentry) ? 0 : -(int)Errno.EBUSY;
+#endif
     }
 
     /// <summary>

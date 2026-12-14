@@ -8,13 +8,19 @@ namespace Fiberish.VFS;
 /// </summary>
 public class Mount
 {
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeMountState _nativeState = new();
+#else
     private static long _nextId;
     private int _refCount;
     private uint _flags;
+#endif
 
     public Mount(SuperBlock sb, Dentry root, Dentry? mountPoint = null, Mount? parent = null)
     {
+#if !FIBER_NATIVE_KERNEL
         Id = Interlocked.Increment(ref _nextId);
+#endif
         SB = sb;
         Root = root;
         sb.Get();
@@ -35,7 +41,11 @@ public class Mount
     /// <summary>
     ///     Unique identifier for this mount instance.
     /// </summary>
+#if FIBER_NATIVE_KERNEL
+    public long Id => _nativeState.Id;
+#else
     public long Id { get; }
+#endif
 
     /// <summary>
     ///     The mounted filesystem's superblock.
@@ -64,8 +74,13 @@ public class Mount
     /// </summary>
     public uint Flags
     {
+#if FIBER_NATIVE_KERNEL
+        get => _nativeState.Flags | (SB is LayerSuperBlock ? LinuxConstants.MS_RDONLY : 0u);
+        set => _nativeState.Flags = value;
+#else
         get => _flags | (SB is LayerSuperBlock ? LinuxConstants.MS_RDONLY : 0u);
         set => _flags = value;
+#endif
     }
 
     /// <summary>
@@ -86,9 +101,17 @@ public class Mount
     /// <summary>
     ///     Whether this mount is currently attached to the directory tree.
     /// </summary>
+#if FIBER_NATIVE_KERNEL
+    public bool IsAttached => _nativeState.IsAttached;
+#else
     public bool IsAttached => MountPoint != null;
+#endif
 
+#if FIBER_NATIVE_KERNEL
+    public int RefCount => _nativeState.Refs;
+#else
     public int RefCount => Volatile.Read(ref _refCount);
+#endif
 
     /// <summary>
     ///     Whether this mount is read-only.
@@ -119,27 +142,34 @@ public class Mount
     internal bool TryAttach(Dentry mountPoint, Mount? parent)
     {
 #if FIBER_NATIVE_KERNEL
-        using var cacheScope = mountPoint.SuperBlock.Lock.EnterScope();
-        if (mountPoint.IsRenaming) return false;
-#endif
-        if (IsAttached) return false;
-
-        if (mountPoint.Parent != null && !ReferenceEquals(mountPoint.Parent, mountPoint))
-            mountPoint.Parent.CacheChild(mountPoint, "Mount.Attach.ensure-hashed");
-
-        mountPoint.Get("Mount.Attach.mount-pin");
+        if (!_nativeState.BeginAttach()) return false;
+        var attached = false;
         try
         {
-            mountPoint.AddMountPin();
+            using var cacheScope = mountPoint.SuperBlock.Lock.EnterScope();
+            if (mountPoint.IsRenaming) return false;
+#else
+        if (IsAttached) return false;
+#endif
+            if (mountPoint.Parent != null && !ReferenceEquals(mountPoint.Parent, mountPoint))
+                mountPoint.Parent.CacheChild(mountPoint, "Mount.Attach.ensure-hashed");
+            mountPoint.Get("Mount.Attach.mount-pin");
+            try { mountPoint.AddMountPin(); }
+            catch
+            {
+                mountPoint.Put("Mount.Attach.rollback");
+                throw;
+            }
+            MountPoint = mountPoint;
+            Parent = parent;
+#if FIBER_NATIVE_KERNEL
+            attached = true;
+#endif
+            return true;
+#if FIBER_NATIVE_KERNEL
         }
-        catch
-        {
-            mountPoint.Put("Mount.Attach.rollback");
-            throw;
-        }
-        MountPoint = mountPoint;
-        Parent = parent;
-        return true;
+        finally { _nativeState.FinishAttach(attached); }
+#endif
     }
 
     /// <summary>
@@ -148,17 +178,21 @@ public class Mount
     public void Detach()
     {
         var mountPoint = MountPoint;
-        if (mountPoint == null)
-            return;
-
+        if (mountPoint == null) return;
 #if FIBER_NATIVE_KERNEL
-        using var cacheScope = mountPoint.SuperBlock.Lock.EnterScope();
-        if (!ReferenceEquals(MountPoint, mountPoint)) return;
+        if (!_nativeState.BeginDetach()) return;
+        try
+        {
+            using var cacheScope = mountPoint.SuperBlock.Lock.EnterScope();
 #endif
-        MountPoint = null;
-        Parent = null;
-        mountPoint.RemoveMountPin();
-        mountPoint.Put("Mount.Detach.mount-unpin");
+            MountPoint = null;
+            Parent = null;
+            mountPoint.RemoveMountPin();
+            mountPoint.Put("Mount.Detach.mount-unpin");
+#if FIBER_NATIVE_KERNEL
+        }
+        finally { _nativeState.FinishDetach(); }
+#endif
     }
 
     /// <summary>
@@ -166,7 +200,11 @@ public class Mount
     /// </summary>
     public void Get()
     {
+#if FIBER_NATIVE_KERNEL
+        _nativeState.Ref(1);
+#else
         Interlocked.Increment(ref _refCount);
+#endif
     }
 
     /// <summary>
@@ -174,8 +212,11 @@ public class Mount
     /// </summary>
     public void Put()
     {
-        if (Interlocked.Decrement(ref _refCount) > 0)
-            return;
+#if FIBER_NATIVE_KERNEL
+        if (_nativeState.Ref(-1) > 0) return;
+#else
+        if (Interlocked.Decrement(ref _refCount) > 0) return;
+#endif
 
         // Release resources
         Detach();

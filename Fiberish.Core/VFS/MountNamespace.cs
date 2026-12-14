@@ -26,20 +26,33 @@ public class MountNamespace
 #endif
     private readonly Lock _gate = new();
     private readonly PollNotificationQueue _pollNotifications = new();
+#if FIBER_NATIVE_KERNEL
+    internal long Event { get { lock (_gate) return _index.Event; } }
+#else
     private long _event;
-
     internal long Event => Interlocked.Read(ref _event);
+#endif
 
     internal IDisposable SubscribePoll(IReadyDispatcher dispatcher, Func<short, bool> notify, short interests,
         bool exclusive) => _pollNotifications.Subscribe(dispatcher, notify, interests, exclusive);
 
     internal void NotifyChanged()
     {
-        lock (_gate) Interlocked.Increment(ref _event);
+        lock (_gate) IncrementEvent();
         _pollNotifications.Signal(PollEvents.POLLPRI | PollEvents.POLLERR);
     }
 
+#if !FIBER_NATIVE_KERNEL
     private int _refCount = 1;
+#endif
+    private void IncrementEvent()
+    {
+#if FIBER_NATIVE_KERNEL
+        _index.Notify();
+#else
+        Interlocked.Increment(ref _event);
+#endif
+    }
     private Mount? _rootMount;
 
     /// <summary>
@@ -51,7 +64,11 @@ public class MountNamespace
         {
             using (EnterNamespaceScope())
             {
+#if FIBER_NATIVE_KERNEL
+                return _rootMount?.Id == _index.Root ? _rootMount : null;
+#else
                 return _rootMount;
+#endif
             }
         }
         set
@@ -59,6 +76,9 @@ public class MountNamespace
             using (EnterNamespaceScope())
             {
                 _rootMount = value;
+#if FIBER_NATIVE_KERNEL
+                _index.Root = value?.Id ?? 0;
+#endif
             }
         }
     }
@@ -77,7 +97,11 @@ public class MountNamespace
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    public int RefCount { get { lock (_gate) return _index.Refs; } }
+#else
     public int RefCount => _refCount;
+#endif
 
     /// <summary>
     ///     Gets the number of mounts in this namespace.
@@ -137,8 +161,11 @@ public class MountNamespace
     {
         using (EnterNamespaceScope())
         {
-            if (HasMountAtCore(parent, mountPoint) || ContainsMount(mount))
-                return false;
+#if FIBER_NATIVE_KERNEL
+            if (!_index.CanRegister(mount, parent, mountPoint)) return false;
+#else
+            if (HasMountAtCore(parent, mountPoint) || ContainsMount(mount)) return false;
+#endif
             if (mount.IsAttached)
             {
                 if (!ReferenceEquals(mount.Parent, parent) || !ReferenceEquals(mount.MountPoint, mountPoint))
@@ -151,7 +178,7 @@ public class MountNamespace
             mount.Get();
 
             AddMount(mount, parent, mountPoint);
-            Interlocked.Increment(ref _event);
+            IncrementEvent();
         }
         _pollNotifications.Signal(PollEvents.POLLPRI | PollEvents.POLLERR);
         return true;
@@ -173,7 +200,7 @@ public class MountNamespace
 
             // Drop mount namespace ownership.
             mount.Put();
-            Interlocked.Increment(ref _event);
+            IncrementEvent();
         }
         _pollNotifications.Signal(PollEvents.POLLPRI | PollEvents.POLLERR);
     }
@@ -354,13 +381,20 @@ public class MountNamespace
 
     public void Get()
     {
+#if FIBER_NATIVE_KERNEL
+        lock (_gate) _index.Ref(1);
+#else
         Interlocked.Increment(ref _refCount);
+#endif
     }
 
     public void Put()
     {
-        if (Interlocked.Decrement(ref _refCount) > 0)
-            return;
+#if FIBER_NATIVE_KERNEL
+        lock (_gate) { if (_index.Ref(-1) > 0) return; }
+#else
+        if (Interlocked.Decrement(ref _refCount) > 0) return;
+#endif
 
         List<Mount> mountsToRelease;
         using (EnterNamespaceScope())
@@ -374,6 +408,9 @@ public class MountNamespace
         using (EnterNamespaceScope())
         {
             _rootMount = null;
+#if FIBER_NATIVE_KERNEL
+            _index.Root = 0;
+#endif
         }
     }
 

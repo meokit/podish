@@ -24,6 +24,36 @@ public static class NamespaceOps
         Inode? parentDirectory = null,
         Inode? secondaryInode = null)
     {
+#if FIBER_NATIVE_KERNEL
+        var plan = NativeMountPolicy.LinkPlan(kind, inode, parentDirectory, secondaryInode);
+        switch (plan)
+        {
+            case 0: return;
+            case -1:
+                VfsDebugTrace.FailInvariant($"NamespaceOps.{kind} missing inode(s) reason={reason}");
+                return;
+            case -2:
+                VfsDebugTrace.FailInvariant($"NamespaceOps.ApplyLinkDelta unknown kind={kind} reason={reason}");
+                return;
+            case 1: inode!.IncLink(reason); return;
+            case 2:
+                inode!.SetInitialLinkCount(2, $"{reason}.child-init");
+                parentDirectory!.IncLink($"{reason}.parent-inc");
+                return;
+            case 3: inode!.DecLink(reason); return;
+            case 4:
+                parentDirectory!.DecLink($"{reason}.parent-dec");
+                inode!.DecLink($"{reason}.child-dec-parent");
+                inode.DecLink($"{reason}.child-dec-dot");
+                return;
+            case 5:
+                parentDirectory!.DecLink($"{reason}.old-parent-dec");
+                secondaryInode!.IncLink($"{reason}.new-parent-inc");
+                return;
+            case 6: secondaryInode!.DecLink(reason); return;
+            default: throw new InvalidOperationException("Unknown native namespace link plan");
+        }
+#else
         switch (kind)
         {
             case NamespaceLinkDeltaKind.LinkAdded:
@@ -78,6 +108,7 @@ public static class NamespaceOps
                 VfsDebugTrace.FailInvariant($"NamespaceOps.ApplyLinkDelta unknown kind={kind} reason={reason}");
                 return;
         }
+#endif
     }
 
     public static void OnLinkAdded(Inode inode, string reason)

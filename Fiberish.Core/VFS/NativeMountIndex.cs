@@ -12,6 +12,11 @@ internal sealed class NativeMountIndex
     private readonly Handle _index = new(fk_mount_new());
     private readonly Dictionary<ulong, Mount> _roots = [];
 
+    internal int Refs => fk_mount_refs(_index);
+    internal int Ref(int delta) => fk_mount_ref(_index, delta);
+    internal long Root { get => (long)fk_mount_root(_index); set => fk_mount_set_root(_index, (ulong)value); }
+    internal long Event => fk_mount_event(_index);
+    internal void Notify() => fk_mount_notify(_index);
     internal int Count => checked((int)fk_mount_count(_index));
     internal bool Contains(Mount mount) => fk_mount_contains(_index, (ulong)mount.Id) != 0;
     internal Mount? Find(Mount? parent, Dentry dentry)
@@ -19,6 +24,9 @@ internal sealed class NativeMountIndex
         var mountId = fk_mount_lookup(_index, (ulong)(parent?.Id ?? 0), checked((ulong)dentry.Id));
         return mountId == 0 ? null : _roots[mountId];
     }
+    internal bool CanRegister(Mount mount, Mount? parent, Dentry point) =>
+        fk_mount_can_register(_index, (ulong)mount.Id, (ulong)(parent?.Id ?? 0), checked((ulong)point.Id),
+            mount.IsAttached ? 1 : 0, (ulong)(mount.Parent?.Id ?? 0), (ulong)(mount.MountPoint?.Id ?? 0)) != 0;
     internal void Add(Mount mount, Mount? parent, Dentry point)
     {
         var id = (ulong)mount.Id;
@@ -52,8 +60,15 @@ internal sealed class NativeMountIndex
     private const string Lib = NativeKernel.Library;
     [DllImport(Lib)] private static extern nint fk_mount_new();
     [DllImport(Lib)] private static extern void fk_mount_drop(nint index);
+    [DllImport(Lib)] private static extern int fk_mount_refs(Handle index);
+    [DllImport(Lib)] private static extern int fk_mount_ref(Handle index, int delta);
+    [DllImport(Lib)] private static extern ulong fk_mount_root(Handle index);
+    [DllImport(Lib)] private static extern void fk_mount_set_root(Handle index, ulong root);
+    [DllImport(Lib)] private static extern long fk_mount_event(Handle index);
+    [DllImport(Lib)] private static extern void fk_mount_notify(Handle index);
     [DllImport(Lib)] private static extern int fk_mount_contains(Handle index, ulong id);
     [DllImport(Lib)] private static extern ulong fk_mount_lookup(Handle index, ulong parent, ulong dentry);
+    [DllImport(Lib)] private static extern int fk_mount_can_register(Handle index, ulong id, ulong parent, ulong dentry, int attached, ulong attachedParent, ulong attachedDentry);
     [DllImport(Lib)] private static extern int fk_mount_insert(Handle index, ulong id, ulong parent, ulong dentry);
     [DllImport(Lib)] private static extern int fk_mount_remove(Handle index, ulong id);
     [DllImport(Lib)] private static extern nuint fk_mount_count(Handle index);

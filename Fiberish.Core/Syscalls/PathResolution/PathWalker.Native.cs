@@ -24,9 +24,7 @@ public partial class PathWalker
 
     private int ParentFacts(Dentry? node, Mount? mount)
     {
-        var root = _sm.ProcessRoot;
-        if (node == root.Dentry && mount == root.Mount) return 1;
-        return mount?.Parent != null && node == mount.Root ? 2 : 0;
+        return NativeMountPolicy.ParentFacts(node, mount, _sm.ProcessRoot);
     }
 
     private bool RunWalk(ref NameDataState nd, ReadOnlySpan<byte> bytes, Entry entry,
@@ -141,7 +139,7 @@ public partial class PathWalker
                         current!.CacheChild(next!, "PathWalker.WalkComponent.lookup-cache");
                         break;
                     case Effect.Mount:
-                        child = next!.IsMounted ? _sm.FindMount(mount!, next) : null;
+                        child = _sm.FindMount(mount!, next!);
                         reply = child != null ? 1 : 0;
                         break;
                     case Effect.CrossDown:
