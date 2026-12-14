@@ -1,4 +1,3 @@
-#if FIBER_NATIVE_KERNEL
 using System.Collections;
 using System.Runtime.InteropServices;
 using Fiberish.Core;
@@ -70,4 +69,3 @@ internal sealed class NativeInodeAliases : IReadOnlyList<Dentry>
     [DllImport(Lib)] private static extern int fk_inode_aliases_remove(Handle aliases, long id);
     [DllImport(Lib)] private static extern unsafe nuint fk_inode_aliases_snapshot(Handle aliases, long* output, nuint capacity);
 }
-#endif

@@ -649,11 +649,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 {
     // All dentries pointing to this inode (hard links / aliases).
     // Exposed as read-only; callers must go through BindInode/UnbindInode.
-#if FIBER_NATIVE_KERNEL
     private readonly NativeInodeAliases _dentries = new();
-#else
-    private readonly List<Dentry> _dentries = [];
-#endif
     private int _lookupFailureError = -(int)Errno.ENOENT;
     private VMAManager[] _mappedAddressSpaces = [];
     private FileLockState? _fileLockState;
@@ -708,39 +704,19 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     public Lock Lock { get; } = new();
 
     // Reference counting for lifecycle management
-#if FIBER_NATIVE_KERNEL
     private readonly NativeInodeState _nativeState = new();
     public int RefCount { get => _nativeState.Get(0); set => _nativeState.SetRefs(value); }
     public int KernelInternalRefCount => _nativeState.Get(1);
     public int FileOpenRefCount => _nativeState.Get(2);
     public int FileMmapRefCount => _nativeState.Get(3);
     public int PathPinRefCount => _nativeState.Get(4);
-#else
-    public int RefCount { get; set; }
-    public int FileOpenRefCount { get; private set; }
-    public int FileMmapRefCount { get; private set; }
-    public int PathPinRefCount { get; private set; }
-    public int KernelInternalRefCount { get; private set; }
-#endif
-#if FIBER_NATIVE_KERNEL
     public bool HasWritableOpenFile => _nativeState.Get(9) > 0;
-#else
-    private int _writableOpenFileCount;
-    public bool HasWritableOpenFile => Volatile.Read(ref _writableOpenFileCount) > 0;
-#endif
     public bool HasActiveRuntimeRefs => FileOpenRefCount > 0 || FileMmapRefCount > 0 || PathPinRefCount > 0;
-#if FIBER_NATIVE_KERNEL
     public int LinkCount => _nativeState.Get(5);
     public bool HasExplicitLinkCount => _nativeState.Get(6) != 0;
     public bool IsCacheEvicted => _nativeState.Get(7) != 0;
     internal bool IsEvictionCandidate(Inode? root) => _nativeState.Candidate(ReferenceEquals(this, root));
     public bool IsFinalized => _nativeState.Get(8) != 0;
-#else
-    public int LinkCount { get; private set; }
-    public bool HasExplicitLinkCount { get; private set; }
-    public bool IsCacheEvicted { get; private set; }
-    public bool IsFinalized { get; private set; }
-#endif
 
     private int _namespaceUnlinked;
 
@@ -894,44 +870,15 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
     public void AcquireRef(InodeRefKind kind, string? reason = null)
     {
-#if FIBER_NATIVE_KERNEL
         int before;
         if (SuperBlock is { } sb) { using (sb.Lock.EnterScope()) before = _nativeState.Ref(kind, 1); }
         else before = _nativeState.Ref(kind, 1);
         if (before < 0) { VfsDebugTrace.FailInvariant($"Inode.AcquireRef invalid or dead ino={Ino} type={Type} kind={kind} reason={reason}"); return; }
         VfsDebugTrace.RecordRefChange(this, InodeRefTraceAction.AcquireRef, kind, before, before + 1, reason);
-#else
-        var before = RefCount;
-        if (before < 0)
-        {
-            VfsDebugTrace.FailInvariant(
-                $"Inode.AcquireRef invalid ino={Ino} type={Type} ref={before} kind={kind} reason={reason}");
-            return;
-        }
-
-        if (IsFinalized)
-        {
-            VfsDebugTrace.FailInvariant(
-                $"Inode.AcquireRef on finalized inode ino={Ino} type={Type} kind={kind} reason={reason}");
-            return;
-        }
-
-        if (IsCacheEvicted)
-        {
-            VfsDebugTrace.FailInvariant(
-                $"Inode.AcquireRef on cache-evicted inode ino={Ino} type={Type} kind={kind} reason={reason}");
-            return;
-        }
-
-        IncrementRefKind(kind);
-        RefCount++;
-        VfsDebugTrace.RecordRefChange(this, InodeRefTraceAction.AcquireRef, kind, before, RefCount, reason);
-#endif
     }
 
     public void ReleaseRef(InodeRefKind kind, string? reason = null)
     {
-#if FIBER_NATIVE_KERNEL
         int before;
         if (SuperBlock is { } sb) { using (sb.Lock.EnterScope()) before = _nativeState.Ref(kind, -1); }
         else before = _nativeState.Ref(kind, -1);
@@ -940,28 +887,6 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         VfsDebugTrace.RecordRefChange(this, InodeRefTraceAction.ReleaseRef, kind, before, before - 1, reason);
         ReleaseUnlinkedAliasDentriesIfUnused(operation, reason);
         TryFinalizeDelete(operation, reason);
-#else
-        var before = RefCount;
-        if (before <= 0)
-        {
-            VfsDebugTrace.FailInvariant(
-                $"Inode.ReleaseRef underflow ino={Ino} type={Type} ref={before} kind={kind} reason={reason}");
-            return;
-        }
-
-        if (!DecrementRefKind(kind))
-        {
-            VfsDebugTrace.FailInvariant(
-                $"Inode.ReleaseRef kind underflow ino={Ino} type={Type} kind={kind} reason={reason}");
-            return;
-        }
-
-        RefCount = before - 1;
-        var operation = GetReleaseRefLifecycleOperation(kind);
-        VfsDebugTrace.RecordRefChange(this, InodeRefTraceAction.ReleaseRef, kind, before, RefCount, reason);
-        ReleaseUnlinkedAliasDentriesIfUnused(operation, reason);
-        TryFinalizeDelete(operation, reason);
-#endif
     }
 
     private static InodeLifecycleTraceOperation GetReleaseRefLifecycleOperation(InodeRefKind kind)
@@ -1006,7 +931,6 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
     public void SetInitialLinkCount(int linkCount, string? reason = null)
     {
-#if FIBER_NATIVE_KERNEL
         int before;
         if (SuperBlock is { } sb) { using (sb.Lock.EnterScope()) before = _nativeState.SetLinks(linkCount); }
         else before = _nativeState.SetLinks(linkCount);
@@ -1014,26 +938,10 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         CTime = DateTime.Now;
         VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.SetInitialLinkCount, before, linkCount, reason);
         TryFinalizeDelete(InodeLifecycleTraceOperation.SetInitialLinkCount, reason);
-#else
-        if (linkCount < 0)
-        {
-            VfsDebugTrace.FailInvariant(
-                $"Inode.SetInitialLinkCount negative ino={Ino} type={Type} link={linkCount} reason={reason}");
-            return;
-        }
-
-        var before = LinkCount;
-        LinkCount = linkCount;
-        HasExplicitLinkCount = true;
-        CTime = DateTime.Now;
-        VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.SetInitialLinkCount, before, LinkCount, reason);
-        TryFinalizeDelete(InodeLifecycleTraceOperation.SetInitialLinkCount, reason);
-#endif
     }
 
     public void IncLink(string? reason = null)
     {
-#if FIBER_NATIVE_KERNEL
         int before, initialized;
         if (SuperBlock is { } sb) { using (sb.Lock.EnterScope()) before = _nativeState.Link(GetDefaultLinkCountForType(), 1, out initialized); }
         else before = _nativeState.Link(GetDefaultLinkCountForType(), 1, out initialized);
@@ -1041,18 +949,10 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         if (initialized != 0) VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.InitDefaultFromIncLink, 0, before, null);
         CTime = DateTime.Now;
         VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.IncLink, before, before + 1, reason);
-#else
-        EnsureLinkCountInitialized(InodeLinkTraceOperation.IncLink);
-        var before = LinkCount;
-        LinkCount++;
-        CTime = DateTime.Now;
-        VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.IncLink, before, LinkCount, reason);
-#endif
     }
 
     public void DecLink(string? reason = null)
     {
-#if FIBER_NATIVE_KERNEL
         int before, initialized;
         if (SuperBlock is { } sb) { using (sb.Lock.EnterScope()) before = _nativeState.Link(GetDefaultLinkCountForType(), -1, out initialized); }
         else before = _nativeState.Link(GetDefaultLinkCountForType(), -1, out initialized);
@@ -1062,22 +962,6 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.DecLink, before, before - 1, reason);
         ReleaseUnlinkedAliasDentriesIfUnused(InodeLifecycleTraceOperation.DecLink, reason);
         TryFinalizeDelete(InodeLifecycleTraceOperation.DecLink, reason);
-#else
-        EnsureLinkCountInitialized(InodeLinkTraceOperation.DecLink);
-        var before = LinkCount;
-        if (before <= 0)
-        {
-            VfsDebugTrace.FailInvariant(
-                $"Inode.DecLink underflow ino={Ino} type={Type} link={before} reason={reason}");
-            return;
-        }
-
-        LinkCount = before - 1;
-        CTime = DateTime.Now;
-        VfsDebugTrace.RecordLinkChange(this, InodeLinkTraceOperation.DecLink, before, LinkCount, reason);
-        ReleaseUnlinkedAliasDentriesIfUnused(InodeLifecycleTraceOperation.DecLink, reason);
-        TryFinalizeDelete(InodeLifecycleTraceOperation.DecLink, reason);
-#endif
     }
 
     public virtual uint GetLinkCountForStat()
@@ -1089,24 +973,14 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
     public bool TryEvictCache(InodeLifecycleTraceOperation operation, string? reason = null)
     {
-#if FIBER_NATIVE_KERNEL
         if (!_nativeState.Evict()) return false;
         VfsDebugTrace.RecordCacheEvict(this, operation, reason);
         OnEvictCache();
         return true;
-#else
-        if (IsCacheEvicted) return false;
-        if (RefCount != 0) return false;
-        IsCacheEvicted = true;
-        VfsDebugTrace.RecordCacheEvict(this, operation, reason);
-        OnEvictCache();
-        return true;
-#endif
     }
 
     public bool TryFinalizeDelete(InodeLifecycleTraceOperation operation, string? reason = null)
     {
-#if FIBER_NATIVE_KERNEL
         if (!_nativeState.FinalizeDelete()) return false;
         try
         {
@@ -1116,34 +990,8 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         finally { _nativeState.FinalizeDone(); }
         TryEvictCache(GetFinalizeCacheEvictOperation(operation), reason);
         return true;
-#else
-        if (IsFinalized) return false;
-        if (!HasExplicitLinkCount) return false;
-        if (RefCount != 0 || LinkCount != 0) return false;
-        IsFinalized = true;
-        VfsDebugTrace.RecordFinalize(this, operation, reason);
-        OnFinalizeDelete();
-        // Finalized (nlink=0 && ref=0) inodes are dead objects and should not linger in cache.
-        TryEvictCache(GetFinalizeCacheEvictOperation(operation), reason);
-        return true;
-#endif
     }
 
-#if !FIBER_NATIVE_KERNEL
-    private void EnsureLinkCountInitialized(InodeLinkTraceOperation source)
-    {
-        if (HasExplicitLinkCount) return;
-        LinkCount = GetDefaultLinkCountForType();
-        HasExplicitLinkCount = true;
-        var initOperation = source switch
-        {
-            InodeLinkTraceOperation.IncLink => InodeLinkTraceOperation.InitDefaultFromIncLink,
-            InodeLinkTraceOperation.DecLink => InodeLinkTraceOperation.InitDefaultFromDecLink,
-            _ => throw new ArgumentOutOfRangeException(nameof(source), source, null)
-        };
-        VfsDebugTrace.RecordLinkChange(this, initOperation, 0, LinkCount, null);
-    }
-#endif
 
     private int GetDefaultLinkCountForType()
     {
@@ -1152,7 +1000,6 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
     private void ReleaseUnlinkedAliasDentriesIfUnused(InodeLifecycleTraceOperation operation, string? reason)
     {
-#if FIBER_NATIVE_KERNEL
         if (SuperBlock == null) return;
         var detached = 0;
         using (SuperBlock.Lock.EnterScope())
@@ -1169,73 +1016,9 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
             }
         }
         for (var i = 0; i < detached; i++) ReleaseRef(InodeRefKind.KernelInternal, GetUnlinkedAliasReason(operation));
-#else
-        if (LinkCount != 0 || HasActiveRuntimeRefs || _dentries.Count == 0)
-            return;
-
-        var dentryReason = GetUnlinkedAliasReason(operation);
-
-        foreach (var dentry in _dentries.Where(d => !d.IsHashed).ToArray())
-        {
-            if (!dentry.UnbindInode(dentryReason))
-                continue;
-
-            if (dentry.DentryRefCount == 0)
-                dentry.UntrackFromSuperBlock(dentryReason);
-        }
-#endif
     }
 
-#if !FIBER_NATIVE_KERNEL
-    private void IncrementRefKind(InodeRefKind kind)
-    {
-        switch (kind)
-        {
-            case InodeRefKind.FileOpen:
-                FileOpenRefCount++;
-                break;
-            case InodeRefKind.FileMmap:
-                FileMmapRefCount++;
-                break;
-            case InodeRefKind.PathPin:
-                PathPinRefCount++;
-                break;
-            case InodeRefKind.KernelInternal:
-                KernelInternalRefCount++;
-                break;
-            default:
-                VfsDebugTrace.FailInvariant($"Inode.IncrementRefKind unknown kind={kind} ino={Ino}");
-                break;
-        }
-    }
-#endif
 
-#if !FIBER_NATIVE_KERNEL
-    private bool DecrementRefKind(InodeRefKind kind)
-    {
-        switch (kind)
-        {
-            case InodeRefKind.FileOpen:
-                if (FileOpenRefCount <= 0) return false;
-                FileOpenRefCount--;
-                return true;
-            case InodeRefKind.FileMmap:
-                if (FileMmapRefCount <= 0) return false;
-                FileMmapRefCount--;
-                return true;
-            case InodeRefKind.PathPin:
-                if (PathPinRefCount <= 0) return false;
-                PathPinRefCount--;
-                return true;
-            case InodeRefKind.KernelInternal:
-                if (KernelInternalRefCount <= 0) return false;
-                KernelInternalRefCount--;
-                return true;
-            default:
-                return false;
-        }
-    }
-#endif
 
     internal void AttachAliasDentry(Dentry dentry, string reason)
     {
@@ -1262,7 +1045,6 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         return true;
     }
 
-#if FIBER_NATIVE_KERNEL
     internal void RegisterMappedAddressSpace(VMAManager addressSpace) => ChangeMapping(addressSpace, 1);
     internal void UnregisterMappedAddressSpace(VMAManager addressSpace) => ChangeMapping(addressSpace, 0);
 
@@ -1272,7 +1054,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         // root array on first/last transitions, before any driver callback.
         lock (_nativeState)
         {
-            var slot = NativeInodeState.fk_inode_mapping(_nativeState, addressSpace.MappingIndex, add);
+            var slot = NativeInodeState.fk_inode_mapping(_nativeState, addressSpace.MappingOwnerId, add);
             if (slot < 0) return;
             var previous = _mappedAddressSpaces;
             var next = new VMAManager[previous.Length + (add != 0 ? 1 : -1)];
@@ -1284,49 +1066,6 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     }
 
     internal VMAManager[] SnapshotMappedAddressSpaces() => Volatile.Read(ref _mappedAddressSpaces);
-#else
-    internal void RegisterMappedAddressSpace(VMAManager addressSpace)
-    {
-        foreach (var mapped in _mappedAddressSpaces)
-            if (ReferenceEquals(mapped, addressSpace))
-                return;
-        var next = new VMAManager[_mappedAddressSpaces.Length + 1];
-        Array.Copy(_mappedAddressSpaces, next, _mappedAddressSpaces.Length);
-        next[^1] = addressSpace;
-        _mappedAddressSpaces = next;
-    }
-
-    internal void UnregisterMappedAddressSpace(VMAManager addressSpace)
-    {
-        var index = -1;
-        for (var i = 0; i < _mappedAddressSpaces.Length; i++)
-            if (ReferenceEquals(_mappedAddressSpaces[i], addressSpace))
-            {
-                index = i;
-                break;
-            }
-
-        if (index < 0) return;
-        if (_mappedAddressSpaces.Length == 1)
-        {
-            _mappedAddressSpaces = [];
-            return;
-        }
-
-        var next = new VMAManager[_mappedAddressSpaces.Length - 1];
-        if (index > 0)
-            Array.Copy(_mappedAddressSpaces, 0, next, 0, index);
-        if (index < _mappedAddressSpaces.Length - 1)
-            Array.Copy(_mappedAddressSpaces, index + 1, next, index, _mappedAddressSpaces.Length - index - 1);
-        _mappedAddressSpaces = next;
-    }
-
-    internal VMAManager[] SnapshotMappedAddressSpaces()
-    {
-        return _mappedAddressSpaces;
-    }
-
-#endif
     public uint GetDebugNlinkForStat(string source, uint nlink)
     {
         VfsDebugTrace.RecordStatNlink(this, source, nlink);
@@ -2464,20 +2203,12 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
     internal void AddWritableOpenFile()
     {
-#if FIBER_NATIVE_KERNEL
         if (_nativeState.Writable(1) < 0) throw new InvalidOperationException("Writable inode count overflow.");
-#else
-        Interlocked.Increment(ref _writableOpenFileCount);
-#endif
     }
 
     internal void RemoveWritableOpenFile()
     {
-#if FIBER_NATIVE_KERNEL
         if (_nativeState.Writable(-1) < 0) throw new InvalidOperationException("Writable inode count underflow.");
-#else
-        Interlocked.Decrement(ref _writableOpenFileCount);
-#endif
     }
 
     public virtual void Release(LinuxFile linuxFile)

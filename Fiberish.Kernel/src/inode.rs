@@ -4,7 +4,7 @@ use std::sync::Mutex;
 #[derive(Default)]
 struct Fields {
     refs: i32,
-    mappings: Vec<(usize, usize)>,
+    mappings: Vec<(u64, usize)>,
     kinds: [i32; 4],
     links: i32,
     explicit: bool,
@@ -163,12 +163,11 @@ pub extern "C" fn fk_inode_finalize_done(state: &InodeState) {
         f.finalize_done = true;
     }
 }
-// The managed root array keeps the Index allocation alive until its last
-// mapping disappears. Object identity is local to this inode and lifetime.
+// Each address space has a stable, non-pointer identity. Keep all 64 bits
+// even on wasm32. A split VMA contributes one reference per fragment.
 // Return the root position to insert or remove, or -1 for a count-only change.
 #[no_mangle]
-pub extern "C" fn fk_inode_mapping(state: &InodeState, index: &crate::vma::Index, add: i32) -> i32 {
-    let key = std::ptr::from_ref(index).addr();
+pub extern "C" fn fk_inode_mapping(state: &InodeState, key: u64, add: i32) -> i32 {
     let mut fields = state.0.lock().unwrap();
     let entries = &mut fields.mappings;
     if let Some(slot) = entries.iter().position(|&(id, _)| id == key) {
@@ -208,14 +207,14 @@ mod tests {
     #[test]
     fn multiple_fragments_share_one_mapping_root() {
         let inode = InodeState::default();
-        let a = crate::vma::Index::default();
-        let b = crate::vma::Index::default();
-        assert_eq!(fk_inode_mapping(&inode, &a, 1), 0);
-        assert_eq!(fk_inode_mapping(&inode, &a, 1), -1);
-        assert_eq!(fk_inode_mapping(&inode, &b, 1), 1);
-        assert_eq!(fk_inode_mapping(&inode, &a, 0), -1);
-        assert_eq!(fk_inode_mapping(&inode, &a, 0), 0);
-        assert_eq!(fk_inode_mapping(&inode, &b, 0), 0);
+        let a = 1;
+        let b = (1u64 << 32) | a;
+        assert_eq!(fk_inode_mapping(&inode, a, 1), 0);
+        assert_eq!(fk_inode_mapping(&inode, a, 1), -1);
+        assert_eq!(fk_inode_mapping(&inode, b, 1), 1);
+        assert_eq!(fk_inode_mapping(&inode, a, 0), -1);
+        assert_eq!(fk_inode_mapping(&inode, a, 0), 0);
+        assert_eq!(fk_inode_mapping(&inode, b, 0), 0);
     }
     #[test]
     fn references_links_and_terminal_states() {

@@ -23,10 +23,11 @@ public partial class VMAManager
     private static readonly ILogger Logger = Logging.CreateLogger<VMAManager>();
     private static long _cowAllocFirstCount;
     private static long _cowAllocReplaceCount;
+    // Mapping ownership must survive VMA splits and does not require a native VMA index.
+    private static long _nextMappingOwner;
+    internal ulong MappingOwnerId { get; } = (ulong)Interlocked.Increment(ref _nextMappingOwner);
 #if FIBER_NATIVE_KERNEL
     internal NativeVmaIndex MappingIndex => _vmas.Index;
-#else
-    private readonly Dictionary<Inode, int> _mappedInodeRefCounts = [];
 #endif
 
 #if FIBER_NATIVE_KERNEL
@@ -668,38 +669,9 @@ public partial class VMAManager
             $"Failed to resolve managed page binding for VMA '{vma.Name}' pageIndex={pageIndex} ptr={pagePtr}.");
     }
 
-    private void AddMappedInodeRef(Inode inode)
-    {
-#if !FIBER_NATIVE_KERNEL
-        if (_mappedInodeRefCounts.TryGetValue(inode, out var existing))
-        {
-            _mappedInodeRefCounts[inode] = existing + 1;
-            return;
-        }
+    private void AddMappedInodeRef(Inode inode) => inode.RegisterMappedAddressSpace(this);
 
-        _mappedInodeRefCounts[inode] = 1;
-#endif
-        inode.RegisterMappedAddressSpace(this);
-    }
-
-    private void RemoveMappedInodeRef(Inode inode)
-    {
-#if FIBER_NATIVE_KERNEL
-        inode.UnregisterMappedAddressSpace(this);
-#else
-        if (!_mappedInodeRefCounts.TryGetValue(inode, out var existing))
-            return;
-
-        if (existing <= 1)
-        {
-            _mappedInodeRefCounts.Remove(inode);
-            inode.UnregisterMappedAddressSpace(this);
-            return;
-        }
-
-        _mappedInodeRefCounts[inode] = existing - 1;
-#endif
-    }
+    private void RemoveMappedInodeRef(Inode inode) => inode.UnregisterMappedAddressSpace(this);
 
     private void TrackMappedInodeOnVmaAdded(VmArea vma)
     {
@@ -2844,9 +2816,6 @@ public partial class VMAManager
         foreach (var vma in _vmas)
             TrackMappedInodeOnVmaRemoved(vma);
 
-#if !FIBER_NATIVE_KERNEL
-        _mappedInodeRefCounts.Clear();
-#endif
 #if FIBER_NATIVE_KERNEL
         _coherence.ClearRemaps();
 #else

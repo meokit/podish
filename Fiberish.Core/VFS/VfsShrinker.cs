@@ -165,11 +165,7 @@ public static class VfsShrinker
 
             var rootInode = sb.Root?.Inode;
             candidates = sb.Inodes
-#if FIBER_NATIVE_KERNEL
                 .Where(inode => inode.IsEvictionCandidate(rootInode))
-#else
-                .Where(inode => !ReferenceEquals(inode, rootInode) && inode.RefCount == 0 && !inode.IsCacheEvicted)
-#endif
                 .ToList();
         }
 
