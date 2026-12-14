@@ -42,7 +42,7 @@ public class NativeDirectoryTests
         var scheduler = new KernelScheduler();
         var process = TestRuntimeFactory.CreateProcess(90001);
         var task = new FiberTask(90001, process, engine, scheduler);
-        var type = FileSystemRegistry.Get("tmpfs")!;
+        var type = new FileSystemType { Name = "tmpfs", Factory = static _ => new Tmpfs() };
         var sb = type.CreateAnonymousFileSystem().ReadSuper(type, 0, "reservation-test", null);
         var name = FsName.FromBytes([0x61, 0xff]);
         using var held = NativeNameReservations.Reserve(sb.Root, name, task);
