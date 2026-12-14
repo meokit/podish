@@ -211,7 +211,7 @@ Native 的[复制竞态测试](../Fiberish.Tests/Syscalls/OverlayCopyUpRaceTests
 
 [SilkFS 适配层](../Fiberish.Core/VFS/SilkFileSystemAdapter.cs)串行使用每卷的 SQLite 会话，按 Rust 给出的链接数在同一事务内变更目录项和计数。删除最后一个名字会保留零链接记录。最后一个运行时引用释放后先删除外置文件，再删除记录。如果页面提前关闭，下一次挂载按零链接记录继续回收。旧版本已经丢失记录的孤立文件不在此清理范围。此机制不扫描整个 OPFS 目录。
 
-[SQLite 驱动](../Fiberish.SilkFS/SilkMetadataStore.cs)仍执行 SQL 和 WAL 事务。C# 继续负责对象保活、目录枚举、扩展属性、文件句柄和实际 I/O。Browser 的异步冷读见[外置文件异步读取](#silkfs-外置文件异步读取)。写入、元数据操作和刷盘仍可能阻塞调度线程，vCPU Worker 暂不能独立提交这些操作。
+[Rust 存储层](../Fiberish.Kernel/src/silk_db/store.rs)执行 SQL 和 WAL 事务。C# 继续负责对象保活、VFS 接入、外置文件句柄及读写。Browser 的异步冷读见[外置文件异步读取](#silkfs-外置文件异步读取)。写入、元数据操作和刷盘仍可能阻塞调度线程，vCPU Worker 暂不能独立提交这些操作。
 
 [恢复测试](../tests/browser/opfs_durability.py)在同一浏览器源上启动四次 [Linux guest](../tests/browser/opfs_durability_guest.c)。`--seed-wwwroot` 仅用于第一次启动，验证旧卷兼容性。省略时四次均使用当前版本。第二次在 `fsync` 返回后保持一个已删除文件打开，直接关闭页面。第三次检查 OPFS 实际文件列表和 16 MiB 配额边界，第四次验证缩小再扩展后的零填充。此测试覆盖页面和 Worker 中断，未模拟设备断电。
 
@@ -227,6 +227,16 @@ python3 -B tests/browser/opfs_durability.py "$I386_OUT/wwwroot" --arch i386 --vc
 第 15 批在 Chrome 158 上用第 14 批的发布包首次写卷，AArch64 的 1、2、4 个 vCPU 和 i386 单核均通过四次启动的恢复流程。同一组配置还通过了 4 项 VFS、12 项异步 OPFS 读取和 53 项冷文件场景。
 
 Native 另有 [SQLite 事务中止与硬链接恢复](../Fiberish.Tests/VFS/SilkMetadataRecoveryTests.cs)、[外置文件写入中断](../Fiberish.Tests/VFS/SilkPayloadPolicyTests.cs)、[刷盘错误与重试](../Fiberish.Tests/VFS/SilkSyncTests.cs)和 [OverlayFS 错误传递](../Fiberish.Tests/VFS/OverlayDurabilityTests.cs)测试。
+
+## SilkFS 和 rusqlite
+
+第 16a 批移除了 C# SQLite 驱动与三个 SQLitePCLRaw 依赖。Native 在 Rust 静态库和动态库中编入 SQLite。Browser 关闭 rusqlite 的默认功能，只启用语句缓存，沿用[已有 SQLite 和 OPFS VFS](../Podish.Browser/native/sqlite/CMakeLists.txt)。由 Rust 在打开数据库之前注册 VFS，OPFS 元数据文件的访问句柄仍属于模拟器 Worker。
+
+[托管层](../Fiberish.SilkFS/SilkMetadataStore.cs)把目录操作、链接数和白化标记等编辑按顺序组成一条请求。回调只收集编辑，回调结束后才统一提交。名称、属性和内联数据按字节复制，区分空值与缺失记录。Rust 使用 rusqlite 完成连接管理、迁移、查询、提交和回滚。打开 OPFS 时先设置独占锁，再访问 schema。保持外键、WAL 和 `synchronous=FULL`，遇锁立即报错，避免在调度线程上睡眠重试。
+
+本批仍同步调用 Rust。后续会把整个事务交给存储执行器，等待期间只挂起发起请求的任务。当前 Browser SQLite 使用 `SQLITE_THREADSAFE=0`，同一份 SQLite 实例的初始化、事务和关闭都要在同一个执行线程完成。
+
+[兼容性样本](../tests/storage/silkfs/generate.py)覆盖 v2 拒绝、v3 升级和 v4 事务中止。测试直接解压已提交的数据库样本。运行 `dotnet test Fiberish.SilkFS.Tests -c Release` 验证存储接口。上面的四次启动测试可交换新旧发布目录，验证相同 v4 卷在两版驱动之间重开。此处只验证格式兼容性。性能对照仍使用 `main`。
 
 ## Chrome 对照
 
@@ -257,7 +267,7 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 16 批，统一文件映射缺页、脏页跟踪和写回，验证截断、解除映射、fork、msync 和最后一次关闭之间的竞态。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)推进第 16b 批，把外置文件读队列扩展为 Browser 和 Native 共用的 Rust I/O 提交与完成队列。用 500 ms 延迟核对其他任务的进度和写入顺序。
 2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
 3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
 4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。

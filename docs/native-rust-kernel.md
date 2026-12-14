@@ -42,6 +42,18 @@ Zero-link rows survive until payload deletion so a mount can finish cleanup
 after a forced stop. The per-volume session gate still covers SQLite and
 payload mutations. The persistent schema and file layout are unchanged.
 
+The [Rust metadata store](../Fiberish.Kernel/src/silk_db/store.rs) uses
+rusqlite with cached statements. Native links bundled SQLite into
+`fiberish_netstack`. Browser keeps its single SQLite archive and OPFS VFS.
+The [managed bridge](../Fiberish.SilkFS/NativeSilkSession.cs) owns one
+SafeHandle per session. The four exports open, close, execute and free
+results. A single [request](../Fiberish.Kernel/src/silk_db/wire.rs) carries
+a lookup or an ordered batch of edits. Rust validates the entire batch
+before starting a transaction. A failed edit rolls back the batch.
+A returned buffer belongs to the caller until release and holds no borrowed
+SQLite memory. The request format is internal to the build. Rebuild both
+sides together when changing it.
+
 Both targets now use the [same path walker and mount state](browser-rust-syscalls.md#共享路径解析与挂载).
 For `fk_inode_mapping` both pass a 64-bit address-space ID, including on
 wasm32. Rebuild the managed and Rust libraries together when switching from
@@ -473,6 +485,7 @@ The guest runner uses Zig to build static AArch64 musl ELFs in a temporary rootf
 ```sh
 cargo test --locked --release --manifest-path Fiberish.Kernel/Cargo.toml
 cargo clippy --manifest-path Fiberish.Kernel/Cargo.toml --all-targets -- -D warnings
+dotnet test Fiberish.SilkFS.Tests -c Release
 dotnet test Fiberish.Tests -c Release
 dotnet test Fiberish.Tests -p:AArch64Jit=ON
 dotnet test Fiberish.Tests -c Release -p:FiberI386Smp=true
@@ -487,10 +500,13 @@ python3 tests/aarch64/native-kernel.py "$cli" --vcpus 4
 The runner also accepts a managed Podish.Cli.dll. The first guest exercises
 thread identity, signal delivery, pipe duplication, epoll, eventfd, timerfd,
 mprotect, fork, COW, wait and resource limit isolation in one process tree.
-The [VFS and MM guest](../tests/aarch64/native-vfs-mm.c) runs on both
-tmpfs and the Hostfs root. It checks shared offsets after dup, rename,
+The [VFS and MM guest](../tests/aarch64/native-vfs-mm.c) runs on tmpfs,
+the Hostfs root and a fresh SilkFS volume at `/data`. It checks shared offsets after dup, rename,
 unlink before mmap, private and shared faults after close, fork, COW,
-writeback and a partial unmap. The futex guest checks masked waits,
+writeback and a partial unmap. After the CLI exits, the runner reopens the
+SilkFS database read-only with Python's sqlite3 module and verifies database
+integrity, foreign keys and that only the root inode remains.
+The futex guest checks masked waits,
 CMP_REQUEUE, WAKE_OP and cross-process
 shared mapping identity after fork. Eleven stress cases then cover oversubscribed compute, futex,
 first-touch faults, FD operations, clocks and identity reads.
