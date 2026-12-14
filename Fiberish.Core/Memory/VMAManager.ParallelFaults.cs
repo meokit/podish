@@ -335,6 +335,7 @@ public partial class VMAManager
 #if FIBER_NATIVE_KERNEL
         private NativeVmaIndex _owner = null!;
         private ulong _ticket;
+        internal ulong QuotaId { get; set; }
 
         internal bool Reserve(NativeVmaIndex owner)
         {

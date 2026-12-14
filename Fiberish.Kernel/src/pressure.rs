@@ -468,13 +468,82 @@ pub unsafe extern "C" fn fk_reclaim_plan_freed(plan: *const ReclaimPlan) -> i64 
 
 /// Runtime anonymous-memory quota. The host supplies current cache/accounting
 /// totals; reclaim and backing allocation remain separate driver effects.
-pub struct MemoryQuota(std::sync::atomic::AtomicI64);
+pub struct MemoryQuota {
+    bytes: std::sync::atomic::AtomicI64,
+    ready: std::sync::Mutex<Ready>,
+}
+impl MemoryQuota {
+    fn permits(&self, tracked: i64, size: i64) -> bool {
+        let limit = self.bytes.load(std::sync::atomic::Ordering::SeqCst);
+        limit <= 0 || tracked.checked_add(size).is_some_and(|next| next <= limit)
+    }
+}
 #[no_mangle]
 pub extern "C" fn fk_quota_new() -> *mut MemoryQuota {
-    Box::into_raw(Box::new(MemoryQuota(std::sync::atomic::AtomicI64::new(
-        2 * 1024 * 1024 * 1024,
-    ))))
+    Box::into_raw(Box::new(MemoryQuota {
+        bytes: std::sync::atomic::AtomicI64::new(2 * 1024 * 1024 * 1024),
+        ready: Default::default(),
+    }))
 }
+/// Published first-write reservations are reclaimable before the page cache.
+/// The pool gate covers the corresponding managed handle and the allocation
+/// charge. The caller drops that gate before executing a discard or reclaim.
+#[derive(Default)]
+struct Ready {
+    last: u64,
+    ids: std::collections::BTreeSet<u64>,
+}
+#[no_mangle]
+pub extern "C" fn fk_quota_track(quota: &MemoryQuota) -> u64 {
+    let mut ready = quota.ready.lock().unwrap();
+    let Some(id) = ready.last.checked_add(1) else {
+        return 0;
+    };
+    ready.last = id;
+    ready.ids.insert(id);
+    id
+}
+#[no_mangle]
+pub extern "C" fn fk_quota_untrack(quota: &MemoryQuota, id: u64) -> i32 {
+    i32::from(quota.ready.lock().unwrap().ids.remove(&id))
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct QuotaCursor {
+    victim: u64,
+    through: u64,
+    phase: u32,
+}
+/// Return 0 to allocate, 1 to discard a reservation, 2 to request reclaim
+/// once, or -1 to fail. A bounded pass excludes newly published reservations.
+#[no_mangle]
+pub extern "C" fn fk_quota_step(
+    quota: &MemoryQuota,
+    tracked: i64,
+    size: i64,
+    cursor: &mut QuotaCursor,
+) -> i32 {
+    if quota.permits(tracked, size) {
+        return 0;
+    }
+    if cursor.phase >= 2 {
+        return -1;
+    }
+    let ready = quota.ready.lock().unwrap();
+    if cursor.phase == 0 {
+        cursor.through = ready.last;
+        cursor.phase = 1;
+    }
+    if cursor.victim < cursor.through {
+        if let Some(&id) = ready.ids.range(cursor.victim + 1..=cursor.through).next() {
+            cursor.victim = id;
+            return 1;
+        }
+    }
+    cursor.phase = 2;
+    2
+}
+
 /// # Safety
 /// Quota must be live and unused after this call.
 #[no_mangle]
@@ -488,7 +557,7 @@ pub unsafe extern "C" fn fk_quota_drop(quota: *mut MemoryQuota) {
 #[no_mangle]
 pub unsafe extern "C" fn fk_quota_get(quota: *const MemoryQuota) -> i64 {
     unsafe { &*quota }
-        .0
+        .bytes
         .load(std::sync::atomic::Ordering::SeqCst)
 }
 /// # Safety
@@ -496,7 +565,7 @@ pub unsafe extern "C" fn fk_quota_get(quota: *const MemoryQuota) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn fk_quota_set(quota: *const MemoryQuota, value: i64) {
     unsafe { &*quota }
-        .0
+        .bytes
         .store(value, std::sync::atomic::Ordering::SeqCst);
 }
 /// # Safety
@@ -507,10 +576,7 @@ pub unsafe extern "C" fn fk_quota_capacity(
     tracked: i64,
     page_size: i64,
 ) -> i32 {
-    let limit = unsafe { &*quota }
-        .0
-        .load(std::sync::atomic::Ordering::SeqCst);
-    i32::from(limit <= 0 || tracked.wrapping_add(page_size) <= limit)
+    i32::from(unsafe { &*quota }.permits(tracked, page_size))
 }
 #[cfg(test)]
 mod reclaim_plan_tests {
@@ -522,6 +588,17 @@ mod reclaim_plan_tests {
             fk_quota_set(quota, 8192);
             assert_eq!(fk_quota_capacity(quota, 4096, 4096), 1);
             assert_eq!(fk_quota_capacity(quota, 8192, 4096), 0);
+            let q = &*quota;
+            let first = fk_quota_track(q);
+            let mut cursor = QuotaCursor::default();
+            assert_eq!(fk_quota_step(q, 8192, 4096, &mut cursor), 1);
+            assert_eq!(cursor.victim, first);
+            assert_eq!(fk_quota_untrack(q, first), 1);
+            fk_quota_track(q);
+            assert_eq!(fk_quota_step(q, 8192, 4096, &mut cursor), 2);
+            assert_eq!(fk_quota_step(q, 8192, 4096, &mut cursor), -1);
+            assert_eq!(fk_quota_step(q, 4096, 4096, &mut cursor), 0);
+            assert_eq!(fk_quota_capacity(quota, i64::MAX, 4096), 0);
             fk_quota_set(quota, 0);
             assert_eq!(fk_quota_capacity(quota, 8192, 4096), 1);
             fk_quota_drop(quota);

@@ -96,7 +96,11 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
     private long _totalAllocatedPages;
 #endif
 #if FIBER_AARCH64_SMP
+#if FIBER_NATIVE_KERNEL
+    private readonly Dictionary<ulong, VMAManager.PreparedDemandZeroPage> _readyRoots = [];
+#else
     private ConcurrentDictionary<VMAManager.PreparedDemandZeroPage, byte>? _readyDemandZeroReservations;
+#endif
     private long _demandZeroPrepared;
     private long _demandZeroCommitted;
     private long _demandZeroDiscarded;
@@ -260,6 +264,32 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
     }
 
 #if FIBER_AARCH64_SMP
+#if FIBER_NATIVE_KERNEL
+    internal void TrackReadyDemandZeroPage(VMAManager.PreparedDemandZeroPage reservation)
+    {
+        lock (_globalLock)
+        {
+            if (reservation.QuotaId != 0) return;
+            _readyRoots.EnsureCapacity(checked(_readyRoots.Count + 1));
+            var id = _quota.Track();
+            if (id == 0) throw new OverflowException("Demand-zero reservation identifiers exhausted.");
+            _readyRoots.Add(id, reservation);
+            reservation.QuotaId = id;
+            Interlocked.Increment(ref _demandZeroPrepared);
+        }
+    }
+
+    internal void UntrackReadyDemandZeroPage(VMAManager.PreparedDemandZeroPage reservation)
+    {
+        lock (_globalLock)
+        {
+            if (reservation.QuotaId == 0) return;
+            if (!_quota.Untrack(reservation.QuotaId) || !_readyRoots.Remove(reservation.QuotaId))
+                throw new InvalidOperationException("Demand-zero reservation lost its quota registration.");
+            reservation.QuotaId = 0;
+        }
+    }
+#else
     internal void TrackReadyDemandZeroPage(VMAManager.PreparedDemandZeroPage reservation)
     {
         if (LazyInitializer.EnsureInitialized(ref _readyDemandZeroReservations).TryAdd(reservation, 0))
@@ -268,6 +298,8 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
 
     internal void UntrackReadyDemandZeroPage(VMAManager.PreparedDemandZeroPage reservation) =>
         _readyDemandZeroReservations?.TryRemove(reservation, out _);
+
+#endif
 
     internal void RecordDemandZeroCommit(bool committed)
     {
@@ -296,6 +328,7 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
 
     public long GetSharedParallelDemandZeroFaults() => Interlocked.Read(ref _sharedParallelDemandZeroFaults);
 
+#if !FIBER_NATIVE_KERNEL
     private void ReleaseReadyDemandZeroPagesForQuota()
     {
         var ready = Volatile.Read(ref _readyDemandZeroReservations);
@@ -307,6 +340,7 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
         }
     }
 
+#endif
     internal bool TryReserveDemandZeroPage(out BackingPageHandle handle)
     {
         lock (_globalLock)
@@ -477,6 +511,39 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
     {
         handle = default;
         var reclaimed = false;
+#if FIBER_NATIVE_KERNEL
+        NativeMemoryQuota.Cursor cursor = default;
+        while (true)
+        {
+#if FIBER_AARCH64_SMP
+            VMAManager.PreparedDemandZeroPage? victim = null;
+#endif
+            lock (_globalLock)
+            {
+                var action = _quota.Step(_memoryContext.GetTotalTrackedBytes(), LinuxConstants.PageSize, ref cursor);
+                if (action == NativeMemoryQuota.Action.Allocate)
+                {
+                    // Serialize the limit check with the backing-page charge.
+                    TryAllocatePooledPageLocked(allocationClass, allocationSource, countsTowardAnonymousAllocationTotals,
+                        out handle);
+                    break;
+                }
+                if (action == NativeMemoryQuota.Action.Fail) break;
+#if FIBER_AARCH64_SMP
+                if (action == NativeMemoryQuota.Action.Discard) victim = _readyRoots[cursor.Victim];
+#endif
+            }
+#if FIBER_AARCH64_SMP
+            if (victim != null)
+            {
+                victim.Discard();
+                continue;
+            }
+#endif
+            reclaimed = _memoryContext.MemoryPressure.TryReclaimForAllocation(
+                LinuxConstants.PageSize, allocationClass, allocationSource) > 0;
+        }
+#else
         var hasCapacity = HasQuotaCapacity();
 #if FIBER_AARCH64_SMP
         // Unpublished first-write reservations can be dropped before reclaim.
@@ -510,6 +577,7 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
             return false;
         }
 
+#endif
         if (!handle.IsValid)
         {
             if (recordStrictAnonStats)

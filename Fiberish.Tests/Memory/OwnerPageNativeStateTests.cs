@@ -1,3 +1,4 @@
+using Fiberish.Native;
 using Fiberish.Memory;
 using Xunit;
 
@@ -5,6 +6,29 @@ namespace Fiberish.Tests.Memory;
 
 public sealed class OwnerPageNativeStateTests
 {
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public void ParallelStrictAnonymousAllocationsCannotOvercommitOnePool()
+    {
+        using var context = new MemoryRuntimeContext { MemoryQuotaBytes = 4L * LinuxConstants.PageSize };
+        var handles = new BackingPageHandle[64];
+        try
+        {
+            Parallel.For(0, handles.Length, i =>
+            {
+                var success = context.BackingPagePool.TryAllocAnonPageMayFail(out handles[i], AllocationClass.Anonymous);
+                Assert.Equal(success, handles[i].IsValid);
+            });
+            Assert.Equal(4, handles.Count(handle => handle.IsValid));
+            Assert.Equal(context.MemoryQuotaBytes, context.GetTotalTrackedBytes());
+        }
+        finally
+        {
+            for (var i = 0; i < handles.Length; i++) BackingPageHandle.Release(ref handles[i]);
+        }
+        Assert.Equal(0, context.GetTotalTrackedBytes());
+    }
+#endif
 #if FIBER_NATIVE_KERNEL
     [Fact]
     public void MoveRejectsOccupiedSlotAndPreservesSourceAcrossCowQuotaFailure()
