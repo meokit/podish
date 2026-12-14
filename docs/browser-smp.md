@@ -137,7 +137,7 @@ python3 -B Podish.Browser/scripts/audit_shared_browser.py "$OUT/wwwroot" --smp -
 - [Wasm JIT](../libfibercpu/src/jit/arm_direct_jit.cpp) 按地址空间和执行通道隔离块缓存。每个 Worker 首次编译时按 `WasmJitBatchSlots` 在自己的函数表上保留动态槽，同步安装热点块。未指定时每通道 1,024 个槽，[Android 设备策略](../spec/android/device-v1.json) 指定 4,096。显式设置需启用 `WasmJitBatch=1`，范围为 256 到 32,768。此设置不改变 JS 模块 LRU 容量。清除映射、回收缓存和销毁线程池时解除块与槽的关联。并行路径不共享动态表索引，不使用单线程异步批量安装。Linux 使用 region，Android 沿用设备策略的 exact 配置。
 - [Android 启动离线块](../libfibercpu/src/jit/arm_linked_block_cache.cpp) 在构建时用 `--android-boot-block-cache` 链接 8,000 个处理函数。各通道独立检查可执行页、指令和解码槽布局，命中后直接写入本通道的块入口，不占用动态 JIT 槽。未命中时沿用热点编译。共享模式下的访存使用 `SharedFast`，探测失败后从当前指令进入通用访存路径。单核沿用 `Direct`。
 - [访存代码生成](../libfibercpu/src/jit/arm_wasm_builder.cpp) 校验 39 位地址、TLB、权限、对齐和整段页边界。并行快路径使用 1/2/4/8 字节 Wasm 原子操作，普通 128 位向量分段传输。慢路径处理非对齐和跨页访问。不满足对齐要求的原子操作交回调度线程。模式切换会清理不兼容的 TLB 标签。
-- [短轮次退避](../Fiberish.Core/Core/BrowserSmpBackoff.cs) 按每 8 次真实并行执行统计。若至少 5 次有服务请求且最长通道用时低于 100 µs，则在同一就绪队列上暂时独占执行。下次有多个可运行任务时检查时间，满 2 ms 或已跳过 32 次并行机会即重新尝试并行。首次退避时独占时间片最多执行 8,192 条指令。若连续触发退避，上限每次扩大至四倍，最多使用原时间片预算。一个完整观察窗口未触发退避时重置上限。2 ms 在时间片之间检查，单次执行仍可能超时。这个策略只在 Browser 的多 vCPU 调度器中调用。
+- 满足并行条件并有可运行同伴时，每轮都调度多个 vCPU。单步、跟踪和需要调度线程处理的服务仍遵守原有的执行条件。系统调用性能使用[独立发布的 main 和当前分支](browser-rust-syscalls.md#chrome-对照)对照。
 - 当前发布清单由[共享内存审计](../Podish.Browser/scripts/audit_shared_browser.py)校验。SMP 的任务和进程注册表使用 `System.Collections.Immutable`。dual 中 i386 只支持单核，启动 i386 镜像时使用 `?vcpus=1`。未验证 Android 完整启动、Firefox、Safari、托管并行系统调用或高争用应用的加速比。SMP 与 AArch64 热点分析构建互斥。
 
 ## 回归记录

@@ -23,7 +23,7 @@ CPUS = (1, 2, 4)
 CASES = ("compute", "buffer")
 
 
-def run_browser(browser, site, guest, count, profile, metrics=None, *, disable_rust_svc=False):
+def run_browser(browser, site, guest, count, profile, metrics=None):
     with tempfile.TemporaryDirectory() as tmp:
         fixture = Path(tmp)
         write_fixture(fixture, guest.read_bytes())
@@ -40,8 +40,6 @@ def run_browser(browser, site, guest, count, profile, metrics=None, *, disable_r
             page.on("pageerror", lambda exc: log.append(f"pageerror: {exc}"))
             try:
                 query = f"vcpus={count}&smpProfile={int(profile)}"
-                if disable_rust_svc:
-                    query += "&rustSvc=0"
                 page.goto(f"http://127.0.0.1:{server.server_port}/probe?{query}")
                 page.wait_for_selector("pre[data-exit],pre[data-error]", state="attached", timeout=60000)
                 result = page.locator("pre")

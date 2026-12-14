@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare direct and deferred AArch64 syscalls in one published Browser SMP package."""
+"""Verify direct AArch64 syscalls and owner services in a Browser SMP package."""
 import argparse
 import hashlib
 import json
@@ -14,21 +14,17 @@ from compare import HERE, compile_guest, run_browser
 def verify(browser, site, guest):
     print(f"Chrome {browser.version}, ELF sha256={hashlib.sha256(guest.read_bytes()).hexdigest()}", flush=True)
     for count in (2, 4):
-        for disabled in (False, True):
-            metrics = []
-            output = run_browser(browser, site, guest, count, True, metrics, disable_rust_svc=disabled)
-            if f"rust-svc-ok cpus={count} threads=8 iterations=512" not in output:
-                raise RuntimeError(f"Unexpected guest output: {output}")
-            summary = metrics[0]
-            print(json.dumps(dict(disabled=disabled, **summary)), flush=True)
-            # Solo slices can still run through managed dispatch on both runs.
-            for counter in ("rust_identity", "rust_queries", "rust_clocks"):
-                if disabled and summary[counter] != 0:
-                    raise RuntimeError(f"{counter} remained active with rustSvc=0")
-                if not disabled and summary[counter] == 0:
-                    raise RuntimeError(f"No {counter} in the default configuration")
-            if not summary["svc_deferred"]:
-                raise RuntimeError("No deferred SVC in parallel rounds")
+        metrics = []
+        output = run_browser(browser, site, guest, count, True, metrics)
+        if f"rust-svc-ok cpus={count} threads=8 iterations=512" not in output:
+            raise RuntimeError(f"Unexpected guest output: {output}")
+        summary = metrics[0]
+        print(json.dumps(summary), flush=True)
+        for counter in ("rust_identity", "rust_queries", "rust_clocks"):
+            if summary[counter] == 0:
+                raise RuntimeError(f"No {counter} in the default configuration")
+        if not summary["svc_deferred"]:
+            raise RuntimeError("No deferred SVC in parallel rounds")
 
 
 if __name__ == "__main__":

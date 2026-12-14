@@ -172,7 +172,7 @@ DOTNET_ROOT="$TC/sdk" "$TC/crossgen-pack/tools/crossgen2" --targetos:browser --t
 R2R_SYMBOLS="$OUT/r2r/Podish.Browser.r2r.symbols"
 ```
 
-## 双核短服务退避与长帧追踪
+## 双核短服务退避与长帧追踪（历史实验）
 
 在 `077185e3` 后的同一发布包上交叉测试。第一组先开后关，记录输入与 GLES。第二组先关后开，仅保留常规帧统计。每行是新浏览器中的一次冷启动和 8 次拖动。**默认继续使用原策略**。两组测量开销不同，每组内只有一对样本，不能据此判断稳定的启动或帧率收益。
 
@@ -197,15 +197,15 @@ R2R_SYMBOLS="$OUT/r2r/Podish.Browser.r2r.symbols"
 在 `077185e3` 上增加可选的双核调度策略，使用同一次 AArch64 Release 发布、同一镜像和同一 ANGLE 模块。设备、计时和手势定义见下文。均从空 OPFS 开始。启动测试前核对了发布包的共享内存和独立 ANGLE，测试结束后校验两个通道实际安装了离线块，以及实验组的调度器确实报告 `adaptive_backoff=1`。
 
 - 原策略每 8 个并行轮次统计一次。若至少 5 轮需要调度线程处理服务，且各自最长通道执行时间小于 100 微秒，接下来最多 32 次调度走单任务路径。经过 2 ms 即停止退避并重新尝试并行。
-- [实验策略](../Fiberish.Core/Core/BrowserSmpBackoff.cs)保持首次判定和退出上限。仅当刚结束退避后的前两轮都满足上述短服务条件时，提前续用同样的退避。任一轮不满足时，两次探测计入原 8 轮窗口。Guest 仍看到两个 vCPU，长期计算任务沿用并行调度。页面开关为 `adaptiveBackoff=1`，默认关闭。
+- 实验策略保持首次判定和退出上限。仅当刚结束退避后的前两轮都满足上述短服务条件时，提前续用同样的退避。任一轮不满足时，两次探测计入原 8 轮窗口。Guest 仍看到两个 vCPU，长期计算任务沿用并行调度。该策略及开关均已移除。
 - [测试工具](../tests/browser/smp/android_settings.py)的 `--trace-stalls` 记录触摸事件发送时间，以及主 Worker 等待和图形 Worker 执行同步 GLES 的起止时间。对同一拖动内相邻提交间隔至少 80 ms 的样本，裁剪跨边界调用后，分别累计两端耗时。两端时间重叠。`quietMs` 表示区间内最长的无此类调用时段。异步上传、围栏、Guest 执行和系统调度仍可能在此期间发生。长帧统计不包含按下到首次提交，首次响应另见 `firstSubmitMs`。
 - `--cpu-profile scroll` 另做 6 次拖动，采样主 Worker 的 CPU。第一组的两轮均在 8 次拖动后才导出追踪，再开始附加诊断。导出期间 Guest 仍在执行。汇合次数和单任务调度次数覆盖整次会话，包含导出和收尾。四轮均在保存数据后强制停止临时 Android，返回码为 1。追踪组完成后将 Playwright 逐项导出改为一次 JSON 传输，未改变计时点。
 
+复测长帧时，用同一镜像和参数分别运行独立发布的 `main` 与当前分支。以下命令只采集当前调度策略的数据。
+
 ```sh
-python3 -B tests/browser/smp/android_boot.py "$SITE" "$IMAGE" "$OUT/adaptive1" --settings --trace-stalls --cpu-profile scroll --adaptive-backoff
-python3 -B tests/browser/smp/android_boot.py "$SITE" "$IMAGE" "$OUT/control1" --settings --trace-stalls --cpu-profile scroll
-python3 -B tests/browser/smp/android_boot.py "$SITE" "$IMAGE" "$OUT/control2" --settings
-python3 -B tests/browser/smp/android_boot.py "$SITE" "$IMAGE" "$OUT/adaptive2" --settings --adaptive-backoff
+python3 -B tests/browser/smp/android_boot.py "$MAIN_SITE" "$IMAGE" "$OUT/main" --settings --trace-stalls --cpu-profile scroll
+python3 -B tests/browser/smp/android_boot.py "$SITE" "$IMAGE" "$OUT/branch" --settings --trace-stalls --cpu-profile scroll
 ```
 
 [诊断汇总与长帧明细](browser-android-settings-evidence/backoff/summary.json) · [逐次拖动](browser-android-settings-evidence/backoff/drags.csv)

@@ -16,27 +16,12 @@ public partial class KernelScheduler
         private readonly KernelScheduler _scheduler;
         private nint _pool;
         private readonly bool _profile = Environment.GetEnvironmentVariable("PODISH_BROWSER_SMP_PROFILE") == "1";
-        private readonly bool _direct = Environment.GetEnvironmentVariable("PODISH_BROWSER_RUST_SVC") != "0";
         private long _identities, _queries, _clocks, _fallbacks, _futexes, _parks, _wakes, _fdCalls;
         private long _dups, _closes, _preads, _crossCloses, _pageReads;
         private readonly NativeFutex?[] _borrowedTables;
         private readonly SyscallManager.SharedFdTable?[] _borrowedFds;
         private int _reportedJit, _reportedPeer;
         private long _installs, _reuses, _localReuses, _evictions, _repeated, _migrations;
-
-        private BrowserSmpBackoff _backoff;
-        private readonly bool _adaptive = Environment.GetEnvironmentVariable("PODISH_BROWSER_ADAPTIVE_BACKOFF") == "1";
-        private long _rounds, _shortServices;
-        private long _soloDispatches;
-
-        public int LimitSoloSlice(int instructions) => _backoff.LimitSoloSlice(instructions);
-
-        public bool TrySolo()
-        {
-            if (!_backoff.TrySolo()) return false;
-            if (_profile) ++_soloDispatches;
-            return true;
-        }
 
         public void RecordLane(int preferred, int actual)
         {
@@ -74,7 +59,7 @@ public partial class KernelScheduler
                 // Ptrace must observe each instruction through the normal owner step.
                 work[i] = task == null || slice.Stepping || task.Ptrace != null
                     ? new() { Service = 2 }
-                    : new() { State = task.CPU.State, Kernel = _direct ? task.CPU.PrepareBrowserKernel(task) : default };
+                    : new() { State = task.CPU.State, Kernel = task.CPU.PrepareBrowserKernel(task) };
             }
             // Amortize the Worker barrier on hot JIT loops. Stop earlier for
             // host IRQs, deferred services or two milliseconds of guest work.
@@ -126,12 +111,8 @@ public partial class KernelScheduler
 #if PODISH_BOOT_PROFILE
             _scheduler._browserBootProfile?.RecordPool(poolStart, new ReadOnlySpan<AArch64Native.BrowserSlice>(work, count));
 #endif
-            uint longestUs = 0;
-            bool deferred = false;
             for (int i = 0; i < count; ++i)
             {
-                longestUs = Math.Max(longestUs, work[i].ElapsedUs);
-                deferred |= Slices[i].Task != null && work[i].Service != 0;
                 Slices[i].FinishBrowserSlice(work[i]);
                 if (_profile)
                 {
@@ -165,12 +146,6 @@ public partial class KernelScheduler
                     Console.WriteLine($"[browser-smp] lane={i} jit_peer_reused");
                 }
             }
-            if (_profile)
-            {
-                ++_rounds;
-                if (deferred && longestUs < 100) ++_shortServices;
-            }
-            _backoff.Observe(longestUs, deferred, _adaptive);
         }
 
         public void Dispose()
@@ -180,9 +155,8 @@ public partial class KernelScheduler
             _pool = 0;
             if (_profile)
             {
-                Console.WriteLine($"[browser-smp] adaptive_backoff={(_adaptive ? 1 : 0)} rounds={_rounds} short_services={_shortServices}");
                 Console.WriteLine($"[browser-smp] repeated={_repeated} migrations={_migrations} " +
-                                  $"compiles={_installs - _reuses - _localReuses} peer_reuses={_reuses} local_reuses={_localReuses} evictions={_evictions} solo_dispatches={_soloDispatches} " +
+                                  $"compiles={_installs - _reuses - _localReuses} peer_reuses={_reuses} local_reuses={_localReuses} evictions={_evictions} " +
                                   $"rust_identity={_identities} rust_queries={_queries} rust_clocks={_clocks} svc_deferred={_fallbacks} " +
                                   $"rust_futex={_futexes} rust_parks={_parks} rust_wakes={_wakes} rust_fd={_fdCalls} " +
                                   $"rust_dups={_dups} rust_closes={_closes} rust_preads={_preads} " +

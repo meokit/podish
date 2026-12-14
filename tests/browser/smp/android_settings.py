@@ -150,8 +150,6 @@ def benchmark(pw, args):
     if args.boot_log and not extra:
         extra = '&imageCacheTrace=1'
     out.mkdir(parents=True)
-    if args.adaptive_backoff:
-        extra += '&adaptiveBackoff=1'
     server = serve(site, image, args.trace_stalls or args.cpu_profile in ('scroll', 'both'), args.trace_stalls)
     browser = pw.chromium.launch(channel='chrome')
     cdp = browser.new_browser_cdp_session()
@@ -250,8 +248,6 @@ def benchmark(pw, args):
         page.wait_for_timeout(500)
         if cpus >= 2:
             check_worker_cache(result)
-        if args.adaptive_backoff and not any('adaptive_backoff=1 ' in line for line in result['smp']):
-            raise RuntimeError('The published runtime did not confirm adaptive backoff')
         if not result['frames']:
             raise RuntimeError('No WebGPU frame evidence')
         if cpus >= 2 and not any('template_lookups=' in line for line in result['smp']):
