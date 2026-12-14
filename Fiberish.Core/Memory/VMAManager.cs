@@ -2920,6 +2920,18 @@ public partial class VMAManager
         foreach (var pageAddr in sorted)
         {
             if (dropped >= maxPages) break;
+#if FIBER_NATIVE_KERNEL
+            if (!PageMapping.TryGetBinding(pageAddr, out var entry) || entry == null) continue;
+            var area = FindVmArea(pageAddr);
+            if (area == null) continue;
+            var index = area.GetPageIndex(pageAddr);
+            var backing = area.VmMapping;
+            if (fk_area_reclaim(area.Range, pageAddr, engine.IsDirty(pageAddr) ? 1 : 0,
+                    area.VmAnonVma is { } anon && anon.PeekPage(index) != IntPtr.Zero ? 1 : 0,
+                    IsAnonymousPrivateZeroSource(area) ? 1 : 0,
+                    entry.Value.OwnerKind == MappedPageOwnerKind.AddressSpace && ReferenceEquals(entry.Value.Mapping, backing) ? 1 : 0,
+                    backing?.IsRecoverableWithoutSwap == true ? 1 : 0, backing?.IsDirty(index) == true ? 1 : 0) == 0) continue;
+#else
             if (!PageMapping.TryGet(pageAddr, out _)) continue;
 
             var vma = FindVmArea(pageAddr);
@@ -2943,6 +2955,7 @@ public partial class VMAManager
                 if (mapping.IsDirty(pageIndex)) continue;
             }
 
+#endif
             TearDownNativeMappings(
                 engine,
                 pageAddr,
@@ -3132,6 +3145,9 @@ public partial class VMAManager
 
     internal void MigrateVmaPages(VmArea sourceVma, ulong sourceStart, VmArea targetVma, ulong targetStart, ulong length, Engine engine)
     {
+#if FIBER_NATIVE_KERNEL
+        TransferPages(sourceVma, sourceStart, targetVma, targetStart, length, engine);
+#else
         var sourceEnd = sourceStart + length;
         var residentPages = new SortedSet<ulong>();
         PageMapping.VisitMappedPages(sourceStart, sourceEnd, (page, _) => residentPages.Add(page));
@@ -3223,6 +3239,7 @@ public partial class VMAManager
             if ((targetVma.Flags & MapFlags.Locked) != 0)
                 _ = EnsureGuestPageLocked(targetVma, targetPageAddr);
         }
+#endif
     }
 
     internal int RemapFileRange(ulong addr, ulong size, long newOffset, ulong newPgoff, Engine engine)
@@ -4313,11 +4330,17 @@ public partial class VMAManager
     {
         if (!TryGetSharedFileVmAreaState(vma, out _, out var inode, out var mapping))
             return;
+#if FIBER_NATIVE_KERNEL
+        if (!WritebackRange(vma, rangeStart, rangeEnd, out var window)) return;
+        var startPage = window.Start;
+        var endPageExclusive = window.End;
+#else
         if (!TryGetVmAreaOverlap(vma, rangeStart, rangeEnd, out var captureStart, out var captureEnd))
             return;
 
         var startPage = captureStart & LinuxConstants.PageMask64;
         var endPageExclusive = (captureEnd + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask64;
+#endif
         VisitNativeMappedPages(engine, startPage, endPageExclusive, (vma, mapping, inode),
             static (page, state) =>
             {
@@ -4398,6 +4421,11 @@ public partial class VMAManager
         if (!TryGetSharedFileVmAreaState(vma, out _, out var inode, out var mapping))
             return;
         if (engines.Count == 0) return;
+#if FIBER_NATIVE_KERNEL
+        if (!WritebackRange(vma, rangeStart, rangeEnd, out var window)) return;
+        var (syncStart, syncEnd) = (window.Start, window.End);
+        var (startPageIndex, endPageIndex) = (window.First, window.Last);
+#else
         if (!TryGetVmAreaOverlap(vma, rangeStart, rangeEnd, out var syncStart, out var syncEnd))
             return;
 
@@ -4409,6 +4437,7 @@ public partial class VMAManager
             ? startPageIndex
             : vma.GetPageIndex(endPage) - 1;
 
+#endif
         foreach (var engine in engines)
             CaptureDirtySharedFilePages(vma, engine, syncStart, syncEnd);
 
