@@ -1,6 +1,7 @@
 #if FIBER_NATIVE_KERNEL
 using System.Runtime.InteropServices;
 using Fiberish.Core;
+using Fiberish.Memory;
 using Microsoft.Win32.SafeHandles;
 
 namespace Fiberish.VFS;
@@ -9,6 +10,7 @@ internal sealed class NativeInodeState : SafeHandleZeroOrMinusOneIsInvalid
 {
     internal NativeInodeState() : base(true) => SetHandle(fk_inode_new());
     protected override bool ReleaseHandle() { fk_inode_drop(handle); return true; }
+    [DllImport(NativeKernel.Library)] internal static extern int fk_inode_mapping(NativeInodeState state, NativeVmaIndex index, int add);
     internal int Get(uint field) => fk_inode_get(this, field);
     internal void SetRefs(int value) => fk_inode_set_refs(this, value);
     internal int Ref(InodeRefKind kind, int delta) => fk_inode_ref(this, (uint)kind, delta);

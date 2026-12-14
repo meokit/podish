@@ -42,7 +42,8 @@ public class VmArea
         try
         {
             VmAnonVma?.AddRef();
-            FileMapping = source.FileMapping?.AddRef();
+            try { FileMapping = source.FileMapping?.AddRef(); }
+            catch { VmAnonVma?.Release(); throw; }
         }
         catch
         {
@@ -294,7 +295,11 @@ public class VmArea
 
 public sealed class VmaFileMapping
 {
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeMappingHold _hold = new();
+#else
     private int _refCount = 1;
+#endif
 
     public VmaFileMapping(LinuxFile file, Inode? logicalInode = null, MappingBackedInode? backingInode = null)
     {
@@ -308,7 +313,11 @@ public sealed class VmaFileMapping
     public Inode? LogicalInode { get; }
     public MappingBackedInode? BackingInode { get; private set; }
     // A future-write seal removes the ability to add PROT_WRITE to new MAP_SHARED mappings.
+#if FIBER_NATIVE_KERNEL
+    internal bool SharedWriteSealed { get => _hold.Sealed; set => _hold.Sealed = value; }
+#else
     internal bool SharedWriteSealed { get; set; }
+#endif
 
     public void SetBackingInode(MappingBackedInode? backingInode)
     {
@@ -317,13 +326,21 @@ public sealed class VmaFileMapping
 
     public VmaFileMapping AddRef()
     {
+#if FIBER_NATIVE_KERNEL
+        _hold.Retain();
+#else
         Interlocked.Increment(ref _refCount);
+#endif
         return this;
     }
 
     public void Release()
     {
+#if FIBER_NATIVE_KERNEL
+        var remaining = _hold.Release();
+#else
         var remaining = Interlocked.Decrement(ref _refCount);
+#endif
         if (remaining > 0) return;
         if (remaining == 0)
         {

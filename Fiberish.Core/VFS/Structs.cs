@@ -1273,6 +1273,29 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         return true;
     }
 
+#if FIBER_NATIVE_KERNEL
+    internal void RegisterMappedAddressSpace(VMAManager addressSpace) => ChangeMapping(addressSpace, 1);
+    internal void UnregisterMappedAddressSpace(VMAManager addressSpace) => ChangeMapping(addressSpace, 0);
+
+    private void ChangeMapping(VMAManager addressSpace, int add)
+    {
+        // The inode owns the fragment count across all MMs. Publish an immutable
+        // root array on first/last transitions, before any driver callback.
+        lock (_nativeState)
+        {
+            var slot = NativeInodeState.fk_inode_mapping(_nativeState, addressSpace.MappingIndex, add);
+            if (slot < 0) return;
+            var previous = _mappedAddressSpaces;
+            var next = new VMAManager[previous.Length + (add != 0 ? 1 : -1)];
+            Array.Copy(previous, next, slot);
+            if (add != 0) next[slot] = addressSpace;
+            else if (slot < next.Length) Array.Copy(previous, slot + 1, next, slot, next.Length - slot);
+            Volatile.Write(ref _mappedAddressSpaces, next);
+        }
+    }
+
+    internal VMAManager[] SnapshotMappedAddressSpaces() => Volatile.Read(ref _mappedAddressSpaces);
+#else
     internal void RegisterMappedAddressSpace(VMAManager addressSpace)
     {
         foreach (var mapped in _mappedAddressSpaces)
@@ -1314,6 +1337,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         return _mappedAddressSpaces;
     }
 
+#endif
     public uint GetDebugNlinkForStat(string source, uint nlink)
     {
         VfsDebugTrace.RecordStatNlink(this, source, nlink);

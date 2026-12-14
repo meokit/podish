@@ -14,6 +14,17 @@ internal sealed class NativeRangeHandle : SafeHandleZeroOrMinusOneIsInvalid
         internal uint Index;
         internal int Length;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct TruncatePlan
+    {
+        internal ulong From, Length, Tail;
+        internal uint TailIndex;
+        internal int TailAction;
+    }
+    [DllImport(NativeKernel.Library)] internal static extern int fk_area_truncate(NativeRangeHandle area,
+        ulong size, out TruncatePlan plan);
+    [DllImport(NativeKernel.Library)] internal static extern int fk_area_code_range(NativeRangeHandle area,
+        long start, long length, out ulong guest, out ulong count);
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_area_file_bytes(NativeRangeHandle area, ulong size);
     [DllImport(NativeKernel.Library)] internal static extern int fk_area_file_read(NativeRangeHandle area, ulong address,
         ulong size, NativeFaultAccess access, int parallel, out FileRead read);
@@ -36,6 +47,8 @@ internal sealed class NativeRangeHandle : SafeHandleZeroOrMinusOneIsInvalid
 
 internal sealed class NativeVmaIndex : SafeHandleZeroOrMinusOneIsInvalid
 {
+    [DllImport(NativeKernel.Library)] internal static extern int fk_vm_ref(NativeVmaIndex index, int futex, int delta);
+    [DllImport(NativeKernel.Library)] internal static extern unsafe nuint fk_vm_merge_ranges(VMAManager.NativeRange* data, nuint length);
     internal enum ZeroTransition { Publish, Take, Discard }
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_zero_reserve(NativeVmaIndex index, ulong page);
     [DllImport(NativeKernel.Library)] internal static extern ulong fk_vm_zero_ticket(NativeVmaIndex index, ulong page);

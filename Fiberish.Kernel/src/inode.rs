@@ -4,6 +4,7 @@ use std::sync::Mutex;
 #[derive(Default)]
 struct Fields {
     refs: i32,
+    mappings: Vec<(usize, usize)>,
     kinds: [i32; 4],
     links: i32,
     explicit: bool,
@@ -134,9 +135,45 @@ pub extern "C" fn fk_inode_finalize_done(state: &InodeState) {
         f.finalize_done = true;
     }
 }
+// The managed root array keeps the Index allocation alive until its last
+// mapping disappears. Object identity is local to this inode and lifetime.
+// Return the root position to insert or remove, or -1 for a count-only change.
+#[no_mangle]
+pub extern "C" fn fk_inode_mapping(state: &InodeState, index: &crate::vma::Index, add: i32) -> i32 {
+    let key = std::ptr::from_ref(index).addr();
+    let mut fields = state.0.lock().unwrap();
+    let entries = &mut fields.mappings;
+    if let Some(slot) = entries.iter().position(|&(id, _)| id == key) {
+        if add != 0 {
+            entries[slot].1 += 1;
+        } else if entries[slot].1 > 1 {
+            entries[slot].1 -= 1;
+        } else {
+            entries.remove(slot);
+            return slot as i32;
+        }
+    } else if add != 0 {
+        entries.push((key, 1));
+        return (entries.len() - 1) as i32;
+    }
+    -1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multiple_fragments_share_one_mapping_root() {
+        let inode = InodeState::default();
+        let a = crate::vma::Index::default();
+        let b = crate::vma::Index::default();
+        assert_eq!(fk_inode_mapping(&inode, &a, 1), 0);
+        assert_eq!(fk_inode_mapping(&inode, &a, 1), -1);
+        assert_eq!(fk_inode_mapping(&inode, &b, 1), 1);
+        assert_eq!(fk_inode_mapping(&inode, &a, 0), -1);
+        assert_eq!(fk_inode_mapping(&inode, &a, 0), 0);
+        assert_eq!(fk_inode_mapping(&inode, &b, 0), 0);
+    }
     #[test]
     fn references_links_and_terminal_states() {
         let s = InodeState::default();

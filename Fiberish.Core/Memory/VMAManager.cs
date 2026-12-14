@@ -23,7 +23,11 @@ public partial class VMAManager
     private static readonly ILogger Logger = Logging.CreateLogger<VMAManager>();
     private static long _cowAllocFirstCount;
     private static long _cowAllocReplaceCount;
+#if FIBER_NATIVE_KERNEL
+    internal NativeVmaIndex MappingIndex => _vmas.Index;
+#else
     private readonly Dictionary<Inode, int> _mappedInodeRefCounts = [];
+#endif
 
 #if FIBER_NATIVE_KERNEL
     private readonly NativeCoherence _coherence = new();
@@ -36,12 +40,16 @@ public partial class VMAManager
     private readonly Dictionary<ulong, LockedGuestPageEntry> _lockedGuestPages = [];
 #endif
     private readonly VmaList _vmas = new();
+#if !FIBER_NATIVE_KERNEL
     private int _futexKeyRefCount = 1;
+#endif
     private VmArea? _lastFaultVma;
 #if !FIBER_NATIVE_KERNEL
     private long _codeCacheSequence;
 #endif
+#if !FIBER_NATIVE_KERNEL
     private int _sharedRefCount = 1;
+#endif
 
     public VMAManager(MemoryRuntimeContext memoryContext)
     {
@@ -103,19 +111,31 @@ public partial class VMAManager
 
     public int GetSharedRefCount()
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeVmaIndex.fk_vm_ref(_vmas.Index, 0, 0);
+#else
         return Volatile.Read(ref _sharedRefCount);
+#endif
     }
 
     internal void AcquireFutexKeyRef()
     {
+#if FIBER_NATIVE_KERNEL
+        if (NativeVmaIndex.fk_vm_ref(_vmas.Index, 1, 1) < 0) throw new ObjectDisposedException(nameof(VMAManager));
+#else
         Interlocked.Increment(ref _futexKeyRefCount);
+#endif
     }
 
     internal void ReleaseFutexKeyRef()
     {
+#if FIBER_NATIVE_KERNEL
+        _ = NativeVmaIndex.fk_vm_ref(_vmas.Index, 1, -1);
+#else
         var remaining = Interlocked.Decrement(ref _futexKeyRefCount);
         if (remaining >= 0) return;
         Interlocked.Exchange(ref _futexKeyRefCount, 0);
+#endif
     }
 
     internal long BumpCodeCacheSequence()
@@ -256,11 +276,20 @@ public partial class VMAManager
 
     public int AddSharedRef()
     {
+#if FIBER_NATIVE_KERNEL
+        var count = NativeVmaIndex.fk_vm_ref(_vmas.Index, 0, 1);
+        return count < 0 ? throw new ObjectDisposedException(nameof(VMAManager)) : count;
+#else
         return Interlocked.Increment(ref _sharedRefCount);
+#endif
     }
 
     public int ReleaseSharedRef(Engine engine)
     {
+#if FIBER_NATIVE_KERNEL
+        var remaining = NativeVmaIndex.fk_vm_ref(_vmas.Index, 0, -1);
+        if (remaining != 0) return Math.Max(0, remaining);
+#else
         var remaining = Interlocked.Decrement(ref _sharedRefCount);
         if (remaining > 0) return remaining;
         if (remaining < 0)
@@ -269,6 +298,7 @@ public partial class VMAManager
             return 0;
         }
 
+#endif
         Clear(engine);
         AddressSpaceHandle?.Dispose();
         AddressSpaceHandle = null;
@@ -624,6 +654,7 @@ public partial class VMAManager
 
     private void AddMappedInodeRef(Inode inode)
     {
+#if !FIBER_NATIVE_KERNEL
         if (_mappedInodeRefCounts.TryGetValue(inode, out var existing))
         {
             _mappedInodeRefCounts[inode] = existing + 1;
@@ -631,11 +662,15 @@ public partial class VMAManager
         }
 
         _mappedInodeRefCounts[inode] = 1;
+#endif
         inode.RegisterMappedAddressSpace(this);
     }
 
     private void RemoveMappedInodeRef(Inode inode)
     {
+#if FIBER_NATIVE_KERNEL
+        inode.UnregisterMappedAddressSpace(this);
+#else
         if (!_mappedInodeRefCounts.TryGetValue(inode, out var existing))
             return;
 
@@ -647,6 +682,7 @@ public partial class VMAManager
         }
 
         _mappedInodeRefCounts[inode] = existing - 1;
+#endif
     }
 
     private void TrackMappedInodeOnVmaAdded(VmArea vma)
@@ -936,6 +972,15 @@ public partial class VMAManager
     private static void MergeRangesInPlace(List<NativeRange> ranges)
     {
         if (ranges.Count <= 1) return;
+#if FIBER_NATIVE_KERNEL
+        unsafe
+        {
+            int count;
+            fixed (NativeRange* data = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ranges))
+                count = checked((int)NativeVmaIndex.fk_vm_merge_ranges(data, (nuint)ranges.Count));
+            if (count < ranges.Count) ranges.RemoveRange(count, ranges.Count - count);
+        }
+#else
         ranges.Sort(static (a, b) => a.Start.CompareTo(b.Start));
         var writeIndex = 0;
         for (var readIndex = 1; readIndex < ranges.Count; readIndex++)
@@ -957,6 +1002,7 @@ public partial class VMAManager
 
         if (writeIndex + 1 < ranges.Count)
             ranges.RemoveRange(writeIndex + 1, ranges.Count - (writeIndex + 1));
+#endif
     }
 
     private static Engine? GetPrimarySharedMmuEngine(IReadOnlyList<Engine> engines, string caller)
@@ -1153,6 +1199,19 @@ public partial class VMAManager
         {
             if (!VmaReferencesInode(vma, inode)) continue;
 
+#if FIBER_NATIVE_KERNEL
+            var status = NativeRangeHandle.fk_area_truncate(vma.Range, (ulong)newSize, out var plan);
+            if (status < 0) throw new OverflowException();
+            if (status == 0) continue;
+            if (vma.VmAnonVma != null) touchedVmAnonVmas.Add(vma.VmAnonVma);
+            if (plan.TailAction != 0 &&
+                (plan.TailAction == 1 || (vma.VmAnonVma?.PeekPage(plan.TailIndex) ?? IntPtr.Zero) == IntPtr.Zero) &&
+                ResolveCurrentFileMappingBacking(vma.FileMapping) is { } mappingInode &&
+                mappingInode.TryGetMappingPageRecord(plan.TailIndex, out var tailRecord) &&
+                tailRecord.BackingKind == FilePageBackingKind.HostMappedWindow)
+                ranges.Add(new NativeRange(plan.Tail, LinuxConstants.PageSize));
+            if (plan.Length != 0) ranges.Add(new NativeRange(plan.From, plan.Length));
+#else
             var validBytes = newSize > vma.Offset ? newSize - vma.Offset : 0;
             if (validBytes > (long)vma.Length) validBytes = (long)vma.Length;
 
@@ -1180,6 +1239,7 @@ public partial class VMAManager
                                      LinuxConstants.PageSize);
             if (tearDownFrom < vma.End)
                 ranges.Add(new NativeRange(tearDownFrom, vma.End - tearDownFrom));
+#endif
         }
 
         MergeRangesInPlace(ranges);
@@ -1191,6 +1251,14 @@ public partial class VMAManager
         var ranges = new List<NativeRange>();
         if (len <= 0) return ranges;
 
+#if FIBER_NATIVE_KERNEL
+        foreach (var area in _vmas)
+        {
+            if (VmaReferencesInode(area, inode) &&
+                NativeRangeHandle.fk_area_code_range(area.Range, start, len, out var guest, out var count) != 0)
+                ranges.Add(new NativeRange(guest, count));
+        }
+#else
         long end;
         try
         {
@@ -1226,6 +1294,7 @@ public partial class VMAManager
             ranges.Add(new NativeRange(guestStart, guestLen));
         }
 
+#endif
         MergeRangesInPlace(ranges);
         return ranges;
     }
@@ -2705,7 +2774,9 @@ public partial class VMAManager
         foreach (var vma in _vmas)
             TrackMappedInodeOnVmaRemoved(vma);
 
+#if !FIBER_NATIVE_KERNEL
         _mappedInodeRefCounts.Clear();
+#endif
 #if FIBER_NATIVE_KERNEL
         _coherence.ClearRemaps();
 #else

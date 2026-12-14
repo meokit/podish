@@ -1,6 +1,7 @@
 //! Address-ordered VMA index. The VM owner serializes edits (including
 //! multi-step splits) with guest execution. Handles and index slots share
 //! ranges, including during partial trims, without retaining any CLR pointer.
+mod backing;
 mod edit;
 mod fault;
 mod growth;
@@ -257,6 +258,7 @@ fn plan_edit(
 
 #[derive(Default)]
 pub struct Index {
+    refs: [backing::Count; 2],
     pins: Mutex<pin::Pins>,
     future: AtomicU64,
     pending: Mutex<pager::Pending>,

@@ -21,19 +21,34 @@ pub struct Coherence {
     state: Mutex<State>,
 }
 fn merge(mut ranges: Vec<Range>) -> Vec<Range> {
+    let count = merge_in_place(&mut ranges);
+    ranges.truncate(count);
+    ranges
+}
+fn merge_in_place(ranges: &mut [Range]) -> usize {
     ranges.sort_unstable_by_key(|r| r.start);
-    let mut result: Vec<Range> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        if let Some(last) = result.last_mut() {
+    let mut count = 0;
+    for i in 0..ranges.len() {
+        let range = ranges[i];
+        if count > 0 {
+            let last = &mut ranges[count - 1];
             let end = last.start.saturating_add(last.length);
             if range.start <= end {
                 last.length = end.max(range.start.saturating_add(range.length)) - last.start;
                 continue;
             }
         }
-        result.push(range);
+        ranges[count] = range;
+        count += 1;
     }
-    result
+    count
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_vm_merge_ranges(data: *mut Range, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    merge_in_place(std::slice::from_raw_parts_mut(data, len))
 }
 #[no_mangle]
 pub extern "C" fn fk_coherence_new() -> *mut Coherence {
