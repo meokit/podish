@@ -23,6 +23,7 @@ mod file_lock;
 mod futex;
 #[cfg(not(target_arch = "wasm32"))]
 mod inode;
+mod io_queue;
 mod lane_status;
 #[cfg(not(target_arch = "wasm32"))]
 mod lanes;

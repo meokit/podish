@@ -167,18 +167,31 @@ def futex_bindings(functions):
              'Ticket': 'ulong', '&mut Ticket': 'out ulong', '*mut Ticket': 'ulong*',
              '&Table': 'NativeFutex', '*mut Table': 'nint', '&mut u32': 'out uint',
              '*mut Completion': 'Completion*'}
+    return queue_bindings(functions, source, 'futex', 'fk_futex_', 'NativeFutex', types,
+                          ('Key', 'Request', 'Batch', 'Completion'))
+
+
+def io_bindings(functions):
+    source = (SRC / 'io_queue.rs').read_text(encoding='utf8')
+    types = {'i32': 'int', 'i64': 'long', 'void': 'void', '&mut i32': 'out int',
+             '&mut Submission': 'out Submission', '*mut IoQueue': 'nint',
+             '&mut IoQueue': 'NativeIoQueue', '&IoQueue': 'NativeIoQueue'}
+    return queue_bindings(functions, source, 'io_queue', 'fk_io_', 'NativeIoQueue', types, ('Submission',))
+
+
+def queue_bindings(functions, source, module_name, prefix, owner, types, records):
     text = BANNER + ('using System.Runtime.InteropServices;\n\nnamespace Fiberish.Core;\n\n'
-                     'internal sealed unsafe partial class NativeFutex\n{\n')
-    for record in ('Key', 'Request', 'Batch', 'Completion'):
+                     f'internal sealed unsafe partial class {owner}\n{{\n')
+    for record in records:
         params = ', '.join(f'{types[ty]} {pascal(key) if key != "owner" else "OwnerId"}'
                            for key, ty in fields(source, record))
         text += ('    [StructLayout(LayoutKind.Sequential)]\n'
                  f'    internal readonly partial record struct {record}({params});\n\n')
         types[record] = record
     for name, (module, args, result) in functions.items():
-        if module != 'futex':
+        if module != module_name:
             continue
-        suffix = name.removeprefix('fk_futex_')
+        suffix = name.removeprefix(prefix)
         method = {'new': 'Create', 'register': 'Enqueue'}.get(suffix, pascal(suffix))
         access = 'private' if suffix in ('new', 'free') else 'internal'
         params = ', '.join(f'{types[ty]} {"output" if arg == "out" else arg}' for arg, ty in args)
@@ -307,6 +320,7 @@ def main():
     errors = []
     for path, content in [('Fiberish.Core/Native/KernelImports.g.cs', bindings(functions)),
                           ('Fiberish.Core/Native/FutexImports.g.cs', futex_bindings(functions)),
+                          ('Fiberish.Core/Native/IoQueueImports.g.cs', io_bindings(functions)),
                           ('Fiberish.Core/Native/DescriptorImports.g.cs', descriptor_bindings(functions)),
                           ('Fiberish.X86/Native/KernelAbi.g.cs', cs),
                           ('libfibercpu/src/kernel_abi.g.h', header)]:
