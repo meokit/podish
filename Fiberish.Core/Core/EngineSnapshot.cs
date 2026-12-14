@@ -225,6 +225,20 @@ public static class EngineSnapshotCodec
         }
     }
 
+    private static IEnumerable<EngineSnapshotMapping> OrderedMappings(List<EngineSnapshotMapping> mappings, ulong limit)
+    {
+#if FIBER_NATIVE_KERNEL
+        using var plan = new NativeRestoreMm();
+        for (var i = 0; i < mappings.Count; i++) plan.Add(mappings[i].Start, mappings[i].Length, i);
+        var order = plan.Order(mappings.Count, limit);
+        var result = new EngineSnapshotMapping[order.Length];
+        for (var i = 0; i < order.Length; i++) result[i] = mappings[order[i]];
+        return result;
+#else
+        return mappings.OrderBy(m => m.Start);
+#endif
+    }
+
     /// <summary>Creates a new bare runtime. Dispose it on completion. No process or scheduler is created.
     /// A Hostfs mapping needs a resolver that supplies the restored mount context or a matching path location.</summary>
     public static KernelRuntime Restore(EngineSnapshot snapshot, Func<KernelRuntime, HostfsFileSnapshot, PathLocation>? resolveFile = null)
@@ -238,7 +252,8 @@ public static class EngineSnapshotCodec
             throw new InvalidDataException("Invalid CPU state.");
         long total = 0; ulong end = 0;
         if (snapshot.Mappings.Any(m => m == null)) throw new InvalidDataException("Null mapping.");
-        foreach (var m in snapshot.Mappings.OrderBy(m => m.Start))
+        foreach (var m in OrderedMappings(snapshot.Mappings, snapshot.Architecture == GuestArchitecture.I386
+                     ? LinuxConstants.TaskSize32 : LinuxConstants.TaskSizeAArch64))
         {
             if (m == null || m.Pages == null || m.Name == null || m.LockOnFault || m.Length == 0 || (m.Start & 4095) != 0 || (m.Length & 4095) != 0 || m.Start < end ||
                 (m.Flags & (MapFlags.Private | MapFlags.Shared | MapFlags.Locked)) != MapFlags.Private ||
@@ -250,7 +265,11 @@ public static class EngineSnapshotCodec
             catch (OverflowException e) { throw new InvalidDataException("Mapping overflow.", e); }
             var limit = snapshot.Architecture == GuestArchitecture.I386 ? LinuxConstants.TaskSize32 : LinuxConstants.TaskSizeAArch64;
             if (end > limit) throw new InvalidDataException("Mapping outside guest address space.");
+#if FIBER_NATIVE_KERNEL
+            using var offsets = new NativeRestorePages(m.Length);
+#else
             var offsets = new HashSet<ulong>();
+#endif
             foreach (var page in m.Pages)
             {
                 if (page == null || page.Data == null || page.Data.Length != 4096 || (page.Offset & 4095) != 0 || page.Offset >= m.Length || !offsets.Add(page.Offset))
@@ -335,7 +354,7 @@ public static class EngineSnapshotCodec
             throw new InvalidDataException("Invalid guest address-space layout.");
         ulong end = 0; long total = 0;
         if (snapshot.Mappings.Any(m => m == null)) throw new InvalidDataException("Null mapping.");
-        foreach (var m in snapshot.Mappings.OrderBy(m => m.Start))
+        foreach (var m in OrderedMappings(snapshot.Mappings, snapshot.Layout.TaskSize))
         {
             bool shared = (m.Flags & MapFlags.Shared) != 0;
             if (m.Pages == null || m.ResidentExecutablePages == null || m.Name == null || m.LockOnFault || m.Length == 0 ||
@@ -354,7 +373,11 @@ public static class EngineSnapshotCodec
                  (m.SyntheticZeroStart < m.Start || m.SyntheticZeroEnd > m.Start + m.Length || m.SyntheticZeroStart >= m.SyntheticZeroEnd)))
                 throw new InvalidDataException("Invalid checkpoint mapping.");
             end = m.Start + m.Length;
+#if FIBER_NATIVE_KERNEL
+            using var offsets = new NativeRestorePages(m.Length);
+#else
             var offsets = new HashSet<ulong>();
+#endif
             foreach (var page in m.Pages)
             {
                 if (page == null || page.Data == null || (page.Offset & 4095) != 0 || page.Offset >= m.Length || !offsets.Add(page.Offset) ||
@@ -366,9 +389,15 @@ public static class EngineSnapshotCodec
                 total = checked(total + 4096);
                 if (total > MaximumBytes) throw new InvalidDataException("Checkpoint exceeds resident memory limit.");
             }
+#if !FIBER_NATIVE_KERNEL
             var resident = new HashSet<ulong>();
+#endif
             foreach (var offset in m.ResidentExecutablePages)
+#if FIBER_NATIVE_KERNEL
+                if (m.FileId == null || (m.Protection & Protection.Exec) == 0 || !offsets.AddExecutable(offset))
+#else
                 if (m.FileId == null || (m.Protection & Protection.Exec) == 0 || (offset & 4095) != 0 || offset >= m.Length || !resident.Add(offset) || offsets.Contains(offset))
+#endif
                     throw new InvalidDataException("Invalid executable resident page.");
         }
         CheckAbi();
@@ -398,6 +427,26 @@ public static class EngineSnapshotCodec
                 foreach (var page in m.Pages)
                 {
                     var address = m.Start + page.Offset;
+#if FIBER_NATIVE_KERNEL
+                    var pointer = IntPtr.Zero;
+                    var existing = false;
+                    if (page.BackingId is int backingId)
+                    {
+                        graph.ValidatePrivateBinding(backingId, m.AnonRootId!.Value, vma.GetPageIndex(address));
+                        existing = graph.TryGetPrivatePage(backingId, out pointer);
+                    }
+                    switch (NativeRestoreMm.PageAction(page.Zero, page.BackingId, existing))
+                    {
+                        case 0: runtime.Memory.RestoreSnapshotZeroPage(vma, address); break;
+                        case 1: runtime.Memory.RestoreSnapshotPrivatePage(vma, address, page.Data); break;
+                        case 2:
+                            pointer = runtime.Memory.RestoreSnapshotSharedPrivatePage(vma, address, graph.PrivatePageData(page.BackingId!.Value), IntPtr.Zero);
+                            graph.RememberPrivatePage(page.BackingId.Value, pointer);
+                            break;
+                        case 3: runtime.Memory.RestoreSnapshotSharedPrivatePage(vma, address, [], pointer); break;
+                        default: throw new InvalidDataException("Invalid checkpoint page action.");
+                    }
+#else
                     if (page.Zero)
                     {
                         runtime.Memory.RestoreSnapshotZeroPage(vma, address);
@@ -413,6 +462,7 @@ public static class EngineSnapshotCodec
                         else runtime.Memory.RestoreSnapshotSharedPrivatePage(vma, address, [], pointer);
                     }
                     else runtime.Memory.RestoreSnapshotPrivatePage(vma, address, page.Data);
+#endif
                     if ((m.Protection & Protection.Exec) != 0 && !runtime.Memory.AccessPtraceWord(engine, address, probe, false))
                         throw new IOException("Cannot install executable private page.");
                 }

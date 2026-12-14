@@ -23,6 +23,7 @@ mod pipe;
 mod pressure;
 mod registry;
 mod resident;
+mod restore_mm;
 mod scheduler;
 mod signal;
 mod task;
