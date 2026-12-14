@@ -796,6 +796,12 @@ public partial class FiberTask
         {
             if (Exited || !ReferenceEquals(_pendingFilePage, fault)) return;
             _pendingFilePage = null;
+#if FIBER_NATIVE_KERNEL
+            var completion = fault.Memory.FinishFileRead(this, fault.Address, fault.Access, fault.Read,
+                VMAManager.ReadPurpose.Fault, count, bytes);
+            if (completion == VMAManager.ReadDecision.Segv) _failedFilePage = (fault, FaultResult.Segv);
+            if (completion == VMAManager.ReadDecision.Oom) _failedFilePage = (fault, FaultResult.Oom);
+#else
             if (count != -(int)Errno.ERESTARTSYS && ReferenceEquals(Process.Mem, fault.Memory) &&
                 fault.Memory.TryGetFilePageRead(fault.Address, fault.Access, out var current) && current == fault.Read)
             {
@@ -805,6 +811,7 @@ public partial class FiberTask
                     _failedFilePage = (fault, FaultResult.Oom);
             }
 
+#endif
             if (Process.State != ProcessState.Stopped)
             {
                 PrepareFreshWakeAfterAsyncWait();

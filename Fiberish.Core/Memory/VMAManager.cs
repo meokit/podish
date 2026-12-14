@@ -3871,7 +3871,7 @@ public partial class VMAManager
     }
 
     internal readonly record struct FilePageRead(MappingBackedInode Inode, VmaFileMapping Mapping,
-        uint PageIndex, long Offset, int Length, long Version);
+        uint PageIndex, long Offset, int Length, long Version, ulong Generation = 0);
 
     internal bool TryGetFilePageRead(ulong addr, NativeFaultAccess access, out FilePageRead read)
     {
@@ -3884,7 +3884,7 @@ public partial class VMAManager
                 access, 0, out var plan) == 0 ||
             IsPageResident(vma, addr & LinuxConstants.PageMask64) || inode.HasResidentMappingPage(plan.Index))
             return false;
-        read = new FilePageRead(inode, mapping, plan.Index, plan.Offset, plan.Length, inode.MappingReadVersion);
+        read = new FilePageRead(inode, mapping, plan.Index, plan.Offset, plan.Length, inode.MappingReadVersion, MappingGeneration);
 #else
         if (vma is not { IsFileBacked: true, FileMapping: { } mapping } ||
             ResolveCurrentFileMappingBacking(mapping) is not { SupportsAsyncMappingRead: true } inode ||
@@ -3971,6 +3971,11 @@ public partial class VMAManager
         {
             var data = new byte[request.Length];
             var result = await ReadFilePageDataAsync(task, address, access, request, data, noWait);
+#if FIBER_NATIVE_KERNEL
+            var decision = FinishFileRead(task, address, access, request, ReadPurpose.Prepare, result, data);
+            if (decision == ReadDecision.Retry) continue;
+            return (int)decision;
+#else
             if (task.IsRetiring || task.Exited || !ReferenceEquals(task.Process.Mem, this))
                 return -(int)Errno.EFAULT;
             if (result == -(int)Errno.ERESTARTSYS) return result;
@@ -3980,6 +3985,7 @@ public partial class VMAManager
             if (result != data.Length || !current.Inode.InstallReadMappingPage(current.PageIndex, data))
                 return -(int)Errno.EFAULT;
             return 0;
+#endif
         }
 
         return 0;
@@ -3987,8 +3993,12 @@ public partial class VMAManager
 
     private static NativeFaultAccess GetLockPageAccess(VmArea vma)
     {
+#if FIBER_NATIVE_KERNEL
+        return fk_area_populate_access(vma.Range);
+#else
         return (vma.Perms & Protection.Read) != 0 ? NativeFaultAccess.Read :
             (vma.Perms & Protection.Exec) != 0 ? NativeFaultAccess.Execute : NativeFaultAccess.Write;
+#endif
     }
 
     internal bool HasColdLockPages(ulong start, ulong end)
@@ -4026,8 +4036,7 @@ public partial class VMAManager
     internal async ValueTask PopulateMappingAsync(FiberTask task, VmArea? mappedArea, ulong start, ulong end)
     {
         if (mappedArea == null) return;
-        var access = (mappedArea.Perms & Protection.Read) != 0 ? NativeFaultAccess.Read :
-            (mappedArea.Perms & Protection.Exec) != 0 ? NativeFaultAccess.Execute : NativeFaultAccess.Write;
+        var access = GetLockPageAccess(mappedArea);
 
         for (var address = start; address < end; address += LinuxConstants.PageSize)
         {
@@ -4038,6 +4047,11 @@ public partial class VMAManager
             {
                 var bytes = new byte[read.Length];
                 var count = await ReadFilePageDataAsync(task, address, access, read, bytes);
+#if FIBER_NATIVE_KERNEL
+                var decision = FinishFileRead(task, address, access, read, ReadPurpose.Populate, count, bytes, mappedArea);
+                if (decision == ReadDecision.Stop) return;
+                if (decision == ReadDecision.Skip) continue;
+#else
                 if (task.IsRetiring || task.Exited || !ReferenceEquals(FindVmArea(address), mappedArea))
                     return;
                 if (count == -(int)Errno.ERESTARTSYS)
@@ -4046,6 +4060,7 @@ public partial class VMAManager
                 if (TryGetFilePageRead(address, access, out var current) &&
                     (current != read || count != bytes.Length || !current.Inode.InstallReadMappingPage(current.PageIndex, bytes)))
                     continue;
+#endif
             }
 
             HandleFault(address, false, task.CPU);

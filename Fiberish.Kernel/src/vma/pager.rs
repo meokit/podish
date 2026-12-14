@@ -168,9 +168,101 @@ pub extern "C" fn fk_vm_zero_transition(index: &Index, page: u64, ticket: u64, a
     1
 }
 
+// Callers serialize validation and installation with the MM owner. A driver
+// reply never authorizes a write by itself. Address space edits, a different
+// backing object and an inode version change can all invalidate it.
+const PREPARE: i32 = 0;
+const POPULATE: i32 = 1;
+const FAULT: i32 = 2;
+const INSTALL: i32 = 1;
+const RETRY: i32 = 2;
+const SKIP: i32 = 3;
+const STOP: i32 = 4;
+const SEGV: i32 = 5;
+const OOM: i32 = 6;
+const RESTART: i32 = -512;
+const AGAIN: i32 = -11;
+const BAD_ADDRESS: i32 = -14;
+
+#[no_mangle]
+pub extern "C" fn fk_vm_read_finish(
+    index: &Index,
+    generation: u64,
+    kind: i32,
+    live: i32,
+    current: i32,
+    expected: i32,
+    result: i32,
+    installed: i32,
+) -> i32 {
+    if live == 0 || result == RESTART {
+        return if kind == PREPARE {
+            if live == 0 {
+                BAD_ADDRESS
+            } else {
+                RESTART
+            }
+        } else {
+            STOP
+        };
+    }
+    if current == 0 {
+        return 0;
+    }
+    if generation != fk_vm_generation(index) || current != 1 {
+        return if kind == PREPARE { RETRY } else { SKIP };
+    }
+    if result != expected {
+        return match kind {
+            FAULT => SEGV,
+            POPULATE => SKIP,
+            _ if result == AGAIN => AGAIN,
+            _ => BAD_ADDRESS,
+        };
+    }
+    match installed {
+        -1 => INSTALL,
+        1 => 0,
+        _ if kind == FAULT => OOM,
+        _ if kind == POPULATE => SKIP,
+        _ => BAD_ADDRESS,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_area_populate_access(area: &Range) -> u32 {
+    let perm = area.field(PERMS);
+    if perm & READ != 0 {
+        0
+    } else if perm & EXEC != 0 {
+        2
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn async_reads_recheck_generation_before_install_and_keep_caller_errors() {
+        let index = Index::default();
+        let generation = fk_vm_generation(&index);
+        let finish = |kind, current, result, installed| {
+            fk_vm_read_finish(&index, generation, kind, 1, current, 4, result, installed)
+        };
+        assert_eq!(finish(PREPARE, 1, 4, -1), INSTALL);
+        assert_eq!(finish(PREPARE, 1, AGAIN, -1), AGAIN);
+        assert_eq!(finish(FAULT, 1, 3, -1), SEGV);
+        assert_eq!(finish(FAULT, 1, 4, 0), OOM);
+        assert_eq!(finish(POPULATE, 1, 4, 0), SKIP);
+        assert_eq!(finish(PREPARE, 2, 4, -1), RETRY);
+        index.generation.fetch_add(1, Ordering::Release);
+        assert_eq!(finish(PREPARE, 1, 4, -1), RETRY);
+        assert_eq!(finish(PREPARE, 0, 4, -1), 0);
+        assert_eq!(finish(FAULT, 1, 4, -1), SKIP);
+        assert_eq!(finish(PREPARE, 1, RESTART, -1), RESTART);
+    }
     #[test]
     fn delayed_cancel_cannot_consume_a_new_reservation() {
         let index = Index::default();

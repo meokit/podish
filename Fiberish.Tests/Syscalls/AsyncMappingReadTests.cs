@@ -130,6 +130,29 @@ public partial class FsFdReviewRegressionTests
         Assert.Equal(1, inode.OpenReleases);
     }
 
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public async Task GenericReadRejectsReplyAcrossProtectionRoundTrip()
+    {
+        using var env = new TestEnv();
+        var (inode, _, fd) = OpenAsyncMappingHandle(env);
+        Assert.Equal(ColdAddress, (uint)await env.Call("SysMmap2", ColdAddress, GuestPageSize,
+            (uint)Protection.Read, (uint)(MapFlags.Private | MapFlags.Fixed), (uint)fd));
+        var pending = env.Mem.PrepareFilePageAsync(env.Task, ColdAddress, NativeFaultAccess.Read);
+        Assert.False(pending.IsCompleted);
+        Assert.Equal(0, await env.Call("SysMprotect", ColdAddress, GuestPageSize, (uint)Protection.None));
+        Assert.Equal(0, await env.Call("SysMprotect", ColdAddress, GuestPageSize, (uint)Protection.Read));
+        inode.Reply(0, "OLD!"u8.ToArray());
+        Assert.Equal(2, inode.Requests);
+        Assert.False(inode.HasResidentMappingPage(0));
+        inode.Reply(1, "NEW!"u8.ToArray());
+        Assert.Equal(0, await pending);
+        var data = new byte[4];
+        Assert.True(env.Engine.CopyFromUser(ColdAddress, data));
+        Assert.Equal("NEW!"u8.ToArray(), data);
+    }
+
+#endif
     [Fact]
     public async Task GenericReadReplansAfterBackingMutation()
     {
