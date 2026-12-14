@@ -1,3 +1,5 @@
+#[cfg(any(test, target_arch = "wasm32"))]
+mod browser;
 mod coherence;
 mod dac;
 mod dcache;

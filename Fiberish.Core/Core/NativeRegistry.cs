@@ -6,18 +6,10 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Fiberish.Core;
 
-internal sealed class RegistryHandle : SafeHandleZeroOrMinusOneIsInvalid
+internal sealed partial class RegistryHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
     internal RegistryHandle() : base(true) => SetHandle(fk_registry_new());
     protected override bool ReleaseHandle() { fk_registry_drop(handle); return true; }
-    [DllImport(NativeKernel.Library)] private static extern nint fk_registry_new();
-    [DllImport(NativeKernel.Library)] private static extern void fk_registry_drop(nint handle);
-    [DllImport(NativeKernel.Library)] internal static extern int fk_registry_register(RegistryHandle handle, int id);
-    [DllImport(NativeKernel.Library)] internal static extern int fk_registry_remove(RegistryHandle handle, int id);
-    [DllImport(NativeKernel.Library)] internal static extern int fk_registry_lookup(RegistryHandle handle, int id);
-    [DllImport(NativeKernel.Library)] internal static extern int fk_registry_allocate(RegistryHandle handle);
-    [DllImport(NativeKernel.Library)] internal static extern void fk_registry_restore(RegistryHandle handle, int high);
-    [DllImport(NativeKernel.Library)] internal static extern int fk_registry_last(RegistryHandle handle);
 }
 
 // Only the owner enumerates/mutates membership. Parallel lookups synchronize

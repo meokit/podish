@@ -15,7 +15,7 @@ internal struct TimerFdState
 }
 
 #if FIBER_NATIVE_KERNEL
-internal sealed class NativeEventCounter : SafeHandleZeroOrMinusOneIsInvalid
+internal sealed partial class NativeEventCounter : SafeHandleZeroOrMinusOneIsInvalid
 {
     internal NativeEventCounter(ulong value, bool semaphore) : base(true) =>
         SetHandle(fk_event_new(value, semaphore ? 1 : 0));
@@ -31,18 +31,9 @@ internal sealed class NativeEventCounter : SafeHandleZeroOrMinusOneIsInvalid
         if (mode < 0) throw new NotSupportedException("Cannot capture a retired eventfd.");
         return new(value, mode != 0);
     }
-
-    private const string Lib = NativeKernel.Library;
-    [DllImport(Lib)] private static extern nint fk_event_new(ulong value, int semaphore);
-    [DllImport(Lib)] private static extern void fk_event_free(nint state);
-    [DllImport(Lib)] private static extern int fk_event_close(NativeEventCounter state);
-    [DllImport(Lib)] private static extern short fk_event_poll(NativeEventCounter state);
-    [DllImport(Lib)] private static extern int fk_event_read(NativeEventCounter state, out ulong value);
-    [DllImport(Lib)] private static extern int fk_event_write(NativeEventCounter state, ulong value);
-    [DllImport(Lib)] private static extern int fk_event_snapshot(NativeEventCounter state, out ulong value);
 }
 
-internal sealed class NativeTimerCounter : SafeHandleZeroOrMinusOneIsInvalid
+internal sealed partial class NativeTimerCounter : SafeHandleZeroOrMinusOneIsInvalid
 {
     internal NativeTimerCounter() : base(true) => SetHandle(fk_timerfd_new());
     protected override bool ReleaseHandle() { fk_timerfd_free(handle); return true; }
@@ -54,17 +45,5 @@ internal sealed class NativeTimerCounter : SafeHandleZeroOrMinusOneIsInvalid
     internal long Fire(long generation, long now) => fk_timerfd_fire(this, generation, now);
     internal long Arm(long interval, long value, long absoluteNow, long now, int owner, bool cancel, out long generation) =>
         fk_timerfd_set(this, interval, value, absoluteNow, now, owner, cancel ? 1 : 0, out generation);
-
-    private const string Lib = NativeKernel.Library;
-    [DllImport(Lib)] private static extern nint fk_timerfd_new();
-    [DllImport(Lib)] private static extern void fk_timerfd_free(nint state);
-    [DllImport(Lib)] private static extern void fk_timerfd_retire(NativeTimerCounter state);
-    [DllImport(Lib)] private static extern short fk_timerfd_poll(NativeTimerCounter state);
-    [DllImport(Lib)] private static extern ulong fk_timerfd_read(NativeTimerCounter state);
-    [DllImport(Lib)] private static extern void fk_timerfd_snapshot(NativeTimerCounter state, out TimerFdState result);
-    [DllImport(Lib)] private static extern void fk_timerfd_restore(NativeTimerCounter state, in TimerFdState snapshot);
-    [DllImport(Lib)] private static extern long fk_timerfd_fire(NativeTimerCounter state, long generation, long now);
-    [DllImport(Lib)] private static extern long fk_timerfd_set(NativeTimerCounter state, long interval, long value,
-        long absoluteNow, long now, int owner, int cancel, out long generation);
 }
 #endif

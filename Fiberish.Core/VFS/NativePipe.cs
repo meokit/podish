@@ -6,21 +6,17 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Fiberish.VFS;
 
-internal sealed class NativePipeBudget : SafeHandleZeroOrMinusOneIsInvalid
+internal sealed partial class NativePipeBudget : SafeHandleZeroOrMinusOneIsInvalid
 {
     internal NativePipeBudget() : base(true) => SetHandle(fk_pipe_budget_new());
     internal int Get(int key) => fk_pipe_limit(this, (nuint)key, 0, 0);
     internal void Set(int key, int value) => fk_pipe_limit(this, (nuint)key, 1, value);
     internal int Charge(int uid, int pages, int mode) => fk_pipe_charge(this, uid, pages, mode);
     protected override bool ReleaseHandle() { fk_pipe_budget_drop(handle); return true; }
-    [DllImport(NativeKernel.Library)] private static extern nint fk_pipe_budget_new();
-    [DllImport(NativeKernel.Library)] private static extern void fk_pipe_budget_drop(nint budget);
-    [DllImport(NativeKernel.Library)] private static extern int fk_pipe_limit(NativePipeBudget budget, nuint key, int set, int value);
-    [DllImport(NativeKernel.Library)] private static extern int fk_pipe_charge(NativePipeBudget budget, int uid, int pages, int mode);
 }
 
 // The pipe gate protects the Rust ring and its corresponding managed callback roots.
-internal sealed unsafe class NativePipe : SafeHandleZeroOrMinusOneIsInvalid
+internal sealed unsafe partial class NativePipe : SafeHandleZeroOrMinusOneIsInvalid
 {
     internal NativePipe(NativePipeBudget budget, int uid, int capacity, bool packetMode) : base(true)
     {
@@ -116,39 +112,5 @@ internal sealed unsafe class NativePipe : SafeHandleZeroOrMinusOneIsInvalid
             if (fk_pipe_restore(this, data, (nuint)bytes.Length, lengths, (nuint)packets.Length) < 0)
                 throw new InvalidDataException("Cannot restore pipe payload");
     }
-
-    private const string Lib = NativeKernel.Library;
-    [DllImport(Lib)] private static extern nint fk_pipe_open(NativePipeBudget budget, int uid, int capacity, int packet, out int error);
-    [DllImport(Lib)] private static extern int fk_pipe_uid(NativePipe pipe);
-    [DllImport(Lib)] private static extern int fk_pipe_restore_charge(NativePipe pipe, NativePipeBudget budget, int uid);
-    [DllImport(Lib)] private static extern int fk_pipe_async(NativePipe pipe, nint identity, int flags);
-    [DllImport(Lib)] private static extern int fk_pipe_checkpoint(NativePipe pipe, int named, int waiting, int max, int read);
-    [DllImport(Lib)] private static extern void fk_pipe_drop(nint pipe);
-    [DllImport(Lib)] private static extern int fk_pipe_resize(NativePipe pipe, int target);
-    [DllImport(Lib)] private static extern int fk_pipe_endpoint_count(NativePipe pipe, int writer);
-    [DllImport(Lib)] private static extern int fk_pipe_endpoints_empty(NativePipe pipe);
-    [DllImport(Lib)] private static extern int fk_fifo_open_plan(int exists, int readers, int mode, int nonblock);
-    [DllImport(Lib)] private static extern ulong fk_pipe_endpoint_generation(NativePipe pipe, int writer);
-    [DllImport(Lib)] private static extern int fk_pipe_endpoint_change(NativePipe pipe, int mode, int add);
-    [DllImport(Lib)] private static extern ulong fk_pipe_peer_snapshot(NativePipe pipe, int mode);
-    [DllImport(Lib)] private static extern int fk_pipe_needs_peer(NativePipe pipe, int mode, ulong generation, int nonblock);
-    [DllImport(Lib)] private static extern int fk_pipe_count(NativePipe pipe);
-    [DllImport(Lib)] private static extern int fk_pipe_capacity(NativePipe pipe);
-    [DllImport(Lib)] private static extern int fk_pipe_peer_closed(NativePipe pipe, int writer);
-    [DllImport(Lib)] private static extern int fk_pipe_is_closed(NativePipe pipe);
-    [DllImport(Lib)] private static extern int fk_pipe_close_begin(NativePipe pipe);
-    [DllImport(Lib)] private static extern void fk_pipe_restore_closed(NativePipe pipe, int readers, int writers);
-    [DllImport(Lib)] private static extern long fk_pipe_resize_plan(int requested, int max, int privileged, int arrayMax);
-    [DllImport(Lib)] private static extern int fk_pipe_packet_count(NativePipe pipe);
-    [DllImport(Lib)] private static extern int fk_pipe_space(NativePipe pipe);
-    [DllImport(Lib)] private static extern int fk_pipe_poll(NativePipe pipe, int mode, int events, int closed, int hup);
-    [DllImport(Lib)] private static extern int fk_pipe_readable(NativePipe pipe, int max, int eof);
-    [DllImport(Lib)] private static extern int fk_pipe_write(NativePipe pipe, byte* src, nuint n, int broken);
-    [DllImport(Lib)] private static extern int fk_pipe_peek(NativePipe pipe, byte* dst, nuint n);
-    [DllImport(Lib)] private static extern int fk_pipe_consume(NativePipe pipe, int n, int splice);
-    [DllImport(Lib)] private static extern int fk_pipe_reserve_read(NativePipe pipe, byte* dst, nuint n, int eof, out ulong token);
-    [DllImport(Lib)] private static extern int fk_pipe_finish_read(NativePipe pipe, ulong token, int count);
-    [DllImport(Lib)] private static extern int fk_pipe_packets(NativePipe pipe, int* dst, nuint n);
-    [DllImport(Lib)] private static extern int fk_pipe_restore(NativePipe pipe, byte* src, nuint n, int* lengths, nuint count);
 }
 #endif
