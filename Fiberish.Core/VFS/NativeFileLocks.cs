@@ -71,17 +71,20 @@ public sealed partial class FileLockState
             if (type == F_UNLCK || result < 0) ForgetIfIdle(owner, request.Owner);
             if (result < 0 && collectBlockers)
             {
-                var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
-                var from = 0;
-                while (true)
-                {
-                    var i = fk_lock_conflict(this, in request, from, out var hit);
-                    if (i < 0) break;
-                    seen.Add(_owners[hit.Owner]);
-                    from = i + 1;
-                }
-                blockers = [.. seen];
+                blockers = SnapshotBlockers(in request);
             }
+            return result;
+        }
+
+        private unsafe List<object> SnapshotBlockers(in Record request)
+        {
+            var capacity = Count;
+            Span<ulong> ids = capacity <= 128 ? stackalloc ulong[capacity] : new ulong[capacity];
+            nuint count;
+            fixed (ulong* output = ids) count = fk_lock_blockers(this, in request, output, (nuint)capacity);
+            if (count > (nuint)capacity) throw new InvalidOperationException("Lock blockers changed under the domain gate.");
+            var result = new List<object>((int)count);
+            for (var i = 0; i < (int)count; i++) result.Add(_owners[ids[i]]);
             return result;
         }
 
@@ -148,6 +151,7 @@ public sealed partial class FileLockState
         [DllImport(Lib)] private static extern void fk_lock_restore(NativeFileLocks state, in Record entry);
         [DllImport(Lib)] private static extern int fk_lock_conflict(NativeFileLocks state, in Record request,
             int from, out Record entry);
+        [DllImport(Lib)] private static extern unsafe nuint fk_lock_blockers(NativeFileLocks state, in Record request, ulong* output, nuint capacity);
         [DllImport(Lib)] private static extern int fk_lock_set(NativeFileLocks state, in Record entry);
         [DllImport(Lib)] private static extern int fk_lock_release(NativeFileLocks state, ulong owner);
         [DllImport(Lib)] private static extern int fk_lock_held(NativeFileLocks state, ulong owner);

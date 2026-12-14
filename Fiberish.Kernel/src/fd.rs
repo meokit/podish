@@ -380,6 +380,32 @@ pub extern "C" fn fk_fd_status_set(current: u32, value: u32, arm: i32) -> u32 {
     let value = if arm != 0 { arm_flags(value) } else { value };
     (current & !SETTABLE) | (value & SETTABLE)
 }
+// Bits: OFD, wide record, GETLK, blocking SETLKW.
+#[no_mangle]
+pub extern "C" fn fk_fd_lock_plan(command: u32, arm: i32) -> u32 {
+    let ofd = matches!(command, 36..=38);
+    let wide = arm != 0 || ofd || matches!(command, 12..=14);
+    let get = matches!(command, 5 | 12 | 36);
+    let blocking = matches!(command, 7 | 14 | 38);
+    ofd as u32 | ((wide as u32) << 1) | ((get as u32) << 2) | ((blocking as u32) << 3)
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_owner_from_pid(pid: i32, kind: &mut i32, id: &mut i32) -> i32 {
+    if pid == i32::MIN {
+        return EINVAL;
+    }
+    *kind = if pid < 0 { 2 } else { 1 };
+    *id = pid.abs();
+    0
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_owner_to_pid(kind: i32, id: i32) -> i32 {
+    if kind == 2 {
+        id.wrapping_neg()
+    } else {
+        id
+    }
+}
 #[no_mangle]
 pub extern "C" fn fk_fd_signal_valid(sig: i32) -> i32 {
     if (0..=64).contains(&sig) {
@@ -422,6 +448,14 @@ mod tests {
         assert_eq!(fk_fd_status_get(0x80000 | 3, 0), 3);
         assert_eq!(fk_fd_signal_valid(65), EINVAL);
         assert_eq!(fk_fd_owner_valid(3, 1), EINVAL);
+        let (mut kind, mut id) = (0, 0);
+        assert_eq!(fk_fd_owner_from_pid(-42, &mut kind, &mut id), 0);
+        assert_eq!((kind, id), (2, 42));
+        assert_eq!(fk_fd_owner_to_pid(kind, id), -42);
+        assert_eq!(fk_fd_owner_from_pid(i32::MIN, &mut kind, &mut id), EINVAL);
+        assert_eq!(fk_fd_lock_plan(38, 0), 0b1011);
+        assert_eq!(fk_fd_lock_plan(5, 0), 0b0100);
+        assert_eq!(fk_fd_lock_plan(5, 1), 0b0110);
     }
 
     #[test]

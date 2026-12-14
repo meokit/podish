@@ -133,6 +133,31 @@ pub extern "C" fn fk_lock_conflict(
     i as i32
 }
 
+// Snapshot distinct blocking identities in record order. The host owns their
+// roots and runs wake/cancellation effects after this function returns.
+#[no_mangle]
+pub unsafe extern "C" fn fk_lock_blockers(
+    p: &Domain,
+    request: &Record,
+    output: *mut u64,
+    capacity: usize,
+) -> usize {
+    let mut owners = Vec::new();
+    let mut from = 0;
+    while let Some((index, record)) = p.conflict(*request, from) {
+        if !owners.contains(&record.owner) {
+            owners.push(record.owner);
+        }
+        from = index + 1;
+    }
+    if capacity >= owners.len() && !owners.is_empty() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(owners.as_ptr(), output, owners.len());
+        }
+    }
+    owners.len()
+}
+
 // -1 means blocked, 1 means progress may be possible for a waiter.
 #[no_mangle]
 pub extern "C" fn fk_lock_set(p: &mut Domain, request: &Record) -> i32 {
@@ -352,6 +377,41 @@ mod tests {
             fk_lock_wait_graph_drop(graph);
         }
     }
+    #[test]
+    fn blocker_snapshot_is_unique_ordered_and_all_or_nothing() {
+        let mut domain = Domain::default();
+        for (owner, start, end) in [(2, 0, 3), (3, 4, 7), (2, 8, 9)] {
+            fk_lock_restore(
+                &mut domain,
+                &Record {
+                    owner,
+                    start,
+                    end,
+                    kind: READ,
+                    ..Default::default()
+                },
+            );
+        }
+        let request = Record {
+            owner: 1,
+            start: 0,
+            end: 9,
+            kind: WRITE,
+            ..Default::default()
+        };
+        let mut result = [99; 2];
+        assert_eq!(
+            unsafe { fk_lock_blockers(&domain, &request, result.as_mut_ptr(), 1) },
+            2
+        );
+        assert_eq!(result, [99, 99]);
+        assert_eq!(
+            unsafe { fk_lock_blockers(&domain, &request, result.as_mut_ptr(), 2) },
+            2
+        );
+        assert_eq!(result, [2, 3]);
+    }
+
     #[test]
     fn range_validation_handles_reverse_and_overflow() {
         let (mut first, mut last) = (0, 0);

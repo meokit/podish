@@ -19,7 +19,9 @@ public partial class SyscallManager
 {
     // --- Helpers ---
     private const int NFDBITS = 32;
+#if !FIBER_NATIVE_KERNEL
     private const int FD_SETSIZE = 1024;
+#endif
     private const uint NSEC_PER_SEC = 1_000_000_000;
 
     private ValueTask<int> SysPoll(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6) =>
@@ -341,9 +343,13 @@ public partial class SyscallManager
 
     private static int SelectIntCount(Engine engine, int fdCount)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeFdPolicy.SelectWords(fdCount, engine.IsAArch64);
+#else
         var wordSize = engine.IsAArch64 ? 64 : 32;
         var alignedFdCount = (fdCount + wordSize - 1) & ~(wordSize - 1);
         return Math.Min(alignedFdCount, FD_SETSIZE) / NFDBITS;
+#endif
     }
 
     private static int ScanSelect(SyscallManager sm, Engine engine, int n, ulong inp, ulong outp, ulong exp,
@@ -371,6 +377,13 @@ public partial class SyscallManager
         if (outp != 0) ReadSpan(engine, outp, outSets);
         if (exp != 0) ReadSpan(engine, exp, exSets);
 
+#if FIBER_NATIVE_KERNEL
+        for (var next = 0; ; )
+        {
+            var i = NativeFdPolicy.SelectNext(inSets, outSets, exSets, next, n, out var requested);
+            if (i < 0) break;
+            next = i + 1;
+#else
         for (var i = 0; i < n; i++)
         {
             var wordIndex = i / NFDBITS;
@@ -383,6 +396,7 @@ public partial class SyscallManager
 
             if (!checkRead && !checkWrite && !checkEx) continue;
 
+#endif
 #if FIBER_NATIVE_KERNEL
             var file = SharedFdTable.PinView(fds, i);
             if (file == null) return -(int)Errno.EBADF;
@@ -393,7 +407,6 @@ public partial class SyscallManager
 #endif
 
 #if FIBER_NATIVE_KERNEL
-            var requested = (checkRead ? 1u : 0u) | (checkWrite ? 2u : 0u) | (checkEx ? 4u : 0u);
             var pollEvents = NativeFdPolicy.Interest(requested);
 #else
             short pollEvents = 0;
@@ -411,9 +424,7 @@ public partial class SyscallManager
 
 #if FIBER_NATIVE_KERNEL
             var selected = NativeFdPolicy.Select(requested, revents);
-            if ((selected & 1) != 0) { resIn[wordIndex] |= mask; ready++; }
-            if ((selected & 2) != 0) { resOut[wordIndex] |= mask; ready++; }
-            if ((selected & 4) != 0) { resEx[wordIndex] |= mask; ready++; }
+            ready += NativeFdPolicy.SelectStore(resIn, resOut, resEx, i, selected);
 #else
             if ((revents & (PollEvents.POLLIN | PollEvents.POLLHUP | PollEvents.POLLERR)) != 0 && checkRead)
             {
@@ -763,6 +774,13 @@ public partial class SyscallManager
             if (_outp != 0) ReadSpan(_task.CPU, _outp, outSets);
             if (_exp != 0) ReadSpan(_task.CPU, _exp, exSets);
 
+#if FIBER_NATIVE_KERNEL
+            for (var next = 0; ; )
+            {
+                var i = NativeFdPolicy.SelectNext(inSets, outSets, exSets, next, _n, out var requested);
+                if (i < 0) break;
+                next = i + 1;
+#else
             for (var i = 0; i < _n; i++)
             {
                 var wordIndex = i / NFDBITS;
@@ -775,6 +793,7 @@ public partial class SyscallManager
 
                 if (!checkRead && !checkWrite && !checkEx) continue;
 
+#endif
 #if FIBER_NATIVE_KERNEL
                 var file = SharedFdTable.PinView(_fds, i);
                 if (file != null)
@@ -786,10 +805,14 @@ public partial class SyscallManager
                 if (_fds.TryGetValue(i, out var file))
                 {
 #endif
+#if FIBER_NATIVE_KERNEL
+                    var events = NativeFdPolicy.Interest(requested);
+#else
                     short events = 0;
                     if (checkRead) events |= PollEvents.POLLIN;
                     if (checkWrite) events |= PollEvents.POLLOUT;
                     if (checkEx) events |= PollEvents.POLLPRI;
+#endif
 
                     if (events != 0)
                     {

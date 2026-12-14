@@ -300,6 +300,71 @@ extern "C" fn fk_poll_result(fd: i32, exists: i32, requested: u16, observed: u16
     }
 }
 // requested and result bits are read=1, write=2, except=4.
+// Walk Linux fd_sets by words without invoking a host poll under a Rust lock.
+#[no_mangle]
+unsafe extern "C" fn fk_select_next(
+    input: *const u32,
+    output: *const u32,
+    except: *const u32,
+    words: usize,
+    start: i32,
+    limit: i32,
+    requested: &mut u32,
+) -> i32 {
+    if start < 0 || limit < 0 || start >= limit || limit as usize > words.saturating_mul(32) {
+        return -1;
+    }
+    let input = unsafe { std::slice::from_raw_parts(input, words) };
+    let output = unsafe { std::slice::from_raw_parts(output, words) };
+    let except = unsafe { std::slice::from_raw_parts(except, words) };
+    let mut word = start as usize / 32;
+    let mut bit = start as u32 % 32;
+    while word < words {
+        let available = (input[word] | output[word] | except[word]) & (u32::MAX << bit);
+        if available != 0 {
+            let offset = available.trailing_zeros();
+            let fd = word * 32 + offset as usize;
+            if fd >= limit as usize {
+                return -1;
+            }
+            let mask = 1u32 << offset;
+            *requested = ((input[word] & mask != 0) as u32)
+                | (((output[word] & mask != 0) as u32) << 1)
+                | (((except[word] & mask != 0) as u32) << 2);
+            return fd as i32;
+        }
+        word += 1;
+        bit = 0;
+    }
+    -1
+}
+#[no_mangle]
+unsafe extern "C" fn fk_select_store(
+    input: *mut u32,
+    output: *mut u32,
+    except: *mut u32,
+    words: usize,
+    fd: i32,
+    selected: u32,
+) -> i32 {
+    if fd < 0 || fd as usize / 32 >= words {
+        return -22;
+    }
+    let word = fd as usize / 32;
+    let mask = 1u32 << (fd as u32 % 32);
+    unsafe {
+        if selected & 1 != 0 {
+            *input.add(word) |= mask;
+        }
+        if selected & 2 != 0 {
+            *output.add(word) |= mask;
+        }
+        if selected & 4 != 0 {
+            *except.add(word) |= mask;
+        }
+    }
+    (selected & 7).count_ones() as i32
+}
 #[no_mangle]
 extern "C" fn fk_select_result(requested: u32, observed: u16) -> u32 {
     let mut ready = 0;
@@ -327,6 +392,14 @@ extern "C" fn fk_poll_validate_count(count: u32, limit: u64) -> i32 {
     } else {
         0
     }
+}
+#[no_mangle]
+extern "C" fn fk_select_word_count(count: i32, arm: i32) -> i32 {
+    if !(0..=1024).contains(&count) {
+        return -22;
+    }
+    let width = if arm != 0 { 64 } else { 32 };
+    ((count + width - 1) & !(width - 1)).min(1024) / 32
 }
 #[no_mangle]
 extern "C" fn fk_select_validate_count(count: i32) -> i32 {
@@ -561,6 +634,47 @@ mod tests {
             fk_epoll_graph_drop(g);
         }
     }
+    #[test]
+    fn select_walk_and_store_cross_word_boundaries() {
+        let input = [1u32 << 31, 1u32 << 1, 0];
+        let output = [1u32 << 31, 0, 1u32 << 2];
+        let except = [0, 1u32 << 1, 0];
+        let mut requested = 0;
+        let next = |start, req: &mut u32| unsafe {
+            fk_select_next(
+                input.as_ptr(),
+                output.as_ptr(),
+                except.as_ptr(),
+                3,
+                start,
+                66,
+                req,
+            )
+        };
+        assert_eq!(next(0, &mut requested), 31);
+        assert_eq!(requested, 3);
+        assert_eq!(next(32, &mut requested), 33);
+        assert_eq!(requested, 5);
+        assert_eq!(next(34, &mut requested), -1);
+        let (mut read, mut write, mut ex) = ([0u32; 3], [0u32; 3], [0u32; 3]);
+        assert_eq!(
+            unsafe {
+                fk_select_store(
+                    read.as_mut_ptr(),
+                    write.as_mut_ptr(),
+                    ex.as_mut_ptr(),
+                    3,
+                    33,
+                    5,
+                )
+            },
+            2
+        );
+        assert_eq!(read[1], 2);
+        assert_eq!(write[1], 0);
+        assert_eq!(ex[1], 2);
+    }
+
     #[test]
     fn syscall_poll_masks_timeout_and_epoll_validation() {
         let mut timeout = -1;

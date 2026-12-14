@@ -311,6 +311,12 @@ public partial class SyscallManager
 
         static int SetOwn(LinuxFile file, int pid)
         {
+#if FIBER_NATIVE_KERNEL
+            var error = NativeFdPolicy.OwnerFromPid(pid, out var kind, out var id);
+            if (error != 0) return error;
+            file.AsyncOwnerType = kind;
+            file.AsyncOwnerId = id;
+#else
             if (pid < 0)
             {
                 if (pid == int.MinValue)
@@ -323,12 +329,17 @@ public partial class SyscallManager
                 file.AsyncOwnerType = 1; // F_OWNER_PID
                 file.AsyncOwnerId = pid;
             }
+#endif
             return 0;
         }
 
         static int GetOwn(LinuxFile file)
         {
+#if FIBER_NATIVE_KERNEL
+            return NativeFdPolicy.OwnerToPid(file.AsyncOwnerType, file.AsyncOwnerId);
+#else
             return file.AsyncOwnerType == 2 ? -file.AsyncOwnerId : file.AsyncOwnerId;
+#endif
         }
 
         static int SetSig(LinuxFile file, int sig)
@@ -382,11 +393,19 @@ public partial class SyscallManager
             if (targetFile.OpenedInode == null)
                 return -(int)Errno.EBADF;
 
-            var isOfd = lockCmd is F_OFD_GETLK or F_OFD_SETLK or F_OFD_SETLKW;
             var isAArch64 = eng.IsAArch64;
+#if FIBER_NATIVE_KERNEL
+            var lockPlan = NativeFdPolicy.LockPlan(lockCmd, isAArch64);
+            var isOfd = (lockPlan & 1) != 0;
+            var is64 = (lockPlan & 2) != 0;
+            var isGet = (lockPlan & 4) != 0;
+            var isBlocking = (lockPlan & 8) != 0;
+#else
+            var isOfd = lockCmd is F_OFD_GETLK or F_OFD_SETLK or F_OFD_SETLKW;
             var is64 = isAArch64 || isOfd || lockCmd is F_GETLK64 or F_SETLK64 or F_SETLKW64;
             var isGet = lockCmd is F_GETLK or F_GETLK64 or F_OFD_GETLK;
             var isBlocking = lockCmd is F_SETLKW or F_SETLKW64 or F_OFD_SETLKW;
+#endif
 
             var longStart = isAArch64 ? 8 : 4;
             Span<byte> raw = stackalloc byte[isAArch64 ? 32 : is64 ? 24 : 16];

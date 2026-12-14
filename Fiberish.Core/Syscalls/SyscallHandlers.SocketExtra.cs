@@ -231,16 +231,7 @@ public partial class SyscallManager
 
         if (!FileIoLease.TryAcquirePair(this, fdIn, fdOut, out var fileIn, out var fileOut, out var lease))
             return ValueTask.FromResult(-(int)Errno.EBADF);
-        try
-        {
-#if FIBER_NATIVE_KERNEL
-            return lease.Complete(RunPairWithPosition(offIn == 0 && fileIn!.IoInode is not PipeInode ? fileIn : null,
-                offOut == 0 && fileOut!.IoInode is not PipeInode ? fileOut : null, task,
-                () => DoSplice(engine, task, fileIn!, fileOut!, offIn, offOut, len, flags)), task);
-#else
-            return lease.Complete(DoSplice(engine, task, fileIn!, fileOut!, offIn, offOut, len, flags), task);
-#endif
-        }
+        try { return lease.Complete(DoSplice(engine, task, fileIn!, fileOut!, offIn, offOut, len, flags), task); }
         finally { lease.Dispose(); }
     }
 
@@ -351,12 +342,50 @@ public partial class SyscallManager
                 }
 
                 var writeConsumed = 0;
+#if FIBER_NATIVE_KERNEL
+                var restartRead = false;
+#endif
                 while (writeConsumed < bytesRead)
                 {
+#if FIBER_NATIVE_KERNEL
+                    var heldInput = !inIsPipe && offIn == 0 ? fileIn : null;
+                    var heldOutput = !outIsPipe && offOut == 0 && !ReferenceEquals(heldInput, fileOut) ? fileOut : null;
+                    if (!TryBeginPositions(heldInput, heldOutput))
+                    {
+                        if (!await WaitForPositions(heldInput, heldOutput, task))
+                            return totalTransferred > 0 ? totalTransferred : -(int)Errno.ERESTARTSYS;
+                        heldInput?.EndPosition();
+                        heldOutput?.EndPosition();
+                        continue; // retain already-consumed pipe bytes in buf
+                    }
+                    int bytesWritten;
+                    try
+                    {
+                        if (heldInput != null && fileIn.Position != readOffset + writeConsumed)
+                        {
+                            if (totalTransferred == 0) { readOffset = fileIn.Position; restartRead = true; }
+                            break;
+                        }
+                        if (offOut == 0 && !outIsPipe && fileOut.Position != writeOffset)
+                        {
+                            if (totalTransferred > 0) break;
+                            writeOffset = fileOut.Position;
+                        }
+                        bytesWritten = fileOut.IoInode!.WriteFromHost(task, fileOut,
+                            buf.AsSpan(writeConsumed, bytesRead - writeConsumed), writeOffset);
+                        if (bytesWritten > 0)
+                        {
+                            if (heldInput != null) fileIn.Position = readOffset + writeConsumed + bytesWritten;
+                            if (offOut == 0 && !outIsPipe) fileOut.Position = writeOffset + bytesWritten;
+                        }
+                    }
+                    finally { heldInput?.EndPosition(); heldOutput?.EndPosition(); }
+#else
                     if (asyncRead && offIn == 0 && fileIn.Position != readOffset + writeConsumed)
                         break;
                     var bytesWritten = fileOut.IoInode!.WriteFromHost(task, fileOut,
                         buf.AsSpan(writeConsumed, bytesRead - writeConsumed), writeOffset);
+#endif
 
                     if (bytesWritten == -(int)Errno.EPIPE)
                     {
@@ -387,25 +416,44 @@ public partial class SyscallManager
                     writeOffset += bytesWritten;
                     totalTransferred += bytesWritten;
                     remaining -= bytesWritten;
+#if !FIBER_NATIVE_KERNEL
                     if (asyncRead && offIn == 0) fileIn.Position = readOffset + writeConsumed;
+#endif
                 }
 
+#if FIBER_NATIVE_KERNEL
+                if (restartRead) continue;
+#endif
                 if (asyncRead && totalTransferred == 0 && offIn == 0 && fileIn.Position != readOffset)
                     continue;
+#if FIBER_NATIVE_KERNEL
+                readOffset += inIsPipe ? bytesRead : writeConsumed;
+#else
                 readOffset += asyncRead ? writeConsumed : bytesRead;
+#endif
                 if (writeConsumed == 0 || asyncRead && writeConsumed < bytesRead) break;
             }
 
             // Update guest offsets if ptrs were provided
             if (offIn != 0)
                 task.CPU.CopyToUser(offIn, BitConverter.GetBytes(readOffset));
+#if FIBER_NATIVE_KERNEL
+            else if (inIsPipe && !asyncRead)
+                fileIn.Position = readOffset;
+#else
             else if (!asyncRead)
                 fileIn.Position = readOffset;
+#endif
 
             if (offOut != 0)
                 task.CPU.CopyToUser(offOut, BitConverter.GetBytes(writeOffset));
+#if FIBER_NATIVE_KERNEL
+            else if (outIsPipe)
+                fileOut.Position = writeOffset;
+#else
             else
                 fileOut.Position = writeOffset;
+#endif
 
             return totalTransferred;
         }
