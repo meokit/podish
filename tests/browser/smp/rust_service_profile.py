@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check Browser service attribution against known AArch64 syscall counts."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -61,12 +62,23 @@ def verify(browser, site, guest):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("site", type=Path, help="Published SMP wwwroot")
+    parser.add_argument("--guest", type=Path, help="Profile a standalone static AArch64 ELF instead of the checks")
+    parser.add_argument("--vcpus", type=int, choices=(1, 2, 3, 4), default=4, help="Worker count for --guest")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as p:
-        guest = Path(tmp) / "guest"
-        compile_guest(guest, HERE / "rust_service_profile.c")
         browser = p.chromium.launch(channel="chrome")
         try:
-            verify(browser, args.site, guest)
+            if args.guest:
+                rows, rounds = [], {}
+                output = run_browser(browser, args.site, args.guest, args.vcpus, False,
+                                     service_profile=rows, service_rounds=rounds)
+                rows.sort(key=lambda row: row["owner_us"], reverse=True)
+                print(json.dumps(dict(vcpus=args.vcpus, chrome=browser.version, output=output,
+                                      sha256=hashlib.sha256(args.guest.read_bytes()).hexdigest(),
+                                      services=rows, **rounds)))
+            else:
+                guest = Path(tmp) / "guest"
+                compile_guest(guest, HERE / "rust_service_profile.c")
+                verify(browser, args.site, guest)
         finally:
             browser.close()
