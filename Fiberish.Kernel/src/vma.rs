@@ -1,6 +1,8 @@
 //! Address-ordered VMA index. The VM owner serializes edits (including
 //! multi-step splits) with guest execution. Handles and index slots share
 //! ranges, including during partial trims, without retaining any CLR pointer.
+mod fault;
+mod growth;
 use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -8,6 +10,19 @@ use std::sync::{
 };
 
 // These slot IDs are part of the native/managed ABI.
+const PAGE: u64 = 4096;
+const READ: u64 = 1;
+const WRITE: u64 = 2;
+const EXEC: u64 = 4;
+const SHARED: u64 = 1;
+const PRIVATE: u64 = 2;
+const LOCKED: u64 = 0x2000;
+const PERMS: usize = 0;
+const FLAGS: usize = 1;
+const DONT_FORK: usize = 4;
+const WIPE_ON_FORK: usize = 6;
+const LOCK_ON_FAULT: usize = 7;
+const GROW_LIMIT: usize = 8;
 const OFFSET: usize = 2;
 const PGOFF: usize = 3;
 const ZERO_START: usize = 10;
@@ -84,6 +99,9 @@ impl Registrations {
     }
 }
 impl Range {
+    fn field(&self, field: usize) -> u64 {
+        self.metadata[field].load(Ordering::Acquire)
+    }
     fn changed(&self) {
         let registrations = self.registrations.lock().unwrap();
         for entry in registrations

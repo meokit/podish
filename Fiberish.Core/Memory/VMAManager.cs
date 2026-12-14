@@ -2910,6 +2910,13 @@ public partial class VMAManager
 
     internal bool TryExtendHeapVma(ulong start, ulong end, MapFlags expectedFlags, bool lockOnFault)
     {
+#if FIBER_NATIVE_KERNEL
+        var leftVma = start == 0 ? null : FindVmArea(start - 1);
+        if (leftVma == null || leftVma.IsFileBacked || leftVma.Name != "HEAP" ||
+            fk_vm_extend_heap(_vmas.Index, leftVma.Range, start, end, LinuxConstants.MinMmapAddr,
+                (ulong)expectedFlags, lockOnFault ? 1 : 0) == 0)
+            return false;
+#else
         if (start >= end || start <= LinuxConstants.MinMmapAddr)
             return false;
 
@@ -2932,6 +2939,7 @@ public partial class VMAManager
             return false;
 
         leftVma.End = end;
+#endif
         ResetVmAreaAttachmentsForSplit(leftVma);
         return true;
     }
@@ -3354,6 +3362,7 @@ public partial class VMAManager
         return result;
     }
 
+#if !FIBER_NATIVE_KERNEL
     private FaultResult ResolveAndMapSharedBackingPage(
         VmArea vma,
         ulong pageStart,
@@ -3372,6 +3381,7 @@ public partial class VMAManager
         return MapResolvedBackingPage(vma, pageStart, pageIndex, pagePtr, perms, engine);
     }
 
+#endif
     private FaultResult InstallPrivatePageAndMap(
         AnonVma anonVma,
         ulong pageStart,
@@ -3437,6 +3447,7 @@ public partial class VMAManager
         return FaultResult.Segv;
     }
 
+#if !FIBER_NATIVE_KERNEL
     private FaultResult EnsureWritableExistingPrivatePage(
         AnonVma privateObject,
         ulong pageStart,
@@ -3595,6 +3606,7 @@ public partial class VMAManager
             true);
     }
 
+#endif
     internal unsafe bool AccessPtraceWord(Engine engine, ulong address, Span<byte> word, bool write)
     {
         if (!engine.IsUserRange(address, (ulong)word.Length)) return false;
@@ -3606,6 +3618,10 @@ public partial class VMAManager
             var page = address & LinuxConstants.PageMask64;
             var offset = (int)(address - page);
             var count = Math.Min(word.Length, (int)LinuxConstants.PageSize - offset);
+#if FIBER_NATIVE_KERNEL
+            if (RunNativeFault(vma, address, write, engine, false, true) != FaultResult.Handled)
+                return false;
+#else
             var privateMapping = IsPrivateVma(vma);
             if (write && !privateMapping && (vma.Perms & Protection.Write) == 0) return false;
             var index = GetVmaPageIndex(vma, page);
@@ -3621,6 +3637,7 @@ public partial class VMAManager
                     : ResolveSharedMappingFault(vma, address, page, index, write, engine);
                 if (result != FaultResult.Handled) return false;
             }
+#endif
             if (!PageMapping.TryGet(page, out var pointer)) return false;
             var pageBytes = new Span<byte>((byte*)pointer + offset, count);
             if (write)
@@ -3883,6 +3900,9 @@ public partial class VMAManager
             return FaultResult.Segv;
         }
 
+#if FIBER_NATIVE_KERNEL
+        return RunNativeFault(vma, addr, isWrite, engine, autoLock, false);
+#else
         // Do not resolve a protection fault by reinstalling an inaccessible
         // page and reporting success: the guest would retry it indefinitely.
         if (vma.Perms == Protection.None)
@@ -3917,10 +3937,18 @@ public partial class VMAManager
         }
 
         return result;
+#endif
     }
 
     private VmArea? TryExpandGrowDownVma(ulong addr)
     {
+#if FIBER_NATIVE_KERNEL
+        var slot = fk_vm_expand_stack(_vmas.Index, addr, LinuxConstants.MinMmapAddr);
+        if (slot < 0) return null;
+        var area = _vmas[slot];
+        ResetVmAreaAttachmentsForSplit(area);
+        return _lastFaultVma = area;
+#else
         var pageStart = addr & LinuxConstants.PageMask64;
         for (var i = 0; i < _vmas.Count; i++)
         {
@@ -3953,6 +3981,7 @@ public partial class VMAManager
         }
 
         return null;
+#endif
     }
 
     public bool HandleFault(ulong addr, bool isWrite, Engine engine)
