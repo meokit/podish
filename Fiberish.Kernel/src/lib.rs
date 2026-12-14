@@ -30,6 +30,7 @@ mod restore_vfs;
 mod scheduler;
 mod signal;
 mod superblock;
+mod sysv_shm;
 mod task;
 mod timer;
 mod vcpu;

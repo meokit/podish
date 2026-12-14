@@ -56,10 +56,18 @@ public class SysVShmManager
 {
     private readonly List<SysVShmAttach> _attaches = new();
     private readonly MemoryRuntimeContext _memoryContext;
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeSysVShm _native = new();
+#else
     private readonly Dictionary<int, SysVShmSegment> _segmentsByKey = new();
+#endif
     private readonly Dictionary<int, SysVShmSegment> _segmentsByShmid = new();
+#if FIBER_NATIVE_KERNEL
+    internal bool IsCheckpointEmpty => _native.Empty;
+#else
     private int _nextShmid = 1;
     internal bool IsCheckpointEmpty => _nextShmid == 1 && _segmentsByShmid.Count == 0 && _attaches.Count == 0;
+#endif
 
     internal SysVShmManager(MemoryRuntimeContext memoryContext, DeviceNumberManager? deviceNumbers = null)
     {
@@ -80,6 +88,11 @@ public class SysVShmManager
     /// <returns>shmid on success, negative errno on failure</returns>
     public int ShmGet(int key, ulong size, int flags, int uid, int gid, int pid, ulong maxSize = uint.MaxValue)
     {
+#if FIBER_NATIVE_KERNEL
+        var plan = _native.Plan(key, size, flags, uid, gid, maxSize, out var shmid, out var alignedSize);
+        if (plan < 0) return plan;
+        if (plan == 1) return shmid;
+#else
         // Single-container scheduler-thread ownership: SysV SHM metadata is mutated on scheduler thread.
         // Check if key exists (and not IPC_PRIVATE)
         if (key != LinuxConstants.IPC_PRIVATE && _segmentsByKey.TryGetValue(key, out var existing))
@@ -111,6 +124,7 @@ public class SysVShmManager
 
         // Create new segment
         var shmid = _nextShmid++;
+#endif
         SysVShmSegment segment;
         try
         {
@@ -138,9 +152,18 @@ public class SysVShmManager
             return -(int)Errno.ENOMEM;
         }
 
+#if FIBER_NATIVE_KERNEL
+        if (!_native.Commit(segment))
+        {
+            segment.BackingFile.Close();
+            return -(int)Errno.ENOMEM;
+        }
+#endif
         _segmentsByShmid[shmid] = segment;
+#if !FIBER_NATIVE_KERNEL
         if (key != LinuxConstants.IPC_PRIVATE)
             _segmentsByKey[key] = segment;
+#endif
 
         return shmid;
     }
@@ -258,6 +281,10 @@ public class SysVShmManager
                 AddressSpace = vmaManager
             };
             _attaches.Add(attach);
+#if FIBER_NATIVE_KERNEL
+            if (!_native.Attach(vmaManager, attachAddr, shmid))
+                throw new InvalidOperationException("Shared-memory segment disappeared during attachment.");
+#endif
 
             segment.NAttch++;
             segment.ATime = DateTime.UtcNow;
@@ -287,11 +314,20 @@ public class SysVShmManager
         using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine, ownerProcess);
         // Find the attachment by address and address-space ownership.
         // In CLONE_VM-like shared mm, peer processes can detach by address.
+#if FIBER_NATIVE_KERNEL
+        var attachIndex = _native.Find(vmaManager, addr);
+#else
         var attachIndex = _attaches.FindIndex(a => a.BaseAddr == addr && ReferenceEquals(a.AddressSpace, vmaManager));
+#endif
         if (attachIndex < 0)
             return -(int)Errno.EINVAL; // Not attached at this address for this process
 
         var attach = _attaches[attachIndex];
+#if FIBER_NATIVE_KERNEL
+        var detachResult = _native.Detach(attachIndex, out var detachedId);
+        if (detachResult == 0 || detachedId != attach.Shmid)
+            throw new InvalidOperationException("Shared-memory attachment index changed during detach.");
+#endif
         _attaches.RemoveAt(attachIndex);
 
         // Find the segment
@@ -307,7 +343,11 @@ public class SysVShmManager
         segment.Lpid = pid;
 
         // Check if we should delete the segment
+#if FIBER_NATIVE_KERNEL
+        if (detachResult == 2)
+#else
         if (segment.MarkedForDelete && segment.NAttch == 0)
+#endif
             DestroySegment(segment);
 
         return 0;
@@ -344,7 +384,11 @@ public class SysVShmManager
                 // Check write permission and ownership
                 if (uid != 0 && uid != segment.Uid && uid != segment.CUid)
                     return -(int)Errno.EPERM;
-                return ReadShmidDsForSet(segment, buf, engine, ipc64);
+                var result = ReadShmidDsForSet(segment, buf, engine, ipc64);
+#if FIBER_NATIVE_KERNEL
+                if (result == 0) _native.Attributes(segment);
+#endif
+                return result;
 
             case LinuxConstants.IPC_RMID:
                 // Check ownership
@@ -352,6 +396,11 @@ public class SysVShmManager
                     return -(int)Errno.EPERM;
 
                 segment.MarkedForDelete = true;
+#if FIBER_NATIVE_KERNEL
+                var removeResult = _native.MarkRemoved(shmid);
+                segment.Key = LinuxConstants.IPC_PRIVATE;
+                if (removeResult == 2) DestroySegment(segment);
+#else
                 if (segment.Key != LinuxConstants.IPC_PRIVATE)
                 {
                     _segmentsByKey.Remove(segment.Key);
@@ -360,6 +409,7 @@ public class SysVShmManager
 
                 if (segment.NAttch == 0)
                     DestroySegment(segment);
+#endif
 
                 return 0;
 
@@ -393,10 +443,21 @@ public class SysVShmManager
         if (vmaManager.GetSharedRefCount() > 1)
             return;
 
+#if FIBER_NATIVE_KERNEL
+        int i;
+        while ((i = _native.FindLast(vmaManager)) >= 0)
+#else
         for (var i = _attaches.Count - 1; i >= 0; i--)
+#endif
         {
             var attach = _attaches[i];
+#if !FIBER_NATIVE_KERNEL
             if (!ReferenceEquals(attach.AddressSpace, vmaManager)) continue;
+#else
+            var detachResult = _native.Detach(i, out var detachedId);
+            if (detachResult == 0 || detachedId != attach.Shmid)
+                throw new InvalidOperationException("Shared-memory attachment index changed during exit.");
+#endif
 
             _attaches.RemoveAt(i);
 
@@ -409,7 +470,11 @@ public class SysVShmManager
                 segment.DTime = DateTime.UtcNow;
                 segment.Lpid = pid;
 
+#if FIBER_NATIVE_KERNEL
+                if (detachResult == 2)
+#else
                 if (segment.MarkedForDelete && segment.NAttch == 0)
+#endif
                     DestroySegment(segment);
             }
         }
@@ -427,13 +492,20 @@ public class SysVShmManager
     private void DestroySegment(SysVShmSegment segment)
     {
         _segmentsByShmid.Remove(segment.Shmid);
+#if FIBER_NATIVE_KERNEL
+        _native.Destroy(segment.Shmid);
+#else
         if (segment.Key != LinuxConstants.IPC_PRIVATE)
             _segmentsByKey.Remove(segment.Key);
+#endif
         segment.BackingFile.Close();
     }
 
     private bool CheckPermission(SysVShmSegment segment, int uid, int gid, int flags)
     {
+#if FIBER_NATIVE_KERNEL
+        return _native.Permission(segment, uid, gid, flags);
+#else
         // Root has all permissions
         if (uid == 0) return true;
 
@@ -442,24 +514,49 @@ public class SysVShmManager
             : 0;
         int requested = (flags | (flags << 3) | (flags << 6)) & 0x1c0;
         return (requested & ~(segment.Mode << (6 - shift))) == 0;
+#endif
     }
 
     private void DropAttachmentsInRange(VMAManager vmaManager, ulong start, ulong end, ulong taskSize, int lpid)
     {
+#if FIBER_NATIVE_KERNEL
+        int i;
+        while ((i = _native.FindLastOverlapping(vmaManager, start, end, taskSize)) >= 0)
+#else
         for (var i = _attaches.Count - 1; i >= 0; i--)
+#endif
         {
             var attach = _attaches[i];
+#if !FIBER_NATIVE_KERNEL
             if (!ReferenceEquals(attach.AddressSpace, vmaManager)) continue;
-            if (!_segmentsByShmid.TryGetValue(attach.Shmid, out var segment)) continue;
+#endif
+            if (!_segmentsByShmid.TryGetValue(attach.Shmid, out var segment))
+            {
+#if FIBER_NATIVE_KERNEL
+                throw new InvalidOperationException("Shared-memory attachment lost its segment root.");
+#else
+                continue;
+#endif
+            }
+#if !FIBER_NATIVE_KERNEL
             if (!TryComputeRangeEnd(attach.BaseAddr, segment.MappedSize, taskSize, out var attachEnd)) continue;
             if (attach.BaseAddr >= end || attachEnd <= start) continue;
+#else
+            var detachResult = _native.Detach(i, out var detachedId);
+            if (detachResult == 0 || detachedId != attach.Shmid)
+                throw new InvalidOperationException("Shared-memory attachment index changed during range removal.");
+#endif
 
             _attaches.RemoveAt(i);
 
             segment.NAttch--;
             segment.DTime = DateTime.UtcNow;
             segment.Lpid = lpid;
+#if FIBER_NATIVE_KERNEL
+            if (detachResult == 2)
+#else
             if (segment.MarkedForDelete && segment.NAttch == 0)
+#endif
                 DestroySegment(segment);
         }
     }
