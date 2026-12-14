@@ -306,3 +306,52 @@ mod tests {
         assert_eq!(pins.pages.len(), 1);
     }
 }
+
+// mlock prefers private COW slots over file windows. A file window needs
+// its driver's lock operation even when there is also an installed PTE.
+#[no_mangle]
+pub extern "C" fn fk_vm_pin_source(
+    file: i32,
+    private: usize,
+    window: usize,
+    shared: usize,
+    installed: usize,
+) -> i32 {
+    if private != 0 {
+        1
+    } else if file != 0 && window != 0 {
+        2
+    } else if file != 0 && shared != 0 {
+        3
+    } else if installed != 0 {
+        4
+    } else if shared != 0 {
+        3
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_vm_resident(
+    file: i32,
+    private: usize,
+    shared: usize,
+    installed: usize,
+) -> i32 {
+    i32::from(installed != 0 || private != 0 || (file != 0 && shared != 0))
+}
+
+#[cfg(test)]
+mod selection {
+    use super::*;
+    #[test]
+    fn windows_use_driver_locks_and_anonymous_shared_slots_need_a_translation() {
+        assert_eq!(fk_vm_pin_source(1, 1, 2, 3, 4), 1);
+        assert_eq!(fk_vm_pin_source(1, 0, 2, 3, 4), 2);
+        assert_eq!(fk_vm_pin_source(1, 0, 0, 3, 4), 3);
+        assert_eq!(fk_vm_pin_source(0, 0, 0, 3, 4), 4);
+        assert_eq!(fk_vm_resident(0, 0, 3, 0), 0);
+        assert_eq!(fk_vm_resident(1, 0, 3, 0), 1);
+    }
+}

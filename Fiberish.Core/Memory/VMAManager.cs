@@ -4694,6 +4694,7 @@ public partial class VMAManager
         }
     }
 
+#if !FIBER_NATIVE_KERNEL
     private bool IsPageResident(VmArea vma, ulong pageAddr)
     {
         if (PageMapping.TryGet(pageAddr, out _))
@@ -4704,7 +4705,6 @@ public partial class VMAManager
         return vma.IsFileBacked && vma.VmMapping is { } mapping && mapping.PeekPage(pageIndex) != IntPtr.Zero;
     }
 
-#if !FIBER_NATIVE_KERNEL
     private bool EnsureGuestPageLocked(VmArea vma, ulong guestPageAddr, List<ulong>? newlyLockedKeys = null)
     {
         if (!TryResolveLockedPageEntry(vma, guestPageAddr, out var nextEntry))
@@ -4736,7 +4736,6 @@ public partial class VMAManager
         return true;
     }
 
-#endif
     private bool TryResolveLockedPageEntry(VmArea vma, ulong guestPageAddr, out LockedGuestPageEntry entry)
     {
         entry = default;
@@ -4785,7 +4784,6 @@ public partial class VMAManager
         return false;
     }
 
-#if !FIBER_NATIVE_KERNEL
     private void ReleaseHostMappedGuestLocksForInode(MappingBackedInode inode)
     {
         if (_lockedGuestPages.Count == 0)

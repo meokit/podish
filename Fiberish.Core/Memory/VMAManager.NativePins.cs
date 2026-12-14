@@ -102,6 +102,48 @@ public partial class VMAManager
         }
     }
 
+    [DllImport(PinLib)] private static extern int fk_vm_pin_source(int file, nint privatePtr, nint window, nint shared, nint installed);
+    [DllImport(PinLib)] private static extern int fk_vm_resident(int file, nint privatePtr, nint shared, nint installed);
+
+    private bool IsPageResident(VmArea vma, ulong page)
+    {
+        var index = vma.GetPageIndex(page);
+        PageMapping.TryGet(page, out var installed);
+        return fk_vm_resident(vma.IsFileBacked ? 1 : 0, vma.VmAnonVma?.PeekPage(index) ?? 0,
+            vma.IsFileBacked ? vma.VmMapping?.PeekPage(index) ?? 0 : 0, installed) != 0;
+    }
+
+    private bool TryResolveLockedPageEntry(VmArea vma, ulong page, out LockedGuestPageEntry entry)
+    {
+        var index = vma.GetPageIndex(page);
+        var anon = vma.VmAnonVma?.PeekVmPage(index);
+        var shared = vma.VmMapping?.PeekVmPage(index);
+        PageMapping.TryGetBinding(page, out var installed);
+        var inode = vma.IsFileBacked ? ResolveCurrentFileMappingBacking(vma.FileMapping) : null;
+        var window = inode != null && inode.TryGetMappingPageRecord(index, out var record) &&
+                     record.BackingKind == FilePageBackingKind.HostMappedWindow ? record.Ptr : 0;
+        switch (fk_vm_pin_source(vma.IsFileBacked ? 1 : 0, anon?.Ptr ?? 0, window, shared?.Ptr ?? 0, installed?.Ptr ?? 0))
+        {
+            case 1:
+                entry = new(anon!.Value.Ptr, null, 0, false, anon.Value.HostPage);
+                return true;
+            case 2:
+                var host = shared?.Ptr == window ? shared.Value.HostPage :
+                    MemoryContext.HostPages.TryLookup(window, out var resolved) ? resolved : default;
+                entry = new(window, inode, index, true, host);
+                return true;
+            case 3:
+                entry = new(shared!.Value.Ptr, null, 0, false, shared.Value.HostPage);
+                return true;
+            case 4:
+                entry = new(installed!.Value.Ptr, null, 0, false, installed.Value.HostPage);
+                return true;
+            default:
+                entry = default;
+                return false;
+        }
+    }
+
     private bool EnsureGuestPageLocked(VmArea vma, ulong page) => AcquirePin(vma, page) >= 0;
 
     // The slot directory is changed only after the driver has a replacement
