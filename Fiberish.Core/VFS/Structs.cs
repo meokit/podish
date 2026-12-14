@@ -491,7 +491,11 @@ public abstract class SuperBlock
 #endif
     private readonly DeviceNumberManager? _devManager;
 
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeSuperBlock _nativeSuperBlock = new();
+#else
     protected HashSet<Inode> AllInodes = [];
+#endif
 
     protected SuperBlock(DeviceNumberManager? devManager, MemoryRuntimeContext memoryContext)
     {
@@ -515,21 +519,37 @@ public abstract class SuperBlock
     public uint Dev { get; }
 
     // Reference counting for lifecycle management
+#if FIBER_NATIVE_KERNEL
+    public int RefCount { get => _nativeSuperBlock.RefCount; set => _nativeSuperBlock.RefCount = value; }
+#else
     public int RefCount { get; set; }
+#endif
 
     public void Get()
     {
+#if FIBER_NATIVE_KERNEL
+        _nativeSuperBlock.Get();
+#else
         RefCount++;
+#endif
     }
 
     public void Put()
     {
+#if FIBER_NATIVE_KERNEL
+        if (_nativeSuperBlock.Put()) Shutdown();
+#else
         if (--RefCount <= 0) Shutdown();
+#endif
     }
 
     public bool HasActiveInodes()
     {
+#if FIBER_NATIVE_KERNEL
+        lock (Lock) return Inodes.Any(i => i.HasActiveRuntimeRefs);
+#else
         return AllInodes.Any(i => i.HasActiveRuntimeRefs);
+#endif
     }
 
     protected virtual void Shutdown()
@@ -537,11 +557,16 @@ public abstract class SuperBlock
         // Release device number back to the pool
         _devManager?.Free(Dev);
         // Subclasses can override to clean up resources
+#if FIBER_NATIVE_KERNEL
+        lock (Lock)
+        {
+            _nativeSuperBlock.Clear();
+            Inodes.Clear();
+            _nativeDentryLru.Clear();
+        }
+#else
         AllInodes.Clear();
         Inodes.Clear();
-#if FIBER_NATIVE_KERNEL
-        _nativeDentryLru.Clear();
-#else
         _trackedDentries.Clear();
         _dentryLru.Clear();
 #endif
@@ -562,7 +587,11 @@ public abstract class SuperBlock
     {
         lock (Lock)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!_nativeSuperBlock.Track(inode)) return;
+#else
             if (!AllInodes.Add(inode)) return;
+#endif
             Inodes.Add(inode);
         }
     }
@@ -676,7 +705,11 @@ public abstract class SuperBlock
             while (i >= first && !ReferenceEquals(inodes[i], inode)) i--;
             if (i >= first) inodes.RemoveAt(i);
             else inodes.Remove(inode);
+#if FIBER_NATIVE_KERNEL
+            _nativeSuperBlock.Untrack(inode);
+#else
             AllInodes.Remove(inode);
+#endif
         }
     }
 }
@@ -709,9 +742,14 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     private VMAManager[] _mappedAddressSpaces = [];
     private FileLockState? _fileLockState;
     private readonly Lock _leaseGate = new();
+#if FIBER_NATIVE_KERNEL
+    private NativeInodeNotifier? _nativeInodeNotifier;
+    private NativeInodeNotifier InodeNotifier => _nativeInodeNotifier ??= new NativeInodeNotifier();
+#else
     private int _openCount;
     private int _openWriteCount;
     private int _leaseType;
+#endif
     private LinuxFile? _leaseFile;
     private Process? _leaseOwner;
     private List<LinuxFile>? _dnotifyWatchers;
@@ -2100,8 +2138,10 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
     public int TrySetLease(LinuxFile file, Process? process, int leaseType)
     {
+#if !FIBER_NATIVE_KERNEL
         const int F_RDLCK = 0;
         const int F_WRLCK = 1;
+#endif
         const int F_UNLCK = 2;
 
         if (Type != InodeType.File)
@@ -2109,6 +2149,14 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
         lock (_leaseGate)
         {
+#if FIBER_NATIVE_KERNEL
+            var permitted = process == null || process.EUID == 0 || process.FSUID == Uid;
+            var result = InodeNotifier.Lease(file, process, leaseType, permitted, (int)(file.Flags & FileFlags.O_ACCMODE));
+            if (result != 0) return result;
+            _leaseFile = leaseType == F_UNLCK ? null : file;
+            _leaseOwner = leaseType == F_UNLCK ? null : process;
+            return 0;
+#else
             if (leaseType == F_UNLCK)
             {
                 if (_leaseFile != null && !ReferenceEquals(_leaseFile, file))
@@ -2148,6 +2196,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
             _leaseFile = file;
             _leaseOwner = process;
             return 0;
+#endif
         }
     }
 
@@ -2155,12 +2204,16 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     {
         lock (_leaseGate)
         {
+#if FIBER_NATIVE_KERNEL
+            return _nativeInodeNotifier?.GetLease() ?? 2;
+#else
             return _leaseType switch
             {
                 1 => 0, // F_RDLCK
                 2 => 1, // F_WRLCK
                 _ => 2 // F_UNLCK
             };
+#endif
         }
     }
 
@@ -2169,9 +2222,13 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         var accessMode = file.Flags & FileFlags.O_ACCMODE;
         lock (_leaseGate)
         {
+#if FIBER_NATIVE_KERNEL
+            InodeNotifier.Event(0, access: (int)accessMode);
+#else
             _openCount++;
             if (accessMode != FileFlags.O_RDONLY)
                 _openWriteCount++;
+#endif
         }
     }
 
@@ -2183,6 +2240,14 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         var accessMode = file.Flags & FileFlags.O_ACCMODE;
         lock (_leaseGate)
         {
+#if FIBER_NATIVE_KERNEL
+            if (InodeNotifier.Event(1, file, access: (int)accessMode) != 0)
+            {
+                _leaseFile = null;
+                _leaseOwner = null;
+            }
+            _dnotifyWatchers?.Remove(file);
+#else
             if (_openCount > 0) _openCount--;
             if (accessMode != FileFlags.O_RDONLY && _openWriteCount > 0) _openWriteCount--;
             if (_leaseFile != null && ReferenceEquals(_leaseFile, file))
@@ -2193,6 +2258,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
             }
             if (_dnotifyWatchers != null && _dnotifyWatchers.Contains(file))
                 _dnotifyWatchers.Remove(file);
+#endif
         }
     }
 
@@ -2200,12 +2266,20 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     {
         lock (_leaseGate)
         {
+#if FIBER_NATIVE_KERNEL
+            if (_nativeInodeNotifier is { } notifier && notifier.Event(2, owner: ownerProcess) != 0)
+            {
+                _leaseFile = null;
+                _leaseOwner = null;
+            }
+#else
             if (_leaseOwner != null && ReferenceEquals(_leaseOwner, ownerProcess))
             {
                 _leaseType = 0;
                 _leaseFile = null;
                 _leaseOwner = null;
             }
+#endif
         }
     }
 
@@ -2214,8 +2288,12 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         lock (_leaseGate)
         {
             _dnotifyWatchers ??= new List<LinuxFile>();
+#if FIBER_NATIVE_KERNEL
+            if (InodeNotifier.Event(3, file) != 0) _dnotifyWatchers.Add(file);
+#else
             if (!_dnotifyWatchers.Contains(file))
                 _dnotifyWatchers.Add(file);
+#endif
         }
     }
 
@@ -2223,13 +2301,18 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     {
         lock (_leaseGate)
         {
+#if FIBER_NATIVE_KERNEL
+            _nativeInodeNotifier?.Event(4, file);
+#endif
             _dnotifyWatchers?.Remove(file);
         }
     }
 
     public void NotifyDnotifyWatchers(int eventMask)
     {
+#if !FIBER_NATIVE_KERNEL
         const int DnMultishot = unchecked((int)0x80000000);
+#endif
         const int SigIo = (int)Signal.SIGIO;
         List<LinuxFile>? snapshot;
         lock (_leaseGate)
@@ -2242,15 +2325,16 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         foreach (var watcher in snapshot)
         {
             var mask = watcher.DnotifyMask;
-            if ((mask & eventMask) == 0)
-                continue;
-
             var scheduler = watcher.DnotifyScheduler;
             var pid = watcher.DnotifyPid;
-            if (scheduler == null || pid <= 0)
-                continue;
-
+#if FIBER_NATIVE_KERNEL
+            var action = NativeFileNotifier.Dnotify(mask, eventMask, scheduler != null, pid);
+            if (action == 0) continue;
+            var sig = NativeFileNotifier.Signal(watcher.AsyncSignal, SigIo);
+#else
+            if ((mask & eventMask) == 0 || scheduler == null || pid <= 0) continue;
             var sig = watcher.AsyncSignal > 0 ? watcher.AsyncSignal : SigIo;
+#endif
             var info = new SigInfo
             {
                 Signo = sig,
@@ -2259,13 +2343,20 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                 Fd = watcher.DnotifyFd,
                 HasFdPayload = true
             };
-            scheduler.SignalProcessInfo(pid, sig, info);
+            scheduler!.SignalProcessInfo(pid, sig, info);
 
+#if FIBER_NATIVE_KERNEL
+            if ((action & 2) != 0)
+#else
             if ((mask & DnMultishot) == 0)
+#endif
             {
                 lock (_leaseGate)
                 {
                     watcher.DnotifyMask = 0;
+#if FIBER_NATIVE_KERNEL
+                    _nativeInodeNotifier?.Event(4, watcher);
+#endif
                     _dnotifyWatchers.Remove(watcher);
                 }
             }
@@ -4951,6 +5042,9 @@ public class Dentry
 
     public void BindInode(Inode inode, string reason)
     {
+#if FIBER_NATIVE_KERNEL
+        using var cacheScope = SuperBlock.Lock.EnterScope();
+#endif
         if (Inode != null) throw new InvalidOperationException("Dentry already bound");
         if (!ReferenceEquals(inode.SuperBlock, SuperBlock))
         {
@@ -4961,31 +5055,76 @@ public class Dentry
 
         EnsureTrackedBySuperBlock("Dentry.BindInode");
         SuperBlock.EnsureInodeTracked(inode);
-        Inode = inode;
 #if FIBER_NATIVE_KERNEL
-        _nativeState.Positive = true;
+        var token = NativeDentryBinding.Begin(_nativeState, true);
+        if (token == 0) throw new InvalidOperationException("Dentry binding transition conflicted.");
+        var attached = false;
+        var retained = false;
+        try
+        {
+            Inode = inode;
+            inode.AttachAliasDentry(this, reason);
+            attached = true;
+            inode.AcquireRef(InodeRefKind.KernelInternal, reason);
+            retained = true;
+            if (!NativeDentryBinding.Finish(_nativeState, token, true))
+                throw new InvalidOperationException("Dentry binding transition was lost.");
+        }
+        catch
+        {
+            if (attached) inode.DetachAliasDentry(this, reason);
+            Inode = null;
+            NativeDentryBinding.Finish(_nativeState, token, false);
+            if (retained) inode.ReleaseRef(InodeRefKind.KernelInternal, reason);
+            throw;
+        }
 #else
+        Inode = inode;
         IsNegative = false;
-#endif
         Inode.AttachAliasDentry(this, reason);
         Inode.AcquireRef(InodeRefKind.KernelInternal, reason);
+#endif
         VfsDebugTrace.AssertDentryMembership(this, reason);
     }
 
     public bool UnbindInode(string reason)
     {
+#if FIBER_NATIVE_KERNEL
+        Inode? inode;
+        var detached = false;
+        using (SuperBlock.Lock.EnterScope())
+        {
+            inode = Inode;
+            if (inode == null) return false;
+            var token = NativeDentryBinding.Begin(_nativeState, false);
+            if (token == 0) return false;
+            try
+            {
+                detached = inode.DetachAliasDentry(this, reason);
+                Inode = null;
+                if (!NativeDentryBinding.Finish(_nativeState, token, true))
+                    throw new InvalidOperationException("Dentry unbinding transition was lost.");
+            }
+            catch
+            {
+                if (Inode == null) Inode = inode;
+                NativeDentryBinding.Finish(_nativeState, token, false);
+                if (detached) inode.AttachAliasDentry(this, reason);
+                throw;
+            }
+        }
+        if (detached) inode.ReleaseRef(InodeRefKind.KernelInternal, reason);
+        return detached;
+#else
         var inode = Inode;
         if (inode == null) return false;
         var detached = inode.DetachAliasDentry(this, reason);
         Inode = null;
-#if FIBER_NATIVE_KERNEL
-        _nativeState.Positive = false;
-#else
         IsNegative = true;
-#endif
         if (detached)
             inode.ReleaseRef(InodeRefKind.KernelInternal, reason);
         return detached;
+#endif
     }
 
     internal void EnsureTrackedBySuperBlock(string reason, string? phase = null)
@@ -5464,12 +5603,17 @@ public class LinuxFile : IDisposable
     public ReferenceKind Kind { get; }
     internal void NotifyAsyncReadable(KernelScheduler scheduler)
     {
+#if FIBER_NATIVE_KERNEL
+        if (!NativeFileNotifier.Async((int)Flags, AsyncOwnerId)) return;
+        var signal = NativeFileNotifier.Signal(AsyncSignal, (int)Signal.SIGIO);
+#else
         const FileFlags asyncFlag = (FileFlags)0x2000;
         if ((Flags & asyncFlag) == 0 || (Flags & FileFlags.O_ACCMODE) == FileFlags.O_WRONLY ||
             AsyncOwnerId <= 0)
             return;
 
         var signal = AsyncSignal > 0 ? AsyncSignal : (int)Signal.SIGIO;
+#endif
         var info = new SigInfo { Signo = signal, Code = -4 /* SI_ASYNCIO */, Pid = 0, Uid = 0 };
         switch (AsyncOwnerType)
         {
@@ -5487,12 +5631,23 @@ public class LinuxFile : IDisposable
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    private NativeFileNotifier? _nativeFileNotifier;
+    private NativeFileNotifier FileNotifier => LazyInitializer.EnsureInitialized(ref _nativeFileNotifier, static () => new NativeFileNotifier());
+    public int AsyncOwnerType { get => _nativeFileNotifier?.Get(0) ?? 0; set => FileNotifier.Set(0, value); }
+    public int AsyncOwnerId { get => _nativeFileNotifier?.Get(1) ?? 0; set => FileNotifier.Set(1, value); }
+    public int AsyncSignal { get => _nativeFileNotifier?.Get(2) ?? 0; set => FileNotifier.Set(2, value); }
+    public int DnotifyMask { get => _nativeFileNotifier?.Get(3) ?? 0; set => FileNotifier.Set(3, value); }
+    public int DnotifyFd { get => _nativeFileNotifier?.Get(4) ?? -1; set => FileNotifier.Set(4, value); }
+    public int DnotifyPid { get => _nativeFileNotifier?.Get(5) ?? 0; set => FileNotifier.Set(5, value); }
+#else
     public int AsyncOwnerType { get; set; }
     public int AsyncOwnerId { get; set; }
     public int AsyncSignal { get; set; }
     public int DnotifyMask { get; set; }
     public int DnotifyFd { get; set; } = -1;
     public int DnotifyPid { get; set; }
+#endif
     public KernelScheduler? DnotifyScheduler { get; set; }
     internal CloseNotificationBarrier? CloseBarrier { get; set; }
 
@@ -5506,10 +5661,14 @@ public class LinuxFile : IDisposable
         private readonly Dentry _dentry;
         private readonly Inode? _inode;
         private readonly bool _writable;
+#if FIBER_NATIVE_KERNEL
+        private readonly NativeNotificationBarrier _nativeBarrier = new();
+#else
         private readonly object _gate = new();
         private int _mappings;
         private bool _fileClosed;
         private bool _emitted;
+#endif
 
         public CloseNotificationBarrier(Dentry dentry, Inode? inode, bool writable)
         {
@@ -5520,12 +5679,19 @@ public class LinuxFile : IDisposable
 
         public void AddMapping()
         {
+#if FIBER_NATIVE_KERNEL
+            _nativeBarrier.Event(0);
+#else
             lock (_gate)
                 _mappings++;
+#endif
         }
 
         public void OnFileClosed()
         {
+#if FIBER_NATIVE_KERNEL
+            var emit = _nativeBarrier.Event(1);
+#else
             bool emit;
             lock (_gate)
             {
@@ -5533,12 +5699,16 @@ public class LinuxFile : IDisposable
                 emit = _mappings == 0 && !_emitted;
                 if (emit) _emitted = true;
             }
+#endif
 
             if (emit) Raise();
         }
 
         public void OnMappingReleased()
         {
+#if FIBER_NATIVE_KERNEL
+            var emit = _nativeBarrier.Event(2);
+#else
             bool emit;
             lock (_gate)
             {
@@ -5546,6 +5716,7 @@ public class LinuxFile : IDisposable
                 emit = _fileClosed && _mappings == 0 && !_emitted;
                 if (emit) _emitted = true;
             }
+#endif
 
             if (emit) Raise();
         }

@@ -182,6 +182,9 @@ struct DentryFields {
     hashed: bool,
     renaming: bool,
     positive: bool,
+    binding_token: u64,
+    binding_next: u64,
+    binding_before: bool,
 }
 pub struct DentryState {
     id: i64,
@@ -223,6 +226,33 @@ pub extern "C" fn fk_dentry_positive(state: &DentryState) -> i32 {
 #[no_mangle]
 pub extern "C" fn fk_dentry_set_positive(state: &DentryState, positive: i32) {
     state.fields.lock().unwrap().positive = positive != 0;
+}
+// Stage positive/negative ownership while the host superblock gate excludes
+// competing cache mutations. The token allows rollback if host attachment fails.
+#[no_mangle]
+pub extern "C" fn fk_dentry_binding_begin(state: &DentryState, positive: i32) -> u64 {
+    let mut fields = state.fields.lock().unwrap();
+    let target = positive != 0;
+    if fields.binding_token != 0 || fields.positive == target {
+        return 0;
+    }
+    fields.binding_next = fields.binding_next.wrapping_add(1).max(1);
+    fields.binding_token = fields.binding_next;
+    fields.binding_before = fields.positive;
+    fields.positive = target;
+    fields.binding_token
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_binding_finish(state: &DentryState, token: u64, commit: i32) -> i32 {
+    let mut fields = state.fields.lock().unwrap();
+    if token == 0 || fields.binding_token != token {
+        return 0;
+    }
+    if commit == 0 {
+        fields.positive = fields.binding_before;
+    }
+    fields.binding_token = 0;
+    1
 }
 // Evaluate eviction eligibility using native ref/pin state plus host topology.
 #[no_mangle]
@@ -300,6 +330,26 @@ pub extern "C" fn fk_dentry_renaming(state: &DentryState) -> i32 {
 #[cfg(test)]
 mod dentry_state_tests {
     use super::*;
+    #[test]
+    fn binding_tokens_reject_conflicts_and_roll_back() {
+        let state = DentryState {
+            id: 1,
+            fields: Mutex::new(DentryFields::default()),
+        };
+        let token = fk_dentry_binding_begin(&state, 1);
+        assert_ne!(token, 0);
+        assert_eq!(fk_dentry_binding_begin(&state, 0), 0);
+        assert_eq!(fk_dentry_binding_finish(&state, token + 1, 1), 0);
+        assert_eq!(fk_dentry_binding_finish(&state, token, 0), 1);
+        assert_eq!(fk_dentry_positive(&state), 0);
+        let token = fk_dentry_binding_begin(&state, 1);
+        assert_eq!(fk_dentry_binding_finish(&state, token, 1), 1);
+        assert_eq!(fk_dentry_positive(&state), 1);
+        let token = fk_dentry_binding_begin(&state, 0);
+        assert_eq!(fk_dentry_binding_finish(&state, token, 1), 1);
+        assert_eq!(fk_dentry_positive(&state), 0);
+    }
+
     #[test]
     fn pins_guard_hash_and_refs_reject_underflow() {
         let state = DentryState {
