@@ -389,6 +389,42 @@ public class CrossMountBehaviorTests
 
 #if FIBER_NATIVE_KERNEL
     [Fact]
+    public async Task CreateFollowsDanglingLinkChainWithOneSharedLinkBudget()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x10000);
+        for (var i = 0; i < 40; i++)
+            env.CreateSymlink($"/short{i}", i == 39 ? "/created" : $"/short{i + 1}");
+        env.WriteCString(0x10000, "/short0");
+        var fd = await env.Call("SysOpen", 0x10000, (uint)(FileFlags.O_CREAT | FileFlags.O_RDWR), 0x180);
+        Assert.True(fd >= 0);
+        Assert.Equal(0, await env.Call("SysClose", (uint)fd));
+        Assert.True(env.SyscallManager.PathWalkWithFlags("/created", LookupFlags.None).IsValid);
+
+        for (var i = 0; i < 41; i++)
+            env.CreateSymlink($"/long{i}", i == 40 ? "/not-created" : $"/long{i + 1}");
+        env.WriteCString(0x10000, "/long0");
+        Assert.Equal(-(int)Errno.ELOOP,
+            await env.Call("SysOpen", 0x10000, (uint)(FileFlags.O_CREAT | FileFlags.O_RDWR), 0x180));
+        Assert.False(env.SyscallManager.PathWalkWithFlags("/not-created", LookupFlags.None).IsValid);
+    }
+
+    [Fact]
+    public async Task CreateThroughDanglingIntermediateDoesNotCreateTheIntermediate()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x10000);
+        env.CreateSymlink("/link-missing", "/missing-dir");
+        env.WriteCString(0x10000, "/link-missing/child");
+        Assert.Equal(-(int)Errno.ENOENT,
+            await env.Call("SysOpen", 0x10000, (uint)(FileFlags.O_CREAT | FileFlags.O_RDWR), 0x180));
+        Assert.False(env.SyscallManager.PathWalkWithFlags("/missing-dir", LookupFlags.None).IsValid);
+        env.WriteCString(0x10000, "/link-missing");
+        Assert.Equal(-(int)Errno.EEXIST,
+            await env.Call("SysOpen", 0x10000, (uint)(FileFlags.O_CREAT | FileFlags.O_EXCL | FileFlags.O_RDWR), 0x180));
+    }
+
+    [Fact]
     public async Task OpenAt2ResolveConstraintsApplyToExistingAndCreatePaths()
     {
         using var env = new TestEnv();

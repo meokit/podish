@@ -7,12 +7,13 @@ namespace Fiberish.Syscalls;
 
 internal sealed class NativePathParts : SafeHandleZeroOrMinusOneIsInvalid
 {
+    internal const LookupFlags OpenCreate = (LookupFlags)(1 << 13);
     internal enum Entry : uint { Walk, LastComponent, MiddleComponent, DotDot, Link, ForceLink }
     internal enum Action
     {
         Done, Dot, BeginUp, CrossUp, Parent, Stay, Refresh, Directory, Search, SaveName,
         Cached, Revalidate, Evict, Lookup, Cache, Mount, CrossDown, Inspect, Accept, AcceptLast,
-        Magic, ReadLink, Finish, RefreshFinal, CheckFinal
+        Magic, ReadLink, Finish, RefreshFinal, CheckFinal, Missing = 26
     }
 
     internal unsafe NativePathParts(ReadOnlySpan<byte> bytes, in NameDataState nd, Entry entry) : base(true)

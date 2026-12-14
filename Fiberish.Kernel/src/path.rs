@@ -16,6 +16,8 @@ const PARENT: u32 = 1 << 8;
 const NO_XDEV: u32 = 1 << 10;
 const NO_MAGIC: u32 = 1 << 11;
 const NO_SYMLINKS: u32 = 1 << 12;
+// Open-create needs the final missing name after following all symlink frames.
+const OPEN_CREATE: u32 = 1 << 13;
 const MAX_LINKS: u32 = 40;
 const PATH_MAX: usize = 4096;
 const NAME_MAX: usize = 255;
@@ -127,6 +129,7 @@ enum Action {
     RefreshFinal,
     CheckFinal,
     Next,
+    Missing,
 }
 use Action::*;
 
@@ -234,6 +237,16 @@ impl PathWalk {
         let f = self.frames.last().unwrap();
         let flags = f.flags;
         if reply < 0 {
+            if self.state == Lookup
+                && reply == ENOENT
+                && self.last
+                && flags & OPEN_CREATE != 0
+                && self.frames[..self.frames.len() - 1]
+                    .iter()
+                    .all(|frame| frame.pos >= frame.end)
+            {
+                return Ok(Missing);
+            }
             if self.state == Lookup && reply == ENOENT && self.last && flags & CREATE != 0 {
                 return Ok(SaveName);
             }
@@ -241,7 +254,7 @@ impl PathWalk {
         }
         Ok(match self.state {
             Done => Done,
-            Next | Dot | Parent | Stay | SaveName | Accept | AcceptLast => self.next(),
+            Next | Dot | Parent | Stay | SaveName | Missing | Accept | AcceptLast => self.next(),
             BeginUp | CrossUp => match reply {
                 1 => Stay, // process root, including a root reached through a mount
                 2 if flags & NO_XDEV != 0 => return Err(EXDEV),
@@ -373,7 +386,7 @@ pub extern "C" fn fk_path_step(walk: &mut PathWalk, reply: i32, out: &mut Step) 
     let f = walk.frames.last().unwrap();
     let name = if matches!(
         action,
-        Cached | Revalidate | Evict | Lookup | SaveName | AcceptLast
+        Cached | Revalidate | Evict | Lookup | SaveName | Missing | AcceptLast
     ) {
         &f.bytes[walk.name_start..f.pos]
     } else {
@@ -470,5 +483,25 @@ mod tests {
         assert_eq!(walk.push(b"loop"), Err(ELOOP));
         walk.frames.pop();
         assert_eq!(walk.push(b"loop"), Err(ELOOP));
+    }
+
+    #[test]
+    fn open_create_only_accepts_missing_terminal_target() {
+        let mut terminal = PathWalk::new(b"link", 0, FOLLOW | OPEN_CREATE, 0, 0, 0);
+        terminal.frames[0].pos = terminal.frames[0].end;
+        terminal.last = true;
+        assert_eq!(terminal.push(b"\xff"), Ok(false));
+        terminal.last = true;
+        terminal.state = Lookup;
+        assert_eq!(terminal.advance(ENOENT), Ok(Missing));
+        assert_eq!(terminal.advance(-13), Err(-13));
+
+        let mut intermediate = PathWalk::new(b"link/child", 0, FOLLOW | OPEN_CREATE, 0, 0, 0);
+        intermediate.frames[0].pos = 4;
+        intermediate.last = false;
+        assert_eq!(intermediate.push(b"missing"), Ok(false));
+        intermediate.last = true;
+        intermediate.state = Lookup;
+        assert_eq!(intermediate.advance(ENOENT), Err(ENOENT));
     }
 }

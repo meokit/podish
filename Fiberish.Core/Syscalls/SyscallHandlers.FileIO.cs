@@ -503,6 +503,16 @@ public partial class SyscallManager
         var task = sm.CurrentTask;
 
         var lookupFlags = (noFollow ? LookupFlags.NoFollow : LookupFlags.FollowSymlink) | extraLookup;
+#if FIBER_NATIVE_KERNEL
+        if (wantCreate)
+        {
+            // The native walk preserves its link budget across dangling final links
+            // and returns the actual parent/name for creation.
+            lookupFlags |= NativePathParts.OpenCreate;
+            if (wantExcl && (pathLength == 0 || pathBytes[pathLength - 1] != (byte)'/'))
+                lookupFlags = (lookupFlags & ~LookupFlags.FollowSymlink) | LookupFlags.NoFollow;
+        }
+#endif
         var lookupData =
             sm.PathWalker.PathWalkState(pathBytes, pathLength, startLoc.IsValid ? startLoc : null, lookupFlags);
         if (lookupData.HasError && lookupData.ErrorCode != -(int)Errno.ENOENT)
@@ -510,7 +520,11 @@ public partial class SyscallManager
 
         Dentry? dentry;
         Mount? mount;
-        if (lookupData.HasError)
+        if (lookupData.HasError
+#if FIBER_NATIVE_KERNEL
+            || lookupData.MissingFinal
+#endif
+           )
         {
             dentry = null;
             mount = null;
@@ -524,6 +538,7 @@ public partial class SyscallManager
 #if FIBER_NATIVE_KERNEL
         var targetError = NativeNameiPolicy.OpenTarget(flags, dentry != null, dentry?.Inode?.Type ?? InodeType.Unknown);
         if (targetError != 0) return targetError;
+        if (wantCreate && lookupData.HasError) return lookupData.ErrorCode;
 #endif
         if ((flags & O_TMPFILE_MASK) != 0)
         {
@@ -560,6 +575,22 @@ public partial class SyscallManager
         {
             if (wantCreate)
             {
+#if FIBER_NATIVE_KERNEL
+                var parentLoc = lookupData.Path;
+                var name = lookupData.LastName ?? FsName.Empty;
+                if (!lookupData.MissingFinal || !parentLoc.IsValid || name.IsEmpty)
+                    return -(int)Errno.ENOENT;
+                if (parentLoc.Dentry?.Inode?.Type != InodeType.Directory)
+                    return -(int)Errno.ENOTDIR;
+                if (task != null)
+                {
+                    if (parentLoc.Dentry.Inode is HostInode hostInode)
+                        hostInode.RefreshProjectedMetadata(task.Process.EUID, task.Process.EGID);
+                    var accessRc = DacPolicy.CheckPathAccess(task.Process, parentLoc.Dentry.Inode,
+                        AccessMode.MayWrite | AccessMode.MayExec, true);
+                    if (accessRc != 0) return accessRc;
+                }
+#else
                 var noFollowData =
                     sm.PathWalker.PathWalkState(pathBytes, pathLength, startLoc.IsValid ? startLoc : null,
                         LookupFlags.NoFollow | extraLookup);
@@ -621,6 +652,7 @@ public partial class SyscallManager
                     sm.PathWalker.PathWalkForCreate(pathBytes, pathLength, startLoc.IsValid ? startLoc : null, extraLookup);
                 if (createErr != 0)
                     return createErr;
+#endif
 
                 var parentDentry = parentLoc.Dentry;
                 var parentMount = parentLoc.Mount;

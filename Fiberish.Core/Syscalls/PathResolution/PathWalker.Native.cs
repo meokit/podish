@@ -107,6 +107,11 @@ public partial class PathWalker
                         nd.LastName = FsName.FromBytes(part.Name);
                         nd.LastType = LastType.Normal;
                         break;
+                    case Effect.Missing:
+                        nd.LastName = FsName.FromBytes(part.Name);
+                        nd.LastType = LastType.Normal;
+                        nd.MissingFinal = true;
+                        break;
                     case Effect.Cached:
                         mount = nd.Mount;
                         if (current!.TryGetCachedChild(part.Name, out next)) reply = 1;

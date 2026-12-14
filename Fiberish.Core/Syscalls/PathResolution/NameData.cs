@@ -213,6 +213,9 @@ internal struct NameDataState(PathLocation start, LookupFlags flags)
     public int PathLength;
     public int PathPosition;
     public int ErrorCode;
+#if FIBER_NATIVE_KERNEL
+    public bool MissingFinal;
+#endif
 
     public readonly bool HasError => ErrorCode != 0;
     public readonly Dentry? Dentry => Path.Dentry;
@@ -246,6 +249,9 @@ internal struct NameDataState(PathLocation start, LookupFlags flags)
         PathLength = 0;
         PathPosition = 0;
         ErrorCode = 0;
+#if FIBER_NATIVE_KERNEL
+        MissingFinal = false;
+#endif
 #if FIBER_AARCH64_SMP
         NeedsOwner = false;
 #endif
