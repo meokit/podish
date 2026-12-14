@@ -104,7 +104,12 @@ public partial class SyscallManager
     private static async ValueTask<int> DoSelect(SyscallManager sm, Engine engine, int n, ulong inp, ulong outp,
         ulong exp, uint tvp)
     {
+#if FIBER_NATIVE_KERNEL
+        var countError = NativeFdPolicy.SelectCount(n);
+        if (countError != 0) return countError;
+#else
         if (n < 0 || n > 1024) return -(int)Errno.EINVAL;
+#endif
 
         long timeoutMs = -1;
         if (tvp != 0)
@@ -121,7 +126,12 @@ public partial class SyscallManager
     private static async ValueTask<int> DoSelectWithTimeout(SyscallManager sm, Engine engine, int n, ulong inp,
         ulong outp, ulong exp, long timeoutMs)
     {
+#if FIBER_NATIVE_KERNEL
+        var countError = NativeFdPolicy.SelectCount(n);
+        if (countError != 0) return countError;
+#else
         if (n < 0 || n > 1024) return -(int)Errno.EINVAL;
+#endif
 
         // 1. Scan
         var ready = ScanSelect(sm, engine, n, inp, outp, exp, engine.Owner as FiberTask, out var resIn,
@@ -179,11 +189,20 @@ public partial class SyscallManager
         var task = engine.Owner as FiberTask;
         var maxNfds = task != null && task.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var limit)
             ? limit.Soft : 1024UL;
+#if FIBER_NATIVE_KERNEL
+        var countError = NativeFdPolicy.PollCount(nfds, maxNfds);
+        if (countError != 0) return new ValueTask<int>(countError);
+#else
         if (nfds > maxNfds) return new ValueTask<int>(-(int)Errno.EINVAL);
+#endif
         if (nfds != 0 && !engine.IsUserRange(fdsAddr, (ulong)nfds * (uint)Marshal.SizeOf<Pollfd>()))
             return new ValueTask<int>(-(int)Errno.EFAULT);
         var ready = ScanPoll(sm, engine, fdsAddr, nfds, task);
+#if FIBER_NATIVE_KERNEL
+        if (!NativeFdPolicy.Wait(ready, timeoutMs)) return new ValueTask<int>(ready);
+#else
         if (ready > 0 || timeoutMs == 0) return new ValueTask<int>(ready);
+#endif
         if (task == null) return new ValueTask<int>(-(int)Errno.EPERM);
         if (maskContext != null) maskContext.HandledByWait = true;
         if (nfds <= 65536)
@@ -288,6 +307,10 @@ public partial class SyscallManager
 
     private static bool TryConvertTimespecToTimeoutMs(long sec, long nsec, out int timeoutMs, out int err)
     {
+#if FIBER_NATIVE_KERNEL
+        err = NativeFdPolicy.Timeout(sec, nsec, out timeoutMs);
+        return err == 0;
+#else
         timeoutMs = -1;
         err = 0;
         if (sec < 0 || nsec < 0 || nsec >= NSEC_PER_SEC)
@@ -313,6 +336,7 @@ public partial class SyscallManager
         var totalMs = msFromSec + msFromNsec;
         timeoutMs = totalMs >= int.MaxValue ? int.MaxValue : (int)totalMs;
         return true;
+#endif
     }
 
     private static int SelectIntCount(Engine engine, int fdCount)
@@ -361,10 +385,15 @@ public partial class SyscallManager
 
             if (!fds.TryGetValue(i, out var file)) return -(int)Errno.EBADF;
 
+#if FIBER_NATIVE_KERNEL
+            var requested = (checkRead ? 1u : 0u) | (checkWrite ? 2u : 0u) | (checkEx ? 4u : 0u);
+            var pollEvents = NativeFdPolicy.Interest(requested);
+#else
             short pollEvents = 0;
             if (checkRead) pollEvents |= PollEvents.POLLIN;
             if (checkWrite) pollEvents |= PollEvents.POLLOUT;
             if (checkEx) pollEvents |= PollEvents.POLLPRI;
+#endif
 
             var revents = file.IoInode switch
             {
@@ -373,6 +402,12 @@ public partial class SyscallManager
                 _ => file.IoInode!.Poll(file, pollEvents)
             };
 
+#if FIBER_NATIVE_KERNEL
+            var selected = NativeFdPolicy.Select(requested, revents);
+            if ((selected & 1) != 0) { resIn[wordIndex] |= mask; ready++; }
+            if ((selected & 2) != 0) { resOut[wordIndex] |= mask; ready++; }
+            if ((selected & 4) != 0) { resEx[wordIndex] |= mask; ready++; }
+#else
             if ((revents & (PollEvents.POLLIN | PollEvents.POLLHUP | PollEvents.POLLERR)) != 0 && checkRead)
             {
                 resIn[wordIndex] |= mask;
@@ -390,6 +425,7 @@ public partial class SyscallManager
                 resEx[wordIndex] |= mask;
                 ready++;
             }
+#endif
         }
 
         return ready;
@@ -431,7 +467,11 @@ public partial class SyscallManager
                         ITaskPollSource taskPollSource when task != null => taskPollSource.Poll(file, task, pfd.Events),
                         _ => file.IoInode!.Poll(file, pfd.Events)
                     };
+#if FIBER_NATIVE_KERNEL
+                    revents = NativeFdPolicy.Poll(pfd.Fd, true, pfd.Events, revents);
+#else
                     revents &= (short)(pfd.Events | PollEvents.POLLERR | PollEvents.POLLHUP | PollEvents.POLLNVAL);
+#endif
                     Logger.LogTraceDeferred("[ScanPoll] FD={Fd} Events={Events} Revents={Revents} Type={Type}", $"{pfd.Fd}{pfd.Events}{revents}{file.OpenedInode!.GetType().Name}");
 
                     if (revents != 0)
@@ -443,7 +483,11 @@ public partial class SyscallManager
                 else
                 {
                     Logger.LogTraceDeferred("[ScanPoll] FD={Fd} (INVALID)", $"{pfd.Fd}");
+#if FIBER_NATIVE_KERNEL
+                    pfd.Revents = NativeFdPolicy.Poll(pfd.Fd, false, pfd.Events, 0);
+#else
                     pfd.Revents = PollEvents.POLLNVAL;
+#endif
                     readyCount++;
                 }
             }

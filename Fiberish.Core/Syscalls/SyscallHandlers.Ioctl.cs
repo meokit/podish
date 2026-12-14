@@ -183,8 +183,13 @@ public partial class SyscallManager
         const uint F_ADD_SEALS = 1033;
         const uint F_GET_SEALS = 1034;
 
+#if FIBER_NATIVE_KERNEL
+        var commandError = NativeFdPolicy.FcntlAccess(file.IsPathOnly, cmd);
+        if (commandError != 0) return commandError;
+#else
         if (file.IsPathOnly && cmd is not (F_DUPFD or F_DUPFD_CLOEXEC or F_GETFD or F_SETFD or F_GETFL))
             return -(int)Errno.EBADF;
+#endif
 
         const uint FD_CLOEXEC = 1;
         switch (cmd)
@@ -309,8 +314,13 @@ public partial class SyscallManager
 
         static int SetSig(LinuxFile file, int sig)
         {
+#if FIBER_NATIVE_KERNEL
+            var signalError = NativeFdPolicy.Signal(sig);
+            if (signalError != 0) return signalError;
+#else
             if (sig < 0 || sig > 64)
                 return -(int)Errno.EINVAL;
+#endif
             file.AsyncSignal = sig;
             return 0;
         }
@@ -324,8 +334,13 @@ public partial class SyscallManager
 
             var type = BinaryPrimitives.ReadInt32LittleEndian(buf.Slice(0, 4));
             var pid = BinaryPrimitives.ReadInt32LittleEndian(buf.Slice(4, 4));
+#if FIBER_NATIVE_KERNEL
+            var ownerError = NativeFdPolicy.Owner(type, pid);
+            if (ownerError != 0) return ownerError;
+#else
             if (type is < 0 or > 2 || pid < 0)
                 return -(int)Errno.EINVAL;
+#endif
 
             file.AsyncOwnerType = type;
             file.AsyncOwnerId = pid;
@@ -377,6 +392,11 @@ public partial class SyscallManager
                 lPid = BinaryPrimitives.ReadInt32LittleEndian(raw.Slice(12, 4));
             }
 
+#if FIBER_NATIVE_KERNEL
+            var rangeError = NativeFdPolicy.LockRange(lType, lWhence, lStart, lLen, lPid, isGet, isOfd, is64,
+                targetFile.Position, targetFile.OpenedInode.Size, out var rangeStart, out var rangeEnd);
+            if (rangeError != 0) return rangeError;
+#else
             if (lType is < FileLockState.F_RDLCK or > FileLockState.F_UNLCK)
                 return -(int)Errno.EINVAL;
             if (isGet && lType == FileLockState.F_UNLCK)
@@ -447,6 +467,7 @@ public partial class SyscallManager
             if (!is64 && (rangeStart > int.MaxValue || (rangeEnd != long.MaxValue && rangeEnd > int.MaxValue)))
                 return -(int)Errno.EOVERFLOW;
 
+#endif
             var task = eng.Owner as FiberTask;
             var process = task?.Process ?? CurrentProcess;
             object ownerKey = isOfd ? targetFile : (object?)process ?? targetFile;
@@ -483,11 +504,16 @@ public partial class SyscallManager
                 return eng.CopyToUser(lockArg, raw) ? 0 : -(int)Errno.EFAULT;
             }
 
+#if FIBER_NATIVE_KERNEL
+            var lockAccessError = NativeFdPolicy.LockAccess(lType, (uint)targetFile.Flags);
+            if (lockAccessError != 0) return lockAccessError;
+#else
             var accessMode = targetFile.Flags & FileFlags.O_ACCMODE;
             if (lType == FileLockState.F_RDLCK && accessMode == FileFlags.O_WRONLY)
                 return -(int)Errno.EBADF;
             if (lType == FileLockState.F_WRLCK && accessMode == FileFlags.O_RDONLY)
                 return -(int)Errno.EBADF;
+#endif
 
             return await lockState.SetLockAsync(ownerKey, ownerPid, lType, rangeStart, rangeEnd, isBlocking, task);
         }
@@ -510,14 +536,22 @@ public partial class SyscallManager
 
     private static int GetStatusFlags(LinuxFile file, bool aarch64)
     {
+#if FIBER_NATIVE_KERNEL
+        return (int)NativeFdPolicy.GetStatus((uint)file.Flags, aarch64);
+#else
         var flags = (uint)(file.Flags & ~FileFlags.O_CLOEXEC);
         return (int)(aarch64 ? TranslateAArch64OpenFlags(flags) : flags);
+#endif
     }
 
     private static void UpdateStatusFlags(LinuxFile file, uint arg, bool aarch64)
     {
+#if FIBER_NATIVE_KERNEL
+        file.Flags = (FileFlags)NativeFdPolicy.SetStatus((uint)file.Flags, arg, aarch64);
+#else
         const FileFlags settableMask = FileFlags.O_APPEND | FileFlags.O_NONBLOCK | (FileFlags)0x2000; // O_ASYNC
         var flags = aarch64 ? TranslateAArch64OpenFlags(arg) : arg;
         file.Flags = (file.Flags & ~settableMask) | ((FileFlags)flags & settableMask);
+#endif
     }
 }

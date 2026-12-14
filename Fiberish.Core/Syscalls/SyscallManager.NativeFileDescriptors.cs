@@ -28,7 +28,6 @@ public partial class SyscallManager
         private readonly Lock _gate = new();
         private readonly TableHandle _table;
         private Root[] _roots;
-        private int _refCount = 1;
 
         public SharedFdTable() : this(new TableHandle(fk_fd_new()), []) { }
 
@@ -40,16 +39,16 @@ public partial class SyscallManager
         }
 
         public IReadOnlyDictionary<int, LinuxFile> Fds { get; }
-        public bool IsShared => Volatile.Read(ref _refCount) > 1;
-        public int CheckpointReferenceCount => Volatile.Read(ref _refCount);
+        public bool IsShared => fk_fd_refs(_table) > 1;
+        public int CheckpointReferenceCount => fk_fd_refs(_table);
 
         public SharedFdTable AddRef()
         {
-            Interlocked.Increment(ref _refCount);
+            fk_fd_ref(_table, 1);
             return this;
         }
 
-        public bool ReleaseRef() => Interlocked.Decrement(ref _refCount) == 0;
+        public bool ReleaseRef() => fk_fd_ref(_table, -1) == 0;
 
         public SharedFdTable Copy()
         {
@@ -350,6 +349,8 @@ internal static unsafe class NativeDescriptors
     [DllImport(Lib)] internal static extern nint fk_fd_new();
     [DllImport(Lib)] private static extern void fk_fd_drop(nint table);
     [DllImport(Lib)] internal static extern nint fk_fd_fork(TableHandle table);
+    [DllImport(Lib)] internal static extern int fk_fd_refs(TableHandle table);
+    [DllImport(Lib)] internal static extern int fk_fd_ref(TableHandle table, int delta);
     [DllImport(Lib)] internal static extern int fk_fd_count(TableHandle table);
     [DllImport(Lib)] internal static extern int fk_fd_has_cloexec(TableHandle table);
     [DllImport(Lib)] internal static extern int fk_fd_lookup(TableHandle table, int fd);

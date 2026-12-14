@@ -192,9 +192,123 @@ pub extern "C" fn fk_lock_flock(p: &mut Domain, owner: u64, op: i32) -> i32 {
     }
 }
 
+// Decode/normalize a flock request without holding a lock or calling the host.
+#[no_mangle]
+pub extern "C" fn fk_lock_range(
+    kind: i32,
+    whence: i32,
+    start: i64,
+    len: i64,
+    pid: i32,
+    get: i32,
+    ofd: i32,
+    wide: i32,
+    position: i64,
+    size: u64,
+    out_start: &mut i64,
+    out_end: &mut i64,
+) -> i32 {
+    if !(READ..=UNLOCK).contains(&kind) || (get != 0 && kind == UNLOCK) || (ofd != 0 && pid != 0) {
+        return -22;
+    }
+    let base = match whence {
+        0 => 0,
+        1 => position,
+        2 => size as i64,
+        _ => return -22,
+    };
+    let Some(pos) = base.checked_add(start) else {
+        return -75;
+    };
+    let (first, last) = if len > 0 {
+        let Some(last) = pos.checked_add(len).and_then(|v| v.checked_sub(1)) else {
+            return -75;
+        };
+        (pos, last)
+    } else if len == 0 {
+        (pos, i64::MAX)
+    } else {
+        let Some(first) = pos.checked_add(len) else {
+            return -75;
+        };
+        let Some(last) = pos.checked_sub(1) else {
+            return -75;
+        };
+        (first, last)
+    };
+    if first < 0 {
+        return -22;
+    }
+    if wide == 0 && (first > i32::MAX as i64 || (last != i64::MAX && last > i32::MAX as i64)) {
+        return -75;
+    }
+    *out_start = first;
+    *out_end = last;
+    0
+}
+#[no_mangle]
+pub extern "C" fn fk_lock_access(kind: i32, flags: u32) -> i32 {
+    if (kind == READ && flags & 3 == 1) || (kind == WRITE && flags & 3 == 0) {
+        -9
+    } else {
+        0
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_lock_flock_op(operation: i32) -> i32 {
+    let op = operation & !4;
+    if op == SHARED || op == EXCLUSIVE || op == RELEASE {
+        op
+    } else {
+        -22
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_validation_handles_reverse_and_overflow() {
+        let (mut first, mut last) = (0, 0);
+        assert_eq!(
+            fk_lock_range(WRITE, 1, 5, -3, 0, 0, 1, 1, 10, 0, &mut first, &mut last),
+            0
+        );
+        assert_eq!((first, last), (12, 14));
+        assert_eq!(
+            fk_lock_range(READ, 0, 0, 0, 0, 0, 0, 0, 0, 0, &mut first, &mut last),
+            0
+        );
+        assert_eq!(last, i64::MAX);
+        assert_eq!(
+            fk_lock_range(
+                READ,
+                0,
+                i64::MAX,
+                1,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                &mut first,
+                &mut last
+            ),
+            -75
+        );
+        assert_eq!(
+            fk_lock_range(UNLOCK, 0, 0, 1, 0, 1, 0, 1, 0, 0, &mut first, &mut last),
+            -22
+        );
+        assert_eq!(
+            fk_lock_range(READ, 0, 0, 1, 1, 0, 1, 1, 0, 0, &mut first, &mut last),
+            -22
+        );
+        assert_eq!(fk_lock_access(WRITE, 0), -9);
+        assert_eq!(fk_lock_flock_op(3), -22);
+        assert_eq!(fk_lock_flock_op(SHARED | 4), SHARED);
+    }
 
     #[test]
     fn split_downgrade_merge_unlock_to_eof() {

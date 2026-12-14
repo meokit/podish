@@ -878,8 +878,13 @@ public partial class SyscallManager
         var flags = (int)a3;
         const int O_CLOEXEC = (int)FileFlags.O_CLOEXEC;
 
+#if FIBER_NATIVE_KERNEL
+        var dupPolicy = NativeFdPolicy.Dup3(oldfd, newfd, (uint)flags);
+        if (dupPolicy != 0) return dupPolicy;
+#else
         if ((flags & ~O_CLOEXEC) != 0) return -(int)Errno.EINVAL;
         if (oldfd == newfd) return -(int)Errno.EINVAL;
+#endif
 
 #if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
         return DuplicateTo(engine, oldfd, newfd, (flags & O_CLOEXEC) != 0);
@@ -896,9 +901,21 @@ public partial class SyscallManager
     {
         var table = CurrentFdTable;
         var process = (engine.Owner as FiberTask)?.Process;
+#if FIBER_NATIVE_KERNEL
+        ulong limitValue = 0;
+        var hasLimit = false;
+        if (process != null && process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var resourceLimit))
+        {
+            hasLimit = true;
+            limitValue = resourceLimit.Soft;
+        }
+        var dupPolicy = NativeFdPolicy.DupTarget(oldfd, newfd, hasLimit, limitValue);
+        if (dupPolicy != 0) return dupPolicy;
+#else
         if (oldfd != newfd && (newfd < 0 || (process != null &&
             process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var limit) && (ulong)newfd >= limit.Soft)))
             return -(int)Errno.EBADF;
+#endif
         var result = table.DuplicateTo(oldfd, newfd, closeOnExec, out var retired);
         if (retired != null) CloseOwnedFile(retired, process ?? CurrentProcess);
         return result;

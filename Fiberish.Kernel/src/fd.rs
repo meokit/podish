@@ -18,12 +18,23 @@ struct Slot {
     duplicate_of: Option<i32>,
 }
 
-#[derive(Default)]
 pub struct Table {
     slots: BTreeMap<i32, Slot>,
     reserved: BTreeSet<i32>,
     free_roots: Vec<i32>,
     prefix: i32,
+    refs: std::sync::atomic::AtomicI32,
+}
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            reserved: BTreeSet::new(),
+            free_roots: Vec::new(),
+            prefix: 0,
+            refs: std::sync::atomic::AtomicI32::new(1),
+        }
+    }
 }
 
 impl Table {
@@ -96,6 +107,17 @@ pub unsafe extern "C" fn fk_fd_drop(t: *mut Table) {
 #[no_mangle]
 pub extern "C" fn fk_fd_fork(t: &Table) -> *mut Table {
     Box::into_raw(Box::new(t.fork()))
+}
+
+#[no_mangle]
+pub extern "C" fn fk_fd_refs(t: &Table) -> i32 {
+    t.refs.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_ref(t: &Table, delta: i32) -> i32 {
+    t.refs
+        .fetch_add(delta, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(delta)
 }
 
 #[no_mangle]
@@ -298,9 +320,93 @@ pub unsafe extern "C" fn fk_fd_range(
     n as i32
 }
 
+#[no_mangle]
+pub extern "C" fn fk_fd_dup3_policy(source: i32, target: i32, flags: u32) -> i32 {
+    if flags & !0x80000 != 0 || source == target {
+        EINVAL
+    } else {
+        0
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_dup_target(source: i32, target: i32, has_limit: i32, limit: u64) -> i32 {
+    if source != target && (target < 0 || (has_limit != 0 && target as u64 >= limit)) {
+        EBADF
+    } else {
+        0
+    }
+}
+
+// fcntl status and command policy; async inode notification stays in host.
+#[no_mangle]
+pub extern "C" fn fk_fd_fcntl_access(path: i32, cmd: u32) -> i32 {
+    if path != 0 && !matches!(cmd, 0..=3 | 1030) {
+        EBADF
+    } else {
+        0
+    }
+}
+fn arm_flags(flags: u32) -> u32 {
+    (flags & !0x3c000) | ((flags & 0xc000) << 2) | ((flags & 0x30000) >> 2)
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_status_get(flags: u32, arm: i32) -> u32 {
+    let flags = flags & !0x80000;
+    if arm != 0 {
+        arm_flags(flags)
+    } else {
+        flags
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_status_set(current: u32, value: u32, arm: i32) -> u32 {
+    const SETTABLE: u32 = 0x400 | 0x800 | 0x2000;
+    let value = if arm != 0 { arm_flags(value) } else { value };
+    (current & !SETTABLE) | (value & SETTABLE)
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_signal_valid(sig: i32) -> i32 {
+    if (0..=64).contains(&sig) {
+        0
+    } else {
+        EINVAL
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_fd_owner_valid(kind: i32, id: i32) -> i32 {
+    if !(0..=2).contains(&kind) || id < 0 {
+        EINVAL
+    } else {
+        0
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fcntl_policy_and_shared_table_lifetime() {
+        let t = std::sync::Arc::new(Table::default());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let t = t.clone();
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        assert!(fk_fd_ref(&t, 1) > 1);
+                        assert!(fk_fd_ref(&t, -1) >= 1);
+                    }
+                });
+            }
+        });
+        assert_eq!(fk_fd_refs(&t), 1);
+        assert_eq!(fk_fd_refs(&t.fork()), 1);
+        assert_eq!(fk_fd_fcntl_access(1, 1030), 0);
+        assert_eq!(fk_fd_fcntl_access(1, 4), EBADF);
+        assert_eq!(fk_fd_status_set(3, 0x2c00, 0), 0x2c03);
+        assert_eq!(fk_fd_status_get(0x80000 | 3, 0), 3);
+        assert_eq!(fk_fd_signal_valid(65), EINVAL);
+        assert_eq!(fk_fd_owner_valid(3, 1), EINVAL);
+    }
 
     #[test]
     fn sparse_dup_and_fork_reservations() {

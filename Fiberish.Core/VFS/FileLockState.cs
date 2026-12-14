@@ -205,10 +205,14 @@ public sealed partial class FileLockState
     public async ValueTask<int> FlockAsync(LinuxFile linuxFile, FiberTask? task, int operation)
     {
         var nonBlock = (operation & LinuxConstants.LOCK_NB) != 0;
+#if FIBER_NATIVE_KERNEL
+        var op = Fiberish.Syscalls.NativeFdPolicy.FlockOp(operation);
+        if (op < 0) return op;
+#else
         var op = operation & ~LinuxConstants.LOCK_NB;
-
         if (op != LinuxConstants.LOCK_SH && op != LinuxConstants.LOCK_EX && op != LinuxConstants.LOCK_UN)
             return -(int)Errno.EINVAL;
+#endif
 
         while (true)
         {

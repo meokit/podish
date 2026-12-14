@@ -63,6 +63,28 @@ public class FcntlCloexecTests
         }
     }
 
+#if FIBER_NATIVE_KERNEL
+    [Fact]
+    public async Task Dup3AndFcntlShareStatusButKeepDescriptorFlagsSeparate()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x21000);
+        env.WriteCString(0x21000, "fd-policy");
+        var fd = await env.Call("SysMemfdCreate", 0x21000);
+        Assert.True(fd >= 0);
+        Assert.Equal(-(int)Errno.EINVAL, await env.Call("SysDup3", (uint)fd, (uint)fd));
+        Assert.Equal(-(int)Errno.EINVAL, await env.Call("SysDup3", (uint)fd, 20, 1));
+        Assert.Equal(20, await env.Call("SysDup3", (uint)fd, 20, (uint)FileFlags.O_CLOEXEC));
+        Assert.Equal(0, await env.Call("SysFcntl64", (uint)fd, 4, (uint)FileFlags.O_NONBLOCK));
+        var status = await env.Call("SysFcntl64", 20, 3);
+        Assert.NotEqual(0, status & (int)FileFlags.O_NONBLOCK);
+        Assert.Equal(0, await env.Call("SysFcntl64", (uint)fd, F_GETFD));
+        Assert.Equal(1, await env.Call("SysFcntl64", 20, F_GETFD));
+        Assert.Equal(0, await env.Call("SysClose", (uint)fd));
+        Assert.Equal(0, await env.Call("SysClose", 20));
+    }
+#endif
+
     [Fact]
     public async Task Memfd_AddSeals_AllowedMemfd_ReturnsConfiguredSeals()
     {

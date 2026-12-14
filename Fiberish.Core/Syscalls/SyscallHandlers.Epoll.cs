@@ -15,6 +15,9 @@ public partial class SyscallManager
 #pragma warning disable CS1998
     internal static int ValidateAndNormalizeEpollCtlEvents(ref uint events)
     {
+#if FIBER_NATIVE_KERNEL
+        return NativeFdPolicy.EpollEvents(ref events);
+#else
         const uint supportedEvents = LinuxConstants.EPOLLIN |
                                      LinuxConstants.EPOLLPRI |
                                      LinuxConstants.EPOLLOUT |
@@ -46,6 +49,7 @@ public partial class SyscallManager
             return -(int)Errno.EINVAL;
 
         return 0;
+#endif
     }
 
     private async ValueTask<int> SysEpollCreate(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5,
@@ -55,7 +59,12 @@ public partial class SyscallManager
         if (task == null) return -(int)Errno.EPERM;
 
         var size = (int)a1;
+#if FIBER_NATIVE_KERNEL
+        var createError = NativeFdPolicy.EpollCreate(size, false);
+        if (createError != 0) return createError;
+#else
         if (size <= 0) return -(int)Errno.EINVAL;
+#endif
 
         var inode = new EpollInode(0, MemfdSuperBlock, task.CommonKernel);
         var dentry = new Dentry(Epoll, inode, null, MemfdSuperBlock);
@@ -71,7 +80,12 @@ public partial class SyscallManager
         if (task == null) return -(int)Errno.EPERM;
 
         var flags = (int)a1;
+#if FIBER_NATIVE_KERNEL
+        var createError = NativeFdPolicy.EpollCreate(flags, true);
+        if (createError != 0) return createError;
+#else
         if ((flags & ~(int)FileFlags.O_CLOEXEC) != 0) return -(int)Errno.EINVAL;
+#endif
 
         var inode = new EpollInode(0, MemfdSuperBlock, task.CommonKernel);
         var fileFlags = FileFlags.O_RDWR;
@@ -92,6 +106,15 @@ public partial class SyscallManager
         var fd = (int)a3;
         var eventPtr = a4;
 
+#if FIBER_NATIVE_KERNEL
+        var epFile = GetFD(epfd);
+        var targetFile = GetFD(fd);
+        var policy = NativeFdPolicy.EpollCtl(epFile != null, epFile?.OpenedInode is EpollInode, targetFile != null,
+            ReferenceEquals(epFile, targetFile), targetFile is MountFile || targetFile?.IsPathOnly == true,
+            IsEpollSupportedInode(targetFile?.IoInode));
+        if (policy != 0) return policy;
+        var epollInode = (EpollInode)epFile!.OpenedInode!;
+#else
         var epFile = GetFD(epfd);
         if (epFile == null) return -(int)Errno.EBADF;
 
@@ -104,6 +127,7 @@ public partial class SyscallManager
         if (targetFile is MountFile) return -(int)Errno.EBADF;
         if ((targetFile.Flags & FileFlags.O_PATH) != 0) return -(int)Errno.EBADF;
         if (!IsEpollSupportedInode(targetFile.IoInode)) return -(int)Errno.EPERM;
+#endif
 
         uint events = 0;
         ulong data = 0;
@@ -122,7 +146,7 @@ public partial class SyscallManager
             if (validateRc != 0) return validateRc;
         }
 
-        return epollInode.Ctl(task, op, fd, targetFile, events, data);
+        return epollInode.Ctl(task, op, fd, targetFile!, events, data);
     }
 
     internal static bool IsEpollSupportedInode(Inode? inode)
@@ -207,9 +231,14 @@ public partial class SyscallManager
 
         var epfd = (int)epfdArg;
         var maxevents = (int)maxeventsArg;
-        if (maxevents <= 0) return new ValueTask<int>(-(int)Errno.EINVAL);
         var eventSize = engine.IsAArch64 ? 16 : EpollEventSize;
+#if FIBER_NATIVE_KERNEL
+        var sizeError = NativeFdPolicy.EpollWait(maxevents, eventSize);
+        if (sizeError != 0) return new ValueTask<int>(sizeError);
+#else
+        if (maxevents <= 0) return new ValueTask<int>(-(int)Errno.EINVAL);
         if (maxevents > int.MaxValue / eventSize) return new ValueTask<int>(-(int)Errno.EINVAL);
+#endif
 
         var epFile = sm.GetFD(epfd);
         if (epFile == null) return new ValueTask<int>(-(int)Errno.EBADF);
@@ -220,8 +249,11 @@ public partial class SyscallManager
         var ready = TryHarvestEpollEvents(task, epollInode, eventsPtr, maxevents, bytesNeeded, out var fastPathError);
         if (fastPathError != 0)
             return new ValueTask<int>(fastPathError);
-        if (ready > 0 || timeoutMs == 0)
-            return new ValueTask<int>(ready);
+#if FIBER_NATIVE_KERNEL
+        if (!NativeFdPolicy.Wait(ready, timeoutMs)) return new ValueTask<int>(ready);
+#else
+        if (ready > 0 || timeoutMs == 0) return new ValueTask<int>(ready);
+#endif
 
         if (maskContext != null) maskContext.HandledByWait = true;
         if (task.TryWaitFile(

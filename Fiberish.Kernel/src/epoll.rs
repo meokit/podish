@@ -274,9 +274,161 @@ extern "C" fn fk_epoll_clear(ep: &Epoll, queue: i32) {
     }
 }
 
+// Generic syscall policy. Poll callbacks and guest memory remain host-owned.
+#[no_mangle]
+extern "C" fn fk_poll_timeout(sec: i64, nsec: i64, out: &mut i32) -> i32 {
+    *out = -1;
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return -22;
+    }
+    if sec >= (i32::MAX / 1000) as i64 {
+        *out = i32::MAX;
+        return 0;
+    }
+    let ms = (sec as i128) * 1000 + ((nsec as i128) + 999_999) / 1_000_000;
+    *out = ms.min(i32::MAX as i128) as i32;
+    0
+}
+#[no_mangle]
+extern "C" fn fk_poll_result(fd: i32, exists: i32, requested: u16, observed: u16) -> u16 {
+    if fd < 0 {
+        0
+    } else if exists == 0 {
+        0x20
+    } else {
+        observed & (requested | 0x38)
+    }
+}
+// requested and result bits are read=1, write=2, except=4.
+#[no_mangle]
+extern "C" fn fk_select_result(requested: u32, observed: u16) -> u32 {
+    let mut ready = 0;
+    if requested & 1 != 0 && observed & 0x19 != 0 {
+        ready |= 1;
+    }
+    if requested & 2 != 0 && observed & 0x0c != 0 {
+        ready |= 2;
+    }
+    if requested & 4 != 0 && observed & 0x02 != 0 {
+        ready |= 4;
+    }
+    ready
+}
+#[no_mangle]
+extern "C" fn fk_select_interest(requested: u32) -> u16 {
+    ((requested & 1 != 0) as u16)
+        | (((requested & 2 != 0) as u16) << 2)
+        | (((requested & 4 != 0) as u16) << 1)
+}
+#[no_mangle]
+extern "C" fn fk_poll_validate_count(count: u32, limit: u64) -> i32 {
+    if count as u64 > limit {
+        -22
+    } else {
+        0
+    }
+}
+#[no_mangle]
+extern "C" fn fk_select_validate_count(count: i32) -> i32 {
+    if !(0..=1024).contains(&count) {
+        -22
+    } else {
+        0
+    }
+}
+#[no_mangle]
+extern "C" fn fk_epoll_events(events: &mut u32) -> i32 {
+    const SUPPORTED: u32 = 0xf000_27df;
+    if *events & !SUPPORTED != 0 {
+        return -22;
+    }
+    *events &= !(1 << 29);
+    if *events & (1 << 28) != 0 {
+        -22
+    } else {
+        0
+    }
+}
+#[no_mangle]
+extern "C" fn fk_epoll_ctl_validate(
+    ep: i32,
+    is_epoll: i32,
+    target: i32,
+    same: i32,
+    forbidden: i32,
+    supported: i32,
+) -> i32 {
+    if ep == 0 {
+        -9
+    } else if is_epoll == 0 {
+        -22
+    } else if target == 0 {
+        -9
+    } else if same != 0 {
+        -22
+    } else if forbidden != 0 {
+        -9
+    } else if supported == 0 {
+        -1
+    } else {
+        0
+    }
+}
+#[no_mangle]
+extern "C" fn fk_epoll_create_validate(value: i32, create1: i32) -> i32 {
+    if (create1 == 0 && value <= 0) || (create1 != 0 && value & !0x80000 != 0) {
+        -22
+    } else {
+        0
+    }
+}
+#[no_mangle]
+extern "C" fn fk_poll_wait_action(ready: i32, timeout: i32) -> i32 {
+    if ready > 0 || timeout == 0 {
+        0
+    } else {
+        1
+    }
+}
+#[no_mangle]
+extern "C" fn fk_epoll_wait_validate(count: i32, event_size: i32) -> i32 {
+    if count <= 0 || event_size <= 0 || count > i32::MAX / event_size {
+        -22
+    } else {
+        0
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syscall_poll_masks_timeout_and_epoll_validation() {
+        let mut timeout = -1;
+        assert_eq!(fk_poll_timeout(0, 1, &mut timeout), 0);
+        assert_eq!(timeout, 1);
+        assert_eq!(fk_poll_timeout(0, 1_000_000_000, &mut timeout), -22);
+        assert_eq!(timeout, -1);
+        assert_eq!(fk_poll_timeout(i64::MAX, 0, &mut timeout), 0);
+        assert_eq!(timeout, i32::MAX);
+        assert_eq!(fk_poll_result(-1, 0, 1, 0), 0);
+        assert_eq!(fk_poll_result(1, 0, 1, 0), 0x20);
+        assert_eq!(fk_poll_result(1, 1, 1, 0x1f), 0x19);
+        assert_eq!(fk_select_interest(7), 7);
+        assert_eq!(fk_select_result(7, 0x18), 3);
+        assert_eq!(fk_select_result(7, 2), 4);
+        assert_eq!(fk_poll_validate_count(1025, 1024), -22);
+        assert_eq!(fk_select_validate_count(1025), -22);
+        let mut events = 1 | (1 << 29);
+        assert_eq!(fk_epoll_events(&mut events), 0);
+        assert_eq!(events, 1);
+        events = 1 << 28;
+        assert_eq!(fk_epoll_events(&mut events), -22);
+        assert_eq!(fk_epoll_ctl_validate(0, 0, 0, 0, 0, 0), -9);
+        assert_eq!(fk_epoll_ctl_validate(1, 0, 0, 0, 0, 0), -22);
+        assert_eq!(fk_epoll_ctl_validate(1, 1, 1, 0, 0, 0), -1);
+        assert_eq!(fk_epoll_wait_validate(0, 12), -22);
+    }
 
     #[test]
     fn edge_sampling_reports_only_new_bits_and_implicit_hangups() {
