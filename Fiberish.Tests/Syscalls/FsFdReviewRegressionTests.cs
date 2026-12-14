@@ -367,9 +367,9 @@ public partial class FsFdReviewRegressionTests
         owned.FinalClosing += () => finalCloses++;
         Assert.Equal(-(int)Errno.EMFILE, env.Sm.AllocFD(owned));
         Assert.Equal(1, finalCloses);
-        Assert.Equal(0, typeof(LinuxFile).GetField("_refCount", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(owned));
+        Assert.Equal(0, owned.ReferenceCount);
         Assert.Equal(-(int)Errno.EMFILE, env.Sm.DupFD(fd));
-        Assert.Equal(1, typeof(LinuxFile).GetField("_refCount", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(original));
+        Assert.Equal(1, original.ReferenceCount);
         var before = inode.FileOpenRefCount;
         env.WriteString(PathPtr, "/fd-limit");
         Assert.Equal(-(int)Errno.EMFILE, await env.Call("SysOpen", PathPtr, (uint)FileFlags.O_RDONLY));
@@ -396,7 +396,7 @@ public partial class FsFdReviewRegressionTests
         Assert.Equal(-(int)Errno.EFAULT, writeCmsg.Invoke(env.Sm, arguments));
         Assert.Null(env.Sm.GetFD(fd, sibling));
         Assert.Same(original, env.Sm.GetFD(fd));
-        Assert.Equal(1, typeof(LinuxFile).GetField("_refCount", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(original));
+        Assert.Equal(1, original.ReferenceCount);
     }
 
     [Theory]

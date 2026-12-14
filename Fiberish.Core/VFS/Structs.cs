@@ -483,9 +483,13 @@ public class FileSystemType
 
 public abstract class SuperBlock
 {
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeDentryLru _nativeDentryLru = new();
+#else
     private readonly LinkedList<Dentry> _dentryLru = new();
-    private readonly DeviceNumberManager? _devManager;
     private readonly HashSet<Dentry> _trackedDentries = [];
+#endif
+    private readonly DeviceNumberManager? _devManager;
 
     protected HashSet<Inode> AllInodes = [];
 
@@ -535,8 +539,12 @@ public abstract class SuperBlock
         // Subclasses can override to clean up resources
         AllInodes.Clear();
         Inodes.Clear();
+#if FIBER_NATIVE_KERNEL
+        _nativeDentryLru.Clear();
+#else
         _trackedDentries.Clear();
         _dentryLru.Clear();
+#endif
     }
 
     public virtual FileSystemCapacity GetCapacity() => default;
@@ -568,10 +576,17 @@ public abstract class SuperBlock
     {
         lock (Lock)
         {
+#if FIBER_NATIVE_KERNEL
+            var idle = dentry.DentryRefCount == 0;
+            if (!_nativeDentryLru.Register(dentry, idle)) return;
+            dentry.MarkTrackedBySuperBlock();
+            if (idle) dentry.SetLruState(true);
+#else
             if (!_trackedDentries.Add(dentry)) return;
             dentry.MarkTrackedBySuperBlock();
             if (dentry.DentryRefCount == 0)
                 AddDentryToLruNoLock(dentry);
+#endif
         }
     }
 
@@ -579,8 +594,13 @@ public abstract class SuperBlock
     {
         lock (Lock)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!_nativeDentryLru.Unregister(dentry)) return;
+            dentry.SetLruState(false);
+#else
             if (!_trackedDentries.Remove(dentry)) return;
             RemoveDentryFromLruNoLock(dentry);
+#endif
             dentry.MarkUntrackedBySuperBlock();
         }
     }
@@ -589,7 +609,12 @@ public abstract class SuperBlock
     {
         lock (Lock)
         {
+#if FIBER_NATIVE_KERNEL
+            _nativeDentryLru.Acquire(dentry);
+            dentry.SetLruState(false);
+#else
             RemoveDentryFromLruNoLock(dentry);
+#endif
         }
     }
 
@@ -597,9 +622,13 @@ public abstract class SuperBlock
     {
         lock (Lock)
         {
+#if FIBER_NATIVE_KERNEL
+            if (_nativeDentryLru.Idle(dentry)) dentry.SetLruState(true);
+#else
             if (!_trackedDentries.Contains(dentry))
                 return;
             AddDentryToLruNoLock(dentry);
+#endif
         }
     }
 
@@ -607,10 +636,15 @@ public abstract class SuperBlock
     {
         lock (Lock)
         {
+#if FIBER_NATIVE_KERNEL
+            return _nativeDentryLru.Snapshot();
+#else
             return _dentryLru.ToList();
+#endif
         }
     }
 
+#if !FIBER_NATIVE_KERNEL
     private void AddDentryToLruNoLock(Dentry dentry)
     {
         var node = dentry.LruNode ??= new LinkedListNode<Dentry>(dentry);
@@ -626,6 +660,8 @@ public abstract class SuperBlock
             _dentryLru.Remove(node);
         dentry.SetLruState(false);
     }
+
+#endif
 
     internal void RemoveInodeFromTracking(Inode inode)
     {
@@ -664,7 +700,11 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 {
     // All dentries pointing to this inode (hard links / aliases).
     // Exposed as read-only; callers must go through BindInode/UnbindInode.
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeInodeAliases _dentries = new();
+#else
     private readonly List<Dentry> _dentries = [];
+#endif
     private int _lookupFailureError = -(int)Errno.ENOENT;
     private VMAManager[] _mappedAddressSpaces = [];
     private FileLockState? _fileLockState;
@@ -1532,7 +1572,11 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         if (offset < -1) return -(int)Errno.EINVAL;
 
         var usePosition = offset == -1;
+#if FIBER_NATIVE_KERNEL
+        var current = file.IoOffset(offset, usePosition, false, 0);
+#else
         var current = usePosition ? file.Position : offset;
+#endif
         if (current < 0) return -(int)Errno.EINVAL;
         var total = 0;
         byte[]? buffer = null;
@@ -1552,17 +1596,17 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
 
                 var noWait = (flags & RwfNowait) != 0;
                 var (_, pageError) = await engine.ResolveUserIoPageAsync(address, true, noWait);
-                if (pageError != 0) return total > 0 ? total : pageError;
+                if (pageError != 0) return PartialIoResult(total, pageError);
                 var length = (int)Math.Min(remaining,
                     (uint)LinuxConstants.PageSize - (address & LinuxConstants.PageOffsetMask));
                 buffer ??= new byte[LinuxConstants.PageSize];
                 var count = await ReadToHostAsync(task, file, buffer.AsMemory(0, length), current, (flags & RwfNowait) != 0);
                 if (usePosition && file.Position != current && count >= 0) continue;
-                if (count <= 0) return total > 0 ? total : count;
-                if ((uint)count > (uint)length) return total > 0 ? total : -(int)Errno.EIO;
+                if (count <= 0) return PartialIoResult(total, count);
+                if ((uint)count > (uint)length) return PartialIoResult(total, -(int)Errno.EIO);
                 // The buffer page can be unmapped while the file read waits.
                 var (destination, copyError) = await engine.ResolveUserIoPageAsync(address, true, noWait);
-                if (copyError != 0) return total > 0 ? total : copyError;
+                if (copyError != 0) return PartialIoResult(total, copyError);
                 if (usePosition && file.Position != current) continue;
                 unsafe { buffer.AsSpan(0, count).CopyTo(new Span<byte>((void*)destination, count)); }
 
@@ -1578,11 +1622,24 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         return total;
     }
 
+    protected static int PartialIoResult(int total, int result)
+    {
+#if FIBER_NATIVE_KERNEL
+        return NativeFileState.PartialResult(total, result);
+#else
+        return total > 0 ? total : result;
+#endif
+    }
+
     protected async ValueTask<int> ReadVViaHostBuffer(Engine engine, LinuxFile file, FiberTask? task,
         ArraySegment<Iovec> iovs, long offset, int flags)
     {
         var updatePosition = offset == -1 && this is not PipeInode;
+#if FIBER_NATIVE_KERNEL
+        var currentOffset = file.IoOffset(offset, updatePosition, false, 0);
+#else
         var currentOffset = updatePosition ? file.Position : offset;
+#endif
         var totalRead = 0;
 
         for (var i = 0; i < iovs.Count; i++)
@@ -1603,7 +1660,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                     // replacement of this guest page. Never carry a host pointer
                     // across WaitForRead; resolve it for each synchronous attempt.
                     var (ptr, pageError) = await engine.ResolveUserIoPageAsync(currAddr, true, (flags & 8) != 0);
-                    if (pageError != 0) return totalRead > 0 ? totalRead : pageError;
+                    if (pageError != 0) return PartialIoResult(totalRead, pageError);
                     if (updatePosition)
                     {
                         if (totalRead != 0 && file.Position != currentOffset) return totalRead;
@@ -1621,17 +1678,17 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                         if (totalRead > 0 && this is PipeInode) return totalRead;
                         if ((file.Flags & FileFlags.O_NONBLOCK) != 0 || (flags & 0x00000008) != 0 /* RWF_NOWAIT */)
                         {
-                            return totalRead > 0 ? totalRead : -(int)Errno.EAGAIN;
+                            return PartialIoResult(totalRead, -(int)Errno.EAGAIN);
                         }
 
                         if (task == null)
                         {
-                            return totalRead > 0 ? totalRead : -(int)Errno.EAGAIN;
+                            return PartialIoResult(totalRead, -(int)Errno.EAGAIN);
                         }
 
                         if (await WaitForRead(file, task) == AwaitResult.Interrupted)
                         {
-                            return totalRead > 0 ? totalRead : -(int)Errno.ERESTARTSYS;
+                            return PartialIoResult(totalRead, -(int)Errno.ERESTARTSYS);
                         }
 
                         continue;
@@ -1649,7 +1706,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                     }
 
                     // EOF or real error (n <= 0)
-                    return totalRead > 0 ? totalRead : n;
+                    return PartialIoResult(totalRead, n);
                 }
             }
         }
@@ -1688,9 +1745,13 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     {
         var updatePosition = offset == -1 && this is not PipeInode;
         var append = (file.Flags & FileFlags.O_APPEND) != 0;
+#if FIBER_NATIVE_KERNEL
+        var currentOffset = file.IoOffset(offset, updatePosition, true, (long)Size);
+#else
         var currentOffset = updatePosition
             ? append ? (long)Size : file.Position
             : offset;
+#endif
         var totalWritten = 0;
 
         int FinalizeWriteResult(int rc)
@@ -1718,7 +1779,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                         return FinalizeWriteResult(totalWritten > 0 ? totalWritten : FileSizeLimitError(task));
                     var (ptr, pageError) = await engine.ResolveUserIoPageAsync(currAddr, false, (flags & 8) != 0);
                     if (pageError != 0)
-                        return FinalizeWriteResult(totalWritten > 0 ? totalWritten : pageError);
+                        return FinalizeWriteResult(PartialIoResult(totalWritten, pageError));
                     if (allowPipePartial && this is PipeInode pipe)
                     {
                         var writable = pipe.GetWritableBytes();
@@ -1726,9 +1787,9 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                         {
                             if ((file.Flags & FileFlags.O_NONBLOCK) != 0 ||
                                 (flags & 0x00000008) != 0 /* RWF_NOWAIT */ || task == null)
-                                return FinalizeWriteResult(totalWritten > 0 ? totalWritten : -(int)Errno.EAGAIN);
+                                return FinalizeWriteResult(PartialIoResult(totalWritten, -(int)Errno.EAGAIN));
                             if (await WaitForWrite(file, task, 1) == AwaitResult.Interrupted)
-                                return FinalizeWriteResult(totalWritten > 0 ? totalWritten : -(int)Errno.ERESTARTSYS);
+                                return FinalizeWriteResult(PartialIoResult(totalWritten, -(int)Errno.ERESTARTSYS));
                             continue;
                         }
 
@@ -1766,17 +1827,17 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                     if (n == -(int)Errno.EAGAIN)
                     {
                         if ((file.Flags & FileFlags.O_NONBLOCK) != 0 || (flags & 0x00000008) != 0 /* RWF_NOWAIT */)
-                            return FinalizeWriteResult(totalWritten > 0 ? totalWritten : -(int)Errno.EAGAIN);
+                            return FinalizeWriteResult(PartialIoResult(totalWritten, -(int)Errno.EAGAIN));
 
                         if (task == null)
-                            return FinalizeWriteResult(totalWritten > 0 ? totalWritten : -(int)Errno.EAGAIN);
+                            return FinalizeWriteResult(PartialIoResult(totalWritten, -(int)Errno.EAGAIN));
 
                         // Linux pipe(7): blocking writes up to PIPE_BUF stay atomic, so a pipe
                         // writer may need to wait for the whole chunk to fit even though poll(2)
                         // would already report POLLOUT once any space is available.
                         var minWritableBytes = chunkLen <= PipeInode.PipeBuf ? (int)chunkLen : 1;
                         if (await WaitForWrite(file, task, minWritableBytes) == AwaitResult.Interrupted)
-                            return FinalizeWriteResult(totalWritten > 0 ? totalWritten : -(int)Errno.ERESTARTSYS);
+                            return FinalizeWriteResult(PartialIoResult(totalWritten, -(int)Errno.ERESTARTSYS));
                         continue;
                     }
 
@@ -1791,7 +1852,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                         break; // Processed this chunk
                     }
 
-                    return FinalizeWriteResult(totalWritten > 0 ? totalWritten : n);
+                    return FinalizeWriteResult(PartialIoResult(totalWritten, n));
                 }
             }
         }
@@ -3276,7 +3337,7 @@ public abstract class MappingBackedInode : Inode
 
             var (pagePtr, tempFallback) = LoadPageIntoCacheWithFallback(pageCache, linuxFile, pageIndex, fileSize);
             if (pagePtr == IntPtr.Zero && tempFallback == null)
-                return total > 0 ? total : -(int)Errno.EIO;
+                return PartialIoResult(total, -(int)Errno.EIO);
 
             if (tempFallback != null)
                 tempFallback.AsSpan(pageOffset, toCopy).CopyTo(buffer[total..]);
@@ -3594,7 +3655,11 @@ public abstract class MappingBackedInode : Inode
         if (offset < -1)
             return ValueTask.FromResult(-(int)Errno.EINVAL);
 
+#if FIBER_NATIVE_KERNEL
+        var currentOffset = file.IoOffset(offset, offset == -1, false, 0);
+#else
         var currentOffset = offset == -1 ? file.Position : offset;
+#endif
         if (currentOffset < 0)
             return ValueTask.FromResult(-(int)Errno.EINVAL);
 
@@ -3617,9 +3682,13 @@ public abstract class MappingBackedInode : Inode
             return ValueTask.FromResult(-(int)Errno.EINVAL);
 
         var append = (file.Flags & FileFlags.O_APPEND) != 0;
+#if FIBER_NATIVE_KERNEL
+        var currentOffset = file.IoOffset(offset, offset == -1, true, CachedSizeForShrinkCoordinator);
+#else
         var currentOffset = offset == -1
             ? append ? CachedSizeForShrinkCoordinator : file.Position
             : offset;
+#endif
         if (currentOffset < 0)
             return ValueTask.FromResult(-(int)Errno.EINVAL);
 
@@ -3656,7 +3725,7 @@ public abstract class MappingBackedInode : Inode
                     out var nextIovIndex,
                     out var nextIovOffset);
                 if (bytesResolved == 0)
-                    return nextIovIndex >= iovs.Count ? totalRead : totalRead > 0 ? totalRead : -(int)Errno.EFAULT;
+                    return nextIovIndex >= iovs.Count ? totalRead : PartialIoResult(totalRead, -(int)Errno.EFAULT);
 
                 for (var i = 0; i < segmentCount; i++)
                 {
@@ -3666,7 +3735,7 @@ public abstract class MappingBackedInode : Inode
                         var span = new Span<byte>((void*)segment.Pointer, segment.Length);
                         var rc = ReadToHost(null, file, span, currentOffset);
                         if (rc <= 0)
-                            return totalRead > 0 ? totalRead : rc;
+                            return PartialIoResult(totalRead, rc);
 
                         totalRead += rc;
                         currentOffset += rc;
@@ -3709,7 +3778,7 @@ public abstract class MappingBackedInode : Inode
                     out var nextIovIndex,
                     out var nextIovOffset);
                 if (bytesResolved == 0)
-                    return nextIovIndex >= iovs.Count ? totalWritten : totalWritten > 0 ? totalWritten : -(int)Errno.EFAULT;
+                    return nextIovIndex >= iovs.Count ? totalWritten : PartialIoResult(totalWritten, -(int)Errno.EFAULT);
 
                 for (var i = 0; i < segmentCount; i++)
                 {
@@ -3719,7 +3788,7 @@ public abstract class MappingBackedInode : Inode
                         var span = new ReadOnlySpan<byte>((void*)segment.Pointer, segment.Length);
                         var rc = WriteFromHost(null, file, span, currentOffset);
                         if (rc <= 0)
-                            return totalWritten > 0 ? totalWritten : rc;
+                            return PartialIoResult(totalWritten, rc);
 
                         totalWritten += rc;
                         currentOffset += rc;
@@ -3768,7 +3837,7 @@ public abstract class MappingBackedInode : Inode
                 out var nextIovIndex,
                 out var nextIovOffset);
             if (bytesResolved == 0)
-                return nextIovIndex >= iovs.Count ? totalRead : totalRead > 0 ? totalRead : -(int)Errno.EFAULT;
+                return nextIovIndex >= iovs.Count ? totalRead : PartialIoResult(totalRead, -(int)Errno.EFAULT);
 
             var pageCount = GetPageCountForRange(currentOffset, bytesResolved);
             scratch.EnsureInstallCapacity(pageCount);
@@ -3776,7 +3845,7 @@ public abstract class MappingBackedInode : Inode
             var ensureRc = EnsureMappedPagesForRange(file, mapping, currentOffset, bytesResolved, false, fileSize,
                 resolvedPagePointers);
             if (ensureRc < 0)
-                return totalRead > 0 ? totalRead : ensureRc;
+                return PartialIoResult(totalRead, ensureRc);
 
             var copyRc = CopyMappedPagesToResolvedSegments(
                 resolvedPagePointers,
@@ -3784,7 +3853,7 @@ public abstract class MappingBackedInode : Inode
                 guestSegments.AsSpan(0, guestSegmentCount),
                 bytesResolved);
             if (copyRc < 0)
-                return totalRead > 0 ? totalRead : copyRc;
+                return PartialIoResult(totalRead, copyRc);
 
             totalRead += bytesResolved;
             currentOffset += bytesResolved;
@@ -3868,7 +3937,7 @@ public abstract class MappingBackedInode : Inode
             {
                 if (totalWritten > 0)
                     CompleteHostMappedWrite(totalWritten, currentOffset);
-                return totalWritten > 0 ? totalWritten : prepareRc;
+                return PartialIoResult(totalWritten, prepareRc);
             }
 
             var fileSize = CachedSizeForShrinkCoordinator;
@@ -3881,7 +3950,7 @@ public abstract class MappingBackedInode : Inode
             {
                 if (totalWritten > 0)
                     CompleteHostMappedWrite(totalWritten, currentOffset);
-                return totalWritten > 0 ? totalWritten : ensureRc;
+                return PartialIoResult(totalWritten, ensureRc);
             }
 
             var copyRc = CopyResolvedSegmentsToMappedPages(
@@ -3893,7 +3962,7 @@ public abstract class MappingBackedInode : Inode
             {
                 if (totalWritten > 0)
                     CompleteHostMappedWrite(totalWritten, currentOffset);
-                return totalWritten > 0 ? totalWritten : copyRc;
+                return PartialIoResult(totalWritten, copyRc);
             }
 
             MarkMappedWriteDirty(currentOffset, bytesResolved);
@@ -4445,7 +4514,9 @@ public class Dentry
         Parent = parent;
         SuperBlock = sb;
         IsOnLru = true;
+#if !FIBER_NATIVE_KERNEL
         IsNegative = inode == null;
+#endif
         EnsureTrackedBySuperBlock("Dentry.ctor");
         // Root dentry is always considered hashed in this model.
         if (parent == null)
@@ -4480,7 +4551,13 @@ public class Dentry
 #else
     public bool IsHashed { get; private set; }
 #endif
+#if FIBER_NATIVE_KERNEL
+    public bool IsNegative => !_nativeState.Positive;
+    internal bool IsReclaimable(bool root, bool protectedPath = false) =>
+        _nativeState.Reclaimable(IsTrackedBySuperBlock, root, protectedPath);
+#else
     public bool IsNegative { get; private set; }
+#endif
 
     private int _unlinkedFromNamespace;
 
@@ -4762,7 +4839,11 @@ public class Dentry
         EnsureTrackedBySuperBlock("Dentry.BindInode");
         SuperBlock.EnsureInodeTracked(inode);
         Inode = inode;
+#if FIBER_NATIVE_KERNEL
+        _nativeState.Positive = true;
+#else
         IsNegative = false;
+#endif
         Inode.AttachAliasDentry(this, reason);
         Inode.AcquireRef(InodeRefKind.KernelInternal, reason);
         VfsDebugTrace.AssertDentryMembership(this, reason);
@@ -4774,7 +4855,11 @@ public class Dentry
         if (inode == null) return false;
         var detached = inode.DetachAliasDentry(this, reason);
         Inode = null;
+#if FIBER_NATIVE_KERNEL
+        _nativeState.Positive = false;
+#else
         IsNegative = true;
+#endif
         if (detached)
             inode.ReleaseRef(InodeRefKind.KernelInternal, reason);
         return detached;
@@ -5110,7 +5195,11 @@ public class LinuxFile : IDisposable
     private static int _nextDebugId;
 #endif
 
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeFileState _fileState = new();
+#else
     private int _refCount = 1;
+#endif
     private LinuxFile? _mmapIoFile;
 
     /// <summary>Optional originating open description for a mapping-backed file.
@@ -5121,7 +5210,12 @@ public class LinuxFile : IDisposable
     // Weak watch ownership: epoll must unregister before the last open-file reference is released,
     // not keep the target alive forever and not remove the watch when only one dup is closed.
     internal event Action? FinalClosing;
-    internal bool IsClosed => Volatile.Read(ref _refCount) <= 0;
+#if FIBER_NATIVE_KERNEL
+    internal int ReferenceCount => _fileState.Refs;
+#else
+    internal int ReferenceCount => Volatile.Read(ref _refCount);
+#endif
+    internal bool IsClosed => ReferenceCount <= 0;
 
     public LinuxFile(PathLocation livePath, FileFlags flags, ReferenceKind referenceKind = ReferenceKind.Normal,
         Inode? openedInode = null,
@@ -5212,7 +5306,15 @@ public class LinuxFile : IDisposable
     internal bool SuppressCloseNotification { get; set; }
     public int DebugId { get; }
     public string DebugOrigin { get; }
-#if FIBER_AARCH64_SMP
+#if FIBER_NATIVE_KERNEL
+    private Lock? _positionGate;
+    internal Lock PositionGate => LazyInitializer.EnsureInitialized(ref _positionGate);
+    public long Position { get => _fileState.Position; set => _fileState.Position = value; }
+    internal long Seek(long offset, int whence, ulong size, bool nonseekable) => _fileState.Seek(offset, whence, size, nonseekable);
+    internal long IoOffset(long offset, bool shared, bool append, long size) => _fileState.IoOffset(offset, shared, append, size);
+    internal int ValidatePositionedIo(long offset, bool allowCurrent, bool nonseekable) => _fileState.PositionedIo(offset, allowCurrent, nonseekable);
+    public FileFlags Flags { get => (FileFlags)_fileState.Flags; set => _fileState.Flags = (int)value; }
+#elif FIBER_AARCH64_SMP
     private Lock? _positionGate;
     private long _position;
     private int _flags;
@@ -5361,12 +5463,20 @@ public class LinuxFile : IDisposable
     /// </summary>
     public void Get()
     {
+#if FIBER_NATIVE_KERNEL
+        if (!_fileState.Get())
+            throw new InvalidOperationException("Cannot acquire a closed or saturated open file description.");
+#else
         Interlocked.Increment(ref _refCount);
+#endif
     }
 
 #if FIBER_AARCH64_SMP || FIBER_NATIVE_KERNEL
     internal bool TryGet()
     {
+#if FIBER_NATIVE_KERNEL
+        return _fileState.TryGet();
+#else
         var observed = Volatile.Read(ref _refCount);
         while (observed is > 0 and < int.MaxValue)
         {
@@ -5375,12 +5485,17 @@ public class LinuxFile : IDisposable
             observed = previous;
         }
         return false;
+#endif
     }
 #endif
 
     public virtual void Close()
     {
+#if FIBER_NATIVE_KERNEL
+        if (!_fileState.ReleaseReference()) return;
+#else
         if (Interlocked.Decrement(ref _refCount) != 0) return;
+#endif
 
         var mmapIoFile = Interlocked.Exchange(ref _mmapIoFile, null);
         try { CloseFinal(mmapIoFile != null); }

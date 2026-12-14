@@ -884,9 +884,13 @@ public partial class SyscallManager
             if (prepare < 0) return prepare;
         }
 
+#if FIBER_NATIVE_KERNEL
+        var writeStartOffset = f.IoOffset(offset, offset == -1, true, (long)f.OpenedInode.Size);
+#else
         var writeStartOffset = offset == -1
             ? (f.Flags & FileFlags.O_APPEND) != 0 ? (long)f.OpenedInode.Size : f.Position
             : offset;
+#endif
         var sizeBeforeWrite = (long)f.OpenedInode.Size;
         var rc = await f.IoInode!.WriteV(engine, f, task, new ArraySegment<Iovec>(iovs, 0, iovCnt), offset, flags);
 
@@ -907,17 +911,27 @@ public partial class SyscallManager
 
     private static int ValidatePositionedIo(LinuxFile? file, long offset, bool allowCurrentPosition = false)
     {
+#if FIBER_NATIVE_KERNEL
+        if (file?.OpenedInode == null) return -(int)Errno.EBADF;
+        return file.ValidatePositionedIo(offset, allowCurrentPosition, file.OpenedInode.Type is InodeType.Fifo or InodeType.Socket);
+#else
         if (file?.OpenedInode == null || file.IsPathOnly) return -(int)Errno.EBADF;
         if (offset < 0 && !(allowCurrentPosition && offset == -1)) return -(int)Errno.EINVAL;
         if (offset != -1 && file.OpenedInode.Type is InodeType.Fifo or InodeType.Socket)
             return -(int)Errno.ESPIPE;
         return 0;
+#endif
     }
 
     private static async ValueTask<(Iovec[]? Iovs, int Error)> ReadFileIovecsAsync(Engine engine, ulong iovAddr,
         int iovCnt, bool validateVectorAddresses = true)
     {
+#if FIBER_NATIVE_KERNEL
+        var countError = NativeFileState.IovCount(iovCnt);
+        if (countError != 0) return (null, countError);
+#else
         if (iovCnt < 0 || iovCnt > 1024) return (null, -(int)Errno.EINVAL);
+#endif
 
         var wordSize = GuestWordSize(engine);
         var byteCount = iovCnt * 2 * wordSize;
@@ -941,13 +955,23 @@ public partial class SyscallManager
         ulong addressLimit, bool validateVectorAddresses = true)
     {
         var iovs = ArrayPool<Iovec>.Shared.Rent(iovCnt);
+#if !FIBER_NATIVE_KERNEL
         const uint MaxRwCount = 0x7FFFF000; // Linux's INT_MAX rounded down to a guest page.
+#endif
         uint total = 0;
         for (var i = 0; i < iovCnt; i++)
         {
             var entry = iovecBytes.AsSpan(i * 2 * wordSize, 2 * wordSize);
             var address = ReadGuestWord(entry, wordSize);
             var length = ReadGuestWord(entry[wordSize..], wordSize);
+#if FIBER_NATIVE_KERNEL
+            var error = NativeFileState.Iovec(length, wordSize, total, address, addressLimit, validateVectorAddresses, out var count);
+            if (error != 0)
+            {
+                ArrayPool<Iovec>.Shared.Return(iovs);
+                return (null, error);
+            }
+#else
             if (length > (wordSize == 8 ? (ulong)long.MaxValue : int.MaxValue))
             {
                 ArrayPool<Iovec>.Shared.Return(iovs);
@@ -961,6 +985,7 @@ public partial class SyscallManager
                 return (null, -(int)Errno.EFAULT);
             }
 
+#endif
             iovs[i] = new Iovec { BaseAddr = address, Len = count };
             total += iovs[i].Len;
         }
@@ -1114,17 +1139,27 @@ public partial class SyscallManager
     private ValueTask<int> SysPWriteV(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
         => DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), 0, write: true);
 
+#if !FIBER_NATIVE_KERNEL
     private const uint KnownRwfFlags = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20;
+#endif
     private const int RwfNowait = 0x8;
 
     private ValueTask<int> SysPReadV2(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+#if FIBER_NATIVE_KERNEL
+        => NativeFileState.RwfFlags(a6) != 0
+#else
         => (a6 & ~KnownRwfFlags) != 0
+#endif
             ? ValueTask.FromResult(-(int)Errno.EOPNOTSUPP)
             : DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), (int)a6, write: false,
                 allowCurrentPosition: true);
 
     private ValueTask<int> SysPWriteV2(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
+#if FIBER_NATIVE_KERNEL
+        => NativeFileState.RwfFlags(a6) != 0
+#else
         => (a6 & ~KnownRwfFlags) != 0
+#endif
             ? ValueTask.FromResult(-(int)Errno.EOPNOTSUPP)
             : DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), (int)a6, write: true,
                 allowCurrentPosition: true);
@@ -1148,6 +1183,9 @@ public partial class SyscallManager
 
     private static long SeekFile(LinuxFile file, Inode inode, long offset, int whence)
     {
+#if FIBER_NATIVE_KERNEL
+        return file.Seek(offset, whence, inode.Size, inode.Type is InodeType.Fifo or InodeType.Socket);
+#else
         if (inode.Type is InodeType.Fifo or InodeType.Socket) return -(int)Errno.ESPIPE;
 
         long position;
@@ -1169,6 +1207,7 @@ public partial class SyscallManager
         if (position < 0) return -(int)Errno.EINVAL;
         file.Position = position;
         return position;
+#endif
     }
 
     private async ValueTask<int> SysClose(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)

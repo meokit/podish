@@ -18,6 +18,12 @@ internal sealed class NativeDentryState : SafeHandleZeroOrMinusOneIsInvalid
     internal int Ref(int delta) => fk_dentry_ref(this, delta);
     internal bool Hash(bool value) => fk_dentry_hash(this, value ? 1 : 0) != 0;
     internal bool Pin(int delta) => fk_dentry_pin(this, delta) != 0;
+    internal bool Positive { get => fk_dentry_positive(this) != 0; set => fk_dentry_set_positive(this, value ? 1 : 0); }
+    internal bool Reclaimable(bool tracked, bool root, bool protectedPath) =>
+        fk_dentry_reclaimable(this, tracked ? 1 : 0, root ? 1 : 0, protectedPath ? 1 : 0) != 0;
+    [DllImport(Lib)] private static extern int fk_dentry_positive(NativeDentryState state);
+    [DllImport(Lib)] private static extern void fk_dentry_set_positive(NativeDentryState state, int positive);
+    [DllImport(Lib)] private static extern int fk_dentry_reclaimable(NativeDentryState state, int tracked, int root, int protectedPath);
     internal bool Renaming => fk_dentry_renaming(this) != 0;
     internal bool TryBeginRename() => fk_dentry_begin_rename(this) != 0;
     internal void EndRename() => fk_dentry_end_rename(this);

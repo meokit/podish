@@ -396,7 +396,7 @@ public class SocketSyscallTests
         Assert.Equal(true, args[6]);
         Assert.Same(file, env.SyscallManager.GetFD(fd));
         Assert.Equal(beforeRefs, file.OpenedInode.RefCount);
-        Assert.Equal(1, typeof(LinuxFile).GetField("_refCount", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(file));
+        Assert.Equal(1, file.ReferenceCount);
     }
 
     [Fact]

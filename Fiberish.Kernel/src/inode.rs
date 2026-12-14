@@ -174,3 +174,68 @@ mod tests {
         }
     }
 }
+
+// Host retains strong roots for these IDs; Rust owns membership and order.
+#[derive(Default)]
+pub struct InodeAliases(Vec<i64>);
+#[no_mangle]
+pub extern "C" fn fk_inode_aliases_new() -> *mut InodeAliases {
+    Box::into_raw(Box::default())
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_inode_aliases_drop(aliases: *mut InodeAliases) {
+    drop(unsafe { Box::from_raw(aliases) });
+}
+#[no_mangle]
+pub extern "C" fn fk_inode_aliases_count(aliases: &InodeAliases) -> usize {
+    aliases.0.len()
+}
+#[no_mangle]
+pub extern "C" fn fk_inode_aliases_at(aliases: &InodeAliases, index: usize) -> i64 {
+    aliases.0.get(index).copied().unwrap_or(0)
+}
+#[no_mangle]
+pub extern "C" fn fk_inode_aliases_add(aliases: &mut InodeAliases, id: i64) {
+    aliases.0.push(id);
+}
+#[no_mangle]
+pub extern "C" fn fk_inode_aliases_remove(aliases: &mut InodeAliases, id: i64) -> i32 {
+    if let Some(i) = aliases.0.iter().position(|&item| item == id) {
+        aliases.0.remove(i);
+        1
+    } else {
+        0
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_inode_aliases_snapshot(
+    aliases: &InodeAliases,
+    output: *mut i64,
+    capacity: usize,
+) -> usize {
+    if capacity >= aliases.0.len() && !aliases.0.is_empty() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(aliases.0.as_ptr(), output, aliases.0.len());
+        }
+    }
+    aliases.0.len()
+}
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+    #[test]
+    fn aliases_preserve_order_and_remove_first_occurrence() {
+        let mut a = InodeAliases::default();
+        fk_inode_aliases_add(&mut a, 7);
+        fk_inode_aliases_add(&mut a, 9);
+        fk_inode_aliases_add(&mut a, 7);
+        assert_eq!(fk_inode_aliases_remove(&mut a, 7), 1);
+        assert_eq!(fk_inode_aliases_remove(&mut a, 8), 0);
+        let mut values = [0; 2];
+        assert_eq!(
+            unsafe { fk_inode_aliases_snapshot(&a, values.as_mut_ptr(), values.len()) },
+            2
+        );
+        assert_eq!(values, [9, 7]);
+    }
+}

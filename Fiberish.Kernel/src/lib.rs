@@ -3,6 +3,7 @@ mod dcache;
 mod epoll;
 mod event;
 mod fd;
+mod file;
 mod file_lock;
 mod futex;
 mod inode;

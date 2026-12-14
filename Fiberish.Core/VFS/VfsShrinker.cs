@@ -105,9 +105,13 @@ public static class VfsShrinker
         long dropped = 0;
         foreach (var candidate in candidates)
         {
+#if FIBER_NATIVE_KERNEL
+            if (!candidate.IsReclaimable(ReferenceEquals(candidate, sb.Root))) continue;
+#else
             if (!candidate.IsTrackedBySuperBlock) continue;
             if (ReferenceEquals(candidate, sb.Root)) continue;
             if (candidate.DentryRefCount > 0) continue;
+#endif
             dropped += DetachCachedSubtree(candidate);
         }
 

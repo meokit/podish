@@ -1,0 +1,316 @@
+//! Open file description state. Host callbacks run after the final transition.
+use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+
+pub struct FileState {
+    refs: AtomicI32,
+    position: AtomicI64,
+    flags: AtomicI32,
+}
+
+#[no_mangle]
+pub extern "C" fn fk_file_new() -> *mut FileState {
+    Box::into_raw(Box::new(FileState {
+        refs: AtomicI32::new(1),
+        position: AtomicI64::new(0),
+        flags: AtomicI32::new(0),
+    }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_file_drop(state: *mut FileState) {
+    drop(unsafe { Box::from_raw(state) });
+}
+#[no_mangle]
+pub extern "C" fn fk_file_refs(state: &FileState) -> i32 {
+    state.refs.load(Ordering::SeqCst)
+}
+#[no_mangle]
+pub extern "C" fn fk_file_get(state: &FileState) -> i32 {
+    fk_file_try_get(state)
+}
+#[no_mangle]
+pub extern "C" fn fk_file_try_get(state: &FileState) -> i32 {
+    let mut observed = state.refs.load(Ordering::SeqCst);
+    while observed > 0 && observed < i32::MAX {
+        match state.refs.compare_exchange_weak(
+            observed,
+            observed + 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return 1,
+            Err(current) => observed = current,
+        }
+    }
+    0
+}
+#[no_mangle]
+pub extern "C" fn fk_file_close(state: &FileState) -> i32 {
+    let mut observed = state.refs.load(Ordering::SeqCst);
+    while observed > 0 {
+        match state.refs.compare_exchange_weak(
+            observed,
+            observed - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return (observed == 1) as i32,
+            Err(current) => observed = current,
+        }
+    }
+    0
+}
+#[no_mangle]
+pub extern "C" fn fk_file_position(state: &FileState) -> i64 {
+    state.position.load(Ordering::SeqCst)
+}
+#[no_mangle]
+pub extern "C" fn fk_file_set_position(state: &FileState, position: i64) {
+    state.position.store(position, Ordering::SeqCst);
+}
+#[no_mangle]
+pub extern "C" fn fk_file_flags(state: &FileState) -> i32 {
+    state.flags.load(Ordering::SeqCst)
+}
+#[no_mangle]
+pub extern "C" fn fk_file_set_flags(state: &FileState, flags: i32) {
+    state.flags.store(flags, Ordering::SeqCst);
+}
+
+// Seek evaluates and publishes the new shared offset as one native transition.
+#[no_mangle]
+pub extern "C" fn fk_file_seek(
+    state: &FileState,
+    offset: i64,
+    whence: i32,
+    size: u64,
+    nonseekable: i32,
+) -> i64 {
+    if nonseekable != 0 {
+        return -29;
+    } // ESPIPE
+    let mut current = state.position.load(Ordering::SeqCst);
+    loop {
+        let position = match whence {
+            0 => Some(offset),
+            1 => current.checked_add(offset),
+            2 => i64::try_from(size)
+                .ok()
+                .and_then(|size| size.checked_add(offset)),
+            _ => None,
+        };
+        let Some(position) = position.filter(|p| *p >= 0) else {
+            return -22;
+        }; // EINVAL
+        match state.position.compare_exchange_weak(
+            current,
+            position,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return position,
+            Err(observed) => current = observed,
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_file_io_offset(
+    state: &FileState,
+    offset: i64,
+    shared: i32,
+    append: i32,
+    size: i64,
+) -> i64 {
+    if shared == 0 {
+        offset
+    } else if append != 0 && state.flags.load(Ordering::SeqCst) & 1024 != 0 {
+        size
+    } else {
+        state.position.load(Ordering::SeqCst)
+    }
+}
+// Positioned-I/O and iovec validation return Linux errno values to the host.
+#[no_mangle]
+pub extern "C" fn fk_file_iov_count(count: i32) -> i32 {
+    if (0..=1024).contains(&count) {
+        0
+    } else {
+        -22
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_file_rwf_flags(flags: u32) -> i32 {
+    if flags & !0x3f == 0 {
+        0
+    } else {
+        -95
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_file_positioned_io(
+    state: &FileState,
+    offset: i64,
+    allow_current: i32,
+    nonseekable: i32,
+) -> i32 {
+    if state.flags.load(Ordering::SeqCst) & 0x200000 != 0 {
+        return -9;
+    }
+    if offset < 0 && !(allow_current != 0 && offset == -1) {
+        return -22;
+    }
+    if offset != -1 && nonseekable != 0 {
+        return -29;
+    }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_file_iovec(
+    length: u64,
+    word_size: i32,
+    total: u32,
+    address: u64,
+    limit: u64,
+    validate: i32,
+    count: *mut u32,
+) -> i32 {
+    let max_length = if word_size == 8 {
+        i64::MAX as u64
+    } else {
+        i32::MAX as u64
+    };
+    if length > max_length || total > 0x7ffff000 {
+        return -22;
+    }
+    let n = length.min((0x7ffff000 - total) as u64) as u32;
+    if validate != 0 && (address >= limit || n as u64 > limit - address) {
+        return -14;
+    }
+    unsafe {
+        *count = n;
+    }
+    0
+}
+#[no_mangle]
+pub extern "C" fn fk_file_partial_result(total: i32, result: i32) -> i32 {
+    if total > 0 {
+        total
+    } else {
+        result
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_state_and_final_close() {
+        let state = FileState {
+            refs: AtomicI32::new(1),
+            position: AtomicI64::new(0),
+            flags: AtomicI32::new(0),
+        };
+        fk_file_set_position(&state, 42);
+        fk_file_set_flags(&state, 7);
+        assert_eq!(fk_file_position(&state), 42);
+        assert_eq!(fk_file_flags(&state), 7);
+        assert_eq!(fk_file_try_get(&state), 1);
+        assert_eq!(fk_file_close(&state), 0);
+        assert_eq!(fk_file_close(&state), 1);
+        assert_eq!(fk_file_try_get(&state), 0);
+    }
+    #[test]
+    fn positioned_vector_and_partial_policy() {
+        let state = FileState {
+            refs: AtomicI32::new(1),
+            position: AtomicI64::new(0),
+            flags: AtomicI32::new(0),
+        };
+        assert_eq!(fk_file_positioned_io(&state, -1, 0, 0), -22);
+        assert_eq!(fk_file_positioned_io(&state, -1, 1, 1), 0);
+        assert_eq!(fk_file_positioned_io(&state, 2, 1, 1), -29);
+        let mut count = 0;
+        assert_eq!(
+            unsafe { fk_file_iovec(20, 8, 0x7fffeff8, 1, 100, 1, &mut count) },
+            0
+        );
+        assert_eq!(count, 8);
+        assert_eq!(
+            unsafe { fk_file_iovec(2, 8, 0, 99, 100, 1, &mut count) },
+            -14
+        );
+        assert_eq!(
+            unsafe { fk_file_iovec(i64::MAX as u64 + 1, 8, 0, 0, 100, 0, &mut count) },
+            -22
+        );
+        assert_eq!(fk_file_partial_result(5, -14), 5);
+        assert_eq!(fk_file_partial_result(0, -14), -14);
+    }
+    #[test]
+    fn seek_and_shared_offset_policy() {
+        let state = FileState {
+            refs: AtomicI32::new(1),
+            position: AtomicI64::new(10),
+            flags: AtomicI32::new(1024),
+        };
+        assert_eq!(fk_file_seek(&state, 2, 1, 0, 0), 12);
+        assert_eq!(fk_file_seek(&state, -1, 0, 0, 0), -22);
+        assert_eq!(fk_file_seek(&state, 0, 0, 0, 1), -29);
+        assert_eq!(fk_file_io_offset(&state, 7, 0, 1, 100), 7);
+        assert_eq!(fk_file_io_offset(&state, -1, 1, 1, 100), 100);
+        assert_eq!(fk_file_io_offset(&state, -1, 1, 0, 100), 12);
+    }
+    #[test]
+    fn overflow_and_closed_state_reject_new_refs() {
+        let state = FileState {
+            refs: AtomicI32::new(i32::MAX),
+            position: AtomicI64::new(0),
+            flags: AtomicI32::new(0),
+        };
+        assert_eq!(fk_file_get(&state), 0);
+        assert_eq!(fk_file_refs(&state), i32::MAX);
+        state.refs.store(0, Ordering::SeqCst);
+        assert_eq!(fk_file_close(&state), 0);
+        assert_eq!(fk_file_get(&state), 0);
+        assert_eq!(fk_file_refs(&state), 0);
+    }
+    #[test]
+    fn concurrent_final_close_has_one_winner() {
+        let state = std::sync::Arc::new(FileState {
+            refs: AtomicI32::new(1),
+            position: AtomicI64::new(0),
+            flags: AtomicI32::new(0),
+        });
+        let wins = AtomicI32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let state = state.clone();
+                let wins = &wins;
+                scope.spawn(move || {
+                    wins.fetch_add(fk_file_close(&state), Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(wins.load(Ordering::SeqCst), 1);
+        assert_eq!(fk_file_refs(&state), 0);
+        assert_eq!(fk_file_try_get(&state), 0);
+    }
+    #[test]
+    fn concurrent_refs_release_once() {
+        let state = std::sync::Arc::new(FileState {
+            refs: AtomicI32::new(1),
+            position: AtomicI64::new(0),
+            flags: AtomicI32::new(0),
+        });
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let state = state.clone();
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        assert_eq!(fk_file_try_get(&state), 1);
+                        assert_eq!(fk_file_close(&state), 0);
+                    }
+                });
+            }
+        });
+        assert_eq!(fk_file_close(&state), 1);
+    }
+}

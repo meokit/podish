@@ -181,6 +181,7 @@ struct DentryFields {
     pins: i32,
     hashed: bool,
     renaming: bool,
+    positive: bool,
 }
 pub struct DentryState {
     id: i64,
@@ -214,6 +215,25 @@ pub extern "C" fn fk_dentry_hashed(state: &DentryState) -> i32 {
 #[no_mangle]
 pub extern "C" fn fk_dentry_mounted(state: &DentryState) -> i32 {
     (state.fields.lock().unwrap().pins != 0) as i32
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_positive(state: &DentryState) -> i32 {
+    state.fields.lock().unwrap().positive as i32
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_set_positive(state: &DentryState, positive: i32) {
+    state.fields.lock().unwrap().positive = positive != 0;
+}
+// Evaluate eviction eligibility using native ref/pin state plus host topology.
+#[no_mangle]
+pub extern "C" fn fk_dentry_reclaimable(
+    state: &DentryState,
+    tracked: i32,
+    root: i32,
+    protected: i32,
+) -> i32 {
+    let fields = state.fields.lock().unwrap();
+    (tracked != 0 && root == 0 && protected == 0 && fields.refs == 0 && fields.pins == 0) as i32
 }
 // Returns the previous count, or -1 on underflow/overflow.
 #[no_mangle]
@@ -286,6 +306,12 @@ mod dentry_state_tests {
             id: 1,
             fields: Mutex::new(DentryFields::default()),
         };
+        assert_eq!(fk_dentry_positive(&state), 0);
+        fk_dentry_set_positive(&state, 1);
+        assert_eq!(fk_dentry_positive(&state), 1);
+        assert_eq!(fk_dentry_reclaimable(&state, 1, 0, 0), 1);
+        assert_eq!(fk_dentry_reclaimable(&state, 1, 1, 0), 0);
+        assert_eq!(fk_dentry_reclaimable(&state, 1, 0, 1), 0);
         assert_eq!(fk_dentry_pin(&state, 1), 0);
         assert_eq!(fk_dentry_hash(&state, 1), 1);
         assert_eq!(fk_dentry_begin_rename(&state), 1);
@@ -293,6 +319,7 @@ mod dentry_state_tests {
         assert_eq!(fk_dentry_pin(&state, 1), 0);
         fk_dentry_end_rename(&state);
         assert_eq!(fk_dentry_pin(&state, 1), 1);
+        assert_eq!(fk_dentry_reclaimable(&state, 1, 0, 0), 0);
         assert_eq!(fk_dentry_begin_rename(&state), 0);
         assert_eq!(fk_dentry_hash(&state, 0), 0);
         assert_eq!(fk_dentry_ref(&state, -1), -1);
@@ -324,5 +351,127 @@ mod dentry_state_tests {
             }
         });
         assert_eq!(fk_dentry_mounted(&state), 0);
+    }
+}
+
+// Superblock tracks roots in the host; this state decides membership and LRU order.
+#[derive(Default)]
+pub struct DentryLru {
+    tracked: std::collections::HashSet<i64>,
+    nodes: HashMap<i64, (Option<i64>, Option<i64>)>,
+    first: Option<i64>,
+    last: Option<i64>,
+}
+impl DentryLru {
+    fn remove(&mut self, id: i64) {
+        let Some((prev, next)) = self.nodes.remove(&id) else {
+            return;
+        };
+        if let Some(prev) = prev {
+            self.nodes.get_mut(&prev).unwrap().1 = next;
+        } else {
+            self.first = next;
+        }
+        if let Some(next) = next {
+            self.nodes.get_mut(&next).unwrap().0 = prev;
+        } else {
+            self.last = prev;
+        }
+    }
+    fn idle(&mut self, id: i64) {
+        if self.nodes.contains_key(&id) {
+            return;
+        }
+        if let Some(last) = self.last {
+            self.nodes.get_mut(&last).unwrap().1 = Some(id);
+        } else {
+            self.first = Some(id);
+        }
+        self.nodes.insert(id, (self.last, None));
+        self.last = Some(id);
+    }
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_lru_new() -> *mut DentryLru {
+    Box::into_raw(Box::default())
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_dentry_lru_drop(lru: *mut DentryLru) {
+    drop(unsafe { Box::from_raw(lru) });
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_lru_register(lru: &mut DentryLru, id: i64, idle: i32) -> i32 {
+    if !lru.tracked.insert(id) {
+        return 0;
+    }
+    if idle != 0 {
+        lru.idle(id);
+    }
+    1
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_lru_unregister(lru: &mut DentryLru, id: i64) -> i32 {
+    if !lru.tracked.remove(&id) {
+        return 0;
+    }
+    lru.remove(id);
+    1
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_lru_acquire(lru: &mut DentryLru, id: i64) {
+    lru.remove(id);
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_lru_idle(lru: &mut DentryLru, id: i64) -> i32 {
+    if !lru.tracked.contains(&id) {
+        return 0;
+    }
+    lru.idle(id);
+    1
+}
+#[no_mangle]
+pub extern "C" fn fk_dentry_lru_clear(lru: &mut DentryLru) {
+    *lru = DentryLru::default();
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_dentry_lru_snapshot(
+    lru: &DentryLru,
+    output: *mut i64,
+    capacity: usize,
+) -> usize {
+    if capacity >= lru.nodes.len() {
+        let mut cursor = lru.first;
+        let mut i = 0;
+        while let Some(id) = cursor {
+            unsafe {
+                output.add(i).write(id);
+            }
+            cursor = lru.nodes[&id].1;
+            i += 1;
+        }
+    }
+    lru.nodes.len()
+}
+#[cfg(test)]
+mod lru_tests {
+    use super::*;
+    #[test]
+    fn tracking_acquire_idle_and_unregister() {
+        let mut lru = DentryLru::default();
+        assert_eq!(fk_dentry_lru_idle(&mut lru, 1), 0);
+        assert_eq!(fk_dentry_lru_register(&mut lru, 1, 1), 1);
+        assert_eq!(fk_dentry_lru_register(&mut lru, 2, 1), 1);
+        assert_eq!(fk_dentry_lru_register(&mut lru, 1, 1), 0);
+        fk_dentry_lru_acquire(&mut lru, 1);
+        assert_eq!(fk_dentry_lru_idle(&mut lru, 1), 1);
+        assert_eq!(fk_dentry_lru_idle(&mut lru, 1), 1);
+        let mut ids = [0; 2];
+        assert_eq!(
+            unsafe { fk_dentry_lru_snapshot(&lru, ids.as_mut_ptr(), 2) },
+            2
+        );
+        assert_eq!(ids, [2, 1]);
+        assert_eq!(fk_dentry_lru_unregister(&mut lru, 2), 1);
+        assert_eq!(fk_dentry_lru_unregister(&mut lru, 2), 0);
     }
 }

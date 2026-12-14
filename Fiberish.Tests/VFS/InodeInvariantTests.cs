@@ -8,6 +8,43 @@ public class InodeInvariantTests
 {
 #if FIBER_NATIVE_KERNEL
     [Fact]
+    public void NativeAliasesLruAndOpenDescriptionStayConsistent()
+    {
+        var sb = new TestSuperBlock();
+        var root = new Dentry(FsName.Empty, null, null, sb);
+        root.Parent = root;
+        sb.Root = root;
+        var inode = new TestInode(98, sb);
+        inode.SetInitialLinkCount(1, "test");
+        var first = new Dentry(FsName.FromString("first"), inode, root, sb);
+        var second = new Dentry(FsName.FromString("second"), inode, root, sb);
+        Assert.Equal(new[] { first, second }, inode.Dentries);
+        Assert.False(first.IsNegative);
+        first.Get("test");
+        Assert.DoesNotContain(first, sb.SnapshotDentryLru());
+        first.Put("test");
+        Assert.Equal(first, sb.SnapshotDentryLru().Last());
+        Assert.True(first.UnbindInode("test"));
+        Assert.True(first.IsNegative);
+        Assert.Equal(new[] { second }, inode.Dentries);
+
+        var file = new LinuxFile(second, FileFlags.O_PATH, null);
+        file.Position = 123;
+        Assert.Equal(125, file.Seek(2, 1, 0, false));
+        Assert.Equal(-22, file.Seek(-1, 0, 0, false));
+        Assert.Equal(-29, file.Seek(0, 0, 0, true));
+        file.Get();
+        file.Close();
+        Assert.False(file.IsClosed);
+        Assert.Equal(125, file.Position);
+        Assert.Equal(FileFlags.O_PATH, file.Flags);
+        file.Close();
+        Assert.True(file.IsClosed);
+        file.Close();
+        Assert.Throws<InvalidOperationException>(() => file.Get());
+    }
+
+    [Fact]
     public void ConcurrentTypedReferencesPreserveCountsAndLinkedInode()
     {
         var inode = new TestInode(99, new TestSuperBlock());
