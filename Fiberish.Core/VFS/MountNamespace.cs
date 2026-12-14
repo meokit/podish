@@ -162,10 +162,11 @@ public class MountNamespace
         using (EnterNamespaceScope())
         {
 #if FIBER_NATIVE_KERNEL
-            if (!_index.CanRegister(mount, parent, mountPoint)) return false;
+            var action = _index.PrepareRegister(mount, parent, mountPoint);
+            if (action == 0) return false;
+            if (action == 2 && !mount.TryAttach(mountPoint, parent)) return false;
 #else
             if (HasMountAtCore(parent, mountPoint) || ContainsMount(mount)) return false;
-#endif
             if (mount.IsAttached)
             {
                 if (!ReferenceEquals(mount.Parent, parent) || !ReferenceEquals(mount.MountPoint, mountPoint))
@@ -173,12 +174,15 @@ public class MountNamespace
             }
             else if (!mount.TryAttach(mountPoint, parent))
                 return false;
+#endif
 
             // Mount namespace owns one reference while attached.
             mount.Get();
 
             AddMount(mount, parent, mountPoint);
+#if !FIBER_NATIVE_KERNEL
             IncrementEvent();
+#endif
         }
         _pollNotifications.Signal(PollEvents.POLLPRI | PollEvents.POLLERR);
         return true;
@@ -253,6 +257,18 @@ public class MountNamespace
     /// </summary>
     private static string BuildMountPath(Mount mount)
     {
+#if FIBER_NATIVE_KERNEL
+        using var path = new NativeMountPath();
+        var current = mount;
+        while (current != null)
+        {
+            var mountPoint = current.MountPoint;
+            if (mountPoint == null) { path.Push(""); break; }
+            if (mountPoint.Name != "/") path.Push(mountPoint.Name.ToString());
+            current = current.Parent;
+        }
+        return path.Finish();
+#else
         var parts = new List<string>();
         var current = mount;
 
@@ -275,6 +291,7 @@ public class MountNamespace
 
         parts.Reverse();
         return "/" + string.Join("/", parts);
+#endif
     }
 
     /// <summary>
@@ -341,6 +358,16 @@ public class MountNamespace
 
     private static string BuildFileSystemRoot(Dentry dentry, Dentry fsRoot)
     {
+#if FIBER_NATIVE_KERNEL
+        using var path = new NativeMountPath();
+        while (NativeMountPath.Step(false, true, ReferenceEquals(dentry, fsRoot), false, false,
+                   dentry.Parent != null, ReferenceEquals(dentry.Parent, dentry)) == 1)
+        {
+            path.Push(dentry.Name.ToString());
+            dentry = dentry.Parent!;
+        }
+        return path.Finish();
+#else
         var parts = new List<string>();
         while (!ReferenceEquals(dentry, fsRoot))
         {
@@ -350,10 +377,28 @@ public class MountNamespace
         }
         parts.Reverse();
         return "/" + string.Join('/', parts);
+#endif
     }
 
     private static bool TryBuildPath(PathLocation location, PathLocation root, out string path)
     {
+#if FIBER_NATIVE_KERNEL
+        using var builder = new NativeMountPath();
+        var dentry = location.Dentry;
+        var mount = location.Mount;
+        while (true)
+        {
+            var action = NativeMountPath.Step(true, dentry != null,
+                ReferenceEquals(dentry, root.Dentry) && ReferenceEquals(mount, root.Mount),
+                dentry != null && mount != null && ReferenceEquals(dentry, mount.Root), mount?.Parent != null,
+                dentry?.Parent != null, dentry != null && ReferenceEquals(dentry.Parent, dentry));
+            if (action == 0) { path = builder.Finish(); return true; }
+            if (action < 0) { path = string.Empty; return false; }
+            if (action == 2) { dentry = mount!.MountPoint; mount = mount.Parent; continue; }
+            builder.Push(dentry!.Name.ToString());
+            dentry = dentry.Parent;
+        }
+#else
         var parts = new List<string>();
         var dentry = location.Dentry;
         var mount = location.Mount;
@@ -377,6 +422,7 @@ public class MountNamespace
         }
         path = string.Empty;
         return false; // Outside the root captured at open, not a path relative to the new caller.
+#endif
     }
 
     public void Get()

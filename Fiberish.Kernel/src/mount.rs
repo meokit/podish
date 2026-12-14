@@ -119,9 +119,168 @@ pub unsafe extern "C" fn fk_mount_snapshot(
     count
 }
 
+/// Path component buffer stores UTF-16 so managed display strings are unchanged.
+#[derive(Default)]
+pub struct MountPath {
+    parts: Vec<Vec<u16>>,
+}
+#[no_mangle]
+pub extern "C" fn fk_mount_path_new() -> *mut MountPath {
+    Box::into_raw(Box::default())
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_mount_path_drop(path: *mut MountPath) {
+    if !path.is_null() {
+        drop(Box::from_raw(path));
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_mount_path_push(path: *mut MountPath, chars: *const u16, len: usize) {
+    if let Some(path) = path.as_mut() {
+        let part = if len == 0 {
+            vec![]
+        } else if chars.is_null() {
+            return;
+        } else {
+            std::slice::from_raw_parts(chars, len).to_vec()
+        };
+        path.parts.push(part);
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn fk_mount_path_result(
+    path: *const MountPath,
+    out: *mut u16,
+    cap: usize,
+) -> usize {
+    let Some(path) = path.as_ref() else {
+        return 0;
+    };
+    let len =
+        1 + path.parts.iter().map(Vec::len).sum::<usize>() + path.parts.len().saturating_sub(1);
+    if !out.is_null() && cap >= len {
+        let mut i = 0;
+        *out.add(i) = b'/' as u16;
+        i += 1;
+        for (index, part) in path.parts.iter().rev().enumerate() {
+            if index != 0 {
+                *out.add(i) = b'/' as u16;
+                i += 1;
+            }
+            std::ptr::copy_nonoverlapping(part.as_ptr(), out.add(i), part.len());
+            i += part.len();
+        }
+    }
+    len
+}
+/// 0 complete, 1 append component and go up, 2 cross mount, -1 outside root.
+#[no_mangle]
+pub extern "C" fn fk_mount_path_step(
+    mode: i32,
+    exists: i32,
+    at_root: i32,
+    at_mount_root: i32,
+    mount_parent: i32,
+    parent: i32,
+    self_parent: i32,
+) -> i32 {
+    if exists == 0 {
+        return if mode == 1 { -1 } else { 0 };
+    }
+    if at_root != 0 {
+        return 0;
+    }
+    if mode == 1 && at_mount_root != 0 && mount_parent != 0 {
+        return 2;
+    }
+    if parent == 0 || self_parent != 0 {
+        return if mode == 1 { -1 } else { 0 };
+    }
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fk_mount_remount_plan(
+    requested: u32,
+    current: u32,
+    fuse: i32,
+    layer: i32,
+    privileged: i32,
+    result: *mut u32,
+) -> i32 {
+    let Some(result) = result.as_mut() else {
+        return -22;
+    };
+    let mut flags = requested;
+    if fuse != 0 {
+        if privileged == 0 {
+            return -1;
+        }
+        flags |= 2 | 4;
+    }
+    if layer != 0 && flags & 1 == 0 {
+        return -30;
+    }
+    *result = (current & !15) | (flags & 15);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fk_mount_bind_plan(
+    requested: u32,
+    source_flags: u32,
+    source_fuse: i32,
+    target_fuse: i32,
+    privileged: i32,
+    result: *mut u32,
+) -> i32 {
+    let Some(result) = result.as_mut() else {
+        return -22;
+    };
+    if (source_fuse != 0 || target_fuse != 0) && privileged == 0 {
+        return -1;
+    }
+    *result = (requested | source_flags) & 15;
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registration_transaction_keeps_event_and_identity() {
+        let mut index = MountIndex::default();
+        assert_eq!(fk_mount_register_prepare(&index, 1, 0, 10, 0, 0, 0), 2);
+        assert_eq!(fk_mount_register_commit(&mut index, 1, 0, 10), 1);
+        assert_eq!(index.event, 1);
+        assert_eq!(fk_mount_register_prepare(&index, 2, 0, 10, 0, 0, 0), 0);
+        assert_eq!(fk_mount_unregister_commit(&mut index, 1), 1);
+        assert_eq!(index.event, 1); // host drops the mount reference before publishing
+        fk_mount_notify(&mut index);
+        assert_eq!(index.event, 2);
+        assert_eq!(fk_mount_unregister_commit(&mut index, 1), 0);
+    }
+
+    #[test]
+    fn proc_path_uses_utf16_and_preserves_order() {
+        unsafe {
+            let path = fk_mount_path_new();
+            let leaf: Vec<_> = "leaf".encode_utf16().collect();
+            let parent: Vec<_> = "目录".encode_utf16().collect();
+            fk_mount_path_push(path, leaf.as_ptr(), leaf.len());
+            fk_mount_path_push(path, parent.as_ptr(), parent.len());
+            let len = fk_mount_path_result(path, std::ptr::null_mut(), 0);
+            let mut result = vec![0; len];
+            assert_eq!(
+                fk_mount_path_result(path, result.as_mut_ptr(), result.len()),
+                len
+            );
+            assert_eq!(String::from_utf16(&result).unwrap(), "/目录/leaf");
+            assert_eq!(fk_mount_path_step(1, 1, 0, 1, 1, 1, 0), 2);
+            assert_eq!(fk_mount_path_step(1, 1, 0, 0, 0, 0, 0), -1);
+            fk_mount_path_drop(path);
+        }
+    }
     #[test]
     fn identity_duplicates_and_reinsertion() {
         let mut i = MountIndex::default();
@@ -261,6 +420,57 @@ pub extern "C" fn fk_mount_can_register(
         && !index.mounts.contains_key(&id)
         && !index.locations.contains_key(&(parent, dentry))
         && (attached == 0 || (parent == attached_parent && dentry == attached_dentry))) as i32
+}
+
+// 0 rejects; 1 uses an already-attached mount; 2 requests an attach effect.
+#[no_mangle]
+pub extern "C" fn fk_mount_register_prepare(
+    index: &MountIndex,
+    id: u64,
+    parent: u64,
+    dentry: u64,
+    attached: i32,
+    attached_parent: u64,
+    attached_dentry: u64,
+) -> i32 {
+    if fk_mount_can_register(
+        index,
+        id,
+        parent,
+        dentry,
+        attached,
+        attached_parent,
+        attached_dentry,
+    ) == 0
+    {
+        0
+    } else if attached != 0 {
+        1
+    } else {
+        2
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fk_mount_register_commit(
+    index: &mut MountIndex,
+    id: u64,
+    parent: u64,
+    dentry: u64,
+) -> i32 {
+    if !index.insert(id, parent, dentry) {
+        return 0;
+    }
+    index.event = index.event.wrapping_add(1);
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn fk_mount_unregister_commit(index: &mut MountIndex, id: u64) -> i32 {
+    if !index.remove(id) {
+        return 0;
+    }
+    1
 }
 
 // Linux errno values follow the host's existing mount API validation order.

@@ -24,21 +24,22 @@ internal sealed class NativeMountIndex
         var mountId = fk_mount_lookup(_index, (ulong)(parent?.Id ?? 0), checked((ulong)dentry.Id));
         return mountId == 0 ? null : _roots[mountId];
     }
-    internal bool CanRegister(Mount mount, Mount? parent, Dentry point) =>
-        fk_mount_can_register(_index, (ulong)mount.Id, (ulong)(parent?.Id ?? 0), checked((ulong)point.Id),
-            mount.IsAttached ? 1 : 0, (ulong)(mount.Parent?.Id ?? 0), (ulong)(mount.MountPoint?.Id ?? 0)) != 0;
+    internal int PrepareRegister(Mount mount, Mount? parent, Dentry point) =>
+        fk_mount_register_prepare(_index, (ulong)mount.Id, (ulong)(parent?.Id ?? 0), checked((ulong)point.Id),
+            mount.IsAttached ? 1 : 0, (ulong)(mount.Parent?.Id ?? 0), (ulong)(mount.MountPoint?.Id ?? 0));
     internal void Add(Mount mount, Mount? parent, Dentry point)
     {
         var id = (ulong)mount.Id;
         var pointId = checked((ulong)point.Id);
-        if (fk_mount_insert(_index, id, (ulong)(parent?.Id ?? 0), pointId) == 0)
+        _roots.EnsureCapacity(checked(_roots.Count + 1));
+        if (fk_mount_register_commit(_index, id, (ulong)(parent?.Id ?? 0), pointId) == 0)
             throw new InvalidOperationException("Mount location or mount instance is already registered");
         _roots.Add(id, mount);
     }
     internal void Remove(Mount mount)
     {
         var id = (ulong)mount.Id;
-        if (fk_mount_remove(_index, id) != 0) _roots.Remove(id);
+        if (fk_mount_unregister_commit(_index, id) != 0) _roots.Remove(id);
     }
     internal unsafe Mount[] Snapshot()
     {
@@ -68,9 +69,9 @@ internal sealed class NativeMountIndex
     [DllImport(Lib)] private static extern void fk_mount_notify(Handle index);
     [DllImport(Lib)] private static extern int fk_mount_contains(Handle index, ulong id);
     [DllImport(Lib)] private static extern ulong fk_mount_lookup(Handle index, ulong parent, ulong dentry);
-    [DllImport(Lib)] private static extern int fk_mount_can_register(Handle index, ulong id, ulong parent, ulong dentry, int attached, ulong attachedParent, ulong attachedDentry);
-    [DllImport(Lib)] private static extern int fk_mount_insert(Handle index, ulong id, ulong parent, ulong dentry);
-    [DllImport(Lib)] private static extern int fk_mount_remove(Handle index, ulong id);
+    [DllImport(Lib)] private static extern int fk_mount_register_prepare(Handle index, ulong id, ulong parent, ulong dentry, int attached, ulong attachedParent, ulong attachedDentry);
+    [DllImport(Lib)] private static extern int fk_mount_register_commit(Handle index, ulong id, ulong parent, ulong dentry);
+    [DllImport(Lib)] private static extern int fk_mount_unregister_commit(Handle index, ulong id);
     [DllImport(Lib)] private static extern nuint fk_mount_count(Handle index);
     [DllImport(Lib)] private static extern unsafe nuint fk_mount_snapshot(Handle index, ulong* output, nuint capacity);
 }
