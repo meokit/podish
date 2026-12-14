@@ -12,6 +12,10 @@ shared futex and FD tables, per-round borrows and direct SVC coverage.
 The [file-read completion policy](../Fiberish.Kernel/src/page_read.rs)
 also runs in both builds. Native validates the address-space generation.
 Browser uses a per-VMA generation to avoid retrying unrelated reads.
+The shared [host read queue](../Fiberish.Kernel/src/io_queue.rs) owns
+submission order, active requests and completion tickets for
+[Browser OPFS reads](browser-rust-syscalls.md#silkfs-外置文件异步读取).
+Native tests exercise the same queue with a simulated transport.
 
 See the [migration plan](native-rust-roadmap.md) for the scope and verification criteria.
 

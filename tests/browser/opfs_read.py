@@ -1,4 +1,4 @@
-"""Prove a sibling makes progress during a cold OPFS read on AArch64 Browser."""
+"""Prove a sibling makes progress during a cold OPFS read on Browser."""
 
 import argparse
 import functools
@@ -59,7 +59,8 @@ def run_case(browser, options, case):
         fixture = Path(temp)
         guest = fixture / "guest"
         define = [] if case == "read" else [f"-DTEST_{case.upper()}"]
-        subprocess.run([options.zig, "cc", "-target", "aarch64-linux-musl", "-O3", "-static", "-s",
+        target = "x86-linux-musl" if options.arch == "i386" else "aarch64-linux-musl"
+        subprocess.run([options.zig, "cc", "-target", target, "-O3", "-static", "-s",
                         *define, HERE / "opfs_read_guest.c", "-o", guest], check=True)
         write_fixture(fixture, guest.read_bytes(), extra_dirs=["/data", "/run"])
         requested = Event()
@@ -108,6 +109,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wwwroot", type=Path)
     parser.add_argument("--chromium", type=Path, help="installed Chromium executable")
+    parser.add_argument("--arch", choices=("aarch64", "i386"), default="aarch64")
     parser.add_argument("--vcpus", type=int, choices=(1, 2, 3, 4), default=1)
     parser.add_argument("--zig", default="zig")
     options = parser.parse_args()
@@ -115,7 +117,7 @@ def main():
         browser = playwright.chromium.launch(executable_path=options.chromium)
         for case in ("read", "pread", "mmap"):
             run_case(browser, options, case)
-            print(f"OPFS {case} ({options.vcpus} vCPU): passed")
+            print(f"{options.arch} OPFS {case} ({options.vcpus} vCPU): passed")
         browser.close()
 
 

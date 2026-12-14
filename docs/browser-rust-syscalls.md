@@ -99,6 +99,27 @@ done
 
 将 `CHROME` 设为 Chrome 可执行文件路径。使用 Playwright 安装的 Chromium 时可去掉 `--chromium "$CHROME"`。
 
+## SilkFS 外置文件异步读取
+
+第 9 批覆盖启用软件页缓存的持久卷。普通读、定位读和文件映射缺页可以在缓存未命中时挂起当前任务。已驻留的页继续从缓存读取。内联数据、SQLite 元数据、打开文件、写入和刷盘仍可能同步占用调度线程。具体文件系统操作仍由 C# 发起，vCPU 还不能独立执行这些系统调用。
+
+1. [SilkInode](../Fiberish.Core/VFS/SilkFileSystemAdapter.cs) 按文件页提交最多 4096 字节的请求。普通读在恢复时重查 inode 版本和驻留页，保留并发写入的数据。缺页由现有的 VMA 完成路径重验。
+2. 每个卷拥有一个 [Rust 请求队列](../Fiberish.Kernel/src/io_queue.rs)，同一时间最多容纳 32 个请求，其中最多 16 个交给 Worker。请求按提交顺序派发，按独立 ID 取回结果。队列满时，[调度器桥接层](../Fiberish.Core/Core/BrowserHostReads.cs)挂起申请者。释放槽位时会唤醒等待者，即使取消操作没有产生 Worker 中断。
+3. [OPFS Worker](../Podish.Browser/frontend/public/podish-opfs-payload-worker.mjs) 按顺序处理同一卷的操作，避免后续写入或关闭越过等待中的读取。每个异步请求使用独立的共享缓冲区。完成后通过与 HTTP 共用的 `IRQ_HTTP_RPC` 通知调度器，调度器按 ID 检查结果。仅在同步复制结果的瞬间固定目标缓冲区。
+4. 信号中断返回 `-ERESTARTSYS`，单次请求含排队至多等待 30 秒，超时返回 `-EIO`。任务退出时释放票据并取消对应邮箱。迟到的回复无法改写下一个请求的缓冲区。
+
+[Chrome 回归](../tests/browser/opfs_read.py)在同源卷上启动两次。第一次写入 16 KiB 文件并执行 fsync，第二次只在测试服务器提供的 Worker 脚本里暂停首个异步请求。此时另一个任务必须完成 tmpfs 写入。恢复后检查跨页的 5120 字节和共享偏移，mmap 用例在首次访问前关闭读取者的 fd。
+
+```sh
+python3 -B tests/browser-storage/opfs_handle_smoke.py
+for n in 1 2 4; do
+  python3 -B tests/browser/opfs_read.py "$OUT/wwwroot" --vcpus "$n" --chromium "$CHROME"
+done
+python3 -B tests/browser/opfs_read.py "$I386_OUT/wwwroot" --arch i386 --chromium "$CHROME"
+```
+
+上面的 `OUT` 指向 AArch64 SMP 发布目录，`I386_OUT` 指向单核 i386 发布目录。两个版本共通过 12 个 OPFS 场景。该测试验证等待期间的任务进度和恢复后的数据正确性，不衡量吞吐量。
+
 ## Chrome 对照
 
 只和 `main` 对比。按[构建步骤](browser-smp.md#复现)设置 `TC`、`NetstackRustToolchain` 和当前分支的 `OUT`。从本地 `main` 建立独立工作树，使用相同工具链和配置发布。脚本要求两个不同的发布目录。每种负载只编译一次 guest ELF，交替运行两份发布包，校验结果并输出 Chrome 版本、ELF SHA-256、每次耗时和中位数比值。
@@ -128,7 +149,8 @@ git worktree remove "$BASE/src"
 
 ## 接下来
 
-1. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
-2. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
-3. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。
-4. 推进 Rust 地址空间、页固定和失效协议，再扩大文件映射的直接访问范围。具体文件系统和设备继续通过驱动请求处理。
+1. 按[文件系统路线图](native-rust-roadmap.md#browser-filesystem-migration)把现有 Rust VFS、路径解析、目录项和挂载状态接入 wasm32。随后迁移 tmpfs、memfd 和页缓存。
+2. 用实际工作负载的 `calls` 和 `owner_us` 选择下一批高频操作。生命周期 guest 刻意用 lseek 强制经过调度线程，其调用比例无法代表普通程序。
+3. 扩大用户缓冲区前验证跨页写入的原子提交、可执行别名和失效顺序。最后一次关闭和驱动调用保留在调度线程。
+4. 为等待者和普通就绪任务增加带代次的执行权交接，验证信号中断、退出和检查点后再允许 Worker 独立继续执行。
+5. 推进 Rust 地址空间、页固定和失效协议，再扩大文件映射的直接访问范围。尚未迁移的文件系统和设备继续通过驱动请求处理。
