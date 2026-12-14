@@ -3,3 +3,10 @@ name = "fiberish_kernel"
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+# The Browser links the existing SQLite archive containing the OPFS VFS.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rusqlite = { version = "0.44", default-features = false, features = ["cache"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusqlite = { version = "0.44", default-features = false, features = ["cache", "bundled"] }

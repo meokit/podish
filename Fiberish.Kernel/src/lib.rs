@@ -68,6 +68,7 @@ mod scheduler;
 mod shmem;
 #[cfg(not(target_arch = "wasm32"))]
 mod signal;
+mod silk_db;
 mod silk_metadata;
 mod silk_payload;
 mod silk_sync;
