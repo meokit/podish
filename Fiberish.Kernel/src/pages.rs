@@ -689,6 +689,117 @@ pub unsafe extern "C" fn fk_alias_small_find(
         .find(|&i| index.mm[i] == mm && index.vma[i] == vma)
         .map_or(-1, |i| i as i32)
 }
+/// Host-page slot generations and free-list selection. Calls are serialized
+/// by the host page gate; managed memory holds the slot payloads.
+#[derive(Default)]
+pub struct HostSlotDirectory {
+    generations: Vec<u32>,
+    live: Vec<bool>,
+    free: Vec<usize>,
+    next: usize,
+}
+#[no_mangle]
+pub extern "C" fn fk_host_slots_new() -> *mut HostSlotDirectory {
+    Box::into_raw(Box::new(HostSlotDirectory::default()))
+}
+/// # Safety
+/// Directory must be live and unused after this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_host_slots_drop(dir: *mut HostSlotDirectory) {
+    if !dir.is_null() {
+        drop(unsafe { Box::from_raw(dir) });
+    }
+}
+/// # Safety
+/// Directory must be live and exclusively accessed under its host gate.
+#[no_mangle]
+pub unsafe extern "C" fn fk_host_slots_peek(dir: *const HostSlotDirectory) -> usize {
+    let dir = unsafe { &*dir };
+    dir.free.last().copied().unwrap_or(dir.next)
+}
+/// # Safety
+/// Directory and generation must be live and exclusively accessed.
+#[no_mangle]
+pub unsafe extern "C" fn fk_host_slots_rent(
+    dir: *mut HostSlotDirectory,
+    generation: *mut u32,
+) -> usize {
+    let dir = unsafe { &mut *dir };
+    let slot = if let Some(slot) = dir.free.pop() {
+        slot
+    } else {
+        let slot = dir.next;
+        dir.next += 1;
+        if slot == dir.generations.len() {
+            dir.generations.push(0);
+            dir.live.push(false);
+        }
+        slot
+    };
+    let next = dir.generations[slot].wrapping_add(1).max(1);
+    dir.generations[slot] = next;
+    dir.live[slot] = true;
+    unsafe { *generation = next };
+    slot
+}
+/// # Safety
+/// Directory must be live and exclusively accessed.
+#[no_mangle]
+pub unsafe extern "C" fn fk_host_slots_release(
+    dir: *mut HostSlotDirectory,
+    slot: usize,
+    generation: u32,
+) -> i32 {
+    let dir = unsafe { &mut *dir };
+    if slot >= dir.next || !dir.live[slot] || dir.generations[slot] != generation {
+        return 0;
+    }
+    dir.live[slot] = false;
+    dir.free.push(slot);
+    1
+}
+/// # Safety
+/// Directory must be live and exclusively accessed.
+#[no_mangle]
+pub unsafe extern "C" fn fk_host_slots_free_count(dir: *const HostSlotDirectory) -> usize {
+    unsafe { &*dir }.free.len()
+}
+/// Clear allocation state but keep generations, so stale handles cannot revive.
+/// # Safety
+/// Directory must be live and exclusively accessed.
+#[no_mangle]
+pub unsafe extern "C" fn fk_host_slots_reset(dir: *mut HostSlotDirectory) {
+    let dir = unsafe { &mut *dir };
+    dir.live.fill(false);
+    dir.free.clear();
+    dir.next = 0;
+}
+#[cfg(test)]
+mod host_slot_tests {
+    use super::*;
+    #[test]
+    fn generation_rejects_stale_release_across_reuse_and_reset() {
+        unsafe {
+            let d = fk_host_slots_new();
+            let mut first = 0;
+            assert_eq!(fk_host_slots_peek(d), 0);
+            assert_eq!(fk_host_slots_rent(d, &mut first), 0);
+            assert_eq!(fk_host_slots_release(d, 0, first), 1);
+            let mut second = 0;
+            assert_eq!(fk_host_slots_rent(d, &mut second), 0);
+            assert_ne!(first, second);
+            assert_eq!(fk_host_slots_release(d, 0, first), 0);
+            fk_host_slots_reset(d);
+            let mut third = 0;
+            assert_eq!(fk_host_slots_rent(d, &mut third), 0);
+            assert_ne!(second, third);
+            assert_eq!(fk_host_slots_release(d, 0, second), 0);
+            assert_eq!(fk_host_slots_release(d, 0, third), 1);
+            fk_host_slots_drop(d);
+        }
+    }
+}
+
 #[cfg(test)]
 mod alias_tests {
     use super::*;

@@ -315,6 +315,21 @@ public sealed class AddressSpacePolicy : IDisposable
     private static long ReclaimFromCaches(List<(AddressSpace Cache, AddressSpaceCacheClass Class)> caches,
         long targetFreeBytes)
     {
+#if FIBER_NATIVE_KERNEL
+        if (targetFreeBytes <= 0) return 0;
+        using var plan = new NativeReclaimPlan(targetFreeBytes);
+        for (var i = 0; i < caches.Count; i++)
+        {
+            var (cache, cacheClass) = caches[i];
+            if (NativePressure.fk_pressure_candidate((int)cacheClass, 0) == 0) continue;
+            foreach (var state in cache.SnapshotPageStates())
+                plan.Add(i, state.PageIndex, cacheClass, state.Dirty, state.LastAccessTimestamp);
+        }
+        plan.Sort();
+        while (plan.Next(out var cache, out var page))
+            if (caches[cache].Cache.TryEvictCleanPage(page)) plan.Succeeded();
+        return plan.Freed;
+#else
         if (targetFreeBytes <= 0) return 0;
         var candidates = new List<(AddressSpace Cache, uint PageIndex, long LastAccessTimestamp)>();
         foreach (var (cache, cacheClass) in caches)
@@ -355,6 +370,7 @@ public sealed class AddressSpacePolicy : IDisposable
             }
 
         return freed;
+#endif
     }
 
     private sealed class State

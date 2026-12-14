@@ -750,7 +750,11 @@ internal sealed class HostPageTableState
     internal BackingRunLease? ActiveBackingRun;
     internal int RunPinCount(nint pointer) => ActiveBackingRun?.Contains(pointer) == true ? 1 : 0;
     public readonly Dictionary<IntPtr, int> SlotByPtr = [];
+#if FIBER_NATIVE_KERNEL
+    private readonly NativeHostPageSlots _nativeSlots = new();
+#else
     public readonly Stack<int> FreeSlots = [];
+#endif
 #if FIBER_AARCH64_SMP
     // Pool registration can grow the table while another lane is using a
     // retained page. Grow by publishing segments without moving live slots.
@@ -776,6 +780,26 @@ internal sealed class HostPageTableState
 
     public int RentSlot()
     {
+#if FIBER_NATIVE_KERNEL
+        var next = _nativeSlots.Peek();
+#if FIBER_AARCH64_SMP
+        EnsureSlotCapacity(checked(next + 1));
+#else
+        if (next >= Slots.Length) Array.Resize(ref Slots, checked(Math.Max(Slots.Length * 2, next + 1)));
+#endif
+        var rented = _nativeSlots.Rent(out var generation);
+        if (rented != next) throw new InvalidOperationException("Host-page slot changed during reservation.");
+        GetSlotRef(rented).Generation = generation;
+        if (rented >= SlotCount)
+        {
+#if FIBER_AARCH64_SMP
+            Volatile.Write(ref SlotCount, rented + 1);
+#else
+            SlotCount = rented + 1;
+#endif
+        }
+        return rented;
+#else
         if (FreeSlots.TryPop(out var slot))
             return slot;
 
@@ -790,6 +814,25 @@ internal sealed class HostPageTableState
 
         return SlotCount++;
 #endif
+#endif
+    }
+
+    public void ReleaseSlot(int slot, uint generation)
+    {
+#if FIBER_NATIVE_KERNEL
+        if (!_nativeSlots.Release(slot, generation)) throw new InvalidOperationException("Host-page slot generation changed during release.");
+#else
+        FreeSlots.Push(slot);
+#endif
+    }
+
+    public void ResetFreeSlots()
+    {
+#if FIBER_NATIVE_KERNEL
+        _nativeSlots.Reset();
+#else
+        FreeSlots.Clear();
+#endif
     }
 
     public void EnsureAdditionalFreshSlotCapacity(int additionalFreshSlots)
@@ -797,7 +840,11 @@ internal sealed class HostPageTableState
         if (additionalFreshSlots <= 0)
             return;
 
+#if FIBER_NATIVE_KERNEL
+        var reusableSlots = _nativeSlots.FreeCount;
+#else
         var reusableSlots = FreeSlots.Count;
+#endif
         var requiredFreshSlots = Math.Max(0, additionalFreshSlots - reusableSlots);
         if (requiredFreshSlots == 0)
             return;
@@ -1368,7 +1415,7 @@ internal struct HostPageRef
             state.SlotByPtr.Remove(slotRef.Page.Ptr);
             slotRef.Page = default;
             slotRef.InUse = false;
-            state.FreeSlots.Push(slot);
+            state.ReleaseSlot(slot, slotRef.Generation);
         }
 
         if (backingHandle.IsValid)
@@ -1925,12 +1972,14 @@ internal sealed class HostPageManager : IDisposable
 
         slot = state.RentSlot();
         ref var slotRef = ref state.GetSlotRef(slot);
+#if !FIBER_NATIVE_KERNEL
         unchecked
         {
             slotRef.Generation++;
             if (slotRef.Generation == 0)
                 slotRef.Generation = 1;
         }
+#endif
 
         slotRef.InUse = true;
         slotRef.Page = new HostPageData
@@ -1973,12 +2022,14 @@ internal sealed class HostPageManager : IDisposable
 #endif
         slot = state.RentSlot();
         ref var slotRef = ref state.GetSlotRef(slot);
+#if !FIBER_NATIVE_KERNEL
         unchecked
         {
             slotRef.Generation++;
             if (slotRef.Generation == 0)
                 slotRef.Generation = 1;
         }
+#endif
 
         slotRef.InUse = true;
         slotRef.Page = new HostPageData
@@ -2266,7 +2317,7 @@ internal sealed class HostPageManager : IDisposable
             }
 
             _state.SlotByPtr.Clear();
-            _state.FreeSlots.Clear();
+            _state.ResetFreeSlots();
             _state.SlotCount = 0;
         }
 

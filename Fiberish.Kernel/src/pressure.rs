@@ -363,6 +363,117 @@ pub unsafe extern "C" fn fk_locks_dispose(
     len
 }
 
+/// A reclaim plan owns generic filtering, LRU ordering and target progress;
+/// managed callers retain cache roots and perform the actual eviction.
+pub struct ReclaimPlan {
+    target: i64,
+    freed: i64,
+    cursor: usize,
+    candidates: Vec<(i64, u32, u32)>,
+}
+#[no_mangle]
+pub extern "C" fn fk_reclaim_plan_new(target: i64) -> *mut ReclaimPlan {
+    Box::into_raw(Box::new(ReclaimPlan {
+        target,
+        freed: 0,
+        cursor: 0,
+        candidates: Vec::new(),
+    }))
+}
+/// # Safety
+/// Plan must be live and unused after this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_reclaim_plan_drop(plan: *mut ReclaimPlan) {
+    if !plan.is_null() {
+        drop(unsafe { Box::from_raw(plan) });
+    }
+}
+/// # Safety
+/// Plan must be live and exclusively accessed.
+#[no_mangle]
+pub unsafe extern "C" fn fk_reclaim_plan_add(
+    plan: *mut ReclaimPlan,
+    cache: u32,
+    page: u32,
+    class: i32,
+    dirty: i32,
+    time: i64,
+) {
+    if class != 1 && dirty == 0 {
+        unsafe { &mut *plan }.candidates.push((time, cache, page));
+    }
+}
+/// # Safety
+/// Plan must be live and exclusively accessed.
+#[no_mangle]
+pub unsafe extern "C" fn fk_reclaim_plan_sort(plan: *mut ReclaimPlan) {
+    unsafe { &mut *plan }
+        .candidates
+        .sort_unstable_by_key(|c| c.0);
+}
+/// # Safety
+/// Plan and outputs must be live and exclusively accessed.
+#[no_mangle]
+pub unsafe extern "C" fn fk_reclaim_plan_next(
+    plan: *mut ReclaimPlan,
+    cache: *mut u32,
+    page: *mut u32,
+) -> i32 {
+    let plan = unsafe { &mut *plan };
+    unsafe {
+        *cache = 0;
+        *page = 0;
+    }
+    if plan.target <= 0 || plan.freed >= plan.target || plan.cursor >= plan.candidates.len() {
+        return 0;
+    }
+    let (_, c, p) = plan.candidates[plan.cursor];
+    plan.cursor += 1;
+    unsafe {
+        *cache = c;
+        *page = p;
+    }
+    1
+}
+/// # Safety
+/// Plan must be live and exclusively accessed.
+#[no_mangle]
+pub unsafe extern "C" fn fk_reclaim_plan_succeeded(plan: *mut ReclaimPlan) {
+    let plan = unsafe { &mut *plan };
+    plan.freed = plan.freed.saturating_add(4096);
+}
+/// # Safety
+/// Plan must remain live for this call.
+#[no_mangle]
+pub unsafe extern "C" fn fk_reclaim_plan_freed(plan: *const ReclaimPlan) -> i64 {
+    unsafe { &*plan }.freed
+}
+
+#[cfg(test)]
+mod reclaim_plan_tests {
+    use super::*;
+    #[test]
+    fn filters_sorts_and_stops_only_after_success() {
+        unsafe {
+            let plan = fk_reclaim_plan_new(4096);
+            fk_reclaim_plan_add(plan, 0, 1, 1, 0, 1);
+            fk_reclaim_plan_add(plan, 0, 2, 0, 1, 2);
+            fk_reclaim_plan_add(plan, 1, 3, 0, 0, 9);
+            fk_reclaim_plan_add(plan, 2, 4, 0, 0, 3);
+            fk_reclaim_plan_sort(plan);
+            let (mut cache, mut page) = (0, 0);
+            assert_eq!(fk_reclaim_plan_next(plan, &mut cache, &mut page), 1);
+            assert_eq!((cache, page), (2, 4));
+            assert_eq!(fk_reclaim_plan_next(plan, &mut cache, &mut page), 1);
+            assert_eq!((cache, page), (1, 3));
+            fk_reclaim_plan_succeeded(plan);
+            assert_eq!(fk_reclaim_plan_next(plan, &mut cache, &mut page), 0);
+            assert_eq!(fk_reclaim_plan_freed(plan), 4096);
+            fk_reclaim_plan_drop(plan);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
