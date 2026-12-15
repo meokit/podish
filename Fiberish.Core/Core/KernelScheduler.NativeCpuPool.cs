@@ -203,6 +203,7 @@ internal sealed unsafe class NativeCpuPool : IDisposable
     private bool _handleDisposed;
 
     internal int Lanes { get; }
+    internal bool InlineLaneZero => Lanes == 1;
     internal NativeRoundBuffers CurrentBuffers => _round;
 
     internal ulong CurrentGeneration
@@ -380,6 +381,7 @@ internal sealed unsafe class NativeCpuPool : IDisposable
 
     internal int Inline(ulong generation)
     {
+        if (!InlineLaneZero) return 0;
         lock (_gate)
         {
             if (!_roundActive || !_leaseHeld || _currentGeneration != generation) return 0;

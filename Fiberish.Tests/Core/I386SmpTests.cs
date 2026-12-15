@@ -392,8 +392,11 @@ public sealed class I386SmpTests
             if (number == X86SyscallNumbers.getcpu)
             {
                 Assert.Equal(owner, Environment.CurrentManagedThreadId);
-                Assert.Equal(owner, arm.LastGuestHostThreadId);
+                Assert.NotEqual(0, arm.LastGuestHostThreadId);
+                Assert.NotEqual(owner, arm.LastGuestHostThreadId);
+                Assert.NotEqual(0, x86.LastGuestHostThreadId);
                 Assert.NotEqual(owner, x86.LastGuestHostThreadId);
+                Assert.NotEqual(arm.LastGuestHostThreadId, x86.LastGuestHostThreadId);
                 Span<byte> cpu = stackalloc byte[8];
                 Assert.True(engine.CopyFromUser(Data, cpu));
                 Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(cpu));

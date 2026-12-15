@@ -99,11 +99,13 @@ public sealed class KernelSchedulerUrgentIngressTests
         Assert.InRange(pcAtIngress, Code + 8, Code + 16);
         Assert.True(progressAtIngress < 4096,
             $"The worker ran {progressAtIngress} loop iterations before servicing queued urgent work.");
+#if !FIBER_I386_SMP
         if (mixedOwner)
         {
             Assert.Equal(0, owner.LastVirtualCpu);
             Assert.Equal(ownerThread, owner.LastGuestHostThreadId);
         }
+#endif
         Assert.True(owner.Exited);
         Assert.True(worker.Exited);
         Assert.Equal(42, owner.ExitStatus);

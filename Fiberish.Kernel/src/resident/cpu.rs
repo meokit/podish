@@ -4,8 +4,9 @@
 //! Native and wasm32 builds. The C++ entry pointer is supplied by the managed
 //! owner; Rust never links the CPU library or stores a request pointer beyond
 //! the synchronous owner call. Every lane calls the validated entry directly
-//! through the shared resident worker step engine, with lane zero executed
-//! inline on the owner and the remaining lanes hosted by named Rust threads.
+//! through the shared resident worker step engine. SMP pools host all lanes,
+//! including lane zero, on named Rust threads; a single-vCPU pool keeps lane
+//! zero inline on the owner.
 
 /// Shared ABI version for `FiberCpuSliceRequestV1` and
 /// `FiberCpuSliceResultV1`.
@@ -144,8 +145,9 @@ pub struct SliceResult {
 pub type SliceEntry = unsafe extern "C" fn(*const SliceRequest, *mut SliceResult) -> i32;
 
 /// Per-lane timing and physical host-thread identity for one split round.
-/// Lane 0 preserves the caller-provided managed owner id (0 if left zero);
-/// peer lanes use stable nonzero opaque per-lane ids from the pool.
+/// Hosted lanes, including lane zero in an SMP pool, use stable nonzero opaque
+/// pool lane ids. An inactive lane zero and the inline single-vCPU lane zero
+/// preserve the caller-provided managed owner id (0 if left zero).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FkCpuLaneTimingV1 {
@@ -404,11 +406,12 @@ mod native {
         pool: NativePool,
         lanes: u32,
         entry: SliceEntry,
+        inline_lane_zero: bool,
         lane_tokens: [u32; MAX_LANES as usize],
         next_generation: AtomicU64,
         active_generation: AtomicU64,
         inline_started: AtomicBool,
-        submitted_peers: AtomicU64,
+        submitted_lanes: AtomicU64,
         invocation: UnsafeCell<Invocation>,
         validation: UnsafeCell<ValidationScratch>,
     }
@@ -846,13 +849,13 @@ mod native {
         })
     }
 
-    fn init_timings(pool: &CpuPool, timings: *mut FkCpuLaneTimingV1, count: u32) {
-        // Lane zero's host_thread_id is the caller-provided managed owner id
-        // and is preserved; peer ids are stable nonzero pool lane tokens.
+    fn init_timings(pool: &CpuPool, timings: *mut FkCpuLaneTimingV1, count: u32, active_mask: u64) {
+        // A hosted active lane zero runs on its named pool thread; an inline
+        // or inactive lane zero preserves the caller-provided managed id.
         // SAFETY: caller lends `count` timing records and initializes lane 0.
         let owner_id = unsafe { (*timings).host_thread_id };
         for lane in 0..count as usize {
-            let host_thread_id = if lane == 0 {
+            let host_thread_id = if lane == 0 && (pool.inline_lane_zero || active_mask & 1 == 0) {
                 owner_id
             } else {
                 pool.lane_tokens[lane]
@@ -1198,9 +1201,9 @@ mod native {
         crate::resident::StepOutcome::Complete
     }
 
-    fn wait_submitted_peers(pool: &CpuPool, submitted: u64) -> bool {
+    fn wait_submitted_lanes(pool: &CpuPool, submitted: u64) -> bool {
         let mut ok = true;
-        for lane in 1..pool.lanes as usize {
+        for lane in 0..pool.lanes as usize {
             if submitted & (1u64 << lane) == 0 {
                 continue;
             }
@@ -1234,11 +1237,12 @@ mod native {
 
     /// Create a Native CPU pool with `total_lanes` logical lanes.
     ///
-    /// Lane zero is executed inline on the owner through the shared worker
-    /// step engine; lanes `1..total_lanes` run on named Rust peer threads.
-    /// Returns null when `entry` is null, `total_lanes` is outside `1..=64`, or
-    /// thread startup fails. Startup failure stops and joins every peer thread
-    /// already started before returning.
+    /// A single-lane pool keeps lane zero inline on the owner through the
+    /// shared worker step engine. A pool with more than one lane starts named
+    /// Rust threads for every lane, including lane zero. Returns null when
+    /// `entry` is null, `total_lanes` is outside `1..=64`, or thread startup
+    /// fails. Startup failure stops and joins every thread already started
+    /// before returning.
     ///
     /// `entry` must be a valid process-lifetime function pointer returned by
     /// `FiberCpu_SliceEntryV1(1, 112, 144)`. It must be callable concurrently
@@ -1257,23 +1261,21 @@ mod native {
             return std::ptr::null_mut();
         }
         let handler: Arc<StepHandler> = Arc::new(lane_handler);
-        let pool = match NativePool::start_with_first_thread_lane(
-            1,
-            total_lanes as usize,
-            spin_us,
-            THREAD_NAME,
-            handler,
-        ) {
+        let inline_lane_zero = total_lanes == 1;
+        let pool = if inline_lane_zero {
+            NativePool::start_with_first_thread_lane(1, 1, spin_us, THREAD_NAME, handler)
+        } else {
+            NativePool::start(total_lanes as usize, spin_us, THREAD_NAME, handler)
+        };
+        let pool = match pool {
             Ok(pool) => pool,
             Err(_) => return std::ptr::null_mut(),
         };
         let mut lane_tokens = [0u32; MAX_LANES as usize];
-        for token in lane_tokens
-            .iter_mut()
-            .skip(1)
-            .take(total_lanes as usize - 1)
-        {
-            *token = next_lane_token();
+        if !inline_lane_zero {
+            for token in lane_tokens.iter_mut().take(total_lanes as usize) {
+                *token = next_lane_token();
+            }
         }
         let invocation = Invocation {
             entry,
@@ -1292,11 +1294,12 @@ mod native {
             pool,
             lanes: total_lanes,
             entry,
+            inline_lane_zero,
             lane_tokens,
             next_generation: AtomicU64::new(0),
             active_generation: AtomicU64::new(0),
             inline_started: AtomicBool::new(false),
-            submitted_peers: AtomicU64::new(0),
+            submitted_lanes: AtomicU64::new(0),
             invocation: UnsafeCell::new(invocation),
             validation: UnsafeCell::new(ValidationScratch::default()),
         }))
@@ -1304,7 +1307,8 @@ mod native {
 
     /// Begin one split round. Validates the fixed indexed primary buffers and
     /// optional follow-up plan, initializes per-lane timing records, starts
-    /// active peer lanes only and returns a nonzero monotonic generation.
+    /// every active hosted lane and returns a nonzero monotonic generation.
+    /// For a single-lane inline pool, lane zero waits for `fk_cpu_pool_inline_v1`.
     /// Returns 0 on failure with no outstanding borrowed state.
     ///
     /// # Safety
@@ -1338,8 +1342,9 @@ mod native {
         if pool.active_generation.load(Ordering::Acquire) != 0 {
             return 0;
         }
-        init_timings(pool, timings, count);
-        let Some(active_mask) = validate_primary_requests(requests, count) else {
+        let active_mask = validate_primary_requests(requests, count);
+        init_timings(pool, timings, count, active_mask.unwrap_or(0));
+        let Some(active_mask) = active_mask else {
             mark_all_failure_results(requests, results, count);
             return 0;
         };
@@ -1436,12 +1441,13 @@ mod native {
             return 0;
         }
         pool.inline_started.store(false, Ordering::Release);
-        pool.submitted_peers.store(0, Ordering::Release);
+        pool.submitted_lanes.store(0, Ordering::Release);
 
         let context = invocation_ptr as usize;
         let mut submitted = 0u64;
         let mut failed = false;
-        for lane in 1..count as usize {
+        let first_lane = usize::from(pool.inline_lane_zero);
+        for lane in first_lane..count as usize {
             if active_mask & (1u64 << lane) == 0 {
                 continue;
             }
@@ -1451,10 +1457,10 @@ mod native {
                 failed = true;
             }
         }
-        pool.submitted_peers.store(submitted, Ordering::Release);
+        pool.submitted_lanes.store(submitted, Ordering::Release);
         if failed {
             pool.pool.request_stop();
-            let _ = wait_submitted_peers(pool, submitted);
+            let _ = wait_submitted_lanes(pool, submitted);
             clear_invocation(pool);
             pool.active_generation.store(0, Ordering::Release);
             return 0;
@@ -1462,10 +1468,11 @@ mod native {
         generation
     }
 
-    /// Execute active lane zero inline on the owner exactly once. Returns 1
-    /// when lane zero is empty or its entry/result succeeded; returns 0 on
-    /// stale generation, duplicate inline call, submission failure or lane
-    /// failure. The round stays active until `fk_cpu_pool_end_v1`.
+    /// Execute active lane zero inline on the owner exactly once for a
+    /// single-lane pool. Returns 1 when lane zero is empty or its entry/result
+    /// succeeded; returns 0 on an SMP pool, stale generation, duplicate inline
+    /// call, submission failure or lane failure. The round stays active until
+    /// `fk_cpu_pool_end_v1`.
     ///
     /// # Safety
     /// `pool` must be a live pool with an active round matching `generation`;
@@ -1478,6 +1485,9 @@ mod native {
         // SAFETY: caller lends the active pool for this owner call.
         let pool = unsafe { &*pool };
         if pool.active_generation.load(Ordering::Acquire) != generation {
+            return 0;
+        }
+        if !pool.inline_lane_zero {
             return 0;
         }
         if pool
@@ -1512,9 +1522,10 @@ mod native {
         }
     }
 
-    /// Wait for every submitted peer, validate lane zero completion and release
-    /// the invocation context. Returns 1 only when all active lanes succeeded;
-    /// always releases the context for a matching active generation.
+    /// Wait for every submitted lane, validate inline lane zero completion for
+    /// a single-lane pool and release the invocation context. Returns 1 only
+    /// when all active lanes succeeded; always releases the context for a
+    /// matching active generation.
     ///
     /// # Safety
     /// `pool` must be a live pool with no concurrent owner calls; any matching
@@ -1532,8 +1543,11 @@ mod native {
         }
         // SAFETY: active invocation is stable until this call releases it.
         let invocation = unsafe { &*pool.invocation.get() };
-        let mut ok = wait_submitted_peers(pool, pool.submitted_peers.load(Ordering::Acquire));
-        if invocation.active_mask & 1 != 0 && !pool.inline_started.load(Ordering::Acquire) {
+        let mut ok = wait_submitted_lanes(pool, pool.submitted_lanes.load(Ordering::Acquire));
+        if pool.inline_lane_zero
+            && invocation.active_mask & 1 != 0
+            && !pool.inline_started.load(Ordering::Acquire)
+        {
             ok = false;
             // SAFETY: active lane zero owns slot zero in the fixed buffers.
             unsafe {
@@ -1545,7 +1559,7 @@ mod native {
         }
         clear_invocation(pool);
         pool.inline_started.store(false, Ordering::Release);
-        pool.submitted_peers.store(0, Ordering::Release);
+        pool.submitted_lanes.store(0, Ordering::Release);
         pool.active_generation.store(0, Ordering::Release);
         if ok {
             1
@@ -1567,7 +1581,7 @@ mod native {
         if pool.is_null() {
             return 0;
         }
-        let mut timings = [FkCpuLaneTimingV1::default(); MAX_LANES as usize];
+        let mut timings = [FkCpuLaneTimingV1::default(); 64];
         // SAFETY: all buffers live through end; plan is null for this wrapper.
         let generation = unsafe {
             fk_cpu_pool_begin_v1(
@@ -1583,7 +1597,11 @@ mod native {
             return 0;
         }
         // SAFETY: split round generation is active.
-        let inline = unsafe { fk_cpu_pool_inline_v1(pool, generation) };
+        let inline = if unsafe { (*pool).inline_lane_zero } {
+            unsafe { fk_cpu_pool_inline_v1(pool, generation) }
+        } else {
+            1
+        };
         // SAFETY: end always runs after begin, even after inline failure.
         let end = unsafe { fk_cpu_pool_end_v1(pool, generation) };
         if inline == 1 && end == 1 {
@@ -1593,12 +1611,12 @@ mod native {
         }
     }
 
-    /// Stop, join every peer thread and release the pool.
+    /// Stop, join every hosted lane thread and release the pool.
     ///
     /// # Safety
     /// `pool` must be null or a pointer returned by `fk_cpu_pool_new_v1` that
     /// has not been dropped and has no active, concurrent or re-entrant round.
-    /// Drop joins every started peer thread before returning; no borrowed
+    /// Drop joins every started lane thread before returning; no borrowed
     /// request/result/entry state is accessed after join.
     #[no_mangle]
     pub unsafe extern "C" fn fk_cpu_pool_drop_v1(pool: *mut CpuPool) {
@@ -1674,7 +1692,7 @@ mod tests {
         gate_lane: AtomicI32,
         gate_open: AtomicBool,
         observed: Mutex<Vec<CallRecord>>,
-        ids: Mutex<Vec<(u32, ThreadId)>>,
+        ids: Mutex<Vec<(u32, ThreadId, String)>>,
     }
 
     impl Default for TestContext {
@@ -1788,11 +1806,12 @@ mod tests {
             kernel_futex: request.kernel_futex,
             kernel_round: request.kernel_round,
         });
-        context
-            .ids
-            .lock()
-            .unwrap()
-            .push((lane, thread::current().id()));
+        let thread = thread::current();
+        context.ids.lock().unwrap().push((
+            lane,
+            thread.id(),
+            thread.name().unwrap_or("").to_owned(),
+        ));
         context.entered.fetch_or(1u32 << lane, Ordering::SeqCst);
         let gate_lane = context.gate_lane.load(Ordering::Acquire);
         if gate_lane >= 0 && gate_lane == lane as i32 {
@@ -2007,6 +2026,17 @@ mod tests {
         };
     }
 
+    fn wait_for_stop_bits(stop: &AtomicU32, bits: u32) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stop.load(Ordering::Acquire) & bits == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "stop bits {bits:#x} were not observed"
+            );
+            thread::yield_now();
+        }
+    }
+
     fn begin_split(
         pool: *mut CpuPool,
         requests: &[SliceRequest],
@@ -2058,54 +2088,228 @@ mod tests {
     }
 
     #[test]
-    fn inline_lane_zero_runs_concurrently_with_peer_threads() {
-        let lanes = 3u32;
-        let setup = TestSetup::new(lanes as usize);
-        setup
-            .context
-            .total_arrivals
-            .store(lanes as usize, Ordering::SeqCst);
-        let pool = new_pool(lanes);
-        let requests: Vec<_> = (0..lanes).map(|lane| setup.request(lane, lanes)).collect();
-        let mut results = vec![SliceResult::default(); lanes as usize];
-        assert_eq!(run(pool, &requests, &mut results), 1);
-        assert!(!setup.context.timed_out.load(Ordering::Acquire));
-        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0b111);
-        assert_eq!(setup.context.completed.load(Ordering::SeqCst), 0b111);
-        let caller = thread::current().id();
-        let ids = setup.context.ids.lock().unwrap().clone();
-        assert_eq!(ids.len(), 3);
-        for lane in 0..lanes {
-            let id = ids.iter().find(|(seen, _)| *seen == lane).unwrap().1;
-            if lane == 0 {
-                assert_eq!(id, caller);
-            } else {
-                assert_ne!(id, caller);
+    fn hosted_lanes_run_concurrently_on_distinct_threads_for_two_and_four_lanes() {
+        for lanes in [2u32, 4] {
+            let setup = TestSetup::new(lanes as usize);
+            setup
+                .context
+                .total_arrivals
+                .store(lanes as usize, Ordering::SeqCst);
+            let pool = new_pool(lanes);
+            let requests: Vec<_> = (0..lanes).map(|lane| setup.request(lane, lanes)).collect();
+            let mut results = vec![SliceResult::default(); lanes as usize];
+            assert_eq!(run(pool, &requests, &mut results), 1);
+            assert!(!setup.context.timed_out.load(Ordering::Acquire));
+            let all = (1u32 << lanes) - 1;
+            assert_eq!(setup.context.entered.load(Ordering::SeqCst), all);
+            assert_eq!(setup.context.completed.load(Ordering::SeqCst), all);
+            let caller = thread::current().id();
+            let ids = setup.context.ids.lock().unwrap().clone();
+            assert_eq!(ids.len(), lanes as usize);
+            for lane in 0..lanes {
+                let id = ids.iter().find(|(seen, _, _)| *seen == lane).unwrap();
+                assert_ne!(id.1, caller);
+                assert_eq!(id.2, format!("Podish vCPU {lane}"));
+                for earlier in 0..lane {
+                    let previous = ids.iter().find(|(seen, _, _)| *seen == earlier).unwrap();
+                    assert_ne!(previous.1, id.1);
+                }
             }
+            for (lane, result) in results.iter().enumerate() {
+                let request = &requests[lane];
+                assert_eq!(result.size, CPU_SLICE_RESULT_SIZE as u32);
+                assert_eq!(result.version, CPU_SLICE_ABI_VERSION);
+                assert_eq!(result.exit, CPU_SLICE_EXIT_BUDGET);
+                assert_eq!(result.fault_vector, -1);
+                assert_eq!(result.pc, 0x1000 + lane as u64);
+                assert_eq!(result.task, request.task);
+                assert_eq!(result.dispatch_generation, request.dispatch_generation);
+                assert_eq!(
+                    result.address_space_generation,
+                    request.address_space_generation
+                );
+                assert_eq!(result.lane, request.lane);
+                assert_eq!(result.pinned_cpu, request.pinned_cpu);
+                assert_eq!(result.interrupt_vector, -1);
+                assert_eq!(result.fault_access, 0);
+                assert_eq!(result.fault_pc, 0);
+                assert_eq!(result.interrupt_pc, 0);
+                assert_eq!(result.consumed_work, 0);
+                assert_eq!(result.i386_claim_request, u64::MAX);
+            }
+            unsafe { fk_cpu_pool_drop_v1(pool) };
         }
-        for (lane, result) in results.iter().enumerate() {
-            let request = &requests[lane];
-            assert_eq!(result.size, CPU_SLICE_RESULT_SIZE as u32);
-            assert_eq!(result.version, CPU_SLICE_ABI_VERSION);
-            assert_eq!(result.exit, CPU_SLICE_EXIT_BUDGET);
-            assert_eq!(result.fault_vector, -1);
-            assert_eq!(result.pc, 0x1000 + lane as u64);
-            assert_eq!(result.task, request.task);
-            assert_eq!(result.dispatch_generation, request.dispatch_generation);
-            assert_eq!(
-                result.address_space_generation,
-                request.address_space_generation
-            );
-            assert_eq!(result.lane, request.lane);
-            assert_eq!(result.pinned_cpu, request.pinned_cpu);
-            assert_eq!(result.interrupt_vector, -1);
-            assert_eq!(result.fault_access, 0);
-            assert_eq!(result.fault_pc, 0);
-            assert_eq!(result.interrupt_pc, 0);
-            assert_eq!(result.consumed_work, 0);
-            assert_eq!(result.i386_claim_request, u64::MAX);
-        }
+    }
+
+    #[test]
+    fn single_lane_inline_round_runs_on_owner_and_requires_inline_driver() {
+        let setup = TestSetup::new(1);
+        let pool = new_pool(1);
+        let requests = [setup.request(0, 1)];
+        let mut results = [SliceResult::default(); 1];
+        let mut timings = [FkCpuLaneTimingV1::default(); 1];
+        timings[0].host_thread_id = 0x1234_5678;
+        let generation = begin_split(
+            pool,
+            &requests,
+            &mut results,
+            &mut timings,
+            std::ptr::null(),
+        );
+        assert_ne!(generation, 0);
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            unsafe { fk_cpu_pool_inline_v1(pool, generation.wrapping_add(99)) },
+            0
+        );
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+        assert_eq!(setup.context.entered.load(Ordering::SeqCst), 1);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 0);
+        assert_eq!(
+            unsafe { fk_cpu_pool_end_v1(pool, generation.wrapping_add(99)) },
+            0
+        );
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 0);
+        assert_eq!(setup.context.completed.load(Ordering::SeqCst), 1);
+        assert_eq!(results[0].exit, CPU_SLICE_EXIT_BUDGET);
+        assert_eq!(results[0].pc, 0x1000);
+        assert_eq!(timings[0].host_thread_id, 0x1234_5678);
+        assert!(timings[0].elapsed_ns > 0);
+        let ids = setup.context.ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].0, 0);
+        assert_eq!(ids[0].1, thread::current().id());
+        assert_ne!(ids[0].2, "Podish vCPU 0");
+
+        setup.context.reject_lane.store(0, Ordering::Relaxed);
+        let mut failed_results = [SliceResult::default(); 1];
+        let mut failed_timings = [FkCpuLaneTimingV1::default(); 1];
+        let failed = begin_split(
+            pool,
+            &requests,
+            &mut failed_results,
+            &mut failed_timings,
+            std::ptr::null(),
+        );
+        assert_ne!(failed, 0);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, failed) }, 0);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, failed) }, 0);
+        assert_eq!(failed_results[0].exit, CPU_SLICE_EXIT_FAILURE);
+        setup.context.reject_lane.store(-1, Ordering::Relaxed);
+        let mut retry_results = [SliceResult::default(); 1];
+        let mut retry_timings = [FkCpuLaneTimingV1::default(); 1];
+        let retry = begin_split(
+            pool,
+            &requests,
+            &mut retry_results,
+            &mut retry_timings,
+            std::ptr::null(),
+        );
+        assert_ne!(retry, 0);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, retry) }, 1);
+        assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, retry) }, 1);
+        assert_eq!(retry_results[0].exit, CPU_SLICE_EXIT_BUDGET);
         unsafe { fk_cpu_pool_drop_v1(pool) };
+    }
+
+    #[test]
+    fn hosted_pool_rejects_inline_and_repeats_rounds_with_stable_threads() {
+        for lanes in [2u32, 4] {
+            let setup = TestSetup::new(lanes as usize);
+            let pool = new_pool(lanes);
+            let requests: Vec<_> = (0..lanes).map(|lane| setup.request(lane, lanes)).collect();
+            let all = (1u32 << lanes) - 1;
+            let mut expected_ids = Vec::new();
+            let mut expected_tokens = Vec::new();
+            for round in 0..6 {
+                setup.context.entered.store(0, Ordering::SeqCst);
+                setup.context.completed.store(0, Ordering::SeqCst);
+                setup.context.ids.lock().unwrap().clear();
+                let mut results = vec![SliceResult::default(); lanes as usize];
+                let mut timings = vec![FkCpuLaneTimingV1::default(); lanes as usize];
+                timings[0].host_thread_id = 0x1234_0000 + round;
+                let generation = begin_split(
+                    pool,
+                    &requests,
+                    &mut results,
+                    &mut timings,
+                    std::ptr::null(),
+                );
+                assert_ne!(generation, 0, "lanes={lanes} round={round}");
+                assert_eq!(
+                    unsafe { fk_cpu_pool_inline_v1(pool, generation) },
+                    0,
+                    "SMP inline must be rejected"
+                );
+                assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+                assert_eq!(setup.context.entered.load(Ordering::SeqCst), all);
+                assert_eq!(setup.context.completed.load(Ordering::SeqCst), all);
+                let ids = setup.context.ids.lock().unwrap().clone();
+                let round_ids: Vec<_> = (0..lanes)
+                    .map(|lane| {
+                        let item = ids.iter().find(|(seen, _, _)| *seen == lane).unwrap();
+                        (item.1, item.2.clone())
+                    })
+                    .collect();
+                let tokens: Vec<_> = (0..lanes as usize)
+                    .map(|lane| {
+                        assert_eq!(timings[lane].size, LANE_TIMING_SIZE as u32);
+                        assert_eq!(timings[lane].lane, lane as u32);
+                        assert_ne!(timings[lane].host_thread_id, 0);
+                        assert!(timings[lane].elapsed_ns > 0);
+                        timings[lane].host_thread_id
+                    })
+                    .collect();
+                for (lane, item) in round_ids.iter().enumerate() {
+                    assert_eq!(item.1, format!("Podish vCPU {lane}"));
+                }
+                for first in 0..lanes as usize {
+                    assert_ne!(round_ids[first].0, thread::current().id());
+                    assert_ne!(tokens[first], 0x1234_0000 + round);
+                    for second in first + 1..lanes as usize {
+                        assert_ne!(round_ids[first].0, round_ids[second].0);
+                        assert_ne!(tokens[first], tokens[second]);
+                    }
+                }
+                if round == 0 {
+                    expected_ids = round_ids;
+                    expected_tokens = tokens;
+                } else {
+                    assert_eq!(round_ids, expected_ids);
+                    assert_eq!(tokens, expected_tokens);
+                }
+            }
+            setup.context.reject_lane.store(0, Ordering::Relaxed);
+            let mut failed_results = vec![SliceResult::default(); lanes as usize];
+            let mut failed_timings = vec![FkCpuLaneTimingV1::default(); lanes as usize];
+            let failed = begin_split(
+                pool,
+                &requests,
+                &mut failed_results,
+                &mut failed_timings,
+                std::ptr::null(),
+            );
+            assert_ne!(failed, 0);
+            assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, failed) }, 0);
+            assert_eq!(failed_results[0].exit, CPU_SLICE_EXIT_FAILURE);
+            for result in failed_results.iter().skip(1) {
+                assert_eq!(result.exit, CPU_SLICE_EXIT_BUDGET);
+            }
+            setup.context.reject_lane.store(-1, Ordering::Relaxed);
+            let mut results = vec![SliceResult::default(); lanes as usize];
+            let mut timings = vec![FkCpuLaneTimingV1::default(); lanes as usize];
+            let generation = begin_split(
+                pool,
+                &requests,
+                &mut results,
+                &mut timings,
+                std::ptr::null(),
+            );
+            assert_ne!(generation, 0);
+            assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
+            unsafe { fk_cpu_pool_drop_v1(pool) };
+        }
     }
 
     #[test]
@@ -2431,7 +2635,7 @@ mod tests {
     }
 
     #[test]
-    fn split_begin_inline_end_generations_timing_and_mixed_owner() {
+    fn split_hosted_lane_zero_generations_timing_and_mixed_owner() {
         let lanes = 3u32;
         let setup = TestSetup::new(lanes as usize);
         let pool = new_pool(lanes);
@@ -2462,7 +2666,6 @@ mod tests {
             unsafe { fk_cpu_pool_inline_v1(pool, generation.wrapping_add(99)) },
             0
         );
-        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
         assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 0);
         assert_eq!(
             unsafe { fk_cpu_pool_end_v1(pool, generation.wrapping_add(99)) },
@@ -2482,13 +2685,19 @@ mod tests {
             assert_eq!(results[lane].pc, 0x1000 + lane as u64);
             assert!(timings[lane].elapsed_ns > 0);
         }
-        assert_eq!(timings[0].host_thread_id, 0x1234_5678);
+        assert_ne!(timings[0].host_thread_id, 0);
+        assert_ne!(timings[0].host_thread_id, 0x1234_5678);
         for lane in 1..lanes as usize {
             assert_ne!(timings[lane].host_thread_id, 0);
+            assert_ne!(timings[lane].host_thread_id, 0x1234_5678);
             assert_ne!(timings[lane].host_thread_id, timings[0].host_thread_id);
         }
         assert_ne!(timings[1].host_thread_id, timings[2].host_thread_id);
-        let peer_tokens = [timings[1].host_thread_id, timings[2].host_thread_id];
+        let peer_tokens = [
+            timings[0].host_thread_id,
+            timings[1].host_thread_id,
+            timings[2].host_thread_id,
+        ];
 
         setup.context.entered.store(0, Ordering::SeqCst);
         setup.context.completed.store(0, Ordering::SeqCst);
@@ -2507,6 +2716,7 @@ mod tests {
         assert!(generation2 > generation);
         assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 0);
         assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 0);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation2) }, 0);
         assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation2) }, 1);
         assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0b110);
         assert_eq!(setup.context.completed.load(Ordering::SeqCst), 0b110);
@@ -2515,8 +2725,8 @@ mod tests {
         assert_eq!(mixed_results[2].pc, 0x1002);
         assert_eq!(mixed_timings[0].host_thread_id, 0xABCD_EF01);
         assert_eq!(mixed_timings[0].elapsed_ns, 0);
-        assert_eq!(mixed_timings[1].host_thread_id, peer_tokens[0]);
-        assert_eq!(mixed_timings[2].host_thread_id, peer_tokens[1]);
+        assert_eq!(mixed_timings[1].host_thread_id, peer_tokens[1]);
+        assert_eq!(mixed_timings[2].host_thread_id, peer_tokens[2]);
         unsafe { fk_cpu_pool_drop_v1(pool) };
     }
 
@@ -2691,7 +2901,7 @@ mod tests {
             std::ptr::null(),
         );
         assert_ne!(generation, 0);
-        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 0);
         assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
         assert_eq!(setup.context.entered.load(Ordering::SeqCst), 0b11);
         unsafe { fk_cpu_pool_drop_v1(pool) };
@@ -2909,7 +3119,6 @@ mod tests {
         let pool = new_pool(lanes);
         let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
         assert_ne!(generation, 0);
-        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
         table.lanes.get().unwrap().publish(0x111);
         table.lanes.get().unwrap().publish(0x222);
         primary.context.gate_open.store(true, Ordering::Release);
@@ -2993,7 +3202,6 @@ mod tests {
         primary.context.gate_open.store(false, Ordering::Release);
         let generation2 = begin_split(pool, &requests, &mut results2, &mut timings2, &plan2);
         assert_ne!(generation2, 0);
-        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation2) }, 1);
         table2.lanes.get().unwrap().publish(0x333);
         primary.context.gate_open.store(true, Ordering::Release);
         assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation2) }, 1);
@@ -3071,7 +3279,7 @@ mod tests {
         let mut timings = [FkCpuLaneTimingV1::default(); 2];
         let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
         assert_ne!(generation, 0);
-        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+        wait_for_stop_bits(&stop, 1);
         primary.context.gate_open.store(true, Ordering::Release);
         assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
         assert_eq!(run_counts, [0, 0]);
@@ -3129,7 +3337,7 @@ mod tests {
         let mut timings = [FkCpuLaneTimingV1::default(); 2];
         let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
         assert_ne!(generation, 0);
-        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
+        wait_for_stop_bits(&stop, 2);
         table.lanes.get().unwrap().publish(0x411);
         table.lanes.get().unwrap().publish(0x422);
         primary.context.gate_open.store(true, Ordering::Release);
@@ -3195,7 +3403,6 @@ mod tests {
         let mut timings = [FkCpuLaneTimingV1::default(); 2];
         let split = begin_split(pool, &requests, &mut results, &mut timings, &plan);
         assert_ne!(split, 0);
-        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, split) }, 1);
         assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, split) }, 1);
         assert_eq!(run_counts, [0, 1]);
         assert_eq!(ready_task.status(), 1);
@@ -3239,7 +3446,6 @@ mod tests {
             let mut timings = [FkCpuLaneTimingV1::default(); 2];
             let split = begin_split(pool, &requests, &mut results, &mut timings, &plan);
             assert_ne!(split, 0);
-            assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, split) }, 1);
             assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, split) }, 0);
             assert_eq!(stale_task.status(), status);
             assert_eq!(candidate.context.entered.load(Ordering::SeqCst), 0);
@@ -3312,7 +3518,6 @@ mod tests {
         let mut timings = [FkCpuLaneTimingV1::default(); 2];
         let split = begin_split(pool, &requests, &mut results, &mut timings, &plan);
         assert_ne!(split, 0);
-        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, split) }, 1);
         table.lanes.get().unwrap().publish(0x511);
         primary.context.gate_open.store(true, Ordering::Release);
         assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, split) }, 1);
@@ -3362,7 +3567,6 @@ mod tests {
             primary.context.gate_open.store(false, Ordering::Release);
             let split = begin_split(pool, &requests, &mut results, &mut timings, &plan);
             assert_ne!(split, 0);
-            assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, split) }, 1);
             table.lanes.get().unwrap().publish(0x512);
             primary.context.gate_open.store(true, Ordering::Release);
             assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, split) }, 0);
@@ -3426,7 +3630,6 @@ mod tests {
         let mut timings = [FkCpuLaneTimingV1::default(); 2];
         let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
         assert_ne!(generation, 0);
-        assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
         assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, generation) }, 1);
 
         let original_cpu = candidate_requests[candidate_count - 1].cpu;
@@ -3536,7 +3739,6 @@ mod tests {
             let pool = new_pool(lanes);
             let generation = begin_split(pool, &requests, &mut results, &mut timings, &plan);
             assert_ne!(generation, 0);
-            assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, generation) }, 1);
             table.lanes.get().unwrap().publish(0x311);
             table.lanes.get().unwrap().publish(0x322);
             primary.context.gate_open.store(true, Ordering::Release);
@@ -3562,7 +3764,6 @@ mod tests {
                     std::ptr::null(),
                 );
                 assert_ne!(next_gen, 0);
-                assert_eq!(unsafe { fk_cpu_pool_inline_v1(pool, next_gen) }, 1);
                 assert_eq!(unsafe { fk_cpu_pool_end_v1(pool, next_gen) }, 1);
             } else {
                 assert_eq!(end, 1);

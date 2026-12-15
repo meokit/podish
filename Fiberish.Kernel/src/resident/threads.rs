@@ -123,12 +123,13 @@ fn start_inner(
     handler: Arc<StepHandler>,
     mut spawn: impl FnMut(usize, String, Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>>,
 ) -> Result<NativePool, StartError> {
-    if first_thread_lane > 1 || first_thread_lane > lanes {
+    if first_thread_lane > 1 || first_thread_lane > lanes || (first_thread_lane == 1 && lanes != 1)
+    {
         return Err(StartError {
             lane: first_thread_lane,
             source: io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "first thread lane must be 0 or 1",
+                "inline lane zero requires exactly one lane",
             ),
         });
     }
@@ -178,10 +179,10 @@ impl NativePool {
         start_inner(0, lanes, spin_us, name, handler, spawn_native)
     }
 
-    /// Start a pool from `first_thread_lane` through `lanes`. Passing 0 hosts
-    /// every lane on a thread. Passing 1 leaves lane zero inline for the owner
-    /// to drive through `run_inline` using the same step handler. Any spawn
-    /// failure stops and joins every peer thread already started.
+    /// Start a single-vCPU pool with lane zero inline for the owner to drive
+    /// through `run_inline` using the same step handler. No thread is started.
+    /// Passing `first_thread_lane` other than 1 with one lane, or 1 with more
+    /// than one lane, is rejected. Any failure releases the pool state.
     pub fn start_with_first_thread_lane(
         first_thread_lane: usize,
         lanes: usize,
@@ -364,6 +365,39 @@ mod tests {
     }
 
     #[test]
+    fn lane_zero_spawn_failure_returns_no_threads() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let handler: Arc<StepHandler> = Arc::new(|_, _| StepOutcome::Complete);
+        let active_count = Arc::clone(&active);
+        let started_count = Arc::clone(&started);
+        let result = start_inner(
+            0,
+            2,
+            0,
+            "rollback zero vCPU",
+            handler,
+            move |lane, name, task| {
+                if lane == 0 {
+                    return Err(io::Error::other("injected lane zero failure"));
+                }
+                let active_count = Arc::clone(&active_count);
+                let started_count = Arc::clone(&started_count);
+                thread::Builder::new().name(name).spawn(move || {
+                    started_count.fetch_add(1, Ordering::AcqRel);
+                    active_count.fetch_add(1, Ordering::AcqRel);
+                    let _guard = ActiveGuard(Arc::clone(&active_count));
+                    task()
+                })
+            },
+        );
+        let error = result.err().expect("lane zero startup must fail");
+        assert_eq!(error.lane(), 0);
+        assert_eq!(started.load(Ordering::Acquire), 0);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn partial_startup_rolls_back_started_threads() {
         let active = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(AtomicUsize::new(0));
@@ -462,28 +496,54 @@ mod tests {
         }
     }
     #[test]
-    fn inline_lane_zero_for_one_two_and_four_lanes() {
-        for lanes in [1usize, 2, 4] {
+    fn inline_lane_zero_runs_on_owner_for_single_vcpu() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let handler_seen = Arc::clone(&seen);
+        let handler: Arc<StepHandler> = Arc::new(move |lane, step| {
+            let name = thread::current().name().unwrap_or("").to_owned();
+            handler_seen
+                .lock()
+                .unwrap()
+                .push((lane, name, step.payload));
+            StepOutcome::Complete
+        });
+        let pool =
+            NativePool::start_with_first_thread_lane(1, 1, 0, "inline vCPU", handler).unwrap();
+        assert!(pool.submit(0, 100));
+        assert_eq!(pool.run_inline().unwrap(), InlineOutcome::Completed);
+        assert_eq!(pool.pool().lane_phase(0).unwrap(), WorkerPhase::Done);
+        assert_eq!(pool.run_inline().unwrap(), InlineOutcome::Park);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, 0);
+        assert_eq!(seen[0].2, 100);
+        assert_ne!(seen[0].1, "inline vCPU 0");
+        let shared = Arc::clone(pool.pool());
+        pool.shutdown().unwrap();
+        assert_eq!(shared.state(), PoolState::Stopped);
+    }
+
+    #[test]
+    fn hosted_lanes_use_distinct_named_threads_for_two_and_four_lanes() {
+        for lanes in [2usize, 4] {
+            let caller = thread::current().id();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let handler_seen = Arc::clone(&seen);
             let handler: Arc<StepHandler> = Arc::new(move |lane, step| {
-                let name = thread::current().name().unwrap_or("").to_owned();
-                handler_seen
-                    .lock()
-                    .unwrap()
-                    .push((lane, name, step.payload));
+                let thread = thread::current();
+                handler_seen.lock().unwrap().push((
+                    lane,
+                    thread.id(),
+                    thread.name().unwrap_or("").to_owned(),
+                    step.payload,
+                ));
                 StepOutcome::Complete
             });
-            let pool =
-                NativePool::start_with_first_thread_lane(1, lanes, 0, "inline vCPU", handler)
-                    .unwrap();
+            let pool = NativePool::start(lanes, 0, "hosted vCPU", handler).unwrap();
             for lane in 0..lanes {
                 assert!(pool.submit(lane, 100 + lane));
             }
-            assert_eq!(pool.run_inline().unwrap(), InlineOutcome::Completed);
-            assert_eq!(pool.pool().lane_phase(0).unwrap(), WorkerPhase::Done);
-            assert_eq!(pool.run_inline().unwrap(), InlineOutcome::Park);
-            for lane in 1..lanes {
+            for lane in 0..lanes {
                 assert_eq!(pool.wait_job(lane).unwrap(), WorkerPhase::Done);
             }
             let seen = seen.lock().unwrap().clone();
@@ -493,11 +553,13 @@ mod tests {
                     .iter()
                     .find(|item| item.0 == lane as u32)
                     .expect("lane completed");
-                assert_eq!(item.2, 100 + lane);
-                if lane == 0 {
-                    assert_ne!(item.1, "inline vCPU 0");
-                } else {
-                    assert_eq!(item.1, format!("inline vCPU {lane}"));
+                assert_eq!(item.3, 100 + lane);
+                assert_eq!(item.2, format!("hosted vCPU {lane}"));
+                assert_ne!(item.1, caller);
+            }
+            for first in 0..seen.len() {
+                for second in first + 1..seen.len() {
+                    assert_ne!(seen[first].1, seen[second].1);
                 }
             }
             let shared = Arc::clone(pool.pool());
@@ -507,44 +569,25 @@ mod tests {
     }
 
     #[test]
+    fn mixed_inline_lane_zero_is_rejected_for_smp() {
+        let spawned = Arc::new(AtomicBool::new(false));
+        let handler: Arc<StepHandler> = Arc::new(|_, _| StepOutcome::Complete);
+        let spawned_in_spawn = Arc::clone(&spawned);
+        let result = start_inner(1, 2, 0, "mixed vCPU", handler, move |_lane, name, task| {
+            spawned_in_spawn.store(true, Ordering::Release);
+            thread::Builder::new().name(name).spawn(task)
+        });
+        let error = result.err().expect("mixed inline startup must fail");
+        assert_eq!(error.lane(), 1);
+        assert!(!spawned.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn hosted_lane_zero_cannot_run_inline() {
         let handler: Arc<StepHandler> = Arc::new(|_, _| StepOutcome::Complete);
         let pool = NativePool::start(1, 0, "hosted vCPU", handler).unwrap();
         assert!(matches!(pool.run_inline(), Err(PoolError::LaneHosted(0))));
         pool.shutdown().unwrap();
-    }
-
-    #[test]
-    fn partial_startup_rolls_back_after_one_actual_peer() {
-        let active = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(AtomicUsize::new(0));
-        let handler: Arc<StepHandler> = Arc::new(|_, _| StepOutcome::Complete);
-        let active_count = Arc::clone(&active);
-        let started_count = Arc::clone(&started);
-        let result = start_inner(
-            1,
-            3,
-            0,
-            "rollback peer vCPU",
-            handler,
-            move |lane, name, task| {
-                if lane == 2 {
-                    return Err(io::Error::other("injected peer spawn failure"));
-                }
-                let active_count = Arc::clone(&active_count);
-                let started_count = Arc::clone(&started_count);
-                thread::Builder::new().name(name).spawn(move || {
-                    started_count.fetch_add(1, Ordering::AcqRel);
-                    active_count.fetch_add(1, Ordering::AcqRel);
-                    let _guard = ActiveGuard(Arc::clone(&active_count));
-                    task()
-                })
-            },
-        );
-        let error = result.err().expect("startup must fail");
-        assert_eq!(error.lane(), 2);
-        assert_eq!(started.load(Ordering::Acquire), 1);
-        assert_eq!(active.load(Ordering::Acquire), 0);
     }
 
     #[test]

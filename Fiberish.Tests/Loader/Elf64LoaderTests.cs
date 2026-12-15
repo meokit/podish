@@ -1467,8 +1467,12 @@ public class Elf64LoaderTests
         Assert.NotEmpty(faultThreads);
         Assert.All(faultThreads, thread => Assert.Equal(serviceThread, thread));
         Assert.Equal(new uint[] { 0, 1 }, observations.Select(observation => observation.Cpu));
-        Assert.Equal(serviceThread, observations[0].HostThread);
-        Assert.NotEqual(serviceThread, observations[1].HostThread);
+        Assert.All(observations, observation =>
+        {
+            Assert.NotEqual(0, observation.HostThread);
+            Assert.NotEqual(serviceThread, observation.HostThread);
+        });
+        Assert.NotEqual(observations[0].HostThread, observations[1].HostThread);
 
         void Configure(FiberTask task, ulong ownFlag, ulong otherFlag, ulong resultAddress)
         {

@@ -515,12 +515,12 @@ public partial class KernelScheduler
                     throw new InvalidOperationException("Native Rust CPU pool rejected the round.");
                 generationOpen = true;
                 var inlineResult = 1;
-                if (buffers.Requests[0].Cpu != 0)
+                if (_pool.InlineLaneZero && buffers.Requests[0].Cpu != 0)
                     inlineResult = _pool.Inline(generation);
                 var endResult = _pool.End(generation);
                 generationOpen = false;
-                CompleteRequests(buffers, capacity, ownerThreadId, inlineResult, endResult);
-                HarvestFollowups(plan, buffers, capacity, ownerThreadId, submission);
+                CompleteRequests(buffers, capacity, inlineResult, endResult);
+                HarvestFollowups(plan, buffers, capacity, submission);
                 finished = true;
             }
             finally
@@ -728,7 +728,7 @@ public partial class KernelScheduler
             }
         }
 
-        private void CompleteRequests(NativeRoundBuffers buffers, int capacity, int ownerThreadId,
+        private void CompleteRequests(NativeRoundBuffers buffers, int capacity,
             int inlineResult, int endResult)
         {
             var anyFailure = endResult != 1;
@@ -741,9 +741,7 @@ public partial class KernelScheduler
                     var slice = Slices[lane];
                     if (slice.Task is not { } task) continue;
                     var timing = buffers.Timings[lane];
-                    slice.HostThreadId = lane == 0
-                        ? ownerThreadId
-                        : unchecked((int)timing.HostThreadId);
+                    slice.HostThreadId = unchecked((int)timing.HostThreadId);
                     slice.ElapsedTicks = timing.ElapsedNs == 0
                         ? 0
                         : Math.Max(1, (long)(timing.ElapsedNs * (double)Stopwatch.Frequency / 1_000_000_000.0));
@@ -770,7 +768,7 @@ public partial class KernelScheduler
                             new InvalidOperationException("Native guest slice entry rejected the request."));
                         anyFailure = true;
                     }
-                    else if (lane == 0 && inlineResult != 1)
+                    else if (lane == 0 && _pool.InlineLaneZero && inlineResult != 1)
                     {
                         slice.Failure ??= ExceptionDispatchInfo.Capture(
                             new InvalidOperationException("Native inline lane zero failed."));
@@ -807,7 +805,7 @@ public partial class KernelScheduler
             result.Exit <= NativeCpuAbi.ExitStop;
 
         private void HarvestFollowups(NativeFollowupPlan? plan, NativeRoundBuffers buffers, int capacity,
-            int ownerThreadId, ulong submission)
+            ulong submission)
         {
             if (plan == null) return;
 #if FIBER_AARCH64_SMP
@@ -999,6 +997,9 @@ public partial class KernelScheduler
             });
             try
             {
+                // The special mixed i386 owner window executes on the owner thread
+                // and quiesces these ARM workers before any managed callback. Pool
+                // lane zero stays parked; only worker lanes enter the Rust pool.
                 for (var index = 1; index < workerLimit; ++index)
                 {
                     if (Slices[index].Task is not { } worker) continue;
