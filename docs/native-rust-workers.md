@@ -152,6 +152,8 @@ Rust 端可以调用 [`Pool::observe()`](../Fiberish.Kernel/src/resident/pool.rs
 
 `tracked_active_mask` 记录在途作业，`tracked_ready_mask` 记录已结束、尚未领取的结果。两者互斥。即使只有后者非零，恢复准入仍会失败。快照仅供诊断，释放资源时仍须遵循原有汇合协议。
 
+[`resident::boundaries` 双线程回归](../Fiberish.Kernel/src/resident/boundaries.rs)把这些状态放进同一个 NativePool。lane 1 让出并保留恢复票据。lane 0 上的任务 A 挂起异步操作后，提交方在同一 lane 派发任务 B。B 确认 A 仍在等待且无法再次被领取。测试随后观察到 lane 0 的驱动已登记等待，核对 A 的结果只能取一次，再关闭池准入、恢复 lane 1。只有取回最后一份结果后才能重新开放准入，旧快照随即失效。该测试覆盖 Rust 任务与池的状态转换，任务选择由测试提交方完成，未运行 guest 指令或宿主驱动。
+
 ### 用进度证明隔离
 
 1. **服务隔离。** 在 2 核和 4 核下，A 固定在 lane 0，发起真实宿主请求并由测试闸门扣住回复。B 也只能运行在 lane 0，C 固定在另一 lane。扣住期间要求 B 完成、C 的计数跨过新里程碑，A 未恢复且全局停机计数不增加。放行后 A 只接收一次结果。轮换请求 lane，并增加单核 A/B 用例。

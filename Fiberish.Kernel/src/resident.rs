@@ -3,6 +3,8 @@
 //! The resumable worker loop is shared with Browser. Native adds local
 //! dispatch and named Rust threads; Native CPU pool dispatch lives in `cpu`.
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod boundaries;
 #[cfg(target_arch = "wasm32")]
 mod browser;
 pub(crate) mod cpu;
