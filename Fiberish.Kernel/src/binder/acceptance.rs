@@ -304,7 +304,7 @@ fn manager_death_cleanup_and_restart_are_isolated_from_old_ack_and_unpin() {
     let p2 = d.pin_target_buffer(holder, h2).unwrap();
     let w2 = d.request_death_notification(holder, m2, 42).unwrap();
     assert_ne!(w2, w1);
-    assert_eq!(w2.manager(), m2);
+    assert_eq!(w2.manager(), Some(m2));
 
     d.close_connection(restarted).unwrap();
     bad(d.acknowledge_death(w2, 42));

@@ -41,16 +41,20 @@
 //!   at the device boundary. Binding a second live epoch for an occupied TID
 //!   returns `EBUSY`; manager UID is `u32` rather than managed `int` EUID.
 //!
-//! `binder/device/death.rs` adds the first death-notification slice for the
-//! device model's context handle 0: explicit manager/holder watches, deferred
-//! clear, single-delivery events and exact-generation acknowledgement.
+//! `binder/device/death.rs` implements typed death watches for context manager
+//! generations (`request_death_notification`) and ordinary nonzero handles
+//! (`request_handle_death_notification`): `DeathTarget`/`DeathWatchId`,
+//! deferred clear, single per-holder FIFO events and exact-generation
+//! acknowledgement. Ordinary watches retain the exact holder handle while they
+//! exist without changing reference or pin counts, and owner close notifies
+//! each live watching holder once.
 //!
 //! Non-context nodes, handles, strong/weak and buffer-transfer references,
 //! target-buffer pins, ordered owner notifications and acknowledgement tokens
 //! are implemented in `binder/device/object.rs` over `binder/device/reference.rs`.
-//! Death watches for ordinary handles remain pending in B36a. Later stages
-//! cover transactions, queues and priority (B36b), arena and FD transfer (B36c),
-//! the managed switch and checkpoint restore (B36d), and guest ioctl entry.
+//! Later stages cover transactions, queues and priority (B36b), arena and FD
+//! transfer (B36c), the managed switch and checkpoint restore (B36d), and guest
+//! ioctl entry.
 
 mod device;
 
@@ -60,8 +64,9 @@ pub use device::object::{
 };
 pub use device::{
     BinderDevice, BinderError, BinderResult, ConnectionHandle, ConnectionInfo, ContextManagerInfo,
-    DeathEvent, DeathEventKind, DeathWatchId, DeviceId, DeviceMetadata, ManagerExt, ManagerId,
-    ProcessIdentity, ThreadHandle, ThreadIdentity, ThreadInfo, FLAT_BINDER_FLAG_ACCEPTS_FDS,
+    DeathEvent, DeathEventKind, DeathTarget, DeathWatchId, DeviceId, DeviceMetadata, ManagerExt,
+    ManagerId, ProcessIdentity, ThreadHandle, ThreadIdentity, ThreadInfo,
+    FLAT_BINDER_FLAG_ACCEPTS_FDS,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

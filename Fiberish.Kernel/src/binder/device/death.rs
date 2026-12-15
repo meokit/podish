@@ -1,38 +1,54 @@
-//! Context-handle death notifications for the Rust Binder device model.
+//! Death notifications for the Rust Binder device model.
 //!
 //! Mirrors the cookie/lifecycle state of `BinderDeviceInode.Objects.cs`
 //! `SetDeathNotification`, `NotifyDeath`, `ClearDeathNotification`,
-//! `AcknowledgeDeath` and the context-manager part of `Release`, restricted to
-//! the device model's context handle 0. No managed calls, scheduler callbacks,
-//! guest ABI or production ioctl wiring are provided here.
+//! `AcknowledgeDeath` and the manager/ordinary-node parts of `Release`.
+//! No managed calls, scheduler callbacks, guest ABI or production ioctl
+//! wiring are provided here.
 //!
 //! All mutable state lives under the existing per-device `Mutex<State>`. Watch
-//! identity is a checked generation tuple (device, holder connection, manager
-//! generation, watch generation), so cookie reuse and manager restart cannot
-//! alias old and new watches. Per-holder queues hold at most one `DeadBinder`
-//! per live watch, and cleanup indexes by manager and holder avoid scanning
-//! unrelated connections or devices.
+//! identity is a checked generation tuple (device, holder connection, typed
+//! target and one shared watch generation), so cookie reuse, manager restart
+//! and handle reuse cannot alias old and new watches. Per-holder queues hold
+//! at most one `DeadBinder` per live watch in a single FIFO across manager and
+//! handle targets. Cleanup indexes by manager, handle target, node owner and
+//! holder avoid scanning unrelated connections or devices.
 //!
-//! The public API is deliberately typed by `DeathWatchId`. Guest commands
-//! (`BcRequestDeath`, `BcClearDeath`, `BcDeadBinderDone`) carry handle 0 and a
-//! cookie only; resolving a cookie to the matching watch (C#'s per-connection
-//! first-match scan) is left to the later syscall adapter, not performed
-//! implicitly here. The phase/record/index helpers are reusable when ordinary
-//! handle watches are added to the object graph.
+//! Ordinary handle watches retain the exact holder handle while the watch
+//! exists (even with zero strong/weak/transfer references) without fabricating
+//! reference or pin counts. Completing an exact clear removes the handle only
+//! if no references remain; the owner node stays until both the last handle
+//! and the owner's `DecRefs` delivery are complete, whichever comes last.
+//!
+//! The public API is deliberately typed by `DeathWatchId` and `DeathTarget`.
+//! Guest `BcRequestDeath`/`BcClearDeath` carry a handle and cookie, while the
+//! `BcDeadBinderDone` acknowledgement is cookie-only; resolving a cookie to the
+//! matching watch (C#'s per-connection first-match scan) is left to the later
+//! syscall adapter, not performed implicitly here.
 
+use super::object::NodeId;
 use super::{
     BinderDevice, BinderError, BinderResult, ConnectionHandle, DeviceId, ManagerId, State,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+/// Exact watched object for a death watch. Manager watches track a context
+/// manager generation; ordinary handle watches track a held nonzero handle and
+/// the node it refers to.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum DeathTarget {
+    Manager(ManagerId),
+    Handle { node: NodeId, handle: u32 },
+}
 
 /// Opaque, device-local watch identity. Includes the owning device, holder
-/// connection, watched context-manager generation and a unique watch
-/// generation; the guest-visible cookie is checked separately.
+/// connection, typed target and a unique watch generation; the guest-visible
+/// cookie is checked separately.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DeathWatchId {
     device: DeviceId,
     holder: ConnectionHandle,
-    manager: ManagerId,
+    target: DeathTarget,
     generation: u64,
 }
 
@@ -45,8 +61,17 @@ impl DeathWatchId {
         self.holder
     }
 
-    pub fn manager(self) -> ManagerId {
-        self.manager
+    pub fn target(self) -> DeathTarget {
+        self.target
+    }
+
+    /// The watched manager generation for context-handle watches; `None` for
+    /// ordinary handle watches.
+    pub fn manager(self) -> Option<ManagerId> {
+        match self.target {
+            DeathTarget::Manager(manager) => Some(manager),
+            DeathTarget::Handle { .. } => None,
+        }
     }
 
     pub fn generation(self) -> u64 {
@@ -71,9 +96,9 @@ pub struct DeathEvent {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DeathPhase {
-    /// Live watch waiting for manager close or cancellation.
+    /// Live watch waiting for its manager or node owner to close, or cancellation.
     Watching,
-    /// Manager closed; one `DeadBinder` is queued for delivery.
+    /// Target closed; one `DeadBinder` is queued for delivery.
     Queued,
     /// `DeadBinder` was taken once; acknowledgement is now allowed.
     Delivered,
@@ -96,6 +121,11 @@ pub(super) struct DeathState {
     /// Per manager: holder -> watch generation. A manager can have at most one
     /// active watch per holder; removal keeps this O(1).
     by_manager: HashMap<ManagerId, HashMap<ConnectionHandle, u64>>,
+    /// Exact ordinary handle target per holder -> watch generation.
+    by_handle: HashMap<(ConnectionHandle, NodeId, u32), u64>,
+    /// Per node-owning connection: ordinary handle watch generations, for one
+    /// indexed owner-close lookup without scanning unrelated watches.
+    by_owner: HashMap<ConnectionHandle, BTreeSet<u64>>,
     /// Per holder connection: its active watch generations, for close cleanup.
     by_holder: HashMap<ConnectionHandle, HashSet<u64>>,
     /// FIFO notifications for each live holder connection.
@@ -105,6 +135,73 @@ pub(super) struct DeathState {
 impl DeathState {
     fn enqueue(&mut self, holder: ConnectionHandle, event: DeathEvent) {
         self.events.entry(holder).or_default().push_back(event);
+    }
+
+    fn insert_watch(
+        &mut self,
+        device: DeviceId,
+        holder: ConnectionHandle,
+        target: DeathTarget,
+        cookie: u64,
+        phase: DeathPhase,
+    ) -> BinderResult<DeathWatchId> {
+        let generation = self
+            .next_watch_generation
+            .checked_add(1)
+            .ok_or(BinderError::Overflow)?;
+        self.next_watch_generation = generation;
+        let id = DeathWatchId {
+            device,
+            holder,
+            target,
+            generation,
+        };
+        self.watches.insert(
+            generation,
+            DeathWatchRecord {
+                id,
+                cookie,
+                phase,
+                clear_pending: false,
+            },
+        );
+        match target {
+            DeathTarget::Manager(manager) => {
+                self.by_manager
+                    .entry(manager)
+                    .or_default()
+                    .insert(holder, generation);
+            }
+            DeathTarget::Handle { node, handle } => {
+                self.by_handle.insert((holder, node, handle), generation);
+                if phase == DeathPhase::Watching {
+                    self.by_owner
+                        .entry(node.owner())
+                        .or_default()
+                        .insert(generation);
+                }
+            }
+        }
+        self.by_holder.entry(holder).or_default().insert(generation);
+        Ok(id)
+    }
+
+    /// Shared `Watching` -> `Queued` transition for manager and node-owner
+    /// close. Returns the holder and single queued `DeadBinder`.
+    fn queue_watching_death(&mut self, generation: u64) -> Option<(ConnectionHandle, DeathEvent)> {
+        let record = self.watches.get_mut(&generation)?;
+        if record.phase != DeathPhase::Watching {
+            return None;
+        }
+        record.phase = DeathPhase::Queued;
+        Some((
+            record.id.holder,
+            DeathEvent {
+                watch: record.id,
+                kind: DeathEventKind::DeadBinder,
+                cookie: record.cookie,
+            },
+        ))
     }
 
     fn watch_mut(
@@ -138,10 +235,24 @@ impl DeathState {
 
     fn remove_watch(&mut self, generation: u64) -> Option<DeathWatchRecord> {
         let record = self.watches.remove(&generation)?;
-        if let Some(holders) = self.by_manager.get_mut(&record.id.manager) {
-            holders.remove(&record.id.holder);
-            if holders.is_empty() {
-                self.by_manager.remove(&record.id.manager);
+        match record.id.target {
+            DeathTarget::Manager(manager) => {
+                if let Some(holders) = self.by_manager.get_mut(&manager) {
+                    holders.remove(&record.id.holder);
+                    if holders.is_empty() {
+                        self.by_manager.remove(&manager);
+                    }
+                }
+            }
+            DeathTarget::Handle { node, handle } => {
+                self.by_handle.remove(&(record.id.holder, node, handle));
+                let owner = node.owner();
+                if let Some(watches) = self.by_owner.get_mut(&owner) {
+                    watches.remove(&generation);
+                    if watches.is_empty() {
+                        self.by_owner.remove(&owner);
+                    }
+                }
             }
         }
         if let Some(watches) = self.by_holder.get_mut(&record.id.holder) {
@@ -151,6 +262,15 @@ impl DeathState {
             }
         }
         Some(record)
+    }
+
+    pub(super) fn has_handle_watch(
+        &self,
+        holder: ConnectionHandle,
+        node: NodeId,
+        handle: u32,
+    ) -> bool {
+        self.by_handle.contains_key(&(holder, node, handle))
     }
 
     fn discard_holder(&mut self, holder: ConnectionHandle) {
@@ -179,28 +299,56 @@ impl State {
             if holder == closing || !connections.contains_key(&holder.generation()) {
                 continue;
             }
-            let event = {
-                let Some(record) = death.watches.get_mut(&generation) else {
-                    continue;
-                };
-                if record.phase != DeathPhase::Watching {
-                    continue;
-                }
-                record.phase = DeathPhase::Queued;
-                DeathEvent {
-                    watch: record.id,
-                    kind: DeathEventKind::DeadBinder,
-                    cookie: record.cookie,
-                }
-            };
-            death.enqueue(holder, event);
+            if let Some((queued_holder, event)) = death.queue_watching_death(generation) {
+                death.enqueue(queued_holder, event);
+            }
         }
     }
 
     /// Holder connection close: drop all its watches and pending notices so
-    /// no later manager close can resurrect them.
+    /// no later manager or node-owner close can resurrect them.
     pub(super) fn on_connection_closed(&mut self, connection: ConnectionHandle) {
         self.death.discard_holder(connection);
+    }
+
+    /// Node-owner connection close: enqueue one `DeadBinder` per live ordinary
+    /// handle watch on nodes owned by this exact connection generation. Watches
+    /// held by the closing connection itself or an already closed holder are
+    /// skipped and later discarded by holder cleanup.
+    pub(super) fn on_owner_closed(&mut self, owner: ConnectionHandle) {
+        let State {
+            connections, death, ..
+        } = self;
+        let Some(generations) = death.by_owner.remove(&owner) else {
+            return;
+        };
+        for generation in generations {
+            let Some(holder) = death
+                .watches
+                .get(&generation)
+                .map(|record| record.id.holder)
+            else {
+                continue;
+            };
+            if holder == owner || !connections.contains_key(&holder.generation()) {
+                continue;
+            }
+            if let Some((queued_holder, event)) = death.queue_watching_death(generation) {
+                death.enqueue(queued_holder, event);
+            }
+        }
+    }
+
+    /// Shared exact-clear completion: queue one `ClearDeathDone`, retire the
+    /// watch from all indexes, and drop an ordinary handle that has no
+    /// remaining references. Node retirement still follows normal reference
+    /// and `DecRefs` delivery lifetime.
+    fn complete_death_clear(&mut self, watch: DeathWatchId, cookie: u64) {
+        self.death.complete_clear(watch, cookie);
+        if let DeathTarget::Handle { node, handle } = watch.target {
+            self.objects
+                .remove_handle_if_unused(watch.holder, node, handle);
+        }
     }
 }
 
@@ -237,40 +385,64 @@ impl BinderDevice {
         {
             return Err(BinderError::Busy);
         }
-        let generation = state
-            .death
-            .next_watch_generation
-            .checked_add(1)
-            .ok_or(BinderError::Overflow)?;
-        state.death.next_watch_generation = generation;
-        let id = DeathWatchId {
-            device: self.id,
+        state.death.insert_watch(
+            self.id,
             holder,
-            manager,
-            generation,
+            DeathTarget::Manager(manager),
+            cookie,
+            DeathPhase::Watching,
+        )
+    }
+
+    /// Registers an exact death watch on an ordinary nonzero handle held by a
+    /// live holder connection. Invalid zero/missing handles return `EINVAL`,
+    /// closed or foreign holders `EPERM`, and a duplicate active watch on the
+    /// same holder handle `EBUSY`. Generation exhaustion returns `EOVERFLOW`
+    /// with no mutation. If the watched node owner is already closed, the new
+    /// watch immediately queues one `DeadBinder` for the holder.
+    pub fn request_handle_death_notification(
+        &self,
+        holder: ConnectionHandle,
+        handle: u32,
+        cookie: u64,
+    ) -> BinderResult<DeathWatchId> {
+        if holder.device() != self.id() {
+            return Err(BinderError::PermissionDenied);
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.connections.contains_key(&holder.generation()) {
+            return Err(BinderError::PermissionDenied);
+        }
+        if handle == 0 {
+            return Err(BinderError::Invalid);
+        }
+        let (node, owner_closed) = state.objects.handle_death_target(holder, handle)?;
+        if state.death.has_handle_watch(holder, node, handle) {
+            return Err(BinderError::Busy);
+        }
+        let phase = if owner_closed {
+            DeathPhase::Queued
+        } else {
+            DeathPhase::Watching
         };
-        state.death.watches.insert(
-            generation,
-            DeathWatchRecord {
-                id,
-                cookie,
-                phase: DeathPhase::Watching,
-                clear_pending: false,
-            },
-        );
-        state
-            .death
-            .by_manager
-            .entry(manager)
-            .or_default()
-            .insert(holder, generation);
-        state
-            .death
-            .by_holder
-            .entry(holder)
-            .or_default()
-            .insert(generation);
-        Ok(id)
+        let watch = state.death.insert_watch(
+            self.id,
+            holder,
+            DeathTarget::Handle { node, handle },
+            cookie,
+            phase,
+        )?;
+        if owner_closed {
+            state.death.enqueue(
+                holder,
+                DeathEvent {
+                    watch,
+                    kind: DeathEventKind::DeadBinder,
+                    cookie,
+                },
+            );
+        }
+        Ok(watch)
     }
 
     /// Requests clear of an exact watch. While death is queued or delivered,
@@ -281,18 +453,21 @@ impl BinderDevice {
     pub fn clear_death_notification(&self, watch: DeathWatchId, cookie: u64) -> BinderResult<()> {
         validate_watch_device(self.id, watch)?;
         let mut state = self.state.lock().unwrap();
-        let death = &mut state.death;
-        {
-            let record = death.watch_mut(watch, cookie)?;
+        let complete_now = {
+            let record = state.death.watch_mut(watch, cookie)?;
             if record.clear_pending {
                 return Err(BinderError::Invalid);
             }
             if matches!(record.phase, DeathPhase::Queued | DeathPhase::Delivered) {
                 record.clear_pending = true;
-                return Ok(());
+                false
+            } else {
+                true
             }
+        };
+        if complete_now {
+            state.complete_death_clear(watch, cookie);
         }
-        death.complete_clear(watch, cookie);
         Ok(())
     }
 
@@ -347,9 +522,8 @@ impl BinderDevice {
     pub fn acknowledge_death(&self, watch: DeathWatchId, cookie: u64) -> BinderResult<()> {
         validate_watch_device(self.id, watch)?;
         let mut state = self.state.lock().unwrap();
-        let death = &mut state.death;
         let clear_pending = {
-            let record = death.watch_mut(watch, cookie)?;
+            let record = state.death.watch_mut(watch, cookie)?;
             if record.phase != DeathPhase::Delivered {
                 return Err(BinderError::Invalid);
             }
@@ -361,19 +535,29 @@ impl BinderDevice {
             }
         };
         if clear_pending {
-            death.complete_clear(watch, cookie);
+            state.complete_death_clear(watch, cookie);
         }
         Ok(())
     }
 }
 
 fn validate_watch_device(device: DeviceId, watch: DeathWatchId) -> BinderResult<()> {
-    if watch.device != device || watch.holder.device() != device || watch.manager.device() != device
-    {
+    if watch.device != device || watch.holder.device() != device {
+        return Err(BinderError::PermissionDenied);
+    }
+    let target_device_ok = match watch.target {
+        DeathTarget::Manager(manager) => manager.device() == device,
+        DeathTarget::Handle { node, .. } => {
+            node.device() == device && node.owner().device() == device
+        }
+    };
+    if !target_device_ok {
         return Err(BinderError::PermissionDenied);
     }
     Ok(())
 }
 
+#[cfg(test)]
+mod ordinary_tests;
 #[cfg(test)]
 mod tests;

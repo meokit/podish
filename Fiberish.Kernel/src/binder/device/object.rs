@@ -10,18 +10,25 @@
 //! mutex. Node/handle accounting is delegated to the private
 //! `device::reference` module; this module owns identities, indexes, pins,
 //! ordered per-owner notifications and acknowledgement tokens. Context-manager
-//! nodes (pointer/handle zero) and Binder death notifications are handled by
-//! separate modules and are rejected here. Context nodes are the only other
-//! reason `RefreshNodeNotifications` suppresses delivery, so for this graph
+//! nodes (pointer/handle zero) and death-watch policy are handled by separate
+//! modules and are rejected here. Context nodes are the only other reason
+//! `RefreshNodeNotifications` suppresses delivery, so for this graph
 //! suppression is exactly `owner_closed`.
+//!
+//! An ordinary handle with a live death watch is retained even when its
+//! reference counts reach zero; the handle counts stay exact (no fabricated
+//! strong/weak or pin values) and the owner node remains until both the last
+//! handle is gone and its `DecRefs` notification has been taken, whichever
+//! comes last.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::death::DeathState;
 use super::reference::{
     HandleReference, NodeNotification, NodeState, NotificationBatch, ReferenceError,
 };
 use super::{
-    BinderDevice, BinderError, BinderResult, ConnectionHandle, DeviceId,
+    BinderDevice, BinderError, BinderResult, ConnectionHandle, DeviceId, State,
     FLAT_BINDER_FLAG_ACCEPTS_FDS,
 };
 
@@ -186,6 +193,14 @@ struct NodeRecord {
     pins: HashSet<u64>,
     strong_event: Option<PendingEvent>,
     weak_event: Option<PendingEvent>,
+    /// A `DecRefs` notification for the latest weak-notification cycle has
+    /// been taken by the owner. A live node is reclaimable only after this and
+    /// its final handle are both gone.
+    dec_refs_delivered: bool,
+    /// Sequence of the latest queued `DecRefs`, so delivery of an older
+    /// cycle's event cannot mark the current cycle delivered. Cleared when a
+    /// new `IncRefs` starts the next cycle or the matching event is taken.
+    pending_dec_refs: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +250,16 @@ impl Objects {
             .ok_or(BinderError::Overflow)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_notification_sequence(&mut self, value: u64) {
+        self.next_notification_sequence = value;
+    }
+
+    #[cfg(test)]
+    pub(super) fn notification_sequence(&self) -> u64 {
+        self.next_notification_sequence
+    }
+
     fn enqueue_batch(&mut self, node_id: NodeId, batch: NotificationBatch) {
         let owner_generation = node_id.owner.generation();
         for notification in batch.as_slice().iter().copied() {
@@ -260,12 +285,18 @@ impl Objects {
                     });
                 }
                 NodeNotification::IncRefs => {
+                    node.dec_refs_delivered = false;
+                    node.pending_dec_refs = None;
                     node.weak_event = Some(PendingEvent {
                         id,
                         delivered: false,
                     });
                 }
-                NodeNotification::Release | NodeNotification::DecRefs => {}
+                NodeNotification::Release => {}
+                NodeNotification::DecRefs => {
+                    node.dec_refs_delivered = false;
+                    node.pending_dec_refs = Some(sequence);
+                }
             }
             let owner = self
                 .connections
@@ -291,9 +322,14 @@ impl Objects {
         }
     }
 
-    fn maybe_remove_closed_node(&mut self, node_id: NodeId) {
+    fn maybe_remove_node(&mut self, node_id: NodeId) {
         let remove = self.nodes.get(&node_id).is_some_and(|node| {
-            node.owner_closed && node.holder_handles == 0 && node.state.target_buffers() == 0
+            node.holder_handles == 0
+                && node.state.target_buffers() == 0
+                && (node.owner_closed
+                    || (node.dec_refs_delivered
+                        && node.pending_dec_refs.is_none()
+                        && !node.state.weak_notified()))
         });
         if remove {
             self.remove_node(node_id);
@@ -314,7 +350,7 @@ impl Objects {
             debug_assert!(node.holder_handles > 0);
             node.holder_handles = node.holder_handles.saturating_sub(1);
         }
-        self.maybe_remove_closed_node(slot.node);
+        self.maybe_remove_node(slot.node);
     }
 
     fn export_node(
@@ -374,6 +410,8 @@ impl Objects {
                 pins: HashSet::new(),
                 strong_event: None,
                 weak_event: None,
+                dec_refs_delivered: false,
+                pending_dec_refs: None,
             },
         );
         Ok(node_id)
@@ -384,6 +422,7 @@ impl Objects {
         holder: ConnectionHandle,
         node_id: NodeId,
         strong: bool,
+        death: &DeathState,
     ) -> BinderResult<u32> {
         let owner_closed = self
             .nodes
@@ -398,7 +437,7 @@ impl Objects {
             .get(&holder.generation())
             .and_then(|connection| connection.handles_by_node.get(&node_id).copied())
         {
-            self.apply_handle_reference(holder, handle, strong, 1, true)?;
+            self.apply_handle_reference(holder, handle, strong, 1, true, death)?;
             return Ok(handle);
         }
         let (handle_count, next_handle) = match self.connections.get(&holder.generation()) {
@@ -445,6 +484,7 @@ impl Objects {
         strong: bool,
         delta: i32,
         transfer: bool,
+        death: &DeathState,
     ) -> BinderResult<()> {
         if handle == 0 {
             return Err(BinderError::Invalid);
@@ -478,6 +518,7 @@ impl Objects {
         };
         self.ensure_notification_capacity(batch)?;
         let remove_handle = !next_reference.has_reference();
+        let retain_unused = death.has_handle_watch(holder, node_id, handle);
         {
             let Objects {
                 connections, nodes, ..
@@ -496,10 +537,46 @@ impl Objects {
         if !suppress {
             self.enqueue_batch(node_id, batch);
         }
-        if remove_handle {
+        if remove_handle && !retain_unused {
             self.remove_handle(holder, handle);
         }
         Ok(())
+    }
+
+    pub(super) fn handle_death_target(
+        &self,
+        holder: ConnectionHandle,
+        handle: u32,
+    ) -> BinderResult<(NodeId, bool)> {
+        let connection = self
+            .connections
+            .get(&holder.generation())
+            .ok_or(BinderError::Invalid)?;
+        let slot = connection
+            .handles
+            .get(&handle)
+            .ok_or(BinderError::Invalid)?;
+        let node = self.nodes.get(&slot.node).ok_or(BinderError::Invalid)?;
+        Ok((slot.node, node.owner_closed))
+    }
+
+    /// Exact-clear cleanup for a retained ordinary handle: remove the handle
+    /// only when it still names the watched node and has no remaining
+    /// references. Node retirement continues through the normal lifetime.
+    pub(super) fn remove_handle_if_unused(
+        &mut self,
+        holder: ConnectionHandle,
+        node_id: NodeId,
+        handle: u32,
+    ) {
+        let unused = self
+            .connections
+            .get(&holder.generation())
+            .and_then(|connection| connection.handles.get(&handle))
+            .is_some_and(|slot| slot.node == node_id && !slot.reference.has_reference());
+        if unused {
+            self.remove_handle(holder, handle);
+        }
     }
 
     fn pin_target_buffer(
@@ -566,7 +643,7 @@ impl Objects {
         if !owner_closed {
             self.enqueue_batch(node_id, batch);
         }
-        self.maybe_remove_closed_node(node_id);
+        self.maybe_remove_node(node_id);
         Ok(())
     }
 
@@ -596,13 +673,13 @@ impl Objects {
                 }
             }
             if entry.kind == NodeNotificationKind::DecRefs {
-                let retire = self
-                    .nodes
-                    .get(&entry.node)
-                    .is_some_and(|node| node.holder_handles == 0 && !node.state.weak_notified());
-                if retire {
-                    self.remove_node(entry.node);
+                if let Some(node) = self.nodes.get_mut(&entry.node) {
+                    if node.pending_dec_refs == Some(entry.id.sequence()) {
+                        node.pending_dec_refs = None;
+                        node.dec_refs_delivered = true;
+                    }
                 }
+                self.maybe_remove_node(entry.node);
             }
         }
         delivered
@@ -620,7 +697,7 @@ impl Objects {
             NodeNotificationKind::Acquire => true,
             NodeNotificationKind::IncRefs => false,
             NodeNotificationKind::Release | NodeNotificationKind::DecRefs => {
-                return Err(BinderError::Invalid)
+                return Err(BinderError::Invalid);
             }
         };
         let node = self
@@ -773,10 +850,10 @@ impl Objects {
             if !suppress {
                 self.enqueue_batch(node_id, batch);
             }
-            self.maybe_remove_closed_node(node_id);
+            self.maybe_remove_node(node_id);
         }
         for &node_id in owned_nodes.values() {
-            self.maybe_remove_closed_node(node_id);
+            self.maybe_remove_node(node_id);
         }
         Ok(())
     }
@@ -834,7 +911,25 @@ impl BinderDevice {
         if !state.connections.contains_key(&holder.generation()) {
             return Err(BinderError::PermissionDenied);
         }
-        state.objects.acquire_handle(holder, node, strong)
+        let State { objects, death, .. } = &mut *state;
+        objects.acquire_handle(holder, node, strong, death)
+    }
+
+    fn change_handle_reference(
+        &self,
+        holder: ConnectionHandle,
+        handle: u32,
+        strong: bool,
+        delta: i32,
+        transfer: bool,
+    ) -> BinderResult<()> {
+        self.check_connection_device(holder)?;
+        let mut state = self.state.lock().unwrap();
+        if !state.connections.contains_key(&holder.generation()) {
+            return Err(BinderError::PermissionDenied);
+        }
+        let State { objects, death, .. } = &mut *state;
+        objects.apply_handle_reference(holder, handle, strong, delta, transfer, death)
     }
 
     /// Applies one permanent `BcAcquire`/`BcIncRefs` (+1) or
@@ -846,18 +941,11 @@ impl BinderDevice {
         strong: bool,
         delta: i32,
     ) -> BinderResult<()> {
-        self.check_connection_device(holder)?;
-        let mut state = self.state.lock().unwrap();
-        if !state.connections.contains_key(&holder.generation()) {
-            return Err(BinderError::PermissionDenied);
-        }
-        state
-            .objects
-            .apply_handle_reference(holder, handle, strong, delta, false)
+        self.change_handle_reference(holder, handle, strong, delta, false)
     }
 
     /// Applies one temporary buffer-owned transfer reference change. Dropping
-    /// the last reference retires an unused handle.
+    /// the last reference retires an unused handle unless a death watch retains it.
     pub fn change_buffer_reference(
         &self,
         holder: ConnectionHandle,
@@ -865,14 +953,7 @@ impl BinderDevice {
         strong: bool,
         delta: i32,
     ) -> BinderResult<()> {
-        self.check_connection_device(holder)?;
-        let mut state = self.state.lock().unwrap();
-        if !state.connections.contains_key(&holder.generation()) {
-            return Err(BinderError::PermissionDenied);
-        }
-        state
-            .objects
-            .apply_handle_reference(holder, handle, strong, delta, true)
+        self.change_handle_reference(holder, handle, strong, delta, true)
     }
 
     /// Pins a target buffer through a live strong handle owned by `holder`.
@@ -900,9 +981,9 @@ impl BinderDevice {
     }
 
     /// Drains queued notifications for the owner connection in publication
-    /// order and marks Acquire/IncRefs events delivered. Delivering a `DecRefs`
-    /// event retires that exact node when it has no handles or pins left and is
-    /// no longer weak-notified.
+    /// order and marks Acquire/IncRefs events delivered. Delivering the current
+    /// cycle's `DecRefs` event retires that exact node when it has no handles
+    /// or pins left and is no longer weak-notified.
     pub fn take_owner_notifications(
         &self,
         owner: ConnectionHandle,

@@ -14,7 +14,7 @@ mod death;
 pub(super) mod object;
 mod reference;
 
-pub use self::death::{DeathEvent, DeathEventKind, DeathWatchId};
+pub use self::death::{DeathEvent, DeathEventKind, DeathTarget, DeathWatchId};
 
 /// `FLAT_BINDER_FLAG_ACCEPTS_FDS` from `BinderDeviceInode.Objects.cs`.
 pub const FLAT_BINDER_FLAG_ACCEPTS_FDS: u32 = 0x100;
@@ -349,10 +349,12 @@ impl BinderDevice {
 
     /// `LinuxFile.Release` equivalent: invalidates the connection, member
     /// threads and, only if owned by this connection, the context manager.
-    /// The manager UID stays reserved. Closing can queue reference and death
-    /// notifications for other connections on this device. Notification sequence
-    /// exhaustion returns `EOVERFLOW` before the connection is detached.
-    /// Closing an already closed or foreign handle fails with `EPERM`.
+    /// The manager UID stays reserved. Closing can queue reference and
+    /// manager/handle death notifications for other connections on this device.
+    /// Reference notification capacity is checked before any permanent object
+    /// or death-state change; exhaustion returns `EOVERFLOW` with the
+    /// connection, manager and all live watches intact. Closing an already
+    /// closed or foreign handle fails with `EPERM`.
     pub fn close_connection(&self, connection: ConnectionHandle) -> BinderResult<()> {
         if connection.device != self.id {
             return Err(BinderError::PermissionDenied);
@@ -378,6 +380,7 @@ impl BinderDevice {
             if let Some(manager) = closed_manager {
                 state.on_manager_closed(manager, connection);
             }
+            state.on_owner_closed(connection);
             state.on_connection_closed(connection);
             record
         };

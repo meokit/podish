@@ -94,13 +94,17 @@ Rust 维护每个 MM 的代次和活跃 lane 集合。破坏性修改先阻止�
 
 Linux 任务执行 `BINDER_THREAD_EXIT` 后仍可在同一连接上重新绑定。此时 TID 和任务代次都没有变化，因此每次新绑定还要分配独立代次。当前任务同步退出使用 `exit_thread`。异步清理使用 `retire_thread` 和原绑定句柄，迟到的清理不能删除新绑定。
 
-[句柄 0 的死亡通知](../Fiberish.Kernel/src/binder/device/death.rs)按设备、持有连接、manager 代次和登记代次识别一次订阅。manager 关闭时，设备向仍存活的订阅方各投递一次 `DeadBinder`。订阅方按队列顺序领取，领取后才能确认。死亡通知已入队但尚未确认时，清除请求会推迟到确认后，再投递一次 `ClearDeathDone`。关闭订阅方连接会丢弃它的订阅和待领事件。
+[死亡通知](../Fiberish.Kernel/src/binder/device/death.rs)按设备、持有连接、目标和登记代次识别一次订阅。句柄 0 的目标是特定代次的 manager，普通句柄的目标包含节点身份和连接内的句柄编号。两者共用持有连接的先进先出队列。目标所有者关闭时，设备对每条仍有效的订阅投递一次 `DeadBinder`。如果持有者仍保留引用，在所有者关闭后订阅也会立即收到通知。
 
-[重启测试](../Fiberish.Kernel/src/binder/device/death/tests.rs)让同一连接用相同 cookie 订阅两代 manager，在两代都关闭后先后领取、逆序确认。Rust 接口要求提供订阅句柄和 cookie。生产 ioctl 仍由托管 Binder 处理，后续适配层需要将 guest 仅提供 cookie 的确认关联到已交付的订阅。当前模型由调用方提供进程和任务身份，任务退出和普通句柄死亡通知仍待接入。
+订阅方领取死亡通知后才能确认。通知已入队但尚未确认时，清除请求会推迟到确认后，再投递一次 `ClearDeathDone`。关闭订阅方连接会丢弃它的订阅和待领事件。普通句柄的引用数降到零时，未清除的订阅会保留句柄，强弱引用计数和缓冲区固定计数不因此增加。
+
+[重启测试](../Fiberish.Kernel/src/binder/device/death/tests.rs)让同一连接用相同 cookie 订阅两代 manager，在两代都关闭后先后领取、逆序确认。Rust 接口要求提供订阅句柄和 cookie。生产 ioctl 仍由托管 Binder 处理，后续适配层需要将 guest 仅提供 cookie 的确认关联到已交付的订阅。当前模型由调用方提供进程和任务身份，任务退出仍待接入。
 
 [普通节点和句柄](../Fiberish.Kernel/src/binder/device/object.rs)也使用设备锁。节点由设备、所有者连接和代次标识。每个持有连接为同一节点保留一个非零句柄。首次获取句柄会增加一次临时传递引用。[引用计数](../Fiberish.Kernel/src/binder/device/reference.rs)分别维护长期和临时的强弱引用。目标缓冲区可在持有连接关闭后继续保留节点，调用方须用对应的 `BufferPin` 解除固定，重复释放会失败。
 
 若节点的第一个引用是强引用，设备依次排入 `IncRefs` 和 `Acquire`。所有者领取后按事件编号确认，迟到的确认无法作用到下一次引用。释放最后一个引用时，设备按确认进度发出 `Release` 和 `DecRefs`。关闭连接前会先核对所需的通知序号数量，容量不足则保留原连接和全部引用。无需通知的清理仍可执行。当前接口按连接批量领取通知，后续事务层还需将通知路由到正确的线程。
+
+[普通句柄测试](../Fiberish.Kernel/src/binder/device/death/ordinary_tests.rs)覆盖同一节点的多轮引用。若所有者仍在线，回收节点要等到最后一个句柄移除、缓冲区解除固定且所有者领到本轮 `DecRefs`。重新获取引用时会使旧的通知序号失效。即使所有者在同一批中领到旧 `DecRefs` 和新 `IncRefs`，旧通知也不能提前结束新一轮引用。
 
 [跨设备与并发关闭测试](../Fiberish.Kernel/src/binder/acceptance.rs)覆盖不同设备使用相同本地句柄编号、两个持有者并发关闭、旧的 `DecRefs` 尚未领取时重新取得引用，以及 manager 重启后迟到的确认和缓冲区释放。适配层须保留句柄所属的连接，不能只凭数值查找对象。
 

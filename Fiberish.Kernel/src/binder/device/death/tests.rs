@@ -21,6 +21,8 @@ fn assert_death_state_empty(device: &BinderDevice) {
     let state = device.state.lock().unwrap();
     assert!(state.death.watches.is_empty());
     assert!(state.death.by_manager.is_empty());
+    assert!(state.death.by_handle.is_empty());
+    assert!(state.death.by_owner.is_empty());
     assert!(state.death.by_holder.is_empty());
     assert!(state.death.events.is_empty());
 }
@@ -55,7 +57,8 @@ fn manager_restart_preserves_old_death_cookie() {
         .unwrap();
     assert_eq!(watch_42.device(), device.id());
     assert_eq!(watch_42.holder(), holder);
-    assert_eq!(watch_42.manager(), manager_one);
+    assert_eq!(watch_42.manager(), Some(manager_one));
+    assert_eq!(watch_42.target(), DeathTarget::Manager(manager_one));
     assert_ne!(watch_42.generation(), 0);
 
     device.close_connection(manager_connection).unwrap();
@@ -70,7 +73,7 @@ fn manager_restart_preserves_old_death_cookie() {
         .request_death_notification(holder, manager_two, 43)
         .unwrap();
     assert_ne!(watch_43, watch_42);
-    assert_eq!(watch_43.manager(), manager_two);
+    assert_eq!(watch_43.manager(), Some(manager_two));
 
     // Deferred clear plus matching ack produces exactly one ClearDeathDone.
     device.clear_death_notification(watch_42, 42).unwrap();
@@ -154,7 +157,7 @@ fn same_holder_same_cookie_two_outstanding_deaths_stay_distinct() {
     assert_eq!((first.holder(), second.holder()), (holder, holder));
     assert_eq!(
         (first.manager(), second.manager()),
-        (manager_one, manager_two)
+        (Some(manager_one), Some(manager_two))
     );
 
     // Both deaths are outstanding but neither event has been delivered.
@@ -574,7 +577,7 @@ fn own_connection_close_does_not_notify_itself() {
         .unwrap();
 
     device.close_connection(manager_connection).unwrap();
-    assert_eq!(watch.manager(), manager);
+    assert_eq!(watch.manager(), Some(manager));
     assert_eq!(
         device.take_death_event(manager_connection),
         Err(BinderError::PermissionDenied)
